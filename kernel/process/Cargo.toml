@@ -25,13 +25,17 @@ timer = { path = "../timer", default-features = false }
 # the moved rwfz_dump_tgid at its historical path through sync's
 # union module (the allowed downward edge).
 sync = { path = "../sync", default-features = false }
+# The debug service crate (p23-shrink-debug): reboot.rs's shutdown
+# cascade dumps the unixrd probe (::debug::unixrd::unixrd_dump) through
+# the direct sibling dep — the downward edge, no cycle.
+debug = { path = "../debug", default-features = false }
 rux = { path = "../core", package = "rux-core", default-features = false }
 
 [features]
 default = ["riscv64"]
-riscv64 = ["rux/riscv64", "sync/riscv64"]
-x86_64 = ["rux/x86_64", "sync/x86_64"]
-aarch64 = ["rux/aarch64", "sync/aarch64"]
+riscv64 = ["rux/riscv64", "sync/riscv64", "debug/riscv64"]
+x86_64 = ["rux/x86_64", "sync/x86_64", "debug/x86_64"]
+aarch64 = ["rux/aarch64", "sync/aarch64", "debug/aarch64"]
 # Gates the guest test modules + their run entry (make test forwards
 # this from bin's unit-test through the SERVICE-TEST SEAM).
 unit-test = ["rux/unit-test"]

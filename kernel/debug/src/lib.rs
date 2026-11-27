@@ -68,6 +68,9 @@ pub mod scmtap;
 /// trace_files_register row; the trace_event= boot parameter via
 /// trace_files_init_from_cmdline).
 pub mod trace_files;
+/// The AF_UNIX per-op phase anatomy probe — moved WHOLE from the
+/// framework's hotpath.rs (shrink lane): record markers + gate + dump.
+pub mod unixrd;
 
 /// The boot-time registration (bin calls this before
 /// rust_main_impl): the DebugHooks table's rows. OnceSlot publication

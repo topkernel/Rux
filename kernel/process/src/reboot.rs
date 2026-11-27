@@ -220,7 +220,7 @@ pub fn shutdown_cascade(cmd: u32) {
     // otherwise never print their accumulators.
     crate::debug::hotpath::fsw_dump();
     crate::debug::hotpath::cctx_dump();
-    crate::debug::hotpath::unixrd_dump();
+    ::debug::unixrd::unixrd_dump();
     crate::debug::hotpath::hilogcensus_dump();
 
     // --- 1. Tell init (PID 1) to shut down (SIGTERM, systemd sequence) ---

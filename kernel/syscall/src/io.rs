@@ -1045,8 +1045,8 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
         {
             // unixrd probe: outer bracket + outcome counts (libhilog's
             // writev(header, tag, content) storm producer anatomy).
-            let ur_t0 = crate::debug::hotpath::unixrd_now();
-            crate::debug::hotpath::unixrd_bump(&crate::debug::hotpath::WV_N);
+            let ur_t0 = ::debug::unixrd::unixrd_now();
+            ::debug::unixrd::unixrd_bump(&::debug::unixrd::WV_N);
             // Bound the gathered datagram like sys_sendmsg does (R7-D4
             // heap discipline; Linux answers an oversized message with
             // EMSGSIZE).
@@ -1064,12 +1064,12 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
                 let Some(iov) = crate::arch::uaccess_safe::read_user::<Iovec>(
                     iov_addr + i * core::mem::size_of::<Iovec>(),
                 ) else {
-                    crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_OUTER_NS, ur_t0);
+                    ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_OUTER_NS, ur_t0);
                     return -errno::EFAULT as i64;
                 };
                 if !iov.iov_base.is_null() && iov.iov_len != 0 {
                     if gathered.try_reserve_exact(iov.iov_len).is_err() {
-                        crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_OUTER_NS, ur_t0);
+                        ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_OUTER_NS, ur_t0);
                         return -errno::ENOMEM as i64;
                     }
                 }
@@ -1077,13 +1077,13 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
             // Entries were whole-vector validated above; zero-length and
             // NULL-base entries contribute nothing (a total-0 dgram
             // writev is a no-op returning 0, like the reference).
-            let ur_t_gather = crate::debug::hotpath::unixrd_now();
+            let ur_t_gather = ::debug::unixrd::unixrd_now();
             for i in 0..iovcnt {
                 // Read the iovec entry through the exception-table copy.
                 let Some(iov) = crate::arch::uaccess_safe::read_user::<Iovec>(
                     iov_addr + i * core::mem::size_of::<Iovec>(),
                 ) else {
-                    crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_OUTER_NS, ur_t0);
+                    ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_OUTER_NS, ur_t0);
                     return -errno::EFAULT as i64;
                 };
                 let base = iov.iov_base as usize;
@@ -1092,8 +1092,8 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
                     continue;
                 }
                 if gathered.len().saturating_add(len) > GATHER_MAX_TOTAL {
-                    crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_GATHER_NS, ur_t_gather);
-                    crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_OUTER_NS, ur_t0);
+                    ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_GATHER_NS, ur_t_gather);
+                    ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_OUTER_NS, ur_t0);
                     return -errno::EMSGSIZE as i64;
                 }
                 // perf-ipc: reserve + copy over the reserved window — the
@@ -1101,15 +1101,15 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
                 // copy_in overwrote it (hilogd's writev(h28, tag, content)
                 // paid a full memset of the record per call).
                 if !rux::fs::hotpath::gather_append_user(&mut gathered, base, len) {
-                    crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_GATHER_NS, ur_t_gather);
-                    crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_OUTER_NS, ur_t0);
+                    ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_GATHER_NS, ur_t_gather);
+                    ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_OUTER_NS, ur_t0);
                     return -errno::EFAULT as i64;
                 }
             }
-            crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_GATHER_NS, ur_t_gather);
-            crate::debug::hotpath::addb(&crate::debug::hotpath::WV_GATHER_B, gathered.len() as u64);
+            ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_GATHER_NS, ur_t_gather);
+            ::debug::unixrd::addb(&::debug::unixrd::WV_GATHER_B, gathered.len() as u64);
             if gathered.is_empty() {
-                crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_OUTER_NS, ur_t0);
+                ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_OUTER_NS, ur_t0);
                 return 0;
             }
             // Leg-52 lever A: write through the file resolved at the head
@@ -1121,28 +1121,28 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
             let mode = file.flags.load(core::sync::atomic::Ordering::Relaxed)
                 & rux::fs::types::FileFlags::O_ACCMODE;
             if mode == rux::fs::types::FileFlags::O_RDONLY {
-                crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_OUTER_NS, ur_t0);
+                ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_OUTER_NS, ur_t0);
                 return -errno::EBADF as i64;
             }
             // perf-ipc: hand the gathered buffer to the unix engine OWNED
             // (write_slice would re-copy it into the segment).
-            let ur_t_send = crate::debug::hotpath::unixrd_now();
+            let ur_t_send = ::debug::unixrd::unixrd_now();
             // hilogcensus (cmdline hilogcensus=1): parse/claim before the
             // owned send consumes the buffer, record the outcome after.
             ::debug::hilogcensus::unix_send_pre(&gathered);
             let sent = crate::net::unix::unix_write_slice_owned(&file, gathered) as i64;
             ::debug::hilogcensus::unix_send_post(sent as isize);
-            crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_SEND_NS, ur_t_send);
+            ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_SEND_NS, ur_t_send);
             if sent < 0 {
                 if sent == -11 {
-                    crate::debug::hotpath::unixrd_bump(&crate::debug::hotpath::WV_EA_N);
+                    ::debug::unixrd::unixrd_bump(&::debug::unixrd::WV_EA_N);
                 } else {
-                    crate::debug::hotpath::unixrd_bump(&crate::debug::hotpath::WV_ERR_N);
+                    ::debug::unixrd::unixrd_bump(&::debug::unixrd::WV_ERR_N);
                 }
             } else {
-                crate::debug::hotpath::unixrd_bump(&crate::debug::hotpath::WV_OK_N);
+                ::debug::unixrd::unixrd_bump(&::debug::unixrd::WV_OK_N);
             }
-            crate::debug::hotpath::unixrd_add(&crate::debug::hotpath::WV_OUTER_NS, ur_t0);
+            ::debug::unixrd::unixrd_add(&::debug::unixrd::WV_OUTER_NS, ur_t0);
             return sent;
         }
     }

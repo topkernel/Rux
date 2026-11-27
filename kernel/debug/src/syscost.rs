@@ -30,7 +30,7 @@ pub fn dump() {
 
     // 39th: AF_UNIX hot-path phase anatomy rides the same dump cadence
     // (no-op unless the unixrd=1 cmdline param is armed).
-    crate::debug::hotpath::unixrd_dump();
+    crate::unixrd::unixrd_dump();
     // hilog-flood lane: OH log-fabric per-caller census (no-op unless
     // the hilogcensus=1 cmdline param is armed).
     crate::hilogcensus::dump();
