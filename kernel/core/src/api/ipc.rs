@@ -38,9 +38,11 @@ pub enum KeyQuota {
 pub struct IpcHooks {
     // ---- process exit (do_exit's cleanup pass) ----
     /// Release the exiting task's POSIX MQ fd entries (posix_mq).
-    /// (sysv_sem's sem_undo_exit stays a DIRECT framework call — the
-    /// file's own shelving verdict.)
     pub mq_fds_cleanup: fn(&Task),
+    /// Reverse the exiting task's SysV semundo adjustments (sysv_sem;
+    /// p23-shrink-ipc moved the file to the ipc crate — this is the
+    /// same-shaped cold exit row as mq_fds_cleanup).
+    pub sem_undo_exit: fn(&Task),
 
     // ---- exec ----
     /// execve clears the thread keyring (keys).
@@ -70,6 +72,10 @@ pub struct IpcHooks {
 
     // ---- /proc/sysvipc rows (procfs) ----
     pub msg_proc_show: fn() -> Vec<u8>,
+    /// /proc/sysvipc/sem (sysv_sem; p23-shrink-ipc: the file moved to the
+    /// ipc crate — the historical direct fs->hotpath call became this row,
+    /// matching its msg/shm siblings).
+    pub sem_proc_show: fn() -> Vec<u8>,
     pub shm_proc_show: fn() -> Vec<u8>,
 
     // ---- mm VMA walk rows (fork inheritance + exit teardown) ----
@@ -98,6 +104,7 @@ pub struct IpcHooks {
 impl IpcHooks {
     pub const EMPTY: IpcHooks = IpcHooks {
         mq_fds_cleanup: |_| {},
+        sem_undo_exit: |_| {},
         exec_clear_thread_keyring: || {},
         at_registered_token_of: |_| None,
         at_mirror_set: |_, _, _| {},
@@ -115,6 +122,7 @@ impl IpcHooks {
         key_quota: |_| 0,
         set_key_quota: |_, _| {},
         msg_proc_show: || Vec::new(),
+        sem_proc_show: || Vec::new(),
         shm_proc_show: || Vec::new(),
         shm_attach_vma: |_| {},
         shm_detach_vma: |_| {},
@@ -143,6 +151,10 @@ fn hooks() -> IpcHooks {
 #[inline]
 pub fn mq_fds_cleanup(task: &Task) {
     (hooks().mq_fds_cleanup)(task)
+}
+#[inline]
+pub fn sem_undo_exit(task: &Task) {
+    (hooks().sem_undo_exit)(task)
 }
 #[inline]
 pub fn exec_clear_thread_keyring() {
@@ -211,6 +223,10 @@ pub fn set_key_quota(q: KeyQuota, v: i32) {
 #[inline]
 pub fn msg_proc_show() -> Vec<u8> {
     (hooks().msg_proc_show)()
+}
+#[inline]
+pub fn sem_proc_show() -> Vec<u8> {
+    (hooks().sem_proc_show)()
 }
 #[inline]
 pub fn shm_proc_show() -> Vec<u8> {

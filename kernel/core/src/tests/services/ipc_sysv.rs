@@ -9,7 +9,8 @@
 // rest in ipc::hotpath (this file is compiled into the ipc crate through
 // a #[path] include, which is why the shared rewriter missed it).
 use rux::ipc::hotpath::*;
-use rux::ipc::types::{IpcPermUapi, KernIpcPerm, SemBuf, SemUndoEntry, SemidDsUapi};
+use rux::ipc::types::{IpcPermUapi, KernIpcPerm, SemBuf, SemUndoEntry};
+use crate::sysv_sem::SemidDsUapi;
 use crate::sysv_msg::MsqidDsUapi;
 use crate::sysv_shm::ShmidDsUapi;
 use crate::posix_mq::MqAttr;
@@ -17,6 +18,7 @@ use super::{test_pass, test_fail, test_group_start};
 // The framework's exported assert macro (cross-crate macros need the
 // path import; same-crate textual scoping ended with the move).
 use rux::test_assert_eq;
+use crate::ipc_perm::*;
 
 pub fn test_ipc_sysv() {
     test_group_start("ipc_sysv");
@@ -258,7 +260,7 @@ fn test_msg_match_logic() {
 
     // Match function mirroring sysv_msg::find_msg_match logic
     fn match_msg(msgs: &[TestMsg], msgtyp: i64, msgflg: i32) -> Option<usize> {
-        use rux::ipc::hotpath::MSG_EXCEPT;
+        use crate::ipc_perm::MSG_EXCEPT;
         if msgs.is_empty() { return None; }
         if msgtyp == 0 { return Some(0); }
         if msgtyp > 0 {

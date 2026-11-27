@@ -38,6 +38,16 @@ extern crate alloc;
 // crate root (seed-core-design 2c.2).
 pub mod sysv_msg;
 pub mod sysv_shm;
+// p23-shrink-ipc: the sysv-sem section of the old core hotpath.rs,
+// moved whole (the pinned SemArray/SemidDsUapi substrate stays
+// framework-side; this file is the safe policy half).
+pub mod sysv_sem;
+// p23-shrink-ipc: the perm/id registry's movable surface (UAPI flag
+// consts, the clock helper, the registry sysctl bound).
+pub mod ipc_perm;
+// Bare-name continuity: the service files (and the old mod.rs contract)
+// resolve these at the crate root.
+pub use ipc_perm::*;
 pub mod posix_mq;
 pub mod keys;
 pub mod access_token;
@@ -80,12 +90,16 @@ pub use rux::test_assert_eq;
 #[cfg(feature = "unit-test")]
 #[path = "../../core/src/tests/services/ipc_sysv.rs"]
 pub mod ipc_sysv;
+#[cfg(feature = "unit-test")]
+#[path = "../../core/src/tests/services/sysv_sem_block.rs"]
+pub mod sysv_sem_block;
 
 /// The boot-time registration (bin calls this before kmain): the
 /// IpcHooks table's rows. THE composition contract.
 pub fn register_all() {
     rux::api::ipc::ipc_register_hooks(rux::api::ipc::IpcHooks {
         mq_fds_cleanup: posix_mq::mq_fds_cleanup,
+        sem_undo_exit: sysv_sem::sem_undo_exit,
         exec_clear_thread_keyring: keys::exec_clear_thread_keyring,
         at_registered_token_of: access_token::registered_token_of,
         at_mirror_set: access_token::mirror_set,
@@ -97,12 +111,13 @@ pub fn register_all() {
         set_shm_ctlni: sysv_shm::set_shm_ctlni,
         shm_ctlall: sysv_shm::shm_ctlall,
         set_shm_ctlall: sysv_shm::set_shm_ctlall,
-        ipc_ids_max: hotpath::ipc_ids_max,
+        ipc_ids_max: ipc_perm::ipc_ids_max,
         queues_max: posix_mq::queues_max,
         set_queues_max: posix_mq::set_queues_max,
         key_quota: keys::key_quota,
         set_key_quota: keys::set_key_quota,
         msg_proc_show: sysv_msg::proc_show,
+        sem_proc_show: sysv_sem::proc_show,
         shm_proc_show: sysv_shm::proc_show,
         shm_attach_vma: sysv_shm::shm_attach_vma,
         shm_detach_vma: sysv_shm::shm_detach_vma,
@@ -135,4 +150,9 @@ pub fn register_all() {
 pub fn run_unit_tests() {
     rux::tests::test_group_start("ipc_sysv");
     ipc_sysv::test_ipc_sysv();
+    // The blocking-handoff sem test (p23-shrink-ipc moved it with the
+    // file it exercises; the late seam registration in bin keeps the
+    // post-fs_io position the handoff needs).
+    rux::tests::test_group_start("sysv_sem_block");
+    sysv_sem_block::test_sysv_sem_block();
 }

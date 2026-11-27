@@ -423,7 +423,9 @@ pub mod link;
 // pub mod ipc_sysv; — MOVED to the ipc service crate (this rung;
 // runs through the SERVICE-TEST SEAM, same pass/fail counters)
 #[cfg(feature = "unit-test")]
-pub mod sysv_sem_block;
+// pub mod sysv_sem_block; — p23-shrink-ipc: MOVED to the ipc service
+// crate with the sysv-sem file it exercises (runs via the SERVICE-TEST
+// SEAM, late registration preserves the post-fs_io position).
 
 // ===== Memory syscalls =====
 #[cfg(feature = "unit-test")]
@@ -775,10 +777,8 @@ pub fn run_all_tests() {
     // ipc/binder.rs — all binder unit tests live under kernel/core/src/tests/.
     binder::test_binder();
 
-    // sysv_sem_block stays an in-framework test (sysv_sem itself
-    // shelved framework-side with this rung — see the crate's record).
-    test_group_start("sysv_sem_block");
-    sysv_sem_block::test_sysv_sem_block();
+    // sysv_sem_block — p23-shrink-ipc: moved to the ipc service crate
+    // with sysv_sem itself; runs via the SERVICE-TEST SEAM (late).
 
     // ===== 9. Memory syscalls =====
     test_group_start("mem_mmap");

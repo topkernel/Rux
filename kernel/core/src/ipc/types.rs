@@ -24,7 +24,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicUsize};
+use core::sync::atomic::{AtomicU32, AtomicUsize};
 
 use crate::process::types::WaitQueueHead;
 use crate::sync::types::Spinlock;
@@ -616,36 +616,6 @@ pub struct SemInfoUapi {
     pub semaem: i32,  // +36
 }
 
-/// struct semid64_ds — returned by IPC_STAT, IPC_SET
-///
-/// riscv64/aarch64: asm-generic/sembuf.h — perm(48) + otime + ctime +
-/// nsems + 2 unused = 88 bytes, sem_nsems at offset 64.
-///
-/// x86_64: the x86 uapi (arch/x86/include/uapi/asm/sembuf.h) pads EACH
-/// time_t with a high word, so glibc/musl `struct semid_ds` on x86_64
-/// reads sem_nsems at offset 80 in a 104-byte struct (verified against
-/// the musl x86_64 bits/sem.h used by the LTP build:
-/// perm(48) + otime + pad + ctime + pad + nsems@80). Writing the
-/// asm-generic layout put nsems where x86_64 userspace sees
-/// __unused2 — LTP r21 semget01 read 0 where the kernel wrote 10
-/// (`sem_nsems (0) != PSEMS (10)` from IPC_STAT). The high words are
-/// pure padding on x86_64 (time_t is 64-bit), so they stay zero.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SemidDsUapi {
-    pub sem_perm: IpcPermUapi,
-    pub sem_otime: i64,
-    /// x86 uapi high words (32-bit compat heritage): always zero on
-    /// x86_64, absent from the asm-generic layout.
-    #[cfg(feature = "x86_64")]
-    pub __sem_otime_high: u64,
-    pub sem_ctime: i64,
-    #[cfg(feature = "x86_64")]
-    pub __sem_ctime_high: u64,
-    pub sem_nsems: u64,
-    pub __unused3: u64,
-    pub __unused4: u64,
-}
 
 /// struct sembuf — passed by userspace to semop/semtimedop
 /// Total: 6 bytes, no padding
@@ -657,35 +627,6 @@ pub struct SemBuf {
     pub sem_flg: u16,
 }
 
-/// Single semaphore within a set.
-pub(super) struct SemEntry {
-    /// Current semaphore value.
-    pub(super) value: AtomicI32,
-    /// Number of processes waiting for value to increase (sem_op < 0).
-    pub(super) ncnt: AtomicUsize,
-    /// Number of processes waiting for value to become zero (sem_op == 0).
-    pub(super) zcnt: AtomicUsize,
-    /// PID of the last process that operated on THIS semaphore (semop or
-    /// SETALL) — semctl(GETPID) returns it (LTP semctl07).
-    pub(super) pid: AtomicU32,
-}
-
-/// Semaphore set (the IPC object).
-pub struct SemArray {
-    pub perm: KernIpcPerm,
-    /// Per-semaphore values and wait queues.
-    pub(super) sems: Spinlock<Option<alloc::vec::Vec<SemEntry>>>,
-    /// Time of last semop.
-    pub(super) sem_otime: AtomicI64,
-    /// Time of last semctl that changed the set.
-    pub(super) sem_ctime: AtomicI64,
-    /// PID of last semop.
-    pub(super) sem_padid: AtomicU32,
-    /// Lock for the entire semaphore set (protects sems vector existence).
-    pub(super) lock: Spinlock<()>,
-    /// Wait queue for processes blocked on semop.
-    pub(super) wq: crate::process::types::WaitQueueHead,
-}
 
 // ---------------------------------------------------------------------------
 // the shared IPC substrate: the permission structures, the id

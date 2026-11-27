@@ -16,6 +16,7 @@ use rux::ipc::hotpath::*;
 // the types the old util glob carried (a glob over hotpath does not
 // span types.rs): the definitions moved there in pass 2 step 1.
 use rux::ipc::types::{IpcIds, IpcPermUapi, IPC_IDS_MAX, KernIpcPerm};
+use crate::ipc_perm::*;
 
 // Compile-time verification: IpcPermUapi mode field offset must be 20 bytes
 const _: () = assert!(core::mem::offset_of!(IpcPermUapi, mode) == 20);
@@ -818,14 +819,14 @@ pub fn sys_msgrcv(args: [u64; 6]) -> i64 {
     let nowait = (msgflg & IPC_NOWAIT) != 0;
     let msg_noerror = (msgflg & MSG_NOERROR) != 0;
 
-    let msg_copy = (msgflg & rux::ipc::hotpath::MSG_COPY) != 0;
+    let msg_copy = (msgflg & crate::ipc_perm::MSG_COPY) != 0;
 
     // MSG_COPY (reference CHECKPOINT_RESTORE semantics): msgtyp is the ORDINAL
     // position in the queue (0-based), NOT a type filter. The reference
     // requires IPC_NOWAIT and rejects MSG_EXCEPT with EINVAL (copy mode never
     // blocks); negative ordinals are EINVAL (review IPC M: MSG_COPY 仅队首).
     if msg_copy {
-        if (msgflg & rux::ipc::hotpath::MSG_EXCEPT) != 0 || (msgflg & IPC_NOWAIT) == 0 {
+        if (msgflg & crate::ipc_perm::MSG_EXCEPT) != 0 || (msgflg & IPC_NOWAIT) == 0 {
             return -(errno::EINVAL as i64);
         }
         if msgtyp < 0 {
@@ -1032,7 +1033,7 @@ fn find_msg_match(messages: &[Msg], msgtyp: i64, msgflg: i32) -> Option<usize> {
 
     if msgtyp > 0 {
         // Return first message with matching type (or non-matching if MSG_EXCEPT)
-        let except = (msgflg & rux::ipc::hotpath::MSG_EXCEPT) != 0;
+        let except = (msgflg & crate::ipc_perm::MSG_EXCEPT) != 0;
         for (i, msg) in messages.iter().enumerate() {
             if except {
                 if msg.mtype != msgtyp {

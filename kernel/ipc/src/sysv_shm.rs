@@ -21,6 +21,7 @@ use rux::ipc::hotpath::*;
 // the types the old util glob carried (a glob over hotpath does not
 // span types.rs): the definitions moved there in pass 2 step 1.
 use rux::ipc::types::{IpcIds, IpcPermUapi, IPC_IDS_MAX, KernIpcPerm};
+use crate::ipc_perm::*;
 
 // Compile-time verification: IpcPermUapi mode field offset must be 20 bytes
 const _: () = assert!(core::mem::offset_of!(IpcPermUapi, mode) == 20);
@@ -875,7 +876,7 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
     } else {
         // Reference do_shmat: SHM_REMAP is meaningless without a caller
         // address — EINVAL, never a kernel-picked placement.
-        if shmflg & rux::ipc::hotpath::SHM_REMAP != 0 {
+        if shmflg & crate::ipc_perm::SHM_REMAP != 0 {
             return -(errno::EINVAL as i64);
         }
         // Linux do_shmat: the kernel-chosen address comes from
@@ -901,7 +902,7 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
     // error could surface). With SHM_REMAP the overlapping portions are
     // unmapped first (Linux do_shmat behaviour); without it, any overlap
     // is EINVAL. Checked BEFORE a single PTE is written.
-    let shm_remap = (shmflg & rux::ipc::hotpath::SHM_REMAP) != 0;
+    let shm_remap = (shmflg & crate::ipc_perm::SHM_REMAP) != 0;
     loop {
         let overlap: Option<(usize, usize)> = {
             let vma_mgr = addr_space.vma_read();
