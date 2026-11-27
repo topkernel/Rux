@@ -739,3 +739,18 @@ rux::process::(types::)?TaskBorrow as .*deref::Deref(Mut)?>::deref(_mut)?$
 rux::process::(types::)?TaskRef as .*deref::Deref(Mut)?>::deref(_mut)?$
 rux::process::(hotpath::)?(types::)?current_pgid::\{closure#\d+\}$
 rux::process::(hotpath::)?(types::)?find_task_by_pid$
+
+# --- p23 drivers shrink gate (2026-11-27): the DriverHooks table grew by
+# seven hook rows (block_bh, net_rx_softirq, init_drm, probe_virtio_gpu,
+# get_pci_gen_disk, get_pci_gen_disk_by_name, get_virtio_blk_device), so
+# every rux::api::drivers getter and the drivers-crate register_all grew by
+# the larger struct copy / more row fills. Same-name size drift, intentional
+# seam widening, not a move. Measured (base -> current, own-base ELFs,
+# debug profile, run/pair-{rv,x86,a64}.log):
+#   x86: hooks* 68->74, register_all 256->340, getter rows +3..+18 bytes
+#   a64: loopback_send 80->88, register_all 256->340
+#   rv:  0 same-name size drift
+# every other symbol pairs 1:1 at equal size after crate-hash strip +
+# module-path normalization.
+rux::api::drivers::.*
+drivers::register_all$
