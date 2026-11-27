@@ -675,6 +675,18 @@ fn wakeup_ksoftirqd() {
 
 /// Initialize the softirq subsystem.
 /// Called once during boot, before interrupts are enabled.
+
+/// NetRx softirq body via the driver service seam (the handler lives in
+/// the drivers crate; the framework registers this wrapper at the
+/// historical open_softirq point — p23 drivers shrink).
+fn net_rx_softirq_hook(vec: usize) {
+    crate::api::drivers::net_rx_softirq(vec)
+}
+/// Block softirq body via the driver service seam (same shape).
+fn block_bh_hook(vec: usize) {
+    crate::api::drivers::block_bh(vec)
+}
+
 pub fn init() {
     // SOFTIRQ_PENDING and SOFTIRQ_IN_PROGRESS are already zero-initialized.
 
@@ -684,14 +696,8 @@ pub fn init() {
     // so it will overwrite the None entries for Hi and Tasklet — that's fine.
 
     open_softirq(SoftirqIndex::Timer as usize, crate::api::net::tcp_timer_softirq);
-    open_softirq(
-        SoftirqIndex::NetRx as usize,
-        crate::drivers::hotpath::net_rx_softirq_handler,
-    );
-    open_softirq(
-        SoftirqIndex::Block as usize,
-        crate::drivers::hotpath::block_bh_handler,
-    );
+    open_softirq(SoftirqIndex::NetRx as usize, net_rx_softirq_hook);
+    open_softirq(SoftirqIndex::Block as usize, block_bh_hook);
     open_softirq(
         SoftirqIndex::Hrtimer as usize,
         crate::timer::timer_softirq_handler,

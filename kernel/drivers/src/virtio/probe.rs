@@ -245,11 +245,11 @@ pub fn init_pci_net_devices() -> usize {
         return 0;
     }
 
-    let ecam_addresses = rux::drivers::hotpath::find_ecam_devices(
-        rux::drivers::hotpath::vendor::RED_HAT,
+    let ecam_addresses = super::find_ecam_devices(
+        super::vendor::RED_HAT,
         &[
-            rux::drivers::hotpath::virtio_device::VIRTIO_NET,
-            rux::drivers::hotpath::virtio_device::VIRTIO_NET_MODERN,
+            super::virtio_device::VIRTIO_NET,
+            super::virtio_device::VIRTIO_NET_MODERN,
         ],
     );
 
@@ -257,7 +257,7 @@ pub fn init_pci_net_devices() -> usize {
     for ecam_addr in ecam_addresses {
         match crate::virtio::VirtIOPCI::new(ecam_addr) {
             Ok(mut virtio_dev) => {
-                match crate::net::init_pci(&mut virtio_dev) {
+                match super::init_pci(&mut virtio_dev) {
                     Ok(()) => {
                         device_count += 1;
                         // U3: registration-time uevent — notify udev/mdev
@@ -296,17 +296,17 @@ pub fn init_pci_net_devices() -> usize {
 /// lib.rs call-graph's replacement. Negative probes (0 devices bound)
 /// are normal outcomes, never boot failures.
 pub fn register_probe_initcalls() {
-    rux::drivers::hotpath::register_initcall(rux::drivers::types::DeviceInit {
+    super::register_initcall(rux::drivers::types::DeviceInit {
         name: "virtio-blk MMIO",
         level: rux::drivers::types::InitLevel::Early,
         probe: init_block_devices_actual,
     });
-    rux::drivers::hotpath::register_initcall(rux::drivers::types::DeviceInit {
+    super::register_initcall(rux::drivers::types::DeviceInit {
         name: "virtio-blk PCI",
         level: rux::drivers::types::InitLevel::Device,
         probe: init_pci_block_devices,
     });
-    rux::drivers::hotpath::register_initcall(rux::drivers::types::DeviceInit {
+    super::register_initcall(rux::drivers::types::DeviceInit {
         name: "virtio-net",
         level: rux::drivers::types::InitLevel::Late,
         probe: init_network_devices,
@@ -353,11 +353,11 @@ pub fn init_pci_block_devices() -> usize {
     // + all 8 functions. The old local scan used a 0x1000 stride, reading
     // the FUNCTION bits as device numbers — every slot >= 4 was invisible
     // (review BUG "PCI 探测步长 0x1000 错，slot≥4 全漏").
-    let ecam_addresses = rux::drivers::hotpath::find_ecam_devices(
-        rux::drivers::hotpath::vendor::RED_HAT,
+    let ecam_addresses = super::find_ecam_devices(
+        super::vendor::RED_HAT,
         &[
-            rux::drivers::hotpath::virtio_device::VIRTIO_BLK,
-            rux::drivers::hotpath::virtio_device::VIRTIO_BLK_MODERN,
+            super::virtio_device::VIRTIO_BLK,
+            super::virtio_device::VIRTIO_BLK_MODERN,
         ],
     );
 
@@ -677,11 +677,11 @@ fn pci_dev_hierarchy(ecam_addr: u64) -> alloc::vec::Vec<(alloc::string::String, 
 pub fn pci_rescan_block_hotplug() -> usize {
     use crate::virtio::status;
 
-    let ecam_addresses = rux::drivers::hotpath::find_ecam_devices(
-        rux::drivers::hotpath::vendor::RED_HAT,
+    let ecam_addresses = super::find_ecam_devices(
+        super::vendor::RED_HAT,
         &[
-            rux::drivers::hotpath::virtio_device::VIRTIO_BLK,
-            rux::drivers::hotpath::virtio_device::VIRTIO_BLK_MODERN,
+            super::virtio_device::VIRTIO_BLK,
+            super::virtio_device::VIRTIO_BLK_MODERN,
         ],
     );
 

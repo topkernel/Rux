@@ -10,7 +10,7 @@
 // Root re-exports: the framework modules appear at THIS crate's root so
 // the service files' crate::X paths resolve unchanged (the net recipe).
 pub use rux::{
-    arch, cmdline, config, console, debug, drivers, errno,
+    api, arch, cmdline, config, console, debug, drivers, errno,
     interrupt, ipc, mm, module, net, printk, process, safety, sched,
     security, signal, sync, timer, trace,
 };

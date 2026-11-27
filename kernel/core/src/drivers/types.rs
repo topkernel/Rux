@@ -326,13 +326,13 @@ pub(super) struct IoBufFreelist {
 /// RAII guard for a per-slot BLK lock acquire: records holder forensics
 /// on acquire and clears it on release. Behaviorally identical to
 /// `PCI_BLK_LOCKS[slot].lock_irqsave()` (irqsave + preempt disable).
-pub(crate) struct PciBlkGuard {
+pub struct PciBlkGuard {
     pub(super) slot: usize,
     pub(super) inner: SpinlockIrqGuard<'static, ()>,
 }
 
 /// Pending async I/O request for MMIO VirtIO.
-pub(crate) struct PendingIo {
+pub struct PendingIo {
     /// Completion token to signal when done. NULL = TOMBSTONE: the entry
     /// exists only to keep the chain's descriptor window reserved until
     /// the completion walker consumes the chain's used-ring entry. Used
@@ -341,37 +341,37 @@ pub(crate) struct PendingIo {
     /// waiter has unwound (the io_buf is deliberately leaked — the device
     /// may still DMA its status byte — and the completion must never be
     /// fired into memory its owner stopped owning).
-    pub(super) completion: *mut crate::fs::types::IoCompletion,
+    pub completion: *mut crate::fs::types::IoCompletion,
     /// Pointer to response buffer (allocated during submit, freed on
     /// completion). NULL in tombstones (nothing to free or read).
-    pub(super) resp_ptr: *mut u8,
+    pub resp_ptr: *mut u8,
     /// Layout of response buffer for deallocation.
-    pub(super) resp_layout: alloc::alloc::Layout,
+    pub resp_layout: alloc::alloc::Layout,
     /// Pointer to request header buffer (freed on completion). NULL in
     /// tombstones.
-    pub(super) header_ptr: *mut u8,
+    pub header_ptr: *mut u8,
     /// Layout of request header buffer for deallocation.
-    pub(super) header_layout: alloc::alloc::Layout,
+    pub header_layout: alloc::alloc::Layout,
     /// Head descriptor id of this request's chain (PCI only): the key the
     /// completion walker matches against the used ring's UsedElem.id.
     /// A virtio-blk chain occupies the three consecutive descriptors
     /// [head_desc, head_desc+2]; the publish-time window check (see
     /// pci_pending_slot_reservable) guarantees this id is UNIQUE among live
     /// table entries, so a used-ring entry can never be misattributed.
-    pub(super) head_desc: u32,
+    pub head_desc: u32,
     /// Submission ordinal of this chain (PCI only): used-ring entry i maps
     /// to slot i % MAX_PENDING_IO_PCI, and the walker's positional fast
     /// path expects THIS entry there. Also the instrumentation key: a fired
     /// entry whose ordinal != its used-ring index proves the device
     /// completed out of submission order (VIRTIO_PCI_REORDER_EVENTS).
-    pub(super) ordinal: u16,
+    pub ordinal: u16,
     /// Tombstone bookkeeping: true when the chain's waiter has TIMED OUT
     /// (sync deadline or async abandon) and already ran note_timed_out_chain
     /// on the queue. When the walker finally consumes this tombstone's
     /// used-ring entry it calls resolve_leaked_chain(), pairing that
     /// increment — leaked_chains then tracks only chains whose completion
     /// has genuinely not landed yet, instead of accumulating forever.
-    pub(super) timed_out: bool,
+    pub timed_out: bool,
     /// DMA data-buffer pointer of this chain (async chains only): the
     /// device-truth token the completion walker stamps into
     /// `IoCompletion::complete_with_token`. `bread_wait` compares it
@@ -379,24 +379,24 @@ pub(crate) struct PendingIo {
     /// ANOTHER chain's completion and this buffer's DMA may not have
     /// landed (the zero-serve guard; the no-journal ext4 root-lookup
     /// family). 0 on tombstones (nothing fires through them).
-    pub(super) data_ptr: usize,
+    pub data_ptr: usize,
     /// Direction of the chain (async submits only; false on every
     /// tombstone — trace_dev is 0 there so nothing reports): selects the
     /// rwbs column of the walker's block:block_rq_complete record.
-    pub(super) is_write: bool,
+    pub is_write: bool,
     /// block:block_rq_complete geometry (dev as major<<20|minor, first
     /// sector, sector count), stored at async submit so the completion
     /// walker can record the event without any lookup. Zero on
     /// tombstones and every non-async chain (nothing to report).
-    pub(super) trace_dev: u32,
-    pub(super) trace_sector: u64,
-    pub(super) trace_nr_sector: u32,
+    pub trace_dev: u32,
+    pub trace_sector: u64,
+    pub trace_nr_sector: u32,
     /// Descriptors this chain occupies: [head_desc, head_desc+n_descs)
     /// mod queue_size. 3 for the classic header/data/resp chain, N+2 for
     /// an SG chain with N data segments. Drives the window-overlap check
     /// (pci_pending_slot_reservable) and the descs_held budget release in
     /// the completion walker.
-    pub(super) n_descs: u16,
+    pub n_descs: u16,
 }
 
 /// RAII marker armed around every virtio driver-lock critical section
@@ -404,11 +404,11 @@ pub(crate) struct PendingIo {
 /// sites assert !virtio_lock_held() so any reintroduced nesting panics at
 /// the violation point instead of deadlocking the machine.
 #[cfg(debug_assertions)]
-pub(crate) struct VirtioLockNest;
+pub struct VirtioLockNest;
 
 /// Compile-time no-op stand-in for release builds.
 #[cfg(not(debug_assertions))]
-pub(crate) struct VirtioLockNest;
+pub struct VirtioLockNest;
 
 /// VirtIO descriptor (16-byte aligned)
 #[repr(C)]

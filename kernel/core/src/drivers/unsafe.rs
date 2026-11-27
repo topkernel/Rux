@@ -859,7 +859,7 @@ unsafe { PCI_BLK_PENDING[disk].get_ref() }
 /// abandon all run under it) — direct access, no second
 /// lock acquisition inside the window.
 #[inline(always)]
-pub(crate) fn pci_pending_table_mut(disk: usize) -> &'static mut [Option<PendingIo>; MAX_PENDING_IO_PCI] {
+pub fn pci_pending_table_mut(disk: usize) -> &'static mut [Option<PendingIo>; MAX_PENDING_IO_PCI] {
 unsafe { PCI_BLK_PENDING[disk].get_mut_unchecked() }
 }
 
@@ -900,7 +900,7 @@ unsafe { &*(p as *const T) }
 /// manager's Vec and never removed (no unregister path); a
 /// Box's heap allocation is address-stable across Vec growth.
 #[inline(always)]
-pub(crate) fn gen_disk_ref<'a>(p: &GenDisk) -> &'a GenDisk {
+pub fn gen_disk_ref<'a>(p: &GenDisk) -> &'a GenDisk {
 unsafe { &*(p as *const GenDisk) }
 }
 

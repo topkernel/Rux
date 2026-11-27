@@ -24,7 +24,7 @@
 use alloc::vec::Vec;
 use crate::fs::{types::File, types::FileOps};
 use crate::fs::types::DevNo;
-use crate::drivers::types::{DeviceStats, NetDevice};
+use crate::drivers::types::{DeviceStats, GenDisk, NetDevice, VirtIOBlkDevice, VirtioGpuDevice};
 use crate::net::types::SkBuff;
 
 /// One char-device row the owning driver leaf registers: the (devno,
@@ -86,6 +86,24 @@ pub struct DriverHooks {
     /// the ECAM space for virtio-blk functions not yet claimed. Returns
     /// the number of disks bound. Cold, user-triggered.
     pub pci_rescan_block_hotplug: fn() -> usize,
+    /// The Block softirq body (Block vector dispatch; the p23 drivers
+    /// shrink moved the handler into the drivers crate — softirq init
+    /// registers a hook wrapper at the historical open_softirq point).
+    pub block_bh: fn(usize),
+    /// The NetRx softirq body (NetRx vector dispatch; same shape).
+    pub net_rx_softirq: fn(usize),
+    /// DRM char-device registration (/dev/dri/card0 + renderD nodes).
+    /// Boot-cold; the boot core calls it at the historical init_drm
+    /// point inside rust_main_tail.
+    pub init_drm: fn() -> Result<(), ()>,
+    /// VirtIO-GPU probe (boot; None = no virtio GPU on the bus).
+    pub probe_virtio_gpu: fn() -> Option<VirtioGpuDevice>,
+    /// The registered PCI virtio-blk GenDisk (slot 0) — root= resolver.
+    pub get_pci_gen_disk: fn() -> Option<&'static GenDisk>,
+    /// root=/dev/vdX name resolution (vda..vdz) — root= resolver.
+    pub get_pci_gen_disk_by_name: fn(&str) -> Option<&'static GenDisk>,
+    /// The MMIO virtio-blk device (root= fallback + the init report).
+    pub get_virtio_blk_device: fn() -> Option<&'static VirtIOBlkDevice>,
 }
 
 // The no-op defaults. Named fns (not closure coercions) so each row's
@@ -128,6 +146,23 @@ fn no_watchdog_ioctl(_file: &File, _cmd: u32, _arg: usize) -> Option<i64> {
 fn no_tokenid_ioctl(_file: &File, _cmd: u32, _arg: usize) -> Option<i64> {
     None
 }
+fn no_block_bh(_vec: usize) {}
+fn no_net_rx_softirq(_vec: usize) {}
+fn no_init_drm() -> Result<(), ()> {
+    Ok(())
+}
+fn no_probe_virtio_gpu() -> Option<VirtioGpuDevice> {
+    None
+}
+fn no_get_pci_gen_disk() -> Option<&'static GenDisk> {
+    None
+}
+fn no_get_pci_gen_disk_by_name(_name: &str) -> Option<&'static GenDisk> {
+    None
+}
+fn no_get_virtio_blk_device() -> Option<&'static VirtIOBlkDevice> {
+    None
+}
 
 impl DriverHooks {
     /// The pre-registration table: every row a no-op (or ENOTTY for the
@@ -149,6 +184,13 @@ impl DriverHooks {
         mark_fb_user_mapped: no_mark_fb_user_mapped,
         register_probe_initcalls: no_register_probe_initcalls,
         pci_rescan_block_hotplug: no_pci_rescan_block_hotplug,
+        block_bh: no_block_bh,
+        net_rx_softirq: no_net_rx_softirq,
+        init_drm: no_init_drm,
+        probe_virtio_gpu: no_probe_virtio_gpu,
+        get_pci_gen_disk: no_get_pci_gen_disk,
+        get_pci_gen_disk_by_name: no_get_pci_gen_disk_by_name,
+        get_virtio_blk_device: no_get_virtio_blk_device,
     };
 }
 
@@ -239,4 +281,39 @@ pub fn register_probe_initcalls() {
 #[inline]
 pub fn pci_rescan_block_hotplug() -> usize {
     (hooks().pci_rescan_block_hotplug)()
+}
+/// The Block softirq body (Block vector dispatch).
+#[inline]
+pub fn block_bh(vec: usize) {
+    (hooks().block_bh)(vec)
+}
+/// The NetRx softirq body (NetRx vector dispatch).
+#[inline]
+pub fn net_rx_softirq(vec: usize) {
+    (hooks().net_rx_softirq)(vec)
+}
+/// DRM char-device registration (/dev/dri nodes).
+#[inline]
+pub fn init_drm() -> Result<(), ()> {
+    (hooks().init_drm)()
+}
+/// VirtIO-GPU probe (boot; None = no virtio GPU).
+#[inline]
+pub fn probe_virtio_gpu() -> Option<VirtioGpuDevice> {
+    (hooks().probe_virtio_gpu)()
+}
+/// The registered PCI virtio-blk GenDisk (slot 0) — root= resolver.
+#[inline]
+pub fn get_pci_gen_disk() -> Option<&'static GenDisk> {
+    (hooks().get_pci_gen_disk)()
+}
+/// root=/dev/vdX name resolution — root= resolver.
+#[inline]
+pub fn get_pci_gen_disk_by_name(name: &str) -> Option<&'static GenDisk> {
+    (hooks().get_pci_gen_disk_by_name)(name)
+}
+/// The MMIO virtio-blk device — root= fallback + the init report.
+#[inline]
+pub fn get_virtio_blk_device() -> Option<&'static VirtIOBlkDevice> {
+    (hooks().get_virtio_blk_device)()
 }

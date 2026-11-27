@@ -51,7 +51,7 @@
 // loopback leaf) owns the name; the framework's network stack is
 // `rux::net`.
 pub use rux::{
-    arch, cmdline, config, console, debug, errno, fs, interrupt, mm,
+    arch, api, cmdline, config, console, debug, errno, fs, interrupt, mm,
     safety, sched, security, signal, sync, timer, trace,
 };
 // The process service tree (crate-flip rung: process): the merged
@@ -82,6 +82,25 @@ pub use rux::drivers::{types, hotpath, hotpath::intc};
 pub mod watchdog;
 pub mod access_tokenid;
 
+// The p23 whole-subsystem shrink tranche: the driver feature files the
+// allocation table marked movable (verified item-by-item with the
+// compiler; the staying-core anchors — the fs-hpt block-I/O callers,
+// the x86 trap ISR, the timer-tick watchdog, the unsafe.rs bottom-half
+// surface — remain in the framework's hotpath shell, converted where
+// cold to DriverHooks rows below).
+pub mod pci;
+pub mod virtioblk;
+pub mod virtioqueue;
+pub mod virtionet;
+pub mod virtiogpu;
+pub mod input;
+pub mod inputcodes;
+pub mod ps2;
+pub mod virtioinput;
+pub mod ashmem;
+pub mod initcalls;
+pub mod drm;
+
 // The virtio leaf (rung-4 tranche 2): the framework keeps the
 // virtio mechanism tree (the mod.rs core + queues + the virtio_pci
 // transport + the offset consts); the probe orchestrator joins
@@ -90,8 +109,12 @@ pub mod virtio {
     // virtio/{mod.rs,queue.rs,offset.rs,virtio_pci.rs} are flattened into
     // hotpath: the old module paths (queue::, offset::, virtio_pci::) are
     // hotpath item names now; the device types come from types.
+    // The p23 shrink moved the probe-facing registry/transport pieces
+    // (pci ECAM walk, initcalls, blk registration) into this crate's
+    // feature files — the glob keeps resolving them from there.
     pub use rux::drivers::hotpath::*;
     pub use rux::drivers::types::*;
+    pub use crate::{pci::*, virtioblk::*, virtioqueue::*, initcalls::*};
     pub mod probe;
 }
 
@@ -99,29 +122,22 @@ pub mod virtio {
 // netdev registry + the virtio protocol driver); loopback joins
 // here. This module owns the crate root's `net` name.
 pub mod net {
-    // net/space and net/virtio_net are flattened into hotpath: their items
-    // and the module names' old paths live as hotpath items now.
-    pub use rux::drivers::{
-        hotpath::{
-            dev_flags,
-            register_netdevice,
-            unregister_netdevice,
-            get_netdevice_by_index,
-            get_netdevice_by_name,
-            get_netdevice_count,
-            virtio_net_init,
-            get_virtio_net_device,
-            get_virtio_net_device_net,
-            virtio_net_get_device,
-            virtio_net_enable_device_interrupt,
-            init_pci,
-        },
-        types::{
-            NetDevice,
-            NetDeviceOps,
-            DeviceStats,
-            ArpHrdType,
-        },
+    // net/space and net/virtio_net moved to crate::virtionet (p23
+    // shrink); the two getters the framework kept resolve from hotpath.
+    pub use crate::virtionet::{
+        unregister_netdevice,
+        get_netdevice_by_index,
+        get_netdevice_by_name,
+        get_netdevice_count,
+        virtio_net_init,
+        virtio_net_enable_device_interrupt,
+    };
+    pub use rux::drivers::hotpath::{virtio_net_get_device, get_virtio_net_device_net, dev_flags};
+    pub use rux::drivers::types::{
+        NetDevice,
+        NetDeviceOps,
+        DeviceStats,
+        ArpHrdType,
     };
     pub mod loopback;
 }
@@ -130,21 +146,20 @@ pub mod net {
 // substrate), virtio_gpu, virtio_cmd, the device registry}; the
 // simple-framebuffer probe and the fbdev chardev join here.
 pub mod gpu {
-    // gpu/{framebuffer,virtio_cmd,virtio_gpu} are flattened into hotpath.
-    pub use rux::drivers::{
-        hotpath::{
-            probe_virtio_gpu,
-            set_framebuffer_info,
-            get_framebuffer_info,
-            set_gpu_device,
-            flush_framebuffer,
-            with_gpu_device,
-        },
-        types::{
-            FrameBuffer,
-            FrameBufferInfo,
-            VirtioGpuDevice,
-        },
+    // The registry getters stay framework-side (console.rs / lib.rs
+    // callers, plus the core tests); the moved probe joins from
+    // crate::virtiogpu, the moved device-cache item from fbdev.
+    pub use rux::drivers::hotpath::{
+        set_framebuffer_info,
+        get_framebuffer_info,
+        set_gpu_device,
+        flush_framebuffer,
+    };
+    pub use crate::virtiogpu::probe_virtio_gpu;
+    pub use rux::drivers::types::{
+        FrameBuffer,
+        FrameBufferInfo,
+        VirtioGpuDevice,
     };
     pub mod fb_simple;
     pub mod fbdev;
@@ -194,6 +209,15 @@ pub fn register_all() {
         // sysfs rescan attribute (cold, user-triggered).
         register_probe_initcalls: virtio::probe::register_probe_initcalls,
         pci_rescan_block_hotplug: virtio::probe::pci_rescan_block_hotplug,
+        // The p23 shrink rows: the moved block/net softirq bodies and the
+        // boot-cold getters/probes the framework calls through the seam.
+        block_bh: |vec| rux::drivers::hotpath::block_bh_handler(vec),
+        net_rx_softirq: |vec| crate::virtionet::net_rx_softirq_handler(vec),
+        init_drm: drm::init_drm,
+        probe_virtio_gpu: virtiogpu::probe_virtio_gpu,
+        get_pci_gen_disk: virtioblk::get_pci_gen_disk,
+        get_pci_gen_disk_by_name: virtioblk::get_pci_gen_disk_by_name,
+        get_virtio_blk_device: rux::drivers::hotpath::virtio_blk_get_device,
     });
 
     // The boot FDT scanners (root-cold lane): the moved cmdline walkers.

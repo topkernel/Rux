@@ -1105,7 +1105,7 @@ pub fn rust_main_tail() -> ! {
         // riscv64.
         {
             // Probe VirtIO-GPU device
-            if let Some(mut gpu_device) = drivers::hotpath::probe_virtio_gpu() {
+            if let Some(mut gpu_device) = crate::api::drivers::probe_virtio_gpu() {
                 print_status("driver", "virtio-gpu probed", true);
                 // Initialize framebuffer
                 if let Some(fb_info) = gpu_device.init_framebuffer() {
@@ -1141,7 +1141,7 @@ pub fn rust_main_tail() -> ! {
                 // DRM/KMS nodes for the OpenHarmony display HDI (composer
                 // opens card0, the gbm gralloc opens renderD128). Needs
                 // the virtio-gpu device for the page-flip path.
-                match drivers::hotpath::init_drm() {
+                match crate::api::drivers::init_drm() {
                     Ok(()) => print_status("driver", "/dev/dri/card0 + renderD128 registered", true),
                     Err(()) => print_status("driver", "/dev/dri registration failed", false),
                 }
@@ -1872,7 +1872,7 @@ fn mount_root_filesystem() {
     // Name resolution (Linux semantics): root=/dev/vdX selects THAT disk.
     // vda resolves to the first PCI disk, or the MMIO boot disk when no
     // PCI virtio-blk was found; vdb..vdz resolve to the PCI slots.
-    if let Some(disk) = drivers::hotpath::get_pci_gen_disk_by_name(&dev_name) {
+    if let Some(disk) = crate::api::drivers::get_pci_gen_disk_by_name(&dev_name) {
         // [done]: the selection record; the capacity is on the per-disk
         // "driver:" line and the mount verdict follows as its own
         // "ext4 mounted /" line (serial-clean: was a raw pr_info).
@@ -1899,10 +1899,10 @@ fn mount_root_filesystem() {
 /// ext4 root overlay shadowed (same sequence the pre-OH boot used).
 fn mount_boot_disk_ext4() {
     let disk: Option<&'static drivers::types::GenDisk> =
-        drivers::hotpath::get_pci_gen_disk().or_else(|| {
+        crate::api::drivers::get_pci_gen_disk().or_else(|| {
             // get_device() returns &'static VirtIOBlkDevice; the field
             // borrow is machine-long.
-            drivers::hotpath::virtio_blk_get_device().map(|v| &v.disk)
+            crate::api::drivers::get_virtio_blk_device().map(|v| &v.disk)
         });
     let Some(disk) = disk else {
         // No block device at all (initrd-only run) — nothing to mount.

@@ -49,6 +49,7 @@ use crate::mm::types::{GfpFlags, PAGE_SIZE, VmaFlags, VmaType};
 // Interrupt controller driver
 //
 // Supports GICv3 (ARM64), PLIC (RISC-V64), and CLINT (RISC-V64)
+
 pub mod intc {
 #[cfg(feature = "aarch64")]
 
@@ -2420,6 +2421,7 @@ pub fn init() {
 // modules are chosen by #[cfg] on the module declaration, so the
 // files keep their text unchanged inside the braces)
 // Timer driver
+
 pub mod timer {
 #[cfg(feature = "riscv64")]
 
@@ -3978,8 +3980,10 @@ pub use aarch64::*;
 // Model: REALTIME = monotonic (CLINT `time` CSR) + WALL_EPOCH_OFFSET_SECS
 // (syscall/time.rs). `rtc_init_wall_clock()` reads the device once at
 // boot and derives the offset; settimeofday/clock_settime re-derive it.
+
 /// MMIO base of the goldfish RTC on the QEMU virt platform.
 pub const GOLDFISH_RTC_BASE: u64 = 0x101_000;
+
 
 /// Kernel-half alias of the device page used for actual register reads.
 ///
@@ -3993,12 +3997,15 @@ pub const GOLDFISH_RTC_BASE: u64 = 0x101_000;
 pub static GOLDFISH_RTC_VA: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0x101_000);
 
+
 /// Size of the mapped device region (one page — the register file is
 /// 0x20 bytes but the DTB reg spec is the full page).
 pub const GOLDFISH_RTC_SIZE: u64 = 0x1000;
 
 const REG_TIME_LOW: u64 = 0x00;
+
 const REG_TIME_HIGH: u64 = 0x04;
+
 
 /// Read one 32-bit device register.
 ///
@@ -4011,6 +4018,7 @@ fn read_reg(offset: u64) -> u32 {
     crate::drivers::r#unsafe::goldfish_rtc_reg_read(va, offset)
 }
 
+
 /// Resolve the device page into the kernel-half dynamic alias arena.
 /// Called once from rtc init before the first register read; the atomic
 /// VA makes the read side lock-free afterwards.
@@ -4022,6 +4030,7 @@ pub fn rtc_init_alias() {
         GOLDFISH_RTC_VA.store(va, core::sync::atomic::Ordering::Relaxed);
     }
 }
+
 
 /// Read the RTC's nanosecond counter (host wall time at VM start + guest
 /// uptime, in ns since the Unix epoch).
@@ -4041,10 +4050,12 @@ pub fn read_ns() -> u64 {
     }
 }
 
+
 /// Sanity floor for a plausible RTC reading in NANOseconds: 2001-09-09
 /// (1e9 s = 1e18 ns) — filters out a zero/garbage read without rejecting
 /// any realistic host date. (The device is read as ns, not s!)
 const MIN_PLAUSIBLE_RTC_NS: u64 = 1_000_000_000_000_000_000;
+
 
 /// Read the RTC once at boot and derive the wall-clock epoch offset.
 ///
@@ -4072,6 +4083,7 @@ pub fn rtc_init_wall_clock() {
     crate::timer::set_wall_epoch_offset_secs(offset_secs);
 }
 
+
 /// Current wall-clock seconds since the Unix epoch.
 ///
 /// Single canonical timestamp source for filesystems (ext4 mtime/ctime,
@@ -4090,6 +4102,7 @@ pub fn wall_secs() -> u64 {
         / 1_000_000_000
 }
 
+
 /// Tick-cached wall second for ADVISORY stamps only (oc-rc read-path
 /// relatime gate): one relaxed load instead of a TSC read + divide per
 /// read(2). Refreshed from `wall_secs()` by the timer tick; stale by at
@@ -4100,11 +4113,13 @@ pub fn wall_secs() -> u64 {
 static CACHED_WALL_SECS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
+
 /// Per-tick refresh (timer ISR, idempotent, multi-CPU safe).
 pub fn tick_refresh_cached_secs() {
     let s = wall_secs() as u32;
     CACHED_WALL_SECS.store(s, core::sync::atomic::Ordering::Relaxed);
 }
+
 
 /// Cached advisory wall second (0 = not yet refreshed).
 #[inline]
@@ -4121,7 +4136,6 @@ pub fn cached_wall_secs() -> u32 {
 // - `struct block_device`: Block device instance
 // - `struct request_queue`: Request queue
 // - `struct bio`: I/O descriptor
-
 
 impl GenDisk {
     /// Create new block device
@@ -4228,6 +4242,7 @@ impl GenDisk {
 }
 
 
+
 /// Kick every registered disk whose transport may hold quietly-submitted
 /// chains (rung4 prep move 2): the block layer's drain/recovery paths
 /// call this INSTEAD of naming any driver — each registered disk's
@@ -4245,7 +4260,6 @@ pub fn kick_all_pending_disks() {
         }
     }
 }
-
 
 impl BlockDeviceManager {
     const fn new() -> Self {
@@ -4309,7 +4323,6 @@ impl BlockDeviceManager {
     }
 }
 
-
 pub fn blkdev_read_async(
     disk: &'static GenDisk,
     sector: u64,
@@ -4360,6 +4373,7 @@ pub fn blkdev_read_async(
 }
 
 static BLOCK_MANAGER: BlockDeviceManager = BlockDeviceManager::new();
+
 
 /// Submit an async block write. Returns immediately; completion is signaled
 /// later via interrupt.
@@ -4429,6 +4443,7 @@ pub fn blkdev_write_async(
     }
 }
 
+
 /// Submit a fused async scatter-gather READ: ONE device request covering
 /// the segments' combined sector range starting at `sector`. This is the
 /// merge endpoint the batch layers call after fusing device-adjacent
@@ -4484,6 +4499,7 @@ pub fn blkdev_read_async_sg(
         }
     }
 }
+
 
 /// Submit a fused async scatter-gather WRITE — the merged form of
 /// [`blkdev_write_async`]. Every segment is a DMA SOURCE under the same
@@ -4596,6 +4612,7 @@ pub fn submit_request(disk: &GenDisk, req: &mut Request) -> i32 {
     ret
 }
 
+
 /// The rwbs column of the block events: the transfer direction only
 /// (the reference's sync/meta bits have no counterpart here — Rux
 /// merges no requests and passes no write hints).
@@ -4677,7 +4694,9 @@ pub fn blkdev_write(disk: &'static GenDisk, sector: u64, buf: &[u8]) -> Result<u
 // Rux has no request merging, no discards and no separate flush path,
 // so those columns report zero; the read/write/sector/time columns are
 // real.
+
 static STATS: Spinlock<Vec<Entry>> = Spinlock::new(Vec::new());
+
 
 /// Register a device so it shows up in /proc/diskstats.
 pub fn register_device(major: u32, minor: u32, name: &str) {
@@ -4699,6 +4718,7 @@ pub fn register_device(major: u32, minor: u32, name: &str) {
         ms_doing_io: AtomicU64::new(0),
     });
 }
+
 
 /// Count one completed I/O.
 ///
@@ -4725,6 +4745,7 @@ pub fn note_io(major: u32, minor: u32, is_write: bool, sectors: u64, elapsed_ns:
     entry.ms_doing_io.fetch_add(ms, Ordering::Relaxed);
 }
 
+
 /// One I/O in flight (Linux's "I/Os in progress" column).
 pub fn note_start(major: u32, minor: u32) {
     let stats = STATS.lock();
@@ -4733,6 +4754,7 @@ pub fn note_start(major: u32, minor: u32) {
     }
 }
 
+
 /// The I/O finished.
 pub fn note_end(major: u32, minor: u32) {
     let stats = STATS.lock();
@@ -4740,6 +4762,7 @@ pub fn note_end(major: u32, minor: u32) {
         entry.io_in_progress.fetch_sub(1, Ordering::Relaxed);
     }
 }
+
 
 /// A snapshot of every device's counters.
 pub fn snapshot() -> Vec<DiskStat> {
@@ -4767,6 +4790,7 @@ pub fn snapshot() -> Vec<DiskStat> {
 // PCI configuration space access layer
 //
 // Implements PCI configuration space access and device enumeration
+
 /// PCI configuration space register offsets
 pub mod offset {
     pub const VENDOR_ID: u8 = 0x00;
@@ -4800,6 +4824,7 @@ pub mod offset {
     pub const MAX_LAT: u8 = 0x3F;
 }
 
+
 /// PCI command register bits
 pub mod command {
     pub const IO_SPACE: u16 = 0x0001;
@@ -4813,16 +4838,6 @@ pub mod command {
     pub const FAST_BACK_TO_BACK: u16 = 0x0100;
     pub const INT_DISABLE: u16 = 0x0400;
 }
-
-/// PCI status register bits
-pub mod pci_status {
-    pub const CAPABILITIES_LIST: u16 = 0x0010;
-    pub const IRQ_STATUS: u16 = 0x0008;
-    pub const CAPABILITIES_LIST_66MHZ: u16 = 0x0200;
-    pub const FAST_BACK_TO_BACK: u16 = 0x0080;
-    pub const DEVSEL_TIMING: u16 = 0x0600;
-}
-
 
 impl PCIBAR {
     pub const fn empty() -> Self {
@@ -4842,6 +4857,7 @@ impl PCIBAR {
 }
 
 
+
 /// Translate an ECAM window address to the VA the kernel dereferences.
 /// riscv64: the identity ECAM window (0x30000000+) is cloned into every
 /// user root where a MAP_FIXED user mapping may replace it — all config
@@ -4851,10 +4867,12 @@ impl PCIBAR {
 pub fn ecam_va(ecam_addr: u64) -> u64 {
     crate::arch::mm::memory_layout::mmio_alias(ecam_addr)
 }
+
 #[cfg(feature = "x86_64")]
 pub fn ecam_va(ecam_addr: u64) -> u64 {
     ecam_addr
 }
+
 /// aarch64: same alias discipline as riscv64 (the low ECAM window must
 /// never be dereferenced from a context whose root a user MAP_FIXED can
 /// replace; the permanent kernel-half alias carries all config access).
@@ -5150,10 +5168,12 @@ impl PCIConfig {
     }
 }
 
+
 /// Known vendor IDs
 pub mod vendor {
     pub const RED_HAT: u16 = 0x1AF4;
 }
+
 
 /// VirtIO device IDs (PCI)
 ///
@@ -5181,33 +5201,14 @@ pub mod virtio_device {
     pub const VIRTIO_INPUT: u16 = 0x1052;
 }
 
+
 /// RISC-V PCIe ECAM base address
 #[cfg(feature = "riscv64")]
 pub const RISCV_PCIE_ECAM_BASE: u64 = 0x30000000;
 
+
 /// PCIe ECAM configuration space size
 pub const PCIE_ECAM_SIZE: u64 = 0x1000;
-
-/// Scan the PCIe ECAM space and return the ECAM address of every function
-/// whose vendor matches `vendor` and whose device id is in `device_ids`.
-///
-/// ECAM layout: addr = ECAM | bus<<20 | dev<<15 | fn<<12, so the per-slot
-/// stride is 0x8000 and each slot carries 8 functions. The driver-local
-/// scans previously walked the space with a bare 0x1000 stride — they read
-/// the FUNCTION bits as device numbers, hiding every slot >= 4 (review
-/// BUG "PCI 探测步长 0x1000 错"). All probe paths now share this helper.
-///
-/// Buses 0..8 are covered (bounded by the kernel's 8MB ECAM mapping):
-/// boot devices live on bus 0, while devices hot-added behind a
-/// pcie-root-port (U4 rescan) land on bus 1+. Absent functions read
-/// vendor 0xFFFF and are skipped.
-
-/// The arch ECAM base the walker uses (riscv64 virt: 0x30000000; x86_64
-/// q35 MMCONFIG: 0xb0000000). Exposed for BDF derivations from a
-/// function's config-space address (see drm::init_drm).
-pub fn ecam_base() -> u64 {
-    crate::arch::mm::memory_layout::PCIE_ECAM_BASE
-}
 
 pub fn find_ecam_devices(vendor: u16, device_ids: &[u16]) -> alloc::vec::Vec<u64> {
     {
@@ -5243,73 +5244,6 @@ pub fn find_ecam_devices(vendor: u16, device_ids: &[u16]) -> alloc::vec::Vec<u64
         found
     }
 }
-
-/// Enumerate VirtIO devices on PCI bus
-///
-/// # Returns
-/// Number of VirtIO devices found
-pub fn enumerate_virtio_devices() -> usize {
-    #[cfg(feature = "riscv64")]
-    {
-        let mut device_count = 0;
-
-        // RISC-V: Scan PCIe ECAM space. ECAM layout is
-        //   addr = ECAM | bus << 20 | dev << 15 | fn << 12
-        // so the stride must be 0x8000 (per device) and all 8 functions
-        // of each slot must be probed — the old 0x1000 stride scanned the
-        // FUNCTION bits as device numbers, hiding every device at slot >= 4
-        // and reporting slots 8x too large (review DRIV NEW-1).
-        const MAX_SLOTS: u8 = 32;
-        const FUNCTIONS_PER_SLOT: u64 = 8;
-
-        for slot in 0..MAX_SLOTS {
-            for func in 0..FUNCTIONS_PER_SLOT {
-                let ecam_addr = RISCV_PCIE_ECAM_BASE
-                    + (slot as u64 * 0x8000)
-                    + (func * PCIE_ECAM_SIZE);
-                let config = PCIConfig::new_at_ecam(ecam_addr);
-
-                let vendor_id = config.vendor_id();
-                let device_id = config.device_id();
-
-                // Check if device exists
-                if vendor_id == 0xFFFF {
-                    continue;
-                }
-
-                // Check if VirtIO device (Red Hat)
-                if vendor_id == vendor::RED_HAT {
-                    // Identify VirtIO device type
-                    match device_id {
-                        virtio_device::VIRTIO_BLK
-                        | virtio_device::VIRTIO_BLK_MODERN
-                        | virtio_device::VIRTIO_NET
-                        | virtio_device::VIRTIO_NET_MODERN
-                        | virtio_device::VIRTIO_GPU
-                        | virtio_device::VIRTIO_INPUT => {
-                            device_count += 1;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        device_count
-    }
-
-    #[cfg(not(feature = "riscv64"))]
-    {
-        0
-    }
-}
-
-// ════════════════ virtio ══════════════════════════════
-// (was virtio/mod.rs)
-// VirtIO block device driver
-// SAFETY: VirtIOBlkDevice is only accessed from kernel context; internal Spinlocks
-// serialize all mutable access to shared fields.
-
 
 impl VirtIOBlkDevice {
     /// Create new VirtIO block device
@@ -5934,25 +5868,6 @@ impl VirtIOBlkDevice {
     }
 }
 
-/// Per-disk kick (rung4 prep move 2): resolves the disk's PCI slot from
-/// its private data and doorbells that queue if quietly-submitted
-/// chains are pending. Registered in VIRTIO_BLK_OPS.kick.
-fn virtio_blk_kick_op(disk: &super::types::GenDisk) {
-    // The registered private data is the slot index as a raw pointer
-    // (set_private_data(slot as *mut u8) — INV-BLKDEV-2/3).
-    let slot = disk.private_data.map(|p| p as usize).unwrap_or(usize::MAX);
-    pci_blk_kick(slot);
-}
-
-/// VirtIO block device operations
-static VIRTIO_BLK_OPS: BlockDeviceOps = BlockDeviceOps {
-    open: None,
-    release: None,
-    getgeo: None,
-    kick: Some(virtio_blk_kick_op),
-};
-
-// Async I/O methods (added in a separate impl block)
 impl VirtIOBlkDevice {
     // ========================================================================
     // Async I/O submission (fire-and-forget, completion via interrupt)
@@ -6252,9 +6167,11 @@ impl VirtIOBlkDevice {
     }
 }
 
+
 /// Global VirtIO block device (MMIO)
-static VIRTIO_BLK: crate::safety::slot::OnceSlot<VirtIOBlkDevice> =
+pub static VIRTIO_BLK: crate::safety::slot::OnceSlot<VirtIOBlkDevice> =
     crate::safety::slot::OnceSlot::new();
+
 
 /// Maximum number of PCI virtio-blk disks (OH boots six: updater/system/
 /// vendor/sys_prod/chip_prod/userdata as vda..vdf; two spare letters).
@@ -6284,6 +6201,7 @@ pub const MAX_PCI_BLK_DISKS: usize = 8;
 // chain sees it.
 // ============================================================================
 
+
 /// Size/align of the pooled io_buf (the R17-C header+resp block).
 pub(crate) const IO_BUF_LAYOUT: alloc::alloc::Layout =
     // 64/16 is valid: PROVEN at compile time here instead of
@@ -6296,8 +6214,8 @@ pub(crate) const IO_BUF_LAYOUT: alloc::alloc::Layout =
 /// Per-CPU pool depth cap. Deep enough to ride out bursty windows
 /// (a 64-request read window submits 64 chains from one CPU) without
 // unbounded retention; excess frees go to the heap.
-const IO_BUF_POOL_CAP: usize = 256;
 
+const IO_BUF_POOL_CAP: usize = 256;
 
 static IO_BUF_POOLS: [Spinlock<IoBufFreelist>; crate::config::MAX_CPUS] =
     [const {
@@ -6307,9 +6225,10 @@ static IO_BUF_POOLS: [Spinlock<IoBufFreelist>; crate::config::MAX_CPUS] =
         })
     }; crate::config::MAX_CPUS];
 
+
 /// Allocate one 64-byte io_buf: per-CPU pool first, heap on underflow.
 /// Returns null on heap OOM (callers already handle that shape).
-pub(crate) fn io_buf_alloc() -> *mut u8 {
+pub fn io_buf_alloc() -> *mut u8 {
     let cpu = crate::arch::cpu_id() as usize;
     if cpu < IO_BUF_POOLS.len() {
         let mut pl = IO_BUF_POOLS[cpu].lock_irqsave();
@@ -6326,11 +6245,12 @@ pub(crate) fn io_buf_alloc() -> *mut u8 {
     crate::drivers::r#unsafe::io_buf_heap_alloc()
 }
 
+
 /// Return one 64-byte io_buf: per-CPU pool while under the cap, heap
 /// beyond it. `p` must have come from `io_buf_alloc` (or an identical
 /// 64/16 heap allocation) and must be dead from the device's point of
 /// view (see the lifetime note above).
-pub(crate) fn io_buf_free(p: *mut u8) {
+pub fn io_buf_free(p: *mut u8) {
     let cpu = crate::arch::cpu_id() as usize;
     if cpu < IO_BUF_POOLS.len() {
         let mut pl = IO_BUF_POOLS[cpu].lock_irqsave();
@@ -6348,11 +6268,12 @@ pub(crate) fn io_buf_free(p: *mut u8) {
     crate::drivers::r#unsafe::io_buf_heap_dealloc(p);
 }
 
+
 /// Split one pooled 64-byte io_buf into its typed halves and
 /// initialize them (INV-SAFECALL-1: header at offset 0, response at
 /// +48 — the R17-C combined block; THE one audited carve edge for the
 /// pool shape; `io_buf` must come from `io_buf_alloc`).
-pub(crate) fn io_buf_init(
+pub fn io_buf_init(
     io_buf: *mut u8,
     type_: u32,
     sector: u64,
@@ -6363,11 +6284,12 @@ pub(crate) fn io_buf_init(
     crate::drivers::r#unsafe::io_buf_split_init(io_buf, type_, sector)
 }
 
+
 /// Release a pending entry's io block: the per-CPU pool when the layout
 /// is the pooled R17-C shape, the heap otherwise (INV-SAFECALL-1: the
 /// ONE audited free edge for the pending-walker family; `ptr`/`layout`
 /// come from a PendingIo the walker just retired).
-pub(crate) fn io_buf_release(ptr: *mut u8, layout: alloc::alloc::Layout) {
+pub fn io_buf_release(ptr: *mut u8, layout: alloc::alloc::Layout) {
     if ptr.is_null() {
         return; // tombstone shape: nothing was ever allocated
     }
@@ -6380,19 +6302,20 @@ pub(crate) fn io_buf_release(ptr: *mut u8, layout: alloc::alloc::Layout) {
     }
 }
 
+
 /// Deliver a pending entry's completion (INV-SAFECALL-1: the ONE
 /// audited deref edge; the delivering-protocol count taken under the
 /// table lock keeps the IoCompletion (and its waiter's stack) alive
 /// across the call).
 /// Mark a pending's completion as under delivery (the walker-vs-abandon
 /// handshake; same audited-deref discipline as [`deliver_completion`]).
-pub(crate) fn begin_delivery(completion: *mut crate::fs::types::IoCompletion) {
+pub fn begin_delivery(completion: *mut crate::fs::types::IoCompletion) {
     // SAFETY: the count protocol keeps the IoCompletion alive; callers
     // hold the pending-table lock that serializes the handshake.
     crate::drivers::r#unsafe::completion_begin_delivery(completion);
 }
 
-pub(crate) fn deliver_completion(
+pub fn deliver_completion(
     completion: *mut crate::fs::types::IoCompletion,
     status: i32,
     token: usize,
@@ -6401,23 +6324,26 @@ pub(crate) fn deliver_completion(
     crate::drivers::r#unsafe::completion_deliver(completion, status, token);
 }
 
+
 /// PCI virtio-blk devices (one per slot; slot 0 is the boot disk when the
 /// boot probe found PCI disks). Each slot owns its complete I/O engine:
 /// device, vring, BLK lock, sync wait queue, expected-used counter, pending
 /// table and unked counter — the singletons the pre-1b kernel had, per disk.
-static PCI_BLK_DEVICES: [crate::safety::slot::OnceSlot<super::types::VirtIOPCI>; MAX_PCI_BLK_DISKS] =
+pub static PCI_BLK_DEVICES: [crate::safety::slot::OnceSlot<super::types::VirtIOPCI>; MAX_PCI_BLK_DISKS] =
     [const { crate::safety::slot::OnceSlot::new() }; MAX_PCI_BLK_DISKS];
+
 
 /// Configured VirtQueues, one per PCI virtio-blk slot (mutable access
 /// requires the slot's BLK lock — see `get_pci_device_queue_mut_at`).
-static PCI_BLK_QUEUES: [crate::safety::slot::OnceSlot<VirtQueue>; MAX_PCI_BLK_DISKS] =
+pub static PCI_BLK_QUEUES: [crate::safety::slot::OnceSlot<VirtQueue>; MAX_PCI_BLK_DISKS] =
     [const { crate::safety::slot::OnceSlot::new() }; MAX_PCI_BLK_DISKS];
+
 
 /// Per-slot BLK lock: serializes all I/O operations on ONE disk (submit +
 /// pending-store under the lock, completion collection under the same
 /// lock). Disks never share a lock, and no path holds two disk locks
 /// nested (slot-loops take them strictly sequentially).
-pub(crate) static PCI_BLK_LOCKS: [Spinlock<()>; MAX_PCI_BLK_DISKS] =
+pub static PCI_BLK_LOCKS: [Spinlock<()>; MAX_PCI_BLK_DISKS] =
     [const { Spinlock::new(()) }; MAX_PCI_BLK_DISKS];
 
 // ============================================================================
@@ -6447,27 +6373,34 @@ pub(crate) static PCI_BLK_LOCKS: [Spinlock<()>; MAX_PCI_BLK_DISKS] =
 // older than 5 s.
 // ============================================================================
 
+
 /// Holder cpu + 1 (0 = free / mid-handoff), per slot.
 static PCI_BLK_HOLDER_CPU: [core::sync::atomic::AtomicUsize; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_PCI_BLK_DISKS];
+
 /// Holder pid (0 = unknown / early boot).
 static PCI_BLK_HOLDER_PID: [core::sync::atomic::AtomicU32; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; MAX_PCI_BLK_DISKS];
+
 /// Holder's acquire call site (return address into read/write/flush/
 /// submit/walker). 0 when unavailable.
 static PCI_BLK_HOLDER_RA: [core::sync::atomic::AtomicUsize; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_PCI_BLK_DISKS];
+
 /// Jiffies when the current holder acquired (0 = free). Saturating reads
 /// are fine: this is diagnostic state, never control flow.
 static PCI_BLK_HOLDER_AT: [core::sync::atomic::AtomicU64; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_PCI_BLK_DISKS];
+
 /// Context tag of the holder: bit 0 = in hardirq, bit 1 = in softirq.
 static PCI_BLK_HOLDER_CTX: [core::sync::atomic::AtomicU32; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; MAX_PCI_BLK_DISKS];
+
 /// Last jiffy each slot printed a contended-acquire forensics line
 /// (rate limit for the lock-free printer).
 static PCI_BLK_SPIN_PRINT_AT: [core::sync::atomic::AtomicU64; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_PCI_BLK_DISKS];
+
 
 /// Capture the caller's return address (the virtio acquire site) for
 /// holder forensics — same technique as spinlock.rs's
@@ -6493,6 +6426,7 @@ fn pci_blk_acquire_site() -> usize {
     ra
 }
 
+
 /// Lock-free console byte (the holder may be wedged holding printk's
 /// lock — same discipline as RawSpinlock::deadlock_warn).
 #[inline]
@@ -6501,6 +6435,7 @@ fn wedge_put(b: u8) {
     // from any context, including with interrupts disabled.
     crate::drivers::r#unsafe::wedge_console_put(b)
 }
+
 
 /// Lock-free hex printer (usize, no leading zeros beyond the top nibble
 /// set — keeps forensics lines short).
@@ -6522,6 +6457,7 @@ fn wedge_hex(mut v: usize) {
     }
 }
 
+
 /// Lock-free decimal printer (u64).
 fn wedge_dec(mut v: u64) {
     let mut buf = [0u8; 20];
@@ -6540,6 +6476,7 @@ fn wedge_dec(mut v: u64) {
         wedge_put(buf[n]);
     }
 }
+
 
 /// Print one contended-acquire forensics line through the lock-free
 /// console: who holds `slot`, since when, from which site — plus the
@@ -6613,7 +6550,6 @@ fn pci_blk_contended_forensics(slot: usize, waiter_site: usize) {
     wedge_put(b'\n');
 }
 
-
 impl PciBlkGuard {
     #[inline]
     fn arm(slot: usize, inner: SpinlockIrqGuard<'static, ()>, site: usize) -> Self {
@@ -6638,6 +6574,7 @@ impl PciBlkGuard {
 // every mutation of PCI_BLK_QUEUES[slot]'s queue — submit paths, the
 // completion walker, and set_pci_device_queue's one-time publication
 // all run under (or before any) holder of this lock.
+
 impl crate::safety::slot::ExclusivityProof for PciBlkGuard {}
 
 impl Drop for PciBlkGuard {
@@ -6648,6 +6585,7 @@ impl Drop for PciBlkGuard {
     }
 }
 
+
 /// Acquire `PCI_BLK_LOCKS[slot]` with holder forensics.
 ///
 /// Uncontended cost is one CAS (identical to lock_irqsave). When
@@ -6655,7 +6593,7 @@ impl Drop for PciBlkGuard {
 /// one rate-limited forensics line naming the current holder (lock-free
 /// console — printk may be wedged), then falls into the blocking
 /// acquire.
-pub(crate) fn pci_blk_lock(slot: usize) -> PciBlkGuard {
+pub fn pci_blk_lock(slot: usize) -> PciBlkGuard {
     // Same order of magnitude as RawSpinlock's DEADLOCK_WARN_ITERS: the
     // forensics line fires only when the wait has already outlived half
     // the budget AND the lock is still held — pathological contention,
@@ -6678,6 +6616,7 @@ pub(crate) fn pci_blk_lock(slot: usize) -> PciBlkGuard {
     }
     PciBlkGuard::arm(slot, PCI_BLK_LOCKS[slot].lock_irqsave(), site)
 }
+
 
 /// Bounded-try acquire for contexts that must NOT spin behind
 /// task-context lock holders (the Block softirq walker): returns None
@@ -6708,6 +6647,7 @@ pub(crate) fn pci_blk_lock_defer(slot: usize, tries: u32) -> Option<PciBlkGuard>
     }
     None
 }
+
 
 /// Per-jiffy holder watchdog (called from the Timer softirq via
 /// vw_lag_watchdog): any slot whose BLK lock has been continuously held
@@ -6758,13 +6698,16 @@ pub fn pci_blk_holder_watchdog(now: u64) {
     }
 }
 
+
 /// Per-slot wait queue for PCI VirtIO block I/O completion (interrupt-driven wakeup).
 static PCI_BLK_WAIT_QUEUES: [crate::process::types::WaitQueueHead; MAX_PCI_BLK_DISKS] =
     [const { crate::process::types::WaitQueueHead::new() }; MAX_PCI_BLK_DISKS];
 
+
 /// Wait queue for MMIO VirtIO block I/O completion (interrupt-driven wakeup)
-static VIRTIO_BLK_WAIT_QUEUE: crate::process::types::WaitQueueHead =
+pub static VIRTIO_BLK_WAIT_QUEUE: crate::process::types::WaitQueueHead =
     crate::process::types::WaitQueueHead::new();
+
 
 /// Global VirtIO MMIO block device expected used.idx (for tracking I/O completion status)
 /// Incremented each time a request is submitted under the queue lock.
@@ -6772,8 +6715,10 @@ static VIRTIO_BLK_WAIT_QUEUE: crate::process::types::WaitQueueHead =
 /// avoiding the race where two cores read the same queue.get_used() value.
 static VIRTIO_MMIO_EXPECTED_USED_IDX: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 
+
 /// Maximum number of in-flight async I/O requests per device.
 const MAX_PENDING_IO: usize = 16;
+
 
 
 
@@ -6782,8 +6727,10 @@ const MAX_PENDING_IO: usize = 16;
 static VIRTIO_MMIO_PENDING: Spinlock<[Option<PendingIo>; MAX_PENDING_IO]> =
     Spinlock::new([const { None }; MAX_PENDING_IO]);
 
+
 /// Last processed used index for async completions (MMIO).
 static VIRTIO_MMIO_LAST_PROCESSED: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+
 
 /// Used-ring entries on the MMIO device that matched no live pending
 /// (device-truthed walk — see the walker). Loud, rate-limited counter:
@@ -6791,17 +6738,20 @@ static VIRTIO_MMIO_LAST_PROCESSED: core::sync::atomic::AtomicU16 = core::sync::a
 static VIRTIO_MMIO_UNMATCHED_EVENTS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+
 /// Get current MMIO expected used index (call before submitting request, under queue lock)
 #[inline]
 fn get_mmio_expected_used_idx() -> u16 {
     VIRTIO_MMIO_EXPECTED_USED_IDX.load(core::sync::atomic::Ordering::Acquire)
 }
 
+
 /// Increment MMIO expected used index (call after submitting request, under queue lock)
 #[inline]
 fn increment_mmio_expected_used_idx() {
     VIRTIO_MMIO_EXPECTED_USED_IDX.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
+
 
 /// Publish a NULL-completion reservation ("tombstone") for a synchronous
 /// MMIO chain, mirroring the PCI path (`pci_publish_sync_chain`): the
@@ -6842,11 +6792,12 @@ fn mmio_publish_sync_tombstone(ordinal: u16, head_desc: u16) {
     });
 }
 
+
 /// Per-slot expected used.idx (for tracking I/O completion status).
 /// Incremented each time a request is submitted on that slot's queue
 /// (under the slot's BLK lock); each submitter reads the value before
 /// submit to know which used-ring slot to wait for.
-static PCI_BLK_EXPECTED_USED_IDX: [core::sync::atomic::AtomicU16; MAX_PCI_BLK_DISKS] =
+pub static PCI_BLK_EXPECTED_USED_IDX: [core::sync::atomic::AtomicU16; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicU16::new(0) }; MAX_PCI_BLK_DISKS];
 
 // ============================================================================
@@ -6878,11 +6829,13 @@ static PCI_BLK_EXPECTED_USED_IDX: [core::sync::atomic::AtomicU16; MAX_PCI_BLK_DI
 // (IoCompletion::complete and the two sync-queue wake_up_all sites).
 // ============================================================================
 
+
 /// Per-CPU depth of held virtio driver locks (debug nesting guard for
 /// INVARIANT VIRTIO-WQ-1). 0 on release builds.
 #[cfg(debug_assertions)]
 static VIRTIO_LOCK_DEPTH: [core::sync::atomic::AtomicUsize; crate::config::MAX_CPUS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; crate::config::MAX_CPUS];
+
 
 /// True while the current CPU holds any virtio driver lock (debug only).
 #[cfg(debug_assertions)]
@@ -6894,15 +6847,17 @@ pub fn virtio_lock_held() -> bool {
 }
 
 
+
 #[cfg(debug_assertions)]
 impl VirtioLockNest {
     #[inline]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let cpu = (crate::arch::smp::cpu_id() as usize).min(crate::config::MAX_CPUS - 1);
         VIRTIO_LOCK_DEPTH[cpu].fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         Self
     }
 }
+
 
 #[cfg(debug_assertions)]
 impl core::ops::Drop for VirtioLockNest {
@@ -6914,11 +6869,13 @@ impl core::ops::Drop for VirtioLockNest {
 }
 
 
+
 #[cfg(not(debug_assertions))]
 impl VirtioLockNest {
     #[inline]
-    pub(crate) fn new() -> Self { Self }
+    pub fn new() -> Self { Self }
 }
+
 
 /// Panic-at-the-violation-point check for INVARIANT VIRTIO-WQ-1 (debug
 /// builds only): callers must not be inside a virtio driver-lock critical
@@ -6947,16 +6904,19 @@ pub fn assert_no_virtio_lock(what: &str) {
 // same fire-and-forget read path the MMIO device already had.
 // ============================================================================
 
+
 /// Pending async I/O slots for the PCI VirtIO block device.
 /// Must exceed the maximum in-flight chains (queue_size / 3 descriptors);
 /// QEMU's virtio-blk-pci default queue size is 128 → 41 chains max.
-pub(crate) const MAX_PENDING_IO_PCI: usize = 64;
+pub const MAX_PENDING_IO_PCI: usize = 64;
+
 
 /// Upper bound on data segments in one SG chain. Well under QEMU's
 /// seg_max (queue_size - 2; 254 on a 256-deep queue) and keeps a fused
 /// chain's descriptor footprint (N+2) modest so the descs_held budget
 /// rarely binds. Callers split larger groups.
 pub const MAX_SG_SEGS_PER_CHAIN: usize = 16;
+
 
 
 /// Pending async I/O requests for the PCI VirtIO block device.
@@ -7015,15 +6975,18 @@ pub const MAX_SG_SEGS_PER_CHAIN: usize = 16;
 pub(crate) static PCI_BLK_PENDING: [Spinlock<[Option<PendingIo>; MAX_PENDING_IO_PCI]>; MAX_PCI_BLK_DISKS] =
     [const { Spinlock::new([const { None }; MAX_PENDING_IO_PCI]) }; MAX_PCI_BLK_DISKS];
 
+
 /// Last used-ring index processed by the async completion walker, per slot.
 static PCI_BLK_PENDING_LAST: [core::sync::atomic::AtomicU16; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicU16::new(0) }; MAX_PCI_BLK_DISKS];
 
+
 /// Chains published to a slot's avail ring since the last device kick.
 /// Batch submitters publish quietly and the waiter kicks once — see
 /// pci_submit_data_async.
-static PCI_BLK_UNKICKED: [core::sync::atomic::AtomicUsize; MAX_PCI_BLK_DISKS] =
+pub static PCI_BLK_UNKICKED: [core::sync::atomic::AtomicUsize; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_PCI_BLK_DISKS];
+
 
 /// Kick the PCI virtio-blk disk in `slot` if any quietly-submitted chains
 /// are pending. Callers must invoke this BEFORE sleeping on an async
@@ -7040,19 +7003,6 @@ pub fn pci_blk_kick(slot: usize) {
     }
 }
 
-/// Kick EVERY PCI virtio-blk disk with quietly-submitted chains. For
-/// disk-agnostic recovery paths (batch drains, lost-completion
-/// compensation) where the owning disk is not known; notify() on an idle
-/// queue is a harmless MMIO write.
-pub fn pci_blk_kick_all() {
-    for slot in 0..MAX_PCI_BLK_DISKS {
-        if PCI_BLK_UNKICKED[slot].swap(0, core::sync::atomic::Ordering::AcqRel) > 0 {
-            if let Some(q) = get_pci_device_queue_at(slot) {
-                q.notify();
-            }
-        }
-    }
-}
 
 /// True if the descriptor windows of two chains share any descriptor.
 /// Chain A occupies [a, a+la) and chain B [b, b+lb), both mod q. The
@@ -7067,12 +7017,14 @@ fn chain_windows_overlap_len(a: u32, la: u32, b: u32, lb: u32, q: u32) -> bool {
     d < la as i64 || (q as i64 - d) < lb as i64
 }
 
+
 /// True if the 3-descriptor windows of two chains (heads `a` and `b` on a
 /// queue of `q` descriptors) share any descriptor. Chains always occupy
 /// [head, head+1, head+2] consecutively (header/data/resp).
 fn chain_windows_overlap(a: u32, b: u32, q: u32) -> bool {
     chain_windows_overlap_len(a, 3, b, 3, q)
 }
+
 
 /// Check that a chain CAN be published to the pending table: its ordinal
 /// slot must be free and its descriptor window [head, head+2] must not
@@ -7105,6 +7057,7 @@ fn chain_windows_overlap(a: u32, b: u32, q: u32) -> bool {
 pub fn pci_pending_slot_reservable(disk: usize, queue_size: u32, ordinal: u16, head_desc: u16) -> bool {
     pci_pending_slot_reservable_len(disk, queue_size, ordinal, head_desc, 3)
 }
+
 
 /// Length-aware reservation check (SG chains): the candidate occupies
 /// [head_desc, head_desc+n_descs) mod queue_size; every live entry's own
@@ -7142,6 +7095,7 @@ pub fn pci_pending_slot_reservable_len(
         None => false,
     })
 }
+
 
 /// Publish a NULL-completion reservation ("tombstone") for a synchronous
 /// PCI chain (read_block_once / write_block_once / flush_block_once), at
@@ -7198,6 +7152,7 @@ pub fn pci_publish_sync_chain(disk: usize, queue_size: u32, ordinal: u16, head_d
     }
 }
 
+
 /// Flag a synchronous chain's tombstone as timed out.
 ///
 /// Called by read_block_once / write_block_once / flush_block_once when
@@ -7220,6 +7175,7 @@ pub fn pci_flag_sync_tombstone_timed_out(disk: usize, ordinal: u16) {
         }
     }
 }
+
 
 /// Abandon in-flight async I/O bound to one IoCompletion pointer.
 ///
@@ -7375,387 +7331,6 @@ pub fn abandon_pending_completion(
     abandoned
 }
 
-/// Submit an async data chain (read or write per `is_write`) on the PCI
-/// VirtIO block device (no waiting). Single-segment form; see
-/// `pci_submit_data_async_sg` for the scatter-gather form and the shared
-/// design notes.
-///
-/// The DMA-stability contract (`data_ptr` valid until the completion
-/// fires, unmodified for writes) is the registered-fn contract documented
-/// at the blkdev edge (INV-BLKDEV-2) and on the segment form below.
-fn pci_submit_data_async(
-    disk: &super::types::GenDisk,
-    sector: u64,
-    data_ptr: *mut u8,
-    data_len: usize,
-    is_write: bool,
-    completion: &crate::fs::types::IoCompletion,
-) -> Result<(), i32> {
-    pci_submit_data_async_sg(
-        disk,
-        sector,
-        &[crate::drivers::types::DmaSeg { ptr: data_ptr, len: data_len }],
-        is_write,
-        completion,
-    )
-}
-
-/// Submit an async SCATTER-GATHER data chain on the PCI VirtIO block
-/// device (no waiting) — the virtio-blk driver's `blk_rq_map_sg` shape:
-/// ONE request header (one starting sector), N data descriptors forming
-/// the request's scatter list, one response descriptor. The segments must
-/// cover ONE device-contiguous sector range [sector, sector + total/512);
-/// their MEMORY may be discontiguous (physically-separate buffers). This
-/// is the blk-merge.c front/back-merge endpoint: a 1 MiB read fused from
-/// four 256 KiB spans becomes one descriptor chain and one device round
-/// trip instead of four serialized ones.
-///
-/// The direction parameterizes exactly three things: the request type
-/// (T_IN/T_OUT), the data descriptors' F_WRITE bit (set for reads — the
-/// device writes the buffers; clear for writes — the device READS the
-/// buffers), and the pending's is_write trace bit. Everything else is
-/// direction-neutral.
-///
-/// Walker compatibility is unchanged: an SG chain is still ONE chain —
-/// one head descriptor, one submission ordinal, one pending-table entry,
-/// one used-ring entry matched by head id. `n_descs` (N+2) is carried in
-/// the pending so the window-overlap check and the descs_held budget see
-/// the chain's real footprint.
-///
-/// The segments' DMA-stability contract (valid until the completion
-/// fires, unmodified for writes) rides INV-BLKDEV-2 from the blkdev
-/// registration edge.
-fn pci_submit_data_async_sg(
-    disk: &super::types::GenDisk,
-    sector: u64,
-    segs: &[super::types::DmaSeg],
-    is_write: bool,
-    completion: &crate::fs::types::IoCompletion,
-) -> Result<(), i32> {
-
-
-    // Route to the disk's own slot: register_pci_gen_disk stashes the
-    // slot index in GenDisk.private_data.
-    let slot = disk.private_data.map(|p| p as usize).unwrap_or(0);
-    if slot >= MAX_PCI_BLK_DISKS
-        || !PCI_BLK_READY[slot].load(core::sync::atomic::Ordering::Acquire)
-    {
-        return Err(-5); // EIO
-    }
-    if segs.is_empty() {
-        return Err(-22); // EINVAL — caller must cap group size
-    }
-    {
-        // Chain footprint vs the negotiated ring depth (header + data
-        // + response). MAX_SG_SEGS_PER_CHAIN is the fusion lanes'
-        // conservative default, not the device limit.
-        let (seg_max, _) = pci_blk_sg_limits(slot);
-        if segs.len() > seg_max {
-            return Err(-22); // caller must split
-        }
-    }
-    let mut data_len_total: usize = 0;
-    for s in segs {
-        if s.len == 0 || s.len % 512 != 0 {
-            return Err(-22); // segments must be whole sectors
-        }
-        data_len_total = data_len_total.saturating_add(s.len);
-    }
-
-    // One 64-byte block carries header (offset 0) + response (offset 48) —
-    // the same R17-C combined allocation the sync path uses. SUBMIT-2X:
-    // popped from the per-CPU io_buf pool (no global-allocator lock on
-    // the submit path).
-    let io_buf = io_buf_alloc();
-    if io_buf.is_null() {
-        return Err(-12); // ENOMEM
-    }
-    let io_layout = alloc::alloc::Layout::from_size_align(64, 16).unwrap();
-    // INV-SAFECALL: typed split+init of the pooled R17-C block.
-    let (header_ptr, resp_ptr) = io_buf_init(
-        io_buf,
-        if is_write {
-            req_type::VIRTIO_BLK_T_OUT
-        } else {
-            req_type::VIRTIO_BLK_T_IN
-        },
-        sector,
-    );
-
-    const VIRTQ_DESC_F_NEXT: u16 = 1;
-    const VIRTQ_DESC_F_WRITE: u16 = 2;
-
-    let header_phys = crate::arch::mm::virt_to_phys(
-        crate::arch::mm::VirtAddr::new(header_ptr as u64),
-    ).0;
-    let resp_phys = crate::arch::mm::virt_to_phys(
-        crate::arch::mm::VirtAddr::new(resp_ptr as u64),
-    ).0;
-
-    // Submission attempts. "Walker lag" (ordinal slot still occupied or
-    // descriptor window overlapping a live entry) and a full in-flight
-    // guard are both SOFT conditions: the completion walker retires
-    // finished entries as soon as it runs, so the right response is to
-    // drop every lock, kick + drain once, and try again — NOT to burn
-    // descriptor windows or fail outright (the old design converted
-    // Block-softirq starvation into permanent submission failure, and
-    // the sync-read fallback storm that followed piled waiters onto the
-    // sync wait queue). The steady state never enters the retry path.
-    let mut submitted = false;
-    // Safety kick deferred OUT of the BLK critical section: notify() is
-    // an MMIO write (VM exit under KVM) and must never run under the
-    // irqsave lock (the b125 wedge hunt — see PCI_BLK_LOCKS forensics).
-    let mut kick_after_release = false;
-    for _attempt in 0..3 {
-        let mut lagging = false;
-        {
-            // The BLK lock is held across submit + pending-store so the
-            // completion walker (Block softirq, same lock) can never
-            // observe the used-ring advance before the pending entry is
-            // published — the lost-completion race documented on the MMIO
-            // path.
-            let _guard = pci_blk_lock(slot);
-            let _nest = VirtioLockNest::new();
-
-            let virt_queue = match get_pci_device_queue_mut_at(slot, &_guard) {
-                Some(q) => q,
-                None => {
-                    // io_buf is unreferenced; no chain was built for it.
-                    io_buf_free(io_buf);
-                    return Err(-5);
-                }
-            };
-            let q = virt_queue.queue_size as u32;
-            let n_descs = (segs.len() + 2) as u16;
-            if q < n_descs as u32 {
-                // Queue too small for this chain (never on QEMU's 256-deep
-                // blk queues); caller falls back to per-span chains.
-                io_buf_free(io_buf);
-                return Err(-22);
-            }
-
-            // The whole chain occupies [head, head+n_descs) — one
-            // free-running reservation (consecutive by construction under
-            // the BLK lock).
-            let header_desc_idx = match virt_queue.alloc_desc_run(n_descs) {
-                Some(h) => h,
-                None => {
-                    // In-flight/held guard exhausted. Draining completions
-                    // advances the used ring and lowers the guard, so
-                    // retry after the drain below; the burned descriptor
-                    // ids are harmless (free-running counter, nothing
-                    // submitted through them).
-                    lagging = true;
-                    0
-                }
-            };
-
-            if !lagging {
-                // Ordinal slot BEFORE submit: every chain — async or
-                // synchronous — takes one submission ordinal and
-                // publishes at `ordinal % MAX_PENDING_IO_PCI`; the
-                // walker's positional fast path expects it there.
-                let prev_expected = get_expected_used_idx_at(slot);
-                if !pci_pending_slot_reservable_len(
-                    slot, q, prev_expected, header_desc_idx, n_descs,
-                ) {
-                    // Walker lag: retry after drain below.
-                    lagging = true;
-                } else {
-                    virt_queue.set_desc(header_desc_idx, header_phys,
-                        core::mem::size_of::<VirtIOBlkReqHeader>() as u32,
-                        VIRTQ_DESC_F_NEXT, (header_desc_idx + 1) % virt_queue.queue_size);
-                    // Data descriptors: one per segment. Direction: a
-                    // WRITE's data descriptors have NO VIRTQ_DESC_F_WRITE —
-                    // the device READS the buffers (they are the DMA
-                    // source; the write-batch contract keeps them stable
-                    // until completion).
-                    for (i, seg) in segs.iter().enumerate() {
-                        let di = (header_desc_idx + 1 + i as u16) % virt_queue.queue_size;
-                        let next = (di + 1) % virt_queue.queue_size;
-                        let seg_phys = crate::arch::mm::virt_to_phys(
-                            crate::arch::mm::VirtAddr::new(seg.ptr as u64),
-                        ).0;
-                        virt_queue.set_desc(di, seg_phys, seg.len as u32,
-                            if is_write { VIRTQ_DESC_F_NEXT } else { VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT },
-                            next);
-                    }
-                    let resp_desc_idx = (header_desc_idx + 1 + segs.len() as u16) % virt_queue.queue_size;
-                    virt_queue.set_desc(resp_desc_idx, resp_phys,
-                        core::mem::size_of::<VirtIOBlkResp>() as u32,
-                        VIRTQ_DESC_F_WRITE, 0);
-
-                    // Batch submission discipline: publish quietly and
-                    // count. Every notify is an MMIO trap (device
-                    // emulation under TCG, ~hundreds of µs), so a
-                    // 128-block read-ahead window kicks once
-                    // (pci_blk_kick from the waiter) instead of 128
-                    // times. The bound below is a safety kick: past it
-                    // the virtqueue is nearly exhausted anyway and a
-                    // lost waiter must never depend on someone else's
-                    // kick. Deferred to after the lock release — the
-                    // MMIO write never runs under the BLK lock.
-                    virt_queue.submit_quiet(header_desc_idx);
-                    // Keep the submission counter aligned with the used
-                    // ring: the walker's positional fast path maps
-                    // used-ring entry i to slot i % MAX_PENDING_IO_PCI.
-                    increment_expected_used_idx_at(slot);
-                    let unkicked = PCI_BLK_UNKICKED[slot].fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
-                    if unkicked >= 32 {
-                        PCI_BLK_UNKICKED[slot].store(0, core::sync::atomic::Ordering::Release);
-                        kick_after_release = true;
-                    }
-
-                    // Publish the pending entry at its ordinal slot,
-                    // carrying the chain's head descriptor id for
-                    // device-truthed matching. The BLK lock is still
-                    // held, so the completion walker (same lock) cannot
-                    // observe the used-ring advance before this entry is
-                    // visible — no matter how fast the device completes.
-                    // SUBMIT-2X: that same BLK lock serializes every
-                    // pending-table access, so the store itself needs no
-                    // second table lock (was one of the 5 per-submit
-                    // acquisitions).
-                    // SAFETY: BLK lock held (the _guard above).
-                    let table = crate::drivers::r#unsafe::pci_pending_table_mut(slot);
-                    table[prev_expected as usize % MAX_PENDING_IO_PCI] = Some(PendingIo {
-                        completion: completion as *const _ as *mut _,
-                        resp_ptr: resp_ptr as *mut u8,
-                        resp_layout: io_layout,
-                        header_ptr: header_ptr as *mut u8,
-                        header_layout: io_layout,
-                        head_desc: header_desc_idx as u32,
-                        ordinal: prev_expected,
-                        timed_out: false,
-                        // Zero-serve guard: the walker stamps this into the
-                        // delivered completion; bread_wait verifies it. The
-                        // FIRST segment's pointer is the group's token (the
-                        // caller's expect-value is the fused range's first
-                        // buffer).
-                        data_ptr: segs[0].ptr as usize,
-                        is_write,
-                        // block:block_rq_complete geometry for the walker.
-                        trace_dev: (((*disk).major << 20) | (*disk).first_minor) as u32,
-                        trace_sector: sector,
-                        trace_nr_sector: (data_len_total / 512) as u32,
-                        n_descs,
-                    });
-                    // SG budget: the chain holds n_descs descriptors until
-                    // the walker consumes its used-ring entry.
-                    virt_queue.hold_descs(n_descs);
-
-                    submitted = true;
-                }
-            }
-        }
-
-        if submitted {
-            // Safety kick outside every virtio lock (see above).
-            if kick_after_release {
-                if let Some(q) = get_pci_device_queue_at(slot) {
-                    q.notify();
-                }
-            }
-            return Ok(());
-        }
-        if !lagging {
-            break;
-        }
-        // Outside every virtio lock: kick the device and run the walker
-        // once so finished entries retire and slots/windows free up.
-        pci_blk_kick(slot);
-        pci_process_async_completions_slot(slot);
-    }
-
-    // Still lagging after the retries — fail; the caller (bread_async)
-    // falls back to a synchronous read, which is correct if slower.
-    // No chain was ever built from io_buf (every attempt bailed before
-    // submit), so it is dead from the device's point of view.
-    io_buf_free(io_buf);
-    Err(-5)
-}
-
-/// Static wrapper matching GenDisk's `async_read_fn` signature for the PCI
-/// disk (INV-BLKDEV-2: called only for the registered PCI GenDisk; `buf`
-/// stays a valid DMA target until the completion fires).
-fn pci_async_read_fn(
-    disk: &super::types::GenDisk,
-    sector: u64,
-    buf: &mut [u8],
-    completion: &crate::fs::types::IoCompletion,
-) -> i32 {
-    match pci_submit_data_async(disk, sector, buf.as_mut_ptr(), buf.len(), false, completion) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-/// Submit an async write on the PCI VirtIO block device (no waiting) — the
-/// plugged-write primitive's device side. Mirrors the async read end to end
-/// (quiet submit, ordinal slot + descriptor-window reservation, pending
-/// publish under the BLK lock); the only direction-specific deltas are in
-/// `pci_submit_data_async` (T_OUT header, no F_WRITE on the data descriptor).
-///
-/// `buf` is the DMA SOURCE: it must remain valid and unmodified until the
-/// completion fires. Callers that cannot promise that submit from a private
-/// copy (bio's WriteBatch does).
-///
-/// The write's DMA-source stability contract rides INV-BLKDEV-2.
-fn pci_submit_write_async(
-    disk: &super::types::GenDisk,
-    sector: u64,
-    buf: &[u8],
-    completion: &crate::fs::types::IoCompletion,
-) -> Result<(), i32> {
-    pci_submit_data_async(disk, sector, buf.as_ptr() as *mut u8, buf.len(), true, completion)
-}
-
-/// Static wrapper matching GenDisk's `async_write_fn` signature for the PCI
-/// disk (INV-BLKDEV-2: called only for the registered PCI GenDisk; `buf`
-/// is a stable DMA source until the completion fires).
-fn pci_async_write_fn(
-    disk: &super::types::GenDisk,
-    sector: u64,
-    buf: &[u8],
-    completion: &crate::fs::types::IoCompletion,
-) -> i32 {
-    match pci_submit_write_async(disk, sector, buf, completion) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-/// Static wrapper matching GenDisk's `async_read_sg_fn` signature: one
-/// fused multi-segment READ chain covering the segments' contiguous
-/// sector range (INV-BLKDEV-2: every segment stays a valid DMA target
-/// until the completion fires).
-fn pci_async_read_sg_fn(
-    disk: &super::types::GenDisk,
-    sector: u64,
-    segs: &[super::types::DmaSeg],
-    completion: &crate::fs::types::IoCompletion,
-) -> i32 {
-    match pci_submit_data_async_sg(disk, sector, segs, false, completion) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-/// Static wrapper matching GenDisk's `async_write_sg_fn` signature: one
-/// fused multi-segment WRITE chain (INV-BLKDEV-2: every segment is a DMA
-/// source that must stay valid and unmodified until the completion
-/// fires).
-fn pci_async_write_sg_fn(
-    disk: &super::types::GenDisk,
-    sector: u64,
-    segs: &[super::types::DmaSeg],
-    completion: &crate::fs::types::IoCompletion,
-) -> i32 {
-    match pci_submit_data_async_sg(disk, sector, segs, true, completion) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
 
 /// Out-of-order completion instrumentation: counts used-ring entries whose
 /// head descriptor id does NOT match the pending published at the entry's
@@ -7768,6 +7343,7 @@ fn pci_async_write_sg_fn(
 /// in ordinary serial logs without flooding.
 static VIRTIO_PCI_REORDER_EVENTS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
 
 /// Used-ring entries the walker consumed that matched NO live pending
 /// (neither positionally nor by head_desc). Under the ordinal+window
@@ -7783,18 +7359,23 @@ static VIRTIO_PCI_UNMATCHED_EVENTS: core::sync::atomic::AtomicU64 =
 // completion walker last took, how many PCI IRQs actually fired per disk,
 // and a timer-cadence watchdog that prints the full ring/walker state the
 // moment PENDING_LAST lags the used ring with no scheduled consumer.
+
 pub static VW_IRQS: [core::sync::atomic::AtomicU64; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_PCI_BLK_DISKS];
+
 pub static VW_WALKS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
 /// Exit-kind tally: 0=fast-path caught up, 1=loop caught up,
 /// 2=watermark moved by other, 3=budget exhaustion (re-armed),
 /// 4=collected==0 (loop re-check).
 pub static VW_EXITS: [core::sync::atomic::AtomicU64; 5] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// Jiffy when the walker last exited WITH residual lag (0 = never).
 pub static VW_LAST_LAG_EXIT_AT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
 /// Times the softirq-context walker DEFERRED its BLK-lock acquire to
 /// task-context holders (the kvm-r1 starvation mitigation — see
 /// pci_blk_lock_defer). Steady state: zero; a burst during storms is
@@ -7802,6 +7383,7 @@ pub static VW_LAST_LAG_EXIT_AT: core::sync::atomic::AtomicU64 =
 /// signal.
 pub static VW_LOCK_DEFERS: [core::sync::atomic::AtomicU64; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_PCI_BLK_DISKS];
+
 
 #[inline]
 fn vw_exit(kind: usize, lag: bool) {
@@ -7813,6 +7395,7 @@ fn vw_exit(kind: usize, lag: bool) {
         );
     }
 }
+
 
 /// On-demand VW forensic report (called from waiter deadline paths and
 /// the DUMP! handler — contexts that run even when timers die).
@@ -7878,15 +7461,18 @@ pub fn vw_report(tag: &str) {
     }
 }
 
+
 /// x86 INTx Block-service delivery counter (the fn-pointer registry has
 /// no slot identity — see intx_blk_service). Printed by VW-SNAP.
 pub static VW_BLK_INTX: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+
 /// Increment the x86 INTx delivery counter (intx_blk_service).
 pub fn vw_blk_intx_bump() {
     VW_BLK_INTX.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
 }
+
 
 
 /// x86_64 IDT vector carrying virtio-blk MSI-X completions (DIO-CONC).
@@ -7895,6 +7481,7 @@ pub fn vw_blk_intx_bump() {
 /// trap.S's stub, programmed into every virtio-blk function's MSI-X
 /// table entry 0 by the PCI probe.
 pub const MSIX_BLK_VECTOR: u8 = 0x81;
+
 
 /// MSI-X completion service for the virtio-blk disks (hard-IRQ context,
 /// vector MSIX_BLK_VECTOR). Runs the per-disk completion walker inline —
@@ -7910,6 +7497,7 @@ pub fn msix_blk_isr() {
         }
     }
 }
+
 
 
 /// One-line direct-console virtio ring snapshot (VW-SNAP): the same
@@ -7982,6 +7570,7 @@ pub fn vw_snap_direct() {
     }
     putchar(b'\n');
 }
+
 
 /// Timer-cadence lag watchdog: called once per jiffy from the Timer
 /// softirq (the context that keeps running when everything else wedges).
@@ -8082,6 +7671,7 @@ pub fn vw_lag_watchdog(now: u64) {
     }
 }
 
+
 /// Process completed PCI async reads: walk the used ring from the last
 /// processed index and fire the pending I/O matching each entry's chain.
 ///
@@ -8132,6 +7722,7 @@ pub fn pci_process_async_completions() {
         }
     }
 }
+
 
 /// Per-disk completion walker (see pci_process_async_completions for the
 /// design notes; every table/lock reference below is disk-local).
@@ -8424,6 +8015,7 @@ pub fn pci_process_async_completions_slot(slot: usize) -> usize {
     consumed_total
 }
 
+
 /// Waiter-side rescue for lagged completions (companion to the walker's
 /// own re-arm): if this disk's used ring is ahead of the walker and no
 /// interrupt is coming (device idle, softirq bits clear), the sleeping
@@ -8448,6 +8040,7 @@ pub fn pci_rescue_lagged_completions(slot: usize) {
     }
 }
 
+
 /// All-disks variant of the waiter-side rescue for the async
 /// IoCompletion::wait path (which has no slot identity): drain every
 /// ready PCI disk whose used ring is ahead of the completion walker.
@@ -8459,69 +8052,25 @@ pub fn pci_rescue_all_lagged() {
     }
 }
 
+
 /// Per-slot ready flags (set after the device + queue + GenDisk are all in
 /// place; multi-core visibility via SeqCst).
-static PCI_BLK_READY: [core::sync::atomic::AtomicBool; MAX_PCI_BLK_DISKS] =
+pub static PCI_BLK_READY: [core::sync::atomic::AtomicBool; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; MAX_PCI_BLK_DISKS];
+
 
 /// Number of PCI virtio-blk slots actually registered (boot probe order:
 /// slot i is vd<'a'+i>). Exposed for devtmpfs node creation and letter->
 /// disk resolution.
-static PCI_BLK_COUNT: core::sync::atomic::AtomicUsize =
+pub static PCI_BLK_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-/// Initialize VirtIO block device
-///
-/// # Parameters
-/// - `base_addr`: MMIO base address (QEMU virt platform typically 0x10001000)
-pub fn virtio_blk_init(base_addr: u64) -> Result<(), &'static str> {
-    let mut device = VirtIOBlkDevice::new(base_addr);
-
-    device.init()?;
-
-    // Publish into the static slot; private_data receives the device's
-    // own final static address (INV-SLOT-1/2 — OnceSlot owns the
-    // publication protocol the hand-rolled static mut used to carry).
-    VIRTIO_BLK.publish_with_addr(|addr| {
-        device.disk.private_data = Some(addr as *mut u8);
-        device
-    });
-    Ok(())
-}
-
-/// Register PCI VirtIO device
-///
-/// # Parameters
-/// - `device`: PCI VirtIO device
-pub fn register_pci_device(slot: usize, mut device: super::types::VirtIOPCI) {
-    if slot >= MAX_PCI_BLK_DISKS {
-        return;
-    }
-    // Stamp the slot into the device: every I/O path reaches its queue,
-    // lock, wait queue and pending table THROUGH this number.
-    device.blk_slot = slot;
-    // INV-SLOT-1/2: publish (Release) then the ready flag (SeqCst keeps
-    // the probe's original ordering guarantee for the READY readers).
-    PCI_BLK_DEVICES[slot].publish(device);
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    PCI_BLK_READY[slot].store(true, core::sync::atomic::Ordering::SeqCst);
-}
 
 /// Number of registered PCI virtio-blk disks (slots 0..n).
 pub fn pci_blk_disk_count() -> usize {
     PCI_BLK_COUNT.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// Register slot `slot` as a live disk (called by the probe after the
-/// GenDisk + sysfs registration, once per disk).
-pub fn pci_blk_slot_online(slot: usize) {
-    PCI_BLK_COUNT.fetch_max(slot + 1, core::sync::atomic::Ordering::AcqRel);
-}
-
-/// Is the PCI virtio-blk disk in `slot` ready for I/O?
-pub fn pci_blk_slot_ready(slot: usize) -> bool {
-    slot < MAX_PCI_BLK_DISKS && PCI_BLK_READY[slot].load(core::sync::atomic::Ordering::Acquire)
-}
 
 /// Get VirtIO block device
 ///
@@ -8532,11 +8081,6 @@ pub fn virtio_blk_get_device() -> Option<&'static VirtIOBlkDevice> {
     VIRTIO_BLK.get()
 }
 
-/// Get the BOOT PCI virtio-blk device (slot 0). Legacy single-disk
-/// callers (flush, devfs presence checks) keep this view.
-pub fn get_pci_device() -> Option<&'static super::types::VirtIOPCI> {
-    get_pci_device_at(0)
-}
 
 /// Get the PCI virtio-blk device in `slot`.
 pub fn get_pci_device_at(slot: usize) -> Option<&'static super::types::VirtIOPCI> {
@@ -8550,21 +8094,12 @@ pub fn get_pci_device_at(slot: usize) -> Option<&'static super::types::VirtIOPCI
     PCI_BLK_DEVICES[slot].get()
 }
 
-/// Set a slot's configured VirtQueue.
-pub fn set_pci_device_queue(slot: usize, queue: VirtQueue) {
-    if slot >= MAX_PCI_BLK_DISKS {
-        return;
-    }
-    PCI_BLK_QSIZE[slot].store(queue.queue_size, core::sync::atomic::Ordering::Release);
-    PCI_BLK_QUEUES[slot].publish(queue);
-    // Initialize expected used.idx to 0 (new queue starts at 0)
-    PCI_BLK_EXPECTED_USED_IDX[slot].store(0, core::sync::atomic::Ordering::Release);
-}
 
 /// Per-slot negotiated virtqueue depth (GUP-DIO: the SG arms size their
 /// chains/waves from it). 0 = slot not configured.
-static PCI_BLK_QSIZE: [core::sync::atomic::AtomicU16; MAX_PCI_BLK_DISKS] =
+pub static PCI_BLK_QSIZE: [core::sync::atomic::AtomicU16; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicU16::new(0) }; MAX_PCI_BLK_DISKS];
+
 
 /// SG chain limits of `slot`'s virtqueue: (max data segments per chain,
 /// descriptor budget for concurrent chains). Conservative fallback
@@ -8583,6 +8118,7 @@ pub fn pci_blk_sg_limits(slot: usize) -> (usize, usize) {
     // desc budget (q) is the hard bound.
     (q - 2, q - 8)
 }
+
 
 /// Get a slot's VirtQueue (mutable reference).
 ///
@@ -8604,6 +8140,7 @@ pub fn get_pci_device_queue_mut_at(
     PCI_BLK_QUEUES[slot].get_mut_locked(proof)
 }
 
+
 /// Get a slot's VirtQueue (read-only reference).
 pub fn get_pci_device_queue_at(slot: usize) -> Option<&'static VirtQueue> {
     if slot >= MAX_PCI_BLK_DISKS {
@@ -8616,6 +8153,7 @@ pub fn get_pci_device_queue_at(slot: usize) -> Option<&'static VirtQueue> {
     PCI_BLK_QUEUES[slot].get()
 }
 
+
 /// Get a slot's expected used.idx (for waiting I/O completion).
 pub fn get_expected_used_idx_at(slot: usize) -> u16 {
     if slot >= MAX_PCI_BLK_DISKS {
@@ -8623,6 +8161,7 @@ pub fn get_expected_used_idx_at(slot: usize) -> u16 {
     }
     PCI_BLK_EXPECTED_USED_IDX[slot].load(core::sync::atomic::Ordering::Acquire)
 }
+
 
 /// Walker-lag snapshot for one slot's forensic prints (VW-POLLSTALL
 /// family): (walker position in the used ring, quietly-submitted-but-
@@ -8639,6 +8178,7 @@ pub fn pci_blk_lag_snapshot(slot: usize) -> (u16, usize) {
     )
 }
 
+
 /// Increment a slot's expected used.idx (called after submitting request,
 /// under that slot's BLK lock).
 pub fn increment_expected_used_idx_at(slot: usize) {
@@ -8652,159 +8192,12 @@ pub fn increment_expected_used_idx_at(slot: usize) {
     ).ok();
 }
 
+
 /// Get a slot's sync-I/O wait queue (for interrupt handler / softirq wake).
 pub fn get_pci_blk_wait_queue(slot: usize) -> &'static crate::process::types::WaitQueueHead {
     &PCI_BLK_WAIT_QUEUES[slot.min(MAX_PCI_BLK_DISKS - 1)]
 }
 
-/// Get reference to MMIO VirtIO block wait queue (for interrupt handler)
-pub fn get_mmio_blk_wait_queue() -> &'static crate::process::types::WaitQueueHead {
-    &VIRTIO_BLK_WAIT_QUEUE
-}
-
-/// Register PCI VirtIO device's GenDisk
-///
-/// Creates a GenDisk wrapper so ext4 driver can access PCI VirtIO device through standard block device interface
-pub fn register_pci_gen_disk(slot: usize) {
-    use alloc::boxed::Box;
-
-    if slot >= MAX_PCI_BLK_DISKS {
-        return;
-    }
-
-    // One GenDisk per PCI function. Majors are allocated 8+slot: the block
-    // device manager keys disks by major alone, so every disk needs its
-    // own. The slot index rides in GenDisk.private_data — request_fn and
-    // async_read_fn route to the disk's own queue/lock/wait-queue/pending
-    // table through it. (sysfs/devfs numbers stay Linux-shaped: the
-    // virtio-blk major 254 with per-disk minors.)
-    let mut disk = Box::new(GenDisk::new(
-        "pci-virtblk",
-        8 + slot as u32, // major number (unique per disk in the manager)
-        1,               // minors
-        512,             // block size
-        Some(&VIRTIO_BLK_OPS), // rung4 prep move 2: the ops table carries
-                               // the kick so the block layer's drains
-                               // never name this driver.
-    ));
-    disk.set_private_data(slot as *mut u8);
-
-    // Read device capacity from this slot's function.
-    if let Some(pci_dev) = get_pci_device_at(slot) {
-        let device_cfg_addr = if pci_dev.device_cfg_bar != 0 {
-            pci_dev.device_cfg_bar
-        } else {
-            pci_dev.common_cfg_bar + 0x2000
-        };
-        // INV-MMIO-1..3: the device-config region for this function
-        // (dedicated BAR, or common-cfg + 0x2000 per the fallback above).
-        let capacity_sectors =
-            crate::safety::mmio::MmioRegion::new(device_cfg_addr as usize, 8).read_u64(0);
-        disk.set_capacity(capacity_sectors as u64);
-    }
-
-    // Set request handler function
-    disk.set_request_fn(pci_virtio_handle_request);
-    // Async read path: without this, bio::bread_async failed with ENXIO
-    // on the root disk and ext4 read-ahead was silently disabled there
-    // (every page miss = one synchronous virtio round trip).
-    disk.set_async_read_fn(pci_async_read_fn);
-    // Async write path (the plugged-write primitive): without it,
-    // bio's WriteBatch falls back to serialized synchronous writes —
-    // correct, but the fsync flush wall stays.
-    disk.set_async_write_fn(pci_async_write_fn);
-    // Scatter-gather forms (the blk-merge front/back-merge endpoint):
-    // one fused chain per group of device-adjacent spans. Without them
-    // the batch layers fall back to one chain per span (the pre-fusion
-    // shape).
-    disk.set_async_read_sg_fn(pci_async_read_sg_fn);
-    disk.set_async_write_sg_fn(pci_async_write_sg_fn);
-
-    // Register to block device manager
-    let _ = crate::drivers::hotpath::register_disk(disk);
-    pci_blk_slot_online(slot);
-}
-
-/// PCI VirtIO block device request handler — the registered
-/// `request_fn` for every PCI virtio-blk disk (INV-BLKDEV-2/3: called
-/// only for disks registered by register_pci_gen_disk, whose
-/// private_data is the slot index).
-fn pci_virtio_handle_request(req: &mut Request) {
-    use crate::drivers::types::ReqCmd;
-
-    // Route to the OWNING disk: GenDisk.private_data carries the slot.
-    let slot = req.device.private_data.map(|p| p as usize).unwrap_or(0);
-
-    // Check if device is ready (use SeqCst for strongest memory visibility)
-    if slot >= MAX_PCI_BLK_DISKS || !PCI_BLK_READY[slot].load(core::sync::atomic::Ordering::SeqCst) {
-        crate::pr_err!("virtio: PCI device not ready");
-        req.error.store(-6, core::sync::atomic::Ordering::Release);
-        return;
-    }
-
-    // Get PCI device
-    let pci_dev = match get_pci_device_at(slot) {
-        Some(dev) => dev,
-        None => {
-            crate::pr_err!("virtio: No PCI device for request");
-            req.error.store(-6, core::sync::atomic::Ordering::Release);
-            return;
-        }
-    };
-
-    // Execute operation based on command type
-    let result = match req.cmd_type {
-        ReqCmd::Read => {
-            // Read block
-            pci_virtio_read_block(pci_dev, req.sector, &mut req.buffer)
-        }
-        ReqCmd::Write => {
-            // Write block
-            pci_virtio_write_block(pci_dev, req.sector, &req.buffer)
-        }
-        ReqCmd::Flush => {
-            // Flush operation (return success for now)
-            Ok(())
-        }
-    };
-
-    // Record the device status (R9-4: blkdev_read/write check it — the
-    // PCI path previously swallowed errors entirely).
-    match result {
-        Ok(()) => req.error.store(0, core::sync::atomic::Ordering::Release),
-        Err(err) => req.error.store(err, core::sync::atomic::Ordering::Release),
-    }
-}
-
-/// Read block using PCI VirtIO device
-fn pci_virtio_read_block(
-    pci_dev: &super::types::VirtIOPCI,
-    sector: u64,
-    buf: &mut [u8],
-) -> Result<(), i32> {
-    // PCI lock is now managed inside read_block_once()
-    use read_block_using_configured_queue;
-
-    match read_block_using_configured_queue(pci_dev, sector, buf) {
-        Ok(_) => Ok(()),
-        Err(_) => Err(-5),  // EIO
-    }
-}
-
-/// Write block using PCI VirtIO device
-fn pci_virtio_write_block(
-    pci_dev: &super::types::VirtIOPCI,
-    sector: u64,
-    buf: &[u8],
-) -> Result<(), i32> {
-    // PCI lock is now managed inside write_block_once()
-    use write_block_using_configured_queue;
-
-    match write_block_using_configured_queue(pci_dev, sector, buf) {
-        Ok(_) => Ok(()),
-        Err(_) => Err(-5),  // EIO
-    }
-}
 
 /// Flush the PCI VirtIO block device's write cache (VIRTIO_BLK_T_FLUSH).
 ///
@@ -8826,29 +8219,6 @@ pub fn flush_pci_blk() -> Result<(), i32> {
     Ok(())
 }
 
-/// Get the BOOT PCI VirtIO GenDisk (slot 0, major 8).
-pub fn get_pci_gen_disk() -> Option<&'static GenDisk> {
-    get_pci_gen_disk_at(0)
-}
-
-/// Get the PCI VirtIO GenDisk in `slot` (major 8 + slot).
-pub fn get_pci_gen_disk_at(slot: usize) -> Option<&'static GenDisk> {
-    if slot >= MAX_PCI_BLK_DISKS || !pci_blk_slot_ready(slot) {
-        return None;
-    }
-    // SAFETY: get_disk returns a valid raw pointer to a registered GenDisk.
-    crate::drivers::hotpath::get_disk(8 + slot as u32).map(|ptr| crate::drivers::r#unsafe::gen_disk_ref(ptr))
-}
-
-/// Resolve a vdX disk NAME to its GenDisk ("vdb" -> slot 1). Returns None
-/// for non-vdX names or slots with no registered disk.
-pub fn get_pci_gen_disk_by_name(name: &str) -> Option<&'static GenDisk> {
-    let b = name.as_bytes();
-    if b.len() != 3 || b[0] != b'v' || b[1] != b'd' || !b[2].is_ascii_lowercase() {
-        return None;
-    }
-    get_pci_gen_disk_at((b[2] - b'a') as usize)
-}
 
 /// PCI VirtIO-Blk interrupt handler (Modern VirtIO 1.0+)
 ///
@@ -8901,6 +8271,7 @@ pub fn virtio_blk_interrupt_handler_pci(_irq: u32, dev_id: usize) -> crate::inte
     crate::interrupt::IrqReturn::Handled
 }
 
+
 /// VirtIO-Blk interrupt handler (Legacy MMIO VirtIO) — top half only.
 ///
 /// Acknowledges the device interrupt and defers completion processing
@@ -8928,6 +8299,7 @@ pub fn virtio_blk_interrupt_handler(_irq: u32, _dev_id: usize) -> crate::interru
     }
     crate::interrupt::IrqReturn::None
 }
+
 
 /// Block softirq bottom half handler.
 ///
@@ -9164,61 +8536,6 @@ pub fn block_bh_handler(_vec: usize) {
     }
 }
 
-/// Enable VirtIO-Blk device interrupt
-///
-/// # Parameters
-/// - `base_addr`: VirtIO device's MMIO base address
-///
-/// # Notes
-/// Calculates corresponding IRQ number based on MMIO base address and enables it
-pub fn virtio_blk_enable_device_interrupt(base_addr: u64) {
-    // QEMU RISC-V virt platform:
-    // - VirtIO devices start at 0x10001000
-    // - Each device occupies 0x1000 bytes
-    // - IRQ starts at 1, one IRQ per device
-    const VIRTIO_MMIO_BASE: u64 =
-        crate::arch::mm::memory_layout::mmio_alias(0x10001000);
-    const VIRTIO_MMIO_SIZE: u64 = 0x1000;
-
-    let slot = ((base_addr - VIRTIO_MMIO_BASE) / VIRTIO_MMIO_SIZE) as u32;
-    let irq = (slot + 1) as u32;  // IRQ 1-8 correspond to slot 0-7
-
-    // Structured line (serial-clean): the raw "virtio-blk: Registering
-    // IRQ…" pr_info polluted the boot table on virtio-mmio boots.
-    crate::print_status(
-        "driver",
-        &alloc::format!("virtio-blk MMIO vda IRQ {}", irq),
-        true,
-    );
-
-    // Register handler via IRQ framework (unmasks automatically).
-    // RT-plan R5: IRQF_NO_THREAD — the block completion queue opts out
-    // of forced threading (every qd1 completion would pay the thread
-    // wake on its critical path; the x86_64 MSI-X twin carries the
-    // measured -28% 4k randwrite trade, run/RT-R5.md). `irqthread=all`
-    // overrides opt-outs for measurement.
-    crate::interrupt::request_irq(
-        irq,
-        virtio_blk_interrupt_handler,
-        crate::interrupt::irqdesc::IRQF_NO_THREAD,
-        "virtio-blk",
-        base_addr as usize,
-    ).ok();
-
-    // (round-5: the device's `irq` field was written here once and
-    // never read anywhere — dead store on a dead field, both deleted.)
-}
-
-// ════════════════ virtio::queue ═══════════════════════
-// (was virtio/queue.rs)
-// VirtIO virtual queue
-//
-// Queue implementation fully compliant with VirtIO specification
-
-
-// ---- Safe used-ring / response readers (safe-call discipline,
-// INV-SAFECALL-1..3): the ONE audited volatile edge per shape; every
-// poll loop and forensic printer in the virtio stack calls these. ----
 
 /// Read the used ring's `idx` (device-written) volatily.
 ///
@@ -9235,6 +8552,7 @@ pub fn used_ring_idx(used_ring: *const UsedRing) -> u16 {
     crate::drivers::r#unsafe::vring_used_idx(used_ring)
 }
 
+
 /// Read a used-ring entry's descriptor id (device-written) volatily.
 ///
 /// INV: as `used_ring_idx`; `slot` must be < queue_size (callers wrap
@@ -9248,6 +8566,7 @@ pub fn used_ring_elem_id(used_ring: *const UsedRing, slot: usize) -> u32 {
     crate::drivers::r#unsafe::vring_used_elem_id(used_ring, slot)
 }
 
+
 /// True once the device has written THIS request's response byte.
 ///
 /// INV: `resp_status` points at this request's response status byte
@@ -9256,6 +8575,7 @@ pub fn used_ring_elem_id(used_ring: *const UsedRing, slot: usize) -> u32 {
 pub fn resp_done(resp_status: *const u8) -> bool {
     resp_status_byte(resp_status) != 0xFF
 }
+
 
 /// Volatile read of a request's response status byte (null reads as
 /// the 0xFF "pending" sentinel). Same INV as [`resp_done`].
@@ -9268,6 +8588,7 @@ pub fn resp_status_byte(resp_status: *const u8) -> u8 {
     crate::drivers::r#unsafe::resp_status_read(resp_status)
 }
 
+
 /// r-strand instrument (lat_fs conviction round, 2026-11-19): the sync
 /// wait loop's phase counts, printed by the periodic dump. A stranded
 /// waiter shows SLEWED (schedule returned many times but RESP stayed
@@ -9276,13 +8597,15 @@ pub fn resp_status_byte(resp_status: *const u8) -> u8 {
 /// strand is scheduler-side).
 pub static VW_WAIT_ENTER: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
 pub static VW_WAIT_SCHED: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
 pub static VW_WAIT_RESP: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
 pub static VW_WAIT_TIMEOUT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
-
 
 impl VirtQueue {
     /// Create new VirtQueue (using contiguous memory layout)
@@ -10529,7 +9852,6 @@ break 'wait_done prev_used;
     }
 }
 
-
 impl core::fmt::Display for VirtIOBlkResp {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.status {
@@ -10556,42 +9878,60 @@ pub mod queue_status {
 // ════════════════ virtio::offset ══════════════════════
 // (was virtio/offset.rs)
 // VirtIO PCI register offsets
+
 /// VirtIO Common CFG register offsets (Modern VirtIO 1.0+)
 pub const DEVICE_FEATURE_SELECT: u32 = 0;    // VIRTIO_PCI_COMMON_DFSELECT
+
 pub const DEVICE_FEATURES: u32 = 4;          // VIRTIO_PCI_COMMON_DF
+
 pub const DRIVER_FEATURE_SELECT: u32 = 8;    // VIRTIO_PCI_COMMON_GFSELECT
+
 pub const DRIVER_FEATURES: u32 = 12;         // VIRTIO_PCI_COMMON_GF
-pub const CONFIG_MSIX_VECTOR: u32 = 16;      // VIRTIO_PCI_COMMON_MSIX
-pub const NUM_QUEUES: u32 = 18;              // VIRTIO_PCI_COMMON_NUMQ
+
 /// Device status register
 pub const DEVICE_STATUS: u32 = 20;           // VIRTIO_PCI_COMMON_STATUS
-pub const CONFIG_GENERATION: u32 = 21;       // VIRTIO_PCI_COMMON_CFGGENERATION
+
 
 /// Queue-related registers
 pub const COMMON_CFG_QUEUE_SELECT: u32 = 22; // VIRTIO_PCI_COMMON_Q_SELECT
+
 /// VIRTIO_PCI_COMMON_Q_NUM — the number of queues the device offers.
 /// For virtio-gpu this is 3 (control, cursor, events/input): a driver
 /// that only sets up control+cursor never sees the input queue.
 pub const COMMON_CFG_QUEUE_NUM: u32 = 18; // VIRTIO_PCI_COMMON_Q_NUM (0x12)
+
 pub const COMMON_CFG_QUEUE_SIZE: u32 = 24;   // VIRTIO_PCI_COMMON_Q_SIZE
+
 pub const COMMON_CFG_QUEUE_MSIX_VECTOR: u32 = 26;  // VIRTIO_PCI_COMMON_Q_MSIX
+
 pub const COMMON_CFG_QUEUE_ENABLE: u32 = 28; // VIRTIO_PCI_COMMON_Q_ENABLE
+
 pub const COMMON_CFG_QUEUE_NOTIFY_OFF: u32 = 30;   // VIRTIO_PCI_COMMON_Q_NOFF
+
 
 /// Queue address registers (64-bit, split into lo/hi)
 pub const COMMON_CFG_QUEUE_DESC_LO: u32 = 32;  // VIRTIO_PCI_COMMON_Q_DESCLO
+
 pub const COMMON_CFG_QUEUE_DESC_HI: u32 = 36;  // VIRTIO_PCI_COMMON_Q_DESCHI
+
 pub const COMMON_CFG_QUEUE_DRIVER_LO: u32 = 40; // VIRTIO_PCI_COMMON_Q_AVAILLO
+
 pub const COMMON_CFG_QUEUE_DRIVER_HI: u32 = 44; // VIRTIO_PCI_COMMON_Q_AVAILHI
+
 pub const COMMON_CFG_QUEUE_DEVICE_LO: u32 = 48; // VIRTIO_PCI_COMMON_Q_USEDLO
+
 pub const COMMON_CFG_QUEUE_DEVICE_HI: u32 = 52; // VIRTIO_PCI_COMMON_Q_USEDHI
+
 
 /// VirtIO Interrupt CFG register offsets
 pub const INTERRUPT_STATUS: u32 = 0x000;
+
 pub const INTERRUPT_ACK: u32 = 0x004;
+
 
 /// VirtIO Notify CFG register offsets
 pub const QUEUE_NOTIFY: u32 = 0x000;
+
 
 /// VirtIO device status bits
 pub mod status {
@@ -10608,6 +9948,7 @@ pub mod status {
 // VirtIO PCI transport layer
 //
 // Implements VirtIO device PCI transport (Modern VirtIO 1.0+)
+
 /// One-shot latch for the out-of-window BAR warning in `bar_va` (x86_64):
 /// four capability BARs per function would otherwise spam the log.
 #[cfg(feature = "x86_64")]
@@ -10624,9 +9965,12 @@ fn device_alias_oob_warned() -> bool {
 
 // VirtioPCINotifyCap — the definition moved to drivers/types.rs; no re-export.
 
+
 /// PCI Capability list pointer
 const PCI_CAPABILITY_LIST: u8 = 0x34;
+
 const PCI_CAP_ID_VNDR: u8 = 0x09;  // Vendor-specific capability
+
 
 /// VirtIO device status bits
 pub mod virtio_pci_status {
@@ -10637,7 +9981,6 @@ pub mod virtio_pci_status {
     pub const DRIVER_OK: u32 = 0x04;
     pub const DEVICE_NEEDS_RESET: u32 = 0x40;
 }
-
 
 impl VirtIOPCI {
     /// The common-config register window (INV-MMIO-1: the BAR mapping
@@ -11765,54 +11108,9 @@ impl VirtIOPCI {
     }
 }
 
-/// Read block device using configured VirtQueue
-///
-/// # Parameters
-/// - `pci_dev`: VirtIO PCI device
-/// - `sector`: Starting sector number
-/// - `buf`: Data buffer
-///
-/// # Returns
-/// Returns bytes read on success, error code on failure
-pub fn read_block_using_configured_queue(
-    pci_dev: &VirtIOPCI,
-    sector: u64,
-    buf: &mut [u8]
-) -> Result<usize, &'static str> {
-    let slot = pci_dev.blk_slot;
-    // Add retry mechanism to resolve VirtIO block device random timeout issues
-    const MAX_RETRIES: usize = 5;
-    let mut retries = 0;
-
-    loop {
-        match read_block_once(pci_dev, sector, buf) {
-            Ok(size) => {
-                return Ok(size);
-            }
-            Err(e) => {
-                retries += 1;
-                if retries >= MAX_RETRIES {
-                    return Err(e);
-                }
-                // Drain completions first (process context, no virtio lock
-                // held — VIRTIO-WQ-1 safe): retires finished pendings so
-                // ordinal slots and descriptor windows free up before the
-                // retry, turning "table lag" and in-flight-guard rejections
-                // into one-shot retry conditions instead of a 5-attempt
-                // failure.
-                crate::drivers::hotpath::pci_blk_kick(slot);
-                crate::drivers::hotpath::pci_process_async_completions();
-                // Short delay before retry
-                for _ in 0..10000 {
-                    core::hint::spin_loop();
-                }
-            }
-        }
-    }
-}
 
 /// Single read attempt
-fn read_block_once(
+pub fn read_block_once(
     pci_dev: &VirtIOPCI,
     sector: u64,
     buf: &mut [u8]
@@ -12057,44 +11355,9 @@ fn read_block_once(
     }
 }
 
-/// # Write block using pre-configured VirtQueue (for PCI VirtIO)
-///
-/// # Returns
-/// Returns bytes written on success, error code on failure
-pub fn write_block_using_configured_queue(
-    pci_dev: &VirtIOPCI,
-    sector: u64,
-    buf: &[u8]
-) -> Result<usize, &'static str> {
-    let slot = pci_dev.blk_slot;
-    // Add retry mechanism to resolve VirtIO block device random timeout issues
-    const MAX_RETRIES: usize = 5;
-    let mut retries = 0;
-
-    loop {
-        match write_block_once(pci_dev, sector, buf) {
-            Ok(size) => {
-                return Ok(size);
-            }
-            Err(e) => {
-                retries += 1;
-                if retries >= MAX_RETRIES {
-                    return Err(e);
-                }
-                // Drain completions before retrying (see the read path).
-                crate::drivers::hotpath::pci_blk_kick(slot);
-                crate::drivers::hotpath::pci_process_async_completions();
-                // Short delay before retry
-                for _ in 0..10000 {
-                    core::hint::spin_loop();
-                }
-            }
-        }
-    }
-}
 
 /// Single write attempt using pre-configured VirtQueue
-fn write_block_once(
+pub fn write_block_once(
     pci_dev: &VirtIOPCI,
     sector: u64,
     buf: &[u8]
@@ -12301,6 +11564,7 @@ fn write_block_once(
     }
 }
 
+
 /// Flush the device's write cache using the pre-configured VirtQueue.
 ///
 /// Sends a real VIRTIO_BLK_T_FLUSH request (header + resp, no data
@@ -12336,6 +11600,7 @@ pub fn flush_block_using_configured_queue(
         }
     }
 }
+
 
 /// Single flush attempt using the pre-configured VirtQueue.
 fn flush_block_once(slot: usize) -> Result<usize, &'static str> {
@@ -12517,6 +11782,7 @@ fn flush_block_once(slot: usize) -> Result<usize, &'static str> {
 // until that lands.
 // ============================================================================
 
+
 /// Block-completion service: hand used-ring processing to the Block
 /// softirq (same bottom half the PLIC top half raises on riscv64).
 /// The fn-pointer registry carries no slot identity, so x86 counts INTx
@@ -12532,6 +11798,7 @@ pub fn intx_blk_service() {
         crate::interrupt::softirq::SoftirqIndex::Block as usize,
     );
 }
+
 
 #[cfg(feature = "x86_64")]
 mod intx {
@@ -12669,6 +11936,7 @@ mod intx {
     }
 }
 
+
 /// Default INTx service for functions whose driver is polling-based
 /// (virtio-gpu command completion, virtio-input event queues): the
 /// dispatcher's ISR-capability read has already acknowledged the device —
@@ -12693,6 +11961,7 @@ pub use self::get_net_device as get_virtio_net_device_net;
 // Network device base class
 
 
+
 /// Device status flags
 pub mod dev_flags {
     /// Interface is up
@@ -12707,10 +11976,11 @@ pub mod dev_flags {
     pub const IFF_MULTICAST: u32 = 0x1000;
 }
 
+
 /// Network device registry
 ///
 /// Simplified implementation: uses counter to track device count (protected by Mutex)
-static DEV_COUNT: Spinlock<usize> = Spinlock::new(0);
+pub static DEV_COUNT: Spinlock<usize> = Spinlock::new(0);
 
 impl NetDevice {
     /// Set hardware address
@@ -12773,6 +12043,7 @@ impl NetDevice {
     }
 }
 
+
 /// Register network device
 ///
 /// # Parameters
@@ -12794,62 +12065,6 @@ pub fn register_netdevice(device: &'static mut NetDevice) -> i32 {
 
     device.ifindex as i32
 }
-
-/// Unregister network device
-///
-/// # Parameters
-/// - `device`: Device to unregister
-pub fn unregister_netdevice(device: &mut NetDevice) {
-    // Remove from global list
-    // Simplified implementation: just mark device
-    device.flags &= !dev_flags::IFF_UP;
-}
-
-/// Find network device by index
-///
-/// # Parameters
-/// - `ifindex`: Device index
-///
-/// # Returns
-/// Found device, or None if not found
-pub fn get_netdevice_by_index(ifindex: u32) -> Option<&'static mut NetDevice> {
-    // Simplified implementation: currently only supports finding loopback device
-    // Full implementation needs to maintain device list
-    if ifindex == 0 {
-        crate::api::drivers::get_loopback_device()
-    } else {
-        None
-    }
-}
-
-/// Find network device by name
-///
-/// # Parameters
-/// - `name`: Device name
-///
-/// # Returns
-/// Found device, or None if not found
-pub fn get_netdevice_by_name(name: &str) -> Option<&'static mut NetDevice> {
-    // Simplified implementation: currently only supports finding loopback device
-    // Full implementation needs to maintain device list
-    if name == "lo" {
-        crate::api::drivers::get_loopback_device()
-    } else {
-        None
-    }
-}
-
-/// Get total network device count
-pub fn get_netdevice_count() -> usize {
-    *DEV_COUNT.lock()
-}
-
-// ════════════════ net::virtio_net ═════════════════════
-// (was net/virtio_net.rs)
-// VirtIO network device driver
-// SAFETY: All shared state is protected by Spinlocks (irqsave where needed),
-// ensuring no data races across threads/CPUs.
-
 
 impl VirtIONetDevice {
     /// Create new VirtIO network device
@@ -13411,7 +12626,7 @@ impl VirtIONetDevice {
     }
 
     /// Refill RX buffers
-    fn refill_rx_buffers(&self) {
+    pub fn refill_rx_buffers(&self) {
         let mut queue_guard = self.rx_queue.lock_irqsave();
         let queue = match queue_guard.as_mut() {
             Some(q) => q,
@@ -13473,6 +12688,7 @@ impl VirtIONetDevice {
     }
 }
 
+
 /// VirtIO network device transmit function (for NetDevice calls)
 fn virtio_net_xmit(skb: SkBuff) -> i32 {
     // (Registry access through the audited get_device accessor.)
@@ -13484,6 +12700,7 @@ fn virtio_net_xmit(skb: SkBuff) -> i32 {
     }
 }
 
+
 /// VirtIO network device statistics function
 fn virtio_net_get_stats() -> DeviceStats {
     if let Some(device) = virtio_net_get_device() {
@@ -13493,6 +12710,7 @@ fn virtio_net_get_stats() -> DeviceStats {
     }
 }
 
+
 /// VirtIO network device operation interface
 static VIRTIO_NET_OPS: NetDeviceOps = NetDeviceOps {
     xmit: virtio_net_xmit,
@@ -13501,33 +12719,23 @@ static VIRTIO_NET_OPS: NetDeviceOps = NetDeviceOps {
     get_stats: Some(virtio_net_get_stats),
 };
 
-
 impl crate::safety::slot::ExclusivityProof for Eth0Phase {}
+
 static NO_LOCK_NEEDED: Eth0Phase = Eth0Phase;
 
-static VIRTIO_NET: crate::safety::slot::OnceSlot<VirtIONetDevice> =
+pub static VIRTIO_NET: crate::safety::slot::OnceSlot<VirtIONetDevice> =
     crate::safety::slot::OnceSlot::new();
+
 static VIRTIO_NET_DEVICE: crate::safety::slot::OnceSlot<NetDevice> =
     crate::safety::slot::OnceSlot::new();
 
-/// Initialize VirtIO network device
-///
-/// # Parameters
-/// - `base_addr`: MMIO base address (QEMU virt platform typically 0x10001000)
-pub fn virtio_net_init(base_addr: u64) -> Result<(), &'static str> {
-    // Called once during kernel init (INV-SLOT-1/2).
-    let mut device = VirtIONetDevice::new(base_addr);
-    device.init()?;
-    publish_eth0(device);
-    Ok(())
-}
 
 /// Publish a fully initialized VirtIONetDevice as eth0 (shared tail of the
 /// MMIO and PCI transport init paths).
 ///
 /// Called once during kernel init from a single thread (the OnceSlots
 /// own the publication protocol).
-fn publish_eth0(device: VirtIONetDevice) {
+pub fn publish_eth0(device: VirtIONetDevice) {
     // Get MAC address
     let mac = device.get_mac();
 
@@ -13562,98 +12770,30 @@ fn publish_eth0(device: VirtIONetDevice) {
     }
 }
 
+
 /// Get VirtIO network device
 pub fn virtio_net_get_device() -> Option<&'static VirtIONetDevice> {
     VIRTIO_NET.get()
 }
+
 
 /// Get VirtIO network device's NetDevice
 pub fn get_net_device() -> Option<&'static mut NetDevice> {
     VIRTIO_NET_DEVICE.get_mut_locked(&NO_LOCK_NEEDED)
 }
 
+
 /// Get VirtIO network device's base address
-fn get_device_base_addr() -> Option<u64> {
+pub fn get_device_base_addr() -> Option<u64> {
     VIRTIO_NET.get().map(|dev| dev.base_addr)
 }
 
-/// VirtIO-Net interrupt handler (top half)
-///
-/// Called when VirtIO-Net device generates interrupt.
-/// Only acknowledges the interrupt and defers packet processing
-/// to NetRx softirq bottom half.
-/// Registered via request_irq. EOI is done by the IRQ framework.
-pub fn virtio_net_interrupt_handler(_irq: u32, _dev_id: usize) -> crate::interrupt::IrqReturn {
-    // Get device base address
-    let base_addr = match get_device_base_addr() {
-        Some(addr) => addr,
-        None => return crate::interrupt::IrqReturn::None,
-    };
-
-    // INV-MMIO-1..3: the device's register window (same mapping the
-    // init path proved), register offsets per VirtIO spec.
-    let mmio = crate::safety::mmio::MmioRegion::new(base_addr as usize, 0x120);
-    // Read interrupt status (INTERRUPT_STATUS at 0x60)
-    let irq_status = mmio.read_u32(0x60);
-    if irq_status != 0 {
-        // Clear interrupt (INTERRUPT_ACK at 0x64)
-        mmio.write_u32(0x64, irq_status);
-
-        // Defer packet processing to NetRx softirq bottom half
-        crate::interrupt::softirq::raise_softirq_irqoff(
-            crate::interrupt::softirq::SoftirqIndex::NetRx as usize,
-        );
-        return crate::interrupt::IrqReturn::Handled;
-    }
-    crate::interrupt::IrqReturn::None
-}
-
-/// NetRx softirq handler (bottom half).
-///
-/// Processes received network packets deferred from the interrupt handler.
-/// Runs in softirq context (at `irq_exit` time or from ksoftirqd).
-pub fn net_rx_softirq_handler(_vec: usize) {
-    crate::api::net::ethernet_poll();
-}
-
-/// Enable VirtIO-Net device interrupt
-///
-/// Registers the handler via request_irq.
-pub fn virtio_net_enable_device_interrupt(base_addr: u64) {
-    const VIRTIO_MMIO_BASE: u64 =
-        crate::arch::mm::memory_layout::mmio_alias(0x10001000);
-    const VIRTIO_MMIO_SIZE: u64 = 0x1000;
-
-    let slot = ((base_addr - VIRTIO_MMIO_BASE) / VIRTIO_MMIO_SIZE) as u32;
-    let irq = (slot + 1) as u32;  // IRQ 1-8
-
-    crate::pr_info!("virtio-net: Registering IRQ {} for device at 0x{:x} (slot {})", irq, base_addr, slot);
-
-    // Register handler via IRQ framework (unmasks automatically)
-    crate::interrupt::request_irq(
-        irq,
-        virtio_net_interrupt_handler,
-        0,
-        "virtio-net",
-        base_addr as usize,
-    ).ok();
-}
-
-// ============================================================================
-// PCI transport (virtio-net-pci)
-//
-// The MMIO `init()` path drives the virtio-mmio register block (riscv64
-// QEMU virt). This path drives the same VirtIO 1.0 state machine through
-// the PCI common config parsed by VirtIOPCI — on x86_64/q35 the firmware
-// (SeaBIOS) has already assigned the BARs, exactly like the virtio-blk PCI
-// path. Queue roles follow the single queue pair the driver negotiates:
-// queue 0 = receiveq1, queue 1 = transmitq1 (virtio spec 5.1.3).
-// ============================================================================
 
 /// ISR capability address of the PCI net device (riscv64 PLIC path top
 /// half; the x86_64 INTx dispatcher keeps its own registry).
 #[cfg(feature = "riscv64")]
 static PCI_ISR_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 
 /// Select `queue_index` in the PCI common config and return its maximum
 /// size (0 = queue not available).
@@ -13668,6 +12808,7 @@ fn pci_select_queue(pci_dev: &VirtIOPCI, queue_index: u16) -> u16 {
     cfg.read_u16(crate::drivers::hotpath::COMMON_CFG_QUEUE_SIZE as usize)
 }
 
+
 /// Program a smaller queue size than the device maximum.
 ///
 /// `setup_queue` (virtio_pci.rs) only publishes ring addresses and enables
@@ -13681,6 +12822,7 @@ fn pci_set_queue_size(pci_dev: &VirtIOPCI, queue_size: u16) {
         queue_size,
     );
 }
+
 
 /// Initialize a PCI virtio-net device.
 ///
@@ -13836,6 +12978,7 @@ pub fn init_pci(pci_dev: &mut VirtIOPCI) -> Result<(), &'static str> {
     Ok(())
 }
 
+
 /// NetRx-completion service for the x86_64 shared INTx dispatcher: the
 /// dispatcher already read (and thereby acknowledged) this device's ISR
 /// capability; hand packet processing to the NetRx softirq bottom half.
@@ -13845,6 +12988,7 @@ pub fn intx_net_service() {
         crate::interrupt::softirq::SoftirqIndex::NetRx as usize,
     );
 }
+
 
 /// VirtIO-Net PCI interrupt handler (top half, riscv64 PLIC path).
 ///
@@ -13879,12 +13023,14 @@ pub fn virtio_net_interrupt_handler_pci(_irq: u32, _dev_id: usize) -> crate::int
 // Current implementation:
 // - VirtIO-GPU driver (compliant with VirtIO 1.2 specification)
 // - Simplified MMIO framebuffer (QEMU RISC-V virt)
+
 /// Global GPU device storage
 /// Used for flushing framebuffer
 static GPU_DEVICE: Spinlock<Option<VirtioGpuDevice>> = Spinlock::new(None);
 
 // (FRAMEBUFFER_INFO registry hoisted to crate::console — rung4 prep
 // move 3; the driver-side twins delegate so historical callers compile.)
+
 
 /// Set global framebuffer info (delegates to the console registry).
 pub fn set_framebuffer_info(info: FrameBufferInfo) {
@@ -13898,6 +13044,7 @@ pub fn set_framebuffer_info(info: FrameBufferInfo) {
     });
 }
 
+
 /// Get global framebuffer info (delegates to the console registry).
 pub fn get_framebuffer_info() -> Option<FrameBufferInfo> {
     crate::console::get_framebuffer_info().map(|i| FrameBufferInfo {
@@ -13910,10 +13057,12 @@ pub fn get_framebuffer_info() -> Option<FrameBufferInfo> {
     })
 }
 
+
 /// Set global GPU device (called during initialization)
 pub fn set_gpu_device(device: VirtioGpuDevice) {
     *GPU_DEVICE.lock() = Some(device);
 }
+
 
 /// Flush framebuffer to display device
 /// VirtIO-GPU requires explicit flush to display updated content
@@ -13947,6 +13096,7 @@ pub fn flush_framebuffer() -> bool {
 /// hold GPU_DEVICE.
 // SAFETY: GPU_DEVICE is set once during boot and never cleared; the
 // pointed-to VirtioGpuDevice outlives the call (see flush_framebuffer).
+
 pub fn with_gpu_device<R>(f: impl FnOnce(&VirtioGpuDevice) -> R) -> Option<R> {
     let device: *const VirtioGpuDevice = {
         let guard = GPU_DEVICE.lock();
@@ -13963,22 +13113,6 @@ pub fn with_gpu_device<R>(f: impl FnOnce(&VirtioGpuDevice) -> R) -> Option<R> {
 // Framebuffer basic drawing interface
 //
 // Provides basic pixel-level drawing operations
-/// Color constants (xRGB format)
-pub mod color {
-    pub const BLACK: u32 = 0xFF000000;
-    pub const WHITE: u32 = 0xFFFFFFFF;
-    pub const RED: u32 = 0xFFFF0000;
-    pub const GREEN: u32 = 0xFF00FF00;
-    pub const BLUE: u32 = 0xFF0000FF;
-    pub const YELLOW: u32 = 0xFFFFFF00;
-    pub const CYAN: u32 = 0xFF00FFFF;
-    pub const MAGENTA: u32 = 0xFFFF00FF;
-    pub const GRAY: u32 = 0xFF808080;
-    pub const DARK_GRAY: u32 = 0xFF404040;
-    pub const LIGHT_BLUE: u32 = 0xFF0000FF;
-}
-
-
 
 impl FrameBuffer {
     /// Create a new Framebuffer
@@ -14184,6 +13318,7 @@ impl FrameBuffer {
 // ════════════════ gpu::virtio_cmd ═════════════════════
 // (was gpu/virtio_cmd.rs)
 // VirtIO-GPU command constants
+
 /// 2D command types
 pub mod cmd {
     // Control queue commands
@@ -14215,6 +13350,7 @@ pub mod cmd {
     pub const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 }
 
+
 /// Format constants — virtio-gpu 1.2 spec enum virtio_gpu_formats.
 /// The 3/4 vs 67/68 columns were previously SWAPPED (R8G8B8X8 sent as 4
 /// = X8R8G8B8 to the device), which QEMU happily accepted while
@@ -14236,14 +13372,10 @@ pub mod format {
 // VirtIO-GPU device driver
 //
 // Implements VirtIO-GPU PCI device initialization and framebuffer management
-/// VirtIO-GPU vendor ID (Red Hat)
-const VIRTIO_GPU_PCI_VENDOR: u16 = 0x1AF4;
+
 
 /// VirtIO queue indices
 const CTRL_QUEUE: u16 = 0;   // Control queue
-const CURSOR_QUEUE: u16 = 1; // Cursor queue
-
-
 
 impl VirtioGpuDevice {
     /// Create a new VirtIO-GPU device
@@ -15020,35 +14152,10 @@ impl Drop for VirtioGpuDevice {
     }
 }
 
-/// Probe VirtIO-GPU device
-pub fn probe_virtio_gpu() -> Option<VirtioGpuDevice> {
-    // Shared ECAM walker: 0x8000 stride per slot + all 8 functions (the
-    // old 0x1000 stride hid every slot >= 4 — review BUG).
-    for ecam_addr in find_ecam_devices(VIRTIO_GPU_PCI_VENDOR, &[virtio_device::VIRTIO_GPU]) {
-        let virtio_pci = VirtIOPCI::new(ecam_addr).ok()?;
-        return VirtioGpuDevice::new(virtio_pci);
-    }
-
-    None
-}
-
-// ════════════════ input ═══════════════════════════════
-// (was input/mod.rs)
-// Input subsystem
-//
-// Provides unified input device interface, including:
-// - VirtIO Input driver (main input device for RISC-V)
-// - PS/2 driver (x86 compatible, not available on RISC-V)
-// - evdev character device interface
-// - Input event definitions
-// Re-export common types
-
-// ============================================================================
-// Global input devices
-// ============================================================================
 
 /// VirtIO keyboard device
 pub static INPUT_KEYBOARD: Spinlock<Option<VirtioInputDevice>> = Spinlock::new(None);
+
 
 /// VirtIO pointer device (mouse/touchscreen)
 pub static INPUT_POINTER: Spinlock<Option<VirtioInputDevice>> = Spinlock::new(None);
@@ -15075,8 +14182,10 @@ pub static INPUT_POINTER: Spinlock<Option<VirtioInputDevice>> = Spinlock::new(No
 /// virtio-input probe, scheduled by the hard-IRQ top half.
 // SAFETY: touched from the probe (single-threaded init context) and from
 // tasklet_schedule in hard-IRQ context, which is the API's designed use.
+
 pub(crate) static mut INPUT_BH_TASKLET: crate::interrupt::tasklet::TaskletStruct =
     crate::interrupt::tasklet::TaskletStruct::new();
+
 
 /// dev_id → ISR capability address for the registered input functions
 /// (0 = keyboard, 1 = pointer). Stored before the IRQ registration that
@@ -15084,6 +14193,7 @@ pub(crate) static mut INPUT_BH_TASKLET: crate::interrupt::tasklet::TaskletStruct
 /// (same discipline as virtio-blk's ISR read).
 static INPUT_ISR_BARS: [core::sync::atomic::AtomicU64; 2] =
     [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)];
+
 
 /// Input tasklet bottom half: drain both event queues and deliver.
 ///
@@ -15171,6 +14281,7 @@ pub(crate) fn input_bh_run(_t: *mut crate::interrupt::tasklet::TaskletStruct) {
     }
 }
 
+
 /// Hard-IRQ top half for a virtio-input PCI function (riscv64: the gpex
 /// swizzled INTx line, possibly shared with virtio-blk or the sibling
 /// input function). Reads the ISR capability FIRST — per the virtio spec
@@ -15203,6 +14314,7 @@ fn virtio_input_irq_handler(_irq: u32, dev_id: usize) -> crate::interrupt::IrqRe
     crate::interrupt::IrqReturn::Handled
 }
 
+
 /// x86_64 INTx service (registered through the shared virtio INTx
 /// dispatcher, which has already read the ISR — dropping the line — and
 /// only calls us when it is nonzero).
@@ -15214,6 +14326,7 @@ fn input_intx_service() {
         INPUT_BH_TASKLET
     ));
 }
+
 
 /// Arm the input tasklet and hook the device's interrupt line. Called
 /// from init_virtio_input() once per probed function, after the device
@@ -15244,6 +14357,7 @@ pub fn register_input_irq(dev: &VirtioInputDevice, dev_id: usize) {
 // Initialization
 // ============================================================================
 
+
 /// Initialize input subsystem
 pub fn input_init() {
     // Initialize PS/2 driver (does nothing on RISC-V)
@@ -15253,6 +14367,7 @@ pub fn input_init() {
     crate::timer::register_input_debug_tick(input_debug_tick);
 
 }
+
 
 /// Initialize VirtIO Input devices
 pub fn init_virtio_input() -> (usize, usize) {
@@ -15311,6 +14426,7 @@ pub fn init_virtio_input() -> (usize, usize) {
     (keyboard_count, pointer_count)
 }
 
+
 /// Poll input events
 pub fn poll_events() {
     // Poll keyboard (irqsafe: called from softirq which may be preempted by hard IRQ)
@@ -15332,170 +14448,141 @@ pub fn poll_events() {
     }
 }
 
-/// Get keyboard event (legacy interface compatibility)
-pub fn get_keyboard_event() -> Option<InputEvent> {
-    if let Some(ref mut kb) = *INPUT_KEYBOARD.lock_irqsave() {
-        kb.read_event()
-    } else {
-        None
-    }
-}
-
-/// Get pointer event (legacy interface compatibility)
-pub fn get_pointer_event() -> Option<InputEvent> {
-    if let Some(ref mut ptr) = *INPUT_POINTER.lock_irqsave() {
-        ptr.read_event()
-    } else {
-        None
-    }
-}
-
-// ════════════════ input::event ════════════════════════
-// (was input/event.rs)
-// Input event definitions
-//
-// evdev compatible input event interface
 /// Key event
 pub const EV_KEY: u16 = 0x01;
+
 /// Relative coordinate event (mouse movement)
 pub const EV_REL: u16 = 0x02;
+
 /// Absolute coordinate event (touchscreen, tablet)
 pub const EV_ABS: u16 = 0x03;
+
 /// Sync event
 pub const EV_SYN: u16 = 0x00;
-/// Miscellaneous event
-pub const EV_MSC: u16 = 0x04;
 
-// ============================================================================
-// Relative coordinate axis codes (EV_REL)
-// ============================================================================
-
-/// X-axis relative movement
-pub const REL_X: u16 = 0x00;
-/// Y-axis relative movement
-pub const REL_Y: u16 = 0x01;
-/// Wheel
-pub const REL_WHEEL: u16 = 0x08;
-
-// ============================================================================
-// Absolute coordinate axis codes (EV_ABS)
-// ============================================================================
 
 /// X-axis absolute position
 pub const ABS_X: u16 = 0x00;
+
 /// Y-axis absolute position
 pub const ABS_Y: u16 = 0x01;
-/// Multi-touch slot
-pub const ABS_MT_SLOT: u16 = 0x2f;
-/// Multi-touch X
-pub const ABS_MT_POSITION_X: u16 = 0x35;
-/// Multi-touch Y
-pub const ABS_MT_POSITION_Y: u16 = 0x36;
-/// Multi-touch tracking ID
-pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 
-// ============================================================================
-// Button codes (EV_KEY) - mouse
-// ============================================================================
-
-/// Mouse left button
-pub const BTN_LEFT: u16 = 0x110;
-/// Mouse right button
-pub const BTN_RIGHT: u16 = 0x111;
-/// Mouse middle button
-pub const BTN_MIDDLE: u16 = 0x112;
-/// Mouse side button
-pub const BTN_SIDE: u16 = 0x113;
-/// Mouse extra button
-pub const BTN_EXTRA: u16 = 0x114;
-
-// ============================================================================
-// Button codes (EV_KEY) - keyboard
-// ============================================================================
-
-/// Keyboard key base (KEY_0 = 11)
-pub const KEY_ESC: u16 = 0x01;
 pub const KEY_1: u16 = 0x02;
+
 pub const KEY_2: u16 = 0x03;
+
 pub const KEY_3: u16 = 0x04;
+
 pub const KEY_4: u16 = 0x05;
+
 pub const KEY_5: u16 = 0x06;
+
 pub const KEY_6: u16 = 0x07;
+
 pub const KEY_7: u16 = 0x08;
+
 pub const KEY_8: u16 = 0x09;
+
 pub const KEY_9: u16 = 0x0a;
+
 pub const KEY_0: u16 = 0x0b;
-pub const KEY_MINUS: u16 = 0x0c;
-pub const KEY_EQUAL: u16 = 0x0d;
+
 pub const KEY_BACKSPACE: u16 = 0x0e;
+
 pub const KEY_TAB: u16 = 0x0f;
+
 pub const KEY_Q: u16 = 0x10;
+
 pub const KEY_W: u16 = 0x11;
+
 pub const KEY_E: u16 = 0x12;
+
 pub const KEY_R: u16 = 0x13;
+
 pub const KEY_T: u16 = 0x14;
+
 pub const KEY_Y: u16 = 0x15;
+
 pub const KEY_U: u16 = 0x16;
+
 pub const KEY_I: u16 = 0x17;
+
 pub const KEY_O: u16 = 0x18;
+
 pub const KEY_P: u16 = 0x19;
-pub const KEY_LEFTBRACE: u16 = 0x1a;
-pub const KEY_RIGHTBRACE: u16 = 0x1b;
+
 pub const KEY_ENTER: u16 = 0x1c;
+
 pub const KEY_LEFTCTRL: u16 = 0x1d;
+
 pub const KEY_A: u16 = 0x1e;
+
 pub const KEY_S: u16 = 0x1f;
+
 pub const KEY_D: u16 = 0x20;
+
 pub const KEY_F: u16 = 0x21;
+
 pub const KEY_G: u16 = 0x22;
+
 pub const KEY_H: u16 = 0x23;
+
 pub const KEY_J: u16 = 0x24;
+
 pub const KEY_K: u16 = 0x25;
+
 pub const KEY_L: u16 = 0x26;
-pub const KEY_SEMICOLON: u16 = 0x27;
-pub const KEY_APOSTROPHE: u16 = 0x28;
-pub const KEY_GRAVE: u16 = 0x29;
-pub const KEY_LEFTSHIFT: u16 = 0x2a;
-pub const KEY_BACKSLASH: u16 = 0x2b;
+
 pub const KEY_Z: u16 = 0x2c;
+
 pub const KEY_X: u16 = 0x2d;
+
 pub const KEY_C: u16 = 0x2e;
+
 pub const KEY_V: u16 = 0x2f;
+
 pub const KEY_B: u16 = 0x30;
+
 pub const KEY_N: u16 = 0x31;
+
 pub const KEY_M: u16 = 0x32;
-pub const KEY_COMMA: u16 = 0x33;
-pub const KEY_DOT: u16 = 0x34;
-pub const KEY_SLASH: u16 = 0x35;
-pub const KEY_RIGHTSHIFT: u16 = 0x36;
-pub const KEY_KPASTERISK: u16 = 0x37;
+
 pub const KEY_LEFTALT: u16 = 0x38;
+
 pub const KEY_SPACE: u16 = 0x39;
-pub const KEY_CAPSLOCK: u16 = 0x3a;
+
 
 /// Function keys F1-F12
 pub const KEY_F1: u16 = 0x3b;
+
 pub const KEY_F2: u16 = 0x3c;
+
 pub const KEY_F3: u16 = 0x3d;
+
 pub const KEY_F4: u16 = 0x3e;
+
 pub const KEY_F5: u16 = 0x3f;
+
 pub const KEY_F6: u16 = 0x40;
+
 pub const KEY_F7: u16 = 0x41;
+
 pub const KEY_F8: u16 = 0x42;
+
 pub const KEY_F9: u16 = 0x43;
+
 pub const KEY_F10: u16 = 0x44;
+
 pub const KEY_F11: u16 = 0x57;
+
 pub const KEY_F12: u16 = 0x58;
 
-/// Arrow keys
-pub const KEY_UP: u16 = 0x67;
-pub const KEY_DOWN: u16 = 0x6c;
-pub const KEY_LEFT: u16 = 0x69;
-pub const KEY_RIGHT: u16 = 0x6a;
 
 /// Right modifier keys
 pub const KEY_RIGHTCTRL: u16 = 0x61;
+
 pub const KEY_RIGHTALT: u16 = 0x64;
+
 
 /// Delete key (the Ctrl-Alt-Del trio's terminal)
 pub const KEY_DELETE: u16 = 0x6f;
@@ -15504,17 +14591,12 @@ pub const KEY_DELETE: u16 = 0x6f;
 // Key values
 // ============================================================================
 
+
 /// Key released
 pub const KEY_RELEASE: i32 = 0;
+
 /// Key pressed
 pub const KEY_PRESS: i32 = 1;
-/// Key repeat
-pub const KEY_REPEAT: i32 = 2;
-
-// ============================================================================
-// Input event structure (input_event)
-// ============================================================================
-
 
 impl InputEvent {
     /// Create new input event
@@ -15571,15 +14653,6 @@ impl InputEvent {
 // This driver is kept as a framework only, actual input should use VirtIO Input
 // ============================================================================
 // PS/2 port definitions (x86 only)
-// ============================================================================
-
-/// PS/2 data port
-const PS2_DATA_PORT: u16 = 0x60;
-/// PS/2 command/status port
-const PS2_CMD_PORT: u16 = 0x64;
-
-// ============================================================================
-// PS/2 keyboard scancodes (Set 1)
 // ============================================================================
 
 pub mod scancode {
@@ -15654,7 +14727,6 @@ pub mod scancode {
 // ============================================================================
 // PS/2 keyboard driver
 // ============================================================================
-
 
 impl PS2Keyboard {
     pub const fn new() -> Self {
@@ -15731,26 +14803,6 @@ impl PS2Keyboard {
     }
 }
 
-/// Global PS/2 keyboard instance
-pub static mut PS2_KEYBOARD: PS2Keyboard = PS2Keyboard::new();
-
-// ============================================================================
-// PS/2 mouse driver
-// ============================================================================
-
-/// Mouse packet flags
-pub mod mouse_flags {
-    pub const LEFT_BUTTON: u8 = 0x01;
-    pub const RIGHT_BUTTON: u8 = 0x02;
-    pub const MIDDLE_BUTTON: u8 = 0x04;
-    pub const ALWAYS_SET: u8 = 0x08;
-    pub const X_SIGN: u8 = 0x10;
-    pub const Y_SIGN: u8 = 0x20;
-    pub const X_OVERFLOW: u8 = 0x40;
-    pub const Y_OVERFLOW: u8 = 0x80;
-}
-
-
 impl PS2Mouse {
     pub const fn new() -> Self {
         Self {
@@ -15786,17 +14838,12 @@ impl PS2Mouse {
     }
 }
 
-/// Global PS/2 mouse instance
-pub static mut PS2_MOUSE: PS2Mouse = PS2Mouse::new();
-
-// ============================================================================
-// Initialization functions
-// ============================================================================
 
 /// Initialize PS/2 keyboard driver
 pub fn init_keyboard() {
     // PS/2 keyboard not available on RISC-V
 }
+
 
 /// Initialize PS/2 mouse driver
 pub fn init_mouse() {
@@ -15812,54 +14859,22 @@ pub fn init_mouse() {
 // VirtIO Input PCI device IDs
 // ============================================================================
 
-/// VirtIO Input device Vendor ID (Red Hat)
-const VIRTIO_INPUT_PCI_VENDOR: u16 = 0x1AF4;
-
-/// VirtIO Input device Device ID (0x1040 + 18 = 0x1052)
-const VIRTIO_INPUT_PCI_DEVICE: u16 = 0x1052;
-
-// ============================================================================
-// VirtIO Input queue indices
-// ============================================================================
 
 /// Event queue (device -> driver)
 const EVENT_QUEUE: u16 = 0;
-/// Status queue (driver -> device)
-const STATUS_QUEUE: u16 = 1;
 
-// ============================================================================
-// VirtIO Input configuration structures
-// ============================================================================
-
-// VirtioInputConfig — the definition moved to drivers/types.rs. This
-// file never referenced it (it names the device's config space through
-// the device's own fields), so there is no re-export.
-
-
-// ============================================================================
-// Configuration selectors
-// ============================================================================
-
-/// Unused configuration
-const VIRTIO_INPUT_CFG_UNSET: u8 = 0x00;
 /// ID name string
 const VIRTIO_INPUT_CFG_ID_NAME: u8 = 0x01;
-/// ID serial number string
-const VIRTIO_INPUT_CFG_ID_SERIAL: u8 = 0x02;
-/// ID device IDs
-const VIRTIO_INPUT_CFG_ID_DEVIDS: u8 = 0x03;
-/// Property bitmap
-const VIRTIO_INPUT_CFG_PROP_BITS: u8 = 0x10;
+
 /// Event bitmap
 const VIRTIO_INPUT_CFG_EV_BITS: u8 = 0x11;
+
 /// Absolute axis info
 const VIRTIO_INPUT_CFG_ABS_INFO: u8 = 0x12;
 
 // ============================================================================
 // VirtIO Input device
 // ============================================================================
-
-
 
 impl VirtioInputDevice {
     /// Create new VirtIO Input device
@@ -16296,105 +15311,59 @@ impl Drop for VirtioInputDevice {
 // Device probing
 // ============================================================================
 
-/// Probe VirtIO Input devices
-pub fn probe_virtio_input_devices() -> Option<(VirtioInputDevice, Option<VirtioInputDevice>)> {
-    let mut keyboard: Option<VirtioInputDevice> = None;
-    let mut pointer: Option<VirtioInputDevice> = None;
-
-    // Shared ECAM walker: 0x8000 stride per slot + all 8 functions (the
-    // old 0x1000 stride hid every slot >= 4 — review BUG).
-    for ecam_addr in find_ecam_devices(VIRTIO_INPUT_PCI_VENDOR, &[VIRTIO_INPUT_PCI_DEVICE]) {
-        if let Ok(virtio_pci) = VirtIOPCI::new(ecam_addr) {
-            if let Some(input_dev) = VirtioInputDevice::new(virtio_pci) {
-                if input_dev.is_pointer() {
-                    if pointer.is_none() {
-                        pointer = Some(input_dev);
-                    }
-                } else {
-                    if keyboard.is_none() {
-                        keyboard = Some(input_dev);
-                    }
-                }
-            }
-        }
-
-        // If both devices found, stop
-        if keyboard.is_some() && pointer.is_some() {
-            break;
-        }
-    }
-
-    if keyboard.is_some() || pointer.is_some() {
-        // Return (keyboard, pointer)
-        Some((keyboard?, pointer))
-    } else {
-        None
-    }
-}
-
-/// Probe single VirtIO Input device
-pub fn probe_virtio_input() -> Option<VirtioInputDevice> {
-    // Shared ECAM walker: 0x8000 stride per slot + all 8 functions (the
-    // old 0x1000 stride hid every slot >= 4 — review BUG).
-    for ecam_addr in find_ecam_devices(VIRTIO_INPUT_PCI_VENDOR, &[VIRTIO_INPUT_PCI_DEVICE]) {
-        if let Ok(virtio_pci) = VirtIOPCI::new(ecam_addr) {
-            return VirtioInputDevice::new(virtio_pci);
-        }
-    }
-
-    None
-}
-
-// ════════════════ input::evdev ════════════════════════
-// (was input/evdev.rs)
-// evdev character device interface
-//
-// Provides compatible /dev/input/eventX device
-//
-// Linux-parity checklist (xf86-input-evdev / libevdev / evtest probe path):
-// - EVIOCGVERSION / EVIOCGID / EVIOCGNAME(len) / EVIOCGPROP(len)
-// - EVIOCGBIT(ev, len) from the virtio device's own capability bitmaps
-// - EVIOCGABS(abs) from the virtio device's ABS_INFO config
-// - EVIOCGRAB (exclusive access) / EVIOCGKEY / EVIOCGLED / EVIOCGSW
-// - blocking read (sleep until an event arrives) and poll reporting POLLIN
-// - 24-byte input_event passthrough including EV_SYN/SYN_REPORT packets
-// ============================================================================
-// evdev ioctl command decoding
-// ============================================================================
 
 /// ioctl NR (command byte) base values from <uapi/linux/input.h>. The size
 /// field of EVIOCGNAME/EVIOCGBIT-style commands carries the user buffer
 /// length and must be honored, so commands are decoded by NR + DIR instead
 /// of compared as whole u32s.
 const NR_VERSION: u32 = 0x01; // EVIOCGVERSION
+
 const NR_ID: u32 = 0x02; // EVIOCGID
+
 const NR_REP_GET: u32 = 0x03; // EVIOCGREP
+
 const NR_REP_SET: u32 = 0x04; // EVIOCSREP
+
 const NR_NAME: u32 = 0x06; // EVIOCGNAME(len)
+
 const NR_PHYS: u32 = 0x07; // EVIOCGPHYS(len)
+
 const NR_UNIQ: u32 = 0x08; // EVIOCGUNIQ(len)
+
 const NR_PROP: u32 = 0x09; // EVIOCGPROP(len)
+
 const NR_KEY_STATE: u32 = 0x18; // EVIOCGKEY(len)
+
 const NR_LED_STATE: u32 = 0x19; // EVIOCGLED(len)
+
 const NR_SND_STATE: u32 = 0x1a; // EVIOCGSND(len)
+
 const NR_SW_STATE: u32 = 0x1b; // EVIOCGSW(len)
+
 const NR_BIT_BASE: u32 = 0x20; // EVIOCGBIT(ev, len): 0x20 + ev
+
 const NR_ABS_BASE: u32 = 0x40; // EVIOCGABS(abs): 0x40 + abs
+
 const NR_GRAB: u32 = 0x90; // EVIOCGRAB
+
 const NR_SCLOCKID: u32 = 0xa0; // EVIOCSCLOCKID
 
 const IOC_READ: u32 = 2; // _IOC_WRITE/_IOC_READ from asm-generic/ioctl.h
+
 const IOC_WRITE: u32 = 1;
+
 
 #[inline]
 fn ioc_nr(cmd: u32) -> u32 {
     cmd & 0xff
 }
 
+
 #[inline]
 fn ioc_size(cmd: u32) -> usize {
     ((cmd >> 16) & 0x3fff) as usize
 }
+
 
 #[inline]
 fn ioc_dir(cmd: u32) -> u32 {
@@ -16409,6 +15378,7 @@ fn ioc_dir(cmd: u32) -> u32 {
 // ============================================================================
 // Capability bitmaps
 // ============================================================================
+
 
 
 /// Fill `out` with the derived "supported event types" bitmap (what Linux
@@ -16433,9 +15403,9 @@ fn evtype_bitmap(bits: &[[u8; BITS_LEN]; BIT_TYPES]) -> [u8; BITS_LEN] {
 // evdev device
 // ============================================================================
 
+
 /// evdev event queue maximum capacity - from config
 const EVENT_QUEUE_SIZE: usize = crate::config::EVDEV_EVENT_QUEUE_SIZE;
-
 
 impl EvdevDevice {
     /// Create new evdev device
@@ -16752,14 +15722,17 @@ pub fn push_event(&self, event: InputEvent) {
 // Global evdev devices
 // ============================================================================
 
+
 /// Keyboard evdev device (round-5: the OnceSlot owns the init-once
 /// publication the hand-rolled static mut carried).
 pub static EVDEV_KEYBOARD: crate::safety::slot::OnceSlot<EvdevDevice> =
     crate::safety::slot::OnceSlot::new();
 
+
 /// Pointer evdev device
 pub static EVDEV_POINTER: crate::safety::slot::OnceSlot<EvdevDevice> =
     crate::safety::slot::OnceSlot::new();
+
 
 /// Touchscreen evdev device (event2): mirrors pointer coordinates with
 /// touch protocol for OH multimodalinput.
@@ -16776,12 +15749,15 @@ pub static EVDEV_TOUCHSCREEN: crate::safety::slot::OnceSlot<EvdevDevice> =
 pub fn evdev_keyboard() -> Option<&'static EvdevDevice> {
     EVDEV_KEYBOARD.get()
 }
+
 pub fn evdev_pointer() -> Option<&'static EvdevDevice> {
     EVDEV_POINTER.get()
 }
+
 pub fn evdev_touchscreen() -> Option<&'static EvdevDevice> {
     EVDEV_TOUCHSCREEN.get()
 }
+
 
 
 /// Whether a file id belongs to one of the three open evdev file
@@ -16796,6 +15772,7 @@ pub fn file_id_is_input(fid: u64) -> bool {
             ids.iter().take(n.min(ids.len())).any(|&x| x == fid)
         })
 }
+
 
 /// Pids that opened an evdev node this boot (wake-drop hunt, max 8):
 /// the PPARK/PRET echoes filter on this set so the input openers' poll
@@ -16819,12 +15796,14 @@ fn latch_opener_pid(pid: u32) {
     }
 }
 
+
 /// True when `pid` opened an evdev node this boot (hunt filter).
 pub fn evdev_opener_pid(pid: u32) -> bool {
     EVDEV_OPENER_PIDS
         .iter()
         .any(|s| s.load(Ordering::Acquire) == pid)
 }
+
 
 /// Resolve an EvdevDevice by its devfs device number (the devfs open
 /// path uses this to stamp the device with the new file description).
@@ -16845,6 +15824,7 @@ pub fn device_of_devno(devno: DevNo) -> Option<&'static EvdevDevice> {
 // EVDEV_* are initialized by init_evdev() before any file operations can
 // occur; private_data holds a valid DevNo boxed by devfs_open for as long
 // as the file lives (the one audited deref is below).
+
 fn device_of_file(file: &File) -> Option<&'static EvdevDevice> {
     let devno = file.private_data_ptr().map(|p| {
         // SAFETY: devfs_open stored a Box<DevNo> (file-lifetime).
@@ -16864,6 +15844,7 @@ fn device_of_file(file: &File) -> Option<&'static EvdevDevice> {
 // ============================================================================
 // FileOps implementation
 // ============================================================================
+
 
 /// Interruptible timed sleep (milliseconds) used by the blocking read —
 /// the task actually sleeps (yields the CPU) instead of busy-polling and
@@ -16925,6 +15906,7 @@ fn sleep_ms_interruptible(ms: u64) -> bool {
 /// Resolve the EvdevDevice AND its devfs minor a file was opened
 /// against (the minor is the input:evdev_read/evdev_open `node` field).
 // Same contract as device_of_file.
+
 fn node_of_file(file: &File) -> Option<(&'static EvdevDevice, u32)> {
     let devno = file.private_data_ptr().map(|p| {
         // SAFETY: as device_of_file (Box<DevNo>, file-lifetime).
@@ -16940,6 +15922,7 @@ fn node_of_file(file: &File) -> Option<(&'static EvdevDevice, u32)> {
         None
     }
 }
+
 
 /// evdev read function
 ///
@@ -17046,8 +16029,10 @@ fn evdev_file_read(file: &File, buf: &mut [u8]) -> isize {
     }
 }
 
+
 /// Backstop poll interval for the blocking read sleep.
 const EVDEV_READ_POLL_MS: u64 = 10;
+
 
 /// rux:inputtrace (retired debug=inputtrace): announce which node the guest opened. Also records
 /// input:evdev_open (hop 2a of the input chain — a consumer opened the
@@ -17095,6 +16080,7 @@ pub fn trace_open(dev: &EvdevDevice, file: &File, node: u32) {
     crate::debug::hotpath::taskdump_raw_line(s.as_bytes());
 }
 
+
 /// evdev close function
 fn evdev_file_close(file: &File) -> i32 {
     // Release a grab held through this fd and free the DevNo boxed by
@@ -17123,6 +16109,7 @@ fn evdev_file_close(file: &File) -> i32 {
     }
     0
 }
+
 
 /// evdev poll function
 ///
@@ -17184,6 +16171,7 @@ fn evdev_file_poll(file: &File, events: u16) -> u16 {
 // Poll-wait registration (P3: event-driven poll/select)
 // ============================================================================
 
+
 /// Register `task` on the device's poll wait queue; push_event wakes it.
 pub fn evdev_poll_wait(file: &File, task: *mut crate::process::types::Task) -> bool {
     // SAFETY: dispatcher identity-checked the File against EVDEV_OPS;
@@ -17227,6 +16215,7 @@ pub fn evdev_poll_wait(file: &File, task: *mut crate::process::types::Task) -> b
         None => false,
     }
 }
+
 
 /// Remove a registration added by evdev_poll_wait.
 pub fn evdev_poll_unwait(file: &File, task: *mut crate::process::types::Task) {
@@ -17273,9 +16262,12 @@ pub fn evdev_poll_unwait(file: &File, task: *mut crate::process::types::Task) {
     }
 }
 
+
 /// Event type constants from <uapi/linux/input.h> needed by the write path.
 const EVDEV_EV_SYN: u16 = 0x00;
+
 const EV_LED: u16 = 0x11;
+
 
 /// evdev write function
 ///
@@ -17326,6 +16318,7 @@ fn evdev_file_write(file: &File, buf: &[u8]) -> isize {
     buf.len() as isize
 }
 
+
 /// evdev FileOps
 pub static EVDEV_OPS: FileOps = FileOps::builder()
     .read(evdev_file_read)
@@ -17337,6 +16330,7 @@ pub static EVDEV_OPS: FileOps = FileOps::builder()
 // ============================================================================
 // ioctl (per-file, dispatched from sys_ioctl via ops identity)
 // ============================================================================
+
 
 /// evdev ioctl entry — returns None when `file` is not an evdev node so the
 /// generic ioctl path can continue.
@@ -17573,6 +16567,7 @@ pub fn evdev_file_ioctl(file: &File, cmd: u32, arg: usize) -> Option<i64> {
 // Initialization and registration
 // ============================================================================
 
+
 /// Format a capability bitmap the way Linux `input_print_bitmap()` prints
 /// it into uevent env vars and /sys capabilities attrs: space-separated
 /// lowercase-hex 64-bit words, most-significant word FIRST, leading zero
@@ -17613,6 +16608,7 @@ pub fn format_input_bitmap(bits: &[u8]) -> String {
     }
     out
 }
+
 
 /// Build the sysfs registration (input_dev + event node pair) for one
 /// evdev device from the same capability bitmaps EVIOCGBIT serves, so the
@@ -17665,6 +16661,7 @@ fn sysfs_registration(
         abs,
     }
 }
+
 
 /// Initialize evdev devices and register to devfs
 pub fn init_evdev() {
@@ -17765,6 +16762,7 @@ pub fn init_evdev() {
     }
 }
 
+
 /// Fill an evdev device's capability bitmaps from the backing virtio
 /// device (locks the INPUT_* static and reads its config space).
 fn fill_capabilities(
@@ -17815,6 +16813,7 @@ fn fill_capabilities(
         dev.set_ev_bits(ev, b);
     }
 }
+
 
 /// Push event to evdev device
 pub fn push_input_event(is_pointer: bool, event: InputEvent) {
@@ -17963,12 +16962,14 @@ pub fn push_input_event(is_pointer: bool, event: InputEvent) {
 // default exactly like the tracepoints themselves. Hand-rolled number
 // formatting, no allocation: these fire from the input tasklet BH.
 
+
 /// Serial-echo budget per class: first 300 lines in full, then every
 /// 25th (a phantom event flood must not wedge the console; a quiet
 /// injection window prints every line).
 fn input_echo_budget(n: u64) -> bool {
     n < 300 || n % 25 == 0
 }
+
 
 /// Line-staging buffer for the hunt echoes (R127 wake-drop round): the
 /// per-byte uart_putc_raw writes interleaved CHAR-BY-CHAR when two CPUs
@@ -17978,7 +16979,6 @@ fn input_echo_budget(n: u64) -> bool {
 /// irqsave: the wake-side echoes fire from the input tasklet (BH).
 static HUNT_ECHO_LOCK: crate::sync::types::Spinlock<()> =
     crate::sync::types::Spinlock::new(());
-
 
 impl HuntLine {
     pub const fn new() -> Self {
@@ -18022,7 +17022,6 @@ impl HuntLine {
         self.n = 0;
     }
 }
-
 
 static ITT_STAGES: [crate::sync::types::Spinlock<IttStage>; crate::config::MAX_CPUS] =
     [const {
@@ -18070,6 +17069,7 @@ fn itt_i64(v: i64) {
     }
 }
 
+
 /// The current task's (tid, tgid) for the echo lines — the boot-5 hunt
 /// spent a whole taskdump roundtrip to learn that the evdev opener
 /// (pid 618) was audio_server's thread inside tgid 408; carrying the
@@ -18086,6 +17086,7 @@ fn current_pid_tgid() -> (u64, u64) {
 // sched/wakewatch's ww_msg/ww_u64): printk is unusable here because the
 // trace must survive loglevel=3 boots, and the callers can be in IRQ
 // context, so no printk locks.
+
 fn it_msg(msg: &[u8]) {
     if !cfg!(debug_assertions) { return; } // release: diag output off
 
@@ -18127,13 +17128,16 @@ fn it_i64(v: i64) {
 // Ctrl-Alt-Del detection (virtio-keyboard)
 // ============================================================================
 
+
 /// Modifier state for the CAD detector (bit flags, IRQ-safe atomics not
 /// needed: push_input_event callers hold no shared state and the worst
 /// race is a missed/extra detection on a simultaneous key event).
 static CAD_MOD_CTRL: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
 static CAD_MOD_ALT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
 
 /// Track Ctrl/Alt and latch a Ctrl-Alt-Del: a Delete PRESS while at least
 /// one Ctrl and one Alt are down (left or right either). Value semantics
@@ -18160,6 +17164,7 @@ fn cad_detect(event: InputEvent) {
         _ => {}
     }
 }
+
 
 /// Poll VirtIO input devices
 ///
@@ -18201,38 +17206,59 @@ fn poll_virtio_events() {
 //
 // /dev/loop-control answers LOOP_CTL_GET_FREE with the first unbound
 // minor (Linux loop control semantics).
+
 /// Number of loop devices (Linux's historical default).
 pub const N_LOOPS: usize = 8;
+
 
 /// loop-control minor on the misc major.
 pub const LOOP_CONTROL_MINOR: u32 = 237;
 
 // ---- loop ioctl numbers (linux/loop.h) ----
+
 pub const LOOP_SET_FD: u32 = 0x4C00;
+
 pub const LOOP_CLR_FD: u32 = 0x4C01;
+
 /// BLKGETSIZE64 (bytes) — mke2fs/tst_device size probe.
 pub const BLKGETSIZE64: u32 = 0x8008_1272;
+
 /// BLKSSZGET (logical sector size).
 pub const BLKSSZGET: u32 = 0x1268;
+
 pub const LOOP_SET_STATUS: u32 = 0x4C02;
+
 pub const LOOP_GET_STATUS: u32 = 0x4C03;
+
 pub const LOOP_SET_STATUS64: u32 = 0x4C04;
+
 pub const LOOP_GET_STATUS64: u32 = 0x4C05;
+
 pub const LOOP_CHANGE_FD: u32 = 0x4C06;
+
 pub const LOOP_SET_CAPACITY: u32 = 0x4C07;
+
 pub const LOOP_SET_DIRECT_IO: u32 = 0x4C08;
+
 pub const LOOP_SET_BLOCK_SIZE: u32 = 0x4C09;
+
 pub const LOOP_CONFIGURE: u32 = 0x4C0A;
+
 pub const LOOP_CTL_ADD: u32 = 0x4C80;
+
 pub const LOOP_CTL_REMOVE: u32 = 0x4C81;
+
 pub const LOOP_CTL_GET_FREE: u32 = 0x4C82;
+
 
 /// lo_flags bits (linux/loop.h).
 pub const LO_FLAGS_READ_ONLY: u32 = 1;
-pub const LO_FLAGS_AUTOCLEAR: u32 = 4;
-pub const LO_FLAGS_PARTSCAN: u32 = 8;
-pub const LO_FLAGS_DIRECT_IO: u32 = 16;
 
+pub const LO_FLAGS_AUTOCLEAR: u32 = 4;
+
+pub const LO_FLAGS_PARTSCAN: u32 = 8;
+
+pub const LO_FLAGS_DIRECT_IO: u32 = 16;
 
 impl LoopDev {
     const fn new() -> Self {
@@ -18260,11 +17286,13 @@ static LOOP_NAMES: [&str; N_LOOPS] = [
     "loop0", "loop1", "loop2", "loop3", "loop4", "loop5", "loop6", "loop7",
 ];
 
+
 /// Device numbers served by this driver.
 pub fn is_loop_devno(devno: DevNo) -> bool {
     (devno.major == LOOP_MAJOR && devno.minor < N_LOOPS as u32)
         || (devno.major == MISC_MAJOR && devno.minor == LOOP_CONTROL_MINOR)
 }
+
 
 /// Register the loop GenDisks with the block layer and /proc/partitions.
 /// Idempotent; called from devfs init and mount.
@@ -18314,6 +17342,7 @@ pub fn init_loops() {
     }
 }
 
+
 /// The canonical GenDisk for loop `idx` (the pointer ext4 mounts on).
 pub fn loop_disk(idx: usize) -> Option<&'static GenDisk> {
     if idx >= N_LOOPS {
@@ -18327,6 +17356,7 @@ fn loop_static_name(i: usize) -> &'static str {
     LOOP_NAMES[i]
 }
 
+
 /// LOOP_CTL_GET_FREE: first minor with no backing file.
 pub fn loop_get_free() -> i32 {
     init_loops();
@@ -18338,6 +17368,7 @@ pub fn loop_get_free() -> i32 {
     }
     -1 // ENXIO-equivalent: none free
 }
+
 
 /// LOOP_SET_FD: bind `file` as the backing store of loop `idx`.
 /// Returns 0 or a negative errno.
@@ -18372,6 +17403,7 @@ pub fn loop_set_fd(idx: usize, file: Arc<File>) -> Result<(), i32> {
     Ok(())
 }
 
+
 /// LOOP_SET_FD with the caller's backing path recorded for
 /// LOOP_GET_STATUS(64).lo_file_name (util-linux `losetup` display).
 pub fn loop_set_fd_named(idx: usize, file: Arc<File>, path: &[u8]) -> Result<(), i32> {
@@ -18384,6 +17416,7 @@ pub fn loop_set_fd_named(idx: usize, file: Arc<File>, path: &[u8]) -> Result<(),
     name[n] = 0;
     Ok(())
 }
+
 
 /// LOOP_CLR_FD: detach the backing file.
 pub fn loop_clr_fd(idx: usize) -> Result<(), i32> {
@@ -18422,6 +17455,7 @@ pub fn loop_clr_fd(idx: usize) -> Result<(), i32> {
     }
 }
 
+
 /// Exposed byte length (sizelimit or file size, minus offset).
 pub fn loop_size_bytes(idx: usize) -> u64 {
     if idx >= N_LOOPS {
@@ -18438,6 +17472,7 @@ pub fn loop_size_bytes(idx: usize) -> u64 {
     if limit != 0 { limit.min(avail) } else { avail }
 }
 
+
 /// Is loop `idx` currently bound?
 pub fn loop_is_bound(idx: usize) -> bool {
     if idx >= N_LOOPS {
@@ -18446,6 +17481,7 @@ pub fn loop_is_bound(idx: usize) -> bool {
     // SAFETY: static array access bounded by N_LOOPS.
     LOOPS[idx].file.lock().is_some()
 }
+
 
 /// falloc-wedge (2026-11-16): does the CURRENT task hold the io claim of
 /// any loop device — i.e. is it inside `loop_request_fn`'s backing-file
@@ -18472,6 +17508,7 @@ pub fn loop_io_claim_held_by_current() -> bool {
     false
 }
 
+
 /// File I/O size: stat through the inode size (regular files).
 fn file_size_bytes(file: &Arc<File>) -> Result<usize, i32> {
     match file.get_inode() {
@@ -18483,6 +17520,7 @@ fn file_size_bytes(file: &Arc<File>) -> Result<usize, i32> {
 fn return_errno(e: crate::errno::Errno) -> Result<(), i32> {
     Err(e.as_neg_i32())
 }
+
 
 /// Block-layer request function shared by all loop GenDisks: translate
 /// the request into a positioned read/write on the backing file.
@@ -18543,6 +17581,7 @@ fn loop_request_fn(req: &mut Request) {
         Ordering::Acquire,
     );
 }
+
 
 /// Body of [`loop_request_fn`] with the io_owner_pid re-entrancy claim
 /// held; the wrapper releases it on return.
@@ -18612,6 +17651,7 @@ fn loop_devno_of(file: &crate::fs::types::File) -> Option<DevNo> {
     })
 }
 
+
 /// Read from the loop device at the file position (buffer-cache backed —
 /// coherent with filesystem metadata I/O on the same loop).
 pub fn loop_file_read(file: &crate::fs::types::File, buf: &mut [u8]) -> isize {
@@ -18651,6 +17691,7 @@ pub fn loop_file_read(file: &crate::fs::types::File, buf: &mut [u8]) -> isize {
     file.set_pos((pos + done) as u64);
     done as isize
 }
+
 
 /// Write to the loop device at the file position (read-modify-write
 /// through the buffer cache; partial tails preserved).
@@ -18697,6 +17738,7 @@ pub fn loop_file_write(file: &crate::fs::types::File, buf: &[u8]) -> isize {
     done as isize
 }
 
+
 /// /proc/partitions lines for the loop devices (bound ones only, like
 /// Linux: an unbound loop has no size and is not listed... Linux lists
 /// loop minors present in the loop bitmap; we list bound devices).
@@ -18717,7 +17759,6 @@ pub fn partitions_lines() -> Vec<u8> {
 // ============================================================================
 // ioctl dispatcher (hooked from sys_ioctl on the LOOP_FILE_OPS identity)
 // ============================================================================
-
 
 fn loop_status_of(idx: usize) -> LoopStatus {
     let mut st = LoopStatus {
@@ -18750,6 +17791,7 @@ fn loop_status_of(idx: usize) -> LoopStatus {
     st
 }
 
+
 /// LOOP_CHANGE_FD: swap the backing file of a BOUND loop.
 fn loop_change_fd(idx: usize, fd: usize) -> Result<(), i32> {
     let file = crate::fs::hotpath::get_file_fd(fd)
@@ -18768,6 +17810,7 @@ fn loop_change_fd(idx: usize, fd: usize) -> Result<(), i32> {
     Ok(())
 }
 
+
 /// LOOP_SET_CAPACITY: the backing file may have grown (ftruncate after
 /// attach); refresh the exported capacity from the live size.
 fn loop_set_capacity(idx: usize) -> Result<(), i32> {
@@ -18781,6 +17824,7 @@ fn loop_set_capacity(idx: usize) -> Result<(), i32> {
     }
     Ok(())
 }
+
 
 /// Handle a loop-family ioctl. `file` is the open /dev/loopN or
 /// /dev/loop-control file (devno stashed in private_data by devfs_open).
@@ -19090,6 +18134,7 @@ pub fn loop_file_ioctl(
     Some(ret)
 }
 
+
 /// Best-effort backing path for a file fd (for lo_file_name). The VFS
 /// tracks no per-open path, so ask the fd table for the inode identity —
 /// empty when unknown (GET_STATUS then reports an empty name, same as a
@@ -19099,6 +18144,7 @@ fn fd_backing_path(file: &Arc<File>) -> Vec<u8> {
     Vec::new()
 }
 
+
 #[allow(dead_code)]
 fn loop_offset_of(idx: usize) -> u64 {
     if idx >= N_LOOPS {
@@ -19107,6 +18153,7 @@ fn loop_offset_of(idx: usize) -> u64 {
     // SAFETY: static array access bounded by N_LOOPS.
     LOOPS[idx].offset.load(Ordering::Acquire)
 }
+
 
 #[allow(dead_code)]
 fn loop_sizelimit_of(idx: usize) -> u64 {
@@ -19127,6 +18174,7 @@ fn set_loop_geometry(idx: usize, offset: u64, sizelimit: u64) -> Result<(), i32>
     dev.sizelimit.store(sizelimit, Ordering::Release);
     Ok(())
 }
+
 
 /// Seek on the loop device node (position in bytes; sizes come from the
 /// bound backing file, zero for an unbound loop).
@@ -19184,35 +18232,45 @@ pub fn loop_file_lseek(file: &crate::fs::types::File, offset: isize, whence: i32
 // (get_page at map, put_page at unmap/exit), so pages survive until the
 // last mapping is gone even if every fd was closed first. Linux hangs
 // the same lifetime off the shmem backing file's vm_file refcount.
+
 /// Default name reported by ASHMEM_GET_NAME for unnamed areas.
 const ASHMEM_NAME_DEF: &[u8] = b"dev/ashmem\0";
 
-/// ASHMEM_PIN / ASHMEM_UNPIN result: content survived.
-pub const ASHMEM_NOT_PURGED: i64 = 0;
-/// ASHMEM_PIN result: content was purged while unpinned.
-pub const ASHMEM_WAS_PURGED: i64 = 1;
 
 /// ASHMEM_GET_PIN_STATUS result.
 pub const ASHMEM_IS_UNPINNED: i64 = 0;
+
 pub const ASHMEM_IS_PINNED: i64 = 1;
 
 
 // ioctl command words, asm-generic encoding: dir<<30 | size<<16 | 0x77<<8 | nr
 // (char[256] payload -> size field 0x100; verified against _IOW() on the
 // riscv64 toolchain)
+
 const ASHMEM_SET_NAME: u32 = 0x4100_7701; // _IOW(0x77, 1, char[256])
+
 const ASHMEM_GET_NAME: u32 = 0x8100_7702; // _IOR(0x77, 2, char[256])
+
 const ASHMEM_SET_SIZE: u32 = 0x4008_7703; // _IOW(0x77, 3, size_t)
+
 const ASHMEM_GET_SIZE: u32 = 0x0000_7704; // _IO(0x77, 4)
+
 const ASHMEM_SET_PROT_MASK: u32 = 0x4008_7705; // _IOW(0x77, 5, unsigned long)
+
 const ASHMEM_GET_PROT_MASK: u32 = 0x0000_7706; // _IO(0x77, 6)
-const ASHMEM_PIN: u32 = 0x4008_7707; // _IOW(0x77, 7, struct ashmem_pin)
-const ASHMEM_UNPIN: u32 = 0x4008_7708; // _IOW(0x77, 8, struct ashmem_pin)
+
+pub const ASHMEM_PIN: u32 = 0x4008_7707; // _IOW(0x77, 7, struct ashmem_pin)
+
+pub const ASHMEM_UNPIN: u32 = 0x4008_7708; // _IOW(0x77, 8, struct ashmem_pin)
+
 const ASHMEM_GET_PIN_STATUS: u32 = 0x0000_7709; // _IO(0x77, 9)
+
 const ASHMEM_PURGE_ALL_CACHES: u32 = 0x0000_770a; // _IO(0x77, 10)
+
 
 /// PROT_READ | PROT_WRITE | PROT_EXEC (asm-generic values).
 const PROT_MASK: u32 = 0x1 | 0x2 | 0x4;
+
 
 /// /dev/ashmem device number (misc 10:62 — no other misc minor in this
 /// kernel occupies 62; Linux allocates the real ashmem minor
@@ -19223,9 +18281,8 @@ pub const DEV_ASHMEM: DevNo = DevNo::new(MISC_MAJOR, 62);
 // Page pool
 // ============================================================================
 
-
 impl AshmemPages {
-    fn new(size: usize) -> Option<Self> {
+    pub fn new(size: usize) -> Option<Self> {
         let page_count = size.div_ceil(PAGE_SIZE);
         let mut pages = alloc::vec::Vec::with_capacity(page_count);
         for _ in 0..page_count {
@@ -19270,9 +18327,8 @@ impl Drop for AshmemPages {
     }
 }
 
-
 impl AshmemArea {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             inner: Spinlock::new(AreaInner {
                 name: [0; ASHMEM_NAME_LEN],
@@ -19290,12 +18346,14 @@ impl AshmemArea {
 // Range algebra (port of ashmem_pin/ashmem_unpin/ashmem_get_pin_status)
 // ============================================================================
 
+
 /// page_range_in_range: does [rs,re] interact with [s,e]?
 fn range_in_range(r: UnpinRange, s: usize, e: usize) -> bool {
     (r.pgstart <= s && r.pgend >= s)
         || (r.pgstart <= e && r.pgend >= e)
         || (r.pgstart >= s && r.pgend <= e)
 }
+
 
 /// Pin [pgstart,pgend]: remove/split/trim the overlapping unpinned ranges.
 /// Returns the OR of purged flags of the removed parts (never purged here,
@@ -19345,6 +18403,7 @@ fn pin_ranges(unpinned: &mut alloc::vec::Vec<UnpinRange>, pgstart: usize, pgend:
     ret
 }
 
+
 /// Unpin [pgstart,pgend]: merge with overlapping ranges, insert sorted.
 fn unpin_ranges(unpinned: &mut alloc::vec::Vec<UnpinRange>, mut pgstart: usize, mut pgend: usize) {
     let mut purged = 0u32;
@@ -19381,6 +18440,7 @@ fn unpin_ranges(unpinned: &mut alloc::vec::Vec<UnpinRange>, mut pgstart: usize, 
     );
 }
 
+
 /// GET_PIN_STATUS: any unpinned range touching [pgstart,pgend]?
 fn any_unpinned(unpinned: &[UnpinRange], pgstart: usize, pgend: usize) -> bool {
     unpinned.iter().any(|r| range_in_range(*r, pgstart, pgend))
@@ -19395,6 +18455,7 @@ fn any_unpinned(unpinned: &[UnpinRange], pgstart: usize, pgend: usize) -> bool {
 // and is freed by ashmem_file_close (ops.close, exactly once per open
 // file description). Callers hold an Arc<File> from the fd table, so the
 // close op cannot have run yet.
+
 fn area_of<'a>(file: &'a crate::fs::types::File) -> Option<&'a AshmemArea> {
     // The area box is the description's private data (INV-FS-FILEPRIV-1,
     // the framework edge); the Arc<File> callers hold pins it.
@@ -19479,6 +18540,7 @@ fn ashmem_file_close(file: &crate::fs::types::File) -> i32 {
     0
 }
 
+
 /// /dev/ashmem file operations. Write is a declared absence (the
 /// Linux driver has no .write_iter either).
 pub static ASHMEM_OPS: crate::fs::types::FileOps = crate::fs::types::FileOps::builder()
@@ -19487,6 +18549,7 @@ pub static ASHMEM_OPS: crate::fs::types::FileOps = crate::fs::types::FileOps::bu
     .close(ashmem_file_close)
     .build();
 
+
 /// True when `file` is an open /dev/ashmem description.
 pub fn is_ashmem_file(file: &crate::fs::types::File) -> bool {
     match file.get_ops() {
@@ -19494,6 +18557,7 @@ pub fn is_ashmem_file(file: &crate::fs::types::File) -> bool {
         None => false,
     }
 }
+
 
 /// devfs_open hook: allocate the per-open area.
 pub fn ashmem_open(file: &crate::fs::types::File) -> i32 {
@@ -19507,6 +18571,7 @@ pub fn ashmem_open(file: &crate::fs::types::File) -> i32 {
 // ioctl
 // ============================================================================
 
+
 /// Per-fd ioctl dispatch (ops identity, the loop/evdev pattern).
 /// Returns Some(ret) when the file is ashmem, None otherwise.
 pub fn ashmem_file_ioctl(
@@ -19519,6 +18584,7 @@ pub fn ashmem_file_ioctl(
     }
     Some(ashmem_ioctl(file, request, arg))
 }
+
 
 /// `arg` is the raw syscall argument; every user-pointer use rides the
 /// exception-table uaccess paths (validated before dereference).
@@ -19674,6 +18740,7 @@ fn ashmem_ioctl(file: &crate::fs::types::File, request: u32, arg: usize) -> i64 
 // ============================================================================
 // mmap
 // ============================================================================
+
 
 /// ashmem mmap handler, called from sys_mmap once the file was verified
 /// to be /dev/ashmem (is_ashmem_file).
@@ -19868,30 +18935,14 @@ pub fn ashmem_mmap(
 //
 // Kernel layer policy (docs/architecture/kernel-layers.md):
 // this module must stay Safe Rust.
-const MAX_INITCALLS: usize = 32;
 
-static TABLE: Spinlock<[Option<DeviceInit>; MAX_INITCALLS]> =
+pub const MAX_INITCALLS: usize = 32;
+
+pub static TABLE: Spinlock<[Option<DeviceInit>; MAX_INITCALLS]> =
     Spinlock::new([const { None }; MAX_INITCALLS]);
-static COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Register a device probe row (the initcall-table write side). Rows
-/// beyond the table capacity are dropped with a loud report — a silent
-/// driver no-probe is the exact failure class this seam exists to make
-/// visible.
-pub fn register_initcall(row: DeviceInit) {
-    let mut t = TABLE.lock();
-    let i = COUNT.load(Ordering::Relaxed);
-    if i >= MAX_INITCALLS {
-        crate::pr_err!(
-            "initcall: table full ({}), dropped probe '{}'",
-            MAX_INITCALLS,
-            row.name
-        );
-        return;
-    }
-    t[i] = Some(row);
-    COUNT.store(i + 1, Ordering::Release);
-}
+pub static COUNT: AtomicUsize = AtomicUsize::new(0);
+
 
 /// Drain one level's probes in registration order (the reference's
 /// `do_initcalls`). Negative probes (0 devices) print nothing at the
@@ -19916,57 +18967,16 @@ pub fn run_initcalls(level: InitLevel) -> usize {
     bound
 }
 
-/// The boot-report helper the framework's print sites use (keeps the
-/// existing `print_status` strings identical to the named-call era).
-pub fn level_summary(level: InitLevel) -> alloc::string::String {
-    let n = COUNT.load(Ordering::Acquire);
-    let mut parts: Vec<&'static str> = Vec::new();
-    let table = TABLE.lock();
-    for i in 0..n.min(MAX_INITCALLS) {
-        let Some(row) = &table[i] else { continue };
-        if row.level == level {
-            parts.push(row.name);
-        }
-    }
-    format!("{:?}[{}]", level, parts.len())
-}
-
-// ════════════════ drm ═════════════════════════════════
-// (was drm/mod.rs)
-// Minimal DRM/KMS character devices (/dev/dri/card0 + /dev/dri/renderD128)
-//
-// Implements just enough of the Linux DRM ioctl surface for the
-// OpenHarmony display HDI stack:
-//
-// - composer (drivers/peripheral/display/composer): drmSetClientCap
-//   (UNIVERSAL_PLANES + ATOMIC), drmSetMaster/drmIsMaster,
-//   drmModeGetResources/Crtc/Encoder/Connector/Plane(+Properties),
-//   drmModeCreatePropertyBlob, drmModeAddFB2/RmFB, drmPrimeFDToHandle,
-//   GEM_CLOSE, drmModeAtomicCommit and drmWaitVBlank.
-// - buffer allocator (drivers/peripheral/display/buffer on renderD128):
-//   drmDropMaster, DRM_IOCTL_MODE_CREATE_DUMB / DESTROY_DUMB,
-//   drmPrimeHandleToFD, plus mmap() and DMA_BUF_IOCTL_SYNC on the
-//   exported prime fd.
-//
-// Scanout is backed by the virtio-gpu 2D device: every GEM object that
-// an atomic commit puts on the primary plane gets its own virtio
-// RESOURCE_CREATE_2D + ATTACH_BACKING; a flip is TRANSFER_TO_HOST_2D +
-// (SET_SCANOUT when the resource changes) + RESOURCE_FLUSH.
-//
-// The DRM object model is fixed and tiny (one CRTC/encoder/connector/
-// primary plane), mirroring how QEMU virtio-gpu presents itself. The
-// plane exposes the rockchip-style "NAME"/"PLANE_MASK" enum/bitmask
-// properties the OH composer matches planes with.
-// ============================================================================
-// Device numbers / nodes
-// ============================================================================
 
 /// Linux DRM primary-node major.
 const DRM_MAJOR: u32 = 226;
+
 /// Same, exposed for the sysfs class registration (dev/char link names).
 pub const DRM_MAJOR_NUM: u32 = DRM_MAJOR;
+
 /// /dev/dri/card0 (primary node, opened by the composer).
 pub const DEV_DRM_CARD0: crate::fs::types::DevNo = crate::fs::types::DevNo::new(DRM_MAJOR, 0);
+
 /// /dev/dri/renderD128 (render node, opened by the gbm gralloc).
 pub const DEV_DRM_RENDER: crate::fs::types::DevNo = crate::fs::types::DevNo::new(DRM_MAJOR, 128);
 
@@ -19974,47 +18984,79 @@ pub const DEV_DRM_RENDER: crate::fs::types::DevNo = crate::fs::types::DevNo::new
 // KMS object IDs (single fixed pipeline)
 // ============================================================================
 
-const OBJ_CRTC: u32 = 40;
-const OBJ_ENCODER: u32 = 41;
-const OBJ_CONNECTOR: u32 = 42;
-const OBJ_PLANE: u32 = 43;
+pub const OBJ_CRTC: u32 = 40;
+
+pub const OBJ_ENCODER: u32 = 41;
+
+pub const OBJ_CONNECTOR: u32 = 42;
+
+pub const OBJ_PLANE: u32 = 43;
+
 
 /// Property IDs (the composer looks properties up by NAME through
 /// OBJ_GETPROPERTIES + GETPROPERTY; the ids themselves are arbitrary).
 const PROP_CRTC_ACTIVE: u32 = 1;
+
 const PROP_CRTC_MODE_ID: u32 = 2;
+
 const PROP_CRTC_OUTFENCE: u32 = 3;
+
 const PROP_CRTC_PLANE_MASK: u32 = 4;
+
 const PROP_CONN_DPMS: u32 = 5;
+
 const PROP_CONN_CRTC_ID: u32 = 6;
+
 const PROP_CONN_BRIGHTNESS: u32 = 7;
+
 const PROP_PLANE_TYPE: u32 = 8;
+
 const PROP_PLANE_FB_ID: u32 = 9;
+
 const PROP_PLANE_CRTC_ID: u32 = 10;
+
 const PROP_PLANE_CRTC_X: u32 = 11;
+
 const PROP_PLANE_CRTC_Y: u32 = 12;
+
 const PROP_PLANE_CRTC_W: u32 = 13;
+
 const PROP_PLANE_CRTC_H: u32 = 14;
+
 const PROP_PLANE_SRC_X: u32 = 15;
+
 const PROP_PLANE_SRC_Y: u32 = 16;
+
 const PROP_PLANE_SRC_W: u32 = 17;
+
 const PROP_PLANE_SRC_H: u32 = 18;
+
 const PROP_PLANE_ZPOS: u32 = 19;
+
 const PROP_PLANE_IN_FENCE_FD: u32 = 20;
+
 const PROP_PLANE_NAME: u32 = 21;
+
 
 /// DRM_MODE_PROP_* flag bits (uapi).
 const DRM_MODE_PROP_RANGE: u32 = 1 << 1;
+
 const DRM_MODE_PROP_ENUM: u32 = 1 << 3;
+
 const DRM_MODE_PROP_BLOB: u32 = 1 << 4;
+
 const DRM_MODE_PROP_BITMASK: u32 = 1 << 5;
+
 const DRM_MODE_PROP_SIGNED_RANGE: u32 = 2 << 6;
+
 const DRM_MODE_PROP_ATOMIC: u32 = 0x8000_0000;
+
 const DRM_MODE_PROP_IMMUTABLE: u32 = 1 << 2;
 
-
 const U64_MAX: u64 = u64::MAX;
+
 const I64_MIN: u64 = i64::MIN as u64;
+
 
 /// Property set for one object: (prop, type-tag) is implicit per list.
 fn crtc_props() -> [PropDesc; 4] {
@@ -20203,6 +19245,7 @@ fn plane_props() -> [PropDesc; 13] {
     ]
 }
 
+
 /// The plane "NAME" enum property (rockchip plane-name style; queried
 /// separately because it rides on plane_props' tail).
 fn plane_name_prop() -> PropDesc {
@@ -20244,15 +19287,20 @@ fn plane_name_prop() -> PropDesc {
 // Fixed mode (matches the virtio-gpu scanout QEMU was started with)
 // ============================================================================
 
-
 const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
+
 const DRM_MODE_TYPE_DRIVER: u32 = 1 << 6;
+
 const DRM_MODE_FLAG_NHSYNC: u32 = 1 << 1;
+
 const DRM_MODE_FLAG_NVSYNC: u32 = 1 << 2;
+
 /// DRM_MODE_CONNECTOR_DSI.
 const DRM_MODE_CONNECTOR_DSI: u32 = 16;
+
 /// DRM_MODE_ENCODER_DSI.
 const DRM_MODE_ENCODER_DSI: u32 = 6;
+
 /// DRM_MODE_CONNECTED.
 const DRM_MODE_CONNECTED: u32 = 1;
 
@@ -20301,18 +19349,28 @@ const fn ioc(dir: u32, nr: u32, size: u32) -> u32 {
 }
 
 const DRM_IOCTL_VERSION: u32 = ioc(3, 0x00, 64);
+
 const DRM_IOCTL_SET_VERSION: u32 = ioc(3, 0x07, 16);
+
 const DRM_IOCTL_GET_CAP: u32 = ioc(3, 0x0c, 16);
+
 const DRM_IOCTL_SET_CLIENT_CAP: u32 = ioc(1, 0x0d, 16);
+
 const DRM_IOCTL_SET_MASTER: u32 = ioc(0, 0x1e, 0);
+
 const DRM_IOCTL_DROP_MASTER: u32 = ioc(0, 0x1f, 0);
+
 const DRM_IOCTL_AUTH_MAGIC: u32 = ioc(1, 0x11, 4);
+
 const DRM_IOCTL_GEM_CLOSE: u32 = ioc(1, 0x09, 4);
+
 /// Upstream libdrm's drm_gem_close passes drm_gem_close (8 bytes:
 /// handle + pad), not a bare u32 — accept both encodings (the
 /// 4-byte one predates the ABI audit; real clients send 8).
 const DRM_IOCTL_GEM_CLOSE_8B: u32 = ioc(1, 0x09, 8);
+
 const DRM_IOCTL_PRIME_HANDLE_TO_FD: u32 = ioc(3, 0x2d, 16);
+
 /// Same ioctl with the CORRECT upstream size: struct drm_prime_handle
 /// is 12 bytes (handle, flags, fd — no pad). The 16-byte constant above
 /// was baked from a wrong layout, so OH libdrm's real
@@ -20328,9 +19386,12 @@ const DRM_IOCTL_PRIME_HANDLE_TO_FD: u32 = ioc(3, 0x2d, 16);
 /// after a successful CREATE_DUMB and every AllocMem failed, killing
 /// the first real frame (r12). Match BOTH encodings.
 const DRM_IOCTL_PRIME_HANDLE_TO_FD_12: u32 = ioc(3, 0x2d, 12);
+
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: u32 = ioc(3, 0x2e, 16);
+
 /// Correct-size alias (see DRM_IOCTL_PRIME_HANDLE_TO_FD_12).
 const DRM_IOCTL_PRIME_FD_TO_HANDLE_12: u32 = ioc(3, 0x2e, 12);
+
 
 /// True when `request` is a PRIME_FD_TO_HANDLE ioctl number (either
 /// size encoding) — io.rs uses this to catch imports aimed at a fd that
@@ -20338,6 +19399,7 @@ const DRM_IOCTL_PRIME_FD_TO_HANDLE_12: u32 = ioc(3, 0x2e, 12);
 pub fn is_prime_import_request(request: u32) -> bool {
     request == DRM_IOCTL_PRIME_FD_TO_HANDLE || request == DRM_IOCTL_PRIME_FD_TO_HANDLE_12
 }
+
 
 /// Bring-up oracle (compose-content): a prime import attempt that never
 /// reaches the DRM dispatch means the caller's fd is NOT a DRM file —
@@ -20366,7 +19428,9 @@ pub fn trace_foreign_prime_ioctl(request: u32, fd: i32, err: i32) {
         );
     }
 }
+
 const DRM_IOCTL_WAIT_VBLANK: u32 = ioc(3, 0x3a, 24);
+
 const DRM_IOCTL_MODE_GETRESOURCES: u32 = ioc(3, 0xa0, 64);
 // Sizes verified against the IMAGE's libdrm.so (constants embedded in
 // drmModeGetCrtc/Encoder: 0xc06864a1 = 104, 0xc01464a6 = 20) and the
@@ -20375,15 +19439,25 @@ const DRM_IOCTL_MODE_GETRESOURCES: u32 = ioc(3, 0xa0, 64);
 // single u32. The wrong sizes (112/24/8) changed the encoded request
 // number, so every real-libdrm call landed in the ENOTTY arm and the
 // composer saw "can not get crtc/encoder".
+
 const DRM_IOCTL_MODE_GETCRTC: u32 = ioc(3, 0xa1, 104);
+
 const DRM_IOCTL_MODE_SETCRTC: u32 = ioc(3, 0xa2, 104);
+
 const DRM_IOCTL_MODE_GETENCODER: u32 = ioc(3, 0xa6, 20);
+
 const DRM_IOCTL_MODE_GETCONNECTOR: u32 = ioc(3, 0xa7, 80);
+
 const DRM_IOCTL_MODE_GETPROPERTY: u32 = ioc(3, 0xaa, 64);
+
 const DRM_IOCTL_MODE_SETPROPERTY: u32 = ioc(3, 0xab, 16);
+
 const DRM_IOCTL_MODE_GETPROPBLOB: u32 = ioc(3, 0xac, 16);
+
 const DRM_IOCTL_MODE_ADDFB: u32 = ioc(3, 0xae, 28);
+
 const DRM_IOCTL_MODE_RMFB: u32 = ioc(3, 0xaf, 4);
+
 const DRM_IOCTL_MODE_PAGE_FLIP: u32 = ioc(3, 0xb0, 24);
 // Upstream-libdrm encodings of the same two ioctls: libdrm builds
 // MODE_RMFB with _IOR (dir=2) and MODE_PAGE_FLIP with _IOW (dir=1),
@@ -20392,46 +19466,66 @@ const DRM_IOCTL_MODE_PAGE_FLIP: u32 = ioc(3, 0xb0, 24);
 // the scanpaint painter: _IOW-encoded PAGE_FLIP returned ENOTTY until
 // the painter switched to the dir-3 form). Accept both encodings; the
 // dir-3 forms stay for whatever the baked-in image still sends.
+
 const DRM_IOCTL_MODE_RMFB_LIBDRM: u32 = ioc(2, 0xaf, 4);
+
 const DRM_IOCTL_MODE_PAGE_FLIP_LIBDRM: u32 = ioc(1, 0xb0, 24);
-const DRM_IOCTL_MODE_CREATE_DUMB: u32 = ioc(3, 0xb2, 32);
+
+pub const DRM_IOCTL_MODE_CREATE_DUMB: u32 = ioc(3, 0xb2, 32);
+
 const DRM_IOCTL_MODE_MAP_DUMB: u32 = ioc(3, 0xb3, 16);
+
 const DRM_IOCTL_MODE_DESTROY_DUMB: u32 = ioc(3, 0xb4, 4);
+
 const DRM_IOCTL_MODE_GETPLANERESOURCES: u32 = ioc(3, 0xb5, 16);
+
 const DRM_IOCTL_MODE_GETPLANE: u32 = ioc(3, 0xb6, 32);
+
 const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u32 = ioc(3, 0xb9, 32);
+
 const DRM_IOCTL_MODE_ADDFB2: u32 = ioc(3, 0xb8, 104);
+
 /// NOTE: the OH image ships a libdrm that still uses the PRE-4.0
 /// drm_mode_atomic layout (objs_ptr/count_props_ptr/props_ptr/
 /// prop_values_ptr/user_data, 56 bytes) — not the mainline count_props
 /// layout. Both /dev nodes and this driver must speak that layout.
 const DRM_IOCTL_MODE_ATOMIC: u32 = ioc(3, 0xbc, 56);
+
 const DRM_IOCTL_MODE_CREATEPROPBLOB: u32 = ioc(3, 0xbd, 16);
+
 const DRM_IOCTL_MODE_DESTROYPROPBLOB: u32 = ioc(3, 0xbe, 4);
+
 /// DRM_IOCTL_VIRTGPU_GETPARAM (virtio-gpu driver-private, nr 0x43).
 const DRM_IOCTL_VIRTGPU_GETPARAM: u32 = ioc(3, 0x43, 16);
 
+
 /// DRM_CAP_* ids queried through DRM_IOCTL_GET_CAP.
 const DRM_CAP_DUMB_BUFFER: u64 = 0x1;
+
 const DRM_CAP_VBLANK_HIGH_CRTC: u64 = 0x2;
+
 const DRM_CAP_PRIME: u64 = 0x5;
+
 const DRM_CAP_CURSOR_WIDTH: u64 = 0x8;
+
 const DRM_CAP_CURSOR_HEIGHT: u64 = 0x9;
+
 /// DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT.
 const DRM_PRIME_CAPS: u64 = 0x3;
 
+
 /// DRM_CLIENT_CAP_UNIVERSAL_PLANES / _ATOMIC.
 const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+
 const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
 
+
 /// DMA_BUF_IOCTL_SYNC (_IOW('b', 0, u64), issued on prime fds).
-const DMA_BUF_IOCTL_SYNC: u32 = 0x4008_6200;
+pub const DMA_BUF_IOCTL_SYNC: u32 = 0x4008_6200;
 
 // ============================================================================
 // GEM objects, framebuffers, blobs
 // ============================================================================
-
-
 
 impl Drop for GemObject {
     fn drop(&mut self) {
@@ -20447,7 +19541,6 @@ impl Drop for GemObject {
     }
 }
 
-
 static DRM_STATE: Spinlock<DrmState> = Spinlock::new(DrmState {
     gems: BTreeMap::new(),
     fbs: BTreeMap::new(),
@@ -20456,9 +19549,13 @@ static DRM_STATE: Spinlock<DrmState> = Spinlock::new(DrmState {
 });
 
 static NEXT_GEM_ID: AtomicU32 = AtomicU32::new(1000);
+
 static NEXT_FB_ID: AtomicU32 = AtomicU32::new(100);
+
 static NEXT_BLOB_ID: AtomicU32 = AtomicU32::new(200);
+
 static NEXT_VIRTIO_RES: AtomicU32 = AtomicU32::new(2); // 1 = fbdev fb
+
 
 /// DRM fourcc -> virtio-gpu 2D format. Both describe the same memory
 /// byte order; see the format table in virtio_cmd.rs.
@@ -20493,11 +19590,13 @@ fn drmdev_write(_file: &crate::fs::types::File, buf: &[u8]) -> isize {
     buf.len() as isize
 }
 
+
 /// File ops for /dev/dri/card0 and /dev/dri/renderD128.
 pub static DRM_OPS: crate::fs::types::FileOps = crate::fs::types::FileOps::builder()
     .read(drmdev_read)
     .write(drmdev_write)
     .build();
+
 
 /// True when the File is one of the /dev/dri nodes.
 pub fn is_drm_file(file: &crate::fs::types::File) -> bool {
@@ -20517,6 +19616,7 @@ fn prime_write(_file: &crate::fs::types::File, _buf: &[u8]) -> isize {
     -25
 }
 
+
 /// Close: drop the Arc<GemObject> the export stashed in private_data.
 fn prime_close(file: &crate::fs::types::File) -> i32 {
     // private_data was installed by prime_handle_to_fd as
@@ -20528,6 +19628,7 @@ fn prime_close(file: &crate::fs::types::File) -> i32 {
     }
     0
 }
+
 
 /// lseek on a prime fd — Linux dma-buf parity (dma_buf_llseek): the
 /// file position ranges over the buffer's bytes and SEEK_END yields the
@@ -20562,6 +19663,7 @@ pub static PRIME_OPS: crate::fs::types::FileOps = crate::fs::types::FileOps::bui
     .close(prime_close)
     .build();
 
+
 /// True when the File is an exported DRM prime fd.
 pub fn is_prime_file(file: &crate::fs::types::File) -> bool {
     match file.get_ops() {
@@ -20569,6 +19671,7 @@ pub fn is_prime_file(file: &crate::fs::types::File) -> bool {
         None => false,
     }
 }
+
 
 /// fstat(2) for DRM files. Linux parity the importers depend on:
 /// the /dev/dri nodes stat as character devices (rdev 226:0/226:128),
@@ -20615,6 +19718,7 @@ pub fn drm_file_stat(file: &crate::fs::types::File, stat: &mut crate::fs::types:
     None
 }
 
+
 /// GEM object backing a prime fd.
 fn prime_file_gem(file: &crate::fs::types::File) -> Option<Arc<GemObject>> {
     // private_data holds a Box<Arc<GemObject>> installed at export (the
@@ -20627,6 +19731,7 @@ fn prime_file_gem(file: &crate::fs::types::File) -> Option<Arc<GemObject>> {
 // ============================================================================
 // uaccess helpers
 // ============================================================================
+
 
 /// Copy `size` bytes from user `arg`, zero-padded/extended into a fixed
 /// stack buffer of N bytes. Returns None on EFAULT.
@@ -20645,6 +19750,7 @@ fn copy_in<const N: usize>(arg: usize, size: usize) -> Option<[u8; N]> {
     Some(buf)
 }
 
+
 /// Copy `size` bytes of a fixed buffer out to user `arg`.
 fn copy_out<const N: usize>(arg: usize, buf: &[u8; N], size: usize) -> bool {
     let n = size.min(N);
@@ -20656,6 +19762,7 @@ fn copy_out<const N: usize>(arg: usize, buf: &[u8; N], size: usize) -> bool {
     }
     crate::arch::uaccess_safe::copy_out(arg, &buf[..n]) == 0
 }
+
 
 /// Byte-image view of a u32 id array for the copy_out path (the u32
 /// arrays are plain ids; the byte relabeling is layout-only).
@@ -20670,12 +19777,15 @@ mod bytemod {
 fn rdu32(b: &[u8], off: usize) -> u32 {
     u32::from_ne_bytes(b[off..off + 4].try_into().unwrap())
 }
+
 fn wru32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
 }
+
 fn rdu64(b: &[u8], off: usize) -> u64 {
     u64::from_ne_bytes(b[off..off + 8].try_into().unwrap())
 }
+
 fn wru64(b: &mut [u8], off: usize, v: u64) {
     b[off..off + 8].copy_from_slice(&v.to_ne_bytes());
 }
@@ -20683,6 +19793,7 @@ fn wru64(b: &mut [u8], off: usize, v: u64) {
 // ============================================================================
 // DRM ioctl implementation
 // ============================================================================
+
 
 /// Handle a DRM ioctl on a /dev/dri node.
 pub fn drm_ioctl(request: u32, arg: usize) -> i64 {
@@ -20707,12 +19818,14 @@ pub fn drm_ioctl(request: u32, arg: usize) -> i64 {
 // ============================================================================
 
 static SEQ_N: AtomicU32 = AtomicU32::new(0);
+
 static SEQ_SEEN_REQS: [AtomicU32; 16] = [
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
 ];
+
 static SEQ_SEEN_N: AtomicU32 = AtomicU32::new(0);
 
 fn trace_seq(request: u32, ret: i64) {
@@ -20741,6 +19854,7 @@ fn trace_seq(request: u32, ret: i64) {
         crate::pr_warn!("drm[{}] new-req {:#x} -> {} (after #{} ioctls)", pid, request, ret, n);
     }
 }
+
 static TRACE_COUNTS: [AtomicU32; 8] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
@@ -20751,13 +19865,21 @@ static TRACE_COUNTS: [AtomicU32; 8] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+
 const T_RES: usize = 0; // GETRESOURCES-family (crtc/encoder/connector/plane/props)
+
 const T_DUMB: usize = 1; // CREATE_DUMB
+
 const T_EXPORT: usize = 2; // PRIME_HANDLE_TO_FD
+
 const T_IMPORT: usize = 3; // PRIME_FD_TO_HANDLE
+
 const T_FB: usize = 4; // ADDFB2
+
 const T_ATOMIC: usize = 5; // ATOMIC
+
 const T_VBLANK: usize = 6; // WAIT_VBLANK
+
 const T_UNHANDLED: usize = 7; // ENOTTY answers
 
 fn trace_ioctl(request: u32, ret: i64) {
@@ -20874,6 +19996,7 @@ fn drm_ioctl_inner(request: u32, arg: usize) -> i64 {
     }
 }
 
+
 /// DRM_IOCTL_VIRTGPU_GETPARAM (0xc0106443) — the first ioctl Mesa's
 /// virtio_gpu dri driver issues after the loader picks it via the
 /// DRM_IOCTL_VERSION name. The QEMU device here has no virgl/3D, so
@@ -20907,6 +20030,7 @@ fn virtgpu_getparam(arg: usize) -> i64 {
     }
     0
 }
+
 
 /// Read a lone u32 ioctl argument (RMFB, GEM_CLOSE, DESTROY_DUMB...).
 fn rdu32_or(arg: usize) -> u32 {
@@ -21006,6 +20130,7 @@ fn drm_set_client_cap(arg: usize) -> i64 {
 
 // --- resources ------------------------------------------------------------
 
+
 /// GETRESOURCES: one CRTC, one encoder, one connector (no fbs listed).
 fn get_resources(arg: usize) -> i64 {
     let Some(mut b) = copy_in::<64>(arg, 64) else { return -14 };
@@ -21067,6 +20192,7 @@ fn get_resources(arg: usize) -> i64 {
     0
 }
 
+
 /// GETCRTC: report the fixed mode, no fb bound initially.
 fn get_crtc(arg: usize) -> i64 {
     let Some(mut b) = copy_in::<104>(arg, 104) else { return -14 };
@@ -21081,6 +20207,7 @@ fn get_crtc(arg: usize) -> i64 {
     }
     0
 }
+
 
 /// SETCRTC: legacy modeset — accept the fixed mode, reject others.
 fn set_crtc(arg: usize) -> i64 {
@@ -21116,6 +20243,7 @@ fn get_encoder(arg: usize) -> i64 {
     }
     0
 }
+
 
 /// GETCONNECTOR: connected DSI panel with the fixed mode and the
 /// possible encoder.
@@ -21191,6 +20319,7 @@ fn get_plane_resources(arg: usize) -> i64 {
     0
 }
 
+
 /// Formats advertised on the primary plane (32-bit RGB fourccs).
 /// XBGR8888 must be listed: the gralloc's FB-path allocation converts
 /// PIXEL_FMT_BGRX_8888 to DRM_FORMAT_XBGR8888 (DrmAllocator::Allocate
@@ -21230,6 +20359,7 @@ fn get_plane(arg: usize) -> i64 {
 
 // --- properties ------------------------------------------------------------
 
+
 /// Property lists per object.
 fn props_for_obj(obj_id: u32) -> Option<Vec<PropDesc>> {
     if obj_id == OBJ_CRTC {
@@ -21244,6 +20374,7 @@ fn props_for_obj(obj_id: u32) -> Option<Vec<PropDesc>> {
         None
     }
 }
+
 
 /// OBJ_GETPROPERTIES: (prop_id, value) pairs for one object.
 fn obj_get_properties(arg: usize) -> i64 {
@@ -21296,6 +20427,7 @@ fn obj_get_properties(arg: usize) -> i64 {
     }
     0
 }
+
 
 /// GETPROPERTY: full description of one property.
 fn get_property(arg: usize) -> i64 {
@@ -21355,6 +20487,7 @@ fn get_property(arg: usize) -> i64 {
     0
 }
 
+
 /// Find a property descriptor by its id (search all three lists).
 fn props_for_obj_by_prop(prop_id: u32) -> Option<PropDesc> {
     if let Some(p) = crtc_props().iter().find(|p| p.prop_id == prop_id) {
@@ -21371,6 +20504,7 @@ fn props_for_obj_by_prop(prop_id: u32) -> Option<PropDesc> {
     }
     None
 }
+
 
 /// PropDesc carries &'static data — cheap to clone out of the arrays.
 fn clone_prop(p: &PropDesc) -> PropDesc {
@@ -21565,6 +20699,7 @@ fn map_dumb(arg: usize) -> i64 {
 
 // --- prime import/export ------------------------------------------------------------
 
+
 /// PRIME_HANDLE_TO_FD: install an anonymous dma-buf-style file that
 /// carries the GEM object (mmap + DMA_BUF_IOCTL_SYNC + FD_TO_HANDLE).
 fn prime_handle_to_fd(arg: usize, size: usize) -> i64 {
@@ -21611,6 +20746,7 @@ fn prime_handle_to_fd(arg: usize, size: usize) -> i64 {
     }
     0
 }
+
 
 /// PRIME_FD_TO_HANDLE: resolve a prime fd back to a GEM handle. The fd
 /// may have been exported on the other node (or another process).
@@ -21697,6 +20833,7 @@ fn prime_fd_to_handle(arg: usize, size: usize) -> i64 {
     }
     0
 }
+
 
 /// Ioctls on a prime fd (dma-buf file).
 pub fn prime_file_ioctl(_file: &crate::fs::types::File, request: u32, _arg: usize) -> Option<i64> {
@@ -21818,6 +20955,7 @@ fn rmfb(fb_id: u32) -> i64 {
 // the reference kernel's drm debugfs framebuffer-dump paths (likewise
 // diagnostic-only, not a runtime API). Not runtime state: gated off in
 // production boots.
+
 fn present_fb(fb_id: u32) -> i64 {
     // Snapshot the FB data under the lock, then run the virtio sequence
     // lock-free (device transactions can take milliseconds under TCG).
@@ -21961,6 +21099,7 @@ fn page_flip(arg: usize) -> i64 {
     present_fb(fb_id)
 }
 
+
 /// MODE_ATOMIC: walk the OH-layout request arrays, pick up the primary
 /// plane's FB_ID (and CRTC attach), then present.
 fn mode_atomic(arg: usize) -> i64 {
@@ -22097,21 +21236,28 @@ fn mode_atomic(arg: usize) -> i64 {
 
 // --- vblank ------------------------------------------------------------
 
+
 /// Nominal vblank period (60 Hz), nanoseconds.
 const VBLANK_NS: u64 = 16_666_666;
+
 /// _DRM_VBLANK_RELATIVE.
 const DRM_VBLANK_RELATIVE: u32 = 0x1;
+
 /// _DRM_VBLANK_ABSOLUTE.
 const DRM_VBLANK_TYPES_MASK: u32 = 0x3;
+
 const DRM_VBLANK_EVENT: u32 = 0x400_0000;
+
 /// _DRM_VBLANK_SECONDARY selects pipe 1 — only pipe 0 exists here, so it
 /// is ignored (the composer only sets it for pipe-1 CRTCs).
 const DRM_VBLANK_SECONDARY: u32 = 0x2000_0000;
+
 const DRM_VBLANK_HIGH_CRTC_MASK: u32 = 0x3e;
 
 fn vblank_seq_at(ns: u64) -> u64 {
     ns / VBLANK_NS
 }
+
 
 /// Sleep (interruptible) until `deadline_ns` (monotonic since boot).
 /// Returns false when a signal interrupted the wait.
@@ -22158,6 +21304,7 @@ fn sleep_until_ns(deadline_ns: u64) -> bool {
         }
     }
 }
+
 
 /// WAIT_VBLANK: timer-driven 60 Hz vblank model (no real display IRQ in
 /// virtio-gpu 2D mode). Relative waits sleep to the next boundary,
@@ -22208,6 +21355,7 @@ fn wait_vblank(arg: usize) -> i64 {
 // ============================================================================
 // mmap resolution (called from the mmap syscall path)
 // ============================================================================
+
 
 /// Resolve an mmap on a DRM file into a (phys, len) pair the syscall
 /// path can map. `offset` is 0 for prime fds (their private GEM) or the
@@ -22265,58 +21413,3 @@ pub fn gem_mmap_resolve(
 // ============================================================================
 // init
 // ============================================================================
-
-/// Register the DRM character devices and create the /dev/dri nodes.
-/// Called after the GPU framebuffer came up (the flip path needs the
-/// virtio-gpu device).
-pub fn init_drm() -> Result<(), ()> {
-    crate::fs::hotpath::devfs::register_char_device(DEV_DRM_CARD0, &DRM_OPS)?;
-    crate::fs::hotpath::devfs::register_char_device(DEV_DRM_RENDER, &DRM_OPS)?;
-
-    crate::fs::hotpath::devfs::mkdir("dri")?;
-    crate::fs::hotpath::devfs::mknod("dri/card0", DEV_DRM_CARD0, 0o666)?;
-    crate::fs::hotpath::devfs::mknod("dri/renderD128", DEV_DRM_RENDER, 0o666)?;
-
-    // DrmDisplay::SetDisplayPowerStatus opens /dev/graphics/fb0 and
-    // FBIOBLANKs it; alias the existing fb0 node (the OH power-state
-    // path reports NOT_SUPPORT when it is missing).
-    crate::fs::hotpath::devfs::mkdir("graphics")?;
-    crate::fs::hotpath::devfs::mknod("graphics/fb0", crate::fs::hotpath::DEV_FB0, 0o666)?;
-
-    // sysfs class entries for the DRM nodes, rooted at the virtio-gpu
-    // PCI function: /sys/class/drm/{card0,renderD128} +
-    // /sys/dev/char/226:{0,128} + the PCI device dir libdrm's
-    // drmGetDevice(fd) walk needs (see register_drm_device).
-    let slot_name = gpu_pci_slot_name();
-    crate::fs::hotpath::sysfs::register_drm_device(&slot_name);
-
-    crate::pr_info!(
-        "drm: /dev/dri/card0 + renderD128 registered (crtc={} conn={} enc={} plane={})",
-        OBJ_CRTC,
-        OBJ_CONNECTOR,
-        OBJ_ENCODER,
-        OBJ_PLANE
-    );
-    Ok(())
-}
-
-/// PCI_SLOT_NAME of the probed virtio-gpu function ("0000:00:0b.0"),
-/// derived from the device's ECAM address. "0000:00:00.0" when the BDF
-/// cannot be recovered (the sysfs tree still gets a consistent shape).
-fn gpu_pci_slot_name() -> alloc::string::String {
-    use core::fmt::Write as _;
-    let bdf = crate::drivers::hotpath::with_gpu_device(|dev| {
-        let off = dev.pci_ecam_addr().wrapping_sub(crate::drivers::hotpath::ecam_base());
-        (
-            ((off >> 20) & 0xff) as u8,
-            ((off >> 15) & 0x1f) as u8,
-            ((off >> 12) & 0x7) as u8,
-        )
-    });
-    let mut s = alloc::string::String::new();
-    let _ = match bdf {
-        Some((bus, slot, func)) => write!(s, "0000:{:02x}:{:02x}.{}", bus, slot, func),
-        None => write!(s, "0000:00:00.0"),
-    };
-    s
-}

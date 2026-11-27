@@ -457,7 +457,7 @@ const ROOT_DISK_NAME: &str = "vda";
 
 /// Is a virtio-blk GenDisk present (MMIO or PCI)?
 fn root_disk_present() -> bool {
-    crate::drivers::hotpath::get_pci_gen_disk().is_some()
+    crate::api::drivers::get_pci_gen_disk().is_some()
         || crate::drivers::hotpath::virtio_blk_get_device().is_some()
 }
 

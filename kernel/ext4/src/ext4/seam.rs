@@ -54,7 +54,7 @@ fn fsctx_mount_instance_row(src: &str, ro: bool) -> Result<(alloc::sync::Arc<Ino
         .trim_start_matches("/dev/block/")
         .trim_start_matches("/dev/")
         .trim_matches('/');
-    let disk = crate::drivers::hotpath::get_pci_gen_disk_by_name(trimmed);
+    let disk = crate::api::drivers::get_pci_gen_disk_by_name(trimmed);
     if let Some(disk) = disk {
         let (root, effective_ro) = super::mount_loop_instance(disk, ro)?;
         return Ok((root, effective_ro));
@@ -310,7 +310,7 @@ pub fn mount_instance_table_row(
             .trim_start_matches("/dev/block/")
             .trim_start_matches("/dev/")
             .trim_matches('/');
-        crate::drivers::hotpath::get_pci_gen_disk_by_name(trimmed)
+        crate::api::drivers::get_pci_gen_disk_by_name(trimmed)
     };
 
     if let Some(disk) = disk_of_source(source) {
@@ -352,7 +352,7 @@ pub fn mount_instance_table_row(
         return Err(errno::Errno::DeviceOrResourceBusy.as_neg_i32());
     }
     let _fs = super::get_ext4_fs().ok_or(errno::Errno::NoSuchDevice.as_neg_i32())?;
-    if let Some(disk) = crate::drivers::hotpath::get_pci_gen_disk() {
+    if let Some(disk) = crate::api::drivers::get_pci_gen_disk() {
         super::mount_ext4(disk).map_err(|e| e as i32)?;
     } else if let Some(virtio_dev) = crate::drivers::hotpath::virtio_blk_get_device() {
         // get_device() hands out a &'static VirtIOBlkDevice
