@@ -272,7 +272,7 @@ supersede §3's rows where the two differ.
 | kallsyms | `/proc/kallsyms` | `kernel/src/dfx/ksyms.rs` (137 lines) |
 | backtrace facility | `dump_stack()`, `dump_regs()`, `dump_csrs()` | `kernel/src/dfx/backtrace.rs` (319 lines) |
 | taint | kernel taint bitmask | `kernel/src/dfx/taint.rs` |
-| release gate | MISSING (design item 3): no `scripts/debug_gate.py`; instruments not compiled out of release; only isolated feature gates (`dfx-taskdump-bt`, `dfx-futex-trace` in `kernel/src/dfx/taskdump.rs`) | — |
+| release gate | GATE SCRIPT LANDED (dbg-arch lane, 2026-11-27): `scripts/debug_gate.py` implements the §6 checks (report mode default; `--strict` enforces). Baseline measurement on the release x86_64 ELF of this tree: **151 dfx instrument symbols survive in release** (the compile-out is per-instrument future work); **26 files** write the console outside the log-buffer allowlist; **60** hunt-named `rux:` points carry no §5.3 verdict; **111/111** declared events have call sites (always enforced, green). Isolated feature gates (`dfx-taskdump-bt`, `dfx-futex-trace` in `kernel/src/dfx/taskdump.rs`) predate the gate | `scripts/debug_gate.py` |
 | boot-time switches | `trace_event=` (canonical arming) + the frozen 6-switch `dfx=` table (§8.1) + the retired-token compat arms (`hilogcensus=1`, `spinwatch=1`) + per-instrument cmdlines (`syscost=1`, `fsw=1`, `mmprof=1`, …) | `kernel/src/trace/files.rs`, `kernel/src/dfx/switches.rs`, `kernel/src/lib.rs:950-967` |
 
 ### 8.3 Trace-point group comparison with the reference (item 1, second half)
@@ -301,8 +301,8 @@ not a bulk import.
 | item (§7) | status on main, 2026-11-27 |
 |---|---|
 | 1. page-fault points + group comparison | page-fault wiring: DONE (pre-port, all three arches). Call-site coverage: 109/109 events wired (pre-port). Group comparison: DONE (§8.3); first declare+wire pair (timer expiry) landed by the dbg-arch lane |
-| 2. dynamic debug | OPEN — facility core landed by the dbg-arch lane; the printers replacement (§3.3) is a per-subsystem campaign |
-| 3. release gate | OPEN — gate script + measurement landed by the dbg-arch lane; compile-out is per-instrument work behind the script's verdicts |
+| 2. dynamic debug | FACILITY CORE LANDED by the dbg-arch lane (site table + control file + macro rewiring, release compile-out verified); the printers replacement (§3.3) is a per-subsystem campaign |
+| 3. release gate | GATE SCRIPT + MEASUREMENT LANDED by the dbg-arch lane (§8.2's baseline: 151 release instrument symbols, 26 raw-writer files, 60 unadjudicated rux points); the compile-out and the printer-to-log-buffer conversion are per-subsystem work behind the script's verdicts |
 | 4. adjudicate the `rux` group | OPEN, campaign-scale: 60 `rux:` events, subsystem by subsystem, one verdict each into docs/development/dfx-align-plan.md |
 | 5. tracefs control files | LARGELY DONE (pre-port): the reference control set of §8.2 exists; remaining gap is pid filtering (the `filter` files carry the standard "none" note, no filter engine) |
 | 6. kprobes | OPEN |
