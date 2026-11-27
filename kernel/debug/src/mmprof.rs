@@ -13,10 +13,109 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::debug::hotpath::{
-    BUCKETS, COMMS, SCALARS, STATS, B_N, B_NAMES, M_ADD, M_FIXEDMUN, M_FINDFREE, M_LOCKWAIT,
+    SCALARS, STATS, MMPROF_EMPTY, M_ADD, M_FIXEDMUN, M_FINDFREE, M_LOCKWAIT,
     M_TOTAL, MP_COVER, MP_LOCK, MP_PTE, MP_TOTAL, MU_BODY, MU_SURG, MU_TLB, MU_WALK, MU_YIELD,
     S_ANON0, S_FIXED, S_HINT, S_MUNLOOPS, S_UNPAGES, S_UNEMPTY,
 };
+use crate::debug::types::{CommEnt, PhaseStat};
+use core::sync::atomic::AtomicU8;
+
+// ---- length buckets for successful mmaps (count + cycles) ----
+pub const B_LE64K: usize = 0;
+pub const B_LE1M: usize = 1;
+pub const B_LE16M: usize = 2;
+pub const B_GT16M: usize = 3;
+pub const B_N: usize = 4;
+pub const B_NAMES: [&str; B_N] = ["len<=64K", "len<=1M", "len<=16M", "len>16M"];
+
+// ---- per-comm issuer attribution (mmap count) ----
+pub const COMM_SLOTS: usize = 8;
+
+pub static BUCKETS: [PhaseStat; B_N] = [MMPROF_EMPTY; B_N];
+
+const EMPTY_COMM: CommEnt = CommEnt {
+    comm: [const { AtomicU8::new(0) }; 16],
+    n: AtomicU64::new(0),
+};
+pub static COMMS: [CommEnt; COMM_SLOTS] = [EMPTY_COMM; COMM_SLOTS];
+
+/// Account a successful mmap's cycles into its length bucket.
+#[inline]
+pub fn bucket_len(total: usize, t0: u64) {
+    let b = if total <= 64 * 1024 {
+        B_LE64K
+    } else if total <= 1024 * 1024 {
+        B_LE1M
+    } else if total <= 16 * 1024 * 1024 {
+        B_LE16M
+    } else {
+        B_GT16M
+    };
+    let d = crate::debug::hotpath::mmprof_now().saturating_sub(t0);
+    BUCKETS[b].count.fetch_add(1, Ordering::Relaxed);
+    BUCKETS[b].cyc.fetch_add(d, Ordering::Relaxed);
+    BUCKETS[b].max.fetch_max(d, Ordering::Relaxed);
+}
+
+/// Attribute one mmap to its issuer's comm (8-slot linear table,
+/// min-count eviction — the first-come table saturated with boot-time
+/// one-shot processes and never named the churner; the churner's count
+/// dwarfs theirs within a minute, so evicting the smallest slot
+/// converges on it).
+#[inline]
+pub fn bump_comm() {
+    let Some(t) = crate::sched::hotpath::current() else {
+        return;
+    };
+    let comm: [u8; 16] = *t.comm();
+    // fast path: present slot
+    for slot in COMMS.iter() {
+        let mut cur = [0u8; 16];
+        for (i, b) in cur.iter_mut().enumerate() {
+            *b = slot.comm[i].load(Ordering::Relaxed);
+        }
+        if cur == comm && slot.n.load(Ordering::Relaxed) != 0 {
+            slot.n.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    // slow path: claim an empty slot, else evict the smallest count
+    let mut victim = 0usize;
+    let mut victim_n = u64::MAX;
+    for (i, slot) in COMMS.iter().enumerate() {
+        let n = slot.n.load(Ordering::Relaxed);
+        if n == 0 {
+            victim = i;
+            victim_n = 0;
+            break;
+        }
+        if n < victim_n {
+            victim = i;
+            victim_n = n;
+        }
+    }
+    let slot = &COMMS[victim];
+    if victim_n == 0 {
+        for (i, b) in comm.iter().enumerate() {
+            slot.comm[i].store(*b, Ordering::Relaxed);
+        }
+        slot.n.store(1, Ordering::Relaxed);
+        return;
+    }
+    // evict: compare_exchange the count so a concurrent claimant cannot
+    // resurrect the evicted comm under us
+    if slot
+        .n
+        .compare_exchange(victim_n, 1, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        for (i, b) in comm.iter().enumerate() {
+            slot.comm[i].store(*b, Ordering::Relaxed);
+        }
+    } else {
+        slot.n.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 const MMPROF_DUMP_SECS: u64 = 60;
 

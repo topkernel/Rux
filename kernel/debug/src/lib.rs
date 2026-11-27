@@ -45,7 +45,11 @@ extern crate alloc;
 mod syscost;
 mod fsw;
 mod schb;
-mod mmprof;
+/// The mmprof record helpers absorbed from the framework hotpath
+/// (p23-shrink-debug absorb segment): bucket/comm attribution + the
+/// dump kthread the api row dispatches to. PUBLIC: the syscall crate
+/// names bucket_len/bump_comm here directly (arm-gated mmap path).
+pub mod mmprof;
 mod reaper;
 mod driftwatch;
 mod filerd;

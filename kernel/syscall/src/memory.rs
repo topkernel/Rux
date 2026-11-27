@@ -323,7 +323,7 @@ pub fn sys_mmap(args: [u64; 6]) -> i64 {
     if mp {
         crate::debug::hotpath::mmprof_add(crate::debug::hotpath::M_TOTAL, mp_t0);
         if ret > 0 {
-            crate::debug::hotpath::bucket_len(args[1] as usize, mp_t0);
+            ::debug::mmprof::bucket_len(args[1] as usize, mp_t0);
         }
     }
     {
@@ -418,7 +418,7 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
     // the sys_mmap wrapper so early EINVAL returns still count).
     let mp = crate::debug::hotpath::mmprof_on();
     if mp {
-        crate::debug::hotpath::bump_comm();
+        ::debug::mmprof::bump_comm();
         if args[3] as u32 & map::MAP_FIXED != 0 || args[3] as u32 & 0x100000 != 0 {
             crate::debug::hotpath::mmprof_bump(crate::debug::hotpath::S_FIXED, 1);
         } else if args[0] == 0 {
