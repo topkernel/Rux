@@ -1108,48 +1108,48 @@ bb11b5259331	kernel/core/src/io_uring/mod.rs	pin_ring	516		INV:INV-IOURING-RING-
 b7593b1708d7	kernel/core/src/io_uring/mod.rs	io_uring_mmap_handler	640		INV:INV-FS-FILEPRIV-1
 b1a05451fd7c	kernel/core/src/io_uring/mod.rs	sqe_at	741	volatile,ptr-ops	INV:INV-IOURING-RING-1
 cd3e37126991	kernel/core/src/io_uring/mod.rs	cqe_write	749	volatile,ptr-ops	INV:INV-IOURING-RING-1
-0fbad79c4e69	kernel/core/src/ipc/hotpath.rs	block_window	473		INV:INV-BINDER-BLOCKVIEW
-75e243a59d6a	kernel/core/src/ipc/hotpath.rs	data_u32	483	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
-c2fc39c9e231	kernel/core/src/ipc/hotpath.rs	write_data_u32	493	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
-4738b904ab58	kernel/core/src/ipc/hotpath.rs	data_obj	510	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
-d5168059b9f2	kernel/core/src/ipc/hotpath.rs	write_data_obj	523	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
-3d7e2e8c0cfa	kernel/core/src/ipc/hotpath.rs	data_obj_mut	540	ptr-ops	INV:INV-BINDER-BLOCKVIEW
-711d1c4bf3f3	kernel/core/src/ipc/hotpath.rs	offsets_entry	551	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
-f07def4feebe	kernel/core/src/ipc/hotpath.rs	extra_write_bytes	566	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
-b96e2114e64b	kernel/core/src/ipc/hotpath.rs	extra_window	581		INV:INV-BINDER-BLOCKVIEW
-73474c739de0	kernel/core/src/ipc/hotpath.rs	pod_bytes	654	raw-construct,ptr-ops	INV:INV-BINDER-STAGE-POD
-3a65dc5cadb2	kernel/core/src/ipc/hotpath.rs	u32_at	666	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
-d09fe1e693ac	kernel/core/src/ipc/hotpath.rs	set_u32	676	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
-bdc4deed4c5d	kernel/core/src/ipc/hotpath.rs	write_u64_at	688	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
-8bcf8d0a7275	kernel/core/src/ipc/hotpath.rs	st	728		INV:INV-BINDER-HELD
-d99f844bcf90	kernel/core/src/ipc/hotpath.rs	st	1911		INV:INV-BINDER-HELD
-eabf7d55179c	kernel/core/src/ipc/hotpath.rs	im	1950		INV:INV-BINDER-HELD
-113fec1b2cf7	kernel/core/src/ipc/hotpath.rs	<module>	2074		INV:INV-FRAME-1
-17f7915246a1	kernel/core/src/ipc/hotpath.rs	<module>	2075		INV:INV-FRAME-1
-db7a48ced405	kernel/core/src/ipc/hotpath.rs	<module>	2076		INV:INV-FRAME-1
-003f535b4b11	kernel/core/src/ipc/hotpath.rs	<module>	2077		INV:INV-FRAME-1
-f3c786c4dc0e	kernel/core/src/ipc/hotpath.rs	<module>	2078		INV:INV-FRAME-1
-2c231247fc10	kernel/core/src/ipc/hotpath.rs	<module>	2079		INV:INV-FRAME-1
-03d752320ec0	kernel/core/src/ipc/hotpath.rs	<module>	2080		INV:INV-FRAME-1
-c0b5186d9302	kernel/core/src/ipc/hotpath.rs	<module>	2081		INV:INV-FRAME-1
-8bf4f6b08582	kernel/core/src/ipc/hotpath.rs	<module>	2082		INV:INV-FRAME-1
-2a5870ae421c	kernel/core/src/ipc/hotpath.rs	<module>	2083		INV:INV-FRAME-1
-6b3c2b210b8a	kernel/core/src/ipc/hotpath.rs	world_section_report	2219	ptr-ops	INV:INV-BINDER-WORLDSEC
-a6e9d854f7fe	kernel/core/src/ipc/hotpath.rs	pm	2321	ptr-ops	GAP
-bf33dee24a8a	kernel/core/src/ipc/hotpath.rs	proc_of_file	2734	ptr-ops	INV:INV-BINDER-PRIV
-18a2ce22de4f	kernel/core/src/ipc/hotpath.rs	proc_of_file	2738		INV:INV-BINDER-PRIV
-5f690d8fb98f	kernel/core/src/ipc/hotpath.rs	proc_ref	2747	ptr-ops	INV:INV-BINDER-PRIV
-f731ba86df05	kernel/core/src/ipc/hotpath.rs	proc_ref	2748		INV:INV-BINDER-PRIV
-8fd27ad860db	kernel/core/src/ipc/hotpath.rs	binder_close	2837		INV:INV-BINDER-PRIV
-e5da0e00e5c0	kernel/core/src/ipc/hotpath.rs	binder_close	2841		INV:INV-BINDER-PRIV
-83bbf1c71b9d	kernel/core/src/ipc/hotpath.rs	binder_close	2842		INV:INV-BINDER-PRIV
-8cdc503711b0	kernel/core/src/ipc/hotpath.rs	binder_mmap_handler	3536	ptr-ops	INV:INV-BINDER-HELD
-a4600a49df71	kernel/core/src/ipc/hotpath.rs	binder_mmap_handler	3685		INV:INV-BINDER-HELD
-61123e4e3989	kernel/core/src/ipc/hotpath.rs	binder_mmap_handler	3702		INV:INV-FRAME-1
-6388ab504946	kernel/core/src/ipc/hotpath.rs	binder_poll_wait	4028		INV:INV-KTASK-1
-d9d112a7f8f8	kernel/core/src/ipc/hotpath.rs	binder_poll_unwait	4068		INV:INV-KTASK-1
-999225b795c6	kernel/core/src/ipc/hotpath.rs	bc_corruption_snapshot	4943	raw-construct	INV:INV-BINDER-PROBE
-76b63f8415e7	kernel/core/src/ipc/hotpath.rs	get	8549		INV:INV-BINDER-PINTASK
+943f3e5cab88	kernel/core/src/ipc/hotpath.rs	block_window	466		INV:INV-BINDER-BLOCKVIEW
+d48128c36d11	kernel/core/src/ipc/hotpath.rs	data_u32	476	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
+473657dbed15	kernel/core/src/ipc/hotpath.rs	write_data_u32	486	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
+6c4f97fdfdc9	kernel/core/src/ipc/hotpath.rs	data_obj	503	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
+19289e25a20a	kernel/core/src/ipc/hotpath.rs	write_data_obj	516	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
+cdd4ec89fb9e	kernel/core/src/ipc/hotpath.rs	data_obj_mut	533	ptr-ops	INV:INV-BINDER-BLOCKVIEW
+0b4b03afdc62	kernel/core/src/ipc/hotpath.rs	offsets_entry	544	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
+b94690fe67ce	kernel/core/src/ipc/hotpath.rs	extra_write_bytes	559	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
+7bed00ea9cde	kernel/core/src/ipc/hotpath.rs	extra_window	574		INV:INV-BINDER-BLOCKVIEW
+706bf974a269	kernel/core/src/ipc/hotpath.rs	pod_bytes	647	raw-construct,ptr-ops	INV:INV-BINDER-STAGE-POD
+f2579dd5bedc	kernel/core/src/ipc/hotpath.rs	u32_at	659	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
+67c25b9e0c8e	kernel/core/src/ipc/hotpath.rs	set_u32	669	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
+806f02cc913e	kernel/core/src/ipc/hotpath.rs	write_u64_at	681	volatile,ptr-ops	INV:INV-BINDER-BLOCKVIEW
+18f9b92d2717	kernel/core/src/ipc/hotpath.rs	st	721		INV:INV-BINDER-HELD
+c14a09ca5be4	kernel/core/src/ipc/hotpath.rs	st	1904		INV:INV-BINDER-HELD
+2dfbe3426749	kernel/core/src/ipc/hotpath.rs	im	1943		INV:INV-BINDER-HELD
+6a90662c2107	kernel/core/src/ipc/hotpath.rs	<module>	2067		INV:INV-FRAME-1
+ddb52f774aab	kernel/core/src/ipc/hotpath.rs	<module>	2068		INV:INV-FRAME-1
+448fbd244d39	kernel/core/src/ipc/hotpath.rs	<module>	2069		INV:INV-FRAME-1
+436e7b8ff977	kernel/core/src/ipc/hotpath.rs	<module>	2070		INV:INV-FRAME-1
+25519c7f4946	kernel/core/src/ipc/hotpath.rs	<module>	2071		INV:INV-FRAME-1
+64b3f46d11cd	kernel/core/src/ipc/hotpath.rs	<module>	2072		INV:INV-FRAME-1
+bcfc09c36533	kernel/core/src/ipc/hotpath.rs	<module>	2073		INV:INV-FRAME-1
+07b9df0c0d3c	kernel/core/src/ipc/hotpath.rs	<module>	2074		INV:INV-FRAME-1
+87ae0f884b76	kernel/core/src/ipc/hotpath.rs	<module>	2075		INV:INV-FRAME-1
+8d44b01bbc1e	kernel/core/src/ipc/hotpath.rs	<module>	2076		INV:INV-FRAME-1
+f09b7b589e94	kernel/core/src/ipc/hotpath.rs	world_section_report	2212	ptr-ops	INV:INV-BINDER-WORLDSEC
+2bec60681066	kernel/core/src/ipc/hotpath.rs	pm	2314	ptr-ops	GAP
+8197f4590391	kernel/core/src/ipc/hotpath.rs	proc_of_file	2727	ptr-ops	INV:INV-BINDER-PRIV
+bd7c23ce1ff0	kernel/core/src/ipc/hotpath.rs	proc_of_file	2731		INV:INV-BINDER-PRIV
+665fd808ab73	kernel/core/src/ipc/hotpath.rs	proc_ref	2740	ptr-ops	INV:INV-BINDER-PRIV
+17d30e0f92c3	kernel/core/src/ipc/hotpath.rs	proc_ref	2741		INV:INV-BINDER-PRIV
+4b67436a72b9	kernel/core/src/ipc/hotpath.rs	binder_close	2830		INV:INV-BINDER-PRIV
+65323e711f9f	kernel/core/src/ipc/hotpath.rs	binder_close	2834		INV:INV-BINDER-PRIV
+224670e9ef7a	kernel/core/src/ipc/hotpath.rs	binder_close	2835		INV:INV-BINDER-PRIV
+a82f8e1cd4b0	kernel/core/src/ipc/hotpath.rs	binder_mmap_handler	3529	ptr-ops	INV:INV-BINDER-HELD
+c6c6ae54be47	kernel/core/src/ipc/hotpath.rs	binder_mmap_handler	3678		INV:INV-BINDER-HELD
+1685acd36b4e	kernel/core/src/ipc/hotpath.rs	binder_mmap_handler	3695		INV:INV-FRAME-1
+6d1850f4fb28	kernel/core/src/ipc/hotpath.rs	binder_poll_wait	4021		INV:INV-KTASK-1
+27c85789202b	kernel/core/src/ipc/hotpath.rs	binder_poll_unwait	4061		INV:INV-KTASK-1
+d27622100023	kernel/core/src/ipc/hotpath.rs	bc_corruption_snapshot	4936	raw-construct	INV:INV-BINDER-PROBE
+7dd96164a655	kernel/core/src/ipc/hotpath.rs	get	8542		INV:INV-BINDER-PINTASK
 54fc5e5416f4	kernel/core/src/ipc/unsafe.rs	shm_page_get	24		GAP
 bab1edcf8b66	kernel/core/src/ipc/unsafe.rs	shm_page_put	39		GAP
 bde10459150a	kernel/core/src/ipc/unsafe.rs	entry_frame	84		INV:INV-SAFECALL-1
@@ -1744,7 +1744,7 @@ ae6ff235c61a	kernel/core/src/tests/listhead.rs	test_listhead	92		INV:INV-TESTHAR
 7c3ed316f55e	kernel/core/src/tests/loop_flags.rs	test_loop_flags	97		INV:INV-TESTHARNESS-1
 3c9ce02f7ad8	kernel/core/src/tests/loop_flags.rs	test_loop_flags	111		INV:INV-TESTHARNESS-1
 3a810e5c0c5f	kernel/core/src/tests/loop_flags.rs	test_loop_flags	113		INV:INV-TESTHARNESS-1
-1cf7d09c6b48	kernel/core/src/tests/mod.rs	setup_boot_task_fdtable	506		INV:INV-TESTHARNESS-1
+dfd614119781	kernel/core/src/tests/mod.rs	setup_boot_task_fdtable	508		INV:INV-TESTHARNESS-1
 f02513581256	kernel/core/src/tests/net_pins.rs	test_net_pins	59	ptr-ops	INV:INV-TESTHARNESS-1
 25f6997d7159	kernel/core/src/tests/net_pins.rs	test_net_pins	166		INV:INV-TESTHARNESS-1
 73353fb36b52	kernel/core/src/tests/network.rs	test_skb_push_pull	111	ptr-ops	INV:INV-TESTHARNESS-1

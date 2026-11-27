@@ -35,10 +35,10 @@ FILE` owns one), and the gate fails on a drop that
 
 ## Re-bank provenance
 
-- artifacts kept by id: **1664**
-- recovered from reference versions: **58** (same-file 58, edited-site 0, file-move 0, moved-item 0)
-- references consulted: HEAD, MERGE_HEAD, 795744824
-- annotated regions, baseline -> this bank: **1758 -> 1722**
+- artifacts kept by id: **1680**
+- recovered from reference versions: **42** (same-file 42, edited-site 0, file-move 0, moved-item 0)
+- references consulted: HEAD, HEAD^1
+- annotated regions, baseline -> this bank: **1680 -> 1722**
 
 ## Per-subsystem
 
@@ -1874,7 +1874,7 @@ FILE` owns one), and the gate fails on a drop that
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 506 | setup_boot_task_fdtable | block | - | INV:INV-TESTHARNESS-1 | `1cf7d09c6b48` |
+| 508 | setup_boot_task_fdtable | block | - | INV:INV-TESTHARNESS-1 | `dfd614119781` |
 
 ### kernel/core/src/tests/net_pins.rs (2)
 
@@ -2138,48 +2138,48 @@ FILE` owns one), and the gate fails on a drop that
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 473 | block_window | block | - | INV:INV-BINDER-BLOCKVIEW | `0fbad79c4e69` |
-| 483 | data_u32 | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `75e243a59d6a` |
-| 493 | write_data_u32 | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `c2fc39c9e231` |
-| 510 | data_obj | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `4738b904ab58` |
-| 523 | write_data_obj | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `d5168059b9f2` |
-| 540 | data_obj_mut | block | ptr-ops | INV:INV-BINDER-BLOCKVIEW | `3d7e2e8c0cfa` |
-| 551 | offsets_entry | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `711d1c4bf3f3` |
-| 566 | extra_write_bytes | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `f07def4feebe` |
-| 581 | extra_window | block | - | INV:INV-BINDER-BLOCKVIEW | `b96e2114e64b` |
-| 654 | pod_bytes | block | raw-construct,ptr-ops | INV:INV-BINDER-STAGE-POD | `73474c739de0` |
-| 666 | u32_at | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `3a65dc5cadb2` |
-| 676 | set_u32 | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `d09fe1e693ac` |
-| 688 | write_u64_at | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `bdc4deed4c5d` |
-| 728 | st | block | - | INV:INV-BINDER-HELD | `8bcf8d0a7275` |
-| 1911 | st | block | - | INV:INV-BINDER-HELD | `d99f844bcf90` |
-| 1950 | im | block | - | INV:INV-BINDER-HELD | `eabf7d55179c` |
-| 2074 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `113fec1b2cf7` |
-| 2075 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `17f7915246a1` |
-| 2076 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `db7a48ced405` |
-| 2077 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `003f535b4b11` |
-| 2078 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `f3c786c4dc0e` |
-| 2079 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `2c231247fc10` |
-| 2080 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `03d752320ec0` |
-| 2081 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `c0b5186d9302` |
-| 2082 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `8bf4f6b08582` |
-| 2083 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `2a5870ae421c` |
-| 2219 | world_section_report | block | ptr-ops | INV:INV-BINDER-WORLDSEC | `6b3c2b210b8a` |
-| 2321 | pm | block | ptr-ops | GAP | `a6e9d854f7fe` |
-| 2734 | proc_of_file | block | ptr-ops | INV:INV-BINDER-PRIV | `bf33dee24a8a` |
-| 2738 | proc_of_file | block | - | INV:INV-BINDER-PRIV | `18a2ce22de4f` |
-| 2747 | proc_ref | block | ptr-ops | INV:INV-BINDER-PRIV | `5f690d8fb98f` |
-| 2748 | proc_ref | block | - | INV:INV-BINDER-PRIV | `f731ba86df05` |
-| 2837 | binder_close | block | - | INV:INV-BINDER-PRIV | `8fd27ad860db` |
-| 2841 | binder_close | block | - | INV:INV-BINDER-PRIV | `e5da0e00e5c0` |
-| 2842 | binder_close | block | - | INV:INV-BINDER-PRIV | `83bbf1c71b9d` |
-| 3536 | binder_mmap_handler | block | ptr-ops | INV:INV-BINDER-HELD | `8cdc503711b0` |
-| 3685 | binder_mmap_handler | block | - | INV:INV-BINDER-HELD | `a4600a49df71` |
-| 3702 | binder_mmap_handler | block | - | INV:INV-FRAME-1 | `61123e4e3989` |
-| 4028 | binder_poll_wait | block | - | INV:INV-KTASK-1 | `6388ab504946` |
-| 4068 | binder_poll_unwait | block | - | INV:INV-KTASK-1 | `d9d112a7f8f8` |
-| 4943 | bc_corruption_snapshot | block | raw-construct | INV:INV-BINDER-PROBE | `999225b795c6` |
-| 8549 | get | block | - | INV:INV-BINDER-PINTASK | `76b63f8415e7` |
+| 466 | block_window | block | - | INV:INV-BINDER-BLOCKVIEW | `943f3e5cab88` |
+| 476 | data_u32 | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `d48128c36d11` |
+| 486 | write_data_u32 | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `473657dbed15` |
+| 503 | data_obj | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `6c4f97fdfdc9` |
+| 516 | write_data_obj | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `19289e25a20a` |
+| 533 | data_obj_mut | block | ptr-ops | INV:INV-BINDER-BLOCKVIEW | `cdd4ec89fb9e` |
+| 544 | offsets_entry | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `0b4b03afdc62` |
+| 559 | extra_write_bytes | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `b94690fe67ce` |
+| 574 | extra_window | block | - | INV:INV-BINDER-BLOCKVIEW | `7bed00ea9cde` |
+| 647 | pod_bytes | block | raw-construct,ptr-ops | INV:INV-BINDER-STAGE-POD | `706bf974a269` |
+| 659 | u32_at | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `f2579dd5bedc` |
+| 669 | set_u32 | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `67c25b9e0c8e` |
+| 681 | write_u64_at | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `806f02cc913e` |
+| 721 | st | block | - | INV:INV-BINDER-HELD | `18f9b92d2717` |
+| 1904 | st | block | - | INV:INV-BINDER-HELD | `c14a09ca5be4` |
+| 1943 | im | block | - | INV:INV-BINDER-HELD | `2dfbe3426749` |
+| 2067 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `6a90662c2107` |
+| 2068 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `ddb52f774aab` |
+| 2069 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `448fbd244d39` |
+| 2070 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `436e7b8ff977` |
+| 2071 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `25519c7f4946` |
+| 2072 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `64b3f46d11cd` |
+| 2073 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `bcfc09c36533` |
+| 2074 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `07b9df0c0d3c` |
+| 2075 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `87ae0f884b76` |
+| 2076 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `8d44b01bbc1e` |
+| 2212 | world_section_report | block | ptr-ops | INV:INV-BINDER-WORLDSEC | `f09b7b589e94` |
+| 2314 | pm | block | ptr-ops | GAP | `2bec60681066` |
+| 2727 | proc_of_file | block | ptr-ops | INV:INV-BINDER-PRIV | `8197f4590391` |
+| 2731 | proc_of_file | block | - | INV:INV-BINDER-PRIV | `bd7c23ce1ff0` |
+| 2740 | proc_ref | block | ptr-ops | INV:INV-BINDER-PRIV | `665fd808ab73` |
+| 2741 | proc_ref | block | - | INV:INV-BINDER-PRIV | `17d30e0f92c3` |
+| 2830 | binder_close | block | - | INV:INV-BINDER-PRIV | `4b67436a72b9` |
+| 2834 | binder_close | block | - | INV:INV-BINDER-PRIV | `65323e711f9f` |
+| 2835 | binder_close | block | - | INV:INV-BINDER-PRIV | `224670e9ef7a` |
+| 3529 | binder_mmap_handler | block | ptr-ops | INV:INV-BINDER-HELD | `a82f8e1cd4b0` |
+| 3678 | binder_mmap_handler | block | - | INV:INV-BINDER-HELD | `c6c6ae54be47` |
+| 3695 | binder_mmap_handler | block | - | INV:INV-FRAME-1 | `1685acd36b4e` |
+| 4021 | binder_poll_wait | block | - | INV:INV-KTASK-1 | `6d1850f4fb28` |
+| 4061 | binder_poll_unwait | block | - | INV:INV-KTASK-1 | `27c85789202b` |
+| 4936 | bc_corruption_snapshot | block | raw-construct | INV:INV-BINDER-PROBE | `d27622100023` |
+| 8542 | get | block | - | INV:INV-BINDER-PINTASK | `7dd96164a655` |
 
 ### kernel/core/src/ipc/unsafe.rs (15)
 
