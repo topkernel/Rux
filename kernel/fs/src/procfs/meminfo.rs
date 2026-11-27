@@ -14,22 +14,22 @@ use alloc::vec::Vec;
 
 /// Total physical memory in kB.
 fn mem_total_kb() -> u64 {
-    crate::mm::hotpath::get_basic_memory_info().mem_total as u64 / 1024
+    ::mm::meminfo::get_basic_memory_info().mem_total as u64 / 1024
 }
 
 /// Free memory in kB.
 fn mem_free_kb() -> u64 {
-    crate::mm::hotpath::get_basic_memory_info().mem_free as u64 / 1024
+    ::mm::meminfo::get_basic_memory_info().mem_free as u64 / 1024
 }
 
 /// Estimated available memory in kB.
 fn mem_available_kb() -> u64 {
-    crate::mm::hotpath::get_basic_memory_info().mem_available as u64 / 1024
+    ::mm::meminfo::get_basic_memory_info().mem_available as u64 / 1024
 }
 
 /// Used memory in kB.
 fn mem_used_kb() -> u64 {
-    crate::mm::hotpath::get_basic_memory_info().mem_used as u64 / 1024
+    ::mm::meminfo::get_basic_memory_info().mem_used as u64 / 1024
 }
 
 /// Page-cache pages in kB (4 KiB pages).
@@ -51,7 +51,7 @@ fn cached_kb() -> u64 {
 fn lru_kb() -> (u64, u64, u64, u64) {
     // Physical bound for any page-count counter: a class size above the
     // machine's page total is wrapped garbage, clamp it before the math.
-    let total_pages = (crate::mm::hotpath::get_basic_memory_info().mem_total
+    let total_pages = (::mm::meminfo::get_basic_memory_info().mem_total
         / crate::mm::types::PAGE_SIZE) as u64;
     crate::mm::hotpath::first_online_node().map_or((0, 0, 0, 0), |node| {
         let sz = |which: usize| {

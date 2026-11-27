@@ -3802,7 +3802,7 @@ pub fn ext4_file_read_dio_user_vfs(file: &File, dst: *mut u8, count: usize) -> O
         return None;
     }
     // Pin BEFORE the io_lock (the fault-in may sleep/allocate).
-    let pins = crate::mm::hotpath::pin_user_pages(dst as usize, count, false)?;
+    let pins = rux::mm::hotpath::pin_user_pages(dst as usize, count, false)?;
 
     let _pos_guard = file.io_lock.guard();
     let offset = file.get_pos() as u64;
@@ -3850,7 +3850,7 @@ pub fn ext4_file_pread_dio_user_vfs(
     if !fs.device.has_async_read_sg() {
         return None;
     }
-    let pins = crate::mm::hotpath::pin_user_pages(dst as usize, count, false)?;
+    let pins = rux::mm::hotpath::pin_user_pages(dst as usize, count, false)?;
 
     let _io_guard = file.io_lock.guard();
     let file_size = ext4_inode.get_size();
@@ -4325,7 +4325,7 @@ fn ext4_dio_write_gup_run(
         return None;
     }
     // Pin BEFORE any ext4 lock (faults may sleep/allocate).
-    let pins = crate::mm::hotpath::pin_user_pages(src as usize, count, true)?;
+    let pins = rux::mm::hotpath::pin_user_pages(src as usize, count, true)?;
     if pins.pinned_pages() != pins.page_count() {
         // Pin hole: request-granularity fallback (module doc above).
         return None;

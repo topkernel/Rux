@@ -4164,7 +4164,7 @@ pub fn sys_sysinfo(args: SyscallArgs) -> i64 {
         // count), not the Kernel.toml nominal size — sysinfo(2) callers
         // (installers, OOM-aware daemons) size their behavior off these
         // fields; freeram used to be a hard-coded "half of nominal".
-        let mem = crate::mm::hotpath::get_basic_memory_info();
+        let mem = ::mm::meminfo::get_basic_memory_info();
         let _ = ua::write_user::<u64>(base + 32, mem.mem_total as u64);
         // freeram
         let _ = ua::write_user::<u64>(base + 40, mem.mem_free as u64);

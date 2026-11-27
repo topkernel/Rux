@@ -23,7 +23,7 @@ use rux::mm::{
     types::Page, types::PageFlag, hotpath::pfn_to_page, hotpath::pfn_to_page_mut, hotpath::page_to_pfn, hotpath::copy_page_contents,
 };
 use rux::mm::{types::Zone, hotpath::pfn_to_phys};
-use rux::mm::hotpath::try_to_unmap_migration;
+use crate::rmap::try_to_unmap_migration;
 use rux::mm::types::PAGE_SIZE;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -243,7 +243,7 @@ fn find_migrate_page(cc: &mut CompactControl) -> Option<usize> {
         }
 
         // Skip unmapped pages
-        if !rux::mm::hotpath::page_mapped(p) {
+        if !crate::rmap::page_mapped(p) {
             continue;
         }
 
@@ -522,7 +522,7 @@ fn remap_page(dst: &Page, old_vaddr: usize, saved_flags: u64) {
             saved_flags,
         ) {
             // Flush TLB for this address
-            rux::mm::hotpath::flush_tlb_page_local(old_vaddr as u64);
+            crate::pagetable::flush_tlb_page_local(old_vaddr as u64);
         }
         // vma_mgr dropped here — lock released after PTE update
     }

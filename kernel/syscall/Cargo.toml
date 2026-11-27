@@ -9,6 +9,7 @@ edition = "2021"
 #
 # A member of the kernel-dir workspace (crate-flip M3-B).
 [dependencies]
+mm = { path = "../mm", default-features = false }
 rux = { path = "../core", package = "rux-core", default-features = false }
 debug = { path = "../debug", default-features = false }
 ipc = { path = "../ipc", default-features = false }
@@ -27,6 +28,6 @@ io_uring = { path = "../io_uring", default-features = false }
 
 [features]
 default = ["riscv64"]
-riscv64 = ["rux/riscv64", "net/riscv64", "fs/riscv64", "debug/riscv64", "process/riscv64", "sync/riscv64", "sched/riscv64"]
-x86_64 = ["rux/x86_64", "net/x86_64", "fs/x86_64", "debug/x86_64", "process/x86_64", "sync/x86_64", "sched/x86_64"]
-aarch64 = ["rux/aarch64", "net/aarch64", "fs/aarch64", "debug/aarch64", "process/aarch64", "sync/aarch64", "sched/aarch64"]
+riscv64 = ["rux/riscv64", "net/riscv64", "fs/riscv64", "debug/riscv64", "process/riscv64", "sync/riscv64", "sched/riscv64", "mm/riscv64"]
+x86_64 = ["rux/x86_64", "net/x86_64", "fs/x86_64", "debug/x86_64", "process/x86_64", "sync/x86_64", "sched/x86_64", "mm/x86_64"]
+aarch64 = ["rux/aarch64", "net/aarch64", "fs/aarch64", "debug/aarch64", "process/aarch64", "sync/aarch64", "sched/aarch64", "mm/aarch64"]

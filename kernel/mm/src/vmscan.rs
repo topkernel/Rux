@@ -17,12 +17,13 @@ extern crate alloc;
 
 use core::sync::atomic::Ordering;
 
+use crate::kswapd::DEF_PRIORITY;
 use rux::mm::{types::PageFlag, hotpath::pfn_to_page_mut, hotpath::page_desc};
 use rux::mm::hotpath::free_page;
 use rux::mm::types::{ZoneType, WMARK_LOW};
 use rux::mm::{
     hotpath::first_online_node_mut, types::LRU_INACTIVE_ANON, types::LRU_INACTIVE_FILE,
-    types::NR_LRU_LISTS, hotpath::DEF_PRIORITY,
+    types::NR_LRU_LISTS,
 };
 use rux::mm::hotpath::pfn_to_phys;
 use crate::lru;
@@ -336,7 +337,7 @@ pub fn try_to_free_pages(order: i32) -> usize {
     // the schbd heartbeat (rux:schb (retired debug=schb)). No lock held; note_drct is a
     // counter tick unless the switch is off.
     let j0 = crate::timer::get_jiffies();
-    rux::mm::hotpath::gate_note_phase(rux::mm::hotpath::GATE_PHASE_ROUND);
+    rux::mm::hotpath::gate_note_phase(crate::pagealloc::GATE_PHASE_ROUND);
     let r = balance_pgdat(order);
     // SP-5 census: round progress + pages freed by the gate holder (the
     // stamps are no-ops for kswapd — gate_note_phase checks identity).
@@ -545,13 +546,13 @@ fn shrink_inactive_list(
         // dirty-frame writeback so abandoned unflushed MAP_SHARED pages
         // become evictable instead of a permanent drain. The mmu_init
         // PT-alloc retry must NOT use this variant (per-mm PteLock held).
-        rux::mm::hotpath::gate_note_phase(rux::mm::hotpath::GATE_PHASE_SHRINK);
+        rux::mm::hotpath::gate_note_phase(crate::pagealloc::GATE_PHASE_SHRINK);
         let cache_reclaimed =
             crate::fs::hotpath::get_page_cache().shrink_reclaim(nr_to_scan);
         sc.nr_reclaimed += cache_reclaimed;
     } else if lru == LRU_INACTIVE_ANON && sc.may_unmap && swap::nr_active_swap() {
         // Reclaim anonymous pages via swap
-        rux::mm::hotpath::gate_note_phase(rux::mm::hotpath::GATE_PHASE_ANON);
+        rux::mm::hotpath::gate_note_phase(crate::pagealloc::GATE_PHASE_ANON);
         let c0 = vscan_census();
         let anon_reclaimed = reclaim_anonymous_pages(nr_to_scan, sc);
         sc.nr_reclaimed += anon_reclaimed;
@@ -600,7 +601,7 @@ fn shrink_inactive_list(
 ///      without a swap cache).
 ///   3. Free the physical page
 fn reclaim_anonymous_pages(nr_to_scan: usize, sc: &mut ScanControl) -> usize {
-    use rux::mm::hotpath::try_to_unmap_with_swap;
+    use crate::rmap::try_to_unmap_with_swap;
     use core::sync::atomic::Ordering::Relaxed;
 
     let mut reclaimed = 0usize;
@@ -740,7 +741,7 @@ fn reclaim_anonymous_pages(nr_to_scan: usize, sc: &mut ScanControl) -> usize {
                 let unmapped = try_to_unmap_with_swap(p, swap_entry);
                 if unmapped > 0 && !p.is_mapped() {
                     rux::mm::hotpath::gate_note_phase(
-                        rux::mm::hotpath::GATE_PHASE_SWAPW,
+                        crate::pagealloc::GATE_PHASE_SWAPW,
                     );
                     let write_ok = swap::swap_write_page(swap_type, swap_offset, phys).is_ok();
                     swap::swap_clear_pending(swap_type, swap_offset);
@@ -816,7 +817,7 @@ fn reclaim_anonymous_pages(nr_to_scan: usize, sc: &mut ScanControl) -> usize {
                 }
             } else {
                 // Multi-mapping page — legacy order: write first, then unmap.
-                rux::mm::hotpath::gate_note_phase(rux::mm::hotpath::GATE_PHASE_SWAPW);
+                rux::mm::hotpath::gate_note_phase(crate::pagealloc::GATE_PHASE_SWAPW);
                 if swap::swap_write_page(swap_type, swap_offset, phys).is_err() {
                     // Write failed — free the slot and skip this page
                     swap::swap_free_slot(swap_type, swap_offset);

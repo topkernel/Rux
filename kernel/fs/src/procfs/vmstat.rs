@@ -113,7 +113,7 @@ crate::procfile! {
     "nr_writeback" => 0,
     // --- page allocator ---
     "pgfault" => crate::mm::hotpath::PGFAULT.load(Ordering::Relaxed),
-    "pgmajfault" => crate::mm::hotpath::PGMAJFAULT.load(Ordering::Relaxed),
+    "pgmajfault" => ::mm::vmstat::PGMAJFAULT.load(Ordering::Relaxed),
     "pgfree" => crate::mm::hotpath::PGFREE.load(Ordering::Relaxed),
     // Linux's pgalloc_* order follows the zone-type enum
     // (mm/vmstat.c VMSTAT_ITEMS): DMA, DMA32, Normal, Movable.

@@ -14,13 +14,14 @@ edition = "2021"
 # register_builtin_handlers boot point (the fs 'R'-loop lesson).
 
 [dependencies]
+mm = { path = "../mm", default-features = false }
 rux = { path = "../core", package = "rux-core", default-features = false }
 
 [features]
 default = ["riscv64"]
-riscv64 = ["rux/riscv64"]
-x86_64 = ["rux/x86_64"]
-aarch64 = ["rux/aarch64"]
+riscv64 = ["rux/riscv64", "mm/riscv64"]
+x86_64 = ["rux/x86_64", "mm/x86_64"]
+aarch64 = ["rux/aarch64", "mm/aarch64"]
 # Gates the guest test module + its run entry (make test forwards this
 # from bin's unit-test through the SERVICE-TEST SEAM).
 unit-test = ["rux/unit-test"]

@@ -411,7 +411,7 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
     use crate::mm::types::{VmaFlags, VmaType};
     use crate::mm::types::Perm;
     use crate::arch::mm::{prot, mmap_error};
-    use crate::mm::hotpath::map;
+    use ::mm::pagetable::map;
 
     // mmprof (cmdline mmprof=1, oh-launcher perf handoff): placement
     // scalars + issuer attribution (the whole-syscall bracket lives in
@@ -553,7 +553,7 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
     // MAP_FIXED (and MAP_FIXED_NOREPLACE) placement requires a page-
     // aligned address: the reference's do_mmap rejects it with EINVAL
     // before any VMA work. The old shape silently TRUNCATED the address
-    // here (mm::page::VirtAddr::new masks the low bits on the way into
+    // here (::mm::page::VirtAddr::new masks the low bits on the way into
     // the mm layer, whose own alignment check is therefore dead code),
     // so an unaligned fixed mmap mapped the WRONG page and returned
     // success (arena-mmap lane probe T16, 2026-11-14).
@@ -665,7 +665,7 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
         .load(core::sync::atomic::Ordering::Acquire)
         == 2
         && map_flags & map::MAP_NORESERVE == 0
-        && actual_length > crate::mm::hotpath::phys_memory_size()
+        && actual_length > ::mm::layout::phys_memory_size()
     {
         return mmap_error::ENOMEM;
     }
@@ -2718,7 +2718,7 @@ fn sys_mremap_inner(args: [u64; 6]) -> i64 {
     use crate::mm::types::{VmaFlags, VmaType};
     use crate::mm::types::Perm;
     use crate::arch::mm::mmap_error;
-    use crate::mm::hotpath::map;
+    use ::mm::pagetable::map;
 
     let old_addr = args[0] as usize;
     let old_size = args[1] as usize;
