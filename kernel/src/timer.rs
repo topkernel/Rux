@@ -796,6 +796,42 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
                 );
             }
         }
+        // timer:timer_expire_entry / timer:timer_expire_exit — the
+        // reference wraps the fired timer's callback (include/trace/
+        // events/timer.h, run_timer_base); here the bracket goes around
+        // the action dispatch below, the same execution. One outer
+        // armed() check; the action discriminant (`function` field) is
+        // computed only when an event is on. Unarmed cost: two branches
+        // per delivered timer.
+        let expire_traced = crate::trace::EVENT_TIMER_EXPIRE_ENTRY.armed()
+            || crate::trace::EVENT_TIMER_EXPIRE_EXIT.armed();
+        let action_disc = if expire_traced {
+            match action {
+                Action::None => 0u64,
+                Action::Wake { .. } => 1,
+                Action::Signal { .. } => 2,
+                Action::TimerFd { .. } => 3,
+            }
+        } else {
+            0
+        };
+        if crate::trace::EVENT_TIMER_EXPIRE_ENTRY.armed() {
+            crate::trace::record(
+                &crate::trace::EVENT_TIMER_EXPIRE_ENTRY,
+                [
+                    token.id,
+                    action_disc,
+                    crate::drivers::timer::get_jiffies(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+        }
         match action {
             Action::Wake { pid } => {
                 // R13-3: pinned (softirq wake racing a concurrent reap) — the
@@ -915,6 +951,12 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
                 let _ = crate::signal::send_signal(pid, signo);
             }
             Action::None => {}
+        }
+        if crate::trace::EVENT_TIMER_EXPIRE_EXIT.armed() {
+            crate::trace::record(
+                &crate::trace::EVENT_TIMER_EXPIRE_EXIT,
+                [token.id, action_disc, 0, 0, 0, 0, 0, 0, 0, 0],
+            );
         }
     }
 }

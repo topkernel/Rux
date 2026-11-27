@@ -2591,6 +2591,41 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
+    /// timer:timer_expire_entry — a timer fired and its action is about
+    /// to run. The reference kernel's include/trace/events/timer.h
+    /// TRACE_EVENT(timer_expire_entry), wrapped around the callback in
+    /// run_timer_base; Rux records it at the wheel's delivery point
+    /// (timer.rs deliver_fired), bracketing the same execution. Field
+    /// rows and print fmt follow the reference with one divergence,
+    /// noted: `function` carries the TYPED ACTION DISCRIMINANT (0 None,
+    /// 1 Wake, 2 Signal, 3 TimerFd — Rux's wheel arms data actions, not
+    /// fn pointers, see timer/wheel.rs), not a code pointer.
+    EVENT_TIMER_EXPIRE_ENTRY / timer_expire_entry_fmt / trace_timer_expire_entry :
+        "timer", "timer_expire_entry", 113,
+    print: "\"timer=%pL function=%pf now=%lu\", REC->timer, REC->function, REC->now",
+    fields: "\tfield:void *timer;\toffset:8;\tsize:8;\tsigned:0;\n\
+             \tfield:void *function;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long now;\toffset:24;\tsize:8;\tsigned:0;\n",
+    call (timer: u64, function: u64, now: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!(
+            "timer={:#x} function={} now={}",
+            args[0], args[1], args[2]
+        )
+    };
+
+    /// timer:timer_expire_exit — the fired timer's action finished.
+    /// Reference field set verbatim (timer + function, no `now`); the
+    /// same `function` divergence as timer_expire_entry's.
+    EVENT_TIMER_EXPIRE_EXIT / timer_expire_exit_fmt / trace_timer_expire_exit :
+        "timer", "timer_expire_exit", 114,
+    print: "\"timer=%pL function=%pf\", REC->timer, REC->function",
+    fields: "\tfield:void *timer;\toffset:8;\tsize:8;\tsigned:0;\n\
+             \tfield:void *function;\toffset:16;\tsize:8;\tsigned:0;\n",
+    call (timer: u64, function: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!("timer={:#x} function={}", args[0], args[1])
+    };
 }
 /// The trace_marker pseudo-event. NOT in EVENTS on purpose: a marker
 /// is not an enable-gated tracepoint (the reference records marker
