@@ -288,3 +288,6 @@ pub fn init() {
         crate::pr_err!("kswapd: failed to create thread");
     }
 }
+
+/// DEF_PRIORITY — starting priority for kswapd reclaim loop.
+pub const DEF_PRIORITY: i32 = 12;

@@ -30,7 +30,7 @@ pub use rux::{
 // view (moved policy + the framework-staying process modules) —
 // crate::process::X paths keep resolving, one-way dependency.
 pub use ::process;
-pub use rux::{pr_info, pr_warn, pr_err, pr_debug, println};
+pub use rux::{pr_info, pr_warn, pr_err, pr_debug, print, println};
 extern crate alloc;
 
 // The reclaim-policy files, flat at the crate root (seed-core-design
@@ -45,6 +45,24 @@ pub mod lru;
 pub mod compact;
 pub mod swap;
 
+pub mod buddy;
+pub mod defer;
+pub mod gup;
+pub mod layout;
+pub mod memblock;
+pub mod meminfo;
+pub mod memmap;
+pub mod node;
+pub mod page;
+pub mod pagealloc;
+pub mod pagetable;
+pub mod pcp;
+pub mod rmap;
+pub mod slab;
+pub mod textstamp;
+pub mod unwatch;
+pub mod vmstat;
+pub mod zone;
 // The carved policy tree. The files were PHYSICALLY MOVED from
 // kernel/core/src/mm/policy/ (the crate-plan recipe's step 5, done by the
 // root-cold lane 2026-11-24): the framework's module tree never named

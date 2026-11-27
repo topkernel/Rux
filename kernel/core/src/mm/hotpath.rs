@@ -165,38 +165,6 @@ use crate::config::MAX_CPUS;
 #[cfg(any(feature = "riscv64", feature = "aarch64"))]
 pub use crate::arch::mm::map;
 
-#[cfg(feature = "x86_64")]
-pub mod map {
-    /// Shared mapping
-    pub const MAP_SHARED: u32 = 0x01;
-    /// Private copy-on-write mapping
-    pub const MAP_PRIVATE: u32 = 0x02;
-    /// Mapping type mask
-    pub const MAP_TYPE_MASK: u32 = 0x0f;
-    /// Fixed address mapping
-    pub const MAP_FIXED: u32 = 0x10;
-    /// Anonymous mapping (not file-based)
-    pub const MAP_ANONYMOUS: u32 = 0x20;
-    /// Stack mapping (grows down)
-    pub const MAP_STACK: u32 = 0x20000;
-    /// Fixed but allows relocation
-    pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
-    /// Fill with huge pages
-    pub const MAP_HUGETLB: u32 = 0x40000;
-    /// Lock pages
-    pub const MAP_LOCKED: u32 = 0x2000;
-    /// No swap space reservation
-    pub const MAP_NORESERVE: u32 = 0x4000;
-    /// Fill (align)
-    pub const MAP_POPULATE: u32 = 0x8000;
-    /// No core dump
-    pub const MAP_NODUMP: u32 = 0x10000;
-    /// x86_64-only: place the mapping inside the first 2GB (placement
-    /// hint honored by the bottom-up 32-bit area search; riscv64 has no
-    /// such flag in the Linux UAPI and keeps rejecting bit 0x40).
-    pub const MAP_32BIT: u32 = 0x40;
-}
-
 /// Allocate fresh physical memory and map it into a user page table.
 ///
 /// Returns the physical address of the FIRST page (callers that write the
@@ -261,31 +229,9 @@ pub fn switch_address_space(root_ppn: u64, asid: u16) {
     super::r#unsafe::switch_address_space(root_ppn, asid);
 }
 
-/// Invalidate one user page mapping in the local TLB (no cross-CPU
-/// shootdown — callers issue that separately via arch::ipi when needed).
-///
-/// Bridges the per-arch `flush_tlb_page` signatures: riscv64 takes
-/// `(vaddr, asid)` (asid 0 = all address spaces), x86_64 takes the
-/// address alone (PCID-less invlpg), aarch64 takes `(vaddr, 0)` — the
-/// asid-0 convention maps to `tlbi vaae1is` (VA across ALL ASIDs).
-#[inline]
-pub fn flush_tlb_page_local(addr: u64) {
-    #[cfg(feature = "riscv64")]
-    crate::arch::mm::flush_tlb_page(addr as usize, 0);
-    #[cfg(feature = "x86_64")]
-    crate::arch::mm::flush_tlb_page(addr);
-    #[cfg(feature = "aarch64")]
-    crate::arch::mm::flush_tlb_page(addr as usize, 0);
-}
-
 // Use physical memory size from config (Kernel.toml: memory.physical_memory)
 // This allows runtime configuration instead of hardcoding
 pub const PHYS_MEMORY_SIZE: usize = crate::config::PHYS_MEMORY_SIZE;
-
-pub const KERNEL_VIRT_BASE: usize = 0xffff_0000_0000_0000;
-
-pub const USER_VIRT_BASE: usize = 0x0000_0000_1000_0000;
-pub const USER_VIRT_TOP: usize = 0x0000_0000_7fff_ffff;
 
 // hugepage: flipped to the mm crate (M1b) — its items no longer
 // re-export at the mm root; framework consumers reach them through
@@ -336,8 +282,6 @@ pub const USER_VIRT_TOP: usize = 0x0000_0000_7fff_ffff;
 // BuddyAllocator — the definitions live in mm/types.rs; every impl and
 // function that uses them stays in this file. Re-exported so the
 // existing `mm::buddy_allocator::…` paths are unchanged.
-
-const MIN_ORDER: usize = 0;
 
 // Hardcoded heap start address for early boot.
 // Uses phys_to_virt() to get the virtual address in the linear mapping region.
@@ -1061,19 +1005,6 @@ pub use super::r#unsafe::{
     get_page_mut, init_mem_map, mark_non_ram_pages, page_desc_stats,
     vdso_data_tick, vdso_init,
 };
-
-/// The actual #[global_allocator]: small (<=4KB, <=8-aligned) allocations
-/// pack into slab pages (16-byte header + 8-multiple object grids); larger
-/// or stricter layouts go to the page-granular buddy. Previously the raw
-/// buddy served everything and a 9-byte Box pinned a whole 4KB page —
-/// small-object-heavy workloads (LTP inode02/ftest family) exhausted the
-/// 128MB kernel heap in tens of seconds.
-#[global_allocator]
-pub static GLOBAL_COMBINED: CombinedAllocator = CombinedAllocator;
-
-pub fn init_heap() {
-    GLOBAL_ALLOCATOR.init();
-}
 
 /// init_heap with a RAM-clamped window size (see BuddyAllocator::init_sized;
 /// the -m 512M panic family). The early boot block computes the effective
@@ -1826,18 +1757,6 @@ pub fn is_kernel_layout_initialized() -> bool {
 
 // ==================== Accessor Functions ====================
 
-/// Get physical memory base address
-#[inline]
-pub fn phys_memory_base() -> usize {
-    kernel_layout().phys_base
-}
-
-/// Get physical memory size
-#[inline]
-pub fn phys_memory_size() -> usize {
-    kernel_layout().phys_size
-}
-
 /// Get kernel start address
 #[inline]
 pub fn kernel_start() -> usize {
@@ -1908,12 +1827,6 @@ pub fn heap_end() -> usize {
 #[inline]
 pub fn slab_end() -> usize {
     slab_start() + slab_size()
-}
-
-/// Get user physical memory end address
-#[inline]
-pub fn user_phys_end() -> usize {
-    user_phys_start() + user_phys_size()
 }
 
 // ==================== Debug/Info Functions ====================
@@ -1993,48 +1906,6 @@ pub fn user_phys_end() -> usize {
             );
         }
     }
-
-/// Print memory layout information
-pub fn print_kernel_layout() {
-    if !is_kernel_layout_initialized() {
-        crate::println!("kernel_layout: not initialized");
-        return;
-    }
-
-    let layout = kernel_layout();
-
-    crate::println!("Memory Layout:");
-    crate::println!("  Physical Memory: {:#x} - {:#x} ({:?} MB)",
-        layout.phys_base,
-        layout.phys_base + layout.phys_size,
-        layout.phys_size / (1024 * 1024),
-    );
-    crate::println!("  Kernel:          {:#x} - {:#x} ({:?} MB)",
-        layout.kernel_start,
-        layout.kernel_end,
-        (layout.kernel_end - layout.kernel_start) / (1024 * 1024),
-    );
-    crate::println!("  Heap:           {:#x} - {:#x} ({:?} MB)",
-        layout.heap_start,
-        layout.heap_start + layout.heap_size,
-        layout.heap_size / (1024 * 1024),
-    );
-    crate::println!("  Slab:            {:#x} - {:#x} ({:?} MB)",
-        layout.slab_start,
-        layout.slab_start + layout.slab_size,
-        layout.slab_size / (1024 * 1024),
-    );
-    crate::println!("  User Phys:      {:#x} - {:#x} ({:?} MB)",
-        layout.user_phys_start,
-        layout.user_phys_start + layout.user_phys_size,
-        layout.user_phys_size / (1024 * 1024),
-    );
-    crate::println!("  Frame Alloc:    {:#x} - {:#x} ({:?} MB)",
-        layout.frame_alloc_start,
-        layout.frame_alloc_start + layout.frame_alloc_size,
-        layout.frame_alloc_size / (1024 * 1024),
-    );
-}
 
 
 // ════════════════ page ════════════════════════════════
@@ -2156,19 +2027,6 @@ pub fn init_page_descriptors(start_frame: PhysFrameNr, nr_pages: usize) {
     super::hotpath::init_mem_map(start_frame, nr_pages);
 }
 
-// page_frame_to_page / page_frame_to_page_mut were page.rs's forwarders to
-// page_desc's frame_to_page / frame_to_page_mut. The two files declared each
-// name; the implementation keeps it, the forwarder carries the page_ prefix.
-/// Get Page descriptor for a frame
-pub fn page_frame_to_page(frame: PhysFrame) -> *const super::types::Page {
-    super::hotpath::frame_to_page(frame)
-}
-
-/// Get mutable Page descriptor for a frame
-pub fn page_frame_to_page_mut(frame: PhysFrame) -> *mut super::types::Page {
-    super::hotpath::frame_to_page_mut(frame)
-}
-
 
 // ════════════════ page_desc ═══════════════════════════
 // (was page_desc.rs)
@@ -2284,44 +2142,6 @@ static TEXT_STAMPS: [AtomicU64; TEXT_STAMP_SLOTS] =
 fn text_stamp_slot(pfn: usize) -> usize {
     // cheap multiplicative hash; linear probe on lookup/insert
     (pfn.wrapping_mul(0x9E37_79B9)) & (TEXT_STAMP_SLOTS - 1)
-}
-
-/// Record `pfn` as a live file-backed fill frame owned by (pid, va).
-/// Stamp layout (must fit 64 bits): [63:36] va>>12 (28b) | [35:24] pid
-/// (12b) | [23:0] pfn (24b). The pfn is part of the value so lookups can
-/// reject hash collisions (no false positives).
-///
-/// Returns the stamp it displaced (if any). A displaced stamp means the
-/// frame reached the allocator (or was double-handed out) while still
-/// tracked as LIVE for its previous owner — the callers report that as
-/// the FILL-DOUBLE family (gnome-sigill).
-pub fn text_stamp_insert(pfn: usize, pid: u32, va: usize) -> Option<(u32, usize)> {
-    debug_assert!(pfn < (1 << 24));
-    debug_assert!((pid as usize) < (1 << 12));
-    let val = ((va >> 12) as u64 & 0x0FFF_FFFF) << 36
-        | ((pid as u64 & 0xFFF) << 24)
-        | (pfn as u64 & 0xFF_FFFF);
-    let base = text_stamp_slot(pfn);
-    let mut displaced: Option<(u32, usize)> = None;
-    for i in 0..8 {
-        let slot = (base + i) & (TEXT_STAMP_SLOTS - 1);
-        let cur = TEXT_STAMPS[slot].load(Ordering::Relaxed);
-        if cur == 0 {
-            TEXT_STAMPS[slot].store(val, Ordering::Release);
-            return displaced;
-        }
-        if (cur & 0xFF_FFFF) == (pfn as u64 & 0xFF_FFFF) {
-            // Same frame re-filled: the previous stamp names who owned it
-            // when it was last live — hand that back for the report.
-            let p = ((cur >> 24) & 0xFFF) as u32;
-            let v = (((cur >> 36) & 0x0FFF_FFFF) as usize) << 12;
-            displaced = Some((p, v));
-            TEXT_STAMPS[slot].store(val, Ordering::Release);
-            return displaced;
-        }
-    }
-    TEXT_STAMPS[base].store(val, Ordering::Release);
-    displaced
 }
 
 /// Remove the stamp for `pfn` (frame is being legitimately released).
@@ -2941,10 +2761,6 @@ pub fn nr_descs() -> usize {
     }
 }
 
-/// Maximum Page Frame Number (nominal, config-derived; runtime users
-/// should prefer max_pfn()).
-pub const MAX_PFN: usize = (PHYS_MEMORY_BASE + PHYS_MEMORY_SIZE) / PAGE_SIZE;
-
 /// Runtime last-valid-PFN + 1 (base + discovered descriptors).
 #[inline]
 pub fn max_pfn() -> usize {
@@ -3064,42 +2880,12 @@ pub fn page_to_pfn(page: *const Page) -> PhysFrameNr {
     idx + base_pfn
 }
 
-/// Physical address to Page pointer
-#[inline]
-pub fn phys_to_page(phys: PhysAddr) -> *const Page {
-    pfn_to_page(phys.frame_number())
-}
-
-/// Physical address to mutable Page pointer
-#[inline]
-pub fn phys_to_page_mut(phys: PhysAddr) -> *mut Page {
-    pfn_to_page_mut(phys.frame_number())
-}
-
-/// Physical frame to Page pointer
-#[inline]
-pub fn frame_to_page(frame: PhysFrame) -> *const Page {
-    pfn_to_page(frame.number)
-}
-
-/// Physical frame to mutable Page pointer
-#[inline]
-pub fn frame_to_page_mut(frame: PhysFrame) -> *mut Page {
-    pfn_to_page_mut(frame.number)
-}
-
 // ========== Helper functions ==========
 
 /// Get total number of pages (runtime descriptor count)
 #[inline]
 pub fn total_pages() -> usize {
     nr_descs()
-}
-
-/// Get Page structure size (bytes)
-#[inline]
-pub fn page_size() -> usize {
-    core::mem::size_of::<Page>()
 }
 
 
@@ -4087,9 +3873,6 @@ impl From<VmaError> for MapError {
 // # Supported Object Sizes
 // 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096 bytes
 
-/// Minimum object size (8 bytes)
-const MIN_OBJECT_SIZE: usize = 8;
-
 /// Maximum object size (one page)
 const MAX_OBJECT_SIZE: usize = PAGE_SIZE;
 
@@ -4654,23 +4437,6 @@ pub fn kfree(ptr: *mut u8) {
     }
 }
 
-/// Allocate and zero memory
-///
-/// # Arguments
-/// - `size`: Requested memory size
-///
-/// # Returns
-/// Zeroed memory pointer on success, null on failure
-pub fn kzalloc(size: usize) -> *mut u8 {
-    let ptr = kmalloc(size);
-    if !ptr.is_null() {
-        // ptr was returned by kmalloc, size matches the allocation
-        // (INV-MM-4 owned arm).
-        super::r#unsafe::slab_zero(ptr, size);
-    }
-    ptr
-}
-
 /// Initialize Slab allocator
 ///
 /// # Arguments
@@ -4808,122 +4574,6 @@ impl<'a> core::fmt::Display for MemoryInfoFormatter<'a> {
         writeln!(f, "  PagesDirty:     {:>10}", self.info.pages_dirty)?;
         writeln!(f, "  PagesCOW:       {:>10}", self.info.pages_cow)?;
         writeln!(f, "  PagesAnon:      {:>10}", self.info.pages_anon)
-    }
-}
-
-/// Get basic memory statistics (O(1), for hot paths like /proc/meminfo)
-///
-/// Only computes mem_total/mem_free/mem_available/mem_used from the zone
-/// allocator's nr_free counter. Skips expensive buddy_stats, slab_stats,
-/// and page_desc_stats scans.
-pub fn get_basic_memory_info() -> MemoryInfo {
-    let mut info = MemoryInfo::default();
-
-    // Runtime total: the discovered USABLE RAM (present pages), not the
-    // Kernel.toml nominal size and not the PFN-span descriptor count —
-    // MemTotal must not lie on machines whose RAM differs from the config
-    // value (fake-OOM family: the 4G box reported 2G while claiming to
-    // manage all of it) nor on split maps where the span includes MMIO
-    // holes (span-counted totals overstated RAM by the hole size).
-    let total = super::hotpath::present_pages() * PAGE_SIZE;
-    if let Some(node) = first_online_node() {
-        let free_pages = node.free_pages();
-        info.mem_free = free_pages * PAGE_SIZE;
-        info.mem_available = free_pages * PAGE_SIZE;
-        info.mem_total = total;
-        info.mem_used = info.mem_total.saturating_sub(info.mem_free);
-    } else {
-        info.mem_total = total;
-        info.mem_free = 0;
-        info.mem_used = info.mem_total;
-        info.mem_available = 0;
-    }
-
-    info
-}
-
-/// Get complete memory statistics (includes expensive full scans)
-pub fn get_memory_info() -> MemoryInfo {
-    let mut info = get_basic_memory_info();
-
-    // Heap memory statistics
-    let buddy_stats = buddy_stats();
-    info.heap_total = buddy_stats.heap_size;
-    info.heap_used = buddy_stats.used_bytes;
-    info.heap_free = buddy_stats.free_bytes;
-
-    // Slab statistics
-    let slab_stats = slab_stats();
-    info.slab_pages = slab_stats.total_pages;
-    info.slab_allocs = slab_stats.cache_stats.iter().map(|c| c.alloc_count).sum();
-    info.slab_frees = slab_stats.cache_stats.iter().map(|c| c.free_count).sum();
-
-    // Per-CPU Pages: real counts from the pcp rows (INV-PCP-2: these
-    // frames are already included in the zone free_pages counters).
-    info.pcp_pages = super::hotpath::cached_pages_per_cpu();
-
-    // Page descriptor statistics
-    let page_stats = page_desc_stats();
-    info.pages_free = page_stats.free_pages;
-    info.pages_used = page_stats.used_pages;
-    info.pages_reserved = page_stats.reserved_pages;
-    info.pages_mapped = page_stats.mapped_pages;
-    info.pages_dirty = page_stats.dirty_pages;
-    info.pages_cow = page_stats.cow_pages;
-    info.pages_anon = page_stats.anonymous_pages;
-
-    info
-}
-
-/// Print memory statistics
-pub fn print_memory_info() {
-    let info = get_memory_info();
-    crate::println!("{}", info.format());
-}
-
-/// Get memory usage summary
-pub fn get_memory_summary() -> MemorySummary {
-    let info = get_basic_memory_info();
-
-    let total_mb = info.mem_total / 1024 / 1024;
-    let used_mb = info.mem_used / 1024 / 1024;
-    let free_mb = info.mem_free / 1024 / 1024;
-
-    let heap_usage_percent = if info.heap_total > 0 {
-        info.heap_used * 100 / info.heap_total
-    } else {
-        0
-    };
-
-    MemorySummary {
-        total_mb,
-        used_mb,
-        free_mb,
-        heap_usage_percent,
-    }
-}
-
-/// Check if memory is low (for OOM warning)
-pub fn is_memory_low() -> bool {
-    let info = get_basic_memory_info();
-
-    // If free memory is less than 5% of total, consider memory low
-    if info.mem_total > 0 {
-        info.mem_free * 100 / info.mem_total < 5
-    } else {
-        false
-    }
-}
-
-/// Check if OOM should be triggered
-pub fn should_trigger_oom() -> bool {
-    let info = get_basic_memory_info();
-
-    // If free memory is less than 1% of total, trigger OOM
-    if info.mem_total > 0 {
-        info.mem_free * 100 / info.mem_total < 1
-    } else {
-        false
     }
 }
 
@@ -6661,19 +6311,6 @@ pub fn memblock_reserve(base: usize, size: usize) -> Result<(), ()> {
     super::r#unsafe::memblock_mut().reserve(base, size)
 }
 
-/// Reserve memory region with NOMAP
-pub fn memblock_reserve_nomap(base: usize, size: usize) -> Result<(), ()> {
-    // Early boot before concurrent access (INV-MM-3 exclusive arm).
-    super::r#unsafe::memblock_mut().reserve_nomap(base, size)
-}
-
-/// Get available region for frame allocator
-pub fn memblock_get_available_region() -> Option<MemBlockRegion> {
-    // Read-only access; MEMBLOCK is initialized before this is called
-    // (INV-MM-3 shared arm).
-    super::r#unsafe::memblock_ref().get_available_region()
-}
-
 /// Get total memory size
 pub fn memblock_total_memory() -> usize {
     // Read-only access (INV-MM-3 shared arm).
@@ -6684,12 +6321,6 @@ pub fn memblock_total_memory() -> usize {
 pub fn memblock_available_memory() -> usize {
     // Read-only access (INV-MM-3 shared arm).
     super::r#unsafe::memblock_ref().available_memory()
-}
-
-/// Check if address is reserved
-pub fn memblock_is_reserved(addr: usize) -> bool {
-    // Read-only access (INV-MM-3 shared arm).
-    super::r#unsafe::memblock_ref().is_reserved(addr)
 }
 
 /// Iterate over free memory ranges (memory - reserved)
@@ -6705,12 +6336,6 @@ where
 pub fn memblock_find_in_range(size: usize, min_addr: usize, max_addr: usize) -> Option<usize> {
     // Read-only query (INV-MM-3 shared arm).
     super::r#unsafe::memblock_ref().find_in_range(size, min_addr, max_addr)
-}
-
-/// Dump memblock state
-pub fn memblock_dump() {
-    // Read-only access for diagnostics (INV-MM-3 shared arm).
-    super::r#unsafe::memblock_ref().dump()
 }
 
 /// Get reference to memblock (for reading).
@@ -7885,33 +7510,6 @@ pub fn phys_to_pfn(phys: usize) -> usize {
     phys / PAGE_SIZE
 }
 
-/// Print zone information
-pub fn print_zone_info(zone: &Zone) {
-    crate::println!("Zone {} (Node {}):", zone.zone_type().name(), zone.node_id());
-    crate::println!("  Start PFN:    {:#x}", zone.start_pfn());
-    crate::println!("  End PFN:      {:#x}", zone.end_pfn());
-    crate::println!("  Spanned:      {} pages ({} MB)",
-        zone.spanned_pages(),
-        zone.spanned_pages() * PAGE_SIZE / (1024 * 1024));
-    crate::println!("  Present:      {} pages", zone.present_pages());
-    crate::println!("  Managed:      {} pages", zone.managed_pages());
-    crate::println!("  Free:         {} pages ({} MB)",
-        zone.nr_free(),
-        zone.nr_free() * PAGE_SIZE / (1024 * 1024));
-    crate::println!("  Watermarks:   min={} low={} high={}",
-        zone.watermark(WMARK_MIN),
-        zone.watermark(WMARK_LOW),
-        zone.watermark(WMARK_HIGH));
-    crate::println!("  Free blocks per order:");
-    for order in 0..=MAX_ORDER {
-        let nr = zone.free_pages_order(order);
-        if nr > 0 {
-            crate::println!("    Order {}: {} blocks ({} pages each)",
-                order, nr, 1usize << order);
-        }
-    }
-}
-
 // FORENSIC zone alloc/free ledgers for crash-time replay.
 pub static ZTRACE_ALLOC: [core::sync::atomic::AtomicU64; 4096] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 4096];
@@ -7941,16 +7539,6 @@ pub static DOUBLE_FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Page faults taken (Linux's `pgfault`).
 pub static PGFAULT: AtomicU64 = AtomicU64::new(0);
 
-/// Page faults that had to go to the backing store (Linux's
-/// `pgmajfault`).
-///
-/// Rux populates file-backed pages from the page cache rather than by
-/// reading from the block device inside the fault handler, so there is
-/// no fault-time disk read to classify yet — the counter stays 0 until
-/// that path exists. It is wired (`note_major_fault`) so the plumbing
-/// is in place when it does.
-pub static PGMAJFAULT: AtomicU64 = AtomicU64::new(0);
-
 /// Pages returned to the free lists (Linux's `pgfree`).
 pub static PGFREE: AtomicU64 = AtomicU64::new(0);
 
@@ -7972,11 +7560,6 @@ pub fn note_fault() {
     // perf per-CPU page-fault accounting (PERF_COUNT_SW_PAGE_FAULTS;
     // one relaxed load when no perf event wants it).
     crate::perf::note_pfault();
-}
-
-/// Count one major page fault.
-pub fn note_major_fault() {
-    PGMAJFAULT.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Count `pages` pages freed back to the buddy free lists.
@@ -8012,9 +7595,6 @@ pub fn note_alloc(zone: ZoneType, pages: u64) {
 pub const MAX_NUMNODES: usize = 1;  // UMA system, single node
 
 // ==================== LRU Constants ====================
-
-/// DEF_PRIORITY — starting priority for kswapd reclaim loop.
-pub const DEF_PRIORITY: i32 = 12;
 
 impl PglistData {
     /// Create a new uninitialized pglist_data
@@ -8202,92 +7782,9 @@ pub fn first_online_node() -> Option<&'static PglistData> {
 }
 
 
-/// Get node count
-pub fn num_online_nodes() -> usize {
-    NODE_COUNT.load(Ordering::Acquire)
-}
-
 // ==================== Zone Selection ====================
 
-/// Select zone for allocation based on GFP flags
-///
-/// # Arguments
-/// - `gfp_flags`: GFP flags for the allocation
-/// - `node`: Node to allocate from
-///
-/// # Returns
-/// - The appropriate zone for this allocation
-pub fn select_zone(gfp_flags: super::types::GfpFlags, node: &PglistData) -> Option<&Zone> {
-    let zone_type = gfp_flags.zone_type();
-    node.zone(zone_type)
-}
-
-/// Select mutable zone for allocation
-pub fn select_zone_mut(gfp_flags: super::types::GfpFlags, node: &mut PglistData) -> Option<&mut Zone> {
-    let zone_type = gfp_flags.zone_type();
-    node.zone_mut(zone_type)
-}
-
 // ==================== Buddyinfo ====================
-
-/// Print buddyinfo
-pub fn print_buddyinfo() {
-    for node_id in 0..num_online_nodes() {
-        if let Some(node) = node_data(node_id) {
-            crate::println!("Node {}, zone{}", node_id, "");
-
-            // Print header
-            crate::print!("  Order: ");
-            for order in 0..=MAX_ORDER {
-                crate::print!("{:4} ", order);
-            }
-            crate::println!("");
-
-            // Print free count per zone
-            for zone_type in [ZoneType::ZoneNormal, ZoneType::ZoneDma32, ZoneType::ZoneDma] {
-                if let Some(zone) = node.zone(zone_type) {
-                    if zone.is_initialized() {
-                        crate::print!("  {:6} ", zone_type.name());
-                        for order in 0..=MAX_ORDER {
-                            crate::print!("{:4} ", zone.free_pages_order(order));
-                        }
-                        crate::println!("");
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Print memory layout
-pub fn print_zoneinfo() {
-    for node_id in 0..num_online_nodes() {
-        if let Some(node) = node_data(node_id) {
-            crate::println!("Node {}", node_id);
-            crate::println!("  spanned pages: {}", node.spanned_pages());
-            crate::println!("  present pages: {}", node.present_pages());
-
-            for zone_type in [ZoneType::ZoneDma, ZoneType::ZoneDma32, ZoneType::ZoneNormal, ZoneType::ZoneMovable] {
-                if let Some(zone) = node.zone(zone_type) {
-                    if zone.is_initialized() {
-                        crate::println!("");
-                        crate::println!("  zone {}", zone_type.name());
-                        crate::println!("    start_pfn:     {:#x}", zone.start_pfn());
-                        crate::println!("    spanned:       {}", zone.spanned_pages());
-                        crate::println!("    present:       {}", zone.present_pages());
-                        crate::println!("    managed:       {}", zone.managed_pages());
-                        crate::println!("    free:          {}", zone.nr_free());
-                        crate::println!("    buddy pages:");
-                        for order in 0..=MAX_ORDER {
-                            crate::println!("      order {}: {} blocks",
-                                order, zone.free_pages_order(order));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 
 // ════════════════ page_alloc ══════════════════════════
@@ -8372,10 +7869,6 @@ pub fn reclaim_gate_exit_release(pid: u32) {
 // self-fight: the holder CAS-looping against itself.
 pub const GATE_PHASE_FREE: usize = 0;
 pub const GATE_PHASE_ENTERED: usize = 1;
-pub const GATE_PHASE_ROUND: usize = 2;
-pub const GATE_PHASE_SHRINK: usize = 3;
-pub const GATE_PHASE_ANON: usize = 4;
-pub const GATE_PHASE_SWAPW: usize = 5;
 pub const GATE_PHASE_DEEP: usize = 6;
 pub const GATE_PHASE_RETRY: usize = 7;
 
@@ -8469,29 +7962,6 @@ pub fn gate_note_phase(p: usize) {
     if gate_holder_is_me() {
         GATE_PHASE.store(p, Ordering::Relaxed);
         GATE_PHASE_J.store(crate::timer::get_jiffies(), Ordering::Relaxed);
-    }
-}
-
-/// Round/progress stamp: a completed reclaim round that freed >0 pages.
-/// Kept separate from gate_note_phase so the phase after a round
-/// (RETRY, stamped by the caller) is not overwritten.
-#[inline]
-pub fn gate_note_round_done(freed: u64) {
-    if gate_holder_is_me() {
-        GATE_ROUNDS.fetch_add(1, Ordering::Relaxed);
-        GATE_FREED.fetch_add(freed, Ordering::Relaxed);
-    }
-}
-
-/// Deep-drain pass stamp: called once per drain_file_cache_before_oom
-/// pass; also accumulates what the drain freed.
-#[inline]
-pub fn gate_note_deep_pass(freed: u64) {
-    if gate_holder_is_me() {
-        GATE_DEEP.fetch_add(1, Ordering::Relaxed);
-        if freed > 0 {
-            GATE_FREED.fetch_add(freed, Ordering::Relaxed);
-        }
     }
 }
 
@@ -9734,41 +9204,6 @@ pub fn free_page(addr: usize) {
 
 // ==================== Page Helper Functions ====================
 
-/// Get the page descriptor for a kernel VIRTUAL address (linear mapping).
-///
-/// Review 4.x: the old implementation treated the argument as a PHYSICAL
-/// address (`addr / PAGE_SIZE`) while every caller-visible name says
-/// "virt" — for any kernel-linear VA the PFN came out ~PAGE_OFFSET/PAGE_SIZE
-/// too large, yielding a wild descriptor. Now the address is properly
-/// translated through virt_to_phys() (identity-mapped legacy region
-/// included); addresses outside both fall through to virt_to_phys's
-/// warned identity behavior.
-pub fn virt_to_page(addr: usize) -> *mut Page {
-    pfn_to_page_mut(virt_to_pfn(addr))
-}
-
-/// Get page frame number from a kernel virtual address.
-pub fn virt_to_pfn(addr: usize) -> usize {
-    let phys = crate::arch::mm::virt_to_phys(
-        crate::arch::mm::VirtAddr::new(addr as u64),
-    );
-    (phys.bits() as usize) / PAGE_SIZE
-}
-
-/// Get physical address from page descriptor
-pub fn page_to_phys(page: &Page) -> usize {
-    super::hotpath::page_to_pfn(page) * PAGE_SIZE
-}
-
-/// Get the kernel-linear virtual address of a page described by `page`.
-pub fn page_to_virt(page: &Page) -> usize {
-    let phys = page_to_phys(page);
-    crate::arch::mm::phys_to_virt(
-        crate::arch::mm::PhysAddr::new(phys as u64),
-    )
-    .bits() as usize
-}
-
 // ==================== Dead-code removal note (review 4.7) ====================
 // The THIRD buddy implementation that used to live here (struct
 // BuddyAllocator + static KERNEL_BUDDY + init_kernel_buddy/buddy_alloc/
@@ -9926,51 +9361,6 @@ pub fn init_zone_system(phys_start: usize, phys_size: usize, _kernel_end: usize)
 
 // ==================== Page Allocation APIs ====================
 
-/// __get_free_pages - Allocate contiguous pages
-///
-/// # Safety
-/// Caller must ensure the returned physical address is used only by the kernel
-/// and freed exactly once via `__free_pages` with the correct order.
-pub fn __get_free_pages(gfp_flags: GfpFlags, order: usize) -> usize {
-    alloc_pages(gfp_flags, order)
-}
-
-/// __get_free_page - Allocate a single page
-///
-/// # Safety
-/// Caller must ensure the returned physical address is used only by the kernel
-/// and freed exactly once via `__free_page`.
-pub fn __get_free_page(gfp_flags: GfpFlags) -> usize {
-    alloc_page(gfp_flags)
-}
-
-/// __get_zeroed_page - Allocate and zero a page
-///
-/// # Safety
-/// Caller must ensure the returned physical address is used only by the kernel
-/// and freed exactly once via `__free_page`.
-pub fn __get_zeroed_page(gfp_flags: GfpFlags) -> usize {
-    get_zeroed_page(gfp_flags)
-}
-
-/// __free_pages - Free pages
-///
-/// # Safety
-/// `addr` must be a physical address previously returned by `__get_free_pages`
-/// with the same `order`, and must not have been freed already.
-pub fn __free_pages(addr: usize, order: usize) {
-    free_pages(addr, order);
-}
-
-/// __free_page - Free a single page
-///
-/// # Safety
-/// `addr` must be a physical address previously returned by `__get_free_page`
-/// or `__get_zeroed_page`, and must not have been freed already.
-pub fn __free_page(addr: usize) {
-    free_page(addr);
-}
-
 
 // ════════════════ rmap ════════════════════════════════
 // (was rmap.rs)
@@ -10037,62 +9427,6 @@ impl AnonVma {
 
 // ==================== Page Rmap Operations ====================
 
-/// Add reverse mapping for an anonymous page
-///
-/// # Arguments
-/// - `page`: Page descriptor
-/// - `vma`: VMA containing the mapping
-/// - `address`: Virtual address of the mapping
-/// - `exclusive`: Whether this is an exclusive mapping
-pub fn page_add_anon_rmap(page: &Page, _vma: &Vma, address: usize, _exclusive: bool) {
-    // page is exclusively owned (refcount == 1) when adding rmap
-    // (Page's mutators are interior-mutable &self — the old wrappers
-    // were vestigial).
-    {
-        // Set anonymous and swap-backed flags
-        page.set_flag(super::types::PageFlag::Anonymous);
-        page.set_flag(super::types::PageFlag::SwapBacked);
-
-        // Set index (virtual page offset) for rmap
-        let index = address / super::types::PAGE_SIZE;
-        page.set_index(index);
-
-        // Increment map count
-        page.inc_mapcount();
-
-        // Add to LRU_INACTIVE_ANON on first mapping
-        // Safe now: LRU uses dedicated lru_next field, not mapping/index
-        if page.mapcount() == 0 {
-            crate::api::mm::page_add_anon_lru(page);
-        }
-    }
-}
-
-/// Add reverse mapping for a file-backed page
-///
-/// # Arguments
-/// - `page`: Page descriptor
-/// - `mapping`: Address space (file mapping)
-/// - `index`: Page offset in the file
-pub fn page_add_file_rmap(page: &Page, mapping: usize, index: usize) {
-    // page is exclusively owned when adding file rmap (interior-
-    // mutable mutators; vestigial wrapper removed).
-    {
-        // Set mapping and index (rmap only; LRU uses dedicated field)
-        page.set_mapping(mapping as *mut core::ffi::c_void);
-        page.set_index(index);
-
-        // Increment map count
-        page.inc_mapcount();
-
-        // Add to LRU_INACTIVE_FILE on first mapping
-        // Safe now: LRU uses dedicated lru_next field, not mapping/index
-        if page.mapcount() == 0 {
-            crate::api::mm::page_add_file_lru(page);
-        }
-    }
-}
-
 /// Remove reverse mapping for a page
 ///
 /// # Arguments
@@ -10123,64 +9457,6 @@ pub fn page_remove_rmap(page: &Page) {
             crate::api::mm::page_remove_lru(page);
         }
     }
-}
-
-/// Check if a page is mapped (has at least one PTE)
-pub fn page_mapped(page: &Page) -> bool {
-    page.mapcount() >= 0
-}
-
-/// Get all virtual addresses mapping a page
-///
-/// This is used for page migration and memory compaction.
-///
-/// # Returns
-/// Vector of (mm_struct_ptr, virtual_address) pairs
-pub fn page_get_mappings(_page: &Page) -> Vec<(usize, usize)> {
-    // In a full implementation, this would:
-    // 1. Check if page is anonymous or file-backed
-    // 2. For anonymous pages: walk anon_vma chain
-    // 3. For file pages: walk address_space i_mmap tree
-    // 4. Return all (mm, address) pairs
-
-    // Placeholder: return empty vector
-    Vec::new()
-}
-
-/// Check if page was recently referenced
-///
-/// Used by page reclamation to determine if a page is still
-/// being accessed.
-pub fn page_referenced(page: &Page) -> bool {
-    // Check referenced flag
-    page.test_flag(super::types::PageFlag::Referenced)
-}
-
-/// Clear referenced flag on a page
-pub fn page_clear_referenced(page: &Page) {
-    page.clear_flag(super::types::PageFlag::Referenced);
-}
-
-/// Try to unmap a page from all processes.
-///
-/// Used during page reclamation (vmscan) to remove all PTEs mapping
-/// a given physical page so it can be freed back to the zone allocator.
-///
-/// # Returns
-/// Number of PTEs successfully unmapped.
-pub fn try_to_unmap(page: &Page) -> i32 {
-    try_to_unmap_inner(page, 0)
-}
-
-/// Try to unmap a page from all processes, replacing PTEs with a swap entry.
-///
-/// Like `try_to_unmap()` but writes `swap_entry` into each PTE instead of
-/// zeroing it. Used by the swap-out path in vmscan.
-///
-/// # Returns
-/// Number of PTEs successfully replaced with swap entries.
-pub fn try_to_unmap_with_swap(page: &Page, swap_entry: u64) -> i32 {
-    try_to_unmap_inner(page, swap_entry)
 }
 
 /// Record a (mm, virtual page number) mapping on the page (review 4.10).
@@ -10237,220 +9513,7 @@ pub fn page_record_mapping(page: &Page, mm_ptr: usize, vaddr: usize) {
     }
 }
 
-/// Try to unmap a page from all processes, replacing PTEs with a
-/// migration-entry marker (compaction, review 4.16).
-///
-/// Like `try_to_unmap()` but writes a migration marker into each PTE
-/// instead of zeroing it: a fault on the marker WAITS for the migration to
-/// complete instead of installing a zero page (which the subsequent remap
-/// would overwrite — silent user-write loss).
-///
-/// # Returns
-/// Number of PTEs successfully replaced with migration markers.
-pub fn try_to_unmap_migration(page: &Page) -> i32 {
-    try_to_unmap_inner(page, crate::api::mm::make_migration_entry())
-}
-
-/// Shared implementation for try_to_unmap and try_to_unmap_with_swap.
-///
-/// When `swap_entry == 0`, PTEs are zeroed (unmap).
-/// When `swap_entry != 0`, PTEs are replaced with the swap entry (swap-out).
-fn try_to_unmap_inner(page: &Page, swap_entry: u64) -> i32 {
-    if !page_mapped(page) {
-        return 0;
-    }
-
-    if !page.is_anonymous() {
-        // File-backed pages: not yet supported (needs address_space walk).
-        return 0;
-    }
-
-    let target_pfn = super::hotpath::page_to_pfn(page as *const Page);
-    let target_index = page.index();
-    if target_index == 0 && !page.test_flag(super::types::PageFlag::RmapOverflow) {
-        return 0;
-    }
-
-    // Candidate virtual addresses: slot 0 (page.index) plus every alternate
-    // rmap slot (multi-mapping pages — MAP_FIXED re-maps of the same frame).
-    // Review 4.10: with only slot 0, unmapping a double-mapped page left the
-    // second PTE in place while the page was freed/reused (stale-PTE UAF).
-    let mut target_vaddrs: Vec<usize> = Vec::new();
-    if target_index != 0 {
-        target_vaddrs.push(target_index * (super::types::PAGE_SIZE as usize));
-    }
-    page.rmap_alt_for_each(|_mm, vpn| {
-        let vaddr = vpn * (super::types::PAGE_SIZE as usize);
-        if !target_vaddrs.contains(&vaddr) {
-            target_vaddrs.push(vaddr);
-        }
-    });
-
-    let unmapped_count = Cell::new(0i32);
-
-    // mm-teardown vs spinlocks: for_each_task holds pid-hash bucket locks
-    // across the callback; an mm Arc dropped there could be the LAST
-    // reference, running the page-table teardown (which may schedule an
-    // RCU grace-period wait) under the spinlock. Collect the pinned Arcs
-    // under the locks (moved into the vector — never dropped there), then
-    // walk them with no locks held. RefCell: the walker takes F: Fn.
-    let mm_pins = Cell::new(Vec::<alloc::sync::Arc<super::types::MmStruct>>::new());
-    crate::sched::hotpath::for_each_task(|task| {
-        // for_each_task hands out &Task references; the task struct is
-        // protected by the task list lock inside for_each_task.
-        {
-            let task = task;
-
-            // Skip tasks without an address space (kernel threads)
-            // R25-2: PIN the address space — do_exit's set_address_space(None)
-            // + Drop(MmStruct) free the page tables without the VMA lock;
-            // a raw borrow raced that free (NEW2-shaped UAF-read). The
-            // clone is mm-slot-lock serialized (cannot resurrect a freed
-            // Arc).
-            if let Some(mm_arc) = task.address_space_arc() {
-                let mut pins = mm_pins.take();
-                pins.push(mm_arc);
-                mm_pins.set(pins);
-            }
-        }
-    });
-
-    for mm_arc in mm_pins.take() {
-        // The Arc pins this mm (page tables and VMA tree stay
-        // allocated); everything below is safe API except the single
-        // leaf_pte_replace edge (audited at its call).
-        {
-        let mm = mm_arc.as_ref();
-
-            for target_vaddr in target_vaddrs.iter() {
-                let target_vaddr = *target_vaddr;
-
-                // Hold VMA lock across both the check and page table walk
-                // to prevent concurrent munmap from freeing page tables (fixes F03-07).
-                //
-                // SP-8 (stress-port r8): admit FileBacked VMAs too. A
-                // PRIVATE file VMA hosts anonymous COW pages (the fault
-                // paths' FileBacked write-fault arm flags the exclusive
-                // copy Anonymous+SwapBacked and links it on the anon LRU
-                // — do_cow_fault parity), and the reference kernel swaps
-                // those pages: page_add_new_anon_rmap chains them into
-                // the VMA's anon_vma and rmap_walk_anon never looks at
-                // the VMA type. Our old Anonymous-only filter made every
-                // private-COW page (an exec'd binary's .data/.bss under
-                // fork churn) permanently unswappable: vmscan passed all
-                // its filters, the walk found no Anonymous VMA at the
-                // recorded address, unmap0 freed the slot, and the page
-                // was re-skipped on every later scan (the r7 unmap0
-                // residual bucket). The PTE ppn==target_pfn match below
-                // stays the authority — widening the VMA gate can only
-                // find MORE real mappings of the target frame; shared
-                // file VMAs never host Anonymous-flagged frames, and
-                // shmem pages (Anonymous but not SwapBacked) never reach
-                // this walk from vmscan.
-                let vma_mgr = mm.vma_read();
-                let vma_matches = vma_mgr.iter().any(|vma| {
-                    vma.contains(super::types::VirtAddr::new(target_vaddr))
-                        && matches!(
-                            vma.vma_type(),
-                            super::types::VmaType::Anonymous
-                                | super::types::VmaType::FileBacked
-                        )
-                });
-
-                if !vma_matches {
-                    continue;
-                }
-                // vma_mgr still held — protects page table walk below
-
-                let root_ppn = mm.pgd();
-                // SAFETY: root_ppn is the Arc-pinned mm's live root;
-                // the walker only reads page-table pages.
-                // INV-SY-1 walk edge (Arc-pinned mm's live root).
-                let walk_result =
-                    crate::sync::r#unsafe::pt_walk(root_ppn, target_vaddr as u64);
-
-                if let Some((ppn, _pte_bits)) = walk_result {
-                    if ppn as usize == target_pfn {
-                        // FD-1: the leaf replace (lock, ppn re-validation,
-                        // raw write, unlock) is the arch's leaf_pte_replace
-                        // — the manual Sv39 descent that used to live here
-                        // indexed the root with the wrong bits on the
-                        // 4-level arches and silently no-oped, so swap-out
-                        // unmap and migration never unmapped anything on
-                        // x86_64/aarch64. TLB flush stays with the caller
-                        // (R10-6: hart-local; the batch shootdown below).
-                        // FD-1 — the arch's audited leaf replace: mm is
-                        // Arc-pinned, root_ppn is this mm's live root,
-                        // the ppn was just re-validated by the walk
-                        // above (leaf_pte_replace is a safe fn — the
-                        // old wrapper was vestigial).
-                        if crate::arch::mm::mm_ops::leaf_pte_replace(
-                            mm,
-                            root_ppn,
-                            target_vaddr as u64,
-                            target_pfn as u64,
-                            swap_entry,
-                        ) {
-                            super::hotpath::flush_tlb_page_local(target_vaddr as u64);
-
-                            // Decrement mapcount
-                            page.dec_mapcount();
-                            unmapped_count.set(unmapped_count.get() + 1);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // R-SC-TLB (abi-review session 4, class-a): every PTE this pass
-    // replaced (zero / swap entry / migration marker) may still sit in
-    // ANOTHER CPU's TLB. The per-address flush inside the loop is
-    // hart-local (R9-18: a "global" sfence buys nothing locally — but
-    // it also reaches no other hart), and unlike the munmap/mprotect/
-    // fork paths — where mm_ops issues arch::ipi::flush_tlb_others for
-    // exactly this reason — the reclaim/migration callers never had a
-    // shootdown. A remote CPU holding a stale entry keeps TRANSLATING
-    // through it after this pass: for compaction that is a write into
-    // the source frame AFTER migrate_page freed it back to the buddy
-    // (cross-frame corruption; the stale entry survives until an
-    // unrelated flush evicts it), and for swap-out a write into a frame
-    // the swap layer already captured (silent lost write + stale-data
-    // readback). One range-agnostic broadcast per pass (the same coarse
-    // form mm_ops uses) closes the window: the fault path's
-    // Migrating-marker wait covers fresh faults in the migration window,
-    // and for swap there is no re-create race (the PTE now holds the
-    // swap entry).
-    if unmapped_count.get() > 0 {
-        #[cfg(feature = "riscv64")]
-        crate::arch::ipi::flush_tlb_others();
-        #[cfg(feature = "x86_64")]
-        crate::arch::ipi::flush_tlb_others(0, 0);
-        #[cfg(feature = "aarch64")]
-        crate::arch::ipi::flush_tlb_others();
-    }
-
-    // hp89 hunt: rmap-driven unmap (reclaim swap-out / migration) —
-    // record for post-hoc #GP attribution (mm/unwatch).
-    if unmapped_count.get() > 0 {
-        super::hotpath::note(
-            super::hotpath::KIND_TRY_TO_UNMAP,
-            target_pfn as u64,
-            swap_entry,
-            unmapped_count.get() as u64,
-        );
-    }
-
-    unmapped_count.get()
-}
-
 // ==================== Rmap Statistics ====================
-
-/// Get rmap statistics
-pub fn rmap_stats() -> RmapStats {
-    // Placeholder: would need to track these globally
-    RmapStats::default()
-}
 
 
 // ════════════════ vmemmap ═════════════════════════════
@@ -10484,44 +9547,6 @@ pub(super) static mut VMEMMAP_STATS: VmemmapStats = VmemmapStats {
     nr_pages: 0,
     vmemmap_pages: 0,
 };
-
-/// Convert PFN to vmemmap virtual address
-///
-/// vmemmap_addr = VMEMMAP_START + (pfn - vmemmap_start_pfn) * sizeof(Page)
-///
-/// vmemmap = VMEMMAP_START - vmemmap_start_pfn
-/// So pfn_to_page(pfn) = vmemmap + pfn = VMEMMAP_START + (pfn - vmemmap_start_pfn) * sizeof(Page)
-///
-/// Review 4.20: `pfn - start_pfn` used to UNDERFLOW (wrap) for PFNs below
-/// the managed base, yielding a wild descriptor address — clamp instead.
-#[inline]
-pub fn pfn_to_vmemmap(pfn: usize) -> usize {
-    // VMEMMAP_STATS is initialized by init_vmemmap() before any
-    // pfn_to_vmemmap() call; start_pfn is a plain usize field (no
-    // mutation concurrent with vmemmap reads) — INV-MM-9.
-    let start_pfn = super::r#unsafe::vmemmap_stats_read().start_pfn;
-    VMEMMAP_START + pfn.saturating_sub(start_pfn) * STRUCT_PAGE_SIZE
-}
-
-/// Convert vmemmap virtual address to PFN
-///
-/// pfn = (vmemmap_addr - VMEMMAP_START) / sizeof(Page) + vmemmap_start_pfn
-///
-/// Clamped on the low side, mirroring pfn_to_vmemmap (review 4.20).
-#[inline]
-pub fn vmemmap_to_pfn(vaddr: usize) -> usize {
-    // Same as pfn_to_vmemmap — VMEMMAP_STATS is initialized before use
-    // (INV-MM-9).
-    let start_pfn = super::r#unsafe::vmemmap_stats_read().start_pfn;
-    let vaddr = vaddr.clamp(VMEMMAP_START, usize::MAX - STRUCT_PAGE_SIZE + 1);
-    start_pfn + vaddr.saturating_sub(VMEMMAP_START) / STRUCT_PAGE_SIZE
-}
-
-/// Check if vmemmap is initialized
-#[inline]
-pub fn is_vmemmap_initialized() -> bool {
-    VMEMMAP_INIT.load(core::sync::atomic::Ordering::Acquire)
-}
 
 /// Initialize vmemmap mapping
 ///
@@ -10761,11 +9786,6 @@ pub fn register_deferred_size(size: usize) {
             Err(_) => continue,
         }
     }
-}
-
-#[inline]
-pub fn deferred_size() -> usize {
-    DEFER_SIZES[0].load(Ordering::Acquire)
 }
 
 /// Maybe hold back this free. Returns true when the entry was queued
@@ -13190,7 +12210,6 @@ pub(super) fn build_code_page() -> [u8; 4096] {
 /// Event kinds.
 pub const KIND_UNMAP_PAGES: u8 = 1;
 pub const KIND_MM_TEARDOWN: u8 = 2;
-pub const KIND_TRY_TO_UNMAP: u8 = 3;
 pub const KIND_LEAF_REPLACE: u8 = 4;
 
 const RING_LEN: usize = 256;
@@ -13547,173 +12566,6 @@ impl Drop for PinnedUserPages {
     fn drop(&mut self) {
         self.unpin();
     }
-}
-
-/// Pin the user pages backing `[va, va+len)` of the CURRENT task.
-///
-/// `write` selects the fault discipline: a write pin drives WRITE
-/// faults (COW-resolved) and requires a writable PTE, so the pinned
-/// frame is the mapper's private instance (the reference's FOLL_WRITE);
-/// a read pin only requires a present PTE. Pages that cannot be
-/// faulted or pinned become holes in the result — the call fails
-/// outright (None) only when the task or its mm cannot be resolved.
-///
-/// The caller must have access_ok'd the range (the syscall layer's
-/// contract) and must not run this under the ext4 big lock: the
-/// fault-in path may allocate and take mm locks (see the module doc).
-pub fn pin_user_pages(va: usize, len: usize, write: bool) -> Option<PinnedUserPages> {
-    use crate::arch::mm::mm_ops::PageTableWalker;
-
-    debug_assert!(len > 0);
-    let task = crate::sched::hotpath::current()?;
-    let mm = task.address_space_arc()?;
-
-    let first_page = va & !(PAGE_SIZE - 1);
-    let last_page = (va + len - 1) & !(PAGE_SIZE - 1);
-    let npages = (last_page - first_page) / PAGE_SIZE + 1;
-    let mut pages: alloc::vec::Vec<Option<u64>> = alloc::vec::Vec::with_capacity(npages);
-
-    // ---- Pass 1 (fast path): ONE pte-lock section, walk every page ----
-    // The DIO buffers of interest (fio's aligned 1 MiB windows) are
-    // long-resident: the walk resolves them and the fault machinery
-    // never runs. Pages that come back unwalkable here get Pass 2's
-    // fault-in (below). One lock acquisition for the whole range —
-    // the per-page lock/unlock pair of the first cut measured ~100 µs
-    // per pinned MiB (256 pairs), the dominant GUP cost after the
-    // copy savings.
-    {
-        use crate::arch::mm::PageTableEntry;
-        let root = mm.root_ppn();
-        let guard = mm.pte_lock().lock();
-        for pi in 0..npages {
-            let page_va = first_page + pi * PAGE_SIZE;
-            // root is the pinned mm's live root; the walker
-            // bounds-checks the root and every intermediate entry
-            // (INV-SY-1 walk edge).
-            let r = crate::sync::r#unsafe::pt_walk(root, page_va as u64);
-            pages.push(match r {
-                // Present but NOT writable = a COW-shared leaf (fork's
-                // write-protected mapping). Pinning it directly would
-                // alias the DMA with the fork child (reads into the
-                // shared frame would change the child's buffer — the
-                // reference COW-resolves before pinning, and so do we):
-                // leave it to Pass 2, which drives the WRITE fault.
-                // (A genuinely read-only VMA fails the fault there and
-                // stays a hole — the staged fallback's semantics.)
-                Some((ppn, bits)) if bits & PageTableEntry::W != 0 => {
-                    // Descriptor of a machine frame (vmemmap-published);
-                    // mapped frame (refcount >= 1) — one reference,
-                    // dropped in unpin() (INV-MM-2).
-                    match super::r#unsafe::page_of(ppn as usize) {
-                        Some(page) => {
-                            page.get_page();
-                            Some(ppn << 12)
-                        }
-                        None => None,
-                    }
-                }
-                _ => None,
-            });
-        }
-        drop(guard);
-    }
-
-    // ---- Pass 2: fault-in + re-pin ONLY the holes ----
-    // (Missing pages AND COW leaves — the reference's FOLL_WRITE
-    // discipline applies to both DMA directions: a read DIO WRITES the
-    // frames, so they must be the mapper's private instance too.)
-    let _ = write;
-    for pi in 0..npages {
-        if pages[pi].is_some() {
-            continue;
-        }
-        let page_va = first_page + pi * PAGE_SIZE;
-        pages[pi] = pin_one_faulted(&mm, page_va);
-    }
-
-    let pinned = pages.iter().filter(|p| p.is_some()).count();
-    Some(PinnedUserPages {
-        va,
-        len,
-        pages,
-        pinned,
-    })
-}
-
-/// Fault a page in and pin it (the Pass-2 body for pages the walk
-/// missed: demand-fault anon/file pages, COW entries). The fault is
-/// driven as a WRITE fault — the pin is a DMA target (read DIO) or a
-/// stable snapshot source (write DIO), and both demand the COW-resolved
-/// private instance (FOLL_WRITE semantics); a genuinely read-only VMA
-/// fails the fault and the page stays a hole (staged fallback).
-fn pin_one_faulted(
-    mm: &super::types::MmStruct,
-    page_va: usize,
-) -> Option<u64> {
-    use crate::arch::mm::mm_ops::PageTableWalker;
-    use crate::arch::mm::{handle_cow_fault, CowFaultResult, FaultFlags, MmFaultResult};
-
-    let flags = FaultFlags::WRITE | FaultFlags::USER;
-    for _ in 0..2 {
-        match handle_mm_fault_checked(mm, page_va, flags) {
-            MmFaultResult::Handled
-            | MmFaultResult::Fixed
-            | MmFaultResult::AlreadyMapped => break,
-            MmFaultResult::CowPending => {
-                // mm owns root_ppn; handle_cow_fault is a safe fn and
-                // runs under the PTE section itself (INV-LOCK-7) — the
-                // old wrapper was vestigial.
-                let r = handle_cow_fault(
-                    mm,
-                    mm.root_ppn(),
-                    crate::arch::mm::VirtAddr::new(page_va as u64),
-                );
-                match r {
-                    CowFaultResult::Resolved | CowFaultResult::Retry => continue,
-                    CowFaultResult::OutOfMemory => return None,
-                }
-            }
-            // Segfault/PermissionDenied/OOM/BusError: leave the page a
-            // hole — the staged fallback serves it (or reports the
-            // same error it would have).
-            _ => return None,
-        }
-    }
-
-    // ---- Walk + pin under the PTE lock ----
-    // The lock serializes against munmap's unlink and vmscan's
-    // leaf_pte_replace; a present leaf here stays backed by its frame
-    // until our get_page lands.
-    //
-    // Write-pin note: a WRITE fault that resolves to a read-only leaf
-    // (a PROT_READ mapping) still pins the mapped frame — it is a
-    // stable DMA SOURCE (a read-only mapping has no writable alias a
-    // fork could COW away from). The reference's FOLL_WRITE would
-    // fail here; we keep the staged path's more permissive semantics
-    // instead of changing observable behavior.
-    let root = mm.root_ppn();
-    let guard = mm.pte_lock().lock();
-    // root is the pinned mm's live root; the walker bounds
-    // checks the root and every intermediate entry (INV-SY-1 walk
-    // edge).
-    let (ppn, _bits) = crate::sync::r#unsafe::pt_walk(root, page_va as u64)?;
-    // Descriptor of a machine frame (vmemmap-published); the frame is
-    // mapped (refcount >= 1) — the pin takes one reference, dropped in
-    // unpin() (INV-MM-2).
-    let page = super::r#unsafe::page_of(ppn as usize)?;
-    page.get_page();
-    drop(guard);
-    Some(ppn << 12)
-}
-
-/// handle_mm_fault wrapper keeping the arch re-export surface uniform.
-#[inline]
-fn handle_mm_fault_checked(
-    mm: &super::types::MmStruct,
-    va: usize,
-    flags: u32,
-) -> crate::arch::mm::MmFaultResult {
-    crate::api::mm::handle_mm_fault(mm, crate::arch::mm::VirtAddr::new(va as u64), flags)
 }
 
 
@@ -14109,17 +12961,6 @@ pub fn cached_pages_total() -> usize {
     total
 }
 
-/// Per-CPU cached counts for /proc meminfo's pcp_pages row.
-pub fn cached_pages_per_cpu() -> [usize; MAX_CPUS] {
-    let mut out = [0usize; MAX_CPUS];
-    for c in 0..MAX_CPUS {
-        // Read-only single-usize peek, see cached_pages_total
-        // (INV-MM-5 peek arm).
-        out[c] = super::r#unsafe::pcp_row_count_peek(c);
-    }
-    out
-}
-
 /// mmforensics capture support: which CPU rows currently hold `pfn`.
 ///
 /// Racy by design (diagnostic only): rows are read through raw pointers
@@ -14149,4 +12990,266 @@ pub fn forensics_scan_rows(pfn: usize, out: &mut [usize]) -> usize {
         }
     }
     total
+}
+
+// Returned to core at move time: the staying core code names this item.
+
+#[inline]
+pub fn deferred_size() -> usize {
+    DEFER_SIZES[0].load(Ordering::Acquire)
+}
+
+// Returned to core at move time: the staying core code names this item.
+
+/// Get node count
+pub fn num_online_nodes() -> usize {
+    NODE_COUNT.load(Ordering::Acquire)
+}
+
+// Returned to core at move time: the staying core code names this item.
+
+/// Check if vmemmap is initialized
+#[inline]
+pub fn is_vmemmap_initialized() -> bool {
+    VMEMMAP_INIT.load(core::sync::atomic::Ordering::Acquire)
+}
+
+// Returned to core at move time: the staying core code names this item.
+
+/// Round/progress stamp: a completed reclaim round that freed >0 pages.
+/// Kept separate from gate_note_phase so the phase after a round
+/// (RETRY, stamped by the caller) is not overwritten.
+#[inline]
+pub fn gate_note_round_done(freed: u64) {
+    if gate_holder_is_me() {
+        GATE_ROUNDS.fetch_add(1, Ordering::Relaxed);
+        GATE_FREED.fetch_add(freed, Ordering::Relaxed);
+    }
+}
+
+// Returned to core at move time: the staying core code names this item.
+
+/// Deep-drain pass stamp: called once per drain_file_cache_before_oom
+/// pass; also accumulates what the drain freed.
+#[inline]
+pub fn gate_note_deep_pass(freed: u64) {
+    if gate_holder_is_me() {
+        GATE_DEEP.fetch_add(1, Ordering::Relaxed);
+        if freed > 0 {
+            GATE_FREED.fetch_add(freed, Ordering::Relaxed);
+        }
+    }
+}
+
+// Returned to core at move time: the staying core code names this item.
+
+/// Record `pfn` as a live file-backed fill frame owned by (pid, va).
+/// Stamp layout (must fit 64 bits): [63:36] va>>12 (28b) | [35:24] pid
+/// (12b) | [23:0] pfn (24b). The pfn is part of the value so lookups can
+/// reject hash collisions (no false positives).
+///
+/// Returns the stamp it displaced (if any). A displaced stamp means the
+/// frame reached the allocator (or was double-handed out) while still
+/// tracked as LIVE for its previous owner — the callers report that as
+/// the FILL-DOUBLE family (gnome-sigill).
+pub fn text_stamp_insert(pfn: usize, pid: u32, va: usize) -> Option<(u32, usize)> {
+    debug_assert!(pfn < (1 << 24));
+    debug_assert!((pid as usize) < (1 << 12));
+    let val = ((va >> 12) as u64 & 0x0FFF_FFFF) << 36
+        | ((pid as u64 & 0xFFF) << 24)
+        | (pfn as u64 & 0xFF_FFFF);
+    let base = text_stamp_slot(pfn);
+    let mut displaced: Option<(u32, usize)> = None;
+    for i in 0..8 {
+        let slot = (base + i) & (TEXT_STAMP_SLOTS - 1);
+        let cur = TEXT_STAMPS[slot].load(Ordering::Relaxed);
+        if cur == 0 {
+            TEXT_STAMPS[slot].store(val, Ordering::Release);
+            return displaced;
+        }
+        if (cur & 0xFF_FFFF) == (pfn as u64 & 0xFF_FFFF) {
+            // Same frame re-filled: the previous stamp names who owned it
+            // when it was last live — hand that back for the report.
+            let p = ((cur >> 24) & 0xFFF) as u32;
+            let v = (((cur >> 36) & 0x0FFF_FFFF) as usize) << 12;
+            displaced = Some((p, v));
+            TEXT_STAMPS[slot].store(val, Ordering::Release);
+            return displaced;
+        }
+    }
+    TEXT_STAMPS[base].store(val, Ordering::Release);
+    displaced
+}
+
+// Returned to core at move time: the staying core code names this item.
+
+/// Fault a page in and pin it (the Pass-2 body for pages the walk
+/// missed: demand-fault anon/file pages, COW entries). The fault is
+/// driven as a WRITE fault — the pin is a DMA target (read DIO) or a
+/// stable snapshot source (write DIO), and both demand the COW-resolved
+/// private instance (FOLL_WRITE semantics); a genuinely read-only VMA
+/// fails the fault and the page stays a hole (staged fallback).
+pub fn pin_one_faulted(
+    mm: &crate::mm::types::MmStruct,
+    page_va: usize,
+) -> Option<u64> {
+    use crate::arch::mm::mm_ops::PageTableWalker;
+    use crate::arch::mm::{handle_cow_fault, CowFaultResult, FaultFlags, MmFaultResult};
+
+    let flags = FaultFlags::WRITE | FaultFlags::USER;
+    for _ in 0..2 {
+        match handle_mm_fault_checked(mm, page_va, flags) {
+            MmFaultResult::Handled
+            | MmFaultResult::Fixed
+            | MmFaultResult::AlreadyMapped => break,
+            MmFaultResult::CowPending => {
+                // mm owns root_ppn; handle_cow_fault is a safe fn and
+                // runs under the PTE section itself (INV-LOCK-7) — the
+                // old wrapper was vestigial.
+                let r = handle_cow_fault(
+                    mm,
+                    mm.root_ppn(),
+                    crate::arch::mm::VirtAddr::new(page_va as u64),
+                );
+                match r {
+                    CowFaultResult::Resolved | CowFaultResult::Retry => continue,
+                    CowFaultResult::OutOfMemory => return None,
+                }
+            }
+            // Segfault/PermissionDenied/OOM/BusError: leave the page a
+            // hole — the staged fallback serves it (or reports the
+            // same error it would have).
+            _ => return None,
+        }
+    }
+
+    // ---- Walk + pin under the PTE lock ----
+    // The lock serializes against munmap's unlink and vmscan's
+    // leaf_pte_replace; a present leaf here stays backed by its frame
+    // until our get_page lands.
+    //
+    // Write-pin note: a WRITE fault that resolves to a read-only leaf
+    // (a PROT_READ mapping) still pins the mapped frame — it is a
+    // stable DMA SOURCE (a read-only mapping has no writable alias a
+    // fork could COW away from). The reference's FOLL_WRITE would
+    // fail here; we keep the staged path's more permissive semantics
+    // instead of changing observable behavior.
+    let root = mm.root_ppn();
+    let guard = mm.pte_lock().lock();
+    // root is the pinned mm's live root; the walker bounds
+    // checks the root and every intermediate entry (INV-SY-1 walk
+    // edge).
+    let (ppn, _bits) = crate::sync::r#unsafe::pt_walk(root, page_va as u64)?;
+    // Descriptor of a machine frame (vmemmap-published); the frame is
+    // mapped (refcount >= 1) — the pin takes one reference, dropped in
+    // unpin() (INV-MM-2).
+    let page = crate::mm::r#unsafe::page_of(ppn as usize)?;
+    page.get_page();
+    drop(guard);
+    Some(ppn << 12)
+}
+
+// Returned to core at move time: the staying core code names this item.
+
+/// handle_mm_fault wrapper keeping the arch re-export surface uniform.
+#[inline]
+fn handle_mm_fault_checked(
+    mm: &crate::mm::types::MmStruct,
+    va: usize,
+    flags: u32,
+) -> crate::arch::mm::MmFaultResult {
+    crate::api::mm::handle_mm_fault(mm, crate::arch::mm::VirtAddr::new(va as u64), flags)
+}
+
+// Returned to core at move time: the staying core code names this item.
+
+/// Pin the user pages backing `[va, va+len)` of the CURRENT task.
+///
+/// `write` selects the fault discipline: a write pin drives WRITE
+/// faults (COW-resolved) and requires a writable PTE, so the pinned
+/// frame is the mapper's private instance (the reference's FOLL_WRITE);
+/// a read pin only requires a present PTE. Pages that cannot be
+/// faulted or pinned become holes in the result — the call fails
+/// outright (None) only when the task or its mm cannot be resolved.
+///
+/// The caller must have access_ok'd the range (the syscall layer's
+/// contract) and must not run this under the ext4 big lock: the
+/// fault-in path may allocate and take mm locks (see the module doc).
+pub fn pin_user_pages(va: usize, len: usize, write: bool) -> Option<PinnedUserPages> {
+    use crate::arch::mm::mm_ops::PageTableWalker;
+
+    debug_assert!(len > 0);
+    let task = crate::sched::hotpath::current()?;
+    let mm = task.address_space_arc()?;
+
+    let first_page = va & !(PAGE_SIZE - 1);
+    let last_page = (va + len - 1) & !(PAGE_SIZE - 1);
+    let npages = (last_page - first_page) / PAGE_SIZE + 1;
+    let mut pages: alloc::vec::Vec<Option<u64>> = alloc::vec::Vec::with_capacity(npages);
+
+    // ---- Pass 1 (fast path): ONE pte-lock section, walk every page ----
+    // The DIO buffers of interest (fio's aligned 1 MiB windows) are
+    // long-resident: the walk resolves them and the fault machinery
+    // never runs. Pages that come back unwalkable here get Pass 2's
+    // fault-in (below). One lock acquisition for the whole range —
+    // the per-page lock/unlock pair of the first cut measured ~100 µs
+    // per pinned MiB (256 pairs), the dominant GUP cost after the
+    // copy savings.
+    {
+        use crate::arch::mm::PageTableEntry;
+        let root = mm.root_ppn();
+        let guard = mm.pte_lock().lock();
+        for pi in 0..npages {
+            let page_va = first_page + pi * PAGE_SIZE;
+            // root is the pinned mm's live root; the walker
+            // bounds-checks the root and every intermediate entry
+            // (INV-SY-1 walk edge).
+            let r = crate::sync::r#unsafe::pt_walk(root, page_va as u64);
+            pages.push(match r {
+                // Present but NOT writable = a COW-shared leaf (fork's
+                // write-protected mapping). Pinning it directly would
+                // alias the DMA with the fork child (reads into the
+                // shared frame would change the child's buffer — the
+                // reference COW-resolves before pinning, and so do we):
+                // leave it to Pass 2, which drives the WRITE fault.
+                // (A genuinely read-only VMA fails the fault there and
+                // stays a hole — the staged fallback's semantics.)
+                Some((ppn, bits)) if bits & PageTableEntry::W != 0 => {
+                    // Descriptor of a machine frame (vmemmap-published);
+                    // mapped frame (refcount >= 1) — one reference,
+                    // dropped in unpin() (INV-MM-2).
+                    match crate::mm::r#unsafe::page_of(ppn as usize) {
+                        Some(page) => {
+                            page.get_page();
+                            Some(ppn << 12)
+                        }
+                        None => None,
+                    }
+                }
+                _ => None,
+            });
+        }
+        drop(guard);
+    }
+
+    // ---- Pass 2: fault-in + re-pin ONLY the holes ----
+    // (Missing pages AND COW leaves — the reference's FOLL_WRITE
+    // discipline applies to both DMA directions: a read DIO WRITES the
+    // frames, so they must be the mapper's private instance too.)
+    let _ = write;
+    for pi in 0..npages {
+        if pages[pi].is_some() {
+            continue;
+        }
+        let page_va = first_page + pi * PAGE_SIZE;
+        pages[pi] = pin_one_faulted(&mm, page_va);
+    }
+
+    let pinned = pages.iter().filter(|p| p.is_some()).count();
+    Some(PinnedUserPages {
+        va,
+        len,
+        pages,
+        pinned,
+    })
 }

@@ -150,6 +150,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 name = "ext4"
 version = "0.1.0"
 dependencies = [
+ "mm",
  "rux-core",
 ]
 
@@ -165,6 +166,7 @@ version = "0.1.0"
 dependencies = [
  "debug",
  "ext4",
+ "mm",
  "rux-core",
  "sched",
 ]
@@ -629,6 +631,7 @@ dependencies = [
  "fs",
  "io_uring",
  "ipc",
+ "mm",
  "net",
  "process",
  "rux-core",
