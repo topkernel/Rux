@@ -2799,21 +2799,6 @@ fn debug_task_read_u32(t: &crate::process::types::Task, va: u64) -> Option<u32> 
     self::walk_read::<u32>(as_arc.root_ppn(), va)
 }
 
-/// DEBUG: one-line periodic snapshot of a tracked user word.
-#[cfg(feature = "debug-futex-trace")]
-fn debug_track_word(t: &crate::process::types::Task, va: u64) {
-    match debug_task_read_u32(t, va) {
-        Some(v) => {
-            taskdump_raw_line(b"FTX-TRACK u=");
-            taskdump_dec(va);
-            taskdump_raw_line(b" v=");
-            taskdump_dec(v as u64);
-            taskdump_raw_line(b"\n");
-        }
-        None => {}
-    }
-}
-
 /// DEBUG: dump a parked task's user stack words that look like code pointers,
 /// read through the task's own page tables (its mm is not active here).
 #[cfg(feature = "debug-futex-trace")]
@@ -5770,16 +5755,6 @@ pub const S_COW_X86: usize = 5; // x86_64 COW old-page put
 pub const S_UNMAP_X86: usize = 6; // x86_64 unmap_pages leaf put
 pub const S_UNMAP_RV: usize = 7; // riscv64 unmap/teardown aux sites
 pub const S_VMSCAN_SWAP: usize = 8; // vmscan swap-out final put
-pub const S_SHM_DROP: usize = 9; // sysv_shm ShmPages::drop
-pub const S_ASHMEM_DROP: usize = 10; // ashmem AshmemPages::drop
-pub const S_BINDER_DROP: usize = 11; // binder BinderAlloc::drop
-pub const S_BINDER_ZAP: usize = 12; // binder reserve-window anon zap
-pub const S_IOURING_DROP: usize = 13; // io_uring ring region drop
-pub const S_PAGECACHE: usize = 14; // page-cache release paths (unused: cache
-//                                  frames free via free_page with rc reset
-//                                  by the zone, not via put_page)
-pub const S_OTHER: usize = 15; // any site not yet tagged
-
 pub const DRIFTWATCH_SITE_NAMES: [&str; SITES] = [
     "teardown-rv",
     "teardown-x86-pte",
@@ -7707,11 +7682,6 @@ pub fn open_cli_segment(cpu: usize) -> Option<(&'static str, u32, u64)> {
     Some((file, line, age))
 }
 
-pub fn if0_now() -> bool {
-    let cpu = crate::arch::cpu_id() as usize;
-    cpu < crate::config::MAX_CPUS && IFZ.if0[cpu].load(Ordering::Relaxed) != 0
-}
-
 // ---------------------------------------------------------------------------
 // pa15 UART per-byte cost: every console.rs putc reports its wall time
 // (raw TSC, whole call incl. THRE poll + outb), its LSR poll count (one
@@ -9243,9 +9213,6 @@ const BEAT_SECS: u64 = 10;
 /// shape alone — kept as documentation of the original sc197 shape;
 /// the live trigger is the generalized STALL_BEATS below.
 const PLATEAU_BEATS: u32 = 6;
-#[allow(dead_code)]
-const _PLATEAU_DOC: u32 = PLATEAU_BEATS;
-
 /// sc200 (11th leg): the wedge also comes as a CRAWL, not a freeze —
 /// the pid frontier advances 1-9 pids per beat forever (retry-loop
 /// churn: DB_TaskExecutor threads), so flow==0 never happens. A beat
@@ -11840,12 +11807,6 @@ pub const OP_SYNC: u32 = 3;
 /// so TXN-HANG can name the file.
 pub const OP_TRUNC: u32 = 4;
 
-/// Record the current task's last resolved open path. Called from
-/// sys_openat after resolution; arm-gated.
-pub fn stash_open(path: &str) {
-    stash_file(OP_OPEN, path);
-}
-
 /// Record the current task's last file path with the syscall-family
 /// tag (open / regular-file write / fsync-fdatasync). Each family
 /// re-stashes at ITS entry, so a thread parked inside one of them
@@ -11906,11 +11867,6 @@ pub fn lookup_file(tid: u32) -> Option<(u32, &'static str)> {
     let op = s.op.load(Ordering::Acquire);
     let p = core::str::from_utf8(&s.buf[..n]).ok()?;
     Some((op, p))
-}
-
-/// Backward-compatible open-only lookup (leg-28 print).
-pub fn lookup_open(tid: u32) -> Option<&'static str> {
-    lookup_file(tid).map(|(_, p)| p)
 }
 
 
@@ -12427,10 +12383,6 @@ pub const P_SCHED_NOTIFY: usize = 24;
 /// Task::wake_up_impl body — the waker-side cost (select_cpu + locked
 /// enqueue + resched/IPI dispatch).
 pub const P_WAKE_BODY: usize = 25;
-/// __schedule's pick section (queue pick + heal machinery).
-pub const P_PICK: usize = 26;
-/// context_switch proper (save/restore + switch asm tail).
-pub const P_CTXSW: usize = 27;
 /// wake stamp -> first context-switch-IN delta (the wake-to-run latency
 /// the process-lifecycle loop pays).
 pub const P_WAKE_RUN: usize = 28;
@@ -12500,7 +12452,6 @@ pub const T_MMDROP_DONE: u8 = 4;
 pub const T_NOTIFY_DONE: u8 = 5;
 pub const T_SNDNOTIFY_DONE: u8 = 6;
 pub const T_WAIT_ENTRY: u8 = 7;
-pub const T_WAIT_FOUND: u8 = 8;
 pub const T_REAP_DONE: u8 = 9;
 pub const T_SCHED_SLEEP: u8 = 10;
 pub const T_SCHED_WAKE: u8 = 11;
@@ -12765,7 +12716,6 @@ pub fn forkprof_report() {
 
 // ---- phase slots ----
 pub const M_TOTAL: usize = 0; // sys_mmap_inner whole body
-pub const M_BODY: usize = 1; // MmStruct::mmap body (x86_64)
 pub const M_LOCKWAIT: usize = 2; // vma_write() acquire wait (mmap paths)
 pub const M_FINDFREE: usize = 3; // find_free_area_locked search
 pub const M_ADD: usize = 4; // VmaManager::add + vm accounting
