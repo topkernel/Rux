@@ -120,6 +120,12 @@ pub fn register() {
         return;
     }
 
+    // The ring storages come up here — before trace_event= (parsed
+    // right after this in the boot sequence) can arm anything. The
+    // default is the 128 KiB per-CPU class; buffer_size_kb resizes
+    // from here on.
+    trace::init_buffers();
+
     // --- the master switch ------------------------------------------
     tracefs::create_file(
         &format!("{}/tracing_on", TRACING_DIR),
@@ -269,17 +275,27 @@ pub fn register() {
     );
 
     // --- the ring size -------------------------------------------------
+    // The reference knob (live semantics probed on this host's 7.0
+    // tracefs, 2026-11-28): a write re-allocates the per-CPU buffers
+    // (contents dropped), a sub-minimum write clamps UP to the
+    // minimum, 0 and unparsable input are refused, and the read-back
+    // is the live size in KiB. The rings carry no fixed +1 spare-page
+    // unit, so the read-back is the exact buffer size (the reference
+    // shows 513 for a 512 write — its page-head accounting).
     tracefs::create_file(
         &format!("{}/buffer_size_kb", TRACING_DIR),
         0o640,
-        || {
-            let kb =
-                trace::RING_CAPACITY * core::mem::size_of::<trace::TraceRecord>() / 1024;
-            alloc::format!("{}\n", kb).into_bytes()
-        },
-        // The rings are statically allocated; there is nothing to
-        // resize, so every write is refused.
-        Some(|_buf: &[u8]| crate::errno::Errno::InvalidArgument.as_neg_i32()),
+        || alloc::format!("{}\n", trace::buffer_size_kb()).into_bytes(),
+        Some(|buf: &[u8]| {
+            let text = core::str::from_utf8(buf).unwrap_or("").trim();
+            match text.parse::<usize>() {
+                Ok(kb) => trace::set_buffer_size_kb(kb),
+                // Whitespace-only (the shell's split trailing-newline
+                // write) is a no-op success, the file family's shape.
+                Err(_) if text.is_empty() => 0,
+                Err(_) => crate::errno::Errno::InvalidArgument.as_neg_i32(),
+            }
+        }),
     );
 
     // --- the options directory ----------------------------------------
@@ -506,13 +522,15 @@ pub fn register() {
         tracefs::create_file(
             &format!("{}/buffer_size_kb", cpu_dir),
             0o640,
-            || {
-                let kb = trace::RING_CAPACITY
-                    * core::mem::size_of::<trace::TraceRecord>()
-                    / 1024;
-                alloc::format!("{}\n", kb).into_bytes()
-            },
-            None::<fn(&[u8]) -> i32>,
+            move || alloc::format!("{}\n", trace::ring_kb_cpu(cpu)).into_bytes(),
+            Some(move |buf: &[u8]| {
+                let text = core::str::from_utf8(buf).unwrap_or("").trim();
+                match text.parse::<usize>() {
+                    Ok(kb) => trace::set_buffer_size_kb_cpu(cpu, kb),
+                    Err(_) if text.is_empty() => 0,
+                    Err(_) => crate::errno::Errno::InvalidArgument.as_neg_i32(),
+                }
+            }),
         );
     }
 }
