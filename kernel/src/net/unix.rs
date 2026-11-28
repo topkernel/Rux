@@ -956,25 +956,42 @@ fn unix_wait_round(
     };
 
     // 123rd (final hop): name the socket whose queue the reader parks on.
+    //
+    // SCRIBBLE-HUNT FIX (2026-11-29): the old form DERIVED the owning
+    // socket with `queue - offset_of!(UnixSocket, wait_queue)` and then
+    // TOOK THE REAL recv_queue SPINLOCK through that derived pointer.
+    // That derivation is only valid for wait_queue parks — the send
+    // path parks on the TARGET's peer_wait (offset 0x208, not 0x1d0),
+    // so the derived "socket" pointed 0x38 bytes past the object start
+    // and the "lock" it acquired was `&RecvQueue.charge` (obj+0xf8).
+    // Captured live on the p5e board: the park diagnostic spun forever
+    // on the queued-bytes charge (DEADLOCK lock=<&charge> locked=0xf8 =
+    // 248 bytes pending — a nonzero charge reads as a held lock word,
+    // and the spinner's own raw guard makes it a non-preemptible
+    // monopolist), and on an empty queue the same code wrote held_word/0
+    // INTO the charge counter — a genuine wild store into a live kernel
+    // object (queue room accounting corrupted). Face a of the fsperf
+    // p5e wedge, root-caused to this block, not to the kernel's locking.
+    // The print now names the queue address and its lock-free waiter
+    // hint (WaitQueueHead::waiter_count_hint): no derived deref, no
+    // data-path lock from a diagnostic. The owning socket stays
+    // computable offline: sock = queue - 0x1d0 (wait_queue) or
+    // queue - 0x208 (peer_wait) at the current struct layout.
     if crate::trace::EVENT_SCHEDTRACE.armed() {
         static WQ_N: core::sync::atomic::AtomicU32 =
             core::sync::atomic::AtomicU32::new(0);
         let n = WQ_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if n < 24 || n % 200 == 0 {
-            let sock_of_queue = (queue as *const _ as usize)
-                .wrapping_sub(core::mem::offset_of!(UnixSocket, wait_queue));
-            let q = crate::net::edges::raw_ref(sock_of_queue as *const UnixSocket);
             static LAST_J: core::sync::atomic::AtomicU64 =
                 core::sync::atomic::AtomicU64::new(0);
             let now = crate::drivers::timer::get_jiffies();
             let prev_j = LAST_J.swap(now, core::sync::atomic::Ordering::Relaxed);
             crate::pr_warn!(
-                "WQ-PARK #{} pid={} sock={:#x} segs={} kind={:?} jif={} dt={}",
+                "WQ-PARK #{} pid={} queue={:#x} waiters={} jif={} dt={}",
                 n,
                 crate::process::current_pid(),
-                sock_of_queue,
-                q.recv_queue.lock().segs.len(),
-                q.kind,
+                queue as *const _ as usize,
+                queue.waiter_count_hint(),
                 now,
                 now.wrapping_sub(prev_j)
             );

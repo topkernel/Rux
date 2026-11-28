@@ -147,6 +147,19 @@ pub struct WaitQueueHead {
     waiters: AtomicUsize,
 }
 
+impl WaitQueueHead {
+    /// Lock-free diagnostic read of the waiter count (SCRIBBLE-HUNT
+    /// 2026-11-29). Same contract as wake_up's fast-path load: `waiters`
+    /// is only moved inside the list lock's critical sections, so the
+    /// value is a coherent-by-construction hint (0 = provably empty or a
+    /// coherence instant behind), never an authority. Exists so
+    /// hunt-time instrumentation can describe a queue WITHOUT taking the
+    /// list lock or deriving object addresses from the queue pointer.
+    pub fn waiter_count_hint(&self) -> usize {
+        self.waiters.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
 // Send/Sync impls live in unsafe.rs (the edges file) (wait.rs carries zero unsafe).
 
 /// Total stale wait-queue entries evicted by the R127 wake-time screen
