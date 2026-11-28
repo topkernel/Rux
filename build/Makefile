@@ -92,7 +92,13 @@ CARGO_FEATURE_FLAGS := --no-default-features --features aarch64$(LOCKOWNER_FEAT)
 KERNEL_BIN := $(PROJECT_ROOT)/target/$(CARGO_TARGET)/debug/rux
 else ifeq ($(PLATFORM),riscv64)
 CARGO_TARGET := riscv64gc-unknown-none-elf
-CARGO_FEATURE_FLAGS := $(if $(LOCKOWNER),dfx-lock-owner,)$(DEBUG_FEAT)
+# riscv64 keeps default features (no --no-default-features base arch),
+# so a non-empty feature list needs its own --features flag AND must
+# not carry DEBUG_FEAT's leading comma (the x86_64/aarch64 lines hide
+# it behind their base arch feature — riscv64+DEBUG=1 used to die on
+# "unexpected argument ',dfx-lock-owner,...'").
+RISCV_DEBUG_FEAT := $(DEBUG_FEAT:$(comma)%=%)
+CARGO_FEATURE_FLAGS := $(if $(LOCKOWNER),--features dfx-lock-owner,)$(if $(RISCV_DEBUG_FEAT),--features $(RISCV_DEBUG_FEAT),)
 KERNEL_BIN := $(PROJECT_ROOT)/target/$(CARGO_TARGET)/debug/rux
 else
 $(error Unsupported platform '$(PLATFORM)' — run `make menuconfig`)
