@@ -116,6 +116,10 @@ pub mod lostpark;
 /// lane): NS-sum brackets for the __schedule, context_switch, wake and
 /// semop/pipe/unix bodies, dumped at shutdown; see debug/cctx.rs.
 pub mod cctx;
+/// Spinlock-deadlock last-gasp bundle (D-31, debug-dlspin lane): inline
+/// symbolization + cross-CPU holder peek + all-CPU stack twin +
+/// spinpanic escalation on the 100M-spin deadlock warn path.
+pub mod dlspin;
 
 /// Initialize the DFX subsystem.
 ///
@@ -128,6 +132,9 @@ pub fn init() {
     mmprof::ensure_dump_thread();
     // oops=panic seeds panic_on_oops (the sysctl can flip it later).
     oops::init_from_cmdline();
+    // spinpanic=/spindeadlock= (D-31): spinlock-deadlock last-gasp boot
+    // policy (standalone boot params, oops=/forkprof= pattern).
+    dlspin::init_from_cmdline();
     softlockup::init();
     // hung_task detector is deferred — it requires kthread infrastructure
     // that may not be fully ready during early boot. Enable after testing.

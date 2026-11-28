@@ -335,7 +335,16 @@ impl RawSpinlock {
     /// On SMP with QEMU emulation, brief contention is normal — PLIC IRQ
     /// claim/release, GRQ lock, etc. can take 10-100ms of spin time.
     /// 100M iterations ≈ 100-500ms depending on load/CAS latency.
+    #[cfg(not(feature = "unit-test"))]
     const DEADLOCK_WARN_ITERS: u32 = 100_000_000;
+    /// Unit-test builds scale the threshold down 10x: the dlspin ktest
+    /// drives a REAL wedge through the REAL warn path, and under
+    /// single-thread TCG 100M iterations measured ~160 s standalone
+    /// (dlspin-proof4, 2026-11-29) and 450+ s under full-suite serial
+    /// load — past the suite wrapper's own budget. The warn/bundle
+    /// mechanism is identical; only the spin-count scale changes.
+    #[cfg(feature = "unit-test")]
+    const DEADLOCK_WARN_ITERS: u32 = 10_000_000;
 
     /// RUNQ-STRAND fix (121st): preempt-exit sampling period, in spin
     /// iterations. Power of two so the check is a mask. At ~1-30ns per
@@ -785,6 +794,18 @@ impl RawSpinlock {
             crate::trace::trace_taskdump(2, 0);
             crate::debug::taskdump::dump_all_tasks("deadlock-watchdog");
         }
+
+        // debug-dlspin (D-31): the once-per-lock-address LAST-GASP
+        // BUNDLE — inline-symbolized call sites (the stock warn prints
+        // raw hex), the cross-CPU peek at the frozen holder (pid/comm/
+        // state/remote preempt + bounded symbolized kernel-stack scan —
+        // the only observer that sees an IF=0-frozen holder, whose own
+        // tick and the REMOTE-BT IPI servicing above are both dead),
+        // the all-CPU stack twin, pstore staging and the spinpanic=1
+        // escalation. Cold path (100M spin boundary), lock-free and
+        // allocation-free; the module's registry caps it at one bundle
+        // per wedged lock per boot.
+        crate::debug::dlspin::last_gasp(cpu as usize, lock_addr as usize, caller_ra);
     }
 
     /// Lockless hex print (deadlock diagnostics — putchar path only).

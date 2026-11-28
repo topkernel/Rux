@@ -1306,3 +1306,85 @@ lands with it). Guard: the bpf errno/behavior matrix in the unit suite
 plus the guest loader; perf effect confined to bpf users (no kernel
 hot path touches the locks except the tracepoint fire of an attached
 program).
+
+---
+
+## D-31: Spinlock-deadlock detection at the WAIT side (spin-count last gasp, not an acquire-time lock graph)
+
+**Design.** The reference kernel detects locking deadlocks with lockdep
+(CONFIG_PROVE_LOCKING): every acquire updates a held-locks graph and a
+graph cycle at acquire time is the deadlock verdict — which is why it
+must instrument every lock operation and still ships disabled in
+distro kernels for the overhead. Rux keeps detection on the WAIT side:
+`RawSpinlock::lock`'s pre-existing TTAS spin loop counts iterations,
+and crossing `DEADLOCK_WARN_ITERS` (100M, ~1-2 s of spinning on real
+silicon) triggers, from the spinning CPU itself, a once-per-lock
+LAST-GASP BUNDLE (`kernel/src/debug/dlspin.rs`, called from
+`deadlock_warn`'s cold tail): the waiter's call site and the holder's
+identity resolved through `ksyms::lookup` INLINE (no allocation —
+`format_symbol` returns a String, the heap may BE the wedged
+subsystem), a CROSS-CPU PEEK at the holder CPU's current task
+(comm/pid/state/remote preempt sample + a bounded kernel-stack scan,
+symbolized, nearest-saved-sp selection) driven purely from the
+observer's memory reads, a lockless all-CPU stack twin of sysrq-'l',
+pstore sink staging, and a `spinpanic=1` escalation into a
+pstore-carrying panic (the reference's softlockup_panic shape).
+Siblings: D-21 covers the synchronous-I/O wait side; the stock warn's
+dfx-lock-owner forensics, LOCK-OBJ heap-span dump, x86 REMOTE-BT IPI
+and trace-gated taskdump stay as landed. The dlspin bundle is the
+spinning-CPU entry of the same detection family — the one that fires
+when the waiter cannot sleep and the holder's own tick is dead.
+
+**Advantage.**
+- Detection works DISARMED and works where lockdep is blind: the
+  trigger is the spinning CPU's own instruction stream, so it fires
+  with IRQs disabled on the waiter (lockdep's timer-based triggers
+  cannot run there), and the cross-CPU peek observes a holder frozen
+  with IF=0 whose own tick — and with it every same-CPU watchdog,
+  softlockup heartbeat and the REMOTE-BT IPI servicing — is dead. The
+  peek needs no cooperation from the frozen CPU: it reads the holder
+  task's saved kernel stack from memory (through the audited
+  `debug::forensics_edges` raw-read family; this file itself stays
+  safe code and the unsafe gate stays green).
+- Zero default-build cost, structurally: the lock/unlock/try_lock hot
+  paths are untouched (the bundle hangs off the existing 100M-boundary
+  cold call, which only executes on a wedged lock); no feature is
+  required for holder attribution because the owner-in-word lock word
+  (grq-source-fix) names the holder CPU on every build — the bundle's
+  peek then names the holder TASK, which the stock warn only prints
+  under `dfx-lock-owner`.
+- Lock-free and allocation-free by construction: the bundle may be
+  staring at a wedged printk, heap or pid-hash lock, so it takes no
+  locks, allocates nothing, and writes through the raw UART path —
+  the same discipline as the trap printer.
+
+**Compatibility evidence.** No external interface changes (a debug
+facility); the synthetic 2-CPU deadlock — holder kthread frozen
+holding a lock irqsave on one CPU, waiter spinning on another — is
+pinned in `make test` as the `spinlock deadlock last-gasp` +
+`dlspin verdict` groups (launch mid-suite, verdict at suite end), and
+the `spindeadlock=1` boot proof resolves with the log naming BOTH
+sides symbolized while the boot continues afterwards (the holder
+releases once the bundle completed).
+
+**Known cost.** The warn threshold is a spin COUNT, not wall time, so
+under single-thread TCG the production 100M iterations measured ~160 s
+standalone and 450+ s under full-suite serial load; unit-test builds
+therefore scale the threshold to 10M (identical warn/bundle mechanism,
+10x faster ktest) while production keeps 100M — the full-threshold
+mechanism is proven by the spindeadlock=1 boot proofs on both arches.
+False negatives remain for a wedge whose waiter never spins (sleeping
+locks, held once then abandoned with IRQs off elsewhere); stale frames
+can mix into the stack scan (it filters words falling inside known
+SIZED text symbols — no frame-pointer walk of a remote task is
+possible); below 3 started CPUs the ktest skips (the suite must keep
+scheduling to report the verdict).
+
+**Status:** landed on the dlspin-merge lane (2026-11-29), ported from
+the debug-dlspin branch (2026-11-10) onto the post-grq-source-fix /
+post per-CPU-preempt main.
+
+**Guard.** The dlspin ktest group + verdict in `make test`; the
+`spindeadlock=1` boot proof on x86_64 KVM; Tier-1 perf gate on the
+default build (the hot paths are untouched — no boot-path work, no
+new instruments on any measured path).
