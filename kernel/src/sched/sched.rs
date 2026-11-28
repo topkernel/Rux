@@ -10778,14 +10778,73 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
                     // counter desync / never-picked-at-all). The two
                     // heals above fix their own faces; this keeps
                     // ANY residual shape visible at 1 Hz. Rate-capped.
+                    //
+                    // SCRIBBLE-HUNT GATE (2026-11-29): the not-traced
+                    // arm used `ago = u64::MAX > 200`, which passes
+                    // unconditionally for every task the 32-slot
+                    // pick-trace side table never recorded — and the
+                    // table claims slots only while free slots exist,
+                    // so every late-boot task (the pbench p5f child)
+                    // is permanently "trace=none". Combined with the
+                    // ping-pong's routine off-cpu+RUNNING+linked
+                    // moments (parked -> woken -> awaiting pick, or
+                    // slice-expired -> awaiting repick), the census
+                    // printed a false STRAND-ID on every stock board
+                    // (captured: the "victim" logged 2400 wait-parks
+                    // at a 13 ms cadence across the very window it was
+                    // reported frozen in, and p5f wall time shows no
+                    // correlation with the print count). The not-traced
+                    // arm now requires the task's exec clock to be
+                    // FROZEN across sweeps (the same freeze test the
+                    // RUNQ-STRAND census applies): a genuinely
+                    // never-picked task freezes; a ping-pong peer
+                    // advances within one 13 ms cycle and stays
+                    // silent. Traced tasks keep the ago>200 test (the
+                    // slot stamps every pick and switch-in).
                     static SID_N: core::sync::atomic::AtomicU32 =
                         core::sync::atomic::AtomicU32::new(0);
+                    static SID_EXEC: [core::sync::atomic::AtomicU64; 16] =
+                        [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+                    static SID_SLOT: [core::sync::atomic::AtomicUsize; 16] =
+                        [const { core::sync::atomic::AtomicUsize::new(0) }; 16];
                     if SID_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
                         let (ago, traced) = match crate::sched::sched::pick_trace_peek(task) {
                             Some((_, a)) => (a, true),
                             None => (u64::MAX, false),
                         };
-                        if ago > 200 && npending < 8 {
+                        let exec_now = tk
+                            .sched_entity()
+                            .sum_exec_runtime
+                            .load(core::sync::atomic::Ordering::Relaxed);
+                        let mut frozen_since_prev = true;
+                        if !traced {
+                            // Find-or-claim this task's slot; compare the
+                            // exec clock against the PREVIOUS sweep.
+                            let mut slot: Option<usize> = None;
+                            for (i, s) in SID_SLOT.iter().enumerate() {
+                                let v = s.load(core::sync::atomic::Ordering::Acquire);
+                                if v == task as usize {
+                                    slot = Some(i);
+                                    break;
+                                }
+                                if v == 0 && slot.is_none() {
+                                    slot = Some(i);
+                                }
+                            }
+                            if let Some(i) = slot {
+                                let s = &SID_SLOT[i];
+                                if s.load(core::sync::atomic::Ordering::Acquire) != task as usize {
+                                    s.store(task as usize, core::sync::atomic::Ordering::Release);
+                                    SID_EXEC[i].store(exec_now, core::sync::atomic::Ordering::Release);
+                                    frozen_since_prev = false; // first sight: observe, don't print
+                                } else {
+                                    let prev = SID_EXEC[i].load(core::sync::atomic::Ordering::Acquire);
+                                    SID_EXEC[i].store(exec_now, core::sync::atomic::Ordering::Release);
+                                    frozen_since_prev = prev == exec_now;
+                                }
+                            }
+                        }
+                        if ago > 200 && frozen_since_prev && npending < 8 {
                             let q = crate::sched::edges::task_ownership_qword(task);
                             let cb = tk.comm();
                             let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
