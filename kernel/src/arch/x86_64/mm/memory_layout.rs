@@ -279,7 +279,17 @@ pub mod user_addr {
     // find_free_area is a first-fit GAP scan, so occupied regions inside
     // the window (PIE at TASK_SIZE*2/3, the ELF interpreter, the stack)
     // are skipped, and the window is ~85TB.
-    pub const MMAP_START: usize = TASK_SIZE / 3;
+    //
+    // PAGE-ROUNDED (ebpf2 lane, 2026-11-29): the raw TASK_SIZE/3 on
+    // this arch is 0x2aaaaaaaa555 — NOT page-aligned (128TB/3 leaves a
+    // 1365-byte remainder). Every scan that seeds itself with this
+    // floor (mm_ops::find_free_area_locked, perf's ring placement)
+    // then returns an unaligned mapping base; the perf-array guest
+    // loader convicted it (memset over the returned base segfaulted at
+    // the VMA end — the PTEs cover the rounded-down page but the
+    // syscall answer was mid-page). Rounded down one page: the bound
+    // property is unchanged, the floor is a usable VMA base.
+    pub const MMAP_START: usize = (TASK_SIZE / 3) & !(4096usize - 1);
     pub const MMAP_END: usize = TASK_SIZE;
 
     pub const BRK_DEFAULT: usize = 0x2000_0000;  // 512MB

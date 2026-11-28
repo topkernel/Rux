@@ -60,6 +60,18 @@ enum Shadow {
 /// this never binds; it bounds damage if a verify bug ever slipped).
 const RUN_STEP_BUDGET: u64 = uapi::BPF_COMPLEXITY_LIMIT_INSNS as u64;
 
+/// bpf_perf_event_output payload cap. The verifier only proves sizes
+/// out of the stack frame (≤512) or the ctx blob; the runtime cap
+/// mirrors the static bound (reference: record sizes are bounded by
+/// the u16 perf_event_header size field).
+const PERF_OUTPUT_MAX: usize = uapi::BPF_STACK_SIZE;
+
+/// Helper errno return as an r0 word (negative errno, two's
+/// complement — the reference helpers return -errno in r0).
+fn err0(e: i32) -> u64 {
+    (-(e as i64)) as u64
+}
+
 /// Helper outcome: an internal fault (post-verify impossible, kills
 /// the run), a scalar return value for r0, or "r0/shadow already set"
 /// (the lookup pointer case).
@@ -446,6 +458,47 @@ fn call_helper(
             // both halves carry the task pid.
             let pid = crate::sched::current().map(|t| t.pid() as u64).unwrap_or(0);
             HelperOut::Reg0((pid << 32) | (pid & 0xffff_ffff))
+        }
+        uapi::BPF_FUNC_PERF_EVENT_OUTPUT => {
+            // bpf_perf_event_output(map, flags, data, size): write a
+            // raw sample into the pinned perf event's ring. r1 = map
+            // (PERF_EVENT_ARRAY only — the verifier scoped it), r2 =
+            // flags (low 32 = cpu index or BPF_F_CURRENT_CPU, high 32
+            // must be 0 — the reference's flag contract), r3/r4 =
+            // data window (stack or ctx — verifier-checked; the
+            // runtime re-checks the shadow window like every access).
+            let map = match shadow[1] {
+                Shadow::Map(mi) => match maps.get(mi) {
+                    Some(m) => m,
+                    None => return HelperOut::Fault,
+                },
+                _ => return HelperOut::Fault,
+            };
+            if map.map_type != uapi::BPF_MAP_TYPE_PERF_EVENT_ARRAY {
+                return HelperOut::Fault;
+            }
+            let flags = regs[2];
+            if flags >> 32 != 0 {
+                return HelperOut::Reg0(err0(crate::errno::constants::EINVAL));
+            }
+            let idx = if flags & uapi::BPF_F_INDEX_MASK == uapi::BPF_F_CURRENT_CPU {
+                crate::arch::cpu_id() as u64
+            } else {
+                flags & uapi::BPF_F_INDEX_MASK
+            };
+            let size = regs[4] as usize;
+            if size > PERF_OUTPUT_MAX {
+                return HelperOut::Reg0(err0(crate::errno::constants::EINVAL));
+            }
+            if size == 0 {
+                return HelperOut::Reg0(0);
+            }
+            let mut buf = [0u8; PERF_OUTPUT_MAX];
+            if !window_copy(regs, shadow, 3, &mut buf[..size]) {
+                return HelperOut::Fault;
+            }
+            let r = unsafe_edge::perf_array_output(map, idx, &buf[..size]);
+            HelperOut::Reg0(if r == 0 { 0 } else { (-r) as u64 })
         }
         _ => HelperOut::Fault,
     }

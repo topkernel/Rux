@@ -70,6 +70,12 @@ enum MapInner {
     },
     /// Contiguous value blob, key = u32 index.
     Array { values: Vec<u8> },
+    /// BPF_MAP_TYPE_PERF_EVENT_ARRAY: per-CPU slots of PINNED perf
+    /// event pointers (usize = 0 when empty; see BpfMap::create and
+    /// perf::pin_event_from_fd — the pin keeps the event alive after
+    /// its fd closes, the port's stand-in for the reference's
+    /// bpf_event_entry refcount).
+    PerfArray { ptrs: Vec<usize> },
 }
 
 // Port resource limits (the reference bounds these through
@@ -144,6 +150,23 @@ impl BpfMap {
                 }
                 MapInner::Array {
                     values: vec![0u8; total],
+                }
+            }
+            uapi::BPF_MAP_TYPE_PERF_EVENT_ARRAY => {
+                // Reference perf_event_array_map_alloc_check shape:
+                // key AND value are both exactly 4 bytes (cpu index /
+                // perf fd), and the table is per-CPU only —
+                // max_entries > possible cpus is E2BIG there.
+                if key_size != 4 || value_size != 4 {
+                    super::registry_free_slot(id);
+                    return Err(-(errno::EINVAL as i32));
+                }
+                if max_entries as usize > crate::config::MAX_CPUS {
+                    super::registry_free_slot(id);
+                    return Err(-(errno::E2BIG as i32));
+                }
+                MapInner::PerfArray {
+                    ptrs: vec![0usize; max_entries as usize],
                 }
             }
             _ => {
@@ -250,6 +273,11 @@ impl BpfMap {
                 out[..vs].copy_from_slice(&values[idx * vs..idx * vs + vs]);
                 0
             }
+            // Reference perf_event_array_map_lookup_elem returns NULL
+            // (pointer-array: the value is a kernel-internal event
+            // pointer, not user-visible bytes) — the syscall surfaces
+            // that as ENOENT.
+            MapInner::PerfArray { .. } => -(errno::ENOENT as i32),
         }
     }
 
@@ -275,6 +303,10 @@ impl BpfMap {
                 let vs = self.value_size as usize;
                 Some(values[idx * vs..idx * vs + vs].as_mut_ptr())
             }
+            // Pointer-array: no dereferenceable value slot (the
+            // verifier rejects elem ops on this map type; unreachable
+            // at runtime).
+            MapInner::PerfArray { .. } => None,
         }
     }
 
@@ -350,6 +382,38 @@ impl BpfMap {
                 copy_in_chunks(&mut values[idx * vs..idx * vs + vs], read);
                 0
             }
+            MapInner::PerfArray { ptrs } => {
+                if flags > uapi::BPF_EXIST {
+                    return -(errno::EINVAL as i32);
+                }
+                if flags == uapi::BPF_NOEXIST {
+                    return -(errno::EINVAL as i32);
+                }
+                let idx = self.array_idx(key);
+                if idx >= ptrs.len() {
+                    return -(errno::E2BIG as i32);
+                }
+                // The stored "value" is a perf fd: resolve + pin it
+                // (the reference's perf_event_array_map_update_elem
+                // fdget + bpf_event_entry; a non-perf fd is EINVAL).
+                let mut fdb = [0u8; 4];
+                read(0, &mut fdb);
+                let fd = u32::from_le_bytes(fdb);
+                let ptr = match crate::perf::pin_event_from_fd(fd) {
+                    Some(p) => p,
+                    None => return -(errno::EINVAL as i32),
+                };
+                let old = ptrs[idx];
+                ptrs[idx] = ptr;
+                if old != 0 {
+                    // Overwrite: release the replaced event's pin
+                    // (the reference frees the old bpf_event_entry
+                    // here; ours drops the pin, freeing the event if
+                    // its fd is already closed).
+                    crate::perf::unpin_event(old);
+                }
+                0
+            }
         }
     }
 
@@ -368,6 +432,9 @@ impl BpfMap {
                 }
             }
             MapInner::Array { .. } => -(errno::EINVAL as i32),
+            // Reference perf_event_array_map_delete_elem: no delete
+            // (array semantics — the entry is replaced by update).
+            MapInner::PerfArray { .. } => -(errno::EINVAL as i32),
         }
     }
 
@@ -423,6 +490,26 @@ impl BpfMap {
                 }
                 0
             }
+            // Perf array next-key walks ALL indices (empty slots
+            // included) exactly like the reference's array walker.
+            MapInner::PerfArray { ptrs } => {
+                let cur = key.map(|k| self.array_idx(k));
+                let next = match cur {
+                    None => 0usize,
+                    Some(c) => {
+                        if c >= ptrs.len() {
+                            return -(errno::ENOENT as i32);
+                        }
+                        (c + 1) % ptrs.len()
+                    }
+                };
+                let b = (next as u32).to_le_bytes();
+                out[0] = b[0];
+                out[1] = b[1];
+                out[2] = b[2];
+                out[3] = b[3];
+                0
+            }
         }
     }
 }
@@ -437,5 +524,58 @@ fn copy_in_chunks(dst: &mut [u8], read: impl Fn(usize, &mut [u8])) {
         read(off, &mut chunk[..n]);
         dst[off..off + n].copy_from_slice(&chunk[..n]);
         off += n;
+    }
+}
+
+impl BpfMap {
+    /// Fire-path access to a pinned perf event slot (the interpreter's
+    /// bpf_perf_event_output edge). Runs `f` with the raw pinned-event
+    /// pointer under the map lock — the lock pins the slot against a
+    /// concurrent update's unpin (no RCU in this port: the lock is the
+    /// grace period, INV-BPF-MAPLOCK-1). `f` returns the helper's
+    /// errno contract value (0 or negative errno). `idx` >= max
+    /// entries → E2BIG, empty slot → ENOENT (reference
+    /// bpf_perf_event_output on an unpopulated cpu).
+    pub fn with_perf_event(
+        &self,
+        idx: u64,
+        f: impl FnOnce(usize) -> i32,
+    ) -> i32 {
+        let mut guard = self.inner.lock();
+        let ptrs = match &mut *guard {
+            MapInner::PerfArray { ptrs } => ptrs,
+            _ => return -(errno::EINVAL as i32),
+        };
+        if idx as usize >= ptrs.len() {
+            return -(errno::E2BIG as i32);
+        }
+        let p = ptrs[idx as usize];
+        if p == 0 {
+            return -(errno::ENOENT as i32);
+        }
+        f(p)
+    }
+
+    /// Test bridge: install a pinned event pointer directly (the unit
+    /// suite builds events through perf's test bridge, which has no
+    /// fd). Must be an event that stays alive for the kernel lifetime
+    /// (the test registry discipline).
+    #[cfg(feature = "unit-test")]
+    pub fn test_set_perf_event(&self, idx: usize, ptr: usize) -> i32 {
+        let mut guard = self.inner.lock();
+        match &mut *guard {
+            MapInner::PerfArray { ptrs } => {
+                if idx >= ptrs.len() {
+                    return -(errno::E2BIG as i32);
+                }
+                let old = ptrs[idx];
+                ptrs[idx] = ptr;
+                if old != 0 {
+                    crate::perf::unpin_event(old);
+                }
+                0
+            }
+            _ => -(errno::EINVAL as i32),
+        }
     }
 }

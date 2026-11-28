@@ -56,6 +56,7 @@ use crate::fs::file::{get_file_fd, get_file_fd_install, File, FileFlags, FileOps
 use crate::sync::spinlock::Spinlock;
 
 pub mod interp;
+pub mod kprobe;
 pub mod map;
 pub mod prog;
 pub mod tp;
@@ -558,9 +559,12 @@ fn prog_load(attr: &[u8]) -> i64 {
         verified: false,
     };
 
-    // ctx extent per program type (the tracepoint layout size).
+    // ctx extent per program type (the reference's per-type ctx-size
+    // table): tracepoint = the event-layout max; kprobe = the arch's
+    // struct pt_regs blob (bpf/kprobe.rs layout table).
     let ctx_size = match prog_type {
         uapi::BPF_PROG_TYPE_TRACEPOINT => 8 + 8 * crate::trace::TRACE_ARGS,
+        uapi::BPF_PROG_TYPE_KPROBE => kprobe::layout::CTX_SIZE,
         _ => 0,
     };
 
@@ -603,10 +607,20 @@ pub(crate) fn test_install_map_fd(m: Arc<BpfMap>) -> Result<usize, i32> {
 /// (decode + registry slot), so tests can run verify on it.
 #[cfg(feature = "unit-test")]
 pub(crate) fn test_make_prog(insns: Vec<prog::Insn>) -> Result<BpfProg, i32> {
+    test_make_prog_typed(insns, uapi::BPF_PROG_TYPE_TRACEPOINT)
+}
+
+/// Typed variant (Phase 2: the kprobe suite builds BPF_PROG_TYPE_KPROBE
+/// programs).
+#[cfg(feature = "unit-test")]
+pub(crate) fn test_make_prog_typed(
+    insns: Vec<prog::Insn>,
+    prog_type: u32,
+) -> Result<BpfProg, i32> {
     let id = registry_alloc_prog_slot()?;
     Ok(BpfProg {
         id,
-        prog_type: uapi::BPF_PROG_TYPE_TRACEPOINT,
+        prog_type,
         name: [0u8; uapi::OBJ_NAME_LEN],
         aux: alloc::vec![prog::InsnAux::default(); insns.len()],
         insns,

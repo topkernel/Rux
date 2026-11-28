@@ -92,6 +92,12 @@ pub const PERF_TYPE_SOFTWARE: u32 = 1;
 /// reference's perf tracepoint attach: perf_event_open + SET_BPF +
 /// ENABLE is the bpf prog attach surface).
 pub const PERF_TYPE_TRACEPOINT: u32 = 2;
+/// The port's kprobe flavor (bpf Phase 2 Part B): the reference opens
+/// kprobe events through a DYNAMIC pmu whose type id is allocated
+/// upward from PERF_TYPE_MAX (= 6); the kprobe pmu lands in the first
+/// slot. config1 = user pointer to the NUL-terminated site name
+/// (the reference perf_event_attr's kprobe_func field).
+pub const PERF_TYPE_KPROBE: u32 = 6;
 /// attr.config — CPU clock (per-CPU or per-task ns).
 pub const PERF_COUNT_SW_CPU_CLOCK: u64 = 0;
 /// attr.config — task clock (per-task ns).
@@ -110,6 +116,13 @@ pub const PERF_SAMPLE_CPU: u64 = 1 << 7;
 pub const PERF_SAMPLE_PERIOD: u64 = 1 << 8;
 pub const PERF_SAMPLE_STREAM_ID: u64 = 1 << 9;
 pub const PERF_SAMPLE_CALLCHAIN: u64 = 1 << 5;
+/// PERF_SAMPLE_RAW — the raw section produced ONLY by the bpf
+/// perf-array output helper (bpf_perf_event_output writes
+/// header + u32 raw_size + payload into the pinned event's ring).
+/// Accepted at open so perf-array consumers can pin events with the
+/// reference's consumer attr shape; the tick sampler emits no RAW
+/// section (documented divergence, docs/architecture/bpf.md).
+pub const PERF_SAMPLE_RAW: u64 = 1 << 15;
 pub const PERF_SAMPLE_IDENTIFIER: u64 = 1 << 16;
 /// Bits we honor in attr.sample_type (anything outside → EINVAL).
 const SAMPLE_TYPE_KNOWN: u64 = PERF_SAMPLE_IP
@@ -120,6 +133,7 @@ const SAMPLE_TYPE_KNOWN: u64 = PERF_SAMPLE_IP
     | PERF_SAMPLE_PERIOD
     | PERF_SAMPLE_STREAM_ID
     | PERF_SAMPLE_CALLCHAIN
+    | PERF_SAMPLE_RAW
     | PERF_SAMPLE_IDENTIFIER;
 
 // read_format bits.
@@ -380,6 +394,9 @@ pub(crate) struct PerfEvent {
     /// Tracepoint flavor marker: 0 = software event, else the trace
     /// event id this perf fd rides (bpf prog attach surface).
     tp_id: u32,
+    /// Kprobe flavor marker (bpf Phase 2 Part B): 0 = other, else the
+    /// kprobe dispatch site id (bpf::kprobe) this perf fd rides.
+    kp_site: u32,
     /// The bpf prog SET_BPF'd onto this tracepoint event, if any.
     bpf_prog: Spinlock<Option<alloc::sync::Arc<crate::bpf::prog::BpfProg>>>,
     sample_type: u64,
@@ -397,6 +414,15 @@ pub(crate) struct PerfEvent {
     track_comm: bool,
     /// attr.mmap/mmap2: emit MMAP2 sidebands.
     track_mmap: bool,
+    /// BPF perf-array pins (bpf(BPF_MAP_UPDATE_ELEM) on a
+    /// PERF_EVENT_ARRAY stored this event's pointer). While nonzero,
+    /// fd close defers the teardown: the event stays registered with
+    /// its ring until the last pin drops (the port's bpf_event_entry
+    /// refcount; INV-PERF-EVENTREF-2).
+    pins: AtomicUsize,
+    /// Set by the fd close when pins>0 deferred the teardown; the last
+    /// unpin performs the close (see perf_close / unpin_event).
+    close_pending: AtomicBool,
     enabled: AtomicBool,
     /// Monotonic-ns timestamps for the read-format time words.
     open_ns: u64,
@@ -773,8 +799,9 @@ fn ring_audit(inner: &PerfInner) {
 }
 
 /// Append one record; drops (+LOST counter) when it does not fit.
-/// Wakes readers if anything was written.
-fn emit_record(ev: &PerfEvent, rec: &[u8], wake: bool) {
+/// Wakes readers if anything was written. pub(crate): the bpf
+/// perf-array output helper (bpf_emit_raw) rides the same path.
+pub(crate) fn emit_record(ev: &PerfEvent, rec: &[u8], wake: bool) {
     // hp88 hunt bisect: noemit keeps everything armed but writes nothing.
     if node() == NODE_NOEMIT {
         return;
@@ -784,7 +811,13 @@ fn emit_record(ev: &PerfEvent, rec: &[u8], wake: bool) {
     let mut inner = ev.inner.lock_irqsave();
     let size = inner.data_size;
     if size == 0 {
-        return; // no ring (counting mode or not yet mmap'd)
+        // No ring (counting mode or not yet mmap'd): the record is
+        // lost. The bpf perf-array output path counts it (the
+        // reference's perf_output_begin failure path bumps lost the
+        // same way); tick-sampler callers never reach here without a
+        // ring.
+        inner.lost += 1;
+        return;
     }
     ring_audit(&inner);
     let tail = ring_read_user_tail(&inner);
@@ -1369,6 +1402,34 @@ fn perf_close(file: &crate::fs::File) -> i32 {
         // Drop the bpf tp hook before the event vanishes.
         crate::bpf::tp::tp_detach(ev.tp_id);
     }
+    if ev.kp_site != 0 {
+        crate::bpf::kprobe::kp_detach(ev.kp_site);
+    }
+    if ev.pins.load(Ordering::Acquire) != 0 {
+        // INV-PERF-EVENTREF-2: a bpf perf-array still holds pins —
+        // defer the teardown. The event stays registered (every
+        // registry-walk deref stays valid), keeps its ring, and the
+        // LAST unpin performs this close (unpin_event). Worst case a
+        // pin racing this store misses the pending flag and leaks the
+        // event until reboot (bounded by the map registry cap) — the
+        // safe direction; there is no path that frees twice.
+        ev.close_pending.store(true, Ordering::Release);
+        // Detach the fd from the event so no further close/reopen can
+        // reach it; the event object itself lives on under the pin.
+        edges::privdata_clear(file);
+        return 0;
+    }
+    teardown_event(ptr, ev);
+    // Close-path reclaim + cell clear live in the audited unsafe.rs
+    // (INV-PERF-EVENTREF-1 / INV-PERF-PRIVDATA-1).
+    edges::privdata_clear(file);
+    0
+}
+
+/// The close-path teardown shared by perf_close (last fd gone; the
+/// caller cleared the private-data cell first) and unpin_event (last
+/// bpf pin gone after a deferred close; the cell is already None).
+fn teardown_event(ptr: *mut PerfEvent, ev: &PerfEvent) {
     let id = ev.id;
     let was_armed = unregister(id);
     if was_armed {
@@ -1395,10 +1456,81 @@ fn perf_close(file: &crate::fs::File) -> i32 {
             }
         }
     }
-    // Close-path reclaim + cell clear live in the audited unsafe.rs
-    // (INV-PERF-EVENTREF-1 / INV-PERF-PRIVDATA-1).
+    // Close-path Box reclaim lives in the audited unsafe.rs
+    // (INV-PERF-EVENTREF-1).
     edges::event_take_box(ptr);
-    edges::privdata_clear(file);
+}
+
+/// BPF perf-array edge: resolve a perf fd to its event pointer and
+/// take one pin (bpf(BPF_MAP_UPDATE_ELEM) on a PERF_EVENT_ARRAY).
+/// None when the fd is dead or not a perf event. INV-PERF-EVENTREF-2:
+/// while the pin is held the event cannot be freed — perf_close
+/// defers, and unpin_event performs the teardown after the last pin.
+pub(crate) fn pin_event_from_fd(fd: u32) -> Option<usize> {
+    let file = crate::fs::file::get_file_fd(fd as usize)?;
+    let ops = file.get_ops()?;
+    if !core::ptr::eq(ops, &PERF_OPS) {
+        return None;
+    }
+    let ptr = edges::privdata_get(&file)?;
+    let ev = edges::event_ref(ptr);
+    ev.pins.fetch_add(1, Ordering::AcqRel);
+    Some(ptr as usize)
+}
+
+/// Drop one perf-array pin taken by [`pin_event_from_fd`]. When it was
+/// the last pin and the fd already closed (close_pending), the
+/// deferred teardown runs here.
+pub(crate) fn unpin_event(ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    let ev = edges::event_ref(ptr as *mut PerfEvent);
+    let was = ev.pins.fetch_sub(1, Ordering::AcqRel);
+    if was == 0 {
+        // Underflow (a pin that was never taken): restore and report —
+        // the same leak-and-name discipline as the ring owner drop.
+        ev.pins.fetch_add(1, Ordering::AcqRel);
+        crate::pr_warn!("perf: unpin underflow on event {:#x}", ptr);
+        return;
+    }
+    if was == 1 && ev.close_pending.load(Ordering::Acquire) {
+        teardown_event(ptr as *mut PerfEvent, ev);
+    }
+    // Ordering note: if close_pending becomes visible only after this
+    // check, the close already saw pins>=1 and deferred, and this
+    // unpin missed it — the event then leaks until reboot (safe
+    // direction; bounded by the map registry cap — the same lifetime
+    // model as the bpf registry, D-BPF-2).
+}
+
+/// BPF perf-array output: write ONE raw sample record into the pinned
+/// event's ring. Record shape (the reference's perf_output_sample RAW
+/// section verbatim): perf_event_header{type=PERF_RECORD_SAMPLE,
+/// misc=0, size} then u32 raw_size then the payload zero-padded to
+/// 8-byte alignment. Userspace that pinned the event with
+/// sample_type=PERF_SAMPLE_RAW reads it through the standard mmap
+/// protocol. Returns 0; drops count on the event's LOST accounting
+/// (emit_record). Called under the OWNING MAP's lock (the pin's grace
+/// period) from the bpf fire path.
+pub(crate) fn bpf_emit_raw(ptr: usize, data: &[u8]) -> i32 {
+    // Deref edge: INV-PERF-EVENTREF-2 — the caller holds the owning
+    // map's lock and the map holds a pin; the pointee cannot be freed
+    // for the duration of this call.
+    let ev = edges::pinned_event_ref(ptr as *mut PerfEvent);
+    // header + u32 size + payload + pad, one frame-local buffer (the
+    // payload cap is verifier/runtime bounded well below this).
+    const REC_MAX: usize = 8 + 4 + 512 + 8;
+    let mut rec = [0u8; REC_MAX];
+    let body = 4 + data.len();
+    let padded = (body + 7) & !7usize;
+    let total = 8 + padded;
+    rec[0..4].copy_from_slice(&PERF_RECORD_SAMPLE.to_le_bytes());
+    rec[4..6].copy_from_slice(&0u16.to_le_bytes());
+    rec[6..8].copy_from_slice(&(total as u16).to_le_bytes());
+    rec[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    rec[12..12 + data.len()].copy_from_slice(data);
+    emit_record(ev, &rec[..total], true);
     0
 }
 
@@ -1542,7 +1674,11 @@ pub fn perf_mmap_handler(
         };
         if base.is_none() {
             use crate::arch::mm::user_addr as ua;
-            let mut search_start = ua::MMAP_START;
+            // The scan base must be page-aligned (the VMA + the PTE
+            // map + the address returned to userspace all derive from
+            // it): round the floor like the generic scanner's
+            // VMA-end adjustments.
+            let mut search_start = ua::MMAP_START & !(PAGE_SIZE - 1);
             let search_end = ua::MMAP_END.min(user_end.saturating_sub(length));
             let mut hit: Option<usize> = None;
             for v in vmas.iter() {
@@ -1710,6 +1846,11 @@ fn perf_ioctl(file: &crate::fs::File, request: u32, arg: usize) -> i64 {
     if ev.tp_id != 0 {
         return tp_ioctl(ev, request, arg);
     }
+    // Kprobe flavor (bpf Phase 2 Part B): same shape on the kprobe
+    // dispatch slots.
+    if ev.kp_site != 0 {
+        return kp_ioctl(ev, request, arg);
+    }
     match request {
         IOC_ENABLE | IOC_DISABLE => {
             let enable = request == IOC_ENABLE;
@@ -1829,6 +1970,54 @@ fn tp_ioctl(ev: &PerfEvent, request: u32, arg: usize) -> i64 {
     }
 }
 
+/// Kprobe-flavor ioctl surface (bpf Phase 2 Part B): SET_BPF stores
+/// the prog fd; ENABLE attaches + arms the kprobe slot, DISABLE
+/// disarms + detaches (the perf arm/disarm owns the fire switch — the
+/// tracepoint coupling model, bpf::tp module docs).
+fn kp_ioctl(ev: &PerfEvent, request: u32, arg: usize) -> i64 {
+    let site = ev.kp_site;
+    match request {
+        IOC_SET_BPF => {
+            let prog = match crate::bpf::prog_from_fd(arg as u32) {
+                Ok(p) => p,
+                Err(e) => return e as i64,
+            };
+            // Type check: only kprobe programs attach here.
+            if prog.prog_type != crate::bpf::uapi::BPF_PROG_TYPE_KPROBE {
+                return -(crate::errno::constants::EINVAL as i64);
+            }
+            let was_enabled = ev.enabled.load(Ordering::Acquire);
+            *ev.bpf_prog.lock() = Some(prog);
+            if was_enabled {
+                let prog = ev.bpf_prog.lock().clone();
+                if let Some(p) = prog {
+                    return crate::bpf::kprobe::kp_attach(site, p) as i64;
+                }
+            }
+            0
+        }
+        IOC_ENABLE => {
+            let prog = ev.bpf_prog.lock().clone();
+            if let Some(p) = prog {
+                let r = crate::bpf::kprobe::kp_attach(site, p);
+                if r != 0 {
+                    return r as i64;
+                }
+                crate::bpf::kprobe::kp_set_armed(site, true);
+            }
+            ev.enabled.store(true, Ordering::Release);
+            0
+        }
+        IOC_DISABLE => {
+            crate::bpf::kprobe::kp_set_armed(site, false);
+            crate::bpf::kprobe::kp_detach(site);
+            ev.enabled.store(false, Ordering::Release);
+            0
+        }
+        _ => -(crate::errno::constants::ENOTTY as i64),
+    }
+}
+
 // ==================== syscall ====================
 
 /// Bounded forensic line for rejected perf_event_open attrs (hiperf
@@ -1900,7 +2089,55 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
     }
 
     // 3. Event class: the software slice + the tracepoint flavor
-    // (the bpf prog attach surface; counting-only — no ring samples).
+    // (the bpf prog attach surface; counting-only — no ring samples)
+    // + the kprobe flavor (Phase 2 Part B — the bpf kprog attach
+    // surface; counting-only).
+    let mut kp_site: Option<u32> = None;
+    if attr.type_ == PERF_TYPE_KPROBE {
+        // config1 (the perf_event_attr union at offset 56 —
+        // kprobe_func/bp_addr/config1) = user pointer to the site
+        // name; present when the user's attr size covers it (VER1,
+        // 72 bytes onward cover it).
+        let name_ptr = if attr.size >= 72 {
+            // User-transfer edge lives in the audited unsafe.rs
+            // (INV-PERF-UACCESS-1).
+            edges::u64_get(attr_ptr as usize + 56).unwrap_or(0)
+        } else {
+            0
+        };
+        if name_ptr == 0 {
+            perf_open_einval_diag("kp_config1", &attr, pid, cpu, group_fd, flags);
+            return -(crate::errno::constants::EINVAL as i64);
+        }
+        // Bounded NUL-terminated copy (strncpy_from_user: fault-safe
+        // per byte, stops at NUL or the buffer end).
+        let mut namebuf = [0u8; 64];
+        let name = match crate::arch::uaccess::strncpy_from_user(
+            name_ptr as *const u8,
+            namebuf.len(),
+            &mut namebuf,
+        ) {
+            Ok(b) if !b.is_empty() => match core::str::from_utf8(b) {
+                Ok(n) => n,
+                Err(_) => return -(crate::errno::constants::EINVAL as i64),
+            },
+            Ok(_) => return -(crate::errno::constants::EINVAL as i64),
+            Err(_) => return -(crate::errno::constants::EFAULT as i64),
+        };
+        match crate::bpf::kprobe::site_by_name(name) {
+            Some(id) => kp_site = Some(id),
+            None => return -(crate::errno::constants::ENOENT as i64),
+        }
+        // System-wide only; counting-only (the fire drives it).
+        if pid != -1 || cpu != -1 {
+            perf_open_einval_diag("kp_scope", &attr, pid, cpu, group_fd, flags);
+            return -(crate::errno::constants::EINVAL as i64);
+        }
+        if attr.sample_type != 0 || attr.sample_period != 0 {
+            perf_open_einval_diag("kp_sampling", &attr, pid, cpu, group_fd, flags);
+            return -(crate::errno::constants::EINVAL as i64);
+        }
+    }
     let tp_id = if attr.type_ == PERF_TYPE_TRACEPOINT {
         let ev_id = attr.config as u32;
         if !crate::trace::EVENTS.iter().any(|e| e.id as u64 == attr.config) {
@@ -1918,14 +2155,16 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
             return -(crate::errno::constants::EINVAL as i64);
         }
         Some(ev_id)
-    } else {
+    } else if kp_site.is_none() {
         if attr.type_ != PERF_TYPE_SOFTWARE {
             perf_open_einval_diag("type", &attr, pid, cpu, group_fd, flags);
             return -(crate::errno::constants::EINVAL as i64);
         }
         None
+    } else {
+        None
     };
-    if tp_id.is_none() && attr.config != PERF_COUNT_SW_CPU_CLOCK
+    if tp_id.is_none() && kp_site.is_none() && attr.config != PERF_COUNT_SW_CPU_CLOCK
         && attr.config != PERF_COUNT_SW_TASK_CLOCK
         && attr.config != PERF_COUNT_SW_PAGE_FAULTS
         && attr.config != PERF_COUNT_SW_CONTEXT_SWITCHES
@@ -2007,15 +2246,16 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
     if pid < -1 {
         return -(crate::errno::constants::EINVAL as i64);
     }
-    // Tracepoint-flavor events (the bpf attach surface) are SYSTEM-WIDE
-    // pid=-1/cpu=-1 — the reference's perf tracepoint opens use exactly
-    // that shape. The software slice's both--1 rejection does not apply.
-    if pid == -1 && cpu == -1 && tp_id.is_none() {
+    // Tracepoint/kprobe-flavor events (the bpf attach surfaces) are
+    // SYSTEM-WIDE pid=-1/cpu=-1 — the reference's perf opens for both
+    // use exactly that shape. The software slice's both--1 rejection
+    // does not apply.
+    if pid == -1 && cpu == -1 && tp_id.is_none() && kp_site.is_none() {
         return -(crate::errno::constants::EINVAL as i64);
     }
 
     let (target_tid, target_cpu);
-    if tp_id.is_some() {
+    if tp_id.is_some() || kp_site.is_some() {
         target_tid = 0;
         target_cpu = -1;
     } else if cpu >= 0 {
@@ -2075,6 +2315,7 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
         id: 0,
         config: attr.config,
         tp_id: tp_id.unwrap_or(0),
+        kp_site: kp_site.unwrap_or(0),
         bpf_prog: Spinlock::new(None),
         sample_type,
         read_format: attr.read_format,
@@ -2086,6 +2327,8 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
         exclude_idle: attr.flags1 & FLAG_EXCLUDE_IDLE != 0,
         track_comm: attr.flags1 & FLAG_COMM != 0,
         track_mmap: attr.flags1 & (FLAG_MMAP | FLAG_MMAP_DATA) != 0,
+        pins: AtomicUsize::new(0),
+        close_pending: AtomicBool::new(false),
         enabled: AtomicBool::new(starts_armed),
         open_ns: now_ns(),
         running_ns: AtomicU64::new(0),
@@ -2165,3 +2408,150 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
 }
 
 
+
+// ==================== unit-test bridges ====================
+//
+// The bpf perf-array suite drives the pin → output → ring-readback →
+// unpin edges at API level (no user fds, no user mmap — the guest
+// loader covers the syscall surface end-to-end).
+
+#[cfg(feature = "unit-test")]
+pub(crate) fn test_make_event_with_ring(npages_data: usize) -> usize {
+    let ev = Box::new(PerfEvent {
+        id: 0,
+        config: PERF_COUNT_SW_CPU_CLOCK,
+        tp_id: 0,
+        kp_site: 0,
+        bpf_prog: Spinlock::new(None),
+        sample_type: PERF_SAMPLE_RAW,
+        read_format: 0,
+        sample_period: AtomicU64::new(0),
+        target_tid: 0,
+        target_cpu: -1,
+        exclude_user: false,
+        exclude_kernel: false,
+        exclude_idle: false,
+        track_comm: false,
+        track_mmap: false,
+        pins: AtomicUsize::new(0),
+        close_pending: AtomicBool::new(false),
+        enabled: AtomicBool::new(false),
+        open_ns: now_ns(),
+        running_ns: AtomicU64::new(0),
+        counter: AtomicU64::new(0),
+        inner: Spinlock::new(PerfInner::new()),
+        wait_queue: WaitQueueHead::new(),
+    });
+    let ptr = Box::into_raw(ev);
+    register(ptr, false);
+    // Ring pages: order-0 frames, page 0 = metadata, [1..] = data.
+    let mut pages: Vec<usize> = Vec::new();
+    for _ in 0..(npages_data + 1) {
+        let p = crate::mm::page_alloc::alloc_pages(crate::mm::GfpFlags::GFP_KERNEL, 0);
+        if p == 0 {
+            for q in &pages {
+                crate::mm::page_alloc::free_pages(*q, 0);
+            }
+            let was_armed = unregister(edges::event_id_of(ptr));
+            if was_armed {
+                ARMED.fetch_sub(1, Ordering::Release);
+            }
+            // SAFETY: reclaim the box (registration failed).
+            edges::event_take_box(ptr);
+            return 0;
+        }
+        let kv = crate::arch::mm::phys_to_virt(crate::arch::mm::PhysAddr::new(p as u64))
+            .bits() as *mut u8;
+        edges::ring_page_zero(kv, PAGE_SIZE);
+        pages.push(p);
+    }
+    let data_size = npages_data * PAGE_SIZE;
+    {
+        // SAFETY: INV-PERF-EVENTREF-1 — registry-live test event.
+        let mut inner = ptr_lock_inner(edges::event_ref(ptr));
+        let base = crate::arch::mm::phys_to_virt(crate::arch::mm::PhysAddr::new(
+            pages[0] as u64,
+        ))
+        .bits() as *mut u8;
+        edges::ring_meta_init(
+            base,
+            &[
+                (MP_CAPABILITIES, 0x2),
+                (MP_DATA_OFFSET, PAGE_SIZE as u64),
+                (MP_DATA_SIZE, data_size as u64),
+                (MP_TIME_ENABLED, 0),
+                (MP_TIME_RUNNING, 0),
+                (MP_DATA_HEAD, 0),
+                (MP_DATA_TAIL, 0),
+            ],
+            &[(MP_VERSION, 1), (MP_COMPAT_VERSION, 2)],
+        );
+        inner.data_size = data_size;
+        inner.head = 0;
+        inner.lost = 0;
+        inner.pages = Some(pages.clone());
+    }
+    for p in &pages {
+        ring_frame_insert((p >> 12) as u64);
+    }
+    ptr as usize
+}
+
+#[cfg(feature = "unit-test")]
+fn ptr_lock_inner(ev: &PerfEvent) -> crate::sync::spinlock::SpinlockIrqGuard<'_, PerfInner> {
+    ev.inner.lock_irqsave()
+}
+
+/// Tear a test event down (the close-path teardown minus the fd).
+#[cfg(feature = "unit-test")]
+pub(crate) fn test_teardown_event(ptr: usize) {
+    let ev = edges::event_ref(ptr as *mut PerfEvent);
+    teardown_event(ptr as *mut PerfEvent, ev);
+}
+
+/// Snapshot of the occupied ring range [tail..head) (wrapped) into
+/// `out`; returns the number of bytes written.
+#[cfg(feature = "unit-test")]
+pub(crate) fn test_ring_snapshot(ptr: usize, out: &mut [u8]) -> usize {
+    let ev = edges::event_ref(ptr as *mut PerfEvent);
+    let inner = ev.inner.lock_irqsave();
+    let Some(pages) = inner.pages.as_ref() else { return 0 };
+    let tail = ring_read_user_tail(&inner);
+    let head = inner.head;
+    if head <= tail || out.is_empty() {
+        return 0;
+    }
+    let ds = inner.data_size;
+    let mut pos = tail % ds as u64;
+    let end = head;
+    let mut n = 0usize;
+    while pos < end && n < out.len() {
+        let take = (((end - pos) as usize).min(out.len() - n)).min(
+            (ds as u64 - (pos % ds as u64)) as usize,
+        );
+        let (src, got) = match ring_slice(pages, ds, pos, take) {
+            Some(x) => x,
+            None => break,
+        };
+        // Ring-memory edge lives in the audited unsafe.rs (INV-PERF-RINGMEM-1).
+        edges::ring_snapshot_copy(out, n, src, got);
+        pos += got as u64;
+        n += got;
+    }
+    n
+}
+
+/// The event's drop counter (records that did not fit / no ring).
+#[cfg(feature = "unit-test")]
+pub(crate) fn test_lost(ptr: usize) -> u64 {
+    let ev = edges::event_ref(ptr as *mut PerfEvent);
+    let inner = ev.inner.lock_irqsave();
+    inner.lost
+}
+
+/// Test bridge: take one pin (the logical map-slot pin without an fd).
+#[cfg(feature = "unit-test")]
+pub(crate) fn test_pin(ptr: usize) {
+    let ev = edges::event_ref(ptr as *mut PerfEvent);
+    ev.pins.fetch_add(1, Ordering::AcqRel);
+}

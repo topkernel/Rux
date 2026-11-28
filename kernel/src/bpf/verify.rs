@@ -774,6 +774,38 @@ impl<'a> Walker<'a> {
     fn call(&mut self, pc: usize, mut st: State) -> Result<(), VerifyError> {
         let ins = self.prog.insns[pc];
         let fid = ins.imm as u32;
+
+        // Per-program-type helper scoping (the reference's per-type
+        // func_proto tables). Unknown helpers fail closed here too.
+        if !helper_allowed(self.prog.prog_type, fid) {
+            return Err(verr(
+                E_ACCES,
+                alloc::format!("helper {} not allowed for prog type {}", fid, self.prog.prog_type)
+                    .as_str(),
+            ));
+        }
+
+        // Map-type ↔ helper compatibility (reference
+        // check_map_func_compatibility): the element ops do not apply
+        // to pointer-array maps.
+        if matches!(
+            fid,
+            uapi::BPF_FUNC_MAP_LOOKUP_ELEM
+                | uapi::BPF_FUNC_MAP_UPDATE_ELEM
+                | uapi::BPF_FUNC_MAP_DELETE_ELEM
+        ) {
+            if let Reg::MapPtr { map_idx } = st.reg(1) {
+                if let Ok(m) = self.map_of(map_idx) {
+                    if m.map_type == uapi::BPF_MAP_TYPE_PERF_EVENT_ARRAY {
+                        return Err(verr(
+                            E_INVAL,
+                            "elem ops unsupported on perf_event_array maps",
+                        ));
+                    }
+                }
+            }
+        }
+
         match fid {
             uapi::BPF_FUNC_MAP_LOOKUP_ELEM => {
                 let mi = self.expect_map_reg(&st, 1)?;
@@ -812,6 +844,59 @@ impl<'a> Walker<'a> {
             | uapi::BPF_FUNC_GET_SMP_PROCESSOR_ID
             | uapi::BPF_FUNC_GET_CURRENT_PID_TGID => {
                 st.regs[0] = Reg::Unknown;
+            }
+            uapi::BPF_FUNC_PERF_EVENT_OUTPUT => {
+                // bpf_perf_event_output(map, flags, data, size).
+                // r1: a PERF_EVENT_ARRAY map (the reference scopes the
+                // helper to that map type).
+                let mi = self.expect_map_reg(&st, 1)?;
+                let m = self.map_of(mi)?;
+                if m.map_type != uapi::BPF_MAP_TYPE_PERF_EVENT_ARRAY {
+                    return Err(verr(
+                        E_INVAL,
+                        "helper perf_event_output requires a perf_event_array map",
+                    ));
+                }
+                // r2 (flags): ARG_ANYTHING — any scalar (runtime
+                // checks the high-word-zero / CURRENT_CPU contract).
+                match st.reg(2) {
+                    Reg::NeverInit => {
+                        return Err(verr(E_ACCES, "R2 !read_ok"));
+                    }
+                    _ => {}
+                }
+                // r4 (size): ARG_CONST_SIZE_OR_ZERO.
+                let size = match st.reg(4) {
+                    Reg::Const(v) => v as usize,
+                    Reg::Null => 0usize,
+                    _ => {
+                        return Err(verr(
+                            E_ACCES,
+                            "R4 perf_event_output size must be const",
+                        ))
+                    }
+                };
+                if size > uapi::BPF_STACK_SIZE {
+                    return Err(verr(E_ACCES, "perf_event_output size over cap"));
+                }
+                // r3 (data): ARG_PTR_TO_MEM — a stack frame window or
+                // the ctx blob (CtxPtr arithmetic is untracked, so
+                // only the unoffset ctx pointer reaches here).
+                match st.reg(3) {
+                    Reg::StackPtr { .. } => {
+                        self.expect_stack_window(&st, 3, size, "data")?;
+                    }
+                    Reg::CtxPtr => {
+                        self.check_window(0, size, self.ctx_size, "ctx")?;
+                    }
+                    _ => {
+                        return Err(verr(
+                            E_ACCES,
+                            "R3 perf_event_output data must be stack or ctx",
+                        ))
+                    }
+                }
+                st.regs[0] = Reg::Const(0);
             }
             _ => {
                 return Err(verr(
@@ -874,8 +959,7 @@ impl<'a> Walker<'a> {
 /// Narrow [umin, umax] on `taken`'s register (the reference's range
 /// refinement); a Const keeps its exact value when the range still
 /// contains it (lost precision only when contradictory-branch).
-fn refine(st: &mut State, cur: Reg, dst: usize, umin: u64, umax: u64) {
-    let (lo, hi) = match cur {
+fn refine(st: &mut State, cur: Reg, dst: usize, umin: u64, umax: u64) {    let (lo, hi) = match cur {
         Reg::Const(v) => (v, v),
         Reg::Null => (0, 0),
         Reg::Ranged { umin, umax } => (umin, umax),
@@ -891,6 +975,35 @@ fn refine(st: &mut State, cur: Reg, dst: usize, umin: u64, umax: u64) {
             umax: hi,
         }
     };
+}
+
+/// Per-program-type helper allowlists — the port's shape of the
+/// reference's per-type func_proto tables (bpf_base_func_proto +
+/// tracepoint/kprobe_prog_func_proto). Every id NOT listed for a type
+/// fails closed (EACCES), including reference ids this port has not
+/// implemented (get_stackid / get_func_ip / trace_printk…).
+///
+/// BASE is the bpf_base_func_proto surface (map element ops + the
+/// epoch/cpu/pid scalars). PERF_EVENT_OUTPUT rides the tracepoint and
+/// kprobe tables exactly as in the reference (both proto sets carry
+/// it); the two tables coincide today because their differing members
+/// in the reference are all unimplemented here — the table mechanism
+/// is what Phase 2 adds (documented in docs/architecture/bpf.md).
+fn helper_allowed(prog_type: u32, fid: u32) -> bool {
+    const BASE: &[u32] = &[
+        uapi::BPF_FUNC_MAP_LOOKUP_ELEM,
+        uapi::BPF_FUNC_MAP_UPDATE_ELEM,
+        uapi::BPF_FUNC_MAP_DELETE_ELEM,
+        uapi::BPF_FUNC_KTIME_GET_NS,
+        uapi::BPF_FUNC_GET_SMP_PROCESSOR_ID,
+        uapi::BPF_FUNC_GET_CURRENT_PID_TGID,
+    ];
+    if BASE.contains(&fid) {
+        return true;
+    }
+    let tp_or_kp = prog_type == uapi::BPF_PROG_TYPE_TRACEPOINT
+        || prog_type == uapi::BPF_PROG_TYPE_KPROBE;
+    tp_or_kp && fid == uapi::BPF_FUNC_PERF_EVENT_OUTPUT
 }
 
 /// Const-fold a scalar ALU op; None = not foldable.
@@ -975,7 +1088,10 @@ pub fn verify(prog: &mut BpfProg, ctx_size: usize) -> Result<(), VerifyError> {
     if is_lddw_continuation(&walker.prog.insns, 0) {
         return Err(verr(E_ACCES, "program starts mid-ld_imm64"));
     }
-    let entry = State::entry(walker.prog.prog_type == uapi::BPF_PROG_TYPE_TRACEPOINT);
+    let entry = State::entry(
+        walker.prog.prog_type == uapi::BPF_PROG_TYPE_TRACEPOINT
+            || walker.prog.prog_type == uapi::BPF_PROG_TYPE_KPROBE,
+    );
     walker.step(0, entry)?;
     // V6: unreachable instructions rejected (the reference's
     // dead-code rule). LDDW continuations share their pair head's

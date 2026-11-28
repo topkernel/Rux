@@ -53,6 +53,17 @@ pub(super) fn event_wake_all(p: *mut PerfEvent) {
     unsafe { (*p).wait_queue.wake_up_all() };
 }
 
+/// INV-PERF-EVENTREF-2 (bpf perf-array pins): a pin taken by
+/// `pin_event_from_fd` keeps the event alive past its fd close —
+/// perf_close defers the teardown while pins>0, and the last unpin
+/// performs it. Every deref below happens while the caller holds the
+/// OWNING bpf map's lock (the pin's grace period against a concurrent
+/// update's unpin), so the pointee cannot be freed mid-call.
+pub(super) fn pinned_event_ref<'a>(p: *mut PerfEvent) -> &'a PerfEvent {
+    // SAFETY: INV-PERF-EVENTREF-2 above.
+    unsafe { &*(p as *const PerfEvent) }
+}
+
 /// The close-path Box reclaim (ptr came from Box::into_raw in
 /// sys_perf_event_open; the file cell was already cleared, so no
 /// reader can reach it).
@@ -126,6 +137,15 @@ pub(super) fn ring_page_zero(kv: *mut u8, page_size: usize) {
     // SAFETY: INV-PERF-RINGMEM-1 — the page is `page_size` bytes and not
     // yet published.
     unsafe { core::ptr::write_bytes(kv, 0, page_size) };
+}
+
+/// Test-bridge ring snapshot copy: `got` bytes from a ring page slice
+/// (ring_slice output) into `dst[n..]` of the snapshot buffer.
+pub(super) fn ring_snapshot_copy(dst: &mut [u8], n: usize, src: *const u8, got: usize) {
+    // SAFETY: INV-PERF-RINGMEM-1 — src points into our own ring page
+    // (ring_slice's in-page window); dst[n..] has room for `got` (the
+    // caller bounds the take by out.len() - n).
+    unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr().add(n), got) };
 }
 
 /// Install one user PTE for a ring page (fresh page, aligned, under the
