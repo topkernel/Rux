@@ -2198,7 +2198,7 @@ impl CfsRunQueue {
                             // R87P (gbwedge): aged mark on a live cpu = an
                             // open switch window; release would double-run
                             // the task on the switcher's stack. Defer.
-                            crate::sched::sched::report_release_gated(task);
+                            crate::sched::sched::report_release_gated(task, "pick-screen");
                             oncpu_marked += 1;
                             if let Some(slot) = oncpu_pids.iter_mut().find(|p| **p == 0) {
                                 *slot = tr.pid();
@@ -2648,7 +2648,7 @@ impl CfsRunQueue {
                                 // stack. Defer; the switcher's own release
                                 // store heals it, and the 30 s timer-dead
                                 // bar recovers a genuinely lost switch.
-                                crate::sched::sched::report_release_gated(task);
+                                crate::sched::sched::report_release_gated(task, "sweep");
                                 skip_reason = 1;
                             } else {
                                 let was_pk = crate::sched::edges::task_shared(task).pick_state();
