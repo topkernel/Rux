@@ -2204,28 +2204,6 @@ pub mod riscv64 {
                 }
             }
 
-        // INV-ARCH-THREAD-7 (collected 2026-11-27 from riscv64/thread.rs): verbatim body; callers use the safe
-        // wrapper at the original path — obligations unchanged.
-
-            /// First vector use on this task (illegal-instruction trap with
-            /// VS=Off): initialize the hart's vector state to a defined
-            /// initial image, mark the buffer valid, and report success so the
-            /// trap handler enables VS in the saved sstatus and retries.
-            ///
-            /// # Safety
-            /// Must be called from the current task's trap context.
-            #[inline]
-            pub  fn vstate_first_use(&mut self) -> bool  {
-
-                if crate::arch::riscv64::vext::vstate_first_use_init() {
-                    self.vstate_valid = true;
-                    self.vs = crate::arch::riscv64::vext::SR_VS_INITIAL as u32;
-                    true
-                } else {
-                    false
-                }
-            }
-
         // INV-ARCH-THREAD-6 (collected 2026-11-27 from riscv64/thread.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 
