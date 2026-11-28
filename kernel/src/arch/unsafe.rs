@@ -3813,6 +3813,10 @@ pub mod riscv64 {
                 // syscall-heavy CPUs complete grace periods without waiting for
                 // their scheduler tick. Fast-pathed on RCU_WAITERS (one load).
                 crate::sync::rcu::rcu_note_context_switch();
+                // USER-RETURN COUNT REPAIR: the count must be exactly 0 here —
+                // zero stranded phantom bits before the sret (see
+                // preempt.rs check_user_return).
+                crate::interrupt::preempt::check_user_return();
             }
         }
 
@@ -15073,6 +15077,11 @@ pub mod x86_64 {
             if frame.user_mode() {
                 // Return-to-user quiescent state (rcu.rs; see the riscv64 twin).
                 crate::sync::rcu::rcu_note_context_switch();
+                // USER-RETURN COUNT REPAIR: the count must be exactly 0 here
+                // (no in-flight IRQ, every syscall-path guard dropped) —
+                // zero stranded phantom bits before the sret (see
+                // preempt.rs check_user_return).
+                crate::interrupt::preempt::check_user_return();
             }
         }
 

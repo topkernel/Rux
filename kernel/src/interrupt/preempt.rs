@@ -323,6 +323,43 @@ pub fn preempt_count_reset() {
     }
 }
 
+/// USER-RETURN COUNT AUDIT (reference-shaped detection, no repair — the
+/// reference kernel has no count "repair" either: CONFIG_DEBUG_PREEMPT
+/// only BUGs on underflow, __might_sleep WARNs on invalid-context
+/// sleeps, and a count wrong at user return is a bug to fix at its
+/// PRODUCER, never a value to paper over; the project's own
+/// no-self-healing directive bans the repair variant this function
+/// carried before). User return is the one boundary where a nonzero
+/// preempt count on this CPU is provably illegal — every
+/// syscall/trap guard frame has unwound — so a residue names a lost
+/// decrement somewhere upstream. Rate-limited per cpu; the count is
+/// left untouched (the honest monopolist state the producer fix must
+/// address).
+pub fn check_user_return() {
+    let pc = preempt_count();
+    if pc == 0 {
+        return;
+    }
+    let cpu = crate::arch::cpu_id() as usize;
+    // Per-cpu rate limit: one report per cpu per 30 s.
+    static LAST: [core::sync::atomic::AtomicI64;
+        crate::config::MAX_CPUS] = [const { core::sync::atomic::AtomicI64::new(0) };
+        crate::config::MAX_CPUS];
+    let now = crate::drivers::timer::get_jiffies() as i64;
+    let last = LAST[cpu].load(core::sync::atomic::Ordering::Acquire);
+    if now.wrapping_sub(last) >= 30 * crate::drivers::timer::HZ as i64
+        && LAST[cpu]
+            .compare_exchange(last, now, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
+            .is_ok()
+    {
+        crate::pr_err!(
+            "UR-LEAK cpu={} stranded preempt_count={:#x} — lost decrement upstream, count left as-is",
+            cpu,
+            pc as u32 as u64,
+        );
+    }
+}
+
 // ============================================================================
 // IRQ entry/exit helpers
 // ============================================================================
