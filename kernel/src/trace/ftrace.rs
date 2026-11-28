@@ -465,23 +465,10 @@ pub fn set_tracer(name: &str) -> i32 {
     0
 }
 
-fn patch_bytes() -> ([u8; 4], usize) {
-    cfg_patch_bytes()
-}
-
-#[cfg(target_arch = "x86_64")]
-fn cfg_patch_bytes() -> ([u8; 4], usize) {
-    ([0xCC, 0, 0, 0], 1)
-}
-
-#[cfg(target_arch = "riscv64")]
-fn cfg_patch_bytes() -> ([u8; 4], usize) {
-    ([0x73, 0x00, 0x10, 0x00], 4)
-}
-
-#[cfg(target_arch = "aarch64")]
-fn cfg_patch_bytes() -> ([u8; 4], usize) {
-    ([0, 0, 0, 0], 0)
+/// The breakpoint patch for the ORIGINAL bytes at an address (the
+/// riscv64 patch length follows the first instruction's length).
+fn patch_for(orig: [u8; 4]) -> ([u8; 4], usize) {
+    kprobe::patch_for_orig(orig)
 }
 
 /// Re-patch the text to match (tracer state + filters). Batch over the
@@ -492,10 +479,6 @@ fn refresh() {
     let t = TRACER.load(Ordering::Relaxed);
     let (inc, nt, len) = ensure_sets();
     let any_include = INCLUDE_ANY.load(Ordering::Relaxed);
-    let (patch, plen) = patch_bytes();
-    if plen == 0 {
-        return;
-    }
     for i in 0..len {
         let (name, addr, _size, typ) = ksym_entry(i);
         if !matches!(typ, b'T' | b't' | b'W' | b'w') {
@@ -507,15 +490,16 @@ fn refresh() {
         let should = t != TRACER_NOP && wants(i, inc, nt, any_include);
         let is_marked = addr_is_marked(addr);
         if should && !is_marked {
-            #[cfg(target_arch = "riscv64")]
-            {
-                let mut insn = [0u8; 4];
-                if !edges::text_read(addr, &mut insn) || !super::kprobe::rv_probe_ok(insn) {
-                    continue;
-                }
-            }
             let mut orig = [0u8; 4];
-            if !edges::text_read(addr, &mut orig[..plen]) {
+            if !edges::text_read(addr, &mut orig) {
+                continue;
+            }
+            #[cfg(target_arch = "riscv64")]
+            if !super::kprobe::rv_probe_ok(orig) {
+                continue;
+            }
+            let (patch, plen) = patch_for(orig);
+            if plen == 0 {
                 continue;
             }
             let _g = kprobe::POKE_LOCK.lock_irqsave();
@@ -533,7 +517,6 @@ fn refresh() {
             }
         }
     }
-    let _ = patch;
 }
 
 /// The text symbol entry (name, addr, size, type).
@@ -608,15 +591,15 @@ pub fn rearm(addr: u64) {
     if addr_is_marked(addr) {
         return; // already re-armed (or a refresh raced us)
     }
-    let (patch, plen) = patch_bytes();
-    if plen == 0 {
+    let _g = kprobe::POKE_LOCK.lock_irqsave();
+    // The original bytes come from memory (the text is ORIGINAL now —
+    // the step restored it); the patch length follows the instruction.
+    let mut orig = [0u8; 4];
+    if !edges::text_read(addr, &mut orig) {
         return;
     }
-    let _g = kprobe::POKE_LOCK.lock_irqsave();
-    // The original bytes for the MARK come from memory (the text is
-    // ORIGINAL now — the step restored it).
-    let mut orig = [0u8; 4];
-    if !edges::text_read(addr, &mut orig[..plen]) {
+    let (patch, plen) = patch_for(orig);
+    if plen == 0 {
         return;
     }
     if edges::text_poke(addr, &patch[..plen]) {

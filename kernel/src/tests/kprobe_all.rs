@@ -88,14 +88,27 @@ mod active {
         assert!(matches!(spec.fetch[0].src, kprobe::FetchSrc::Arg(0)));
         assert_eq!(spec.fetch[0].ty, kprobe::FetchType::X64);
 
-        let spec = parse("p:kprobes/t2 kprobe_test_target+0x10 n=%di:x32").unwrap();
+        let spec = parse("p:kprobes/t2 kprobe_test_target+0x10 n=arg0:x32").unwrap();
         assert_eq!(spec.event_name, "t2");
         assert_eq!(spec.offset, 0x10);
-        // The %REG spelling maps to the same ABI register as arg0 —
-        // Reg(0) and Arg(0) are equivalent sources in capture.
-        assert!(matches!(spec.fetch[0].src, kprobe::FetchSrc::Reg(0)));
+        assert!(matches!(spec.fetch[0].src, kprobe::FetchSrc::Arg(0)));
         assert_eq!(spec.fetch[0].name, "n");
         assert_eq!(spec.fetch[0].ty, kprobe::FetchType::X32);
+
+        // The %REG spelling is arch-specific (the reference's register
+        // names are the running arch's ABI names).
+        #[cfg(target_arch = "x86_64")]
+        {
+            let spec = parse("p:kprobes/t2x kprobe_test_target n=%di:x32").unwrap();
+            assert!(matches!(spec.fetch[0].src, kprobe::FetchSrc::Reg(0)));
+            assert_eq!(spec.fetch[0].name, "n");
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            let spec = parse("p:kprobes/t2x kprobe_test_target n=%a1:x32").unwrap();
+            assert!(matches!(spec.fetch[0].src, kprobe::FetchSrc::Reg(1)));
+            assert_eq!(spec.fetch[0].name, "n");
+        }
 
         let spec = parse("r:t3 kprobe_test_ret $retval arg0:x64").unwrap();
         assert!(spec.retprobe);
@@ -165,13 +178,18 @@ mod active {
         let r = kprobe_test_target(7, 5);
         assert_eq!(r, 12, "the probed function must run correctly");
 
-        let (i3, stp, rok, rmiss) = kprobe::dbg_counters();
-        if rok == 0 {
-            crate::tests::test_fail(
-                "kprobe step",
-                &alloc::format!("int3={} step={} rearm_ok={} miss={}", i3, stp, rok, rmiss),
-            );
-            return;
+        // The step-trap counters are x86-only (the riscv engine
+        // simulates inline and re-arms inside the ebreak trap — no #DB).
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (i3, stp, rok, rmiss) = kprobe::dbg_counters();
+            if rok == 0 {
+                crate::tests::test_fail(
+                    "kprobe step",
+                    &alloc::format!("int3={} step={} rearm_ok={} miss={}", i3, stp, rok, rmiss),
+                );
+                return;
+            }
         }
 
         let ip = super::kprobe_test_target as usize as u64;

@@ -295,6 +295,14 @@ impl ProbeEntry {
         (out, len)
     }
 
+    /// The breakpoint patch + its length (derived from patch_len — the
+    /// length-matched patch the entry was installed with).
+    #[inline]
+    pub fn patch(&self) -> ([u8; 4], usize) {
+        let len = self.patch_len.load(Ordering::Acquire);
+        patch_for_len(len)
+    }
+
     /// Is this a kretprobe?
     #[inline]
     pub fn retprobe(&self) -> bool {
@@ -509,17 +517,18 @@ pub fn create_probe(spec: CreateSpec) -> Result<u16, i32> {
     if !arch_probe_ok(addr) {
         return Err(crate::errno::Errno::InvalidArgument.as_neg_i32());
     }
-    let (patch, patch_len) = breakpoint_patch();
+    // Read the original bytes first (the riscv patch length follows the
+    // first instruction's length).
+    let mut orig = [0u8; 4];
+    if !edges::text_read(addr, &mut orig) {
+        return Err(crate::errno::Errno::InvalidArgument.as_neg_i32());
+    }
+    let (patch, patch_len) = patch_for_orig(orig);
 
     let mut guard = PROBE_LOCK.lock();
     // Duplicate probe on the same address: EINVAL (the reference
     // refuses re-probing an already-probed address).
     if lookup_entry(addr).is_some() {
-        return Err(crate::errno::Errno::InvalidArgument.as_neg_i32());
-    }
-    // Read the original bytes through the text mapping.
-    let mut orig = [0u8; 4];
-    if !edges::text_read(addr, &mut orig[..patch_len]) {
         return Err(crate::errno::Errno::InvalidArgument.as_neg_i32());
     }
 
@@ -916,7 +925,10 @@ pub fn list_text() -> String {
 // Arch specifics: patch, per-hit support check
 // ============================================================================
 
-/// The arch breakpoint patch: (bytes, length).
+/// The arch breakpoint patch for a FIXED length: (bytes, length).
+/// x86_64 is always the 1-byte int3; the caller reads the original
+/// bytes first and calls `breakpoint_patch_for` with the first
+/// instruction's length when the arch has variable instruction sizes.
 #[cfg(target_arch = "x86_64")]
 fn breakpoint_patch() -> ([u8; 4], usize) {
     ([0xCC, 0, 0, 0], 1)
@@ -924,8 +936,26 @@ fn breakpoint_patch() -> ([u8; 4], usize) {
 
 #[cfg(target_arch = "riscv64")]
 fn breakpoint_patch() -> ([u8; 4], usize) {
-    // ebreak (32-bit encoding 0x00100073, little-endian bytes).
+    // 32-bit ebreak (the conservative default when no instruction
+    // length is known yet — install reads the instruction first and
+    // uses breakpoint_patch_for).
     ([0x73, 0x00, 0x10, 0x00], 4)
+}
+
+/// The LENGTH-MATCHED breakpoint for the first instruction at the
+/// probe: a compressed (2-byte) instruction gets the 2-byte c.ebreak —
+/// a 4-byte ebreak there would clobber the NEIGHBORING instruction's
+/// first half, and the resume at addr+2 would execute the clobbered
+/// bytes (found live on riscv64: illegal-instruction oops after the
+/// first simulated step).
+#[cfg(target_arch = "riscv64")]
+fn breakpoint_patch_for(orig: &[u8]) -> ([u8; 4], usize) {
+    if orig.len() >= 2 && (orig[0] & 3) != 3 {
+        // c.ebreak: 0x9002, little-endian bytes 02 90.
+        ([0x02, 0x90, 0x00, 0x00], 2)
+    } else {
+        ([0x73, 0x00, 0x10, 0x00], 4)
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -983,6 +1013,33 @@ fn arch_probe_ok(addr: u64) -> bool {
 #[cfg(target_arch = "riscv64")]
 pub fn rv_probe_ok(insn: [u8; 4]) -> bool {
     rv_sim::decodable(insn)
+}
+
+/// The length-matched patch for the ORIGINAL bytes at an address
+/// (the ftrace batch patcher uses this per-symbol).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn patch_for_orig(_orig: [u8; 4]) -> ([u8; 4], usize) {
+    ([0xCC, 0, 0, 0], 1)
+}
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn patch_for_orig(orig: [u8; 4]) -> ([u8; 4], usize) {
+    breakpoint_patch_for(&orig)
+}
+
+/// The patch for a RECORDED patch length (the entry's own).
+#[cfg(target_arch = "x86_64")]
+fn patch_for_len(len: usize) -> ([u8; 4], usize) {
+    ([0xCC, 0, 0, 0], len)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn patch_for_len(len: usize) -> ([u8; 4], usize) {
+    if len == 2 {
+        ([0x02, 0x90, 0x00, 0x00], 2) // c.ebreak
+    } else {
+        ([0x73, 0x00, 0x10, 0x00], 4) // ebreak
+    }
 }
 
 /// Patch `len` bytes at `addr` (POKE_LOCK held by the caller).
@@ -1118,18 +1175,18 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64) -> bool 
                 kretprobe_arm(entry, regs);
             }
         }
-        // Simulate the original instruction (the ebreak replaced its
+        // Simulate the original instruction (the breakpoint replaced its
         // bytes; the re-arm below puts the breakpoint back for future
         // hits).
         let (orig, _) = entry.orig();
         let sim = rv_sim::simulate(regs, addr, &orig);
-        let (patch, len) = breakpoint_patch();
-        if rearm(addr, &patch[..len]) {
+        let (patch, plen) = entry.patch();
+        if rearm(addr, &patch[..plen]) {
             entry.active.store(true, Ordering::Relaxed);
         }
         // epc advances past the simulated instruction (a jump's return
         // value is the target delta; straight-line is its length).
-        regs.epc = addr.wrapping_add(sim);
+        regs.epc = addr.wrapping_add(sim as u64);
         handled = true;
     } else if let Some(fhit) = super::ftrace::hit_record(addr, regs) {
         // Function tracer / function_graph hit: simulate + rearm (the
@@ -1137,14 +1194,14 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64) -> bool 
         let sim = rv_sim::simulate(regs, addr, &fhit.orig);
         let (patch, len) = breakpoint_patch();
         rearm(addr, &patch[..len]);
-        regs.epc = addr.wrapping_add(sim);
+        regs.epc = addr.wrapping_add(sim as u64);
         handled = true;
     } else if lookup_retired(addr).is_some() {
         // Stale trap on a just-deleted probe: transparent resume — the
         // bytes were restored by delete, so simulate from memory.
         let mut orig = [0u8; 4];
         let _ = edges::text_read(addr, &mut orig);
-        regs.epc = addr.wrapping_add(rv_sim::simulate(regs, addr, &orig));
+        regs.epc = addr.wrapping_add(rv_sim::simulate(regs, addr, &orig) as u64);
         handled = true;
     } else {
         DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
@@ -1249,14 +1306,14 @@ pub fn repair_sweep() {
         return;
     }
     let _g = POKE_LOCK.lock_irqsave();
-    let (patch, len) = breakpoint_patch();
     for e in PROBES.iter() {
         let addr = e.addr.load(Ordering::Relaxed);
         if addr != 0
             && !e.active.load(Ordering::Relaxed)
             && e.enabled.load(Ordering::Relaxed)
         {
-            if poke(addr, &patch[..len]) {
+            let (patch, plen) = e.patch();
+            if poke(addr, &patch[..plen]) {
                 e.active.store(true, Ordering::Relaxed);
             }
         }
@@ -1691,13 +1748,12 @@ rux_kretprobe_trampoline:
     push rax
     push rdx
     mov  rdi, rax
-    call {handler}
+    call rux_kretprobe_trampoline_handler
     mov  rcx, rax
     pop  rdx
     pop  rax
     jmp  rcx
     .size rux_kretprobe_trampoline, . - rux_kretprobe_trampoline",
-    handler = sym rux_kretprobe_trampoline_handler
 );
 
 #[cfg(target_arch = "riscv64")]
@@ -1706,17 +1762,15 @@ core::arch::global_asm!(
     .globl rux_kretprobe_trampoline_rv
     .type rux_kretprobe_trampoline_rv, @function
 rux_kretprobe_trampoline_rv:
-    /* a0 = retval (a1 second). Preserve a0/a1 across the handler. */
     addi sp, sp, -16
     sd   a0, 0(sp)
     sd   a1, 8(sp)
-    call {handler}                       /* -> orig ret addr in a0 */
+    call rux_kretprobe_trampoline_handler
     mv   t0, a0
     ld   a1, 8(sp)
     ld   a0, 0(sp)
     addi sp, sp, 16
     jr   t0",
-    handler = sym rux_kretprobe_trampoline_handler
 );
 
 // ============================================================================
@@ -1995,7 +2049,7 @@ mod rv_sim {
             }
             0x23 => {
                 // STORE — S-immediate
-                let imm = sx((((w >> 25) as u64) << 5) | ((w >> 7) & 0x1f), 12);
+                let imm = sx(((((w >> 25) as u64) & 0x7f) << 5) | (((w >> 7) & 0x1f) as u64), 12);
                 let va = a.wrapping_add(imm);
                 let q = match f3 {
                     3 => b,                                   // sd
@@ -2010,13 +2064,13 @@ mod rv_sim {
             }
             0x6F => {
                 // JAL: rd = pc+4; pc += J-immediate
-                let imm = ((w >> 31) & 1)
-                    | (((w >> 12) & 0x3f) << 12)
-                    | (((w >> 20) & 1) << 11)
-                    | (((w >> 21) & 0x3ff) << 1);
+                let imm = (((w >> 31) & 1) as u64)
+                    | ((((w >> 12) & 0x3f) as u64) << 12)
+                    | ((((w >> 20) & 1) as u64) << 11)
+                    | ((((w >> 21) & 0x3ff) as u64) << 1);
                 let imm = sx(imm, 21);
                 set_rd(regs, rd, addr.wrapping_add(4));
-                return if imm == 4 { 4 } else { jump_addr(addr, imm) };
+                return if imm == 4 { 4 } else { jump_addr(addr, imm as i64) };
             }
             0x67 => {
                 // JALR: rd = pc+4; pc = (rs1 + I-imm) & !1
@@ -2027,11 +2081,13 @@ mod rv_sim {
             }
             0x63 => {
                 // BRANCH — B-immediate
-                let imm = ((((w >> 31) & 1) << 12)
-                    | (((w >> 7) & 1) << 11)
-                    | (((w >> 25) & 0x3f) << 5)
-                    | (((w >> 8) & 0xf) << 1)) as u64;
-                let imm = sx(imm, 13);
+                let imm = sx(
+                    ((((w >> 31) & 1) as u64) << 12)
+                        | ((((w >> 7) & 1) as u64) << 11)
+                        | ((((w >> 25) & 0x3f) as u64) << 5)
+                        | ((((w >> 8) & 0xf) as u64) << 1),
+                    13,
+                );
                 let taken = match f3 {
                     0 => a == b,
                     1 => a != b,
@@ -2042,7 +2098,7 @@ mod rv_sim {
                     _ => false,
                 };
                 if taken {
-                    return jump_addr(addr, imm);
+                    return jump_addr(addr, imm as i64);
                 }
             }
             _ => {

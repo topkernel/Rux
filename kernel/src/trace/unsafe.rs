@@ -108,6 +108,8 @@ pub(crate) mod poke {
     use crate::arch::x86_64::mm::fixmap::{clear_fixmap, fix_to_virt, set_fixmap, FixedAddress};
     #[cfg(target_arch = "x86_64")]
     use crate::arch::x86_64::mm::pagetable::PageTableEntry;
+    #[cfg(target_arch = "riscv64")]
+    use crate::arch::riscv64::mm::fixmap::{clear_fixmap, set_fixmap, FixedAddress};
 
     /// The dedicated poke slot (x86: the DynamicBase slot; riscv: the
     /// first post-permanent slot).
@@ -238,6 +240,19 @@ pub(crate) fn stack_qword(regs: &crate::arch::pt_regs::PtRegs, n: u64) -> Option
     }
     // SAFETY: the probed frame's stack slot — kernel stack memory the
     // trap frame proves is mapped and live.
+    Some(unsafe { core::ptr::read_volatile(va as *const u64) })
+}
+
+/// Read one qword from the probed frame's stack (riscv64 twin of the
+/// x86 path: `$stackN` fetchargs read [sp + 8n]; the riscv kretprobe
+/// return path goes through `ra` and does not use this).
+#[cfg(all(feature = "debug-active", target_arch = "riscv64"))]
+pub(crate) fn stack_qword(regs: &crate::arch::pt_regs::PtRegs, n: u64) -> Option<u64> {
+    let va = regs.sp.wrapping_add(n * 8);
+    if va < 0xffff_8000_0000_0000 {
+        return None;
+    }
+    // SAFETY: INV-KPROBE-STACK (see the x86 twin).
     Some(unsafe { core::ptr::read_volatile(va as *const u64) })
 }
 
