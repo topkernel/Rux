@@ -5,7 +5,13 @@
 
 //! Task Control Block
 
+
 #![forbid(unsafe_code)]
+
+// unsafe-home2 repatriation imports: the returned wrappers cross the
+// audited task-borrow edge.
+use crate::process::edges::borrow_task;
+
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::ptr;
 use crate::sync::spinlock::Spinlock;
@@ -4550,7 +4556,7 @@ impl Task {
 
         // Link child's sibling to parent's children list
         // (add_tail; tree lock held — INV-PROC-LIST-1).
-        crate::process::edges::list_add_tail(
+        crate::process::task::list_add_tail(
             &mut c.sibling,
             &self.children as *const _ as *mut ListHead,
         );
@@ -4571,7 +4577,7 @@ impl Task {
 
         // Remove child's sibling from parent's children list
         // (the node is linked per contract; tree lock held).
-        crate::process::edges::list_del(&mut c.sibling);
+        crate::process::task::list_del(&mut c.sibling);
 
         // Reinitialize sibling list (prevent dangling pointer)
         c.sibling.init();
@@ -4614,7 +4620,7 @@ impl Task {
         // head is self's live children list; the walk holds
         // PROCESS_TREE_LOCK, so every node stays linked for the walk
         // (INV-PROC-LIST-1).
-        crate::process::edges::list_for_each(head, |node| {
+        crate::process::task::list_for_each(head, |node| {
             let task_ptr = Task::from_sibling_node(node);
             // task_ptr owns this sibling node, which the tree lock keeps
             // linked — the task page cannot be freed mid-walk
@@ -4660,14 +4666,14 @@ impl Task {
         }
         // Unlink — the same mutations remove_child performs (the node
         // is linked here per the validation above; tree lock held).
-        crate::process::edges::list_del(&mut c.sibling);
+        crate::process::task::list_del(&mut c.sibling);
         c.sibling.init();
         // Relink — the same mutations add_child performs.
         c.parent = Some(dest as *const Task);
         c.parent_children_head = &d.children as *const _ as *mut ListHead;
         // c.sibling was just re-initialized; d's children head is live
         // (dest pinned); tree lock held.
-        crate::process::edges::list_add_tail(
+        crate::process::task::list_add_tail(
             &mut c.sibling,
             &d.children as *const _ as *mut ListHead,
         );
@@ -4733,7 +4739,7 @@ impl Task {
         // are the ground truth for which list the node is on, so del()
         // heals the owner's list without naming it (node is linked:
         // parent was Some; tree lock held).
-        crate::process::edges::list_del(&mut c.sibling);
+        crate::process::task::list_del(&mut c.sibling);
         c.sibling.init();
         c.parent = None;
         c.parent_children_head = ptr::null_mut();
@@ -4757,7 +4763,7 @@ impl Task {
         // head is self's live children list; the tree lock is held, so
         // every node stays linked for the whole walk
         // (INV-PROC-LIST-1).
-        crate::process::edges::list_for_each(head, |node| {
+        crate::process::task::list_for_each(head, |node| {
             let task_ptr = Task::from_sibling_node(node);
             // The node owns this Task and the tree lock keeps it linked
             // (its parent cannot release it mid-walk).
@@ -4796,7 +4802,7 @@ impl Task {
                 as *const _ as *mut ListHead;
             // head is that member's live children list; tree lock held
             // for the whole walk (INV-PROC-LIST-1).
-            crate::process::edges::list_for_each(head, |node| {
+            crate::process::task::list_for_each(head, |node| {
                 f(Task::from_sibling_node(node));
             });
             // Ring walk (next_thread_ptr heals a NULL to self — a
@@ -4830,7 +4836,7 @@ impl Task {
         let mut result = None;
         // head is self's live children list; tree lock held
         // (INV-PROC-LIST-1).
-        crate::process::edges::list_for_each(head, |node| {
+        crate::process::task::list_for_each(head, |node| {
             let task_ptr = Task::from_sibling_node(node);
             // node owns this Task; tree lock keeps it linked.
             if crate::process::edges::borrow_task(task_ptr).pid == pid {
@@ -4849,7 +4855,7 @@ impl Task {
         let head = &self.children as *const _ as *mut ListHead;
         let mut count = 0;
         // head is self's live children list; tree lock held.
-        crate::process::edges::list_for_each(head, |_| {
+        crate::process::task::list_for_each(head, |_| {
             count += 1;
         });
         count
@@ -5182,4 +5188,86 @@ pub fn get_current_fdtable() -> Option<&'static crate::fs::FdTable> {
         Some(c) => c.try_fdtable(),
         None => None,
     }
+}
+
+// Repatriated from the audited process edges file (unsafe-home2): the
+// trap-frame user-PC reader (INV-PROC-PTRD-1), the wake/notify pid deref,
+// the PROCESS_TREE_LOCK-serialized list wrappers (INV-PROC-LIST-1) and
+// the journal-handle clear arm (INV-PROC-JOURNAL-1) are all fully safe
+// over the verified borrow_task edge primitives. Bodies verbatim.
+
+/// The user program counter of a trap frame (arch word, cfg-split).
+///
+/// INV-PROC-PTRD-1: `pr` is a shared read view of a live task's own
+/// trap frame (from `Task::pt_regs_ref`); reading the arch's user-PC
+/// word is a plain load of a `Copy` register struct.
+#[inline]
+pub fn pt_user_pc(pr: &crate::arch::pt_regs::PtRegs) -> u64 {
+    #[cfg(feature = "x86_64")]
+    {
+        pr.rip
+    }
+    #[cfg(feature = "riscv64")]
+    {
+        pr.epc
+    }
+    #[cfg(feature = "aarch64")]
+    {
+        pr.pc
+    }
+}
+
+
+// ---- intrusive tree-list linkage --------------------------------------
+// ListHead's add/add_tail/del/for_each are unsafe fns (intrusive-list
+// surgery on raw nodes). The process tree serializes every one of its
+// link operations under PROCESS_TREE_LOCK; these wrappers carry that
+// proof once.
+
+/// Link `node` at the tail of `head`'s list.
+///
+/// INV-PROC-LIST-1: the caller holds PROCESS_TREE_LOCK (or owns both
+/// nodes pre-publication — the fork-build path); `node` is an
+/// initialized ListHead not currently linked elsewhere, and `head` is a
+/// live list head.
+#[inline]
+pub fn list_add_tail(node: &mut crate::list::ListHead, head: *mut crate::list::ListHead) {
+    // INV-LIST-1 (list.rs's safe API, INV-LIST-RAW-1 edge): lock-held
+    // (or pre-publication) link of an initialized node into a live head.
+    node.add_tail(head)
+}
+
+
+/// Unlink `node` from its list.
+///
+/// INV-PROC-LIST-1 (unlink arm): the caller holds PROCESS_TREE_LOCK and
+/// `node` is currently linked in a list whose neighbors are live.
+#[inline]
+pub fn list_del(node: &mut crate::list::ListHead) {
+    // INV-LIST-1 (list.rs's safe API, INV-LIST-RAW-1 edge): lock-held
+    // unlink of a linked node.
+    node.del()
+}
+
+
+/// Walk `head`'s list, handing each node pointer to `f`.
+///
+/// INV-PROC-LIST-1 (walk arm): the caller holds the lock that
+/// serializes link/unlink on `head` for the whole walk; `f` must not
+/// store the node pointer past its return.
+#[inline]
+pub fn list_for_each<F>(head: *mut crate::list::ListHead, f: F)
+where
+    F: FnMut(*mut crate::list::ListHead),
+{
+    // INV-LIST-1 (list.rs's safe API, INV-LIST-RAW-1 edge): lock-held
+    // walk of a live list.
+    crate::list::ListHead::for_each(head, f)
+}
+
+
+/// Deref a task pointer for the wake/notify family (the (*task) sites).
+#[inline]
+pub fn task_pid_of(task: *mut Task) -> u32 {
+    borrow_task(task).pid()
 }

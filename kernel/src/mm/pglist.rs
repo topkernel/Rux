@@ -373,3 +373,27 @@ pub fn print_zoneinfo() {
         }
     }
 }
+
+// Repatriated from the audited mm edges file (unsafe-home2): fully-safe
+// routing/addressing helpers over the pglist/slab/buddy safe primitives
+// (INV-MM-1 shared arms, INV-MM-8 drain arm, INV-MM-9 init arm carried
+// with the verbatim bodies).
+
+/// The first (and only, on UMA) online node, mutably
+/// (INV-MM-1: caller holds the node's `lru_lock` or is in the
+/// boot/single-CPU window — no other thread may hold a reference to
+/// the same `PglistData` simultaneously).
+#[inline]
+pub fn first_node_mut() -> Option<&'static mut PglistData> {
+    // INV-MM-1 exclusivity discipline unchanged; the raw NODE_DATA read
+    // now lives in pglist_node_data_mut above.
+    super::pglist::first_online_node_mut()
+}
+
+
+/// The first (and only, on UMA) online node, shared (INV-MM-1 shared
+/// arm: read-only statistics/census walks).
+#[inline]
+pub fn first_node() -> Option<&'static PglistData> {
+    super::pglist::first_online_node()
+}

@@ -307,15 +307,6 @@ pub fn journal_handle(t: &Task) -> Option<&'static mut crate::fs::jbd2::Handle> 
     }
 }
 
-/// Clear the running task's journal-handle slot (the exit unwind's
-/// second half).
-///
-/// INV-PROC-JOURNAL-1 (clear arm): same per-task exclusivity; after
-/// this call no jbd2 code can reach the handle through the task.
-pub fn clear_journal_handle(t: &Task) {
-    t.journal_handle.set(core::ptr::null_mut());
-}
-
 /// Free the heap PtRegs the legacy fork path banked on the task, if
 /// any.
 ///

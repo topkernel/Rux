@@ -362,14 +362,6 @@ pub fn vmemmap_zero_region(virt: usize, size: usize) {
     unsafe { core::ptr::write_bytes(virt as *mut u8, 0, size) }
 }
 
-/// One kernel-page mapping of the vmemmap region (INV-MM-9 init arm;
-/// map_kernel_page is a safe fn on every arch — this edge exists to
-/// carry the boot-window discipline in one place).
-#[inline]
-pub fn vmemmap_map_kernel_page(vaddr: usize, paddr: usize, flags: u64) {
-    crate::arch::mm::map_kernel_page(vaddr as u64, paddr as u64, flags);
-}
-
 // ---------------------------------------------------------------------------
 // INV-MM-10: the address-space switch (riscv64/x86_64 switch_mm are
 // unsafe arch primitives; the edge carries the live-root contract).

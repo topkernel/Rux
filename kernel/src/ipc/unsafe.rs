@@ -456,14 +456,6 @@ pub fn entry_frame_futex_x86(top: usize) -> (u64, u64, u64) {
     unsafe { ((*regs).rbp, (*regs).rsp, (*regs).r10) }
 }
 
-/// Diagnostic leaf walk: (ppn, pte-bits) of the mapping at `va` in the
-/// target's live user page tables. INV-BINDER-PROBE: read-only, the one
-/// audited walk span all probes build on.
-#[inline]
-pub fn probe_leaf(root: u64, va: u64) -> Option<(u64, u64)> {
-    pt_walk(root, va)
-}
-
 /// Diagnostic cross-address-space probe: walk the target's live user
 /// page tables and volatile-read one u32 from the mapped page. Returns
 /// None when the page is unmapped. INV-BINDER-PROBE: read-only and

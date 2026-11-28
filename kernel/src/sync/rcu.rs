@@ -918,3 +918,23 @@ fn lock_cb_list(cpu: usize) {
 fn unlock_cb_list(cpu: usize) {
     RCU_CBS_LOCK[cpu].store(false, Ordering::Release);
 }
+
+// Repatriated from the audited sync edges file (unsafe-home2): fully safe
+// diagnostic/read helpers (INV-SY-5 wedged-lock reads, the printable
+// user-string snapshot, INV-SY-7's lock-held cb-list rewire). Bodies
+// verbatim; they keep calling the floor's audited rawspin_ref /
+// read_bytes_via_task edges unchanged.
+
+// ===========================================================================
+// INV-SY-7: the RCU callback-list family (mainline consolidation,
+// 2026-11-27). The cb_list lock for the cpu is held at every crossing;
+// both list nodes were init()'d via the RcuHead/ListHead protocol.
+// ===========================================================================
+
+/// The intrusive rewire (the reference's blist_add_tail counterpart) —
+/// it mutates THIS node's links. Caller holds the cb_list lock.
+pub fn list_add_tail(node: &mut crate::list::ListHead, tail: *mut crate::list::ListHead) {
+    // INV-SY-7 via INV-LIST-RAW-1 (list.rs's safe API): lock held,
+    // both nodes initialized.
+    node.add_tail(tail)
+}

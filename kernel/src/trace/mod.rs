@@ -4306,3 +4306,16 @@ pub fn str_to_comm16(name: &str) -> [u8; COMM_LEN] {
     out[..n].copy_from_slice(&name.as_bytes()[..n]);
     out
 }
+
+// unsafe-home2 repatriation of the safe buffer() accessor from the
+// audited trace edges file (atomic load only; verbatim).
+
+impl TraceRing {
+    /// The live slot buffer, as a raw pointer (the caller passes it
+    /// back to slot/slot_mut; passing it explicitly keeps one coherent
+    /// buffer per read pass instead of re-loading the atomic per slot).
+    #[inline]
+    pub(super) fn buffer(&self) -> *mut TraceRecord {
+        self.records.load(Ordering::SeqCst)
+    }
+}

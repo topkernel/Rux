@@ -2011,7 +2011,7 @@ fn sys_mprotect_inner(args: [u64; 6]) -> i64 {
                 // The Sv39 leaf rewrite (COW/PCACHE-preserving) lives in
                 // the INV-SYSC-8 edge; the PTE lock held above covers
                 // the whole loop.
-                super::edges::mprotect_rewrite_leaf_sv39(root_ppn, virt, new_flags);
+                mprotect_rewrite_leaf_sv39(root_ppn, virt, new_flags);
             }
 
             // Flush TLB after updating PTE permissions (still under the
@@ -4193,4 +4193,100 @@ pub fn sys_io_pgetevents(_args: [u64; 6]) -> i64 {
 pub fn sys_set_mempolicy_home_node(_args: [u64; 6]) -> i64 {
     // Single-node system: nothing to do
     0
+}
+
+// Repatriated from the audited syscall edges file (unsafe-home2): the
+// lock-held list unlink (INV-SYSC-1 unlink arm), the racing-wake park
+// unwind (INV-SYSC-3) and the Sv39 mprotect leaf rewrite (INV-SYSC-8,
+// riscv64 arm) verified fully safe. Bodies verbatim.
+
+/// Rewrite one Sv39 leaf's permission bits in place (the riscv64 arm of
+/// mprotect; x86_64/aarch64 use the safe arch mprotect_pte_range).
+///
+/// INV-SYSC-8 (mprotect arm): `root_ppn` is the current task's live
+/// user root, the caller holds the mm's PTE lock for the whole loop,
+/// and only present leaves are rewritten (non-present pages are
+/// skipped). COW/PCACHE software bits and the PPN are preserved per
+/// the MM-H7/session-25 rules the body documents.
+#[cfg(feature = "riscv64")]
+pub fn mprotect_rewrite_leaf_sv39(root_ppn: u64, virt: u64, new_flags: u64) {
+    use crate::arch::mm::mm_ops::cow_flags;
+    use crate::arch::mm::PageTableEntry;
+
+    let virt_addr = crate::arch::mm::VirtAddr(virt);
+    let vpn2 = virt_addr.vpn(2) as usize;
+    let vpn1 = virt_addr.vpn(1) as usize;
+    let vpn0 = virt_addr.vpn(0) as usize;
+
+    // The walk runs under the caller's PTE lock (INV-RE-PT live arm).
+    let root_table = match crate::arch::mm::unsafe_edges::PtTable::from_phys_live(
+        root_ppn << crate::arch::mm::PAGE_SHIFT,
+    ) {
+        Some(t) => t,
+        None => return,
+    };
+    let pte2 = root_table.get(vpn2);
+    if !pte2.is_valid() {
+        return; // Page not mapped, skip
+    }
+    let table1 = match crate::arch::mm::unsafe_edges::PtTable::from_phys_live(
+        pte2.ppn() << crate::arch::mm::PAGE_SHIFT,
+    ) {
+        Some(t) => t,
+        None => return,
+    };
+    let pte1 = table1.get(vpn1);
+    if !pte1.is_valid() {
+        return; // Page not mapped, skip
+    }
+    let table0 = match crate::arch::mm::unsafe_edges::PtTable::from_phys_live(
+        pte1.ppn() << crate::arch::mm::PAGE_SHIFT,
+    ) {
+        Some(t) => t,
+        None => return,
+    };
+    let pte0 = table0.get(vpn0);
+    if !pte0.is_valid() {
+        return;
+    }
+
+    // Preserve PPN and any COW software bit (bit 8): clearing COW here
+    // let two processes that share a forked page write straight through
+    // after mprotect(PROT_WRITE), bypassing the COW copy (review
+    // MM-H7). Also never raise W on a page whose COW bit is set — the
+    // write fault path owns the copy.
+    //
+    // PCACHE (RSW bit 9, riscv64 filemap_fault port): a
+    // mapping-ownership bit, preserved like COW — dropping it would
+    // leak the page-cache pin forever (frame unevictable). A PRIVATE
+    // cache-backed leaf NEVER gains W in place: the frame is shared
+    // with the page cache, so a W-upgrade diverts the first write
+    // through COW (Linux writenotify; x86_64 mprotect_pte_range twin).
+    // A SHARED cache leaf (PCACHE with no COW — cow_flags::
+    // pte_is_shared_cache; Sv39 has no third software bit) keeps W in
+    // place — its stores must land in the cache frame (session 25), and
+    // gaining W here (an RO-faulted shared leaf being upgraded) is a
+    // W-install: mark the cache page dirty so the later msync/fsync
+    // persists such stores.
+    let ppn = pte0.ppn();
+    let cow_bit = pte0.bits() & cow_flags::COW;
+    let pcache_bit = pte0.bits() & cow_flags::PCACHE;
+    let mut flags = new_flags;
+    if cow_bit != 0 {
+        flags |= cow_bit;
+        flags &= !PageTableEntry::W; // defer W to COW fault
+    }
+    if pcache_bit != 0 {
+        flags |= pcache_bit;
+        if flags & PageTableEntry::W != 0 {
+            if cow_flags::pte_is_shared_cache(pte0.bits()) {
+                crate::fs::page_cache::get_page_cache().mark_dirty_pfn(ppn as usize);
+            } else {
+                flags |= cow_flags::COW;
+                flags &= !PageTableEntry::W;
+            }
+        }
+    }
+    let new_pte = PageTableEntry::from_bits((ppn << 10) | flags);
+    table0.set(vpn0, new_pte);
 }

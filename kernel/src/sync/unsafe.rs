@@ -317,27 +317,13 @@ pub(crate) fn cpu_local_val<'a, T>(p: *mut T) -> &'a mut T {
     unsafe { &mut *p }
 }
 
-// ===========================================================================
-// INV-SY-7: the RCU callback-list family (mainline consolidation,
-// 2026-11-27). The cb_list lock for the cpu is held at every crossing;
-// both list nodes were init()'d via the RcuHead/ListHead protocol.
-// ===========================================================================
-
-/// The intrusive rewire (the reference's blist_add_tail counterpart) —
-/// it mutates THIS node's links. Caller holds the cb_list lock.
-pub fn list_add_tail(node: &mut crate::list::ListHead, tail: *mut crate::list::ListHead) {
-    // INV-SY-7 via INV-LIST-RAW-1 (list.rs's safe API): lock held,
-    // both nodes initialized.
-    node.add_tail(tail)
-}
-
 /// Enqueue `head`'s list node onto cpu's callback list (INV-SY-7): the
 /// caller holds the cb_list lock for `cpu`; head.list was initialised
 /// via init() (the RcuHead protocol).
 pub fn rcu_call_enqueue(head: &mut crate::sync::rcu::RcuHead, cpu: usize) {
     // SAFETY: INV-SY-7 — cb_list lock held; the &mut to the static-mut
     // element is the lock's own exclusivity.
-    unsafe { list_add_tail(&mut head.list, &mut crate::sync::rcu::RCU_CBS[cpu]) }
+    unsafe { crate::sync::rcu::list_add_tail(&mut head.list, &mut crate::sync::rcu::RCU_CBS[cpu]) }
 }
 
 /// Re-initialize cpu's callback-list head (INV-SY-7: boot-time init,

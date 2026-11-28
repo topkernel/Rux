@@ -36,6 +36,7 @@
 //!   pages are single cache frames aliased in every mapper).
 #![forbid(unsafe_code)]
 
+use crate::sync::edges::read_bytes_via_task;
 use crate::sync::spinlock::Spinlock;
 use core::sync::atomic::AtomicU32;
 use crate::process::Task;
@@ -9123,15 +9124,15 @@ fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
         }
         2 => {
             // open(2): pathname at args[0]
-            let p = crate::sync::edges::read_cstr_via_task(t, args[0] as usize, 96);
+            let p = crate::sync::futex::read_cstr_via_task(t, args[0] as usize, 96);
             // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
             crate::pr_warn!("KILLDUMP: tid {} open path='{}'", tk.pid(), p);
         }
         165 => {
             // mount(2): source/target/fstype at args[0..2]
-            let s = crate::sync::edges::read_cstr_via_task(t, args[0] as usize, 96);
-            let tg = crate::sync::edges::read_cstr_via_task(t, args[1] as usize, 96);
-            let ft = crate::sync::edges::read_cstr_via_task(t, args[2] as usize, 32);
+            let s = crate::sync::futex::read_cstr_via_task(t, args[0] as usize, 96);
+            let tg = crate::sync::futex::read_cstr_via_task(t, args[1] as usize, 96);
+            let ft = crate::sync::futex::read_cstr_via_task(t, args[2] as usize, 32);
             // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
             crate::pr_warn!(
                 "KILLDUMP: tid {} mount src='{}' tgt='{}' fstype='{}'",
@@ -11669,4 +11670,29 @@ pub(crate) fn rwfz_dump_tgid(tgid: u32, max_tasks: usize, prio: bool) -> usize {
         rwfz_stack_frames(t, "task", 8, 64, prio);
     });
     count_cell.get()
+}
+
+// Repatriated from the audited sync edges file (unsafe-home2): fully safe
+// diagnostic/read helpers (INV-SY-5 wedged-lock reads, the printable
+// user-string snapshot, INV-SY-7's lock-held cb-list rewire). Bodies
+// verbatim; they keep calling the floor's audited rawspin_ref /
+// read_bytes_via_task edges unchanged.
+
+/// Printable snapshot of a NUL-terminated user string in `task`'s space.
+pub fn read_cstr_via_task(task: *const Task, va: usize, max: usize) -> alloc::string::String {
+    if va == 0 {
+        return alloc::string::String::from("(null)");
+    }
+    let mut raw = alloc::vec![0u8; max];
+    let n = read_bytes_via_task(task, va, &mut raw);
+    let end = raw[..n].iter().position(|&b| b == 0).unwrap_or(n);
+    let mut s = alloc::string::String::new();
+    for &b in &raw[..end] {
+        if (0x20..0x7f).contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push('.');
+        }
+    }
+    s
 }
