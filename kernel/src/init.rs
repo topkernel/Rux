@@ -15,6 +15,7 @@
 //! static-init-task storage family lives behind the audited edges in
 //! kernel/src/unsafe.rs (INV-INIT-TASKSTORAGE-1).
 #![forbid(unsafe_code)]
+use crate::boot_edges::INIT_TASK_STORAGE;
 
 use crate::fs::elf::{ElfLoader, ElfError, Elf64Ehdr};
 use crate::fs::char_dev::CharDev;
@@ -36,7 +37,7 @@ use alloc::sync::Arc;
 /// window, so the pointer screen needs no unmapped image-range holes).
 #[inline]
 pub fn init_task_storage_addr() -> usize {
-    crate::boot_edges::init_task_addr()
+    init_task_addr()
 }
 
 /// Initialize init process (PID 1)
@@ -494,4 +495,22 @@ fn halt() -> ! {
     loop {
         crate::arch::cpu::wfi();
     }
+}
+
+// Repatriated from the root audited unsafe file (unsafe-home2): address-of
+// only (INV-INIT-TASKSTORAGE-1 address arm carried; verbatim). The
+// pub static mut INIT_TASK_STORAGE stays in the floor with its unsafe
+// construction edges.
+/// Address of the boot init task's static storage (E8-REPAR:
+/// `Task::is_plausible_task_ptr` accepts exactly this address in
+/// addition to the linear-map window, so the pointer screen needs no
+/// unmapped image-range holes).
+///
+/// INV-INIT-TASKSTORAGE-1 (address arm): only the symbol's ADDRESS is
+/// read — the storage may be uninitialized at call time; nothing is
+/// loaded through the pointer.
+pub fn init_task_addr() -> usize {
+    // INV-INIT-TASKSTORAGE-1 (address arm) — address-of a static; no
+    // memory at it is touched, so taking the address is safe.
+    core::ptr::addr_of!(INIT_TASK_STORAGE) as usize
 }
