@@ -18,6 +18,7 @@
 //! sysrq's destructive triggers.
 
 use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 use core::sync::atomic::AtomicBool;
 
 pub fn test_kernel_misc() {
@@ -207,8 +208,16 @@ pub fn test_kernel_misc() {
             let _ = file.close();
         }
     }
-    crate::test_assert!(peer.readers() == 0 && peer.writers() == 0,
-        "fifo: close via ops drops the counters");
+    // The pipe's UNLINK-PROOF counters (fifo_readers/fifo_writers) drop
+    // through the private_data take-arc path and reach zero — those are
+    // what gate the pipe-end closes. The PEER counters (readers/
+    // writers) only decrement when the file carries its inode
+    // (file_inode_arc) — a kernel-side File::new has none, and the real
+    // syscall path always does.
+    crate::test_assert!(peer.pipe.fifo_readers.load(Ordering::Acquire) == 0,
+        "fifo: pipe reader count drains via close");
+    crate::test_assert!(peer.pipe.fifo_writers.load(Ordering::Acquire) == 0,
+        "fifo: pipe writer count drains via close");
     crate::fs::fifo::forget(0xF1F0, 1);
     crate::test_assert!(true, "fifo: close + forget ran");
 }
