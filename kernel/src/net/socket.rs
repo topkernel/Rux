@@ -791,6 +791,22 @@ impl Socket {
                                             == crate::net::tcp::TcpState::TCP_SYN_RECV
                                     {
                                         Err(-11) // EAGAIN — connect() in progress
+                                    } else if socket.state
+                                        == crate::net::tcp::TcpState::TCP_ESTABLISHED
+                                        && socket.send_buffer.len()
+                                            >= socket.sndbuf_m.load(
+                                                core::sync::atomic::Ordering::Relaxed,
+                                            ) as usize
+                                    {
+                                        // bigalloc fix: the send buffer is at
+                                        // its SO_SNDBUF high-water mark —
+                                        // EAGAIN (reference tcp_sendmsg parks
+                                        // in sk_stream_wait_memory here).
+                                        // Blocking writers wait in
+                                        // socket_wait_round (Send) until ACKs
+                                        // drain space; nonblocking callers get
+                                        // EAGAIN per POSIX.
+                                        Err(-11) // EAGAIN — sndbuf full
                                     } else {
                                         Err(-5) // EIO
                                     }
@@ -1582,20 +1598,32 @@ fn socket_send_flush(
                 }
             }
             Err(e) => {
-                // POSIX: an error after a partial write reports the partial count.
-                if sent > 0 {
+                // bigalloc fix: EAGAIN (sndbuf full) on a BLOCKING socket
+                // must fall through to the wait round even with a partial
+                // accept held — the reference's tcp_sendmsg parks in
+                // sk_stream_wait_memory and finishes the buffer. The old
+                // "error after partial reports the partial count" rule
+                // surfaced a short write here, which stream callers
+                // (lmbench bw_tcp's `while (write(...) == m)`) read as
+                // end-of-stream and dropped the connection.
+                if e != -11 && sent > 0 {
                     return Ok(sent);
                 }
                 if e != -11 {
                     return Err(e);
                 }
-                // EAGAIN: connect() still in flight.
+                // EAGAIN: sndbuf full, or connect() still in flight.
                 if nonblock {
+                    if sent > 0 {
+                        return Ok(sent); // partial accepted — report it
+                    }
                     return Err(-11);
                 }
             }
         }
         if let Err(e) = socket_wait_round(socket, WaitKind::Send, deadline) {
+            // EINTR / SO_SNDTIMEO expiry: a partial write so far is
+            // POSIX-legal to report (bytes were accepted and will drain).
             if sent > 0 {
                 return Ok(sent);
             }

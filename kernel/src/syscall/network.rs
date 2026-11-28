@@ -2184,6 +2184,16 @@ pub fn sys_setsockopt(args: SyscallArgs) -> i64 {
                 let doubled = (v.saturating_mul(2).max(2048)) as u32;
                 if optname == SO_SNDBUF {
                     opts.sndbuf = doubled;
+                    // bigalloc fix: mirror into the TCP protocol slot — the
+                    // send path enforces this as its high-water mark (the
+                    // sender and the wait-round predicate must read the same
+                    // bound, see tcp_send_ready).
+                    let tfd = socket.tcp_fd.load(core::sync::atomic::Ordering::Acquire);
+                    if tfd >= 0 {
+                        drop(opts);
+                        crate::net::tcp::tcp_set_sndbuf(tfd, doubled);
+                        return 0;
+                    }
                 } else {
                     opts.rcvbuf = doubled;
                 }

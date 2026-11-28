@@ -1839,3 +1839,27 @@ The convicted path so far (measured): open(O_CREAT) on tmpfs =
 67-145 µs (first open 232 µs), close = 0.76 µs, write of 10 KiB into
 tmpfs = free (create-only and create+write probes are the same speed).
 The reference guest does the whole create+write+close in ~5 µs.
+
+## open(O_CREAT) decomposition (2026-11-29, follow-up with rux:tmpfsop + rux:openpath): /tmp is ext4, the 67us is the ext4 create path
+
+The tmpfsop event captured ZERO rows on the lf10k probe — because /tmp
+in the lmbench rig is on the ROOTFS ext4, not a tmpfs mount. The
+convicted 67 µs open(O_CREAT) is therefore the ext4 create path
+(journal handle start/stop + block allocation + directory insertion),
+measured against the reference kernel's ext4 create at ~5 µs on the
+same image and rig. The rux:tmpfsop instrumentation now covers the
+tmpfs family; the ext4 create arm needs the same point (next round).
+
+Stage data (openpath, 300 creates, cumulative ns at stage-3 install):
+median 51 µs, mean 64 µs, max 2054 µs; resolve stage = 0 ns (the
+user-path copy is free). So the entire cost is lookup-miss → ext4
+create → inode make → fd install. The reference's ext4 create does
+the same work in ~5 µs — the gap is inside the ext4 create
+implementation (journal transaction start/stop per create is the
+known-heavy shape; the reference batches directory operations into
+one running transaction).
+
+Also this round: the trace event id collision was found and fixed
+(tmpfsop/openpath shared id 1 with sys_enter — render_record resolved
+every record to sys_enter, which is why the first dump read as 189
+sys_enter lines and zero tmpfsop lines). ids now 100/101.
