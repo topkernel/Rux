@@ -12,8 +12,41 @@
 // (named INV-contracted operations); this file is compiler-enforced safe.
 #![forbid(unsafe_code)]
 
+// Repatriated from the arch unsafe floor (unsafe-home2): the safe half of the
+// SavedFrame edge type (INV-RE-FRAME-*) lives here; the audited unsafe
+// constructor `from_trap` stays in the floor, which re-exports the type so
+// the unsafe_edges::SavedFrame path is unchanged.
+
+
+    /// Typed handle to the saved register frame of the current trap entry
+    /// (INV-RE-FRAME-*). Derefs to the live `PtRegs` — every field access,
+    /// read or write, is plain safe Rust through this handle.
+    pub struct SavedFrame<'a> {
+        pub(crate) inner: &'a mut PtRegs,
+    }
+
+    impl<'a> SavedFrame<'a> {
+        /// The live frame (field access is safe through the reference).
+        #[inline]
+        pub fn regs(&mut self) -> &mut PtRegs {
+            self.inner
+        }
+    }
+    impl<'a> core::ops::Deref for SavedFrame<'a> {
+        type Target = PtRegs;
+        #[inline]
+        fn deref(&self) -> &PtRegs {
+            self.inner
+        }
+    }
+    impl<'a> core::ops::DerefMut for SavedFrame<'a> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut PtRegs {
+            self.inner
+        }
+    }
+
 use core::arch::asm;
-use super::unsafe_edges::SavedFrame;
 use crate::process::task::TaskState;
 use riscv::register::sie;
 use crate::fs::procfs::interrupts;

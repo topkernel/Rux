@@ -27,13 +27,9 @@ pub mod riscv64 {
     // consolidation; the INV contracts below are the original audited ones).
     // ---------------------------------------------------------------------------
     use crate::arch::riscv64::pt_regs::PtRegs;
-
-    /// Typed handle to the saved register frame of the current trap entry
-    /// (INV-RE-FRAME-*). Derefs to the live `PtRegs` — every field access,
-    /// read or write, is plain safe Rust through this handle.
-    pub struct SavedFrame<'a> {
-        inner: &'a mut PtRegs,
-    }
+    // The SavedFrame type lives in trap.rs (unsafe-home2 repatriation); the
+    // audited unsafe constructor `from_trap` (INV-RE-FRAME-1/2) stays below.
+    pub use crate::arch::riscv64::trap::SavedFrame;
 
     impl<'a> SavedFrame<'a> {
         /// The audited entry edge (INV-RE-FRAME-1/2).
@@ -52,28 +48,9 @@ pub mod riscv64 {
                 inner: { &mut *regs },
             }
         }
-
-        /// The live frame (field access is safe through the reference).
-        #[inline]
-        pub fn regs(&mut self) -> &mut PtRegs {
-            self.inner
-        }
     }
 
-    impl<'a> core::ops::Deref for SavedFrame<'a> {
-        type Target = PtRegs;
-        #[inline]
-        fn deref(&self) -> &PtRegs {
-            self.inner
-        }
-    }
 
-    impl<'a> core::ops::DerefMut for SavedFrame<'a> {
-        #[inline]
-        fn deref_mut(&mut self) -> &mut PtRegs {
-            self.inner
-        }
-    }
 
     pub mod boot {
     // ---------------------------------------------------------------------------
@@ -10256,13 +10233,9 @@ pub mod x86_64 {
     // consolidation; the INV contracts below are the original audited ones).
     // ---------------------------------------------------------------------------
     use crate::arch::x86_64::pt_regs::PtRegs;
-
-    /// Typed handle to the saved register frame of the current trap entry
-    /// (INV-XE-FRAME-*). Derefs to the live `PtRegs` — every field access,
-    /// read or write, is plain safe Rust through this handle.
-    pub struct SavedFrame<'a> {
-        inner: &'a mut PtRegs,
-    }
+    // The SavedFrame type lives in trap.rs (unsafe-home2 repatriation); the
+    // audited unsafe constructor `from_trap` (INV-XE-FRAME-1/2) stays below.
+    pub use crate::arch::x86_64::trap::SavedFrame;
 
     impl<'a> SavedFrame<'a> {
         /// The audited entry edge (INV-XE-FRAME-1/2).
@@ -10281,28 +10254,9 @@ pub mod x86_64 {
                 inner: { &mut *regs },
             }
         }
-
-        /// The live frame (field access is safe through the reference).
-        #[inline]
-        pub fn regs(&mut self) -> &mut PtRegs {
-            self.inner
-        }
     }
 
-    impl<'a> core::ops::Deref for SavedFrame<'a> {
-        type Target = PtRegs;
-        #[inline]
-        fn deref(&self) -> &PtRegs {
-            self.inner
-        }
-    }
 
-    impl<'a> core::ops::DerefMut for SavedFrame<'a> {
-        #[inline]
-        fn deref_mut(&mut self) -> &mut PtRegs {
-            self.inner
-        }
-    }
 
     pub mod boot {
     // ---------------------------------------------------------------------------
