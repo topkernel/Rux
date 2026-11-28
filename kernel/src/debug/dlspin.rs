@@ -364,7 +364,7 @@ pub fn last_gasp(cpu: usize, lock_addr: usize, waiter_ra: usize) {
     // authority: 0 = free/mid-handoff, cpu+1 = held by cpu). Unlike the
     // dfx-gated holder line in the stock warn, the CPU is attributable
     // on EVERY build. ---
-    let word = crate::sync::edges::rawspin_locked_word(lock_addr as *const crate::sync::spinlock::RawSpinlock);
+    let word = crate::sync::spinlock::rawspin_locked_word(lock_addr as *const crate::sync::spinlock::RawSpinlock);
     let holder_cpu: Option<usize> = if word != 0 && (word as usize) <= crate::config::MAX_CPUS {
         Some(word as usize - 1)
     } else {
