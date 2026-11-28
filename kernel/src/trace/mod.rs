@@ -3366,7 +3366,20 @@ fn render_flags() -> [u8; 5] {
 /// off marshals its arguments and is dropped here — the reference's
 /// ring_buffer_lock_reserve behaves the same).
 pub fn record(event: &TraceEvent, args: [u64; TRACE_ARGS]) -> bool {
-    if !event.armed() || !TRACING_ON.load(Ordering::Relaxed) {
+    if !event.armed() {
+        return false;
+    }
+    // eBPF tracepoint programs fire independent of tracing_on (the
+    // reference's perf-attached progs don't consult the ring gate);
+    // one relaxed load per record — record only runs for armed events,
+    // already the slow path. The hook is allocation-free
+    // (bpf::tp::INV-BPF-NOALLOC-1) so allocator-internal events
+    // (kmem:kmalloc) cannot re-enter the allocator through it.
+    if crate::bpf::tp::TP_ANY.load(Ordering::Relaxed) {
+        let pid = crate::sched::current().map(|t| t.pid() as u32).unwrap_or(0);
+        crate::bpf::tp::tp_fire(event.id as u32, &args, pid);
+    }
+    if !TRACING_ON.load(Ordering::Relaxed) {
         return false;
     }
     // set_event_pid: one acquire load when a filter is armed; a single

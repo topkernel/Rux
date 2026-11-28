@@ -88,6 +88,10 @@ use crate::sync::spinlock::Spinlock;
 
 /// attr.type — software events.
 pub const PERF_TYPE_SOFTWARE: u32 = 1;
+/// PERF_TYPE_TRACEPOINT — config carries the trace event id (the
+/// reference's perf tracepoint attach: perf_event_open + SET_BPF +
+/// ENABLE is the bpf prog attach surface).
+pub const PERF_TYPE_TRACEPOINT: u32 = 2;
 /// attr.config — CPU clock (per-CPU or per-task ns).
 pub const PERF_COUNT_SW_CPU_CLOCK: u64 = 0;
 /// attr.config — task clock (per-task ns).
@@ -177,6 +181,7 @@ const IOC_REFRESH: u32 = 0x2402;
 const IOC_RESET: u32 = 0x2403;
 const IOC_PERIOD: u32 = 0x4008_2404; // _IOW('$', 4, u64)
 const IOC_SET_OUTPUT: u32 = 0x2405;
+const IOC_SET_BPF: u32 = 0x2408; // PERF_EVENT_IOC_SET_BPF
 const IOC_ID: u32 = 0x8008_2407; // _IOR('$', 7, u64)
 
 /// perf_event_mmap_page field offsets (bytes into page 0).
@@ -370,8 +375,13 @@ pub fn any_armed() -> bool {
 /// the REGISTRY keeps the raw pointer until close unregisters it.
 pub(crate) struct PerfEvent {
     id: u64,
-    /// PERF_COUNT_SW_* config.
+    /// PERF_COUNT_SW_* config (tracepoint flavor: the event id).
     config: u64,
+    /// Tracepoint flavor marker: 0 = software event, else the trace
+    /// event id this perf fd rides (bpf prog attach surface).
+    tp_id: u32,
+    /// The bpf prog SET_BPF'd onto this tracepoint event, if any.
+    bpf_prog: Spinlock<Option<alloc::sync::Arc<crate::bpf::prog::BpfProg>>>,
     sample_type: u64,
     read_format: u64,
     /// Effective sample period in ns (>= TICK_NS).
@@ -1355,6 +1365,10 @@ fn perf_close(file: &crate::fs::File) -> i32 {
     let Some(ptr) = (edges::privdata_get(file)) else { return 0 };
     // Registry edge as in event_of (INV-PERF-EVENTREF-1).
     let ev = edges::event_ref(ptr);
+    if ev.tp_id != 0 {
+        // Drop the bpf tp hook before the event vanishes.
+        crate::bpf::tp::tp_detach(ev.tp_id);
+    }
     let id = ev.id;
     let was_armed = unregister(id);
     if was_armed {
@@ -1691,6 +1705,11 @@ fn perf_ioctl(file: &crate::fs::File, request: u32, arg: usize) -> i64 {
     if node() == NODE_NOARM && (request == IOC_ENABLE || request == IOC_REFRESH) {
         return 0;
     }
+    // Tracepoint flavor: ENABLE/DISABLE drive the bpf tp hook; every
+    // other ioctl keeps the counting semantics.
+    if ev.tp_id != 0 {
+        return tp_ioctl(ev, request, arg);
+    }
     match request {
         IOC_ENABLE | IOC_DISABLE => {
             let enable = request == IOC_ENABLE;
@@ -1757,6 +1776,46 @@ fn perf_ioctl(file: &crate::fs::File, request: u32, arg: usize) -> i64 {
             // redirect the way the reference does for a target without
             // a ring.
             -(crate::errno::constants::EINVAL as i64)
+        }
+        _ => -(crate::errno::constants::ENOTTY as i64),
+    }
+}
+
+/// Tracepoint-flavor ioctl surface: SET_BPF stores the prog fd;
+/// ENABLE/DISABLE attach/detach it on the bpf tp hook (the perf
+/// arm/disarm owns the fire switch — see bpf::tp module docs).
+fn tp_ioctl(ev: &PerfEvent, request: u32, arg: usize) -> i64 {
+    match request {
+        IOC_SET_BPF => {
+            let prog = match crate::bpf::prog_from_fd(arg as u32) {
+                Ok(p) => p,
+                Err(e) => return e as i64,
+            };
+            let was_enabled = ev.enabled.load(Ordering::Acquire);
+            *ev.bpf_prog.lock() = Some(prog);
+            if was_enabled {
+                let prog = ev.bpf_prog.lock().clone();
+                if let Some(p) = prog {
+                    return crate::bpf::tp::tp_attach(ev.tp_id, p) as i64;
+                }
+            }
+            0
+        }
+        IOC_ENABLE => {
+            let prog = ev.bpf_prog.lock().clone();
+            if let Some(p) = prog {
+                let r = crate::bpf::tp::tp_attach(ev.tp_id, p);
+                if r != 0 {
+                    return r as i64;
+                }
+            }
+            ev.enabled.store(true, Ordering::Release);
+            0
+        }
+        IOC_DISABLE => {
+            crate::bpf::tp::tp_detach(ev.tp_id);
+            ev.enabled.store(false, Ordering::Release);
+            0
         }
         _ => -(crate::errno::constants::ENOTTY as i64),
     }
@@ -1832,12 +1891,33 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
         return -(crate::errno::constants::EACCES as i64);
     }
 
-    // 3. Event class: software slice only.
-    if attr.type_ != PERF_TYPE_SOFTWARE {
-        perf_open_einval_diag("type", &attr, pid, cpu, group_fd, flags);
-        return -(crate::errno::constants::EINVAL as i64);
-    }
-    if attr.config != PERF_COUNT_SW_CPU_CLOCK
+    // 3. Event class: the software slice + the tracepoint flavor
+    // (the bpf prog attach surface; counting-only — no ring samples).
+    let tp_id = if attr.type_ == PERF_TYPE_TRACEPOINT {
+        let ev_id = attr.config as u32;
+        if !crate::trace::EVENTS.iter().any(|e| e.id as u64 == attr.config) {
+            perf_open_einval_diag("tp_config", &attr, pid, cpu, group_fd, flags);
+            return -(crate::errno::constants::EINVAL as i64);
+        }
+        // System-wide only (pid -1, cpu -1): tracepoint progs run for
+        // every event fire, not per task.
+        if pid != -1 || cpu != -1 {
+            perf_open_einval_diag("tp_scope", &attr, pid, cpu, group_fd, flags);
+            return -(crate::errno::constants::EINVAL as i64);
+        }
+        if attr.sample_type != 0 || attr.sample_period != 0 {
+            perf_open_einval_diag("tp_sampling", &attr, pid, cpu, group_fd, flags);
+            return -(crate::errno::constants::EINVAL as i64);
+        }
+        Some(ev_id)
+    } else {
+        if attr.type_ != PERF_TYPE_SOFTWARE {
+            perf_open_einval_diag("type", &attr, pid, cpu, group_fd, flags);
+            return -(crate::errno::constants::EINVAL as i64);
+        }
+        None
+    };
+    if tp_id.is_none() && attr.config != PERF_COUNT_SW_CPU_CLOCK
         && attr.config != PERF_COUNT_SW_TASK_CLOCK
         && attr.config != PERF_COUNT_SW_PAGE_FAULTS
         && attr.config != PERF_COUNT_SW_CONTEXT_SWITCHES
@@ -1980,6 +2060,8 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
     let ev = Box::new(PerfEvent {
         id: 0,
         config: attr.config,
+        tp_id: tp_id.unwrap_or(0),
+        bpf_prog: Spinlock::new(None),
         sample_type,
         read_format: attr.read_format,
         sample_period: AtomicU64::new(sample_period),
