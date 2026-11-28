@@ -37,6 +37,8 @@ mod generated;
 /// The target triple the table was generated for.
 pub const TARGET: &str = generated::TARGET;
 
+
+
 /// The symbol names, NUL-separated, in index order.
 ///
 /// The names live in the sibling binary file that the build's symbol pass
@@ -51,7 +53,14 @@ pub static INDEX: &[(u32, u64, u64, u8)] = generated::INDEX;
 ///
 /// A table generated for the other architecture has addresses that match
 /// nothing — worse than no table, because a lookup would land on a
-/// neighbouring symbol. The target check rejects it outright.
+/// neighbouring symbol. The target check rejects it outright. (A
+/// generation-time .text byte-stamp was tried in the dbg-active lane
+/// and REMOVED: incremental codegen is not byte-stable across the two
+/// passes — measured — so any generation-time byte compare rejects
+/// legitimate builds. Probe safety rests on the two-pass discipline:
+/// the table is regenerated for the exact binary that runs it —
+/// `make build` / the lane's build-active.sh; a hand-driven single-pass
+/// cargo build must not install probes.)
 pub fn table_valid() -> bool {
     if INDEX.is_empty() {
         return false;
@@ -62,7 +71,16 @@ pub fn table_valid() -> bool {
     const WANT: &str = "aarch64";
     #[cfg(target_arch = "x86_64")]
     const WANT: &str = "x86_64";
-    TARGET.starts_with(WANT)
+    if !TARGET.starts_with(WANT) {
+        return false;
+    }
+    // A generation-time .text byte-stamp was tried (dbg-active lane)
+    // and removed: the incremental codegen is not byte-stable across
+    // the two passes (measured), so any generation-time byte compare
+    // rejects legitimate builds. Probe safety rests on the two-pass
+    // discipline — the table is regenerated for the exact binary that
+    // runs it (see build/gen-ksyms.py, the note at the writer).
+    true
 }
 
 /// The name of the symbol at `index` (the name blob entry, NUL ended).

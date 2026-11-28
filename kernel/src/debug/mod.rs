@@ -145,6 +145,12 @@ pub fn init() {
     // Publish the tracepoint control surface (tracefs).
     crate::trace::files::register();
 
+    // ACTIVE instrumentation (debug-active feature): the debugfs
+    // kprobes/{list,blacklist} files (the tracefs kprobe_events + ftrace
+    // filter files are published by files::register).
+    #[cfg(feature = "debug-active")]
+    crate::trace::active_init();
+
     // aarch64 bring-up probe (dfx-aa64-uaccess-selftest): exercise the
     // uaccess exception-table fault containment with a poisoned user
     // pointer before init exec — every access must come back EFAULT

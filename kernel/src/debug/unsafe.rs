@@ -827,3 +827,12 @@ pub(crate) fn kernel_text_range_raw() -> (u64, u64) {
     unsafe { (&_stext as *const u8 as u64, &_etext as *const u8 as u64) }
 }
 
+/// One volatile u8 at an arbitrary address — the byte-granularity twin
+/// of raw_qword (dbg-active lane: the ksyms build-stamp hash walks the
+/// running kernel's .text; a byte read needs no alignment).
+///
+/// SAFETY: INV-FOR-2 — single volatile read of mapped memory (kernel
+/// text), value used only for hashing/comparison.
+pub(crate) fn raw_byte(addr: u64) -> u8 {
+    unsafe { core::ptr::read_volatile(addr as usize as *const u8) }
+}

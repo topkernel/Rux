@@ -1560,6 +1560,19 @@ pub struct Task {
     /// internal ELF mappings and brk never charge, so they never
     /// uncharge either (documented RSS-approximation simplification).
     cgroup_mem_charged: AtomicU64,
+
+    // ==================== ACTIVE instrumentation (debug builds) ===
+
+    /// kretprobe/function_graph return-address instance stack (the
+    /// reference keeps kretprobe instances per task too — Linux
+    /// task_struct::kretprobe_instances). debug-active feature only:
+    /// compiled out of release builds. INV-KRTASK: every push/pop runs
+    /// in THIS task's execution context (the kretprobe trampoline is a
+    /// return path on the task's own stack), so plain task-context
+    /// state is race-free by construction — the same single-executor
+    /// contract as journal_handle above.
+    #[cfg(feature = "debug-active")]
+    pub kr_ret_stack: crate::trace::kprobe::RetStack,
 }
 
 /// One classic BPF instruction (struct sock_filter): { code, jt, jf, k }.
@@ -1871,6 +1884,8 @@ impl Task {
             no_new_privs: AtomicBool::new(false),
             cgroup_ptr: ptr::null_mut(),
             cgroup_mem_charged: AtomicU64::new(0),
+            #[cfg(feature = "debug-active")]
+            kr_ret_stack: crate::trace::kprobe::RetStack::new(),
         };
 
         // Initialize children and sibling lists (must be after struct construction)
@@ -5063,6 +5078,28 @@ impl Task {
     /// cgroup v2 memory controller: bytes currently charged on behalf of
     /// this task (see field docs).
     #[inline]
+    // ==================== ACTIVE instrumentation (debug builds) ===
+
+    /// Push a kretprobe/function-graph instance. True = pushed (false
+    /// = the stack is full — the caller must NOT rewrite the return
+    /// address).
+    #[cfg(feature = "debug-active")]
+    pub fn ret_stack_push(&self, inst: crate::trace::kprobe::RetInstance) -> bool {
+        self.kr_ret_stack.push(inst)
+    }
+
+    /// Pop the innermost kretprobe/function-graph instance.
+    #[cfg(feature = "debug-active")]
+    pub fn ret_stack_pop(&self) -> Option<crate::trace::kprobe::RetInstance> {
+        self.kr_ret_stack.pop()
+    }
+
+    /// The current stack depth (the function_graph nesting depth).
+    #[cfg(feature = "debug-active")]
+    pub fn ret_stack_len(&self) -> usize {
+        self.kr_ret_stack.len()
+    }
+
     pub fn cgroup_mem_charged(&self) -> u64 {
         self.cgroup_mem_charged.load(Ordering::Acquire)
     }

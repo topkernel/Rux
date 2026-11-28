@@ -69,6 +69,11 @@ dfx-grq-wedge = []
 # boot flags. Release builds keep the reference's events-off default;
 # an explicit trace_event= still narrows or overrides in either build.
 debug-trace-all = []
+# ACTIVE instrumentation (dbg-active lane 2026-11-29): kprobes/kretprobes
+# + ftrace function/function_graph on the breakpoint-step-rearm engine.
+# Compiled OUT of release builds (the DEBUG-gate discipline); the
+# DEBUG=1 profile arms it.
+debug-active = []
 
 [[bin]]
 name = "rux"

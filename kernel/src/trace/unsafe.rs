@@ -88,3 +88,261 @@ pub(super) fn free_slots(buf: *mut TraceRecord, n: usize) {
     // excluded by the one-deep grace window.
     unsafe { alloc::alloc::dealloc(buf as *mut u8, layout) }
 }
+
+// ============================================================================
+// ACTIVE instrumentation edges (debug-active feature) — the kprobe /
+// ftrace breakpoint-step-rearm engine's audited unsafe floor.
+// ============================================================================
+
+/// Re-exports (the trace modules call these as `edges::text_poke` etc.).
+#[cfg(feature = "debug-active")]
+pub(crate) use poke::{text_poke, text_read};
+
+/// The text-poke alias: ONE fixmap slot per arch, only dereferenced
+/// under trace::kprobe::POKE_LOCK (INV-KPROBE-POKE: every poke maps +
+/// flushes before the write and unmaps + flushes after, so the alias
+/// never survives the lock and no cross-CPU TLB coherence exists).
+#[cfg(feature = "debug-active")]
+pub(crate) mod poke {
+    #[cfg(target_arch = "x86_64")]
+    use crate::arch::x86_64::mm::fixmap::{clear_fixmap, fix_to_virt, set_fixmap, FixedAddress};
+    #[cfg(target_arch = "x86_64")]
+    use crate::arch::x86_64::mm::pagetable::PageTableEntry;
+
+    /// The dedicated poke slot (x86: the DynamicBase slot; riscv: the
+    /// first post-permanent slot).
+    #[cfg(target_arch = "x86_64")]
+    const SLOT: FixedAddress = FixedAddress::DynamicBase;
+    #[cfg(target_arch = "riscv64")]
+    const SLOT: crate::arch::riscv64::mm::fixmap::FixedAddress =
+        crate::arch::riscv64::mm::fixmap::FixedAddress::EndOfPermanentFixed;
+
+    /// Write `bytes` over the kernel text at `addr` (same length).
+    /// False = the poke failed (mapping error) — callers must treat
+    /// the text as UNCHANGED.
+    pub fn text_poke(addr: u64, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        // Page-crossing pokes would need two alias windows — the
+        // engines never patch across a page (1-4 byte patches at
+        // function entries).
+        let base = addr & !0xfff;
+        if addr + bytes.len() as u64 > base + 0x1000 {
+            return false;
+        }
+        let phys = virt_to_phys_of(addr);
+        if phys == 0 {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            set_fixmap(
+                SLOT,
+                phys as usize,
+                PageTableEntry::P | PageTableEntry::RW | PageTableEntry::ACCESSED
+                    | PageTableEntry::DIRTY | PageTableEntry::NX,
+            );
+            let va = fix_to_virt(SLOT as usize) as u64 + (addr - base);
+            // SAFETY: INV-KPROBE-POKE — the alias is valid and
+            // exclusively ours under POKE_LOCK; the write covers
+            // bytes.len() bytes of kernel text.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), va as *mut u8, bytes.len());
+            }
+            crate::arch::cpu::invlpg(va);
+            clear_fixmap(SLOT);
+            crate::arch::cpu::invlpg(fix_to_virt(SLOT as usize) as u64);
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            use crate::arch::riscv64::mm::pagetable as rvpte;
+            set_fixmap(
+                SLOT,
+                phys as usize,
+                rvpte::PageTableEntry::V | rvpte::PageTableEntry::R
+                    | rvpte::PageTableEntry::W | rvpte::PageTableEntry::A
+                    | rvpte::PageTableEntry::D,
+            );
+            let va = crate::arch::riscv64::mm::fixmap::fix_to_virt(SLOT as usize) as u64
+                + (addr - base);
+            // SAFETY: INV-KPROBE-POKE (see above).
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), va as *mut u8, bytes.len());
+            }
+            // Local sfence.vma covers the alias VA.
+            crate::arch::riscv64::mm::asid::flush_tlb_page(va as usize, 0);
+            clear_fixmap(SLOT);
+            crate::arch::riscv64::mm::asid::flush_tlb_page(
+                crate::arch::riscv64::mm::fixmap::fix_to_virt(SLOT as usize),
+                0,
+            );
+        }
+        true
+    }
+
+    /// Read kernel-text bytes (the direct mapping is readable; no
+    /// alias needed).
+    pub fn text_read(addr: u64, out: &mut [u8]) -> bool {
+        let base = addr & !0xfff;
+        if addr + out.len() as u64 > base + 0x1000 {
+            return false;
+        }
+        // SAFETY: kernel text is always mapped readable in the direct
+        // kernel window; the caller bounds the read to one page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len());
+        }
+        true
+    }
+
+    /// The physical address of a kernel virtual address (0 = not
+    /// translated). KERNEL-TEXT addresses live in the image window
+    /// (LMA = VMA - KERNEL_LINK_BASE), NOT in the linear map —
+    /// the generic virt_to_phys (linear-map only) returned garbage
+    /// for text and the poke would land on a random physical page
+    /// (found live, dbg-active smoke-20: phys=0x777f805e5020).
+    #[cfg(target_arch = "x86_64")]
+    fn virt_to_phys_of(addr: u64) -> u64 {
+        use crate::arch::x86_64::mm::memory_layout::KERNEL_LINK_BASE;
+        if addr >= KERNEL_LINK_BASE as u64 {
+            // Kernel-image window: LMA = VMA - KERNEL_LINK_BASE.
+            addr - KERNEL_LINK_BASE as u64
+        } else {
+            // Linear map (heap, per-cpu, alloc'd trampoline data).
+            use crate::arch::x86_64::mm::memory_layout::{virt_to_phys, VirtAddr};
+            virt_to_phys(VirtAddr(addr)).0
+        }
+    }
+
+    /// The physical address of a kernel virtual address (0 = not
+    /// translated).
+    #[cfg(target_arch = "riscv64")]
+    fn virt_to_phys_of(addr: u64) -> u64 {
+        use crate::arch::riscv64::mm::memory_layout::{virt_to_phys, VirtAddr};
+        virt_to_phys(VirtAddr(addr)).0
+    }
+}
+
+/// Read one qword from the probed frame's stack (`[regs.sp + 8*n]` on
+/// x86_64) — the kretprobe return-address slot and `$stackN` fetchargs
+/// (INV-KPROBE-STACK: `regs.sp` is the trap-frame's saved sp image; the
+/// qwords ABOVE it belong to the probed frame and are untouched by the
+/// trap push).
+#[cfg(all(feature = "debug-active", target_arch = "x86_64"))]
+pub(crate) fn stack_qword(regs: &crate::arch::pt_regs::PtRegs, n: u64) -> Option<u64> {
+    let va = regs.rsp.wrapping_add(n * 8);
+    // Kernel-stack range sanity: reject user and non-canonical values.
+    if va < 0xffff_8000_0000_0000 {
+        return None;
+    }
+    // SAFETY: the probed frame's stack slot — kernel stack memory the
+    // trap frame proves is mapped and live.
+    Some(unsafe { core::ptr::read_volatile(va as *const u64) })
+}
+
+/// Overwrite the kretprobe return slot (`[regs.sp]`).
+#[cfg(all(feature = "debug-active", target_arch = "x86_64"))]
+pub(crate) fn stack_write(regs: &crate::arch::pt_regs::PtRegs, n: u64, val: u64) {
+    let va = regs.rsp.wrapping_add(n * 8);
+    if va < 0xffff_8000_0000_0000 {
+        return;
+    }
+    // SAFETY: see stack_qword (INV-KPROBE-STACK).
+    unsafe {
+        core::ptr::write_volatile(va as *mut u64, val);
+    }
+}
+
+/// Dereference a fetcharg address (kernel linear-map pointer) for
+/// `+OFF(%REG)` fetchargs and string capture. None = not mapped.
+#[cfg(feature = "debug-active")]
+pub(crate) fn load_qword(addr: u64) -> Option<u64> {
+    if addr < 0xffff_8000_0000_0000 {
+        return None;
+    }
+    // SAFETY: kernel linear-map read of a probe-specified address; an
+    // unmapped address would fault — the caller only derefs kernel
+    // pointers captured from live frames (the same contract the
+    // reference's fetcharg deref has), and a fault here is contained
+    // by the kernel fault path as an oops, never silent corruption.
+    Some(unsafe { core::ptr::read_volatile(addr as *const u64) })
+}
+
+/// Store for the riscv64 simulator's STORE emulation (sp-relative
+/// prologue saves only — the caller validates the base register).
+#[cfg(all(feature = "debug-active", target_arch = "riscv64"))]
+pub(crate) fn store_qword(addr: u64, val: u64) -> bool {
+    if addr < 0xffff_8000_0000_0000 {
+        return false;
+    }
+    // SAFETY: sp-relative prologue save through the simulator (see
+    // load_qword's containment note).
+    unsafe {
+        core::ptr::write_volatile(addr as *mut u64, val);
+    }
+    true
+}
+
+/// Capture a NUL-terminated kernel string (the `string` fetcharg),
+/// capped at `cap` bytes. Returns the captured bytes.
+#[cfg(feature = "debug-active")]
+pub(crate) fn read_cstr(addr: u64, cap: usize) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::new();
+    if addr < 0xffff_8000_0000_0000 {
+        return out;
+    }
+    for i in 0..cap {
+        // SAFETY: kernel linear-map byte read (see load_qword).
+        let b = unsafe { core::ptr::read_volatile((addr + i as u64) as *const u8) };
+        if b == 0 {
+            break;
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// The leaked AtomicBool filter slice from its published pointer
+/// (INV-FTRACE-SETS: written once by ftrace::ensure_sets under its
+/// lock; the element count always matches the live ksyms table).
+#[cfg(feature = "debug-active")]
+pub(crate) fn atomic_bool_slice(ptr: usize, len: usize) -> &'static [AtomicBool] {
+    // SAFETY: INV-FTRACE-SETS — the pointer is a leaked Box slice
+    // published by ensure_sets; `len` is the published element count
+    // for exactly this allocation.
+    unsafe { &*core::ptr::slice_from_raw_parts(ptr as *const AtomicBool, len) }
+}
+
+/// The leaked glob slice (INV-FTRACE-SETS).
+#[cfg(feature = "debug-active")]
+pub(crate) fn string_slice(ptr: usize, len: usize) -> &'static [alloc::string::String] {
+    // SAFETY: INV-FTRACE-SETS — leaked Box slice, len from the same
+    // publication.
+    unsafe { &*core::ptr::slice_from_raw_parts(ptr as *const alloc::string::String, len) }
+}
+
+/// The leaked FetchSpec slice (INV-KPROBE-1: set before publication,
+/// machine lifetime).
+#[cfg(feature = "debug-active")]
+pub(crate) fn fetchspec_slice(ptr: usize, len: usize) -> &'static [crate::trace::kprobe::FetchSpec] {
+    if ptr == 0 || len == 0 {
+        return &[];
+    }
+    // SAFETY: INV-KPROBE-1 — leaked Box slice, len immutable after
+    // publication.
+    unsafe { &*core::ptr::slice_from_raw_parts(ptr as *const crate::trace::kprobe::FetchSpec, len) }
+}
+
+/// The leaked dynamic TraceEvent from its published pointer
+/// (INV-KPROBEDYN-1: machine lifetime, never re-pointed).
+#[cfg(feature = "debug-active")]
+pub(crate) fn event_from_ptr(ptr: usize) -> Option<&'static crate::trace::TraceEvent> {
+    if ptr == 0 {
+        return None;
+    }
+    // SAFETY: INV-KPROBEDYN-1.
+    Some(unsafe { &*(ptr as *const crate::trace::TraceEvent) })
+}
+
+use core::sync::atomic::AtomicBool;

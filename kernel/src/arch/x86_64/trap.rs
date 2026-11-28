@@ -1283,6 +1283,13 @@ fn handle_debug(regs: &mut PtRegs) {
                                            crate::signal::force_unblock_current(crate::signal::Signal::SIGTRAP as i32);
                                        }
                                    } else {
+                                       // ACTIVE instrumentation (debug builds): a probe's in-place
+                                       // single-step completing — re-arm its breakpoint and consume
+                                       // the per-CPU step state. Nothing else runs.
+                                       #[cfg(feature = "debug-active")]
+                                       if crate::trace::kprobe::dispatch_step_db(regs) {
+                                           return;
+                                       }
                                        // Kernel-mode #DB with TF set: clear TF in the saved frame and
                                        // resume (Linux do_debug discipline for kernel steps).
                                        regs.rflags &= !TF;
@@ -1373,6 +1380,13 @@ fn handle_breakpoint(regs: &mut PtRegs) {
                                             crate::process::exit::do_exit(-(crate::signal::Signal::SIGTRAP as i32));
                                             // Do NOT advance rip — the task is ZOMBIE and will not resume
                                         } else {
+                                            // ACTIVE instrumentation (debug builds): a probe breakpoint —
+                                            // dispatch (record + step). Unclaimed kernel int3s keep the
+                                            // legacy kernel-bug panic.
+                                            #[cfg(feature = "debug-active")]
+                                            if crate::trace::kprobe::dispatch_int3(regs) {
+                                                return;
+                                            }
                                             // Kernel-mode int3 is a kernel bug (kgdb-style breakpoints are
                                             // not wired up).
                                             panic!("trap: int3 in kernel mode at rip={:#x}", regs.rip);
