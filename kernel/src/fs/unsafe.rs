@@ -1029,36 +1029,6 @@ pub(crate) fn current_jbd2_handle() -> Option<*mut crate::fs::jbd2::Handle> {
 }
 
 
-/// INV-EXT4-JHANDLE-1 (consolidated): the per-task journal-handle cell
-/// family. sched::current() returns the RUNNING task's pointer; the
-/// handle pointer is stored by the SAME task that created the
-/// transaction, lives on that task's stack for the enclosing ext4 op,
-/// and the set/clear/get rows all run task-local — no cross-task
-/// aliasing exists by construction.
-pub(crate) fn jbd2_handle_set(handle: *mut crate::fs::jbd2::Handle) {
-    if let Some(task) = crate::sched::current() {
-        // SAFETY: INV-EXT4-JHANDLE-1 (same-task cell write).
-        crate::process::edges::borrow_task_mut(task).journal_handle.set(handle);
-    }
-}
-
-/// The clear twin of [`jbd2_handle_set`] (INV-EXT4-JHANDLE-1).
-pub(crate) fn jbd2_handle_clear() {
-    if let Some(task) = crate::sched::current() {
-        // SAFETY: INV-EXT4-JHANDLE-1.
-        crate::process::edges::borrow_task_mut(task).journal_handle.set(core::ptr::null_mut());
-    }
-}
-
-/// The get twin of [`jbd2_handle_set`] (INV-EXT4-JHANDLE-1).
-pub(crate) fn jbd2_handle_get() -> Option<*mut crate::fs::jbd2::Handle> {
-    let task = crate::sched::current()?;
-    // SAFETY: INV-EXT4-JHANDLE-1.
-    let ptr = crate::process::edges::borrow_task(task).journal_handle.get();
-    if ptr.is_null() { None } else { Some(ptr) }
-}
-
-
 /// INV-FS-JDIRTY-1: journal dirty-metadata registration. `handle` is
 /// the current task's live transaction handle (INV-EXT4-JHANDLE-1 —
 /// the caller got it from jbd2_handle_get in the same task), `bh` is a
