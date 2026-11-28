@@ -1268,3 +1268,41 @@ accounting added with the R1 accounting fix).
 **Numbering note.** This entry was first landed as "D-21", colliding with
 the poll-before-sleep entry above; renumbered to D-29 on 2026-11-20 (the
 register's IDs are unique and are never reused).
+
+---
+
+## D-30: eBPF hash maps — one spinlock per map, storage allocate-once (bpf v1)
+
+**Design.** BPF_MAP_TYPE_HASH uses open addressing with linear probing +
+tombstones under a single per-map Spinlock; all key/value bytes are
+allocated once at MAP_CREATE and never move or are freed (map objects
+live for the kernel lifetime; the fd-table caps bound the population at
+64 maps / 64 progs). The reference htab is a per-bucket-locked, RCU-
+freed hash with per-CPU value stashs. bpf_map_lookup_elem hands the
+running program a raw pointer into the stable blob — value-pointer
+validity rests on allocate-once storage, not on a held lock or RCU
+read-side critical section.
+
+**Advantage.** The whole v1 bpf module (maps + verifier + interpreter +
+tracepoint fire) is a fraction of the reference's bpf/*.c line count,
+every op is allocation-free at runtime (INV-BPF-NOALLOC-1 — a hard
+requirement here because the fire path runs inside
+allocator-internal tracepoints), and the storage-stability invariant
+gives lookup-pointer semantics the reference gets from RCU without any
+grace-period machinery. The single lock's contention window is bounded
+by the fixed registry caps, far below any measurable ceiling.
+
+**Compatibility.** External face is the reference bpf(2) ABI verbatim:
+errno contracts (EEXIST/ENOENT/E2BIG per op), map create shapes,
+union bpf_attr decode with the tail-zero rule — pinned by the guest
+loader test (test/bpfloader.c, BPFLOAD-PASS on x86_64+KVM) and the
+in-kernel matrix (kernel/src/tests/bpf.rs). Concurrent update vs
+in-program read may tear across value_size — the same guarantee the
+reference's RCU lookups give.
+
+**Known cost.** Serialized map ops per map; no map reclamation until
+the registry gets refcounted frees (Phase 2+; RCU or epoch reclamation
+lands with it). Guard: the bpf errno/behavior matrix in the unit suite
+plus the guest loader; perf effect confined to bpf users (no kernel
+hot path touches the locks except the tracepoint fire of an attached
+program).

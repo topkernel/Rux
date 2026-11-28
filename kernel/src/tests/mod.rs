@@ -218,6 +218,8 @@ pub mod checksum;
 #[cfg(feature = "unit-test")]
 pub mod errno_test;
 #[cfg(feature = "unit-test")]
+pub mod bpf;
+#[cfg(feature = "unit-test")]
 pub mod config_test;
 #[cfg(feature = "unit-test")]
 pub mod vma_flags;
@@ -449,6 +451,9 @@ pub fn run_all_tests() {
 
     test_group_start("errno");
     errno_test::test_errno();
+
+    test_group_start("bpf");
+    bpf::test_bpf();
 
     test_group_start("config");
     config_test::test_config();

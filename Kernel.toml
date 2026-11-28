@@ -220,6 +220,10 @@ enable_vm = true
 # Filesystem features
 enable_vfs = true
 enable_pipe = true
+# eBPF subsystem (reference CONFIG_BPF default = y). When false the
+# bpf(2) syscall answers ENOSYS exactly like a kernel built without
+# CONFIG_BPF; the module code itself stays compiled in.
+enable_bpf = true
 
 [filesystem]
 # Pipe buffer size (bytes) - 16KB

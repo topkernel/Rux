@@ -623,6 +623,10 @@ pub const ENABLE_VFS: bool = {};
 /// Enable pipe
 pub const ENABLE_PIPE: bool = {};
 
+/// Enable eBPF subsystem (reference CONFIG_BPF). When false the bpf(2)
+/// syscall returns ENOSYS; module code stays compiled in.
+pub const ENABLE_BPF: bool = {};
+
 // ============================================================
 // Mount Configuration
 // ============================================================
@@ -804,6 +808,7 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         get_bool("features", "enable_vm", true),
         get_bool("features", "enable_vfs", true),
         get_bool("features", "enable_pipe", true),
+        get_bool("features", "enable_bpf", true),
         // Mount
         get_str("mount", "ext4_mount_point", "/").as_str(),
         get_bool("mount", "auto_mount_ext4", true),

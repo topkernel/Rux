@@ -778,7 +778,7 @@ fn syscall_handler_inner(regs: &mut PtRegs) {
         277 => process::sys_seccomp(args),     // seccomp
         278 => misc::sys_getrandom(args),      // getrandom
         279 => process::sys_memfd_create(args), // memfd_create
-        280 => process::sys_bpf(args),         // bpf
+        280 => crate::bpf::sys_bpf(args),     // bpf
         281 => process::sys_execveat(args),    // execveat
         282 => process::sys_userfaultfd(args), // userfaultfd
         283 => process::sys_membarrier(args),  // membarrier

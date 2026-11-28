@@ -4796,11 +4796,6 @@ fn prctl_set_seccomp(mode: u64, prog_ptr: u64) -> i64 {
     }
 }
 
-/// sys_bpf - BPF system call
-pub fn sys_bpf(_args: SyscallArgs) -> i64 {
-    -(errno::ENOSYS as i64)
-}
-
 /// sys_capget - Get capabilities for a process
 ///
 /// # Arguments

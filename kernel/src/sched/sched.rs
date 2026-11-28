@@ -8551,6 +8551,336 @@ pub fn scheduler_tick() {
     // executing context). A per-CPU word held past the tick report bar
     // is named by the PREEMPT-LEAK window above; underflow reports name
     // any unpaired release at its own drop site.
+
+    // SCRIBBLE-HUNT RESTORATION (2026-11-29): the preempt_count removal
+    // sweep (385eddfab) deleted this entire per-current-task tick region
+    // along with the heal machinery that preceded it. Nothing in it is
+    // keyed on a per-task preempt_count — it is the tick-side
+    // ACCOUNTING engine, and its deletion broke the scheduler three
+    // ways, all captured live on the pbench stock board (the p5e
+    // strand/scribble family, fsperf lane hand-off):
+    //   1. CFS charge + slice preemption (update_curr + the Linux
+    //      check_preempt_tick delta_exec > slice test) gone: a running
+    //      task's sum_exec_runtime/vruntime freeze at pick (census:
+    //      act=0ms forever, vr/ts frozen, need_resched never set) and
+    //      NOTHING ever tick-preempts it. Any runnable task left linked
+    //      against a busy incumbent with no further wake events (the
+    //      p5e shape: EAGAIN-spin reader child vs woken-but-unscheduled
+    //      parent, both pinned to one cpu) strands FOREVER — the
+    //      silent-strand face b.
+    //   2. RR slice rotation, Deadline CBS throttle, RT bandwidth
+    //      accounting and the cgroup v2 cpu controller tick — all dead
+    //      (rt_bandwidth_tick/cgroup_cpu_tick had ZERO callers left).
+    //   3. RLIMIT_CPU SIGXCPU, ITIMER_VIRTUAL/PROF and the POSIX
+    //      CLOCK_PROCESS/THREAD_CPUTIME_ID timers never fire (their
+    //      sum_exec_runtime never advanced either).
+    // Restored verbatim from 385eddfab^ (pre-sweep tree) — the block is
+    // self-contained, keeps its own history comments, and compiles
+    // against the current edges (task_shared/task_mut, lock_irqsave_
+    // site, grq_site(GRQ_CALLER_TICK, GRQ_STEP_TRY)) unchanged.
+    // cleared, slot never re-published) fed Task::rlimit() a painted
+    // page; the lock bracket inside rlimit() fetched +1/-1 on the
+    // 0xc3c3c3c3 paint (PREEMPT-UNDERFLOW count_was=0xc3c3c3c4,
+    // FREED-TOUCH cpu-cur, chain scheduler_tick->Task::rlimit). Gate
+    // every use below on the poison: a DEADBEEF/painted pid or a
+    // dead state means the slot is stale — fall back to the hardware
+    // truth (tp) and skip the tick work for the ghost. One budgeted
+    // report per boot class; the free-side slot-quiescence gate in
+    // free_task_slot keeps this from ever firing on a healthy boot.
+    let mut current = this_cpu().current;
+    if !current.is_null() {
+        // SAFETY: read at compile-time Task offsets in the kernel
+        // linear map (same contract as the R127 screen / poison probe
+        // — cannot fault).
+        let ghost = {
+            let (pid, state) = crate::sched::edges::task_poison_pair_volatile(current);
+            pid == TASK_POISON || state == TASK_POISON
+        };
+        if ghost {
+            static GHOST_N: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            if GHOST_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                use crate::debug::taskdump::putc_brief as putchar;
+                const M: &[u8] = b"\nTICK-GHOST-CURRENT cpu=";
+                for &b in M {
+                    putchar(b);
+                }
+                let mut v = cpu_id as u64;
+                {
+                    let mut buf = [0u8; 10];
+                    let mut n = 0;
+                    if v == 0 {
+                        n = 1;
+                        buf[0] = b'0';
+                    }
+                    while v > 0 && n < buf.len() {
+                        buf[n] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                        n += 1;
+                    }
+                    let mut i = n;
+                    while i > 0 {
+                        i -= 1;
+                        putchar(buf[i]);
+                    }
+                }
+                const M2: &[u8] = b" slot=0x";
+                for &b in M2 {
+                    putchar(b);
+                }
+                let mut a = current as usize as u64;
+                for sh in (0..16).rev() {
+                    putchar(match ((a >> (sh * 4)) & 0xF) as u8 {
+                        n if n < 10 => b'0' + n,
+                        n => b'a' + n - 10,
+                    });
+                }
+                putchar(b'\n');
+            }
+            // The hardware truth: tp still names the task this CPU
+            // actually executes; the tick's per-task work runs on that.
+            current = crate::arch::cpu::get_thread_id() as *mut Task;
+        }
+    }
+    if current.is_null() {
+        return;
+    }
+
+    // RLIMIT_CPU enforcement (P1 rlimits): CPU seconds beyond the soft
+    // limit earn SIGXCPU once per further second (Linux re-arms it every
+    // second), the hard limit earns SIGKILL. CPU time comes from the
+    // sched entity's sum_exec_runtime (ns). Signal delivery from tick
+    // context follows the posix-timer precedent (timer.rs softirq calls
+    // send_signal directly). Kernel threads and idle carry RLIM_INFINITY
+    // and skip the check entirely.
+    {
+        // INV-SCE-2: the rlimit cgroup-tick check reads the current
+        // task's own fields.
+        let current_t = crate::sched::edges::task_shared(current);
+        let (soft, hard) =
+            current_t.rlimit(crate::process::task::rlimit_res::CPU);
+        if soft != u64::MAX || hard != u64::MAX {
+            let secs = current_t
+                .sched_entity()
+                .sum_exec_runtime
+                .load(core::sync::atomic::Ordering::Acquire)
+                / 1_000_000_000;
+            if hard != u64::MAX && secs >= hard {
+                let _ = crate::signal::send_signal(
+                    crate::sched::edges::task_shared(current).pid() as u32,
+                    crate::signal::Signal::SIGKILL as i32,
+                );
+            } else if soft != u64::MAX && secs >= soft && secs > crate::sched::edges::task_shared(current).cpu_time_last_sigxcpu() {
+                current_t.set_cpu_time_last_sigxcpu(secs);
+                let _ = crate::signal::send_signal(
+                    crate::sched::edges::task_shared(current).pid() as u32,
+                    crate::signal::Signal::SIGXCPU as i32,
+                );
+            }
+        }
+    }
+
+    // ITIMER_VIRTUAL / ITIMER_PROF (P2): CPU-time interval timers fire
+    // against the sched entity's sum_exec_runtime (ns). VIRTUAL counts
+    // only user execution — approximated by the task's own runtime; PROF
+    // would add system time, which the single accounting counter cannot
+    // split, so both track the same total. Delivery follows the
+    // RLIMIT_CPU / posix-timer precedent (send_signal from tick context).
+    // A one-shot (interval==0) disarms after firing.
+    {
+        let current_t = crate::sched::edges::task_shared(current);
+        let se = current_t.sched_entity();
+        let now = se.sum_exec_runtime.load(core::sync::atomic::Ordering::Acquire);
+        let virt_deadline = current_t.itimer_virt[0].load(core::sync::atomic::Ordering::Acquire);
+        if virt_deadline != 0 && now >= virt_deadline {
+            let interval =
+                current_t.itimer_virt[1].load(core::sync::atomic::Ordering::Acquire);
+            let next = if interval != 0 { now + interval } else { 0 };
+            current_t.itimer_virt[0].store(next, core::sync::atomic::Ordering::Release);
+            let _ = crate::signal::send_signal(
+                crate::sched::edges::task_shared(current).pid() as u32,
+                crate::signal::Signal::SIGVTALRM as i32,
+            );
+        }
+        let prof_deadline = current_t.itimer_prof[0].load(core::sync::atomic::Ordering::Acquire);
+        if prof_deadline != 0 && now >= prof_deadline {
+            let interval =
+                current_t.itimer_prof[1].load(core::sync::atomic::Ordering::Acquire);
+            let next = if interval != 0 { now + interval } else { 0 };
+            current_t.itimer_prof[0].store(next, core::sync::atomic::Ordering::Release);
+            let _ = crate::signal::send_signal(
+                crate::sched::edges::task_shared(current).pid() as u32,
+                crate::signal::Signal::SIGPROF as i32,
+            );
+        }
+
+        // POSIX timers on the CPU-time clocks (CLOCK_PROCESS/THREAD_
+        // CPUTIME_ID, LTP timer_settime01/timer_delete01): same accounting
+        // counter, per-timer deadlines in posix_timers; SIGEV_SIGNAL
+        // delivery only (SIGEV_NONE just counts the expiry).
+        // — if the interrupted task holds the lock (mid timer_settime),
+        // spinning for it would self-deadlock the CPU. A skipped check
+        // simply re-runs on the next tick.
+        if let Some(posix_timers) = current_t.posix_timers.try_lock() {
+            for pt in posix_timers.iter() {
+                let deadline = pt.cputime_deadline_ns.load(core::sync::atomic::Ordering::Acquire);
+                if deadline != 0 && now >= deadline {
+                    let interval =
+                        pt.cputime_interval_ns.load(core::sync::atomic::Ordering::Acquire);
+                    let next = if interval != 0 { now + interval } else { 0 };
+                    pt.cputime_deadline_ns.store(next, core::sync::atomic::Ordering::Release);
+                    if pt.sigev_notify != 1 && pt.sigev_signo > 0 {
+                        let _ = crate::signal::send_signal(
+                            crate::sched::edges::task_shared(current).pid() as u32,
+                            pt.sigev_signo,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // RT bandwidth accounting / throttle (batch 8) — runs every tick on
+    // every CPU, before the class-specific work. Per-CPU (the 70th): the
+    // ticking cpu charges ITS OWN rt_rq budget.
+    rt_bandwidth_tick(crate::arch::cpu_id() as u64 as usize, current);
+
+    // cgroup v2 cpu controller (U1b): charge this tick into the current
+    // task's cgroup chain, roll quota periods over / unthrottle, and
+    // force a resched when the chain is (or was) throttled so the CPU
+    // switches away from / reconsiders affected tasks.
+    if crate::sched::cgroup::cgroup_cpu_tick(current) {
+        set_need_resched();
+    }
+
+    // current is this_cpu().current, a valid Task pointer set during CPU
+    // init; null check above; fields of the current CPU's task (INV-SCE-2).
+    {
+        let current = crate::sched::edges::task_shared(current);
+        let policy = current.policy();
+
+        match policy {
+            SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
+                let now = crate::sched::fair::sched_clock();
+
+                // Single GRQ lock acquisition: update vruntime + check
+                // preemption together.  Previously this was two separate
+                // lock/unlock cycles, which doubled the contention window
+                // and caused soft lockups when other CPUs held the lock.
+                let should_resched = {
+                    let mut grq_guard = grq().lock_irqsave_site(grq_site(GRQ_CALLER_TICK, GRQ_STEP_TRY));
+                    // R20-6: see __schedule — only the CPU whose task owns
+                    // the single cfs_rq.curr slot charges through it; every
+                    // CPU charges its own current task exactly once.
+                    if grq_guard.cfs_rq.get_curr() == core::ptr::from_ref(current) as *mut Task {
+                        grq_guard.cfs_rq.update_curr(now);
+                    } else {
+                        let se = crate::sched::edges::task_shared(current).sched_entity();
+                        let delta = se.update_exec_runtime(now);
+                        if delta > 0 {
+                            se.update_vruntime(delta);
+                        }
+                    }
+
+                    // Batch 8: preempt when the CURRENT ACTIVATION has run
+                    // longer than its time slice (Linux check_preempt_tick:
+                    // `if (delta_exec > slice) resched_curr()`). The old
+                    // vruntime-vs-leftmost comparison misjudged unequal
+                    // weights: a heavy task's slice is proportionally
+                    // longer than the time its vruntime needs to overtake
+                    // the leftmost (and vice versa for light tasks).
+                    //
+                    // NOHZ round: the reference guards check_preempt_tick
+                    // with `if (cfs_rq->nr_running > 1)` (entity_tick) — a
+                    // SOLO runnable task is never tick-preempted. The GRQ
+                    // slice check ran unconditionally, so a solo CPU-bound
+                    // task (the lmbench calibration chase) was dequeued,
+                    // requeued and re-picked on EVERY tick: pure churn
+                    // (pick-state writes + sub_preempt_count + the ENQSB
+                    // print storm in the requeue path) that lands inside
+                    // every measured interval.
+                    //
+                    // STRUCTURAL MAPPING: the reference's cfs_rq->
+                    // nr_running INCLUDES the running current (on_rq);
+                    // Rux's timeline count drops it at pick, so
+                    // `reference_count > 1` maps to
+                    // `timeline_count + 1 > 1` = `timeline_count > 0`
+                    // here — at least one OTHER queued CFS task.
+                    if grq_guard.cfs_rq.nr_running() > 0 {
+                        let se = crate::sched::edges::task_shared(current).sched_entity();
+                        let slice_ns = grq_guard.cfs_rq.sched_slice(se);
+                        let sum =
+                            se.sum_exec_runtime.load(core::sync::atomic::Ordering::Acquire);
+                        let prev_sum = se
+                            .prev_sum_exec_runtime
+                            .load(core::sync::atomic::Ordering::Acquire);
+                        sum.saturating_sub(prev_sum) > slice_ns
+                    } else {
+                        false
+                    }
+                }; // grq_guard dropped here
+
+                if should_resched {
+                    set_need_resched();
+                }
+            }
+            SchedPolicy::Rr => {
+                let rt_entity = crate::sched::edges::task_shared(current).rt_entity();
+                let remaining = rt_entity.dec_time_slice();
+                if remaining == 0 {
+                    rt_entity.reset_time_slice();
+                    // R20-1: only rotate a task that is still RUNNING. The
+                    // tick IRQ can land inside two windows where the old
+                    // unconditional set_state(RUNNING)+enqueue corrupted
+                    // state:
+                    //  (a) prepare_to_wait has set INTERRUPTIBLE but
+                    //      schedule() has not run yet — the rotation would
+                    //      resurrect the sleeper onto the runqueue;
+                    //  (b) do_exit has set ZOMBIE (its preempt_disable does
+                    //      NOT block the timer IRQ, only the IRQ-exit
+                    //      preemption point) — the rotation would re-queue
+                    //      an exiting task, letting another CPU pick and
+                    //      resume a zombie.
+                    // current is paused on THIS CPU inside the IRQ, so the
+                    // state read is race-free.
+                    if crate::sched::edges::task_shared(current).state() == TaskState::new(TaskState::RUNNING) {
+                        let mut grq_guard = grq().lock_irqsave_site(grq_site(GRQ_CALLER_TICK, GRQ_STEP_TRY));
+                        // R39: propagate the insert result and pair the
+                        // grq.nr_running count. The rotation links a RUNNING
+                        // task that __schedule will then NOT re-count (its
+                        // on_rq guard skips the insert, so the fetch_add
+                        // there never fires) — every RR rotation leaked one
+                        // count from the atomic, drift that any future
+                        // reader of grq.nr_running would inherit.
+                        if grq_guard.rt_rq.enqueue(core::ptr::from_ref(current) as *mut Task, false) {
+                            grq_guard.nr_running.fetch_add(
+                                1,
+                                core::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        set_need_resched(); // Set before dropping lock to prevent lost wake-up
+                        drop(grq_guard);
+                    }
+                }
+            }
+            SchedPolicy::Fifo => {
+                // FIFO: no time slice management
+            }
+            SchedPolicy::Deadline => {
+                let now = crate::sched::fair::sched_clock();
+                let dl_entity = crate::sched::edges::task_shared(current).dl_entity();
+                let delta = now - dl_entity.exec_start.load(core::sync::atomic::Ordering::Relaxed);
+                dl_entity.exec_start.store(now, core::sync::atomic::Ordering::Release);
+                if !dl_entity.consume_runtime(delta) {
+                    // Batch 8 (CBS): budget exhausted — throttle (state left
+                    // INTERRUPTIBLE, replenish timer armed at the deadline)
+                    // and leave the CPU to lower classes.
+                    dl_throttle(crate::sched::edges::task_mut(core::ptr::from_ref(current) as *mut Task));
+                    set_need_resched();
+                }
+            }
+        }
+    }
 }
 
 // ==================== Context Switch ====================
@@ -10448,14 +10778,73 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
                     // counter desync / never-picked-at-all). The two
                     // heals above fix their own faces; this keeps
                     // ANY residual shape visible at 1 Hz. Rate-capped.
+                    //
+                    // SCRIBBLE-HUNT GATE (2026-11-29): the not-traced
+                    // arm used `ago = u64::MAX > 200`, which passes
+                    // unconditionally for every task the 32-slot
+                    // pick-trace side table never recorded — and the
+                    // table claims slots only while free slots exist,
+                    // so every late-boot task (the pbench p5f child)
+                    // is permanently "trace=none". Combined with the
+                    // ping-pong's routine off-cpu+RUNNING+linked
+                    // moments (parked -> woken -> awaiting pick, or
+                    // slice-expired -> awaiting repick), the census
+                    // printed a false STRAND-ID on every stock board
+                    // (captured: the "victim" logged 2400 wait-parks
+                    // at a 13 ms cadence across the very window it was
+                    // reported frozen in, and p5f wall time shows no
+                    // correlation with the print count). The not-traced
+                    // arm now requires the task's exec clock to be
+                    // FROZEN across sweeps (the same freeze test the
+                    // RUNQ-STRAND census applies): a genuinely
+                    // never-picked task freezes; a ping-pong peer
+                    // advances within one 13 ms cycle and stays
+                    // silent. Traced tasks keep the ago>200 test (the
+                    // slot stamps every pick and switch-in).
                     static SID_N: core::sync::atomic::AtomicU32 =
                         core::sync::atomic::AtomicU32::new(0);
+                    static SID_EXEC: [core::sync::atomic::AtomicU64; 16] =
+                        [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+                    static SID_SLOT: [core::sync::atomic::AtomicUsize; 16] =
+                        [const { core::sync::atomic::AtomicUsize::new(0) }; 16];
                     if SID_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
                         let (ago, traced) = match crate::sched::sched::pick_trace_peek(task) {
                             Some((_, a)) => (a, true),
                             None => (u64::MAX, false),
                         };
-                        if ago > 200 && npending < 8 {
+                        let exec_now = tk
+                            .sched_entity()
+                            .sum_exec_runtime
+                            .load(core::sync::atomic::Ordering::Relaxed);
+                        let mut frozen_since_prev = true;
+                        if !traced {
+                            // Find-or-claim this task's slot; compare the
+                            // exec clock against the PREVIOUS sweep.
+                            let mut slot: Option<usize> = None;
+                            for (i, s) in SID_SLOT.iter().enumerate() {
+                                let v = s.load(core::sync::atomic::Ordering::Acquire);
+                                if v == task as usize {
+                                    slot = Some(i);
+                                    break;
+                                }
+                                if v == 0 && slot.is_none() {
+                                    slot = Some(i);
+                                }
+                            }
+                            if let Some(i) = slot {
+                                let s = &SID_SLOT[i];
+                                if s.load(core::sync::atomic::Ordering::Acquire) != task as usize {
+                                    s.store(task as usize, core::sync::atomic::Ordering::Release);
+                                    SID_EXEC[i].store(exec_now, core::sync::atomic::Ordering::Release);
+                                    frozen_since_prev = false; // first sight: observe, don't print
+                                } else {
+                                    let prev = SID_EXEC[i].load(core::sync::atomic::Ordering::Acquire);
+                                    SID_EXEC[i].store(exec_now, core::sync::atomic::Ordering::Release);
+                                    frozen_since_prev = prev == exec_now;
+                                }
+                            }
+                        }
+                        if ago > 200 && frozen_since_prev && npending < 8 {
                             let q = crate::sched::edges::task_ownership_qword(task);
                             let cb = tk.comm();
                             let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
