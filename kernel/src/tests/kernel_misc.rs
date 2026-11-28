@@ -17,6 +17,7 @@
 //! that panics by contract (panic_policy::apply, debug::bug::bug), and
 //! sysrq's destructive triggers.
 
+use alloc::sync::Arc;
 use core::sync::atomic::AtomicBool;
 
 pub fn test_kernel_misc() {
@@ -166,4 +167,57 @@ pub fn test_kernel_misc() {
     let _ = crate::panic_policy::PanicPolicy::parse("");
     let _ = crate::panic_policy::PanicPolicy::current();
     crate::test_assert!(true, "panic-policy: parser arms ran");
+
+    // ---- syscost accounting + report render (debug side, cold path) --------
+    crate::perf::note_tick(0x2000, 1, 2); // a kern-mode sample for the ring
+    crate::debug::syscost::note_errno(999, -38, 0, 0);
+    crate::debug::syscost::note_read_eagain(&zero_file());
+    crate::debug::syscost::note_read_eof(&zero_file());
+    crate::test_assert!(true, "syscost: note arms ran");
+    crate::debug::syscost::dump(); // full report render (console)
+    crate::test_assert!(true, "syscost: dump rendered");
+
+    // ---- FIFO peer registry + POSIX open semantics (kernel side) -----------
+    // O_WRONLY|O_NONBLOCK with no reader -> ENXIO (do this BEFORE any
+    // reader exists).
+    let peer = crate::fs::fifo::peer_for(0xF1F0, 1);
+    let enxio = crate::fs::fifo::fifo_open_file(&peer, crate::fs::file::FileFlags::O_WRONLY | crate::fs::file::FileFlags::O_NONBLOCK);
+    crate::test_assert!(enxio.is_err(), "fifo: WRONBLOCK no reader -> ENXIO");
+    // O_RDWR opens immediately and bumps both counters.
+    let rw = crate::fs::fifo::fifo_open_file(&peer, crate::fs::file::FileFlags::O_RDWR);
+    crate::test_assert!(rw.is_ok(), "fifo: O_RDWR opens immediately");
+    crate::test_assert!(peer.readers() == 1 && peer.writers() == 1,
+        "fifo: O_RDWR bumps both counts");
+    // O_RDONLY|O_NONBLOCK succeeds (counters now 2/1).
+    let ro = crate::fs::fifo::fifo_open_file(&peer, crate::fs::file::FileFlags::O_RDONLY | crate::fs::file::FileFlags::O_NONBLOCK);
+    crate::test_assert!(ro.is_ok(), "fifo: RDNONBLOCK opens immediately");
+    crate::test_assert!(peer.readers() == 2, "fifo: reader count 2");
+    // peer_for is a registry: the same inode hands back the SAME peer.
+    let again = crate::fs::fifo::peer_for(0xF1F0, 1);
+    crate::test_assert!(Arc::ptr_eq(&peer, &again), "fifo: registry identity");
+    // Close through the FIFO_OPS close slot (the per-open Arc is
+    // consumed there, the counters drop back).
+    if let Ok(mut f) = ro {
+        if let Some(file) = Arc::get_mut(&mut f) {
+            let _ = file.close();
+        }
+    }
+    if let Ok(mut f) = rw {
+        if let Some(file) = Arc::get_mut(&mut f) {
+            let _ = file.close();
+        }
+    }
+    crate::test_assert!(peer.readers() == 0 && peer.writers() == 0,
+        "fifo: close via ops drops the counters");
+    crate::fs::fifo::forget(0xF1F0, 1);
+    crate::test_assert!(true, "fifo: close + forget ran");
+}
+
+/// A shared no-op File for the syscost read notes (they only touch the
+/// file's counters/identity).
+fn zero_file() -> alloc::sync::Arc<crate::fs::File> {
+    let f = alloc::sync::Arc::new(crate::fs::File::new(
+        crate::fs::file::FileFlags::new(crate::fs::file::FileFlags::O_RDONLY),
+    ));
+    f
 }
