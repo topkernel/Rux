@@ -362,6 +362,7 @@ pub fn set_cad_immediate(on: bool) {
 
 // Repatriated from the root audited unsafe file (unsafe-home2): fully
 // safe over the arch outb edge (INV-SYSC-4 note carried; verbatim).
+#[cfg(feature = "x86_64")]
 pub fn x86_reboot_pulse() {
     // INV-SYSC-4 note — the two reset-port writes; reached only
     // behind the CAP_SYS_BOOT gate in sys_reboot. arch::cpu outb

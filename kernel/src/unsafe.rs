@@ -203,8 +203,6 @@ pub fn x86_panic_reset() {
     }
 }
 
-#[cfg(feature = "x86_64")]
-
 #[cfg(feature = "riscv64")]
 pub fn sbi_shutdown_ecall() {
     // SAFETY: INV-SYSC-4 — privileged SBI ecall; reached only after the
