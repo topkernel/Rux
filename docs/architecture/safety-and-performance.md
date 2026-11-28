@@ -291,6 +291,60 @@ the user-return repair acts on the cpu word at the same provably-safe
 boundary. Gates on this tree: riscv64 unit suite 1792/1792, x86_64
 unit suite 1711/1711 (kernel_hz=100), tri-arch builds rc=0.
 
+### Regression-class ELIMINATED: the tick-accounting collateral of the
+same sweep, and the diagnostic wild-store it exposed (scribble-hunt,
+2026-11-29)
+
+The 385eddfab deletion swept out a contiguous tail region of
+scheduler_tick that was NOT keyed on the per-task count: the tick-side
+accounting engine itself (CFS update_curr + the check_preempt_tick
+slice test, RR slice rotation, Deadline CBS throttle, RT bandwidth
+tick, cgroup v2 cpu tick, RLIMIT_CPU/ITIMER/POSIX-CPUTIME delivery,
+and the freed-slot TICK-GHOST lane). Nothing could tick-preempt a
+running task any more: its sum_exec_runtime/vruntime froze at pick
+(board census: MONOPOLIST act=0ms forever, RUNQ-STRAND vr/ts frozen,
+need_resched stuck at 0 while rip advanced), so any runnable task left
+linked against a busy incumbent with no further wake events stranded
+forever — the fsperf p5e hand-off face (STRAND-ID spam, board wedge at
+p5e on every uninstrumented stock-probe boot of post-series tip;
+first-bad is 385eddfab by content: 8aa99950e still carries the block,
+385eddfab deletes it, the intermediate series commits do not build).
+Restored verbatim from 385eddfab^; the block compiles against the
+current edges unchanged.
+
+The same hunt closed the second producer the fsperf lane handed over
+(the "wild store into a freed heap lock" face): the schedtrace
+unix_wait_round park diagnostic derived the owning socket as
+queue - offset_of!(UnixSocket, wait_queue), valid only for wait_queue
+parks — the send path parks on the TARGET's peer_wait (offset 0x208
+vs 0x1d0), so the derived pointer sat 0x38 bytes past the object and
+the spinlock the diagnostic then ACQUIRED was &RecvQueue.charge
+(obj+0xf8). The captured DEADLOCK line's locked=0xf8 was the
+queued-bytes charge (248 bytes pending), never a lock word; on an
+empty queue the same code wrote held_word/0 INTO the charge counter —
+a genuine wild store into a live kernel object corrupting queue room
+accounting, and on a nonempty queue a permanent non-preemptible spin
+(the monopolist that stranded the cpu0-pinned peer). The print now
+names the queue address and the lock-free waiter hint: no derived
+deref, no data-path lock from a diagnostic. This is the
+instrumentation-must-not-distort class: a hunt probe held the same
+locking protocol as the data path through a mis-derived pointer.
+
+Census honesty rode along: the 1 Hz STRAND-ID scan's not-traced arm
+(ago = u64::MAX for any task the 32-slot pick-trace side table never
+recorded) printed false strand rows for the healthy p5f child on every
+board; it now requires the exec clock to be frozen across sweeps (the
+RUNQ-STRAND freeze test).
+
+Acceptance (same rig as the fsperf wedged runs, stock probe = the
+wedge-inducing amplifier shape, q35 KVM smp2/2G): 8/8 boards complete
+PBENCH DONE rc=0 (5 uninstrumented + 3 with fuxstuck+schedtrace), zero
+DEADLOCK and zero STRAND-ID signatures; pre-fix tip wedged 1/1
+uninstrumented and carried the charge-lock DEADLOCK face under
+schedtrace. Gates on the final tree: x86_64 release rc=0, riscv64
+build rc=0, aarch64 build rc=0, riscv64 unit suite all-pass (private
+rootfs), mainline unsafe gate rc=0.
+
 
 
 ## 3. Performance, measured (each fast path IS a safe path)
