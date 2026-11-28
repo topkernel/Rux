@@ -384,7 +384,7 @@ tracepoints! {
     /// campaign). kind: 0=create 1=write_at 2=close 3=unlink. ns = the
     /// operation's wall time in nanoseconds (read_time ticks x 100).
     /// Armed only by trace_event=tmpfsop; zero cost otherwise.
-    EVENT_TMPOP / tmpop_fmt / trace_tmpop : "rux", "tmpfsop", 1,
+    EVENT_TMPOP / tmpop_fmt / trace_tmpop : "rux", "tmpfsop", 100,
     print: "\"kind=%ld ino=%lu bytes=%lu ns=%lu\", REC->kind, REC->ino, REC->bytes, REC->ns",
     fields: "\tfield:long kind;\toffset:8;\tsize:8;\tsigned:1;\n\
              \tfield:unsigned long ino;\toffset:16;\tsize:8;\tsigned:0;\n\
@@ -404,7 +404,7 @@ tracepoints! {
     /// 2=create (fs create callback done), 3=install (fd installed).
     /// ns = cumulative since open entry. Armed only via
     /// trace_event=openpath; zero cost otherwise.
-    EVENT_OPENPATH / openpath_fmt / trace_openpath : "rux", "openpath", 1,
+    EVENT_OPENPATH / openpath_fmt / trace_openpath : "rux", "openpath", 101,
     print: "\"stage=%ld creat=%lu ns=%lu\", REC->stage, REC->creat, REC->ns",
     fields: "\tfield:long stage;\toffset:8;\tsize:8;\tsigned:1;\n\
              \tfield:unsigned long creat;\toffset:16;\tsize:8;\tsigned:0;\n\

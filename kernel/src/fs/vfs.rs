@@ -5354,6 +5354,11 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
                     return Err(errno::Errno::FileExists.as_neg_i32());
                 }
                 let inode = vpath.inode.ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
+                crate::trace::trace_openpath(
+                    1,
+                    if o_creat { 1 } else { 0 },
+                    (crate::drivers::timer::read_time() - op_t0) / 10,
+                );
                 // Deferred mount-ro gate (see the header comment): a
                 // write-intent open of an EXISTING file fails EROFS on a
                 // read-only mount ONLY for regular files (the LTP
@@ -5490,6 +5495,11 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
                     inherit_setgid_dir_gid(&parent_inode, &new_inode);
                     vfs_dir_epoch_bump();
                     parent_inode.dir_mut_gen_bump();
+                    crate::trace::trace_openpath(
+                        2,
+                        1,
+                        (crate::drivers::timer::read_time() - op_t0) / 10,
+                    );
                     new_inode
                 };
                 // Cache new dentry (replace stale/negative dentry)

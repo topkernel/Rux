@@ -1863,3 +1863,29 @@ Also this round: the trace event id collision was found and fixed
 (tmpfsop/openpath shared id 1 with sys_enter — render_record resolved
 every record to sys_enter, which is why the first dump read as 189
 sys_enter lines and zero tmpfsop lines). ids now 100/101.
+
+## Stage decomposition (2026-11-29, rux:openpath first data): resolve is free — create callback 21 µs + inode/install 21 µs
+
+The corrected ids fixed the dump: 300 open(O_CREAT) events with
+per-stage cumulative time (units: µs — the /10 in the trace call
+converts read_time ticks; the ns field name is a misnomer to fix in a
+follow-up). Per-open cumulative medians:
+
+- resolve done (stage 0): **0 ns** — the user-path copy and join are
+  free (absolute-path fast arm).
+- create callback done (stage 2): **21 µs** — the whole
+  lookup-miss → parent scan → ext4_create (journal handle + balloc +
+  dir insert) + new File + set_inode block.
+- installed (stage 3): **42 µs** — the post-create half (make_inode +
+  inode_open_register + set_dentry + ops resolve + fdtable
+  install_lowest_fd) costs the same as the create callback.
+
+So the 67 µs open(O_CREAT) splits into two equal 21 µs halves (plus
+overhead), and the reference guest does the whole thing in ~5 µs. The
+next lever is inside those halves: the create half (journal handle
+start/stop per create is the known-heavy shape — the reference batches
+directory ops into one running transaction) and the install half
+(File::new's 14 field inits + inode_open_register + fdtable install).
+Note: the ns field name in the tmpfsop/openpath formats is a misnomer
+(currently µs) — fix alongside the stage-1 gap (the lookup-done stamp
+only fires for the found-file arm; the O_CREAT-miss arm skips it).
