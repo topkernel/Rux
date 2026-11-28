@@ -114,6 +114,23 @@ pub fn lookup(pc: u64) -> Option<(&'static str, u64, u64)> {
     if size > 0 && pc >= addr.saturating_add(size) {
         return None;
     }
+    // A ZERO-SIZE symbol claims nothing by itself: it spans only up to
+    // the next table entry (kallsyms contiguity). Without this bound a
+    // size-0 entry that happens to sort below the pc — an assembly
+    // label like __boot_page_tables_end, or the table's LAST entry —
+    // "resolved" any higher address, so junk frame values (heap
+    // pointers, small integers) symbolized as a real symbol. Observed
+    // live on x86_64 (dbg-gaps GAP-4): a direct-map frame value
+    // 0xffff88807ca20000 printed as __boot_page_tables_end, and any
+    // value above the table's end matched the last entry.
+    if size == 0 {
+        match INDEX.get(idx + 1) {
+            Some(next) if pc < next.1 => {}
+            Some(_) => return None,
+            // The table's last entry with size 0 claims nothing.
+            None => return None,
+        }
+    }
     Some((name, addr, size))
 }
 

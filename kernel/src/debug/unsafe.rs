@@ -245,7 +245,14 @@ pub(crate) fn raw_ref<T>(p: *const T) -> &'static T {
 
 /// The current frame-pointer register (`s0`/`rbp`/`x29`), raw read
 /// (INV-FOR-4: pure register read, nomem/nostack).
-#[inline]
+///
+/// inline(always) is LOAD-BEARING on x86_64 (see
+/// backtrace::current_frame_pointer): the asm must execute in the
+/// CAPTURE SITE's frame, or `mov rbp` returns this helper's own frame
+/// base — a stack address the next call overwrites. riscv64/aarch64
+/// are register-reads of callee-saved s0/x29 (the caller's frame
+/// pointer) either way.
+#[inline(always)]
 pub(crate) fn fp_read_raw() -> u64 {
     let fp: u64;
     #[cfg(feature = "riscv64")]
@@ -265,8 +272,9 @@ pub(crate) fn fp_read_raw() -> u64 {
 }
 
 /// The calling function's return address, raw read (INV-FOR-4; on
-/// x86_64 `[rbp+8]` — frame pointers are forced on).
-#[inline]
+/// x86_64 `[rbp+8]` — frame pointers are forced on). inline(always)
+/// for the same frame-context reason as [`fp_read_raw`].
+#[inline(always)]
 pub(crate) fn caller_ra_read_raw() -> u64 {
     let ra: u64;
     #[cfg(feature = "riscv64")]

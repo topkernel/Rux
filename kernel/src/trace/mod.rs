@@ -4120,8 +4120,19 @@ fn free_flags_text(flags: u32) -> String {
 /// GlobalAlloc impl itself). The skip table names every frame the walk
 /// can legitimately pass through while still inside the allocator; the
 /// first frame resolving elsewhere is the allocating kernel function —
-/// the address the heap-leak hunt needs. Falls back to the first
-/// non-zero frame when nothing resolves (early boot, no table).
+/// the address the heap-leak hunt needs.
+///
+/// GAP-4 filter (dbg-gaps, 2026-11-28): a frame is a candidate ONLY
+/// when the symbol table resolves it (a real kernel-text symbol, with
+/// ksyms::lookup's zero-size contiguity bound so an assembly label or
+/// the table tail cannot "resolve" a junk value). A frame walk that
+/// yields nothing resolvable returns 0 — `call_site=0x0`, the honest
+/// no-origin answer (the former behavior fell back to the FIRST
+/// NON-ZERO frame, so junk walk values like 0x400 / 0x1000 / a direct-
+/// map heap pointer printed verbatim or wrapped onto
+/// __boot_page_tables_end on x86_64). The resolution happens once per
+/// DISTINCT frame through the verdict cache below; record-time cost on
+/// the armed path is two relaxed loads per frame.
 pub fn alloc_call_site(frames: &[u64]) -> u64 {
     // One pass, two candidates: the best origin is a frame in the
     // kernel's own rux:: namespace (trait impls render as "<rux::...")
@@ -4149,8 +4160,8 @@ pub fn alloc_call_site(frames: &[u64]) -> u64 {
         if f == 0 {
             break;
         }
-        let (is_plumb, is_rux) = plumbing_verdict(f);
-        if is_plumb {
+        let (skip, is_rux) = plumbing_verdict(f);
+        if skip {
             continue;
         }
         if is_rux {
@@ -4160,19 +4171,21 @@ pub fn alloc_call_site(frames: &[u64]) -> u64 {
             fallback = f;
         }
     }
-    if fallback != 0 {
-        return fallback;
-    }
-    frames.iter().copied().find(|&f| f != 0).unwrap_or(0)
+    fallback
 }
 
 /// Direct-mapped per-frame verdict cache for [`alloc_call_site`]:
-/// key = the frame address, value = (plumbing?, rux?). 512 slots alias
+/// key = the frame address, value = (skip?, rux?). 512 slots alias
 /// by address bits — an alias recompute is correct, just cold. The
 /// shim frames repeat on every allocation, so steady-state hit rate is
 /// near 100% and the per-event cost drops to two relaxed loads per
 /// frame. Invalid entries carry key 0 (frame addresses are never 0 —
 /// the walk's own terminator).
+///
+/// `skip` = the frame is allocator plumbing OR does not resolve to a
+/// kernel-text symbol (the GAP-4 filter: unresolved frames are never
+/// candidates — they used to leak through as call_site junk on
+/// x86_64). `rux` is only meaningful when `skip` is false.
 fn plumbing_verdict(f: u64) -> (bool, bool) {
     use core::sync::atomic::Ordering::Relaxed;
     const N: usize = 512;
@@ -4190,9 +4203,9 @@ fn plumbing_verdict(f: u64) -> (bool, bool) {
     // Cold path (first sight of this frame): resolve + classify once.
     // SAFETY-free: ksyms::lookup is a plain sorted-table search.
     let verdict = match crate::debug::ksyms::lookup(f) {
-        Some((name, _, _)) => {
+        Some((name, _, _)) if !name.is_empty() => {
             let is_rux = name.starts_with("rux::") || name.starts_with("<rux::");
-            let mut plumb = name.contains("mm::buddy_allocator")
+            let plumb = name.contains("mm::buddy_allocator")
                 || name.contains("mm::small_alloc")
                 || name.contains("debug::memwatch")
                 || name.contains("debug::backtrace")
@@ -4207,15 +4220,10 @@ fn plumbing_verdict(f: u64) -> (bool, bool) {
                 || name.contains("alloc::fmt")
                 || name.contains("alloc::collections")
                 || name.contains("alloc::sync");
-            // An unresolved name ("" — symbol table gap) is NOT
-            // plumbing; the caller treats it via the rux/fallback arms
-            // exactly as the pre-cache walk did.
-            if name.is_empty() {
-                plumb = false;
-            }
             (plumb, is_rux)
         }
-        None => (false, false),
+        // Unresolved or blank-named frames: not candidates (GAP-4).
+        _ => (true, false),
     };
     // Publish key LAST (readers treat a stale key as miss and
     // recompute; a key published before its values would be a
