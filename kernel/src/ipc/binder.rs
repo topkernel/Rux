@@ -51,6 +51,7 @@
 //! by binder_close — the io_uring ring lifetime model.
 
 #![forbid(unsafe_code)]
+use crate::ipc::edges::pt_walk;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -4570,7 +4571,7 @@ fn stall_thread_line(
 // probe_leaf walk they build on) moved wholesale into the audited ipc
 // edges file (ipc/unsafe.rs) by the 2026-11-27 consolidation;
 // INV-BINDER-ENTRYFRAME / -PROBE / -STACKWIN contracts live there now.
-use crate::ipc::edges::{entry_frame, entry_frame_sp, probe_leaf, probe_u32, probe_u64, stack_word};
+use crate::ipc::edges::{entry_frame, entry_frame_sp, probe_u32, probe_u64, stack_word};
 #[cfg(feature = "x86_64")]
 use crate::ipc::edges::entry_frame_futex_x86;
 
@@ -13747,3 +13748,15 @@ pub fn binder_dfx_dump() {
 // next allocation — sweep_stale_async treats txn==None && reply_done as
 // "reclaim NOW (no grace)", so a stale marker handed the block to a third
 // transaction while the second was still being processed.
+
+// Repatriated from the audited ipc edges file (unsafe-home2): the
+// diagnostic leaf walk (INV-BINDER-PROBE) is fully safe over pt_walk;
+// it rejoins the binder probe family it serves. Verbatim body.
+
+/// Diagnostic leaf walk: (ppn, pte-bits) of the mapping at `va` in the
+/// target's live user page tables. INV-BINDER-PROBE: read-only, the one
+/// audited walk span all probes build on.
+#[inline]
+pub fn probe_leaf(root: u64, va: u64) -> Option<(u64, u64)> {
+    pt_walk(root, va)
+}

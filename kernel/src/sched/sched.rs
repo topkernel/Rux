@@ -26,6 +26,10 @@
 //! practice in OS kernel development.
 #![forbid(unsafe_code)]
 
+// unsafe-home2 repatriation imports: the returned boot helpers address
+// the floor's GRQ/idle-storage statics (pub(crate) since the move).
+use crate::sched::edges::{GRQ_READY, IDLE_TASK_STORAGES, __secondary_idle_tasks};
+
 use crate::errno;
 use crate::process::task::{Task, TaskState, SchedPolicy, Pid, PICK_LIVE, PICK_PICKED};
 use crate::arch;
@@ -819,7 +823,7 @@ pub fn grq_dump_holder(why: &str) {
     // grq-source-fix: the holder is DERIVED from the lock word (the
     // single authority — owner-in-word). Before sched init there is no
     // word to read; the site stamps alone still name the participants.
-    let holder = if crate::sched::edges::grq_is_ready() {
+    let holder = if crate::sched::sched::grq_is_ready() {
         // SAFETY: GRQ_READY checked; read-only lock word access.
         grq().lock.holder_cpu()
     } else {
@@ -1000,7 +1004,7 @@ pub fn grq_wedge_inject() -> bool {
 /// deferred wake.
 #[inline]
 pub fn grq_held_here() -> bool {
-    if !crate::sched::edges::grq_is_ready() {
+    if !crate::sched::sched::grq_is_ready() {
         return false;
     }
     let cpu = crate::arch::cpu_id() as usize;
@@ -1013,9 +1017,9 @@ fn grq_init() {
     // INV-SCE-3 (edges): the claim CAS takes the single-initializer
     // role; the staged value publishes with the Release every
     // edges::grq_ref()/grq_mut() reader gates on.
-    if crate::sched::edges::grq_claim_init() {
+    if crate::sched::sched::grq_claim_init() {
         // Another CPU is initializing; spin until done
-        while !crate::sched::edges::grq_is_ready() {
+        while !crate::sched::sched::grq_is_ready() {
             core::hint::spin_loop();
         }
         return;
@@ -1041,12 +1045,12 @@ fn grq_init() {
     // heads at their final address. Still on the claim-winning path
     // (INV-SCE-3 writer side, pre-publish).
     crate::sched::edges::grq_mut().rt_rq.init();
-    crate::sched::edges::grq_publish_init();
+    crate::sched::sched::grq_publish_init();
 }
 
 /// Get a shared reference to GRQ.
 fn grq() -> &'static GlobalRunQueue {
-    if !crate::sched::edges::grq_is_ready() {
+    if !crate::sched::sched::grq_is_ready() {
         panic!("GRQ accessed before initialization");
     }
     crate::sched::edges::grq_ref()
@@ -1159,7 +1163,7 @@ pub fn kernel_task_ptr_range_ok(p: *const u8) -> bool {
     if a >= init_lo && a < init_lo + core::mem::size_of::<crate::process::task::Task>() {
         return true;
     }
-    let idle_lo = crate::sched::edges::idle_task_storage_base();
+    let idle_lo = crate::sched::sched::idle_task_storage_base();
     let idle_span = core::mem::size_of::<crate::process::task::Task>() * MAX_CPUS;
     a >= idle_lo && a < idle_lo + idle_span
 }
@@ -1222,7 +1226,7 @@ pub fn report_poisoned_rq_entry(cpu: usize, raw: usize) {
 /// Scribble hunter (rux:scribble (retired dfx=scribble)): trylock the GRQ for the diagnostic
 /// consistency scan. None when uninitialized or currently held.
 pub fn try_grq_lock() -> Option<GrqGuard<'static>> {
-    if !crate::sched::edges::grq_is_ready() {
+    if !crate::sched::sched::grq_is_ready() {
         return None;
     }
     // SAFETY: guarded by GRQ_READY above.
@@ -2345,7 +2349,7 @@ pub fn cond_resched() {
 /// boot guard keeps pre-grq_init ticks periodic (grq() panics before
 /// grq_init).
 pub fn sched_can_stop_tick() -> bool {
-    if !crate::sched::edges::grq_is_ready() {
+    if !crate::sched::sched::grq_is_ready() {
         return false;
     }
     let g = grq();
@@ -3720,7 +3724,7 @@ pub fn schedule() {
 /// arms (x86_64 + riscv64 twins).
 pub fn terminal_release_grq_if_held() {
     let cpu = crate::arch::cpu_id() as usize;
-    if !crate::sched::edges::grq_is_ready() {
+    if !crate::sched::sched::grq_is_ready() {
         return;
     }
     // SAFETY: GRQ_READY checked. held_by reads the word read-only; only
@@ -11243,4 +11247,56 @@ pub fn cpu_idle_loop() -> ! {
             grq().clear_idle(cpu_id);
         }
     }
+}
+
+// Repatriated from the audited sched edges file (unsafe-home2): fully
+// safe accessors and boot helpers (INV-SCE-3 GRQ readiness CAS family,
+// INV-SCE-4 address-of-only base helpers, INV-SCE-7 GRQ-held RT linkage
+// wrappers over list.rs's safe API, RB-tree safe accessors). Bodies
+// verbatim; the floor keeps the statics (widened pub(crate)) and every
+// genuinely-unsafe surgery body.
+
+/// Base address of the whole idle-task storage array (INV-SCE-4):
+/// address arithmetic only, for the kernel-pointer range check that
+/// admits the static Task storages (never their contents).
+#[inline]
+pub fn idle_task_storage_base() -> usize {
+    // INV-SCE-4 — only the static's address is taken (no access) — safe.
+    core::ptr::addr_of!(IDLE_TASK_STORAGES) as usize
+}
+
+
+/// Has the GRQ completed its one-time initialization?
+#[inline]
+pub fn grq_is_ready() -> bool {
+    GRQ_READY.load(core::sync::atomic::Ordering::Acquire)
+}
+
+
+/// The initializing CPU's claim flag for the one-time GRQ setup:
+/// `false` when this call won the CAS and must stage + publish.
+pub fn grq_claim_init() -> bool {
+    GRQ_READY.compare_exchange(
+        false,
+        true,
+        core::sync::atomic::Ordering::AcqRel,
+        core::sync::atomic::Ordering::Acquire,
+    )
+    .is_err()
+}
+
+
+/// Publish the staged GRQ (INV-SCE-3): the Release store that lets
+/// every `grq_ref`/`grq_mut` reader observe the staged value. Also the
+/// spinner's exit condition.
+pub fn grq_publish_init() {
+    GRQ_READY.store(true, core::sync::atomic::Ordering::Release);
+}
+
+
+/// The table's base address (boot.S linkage reads it by symbol; the
+/// physmap base math must match the linker script).
+pub fn secondary_idle_table_base() -> usize {
+    // INV-SCE-4: address-of only, no access — safe.
+    core::ptr::addr_of!(__secondary_idle_tasks) as usize
 }

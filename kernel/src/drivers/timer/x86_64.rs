@@ -450,7 +450,7 @@ pub fn init() {
     // Ports 0x40/0x43 are the fixed 8254 channel-0 data and
     // mode/command registers; the programming sequence crosses the
     // audited INV-DRV-PIT edge.
-    crate::drivers::edges::pit_program_ch0(divisor);
+    pit_program_ch0(divisor);
 }
 
 /// Arm the LAPIC timer in one-shot mode at the absolute nominal-domain
@@ -630,4 +630,24 @@ pub fn timer_interrupt_handler() -> u64 {
         );
     }
     advanced
+}
+
+// Repatriated from the audited drivers edges file (unsafe-home2): the
+// 8254 channel-0 programming sequence is fully safe over the arch outb
+// edge (INV-DRV-CSR note carried). Verbatim body.
+
+/// The 8254 PIT channel-0 programming sequence (ports 0x40/0x43 are
+/// the fixed data and mode/command registers).
+#[cfg(feature = "x86_64")]
+pub fn pit_program_ch0(divisor: u16) {
+    use crate::arch::cpu::io_wait;
+    use crate::drivers::timer::x86_64::{PIT_CH0_DATA, PIT_CH0_MODE3_BIN, PIT_MODE_CMD};
+    // INV-DRV-CSR note — the standard 8254 channel-0 square-wave
+    // programming sequence. arch::cpu::outb/io_wait carry their own
+    // internal unsafe (arch lane); this whole sequence is safe code.
+    crate::arch::cpu::outb(PIT_MODE_CMD, PIT_CH0_MODE3_BIN);
+    io_wait();
+    crate::arch::cpu::outb(PIT_CH0_DATA, (divisor & 0xff) as u8);
+    io_wait();
+    crate::arch::cpu::outb(PIT_CH0_DATA, (divisor >> 8) as u8);
 }

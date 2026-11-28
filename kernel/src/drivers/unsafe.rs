@@ -304,22 +304,6 @@ pub fn msr_write(msr: u32, v: u64) {
     unsafe { crate::arch::cpu::wrmsr(msr, v) }
 }
 
-/// The 8254 PIT channel-0 programming sequence (ports 0x40/0x43 are
-/// the fixed data and mode/command registers).
-#[cfg(feature = "x86_64")]
-pub fn pit_program_ch0(divisor: u16) {
-    use crate::arch::cpu::io_wait;
-    use crate::drivers::timer::x86_64::{PIT_CH0_DATA, PIT_CH0_MODE3_BIN, PIT_MODE_CMD};
-    // INV-DRV-CSR note — the standard 8254 channel-0 square-wave
-    // programming sequence. arch::cpu::outb/io_wait carry their own
-    // internal unsafe (arch lane); this whole sequence is safe code.
-    crate::arch::cpu::outb(PIT_MODE_CMD, PIT_CH0_MODE3_BIN);
-    io_wait();
-    crate::arch::cpu::outb(PIT_CH0_DATA, (divisor & 0xff) as u8);
-    io_wait();
-    crate::arch::cpu::outb(PIT_CH0_DATA, (divisor >> 8) as u8);
-}
-
 // ===========================================================================
 // INV-DRV-TLB / INV-DRV-SBI / INV-DRV-MAP / INV-DRV-TASKLET
 // ===========================================================================

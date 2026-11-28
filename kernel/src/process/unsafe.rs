@@ -266,27 +266,6 @@ pub fn read_volatile_u64(addr: *const u64) -> u64 {
     unsafe { core::ptr::read_volatile(addr) }
 }
 
-/// The user program counter of a trap frame (arch word, cfg-split).
-///
-/// INV-PROC-PTRD-1: `pr` is a shared read view of a live task's own
-/// trap frame (from `Task::pt_regs_ref`); reading the arch's user-PC
-/// word is a plain load of a `Copy` register struct.
-#[inline]
-pub fn pt_user_pc(pr: &crate::arch::pt_regs::PtRegs) -> u64 {
-    #[cfg(feature = "x86_64")]
-    {
-        pr.rip
-    }
-    #[cfg(feature = "riscv64")]
-    {
-        pr.epc
-    }
-    #[cfg(feature = "aarch64")]
-    {
-        pr.pc
-    }
-}
-
 /// The running task's current jbd2 journal handle, if it owns one.
 ///
 /// INV-PROC-JOURNAL-1: the slot is written only by the task itself
@@ -305,15 +284,6 @@ pub fn journal_handle(t: &Task) -> Option<&'static mut crate::fs::jbd2::Handle> 
         // drops the reference before returning).
         Some(unsafe { &mut *p })
     }
-}
-
-/// Clear the running task's journal-handle slot (the exit unwind's
-/// second half).
-///
-/// INV-PROC-JOURNAL-1 (clear arm): same per-task exclusivity; after
-/// this call no jbd2 code can reach the handle through the task.
-pub fn clear_journal_handle(t: &Task) {
-    t.journal_handle.set(core::ptr::null_mut());
 }
 
 /// Free the heap PtRegs the legacy fork path banked on the task, if
@@ -486,57 +456,6 @@ pub fn borrow_active_mm<'a>(mm_ptr: *const crate::mm::AddressSpace) -> &'a crate
     // SAFETY: INV-PROC-ACTIVEMM-1 — the owner's reference keeps the
     // AddressSpace alive for this short borrow.
     unsafe { &*mm_ptr }
-}
-
-// ---- intrusive tree-list linkage --------------------------------------
-// ListHead's add/add_tail/del/for_each are unsafe fns (intrusive-list
-// surgery on raw nodes). The process tree serializes every one of its
-// link operations under PROCESS_TREE_LOCK; these wrappers carry that
-// proof once.
-
-/// Link `node` at the tail of `head`'s list.
-///
-/// INV-PROC-LIST-1: the caller holds PROCESS_TREE_LOCK (or owns both
-/// nodes pre-publication — the fork-build path); `node` is an
-/// initialized ListHead not currently linked elsewhere, and `head` is a
-/// live list head.
-#[inline]
-pub fn list_add_tail(node: &mut crate::list::ListHead, head: *mut crate::list::ListHead) {
-    // INV-LIST-1 (list.rs's safe API, INV-LIST-RAW-1 edge): lock-held
-    // (or pre-publication) link of an initialized node into a live head.
-    node.add_tail(head)
-}
-
-/// Unlink `node` from its list.
-///
-/// INV-PROC-LIST-1 (unlink arm): the caller holds PROCESS_TREE_LOCK and
-/// `node` is currently linked in a list whose neighbors are live.
-#[inline]
-pub fn list_del(node: &mut crate::list::ListHead) {
-    // INV-LIST-1 (list.rs's safe API, INV-LIST-RAW-1 edge): lock-held
-    // unlink of a linked node.
-    node.del()
-}
-
-/// Walk `head`'s list, handing each node pointer to `f`.
-///
-/// INV-PROC-LIST-1 (walk arm): the caller holds the lock that
-/// serializes link/unlink on `head` for the whole walk; `f` must not
-/// store the node pointer past its return.
-#[inline]
-pub fn list_for_each<F>(head: *mut crate::list::ListHead, f: F)
-where
-    F: FnMut(*mut crate::list::ListHead),
-{
-    // INV-LIST-1 (list.rs's safe API, INV-LIST-RAW-1 edge): lock-held
-    // walk of a live list.
-    crate::list::ListHead::for_each(head, f)
-}
-
-/// Deref a task pointer for the wake/notify family (the (*task) sites).
-#[inline]
-pub fn task_pid_of(task: *mut Task) -> u32 {
-    borrow_task(task).pid()
 }
 
 /// The paired {on_cpu, running_on_cpu} ownership qword store (the

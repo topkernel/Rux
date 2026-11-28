@@ -176,7 +176,7 @@ fn page_clear_lru_bits(page: &Page) {
 /// The tail is the least-recently-used end; kswapd scans from here.
 pub fn lru_add_page(page: &Page, lru_type: usize) {
     // SAFETY: called with lru_lock held — exclusive node access.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return,
     };
@@ -194,7 +194,7 @@ pub fn lru_add_page(page: &Page, lru_type: usize) {
 /// Remove a page from its LRU list — O(1) via lru_prev (review 4.11).
 pub fn lru_del_page(page: &Page) {
     // SAFETY: called with lru_lock held — exclusive node access.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return,
     };
@@ -223,7 +223,7 @@ pub fn lru_del_page(page: &Page) {
 /// Acquires the LRU lock once for both the unlink and the relink.
 pub fn lru_move_to_tail(page: &Page, new_lru: usize) {
     // SAFETY: called with lru_lock held — exclusive node access.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return,
     };
@@ -249,7 +249,7 @@ pub fn lru_move_to_tail(page: &Page, new_lru: usize) {
 /// Acquires the LRU lock once for both the unlink and the relink.
 pub fn lru_move_to_head(page: &Page, new_lru: usize) {
     // SAFETY: called with lru_lock held — exclusive node access.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return,
     };
@@ -331,7 +331,7 @@ pub fn page_evictable(page: &Page) -> bool {
 /// Get the total number of pages across all LRU lists.
 pub fn lru_page_total() -> usize {
     // SAFETY: read-only LRU statistics — no concurrent mutation concern.
-    match super::edges::first_node_mut() {
+    match super::pglist::first_node_mut() {
         Some(node) => {
             let mut total = 0usize;
             for lru in 0..NR_LRU_LISTS {
@@ -359,7 +359,7 @@ pub fn lru_page_total() -> usize {
 /// link_head_locked, whose doc spells out head-young/tail-old).
 pub fn page_add_anon_lru(page: &Page) {
     // SAFETY: same node-access discipline as lru_add_page.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return,
     };
@@ -381,7 +381,7 @@ pub fn page_add_file_lru(page: &Page) {
 /// where per-page lock/unlock dominated the insert cost under TCG).
 pub fn page_add_file_lru_batch(pages: &[*mut Page]) {
     // SAFETY: same node-access discipline as lru_add_page.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return,
     };
@@ -422,7 +422,7 @@ pub fn page_add_file_lru_batch(pages: &[*mut Page]) {
 /// Link `page` at the HEAD (young end) of LRU_INACTIVE_FILE.
 pub fn page_add_file_lru_young(page: &Page) {
     // SAFETY: same node-access discipline as lru_add_page.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return,
     };
@@ -440,7 +440,7 @@ pub fn page_add_file_lru_young(page: &Page) {
 /// the head (youngest) and the first element is the oldest of the batch.
 pub fn page_add_file_lru_young_batch(pages: &[*mut Page]) {
     // SAFETY: same node-access discipline as lru_add_page.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return,
     };
@@ -490,7 +490,7 @@ pub fn lru_demote_active_file_oldest(nr: usize) -> usize {
         return 0;
     }
     // SAFETY: same node-access discipline as lru_collect_cold.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return 0,
     };
@@ -537,7 +537,7 @@ pub fn page_remove_lru(page: &Page) {
 /// Returns 0 if the list is empty.
 pub fn lru_tail(lru_type: usize) -> usize {
     // SAFETY: read-only LRU access — no concurrent mutation concern.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return 0,
     };
@@ -557,7 +557,7 @@ pub fn lru_collect_cold(lru_type: usize, nr: usize) -> Vec<usize> {
     let mut out = Vec::new();
 
     // SAFETY: node access is for reading; the lock guards the walk.
-    let node = match super::edges::first_node_mut() {
+    let node = match super::pglist::first_node_mut() {
         Some(n) => n,
         None => return out,
     };

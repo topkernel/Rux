@@ -44,7 +44,7 @@ use super::sched::GlobalRunQueue;
 /// by `sched::init`'s idle-task construction (BSP, before secondaries
 /// schedule); afterwards the slots are read-only (the b81 PER_CPU
 /// scribble heal compares them as the static truth).
-static mut IDLE_TASK_STORAGES: [core::mem::MaybeUninit<Task>; crate::config::MAX_CPUS] =
+pub(crate) static mut IDLE_TASK_STORAGES: [core::mem::MaybeUninit<Task>; crate::config::MAX_CPUS] =
     [const { core::mem::MaybeUninit::uninit() }; crate::config::MAX_CPUS];
 
 /// Address of cpu's idle-task slot (INV-SCE-4). Pointer-only: callers
@@ -58,15 +58,6 @@ pub fn idle_task_ptr(cpu: usize) -> *mut Task {
     // any CPU schedules); the indexed addr_of_mut! on the static mut is
     // the unsafe op; the cast adds no access.
     unsafe { core::ptr::addr_of_mut!(IDLE_TASK_STORAGES[cpu]) }.cast::<Task>()
-}
-
-/// Base address of the whole idle-task storage array (INV-SCE-4):
-/// address arithmetic only, for the kernel-pointer range check that
-/// admits the static Task storages (never their contents).
-#[inline]
-pub fn idle_task_storage_base() -> usize {
-    // INV-SCE-4 — only the static's address is taken (no access) — safe.
-    core::ptr::addr_of!(IDLE_TASK_STORAGES) as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -126,26 +117,8 @@ static mut GRQ: core::mem::MaybeUninit<GlobalRunQueue> = core::mem::MaybeUninit:
 
 /// Publishing flag for the GRQ's one-time initialization (Acquire on
 /// the readers' side pairs with the writer's stage + Release).
-static GRQ_READY: core::sync::atomic::AtomicBool =
+pub(crate) static GRQ_READY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-
-/// Has the GRQ completed its one-time initialization?
-#[inline]
-pub fn grq_is_ready() -> bool {
-    GRQ_READY.load(core::sync::atomic::Ordering::Acquire)
-}
-
-/// The initializing CPU's claim flag for the one-time GRQ setup:
-/// `false` when this call won the CAS and must stage + publish.
-pub fn grq_claim_init() -> bool {
-    GRQ_READY.compare_exchange(
-        false,
-        true,
-        core::sync::atomic::Ordering::AcqRel,
-        core::sync::atomic::Ordering::Acquire,
-    )
-    .is_err()
-}
 
 /// Writer-side staging slot (INV-SCE-3): visible only to the CAS-winning
 /// initializer between [`grq_claim_init`] and [`grq_publish_init`].
@@ -158,13 +131,6 @@ pub fn grq_stage(value: GlobalRunQueue) {
     unsafe {
         GRQ = core::mem::MaybeUninit::new(value);
     }
-}
-
-/// Publish the staged GRQ (INV-SCE-3): the Release store that lets
-/// every `grq_ref`/`grq_mut` reader observe the staged value. Also the
-/// spinner's exit condition.
-pub fn grq_publish_init() {
-    GRQ_READY.store(true, core::sync::atomic::Ordering::Release);
 }
 
 /// Shared view of the initialized GRQ (INV-SCE-3 read side).
@@ -367,34 +333,6 @@ pub fn task_of_rt_list(pos: *mut crate::list::ListHead) -> *mut Task {
     unsafe { (pos as *mut u8).sub(offset) as *mut Task }
 }
 
-/// Link `task`'s RT node at a priority-list head (INV-SCE-7 write:
-/// GRQ-held rewire).
-#[inline]
-pub fn rt_list_add(task: *mut Task, head: *mut crate::list::ListHead) {
-    let t = task_mut(task);
-    // INV-SCE-7 via INV-LIST-RAW-1 (list.rs's safe API): the
-    // intrusive add under the GRQ.
-    t.rt_run_list.add(head)
-}
-
-/// Tail variant of [rt_list_add].
-#[inline]
-pub fn rt_list_add_tail(task: *mut Task, head: *mut crate::list::ListHead) {
-    let t = task_mut(task);
-    // INV-SCE-7 via INV-LIST-RAW-1 (list.rs's safe API): the
-    // intrusive tail-add under the GRQ.
-    t.rt_run_list.add_tail(head)
-}
-
-/// Unlink `task`'s RT node (INV-SCE-7 write).
-#[inline]
-pub fn rt_list_del(task: *mut Task) {
-    let t = task_mut(task);
-    // INV-SCE-7 via INV-LIST-RAW-1 (list.rs's safe API): the
-    // intrusive unlink under the GRQ.
-    t.rt_run_list.del()
-}
-
 /// Is `task`'s embedded RT list node linked (INV-SCE-7 read)? A freed
 /// or never-enqueued node is self-linked/unset.
 #[inline]
@@ -433,9 +371,6 @@ pub(crate) struct VruntimeKey {
 }
 
 impl VruntimeKey {
-    pub(crate) fn new(vruntime: u64, task_id: u64) -> Self {
-        Self { vruntime, task_id }
-    }
 }
 
 /// grq-10ns: unit-test key constructor (tests/fair_timeline.rs drives a
@@ -516,35 +451,12 @@ impl RbNode {
             (*node).linked = false;
         }
     }
-
-    pub(crate) fn node_ok_shared(node: *mut RbNode) -> bool {
-        crate::sched::sched::kernel_task_ptr_range_ok(node as *const u8)
-    }
-
-    pub(crate) const fn unlinked() -> Self {
-        Self {
-            parent: core::ptr::null_mut(),
-            left: core::ptr::null_mut(),
-            right: core::ptr::null_mut(),
-            red: false,
-            linked: false,
-        }
-    }
 }
 
 /// The CLRS sentinel leaf. All child pointers that would be null point
 /// here; its `parent` is transient state used by erase fixup (single
 /// GRQ-held writer, consumed immediately). `red` stays false forever.
-static mut RB_NIL: RbNode = RbNode::unlinked();
-
-/// The sentinel pointer. `static mut` access discipline: taken as a raw
-/// pointer once per op, never as a reference.
-#[inline]
-fn rb_nil() -> *mut RbNode {
-    // INV-SCE-6: address-of on a static mut forms no reference — safe;
-    // the pointer itself is stable.
-    core::ptr::addr_of_mut!(RB_NIL)
-}
+pub(crate) static mut RB_NIL: RbNode = RbNode::unlinked();
 
 /// Container-of helpers between a Task and its embedded timeline node.
 /// `sched_entity` is pub(crate) in Task; run_node is the field above.
@@ -596,29 +508,6 @@ pub(crate) struct RbTimeline {
 }
 
 impl RbTimeline {
-    pub(crate) const fn new() -> Self {
-        Self {
-            root: core::ptr::null_mut(),
-            leftmost: core::ptr::null_mut(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn nil(&self) -> *mut RbNode {
-        rb_nil()
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        let nil = self.nil();
-        self.root == nil || self.root.is_null()
-    }
-
-    /// Validate a node pointer before dereference (poison discipline).
-    #[inline]
-    pub(crate) fn node_ok(node: *mut RbNode) -> bool {
-        crate::sched::sched::kernel_task_ptr_range_ok(node as *const u8)
-    }
 
     /// Minimum (leftmost) node of the subtree rooted at `node`.
     fn subtree_min(&self, mut node: *mut RbNode) -> *mut RbNode {
@@ -1118,20 +1007,13 @@ pub fn per_cpu_mut(cpu: usize) -> &'static mut super::sched::PerCpuState {
 /// (INV-SCE-4 companion): published once by the BSP init loop, then
 /// read-only.
 #[no_mangle]
-static mut __secondary_idle_tasks: [usize; crate::config::MAX_CPUS] =
+pub(crate) static mut __secondary_idle_tasks: [usize; crate::config::MAX_CPUS] =
     [0; crate::config::MAX_CPUS];
 
 /// Publish cpu's idle-task pointer (BSP init loop only).
 pub fn secondary_idle_publish(cpu: usize, ptr: usize) {
     // SAFETY: INV-SCE-4 — single BSP writer, pre-secondaries.
     unsafe { __secondary_idle_tasks[cpu] = ptr }
-}
-
-/// The table's base address (boot.S linkage reads it by symbol; the
-/// physmap base math must match the linker script).
-pub fn secondary_idle_table_base() -> usize {
-    // INV-SCE-4: address-of only, no access — safe.
-    core::ptr::addr_of!(__secondary_idle_tasks) as usize
 }
 
 /// Read cpu's published idle-task pointer (aarch64 bring-up path).

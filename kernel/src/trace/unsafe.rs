@@ -22,13 +22,6 @@ unsafe impl Send for TraceRing {}
 unsafe impl Sync for TraceRing {}
 
 impl TraceRing {
-    /// The live slot buffer, as a raw pointer (the caller passes it
-    /// back to slot/slot_mut; passing it explicitly keeps one coherent
-    /// buffer per read pass instead of re-loading the atomic per slot).
-    #[inline]
-    pub(super) fn buffer(&self) -> *mut TraceRecord {
-        self.records.load(Ordering::SeqCst)
-    }
 
     /// Shared slot view (INV-TRACERING-1): a reader may trust the slot
     /// only for slots below the published `count` — the same contract

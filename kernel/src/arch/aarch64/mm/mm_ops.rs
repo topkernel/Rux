@@ -1530,3 +1530,137 @@ fn mprotect_pte_range(root_ppn: u64, start_virt: u64, num_pages: u64, prot: u32)
                                                                                  }
 
 }
+
+// Repatriated from the arch unsafe floor (unsafe-home2): these MmStruct
+// methods verified fully safe (their pre-collection home was this file;
+// INV-ARCH-MM-OPS notes carried with the verbatim bodies).
+impl MmStruct {
+
+            // INV-ARCH-MM-OPS-4 (collected 2026-11-27 from aarch64/mm/mm_ops.rs): verbatim body; callers use the safe
+            // wrapper at the original path — obligations unchanged.
+
+                /// Copy address space using Copy-on-Write (twin contract: COW-exempt
+                /// VMA ranges inherited writable, everything else downgraded in BOTH
+                /// parent and child; one vma_read guard spans the exempt scan, the
+                /// PTE copy and the VMA snapshot — R-WRITESTORM-3).
+                pub fn fork(&self) -> Result<MmStruct, MapError>  {
+
+                    let parent_vma_guard = self.vma_read();
+
+                    let cow_exempt: Vec<(u64, u64)> = parent_vma_guard
+                        .iter()
+                        .filter(|vma| {
+                            vma.flags().contains(crate::mm::vma::VmaFlags::SHARED)
+                                || vma.vma_type() == crate::mm::vma::VmaType::Device
+                        })
+                        .map(|vma| (vma.start().0 as u64, vma.end().0 as u64))
+                        .collect();
+
+                    // SAFETY: self.pgd is a valid root PPN for the current address
+                    // space; the caller (fork) guarantees the parent is fully
+                    // initialized and consistent.
+                    // Per-mm section (split mode; riscv64 twin comment): the walk
+                    // mutates only THIS mm's tables and the child's unpublished ones.
+                    let _pte_guard = pte_lock_for(self).lock_irqsave();
+                    let new_root_ppn = {
+                        copy_page_table_cow(self, &cow_exempt).ok_or(MapError::OutOfMemory)?
+                    };
+                    drop(_pte_guard);
+
+                    // SAFETY: new_root_ppn comes from copy_page_table_cow — a valid,
+                    // freshly allocated root. space_type and brk are valid by
+                    // construction from the current address space.
+                    let new_space = {
+                        MmStruct::new_shared(
+                            new_root_ppn,
+                            self.space_type(),
+                            self.brk(),
+                        )
+                    };
+
+                    {
+                        // Snapshot VMA data under the SAME parent read-guard held
+                        // since before the PTE copy (twin R-WRITESTORM-3).
+                        let vma_snapshot: Vec<(
+                            PageVirtAddr,
+                            PageVirtAddr,
+                            VmaFlags,
+                            VmaType,
+                            i32,
+                            u64,
+                            usize,
+                            VmaOrigin,
+                        )> = parent_vma_guard
+                            .iter()
+                            .map(|vma| {
+                                (
+                                    vma.start(),
+                                    vma.end(),
+                                    vma.flags(),
+                                    vma.vma_type(),
+                                    vma.file_fd(),
+                                    vma.file_size(),
+                                    vma.offset(),
+                                    vma.origin(),
+                                )
+                            })
+                            .collect();
+                        drop(parent_vma_guard);
+
+                        if !vma_snapshot.is_empty() {
+                            let mut new_vma_mgr = new_space.vma_write();
+                            for (start, end, flags, vma_type, file_fd, file_size, offset, origin) in
+                                vma_snapshot
+                            {
+                                let mut new_vma = Vma::new(start, end, flags);
+                                new_vma.set_type(vma_type);
+                                let mut o = origin;
+                                o.mark_forked();
+                                new_vma.set_origin(o);
+                                new_vma.set_file_fd(file_fd);
+                                new_vma.set_file_size(file_size);
+                                new_vma.set_offset(offset);
+                                // Clone the pinned vm_file so the child's demand
+                                // faults read the file after fd close (twin P1).
+                                if vma_type == crate::mm::vma::VmaType::FileBacked {
+                                    if let Some(f) = self.get_vma_file(start.as_usize()) {
+                                        new_space.pin_vma_file(start.as_usize(), f);
+                                    }
+                                }
+                                // Shared-memory attachments: increment nattch.
+                                if vma_type == crate::mm::vma::VmaType::SharedMemory && file_fd >= 0 {
+                                    crate::ipc::sysv_shm::shm_attach_vma(file_fd);
+                                }
+                                let copied_pages = new_vma.page_count() as u64;
+                                let _ = new_vma_mgr.add(new_vma);
+                                new_space.add_total_vm(copied_pages);
+                            }
+                        }
+                    }
+
+                    new_space.set_start_code(self.start_code());
+                    new_space.set_end_code(self.end_code());
+                    new_space.set_start_data(self.start_data());
+                    new_space.set_end_data(self.end_data());
+                    new_space.set_start_stack(self.start_stack());
+                    new_space.set_stack_limit(self.stack_limit());
+                    new_space.set_arg_start(self.arg_start());
+                    new_space.set_arg_end(self.arg_end());
+                    new_space.set_env_start(self.env_start());
+                    new_space.set_env_end(self.env_end());
+                    // dup_mm parity: the child that later crashes dumps the auxv of
+                    // the exec that built its image.
+                    {
+                        let auxv = self.saved_auxv();
+                        if !auxv.is_empty() {
+                            new_space.set_saved_auxv(&auxv);
+                        }
+                    }
+
+                    // RSS: the child's tables map (COW-shared) every page the parent
+                    // had resident — inherit the count for OOM badness.
+                    new_space.add_rss(self.rss());
+
+                    Ok(new_space)
+                }
+}

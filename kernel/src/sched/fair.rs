@@ -25,6 +25,10 @@
 //! - SCHED_IDLE policy tasks use this class with minimal weight
 #![forbid(unsafe_code)]
 
+// unsafe-home2 repatriation imports: the returned RB accessors read the
+// floor's sentinel static (address-of only; INV-SCE-6).
+use crate::sched::edges::RB_NIL;
+
 use core::sync::atomic::{AtomicU64, AtomicBool, Ordering};
 
 // Use config values for scheduler timing
@@ -3407,3 +3411,71 @@ impl SchedClass for FairSchedClass {
 /// Global fair scheduling class instance
 pub static FAIR_SCHED_CLASS: FairSchedClass = FairSchedClass::new();
 
+// Repatriated from the audited sched edges file (unsafe-home2): fully
+// safe accessors and boot helpers (INV-SCE-3 GRQ readiness CAS family,
+// INV-SCE-4 address-of-only base helpers, INV-SCE-7 GRQ-held RT linkage
+// wrappers over list.rs's safe API, RB-tree safe accessors). Bodies
+// verbatim; the floor keeps the statics (widened pub(crate)) and every
+// genuinely-unsafe surgery body.
+
+/// The sentinel pointer. `static mut` access discipline: taken as a raw
+/// pointer once per op, never as a reference.
+#[inline]
+fn rb_nil() -> *mut RbNode {
+    // INV-SCE-6: address-of on a static mut forms no reference — safe;
+    // the pointer itself is stable.
+    core::ptr::addr_of_mut!(RB_NIL)
+}
+
+impl VruntimeKey {
+    pub(crate) fn new(vruntime: u64, task_id: u64) -> Self {
+        Self { vruntime, task_id }
+    }
+}
+
+impl RbNode {
+
+    pub(crate) fn node_ok_shared(node: *mut RbNode) -> bool {
+        crate::sched::sched::kernel_task_ptr_range_ok(node as *const u8)
+    }
+
+
+    pub(crate) const fn unlinked() -> Self {
+        Self {
+            parent: core::ptr::null_mut(),
+            left: core::ptr::null_mut(),
+            right: core::ptr::null_mut(),
+            red: false,
+            linked: false,
+        }
+    }
+}
+
+impl RbTimeline {
+    pub(crate) const fn new() -> Self {
+        Self {
+            root: core::ptr::null_mut(),
+            leftmost: core::ptr::null_mut(),
+        }
+    }
+
+
+    #[inline]
+    pub(crate) fn nil(&self) -> *mut RbNode {
+        rb_nil()
+    }
+
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        let nil = self.nil();
+        self.root == nil || self.root.is_null()
+    }
+
+
+    /// Validate a node pointer before dereference (poison discipline).
+    #[inline]
+    pub(crate) fn node_ok(node: *mut RbNode) -> bool {
+        crate::sched::sched::kernel_task_ptr_range_ok(node as *const u8)
+    }
+}

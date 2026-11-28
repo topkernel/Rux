@@ -235,26 +235,6 @@ pub fn arc_take<T>(p: *const T) -> alloc::sync::Arc<T> {
     unsafe { alloc::sync::Arc::from_raw(p) }
 }
 
-/// The whole data area of a closing socket File's private_data slot,
-/// cloned out and dropped (the close path twin of [`arc_clone_raw`];
-/// moved here verbatim from net/mod.rs).
-pub fn take_file_arc<T>(file: &crate::fs::file::File) -> Option<()> {
-    let ptr = file.private_data_ptr()? as *const T;
-    // INV-NETARC-1 — reconstructing the stored Arc consumes the slot's
-    // single reference (close is the last user of the file).
-    drop(arc_take(ptr));
-    file.clear_private_data();
-    Some(())
-}
-
-/// Clone the socket Arc out of a socket File's private_data slot
-/// (moved here verbatim from net/mod.rs; `crate::net::file_arc` call
-/// sites are unchanged via the mod.rs re-export).
-pub fn file_arc<T>(file: &crate::fs::file::File) -> Option<alloc::sync::Arc<T>> {
-    let ptr = file.private_data_ptr()? as *const T;
-    Some(arc_clone_raw(ptr))
-}
-
 // ===========================================================================
 // INV-NET-UACCESS-1 (staging twin): expose a fully-copied staging buffer
 // ===========================================================================

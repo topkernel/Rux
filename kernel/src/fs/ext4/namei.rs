@@ -39,17 +39,17 @@ use super::Ext4FileSystem;
 // clear/get/take_pre_capture rows all run task-local; no cross-task
 // aliasing exists by construction.)
 pub(crate) fn set_current_handle(handle: *mut crate::fs::jbd2::Handle) {
-    crate::fs::edges::jbd2_handle_set(handle);
+    crate::fs::jbd2::jbd2_handle_set(handle);
 }
 
 /// Clear the current journal handle
 pub(crate) fn clear_current_handle() {
-    crate::fs::edges::jbd2_handle_clear();
+    crate::fs::jbd2::jbd2_handle_clear();
 }
 
 /// Get the current journal handle, if any
 pub(crate) fn get_current_handle() -> Option<*mut crate::fs::jbd2::Handle> {
-    crate::fs::edges::jbd2_handle_get()
+    crate::fs::jbd2::jbd2_handle_get()
 }
 
 // ============================================================================

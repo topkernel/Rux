@@ -14,6 +14,8 @@
 //! `crate::arch::uaccess_safe`.
 
 
+use crate::list::ListHead;
+use crate::process::task::Task;
 use super::*;
 use super::edges;
 
@@ -465,7 +467,7 @@ fn epoll_file_close(file: &crate::fs::File) -> i32 {
                             // this list.
                             let node: &mut EpollEntry = edges::list_entry_mut(cur);
                             if n_batch < CLOSE_BATCH {
-                                edges::list_unlink(&mut node.list);
+                                list_unlink(&mut node.list);
                                 batch[n_batch] = node as *mut EpollEntry;
                                 n_batch += 1;
                             } else {
@@ -1346,7 +1348,7 @@ fn poll_event_wait_round(
                     }
                     // Restore RUNNING before returning (we never slept; a
                     // racing wake may have enqueued us — undo).
-                    edges::task_park_unwind(task);
+                    task_park_unwind(task);
                     return PollEventWait::NotWired;
                 }
                 regs.push(unreg);
@@ -1356,7 +1358,7 @@ fn poll_event_wait_round(
                     r(&files[i], task);
                 }
                 // See above.
-                edges::task_park_unwind(task);
+                task_park_unwind(task);
                 return PollEventWait::NotWired;
             }
         }
@@ -1375,14 +1377,14 @@ fn poll_event_wait_round(
         unwait_all(task);
         // A racing wake may have enqueued us while still executing — take
         // ourselves back off (NEW-C2 discipline).
-        edges::task_park_unwind(task);
+        task_park_unwind(task);
         return PollEventWait::Woken;
     }
 
     if crate::signal::signal_pending() {
         unwait_all(task);
         // See above.
-        edges::task_park_unwind(task);
+        task_park_unwind(task);
         return PollEventWait::Interrupted;
     }
 
@@ -1396,7 +1398,7 @@ fn poll_event_wait_round(
                 jiffies_covering_deadline(dl),
                 deadline_ns_to_hres_ticks(dl),
                 // task is the current task; pid() is a read.
-                crate::process::edges::task_pid_of(task),
+                crate::process::task::task_pid_of(task),
             );
             // We are on the CPU that is about to sleep: re-arm the local
             // timer so the precise deadline is not delayed to the next
@@ -2514,7 +2516,7 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
                     if e.fd == fd {
                         // e.list is linked in this epoll's list
                         // (INV-SYSC-1 unlink arm).
-                        edges::list_unlink(&mut e.list);
+                        list_unlink(&mut e.list);
                         removed_id = e.file_id;
                         dead = Some(e as *mut EpollEntry);
                         break;
@@ -3466,7 +3468,7 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     if dead_nodes.len() < dead_nodes.capacity() {
                         // entry.list is linked in this epoll's list
                         // (walked under this lock) — INV-SYSC-1 unlink.
-                        edges::list_unlink(&mut entry.list);
+                        list_unlink(&mut entry.list);
                         dead_nodes.push(entry as *mut EpollEntry);
                     }
                     continue;
@@ -5767,7 +5769,7 @@ pub fn epoll_purge_closed_fd(fd: usize, dying_file_id: u64) {
                     .map_or(false, |f| f.file_id == e.file_id);
                 if !live {
                     // e.list is linked in this epoll's list (INV-SYSC-1).
-                    edges::list_unlink(&mut e.list);
+                    list_unlink(&mut e.list);
                     removed_id = e.file_id;
                     dead = Some(e as *mut EpollEntry);
                 }
@@ -5901,4 +5903,36 @@ pub fn timerfd_wheel_audit() {
             rest = tail;
         }
     }
+}
+
+// Repatriated from the audited syscall edges file (unsafe-home2): the
+// lock-held list unlink (INV-SYSC-1 unlink arm), the racing-wake park
+// unwind (INV-SYSC-3) and the Sv39 mprotect leaf rewrite (INV-SYSC-8,
+// riscv64 arm) verified fully safe. Bodies verbatim.
+
+/// Unlink a linked node (INV-SYSC-1 unlink arm: caller holds the list's
+/// lock; the node is currently linked and its neighbors are live).
+#[inline]
+pub fn list_unlink(node: &mut ListHead) {
+    // INV-SYSC-1 via INV-LIST-RAW-1 (list.rs's safe API): lock-held
+    // unlink of a linked node.
+    node.del()
+}
+
+
+// ---------------------------------------------------------------------------
+// INV-SYSC-3: current-task park/unwind
+// ---------------------------------------------------------------------------
+
+/// Undo a racing wake enqueue: set the task RUNNING and dequeue it if a
+/// concurrent wake had re-queued us while we were still executing
+/// (INV-SYSC-3: `task` is this CPU's current task — either parked by
+/// this thread and re-taken, or never parked).
+#[inline]
+pub fn task_park_unwind(task: *mut Task) {
+    let t = crate::process::edges::borrow_task(task);
+    t.set_state(crate::process::task::TaskState::new(
+        crate::process::task::TaskState::RUNNING,
+    ));
+    crate::sched::dequeue_task(t);
 }

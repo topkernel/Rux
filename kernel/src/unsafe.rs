@@ -203,18 +203,6 @@ pub fn x86_panic_reset() {
     }
 }
 
-#[cfg(feature = "x86_64")]
-pub fn x86_reboot_pulse() {
-    // INV-SYSC-4 note — the two reset-port writes; reached only
-    // behind the CAP_SYS_BOOT gate in sys_reboot. arch::cpu outb
-    // carries its own internal unsafe (arch lane) — safe code here.
-    crate::arch::cpu::outb(0x64, 0xFE);
-    for _ in 0..100_000 {
-        core::hint::spin_loop();
-    }
-    crate::arch::cpu::outb(0xcf9, 0x0E);
-}
-
 #[cfg(feature = "riscv64")]
 pub fn sbi_shutdown_ecall() {
     // SAFETY: INV-SYSC-4 — privileged SBI ecall; reached only after the
@@ -273,19 +261,6 @@ pub fn x86_boot_stack_switch(top: usize) -> ! {
 pub static mut INIT_TASK_STORAGE: core::mem::MaybeUninit<crate::process::task::Task> =
     core::mem::MaybeUninit::uninit();
 
-/// Address of the boot init task's static storage (E8-REPAR:
-/// `Task::is_plausible_task_ptr` accepts exactly this address in
-/// addition to the linear-map window, so the pointer screen needs no
-/// unmapped image-range holes).
-///
-/// INV-INIT-TASKSTORAGE-1 (address arm): only the symbol's ADDRESS is
-/// read — the storage may be uninitialized at call time; nothing is
-/// loaded through the pointer.
-pub fn init_task_addr() -> usize {
-    // INV-INIT-TASKSTORAGE-1 (address arm) — address-of a static; no
-    // memory at it is touched, so taking the address is safe.
-    core::ptr::addr_of!(INIT_TASK_STORAGE) as usize
-}
 
 /// The init task's storage as a raw pointer — the construction edge
 /// (`Task::new_task_at` builds PID 1 in place).

@@ -180,7 +180,7 @@ pub fn init_vmemmap(start_pfn: usize, nr_pages: usize) -> Result<(), ()> {
         // vaddr is within [VMEMMAP_START, VMEMMAP_END) (checked
         // above); paddr is the reserved physical page from memblock
         // (INV-MM-9 init arm).
-        super::edges::vmemmap_map_kernel_page(vaddr, paddr, flags);
+        super::vmemmap::vmemmap_map_kernel_page(vaddr, paddr, flags);
     }
 
     // Final TLB flush after all mappings - MUST flush before accessing!
@@ -222,4 +222,17 @@ pub struct VmemmapStats {
     pub start_pfn: usize,
     pub nr_pages: usize,
     pub vmemmap_pages: usize,
+}
+
+// Repatriated from the audited mm edges file (unsafe-home2): fully-safe
+// routing/addressing helpers over the pglist/slab/buddy safe primitives
+// (INV-MM-1 shared arms, INV-MM-8 drain arm, INV-MM-9 init arm carried
+// with the verbatim bodies).
+
+/// One kernel-page mapping of the vmemmap region (INV-MM-9 init arm;
+/// map_kernel_page is a safe fn on every arch — this edge exists to
+/// carry the boot-window discipline in one place).
+#[inline]
+pub fn vmemmap_map_kernel_page(vaddr: usize, paddr: usize, flags: u64) {
+    crate::arch::mm::map_kernel_page(vaddr as u64, paddr as u64, flags);
 }

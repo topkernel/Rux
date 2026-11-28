@@ -285,7 +285,7 @@ pub(crate) fn shutdown_cascade(cmd: u32) {
                 // machine_park only runs on hardware that ignored both
                 // (the INV-SYSC-4 edge owns the port writes).
                 crate::println!("reboot: resetting (8042 pulse / 0xcf9)");
-                crate::boot_edges::x86_reboot_pulse();
+                x86_reboot_pulse();
                 machine_park();
             }
         }
@@ -358,4 +358,18 @@ pub(crate) fn sleep_one_tick() {
 /// calls this setter — the static lives with its deliver path.
 pub fn set_cad_immediate(on: bool) {
     CAD_IMMEDIATE.store(on, core::sync::atomic::Ordering::Release);
+}
+
+// Repatriated from the root audited unsafe file (unsafe-home2): fully
+// safe over the arch outb edge (INV-SYSC-4 note carried; verbatim).
+#[cfg(feature = "x86_64")]
+pub fn x86_reboot_pulse() {
+    // INV-SYSC-4 note — the two reset-port writes; reached only
+    // behind the CAP_SYS_BOOT gate in sys_reboot. arch::cpu outb
+    // carries its own internal unsafe (arch lane) — safe code here.
+    crate::arch::cpu::outb(0x64, 0xFE);
+    for _ in 0..100_000 {
+        core::hint::spin_loop();
+    }
+    crate::arch::cpu::outb(0xcf9, 0x0E);
 }

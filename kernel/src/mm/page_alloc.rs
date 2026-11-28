@@ -250,7 +250,7 @@ pub fn reclaim_gate_census() {
             (t.state().bits(), t.ti_cpu() as u32)
         }
     };
-    let zone_free = super::edges::first_node()
+    let zone_free = super::pglist::first_node()
         .and_then(|n| n.zone(super::zone::ZoneType::ZoneNormal))
         .map(|z| z.nr_free())
         .unwrap_or(0);
@@ -389,7 +389,7 @@ fn alloc_pages_inner(gfp_flags: GfpFlags, order: usize) -> usize {
 
     // Try to allocate from the Zone system first
     // SAFETY: early boot or under allocator lock — exclusive node access.
-    if let Some(node) = super::edges::first_node_mut() {
+    if let Some(node) = super::pglist::first_node_mut() {
         let zone_type = gfp_flags.zone_type();
         if let Some(zone) = node.zone_mut(zone_type) {
             if zone.is_initialized() {
@@ -769,7 +769,7 @@ pub fn oom_forensic_dump(site: &str) {
     );
     // Zone state: counters vs walkable chains
     // SAFETY: diagnostic read-only node access.
-    if let Some(node) = super::edges::first_node_mut() {
+    if let Some(node) = super::pglist::first_node_mut() {
         for zt in [ZoneType::ZoneNormal, ZoneType::ZoneDma32, ZoneType::ZoneDma, ZoneType::ZoneMovable] {
             if let Some(zone) = node.zone(zt) {
                 if !zone.is_initialized() {
@@ -985,7 +985,7 @@ pub fn alloc_page_batch(gfp_flags: GfpFlags, n: usize, out: &mut [usize]) -> usi
         return 0;
     }
     // SAFETY: exclusive node access — same discipline as alloc_pages_inner.
-    if let Some(node) = super::edges::first_node_mut() {
+    if let Some(node) = super::pglist::first_node_mut() {
         let zone_type = gfp_flags.zone_type();
         if let Some(zone) = node.zone_mut(zone_type) {
             if zone.is_initialized() {
@@ -1403,7 +1403,7 @@ pub fn free_pages(addr: usize, order: usize) {
 
     // Try to free to the Zone system first
     // SAFETY: exclusive node access — caller must ensure no concurrent mutation.
-    if let Some(node) = super::edges::first_node_mut() {
+    if let Some(node) = super::pglist::first_node_mut() {
         // Try each zone type to find which one contains this PFN.
         // ZoneMovable included (review 4.7): pages allocated with
         // __GFP_MOVABLE live there and silently leaked when their free

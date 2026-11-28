@@ -75,25 +75,6 @@ pub fn read_bytes_via_task(task: *const Task, va: usize, buf: &mut [u8]) -> usiz
     done
 }
 
-/// Printable snapshot of a NUL-terminated user string in `task`'s space.
-pub fn read_cstr_via_task(task: *const Task, va: usize, max: usize) -> alloc::string::String {
-    if va == 0 {
-        return alloc::string::String::from("(null)");
-    }
-    let mut raw = alloc::vec![0u8; max];
-    let n = read_bytes_via_task(task, va, &mut raw);
-    let end = raw[..n].iter().position(|&b| b == 0).unwrap_or(n);
-    let mut s = alloc::string::String::new();
-    for &b in &raw[..end] {
-        if (0x20..0x7f).contains(&b) {
-            s.push(b as char);
-        } else {
-            s.push('.');
-        }
-    }
-    s
-}
-
 /// Read one u32 in `task`'s user address space via its page tables
 /// (khungtaskd's get_user would read through the wrong mm).
 pub fn read_u32_via_task(task: *const Task, va: usize) -> Option<u32> {
@@ -242,19 +223,6 @@ pub fn rawspin_ref<'a>(
     unsafe { &*lock_addr }
 }
 
-/// The lock WORD value of a wedged lock (INV-SY-5, the R11 unblinding).
-#[inline]
-pub fn rawspin_locked_word(lock_addr: *const crate::sync::spinlock::RawSpinlock) -> u32 {
-    rawspin_ref(lock_addr).locked_word()
-}
-
-/// The owner stamp of a wedged lock (INV-SY-5, the holder hunt).
-#[cfg(feature = "dfx-lock-owner")]
-#[inline]
-pub fn rawspin_owner(lock_addr: *const crate::sync::spinlock::RawSpinlock) -> usize {
-    rawspin_ref(lock_addr).owner.load(core::sync::atomic::Ordering::Relaxed)
-}
-
 /// One unaligned u64 read of a mapped kernel window (INV-SY-5): the
 /// hexdump of the heap allocation containing a wedged lock (offline
 /// symbolization). Races cost at worst a torn-but-bounded word.
@@ -317,27 +285,13 @@ pub(crate) fn cpu_local_val<'a, T>(p: *mut T) -> &'a mut T {
     unsafe { &mut *p }
 }
 
-// ===========================================================================
-// INV-SY-7: the RCU callback-list family (mainline consolidation,
-// 2026-11-27). The cb_list lock for the cpu is held at every crossing;
-// both list nodes were init()'d via the RcuHead/ListHead protocol.
-// ===========================================================================
-
-/// The intrusive rewire (the reference's blist_add_tail counterpart) —
-/// it mutates THIS node's links. Caller holds the cb_list lock.
-pub fn list_add_tail(node: &mut crate::list::ListHead, tail: *mut crate::list::ListHead) {
-    // INV-SY-7 via INV-LIST-RAW-1 (list.rs's safe API): lock held,
-    // both nodes initialized.
-    node.add_tail(tail)
-}
-
 /// Enqueue `head`'s list node onto cpu's callback list (INV-SY-7): the
 /// caller holds the cb_list lock for `cpu`; head.list was initialised
 /// via init() (the RcuHead protocol).
 pub fn rcu_call_enqueue(head: &mut crate::sync::rcu::RcuHead, cpu: usize) {
     // SAFETY: INV-SY-7 — cb_list lock held; the &mut to the static-mut
     // element is the lock's own exclusivity.
-    unsafe { list_add_tail(&mut head.list, &mut crate::sync::rcu::RCU_CBS[cpu]) }
+    unsafe { crate::sync::rcu::list_add_tail(&mut head.list, &mut crate::sync::rcu::RCU_CBS[cpu]) }
 }
 
 /// Re-initialize cpu's callback-list head (INV-SY-7: boot-time init,

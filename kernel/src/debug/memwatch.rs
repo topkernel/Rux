@@ -19,6 +19,8 @@
 //! it is safe from the timer softirq context that hosts the periodic dump.
 
 #![forbid(unsafe_code)]
+
+use super::forensics_edges::diag_read_qword;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use super::taskdump::{taskdump_dec, taskdump_raw_line};
@@ -194,7 +196,7 @@ pub fn plausible_fp(fp: u64) -> bool {
 // [fp+8] — the x86_64 walk shape.
 #[inline(never)]
 pub fn walk_fp_chain(fp: u64, out: &mut [u64]) {
-    crate::debug::forensics_edges::walk_fp_chain_raw(fp, out)
+    walk_fp_chain_raw(fp, out)
 }
 /// x86_64 twin. The riscv64 walk above reads the RISC-V frame layout
 /// (s0 at the TOP of the frame: saved ra at [fp-8], saved s0 at
@@ -1122,5 +1124,76 @@ fn dump_page_ledger() {
             put_hex(fr.load(Ordering::Relaxed) as u64);
         }
         taskdump_raw_line(b"\n");
+    }
+}
+
+// Repatriated from the audited forensics_edges file (unsafe-home2): the
+// three per-arch walk_fp_chain_raw bodies are fully safe (the plausibly-
+// gated volatile frame-word reads went per-op unsafe inside during the
+// narrowing; INV-FOR-7 layout notes carried with the bodies).
+
+// ---------------------------------------------------------------------------
+// INV-FOR-7: the memwatch frame-walk family (the walk_fp_chain bodies —
+// plausibility-gated volatile frame-word reads on this CPU's own or a
+// captured fp chain).
+// ---------------------------------------------------------------------------
+
+/// riscv64 frame walk (INV-FOR-7: fp passed the plausibility gate —
+/// kernel-half, 8-aligned, readable; frame-word reads are volatile, the
+/// walk is bounded by `out`'s length).
+#[cfg(feature = "riscv64")]
+pub(crate) fn walk_fp_chain_raw(mut fp: u64, out: &mut [u64]) {
+    for slot in out.iter_mut() {
+        *slot = 0;
+        if !(fp >= 0x8000_0000_0000_0000 && fp & 7 == 0 && super::memwatch::plausible_fp(fp)) {
+            return;
+        }
+        let ra = diag_read_qword((fp - 8) as usize);
+        let next = diag_read_qword((fp - 0x10) as usize);
+        *slot = ra;
+        if !(next >= 0x8000_0000_0000_0000 && next & 7 == 0 && next > fp && super::memwatch::plausible_fp(next)) {
+            return;
+        }
+        fp = next;
+    }
+}
+
+
+/// aarch64 twin (INV-FOR-7: AAPCS64 layout — [fp] = caller's x29,
+/// [fp+8] = this frame's return address).
+#[cfg(feature = "aarch64")]
+pub(crate) fn walk_fp_chain_raw(mut fp: u64, out: &mut [u64]) {
+    for slot in out.iter_mut() {
+        *slot = 0;
+        if !(fp >= 0xffff_8000_0000_0000 && fp & 7 == 0 && super::memwatch::plausible_fp(fp)) {
+            return;
+        }
+        let next = diag_read_qword(fp as usize);
+        let ra = diag_read_qword((fp + 8) as usize);
+        *slot = ra;
+        if !(next >= 0xffff_8000_0000_0000 && next & 7 == 0 && next > fp && super::memwatch::plausible_fp(next)) {
+            return;
+        }
+        fp = next;
+    }
+}
+
+
+/// x86_64 twin (INV-FOR-7: SysV layout — [fp] = caller's rbp, [fp+8] =
+/// this frame's return address; the ascending check mirrors riscv64).
+#[cfg(feature = "x86_64")]
+pub(crate) fn walk_fp_chain_raw(mut fp: u64, out: &mut [u64]) {
+    for slot in out.iter_mut() {
+        *slot = 0;
+        if !(fp >= 0x8000_0000_0000_0000 && fp & 7 == 0 && super::memwatch::plausible_fp(fp)) {
+            return;
+        }
+        let next = diag_read_qword(fp as usize);
+        let ra = diag_read_qword((fp + 8) as usize);
+        *slot = ra;
+        if !(next >= 0x8000_0000_0000_0000 && next & 7 == 0 && next > fp && super::memwatch::plausible_fp(next)) {
+            return;
+        }
+        fp = next;
     }
 }

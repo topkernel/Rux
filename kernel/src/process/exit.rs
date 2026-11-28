@@ -1650,7 +1650,7 @@ pub fn do_exit(exit_code: i32) -> ! {
                     // The exit caller's user return address (see the
                     // RWFRZ-THREADEXIT precedent above for the cfg split).
                     let exrip = match cur.pt_regs_ref() {
-                        Some(pr) => crate::process::edges::pt_user_pc(pr),
+                        Some(pr) => crate::process::task::pt_user_pc(pr),
                         None => 0u64,
                     };
                     let (owing_n, owing_txn, owing_stid) =
@@ -1753,7 +1753,7 @@ pub fn do_exit(exit_code: i32) -> ! {
                     .trim_end_matches('\0');
                 let lastsys = cur.last_syscall_nr.load(Relaxed);
                 let urip = match cur.pt_regs_ref() {
-                    Some(pr) => crate::process::edges::pt_user_pc(pr),
+                    Some(pr) => crate::process::task::pt_user_pc(pr),
                     None => 0u64,
                 };
                 // HOTPATH-PRINT: thread exits of the watched tgid.
@@ -1982,7 +1982,7 @@ pub fn do_exit(exit_code: i32) -> ! {
                 if let Some(txn) = handle.h_transaction.clone() {
                     txn.t_updates.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
                 }
-                crate::process::edges::clear_journal_handle(cur);
+                crate::process::exit::clear_journal_handle(cur);
             }
         }
 
@@ -3967,4 +3967,19 @@ pub fn do_waitid(
                 return Err(errno::Errno::NoChild.as_neg_i32());
             }
         }
+}
+
+// Repatriated from the audited process edges file (unsafe-home2): the
+// trap-frame user-PC reader (INV-PROC-PTRD-1), the wake/notify pid deref,
+// the PROCESS_TREE_LOCK-serialized list wrappers (INV-PROC-LIST-1) and
+// the journal-handle clear arm (INV-PROC-JOURNAL-1) are all fully safe
+// over the verified borrow_task edge primitives. Bodies verbatim.
+
+/// Clear the running task's journal-handle slot (the exit unwind's
+/// second half).
+///
+/// INV-PROC-JOURNAL-1 (clear arm): same per-task exclusivity; after
+/// this call no jbd2 code can reach the handle through the task.
+pub fn clear_journal_handle(t: &Task) {
+    t.journal_handle.set(core::ptr::null_mut());
 }

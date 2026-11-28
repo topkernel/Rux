@@ -27,13 +27,9 @@ pub mod riscv64 {
     // consolidation; the INV contracts below are the original audited ones).
     // ---------------------------------------------------------------------------
     use crate::arch::riscv64::pt_regs::PtRegs;
-
-    /// Typed handle to the saved register frame of the current trap entry
-    /// (INV-RE-FRAME-*). Derefs to the live `PtRegs` — every field access,
-    /// read or write, is plain safe Rust through this handle.
-    pub struct SavedFrame<'a> {
-        inner: &'a mut PtRegs,
-    }
+    // The SavedFrame type lives in trap.rs (unsafe-home2 repatriation); the
+    // audited unsafe constructor `from_trap` (INV-RE-FRAME-1/2) stays below.
+    pub use crate::arch::riscv64::trap::SavedFrame;
 
     impl<'a> SavedFrame<'a> {
         /// The audited entry edge (INV-RE-FRAME-1/2).
@@ -52,28 +48,9 @@ pub mod riscv64 {
                 inner: { &mut *regs },
             }
         }
-
-        /// The live frame (field access is safe through the reference).
-        #[inline]
-        pub fn regs(&mut self) -> &mut PtRegs {
-            self.inner
-        }
     }
 
-    impl<'a> core::ops::Deref for SavedFrame<'a> {
-        type Target = PtRegs;
-        #[inline]
-        fn deref(&self) -> &PtRegs {
-            self.inner
-        }
-    }
 
-    impl<'a> core::ops::DerefMut for SavedFrame<'a> {
-        #[inline]
-        fn deref_mut(&mut self) -> &mut PtRegs {
-            self.inner
-        }
-    }
 
     pub mod boot {
     // ---------------------------------------------------------------------------
@@ -2224,28 +2201,6 @@ pub mod riscv64 {
                     asm!("csrw sstatus, {}", in(reg) new_sstatus);
                     }
                     }
-                }
-            }
-
-        // INV-ARCH-THREAD-7 (collected 2026-11-27 from riscv64/thread.rs): verbatim body; callers use the safe
-        // wrapper at the original path — obligations unchanged.
-
-            /// First vector use on this task (illegal-instruction trap with
-            /// VS=Off): initialize the hart's vector state to a defined
-            /// initial image, mark the buffer valid, and report success so the
-            /// trap handler enables VS in the saved sstatus and retries.
-            ///
-            /// # Safety
-            /// Must be called from the current task's trap context.
-            #[inline]
-            pub  fn vstate_first_use(&mut self) -> bool  {
-
-                if crate::arch::riscv64::vext::vstate_first_use_init() {
-                    self.vstate_valid = true;
-                    self.vs = crate::arch::riscv64::vext::SR_VS_INITIAL as u32;
-                    true
-                } else {
-                    false
                 }
             }
 
@@ -4784,7 +4739,7 @@ pub mod riscv64 {
         /// audited phys→table edge of the riscv64 mm tree (INV-RE-PT-*).
         #[derive(Clone, Copy)]
         pub struct PtTable {
-            ptr: *mut PageTable,
+            pub(crate) ptr: *mut PageTable,
         }
 
         impl PtTable {
@@ -4814,31 +4769,12 @@ pub mod riscv64 {
                 })
             }
 
-            /// Handle for a frame the caller knows is a LIVE table by structure
-            /// (freshly allocated, or the Arc-pinned/PTE-locked walk targets of
-            /// the fork/COW paths, whose exclusion argument the callers own).
-            #[inline]
-            pub fn from_phys_live(phys: u64) -> Option<PtTable> {
-                Self::from_phys(phys)
-            }
-
-            #[inline]
-            pub fn as_phys_base(&self) -> u64 {
-                self.ptr as u64
-            }
-
             /// Raw bits of entry `idx` (INV-RE-PT-2: masked into 0..512).
             #[inline]
             pub fn get_raw(&self, idx: usize) -> u64 {
                 // SAFETY: INV-RE-PT-1 (mapped frame) + INV-RE-PT-2 (masked index)
                 // + INV-RE-PT-3 (raw place projection, no reference formed).
                 { unsafe { core::ptr::addr_of!((*self.ptr).entries[idx & 0x1FF]).read() } }.bits()
-            }
-
-            /// Typed entry read (see [`Self::get_raw`]).
-            #[inline]
-            pub fn get(&self, idx: usize) -> PageTableEntry {
-                PageTableEntry::from_bits(self.get_raw(idx))
             }
 
             /// Write entry `idx` (INV-RE-PT-2/3).
@@ -4853,24 +4789,6 @@ pub mod riscv64 {
                         .write(entry)
                     }
                 };
-            }
-
-            /// True when every entry is raw-zero (the emptied-table scans).
-            pub fn all_zero(&self) -> bool {
-                for i in 0..512 {
-                    if self.get_raw(i) != 0 {
-                        return false;
-                    }
-                }
-                true
-            }
-
-            /// Clear every entry (fresh-table discipline; the caller owns the
-            /// frame exclusively).
-            pub fn zero_entries(&self) {
-                for i in 0..512 {
-                    self.set(i, PageTableEntry::new());
-                }
             }
         }
 
@@ -7168,138 +7086,6 @@ pub mod riscv64 {
                     // sfence.vma invalidates TLB entries so the tightened permissions
                     // take effect immediately. SAFETY: TLB fence (memory-safe).
                     { unsafe { asm!("sfence.vma zero, zero") } };
-                }
-
-            // INV-ARCH-MM-OPS-15 (collected 2026-11-27 from riscv64/mm/mm_ops.rs): verbatim body; callers use the safe
-            // wrapper at the original path — obligations unchanged.
-
-                /// Copy address space using Copy-on-Write mechanism
-                pub fn fork(&self) -> Result<MmStruct, MapError>  {
-
-                    // COW-exempt VMA regions (MAP_SHARED / device mappings). fork's COW
-                    // walk historically write-protected EVERY user-writable PTE — in the
-                    // PARENT too. A MAP_SHARED mapping (the /dev/fb0 framebuffer under
-                    // fbterm) then COW-faulted on the first post-fork store: the fault
-                    // handler allocated a private copy and every subsequent pixel write
-                    // landed there, never in the scanout backing — the screen froze on
-                    // its pre-fork content while the program believed it was drawing
-                    // (kernel-side writes to the same buffer DID reach the display, so
-                    // the virtio-gpu path was exonerated). Shared and device VMAs must
-                    // be inherited as-is: bump the refcount, keep the write permission.
-                    // R-WRITESTORM-3 (fork/VMA atomicity, x86_64 twin): ONE vma_read
-                    // guard spans the cow_exempt scan, the COW page-table copy, and
-                    // the VMA snapshot below. The old two-acquisition shape let a
-                    // same-mm mprotect interleave between the PTE copy and the VMA
-                    // snapshot, handing the child stale PTEs with upgraded VMA flags.
-                    let parent_vma_guard = self.vma_read();
-
-                    let cow_exempt: Vec<(u64, u64)> = parent_vma_guard
-                        .iter()
-                        .filter(|vma| {
-                            vma.flags().contains(crate::mm::vma::VmaFlags::SHARED)
-                                || vma.vma_type() == crate::mm::vma::VmaType::Device
-                        })
-                        .map(|vma| (vma.start().0 as u64, vma.end().0 as u64))
-                        .collect();
-
-                    // SAFETY: self.pgd is a valid root PPN for the current address space. The caller
-                    // (fork) guarantees the parent address space is fully initialized and consistent.
-                    // Per-mm section (split mode): the walk mutates only THIS mm's
-                    // tables and the child's not-yet-published ones; concurrent COW
-                    // faults of this mm take the same per-mm lock. Other mms' writers
-                    // are no longer excluded (they never needed to be).
-                    let _pte_guard = pte_lock_for(self).lock_irqsave();
-                    let new_root_ppn =
-                        copy_page_table_cow(self, &cow_exempt).ok_or(MapError::OutOfMemory)?;
-                    drop(_pte_guard);
-
-                    // new_root_ppn was just returned from copy_page_table_cow, so it
-                    // points to a valid, freshly allocated root page table; space_type
-                    // and brk are valid by construction. (new_shared still carries the
-                    // mm-tree's root contract — the mm/ lane owns its conversion.)
-                    let new_space = 
-                        MmStruct::new_shared(new_root_ppn, self.space_type(), self.brk())
-                    ;
-
-                    {
-                        // Snapshot VMA data under the SAME parent read-guard held
-                        // since before the PTE copy (R-WRITESTORM-3). The child
-                        // write-lock below is a different lock (the child's manager).
-                        let vma_snapshot: Vec<(PageVirtAddr, PageVirtAddr, VmaFlags, VmaType, i32, u64, usize, VmaOrigin)> =
-                            parent_vma_guard.iter().map(|vma| {
-                                (vma.start(), vma.end(), vma.flags(), vma.vma_type(), vma.file_fd(), vma.file_size(), vma.offset(), vma.origin())
-                            }).collect();
-                        // Parent read-lock released here: only the child's manager is
-                        // touched below.
-                        drop(parent_vma_guard);
-
-                        if !vma_snapshot.is_empty() {
-                            let mut new_vma_mgr = new_space.vma_write();
-                            for (start, end, flags, vma_type, file_fd, file_size, offset, origin) in vma_snapshot {
-                                let mut new_vma = Vma::new(start, end, flags);
-                                new_vma.set_type(vma_type);
-                                // Fork copy: inherit the parent's origin stamp and add
-                                // the FORKED modifier (adjudication: "mprotect+FORK"
-                                // = an mprotect established the shape pre-fork).
-                                let mut o = origin;
-                                o.mark_forked();
-                                new_vma.set_origin(o);
-                                new_vma.set_file_fd(file_fd);
-                                new_vma.set_file_size(file_size);
-                                // File-offset continuity across fork (P1: also needed by
-                                // the exec-image-backed segment VMAs' fd fallback path).
-                                new_vma.set_offset(offset);
-                                // Clone the parent's pinned vm_file so the child's
-                                // demand faults read the file even after fd close.
-                                if vma_type == crate::mm::vma::VmaType::FileBacked {
-                                    if let Some(f) = self.get_vma_file(start.as_usize()) {
-                                        new_space.pin_vma_file(start.as_usize(), f);
-                                    }
-                                }
-                                // Increment nattch for shared memory attachments inherited by child
-                                if vma_type == crate::mm::vma::VmaType::SharedMemory && file_fd >= 0 {
-                                    crate::ipc::sysv_shm::shm_attach_vma(file_fd);
-                                }
-                                // Fork copy: the child's mapping carries the same
-                                // virtual size as the parent's (the reference kernel
-                                // copies mm->total_vm with the VMA set). Charge the
-                                // copied VMA's own pages; the merge the manager may
-                                // perform keeps the neighbour's charge intact.
-                                let copied_pages = new_vma.page_count() as u64;
-                                let _ = new_vma_mgr.add(new_vma);
-                                new_space.add_total_vm(copied_pages);
-                            }
-                        }
-                    }
-
-                    // P1 exec demand paging: the child's segment VMAs are unfaulted or
-                    // COW-shared; their backing image is shared (Arc) with the parent.
-
-                    new_space.set_start_code(self.start_code());
-                    new_space.set_end_code(self.end_code());
-                    new_space.set_start_data(self.start_data());
-                    new_space.set_end_data(self.end_data());
-                    new_space.set_start_stack(self.start_stack());
-                    new_space.set_stack_limit(self.stack_limit());
-                    new_space.set_arg_start(self.arg_start());
-                    new_space.set_arg_end(self.arg_end());
-                    new_space.set_env_start(self.env_start());
-                    new_space.set_env_end(self.env_end());
-                    // Linux dup_mm copies mm->saved_auxv: a forked child that later
-                    // crashes dumps the auxv of the exec that built its image.
-                    {
-                        let auxv = self.saved_auxv();
-                        if !auxv.is_empty() {
-                            new_space.set_saved_auxv(&auxv);
-                        }
-                    }
-
-                    // RSS (review 4.14): the child's page tables map (COW-shared) every
-                    // page the parent had resident — inherit the count so OOM badness
-                    // sees forked hogs, not zero-rss newborns.
-                    new_space.add_rss(self.rss());
-
-                    Ok(new_space)
                 }
             }
         }
@@ -10256,13 +10042,9 @@ pub mod x86_64 {
     // consolidation; the INV contracts below are the original audited ones).
     // ---------------------------------------------------------------------------
     use crate::arch::x86_64::pt_regs::PtRegs;
-
-    /// Typed handle to the saved register frame of the current trap entry
-    /// (INV-XE-FRAME-*). Derefs to the live `PtRegs` — every field access,
-    /// read or write, is plain safe Rust through this handle.
-    pub struct SavedFrame<'a> {
-        inner: &'a mut PtRegs,
-    }
+    // The SavedFrame type lives in trap.rs (unsafe-home2 repatriation); the
+    // audited unsafe constructor `from_trap` (INV-XE-FRAME-1/2) stays below.
+    pub use crate::arch::x86_64::trap::SavedFrame;
 
     impl<'a> SavedFrame<'a> {
         /// The audited entry edge (INV-XE-FRAME-1/2).
@@ -10281,28 +10063,9 @@ pub mod x86_64 {
                 inner: { &mut *regs },
             }
         }
-
-        /// The live frame (field access is safe through the reference).
-        #[inline]
-        pub fn regs(&mut self) -> &mut PtRegs {
-            self.inner
-        }
     }
 
-    impl<'a> core::ops::Deref for SavedFrame<'a> {
-        type Target = PtRegs;
-        #[inline]
-        fn deref(&self) -> &PtRegs {
-            self.inner
-        }
-    }
 
-    impl<'a> core::ops::DerefMut for SavedFrame<'a> {
-        #[inline]
-        fn deref_mut(&mut self) -> &mut PtRegs {
-            self.inner
-        }
-    }
 
     pub mod boot {
     // ---------------------------------------------------------------------------
@@ -16429,7 +16192,7 @@ pub mod x86_64 {
         /// audited phys→table edge of the x86_64 mm tree (INV-XE-PT-*).
         #[derive(Clone, Copy)]
         pub struct PtTable {
-            ptr: *mut PageTable,
+            pub(crate) ptr: *mut PageTable,
         }
 
         impl PtTable {
@@ -16460,21 +16223,6 @@ pub mod x86_64 {
                 })
             }
 
-            /// Handle for a frame the caller knows is a LIVE table by structure
-            /// (freshly allocated, or the Arc-pinned/PTE-locked walk targets of
-            /// the fork/COW paths, whose exclusion argument the callers own).
-            /// Still guarded: a frame failing `phys_valid` is corruption, named
-            /// `None` instead of walked (INV-XE-PT-1).
-            #[inline]
-            pub fn from_phys_live(phys: u64) -> Option<PtTable> {
-                Self::from_phys(phys)
-            }
-
-            #[inline]
-            pub fn as_phys_base(&self) -> u64 {
-                self.ptr as u64
-            }
-
             /// Raw bits of entry `idx` (INV-XE-PT-2): the all-zero entry when
             /// `idx` is out of range.
             #[inline]
@@ -16485,12 +16233,6 @@ pub mod x86_64 {
                 // SAFETY: INV-XE-PT-1 (mapped frame) + INV-XE-PT-2 (bounds above)
                 // + INV-XE-PT-3 (raw place projection, no reference formed).
                 { unsafe { core::ptr::addr_of!((*self.ptr).entries[idx]).read() } }
-            }
-
-            /// Typed entry read (see [`Self::get_raw`]).
-            #[inline]
-            pub fn get(&self, idx: usize) -> PageTableEntry {
-                PageTableEntry::from_bits(self.get_raw(idx))
             }
 
             /// Write entry `idx` (INV-XE-PT-2/3): no-op when `idx` is out of
@@ -16508,30 +16250,6 @@ pub mod x86_64 {
                     core::ptr::addr_of_mut!((*self.ptr).entries[idx]).write(entry.bits())
                     }
                 };
-            }
-
-            /// Write raw bits of entry `idx` (see [`Self::set`]).
-            #[inline]
-            pub fn set_raw(&self, idx: usize, bits: u64) {
-                self.set(idx, PageTableEntry::from_bits(bits));
-            }
-
-            /// True when every entry is raw-zero (the emptied-table scans).
-            pub fn all_zero(&self) -> bool {
-                for i in 0..512 {
-                    if self.get_raw(i) != 0 {
-                        return false;
-                    }
-                }
-                true
-            }
-
-            /// Clear every entry (fresh-table discipline; the caller owns the
-            /// frame exclusively — INV-XE-ZP in mmu_init).
-            pub fn zero_entries(&self) {
-                for i in 0..512 {
-                    self.set_raw(i, 0);
-                }
             }
         }
 
@@ -17282,521 +17000,6 @@ pub mod x86_64 {
             // inherent impl, moved verbatim from x86_64/mm/mm_ops.rs (inherent impls may
             // split across modules; the safe methods stayed in place).
             impl MmStruct {
-            // INV-ARCH-MM-OPS-27 (collected 2026-11-27 from x86_64/mm/mm_ops.rs): verbatim body; callers use the safe
-            // wrapper at the original path — obligations unchanged.
-
-                /// Unmap physical pages in specified range
-                ///
-                /// Reference-parity fast path (mmprof attribution, lb332/333): the old
-                /// body ran a full PageTableWalker::walk PER PAGE — four dependent
-                /// memory references per 4KB — measuring 23us per 1MB chunk under the
-                /// OH FFRT arena churn (fixed_cold 24us / fixed_hot 64us vs the
-                /// reference kernel's 1.2/3.4us, pbench P8). The reference walks the
-                /// leaf table directly: resolve the upper chain ONCE per 2MB block,
-                /// then iterate the 512 leaf PTEs. Per-page semantics are bit-exact
-                /// with the old body (same swap/kernel-window/foreign-frame/rmap/
-                /// refcount/clear discipline); exotic shapes (an upper-level leaf in
-                /// the user range) fall back to the per-page walk.
-                pub(crate) fn unmap_pages(
-                    &self,
-                    start: PageVirtAddr,
-                    size: usize,
-                    defer_tlb_flush: bool,
-                    free_emptied_tables: bool,
-                ) -> Result<(), MapError>  {
-
-                    // Serialize against fork's table walk and COW faults (this mm's
-                    // PTE section, INV-LOCK-7).
-                    let mp = crate::debug::mmprof::on();
-                    let mp_tw = if mp { crate::debug::mmprof::now() } else { 0 };
-                    let _pte_guard = pte_lock_for(self).lock();
-                    let mut addr = start.as_usize();
-                    let end = addr.saturating_add(size);
-
-                    // Root guard (same shape as PageTableWalker::walk): a freed-mm
-                    // root fed a garbage PPN used to die in phys_to_virt overflow.
-                    {
-                        let root_pa = self.pgd << PAGE_SHIFT;
-                        if crate::mm::page_desc::descs_published()
-                            && root_pa != 0
-                            && !crate::mm::phys_valid(root_pa as usize)
-                        {
-                            return Ok(());
-                        }
-                    }
-                    let Some(root_table) = PtTable::from_phys(self.pgd << PAGE_SHIFT) else {
-                        return Ok(());
-                    };
-
-                    // PCACHE pin-release batching (perf-gap-hunt 2026-11-04): the
-                    // per-page release_cache_mapping_pin cost a hash probe + claim +
-                    // inode lock + BTreeMap get PER PAGE (~40ns — the dominant cost
-                    // of tearing down fault-around windows). Consecutive PCACHE
-                    // leaves of one inode accumulate their cache indices here and
-                    // flush through ONE put_range_by_key per (inode-change | 64
-                    // pages | end). Ordering discipline unchanged: each page's
-                    // descriptor put_page still happens BEFORE the flush that
-                    // releases its pin ("the pin's release may free an invalidated
-                    // frame — every reference must be gone by then": later is
-                    // stricter than per-page, never earlier).
-                    const PIN_BATCH: usize = 64;
-                    let mut pin_key: u64 = u64::MAX;
-                    let mut pin_batch: [u64; PIN_BATCH] = [0; PIN_BATCH];
-                    let mut pin_n: usize = 0usize;
-                    let mut rss_delta: u64 = 0u64;
-                    macro_rules! flush_pin_batch {
-                        () => {
-                            if pin_n > 0 {
-                                crate::fs::page_cache::get_page_cache()
-                                    .put_range_by_key(pin_key, &pin_batch[..pin_n]);
-                                pin_n = 0;
-                            }
-                        };
-                    }
-
-                    while addr < end {
-                        let a = VirtAddr::new(addr as u64);
-                        let pmd_base = addr & !(PMD_SIZE as usize - 1);
-                        let pmd_end = pmd_base + PMD_SIZE as usize;
-                        let block_end = end.min(pmd_end);
-
-                        let pte4 = root_table.get(a.pgd_index() as usize);
-                        if !pte4.is_valid() {
-                            addr = pmd_end;
-                            continue;
-                        }
-                        if pte4.is_leaf() {
-                            // 1GB leaf at PML4/PUD level: unreachable for user VAs in
-                            // practice; keep the old per-page behavior exactly.
-                            self.unmap_pages_slow(addr, block_end);
-                            addr = block_end;
-                            continue;
-                        }
-                        {
-                            let pa = pte4.phys_addr();
-                            if crate::mm::page_desc::descs_published()
-                                && pa != 0
-                                && !crate::mm::phys_valid(pa as usize)
-                            {
-                                // Stale intermediate (freed/recycled table): the old
-                                // walk bailed None and the read_pte_raw tail did
-                                // nothing for a non-swap raw — skip the block.
-                                addr = pmd_end;
-                                continue;
-                            }
-                        }
-                        let Some(table3) = PtTable::from_phys(pte4.phys_addr()) else {
-                            addr = pmd_end;
-                            continue;
-                        };
-                        let pte3 = table3.get(a.pud_index() as usize);
-                        if !pte3.is_valid() {
-                            addr = pmd_end;
-                            continue;
-                        }
-                        if pte3.is_leaf() {
-                            if pte3.bits() & PageTableEntry::U == 0 {
-                                // Kernel identity/device window leaf: the old body
-                                // skipped these via the U-bit check, one page at a
-                                // time; skipping the block is the same outcome.
-                                addr = pmd_end;
-                                continue;
-                            }
-                            self.unmap_pages_slow(addr, block_end);
-                            addr = block_end;
-                            continue;
-                        }
-                        {
-                            let pa = pte3.phys_addr();
-                            if crate::mm::page_desc::descs_published()
-                                && pa != 0
-                                && !crate::mm::phys_valid(pa as usize)
-                            {
-                                addr = pmd_end;
-                                continue;
-                            }
-                        }
-                        let Some(table2) = PtTable::from_phys(pte3.phys_addr()) else {
-                            addr = pmd_end;
-                            continue;
-                        };
-                        let pte2 = table2.get(a.pmd_index() as usize);
-                        if !pte2.is_valid() {
-                            addr = pmd_end;
-                            continue;
-                        }
-                        if pte2.is_leaf() {
-                            if pte2.bits() & PageTableEntry::U == 0 {
-                                addr = pmd_end;
-                                continue;
-                            }
-                            // A USER 2MB leaf covers the whole block; keep the old
-                            // per-page behavior exactly (fallback).
-                            self.unmap_pages_slow(addr, block_end);
-                            addr = block_end;
-                            continue;
-                        }
-                        {
-                            let pa = pte2.phys_addr();
-                            if crate::mm::page_desc::descs_published()
-                                && pa != 0
-                                && !crate::mm::phys_valid(pa as usize)
-                            {
-                                addr = pmd_end;
-                                continue;
-                            }
-                        }
-                        let Some(table1) = PtTable::from_phys(pte2.phys_addr()) else {
-                            addr = pmd_end;
-                            continue;
-                        };
-
-                        // Leaf-table iteration: identical per-page semantics to the
-                        // old walk()-based body.
-                        let mut va = addr;
-                        while va < block_end {
-                            let idx = (((va as u64) >> PAGE_SHIFT) & 0x1ff) as usize;
-                            let raw = table1.get_raw(idx);
-                            if raw == 0 {
-                                va += PAGE_SIZE_USIZE;
-                                continue;
-                            }
-                            if mp {
-                                crate::debug::mmprof::bump(crate::debug::mmprof::S_UNPAGES, 1);
-                            }
-                            if raw & PageTableEntry::P == 0 {
-                                // Swap entry (P=0 leaf): free the swap slot and clear
-                                // the PTE (the old read_pte_raw tail). A non-swap P=0
-                                // leaf (PROT_NONE marker / migration entry) is left
-                                // alone, exactly like the old body.
-                                if crate::mm::swap::is_swap_entry(raw) {
-                                    crate::mm::swap::swap_free_slot(
-                                        crate::mm::swap::swap_entry_type(raw),
-                                        crate::mm::swap::swap_entry_offset(raw),
-                                    );
-                                    Self::unmap_clear_leaf(table1, idx, va);
-                                }
-                                va += PAGE_SIZE_USIZE;
-                                continue;
-                            }
-                            // E8-MM: a valid leaf WITHOUT the U bit is a KERNEL
-                            // translation the user VA range overlaps (identity device
-                            // windows cloned into every root). Not this mm's page.
-                            if raw & PageTableEntry::U == 0 {
-                                va += PAGE_SIZE_USIZE;
-                                continue;
-                            }
-                            let ppn_val = (raw & PageTableEntry::PHYS_MASK_PUBLIC) >> PAGE_SHIFT;
-                            // Foreign frame (kernel-heap GEM/fb backing): not this
-                            // mm's to put/free — clear the PTE only.
-                            if crate::mm::page_alloc::is_foreign_user_frame(
-                                (ppn_val as usize) << PAGE_SHIFT,
-                            ) {
-                                 Self::unmap_clear_leaf(table1, idx, va) ;
-                                va += PAGE_SIZE_USIZE;
-                                continue;
-                            }
-                            // Remove reverse mapping before clearing PTE, then drop
-                            // this mapping's reference; the last reference frees the
-                            // page.
-                            use crate::mm::page_desc::page_desc;
-                            let leaf_is_pcache = raw & cow_flags::PCACHE != 0;
-                            // RO alias (PCACHE_RO): the leaf owns NEITHER a descriptor
-                            // reference NOR a cache pin — only the mapcount. The
-                            // mapcount drop (page_remove_rmap above) is its whole
-                            // teardown.
-                            let leaf_is_ro = raw & cow_flags::PCACHE_RO != 0;
-                            if let Some(page) = page_desc(ppn_val as usize) {
-                                // Multi-mapping bookkeeping: drop this (mm, vpn) from
-                                // the page's alternate rmap slots. PCACHE leaves never
-                                // record an rmap (the frame's mapping/index keys
-                                // belong to the page cache) — the alt-slot scan is a
-                                // guaranteed no-op for them, so skip it (perf-gap-hunt:
-                                // it costs a scan per page in fault-around teardown).
-                                if !leaf_is_pcache {
-                                    page.rmap_alt_remove(
-                                        self as *const _ as usize,
-                                        va / PAGE_SIZE_USIZE,
-                                    );
-                                }
-                                if page.is_mapped() {
-                                    crate::mm::rmap::page_remove_rmap(page);
-                                }
-                                if !leaf_is_ro {
-                                    let new_ref =
-                                        page.put_page_site(crate::debug::driftwatch::S_UNMAP_X86);
-                                    if new_ref == 0 {
-                                        // Cache-backed leaf: the frame still belongs to
-                                        // the page cache — a zero put here is a phantom
-                                        // put; leaking beats wiring the live cache frame
-                                        // into the zone (pcachewedge lane; see
-                                        // pcache_leaf_phantom_zero_put).
-                                        if leaf_is_pcache {
-                                            crate::mm::page_alloc::pcache_leaf_phantom_zero_put(
-                                                (ppn_val as usize) << PAGE_SHIFT,
-                                                "unmap-fast",
-                                            );
-                                        } else {
-                                            crate::mm::page_alloc::free_pages(
-                                                (ppn_val as usize) << PAGE_SHIFT, 0,
-                                            );
-                                        }
-                                    }
-                                    // PCACHE mapping (filemap_fault): drop this mapping's
-                                    // page-cache pin AFTER the descriptor put (see
-                                    // release_cache_mapping_pin). Order matters: the pin's
-                                    // release may free an invalidated frame — every
-                                    // reference must be gone by then. Consecutive leaves
-                                    // of one inode BATCH through put_range_by_key (one
-                                    // claim + lock per 64 pages; per-page release only on
-                                    // key change / batch full / end).
-                                    if leaf_is_pcache {
-                                        let key = page.mapping() as u64;
-                                        let index = page.index() as u64;
-                                        if pin_n == PIN_BATCH || (pin_n > 0 && key != pin_key) {
-                                            flush_pin_batch!();
-                                            pin_key = key;
-                                        }
-                                        pin_batch[pin_n] = index;
-                                        pin_n += 1;
-                                    }
-                                }
-                            }
-                             Self::unmap_clear_leaf(table1, idx, va) ;
-                            // RSS accounting: one resident page leaves this address
-                            // space (accumulated; one atomic for the whole range —
-                            // perf-gap-hunt: the per-page fetch_add showed up in
-                            // fault-around window teardown).
-                            rss_delta += 1;
-                            va += PAGE_SIZE_USIZE;
-                        }
-
-                        // (fork-frag lane) EMPTIED-TABLE FREE — the fragmentation
-                        // source fix. munmap historically left emptied leaf tables
-                        // linked (36 tables vs 61 present PTEs in the pbench p4
-                        // parent); every later fork allocated a child frame per
-                        // table and every teardown walked them all. When this pass
-                        // just finished a table's LAST block, the table's PTEs are
-                        // as final as this syscall makes them: scan the whole 512
-                        // entries; all-zero (no mappings, no swap slots, no
-                        // PROT_NONE markers, no kernel device-window leaves) means
-                        // the frame is dead weight — unlink the PMD entry and
-                        // defer-free the frame behind the TLB-flush epoch
-                        // (mmu_init::pt_free_emptied_table owns the protocol).
-                        // `free_emptied_tables` is set by munmap only — madvise
-                        // (MADV_DONTNEED) zaps keep tables under live VMAs.
-                        if free_emptied_tables && block_end == pmd_end && table1.all_zero() {
-                            crate::arch::x86_64::mm::mmu_init::pt_free_emptied_table(
-                                table2,
-                                a.pmd_index() as usize,
-                                pte2.phys_addr(),
-                                self.tlb_cpu_mask(),
-                            );
-                        }
-                        addr = block_end;
-                    }
-
-                    // Release the tail of the pin batch (the macro borrows the locals).
-                    flush_pin_batch!();
-                    if rss_delta > 0 {
-                        self.sub_rss(rss_delta);
-                    }
-                    // hp89 hunt: record this PTE-clearing pass for post-hoc #GP
-                    // attribution (mm/unwatch — no printk on the record path).
-                    crate::mm::unwatch::note(
-                        crate::mm::unwatch::KIND_UNMAP_PAGES,
-                        start.as_usize() as u64,
-                        end as u64,
-                        rss_delta,
-                    );
-
-                    if mp {
-                        crate::debug::mmprof::add(crate::debug::mmprof::MU_WALK, mp_tw);
-                    }
-                    let mp_tt = if mp { crate::debug::mmprof::now() } else { 0 };
-                    if !defer_tlb_flush {
-                        crate::arch::ipi::flush_tlb_others_mm(
-                            self.tlb_cpu_mask(),
-                            start.as_usize() as u64,
-                            end as u64,
-                        );
-                        // Full TLB flush (CR3 reload); required after clearing PTEs so
-                        // subsequent accesses use the updated page table.
-                        crate::arch::mm::asid::flush_tlb_all();
-                    }
-                    if mp {
-                        crate::debug::mmprof::add(crate::debug::mmprof::MU_TLB, mp_tt);
-                    }
-
-                    Ok(())
-                }
-
-            // INV-ARCH-MM-OPS-26 (collected 2026-11-27 from x86_64/mm/mm_ops.rs): verbatim body; callers use the safe
-            // wrapper at the original path — obligations unchanged.
-
-                /// Copy address space using Copy-on-Write mechanism
-                pub fn fork(&self) -> Result<MmStruct, MapError>  {
-
-                    // R-WRITESTORM-3 (fork/VMA atomicity), phase-2 shape: SNAPSHOT
-                    // FIRST. The original protocol held ONE vma_read guard across the
-                    // cow_exempt scan, the COW page-table copy, AND the VMA snapshot so
-                    // the child could never pair OLD PTEs with NEW (mprotect-upgraded)
-                    // VMA flags — the SIGSEGV/EACCES "Permission denied" family. But a
-                    // vma_read guard is preempt-disabling, so that shape also pinned the
-                    // whole (multi-second, large-mm) COW walk to one CPU — the launcher
-                    // line's structural wall (session-G sc62/64 strand monsters).
-                    //
-                    // Snapshot-first keeps the consistency and drops the long hold:
-                    // exempt scan AND VMA snapshot come from the SAME read-guard era,
-                    // so the child pairs PTEs and VMAs of one coherent pre-fork
-                    // generation. The walk then runs with NO vma lock and only
-                    // per-leaf-table PTE-lock chunks (see copy_page_table_cow); a
-                    // concurrent mprotect/munmap/mmap on the parent interleaves at
-                    // per-PTE granularity and simply stays out of the child's
-                    // snapshot — the race-equivalent outcome POSIX already assigns to
-                    // mm writers concurrent with fork.
-                    // forkprof (cmdline forkprof=1): phase split of the mm fork —
-                    // snapshot / COW walk / VMA replay. One relaxed load when off.
-                    let fp = crate::debug::forkprof::on();
-                    let fp_t_snap = if fp { crate::debug::forkprof::now() } else { 0 };
-                    let (cow_exempt, vma_snapshot, vma_ranges): (Vec<(u64, u64)>, Vec<(PageVirtAddr, PageVirtAddr, VmaFlags, VmaType, i32, u64, usize, VmaOrigin)>, Vec<(u64, u64)>) = {
-                        let parent_vma_guard = self.vma_read();
-
-                        // COW-exempt VMA regions (MAP_SHARED / device mappings). fork's COW
-                        // walk historically write-protected EVERY user-writable PTE — in
-                        // the PARENT too. A MAP_SHARED mapping then COW-faulted on the
-                        // first post-fork store: the fault handler allocated a private
-                        // copy and every subsequent store landed there, never in the
-                        // shared backing (the fbterm framebuffer-freeze root cause on
-                        // riscv64). Shared and device VMAs must be inherited as-is:
-                        // bump the refcount, keep the write permission.
-                        let exempt: Vec<(u64, u64)> = parent_vma_guard
-                            .iter()
-                            .filter(|vma| {
-                                vma.flags().contains(crate::mm::vma::VmaFlags::SHARED)
-                                    || vma.vma_type() == crate::mm::vma::VmaType::Device
-                            })
-                            .map(|vma| (vma.start().0 as u64, vma.end().0 as u64))
-                            .collect();
-
-                        // Snapshot VMA data under the SAME parent read-guard (R-WRITESTORM-3
-                        // consistency era — see the comment above).
-                        let snapshot: Vec<(PageVirtAddr, PageVirtAddr, VmaFlags, VmaType, i32, u64, usize, VmaOrigin)> =
-                            parent_vma_guard.iter().map(|vma| {
-                                (vma.start(), vma.end(), vma.flags(), vma.vma_type(), vma.file_fd(), vma.file_size(), vma.offset(), vma.origin())
-                            }).collect();
-
-                        // (sysmm-2x lane) Full VMA range list, same guard, same era:
-                        // bounds the COW walk's leaf-table scans (see
-                        // copy_page_table_cow). VMA iteration is sorted and disjoint.
-                        let ranges: Vec<(u64, u64)> = parent_vma_guard
-                            .iter()
-                            .map(|vma| (vma.start().0 as u64, vma.end().0 as u64))
-                            .collect();
-
-                        (exempt, snapshot, ranges)
-                    };
-                    if fp {
-                        crate::debug::forkprof::add(crate::debug::forkprof::P_MM_SNAPSHOT, fp_t_snap);
-                        crate::debug::forkprof::bump(
-                            crate::debug::forkprof::S_FORKS_VMASES,
-                            vma_snapshot.len() as u64,
-                        );
-                    }
-
-                    // SAFETY: self.pgd is a valid root PPN for the current address space. The caller
-                    // (fork) guarantees the parent address space is fully initialized and consistent.
-                    // The walk takes the PARENT's per-mm PTE section internally per leaf
-                    // table and may cond_resched between chunks (launcher wall fix — see
-                    // the function's own comment for the exclusion argument).
-                    let fp_t_cow = if fp { crate::debug::forkprof::now() } else { 0 };
-                    let new_root_ppn =
-                        copy_page_table_cow(self, &cow_exempt, &vma_ranges).ok_or(MapError::OutOfMemory)?;
-                    if fp {
-                        crate::debug::forkprof::add(crate::debug::forkprof::P_MM_COW, fp_t_cow);
-                    }
-
-                    // new_root_ppn was just returned from copy_page_table_cow, so it
-                    // points to a valid, freshly allocated root page table. space_type
-                    // and brk are valid by construction from the current address space.
-                    // (new_shared still carries the mm-tree's root contract — the
-                    // mm/ lane owns its conversion.)
-                    let new_space = 
-                        MmStruct::new_shared(new_root_ppn, self.space_type(), self.brk())
-                    ;
-
-                    {
-                        // Everything after this point only touches the CHILD's manager
-                        // (the snapshot was taken before the walk — no parent lock held).
-                        let fp_t_replay = if fp { crate::debug::forkprof::now() } else { 0 };
-                        if !vma_snapshot.is_empty() {
-                            let mut new_vma_mgr = new_space.vma_write();
-                            for (start, end, flags, vma_type, file_fd, file_size, offset, origin) in vma_snapshot {
-                                let mut new_vma = Vma::new(start, end, flags);
-                                new_vma.set_type(vma_type);
-                                // Fork copy: inherit the parent's origin stamp and add
-                                // the FORKED modifier (adjudication: "mprotect+FORK"
-                                // = an mprotect established the shape pre-fork).
-                                let mut o = origin;
-                                o.mark_forked();
-                                new_vma.set_origin(o);
-                                new_vma.set_file_fd(file_fd);
-                                new_vma.set_file_size(file_size);
-                                // File-offset continuity across fork (P1: also needed by
-                                // the exec-image-backed segment VMAs' fd fallback path).
-                                new_vma.set_offset(offset);
-                                // Clone the parent's pinned vm_file so the child's
-                                // demand faults read the file even after fd close.
-                                if vma_type == crate::mm::vma::VmaType::FileBacked {
-                                    if let Some(f) = self.get_vma_file(start.as_usize()) {
-                                        new_space.pin_vma_file(start.as_usize(), f);
-                                    }
-                                }
-                                // Increment nattch for shared memory attachments inherited by child
-                                if vma_type == crate::mm::vma::VmaType::SharedMemory && file_fd >= 0 {
-                                    crate::ipc::sysv_shm::shm_attach_vma(file_fd);
-                                }
-                                // Fork copy: the child's mapping carries the same
-                                // virtual size as the parent's (the reference kernel
-                                // copies mm->total_vm with the VMA set). Charge the
-                                // copied VMA's own pages; the merge the manager may
-                                // perform keeps the neighbour's charge intact.
-                                let copied_pages = new_vma.page_count() as u64;
-                                let _ = new_vma_mgr.add(new_vma);
-                                new_space.add_total_vm(copied_pages);
-                            }
-                        }
-                        if fp {
-                            crate::debug::forkprof::add(crate::debug::forkprof::P_MM_REPLAY, fp_t_replay);
-                        }
-                    }
-
-                    new_space.set_start_code(self.start_code());
-                    new_space.set_end_code(self.end_code());
-                    new_space.set_start_data(self.start_data());
-                    new_space.set_end_data(self.end_data());
-                    new_space.set_start_stack(self.start_stack());
-                    new_space.set_stack_limit(self.stack_limit());
-                    new_space.set_arg_start(self.arg_start());
-                    new_space.set_arg_end(self.arg_end());
-                    new_space.set_env_start(self.env_start());
-                    new_space.set_env_end(self.env_end());
-                    // Linux dup_mm copies mm->saved_auxv: a forked child that later
-                    // crashes dumps the auxv of the exec that built its image.
-                    {
-                        let auxv = self.saved_auxv();
-                        if !auxv.is_empty() {
-                            new_space.set_saved_auxv(&auxv);
-                        }
-                    }
-
-                    // RSS: the child's page tables map (COW-shared) every page the
-                    // parent had resident — inherit the count so OOM badness sees
-                    // forked hogs, not zero-rss newborns.
-                    new_space.add_rss(self.rss());
-
-                    Ok(new_space)
-                }
             }
         }
 
@@ -23160,7 +22363,7 @@ pub mod aarch64 {
         /// audited phys→table edge of the aarch64 mm tree (INV-AE-PT-*).
         #[derive(Clone, Copy)]
         pub struct PtTable {
-            ptr: *mut PageTable,
+            pub(crate) ptr: *mut PageTable,
         }
 
         impl PtTable {
@@ -23185,31 +22388,12 @@ pub mod aarch64 {
                 })
             }
 
-            /// Handle for a frame the caller knows is a LIVE table by structure
-            /// (freshly allocated, or the PTE-locked walk targets of the
-            /// fork/COW paths, whose exclusion argument the callers own).
-            #[inline]
-            pub fn from_phys_live(phys: u64) -> Option<PtTable> {
-                Self::from_phys(phys)
-            }
-
-            #[inline]
-            pub fn as_phys_base(&self) -> u64 {
-                self.ptr as u64
-            }
-
             /// Raw bits of entry `idx` (INV-AE-PT-2: masked into 0..512).
             #[inline]
             pub fn get_raw(&self, idx: usize) -> u64 {
                 // SAFETY: INV-AE-PT-1 (mapped frame) + INV-AE-PT-2 (masked index)
                 // + INV-AE-PT-3 (raw place projection, no reference formed).
                 { unsafe { core::ptr::addr_of!((*self.ptr).entries[idx & 0x1FF]).read() } }.bits()
-            }
-
-            /// Typed entry read (see [`Self::get_raw`]).
-            #[inline]
-            pub fn get(&self, idx: usize) -> PageTableEntry {
-                PageTableEntry::from_bits(self.get_raw(idx))
             }
 
             /// Write entry `idx` (INV-AE-PT-2/3).
@@ -23224,24 +22408,6 @@ pub mod aarch64 {
                         .write(entry)
                     }
                 };
-            }
-
-            /// True when every entry is raw-zero (the emptied-table scans).
-            pub fn all_zero(&self) -> bool {
-                for i in 0..512 {
-                    if self.get_raw(i) != 0 {
-                        return false;
-                    }
-                }
-                true
-            }
-
-            /// Clear every entry (fresh-table discipline; the caller owns the
-            /// frame exclusively).
-            pub fn zero_entries(&self) {
-                for i in 0..512 {
-                    self.set(i, PageTableEntry::new());
-                }
             }
         }
 
@@ -24105,134 +23271,6 @@ pub mod aarch64 {
                     crate::arch::ipi::flush_tlb_others();
 
                     Ok(())
-                }
-
-            // INV-ARCH-MM-OPS-4 (collected 2026-11-27 from aarch64/mm/mm_ops.rs): verbatim body; callers use the safe
-            // wrapper at the original path — obligations unchanged.
-
-                /// Copy address space using Copy-on-Write (twin contract: COW-exempt
-                /// VMA ranges inherited writable, everything else downgraded in BOTH
-                /// parent and child; one vma_read guard spans the exempt scan, the
-                /// PTE copy and the VMA snapshot — R-WRITESTORM-3).
-                pub fn fork(&self) -> Result<MmStruct, MapError>  {
-
-                    let parent_vma_guard = self.vma_read();
-
-                    let cow_exempt: Vec<(u64, u64)> = parent_vma_guard
-                        .iter()
-                        .filter(|vma| {
-                            vma.flags().contains(crate::mm::vma::VmaFlags::SHARED)
-                                || vma.vma_type() == crate::mm::vma::VmaType::Device
-                        })
-                        .map(|vma| (vma.start().0 as u64, vma.end().0 as u64))
-                        .collect();
-
-                    // SAFETY: self.pgd is a valid root PPN for the current address
-                    // space; the caller (fork) guarantees the parent is fully
-                    // initialized and consistent.
-                    // Per-mm section (split mode; riscv64 twin comment): the walk
-                    // mutates only THIS mm's tables and the child's unpublished ones.
-                    let _pte_guard = pte_lock_for(self).lock_irqsave();
-                    let new_root_ppn = {
-                        copy_page_table_cow(self, &cow_exempt).ok_or(MapError::OutOfMemory)?
-                    };
-                    drop(_pte_guard);
-
-                    // SAFETY: new_root_ppn comes from copy_page_table_cow — a valid,
-                    // freshly allocated root. space_type and brk are valid by
-                    // construction from the current address space.
-                    let new_space = {
-                        MmStruct::new_shared(
-                            new_root_ppn,
-                            self.space_type(),
-                            self.brk(),
-                        )
-                    };
-
-                    {
-                        // Snapshot VMA data under the SAME parent read-guard held
-                        // since before the PTE copy (twin R-WRITESTORM-3).
-                        let vma_snapshot: Vec<(
-                            PageVirtAddr,
-                            PageVirtAddr,
-                            VmaFlags,
-                            VmaType,
-                            i32,
-                            u64,
-                            usize,
-                            VmaOrigin,
-                        )> = parent_vma_guard
-                            .iter()
-                            .map(|vma| {
-                                (
-                                    vma.start(),
-                                    vma.end(),
-                                    vma.flags(),
-                                    vma.vma_type(),
-                                    vma.file_fd(),
-                                    vma.file_size(),
-                                    vma.offset(),
-                                    vma.origin(),
-                                )
-                            })
-                            .collect();
-                        drop(parent_vma_guard);
-
-                        if !vma_snapshot.is_empty() {
-                            let mut new_vma_mgr = new_space.vma_write();
-                            for (start, end, flags, vma_type, file_fd, file_size, offset, origin) in
-                                vma_snapshot
-                            {
-                                let mut new_vma = Vma::new(start, end, flags);
-                                new_vma.set_type(vma_type);
-                                let mut o = origin;
-                                o.mark_forked();
-                                new_vma.set_origin(o);
-                                new_vma.set_file_fd(file_fd);
-                                new_vma.set_file_size(file_size);
-                                new_vma.set_offset(offset);
-                                // Clone the pinned vm_file so the child's demand
-                                // faults read the file after fd close (twin P1).
-                                if vma_type == crate::mm::vma::VmaType::FileBacked {
-                                    if let Some(f) = self.get_vma_file(start.as_usize()) {
-                                        new_space.pin_vma_file(start.as_usize(), f);
-                                    }
-                                }
-                                // Shared-memory attachments: increment nattch.
-                                if vma_type == crate::mm::vma::VmaType::SharedMemory && file_fd >= 0 {
-                                    crate::ipc::sysv_shm::shm_attach_vma(file_fd);
-                                }
-                                let copied_pages = new_vma.page_count() as u64;
-                                let _ = new_vma_mgr.add(new_vma);
-                                new_space.add_total_vm(copied_pages);
-                            }
-                        }
-                    }
-
-                    new_space.set_start_code(self.start_code());
-                    new_space.set_end_code(self.end_code());
-                    new_space.set_start_data(self.start_data());
-                    new_space.set_end_data(self.end_data());
-                    new_space.set_start_stack(self.start_stack());
-                    new_space.set_stack_limit(self.stack_limit());
-                    new_space.set_arg_start(self.arg_start());
-                    new_space.set_arg_end(self.arg_end());
-                    new_space.set_env_start(self.env_start());
-                    new_space.set_env_end(self.env_end());
-                    // dup_mm parity: the child that later crashes dumps the auxv of
-                    // the exec that built its image.
-                    {
-                        let auxv = self.saved_auxv();
-                        if !auxv.is_empty() {
-                            new_space.set_saved_auxv(&auxv);
-                        }
-                    }
-
-                    // RSS: the child's tables map (COW-shared) every page the parent
-                    // had resident — inherit the count for OOM badness.
-                    new_space.add_rss(self.rss());
-
-                    Ok(new_space)
                 }
             }
         }
@@ -25219,158 +24257,3 @@ pub mod aarch64 {
         }
         }
 }
-
-pub mod uaccess_safe {
-// ---------------------------------------------------------------------------
-// Collected from kernel/src/arch/uaccess_safe.rs (2026-11-27)
-// Every unsafe-carrying item of the source file moved here verbatim; the
-// original paths stay alive via safe wrappers / re-exports.
-// ---------------------------------------------------------------------------
-    use crate::arch::uaccess;
-    use crate::arch::uaccess_safe::*;
-
-    // INV-ARCH-UACCESS-SAFE-6 (collected 2026-11-27): the unsafe-carrying methods of this
-    // inherent impl, moved verbatim from uaccess_safe.rs (inherent impls may
-    // split across modules; the safe methods stayed in place).
-    impl UserSlice {
-    // INV-ARCH-UACCESS-SAFE-5 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-        /// Copy the range into `dst` (kernel memory). Returns the number
-        /// of bytes NOT copied (0 = complete). On failure the uncopied
-        /// tail of `dst` is zero-filled by the primitive.
-        #[inline]
-        pub fn copy_in(&self, dst: &mut [u8]) -> usize  {  // blanket: the former unsafe-fn contract, now explicit
-
-            // SAFETY: dst is a mutable slice (kernel side proven by the
-            // type system); the user side fault-safes inside.
-            
-                uaccess::copy_from_user(dst.as_mut_ptr(), self.addr as *const u8, dst.len())
-            
-         }
-
-    // INV-ARCH-UACCESS-SAFE-4 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-        /// Copy `src` (kernel memory) out to the range. Returns the number
-        /// of bytes NOT copied (0 = complete).
-        #[inline]
-        pub fn copy_out(&self, src: &[u8]) -> usize  {  // blanket: the former unsafe-fn contract, now explicit
-
-            // SAFETY: src is a shared slice (kernel side proven by the
-            // type system); the user side fault-safes inside.
-             uaccess::copy_to_user(self.addr as *mut u8, src.as_ptr(), src.len()) 
-         }
-
-    // INV-ARCH-UACCESS-SAFE-3 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-        /// Zero-fill the range. Returns the number of bytes NOT cleared.
-        #[inline]
-        pub fn clear(&self) -> usize  {  // blanket: the former unsafe-fn contract, now explicit
-
-            // SAFETY: fault-safe primitive; any address is sound to pass.
-             uaccess::clear_user(self.addr as *mut u8, self.len) 
-         }
-
-    // INV-ARCH-UACCESS-SAFE-2 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-        /// Read one `Copy` value at byte `offset` inside the range.
-        /// `None` when `offset` leaves no room for `T` or the access
-        /// fails.
-        #[inline]
-        pub fn read_at<T: Copy>(&self, offset: usize) -> Option<T>  {  // blanket: the former unsafe-fn contract, now explicit
-
-            if offset.checked_add(core::mem::size_of::<T>())? > self.len {
-                return None;
-            }
-            // SAFETY: T is Copy; bounds-checked against the handle's own
-            // length; the user side fault-safes inside the primitive.
-             uaccess::get_user(self.addr.wrapping_add(offset) as *const T) 
-         }
-
-    // INV-ARCH-UACCESS-SAFE-1 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-        /// Write one `Copy` value at byte `offset` inside the range;
-        /// false when `offset` leaves no room for `T` or the access fails.
-        #[inline]
-        pub fn write_at<T: Copy>(&self, offset: usize, value: T) -> bool  {  // blanket: the former unsafe-fn contract, now explicit
-
-            match offset.checked_add(core::mem::size_of::<T>()) {
-                Some(end) if end <= self.len => {}
-                _ => return false,
-            }
-            // SAFETY: T is Copy; bounds-checked against the handle's own
-            // length; the user side fault-safes inside the primitive.
-             uaccess::put_user(self.addr.wrapping_add(offset) as *mut T, value) 
-         }
-    }
-
-    // INV-ARCH-UACCESS-SAFE-9 (collected 2026-11-27): the unsafe-carrying methods of this
-    // inherent impl, moved verbatim from uaccess_safe.rs (inherent impls may
-    // split across modules; the safe methods stayed in place).
-    impl<T: Copy> UserPtr<T> {
-    // INV-ARCH-UACCESS-SAFE-8 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-        /// Read the value; `None` on a rejected range or user page fault.
-        #[inline]
-        pub fn read(&self) -> Option<T>  {  // blanket: the former unsafe-fn contract, now explicit
-
-            // SAFETY: T is Copy and the primitive validates/fault-safes
-            // the user address itself.
-             uaccess::get_user(self.addr as *const T) 
-         }
-
-    // INV-ARCH-UACCESS-SAFE-7 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-        /// Write `value`; false on a rejected range or user page fault.
-        #[inline]
-        pub fn write(&self, value: T) -> bool  {  // blanket: the former unsafe-fn contract, now explicit
-
-            // SAFETY: T is Copy and the primitive validates/fault-safes
-            // the user address itself.
-             uaccess::put_user(self.addr as *mut T, value) 
-         }
-    }
-
-    // INV-ARCH-UACCESS-SAFE-10 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-
-    // INV-ARCH-UACCESS-SAFE-11 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-
-    // INV-ARCH-UACCESS-SAFE-12 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-
-    // INV-ARCH-UACCESS-SAFE-13 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-
-    // INV-ARCH-UACCESS-SAFE-14 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-
-    // INV-ARCH-UACCESS-SAFE-15 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-
-    // INV-ARCH-UACCESS-SAFE-16 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-
-    // INV-ARCH-UACCESS-SAFE-17 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-
-    // INV-ARCH-UACCESS-SAFE-18 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
-    // wrapper at the original path — obligations unchanged.
-
-}
-

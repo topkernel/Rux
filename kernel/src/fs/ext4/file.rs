@@ -5262,7 +5262,7 @@ fn ext4_write_at_core_src(
     if let Some(h) = journal_handle.as_mut() {
         // h is the journal handle this core just created; the
         // setter only stores it into the current task's cell.
-        crate::fs::edges::jbd2_handle_set(h as *mut _);
+        crate::fs::jbd2::jbd2_handle_set(h as *mut _);
     }
 
     // Read ext4 inode from disk (write needs fresh on-disk data)
@@ -5271,7 +5271,7 @@ fn ext4_write_at_core_src(
         Err(e) => {
             if journal_handle.is_some() {
                 // clears the same cell the setter above filled.
-                crate::fs::edges::jbd2_handle_clear();
+                crate::fs::jbd2::jbd2_handle_clear();
                 if let Some(mut h) = journal_handle {
                     let _ = super::journal::ext4_journal_stop(&mut h);
                 }
@@ -5400,7 +5400,7 @@ fn ext4_write_at_core_src(
     if journal_handle.is_some() {
         // clears the current task's journal-handle cell (the
         // setter's twin).
-        crate::fs::edges::jbd2_handle_clear();
+        crate::fs::jbd2::jbd2_handle_clear();
         if let Some(mut h) = journal_handle {
             let _ = super::journal::ext4_journal_stop(&mut h);
         }

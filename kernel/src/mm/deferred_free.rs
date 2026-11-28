@@ -235,8 +235,29 @@ pub fn drain(now: u64) -> usize {
             // claimed "calls dealloc_direct" but the code never did.
             // kfree never re-defers, so the no-re-defer contract holds
             // (INV-MM-8 drain arm).
-            super::edges::defer_dealloc(ptr, layout);
+            super::deferred_free::defer_dealloc(ptr, layout);
         }
     }
     batch_n
+}
+
+// Repatriated from the audited mm edges file (unsafe-home2): fully-safe
+// routing/addressing helpers over the pglist/slab/buddy safe primitives
+// (INV-MM-1 shared arms, INV-MM-8 drain arm, INV-MM-9 init arm carried
+// with the verbatim bodies).
+
+/// Route one drained entry's dealloc by region (INV-MM-8 drain arm:
+/// kfree for slab-resident pointers, the untracked buddy dealloc for
+/// heap pointers — never the intercepted GlobalAlloc path, so a drained
+/// entry cannot be re-deferred).
+#[inline]
+pub fn defer_dealloc(ptr: usize, layout: core::alloc::Layout) {
+    let in_slab = crate::mm::slab::slab_region()
+        .map(|(s, e)| ptr >= s && ptr < e)
+        .unwrap_or(false);
+    if in_slab {
+        crate::mm::kfree(ptr as *mut u8);
+    } else {
+        crate::mm::buddy_allocator::dealloc_untracked_pub(ptr as *mut u8, layout);
+    }
 }

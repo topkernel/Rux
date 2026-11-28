@@ -64,6 +64,7 @@
 // BEST-EFFORT: they re-read the lock word and owner fields to print
 // diagnostics while the machine is already failing — correctness is
 // the pre-panic discipline, these reads tolerate garbage.)
+use crate::sync::edges::rawspin_ref;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -519,7 +520,7 @@ impl RawSpinlock {
         for &b in msg_lw {
             crate::console::uart_putc_raw(b);
         }
-        let lw = crate::sync::edges::rawspin_locked_word(lock_addr);
+        let lw = crate::sync::spinlock::rawspin_locked_word(lock_addr);
         let mut shift_lw: i32 = 8;
         while shift_lw > 0 {
             shift_lw -= 4;
@@ -550,7 +551,7 @@ impl RawSpinlock {
             }
             // lock_addr is a valid RawSpinlock pointer (from lock());
             // the deref crosses the audited INV-SY-5 edge.
-            let holder = crate::sync::edges::rawspin_owner(lock_addr);
+            let holder = crate::sync::spinlock::rawspin_owner(lock_addr);
             let mut holder_cpu: Option<usize> = None;
             if holder == 0 {
                 let msg5 = b"switching";
@@ -1263,3 +1264,23 @@ pub fn raw_spin_unlock(l: &RawSpinlock) { l.unlock(); }
 pub fn raw_spin_is_locked(l: &RawSpinlock) -> bool { l.is_locked() }
 #[inline(always)]
 pub fn raw_spin_trylock(l: &mut RawSpinlock) -> bool { l.try_lock() }
+
+// Repatriated from the audited sync edges file (unsafe-home2): fully safe
+// diagnostic/read helpers (INV-SY-5 wedged-lock reads, the printable
+// user-string snapshot, INV-SY-7's lock-held cb-list rewire). Bodies
+// verbatim; they keep calling the floor's audited rawspin_ref /
+// read_bytes_via_task edges unchanged.
+
+/// The lock WORD value of a wedged lock (INV-SY-5, the R11 unblinding).
+#[inline]
+pub fn rawspin_locked_word(lock_addr: *const crate::sync::spinlock::RawSpinlock) -> u32 {
+    rawspin_ref(lock_addr).locked_word()
+}
+
+
+/// The owner stamp of a wedged lock (INV-SY-5, the holder hunt).
+#[cfg(feature = "dfx-lock-owner")]
+#[inline]
+pub fn rawspin_owner(lock_addr: *const crate::sync::spinlock::RawSpinlock) -> usize {
+    rawspin_ref(lock_addr).owner.load(core::sync::atomic::Ordering::Relaxed)
+}
