@@ -153,6 +153,14 @@ pub mod timer;
 pub mod panic_policy;
 pub mod trace;
 pub mod perf;
+pub mod bpf;
+// The bpf tree is #![forbid(unsafe_code)]; the subsystem's ONE audited
+// unsafe file lives OUTSIDE the tree, declared here (the syscall/
+// lib.rs sibling convention). The FILE is `bpf/unsafe.rs` (the gate's
+// per-subsystem name); the module id keeps the `edges` convention so
+// call sites read like the other subsystems'.
+#[path = "bpf/unsafe.rs"]
+pub(crate) mod bpf_edges;
 pub mod module;
 #[cfg(feature = "cov-dump")]
 pub mod cov;
