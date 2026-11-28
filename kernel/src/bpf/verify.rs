@@ -1088,7 +1088,10 @@ pub fn verify(prog: &mut BpfProg, ctx_size: usize) -> Result<(), VerifyError> {
     if is_lddw_continuation(&walker.prog.insns, 0) {
         return Err(verr(E_ACCES, "program starts mid-ld_imm64"));
     }
-    let entry = State::entry(walker.prog.prog_type == uapi::BPF_PROG_TYPE_TRACEPOINT);
+    let entry = State::entry(
+        walker.prog.prog_type == uapi::BPF_PROG_TYPE_TRACEPOINT
+            || walker.prog.prog_type == uapi::BPF_PROG_TYPE_KPROBE,
+    );
     walker.step(0, entry)?;
     // V6: unreachable instructions rejected (the reference's
     // dead-code rule). LDDW continuations share their pair head's

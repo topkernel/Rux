@@ -1828,6 +1828,11 @@ pub fn sys_set_robust_list(args: SyscallArgs) -> i64 {
 
 /// sys_uname - Get system information
 pub fn sys_uname(args: SyscallArgs) -> i64 {
+    // rux:uname static kprobe site (bpf Phase 2 Part B): the C-ABI
+    // argument this handler received. Idle cost: one relaxed load
+    // (KP_ANY) when no kprobe program is attached anywhere.
+    crate::bpf::kprobe::fire_static("rux:uname", &[args[0] as u64]);
+
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Utsname {

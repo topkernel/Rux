@@ -2,7 +2,8 @@
 
 Status: **Phase 1 landed** (2026-11-29, `ebpf` branch); **Phase 2
 Part A landed** (2026-11-29, `ebpf2` branch — perf_event array maps +
-bpf_perf_event_output; Part B kprobe program type follows). The
+bpf_perf_event_output); **Phase 2 Part B landed** (2026-11-29, same
+branch — BPF_PROG_TYPE_KPROBE on the kprobe dispatch interface). The
 reference kernel's eBPF design is the template; everything below is
 measured against `include/uapi/linux/bpf.h`, `kernel/bpf/{verifier,
 core,arraymap,hashtab,syscall}.c` shapes.
@@ -28,6 +29,7 @@ recompiling the kernel.
 | Interpreter | `___bpf_prog_run` | `kernel/src/bpf/interp.rs` | done — see §4 for ISA coverage |
 | Verifier | `kernel/bpf/verifier.c` | `kernel/src/bpf/verify.rs` | done — see §5 checklist |
 | BPF_PROG_TYPE_TRACEPOINT attach | perf_event_open(PERF_TYPE_TRACEPOINT) + `PERF_EVENT_IOC_SET_BPF` + ENABLE | `kernel/src/bpf/tp.rs` + perf tracepoint flavor | done — ctx = the event's format-file blob (8-byte common header + declared field offsets, parsed once at attach) |
+| BPF_PROG_TYPE_KPROBE attach | perf kprobe flavor + SET_BPF + ENABLE | `kernel/src/bpf/kprobe.rs` + perf kprobe flavor | done (Phase 2 Part B) — ctx = the arch's struct pt_regs blob; see §2c |
 | Fire hook | tracepoint prog run | `trace::record()` tail | done — one relaxed load of `TP_ANY` per record; per-CPU recursion guard |
 | Helper table | `bpf_func_id` subset | verify.rs + interp.rs | done — `map_lookup_elem`(1), `map_update_elem`(2), `map_delete_elem`(3), `ktime_get_ns`(5), `get_smp_processor_id`(8), `get_current_pid_tgid`(14), and (Phase 2) `perf_event_output`(23) |
 | BPF_MAP_TYPE_PERF_EVENT_ARRAY | arraymap.c perf_event_array shape | `kernel/src/bpf/map.rs` + perf pin | done (Phase 2) — per-CPU table of pinned perf fds; see §2b |
@@ -97,6 +99,62 @@ sample fan-out the reference's perf/arraymap.c implements:
   LOST published after a drain) plus the in-kernel matrix
   (create/update/lookup/delete/next-key contracts, verifier
   accept/scoping matrix, helper→ring→parsed-record round trip).
+
+## 2c. Phase 2 Part B — kprobe program type (landed)
+
+`BPF_PROG_TYPE_KPROBE` (reference prog type 2) — programs attached to
+the kprobe machinery through a DISPATCH INTERFACE
+(`kernel/src/bpf/kprobe.rs`):
+
+- **ctx contract**: the blob is the ARCH's struct pt_regs image
+  verbatim — x86_64 168 bytes (rdi/rsi/rdx/rcx/r8/r9 = args 0..5 at
+  their pt_regs offsets, rip@0x80, rax@0x50), riscv64 288 bytes
+  (a0..a7 @ 0x50.., epc@0), aarch64 320 bytes (x0.. @ 0). A program
+  written against the reference's PT_REGS_PARM1..6 macro offsets reads
+  the right words on every arch this port builds. Ret-probe ctx = the
+  same blob with $retval in the arch's return register (rax/a0/x0) —
+  `kprobe::fire_ret` / the ret trampoline's contract.
+- **Dispatch interface**: the instruction-level kprobe machinery
+  (int3/breakpoint patching) is the dbg-active lane's deliverable and
+  is NOT on origin/main yet. This module IS the interface it feeds:
+  `declare_site(name, pc)` / `site_by_name(name)` (the site table),
+  `fire_static(name, args)` — today's static-site fire: the
+  instrumented function hands the C-ABI integer args it received, the
+  blob gets the argument registers + the site pc filled, everything
+  else zero (fail-visible, documented) — and the full-register
+  `fire_pt_regs(site, &arch::PtRegs)` shape the kprobe lane's
+  trampoline will call. INTEGRATION POINT: when kprobes land, their
+  registration path calls declare_site per dynamic probe and the
+  trampoline fires through this module; attach needs no changes.
+- **Static site shipped**: `rux:uname` at the uname(2) handler
+  (`sys_uname`, one relaxed `KP_ANY` load when nothing is attached —
+  the tracepoint hook's cost model). The guest loader drives it: 50
+  uname(2) calls, every arg0 captured.
+- **Attach shim** (perf flavor): `perf_event_open` with
+  `attr.type = PERF_TYPE_KPROBE` (6 — the reference allocates dynamic
+  pmu type ids upward from PERF_TYPE_MAX; the kprobe pmu lands first)
+  and `attr.config1` = user pointer to the NUL-terminated site name
+  (the reference attr's kprobe_func field at its union offset 56,
+  strncpy_from_user'd). Unknown site → ENOENT (the reference's
+  kprobe-registration contract). System-wide (pid=-1, cpu=-1),
+  counting-only (the fire drives it). SET_BPF (kprobe-typed progs
+  only) stores the prog; ENABLE attaches + arms the slot; DISABLE
+  disarms + detaches — the same perf-arm coupling as the tracepoint
+  flavor (D-BPF-3).
+- **Verifier**: ctx-size table entry = the arch pt_regs extent
+  (bpf/kprobe.rs `layout::CTX_SIZE`); loads beyond it → EACCES.
+  CtxPtr entry state for KPROBE (r1 readable, stores rejected).
+  Helper allowlist: the per-type tables from Part A — kprobe carries
+  the base set + perf_event_output exactly like the reference's
+  kprobe_prog_func_proto.
+- **Evidence**: in-kernel — layout pins per arch (168/288/320,
+  arg0/pc/ret offsets), verifier ctx-extent scoping, dispatch
+  end-to-end (arg0 → lastval hash + parity counter cells, exact
+  counts), ret-probe blob contract, detach lifecycle. Guest —
+  `test/kprobeload.c` (tarball rule): KPROBELOAD-PASS on x86_64+KVM —
+  perf kprobe flavor open (config1 name resolution), SET_BPF + ENABLE,
+  50 uname calls → counter delta exactly 50, last captured arg0 is a
+  loader-passed buffer, ctx-OOB load rejected EACCES.
 
 ## 3. Soundness architecture (the hard constraint)
 
@@ -189,19 +247,15 @@ yield 0; Rux rejects at load).
 | D-BPF-6 | perf-array pins keep the event object + ring alive without RCU (reference: bpf_event_entry refcount + RCU grace at overwrite/free) | the owning map's lock is the grace period (`with_perf_event` runs the output under it); a close_pending-vs-unpin race leaks the event to reboot instead of freeing early | ≤ registry-cap pinned events of ring storage per boot; outputs serialized per map |
 | D-BPF-7 | bpf_perf_event_output records are ALWAYS header + raw section (reference emits the event's sample_type fields before raw) | the tick sampler cannot produce RAW; the perf-array consumer shape (libbpf perf_buffer) opens the pinned events with sample_type=PERF_SAMPLE_RAW only, so the raw section IS the record for every real consumer | consumers must set sample_type=RAW; tick-sampler records and output records are distinguishable by size |
 | D-BPF-8 | The bpf output helper does not honor `BPF_F_INDEX` beyond the low 32 bits (high word must be 0; reference `BPF_F_INDEX_MASK` contract) | the reference has no other flag bits for this helper either (ring-buffer's BPF_RB_* belong to BPF_MAP_TYPE_RING_BUFF, not implemented) | flags with high bits → EINVAL, fail closed |
+| D-BPF-9 | kprobe programs attach to STATIC probe sites (declared at instrumented kernel functions, args+pc in the pt_regs blob, other registers 0) until the instruction-level kprobe machinery lands | the dbg-active lane's kprobes/ftrace is not on origin/main; the dispatch interface (bpf/kprobe.rs) is the exact surface its trampoline feeds — declare_site per probe + fire_pt_regs, attach unchanged | callee-saved/misc registers read 0 on static sites (fail-visible); sites are compile-time, not dynamic symbols |
+| D-BPF-10 | kprobe attach rides a fixed perf flavor id (PERF_TYPE_KPROBE = 6, the first dynamic-pmu slot) instead of a boot-allocated dynamic pmu id | the reference allocates dynamic pmu ids at boot (PERF_TYPE_MAX + idr); this port's perf surface is a fixed subset, so the flavor id is a compile-time constant | a userspace attr.type of 6 means kprobe on this kernel; the reference's numeric id for the kprobe pmu is also 6 in practice (first slot) |
 
 ## 7. Phase 2+ design (status per item)
 
 1. **perf_event array maps** — LANDED (Part A, §2b).
-2. **kprobe program type** — Part B (in flight on this branch):
-   BPF_PROG_TYPE_KPROBE (id 2) with a pt_regs-shaped ctx per arch
-   (see bpf/kprobe.rs — the ctx-size table and the argument-register
-   offsets), a dispatch interface the fire sites call
-   (`kprobe::fire_static` / a future full-register variant for the
-   instruction-level kprobe machinery), attach through the perf
-   kprobe flavor (dynamic-pmu slot; config1 = site name pointer).
-   The interpreter/verifier need no engine changes — a new ctx extent
-   + a new fire site.
+2. **kprobe program type** — LANDED (Part B, §2c) on the dispatch
+   interface; the instruction-level trampoline integration point is
+   documented there.
 3. **BTF skeleton** — type id table at prog load (BTF blob in
    bpf_attr), consumed by map name/type introspection; prerequisite for
    CO-RE. Large; land after (2).
@@ -243,3 +297,10 @@ yield 0; Rux rejects at load).
   per-CPU ring pinning, 438 samples with kmalloc-payload verification
   (gfp/node/bytes checks on every record), drop accounting via LOST
   after a data_tail drain.
+- Phase 2 Part B additions: in-kernel — pt_regs layout pins per arch,
+  verifier ctx-extent scoping (OOB → EACCES), dispatch end-to-end
+  (arg0 → lastval + parity cells exact), ret-probe blob contract,
+  detach lifecycle. Guest — `test/kprobeload.c` (tarball rule):
+  KPROBELOAD-PASS on x86_64+KVM — kprobe perf flavor open, SET_BPF +
+  ENABLE, 50 uname(2) calls → counter delta exactly 50, last captured
+  arg0 ∈ loader buffers.

@@ -564,6 +564,9 @@ pub fn test_bpf() {
 
     // ==================== perf_event array maps (Phase 2) ====================
     perf_array_tests();
+
+    // ==================== kprobe program type (Phase 2 Part B) ====================
+    kprobe_tests();
 }
 
 /// BPF_MAP_TYPE_PERF_EVENT_ARRAY contracts, the bpf_perf_event_output
@@ -840,5 +843,259 @@ fn patch_map_fd_test(insns: &mut [Insn], fd: i32) {
             insns[n + 1].imm = fd;
         }
         n += 1;
+    }
+}
+
+/// BPF_PROG_TYPE_KPROBE (Phase 2 Part B): ctx-layout pins, the
+/// dispatch-interface fire path end-to-end (arg capture into maps),
+/// the ret-probe blob contract, verifier ctx-extent scoping, and the
+/// attach/detach lifecycle.
+fn kprobe_tests() {
+    use crate::bpf::kprobe as kp;
+
+    // ---- ctx layout pins (the reference pt_regs contract) ----
+    #[cfg(feature = "x86_64")]
+    {
+        test_assert_eq!(kp::layout::CTX_SIZE, 168, "bpf: kprobe ctx size 168 (x86_64)");
+        test_assert_eq!(kp::layout::ARG_OFF[0], 112, "bpf: kprobe arg0 at rdi (x86_64)");
+        test_assert_eq!(kp::layout::PC_OFF, 128, "bpf: kprobe pc at rip (x86_64)");
+        test_assert_eq!(kp::layout::RET_OFF, 80, "bpf: kprobe ret at rax (x86_64)");
+    }
+    #[cfg(feature = "riscv64")]
+    {
+        test_assert_eq!(kp::layout::CTX_SIZE, 288, "bpf: kprobe ctx size 288 (riscv64)");
+        test_assert_eq!(kp::layout::ARG_OFF[0], 80, "bpf: kprobe arg0 at a0 (riscv64)");
+        test_assert_eq!(kp::layout::PC_OFF, 0, "bpf: kprobe pc at epc (riscv64)");
+    }
+    #[cfg(feature = "aarch64")]
+    {
+        test_assert_eq!(kp::layout::CTX_SIZE, 320, "bpf: kprobe ctx size 320 (aarch64)");
+        test_assert_eq!(kp::layout::ARG_OFF[0], 0, "bpf: kprobe arg0 at x0 (aarch64)");
+    }
+
+    // ---- site table ----
+    let site = kp::site_by_name("rux:uname").expect("uname site declared");
+    let pc = kp::site_pc(site);
+    test_assert!(pc != 0, "bpf: kprobe site pc nonzero");
+
+    // ---- verifier: an arg0 read verifies at the kprobe ctx extent;
+    // reads beyond it are rejected ----
+    let read_arg0: Vec<Insn> = vec![
+        i(U::BPF_LDX | U::BPF_DW | 0x60, 0, 1, {
+            #[cfg(feature = "x86_64")]
+            {
+                112
+            }
+            #[cfg(not(feature = "x86_64"))]
+            {
+                80
+            }
+        }, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    {
+        let mut p = crate::bpf::test_make_prog_typed(enc(&read_arg0), U::BPF_PROG_TYPE_KPROBE)
+            .expect("slot");
+        let id = p.id;
+        match verify::verify(&mut p, kp::layout::CTX_SIZE) {
+            Ok(()) => {}
+            Err(e) => {
+                crate::bpf::test_free_prog_slot(id);
+                panic!("kprobe arg0 read should verify: {} ({})", e.msg, e.errno);
+            }
+        }
+        crate::bpf::test_free_prog_slot(id);
+    }
+    {
+        // Load one byte past the pt_regs extent → EACCES.
+        let oob: Vec<Insn> = vec![
+            i(U::BPF_LDX | U::BPF_DW | 0x60, 0, 1, kp::layout::CTX_SIZE as i16, 0),
+            i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let mut p = crate::bpf::test_make_prog_typed(enc(&oob), U::BPF_PROG_TYPE_KPROBE)
+            .expect("slot");
+        let id = p.id;
+        let r = match verify::verify(&mut p, kp::layout::CTX_SIZE) {
+            Ok(()) => {
+                crate::bpf::test_free_prog_slot(id);
+                0
+            }
+            Err(e) => {
+                let ok = e.msg.contains("ctx");
+                crate::bpf::test_free_prog_slot(id);
+                if ok {
+                    -e.errno
+                } else {
+                    panic!("wrong reject: {}", e.msg)
+                }
+            }
+        };
+        test_assert_eq!(r, errno::EACCES as i32, "bpf: kprobe ctx OOB EACCES");
+    }
+
+    // ---- end-to-end: attach the arg0 counter prog, fire_static N
+    // times, maps capture ----
+    {
+        let lv = BpfMap::create(U::BPF_MAP_TYPE_HASH, 4, 8, 4, b"klv").expect("klv");
+        let cnt = BpfMap::create(U::BPF_MAP_TYPE_ARRAY, 4, 8, 2, b"kcnt").expect("kcnt");
+        cnt.update(&0u32.to_le_bytes(), &0u64.to_le_bytes(), U::BPF_ANY);
+        cnt.update(&1u32.to_le_bytes(), &0u64.to_le_bytes(), U::BPF_ANY);
+        let lvfd = crate::bpf::test_install_map_fd(lv.clone()).expect("lv fd");
+        let cntfd = crate::bpf::test_install_map_fd(cnt.clone()).expect("cnt fd");
+
+        // The loader's capture program (arg0 → lastval + parity cell).
+        let arg0_off: i16 = {
+            #[cfg(feature = "x86_64")]
+            {
+                112
+            }
+            #[cfg(not(feature = "x86_64"))]
+            {
+                80
+            }
+        };
+        let mut prog: Vec<Insn> = Vec::new();
+        prog.push(i(U::BPF_LDX | U::BPF_DW | 0x60, 6, 1, arg0_off, 0));
+        prog.push(i(U::BPF_ST | U::BPF_W | 0x60, 10, 0, -8, 0)); // key 0
+        prog.extend_from_slice(&imm64(1, U::BPF_PSEUDO_MAP_FD, 0, 0)); // lastval
+        prog.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 2, 10, 0, 0));
+        prog.push(i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 2, 0, 0, -8));
+        prog.push(i(U::BPF_STX | U::BPF_DW | 0x60, 10, 6, -16, 0)); // value
+        prog.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 3, 10, 0, 0));
+        prog.push(i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 3, 0, 0, -16));
+        prog.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 4, 0, 0, 0));
+        prog.push(i(U::BPF_JMP | U::BPF_CALL, 0, 0, 0, U::BPF_FUNC_MAP_UPDATE_ELEM as i32));
+        prog.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 8, 6, 0, 0)); // r8 = r6
+        prog.push(i(U::BPF_ALU64 | U::BPF_AND | U::BPF_K, 8, 0, 0, 1)); // r8 &= 1
+        prog.push(i(U::BPF_STX | U::BPF_W | 0x60, 10, 8, -24, 0)); // key
+        prog.extend_from_slice(&imm64(1, U::BPF_PSEUDO_MAP_FD, 0, 0)); // count
+        prog.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 2, 10, 0, 0));
+        prog.push(i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 2, 0, 0, -24));
+        prog.push(i(U::BPF_JMP | U::BPF_CALL, 0, 0, 0, U::BPF_FUNC_MAP_LOOKUP_ELEM as i32));
+        prog.push(i(U::BPF_JMP | U::BPF_JEQ | U::BPF_K, 0, 0, 4, 0)); // null → exit
+        prog.push(i(U::BPF_LDX | U::BPF_DW | 0x60, 1, 0, 0, 0));
+        prog.push(i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 1, 0, 0, 1));
+        prog.push(i(U::BPF_STX | U::BPF_DW | 0x60, 0, 1, 0, 0));
+        prog.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0));
+        prog.push(i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0));
+
+        let mut insns = enc(&prog);
+        // Patch the two pseudo-map LDDWs: first → lastval fd, second →
+        // count fd (patch_map_fd patches ALL pairs with one fd — do it
+        // manually in order).
+        let mut n = 0;
+        let mut which = 0;
+        while n + 1 < insns.len() {
+            if insns[n].code == U::BPF_LD_IMM64_RAW && insns[n].src == U::BPF_PSEUDO_MAP_FD {
+                insns[n + 1].imm = if which == 0 { lvfd as i32 } else { cntfd as i32 };
+                which += 1;
+            }
+            n += 1;
+        }
+        let mut p = crate::bpf::test_make_prog_typed(insns, U::BPF_PROG_TYPE_KPROBE)
+            .expect("slot kprobe");
+        let pid = p.id;
+        match verify::verify(&mut p, kp::layout::CTX_SIZE) {
+            Ok(()) => {}
+            Err(e) => panic!("capture prog verify: {} ({})", e.msg, e.errno),
+        }
+        close_test_fd(lvfd as i32);
+        close_test_fd(cntfd as i32);
+        crate::bpf::test_free_prog_slot(pid);
+
+        assert_eq!(kp::kp_attach(site, alloc::sync::Arc::new(p)), 0, "kp attach");
+        assert!(kp::test_armed(site) == false, "not armed yet");
+        kp::kp_set_armed(site, true);
+        assert!(kp::test_armed(site), "armed");
+
+        // Three fires: arg0 values with both parities.
+        kp::fire_static("rux:uname", &[0xdead_beefu64]);
+        kp::fire_static("rux:uname", &[2u64]);
+        kp::fire_static("rux:uname", &[3u64]);
+        // Detached → no more captures.
+        kp::kp_set_armed(site, false);
+        kp::kp_detach(site);
+        kp::fire_static("rux:uname", &[99u64]);
+
+        let mut out = [0u8; 8];
+        assert_eq!(lv.lookup(&0u32.to_le_bytes(), &mut out), 0);
+        test_assert_eq!(
+            u64::from_le_bytes(out),
+            3u64,
+            "bpf: kprobe lastval captured arg0"
+        );
+        assert_eq!(cnt.lookup(&0u32.to_le_bytes(), &mut out), 0);
+        let c0 = u64::from_le_bytes(out);
+        assert_eq!(cnt.lookup(&1u32.to_le_bytes(), &mut out), 0);
+        let c1 = u64::from_le_bytes(out);
+        test_assert_eq!(
+            c0,
+            1,
+            alloc::format!("bpf: kprobe parity cell 0 (arg0=2) got {}", c0).as_str()
+        );
+        test_assert_eq!(
+            c1,
+            2,
+            alloc::format!("bpf: kprobe parity cell 1 (0xdeadbeef, 3) got {}", c1).as_str()
+        );
+
+    }
+
+    // ---- ret-probe blob contract: retval at the arch's return
+    // register offset ----
+    {
+        let ret_off: i16 = kp::layout::RET_OFF as i16;
+        let prog: Vec<Insn> = vec![
+            i(U::BPF_LDX | U::BPF_DW | 0x60, 6, 1, ret_off, 0), // r6 = retval
+            i(U::BPF_ST | U::BPF_W | 0x60, 10, 0, -8, 0),
+        ];
+        let mut prog: Vec<Insn> = {
+            let mut v = prog;
+            v.extend_from_slice(&imm64(1, U::BPF_PSEUDO_MAP_FD, 0, 0)); // lastval map
+            v.extend(vec![
+                i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 2, 10, 0, 0),
+            i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 2, 0, 0, -8),
+                i(U::BPF_STX | U::BPF_DW | 0x60, 10, 6, -16, 0),
+                i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 3, 10, 0, 0),
+                i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 3, 0, 0, -16),
+                i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 4, 0, 0, 0),
+                i(U::BPF_JMP | U::BPF_CALL, 0, 0, 0, U::BPF_FUNC_MAP_UPDATE_ELEM as i32),
+                i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0),
+                i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+            ]);
+            v
+        };
+        let lv = BpfMap::create(U::BPF_MAP_TYPE_HASH, 4, 8, 4, b"retlv").expect("retlv");
+        let fd = crate::bpf::test_install_map_fd(lv.clone()).expect("retlv fd");
+        let mut insns = enc(&prog);
+        patch_map_fd(&mut insns, fd as i32);
+        let mut p = crate::bpf::test_make_prog_typed(insns, U::BPF_PROG_TYPE_KPROBE)
+            .expect("slot ret");
+        let pid = p.id;
+        match verify::verify(&mut p, kp::layout::CTX_SIZE) {
+            Ok(()) => {}
+            Err(e) => panic!("ret prog verify: {} ({})", e.msg, e.errno),
+        }
+        close_test_fd(fd as i32);
+        crate::bpf::test_free_prog_slot(pid);
+
+        assert_eq!(kp::kp_attach(site, alloc::sync::Arc::new(p)), 0, "kp attach ret");
+        kp::kp_set_armed(site, true);
+        // The blob the ret trampoline will hand over: retval in the
+        // return register.
+        let mut blob = [0u8; kp::layout::CTX_SIZE];
+        blob[kp::layout::RET_OFF..kp::layout::RET_OFF + 8]
+            .copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        kp::test_fire_blob(site, &blob);
+        kp::kp_set_armed(site, false);
+        kp::kp_detach(site);
+
+        let mut out = [0u8; 8];
+        assert_eq!(lv.lookup(&0u32.to_le_bytes(), &mut out), 0);
+        test_assert_eq!(
+            u64::from_le_bytes(out),
+            0x1234_5678_9abc_def0,
+            "bpf: kprobe ret blob retval captured"
+        );
     }
 }

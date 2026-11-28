@@ -92,6 +92,12 @@ pub const PERF_TYPE_SOFTWARE: u32 = 1;
 /// reference's perf tracepoint attach: perf_event_open + SET_BPF +
 /// ENABLE is the bpf prog attach surface).
 pub const PERF_TYPE_TRACEPOINT: u32 = 2;
+/// The port's kprobe flavor (bpf Phase 2 Part B): the reference opens
+/// kprobe events through a DYNAMIC pmu whose type id is allocated
+/// upward from PERF_TYPE_MAX (= 6); the kprobe pmu lands in the first
+/// slot. config1 = user pointer to the NUL-terminated site name
+/// (the reference perf_event_attr's kprobe_func field).
+pub const PERF_TYPE_KPROBE: u32 = 6;
 /// attr.config — CPU clock (per-CPU or per-task ns).
 pub const PERF_COUNT_SW_CPU_CLOCK: u64 = 0;
 /// attr.config — task clock (per-task ns).
@@ -388,6 +394,9 @@ pub(crate) struct PerfEvent {
     /// Tracepoint flavor marker: 0 = software event, else the trace
     /// event id this perf fd rides (bpf prog attach surface).
     tp_id: u32,
+    /// Kprobe flavor marker (bpf Phase 2 Part B): 0 = other, else the
+    /// kprobe dispatch site id (bpf::kprobe) this perf fd rides.
+    kp_site: u32,
     /// The bpf prog SET_BPF'd onto this tracepoint event, if any.
     bpf_prog: Spinlock<Option<alloc::sync::Arc<crate::bpf::prog::BpfProg>>>,
     sample_type: u64,
@@ -1393,6 +1402,9 @@ fn perf_close(file: &crate::fs::File) -> i32 {
         // Drop the bpf tp hook before the event vanishes.
         crate::bpf::tp::tp_detach(ev.tp_id);
     }
+    if ev.kp_site != 0 {
+        crate::bpf::kprobe::kp_detach(ev.kp_site);
+    }
     if ev.pins.load(Ordering::Acquire) != 0 {
         // INV-PERF-EVENTREF-2: a bpf perf-array still holds pins —
         // defer the teardown. The event stays registered (every
@@ -1834,6 +1846,11 @@ fn perf_ioctl(file: &crate::fs::File, request: u32, arg: usize) -> i64 {
     if ev.tp_id != 0 {
         return tp_ioctl(ev, request, arg);
     }
+    // Kprobe flavor (bpf Phase 2 Part B): same shape on the kprobe
+    // dispatch slots.
+    if ev.kp_site != 0 {
+        return kp_ioctl(ev, request, arg);
+    }
     match request {
         IOC_ENABLE | IOC_DISABLE => {
             let enable = request == IOC_ENABLE;
@@ -1953,6 +1970,54 @@ fn tp_ioctl(ev: &PerfEvent, request: u32, arg: usize) -> i64 {
     }
 }
 
+/// Kprobe-flavor ioctl surface (bpf Phase 2 Part B): SET_BPF stores
+/// the prog fd; ENABLE attaches + arms the kprobe slot, DISABLE
+/// disarms + detaches (the perf arm/disarm owns the fire switch — the
+/// tracepoint coupling model, bpf::tp module docs).
+fn kp_ioctl(ev: &PerfEvent, request: u32, arg: usize) -> i64 {
+    let site = ev.kp_site;
+    match request {
+        IOC_SET_BPF => {
+            let prog = match crate::bpf::prog_from_fd(arg as u32) {
+                Ok(p) => p,
+                Err(e) => return e as i64,
+            };
+            // Type check: only kprobe programs attach here.
+            if prog.prog_type != crate::bpf::uapi::BPF_PROG_TYPE_KPROBE {
+                return -(crate::errno::constants::EINVAL as i64);
+            }
+            let was_enabled = ev.enabled.load(Ordering::Acquire);
+            *ev.bpf_prog.lock() = Some(prog);
+            if was_enabled {
+                let prog = ev.bpf_prog.lock().clone();
+                if let Some(p) = prog {
+                    return crate::bpf::kprobe::kp_attach(site, p) as i64;
+                }
+            }
+            0
+        }
+        IOC_ENABLE => {
+            let prog = ev.bpf_prog.lock().clone();
+            if let Some(p) = prog {
+                let r = crate::bpf::kprobe::kp_attach(site, p);
+                if r != 0 {
+                    return r as i64;
+                }
+                crate::bpf::kprobe::kp_set_armed(site, true);
+            }
+            ev.enabled.store(true, Ordering::Release);
+            0
+        }
+        IOC_DISABLE => {
+            crate::bpf::kprobe::kp_set_armed(site, false);
+            crate::bpf::kprobe::kp_detach(site);
+            ev.enabled.store(false, Ordering::Release);
+            0
+        }
+        _ => -(crate::errno::constants::ENOTTY as i64),
+    }
+}
+
 // ==================== syscall ====================
 
 /// Bounded forensic line for rejected perf_event_open attrs (hiperf
@@ -2024,7 +2089,55 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
     }
 
     // 3. Event class: the software slice + the tracepoint flavor
-    // (the bpf prog attach surface; counting-only — no ring samples).
+    // (the bpf prog attach surface; counting-only — no ring samples)
+    // + the kprobe flavor (Phase 2 Part B — the bpf kprog attach
+    // surface; counting-only).
+    let mut kp_site: Option<u32> = None;
+    if attr.type_ == PERF_TYPE_KPROBE {
+        // config1 (the perf_event_attr union at offset 56 —
+        // kprobe_func/bp_addr/config1) = user pointer to the site
+        // name; present when the user's attr size covers it (VER1,
+        // 72 bytes onward cover it).
+        let name_ptr = if attr.size >= 72 {
+            // User-transfer edge lives in the audited unsafe.rs
+            // (INV-PERF-UACCESS-1).
+            edges::u64_get(attr_ptr as usize + 56).unwrap_or(0)
+        } else {
+            0
+        };
+        if name_ptr == 0 {
+            perf_open_einval_diag("kp_config1", &attr, pid, cpu, group_fd, flags);
+            return -(crate::errno::constants::EINVAL as i64);
+        }
+        // Bounded NUL-terminated copy (strncpy_from_user: fault-safe
+        // per byte, stops at NUL or the buffer end).
+        let mut namebuf = [0u8; 64];
+        let name = match crate::arch::uaccess::strncpy_from_user(
+            name_ptr as *const u8,
+            namebuf.len(),
+            &mut namebuf,
+        ) {
+            Ok(b) if !b.is_empty() => match core::str::from_utf8(b) {
+                Ok(n) => n,
+                Err(_) => return -(crate::errno::constants::EINVAL as i64),
+            },
+            Ok(_) => return -(crate::errno::constants::EINVAL as i64),
+            Err(_) => return -(crate::errno::constants::EFAULT as i64),
+        };
+        match crate::bpf::kprobe::site_by_name(name) {
+            Some(id) => kp_site = Some(id),
+            None => return -(crate::errno::constants::ENOENT as i64),
+        }
+        // System-wide only; counting-only (the fire drives it).
+        if pid != -1 || cpu != -1 {
+            perf_open_einval_diag("kp_scope", &attr, pid, cpu, group_fd, flags);
+            return -(crate::errno::constants::EINVAL as i64);
+        }
+        if attr.sample_type != 0 || attr.sample_period != 0 {
+            perf_open_einval_diag("kp_sampling", &attr, pid, cpu, group_fd, flags);
+            return -(crate::errno::constants::EINVAL as i64);
+        }
+    }
     let tp_id = if attr.type_ == PERF_TYPE_TRACEPOINT {
         let ev_id = attr.config as u32;
         if !crate::trace::EVENTS.iter().any(|e| e.id as u64 == attr.config) {
@@ -2042,14 +2155,16 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
             return -(crate::errno::constants::EINVAL as i64);
         }
         Some(ev_id)
-    } else {
+    } else if kp_site.is_none() {
         if attr.type_ != PERF_TYPE_SOFTWARE {
             perf_open_einval_diag("type", &attr, pid, cpu, group_fd, flags);
             return -(crate::errno::constants::EINVAL as i64);
         }
         None
+    } else {
+        None
     };
-    if tp_id.is_none() && attr.config != PERF_COUNT_SW_CPU_CLOCK
+    if tp_id.is_none() && kp_site.is_none() && attr.config != PERF_COUNT_SW_CPU_CLOCK
         && attr.config != PERF_COUNT_SW_TASK_CLOCK
         && attr.config != PERF_COUNT_SW_PAGE_FAULTS
         && attr.config != PERF_COUNT_SW_CONTEXT_SWITCHES
@@ -2131,15 +2246,16 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
     if pid < -1 {
         return -(crate::errno::constants::EINVAL as i64);
     }
-    // Tracepoint-flavor events (the bpf attach surface) are SYSTEM-WIDE
-    // pid=-1/cpu=-1 — the reference's perf tracepoint opens use exactly
-    // that shape. The software slice's both--1 rejection does not apply.
-    if pid == -1 && cpu == -1 && tp_id.is_none() {
+    // Tracepoint/kprobe-flavor events (the bpf attach surfaces) are
+    // SYSTEM-WIDE pid=-1/cpu=-1 — the reference's perf opens for both
+    // use exactly that shape. The software slice's both--1 rejection
+    // does not apply.
+    if pid == -1 && cpu == -1 && tp_id.is_none() && kp_site.is_none() {
         return -(crate::errno::constants::EINVAL as i64);
     }
 
     let (target_tid, target_cpu);
-    if tp_id.is_some() {
+    if tp_id.is_some() || kp_site.is_some() {
         target_tid = 0;
         target_cpu = -1;
     } else if cpu >= 0 {
@@ -2199,6 +2315,7 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
         id: 0,
         config: attr.config,
         tp_id: tp_id.unwrap_or(0),
+        kp_site: kp_site.unwrap_or(0),
         bpf_prog: Spinlock::new(None),
         sample_type,
         read_format: attr.read_format,
@@ -2304,6 +2421,7 @@ pub(crate) fn test_make_event_with_ring(npages_data: usize) -> usize {
         id: 0,
         config: PERF_COUNT_SW_CPU_CLOCK,
         tp_id: 0,
+        kp_site: 0,
         bpf_prog: Spinlock::new(None),
         sample_type: PERF_SAMPLE_RAW,
         read_format: 0,

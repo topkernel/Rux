@@ -1349,3 +1349,48 @@ observed in the wrong order leaks the pinned event to reboot (bounded
 by the map registry cap — the D-BPF-2 lifetime model; the safe
 direction, never a premature free). Guard: the unit suite's pin
 lifecycle + drop-exact tests and the guest loader.
+
+## D-32: kprobe bpf programs on static probe sites — the dispatch interface the trampoline will feed (bpf Phase 2 Part B)
+
+**Design.** BPF_PROG_TYPE_KPROBE attaches through a dispatch
+interface (`bpf::kprobe`): a named site table (`declare_site` /
+`site_by_name`), tp-style attachment slots (one Arc'd prog per site,
+same INV-BPF-SLOTARC-1 discipline as the tracepoint slots), and fire
+entry points the probe producers call. The instruction-level kprobe
+machinery (int3 patching, full register files) is the dbg-active
+lane's deliverable and is not on origin/main — this port ships one
+STATIC probe site (`rux:uname`, declared at the uname(2) handler)
+whose fire hands the C-ABI integer arguments + the site pc into the
+pt_regs-shaped ctx blob; every other register word reads 0.
+
+**Advantage.** The verifier/interpreter gained NOTHING but a ctx-size
+table entry and an entry-state flag — the kprobe program type rides
+the exact engine Phase 1 proved, so a program verifies once and runs
+on tracepoint and kprobe fires alike. The fire path keeps the Phase-1
+cost model: one relaxed KP_ANY load per probe-site call when nothing
+is attached, allocation-free blob composition + run when attached
+(INV-BPF-NOALLOC-1 / per-CPU recursion guard preserved, separate
+guard from the tracepoint side so a nested tp/kprobe fire pair is a
+legal different-program nest on the frame-local interpreter stack).
+
+**Compatibility.** The ctx layout is the ARCH's struct pt_regs image
+verbatim (x86_64 168B with rdi/rsi/rdx/rcx/r8/r9 at their pt_regs
+offsets; riscv64 288B with a0..a7 @ 0x50; aarch64 320B with x0 @ 0) —
+programs written against the reference's PT_REGS_PARM1..6 macros read
+the right words. Attach is the reference shape modulo one documented
+constant: perf_event_open(attr.type = the kprobe flavor,
+attr.config1 = user pointer to the NUL-terminated site name — the
+reference's kprobe_func union field at offset 56) + SET_BPF +
+ENABLE. Unknown site → ENOENT (the reference's kprobe registration
+contract). Pinned by KPROBELOAD-PASS on x86_64+KVM: 50 uname(2)
+calls, counter delta exactly 50, last captured arg0 a loader buffer;
+plus the in-kernel matrix (layout pins, ctx-extent scoping, parity
+capture exact, ret-probe blob contract).
+
+**Known cost.** Static sites see args + pc only until the trampoline
+lands (fail-visible zeros for the rest of the register file, never
+garbage); sites are compile-time declared, not dynamic symbols.
+Integration point (documented in bpf/kprobe.rs): when the kprobe lane
+lands, its registration calls declare_site per dynamic probe and its
+trampoline fires through this module — attach, verify, interpreter
+and slots are already its consumers.
