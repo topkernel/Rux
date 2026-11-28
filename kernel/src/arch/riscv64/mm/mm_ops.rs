@@ -1468,3 +1468,141 @@ pub fn check_pte_permissions(root_ppn: u64, addr: VirtAddr) -> Option<(bool, boo
 
     Some((has_read, has_write, has_exec, is_user))
 }
+
+// Repatriated from the arch unsafe floor (unsafe-home2): these MmStruct
+// methods verified fully safe (their pre-collection home was this file;
+// INV-ARCH-MM-OPS notes carried with the verbatim bodies).
+impl MmStruct {
+
+            // INV-ARCH-MM-OPS-15 (collected 2026-11-27 from riscv64/mm/mm_ops.rs): verbatim body; callers use the safe
+            // wrapper at the original path — obligations unchanged.
+
+                /// Copy address space using Copy-on-Write mechanism
+                pub fn fork(&self) -> Result<MmStruct, MapError>  {
+
+                    // COW-exempt VMA regions (MAP_SHARED / device mappings). fork's COW
+                    // walk historically write-protected EVERY user-writable PTE — in the
+                    // PARENT too. A MAP_SHARED mapping (the /dev/fb0 framebuffer under
+                    // fbterm) then COW-faulted on the first post-fork store: the fault
+                    // handler allocated a private copy and every subsequent pixel write
+                    // landed there, never in the scanout backing — the screen froze on
+                    // its pre-fork content while the program believed it was drawing
+                    // (kernel-side writes to the same buffer DID reach the display, so
+                    // the virtio-gpu path was exonerated). Shared and device VMAs must
+                    // be inherited as-is: bump the refcount, keep the write permission.
+                    // R-WRITESTORM-3 (fork/VMA atomicity, x86_64 twin): ONE vma_read
+                    // guard spans the cow_exempt scan, the COW page-table copy, and
+                    // the VMA snapshot below. The old two-acquisition shape let a
+                    // same-mm mprotect interleave between the PTE copy and the VMA
+                    // snapshot, handing the child stale PTEs with upgraded VMA flags.
+                    let parent_vma_guard = self.vma_read();
+
+                    let cow_exempt: Vec<(u64, u64)> = parent_vma_guard
+                        .iter()
+                        .filter(|vma| {
+                            vma.flags().contains(crate::mm::vma::VmaFlags::SHARED)
+                                || vma.vma_type() == crate::mm::vma::VmaType::Device
+                        })
+                        .map(|vma| (vma.start().0 as u64, vma.end().0 as u64))
+                        .collect();
+
+                    // SAFETY: self.pgd is a valid root PPN for the current address space. The caller
+                    // (fork) guarantees the parent address space is fully initialized and consistent.
+                    // Per-mm section (split mode): the walk mutates only THIS mm's
+                    // tables and the child's not-yet-published ones; concurrent COW
+                    // faults of this mm take the same per-mm lock. Other mms' writers
+                    // are no longer excluded (they never needed to be).
+                    let _pte_guard = pte_lock_for(self).lock_irqsave();
+                    let new_root_ppn =
+                        copy_page_table_cow(self, &cow_exempt).ok_or(MapError::OutOfMemory)?;
+                    drop(_pte_guard);
+
+                    // new_root_ppn was just returned from copy_page_table_cow, so it
+                    // points to a valid, freshly allocated root page table; space_type
+                    // and brk are valid by construction. (new_shared still carries the
+                    // mm-tree's root contract — the mm/ lane owns its conversion.)
+                    let new_space = 
+                        MmStruct::new_shared(new_root_ppn, self.space_type(), self.brk())
+                    ;
+
+                    {
+                        // Snapshot VMA data under the SAME parent read-guard held
+                        // since before the PTE copy (R-WRITESTORM-3). The child
+                        // write-lock below is a different lock (the child's manager).
+                        let vma_snapshot: Vec<(PageVirtAddr, PageVirtAddr, VmaFlags, VmaType, i32, u64, usize, VmaOrigin)> =
+                            parent_vma_guard.iter().map(|vma| {
+                                (vma.start(), vma.end(), vma.flags(), vma.vma_type(), vma.file_fd(), vma.file_size(), vma.offset(), vma.origin())
+                            }).collect();
+                        // Parent read-lock released here: only the child's manager is
+                        // touched below.
+                        drop(parent_vma_guard);
+
+                        if !vma_snapshot.is_empty() {
+                            let mut new_vma_mgr = new_space.vma_write();
+                            for (start, end, flags, vma_type, file_fd, file_size, offset, origin) in vma_snapshot {
+                                let mut new_vma = Vma::new(start, end, flags);
+                                new_vma.set_type(vma_type);
+                                // Fork copy: inherit the parent's origin stamp and add
+                                // the FORKED modifier (adjudication: "mprotect+FORK"
+                                // = an mprotect established the shape pre-fork).
+                                let mut o = origin;
+                                o.mark_forked();
+                                new_vma.set_origin(o);
+                                new_vma.set_file_fd(file_fd);
+                                new_vma.set_file_size(file_size);
+                                // File-offset continuity across fork (P1: also needed by
+                                // the exec-image-backed segment VMAs' fd fallback path).
+                                new_vma.set_offset(offset);
+                                // Clone the parent's pinned vm_file so the child's
+                                // demand faults read the file even after fd close.
+                                if vma_type == crate::mm::vma::VmaType::FileBacked {
+                                    if let Some(f) = self.get_vma_file(start.as_usize()) {
+                                        new_space.pin_vma_file(start.as_usize(), f);
+                                    }
+                                }
+                                // Increment nattch for shared memory attachments inherited by child
+                                if vma_type == crate::mm::vma::VmaType::SharedMemory && file_fd >= 0 {
+                                    crate::ipc::sysv_shm::shm_attach_vma(file_fd);
+                                }
+                                // Fork copy: the child's mapping carries the same
+                                // virtual size as the parent's (the reference kernel
+                                // copies mm->total_vm with the VMA set). Charge the
+                                // copied VMA's own pages; the merge the manager may
+                                // perform keeps the neighbour's charge intact.
+                                let copied_pages = new_vma.page_count() as u64;
+                                let _ = new_vma_mgr.add(new_vma);
+                                new_space.add_total_vm(copied_pages);
+                            }
+                        }
+                    }
+
+                    // P1 exec demand paging: the child's segment VMAs are unfaulted or
+                    // COW-shared; their backing image is shared (Arc) with the parent.
+
+                    new_space.set_start_code(self.start_code());
+                    new_space.set_end_code(self.end_code());
+                    new_space.set_start_data(self.start_data());
+                    new_space.set_end_data(self.end_data());
+                    new_space.set_start_stack(self.start_stack());
+                    new_space.set_stack_limit(self.stack_limit());
+                    new_space.set_arg_start(self.arg_start());
+                    new_space.set_arg_end(self.arg_end());
+                    new_space.set_env_start(self.env_start());
+                    new_space.set_env_end(self.env_end());
+                    // Linux dup_mm copies mm->saved_auxv: a forked child that later
+                    // crashes dumps the auxv of the exec that built its image.
+                    {
+                        let auxv = self.saved_auxv();
+                        if !auxv.is_empty() {
+                            new_space.set_saved_auxv(&auxv);
+                        }
+                    }
+
+                    // RSS (review 4.14): the child's page tables map (COW-shared) every
+                    // page the parent had resident — inherit the count so OOM badness
+                    // sees forked hogs, not zero-rss newborns.
+                    new_space.add_rss(self.rss());
+
+                    Ok(new_space)
+                }
+}
