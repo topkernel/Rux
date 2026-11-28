@@ -1306,3 +1306,46 @@ lands with it). Guard: the bpf errno/behavior matrix in the unit suite
 plus the guest loader; perf effect confined to bpf users (no kernel
 hot path touches the locks except the tracepoint fire of an attached
 program).
+
+## D-31: perf_event array pins — map-lock grace period instead of RCU (bpf Phase 2 Part A)
+
+**Design.** BPF_MAP_TYPE_PERF_EVENT_ARRAY stores per-CPU slots of
+PINNED perf_event pointers. The pin (`perf::pin_event_from_fd`) makes
+fd close DEFER the event teardown (`close_pending`; the last unpin
+performs it) — the port's stand-in for the reference's
+`bpf_event_entry` refcount. The reference frees an overwritten entry
+through `kfree_rcu` / `perf_event_put` under an RCU grace period
+because its output path reads the slot locklessly; this port runs the
+entire output INSIDE the owning map's spinlock
+(`BpfMap::with_perf_event`) — the lock IS the grace period, so an
+overwriting update cannot free an event an in-flight output is still
+using.
+
+**Advantage.** No RCU machinery on the fire path: one lock acquire per
+output (the Phase-1 helper model already took a map lock per helper
+call, so the cost profile is unchanged — one extra spinlock section of
+ring bytes copy + head publish under irqsave, the same section the
+tick sampler's `emit_record` already takes). The pin/defer lifecycle
+is two atomic loads on the fd-close path's fast arm and two stores on
+the deferred arm. No new unsafe on the bpf side: the raw event deref
+lives in perf's audited unsafe.rs under INV-PERF-EVENTREF-2, and every
+bpf-side edge stays a safe wrapper (INV-BPF-MEMACCESS-1's file
+discipline preserved).
+
+**Compatibility.** External face is the reference ABI: map create
+(key_size=4/value_size=4, max_entries ≤ cpus), update-by-fd errno
+contract, `bpf_perf_event_output` (helper id 23) with
+BPF_F_CURRENT_CPU, and the ring record shape —
+PERF_RECORD_SAMPLE + u32 raw_size + payload padded to 8, read through
+the standard perf_event_mmap_page protocol. Pinned by
+BPFPERF-PASS on x86_64+KVM (438 samples verified against the
+kmem:kmalloc ctx payload across two per-CPU rings; LOST counter
+published after a drain) and the in-kernel matrix (contracts, verifier
+scoping, exact 137-drop accounting).
+
+**Known cost.** Outputs serialize per map (they already did per
+map-lock in Phase 1's helper model); a close_pending/unpin race
+observed in the wrong order leaks the pinned event to reboot (bounded
+by the map registry cap — the D-BPF-2 lifetime model; the safe
+direction, never a premature free). Guard: the unit suite's pin
+lifecycle + drop-exact tests and the guest loader.

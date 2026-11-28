@@ -561,6 +561,276 @@ pub fn test_bpf() {
         assert_eq!(map.lookup(&0u32.to_le_bytes(), &mut out), 0);
         test_assert_eq!(u64::from_le_bytes(out), 1, "bpf: tracepoint fire increments counter");
     }
+
+    // ==================== perf_event array maps (Phase 2) ====================
+    perf_array_tests();
+}
+
+/// BPF_MAP_TYPE_PERF_EVENT_ARRAY contracts, the bpf_perf_event_output
+/// helper (verifier + runtime), the pin lifecycle, and the drop
+/// accounting — end-to-end against a kernel-built ring.
+fn perf_array_tests() {
+    // ---- create contracts (reference perf_event_array_map_alloc_check
+    // shape: key AND value exactly 4, per-CPU table only) ----
+    test_assert_eq!(
+        BpfMap::create(U::BPF_MAP_TYPE_PERF_EVENT_ARRAY, 8, 4, 2, b"p")
+            .err()
+            .map(|e| -e),
+        Some(errno::EINVAL as i32),
+        "bpf: perf array key_size!=4 EINVAL"
+    );
+    test_assert_eq!(
+        BpfMap::create(U::BPF_MAP_TYPE_PERF_EVENT_ARRAY, 4, 8, 2, b"p")
+            .err()
+            .map(|e| -e),
+        Some(errno::EINVAL as i32),
+        "bpf: perf array value_size!=4 EINVAL"
+    );
+    test_assert_eq!(
+        BpfMap::create(
+            U::BPF_MAP_TYPE_PERF_EVENT_ARRAY,
+            4,
+            4,
+            crate::config::MAX_CPUS as u32 + 1,
+            b"p"
+        )
+        .err()
+        .map(|e| -e),
+        Some(errno::E2BIG as i32),
+        "bpf: perf array max_entries>cpus E2BIG"
+    );
+
+    let pa = BpfMap::create(U::BPF_MAP_TYPE_PERF_EVENT_ARRAY, 4, 4, 2, b"pa")
+        .expect("perf array create");
+    // lookup → ENOENT (pointer-array: no user-visible value), delete →
+    // EINVAL (array semantics), OOB update → E2BIG, non-perf fd → EINVAL.
+    let mut pvbuf = [0u8; 4];
+    test_assert_eq!(
+        pa.lookup(&0u32.to_le_bytes(), &mut pvbuf),
+        -(errno::ENOENT as i32),
+        "bpf: perf array lookup ENOENT"
+    );
+    test_assert_eq!(
+        pa.delete(&0u32.to_le_bytes()),
+        -(errno::EINVAL as i32),
+        "bpf: perf array delete EINVAL"
+    );
+    test_assert_eq!(
+        pa.update(&9u32.to_le_bytes(), &[1, 2, 3, 4], U::BPF_ANY),
+        -(errno::E2BIG as i32),
+        "bpf: perf array OOB update E2BIG"
+    );
+    test_assert_eq!(
+        pa.update(&0u32.to_le_bytes(), &0xffffffffu32.to_le_bytes(), U::BPF_ANY),
+        -(errno::EINVAL as i32),
+        "bpf: perf array update non-perf fd EINVAL"
+    );
+    let mut nk = [0u8; 4];
+    test_assert_eq!(
+        pa.get_next_key(Some(&1u32.to_le_bytes()), &mut nk),
+        0,
+        "bpf: perf array next-key"
+    );
+    test_assert_eq!(nk, 0u32.to_le_bytes(), "bpf: perf array next-key wraps");
+
+    // ---- a real event + ring through the test bridge ----
+    let evptr = crate::perf::test_make_event_with_ring(2); // 8 KiB data
+    assert!(evptr != 0, "perf test event");
+    crate::perf::test_pin(evptr);
+    test_assert_eq!(
+        pa.test_set_perf_event(0, evptr),
+        0,
+        "bpf: perf array slot install"
+    );
+
+    // ---- verifier: accept the perf-output program (tracepoint type;
+    // data = the unoffset ctx pointer, size const 52) ----
+    let out_prog = perf_output_prog();
+    {
+        let mfd = crate::bpf::test_install_map_fd(pa.clone()).expect("pa fd");
+        let mut insns = enc(&out_prog);
+        patch_map_fd(&mut insns, mfd as i32);
+        let mut p = crate::bpf::test_make_prog(insns).expect("slot");
+        let pid = p.id;
+        match verify::verify(&mut p, 8 + 8 * crate::trace::TRACE_ARGS) {
+            Ok(()) => {}
+            Err(e) => {
+                crate::bpf::test_free_prog_slot(pid);
+                close_test_fd(mfd as i32);
+                panic!("perf-output prog should verify: {} ({})", e.msg, e.errno);
+            }
+        }
+        crate::bpf::test_free_prog_slot(pid);
+        close_test_fd(mfd as i32);
+    }
+
+    // ---- runtime: one fire lands one record with the ctx payload ----
+    {
+        let mfd = crate::bpf::test_install_map_fd(pa.clone()).expect("pa fd2");
+        let mut insns = enc(&out_prog);
+        patch_map_fd(&mut insns, mfd as i32);
+        let mut p = crate::bpf::test_make_prog(insns).expect("slot2");
+        let pid = p.id;
+        match verify::verify(&mut p, 8 + 8 * crate::trace::TRACE_ARGS) {
+            Ok(()) => {}
+            Err(e) => panic!("re-verify: {} ({})", e.msg, e.errno),
+        }
+        crate::bpf::test_free_prog_slot(pid);
+        close_test_fd(mfd as i32);
+
+        let mut ctx = [0u8; 52];
+        for (i, b) in ctx.iter_mut().enumerate() {
+            *b = (i as u8) ^ 0x5a;
+        }
+        let maps = [pa.clone()];
+        let r = interp::run_with_maps(&p, &ctx, &maps);
+        test_assert_eq!(r, 0, "bpf: perf-output helper returns 0");
+
+        // Parse the ring: header(8) + u32 raw size + payload.
+        let mut snap = [0u8; 512];
+        let n = crate::perf::test_ring_snapshot(evptr, &mut snap);
+        assert!(n >= 8 + 4 + 52, "ring snapshot short: {}", n);
+        let rectype = u32::from_le_bytes([snap[0], snap[1], snap[2], snap[3]]);
+        let recsize = u16::from_le_bytes([snap[6], snap[7]]) as usize;
+        let rawsz = u32::from_le_bytes([snap[8], snap[9], snap[10], snap[11]]) as usize;
+        test_assert_eq!(rectype, 9, "bpf: output record is PERF_RECORD_SAMPLE");
+        test_assert_eq!(rawsz, 52, "bpf: output raw size == ctx size");
+        // Record = header + u32 size + payload, body padded to 8
+        // (4 + 52 = 56 is already 8-aligned → 64).
+        test_assert_eq!(recsize, 8 + ((4 + 52 + 7) & !7), "bpf: record size padded");
+        test_assert_eq!(&snap[12..12 + 52], &ctx[..], "bpf: output payload == ctx");
+    }
+
+    // ---- verifier scoping: elem ops on a perf array, and the output
+    // helper against a NON-perf-array map, both rejected ----
+    {
+        // lookup on the perf array → EINVAL (map-func compat).
+        let mfd = crate::bpf::test_install_map_fd(pa.clone()).expect("pa fd3");
+        let insns: Vec<Insn> = vec![
+            i(U::BPF_LD_IMM64_RAW, 1, U::BPF_PSEUDO_MAP_FD, 0, 0),
+            i(0, 0, 0, 0, 0),
+            i(U::BPF_ST | U::BPF_DW | 0x60, 10, 0, -8, 0),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 2, 10, 0, 0),
+            i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 2, 0, 0, -8),
+            i(U::BPF_JMP | U::BPF_CALL, 0, 0, 0, U::BPF_FUNC_MAP_LOOKUP_ELEM as i32),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0),
+            i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let (r, msg) = verify_with_map(&insns, mfd as i32);
+        test_assert_eq!(r, errno::EINVAL as i32, "bpf: lookup on perf array EINVAL");
+        assert!(msg.contains("perf_event_array"), "msg: {}", msg);
+        close_test_fd(mfd as i32);
+    }
+    {
+        // perf_event_output against a plain ARRAY map → EINVAL.
+        let arrfd = crate::bpf::test_install_map_fd(
+            BpfMap::create(U::BPF_MAP_TYPE_ARRAY, 4, 8, 1, b"arr").expect("arr"),
+        )
+        .expect("arr fd");
+        let mut insns = enc(&perf_output_prog());
+        patch_map_fd(&mut insns, arrfd as i32);
+        let mut p = crate::bpf::test_make_prog(insns).expect("slot arr");
+        let pid = p.id;
+        let r = match verify::verify(&mut p, 8 + 8 * crate::trace::TRACE_ARGS) {
+            Ok(()) => {
+                crate::bpf::test_free_prog_slot(pid);
+                0
+            }
+            Err(e) => {
+                let msg_ok = e.msg.contains("perf_event_array");
+                crate::bpf::test_free_prog_slot(pid);
+                if msg_ok {
+                    -e.errno
+                } else {
+                    panic!("wrong reject: {}", e.msg)
+                }
+            }
+        };
+        test_assert_eq!(r, errno::EINVAL as i32, "bpf: perf-output on array map EINVAL");
+        close_test_fd(arrfd as i32);
+    }
+
+    // ---- drop accounting: a 1-page ring over-filled by 200 outputs;
+    // every record that does not fit lands on the event's LOST
+    // counter (reference perf_output overflow semantics) ----
+    {
+        let ev2 = crate::perf::test_make_event_with_ring(1); // 4 KiB data
+        assert!(ev2 != 0, "perf test event 2");
+        crate::perf::test_pin(ev2);
+        let pa2 = BpfMap::create(U::BPF_MAP_TYPE_PERF_EVENT_ARRAY, 4, 4, 1, b"pa2")
+            .expect("pa2");
+        test_assert_eq!(pa2.test_set_perf_event(0, ev2), 0, "slot2");
+
+        let mfd = crate::bpf::test_install_map_fd(pa2.clone()).expect("pa2 fd");
+        let mut insns = enc(&out_prog);
+        patch_map_fd(&mut insns, mfd as i32);
+        let mut p = crate::bpf::test_make_prog(insns).expect("slot pa2");
+        let pid = p.id;
+        match verify::verify(&mut p, 8 + 8 * crate::trace::TRACE_ARGS) {
+            Ok(()) => {}
+            Err(e) => panic!("pa2 verify: {} ({})", e.msg, e.errno),
+        }
+        crate::bpf::test_free_prog_slot(pid);
+        close_test_fd(mfd as i32);
+
+        let maps = [pa2.clone()];
+        let ctx = [0u8; 52];
+        for _ in 0..200 {
+            let r = interp::run_with_maps(&p, &ctx, &maps);
+            assert_eq!(r, 0);
+        }
+        // Record = 8 + 4 + 52 padded = 64 bytes; 4096/64 = 64 fit
+        // (the +8 slack guard trims the last one → 63 land, 137 drop).
+        let lost = crate::perf::test_lost(ev2);
+        test_assert_eq!(lost, 137, "bpf: perf-array drop counter exact");
+
+        // Unpin (slot clear) then tear the event down — the deferred
+        // close lifecycle exercised from both directions.
+        test_assert_eq!(pa2.test_set_perf_event(0, 0), 0, "slot clear");
+        crate::perf::test_teardown_event(ev2);
+    }
+
+    // Unpin the first event's slot, then tear it down.
+    test_assert_eq!(pa.test_set_perf_event(0, 0), 0, "slot clear 1");
+    crate::perf::test_teardown_event(evptr);
+}
+
+/// The perf-output program: r6=ctx; r1=map; r2=BPF_F_CURRENT_CPU;
+/// r3=ctx (data); r4=52; call perf_event_output; r0=0; exit.
+fn perf_output_prog() -> Vec<Insn> {
+    vec![
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 6, 1, 0, 0), // save ctx
+        i(U::BPF_LD_IMM64_RAW, 1, U::BPF_PSEUDO_MAP_FD, 0, 0),
+        i(0, 0, 0, 0, 0),
+        i(U::BPF_ALU | U::BPF_MOV | U::BPF_K, 2, 0, 0, -1), // 32-bit: F_CURRENT_CPU
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 3, 6, 0, 0), // data = ctx
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 4, 0, 0, 52),
+        i(U::BPF_JMP | U::BPF_CALL, 0, 0, 0, U::BPF_FUNC_PERF_EVENT_OUTPUT as i32),
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ]
+}
+
+/// verify_with_map: verify `insns` against the tracepoint ctx extent
+/// with `fd` patched into pseudo-map LDDWs; returns (errno, msg).
+fn verify_with_map(insns: &[Insn], fd: i32) -> (i32, alloc::string::String) {
+    let mut insns = enc(insns);
+    patch_map_fd(&mut insns, fd);
+    let mut p = match crate::bpf::test_make_prog(insns) {
+        Ok(p) => p,
+        Err(e) => return (-e, alloc::string::String::from("decode")),
+    };
+    let id = p.id;
+    let r = match verify::verify(&mut p, 8 + 8 * crate::trace::TRACE_ARGS) {
+        Ok(()) => 0,
+        Err(e) => {
+            let msg = e.msg.clone();
+            crate::bpf::test_free_prog_slot(id);
+            return (-e.errno, msg);
+        }
+    };
+    crate::bpf::test_free_prog_slot(id);
+    (r, alloc::string::String::new())
 }
 
 fn patch_map_fd_test(insns: &mut [Insn], fd: i32) {

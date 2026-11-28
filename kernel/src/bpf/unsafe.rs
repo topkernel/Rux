@@ -106,3 +106,22 @@ pub(crate) fn slot_prog_take(ptr: usize) -> alloc::sync::Arc<crate::bpf::prog::B
     // SAFETY: INV-BPF-SLOTARC-1 above (single-owner take).
     unsafe { alloc::sync::Arc::from_raw(ptr as *const crate::bpf::prog::BpfProg) }
 }
+
+// ------------------------------------------------------------------
+// bpf_perf_event_output edges
+// ------------------------------------------------------------------
+//
+// The perf-array map stores PINNED perf event pointers
+// (INV-PERF-EVENTREF-2). The interpreter calls this edge under the
+// OWNING MAP's lock (bpf::map::BpfMap::with_perf_event) — the lock is
+// the grace period against a concurrent update's unpin, so the event
+// pointer is live for the whole call.
+
+/// Write one raw sample (`data`) into the pinned event's ring. The
+/// event deref edge lives on the perf side
+/// (perf::bpf_emit_raw → perf/unsafe.rs pinned_event_ref); this
+/// wrapper exists so every raw-edge CALL the interpreter makes stays
+/// in this one audited file (INV-BPF-MEMACCESS-1's file discipline).
+pub(crate) fn perf_array_output(map: &crate::bpf::map::BpfMap, idx: u64, data: &[u8]) -> i32 {
+    map.with_perf_event(idx, |ptr| crate::perf::bpf_emit_raw(ptr, data))
+}

@@ -39,16 +39,24 @@ pub const BPF_CMD_MAX_IMPL: u32 = BPF_PROG_LOAD;
 pub const BPF_MAP_TYPE_UNSPEC: u32 = 0;
 pub const BPF_MAP_TYPE_HASH: u32 = 1;
 pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
+/// BPF_MAP_TYPE_PROG_ARRAY — numbering reserved (unsupported).
+pub const BPF_MAP_TYPE_PROG_ARRAY: u32 = 3;
+/// BPF_MAP_TYPE_PERF_EVENT_ARRAY (Phase 2): per-CPU table of pinned
+/// perf_event fds; bpf_perf_event_output writes raw samples into the
+/// pinned event's mmap ring.
+pub const BPF_MAP_TYPE_PERF_EVENT_ARRAY: u32 = 4;
 /// First map type this kernel does NOT implement (kept in sync with the
-/// reference numbering: PROG_ARRAY is type 3 there).
-pub const BPF_MAP_TYPE_FIRST_UNSUPPORTED: u32 = 3;
+/// reference numbering: PERCPU_HASH is type 5 there).
+pub const BPF_MAP_TYPE_FIRST_UNSUPPORTED: u32 = 5;
 
 // ==================== bpf_prog_type ====================
 
 pub const BPF_PROG_TYPE_UNSPEC: u32 = 0;
 /// BPF_PROG_TYPE_SOCKET_FILTER — numbering reserved (unsupported v1).
 pub const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
-/// BPF_PROG_TYPE_KPROBE — numbering reserved (Phase 2).
+/// BPF_PROG_TYPE_KPROBE (Phase 2): ctx = the arch's struct pt_regs
+/// blob (see bpf/kprobe.rs — the per-arch ctx-size table and the
+/// argument-register offsets).
 pub const BPF_PROG_TYPE_KPROBE: u32 = 2;
 /// BPF_PROG_TYPE_TRACEPOINT — the one program type this kernel runs;
 /// ctx = the trace event's data blob (common fields first, exactly the
@@ -183,6 +191,15 @@ pub const BPF_FUNC_MAP_DELETE_ELEM: u32 = 3;
 pub const BPF_FUNC_KTIME_GET_NS: u32 = 5;
 pub const BPF_FUNC_GET_SMP_PROCESSOR_ID: u32 = 8;
 pub const BPF_FUNC_GET_CURRENT_PID_TGID: u32 = 14;
+/// BPF_FUNC_perf_event_output — write a raw sample into the pinned
+/// perf event's ring (the reference's helper id 23 verbatim).
+pub const BPF_FUNC_PERF_EVENT_OUTPUT: u32 = 23;
+
+/// BPF_F_INDEX_MASK — the low 32 bits of perf_event_output's flags
+/// carry the target cpu index.
+pub const BPF_F_INDEX_MASK: u64 = 0xffff_ffff;
+/// BPF_F_CURRENT_CPU — flags value meaning "this cpu's ring".
+pub const BPF_F_CURRENT_CPU: u64 = 0xffff_ffff;
 
 // ==================== limits ====================
 

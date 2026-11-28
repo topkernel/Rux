@@ -1,9 +1,11 @@
 # eBPF Subsystem (Rux)
 
-Status: **Phase 1 landed** (2026-11-29, `ebpf` branch). The reference
-kernel's eBPF design is the template; everything below is measured
-against `include/uapi/linux/bpf.h`, `kernel/bpf/{verifier,core,arraymap,
-hashtab,syscall}.c` shapes.
+Status: **Phase 1 landed** (2026-11-29, `ebpf` branch); **Phase 2
+Part A landed** (2026-11-29, `ebpf2` branch — perf_event array maps +
+bpf_perf_event_output; Part B kprobe program type follows). The
+reference kernel's eBPF design is the template; everything below is
+measured against `include/uapi/linux/bpf.h`, `kernel/bpf/{verifier,
+core,arraymap,hashtab,syscall}.c` shapes.
 
 ---
 
@@ -27,7 +29,8 @@ recompiling the kernel.
 | Verifier | `kernel/bpf/verifier.c` | `kernel/src/bpf/verify.rs` | done — see §5 checklist |
 | BPF_PROG_TYPE_TRACEPOINT attach | perf_event_open(PERF_TYPE_TRACEPOINT) + `PERF_EVENT_IOC_SET_BPF` + ENABLE | `kernel/src/bpf/tp.rs` + perf tracepoint flavor | done — ctx = the event's format-file blob (8-byte common header + declared field offsets, parsed once at attach) |
 | Fire hook | tracepoint prog run | `trace::record()` tail | done — one relaxed load of `TP_ANY` per record; per-CPU recursion guard |
-| Helper table | `bpf_func_id` subset | verify.rs + interp.rs | done — `map_lookup_elem`(1), `map_update_elem`(2), `map_delete_elem`(3), `ktime_get_ns`(5), `get_smp_processor_id`(8), `get_current_pid_tgid`(14) |
+| Helper table | `bpf_func_id` subset | verify.rs + interp.rs | done — `map_lookup_elem`(1), `map_update_elem`(2), `map_delete_elem`(3), `ktime_get_ns`(5), `get_smp_processor_id`(8), `get_current_pid_tgid`(14), and (Phase 2) `perf_event_output`(23) |
+| BPF_MAP_TYPE_PERF_EVENT_ARRAY | arraymap.c perf_event_array shape | `kernel/src/bpf/map.rs` + perf pin | done (Phase 2) — per-CPU table of pinned perf fds; see §2b |
 | Privilege model | `kernel.unprivileged_bpf_disabled=1` | mod.rs gate | done — CAP_BPF or CAP_SYS_ADMIN required, else EPERM; policy fixed on for v1 (no sysctl file yet) |
 | Config switch | CONFIG_BPF default y | Kernel.toml `[features] enable_bpf` | done — default ON; syscall returns ENOSYS when off (a kernel built without CONFIG_BPF); normal subsystem, not debug-gated |
 
@@ -42,6 +45,58 @@ ioctl(perf fd, PERF_EVENT_IOC_ENABLE)     -> arms the event + hooks the prog
 ... tracepoint fires ...                  -> prog increments map cell
 bpf(BPF_MAP_LOOKUP_ELEM)                  -> counter moved
 ```
+
+## 2b. Phase 2 Part A — perf_event array maps (landed)
+
+`BPF_MAP_TYPE_PERF_EVENT_ARRAY` (reference map type 4) — the per-CPU
+sample fan-out the reference's perf/arraymap.c implements:
+
+- **Create** (`perf_event_array_map_alloc_check` shape): key_size AND
+  value_size must be 4 (cpu index / perf fd); `max_entries` above the
+  machine's cpu count is E2BIG. Storage is a table of event pointers.
+- **Update** (`perf_event_array_map_update_elem` shape): the value is
+  a perf_event fd; the kernel resolves it and takes a PIN
+  (`perf::pin_event_from_fd`, the port's `bpf_event_entry` refcount).
+  Overwriting a slot releases the replaced event's pin. A non-perf fd
+  is EINVAL; an OOB index is E2BIG.
+- **Pin semantics (INV-PERF-EVENTREF-2)**: while pins > 0, fd close
+  DEFERS the event teardown — the event stays registered with its ring
+  alive, and the last unpin performs the close. The reference holds an
+  event refcount + RCU grace; this port uses the owning map's lock as
+  the grace period (`BpfMap::with_perf_event` runs the output under
+  it), which serializes outputs against the unpin. Worst-case race
+  (close_pending observed late) leaks the pinned event until reboot —
+  the safe direction, bounded by the map registry cap (the D-BPF-2
+  lifetime model).
+- **Output** (`bpf_perf_event_output`, helper id 23): r1 = perf-array
+  map, r2 = flags (low 32 = cpu index, `BPF_F_CURRENT_CPU` = this
+  cpu's ring, high 32 must be 0), r3/r4 = payload window + const size
+  (stack frame OR the unoffset ctx pointer — the verifier checks the
+  window, the interpreter re-checks the shadow). The record written is
+  the reference's RAW sample shape verbatim:
+  `perf_event_header{type=PERF_RECORD_SAMPLE, misc=0, size}` then
+  `u32 raw_size` then the payload zero-padded to 8. Empty slot →
+  ENOENT; unknown cpu → E2BIG; no-ring/full ring → the event's LOST
+  accounting (below).
+- **Verifier scoping** (reference check_map_func_compatibility +
+  per-type func_proto tables): helper 23 is allowed for TRACEPOINT and
+  KPROBE programs only, and ONLY against a perf-array map (other map
+  types → EINVAL); the element ops are rejected ON perf-array maps.
+  Phase 2 also converts the helper surface to per-program-type
+  allowlist tables (`verify::helper_allowed`) — anything not listed
+  fails closed, including reference ids this port has not implemented.
+- **Drop accounting**: records that do not fit (or land on an event
+  without a ring) bump the event's LOST counter; the counter is
+  published as a `PERF_RECORD_LOST` record ahead of the next
+  successful write — the reference's perf_output overflow behavior.
+  In-kernel suite asserts the counter EXACTLY (137 drops for a 1-page
+  ring over-filled by 200 64-byte records).
+- **End-to-end evidence**: `BPFPERF-PASS` on x86_64+KVM
+  (test/bpfloader2.c — pinned per-CPU rings, 438 samples with
+  kmalloc-payload checks gfp=0xcc0/node=-1/bytes_alloc>=bytes_req,
+  LOST published after a drain) plus the in-kernel matrix
+  (create/update/lookup/delete/next-key contracts, verifier
+  accept/scoping matrix, helper→ring→parsed-record round trip).
 
 ## 3. Soundness architecture (the hard constraint)
 
@@ -131,25 +186,22 @@ yield 0; Rux rejects at load).
 | D-BPF-3 | Tracepoint-bpf fire rides `trace::record()` → a prog fires only while its event is armed; perf ENABLE/DISABLE own the arm switch (reference: fires independent of tracefs) | one hook, zero cost when bpf unused, allocation-free by construction | a tracefs DISABLE also stops the bpf prog |
 | D-BPF-4 | Resource limits are fixed tables (reference: RLIMIT_MEMLOCK + per-type checks) | no rlimits wired for these objects yet | ENOSPC at 64/64 objects instead of EPERM/ENOMEM |
 | D-BPF-5 | No loops, no signed jumps, no atomics, no JMP32, no BTF, no pin/obj-get surface | Phase-1 floor; each is fail-closed | programs using them get EACCES/EINVAL |
+| D-BPF-6 | perf-array pins keep the event object + ring alive without RCU (reference: bpf_event_entry refcount + RCU grace at overwrite/free) | the owning map's lock is the grace period (`with_perf_event` runs the output under it); a close_pending-vs-unpin race leaks the event to reboot instead of freeing early | ≤ registry-cap pinned events of ring storage per boot; outputs serialized per map |
+| D-BPF-7 | bpf_perf_event_output records are ALWAYS header + raw section (reference emits the event's sample_type fields before raw) | the tick sampler cannot produce RAW; the perf-array consumer shape (libbpf perf_buffer) opens the pinned events with sample_type=PERF_SAMPLE_RAW only, so the raw section IS the record for every real consumer | consumers must set sample_type=RAW; tick-sampler records and output records are distinguishable by size |
+| D-BPF-8 | The bpf output helper does not honor `BPF_F_INDEX` beyond the low 32 bits (high word must be 0; reference `BPF_F_INDEX_MASK` contract) | the reference has no other flag bits for this helper either (ring-buffer's BPF_RB_* belong to BPF_MAP_TYPE_RING_BUFF, not implemented) | flags with high bits → EINVAL, fail closed |
 
-## 7. Phase 2+ design (designed, not implemented)
+## 7. Phase 2+ design (status per item)
 
-Priority order per the mission:
-
-1. **kprobe program type** — BPF_PROG_TYPE_KPROBE (id 2). The kernel
-   already carries dbg-active kprobe machinery; the work is (a) a
-   program-type ctx contract (pt_regs-shaped blob: 32 general regs +
-   sp/pc, per-arch layout table), (b) registration of pre/post handlers
-   at the existing kprobe sites feeding the same tp-style slot table,
-   (c) verifier ctx-size table per arch. The interpreter/verifier need
-   no changes — it is a new ctx extent + a new fire site.
-2. **perf_event array maps** (BPF_MAP_TYPE_PERF_EVENT_ARRAY, id 3+) —
-   map of per-CPU perf fds; helper `bpf_perf_event_output`(id 6? keep
-   the reference id) writing a per-CPU ring record. Rux's perf ring
-   (mmap ring buffer) already exists; the map is an fd table + the
-   output helper perfs the record. Output records land in the existing
-   mmap ring so userspace reads them with the standard
-   perf_event_mmap_page protocol.
+1. **perf_event array maps** — LANDED (Part A, §2b).
+2. **kprobe program type** — Part B (in flight on this branch):
+   BPF_PROG_TYPE_KPROBE (id 2) with a pt_regs-shaped ctx per arch
+   (see bpf/kprobe.rs — the ctx-size table and the argument-register
+   offsets), a dispatch interface the fire sites call
+   (`kprobe::fire_static` / a future full-register variant for the
+   instruction-level kprobe machinery), attach through the perf
+   kprobe flavor (dynamic-pmu slot; config1 = site name pointer).
+   The interpreter/verifier need no engine changes — a new ctx extent
+   + a new fire site.
 3. **BTF skeleton** — type id table at prog load (BTF blob in
    bpf_attr), consumed by map name/type introspection; prerequisite for
    CO-RE. Large; land after (2).
@@ -182,3 +234,12 @@ Priority order per the mission:
   real syscall ABI from userspace — errno contracts, hash/array
   round-trips, prog load, perf attach, counter movement, verifier
   rejects. Acceptance: `BPFLOAD-PASS` on x86_64+KVM.
+- Phase 2 Part A additions: in-kernel — perf-array create/elem
+  contracts, verifier accept + scoping matrix (helper 23 on the right
+  map type; elem ops rejected on perf arrays), helper→ring→parsed
+  record round trip, EXACT drop accounting (137 for the 1-page ring
+  over-filled by 200 outputs), pin lifecycle both directions. Guest —
+  `test/bpfloader2.c` (tarball rule): BPFPERF-PASS on x86_64+KVM —
+  per-CPU ring pinning, 438 samples with kmalloc-payload verification
+  (gfp/node/bytes checks on every record), drop accounting via LOST
+  after a data_tail drain.
