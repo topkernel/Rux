@@ -101,15 +101,30 @@ impl fmt::Write for ConsoleWriter {
 /// Read the current frame pointer register (`s0` on riscv64, `rbp` on
 /// x86_64). The raw register reads are the audited edge's INV-FOR-4
 /// family (forensics_edges::fp_read_raw).
-#[inline]
+///
+/// inline(always) is LOAD-BEARING on x86_64 (dbg-gaps GAP-4, 2026-11-28):
+/// as a plain call, fp_read_raw's `mov rbp` returned the TWO-DEEP
+/// HELPER's own frame base — an address BELOW the capture site's rsp,
+/// which the very next call's frame overwrites (observed live: the
+/// kmalloc capture read trace_kmalloc_at's own spill slots
+/// {ptr, len=8, size} through the stale value, and every call_site
+/// came out as junk like 0x400 / 0x1000 / __boot_page_tables_end).
+/// Inlined, the asm executes in the CAPTURE SITE's frame: rbp = the
+/// site's own frame base (force-frame-pointers prologue), a value that
+/// stays valid across every later call. The riscv64/aarch64 reads are
+/// unchanged in meaning (s0/x29 are callee-saved: the register holds
+/// the caller's frame pointer either way).
+#[inline(always)]
 pub fn current_frame_pointer() -> u64 {
     crate::debug::forensics_edges::fp_read_raw()
 }
 
 /// Return address of the calling function (for "current" trace
 /// entries). Raw reads are the audited edge's INV-FOR-4 family
-/// (forensics_edges::caller_ra_read_raw).
-#[inline]
+/// (forensics_edges::caller_ra_read_raw). inline(always) for the same
+/// frame-context reason as [`current_frame_pointer`]: the x86_64
+/// `[rbp+8]` read must execute in the capture site's own frame.
+#[inline(always)]
 pub(crate) fn caller_return_address() -> u64 {
     crate::debug::forensics_edges::caller_ra_read_raw()
 }

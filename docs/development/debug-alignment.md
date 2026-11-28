@@ -64,7 +64,7 @@ counterpart; see §2).
 | M16 | dynamic ftrace (`set_ftrace_filter`, `available_filter_functions`, `-pg`/`mcount`-style patching) | NOP-patched call sites filtered at runtime | absent | no references in tree (grep `set_ftrace_filter` = 0) | **MISSING P2** — prerequisite for M15. Big lift; batch after the delete/gating lanes. |
 | M17 | kprobes / kretprobes | `/sys/kernel/tracing/kprobe_events` (`p:`/`r:` descriptors), `/sys/kernel/debug/kprobes/{list,blacklist}`; `perf probe` integration | absent | grep `kprobe` finds only unrelated identifiers (`mpkprobe`, `fuxstuck`-era names) | **MISSING P2** — `kprobe_events` with p/r + basic fetchargs is the highest-value fill after the filter engine; gives the hunt lanes a general instrument so bespoke probes stop being written per-hunt. |
 | M18 | `set_event_pid` | per-pid event filtering | ALIGNED | `files.rs:139-173` (write `set_event_pids`); fixed 16-slot table `trace/mod.rs:2804-2806` | ALIGNED. Delta: fixed 16 slots vs the reference's growable list. |
-| M19 | `buffer_size_kb` | global + per-cpu ring size, rounded to page order | ALIGNED | `files.rs` global node + per-cpu nodes (`files.rs:477-496`) | ALIGNED |
+| M19 | `buffer_size_kb` | global + per-cpu ring size, rounded to page order | ALIGNED | `files.rs` global node + per-cpu nodes (`files.rs:477-496`); runtime resize landed 2026-11-28 (dbg-gaps drill gap 3): heap-allocated rings, writes re-allocate live+snapshot sets, clamps 8..8192 KiB probed against the live reference tracefs, default 128 KiB kept | ALIGNED |
 
 #### 1.2.1 Standard-group events present (Linux-named)
 

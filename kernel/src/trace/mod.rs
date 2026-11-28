@@ -54,7 +54,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// The tracefs files (the filesystem side of the tracing subsystem).
 // The subsystem's ONE audited unsafe file (mainline minimal-first
@@ -2945,13 +2945,41 @@ pub fn option_enabled(option: &TraceOption) -> bool {
 // The per-CPU ring buffers
 // ============================================================================
 
-/// The capacity of one CPU's ring buffer, in records.
+/// The DEFAULT capacity of one CPU's ring buffer, in records.
 ///
-/// 1024 records x 128 bytes = 128 KiB per CPU (512 KiB at 4 CPUs):
-/// the .bss footprint stays far below the point the perf lane has
-/// measured as noticeable, and the buffer still holds thousands of
-/// events between reader visits.
+/// 1024 records x 128 bytes = 128 KiB per CPU. Runtime-adjustable via
+/// the tracefs `buffer_size_kb` knob (see `set_buffer_size_kb`); this
+/// is the size the rings are allocated with at boot. Divergence note
+/// (checked against the reference host's live tracefs, 2026-11-28): a
+/// 7.0 host defaults its per-CPU buffer to 1408 KiB; Rux keeps 128 KiB
+/// — 2 MiB total heap across MAX_CPUS live + snapshot rings — so the
+/// quiet-boot footprint the perf gate measures stays unchanged. The
+/// resize knob recovers the reference-scale window on demand.
 pub const RING_CAPACITY: usize = 1024;
+
+/// The minimum ring size in KiB (the reference's 2-page floor; live
+/// probe: `echo 1 > buffer_size_kb` reads back the page-rounded
+/// minimum, 7 on the compressed-buffer reference host).
+pub const RING_MIN_KB: usize = 8;
+
+/// The maximum ring size in KiB per buffer. The reference has no fixed
+/// maximum — a too-big write fails the allocation and keeps the old
+/// size (live probe: `echo 99999999 > buffer_size_kb` keeps the old
+/// value). Rux clamps explicitly instead of attempting the allocation:
+/// a silent no-op resize reads as a bug, a clamped read-back does not.
+pub const RING_MAX_KB: usize = 8192;
+
+/// One buffer's size in KiB -> capacity in records (TraceRecord is
+/// 128 bytes, so exactly 8 records per KiB; the arithmetic below
+/// asserts it).
+const fn kb_to_records(kb: usize) -> usize {
+    kb * 1024 / core::mem::size_of::<TraceRecord>()
+}
+
+/// One ring's current size in KiB.
+pub fn ring_capacity_kb(ring: &TraceRing) -> usize {
+    ring.capacity_kb()
+}
 
 /// One recorded event.
 #[derive(Clone, Copy)]
@@ -2987,9 +3015,45 @@ pub struct TraceRecord {
 }
 
 /// One CPU's ring buffer.
+///
+/// The slot storage is HEAP-allocated (init_buffers / resize) instead
+/// of the former static array, so the tracefs `buffer_size_kb` knob
+/// can resize it at runtime — the reference's ring_buffer_resize
+/// shape. Resize protocol (INV-TRACERING-2, contracts in unsafe.rs):
+///
+/// - a writer loads (gen, capacity, records) and RE-loads gen after
+///   the head hand-out; a gen change means a resize raced the push and
+///   the record is DROPPED (counted) — the same class of debug-facility
+///   trade save_snapshot documents, here guarding against writing
+///   through a stale pointer after the swap;
+/// - a resize allocates the new zeroed storage, retires the old
+///   pointer ONE DEEP (`retired`), and frees the PREVIOUSLY retired
+///   buffer: by the next resize (a manual tracefs action) no writer
+///   from the previous transition can still hold the old pointer.
+///   The reference frees the old buffer after a grace period
+///   (synchronize_rcu in ring_buffer_resize); the retire-one-deep
+///   scheme is Rux's lock-free grace.
+///
+/// Records are CLEARED on resize (head/count reset, fresh zeroed
+/// storage) — the reference preserves data on a same-size resize and
+/// drops it on re-allocation; the mission line (2026-11-28) accepts
+/// cleared contents.
 pub struct TraceRing {
-    /// The records.
-    records: core::cell::UnsafeCell<[TraceRecord; RING_CAPACITY]>,
+    /// The record slots (`capacity` of them valid; the allocation is
+    /// exactly `capacity` records), null until init_buffers runs.
+    records: AtomicPtr<TraceRecord>,
+    /// The live capacity in records — the `buffer_size_kb` knob.
+    /// Zero until the buffers are allocated (records are dropped,
+    /// counted in dropped_events, in that window).
+    capacity: AtomicUsize,
+    /// The resize seqlock: even = stable, odd = a resize is between
+    /// its stores. Writers validate it around the head hand-out.
+    gen: AtomicU64,
+    /// The PREVIOUS transition's storage, freed at the next resize
+    /// (the one-deep retirement; see the struct doc). Null when none.
+    retired: AtomicPtr<TraceRecord>,
+    /// Its size in records (the dealloc needs the layout).
+    retired_len: AtomicUsize,
     /// The next slot to write.
     pub head: AtomicUsize,
     /// How many records are stored.
@@ -3007,35 +3071,27 @@ pub struct TraceRing {
     /// file's "read events" column).
     pub read_events: AtomicU64,
     /// Records dropped because the ring was full and the `overwrite`
-    /// option was off (the stats file's "dropped events" column).
+    /// option was off — or because a resize raced the record (the
+    /// stats file's "dropped events" column).
     pub dropped_events: AtomicU64,
 }
 
 // Send/Sync commitments and the slot-protocol edges (slot/slot_mut)
 // for TraceRing live in unsafe.rs (the subsystem's one audited unsafe
-// file, INV-TRACERING-1).
+// file, INV-TRACERING-1/2).
 
 impl TraceRing {
     const fn new() -> Self {
         Self {
-            // ALL-ZERO record init: the flag bytes of unwritten slots
-            // are never read (only slots below `count` render, and push
-            // always writes the real flags), and a zero initializer is
-            // what keeps the ring arrays in .bss — a '.' initializer
-            // would put 512 KiB of stored bytes into the image PER
-            // ring set (the live one AND the snapshot spare).
-            records: core::cell::UnsafeCell::new([const {
-                TraceRecord {
-                seq: 0,
-                ts_ns: 0,
-                pid: 0,
-                cpu: 0,
-                event_id: 0,
-                flags: [0; 5],
-                comm: [0; COMM_LEN],
-                args: [0; TRACE_ARGS],
-                }
-            }; RING_CAPACITY]),
+            // Null storage until init_buffers() allocates: the rings
+            // carry NO stored-image bytes (the former .bss array is a
+            // heap allocation now), and the pre-init window drops
+            // records (counted) instead of needing .bss to record in.
+            records: AtomicPtr::new(core::ptr::null_mut()),
+            capacity: AtomicUsize::new(0),
+            gen: AtomicU64::new(0),
+            retired: AtomicPtr::new(core::ptr::null_mut()),
+            retired_len: AtomicUsize::new(0),
             head: AtomicUsize::new(0),
             count: AtomicUsize::new(0),
             seq: AtomicU64::new(0),
@@ -3045,27 +3101,63 @@ impl TraceRing {
         }
     }
 
+    /// The live capacity in records (0 before init_buffers).
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Acquire)
+    }
+
+    /// The live buffer size in KiB (the `buffer_size_kb` read-back).
+    fn capacity_kb(&self) -> usize {
+        self.capacity() * core::mem::size_of::<TraceRecord>() / 1024
+    }
+
     /// Append a record. With the `overwrite` option on (the reference
     /// default) the oldest record is overwritten when full; with it
     /// off, a full ring DROPS the new record and counts it in
     /// `dropped_events` — the reference's two ring policies.
+    ///
+    /// INV-TRACERING-2: the (records, capacity) pair is validated
+    /// against the resize seqlock (gen) around the head hand-out — a
+    /// resize that raced the push turns the record into a counted
+    /// drop instead of a write through a swapped-away buffer.
     fn push(&self, record: TraceRecord) {
         // Counted per CPU before the drop check: one attempted record,
         // stored or dropped, one increment (the reference's per-CPU
         // entries counter; summed at read time for the trace header).
         self.written.fetch_add(1, Ordering::Relaxed);
+        // The gen/capacity/records triple: all SeqCst so the load set
+        // sits in one total order with the resize's stores (the
+        // seqlock argument in INV-TRACERING-2). On x86_64 these are
+        // plain loads; the enabled-path cost is four cache-hot reads.
+        let gen1 = self.gen.load(Ordering::SeqCst);
+        let cap = self.capacity.load(Ordering::SeqCst);
+        let buf = self.records.load(Ordering::SeqCst);
+        if cap == 0 || buf.is_null() {
+            // Buffers not yet allocated (pre-init window): the
+            // record is dropped, counted like any other drop.
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if !OPT_OVERWRITE.set.load(Ordering::Relaxed)
-            && self.count.load(Ordering::Relaxed) >= RING_CAPACITY
+            && self.count.load(Ordering::Relaxed) >= cap
         {
             self.dropped_events.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let idx = self.head.fetch_add(1, Ordering::Relaxed) % RING_CAPACITY;
-        // INV-TRACERING-1: the head hand-out owns this slot until the
-        // count publishes it (contract named at slot_mut).
-        *self.slot_mut(idx) = record;
+        let idx = self.head.fetch_add(1, Ordering::Relaxed) % cap;
+        // The seqlock validate: a resize between gen1 and here moved
+        // the buffer under us — drop instead of racing the swap.
+        if self.gen.load(Ordering::SeqCst) != gen1 {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // INV-TRACERING-1/2: the head hand-out owns this slot until
+        // the count publishes it, and the gen validation above proves
+        // `buf`/`cap` were the live pair (contract named at slot_mut).
+        *self.slot_mut(buf, idx) = record;
         let mut count = self.count.load(Ordering::Relaxed);
-        while count < RING_CAPACITY {
+        while count < cap {
             match self.count.compare_exchange(
                 count,
                 count + 1,
@@ -3077,16 +3169,130 @@ impl TraceRing {
             }
         }
     }
+
+    /// Resize to `new_cap` records, clearing the contents (the
+    /// reference's re-allocation shape; the mission line accepts
+    /// cleared contents). Returns false when the allocation failed —
+    /// the old buffer stays live (the reference's too-big-write
+    /// behavior: the size is unchanged).
+    fn resize(&self, new_cap: usize) -> bool {
+        let new_buf = edges::alloc_slots(new_cap);
+        if new_buf.is_null() {
+            return false;
+        }
+        let old_cap = self.capacity();
+        // Enter the transition (odd gen): every push that validates
+        // afterwards drops instead of racing the swap.
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        self.head.store(0, Ordering::Relaxed);
+        self.count.store(0, Ordering::Relaxed);
+        self.capacity.store(new_cap, Ordering::SeqCst);
+        let old = self.records.swap(new_buf, Ordering::SeqCst);
+        // Leave the transition (even gen): writers see a stable pair.
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        // Free the PREVIOUSLY retired buffer (its writers are two
+        // manual resizes gone — the one-deep grace, struct doc), then
+        // retire the old buffer for THIS transition.
+        let prev = self.retired.swap(old, Ordering::SeqCst);
+        let prev_len = self.retired_len.swap(old_cap, Ordering::SeqCst);
+        if !prev.is_null() {
+            edges::free_slots(prev, prev_len);
+        }
+        true
+    }
 }
 
 static RINGS: [TraceRing; crate::config::MAX_CPUS] =
     [const { TraceRing::new() }; crate::config::MAX_CPUS];
 
 /// The SNAPSHOT buffer set — the second ring array behind the tracefs
-/// `snapshot` file (the reference's max_buffer). Static like the live
-/// rings: .bss cost only, no stored-image bytes.
+/// `snapshot` file (the reference's max_buffer). Heap-allocated like
+/// the live rings (init_buffers), resized with them.
 static SNAPSHOT_RINGS: [TraceRing; crate::config::MAX_CPUS] =
     [const { TraceRing::new() }; crate::config::MAX_CPUS];
+
+/// Allocate the ring storages (live + snapshot sets) at the default
+/// size. Called from `files::register()` — before `trace_event=` can
+/// arm anything — in process context, where the allocator is up.
+///
+/// An allocation failure halves the size down to the minimum before
+/// giving up; a ring that cannot even hold the minimum stays at
+/// capacity 0 (records drop, counted, until a successful resize).
+pub fn init_buffers() {
+    let mut kb = RING_CAPACITY * core::mem::size_of::<TraceRecord>() / 1024;
+    loop {
+        let cap = kb_to_records(kb);
+        let mut all_ok = true;
+        for ring in RINGS.iter().chain(SNAPSHOT_RINGS.iter()) {
+            if ring.capacity() > 0 {
+                continue;
+            }
+            if !ring.resize(cap) {
+                all_ok = false;
+            }
+        }
+        if all_ok || kb <= RING_MIN_KB {
+            if !all_ok {
+                crate::pr_warn!(
+                    "[trace] ring allocation failed; rings stay disabled until a buffer_size_kb write\n"
+                );
+            }
+            break;
+        }
+        kb = (kb / 2).max(RING_MIN_KB);
+    }
+}
+
+/// The live buffer size in KiB (the `buffer_size_kb` read-back): the
+/// reference reports the global buffer's size — cpu0's ring here; the
+/// per_cpu/cpuN files report their own ring.
+pub fn buffer_size_kb() -> usize {
+    RINGS
+        .first()
+        .map(ring_capacity_kb)
+        .unwrap_or(0)
+}
+
+/// One CPU's ring size in KiB (the per_cpu/cpuN/buffer_size_kb
+/// read-back).
+pub fn ring_kb_cpu(cpu: usize) -> usize {
+    RINGS.get(cpu).map(ring_capacity_kb).unwrap_or(0)
+}
+
+/// Set the buffer size (KiB) for EVERY ring (live + snapshot sets) —
+/// the global `buffer_size_kb` write. Returns 0, or EINVAL below the
+/// floor (the reference rejects 0; its sub-minimum writes clamp up,
+/// and so does this — but a 0 write is a request to disable, which
+/// the reference refuses too), or ENOMEM when the allocation failed
+/// (rings keep their old size, the reference's too-big behavior).
+pub fn set_buffer_size_kb(kb: usize) -> i32 {
+    if kb == 0 {
+        return crate::errno::Errno::InvalidArgument.as_neg_i32();
+    }
+    let kb = kb.clamp(RING_MIN_KB, RING_MAX_KB);
+    let cap = kb_to_records(kb);
+    for ring in RINGS.iter().chain(SNAPSHOT_RINGS.iter()) {
+        if !ring.resize(cap) {
+            return crate::errno::Errno::OutOfMemory.as_neg_i32();
+        }
+    }
+    0
+}
+
+/// Set ONE CPU's buffer size (KiB) — the per_cpu/cpuN/buffer_size_kb
+/// write. The snapshot twin keeps the old size (a per-CPU resize is
+/// a targeted drill action; the swap pair's window difference is the
+/// documented per-CPU divergence). Same error contract as the global.
+pub fn set_buffer_size_kb_cpu(cpu: usize, kb: usize) -> i32 {
+    if kb == 0 || cpu >= RINGS.len() {
+        return crate::errno::Errno::InvalidArgument.as_neg_i32();
+    }
+    let kb = kb.clamp(RING_MIN_KB, RING_MAX_KB);
+    if !RINGS[cpu].resize(kb_to_records(kb)) {
+        return crate::errno::Errno::OutOfMemory.as_neg_i32();
+    }
+    0
+}
 
 /// The total number of records ever written (every CPU's attempted
 /// count summed at read time — the reference has no global counter
@@ -3102,7 +3308,7 @@ pub fn records_written() -> u64 {
 pub fn records_buffered() -> usize {
     RINGS
         .iter()
-        .map(|r| r.count.load(Ordering::Relaxed).min(RING_CAPACITY))
+        .map(|r| r.count.load(Ordering::Relaxed).min(r.capacity()))
         .sum()
 }
 
@@ -3319,21 +3525,41 @@ pub fn save_snapshot() {
         return;
     }
     for (ring, spare) in RINGS.iter().zip(SNAPSHOT_RINGS.iter()) {
-        let count = ring.count.load(Ordering::Acquire).min(RING_CAPACITY);
+        let cap = ring.capacity();
+        let spare_cap = spare.capacity();
+        if cap == 0 || spare_cap == 0 {
+            // Unallocated ring (init_buffers failed) has no window.
+            continue;
+        }
+        let count = ring.count.load(Ordering::Acquire).min(cap);
         let head = ring.head.load(Ordering::Acquire);
-        // A plain element copy of the whole slot array: the saved
-        // head/count keep the same window semantics as the live ring.
+        // The copy: same-capacity rings take the plain whole-array
+        // element copy (the saved head/count keep the same window
+        // semantics as the live ring). A size-divergent pair (a
+        // per_cpu/buffer_size_kb resize) repacks the logical window
+        // from slot 0 — a snapshot's ring layout is private, only the
+        // record sequence matters.
         //
         // SAFETY: SAVING above excludes a concurrent save, so this
         // thread owns every spare slot — the same discipline
         // TraceRing::push relies on for its own slot writes.
-        for i in 0..RING_CAPACITY {
-            // Both rings' slots are owned by this thread (SAVING excludes
-            // a concurrent save; the source ring is read-only here).
-            *spare.slot_mut(i) = *ring.slot(i);
+        let src = ring.buffer();
+        let dst = spare.buffer();
+        if spare_cap == cap {
+            for i in 0..cap {
+                *spare.slot_mut(dst, i) = *ring.slot(src, i);
+            }
+            spare.head.store(head, Ordering::Release);
+            spare.count.store(count, Ordering::Release);
+        } else {
+            let start = (head + cap - count) % cap;
+            let n = count.min(spare_cap);
+            for i in 0..n {
+                *spare.slot_mut(dst, i) = *ring.slot(src, (start + i) % cap);
+            }
+            spare.head.store(n, Ordering::Release);
+            spare.count.store(n, Ordering::Release);
         }
-        spare.head.store(head, Ordering::Release);
-        spare.count.store(count, Ordering::Release);
         spare
             .read_events
             .store(ring.read_events.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3374,7 +3600,7 @@ pub fn render_snapshot() -> String {
     if option_enabled(&OPT_CONTEXT_INFO) {
         let buffered: usize = SNAPSHOT_RINGS
             .iter()
-            .map(|r| r.count.load(Ordering::Acquire).min(RING_CAPACITY))
+            .map(|r| r.count.load(Ordering::Acquire).min(r.capacity()))
             .sum();
         let written: u64 = SNAPSHOT_RINGS
             .iter()
@@ -3417,13 +3643,15 @@ pub fn cpu_stats(cpu: usize) -> String {
         return String::new();
     }
     let ring = &RINGS[cpu];
-    let count = ring.count.load(Ordering::Acquire).min(RING_CAPACITY);
+    let cap = ring.capacity();
+    let count = ring.count.load(Ordering::Acquire).min(cap);
     let head = ring.head.load(Ordering::Acquire);
     let overrun = head.saturating_sub(count);
     let record_bytes = core::mem::size_of::<TraceRecord>();
-    let start = (head + RING_CAPACITY - count) % RING_CAPACITY;
+    let start = (head + cap - count) % cap.max(1);
+    let buf = ring.buffer();
     let oldest = (0..count)
-        .map(|i| ring.slot((start + i) % RING_CAPACITY).ts_ns)
+        .map(|i| ring.slot(buf, (start + i) % cap).ts_ns)
         .min()
         .unwrap_or(0);
     let now = crate::drivers::timer::monotonic_ns_since_boot();
@@ -3443,11 +3671,13 @@ pub fn cpu_stats(cpu: usize) -> String {
 /// Copy one ring's live records out in ring order; returns how many
 /// were taken.
 fn collect_ring(ring: &TraceRing, out: &mut Vec<TraceRecord>) -> usize {
-    let count = ring.count.load(Ordering::Acquire).min(RING_CAPACITY);
+    let cap = ring.capacity();
+    let count = ring.count.load(Ordering::Acquire).min(cap);
     let head = ring.head.load(Ordering::Acquire);
-    let start = (head + RING_CAPACITY - count) % RING_CAPACITY;
+    let start = (head + cap - count) % cap.max(1);
+    let buf = ring.buffer();
     for i in 0..count {
-        out.push(*ring.slot((start + i) % RING_CAPACITY));
+        out.push(*ring.slot(buf, (start + i) % cap));
     }
     count
 }
@@ -3549,7 +3779,7 @@ pub fn render_trace_cpu(cpu: usize) -> String {
     if cpu < RINGS.len() {
         if option_enabled(&OPT_CONTEXT_INFO) {
             let ring = &RINGS[cpu];
-            let count = ring.count.load(Ordering::Acquire).min(RING_CAPACITY);
+            let count = ring.count.load(Ordering::Acquire).min(ring.capacity());
             let written = ring.head.load(Ordering::Acquire);
             out.push_str("# tracer: nop\n");
             out.push_str("#\n");
@@ -3909,8 +4139,19 @@ fn free_flags_text(flags: u32) -> String {
 /// GlobalAlloc impl itself). The skip table names every frame the walk
 /// can legitimately pass through while still inside the allocator; the
 /// first frame resolving elsewhere is the allocating kernel function —
-/// the address the heap-leak hunt needs. Falls back to the first
-/// non-zero frame when nothing resolves (early boot, no table).
+/// the address the heap-leak hunt needs.
+///
+/// GAP-4 filter (dbg-gaps, 2026-11-28): a frame is a candidate ONLY
+/// when the symbol table resolves it (a real kernel-text symbol, with
+/// ksyms::lookup's zero-size contiguity bound so an assembly label or
+/// the table tail cannot "resolve" a junk value). A frame walk that
+/// yields nothing resolvable returns 0 — `call_site=0x0`, the honest
+/// no-origin answer (the former behavior fell back to the FIRST
+/// NON-ZERO frame, so junk walk values like 0x400 / 0x1000 / a direct-
+/// map heap pointer printed verbatim or wrapped onto
+/// __boot_page_tables_end on x86_64). The resolution happens once per
+/// DISTINCT frame through the verdict cache below; record-time cost on
+/// the armed path is two relaxed loads per frame.
 pub fn alloc_call_site(frames: &[u64]) -> u64 {
     // One pass, two candidates: the best origin is a frame in the
     // kernel's own rux:: namespace (trait impls render as "<rux::...")
@@ -3938,8 +4179,8 @@ pub fn alloc_call_site(frames: &[u64]) -> u64 {
         if f == 0 {
             break;
         }
-        let (is_plumb, is_rux) = plumbing_verdict(f);
-        if is_plumb {
+        let (skip, is_rux) = plumbing_verdict(f);
+        if skip {
             continue;
         }
         if is_rux {
@@ -3949,19 +4190,21 @@ pub fn alloc_call_site(frames: &[u64]) -> u64 {
             fallback = f;
         }
     }
-    if fallback != 0 {
-        return fallback;
-    }
-    frames.iter().copied().find(|&f| f != 0).unwrap_or(0)
+    fallback
 }
 
 /// Direct-mapped per-frame verdict cache for [`alloc_call_site`]:
-/// key = the frame address, value = (plumbing?, rux?). 512 slots alias
+/// key = the frame address, value = (skip?, rux?). 512 slots alias
 /// by address bits — an alias recompute is correct, just cold. The
 /// shim frames repeat on every allocation, so steady-state hit rate is
 /// near 100% and the per-event cost drops to two relaxed loads per
 /// frame. Invalid entries carry key 0 (frame addresses are never 0 —
 /// the walk's own terminator).
+///
+/// `skip` = the frame is allocator plumbing OR does not resolve to a
+/// kernel-text symbol (the GAP-4 filter: unresolved frames are never
+/// candidates — they used to leak through as call_site junk on
+/// x86_64). `rux` is only meaningful when `skip` is false.
 fn plumbing_verdict(f: u64) -> (bool, bool) {
     use core::sync::atomic::Ordering::Relaxed;
     const N: usize = 512;
@@ -3979,9 +4222,9 @@ fn plumbing_verdict(f: u64) -> (bool, bool) {
     // Cold path (first sight of this frame): resolve + classify once.
     // SAFETY-free: ksyms::lookup is a plain sorted-table search.
     let verdict = match crate::debug::ksyms::lookup(f) {
-        Some((name, _, _)) => {
+        Some((name, _, _)) if !name.is_empty() => {
             let is_rux = name.starts_with("rux::") || name.starts_with("<rux::");
-            let mut plumb = name.contains("mm::buddy_allocator")
+            let plumb = name.contains("mm::buddy_allocator")
                 || name.contains("mm::small_alloc")
                 || name.contains("debug::memwatch")
                 || name.contains("debug::backtrace")
@@ -3996,15 +4239,10 @@ fn plumbing_verdict(f: u64) -> (bool, bool) {
                 || name.contains("alloc::fmt")
                 || name.contains("alloc::collections")
                 || name.contains("alloc::sync");
-            // An unresolved name ("" — symbol table gap) is NOT
-            // plumbing; the caller treats it via the rux/fallback arms
-            // exactly as the pre-cache walk did.
-            if name.is_empty() {
-                plumb = false;
-            }
             (plumb, is_rux)
         }
-        None => (false, false),
+        // Unresolved or blank-named frames: not candidates (GAP-4).
+        _ => (true, false),
     };
     // Publish key LAST (readers treat a stale key as miss and
     // recompute; a key published before its values would be a
