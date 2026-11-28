@@ -275,3 +275,113 @@ impl UserSlice {
 
 
 }
+
+// Repatriated from the arch unsafe floor (unsafe-home2): the inherent-impl
+// methods collected 2026-11-27 (INV-ARCH-UACCESS-SAFE-1..9) are verified
+// fully safe — each calls only the audited safe user-copy primitives —
+// and rejoin the types they belong to. Bodies verbatim.
+    impl UserSlice {
+    // INV-ARCH-UACCESS-SAFE-5 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
+    // wrapper at the original path — obligations unchanged.
+
+        /// Copy the range into `dst` (kernel memory). Returns the number
+        /// of bytes NOT copied (0 = complete). On failure the uncopied
+        /// tail of `dst` is zero-filled by the primitive.
+        #[inline]
+        pub fn copy_in(&self, dst: &mut [u8]) -> usize  {  // blanket: the former unsafe-fn contract, now explicit
+
+            // SAFETY: dst is a mutable slice (kernel side proven by the
+            // type system); the user side fault-safes inside.
+            
+                uaccess::copy_from_user(dst.as_mut_ptr(), self.addr as *const u8, dst.len())
+            
+         }
+
+    // INV-ARCH-UACCESS-SAFE-4 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
+    // wrapper at the original path — obligations unchanged.
+
+        /// Copy `src` (kernel memory) out to the range. Returns the number
+        /// of bytes NOT copied (0 = complete).
+        #[inline]
+        pub fn copy_out(&self, src: &[u8]) -> usize  {  // blanket: the former unsafe-fn contract, now explicit
+
+            // SAFETY: src is a shared slice (kernel side proven by the
+            // type system); the user side fault-safes inside.
+             uaccess::copy_to_user(self.addr as *mut u8, src.as_ptr(), src.len()) 
+         }
+
+    // INV-ARCH-UACCESS-SAFE-3 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
+    // wrapper at the original path — obligations unchanged.
+
+        /// Zero-fill the range. Returns the number of bytes NOT cleared.
+        #[inline]
+        pub fn clear(&self) -> usize  {  // blanket: the former unsafe-fn contract, now explicit
+
+            // SAFETY: fault-safe primitive; any address is sound to pass.
+             uaccess::clear_user(self.addr as *mut u8, self.len) 
+         }
+
+    // INV-ARCH-UACCESS-SAFE-2 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
+    // wrapper at the original path — obligations unchanged.
+
+        /// Read one `Copy` value at byte `offset` inside the range.
+        /// `None` when `offset` leaves no room for `T` or the access
+        /// fails.
+        #[inline]
+        pub fn read_at<T: Copy>(&self, offset: usize) -> Option<T>  {  // blanket: the former unsafe-fn contract, now explicit
+
+            if offset.checked_add(core::mem::size_of::<T>())? > self.len {
+                return None;
+            }
+            // SAFETY: T is Copy; bounds-checked against the handle's own
+            // length; the user side fault-safes inside the primitive.
+             uaccess::get_user(self.addr.wrapping_add(offset) as *const T) 
+         }
+
+    // INV-ARCH-UACCESS-SAFE-1 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
+    // wrapper at the original path — obligations unchanged.
+
+        /// Write one `Copy` value at byte `offset` inside the range;
+        /// false when `offset` leaves no room for `T` or the access fails.
+        #[inline]
+        pub fn write_at<T: Copy>(&self, offset: usize, value: T) -> bool  {  // blanket: the former unsafe-fn contract, now explicit
+
+            match offset.checked_add(core::mem::size_of::<T>()) {
+                Some(end) if end <= self.len => {}
+                _ => return false,
+            }
+            // SAFETY: T is Copy; bounds-checked against the handle's own
+            // length; the user side fault-safes inside the primitive.
+             uaccess::put_user(self.addr.wrapping_add(offset) as *mut T, value) 
+         }
+    }
+
+    // INV-ARCH-UACCESS-SAFE-9 (collected 2026-11-27): the unsafe-carrying methods of this
+    // inherent impl, moved verbatim from uaccess_safe.rs (inherent impls may
+    // split across modules; the safe methods stayed in place).
+    impl<T: Copy> UserPtr<T> {
+    // INV-ARCH-UACCESS-SAFE-8 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
+    // wrapper at the original path — obligations unchanged.
+
+        /// Read the value; `None` on a rejected range or user page fault.
+        #[inline]
+        pub fn read(&self) -> Option<T>  {  // blanket: the former unsafe-fn contract, now explicit
+
+            // SAFETY: T is Copy and the primitive validates/fault-safes
+            // the user address itself.
+             uaccess::get_user(self.addr as *const T) 
+         }
+
+    // INV-ARCH-UACCESS-SAFE-7 (collected 2026-11-27 from uaccess_safe.rs): verbatim body; callers use the safe
+    // wrapper at the original path — obligations unchanged.
+
+        /// Write `value`; false on a rejected range or user page fault.
+        #[inline]
+        pub fn write(&self, value: T) -> bool  {  // blanket: the former unsafe-fn contract, now explicit
+
+            // SAFETY: T is Copy and the primitive validates/fault-safes
+            // the user address itself.
+             uaccess::put_user(self.addr as *mut T, value) 
+         }
+    }
+
