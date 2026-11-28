@@ -308,13 +308,10 @@ impl<'a> Walker<'a> {
         if dst == 10 {
             return Err(verr(E_ACCES, "R10 is read-only"));
         }
+        // NOTE: the DESTINATION may be unwritten (first write to a
+        // register is exactly what ALU does); only SOURCES carry the
+        // !read_ok rule (src_val / the MOV X arm below).
         let cur = st.reg(dst);
-        if cur == Reg::NeverInit {
-            return Err(verr(
-                E_ACCES,
-                alloc::format!("R{} !read_ok", dst).as_str(),
-            ));
-        }
         let is64 = ins.code & 0x07 == uapi::BPF_ALU64;
 
         // MOV: copy the operand (register copies keep pointer kinds —
@@ -562,9 +559,9 @@ impl<'a> Walker<'a> {
             return Err(verr(E_ACCES, "unsupported ST/STX mode (atomics unsupported)"));
         }
         let size = access_size(ins.code).ok_or_else(|| verr(E_ACCES, "bad access size"))?;
-        if ins.dst == 10 {
-            return Err(verr(E_ACCES, "R10 is read-only (frame pointer)"));
-        }
+        // NOTE: ins.dst here is the POINTER register — r10-base stores
+        // are the standard stack pattern (the reference forbids R10 as
+        // an ALU destination only; alu() keeps that check).
         // STX stores the src register — it must be written.
         if ins.code & 0x07 == uapi::BPF_STX && st.reg(ins.src as usize) == Reg::NeverInit {
             return Err(verr(

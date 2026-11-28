@@ -2806,6 +2806,18 @@ pub static EVENT_TRACE_MARKER: TraceEvent = TraceEvent {
 };
 
 /// Find an event by group and name.
+/// Arm/disarm an event by id (the perf tracepoint-bpf ENABLE/DISABLE
+/// coupling). Returns false for an unknown id.
+pub fn set_event_enabled_by_id(id: u32, on: bool) -> bool {
+    match EVENTS.iter().find(|e| e.id as u32 == id) {
+        Some(ev) => {
+            ev.enabled.store(on, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn find_event(group: &str, name: &str) -> Option<&'static TraceEvent> {
     EVENTS
         .iter()

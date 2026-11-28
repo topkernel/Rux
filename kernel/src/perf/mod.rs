@@ -181,7 +181,7 @@ const IOC_REFRESH: u32 = 0x2402;
 const IOC_RESET: u32 = 0x2403;
 const IOC_PERIOD: u32 = 0x4008_2404; // _IOW('$', 4, u64)
 const IOC_SET_OUTPUT: u32 = 0x2405;
-const IOC_SET_BPF: u32 = 0x2408; // PERF_EVENT_IOC_SET_BPF
+const IOC_SET_BPF: u32 = 0x4008_2408; // PERF_EVENT_IOC_SET_BPF = _IOW('$', 8, __u32)
 const IOC_ID: u32 = 0x8008_2407; // _IOR('$', 7, u64)
 
 /// perf_event_mmap_page field offsets (bytes into page 0).
@@ -1802,10 +1802,17 @@ fn tp_ioctl(ev: &PerfEvent, request: u32, arg: usize) -> i64 {
             0
         }
         IOC_ENABLE => {
+            // Arm the trace event: the fire hook sits in trace::record,
+            // and the producers gate on the per-event armed switch (the
+            // documented v1 coupling — bpf::tp module docs).
+            if !crate::trace::set_event_enabled_by_id(ev.tp_id, true) {
+                return -(crate::errno::constants::EINVAL as i64);
+            }
             let prog = ev.bpf_prog.lock().clone();
             if let Some(p) = prog {
                 let r = crate::bpf::tp::tp_attach(ev.tp_id, p);
                 if r != 0 {
+                    crate::trace::set_event_enabled_by_id(ev.tp_id, false);
                     return r as i64;
                 }
             }
@@ -1814,6 +1821,7 @@ fn tp_ioctl(ev: &PerfEvent, request: u32, arg: usize) -> i64 {
         }
         IOC_DISABLE => {
             crate::bpf::tp::tp_detach(ev.tp_id);
+            crate::trace::set_event_enabled_by_id(ev.tp_id, false);
             ev.enabled.store(false, Ordering::Release);
             0
         }

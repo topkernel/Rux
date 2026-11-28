@@ -1,0 +1,557 @@
+//! MIT License
+//!
+//! Copyright (c) 2026 Fei Wang
+//!
+
+//! eBPF Phase-1 unit tests: map op contracts, verifier accept/reject
+//! matrix, interpreter semantics, tracepoint fire end-to-end.
+//!
+//! Kernel layer policy: Safe Rust over the bpf public API (the suite
+//! drives the same verify/run edges the syscall and fire paths use —
+//! no private unsafe).
+
+#![forbid(unsafe_code)]
+
+use super::{test_fail, test_group_start, test_pass};
+use crate::bpf::interp;
+use crate::bpf::map::BpfMap;
+use crate::bpf::prog::{decode_insns, Insn};
+use crate::bpf::uapi as U;
+use crate::bpf::verify;
+use crate::errno::constants as errno;
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Build an Insn from raw parts (dst/src packed into byte 1).
+fn i(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> Insn {
+    Insn {
+        code,
+        dst,
+        src,
+        off,
+        imm,
+    }
+}
+
+fn imm64(dst: u8, src: u8, lo: i32, hi: i32) -> [Insn; 2] {
+    [i(U::BPF_LD_IMM64_RAW, dst, src, 0, lo), i(0, 0, 0, 0, hi)]
+}
+
+/// Encode + decode raw 8-byte records (keeps the decode stage in the
+/// loop like PROG_LOAD does).
+fn enc(insns: &[Insn]) -> Vec<Insn> {
+    let mut raw = alloc::vec![0u8; insns.len() * 8];
+    for (n, ins) in insns.iter().enumerate() {
+        let b = &mut raw[n * 8..n * 8 + 8];
+        b[0] = ins.code;
+        b[1] = (ins.src << 4) | ins.dst;
+        b[2..4].copy_from_slice(&ins.off.to_le_bytes());
+        b[4..8].copy_from_slice(&ins.imm.to_le_bytes());
+    }
+    decode_insns(&raw, insns.len()).expect("decode")
+}
+
+/// Patch every pseudo-map-fd LDDW pair's high word to `fd` (the
+/// loader's job; enc() carried the placeholder).
+fn patch_map_fd(insns: &mut [Insn], fd: i32) {
+    let mut n = 0;
+    while n + 1 < insns.len() {
+        if insns[n].code == U::BPF_LD_IMM64_RAW && insns[n].src == U::BPF_PSEUDO_MAP_FD {
+            insns[n + 1].imm = fd;
+        }
+        n += 1;
+    }
+}
+
+/// Shared test map fd for programs with pseudo-map-fd references
+/// (patched into the LDDW pairs before verify, like a real loader).
+static TEST_MAP_FD: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+
+/// Verify a program against the tracepoint ctx extent; returns the
+/// errno the syscall would return (positive, 0 on accept) plus the
+/// verifier message ("" on accept).
+fn try_verify2(insns: &[Insn]) -> (i32, alloc::string::String) {
+    let mut insns = enc(insns);
+    let fd = TEST_MAP_FD.load(core::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        patch_map_fd(&mut insns, fd);
+    }
+    let mut p = match crate::bpf::test_make_prog(insns) {
+        Ok(p) => p,
+        Err(e) => return (-e, alloc::string::String::from("decode")),
+    };
+    let id = p.id;
+    let (r, msg) = match verify::verify(&mut p, 8 + 8 * crate::trace::TRACE_ARGS) {
+        Ok(()) => (0, alloc::string::String::new()),
+        Err(e) => (-e.errno, e.msg),
+    };
+    crate::bpf::test_free_prog_slot(id);
+    (r, msg)
+}
+
+/// Assert a verifier verdict with the message on mismatch.
+fn expect_verify(insns: &[Insn], want: i32, name: &str) {
+    let (got, msg) = try_verify2(insns);
+    if got == want {
+        test_pass(name);
+    } else {
+        test_fail(
+            name,
+            alloc::format!("errno={} want={} msg='{}'", got, want, msg).as_str(),
+        );
+    }
+}
+
+/// Verify + return the program (maps resolved through real fds).
+fn verify_ok(insns: &[Insn], map_fd: i32) -> crate::bpf::prog::BpfProg {
+    let mut insns = enc(insns);
+    if map_fd >= 0 {
+        patch_map_fd(&mut insns, map_fd);
+    }
+    let mut p = crate::bpf::test_make_prog(insns).expect("prog slot");
+    let id = p.id;
+    match verify::verify(&mut p, 8 + 8 * crate::trace::TRACE_ARGS) {
+        Ok(()) => {
+            // Free the registry reservation (tests run the returned
+            // local object; the registry entry shape is exercised by
+            // the guest loader test).
+            crate::bpf::test_free_prog_slot(id);
+            p
+        }
+        Err(e) => {
+            crate::bpf::test_free_prog_slot(id);
+            panic!("verify rejected a should-pass program: {} ({})", e.msg, e.errno);
+        }
+    }
+}
+
+/// The canonical tracepoint counter program:
+///   r6 = map; key u32 0 at [r10-8]; r0 = lookup(map, key);
+///   if r0 == 0 exit; r1 = *(u64*)(r0+0); r1 += 1; store back; exit 0.
+fn counter_prog() -> Vec<Insn> {
+    let mut v: Vec<Insn> = Vec::new();
+    v.extend_from_slice(&imm64(6, U::BPF_PSEUDO_MAP_FD, 0, 0));
+    v.push(i(U::BPF_ST | U::BPF_DW | 0x60, 10, 0, -8, 0)); // *(u64*)(r10-8) = 0
+    v.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 1, 6, 0, 0)); // mov r1, r6
+    v.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 2, 10, 0, 0)); // mov r2, r10
+    v.push(i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 2, 0, 0, -8)); // add r2, -8
+    v.push(i(
+        U::BPF_JMP | U::BPF_CALL,
+        0,
+        0,
+        0,
+        U::BPF_FUNC_MAP_LOOKUP_ELEM as i32,
+    ));
+    v.push(i(U::BPF_JMP | U::BPF_JEQ | U::BPF_K, 0, 0, 4, 0)); // if r0 == 0 goto exit
+    v.push(i(U::BPF_LDX | U::BPF_DW | 0x60, 1, 0, 0, 0)); // r1 = *(u64*)(r0)
+    v.push(i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 1, 0, 0, 1)); // r1 += 1
+    v.push(i(U::BPF_STX | U::BPF_DW | 0x60, 0, 1, 0, 0)); // *(u64*)(r0) = r1
+    v.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0)); // r0 = 0
+    v.push(i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0)); // exit
+    v
+}
+
+pub fn test_bpf() {
+    test_group_start("bpf");
+
+    // One shared array map whose fd patches pseudo-map-fd references
+    // in verify-matrix programs (the loader's job in real flows).
+    {
+        let m = BpfMap::create(U::BPF_MAP_TYPE_ARRAY, 4, 8, 1, b"vmap")
+            .expect("vmap");
+        let fd = crate::bpf::test_install_map_fd(m).expect("vmap fd");
+        TEST_MAP_FD.store(fd as i32, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    // ==================== maps: hash contracts ====================
+    let h = BpfMap::create(U::BPF_MAP_TYPE_HASH, 8, 16, 4, b"htest").expect("hash create");
+
+    let mut vbuf = [0u8; 16];
+    test_assert_eq!(
+        h.lookup(&[1u8; 8], &mut vbuf),
+        -(errno::ENOENT as i32),
+        "bpf: hash lookup miss ENOENT"
+    );
+    test_assert_eq!(h.update(&[1u8; 8], &[7u8; 16], U::BPF_ANY), 0, "bpf: hash update ANY");
+    test_assert_eq!(
+        h.update(&[1u8; 8], &[7u8; 16], U::BPF_NOEXIST),
+        -(errno::EEXIST as i32),
+        "bpf: hash NOEXIST EEXIST"
+    );
+    test_assert_eq!(
+        h.update(&[2u8; 8], &[7u8; 16], U::BPF_EXIST),
+        -(errno::ENOENT as i32),
+        "bpf: hash EXIST ENOENT"
+    );
+    assert_eq!(h.lookup(&[1u8; 8], &mut vbuf), 0);
+    test_assert_eq!(vbuf, [7u8; 16], "bpf: hash lookup value");
+    h.update(&[2u8; 8], &[2u8; 16], U::BPF_ANY);
+    h.update(&[3u8; 8], &[3u8; 16], U::BPF_ANY);
+    h.update(&[4u8; 8], &[4u8; 16], U::BPF_ANY);
+    test_assert_eq!(
+        h.update(&[5u8; 8], &[5u8; 16], U::BPF_ANY),
+        -(errno::E2BIG as i32),
+        "bpf: hash full E2BIG"
+    );
+    test_assert_eq!(h.delete(&[2u8; 8]), 0, "bpf: hash delete");
+    test_assert_eq!(
+        h.delete(&[2u8; 8]),
+        -(errno::ENOENT as i32),
+        "bpf: hash double-delete ENOENT"
+    );
+    test_assert_eq!(
+        h.update(&[6u8; 8], &[6u8; 16], U::BPF_ANY),
+        0,
+        "bpf: hash reinsert after tomb"
+    );
+    let mut kbuf = [0u8; 8];
+    let mut count = 0;
+    let mut cur: Option<[u8; 8]> = None;
+    loop {
+        let r = match cur {
+            None => h.get_next_key(None, &mut kbuf),
+            Some(ref k) => h.get_next_key(Some(k), &mut kbuf),
+        };
+        if r != 0 {
+            test_assert_eq!(r, -(errno::ENOENT as i32), "bpf: hash next-key end ENOENT");
+            break;
+        }
+        cur = Some(kbuf);
+        count += 1;
+        if count > 10 {
+            break;
+        }
+    }
+    test_assert_eq!(count, 4, "bpf: hash next-key walk count");
+    test_assert_eq!(
+        h.get_next_key(Some(&[99u8; 8]), &mut kbuf),
+        -(errno::ENOENT as i32),
+        "bpf: hash next-key missing ENOENT"
+    );
+
+    // ==================== maps: array contracts ====================
+    test_assert_eq!(
+        BpfMap::create(U::BPF_MAP_TYPE_ARRAY, 8, 8, 4, b"a")
+            .err()
+            .map(|e| -e),
+        Some(errno::EINVAL as i32),
+        "bpf: array key_size!=4 EINVAL"
+    );
+    let a = BpfMap::create(U::BPF_MAP_TYPE_ARRAY, 4, 8, 2, b"atest").expect("array create");
+    test_assert_eq!(
+        a.lookup(&100u32.to_le_bytes(), &mut vbuf[..8]),
+        -(errno::ENOENT as i32),
+        "bpf: array OOB lookup ENOENT"
+    );
+    test_assert_eq!(
+        a.update(&100u32.to_le_bytes(), &[0u8; 8], U::BPF_ANY),
+        -(errno::E2BIG as i32),
+        "bpf: array OOB update E2BIG"
+    );
+    test_assert_eq!(
+        a.update(&0u32.to_le_bytes(), &[0u8; 8], U::BPF_NOEXIST),
+        -(errno::EINVAL as i32),
+        "bpf: array NOEXIST EINVAL"
+    );
+    test_assert_eq!(
+        a.delete(&0u32.to_le_bytes()),
+        -(errno::EINVAL as i32),
+        "bpf: array delete EINVAL"
+    );
+    a.update(&1u32.to_le_bytes(), &42u64.to_le_bytes(), U::BPF_ANY);
+    assert_eq!(a.lookup(&1u32.to_le_bytes(), &mut vbuf[..8]), 0);
+    test_assert_eq!(vbuf[..8], 42u64.to_le_bytes(), "bpf: array update+lookup");
+    test_assert_eq!(
+        a.get_next_key(Some(&1u32.to_le_bytes()), &mut kbuf[..4]),
+        0,
+        "bpf: array wrap next-key"
+    );
+    test_assert_eq!(kbuf[..4], 0u32.to_le_bytes(), "bpf: array wraps to 0");
+
+    // ==================== verifier: accept cases ====================
+    expect_verify(&counter_prog(), 0, "bpf: verify accepts counter prog");
+
+    // Guarded division (the div-guard pattern).
+    let guarded_div: Vec<Insn> = vec![
+        i(U::BPF_LDX | U::BPF_W | 0x60, 2, 1, 0, 0), // r2 = *(u32*)(r1+0)
+        i(U::BPF_JMP | U::BPF_JEQ | U::BPF_K, 2, 0, 2, 0), // if r2 == 0 goto r0=0
+        i(U::BPF_ALU64 | U::BPF_DIV | U::BPF_X, 0, 2, 0, 0), // r0 = r1 / r2
+        i(U::BPF_JMP | U::BPF_JA, 0, 0, 1, 0), // goto exit
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0), // r0 = 0 (exit epilogue)
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&guarded_div, 0, "bpf: verify accepts guarded div");
+
+    // ==================== verifier: reject matrix ====================
+    let oob_ctx: Vec<Insn> = vec![
+        i(U::BPF_LDX | U::BPF_DW | 0x60, 0, 1, 4096, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&oob_ctx, errno::EACCES as i32, "bpf: verify rejects OOB ctx load (EACCES)");
+
+    let ctx_store: Vec<Insn> = vec![
+        i(U::BPF_ST | U::BPF_W | 0x60, 1, 0, 0, 5),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&ctx_store, errno::EACCES as i32, "bpf: verify rejects ctx store");
+
+    let div0: Vec<Insn> = vec![
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 10),
+        i(U::BPF_ALU64 | U::BPF_DIV | U::BPF_K, 0, 0, 0, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&div0, errno::EINVAL as i32, "bpf: verify rejects div-by-zero imm (EINVAL)");
+
+    let div_reg: Vec<Insn> = vec![
+        i(U::BPF_LDX | U::BPF_W | 0x60, 2, 1, 0, 0),
+        i(U::BPF_ALU64 | U::BPF_DIV | U::BPF_X, 0, 2, 0, 0),
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&div_reg, errno::EACCES as i32, "bpf: verify rejects unproven div divisor (EACCES)");
+
+    let loop_prog: Vec<Insn> = vec![
+        i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 0, 0, 0, 1),
+        i(U::BPF_JMP | U::BPF_JA, 0, 0, -2, 0), // goto 0 — back edge
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&loop_prog, errno::EACCES as i32, "bpf: verify rejects back-edge loop (EACCES)");
+
+    let jmp_oob: Vec<Insn> = vec![
+        i(U::BPF_JMP | U::BPF_JA, 0, 0, 100, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&jmp_oob, errno::EACCES as i32, "bpf: verify rejects out-of-range jump");
+
+    let stack_oob: Vec<Insn> = vec![
+        i(U::BPF_LDX | U::BPF_DW | 0x60, 0, 10, -600, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&stack_oob, errno::EACCES as i32, "bpf: verify rejects OOB stack load");
+
+    let uninit: Vec<Insn> = vec![
+        i(U::BPF_LDX | U::BPF_DW | 0x60, 0, 10, -8, 0),
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&uninit, errno::EACCES as i32, "bpf: verify rejects uninitialized stack load");
+
+    let maybe_null: Vec<Insn> = {
+        let mut v: Vec<Insn> = Vec::new();
+        v.extend_from_slice(&imm64(6, U::BPF_PSEUDO_MAP_FD, 0, 0));
+        v.push(i(U::BPF_ST | U::BPF_DW | 0x60, 10, 0, -8, 0));
+        v.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 1, 6, 0, 0));
+        v.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 2, 10, 0, 0));
+        v.push(i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 2, 0, 0, -8));
+        v.push(i(
+            U::BPF_JMP | U::BPF_CALL,
+            0,
+            0,
+            0,
+            U::BPF_FUNC_MAP_LOOKUP_ELEM as i32,
+        ));
+        v.push(i(U::BPF_LDX | U::BPF_DW | 0x60, 1, 0, 0, 0)); // no null check
+        v.push(i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0));
+        v.push(i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0));
+        v
+    };
+    expect_verify(&maybe_null, errno::EACCES as i32, "bpf: verify rejects maybe-null deref (EACCES)");
+
+    let scalar_deref: Vec<Insn> = vec![
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 1, 0, 0, 4096),
+        i(U::BPF_LDX | U::BPF_DW | 0x60, 0, 1, 0, 0),
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&scalar_deref, errno::EACCES as i32, "bpf: verify rejects scalar deref");
+
+    let bad_helper: Vec<Insn> = vec![
+        i(U::BPF_JMP | U::BPF_CALL, 0, 0, 0, 9999),
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&bad_helper, errno::EACCES as i32, "bpf: verify rejects unknown helper");
+
+    let dead: Vec<Insn> = vec![
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 1),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&dead, errno::EACCES as i32, "bpf: verify rejects unreachable insns");
+
+    let no_exit: Vec<Insn> = vec![i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0)];
+    expect_verify(&no_exit, errno::EACCES as i32, "bpf: verify rejects missing exit");
+
+    let alu32_ptr: Vec<Insn> = vec![
+        i(U::BPF_ALU | U::BPF_MOV | U::BPF_X, 2, 10, 0, 0), // 32-bit mov of fp
+        i(U::BPF_ALU | U::BPF_ADD | U::BPF_K, 2, 0, 0, 4),
+        i(U::BPF_LDX | U::BPF_DW | 0x60, 0, 2, -8, 0),
+        i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 0),
+        i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+    ];
+    expect_verify(&alu32_ptr, errno::EACCES as i32, "bpf: verify rejects ALU32 pointer-poisoning deref");
+
+    let mut bad_raw = alloc::vec![0u8; 8];
+    bad_raw[0] = U::BPF_ALU64 | U::BPF_MOV | U::BPF_K;
+    bad_raw[1] = 0x0b; // dst = 11 — invalid (regs are 0..=10)
+    test_assert_eq!(
+        decode_insns(&bad_raw, 1).err().map(|e| -e),
+        Some(errno::EINVAL as i32),
+        "bpf: decode rejects bad dst register (EINVAL)"
+    );
+
+    // ==================== interpreter ====================
+    {
+        let insns: Vec<Insn> = vec![
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 0, 0, 0, 6),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 1, 0, 0, 7),
+            i(U::BPF_ALU64 | U::BPF_MUL | U::BPF_X, 0, 1, 0, 0),
+            i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let p = verify_ok(&insns, -1);
+        let r = interp::run(&p, &[0u8; 8]);
+        test_assert_eq!(r, 42, "bpf: interp 6*7==42");
+    }
+
+    {
+        let insns: Vec<Insn> = vec![
+            i(U::BPF_ST | U::BPF_W | 0x60, 10, 0, -8, 0x0102_0304u32 as i32),
+            i(U::BPF_LDX | U::BPF_W | 0x60, 0, 10, -8, 0),
+            i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let p = verify_ok(&insns, -1);
+        let r = interp::run(&p, &[0u8; 8]);
+        test_assert_eq!(r, 0x0102_0304, "bpf: interp stack round-trip (32-bit zero-ext)");
+    }
+
+    {
+        // ALU32 truncation: (0x1_0000_0002 + 3) & 0xffffffff == 5.
+        let insns: Vec<Insn> = vec![
+            i(U::BPF_LD_IMM64_RAW, 1, 0, 0, 2),
+            i(0, 0, 0, 0, 1), // r1 = 0x1_0000_0002
+            i(U::BPF_ALU | U::BPF_ADD | U::BPF_K, 1, 0, 0, 3),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 0, 1, 0, 0),
+            i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let p = verify_ok(&insns, -1);
+        let r = interp::run(&p, &[0u8; 8]);
+        test_assert_eq!(r, 5, "bpf: interp ALU32 zero-extends result");
+    }
+
+    // End-to-end counter program: array map, pre-initialized cell,
+    // run twice → counter 2.
+    {
+        let map = BpfMap::create(U::BPF_MAP_TYPE_ARRAY, 4, 8, 1, b"cnt").expect("cnt map");
+        map.update(&0u32.to_le_bytes(), &0u64.to_le_bytes(), U::BPF_ANY);
+        let fd = crate::bpf::test_install_map_fd(map.clone()).expect("fd");
+        let p = verify_ok(&counter_prog(), fd as i32);
+        let ctx = [0u8; 8 + 8 * crate::trace::TRACE_ARGS];
+        let r1 = interp::run(&p, &ctx);
+        let r2 = interp::run(&p, &ctx);
+        let mut out = [0u8; 8];
+        assert_eq!(map.lookup(&0u32.to_le_bytes(), &mut out), 0);
+        test_assert_eq!(u64::from_le_bytes(out), 2, "bpf: counter prog increments to 2");
+        test_assert_eq!(r1, 0, "bpf: counter prog r0==0");
+        test_assert_eq!(r2, 0, "bpf: counter prog r0==0 (2nd run)");
+    }
+
+    // Helper write path: update via the program (value from stack).
+    {
+        let map = BpfMap::create(U::BPF_MAP_TYPE_HASH, 8, 8, 4, b"hset").expect("hset map");
+        let fd = crate::bpf::test_install_map_fd(map.clone()).expect("fd");
+        let insns: Vec<Insn> = vec![
+            i(U::BPF_LDX | U::BPF_DW | 0x60, 6, 1, 8, 0), // r6 = ctx[8..16]
+            i(U::BPF_STX | U::BPF_DW | 0x60, 10, 6, -8, 0), // key at [r10-8]
+            i(U::BPF_ST | U::BPF_DW | 0x60, 10, 0, -16, 0x1234), // value at [r10-16]
+            i(U::BPF_ST | U::BPF_DW | 0x60, 10, 0, -24, 0),
+            i(U::BPF_LD_IMM64_RAW, 1, U::BPF_PSEUDO_MAP_FD, 0, 0),
+            i(0, 0, 0, 0, 0),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 2, 10, 0, 0),
+            i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 2, 0, 0, -8),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_X, 3, 10, 0, 0),
+            i(U::BPF_ALU64 | U::BPF_ADD | U::BPF_K, 3, 0, 0, -16),
+            i(U::BPF_ALU64 | U::BPF_MOV | U::BPF_K, 4, 0, 0, 0), // BPF_ANY
+            i(U::BPF_JMP | U::BPF_CALL, 0, 0, 0, U::BPF_FUNC_MAP_UPDATE_ELEM as i32),
+            i(U::BPF_JMP | U::BPF_EXIT, 0, 0, 0, 0), // r0 = helper ret
+        ];
+        let mut prog_insns = enc(&insns);
+        patch_map_fd(&mut prog_insns, fd as i32);
+        let mut p = crate::bpf::test_make_prog(prog_insns).expect("slot");
+        let pid = p.id;
+        match verify::verify(&mut p, 8 + 8 * crate::trace::TRACE_ARGS) {
+            Ok(()) => {}
+            Err(e) => {
+                crate::bpf::test_free_prog_slot(pid);
+                panic!("update prog should verify: {} ({})", e.msg, e.errno);
+            }
+        }
+        let _ = &p;
+        crate::bpf::test_free_prog_slot(pid);
+        let mut ctx = [0u8; 8 + 8 * crate::trace::TRACE_ARGS];
+        ctx[8..16].copy_from_slice(&0xdead_beefu64.to_le_bytes());
+        let r = interp::run(&p, &ctx);
+        test_assert_eq!(r, 0, "bpf: update helper returns 0");
+        let mut out = [0u8; 8];
+        assert_eq!(
+            map.lookup(&0xdead_beefu64.to_le_bytes(), &mut out),
+            0,
+            "bpf: helper-inserted key found"
+        );
+        test_assert_eq!(u64::from_le_bytes(out), 0x1234, "bpf: helper-inserted value");
+    }
+
+    // ==================== tracepoint end-to-end ====================
+    {
+        // Layout parse pins (kmem:kmalloc's format rows).
+        let layout = crate::bpf::tp::TpLayout::parse(crate::trace::EVENT_KMALLOC.fields);
+        test_assert_eq!(layout.ctx_size, 52, "bpf: kmalloc ctx size 52");
+        test_assert_eq!(layout.n, 6, "bpf: kmalloc layout rows 6");
+        test_assert_eq!(layout.rows[0].off, 8, "bpf: call_site at 8");
+        test_assert_eq!(layout.rows[2].off, 24, "bpf: bytes_req at 24");
+        test_assert_eq!(layout.rows[5].size, 4, "bpf: node is 4 bytes");
+
+        // Attach the counter prog to kmem:kmalloc, fire one event, see
+        // the counter move, detach.
+        let map = BpfMap::create(U::BPF_MAP_TYPE_ARRAY, 4, 8, 1, b"tpc").expect("tp map");
+        map.update(&0u32.to_le_bytes(), &0u64.to_le_bytes(), U::BPF_ANY);
+        let fd = crate::bpf::test_install_map_fd(map.clone()).expect("fd");
+        let mut insns = counter_prog();
+        patch_map_fd_test(&mut insns, fd as i32);
+        let mut insns = enc(&insns);
+        let mut p = crate::bpf::test_make_prog(insns).expect("slot");
+        let pid = p.id;
+        if let Err(e) = verify::verify(&mut p, 8 + 8 * crate::trace::TRACE_ARGS) {
+            crate::bpf::test_free_prog_slot(pid);
+            panic!("tp prog should verify: {} ({})", e.msg, e.errno);
+        }
+        crate::bpf::test_free_prog_slot(pid);
+
+        let ev = &crate::trace::EVENT_KMALLOC;
+        let was_armed = ev.armed();
+        ev.enabled.store(true, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            crate::bpf::tp::tp_attach(ev.id as u32, alloc::sync::Arc::new(p)),
+            0,
+            "bpf: tp attach ok"
+        );
+        crate::trace::trace_kmalloc(0x1000, 0x2000, 64, 64, 0xcc0, -1, false);
+        crate::bpf::tp::tp_detach(ev.id as u32);
+        if !was_armed {
+            ev.enabled.store(false, core::sync::atomic::Ordering::Relaxed);
+        }
+        let mut out = [0u8; 8];
+        assert_eq!(map.lookup(&0u32.to_le_bytes(), &mut out), 0);
+        test_assert_eq!(u64::from_le_bytes(out), 1, "bpf: tracepoint fire increments counter");
+    }
+}
+
+fn patch_map_fd_test(insns: &mut [Insn], fd: i32) {
+    let mut n = 0;
+    while n + 1 < insns.len() {
+        if insns[n].code == U::BPF_LD_IMM64_RAW && insns[n].src == U::BPF_PSEUDO_MAP_FD {
+            insns[n + 1].imm = fd;
+        }
+        n += 1;
+    }
+}

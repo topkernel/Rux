@@ -81,21 +81,21 @@ static IN_FIRE: [AtomicBool; crate::config::MAX_CPUS] =
 /// One field row of the ctx layout, parsed from the event's fields
 /// text.
 #[derive(Clone, Copy)]
-struct FieldRow {
+pub(crate) struct FieldRow {
     /// Byte offset in the ctx blob (declared by the format file).
-    off: u16,
+    pub(crate) off: u16,
     /// Field size in bytes (1..=16; 16-byte comms consume two arg
     /// slots).
-    size: u16,
+    pub(crate) size: u16,
 }
 
 /// Parsed ctx layout for one event.
 #[derive(Clone, Copy)]
-struct TpLayout {
-    rows: [FieldRow; crate::trace::TRACE_ARGS],
-    n: usize,
+pub(crate) struct TpLayout {
+    pub(crate) rows: [FieldRow; crate::trace::TRACE_ARGS],
+    pub(crate) n: usize,
     /// Total blob size (common header + fields).
-    ctx_size: usize,
+    pub(crate) ctx_size: usize,
 }
 
 impl TpLayout {
@@ -103,7 +103,7 @@ impl TpLayout {
     /// ("\tfield:<type> <name>;\toffset:N;\tsize:N;\tsigned:S;\n" per
     /// row) into the slot list. Rows consume ceil(size/8) arg slots in
     /// order.
-    fn parse(fields: &str) -> TpLayout {
+    pub(crate) fn parse(fields: &str) -> TpLayout {
         let mut rows = [FieldRow { off: 0, size: 0 }; crate::trace::TRACE_ARGS];
         let mut n = 0usize;
         let mut slots = 0usize;

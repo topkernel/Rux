@@ -147,7 +147,16 @@ fn run_verified(prog: &BpfProg, ctx: &[u8], maps: &[Arc<BpfMap>]) -> u64 {
                 } else {
                     alu32(op, a, srcv)
                 };
-                shadow[dst] = Shadow::None;
+                // Shadow propagation: MOV copies the SOURCE's window
+                // (register pointer copies carry it); arithmetic keeps
+                // the DESTINATION's window (the verifier only lets
+                // pointer regs do ADD/SUB, and the window travels with
+                // the pointer). Scalars keep None.
+                shadow[dst] = if op == uapi::BPF_MOV && ins.code & 0x08 == uapi::BPF_X {
+                    shadow[ins.src as usize]
+                } else {
+                    shadow[dst]
+                };
                 pc += 1;
             }
             uapi::BPF_JMP => {

@@ -588,6 +588,38 @@ fn prog_load(attr: &[u8]) -> i64 {
     }
 }
 
+/// Unit-test bridge: install a registry map + its tag fd without the
+/// syscall layer (the in-kernel suite drives verify/interp at API
+/// level but still exercises the real LDDW fd-resolution edge).
+#[cfg(feature = "unit-test")]
+pub(crate) fn test_install_map_fd(m: Arc<BpfMap>) -> Result<usize, i32> {
+    let id = m.id;
+    registry_set_map(id, m);
+    install_tag_fd(id, TAG_MAP, &BPF_MAP_OPS)
+}
+
+/// Unit-test bridge: build a program object the way PROG_LOAD does
+/// (decode + registry slot), so tests can run verify on it.
+#[cfg(feature = "unit-test")]
+pub(crate) fn test_make_prog(insns: Vec<prog::Insn>) -> Result<BpfProg, i32> {
+    let id = registry_alloc_prog_slot()?;
+    Ok(BpfProg {
+        id,
+        prog_type: uapi::BPF_PROG_TYPE_TRACEPOINT,
+        name: [0u8; uapi::OBJ_NAME_LEN],
+        aux: alloc::vec![prog::InsnAux::default(); insns.len()],
+        insns,
+        maps: Vec::new(),
+        verified: false,
+    })
+}
+
+/// Unit-test bridge: free a program slot a failed verify left taken.
+#[cfg(feature = "unit-test")]
+pub(crate) fn test_free_prog_slot(id: usize) {
+    registry_free_prog_slot(id);
+}
+
 fn registry_free_prog_slot(id: usize) {
     let mut reg = REG.lock();
     if let Some(cell) = reg.progs.get_mut(id) {
