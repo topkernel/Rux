@@ -60,9 +60,14 @@ enum Shadow {
 /// this never binds; it bounds damage if a verify bug ever slipped).
 const RUN_STEP_BUDGET: u64 = uapi::BPF_COMPLEXITY_LIMIT_INSNS as u64;
 
-/// Sentinel: a helper hit an internal inconsistency (post-verify
-/// impossible; kills the run defensively).
-const HELPER_FAULT: u64 = u64::MAX;
+/// Helper outcome: an internal fault (post-verify impossible, kills
+/// the run), a scalar return value for r0, or "r0/shadow already set"
+/// (the lookup pointer case).
+enum HelperOut {
+    Fault,
+    Reg0(u64),
+    Set,
+}
 
 /// Run a VERIFIED program. Returns r0 at EXIT (0 on any internal
 /// inconsistency). `ctx` is the program-type's context blob.
@@ -165,17 +170,18 @@ fn run_verified(prog: &BpfProg, ctx: &[u8], maps: &[Arc<BpfMap>]) -> u64 {
                     return regs[0];
                 }
                 if op == uapi::BPF_CALL {
-                    let ret = call_helper(
-                        ins.imm as u32,
-                        &mut regs,
-                        &mut shadow,
-                        maps,
-                    );
-                    if ret == HELPER_FAULT {
-                        return 0;
+                    match call_helper(ins.imm as u32, &mut regs, &mut shadow, maps) {
+                        HelperOut::Fault => return 0,
+                        // Scalar-returning helpers: r0 = value.
+                        HelperOut::Reg0(v) => {
+                            regs[0] = v;
+                            shadow[0] = Shadow::None;
+                        }
+                        // bpf_map_lookup_elem already wrote the value
+                        // POINTER into r0 (0 = miss, shadow None) — the
+                        // call site must not stomp it.
+                        HelperOut::Set => {}
                     }
-                    regs[0] = ret;
-                    shadow[0] = Shadow::None;
                     for r in 1..6 {
                         regs[r] = 0;
                         shadow[r] = Shadow::None;
@@ -343,23 +349,23 @@ fn call_helper(
     regs: &mut [u64; 11],
     shadow: &mut [Shadow; 11],
     maps: &[Arc<BpfMap>],
-) -> u64 {
+) -> HelperOut {
     match fid {
         uapi::BPF_FUNC_MAP_LOOKUP_ELEM => {
             let (map, mi) = match shadow[1] {
                 Shadow::Map(mi) => match maps.get(mi) {
                     Some(m) => (m, mi),
-                    None => return HELPER_FAULT,
+                    None => return HelperOut::Fault,
                 },
-                _ => return HELPER_FAULT,
+                _ => return HelperOut::Fault,
             };
             let ks = map.key_size as usize;
             if ks > super::map::MAX_KEY_SIZE {
-                return HELPER_FAULT;
+                return HelperOut::Fault;
             }
             let mut key = [0u8; super::map::MAX_KEY_SIZE];
             if !window_copy(regs, shadow, 2, &mut key[..ks]) {
-                return HELPER_FAULT;
+                return HelperOut::Fault;
             }
             match map.value_ptr(&key[..ks]) {
                 Some(ptr) => {
@@ -373,78 +379,74 @@ fn call_helper(
                 }
             }
             let _ = mi;
-            0
+            HelperOut::Set
         }
         uapi::BPF_FUNC_MAP_UPDATE_ELEM => {
             let map = match shadow[1] {
                 Shadow::Map(mi) => match maps.get(mi) {
                     Some(m) => m,
-                    None => return HELPER_FAULT,
+                    None => return HelperOut::Fault,
                 },
-                _ => return HELPER_FAULT,
+                _ => return HelperOut::Fault,
             };
             let ks = map.key_size as usize;
             if ks > super::map::MAX_KEY_SIZE {
-                return HELPER_FAULT;
+                return HelperOut::Fault;
             }
             let mut key = [0u8; super::map::MAX_KEY_SIZE];
             if !window_copy(regs, shadow, 2, &mut key[..ks]) {
-                return HELPER_FAULT;
+                return HelperOut::Fault;
             }
             // The value streams straight out of the program's window
             // in bounded chunks — no value-sized staging buffer
             // (INV-BPF-NOALLOC-1).
             let (vbase, vlen) = match shadow[3] {
                 Shadow::Window(base, len) => (base, len),
-                _ => return HELPER_FAULT,
+                _ => return HelperOut::Fault,
             };
             let vs = map.value_size as usize;
             let vaddr = regs[3];
             if vaddr < vbase as u64 || (vaddr - vbase as u64) + vs as u64 > vlen as u64 {
-                return HELPER_FAULT;
+                return HelperOut::Fault;
             }
             let flags = regs[4];
             // Reference helper contract: update returns 0 or the
             // negative errno.
             let r = unsafe_edge::map_update_from(map, &key[..ks], vaddr as usize, vs, flags);
-            if r == 0 {
-                0
-            } else {
-                (-r) as u64
-            }
+            HelperOut::Reg0(if r == 0 { 0 } else { (-r) as u64 })
         }
         uapi::BPF_FUNC_MAP_DELETE_ELEM => {
             let map = match shadow[1] {
                 Shadow::Map(mi) => match maps.get(mi) {
                     Some(m) => m,
-                    None => return HELPER_FAULT,
+                    None => return HelperOut::Fault,
                 },
-                _ => return HELPER_FAULT,
+                _ => return HelperOut::Fault,
             };
             let ks = map.key_size as usize;
             if ks > super::map::MAX_KEY_SIZE {
-                return HELPER_FAULT;
+                return HelperOut::Fault;
             }
             let mut key = [0u8; super::map::MAX_KEY_SIZE];
             if !window_copy(regs, shadow, 2, &mut key[..ks]) {
-                return HELPER_FAULT;
+                return HelperOut::Fault;
             }
             let r = map.delete(&key[..ks]);
-            if r == 0 {
-                0
-            } else {
-                (-r) as u64
-            }
+            HelperOut::Reg0(if r == 0 { 0 } else { (-r) as u64 })
         }
-        uapi::BPF_FUNC_KTIME_GET_NS => crate::drivers::timer::monotonic_ns_since_boot(),
-        uapi::BPF_FUNC_GET_SMP_PROCESSOR_ID => crate::arch::cpu_id() as u64,
+        uapi::BPF_FUNC_KTIME_GET_NS => {
+            HelperOut::Reg0(crate::drivers::timer::monotonic_ns_since_boot())
+        }
+        uapi::BPF_FUNC_GET_SMP_PROCESSOR_ID => {
+            HelperOut::Reg0(crate::arch::cpu_id() as u64)
+        }
         uapi::BPF_FUNC_GET_CURRENT_PID_TGID => {
             // High 32 = tgid (pid), low 32 = tid — the reference's
             // composition; this kernel has no thread groups yet, so
             // both halves carry the task pid.
             let pid = crate::sched::current().map(|t| t.pid() as u64).unwrap_or(0);
-            (pid << 32) | (pid & 0xffff_ffff)
+            HelperOut::Reg0((pid << 32) | (pid & 0xffff_ffff))
         }
-        _ => HELPER_FAULT,
+        _ => HelperOut::Fault,
     }
 }

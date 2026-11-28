@@ -181,7 +181,7 @@ const IOC_REFRESH: u32 = 0x2402;
 const IOC_RESET: u32 = 0x2403;
 const IOC_PERIOD: u32 = 0x4008_2404; // _IOW('$', 4, u64)
 const IOC_SET_OUTPUT: u32 = 0x2405;
-const IOC_SET_BPF: u32 = 0x4008_2408; // PERF_EVENT_IOC_SET_BPF = _IOW('$', 8, __u32)
+const IOC_SET_BPF: u32 = 0x4004_2408; // PERF_EVENT_IOC_SET_BPF = _IOW('$', 8, __u32)
 const IOC_ID: u32 = 0x8008_2407; // _IOR('$', 7, u64)
 
 /// perf_event_mmap_page field offsets (bytes into page 0).
@@ -2007,12 +2007,18 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
     if pid < -1 {
         return -(crate::errno::constants::EINVAL as i64);
     }
-    if pid == -1 && cpu == -1 {
+    // Tracepoint-flavor events (the bpf attach surface) are SYSTEM-WIDE
+    // pid=-1/cpu=-1 — the reference's perf tracepoint opens use exactly
+    // that shape. The software slice's both--1 rejection does not apply.
+    if pid == -1 && cpu == -1 && tp_id.is_none() {
         return -(crate::errno::constants::EINVAL as i64);
     }
 
     let (target_tid, target_cpu);
-    if cpu >= 0 {
+    if tp_id.is_some() {
+        target_tid = 0;
+        target_cpu = -1;
+    } else if cpu >= 0 {
         // Per-CPU form: pid must be -1 (the reference's per-CPU
         // measurement measures the CPU, not a task).
         if pid != -1 {

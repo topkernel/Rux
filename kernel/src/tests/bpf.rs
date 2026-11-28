@@ -102,6 +102,17 @@ fn expect_verify(insns: &[Insn], want: i32, name: &str) {
     }
 }
 
+/// Close a test fd (the suite's boot-task fdtable is shared with the
+/// ioctl/fd tests that run later — leaked numbers change their
+/// observable behavior).
+fn close_test_fd(fd: i32) {
+    if fd >= 0 {
+        if let Some(t) = crate::sched::get_current_fdtable() {
+            let _ = t.close_fd(fd as usize);
+        }
+    }
+}
+
 /// Verify + return the program (maps resolved through real fds).
 fn verify_ok(insns: &[Insn], map_fd: i32) -> crate::bpf::prog::BpfProg {
     let mut insns = enc(insns);
@@ -401,6 +412,9 @@ pub fn test_bpf() {
         "bpf: decode rejects bad dst register (EINVAL)"
     );
 
+    // Free the matrix's shared map fd before the interpreter block.
+    close_test_fd(TEST_MAP_FD.load(core::sync::atomic::Ordering::Relaxed));
+
     // ==================== interpreter ====================
     {
         let insns: Vec<Insn> = vec![
@@ -446,7 +460,8 @@ pub fn test_bpf() {
         map.update(&0u32.to_le_bytes(), &0u64.to_le_bytes(), U::BPF_ANY);
         let fd = crate::bpf::test_install_map_fd(map.clone()).expect("fd");
         let p = verify_ok(&counter_prog(), fd as i32);
-        let ctx = [0u8; 8 + 8 * crate::trace::TRACE_ARGS];
+        close_test_fd(fd as i32);
+        let ctx: [u8; 8 + 8 * crate::trace::TRACE_ARGS] = [0; 8 + 8 * crate::trace::TRACE_ARGS];
         let r1 = interp::run(&p, &ctx);
         let r2 = interp::run(&p, &ctx);
         let mut out = [0u8; 8];
@@ -523,8 +538,10 @@ pub fn test_bpf() {
         let pid = p.id;
         if let Err(e) = verify::verify(&mut p, 8 + 8 * crate::trace::TRACE_ARGS) {
             crate::bpf::test_free_prog_slot(pid);
+            close_test_fd(fd as i32);
             panic!("tp prog should verify: {} ({})", e.msg, e.errno);
         }
+        close_test_fd(fd as i32);
         crate::bpf::test_free_prog_slot(pid);
 
         let ev = &crate::trace::EVENT_KMALLOC;

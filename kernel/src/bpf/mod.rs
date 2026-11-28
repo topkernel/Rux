@@ -297,7 +297,7 @@ pub fn sys_bpf(args: crate::syscall::SyscallArgs) -> i64 {
         }
     }
 
-    match cmd {
+    let r = match cmd {
         uapi::BPF_MAP_CREATE => map_create(&attr),
         uapi::BPF_MAP_LOOKUP_ELEM => map_lookup_elem(&attr),
         uapi::BPF_MAP_UPDATE_ELEM => map_update_elem(&attr),
@@ -305,7 +305,8 @@ pub fn sys_bpf(args: crate::syscall::SyscallArgs) -> i64 {
         uapi::BPF_MAP_GET_NEXT_KEY => map_get_next_key(&attr),
         uapi::BPF_PROG_LOAD => prog_load(&attr),
         _ => -(errno::EINVAL as i64),
-    }
+    };
+    r
 }
 
 // ---- attr field decoders (bounds-checked slices of the staging
