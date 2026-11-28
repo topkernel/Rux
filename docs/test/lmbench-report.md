@@ -1889,3 +1889,30 @@ directory ops into one running transaction) and the install half
 Note: the ns field name in the tmpfsop/openpath formats is a misnomer
 (currently µs) — fix alongside the stage-1 gap (the lookup-done stamp
 only fires for the found-file arm; the O_CREAT-miss arm skips it).
+
+## The sync-commit spike identified (2026-11-29): journal_stop commits run inline in the creator's context — the mean-vs-median split explained
+
+The write-through journal's lazy-commit gate (dirty < 1024 buffers)
+fires a SYNCHRONOUS commit_transaction inside the stopping create(2) —
+no background kjournald exists. Measured signature matches: the create
+callback's median is 21 µs but the mean is 30 µs with max 1395 µs —
+the periodic multi-ms commit spikes ride the mean, and lat_fs reports
+total-time/rate (mean-sensitive). The reference batches commits into
+kjournald (asynchronous, never in the creator's context) — its create
+stays at ~5 µs mean.
+
+Two-layer verdict for the create row:
+
+1. Median 21 µs vs reference ~5 µs: per-create CPU work inside
+   ext4_create (journal start/stop bookkeeping, balloc, dir insert)
+   — the in-line shape to slim next round.
+2. Mean spikes: the inline synchronous commit. The reference shape is
+   a background commit thread; the minimal honest lever is moving the
+   journal_stop commit onto a worker (the ksoftirqd/RT-thread
+   infrastructure already in-tree) so the creator never waits for
+   device writeback — queued as the next structural change (it also
+   fixes the periodic 20 ms stalls every ~250 creates).
+
+Also this round: openpath units corrected in analysis (the ns field
+carries µs; format-string fix queued), stage-1 stamp covers the
+found-file arm only (the O_CREAT-miss arm skips it — same fix queue).
