@@ -2084,6 +2084,51 @@ consumption driven purely by a userspace loop's speed.
   (riscv64, private rootfs); unsafe gate rc=0. [bigalloc lane,
   2026-11-28]
 
+## TCP loss-recovery round (2026-11-29): NewReno recovery retransmit completes the bw_tcp unblock
+
+With the send buffer bounded, bw_tcp's transfer phase ran for the first
+time and exposed the next pre-existing defect: after any loopback
+segment loss, recovery crawled at ONE segment per RTO (~1 s) — a
+128 KiB window took over a minute to drain and the benchmp calibration
+never finished. Sampler evidence (per-second per-slot state): retransmit
+queue decaying 1460 bytes per second with cwnd pinned at 2 MSS while
+in-flight held ~10 unacked segments.
+
+- **What landed** (kernel/src/net/tcp.rs):
+  1. Fast-recovery retransmit walker — each dup-ACK during
+     `FastRecovery` re-sends the NEXT unacked segment via a strictly
+     advancing `TcpCongestion.recovery_cursor` (one segment at most once
+     per episode: one-in-one-out, the review-finding-3 amplification
+     stays fixed); partial ACKs re-send the current front. This is the
+     standard NewReno recovery retransmit the dup-ACK path lacked —
+     dup-ACKs used to only inflate cwnd while holes waited for the RTO.
+  2. RTO rescue burst — `retransmit_timer_expired` re-sends the WHOLE
+     unacked queue (capped at 64 descriptors, front's bounded-retry
+     close semantics unchanged) instead of only the front. After an RTO,
+     cwnd=1 MSS makes usable_window 0, so nothing NEW can go out; with
+     front-only resends, a multi-segment loss recovered one segment per
+     second. The batch gets one bounded FALLIBLE capacity raise
+     (try_reserve — R35 discipline: OOM is a clean deferral to the next
+     RTO/ACK, never a panic under the lock) paid only on retransmit
+     ticks that actually have a queue.
+- **Measured effect** (same rig, snapshot of the permanent lmbench
+  image, -m 2G -smp 2 KVM): bw_tcp now completes lmbench's benchmp
+  calibration and produces a bandwidth number — the row was
+  deterministic-no-number since the metric was first recorded (2 boots +
+  4 retries on 36e91a197 plus every earlier attempt). Readings:
+  4.72 MB/s under heavy host load (6-7 foreign QEMUs, ~2% burst loss on
+  the loopback path), 189.81 MB/s in a quieter window; lat_tcp 9.75 µs
+  under load ~6 vs the 8.04 µs official quiet-rig row (historical band
+  8.04-10.35 µs) — no fast-path regression evidence.
+- **Known open (NOT this lane)**: under host load the loopback path
+  still drops ~1 segment per full-window burst (post-recovery samples:
+  ooo≈44 per episode), and the scheduler's GRQ-strand family (documented
+  P0 on unmodified trees) wedged 2 of 6 bw_tcp boots. Both are
+  load-coupled pre-existing behaviors, recorded honestly.
+- **Gates**: triple-arch build rc=0; in-kernel suite 1792/1792
+  (riscv64, private rootfs, rc=0); unsafe gate rc=0. [bigalloc lane,
+  2026-11-29]
+
 ## Primitive INV index (literal ids — machine-greppable)
 
 Every id below is spelled literally for the unsafe_gate artifact

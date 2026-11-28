@@ -904,6 +904,12 @@ pub struct TcpCongestion {
     pub dup_ack_count: u32,
     /// Recovery point sequence number
     pub recover_seq: TcpSeq,
+    /// bigalloc-lane recovery fix: fast-recovery retransmit cursor — the
+    /// seq of the next unacked segment to re-send on a dup-ACK or partial
+    /// ACK (NewReno). 0 = inactive. The cursor strictly advances through
+    /// the retransmit queue, so each segment is re-sent at most once per
+    /// recovery episode: one-in-one-out, no amplification.
+    pub recovery_cursor: TcpSeq,
 }
 
 impl TcpCongestion {
@@ -914,6 +920,7 @@ impl TcpCongestion {
             state: TcpCongState::SlowStart,
             dup_ack_count: 0,
             recover_seq: 0,
+            recovery_cursor: 0,
         }
     }
 
@@ -936,6 +943,7 @@ impl TcpCongestion {
             TcpCongState::FastRecovery => {
                 // Fast recovery: received ACK for new data, end fast recovery
                 self.state = TcpCongState::CongestionAvoidance;
+                self.recovery_cursor = 0;
             }
         }
     }
@@ -970,6 +978,7 @@ impl TcpCongestion {
         self.cwnd = mss as u32; // Reset to 1 MSS
         self.state = TcpCongState::SlowStart;
         self.dup_ack_count = 0;
+        self.recovery_cursor = 0;
     }
 
     /// Reset (new connection)
@@ -979,6 +988,7 @@ impl TcpCongestion {
         self.state = TcpCongState::SlowStart;
         self.dup_ack_count = 0;
         self.recover_seq = 0;
+        self.recovery_cursor = 0;
     }
 
     /// Sequence number comparison: a before b
@@ -2608,6 +2618,21 @@ impl TcpSocket {
                 self.timers.stop_retransmit();
             }
 
+            // bigalloc-lane recovery fix: NewReno partial-ACK retransmit.
+            // A partial ACK during FastRecovery means the cumulative ACK
+            // landed in the middle of the lost window: re-send the next
+            // unacked segment NOW (per-ACK rescue cadence). Without this
+            // the remaining hole(s) waited for the RTO — one segment per
+            // second (the bw_tcp sampler's 1460-bytes-per-second decay).
+            // The retransmit timer stays armed for the re-sent segment
+            // (step 5 above), so nothing is lost if this copy is.
+            if self.congestion.state == TcpCongState::FastRecovery
+                && !self.retrans_queue.is_empty()
+            {
+                self.congestion.recovery_cursor = self.snd_una;
+                self.recovery_resend_front(tx);
+            }
+
             // W3: the window may have reopened — flush what was stalled in
             // the send buffer and disarm the zero-window probe.
             if self.snd_wnd > 0 {
@@ -2639,6 +2664,15 @@ impl TcpSocket {
             if self.congestion.dup_ack_count == 3 {
                 self.congestion.recover_seq = self.snd_nxt;
                 self.fast_retransmit(tx);
+            } else if self.congestion.state == TcpCongState::FastRecovery {
+                // bigalloc-lane recovery fix: NewReno recovery retransmit.
+                // Each further dup-ACK re-sends the NEXT unacked segment
+                // (cursor strictly advances through the retransmit queue,
+                // one segment at most once per episode) — the peer's OOO
+                // dup-ACKs then drain the lost window at ACK cadence.
+                // Without this, dup-ACKs only inflated cwnd while the
+                // remaining holes were recovered one segment per RTO.
+                self.recovery_resend_next(tx);
             }
         }
         true
@@ -2719,6 +2753,59 @@ impl TcpSocket {
             seg.retries += 1;
             (seg.seq, seg.data.clone())
         };
+        // bigalloc-lane recovery fix: arm the recovery retransmit cursor
+        // one past the hole this retransmit covers — the next dup-ACK
+        // walks to the following unacked segment.
+        self.congestion.recovery_cursor = seg_seq.wrapping_add(seg_data.len() as u32);
+        let _ = self.tx_segment(tx, seg_seq, &seg_data);
+    }
+
+    /// bigalloc-lane recovery fix: re-send ONE unacked segment per call,
+    /// walking the retransmit queue with congestion.recovery_cursor
+    /// (NewReno recovery retransmit). Bounds: the cursor strictly
+    /// advances, so every segment is re-sent at most once per recovery
+    /// episode — the old "re-emit on every duplicate" amplification stays
+    /// fixed, while multi-hole windows recover at ACK cadence instead of
+    /// one segment per RTO.
+    fn recovery_resend_next(&mut self, tx: &mut TcpTxBatch) {
+        let front_seq = match self.retrans_queue.front() {
+            Some(seg) => seg.seq,
+            None => return,
+        };
+        let cursor = self.congestion.recovery_cursor;
+        if cursor != 0 && self.seq_before(front_seq, cursor) {
+            // Front was already re-sent this episode and is still unacked
+            // (in flight or lost again). Do NOT re-send — the next
+            // dup-ACK/partial-ACK/RTO handles it; re-emitting on every
+            // duplicate is the amplification review finding 3 removed.
+            return;
+        }
+        // Cursor unset (legacy entry), ACKs jumped past it, or the front
+        // is exactly the next segment to re-send: re-send the front.
+        let (seg_seq, seg_data) = {
+            let Some(seg) = self.retrans_queue.front_mut() else {
+                return;
+            };
+            seg.retries += 1;
+            (seg.seq, seg.data.clone())
+        };
+        self.congestion.recovery_cursor = seg_seq.wrapping_add(seg_data.len() as u32);
+        let _ = self.tx_segment(tx, seg_seq, &seg_data);
+    }
+
+    /// bigalloc-lane recovery fix: partial-ACK companion of
+    /// recovery_resend_next — re-send the CURRENT front (the next unacked
+    /// segment after the cumulative ACK advanced). Called once per
+    /// partial ACK during FastRecovery.
+    fn recovery_resend_front(&mut self, tx: &mut TcpTxBatch) {
+        let (seg_seq, seg_data) = {
+            let Some(seg) = self.retrans_queue.front_mut() else {
+                return;
+            };
+            seg.retries += 1;
+            (seg.seq, seg.data.clone())
+        };
+        self.congestion.recovery_cursor = seg_seq.wrapping_add(seg_data.len() as u32);
         let _ = self.tx_segment(tx, seg_seq, &seg_data);
     }
 
@@ -2862,6 +2949,56 @@ impl TcpSocket {
                 }
             } else {
                 return;
+            }
+
+            // bigalloc-lane recovery fix: re-send the WHOLE unacked queue,
+            // not just the front. After an RTO the congestion window has
+            // collapsed to 1 MSS while the whole window may sit unacked,
+            // and usable_window = min(cwnd, snd_wnd) - in_flight == 0
+            // blocks every NEW transmission — so with the old front-only
+            // resend, a multi-segment loss recovered ONE segment per RTO
+            // (the bw_tcp sampler's 1460-bytes-per-second crawl: the
+            // 128-KB window took over a minute to drain, and the benchmp
+            // calibration never finished). Everything in the queue is
+            // unacked by construction; re-sending it is bounded by the
+            // receive window (<= snd_wnd/MSS + FIN/probe entries, capped
+            // at 64 descriptors). Duplicates are TCP-legal — the peer
+            // trims them — and the cumulative ACK that follows collapses
+            // in-flight in one round.
+            //
+            // The tick batch is sized for 2*n+4 descriptors; a window-full
+            // rescue needs ~46+2. One bounded FALLIBLE raise (try_reserve —
+            // R35 discipline: OOM here is a clean deferral to the next
+            // RTO/ACK, never a panic under the lock), paid only on
+            // retransmit ticks that actually have a queue.
+            if self.retrans_queue.len() > 2 {
+                let _ = tx.reserve(64, 48 * TCP_DEFAULT_MSS as usize);
+            }
+            let mut rescue = 0usize;
+            for seg in self.retrans_queue.iter_mut().skip(1) {
+                if rescue >= 63 || seg.retries >= TCP_MAX_RETRIES {
+                    break;
+                }
+                if !tx_record_endpoints(
+                    ep_v6,
+                    ep_lip,
+                    ep_rip,
+                    ep_lip6,
+                    ep_rip6,
+                    ep_lport,
+                    ep_rport,
+                    tx,
+                    seg.seq,
+                    ep_rcv_nxt,
+                    if seg.data.is_empty() { 0x0011 } else { 0x0018 }, // R23-4 FIN vs PSH
+                    ep_rcv_wnd,
+                    &seg.data,
+                ) {
+                    break; // batch full — the rest defer to the next RTO/ACK
+                }
+                // Increment retransmit count
+                seg.retries += 1;
+                rescue += 1;
             }
         }
 
