@@ -857,7 +857,7 @@ let (pid, st, preempt) = (tk.pid(), tk.state().bits(), crate::interrupt::preempt
     }
 }
 
-fn state_name(bits: u32) -> &'static str {
+pub(crate) fn state_name(bits: u32) -> &'static str {
     use crate::process::task::TaskState as S;
     match bits {
         S::RUNNING => "RUNNING",
