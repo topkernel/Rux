@@ -178,6 +178,22 @@ pub fn test_kernel_misc() {
     crate::debug::syscost::dump(); // full report render (console)
     crate::test_assert!(true, "syscost: dump rendered");
 
+    // ---- trace render surface (tracefs file content, kernel side) ---------
+    crate::trace::record_marker(b"kernel_misc render probe");
+    let s1 = crate::trace::render_trace();
+    crate::test_assert!(!s1.is_empty(), "trace: render_trace");
+    let s2 = crate::trace::render_pipe();
+    crate::test_assert!(core::str::from_utf8(s2.as_bytes()).is_ok(), "trace: render_pipe");
+    let s3 = crate::trace::render_trace_cpu(0);
+    crate::test_assert!(core::str::from_utf8(s3.as_bytes()).is_ok(), "trace: render_trace_cpu");
+    let s4 = crate::trace::render_snapshot();
+    crate::test_assert!(core::str::from_utf8(s4.as_bytes()).is_ok(), "trace: render_snapshot");
+    let s5 = crate::trace::render_pipe_cpu(0);
+    crate::test_assert!(core::str::from_utf8(s5.as_bytes()).is_ok(), "trace: render_pipe_cpu");
+    let ev = crate::trace::find_event("binder", "binder_transaction");
+    crate::test_assert!(ev.is_some(), "trace: find_event binder_transaction");
+    let _ = crate::trace::files::describe();
+
     // ---- FIFO peer registry + POSIX open semantics (kernel side) -----------
     // O_WRONLY|O_NONBLOCK with no reader -> ENXIO (do this BEFORE any
     // reader exists).
