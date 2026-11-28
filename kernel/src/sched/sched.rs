@@ -1681,6 +1681,26 @@ pub fn switch_owner_maybe_live(task: *mut Task) -> bool {
     // The claim half (flat 30 s bar — see the block comment above): a
     // pending-claim look on a cpu that still services ticks defers the
     // release even with no marker and no slot naming the task.
+    //
+    // prodhunt2 (residual wedge family, 2026-11-28): the claim half is
+    // sound ONLY against the shape it was built for — a pick whose
+    // switch-in is still PENDING (PICKED, pre-affirm; its slot may have
+    // been stolen by a repair, leaving the pick markerless and
+    // slotless). A PICK_LIVE mark means the switch-in affirm already
+    // ran — the affirm CAS is the LAST step before the picker restores
+    // the task's registers, so a pending switch-in CANNOT exist behind
+    // a LIVE mark. For a LIVE task the remaining claim is the R85
+    // lost-release terminal state, and gating its heal on "the claim
+    // cpu still services ticks" never terminates: a healthy cpu never
+    // crosses the 30 s IRQ-frozen bar (the bar only matures on a dead
+    // cpu), so every heal round defers forever and the task strands
+    // unpickable with all its wakes consumed — the lat_connect
+    // accept-server strand and the sink-write pid=1 boot-wedge family.
+    // The R80 legs' own protections (slot scan + SWITCHING_OUT check +
+    // 50-jiffy exec-frozen orphan watch, all under one GRQ hold) carry
+    // the staleness proof; the write-up at those sites ("NONE of those
+    // legs can present LIVE ∧ unlinked ∧ slotless ∧ !SWITCHING_OUT")
+    // is the positive-knowledge statement this half now respects.
     let claim = crate::sched::edges::task_shared(task)
         .running_on_cpu
         .load(core::sync::atomic::Ordering::Acquire);
@@ -1688,26 +1708,96 @@ pub fn switch_owner_maybe_live(task: *mut Task) -> bool {
         && (claim as usize) < MAX_CPUS
         && crate::debug::softlockup::cpu_irq_frozen_ms(claim as usize) < PICK_RELEASE_DEAD_MS
     {
-        return true;
+        let pk = crate::sched::edges::task_shared(task).pick_state();
+        if pk == crate::process::task::PICK_PICKED {
+            return true;
+        }
     }
     false
+}
+
+// prodhunt2 (residual wedge family, 2026-11-28): picker-side
+// pending-resume probe. x86_switch_publish sets this after a successful
+// affirm CAS (the switch chain is between the affirm and the register
+// restore); the __schedule incoming tail, schedule_tail (newborns) and
+// x86_switch_abort clear it. A slot left set for >1 s names a switch
+// chain that never finished — the boot8 face (fork child affirmed LIVE,
+// exec frozen 0x0 at ret_from_fork for 228+ jiffies, case lost to the
+// runner's 35 s budget). Budgeted raw-console prints from the 1 Hz
+// sweep; the store/clear pair is two relaxed stores on the switch path.
+pub static PENDING_RESUME: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+
+pub fn pending_resume_set(cpu: usize, pid: u32) {
+    if cpu < MAX_CPUS {
+        let v = (pid as u64) | ((crate::drivers::timer::get_jiffies() as u64) << 32);
+        PENDING_RESUME[cpu].store(v | 0x8000_0000, core::sync::atomic::Ordering::Release);
+    }
+}
+
+pub fn pending_resume_clear(cpu: usize) {
+    if cpu < MAX_CPUS {
+        PENDING_RESUME[cpu].store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Watchdog leg: report any cpu whose affirm→restore window is still
+/// open after 1 s (100 jiffies). First 8 per boot.
+fn pending_resume_watchdog() {
+    static PRW_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if PRW_N.load(core::sync::atomic::Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let now = crate::drivers::timer::get_jiffies();
+    for c in 0..MAX_CPUS {
+        let v = PENDING_RESUME[c].load(core::sync::atomic::Ordering::Acquire);
+        if v & 0x8000_0000 == 0 {
+            continue;
+        }
+        let born = (v >> 32) & 0x7FFF_FFFF;
+        let pid = v & 0xFFFF;
+        let age = now.wrapping_sub(born);
+        if age < 100 {
+            continue;
+        }
+        if PRW_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 8 {
+            return;
+        }
+        r56_print_pid(b"PENDING-RESUME-STUCK cpu=", c as u32, b" pid=");
+        r56_print_pid(b"", pid as u32, b" age_jif=");
+        r56_print_pid(b"", age as u32, b"\n");
+    }
 }
 
 /// Rate-limited report that a qword release was gated by
 /// [`switch_owner_maybe_live`] — the heal side deferred, the owning cpu
 /// is expected to complete its own switch (or die past the bar, at which
-/// point the next sweep round heals). Raw console, first 8 per boot:
+/// point the next sweep round heals). Raw console, first 16 per boot:
 /// these are the near-misses that would have been the next double-run.
-pub fn report_release_gated(task: *mut Task) {
+///
+/// prodhunt2 capture: the report carries the calling leg (`site`) plus
+/// the victim's adjudication state (pick state, task state, marker age,
+/// claim cpu's slot pid, claim cpu's IRQ-frozen ms) — the residual wedge
+/// family needs the leg identity to adjudicate which gate half produced
+/// each strike. Same R34 discipline: raw console, atomics only, safe
+/// under the GRQ.
+pub fn report_release_gated(task: *mut Task, site: &'static str) {
     static GATED_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    if GATED_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 8 {
+    if GATED_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 16 {
         return;
     }
     let pid = crate::sched::edges::task_shared(task).pid();
     let mut swcpu = i32::MIN;
+    let mut sw_age_ms = u64::MAX;
     for c in 0..MAX_CPUS {
         if SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire) == task as u64 {
             swcpu = c as i32;
+            let born = SWITCHING_OUT_JIF[c].load(core::sync::atomic::Ordering::Acquire);
+            if born != 0 {
+                sw_age_ms = crate::drivers::timer::get_jiffies()
+                    .wrapping_sub(born)
+                    .saturating_mul(1000 / crate::config::KERNEL_HZ as u64);
+            }
             break;
         }
     }
@@ -1721,10 +1811,48 @@ pub fn report_release_gated(task: *mut Task) {
     } else {
         0
     };
-    r56_print_pid(b"R87P-GATE-BLOCK pid=", pid, b" claim=");
+    let pk = crate::sched::edges::task_shared(task)
+        .ti_pick_state
+        .load(core::sync::atomic::Ordering::Relaxed);
+    let st = crate::sched::edges::task_shared(task).state().bits();
+    let slot_pid = if claim >= 0 && (claim as usize) < MAX_CPUS {
+        let cur = cpu_state(claim as usize).current;
+        if cur.is_null() {
+            0
+        } else {
+            crate::sched::edges::task_shared(cur).pid()
+        }
+    } else {
+        u32::MAX
+    };
+    r56_print_msg(b"R87P-GATE-BLOCK site=");
+    r56_print_msg(site.as_bytes());
+    r56_print_pid(b" pid=", pid, b" claim=");
     r56_print_pid(b"", claim.unsigned_abs(), b" swcpu=");
-    r56_print_pid(b"", if swcpu < 0 { u32::MAX } else { swcpu as u32 }, b" fzms=");
-    r56_print_pid(b"", fz as u32, b"\n");
+    r56_print_pid(b"", if swcpu < 0 { u32::MAX } else { swcpu as u32 }, b" swms=");
+    r56_print_pid(
+        b"",
+        if sw_age_ms == u64::MAX {
+            u32::MAX
+        } else {
+            sw_age_ms.min(u32::MAX as u64) as u32
+        },
+        b" fzms=",
+    );
+    r56_print_pid(b"", fz as u32, b" pk=");
+    r56_print_pid(b"", pk as u32, b" st=0x");
+    let mut sh: i32 = 32;
+    let stv = st as u64;
+    loop {
+        sh -= 4;
+        let nb = ((stv >> sh) & 0xF) as u8;
+        let ch = if nb < 10 { b'0' + nb } else { b'a' + nb - 10 };
+        r56_print_msg(&[ch]);
+        if sh == 0 {
+            break;
+        }
+    }
+    r56_print_pid(b" slotpid=", slot_pid, b"\n");
 }
 
 /// R85: pick-side time confirmation for a stale-ownership adjudication.
@@ -4738,6 +4866,9 @@ fn __schedule() {
     // idempotent.
     if switching {
         SWITCHING_OUT[crate::arch::cpu_id() as usize].store(0, core::sync::atomic::Ordering::Release);
+        // prodhunt2: the affirm→restore window closed — this incoming
+        // frame IS the resumed next (see PENDING_RESUME above).
+        pending_resume_clear(crate::arch::cpu_id() as usize);
         let real_prev = crate::arch::sched_switch_prev_task();
         if !real_prev.is_null()
             && crate::sched::current().map(|c| c as *mut Task) != Some(real_prev)
@@ -6775,7 +6906,7 @@ pub fn wake_up_enqueue_opt(
                     // naming cpu services ticks (the Geekbench MC
                     // double-run leg).
                     if switch_owner_maybe_live(task) {
-                        report_release_gated(task);
+                        report_release_gated(task, "wake-r80");
                         return false;
                     }
                     // (Threshold 50 jiffies = 500 ms, two orders above
@@ -9297,7 +9428,7 @@ pub fn harvest_relink(task: *mut Task) -> bool {
                     // it on the switcher's stack). Defer to the switch's
                     // own release while the naming cpu lives.
                     if switch_owner_maybe_live(task) {
-                        report_release_gated(task);
+                        report_release_gated(task, "harvest-r80");
                         return false;
                     }
                     crate::sched::edges::task_shared(task).release_pick_ownership();
@@ -9708,6 +9839,9 @@ fn harvest_orphan_tasks(_my_cpu: usize) {
         }
     }
     let now = crate::drivers::timer::get_jiffies();
+    // prodhunt2: the affirm→restore open-window watchdog (see
+    // PENDING_RESUME above) rides the same 1 Hz cadence.
+    pending_resume_watchdog();
     crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
         // Helper APIs (heals, watch, relink) still take *mut Task.
         let t = t as *const Task as *mut Task;
@@ -10187,6 +10321,38 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
                 if task_is_mid_switch_out(task) {
                     continue;
                 }
+                // prodhunt2 (residual wedge family, 2026-11-28): the
+                // ownership scan runs BEFORE the mark-retire/qword-clear
+                // block below, and the block only runs for candidates no
+                // slot names. The clear was born ABOVE the `owned` scan
+                // (26b3f7530), so the sweep reached the clear for
+                // GENUINELY RUNNING, slot-named tasks every round — the
+                // R87P gate was the only thing standing between those
+                // releases and the r74a double-run (the 43de44ce4
+                // claim-ungated A/B wedge released exactly these shapes,
+                // with zero marker-gate fires because a running task
+                // carries no marker). The boot capture (prodhunt2
+                // write-boot1): 16/16 gate strikes at this site, every
+                // victim pk=LIVE st=RUNNING with the claim cpu's slot
+                // naming it. Restore the documented order (the block
+                // comment below always says "the `owned` scan ran under
+                // the same GRQ hold"); the gate then only ever sees the
+                // shapes it was built to adjudicate.
+                let mut owned = false;
+                for c in 0..MAX_CPUS {
+                    if cpu_state(c).current == task {
+                        owned = true;
+                        break;
+                    }
+                }
+                if owned {
+                    continue;
+                }
+                let linked = match tk.policy() {
+                    SchedPolicy::Fifo | SchedPolicy::Rr => g.rt_rq.is_linked(task),
+                    SchedPolicy::Deadline => g.dl_rq.is_linked(task),
+                    _ => g.cfs_rq.is_linked(task),
+                };
                 // r-strand: the relink must ALSO retire an aged
                 // switch-out mark and clear the task's stale ownership
                 // qword — otherwise the next pick refuses it (oncpu=1
@@ -10249,38 +10415,30 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
                         }
                     }
                     // The qword: clear when it names an owner this
-                    // sweep just proved absent (the `owned` scan ran
-                    // under the same GRQ hold). R87P: "proved absent"
-                    // means timer-dead — an on_cpu mark on a task whose
+                    // sweep just proved absent (the `owned` scan above
+                    // ran under the same GRQ hold — no slot names the
+                    // candidate here). R87P: "proved absent" means
+                    // timer-dead — an on_cpu mark on a task whose
                     // switching cpu still services ticks is an open
                     // window; clearing it here resumed a mid-switch task
                     // on a second CPU (the Geekbench MC double-run).
+                    // prodhunt2: with the owned scan restored ahead of
+                    // this block, the gate's input is the shape it was
+                    // built for; the LIVE corpses (pick affirmed, then
+                    // the release lost) are un-stranded by the
+                    // pick-state-aware claim half in
+                    // switch_owner_maybe_live.
                     let q = crate::sched::edges::task_ownership_qword(task);
                     let q_oncpu = (q & 0xFF) != 0;
                     let q_claim = (q >> 32) as i32;
                     if q_oncpu || q_claim != -1 {
                         if switch_owner_maybe_live(task) {
-                            report_release_gated(task);
+                            report_release_gated(task, "switchin-dead");
                         } else {
                             crate::sched::edges::task_shared(task).release_pick_ownership();
                         }
                     }
                 }
-                let mut owned = false;
-                for c in 0..MAX_CPUS {
-                    if cpu_state(c).current == task {
-                        owned = true;
-                        break;
-                    }
-                }
-                if owned {
-                    continue;
-                }
-                let linked = match tk.policy() {
-                    SchedPolicy::Fifo | SchedPolicy::Rr => g.rt_rq.is_linked(task),
-                    SchedPolicy::Deadline => g.dl_rq.is_linked(task),
-                    _ => g.cfs_rq.is_linked(task),
-                };
                 if linked {
                     // r-strand ID scan (lat_fs conviction round): a
                     // LINKED, RUNNING task whose last pick-trace is

@@ -10619,6 +10619,10 @@ pub mod x86_64 {
 
             // Sched slot + tripwire.
             let cpu = crate::arch::cpu_id() as usize;
+            // prodhunt2: the affirm→restore window is closed by the abort
+            // (the SWITCHIN-DEAD arm aborts after a successful affirm —
+            // its pending marker must retire with the pick).
+            crate::sched::sched::pending_resume_clear(cpu);
             crate::sched::sched::republish_current_after_abort(cpu, prev.as_ptr());
             crate::sched::sched::r56_report_switch_abort(cpu, prev.pid());
 
@@ -11056,6 +11060,10 @@ pub mod x86_64 {
                         // next and returns with prev still running.
                         return 1;
                     }
+                    // prodhunt2: mark the affirm→restore window open (the
+                    // 1 Hz pending-resume watchdog convicts a chain that
+                    // never finishes — the boot8 fork-resume-loss face).
+                    crate::sched::sched::pending_resume_set(cpu as usize, next.pid());
                 }
             }
             crate::arch::smp::set_current_task_ptr(

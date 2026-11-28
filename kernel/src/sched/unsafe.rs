@@ -1283,6 +1283,9 @@ pub extern "C" fn schedule_tail(_prev: *mut Task) {
     // linger until this CPU's next context switch and keep the phantom
     // heal conservative for a task that is already fully switched out.
     crate::sched::sched::SWITCHING_OUT[crate::arch::cpu_id() as usize].store(0, core::sync::atomic::Ordering::Release);
+    // prodhunt2: the affirm→restore window closed (newborn resume; the
+    // PENDING_RESUME watchdog reads this — see sched.rs).
+    crate::sched::sched::pending_resume_clear(crate::arch::cpu_id() as usize);
     // R11 (terminal-release window): the newborn's context is by
     // definition not the replaced task's — the replaced prev's final
     // switch-out has really completed here, so publish the positive
