@@ -75,25 +75,6 @@ pub fn read_bytes_via_task(task: *const Task, va: usize, buf: &mut [u8]) -> usiz
     done
 }
 
-/// Printable snapshot of a NUL-terminated user string in `task`'s space.
-pub fn read_cstr_via_task(task: *const Task, va: usize, max: usize) -> alloc::string::String {
-    if va == 0 {
-        return alloc::string::String::from("(null)");
-    }
-    let mut raw = alloc::vec![0u8; max];
-    let n = read_bytes_via_task(task, va, &mut raw);
-    let end = raw[..n].iter().position(|&b| b == 0).unwrap_or(n);
-    let mut s = alloc::string::String::new();
-    for &b in &raw[..end] {
-        if (0x20..0x7f).contains(&b) {
-            s.push(b as char);
-        } else {
-            s.push('.');
-        }
-    }
-    s
-}
-
 /// Read one u32 in `task`'s user address space via its page tables
 /// (khungtaskd's get_user would read through the wrong mm).
 pub fn read_u32_via_task(task: *const Task, va: usize) -> Option<u32> {
@@ -240,19 +221,6 @@ pub fn rawspin_ref<'a>(
     // SAFETY: INV-SY-5 — lock_addr is a valid RawSpinlock pointer (from
     // lock(), the wedged holder); diagnostic read-only view.
     unsafe { &*lock_addr }
-}
-
-/// The lock WORD value of a wedged lock (INV-SY-5, the R11 unblinding).
-#[inline]
-pub fn rawspin_locked_word(lock_addr: *const crate::sync::spinlock::RawSpinlock) -> u32 {
-    rawspin_ref(lock_addr).locked_word()
-}
-
-/// The owner stamp of a wedged lock (INV-SY-5, the holder hunt).
-#[cfg(feature = "dfx-lock-owner")]
-#[inline]
-pub fn rawspin_owner(lock_addr: *const crate::sync::spinlock::RawSpinlock) -> usize {
-    rawspin_ref(lock_addr).owner.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// One unaligned u64 read of a mapped kernel window (INV-SY-5): the

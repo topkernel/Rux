@@ -60,15 +60,6 @@ pub fn idle_task_ptr(cpu: usize) -> *mut Task {
     unsafe { core::ptr::addr_of_mut!(IDLE_TASK_STORAGES[cpu]) }.cast::<Task>()
 }
 
-/// Base address of the whole idle-task storage array (INV-SCE-4):
-/// address arithmetic only, for the kernel-pointer range check that
-/// admits the static Task storages (never their contents).
-#[inline]
-pub fn idle_task_storage_base() -> usize {
-    // INV-SCE-4 — only the static's address is taken (no access) — safe.
-    core::ptr::addr_of!(IDLE_TASK_STORAGES) as usize
-}
-
 // ---------------------------------------------------------------------------
 // INV-SCE-1 / INV-SCE-2: task pointer → reference
 // ---------------------------------------------------------------------------
@@ -129,24 +120,6 @@ static mut GRQ: core::mem::MaybeUninit<GlobalRunQueue> = core::mem::MaybeUninit:
 pub(crate) static GRQ_READY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Has the GRQ completed its one-time initialization?
-#[inline]
-pub fn grq_is_ready() -> bool {
-    GRQ_READY.load(core::sync::atomic::Ordering::Acquire)
-}
-
-/// The initializing CPU's claim flag for the one-time GRQ setup:
-/// `false` when this call won the CAS and must stage + publish.
-pub fn grq_claim_init() -> bool {
-    GRQ_READY.compare_exchange(
-        false,
-        true,
-        core::sync::atomic::Ordering::AcqRel,
-        core::sync::atomic::Ordering::Acquire,
-    )
-    .is_err()
-}
-
 /// Writer-side staging slot (INV-SCE-3): visible only to the CAS-winning
 /// initializer between [`grq_claim_init`] and [`grq_publish_init`].
 /// Overwrites any prior content (early-boot re-init is not a supported
@@ -158,13 +131,6 @@ pub fn grq_stage(value: GlobalRunQueue) {
     unsafe {
         GRQ = core::mem::MaybeUninit::new(value);
     }
-}
-
-/// Publish the staged GRQ (INV-SCE-3): the Release store that lets
-/// every `grq_ref`/`grq_mut` reader observe the staged value. Also the
-/// spinner's exit condition.
-pub fn grq_publish_init() {
-    GRQ_READY.store(true, core::sync::atomic::Ordering::Release);
 }
 
 /// Shared view of the initialized GRQ (INV-SCE-3 read side).
@@ -365,34 +331,6 @@ pub fn task_of_rt_list(pos: *mut crate::list::ListHead) -> *mut Task {
     // SAFETY: pure pointer arithmetic, no dereference (ptr::sub is an
     // unsafe fn, hence the block).
     unsafe { (pos as *mut u8).sub(offset) as *mut Task }
-}
-
-/// Link `task`'s RT node at a priority-list head (INV-SCE-7 write:
-/// GRQ-held rewire).
-#[inline]
-pub fn rt_list_add(task: *mut Task, head: *mut crate::list::ListHead) {
-    let t = task_mut(task);
-    // INV-SCE-7 via INV-LIST-RAW-1 (list.rs's safe API): the
-    // intrusive add under the GRQ.
-    t.rt_run_list.add(head)
-}
-
-/// Tail variant of [rt_list_add].
-#[inline]
-pub fn rt_list_add_tail(task: *mut Task, head: *mut crate::list::ListHead) {
-    let t = task_mut(task);
-    // INV-SCE-7 via INV-LIST-RAW-1 (list.rs's safe API): the
-    // intrusive tail-add under the GRQ.
-    t.rt_run_list.add_tail(head)
-}
-
-/// Unlink `task`'s RT node (INV-SCE-7 write).
-#[inline]
-pub fn rt_list_del(task: *mut Task) {
-    let t = task_mut(task);
-    // INV-SCE-7 via INV-LIST-RAW-1 (list.rs's safe API): the
-    // intrusive unlink under the GRQ.
-    t.rt_run_list.del()
 }
 
 /// Is `task`'s embedded RT list node linked (INV-SCE-7 read)? A freed
@@ -1076,13 +1014,6 @@ pub(crate) static mut __secondary_idle_tasks: [usize; crate::config::MAX_CPUS] =
 pub fn secondary_idle_publish(cpu: usize, ptr: usize) {
     // SAFETY: INV-SCE-4 — single BSP writer, pre-secondaries.
     unsafe { __secondary_idle_tasks[cpu] = ptr }
-}
-
-/// The table's base address (boot.S linkage reads it by symbol; the
-/// physmap base math must match the linker script).
-pub fn secondary_idle_table_base() -> usize {
-    // INV-SCE-4: address-of only, no access — safe.
-    core::ptr::addr_of!(__secondary_idle_tasks) as usize
 }
 
 /// Read cpu's published idle-task pointer (aarch64 bring-up path).

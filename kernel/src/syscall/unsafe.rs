@@ -103,15 +103,6 @@ pub fn list_link_tail(node: *mut ListHead, head: *mut ListHead) {
     unsafe { (*node).add_tail(head) }
 }
 
-/// Unlink a linked node (INV-SYSC-1 unlink arm: caller holds the list's
-/// lock; the node is currently linked and its neighbors are live).
-#[inline]
-pub fn list_unlink(node: &mut ListHead) {
-    // INV-SYSC-1 via INV-LIST-RAW-1 (list.rs's safe API): lock-held
-    // unlink of a linked node.
-    node.del()
-}
-
 // ---------------------------------------------------------------------------
 // The `Send` proofs for the raw-pointer registry types (moved from
 // misc.rs so the service file carries no `unsafe` keywords; same
@@ -172,23 +163,6 @@ pub fn boxed_drop<T>(p: *mut T) {
     // unlinked/unregistered from every reachable structure, and is
     // dropped exactly once on this path.
     unsafe { drop(alloc::boxed::Box::from_raw(p)) }
-}
-
-// ---------------------------------------------------------------------------
-// INV-SYSC-3: current-task park/unwind
-// ---------------------------------------------------------------------------
-
-/// Undo a racing wake enqueue: set the task RUNNING and dequeue it if a
-/// concurrent wake had re-queued us while we were still executing
-/// (INV-SYSC-3: `task` is this CPU's current task — either parked by
-/// this thread and re-taken, or never parked).
-#[inline]
-pub fn task_park_unwind(task: *mut Task) {
-    let t = crate::process::edges::borrow_task(task);
-    t.set_state(crate::process::task::TaskState::new(
-        crate::process::task::TaskState::RUNNING,
-    ));
-    crate::sched::dequeue_task(t);
 }
 
 // ---------------------------------------------------------------------------

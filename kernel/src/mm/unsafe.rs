@@ -31,24 +31,6 @@ use core::alloc::{GlobalAlloc, Layout};
 use super::page_desc::Page;
 use super::pglist::PglistData;
 
-/// The first (and only, on UMA) online node, mutably
-/// (INV-MM-1: caller holds the node's `lru_lock` or is in the
-/// boot/single-CPU window — no other thread may hold a reference to
-/// the same `PglistData` simultaneously).
-#[inline]
-pub fn first_node_mut() -> Option<&'static mut PglistData> {
-    // INV-MM-1 exclusivity discipline unchanged; the raw NODE_DATA read
-    // now lives in pglist_node_data_mut above.
-    super::pglist::first_online_node_mut()
-}
-
-/// The first (and only, on UMA) online node, shared (INV-MM-1 shared
-/// arm: read-only statistics/census walks).
-#[inline]
-pub fn first_node() -> Option<&'static PglistData> {
-    super::pglist::first_online_node()
-}
-
 /// The page descriptor of `pfn`, mutably (INV-MM-2: the PFN comes from
 /// a locked LRU chain, an owned allocation, or a validated walk;
 /// descriptors are machine-lifetime statics).
@@ -311,22 +293,6 @@ pub fn defer_pool_mut() -> &'static mut [super::deferred_free::Entry; super::def
     // SAFETY: INV-MM-8 — the lock is held; the static-mut ring has no
     // other accessor.
     unsafe { &mut *core::ptr::addr_of_mut!(super::deferred_free::POOL) }
-}
-
-/// Route one drained entry's dealloc by region (INV-MM-8 drain arm:
-/// kfree for slab-resident pointers, the untracked buddy dealloc for
-/// heap pointers — never the intercepted GlobalAlloc path, so a drained
-/// entry cannot be re-deferred).
-#[inline]
-pub fn defer_dealloc(ptr: usize, layout: core::alloc::Layout) {
-    let in_slab = crate::mm::slab::slab_region()
-        .map(|(s, e)| ptr >= s && ptr < e)
-        .unwrap_or(false);
-    if in_slab {
-        crate::mm::kfree(ptr as *mut u8);
-    } else {
-        crate::mm::buddy_allocator::dealloc_untracked_pub(ptr as *mut u8, layout);
-    }
 }
 
 // ---------------------------------------------------------------------------
