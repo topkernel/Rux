@@ -44,7 +44,7 @@ use super::sched::GlobalRunQueue;
 /// by `sched::init`'s idle-task construction (BSP, before secondaries
 /// schedule); afterwards the slots are read-only (the b81 PER_CPU
 /// scribble heal compares them as the static truth).
-static mut IDLE_TASK_STORAGES: [core::mem::MaybeUninit<Task>; crate::config::MAX_CPUS] =
+pub(crate) static mut IDLE_TASK_STORAGES: [core::mem::MaybeUninit<Task>; crate::config::MAX_CPUS] =
     [const { core::mem::MaybeUninit::uninit() }; crate::config::MAX_CPUS];
 
 /// Address of cpu's idle-task slot (INV-SCE-4). Pointer-only: callers
@@ -126,7 +126,7 @@ static mut GRQ: core::mem::MaybeUninit<GlobalRunQueue> = core::mem::MaybeUninit:
 
 /// Publishing flag for the GRQ's one-time initialization (Acquire on
 /// the readers' side pairs with the writer's stage + Release).
-static GRQ_READY: core::sync::atomic::AtomicBool =
+pub(crate) static GRQ_READY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Has the GRQ completed its one-time initialization?
@@ -433,9 +433,6 @@ pub(crate) struct VruntimeKey {
 }
 
 impl VruntimeKey {
-    pub(crate) fn new(vruntime: u64, task_id: u64) -> Self {
-        Self { vruntime, task_id }
-    }
 }
 
 /// grq-10ns: unit-test key constructor (tests/fair_timeline.rs drives a
@@ -516,35 +513,12 @@ impl RbNode {
             (*node).linked = false;
         }
     }
-
-    pub(crate) fn node_ok_shared(node: *mut RbNode) -> bool {
-        crate::sched::sched::kernel_task_ptr_range_ok(node as *const u8)
-    }
-
-    pub(crate) const fn unlinked() -> Self {
-        Self {
-            parent: core::ptr::null_mut(),
-            left: core::ptr::null_mut(),
-            right: core::ptr::null_mut(),
-            red: false,
-            linked: false,
-        }
-    }
 }
 
 /// The CLRS sentinel leaf. All child pointers that would be null point
 /// here; its `parent` is transient state used by erase fixup (single
 /// GRQ-held writer, consumed immediately). `red` stays false forever.
-static mut RB_NIL: RbNode = RbNode::unlinked();
-
-/// The sentinel pointer. `static mut` access discipline: taken as a raw
-/// pointer once per op, never as a reference.
-#[inline]
-fn rb_nil() -> *mut RbNode {
-    // INV-SCE-6: address-of on a static mut forms no reference — safe;
-    // the pointer itself is stable.
-    core::ptr::addr_of_mut!(RB_NIL)
-}
+pub(crate) static mut RB_NIL: RbNode = RbNode::unlinked();
 
 /// Container-of helpers between a Task and its embedded timeline node.
 /// `sched_entity` is pub(crate) in Task; run_node is the field above.
@@ -596,29 +570,6 @@ pub(crate) struct RbTimeline {
 }
 
 impl RbTimeline {
-    pub(crate) const fn new() -> Self {
-        Self {
-            root: core::ptr::null_mut(),
-            leftmost: core::ptr::null_mut(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn nil(&self) -> *mut RbNode {
-        rb_nil()
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        let nil = self.nil();
-        self.root == nil || self.root.is_null()
-    }
-
-    /// Validate a node pointer before dereference (poison discipline).
-    #[inline]
-    pub(crate) fn node_ok(node: *mut RbNode) -> bool {
-        crate::sched::sched::kernel_task_ptr_range_ok(node as *const u8)
-    }
 
     /// Minimum (leftmost) node of the subtree rooted at `node`.
     fn subtree_min(&self, mut node: *mut RbNode) -> *mut RbNode {
@@ -1118,7 +1069,7 @@ pub fn per_cpu_mut(cpu: usize) -> &'static mut super::sched::PerCpuState {
 /// (INV-SCE-4 companion): published once by the BSP init loop, then
 /// read-only.
 #[no_mangle]
-static mut __secondary_idle_tasks: [usize; crate::config::MAX_CPUS] =
+pub(crate) static mut __secondary_idle_tasks: [usize; crate::config::MAX_CPUS] =
     [0; crate::config::MAX_CPUS];
 
 /// Publish cpu's idle-task pointer (BSP init loop only).

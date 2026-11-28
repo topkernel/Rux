@@ -12,6 +12,10 @@
 //! - SCHED_RR: FIFO with time slices (default 100ms)
 #![forbid(unsafe_code)]
 
+// unsafe-home2 repatriation imports: the returned GRQ-held linkage
+// wrappers cross the audited INV-SCE-1 task_mut edge.
+use crate::sched::edges::task_mut;
+
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicBool, Ordering};
 use crate::process::task::{Task, SchedPolicy};
 use crate::list::ListHead;
@@ -258,10 +262,10 @@ impl RtRunQueue {
             // Add to priority list
             if head {
                 // Add to front of list (for preempted tasks)
-                crate::sched::edges::rt_list_add(t as *mut Task, &mut self.queue[prio] as *mut ListHead);
+                crate::sched::rt::rt_list_add(t as *mut Task, &mut self.queue[prio] as *mut ListHead);
             } else {
                 // Add to tail (for normal enqueue)
-                crate::sched::edges::rt_list_add_tail(t as *mut Task, &mut self.queue[prio] as *mut ListHead);
+                crate::sched::rt::rt_list_add_tail(t as *mut Task, &mut self.queue[prio] as *mut ListHead);
             }
 
             // Set bit in bitmap
@@ -321,7 +325,7 @@ impl RtRunQueue {
             let prio = MAX_RT_PRIO - 1 - raw; // same inversion as enqueue
 
             // Remove from list
-            crate::sched::edges::rt_list_del(t as *mut Task);
+            crate::sched::rt::rt_list_del(t as *mut Task);
 
             // Clear bit in bitmap if list is now empty
             if self.queue[prio].is_empty() {
@@ -391,7 +395,7 @@ impl RtRunQueue {
             let raw = t.rt_priority() as usize;
             // Remove from list regardless of the (possibly stale) on_rq
             // flag — the linkage check above is the authority.
-            crate::sched::edges::rt_list_del(t as *mut Task);
+            crate::sched::rt::rt_list_del(t as *mut Task);
 
             if raw < MAX_RT_PRIO {
                 // Same bitmap inversion as enqueue/dequeue.
@@ -763,3 +767,40 @@ impl SchedClass for RtSchedClass {
 
 /// Global RT scheduling class instance
 pub static RT_SCHED_CLASS: RtSchedClass = RtSchedClass::new();
+
+// Repatriated from the audited sched edges file (unsafe-home2): fully
+// safe accessors and boot helpers (INV-SCE-3 GRQ readiness CAS family,
+// INV-SCE-4 address-of-only base helpers, INV-SCE-7 GRQ-held RT linkage
+// wrappers over list.rs's safe API, RB-tree safe accessors). Bodies
+// verbatim; the floor keeps the statics (widened pub(crate)) and every
+// genuinely-unsafe surgery body.
+
+/// Link `task`'s RT node at a priority-list head (INV-SCE-7 write:
+/// GRQ-held rewire).
+#[inline]
+pub fn rt_list_add(task: *mut Task, head: *mut crate::list::ListHead) {
+    let t = task_mut(task);
+    // INV-SCE-7 via INV-LIST-RAW-1 (list.rs's safe API): the
+    // intrusive add under the GRQ.
+    t.rt_run_list.add(head)
+}
+
+
+/// Tail variant of [rt_list_add].
+#[inline]
+pub fn rt_list_add_tail(task: *mut Task, head: *mut crate::list::ListHead) {
+    let t = task_mut(task);
+    // INV-SCE-7 via INV-LIST-RAW-1 (list.rs's safe API): the
+    // intrusive tail-add under the GRQ.
+    t.rt_run_list.add_tail(head)
+}
+
+
+/// Unlink `task`'s RT node (INV-SCE-7 write).
+#[inline]
+pub fn rt_list_del(task: *mut Task) {
+    let t = task_mut(task);
+    // INV-SCE-7 via INV-LIST-RAW-1 (list.rs's safe API): the
+    // intrusive unlink under the GRQ.
+    t.rt_run_list.del()
+}
