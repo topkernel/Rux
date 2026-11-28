@@ -2045,6 +2045,45 @@ arch floor file to their home subsystem files.
 - **Gates**: triple-arch build rc=0; in-kernel suite 1,597/1,597;
   unsafe gate rc=0. [docs lane, 2026-11-28]
 
+## TCP send-buffer bound round (2026-11-28): unbounded kernel-memory growth from a userspace write loop eliminated (bw_tcp bigalloc)
+
+Bug-class closure: a stream-socket writer that outran the wire could
+grow a kernel-side buffer until the heap refused — kernel memory
+consumption driven purely by a userspace loop's speed.
+
+- **What landed**: the TCP send buffer now carries an SO_SNDBUF
+  high-water bound (`TcpSocket.sndbuf_m`, default 212992 = Linux
+  `net.core.wmem_default`; SO_SNDBUF mirrors over it via
+  `tcp_set_sndbuf`). `send_reliable` accepts only into free space;
+  a full buffer maps to EAGAIN and blocking writers park in
+  `socket_wait_round(Send)` until ACKs drain space (predicate:
+  `tcp_send_ready` = buffer below the cap — the reference's
+  `sk_stream_writable` shape). `socket_send_flush` no longer surfaces
+  buffer-full EAGAIN as a short write on a blocking socket.
+- **The bug it closes**: lmbench bw_tcp's server loop
+  (`while (write(...) == m)`) queued 64 KiB per write at CPU speed
+  while the peer's 64 KiB receive window throttled only the drain —
+  the unbounded `send_buffer` reached 268 MB, the VecDeque doubling
+  requested 512 MiB (`size=0x20000000`) from the 128 MiB kernel heap,
+  and the deterministic `bigalloc: FAILED` signature killed the
+  transfer on every boot (2 boots + 4 retries recorded on
+  36e91a197). Evidence chain: frame walk at the FAILED arm
+  symbolized to `TcpSocket::send_reliable` via
+  `RawVecInner::finish_grow`; per-MiB marker trace of
+  `send_buffer.len()` climbing to the 256 MB doubling edge; post-fix
+  boots show zero bigalloc prints with the backpressure loop pacing
+  full 64 KiB writes (1-9 wait rounds per write).
+- **Reference shape**: this restores Linux's own semantics
+  (`sk_stream_wait_memory` / `wmem_default`) — not a divergence.
+- **Nothing traded away**: the receive side stays window-bounded
+  (in-order queue ≤ advertised window + in-flight; OOO queue already
+  rcv_wnd-capped), the per-call 256 KiB chunk cap stays, and every
+  growth on the send path remains try_reserve'd before the lock
+  (R35 discipline).
+- **Gates**: triple-arch build rc=0; in-kernel suite 1793/1793
+  (riscv64, private rootfs); unsafe gate rc=0. [bigalloc lane,
+  2026-11-28]
+
 ## Primitive INV index (literal ids — machine-greppable)
 
 Every id below is spelled literally for the unsafe_gate artifact

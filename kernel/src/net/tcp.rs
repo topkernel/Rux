@@ -1132,6 +1132,13 @@ pub struct TcpSocket {
     // === Buffers ===
     /// Send buffer (data waiting to be sent)
     pub send_buffer: alloc::collections::VecDeque<u8>,
+    /// SO_SNDBUF mirror (bytes): the send buffer's high-water bound. The
+    /// send path accepts a prefix up to this cap and reports EAGAIN when
+    /// full (blocking writers park in socket_wait_round until ACKs drain
+    /// space). Mirrored from SocketOptions.sndbuf at setsockopt time —
+    /// see tcp_set_sndbuf. Atomic so the wait-round predicate (no lock
+    /// taken) reads the same bound the sender enforced.
+    pub sndbuf_m: AtomicU32,
     /// Receive buffer (received but unread data)
     pub recv_buffer: alloc::collections::VecDeque<u8>,
     /// Retransmit queue (sent but unacknowledged)
@@ -1221,6 +1228,7 @@ impl TcpSocket {
             rcv_wnd: TCP_MAX_WINDOW,
 
             send_buffer: alloc::collections::VecDeque::new(),
+            sndbuf_m: AtomicU32::new(Self::TCP_SNDBUF_DEFAULT as u32),
             recv_buffer: alloc::collections::VecDeque::new(),
             retrans_queue: alloc::collections::VecDeque::new(),
             fin_pending: false,
@@ -2282,12 +2290,24 @@ impl TcpSocket {
     // ========== Reliable transmission methods ==========
 
     /// R32-N4: maximum bytes accepted into the send buffer per send() call.
-    /// The buffer has no backpressure (the syscall layer cannot block), and
-    /// `access_ok` alone admits user lengths up to 256GB — one huge
-    /// sendto/write exhausted the 32MB kernel heap (VecDeque byte pushes
-    /// until OOM panic). Accepting a prefix is POSIX-legal for stream
-    /// sockets: the caller sees a partial write and retries the remainder.
+    /// A huge sendto/write must not translate into one gigantic queue
+    /// append; accepting a prefix is POSIX-legal for stream sockets: the
+    /// caller sees a partial write and retries the remainder.
     pub const TCP_SEND_MAX_CHUNK: usize = 256 * 1024;
+
+    /// bigalloc fix (bw_tcp): default SO_SNDBUF — the send buffer's
+    /// high-water bound. The old send path had NO bound: write() accepted
+    /// 64KB per call unconditionally (never a short write below
+    /// TCP_SEND_MAX_CHUNK), so a sender that outran the wire (lmbench
+    /// bw_tcp's `while (write(...) == m)` server loop) queued at CPU speed
+    /// while the peer window throttled only the DRAIN — send_buffer grew
+    /// to 256MB, the next VecDeque doubling requested 512MB from the
+    /// 128MB kernel heap, and the bigalloc FAILED signature killed the
+    /// transfer. The bound is Linux's net.core.wmem_default (212992);
+    /// SO_SNDBUF mirrors over it (tcp_set_sndbuf). Full-buffer sends map
+    /// to EAGAIN: blocking writers park in socket_wait_round (wake: every
+    /// inbound ACK on the slot) until ACKs drain space below the cap.
+    pub const TCP_SNDBUF_DEFAULT: usize = 212992;
 
     /// Reliable send data
     ///
@@ -2310,8 +2330,20 @@ impl TcpSocket {
             return Ok(0);
         }
 
-        // R32-N4: cap the accepted prefix (partial write semantics).
+        // bigalloc fix: bound the accept by the SO_SNDBUF free space. The
+        // old per-call chunk cap (R32-N4) alone let the queue grow without
+        // bound at 64KB-per-write rate (bw_tcp signature: send_buffer at
+        // 256MB asked the heap for 512MB and died). When the buffer is at
+        // its high-water mark, decline the whole call — the syscall layer
+        // maps this to EAGAIN and blocking writers park in
+        // socket_wait_round (Send) until ACKs drain space.
+        let sndbuf = self.sndbuf_m.load(Ordering::Relaxed) as usize;
+        let free = sndbuf.saturating_sub(self.send_buffer.len());
         let accept = core::cmp::min(data.len(), Self::TCP_SEND_MAX_CHUNK);
+        let accept = core::cmp::min(accept, free);
+        if accept == 0 {
+            return Err(()); // buffer at SO_SNDBUF: caller reports EAGAIN
+        }
 
         // R35: reserve the buffer growth BEFORE the bytes go in — the old
         // per-byte push_back (and a bare extend) reallocated under
@@ -3879,8 +3911,15 @@ pub fn tcp_send_ready(fd: i32) -> bool {
         Some(ts) => match ts.state {
             TcpState::TCP_SYN_SENT | TcpState::TCP_SYN_RECV => false, // handshake pending
             TcpState::TCP_ESTABLISHED => {
-                let in_flight = ts.snd_nxt.wrapping_sub(ts.snd_una);
-                core::cmp::min(ts.snd_wnd as u32, ts.congestion.cwnd) > in_flight
+                // bigalloc fix: writable == the SO_SNDBUF high-water bound
+                // has free space — the reference's sk_stream_writable
+                // (wmem_queued < sndbuf). The old window-room predicate
+                // never matched what send_reliable now enforces (accept
+                // until the buffer cap, EAGAIN when full): a blocked
+                // writer would recheck against a different condition than
+                // the one that parked it and spin between wait rounds.
+                ts.send_buffer.len()
+                    < ts.sndbuf_m.load(Ordering::Relaxed) as usize
             }
             _ => true, // terminal: send() errors out immediately
         },
@@ -4084,6 +4123,17 @@ pub fn tcp_set_ttl(fd: i32, ttl: u8) {
     // SAFETY: TCP_SOCKET_TABLE is a global; protected by TCP_TABLE_LOCK.
     if let Some(s) = tcp_socket_get(fd) {
         s.ttl = ttl;
+    }
+}
+
+/// bigalloc fix: mirror SO_SNDBUF into the protocol slot — the send path's
+/// high-water bound (bytes). The doubled Linux value comes from
+/// setsockopt; the default is TCP_SNDBUF_DEFAULT (net.core.wmem_default).
+pub fn tcp_set_sndbuf(fd: i32, bytes: u32) {
+    let _g = TCP_TABLE_LOCK.lock_irqsave();
+    // SAFETY: TCP_SOCKET_TABLE is a global; protected by TCP_TABLE_LOCK.
+    if let Some(s) = tcp_socket_get(fd) {
+        s.sndbuf_m.store(bytes, Ordering::Relaxed);
     }
 }
 
