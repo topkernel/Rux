@@ -48,6 +48,8 @@
 // (named INV-contracted operations); this file is compiler-enforced safe.
 #![forbid(unsafe_code)]
 
+use super::unsafe_edges::PtTable;
+
 use super::memory_layout::{PAGE_SIZE, PAGE_OFFSET_MASK};
 
 // ==================== Page Table Entry ====================
@@ -544,4 +546,52 @@ impl Satp {
 /// verbatim; this safe wrapper keeps the original call path.
 pub fn get_satp() -> Satp {
     crate::arch::arch_floor::aarch64::mm::pagetable::get_satp()
+}
+
+// Repatriated from the arch unsafe floor (unsafe-home2): the safe accessors
+// of the PtTable edge type (INV-AA-PT-* carried; bodies verbatim). The
+// struct and the audited raw accessors (from_phys/get_raw/set) stay in
+// the floor; `ptr` is pub(crate) for this split-impl half.
+impl PtTable {
+
+            /// Handle for a frame the caller knows is a LIVE table by structure
+            /// (freshly allocated, or the PTE-locked walk targets of the
+            /// fork/COW paths, whose exclusion argument the callers own).
+            #[inline]
+            pub fn from_phys_live(phys: u64) -> Option<PtTable> {
+                Self::from_phys(phys)
+            }
+
+
+            #[inline]
+            pub fn as_phys_base(&self) -> u64 {
+                self.ptr as u64
+            }
+
+
+            /// Typed entry read (see [`Self::get_raw`]).
+            #[inline]
+            pub fn get(&self, idx: usize) -> PageTableEntry {
+                PageTableEntry::from_bits(self.get_raw(idx))
+            }
+
+
+            /// True when every entry is raw-zero (the emptied-table scans).
+            pub fn all_zero(&self) -> bool {
+                for i in 0..512 {
+                    if self.get_raw(i) != 0 {
+                        return false;
+                    }
+                }
+                true
+            }
+
+
+            /// Clear every entry (fresh-table discipline; the caller owns the
+            /// frame exclusively).
+            pub fn zero_entries(&self) {
+                for i in 0..512 {
+                    self.set(i, PageTableEntry::new());
+                }
+            }
 }

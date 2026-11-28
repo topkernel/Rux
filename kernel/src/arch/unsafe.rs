@@ -4739,7 +4739,7 @@ pub mod riscv64 {
         /// audited phys→table edge of the riscv64 mm tree (INV-RE-PT-*).
         #[derive(Clone, Copy)]
         pub struct PtTable {
-            ptr: *mut PageTable,
+            pub(crate) ptr: *mut PageTable,
         }
 
         impl PtTable {
@@ -4769,31 +4769,12 @@ pub mod riscv64 {
                 })
             }
 
-            /// Handle for a frame the caller knows is a LIVE table by structure
-            /// (freshly allocated, or the Arc-pinned/PTE-locked walk targets of
-            /// the fork/COW paths, whose exclusion argument the callers own).
-            #[inline]
-            pub fn from_phys_live(phys: u64) -> Option<PtTable> {
-                Self::from_phys(phys)
-            }
-
-            #[inline]
-            pub fn as_phys_base(&self) -> u64 {
-                self.ptr as u64
-            }
-
             /// Raw bits of entry `idx` (INV-RE-PT-2: masked into 0..512).
             #[inline]
             pub fn get_raw(&self, idx: usize) -> u64 {
                 // SAFETY: INV-RE-PT-1 (mapped frame) + INV-RE-PT-2 (masked index)
                 // + INV-RE-PT-3 (raw place projection, no reference formed).
                 { unsafe { core::ptr::addr_of!((*self.ptr).entries[idx & 0x1FF]).read() } }.bits()
-            }
-
-            /// Typed entry read (see [`Self::get_raw`]).
-            #[inline]
-            pub fn get(&self, idx: usize) -> PageTableEntry {
-                PageTableEntry::from_bits(self.get_raw(idx))
             }
 
             /// Write entry `idx` (INV-RE-PT-2/3).
@@ -4808,24 +4789,6 @@ pub mod riscv64 {
                         .write(entry)
                     }
                 };
-            }
-
-            /// True when every entry is raw-zero (the emptied-table scans).
-            pub fn all_zero(&self) -> bool {
-                for i in 0..512 {
-                    if self.get_raw(i) != 0 {
-                        return false;
-                    }
-                }
-                true
-            }
-
-            /// Clear every entry (fresh-table discipline; the caller owns the
-            /// frame exclusively).
-            pub fn zero_entries(&self) {
-                for i in 0..512 {
-                    self.set(i, PageTableEntry::new());
-                }
             }
         }
 
@@ -16361,7 +16324,7 @@ pub mod x86_64 {
         /// audited phys→table edge of the x86_64 mm tree (INV-XE-PT-*).
         #[derive(Clone, Copy)]
         pub struct PtTable {
-            ptr: *mut PageTable,
+            pub(crate) ptr: *mut PageTable,
         }
 
         impl PtTable {
@@ -16392,21 +16355,6 @@ pub mod x86_64 {
                 })
             }
 
-            /// Handle for a frame the caller knows is a LIVE table by structure
-            /// (freshly allocated, or the Arc-pinned/PTE-locked walk targets of
-            /// the fork/COW paths, whose exclusion argument the callers own).
-            /// Still guarded: a frame failing `phys_valid` is corruption, named
-            /// `None` instead of walked (INV-XE-PT-1).
-            #[inline]
-            pub fn from_phys_live(phys: u64) -> Option<PtTable> {
-                Self::from_phys(phys)
-            }
-
-            #[inline]
-            pub fn as_phys_base(&self) -> u64 {
-                self.ptr as u64
-            }
-
             /// Raw bits of entry `idx` (INV-XE-PT-2): the all-zero entry when
             /// `idx` is out of range.
             #[inline]
@@ -16417,12 +16365,6 @@ pub mod x86_64 {
                 // SAFETY: INV-XE-PT-1 (mapped frame) + INV-XE-PT-2 (bounds above)
                 // + INV-XE-PT-3 (raw place projection, no reference formed).
                 { unsafe { core::ptr::addr_of!((*self.ptr).entries[idx]).read() } }
-            }
-
-            /// Typed entry read (see [`Self::get_raw`]).
-            #[inline]
-            pub fn get(&self, idx: usize) -> PageTableEntry {
-                PageTableEntry::from_bits(self.get_raw(idx))
             }
 
             /// Write entry `idx` (INV-XE-PT-2/3): no-op when `idx` is out of
@@ -16440,30 +16382,6 @@ pub mod x86_64 {
                     core::ptr::addr_of_mut!((*self.ptr).entries[idx]).write(entry.bits())
                     }
                 };
-            }
-
-            /// Write raw bits of entry `idx` (see [`Self::set`]).
-            #[inline]
-            pub fn set_raw(&self, idx: usize, bits: u64) {
-                self.set(idx, PageTableEntry::from_bits(bits));
-            }
-
-            /// True when every entry is raw-zero (the emptied-table scans).
-            pub fn all_zero(&self) -> bool {
-                for i in 0..512 {
-                    if self.get_raw(i) != 0 {
-                        return false;
-                    }
-                }
-                true
-            }
-
-            /// Clear every entry (fresh-table discipline; the caller owns the
-            /// frame exclusively — INV-XE-ZP in mmu_init).
-            pub fn zero_entries(&self) {
-                for i in 0..512 {
-                    self.set_raw(i, 0);
-                }
             }
         }
 
@@ -23092,7 +23010,7 @@ pub mod aarch64 {
         /// audited phys→table edge of the aarch64 mm tree (INV-AE-PT-*).
         #[derive(Clone, Copy)]
         pub struct PtTable {
-            ptr: *mut PageTable,
+            pub(crate) ptr: *mut PageTable,
         }
 
         impl PtTable {
@@ -23117,31 +23035,12 @@ pub mod aarch64 {
                 })
             }
 
-            /// Handle for a frame the caller knows is a LIVE table by structure
-            /// (freshly allocated, or the PTE-locked walk targets of the
-            /// fork/COW paths, whose exclusion argument the callers own).
-            #[inline]
-            pub fn from_phys_live(phys: u64) -> Option<PtTable> {
-                Self::from_phys(phys)
-            }
-
-            #[inline]
-            pub fn as_phys_base(&self) -> u64 {
-                self.ptr as u64
-            }
-
             /// Raw bits of entry `idx` (INV-AE-PT-2: masked into 0..512).
             #[inline]
             pub fn get_raw(&self, idx: usize) -> u64 {
                 // SAFETY: INV-AE-PT-1 (mapped frame) + INV-AE-PT-2 (masked index)
                 // + INV-AE-PT-3 (raw place projection, no reference formed).
                 { unsafe { core::ptr::addr_of!((*self.ptr).entries[idx & 0x1FF]).read() } }.bits()
-            }
-
-            /// Typed entry read (see [`Self::get_raw`]).
-            #[inline]
-            pub fn get(&self, idx: usize) -> PageTableEntry {
-                PageTableEntry::from_bits(self.get_raw(idx))
             }
 
             /// Write entry `idx` (INV-AE-PT-2/3).
@@ -23156,24 +23055,6 @@ pub mod aarch64 {
                         .write(entry)
                     }
                 };
-            }
-
-            /// True when every entry is raw-zero (the emptied-table scans).
-            pub fn all_zero(&self) -> bool {
-                for i in 0..512 {
-                    if self.get_raw(i) != 0 {
-                        return false;
-                    }
-                }
-                true
-            }
-
-            /// Clear every entry (fresh-table discipline; the caller owns the
-            /// frame exclusively).
-            pub fn zero_entries(&self) {
-                for i in 0..512 {
-                    self.set(i, PageTableEntry::new());
-                }
             }
         }
 
