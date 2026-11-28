@@ -398,6 +398,25 @@ tracepoints! {
         )
     };
 
+    /// rux:openpath — open(2) path-stage timing (the lat_fs open(O_CREAT)
+    /// campaign: 67-145us per open convicted, stages unresolved). stage:
+    /// 0=resolve (user path copy + join), 1=lookup (path_walk done),
+    /// 2=create (fs create callback done), 3=install (fd installed).
+    /// ns = cumulative since open entry. Armed only via
+    /// trace_event=openpath; zero cost otherwise.
+    EVENT_OPENPATH / openpath_fmt / trace_openpath : "rux", "openpath", 1,
+    print: "\"stage=%ld creat=%lu ns=%lu\", REC->stage, REC->creat, REC->ns",
+    fields: "\tfield:long stage;\toffset:8;\tsize:8;\tsigned:1;\n\
+             \tfield:unsigned long creat;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long ns;\toffset:24;\tsize:8;\tsigned:0;\n",
+    call (stage: i64, creat: u64, ns: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!(
+            "stage={} creat={} ns={}",
+            args[0] as i64, args[1], args[2]
+        )
+    };
+
     /// sched:sched_switch — a context switch. the reference host's
     /// events/sched/sched_switch; the print fmt is the live file's blob
     /// verbatim (the __print_flags expression for prev_state).

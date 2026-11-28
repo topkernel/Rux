@@ -5264,6 +5264,9 @@ pub fn file_open_tmpfile(dirpath: &str, flags: u32, mode: u32) -> Result<usize, 
 pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
     // (unsafe-slim r3) the body runs without an unsafe context: every fs
     // callback goes through the INV-VFSOPS-1 dispatchers.
+    // rux:openpath stage timing (the lat_fs open(O_CREAT) campaign):
+    // cumulative ns since entry at each stage gate.
+    let op_t0 = crate::drivers::timer::read_time();
     {
         let o_creat = (flags & FileFlags::O_CREAT) != 0;
         let o_excl = (flags & FileFlags::O_EXCL) != 0;
@@ -5340,6 +5343,11 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
         // (Linux handle_truncate runs only when the open did NOT create
         // the file — a fresh O_CREAT inode starts empty and stays silent).
         let mut existed_before_trunc = false;
+        crate::trace::trace_openpath(
+            0,
+            if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+            (crate::drivers::timer::read_time() - op_t0) / 10,
+        );
         let (inode, opened_dentry) = match path_lookup(filename, lookup_flags) {
             Ok(vpath) => {
                 if o_excl && o_creat {
@@ -5662,6 +5670,11 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
                 if trunc_modified {
                     crate::fs::inotify::notify_file(&file, ino::IN_MODIFY);
                 }
+                crate::trace::trace_openpath(
+                    3,
+                    u64::from((flags & FileFlags::O_CREAT) != 0),
+                    (crate::drivers::timer::read_time() - op_t0) / 10,
+                );
                 Ok(fd)
             }
             None => Err(errno::Errno::TooManyOpenFiles.as_neg_i32()),

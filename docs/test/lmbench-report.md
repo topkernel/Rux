@@ -1818,3 +1818,24 @@ Also fixed: the tmpfs sink-write fast path (5fc483d94) covered
 NULLDEV_OPS/ZERODEV_OPS write dispatch; verified the O_CREAT probe
 still exercises tmpfs_create (the sink path only skips user-buffer
 copies for writes, creates still run the full path).
+
+## open(O_CREAT) stage instrument landed (2026-11-29): rux:openpath + rux:tmpfsop events
+
+Two trace events added to the framework (armed only via
+trace_event=openpath,tmpfsop; zero cost otherwise):
+
+- rux:tmpfsop (kind=create/write_at/unlink/mkdir, ino/bytes/ns) —
+  instrumented at tmpfs_create, TmpfsNode::write_at, tmpfs_unlink,
+  tmpfs_mkdir.
+- rux:openpath (stage=resolve/lookup/create/install, creat flag,
+  cumulative ns) — instrumented at file_open's four gates.
+
+Decomposition data collection: the trace ring reads through the guest's
+trace_pipe (the streaming node landed with the dfx-trace line) — the
+lf10k probe family needs a trace_pipe dump at exit; queued next round
+(existing functionality, no new probe).
+
+The convicted path so far (measured): open(O_CREAT) on tmpfs =
+67-145 µs (first open 232 µs), close = 0.76 µs, write of 10 KiB into
+tmpfs = free (create-only and create+write probes are the same speed).
+The reference guest does the whole create+write+close in ~5 µs.
