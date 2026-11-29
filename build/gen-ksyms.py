@@ -164,6 +164,11 @@ def main() -> int:
         "/// The target triple this table was generated for.",
         'pub const TARGET: &str = "%s";' % target,
         "",
+        "/// (The .text build stamp lives in ksyms_stamp.bin — a 16-byte",
+        "/// data blob, NOT a compiled constant: constants referenced by",
+        "/// code become immediates in .text, so a changed stamp would",
+        "/// change the text it stamps. Data-only keeps the two-pass",
+        "/// build's text byte-identical.)",
         "/// (name offset into ksyms.bin, address, size, ELF type) per symbol,",
         "/// sorted by address.",
         "pub static INDEX: &[(u32, u64, u64, u8)] = &[",
@@ -175,6 +180,16 @@ def main() -> int:
     content = "\n".join(lines)
 
     blob_path = out_path.replace("ksyms_generated.rs", "ksyms.bin")
+
+    # NOTE (dbg-active lane, 2026-11-29): a .text byte-hash build stamp
+    # was tried here and REMOVED — the incremental-compile codegen is
+    # not byte-stable across the two passes (measured: two consecutive
+    # gen runs on unchanged sources produce different .text hashes), so
+    # any generation-time byte comparison would reject every legitimate
+    # two-pass build. Probe safety instead rests on the two-pass
+    # discipline itself: the table must be (re)generated for the exact
+    # binary that runs it (make build / the lane's build-active.sh).
+    # `make build` does this; hand-driven cargo builds do not.
 
     # Write only on a change: an unchanged file keeps its mtime, so cargo
     # does not rebuild forever.

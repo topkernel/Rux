@@ -1475,3 +1475,93 @@ Integration point (documented in bpf/kprobe.rs): when the kprobe lane
 lands, its registration calls declare_site per dynamic probe and its
 trampoline fires through this module — attach, verify, interpreter
 and slots are already its consumers.
+
+## D-33: kprobes on breakpoint-step-rearm — in-place single-step instead of out-of-line displaced instructions (dbg-active lane)
+
+**Design.** The reference's kprobes patch int3 over the probed instruction and
+execute the displaced instruction OUT-OF-LINE in a per-probe single-step
+buffer — a copy that requires an x86 length decoder and a relocation
+classifier, because the copied instruction must run at a different address.
+Rux patches the same breakpoint (length-matched: c.ebreak for 2-byte
+compressed riscv prologues, ebreak/int3 otherwise) through a fixmap text-poke
+alias, and STEPS THE ORIGINAL INSTRUCTION IN PLACE: the hit handler records
+the event (arguments straight out of PtRegs), restores the original bytes,
+rewinds the pc, sets TF (x86) — or simulates the prologue-class instruction
+inside the trap (riscv, which has no supervisor single-step) — and the step
+trap re-arms the breakpoint. riscv retprobes additionally step forward to the
+prologue's `sd ra` and intercept the SAVE (an entry-time ra-register rewrite
+would be overwritten by the prologue's own store — found live by the
+in-kernel suite); x86 retprobes rewrite the caller return slot at [regs.sp],
+which nothing else touches.
+
+**Advantage.** No length decoder, no relocation classifier, no per-probe
+trampoline page, and the stepped instruction executes at its true address
+(RIP-relative first instructions are probed correctly). Disarmed cost at
+call sites is exactly zero: no probe means no patched byte — the only
+permanent code is the dispatch call at the top of the kernel-mode
+int3/#DB/ebreak handlers. Install cost ~10-20us (fixmap map/alias/unmap +
+kallsyms resolve); a probed call costs ~14.2us under KVM (two trap
+round-trips; KVM intercepts int3/#DB as VM exits — the dominant term,
+measured BENCH_ARMED 14224 ns/call over 5000 calls vs the unprobed loop
+floor ~1.4 ns/call; bare-metal projection ~2-4us), the price of a
+no-mcount Rust kernel running an instruction-level tracer.
+
+**Compatibility.** The user-visible contract is the reference's:
+`kprobe_events` accepts the documented grammar (p:/r:/-:, SYMBOL+0xHEX
+offsets, `[NAME=]%REG|argN|$retval|$stackN[:type]` with the arch's own
+register spellings), events appear in available_events + the events tree
+(enable/id/format/filter) and record into the SAME ring/format as the
+static tracepoints; kprobes/{list,blacklist} under debugfs. Pinned by the
+in-kernel suite (parser forms, lifecycle, hit + arg capture + re-arm,
+kretprobe relay, green on x86_64+KVM and riscv64 TCG) and the guest drill
+DRILL-B: kretprobe on dbg_bug_driver + kprobe on dbg_bug_copy localized
+the planted length corruption (driver saw 0x40, callee saw 0x4000) with
+zero kernel changes.
+
+**Known cost.** A fault INSIDE the stepped prologue instruction runs the
+fault handler with TF inherited — the premature re-arm leaves the probe
+byte un-re-armed for that address (repaired by the next dispatch sweep);
+prologue instructions fault only on kernel-stack exhaustion, which is fatal
+anyway. Probe slots are retired, never reused (bounded 128; stale traps
+step through transparently). Two text pokes per traced call (restore +
+re-arm) — serialized under an irqsave POKE_LOCK via a fixmap alias, no
+global TLB flush (noflush map + INVLPG; the alias VA is only dereferenced
+by the poking CPU). Guard: the in-kernel kprobe_active suite group + the
+debug-profile bench (`bench N` on /sys/kernel/debug/ruxdbg/bugdrill).
+
+## D-34: ftrace function tracer by batch breakpoint patching at tracer-enable (no mcount)
+
+**Design.** The reference instruments every function at compile time
+(`-pg`/mcount sites, patched NOP at boot, filtered at runtime). Rux has no
+mcount: `current_tracer = function` patches the breakpoint over the FILTERED
+symbol set at tracer-enable time (set_ftrace_filter globs resolve against
+the kallsyms-backed table), and each hit records `func <- caller` (the
+caller read off the return address — the same value mcount sees) into the
+standard ring as a pseudo-event. function_graph rides the same
+breakpoint-step-rearm engine plus the kretprobe instance stack: entry pushes
+(timestamp, depth) and rewrites the return; the return computes the duration
+and emits the closing record.
+
+**Advantage.** The full ftrace surface (available_filter_functions,
+set_ftrace_filter/set_ftrace_notrace globs, current_tracer =
+function/function_graph, the graph tree output) with no compiler flag and
+no per-call-site NOP real estate; the filter is enforced by WHERE breakpoints
+are planted, so an unfiltered system pays nothing at boot. Leaf functions
+render as `func() {` + `} dur` pairs (documented divergence — the ring
+cannot rewrite the already-emitted entry line the way the reference's
+in-place duration patch does).
+
+**Compatibility.** current_tracer accepts nop/function/function_graph
+(EINVAL otherwise, `nop\n` when the layer is compiled out); the trace file
+renders the reference's shapes (standard columns with `func <- caller`;
+` CPU) DURATION | func() {` / `} dur us` graph lines; the function_graph
+header legend). Pinned by the in-kernel suite (filter + record + nop
+cleanup; graph entry/exit pairs with nonzero duration, green on x86_64
+and riscv64).
+
+**Known cost.** Patching is O(filtered symbols) at tracer-enable (a
+batch of text pokes, milliseconds); per-hit cost is the D-33 breakpoint
+cost (~14us KVM) — an order of magnitude over the reference's ~static-call
+price, the honest no-mcount trade. Per-task graph/kretprobe instances are
+bounded 6 deep; deeper nesting degrades to entry-only capture with the
+return address untouched. Guard: the in-kernel kprobe_active suite group.

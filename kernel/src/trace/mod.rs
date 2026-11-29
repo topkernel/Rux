@@ -65,6 +65,49 @@ pub mod edges;
 
 pub mod files;
 
+/// ACTIVE instrumentation (debug builds only — the `debug-active`
+/// feature; compiled OUT of release per the DEBUG-gate discipline):
+/// kprobes/kretprobes + the ftrace function/function_graph tracers,
+/// both driven through tracefs.
+#[cfg(feature = "debug-active")]
+pub mod kprobe;
+
+#[cfg(feature = "debug-active")]
+pub mod ftrace;
+
+#[cfg(feature = "debug-active")]
+mod kprobe_dyn;
+
+// The kprobe module's registry calls (kprobe_dyn is private to the
+// trace tree; these are the only names it exposes).
+#[cfg(feature = "debug-active")]
+pub(crate) use kprobe_dyn::{
+    create_event as dyn_create_event,
+    delete_event as dyn_delete_event,
+    event_by_id as dyn_event_by_id,
+    events as dyn_events,
+};
+
+/// The ftrace include-glob list (files.rs set_ftrace_filter body).
+#[cfg(feature = "debug-active")]
+pub fn ftrace_filter_globs_path() -> Vec<String> {
+    ftrace::filter_globs()
+}
+
+/// The ftrace notrace-glob list (files.rs set_ftrace_notrace body).
+#[cfg(feature = "debug-active")]
+pub fn ftrace_notrace_globs_path() -> Vec<String> {
+    ftrace::notrace_globs()
+}
+
+/// Initialize the ACTIVE instrumentation layer (debug builds):
+/// publishes the debugfs kprobes/{list,blacklist} files. Called from
+/// debug::init() after the tracefs files exist.
+#[cfg(feature = "debug-active")]
+pub fn active_init() {
+    kprobe::register_debugfs();
+}
+
 /// The number of argument slots carried by a trace record.
 ///
 /// Ten: `sched_switch` carries two 16-byte comms (two slots each),
@@ -2805,7 +2848,6 @@ pub static EVENT_TRACE_MARKER: TraceEvent = TraceEvent {
     fmt_args: fmt_trace_marker,
 };
 
-/// Find an event by group and name.
 /// Arm/disarm an event by id (the perf tracepoint-bpf ENABLE/DISABLE
 /// coupling). Returns false for an unknown id.
 pub fn set_event_enabled_by_id(id: u32, on: bool) -> bool {
@@ -2818,11 +2860,26 @@ pub fn set_event_enabled_by_id(id: u32, on: bool) -> bool {
     }
 }
 
+/// Find an event by group and name (static table first, then the
+/// dynamic kprobe-created events).
 pub fn find_event(group: &str, name: &str) -> Option<&'static TraceEvent> {
     EVENTS
         .iter()
         .find(|e| e.group == group && e.name == name)
         .copied()
+        .or_else(|| {
+            #[cfg(feature = "debug-active")]
+            {
+                kprobe_dyn::events()
+                    .iter()
+                    .find(|e| e.group == group && e.name == name)
+                    .copied()
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                None
+            }
+        })
 }
 
 // ============================================================================
@@ -3762,10 +3819,37 @@ fn render_record(record: &TraceRecord) -> String {
         Some(&EVENT_TRACE_MARKER)
     } else {
         EVENTS.iter().find(|e| e.id == record.event_id).copied()
-    };
+    }
+    .or_else(|| {
+        // Dynamic (kprobe-created) events + the ftrace pseudo-events
+        // (debug builds only).
+        #[cfg(feature = "debug-active")]
+        {
+            crate::trace::kprobe_dyn::event_by_id(record.event_id)
+                .or_else(|| crate::trace::ftrace::event_by_id(record.event_id))
+        }
+        #[cfg(not(feature = "debug-active"))]
+        {
+            None
+        }
+    });
     let Some(event) = event else {
         return String::new();
     };
+    // The ftrace function/function_graph tracers render their own line
+    // shapes (the reference's `func <- caller` / graph tree forms —
+    // NOT the `name: args` event shape).
+    #[cfg(feature = "debug-active")]
+    if crate::trace::ftrace::owns(record.event_id) {
+        return crate::trace::ftrace::render_record(record);
+    }
+    // The dynamic kprobe events render `(sym) name=val ...` off their
+    // probe spec (dyn_fmt is a placeholder — the spec lives on the
+    // probe entry).
+    #[cfg(feature = "debug-active")]
+    if record.event_id >= crate::trace::kprobe::DYN_ID_BASE {
+        return crate::trace::kprobe::render_record(event, &record.args);
+    }
     // The TASK-PID column: 16-wide right-aligned comm (the idle task
     // shows <idle>), '-', 7-wide left-aligned pid.
     let comm = if record.pid == 0 {

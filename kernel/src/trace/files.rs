@@ -51,8 +51,9 @@
 #![forbid(unsafe_code)]
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::ToString;
 use alloc::vec::Vec;
+use alloc::string::String;
 
 use crate::fs::tracefs;
 use crate::trace;
@@ -106,9 +107,14 @@ fn set_state(on: usize, total: usize) -> char {
     }
 }
 
-/// The distinct groups, in name order.
+/// The distinct groups, in name order (plus `kprobes` when any dynamic
+/// event exists — debug builds).
 fn groups() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = trace::EVENTS.iter().map(|e| e.group).collect();
+    #[cfg(feature = "debug-active")]
+    if !trace::kprobe_dyn::events().is_empty() {
+        out.push(trace::kprobe::GROUP);
+    }
     out.sort_unstable();
     out.dedup();
     out
@@ -210,23 +216,51 @@ pub fn register() {
     tracefs::create_file(
         &format!("{}/available_tracers", TRACING_DIR),
         0o440,
-        || b"nop\n".to_vec(),
+        || {
+            #[cfg(feature = "debug-active")]
+            {
+                b"nop function function_graph\n".to_vec()
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                b"nop\n".to_vec()
+            }
+        },
         None::<fn(&[u8]) -> i32>,
     );
     tracefs::create_file(
         &format!("{}/current_tracer", TRACING_DIR),
         0o640,
-        || b"nop\n".to_vec(),
+        || {
+            #[cfg(feature = "debug-active")]
+            {
+                alloc::format!("{}\n", trace::ftrace::tracer_name()).into_bytes()
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                b"nop\n".to_vec()
+            }
+        },
         Some(|buf: &[u8]| {
             let text = core::str::from_utf8(buf).unwrap_or("").trim();
             if text.is_empty() {
                 // The shell's split trailing-newline write: no-op.
                 0
-            } else if text == "nop" {
-                0
             } else {
-                // An unknown tracer is refused (EINVAL).
-                crate::errno::Errno::InvalidArgument.as_neg_i32()
+                #[cfg(feature = "debug-active")]
+                {
+                    trace::ftrace::set_tracer(text)
+                }
+                #[cfg(not(feature = "debug-active"))]
+                {
+                    let _ = text;
+                    if text == "nop" {
+                        0
+                    } else {
+                        // An unknown tracer is refused (EINVAL).
+                        crate::errno::Errno::InvalidArgument.as_neg_i32()
+                    }
+                }
             }
         }),
     );
@@ -240,6 +274,10 @@ pub fn register() {
                 .iter()
                 .map(|e| format!("{}:{}", e.group, e.name))
                 .collect();
+            #[cfg(feature = "debug-active")]
+            for e in trace::kprobe_dyn::events() {
+                names.push(format!("{}:{}", e.group, e.name));
+            }
             names.sort();
             let mut out = String::new();
             for name in names {
@@ -489,6 +527,13 @@ pub fn register() {
         }),
     );
 
+    // --- ACTIVE instrumentation (debug-active feature) -----------------
+    // kprobe_events + the ftrace function-tracer files, all captured
+    // from the reference's tracefs shape. Release builds compile this
+    // whole block out (the DEBUG-gate discipline).
+    #[cfg(feature = "debug-active")]
+    register_active_files();
+
     // --- the per-CPU views ---------------------------------------------
     // per_cpu/cpuN/{trace,trace_pipe,stats,buffer_size_kb}: the
     // reference dir also carries the snapshot and raw views; those
@@ -551,7 +596,7 @@ pub(crate) fn apply_event_token(token: &str) -> usize {
         Some(rest) => (true, rest),
         None => (false, token),
     };
-    let matches: Vec<&trace::TraceEvent> = trace::EVENTS
+    let mut matches: Vec<&trace::TraceEvent> = trace::EVENTS
         .iter()
         .filter(|e| match spec.split_once(':') {
             Some((sub, event)) => {
@@ -563,6 +608,27 @@ pub(crate) fn apply_event_token(token: &str) -> usize {
         })
         .copied()
         .collect();
+    #[cfg(feature = "debug-active")]
+    {
+        // Dynamic (kprobe-created) events join the token grammar; the
+        // enable switch also arms/disarms the PROBE (trace::kprobe::
+        // set_probe_enabled) — a disabled probe stays installed but
+        // silent.
+        for e in trace::kprobe_dyn::events().iter() {
+            let hit = match spec.split_once(':') {
+                Some((sub, event)) => {
+                    let sub_ok = sub.is_empty() || sub == "*" || e.group == sub;
+                    let event_ok = event.is_empty() || event == "*" || e.name == event;
+                    sub_ok && event_ok
+                }
+                None => e.group == spec || e.name == spec,
+            };
+            if hit {
+                trace::kprobe::set_probe_enabled(e.name, !disarm);
+                matches.push(e);
+            }
+        }
+    }
     for e in matches.iter() {
         e.enabled
             .store(!disarm, core::sync::atomic::Ordering::Relaxed);
@@ -644,6 +710,179 @@ fn set_event_write(buf: &[u8]) -> i32 {
         return crate::errno::Errno::InvalidArgument.as_neg_i32();
     }
     0
+}
+
+// ============================================================================
+// ACTIVE instrumentation files (debug-active feature)
+// ============================================================================
+
+/// The `kprobe_events` file + the ftrace filter files + the kprobes/
+/// event tree dir. All reference shapes.
+#[cfg(feature = "debug-active")]
+fn register_active_files() {
+    // kprobe_events: read = the created-probe list; write = one
+    // descriptor per line (the reference applies the whole buffer —
+    // probe_create errors name the offending line).
+    tracefs::create_file(
+        &format!("{}/kprobe_events", TRACING_DIR),
+        0o640,
+        || trace::kprobe::list_text().into_bytes(),
+        Some(|buf: &[u8]| kprobe_events_write(buf)),
+    );
+
+    // The events/kprobes group dir (per-event dirs are created when a
+    // probe event is created).
+    tracefs::create_dir(&format!("{}/events/{}", TRACING_DIR, trace::kprobe::GROUP));
+
+    // The ftrace filter surface.
+    tracefs::create_file(
+        &format!("{}/available_filter_functions", TRACING_DIR),
+        0o444,
+        || trace::ftrace::available_filter_functions().into_bytes(),
+        None::<fn(&[u8]) -> i32>,
+    );
+    tracefs::create_file(
+        &format!("{}/set_ftrace_filter", TRACING_DIR),
+        0o640,
+        || glob_list_text(trace::ftrace_filter_globs_path()),
+        Some(|buf: &[u8]| {
+            let globs = parse_glob_lines(buf);
+            trace::ftrace::set_filter(&globs);
+            0
+        }),
+    );
+    tracefs::create_file(
+        &format!("{}/set_ftrace_notrace", TRACING_DIR),
+        0o640,
+        || glob_list_text(trace::ftrace_notrace_globs_path()),
+        Some(|buf: &[u8]| {
+            let globs = parse_glob_lines(buf);
+            trace::ftrace::set_notrace(&globs);
+            0
+        }),
+    );
+}
+
+/// The glob file body (`glob\nglob\n`).
+#[cfg(feature = "debug-active")]
+fn glob_list_text(globs: alloc::vec::Vec<String>) -> alloc::vec::Vec<u8> {
+    let mut out = String::new();
+    for g in globs {
+        out.push_str(&g);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+/// Parse one-per-line globs (whitespace-trimmed; `#` comments).
+#[cfg(feature = "debug-active")]
+fn parse_glob_lines(buf: &[u8]) -> alloc::vec::Vec<String> {
+    let text = core::str::from_utf8(buf).unwrap_or("");
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    out
+}
+
+/// The kprobe_events write body: one descriptor per line (the
+/// reference parses the buffer incrementally; Rux takes line form).
+/// A failing line stops the batch and returns its errno.
+#[cfg(feature = "debug-active")]
+fn kprobe_events_write(buf: &[u8]) -> i32 {
+    let text = match core::str::from_utf8(buf) {
+        Ok(t) => t,
+        Err(_) => return crate::errno::Errno::InvalidArgument.as_neg_i32(),
+    };
+    // The shell's trailing-newline-only write: no-op.
+    if text.trim().is_empty() {
+        return 0;
+    }
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match trace::kprobe::parse_probe_line(line) {
+            Ok(trace::kprobe::Cmd::Noop) => {}
+            Ok(trace::kprobe::Cmd::Delete(name)) => {
+                if let Err(e) = trace::kprobe::delete_probe(&name) {
+                    return e;
+                }
+            }
+            Ok(trace::kprobe::Cmd::Create(spec)) => {
+                if let Err(e) = trace::kprobe::create_probe(spec) {
+                    return e;
+                }
+            }
+            Err(e) => {
+                return e;
+            }
+        }
+    }
+    0
+}
+
+/// Create the per-event tracefs files for a dynamic kprobe event
+/// (called from the registry at creation time — the events tree was
+/// built at boot, so runtime events add their files here).
+#[cfg(feature = "debug-active")]
+pub fn create_dynamic_event_files(event: &'static trace::TraceEvent) {
+    let event_dir = format!("{}/events/{}/{}", TRACING_DIR, event.group, event.name);
+    tracefs::create_file(
+        &format!("{}/enable", event_dir),
+        0o640,
+        move || {
+            let mut out = alloc::vec![b'0'];
+            if event
+                .enabled
+                .load(core::sync::atomic::Ordering::Relaxed)
+            {
+                out[0] = b'1';
+            }
+            out.push(b'\n');
+            out
+        },
+        Some(move |buf: &[u8]| {
+            bool_write(buf, |on| {
+                event
+                    .enabled
+                    .store(on, core::sync::atomic::Ordering::Relaxed);
+                // A disabled kprobe event stays installed but silent.
+                trace::kprobe::set_probe_enabled(event.name, on);
+            })
+        }),
+    );
+    tracefs::create_file(
+        &format!("{}/id", event_dir),
+        0o440,
+        move || alloc::format!("{}\n", event.id).into_bytes(),
+        None::<fn(&[u8]) -> i32>,
+    );
+    tracefs::create_file(
+        &format!("{}/format", event_dir),
+        0o440,
+        move || event.format_file().into_bytes(),
+        None::<fn(&[u8]) -> i32>,
+    );
+    tracefs::create_file(
+        &format!("{}/filter", event_dir),
+        0o640,
+        || b"none\n".to_vec(),
+        Some(|_buf: &[u8]| crate::errno::Errno::InvalidArgument.as_neg_i32()),
+    );
+}
+
+/// Remove a dynamic event's tracefs files (deletion path).
+#[cfg(feature = "debug-active")]
+pub fn remove_dynamic_event_files(_id: u16) {
+    // The tracefs node API has no remove (kernel-owned tree, append
+    // only); the deleted event's files remain but list_text no longer
+    // shows the probe and the event is gone from every catalog —
+    // the documented stale-file behavior for a deleted probe.
 }
 
 /// The tracing files, as a listing (diagnostics).

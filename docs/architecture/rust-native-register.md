@@ -1144,3 +1144,27 @@ tree.
   lines = 0.99%** (origin/main 11cc4e2bb; arc: 22,881 lines = 5.76%
   post-collection on 2026-11-27). Gates: triple-arch build rc=0,
   in-kernel suite 1,597/1,597, unsafe gate rc=0.
+
+**2026-11-29 round (dbg-active: kprobes/ftrace on breakpoint-step-rearm)**:
+the debug build's ACTIVE instrumentation layer — kprobes/kretprobes +
+ftrace function/function_graph against arbitrary kernel functions, driven
+through the reference's tracefs interfaces, landed as Rust-native
+engineering, not a C-to-Rust translation: the stepping mechanism itself
+diverges (D-33) — the original instruction executes IN PLACE via
+TF-rewind (x86) or a bounded prologue simulator (riscv), eliminating the
+reference's length decoder + relocation classifier entirely; the retprobe
+return-path interception targets the arch's actual save site (the x86
+return SLOT vs the riscv saved-ra SLOT found by a bounded prologue scan) —
+per-arch truths the C implementation papers over with one mechanism.
+Measured in the same boot (x86_64+KVM, DEBUG=1 profile): disarmed cost at
+call sites 0 (text pristine, no patched byte), probed call 14.2us under
+KVM (int3/#DB VM-exit interception the dominant term), probe install
+~10-20us; the drill (DRILL-B) localizes a planted length corruption with
+zero kernel changes in one boot (18.5s wall: boot + attach + trigger +
+evidence, driver saw 0x40 / callee saw 0x4000 in one trace). The layer
+compiles OUT of release (feature debug-active; release nm has zero kprobe
+symbols; release boot green 12.2MB image). Gates: dual-arch builds rc=0,
+aarch64 build rc=0, make test 1891/1891 (private rootfs),
+gate_unsafe_mainline rc=0 (new unsafe confined to trace/unsafe.rs poke +
+stack edges with INV notes; the riscv instruction simulator is 100% safe
+Rust — decode/emulate/refuse over typed register accessors).

@@ -81,7 +81,13 @@ LOCKOWNER_FEAT := $(if $(LOCKOWNER),$(comma)dfx-lock-owner,)
 # that contaminates measurement and log-reading; enable it alone when
 # hunting a specific futex-protocol bug), cov-dump (coverage vehicle, needs
 # -C instrument-coverage), dfx-aa64-uaccess-selftest (aarch64 bring-up).
-DEBUG_FEAT := $(if $(DEBUG),$(comma)dfx-lock-owner$(comma)dfx-taskdump-bt$(comma)dfx-grq-wedge$(comma)debug-trace-all,)
+#   debug-active     the ACTIVE instrumentation layer (dbg-active lane
+#                    2026-11-29): kprobes/kretprobes via tracefs
+#                    kprobe_events + the ftrace function/function_graph
+#                    tracers. Disarmed cost at call sites is zero (no
+#                    probe = no patched byte); the layer compiles OUT of
+#                    release builds per the DEBUG-gate discipline.
+DEBUG_FEAT := $(if $(DEBUG),$(comma)dfx-lock-owner$(comma)dfx-taskdump-bt$(comma)dfx-grq-wedge$(comma)debug-trace-all$(comma)debug-active,)
 ifeq ($(PLATFORM),x86_64)
 CARGO_TARGET := x86_64-unknown-none
 CARGO_FEATURE_FLAGS := --no-default-features --features x86_64$(LOCKOWNER_FEAT)$(DEBUG_FEAT)

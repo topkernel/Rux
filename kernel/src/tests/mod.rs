@@ -198,6 +198,8 @@ pub mod procfs;
 #[cfg(feature = "unit-test")]
 pub mod procfs_all;
 #[cfg(feature = "unit-test")]
+pub mod kprobe_all;
+#[cfg(feature = "unit-test")]
 pub mod kernel_misc;
 #[cfg(feature = "unit-test")]
 pub mod vfs_edges;
@@ -484,6 +486,11 @@ pub fn run_all_tests() {
     // sysrq/sysctl render paths — the renderers that previously sat at
     // 0% because no suite or userspace test ever opened their files.
     procfs_all::test_procfs_all();
+
+    // ACTIVE instrumentation self-test (dbg-active lane): the kprobe/
+    // kretprobe breakpoint-step-rearm engines against a dedicated
+    // target function — hit, arg capture, re-arm, kretprobe relay.
+    kprobe_all::test_kprobe_all();
 
     // tmpfs group (kernel/src/tests/tmpfs.rs): page store, truncate
     // tails, dir ops, and the mount-option page budget. Formerly an

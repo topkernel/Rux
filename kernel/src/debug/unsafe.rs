@@ -826,4 +826,3 @@ pub(crate) fn kernel_text_range_raw() -> (u64, u64) {
     // SAFETY: INV-FOR-2 — address-taking of linker symbols only.
     unsafe { (&_stext as *const u8 as u64, &_etext as *const u8 as u64) }
 }
-

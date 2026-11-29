@@ -575,7 +575,13 @@ pub(crate) fn sigill_mapping_forensics(pid: usize, epc: usize) {
 pub(crate) 
 fn handle_breakpoint(regs: &mut PtRegs) {
 
-
+                                        // ACTIVE instrumentation (debug builds): a kernel-mode ebreak that
+                                        // belongs to a probe — record + simulate + rearm (the riscv
+                                        // engine has no supervisor single-step).
+                                        #[cfg(feature = "debug-active")]
+                                        if !regs.user_mode() && crate::trace::kprobe::dispatch_ebreak(regs) {
+                                            return;
+                                        }
                                         if regs.user_mode() {
                                             // gdmr28/r29 bring-up instrumentation (temporary, REMOVE before
                                             // merge): an untraced user ebreak is a silent SIGTRAP death
