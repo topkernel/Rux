@@ -136,6 +136,20 @@ pub fn slab_header_cache_idx(addr: usize) -> u8 {
     unsafe { (*(addr as *const super::slab::SlabHeader)).cache_idx }
 }
 
+/// Copy-out snapshot of a slab page header (INV-MM-4 probe arm: the
+/// read-only forensic twin of `buddy_meta_snapshot` — plain Copy integer
+/// loads of the cache/object-size/total fields, worst case a torn value,
+/// filtered by the caller's sanity checks; same tolerance as
+/// small_alloc::object_span). No locks taken: callable from any
+/// diagnostic context.
+#[inline]
+pub fn slab_header_probe(addr: usize) -> (u8, u16, u16) {
+    // SAFETY: INV-MM-4 probe arm — in-region page-aligned header read;
+    // plain Copy loads, torn-tolerant (diagnostic contract).
+    let h = unsafe { &*(addr as *const super::slab::SlabHeader) };
+    (h.cache_idx, h.object_size, h.total_objects)
+}
+
 /// One-time boot write of the SlabPages cell (INV-MM-4 init arm: called
 /// once before secondary CPUs start, before any kmalloc/kfree).
 #[inline]

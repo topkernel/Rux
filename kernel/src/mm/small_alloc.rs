@@ -70,6 +70,62 @@ const STATE_FULL: u8 = 2; // no free objects (or being reclaimed), unlinked
 
 const HDR_MAGIC: u16 = 0x5142;
 
+// ---------------------------------------------------------------------------
+// Lying-slot guard (heapaudit lane, 2026-11-29): one IN-USE bit per small
+// object, out-of-band. The page freelist could not tell a live slot from a
+// free one, so a double free of a valid slot on a partially-free page was
+// accepted silently (documented: "corrupt the page freelist exactly as
+// they did before ... the magazine only defers the moment") — the double
+// link cycles the freelist and two allocations get THE SAME SLOT (the
+// overlapping-allocation face of the OH btree-node corruption family).
+// The bit closes both transitions under the class lock that already
+// serializes them:
+//   alloc_locked: bit must be CLEAR, then set (set = freelist handed out
+//     a live slot -> retire the page like the corrupt-freelist arm);
+//   flush_batch: bit must be SET, then clear (clear = double/foreign free
+//     -> refuse, consume, taint, count).
+// Magazine fast paths NEVER touch the bits (the deferred free keeps the
+// bit set until its flush — which is exactly what makes the deferred
+// double free refuse at flush time). Bounded: pages are capped at
+// GUARD_MAX_PAGES (64 MiB of slab pages — the OH boot's live small-object
+// set is ~21 MiB); a heap page index beyond the cap degrades to the
+// old behavior, counted by GUARD_SKIPPED. 1 MiB of .bss.
+// ---------------------------------------------------------------------------
+const GUARD_MAX_PAGES: usize = 16384;
+const GUARD_WORDS: usize = 8; // ceil(510/64)
+static IN_USE_BITS: [AtomicU64; GUARD_MAX_PAGES * GUARD_WORDS] =
+    [const { AtomicU64::new(0) }; GUARD_MAX_PAGES * GUARD_WORDS];
+/// Double/foreign-free refuses (the lying-slot producer count).
+pub static GUARD_REFUSED: AtomicUsize = AtomicUsize::new(0);
+/// Freelist-handed-out-a-live-slot events at alloc (page retired).
+pub static GUARD_ALLOC_COLLIDE: AtomicUsize = AtomicUsize::new(0);
+/// Ops on pages beyond the guard cap (guard inactive for them).
+pub static GUARD_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// (word, mask) for (heap page index, object slot index); None when the
+/// page lies beyond the guard table.
+#[inline]
+fn guard_word_bit(pi: usize, obj_idx: usize) -> Option<(usize, u64)> {
+    if pi >= GUARD_MAX_PAGES || obj_idx >= GUARD_WORDS * 64 {
+        return None;
+    }
+    Some((pi * GUARD_WORDS + obj_idx / 64, 1u64 << (obj_idx % 64)))
+}
+
+/// Clear one page's in-use bits (page create, under the class lock; the
+/// page may be recycled from a previous slab life).
+#[inline]
+fn guard_clear_page(pi: usize) {
+    if pi >= GUARD_MAX_PAGES {
+        return;
+    }
+    let mut k = 0;
+    while k < GUARD_WORDS {
+        IN_USE_BITS[pi * GUARD_WORDS + k].store(0, Ordering::Relaxed);
+        k += 1;
+    }
+}
+
 /// In-page header (16 bytes) at the start of every slab page.
 #[repr(C)]
 pub(super) struct PageHdr {
@@ -493,6 +549,27 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
             cur = next;
             continue;
         }
+        // Lying-slot guard, alloc arm: the slot must have been FREE (bit
+        // clear). A set bit = the freelist handed out a LIVE slot (cycle —
+        // the overlap producer): retire the page like the corrupt arm.
+        let pi_cur = cur as usize;
+        if let Some((w, m)) = guard_word_bit(pi_cur, obj) {
+            if IN_USE_BITS[w].fetch_or(m, Ordering::Relaxed) & m != 0 {
+                GUARD_ALLOC_COLLIDE.fetch_add(1, Ordering::Relaxed);
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                hdr.state = STATE_FULL;
+                let next = hdr.next_page;
+                if prev == 0 {
+                    cache.head.store(next as usize, Ordering::Relaxed);
+                } else {
+                    hdr_of(heap_start + prev as usize * PAGE_SIZE).next_page = next;
+                }
+                cur = next;
+                continue;
+            }
+        } else {
+            GUARD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
         let ptr = page_addr + fo + obj * s;
         let next_free = super::edges::sa_read_u16(ptr) as usize;
         hdr.free_head = if next_free >= objs_per_page as usize { 0xFFFF } else { next_free as u16 };
@@ -517,6 +594,8 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
     }
     bmp_set(page, heap_start);
     let pi = ((page - heap_start) / PAGE_SIZE) as u32;
+    // Lying-slot guard: fresh page — every slot starts FREE.
+    guard_clear_page(pi as usize);
     let hdr = hdr_of(page);
     hdr.magic = HDR_MAGIC;
     hdr.cls = ci as u8;
@@ -535,6 +614,12 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
     }
     // Serve object 0.
     let ptr = page + fo;
+    // Lying-slot guard, alloc arm (object 0 of the fresh page).
+    if let Some((w, m)) = guard_word_bit(pi as usize, 0) {
+        IN_USE_BITS[w].fetch_or(m, Ordering::Relaxed);
+    } else {
+        GUARD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
     let hdr = hdr_of(page);
     let next_free = super::edges::sa_read_u16(ptr) as usize;
     hdr.free_head = if next_free >= objs_per_page as usize { 0xFFFF } else { next_free as u16 };
@@ -747,6 +832,23 @@ fn flush_batch(entries: &[usize], ci: usize, heap_start: usize) {
             // buddy-free).
             crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
             continue;
+        }
+        // Lying-slot guard, free arm: the slot must currently be LIVE
+        // (bit set — a magazine-resident deferred free keeps its bit set
+        // until this flush). A clear bit = double/foreign free of a slot
+        // already on the freelist: linking it again would cycle the
+        // freelist and hand the slot to a second owner. Refuse, consume,
+        // taint, count.
+        let pi_f = ((page - heap_start) / PAGE_SIZE) as usize;
+        let obj_f = off / s;
+        if let Some((w, m)) = guard_word_bit(pi_f, obj_f) {
+            if IN_USE_BITS[w].fetch_and(!m, Ordering::Relaxed) & m == 0 {
+                GUARD_REFUSED.fetch_add(1, Ordering::Relaxed);
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                continue;
+            }
+        } else {
+            GUARD_SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         super::edges::sa_write_u16(addr, hdr.free_head);
         hdr.free_head = (off / s) as u16;
