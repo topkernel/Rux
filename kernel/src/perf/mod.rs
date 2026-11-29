@@ -186,7 +186,7 @@ const PERF_CONTEXT_KERNEL: u64 = u64::MAX - 127;
 
 /// Max frames per user callchain (reference perf_max_stack default 32
 /// for hiperf's use; bounded so the softirq walk stays cheap).
-const MAX_CALLCHAIN: usize = 32;
+pub(crate) const MAX_CALLCHAIN: usize = 32;
 
 /// perf_event_ioctls — _IO('$', n) family + sized variants.
 const IOC_ENABLE: u32 = 0x2400;
@@ -381,6 +381,17 @@ pub fn note_tick_fp(pc: u64, mode: u8, tid: u32, fp: u64, tgid: u32) {
 /// run every tick so the stash gets charged)?
 pub fn any_armed() -> bool {
     ARMED.load(Ordering::Acquire) > 0
+}
+
+/// bootsample arming bumps: with no userspace event open, ARMED would
+/// stay 0 and the tick-dep gate would let nohz stop the ticks the
+/// boot-window sampler records with. One bump per CPU at arm, mirrored
+/// drop at window end (debug/bootsample.rs).
+pub fn boot_arm_bump() {
+    ARMED.fetch_add(1, Ordering::AcqRel);
+}
+pub fn boot_arm_drop() {
+    ARMED.fetch_sub(1, Ordering::Release);
 }
 
 // ==================== Event + registry ====================
@@ -889,7 +900,7 @@ fn now_ns() -> u64 {
 /// exception-table copy (fault-safe); runs in softirq on the CPU that
 /// took the tick, where the interrupted task is still current — the
 /// TID check in `softirq_tick` guards the rare switch-in-between.
-fn user_callchain(fp: u64, out: &mut [u64; MAX_CALLCHAIN]) -> usize {
+pub(crate) fn user_callchain(fp: u64, out: &mut [u64; MAX_CALLCHAIN]) -> usize {
     let mut n = 0;
     out[n] = PERF_CONTEXT_USER;
     n += 1;
@@ -931,7 +942,7 @@ fn user_callchain(fp: u64, out: &mut [u64; MAX_CALLCHAIN]) -> usize {
 /// 8-aligned, kernel VA range, strictly ascending, sane gap; a frame
 /// counts only when its return address symbolizes inside the kernel
 /// (ksyms lookup is the text-range authority on every arch).
-fn kernel_callchain(fp: u64, out: &mut [u64; MAX_CALLCHAIN]) -> usize {
+pub(crate) fn kernel_callchain(fp: u64, out: &mut [u64; MAX_CALLCHAIN]) -> usize {
     let mut n = 0;
     out[n] = PERF_CONTEXT_KERNEL;
     n += 1;
@@ -1050,6 +1061,17 @@ pub fn softirq_tick() {
     for p in to_wake {
         // Registry edge lives in the audited unsafe.rs (INV-PERF-EVENTREF-1).
         edges::event_wake_all(p);
+    }
+    // bootsample (debug/bootsample.rs, cmdline perfsample=<s>): while a
+    // boot-window recording is live, every tick charge is also one
+    // bootsample record — independent of any userspace event, the dump
+    // is written kernel-side at the window end.
+    if crate::debug::bootsample::recording() {
+        let walk = |fp: u64, out: &mut [u64; MAX_CALLCHAIN]| match mode {
+            MODE_USER => user_callchain(fp, out),
+            _ => kernel_callchain(fp, out),
+        };
+        crate::debug::bootsample::on_charge(pc, fp, mode, tid, tgid, &walk);
     }
 }
 
