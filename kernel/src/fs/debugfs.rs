@@ -220,10 +220,24 @@ static GLOBAL_MOUNT: core::sync::atomic::AtomicPtr<VfsMount> =
 /// Mount callback used by the filesystem registry (userspace
 /// `mount("debugfs", ...)`). The boot path mounts the instance directly,
 /// like sysfs and procfs do.
+///
+/// (vfs-alias lane) Single-instance filesystem: every mount of the type
+/// reuses the boot instance's superblock (reference debugfs is a global
+/// singleton — a second `mount -t debugfs` at a different target mounts
+/// the SAME tree, it does not mint a fresh one; ours used to answer a
+/// new sb wrapper, which would have exposed an empty, independently
+/// instantiated tree at that target).
 /// SAFETY: FsContext is a valid VFS mount callback argument.
 fn debugfs_mount_cb(
     _fs_context: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<*mut SuperBlock, i32> {
+    let existing = GLOBAL_SB.load(Ordering::Acquire);
+    if !existing.is_null() {
+        // SAFETY: stored by init_debugfs from a Box with boot lifetime
+        // (never freed — kill_sb is a no-op); same base-pointer
+        // convention as the cold path below (sb is the first field).
+        return Ok(existing as *mut SuperBlock);
+    }
     let root = debugfs_root().ok_or(errno::Errno::InvalidArgument.as_neg_i32())?;
     let sb = Box::new(DebugFsSuperBlock {
         sb: SuperBlock::new(4096, DEBUGFS_MAGIC),
@@ -299,6 +313,11 @@ pub fn mount_debugfs() -> Result<(), i32> {
 }
 
 /// Root inode for the mounted debugfs instance.
+///
+/// (vfs-alias lane) SINGLE-SUPERBLOCK semantics, matching the reference:
+/// every mount shares ONE inode set (see tracefs::create_root_inode for
+/// the full alias-split rationale; debugfs mounts through the same
+/// vfs_mount path and would instantiate a fresh root per mount).
 pub fn create_root_inode() -> Arc<Inode> {
     let root = match debugfs_root() {
         Some(r) => r,
@@ -309,12 +328,39 @@ pub fn create_root_inode() -> Arc<Inode> {
             return Arc::new(inode);
         }
     };
-    let entry = Box::new(DebugFsEntryData { node: root });
-    let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
-    inode.fs_id = FS_ID_DEBUGFS;
-    inode.ops = Some(&DEBUGFS_INODE_OPS);
-    inode.private_data = Some(Box::into_raw(entry) as *mut u8);
-    Arc::new(inode)
+    inode_singleton(1, || {
+        let entry = Box::new(DebugFsEntryData { node: root });
+        let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
+        inode.fs_id = FS_ID_DEBUGFS;
+        inode.ops = Some(&DEBUGFS_INODE_OPS);
+        inode.private_data = Some(Box::into_raw(entry) as *mut u8);
+        inode
+    })
+}
+
+/// (vfs-alias lane) The per-instance inode singleton table: (ino ->
+/// Arc<Inode>), ONE Inode object per debugfs node for ALL mounts —
+/// same shape and rationale as tracefs::INODE_TABLE (see its comment;
+/// debugfs has no iattr overrides, but the dual-object window and the
+/// (ino, fs_id) icache collision are identical).
+static INODE_TABLE: Spinlock<BTreeMap<u64, Arc<Inode>>> = Spinlock::new(BTreeMap::new());
+
+/// Get or create the singleton Inode for `ino` (see
+/// tracefs::inode_singleton for the race-adopt contract).
+fn inode_singleton<F: FnOnce() -> Inode>(ino: u64, build: F) -> Arc<Inode> {
+    {
+        let table = INODE_TABLE.lock();
+        if let Some(existing) = table.get(&ino) {
+            return existing.clone();
+        }
+    }
+    let fresh = Arc::new(build());
+    let mut table = INODE_TABLE.lock();
+    if let Some(existing) = table.get(&ino) {
+        return existing.clone();
+    }
+    table.insert(ino, fresh.clone());
+    fresh
 }
 
 // ============================================================================
@@ -354,24 +400,29 @@ fn debugfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 }
 
 /// debugfs iget: instantiate the VFS Inode for a resolved child.
+///
+/// (vfs-alias lane) Singleton discipline: the node's inode lives ONCE
+/// in INODE_TABLE for all mounts (see tracefs_iget; key = the NODE's
+/// ino, authoritative).
 /// SAFETY: VFS callback contract.
-fn debugfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
+fn debugfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
     let parent_entry = entry_of(parent).ok_or(errno::Errno::NotADirectory)?;
     let node = resolve_child(&parent_entry.node, name)
         .ok_or(errno::Errno::NoSuchFileOrDirectory)?;
 
-    let mode = if node.is_dir {
-        InodeMode::new(InodeMode::S_IFDIR | 0o755)
-    } else {
-        InodeMode::new(InodeMode::S_IFREG | node.mode)
-    };
-
-    let entry = Box::new(DebugFsEntryData { node });
-    let mut inode = Inode::new(ino, mode);
-    inode.fs_id = FS_ID_DEBUGFS;
-    inode.ops = Some(&DEBUGFS_INODE_OPS);
-    inode.private_data = Some(Box::into_raw(entry) as *mut u8);
-    Ok(Arc::new(inode))
+    Ok(inode_singleton(node.ino, || {
+        let mode = if node.is_dir {
+            InodeMode::new(InodeMode::S_IFDIR | 0o755)
+        } else {
+            InodeMode::new(InodeMode::S_IFREG | node.mode)
+        };
+        let entry = Box::new(DebugFsEntryData { node: node.clone() });
+        let mut inode = Inode::new(node.ino, mode);
+        inode.fs_id = FS_ID_DEBUGFS;
+        inode.ops = Some(&DEBUGFS_INODE_OPS);
+        inode.private_data = Some(Box::into_raw(entry) as *mut u8);
+        inode
+    }))
 }
 
 /// debugfs getattr.
