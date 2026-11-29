@@ -234,23 +234,80 @@ extern "C" fn dump_thread_fn(_arg: *mut core::ffi::c_void) -> i32 {
 
 fn dump_write(blob: &[u8]) -> bool {
     let Some(fs_ptr) = crate::fs::ext4::get_ext4_fs() else {
+        crate::println!("BOOTSAMPLE diag: no global ext4 fs");
         return false;
     };
     if fs_ptr.is_null() {
         return false;
     }
     let fs = crate::fs::edges::static_ref_unchecked(fs_ptr as *mut crate::fs::ext4::Ext4FileSystem);
-    let ino = match fs.lookup_path(DUMP_PATH) {
-        Ok((ino, _inode)) => ino,
-        Err(_) => {
-            match crate::fs::ext4::create_file(DUMP_PATH, 0o644) {
-                Ok(vfs_inode) => vfs_inode.ino as u32,
-                Err(_) => return false,
-            }
+    crate::println!(
+        "BOOTSAMPLE diag: fs instance = {:#x} blob={}B",
+        fs_ptr as usize,
+        blob.len()
+    );
+    // Path identity probe: the guest's /data is the data image's ROOT,
+    // so the in-fs path is /perf.data; the legacy /data/perf.data shape
+    // is probed too so the first diagnostic boot settles the question.
+    for path in ["/perf.data", "/data/perf.data"] {
+        match fs.lookup_path(path) {
+            Ok((ino, inode)) => crate::println!(
+                "BOOTSAMPLE diag: lookup {} -> ino={} size={}",
+                path,
+                ino,
+                inode.get_size()
+            ),
+            Err(e) => crate::println!("BOOTSAMPLE diag: lookup {} -> err={}", path, e),
         }
-    };
-    let n = crate::fs::ext4::file::ext4_kernel_write_at(fs, ino, 0, blob);
-    n > 0
+    }
+    // Chunked write with explicit yields between chunks: a multi-MB
+    // ext4 write holds the CPU for whole RCU grace periods and the
+    // fdreap sleepy grace stalls around it (observed as RCU-GP-BOUND
+    // storms for seconds after the wake). Each chunk boundary is an
+    // explicit quiescent point — the kthread switches out, the grace
+    // period completes, the write keeps flowing. Preferred in-fs path
+    // first, legacy fallback second.
+    for path in ["/perf.data", "/data/perf.data"] {
+        let ino = match fs.lookup_path(path) {
+            Ok((ino, _inode)) => ino,
+            Err(_) => match crate::fs::ext4::create_file(path, 0o644) {
+                Ok(vfs_inode) => {
+                    crate::println!("BOOTSAMPLE diag: created {}", path);
+                    vfs_inode.ino as u32
+                }
+                Err(e) => {
+                    crate::println!("BOOTSAMPLE diag: create {} -> err={}", path, e);
+                    continue;
+                }
+            },
+        };
+        const CHUNK: usize = 64 * 1024;
+        let mut off = 0usize;
+        let mut written = 0usize;
+        let mut failed = false;
+        while off < blob.len() {
+            let end = (off + CHUNK).min(blob.len());
+            let n = crate::fs::ext4::file::ext4_kernel_write_at(
+                fs,
+                ino,
+                off as u64,
+                &blob[off..end],
+            );
+            if n <= 0 {
+                crate::println!("BOOTSAMPLE diag: write {} chunk at {} failed", path, off);
+                failed = true;
+                break;
+            }
+            written += n as usize;
+            off += n as usize;
+            crate::sched::yield_cpu();
+        }
+        crate::println!("BOOTSAMPLE diag: write {} -> {} B", path, written);
+        if written > 0 && !failed {
+            return true;
+        }
+    }
+    false
 }
 
 const DUMP_PATH: &str = "/data/perf.data";
