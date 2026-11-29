@@ -3843,6 +3843,13 @@ fn render_record(record: &TraceRecord) -> String {
     if crate::trace::ftrace::owns(record.event_id) {
         return crate::trace::ftrace::render_record(record);
     }
+    // The dynamic kprobe events render `(sym) name=val ...` off their
+    // probe spec (dyn_fmt is a placeholder — the spec lives on the
+    // probe entry).
+    #[cfg(feature = "debug-active")]
+    if record.event_id >= crate::trace::kprobe::DYN_ID_BASE {
+        return crate::trace::kprobe::render_record(event, &record.args);
+    }
     // The TASK-PID column: 16-wide right-aligned comm (the idle task
     // shows <idle>), '-', 7-wide left-aligned pid.
     let comm = if record.pid == 0 {

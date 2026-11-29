@@ -161,6 +161,24 @@ mod active {
         assert_eq!(kprobe::create_probe(spec), Err(-22));
         // The event is in the dynamic registry.
         assert!(trace::dyn_event_by_id(id).is_some());
+        // The tracefs per-event files exist in the tree (the guest
+        // reads them through the alias mount).
+        let root = crate::fs::tracefs::tracefs_root().expect("tracefs root");
+        let tree_has = |names: &[&str]| -> bool {
+            let mut cur = root.clone();
+            for n in names {
+                let child = cur.children.lock().get(*n).cloned();
+                match child {
+                    Some(c) => cur = c,
+                    None => return false,
+                }
+            }
+            true
+        };
+        assert!(
+            tree_has(&["events", "kprobes", "life", "enable"]),
+            "the dynamic event's tracefs files must exist"
+        );
         // Delete.
         kprobe::delete_probe("life").expect("delete probe");
         // The event is gone; a stale id lookup misses.

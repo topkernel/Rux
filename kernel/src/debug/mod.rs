@@ -63,6 +63,11 @@ pub mod taskdump;
 /// raw accesses join the same INV families here.
 #[path = "unsafe.rs"]
 pub mod forensics_edges;
+
+/// bugdrill (debug-active only): the synthetic planted bug + bench
+/// target for the ACTIVE-instrumentation drill — see debug/bugdrill.rs.
+#[cfg(feature = "debug-active")]
+pub mod bugdrill;
 pub mod memwatch;
 /// Full physical-accounting ledger (fake-OOM family): census + counters
 /// reconciliation, triggered at the OOM moment and via the UART magic.
@@ -150,6 +155,11 @@ pub fn init() {
     // filter files are published by files::register).
     #[cfg(feature = "debug-active")]
     crate::trace::active_init();
+
+    // The planted-bug trigger (debug-active feature): /sys/kernel/
+    // debug/ruxdbg/bugdrill — inert at boot.
+    #[cfg(feature = "debug-active")]
+    bugdrill::register();
 
     // aarch64 bring-up probe (dfx-aa64-uaccess-selftest): exercise the
     // uaccess exception-table fault containment with a poisoned user
