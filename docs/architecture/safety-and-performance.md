@@ -347,6 +347,40 @@ rootfs), mainline unsafe gate rc=0.
 
 
 
+### Bug-class CLOSED: the packed-layer lying slot (heapaudit lane, 2026-11-29)
+
+The buddy layer has had the R9-14/R17-A per-page free-bit double-free
+tripwire since the zone OnFreelist family, but BOTH packed layers below it
+accepted a free of an already-free slot on a partially-free page silently
+(slab.rs checked only the completely-empty boundary; small_alloc.rs
+documented the hole in its own magazine block comment — "the magazine only
+defers the moment"). The freelist self-loop that results hands THE SAME
+slot to two owners: the overlapping-allocation face behind the OH
+btree-node parent-link wedges (USER_KEYRINGS leaf 144 B / internal 240 B
+both land in slab cache 256, whose page neighbors are exactly the
+129..256-byte Vec-growth population; a node's parent link is its first
+qword). Fix: out-of-band per-page IN-USE bitmaps in both layers, checked at
+both slot transitions under the existing class/cache locks (alloc arm: a
+set bit means the freelist handed out a live slot -> retire + taint +
+GUARD_ALLOC_COLLIDE; free arm: a clear bit means double/foreign free ->
+refuse + taint + GUARD_REFUSED). Magazine fast paths never touch the bits
+(zero fast-path cost); the deferred-free invariant is what makes the
+deferred double free refuse at flush time. Also closed the forensic gap
+that made the scribble-hunt face possible: the 16 MiB static slab region
+had NO span probe (every slab-resident object resolved to "no live
+allocator span") — slab_region_span() over a torn-tolerant INV-MM-4 probe
+edge is now wired into both deadlock-printer resolvers. Offline proof
+(host verify crate, no QEMU): the copied pre-fix model PROVES the overlap
+(double free -> two allocations return the same slot), the guarded model
+refuses it, and a proptested owner-oracle holds the
+slot-in-freelist<=>bit-clear invariant over random sequences — 1154/1154
+verify tests (6 new INV-HEAPAUDIT-1..6). Memory cost: ~1.25 MiB .bss of
+guard tables. Gates on this tree: x86_64 build rc=0, default-arch build
+rc=0, aarch64 rc=0, riscv64 rc=0, mainline unsafe gate rc=0; make test
+deferred to the merge gate (the OH capture owned the machine during this
+lane).
+
+
 ## 3. Performance, measured (each fast path IS a safe path)
 - lmbench, same host, same accel, both kernels under one q35+KVM rig
   (kernel e264a64b, standing table 2026-11-03): 4 rows ahead of the
