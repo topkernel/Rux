@@ -14,6 +14,8 @@
 
 #![allow(dead_code)]
 
+use alloc::string::ToString;
+
 /// The probe target: a no-mangle, never-inlined function whose args
 /// and return value are fully observable.
 #[no_mangle]
@@ -38,6 +40,7 @@ pub extern "C" fn kprobe_test_ret(a: u64) -> u64 {
 
 #[cfg(feature = "debug-active")]
 mod active {
+    use alloc::string::ToString;
     use crate::trace::kprobe::{self, Cmd};
     use crate::trace::{self, TRACE_ARGS};
     use super::{kprobe_test_ret, kprobe_test_target};
@@ -72,6 +75,10 @@ mod active {
         test_hit_and_args();
         #[cfg(not(target_arch = "aarch64"))]
         test_kretprobe();
+        #[cfg(not(target_arch = "aarch64"))]
+        test_ftrace_function();
+        #[cfg(not(target_arch = "aarch64"))]
+        test_ftrace_graph();
 
         if !tracing_was_on {
             trace::set_tracing_on(false);
@@ -210,6 +217,91 @@ mod active {
         crate::println!("test: kprobe hit+args ok");
     }
 
+    fn test_ftrace_function() {
+        // Filter to the two test targets, select the function tracer,
+        // call, and expect `func <- caller` records in the ring.
+        trace::set_tracing_on(true);
+        trace::clear();
+        let globs = alloc::vec::Vec::from([
+            "kprobe_test_target".to_string(),
+            "kprobe_test_ret".to_string(),
+        ]);
+        trace::ftrace::set_filter(&globs);
+        assert_eq!(trace::ftrace::set_tracer("function"), 0);
+        // The filter took effect (the marker registry holds the globs).
+        assert_eq!(trace::ftrace::filter_globs(), globs);
+
+        let r = kprobe_test_target(3, 4);
+        assert_eq!(r, 7);
+        let _ = kprobe_test_ret(6);
+
+        let ip = kprobe_test_target as usize as u64;
+        let ret_ip = kprobe_test_ret as usize as u64;
+        let hits = trace::snapshot().into_iter().filter(|rec| {
+            rec.event_id == trace::ftrace::FUNC_ID
+                && (rec.args[0] == ip || rec.args[0] == ret_ip)
+        });
+        let mut target_hit = false;
+        let mut caller_named = false;
+        for rec in hits {
+            target_hit = true;
+            // The caller column carries a kallsyms-resolvable address
+            // (the record captured SOMETHING on the parent slot).
+            if rec.args[1] != 0 {
+                caller_named = true;
+            }
+        }
+        assert!(target_hit, "function-trace record for the filtered target");
+        assert!(caller_named, "caller address captured");
+
+        // Back to nop: the probe bytes leave the text (the next direct
+        // call must not record).
+        assert_eq!(trace::ftrace::set_tracer("nop"), 0);
+        trace::clear();
+        let before = trace::records_buffered();
+        let _ = kprobe_test_target(1, 1);
+        assert_eq!(trace::records_buffered(), before, "nop tracer records nothing");
+
+        trace::ftrace::set_filter(&[]);
+        crate::println!("test: ftrace function tracer ok");
+    }
+
+    fn test_ftrace_graph() {
+        // function_graph on one target: the call must yield an entry
+        // record (`func() {`) and an exit record (depth + duration).
+        trace::set_tracing_on(true);
+        let globs = alloc::vec::Vec::from(["kprobe_test_ret".to_string()]);
+        trace::ftrace::set_filter(&globs);
+        assert_eq!(trace::ftrace::set_tracer("function_graph"), 0);
+        trace::clear();
+
+        let r = kprobe_test_ret(11);
+        assert_eq!(r, 33);
+
+        let ret_ip = kprobe_test_ret as usize as u64;
+        let entries = trace::snapshot().into_iter().filter(|rec| {
+            rec.event_id == trace::ftrace::GRAPH_ENTRY_ID && rec.args[0] == ret_ip
+        });
+        let exits = trace::snapshot().into_iter().filter(|rec| {
+            rec.event_id == trace::ftrace::GRAPH_EXIT_ID && rec.args[0] == ret_ip
+        });
+        let n_entry = entries.count();
+        let n_exit = exits.count();
+        assert_eq!(n_entry, 1, "one graph entry record");
+        assert_eq!(n_exit, 1, "one graph exit record");
+        // The exit carries a sane (nonzero) duration.
+        let dur = trace::snapshot()
+            .into_iter()
+            .find(|rec| rec.event_id == trace::ftrace::GRAPH_EXIT_ID)
+            .map(|rec| rec.args[2])
+            .unwrap_or(0);
+        assert!(dur > 0, "graph exit duration nonzero");
+
+        assert_eq!(trace::ftrace::set_tracer("nop"), 0);
+        trace::ftrace::set_filter(&[]);
+        crate::println!("test: ftrace function_graph ok");
+    }
+
     fn test_kretprobe() {
         let spec = parse("r:ret kprobe_test_ret arg0:x64 $retval").unwrap();
         let id = kprobe::create_probe(spec).expect("create r");
@@ -223,8 +315,22 @@ mod active {
 
         let ip = super::kprobe_test_ret as usize as u64;
         let args = find_record(id, ip).expect("kretprobe exit record");
-        assert_eq!(args[1], 9, "entry arg0 relayed");
-        assert_eq!(args[4], 27, "$retval in slot 4");
+        let (ra, ro, rp) = kprobe::dbg_ret_state();
+        if args[1] != 9 || args[4] != 27 {
+            crate::tests::test_fail(
+                "kretprobe relay",
+                &alloc::format!(
+                    "args1={} args4={} want=9/27 trampoline: a0={:#x} orig={:#x} pop={}",
+                    args[1],
+                    args[4],
+                    ra,
+                    ro,
+                    rp
+                ),
+            );
+        } else {
+            crate::tests::test_pass("kretprobe entry-arg + retval relay");
+        }
 
         kprobe::delete_probe("ret").unwrap();
         ev.enabled.store(false, core::sync::atomic::Ordering::Relaxed);

@@ -71,7 +71,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use super::edges;
 use super::{TraceEvent, TRACE_ARGS};
@@ -244,6 +244,12 @@ pub struct ProbeEntry {
     spec_len: AtomicUsize,
     /// kretprobe (return-address rewrite + exit event).
     retprobe: AtomicBool,
+    /// riscv64 only: the saved-`ra` slot's delta from the ENTRY sp —
+    /// the prologue's `sd ra,OFF(sp)` lands at entry_sp + delta after
+    /// any sp adjustment ahead of it (computed at install by the
+    /// prologue scan; the epilogue RELOADS ra from that slot, so the
+    /// return-address rewrite must target the slot, not the register).
+    ret_slot_delta: AtomicI64,
     /// The ksyms table index of the probed symbol (list render).
     sym_idx: AtomicUsize,
     /// The symbol's start address (offset = addr - sym_start).
@@ -263,6 +269,7 @@ impl ProbeEntry {
         spec: AtomicUsize::new(0),
         spec_len: AtomicUsize::new(0),
         retprobe: AtomicBool::new(false),
+        ret_slot_delta: AtomicI64::new(0),
         sym_idx: AtomicUsize::new(usize::MAX),
         sym_start: AtomicU64::new(0),
         hits: AtomicU64::new(0),
@@ -344,6 +351,15 @@ static DBG_STEP_DB: AtomicU64 = AtomicU64::new(0);
 static DBG_REARM_OK: AtomicU64 = AtomicU64::new(0);
 static DBG_REARM_MISS: AtomicU64 = AtomicU64::new(0);
 
+/// TEMP-DEBUG accessor: the trampoline's observed (a0, orig_ret, pop-code).
+pub fn dbg_ret_state() -> (u64, u64, u64) {
+    (
+        DBG_RETVAL_A.load(Ordering::Relaxed),
+        DBG_RET_ORIG.load(Ordering::Relaxed),
+        DBG_RET_POP.load(Ordering::Relaxed),
+    )
+}
+
 /// TEMP-DEBUG accessor (test-side assertion).
 pub fn dbg_counters() -> (u64, u64, u64, u64) {
     (
@@ -353,6 +369,15 @@ pub fn dbg_counters() -> (u64, u64, u64, u64) {
         DBG_REARM_MISS.load(Ordering::Relaxed),
     )
 }
+
+/// TEMP-DEBUG (dbg-active lane): the last ebreak dispatch entry state —
+/// read by the riscv legacy-breakpoint panic (the serial console is
+/// lossy from trap context).
+pub static DBG_LAST_EPC: AtomicU64 = AtomicU64::new(0);
+pub static DBG_EBREAK_SEEN: AtomicU64 = AtomicU64::new(0);
+pub static DBG_RETVAL_A: AtomicU64 = AtomicU64::new(0);
+pub static DBG_RET_ORIG: AtomicU64 = AtomicU64::new(0);
+pub static DBG_RET_POP: AtomicU64 = AtomicU64::new(0);
 
 /// Recursion/nesting guard: how many dispatch frames this CPU is inside.
 /// Over MAX_DISPATCH_DEPTH a probe hit passes through transparently
@@ -558,6 +583,21 @@ pub fn create_probe(spec: CreateSpec) -> Result<u16, i32> {
     entry.spec.store(spec_static.as_ptr() as usize, Ordering::Relaxed);
     entry.spec_len.store(spec_static.len(), Ordering::Relaxed);
     entry.retprobe.store(spec.retprobe, Ordering::Relaxed);
+    // riscv64 retprobes: locate the prologue's `sd ra,OFF(sp)` slot
+    // delta now (the instruction stream is static; the scan tracks the
+    // sp adjustments ahead of the store). A function that never stores
+    // ra to the stack (leaf) cannot take a return rewrite — refused.
+    #[cfg(target_arch = "riscv64")]
+    if spec.retprobe {
+        match rv_ret_slot_delta(addr) {
+            Some(delta) => entry.ret_slot_delta.store(delta, Ordering::Relaxed),
+            None => {
+                super::dyn_delete_event(event.id);
+                entry.addr.store(0, Ordering::Relaxed);
+                return Err(crate::errno::Errno::InvalidArgument.as_neg_i32());
+            }
+        }
+    }
     entry.sym_idx.store(sym_idx_of(addr), Ordering::Relaxed);
     entry.sym_start.store(sym_addr, Ordering::Relaxed);
     entry.enabled.store(true, Ordering::Relaxed);
@@ -1151,6 +1191,8 @@ pub fn dispatch_ebreak(regs: &mut crate::arch::pt_regs::PtRegs) -> bool {
         return false;
     }
     let addr = regs.epc;
+    DBG_LAST_EPC.store(addr, Ordering::Relaxed);
+    DBG_EBREAK_SEEN.fetch_add(1, Ordering::Relaxed);
     dispatch_hit(regs, addr)
 }
 
@@ -1165,35 +1207,94 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64) -> bool 
         let record = depth < MAX_DISPATCH_DEPTH && entry.enabled.load(Ordering::Relaxed);
         if record {
             entry.hits.fetch_add(1, Ordering::Relaxed);
-            let slots = capture_args(entry, regs);
-            if let Some(ev) = entry.event() {
-                if ev.armed() {
-                    super::record(ev, slots);
+            // A retprobe records ONLY its exit event (the reference's
+            // r: probes have no entry trace); the entry side just arms
+            // the instance + the return-address interception.
+            let is_ret = entry.retprobe();
+            if !is_ret {
+                let slots = capture_args(entry, regs);
+                if let Some(ev) = entry.event() {
+                    if ev.armed() {
+                        super::record(ev, slots);
+                    }
                 }
             }
-            if entry.retprobe() {
+            if is_ret {
                 kretprobe_arm(entry, regs);
             }
         }
-        // Simulate the original instruction (the breakpoint replaced its
-        // bytes; the re-arm below puts the breakpoint back for future
-        // hits).
-        let (orig, _) = entry.orig();
-        let sim = rv_sim::simulate(regs, addr, &orig);
+        // The dispatch step: a retprobe STEPS FORWARD (emulating the
+        // prologue) until the `sd ra` store, intercepts it (the slot
+        // gets the trampoline, the instance already carries the real
+        // return address); everything else simulates one instruction.
+        let mut resume = addr;
+        if entry.retprobe() && record {
+            let mut stepped = false;
+            let mut pc = addr;
+            for i in 0..12 {
+                // Iteration 0 reads the ENTRY-SAVED originals (the live
+                // bytes at addr are the breakpoint); later iterations
+                // read the (restored) instruction stream.
+                let bytes = if i == 0 {
+                    let (orig, _) = entry.orig();
+                    orig
+                } else {
+                    let mut b = [0u8; 4];
+                    if !edges::text_read(pc, &mut b) {
+                        break;
+                    }
+                    b
+                };
+                if let Some((len, off)) = rv_ra_store(bytes) {
+                    // The ra save: the slot gets the trampoline; the
+                    // instance (pushed at entry) carries the real
+                    // return address (regs.ra is untouched by the
+                    // prologue up to here).
+                    let slot = regs.sp.wrapping_add(off as u64);
+                    edges::store_qword(slot, kretprobe_trampoline_addr());
+                    resume = pc.wrapping_add(len as u64);
+                    stepped = true;
+                    break;
+                }
+                let sim = rv_sim::simulate(regs, pc, &bytes);
+                if sim == 0 || sim > 4096 {
+                    break; // decode refusal — resume at the next 4 bytes
+                }
+                pc = pc.wrapping_add(sim as u64);
+            }
+            if !stepped {
+                // The ra store never appeared (a branch preceded it —
+                // refused at install; this is the belt-and-braces
+                // fallback): drop the instance, plain resume.
+                task_ret_pop_now();
+            }
+        } else {
+            let (orig, _) = entry.orig();
+            let sim = rv_sim::simulate(regs, addr, &orig);
+            resume = addr.wrapping_add(sim as u64);
+        }
         let (patch, plen) = entry.patch();
         if rearm(addr, &patch[..plen]) {
             entry.active.store(true, Ordering::Relaxed);
         }
-        // epc advances past the simulated instruction (a jump's return
-        // value is the target delta; straight-line is its length).
-        regs.epc = addr.wrapping_add(sim as u64);
+        // epc advances past the simulated instruction(s) (a jump's
+        // return value is the target delta; straight-line is its
+        // length).
+        regs.epc = resume;
         handled = true;
     } else if let Some(fhit) = super::ftrace::hit_record(addr, regs) {
-        // Function tracer / function_graph hit: simulate + rearm (the
-        // riscv engine has no separate step trap).
+        // Function tracer / function_graph hit: restore the original
+        // bytes, simulate the instruction, then re-arm (ftrace::rearm
+        // re-reads the bytes from memory — the restore MUST happen
+        // first, or the "originals" would be the breakpoint bytes and
+        // the mark would corrupt permanently).
+        if !edges::text_poke(addr, &fhit.orig[..fhit.plen]) {
+            crate::pr_warn!("ftrace: text restore failed at {:#x}", addr);
+            DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+            return true;
+        }
         let sim = rv_sim::simulate(regs, addr, &fhit.orig);
-        let (patch, len) = breakpoint_patch();
-        rearm(addr, &patch[..len]);
+        super::ftrace::rearm(addr);
         regs.epc = addr.wrapping_add(sim as u64);
         handled = true;
     } else if lookup_retired(addr).is_some() {
@@ -1226,13 +1327,18 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64, kind: u8
         let record = depth < MAX_DISPATCH_DEPTH && entry.enabled.load(Ordering::Relaxed);
         if record {
             entry.hits.fetch_add(1, Ordering::Relaxed);
-            let slots = capture_args(entry, regs);
-            if let Some(ev) = entry.event() {
-                if ev.armed() {
-                    super::record(ev, slots);
+            // A retprobe records ONLY its exit event (the reference's
+            // r: probes have no entry trace) — same as the riscv path.
+            let is_ret = entry.retprobe();
+            if !is_ret {
+                let slots = capture_args(entry, regs);
+                if let Some(ev) = entry.event() {
+                    if ev.armed() {
+                        super::record(ev, slots);
+                    }
                 }
             }
-            if entry.retprobe() {
+            if is_ret {
                 kretprobe_arm(entry, regs);
             }
         } else {
@@ -1650,13 +1756,132 @@ fn kretprobe_arm(entry: &ProbeEntry, regs: &mut crate::arch::pt_regs::PtRegs) {
     // degradation past RET_STACK_DEPTH).
 }
 
+/// Is this instruction a STORE of `ra` (x1)? Returns (length, slot
+/// offset from the CURRENT sp). Only the qword saves qualify (the
+/// epilogue reloads ra with `ld` — a 4-byte save would truncate).
+#[cfg(target_arch = "riscv64")]
+fn rv_ra_store(insn4: [u8; 4]) -> Option<(usize, i64)> {
+    let w = u32::from_le_bytes(insn4);
+    if (w & 3) == 3 {
+        // 32-bit STORE (opcode 0x23): rs2 = ra(1)?
+        if w & 0x7f == 0x23 {
+            let rs2 = ((w >> 20) & 0x1f) as usize;
+            if rs2 == 1 {
+                let imm = ((((w >> 25) as u64) & 0x7f) << 5) | (((w >> 7) & 0x1f) as u64);
+                let imm = ((imm << 52) as i64) >> 52;
+                // Only the qword stores (f3=3 sd; f3=2 sw truncates — refused).
+                if (w >> 12) & 0x7 == 3 {
+                    return Some((4, imm));
+                }
+            }
+        }
+        return None;
+    }
+    let q = w & 3;
+    let f3 = (w >> 13) & 0x7;
+    if q == 2 && f3 == 7 {
+        // c.sdsp: rs2 = inst[6:2], uimm[5:3|8:6] = inst[12:10|9:7]
+        let rs2 = ((w >> 2) & 0x1f) as usize;
+        if rs2 == 1 {
+            let off = (((w >> 10) & 0x7) << 3) | (((w >> 7) & 0x7) << 6);
+            return Some((2, off as i64));
+        }
+    }
+    None
+}
+
+/// Drop the newest retprobe instance (the belt-and-braces fallback when
+/// the dispatch loop never found the ra store).
+#[cfg(target_arch = "riscv64")]
+fn task_ret_pop_now() {
+    if let Some(task) = crate::sched::current() {
+        task.ret_stack_pop();
+    }
+}
+
+/// riscv64: walk the prologue (≤ 12 instructions) emulating ONLY the
+/// sp adjustments, and find the `sd ra,OFF(sp)` — return its delta from
+/// the ENTRY sp. None = no stack-saved ra in the window (leaf-ish).
+#[cfg(target_arch = "riscv64")]
+fn rv_ret_slot_delta(addr: u64) -> Option<i64> {
+    let mut pc = addr;
+    let mut sp_delta: i64 = 0;
+    for _ in 0..12 {
+        let mut insn = [0u8; 4];
+        if !edges::text_read(pc, &mut insn) {
+            return None;
+        }
+        let w = u32::from_le_bytes(insn);
+        if (w & 3) != 3 {
+            // Compressed: decode sp adjustments and the sd-ra store.
+            let q = w & 3;
+            let f3 = (w >> 13) & 0x7;
+            match (q, f3) {
+                (1, 3) if (w >> 12) & 1 == 1 => {
+                    // c.addi16sp
+                    let imm = (((w >> 12) & 1) << 9)
+                        | (((w >> 6) & 1) << 4)
+                        | (((w >> 5) & 1) << 6)
+                        | (((w >> 3) & 0x3) << 7)
+                        | (((w >> 2) & 1) << 5);
+                    let imm = (((imm as u64) << 54) as i64) >> 54; // sx10
+                    sp_delta += imm;
+                }
+                (2, 7) => {
+                    // c.sdsp: rs2 = inst[6:2], uimm[5:3|8:6] = inst[12:10|9:7]
+                    let rs2 = ((w >> 2) & 0x1f) as usize;
+                    if rs2 == 1 {
+                        let off = (((w >> 10) & 0x7) << 3) | (((w >> 7) & 0x7) << 6);
+                        return Some(sp_delta + off as i64);
+                    }
+                }
+                (0, 7) => {
+                    // c.sd (rs2' store, sp base with a POSITIVE uimm from
+                    // the adjusted sp — the base register is rd' not sp;
+                    // skip: only sp-relative saves matter for ra).
+                }
+                _ => {}
+            }
+            pc = pc.wrapping_add(2);
+            continue;
+        }
+        match w & 0x7f {
+            0x13 => {
+                // OP-IMM: addi sp,sp,imm
+                let rd = ((w >> 7) & 0x1f) as usize;
+                let rs1 = ((w >> 15) & 0x1f) as usize;
+                let f3 = (w >> 12) & 0x7;
+                if rd == 2 && rs1 == 2 && f3 == 0 {
+                    let imm = (((w >> 20) as u64) << 52) >> 52; // sx12
+                    sp_delta += imm as i64;
+                }
+            }
+            0x23 => {
+                // STORE: rs2 == ra(1)? offset = S-imm
+                let rs2 = ((w >> 20) & 0x1f) as usize;
+                if rs2 == 1 {
+                    let imm = ((((w >> 25) as u64) & 0x7f) << 5) | (((w >> 7) & 0x1f) as u64);
+                    let imm = ((imm << 52) as i64) >> 52;
+                    return Some(sp_delta + imm);
+                }
+            }
+            _ => {}
+        }
+        pc = pc.wrapping_add(4);
+    }
+    None
+}
+
 #[cfg(target_arch = "riscv64")]
 fn kretprobe_arm(entry: &ProbeEntry, regs: &mut crate::arch::pt_regs::PtRegs) {
+    // Push ONLY: the slot rewrite happens when the dispatch loop reaches
+    // the prologue's `sd ra` (an entry-time rewrite would be overwritten
+    // by the prologue's own store two instructions later — found live:
+    // the trampoline never ran, the epilogue returned to the real
+    // caller).
     let Some(task) = crate::sched::current() else {
         return;
     };
-    // The riscv ABI returns via `ra` — rewrite the register, not the
-    // stack slot.
     let inst = RetInstance {
         orig_ret: regs.ra,
         entry_ns: crate::drivers::timer::monotonic_ns_since_boot(),
@@ -1670,9 +1895,7 @@ fn kretprobe_arm(entry: &ProbeEntry, regs: &mut crate::arch::pt_regs::PtRegs) {
         },
         event_id: entry.event().map(|e| e.id).unwrap_or(0),
     };
-    if task.ret_stack_push(inst) {
-        regs.ra = kretprobe_trampoline_addr();
-    }
+    task.ret_stack_push(inst);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1696,15 +1919,20 @@ pub fn kretprobe_trampoline_addr() -> u64 {
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 #[no_mangle]
 pub extern "C" fn rux_kretprobe_trampoline_handler(retval: u64) -> u64 {
+    DBG_RETVAL_A.store(retval, Ordering::Relaxed);
     let Some(task) = crate::sched::current() else {
+        DBG_RET_POP.store(1, Ordering::Relaxed);
         return 0;
     };
     let Some(inst) = task.ret_stack_pop() else {
         // Nothing to pop (nesting overflowed, or a stray): 0 makes the
         // failure loud at the jump target rather than silent.
+        DBG_RET_POP.store(2, Ordering::Relaxed);
         crate::pr_warn!("kretprobe: trampoline with empty stack");
         return 0;
     };
+    DBG_RET_POP.store(3, Ordering::Relaxed);
+    DBG_RET_ORIG.store(inst.orig_ret, Ordering::Relaxed);
     // The function_graph instance (GRAPH_MARK): emit the closing
     // record with duration.
     if inst.event_id == super::ftrace::GRAPH_MARK {
