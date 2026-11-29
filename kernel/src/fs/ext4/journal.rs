@@ -272,12 +272,6 @@ impl Ext4FileSystem {
 
         self.journal = Some(journal_arc);
 
-        // kjournald shape: the background commit thread lives from the
-        // first journal install (one thread serves every journal; the
-        // call is idempotent). Commits of transactions whose batch limits
-        // were exceeded run there instead of in the stopping task.
-        crate::fs::jbd2::kjournald::ensure_thread();
-
         bio::brelse(j_sb_bh);
         Ok(())
     }

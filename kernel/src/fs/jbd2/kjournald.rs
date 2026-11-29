@@ -43,15 +43,35 @@ static COMMIT_QUEUE: Spinlock<VecDeque<Arc<Transaction>>> =
 /// the idle wait).
 static COMMIT_KICK: Semaphore = Semaphore::new(0);
 
-static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+static THREAD_STARTING: AtomicBool = AtomicBool::new(false);
+static THREAD_ALIVE: AtomicBool = AtomicBool::new(false);
 
-/// Start the commit thread once. Called at journal install; a no-op on
-/// every later call.
-pub fn ensure_thread() {
-    if THREAD_STARTED.swap(true, Ordering::AcqRel) {
-        return;
+/// Start the commit thread once; true when the thread exists (or came
+/// up). Called lazily at the first handover, NOT at journal install:
+/// the root filesystem mounts before the scheduler exists, and the
+/// fork a kthread_run performs touches the run queue (the reference
+/// starts kjournald2 from init, after sched_init). A failed fork
+/// resets the attempt so a later stop retries; the caller falls back
+/// to the inline commit meanwhile.
+pub fn ensure_thread() -> bool {
+    if THREAD_ALIVE.load(Ordering::Acquire) {
+        return true;
     }
-    crate::process::kthread::kthread_run(jbd2d_fn, core::ptr::null_mut(), "jbd2d");
+    if THREAD_STARTING.swap(true, Ordering::AcqRel) {
+        // Another task is mid-fork; treat the thread as absent for this
+        // handover (inline fallback — correct, just not offloaded).
+        return THREAD_ALIVE.load(Ordering::Acquire);
+    }
+    match crate::process::kthread::kthread_run(jbd2d_fn, core::ptr::null_mut(), "jbd2d") {
+        Some(_) => {
+            THREAD_ALIVE.store(true, Ordering::Release);
+            true
+        }
+        None => {
+            THREAD_STARTING.store(false, Ordering::Release);
+            false
+        }
+    }
 }
 
 /// Hand a transaction over to the commit thread (reference
@@ -61,6 +81,12 @@ pub fn ensure_thread() {
 /// time, then queue + wake. Returns false if another stopper claimed it
 /// first (the caller then has nothing left to commit).
 pub fn hand_over(journal: &Arc<Journal>, txn: &Arc<Transaction>) -> bool {
+    // The thread must exist before anything is queued: a kick raised
+    // while no thread runs would strand the entry until the next
+    // handover. false here sends the caller to the inline commit.
+    if !ensure_thread() {
+        return false;
+    }
     // Take the running slot first (reference jbd2_journal_switch_transaction
     // head): start_this_handle between here and the claim would otherwise
     // attach a new handle to a transaction that is already queued.
