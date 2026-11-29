@@ -572,6 +572,7 @@ pub fn create_probe(spec: CreateSpec) -> Result<u16, i32> {
     let name_static: &'static str =
         alloc::boxed::Box::leak(spec.event_name.into_boxed_str());
     let event = super::dyn_create_event(name_static, spec_static, spec.retprobe)?;
+    let event_name = name_static;
 
     let mut packed = 0u32;
     for (i, b) in orig.iter().take(patch_len).enumerate() {
@@ -611,6 +612,10 @@ pub fn create_probe(spec: CreateSpec) -> Result<u16, i32> {
         return Err(crate::errno::Errno::IOError.as_neg_i32());
     }
     entry.active.store(true, Ordering::Relaxed);
+    // Declare the bpf-kprobe site (the ebpf2 lane's integration edge):
+    // bpf programs attach by the probe's event name; the dispatch fires
+    // them (one relaxed KP_ANY load when nothing is attached).
+    crate::bpf::kprobe::declare_site(event_name, addr);
     Ok(event.id)
 }
 
@@ -1218,6 +1223,19 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64) -> bool 
                         super::record(ev, slots);
                     }
                 }
+                // The bpf-kprobe fire (KP_ANY-gated inside).
+                let name = entry.event().map(|e| e.name).unwrap_or("");
+                crate::bpf::kprobe::fire_static(
+                    name,
+                    &[
+                        abi_arg(regs, 0),
+                        abi_arg(regs, 1),
+                        abi_arg(regs, 2),
+                        abi_arg(regs, 3),
+                        abi_arg(regs, 4),
+                        abi_arg(regs, 5),
+                    ],
+                );
             }
             if is_ret {
                 kretprobe_arm(entry, regs);
@@ -1337,6 +1355,19 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64, kind: u8
                         super::record(ev, slots);
                     }
                 }
+                // The bpf-kprobe fire (KP_ANY-gated inside).
+                let name = entry.event().map(|e| e.name).unwrap_or("");
+                crate::bpf::kprobe::fire_static(
+                    name,
+                    &[
+                        abi_arg(regs, 0),
+                        abi_arg(regs, 1),
+                        abi_arg(regs, 2),
+                        abi_arg(regs, 3),
+                        abi_arg(regs, 4),
+                        abi_arg(regs, 5),
+                    ],
+                );
             }
             if is_ret {
                 kretprobe_arm(entry, regs);
@@ -1951,6 +1982,8 @@ pub extern "C" fn rux_kretprobe_trampoline_handler(retval: u64) -> u64 {
             if ev.armed() {
                 super::record(ev, slots);
             }
+            // The bpf-kprobe ret fire (KP_ANY-gated inside).
+            crate::bpf::kprobe::fire_ret(ev.name, retval);
         }
     }
     inst.orig_ret

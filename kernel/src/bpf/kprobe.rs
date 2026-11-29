@@ -60,6 +60,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
+use alloc::string::ToString;
 use alloc::sync::Arc;
 
 use crate::sync::spinlock::Spinlock;
@@ -163,6 +164,27 @@ fn ensure_static_sites() {
         let id = NEXT_SITE.fetch_add(1, Ordering::Relaxed);
         sites.push(Site { id, name, pc });
     }
+}
+
+/// Declare a DYNAMIC probe site (the dbg-active kprobe lane's
+/// registration edge, per this module's integration contract): the
+/// lane calls this once per created probe, then fires from its
+/// dispatch with `fire_static`/`fire_ret`. Returns the site id; an
+/// already-declared name returns the existing id (idempotent).
+pub fn declare_site(name: &str, pc: u64) -> u32 {
+    ensure_static_sites();
+    let mut sites = SITES.lock();
+    if let Some(s) = sites.iter().find(|s| s.name == name) {
+        return s.id;
+    }
+    let id = NEXT_SITE.fetch_add(1, Ordering::Relaxed);
+    sites.push(Site {
+        id,
+        // Leaked: the site registry is kernel-lifetime (D-BPF-2).
+        name: alloc::boxed::Box::leak(name.to_string().into_boxed_str()),
+        pc,
+    });
+    id
 }
 
 /// Resolve a site id by name (the perf-flavor attach edge). None when
