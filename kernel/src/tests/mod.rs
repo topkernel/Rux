@@ -207,6 +207,8 @@ pub mod vfs_edges;
 pub mod syscall_dispatch_probe;
 #[cfg(feature = "unit-test")]
 pub mod pipe_signal_edges;
+#[cfg(feature = "unit-test")]
+pub mod page_cache_sched;
 #[cfg(all(feature = "unit-test", feature = "x86_64"))]
 pub mod pt_regs;
 #[cfg(feature = "unit-test")]
@@ -791,6 +793,10 @@ pub fn run_all_tests() {
     // Pipe-buffer ring + signal pending-queue mechanics
     // (kernel/src/tests/pipe_signal_edges.rs).
     pipe_signal_edges::test_pipe_signal_edges();
+
+    // Page-cache residency lifecycle + CFS entity math
+    // (kernel/src/tests/page_cache_sched.rs).
+    page_cache_sched::test_page_cache_sched();
 
     // ===== VFS create-mode rules (creat09) =====
     test_group_start("sgid_mode");
