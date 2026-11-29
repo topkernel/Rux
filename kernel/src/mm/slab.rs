@@ -16,7 +16,8 @@
 
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::mm::layout::DEFAULT_SLAB_SIZE;
 use crate::sync::spinlock::Spinlock;
 
 /// Page size
@@ -59,10 +60,10 @@ enum SlabState {
 pub(super) struct SlabHeader {
     /// Cache index this slab belongs to
     pub(crate) cache_idx: u8,
-    /// Object size
-    object_size: u16,
-    /// Total object count
-    total_objects: u16,
+    /// Object size (pub(super): the INV-MM-4 probe arm reads it)
+    pub(super) object_size: u16,
+    /// Total object count (pub(super): the INV-MM-4 probe arm reads it)
+    pub(super) total_objects: u16,
     /// Free object count
     free_objects: u16,
     /// First free object index
@@ -223,6 +224,23 @@ impl SlabCache {
         header.free_index = next_free;
         header.free_objects -= 1;
 
+        // Lying-slot guard, alloc arm: the slot the freelist just handed
+        // out must have been FREE (bit clear). A set bit means the
+        // freelist contained a LIVE slot (cycle/corruption — the overlap
+        // producer): refuse the handout, retire the slab (leak — loud
+        // beats corrupt), taint + count.
+        if let Some((w, m)) = guard_word_bit(slab_idx, obj_idx) {
+            if IN_USE_BITS[w].fetch_or(m, Ordering::Relaxed) & m != 0 {
+                GUARD_ALLOC_COLLIDE.fetch_add(1, Ordering::Relaxed);
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                // Retire: the freelist is suspect as a whole; free_objects
+                // = 0 keeps every future alloc_from_slab off this page.
+                header.free_objects = 0;
+                self.move_slab_to_full(slab_idx, slab_pages);
+                return core::ptr::null_mut();
+            }
+        }
+
         // Check if slab is now full
         if header.free_objects == 0 {
             // Move from partial to full
@@ -289,6 +307,19 @@ impl SlabCache {
             return false;
         }
 
+        // Lying-slot guard, free arm: the slot must currently be LIVE (bit
+        // set). A clear bit = double free / foreign free of a slot already
+        // on the freelist — linking it again would cycle the freelist and
+        // hand the slot to a second owner (the overlapping-allocation
+        // producer). Refuse, consume, taint, count.
+        if let Some((w, m)) = guard_word_bit(slab_idx, obj_idx) {
+            if IN_USE_BITS[w].fetch_and(!m, Ordering::Relaxed) & m == 0 {
+                GUARD_REFUSED.fetch_add(1, Ordering::Relaxed);
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                return false;
+            }
+        }
+
         // Write object index to object memory (as free list)
         // ptr points within a slab page; we hold the cache lock
         // (INV-MM-4).
@@ -335,6 +366,10 @@ impl SlabCache {
         header.free_index = 0;
         header.next = 0;
         header.prev = 0;
+        // Lying-slot guard: the page is fresh (or recycled by the
+        // region allocator, which never hands a page twice — the index
+        // counter only grows) — start with every slot marked FREE.
+        guard_clear_page(page);
 
         // Initialize free list (each object stores next free index)
         let header_size = core::mem::size_of::<SlabHeader>();
@@ -407,6 +442,73 @@ impl SlabCache {
             slab_pages.set_prev(self.partial_list, slab_idx);
         }
         self.partial_list = slab_idx;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lying-slot guard (heapaudit lane, 2026-11-29): one IN-USE bit per object,
+// out-of-band (this static table, never inside the slab pages themselves).
+//
+// The freelist alone cannot tell a live slot from a free one, so a free()
+// of an already-free slot on a partially-free slab was accepted silently
+// (the old `free_objects >= total_objects` check fires only at the
+// completely-empty boundary): the double link made the freelist cycle,
+// and the next two allocations returned THE SAME SLOT — the overlapping-
+// allocation face of the OH btree-node corruption family (parent links
+// cycled inside BTreeMap nodes). The bitmap closes the loop at both
+// transitions, under the cache lock that already serializes them:
+//   alloc_from_slab: bit must be CLEAR, then set (a SET bit = the freelist
+//     handed out a live slot — freelist corruption: retire the slab, loud
+//     beats corrupt);
+//   free: bit must be SET, then clear (a CLEAR bit = double/foreign free:
+//     refuse, consume, taint, count).
+// A slot is therefore in the freelist iff its bit is clear and handed out
+// iff its bit is set; the magazine-style deferred states that made the
+// small_alloc version of this hole ("defers the moment, adds no new
+// failure mode") do not exist here — every slab alloc/free runs under the
+// cache lock.
+//
+// Bounded: DEFAULT_SLAB_SIZE / PAGE_SIZE = 4096 pages max
+// (effective_static_regions returns DEFAULT_SLAB_SIZE or 0, never more);
+// objects_per_slab <= (4096-16)/8 = 510 -> 8 u64 words. Cost: ~3 relaxed
+// word RMWs per slab alloc/free under the existing cache lock; the table
+// is 256 KiB of .bss (the buddy meta array is 2 MiB — same class).
+// ---------------------------------------------------------------------------
+const GUARD_MAX_PAGES: usize = DEFAULT_SLAB_SIZE / PAGE_SIZE; // 4096
+const GUARD_WORDS: usize = 8; // ceil(510/64)
+static IN_USE_BITS: [AtomicU64; GUARD_MAX_PAGES * GUARD_WORDS] =
+    [const { AtomicU64::new(0) }; GUARD_MAX_PAGES * GUARD_WORDS];
+
+/// Double/foreign-free refuses (the lying-slot producer count). Nonzero
+/// names a real caller-side UAF/double-free or freelist corruption event;
+/// printed by slab_stats-style forensics.
+pub static GUARD_REFUSED: AtomicUsize = AtomicUsize::new(0);
+/// Freelist-handed-out-a-live-slot events at alloc (freelist corruption
+/// face; the slab is retired/leaked when this fires).
+pub static GUARD_ALLOC_COLLIDE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn guard_word_bit(slab_idx: u16, obj_idx: u16) -> Option<(usize, u64)> {
+    let pi = (slab_idx as usize).wrapping_sub(1); // 1-based -> 0-based
+    if pi >= GUARD_MAX_PAGES {
+        return None;
+    }
+    let w = pi * GUARD_WORDS + (obj_idx as usize / 64);
+    if obj_idx as usize >= GUARD_WORDS * 64 {
+        return None;
+    }
+    Some((w, 1u64 << (obj_idx as usize % 64)))
+}
+
+/// Clear one slab page's in-use bits (create_slab: the page is fresh or
+/// recycled; under the owning cache lock).
+fn guard_clear_page(slab_idx: u16) {
+    let pi = (slab_idx as usize).wrapping_sub(1);
+    if pi >= GUARD_MAX_PAGES {
+        return;
+    }
+    for k in 0..GUARD_WORDS {
+        IN_USE_BITS[pi * GUARD_WORDS + k].store(0, Ordering::Relaxed);
     }
 }
 
@@ -738,6 +840,47 @@ pub fn slab_region() -> Option<(usize, usize)> {
     let base = pages.base_addr();
     let end = base + pages.max_pages() * PAGE_SIZE;
     Some((base, end))
+}
+
+/// Forensic span for an address inside the STATIC SLAB region — the
+/// missing third leg of the lock-scribble resolver pair
+/// (small_alloc::object_span + buddy_block_span cover the buddy heap;
+/// every slab-resident object previously resolved to "no live allocator
+/// span", the scribble-hunt face). Returns
+/// `(object_base, object_size, cache_idx)` when `addr` lies inside a
+/// populated slab page's object array. Read-only over the page header
+/// (torn-tolerant probe — same diagnostic contract as object_span); no
+/// locks, safe from any context.
+pub fn slab_region_span(addr: usize) -> Option<(usize, usize, u8)> {
+    let (base, end) = slab_region()?;
+    let page = addr & !(PAGE_SIZE - 1);
+    if page < base || page >= end {
+        return None;
+    }
+    let slab_idx = SlabAllocator::pages().find_slab_by_addr(page)?;
+    let (cache_idx, object_size, total_objects) =
+        super::edges::slab_header_probe(page);
+    if cache_idx as usize >= NUM_CACHES
+        || object_size == 0
+        || object_size as usize > PAGE_SIZE
+        || total_objects == 0
+    {
+        return None; // torn/garbage header
+    }
+    let hdr_size = core::mem::size_of::<SlabHeader>();
+    if addr - page < hdr_size {
+        return None; // inside the page header, not an object
+    }
+    let off = addr - page - hdr_size;
+    if off >= total_objects as usize * object_size as usize {
+        return None; // past the object array
+    }
+    let obj_idx = off / object_size as usize;
+    Some((
+        page + hdr_size + obj_idx * object_size as usize,
+        object_size as usize,
+        cache_idx,
+    ))
 }
 
 /// Get Slab statistics

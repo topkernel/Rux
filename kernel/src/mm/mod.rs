@@ -208,7 +208,10 @@ pub const USER_VIRT_TOP: usize = 0x0000_0000_7fff_ffff;
 pub use allocator::init_heap;
 pub use buddy_allocator::init_heap_sized;
 pub use page_desc::{init_mem_map, page_desc, pfn_to_page, pfn_to_page_mut, page_to_pfn, pfn_valid, phys_valid};
-pub use slab::{kmalloc, kfree, kzalloc, init_slab, slab_stats, slab_region, is_slab_initialized};
+pub use slab::{
+    is_slab_initialized, GUARD_ALLOC_COLLIDE, GUARD_REFUSED, init_slab, kfree, kmalloc, kzalloc,
+    slab_region, slab_region_span, slab_stats,
+};
 pub use meminfo::{
     get_memory_info, print_memory_info, get_memory_summary,
     is_memory_low, should_trigger_oom, MemoryInfo, MemorySummary,
