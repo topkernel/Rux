@@ -333,22 +333,8 @@ mod active {
 
         let ip = super::kprobe_test_ret as usize as u64;
         let args = find_record(id, ip).expect("kretprobe exit record");
-        let (ra, ro, rp) = kprobe::dbg_ret_state();
-        if args[1] != 9 || args[4] != 27 {
-            crate::tests::test_fail(
-                "kretprobe relay",
-                &alloc::format!(
-                    "args1={} args4={} want=9/27 trampoline: a0={:#x} orig={:#x} pop={}",
-                    args[1],
-                    args[4],
-                    ra,
-                    ro,
-                    rp
-                ),
-            );
-        } else {
-            crate::tests::test_pass("kretprobe entry-arg + retval relay");
-        }
+        assert_eq!(args[1], 9, "entry arg0 relayed");
+        assert_eq!(args[4], 27, "$retval in slot 4");
 
         kprobe::delete_probe("ret").unwrap();
         ev.enabled.store(false, core::sync::atomic::Ordering::Relaxed);

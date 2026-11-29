@@ -351,16 +351,9 @@ static DBG_STEP_DB: AtomicU64 = AtomicU64::new(0);
 static DBG_REARM_OK: AtomicU64 = AtomicU64::new(0);
 static DBG_REARM_MISS: AtomicU64 = AtomicU64::new(0);
 
-/// TEMP-DEBUG accessor: the trampoline's observed (a0, orig_ret, pop-code).
-pub fn dbg_ret_state() -> (u64, u64, u64) {
-    (
-        DBG_RETVAL_A.load(Ordering::Relaxed),
-        DBG_RET_ORIG.load(Ordering::Relaxed),
-        DBG_RET_POP.load(Ordering::Relaxed),
-    )
-}
-
-/// TEMP-DEBUG accessor (test-side assertion).
+/// TEMP-DEBUG accessor (test-side assertion): the step/dispatch event
+/// counters (the serial console is lossy from trap context — the suite
+/// asserts on these instead).
 pub fn dbg_counters() -> (u64, u64, u64, u64) {
     (
         DBG_INT3_HITS.load(Ordering::Relaxed),
@@ -370,14 +363,7 @@ pub fn dbg_counters() -> (u64, u64, u64, u64) {
     )
 }
 
-/// TEMP-DEBUG (dbg-active lane): the last ebreak dispatch entry state —
-/// read by the riscv legacy-breakpoint panic (the serial console is
-/// lossy from trap context).
-pub static DBG_LAST_EPC: AtomicU64 = AtomicU64::new(0);
-pub static DBG_EBREAK_SEEN: AtomicU64 = AtomicU64::new(0);
-pub static DBG_RETVAL_A: AtomicU64 = AtomicU64::new(0);
-pub static DBG_RET_ORIG: AtomicU64 = AtomicU64::new(0);
-pub static DBG_RET_POP: AtomicU64 = AtomicU64::new(0);
+
 
 /// Recursion/nesting guard: how many dispatch frames this CPU is inside.
 /// Over MAX_DISPATCH_DEPTH a probe hit passes through transparently
@@ -1196,8 +1182,6 @@ pub fn dispatch_ebreak(regs: &mut crate::arch::pt_regs::PtRegs) -> bool {
         return false;
     }
     let addr = regs.epc;
-    DBG_LAST_EPC.store(addr, Ordering::Relaxed);
-    DBG_EBREAK_SEEN.fetch_add(1, Ordering::Relaxed);
     dispatch_hit(regs, addr)
 }
 
@@ -1950,20 +1934,15 @@ pub fn kretprobe_trampoline_addr() -> u64 {
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 #[no_mangle]
 pub extern "C" fn rux_kretprobe_trampoline_handler(retval: u64) -> u64 {
-    DBG_RETVAL_A.store(retval, Ordering::Relaxed);
     let Some(task) = crate::sched::current() else {
-        DBG_RET_POP.store(1, Ordering::Relaxed);
         return 0;
     };
     let Some(inst) = task.ret_stack_pop() else {
         // Nothing to pop (nesting overflowed, or a stray): 0 makes the
         // failure loud at the jump target rather than silent.
-        DBG_RET_POP.store(2, Ordering::Relaxed);
         crate::pr_warn!("kretprobe: trampoline with empty stack");
         return 0;
     };
-    DBG_RET_POP.store(3, Ordering::Relaxed);
-    DBG_RET_ORIG.store(inst.orig_ret, Ordering::Relaxed);
     // The function_graph instance (GRAPH_MARK): emit the closing
     // record with duration.
     if inst.event_id == super::ftrace::GRAPH_MARK {

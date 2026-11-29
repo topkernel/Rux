@@ -105,7 +105,7 @@ pub(crate) use poke::{text_poke, text_read};
 #[cfg(feature = "debug-active")]
 pub(crate) mod poke {
     #[cfg(target_arch = "x86_64")]
-    use crate::arch::x86_64::mm::fixmap::{clear_fixmap, fix_to_virt, set_fixmap, FixedAddress};
+    use crate::arch::x86_64::mm::fixmap::{clear_fixmap, fix_to_virt, FixedAddress};
     #[cfg(target_arch = "x86_64")]
     use crate::arch::x86_64::mm::pagetable::PageTableEntry;
     #[cfg(target_arch = "riscv64")]
@@ -139,9 +139,15 @@ pub(crate) mod poke {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            set_fixmap(
-                SLOT,
-                phys as usize,
+            // NO-FLUSH map + INVLPG only: the alias VA is dereferenced
+            // exclusively by THIS cpu under POKE_LOCK (INV-KPROBE-POKE),
+            // so a page-flush-class global flush per poke would pay a
+            // full TLB invalidation twice per traced call — the armed
+            // bench measured ~16us/call with the flushing set_fixmap;
+            // noflush+invlpg is the whole poke.
+            crate::arch::x86_64::mm::mmu_init::map_kernel_page_noflush(
+                fix_to_virt(SLOT as usize) as u64,
+                phys,
                 PageTableEntry::P | PageTableEntry::RW | PageTableEntry::ACCESSED
                     | PageTableEntry::DIRTY | PageTableEntry::NX,
             );

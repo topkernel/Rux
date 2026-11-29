@@ -832,7 +832,7 @@ fn kprobe_events_write(buf: &[u8]) -> i32 {
 #[cfg(feature = "debug-active")]
 pub fn create_dynamic_event_files(event: &'static trace::TraceEvent) {
     let event_dir = format!("{}/events/{}/{}", TRACING_DIR, event.group, event.name);
-    let ok_en = tracefs::create_file(
+    tracefs::create_file(
         &format!("{}/enable", event_dir),
         0o640,
         move || {
@@ -856,29 +856,23 @@ pub fn create_dynamic_event_files(event: &'static trace::TraceEvent) {
             })
         }),
     );
-    let ok_id = tracefs::create_file(
+    tracefs::create_file(
         &format!("{}/id", event_dir),
         0o440,
         move || alloc::format!("{}\n", event.id).into_bytes(),
         None::<fn(&[u8]) -> i32>,
     );
-    let ok_fmt = tracefs::create_file(
+    tracefs::create_file(
         &format!("{}/format", event_dir),
         0o440,
         move || event.format_file().into_bytes(),
         None::<fn(&[u8]) -> i32>,
     );
-    let ok_filter = tracefs::create_file(
+    tracefs::create_file(
         &format!("{}/filter", event_dir),
         0o640,
         || b"none\n".to_vec(),
         Some(|_buf: &[u8]| crate::errno::Errno::InvalidArgument.as_neg_i32()),
-    );
-    // TEMP-DEBUG (dbg-active lane): the guest's serial is lossy — one
-    // line at attach time proves the files were created.
-    crate::pr_warn!(
-        "[dynf] {} files: enable={} id={} format={} filter={}",
-        event_dir, ok_en, ok_id, ok_fmt, ok_filter
     );
 }
 

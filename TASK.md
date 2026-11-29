@@ -84,3 +84,59 @@ Deliberate divergences (each gets a design-divergences.md entry):
 - DEBUG=1 drill: planted-bug localization with zero kernel code changes.
 
 ## Session log
+
+### Session 2026-11-29 (round 1) — the layer landed, drill proved, gates green
+
+**Mechanism** (breakpoint-step-rearm, D-33): int3/ebreak patch via a fixmap
+text-poke alias under an irqsave POKE_LOCK; the hit handler records the
+event (args out of PtRegs), restores the bytes, rewinds the pc, TF-steps
+(x86) or simulates the prologue-class instruction (riscv); the step trap
+re-arms. kretprobes: x86 return-slot rewrite; riscv saved-ra slot
+interception found by stepping the simulator to the prologue's `sd ra`.
+ftrace (D-34): batch patch of the filtered symbol set at tracer-enable,
+`func <- caller` records, graph entry/exit pairs on the kretprobe instance
+stack. kprobe events join the EXISTING framework (same ring, same
+per-event files, available_events, set_event tokens). The ebpf2 lane's
+integration edge wired: declare_site per probe + fire_static/fire_ret
+(KP_ANY-gated).
+
+**Live-found bugs** (each fixed + pinned by the suite):
+- x86 kernel-text phys translation must use the image window (LMA = VMA -
+  KERNEL_LINK_BASE); the linear-map virt_to_phys returned garbage for text
+  (phys=0x777f805e5020) and the poke landed on a random physical page.
+- riscv: the 4-byte ebreak patch over a 2-byte compressed prologue clobbers
+  the neighbor's first half → illegal-instruction oops; length-matched
+  c.ebreak now, on every patch/rearm/repair/ftrace path.
+- riscv retprobe: the ra-register rewrite dies in the epilogue's ld-ra
+  restore → the saved-ra slot interception loop (live-simulated forward to
+  the store).
+- ftrace rearm re-read memory without the restore (mark corrupted to
+  breakpoint bytes on the second hit) → restore-before-rearm.
+- The dynamic event render hook lost in a rebase conflict resolution —
+  the guest drill caught it live (trace lines ended at the event name).
+
+**Drill** (the acceptance): DEBUG=1, quiet profile, zero kernel changes —
+DRILL PASS attempt 1, wall 18.5s (boot + attach + trigger + evidence):
+kretprobe on dbg_bug_driver captured arg0=0x40; kprobe on dbg_bug_copy
+captured arg2=0x4000 — the planted corruption (<<8) localized to the
+driver, named function pair + both values in one trace read. Evidence:
+run/drill-b-serial.log (final pass), run/drill-b.sh + run/drill-cmds.txt.
+
+**Overhead numbers** (x86_64+KVM, DEBUG profile, same-boot A/B):
+- disarmed: 0 at call sites by construction (no probe = no patched byte);
+  the unprobed loop floor measured ~1.4 ns/call.
+- install: ~10-20us per probe (kallsyms resolve + one poke).
+- armed: 14,224 ns/call (5000-call bench vs the same loop unprobed) —
+  KVM intercepts int3/#DB as VM exits, the dominant term; bare-metal
+  projection ~2-4us. Recorded in D-33.
+
+**Gates**: x86_64 DEBUG build rc=0; rm build/.config make build (riscv64)
+rc=0; aarch64 build rc=0; make test 1891/1891 (private rootfs
+run/rootfs-own.img); gate_unsafe_mainline rc=0; release build rc=0 +
+boots + the layer compiles OUT (release nm: zero kprobe/bugdrill
+symbols). Known guest-side issue (NOT this lane's): main-tip
+tracefs/debugfs file reads through the alias mount return empty
+intermittently (missstat ENOENT on live children; pre-reproducible on
+bare origin/main with the same image) — writes succeed, the tree
+assertion passes in-kernel; tracked for the VFS lanes with the drill
+logs as evidence.

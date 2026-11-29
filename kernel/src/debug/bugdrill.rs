@@ -96,7 +96,9 @@ pub fn bench(n: u64) -> u64 {
     let mut acc = 0u64;
     let mut i = 0u64;
     while i < n {
-        acc = acc.wrapping_add(dbg_bench_target(acc));
+        // Single-add per iteration (the loop must stay linear — an
+        // accumulating form double-adds and overflows after ~33 iters).
+        acc = dbg_bench_target(acc);
         i += 1;
     }
     let t1 = crate::drivers::timer::monotonic_ns_since_boot();

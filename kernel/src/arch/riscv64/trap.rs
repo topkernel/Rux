@@ -674,17 +674,6 @@ fn handle_breakpoint(regs: &mut PtRegs) {
                                             // Do NOT advance epc — the task is now ZOMBIE and will not resume
                                         } else {
                                             // Kernel-mode ebreak is a kernel bug, not something to step over.
-                                            // TEMP-DEBUG (dbg-active lane): include the dispatch counters —
-                                            // the serial console drops trap-context prints.
-                                            #[cfg(feature = "debug-active")]
-                                            panic!(
-                                                "trap: ebreak in kernel mode at epc={:#x} seen={} last={:#x} i3={}",
-                                                regs.epc,
-                                                crate::trace::kprobe::DBG_EBREAK_SEEN.load(core::sync::atomic::Ordering::Relaxed),
-                                                crate::trace::kprobe::DBG_LAST_EPC.load(core::sync::atomic::Ordering::Relaxed),
-                                                crate::trace::kprobe::dbg_counters().0
-                                            );
-                                            #[cfg(not(feature = "debug-active"))]
                                             panic!(
                                                 "trap: ebreak in kernel mode at epc={:#x}",
                                                 regs.epc
