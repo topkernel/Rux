@@ -1916,3 +1916,65 @@ Two-layer verdict for the create row:
 Also this round: openpath units corrected in analysis (the ns field
 carries µs; format-string fix queued), stage-1 stamp covers the
 found-file arm only (the O_CREAT-miss arm skips it — same fix queue).
+
+## Standing round 10 (2026-11-29, kernel main=464a62da9 — kjournald-shaped background commit)
+
+Landed (2515dbc70 + boot fix 464a62da9): the reference kjournald2 shape —
+a `jbd2d` kernel thread owns commits; a non-sync handle stop past the
+lazy batch limits claims the transaction (Running → Locked under
+t_state), takes the running slot, queues it, wakes the thread, and
+returns without touching the device. Revoke-free transactions only: the
+thread then runs the commit's write-through fast path exclusively
+(disjoint block sets, EXT4_BIG_LOCK-serialized windows — the same lock
+discipline the inline commit had). Revoke-carrying commits keep the
+inline path: their journal-area log positions were never safe to
+overlap. h_sync (fsync) stays inline too, with a documented reason: an
+h_sync stop that finds the transaction already claimed SKIPS instead of
+waiting, because every h_sync caller (ext4_sync_file_inner) holds
+EXT4_BIG_LOCK across the stop and the thread needs the same lock for
+its write-through window — waiting would deadlock; the fsync's own
+durability comes from the direct per-block syncs it performs above the
+journal stop (file.rs data walk + inode-table block), and the
+write-through design keeps the buffer cache authoritative.
+
+Verification: riscv64 suite green (full make test, "All tests passed"),
+triple-arch builds green, x86/KVM boots clean (the first version forked
+at journal install — before sched_init — and panicked
+"GRQ accessed before initialization" at mount_root_filesystem; the fix
+starts the thread lazily at the first handover, the boot-fix commit).
+lat_fs -s 10240 same-rig A/B: 5150 → 5359 files/s (+4%, host-variance
+band — see below why it must be small).
+
+The measured reason the win is bounded (FSW counters + openpath, N=3000
+creates in one dir): **no commit ever fires on either kernel** —
+`j=3085.3085.3085.0.0` (3085 starts/stops, 3085 lazy, 0 fast commits,
+0 slow commits). The dirty map is keyed by block number, and a create
+loop touches the same ~5 blocks (dir block, inode-table block, sb,
+bitmaps) — `len()` stays single digits, never near the 1024 threshold.
+The create path is therefore ALREADY effectively write-through per op
+(`sd=1/15029` — sync_dirty calls skip device I/O, `wr=448` total device
+writes for the whole run, `br=62284` breads with 408 misses). The
+kjournald shape is the right funnel for when commits do fire (write
+loops with many distinct blocks; the true-journaling round below), but
+it is inert for pure create loops.
+
+Create anatomy at a 3000-entry dir (openpath cumulative medians):
+resolve 3 µs → create-callback end 270 µs (delta ≈ 267 µs) → fd-install
+end 345 µs (delta ≈ 75 µs). Both create-heavy numbers grow with dir
+size — the linear directory insert (dir_blocks_purge + O(N) space
+scan, namei.rs) is the asymptotic cost. The writer refuses
+EXT4_INDEX_FL dirs today (htree is lookup-only parity, htree.rs); the
+reference converts dirs on first growth and inserts through
+ext4_dx_add_entry (hash-placed leaf, node splits, no index shrink on
+remove). The rig image has dir_index and NO metadata_csum (dumpe2fs),
+so dx checksum tails are out of scope for this rig.
+
+Next structural round (queued): htree write side — make_indexed_dir +
+dx_add_entry + leaf split + remove-via-htree, dropping the two
+EOPNOTSUPP refusals (namei.rs:610 insert, :1896 remove). This is the
+lever for the lat_fs create gap (17× at 10k files vs reference ~5 µs
+op; the linear scan is the whale). True journaling for the create path
+(register dirty without the eager per-block syncs, commit on interval
++ capacity) is the round after — it needs the journal-area record
+writes the current fast path skips, so recovery covers unsynced
+creates.
