@@ -286,6 +286,34 @@ unsafe impl Send for crate::fs::ext4::Ext4FileSystem {}
 // locking; device pointer is read-only after initialization.
 unsafe impl Sync for crate::fs::ext4::Ext4FileSystem {}
 
+// SAFETY: Journal's mutable state is either atomic (flags, errno, log
+// sequence counters, log head/tail/free), spinlock-protected (the
+// running/committing transaction slots, the revoke spill vec, the
+// checkpoint list), or initialized once at journal load and read-only
+// afterwards (j_sb_buffer/j_superblock raw pointers, device handles,
+// geometry, j_devname). Device writes out of the commit path run under
+// EXT4_BIG_LOCK (commit.rs write-through windows, task-recursive), and
+// the background commit thread only ever runs the write-through fast
+// path (kjournald.rs hands over revoke-free transactions only), so
+// concurrent commits never share a mutable window.
+unsafe impl Send for crate::fs::jbd2::Journal {}
+
+unsafe impl Sync for crate::fs::jbd2::Journal {}
+
+// SAFETY: Transaction's live tracking state is the Spinlock-protected
+// t_dirty_buffers map and t_revoke_records vec plus atomics (t_updates,
+// t_outstanding_credits, t_state, counters); t_journal is an immutable
+// Arc. The t_reserved_list/t_buffers/t_forget/t_checkpoint_list/
+// t_shadow_list raw pointers are legacy list heads that stay null in
+// this implementation (never dereferenced — buffer tracking goes
+// through the dirty map) and t_inode_list is unused; they carry no
+// cross-task access. Handover to the background commit thread (the only
+// new cross-task share) moves the whole transaction: the handing task
+// stops touching it after hand_over returns.
+unsafe impl Send for crate::fs::jbd2::Transaction {}
+
+unsafe impl Sync for crate::fs::jbd2::Transaction {}
+
 // SAFETY: File is only shared across threads when referenced through Arc,
 // and all mutable access goes through Spinlock or UnsafeCell fields that
 // are synchronized with IRQ-safe locking.

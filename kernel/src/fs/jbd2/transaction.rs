@@ -296,6 +296,71 @@ pub fn jbd2_journal_stop(handle: &mut Handle) -> Result<(), i32> {
             handle.h_transaction = None;
             return Ok(());
         }
+
+        // Batch limits exceeded: hand the transaction to the commit
+        // thread (kjournald shape — reference kjournald2 owns commits; a
+        // stopping handle only switches transactions and wakes the
+        // thread). The create/write caller no longer waits for the
+        // device write-back; the thread's commit takes EXT4_BIG_LOCK
+        // itself, so it stays mutually exclusive with concurrent ext4
+        // mutations exactly as the inline commit was.
+        //
+        // Revoke-free transactions only: the thread then runs the
+        // commit's write-through fast path exclusively (disjoint block
+        // sets, BIG_LOCK-serialized windows). Revoke-carrying commits
+        // would additionally write the journal area (slow path), whose
+        // log-position bookkeeping was never safe to overlap — they keep
+        // the inline commit below, exactly the pre-async behavior.
+        if txn.t_revoke_records.lock().is_empty() {
+            if super::kjournald::hand_over(&journal, &txn) {
+                // jbd2_start_commit fires at the handover; the thread
+                // fires jbd2_end_commit when the commit lands (the pair
+                // brackets the async commit like the reference's
+                // thread-side tracepoints).
+                if crate::trace::EVENT_JBD2_START_COMMIT.armed() {
+                    if let Some(d) = journal
+                        .j_bio_device
+                        .map(|d| (d.major << 20) | d.first_minor)
+                    {
+                        crate::trace::trace_jbd2_start_commit(d, txn.t_tid, 0);
+                    }
+                }
+                handle.h_transaction = None;
+                return Ok(());
+            }
+            // Claim lost: another stop of this transaction already
+            // handed it over to the thread. Nothing left to commit
+            // here — the thread owns the registered buffers.
+            handle.h_transaction = None;
+            return Ok(());
+        }
+        // Revoke-carrying transaction: fall through to the inline commit.
+    }
+
+    // h_sync (fsync/sync) commits inline, as before. Claim the
+    // transaction first: if it was already handed to the commit thread,
+    // committing here would race the thread's own commit of the same
+    // buffers — and waiting for the thread would deadlock, because every
+    // h_sync caller (ext4_sync_file_inner) holds EXT4_BIG_LOCK across
+    // this stop and the thread needs that same lock for its
+    // write-through window. Skip instead: the caller's durability
+    // obligations are met by the direct per-block syncs it performs above
+    // this stop (ext4_sync_file syncs the file's data blocks and its
+    // inode-table block), and the write-through design keeps the buffer
+    // cache authoritative — the thread's commit writes no journal-area
+    // blocks, so nothing can replay over the synced state.
+    let claimed_here = {
+        let mut st = txn.t_state.lock();
+        if *st == TransactionState::Running {
+            *st = TransactionState::Locked;
+            true
+        } else {
+            false
+        }
+    };
+    if !claimed_here {
+        handle.h_transaction = None;
+        return if err != 0 { Err(err) } else { Ok(()) };
     }
 
     // On single-core: always commit synchronously when last handle stops

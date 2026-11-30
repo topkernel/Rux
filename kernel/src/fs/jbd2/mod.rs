@@ -13,6 +13,7 @@ pub mod types;
 pub mod journal;
 pub mod transaction;
 pub mod commit;
+pub mod kjournald;
 pub mod recovery;
 pub mod checkpoint;
 pub mod revoke;
