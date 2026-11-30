@@ -30,6 +30,7 @@ pub mod namei;
 pub mod journal;
 pub mod csum;
 pub mod htree;
+pub mod htree_write;
 
 use crate::sync::spinlock::Spinlock;
 use alloc::boxed::Box;
@@ -178,6 +179,13 @@ pub struct Ext4FileSystem {
     /// HTREE name-hash seed (s_hash_seed, sb offset 0xEC): dx_probe feeds
     /// it to the half-md4/TEA name hash. Populated at mount.
     pub hash_seed: [u32; 4],
+    /// dir_index (s_feature_compat 0x2): the dx directory index is a
+    /// compatible feature — writers may set EXT4_INDEX_FL and must then
+    /// maintain the index (htree_write).
+    pub dir_index: bool,
+    /// s_def_hash_version (sb offset 0x58): the hash version new dx
+    /// roots carry (reference make_indexed_dir uses EXT4_SB->s_def_hash_version).
+    pub def_hash_version: u8,
     /// s_flags unsigned-hash flag (0x0002): dx_probe bumps the SIGNED
     /// hash base version by +3 when set.
     pub hash_unsigned: bool,
@@ -216,6 +224,8 @@ impl Ext4FileSystem {
             csum_seed: 0,
             hash_seed: [0; 4],
             hash_unsigned: false,
+            dir_index: false,
+            def_hash_version: 1,
             dir_blocks_memo: Spinlock::new(Vec::new()),
             read_only: false,
         }
@@ -543,6 +553,9 @@ impl Ext4FileSystem {
             // sb offset 0xEC and the s_flags unsigned-hash bit 0x0002.
             self.hash_seed = ext4_sb.s_hash_seed;
             self.hash_unsigned = ext4_sb.s_flags & 0x0002 != 0;
+            // EXT4_FEATURE_COMPAT_DIR_INDEX = 0x0020 (reference ext4.h).
+            self.dir_index = ext4_sb.s_feature_compat & 0x0020 != 0;
+            self.def_hash_version = ext4_sb.s_def_hash_version;
             *self.group_descs.lock() = group_descs;
 
             Ok(())
@@ -2383,12 +2396,12 @@ fn add_dir_entry(
 ) -> Result<(), i32> {
     use crate::fs::bio;
 
-    // htree-indexed directories (EXT4_INDEX_FL / dx_root magic): our
-    // directory writer is linear-only — inserting into an indexed
-    // directory without updating the dx tree leaves real Linux unable to
-    // find the entry. Conservatively refuse the write (review 5.5).
+    // htree-indexed parent: the entry goes through the dx tree. The
+    // unified writer (namei::ext4_add_entry) handles insertion, splits
+    // and the corrupt-index linear fallback; the in-place linear code
+    // below keeps serving non-indexed parents.
     if parent.flags & features::EXT4_INDEX_FL != 0 {
-        return Err(-(crate::errno::constants::EOPNOTSUPP as i32));
+        return namei::ext4_add_entry(fs, parent.ino, name.as_bytes(), ino, file_type);
     }
 
     // Get parent's data blocks
@@ -2489,7 +2502,26 @@ fn add_dir_entry(
         }
     }
 
-    // All blocks are full, need to allocate a new block
+    // All blocks are full. Reference __ext4_add_entry: a single-block
+    // directory growing for the first time under dir_index converts to
+    // an indexed directory (make_indexed_dir) and the pending entry
+    // lands through the dx tree.
+    if blocks.len() == 1
+        && !fs.metadata_csum
+        && super::ext4::htree_write::sb_has_dir_index(fs)
+    {
+        // NOTE: inode::read_inode (the OnDisk reader), not fs.read_inode
+        // (the VFS in-memory Inode) — make_indexed_dir edits the disk form.
+        let mut dir_disk = inode::read_inode(fs, parent.ino)?;
+        return super::ext4::htree_write::make_indexed_dir(
+            fs,
+            parent.ino,
+            &mut dir_disk,
+            name.as_bytes(),
+            ino,
+            file_type,
+        );
+    }
     append_dir_block(fs, parent, name, ino, file_type, entry_size, block_size)
 }
 
