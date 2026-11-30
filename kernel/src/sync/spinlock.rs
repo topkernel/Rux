@@ -685,6 +685,39 @@ impl RawSpinlock {
                 }
             }
             crate::console::uart_putc_raw(b'\n');
+        } else if let Some((base, sz, ci)) = crate::mm::slab::slab_region_span(lock_addr as usize) {
+            // heapaudit: the STATIC SLAB region (every <=4KiB Rust
+            // allocation) — previously invisible to both span probes
+            // (the "no live allocator span" scribble-hunt face).
+            let msg = b"LOCK-OBJ: slab c";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::putdec(ci as u64);
+            let msg = b"-";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::putdec(sz as u64);
+            let msg = b" base=0x";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::puthex(base as u64);
+            let msg = b" words=";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            for i in 0..6 {
+                // SAFETY: diagnostic read of the object's first words;
+                // the span was computed from the page header geometry.
+                let w = crate::sync::edges::read_unaligned_u64(base + i * 8);
+                Self::puthex(w);
+                if i < 5 {
+                    crate::console::uart_putc_raw(b',');
+                }
+            }
+            crate::console::uart_putc_raw(b'\n');
         } else if let Some((base, order, free)) =
             crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.buddy_block_span(lock_addr as usize)
         {
@@ -764,27 +797,46 @@ impl RawSpinlock {
                     crate::console::uart_putc_raw(b);
                 }
                 Self::puthex(base as u64);
-                crate::console::uart_putc_raw(b'\n');
-            } else if let Some((base, order, free)) =
-                crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.buddy_block_span(lock_addr as usize)
-            {
-                let msg = b"LOCK-OBJ: buddy order-";
-                for &b in msg {
-                    crate::console::uart_putc_raw(b);
-                }
-                Self::putdec(order as u64);
-                let msg = b" base=0x";
-                for &b in msg {
-                    crate::console::uart_putc_raw(b);
-                }
-                Self::puthex(base as u64);
-                let msg = b" free=";
-                for &b in msg {
-                    crate::console::uart_putc_raw(b);
-                }
-                Self::putdec(free as u64);
-                crate::console::uart_putc_raw(b'\n');
+            crate::console::uart_putc_raw(b'\n');
+        } else if let Some((base, sz, ci)) = crate::mm::slab::slab_region_span(lock_addr as usize) {
+            // heapaudit: the STATIC SLAB region — previously invisible to
+            // both span probes (the "no live allocator span" face).
+            let msg = b"LOCK-OBJ: slab c";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
             }
+            Self::putdec(ci as u64);
+            let msg = b"-";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::putdec(sz as u64);
+            let msg = b" base=0x";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::puthex(base as u64);
+            crate::console::uart_putc_raw(b'\n');
+        } else if let Some((base, order, free)) =
+            crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.buddy_block_span(lock_addr as usize)
+        {
+            let msg = b"LOCK-OBJ: buddy order-";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::putdec(order as u64);
+            let msg = b" base=0x";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::puthex(base as u64);
+            let msg = b" free=";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::putdec(free as u64);
+            crate::console::uart_putc_raw(b'\n');
+        }
         }
 
         // rux:watchdog (retired dfx=watchdog) (dfx-migrate: rux:taskdump kind=WATCHDOG):

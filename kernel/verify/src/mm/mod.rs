@@ -26,3 +26,4 @@ pub mod layout_test;
 pub mod oom_kill_test;
 pub mod meminfo_test;
 pub mod pfn_valid_test;
+pub mod dfguard_test;
