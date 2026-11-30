@@ -57,7 +57,7 @@
 #               both architectures (x86_64 via its own kernel + image)
 #   fuzz        the filesystem fuzzer against the fleet images
 #   integration whole-suite runs (LTP): a bounded sample of the suite
-#               list through test/ltpscan/run1.sh on a private image
+#               list through scripts/test/ltpscan/run1.sh on a private image
 #               copy; the standing full scans are not touched
 #
 # Architectures: riscv64 (primary) and x86_64. The x86_64 leg needs its
@@ -130,7 +130,11 @@ ORIG_ARGS=("$@")
 # The repository root. RUX_ROOT lets the detached daemon run from a
 # snapshot copy of this script (kept next to the records) without losing
 # the root it belongs to.
-ROOT="${RUX_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+# The script lives at scripts/test/suite.sh — dirname/$0 is two levels
+# deep, so the root is TWO .. hops. The old single hop resolved to
+# scripts/ and every "make build" under --mode all failed with "no
+# rule to make target 'build'" (observed 2026-11-30 stress round).
+ROOT="${RUX_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 cd "$ROOT"
 
 # C probe sources are tarball-packed, not git-tracked; make sure they
@@ -369,10 +373,10 @@ formal-spin|formal|host|600|make spin
 formal-kani|formal|host|1800|make kani
 formal-miri|formal|host|4200|make miri
 perf-gate|perf|riscv64|1200|run/perf-gate.sh --tiers 1 --kernel __KERNEL__
-stress-oomchurn|stress|riscv64|__STRESS__|python3 test/oomchurn_boot.py --kernel __KERNEL__ --secs __STRESS__ --mode fake --mb 400 --fork-n 2 --mem 2G
-stability-boot|stability|riscv64|__STAB__|python3 test/boot-soak-fast.py --seconds __STAB__ --kernel __KERNEL__
-monkey-riscv64|monkey|riscv64|__MONKEY__|python3 test/stress/monkey.py --kernel __KERNEL__ --rootfs test/rootfs.img --instances __INSTANCES__ --minutes __MONKEY_MIN__ --arch riscv64 --out __OUT__/monkey-riscv64
-monkey-x86_64|monkey|x86_64|__MONKEY__|python3 test/stress/monkey.py --kernel __X86_KERNEL__ --rootfs __X86_IMAGE__ --instances __INSTANCES__ --minutes __MONKEY_MIN__ --arch x86_64 --out __OUT__/monkey-x86_64
+stress-oomchurn|stress|riscv64|__STRESS__|python3 scripts/test/oomchurn_boot.py --kernel __KERNEL__ --secs __STRESS__ --mode fake --mb 400 --fork-n 2 --mem 2G
+stability-boot|stability|riscv64|__STAB__|python3 scripts/test/boot-soak-fast.py --seconds __STAB__ --kernel __KERNEL__
+monkey-riscv64|monkey|riscv64|__MONKEY__|python3 scripts/test/stress/monkey.py --kernel __KERNEL__ --rootfs test/rootfs.img --instances __INSTANCES__ --minutes __MONKEY_MIN__ --arch riscv64 --out __OUT__/monkey-riscv64
+monkey-x86_64|monkey|x86_64|__MONKEY__|python3 scripts/test/stress/monkey.py --kernel __X86_KERNEL__ --rootfs __X86_IMAGE__ --instances __INSTANCES__ --minutes __MONKEY_MIN__ --arch x86_64 --out __OUT__/monkey-x86_64
 fuzz-fs|fuzz|riscv64|__FUZZ__|__FUZZ_FS__
 integration-ltp|integration|riscv64|__LTP__|__LTP_CMD__
 ROWS
@@ -682,6 +686,10 @@ if [ -z "$OUT" ]; then
     OUT="$SUITE_ROOT/$STAMP"
 fi
 mkdir -p "$OUT"
+# The per-round kernel staging cp (suite kernel-<stamp>) and the fleet
+# image directory both live under run/suite|run/fleet — create them so
+# the first round on a fresh tree does not die on cp.
+mkdir -p "$ROOT/run/suite" "$ROOT/run/fleet/images"
 PIDFILE="$OUT/pids"
 : > "$PIDFILE"
 
@@ -790,7 +798,7 @@ LTP_CMD="echo 'no LTP suite at $LTP_DIR (need tests-all.txt)'; exit 3"
 if [ -f "$LTP_DIR/tests-all.txt" ] && [ -f "$ROOT/test/rootfs.img" ]; then
     LTP_PRIVATE="$OUT/ltp-rootfs.img"
     LTP_LIST="$(grep -v '^#' "$LTP_DIR/tests-all.txt" | head -30 | paste -sd, -)"
-    LTP_CMD="cp '$ROOT/test/rootfs.img' '$LTP_PRIVATE' && LTP_OUT_DIR='$OUT/ltp' KERNEL='__KERNEL__' IMAGE='$LTP_PRIVATE' test/ltpscan/run1.sh -t __LTP__ '$LTP_LIST'"
+    LTP_CMD="cp '$ROOT/test/rootfs.img' '$LTP_PRIVATE' && LTP_OUT_DIR='$OUT/ltp' KERNEL='__KERNEL__' IMAGE='$LTP_PRIVATE' scripts/test/ltpscan/run1.sh -t __LTP__ '$LTP_LIST'"
 fi
 
 : > "$OUT/summary.tsv"
@@ -862,6 +870,7 @@ done
 
 # The rows are executed here (the pipeline above runs in a subshell, so the
 # list is re-read from the file).
+: > "$OUT/.rows"
 while IFS='|' read -r name kind arch tmo cmd; do
     [ -n "$name" ] || continue
     run_one "$name" "$kind" "$arch" "$tmo" "$cmd"
