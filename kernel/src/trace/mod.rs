@@ -2830,6 +2830,26 @@ tracepoints! {
         let kind = args[0];
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
+
+    /// rux:hardlockup — the NMI hard-lockup detector (debug-alignment
+    /// GAP 1, nmi-watch lane; the event IS the detector's structured
+    /// observation — the human splat goes to the lockless console
+    /// because NMI context cannot printk). Emitted once per lockup
+    /// episode from NMI context (rate-limited by the episode latch):
+    /// kind=0 SPLAT, pid= the interrupted task, a= the frozen
+    /// serviced-tick count, b= the elapsed seconds.
+    EVENT_HARDLOCKUP / hardlockup_fmt / trace_hardlockup :
+        "rux", "hardlockup", 111,
+    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
+    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
+             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
+             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
+    call (kind: u32, pid: u32, a: u64, b: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        let kind = args[0];
+        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
+    };
 }
 /// The trace_marker pseudo-event. NOT in EVENTS on purpose: a marker
 /// is not an enable-gated tracepoint (the reference records marker

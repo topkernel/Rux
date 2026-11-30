@@ -103,13 +103,13 @@ pub fn init_from_cmdline() {
 // Lock-free, allocation-free console writers
 // ============================================================================
 
-fn putc(b: u8) {
+pub(crate) fn putc(b: u8) {
     // putchar_no_lock is the SBI/UART raw write — no locks, no printk,
     // IRQ-off safe (same writer family taskdump uses).
     crate::console::putchar_no_lock(b);
 }
 
-fn put_lit(s: &[u8]) {
+pub(crate) fn put_lit(s: &[u8]) {
     // Batched TX (one bounded THRE wait per burst): ~16x less UART
     // register traffic than per-byte putc, and far smaller interleave
     // windows when another CPU chats raw-serial at the same time
@@ -117,7 +117,7 @@ fn put_lit(s: &[u8]) {
     crate::console::puts_bytes_no_lock(s);
 }
 
-fn put_hex(v: u64) {
+pub(crate) fn put_hex(v: u64) {
     let mut shift = 64;
     while shift > 0 {
         shift -= 4;
@@ -130,7 +130,7 @@ fn put_hex(v: u64) {
     }
 }
 
-fn put_dec(mut v: u64) {
+pub(crate) fn put_dec(mut v: u64) {
     let mut buf = [0u8; 20];
     let mut n = 0;
     loop {
@@ -147,7 +147,7 @@ fn put_dec(mut v: u64) {
     }
 }
 
-fn put_dec_i(v: i64) {
+pub(crate) fn put_dec_i(v: i64) {
     if v < 0 {
         putc(b'-');
         put_dec(v.unsigned_abs());
@@ -159,7 +159,7 @@ fn put_dec_i(v: i64) {
 /// Print `name+0xoff/0xsize` for a code address WITHOUT allocating
 /// (`ksyms::format_symbol` returns a String — the heap may be the
 /// wedged subsystem). `?` when the table cannot resolve it.
-fn put_sym(pc: u64) {
+pub(crate) fn put_sym(pc: u64) {
     match crate::debug::ksyms::lookup(pc) {
         Some((name, addr, size)) => {
             put_lit(name.as_bytes());

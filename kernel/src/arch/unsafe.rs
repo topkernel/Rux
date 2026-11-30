@@ -14658,6 +14658,25 @@ pub mod x86_64 {
         // INV-ARCH-TRAP-51 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 
+        // INV-ARCH-TRAP-77 (nmi-watch lane, debug-alignment GAP 1): the
+        // NMI entry thunk. The vector-2 stub (trap.S stub_nmi) calls
+        // this with ITS OWN frame pointer and the GS-read CPU number.
+        // Owned by the floor because (a) `#[no_mangle]` is an
+        // unsafe-attribute (the safe debug module is
+        // forbid(unsafe_code)) and (b) the raw frame-pointer adoption is
+        // the INV-FOR-3 edge's owner decision: the frame is the stub's
+        // own pushed PtRegs at the top of the interrupted stack —
+        // machine-lifetime for the handler's body, nested-NMI entries
+        // push below it (see the stub_nmi nesting comment). Everything
+        // downstream (counter updates, splat, walk) is safe code in
+        // debug/hardlockup.rs under the module's no-lock/no-alloc/
+        // no-printk NMI contract.
+        #[no_mangle]
+        pub extern "C" fn x86_nmi_entry(regs: *mut PtRegs, cpu: usize)  {
+
+            crate::debug::hardlockup::nmi_entry(regs, cpu)
+        }
+
         /// Trap handler — called by trap.S stubs with the frame pointer, CPU id,
         /// and the raw vector number (third argument: x86 has no scause-like
         /// frame field, so the stub passes its identity; the error code stays in
@@ -14798,13 +14817,15 @@ pub mod x86_64 {
 
                         vec::NM => handle_device_not_available(),
 
-                        vec::NMI => {
-                            // No NMI source is configured on this board (no PMU/
-                            // perfctr wiring); a stray NMI is worth one line.
-                            // HOTPATH-PRINT: unreachable per-hit — no NMI source
-                            // exists on this board; one line per stray NMI.
-                            crate::pr_warn!("trap: unexpected NMI at rip={:#x}", regs_ref.rip);
-                        }
+                        // vec::NMI (2) never reaches this dispatcher: the IDT
+                        // wires vector 2 to the dedicated stub_nmi (trap.S),
+                        // whose handler is x86_nmi_entry (debug/hardlockup.rs)
+                        // and whose exit tail is a bare restore — NMI context
+                        // must not run trap_exit's signal/resched machinery,
+                        // and must work while the interrupted CPU has IF=0
+                        // (the whole point of the hard-lockup detector). The
+                        // stray-NMI line this arm used to print moved into
+                        // hardlockup's STRAY counter + nmiwd report pass.
 
                         LOCAL_TIMER => {
                             // Fleet s2 session-6 discriminator, x86_64 twin: the
@@ -15469,6 +15490,10 @@ pub mod x86_64 {
                     static stub_228: u8;
                     static stub_229: u8;
                     static stub_129: u8;
+                    // vector 2 NMI gate (debug-alignment GAP 1): dedicated
+                    // entry — its own handler call and a bare restore tail,
+                    // never trap_exit (no signal/resched from NMI context).
+                    static stub_nmi: u8;
                 }
 
                 let stubs: [*const u8; 48] = [
@@ -15496,9 +15521,15 @@ pub mod x86_64 {
                 let idt =  &raw mut IDT_X86 ;
                 for (v, entry) in { unsafe { (*idt).iter_mut() } }.enumerate() {
                     // int1/int3/into are reachable from user mode (DPL 3); #DF
-                    // uses IST1; everything else is a plain kernel interrupt gate.
+                    // uses IST1; vector 2 (NMI) gets the dedicated stub_nmi
+                    // (its own handler + bare restore tail — see the
+                    // stub_nmi block in trap.S for why the generic
+                    // trap_exit tail is forbidden in NMI context);
+                    // everything else is a plain kernel interrupt gate.
                     let lv = crate::drivers::intc::apic::LOCAL_TIMER_VECTOR as usize;
-                    let stub: *const u8 = if v < 48 {
+                    let stub: *const u8 = if v == 2 {
+                        &raw const stub_nmi
+                    } else if v < 48 {
                         stubs[v]
                     } else if v >= lv && v <= crate::arch::ipi::IPI_LAST as usize {
                         apic_stubs[v - lv]

@@ -1253,6 +1253,15 @@ pub fn rust_main_tail() -> ! {
         // run_all_tests instead.
         crate::debug::dlspin::late_init();
 
+        // NMI hard-lockup detector late slot (x86_64, debug-alignment
+        // GAP 1, nmi-watch lane): the pinned nmiwd/N sender threads and
+        // the smoke/drill kthreads need secondaries online + the
+        // scheduler live (the exact reason dlspin's wedge hook sits in
+        // this same slot — see its comment above). The senders' hres
+        // wakes are what keeps NMIs flowing from every healthy CPU.
+        #[cfg(feature = "x86_64")]
+        crate::debug::hardlockup::late_init();
+
         // ========== Enter scheduler main loop ==========
         // Note: don't use println! here — it might deadlock if printk lock is held
 

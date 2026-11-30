@@ -170,6 +170,25 @@ const ICR_FIXED: u32 = 0x0000;
 const ICR_INIT: u32 = 0x0500;
 const ICR_STARTUP: u32 = 0x0600;
 const ICR_LEVEL_ASSERT: u32 = 1 << 14;
+/// Delivery mode 100b (SDM Vol 3 10.6.1, ICR bits 10:8): NMI. The
+/// target takes it through its IDT NMI vector (2) regardless of IF —
+/// the interrupt class the cross-NMI hard-lockup watchdog
+/// (debug/hardlockup.rs) exists for: it must interrupt a CPU spinning
+/// with IRQs off, which no FIXED IPI (and no REMOTE-BT IRQ_WORK) can.
+/// The vector field carries NMI_VECTOR (2); implementations that
+/// ignore the vector field for NMI delivery still land on vector 2.
+pub const ICR_NMI: u32 = 0x0400;
+/// The architectural NMI vector (IDT entry 2).
+pub const NMI_VECTOR: u8 = 0x02;
+
+/// Send an NMI (delivery mode 100b) to the CPU whose LAPIC id is
+/// `dest`. Physical destination mode, same ICR discipline as
+/// `send_ipi` (x2APIC MSR write or MMICR write after delivery-status
+/// clears). NOTE: the KVM PV-IPI hypercall has no NMI delivery mode —
+/// this path always takes the raw ICR write.
+pub fn send_nmi(dest: u32) {
+    send_icr(dest, ICR_NMI | NMI_VECTOR as u32);
+}
 
 /// Send a fixed-mode IPI with `vector` to the CPU whose LAPIC id is
 /// `dest`.  Physical destination mode.

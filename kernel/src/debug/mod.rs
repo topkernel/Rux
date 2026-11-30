@@ -37,6 +37,13 @@ pub mod bug;
 
 pub mod softlockup;
 pub mod hung_task;
+/// NMI hard-lockup detector (x86_64 only — the other arches have no
+/// architectural NMI; see docs/architecture/design-divergences.md
+/// D-ARCHNMI-1): the debug-alignment GAP 1 detector. Boot params
+/// nmi_watchdog= / nmi_smoke= / hardlockup=; sysctl
+/// /proc/sys/kernel/nmi_watchdog.
+#[cfg(feature = "x86_64")]
+pub mod hardlockup;
 // (round-5: debug/sbi_debug.rs DELETED — the SBI low-level print helpers
 // had zero consumers anywhere in the tree; same dead-hunt-module class
 // as round-4D's hexdump.rs.)
@@ -140,6 +147,9 @@ pub fn init() {
     // spinpanic=/spindeadlock= (D-31): spinlock-deadlock last-gasp boot
     // policy (standalone boot params, oops=/forkprof= pattern).
     dlspin::init_from_cmdline();
+    // nmi_watchdog=/nmi_smoke=/hardlockup= boot params (x86_64).
+    #[cfg(feature = "x86_64")]
+    hardlockup::init_from_cmdline();
     softlockup::init();
     // hung_task detector is deferred — it requires kthread infrastructure
     // that may not be fully ready during early boot. Enable after testing.
