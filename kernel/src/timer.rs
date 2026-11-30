@@ -1002,6 +1002,45 @@ pub fn expire_hres_inline() -> bool {
         }
     }
     let now_time = crate::drivers::timer::read_time();
+    // hres-gate stall watch (reference timer-wheel diagnostics shape):
+    // the gate must open within a tick of the earliest deadline. If it
+    // stays closed across 100 consecutive tick arrivals, print both
+    // sides once per 60 s — the wedge is then readable directly as
+    // "next is in the wrong domain/unit" or "now is frozen" instead of
+    // being inferred from stranded sleepers.
+    {
+        static GATE_FALSE_STREAK: [core::sync::atomic::AtomicU64;
+            crate::config::MAX_CPUS] =
+            [const { core::sync::atomic::AtomicU64::new(0) };
+                crate::config::MAX_CPUS];
+        static GATE_STUCK_PRINT_J: [core::sync::atomic::AtomicU64;
+            crate::config::MAX_CPUS] =
+            [const { core::sync::atomic::AtomicU64::new(0) };
+                crate::config::MAX_CPUS];
+        let cpu = crate::arch::cpu_id() as usize;
+        if cpu < crate::config::MAX_CPUS {
+            let next = HRES_NEXT.load(Ordering::Acquire);
+            if next > now_time {
+                let streak = GATE_FALSE_STREAK[cpu].fetch_add(1, Ordering::Relaxed) + 1;
+                if streak >= 100 {
+                    let j = crate::drivers::timer::get_jiffies();
+                    let pj = GATE_STUCK_PRINT_J[cpu].load(Ordering::Relaxed);
+                    if pj == 0 || j.saturating_sub(pj) >= crate::config::TIMER_CLOCK_FREQ_HZ * 60 {
+                        GATE_STUCK_PRINT_J[cpu].store(j, Ordering::Relaxed);
+                        crate::pr_warn!(
+                            "hres-gate stuck: next={} now={} cpu={} streak={}",
+                            next,
+                            now_time,
+                            cpu,
+                            streak,
+                        );
+                    }
+                }
+            } else {
+                GATE_FALSE_STREAK[cpu].store(0, Ordering::Relaxed);
+            }
+        }
+    }
     if HRES_NEXT.load(Ordering::Acquire) > now_time {
         return false;
     }
