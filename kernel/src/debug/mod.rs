@@ -25,6 +25,7 @@
 //! bug!()                    // Unconditional fatal BUG
 //! ```
 
+pub mod bootsample;
 pub mod mmforensics;
 pub mod taint;
 /// Allocator class-lock holder watch (cmdline `rux:allocwatch (retired dfx=allocwatch)`): cross-CPU
