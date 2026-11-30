@@ -724,7 +724,7 @@ fn ext4_add_entry_locked(
     write_entry_block_ordered(fs, new_block_nr, &new_block)?;
 
     // Update directory inode to reference new block
-    add_block_to_inode(fs, dir_ino, &dir, new_block_nr)?;
+    add_block_to_inode(fs, dir_ino, &mut dir, new_block_nr)?;
 
     Ok(())
 }
@@ -1177,28 +1177,35 @@ fn create_initial_entry(
 }
 
 /// Add block to inode's block list
-fn add_block_to_inode(
+pub(crate) fn add_block_to_inode(
     fs: &Ext4FileSystem,
     ino: u32,
-    inode: &Ext4InodeOnDisk,
+    // MUTABLE: the caller's inode snapshot is updated in place (i_size,
+    // i_blocks, extent/i_block) so subsequent block lookups in the same
+    // operation resolve the newly attached block. The old copy-based
+    // version left the caller stale — the htree writer then recomputed a
+    // colliding logical index and resolved its own leaf's logical block
+    // to 0 through the stale snapshot, writing a directory leaf over the
+    // primary superblock (data corruption; fixed ahead of the htree
+    // writer landing).
+    inode: &mut Ext4InodeOnDisk,
     block_nr: u64,
 ) -> Result<(), i32> {
-    let mut new_inode = *inode;
     let block_size = fs.block_size;
 
     // Check if using extents
-    if (new_inode.i_flags & 0x80000) != 0 {
-        return add_block_to_inode_extent(fs, ino, &mut new_inode, block_nr, block_size);
+    if (inode.i_flags & 0x80000) != 0 {
+        return add_block_to_inode_extent(fs, ino, inode, block_nr, block_size);
     }
 
     // Direct/indirect block mode: find free slot in i_block array
     for i in 0..12 {
-        if new_inode.i_block[i] == 0 {
-            new_inode.i_block[i] = block_nr as u32;
-            new_inode.i_size += block_size;
-            new_inode.i_blocks += (block_size / 512) as u32;
+        if inode.i_block[i] == 0 {
+            inode.i_block[i] = block_nr as u32;
+            inode.i_size += block_size;
+            inode.i_blocks += (block_size / 512) as u32;
 
-            super::inode::write_inode_disk(fs, ino, &new_inode)?;
+            super::inode::write_inode_disk(fs, ino, inode)?;
             return Ok(());
         }
     }
