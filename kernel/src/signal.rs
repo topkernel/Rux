@@ -3589,7 +3589,39 @@ fn send_signal_locked_info(
         && task.sigmask & (1u64 << (sig - 1)) != 0;
     if !sig_blocked {
         if let Some(action) = signal_ref.get_action(sig) {
-            if action.action() == SigActionKind::Ignore && task.tracer_pid() == 0 {
+            // (vfs-alias lane) sig_kernel_ignore() arm — Linux sig_ignored()
+            // is SIG_IGN **OR SIG_DFL over the default-discard set**
+            // (SIGCHLD/SIGURG/SIGWINCH; signal(7)'s "ignore" column).
+            // execve resets every handler to SIG_DFL (POSIX), so every
+            // post-exec task holds SIGCHLD at kind=Default: each child
+            // exit previously pended SIGCHLD on the parent, and any
+            // interruptible wait in the parent — a blocked read of a
+            // $( ) substitution pipe, the toybox-sh command-substitution
+            // shape — returned -EINTR. Toybox readall treats ANY read
+            // error as fatal (no EINTR retry), so one SIGCHLD landing
+            // while the shell sat in read() emptied the whole
+            // substitution: the intermittent empty-read class on the
+            // debug-acceptance read loops (66/200 on the $(printf hello)
+            // floor probe, 10-17% per file on the 8-file acceptance
+            // harness). The reference never wakes an interruptible
+            // sleeper for these signals at all; discarding at send
+            // mirrors that. Blocked signals are exempt (checked above —
+            // signalfd/sigwaitinfo consumers keep them pending), traced
+            // tasks are exempt (the tracer must see every signal as a
+            // stop), and SIGCONT stays OUT of the default-discard set on
+            // purpose: its continue side effect must fire even at SIG_DFL
+            // (the reference prepare_signal runs it before the ignore
+            // drop; ours lives on the delivery path), so dropping the
+            // send would strand a stopped task.
+            let dfl_ignore = sig == Signal::SIGCHLD as i32
+                || sig == Signal::SIGURG as i32
+                || sig == Signal::SIGWINCH as i32;
+            let ignored = match action.action() {
+                SigActionKind::Ignore => true,
+                SigActionKind::Default => dfl_ignore,
+                SigActionKind::Handler => false,
+            };
+            if ignored && task.tracer_pid() == 0 {
                 emit(1);
                 return Ok(());
             }
