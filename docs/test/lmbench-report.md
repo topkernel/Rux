@@ -2032,3 +2032,24 @@ the create row measures; the htree change only moves ext4), then the
 true-journaling round (register dirty without the eager per-block
 syncs; commit on interval + capacity with journal-area records so
 recovery covers unsynced creates).
+
+### lat_fs -s 10240 post-htree A/B (2026-11-30, med-of-available-runs, kernel 85dbae914 vs baf63a902)
+
+Same rig (lm-p0.img, KVM q35 smp8, budget=200, runner /test/lmbench_run
+— cwd /test, ext4 rootfs confirmed). Rows: create rate, then the
+lookup-driven phase rate.
+
+- create: base median 5217/s (n=2: 5150, 5285) vs htree median
+  5012/s (n=2: 4906, 5118) — flat/noise. Pure-append inserts: the
+  linear tail-block-first scan is already O(1) per op here, and the dx
+  probe reads one extra block (the root); no create win was expected.
+- lookup phase: base median 20607/s (15012, 26202) vs htree median
+  154574/s (132995, 176154) — **7.5× faster**, the dx probe replacing
+  the O(blocks) linear scan per name at 10240 entries.
+
+The create row remains the structural gap (reference guest-in-guest
+band 206k-292k/s): that is the true-journaling round's target — the
+measured anchor is a per-create cost of ~125µs callback (journal
+bracket + 7 dirty registrations + publication-defer + dx probe, FSW
+sd=1/15083 zero device writes per op) + ~63µs install, plus the eager
+syncs already being deferred (they cost CPU, not device time).
