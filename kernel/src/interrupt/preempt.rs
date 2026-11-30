@@ -193,7 +193,12 @@ pub fn in_task() -> bool {
 /// rate-capped splat naming the site, and schedule()'s own
 /// __schedule_bug-parity check refuses the switch (see schedule()).
 pub fn might_sleep_check(site: &'static str) {
-    if !in_interrupt() {
+    // The reference's __might_sleep shape: ANY nonzero preempt count at a
+    // sleep point is invalid — not just the irq/softirq bits. The
+    // preempt-only leaks (nested raw-lock brackets carried across a
+    // sleep) migrate the bracket's release to another cpu on wake: the
+    // count-split producer family.
+    if preempt_count() == 0 {
         return;
     }
     static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

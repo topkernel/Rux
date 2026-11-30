@@ -6050,6 +6050,13 @@ pub fn futex_wait(uaddr: usize, flags: u32, val: u32, bitset: u32) -> i64 {
 
 /// FUTEX_WAIT with an optional jiffies deadline (see do_futex).
 pub fn futex_wait_timeout(uaddr: usize, flags: u32, val: u32, bitset: u32, deadline: Option<u64>) -> i64 {
+    // The reference's __might_sleep at the park boundary: a futex wait
+    // parks the task — a nonzero preempt count here means the caller
+    // holds a raw-lock bracket ACROSS the park (sleep-in-atomic), which
+    // migrates the bracket's release to another cpu on wake (the
+    // count-split producer family). might_sleep_check is the reference
+    // might_sleep's hunting-phase twin.
+    crate::interrupt::preempt::might_sleep_check("futex-wait-park");
     if bitset == 0 {
         return -EINVAL as i64;
     }
