@@ -213,10 +213,24 @@ static GLOBAL_SB: AtomicPtr<TraceFsSuperBlock> = AtomicPtr::new(core::ptr::null_
 
 /// Mount callback used by the filesystem registry (userspace
 /// `mount("tracefs", ...)`).
+///
+/// (vfs-alias lane) Single-instance filesystem: every mount of the type
+/// reuses the boot instance's superblock (the reference reuses the
+/// active tracefs sb across mounts; a fresh sb per mount would mint a
+/// second identity for a filesystem whose tree and inodes are global).
 /// SAFETY: FsContext is a valid VFS mount callback argument.
 fn tracefs_mount_cb(
     _fs_context: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<*mut SuperBlock, i32> {
+    let existing = GLOBAL_SB.load(Ordering::Acquire);
+    if !existing.is_null() {
+        // SAFETY: stored by init_tracefs from a Box with boot lifetime
+        // (never freed — kill_sb is a no-op for this never-unmounted
+        // singleton), and remains valid while the type is registered.
+        // Same base-pointer convention as the cold path below (sb is
+        // the first field; both paths hand the registry the Box base).
+        return Ok(existing as *mut SuperBlock);
+    }
     let root = tracefs_root().ok_or(errno::Errno::InvalidArgument.as_neg_i32())?;
     let sb = Box::new(TraceFsSuperBlock {
         sb: SuperBlock::new(4096, TRACEFS_MAGIC),
@@ -288,27 +302,88 @@ pub fn mount_at(mountpoint: &str) -> Result<(), i32> {
 }
 
 /// Root inode for the mounted tracefs instance.
+///
+/// (vfs-alias lane) SINGLE-SUPERBLOCK semantics, matching the reference:
+/// Linux tracefs is a single-instance filesystem — every mount of the
+/// type (boot /sys/kernel/tracing, the /sys/kernel/debug/tracing alias,
+/// a userspace `mount -t tracefs`) shares ONE superblock, ONE dentry
+/// tree and ONE inode set. Rux builds per-mount DENTRY trees (each
+/// mount gets its own root dentry), so the inodes the trees wrap are
+/// the shared identity — this function hands out the SAME root inode
+/// Arc for every mount. Before this, each mount instantiated its own
+/// root (and, via tracefs_iget, its own per-file inodes): a chmod
+/// through one path stored its override on THAT tree's inode object
+/// while the alias tree still showed the stale mode (measured: chmod
+/// 0600 via /sys/kernel/tracing then stat via /sys/kernel/debug/
+/// tracing answered 0640), and the two trees' objects collided in the
+/// (ino, fs_id)-keyed icache, whose convergence pass then swapped live
+/// dentry inodes across trees at runtime.
 pub fn create_root_inode() -> Arc<Inode> {
     let root = match tracefs_root() {
         Some(r) => r,
         None => {
+            // Not initialized (mount before init_tracefs): a bare root,
+            // NOT registered in the singleton table — the mount that
+            // follows init_tracefs must get THE shared object.
             let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
             inode.fs_id = FS_ID_TRACEFS;
             inode.ops = Some(&TRACEFS_INODE_OPS);
             return Arc::new(inode);
         }
     };
-    let entry = Box::new(TraceFsEntryData {
-        node: root,
-        mode_ovr: core::sync::atomic::AtomicU32::new(0),
-        uid: core::sync::atomic::AtomicU32::new(0),
-        gid: core::sync::atomic::AtomicU32::new(0),
-    });
-    let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
-    inode.fs_id = FS_ID_TRACEFS;
-    inode.ops = Some(&TRACEFS_INODE_OPS);
-    inode.private_data = Some(Box::into_raw(entry) as *mut u8);
-    Arc::new(inode)
+    inode_singleton(1, || {
+        let entry = Box::new(TraceFsEntryData {
+            node: root,
+            mode_ovr: core::sync::atomic::AtomicU32::new(0),
+            uid: core::sync::atomic::AtomicU32::new(0),
+            gid: core::sync::atomic::AtomicU32::new(0),
+        });
+        let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
+        inode.fs_id = FS_ID_TRACEFS;
+        inode.ops = Some(&TRACEFS_INODE_OPS);
+        inode.private_data = Some(Box::into_raw(entry) as *mut u8);
+        inode
+    })
+}
+
+/// (vfs-alias lane) The per-instance inode singleton table: (ino ->
+/// Arc<Inode>), ONE Inode object per tracefs node for ALL mounts.
+///
+/// This table — not the global icache — is the identity source: the
+/// global icache is (ino, fs_id)-keyed with fixed capacity, its
+/// hash-collision replace path drops entries that dentries still
+/// reference, so an icache miss does NOT prove another tree holds no
+/// object for the node (it provably does until every dentry copy dies).
+/// A per-entry lookup + insert under one spinlock gives every mount's
+/// dentries the same object from the first touch: setattr overrides
+/// (chmod/chown via any alias path) are immediately visible through
+/// every other path, and the walk's icache convergence pass finds the
+/// same pointer (no cross-tree swap, no dual-object window). Entries
+/// live for the boot (the node tree itself is static; ~600 inodes on
+/// the fullest tracefs boots), the same lifetime model as the
+/// ext4/rootfs inode caches.
+static INODE_TABLE: Spinlock<BTreeMap<u64, Arc<Inode>>> = Spinlock::new(BTreeMap::new());
+
+/// Get or create the singleton Inode for `ino`. `build` runs only when
+/// no object exists; a racing builder adopts the winner's object and
+/// drops its own (Inode::drop runs the destroy_inode hook, reclaiming
+/// the fresh private_data Box — INV-FS-PRIVDATA-1's idempotent take).
+fn inode_singleton<F: FnOnce() -> Inode>(ino: u64, build: F) -> Arc<Inode> {
+    {
+        let table = INODE_TABLE.lock();
+        if let Some(existing) = table.get(&ino) {
+            return existing.clone();
+        }
+    }
+    let fresh = Arc::new(build());
+    let mut table = INODE_TABLE.lock();
+    if let Some(existing) = table.get(&ino) {
+        // A racer inserted between our check and this lock: adopt its
+        // object; ours is dropped here (destroy_inode reclaims it).
+        return existing.clone();
+    }
+    table.insert(ino, fresh.clone());
+    fresh
 }
 
 // ============================================================================
@@ -357,33 +432,41 @@ fn tracefs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 }
 
 /// tracefs iget: instantiate the VFS Inode for a resolved child.
+///
+/// (vfs-alias lane) Singleton discipline: the node's inode lives ONCE
+/// in INODE_TABLE for all mounts of the instance (see create_root_inode
+/// for the alias-split failure this closes). The table key is the
+/// NODE's ino — authoritative; tracefs_lookup handed the walk
+/// child.ino, so the caller `ino` agrees by construction, but the node
+/// value keeps the key stable against any caller drift.
 /// SAFETY: VFS callback contract.
 fn tracefs_iget(
     parent: &Inode,
     name: &[u8],
-    ino: Ino,
+    _ino: Ino,
 ) -> Result<Arc<Inode>, errno::Errno> {
     let parent_entry = entry_of(parent).ok_or(errno::Errno::NotADirectory)?;
     let node = resolve_child(&parent_entry.node, name)
         .ok_or(errno::Errno::NoSuchFileOrDirectory)?;
 
-    let mode = if node.is_dir {
-        InodeMode::new(InodeMode::S_IFDIR | 0o755)
-    } else {
-        InodeMode::new(InodeMode::S_IFREG | node.mode)
-    };
-
-    let entry = Box::new(TraceFsEntryData {
-        node,
-        mode_ovr: core::sync::atomic::AtomicU32::new(0),
-        uid: core::sync::atomic::AtomicU32::new(0),
-        gid: core::sync::atomic::AtomicU32::new(0),
-    });
-    let mut inode = Inode::new(ino, mode);
-    inode.fs_id = FS_ID_TRACEFS;
-    inode.ops = Some(&TRACEFS_INODE_OPS);
-    inode.private_data = Some(Box::into_raw(entry) as *mut u8);
-    Ok(Arc::new(inode))
+    Ok(inode_singleton(node.ino, || {
+        let mode = if node.is_dir {
+            InodeMode::new(InodeMode::S_IFDIR | 0o755)
+        } else {
+            InodeMode::new(InodeMode::S_IFREG | node.mode)
+        };
+        let entry = Box::new(TraceFsEntryData {
+            node: node.clone(),
+            mode_ovr: core::sync::atomic::AtomicU32::new(0),
+            uid: core::sync::atomic::AtomicU32::new(0),
+            gid: core::sync::atomic::AtomicU32::new(0),
+        });
+        let mut inode = Inode::new(node.ino, mode);
+        inode.fs_id = FS_ID_TRACEFS;
+        inode.ops = Some(&TRACEFS_INODE_OPS);
+        inode.private_data = Some(Box::into_raw(entry) as *mut u8);
+        inode
+    }))
 }
 
 /// tracefs getattr.
