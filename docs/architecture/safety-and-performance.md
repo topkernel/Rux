@@ -184,6 +184,8 @@ boundary — 10 rows:*
 | 31 | GRQ keyed-lock swap discarded the returned guard — the lock silently released at end-of-statement, every critical section ran unexcluded (CFS-timeline btree corruption panic family; convicted by 13-boot paired bisection) | safe API misuse; guards are `#[must_use]` since | 2b092c49, convicted b1fe066f/623c4736; mechanism corrected 75dbf637 |
 | 32 | recvmsg family re-fetched the user iovec array after validating it — a racing thread redirected scatter copies to unvalidated addresses (review-found) | safe TOCTOU protocol | 32fd359f |
 | 33 | PCACHE_SHARED defined as bit 10 — bit 10 is PPN[0] in Sv39, every shared mapping aliased a frame 4 KiB off the cache page (silent neighbour-page corruption; caught in snapshot review before any boot ran it) | safe constant at the unsafe PTE boundary | 6b49140ba1c6 |
+| 34 | `add_block_to_inode` attached the new block to a COPY of the caller's inode — the caller's snapshot stayed stale (old i_size/extents); the htree directory writer then recomputed a colliding logical index and resolved its own leaf through the stale snapshot to block 0, writing a directory leaf over the primary superblock (dirent data over bytes 0-2K, sb magic smashed). Caught pre-merge by the htree verification probe + post-boot e2fsck; fixed by taking `&mut` and updating the caller's copy (fs/ext4/namei.rs) | safe copy-instead-of-mutate signature — staleness/ownership decision in safe code | 6d4f69e60 |
+
 | 34 | preempt_count leak carriers (sc69-sc73: guard add/drop split across task contexts) left user-bound tasks permanently unpreemptible/unswitchable until the tick-side PREEMPT-HEAL stripped the count MID-KERNEL — the theft that produced the HZ=1000 sampling-rig crash family (wild-PC #UD/#PF/#GP, double-run cpu slots, measured 4/4 300 s lmbench+sample windows on b8ccee477) | repair at the one provably-safe boundary: user return (all guard frames unwound, count must be 0) zeroes stranded bits in the task's own context; kernel-thread carriers still rely on the tick heal, the upstream producer hunt stays open | b9957277b (UR-PC-REPAIR; evidence: live LEAK-ORIGIN captures pid 1 cnt=4 / pid 311 cnt=2, fdreapd PARK-REFUSED with the small_alloc class lock as outermost acquire) |
 
 **Boundary rows — corruption-class consequences without a kernel
@@ -209,13 +211,13 @@ brk_lock, A/B 3/12 boots hit -> 0/12, f6e3b8837).
 "every memory-corruption-class bug found lived inside an
 explicitly-audited unsafe block; zero in safe code." The sweep
 falsifies the strict form and replaces it with the residency split:
-**33 memory-corruption-class bugs; 23 had the defect inside an
+**34 memory-corruption-class bugs; 23 had the defect inside an
 explicit unsafe block, arch assembly, or an unsafe interior (raw
-`*mut Task`/cgroup protocols, `UnsafeCell` allocator metadata); 10 had
-the defect in safe code — and every one of those ten is an
-ownership/refcount/lock-protocol/stack-depth decision that safe Rust
-does not type-check today, executed through a trusted unsafe boundary
-or an unguarded stack.** Zero pointer-expression defects (indexing
+`*mut Task`/cgroup protocols, `UnsafeCell` allocator metadata); 11 had
+the defect in safe code — and every one of those eleven is an
+ownership/refcount/lock-protocol/stack-depth/staleness decision that
+safe Rust does not type-check today, executed through a trusted unsafe
+boundary or an unguarded stack.** Zero pointer-expression defects (indexing
 overrun, iterator invalidation, format-string, wild pointer
 arithmetic) ever appeared in safe code: the classic C expression-level
 classes are compile errors here. The one safe-code would-be

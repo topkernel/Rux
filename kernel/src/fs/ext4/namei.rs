@@ -75,7 +75,7 @@ pub const S_IRWXO: u16 = 0o0007;
 // ============================================================================
 
 /// Read a block into a Vec<u8>
-fn read_block_to_vec(device: &'static crate::drivers::blkdev::GenDisk, blocknr: u64, block_size: usize) -> Result<Vec<u8>, i32> {
+pub(crate) fn read_block_to_vec(device: &'static crate::drivers::blkdev::GenDisk, blocknr: u64, block_size: usize) -> Result<Vec<u8>, i32> {
     let bh = bio::bread(device, blocknr).ok_or(errno::Errno::IOError.as_neg_i32())?;
     // SAFETY: bh is pinned by bread; the clone reads block_size bytes.
     let data = bio::bh_data(&bh).to_vec();
@@ -548,7 +548,7 @@ fn write_group_descriptor(fs: &Ext4FileSystem, group: u32) -> Result<(), i32> {
 // ============================================================================
 
 /// Get block number from directory inode, supporting both extents and direct blocks
-fn get_dir_block_nr(fs: &Ext4FileSystem, dir: &Ext4InodeOnDisk, block_idx: u64) -> Result<u64, i32> {
+pub(crate) fn get_dir_block_nr(fs: &Ext4FileSystem, dir: &Ext4InodeOnDisk, block_idx: u64) -> Result<u64, i32> {
     // Check if using extents
     if (dir.i_flags & 0x80000) != 0 {
         // Use extent tree
@@ -600,15 +600,27 @@ fn ext4_add_entry_locked(
     // parent's block list or size — purge first so no reader can be
     // served the pre-mutation list.
     fs.dir_blocks_purge(dir_ino);
-    // Read directory inode
-    let dir = super::inode::read_inode(fs, dir_ino)?;
+    // Read directory inode (mutable: the conversion path sets
+    // EXT4_INDEX_FL on the local copy and persists it via the block
+    // attach's single inode write).
+    let mut dir = super::inode::read_inode(fs, dir_ino)?;
 
-    // htree-indexed directory (EXT4_INDEX_FL): inserting without updating
-    // the dx index leaves real Linux unable to see the entry (and our own
-    // linear scan would fight the spanning rec_len of block 0). Refuse the
-    // write — reads still work via the linear scan fallback (review 5.5).
+    // htree-indexed directory: insert through the dx tree (reference
+    // __ext4_add_entry → ext4_dx_add_entry). A corrupt index falls back
+    // to the linear scan and clears the flag (the reference's
+    // dx_fallback contract; metadata_csum mounts are refused at mount,
+    // so the fallback is always available here).
     if dir.i_flags & super::features::EXT4_INDEX_FL != 0 {
-        return Err(-(crate::errno::constants::EOPNOTSUPP as i32));
+        match super::htree_write::ext4_dx_add_entry(fs, dir_ino, &mut dir, name, new_ino, file_type) {
+            Ok(()) => return Ok(()),
+            Err(super::htree_write::ERR_BAD_DX_DIR) => {
+                let mut d2 = dir;
+                d2.i_flags &= !super::features::EXT4_INDEX_FL;
+                super::inode::write_inode_disk(fs, dir_ino, &d2)?;
+                // fall through to the linear scan with the fresh inode
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     // Read directory data blocks
@@ -706,7 +718,19 @@ fn ext4_add_entry_locked(
         }
     }
 
-    // No space in existing blocks, allocate new block
+    // No space in existing blocks. Reference __ext4_add_entry: when the
+    // directory is still a single block and the dir_index feature is on,
+    // this growth is the CONVERSION point (make_indexed_dir) — the dir
+    // becomes indexed and the entry lands through the dx tree.
+    if num_blocks == 1
+        && !fs.metadata_csum
+        && super::htree_write::sb_has_dir_index(fs)
+    {
+        return super::htree_write::make_indexed_dir(
+            fs, dir_ino, &mut dir, name, new_ino, file_type,
+        );
+    }
+
     // No space in existing blocks, allocate new block
     let allocator = BlockAllocator::new(fs);
     let goal_group = (dir_ino / fs.inodes_per_group).min(fs.group_count - 1);
@@ -724,7 +748,7 @@ fn ext4_add_entry_locked(
     write_entry_block_ordered(fs, new_block_nr, &new_block)?;
 
     // Update directory inode to reference new block
-    add_block_to_inode(fs, dir_ino, &dir, new_block_nr)?;
+    add_block_to_inode(fs, dir_ino, &mut dir, new_block_nr)?;
 
     Ok(())
 }
@@ -883,7 +907,7 @@ fn scan_dir_block_for_name(block_data: &[u8], name: &[u8], block_size: usize) ->
     None
 }
 
-fn find_entry_space(
+pub(crate) fn find_entry_space(
     block_data: &[u8],
     name_len: usize,
     block_size: usize,
@@ -963,7 +987,7 @@ fn find_entry_space(
 /// linked, and every later lookup of the name saw the dead entry and
 /// failed with ENOENT (the whole OH first-boot /data population
 /// silently no-oped).
-fn add_entry_to_block(
+pub(crate) fn add_entry_to_block(
     block_data: &mut [u8],
     offset: usize,
     name: &[u8],
@@ -1124,7 +1148,7 @@ fn defer_entry_publication(fs: &Ext4FileSystem, entry_blocknr: u64) -> u64 {
 /// order at the next drain point.
 ///
 /// Same contract as write_block_from_vec (valid device, blocknr).
-fn write_entry_block_ordered(
+pub(crate) fn write_entry_block_ordered(
     fs: &Ext4FileSystem,
     blocknr: u64,
     data: &[u8],
@@ -1177,28 +1201,34 @@ fn create_initial_entry(
 }
 
 /// Add block to inode's block list
-fn add_block_to_inode(
+pub(crate) fn add_block_to_inode(
     fs: &Ext4FileSystem,
     ino: u32,
-    inode: &Ext4InodeOnDisk,
+    // MUTABLE: the caller's inode snapshot is updated in place (i_size,
+    // i_blocks, extent/i_block) so subsequent block lookups in the same
+    // operation resolve the newly attached block. The old copy-based
+    // version left the caller stale — the htree writer then recomputed a
+    // colliding logical index and, worse, resolved its own leaf's logical
+    // block to 0 through the stale snapshot and wrote a directory leaf
+    // over device block 0 (primary superblock) — data corruption.
+    inode: &mut Ext4InodeOnDisk,
     block_nr: u64,
 ) -> Result<(), i32> {
-    let mut new_inode = *inode;
     let block_size = fs.block_size;
 
     // Check if using extents
-    if (new_inode.i_flags & 0x80000) != 0 {
-        return add_block_to_inode_extent(fs, ino, &mut new_inode, block_nr, block_size);
+    if (inode.i_flags & 0x80000) != 0 {
+        return add_block_to_inode_extent(fs, ino, inode, block_nr, block_size);
     }
 
     // Direct/indirect block mode: find free slot in i_block array
     for i in 0..12 {
-        if new_inode.i_block[i] == 0 {
-            new_inode.i_block[i] = block_nr as u32;
-            new_inode.i_size += block_size;
-            new_inode.i_blocks += (block_size / 512) as u32;
+        if inode.i_block[i] == 0 {
+            inode.i_block[i] = block_nr as u32;
+            inode.i_size += block_size;
+            inode.i_blocks += (block_size / 512) as u32;
 
-            super::inode::write_inode_disk(fs, ino, &new_inode)?;
+            super::inode::write_inode_disk(fs, ino, inode)?;
             return Ok(());
         }
     }
@@ -1890,15 +1920,26 @@ fn ext4_delete_entry_locked(
     // Read parent directory inode
     let dir_inode = super::inode::read_inode(fs, dir_ino)?;
 
-    // htree-indexed directory: entry removal must also update the dx tree;
-    // refusing is the only correct option for a linear-only writer
-    // (review 5.5: indexed 目录的创建/删除/改名返回 ENOTSUP).
-    if dir_inode.i_flags & super::features::EXT4_INDEX_FL != 0 {
-        return Err(-(crate::errno::constants::EOPNOTSUPP as i32));
-    }
-
-    // Find the entry
-    let (block_nr, offset, entry_ino) = find_dir_entry(fs, &dir_inode, name)?;
+    // htree-indexed directory: locate the entry through the dx tree
+    // (reference ext4_delete_entry — the leaf the probe returns is a
+    // normal dirent block, so the merge-edit below is shared). The index
+    // itself needs no bookkeeping on delete: leaves keep their empty
+    // slots and the reference never merges index nodes.
+    let located = if dir_inode.i_flags & super::features::EXT4_INDEX_FL != 0 {
+        match super::htree_write::dx_locate(fs, &dir_inode, name) {
+            Some(Ok(loc)) => Some(loc),
+            Some(Err(super::htree_write::ERR_BAD_DX_DIR)) => None,
+            Some(Err(e)) => return Err(e),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let found = match located {
+        Some(loc) => loc,
+        None => find_dir_entry(fs, &dir_inode, name)?,
+    };
+    let (block_nr, offset, entry_ino) = found;
 
     // Read the block
     let block_size = fs.block_size as usize;
