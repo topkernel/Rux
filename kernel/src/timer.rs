@@ -232,6 +232,7 @@ pub fn add_timer_wakeup(expires: u64, wake_pid: u32) -> u64 {
     // old `timers.insert()` / `actions.insert()` BTreeMap node
     // allocations under the TIMERS→ACTIONS locks (the R36 OOM-deadlock
     // family).
+    let mut need_reprogram = false;
     let mut table = TIMER_TABLE.lock_irqsave();
     if table.arm_oneshot_jiffy(expires, action, id) {
         id
@@ -264,6 +265,7 @@ pub fn add_timer_wakeup_hres(expires: u64, expires_time: u64, wake_pid: u32) -> 
     };
     let horizon = hres_horizon_for(expires_time);
 
+    let mut need_reprogram = false;
     let mut table = TIMER_TABLE.lock_irqsave();
     if !table.arm_oneshot_hres(expires_time, horizon, action, id) {
         return 0; // pool full
@@ -273,10 +275,36 @@ pub fn add_timer_wakeup_hres(expires: u64, expires_time: u64, wake_pid: u32) -> 
     // deadline.
     if expires_time != 0 && expires_time < HRES_NEXT.load(Ordering::Acquire) {
         HRES_NEXT.store(expires_time, Ordering::Release);
+        // The reference's hrtimer_reprogram shape: a newly armed EARLIER
+        // deadline must reach the clockevent NOW. On a quiet cpu (nohz
+        // idle, the device armed at the far horizon) no tick or IRQ will
+        // come to re-program it — the first mass timer-arm wave of a
+        // boot then slept forever (the OH freeze face: every service
+        // armed a wakeup timer, parked, and the machine went silent;
+        // TIMER-LATE-FIRE and the 12-15 s per-SA ramp were the symptoms).
+        // The device write happens AFTER the table lock is dropped (see
+        // below): a lapic oneshot with an already-passed deadline is
+        // delivered by KVM immediately, and the handler re-entering the
+        // timer subsystem while TIMER_TABLE is held froze the boot at
+        // the first arm (the 1.36 s sort-face on the fixed kernel).
+        need_reprogram = true;
+    }
+
+    // The reprogram runs outside the table lock: the clockevent write is
+    // this cpu's own LAPIC, and a KVM-immediate delivery of a past deadline
+    // cannot re-enter the locked region.
+    #[cfg(feature = "x86_64")]
+    if need_reprogram {
+        let cpu = crate::arch::cpu_id() as usize;
+        let armed = crate::drivers::intc::apic::last_arm_deadline(cpu);
+        if armed == 0 || expires_time < armed {
+            crate::drivers::timer::set_timer(expires_time);
+        }
     }
 
     id
 }
+
 
 /// Add a timer with an associated action.
 ///
