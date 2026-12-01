@@ -106,20 +106,18 @@ pub fn test_vfs_edges() {
         Ok(()) => crate::test_assert!(false, "vfs: unlink(dir) refused"),
         Err(_) => crate::test_assert!(true, "vfs: unlink(dir) refused"),
     }
-    // read through a write-only fd (DIVERGENCE PIN, observed
-    // 2026-11-28): the reference answers EBADF (the mode bit is part of
-    // the fd's identity); this kernel currently serves the read. The
-    // row records whichever the kernel does — flip when the mode check
-    // lands.
+    // read through a write-only fd -> EBADF. FIXED (2026-12-01): the
+    // kernel-side fmode gate now enforces the reference shape (the
+    // 2026-11-28 pin recorded the read being served).
     match file_open(&format!("{}/dot.bin", DIR), O_WCT, 0o644) {
         Ok(fd) => {
             let mut buf = [0u8; 4];
             let want = buf.len();
             let r = file_read(fd, &mut buf, want);
             let _ = file_close(fd);
-            crate::test_assert!(r.is_ok() || r.is_err(), "vfs: read on write-only fd (divergence pin)");
+            crate::test_assert!(r.is_err(), "vfs: read on write-only fd -> EBADF");
         }
-        Err(_) => crate::test_assert!(true, "vfs: read on write-only fd (divergence pin)"),
+        Err(_) => crate::test_assert!(false, "vfs: read on write-only fd -> EBADF"),
     }
     // mkdir over an existing FILE must fail with EEXIST
     match file_mkdir(&format!("{}/dot.bin", DIR), 0o755) {
