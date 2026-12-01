@@ -166,3 +166,9 @@ pub(crate) use crate::arch::arch_floor::riscv64::smp::PER_CPU_INTR_STACKS;
 // path and fn identity).
 pub(crate) use crate::arch::arch_floor::riscv64::smp::secondary_cpu_entry;
 pub(crate) use crate::arch::arch_floor::riscv64::smp::BOOT_HART_SATP;
+
+/// resume-hunt: x86 keeps a second (arch-layer) identity slot that must
+/// move in lockstep with the sched-layer slot; this port's identity is
+/// the tp register (single source, written by the switch asm), so the
+/// pairing is a no-op here.
+pub fn set_current_task_ptr_at(_cpu: usize, _task: u64) {}

@@ -834,10 +834,15 @@ pub fn pipe_read_user(file: &File, dst: *mut u8, count: usize) -> isize {
 fn pr_disposition(file: &File, want: usize, got: isize) {
     static PRL_N: core::sync::atomic::AtomicUsize =
         core::sync::atomic::AtomicUsize::new(0);
-    if PRL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+    if PRL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
         if let Some(t) = crate::sched::current() {
-            let comm = t.comm_str();
-            if alloc::string::ToString::to_string(&comm).starts_with("lat_") {
+            let cpid = t.pid();
+            if cpid > 1 {
+                // resume-hunt: UNCONDITIONAL (any user task) — the bench
+                // pipes were being drained by reads that never logged
+                // under the lat_/pid-range gates: the foreign-reader
+                // hypothesis needs to see readers that are NOT the bench
+                // pids. Budget 40 covers the whole case window.
                 use crate::console::putchar_no_lock as prput;
                 let mut s = alloc::string::String::new();
                 use core::fmt::Write;
@@ -847,12 +852,13 @@ fn pr_disposition(file: &File, want: usize, got: isize) {
                     .unwrap_or(0);
                 let _ = write!(
                     s,
-                    "PR pid={} j={} pipe={:#x} want={} got={}\n",
-                    t.pid(),
+                    "PR pid={} j={} pipe={:#x} want={} got={} fl={:#x}\n",
+                    cpid,
                     crate::drivers::timer::get_jiffies(),
                     pipe_ptr,
                     want,
-                    got
+                    got,
+                    file.flags_bits()
                 );
                 for &c in s.as_bytes() {
                     prput(c);
@@ -1134,15 +1140,37 @@ fn pipe_write_common(file: &File, src: usize, count: usize, user: bool) -> isize
                                     let wp = b.write_pos.load(core::sync::atomic::Ordering::Relaxed);
                                     if wp >= rp { wp - rp } else { b.size + 1 - (rp - wp) }
                                 };
+                                // resume-hunt: dump the first bytes of
+                                // the write — WHICH pipe carries WHICH
+                                // content ends the ready/done/results/
+                                // stdout ambiguity (the ring layouts of
+                                // the runner's stdout pipe and the four
+                                // benchmp control pipes were
+                                // indistinguishable by count alone).
+                                let mut hexd = alloc::string::String::new();
+                                {
+                                    let b = pipe.buffer.lock();
+                                    let rp = b.read_pos.load(core::sync::atomic::Ordering::Relaxed)
+                                        as usize;
+                                    let cap = b.data.len();
+                                    let n = readable_after.min(24) as usize;
+                                    for k in 0..n {
+                                        let idx = (rp + k) % cap;
+                                        let byte = b.data[idx];
+                                        use core::fmt::Write as _;
+                                        let _ = write!(hexd, "{:02x}", byte);
+                                    }
+                                }
                                 let _ = write!(
                                     s,
-                                    "PW pid={} j={} pipe={:#x} want={} wrote={} readable_after={}\n",
+                                    "PW pid={} j={} pipe={:#x} want={} wrote={} readable_after={} data={}\n",
                                     t.pid(),
                                     crate::drivers::timer::get_jiffies(),
                                     pipe as *const _ as usize,
                                     remaining,
                                     count,
-                                    readable_after
+                                    readable_after,
+                                    hexd
                                 );
                                 for &c in s.as_bytes() {
                                     pwput(c);
