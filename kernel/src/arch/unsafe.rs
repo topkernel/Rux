@@ -11773,6 +11773,12 @@ pub mod x86_64 {
         /// spinner, softlockup detector): no locks, no jiffies, no allocation —
         /// the bounded wait is a pure spin over relaxed loads. Returns true
         /// when the target answered, false on timeout / not-inflight.
+        /// The captured full register image (see the INV-ARCH-IPI-25 note
+        /// in remote_bt_self). One slot per CPU; valid after that CPU's
+        /// BT_DONE sequence advance.
+        pub(crate) static mut BT_REGS: [crate::arch::x86_64::pt_regs::PtRegs; MAX_CPUS] =
+            [const { crate::arch::x86_64::pt_regs::PtRegs::new() }; MAX_CPUS];
+
         pub fn remote_backtrace(target: usize, why: &str) -> bool  {
 
             if target >= MAX_CPUS || !crate::arch::smp::cpu_started(target) {
@@ -11852,6 +11858,27 @@ pub mod x86_64 {
                     format_args!("REMOTE-BT  #{:02} {:#x}\n", i, a),
                 );
             }
+            // INV-ARCH-IPI-25 read side (nmi-watch, GAP 2): the target
+            // interrupted BEFORE this IPI was serviced — its entry frame is
+            // a complete register image of the stuck context. Print it in
+            // the reference show_regs layout plus a symbolized chain (the
+            // softlockup report's register parity; the IF=0 wedge class
+            // never gets here — TIMEOUT above — and is the NMI hard-lockup
+            // detector's job, debug/hardlockup.rs). Format_symbol allocates;
+            // this runs on the (healthy) observer's tick where allocation
+            // is legal — same context the oops path prints in.
+            {
+                let snap = &raw const BT_REGS;
+                let r: &crate::arch::x86_64::pt_regs::PtRegs = unsafe { &(*snap)[target] };
+                crate::arch::x86_64::trap::oops_show_regs(&mut w, r);
+                for i in 0..n.min(REMOTE_BT_MAX_FRAMES) {
+                    let a = BT_FRAMES[base + i].load(Ordering::Relaxed);
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut w,
+                        format_args!("  #{:02} {:#x} {}\n", i, a, crate::debug::ksyms::format_symbol(a)),
+                    );
+                }
+            }
             BT_INFLIGHT.store(false, Ordering::Release);
             true
         }
@@ -11906,6 +11933,21 @@ pub mod x86_64 {
                 }
             } else {
                 BT_RBP[cpu].store(0, Ordering::Relaxed);
+            }
+            // INV-ARCH-IPI-25 (nmi-watch lane, debug-alignment GAP 2): the
+            // full interrupted-context register image. The IRQ_WORK entry
+            // frame IS a complete PtRegs of whatever the target CPU was
+            // executing — the exact capture the reference's show_regs parity
+            // needs. Copied BEFORE the BT_DONE publish (Release) so the
+            // requester reads it only after observing BT_DONE (Acquire):
+            // the same message-passing sequencing the atomic slots above
+            // use; the raw-pointer interior access is the static-mut shape,
+            // the ownership argument is the publish/ordering pair.
+            {
+                let slot = &raw mut BT_REGS;
+                unsafe {
+                (*slot)[cpu] = *regs;
+                }
             }
             BT_NFRAMES[cpu].store(n, Ordering::Relaxed);
             // Publish AFTER all slots (Release; pairs with the requester's
@@ -14638,8 +14680,11 @@ pub mod x86_64 {
             // 2. Scheduler tick
             crate::sched::scheduler_tick();
 
-            // 3. Check for soft lockups
-            crate::debug::softlockup::check();
+            // 3. Check for soft lockups — carrying THIS tick's interrupted
+            //    frame (GAP 2, nmi-watch): when the check names this CPU,
+            //    the frame IS the stuck context's register image (the
+            //    reference's show_regs(regs) mechanism).
+            crate::debug::softlockup::check_intr(regs);
 
             // 4. Reschedule if needed (the trap-exit asm path owns the user-mode
             //    preemption; this in-IRQ switch only fires when preemptible,
@@ -14657,6 +14702,25 @@ pub mod x86_64 {
 
         // INV-ARCH-TRAP-51 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
+
+        // INV-ARCH-TRAP-77 (nmi-watch lane, debug-alignment GAP 1): the
+        // NMI entry thunk. The vector-2 stub (trap.S stub_nmi) calls
+        // this with ITS OWN frame pointer and the GS-read CPU number.
+        // Owned by the floor because (a) `#[no_mangle]` is an
+        // unsafe-attribute (the safe debug module is
+        // forbid(unsafe_code)) and (b) the raw frame-pointer adoption is
+        // the INV-FOR-3 edge's owner decision: the frame is the stub's
+        // own pushed PtRegs at the top of the interrupted stack —
+        // machine-lifetime for the handler's body, nested-NMI entries
+        // push below it (see the stub_nmi nesting comment). Everything
+        // downstream (counter updates, splat, walk) is safe code in
+        // debug/hardlockup.rs under the module's no-lock/no-alloc/
+        // no-printk NMI contract.
+        #[no_mangle]
+        pub extern "C" fn x86_nmi_entry(regs: *mut PtRegs, cpu: usize)  {
+
+            crate::debug::hardlockup::nmi_entry(regs, cpu)
+        }
 
         /// Trap handler — called by trap.S stubs with the frame pointer, CPU id,
         /// and the raw vector number (third argument: x86 has no scause-like
@@ -14798,13 +14862,15 @@ pub mod x86_64 {
 
                         vec::NM => handle_device_not_available(),
 
-                        vec::NMI => {
-                            // No NMI source is configured on this board (no PMU/
-                            // perfctr wiring); a stray NMI is worth one line.
-                            // HOTPATH-PRINT: unreachable per-hit — no NMI source
-                            // exists on this board; one line per stray NMI.
-                            crate::pr_warn!("trap: unexpected NMI at rip={:#x}", regs_ref.rip);
-                        }
+                        // vec::NMI (2) never reaches this dispatcher: the IDT
+                        // wires vector 2 to the dedicated stub_nmi (trap.S),
+                        // whose handler is x86_nmi_entry (debug/hardlockup.rs)
+                        // and whose exit tail is a bare restore — NMI context
+                        // must not run trap_exit's signal/resched machinery,
+                        // and must work while the interrupted CPU has IF=0
+                        // (the whole point of the hard-lockup detector). The
+                        // stray-NMI line this arm used to print moved into
+                        // hardlockup's STRAY counter + nmiwd report pass.
 
                         LOCAL_TIMER => {
                             // Fleet s2 session-6 discriminator, x86_64 twin: the
@@ -15469,6 +15535,10 @@ pub mod x86_64 {
                     static stub_228: u8;
                     static stub_229: u8;
                     static stub_129: u8;
+                    // vector 2 NMI gate (debug-alignment GAP 1): dedicated
+                    // entry — its own handler call and a bare restore tail,
+                    // never trap_exit (no signal/resched from NMI context).
+                    static stub_nmi: u8;
                 }
 
                 let stubs: [*const u8; 48] = [
@@ -15496,9 +15566,15 @@ pub mod x86_64 {
                 let idt =  &raw mut IDT_X86 ;
                 for (v, entry) in { unsafe { (*idt).iter_mut() } }.enumerate() {
                     // int1/int3/into are reachable from user mode (DPL 3); #DF
-                    // uses IST1; everything else is a plain kernel interrupt gate.
+                    // uses IST1; vector 2 (NMI) gets the dedicated stub_nmi
+                    // (its own handler + bare restore tail — see the
+                    // stub_nmi block in trap.S for why the generic
+                    // trap_exit tail is forbidden in NMI context);
+                    // everything else is a plain kernel interrupt gate.
                     let lv = crate::drivers::intc::apic::LOCAL_TIMER_VECTOR as usize;
-                    let stub: *const u8 = if v < 48 {
+                    let stub: *const u8 = if v == 2 {
+                        &raw const stub_nmi
+                    } else if v < 48 {
                         stubs[v]
                     } else if v >= lv && v <= crate::arch::ipi::IPI_LAST as usize {
                         apic_stubs[v - lv]

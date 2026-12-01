@@ -283,6 +283,39 @@ pub fn write_watchdog_thresh(input: &[u8]) -> i32 {
     }
 }
 
+/// /proc/sys/kernel/nmi_watchdog — NMI hard-lockup detector switch
+/// (reference name; x86_64 — the arch carries the NMI delivery path.
+/// Default 1 = on, the reference default; the detection window and the
+/// NMI cadence follow watchdog_thresh live, the reference coupling).
+/// On non-x86_64 arches the knob reads 0 (no architectural NMI —
+/// docs/architecture/design-divergences.md D-ARCHNMI-1; no silent
+/// fake: there is nothing to switch on there).
+pub fn generate_nmi_watchdog() -> Vec<u8> {
+    #[cfg(feature = "x86_64")]
+    {
+        alloc::format!(
+            "{}\n",
+            if crate::debug::hardlockup::enabled() { 1 } else { 0 }
+        )
+        .into_bytes()
+    }
+    #[cfg(not(feature = "x86_64"))]
+    {
+        alloc::format!("0\n").into_bytes()
+    }
+}
+
+pub fn write_nmi_watchdog(input: &[u8]) -> i32 {
+    match parse_u64(input) {
+        Ok(v @ 0..=1) => {
+            #[cfg(feature = "x86_64")]
+            crate::debug::hardlockup::set_enabled(v == 1);
+            0
+        }
+        _ => -(crate::errno::constants::EINVAL as i32),
+    }
+}
+
 /// /proc/sys/kernel/cap_last_cap — highest supported capability number
 /// (read by libcap-ng init() to size the capability bounding set).
 pub fn generate_cap_last_cap() -> Vec<u8> {
