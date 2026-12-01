@@ -199,6 +199,60 @@ pub fn lastsys_latch_arm() {
 }
 
 pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
+    // resume-hunt CURRENT-LIE check: a syscall entry frame is pushed on
+    // TSS.rsp0, which the switch-in set to THE INCOMING TASK's stack —
+    // so the frame address MUST live inside current()'s kernel stack.
+    // If it does not, the per-CPU current slot names a FOREIGN task and
+    // every derivation from current() in this syscall (fdtable, pid,
+    // files, creds) acts on the foreign task's state: the bench child's
+    // result write then lands in a foreign pipe (benchmp's write is
+    // unchecked) and its parent waits forever — the silent-child-hang
+    // chain, with the W-EBADF-ROFLAGS face (first read foreign,
+    // recheck correct) as its transient leg. Bench-shaped pids only,
+    // budget 8, raw console.
+    {
+        let slot_pid = crate::process::current_pid();
+        if (306..320).contains(&slot_pid) {
+            static LIE_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let frame = regs as *const PtRegs as usize;
+            let lied = if let Some(cur) = crate::sched::current() {
+                let bot = cur.kernel_stack_bottom();
+                let top = cur.kernel_stack_top();
+                !(frame >= bot && frame < top)
+            } else {
+                true
+            };
+            if lied && LIE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                use crate::console::putchar_no_lock as lieput;
+                let mut s = alloc::string::String::new();
+                use core::fmt::Write;
+                let (bot, top, cur_comm) = if let Some(cur) = crate::sched::current() {
+                    let c = alloc::string::ToString::to_string(&cur.comm_str());
+                    (cur.kernel_stack_bottom(), cur.kernel_stack_top(), c)
+                } else {
+                    (0, 0, alloc::string::String::from("<none>"))
+                };
+                let cpu = crate::arch::cpu_id() as usize;
+                let _ = write!(
+                    s,
+                    "CURRENT-LIE slot_pid={} frame={:#x} slot_stack=[{:#x},{:#x}) comm='{}' cpu={} slot_task=0x{:x} writer={} writer_task=0x{:x}\n",
+                    slot_pid,
+                    frame,
+                    bot,
+                    top,
+                    cur_comm,
+                    cpu,
+                    crate::arch::x86_64::smp::current_task_ptr_of(cpu),
+                    crate::sched::sched::SLOT_WRITER[cpu].load(core::sync::atomic::Ordering::Relaxed),
+                    crate::sched::sched::SLOT_WRITER_TASK[cpu].load(core::sync::atomic::Ordering::Relaxed),
+                );
+                for &c in s.as_bytes() {
+                    lieput(c);
+                }
+            }
+        }
+    }
     // childhang lane: 1 Hz per-pid ALL-syscall census for the bench-era
     // pids (rux:chbracket-gated) — distinguishes "spinning in kernel
     // round-trips" (deltas ~1M/s) from "pure user-mode spin" (deltas 0).

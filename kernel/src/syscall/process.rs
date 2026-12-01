@@ -1628,7 +1628,40 @@ pub fn sys_getppid(_args: SyscallArgs) -> i64 {
             if crate::process::ns::task_same_pid_ns(leader, parent) {
                 // Same pid namespace: the ns-local pid is a plain field
                 // read (task_tgid_vnr fast case).
-                parent.ns_pid_local() as i64
+                let pp = parent.ns_pid_local() as i64;
+                // resume-hunt GETPPID-1 probe: the bench workers' true
+                // parent is 306 for their whole life; benchmp_interval
+                // orphans itself (exit(0), no results written) the
+                // moment getppid() returns 1 — the silent-child-hang
+                // producer in this workload. Name the call with the raw
+                // parent pointer so the rewind (who rewired
+                // parent_task_ptr, or which field lied) is attributable.
+                // Budget 8.
+                {
+                    let cpid = crate::process::current_pid();
+                    if (306..320).contains(&cpid) && pp == 1 {
+                        static GP1_N: core::sync::atomic::AtomicUsize =
+                            core::sync::atomic::AtomicUsize::new(0);
+                        if GP1_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                            use crate::console::putchar_no_lock as gput;
+                            let mut s = alloc::string::String::new();
+                            use core::fmt::Write;
+                            let _ = write!(
+                                s,
+                                "GETPPID-1 pid={} j={} leader=0x{:x} parent_ptr=0x{:x} parent_pid_field={}\n",
+                                cpid,
+                                crate::drivers::timer::get_jiffies(),
+                                current.group_leader_ptr() as usize,
+                                parent as *const crate::process::task::Task as usize,
+                                parent.ns_pid_local(),
+                            );
+                            for &c in s.as_bytes() {
+                                gput(c);
+                            }
+                        }
+                    }
+                }
+                pp
             } else {
                 // Parent in another namespace: invisible from here.
                 // Only the ns init legitimately sees this.
