@@ -126,9 +126,16 @@ pub fn panic_hex(v: u64) -> &'static str {
 /// the walk instead of faulting.
 pub fn rawframes_line() {
     use crate::debug::taskdump::taskdump_raw_line;
-    // SAFETY: INV-BOOT-RAWFRAMES-1 — screened, volatile, kernel-stack
-    // reads only (the two volatile loads are the unsafe ops; the
-    // plausibility screen, formatting and walk control are safe).
+    // panic-chain lane: the frame arithmetic now goes through the
+    // PER-ARCH audited edge (forensics_edges::unwind_frame_raw) — the
+    // old body hardcoded the riscv saved-pair shape ([fp-8] ra,
+    // [fp-0x10] saved s0) on every arch, so on x86_64 it read the
+    // frame's LOCALS (the same wrong-slot class the memwatch lane
+    // documented on the pt4 audit boot). Layout notes live with the
+    // edge.
+    // SAFETY: INV-BOOT-RAWFRAMES-1 — screened by plausible_fp (readable
+    // kernel memory) before the edge reads the frame words; the edge's
+    // volatile loads are the only unsafe ops.
     let mut fp = crate::debug::backtrace::current_frame_pointer();
     for _ in 0..16 {
         // plausible_fp: readable-kernel-memory only — a stale slot
@@ -140,8 +147,9 @@ pub fn rawframes_line() {
         {
             break;
         }
-        let ra = unsafe { core::ptr::read_volatile((fp - 8) as *const u64) };
-        let next = unsafe { core::ptr::read_volatile((fp - 0x10) as *const u64) };
+        let Some((ra, next)) = crate::debug::forensics_edges::unwind_frame_raw(fp) else {
+            break;
+        };
         taskdump_raw_line(b" ");
         let mut buf = [0u8; 16];
         for i in 0..16 {

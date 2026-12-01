@@ -296,16 +296,50 @@ pub(crate) fn caller_ra_read_raw() -> u64 {
 /// Unwind one frame (INV-FOR-2 arm on the frame words: `fp` was
 /// validated by the caller — kernel range, 8-aligned; the two word
 /// reads are the standard unwind operation).
+///
+/// PER-ARCH SAVED-PAIR LAYOUTS (panic-chain lane, 2026-12-01: the old
+/// single [fp]/[fp+8] body ran the x86_64 shape on every arch; on
+/// riscv64 that reads two words of the CALLER'S frame — locals and
+/// spills — so the walk chased data: the "second slot is a .rodata
+/// data word" bug class, a spilled format-string pointer passing the
+/// old plausibility gate and every panic reporting zero caller
+/// information. The layouts below were pinned against disassembled
+/// prologues of the force-frame-pointers build):
+///
+/// - riscv64: `addi sp,sp,-N; sd ra,N-8(sp); sd s0,N-16(sp); addi
+///   s0,sp,N` — the saved pair sits BELOW the frame top: [fp-8] = this
+///   frame's return address, [fp-0x10] = the caller's s0. (Same shape
+///   memwatch::walk_fp_chain_raw and root rawframes_line already
+///   carry.)
+/// - x86_64: `push rbp; mov rbp,rsp` — [fp] = caller's rbp, [fp+8] = ra.
+/// - aarch64: `stp x29,x30,[sp,#-16]!; mov x29,sp` — [fp] = caller's
+///   x29, [fp+8] = saved lr (the x86_64 shape).
 #[inline]
 pub(crate) fn unwind_frame_raw(fp: u64) -> Option<(u64, u64)> {
-    // SAFETY: INV-FOR-2 — caller-validated frame-pointer reads (the two
-    // raw word loads are the unsafe ops; the zero test is safe).
-    let ret_addr = unsafe { *((fp + 8) as *const u64) };
-    let next_fp = unsafe { *(fp as *const u64) };
-    if ret_addr == 0 {
-        return None;
+    #[cfg(feature = "riscv64")]
+    {
+        // SAFETY: INV-FOR-2 — caller-validated frame reads. [fp-8] and
+        // [fp-0x10] are the saved ra/s0 pair INSIDE the frame that `fp`
+        // tops (readable whenever fp passed the plausibility gate).
+        let ret_addr = unsafe { *((fp - 8) as *const u64) };
+        let next_fp = unsafe { *((fp - 0x10) as *const u64) };
+        if ret_addr == 0 {
+            return None;
+        }
+        Some((ret_addr, next_fp))
     }
-    Some((ret_addr, next_fp))
+    #[cfg(not(feature = "riscv64"))]
+    {
+        // SAFETY: INV-FOR-2 — caller-validated frame-pointer reads (the
+        // two raw word loads are the unsafe ops; the zero test is safe).
+        // x86_64 and aarch64 share the [fp]/[fp+8] shape.
+        let ret_addr = unsafe { *((fp + 8) as *const u64) };
+        let next_fp = unsafe { *(fp as *const u64) };
+        if ret_addr == 0 {
+            return None;
+        }
+        Some((ret_addr, next_fp))
+    }
 }
 
 /// Spill the integer registers into a dump array (INV-FOR-4: balanced

@@ -305,38 +305,35 @@ fn check_inner(regs: Option<&crate::arch::pt_regs::PtRegs>) {
 }
 
 /// GAP 2 helper: print the interrupted context's kernel frame-pointer
-/// chain through the printk-ring writer (same validation discipline as
-/// the REMOTE-BT walk: 8-aligned, kernel canon, strictly ascending,
-/// bounded gap). Symbolization uses ksyms::format_symbol — allocation
-/// is legal here (this runs on the healthy observer's tick, the same
-/// context the oops report prints in).
+/// chain through the printk-ring writer. THE validated walk
+/// (walk_frames_validated — fp readable/aligned/ascending, ra kernel
+/// text + ksyms-resolved, first unresolved frame prints "?" and the
+/// walk stops): one implementation for every splat path, no per-path
+/// divergent walkers. Symbolization uses ksyms::format_symbol —
+/// allocation is legal here (this runs on the healthy observer's tick,
+/// the same context the oops report prints in).
 #[cfg(feature = "x86_64")]
 fn print_chain_ring(w: &mut backtrace::ConsoleWriter, start_rbp: u64) {
     use core::fmt::Write;
     let _ = w.write_str("Call trace (interrupted context):\n");
-    let mut fp = start_rbp;
-    let mut shown = 0usize;
-    while shown < 24 {
-        if fp == 0 || fp % 8 != 0 || fp < 0x8000_0000 {
-            break;
+    let mut frames = [const {
+        backtrace::ChainFrame {
+            ra: 0,
+            fp: 0,
+            resolved: false,
         }
-        let Some((ret, next)) = crate::debug::forensics_edges::unwind_frame_raw(fp) else {
-            break;
-        };
+    }; 24];
+    let n = backtrace::walk_frames_validated(start_rbp, &mut frames);
+    for (i, f) in frames.iter().take(n).enumerate() {
         let _ = writeln!(
             w,
             "  #{:02} {:#x} {}",
-            shown,
-            ret,
-            crate::debug::ksyms::format_symbol(ret)
+            i,
+            f.ra,
+            crate::debug::ksyms::format_symbol(f.ra)
         );
-        shown += 1;
-        if next <= fp || next.wrapping_sub(fp) > 0x4000 {
-            break;
-        }
-        fp = next;
     }
-    if shown == 0 {
+    if n == 0 {
         let _ = w.write_str("  (no frames - interrupted in user mode or wild rbp)\n");
     }
 }
