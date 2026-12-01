@@ -201,9 +201,9 @@ pub fn lastsys_latch_arm() {
 pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
     // resume-hunt CURRENT-LIE check (GATE-FREE form): the syscall entry
     // frame was pushed on TSS.rsp0 — the stack of the task the switch-in
-    // installed (x86_update_rsp0). The per-CPU current slot was
+    // installed (x86_update_rsp0). The per-CPU current identity was
     // published for the SAME task at the same switch. A divergence at
-    // syscall entry = the slot names a FOREIGN task, and every
+    // syscall entry = the identity names a FOREIGN task, and every
     // current()-derivation in this syscall (fdtable, pid, files, creds)
     // acts on the foreign task's state: the bench child's result write
     // lands in a foreign pipe (benchmp's write is unchecked) and its
@@ -215,6 +215,12 @@ pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
     // only by x86_update_rsp0 (the abort branch never reaches it, so
     // aborted switches keep the pair consistent). Zero extra cost beyond
     // two atomic loads per syscall; the report is budget-gated.
+    // D-38 (dualslot-elim): the identity is single-sourced in the sched
+    // slot — the old arch-slot vs sched-slot legs of the three-way
+    // capture are ONE storage now (arch_pid == sched_pid by
+    // construction, the desync class unrepresentable). What remains is
+    // the REAL check: identity-vs-rsp0-stack-owner, two storages with
+    // different writers (the pick path vs the switch path).
     #[cfg(feature = "x86_64")]
     {
         let cpu = crate::arch::cpu_id() as usize;

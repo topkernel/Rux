@@ -1364,7 +1364,7 @@ their job on the checker infrastructure itself):
 | INV-PERF-EV-1 | `perf/mod.rs` | (INV-PERF-EV-1: the perf-event family — the registry's Box<PerfEvent> |
 | INV-RCU-1 | `sync/rcu.rs` | (INV-RCU-1: the RCU family — grace-period state is per-CPU |
 | INV-RWLOCK-1 | `sync/rwlock.rs` | (INV-RWLOCK-1: the rwlock family — reader counts and the writer |
-| INV-SCE-11 | `sched/sched.rs` | INV-SCE-11: the tp-register derivation lives in the edges |
+| INV-SCE-11 | `sched/unsafe.rs` | INV-SCE-11: the single-source CPU identity (the sched slot on x86_64, the tp register on riscv64/aarch64) lives in the edges |
 | INV-SKB-1 | `net/buffer.rs` | (INV-SKB-1: the sk_buff family — heads are allocator-owned blocks |
 | INV-SMALLALLOC-1 | `mm/small_alloc.rs` | (INV-SMALLALLOC-1: the small allocator family — the magazine |
 | INV-SPIN-1 | `sync/spinlock.rs` | (INV-SPIN-1: the spinlock family — guards deref through the |
