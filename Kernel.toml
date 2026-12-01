@@ -292,10 +292,15 @@ enable_debug_drill_dlspin = false
 # pstore) instead of returning. OFF everywhere by default — a panic
 # policy never arms silently.
 enable_debug_dlspin_panic = false
-# debug-bootsample: the boot-window tick sampler (perfsample=<seconds>
-# cmdline window; windowed arming stays explicit — DEBUG=1 arms the code,
-# not a window).
+# debug-bootsample: the boot-window tick sampler. DEBUG=1 compiles it
+# in; the record window is the debug_bootsample_window_secs VALUE below
+# (0 = compiled but idle — a debug boot never auto-writes
+# /data/perf.data; a sampling build sets the window explicitly).
 enable_debug_bootsample = false
+# bootsample record window, seconds (0 = idle). A sampling build =
+# DEBUG=1 + this window set (the perfsample=<seconds> boot flag is
+# gone; debug arming lives in the config domain).
+debug_bootsample_window_secs = 0
 # --- runtime-start class (boot defaults; the sysctl/cmdline can still
 # flip these at runtime where a knob exists) ---
 # khungtaskd: the D-state hung-task detector kernel thread.

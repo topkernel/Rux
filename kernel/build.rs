@@ -804,8 +804,13 @@ pub const DEBUG_DRILL_DLSPIN: bool = {};
 /// pstore) instead of returning. Never armed by a profile.
 pub const DEBUG_DLSPIN_PANIC: bool = {};
 
-/// debug-bootsample: boot-window tick sampler (cmdline perfsample=<s>).
+/// debug-bootsample: boot-window tick sampler (compiled but idle when
+/// DEBUG_BOOTSAMPLE_WINDOW_SECS is 0).
 pub const DEBUG_BOOTSAMPLE: bool = {};
+
+/// bootsample record window, seconds (0 = idle; a sampling build sets
+/// the window via this config value).
+pub const DEBUG_BOOTSAMPLE_WINDOW_SECS: usize = {};
 
 /// khungtaskd hung-task detector start (boot default).
 pub const DEBUG_HUNG_TASK: bool = {};
@@ -1046,6 +1051,7 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         get_bool("features", "enable_debug_drill_dlspin", false),
         get_bool("features", "enable_debug_dlspin_panic", false),
         debug_feat("features", "enable_debug_bootsample", "DEBUG_BOOTSAMPLE"),
+        get_usize("features", "debug_bootsample_window_secs", 0),
         get_bool("features", "enable_debug_hung_task", false),
         get_bool("features", "enable_debug_softlockup", false),
         get_bool("features", "enable_debug_schedstats", false),

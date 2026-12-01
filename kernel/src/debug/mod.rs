@@ -27,7 +27,7 @@
 
 /// Boot-window tick sampler (debug-bootsample feature — compile-out class of
 /// the release-gate consolidation; the DEBUG=1 profile arms it, the
-/// perfsample=<seconds> cmdline window stays explicit).
+/// debug_bootsample_window_secs config window stays explicit).
 #[cfg(feature = "debug-bootsample")]
 pub mod bootsample;
 pub mod mmforensics;

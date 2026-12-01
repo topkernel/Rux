@@ -980,7 +980,7 @@ pub fn rust_main_tail() -> ! {
         // the panic path — the panic may be the storage stack itself.
         // (After sched::init — the klogd kthread enqueues onto the
         // GRQ; the ext4 root has been up since mount_root_filesystem.)
-        // bootsample (cmdline perfsample=<s>): kernel-side boot-window
+        // bootsample (config debug_bootsample_window_secs): kernel-side boot-window
         // tick sampler (oh-dbg lane). Arm before the window should start
         // counting; the dump kthread writes /data/perf.data at window
         // end and powers off. Compile-out class (debug-bootsample
