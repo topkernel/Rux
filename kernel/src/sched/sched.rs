@@ -2211,6 +2211,30 @@ fn slot_tag_write(cpu: usize, tag: u32, task: *mut Task) {
     }
 }
 
+/// resume-hunt (the fork-child freeze root cause): the identity is
+/// TWO storages — the arch slot (PER_CPU[cpu].current_task, read by
+/// get_thread_id()/current()/every userspace identity derivation) and
+/// the sched-layer slot (PerCpuState.current, read by the scheduler's
+/// bookkeeping). The heal/repair writers updated ONLY the sched slot,
+/// so the two desynced: a cpu whose sched slot was healed to idle kept
+/// presenting the STALE task through current() — scheduler_tick charged
+/// the stale task (dexec ~1s/s for a task that never ran), __schedule
+/// derived prev from the stale tp and the `next == prev` repick fast
+/// path then skipped the context switch forever ("prev never stopped
+/// running" — false: the idle loop was physically executing) — the
+/// linked worker was never resumed: the fork-child freeze, RUNNING
+/// on_cpu=true pk=LIVE, exactly the P0 face. Fix: ONE publish writes
+/// BOTH slots, at every writer. The arch slot is the identity userspace
+/// sees; the sched slot is the bookkeeping mirror.
+#[inline]
+fn publish_cpu_identity(cpu: usize, tag: u32, task: *mut Task) {
+    if cpu < MAX_CPUS {
+        crate::arch::smp::set_current_task_ptr_at(cpu, task as u64);
+        SLOT_WRITER[cpu].store(tag, core::sync::atomic::Ordering::Relaxed);
+        SLOT_WRITER_TASK[cpu].store(task as u64, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 // r11 (R49 pick-published-never-switched cascade — the lying-slot producer
 // hunt): per-CPU pick-generation ledger. Every publish of a task into a
 // PER_CPU current slot (the tag-1 pick publish is the principal one) bumps
@@ -4416,7 +4440,7 @@ fn __schedule() {
             // is harvestable through wake_up_enqueue's phantom path.
             this_cpu_mut().current = tp;
             prev = tp;
-            slot_tag_write(cpu_id, SLOT_W_R56D, tp);
+            publish_cpu_identity(cpu_id, SLOT_W_R56D, tp);
             // r11: the lying name's generation (if any was in flight) is
             // superseded by this resync.
             pick_gen_supersede(cpu_id, tp);
@@ -4853,6 +4877,16 @@ fn __schedule() {
         // grq-lock-1st: the holder-naming rig's checkpoint (publish).
         grq_site_mark_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_PUBLISH));
     this_cpu_mut().current = next;
+    // resume-hunt: the pick-time publish now pairs the arch identity
+    // slot with the sched slot. Before this, the arch slot moved only
+    // at the switch-in (x86_switch_publish) — a pick whose switch-in
+    // never materialized left the arch slot at the PREVIOUS task while
+    // the sched slot named the pick, and every current()-derivation on
+    // this CPU (fdtable, pid, exec charging) acted on the stale task
+    // until the next successful switch-in.
+    if cpu_id < MAX_CPUS && !next.is_null() {
+        crate::arch::smp::set_current_task_ptr_at(cpu_id, next as u64);
+    }
     if switching {
         crate::sched::sched::ww_record(next, WW_EV_PICK_PUB);
     }
@@ -6675,8 +6709,7 @@ pub fn wake_up_enqueue_opt(
                     } else {
                         let idle_task = cpu_state(c).idle;
                         if !idle_task.is_null() && idle_task != task {
-                            cpu_state_mut(c).current = idle_task;
-                            slot_tag_write(c, SLOT_W_R56C, idle_task);
+                            publish_cpu_identity(c, SLOT_W_R56C, idle_task);
                             // r11: the healed-away pick never reached its
                             // switch — supersede its generation.
                             pick_gen_supersede(c, idle_task);
@@ -10125,8 +10158,7 @@ pub fn harvest_relink(task: *mut Task) -> bool {
                     if cpu_state(c).current == task {
                         let idle_task = cpu_state(c).idle;
                         if !idle_task.is_null() && idle_task != task {
-                            cpu_state_mut(c).current = idle_task;
-                            slot_tag_write(c, SLOT_W_STEAL, idle_task);
+                            publish_cpu_identity(c, SLOT_W_STEAL, idle_task);
                             // r11: the revoked pick's generation is
                             // superseded (the aborted switch-in's
                             // republish would supersede again — harmless).
@@ -10737,14 +10769,12 @@ pub fn idle_heal_own_slot(cpu: usize) -> *mut Task {
         // page is at its last refcount (exiting), still rewrite the
         // stale name but do not hand a dead page to the wake path.
         if !crate::process::task::Task::try_pin(curr) {
-            cpu_state_mut(cpu).current = idle_task;
-            slot_tag_write(cpu, SLOT_W_IDLE_HEAL, idle_task);
+            publish_cpu_identity(cpu, SLOT_W_IDLE_HEAL, idle_task);
             // r11: the provably-stale name's generation is superseded.
             pick_gen_supersede(cpu, idle_task);
             return core::ptr::null_mut();
         }
-        cpu_state_mut(cpu).current = idle_task;
-        slot_tag_write(cpu, SLOT_W_IDLE_HEAL, idle_task);
+        publish_cpu_identity(cpu, SLOT_W_IDLE_HEAL, idle_task);
         pick_gen_supersede(cpu, idle_task);
         // r-strand (lat_fs conviction round, 2026-11-19): the victim may
         // be CURRENT on ANOTHER cpu — a task is named by exactly one

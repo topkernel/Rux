@@ -537,3 +537,14 @@ pub(crate) fn wait_started(cpu: usize, spins: u64) -> bool {
 // path and fn identity).
 pub(crate) use crate::arch::arch_floor::x86_64::smp::ap_entry64;
 pub(crate) use crate::arch::arch_floor::x86_64::smp::AP_BOOT_STACKS;
+
+/// resume-hunt: write ANOTHER cpu's identity slot (the pairing half of
+/// publish_cpu_identity — the heal writers run on the healing cpu but
+/// must keep the arch slot and the sched slot in lockstep; the slot is
+/// GRQ-protected at every writer, same as the sched-slot write beside
+/// which this is called).
+pub fn set_current_task_ptr_at(cpu: usize, task: u64) {
+    if cpu < MAX_CPUS {
+        PER_CPU[cpu].current_task.store(task, Ordering::Release);
+    }
+}

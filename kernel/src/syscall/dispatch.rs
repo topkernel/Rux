@@ -229,12 +229,23 @@ pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
                 use core::fmt::Write;
                 let sp = crate::sched::edges::task_shared(slot_task as *mut crate::process::task::Task);
                 let rp = crate::sched::edges::task_shared(rsp0_task as *mut crate::process::task::Task);
+                // three-way: arch slot vs the sched-layer slot (they are
+                // repaired by different writers — the abort republish
+                // gates the sched-slot repair on the sched slot itself)
+                // vs the rsp0 stack owner.
+                let sched_cur = crate::sched::sched::cpu_state(cpu).current;
+                let sched_pid = if sched_cur.is_null() {
+                    0
+                } else {
+                    crate::sched::edges::task_shared(sched_cur).pid()
+                };
                 let _ = write!(
                     s,
-                    "CURRENT-LIE cpu={} slot_pid={} comm='{}' rsp0_pid={} rsp0_comm='{}' nr={} writer={} writer_task=0x{:x}\n",
+                    "CURRENT-LIE cpu={} arch_pid={} comm='{}' sched_pid={} rsp0_pid={} rsp0_comm='{}' nr={} writer={} writer_task=0x{:x}\n",
                     cpu,
                     sp.pid(),
                     core::str::from_utf8(&*sp.comm()).unwrap_or("?"),
+                    sched_pid,
                     rp.pid(),
                     core::str::from_utf8(&*rp.comm()).unwrap_or("?"),
                     syscall_get_nr(regs) as i64,
