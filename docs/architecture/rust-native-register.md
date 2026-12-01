@@ -1168,3 +1168,58 @@ aarch64 build rc=0, make test 1891/1891 (private rootfs),
 gate_unsafe_mainline rc=0 (new unsafe confined to trace/unsafe.rs poke +
 stack edges with INV notes; the riscv instruction simulator is 100% safe
 Rust — decode/emulate/refuse over typed register accessors).
+
+## U. The lock-free NMI observer: forbid(unsafe_code) splat code, assembly-only entry, and a cross-CPU NMI source (nmi-watch lane, 2026-12-01, evidence-backed)
+
+**The design**: the NMI hard-lockup detector (debug-alignment GAP 1) is
+an original composition around three Rust-native constraints the
+reference's C implementation cannot express:
+
+1. **NMI-context safety by construction**: the entire detector —
+   handler, streak logic, splat printer, stack walker — lives in
+   debug/hardlockup.rs under `#![forbid(unsafe_code)]`; it reads
+   memory only through the audited forensics edges (INV-FOR-2/3) and
+   prints through the lock-free console family. The raw-pointer entry
+   is ONE thunk in the arch floor (INV-ARCH-TRAP-77). A C kernel
+   cannot state "this NMI handler performs no unchecked memory access"
+   — here the compiler enforces it, and the machine gate
+   (gate_unsafe_mainline) enforces the boundary's placement.
+2. **Nesting without the cookie trick**: the vector-2 stub runs its
+   handler on the INTERRUPTED stack (no IST), so nested NMIs push
+   below the outer frames and the reference's asm_exc_nmi
+   first_nmi/iret-cookie state machine is simply not needed — the
+   reentrancy hazard it solves (IST-top frame clobber) is a
+   stack-topology fact the entry design sidesteps rather than
+   papers over.
+3. **The cross-NMI source**: with no PMU, the watchdog's NMI source is
+   the ICR delivery-mode-NMI IPI and per-CPU pinned sender threads
+   (nmiwd/N) — the coverage consequence (no machine-wide-wedge
+   witness) is stated as a cost, not hidden (D-35).
+
+**Measured evidence** (x86_64 KVM q35 SMP2, this lane's boots):
+- Delivery smoke (nmi_smoke=1): `NMI-SMOKE: DELIVERED` on cpu=0
+  (self-IPI NMI) and cpu=1 (cross-CPU sender NMI), nmi_recv=1 each,
+  clean boot — run/nmi-smoke.log.
+- Acceptance drill (hardlockup=1): soft lockup at 10 s with
+  `REMOTE-BT[softlockup]: cpu=1 TIMEOUT` (the motivating gap, live),
+  then `BUG: hard lockup - CPU#1 stuck for 15s! (2 samples, ticks=18
+  frozen)` — EFLAGS 0x46 (IF=0), RIP
+  `rux::debug::hardlockup::drill_hog_fn+0x249/0x322`, 15 full GPR
+  cells, interrupted-context chain — exactly ONE splat across the 90 s
+  wedge (rate limit holds under a 5 s NMI cadence), wedge release and
+  clean boot continuation — run/nmi-drill.log.
+- Soft-lockup parity (softlockupdrill=1): REMOTE-BT SUCCEEDS (vs the
+  IF=0 TIMEOUT) and now prints the captured FULL PtRegs of the stuck
+  CPU + symbolized chain naming the spin site
+  (rux::debug::hardlockup::softdrill_hog_fn) — run/nmi-softdrill.log;
+  the hard-lockup detector correctly silent (occasional re-armed ticks
+  = servicing progress, the reference predicate split).
+- Overhead: one NMI per CPU per watchdog_thresh/2 (0.2/s per target at
+  the default 10 s), ~a dozen relaxed atomic accesses per handler;
+  sender sleep census-shaped (1.8 s cap) so the wakewatch strand
+  baseline does not move.
+- Gates: triple-arch build rc=0 (x86_64 debug+default, riscv64
+  default, aarch64); make test green on the private rootfs;
+  gate_unsafe_mainline rc=0 (the two new unsafe items are the floor
+  thunk + the REMOTE-BT PtRegs slots, INV-ARCH-TRAP-77 /
+  INV-ARCH-IPI-25).
