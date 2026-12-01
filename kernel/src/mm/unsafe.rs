@@ -473,6 +473,24 @@ pub fn sa_read_u16(addr: usize) -> u16 {
     unsafe { core::ptr::read_volatile(addr as *const u16) }
 }
 
+/// Byte-fill a freed slab object (INV-MM-13; slub_debug POISON_FREE
+/// discipline: the caller resolved `addr` as a live free-list object of
+/// the class and `len` is the class size).
+#[inline]
+pub fn sa_fill(addr: usize, len: usize, byte: u8) {
+    // SAFETY: INV-MM-13 — the object spans exactly the class size from
+    // the page's first offset; writes stay inside it.
+    unsafe { core::ptr::write_bytes(addr as *mut u8, byte, len) }
+}
+
+/// Volatile u32 read (INV-MM-13: slub_debug fill verification probe).
+#[inline]
+pub fn sa_read_u32(addr: usize) -> u32 {
+    // SAFETY: INV-MM-13 — in-page slot address derived from the class
+    // geometry.
+    unsafe { core::ptr::read_volatile(addr as *const u32) }
+}
+
 /// Volatile u16 write (INV-MM-13: freelist link install).
 #[inline]
 pub fn sa_write_u16(addr: usize, v: u16) {

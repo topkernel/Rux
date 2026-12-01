@@ -365,6 +365,61 @@ static MAG_ALIAS_EVENTS: AtomicUsize = AtomicUsize::new(0);
 /// Allocate a small object. Returns null when the layout does not fit
 /// this layer OR the backing page could not be created — the caller
 /// falls through to the buddy either way.
+// slub_debug (reference boot-param shape, kernel/mm/slub.c
+// slab_debug): freed small objects are filled with the POISON_FREE
+// byte and every handout verifies the fill — a nonzero read at handout
+// names a write-after-free with the object address and the observed
+// word. Runtime-gated by the `slub_debug` boot parameter (not a
+// compile feature), exactly like the reference.
+static SLUB_ON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub(crate) const POISON_FREE: u8 = 0x6b;
+
+#[inline]
+pub(crate) fn slub_on() -> bool {
+    match SLUB_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = crate::cmdline::get_param("slub_debug").is_some();
+            SLUB_ON.store(if on { 1 } else { 2 }, core::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
+fn poison_fill(addr: usize, len: usize) {
+    if slub_on() {
+        super::edges::sa_fill(addr, len, POISON_FREE);
+    }
+}
+
+#[inline]
+fn poison_check(addr: usize, len: usize) {
+    if !slub_on() {
+        return;
+    }
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let w = super::edges::sa_read_u32(addr + i);
+        if w != u32::from_ne_bytes([POISON_FREE; 4]) {
+            static BAD_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let n = BAD_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                crate::pr_err!(
+                    "slub_debug: write-after-free obj={:#x}+{:#x} word={:#x} (expected fill) — the freed block was written before reuse",
+                    addr,
+                    i,
+                    w
+                );
+            }
+            return;
+        }
+        i += 4;
+    }
+}
+
 pub fn alloc(size: usize, align: usize) -> *mut u8 {
     if size == 0 || size > SMALL_MAX || align > SMALL_MAX {
         return core::ptr::null_mut();
@@ -429,6 +484,7 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
         })
         .flatten()
     {
+        poison_check(ptr as usize, CLASSES[ci]);
         return ptr as *mut u8;
     }
 
@@ -629,6 +685,7 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
         cache.head.store(hdr.next_page as usize, Ordering::Relaxed);
     }
     cache.obj_allocs.fetch_add(1, Ordering::Relaxed);
+    poison_check(ptr as usize, s);
     ptr as *mut u8
 }
 
@@ -658,6 +715,10 @@ pub fn free(addr: usize) -> bool {
         crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
         return true;
     }
+    // slub_debug: fill the freed object with POISON_FREE before it
+    // parks in a magazine or freelist — the handout-time check then
+    // names any write that touched the dead object.
+    poison_fill(addr, CLASSES[ci_guess]);
 
     // Interrupt context never touches a row (106th restructure — see
     // alloc()'s routing comment): the screen-then-push below runs in a
