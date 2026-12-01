@@ -47,8 +47,11 @@ pub fn start_thread(regs: &mut PtRegs, pc: u64, sp: u64) {
     regs.ss = super::trap::USER_DS;
     regs.rflags = 0x202;
 
-    // No pending syscall rollback on a fresh image.
-    regs.orig_rax = 0;
+    // No pending syscall rollback on a fresh image. orig_rax = -1: the
+    // reference's orig_ax convention marks the frame "not in a
+    // syscall" (the /proc/[pid]/syscall nr source; 0 would read as
+    // syscall 0 = read).
+    regs.orig_rax = u64::MAX;
 }
 /// Reset the FPU and TLS state on exec (the twin's flush_thread):
 ///

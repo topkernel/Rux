@@ -983,7 +983,10 @@ pub fn rust_main_tail() -> ! {
         // bootsample (cmdline perfsample=<s>): kernel-side boot-window
         // tick sampler (oh-dbg lane). Arm before the window should start
         // counting; the dump kthread writes /data/perf.data at window
-        // end and powers off.
+        // end and powers off. Compile-out class (debug-bootsample
+        // feature) of the release-gate consolidation: release builds
+        // carry none of it.
+        #[cfg(feature = "debug-bootsample")]
         {
             debug::bootsample::init();
         }
@@ -1045,9 +1048,21 @@ pub fn rust_main_tail() -> ! {
         // secondaries are online, same context as ksoftirqd; the early
         // debug::init() slot runs BEFORE start_secondaries so its wake_up
         // IPIs could target offline CPUs). Its sleep loop is timer-driven.
-        {
+        // Boot-start class (config::DEBUG_HUNG_TASK) of the release-gate
+        // consolidation: release default OFF (2026-11-29 directive), the
+        // DEBUG=1 profile starts it; /proc/sys/kernel/hung_task_* sysctls
+        // stay present either way.
+        if crate::config::DEBUG_HUNG_TASK {
             crate::debug::hung_task::init();
             print_status("dfx", "khungtaskd hung-task detector", true);
+        }
+
+        // panicdrill (panic-chain lane): the synthetic panic shapes fire
+        // from a kthread spawned in THIS slot — secondaries online, the
+        // same context discipline as khungtaskd. Inert unless the
+        // panicdrill= boot parameter arms a shape.
+        {
+            crate::debug::panicdrill::init_from_cmdline();
         }
 
         // fd-table retire reaper (fs/fdreap): every close/dup2
@@ -1258,7 +1273,9 @@ pub fn rust_main_tail() -> ! {
         // starves them and the wedge never forms; observed on x86_64
         // KVM, 2026-11-08). No-op on every boot that does not ask for
         // it; unit-test builds drive their own instance from
-        // run_all_tests instead.
+        // run_all_tests instead. Compile-out class (debug-dlspin
+        // feature) of the release-gate consolidation.
+        #[cfg(feature = "debug-dlspin")]
         crate::debug::dlspin::late_init();
 
         // NMI hard-lockup detector late slot (x86_64, debug-alignment
@@ -1951,6 +1968,25 @@ fn panic(info: &PanicInfo) -> ! {
     // other boot).
     crate::debug::pstore::arm_sink();
 
+    // Stop the other CPUs (Linux panic → smp_send_stop) — and do it
+    // BEFORE THE FIRST REPORT BYTE. The header/loc/message writes used
+    // to run through a deferred-flush writer so this IPI loop LOOKED
+    // like "send first, print second" (the 93rd reorder) while the
+    // staged bytes actually hit the UART mid-IPI and later — the other
+    // CPUs' boot prints interleaved through the report header (observed
+    // live on both drill arches: "Kernel panic - not s[y3n1cmidnrgi..."
+    // against concurrent virtio boot lines). With the writer flushing
+    // per line, the only clean order is: silence the machine, then
+    // speak.
+    {
+        let me = arch::cpu_id() as usize;
+        for cpu in 0..crate::config::MAX_CPUS {
+            if cpu != me {
+                arch::ipi::send_ipi_type(cpu, arch::ipi::IpiType::Stop);
+            }
+        }
+    }
+
     let mut w = debug::backtrace::ConsoleWriter::new();
 
     // Header
@@ -1969,32 +2005,30 @@ fn panic(info: &PanicInfo) -> ! {
     // Separator
     let _ = w.write_str("\n---[ end Kernel panic - not syncing ]---\n\n");
 
-    // Stop the other CPUs (Linux panic → smp_send_stop). Without this the
-    // panicking CPU halts while the others keep running — corrupting state
-    // under the panic dump and stealing the UART mid-print (review批次8).
-    //
-    // 93rd reorder (hp91h evidence): this used to run AFTER the dumps.
-    // The sysrq-'c' panic's report ended mid-dump and the Stop IPIs were
-    // evidently never sent — every other CPU kept ticking for 6-45 s and
-    // then wedged one by one on state the dead CPU held (the "rolling
-    // IF=0 wedge" face: soft-lockup BUGs + REMOTE-BT TIMEOUTs for 150 s,
-    // init already dead so the boot was unsalvageable either way — the
-    // zombie face only burned the rig window). Send FIRST, print SECOND:
-    // a hang anywhere in the dump path can no longer leave the machine
-    // zombie; the report is marginally staler but no longer races a
-    // live system mutating under it.
-    {
-        let me = arch::cpu_id() as usize;
-        for cpu in 0..crate::config::MAX_CPUS {
-            if cpu != me {
-                arch::ipi::send_ipi_type(cpu, arch::ipi::IpiType::Stop);
-            }
-        }
-    }
+    // (The smp_send_stop loop now runs at the very top of this handler —
+    // before the first report byte; see the block comment there. The
+    // 93rd-reorder rationale carries: a hang anywhere below can no
+    // longer leave the machine zombie.)
 
     // Dump CSRs, registers, and stack trace via dfx
     debug::backtrace::dump_csrs();
     debug::backtrace::dump_regs_inline();
+    // Interrupted-context RIP when the panic fired from an IRQ/softirq
+    // (the x86 binder-空盒 lesson: a panic inside a watchdog/snapshot
+    // helper printed a register window with no pc anywhere — the
+    // report named nothing until gdb walked DWARF post-hoc). The
+    // per-CPU last trap frame holds the interrupted context's pc;
+    // symbolized here so the line self-names.
+    if crate::interrupt::preempt::in_interrupt() {
+        let cpu = arch::cpu_id() as usize;
+        let pc = arch::trap::pt_regs_rip_for_cpu(cpu);
+        let mut w = debug::backtrace::ConsoleWriter::new();
+        use core::fmt::Write as _;
+        #[cfg(feature = "riscv64")]
+        let _ = write!(w, "INT-CTX epc: {:#x} {}\n", pc, debug::ksyms::format_symbol(pc));
+        #[cfg(not(feature = "riscv64"))]
+        let _ = write!(w, "INT-CTX RIP: {:#x} {}\n", pc, debug::ksyms::format_symbol(pc));
+    }
     debug::backtrace::dump_stack();
 
     // NOTE: no disk flush here. The old persistent_log_flush call is

@@ -224,6 +224,79 @@ enable_pipe = true
 # bpf(2) syscall answers ENOSYS exactly like a kernel built without
 # CONFIG_BPF; the module code itself stays compiled in.
 enable_bpf = true
+# ---------------------------------------------------------------------------
+# Debug feature domain (release-gate consolidation — docs/development/
+# debug-alignment.md §3; user directives 2026-11-19 and 2026-11-29: every
+# debug facility defaults OFF in release builds, ON under DEBUG=1, and the
+# only shipped exemption is the measured-zero-impact class carrying its
+# merge-gate numbers).
+#
+# Effective value = the release default below OR the debug profile
+# (build/Makefile `DEBUG=1`, exported to kernel/build.rs as
+# RUX_DEBUG_PROFILE=1). kernel/build.rs compiles each effective value into
+# kernel/src/config.rs as `DEBUG_<NAME>`.
+#
+# Two gate classes:
+# - compile-out: the matching Cargo feature (kernel/Cargo.toml) removes the
+#   code from release builds; build/Makefile DEBUG_FEAT arms the Cargo side
+#   under DEBUG=1. Release builds contain none of it (nm-verified).
+# - runtime-start: the facility is compiled in but the boot-time start/arm
+#   decision reads the config constant. Off = the cost does not exist.
+# ---------------------------------------------------------------------------
+# --- compile-out class ---
+# dfx-lock-owner: RawSpinlock holder stamps (owner cpu + acquirer
+# pid/site/jiffies) so deadlock reports name the HOLDER task.
+enable_debug_lock_owner = false
+# dfx-taskdump-bt: symbolized per-task stack lines in the taskdump family.
+enable_debug_taskdump_bt = false
+# dfx-futex-trace: one UART line per futex op. Flood class — deliberately
+# NOT in the DEBUG=1 arm list (it would contaminate every other
+# instrument's logs); enable it alone when hunting a futex-protocol bug.
+enable_debug_futex_trace = false
+# dfx-grq-wedge: synthetic GRQ wedge injector (grqwedge=1 cmdline arming;
+# inert unless armed even in debug builds).
+enable_debug_grq_wedge = false
+# debug-trace-all: arm EVERY trace event and boot with tracing_on=1 (a
+# debug boot localizes with zero flags; release keeps the reference's
+# events-off default).
+enable_debug_trace_all = false
+# debug-active: the ACTIVE instrumentation layer — kprobes/kretprobes via
+# tracefs kprobe_events, the ftrace function/function_graph tracers, and
+# the bugdrill synthetic-bug target (/sys/kernel/debug/ruxdbg/bugdrill).
+enable_debug_active = false
+# debug-dlspin: the spinlock-deadlock last-gasp bundle (holder peek,
+# all-CPU stack twin, spinpanic escalation). spinpanic=/spindeadlock=
+# cmdline flags stay the second-stage arm even in debug builds.
+enable_debug_dlspin = false
+# debug-bootsample: the boot-window tick sampler (perfsample=<seconds>
+# cmdline window; windowed arming stays explicit — DEBUG=1 arms the code,
+# not a window).
+enable_debug_bootsample = false
+# --- runtime-start class (boot defaults; the sysctl/cmdline can still
+# flip these at runtime where a knob exists) ---
+# khungtaskd: the D-state hung-task detector kernel thread.
+enable_debug_hung_task = false
+# softlockup detector: per-CPU timestamp check + report. (The R57 CPU-
+# liveness table feeding the scheduler's slot-capture steal is NOT part
+# of this gate — it runs unconditionally on every boot.)
+enable_debug_softlockup = false
+# /proc/schedstat accounting boot default (the /proc/sys/kernel/sched_schedstats
+# sysctl flips it at runtime; the constant is the boot default).
+enable_debug_schedstats = false
+# Roadmap rows (documented for inventory completeness; NOT implemented —
+# the matrix lists them MISSING P2/P3 and no constant exists yet): lockdep,
+# lock_stat, hard-lockup (NMI/PMU), KASAN/UBSAN/KCSAN, kdump, dyndbg site
+# table, slub_debug poison/red-zone, slab accounting rows.
+#
+# Always-compiled measured-zero exemption class (2026-11-29 directive's only
+# exemption; NOT Kernel.toml features — each is cmdline/event-gated at one
+# relaxed load per site and carries its merge-gate band in §1.7 of the
+# alignment doc): the trace event sites themselves (109 events, armed()
+# default false, tracing_on default off), the merge-gate instruments
+# (syscost, fsw, filerd, cctx, unixrd, forkprof, mmprof, allocwatch,
+# memwatch, ledger, mmforensics, driftwatch, metawatch, lostpark,
+# monowatch, wakewatch, sched_ev, taskdump, switches injectors), kallsyms
+# symbolization, oops/taint/pstore (alignment surfaces, always on).
 
 [filesystem]
 # Pipe buffer size (bytes) - 16KB

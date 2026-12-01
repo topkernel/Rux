@@ -796,6 +796,36 @@ fn write_to_ring_buffer(level: u8, text: &[u8], timestamp: u64) {
 /// - args[0]: type - syslog action type (0-10)
 /// - args[1]: bufp - user buffer pointer (for read actions)
 /// - args[2]: len - buffer length (for read actions); reused as level for type 8
+// ============================================================================
+// kernel.dmesg_restrict (the reference's unprivileged-syslog knob)
+// ============================================================================
+
+/// The dmesg_restrict level (0/1, reference default 0): with 1, ALL
+/// syslog(2) actions, /proc/kmsg opens and /dev/kmsg reads require
+/// CAP_SYSLOG. Consumers: sys_syslog, proc_kmsg_open, kmsg_file_read.
+pub static DMESG_RESTRICT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Current level (sysctl read-back).
+pub fn dmesg_restrict() -> bool {
+    DMESG_RESTRICT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sysctl write side (the caller clamps to 0/1).
+pub fn set_dmesg_restrict(on: bool) {
+    DMESG_RESTRICT.store(on, core::sync::atomic::Ordering::Release);
+}
+
+/// The reference's syslog_action_restricted: with the knob on, every
+/// action is restricted; with it off, only READ_ALL(3) and
+/// SIZE_BUFFER(10) are open to unprivileged callers.
+fn syslog_action_restricted(action: i32) -> bool {
+    if dmesg_restrict() {
+        return true;
+    }
+    !matches!(action, 3 | 10)
+}
+
 pub fn sys_syslog(args: [u64; 6]) -> i64 {
     let action = args[0] as i32;
     let bufp = args[1] as *mut u8;
@@ -813,14 +843,19 @@ pub fn sys_syslog(args: [u64; 6]) -> i64 {
     }
     let len = len_signed as usize;
 
-    // Permission check (Linux check_syslog_permissions): everything except
-    // the size queries (3/10 with dmesg_restrict=0 semantics) requires
-    // CAP_SYSLOG — otherwise any process could read kernel logs (kernel
-    // address leaks), wipe them, or silence the console.
-    if !matches!(action, 0 | 1 | 10) {
-        if !crate::security::capable(crate::security::CAP_SYSLOG) {
-            return -(crate::errno::constants::EPERM as i64);
-        }
+    // Permission check (Linux check_syslog_permissions): with
+    // dmesg_restrict=1 EVERY action requires CAP_SYSLOG; with the
+    // default 0 the unrestricted set is {3 = READ_ALL, 10 =
+    // SIZE_BUFFER} and everything else (open, read, clear, console
+    // level) needs CAP_SYSLOG — otherwise any process could read
+    // kernel logs (kernel address leaks), wipe them, or silence the
+    // console. (The reference also lets an already-open /proc/kmsg
+    // reader past the per-read check; Rux's /proc/kmsg enforces the
+    // equivalent at open time — see proc_kmsg_open.)
+    if syslog_action_restricted(action)
+        && !crate::security::capable(crate::security::CAP_SYSLOG)
+    {
+        return -(crate::errno::constants::EPERM as i64);
     }
 
     match action {
@@ -1466,6 +1501,12 @@ pub static KMSG_FIRST_FLAGS: AtomicUsize = AtomicUsize::new(0);
 /// thread (`hilogd_kmsg`) read-EOF-looped at 100% CPU on one of two
 /// vCPUs for the whole OH boot.
 fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
+    // dmesg_restrict: the reference gates /dev/kmsg at open
+    // (check_syslog_permissions(READ_ALL, FROM_READER)); the devfs node
+    // here has no open hook, so the same policy check rides the read.
+    if dmesg_restrict() && !crate::security::capable(crate::security::CAP_SYSLOG) {
+        return -(crate::errno::constants::EPERM as isize);
+    }
     let nonblock = file.flags().bits() & crate::fs::file::FileFlags::O_NONBLOCK != 0;
     KMSG_FIRST_FLAGS
         .compare_exchange(0, file.flags().bits() as usize, Ordering::Relaxed, Ordering::Relaxed)
@@ -1772,6 +1813,13 @@ static PROC_KMSG_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// /proc/kmsg open hook (called from procfs_open instead of snapshotting).
 pub fn proc_kmsg_open() -> i32 {
+    // The reference's check_syslog_permissions(SYSLOG_ACTION_OPEN,
+    // SYSLOG_FROM_PROC): the OPEN action is always in the restricted
+    // set, so /proc/kmsg opens require CAP_SYSLOG regardless of
+    // dmesg_restrict (reads after open bypass the per-read check).
+    if !crate::security::capable(crate::security::CAP_SYSLOG) {
+        return -crate::errno::constants::EPERM;
+    }
     if PROC_KMSG_OPEN.swap(true, Ordering::AcqRel) {
         return -crate::errno::constants::EBUSY;
     }

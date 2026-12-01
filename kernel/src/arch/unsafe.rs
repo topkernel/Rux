@@ -20,6 +20,41 @@
 // then the collected scatter (per-source-file modules; INV-ARCH-*)
 // ===========================================================================
 
+/// faaround verdict cache (release-gate consolidation, audit item G5:
+/// cmdline::get_param walks the whole cmdline string and allocates a
+/// String PER CALL — never on the page-fault path). Verdict values:
+/// 0 = unresolved, 1 = disabled (faaround=0), 2 = enabled (the
+/// default, absent or any other value). The first fault can fire
+/// BEFORE cmdline::init: an unresolved verdict takes the enabled
+/// default (the toggle only ever disables) and the cache stays
+/// unresolved so the real answer is taken once the cmdline exists.
+/// Same discipline as the trap path's KP_ARMED verdict cache.
+static FAAROUND_VERDICT: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+/// One resolved faaround verdict for both call sites (the
+/// fault-around window fn and the fault dispatch condition).
+pub(crate) fn faaround_enabled() -> bool {
+    match FAAROUND_VERDICT.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            match crate::cmdline::get_cmdline() {
+                // cmdline not parsed yet: enabled default, stay unresolved.
+                None => true,
+                Some(_) => {
+                    let v = match crate::cmdline::get_param("faaround") {
+                        Some(ref s) if s == "0" => 1u8,
+                        _ => 2u8,
+                    };
+                    FAAROUND_VERDICT.store(v, core::sync::atomic::Ordering::Relaxed);
+                    v == 2
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "riscv64")]
 pub mod riscv64 {
     // ---------------------------------------------------------------------------
@@ -2844,6 +2879,11 @@ pub mod riscv64 {
                     puthex(fault_addr);
                     putfrag(b" epc=0x");
                     puthex(regs.epc);
+                    // panic-chain lane: the faulting pc SELF-NAMES (the
+                    // allocation-free ksyms resolution; x86_64 twin parity).
+                    putfrag(b" [");
+                    crate::debug::backtrace::write_sym_raw(&mut |b: u8| putb(b), regs.epc);
+                    putb(b']');
                     putfrag(b" ra=0x");
                     puthex(regs.ra);
                     putfrag(b" sp=0x");
@@ -2882,6 +2922,21 @@ pub mod riscv64 {
                             if i % 4 == 3 { putb(b'\n'); }
                         }
                         if 24 % 4 != 0 { putb(b'\n'); }
+                        // panic-chain lane (x86_64 twin parity): the
+                        // INTERRUPTED context's validated symbolized frame
+                        // chain, from the pt_regs s0. THE reliable walk —
+                        // fp plausibility-gated, every ra must be kernel
+                        // text resolving in ksyms, first unresolved frame
+                        // prints "?" and the walk stops. This is what the
+                        // riscv panic scenes never had (the old path
+                        // printed 24 raw stack words and zero named
+                        // callers — every case switched to x86 or gdb).
+                        putfrag(b"kp-frame (validated):\n");
+                        crate::debug::backtrace::print_chain_raw(
+                            regs.s0,
+                            16,
+                            &mut |b: u8| putb(b),
+                        );
                     } else {
                         putfrag(b"trap: user-sp (not dumped)\n");
                     }
@@ -8850,6 +8905,7 @@ pub mod riscv64 {
             /// RSS-counted exactly like an individually faulted page (the Anonymous
             /// arm of the single-page path above). `faaround=0` on the kernel
             /// cmdline disables the whole mechanism.
+
             pub(crate) fn anon_faultaround_forward(
                 addr_space: &AddressSpace,
                 root_ppn: u64,
@@ -8858,7 +8914,7 @@ pub mod riscv64 {
                 pte_flags: u64,
             )  {
 
-                if crate::cmdline::get_param("faaround").map(|v| v == "0").unwrap_or(false) {
+                if !crate::arch::arch_floor::faaround_enabled() {
                     return;
                 }
                 let window_end = (from_page + ANON_FAULTAROUND_PAGES * PAGE_SIZE_USIZE).min(vma_end);
@@ -11907,33 +11963,30 @@ pub mod x86_64 {
             let mut n: u32 = 0;
             if regs.kernel_mode() {
                 BT_RBP[cpu].store(regs.rbp, Ordering::Relaxed);
-                // Frame-pointer walk from the interrupted rbp — the same
-                // validation discipline as debug::backtrace::walk_stack_trace
-                // (8-aligned, kernel range, strictly ascending, sane gap), but
-                // starting from the INTERRUPTED frame so the walk is the live
-                // chain of whatever the CPU was executing, not this handler's.
-                let mut fp = regs.rbp;
-                while n < REMOTE_BT_MAX_FRAMES as u32 {
-                    if fp == 0 || fp % 8 != 0 || fp < 0x8000_0000 {
-                        break;
+                // Frame-pointer walk from the interrupted rbp — now THE
+                // shared validated engine (debug::backtrace::
+                // walk_frames_validated): fp readable/aligned/ascending,
+                // ra kernel text + ksyms-resolved, mark-and-stop. Same
+                // contract as the splat paths (panic-chain lane: one
+                // implementation, no per-path divergent walkers), starting
+                // from the INTERRUPTED frame so the walk is the live chain
+                // of whatever the CPU was executing, not this handler's.
+                // Allocation-free and lock-free — IRQ_WORK context.
+                let mut chain = [const {
+                    crate::debug::backtrace::ChainFrame {
+                        ra: 0,
+                        fp: 0,
+                        resolved: false,
                     }
-                    // SAFETY: fp validated above (aligned, kernel range); the
-                    // two frame-word reads are the standard unwind operation on
-                    // a live kernel stack.
-                    let (ret, next) = {
-                        unsafe {
-                        (*((fp + 8) as *const u64), *(fp as *const u64))
-                        }
-                    };
+                }; REMOTE_BT_MAX_FRAMES];
+                let got = crate::debug::backtrace::walk_frames_validated(regs.rbp, &mut chain);
+                while n < got as u32 {
+                    let ret = chain[n as usize].ra;
                     if ret == 0 {
                         break;
                     }
                     BT_FRAMES[cpu * REMOTE_BT_MAX_FRAMES + n as usize].store(ret, Ordering::Relaxed);
                     n += 1;
-                    if next <= fp || next - fp > 0x4000 {
-                        break;
-                    }
-                    fp = next;
                 }
             } else {
                 BT_RBP[cpu].store(0, Ordering::Relaxed);
@@ -13348,6 +13401,17 @@ pub mod x86_64 {
                         crate::console::uart_putc_raw(b);
                     }
                     kp_put_hex(regs.rip);
+                    // panic-chain lane: the faulting pc SELF-NAMES — the
+                    // ksyms resolution is allocation-free (write_sym_raw),
+                    // so the raw-uart report carries the symbol the gdb
+                    // DWARF walk used to be needed for.
+                    for &b in b" [" {
+                        crate::console::uart_putc_raw(b);
+                    }
+                    crate::debug::backtrace::write_sym_raw(&mut |b: u8| crate::console::uart_putc_raw(b), regs.rip);
+                    for &b in b"]" {
+                        crate::console::uart_putc_raw(b);
+                    }
                     for &b in b" rsp=0x" {
                         crate::console::uart_putc_raw(b);
                     }
@@ -13389,33 +13453,27 @@ pub mod x86_64 {
                         kp_put_hex(v);
                         crate::console::uart_putc_raw(b'\n');
                     }
-                    // Frame-pointer walk: [rbp] = next rbp, [rbp+8] = return
-                    // address. Stops at the stack top or the first bogus frame.
-                    let stack_top = (regs.rsp | 0x3fff) + 1;
-                    let mut rbp = regs.rbp;
-                    for _ in 0..10 {
-                        if rbp & 7 != 0 || rbp + 16 >= stack_top || rbp < regs.rsp {
-                            break;
-                        }
-                        // SAFETY: bounds-checked reads of the current kernel stack.
-                        let (next, ret) = {
-                            unsafe {
-                            (
-                                core::ptr::read_volatile(rbp as *const u64),
-                                core::ptr::read_volatile((rbp + 8) as *const u64),
-                            )
-                            }
-                        };
-                        for &b in b"kp-frame " {
-                            crate::console::uart_putc_raw(b);
-                        }
-                        kp_put_hex(ret);
-                        crate::console::uart_putc_raw(b'\n');
-                        if next <= rbp || next >= stack_top {
-                            break;
-                        }
-                        rbp = next;
+                    // Frame-pointer walk — THE validated symbolized walker
+                    // (debug::backtrace::print_chain_raw): each frame's fp
+                    // is plausibility-gated (readable kernel memory,
+                    // aligned, strictly ascending) and each return address
+                    // must sit in kernel text AND resolve in the ksyms
+                    // table, else the frame prints as "?" and the walk
+                    // stops. Starts at the INTERRUPTED frame's rbp from the
+                    // pt_regs — the faulting function's own caller chain,
+                    // not this printer's. Allocation-free (ksyms::lookup +
+                    // manual hex): legal on this raw-uart path where the
+                    // heap may be the thing that just died. Replaces the
+                    // old 10-iteration raw-hex kp-frame loop (which named
+                    // nothing in-boot and forced every crash to gdb).
+                    for &b in b"kp-frame (validated):\n" {
+                        crate::console::uart_putc_raw(b);
                     }
+                    crate::debug::backtrace::print_chain_raw(
+                        regs.rbp,
+                        16,
+                        &mut |b: u8| crate::console::uart_putc_raw(b),
+                    );
                     // Forensic ring tail: the last 12 completed syscalls before
                     // the crash (pid/nr/a0/ret), oldest first. Identifies the
                     // in-flight syscall for interrupt-time crashes. The ring is
@@ -19489,9 +19547,7 @@ pub mod x86_64 {
                     && is_write
                     && !vma_flags.contains(crate::mm::vma::VmaFlags::SHARED)
                     && vma_end - vma_start >= ANON_FAULTAROUND_MIN_VMA
-                    && crate::cmdline::get_param("faaround")
-                        .map(|v| v != "0")
-                        .unwrap_or(true)
+                    && crate::arch::arch_floor::faaround_enabled()
                 {
                     let fault_page = page_virt_addr.as_usize() & !(PAGE_SIZE_USIZE - 1);
                     // Window: forward pages up to the first ALREADY-MAPPED one (the
