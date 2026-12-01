@@ -2084,3 +2084,34 @@ riscv64 suite green; triple-arch builds green. A companion count
 mismatch seen on intermediate images ("free inode count wrong,
 98879 vs 98246") was an artifact of the earlier broken-conversion
 kernels — the current image has no count complaints.
+
+### Create-path tick profile (2026-12-01, bootsample 300 Hz, 10k creates)
+
+The in-tree bootsample sampler (perfsample=<s>) needed its dump
+durability fixed first (doc promised fsync, code never synced — the
+host saw a zero-byte dump behind a valid directory entry; sync added).
+With 300 Hz × the 10k-file probe (7307 records):
+
+- 1872 of 7307 samples are CPU idle (wfi) — the window covers boot.
+- The create work has NO single hot function. Top self-samples:
+  the TSC-monotonic ratchet's atomic fetch_max (69 — one global
+  cacheline, every clock read on every CPU locks it: tracepoint
+  timestamps, probe clock_gettime, timer code), enable_irq /
+  atomic_load groups (the IF=0 window + flag churn of ~20 block-cache
+  round trips per op), scan_dir_block_for_name (27 — pre-conversion
+  linear lookups + delete-path scans), IoCompletion::wait (18 —
+  deferred-write drains), memcpy/Vec-drop (allocation churn),
+  ext4_new_inode (14 total).
+
+Design conclusion for the create row: the ~191 µs/op is a thousand
+cuts (dozens of locked atomics, cache round trips, and allocations per
+operation), not a removable hotspot. The levers are structural, in
+order: (1) timestamp batching — one clock read per open instead of 4+
+(reduces the ratchet contention directly); (2) the TSC ratchet's
+cacheline locality (per-CPU ratchet — vdso-clock lane territory, the
+backward-clock poisoning family lives there, needs its own design
+round); (3) create-path block-set batching (one cache pass instead of
+~20 bread/write round trips); (4) true journaling (removing the
+per-op publication/registration chain). The lat_fs create gap vs the
+reference (~40×) is a rewrite-grade distance on this evidence; the
+lookup row is already closed by htree (7.5× the other way).
