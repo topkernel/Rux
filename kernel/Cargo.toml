@@ -73,6 +73,7 @@ debug-trace-all = []
 # + ftrace function/function_graph on the breakpoint-step-rearm engine.
 # Compiled OUT of release builds (the DEBUG-gate discipline); the
 # DEBUG=1 profile arms it.
+debug-list = []
 debug-active = []
 
 [[bin]]
