@@ -27,7 +27,7 @@
 
 /// Boot-window tick sampler (debug-bootsample feature — compile-out class of
 /// the release-gate consolidation; the DEBUG=1 profile arms it, the
-/// perfsample=<seconds> cmdline window stays explicit).
+/// debug_bootsample_window_secs config window stays explicit).
 #[cfg(feature = "debug-bootsample")]
 pub mod bootsample;
 pub mod mmforensics;
@@ -44,9 +44,9 @@ pub mod softlockup;
 pub mod hung_task;
 /// NMI hard-lockup detector (x86_64 only — the other arches have no
 /// architectural NMI; see docs/architecture/design-divergences.md
-/// D-ARCHNMI-1): the debug-alignment GAP 1 detector. Boot params
-/// nmi_watchdog= / nmi_smoke= / hardlockup=; sysctl
-/// /proc/sys/kernel/nmi_watchdog.
+/// D-ARCHNMI-1): the debug-alignment GAP 1 detector. Config keys
+/// enable_debug_nmi_smoke/nmi_diag/drill_hardlockup/drill_softlockup;
+/// sysctl /proc/sys/kernel/nmi_watchdog.
 #[cfg(feature = "x86_64")]
 pub mod hardlockup;
 // (round-5: debug/sbi_debug.rs DELETED — the SBI low-level print helpers
@@ -161,15 +161,18 @@ pub fn init() {
     mmprof::ensure_dump_thread();
     // oops=panic seeds panic_on_oops (the sysctl can flip it later).
     oops::init_from_cmdline();
-    // spinpanic=/spindeadlock= (D-31): spinlock-deadlock last-gasp boot
-    // policy (standalone boot params, oops=/forkprof= pattern). The whole
-    // bundle is compile-out class (debug-dlspin feature): release builds
-    // carry none of it.
+    // dlspin arm bits seed from the [features] debug domain (D-31):
+    // enable_debug_dlspin_panic (escalation policy, no profile arms it)
+    // and enable_debug_drill_dlspin (explicit DRILL=dlspin builds). The
+    // whole bundle is compile-out class (debug-dlspin feature): release
+    // builds carry none of it.
     #[cfg(feature = "debug-dlspin")]
-    dlspin::init_from_cmdline();
-    // nmi_watchdog=/nmi_smoke=/hardlockup= boot params (x86_64).
+    dlspin::init();
+    // nmi smoke/diag + lockup drills arm from the [features] debug
+    // domain (x86_64 module; sysctl /proc/sys/kernel/nmi_watchdog
+    // stays the runtime switch).
     #[cfg(feature = "x86_64")]
-    hardlockup::init_from_cmdline();
+    hardlockup::init();
     softlockup::init();
     // softlockup detector (boot-start class, config::DEBUG_SOFTLOCKUP —
     // release default OFF per the 2026-11-29 directive; DEBUG=1 starts it).

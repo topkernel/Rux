@@ -239,7 +239,7 @@ impl Uart {
         #[cfg(feature = "x86_64")]
         {
             // syscost probe (default OFF — one load + branch per byte;
-            // armed by syscost=1): per-byte UART cost + IF=0 zone
+            // armed by enable_debug_syscost): per-byte UART cost + IF=0 zone
             // attribution. v3 gates the zone push/pop on the REAL flag
             // (EFLAGS): an IF=1 putc must not touch the zone stack (it
             // is preemptible and can migrate); an IF=0 putc cannot

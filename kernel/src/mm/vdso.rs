@@ -172,7 +172,7 @@ pub fn vdso_data_tick() {
 ///   corrections folded in (boot continuity offset, 1 Hz resync
 ///   steps). It only ever moves FORWARD: refreshes add the measured
 ///   TSC delta, the resync adds its clamped step, so the track cannot
-///   step back by construction (the kernel's TSC_LAST ratchet stays as
+///   step back by construction (the kernel's per-CPU ratchet stays as
 ///   anomaly insurance and then never engages on a healthy track).
 /// - Per-CPU TSC_CPU_OFF corrections are GONE. They existed for KVM
 ///   per-vCPU TSC offsets, which under this rig's invariant TSC are

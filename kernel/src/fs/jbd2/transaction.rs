@@ -363,15 +363,51 @@ pub fn jbd2_journal_stop(handle: &mut Handle) -> Result<(), i32> {
         return if err != 0 { Err(err) } else { Ok(()) };
     }
 
-    // On single-core: always commit synchronously when last handle stops
-    // Spin-wait for any other handles (shouldn't happen on single-core)
-    let mut spin_count = 0u32;
+    // Wait for concurrent handles on this transaction to stop.
+    //
+    // K2 FIX (2026-11-30 stress round): the old bounded SPIN (1M
+    // hint_loop iterations then EIO) deadlocked under jchurn: this stop
+    // runs on the unlink/create path WITH VFS_MUTATION_LOCK + EXT4_BIG_
+    // LOCK held, while jchurn's sibling processes must START/STOP their
+    // own handles (on the same running transaction) through that same
+    // VFS lock — the spin held the lock hostage and the handles it
+    // waited for could never begin. 1M iterations later the commit
+    // failed with EIO and the VFS lock stayed held for 45 minutes (12
+    // instances wedged, all "command not found").
+    //
+    // Reference shape (log_wait_commit): SLEEP waiting for the updates
+    // to drain, yielding the CPU so sibling handles can run. Bounded by
+    // a generous deadline — after it, EIO is honest (the transaction is
+    // genuinely stuck) instead of a spin-elapsed lie. Each round first
+    // re-arms the lazy-commit handover so kjournald makes progress on
+    // the batch even if the siblings already stopped.
+    let deadline_jiffies =
+        crate::drivers::timer::get_jiffies().wrapping_add(30 * crate::config::KERNEL_HZ as u64);
+    let mut waited_rounds: u32 = 0;
     while txn.t_updates.load(Ordering::SeqCst) > 0 {
-        core::hint::spin_loop();
-        spin_count += 1;
-        if spin_count > 1_000_000 {
+        let now = crate::drivers::timer::get_jiffies();
+        if now.wrapping_sub(deadline_jiffies) < 0x8000_0000_0000_0000u64
+            && now >= deadline_jiffies
+        {
             err = EIO;
             break;
+        }
+        // Yield-driven drain: hand the batch to kjournald when eligible
+        // (the same eligibility check the lazy path uses), then give up
+        // the CPU for this round so sibling handles can start/stop.
+        let dirty_len = txn.t_dirty_buffers.lock().len();
+        let revoke_len = txn.t_revoke_records.lock().len();
+        let lazy_commit_max_buffers = (journal.j_last.saturating_sub(journal.j_first)
+            .saturating_sub(8) as usize)
+            .clamp(64, 1024);
+        if dirty_len >= lazy_commit_max_buffers || revoke_len >= LAZY_COMMIT_MAX_REVOKES {
+            let _ = super::kjournald::hand_over(&journal, &txn);
+        }
+        if waited_rounds < 600 {
+            crate::sched::schedule();
+            waited_rounds += 1;
+        } else {
+            core::hint::spin_loop();
         }
     }
 

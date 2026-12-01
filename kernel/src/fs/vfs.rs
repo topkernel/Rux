@@ -5789,6 +5789,15 @@ pub fn file_read(fd: usize, buf: &mut [u8], count: usize) -> Result<usize, i32> 
     // (unsafe-slim r3) slice-typed dispatch (File::read_slice).
     match get_file_fd(fd) {
         Some(file) => {
+            // Mode-bit gate (reference fmode READ check): a descriptor
+            // opened write-only must not serve reads — read(2) answers
+            // EBADF (LTP read02 family; the kselftest divergence pin
+            // 2026-11-30 saw the read served).
+            if file.flags().bits() & crate::fs::file::FileFlags::O_ACCMODE
+                == crate::fs::file::FileFlags::O_WRONLY
+            {
+                return Err(errno::Errno::BadFileNumber.as_neg_i32());
+            }
             let read_count = count.min(buf.len());
             let result = file.read_slice(&mut buf[..read_count]);
             if result < 0 {
@@ -5816,6 +5825,14 @@ pub fn file_write(fd: usize, buf: &[u8], count: usize) -> Result<usize, i32> {
     // (unsafe-slim r3) slice-typed dispatch (File::write_slice).
     match get_file_fd(fd) {
         Some(file) => {
+            // Mode-bit gate (reference fmode WRITE check): a descriptor
+            // opened read-only must not serve writes — write(2) answers
+            // EBADF.
+            if file.flags().bits() & crate::fs::file::FileFlags::O_ACCMODE
+                == crate::fs::file::FileFlags::O_RDONLY
+            {
+                return Err(errno::Errno::BadFileNumber.as_neg_i32());
+            }
             let write_count = count.min(buf.len());
             let result = file.write_slice(&buf[..write_count]);
             if result < 0 {

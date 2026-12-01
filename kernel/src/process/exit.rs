@@ -1817,7 +1817,7 @@ pub fn do_exit(exit_code: i32) -> ! {
         }
     }
 
-    // forkprof (cmdline forkprof=1): leader-arm phase timings. The probe
+    // forkprof (enable_debug_forkprof): leader-arm phase timings. The probe
     // rig's children are single-threaded, so the leader arm is the exit
     // cost lmbench attributes to fork+exit.
     let fp = crate::debug::forkprof::on() && dying_pid == cur.tgid();

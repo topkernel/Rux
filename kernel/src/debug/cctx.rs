@@ -3,7 +3,7 @@
 //! Copyright (c) 2026 Fei Wang
 //!
 //! Context-switch / wake / IPC-syscall cost anatomy (closegap lane,
-//! cmdline `cctx=1`).
+//! enable_debug_cctx config key).
 //!
 //! lmbench gap attribution probe for the four worst latency rows:
 //! lat_sem (12x), lat_unix (3.9x), lat_ctx (3.4-5.1x), lat_pipe (3.3x).
@@ -21,8 +21,8 @@
 //! - sys_semtimedop: prelude, each try_apply_semops, the blocking park.
 //! - pipe read/write, unix stream send/recv: whole-op brackets.
 //!
-//! Discipline: same contract as fsw/syscost — own cmdline key (`cctx=1`),
-//! lazy-armed after cmdline init, NS sums with a count each (averages at
+//! Discipline: same contract as fsw/syscost — own config key (enable_debug_cctx),
+//! lazy-armed from the constant, NS sums with a count each (averages at
 //! dump), zero traffic when off (one Relaxed load per stamp call), dump
 //! from the shutdown cascade (every probe rig ends in reboot(2)).
 //!
@@ -168,16 +168,13 @@ pub fn on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let v = match crate::cmdline::get_cmdline() {
-                None => return false,
-                Some(_) => crate::cmdline::get_param("cctx").as_deref() == Some("1"),
-            };
+            // Arming is the enable_debug_cctx config key (the cctx=1 boot
+            // flag is gone; user directive 2026-12-01).
+            let v = crate::config::DEBUG_CCTX;
             ARMED8.store(if v { 2 } else { 1 }, Ordering::Relaxed);
-            crate::pr_warn!(
-                "cctx: {} (cmdline cctx param = {:?})",
-                if v { "armed" } else { "off" },
-                crate::cmdline::get_param("cctx")
-            );
+            if v {
+                crate::pr_warn!("cctx: armed (config enable_debug_cctx)");
+            }
             v
         }
     }

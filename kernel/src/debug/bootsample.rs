@@ -7,8 +7,11 @@
 //! the OH watchdog's sysrq-c truncation cannot destroy the dump (the
 //! window ends and the file is fsynced before typical watchdog times).
 //!
-//! Cmdline: `perfsample=<seconds>` (e.g. perfsample=30). Seconds = the
-//! record window counted from arm time (early boot); 0/absent = off.
+//! Config: `debug_bootsample_window_secs` (Kernel.toml [features]; the
+//! perfsample=<seconds> boot flag is gone — user directive 2026-12-01,
+//! debug arming lives in the config domain). Seconds = the record
+//! window counted from arm time (early boot); 0 = compiled but idle
+//! (the default — a debug boot never auto-writes /data/perf.data).
 //!
 //! Mechanics: `perf::note_tick_fp` runs at every timer tick with the
 //! interrupted (pc, fp, mode, tid, tgid) in hand. While recording, the
@@ -37,7 +40,8 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// Sample window seconds (cmdline perfsample=<s>). 0 = disabled.
+/// Sample window seconds (config debug_bootsample_window_secs).
+/// 0 = disabled.
 static WINDOW_SECS: AtomicU32 = AtomicU32::new(0);
 /// 0 = idle, 1 = recording, 2 = dumping, 3 = done.
 static STATE: AtomicU32 = AtomicU32::new(0);
@@ -121,12 +125,16 @@ pub(crate) fn on_charge(
     DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Arm from the cmdline (called once from the boot composition, after
-/// the cmdline is parsed and before the window should start counting).
+/// Arm from the config (called once from the boot composition, before
+/// the window should start counting). The window is the
+/// debug_bootsample_window_secs config value; 0 leaves the sampler
+/// compiled but idle.
 pub fn init() {
-    let secs = crate::cmdline::get_param("perfsample")
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+    let secs = if crate::config::DEBUG_BOOTSAMPLE_WINDOW_SECS > u32::MAX as usize {
+        0
+    } else {
+        crate::config::DEBUG_BOOTSAMPLE_WINDOW_SECS as u32
+    };
     if secs == 0 {
         return;
     }

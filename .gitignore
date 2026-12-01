@@ -148,3 +148,6 @@ userspace/toybox/toybox/toybox
 # will have compiled files and executables
 /work/
 .x11work/
+
+# build.rs-generated /proc/config.gz payload (effective build config)
+kernel/src/fs/procfs/config_text_generated.rs

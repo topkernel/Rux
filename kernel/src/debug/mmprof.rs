@@ -7,7 +7,7 @@
 //! avg 53us, 50-70x the reference kernel's 1-5us class; distributeddata's
 //! 27-32s SA init rides this family).
 //!
-//! Armed by the kernel cmdline `mmprof=1` (own key, forkprof pattern; no
+//! Armed by the enable_debug_mmprof config key (own key, forkprof pattern; no
 //! debug/switches.rs bit consumed). Cost when off: one relaxed load per
 //! hook. Cost when on: ~6 rdtsc+fetch_add brackets per mmap/mprotect —
 //! noise against a 72us syscall.
@@ -97,22 +97,21 @@ static COMMS: [CommEnt; COMM_SLOTS] = [EMPTY_COMM; COMM_SLOTS];
 
 static ARMED: AtomicU8 = AtomicU8::new(0);
 
-/// Cached arm check (forkprof::on pattern; never cache before cmdline).
+/// Cached arm check (forkprof::on pattern; the verdict is a constant).
 #[inline]
 pub fn on() -> bool {
     match ARMED.load(Ordering::Relaxed) {
         2 => true,
         1 => false,
         _ => {
-            let v = match crate::cmdline::get_param("mmprof").as_deref() {
-                Some("1") => 2,
-                _ => 1,
-            };
-            ARMED.store(v, Ordering::Relaxed);
-            if v == 2 {
-                crate::pr_warn!("MMPROF armed (cmdline mmprof=1)");
+            // Arming is the enable_debug_mmprof config key (the mmprof=1
+            // boot flag is gone; user directive 2026-12-01).
+            let v = crate::config::DEBUG_MMPROF;
+            ARMED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            if v {
+                crate::pr_warn!("MMPROF armed (config enable_debug_mmprof)");
             }
-            v == 2
+            v
         }
     }
 }

@@ -1181,12 +1181,12 @@ fn softirq_diagnostics(current: u64) {
         crate::sched::sched::relink_unlinked_running_phantoms();
     }
 
-    // perf-audit line (cmdline `syscost=1`): whole-syscall cost table +
+    // perf-audit line (enable_debug_syscost): whole-syscall cost table +
     // tick-mode accounting + kernel-rip histogram dump every 60 s from
     // this softirq. Own cmdline key — no rux:switches (retired dfx=switches).rs bit consumed.
     crate::debug::syscost::tick(current);
 
-    // vm-op stage profiler (cmdline `mmprof=1`, oh-launcher perf
+    // vm-op stage profiler (enable_debug_mmprof, oh-launcher perf
     // handoff): mmap/munmap/mprotect stage table, same 60s cadence.
     crate::debug::mmprof::tick(current);
 

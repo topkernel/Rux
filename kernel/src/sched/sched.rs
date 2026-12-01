@@ -2868,11 +2868,14 @@ pub fn init_secondary(cpu_id: usize) {
 pub fn init() {
     let boot_cpu = crate::arch::cpu_id() as u64 as usize;
 
-    // grq-lock-1st: arm the wedge injection when the diagnostic build is
-    // asked for it (`grqwedge=1`). The injection itself is compile-time
-    // gated; the arming is a one-shot cmdline read at init.
+    // grq-lock-1st: arm the wedge injection when the drill build asks
+    // for it. The injection is compile-time gated (dfx-grq-wedge Cargo
+    // feature); the arming is the enable_debug_grq_wedge config key —
+    // flipped only by kernel/configs/drill-grq.toml (an explicit
+    // DRILL=grq build; the grqwedge= boot flag is gone, user directive
+    // 2026-12-01). DEBUG=1 compiles the code but does NOT arm it.
     #[cfg(feature = "dfx-grq-wedge")]
-    if crate::cmdline::get_param("grqwedge").as_deref() == Some("1") {
+    if crate::config::DEBUG_GRQ_WEDGE {
         grq_wedge_arm();
     }
 

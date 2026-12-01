@@ -467,6 +467,73 @@ line, softlockup armed, schedstats default-on, all events armed +
 tracing_on, kprobe_events/bugdrill published). Sizes reported release vs
 DEBUG=1 delta in the lane's final report.
 
+### §3.2 Config-domain arming (2026-12-01, branch dbg-config)
+
+User directive 2026-12-01 (照参考内核的做法): ALL project-internal debug
+arming moves OUT of boot cmdline parameters INTO the config domain; a
+debug kernel is a different CONFIG FILE, the way the reference ships
+debug kernels as a different `.config` — there is no env-var value
+channel. This section supersedes the `RUX_DEBUG_PROFILE` references
+above (they describe the superseded dbg-fill mechanism).
+
+**Mechanism (the scripts/kconfig/merge_config.sh analogy):**
+
+- `kernel/configs/*.toml` are TOML config fragments. Resolution order in
+  `kernel/build.rs`: `Kernel.toml` → fragments → `build/.config`
+  menuconfig overlay (the overlay still wins).
+- `make build DEBUG=1` merges `kernel/configs/debug.toml` (the debug
+  profile: the working debug set ON, every drill key OFF) AND arms the
+  compile-out Cargo features (DEBUG_FEAT). `make build DRILL=<name>`
+  additionally merges `kernel/configs/drill-<name>.toml` — exactly one
+  synthetic wedge armed by an explicit build. `RUX_CONFIG_FRAGMENTS`
+  names FILES only; it never carries values.
+- `kernel/build.rs` renders the EFFECTIVE config (Kernel.toml +
+  fragments + overlay) as kconfig-style CONFIG_* lines and embeds it:
+  `/proc/config.gz` serves it (the CONFIG_IKCONFIG_PROC property) plus
+  the hand-maintained LTP tst_kconfig coverage block. A debug build
+  serves a visibly different config than a release build.
+- Runtime tuning stays where the reference puts it: `nmi_watchdog`,
+  `watchdog_thresh`, `hung_task_*`, `panic_on_oops` remain sysctls;
+  `oops=panic` stays a boot param (the reference documents it);
+  observability arming stays tracefs (events, kprobe_events).
+
+**Boot-flag migration table (every removed `cmdline::get_param` debug
+site):**
+
+| Old boot flag | New config key | Class / profile placement |
+|---|---|---|
+| `perfsample=<s>` | `enable_debug_bootsample` + `debug_bootsample_window_secs` | compile-out code + window VALUE (0 = idle; debug profile keeps 0 — a debug boot never auto-writes /data/perf.data) |
+| `nmi_smoke=1` | `enable_debug_nmi_smoke` | runtime-start; debug profile arms |
+| `nmi_diag=1` | `enable_debug_nmi_diag` | runtime-start; debug profile arms |
+| `hardlockup=1` | `enable_debug_drill_hardlockup` | drill; explicit `DRILL=hardlockup` build only |
+| `softlockupdrill=1` | `enable_debug_drill_softlockup` | drill; explicit `DRILL=softlockup` build only |
+| `grqwedge=1` | `enable_debug_grq_wedge` (plain bool — the Cargo feature only compiles it) | drill; explicit `DRILL=grq` build only |
+| `spindeadlock=1` | `enable_debug_drill_dlspin` | drill; explicit `DRILL=dlspin` build only |
+| `spinpanic=1` | `enable_debug_dlspin_panic` | panic policy; no profile arms it (the reference's CONFIG_BOOTPARAM_*_PANIC shape) |
+| `nmi_watchdog=0` | (removed, not migrated) | the sysctl `/proc/sys/kernel/nmi_watchdog` is the reference interface and already exists |
+| `syscost=1` | `enable_debug_syscost` | probe key (measured-zero class, same one-relaxed-load cost) |
+| `fsw=1` | `enable_debug_fsw` | probe key |
+| `negmemo=1` | `enable_debug_negmemo` | probe key |
+| `unixrd=1` | `enable_debug_unixrd` | probe key |
+| `cctx=1` | `enable_debug_cctx` | probe key |
+| `forkprof=1` / `forkprof=2` | `enable_debug_forkprof` / `enable_debug_forkprof_trace` | probe keys (trace implies phases) |
+| `mmprof=1` | `enable_debug_mmprof` | probe key |
+| `hilogtap=1` | `enable_debug_hilogtap` | probe key |
+| `metawatch-selftest` | `enable_debug_metawatch_selftest` | probe key |
+| `mpkprobe=1` | `enable_debug_mpkprobe` | probe key (x86_64) |
+| `mpkguard=1` | `enable_debug_mpkguard` | CONFIG-class security selection; no profile arms it |
+
+Kept as boot params (the reference documents them): `root=`, `init=`,
+`ip=`, `nohz_full=`, `panic=`, `oops=panic`, `trace_buf_size=`,
+`ftrace=`, `trace_event=`, `apic=`, `nohpet=`, and the functional
+selectors (`irqthread`≈`threadirqs`, `tscclk`, `idlepoll`, `faaround`,
+`kpreempt`, `ohos.boot.hardware`).
+
+**Deferred**: the probes' tracefs/debugfs trigger-surface migration
+(the reference lkdtm/fail_* runtime-trigger shape) — this round only
+moves arming to config keys; a later round can add tracefs write
+arming on top.
+
 ---
 
 ## §4 Execution order
