@@ -10893,6 +10893,63 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
                     }
                     continue;
                 }
+                // K1-b aging (2026-12-02): {RUNNING, unlinked, slotless,
+                // qword clear} is unproducible by the scheduler itself, but
+                // a LIVE task TRANSITS the shape — a heal links it, it runs,
+                // its own schedule() re-parks it — and the panic captures
+                // show the same pid re-forming the shape at jiffy cadence
+                // (R46-RUNNING-PHANTOM healed at jif 237/240/241/243, then
+                // PHANTOM-RELINK, then the torn-frame death). Enqueue only
+                // on a SECOND consecutive sighting with the exec clock
+                // frozen since the first: a task that executed between
+                // sweeps advances sum_exec_runtime and is deferred again.
+                // A never-ran candidate (exec == 0) is never confirmed —
+                // frozen-at-zero is vacuous evidence (the orphan-watch
+                // never-ran exemption); its own wake path owns it.
+                {
+                    static AGE_PID: [core::sync::atomic::AtomicU32; 16] =
+                        [const { core::sync::atomic::AtomicU32::new(0) }; 16];
+                    static AGE_EXEC: [core::sync::atomic::AtomicU64; 16] =
+                        [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+                    let pid_now = tk.pid();
+                    let exec_now = tk
+                        .sched_entity()
+                        .sum_exec_runtime
+                        .load(core::sync::atomic::Ordering::Relaxed);
+                    let mut slot: Option<usize> = None;
+                    for (i, s) in AGE_PID.iter().enumerate() {
+                        let v = s.load(core::sync::atomic::Ordering::Acquire);
+                        if v == pid_now {
+                            slot = Some(i);
+                            break;
+                        }
+                        if v == 0 && slot.is_none() {
+                            slot = Some(i);
+                        }
+                    }
+                    let mut confirmed = false;
+                    if let Some(i) = slot {
+                        let s = &AGE_PID[i];
+                        if s.load(core::sync::atomic::Ordering::Acquire) != pid_now {
+                            // First sight: record and defer to the next round.
+                            s.store(pid_now, core::sync::atomic::Ordering::Release);
+                            AGE_EXEC[i].store(exec_now, core::sync::atomic::Ordering::Release);
+                        } else {
+                            let prev = AGE_EXEC[i].load(core::sync::atomic::Ordering::Acquire);
+                            confirmed = exec_now != 0 && prev == exec_now;
+                            AGE_EXEC[i].store(exec_now, core::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    if !confirmed {
+                        continue;
+                    }
+                    // Confirmed contextless corpse: retire the aging slot so
+                    // a future re-forming phantom starts a fresh window.
+                    if let Some(i) = slot {
+                        AGE_PID[i].store(0, core::sync::atomic::Ordering::Release);
+                        AGE_EXEC[i].store(0, core::sync::atomic::Ordering::Release);
+                    }
+                }
                 // Same insert pair as wake_up_enqueue_opt: plain insert,
                 // then the R41 stale-flag heal if the insert refused.
                 let ok = enqueue_task_locked(&mut *g, crate::sched::edges::task_mut(task))
