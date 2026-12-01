@@ -304,6 +304,13 @@ fn dump_write(blob: &[u8]) -> bool {
         }
         crate::println!("BOOTSAMPLE diag: write {} -> {} B", path, written);
         if written > 0 && !failed {
+            // Durability: the module doc promises "fsynced before typical
+            // watchdog times" but nothing synced — the S5 edge exits QEMU
+            // without flushing the page cache, and the raw image kept the
+            // directory entry with zero data blocks (the host-side
+            // perf_report.py saw an empty dump). Sync(2) core, same
+            // contract sys_sync runs.
+            let _ = crate::fs::vfs::sync_dirty_filesystems();
             return true;
         }
     }
