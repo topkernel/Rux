@@ -129,6 +129,10 @@ pub mod lostpark;
 /// lane): NS-sum brackets for the __schedule, context_switch, wake and
 /// semop/pipe/unix bodies, dumped at shutdown; see debug/cctx.rs.
 pub mod cctx;
+/// panicdrill (the panic-chain lane's synthetic shapes): the deep
+/// chain / khungtaskd-snapshot / free_pages-reject panics the
+/// in-boot-chain bar is graded against — see debug/panicdrill.rs.
+pub mod panicdrill;
 /// Spinlock-deadlock last-gasp bundle (D-31, debug-dlspin lane): inline
 /// symbolization + cross-CPU holder peek + all-CPU stack twin +
 /// spinpanic escalation on the 100M-spin deadlock warn path.

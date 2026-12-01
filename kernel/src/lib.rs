@@ -1055,7 +1055,7 @@ pub fn rust_main_tail() -> ! {
         // same context discipline as khungtaskd. Inert unless the
         // panicdrill= boot parameter arms a shape.
         {
-            // crate::debug::panicdrill::init_from_cmdline(); (armed with the drill commit)
+            crate::debug::panicdrill::init_from_cmdline();
         }
 
         // fd-table retire reaper (fs/fdreap): every close/dup2
