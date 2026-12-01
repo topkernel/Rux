@@ -1020,7 +1020,26 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         debug_feat("features", "enable_debug_lock_owner", "DFX_LOCK_OWNER"),
         debug_feat("features", "enable_debug_taskdump_bt", "DFX_TASKDUMP_BT"),
         debug_feat("features", "enable_debug_futex_trace", "DFX_FUTEX_TRACE"),
-        debug_feat("features", "enable_debug_grq_wedge", "DFX_GRQ_WEDGE"),
+        // NOTE: the GRQ-wedge key is a PLAIN bool on purpose, unlike the
+        // other compile-out entries. DEBUG=1 arms the DFX_GRQ_WEDGE
+        // Cargo feature (the wedge code compiles in) but must NOT arm
+        // the wedge itself — a synthetic machine-wedging drill fires
+        // only in an explicit DRILL=grq build (drill-grq.toml flips the
+        // key). The warning below flags a dead drill build (key true,
+        // feature absent = nothing compiled to arm).
+        {
+            let key_on = get_bool("features", "enable_debug_grq_wedge", false);
+            let feat_on = env::var_os("CARGO_FEATURE_DFX_GRQ_WEDGE").is_some();
+            if key_on && !feat_on {
+                println!(
+                    "cargo:warning=[features] enable_debug_grq_wedge = true but the \
+                     dfx-grq-wedge Cargo feature is not enabled for this build — \
+                     the drill code is compiled out and the key arms nothing \
+                     (build with DRILL=grq)"
+                );
+            }
+            key_on
+        },
         debug_feat("features", "enable_debug_trace_all", "DEBUG_TRACE_ALL"),
         debug_feat("features", "enable_debug_active", "DEBUG_ACTIVE"),
         debug_feat("features", "enable_debug_dlspin", "DEBUG_DLSPIN"),
