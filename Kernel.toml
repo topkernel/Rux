@@ -298,6 +298,22 @@ enable_debug_softlockup = false
 # /proc/schedstat accounting boot default (the /proc/sys/kernel/sched_schedstats
 # sysctl flips it at runtime; the constant is the boot default).
 enable_debug_schedstats = false
+# NMI-delivery smoke (x86_64): one self-sent NMI per CPU at late init,
+# DELIVERED/NOT-DELIVERED verdict printed. Debug profile arms it.
+enable_debug_nmi_smoke = false
+# NMI receive-log diag (x86_64): each CPU's unexpected/received NMI log
+# at the dump cadence. Debug profile arms it.
+enable_debug_nmi_diag = false
+# --- drills (synthetic wedges; reference CONFIG_TEST_* discipline:
+# default n, a drill boot is ALWAYS an explicit `make build
+# DRILL=<name>` build, never armed by the debug profile) ---
+# hardlockup: one CPU spins with IF=0 for 90s — the NMI watchdog must
+# splat it (the acceptance drill for the hard-lockup detector).
+enable_debug_drill_hardlockup = false
+# softlockup: one CPU masks its own LAPIC timer and spins IF=1 for 60s —
+# the peer softlockup check must name it (the parity drill; the NMI
+# detector reporting the same spinner is correct, not a double fire).
+enable_debug_drill_softlockup = false
 # Roadmap rows (documented for inventory completeness; NOT implemented —
 # the matrix lists them MISSING P2/P3 and no constant exists yet): lockdep,
 # lock_stat, hard-lockup (NMI/PMU), KASAN/UBSAN/KCSAN, kdump, dyndbg site

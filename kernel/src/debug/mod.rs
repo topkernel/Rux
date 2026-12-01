@@ -44,9 +44,9 @@ pub mod softlockup;
 pub mod hung_task;
 /// NMI hard-lockup detector (x86_64 only — the other arches have no
 /// architectural NMI; see docs/architecture/design-divergences.md
-/// D-ARCHNMI-1): the debug-alignment GAP 1 detector. Boot params
-/// nmi_watchdog= / nmi_smoke= / hardlockup=; sysctl
-/// /proc/sys/kernel/nmi_watchdog.
+/// D-ARCHNMI-1): the debug-alignment GAP 1 detector. Config keys
+/// enable_debug_nmi_smoke/nmi_diag/drill_hardlockup/drill_softlockup;
+/// sysctl /proc/sys/kernel/nmi_watchdog.
 #[cfg(feature = "x86_64")]
 pub mod hardlockup;
 // (round-5: debug/sbi_debug.rs DELETED — the SBI low-level print helpers
@@ -167,9 +167,11 @@ pub fn init() {
     // carry none of it.
     #[cfg(feature = "debug-dlspin")]
     dlspin::init_from_cmdline();
-    // nmi_watchdog=/nmi_smoke=/hardlockup= boot params (x86_64).
+    // nmi smoke/diag + lockup drills arm from the [features] debug
+    // domain (x86_64 module; sysctl /proc/sys/kernel/nmi_watchdog
+    // stays the runtime switch).
     #[cfg(feature = "x86_64")]
-    hardlockup::init_from_cmdline();
+    hardlockup::init();
     softlockup::init();
     // softlockup detector (boot-start class, config::DEBUG_SOFTLOCKUP —
     // release default OFF per the 2026-11-29 directive; DEBUG=1 starts it).

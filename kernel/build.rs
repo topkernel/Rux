@@ -805,8 +805,22 @@ pub const DEBUG_HUNG_TASK: bool = {};
 /// feeding the scheduler runs regardless of this constant).
 pub const DEBUG_SOFTLOCKUP: bool = {};
 
-/// /proc/schedstat accounting boot default (the sysctl flips at runtime).
+/// /proc/schedstat accounting boot default (the sysctl flips it at runtime).
 pub const DEBUG_SCHEDSTATS: bool = {};
+
+/// NMI-delivery smoke (x86_64): one self-sent NMI per CPU at late init.
+pub const DEBUG_NMI_SMOKE: bool = {};
+
+/// NMI receive-log diag (x86_64): per-CPU NMI log at the dump cadence.
+pub const DEBUG_NMI_DIAG: bool = {};
+
+/// Drill: synthetic IF=0 hard-lockup wedge (explicit DRILL=hardlockup
+/// build only).
+pub const DEBUG_DRILL_HARDLOCKUP: bool = {};
+
+/// Drill: tick-masked soft-lockup parity wedge (explicit
+/// DRILL=softlockup build only).
+pub const DEBUG_DRILL_SOFTLOCKUP: bool = {};
 
 // ============================================================
 // Mount Configuration
@@ -1005,6 +1019,10 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         get_bool("features", "enable_debug_hung_task", false),
         get_bool("features", "enable_debug_softlockup", false),
         get_bool("features", "enable_debug_schedstats", false),
+        get_bool("features", "enable_debug_nmi_smoke", false),
+        get_bool("features", "enable_debug_nmi_diag", false),
+        get_bool("features", "enable_debug_drill_hardlockup", false),
+        get_bool("features", "enable_debug_drill_softlockup", false),
         // Mount
         get_str("mount", "ext4_mount_point", "/").as_str(),
         get_bool("mount", "auto_mount_ext4", true),

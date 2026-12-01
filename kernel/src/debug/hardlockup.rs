@@ -66,17 +66,23 @@
 //! - `/proc/sys/kernel/nmi_watchdog` (reference name): 0/1, coupled
 //!   with the master /proc/sys/kernel/watchdog and watchdog_thresh
 //!   (the detection window and the NMI cadence both read the live
-//!   threshold, as the reference couples them).
-//! - Boot params: `nmi_watchdog=0` disables at boot (reference boot
-//!   param), `nmi_smoke=1` arms the NMI-delivery self-test (one
+//!   threshold, as the reference couples them). This sysctl is the
+//!   ONLY disable channel — the old `nmi_watchdog=0` boot-param read
+//!   was removed with the boot-flag arming migration (user directive
+//!   2026-12-01: debug arming lives in config; runtime tuning stays
+//!   with the sysctl).
+//! - Config keys (Kernel.toml [features], kernel/configs/ fragments):
+//!   `enable_debug_nmi_smoke` arms the NMI-delivery self-test (one
 //!   self-IPI NMI at late init; the sender prints DELIVERED/NOT-
-//!   DELIVERED verdict), `hardlockup=1` arms the synthetic IF=0 wedge
-//!   (the dlspin holder shape) for the acceptance drill.
+//!   DELIVERED verdict; the debug profile arms it), `enable_debug_nmi_diag`
+//!   prints each CPU's NMI receive log, `enable_debug_drill_hardlockup`
+//!   arms the synthetic IF=0 wedge (the dlspin holder shape) — only in
+//!   explicit `make build DRILL=hardlockup` builds.
 //! - Default state follows the reference default: ON (the overhead is
 //!   one NMI per CPU per watchdog_thresh/2 ≈ 0.2/s at the default
 //!   threshold — measured 4-vCPU cost in the perf-gate round; see the
 //!   merge-gate report). DEBUG=1 and release builds arm identically;
-//!   the sysctl/boot param disables.
+//!   the sysctl disables.
 //!
 //! riscv64/aarch64: no architectural NMI — the module is not compiled
 //! there and the softlockup/hung-task detectors remain the watchdogs
@@ -164,30 +170,30 @@ static SMOKE_ARMED: AtomicBool = AtomicBool::new(false);
 static SMOKE_VERDICT: AtomicU64 = AtomicU64::new(0);
 static DRILL_ARMED: AtomicBool = AtomicBool::new(false);
 
-/// Parse the boot parameters (debug::init slot; standalone params, the
-/// oops=/dlspin= pattern). `nmi_watchdog=0` boots with the detector
-/// off (reference boot param); `nmi_smoke=1` arms the delivery
-/// self-test; `hardlockup=1` arms the synthetic IF=0 wedge.
-pub fn init_from_cmdline() {
-    match crate::cmdline::get_param("nmi_watchdog").as_deref() {
-        Some("0") => {
-            NMI_WATCHDOG.store(false, Ordering::Release);
-            // HOTPATH-PRINT: one boot line when the boot param disarms.
-            crate::pr_info!("nmi-watchdog: disabled by cmdline (nmi_watchdog=0)");
-        }
-        _ => {}
-    }
-    if crate::cmdline::get_param("nmi_smoke").as_deref() == Some("1") {
-        SMOKE_ARMED.store(true, Ordering::Release);
-    }
-    if crate::cmdline::get_param("hardlockup").as_deref() == Some("1") {
-        DRILL_ARMED.store(true, Ordering::Release);
-    }
-    if crate::cmdline::get_param("nmi_diag").as_deref() == Some("1") {
-        DIAG.store(true, Ordering::Release);
-    }
-    if crate::cmdline::get_param("softlockupdrill").as_deref() == Some("1") {
-        SOFTDRILL_ARMED.store(true, Ordering::Release);
+/// Seed the arm bits from the CONFIGURATION (debug::init slot). The
+/// boot-param arming channel is gone (user directive 2026-12-01: debug
+/// arming lives in the config domain, never in boot flags):
+/// - the detector switch itself stays runtime-tunable through
+///   /proc/sys/kernel/nmi_watchdog (the reference's interface for it),
+/// - `enable_debug_nmi_smoke` / `enable_debug_nmi_diag` arm the
+///   delivery self-checks (kernel/configs/debug.toml arms both in the
+///   debug profile),
+/// - `enable_debug_drill_hardlockup` / `enable_debug_drill_softlockup`
+///   arm the synthetic wedges — drill keys arm only in explicit
+///   `make build DRILL=<name>` builds (kernel/configs/drill-*.toml),
+///   never in the debug profile.
+pub fn init() {
+    SMOKE_ARMED.store(crate::config::DEBUG_NMI_SMOKE, Ordering::Release);
+    DRILL_ARMED.store(crate::config::DEBUG_DRILL_HARDLOCKUP, Ordering::Release);
+    DIAG.store(crate::config::DEBUG_NMI_DIAG, Ordering::Release);
+    SOFTDRILL_ARMED.store(crate::config::DEBUG_DRILL_SOFTLOCKUP, Ordering::Release);
+    // HOTPATH-PRINT: one boot line when the config arms a self-check.
+    if SMOKE_ARMED.load(Ordering::Acquire) || DIAG.load(Ordering::Acquire) {
+        crate::pr_info!(
+            "nmi-watchdog: config-armed (nmi_smoke={} nmi_diag={})",
+            crate::config::DEBUG_NMI_SMOKE,
+            crate::config::DEBUG_NMI_DIAG
+        );
     }
 }
 
