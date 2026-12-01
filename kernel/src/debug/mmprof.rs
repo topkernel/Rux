@@ -104,15 +104,14 @@ pub fn on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let v = match crate::cmdline::get_param("mmprof").as_deref() {
-                Some("1") => 2,
-                _ => 1,
-            };
-            ARMED.store(v, Ordering::Relaxed);
-            if v == 2 {
-                crate::pr_warn!("MMPROF armed (cmdline mmprof=1)");
+            // Arming is the enable_debug_mmprof config key (the mmprof=1
+            // boot flag is gone; user directive 2026-12-01).
+            let v = crate::config::DEBUG_MMPROF;
+            ARMED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            if v {
+                crate::pr_warn!("MMPROF armed (config enable_debug_mmprof)");
             }
-            v == 2
+            v
         }
     }
 }

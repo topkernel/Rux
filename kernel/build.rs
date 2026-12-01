@@ -836,6 +836,46 @@ pub const DEBUG_DRILL_HARDLOCKUP: bool = {};
 /// DRILL=softlockup build only).
 pub const DEBUG_DRILL_SOFTLOCKUP: bool = {};
 
+// Merge-gate probes (always compiled, measured-zero exemption class;
+// each site costs one relaxed load as before — the verdict is now the
+// constant instead of a boot flag).
+
+/// syscost: syscall-cost census vehicle (Tier-1 perf-gate instrument).
+pub const DEBUG_SYSCOST: bool = {};
+
+/// fsw: fs hot-path counters (ext4/bio).
+pub const DEBUG_FSW: bool = {};
+
+/// negmemo: negative-lookup-memo behavior probe.
+pub const DEBUG_NEGMEMO: bool = {};
+
+/// unixrd: AF_UNIX recvmsg/writev per-op phase anatomy.
+pub const DEBUG_UNIXRD: bool = {};
+
+/// cctx: context-switch/IPC latency brackets.
+pub const DEBUG_CCTX: bool = {};
+
+/// forkprof: fork/exec phase profiling.
+pub const DEBUG_FORKPROF: bool = {};
+
+/// forkprof timeline ring (implies the phase counters).
+pub const DEBUG_FORKPROF_TRACE: bool = {};
+
+/// mmprof: OH-launcher mmap/mprotect per-op profiling.
+pub const DEBUG_MMPROF: bool = {};
+
+/// hilogtap: AF_UNIX hilog-traffic tap.
+pub const DEBUG_HILOGTAP: bool = {};
+
+/// metawatch one-shot buddy-metadata tripwire injection.
+pub const DEBUG_METAWATCH_SELFTEST: bool = {};
+
+/// MPK evaluation probe (x86_64, BSP): capability + WRPKRU cost.
+pub const DEBUG_MPKPROBE: bool = {};
+
+/// Standing MPK guard (x86_64; no-op without the hardware bit).
+pub const DEBUG_MPKGUARD: bool = {};
+
 // ============================================================
 // Mount Configuration
 // ============================================================
@@ -1059,6 +1099,18 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         get_bool("features", "enable_debug_nmi_diag", false),
         get_bool("features", "enable_debug_drill_hardlockup", false),
         get_bool("features", "enable_debug_drill_softlockup", false),
+        get_bool("features", "enable_debug_syscost", false),
+        get_bool("features", "enable_debug_fsw", false),
+        get_bool("features", "enable_debug_negmemo", false),
+        get_bool("features", "enable_debug_unixrd", false),
+        get_bool("features", "enable_debug_cctx", false),
+        get_bool("features", "enable_debug_forkprof", false),
+        get_bool("features", "enable_debug_forkprof_trace", false),
+        get_bool("features", "enable_debug_mmprof", false),
+        get_bool("features", "enable_debug_hilogtap", false),
+        get_bool("features", "enable_debug_metawatch_selftest", false),
+        get_bool("features", "enable_debug_mpkprobe", false),
+        get_bool("features", "enable_debug_mpkguard", false),
         // Mount
         get_str("mount", "ext4_mount_point", "/").as_str(),
         get_bool("mount", "auto_mount_ext4", true),

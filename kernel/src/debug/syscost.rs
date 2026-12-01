@@ -1325,24 +1325,18 @@ pub fn on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            // pa15: do NOT cache a verdict before the cmdline exists.
-            // The first caller used to be the first syscall (long after
-            // cmdline::init); the pa15 IF=0 zone hooks fire from the very
-            // first boot-time irqsave spinlock — mm/heap init, well before
-            // cmdline::init_from — and a cached "off" from that call kept
-            // syscost dead for the whole boot (pa15smoke: zero dumps).
-            let v = match crate::cmdline::get_cmdline() {
-                None => return false,
-                Some(_) => {
-                    if crate::cmdline::get_param("syscost").as_deref() == Some("1") {
-                        2
-                    } else {
-                        1
-                    }
-                }
-            };
-            ARMED.store(v, Ordering::Relaxed);
-            v == 2
+            // Arming is the enable_debug_syscost config key (the
+            // syscost=1 boot flag is gone; user directive 2026-12-01).
+            // The pa15 never-cache-before-cmdline guard existed because
+            // the verdict came from the cmdline — whose parse raced the
+            // first boot-time irqsave spinlock hooks; the verdict is a
+            // compile-time constant now, so the race is gone with it.
+            let v = crate::config::DEBUG_SYSCOST;
+            ARMED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            if v {
+                crate::pr_warn!("syscost: armed (config enable_debug_syscost)");
+            }
+            v
         }
     }
 }

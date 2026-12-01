@@ -168,16 +168,13 @@ pub fn on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let v = match crate::cmdline::get_cmdline() {
-                None => return false,
-                Some(_) => crate::cmdline::get_param("cctx").as_deref() == Some("1"),
-            };
+            // Arming is the enable_debug_cctx config key (the cctx=1 boot
+            // flag is gone; user directive 2026-12-01).
+            let v = crate::config::DEBUG_CCTX;
             ARMED8.store(if v { 2 } else { 1 }, Ordering::Relaxed);
-            crate::pr_warn!(
-                "cctx: {} (cmdline cctx param = {:?})",
-                if v { "armed" } else { "off" },
-                crate::cmdline::get_param("cctx")
-            );
+            if v {
+                crate::pr_warn!("cctx: armed (config enable_debug_cctx)");
+            }
             v
         }
     }

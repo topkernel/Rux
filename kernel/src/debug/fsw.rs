@@ -280,16 +280,13 @@ pub fn negmemo_on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let v = match crate::cmdline::get_cmdline() {
-                None => return false,
-                Some(_) => crate::cmdline::get_param("negmemo").as_deref() == Some("1"),
-            };
+            // Arming is the enable_debug_negmemo config key (the
+            // negmemo=1 boot flag is gone; user directive 2026-12-01).
+            let v = crate::config::DEBUG_NEGMEMO;
             NEG_MEMO_ARMED8.store(if v { 2 } else { 1 }, Ordering::Relaxed);
-            crate::pr_warn!(
-                "negmemo: {} (cmdline negmemo param = {:?})",
-                if v { "armed" } else { "off" },
-                crate::cmdline::get_param("negmemo")
-            );
+            if v {
+                crate::pr_warn!("negmemo: armed (config enable_debug_negmemo)");
+            }
             v
         }
     }
@@ -328,17 +325,15 @@ pub fn on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            // Do NOT cache a verdict before the cmdline exists (pa15).
-            let v = match crate::cmdline::get_cmdline() {
-                None => return false,
-                Some(_) => crate::cmdline::get_param("fsw").as_deref() == Some("1"),
-            };
+            // Arming is the enable_debug_fsw config key (the fsw=1 boot
+            // flag is gone; user directive 2026-12-01) — the verdict is a
+            // constant, so the pa15 never-cache-before-cmdline guard has
+            // nothing left to guard.
+            let v = crate::config::DEBUG_FSW;
             ARMED8.store(if v { 2 } else { 1 }, Ordering::Relaxed);
-            crate::pr_warn!(
-                "fsw: {} (cmdline fsw param = {:?})",
-                if v { "armed" } else { "off" },
-                crate::cmdline::get_param("fsw")
-            );
+            if v {
+                crate::pr_warn!("fsw: armed (config enable_debug_fsw)");
+            }
             v
         }
     }
