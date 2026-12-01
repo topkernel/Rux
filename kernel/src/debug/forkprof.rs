@@ -182,7 +182,7 @@ pub fn trace_on() -> bool {
 #[cold]
 #[inline(never)]
 fn trace_on_armed() -> bool {
-    on() && crate::cmdline::get_param("forkprof").as_deref() == Some("2")
+    crate::config::DEBUG_FORKPROF_TRACE
 }
 
 /// Record one timeline event (dropped silently when the trace is off).
@@ -269,17 +269,16 @@ pub fn on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let v = match crate::cmdline::get_cmdline() {
-                None => return false,
-                Some(_) => {
-                    match crate::cmdline::get_param("forkprof").as_deref() {
-                        Some("1") | Some("2") => 2,
-                        _ => 1,
-                    }
-                }
-            };
-            ARMED.store(v, Ordering::Relaxed);
-            v == 2
+            // Arming is the enable_debug_forkprof / enable_debug_forkprof_trace
+            // config keys (the forkprof=1 / forkprof=2 boot flags are
+            // gone; user directive 2026-12-01). The trace key implies the
+            // phase counters.
+            let v = crate::config::DEBUG_FORKPROF || crate::config::DEBUG_FORKPROF_TRACE;
+            ARMED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            if v {
+                crate::pr_warn!("forkprof: armed (config enable_debug_forkprof)");
+            }
+            v
         }
     }
 }

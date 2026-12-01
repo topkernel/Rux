@@ -2868,11 +2868,14 @@ pub fn init_secondary(cpu_id: usize) {
 pub fn init() {
     let boot_cpu = crate::arch::cpu_id() as u64 as usize;
 
-    // grq-lock-1st: arm the wedge injection when the diagnostic build is
-    // asked for it (`grqwedge=1`). The injection itself is compile-time
-    // gated; the arming is a one-shot cmdline read at init.
+    // grq-lock-1st: arm the wedge injection when the drill build asks
+    // for it. The injection is compile-time gated (dfx-grq-wedge Cargo
+    // feature); the arming is the enable_debug_grq_wedge config key —
+    // flipped only by kernel/configs/drill-grq.toml (an explicit
+    // DRILL=grq build; the grqwedge= boot flag is gone, user directive
+    // 2026-12-01). DEBUG=1 compiles the code but does NOT arm it.
     #[cfg(feature = "dfx-grq-wedge")]
-    if crate::cmdline::get_param("grqwedge").as_deref() == Some("1") {
+    if crate::config::DEBUG_GRQ_WEDGE {
         grq_wedge_arm();
     }
 
@@ -6321,6 +6324,26 @@ pub fn wake_up_enqueue_opt(
         // "R46-RUNNING-PHANTOM healed pid=0x0 ... cpu=3" on a 2-cpu boot)
         // only for the pick-side PID-0 gates to drop it again. Refuse.
         if crate::sched::edges::task_shared(task).pid() == 0 {
+            return false;
+        }
+        // Reference try_to_wake_up discipline (the ttwu-exit race guard):
+        // a target with PF_EXITING set is never woken — its park state
+        // belongs to its own exit path and every external wake of it is
+        // stale. In-tree this screens the mid-exit window where the
+        // exiting task's state still reads RUNNING (the terminal-desched
+        // retry family): without the screen the R46 arm below heals and
+        // links it, and its next pick resumes a Task whose kernel stack
+        // the deferred-free path may already have handed back — the K1
+        // container. Captured live (16-way monkey, serial-8): R46 healed
+        // pid=302 right after two ORPHAN-WATCH-LIVECLAIM sightings, the
+        // pick crossed into the CPU-1 idle stack region (heal record
+        // thread.sp 0x...fee0 vs death sp 0x...fdb0), PID 0 died at
+        // epc=0x68. The relink sweep already screens PF_EXITING; this
+        // closes the wake-path twin.
+        if crate::sched::edges::task_shared(task).ti_flags()
+            & crate::process::task::task_flags::TaskFlags::PF_EXITING.bits()
+            != 0
+        {
             return false;
         }
         if !(st.is_sleeping() || st.contains(TaskState::STOPPED)) {
@@ -10771,10 +10794,24 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
                     let q_claim = (q >> 32) as i32;
                     if q_oncpu || q_claim != -1 {
                         if switch_owner_maybe_live(task) {
+                            // K1-b (2026-12-02, 16-way monkey serial panics):
+                            // this arm previously gated ONLY the release and
+                            // fell through to the insert below — the sweep
+                            // LINKED a task whose owner may still be
+                            // mid-switch toward it, the exact move the R87P
+                            // write-up forbids ("the qword clear handed the
+                            // task to a second CPU on the switcher's live
+                            // stack"). A second resume tears the first
+                            // instance's live frames (captured twice:
+                            // epc=ra=0x02ffffff_8044ad28 / _804a756c, a
+                            // saved-ra slot torn between two writers on one
+                            // stack, death right after PHANTOM-RELINK).
+                            // Defer the WHOLE rescue: the next 1 Hz round
+                            // re-adjudicates with fresh marker/claim data.
                             report_release_gated(task, "switchin-dead");
-                        } else {
-                            crate::sched::edges::task_shared(task).release_pick_ownership();
+                            continue;
                         }
+                        crate::sched::edges::task_shared(task).release_pick_ownership();
                     }
                 }
                 if linked {
@@ -10875,6 +10912,63 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
                         }
                     }
                     continue;
+                }
+                // K1-b aging (2026-12-02): {RUNNING, unlinked, slotless,
+                // qword clear} is unproducible by the scheduler itself, but
+                // a LIVE task TRANSITS the shape — a heal links it, it runs,
+                // its own schedule() re-parks it — and the panic captures
+                // show the same pid re-forming the shape at jiffy cadence
+                // (R46-RUNNING-PHANTOM healed at jif 237/240/241/243, then
+                // PHANTOM-RELINK, then the torn-frame death). Enqueue only
+                // on a SECOND consecutive sighting with the exec clock
+                // frozen since the first: a task that executed between
+                // sweeps advances sum_exec_runtime and is deferred again.
+                // A never-ran candidate (exec == 0) is never confirmed —
+                // frozen-at-zero is vacuous evidence (the orphan-watch
+                // never-ran exemption); its own wake path owns it.
+                {
+                    static AGE_PID: [core::sync::atomic::AtomicU32; 16] =
+                        [const { core::sync::atomic::AtomicU32::new(0) }; 16];
+                    static AGE_EXEC: [core::sync::atomic::AtomicU64; 16] =
+                        [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+                    let pid_now = tk.pid();
+                    let exec_now = tk
+                        .sched_entity()
+                        .sum_exec_runtime
+                        .load(core::sync::atomic::Ordering::Relaxed);
+                    let mut slot: Option<usize> = None;
+                    for (i, s) in AGE_PID.iter().enumerate() {
+                        let v = s.load(core::sync::atomic::Ordering::Acquire);
+                        if v == pid_now {
+                            slot = Some(i);
+                            break;
+                        }
+                        if v == 0 && slot.is_none() {
+                            slot = Some(i);
+                        }
+                    }
+                    let mut confirmed = false;
+                    if let Some(i) = slot {
+                        let s = &AGE_PID[i];
+                        if s.load(core::sync::atomic::Ordering::Acquire) != pid_now {
+                            // First sight: record and defer to the next round.
+                            s.store(pid_now, core::sync::atomic::Ordering::Release);
+                            AGE_EXEC[i].store(exec_now, core::sync::atomic::Ordering::Release);
+                        } else {
+                            let prev = AGE_EXEC[i].load(core::sync::atomic::Ordering::Acquire);
+                            confirmed = exec_now != 0 && prev == exec_now;
+                            AGE_EXEC[i].store(exec_now, core::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    if !confirmed {
+                        continue;
+                    }
+                    // Confirmed contextless corpse: retire the aging slot so
+                    // a future re-forming phantom starts a fresh window.
+                    if let Some(i) = slot {
+                        AGE_PID[i].store(0, core::sync::atomic::Ordering::Release);
+                        AGE_EXEC[i].store(0, core::sync::atomic::Ordering::Release);
+                    }
                 }
                 // Same insert pair as wake_up_enqueue_opt: plain insert,
                 // then the R41 stale-flag heal if the insert refused.

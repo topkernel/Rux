@@ -246,11 +246,11 @@ pub(crate) fn shutdown_cascade(cmd: u32) {
 
     // --- 3. Sync filesystems + minimal rootfs umount (flush + clean) ---
     crate::println!("reboot: syncing filesystems");
-    // forkprof (cmdline forkprof=1): ride the shutdown cascade — every
+    // forkprof (enable_debug_forkprof): ride the shutdown cascade — every
     // probe rig ends with reboot(2), so the phase table lands in the
     // serial log without a dedicated reader.
     crate::debug::forkprof::report();
-    // mmprof (cmdline mmprof=1): vm-op stage table, same discipline.
+    // mmprof (enable_debug_mmprof): vm-op stage table, same discipline.
     crate::debug::mmprof::report_line(0);
     if let Err(e) = crate::fs::ext4::ext4_shutdown_sync() {
         crate::pr_err!("reboot: filesystem sync failed, err={}", e);

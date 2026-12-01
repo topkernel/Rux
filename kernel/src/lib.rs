@@ -383,17 +383,19 @@ pub fn rust_main_tail() -> ! {
             cmdline::init_from(arch::boot::boot_cmdline());
             print_status("boot", "multiboot cmdline + e820 parsed", true);
             // MPK evaluation probe (Layer 3, unsafe-5000-plan.md):
-            // mpkprobe=1, BSP-only, default off — capability check +
-            // WRPKRU cost + the fault-injection prototype. Runs here
-            // (post-cmdline, post-mm): fpu_init is too early for the
-            // cmdline parser, and the probe needs the static-root walk.
-            if cmdline::get_param("mpkprobe").as_deref() == Some("1") {
+            // enable_debug_mpkprobe, BSP-only, default off — capability
+            // check + WRPKRU cost + the fault-injection prototype (the
+            // mpkprobe=1 boot flag is gone; user directive 2026-12-01).
+            // Runs here (post-mm): the probe needs the static-root walk.
+            if crate::config::DEBUG_MPKPROBE {
                 arch::x86_64::mpk::probe();
             }
             // MPK phase 1 (the standing guard): arm BEFORE the PCI
             // probe so the vrings created there can tag their avail
-            // sections. Default off; a no-op without the hardware bit.
-            if cmdline::get_param("mpkguard").as_deref() == Some("1") {
+            // sections. enable_debug_mpkguard, default off; a no-op
+            // without the hardware bit. Reference-shaped as CONFIG-class
+            // security hardening: a build selects the behavior.
+            if crate::config::DEBUG_MPKGUARD {
                 if arch::mpk::guard_arm() {
                     // The standing-backstop self-test (phase 1's
                     // negative probe): a dedicated page-aligned block,
@@ -980,7 +982,7 @@ pub fn rust_main_tail() -> ! {
         // the panic path — the panic may be the storage stack itself.
         // (After sched::init — the klogd kthread enqueues onto the
         // GRQ; the ext4 root has been up since mount_root_filesystem.)
-        // bootsample (cmdline perfsample=<s>): kernel-side boot-window
+        // bootsample (config debug_bootsample_window_secs): kernel-side boot-window
         // tick sampler (oh-dbg lane). Arm before the window should start
         // counting; the dump kthread writes /data/perf.data at window
         // end and powers off. Compile-out class (debug-bootsample
@@ -1265,7 +1267,7 @@ pub fn rust_main_tail() -> ! {
             );
         }
 
-        // dlspin synthetic-deadlock proof hook (spindeadlock=1, D-31).
+        // dlspin synthetic-deadlock proof hook (enable_debug_drill_dlspin, D-31).
         // This LATE slot is load-bearing: the holder/waiter kthreads
         // must be schedulable, and secondaries only join the scheduler
         // after signal_boot_complete() above (until then they park in

@@ -622,16 +622,13 @@ fn hilogtap_on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let v = match crate::cmdline::get_cmdline() {
-                None => false,
-                Some(_) => crate::cmdline::get_param("hilogtap").as_deref() == Some("1"),
-            };
+            // Arming is the enable_debug_hilogtap config key (the
+            // hilogtap=1 boot flag is gone; user directive 2026-12-01).
+            let v = crate::config::DEBUG_HILOGTAP;
             HILOGTAP_ARMED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
-            crate::pr_warn!(
-                "hilogtap: {} (cmdline hilogtap param = {:?})",
-                if v { "armed" } else { "off" },
-                crate::cmdline::get_param("hilogtap")
-            );
+            if v {
+                crate::pr_warn!("hilogtap: armed (config enable_debug_hilogtap)");
+            }
             v
         }
     }

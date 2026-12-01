@@ -1,0 +1,14 @@
+# Drill build: the GRQ critical-section wedge (kernel/configs/
+# drill-grq.toml). Selected by `make build DRILL=grq`, which ALSO arms
+# the dfx-grq-wedge Cargo feature — the injector is compile-out gated,
+# so a drill build needs both the feature and this key (build.rs warns
+# on the key without the feature: dead drill build).
+#
+# One CPU takes the global run queue and spins inside schedule()'s
+# critical section forever, so the holder-naming rig can be PROVED to
+# name the holder (and its stack). This wedge does NOT time out — the
+# build is for the rig's acceptance run, not for a boot that must
+# continue. A drill boot is ALWAYS an explicit build.
+
+[features]
+enable_debug_grq_wedge = true

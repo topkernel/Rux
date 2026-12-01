@@ -226,17 +226,30 @@ enable_pipe = true
 enable_bpf = true
 # ---------------------------------------------------------------------------
 # Debug feature domain (release-gate consolidation — docs/development/
-# debug-alignment.md §3; user directives 2026-11-19 and 2026-11-29: every
-# debug facility defaults OFF in release builds, ON under DEBUG=1, and the
-# only shipped exemption is the measured-zero-impact class carrying its
-# merge-gate numbers).
+# debug-alignment.md §3; user directives 2026-11-19, 2026-11-29 and
+# 2026-12-01: every debug facility defaults OFF in release builds, debug
+# arming lives in CONFIG — never in boot flags — and the only shipped
+# exemption is the measured-zero-impact class carrying its merge-gate
+# numbers).
 #
-# Effective value = the release default below OR the debug profile
-# (build/Makefile `DEBUG=1`, exported to kernel/build.rs as
-# RUX_DEBUG_PROFILE=1). kernel/build.rs compiles each effective value into
-# kernel/src/config.rs as `DEBUG_<NAME>`.
+# Profiles (the reference's "debug kernel is a different .config"):
+# - RELEASE (default): this file, everything below OFF. `make build`.
+# - DEBUG: `make build DEBUG=1` merges the fragment kernel/configs/
+#   debug.toml (the merge_config.sh analogy) over this file: the working
+#   debug set ON. Cargo-feature compile-out gates are additionally armed
+#   by build/Makefile DEBUG_FEAT in the same build.
+# - DRILL: `make build DRILL=<name>` merges kernel/configs/drill-<name>.toml
+#   on top: exactly one synthetic wedge armed by build. Drill keys stay
+#   OFF in the debug profile — a drill boot is ALWAYS an explicit build
+#   (reference discipline: self-test injectors are CONFIG options,
+#   default n).
+# Resolution order in kernel/build.rs: Kernel.toml -> fragments ->
+# build/.config menuconfig overlay. There is deliberately NO env-var
+# value override; the effective config of every build is visible at
+# runtime via /proc/config.gz.
 #
-# Two gate classes:
+# kernel/build.rs compiles each effective value into kernel/src/config.rs
+# as `DEBUG_<NAME>`. Two gate classes:
 # - compile-out: the matching Cargo feature (kernel/Cargo.toml) removes the
 #   code from release builds; build/Makefile DEBUG_FEAT arms the Cargo side
 #   under DEBUG=1. Release builds contain none of it (nm-verified).
@@ -253,8 +266,10 @@ enable_debug_taskdump_bt = false
 # NOT in the DEBUG=1 arm list (it would contaminate every other
 # instrument's logs); enable it alone when hunting a futex-protocol bug.
 enable_debug_futex_trace = false
-# dfx-grq-wedge: synthetic GRQ wedge injector (grqwedge=1 cmdline arming;
-# inert unless armed even in debug builds).
+# dfx-grq-wedge: synthetic GRQ wedge injector. DEBUG=1 compiles it in
+# but does NOT arm it — the wedge arms only in an explicit
+# `make build DRILL=grq` build (drill-grq.toml flips this key; the
+# Cargo feature compiles the code, the key arms it).
 enable_debug_grq_wedge = false
 # debug-trace-all: arm EVERY trace event and boot with tracing_on=1 (a
 # debug boot localizes with zero flags; release keeps the reference's
@@ -265,13 +280,27 @@ enable_debug_trace_all = false
 # the bugdrill synthetic-bug target (/sys/kernel/debug/ruxdbg/bugdrill).
 enable_debug_active = false
 # debug-dlspin: the spinlock-deadlock last-gasp bundle (holder peek,
-# all-CPU stack twin, spinpanic escalation). spinpanic=/spindeadlock=
-# cmdline flags stay the second-stage arm even in debug builds.
+# all-CPU stack twin, spinpanic escalation). DEBUG=1 compiles the bundle
+# in; the panic policy and the synthetic-deadlock drill arm only via the
+# explicit keys below — the profile never changes panic policy.
 enable_debug_dlspin = false
-# debug-bootsample: the boot-window tick sampler (perfsample=<seconds>
-# cmdline window; windowed arming stays explicit — DEBUG=1 arms the code,
-# not a window).
+# Drill: synthetic spinlock deadlock (drives the dlspin detector against
+# a deliberately wedged lock pair after SMP comes up; explicit
+# `make build DRILL=dlspin` build only).
+enable_debug_drill_dlspin = false
+# Deadlock escalation policy: the dlspin deadlock report panics (into
+# pstore) instead of returning. OFF everywhere by default — a panic
+# policy never arms silently.
+enable_debug_dlspin_panic = false
+# debug-bootsample: the boot-window tick sampler. DEBUG=1 compiles it
+# in; the record window is the debug_bootsample_window_secs VALUE below
+# (0 = compiled but idle — a debug boot never auto-writes
+# /data/perf.data; a sampling build sets the window explicitly).
 enable_debug_bootsample = false
+# bootsample record window, seconds (0 = idle). A sampling build =
+# DEBUG=1 + this window set (the perfsample=<seconds> boot flag is
+# gone; debug arming lives in the config domain).
+debug_bootsample_window_secs = 0
 # --- runtime-start class (boot defaults; the sysctl/cmdline can still
 # flip these at runtime where a knob exists) ---
 # khungtaskd: the D-state hung-task detector kernel thread.
@@ -283,20 +312,75 @@ enable_debug_softlockup = false
 # /proc/schedstat accounting boot default (the /proc/sys/kernel/sched_schedstats
 # sysctl flips it at runtime; the constant is the boot default).
 enable_debug_schedstats = false
+# NMI-delivery smoke (x86_64): one self-sent NMI per CPU at late init,
+# DELIVERED/NOT-DELIVERED verdict printed. Debug profile arms it.
+enable_debug_nmi_smoke = false
+# NMI receive-log diag (x86_64): each CPU's unexpected/received NMI log
+# at the dump cadence. Debug profile arms it.
+enable_debug_nmi_diag = false
+# --- drills (synthetic wedges; reference CONFIG_TEST_* discipline:
+# default n, a drill boot is ALWAYS an explicit `make build
+# DRILL=<name>` build, never armed by the debug profile) ---
+# hardlockup: one CPU spins with IF=0 for 90s — the NMI watchdog must
+# splat it (the acceptance drill for the hard-lockup detector).
+enable_debug_drill_hardlockup = false
+# softlockup: one CPU masks its own LAPIC timer and spins IF=1 for 60s —
+# the peer softlockup check must name it (the parity drill; the NMI
+# detector reporting the same spinner is correct, not a double fire).
+enable_debug_drill_softlockup = false
+# --- merge-gate probes (always compiled, measured-zero exemption class
+# of the 2026-11-29 directive; each was boot-flag-gated at one relaxed
+# load per site — now config-keyed at the same cost. Their tracefs/
+# debugfs trigger-surface migration — the reference's lkdtm/fail_* shape
+# — is deferred to a later round; the config key selects arming for
+# now.) ---
+# syscost: syscall-cost census vehicle (per-op averages, dump cadence;
+# the Tier-1 perf-gate instrument).
+enable_debug_syscost = false
+# fsw: fs hot-path counters (ext4/bio; the pbench fs-gate counter
+# source).
+enable_debug_fsw = false
+# negmemo: negative-lookup-memo behavior probe.
+enable_debug_negmemo = false
+# unixrd: AF_UNIX recvmsg/writev per-op phase anatomy (the 24 us writev
+# class guardianship).
+enable_debug_unixrd = false
+# cctx: context-switch/IPC latency brackets (lat_sem/lat_unix/lat_ctx
+# rows).
+enable_debug_cctx = false
+# forkprof: fork/exec phase profiling (perf-gate P4 rows);
+# enable_debug_forkprof_trace adds the per-event timeline ring.
+enable_debug_forkprof = false
+enable_debug_forkprof_trace = false
+# mmprof: OH-launcher mmap/mprotect per-op profiling.
+enable_debug_mmprof = false
+# hilogtap: AF_UNIX hilog-traffic tap (the hilogd storm evidence).
+enable_debug_hilogtap = false
+# metawatch-selftest: one-shot buddy-metadata tripwire injection at the
+# first tick (proves the detector flags a corrupt bit and restores).
+enable_debug_metawatch_selftest = false
+# MPK (x86_64): mpkprobe = capability/WRPKRU-cost evaluation probe;
+# mpkguard = the standing memory-protection-keys guard (fault-injection
+# prototype on tagged sections; no-op without the hardware bit).
+# Security-adjacent: the keys exist so a BUILD selects the behavior
+# (reference security hardening = CONFIG-class); no profile arms them.
+enable_debug_mpkprobe = false
+enable_debug_mpkguard = false
 # Roadmap rows (documented for inventory completeness; NOT implemented —
 # the matrix lists them MISSING P2/P3 and no constant exists yet): lockdep,
 # lock_stat, hard-lockup (NMI/PMU), KASAN/UBSAN/KCSAN, kdump, dyndbg site
 # table, slub_debug poison/red-zone, slab accounting rows.
 #
 # Always-compiled measured-zero exemption class (2026-11-29 directive's only
-# exemption; NOT Kernel.toml features — each is cmdline/event-gated at one
-# relaxed load per site and carries its merge-gate band in §1.7 of the
-# alignment doc): the trace event sites themselves (109 events, armed()
-# default false, tracing_on default off), the merge-gate instruments
-# (syscost, fsw, filerd, cctx, unixrd, forkprof, mmprof, allocwatch,
-# memwatch, ledger, mmforensics, driftwatch, metawatch, lostpark,
-# monowatch, wakewatch, sched_ev, taskdump, switches injectors), kallsyms
-# symbolization, oops/taint/pstore (alignment surfaces, always on).
+# exemption; each is config/event-gated at one relaxed load per site and
+# carries its merge-gate band in §1.7 of the alignment doc): the trace
+# event sites themselves (109 events, armed() default false, tracing_on
+# default off), the merge-gate instruments (syscost, fsw, filerd, cctx,
+# unixrd, forkprof, mmprof, allocwatch, memwatch, ledger, mmforensics,
+# driftwatch, metawatch, lostpark, monowatch, wakewatch, sched_ev,
+# taskdump, switches injectors — the boot-flag-armed ones now carry
+# enable_debug_* keys above), kallsyms symbolization, oops/taint/pstore
+# (alignment surfaces, always on).
 
 [filesystem]
 # Pipe buffer size (bytes) - 16KB
