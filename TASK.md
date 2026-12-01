@@ -140,3 +140,30 @@ intermittently (missstat ENOENT on live children; pre-reproducible on
 bare origin/main with the same image) — writes succeed, the tree
 assertion passes in-kernel; tracked for the VFS lanes with the drill
 logs as evidence.
+
+### Session 2026-12-02 (round 2) — aarch64 DEBUG=1 build unbroken (per-arch cfg)
+
+The dbg-config lane found: aarch64 DEBUG=1 broke with E0425 x5 — my layer
+consumed helpers that only had x86_64/riscv64 arms (patch_for_orig,
+patch_for_len, breakpoint_patch, kretprobe_trampoline_addr, stack_qword,
+virt_to_phys_of, caller_addr, graph_orig_ret/rewrite_ret, aarch64
+abi_arg on the regs[] array). Fix = per-arch cfg completion (option 2 of
+the tasking; the engine port is NOT this round): aarch64 patch helpers
+return plen 0 (every consumer skips on plen == 0), install still refuses
+via arch_probe_supported(), no trap side wired; aarch64 compile-surface
+reads use the PT_REGS regs[]/lr fields; aarch64 virt_to_phys_of via the
+aarch64 memory_layout translation. Both module headers record the port
+status verbatim: "the probe ENGINE runs on x86_64 and riscv64; aarch64
+is a compile-only shell in this lane — port pending (BRK exception
+routing + saved-LR interception)". Also fixed a latent aarch64 tuple
+type error in breakpoint_patch (missing patch-len element, never
+compiled before).
+
+Rebased onto origin/main cde15ce27 en route (117 commits — the base's
+own E0428 duplicate-constant aarch64 breaks are fixed there).
+
+**Gates**: DEBUG=1 aarch64/x86_64/riscv64 builds rc=0; default builds
+(PLATFORM=aarch64/riscv64 make build) rc=0; x86 active suite ALL PASSED
+(parser/lifecycle/hit+args/kretprobe relay/ftrace x2); riscv64 active
+suite ALL PASSED; make test 1909/1909; x86 drill DRILL PASS attempt 1
+(18.6s, arg0=0x40 / arg2=0x4000 evidence).

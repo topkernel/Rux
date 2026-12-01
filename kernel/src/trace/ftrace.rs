@@ -18,6 +18,11 @@
 //!   duration and emits the closing line — the reference's entry/exit
 //!   graph capture.
 //!
+//! ARCH PORT STATUS: the engine runs on x86_64 and riscv64. aarch64 is
+//! a compile-only shell in this lane (patches carry plen 0 → the
+//! refresh/install paths no-op; probes refused at install) — port
+//! pending, see trace/kprobe.rs's header note.
+//!
 //! Divergences (each in docs/architecture/design-divergences.md):
 //! - no mcount/-pg: patching happens at tracer-ENABLE time over the
 //!   filtered symbol set (the reference patches all mcount sites at
@@ -585,6 +590,13 @@ fn caller_addr(regs: &crate::arch::pt_regs::PtRegs) -> u64 {
     regs.ra
 }
 
+#[cfg(target_arch = "aarch64")]
+fn caller_addr(regs: &crate::arch::pt_regs::PtRegs) -> u64 {
+    // The link register (x30) — compile-only in this lane (probes are
+    // refused on aarch64; the graph/hit paths never fire).
+    regs.regs.get(30).copied().unwrap_or(0)
+}
+
 /// Re-arm a stepped ftrace probe (the step-trap path calls this for
 /// kind == STEP_FTRACE).
 pub fn rearm(addr: u64) {
@@ -648,6 +660,14 @@ fn graph_orig_ret(regs: &crate::arch::pt_regs::PtRegs) -> u64 {
     regs.ra
 }
 
+#[cfg(target_arch = "aarch64")]
+fn graph_orig_ret(regs: &crate::arch::pt_regs::PtRegs) -> u64 {
+    // Compile-only in this lane: probes are refused on aarch64, so the
+    // graph path never fires (the PT_REGS lr field is the port target).
+    let _ = regs;
+    0
+}
+
 #[cfg(target_arch = "x86_64")]
 fn graph_rewrite_ret(regs: &mut crate::arch::pt_regs::PtRegs, trampoline: u64) {
     edges::stack_write(regs, 0, trampoline);
@@ -656,6 +676,11 @@ fn graph_rewrite_ret(regs: &mut crate::arch::pt_regs::PtRegs, trampoline: u64) {
 #[cfg(target_arch = "riscv64")]
 fn graph_rewrite_ret(regs: &mut crate::arch::pt_regs::PtRegs, trampoline: u64) {
     regs.ra = trampoline;
+}
+
+#[cfg(target_arch = "aarch64")]
+fn graph_rewrite_ret(_regs: &mut crate::arch::pt_regs::PtRegs, _trampoline: u64) {
+    // Compile-only in this lane (see graph_orig_ret).
 }
 
 /// The graph return path (the kretprobe trampoline handler calls this
