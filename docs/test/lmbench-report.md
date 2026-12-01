@@ -2053,3 +2053,34 @@ measured anchor is a per-create cost of ~125µs callback (journal
 bracket + 7 dirty registrations + publication-defer + dx probe, FSW
 sd=1/15083 zero device writes per op) + ~63µs install, plus the eager
 syncs already being deferred (they cost CPU, not device time).
+
+### The 650 "unused region" complaints: root cause + fix (2026-12-01, kernel 5921245bd)
+
+Fixed. The complaint family from round 11 was NOT bitmap accounting —
+the bitmap bits were all correct (verified bit-by-bit against the
+dirents). The culprit was bg_itable_unused (the group descriptor's
+lazy-init count): mke2fs ships group 0 with it = 0 (fully initialized
+table), and an earlier "R109 popcount refresh" (unused = ipg − used
+bits) overwrote that with a popcount-derived value that churn holes
+shrink without the real boundary moving — declared region shrank
+below live bits, e2fsck flagged every dirent naming one (the boundary
+arithmetic matched the flagged inode set exactly: declared end 5254
+vs flagged 5258+). The reference maintains the count INCREMENTALLY
+for exactly this reason (ext4_mark_inode_used / ext4_free_inode).
+
+Ported as InodeAllocator::maintain_itable_unused (allocation side
+unused = ipg − bit − 1, free side unused = ipg − ino) and wired into
+all three allocation paths — file create (previously NO maintenance),
+mkdir (popcount refresh replaced), free (refresh call removed — it
+rewrote the field after every free, discarding the incremental
+update). No table zeroing, matching the reference's allocation path
+(mkfs pre-zeroes; every claimed inode is fully initialized by its
+creator).
+
+Verification: probe green; e2fsck -f -n now reports ZERO "unused
+region" and zero reference errors on the same 3000-file workload
+(was 650); the field reads 0 post-run = pristine contract intact;
+riscv64 suite green; triple-arch builds green. A companion count
+mismatch seen on intermediate images ("free inode count wrong,
+98879 vs 98246") was an artifact of the earlier broken-conversion
+kernels — the current image has no count complaints.
