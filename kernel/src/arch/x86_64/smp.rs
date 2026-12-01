@@ -22,7 +22,10 @@
 //!    and pokes the data block (stack, GS base, kernel entry).
 //! 3. INIT-SIPI-SIPI through the local APIC ICR.
 //! 4. The AP walks real mode → 32-bit → 64-bit on the trampoline tables,
-//!    loads its GS base, and lands in [`ap_entry64`].
+//!    loads its GS base, publishes TRAMP_ACK (the cpu value it consumed —
+//!    the BSP waits on this before the next iteration, so the shared
+//!    scratch is never overwritten mid-consumption), and lands in
+//!    [`ap_entry64`].
 //! 5. `ap_entry64` switches to the kernel CR3, brings up its GDT/TSS/
 //!    IDT/LAPIC, publishes `started`, and parks (HLT with IRQs on)
 //!    until the BSP signals boot completion, then joins the scheduler.
@@ -262,6 +265,11 @@ pub(crate) const TRAMP_STACK: usize = 0x0E58; // u64 stack top VA
 pub(crate) const TRAMP_GSBASE: usize = 0x0E60; // u64 GS base VA
 pub(crate) const TRAMP_ENTRY: usize = 0x0E68; // u64 ap_entry64 VA
 pub(crate) const TRAMP_KCR3: usize = 0x0E70; // u64 kernel CR3 (diagnostics)
+/// u32 consume-ack (torn-handoff fix): the AP stores the cpu value it
+/// loaded here after all four handoff words are consumed; the BSP
+/// polls this before advancing to the next bring-up iteration.
+/// Sentinel 0 = no ack yet (the loop starts at cpu 1).
+pub(crate) const TRAMP_ACK: usize = 0x0E78;
 pub(crate) const TRAMP_FAR16_PM32: usize = 0x0E80; // u16 org-offset of pm32
 pub(crate) const TRAMP_FAR64_LONG: usize = 0x0E88; // u32 LINEAR offset of long64
 
@@ -321,6 +329,34 @@ pub(crate) fn tramp_write_u32(off: usize, v: u32) {
 pub(crate) fn tramp_write_u16(off: usize, v: u16) {
     tramp_write(off, &v.to_le_bytes());
 }
+
+/// Read a u32 from the trampoline copy (the consume-ack poll twin of
+/// [`tramp_write_u32`]; see TRAMP_ACK).
+///
+/// Collected into `arch::arch_floor` (INV-ARCH-SMP-22) like the write
+/// twin; this safe wrapper keeps the original call path.
+pub(crate) fn tramp_read_u32(off: usize) -> u32 {
+    crate::arch::arch_floor::x86_64::smp::tramp_read_u32(off)
+}
+
+/// The consume-ack wait (torn-handoff fix): poll TRAMP_ACK until the
+/// waking AP has published the cpu value it loaded from the scratch.
+/// The BSP must not advance to the next bring-up iteration — i.e. must
+/// not overwrite TRAMP_CPU/TRAMP_STACK/TRAMP_GSBASE/TRAMP_ENTRY —
+/// before this returns, or a vCPU stalled mid-trampoline under host
+/// load reads a torn combination (stack from iteration N, identity
+/// from iteration M) and seats that CPU on a foreign boot stack
+/// permanently (the oh5 panic face: CPU5's idle executing in slot 3).
+/// Sentinel 0 = not consumed (the loop starts at cpu 1).
+fn wait_tramp_ack(cpu: usize, spins: u64) -> bool {
+    for _ in 0..spins {
+        if tramp_read_u32(TRAMP_ACK) == cpu as u32 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    tramp_read_u32(TRAMP_ACK) == cpu as u32
+}
 /// Copy the trampoline blob to 0x8000 and build its page tables.
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-SMP-21): the unsafe floor moved there
@@ -375,6 +411,11 @@ pub fn start_secondaries() {
         PER_CPU[cpu].cpu_online.store(0, Ordering::Release);
         PER_CPU[cpu].arm_magic(cpu);
 
+        // Clear the consume-ack BEFORE publishing this iteration's
+        // handoff words, so a stale ack from a previous iteration can
+        // never satisfy this iteration's wait (sentinel 0 = no ack).
+        tramp_write_u32(TRAMP_ACK, 0);
+
         let stack_top = AP_BOOT_STACKS[cpu].0.as_ptr() as usize + STACK_SIZE;
         tramp_write_u32(TRAMP_CPU, cpu as u32);
         tramp_write_u64(TRAMP_STACK, stack_top as u64);
@@ -387,6 +428,15 @@ pub fn start_secondaries() {
         crate::drivers::intc::apic::send_init(lapic);
         crate::drivers::intc::apic::delay_ms(10);
         crate::drivers::intc::apic::send_sipi(lapic, (TRAMP_PHYS >> 12) as u8);
+        // Consume-ack FIRST (torn-handoff fix): the trampoline stores
+        // TRAMP_ACK only after loading cpu/stack/gsbase/entry, so once
+        // this returns, the AP is fully done with the shared scratch
+        // and the next iteration's overwrites cannot tear a late AP's
+        // read. The spec's second SIPI and the started waits follow.
+        if !wait_tramp_ack(cpu, 2_000_000) {
+            crate::drivers::intc::apic::send_sipi(lapic, (TRAMP_PHYS >> 12) as u8);
+        }
+        wait_tramp_ack(cpu, 2_000_000);
         // Spec allows up to 200us before the second SIPI; the bounded
         // spin also covers slow TCG APs racing to set `started`.
         if !wait_started(cpu, 2_000_000) {

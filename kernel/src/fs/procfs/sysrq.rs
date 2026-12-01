@@ -110,8 +110,17 @@ fn run_command(cmd: u8) {
         }
         // Display tasks stuck in uninterruptible/blocked state.
         b'w' => dump_blocked_tasks(),
+        // Dump the ftrace buffer (the reference's sysrq-ftrace-dump:
+        // "z — Dump the ftrace buffer"; kernel/trace/trace.c
+        // sysrq_ftrace_dump -> ftrace_dump(DUMP_ALL) prints the ring
+        // through the console — flood is the point: this is how a hung
+        // machine shows its last function-call tail).
+        b'z' => {
+            crate::println!("sysrq: dumping the ftrace buffer");
+            crate::println!("{}", crate::trace::render_trace());
+        }
         // Architecture-specific (xmon / PMU registers / TLB dump).
-        b'x' | b'y' | b'z' => {
+        b'x' | b'y' => {
             crate::println!("sysrq: command '{}' is architecture-specific", cmd as char);
         }
         // Set the console log level (0-9).

@@ -327,8 +327,11 @@ impl TmpfsNode {
         if data.is_empty() {
             return 0;
         }
-        // rux:tmpfsop kind=1 (write_at): campaign timing point.
-        let wt0 = crate::drivers::timer::read_time();
+        // rux:tmpfsop kind=1 (write_at): campaign timing point. The
+        // argument clock reads run at the call site even when the event
+        // is off — gate the whole family on one armed probe.
+        let wtrace = crate::trace::EVENT_TMPOP.armed();
+        let wt0 = if wtrace { crate::drivers::timer::read_time() } else { 0 };
 
         // r-tmpfs wedge fix (2026-11-19, lat_fs official-rig residual):
         // the page object is a 4 KiB KERNEL-HEAP Box. Allocating it
@@ -402,12 +405,14 @@ impl TmpfsNode {
             }
         }
 
-        crate::trace::trace_tmpop(
-            1,
-            self.ino,
-            data.len() as u64,
-            (crate::drivers::timer::read_time() - wt0) / 10,
-        );
+        if wtrace {
+            crate::trace::trace_tmpop(
+                1,
+                self.ino,
+                data.len() as u64,
+                (crate::drivers::timer::read_time() - wt0) / 10,
+            );
+        }
         // MAP_SHARED alias bridge (fsx-linux coherence): the node copy
         // above is the fd-read face, but SHARED mappers alias PAGE-CACHE
         // frames — push the same bytes into every live frame so both
@@ -931,7 +936,7 @@ fn tmpfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 // SAFETY: VFS callback contract — pointers are valid for the call.
 fn tmpfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
     // rux:tmpfsop kind=0: the lat_fs tmpfs-gap campaign's timing point.
-    let t0 = crate::drivers::timer::read_time();
+    let t0 = if crate::trace::EVENT_TMPOP.armed() { crate::drivers::timer::read_time() } else { 0 };
     let node = node_of(dir)?;
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -949,13 +954,15 @@ fn tmpfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>,
     node.add_child(file.clone());
     let ino = file.ino;
     let r = tmpfs_make_inode(&file);
-    crate::trace::trace_tmpop(0, ino, 0, (crate::drivers::timer::read_time() - t0) / 10);
+    if crate::trace::EVENT_TMPOP.armed() {
+        crate::trace::trace_tmpop(0, ino, 0, (crate::drivers::timer::read_time() - t0) / 10);
+    }
     Ok(r)
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
 fn tmpfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
-    let t0 = crate::drivers::timer::read_time();
+    let t0 = if crate::trace::EVENT_TMPOP.armed() { crate::drivers::timer::read_time() } else { 0 };
     let node = node_of(dir)?;
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -1086,8 +1093,8 @@ fn tmpfs_link(dir: &Inode, name: &[u8], target: &Inode) -> i32 {
 // SAFETY: VFS callback contract — pointers are valid for the call.
 fn tmpfs_unlink(dir: &Inode, name: &[u8]) -> i32 {
     // rux:tmpfsop kind=3 (unlink): campaign timing point.
-    let ut0 = crate::drivers::timer::read_time();
     let utrace = crate::trace::EVENT_TMPOP.armed();
+    let ut0 = if utrace { crate::drivers::timer::read_time() } else { 0 };
     let node = match node_of(dir) {
         Ok(n) => n,
         Err(e) => return e,

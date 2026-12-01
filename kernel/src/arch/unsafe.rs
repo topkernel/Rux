@@ -3813,6 +3813,10 @@ pub mod riscv64 {
                 // syscall-heavy CPUs complete grace periods without waiting for
                 // their scheduler tick. Fast-pathed on RCU_WAITERS (one load).
                 crate::sync::rcu::rcu_note_context_switch();
+                // USER-RETURN COUNT REPAIR: the count must be exactly 0 here —
+                // zero stranded phantom bits before the sret (see
+                // preempt.rs check_user_return).
+                crate::interrupt::preempt::check_user_return();
             }
         }
 
@@ -12304,6 +12308,49 @@ pub mod x86_64 {
         pub extern "C" fn ap_entry64() -> !  {
 
             let cpu = crate::arch::cpu_id() as usize;
+            // SMP handoff forensics (idle-on-wrong-bootstack face): the
+            // panicking idle's rsp/rbp sat in AP_BOOT_STACKS slots that do
+            // not match its cpu number (cpu-2 shift, three CPUs sampled).
+            // This print names (identity, stack slot) at the earliest
+            // rust-side point — if the slot is already wrong here, the
+            // trampoline handoff carried a stale TRAMP_STACK; if it is
+            // right here and wrong later, the join/switch moved it.
+            {
+                // Direct console (putc_brief funnel): the println variant of
+                // this print never reached the serial on any boot — AP-context
+                // console prints are dropped; the funnel is the channel the
+                // heartbeat prints prove reaches serial from IRQ/softirq
+                // contexts. One line per AP at entry, boot-budgeted by count.
+                use crate::debug::taskdump::putc_brief as pc;
+                fn pdec(mut v: u64) {
+                    let mut buf = [0u8; 20];
+                    let mut n = 0;
+                    if v == 0 { pc(b'0'); return; }
+                    while v > 0 && n < buf.len() { buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
+                    for i in (0..n).rev() { pc(buf[i]); }
+                }
+                fn phex(v: u64) {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let mut buf = [0u8; 16];
+                    let mut n = 0;
+                    let mut v = v;
+                    if v == 0 { pc(b'0'); return; }
+                    while v > 0 && n < buf.len() { buf[n] = HEX[(v % 16) as usize]; v /= 16; n += 1; }
+                    for i in (0..n).rev() { pc(buf[i]); }
+                }
+                let rsp = crate::debug::forensics_edges::sp_read_raw();
+                let (lo, hi) = crate::arch::x86_64::smp::ap_boot_stacks_range();
+                let (lo, hi) = (lo as u64, hi as u64);
+                let in_boots = rsp >= lo && rsp < hi;
+                let slot = (rsp - lo) / crate::config::SMP_BOOT_STACK_SIZE as u64;
+                for &b in b"smp: ap_entry cpu=" { pc(b); }
+                pdec(cpu as u64);
+                for &b in b" rsp=0x" { pc(b); }
+                phex(rsp);
+                for &b in b" bootslot=" { pc(b); }
+                if in_boots { pdec(slot); } else { pc(b'-'); }
+                pc(b'\n');
+            }
 
             // RACE-FORENSICS (x86-smprace): a second execution of ap_entry64 for
             // an already-started CPU is the ghost-CPU signature (re-SIPI/reset of
@@ -12481,6 +12528,29 @@ pub mod x86_64 {
                     core::ptr::write_volatile(dst.add(i), *b);
                     }
                 }
+            }
+        }
+
+        /// Read a u32 from the trampoline copy at low memory through the
+        /// linear map (the consume-ack poll twin of [`tramp_write`]: the
+        /// AP publishes the cpu value it consumed at TRAMP_ACK; the BSP
+        /// volatile-reads it before advancing the bring-up iteration).
+        pub(crate) fn tramp_read_u32(off: usize) -> u32  {
+
+            let va = crate::arch::mm::memory_layout::phys_to_virt(
+                crate::arch::mm::memory_layout::PhysAddr::new((TRAMP_PHYS + off) as u64),
+            );
+            // SAFETY: same window as tramp_write — 0x8000..0xC000 inside
+            // the memblock-reserved low region, mapped by the linear map.
+            {
+                let src = va.as_usize() as *const u8;
+                let mut v = [0u8; 4];
+                for (i, b) in v.iter_mut().enumerate() {
+                    unsafe {
+                    *b = core::ptr::read_volatile(src.add(i));
+                    }
+                }
+                u32::from_le_bytes(v)
             }
         }
 
@@ -15139,6 +15209,11 @@ pub mod x86_64 {
             if frame.user_mode() {
                 // Return-to-user quiescent state (rcu.rs; see the riscv64 twin).
                 crate::sync::rcu::rcu_note_context_switch();
+                // USER-RETURN COUNT REPAIR: the count must be exactly 0 here
+                // (no in-flight IRQ, every syscall-path guard dropped) —
+                // zero stranded phantom bits before the sret (see
+                // preempt.rs check_user_return).
+                crate::interrupt::preempt::check_user_return();
             }
         }
 

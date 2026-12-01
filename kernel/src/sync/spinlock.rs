@@ -914,8 +914,10 @@ impl RawSpinlock {
         // corrupting someone else's section.
         debug_assert!(
             self.locked.load(Ordering::Relaxed) == Self::held_word(),
-            "spinlock released by non-holder: word={:#x}",
-            self.locked.load(Ordering::Relaxed)
+            "spinlock released by non-holder: lock={:#x} word={:#x} cpu={}",
+            (&self.locked as *const _ as usize),
+            self.locked.load(Ordering::Relaxed),
+            crate::arch::cpu_id(),
         );
         // RT-plan R1 completion: pair of the acquire-side bump (see lock).
         // Sub BEFORE the store: the glib-mutex ORDER FIX discipline (preempt
