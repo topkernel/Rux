@@ -912,6 +912,15 @@ self.create_dynamic_file("cgroups", || {
             sysctl::write_watchdog_thresh,
             self.alloc_ino(),
         )));
+        // nmi_watchdog — the NMI hard-lockup detector switch (x86_64;
+        // reference name/default. Reads 0 on arches without an NMI
+        // delivery path).
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"nmi_watchdog".to_vec(),
+            sysctl::generate_nmi_watchdog,
+            sysctl::write_nmi_watchdog,
+            self.alloc_ino(),
+        )));
         // Highest supported capability number (read by libcap-ng init()).
         kernel.add_child(Arc::new(ProcFSNode::new_dynamic_file(
             b"cap_last_cap".to_vec(),
