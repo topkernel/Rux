@@ -677,31 +677,23 @@ fn write_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: u
                         use core::fmt::Write;
                         let _ = write!(
                             s,
-                            "W-EBADF-ROFLAGS pid={} comm='{}' fd={} flags={:#x} file={:#x} fid={} table={:#x} box={:#x} tref={:#x} recheck={:#x}\n",
+                            "W-EBADF-ROFLAGS pid={} comm='{}' fd={} flags={:#x} file={:#x} fid={} table={:#x} box={:#x} recheck={:#x} slots=[{}]\n",
                             t.pid(),
                             comm,
                             fd,
                             flags,
                             file as *const _ as usize,
                             file.file_id,
+                            t.try_fdtable()
+                                .map(|tb| tb as *const _ as usize)
+                                .unwrap_or(0),
                             {
-                                let (tp, bx) = t.try_fdtable()
-                                    .map(|tb| (tb as *const _ as usize, tb.slots_box_base()))
-                                    .unwrap_or((0, 0));
+                                let bx = t.try_fdtable()
+                                    .map(|tb| tb.slots_box_base())
+                                    .unwrap_or(0);
                                 let _ = core::hint::black_box(&bx);
                                 bx
                             },
-                            {
-                                let p = t.try_fdtable()
-                                    .and_then(|tb| tb.get_file_borrow(3))
-                                    .map(|f| f as *const _ as usize)
-                                    .unwrap_or(0);
-                                let _ = core::hint::black_box(&p);
-                                p
-                            },
-                            t.fdtable_arc()
-                                .map(|a| alloc::sync::Arc::strong_count(&a))
-                                .unwrap_or(0),
                             {
                                 // second read microseconds later — an
                                 // oscillating word convicts concurrent
@@ -712,6 +704,26 @@ fn write_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: u
                                     .unwrap_or(0);
                                 let _ = core::hint::black_box(&p);
                                 p
+                            },
+                            {
+                                // childhang: slots[0..8] as file pointers — a
+                                // whole box of runner-era values convicts the
+                                // zombie-box face (freed-reused-preserved).
+                                let mut dump = alloc::string::String::new();
+                                use core::fmt::Write as _;
+                                if let Some(tb) = t.try_fdtable() {
+                                    for k in 0..8usize {
+                                        match tb.get_file_borrow(k) {
+                                            Some(f) => {
+                                                let _ = write!(dump, "{:x},", f as *const _ as usize);
+                                            }
+                                            None => {
+                                                dump.push_str("0,");
+                                            }
+                                        }
+                                    }
+                                }
+                                dump
                             }
                         );
                         for &c in s.as_bytes() {

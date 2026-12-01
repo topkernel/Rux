@@ -1293,8 +1293,9 @@ impl FdTable {
                         use core::fmt::Write;
                         let _ = write!(
                             s,
-                            "FD-INSTALL pid={} table={:#x} box={:#x} fd={} file={:#x} fid={}\n",
+                            "FD-INSTALL pid={} j={} table={:#x} box={:#x} fd={} file={:#x} fid={}\n",
                             t.pid(),
+                            crate::drivers::timer::get_jiffies(),
                             self as *const _ as usize,
                             self.slots_box_base(),
                             fd,
@@ -1640,8 +1641,9 @@ impl FdTable {
                             use core::fmt::Write;
                             let _ = write!(
                                 s,
-                                "FD-DUP2 pid={} table={:#x} oldfd={} newfd={} file={:#x}\n",
+                                "FD-DUP2 pid={} j={} table={:#x} oldfd={} newfd={} file={:#x}\n",
                                 t.pid(),
+                                crate::drivers::timer::get_jiffies(),
                                 self as *const _ as usize,
                                 oldfd,
                                 newfd,
