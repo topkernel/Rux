@@ -403,7 +403,31 @@ pub mod x86_track {
                 continue;
             }
             if raw < cl {
-                // Wrapped-delta refusal (see the doc above).
+                // Wrapped-delta refusal (see the doc above). First
+                // refusal per CPU prints the scene (cpu/raw/cl/base/
+                // mult/seq) — the reference clocksource watchdog names
+                // its skew numbers; without these the wedge stays
+                // indistinguishable between vCPU-offset divergence and
+                // an anchor-page corruption.
+                {
+                    let cpu = crate::arch::cpu_id() as usize;
+                    static REFUSAL_SEEN: [core::sync::atomic::AtomicBool;
+                        16] = [const { core::sync::atomic::AtomicBool::new(false) }; 16];
+                    if cpu < 16
+                        && !REFUSAL_SEEN[cpu].swap(true, Ordering::AcqRel)
+                    {
+                        crate::pr_warn!(
+                            "tsc-track: WRAP-GUARD refusal cpu={} raw={:#x} cl={:#x} base={:#x} mult={:#x} seq={:#x} (cl-raw={}ns)",
+                            cpu,
+                            raw,
+                            cl,
+                            base,
+                            mult,
+                            s2,
+                            cl.wrapping_sub(raw), // TSC cycles behind
+                        );
+                    }
+                }
                 continue;
             }
             let delta = raw - cl;

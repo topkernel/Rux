@@ -3924,8 +3924,19 @@ fn release_page_frame(pfn: usize) {
         return;
     }
 
-    // Clear page cache metadata
+    // Clear page cache metadata. The claim stamped page_type=PageCache
+    // + a live mapping key + UpToDate into the descriptor; all four
+    // stores must be undone before the frame reaches the buddy, or the
+    // frame either leaks through free_pages' cache-ownership screen
+    // (mmforensics-armed boots: the REFUSED phantom-put face) or
+    // re-enters the allocator carrying a stale cache descriptor that
+    // identity-consulting paths misread (the poisoning face — reclaim
+    // walks re-pick a frame whose descriptor still points at a dead
+    // inode). discard_prepared_frame documents the same four stores.
     if let Some(pd) = page_desc(pfn) {
+        pd.set_page_type(crate::mm::page_desc::PageType::Normal);
+        pd.clear_flag(crate::mm::page_desc::PageFlag::UpToDate);
+        pd.set_mapping(core::ptr::null_mut());
         pd.set_index(0);
     }
 
