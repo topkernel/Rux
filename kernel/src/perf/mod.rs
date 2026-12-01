@@ -1066,6 +1066,7 @@ pub fn softirq_tick() {
     // boot-window recording is live, every tick charge is also one
     // bootsample record — independent of any userspace event, the dump
     // is written kernel-side at the window end.
+    #[cfg(feature = "debug-bootsample")]
     if crate::debug::bootsample::recording() {
         let walk = |fp: u64, out: &mut [u64; MAX_CALLCHAIN]| match mode {
             MODE_USER => user_callchain(fp, out),

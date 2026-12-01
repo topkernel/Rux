@@ -187,16 +187,23 @@ pub fn check_intr(regs: &crate::arch::pt_regs::PtRegs) {
 }
 
 fn check_inner(regs: Option<&crate::arch::pt_regs::PtRegs>) {
+    // R57: refresh the timer-count liveness table on EVERY boot, before
+    // any consumer (the scheduler's slot-capture steal) reads it. This
+    // used to sit after the ENABLED gate — safe only because init() armed
+    // the detector on every boot; the release-gate consolidation makes
+    // the detector default-OFF (config::DEBUG_SOFTLOCKUP), and the
+    // scheduler's cpu_irq_frozen_ms/last_touch_ns consumers are
+    // load-bearing whether or not the detector reports. The cost when the
+    // detector is off is exactly this refresh loop (the part the
+    // scheduler depends on) + one Acquire load.
+    let now = now_ns();
+    note_irq_counts(now);
+
     if !ENABLED.load(Ordering::Acquire) || !watchdog_enabled() {
         return;
     }
 
-    let now = now_ns();
     let threshold_ns = threshold_secs().saturating_mul(1_000_000_000);
-
-    // R57: refresh the timer-count liveness table before any consumer
-    // (the scheduler's slot-capture steal) reads it.
-    note_irq_counts(now);
 
     for cpu in 0..MAX_CPUS {
         // Skip CPUs that haven't received any timer interrupt yet.
@@ -305,38 +312,35 @@ fn check_inner(regs: Option<&crate::arch::pt_regs::PtRegs>) {
 }
 
 /// GAP 2 helper: print the interrupted context's kernel frame-pointer
-/// chain through the printk-ring writer (same validation discipline as
-/// the REMOTE-BT walk: 8-aligned, kernel canon, strictly ascending,
-/// bounded gap). Symbolization uses ksyms::format_symbol — allocation
-/// is legal here (this runs on the healthy observer's tick, the same
-/// context the oops report prints in).
+/// chain through the printk-ring writer. THE validated walk
+/// (walk_frames_validated — fp readable/aligned/ascending, ra kernel
+/// text + ksyms-resolved, first unresolved frame prints "?" and the
+/// walk stops): one implementation for every splat path, no per-path
+/// divergent walkers. Symbolization uses ksyms::format_symbol —
+/// allocation is legal here (this runs on the healthy observer's tick,
+/// the same context the oops report prints in).
 #[cfg(feature = "x86_64")]
 fn print_chain_ring(w: &mut backtrace::ConsoleWriter, start_rbp: u64) {
     use core::fmt::Write;
     let _ = w.write_str("Call trace (interrupted context):\n");
-    let mut fp = start_rbp;
-    let mut shown = 0usize;
-    while shown < 24 {
-        if fp == 0 || fp % 8 != 0 || fp < 0x8000_0000 {
-            break;
+    let mut frames = [const {
+        backtrace::ChainFrame {
+            ra: 0,
+            fp: 0,
+            resolved: false,
         }
-        let Some((ret, next)) = crate::debug::forensics_edges::unwind_frame_raw(fp) else {
-            break;
-        };
+    }; 24];
+    let n = backtrace::walk_frames_validated(start_rbp, &mut frames);
+    for (i, f) in frames.iter().take(n).enumerate() {
         let _ = writeln!(
             w,
             "  #{:02} {:#x} {}",
-            shown,
-            ret,
-            crate::debug::ksyms::format_symbol(ret)
+            i,
+            f.ra,
+            crate::debug::ksyms::format_symbol(f.ra)
         );
-        shown += 1;
-        if next <= fp || next.wrapping_sub(fp) > 0x4000 {
-            break;
-        }
-        fp = next;
     }
-    if shown == 0 {
+    if n == 0 {
         let _ = w.write_str("  (no frames - interrupted in user mode or wild rbp)\n");
     }
 }

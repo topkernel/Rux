@@ -167,6 +167,11 @@ fn git_dir() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=../Kernel.toml");
     println!("cargo:rerun-if-changed=../build/.config");
+    // The debug-profile override (build/Makefile DEBUG=1 -> RUX_DEBUG_PROFILE=1)
+    // flips every enable_debug_* effective value; the build script must re-run
+    // when the flag appears or disappears or config.rs would keep stale
+    // constants across a DEBUG=1 <-> release flip on an otherwise clean tree.
+    println!("cargo:rerun-if-env-changed=RUX_DEBUG_PROFILE");
 
     // Set build time and rustc version
     let build_time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string();
@@ -384,6 +389,43 @@ fn generate_config_code(config: &toml::Value) {
             .and_then(|s| s.get(key))
             .and_then(|v| v.as_bool())
             .unwrap_or(default)
+    };
+
+    // Debug feature domain (release-gate consolidation): the debug profile
+    // flag comes from build/Makefile (DEBUG=1 -> RUX_DEBUG_PROFILE=1). The
+    // profile overrides every enable_debug_* default to ON (2026-11-29
+    // directive: the debug knob arms ALL debug facilities).
+    let debug_profile = env::var("RUX_DEBUG_PROFILE")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+
+    // Compile-out-class debug feature: effective = Kernel.toml default OR
+    // the debug profile OR the Cargo feature actually enabled for this
+    // build (so the constant always matches what is compiled in). When the
+    // Kernel.toml default is true but the Cargo feature is absent, warn —
+    // that is a documentation/arm-list drift (the table claims a release
+    // default the build is not honoring).
+    let debug_feat = |section: &str, key: &str, cargo_feature: &str| -> bool {
+        let toml_on = get_bool(section, key, false);
+        let cargo_env = format!("CARGO_FEATURE_{}", cargo_feature);
+        let cargo_on = env::var_os(&cargo_env).is_some();
+        if toml_on && !cargo_on && !debug_profile {
+            println!(
+                "cargo:warning=Kernel.toml [features] {} = true but the {} \
+                 Cargo feature is not enabled for this build — the \
+                 compile-out gate follows the Cargo feature (docs/development/\
+                 debug-alignment.md §3 debug feature domain)",
+                key, cargo_feature
+            );
+        }
+        toml_on || debug_profile || cargo_on
+    };
+
+    // Runtime-start-class debug facility: effective = Kernel.toml default
+    // OR the debug profile. No Cargo feature involved — the code is always
+    // compiled and the constant is the boot-time start decision.
+    let debug_bool_or_profile = |section: &str, key: &str| -> bool {
+        get_bool(section, key, false) || debug_profile
     };
 
     let get_str = |section: &str, key: &str, default: &str| -> String {
@@ -628,6 +670,51 @@ pub const ENABLE_PIPE: bool = {};
 pub const ENABLE_BPF: bool = {};
 
 // ============================================================
+// Debug Feature Domain (release-gate consolidation)
+// ============================================================
+// The effective value of every entry is `Kernel.toml default OR the debug
+// profile` (build/Makefile DEBUG=1 exports RUX_DEBUG_PROFILE=1). The
+// compile-out-class constants additionally OR in their Cargo feature
+// (CARGO_FEATURE_*), so these constants always describe what is actually
+// compiled in. Kernel.toml [features] carries the documented inventory and
+// its release defaults; build/Makefile DEBUG_FEAT is the DEBUG=1 arm list.
+// See docs/development/debug-alignment.md §3.
+/// dfx-lock-owner: RawSpinlock holder stamps for deadlock reports.
+pub const DEBUG_LOCK_OWNER: bool = {};
+
+/// dfx-taskdump-bt: symbolized per-task stack lines in taskdump.
+pub const DEBUG_TASKDUMP_BT: bool = {};
+
+/// dfx-futex-trace: one line per futex op (flood class; deliberately not
+/// in the DEBUG=1 arm list).
+pub const DEBUG_FUTEX_TRACE: bool = {};
+
+/// dfx-grq-wedge: synthetic GRQ wedge injector (cmdline grqwedge=1).
+pub const DEBUG_GRQ_WEDGE: bool = {};
+
+/// debug-trace-all: arm every trace event and start with tracing_on on.
+pub const DEBUG_TRACE_ALL: bool = {};
+
+/// debug-active: kprobes/kretprobes + ftrace tracers + bugdrill.
+pub const DEBUG_ACTIVE: bool = {};
+
+/// debug-dlspin: spinlock-deadlock last-gasp bundle.
+pub const DEBUG_DLSPIN: bool = {};
+
+/// debug-bootsample: boot-window tick sampler (cmdline perfsample=<s>).
+pub const DEBUG_BOOTSAMPLE: bool = {};
+
+/// khungtaskd hung-task detector start (boot default).
+pub const DEBUG_HUNG_TASK: bool = {};
+
+/// softlockup detector start (boot default; the R57 CPU-liveness table
+/// feeding the scheduler runs regardless of this constant).
+pub const DEBUG_SOFTLOCKUP: bool = {};
+
+/// /proc/schedstat accounting boot default (the sysctl flips at runtime).
+pub const DEBUG_SCHEDSTATS: bool = {};
+
+// ============================================================
 // Mount Configuration
 // ============================================================
 
@@ -809,6 +896,22 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         get_bool("features", "enable_vfs", true),
         get_bool("features", "enable_pipe", true),
         get_bool("features", "enable_bpf", true),
+        // Debug feature domain (release-gate consolidation). Effective
+        // value = Kernel.toml default OR debug profile (RUX_DEBUG_PROFILE=1
+        // from build/Makefile DEBUG=1); compile-out-class entries
+        // additionally OR their Cargo feature so the constant always
+        // describes what is actually compiled in.
+        debug_feat("features", "enable_debug_lock_owner", "DFX_LOCK_OWNER"),
+        debug_feat("features", "enable_debug_taskdump_bt", "DFX_TASKDUMP_BT"),
+        debug_feat("features", "enable_debug_futex_trace", "DFX_FUTEX_TRACE"),
+        debug_feat("features", "enable_debug_grq_wedge", "DFX_GRQ_WEDGE"),
+        debug_feat("features", "enable_debug_trace_all", "DEBUG_TRACE_ALL"),
+        debug_feat("features", "enable_debug_active", "DEBUG_ACTIVE"),
+        debug_feat("features", "enable_debug_dlspin", "DEBUG_DLSPIN"),
+        debug_feat("features", "enable_debug_bootsample", "DEBUG_BOOTSAMPLE"),
+        debug_bool_or_profile("features", "enable_debug_hung_task"),
+        debug_bool_or_profile("features", "enable_debug_softlockup"),
+        debug_bool_or_profile("features", "enable_debug_schedstats"),
         // Mount
         get_str("mount", "ext4_mount_point", "/").as_str(),
         get_bool("mount", "auto_mount_ext4", true),

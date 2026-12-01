@@ -29,6 +29,8 @@
 //! ├── options/            0755  one boolean file per trace option
 //! │   └── <option>        0644  "1\n"/"0\n"; write toggles
 //! └── events/
+//!     ├── header_page     0440  the ring-buffer header format description
+//!     │                         (generated from the record layout)
 //!     ├── enable          0640  all events (1/0/X, X = mixed)
 //!     └── <group>/
 //!         ├── enable      0640  the group's events (1/0/X)
@@ -463,6 +465,18 @@ pub fn register() {
             Some(|_buf: &[u8]| crate::errno::Errno::InvalidArgument.as_neg_i32()),
         );
     }
+
+    // events/header_page: the ring-buffer header format description (the
+    // reference's binary-consumer contract, trace-cmd's parse input).
+    // Content is generated from the ring's actual record layout — see
+    // trace::header_page for the field list and the documented delta
+    // (fixed-slot ring vs the reference's variable-length sub-buffer).
+    tracefs::create_file(
+        &format!("{}/header_page", events_dir),
+        0o440,
+        || trace::header_page().into_bytes(),
+        None::<fn(&[u8]) -> i32>,
+    );
 
     // The whole-tree switch (events/enable): 1/0/X across every event.
     tracefs::create_file(

@@ -3077,6 +3077,65 @@ pub const RING_MIN_KB: usize = 8;
 /// a silent no-op resize reads as a bug, a clamped read-back does not.
 pub const RING_MAX_KB: usize = 8192;
 
+/// The tracefs `events/header_page` body: the ring-buffer header format
+/// description the reference exposes for its binary page consumers
+/// (trace-cmd parses this file to learn the buffer layout). The
+/// reference's shape is four `field:` lines over its variable-length
+/// sub-buffer page (timestamp / commit / overwrite / data); Rux's ring
+/// is a per-CPU FIXED-SLOT ring, so the file describes the actual slot
+/// header — every line is generated from the `TraceRecord` layout
+/// (`core::mem::offset_of!` / `size_of`, so the description cannot
+/// drift from the struct), in the reference's exact line grammar:
+/// `\tfield: <type> <name>;\toffset:<o>;\tsize:<s>;\tsigned:<b>;\n`.
+///
+/// Delta vs the reference (honest, documented): no commit/overwrite
+/// split — Rux records are whole-slot writes under the ring's seqlock
+/// discipline (INV-TRACERING-2), so there is no partial-commit word to
+/// describe; `data` corresponds to the whole fixed 128-byte slot.
+pub fn header_page() -> String {
+    let mut out = String::with_capacity(512);
+    let mut line = |out: &mut String, ty: &str, name: &str, off: usize, size: usize, signed: bool| {
+        out.push_str("\tfield: ");
+        out.push_str(ty);
+        out.push(' ');
+        out.push_str(name);
+        out.push_str(";\toffset:");
+        push_usize(out, off);
+        out.push_str(";\tsize:");
+        push_usize(out, size);
+        out.push_str(";\tsigned:");
+        out.push_str(if signed { "1" } else { "0" });
+        out.push_str(";\n");
+    };
+    line(&mut out, "u64", "seq", core::mem::offset_of!(TraceRecord, seq), core::mem::size_of::<u64>(), false);
+    line(&mut out, "u64", "timestamp", core::mem::offset_of!(TraceRecord, ts_ns), core::mem::size_of::<u64>(), false);
+    line(&mut out, "u32", "pid", core::mem::offset_of!(TraceRecord, pid), core::mem::size_of::<u32>(), false);
+    line(&mut out, "u16", "cpu", core::mem::offset_of!(TraceRecord, cpu), core::mem::size_of::<u16>(), false);
+    line(&mut out, "u16", "event_id", core::mem::offset_of!(TraceRecord, event_id), core::mem::size_of::<u16>(), false);
+    line(&mut out, "char[5]", "flags", core::mem::offset_of!(TraceRecord, flags), 5, false);
+    line(&mut out, "char[16]", "comm", core::mem::offset_of!(TraceRecord, comm), 16, false);
+    line(&mut out, "u64[10]", "args", core::mem::offset_of!(TraceRecord, args), core::mem::size_of::<[u64; TRACE_ARGS]>(), false);
+    out
+}
+
+/// Decimal push helper for the header_page lines (no allocation).
+fn push_usize(out: &mut String, mut v: usize) {
+    let mut buf = [0u8; 20];
+    let mut n = 0;
+    if v == 0 {
+        buf[0] = b'0';
+        n = 1;
+    }
+    while v > 0 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in (0..n).rev() {
+        out.push(buf[i] as char);
+    }
+}
+
 /// One buffer's size in KiB -> capacity in records (TraceRecord is
 /// 128 bytes, so exactly 8 records per KiB; the arithmetic below
 /// asserts it).

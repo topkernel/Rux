@@ -171,9 +171,13 @@ main() {
             # minicov's C runtime must match the kernel's RISC-V FP ABI
             # (clang's triple default disagrees with rustc's lp64d objects).
             export CFLAGS="${CFLAGS:-} -march=rv64gc -mabi=lp64d"
-            ensure_kernel "${PLATFORM},unit-test,cov-dump" true
+            ensure_kernel "${PLATFORM},unit-test,cov-dump,debug-dlspin" true
         else
-            ensure_kernel "${PLATFORM},unit-test" true
+            # debug-dlspin: the dlspin unit tests (tests/dlspin.rs) exercise
+            # the last-gasp bundle, which is compile-out class since the
+            # release-gate consolidation — the test kernel carries it the
+            # same way the DEBUG=1 profile does.
+            ensure_kernel "${PLATFORM},unit-test,debug-dlspin" true
         fi
         # Bounded run + self-cleanup (test-infra fix, 2026-10-28): the
         # kernel prints its suite verdict and halts, but nothing wires

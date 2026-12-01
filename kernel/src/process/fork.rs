@@ -183,7 +183,10 @@ fn copy_thread(task: &mut Task, args: &CloneArgs, parent_regs: &PtRegs) -> Optio
         }
         #[cfg(feature = "x86_64")]
         {
-            regs.orig_rax = 0;
+            // orig_ax = -1: the reference's copy_thread marks a fresh
+            // frame "not in a syscall" (the slot is the /proc/[pid]/
+            // syscall nr source; 0 would read as syscall 0).
+            regs.orig_rax = u64::MAX;
         }
 
         // Mark the frame user-mode so the child returns to user mode

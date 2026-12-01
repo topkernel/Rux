@@ -74,6 +74,18 @@ debug-trace-all = []
 # Compiled OUT of release builds (the DEBUG-gate discipline); the
 # DEBUG=1 profile arms it.
 debug-active = []
+# Spinlock-deadlock last-gasp bundle (D-31, debug-dlspin lane): holder
+# peek, all-CPU stack twin, spinpanic escalation on the deadlock warn
+# path. Compiled OUT of release builds (the DEBUG-gate discipline; the
+# 2026-11-29 directive: nm-verified zero dlspin symbols in release); the
+# DEBUG=1 profile arms it and the spinpanic=/spindeadlock= cmdline flags
+# stay the second-stage arm.
+debug-dlspin = []
+# Boot-window tick sampler (oh-dbg lane): kernel-side perf.data recording
+# under the perfsample=<seconds> cmdline window. Compiled OUT of release
+# builds (the DEBUG-gate discipline; nm-verified zero bootsample symbols
+# in release); the DEBUG=1 profile arms it, the window stays explicit.
+debug-bootsample = []
 
 [[bin]]
 name = "rux"
