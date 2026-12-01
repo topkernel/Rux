@@ -1223,3 +1223,78 @@ reference's C implementation cannot express:
   gate_unsafe_mainline rc=0 (the two new unsafe items are the floor
   thunk + the REMOTE-BT PtRegs slots, INV-ARCH-TRAP-77 /
   INV-ARCH-IPI-25).
+
+## V. Every panic self-names its reliable call chain in-boot: one validated walk, per-arch saved-pair layouts pinned against disassembly, and return-address boundary semantics (panic-chain lane, 2026-12-01, evidence-backed)
+
+**The design**: the reference bar for a die path — print the pc, walk
+the stack RELIABLY (each frame validated: kernel-text range + symbol
+resolution, unreliable frames marked "?" and the walk stops) — as ONE
+implementation consumed by every splat path, with the two semantics a
+C unwinder gets wrong-by-default expressed in the type system and the
+symbol table:
+
+1. **Per-arch saved-pair layouts pinned against the compiled
+   prologues, not memory**: riscv64's frame pointer tops a frame whose
+   saved pair sits BELOW it (`sd ra,N-8(sp); sd s0,N-16(sp)`) while
+   x86_64/aarch64 keep it AT/above (`[fp]`=caller fp, `[fp+8]`=ra).
+   The old arch-generic [fp]/[fp+8] body ran the x86 shape on riscv —
+   reading two words of the CALLER'S frame — which is exactly the
+   "second slot is a .rodata data word" bug class: a spilled
+   format-string pointer passed the plausibility gate and the walk
+   chased data (every riscv panic scene had zero caller information
+   and went to gdb). The fix lives in the one audited edge
+   (forensics_edges::unwind_frame_raw) with the disassembled-prologue
+   derivation in its doc comment.
+2. **Return addresses are not pcs** (ksyms::lookup_ra): a ra at a
+   function boundary — the tail-region `call` shape panic/warn glue
+   produces constantly — belongs to the PREDECESSOR, not to the
+   neighbor symbol owning the next address (shape 1: ra ==
+   next-symbol start with a contiguous sized predecessor), and a ra
+   past a sized function's end is the floor function's, not a gap
+   (shape 2: the old pc-semantic lookup returned None there, and the
+   validated walk marked the frame "?" and STOPPED — x86 traces died
+   after one glue frame). Plain lookup keeps execution-pc semantics.
+3. **Validated mark-and-stop walk** (backtrace::walk_frames_validated):
+   fp non-zero, 8-aligned, readable kernel memory
+   (memwatch::kernel_va_readable — the bounded image+linear-map
+   predicate), strictly ascending; ra must be kernel text AND
+   resolve in the ksyms table; the first unreliable frame is recorded
+   (prints "?") and the walk stops. One engine, called from the panic
+   handler, oops, both KERNPANIC pfault paths (allocation-free raw
+   sink, from the INTERRUPTED frame's fp), WARN/BUG, softlockup's
+   interrupted-context chain, REMOTE-BT's IPI-side capture and the
+   alloc-throw rawframes line — no per-path divergent walkers left.
+4. **A chain printer must not be able to panic**: the raw hex helper's
+   first draft tripped `v >> 64` on a zero value and panicked INSIDE
+   the drill — bounded shifts, `?` on unresolved, no allocation, no
+   fmt machinery on the raw paths.
+5. **The report is on the wire when the line is written**:
+   ConsoleWriter flushes per line (the old 128-byte staging + Drop
+   flush lost the entire tail of a report when the machine wedged
+   mid-print — observed live: report died mid-message, the CSR dump,
+   register dump and the whole named Call Trace never reached the
+   serial line), and the panic handler stops the other CPUs BEFORE
+   the first report byte (the "send first, print second" reorder was
+   defeated by the deferred flushing — bytes actually hit the UART
+   mid-IPI and interleave-garbled against concurrent boot prints).
+
+**Measured evidence** (the acceptance bar: on ONE boot per arch, three
+synthetic panics each print the COMPLETE named chain in-boot, zero
+gdb — debug/panicdrill.rs shapes, driver scripts/test/panicchain_boot.py):
+- x86_64 KVM: deep (dbg_pd_a→b→c→d→panic) — trace names all four drill
+  frames + drill_thread + fork glue (run/panicchain-x86_64-deep.log);
+  epoll/khungtaskd shape — kthread→snapshot→interest named
+  (run/panicchain-x86_64-epoll.log); free_pages-reject shape — the
+  reject line's own allocation-free chain AND the panic trace both name
+  release_page_frame←put_driver (run/panicchain-x86_64-put.log).
+- riscv64 TCG: the same three shapes, complete named chains
+  (run/panicchain-riscv64-{deep,epoll,put}.log) — the arch whose panic
+  scenes previously had zero caller information ("the test that has
+  never passed").
+- dlspin ABBA proof re-run green (run/dlspin-proof-riscv64.log:
+  DEADLOCK warn, holder/waiter chains named, last-gasp complete);
+  grqwedge drill green on x86 KVM DEBUG=1 (run/grqwedge-drill-x86.log:
+  DEADLOCK + GRQ-CRIME-SCENE + holder naming).
+- Gates: triple-arch build rc=0; make test green (private rootfs);
+  gate_unsafe_mainline rc=0 (the walk's only unsafe stays in the
+  audited debug edges, INV-FOR-2 layout notes updated).

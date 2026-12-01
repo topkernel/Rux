@@ -186,6 +186,78 @@ pub fn lookup(pc: u64) -> Option<(&'static str, u64, u64)> {
     Some((name, addr, size))
 }
 
+/// Binary search: the index of the last symbol whose address is
+/// `<= pc`, or None when pc falls before every symbol.
+fn floor_index(pc: u64) -> Option<usize> {
+    if !table_valid() {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = INDEX.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if INDEX[mid].1 <= pc {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        None
+    } else {
+        Some(lo - 1)
+    }
+}
+
+/// Find the symbol a RETURN ADDRESS belongs to.
+///
+/// Return addresses differ from execution pcs in exactly two shapes,
+/// both the classic tail-region call (the `call` instruction is the
+/// last thing in a function, so the ra sits at/past its very end) —
+/// the shape panic/warn glue produces constantly:
+///
+/// 1. ra == the START of a symbol G whose predecessor F ends exactly
+///    there (contiguous, both sized): the ra belongs to F, not to the
+///    neighbor that merely owns the next address. Plain [`lookup`]
+///    would print "G+0x0" (observed live on the riscv drill boot: glue
+///    frames as core::fmt::num::exp_u128+0x0 instead of
+///    core::panicking::panic_fmt+0x22).
+/// 2. ra past a sized function's end, in the nm-table gap: [`lookup`]
+///    returns None (the pc >= addr+size gap rule) and the frame prints
+///    "?" and the walk stops (observed live on the x86_64 drill boot:
+///    frame 1 "?" at panic_fmt+0x2c, trace truncated after one frame).
+///    The ra belongs to the floor function.
+///
+/// Plain [`lookup`] stays the execution-pc semantic (a pc == symbol
+/// start IS that function; a pc in a gap is in no known function).
+pub fn lookup_ra(pc: u64) -> Option<(&'static str, u64, u64)> {
+    let idx = floor_index(pc)?;
+    let (_off, addr, size, _typ) = INDEX[idx];
+    if size > 0 {
+        if pc == addr && idx > 0 {
+            let (_, paddr, psize, _ptyp) = INDEX[idx - 1];
+            if psize > 0 && paddr.checked_add(psize) == Some(pc) {
+                // shape 1: the predecessor's tail-region call
+                return Some((name_at(idx - 1), paddr, psize));
+            }
+        }
+        // inside the range, one past its end, or in the padding gap —
+        // shape 2: return-address semantics, the floor function owns it
+        return Some((name_at(idx), addr, size));
+    }
+    // size-0 floor (an assembly marker label): the owning function is
+    // the nearest SIZED symbol below; bounded walk, then fall back.
+    let mut k = idx;
+    while k > 0 {
+        k -= 1;
+        let (_, a2, s2, _t2) = INDEX[k];
+        if s2 > 0 {
+            return Some((name_at(k), a2, s2));
+        }
+    }
+    lookup(pc)
+}
+
 /// Linux-style symbol rendering: `func+0x1a/0x40`.
 ///
 /// Linux prints the function name, the offset into it and the function
