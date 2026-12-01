@@ -10569,6 +10569,17 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
             if t.ti_flags() & TaskFlags::PF_EXITING.bits() != 0 {
                 return;
             }
+            // K1 guard (2026-11-30 stress round): a task whose kernel
+            // stack is already freed (kernel_stack == None after the
+            // exit path's deferred release) has NO execution context —
+            // relinking it puts a phantom on the runqueue whose next
+            // resume writes into pages the buddy re-handed (observed:
+            // the CPU-1 idle-jump panic, 8/16 wedged under 16-way
+            // monkey). The orphan-adoption fix routes these to init's
+            // dead_threads; this screen is the defense-in-depth twin.
+            if t.get_kernel_stack().is_none() {
+                return;
+            }
             // Pin against a concurrent exit freeing the page between this
             // walk and the GRQ re-verify below (same discipline as
             // idle_heal_own_slot). The candidate table stores raw

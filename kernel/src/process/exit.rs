@@ -2278,6 +2278,31 @@ pub fn do_exit(exit_code: i32) -> ! {
             if !leader.is_null() {
                 // SAFETY: the leader is alive; the list is lock-guarded.
                 crate::process::edges::borrow_task(leader).dead_threads.lock().push(cur as *mut Task);
+            } else {
+                // ORPHAN-THREAD ADOPTION (K1, 2026-11-30 stress round):
+                // leader is null (already released — we are the orphaned
+                // last member). The old code parked NOWHERE: no list ever
+                // carried this Task, sweep_dead_threads had no trigger,
+                // and the Task stayed parked with (a) its kernel_stack
+                // unfreed (128KB leaked per orphan) and (b) its
+                // running_on_cpu claim UNCLEARED — the orphan-watch then
+                // reported LIVECLAIM on the structurally-live claim,
+                // PHANTOM-RELINK re-linked the dead task onto a runqueue,
+                // and its resume clobbered the freshly-allocated idle
+                // stack (the K1 idle-jump panic, 16-way monkey 8/16).
+                // Adopt onto init's dead_threads: init lives to shutdown,
+                // and every later thread exit opportunistically sweeps
+                // init's list (the same adoption symmetry as
+                // reparent_children_to_init above).
+                // crate::process::find_task_by_pid returns Option<&'static
+                // mut Task> (safe aliasing through the slot table; pid 1
+                // lives until shutdown — same contract as
+                // reparent_children_to_init).
+                if let Some(init_ref) = crate::process::find_task_by_pid(1) {
+                    init_ref.dead_threads.lock().push(cur as *mut Task);
+                }
+                // init absent (early boot): leak as before — nothing
+                // below frees it either way.
             }
 
             // Leave the ring (decrements the leader's nr_threads) — AFTER
