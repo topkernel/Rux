@@ -478,10 +478,16 @@ fn print_budget_ok() -> bool {
 
 /// sc108 gate for wake-probe console output (see check_picked). The
 /// old cmdline silencer was deleted with the OH hunt-print family;
-/// these prints now fire only on census-armed boots (the reshape lane
-/// converts them to ring records).
+/// these prints fire only on census-armed boots (rux:wwcensus armed —
+/// the same gate the 1 Hz heartbeat applies). This was `true`
+/// unconditionally for a window (the audit's G3: the comment claimed the
+/// census gate but the code let the 87 us/byte UART lines fire on ANY
+/// boot that produced a >1 s strand); the release-gate consolidation
+/// restores the gate the counters' Tier-1 band already carries. The
+/// strand counters keep running on every boot (the census band); only
+/// the print paths are census-gated.
 fn probe_prints_on() -> bool {
-    true
+    crate::trace::EVENT_WWCENSUS.armed()
 }
 
 fn ww_msg(msg: &[u8]) {

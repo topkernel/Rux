@@ -25,6 +25,10 @@
 //! bug!()                    // Unconditional fatal BUG
 //! ```
 
+/// Boot-window tick sampler (debug-bootsample feature — compile-out class of
+/// the release-gate consolidation; the DEBUG=1 profile arms it, the
+/// perfsample=<seconds> cmdline window stays explicit).
+#[cfg(feature = "debug-bootsample")]
 pub mod bootsample;
 pub mod mmforensics;
 pub mod taint;
@@ -125,6 +129,10 @@ pub mod cctx;
 /// Spinlock-deadlock last-gasp bundle (D-31, debug-dlspin lane): inline
 /// symbolization + cross-CPU holder peek + all-CPU stack twin +
 /// spinpanic escalation on the 100M-spin deadlock warn path.
+/// Compile-out class (debug-dlspin feature) of the release-gate
+/// consolidation: release builds carry none of it; the DEBUG=1 profile
+/// arms it and spinpanic=/spindeadlock= stay the second-stage arm.
+#[cfg(feature = "debug-dlspin")]
 pub mod dlspin;
 
 /// Initialize the DFX subsystem.
@@ -139,9 +147,19 @@ pub fn init() {
     // oops=panic seeds panic_on_oops (the sysctl can flip it later).
     oops::init_from_cmdline();
     // spinpanic=/spindeadlock= (D-31): spinlock-deadlock last-gasp boot
-    // policy (standalone boot params, oops=/forkprof= pattern).
+    // policy (standalone boot params, oops=/forkprof= pattern). The whole
+    // bundle is compile-out class (debug-dlspin feature): release builds
+    // carry none of it.
+    #[cfg(feature = "debug-dlspin")]
     dlspin::init_from_cmdline();
-    softlockup::init();
+    // softlockup detector (boot-start class, config::DEBUG_SOFTLOCKUP —
+    // release default OFF per the 2026-11-29 directive; DEBUG=1 starts it).
+    // The R57 CPU-liveness table (touch/last_touch_ns/cpu_irq_frozen_ms)
+    // feeding the scheduler's slot-capture steal runs UNCONDITIONALLY —
+    // check() refreshes it ahead of the ENABLED gate.
+    if crate::config::DEBUG_SOFTLOCKUP {
+        softlockup::init();
+    }
     // hung_task detector is deferred — it requires kthread infrastructure
     // that may not be fully ready during early boot. Enable after testing.
     // hung_task::init();

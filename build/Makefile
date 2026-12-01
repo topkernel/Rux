@@ -73,21 +73,47 @@ LOCKOWNER_FEAT := $(if $(LOCKOWNER),$(comma)dfx-lock-owner,)
 #                    (user directive 2026-11-28: a debug boot localizes
 #                    with zero flags). Release keeps the reference's
 #                    events-off default.
-#
-# Runtime facilities need no flag and are always compiled: tracefs + 109
-# tracepoints, khungtaskd, softlockup, kallsyms symbolization, sysrq,
-# schedstats (sysctl), pstore, oops/taint. Deliberately NOT in the
-# profile: dfx-futex-trace (one uart line per futex op — a flood class
-# that contaminates measurement and log-reading; enable it alone when
-# hunting a specific futex-protocol bug), cov-dump (coverage vehicle, needs
-# -C instrument-coverage), dfx-aa64-uaccess-selftest (aarch64 bring-up).
 #   debug-active     the ACTIVE instrumentation layer (dbg-active lane
 #                    2026-11-29): kprobes/kretprobes via tracefs
 #                    kprobe_events + the ftrace function/function_graph
-#                    tracers. Disarmed cost at call sites is zero (no
-#                    probe = no patched byte); the layer compiles OUT of
-#                    release builds per the DEBUG-gate discipline.
-DEBUG_FEAT := $(if $(DEBUG),$(comma)dfx-lock-owner$(comma)dfx-taskdump-bt$(comma)dfx-grq-wedge$(comma)debug-trace-all$(comma)debug-active,)
+#                    tracers + the bugdrill synthetic-bug target.
+#                    Disarmed cost at call sites is zero (no probe = no
+#                    patched byte); the layer compiles OUT of release
+#                    builds per the DEBUG-gate discipline.
+#   debug-dlspin     the spinlock-deadlock last-gasp bundle (holder peek,
+#                    all-CPU stack twin, spinpanic escalation). The
+#                    spinpanic=/spindeadlock= cmdline flags stay the
+#                    second-stage arm — DEBUG=1 compiles the bundle in,
+#                    it does not change panic policy by itself.
+#   debug-bootsample the boot-window tick sampler (kernel/src/debug/
+#                    bootsample.rs). DEBUG=1 compiles it in; the
+#                    perfsample=<seconds> window stays explicit so a debug
+#                    boot never auto-writes /data/perf.data.
+#   dfx-aa64-uaccess-selftest  the aarch64 bring-up uaccess fault-
+#                    containment probe. Its only consumers are aarch64
+#                    debug-class boots, so the debug profile arms it
+#                    (inert on x86_64/riscv64 — the code is
+#                    cfg(all(feature="aarch64", this-feature))).
+#
+# Runtime facilities (boot-start class) flip via the same flag: DEBUG=1
+# exports RUX_DEBUG_PROFILE=1 to kernel/build.rs, which overrides the
+# Kernel.toml [features] enable_debug_* defaults to ON — khungtaskd,
+# softlockup detector and the schedstats boot default all start. Release
+# builds keep them off (2026-11-29 directive: release defaults all-off).
+# Always compiled, measured-zero class (the directive's exemption, each
+# with its merge-gate band in debug-alignment.md §1.7): the trace event
+# sites (armed() default false), kallsyms symbolization, sysrq, pstore,
+# oops/taint, and the merge-gate instruments (syscost, fsw, cctx, ...).
+# Deliberately NOT in the profile: dfx-futex-trace (one uart line per
+# futex op — a flood class that contaminates measurement and log-reading;
+# enable it alone when hunting a specific futex-protocol bug), cov-dump
+# (coverage vehicle, needs -C instrument-coverage).
+DEBUG_FEAT := $(if $(DEBUG),$(comma)dfx-lock-owner$(comma)dfx-taskdump-bt$(comma)dfx-grq-wedge$(comma)debug-trace-all$(comma)debug-active$(comma)debug-dlspin$(comma)debug-bootsample$(comma)dfx-aa64-uaccess-selftest,)
+# Exported to kernel/build.rs: flips every Kernel.toml enable_debug_*
+# runtime-start default to ON (khungtaskd / softlockup / schedstats boot
+# defaults). rerun-if-env-changed is declared, so DEBUG=1 <-> release
+# flips rebuild config.rs correctly.
+RUX_DEBUG_PROFILE_ENV := $(if $(DEBUG),RUX_DEBUG_PROFILE=1,)
 ifeq ($(PLATFORM),x86_64)
 CARGO_TARGET := x86_64-unknown-none
 CARGO_FEATURE_FLAGS := --no-default-features --features x86_64$(LOCKOWNER_FEAT)$(DEBUG_FEAT)
@@ -113,9 +139,9 @@ endif
 # Build kernel (per active configuration)
 build:
 	@echo "Building Rux kernel (platform=$(PLATFORM))..."
-	@cd $(PROJECT_ROOT) && cargo build --target $(CARGO_TARGET) $(CARGO_FEATURE_FLAGS)
+	@cd $(PROJECT_ROOT) && $(RUX_DEBUG_PROFILE_ENV) cargo build --target $(CARGO_TARGET) $(CARGO_FEATURE_FLAGS)
 	@cd $(PROJECT_ROOT) && python3 build/gen-ksyms.py $(KERNEL_BIN) $(CARGO_TARGET) kernel/src/debug/ksyms_generated.rs
-	@cd $(PROJECT_ROOT) && cargo build --target $(CARGO_TARGET) $(CARGO_FEATURE_FLAGS)
+	@cd $(PROJECT_ROOT) && $(RUX_DEBUG_PROFILE_ENV) cargo build --target $(CARGO_TARGET) $(CARGO_FEATURE_FLAGS)
 ifeq ($(PLATFORM),x86_64)
 	@cd $(PROJECT_ROOT) && python3 build/mkbzimage.py $(KERNEL_BIN) $(PROJECT_ROOT)/target/$(CARGO_TARGET)/debug/bzImage
 endif
