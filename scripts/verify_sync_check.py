@@ -203,6 +203,11 @@ def normalize(text):
     # pub(crate) -> pub
     text = re.sub(r'pub\(crate\)\s+', 'pub ', text)
 
+    # Visibility is not algorithm: strip `pub` before fn uniformly on both
+    # sides so a mirror that exposes a helper publicly (or vice versa) does
+    # not read as an algorithm divergence.
+    text = re.sub(r'\bpub\s+fn\b', 'fn', text)
+
     # Collapse multiple blank lines
     text = re.sub(r'\n{2,}', '\n', text)
 
@@ -266,6 +271,11 @@ MAPPINGS = [
         "type": "RawSpinlock",
         "compare": ["try_lock", "unlock", "is_locked"],
         "skip": ["lock", "new"],  # lock has deadlock warn stripped by design
+        # the kernel side routes the stamp through the sync edges module;
+        # the mirror holds the same function as a local fn
+        "transforms": [
+            (r'crate::sync::edges::caller_return_address', 'caller_return_address'),
+        ],
     },
     {
         # S-1 model-checking pilot: the extracted SleepMutex handoff
