@@ -788,6 +788,22 @@ pub fn generate_syscall(pid: u64) -> Vec<u8> {
             regs.rip,
         )
     };
+    #[cfg(feature = "aarch64")]
+    let (nr, args, sp, pc) = {
+        // syscallno (x8) is only meaningful on SVC frames; the ESR EC
+        // field distinguishes them (0x15 = SVC from AArch64) the way the
+        // reference's arm64 syscall_get_nr consumers do. Non-SVC frames
+        // report the -1 row (the reference's arm64 entry also leaves
+        // syscallno stale otherwise).
+        let esr_ec = (regs.esr >> 26) & 0x3f;
+        let in_syscall = esr_ec == 0x15 && regs.user_mode();
+        (
+            if in_syscall { regs.syscall_nr() } else { -1 },
+            regs.syscall_args(),
+            regs.sp,
+            regs.pc,
+        )
+    };
 
     let mut out = alloc::string::String::new();
     if nr < 0 {
