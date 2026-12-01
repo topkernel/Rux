@@ -237,7 +237,7 @@ pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
                         j,
                         n,
                         n - last,
-                        regs.orig_rax as i64
+                        syscall_get_nr(regs) as i64
                     );
                     for &c in s.as_bytes() {
                         scput(c);
