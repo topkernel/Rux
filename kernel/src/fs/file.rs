@@ -1270,7 +1270,44 @@ impl FdTable {
         }
         // The slot now owns one reference (published with Release so the
         // File's fields are visible to lock-free readers' Acquire loads).
-        self.slots[fd].0.store(Arc::into_raw(file) as *mut File, Ordering::Release);
+        let installed_raw = Arc::into_raw(file.clone()) as *mut File;
+        let file_id_snapshot = file.file_id;
+        drop(file);
+        let installed = installed_raw;
+        // childhang lane: the bench child's fd3 slot was rewritten
+        // post-fork to another File (FORK-FD3 proved the copy correct).
+        // Log every low-fd install with its owning table for bench-era
+        // tasks (budget 16) — a misdirected install names itself here.
+        {
+            static INSL_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            if INSL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 && fd < 16 {
+                if let Some(t) = crate::sched::current() {
+                    let comm = t.comm_str();
+                    if alloc::string::ToString::to_string(&comm).starts_with("lat_")
+                        || t.pid() == 1
+                        || (t.pid() >= 300 && t.pid() < 320)
+                    {
+                        use crate::console::putchar_no_lock as iput;
+                        let mut s = alloc::string::String::new();
+                        use core::fmt::Write;
+                        let _ = write!(
+                            s,
+                            "FD-INSTALL pid={} table={:#x} fd={} file={:#x} fid={}\n",
+                            t.pid(),
+                            self as *const _ as usize,
+                            fd,
+                            installed as usize,
+                            file_id_snapshot
+                        );
+                        for &c in s.as_bytes() {
+                            iput(c);
+                        }
+                    }
+                }
+            }
+        }
+        self.slots[fd].0.store(installed, Ordering::Release);
         // Clear any stale CLOEXEC bit from a previous occupant of this fd
         // number (regression round 5, MED: closed CLOEXEC fds leaked the
         // bit to the next file that reused the number).
@@ -1575,7 +1612,42 @@ impl FdTable {
             let dup_arc = crate::fs::edges::arc_take(src);
             // SAFETY: the swap takes the previous occupant's reference out
             // atomically (single-word, no torn window for readers).
-            let prev = self.slots[newfd].0.swap(Arc::into_raw(dup_arc) as *mut File, Ordering::Release);
+            let dup_raw = Arc::into_raw(dup_arc) as *mut File;
+            // childhang lane: the runner's fork-child dup2s its pfd pipe
+            // onto fd1/fd2 right before execve — log the atomic dup2
+            // installs for the bench-era tasks (budget 16, low fds).
+            {
+                static DUP2_N: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if DUP2_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16
+                    && newfd < 16
+                {
+                    if let Some(t) = crate::sched::current() {
+                        let comm = t.comm_str();
+                        if alloc::string::ToString::to_string(&comm).starts_with("lat_")
+                            || t.pid() == 1
+                            || (t.pid() >= 300 && t.pid() < 320)
+                        {
+                            use crate::console::putchar_no_lock as dput;
+                            let mut s = alloc::string::String::new();
+                            use core::fmt::Write;
+                            let _ = write!(
+                                s,
+                                "FD-DUP2 pid={} table={:#x} oldfd={} newfd={} file={:#x}\n",
+                                t.pid(),
+                                self as *const _ as usize,
+                                oldfd,
+                                newfd,
+                                dup_raw as usize
+                            );
+                            for &c in s.as_bytes() {
+                                dput(c);
+                            }
+                        }
+                    }
+                }
+            }
+            let prev = self.slots[newfd].0.swap(dup_raw, Ordering::Release);
             // dup2 clears FD_CLOEXEC on the new descriptor (POSIX);
             // install_fd already cleared the stale bit only when the slot
             // was empty, so clear it here unconditionally.
