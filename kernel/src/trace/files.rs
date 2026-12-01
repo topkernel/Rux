@@ -673,10 +673,15 @@ pub fn init_from_cmdline() {
             if name.is_empty() {
                 continue;
             }
+            #[cfg(feature = "debug-active")]
             if trace::ftrace::set_tracer(name) == 0 {
                 picked += 1;
             } else {
                 crate::println!("[trace] ftrace=: no such tracer '{}'", name);
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                let _ = name;
             }
         }
         if picked > 0 {
@@ -775,7 +780,16 @@ fn register_active_files() {
     tracefs::create_file(
         &format!("{}/available_filter_functions", TRACING_DIR),
         0o444,
-        || trace::ftrace::available_filter_functions().into_bytes(),
+        || {
+            #[cfg(feature = "debug-active")]
+            {
+                trace::ftrace::available_filter_functions().into_bytes()
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                alloc::vec::Vec::new()
+            }
+        },
         None::<fn(&[u8]) -> i32>,
     );
     tracefs::create_file(
@@ -784,7 +798,14 @@ fn register_active_files() {
         || glob_list_text(trace::ftrace_filter_globs_path()),
         Some(|buf: &[u8]| {
             let globs = parse_glob_lines(buf);
-            trace::ftrace::set_filter(&globs);
+            #[cfg(feature = "debug-active")]
+            {
+                trace::ftrace::set_filter(&globs);
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                let _ = &globs;
+            }
             0
         }),
     );
@@ -794,7 +815,14 @@ fn register_active_files() {
         || glob_list_text(trace::ftrace_notrace_globs_path()),
         Some(|buf: &[u8]| {
             let globs = parse_glob_lines(buf);
-            trace::ftrace::set_notrace(&globs);
+            #[cfg(feature = "debug-active")]
+            {
+                trace::ftrace::set_notrace(&globs);
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                let _ = &globs;
+            }
             0
         }),
     );
