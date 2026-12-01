@@ -10774,10 +10774,24 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
                     let q_claim = (q >> 32) as i32;
                     if q_oncpu || q_claim != -1 {
                         if switch_owner_maybe_live(task) {
+                            // K1-b (2026-12-02, 16-way monkey serial panics):
+                            // this arm previously gated ONLY the release and
+                            // fell through to the insert below — the sweep
+                            // LINKED a task whose owner may still be
+                            // mid-switch toward it, the exact move the R87P
+                            // write-up forbids ("the qword clear handed the
+                            // task to a second CPU on the switcher's live
+                            // stack"). A second resume tears the first
+                            // instance's live frames (captured twice:
+                            // epc=ra=0x02ffffff_8044ad28 / _804a756c, a
+                            // saved-ra slot torn between two writers on one
+                            // stack, death right after PHANTOM-RELINK).
+                            // Defer the WHOLE rescue: the next 1 Hz round
+                            // re-adjudicates with fresh marker/claim data.
                             report_release_gated(task, "switchin-dead");
-                        } else {
-                            crate::sched::edges::task_shared(task).release_pick_ownership();
+                            continue;
                         }
+                        crate::sched::edges::task_shared(task).release_pick_ownership();
                     }
                 }
                 if linked {
