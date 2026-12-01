@@ -153,6 +153,9 @@ pub struct TcpCongestion {
     pub state: TcpCongState,
     pub dup_ack_count: u32,
     pub recover_seq: TcpSeq,
+    /// NewReno fast-recovery retransmit cursor (0 = inactive) — mirrors
+    /// the kernel's bigalloc-lane recovery fix.
+    pub recovery_cursor: TcpSeq,
 }
 
 impl TcpCongestion {
@@ -163,6 +166,7 @@ impl TcpCongestion {
             state: TcpCongState::SlowStart,
             dup_ack_count: 0,
             recover_seq: 0,
+            recovery_cursor: 0,
         }
     }
 
@@ -180,6 +184,7 @@ impl TcpCongestion {
             }
             TcpCongState::FastRecovery => {
                 self.state = TcpCongState::CongestionAvoidance;
+                self.recovery_cursor = 0;
             }
         }
     }
@@ -201,6 +206,7 @@ impl TcpCongestion {
         self.cwnd = mss as u32;
         self.state = TcpCongState::SlowStart;
         self.dup_ack_count = 0;
+        self.recovery_cursor = 0;
     }
 
     pub fn reset(&mut self, mss: u16) {
@@ -209,6 +215,7 @@ impl TcpCongestion {
         self.state = TcpCongState::SlowStart;
         self.dup_ack_count = 0;
         self.recover_seq = 0;
+        self.recovery_cursor = 0;
     }
 
     pub fn seq_before(a: TcpSeq, b: TcpSeq) -> bool {

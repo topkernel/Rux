@@ -2850,6 +2850,31 @@ tracepoints! {
         let kind = args[0];
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
+
+    /// rux:chbracket — the silent-child-hang bracket (childhang lane;
+    /// the event IS the gate for the fatal-signal bracket dump). When a
+    /// bench-shaped task (comm prefix "lat_") receives SIGTERM/SIGKILL
+    /// from userspace, the delivery site dumps the victim's exact
+    /// position: task state, trap frame (user rip/rsp/orig_rax), and a
+    /// low-fd snapshot with per-pipe readable counts — the byte-level
+    /// state of the benchmp control pipes at kill time. Budget lives at
+    /// the call site (8/boot); the human splat is serial pr_warn
+    /// because the hang windows die with the boot.
+    EVENT_CHBRACKET / chbracket_fmt / trace_chbracket :
+        "rux", "chbracket", 112,
+    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"BRACKET\" }), REC->kind, REC->pid, REC->a, REC->b",
+    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
+             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
+             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
+    call (kind: u32, pid: u32, a: u64, b: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        let kind = match args[0] {
+            0 => "BRACKET",
+            _ => "?",
+        };
+        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
+    };
 }
 /// The trace_marker pseudo-event. NOT in EVENTS on purpose: a marker
 /// is not an enable-gated tracepoint (the reference records marker
