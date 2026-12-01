@@ -226,17 +226,30 @@ enable_pipe = true
 enable_bpf = true
 # ---------------------------------------------------------------------------
 # Debug feature domain (release-gate consolidation — docs/development/
-# debug-alignment.md §3; user directives 2026-11-19 and 2026-11-29: every
-# debug facility defaults OFF in release builds, ON under DEBUG=1, and the
-# only shipped exemption is the measured-zero-impact class carrying its
-# merge-gate numbers).
+# debug-alignment.md §3; user directives 2026-11-19, 2026-11-29 and
+# 2026-12-01: every debug facility defaults OFF in release builds, debug
+# arming lives in CONFIG — never in boot flags — and the only shipped
+# exemption is the measured-zero-impact class carrying its merge-gate
+# numbers).
 #
-# Effective value = the release default below OR the debug profile
-# (build/Makefile `DEBUG=1`, exported to kernel/build.rs as
-# RUX_DEBUG_PROFILE=1). kernel/build.rs compiles each effective value into
-# kernel/src/config.rs as `DEBUG_<NAME>`.
+# Profiles (the reference's "debug kernel is a different .config"):
+# - RELEASE (default): this file, everything below OFF. `make build`.
+# - DEBUG: `make build DEBUG=1` merges the fragment kernel/configs/
+#   debug.toml (the merge_config.sh analogy) over this file: the working
+#   debug set ON. Cargo-feature compile-out gates are additionally armed
+#   by build/Makefile DEBUG_FEAT in the same build.
+# - DRILL: `make build DRILL=<name>` merges kernel/configs/drill-<name>.toml
+#   on top: exactly one synthetic wedge armed by build. Drill keys stay
+#   OFF in the debug profile — a drill boot is ALWAYS an explicit build
+#   (reference discipline: self-test injectors are CONFIG options,
+#   default n).
+# Resolution order in kernel/build.rs: Kernel.toml -> fragments ->
+# build/.config menuconfig overlay. There is deliberately NO env-var
+# value override; the effective config of every build is visible at
+# runtime via /proc/config.gz.
 #
-# Two gate classes:
+# kernel/build.rs compiles each effective value into kernel/src/config.rs
+# as `DEBUG_<NAME>`. Two gate classes:
 # - compile-out: the matching Cargo feature (kernel/Cargo.toml) removes the
 #   code from release builds; build/Makefile DEBUG_FEAT arms the Cargo side
 #   under DEBUG=1. Release builds contain none of it (nm-verified).
@@ -253,8 +266,10 @@ enable_debug_taskdump_bt = false
 # NOT in the DEBUG=1 arm list (it would contaminate every other
 # instrument's logs); enable it alone when hunting a futex-protocol bug.
 enable_debug_futex_trace = false
-# dfx-grq-wedge: synthetic GRQ wedge injector (grqwedge=1 cmdline arming;
-# inert unless armed even in debug builds).
+# dfx-grq-wedge: synthetic GRQ wedge injector. DEBUG=1 compiles it in
+# but does NOT arm it — the wedge arms only in an explicit
+# `make build DRILL=grq` build (drill-grq.toml flips this key; the
+# Cargo feature compiles the code, the key arms it).
 enable_debug_grq_wedge = false
 # debug-trace-all: arm EVERY trace event and boot with tracing_on=1 (a
 # debug boot localizes with zero flags; release keeps the reference's

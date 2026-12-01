@@ -167,11 +167,17 @@ fn git_dir() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=../Kernel.toml");
     println!("cargo:rerun-if-changed=../build/.config");
-    // The debug-profile override (build/Makefile DEBUG=1 -> RUX_DEBUG_PROFILE=1)
-    // flips every enable_debug_* effective value; the build script must re-run
-    // when the flag appears or disappears or config.rs would keep stale
-    // constants across a DEBUG=1 <-> release flip on an otherwise clean tree.
-    println!("cargo:rerun-if-env-changed=RUX_DEBUG_PROFILE");
+    // Config fragments (the scripts/kconfig/merge_config.sh analogy):
+    // build/Makefile SELECTS which fragment files merge on top of
+    // Kernel.toml (`DEBUG=1` -> kernel/configs/debug.toml,
+    // `DRILL=<name>` -> kernel/configs/drill-<name>.toml) by exporting
+    // RUX_CONFIG_FRAGMENTS. The env var only selects FILES — it never
+    // carries feature values (the reference kernel has no env-var
+    // feature channel either; a debug kernel is a different config
+    // file). config.rs must rebuild when the selection changes or the
+    // DEBUG_* constants go stale across a DEBUG=1 <-> release flip on
+    // an otherwise clean tree.
+    println!("cargo:rerun-if-env-changed=RUX_CONFIG_FRAGMENTS");
 
     // Set build time and rustc version
     let build_time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string();
@@ -215,6 +221,33 @@ fn main() {
     let base_content = fs::read_to_string("../Kernel.toml")
         .expect("Unable to read Kernel.toml");
     let mut config = parse_config(&base_content);
+
+    // Config fragments merge on top of Kernel.toml BEFORE the build/.config
+    // menuconfig overlay (the overlay still wins: it is the user's explicit
+    // per-build state). Comma-separated paths; "kernel/..." paths resolve
+    // against the workspace root, which is how build/Makefile names them.
+    if let Ok(frag_list) = env::var("RUX_CONFIG_FRAGMENTS") {
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        let workspace_root = manifest_dir
+            .parent()
+            .expect("kernel/ manifest dir has no parent")
+            .to_path_buf();
+        for frag in frag_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(frag);
+            let path = if p.is_absolute() { p } else { workspace_root.join(frag) };
+            println!("cargo:rerun-if-changed={}", path.display());
+            let frag_content = fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!(
+                    "config fragment '{}' unreadable: {} (make build DEBUG=1/DRILL=<name> \
+                     selects fragments under kernel/configs/)",
+                    frag, e
+                )
+            });
+            println!("cargo:warning=Merging config fragment {}", frag);
+            let frag_cfg = parse_config(&frag_content);
+            merge_config(&mut config, frag_cfg);
+        }
+    }
 
     if let Ok(overlay_content) = fs::read_to_string("../build/.config") {
         println!("cargo:warning=Overlaying build/.config on Kernel.toml");
@@ -391,41 +424,31 @@ fn generate_config_code(config: &toml::Value) {
             .unwrap_or(default)
     };
 
-    // Debug feature domain (release-gate consolidation): the debug profile
-    // flag comes from build/Makefile (DEBUG=1 -> RUX_DEBUG_PROFILE=1). The
-    // profile overrides every enable_debug_* default to ON (2026-11-29
-    // directive: the debug knob arms ALL debug facilities).
-    let debug_profile = env::var("RUX_DEBUG_PROFILE")
-        .map(|v| v == "1")
-        .unwrap_or(false);
+    // Debug feature domain (release-gate consolidation): values come from
+    // Kernel.toml plus the merged config fragments (kernel/configs/*.toml;
+    // `make build DEBUG=1` merges the debug profile, `DRILL=<name>` a drill
+    // fragment). There is deliberately NO env-var value override — the
+    // reference kernel arms features through config files only.
 
-    // Compile-out-class debug feature: effective = Kernel.toml default OR
-    // the debug profile OR the Cargo feature actually enabled for this
-    // build (so the constant always matches what is compiled in). When the
-    // Kernel.toml default is true but the Cargo feature is absent, warn —
-    // that is a documentation/arm-list drift (the table claims a release
-    // default the build is not honoring).
+    // Compile-out-class debug feature: effective = Kernel.toml/fragment
+    // value OR the Cargo feature actually enabled for this build (so the
+    // constant always matches what is compiled in). When the config value
+    // is true but the Cargo feature is absent, warn — that is a drift
+    // (the config claims a facility the build is not compiling in).
     let debug_feat = |section: &str, key: &str, cargo_feature: &str| -> bool {
         let toml_on = get_bool(section, key, false);
         let cargo_env = format!("CARGO_FEATURE_{}", cargo_feature);
         let cargo_on = env::var_os(&cargo_env).is_some();
-        if toml_on && !cargo_on && !debug_profile {
+        if toml_on && !cargo_on {
             println!(
-                "cargo:warning=Kernel.toml [features] {} = true but the {} \
+                "cargo:warning=[features] {} = true but the {} \
                  Cargo feature is not enabled for this build — the \
                  compile-out gate follows the Cargo feature (docs/development/\
                  debug-alignment.md §3 debug feature domain)",
                 key, cargo_feature
             );
         }
-        toml_on || debug_profile || cargo_on
-    };
-
-    // Runtime-start-class debug facility: effective = Kernel.toml default
-    // OR the debug profile. No Cargo feature involved — the code is always
-    // compiled and the constant is the boot-time start decision.
-    let debug_bool_or_profile = |section: &str, key: &str| -> bool {
-        get_bool(section, key, false) || debug_profile
+        toml_on || cargo_on
     };
 
     let get_str = |section: &str, key: &str, default: &str| -> String {
@@ -897,10 +920,9 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         get_bool("features", "enable_pipe", true),
         get_bool("features", "enable_bpf", true),
         // Debug feature domain (release-gate consolidation). Effective
-        // value = Kernel.toml default OR debug profile (RUX_DEBUG_PROFILE=1
-        // from build/Makefile DEBUG=1); compile-out-class entries
-        // additionally OR their Cargo feature so the constant always
-        // describes what is actually compiled in.
+        // value = Kernel.toml + merged fragments; compile-out-class
+        // entries additionally OR their Cargo feature so the constant
+        // always describes what is actually compiled in.
         debug_feat("features", "enable_debug_lock_owner", "DFX_LOCK_OWNER"),
         debug_feat("features", "enable_debug_taskdump_bt", "DFX_TASKDUMP_BT"),
         debug_feat("features", "enable_debug_futex_trace", "DFX_FUTEX_TRACE"),
@@ -909,9 +931,9 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         debug_feat("features", "enable_debug_active", "DEBUG_ACTIVE"),
         debug_feat("features", "enable_debug_dlspin", "DEBUG_DLSPIN"),
         debug_feat("features", "enable_debug_bootsample", "DEBUG_BOOTSAMPLE"),
-        debug_bool_or_profile("features", "enable_debug_hung_task"),
-        debug_bool_or_profile("features", "enable_debug_softlockup"),
-        debug_bool_or_profile("features", "enable_debug_schedstats"),
+        get_bool("features", "enable_debug_hung_task", false),
+        get_bool("features", "enable_debug_softlockup", false),
+        get_bool("features", "enable_debug_schedstats", false),
         // Mount
         get_str("mount", "ext4_mount_point", "/").as_str(),
         get_bool("mount", "auto_mount_ext4", true),
