@@ -22,6 +22,10 @@ pub mod ipi;
 pub mod process;
 pub mod thread;
 pub mod uaccess;
+/// PAT memtype view (/sys/kernel/debug/x86/pat_memtype_list — the
+/// reference's arch_debugfs_dir file; see pat.rs for the honest scope:
+/// Rux programs no IA32_PAT, the list is the uncached programming set).
+pub mod pat;
 
 use crate::println;
 

@@ -169,6 +169,13 @@ pub fn init() {
     // Publish the tracepoint control surface (tracefs).
     crate::trace::files::register();
 
+    // PAT memtype view (x86_64): /sys/kernel/debug/x86/pat_memtype_list —
+    // the reference's arch_debugfs_dir file, mode 0400 (S_IRUSR). The
+    // list composes the ranges the kernel programs uncached (see
+    // arch/x86_64/pat.rs); Rux programs no IA32_PAT, so no runtime gate.
+    #[cfg(feature = "x86_64")]
+    crate::arch::x86_64::pat::register_debugfs();
+
     // ACTIVE instrumentation (debug-active feature): the debugfs
     // kprobes/{list,blacklist} files (the tracefs kprobe_events + ftrace
     // filter files are published by files::register).

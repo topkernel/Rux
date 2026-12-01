@@ -226,6 +226,69 @@ pub fn write_hung_task_timeout_secs(input: &[u8]) -> i32 {
     }
 }
 
+// ============================================================================
+// kptr_restrict / dmesg_restrict / sysrq (reference names, defaults and
+// semantics — the debug-alignment M7/M25/M26 fills)
+// ============================================================================
+
+/// /proc/sys/kernel/kptr_restrict — kernel-address visibility (default 0):
+/// 0 = real addresses to everyone; 1 = masked unless the reader holds
+/// CAP_SYSLOG; 2 = masked unconditionally. Consumed by /proc/kallsyms
+/// (the %pK formatter joins the same policy when one exists).
+pub fn generate_kptr_restrict() -> Vec<u8> {
+    alloc::format!("{}\n", crate::debug::ksyms::kptr_restrict()).into_bytes()
+}
+
+pub fn write_kptr_restrict(input: &[u8]) -> i32 {
+    match parse_u64(input) {
+        Ok(v @ 0..=2) => {
+            crate::debug::ksyms::set_kptr_restrict(v as u32);
+            0
+        }
+        _ => -(crate::errno::constants::EINVAL as i32),
+    }
+}
+
+/// /proc/sys/kernel/dmesg_restrict — gate unprivileged kernel-log reads
+/// (default 0). With 1: every syslog(2) action, /proc/kmsg opens and
+/// /dev/kmsg reads require CAP_SYSLOG.
+pub fn generate_dmesg_restrict() -> Vec<u8> {
+    alloc::format!(
+        "{}\n",
+        if crate::printk::dmesg_restrict() { 1 } else { 0 }
+    )
+    .into_bytes()
+}
+
+pub fn write_dmesg_restrict(input: &[u8]) -> i32 {
+    match parse_u64(input) {
+        Ok(v @ 0..=1) => {
+            crate::printk::set_dmesg_restrict(v == 1);
+            0
+        }
+        _ => -(crate::errno::constants::EINVAL as i32),
+    }
+}
+
+/// /proc/sys/kernel/sysrq — the SysRq mask (default 1 = enable all, the
+/// mainline CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE). 0 disables every
+/// operation, 1 enables all, any other value is the per-class bitmask
+/// (0x2 loglevel, 0x4 keyboard, 0x8 dumps, 0x10 sync, 0x20 remount,
+/// 0x40 signalling, 0x80 boot, 0x100 nice-RT).
+pub fn generate_sysrq() -> Vec<u8> {
+    alloc::format!("{}\n", crate::fs::procfs::sysrq::mask_value()).into_bytes()
+}
+
+pub fn write_sysrq(input: &[u8]) -> i32 {
+    match parse_u64(input) {
+        Ok(v @ 0..=0x1ff) => {
+            crate::fs::procfs::sysrq::set_mask_value(v as u32);
+            0
+        }
+        _ => -(crate::errno::constants::EINVAL as i32),
+    }
+}
+
 /// /proc/sys/kernel/hung_task_panic — panic instead of reporting when a
 /// hung task is found (default 0 = report only).
 pub fn generate_hung_task_panic() -> Vec<u8> {
