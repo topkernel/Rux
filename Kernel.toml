@@ -280,9 +280,18 @@ enable_debug_trace_all = false
 # the bugdrill synthetic-bug target (/sys/kernel/debug/ruxdbg/bugdrill).
 enable_debug_active = false
 # debug-dlspin: the spinlock-deadlock last-gasp bundle (holder peek,
-# all-CPU stack twin, spinpanic escalation). spinpanic=/spindeadlock=
-# cmdline flags stay the second-stage arm even in debug builds.
+# all-CPU stack twin, spinpanic escalation). DEBUG=1 compiles the bundle
+# in; the panic policy and the synthetic-deadlock drill arm only via the
+# explicit keys below — the profile never changes panic policy.
 enable_debug_dlspin = false
+# Drill: synthetic spinlock deadlock (drives the dlspin detector against
+# a deliberately wedged lock pair after SMP comes up; explicit
+# `make build DRILL=dlspin` build only).
+enable_debug_drill_dlspin = false
+# Deadlock escalation policy: the dlspin deadlock report panics (into
+# pstore) instead of returning. OFF everywhere by default — a panic
+# policy never arms silently.
+enable_debug_dlspin_panic = false
 # debug-bootsample: the boot-window tick sampler (perfsample=<seconds>
 # cmdline window; windowed arming stays explicit — DEBUG=1 arms the code,
 # not a window).

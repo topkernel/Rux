@@ -42,13 +42,17 @@
 //! the unsafe gate stays green.
 //!
 //! Boot parameters (standalone `key=1` params, oops=/forkprof= style —
-//! the bespoke `debug=` switch table is frozen and does not grow):
+//! the bespoke `debug=` switch table is frozen and does not grow).
+//! Arming (config keys, Kernel.toml [features] — the boot flags
+//! `spinpanic=` / `spindeadlock=` were removed with the boot-flag
+//! arming migration, user directive 2026-12-01):
 //!
-//! - `spinpanic=1` — panic (into pstore) on the first detected
-//!   spinlock deadlock. Default off, like the reference's
-//!   softlockup_panic.
-//! - `spindeadlock=1` — drive a SYNTHETIC 2-CPU deadlock after SMP
-//!   comes up: a holder kthread freezes holding the test lock with
+//! - `enable_debug_dlspin_panic` — panic (into pstore) on the first
+//!   detected spinlock deadlock. Default off, like the reference's
+//!   softlockup_panic; no profile arms it.
+//! - `enable_debug_drill_dlspin` — drive a SYNTHETIC 2-CPU deadlock
+//!   after SMP comes up (explicit `make build DRILL=dlspin` build
+//!   only): a holder kthread freezes holding the test lock with
 //!   interrupts disabled, the driving task spins on it, and the
 //!   last-gasp bundle must name both from the log alone. The holder
 //!   releases once the bundle completed (bounded by a 240 s safety
@@ -63,40 +67,37 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::debug::hardconsole::{put_lit, putc, put_dec, put_dec_i, put_hex, put_sym};
 
 // ============================================================================
-// Boot flags
+// Config-armed state
 // ============================================================================
 
-/// `spinpanic=1`: detection escalates to panic (into pstore).
+/// `enable_debug_dlspin_panic`: detection escalates to panic (into
+/// pstore). OFF everywhere by default — a panic policy never arms
+/// silently.
 static SPINPANIC: AtomicBool = AtomicBool::new(false);
 
-/// `spindeadlock=1`: drive the synthetic deadlock after SMP comes up.
+/// `enable_debug_drill_dlspin`: drive the synthetic deadlock after SMP
+/// comes up. Drill key — arms only in an explicit `make build
+/// DRILL=dlspin` build.
 static SPINDEADLOCK_TEST: AtomicBool = AtomicBool::new(false);
 
-/// `spinpanic` live value.
+/// `enable_debug_dlspin_panic` live value.
 #[inline]
 pub fn spinpanic_on() -> bool {
     SPINPANIC.load(Ordering::Acquire)
 }
 
-/// One `key=1|on|true` cmdline flag.
-fn flag_on(key: &str) -> bool {
-    matches!(
-        crate::cmdline::get_param(key).as_deref(),
-        Some("1") | Some("on") | Some("true")
-    )
-}
-
-/// Parse the dlspin boot parameters (debug init). Standalone params on
-/// the oops=/forkprof= pattern — the `debug=` switch table is frozen
-/// (AGENTS.md observability policy) and these are boot policy flags,
-/// not hunt instruments.
-pub fn init_from_cmdline() {
-    if flag_on("spinpanic") {
-        SPINPANIC.store(true, Ordering::Release);
-        crate::pr_info!("debug: spinlock deadlock detection will panic (spinpanic)");
+/// Seed the dlspin arm bits from the CONFIGURATION (debug::init slot).
+/// The `spinpanic=` / `spindeadlock=` boot flags are gone (user
+/// directive 2026-12-01: debug arming lives in the config domain).
+pub fn init() {
+    SPINPANIC.store(crate::config::DEBUG_DLSPIN_PANIC, Ordering::Release);
+    SPINDEADLOCK_TEST.store(crate::config::DEBUG_DRILL_DLSPIN, Ordering::Release);
+    // HOTPATH-PRINT: boot one-shot arm reports.
+    if SPINPANIC.load(Ordering::Acquire) {
+        crate::pr_info!("debug: spinlock deadlock detection will panic (dlspin_panic config)");
     }
-    if flag_on("spindeadlock") {
-        SPINDEADLOCK_TEST.store(true, Ordering::Release);
+    if SPINDEADLOCK_TEST.load(Ordering::Acquire) {
+        crate::pr_info!("debug: dlspin synthetic-deadlock drill armed by config");
     }
 }
 

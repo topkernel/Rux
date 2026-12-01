@@ -161,12 +161,13 @@ pub fn init() {
     mmprof::ensure_dump_thread();
     // oops=panic seeds panic_on_oops (the sysctl can flip it later).
     oops::init_from_cmdline();
-    // spinpanic=/spindeadlock= (D-31): spinlock-deadlock last-gasp boot
-    // policy (standalone boot params, oops=/forkprof= pattern). The whole
-    // bundle is compile-out class (debug-dlspin feature): release builds
-    // carry none of it.
+    // dlspin arm bits seed from the [features] debug domain (D-31):
+    // enable_debug_dlspin_panic (escalation policy, no profile arms it)
+    // and enable_debug_drill_dlspin (explicit DRILL=dlspin builds). The
+    // whole bundle is compile-out class (debug-dlspin feature): release
+    // builds carry none of it.
     #[cfg(feature = "debug-dlspin")]
-    dlspin::init_from_cmdline();
+    dlspin::init();
     // nmi smoke/diag + lockup drills arm from the [features] debug
     // domain (x86_64 module; sysctl /proc/sys/kernel/nmi_watchdog
     // stays the runtime switch).

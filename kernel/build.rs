@@ -795,6 +795,15 @@ pub const DEBUG_ACTIVE: bool = {};
 /// debug-dlspin: spinlock-deadlock last-gasp bundle.
 pub const DEBUG_DLSPIN: bool = {};
 
+/// Drill: synthetic spinlock deadlock driven through the dlspin
+/// detector (explicit DRILL=dlspin build only; needs the dlspin bundle
+/// compiled in).
+pub const DEBUG_DRILL_DLSPIN: bool = {};
+
+/// Deadlock escalation policy: the dlspin deadlock report panics (into
+/// pstore) instead of returning. Never armed by a profile.
+pub const DEBUG_DLSPIN_PANIC: bool = {};
+
 /// debug-bootsample: boot-window tick sampler (cmdline perfsample=<s>).
 pub const DEBUG_BOOTSAMPLE: bool = {};
 
@@ -1015,6 +1024,8 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         debug_feat("features", "enable_debug_trace_all", "DEBUG_TRACE_ALL"),
         debug_feat("features", "enable_debug_active", "DEBUG_ACTIVE"),
         debug_feat("features", "enable_debug_dlspin", "DEBUG_DLSPIN"),
+        get_bool("features", "enable_debug_drill_dlspin", false),
+        get_bool("features", "enable_debug_dlspin_panic", false),
         debug_feat("features", "enable_debug_bootsample", "DEBUG_BOOTSAMPLE"),
         get_bool("features", "enable_debug_hung_task", false),
         get_bool("features", "enable_debug_softlockup", false),
