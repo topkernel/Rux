@@ -787,17 +787,21 @@ pub fn do_clone(args: CloneArgs) -> Result<Pid, i32> {
                         use core::fmt::Write;
                         let p3 = current
                             .try_fdtable()
-                            .and_then(|t| t.get_file_borrow(3))
-                            .map(|f| f as *const _ as usize);
-                        let c3 = child_fdtable.get_file_borrow(3).map(|f| f as *const _ as usize);
+                            .map(|t| (t.get_file_borrow(3).map(|f| f as *const _ as usize), t.slots_box_base()));
+                        let c3 = child_fdtable
+                            .get_file_borrow(3)
+                            .map(|f| f as *const _ as usize)
+                            .map(|v| (Some(v), child_fdtable.slots_box_base()));
                         let _ = write!(
                             s,
-                            "FORK-FD3 parent={}({}) child={} p3={:?} c3={:?}\n",
+                            "FORK-FD3 parent={}({}) child={} p3={:?} c3={:?} pbox={:?} cbox={:?}\n",
                             current.pid(),
                             pcomm,
                             child.pid(),
-                            p3,
-                            c3
+                            p3.map(|(v, _)| v),
+                            c3.map(|(v, _)| v),
+                            p3.map(|(_, b)| b),
+                            c3.map(|(_, b)| b)
                         );
                         for &c in s.as_bytes() {
                             fkput(c);
