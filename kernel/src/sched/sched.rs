@@ -6326,6 +6326,26 @@ pub fn wake_up_enqueue_opt(
         if crate::sched::edges::task_shared(task).pid() == 0 {
             return false;
         }
+        // Reference try_to_wake_up discipline (the ttwu-exit race guard):
+        // a target with PF_EXITING set is never woken — its park state
+        // belongs to its own exit path and every external wake of it is
+        // stale. In-tree this screens the mid-exit window where the
+        // exiting task's state still reads RUNNING (the terminal-desched
+        // retry family): without the screen the R46 arm below heals and
+        // links it, and its next pick resumes a Task whose kernel stack
+        // the deferred-free path may already have handed back — the K1
+        // container. Captured live (16-way monkey, serial-8): R46 healed
+        // pid=302 right after two ORPHAN-WATCH-LIVECLAIM sightings, the
+        // pick crossed into the CPU-1 idle stack region (heal record
+        // thread.sp 0x...fee0 vs death sp 0x...fdb0), PID 0 died at
+        // epc=0x68. The relink sweep already screens PF_EXITING; this
+        // closes the wake-path twin.
+        if crate::sched::edges::task_shared(task).ti_flags()
+            & crate::process::task::task_flags::TaskFlags::PF_EXITING.bits()
+            != 0
+        {
+            return false;
+        }
         if !(st.is_sleeping() || st.contains(TaskState::STOPPED)) {
             // RUNNING (woken elsewhere / never slept), ZOMBIE, or DEAD —
             // the wake is stale or redundant; drop it. (Freed-page poison
