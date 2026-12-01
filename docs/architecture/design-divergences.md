@@ -1565,3 +1565,50 @@ cost (~14us KVM) — an order of magnitude over the reference's ~static-call
 price, the honest no-mcount trade. Per-task graph/kretprobe instances are
 bounded 6 deep; deeper nesting degrades to entry-only capture with the
 return address untouched. Guard: the in-kernel kprobe_active suite group.
+
+---
+
+## D-35: SMP trampoline consume-ack (callin at the trampoline itself)
+
+**Design.** The AP bring-up's shared scratch (TRAMP_CPU/TRAMP_STACK/
+TRAMP_GSBASE/TRAMP_ENTRY at phys 0x8000, poked per AP by the BSP) is
+guarded by a consume receipt: the trampoline stores `TRAMP_ACK = cpu`
+after loading all four words and before jumping, and the BSP clears the
+receipt, then polls `TRAMP_ACK == cpu` before advancing to the next
+bring-up iteration (`x86-smp-bringup.md`). The reference's discipline —
+poke, boot, wait for the AP's callin bit, only then proceed (timeout
+marks the CPU failed) — is the same handshake; the divergence is WHERE
+the check-in happens: ours is a u32 stored by the trampoline itself at
+the earliest possible point (all loads already executed), the
+reference's callin bit is set later, from C after per-CPU init. With a
+stalled vCPU mid-trampoline under host load, the reference's timeout
+path can advance the BSP while the AP is still reading the scratch (a
+torn poke = identity from one iteration, stack from another); ours
+cannot — the scratch has exactly one producer at a time and consumers
+that finish before the next producer starts (INV-ARCH-SMP-TRAMP-ACK).
+
+**Advantage / evidence.** The torn handoff was reproduced and is now
+the motivating scene: an AP believing cpu=5 executed permanently on
+boot-stack slot 3 (oh5 panic: idle oops at rip=0 with the stack window
+carrying torn pointers — high half `0x01ffffff` over kernel-pointer
+`0xffffffff` — and raw instruction bytes; CPUs 2/3/5 resident in slots
+0/1/3). Post-fix entry forensics (`smp: ap_entry cpu=N bootslot=N`,
+one line per AP) shows 7/7 consistent; verification boots under load
+tracked in the OH campaign.
+
+**Compatibility.** No external interface touched. The data block grows
+one u32 (0x0E78, previously unused; TRAMP_SIZE 0x0F00 unchanged); the
+blob layout is private to this kernel's BSP/AP pair. Dual-arch DEBUG
+builds green (x86_64 + riscv64; the .S and smp.rs are x86-only, the
+arch-floor read twin sits beside tramp_write).
+
+**Known cost.** The BSP's per-iteration path gains one bounded
+ack-poll (sentinel 0; loop starts at cpu 1) — the same budget class as
+the existing `started` poll it precedes. A ghost duplicate start (two
+APs consuming the same iteration's words after the ack was satisfied)
+remains print-only (`AP-REENTRY`), recorded in the bring-up doc's
+divergence list — never observed.
+
+**Guard.** The per-AP entry forensics line is the standing gate: any
+future boot with `bootslot != cpu` (or `bootslot=-`) at ap_entry is a
+regression of this invariant, independent of whether a panic follows.
