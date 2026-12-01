@@ -9,6 +9,13 @@
 //! DEBUG-gate discipline; the disarmed cost at call sites is zero even
 //! when compiled in — no probe means no patched byte).
 //!
+//! ARCH PORT STATUS: the probe ENGINE runs on x86_64 (int3 + TF
+//! single-step) and riscv64 (ebreak + bounded prologue simulation).
+//! aarch64 is a compile-only shell in this lane: install returns
+//! EOPNOTSUPP (`arch_probe_supported`), the trap side is not wired,
+//! and the patch/trampoline helpers below are inert stubs — port
+//! pending (BRK exception routing + saved-PT_REGS-LR interception).
+//!
 //! # Mechanism: breakpoint-step-rearm (BSR)
 //!
 //! Linux kprobes patch int3 over the probed instruction and execute the
@@ -995,12 +1002,15 @@ fn breakpoint_patch() -> ([u8; 4], usize) {
     // on aarch64 in this lane (no BRK exception routing yet) — this
     // only exists so the module compiles for the aarch64 build gate.
     let word: u32 = 0xD420_0000 | (3848 << 5);
-    [
-        (word & 0xff) as u8,
-        ((word >> 8) & 0xff) as u8,
-        ((word >> 16) & 0xff) as u8,
-        ((word >> 24) & 0xff) as u8,
-    ]
+    (
+        [
+            (word & 0xff) as u8,
+            ((word >> 8) & 0xff) as u8,
+            ((word >> 16) & 0xff) as u8,
+            ((word >> 24) & 0xff) as u8,
+        ],
+        4,
+    )
 }
 
 /// Does this arch support installing probes?
@@ -1058,6 +1068,13 @@ pub(crate) fn patch_for_orig(orig: [u8; 4]) -> ([u8; 4], usize) {
     breakpoint_patch_for(&orig)
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn patch_for_orig(_orig: [u8; 4]) -> ([u8; 4], usize) {
+    // Inert on aarch64 (install refused; the ftrace refresh skips on
+    // plen == 0).
+    ([0; 4], 0)
+}
+
 /// The patch for a RECORDED patch length (the entry's own).
 #[cfg(target_arch = "x86_64")]
 fn patch_for_len(len: usize) -> ([u8; 4], usize) {
@@ -1071,6 +1088,13 @@ fn patch_for_len(len: usize) -> ([u8; 4], usize) {
     } else {
         ([0x73, 0x00, 0x10, 0x00], 4) // ebreak
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn patch_for_len(len: usize) -> ([u8; 4], usize) {
+    // Inert on aarch64 (install refused): a zero-length patch keeps
+    // every consumer's `plen == 0` guard on the skip path.
+    ([0; 4], 0)
 }
 
 /// Patch `len` bytes at `addr` (POKE_LOCK held by the caller).
@@ -1543,17 +1567,8 @@ fn abi_arg(regs: &crate::arch::pt_regs::PtRegs, n: usize) -> u64 {
 
 #[cfg(target_arch = "aarch64")]
 fn abi_arg(regs: &crate::arch::pt_regs::PtRegs, n: usize) -> u64 {
-    match n {
-        0 => regs.x0,
-        1 => regs.x1,
-        2 => regs.x2,
-        3 => regs.x3,
-        4 => regs.x4,
-        5 => regs.x5,
-        6 => regs.x6,
-        7 => regs.x7,
-        _ => 0,
-    }
+    // PT_REGS_x0..x30 live in the regs[] array (x0 at index 0).
+    regs.regs.get(n).copied().unwrap_or(0)
 }
 
 /// Render one dynamic kprobe event record (the trace-file argument
@@ -1926,6 +1941,12 @@ pub fn kretprobe_trampoline_addr() -> u64 {
 #[cfg(target_arch = "riscv64")]
 pub fn kretprobe_trampoline_addr() -> u64 {
     rux_kretprobe_trampoline_rv as usize as u64
+}
+#[cfg(target_arch = "aarch64")]
+pub fn kretprobe_trampoline_addr() -> u64 {
+    // No trampoline on aarch64 in this lane (install refused; the
+    // ftrace graph path never fires without a patch).
+    0
 }
 
 /// The trampoline body (called from the per-arch asm stub with the
