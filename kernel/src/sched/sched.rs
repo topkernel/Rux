@@ -2990,22 +2990,15 @@ pub(crate) fn task_page_unmark(ptr: *mut u8) {
 pub static IN_TASK_ALLOC: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// stress-port r3 parkwalk census (rux:leakhunt (retired dfx=leakhunt) only): [0] walks run,
-/// [1] task observations, [2] parked-with-nonzero-count observations.
-/// The hunt2 postmortem needs this: a 100 s strand produced ZERO
-/// PARKED-LEAK lines, and the counters distinguish "walk blind" from
-/// "victim parked clean, the phantom arose at resume".
 /// nanosleep-loss: parks refused because the sleeper's one-shot wheel
-/// entry was already consumed (the lost-wake rescue counter).
+/// entry was already consumed (the lost-wake rescue counter; live —
+/// incremented in the park path, printed by the WW5 heartbeat).
 pub static NSLPARK_RESCUED: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-pub static PARKWALK_CENSUS: [core::sync::atomic::AtomicU64; 3] =
-    [
-        core::sync::atomic::AtomicU64::new(0),
-        core::sync::atomic::AtomicU64::new(0),
-        core::sync::atomic::AtomicU64::new(0),
-    ];
+// (parkwalk census deleted: the r3 parkwalk walker died with the
+// leakhunt module (§2.0 delete list) and the counters had zero
+// readers — heal-residue sweep, dbg-fill 2026-12-01.)
 
 /// Set while free_task_slot is releasing a Task page, so the heap's
 /// free-side probe (R69) does not flag the legitimate ownership release.
