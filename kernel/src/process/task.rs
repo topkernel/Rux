@@ -193,9 +193,46 @@ fn kstack_slab_alloc() -> *mut u8 {
             for s in 0..KSTACK_SLOTS {
                 if g.maps[bi] & (1 << s) == 0 {
                     g.maps[bi] |= 1 << s;
+                    let slot = crate::process::edges::slot_ptr(
+                        g.bases[bi],
+                        s * KERNEL_STACK_SIZE,
+                    );
+                    // slub_debug stack discipline: a re-handed slot must
+                    // still carry the free-fill poison. Non-poison words
+                    // = the freed slot was written after its free (the
+                    // wrongful-free face, named by offset).
+                    if crate::mm::small_alloc::slub_on() {
+                        let base = slot as usize;
+                        let fill = u64::from_ne_bytes([
+                            crate::mm::small_alloc::POISON_FREE;
+                            8
+                        ]);
+                        let words = KERNEL_STACK_SIZE / 8;
+                        for wi in 0..words {
+                            let w =
+                                crate::mm::edges::sa_read_u64(base + wi * 8);
+                            if w != fill {
+                                static WAF_N: core::sync::atomic::AtomicUsize =
+                                    core::sync::atomic::AtomicUsize::new(0);
+                                let n = WAF_N.fetch_add(
+                                    1,
+                                    core::sync::atomic::Ordering::Relaxed,
+                                );
+                                if n < 8 {
+                                    crate::pr_err!(
+                                        "slub_debug: stack slot {:#x} off {} word {:#x} (expected fill) — post-free write before reuse",
+                                        base,
+                                        wi * 8,
+                                        w
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
                     // Block base is a live allocation of KSTACK_BLOCK
                     // bytes; slot s fits (const assert above).
-                    return crate::process::edges::slot_ptr(g.bases[bi], s * KERNEL_STACK_SIZE);
+                    return slot;
                 }
             }
         }
@@ -257,6 +294,52 @@ fn kstack_slab_free(bottom: *mut u8) -> bool {
         }
     }
     if !free_block.is_null() {
+        // slub_debug stack scan (reference slab poison shape): a fully
+        // empty block returning to buddy must be poison in every freed
+        // slot. Any other word is a post-free write — a task kept
+        // executing on (or writing through) a stack after its free, the
+        // wrongful-free face behind the recycled-stack corruption
+        // family. Report the first hits (slot, offset, word), budget 8.
+        if crate::mm::small_alloc::slub_on() {
+            let fill = u64::from_ne_bytes([
+                crate::mm::small_alloc::POISON_FREE;
+                8
+            ]);
+            static WAF_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let base = free_block as usize;
+            let words = KSTACK_BLOCK / 8;
+            let mut viols = 0usize;
+            let mut reported = 0usize;
+            for wi in 0..words {
+                let a = base + wi * 8;
+                let w = crate::mm::edges::sa_read_u64(a);
+                if w != fill {
+                    viols += 1;
+                    if reported < 8 {
+                        reported += 1;
+                        let n = WAF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if n < 8 {
+                            let off = wi * 8;
+                            crate::pr_err!(
+                                "slub_debug: stack block {:#x} slot {} off {} word {:#x} (expected fill) — post-free write, wrongful-free face",
+                                base,
+                                off / KERNEL_STACK_SIZE,
+                                off % KERNEL_STACK_SIZE,
+                                w
+                            );
+                        }
+                    }
+                }
+            }
+            if viols > 0 {
+                crate::pr_err!(
+                    "slub_debug: stack block {:#x} returned to buddy with {} post-free-write words",
+                    base,
+                    viols
+                );
+            }
+        }
         // Buddy free OUTSIDE the slab lock; the block was allocated by
         // kstack_slab_alloc with this layout and is now fully empty.
         crate::process::edges::heap_dealloc(
@@ -3960,6 +4043,19 @@ impl Task {
             );
 
             if recycle_ok {
+                // slub_debug stack discipline (reference slab poison
+                // shape, boot-param gated): fill the freed stack with
+                // POISON_FREE. A wrongful free — a task still executing
+                // on it — leaves the owner's stores overwriting the
+                // poison; kstack_slab_free's block-to-buddy scan then
+                // names the slot and offset of every post-free write.
+                if crate::mm::small_alloc::slub_on() {
+                    crate::mm::edges::sa_fill(
+                        stack_bottom as usize,
+                        KERNEL_STACK_SIZE,
+                        crate::mm::small_alloc::POISON_FREE,
+                    );
+                }
                 // Return to cache instead of deallocating
                 stack_cache_free(stack_bottom);
             }
