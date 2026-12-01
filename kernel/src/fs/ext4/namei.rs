@@ -301,12 +301,19 @@ pub fn ext4_new_inode(
 
     // Update group descriptor
     update_group_descriptor_inodes(fs, group, -1)?;
-    // R109: keep bg_itable_unused consistent with the inode bitmap
-    // after the allocation below (e2fsck validates it — see
-    // InodeAllocator::refresh_bg_itable_unused).
+    // bg_itable_unused maintenance (reference ext4_mark_inode_used):
+    // grow the group's initialized-table boundary when this claim crosses
+    // it. The earlier R109 popcount refresh here (unused = ipg − used
+    // bits) computed the boundary WRONG under churn — cleared bits inside
+    // the initialized region shrank the popcount without moving the real
+    // boundary, leaving bits set beyond the declared boundary and e2fsck
+    // flagging every dirent that names one ("inode is in the unused
+    // region of the inode table", 650 complaints per 3000-file create
+    // loop). The reference maintains the count incrementally for exactly
+    // this reason.
     {
         let allocator = super::allocator::InodeAllocator::new(fs);
-        let _ = allocator.refresh_bg_itable_unused(group as u64);
+        let _ = allocator.maintain_itable_unused(group as u64, free_ino_in_group as u64, true);
     }
 
     // Update superblock
