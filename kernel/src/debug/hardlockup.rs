@@ -552,7 +552,7 @@ fn nmi_splat(
     ticks: u64,
     elapsed_s: u64,
 ) {
-    use crate::debug::dlspin::{putc, put_dec, put_hex, put_lit, put_sym};
+    use crate::debug::hardconsole::{putc, put_dec, put_hex, put_lit, put_sym};
 
     put_lit(b"BUG: hard lockup - CPU#");
     put_dec(cpu as u64);
@@ -657,7 +657,7 @@ fn nmi_splat(
 
 /// 4-hex-digit field (the oops_show_regs CS/SS column width).
 fn put_hex4(v: u64) {
-    use crate::debug::dlspin::putc;
+    use crate::debug::hardconsole::putc;
     static HEX: &[u8; 16] = b"0123456789abcdef";
     for shift in (0..16).rev().step_by(4) {
         putc(HEX[((v >> shift) & 0xF) as usize]);
@@ -727,7 +727,7 @@ extern "C" fn drill_hog_fn(_arg: *mut core::ffi::c_void) -> i32 {
         let elapsed = crate::arch::cpu::read_time().saturating_sub(t0);
         if elapsed / (10 * crate::config::TIMER_CLOCK_FREQ_HZ as u64) > beat {
             beat = elapsed / (10 * crate::config::TIMER_CLOCK_FREQ_HZ as u64);
-            use crate::debug::dlspin::{put_dec, put_lit};
+            use crate::debug::hardconsole::{put_dec, put_lit};
             put_lit(b"HARDLOCKUP-DRILL: cpu=");
             put_dec(crate::arch::cpu_id() as u64);
             put_lit(b" spinning IF=0 t=");
@@ -774,7 +774,7 @@ extern "C" fn softdrill_hog_fn(_arg: *mut core::ffi::c_void) -> i32 {
         }
         if elapsed / (10 * crate::config::TIMER_CLOCK_FREQ_HZ as u64) > beat {
             beat = elapsed / (10 * crate::config::TIMER_CLOCK_FREQ_HZ as u64);
-            use crate::debug::dlspin::{put_dec, put_lit};
+            use crate::debug::hardconsole::{put_dec, put_lit};
             put_lit(b"SOFTLOCKUP-DRILL: cpu=");
             put_dec(crate::arch::cpu_id() as u64);
             put_lit(b" spinning IF=1 (tick masked) t=");

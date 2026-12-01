@@ -139,6 +139,10 @@ pub mod cctx;
 /// Compile-out class (debug-dlspin feature) of the release-gate
 /// consolidation: release builds carry none of it; the DEBUG=1 profile
 /// arms it and spinpanic=/spindeadlock= stay the second-stage arm.
+// NMI/irqsafe raw console writers — always compiled (the NMI hard
+// lockup splat needs them regardless of the dlspin drill gate).
+mod hardconsole;
+
 #[cfg(feature = "debug-dlspin")]
 pub mod dlspin;
 
