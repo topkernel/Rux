@@ -2115,3 +2115,45 @@ round); (3) create-path block-set batching (one cache pass instead of
 per-op publication/registration chain). The lat_fs create gap vs the
 reference (~40×) is a rewrite-grade distance on this evidence; the
 lookup row is already closed by htree (7.5× the other way).
+
+### The O_TRUNC setattr segment: fine-stage decomposition + same-size early-out (2026-12-02, kernel d9625c79c)
+
+The openpath event grew stages 4/5/6 (create-result tuple / File::new
+/ ops+open+trunc; stage3 = fd install unchanged — all armed-gated on
+one openpath_on probe at file_open entry). The 47-sequence
+decomposition they produced (N=50 probe, in-flight trace_pipe drain —
+the per-CPU ring overflows past ~200 ops of 5-row events; drain
+in-flight or widen buffer_size_kb) split the install half that had
+never been examined:
+
+- resolve 3 µs; lookup+create callback 61-71 µs; dentry+inotify 6-7
+  µs; File::new 2 µs; **ops+open+O_TRUNC setattr 62 µs**; fd_install
+  +inotify 3 µs; total med 139 µs.
+
+The 62 µs segment: a file the same open just created has size 0 and
+O_TRUNC asks for 0 — the whole truncate machinery (page-flush probe,
+EXT4_BIG_LOCK, disk inode read, R108 classification, journal bracket,
+inode write-back, cache refresh) ran for a no-op. The reference's
+ext4_setattr marks the same-size case explicitly ("if (attr->ia_size
+== inode->i_size) inc_ivers = false"). Ported as a same-size
+early-out: stamp ctime/mtime, persist through the metadata write,
+refresh cache, re-store the VFS size, return — no flush probe (the
+cached size is the dirty-tail watermark), no lock classification, no
+journal bracket, R108 unreachable by construction. Real truncation
+(size differs) takes the unchanged full path, and the probe now
+exercises it (write 200 B, O_TRUNC reopen, read-back EOF).
+
+Measured: 3000-file create wall 0.380 s vs 0.669-0.699 s (-45%);
+300-file wall 0.022 s = 73 µs/op (was ~181 µs three rounds ago).
+e2fsck clean; truncation semantics green; riscv64 suite green;
+triple-arch builds green. Also in this round: the bootsample dump
+durability fix, the timestamp-gating lever (five clock reads per open
+removed from the unarmed path), and the per-CPU TSC ratchet (the
+global fetch_max line retired; serial wall within noise, aggregate
+profile share gone — honest numbers in the ledger above).
+
+Remaining create-path anatomy after this round: callback ~60-70 µs
+(journal bracket + balloc + dx insert + per-block work), install ~5
+µs, resolve ~3 µs — the create row continues toward the reference's
+~5 µs via the true-journaling round (the per-op registration/
+publication chain) and block-set batching.
