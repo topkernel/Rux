@@ -12489,6 +12489,29 @@ pub mod x86_64 {
             }
         }
 
+        /// Read a u32 from the trampoline copy at low memory through the
+        /// linear map (the consume-ack poll twin of [`tramp_write`]: the
+        /// AP publishes the cpu value it consumed at TRAMP_ACK; the BSP
+        /// volatile-reads it before advancing the bring-up iteration).
+        pub(crate) fn tramp_read_u32(off: usize) -> u32  {
+
+            let va = crate::arch::mm::memory_layout::phys_to_virt(
+                crate::arch::mm::memory_layout::PhysAddr::new((TRAMP_PHYS + off) as u64),
+            );
+            // SAFETY: same window as tramp_write — 0x8000..0xC000 inside
+            // the memblock-reserved low region, mapped by the linear map.
+            {
+                let src = va.as_usize() as *const u8;
+                let mut v = [0u8; 4];
+                for (i, b) in v.iter_mut().enumerate() {
+                    unsafe {
+                    *b = core::ptr::read_volatile(src.add(i));
+                    }
+                }
+                u32::from_le_bytes(v)
+            }
+        }
+
         // INV-ARCH-SMP-23 (collected 2026-11-27): static/const moved verbatim from x86_64/smp.rs
 
         /// Per-AP boot stacks (static so the BSP can poke the pointer before

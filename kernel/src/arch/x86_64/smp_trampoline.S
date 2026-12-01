@@ -123,6 +123,18 @@ long64:
 	movl	$0xC0000102, %ecx	/* IA32_KERNEL_GS_BASE */
 	wrmsr
 
+	/* Consume-ack (torn-handoff fix): publish the cpu value this AP
+	 * loaded BEFORE jumping — the BSP polls TRAMP_ACK==cpu and does not
+	 * advance to the next bring-up iteration (i.e. does not overwrite
+	 * the shared scratch) until every handoff word above has been
+	 * consumed. All four words (cpu/stack/gsbase/entry) are loaded by
+	 * the time this store executes, so a vCPU stalled mid-sequence
+	 * under host load reads a consistent set; the previous torn
+	 * combination (stack from iteration N, identity from iteration M)
+	 * seated an idle on a foreign boot stack permanently. */
+	movl	0x0E54(%r15), %eax
+	movl	%eax, 0x0E78(%r15)
+
 	/* Jump into the kernel's higher half (ap_entry64 in smp.rs). */
 	jmp	*0x0E68(%r15)
 1:	hlt
