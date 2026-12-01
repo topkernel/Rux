@@ -1978,3 +1978,109 @@ op; the linear scan is the whale). True journaling for the create path
 + capacity) is the round after — it needs the journal-area record
 writes the current fast path skips, so recovery covers unsynced
 creates.
+
+## Standing round 11 (2026-11-30, kernel htree-write c2d2bc0b5 — ext4 directory-index writer)
+
+Landed: the htree write side (htree_write.rs, reference
+make_indexed_dir/ext4_dx_add_entry/do_split ported against the fetched
+namei.c + namei.h). The three EOPNOTSUPP refusals are gone — entry
+insert, entry delete, and mkdir into an indexed parent now maintain
+the dx index. A single-block directory converts on first growth
+(reference trigger); later inserts hash-probe to the leaf and split on
+ENOSPC (compact halves, parent splice via dx_insert_block); deletes
+locate through the same descent and share the linear merge-edit.
+
+Measured (staged probe, 3000 creates into one ext4 dir, /tmp on the
+lmbench rig, same-rig A/B against main baf63a902): create wall
+1.04s → 0.68s (-33%), with the win asymptotic — the linear insert was
+O(N) per op (measured openpath: stage2 cumulative median 270µs +
+install 345µs at N=3000, both growing with N); the dx path is
+O(log leaves). Structural verification: e2fsck -f -n on the post-boot
+image shows zero htree/dx/rec_len errors, an intact primary
+superblock, EXT4_INDEX_FL set, and e2fsprogs' own htree walker parses
+the produced index.
+
+Data corruption caught pre-merge (data-corruption doctrine case):
+add_block_to_inode updated a copy of the caller's inode, so the
+htree writer recomputed a colliding logical index and resolved its
+own leaf to device block 0 through the stale snapshot — a directory
+leaf landed over the primary superblock (sb magic smashed, dirent
+data at bytes 0-2K). Found by the staged probe + post-boot e2fsck,
+root-caused to the stale snapshot (printed phys evidence:
+stayphys=0), fixed by making add_block_to_inode take &mut and update
+the caller's copy (the linear append path benefits identically).
+Recorded in the safety ledger's bug taxonomy.
+
+Two on-disk divergences from our own history caught the same way:
+Rux's mkdir writes a compact ".." (rec_len 24) where the reference
+spans it (blocksize-12) — entry starts are parsed from rec_len now,
+not assumed; and the split halves' last entries must carry the
+RELATIVE span length (block_size - last_offset) — an absolute
+block_size wrote a rec_len that overflowed the block and made
+find_entry_space report "full" on a half-empty leaf.
+
+Known pre-existing issue (reproduced identically on the unmodified
+kernel, filed here so it does not get blamed on htree): 650
+"entry references unused-region inode" e2fsck complaints after the
+create loop — the create path's inode-bitmap accounting lags the
+directory entries (kernel-side reads work; the bitmap says unused).
+Separate family, needs its own round.
+
+Queued next: the lat_fs 10k scoreboard row needs its rig-fs question
+answered (the lm-p0.img lat_fs cwd fs — tmpfs vs ext4 — decides what
+the create row measures; the htree change only moves ext4), then the
+true-journaling round (register dirty without the eager per-block
+syncs; commit on interval + capacity with journal-area records so
+recovery covers unsynced creates).
+
+### lat_fs -s 10240 post-htree A/B (2026-11-30, med-of-available-runs, kernel 85dbae914 vs baf63a902)
+
+Same rig (lm-p0.img, KVM q35 smp8, budget=200, runner /test/lmbench_run
+— cwd /test, ext4 rootfs confirmed). Rows: create rate, then the
+lookup-driven phase rate.
+
+- create: base median 5217/s (n=2: 5150, 5285) vs htree median
+  5012/s (n=2: 4906, 5118) — flat/noise. Pure-append inserts: the
+  linear tail-block-first scan is already O(1) per op here, and the dx
+  probe reads one extra block (the root); no create win was expected.
+- lookup phase: base median 20607/s (15012, 26202) vs htree median
+  154574/s (132995, 176154) — **7.5× faster**, the dx probe replacing
+  the O(blocks) linear scan per name at 10240 entries.
+
+The create row remains the structural gap (reference guest-in-guest
+band 206k-292k/s): that is the true-journaling round's target — the
+measured anchor is a per-create cost of ~125µs callback (journal
+bracket + 7 dirty registrations + publication-defer + dx probe, FSW
+sd=1/15083 zero device writes per op) + ~63µs install, plus the eager
+syncs already being deferred (they cost CPU, not device time).
+
+### The 650 "unused region" complaints: root cause + fix (2026-12-01, kernel 5921245bd)
+
+Fixed. The complaint family from round 11 was NOT bitmap accounting —
+the bitmap bits were all correct (verified bit-by-bit against the
+dirents). The culprit was bg_itable_unused (the group descriptor's
+lazy-init count): mke2fs ships group 0 with it = 0 (fully initialized
+table), and an earlier "R109 popcount refresh" (unused = ipg − used
+bits) overwrote that with a popcount-derived value that churn holes
+shrink without the real boundary moving — declared region shrank
+below live bits, e2fsck flagged every dirent naming one (the boundary
+arithmetic matched the flagged inode set exactly: declared end 5254
+vs flagged 5258+). The reference maintains the count INCREMENTALLY
+for exactly this reason (ext4_mark_inode_used / ext4_free_inode).
+
+Ported as InodeAllocator::maintain_itable_unused (allocation side
+unused = ipg − bit − 1, free side unused = ipg − ino) and wired into
+all three allocation paths — file create (previously NO maintenance),
+mkdir (popcount refresh replaced), free (refresh call removed — it
+rewrote the field after every free, discarding the incremental
+update). No table zeroing, matching the reference's allocation path
+(mkfs pre-zeroes; every claimed inode is fully initialized by its
+creator).
+
+Verification: probe green; e2fsck -f -n now reports ZERO "unused
+region" and zero reference errors on the same 3000-file workload
+(was 650); the field reads 0 post-run = pristine contract intact;
+riscv64 suite green; triple-arch builds green. A companion count
+mismatch seen on intermediate images ("free inode count wrong,
+98879 vs 98246") was an artifact of the earlier broken-conversion
+kernels — the current image has no count complaints.
