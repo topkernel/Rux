@@ -2217,6 +2217,58 @@ in-flight held ~10 unacked segments.
   (riscv64, private rootfs, rc=0); unsafe gate rc=0. [bigalloc lane,
   2026-11-29]
 
+## NMI hard-lockup watchdog round (2026-12-01): the one observer IF cannot stop, with the NMI-context unsafe surface in the arch floor (nmi-watch lane, debug-alignment GAP 1+2)
+
+- **Safety property landed**: a CPU spinning with IRQs off — the class
+  every same-CPU observer (tick, softlockup check, cond_resched) is
+  blind on, and where the REMOTE-BT IRQ_WORK IPI always timed out — is
+  now interrupted by a non-maskable interrupt and its live register
+  image + kernel chain printed from NMI context. The vector-2 entry
+  (stub_nmi) runs its handler on the INTERRUPTED stack (no IST), so a
+  nested NMI pushes below the outer frames: the reference's
+  asm_exc_nmi iret-cookie machinery is not needed, and no NMI path can
+  clobber a live frame. NMI context takes NO locks, allocates NOTHING,
+  and never touches the printk ring — the splat goes through the
+  lockless raw console and the audited diagnostic edges.
+- **Unsafe confinement**: exactly two new unsafe-carrying items, both
+  in the arch floor with INV notes — INV-ARCH-TRAP-77 (the
+  `x86_nmi_entry` no_mangle thunk + the raw frame-pointer adoption:
+  the frame is the stub's own pushed PtRegs, machine-lifetime for the
+  handler body) and INV-ARCH-IPI-25 (the full-PtRegs REMOTE-BT capture
+  slots: static-mut written by the owning CPU, published under the
+  BT_DONE Release/Acquire pair the atomic slots already used). The
+  detector body (debug/hardlockup.rs) is #![forbid(unsafe_code)] and
+  reads only through forensics_edges. gate_unsafe_mainline rc=0.
+- **Bug-class elimination**: "wedge with zero evidence" — the OH boot
+  wedge (CPU spinning IF=0, every instrument TIMEOUT or observer-blind)
+  is now named: the acceptance drill prints
+  `BUG: hard lockup - CPU#1 stuck for 15s!` with EFLAGS 0x46 (IF=0),
+  RIP inside the spinning function, full GPR rows, and the
+  interrupted-context chain, rate-limited once per episode
+  (run/nmi-drill.log). The soft-lockup report gained the same register
+  parity wherever the stuck CPU still services any interrupt
+  (run/nmi-softdrill.log: REMOTE-BT succeeds and prints the captured
+  full PtRegs + symbolized chain naming the spin site).
+- **Honest gaps recorded**: riscv64/aarch64 have no architectural NMI —
+  the detector is x86_64-only, nmi_watchdog reads 0 there, and the gap
+  is documented in design-divergences.md D-36 (no silent fake). The
+  cross-NMI source also cannot see a machine-wide simultaneous wedge or
+  a single-CPU machine (no local PMU) — D-35's Known cost.
+- **Performance**: the steady-state overhead is one NMI per CPU per
+  watchdog_thresh/2 (0.2/s per target at the default threshold), a
+  handler body of ~a dozen relaxed atomic accesses, and N sender
+  threads sleeping 1.8 s with a per-target CAS rate gate. The sender's
+  sleep is census-shaped (1.8 s < the 2 s strand threshold) so the
+  wakewatch baseline does not move. Detector default follows the
+  reference default (on); nmi_watchdog=0 / the sysctl disarm it for
+  A/B. No tier-band boot evidence was taken this round (the drill
+  boots are wedge boots); the standing gates carry the regression
+  burden via the suite and the next scheduled Tier-1 boot.
+- **Gates**: PLATFORM=x86_64 make build rc=0 (debug+default);
+  riscv64 default build rc=0; PLATFORM=aarch64 make build rc=0; make
+  test green on the private rootfs; scripts/gate_unsafe_mainline.py
+  rc=0. [nmi-watch lane, 2026-12-01]
+
 ## Primitive INV index (literal ids — machine-greppable)
 
 Every id below is spelled literally for the unsafe_gate artifact
