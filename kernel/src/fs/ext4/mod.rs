@@ -2732,6 +2732,51 @@ fn ext4_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
     // ATTR_SIZE: the flush iterates dirty entries only, so a no-dirty
     // call costs nothing. Stores racing after the flush are discarded by
     // the invalidate below (POSIX: stores at truncate are undefined).
+    // Same-size early-out (reference ext4_setattr: "if (attr->ia_size ==
+    // inode->i_size) inc_ivers = false" — the same-size path runs no
+    // journal, no bitmap RMW, no extent walk). open(O_TRUNC) on a file
+    // this same open just created — or any ftruncate to the current
+    // size — ran the full truncate machinery (page-flush probe,
+    // EXT4_BIG_LOCK, disk inode read, R108 classification, journal
+    // bracket, inode write-back, cache refresh) for a no-op: measured
+    // 62 µs of a 139 µs O_CREAT|O_TRUNC open, the single largest
+    // segment of the lat_fs create path.
+    //
+    // Semantics kept: ctime/mtime stamped and persisted through the
+    // metadata write; the VFS cached size re-stored (same value).
+    // Skipped: the flush probe (the sb-cached size is the dirty-tail
+    // watermark — cached size == requested implies no dirty data past
+    // EOF, MAP_SHARED stores included), the BIG_LOCK classification,
+    // and the journal bracket. The R108 deferred-free machinery is
+    // unreachable by construction: nothing is freed when the size does
+    // not change.
+    if attr == setattr_attr::ATTR_SIZE
+        && arg1 == inode.size.load(core::sync::atomic::Ordering::Acquire) as u64
+    {
+        let fs = match get_ext4_fs_rw_from_inode(inode) {
+            Ok(f) => f,
+            Err(e) => return e,
+        };
+        let ext4_ino = inode.ino as u32;
+        let mut ext4_inode = match fs.read_inode(ext4_ino) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let sec = crate::drivers::rtc::wall_secs() as u32;
+        ext4_inode.ctime = sec;
+        ext4_inode.mtime = sec;
+        match inode::write_inode(fs, ext4_ino, &ext4_inode) {
+            Ok(()) => {
+                refresh_inode_cache(inode, fs);
+                inode.size.store(
+                    ext4_inode.get_size(),
+                    core::sync::atomic::Ordering::Release,
+                );
+                return 0;
+            }
+            Err(e) => return e,
+        }
+    }
     if attr == setattr_attr::ATTR_SIZE {
         crate::fs::ext4::file::ext4_flush_dirty_inode(inode, 0, u64::MAX);
     }
