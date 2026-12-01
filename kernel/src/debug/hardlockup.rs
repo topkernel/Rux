@@ -157,6 +157,8 @@ static STRAY: AtomicU64 = AtomicU64::new(0);
 // Boot params / smoke / drill state
 // ============================================================================
 
+static SOFTDRILL_ARMED: AtomicBool = AtomicBool::new(false);
+static DIAG: AtomicBool = AtomicBool::new(false);
 static SMOKE_ARMED: AtomicBool = AtomicBool::new(false);
 /// 0 = pending, 1 = delivered, 2 = not delivered (timeout).
 static SMOKE_VERDICT: AtomicU64 = AtomicU64::new(0);
@@ -180,6 +182,12 @@ pub fn init_from_cmdline() {
     }
     if crate::cmdline::get_param("hardlockup").as_deref() == Some("1") {
         DRILL_ARMED.store(true, Ordering::Release);
+    }
+    if crate::cmdline::get_param("nmi_diag").as_deref() == Some("1") {
+        DIAG.store(true, Ordering::Release);
+    }
+    if crate::cmdline::get_param("softlockupdrill").as_deref() == Some("1") {
+        SOFTDRILL_ARMED.store(true, Ordering::Release);
     }
 }
 
@@ -211,6 +219,23 @@ pub fn late_init() {
             name,
             cpu,
             if spawned.is_some() { "up" } else { "SPAWN FAILED" }
+        );
+    }
+
+    if SOFTDRILL_ARMED.load(Ordering::Acquire) {
+        // Pin to the LAST started CPU (never the boot CPU on SMP>=2).
+        let target = if cpus > 1 { cpus - 1 } else { 0 };
+        let spawned = crate::process::kthread::kthread_run_on_cpu(
+            softdrill_hog_fn,
+            core::ptr::null_mut(),
+            "softlockup-hog",
+            target,
+        );
+        // HOTPATH-PRINT: drill arm report (softlockupdrill=1 boots only).
+        crate::pr_info!(
+            "nmi-watchdog: softlockup parity drill armed, hog pinned to cpu={} ({})",
+            target,
+            if spawned.is_some() { "spawned" } else { "SPAWN FAILED" }
         );
     }
 
@@ -269,9 +294,17 @@ extern "C" fn nmiwd_fn(arg: *mut core::ffi::c_void) -> i32 {
         // Period sleep — the khungtaskd shape (state-first one-shot
         // wake; never a waker-less schedule). Jiffy granularity is fine
         // for a thresh/2 cadence.
-        let interval_jiffies = (crate::debug::softlockup::threshold_secs() / 2)
-            .max(1)
-            .saturating_mul(crate::config::KERNEL_HZ as u64);
+        // Sleep window: the period (thresh/2), but capped at 1.8 s — the
+        // wakewatch strand census flags >2 s no-run stretches, and a
+        // watchdog sender must never look like a strand (that was observed
+        // live: WAKE-STRANDED pid=nmiwd at 2090 ms on the first drill
+        // boot). The per-target SEND_TS gate keeps the NMI volume at one
+        // per target per period, so shorter passes are free.
+        let interval_jiffies =
+            ((crate::debug::softlockup::threshold_secs() * 1000 / 2).clamp(200, 1800)
+                * crate::config::KERNEL_HZ as u64
+                / 1000)
+                .max(1);
         let my_pid = match crate::sched::current() {
             Some(t) => t.pid(),
             None => break,
@@ -300,6 +333,28 @@ extern "C" fn nmiwd_fn(arg: *mut core::ffi::c_void) -> i32 {
 
         // ---- the send pass ----
         send_pass();
+        // nmi_diag=1: one census line per pass (task context, printk is
+        // legal here) — NMI receive counters + streaks per CPU. The
+        // delivery-leg evidence when a wedge eats the reports themselves.
+        if DIAG.load(Ordering::Acquire) {
+            let mut line = alloc::format!(
+                "NMI-DIAG: cpu={} recv=[",
+                (arg as usize) as usize
+            );
+            for c in 0..crate::arch::smp::num_started_cpus().min(MAX_CPUS) {
+                if c > 0 {
+                    line.push(',');
+                }
+                line.push_str(&alloc::format!(
+                    "{}:{}/s{}",
+                    c,
+                    NMI_RECV[c].load(Ordering::Relaxed),
+                    STREAK[c].load(Ordering::Relaxed)
+                ));
+            }
+            line.push(']');
+            crate::pr_info!("{}", line);
+        }
 
         // Smoke verdict + stray-NMI report ride the first passes
         // (task context: printk is legal here, unlike NMI context).
@@ -517,15 +572,17 @@ fn nmi_splat(
     putc(b'\n');
 
     // ---- full register set (oops_show_regs layout, lockless) ----
+    // Reference layout: RIP: 0010:<sym> / RSP: 0018:<rsp> EFLAGS: <eflags>
+    // (oops_show_regs; CS/SS as 4 hex digits).
     put_lit(b"RIP: ");
-    put_hex(frame.cs & 0xffff);
+    put_hex4(frame.cs & 0xffff);
     putc(b':');
     put_hex(frame.rip);
     putc(b' ');
     put_sym(frame.rip);
     putc(b'\n');
     put_lit(b"RSP: ");
-    put_hex(frame.ss & 0xffff);
+    put_hex4(frame.ss & 0xffff);
     putc(b':');
     put_hex(frame.rsp);
     put_lit(b" EFLAGS: ");
@@ -596,6 +653,15 @@ fn nmi_splat(
         }
     }
     put_lit(b"--- hard lockup report end (rate-limited: once per episode) ---\n");
+}
+
+/// 4-hex-digit field (the oops_show_regs CS/SS column width).
+fn put_hex4(v: u64) {
+    use crate::debug::dlspin::putc;
+    static HEX: &[u8; 16] = b"0123456789abcdef";
+    for shift in (0..16).rev().step_by(4) {
+        putc(HEX[((v >> shift) & 0xF) as usize]);
+    }
 }
 
 /// The interrupted task's comm (16-byte fixed array read through the
@@ -675,6 +741,53 @@ extern "C" fn drill_hog_fn(_arg: *mut core::ffi::c_void) -> i32 {
     crate::pr_info!(
         "HARDLOCKUP-DRILL: hog released after {}s — boot continues",
         DRILL_SPIN_S
+    );
+    0
+}
+
+/// The soft-lockup parity wedge (softlockupdrill=1): mask THIS CPU's
+/// LAPIC timer and spin WITH interrupts enabled for a bounded window.
+/// The CPU stays alive (it services IPIs and NMIs), its touch_ts
+/// freezes, and the peer's softlockup check names it — the REMOTE-BT
+/// capture then SUCCEEDS and prints the stuck context's full register
+/// set (GAP 2 parity evidence). The NMI hard-lockup detector will ALSO
+/// report this CPU (its tick count is frozen — exactly the reference's
+/// is_hardlockup predicate); both reports naming the same spinner is
+/// the correct parity behavior, not a double-fire bug.
+const SOFTDRILL_SPIN_S: u64 = 60;
+
+extern "C" fn softdrill_hog_fn(_arg: *mut core::ffi::c_void) -> i32 {
+    // HOTPATH-PRINT: drill arm report (softlockupdrill=1 boots only).
+    crate::pr_info!(
+        "SOFTLOCKUP-DRILL: hog on cpu={} - masking own LAPIC timer, spinning IF=1 for {}s",
+        crate::arch::cpu_id(),
+        SOFTDRILL_SPIN_S
+    );
+    crate::arch::x86_64::trap::disable_timer_interrupt();
+    let t0 = crate::arch::cpu::read_time();
+    let cap = SOFTDRILL_SPIN_S * crate::config::TIMER_CLOCK_FREQ_HZ as u64;
+    let mut beat = 0u64;
+    loop {
+        let elapsed = crate::arch::cpu::read_time().saturating_sub(t0);
+        if elapsed >= cap {
+            break;
+        }
+        if elapsed / (10 * crate::config::TIMER_CLOCK_FREQ_HZ as u64) > beat {
+            beat = elapsed / (10 * crate::config::TIMER_CLOCK_FREQ_HZ as u64);
+            use crate::debug::dlspin::{put_dec, put_lit};
+            put_lit(b"SOFTLOCKUP-DRILL: cpu=");
+            put_dec(crate::arch::cpu_id() as u64);
+            put_lit(b" spinning IF=1 (tick masked) t=");
+            put_dec(beat * 10);
+            put_lit(b"s\n");
+        }
+        core::hint::spin_loop();
+    }
+    crate::arch::x86_64::trap::enable_timer_interrupt();
+    // HOTPATH-PRINT: drill end report (softlockupdrill=1 boots only).
+    crate::pr_info!(
+        "SOFTLOCKUP-DRILL: hog released after {}s - timer re-armed, boot continues",
+        SOFTDRILL_SPIN_S
     );
     0
 }

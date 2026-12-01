@@ -11773,6 +11773,12 @@ pub mod x86_64 {
         /// spinner, softlockup detector): no locks, no jiffies, no allocation —
         /// the bounded wait is a pure spin over relaxed loads. Returns true
         /// when the target answered, false on timeout / not-inflight.
+        /// The captured full register image (see the INV-ARCH-IPI-25 note
+        /// in remote_bt_self). One slot per CPU; valid after that CPU's
+        /// BT_DONE sequence advance.
+        pub(crate) static mut BT_REGS: [crate::arch::x86_64::pt_regs::PtRegs; MAX_CPUS] =
+            [const { crate::arch::x86_64::pt_regs::PtRegs::new() }; MAX_CPUS];
+
         pub fn remote_backtrace(target: usize, why: &str) -> bool  {
 
             if target >= MAX_CPUS || !crate::arch::smp::cpu_started(target) {
@@ -11852,6 +11858,27 @@ pub mod x86_64 {
                     format_args!("REMOTE-BT  #{:02} {:#x}\n", i, a),
                 );
             }
+            // INV-ARCH-IPI-25 read side (nmi-watch, GAP 2): the target
+            // interrupted BEFORE this IPI was serviced — its entry frame is
+            // a complete register image of the stuck context. Print it in
+            // the reference show_regs layout plus a symbolized chain (the
+            // softlockup report's register parity; the IF=0 wedge class
+            // never gets here — TIMEOUT above — and is the NMI hard-lockup
+            // detector's job, debug/hardlockup.rs). Format_symbol allocates;
+            // this runs on the (healthy) observer's tick where allocation
+            // is legal — same context the oops path prints in.
+            {
+                let snap = &raw const BT_REGS;
+                let r: &crate::arch::x86_64::pt_regs::PtRegs = unsafe { &(*snap)[target] };
+                crate::arch::x86_64::trap::oops_show_regs(&mut w, r);
+                for i in 0..n.min(REMOTE_BT_MAX_FRAMES) {
+                    let a = BT_FRAMES[base + i].load(Ordering::Relaxed);
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut w,
+                        format_args!("  #{:02} {:#x} {}\n", i, a, crate::debug::ksyms::format_symbol(a)),
+                    );
+                }
+            }
             BT_INFLIGHT.store(false, Ordering::Release);
             true
         }
@@ -11906,6 +11933,21 @@ pub mod x86_64 {
                 }
             } else {
                 BT_RBP[cpu].store(0, Ordering::Relaxed);
+            }
+            // INV-ARCH-IPI-25 (nmi-watch lane, debug-alignment GAP 2): the
+            // full interrupted-context register image. The IRQ_WORK entry
+            // frame IS a complete PtRegs of whatever the target CPU was
+            // executing — the exact capture the reference's show_regs parity
+            // needs. Copied BEFORE the BT_DONE publish (Release) so the
+            // requester reads it only after observing BT_DONE (Acquire):
+            // the same message-passing sequencing the atomic slots above
+            // use; the raw-pointer interior access is the static-mut shape,
+            // the ownership argument is the publish/ordering pair.
+            {
+                let slot = &raw mut BT_REGS;
+                unsafe {
+                (*slot)[cpu] = *regs;
+                }
             }
             BT_NFRAMES[cpu].store(n, Ordering::Relaxed);
             // Publish AFTER all slots (Release; pairs with the requester's
@@ -14638,8 +14680,11 @@ pub mod x86_64 {
             // 2. Scheduler tick
             crate::sched::scheduler_tick();
 
-            // 3. Check for soft lockups
-            crate::debug::softlockup::check();
+            // 3. Check for soft lockups — carrying THIS tick's interrupted
+            //    frame (GAP 2, nmi-watch): when the check names this CPU,
+            //    the frame IS the stuck context's register image (the
+            //    reference's show_regs(regs) mechanism).
+            crate::debug::softlockup::check_intr(regs);
 
             // 4. Reschedule if needed (the trap-exit asm path owns the user-mode
             //    preemption; this in-IRQ switch only fires when preemptible,
