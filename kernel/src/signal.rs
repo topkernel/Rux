@@ -3899,6 +3899,7 @@ fn send_signal_with_info_g(pid: u32, info: SigInfo, group: i32) -> Result<(), i3
                 // (SWITCHING_OUT set + fresh), (b) parked mid-chain
                 // (marker aged), or (c) running something else entirely
                 // while the slot lies (the lost-release terminal state).
+                #[cfg(feature = "x86_64")]
                 {
                     use crate::console::putchar_no_lock as chput2;
                     // The victim's address-space root, for the CR3 match

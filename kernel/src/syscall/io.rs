@@ -69,6 +69,39 @@ pub fn sys_read(args: SyscallArgs) -> i64 {
     // 92K reads/s never hit /dev/kmsg and never EOF; the remaining shape
     // is a nonblocking fd returning EAGAIN in a hot loop. Census the
     // (comm, path) of EAGAIN reads once per comm.
+    // resume-hunt: raw read(2) dispositions for the bench pids — WHICH
+    // fd, and whether the bound File is a pipe. The PW probe logs their
+    // pipe WRITES; the PR probe logged ZERO pipe reads from these tasks
+    // across 40+ boots even though their handshake bytes were
+    // demonstrably consumed. Budget 12 (entry) + 12 (return).
+    let rd_fd = args[0] as usize;
+    let rd_pid = crate::process::current_pid();
+    let rd_log = (306..320).contains(&rd_pid);
+    if rd_log {
+        static RDL_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if RDL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+            use crate::console::putchar_no_lock as rdput;
+            let mut s = alloc::string::String::new();
+            use core::fmt::Write;
+            let ops_is_pipe = crate::fs::file::get_file_fd_safe(rd_fd)
+                .map(|f| {
+                    f.get_ops()
+                        .is_some_and(|o| {
+                            core::ptr::eq(o as *const _, &crate::fs::pipe::PIPE_OPS as *const _)
+                        })
+                })
+                .unwrap_or(false);
+            let _ = write!(
+                s,
+                "RD pid={} fd={} pipe_ops={}\n",
+                rd_pid, rd_fd, ops_is_pipe as u8
+            );
+            for &c in s.as_bytes() {
+                rdput(c);
+            }
+        }
+    }
     let ret = sys_read_inner(args);
     if (ret == -11 || ret == 0) && crate::debug::syscost::on() {
         if let Some(file) = crate::fs::file::get_file_fd_safe(args[0] as usize) {
@@ -87,6 +120,19 @@ pub fn sys_read(args: SyscallArgs) -> i64 {
     // kernel-fix vs OH-behavior routing.
     if ret < 0 && ret != -11 {
         crate::debug::syscost::note_read_fail(args[0] as usize, ret);
+    }
+    if rd_log && rd_fd < 16 {
+        static RDR_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if RDR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+            use crate::console::putchar_no_lock as rdrput;
+            let mut s = alloc::string::String::new();
+            use core::fmt::Write;
+            let _ = write!(s, "RD-RET pid={} fd={} ret={}\n", rd_pid, rd_fd, ret);
+            for &c in s.as_bytes() {
+                rdrput(c);
+            }
+        }
     }
     ret
 }

@@ -199,51 +199,45 @@ pub fn lastsys_latch_arm() {
 }
 
 pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
-    // resume-hunt CURRENT-LIE check: a syscall entry frame is pushed on
-    // TSS.rsp0, which the switch-in set to THE INCOMING TASK's stack —
-    // so the frame address MUST live inside current()'s kernel stack.
-    // If it does not, the per-CPU current slot names a FOREIGN task and
-    // every derivation from current() in this syscall (fdtable, pid,
-    // files, creds) acts on the foreign task's state: the bench child's
-    // result write then lands in a foreign pipe (benchmp's write is
-    // unchecked) and its parent waits forever — the silent-child-hang
-    // chain, with the W-EBADF-ROFLAGS face (first read foreign,
-    // recheck correct) as its transient leg. Bench-shaped pids only,
-    // budget 8, raw console.
+    // resume-hunt CURRENT-LIE check (GATE-FREE form): the syscall entry
+    // frame was pushed on TSS.rsp0 — the stack of the task the switch-in
+    // installed (x86_update_rsp0). The per-CPU current slot was
+    // published for the SAME task at the same switch. A divergence at
+    // syscall entry = the slot names a FOREIGN task, and every
+    // current()-derivation in this syscall (fdtable, pid, files, creds)
+    // acts on the foreign task's state: the bench child's result write
+    // lands in a foreign pipe (benchmp's write is unchecked) and its
+    // parent waits forever — the silent-child-hang chain; the
+    // W-EBADF-ROFLAGS face (first read foreign, recheck correct) is its
+    // transient leg. The previous form gated on current_pid() — which is
+    // the LYING pid itself — so a fully-foreign current() hid from its
+    // own detector. The rsp0-task ledger is the truth source: written
+    // only by x86_update_rsp0 (the abort branch never reaches it, so
+    // aborted switches keep the pair consistent). Zero extra cost beyond
+    // two atomic loads per syscall; the report is budget-gated.
+    #[cfg(feature = "x86_64")]
     {
-        let slot_pid = crate::process::current_pid();
-        if (306..320).contains(&slot_pid) {
+        let cpu = crate::arch::cpu_id() as usize;
+        let slot_task = crate::arch::x86_64::smp::current_task_ptr_of(cpu);
+        let rsp0_task = crate::arch::arch_floor::x86_64::trap::rsp0_task_of(cpu);
+        if slot_task != rsp0_task && slot_task != 0 && rsp0_task != 0 {
             static LIE_N: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
-            let frame = regs as *const PtRegs as usize;
-            let lied = if let Some(cur) = crate::sched::current() {
-                let bot = cur.kernel_stack_bottom();
-                let top = cur.kernel_stack_top();
-                !(frame >= bot && frame < top)
-            } else {
-                true
-            };
-            if lied && LIE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            if LIE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
                 use crate::console::putchar_no_lock as lieput;
                 let mut s = alloc::string::String::new();
                 use core::fmt::Write;
-                let (bot, top, cur_comm) = if let Some(cur) = crate::sched::current() {
-                    let c = alloc::string::ToString::to_string(&cur.comm_str());
-                    (cur.kernel_stack_bottom(), cur.kernel_stack_top(), c)
-                } else {
-                    (0, 0, alloc::string::String::from("<none>"))
-                };
-                let cpu = crate::arch::cpu_id() as usize;
+                let sp = crate::sched::edges::task_shared(slot_task as *mut crate::process::task::Task);
+                let rp = crate::sched::edges::task_shared(rsp0_task as *mut crate::process::task::Task);
                 let _ = write!(
                     s,
-                    "CURRENT-LIE slot_pid={} frame={:#x} slot_stack=[{:#x},{:#x}) comm='{}' cpu={} slot_task=0x{:x} writer={} writer_task=0x{:x}\n",
-                    slot_pid,
-                    frame,
-                    bot,
-                    top,
-                    cur_comm,
+                    "CURRENT-LIE cpu={} slot_pid={} comm='{}' rsp0_pid={} rsp0_comm='{}' nr={} writer={} writer_task=0x{:x}\n",
                     cpu,
-                    crate::arch::x86_64::smp::current_task_ptr_of(cpu),
+                    sp.pid(),
+                    core::str::from_utf8(&*sp.comm()).unwrap_or("?"),
+                    rp.pid(),
+                    core::str::from_utf8(&*rp.comm()).unwrap_or("?"),
+                    syscall_get_nr(regs) as i64,
                     crate::sched::sched::SLOT_WRITER[cpu].load(core::sync::atomic::Ordering::Relaxed),
                     crate::sched::sched::SLOT_WRITER_TASK[cpu].load(core::sync::atomic::Ordering::Relaxed),
                 );

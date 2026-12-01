@@ -1355,11 +1355,13 @@ pub fn do_exit(exit_code: i32) -> ! {
             use core::fmt::Write;
             let _ = write!(
                 s,
-                "BENCH-EXIT pid={} j={} code={} arm={:#x}\n",
+                "BENCH-EXIT pid={} j={} code={} arm={:#x} ppid_view={} parent_ptr=0x{:x}\n",
                 bpid,
                 crate::drivers::timer::get_jiffies(),
                 exit_code,
-                cur.resume_arm_word()
+                cur.resume_arm_word(),
+                cur.ppid(),
+                cur.parent_task_ptr() as usize
             );
             for &c in s.as_bytes() {
                 bxput(c);

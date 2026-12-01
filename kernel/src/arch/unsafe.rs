@@ -10781,6 +10781,21 @@ pub mod x86_64 {
                 Some(t) => t.get_kernel_stack().map_or(0, |p| p as u64),
                 None => 0,
             };
+            // resume-hunt: the RSP0-STACK OWNER ledger. Every syscall
+            // entry frame is pushed on TSS.rsp0 — THIS task's stack — so
+            // the frame-vs-slot comparison in syscall_handler has a
+            // gate-free truth source: the task rsp0 names. Updated here
+            // (the only rsp0 writer on the switch path), read-only
+            // elsewhere. The abort path never touches rsp0 (the
+            // .Lswitch_abort branch precedes this call), so the pair
+            // {slot, rsp0_task} stays consistent across aborted switches
+            // too — a divergence at syscall entry is a lying current.
+            {
+                let cpu = crate::arch::cpu_id() as usize;
+                if cpu < crate::config::MAX_CPUS {
+                    crate::arch::arch_floor::x86_64::trap::RSP0_TASK[cpu].store(task.as_ref().map(|t| t.as_ptr() as u64).unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
+                }
+            }
             // Kernel stacks live in the kernel heap region of the direct map
             // (VIRTUAL 0xffff8880_40000000 — the physical 0x40000000 base plus
             // the linear-map prefix), sized by KERNEL_HEAP_SIZE (512MB for the
@@ -15845,6 +15860,15 @@ pub mod x86_64 {
 
         /// Update TSS.rsp0 (the kernel stack top user entries switch to) and
         /// its %gs-readable mirror (syscall_entry).  Runs on the local CPU.
+        /// resume-hunt: read the RSP0-stack-owner ledger for `cpu`.
+        pub fn rsp0_task_of(cpu: usize) -> u64  {
+            if cpu < crate::config::MAX_CPUS {
+                RSP0_TASK[cpu].load(core::sync::atomic::Ordering::Relaxed)
+            } else {
+                0
+            }
+        }
+
         pub fn set_tss_rsp0(top: u64)  {
 
             let cpu = crate::arch::cpu_id() as usize;
@@ -15863,6 +15887,15 @@ pub mod x86_64 {
         // INV-ARCH-TRAP-70 (collected 2026-11-27): static/const moved verbatim from x86_64/trap.rs
 
         #[link_section = ".bss.stack"]
+        /// resume-hunt: the RSP0-STACK OWNER per CPU (the task whose
+        /// kernel stack user-mode syscall entries land on). Written only
+        /// by x86_update_rsp0 (the switch path); read by the
+        /// syscall-entry CURRENT-LIE check as the gate-free truth
+        /// source (the per-CPU slot can lie; the stack a frame was
+        /// pushed on cannot).
+        pub static RSP0_TASK: [core::sync::atomic::AtomicU64; crate::config::MAX_CPUS] =
+            [const { core::sync::atomic::AtomicU64::new(0) }; crate::config::MAX_CPUS];
+
         pub(crate) static mut DOUBLE_FAULT_STACKS: [DoubleFaultStack; crate::config::MAX_CPUS] =
             [const { DoubleFaultStack([0; 16384]) }; crate::config::MAX_CPUS];
         // INV-ARCH-TRAP-73 (collected 2026-11-27): the unsafe-carrying methods of this
