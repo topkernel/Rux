@@ -583,6 +583,38 @@ fn sys_openat_impl(args: SyscallArgs) -> i64 {
     match result {
         Ok(fd) => {
             if (flags & O_CLOEXEC) != 0 { crate::fs::set_cloexec_fd(fd, true); }
+            // childhang lane: record the freshly opened File's identity
+            // (ArcInner ptr + flags) for bench-shaped opens — the
+            // W-EBADF-ROFLAGS capture compares against this baseline to
+            // split slot-pointer rewrite vs in-place flags clobber
+            // (budget 8, bench-shaped tasks only).
+            if let Some(t) = crate::sched::current() {
+                let comm = t.comm_str();
+                if alloc::string::ToString::to_string(&comm).starts_with("lat_") {
+                    static OPB_N: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    if OPB_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        if let Some(ft) = t.try_fdtable() {
+                            if let Some(f) = ft.get_file_borrow(fd) {
+                                use crate::console::putchar_no_lock as oput;
+                                let mut s = alloc::string::String::new();
+                                use core::fmt::Write;
+                                let _ = write!(
+                                    s,
+                                    "OPEN-BASE pid={} fd={} file={:#x} flags={:#x}\n",
+                                    t.pid(),
+                                    fd,
+                                    f as *const _ as usize,
+                                    f.flags_bits()
+                                );
+                                for &c in s.as_bytes() {
+                                    oput(c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             fd as i64
         }
         Err(e) => e as i64,

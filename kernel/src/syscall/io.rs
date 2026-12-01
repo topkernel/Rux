@@ -560,7 +560,38 @@ pub fn sys_write(args: SyscallArgs) -> i64 {
     // take the full get_file (fget). User pointers validated above.
     match crate::fs::file::get_file_fd_fast(fd) {
         Some(f) => write_file_core(fd, f.file(), buf, count),
-        None => -errno::EBADF as i64,
+        None => {
+            // childhang lane: the bench hang loses a benchmp control
+            // pipe byte to an EBADF on a VALID fd — name the lookup
+            // leg at the failure instant (bench-shaped tasks only,
+            // budget 8/boot).
+            {
+                static EBF_N: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if EBF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    if let Some(t) = crate::sched::current() {
+                        let comm = alloc::string::ToString::to_string(&t.comm_str());
+                        if comm.starts_with("lat_") {
+                            use crate::console::putchar_no_lock as eput;
+                            let mut s = alloc::string::String::new();
+                            use core::fmt::Write;
+                            let _ = write!(
+                                s,
+                                "W-EBADF-LOOKUP pid={} comm='{}' fd={} shared={}\n",
+                                t.pid(),
+                                comm,
+                                fd,
+                                !t.fdtable_unshared()
+                            );
+                            for &c in s.as_bytes() {
+                                eput(c);
+                            }
+                        }
+                    }
+                }
+            }
+            -errno::EBADF as i64
+        }
     }
 }
 
@@ -581,6 +612,35 @@ fn write_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: u
     if flags & crate::fs::file::FileFlags::O_ACCMODE
         == crate::fs::file::FileFlags::O_RDONLY
     {
+        // childhang lane: name the flags leg — a VALID /dev/null fd
+        // (opened O_WRONLY) reading back O_RDONLY here is a flags-field
+        // clobber, not a lookup miss (budget 8, bench-shaped only).
+        {
+            static EBR_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            if EBR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                if let Some(t) = crate::sched::current() {
+                    let comm = alloc::string::ToString::to_string(&t.comm_str());
+                    if comm.starts_with("lat_") {
+                        use crate::console::putchar_no_lock as eput;
+                        let mut s = alloc::string::String::new();
+                        use core::fmt::Write;
+                        let _ = write!(
+                            s,
+                            "W-EBADF-ROFLAGS pid={} comm='{}' fd={} flags={:#x} file={:#x}\n",
+                            t.pid(),
+                            comm,
+                            fd,
+                            flags,
+                            file as *const _ as usize
+                        );
+                        for &c in s.as_bytes() {
+                            eput(c);
+                        }
+                    }
+                }
+            }
+        }
         return -errno::EBADF as i64;
     }
     // O_PATH descriptors permit no I/O (LTP open13).

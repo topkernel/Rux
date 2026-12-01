@@ -1040,6 +1040,44 @@ fn pipe_write_common(file: &File, src: usize, count: usize, user: bool) -> isize
                 total_written += count;
                 // Release lock before waking waiters
                 drop(guard);
+                // childhang lane: the bench hang loses ONE pipe byte
+                // (the benchmp "ready" write) with an empty ring at kill.
+                // Log every successful pipe write's disposition for
+                // bench-shaped writers (budget 8): who wrote how many
+                // bytes into which pipe, ring occupancy after.
+                {
+                    static PWL_N: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    if PWL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        if let Some(t) = crate::sched::current() {
+                            let comm = t.comm_str();
+                            if alloc::string::ToString::to_string(&comm).starts_with("lat_") {
+                                use crate::console::putchar_no_lock as pwput;
+                                let mut s = alloc::string::String::new();
+                                use core::fmt::Write;
+                                let readable_after = {
+                                    let b = pipe.buffer.lock();
+                                    let rp = b.read_pos.load(core::sync::atomic::Ordering::Relaxed);
+                                    let wp = b.write_pos.load(core::sync::atomic::Ordering::Relaxed);
+                                    if wp >= rp { wp - rp } else { b.size + 1 - (rp - wp) }
+                                };
+                                let _ = write!(
+                                    s,
+                                    "PW pid={} comm='{}' pipe={:#x} want={} wrote={} readable_after={}\n",
+                                    t.pid(),
+                                    comm,
+                                    pipe as *const _ as usize,
+                                    remaining,
+                                    count,
+                                    readable_after
+                                );
+                                for &c in s.as_bytes() {
+                                    pwput(c);
+                                }
+                            }
+                        }
+                    }
+                }
                 // Wake up read waiters (data available)
                 pipe.read_queue().wake_up_all();
                 // O_ASYNC: data arrived — signal read-end owners (fcntl31).
@@ -1053,6 +1091,34 @@ fn pipe_write_common(file: &File, src: usize, count: usize, user: bool) -> isize
             drop(guard);
 
             if nonblock {
+                // childhang lane: name the EAGAIN (budget 8) — a silent
+                // EAGAIN here is one of the ways the bench "ready" byte
+                // is lost with a clean fd table.
+                {
+                    static PWE_N: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    if PWE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        if let Some(t) = crate::sched::current() {
+                            let comm = t.comm_str();
+                            if alloc::string::ToString::to_string(&comm).starts_with("lat_") {
+                                use crate::console::putchar_no_lock as peput;
+                                let mut s = alloc::string::String::new();
+                                use core::fmt::Write;
+                                let _ = write!(
+                                    s,
+                                    "PW-EAGAIN pid={} pipe={:#x} want={} total={}\n",
+                                    t.pid(),
+                                    pipe as *const _ as usize,
+                                    remaining,
+                                    total_written
+                                );
+                                for &c in s.as_bytes() {
+                                    peput(c);
+                                }
+                            }
+                        }
+                    }
+                }
                 // Non-blocking mode: return bytes written or EAGAIN
                 if total_written > 0 {
                     return total_written as isize;

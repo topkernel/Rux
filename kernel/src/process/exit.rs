@@ -55,6 +55,24 @@ fn exit_robust_list(t: &Task) {
     if head == 0 || t.robust_list_len() != ROBUST_LIST_HEAD_SIZE {
         return; // not registered / legacy len — nothing to do
     }
+    // childhang lane: every nonzero exit walk — paired with the
+    // SET-ROBUST print to catch heads nobody registered (budget 8).
+    static ERL_N: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    if ERL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        use crate::console::putchar_no_lock as erput;
+        let mut s = alloc::string::String::new();
+        use core::fmt::Write;
+        let _ = write!(
+            s,
+            "EXIT-ROBUST pid={} head={:#x}\n",
+            t.pid(),
+            head
+        );
+        for &c in s.as_bytes() {
+            erput(c);
+        }
+    }
     #[cfg(feature = "dfx-futex-trace")]
     {
         use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};

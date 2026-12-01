@@ -771,6 +771,41 @@ pub fn do_clone(args: CloneArgs) -> Result<Pid, i32> {
                 crate::debug::forkprof::add(crate::debug::forkprof::P_FK_FDTABLE, fp_t_fd);
             }
 
+            // childhang lane: the bench child's fd3 resolved to a
+            // DIFFERENT File than the parent's at bench-write time —
+            // snapshot the fd3 slot on BOTH sides at the copy instant
+            // (bench-shaped parents, budget 4). Runs BEFORE set_fdtable
+            // consumes the child table Arc.
+            {
+                static FK3_N: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if FK3_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                    let pcomm = alloc::string::ToString::to_string(&current.comm_str());
+                    if pcomm.starts_with("lat_") {
+                        use crate::console::putchar_no_lock as fkput;
+                        let mut s = alloc::string::String::new();
+                        use core::fmt::Write;
+                        let p3 = current
+                            .try_fdtable()
+                            .and_then(|t| t.get_file_borrow(3))
+                            .map(|f| f as *const _ as usize);
+                        let c3 = child_fdtable.get_file_borrow(3).map(|f| f as *const _ as usize);
+                        let _ = write!(
+                            s,
+                            "FORK-FD3 parent={}({}) child={} p3={:?} c3={:?}\n",
+                            current.pid(),
+                            pcomm,
+                            child.pid(),
+                            p3,
+                            c3
+                        );
+                        for &c in s.as_bytes() {
+                            fkput(c);
+                        }
+                    }
+                }
+            }
+
             child.set_fdtable(Some(child_fdtable));
         }
 
