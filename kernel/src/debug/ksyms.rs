@@ -61,6 +61,40 @@ pub static INDEX: &[(u32, u64, u64, u8)] = generated::INDEX;
 /// the table is regenerated for the exact binary that runs it —
 /// `make build` / the lane's build-active.sh; a hand-driven single-pass
 /// cargo build must not install probes.)
+// ============================================================================
+// kernel.kptr_restrict (the reference's address-masking knob)
+// ============================================================================
+
+/// The kptr_restrict level (0/1/2, reference default 0):
+/// - 0: no restriction (addresses render to everyone);
+/// - 1: masked unless the reader holds CAP_SYSLOG;
+/// - 2: masked unconditionally.
+/// The /proc/kallsyms renderer consumes this today; %pK formatting joins
+/// the same policy when a printf-class formatter exists.
+pub static KPTR_RESTRICT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// Current level (sysctl read-back).
+pub fn kptr_restrict() -> u32 {
+    KPTR_RESTRICT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sysctl write side (clamped by the caller to 0..=2).
+pub fn set_kptr_restrict(v: u32) {
+    KPTR_RESTRICT.store(v, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// May the CURRENT reader see kernel addresses (kallsyms rows, future
+/// %pK)? The reference's kallsyms_show_value semantics: level 0 = yes;
+/// level 1 = yes only with CAP_SYSLOG; level 2 = never.
+pub fn addresses_visible() -> bool {
+    match kptr_restrict() {
+        0 => true,
+        1 => crate::security::capable(crate::security::CAP_SYSLOG),
+        _ => false,
+    }
+}
+
 pub fn table_valid() -> bool {
     if INDEX.is_empty() {
         return false;

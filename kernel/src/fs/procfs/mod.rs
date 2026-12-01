@@ -214,6 +214,11 @@ pub enum PidFileKind {
     /// function (fs/proc/base.c proc_wchan; the M43 fill — also feeds
     /// stat field 35).
     Wchan,
+    /// /proc/[pid]/syscall — the syscall the task is parked in (the
+    /// reference's proc_pid_syscall: `nr arg0..arg5 sp pc` in hex for
+    /// an in-syscall task, `-1 sp pc` when not in one, `running` when
+    /// the task is on a CPU; the M44 fill).
+    Syscall,
 }
 
 /// ProcFS node type
@@ -468,6 +473,7 @@ impl ProcFSNode {
                 PidFileKind::AttrKeycreate => pid::attr_get(pid, pid::ATTR_KEYCREATE),
                 PidFileKind::Stack => pid::generate_stack(pid),
                 PidFileKind::Wchan => pid::generate_wchan(pid),
+                PidFileKind::Syscall => pid::generate_syscall(pid),
                 // Symlinks handled by get_link_target()
                 PidFileKind::Exe | PidFileKind::Cwd => Vec::new(),
             };
@@ -884,6 +890,29 @@ self.create_dynamic_file("cgroups", || {
             b"sched_schedstats".to_vec(),
             sysctl::generate_sched_schedstats,
             sysctl::write_sched_schedstats,
+            self.alloc_ino(),
+        )));
+        // kptr_restrict — kernel-address visibility (kallsyms masking;
+        // the reference's default 0 = unrestricted).
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"kptr_restrict".to_vec(),
+            sysctl::generate_kptr_restrict,
+            sysctl::write_kptr_restrict,
+            self.alloc_ino(),
+        )));
+        // dmesg_restrict — unprivileged kernel-log read gate (default 0).
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"dmesg_restrict".to_vec(),
+            sysctl::generate_dmesg_restrict,
+            sysctl::write_dmesg_restrict,
+            self.alloc_ino(),
+        )));
+        // sysrq — the SysRq mask (default 1 = all enabled, the mainline
+        // default).
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"sysrq".to_vec(),
+            sysctl::generate_sysrq,
+            sysctl::write_sysrq,
             self.alloc_ino(),
         )));
         // Watchdog / hung-task knobs (reference names; defaults preserve
@@ -1356,6 +1385,7 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
                 "mountinfo" => Some(mounts::generate_mountinfo()),
                 "stack" => Some(pid::generate_stack(pid)),
                 "wchan" => Some(pid::generate_wchan(pid)),
+                "syscall" => Some(pid::generate_syscall(pid)),
                 _ => None,
             };
         }
@@ -1413,6 +1443,7 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
                 "mounts" => Some(mounts::generate()),
                 "stack" => Some(pid::generate_stack(pid)),
                 "wchan" => Some(pid::generate_wchan(pid)),
+                "syscall" => Some(pid::generate_syscall(pid)),
                 _ => None,
             };
         }
@@ -1553,6 +1584,7 @@ fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
             b"mountinfo" => PidFileKind::Mountinfo,
             b"stack" => PidFileKind::Stack,
             b"wchan" => PidFileKind::Wchan,
+            b"syscall" => PidFileKind::Syscall,
             _ => {
                 // /proc/[pid]/fd — the fd subdirectory (review 5.7: used to
                 // exist only behind a syscall-layer string special case, so
@@ -1936,6 +1968,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
             b"mountinfo" => PidFileKind::Mountinfo,
             b"stack" => PidFileKind::Stack,
             b"wchan" => PidFileKind::Wchan,
+            b"syscall" => PidFileKind::Syscall,
             _ => {
                 // /proc/[pid]/fd directory (review 5.7): a synthetic
                 // directory whose readdir lists the target's open fds —

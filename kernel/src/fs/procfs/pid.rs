@@ -723,6 +723,108 @@ pub fn generate_wchan(pid: u64) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// /proc/[pid]/syscall — the syscall the task is parked in (the
+/// reference's fs/proc/base.c proc_pid_syscall, the M44 fill). Shapes:
+///
+/// - `running` — the task is on a CPU (or is the reader itself): the
+///   reference's task_current_syscall -EAGAIN path;
+/// - `nr 0xarg0 0xarg1 0xarg2 0xarg3 0xarg4 0xarg5 0xsp 0xpc` — an
+///   in-syscall task (nr DECIMAL, everything else hex, the reference
+///   printf grammar);
+/// - `-1 0xsp 0xpc` — parked outside a syscall.
+///
+/// Frame evidence per arch:
+/// - riscv64: the saved scause (PtRegs.cause == 8 = supervisor
+///   syscall) says the frame is a syscall frame; nr = a7, args =
+///   orig_a0 a1..a5, sp = sp, pc = epc.
+/// - x86_64: the reference's orig_ax=-1-on-non-syscall-entry
+///   convention (TRAP_STUB pushes $-1 into the slot, the SYSCALL stub
+///   pushes the nr); args = rdi rsi rdx r10 r8 r9, sp = rsp, pc = rip.
+///
+/// A task on a CPU renders `running` before the frame is touched (a
+/// live frame is mid-flight — the same discipline as /proc/[pid]/stack).
+pub fn generate_syscall(pid: u64) -> Vec<u8> {
+    use crate::process::{current_pid, current_task};
+    use alloc::string::ToString;
+
+    let task = if current_pid() as u64 == pid {
+        current_task()
+    } else {
+        match PinnedTask::lookup(pid as u32) {
+            Some(mut g) => Some(g.get()),
+            None => return Vec::new(),
+        }
+    };
+    let Some(task) = task else { return Vec::new() };
+    if task.on_cpu() {
+        return b"running\n".to_vec();
+    }
+    let Some(regs) = task.pt_regs_ref() else {
+        return b"running\n".to_vec();
+    };
+
+    // Arch-narrowed (nr, args, sp, pc) + in_syscall flag.
+    #[cfg(feature = "riscv64")]
+    let (nr, args, sp, pc) = {
+        let in_syscall = regs.cause == 8;
+        (
+            if in_syscall { regs.a7 as i64 } else { -1 },
+            [
+                regs.orig_a0, regs.a1, regs.a2, regs.a3, regs.a4, regs.a5,
+            ],
+            regs.sp,
+            regs.epc,
+        )
+    };
+    #[cfg(feature = "x86_64")]
+    let (nr, args, sp, pc) = {
+        let nr = regs.syscall_nr(); // orig_rax; -1 = not a syscall frame
+        (
+            nr,
+            [
+                regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9,
+            ],
+            regs.rsp,
+            regs.rip,
+        )
+    };
+    #[cfg(feature = "aarch64")]
+    let (nr, args, sp, pc) = {
+        // syscallno (x8) is only meaningful on SVC frames; the ESR EC
+        // field distinguishes them (0x15 = SVC from AArch64) the way the
+        // reference's arm64 syscall_get_nr consumers do. Non-SVC frames
+        // report the -1 row (the reference's arm64 entry also leaves
+        // syscallno stale otherwise).
+        let esr_ec = (regs.esr >> 26) & 0x3f;
+        let in_syscall = esr_ec == 0x15 && regs.user_mode();
+        (
+            if in_syscall { regs.syscall_nr() } else { -1 },
+            regs.syscall_args(),
+            regs.sp,
+            regs.pc,
+        )
+    };
+
+    let mut out = alloc::string::String::new();
+    if nr < 0 {
+        core::fmt::write(
+            &mut out,
+            format_args!("-1 0x{:x} 0x{:x}\n", sp, pc),
+        )
+        .ok();
+    } else {
+        core::fmt::write(
+            &mut out,
+            format_args!(
+                "{} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}\n",
+                nr, args[0], args[1], args[2], args[3], args[4], args[5], sp, pc
+            ),
+        )
+        .ok();
+    }
+    out.into_bytes()
+}
+
 pub fn generate_stat(pid: u64) -> Vec<u8> {
     use crate::process::{current_task, current_pid, find_task_by_pid};
     use alloc::string::ToString;

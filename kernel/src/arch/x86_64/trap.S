@@ -142,7 +142,12 @@ stub_\vec:
      * restores the user's own flags on return to user. */
     cld
     .if \ec == 0
-    pushq $0                     /* dummy error code -> orig_rax slot */
+    /* orig_rax = -1 on non-syscall entries (the reference's entry_64
+     * `movq $-1, ORIG_RAX` convention): the slot distinguishes
+     * "syscall frame, slot = nr" from "any other frame, no nr" —
+     * /proc/[pid]/syscall keys on it, and nothing else reads the
+     * dummy on non-EC frames (EC frames push the hw error code). */
+    pushq $-1
     .endif
     /* GPRs in reverse struct order: rdi ends highest (0x70), r15 lowest */
     pushq %rdi
@@ -271,7 +276,7 @@ TRAP_STUB 47
 .global stub_spurious
 .hidden stub_spurious
 stub_spurious:
-    pushq $0
+    pushq $-1                    /* orig_rax dummy: not a syscall frame */
     pushq %rdi
     pushq %rsi
     pushq %rdx

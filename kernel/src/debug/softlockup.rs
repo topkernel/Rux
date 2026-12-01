@@ -187,16 +187,23 @@ pub fn check_intr(regs: &crate::arch::pt_regs::PtRegs) {
 }
 
 fn check_inner(regs: Option<&crate::arch::pt_regs::PtRegs>) {
+    // R57: refresh the timer-count liveness table on EVERY boot, before
+    // any consumer (the scheduler's slot-capture steal) reads it. This
+    // used to sit after the ENABLED gate — safe only because init() armed
+    // the detector on every boot; the release-gate consolidation makes
+    // the detector default-OFF (config::DEBUG_SOFTLOCKUP), and the
+    // scheduler's cpu_irq_frozen_ms/last_touch_ns consumers are
+    // load-bearing whether or not the detector reports. The cost when the
+    // detector is off is exactly this refresh loop (the part the
+    // scheduler depends on) + one Acquire load.
+    let now = now_ns();
+    note_irq_counts(now);
+
     if !ENABLED.load(Ordering::Acquire) || !watchdog_enabled() {
         return;
     }
 
-    let now = now_ns();
     let threshold_ns = threshold_secs().saturating_mul(1_000_000_000);
-
-    // R57: refresh the timer-count liveness table before any consumer
-    // (the scheduler's slot-capture steal) reads it.
-    note_irq_counts(now);
 
     for cpu in 0..MAX_CPUS {
         // Skip CPUs that haven't received any timer interrupt yet.

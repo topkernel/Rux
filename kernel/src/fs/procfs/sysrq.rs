@@ -272,6 +272,61 @@ fn print_help() {
     crate::println!("sysrq: _cmd    - run several commands in sequence");
 }
 
+// ============================================================================
+// /proc/sys/kernel/sysrq — the mask (the reference's __sysrq_enabled).
+//
+// Reference semantics (Documentation/admin-guide/sysrq.rst):
+//   0  = disable every SysRq function;
+//   1  = enable all functions (the mainline default,
+//        CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE = 1);
+//   >1 = a per-function-class bitmask (include/linux/sysrq.h):
+//        0x0002 loglevel, 0x0004 keyboard (SAK/unraw), 0x0008 dumps
+//        (tasks/regs/mem/timers/locks/backtraces), 0x0010 sync,
+//        0x0020 remount-ro, 0x0040 signalling (e/i/f), 0x0080
+//        boot/poweroff, 0x0100 nice-RT.
+// A masked-off operation prints the reference's "SysRq: This sysrq
+// operation is disabled." line. Unlisted keys fall to the help text
+// without a mask check (the reference's table lookup fails first).
+static SYSRQ_MASK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// Read-back for the sysctl.
+pub fn mask_value() -> u32 {
+    SYSRQ_MASK.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sysctl write side: the raw mask (0/1/bitmask, no range validation —
+/// the reference proc handler is an unconstrained int and 1 keeps its
+/// "all" meaning on read-back).
+pub fn set_mask_value(v: u32) {
+    SYSRQ_MASK.store(v, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Does the current mask allow the operation class `bit`?
+#[inline]
+fn sysrq_allows(bit: u32) -> bool {
+    let v = mask_value();
+    v == 1 || (v != 0 && v & bit != 0)
+}
+
+/// The per-command enable_mask, the upstream sysrq_key_table values
+/// (include/linux/sysrq.h SYSRQ_ENABLE_*). `None` for keys with no
+/// upstream table entry (they print help, ungated).
+fn enable_mask(cmd: u8) -> Option<u32> {
+    match cmd {
+        b'0'..=b'9' => Some(0x0002),                 // SYSRQ_ENABLE_LOG
+        b'r' | b'k' => Some(0x0004),                 // SYSRQ_ENABLE_KEYBOARD
+        b'c' | b'd' | b'l' | b'm' | b'p' | b'q' | b't' | b'w' | b'x' | b'y' | b'z' => {
+            Some(0x0008)                             // SYSRQ_ENABLE_DUMP
+        }
+        b's' => Some(0x0010),                        // SYSRQ_ENABLE_SYNC
+        b'u' => Some(0x0020),                        // SYSRQ_ENABLE_REMOUNT
+        b'e' | b'f' | b'i' => Some(0x0040),          // SYSRQ_ENABLE_SIGNAL
+        b'b' | b'o' => Some(0x0080),                 // SYSRQ_ENABLE_BOOT
+        b'n' => Some(0x0100),                        // SYSRQ_ENABLE_RTNICE
+        _ => None,
+    }
+}
+
 /// Write handler for `/proc/sysrq-trigger`.
 pub fn write_trigger(buf: &[u8]) -> i32 {
     let text = match core::str::from_utf8(buf) {
@@ -288,11 +343,23 @@ pub fn write_trigger(buf: &[u8]) -> i32 {
         // Several commands in sequence: the underscore prefix is Linux's
         // way of saying "every following character is a command".
         for cmd in rest.bytes() {
-            run_command(cmd);
+            gated_run(cmd);
         }
     } else {
         // Otherwise only the first character is handled.
-        run_command(text.as_bytes()[0]);
+        gated_run(text.as_bytes()[0]);
     }
     buf.len() as i32
+}
+
+/// One command with the kernel.sysrq mask check (the reference's
+/// __handle_sysrq check_mask step: a table entry whose enable_mask the
+/// mask does not cover prints the disabled line instead of running).
+fn gated_run(cmd: u8) {
+    match enable_mask(cmd) {
+        Some(bit) if !sysrq_allows(bit) => {
+            crate::println!("SysRq: This sysrq operation is disabled.");
+        }
+        _ => run_command(cmd),
+    }
 }

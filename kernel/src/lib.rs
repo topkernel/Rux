@@ -983,7 +983,10 @@ pub fn rust_main_tail() -> ! {
         // bootsample (cmdline perfsample=<s>): kernel-side boot-window
         // tick sampler (oh-dbg lane). Arm before the window should start
         // counting; the dump kthread writes /data/perf.data at window
-        // end and powers off.
+        // end and powers off. Compile-out class (debug-bootsample
+        // feature) of the release-gate consolidation: release builds
+        // carry none of it.
+        #[cfg(feature = "debug-bootsample")]
         {
             debug::bootsample::init();
         }
@@ -1045,7 +1048,11 @@ pub fn rust_main_tail() -> ! {
         // secondaries are online, same context as ksoftirqd; the early
         // debug::init() slot runs BEFORE start_secondaries so its wake_up
         // IPIs could target offline CPUs). Its sleep loop is timer-driven.
-        {
+        // Boot-start class (config::DEBUG_HUNG_TASK) of the release-gate
+        // consolidation: release default OFF (2026-11-29 directive), the
+        // DEBUG=1 profile starts it; /proc/sys/kernel/hung_task_* sysctls
+        // stay present either way.
+        if crate::config::DEBUG_HUNG_TASK {
             crate::debug::hung_task::init();
             print_status("dfx", "khungtaskd hung-task detector", true);
         }
@@ -1258,7 +1265,9 @@ pub fn rust_main_tail() -> ! {
         // starves them and the wedge never forms; observed on x86_64
         // KVM, 2026-11-08). No-op on every boot that does not ask for
         // it; unit-test builds drive their own instance from
-        // run_all_tests instead.
+        // run_all_tests instead. Compile-out class (debug-dlspin
+        // feature) of the release-gate consolidation.
+        #[cfg(feature = "debug-dlspin")]
         crate::debug::dlspin::late_init();
 
         // NMI hard-lockup detector late slot (x86_64, debug-alignment

@@ -20,6 +20,41 @@
 // then the collected scatter (per-source-file modules; INV-ARCH-*)
 // ===========================================================================
 
+/// faaround verdict cache (release-gate consolidation, audit item G5:
+/// cmdline::get_param walks the whole cmdline string and allocates a
+/// String PER CALL — never on the page-fault path). Verdict values:
+/// 0 = unresolved, 1 = disabled (faaround=0), 2 = enabled (the
+/// default, absent or any other value). The first fault can fire
+/// BEFORE cmdline::init: an unresolved verdict takes the enabled
+/// default (the toggle only ever disables) and the cache stays
+/// unresolved so the real answer is taken once the cmdline exists.
+/// Same discipline as the trap path's KP_ARMED verdict cache.
+static FAAROUND_VERDICT: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+/// One resolved faaround verdict for both call sites (the
+/// fault-around window fn and the fault dispatch condition).
+pub(crate) fn faaround_enabled() -> bool {
+    match FAAROUND_VERDICT.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            match crate::cmdline::get_cmdline() {
+                // cmdline not parsed yet: enabled default, stay unresolved.
+                None => true,
+                Some(_) => {
+                    let v = match crate::cmdline::get_param("faaround") {
+                        Some(ref s) if s == "0" => 1u8,
+                        _ => 2u8,
+                    };
+                    FAAROUND_VERDICT.store(v, core::sync::atomic::Ordering::Relaxed);
+                    v == 2
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "riscv64")]
 pub mod riscv64 {
     // ---------------------------------------------------------------------------
@@ -8850,6 +8885,7 @@ pub mod riscv64 {
             /// RSS-counted exactly like an individually faulted page (the Anonymous
             /// arm of the single-page path above). `faaround=0` on the kernel
             /// cmdline disables the whole mechanism.
+
             pub(crate) fn anon_faultaround_forward(
                 addr_space: &AddressSpace,
                 root_ppn: u64,
@@ -8858,7 +8894,7 @@ pub mod riscv64 {
                 pte_flags: u64,
             )  {
 
-                if crate::cmdline::get_param("faaround").map(|v| v == "0").unwrap_or(false) {
+                if !crate::arch::arch_floor::faaround_enabled() {
                     return;
                 }
                 let window_end = (from_page + ANON_FAULTAROUND_PAGES * PAGE_SIZE_USIZE).min(vma_end);
@@ -19489,9 +19525,7 @@ pub mod x86_64 {
                     && is_write
                     && !vma_flags.contains(crate::mm::vma::VmaFlags::SHARED)
                     && vma_end - vma_start >= ANON_FAULTAROUND_MIN_VMA
-                    && crate::cmdline::get_param("faaround")
-                        .map(|v| v != "0")
-                        .unwrap_or(true)
+                    && crate::arch::arch_floor::faaround_enabled()
                 {
                     let fault_page = page_virt_addr.as_usize() & !(PAGE_SIZE_USIZE - 1);
                     // Window: forward pages up to the first ALREADY-MAPPED one (the
