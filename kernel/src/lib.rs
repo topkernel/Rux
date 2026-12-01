@@ -1267,7 +1267,7 @@ pub fn rust_main_tail() -> ! {
             );
         }
 
-        // dlspin synthetic-deadlock proof hook (spindeadlock=1, D-31).
+        // dlspin synthetic-deadlock proof hook (enable_debug_drill_dlspin, D-31).
         // This LATE slot is load-bearing: the holder/waiter kthreads
         // must be schedulable, and secondaries only join the scheduler
         // after signal_boot_complete() above (until then they park in

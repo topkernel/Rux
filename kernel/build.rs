@@ -766,8 +766,9 @@ pub const ENABLE_BPF: bool = {};
 // ============================================================
 // Debug Feature Domain (release-gate consolidation)
 // ============================================================
-// The effective value of every entry is `Kernel.toml default OR the debug
-// profile` (build/Makefile DEBUG=1 exports RUX_DEBUG_PROFILE=1). The
+// The effective value of every entry comes from Kernel.toml plus the
+// merged config fragments (kernel/configs/*.toml; `make build DEBUG=1`
+// merges the debug profile, `DRILL=<name>` a drill fragment). The
 // compile-out-class constants additionally OR in their Cargo feature
 // (CARGO_FEATURE_*), so these constants always describe what is actually
 // compiled in. Kernel.toml [features] carries the documented inventory and

@@ -3,7 +3,7 @@
 //! Copyright (c) 2026 Fei Wang
 //!
 //! Context-switch / wake / IPC-syscall cost anatomy (closegap lane,
-//! cmdline `cctx=1`).
+//! enable_debug_cctx config key).
 //!
 //! lmbench gap attribution probe for the four worst latency rows:
 //! lat_sem (12x), lat_unix (3.9x), lat_ctx (3.4-5.1x), lat_pipe (3.3x).
@@ -21,8 +21,8 @@
 //! - sys_semtimedop: prelude, each try_apply_semops, the blocking park.
 //! - pipe read/write, unix stream send/recv: whole-op brackets.
 //!
-//! Discipline: same contract as fsw/syscost — own cmdline key (`cctx=1`),
-//! lazy-armed after cmdline init, NS sums with a count each (averages at
+//! Discipline: same contract as fsw/syscost — own config key (enable_debug_cctx),
+//! lazy-armed from the constant, NS sums with a count each (averages at
 //! dump), zero traffic when off (one Relaxed load per stamp call), dump
 //! from the shutdown cascade (every probe rig ends in reboot(2)).
 //!

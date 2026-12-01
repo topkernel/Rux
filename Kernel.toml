@@ -372,14 +372,15 @@ enable_debug_mpkguard = false
 # table, slub_debug poison/red-zone, slab accounting rows.
 #
 # Always-compiled measured-zero exemption class (2026-11-29 directive's only
-# exemption; NOT Kernel.toml features — each is cmdline/event-gated at one
-# relaxed load per site and carries its merge-gate band in §1.7 of the
-# alignment doc): the trace event sites themselves (109 events, armed()
-# default false, tracing_on default off), the merge-gate instruments
-# (syscost, fsw, filerd, cctx, unixrd, forkprof, mmprof, allocwatch,
-# memwatch, ledger, mmforensics, driftwatch, metawatch, lostpark,
-# monowatch, wakewatch, sched_ev, taskdump, switches injectors), kallsyms
-# symbolization, oops/taint/pstore (alignment surfaces, always on).
+# exemption; each is config/event-gated at one relaxed load per site and
+# carries its merge-gate band in §1.7 of the alignment doc): the trace
+# event sites themselves (109 events, armed() default false, tracing_on
+# default off), the merge-gate instruments (syscost, fsw, filerd, cctx,
+# unixrd, forkprof, mmprof, allocwatch, memwatch, ledger, mmforensics,
+# driftwatch, metawatch, lostpark, monowatch, wakewatch, sched_ev,
+# taskdump, switches injectors — the boot-flag-armed ones now carry
+# enable_debug_* keys above), kallsyms symbolization, oops/taint/pstore
+# (alignment surfaces, always on).
 
 [filesystem]
 # Pipe buffer size (bytes) - 16KB

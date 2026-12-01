@@ -7,7 +7,7 @@
 //! avg 53us, 50-70x the reference kernel's 1-5us class; distributeddata's
 //! 27-32s SA init rides this family).
 //!
-//! Armed by the kernel cmdline `mmprof=1` (own key, forkprof pattern; no
+//! Armed by the enable_debug_mmprof config key (own key, forkprof pattern; no
 //! debug/switches.rs bit consumed). Cost when off: one relaxed load per
 //! hook. Cost when on: ~6 rdtsc+fetch_add brackets per mmap/mprotect —
 //! noise against a 72us syscall.
@@ -97,7 +97,7 @@ static COMMS: [CommEnt; COMM_SLOTS] = [EMPTY_COMM; COMM_SLOTS];
 
 static ARMED: AtomicU8 = AtomicU8::new(0);
 
-/// Cached arm check (forkprof::on pattern; never cache before cmdline).
+/// Cached arm check (forkprof::on pattern; the verdict is a constant).
 #[inline]
 pub fn on() -> bool {
     match ARMED.load(Ordering::Relaxed) {
