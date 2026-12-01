@@ -213,6 +213,10 @@ fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
     // genuinely full, or did the free lists fragment/empty some other
     // way?). Lock-free census — see buddy_free_census_lockfree; taking
     // the allocator lock here could wedge the very print we die on.
+    // Plus the page-cache total (warn_alloc's show_mem shape): the
+    // cache is the one consumer that can lawfully hold gigabytes, so
+    // "heap full" without the cache number names nothing. 2026-12-01
+    // ubx11 face: heap 976MB free=0K — which consumer holds it?
     {
         let (heap_size, free_bytes, blocks) = crate::mm::buddy_free_census_lockfree();
         taskdump_raw_line(b"\nALLOCTHROW heap: size=");
@@ -225,7 +229,12 @@ fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
             taskdump_dec(blocks[i] as u64);
             taskdump_raw_line(b" ");
         }
-        taskdump_raw_line(b"\n");
+        let cp = crate::fs::page_cache::page_cache_total_pages();
+        taskdump_raw_line(b" cache_pages=");
+        taskdump_dec(cp as u64);
+        taskdump_raw_line(b" (");
+        taskdump_dec((cp as u64 * 4096 / 1024) as u64);
+        taskdump_raw_line(b"K)\n");
     }
     // alloc-crash r12-16: the heap ledger at the exhaustion moment — the
     // live-per-call-site table is the evidence that names the consumer.
