@@ -574,6 +574,11 @@ pub fn sys_write(args: SyscallArgs) -> i64 {
                 if WC_PID.load(core::sync::atomic::Ordering::Relaxed) != pid {
                     WC_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
                     WC_N.store(0, core::sync::atomic::Ordering::Relaxed);
+                    // resume-hunt fix: same slot-churn overflow as the SC
+                    // census (see dispatch.rs) — reset the whole window
+                    // with the pid.
+                    WC_LAST.store(0, core::sync::atomic::Ordering::Relaxed);
+                    WC_MARK.store(0, core::sync::atomic::Ordering::Relaxed);
                 }
                 let n = WC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
                 let j = crate::drivers::timer::get_jiffies();
@@ -594,7 +599,7 @@ pub fn sys_write(args: SyscallArgs) -> i64 {
                                 pid,
                                 j,
                                 n,
-                                n - last
+                                n.wrapping_sub(last)
                             );
                             for &c in s.as_bytes() {
                                 wcput(c);

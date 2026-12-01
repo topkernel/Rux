@@ -1338,6 +1338,34 @@ pub fn do_exit(exit_code: i32) -> ! {
             }
         }
     };
+    // resume-hunt: bench task exit marker. The kill-time inference
+    // "SIGTERM kills the frozen child" was never positively verified —
+    // this line (bench pids only, budget 8) names every bench-pid
+    // exit so the campaign can separate "child died at kill" from
+    // "child orphaned, boot powered down around its corpse".
+    {
+        static BX_N: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        let bpid = crate::process::current_pid();
+        if (306..320).contains(&bpid)
+            && BX_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
+        {
+            use crate::console::putchar_no_lock as bxput;
+            let mut s = alloc::string::String::new();
+            use core::fmt::Write;
+            let _ = write!(
+                s,
+                "BENCH-EXIT pid={} j={} code={} arm={:#x}\n",
+                bpid,
+                crate::drivers::timer::get_jiffies(),
+                exit_code,
+                cur.resume_arm_word()
+            );
+            for &c in s.as_bytes() {
+                bxput(c);
+            }
+        }
+    }
 
     // Leg-52 item 0 (fleet s19/s24-r30, stress-lane A/B verdict):
     // release the direct-reclaim gate if THIS task dies while still

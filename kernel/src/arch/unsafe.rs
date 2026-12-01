@@ -281,6 +281,15 @@ pub mod riscv64 {
             // pick targets) — the one register/stack switch edge.
             { unsafe { __switch_to(prev, next) } };
 
+            // resume-hunt: EXECUTION-TRUTH disarm (regular resume, riscv64
+            // twin of the x86 resumed-tail site). The __switch_to return
+            // landed HERE in the resumed task's own continuation; the
+            // newborn path bypasses this tail and disarms at
+            // schedule_tail instead.
+            if let Some(cur) = crate::sched::current() {
+                cur.resume_arm_clear();
+            }
+
             // Restore the incoming task's FPU state (review ARCH-H1). tp and the
             // per-CPU current now refer to `next`; locals above are invalid, so
             // resolve the task via sched::current(). Without this, every task
@@ -290,10 +299,10 @@ pub mod riscv64 {
             if let Some(cur) = crate::sched::current() {
                 // cur is the task now running on this hart.
                 // SAFETY: cur is the task now running on this hart.
-                
+
                     cur.thread_mut().restore_fpu();
                     cur.thread_mut().restore_vstate();
-                
+
             }
         }
 
@@ -10446,6 +10455,18 @@ pub mod x86_64 {
             // (the SWITCHIN-DEAD arm aborts after a successful affirm —
             // its pending marker must retire with the pick).
             crate::sched::sched::pending_resume_clear(cpu);
+            // resume-hunt: the SWITCHIN-DEAD arm can abort AFTER a
+            // successful affirm — next's execution-truth arm must retire
+            // with the aborted pick too (the resume will never be
+            // delivered by this chain; the task stays unpicked until
+            // re-picked, which re-arms through the publish twin).
+            if !next.is_null() {
+                // SAFETY: the asm/early-check callers pass the two pick
+                // targets (same liveness proof as the borrow above).
+                if let Some(n) = crate::process::task_ref::TaskBorrow::from_raw(next) {
+                    n.resume_arm_clear();
+                }
+            }
             crate::sched::sched::republish_current_after_abort(cpu, prev.as_ptr());
             crate::sched::sched::r56_report_switch_abort(cpu, prev.pid());
 
@@ -10673,6 +10694,20 @@ pub mod x86_64 {
             // pick targets) — the one register/stack switch edge.
             { unsafe { __switch_to(prev, next) } };
 
+            // resume-hunt: EXECUTION-TRUTH disarm (regular resume). The
+            // ret from __switch_to landed HERE for every non-newborn
+            // switch-in — this frame is the resumed task's own
+            // continuation (current == next after a successful switch;
+            // == prev on the abort path, whose arm word was already
+            // cleared or never set). A task whose arm word survives this
+            // point never had its resume delivered.
+            {
+                let cur = crate::sched::current();
+                if let Some(c) = cur {
+                    c.resume_arm_clear();
+                }
+            }
+
             // cctx: the incoming task closes the asm bracket parked by the
             // outgoing task on this CPU (IRQs stayed off across the switch).
             {
@@ -10887,6 +10922,16 @@ pub mod x86_64 {
                     // 1 Hz pending-resume watchdog convicts a chain that
                     // never finishes — the boot8 fork-resume-loss face).
                     crate::sched::sched::pending_resume_set(cpu as usize, next.pid());
+                    // resume-hunt: per-task EXECUTION-TRUTH arm. From here
+                    // the asm is committed to restoring next's registers;
+                    // the word retires ONLY when next's own first
+                    // instructions run (schedule_tail / the resumed
+                    // __schedule tail) or at the abort repair. Unlike the
+                    // per-CPU PENDING_RESUME slot this survives later
+                    // switches on this CPU — a child affirmed here whose
+                    // ret_from_fork never ran stays armed forever, which
+                    // is exactly the boot8 face (see resume_arm_watchdog).
+                    next.resume_arm_set();
                 }
             }
             crate::arch::smp::set_current_task_ptr(
@@ -11839,6 +11884,15 @@ pub mod x86_64 {
         pub(crate) static mut BT_REGS: [crate::arch::x86_64::pt_regs::PtRegs; MAX_CPUS] =
             [const { crate::arch::x86_64::pt_regs::PtRegs::new() }; MAX_CPUS];
 
+        /// resume-hunt: the interrupted context's CR3 (address-space
+        /// root) captured alongside BT_REGS. The kill-time CHBRACKET
+        /// compares it with the frozen victim's own mm root: a mismatch
+        /// means the cpu was executing the victim's slot with a FOREIGN
+        /// address space (the alias face), a match means the victim's
+        /// own program was genuinely running.
+        pub(crate) static BT_CR3: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+            [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+
         pub fn remote_backtrace(target: usize, why: &str) -> bool  {
 
             if target >= MAX_CPUS || !crate::arch::smp::cpu_started(target) {
@@ -11903,8 +11957,9 @@ pub mod x86_64 {
                 let cname = core::str::from_utf8(&cbuf[..cl]).unwrap_or("?");
                 let _ = core::fmt::Write::write_fmt(
                     &mut w,
-                    format_args!("REMOTE-BT[{}] cpu={} task={}({}) rip={:#x} rsp={:#x} rbp={:#x}\n",
-                        why, target, pid, cname, rip, rsp, rbp),
+                    format_args!("REMOTE-BT[{}] cpu={} task={}({}) rip={:#x} rsp={:#x} rbp={:#x} cr3_ppn={:#x}\n",
+                        why, target, pid, cname, rip, rsp, rbp,
+                        BT_CR3[target].load(Ordering::Relaxed) >> 12),
                 );
             }
             if rbp == 0 {
@@ -11960,6 +12015,11 @@ pub mod x86_64 {
             }
             BT_RIP[cpu].store(regs.rip, Ordering::Relaxed);
             BT_RSP[cpu].store(regs.rsp, Ordering::Relaxed);
+            // resume-hunt: interrupted context's address-space root.
+            BT_CR3[cpu].store(
+                crate::arch::x86_64::cpu::read_cr3(),
+                Ordering::Relaxed,
+            );
             let mut n: u32 = 0;
             if regs.kernel_mode() {
                 BT_RBP[cpu].store(regs.rbp, Ordering::Relaxed);
@@ -20411,6 +20471,13 @@ pub mod aarch64 {
             unsafe {
             __switch_to(prev, next);
             }
+            }
+
+            // resume-hunt: EXECUTION-TRUTH disarm (regular resume,
+            // aarch64 twin of the x86/riscv64 resumed-tail sites; the
+            // newborn path disarms at schedule_tail).
+            if let Some(cur) = crate::sched::current() {
+                cur.resume_arm_clear();
             }
         }
 

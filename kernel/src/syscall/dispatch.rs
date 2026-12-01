@@ -218,6 +218,17 @@ pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
             if SC_PID.load(core::sync::atomic::Ordering::Relaxed) != pid {
                 SC_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
                 SC_N.store(0, core::sync::atomic::Ordering::Relaxed);
+                // resume-hunt fix: the slot churn between the bench pids
+                // (parent select vs child write) left the previous pid's
+                // SC_LAST in place; the next boundary printed
+                // n - last with n reset to ~1 and last at the previous
+                // pid's multi-million total — a u64 subtract overflow
+                // that PANICKED the picking CPU mid-syscall (debug
+                // build) and produced a synthetic strand of the exact
+                // silent-child-hang shape (smoke1, j≈3259). Reset the
+                // whole window with the pid.
+                SC_LAST.store(0, core::sync::atomic::Ordering::Relaxed);
+                SC_MARK.store(0, core::sync::atomic::Ordering::Relaxed);
             }
             let n = SC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
             let j = crate::drivers::timer::get_jiffies();
@@ -236,7 +247,7 @@ pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
                         pid,
                         j,
                         n,
-                        n - last,
+                        n.wrapping_sub(last),
                         syscall_get_nr(regs) as i64
                     );
                     for &c in s.as_bytes() {

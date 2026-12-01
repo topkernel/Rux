@@ -1320,6 +1320,19 @@ static SWITCHING_OUT_JIF: [core::sync::atomic::AtomicU64; MAX_CPUS] =
 /// generous by three orders of magnitude).
 const SWITCHING_OUT_STALE_JIF: u64 = 50;
 
+/// resume-hunt: raw birth stamp of CPU c's SWITCHING_OUT marker (for
+/// the kill-time CHBRACKET ownership truth). None when the marker is
+/// clear.
+pub fn switching_out_jif_of(c: usize) -> Option<u64> {
+    if c < MAX_CPUS {
+        let v = SWITCHING_OUT_JIF[c].load(core::sync::atomic::Ordering::Acquire);
+        if v != 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// R63: whether `task` is the prev of a context switch in flight on any
 /// CPU. Called with the GRQ lock held (same discipline as the R49
 /// current-slot scan).
@@ -1771,6 +1784,208 @@ fn pending_resume_watchdog() {
         r56_print_pid(b"", pid as u32, b" age_jif=");
         r56_print_pid(b"", age as u32, b"\n");
     }
+}
+
+// resume-hunt (fork-child resume-loss, 2026-12-02): the pending-resume
+// watchdog above CANNOT see the surviving face. Its slot is per-CPU and
+// is cleared at the __schedule incoming tail / schedule_tail / abort of
+// whichever task resumes next on that CPU — an unrelated later switch
+// erases the evidence of one specific child's undelivered resume
+// (prodhunt2: PENDING-RESUME-STUCK never fired in any hang boot). The
+// per-task execution-truth word (Task::ti_resume_arm) survives that
+// churn: ARMED at the affirm site (x86_switch_publish), DISARMED only at
+// the task's own first instructions (schedule_tail / the resumed
+// __schedule tail / x86_switch_abort). A task still armed seconds later
+// = the switch chain committed to its resume and the delivery never
+// happened — the loss window is isolated between those two probes.
+//
+// This watchdog walks the pid hash at the same 1 Hz cadence and reports
+// any task whose arm word has been set for > 2 s ACROSS TWO consecutive
+// sweeps (the two-sighting rule rides out a starved vCPU whose
+// ret_from_fork is merely late to disarm — KVM preemption can delay a
+// live delivery past one sweep; two sightings 1 s apart cannot be a
+// live path). Report-only — the crime scene is left intact for the
+// kill-time CHBRACKET dump. Budget 4 lines/boot.
+fn resume_arm_watchdog() {
+    static RAW_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static SIGHTING_JIF: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static SIGHTING_KEY: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    static BW_TICKS: [core::sync::atomic::AtomicU64; 4] =
+        [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+    // 1 Hz system-wide gate: the harvest cadence is up to once per
+    // jiffy; this walk must not add a second full pid-hash sweep per
+    // jiffy (perf gate). One CAS makes one CPU the sweeper per second.
+    static LAST_SWEEP: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    {
+        let j = crate::drivers::timer::get_jiffies();
+        let last = LAST_SWEEP.load(core::sync::atomic::Ordering::Acquire);
+        if j.wrapping_sub(last) < crate::config::KERNEL_HZ as u64 {
+            return;
+        }
+        if LAST_SWEEP
+            .compare_exchange(last, j, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+    }
+    if RAW_N.load(core::sync::atomic::Ordering::Relaxed) >= 4 {
+        return;
+    }
+    let now = crate::drivers::timer::get_jiffies();
+    crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
+        if RAW_N.load(core::sync::atomic::Ordering::Relaxed) >= 4 {
+            return;
+        }
+        let ts = crate::sched::edges::task_shared(t as *const Task as *mut Task);
+        // resume-hunt BENCHWATCH: positive 1 Hz witness for the bench
+        // pids — the WC/SC census only prints ON syscall activity, so a
+        // task whose syscall stream stopped is evidenced only by
+        // ABSENCE. This line names the frozen state every second with
+        // the exec-clock DELTA (charged by scheduler_tick for genuinely
+        // executing tasks — frozen = not executing, advancing = a
+        // live spin), the stale trap frame's syscall, and the
+        // execution-truth arm word. Budget 40 lines/boot.
+        {
+            let bpid = ts.pid();
+            if (306..320).contains(&bpid) {
+                static BW_N: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                static BW_J: core::sync::atomic::AtomicU64 =
+                    core::sync::atomic::AtomicU64::new(0);
+                static BW_EXEC: core::sync::atomic::AtomicU64 =
+                    core::sync::atomic::AtomicU64::new(0);
+                static BW_KEY: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                let exec = ts
+                    .sched_entity()
+                    .sum_exec_runtime
+                    .load(core::sync::atomic::Ordering::Relaxed);
+                let key = bpid;
+                if BW_KEY.load(core::sync::atomic::Ordering::Relaxed) != key {
+                    BW_KEY.store(key, core::sync::atomic::Ordering::Relaxed);
+                    BW_J.store(0, core::sync::atomic::Ordering::Relaxed);
+                    BW_EXEC.store(0, core::sync::atomic::Ordering::Relaxed);
+                }
+                let pj = BW_J.load(core::sync::atomic::Ordering::Relaxed);
+                let pex = BW_EXEC.load(core::sync::atomic::Ordering::Relaxed);
+                BW_J.store(now, core::sync::atomic::Ordering::Relaxed);
+                BW_EXEC.store(exec, core::sync::atomic::Ordering::Relaxed);
+                if pj != 0
+                    && BW_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40
+                {
+                    let armw = ts.resume_arm_word();
+                    // Per-cpu tick deltas since the previous sweep: a
+                    // tick STORM (deltas >> KERNEL_HZ) or a frozen tick
+                    // (delta 0 on the victim's cpu) changes the
+                    // interpretation of every other field.
+                    let mut ticks_line = alloc::string::String::new();
+                    for c in 0..crate::config::MAX_CPUS.min(4) {
+                        let t = crate::fs::procfs::interrupts::timer_count(c);
+                        let pt = if c < BW_TICKS.len() {
+                            BW_TICKS[c].swap(t, core::sync::atomic::Ordering::Relaxed)
+                        } else {
+                            t
+                        };
+                        let _ = write!(&mut ticks_line, " t{}={}", c, t.wrapping_sub(pt));
+                    }
+                    let mut s = alloc::string::String::new();
+                    use core::fmt::Write;
+                    let _ = write!(
+                        s,
+                        "BENCHWATCH pid={} j={} state={:#x} on_cpu={} ti_cpu={} pk={} claim={} arm={:#x} dexec={} lastsys={}{}\n",
+                        bpid,
+                        now,
+                        ts.state().bits(),
+                        ts.on_cpu() as u8,
+                        ts.ti_cpu(),
+                        ts.pick_state(),
+                        ts.running_on_cpu.load(core::sync::atomic::Ordering::Relaxed),
+                        armw,
+                        exec.wrapping_sub(pex),
+                        ts.last_syscall_nr.load(core::sync::atomic::Ordering::Relaxed),
+                        ticks_line,
+                    );
+                    use crate::console::putchar_no_lock as bwput;
+                    for &c in s.as_bytes() {
+                        bwput(c);
+                    }
+                }
+            }
+        }
+        let pid = ts.pid();
+        if pid == 0 || pid == TASK_POISON {
+            return;
+        }
+        let arm = ts.resume_arm_word();
+        if (arm >> 48) != crate::process::task::Task::RESUME_ARM_MAGIC {
+            return;
+        }
+        let born = arm & 0xFFFF_FFFF_FFFF;
+        let age = now.wrapping_sub(born);
+        if age < 2 * (crate::config::KERNEL_HZ as u64) {
+            return;
+        }
+        // Two-sighting rule: the same task must have been seen armed on a
+        // previous sweep at least 1 s ago.
+        let key = (t as *const Task as *mut Task) as usize;
+        let prev_key = SIGHTING_KEY.swap(key, core::sync::atomic::Ordering::Relaxed);
+        let prev_jif = SIGHTING_JIF.swap(now, core::sync::atomic::Ordering::Relaxed);
+        if prev_key != key
+            || now.wrapping_sub(prev_jif) < crate::config::KERNEL_HZ as u64
+        {
+            return;
+        }
+        let pk = ts.pick_state();
+        let oncpu = ts.on_cpu() as u8;
+        let claim = ts.running_on_cpu.load(core::sync::atomic::Ordering::Relaxed);
+        let st = ts.state().bits();
+        let exec = ts
+            .sched_entity()
+            .sum_exec_runtime
+            .load(core::sync::atomic::Ordering::Relaxed);
+        let mut comm = *ts.comm();
+        if comm[15] != 0 {
+            comm[15] = 0;
+        }
+        let retaddr = {
+            #[cfg(feature = "x86_64")]
+            {
+                ts.thread.callee.ret_addr as u64
+            }
+            #[cfg(not(feature = "x86_64"))]
+            {
+                ts.thread.ra as u64
+            }
+        };
+        if RAW_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 4 {
+            return;
+        }
+        // Raw console (the sweep may hold the GRQ; putchar_no_lock takes
+        // no locks — same discipline as the pending-resume watchdog).
+        use crate::console::putchar_no_lock as rawput;
+        let mut s = alloc::string::String::new();
+        use core::fmt::Write;
+        let _ = write!(
+            s,
+            "RESUME-DELIVERY-LOST pid={} comm='{}' arm_age_jif={} pk={} on_cpu={} claim={} state={:#x} exec={:#x} retaddr={:#x}\n",
+            pid,
+            core::str::from_utf8(&comm).unwrap_or("?"),
+            age,
+            pk,
+            oncpu,
+            claim,
+            st,
+            exec,
+            retaddr
+        );
+        for &c in s.as_bytes() {
+            rawput(c);
+        }
+    });
 }
 
 /// Rate-limited report that a qword release was gated by
@@ -10192,6 +10407,9 @@ fn harvest_orphan_tasks(_my_cpu: usize) {
     // prodhunt2: the affirm→restore open-window watchdog (see
     // PENDING_RESUME above) rides the same 1 Hz cadence.
     pending_resume_watchdog();
+    // resume-hunt: the per-task execution-truth watchdog — survives the
+    // per-CPU pending-slot churn (see resume_arm_watchdog above).
+    resume_arm_watchdog();
     crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
         // Helper APIs (heals, watch, relink) still take *mut Task.
         let t = t as *const Task as *mut Task;
