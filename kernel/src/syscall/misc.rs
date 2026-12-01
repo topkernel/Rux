@@ -348,6 +348,27 @@ pub fn epoll_interest_snapshot() {
                 // `ep` came from Box::into_raw in sys_epoll_create and its
                 // close op unregisters the binding before freeing, so it is
                 // alive while we hold the registry lock (INV-SYSC-2).
+                //
+                // INV-SYSC-2 violation guard (khungtaskd panics, 2026-12-01:
+                // a NULL ep reached this deref on the x86 Ubuntu boot and
+                // killed the kernel from a DIAGNOSTIC context — boxed_ref's
+                // assert at unsafe.rs:138, the same face as the riscv boot's
+                // "binder BinderThread null entry" misread). A diagnostic
+                // must never fault: skip the node, name the violation (the
+                // registry must never hold a NULL ep — whoever linked it is
+                // the bug), budget-capped like every probe print.
+                if ep.is_null() {
+                    static NULL_EP_SEEN: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    let n = NULL_EP_SEEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if n < 8 {
+                        crate::pr_err!(
+                            "socksnap: NULL-ep wake node (INV-SYSC-2 violation) file_id={:#x} skipped — the registry linked an unowned binding",
+                            node.file_id,
+                        );
+                    }
+                    continue;
+                }
                 let epoll = edges::boxed_ref(ep as *mut EpollFile);
                 let owner = epoll.owner_pid;
                 let waits = epoll.wait_count;

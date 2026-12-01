@@ -663,6 +663,48 @@ pub fn init_from_cmdline() {
         }
         trace::set_tracing_on(true);
     }
+    // ftrace= (the reference's __setup("ftrace=", ftrace_bootstrap)):
+    // comma-separated tracer names for current_tracer, applied with
+    // tracing_on so boot-time traces record immediately.
+    if let Some(t) = crate::cmdline::get_param("ftrace") {
+        let mut picked = 0usize;
+        for tok in t.split(',') {
+            let name = tok.trim();
+            if name.is_empty() {
+                continue;
+            }
+            #[cfg(feature = "debug-active")]
+            if trace::ftrace::set_tracer(name) == 0 {
+                picked += 1;
+            } else {
+                crate::println!("[trace] ftrace=: no such tracer '{}'", name);
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                let _ = name;
+            }
+        }
+        if picked > 0 {
+            trace::set_tracing_on(true);
+        }
+    }
+    // trace_buf_size= (the reference's __setup("trace_buf_size=", ...)):
+    // per-cpu ring size in KiB, with the size suffixes K/M (upper/lower).
+    if let Some(spec) = crate::cmdline::get_param("trace_buf_size") {
+        let spec = spec.trim();
+        let (digits, shift) = match spec.as_bytes().last() {
+            Some(b'K') | Some(b'k') => (&spec[..spec.len() - 1], 10u32),
+            Some(b'M') | Some(b'm') => (&spec[..spec.len() - 1], 20u32),
+            _ => (spec, 0u32),
+        };
+        if let Ok(kb) = digits.parse::<usize>() {
+            let kb = kb.checked_shl(shift).unwrap_or(usize::MAX);
+            let r = trace::set_buffer_size_kb(kb);
+            if r != 0 {
+                crate::println!("[trace] trace_buf_size=: rejected ({})", r);
+            }
+        }
+    }
     let Some(spec) = crate::cmdline::get_param("trace_event") else {
         return;
     };
@@ -738,7 +780,16 @@ fn register_active_files() {
     tracefs::create_file(
         &format!("{}/available_filter_functions", TRACING_DIR),
         0o444,
-        || trace::ftrace::available_filter_functions().into_bytes(),
+        || {
+            #[cfg(feature = "debug-active")]
+            {
+                trace::ftrace::available_filter_functions().into_bytes()
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                alloc::vec::Vec::new()
+            }
+        },
         None::<fn(&[u8]) -> i32>,
     );
     tracefs::create_file(
@@ -747,7 +798,14 @@ fn register_active_files() {
         || glob_list_text(trace::ftrace_filter_globs_path()),
         Some(|buf: &[u8]| {
             let globs = parse_glob_lines(buf);
-            trace::ftrace::set_filter(&globs);
+            #[cfg(feature = "debug-active")]
+            {
+                trace::ftrace::set_filter(&globs);
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                let _ = &globs;
+            }
             0
         }),
     );
@@ -757,7 +815,14 @@ fn register_active_files() {
         || glob_list_text(trace::ftrace_notrace_globs_path()),
         Some(|buf: &[u8]| {
             let globs = parse_glob_lines(buf);
-            trace::ftrace::set_notrace(&globs);
+            #[cfg(feature = "debug-active")]
+            {
+                trace::ftrace::set_notrace(&globs);
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                let _ = &globs;
+            }
             0
         }),
     );

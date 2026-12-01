@@ -271,6 +271,29 @@ pub(crate) fn fp_read_raw() -> u64 {
     fp
 }
 
+/// The stack pointer at the capture site (INV-FOR-4 family, same
+/// frame-context contract as [`fp_read_raw`]: the read must execute in
+/// the capture site's own frame). Consumer: the SMP handoff forensics
+/// print in ap_entry64 (idle-on-wrong-bootstack face).
+#[inline(always)]
+pub(crate) fn sp_read_raw() -> u64 {
+    let sp: u64;
+    #[cfg(feature = "riscv64")]
+    // SAFETY: INV-FOR-4 — pure register read.
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
+    #[cfg(feature = "x86_64")]
+    // SAFETY: INV-FOR-4 — pure register read.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack)) };
+    #[cfg(feature = "aarch64")]
+    // SAFETY: INV-FOR-4 — pure register read.
+    unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
+    #[cfg(not(any(feature = "riscv64", feature = "x86_64", feature = "aarch64")))]
+    {
+        sp = 0;
+    }
+    sp
+}
+
 /// The calling function's return address, raw read (INV-FOR-4; on
 /// x86_64 `[rbp+8]` — frame pointers are forced on). inline(always)
 /// for the same frame-context reason as [`fp_read_raw`].
