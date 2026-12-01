@@ -807,7 +807,9 @@ pub fn pipe_vmsplice_from(file: &File, iovs: &[(usize, usize)], nonblock: bool) 
 }
 
 pub fn pipe_file_read(file: &File, buf: &mut [u8]) -> isize {
-    pipe_read_common(file, buf.as_mut_ptr(), buf.len(), false)
+    let r = pipe_read_common(file, buf.as_mut_ptr(), buf.len(), false);
+    pr_disposition(file, buf.len(), r);
+    r
 }
 
 /// read(2) fast path for pipes: transfer directly user↔ring.
@@ -821,7 +823,43 @@ pub fn pipe_read_user(file: &File, dst: *mut u8, count: usize) -> isize {
     crate::debug::cctx::bump(&crate::debug::cctx::PR_N);
     let r = pipe_read_common(file, dst, count, true);
     crate::debug::cctx::add(&crate::debug::cctx::PR_NS, cc_t);
+    pr_disposition(file, count, r);
     r
+}
+
+/// childhang lane: name every bench-shaped pipe read's disposition
+/// (pid, pipe, want, got) — the bench hang's parent consumed the
+/// "ready" byte and still looped forever (budget 8; called from BOTH
+/// the read(2) fast path and the FileOps read wrapper).
+fn pr_disposition(file: &File, want: usize, got: isize) {
+    static PRL_N: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    if PRL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        if let Some(t) = crate::sched::current() {
+            let comm = t.comm_str();
+            if alloc::string::ToString::to_string(&comm).starts_with("lat_") {
+                use crate::console::putchar_no_lock as prput;
+                let mut s = alloc::string::String::new();
+                use core::fmt::Write;
+                let pipe_ptr = file
+                    .private_data_ptr()
+                    .map(|p| p as usize)
+                    .unwrap_or(0);
+                let _ = write!(
+                    s,
+                    "PR pid={} j={} pipe={:#x} want={} got={}\n",
+                    t.pid(),
+                    crate::drivers::timer::get_jiffies(),
+                    pipe_ptr,
+                    want,
+                    got
+                );
+                for &c in s.as_bytes() {
+                    prput(c);
+                }
+            }
+        }
+    }
 }
 
 /// Shared pipe read core: `user` selects exception-table user copies
@@ -951,7 +989,42 @@ fn pipe_read_common(file: &File, dst: *mut u8, count: usize, user: bool) -> isiz
 }
 
 pub fn pipe_file_write(file: &File, buf: &[u8]) -> isize {
-    pipe_write_common(file, buf.as_ptr() as usize, buf.len(), false)
+    let r = pipe_write_common(file, buf.as_ptr() as usize, buf.len(), false);
+    pwf_disposition(file, buf.len(), r);
+    r
+}
+
+/// childhang lane: the FileOps (kernel-slice) write twin of the PW
+/// probe — the bench's control bytes may take either path (budget 8).
+fn pwf_disposition(file: &File, want: usize, wrote: isize) {
+    static PWF_N: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    if PWF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        if let Some(t) = crate::sched::current() {
+            let comm = t.comm_str();
+            if alloc::string::ToString::to_string(&comm).starts_with("lat_") {
+                use crate::console::putchar_no_lock as pwfput;
+                let mut s = alloc::string::String::new();
+                use core::fmt::Write;
+                let pipe_ptr = file
+                    .private_data_ptr()
+                    .map(|p| p as usize)
+                    .unwrap_or(0);
+                let _ = write!(
+                    s,
+                    "PWF pid={} comm='{}' pipe={:#x} want={} wrote={}\n",
+                    t.pid(),
+                    comm,
+                    pipe_ptr,
+                    want,
+                    wrote
+                );
+                for &c in s.as_bytes() {
+                    pwfput(c);
+                }
+            }
+        }
+    }
 }
 
 /// write(2) fast path for pipes: transfer directly user↔ring (see
@@ -1063,9 +1136,9 @@ fn pipe_write_common(file: &File, src: usize, count: usize, user: bool) -> isize
                                 };
                                 let _ = write!(
                                     s,
-                                    "PW pid={} comm='{}' pipe={:#x} want={} wrote={} readable_after={}\n",
+                                    "PW pid={} j={} pipe={:#x} want={} wrote={} readable_after={}\n",
                                     t.pid(),
-                                    comm,
+                                    crate::drivers::timer::get_jiffies(),
                                     pipe as *const _ as usize,
                                     remaining,
                                     count,

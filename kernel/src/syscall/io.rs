@@ -555,6 +555,56 @@ pub fn sys_write(args: SyscallArgs) -> i64 {
     }
 
 
+    // childhang lane: 1 Hz per-pid fd-write census (rux:chbracket-gated)
+    // — the "silent child hang" boots show the bench child user-spinning
+    // in its write loop; the per-second write DELTA says whether it is
+    // chewing a huge batch (healthy-slow) or wedged at ~0/s.
+    {
+        static WC_PID: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        static WC_N: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static WC_MARK: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static WC_LAST: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        if crate::trace::EVENT_CHBRACKET.armed() && fd < 8 {
+            let pid = crate::process::current_pid();
+            if (306..320).contains(&pid) {
+                if WC_PID.load(core::sync::atomic::Ordering::Relaxed) != pid {
+                    WC_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
+                    WC_N.store(0, core::sync::atomic::Ordering::Relaxed);
+                }
+                let n = WC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+                let j = crate::drivers::timer::get_jiffies();
+                let mark = WC_MARK.load(core::sync::atomic::Ordering::Relaxed);
+                if j >= mark + 100 {
+                    // one line per 100 ticks (1 s) per phase transition
+                    if WC_MARK.swap(j, core::sync::atomic::Ordering::Relaxed) != 0 {
+                        let last = WC_LAST.swap(n, core::sync::atomic::Ordering::Relaxed);
+                        static WCP_N: core::sync::atomic::AtomicUsize =
+                            core::sync::atomic::AtomicUsize::new(0);
+                        if WCP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
+                            use crate::console::putchar_no_lock as wcput;
+                            let mut s = alloc::string::String::new();
+                            use core::fmt::Write;
+                            let _ = write!(
+                                s,
+                                "WC pid={} j={} total={} delta={}\n",
+                                pid,
+                                j,
+                                n,
+                                n - last
+                            );
+                            for &c in s.as_bytes() {
+                                wcput(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // fdget fast path (the read twin): unshared fdtable borrows the
     // File with no irq/rcu bracket and no refcount RMW; shared tables
     // take the full get_file (fget). User pointers validated above.
@@ -627,12 +677,42 @@ fn write_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: u
                         use core::fmt::Write;
                         let _ = write!(
                             s,
-                            "W-EBADF-ROFLAGS pid={} comm='{}' fd={} flags={:#x} file={:#x}\n",
+                            "W-EBADF-ROFLAGS pid={} comm='{}' fd={} flags={:#x} file={:#x} fid={} table={:#x} box={:#x} tref={:#x} recheck={:#x}\n",
                             t.pid(),
                             comm,
                             fd,
                             flags,
-                            file as *const _ as usize
+                            file as *const _ as usize,
+                            file.file_id,
+                            {
+                                let (tp, bx) = t.try_fdtable()
+                                    .map(|tb| (tb as *const _ as usize, tb.slots_box_base()))
+                                    .unwrap_or((0, 0));
+                                let _ = core::hint::black_box(&bx);
+                                bx
+                            },
+                            {
+                                let p = t.try_fdtable()
+                                    .and_then(|tb| tb.get_file_borrow(3))
+                                    .map(|f| f as *const _ as usize)
+                                    .unwrap_or(0);
+                                let _ = core::hint::black_box(&p);
+                                p
+                            },
+                            t.fdtable_arc()
+                                .map(|a| alloc::sync::Arc::strong_count(&a))
+                                .unwrap_or(0),
+                            {
+                                // second read microseconds later — an
+                                // oscillating word convicts concurrent
+                                // writers (allocator-level overlap).
+                                let p = t.try_fdtable()
+                                    .and_then(|tb| tb.get_file_borrow(3))
+                                    .map(|f| f as *const _ as usize)
+                                    .unwrap_or(0);
+                                let _ = core::hint::black_box(&p);
+                                p
+                            }
                         );
                         for &c in s.as_bytes() {
                             eput(c);

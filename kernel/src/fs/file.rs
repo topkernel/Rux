@@ -1281,7 +1281,7 @@ impl FdTable {
         {
             static INSL_N: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
-            if INSL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 && fd < 16 {
+            if INSL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 28 && fd < 16 {
                 if let Some(t) = crate::sched::current() {
                     let comm = t.comm_str();
                     if alloc::string::ToString::to_string(&comm).starts_with("lat_")
@@ -1293,9 +1293,10 @@ impl FdTable {
                         use core::fmt::Write;
                         let _ = write!(
                             s,
-                            "FD-INSTALL pid={} table={:#x} fd={} file={:#x} fid={}\n",
+                            "FD-INSTALL pid={} table={:#x} box={:#x} fd={} file={:#x} fid={}\n",
                             t.pid(),
                             self as *const _ as usize,
+                            self.slots_box_base(),
                             fd,
                             installed as usize,
                             file_id_snapshot
@@ -1540,6 +1541,12 @@ impl FdTable {
     /// lock (R14-5: nothing here may spin or run close ops under it).
     fn park_and_drain(&self, file: Arc<File>) {
         crate::fs::fdreap::retire_complete(file);
+    }
+
+    /// childhang lane: the slots Box base address (allocation identity)
+    /// — two FdTables whose slot words alias name it in one print.
+    pub fn slots_box_base(&self) -> usize {
+        self.slots.as_ptr() as *const _ as usize
     }
 
     /// Duplicate file descriptor
@@ -1824,10 +1831,14 @@ impl FastFd {
 /// deref lives here, not in forbid(unsafe) callers.
 pub fn get_file_fd_fast(fd: usize) -> Option<FastFd> {
     let cur = crate::sched::current()?;
-    // SAFETY: current() yields a live task pointer.
-            if !(*cur).fdtable_unshared() {
-            return (*cur).try_fdtable().and_then(|t| t.get_file(fd)).map(FastFd::Owned);
-        }
+    // childhang lane: a bench write resolved its fd through ANOTHER
+    // task's fdtable (the runner's). Snapshot the fdget identity and,
+    // when it disagrees with a fresh re-derivation, print both sides
+    // (budget 8, bench-shaped tasks, fd<8).
+    let cur_pid = cur.pid();
+    let cur_table = (*cur).try_fdtable().map(|t| t as *const _ as usize);
+    let cur_slot3 = (*cur).try_fdtable().and_then(|t| t.get_file_borrow(3)).map(|f| f as *const _ as usize);
+    let out = if (*cur).fdtable_unshared() {
         // The unshared table outlives the syscall (owned by this task);
         // extend the borrow to 'static through the raw pointer.
         let tbl: &'static FdTable = (*cur).try_fdtable()?;
@@ -1837,7 +1848,46 @@ pub fn get_file_fd_fast(fd: usize) -> Option<FastFd> {
             // (the lifetime-extension view rides RAWREF).
             crate::fs::edges::raw_ref(f as *const File)
         }).map(FastFd::Borrowed)
-    
+    } else {
+        (*cur).try_fdtable().and_then(|t| t.get_file(fd)).map(FastFd::Owned)
+    };
+    {
+        static FFG_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if FFG_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200000 {
+            if fd < 8 && cur_pid >= 306 && cur_pid <= 320 {
+                let t2 = crate::sched::current()?;
+                let t2_pid = t2.pid();
+                let t2_table = t2.try_fdtable().map(|t| t as *const _ as usize);
+                let t2_slot3 = t2.try_fdtable().and_then(|t| t.get_file_borrow(3)).map(|f| f as *const _ as usize);
+                if t2_pid != cur_pid || t2_table != cur_table || t2_slot3 != cur_slot3 {
+                    static FFG_PRINTED: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    if FFG_PRINTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        use crate::console::putchar_no_lock as fput;
+                        let mut s = alloc::string::String::new();
+                        use core::fmt::Write;
+                        let _ = write!(
+                            s,
+                            "FDGET-MISMATCH pid_now={} pid_fdget={} table_now={:?} table_fdget={:?} slot3_now={:?} slot3_fdget={:?} fd={} cpu={}\n",
+                            t2_pid,
+                            cur_pid,
+                            t2_table,
+                            cur_table,
+                            t2_slot3,
+                            cur_slot3,
+                            fd,
+                            crate::arch::cpu_id()
+                        );
+                        for &c in s.as_bytes() {
+                            fput(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Safe-typed fd lookup for the kernel capsule boundary: identical

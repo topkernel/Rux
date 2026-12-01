@@ -3843,19 +3843,21 @@ fn send_signal_with_info_g(pid: u32, info: SigInfo, group: i32) -> Result<(), i3
                                 Some((readable, wclosed)) => {
                                     let _ = write!(
                                         s,
-                                        "fd{}=pipe:readable={} wclosed={} fl={:#x}@{:#x}",
+                                        "fd{}=pipe:readable={} wclosed={} fl={:#x}@{:#x} fid={}",
                                         fd, readable, wclosed,
                                         f.flags_bits(),
-                                        f as *const _ as usize
+                                        f as *const _ as usize,
+                                        f.file_id
                                     );
                                 }
                                 None => {
                                     let _ = write!(
                                         s,
-                                        "fd{}=file fl={:#x}@{:#x}",
+                                        "fd{}=file fl={:#x}@{:#x} fid={}",
                                         fd,
                                         f.flags_bits(),
-                                        f as *const _ as usize
+                                        f as *const _ as usize,
+                                        f.file_id
                                     );
                                 }
                             }
