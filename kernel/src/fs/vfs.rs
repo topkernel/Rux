@@ -5543,6 +5543,14 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             }
             Err(e) => return Err(e),
         };
+        if openpath_on {
+            crate::trace::trace_openpath(
+                4,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
+
 
         // Directory -> redirect to opendir
         if inode.mode.is_directory() {
@@ -5660,6 +5668,13 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             file.set_dentry(d);
         }
 
+        if openpath_on {
+            crate::trace::trace_openpath(
+                5,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
         // Get FileOps from inode callback (INV-VFSOPS-1 dispatchers;
         // absent ops map to no-op, matching the original None branches).
         if let Some(ops) = inode.ops {
@@ -5688,6 +5703,13 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             trunc_modified = existed_before_trunc;
         }
 
+        if openpath_on {
+            crate::trace::trace_openpath(
+                6,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
         match get_file_fd_install(Arc::clone(&file)) {
             Some(fd) => {
                 // inotify: successful open → IN_OPEN (parent watches get
