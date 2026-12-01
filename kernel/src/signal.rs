@@ -3786,6 +3786,92 @@ fn send_signal_with_info_g(pid: u32, info: SigInfo, group: i32) -> Result<(), i3
         Some(t) => t,
         None => return Err(crate::errno::Errno::NoSuchProcess.as_neg_i32()),
     };
+    // childhang lane (rux:chbracket-gated): the silent child hang dies
+    // with its boot, so the only reliable observation point is the
+    // fatal-signal delivery itself — the runner's 35 s budget kills the
+    // hung bench with SIGTERM(+SIGKILL) and the boot powers down. At
+    // that moment dump the victim's EXACT position: trap frame (user
+    // rip/rsp/orig_rax — the spin or the blocked syscall, named) and a
+    // low-fd snapshot with per-pipe readable counts (which benchmp
+    // control byte is missing, per direction). Bench-shaped targets
+    // only (comm prefix "lat_"), budget 8/boot. See the event doc.
+    if (sig == 9 || sig == 15) && crate::trace::EVENT_CHBRACKET.armed() {
+        static CHB_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if CHB_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            let comm = alloc::string::ToString::to_string(&task_ref.comm_str());
+            if comm.starts_with("lat_") {
+                crate::trace::trace_chbracket(0, task_ref.pid(), sig as u64, 0);
+                use crate::console::putchar_no_lock as chput;
+                let mut s = alloc::string::String::new();
+                use core::fmt::Write;
+                let _ = write!(
+                    s,
+                    "CHBRACKET pid={} comm='{}' sig={} state={:?} on_cpu={} ti_cpu={} ",
+                    task_ref.pid(),
+                    comm,
+                    sig,
+                    task_ref.state(),
+                    task_ref.on_cpu() as u8,
+                    task_ref.ti_cpu()
+                );
+                #[cfg(feature = "x86_64")]
+                match task_ref.pt_regs_ref() {
+                    Some(r) => {
+                        let mode = if r.cs & 3 == 3 { "user" } else { "kernel" };
+                        let sym = crate::debug::ksyms::lookup(r.rip)
+                            .map(|(n, _, off)| alloc::format!("{}+{:#x}", n, off))
+                            .unwrap_or_else(|| alloc::string::String::from("?"));
+                        let _ = write!(
+                            s,
+                            "frame={} rip={:#x} ({}) rsp={:#x} orig_rax={}\n",
+                            mode, r.rip, sym, r.rsp, r.orig_rax as i64
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(s, "frame=none");
+                    }
+                }
+                #[cfg(not(feature = "x86_64"))]
+                {
+                    let _ = writeln!(s, "frame=<arch-gated>");
+                }
+                if let Some(ft) = task_ref.try_fdtable() {
+                    for fd in 0usize..8 {
+                        if let Some(f) = ft.get_file_borrow(fd) {
+                            match crate::fs::pipe::oh67_pipe_ready(f) {
+                                Some((readable, wclosed)) => {
+                                    let _ = write!(
+                                        s,
+                                        "fd{}=pipe:readable={} wclosed={} fl={:#x}@{:#x} fid={}",
+                                        fd, readable, wclosed,
+                                        f.flags_bits(),
+                                        f as *const _ as usize,
+                                        f.file_id
+                                    );
+                                }
+                                None => {
+                                    let _ = write!(
+                                        s,
+                                        "fd{}=file fl={:#x}@{:#x} fid={}",
+                                        fd,
+                                        f.flags_bits(),
+                                        f as *const _ as usize,
+                                        f.file_id
+                                    );
+                                }
+                            }
+                            let _ = write!(s, " ");
+                        }
+                    }
+                    let _ = writeln!(s);
+                }
+                for &c in s.as_bytes() {
+                    chput(c);
+                }
+            }
+        }
+    }
     send_signal_locked_info(&*task_ref, sig, Some(info), group)
 }
 

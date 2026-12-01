@@ -16739,9 +16739,14 @@ pub mod x86_64 {
                                         use core::fmt::Write;
                                         let _ = write!(
                                             s,
-                                            "KUFILL-REFUSED pid={} addr={:#x} res={:?} ",
+                                            "KUFILL-REFUSED pid={} addr={:#x} sys={} krip={:#x} ({}) res={:?} ",
                                             current.pid(),
                                             fault_addr.bits(),
+                                            regs.orig_rax as i64,
+                                            regs.rip,
+                                            crate::debug::ksyms::lookup(regs.rip)
+                                                .map(|(n, _, off)| alloc::format!("{}+{:#x}", n, off))
+                                                .unwrap_or_else(|| alloc::string::String::from("?")),
                                             result
                                         );
                                         let vr = addr_space.vma_read();
@@ -16771,6 +16776,10 @@ pub mod x86_64 {
                             // 84th EFAULT hunt, miss arm: covered=false AND no
                             // GROWSDOWN candidate — the raw refusal input for
                             // uaccess EFAULTs whose address no VMA claims.
+                            // childhang lane: name the faulting syscall (orig_rax)
+                            // and the kernel rip (symbolized) — the bench-hang
+                            // face faults inside a specific uaccess and the
+                            // caller must be named to bracket it.
                             static KFM_N: core::sync::atomic::AtomicUsize =
                                 core::sync::atomic::AtomicUsize::new(0);
                             if KFM_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60 {
@@ -16779,10 +16788,51 @@ pub mod x86_64 {
                                 use core::fmt::Write;
                                 let _ = write!(
                                     s,
-                                    "KUFILL-MISS pid={} addr={:#x} — no VMA, no growable stack\n",
+                                    "KUFILL-MISS pid={} addr={:#x} sys={} krip={:#x} ({}) — no VMA, no growable stack\n",
                                     current.pid(),
-                                    fault_addr.bits()
+                                    fault_addr.bits(),
+                                    regs.orig_rax as i64,
+                                    regs.rip,
+                                    crate::debug::ksyms::lookup(regs.rip)
+                                        .map(|(n, _, off)| alloc::format!("{}+{:#x}", n, off))
+                                        .unwrap_or_else(|| alloc::string::String::from("?"))
                                 );
+                                // childhang lane: the caller chain of the
+                                // kernel-context deref — first 4 events get the
+                                // validated walk from the fault frame's rbp.
+                                static KFM_BT: core::sync::atomic::AtomicUsize =
+                                    core::sync::atomic::AtomicUsize::new(0);
+                                if KFM_BT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                                    let mut frames: [crate::debug::backtrace::ChainFrame; 8] =
+                                        core::array::from_fn(|_| {
+                                            crate::debug::backtrace::ChainFrame {
+                                                ra: 0,
+                                                fp: 0,
+                                                resolved: false,
+                                            }
+                                        });
+                                    let n = crate::debug::backtrace::walk_frames_validated(
+                                        regs.rbp,
+                                        &mut frames,
+                                    );
+                                    for f in frames.iter().take(n) {
+                                        let sym = crate::debug::ksyms::lookup_ra(f.ra)
+                                            .map(|(nm, _, off)| alloc::format!("{}+{:#x}", nm, off))
+                                            .unwrap_or_else(|| {
+                                                alloc::string::String::from("?")
+                                            });
+                                        let _ = writeln!(
+                                            s,
+                                            "  bt: {:#x} {}{}",
+                                            f.ra,
+                                            sym,
+                                            if f.resolved { "" } else { " (unresolved)" }
+                                        );
+                                    }
+                                    if n == 0 {
+                                        let _ = writeln!(s, "  bt: no validated frames");
+                                    }
+                                }
                                 for &c in s.as_bytes() {
                                     putchar(c);
                                 }

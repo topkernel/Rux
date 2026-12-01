@@ -1820,6 +1820,26 @@ pub fn sys_set_robust_list(args: SyscallArgs) -> i64 {
     }
 
     if let Some(current) = crate::sched::current() {
+        // childhang lane: who registers which head — the exit walk in
+        // exit_robust_list faults on an inherited/stale head every boot;
+        // name the setter and the address (budget 16/boot).
+        static SRL_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if SRL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+            use crate::console::putchar_no_lock as rput;
+            let mut s = alloc::string::String::new();
+            use core::fmt::Write;
+            let _ = write!(
+                s,
+                "SET-ROBUST pid={} head={:#x} len={}\n",
+                current.pid(),
+                head as usize,
+                len
+            );
+            for &c in s.as_bytes() {
+                rput(c);
+            }
+        }
         // current is the running task's reference.
         current.set_robust_list(head, len);
     }

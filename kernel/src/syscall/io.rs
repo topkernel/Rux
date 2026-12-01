@@ -555,12 +555,93 @@ pub fn sys_write(args: SyscallArgs) -> i64 {
     }
 
 
+    // childhang lane: 1 Hz per-pid fd-write census (rux:chbracket-gated)
+    // — the "silent child hang" boots show the bench child user-spinning
+    // in its write loop; the per-second write DELTA says whether it is
+    // chewing a huge batch (healthy-slow) or wedged at ~0/s.
+    {
+        static WC_PID: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        static WC_N: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static WC_MARK: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static WC_LAST: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        if crate::trace::EVENT_CHBRACKET.armed() && fd < 8 {
+            let pid = crate::process::current_pid();
+            if (306..320).contains(&pid) {
+                if WC_PID.load(core::sync::atomic::Ordering::Relaxed) != pid {
+                    WC_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
+                    WC_N.store(0, core::sync::atomic::Ordering::Relaxed);
+                }
+                let n = WC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+                let j = crate::drivers::timer::get_jiffies();
+                let mark = WC_MARK.load(core::sync::atomic::Ordering::Relaxed);
+                if j >= mark + 100 {
+                    // one line per 100 ticks (1 s) per phase transition
+                    if WC_MARK.swap(j, core::sync::atomic::Ordering::Relaxed) != 0 {
+                        let last = WC_LAST.swap(n, core::sync::atomic::Ordering::Relaxed);
+                        static WCP_N: core::sync::atomic::AtomicUsize =
+                            core::sync::atomic::AtomicUsize::new(0);
+                        if WCP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
+                            use crate::console::putchar_no_lock as wcput;
+                            let mut s = alloc::string::String::new();
+                            use core::fmt::Write;
+                            let _ = write!(
+                                s,
+                                "WC pid={} j={} total={} delta={}\n",
+                                pid,
+                                j,
+                                n,
+                                n - last
+                            );
+                            for &c in s.as_bytes() {
+                                wcput(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // fdget fast path (the read twin): unshared fdtable borrows the
     // File with no irq/rcu bracket and no refcount RMW; shared tables
     // take the full get_file (fget). User pointers validated above.
     match crate::fs::file::get_file_fd_fast(fd) {
         Some(f) => write_file_core(fd, f.file(), buf, count),
-        None => -errno::EBADF as i64,
+        None => {
+            // childhang lane: the bench hang loses a benchmp control
+            // pipe byte to an EBADF on a VALID fd — name the lookup
+            // leg at the failure instant (bench-shaped tasks only,
+            // budget 8/boot).
+            {
+                static EBF_N: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if EBF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    if let Some(t) = crate::sched::current() {
+                        let comm = alloc::string::ToString::to_string(&t.comm_str());
+                        if comm.starts_with("lat_") {
+                            use crate::console::putchar_no_lock as eput;
+                            let mut s = alloc::string::String::new();
+                            use core::fmt::Write;
+                            let _ = write!(
+                                s,
+                                "W-EBADF-LOOKUP pid={} comm='{}' fd={} shared={}\n",
+                                t.pid(),
+                                comm,
+                                fd,
+                                !t.fdtable_unshared()
+                            );
+                            for &c in s.as_bytes() {
+                                eput(c);
+                            }
+                        }
+                    }
+                }
+            }
+            -errno::EBADF as i64
+        }
     }
 }
 
@@ -581,6 +662,77 @@ fn write_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: u
     if flags & crate::fs::file::FileFlags::O_ACCMODE
         == crate::fs::file::FileFlags::O_RDONLY
     {
+        // childhang lane: name the flags leg — a VALID /dev/null fd
+        // (opened O_WRONLY) reading back O_RDONLY here is a flags-field
+        // clobber, not a lookup miss (budget 8, bench-shaped only).
+        {
+            static EBR_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            if EBR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                if let Some(t) = crate::sched::current() {
+                    let comm = alloc::string::ToString::to_string(&t.comm_str());
+                    if comm.starts_with("lat_") {
+                        use crate::console::putchar_no_lock as eput;
+                        let mut s = alloc::string::String::new();
+                        use core::fmt::Write;
+                        let _ = write!(
+                            s,
+                            "W-EBADF-ROFLAGS pid={} comm='{}' fd={} flags={:#x} file={:#x} fid={} table={:#x} box={:#x} recheck={:#x} slots=[{}]\n",
+                            t.pid(),
+                            comm,
+                            fd,
+                            flags,
+                            file as *const _ as usize,
+                            file.file_id,
+                            t.try_fdtable()
+                                .map(|tb| tb as *const _ as usize)
+                                .unwrap_or(0),
+                            {
+                                let bx = t.try_fdtable()
+                                    .map(|tb| tb.slots_box_base())
+                                    .unwrap_or(0);
+                                let _ = core::hint::black_box(&bx);
+                                bx
+                            },
+                            {
+                                // second read microseconds later — an
+                                // oscillating word convicts concurrent
+                                // writers (allocator-level overlap).
+                                let p = t.try_fdtable()
+                                    .and_then(|tb| tb.get_file_borrow(3))
+                                    .map(|f| f as *const _ as usize)
+                                    .unwrap_or(0);
+                                let _ = core::hint::black_box(&p);
+                                p
+                            },
+                            {
+                                // childhang: slots[0..8] as file pointers — a
+                                // whole box of runner-era values convicts the
+                                // zombie-box face (freed-reused-preserved).
+                                let mut dump = alloc::string::String::new();
+                                use core::fmt::Write as _;
+                                if let Some(tb) = t.try_fdtable() {
+                                    for k in 0..8usize {
+                                        match tb.get_file_borrow(k) {
+                                            Some(f) => {
+                                                let _ = write!(dump, "{:x},", f as *const _ as usize);
+                                            }
+                                            None => {
+                                                dump.push_str("0,");
+                                            }
+                                        }
+                                    }
+                                }
+                                dump
+                            }
+                        );
+                        for &c in s.as_bytes() {
+                            eput(c);
+                        }
+                    }
+                }
+            }
+        }
         return -errno::EBADF as i64;
     }
     // O_PATH descriptors permit no I/O (LTP open13).
