@@ -1,583 +1,383 @@
-# Debug subsystem — Linux alignment matrix, delete list, gating audit
+# Debug subsystem — Linux alignment matrix (current state), gap list, and plan
 
-> Status: authoritative inventory driving the debug-alignment execution lanes
-> (2026-11-27 user directive: the debug subsystem must fully align with Linux —
-> every feature matching the reference kernel's shape, all bespoke ad-hoc
-> print-style debug code deleted, all debug code release-gated with zero
-> release-performance impact).
+> Status: authoritative inventory of what the debug subsystem IS today,
+> driving the alignment execution lanes (2026-11-27 user directive: the
+> debug subsystem must fully align with Linux — every feature matching
+> the reference kernel's shape, all bespoke ad-hoc debug code deleted,
+> all debug code release-gated with zero release-performance impact).
 >
-> Base: `main` @ 830da5bed (all `file:line` references below are against that
-> tree; they will drift as the execution lanes land — re-verify before editing).
+> **This revision supersedes the 2026-11-27 matrix** (base 830da5bed).
+> That matrix is half-obsolete: since then main landed kprobes/kretprobes
+> + ftrace function/function_graph (dbg-active), eBPF Phase 1+2, the NMI
+> hard-lockup detector + softlockup show_regs parity (nmi-watch),
+> validated panic chains on every splat path (panic-chain), trace ring
+> runtime resize + kmalloc call_site symbolization + events/header_page
+> + x86/pat_memtype_list + /proc/[pid]/syscall + kptr/dmesg/sysrq
+> sysctls (dbg-gaps/dbg-fill), the tracefs alias inode fix, the debug
+> config-fragment mechanism (dbg-config), and the 19-module
+> homegrown-instrument deletion (dbg-delete).
 >
-> Method: every Rux-side claim was verified by reading the cited file at the
-> cited location in this tree. Linux-side claims describe the standard upstream
-> interface shapes (Documentation/, fs/proc, kernel/trace, include/trace/events);
-> where a detail is uncertain it is marked *unverified* rather than invented.
+> Base: `origin/main` @ 2b479383f (2026-12-02). All `file:line`
+> references are against that tree; re-verify before editing.
+>
+> Method: audit of the RUNNING tree, not the old doc. Every facility
+> below was (a) confirmed in source and (b) driven on one DEBUG=1
+> x86_64 KVM validation boot — the files claimed to exist exist on the
+> boot that was run (Appendix A cites the commands and outputs;
+> `run/audit-cmds.txt` is the driver script, `run/audit-x86-debug.log`
+> the serial capture).
 
-Rux today has three debug layers:
+## §0 Layer inventory (what exists today)
 
-1. **kernel/src/trace/** — the tracepoint framework and tracefs (4,637 lines in
-   `mod.rs` + `files.rs`): 109 events + 1 marker pseudo-event, per-CPU ring
-   buffers, the reference's trace text format, and a tracefs file set captured
-   from a live Linux `/sys/kernel/tracing`.
-2. **kernel/src/dfx/** — 39 files, 19,754 lines: Linux-shaped detectors
-   (oops, hung_task, softlockup, taint, backtrace, ksyms, pstore) plus ~25
-   bespoke hunt/profiler instruments wired directly into production paths.
-3. **Scattered ad-hoc debug** outside dfx/: cmdline-string-gated print
-   families (`rt2xdbg`, `cycdbg`, the `sprobe` OH-hunt prints, `binderprobe`,
-   the evdev `IN-EV` prints), the frozen `dfx=` switch table
-   (`dfx/switches.rs`), and the GRQ one-word event ring (`sched/sched_ev.rs`).
+| Layer (reference) | Rux today | State |
+|---|---|---|
+| Kconfig/.config (build-time facility existence) | `Kernel.toml` debug feature domain: 29 `enable_debug_*` keys, all default `false` (`Kernel.toml:228-384`); config fragments `kernel/configs/{debug,drill-dlspin,drill-grq,drill-hardlockup,drill-softlockup}.toml` merged by `kernel/build.rs` (the `merge_config.sh` analogy; `DEBUG=1` selects debug.toml, `DRILL=<name>` appends a drill fragment); compile-out Cargo features armed by `build/Makefile DEBUG_FEAT` | ALIGNED mechanism, armed |
+| `/proc/config.gz` (kernel self-knowledge) | `kernel/src/fs/procfs/configgz.rs` — full effective-config render (Kernel.toml + fragments + build/.config overlay, kconfig-style `CONFIG_*` lines) + hand-maintained LTP `tst_kconfig` block; gzip-STORED wrap | ALIGNED (delta §3-6) |
+| Boot params (pre-init) | reference-shaped: `loglevel`, `panic`, `oops=` (panic seeding), `trace_event=`, `ftrace=`, `trace_buf_size=` (`trace/files.rs:664-742`); Rux-only: `dfx=` (2 behavior injectors, `debug/switches.rs`), `panicdrill=` (`debug/panicdrill.rs`) | ALIGNED + 2 documented extras (§2) |
+| Sysctls (runtime tuning) | `kernel.printk` 4-value, `printk_devkmsg`, `dmesg_restrict`, `kptr_restrict`, `sysrq`, `watchdog`, `watchdog_thresh`, `nmi_watchdog` (x86_64), `hung_task_timeout_secs`, `hung_task_panic`, `tainted`, `panic_on_oops`, `core_pattern`, `perf_event_paranoid`, `perf_max_sample_rate`, `perf_cpu_time_max_percent`, `perf_event_mlock_kb`, `sched_schedstats` (`fs/procfs/sysctl.rs`) | mostly ALIGNED; gaps §1 |
+| tracefs (runtime observability/injection) | `kernel/src/trace/` (5,238 lines): 113 static events (64 `rux:`, 49 standard-shaped) + dynamic kprobe events + ftrace pseudo-events; the reference file set including `kprobe_events`, `available_filter_functions`, `set_ftrace_filter/notrace`, `options/`, `events/header_page`, `per_cpu/cpuN/*`, `snapshot`, `set_event_pid`, `trace_marker` (`trace/files.rs`); tracefs+debugfs alias at both `/sys/kernel/tracing` and `/sys/kernel/debug/tracing` (`fs/mount.rs:545-600`) | ALIGNED core; engine gaps §1 |
+| debugfs (runtime knobs) | `kernel/src/fs/debugfs.rs` (reference conventions incl. bool Y/N); content: `kprobes/{list,blacklist}`, `x86/pat_memtype_list`, `tracing` alias, `dfx/*` switch knobs (§2), `ruxdbg/bugdrill` (§2) | ALIGNED FS; content §2 |
+| procfs per-pid | `/proc/[pid]/{stat (real wchan),status,maps,smaps,stack,wchan,syscall,schedstat,comm,cmdline,environ,oom_score,oom_score_adj,cgroup,attr/*}` (`fs/procfs/pid.rs:666-760`) | ALIGNED (stack/wchan/syscall landed) |
+| panic/die path | validated fp-chain walk (`debug/backtrace.rs` walk_frames_validated) wired into panic/oops/KERNPANIC/softlockup/REMOTE-BT on all three arches; `panicdrill` three synthetic shapes x6 boots self-name chains zero gdb (panic-chain lane, 1a4f/eb8f/d07ec1882); x86_64 softlockup prints the tick's interrupted register frame (show_regs parity, `debug/softlockup.rs:279-292`) | ALIGNED (register §V) |
+| kdump/kexec | `sys_kexec_load`/`sys_kexec_file_load` ENOSYS stubs; no crashkernel reserve, no `/proc/vmcore` | MISSING §1.3 |
+| kgdb | absent (a past gdbstub was lane-local, never merged) | MISSING §1.3 |
+| eBPF | `kernel/src/bpf/` (3,924 lines): bpf(2) (6 cmds), HASH+ARRAY maps, interpreter+verifier, BPF_PROG_TYPE_TRACEPOINT + _KPROBE, perf_event_open attach + PERF_EVENT_IOC_SET_BPF; `enable_bpf = true` (config, not debug-gated — reference CONFIG_BPF is default-y) | ALIGNED Phase 1+2; Phase 3 §1.3 |
+
+The `kernel/src/debug/` directory (35 files, ~17k lines excluding the
+generated ksyms table) holds the detectors/dumpers and the merge-gate
+instruments; the frozen `dfx=` switch table (`debug/switches.rs`) is
+down to 2 behavior injectors. The 2026-11-28 delete sweep (dbg-delete,
+9e1fe53d6) removed 19 modules / 12,730 lines.
 
 ---
 
-## §1 Feature matrix
+## §1 MISSING (缺)
 
-Classifications: **ALIGNED** (exists, matches the Linux shape; deltas noted) ·
-**RESHAPE** (exists but bespoke shape; Linux target shape specified) ·
-**MISSING** (absent; fill plan + priority) · **DELETE** (bespoke, no Linux
-counterpart; see §2).
+Reference facilities absent in Rux, each with the reference shape,
+evidence of absence in THIS tree, a proposal, and a priority.
 
-### 1.1 printk / dmesg / devkmsg
+### 1.1 Quick fills (each ≤ 1 day)
 
-| # | Linux surface | Linux shape | Rux status | Rux evidence | Class |
+| # | Facility | Reference shape | Evidence of absence | Proposal | Priority |
 |---|---|---|---|---|---|
-| M1 | printk ring + 8 levels (`KERN_EMERG..KERN_DEBUG`) | levelled ring buffer, `console_loglevel` filter | ALIGNED | `kernel/src/printk.rs:30-42` (levels), `:184` (console level), `:275-279` (level filter before ring) | ALIGNED. Delta: console-level filtering happens BEFORE the ring entry for kernel prints — the record itself is level-tagged and still readable via syslog, but Linux filters at console emission only. The userspace path is correct (M3). |
-| M2 | `syslog(2)` types 0–10 | read/clear/console-level control, `check_syslog_permissions` | ALIGNED | `kernel/src/printk.rs:787-866` (all types incl. size queries 9/10, console on/off 6/7, level set 8), permission check at `:804-805` | ALIGNED |
-| M3 | `/dev/kmsg` | every write enters the ring regardless of console level; readers use sequence numbers | ALIGNED | devfs node `kernel/src/fs/devfs/mod.rs:545`, `mknod` at `printk.rs:1830`; semantics `printk.rs:285-304` (record always enters ring; console echo gated by `printk_devkmsg`) | ALIGNED |
-| M4 | `/proc/kmsg` | klogd consumption, shared ring sequence with klogctl | ALIGNED | `kernel/src/fs/procfs/mod.rs:672`; shared-sequence note `printk.rs:1866` | ALIGNED |
-| M5 | `/proc/sys/kernel/printk` (4-value) | current/default/minimum/boot console level | ALIGNED (with fixed defaults) | `kernel/src/fs/procfs/sysctl.rs:429-437` — read emits `"{cur} 4 1 7"`; write bounds 1..=15 and sets the one live level | ALIGNED. Delta: only the current level is stored (`printk.rs:184`); default/min/boot-delay are constant 4/1/7. |
-| M6 | `/proc/sys/kernel/printk_devkmsg` | ratelimit/policy knob for userspace kmsg writes | ALIGNED | `kernel/src/fs/procfs/sysctl.rs:450-465` | ALIGNED |
-| M7 | `/proc/sys/kernel/dmesg_restrict` | gate unprivileged syslog/kmsg reads | absent | no `dmesg_restrict` in `sysctl.rs` (grep); `syslog` permission check at `printk.rs:804` hardcodes the default-open policy | **MISSING P1** — one atomic + the permission check branch; trivial. |
-| M8 | `log_buf_len=` boot param | ring size boot knob | absent | capacity is a compile-time constant (`RING_BUFFER_CAPACITY`, `printk.rs`); no cmdline consumer | **MISSING P3** |
-| M9 | `klogd`-style persistent log + `/var/log/kmsg` delta flush | — (distro/userspace convention; kernel provides the ring) | RESHAPE | `printk.rs:2158-2330` — Rux implements a **kernel-thread klogd** writing an ext4 persistent log | RESHAPE: Linux keeps this in userspace (rsyslog/journald read `/proc/kmsg` and `/dev/kmsg`). Move the flush loop to a userspace consumer; the kernel only needs the ring. Low priority (P3) — functionality exists, ownership is wrong. |
+| Q1 | Per-event filter expressions | `events/<g>/<e>/filter` runs a predicate engine over declared fields (`echo 'field==x && field2!=y' > filter`); matches gate record emission | Files exist but serve `"none"` and every write is EINVAL (`trace/files.rs:420-427` and the per-group copy at `:460-466`, confirmed on the boot: write returns error, read stays `none`) | Minimal parser: `field cmp value` (+ `==`, `!=`, `>`, `<`, `&` masks, `&&`/`||`) evaluated over the record's TRACE_ARGS slots at `trace::record()` behind the existing per-event `enabled` gate; group filters AND into per-event masks. The format-file field table already names each field's offset — the engine reads it | **P1** — the single highest-value fill: every hunt narrows by pid/comm/latency without bespoke probes |
+| Q2 | `hung_task_warnings` sysctl | number of hung-task reports before the detector goes silent (`kernel.hung_task_warnings`, default 10) | no `warnings` in `debug/hung_task.rs`; only `timeout_secs`/`panic_on_hung_task` | one AtomicU64 + the sysctl row (copy the `hung_task_panic` writer shape, `sysctl.rs:292-306`) | P3 |
+| Q3 | `softlockup_panic` sysctl | `kernel.softlockup_panic` (0/1) — report then panic instead of continuing | report path ends at taint (`debug/softlockup.rs:296-302`); no panic hook, no sysctl | atomic flag + `panic!("soft lockup")` after the report when set + sysctl row; mirror the reference's report-then-policy ordering | P2 |
+| Q4 | `unprivileged_bpf_disabled` sysctl file | `/proc/sys/kernel/unprivileged_bpf_disabled` (write-once 0→1; default 1 in modern configs) | the POLICY is fixed-on in code (`bpf/mod.rs` header: every cmd needs CAP_BPF/CAP_SYS_ADMIN) but NO sysctl file exists — an unprivileged reader sees nothing | serve the constant `2` (or `1`) read-only, accept a one-way 0→1 write; the permission check already implements the semantics | P3 (policy correct; the self-description is missing) |
+| Q5 | orphaned `rux:` event declarations | n/a (this is the delete-side of alignment — the catalog must be honest) | 13 `rux:` events declared in the `tracepoints!` table with ZERO live emitters — checked BOTH patterns (`EVENT_<X>` and `trace_<fn>` outside trace/, this tree; Appendix B list): acqdiv, hilog_census, hilog_kmsg, hilog_top, ksprobe, r83scan, schb, scmtap, scribble, slowtask, spinwatch, spinwatch_fd, treehunt | delete the 13 table entries (`trace/mod.rs`); no emitter code exists to touch. Catalog, available_events, and the debug-trace-all arm loop all shrink | **P2** — trivial, keeps `available_events` honest |
+| Q6 | `zoneinfo` | `/proc/zoneinfo`: per-zone free/min/low/high/watermark boost + per-stat rows | not registered in `fs/procfs/mod.rs` root init; `ls /proc/zoneinfo` → ENOENT on the boot | render from `mm/zone.rs` (the same numbers buddyinfo already reads, `procfs/vmstat.rs::generate_buddyinfo`) | P2 |
+| Q7 | `/proc/pressure` (PSI) | `/proc/pressure/{cpu,memory,io}` with avg10/avg60/avg300 + total; `kernel.psi=` boot toggle; stall tracking in the wait paths (`Documentation/accounting/psi.rst`) | grep over the whole tree: no PSI anywhere (word-boundary; not even a stub) | stall accounting hooks in the scheduler wait/memstall/io-wait paths behind a boot-time-off default; the file family renders the exponential averages. MUST follow the merge-gate rules: armed-off by default, one relaxed update per stall event, measured before merge | P2 (feature) — Phase B |
+| Q8 | slabinfo real rows | `/proc/slabinfo` v2.1 with one row per cache (name, active/num objs, objsize, objperslab, pagesperslab, tunables, slabdata) | stub with the header only (`fs/procfs/mod.rs:2969-2977`, boot confirms zero cache rows) | small_alloc/slab class stats exist internally (allocwatch reads them) — render them as cache-shaped rows. The allocator is not SLAB; row semantics map class→cache 1:1. Keep the file when empty | P2 — Phase B (needs allocator stat plumbing sign-off from the mm guardians) |
+| Q9 | `trace_options` (compat alias) | deprecated single-file form of `options/` (read = all option states; write = `option`/`nooption`) | only `options/` exists (4 booleans); `ls trace_options` → ENOENT on the boot | 20-line renderer/writer over the same `trace::OPTIONS` table | P3 |
+| Q10 | `saved_cmdlines`/`saved_tgids` | pid→comm map so ring records resolve comms at render time (`echo sleep 100 > ...` traces show `sleep-123`) | absent (boot: ENOENT); records that carry comm inline (sched_switch) render it; syscall/kmem records print raw pids | 32-slot comm map updated on fork/exec/exit events (the sched events already carry comm); render consults it | P3 |
+| Q11 | `tracing/error_log` | last N tracefs parse errors with timestamps (`echo garbage > events/.../filter` logs there) | absent (boot: ENOENT) | ring of strings fed by set_event/kprobe_events/filter write parsers | P3 (pairs with Q1) |
+| Q12 | `trace_marker_raw` | binary variant of trace_marker (raw record, no text render) | absent (boot: ENOENT) | trivial once a binary record path exists — see S4 (ring layout); hold until then | P3 |
+| Q13 | `set_ftrace_pid`, `tracing_cpumask`, `free_buffer`, per-cpu `snapshot`/`snapshot_raw`, `instances/<name>/` | the remaining reference tracefs file set (per-tracer pid filter; cpu mask; ring teardown; per-cpu snapshot views; multi-instance buffers) | absent by design (files.rs comments name them as omitted-not-faked; boot confirms ENOENT) | per-cpu snapshot views + tracing_cpumask are small; instances is a real feature (buffer set × N — needs the instance registry); set_ftrace_pid rides the kprobe/ftrace hit handler | P3 each; instances Phase C |
+| Q14 | printk caller / timestamps shape | `CONFIG_PRINTK_CALLER` adds `cpu,caller-id` to each record; records carry monotonic timestamps | records carry a timestamp (`printk.rs:76`) but no caller-id field, and the console prefix does not render one | add the caller field behind a config key (compile-out class) | P3 |
+| Q15 | `kptr_restrict` on `%pK` | `%pK` printf specifier masked by the sysctl (kallsyms masking landed; the specifier did not) | `/proc/kallsyms` masks (`fs/procfs/kallsyms.rs:38-45`, boot verified both states) but the `%pK` format path in printk does not consult `ksyms::addresses_visible` | one branch in the format renderer | P3 (small; kallsyms masking carries the real-world load) |
 
-### 1.2 Tracing framework
+### 1.2 Real features (days, not hours)
 
-| # | Linux surface | Linux shape | Rux status | Rux evidence | Class |
+| # | Facility | Reference shape | Evidence of absence | Proposal | Priority |
 |---|---|---|---|---|---|
-| M10 | Tracepoints (`TRACE_EVENT`) | ~1,000+ events in ~90 groups under `available_events`; per-event enable + `tracing_on` two-level gate; per-CPU ring buffers; standard record text format | ALIGNED (framework) / RESHAPE (coverage) | framework `kernel/src/trace/mod.rs` — 109 events declared via the `tracepoints!` macro (each entry `EVENT_X / fmt / trace_x : "group", "name", id,`); two-level gate `mod.rs` header comment + `TraceEvent::armed` (one relaxed load) + `record()` checks `tracing_on`; record format byte-captured from a Linux host (`mod.rs` 25–58) | ALIGNED as a mechanism. Coverage deltas are itemized in 1.2.1–1.2.3 below. |
-| M11 | tracefs layout `/sys/kernel/tracing` | `tracing_on, trace, trace_pipe, available_tracers, current_tracer, available_events, set_event, buffer_size_kb, snapshot, options/, events/<group>/{enable,filter}, events/<group>/<event>/{enable,filter,id,format}, set_event_pid, per_cpu/cpuN/...` | ALIGNED | `kernel/src/trace/files.rs:12-41` (the implemented layout, mode+format per file), `register()` at `:118`; streaming `trace_pipe` semantics `fs/tracefs.rs:184-188`; `set_event` grammar `files.rs:589-597`; `trace_event=` boot param `files.rs:557-585`; `per_cpu/cpuN/{trace,trace_pipe,stats,buffer_size_kb}` `files.rs:477-496` | ALIGNED. Deltas (each an easy P3 fill): no `tracing_cpumask`, no `saved_cmdlines`/`saved_tgids`, no `error_log`, no `trace_marker_raw`, no per-cpu `snapshot`/`snapshot_raw` (Rux's own comment notes this, `files.rs:478-481`), no `set_ftrace_pid`. The same instance is mounted at both `/sys/kernel/tracing` and `/sys/kernel/debug/tracing` (`fs/mount.rs:545-600`), matching the reference automount. |
-| M12 | `trace_marker` | writes recorded whenever tracing is on, no event switch; rendered as `ftrace:tracing_mark_write` | ALIGNED | `kernel/src/trace/files.rs:439-447`; pseudo-event `trace/mod.rs:2760-2773` (`EVENT_TRACE_MARKER`, deliberately not in `EVENTS`) | ALIGNED. Delta: no raw (binary) variant. |
-| M13 | snapshot buffer | `echo 1 > snapshot` swaps the live buffer with the saved copy | ALIGNED (partial) | `files.rs:456-470` — global saved buffer: "1" save+restart, "0" clear, read renders it | RESHAPE→ALIGNED: Linux is per-CPU (`per_cpu/cpuN/snapshot`, `snapshot_raw`); Rux has one global buffer. Acceptable; complete per-cpu views in P3. |
-| M14 | Event filtering (`events/<g>/<e>/filter`) | predicate engine over event fields (`echo 'field==x' > filter`) | filter files exist, engine absent | `files.rs:66` writes the standard global-filter text; per-event `filter` files serve `"none"` | **MISSING P2** (engine) — files are ALIGNED placeholders. Fill: minimal `field cmp value` parser over the declared fields. |
-| M15 | ftrace tracers (`function`, `function_graph`, irqsoff/preemptoff/wakeup/hwlat/...) | `current_tracer` selects a tracer; `trace` shows its output; `available_filter_functions` | absent | `files.rs:20-21` — `available_tracers`/`current_tracer` exist, both serve only `"nop"` (write of anything else = EINVAL) | **MISSING P2** (function + function_graph first). Requires dynamic-ftrace hook infrastructure (M16). Until then the two files honestly report nop-only — keep. |
-| M16 | dynamic ftrace (`set_ftrace_filter`, `available_filter_functions`, `-pg`/`mcount`-style patching) | NOP-patched call sites filtered at runtime | absent | no references in tree (grep `set_ftrace_filter` = 0) | **MISSING P2** — prerequisite for M15. Big lift; batch after the delete/gating lanes. |
-| M17 | kprobes / kretprobes | `/sys/kernel/tracing/kprobe_events` (`p:`/`r:` descriptors), `/sys/kernel/debug/kprobes/{list,blacklist}`; `perf probe` integration | absent | grep `kprobe` finds only unrelated identifiers (`mpkprobe`, `fuxstuck`-era names) | **MISSING P2** — `kprobe_events` with p/r + basic fetchargs is the highest-value fill after the filter engine; gives the hunt lanes a general instrument so bespoke probes stop being written per-hunt. |
-| M18 | `set_event_pid` | per-pid event filtering | ALIGNED | `files.rs:139-173` (write `set_event_pids`); fixed 16-slot table `trace/mod.rs:2804-2806` | ALIGNED. Delta: fixed 16 slots vs the reference's growable list. |
-| M19 | `buffer_size_kb` | global + per-cpu ring size, rounded to page order | ALIGNED | `files.rs` global node + per-cpu nodes (`files.rs:477-496`); runtime resize landed 2026-11-28 (dbg-gaps drill gap 3): heap-allocated rings, writes re-allocate live+snapshot sets, clamps 8..8192 KiB probed against the live reference tracefs, default 128 KiB kept | ALIGNED |
+| F1 | kprobe engine on aarch64 | the reference probes every arch | `trace/kprobe.rs` header: aarch64 is a compile-only shell (install returns EOPNOTSUPP; BRK trap routing + saved-PT_REGS-LR interception not wired; patches carry plen 0 → inert) — verified in source, and the dbg-active merge commit (1e0c4f9cf) names the port as pending | port the BSR engine: BRK exception routing in `arch/aarch64/trap.rs`, prologue decode classes for the aarch64 instruction set, return-address interception. The ftrace function tracers ride the same engine — they come back with it | **P2** |
+| F2 | eBPF Phase 3: JIT + map/helper breadth | JIT to host code (x86_64/riscv64 emitters), BPF_MAP_TYPE_{PERCPU_HASH,PERCPU_ARRAY,RINGBUF,HASH map conflicts}, helper breadth (trace_printk, current_comm, probe_read kernel-side...), `unprivileged` socket filters | interpreter only (`bpf/interp.rs`); 5 helper ids (`bpf/uapi.rs:185-193`); 2 map types (`bpf/map.rs`); no JIT files | measurement-gated per the mission: JIT only if interp shows up in a real profile; ringbuf map type is the high-value piece (perf-side consumption) | P3 (JIT measured-gated); ringbuf P2 |
+| F3 | perf_event breadth | hardware/PMU events (needs PMU), PERF_TYPE_BREAKPOINT, PERF_FORMAT_GROUP, freq-mode sampling above tick rate, inherit, sample_regs | software subset + TRACEPOINT + KPROBE types (`perf/mod.rs:90-100`, boot-armed by the bpf attach path); freq coalesces to tick rate (documented `perf/mod.rs:25-28`); no PMU on any arch (QEMU virt) | PERF_FORMAT_GROUP + BREAKPOINT type are host-doable; PMU events are Phase C (vPMU passthrough). Documented tick-rate delta stays (S-diff row) | P2 (FORMAT_GROUP + BREAKPOINT), C (PMU) |
+| F4 | more ftrace tracers | irqsoff/preemptoff/ preemptirqsoff, wakeup/wakeup_rt, hwlat, tracers reading `tracing_max_latency`/`tracing_thresh` | `available_tracers` = nop function function_graph only (boot verified) | irqsoff/preemptoff first (the IF=0 span instrumentation already exists in the syscost/dfx domain — re-express as a tracer with tracing_max_latency); wakeup rides sched events; hwlat is self-contained | P3; each tracer is a feature |
+| F5 | event-coverage backlog | ~1,000+ events in ~90 groups | 113 static: 53 standard-shaped (16 groups) + 60 `rux:` (25 alive, 35 orphan → Q5). Standard-group deltas unchanged from the old matrix's §1.2.1-3 and still accurate: block 2/~10, ext4 7/~90, jbd2 2/~10, irq 2/5 (no softirq entry/exit), kmem 4/12, vmscan 1/~15, timer 1 bespoke (`itimer_arm` vs upstream itimer_state/expire + hrtimer_*), net 5 bespoke names; whole groups missing: task, module, initcall, rcu, tlb, lock, cgroup, percpu, writeback, filemap, mmap, power, watchdog, sock/tcp/udp, x86_fpu, bpf, sunrpc | batch by subsystem; `task:task_newtask/rename` + `tlb:tlb_flush` + `irq:softirq_*` are the cheapest broadly-useful rows (P2); the net/timer renames to upstream event names stay RESHAPE P3 | P2/P3 backlog |
+| F6 | dyndbg (dynamic debug) | `/proc/dynamic_debug/control` — per-pr_debug-site enable/format toggle | absent (grep dyndbg = 0); kernel prints are `pr_info!`/`pr_warn!` with no site table | site table generated at build (the ksyms pass precedent) keyed by call site; `pr_debug!` macro consults it; control file parses the reference grammar (`file func line flags`) | P2 — pairs with the release-gate story: pr_debug-class prints become a controlled surface instead of an ad-hoc family |
+| F7 | `initcall_debug`, `debug`, `quiet` boot flags | standard log-level/init-timing boot knobs | grep: no consumer for any of the three | `debug`/`quiet` map to the console-level code path (trivial); initcall_debug needs initcall timestamps Rux does not collect (fold into F8) | P3 (debug/quiet), C (initcall timing) |
+| F8 | initcall/bring-up timing infra | initcall_debug + `initcall` trace events name per-init-call durations | absent | the boot status table (`boot: cmd: ... [ok]` lines) is Rux's analog — timestamp each row and expose `initcall` events | P3 |
+| F9 | `ftrace_dump_on_oops` | boot param + sysctl: dump the trace ring into dmesg/pstore on oops/panic | absent (grep = 0); pstore captures the panic text only | on panic/oops, when armed: render the ring through the panic printer (the ConsoleWriter per-line flush from the panic-chain lane is the sink) | P2 (the panic-chain lane built exactly the machinery this needs) |
+| F10 | watchdog sysrq completeness | sysrq keyboard path, `g` (kgdb), `j` (thaw FIFREEZE) | trigger file covers the reference command set minus g/j (explicit not-supported lines, boot verified); no keyboard path (evdev wires nothing); `t`/`m`/`w`/`l` route to the debug detectors (correct) | keyboard SysRq needs console/keyboard combo handling (Phase C); `g` rides kgdb; `j` rides freeze/thaw | P3 |
+| F11 | module symbols in kallsyms | `/proc/kallsyms` includes loaded-module symbols | kernel text only (`debug/ksyms.rs` — build-time table; module loader landed but does not register symbols) | module loader registers its symbol ranges into the ksyms index at load; kprobe symbol resolution inherits it | P3 |
 
-#### 1.2.1 Standard-group events present (Linux-named)
+### 1.3 Deep water / roadmap rows (no near-term plan; kept visible)
 
-49 events in 16 standard groups. Truly Linux-named ones (40):
-
-- `sched` 9/9-shape: `sched_switch, sched_waking, sched_wakeup, sched_wakeup_new,
-  sched_process_fork, sched_process_exit, sched_process_free, sched_process_wait,
-  sched_migrate_task` — all real upstream names. Missing upstream sched events:
-  `sched_kthread_stop{,_ret}`, `sched_stat_{wait,sleep,iowait,blocked,runtime}`,
-  `sched_pi_setprio`, `sched_move_numa` family, `sched_update_nr_running` (~11).
-- `raw_syscalls` 2/2: `sys_enter`, `sys_exit` — complete.
-- `exceptions` 2: `page_fault_user/kernel` — upstream x86 has exactly these;
-  riscv64 upstream does not define them (arch delta, acceptable).
-- `block` 2/~10: `block_rq_issue`, `block_rq_complete`. Missing:
-  `block_rq_insert`, `block_rq_requeue`, `block_bio_queue/complete`,
-  `block_split`, `block_plug/unplug`, `block_rq_remap`.
-- `signal` 1/2: `signal_generate`; missing `signal_deliver`.
-- `oom` 1/1: `mark_victim` — complete.
-- `printk` 1/1: `console` — complete.
-- `irq` 2/5: `irq_handler_entry/exit`; missing `softirq_raise/entry/exit`.
-- `kmem` 4/12: `kmalloc`, `kfree`, `mm_page_alloc`, `mm_page_free`; missing
-  `kmalloc_node`, `kmem_cache_alloc{,_node}`, `kmem_cache_free`,
-  `mm_page_alloc_zone_locked`, `mm_page_free_batched`, `mm_page_pcpu_drain`,
-  `rss_stat`.
-- `vmscan` 1/~15: `mm_vmscan_lru_shrink_inactive`; missing kswapd and
-  direct-reclaim lifecycle events.
-- `ext4` 7/~90: `ext4_sync_file_enter/exit`, `ext4_da_write_begin/end`,
-  `ext4_ext_map_blocks_enter/exit`, `ext4_free_blocks` — all real names;
-  coverage is ~8% of the upstream ext4 set.
-- `jbd2` 2/~10: `jbd2_start_commit`, `jbd2_end_commit`.
-- `binder` 5: `binder_transaction{,_received,_alloc_buf,_buffer_release}`,
-  `binder_wait_for_work` — Android-common names; ~half the binder set.
-- `input` 1: `input_event` (the other three evdev_* are bespoke, see 1.2.2).
-
-#### 1.2.2 Linux-shaped groups with bespoke event names (9 events)
-
-These ride standard group names but are NOT upstream events:
-
-- `net` 5: `lo_xmit, udp_deliver, udp_wake, sock_wait, pkt_drop`. Upstream
-  shape: `net_dev_queue`, `net_dev_xmit`, `netif_receive_skb`, `napi_poll`,
-  `sock_exceed_recv_limit`. **RESHAPE P3**: rename/replace to upstream names
-  where an upstream event covers the same site.
-- `timer` 1: `itimer_arm`. Upstream: `itimer_state`, `itimer_expire`
-  (+ `timer_start/expire_entry/expire_exit`, `hrtimer_*`). **RESHAPE P2**
-  (the whole timer family is worth a batch: hrtimer events are heavily used
-  by latency analysis on Linux).
-- `input` 3: `evdev_open/read/wake` (bespoke). Keep behind the upstream
-  `input_event` or fold in; P3.
-
-#### 1.2.3 Groups upstream has that Rux entirely lacks
-
-`task` (newtask/rename), `module`, `initcall`, `rcu`, `tlb` (`tlb_flush`),
-`lock` (lockdep events, gated on M24), `cgroup`, `percpu`, `writeback`,
-`filemap`, `mmap`/`mmap_lock`, `power` (`cpu_idle`), `watchdog`, `sock`/`tcp`/`udp`,
-`x86_fpu`, `bpf`, `sunrpc`. All **MISSING P3** except `task:task_newtask/rename`
-and `tlb:tlb_flush` which are cheap and broadly useful (**P2**).
-
-#### 1.2.4 Bespoke `rux:` group (60 events)
-
-All 60 events are wired (each has a live emitter outside trace/ — verified by
-grep over `EVENT_`/`trace_*` references). They gate the §2 instruments. When a
-§2 instrument dies, its event dies with it. Standard-shaped exceptions that
-should SURVIVE the cleanup and graduate to upstream-shaped groups:
-
-- `rux:epoll_ctl_insert/remove`, `rux:epoll_wait_scan/exit`,
-  `rux:epoll_delivery` — upstream has no epoll tracepoints; these are the
-  epoll hot-path instruments. KEEP only if the IPC/latency gate needs them;
-  otherwise DELETE with the epoll probe families (§2).
-- `rux:hilog_top/census/kmsg` — OH log-fabric census (§2).
-- `rux:futex_miss`, `rux:sigtrace`, `rux:schedtrace`, `rux:mmforensics`,
-  `rux:sysring`, `rux:taskdump`, `rux:memwatch`, ... — one per §2 module.
-
-### 1.3 kprobes-adjacent and perf
-
-| # | Linux surface | Linux shape | Rux status | Rux evidence | Class |
-|---|---|---|---|---|---|
-| M20 | `perf_event_open(2)` + mmap ring | software/hardware/breakpoint/tracepoint types; sampling ring; ioctls; `perf_event_paranoid` | ALIGNED (software subset) | `kernel/src/perf/mod.rs:6-33` — `PERF_TYPE_SOFTWARE` CPU_CLOCK/TASK_CLOCK/PAGE_FAULTS/CONTEXT_SWITCHES only; sampling records in uapi field order; sideband COMM/FORK/EXIT/MMAP2/LOST; ioctls ENABLE/DISABLE/REFRESH/RESET/PERIOD/SET_OUTPUT/ID; tick-granular sampler (hard-IRQ `note_tick` + softirq emit); paranoid=2 default (`mod.rs:1825`) | RESHAPE (declared subset). The in-tree tick sampler IS the alignment vehicle; deltas: freq>HZ coalesces to tick rate (documented `mod.rs:25-28`), no PMU/hardware events, no breakpoint/tracepoint event types, no `PERF_FORMAT_GROUP`. P2: add PERF_TYPE_TRACEPOINT wiring to the 109 events — cheap and makes hiperf/`perf trace`-class flows useful. |
-| M21 | perf sysctls | `perf_event_paranoid`, `perf_max_sample_rate`, `perf_cpu_time_max_percent`, `perf_event_mlock_kb` | ALIGNED | `kernel/src/fs/procfs/sysctl.rs:688-738` (all four, with writers) | ALIGNED |
-| M22 | kallsyms | build-time symbol table; `/proc/kallsyms` `addr type name` lines; `kptr_restrict` masking; module symbols | ALIGNED (kernel) / MISSING (masking, module syms) | table `kernel/src/dfx/ksyms.rs` (build-time nm+addr2line, demangled v0 names, target-checked); `/proc/kallsyms` `kernel/src/fs/procfs/kallsyms.rs:29-40` (`{:016x} {type} {name}`); the file's own comment names the delta: no `kptr_restrict` — real addresses printed to everyone; module symbols absent (only kernel text is in the table) | RESHAPE P2: add `kptr_restrict` (see M25) and mask `/proc/kallsyms` + `%pK` accordingly; module symbols with the module loader (P3). |
-| M23 | seekable kallsyms | lseek + read semantics over the file | ALIGNED | procfs dynamic files are seekable snapshot files (`fs/procfs/procfile.rs`); `/proc/kallsyms` rides the same node type | ALIGNED |
-
-### 1.4 debugfs / sysrq
-
-| # | Linux surface | Linux shape | Rux status | Rux evidence | Class |
-|---|---|---|---|---|---|
-| M24 | debugfs | `/sys/kernel/debug`, kernel-owned tree, bool/seq files, no user create/rename | ALIGNED (filesystem) | `kernel/src/fs/debugfs.rs:8-27` (the conventions copied from Linux incl. `debugfs_create_bool` Y/N), `create_dir`/`create_file` at `:104/:146`; mounted per `fs/mount.rs:545-569` | ALIGNED. Contents are the issue: today it hosts `/dfx` knobs (§2) + the `/tracing` alias. Target content after cleanup: kprobes list, tracing alias, subsystem knobs — Linux-shaped only. |
-| M25 | `kptr_restrict` | `%pK` + file-level address masking | absent | named as absent in `fs/procfs/kallsyms.rs:26-29`; no sysctl | **MISSING P2** |
-| M26 | sysrq command table | `/proc/sysrq-trigger` (first char or `_`-sequence), keyboard path, `/proc/sys/kernel/sysrq` mask, upstream key set `b c d e f g h i j k l m n o p q r s t u v w x y z 0-9` | RESHAPE | `kernel/src/fs/procfs/sysrq.rs:29-133` — trigger file only; handles `b,c,d,e,f,i,k,l,m,n,o,p,q,r,s,t,u,v,w`, `x/y/z` explicit arch note, `0-9` loglevel, everything else prints help; `k,q,r,u,v` print explicit "not supported"; `t` = `dfx::taskdump::dump_all_tasks("sysrq")` (`:119`), `m` = meminfo + `dfx::memwatch::dump_mem()` (`:107`), `w` = blocked tasks, `l` = per-cpu stacks | RESHAPE P2. Deltas: (1) no `/proc/sys/kernel/sysrq` mask sysctl — add; (2) no keyboard SysRq path (evdev wired nothing — grep confirms) — P3, needs the console/keyboard combo handling; (3) `g` (kgdb) absent — kgdb itself is MISSING P3; (4) `j` (thaw FIFREEZE) not in the table — falls to help; add when freeze/thaw lands. The on-demand trigger table itself is upstream-faithful including the "explicit not supported" honesty lines. |
-| M27 | LKDTM-style oops provoquer | debugfs write that deliberately faults | ALIGNED (as LKDTM class) | `kernel/src/dfx/mod.rs:274-312` — `/sys/kernel/debug/dfx/provoke-oops` (pagefault/illegal) | ALIGNED — but the file lives under `/dfx/`; move to a Linux-shaped home (e.g. LKDTM-style `/sys/kernel/debug/lkdtm/`) in the gating sweep. |
-
-### 1.5 procfs debug surfaces
-
-| # | Linux surface | Rux status | Rux evidence | Class |
-|---|---|---|---|---|
-| M28 | `/proc/meminfo` | ALIGNED | `fs/procfs/meminfo.rs` | ALIGNED |
-| M29 | `/proc/vmstat` | ALIGNED (subset of keys) | counters `kernel/src/mm/vmstat.rs`; render `fs/procfs/vmstat.rs` | ALIGNED; fill remaining standard keys opportunistically (P3). |
-| M30 | `/proc/buddyinfo` | ALIGNED | `fs/procfs/mod.rs:638`, generator `fs/procfs/vmstat.rs::generate_buddyinfo` | ALIGNED |
-| M31 | `/proc/zoneinfo` | absent | not registered in `procfs/mod.rs` root init (grep) | **MISSING P2** — zones exist (`mm/zone.rs`); render per-zone free/min/low/high + watermark boost. |
-| M32 | `/proc/pagetypeinfo` | absent | not registered | **MISSING P3** |
-| M33 | `/proc/slabinfo` | RESHAPE (stub) | `fs/procfs/mod.rs:646, 2891-2896` — v2.1 header, zero cache rows ("Rux's allocators are not SLAB") | RESHAPE P2: once small_alloc/slab expose class stats, render real rows. Until then the stub is honest and node-exists matters for OH init chmod — keep the node. |
-| M34 | `/proc/vmallocinfo` | RESHAPE (empty stub) | `fs/procfs/mod.rs:647, 2897-2901` | RESHAPE P3: track vmalloc ranges or drop the file (OH init chmod only needs node-exists; an empty file is acceptable indefinitely). |
-| M35 | `/proc/interrupts` | ALIGNED | `fs/procfs/interrupts.rs` | ALIGNED |
-| M36 | `/proc/softirqs` | ALIGNED | `fs/procfs/softirqs.rs` | ALIGNED |
-| M37 | `/proc/schedstat` + `/proc/[pid]/schedstat` + `/proc/sys/kernel/sched_schedstats` | ALIGNED | `fs/procfs/schedstat.rs`, `sched/stats.rs:14-46` (gate default OFF like the reference; accounting edges in `__schedule`/enqueue), sysctl `procfs/mod.rs:872-877` | ALIGNED — this is the model row for the whole matrix: right files, right default, static-key-class gate. |
-| M38 | `/proc/timer_list` | ALIGNED | `fs/procfs/timer_list.rs` | ALIGNED |
-| M39 | `/proc/locks` | ALIGNED | `fs/procfs/locks.rs` | ALIGNED |
-| M40 | `/proc/[pid]/stat` | ALIGNED | `fs/procfs/pid.rs` `generate_stat` | ALIGNED. Delta: field 35 `wchan` is hardcoded `"0"` (`pid.rs:698`). |
-| M41 | `/proc/[pid]/status` | ALIGNED | `fs/procfs/pid.rs` `generate_status` | ALIGNED |
-| M42 | `/proc/[pid]/stack` | absent | no such PidFileKind (`procfs/mod.rs:1507-1521` full list) | **MISSING P1** — the kernel stack walker exists (`dfx/backtrace.rs`, used by oops/hung_task); render `generate_stack(pid)` from the same walk. |
-| M43 | `/proc/[pid]/wchan` | absent as a file; fake in stat | `pid.rs:698` | **MISSING P1** — one symbol lookup (`dfx/ksyms`) of the task's blocked-in function; also fixes M40's field 35. |
-| M44 | `/proc/[pid]/syscall` | absent | not in PidFileKind list | **MISSING P2** — register set is available (ptrace GETREGSET); render `nr arg0..5 sp pc`. |
-| M45 | `/proc/[pid]/{maps,smaps,environ,comm,cmdline,oom_score,oom_score_adj,cgroup}` | ALIGNED | `procfs/mod.rs:1507-1521` (all present with generators) | ALIGNED |
-
-### 1.6 Detectors and dumpers
-
-| # | Linux surface | Linux shape | Rux status | Rux evidence | Class |
-|---|---|---|---|---|---|
-| M46 | hung task detector (`khungtaskd`) | kthread scans D-state tasks; `sysctl kernel.hung_task_timeout_secs` (default 120), `hung_task_warnings`, `hung_task_panic`; reports pid + stack | RESHAPE (built, NOT STARTED) | `kernel/src/dfx/hung_task.rs` (khungtaskd kthread, 120 s default `:19`, pid-hash scan) — but `init()` is **commented out** at `kernel/src/dfx/mod.rs:186-188` ("requires kthread infrastructure... enable after testing"). No hung_task sysctls exist in `sysctl.rs`. | **RESHAPE P1** — this is the single cheapest big win: uncomment init, verify 1096/1096 + boots, add the three sysctls. Fold §2's `slowtask` into it. |
-| M47 | soft lockup detector | per-CPU timestamp touched from `scheduler_tick`; `kernel.watchdog`, `watchdog_thresh`, `softlockup_panic` sysctls | RESHAPE (no knobs) | `kernel/src/dfx/softlockup.rs:18` (10 s threshold), touch from scheduler_tick, enabled unconditionally at `dfx::init()` (`softlockup.rs:55-63`) | RESHAPE P1: add `kernel.watchdog` (0/1 master) + `watchdog_thresh`; today there is no way to turn it off, which is itself a Linux divergence (upstream defaults it ON but knobbed). |
-| M48 | hard lockup detector (NMI/PMU based) | perf-based NMI watchdog | absent | no NMI class infra (riscv64 has none; x86 could use PMU later) | **MISSING P3** (roadmap row; no plan — needs PMU work from M20). |
-| M49 | lockdep | CONFIG_LOCKDEP; `/proc/lockdep{,_stats,_chains}`; `lock:` events | absent | grep `lockdep` = one unrelated rwsem comment | **MISSING P3** (roadmap row only, per mission; large compile-time subsystem). |
-| M50 | lock stat | CONFIG_LOCK_STAT; `/proc/lock_stat` | absent | grep = 0 | **MISSING P3** (roadmap row). |
-| M51 | schedstats | see M37 | — | — | ALIGNED (M37). |
-| M52 | PSI | `/proc/pressure/{cpu,memory,io}` (avg10/avg60/avg300 + total), `kernel.psi=` | absent | grep PSI = 0 | **MISSING P2** — stall tracking in the wait paths; the waitqueue changes are small but the accounting discipline must follow the merge-gate rules (measured, gated off by default like upstream `CONFIG_PSI=n`). |
-| M53 | SLUB debug + cache accounting | `slub_debug=` boot param, per-cache `/sys/kernel/slab/<cache>/`, real `/proc/slabinfo` rows | absent | grep `slub_debug` = 0; M33 stub | **MISSING P2** for accounting (feeds M33), P3 for `slub_debug` poison/red-zone semantics (roadmap row). |
-| M54 | KASAN / UBSAN / KCSAN | compile-time sanitizer instrumentation | absent (Rux has its own audited-unsafe regime instead — `dfx/unsafe.rs` + INV families) | grep sanitizer = 0 | **MISSING P3 — roadmap rows only** (per mission, no implementation plan). |
-| M55 | WARN/BUG family | `WARN_ON`, `WARN_ONCE`, `BUG_ON` with cut-here reports + taint | ALIGNED | `kernel/src/dfx/bug.rs` + macros `dfx/mod.rs:331-381` (`warn_on!`, `warn_on_once!`, `bug_on!`, `bug!`) | ALIGNED |
-| M56 | kernel taint | `Tainted:` line + `/proc/sys/kernel/tainted` | ALIGNED | `kernel/src/dfx/taint.rs`; sysctl `fs/procfs/sysctl.rs:145` | ALIGNED |
-| M57 | Oops | fault report (regs + stack + `Tainted`), `panic_on_oops` policy, task-kills-SIGSEGV, `TAINT_DIE` | ALIGNED | `kernel/src/dfx/oops.rs` (Linux 5.15-shaped report lines named per line in comments; `oops=panic` boot param `:init_from_cmdline`; sysctl `sysctl.rs:154-175`; pstore capture) | ALIGNED |
-| M58 | pstore/ramoops | reserved RAM region; `/sys/fs/pstore/console-ramoops-0`, `dmesg-ramoops-0` (0444); backend params `ramoops.mem_address/mem_size/record_size`; `pmsg`; reboot reason | ALIGNED (core) | `kernel/src/dfx/pstore.rs` (128 KiB DTB-anchored carve, `memblock_reserve`, panic capture staging sink, magic-last write, `early_scan` re-expose); `/sys/fs/pstore` files via `fs/sysfs.rs:1507-1514` (0444); oops flavor `dfx/oops.rs` | RESHAPE P3: no backend module-params (the carve is DTB-anchored instead — a deliberate divergence worth a design-divergences entry), no `pmsg`, no `reboot_reason`, records die under `-initrd` boots (documented in `pstore.rs`). |
-| M59 | kdump / crash dump | `crashkernel=` reserve + kexec-crash + `/proc/vmcore` | absent | grep kdump/crash_dump = 0 | **MISSING P3 — roadmap row** (kexec is a prerequisite subsystem of its own). |
-| M60 | dynamic debug (dyndbg) | `/proc/dynamic_debug/control`, `pr_debug` sites toggleable | absent | grep dyndbg = 0; kernel prints are `pr_info!/pr_warn!` (`printk.rs`) with no site table | **MISSING P2** — pairs with the gating sweep: after M7/M25 land, a site table turns every remaining `pr_debug`-class print into a controlled surface instead of an ad-hoc family. |
-| M61 | watchdog infra (`/dev/watchdog` + core) | char dev with WDIOC ioctls; `nowayout`; pretimeout | ALIGNED (subset) | `kernel/src/drivers/watchdog.rs:8-14` (WDIOC_SETTIMEOUT/GETTIMEOUT/SETPRETIMEOUT/GETPRETIMEOUT/KEEPALIVE, built for OH `watchdog_service`) | ALIGNED for the consumer in the image. The dfx spinlock/deadlock watchdog (`dfx=watchdog` retired token → `rux:watchdog`/`rux:taskdump` events) is §2/exception-class material. |
-| M62 | `panic` policy | `panic=`, `oops=panic`, `kernel.panic` sysctl, reboot timeout | ALIGNED | `panic_policy.rs`; `oops=panic` (`dfx/oops.rs`); sysctl `panic_on_oops` (`sysctl.rs:154-175`) | ALIGNED |
-| M63 | ptrace debug verbs | TRACEME/ATTACH/PEEK*/POKE*/GETREGSET/SETREGSET/CONT/SINGLESTEP/SETOPTIONS/GETSIGINFO | ALIGNED (subset, documented) | `kernel/src/process/ptrace.rs:8-23` — explicitly out of scope: `PTRACE_SYSCALL`, hardware watchpoints, SEIZE/LISTEN/INTERRUPT | RESHAPE P3: `PTRACE_SYSCALL` is the strace-critical gap; add with the syscall-entry trace hooks. |
-| M64 | seccomp | modes 0/1/2, filter inheritance | exists (relevant infra, not debug output) | `kernel/src/process/fork.rs:1041-1045` (mode + filter inherited across fork) | ALIGNED (not in scope further) |
-| M65 | `/proc/sys/kernel/core_pattern` | crash dump command template | ALIGNED | `fs/procfs/sysctl.rs:567-573` | ALIGNED |
-
-### 1.7 Merge-gate measurement tooling (EXCEPTION class — keep, gate, reshape over time)
-
-These guard named merge-gate domains (memory alloc/reclaim, scheduling, fs hot
-paths, IRQ paths, IPC, binder) or ARE the perf-gate vehicles. Per the directive
-they are NOT delete rows; they must be release-gated (§3) and gradually
-re-expressed on the trace framework. Matrix entries:
-
-| Instrument | Domain | Evidence | Class |
+| # | Facility | Reference shape | Status |
 |---|---|---|---|
-| `dfx/syscost.rs` (2,309 L, 53 sites) | all domains — the Tier-1 vehicle | `dfx/syscost.rs:8-13` (`syscost=1`, "costs nothing when off") | ALIGNED-as-instrument; keep; long-term: per-exit counters belong in tracepoint form (`raw_syscalls` + histogram), keep the census probes |
-| `dfx/fsw.rs` (754 L, 83 sites) | fs hot paths (ext4/bio) | `dfx/fsw.rs:6-11` (`fsw=1`); sysctl-style counters | RESHAPE: replace counters with `ext4`/`jbd2`/`block` tracepoints over time; until then it stays the pbench fs-gate counter source |
-| `dfx/filerd.rs` (156 L, 19 sites) | fs hot paths (read(2) anatomy) | `dfx/mod.rs:92-95` (`rux:filerd`) | RESHAPE → `ext4` tracepoints; keep until parity |
-| `dfx/taskdump.rs` (1,742 L, 200 sites) | ALL — sysrq-t/show-state equivalent; also the line-funnel for gated prints | `dfx/taskdump.rs` header; sysrq `t` caller `fs/procfs/sysrq.rs:119` | ALIGNED to sysrq-t. The `IN-EV`-style per-file print riders (evdev §2-B6) must move to real events |
-| `dfx/cctx.rs` (281 L, 71 sites) | scheduling + IPC latency rows (lat_sem/lat_unix/lat_ctx/lat_pipe) | `dfx/cctx.rs:6-30` (`cctx=1`, "zero traffic when off, one Relaxed load per stamp") | RESHAPE: sched_switch/sched_waking events already carry much of this; fold brackets into tracepoints as the ring gains ns-precision |
-| `dfx/forkprof.rs` (388 L, 83 sites) | perf-gate P4 fork/exec rows | `dfx/mod.rs:149-152` (`forkprof=1`) | RESHAPE → `sched_process_fork`-family events with duration fields |
-| `dfx/mmprof.rs` (404 L, 57 sites) | OH-launcher mmap/mprotect perf | `dfx/mod.rs:153-156` (`mmprof=1`) | RESHAPE → future `mmap`/`mm` events |
-| `dfx/allocwatch.rs` (465 L, 24 sites) | memory: small_alloc class-lock guardianship (named guarded domain) | `dfx/mod.rs:30-34` | KEEP (guard) |
-| `dfx/memwatch.rs` (1,126 L, 51 sites) | memory: heap-leak accounting + sysrq-m dump | `dfx/memwatch.rs:6-12`; sysrq `m` caller `sysrq.rs:107` | KEEP (guard); reshape dump toward `/proc`-style sources |
-| `dfx/ledger.rs` (481 L, 5 sites) | memory: fake-OOM census reconciliation (goal-1) | `dfx/mod.rs:66-69` | KEEP (goal-1 active) |
-| `dfx/mmforensics.rs` (426 L, 18 sites) | memory: page-table/frame forensics (goal-1 fake-OOM family) | `dfx/mod.rs:28`; call sites in mm/page_alloc, pcp, page_desc, zone, page_cache | KEEP (goal-1 active); long-term align to upstream `page_owner` shape |
-| `dfx/driftwatch.rs` (171 L, 25 sites) | memory: zero-put/free-refusal attribution (goal-1 family) | `dfx/mod.rs:70-72` | KEEP (goal-1 active) |
-| `dfx/metawatch.rs` (167 L, 1 site) | memory: buddy free-list invariant audit | `dfx/mod.rs:85-88` (`rux:metawatch` gate at `timer.rs:1162-1163`) | KEEP (guard, event-gated) |
-| `dfx/leakorigin.rs` (1,194 L, 26 sites) | scheduling: preempt-offset leak attribution | `dfx/mod.rs:124-129` | DELETE-candidate after the leaked-preempt hunt closes (see §2 — kept only if the hunt reopens) |
-| `dfx/r83hunt.rs` (677 L, 8 sites) | scheduling: task-header audit (R83 hunt) | `dfx/mod.rs:75-76` | DELETE (hunt closed; §2) |
-| `dfx/slowtask.rs` (465 L, 2 sites) | scheduling: 8 s-stuck syscall audit | `dfx/mod.rs:140-144` | RESHAPE→fold into hung_task (M46); delete the bespoke body |
-| `dfx/reaper.rs` (481 L, 17 sites) | scheduling: reap/exit lifecycle audit | `dfx/mod.rs:165-169` | RESHAPE→`sched_process_{fork,exit,free}` events already exist — replace prints with events; delete module |
-| `dfx/lostpark.rs` (95 L, 9 sites) | scheduling: lost-wake event ring | `dfx/mod.rs:157-160` (`rux:lostpark`) | KEEP (guard, event-gated) |
-| `dfx/treehunt.rs` (235 L, 1 site) | scheduling: parent-pointer invariant validator | `dfx/mod.rs:135-139`; timer tick `timer.rs:572` | RESHAPE→`debug_assert!` invariant + delete periodic scanner (§2) |
-| `sched/wakewatch.rs` (560+ L, wake/pick sites in sched.rs, timer.rs) | scheduling: wake→pick latency forensics | `sched/wakewatch.rs:5-30`; `sched.rs:3357,5362,5933`; `timer.rs:1858-1886` | KEEP (guard: WAKE-REFUSED census is a Tier-1 band); reshape prints → `sched_waking`/`sched_switch` events |
-| `sched/sched_ev.rs` (GRQ one-word ring, 44 sites) | scheduling: GRQ no-print rule's evidence ring | `sched/sched_ev.rs:5-15` | KEEP (guard — the GRQ critical-section rule depends on it) |
-| `sched/rt.rs`+`sched.rs` rt2xdbg prints (15 sites) | scheduling (timer-gap lane) | §2-B2 | DELETE |
-| `dfx/pathstash.rs` (126 L, 19 sites) | fs: last-open stash for TXN-HANG | `dfx/mod.rs:130-134` | DELETE (hunt closed; §2) |
-| `dfx/scmtap.rs` (117 L, 20 sites) | IPC: SCM_RIGHTS relay tap | `dfx/mod.rs:145-148` | DELETE (hunt closed; §2) |
-| `dfx/unixrd.rs` (242 L, 66 sites) | IPC: AF_UNIX recv phase anatomy (24 µs writev class guardianship) | `dfx/mod.rs:109-113` (`unixrd=1`) | KEEP (guard); reshape: the writev path is the named IPC band — keep gated anatomy until a unix tracepoint family exists |
-| `dfx/spinwatch.rs` (148 L, 5 sites) | IPC: epoll zero-event census | `dfx/mod.rs:119-123` | DELETE (hunt closed; §2) |
-| `dfx/hilogcensus.rs` (558 L, 6 sites) | OH log-fabric census (not a merge-gate domain) | `dfx/mod.rs:114-118` | DELETE (§2) — OH campaign rigs keep it via git history |
-| binder census + `binderprobe` prints (`ipc/binder.rs:1312-1319`, ~5 gated sites + census stamps) | binder: SLOW-TXN guardianship | `binder.rs:1312-1325` | KEEP the census (guard: rux:bindertrace event), DELETE the print family (§2-B4) |
+| D1 | lockdep | CONFIG_LOCKDEP: runtime lock-order graph, `/proc/lockdep{,_stats,_chains}`, `lock:` events | absent (grep = 0). P0 of the lock-typing work (typed lock keys D-11) landed compile-time ordering, not the runtime graph. Roadmap row |
+| D2 | lock_stat | CONFIG_LOCK_STAT: `/proc/lock_stat` | absent. Roadmap row |
+| D3 | KASAN/UBSAN/KCSAN | sanitizer instrumentation | absent; Rux's audited-unsafe regime + the out-of-band guards (BUDDY_IN_USE etc.) cover the memory-corruption classes today (safety-and-performance.md §2). Roadmap row |
+| D4 | kdump/kexec | `crashkernel=` reserve, kexec_load, `/proc/vmcore`, purgatory | syscalls are ENOSYS stubs (`syscall/process.rs:4139`); prerequisite subsystem of its own. Roadmap row |
+| D5 | kgdb | KGDB over serial (gdb remote protocol), sysrq-g | absent. Roadmap row |
+| D6 | ORC unwinder | ORC tables unwind without frame pointers | absent; the validated fp-walk (panic-chain) covers every splat path and frame pointers are on by default. ORC matters only if -fomit-frame-pointer builds arrive. Roadmap row |
+| D7 | PMU/perf hardware events | vPMU passthrough | absent (QEMU virt has no usable vPMU today). Roadmap row |
+| D8 | hardlockup on riscv64/aarch64 | NMI-based detector on every arch | absent BY ARCHITECTURE — no architectural NMI delivery on riscv64/aarch64 QEMU virt; documented as D-ARCHNMI-1 in design-divergences.md; the x86_64 detector is the full facility (cross-NMI watchdog, watchdog_thresh coupling, drill). The sysctl honestly reads 0 on those arches (no silent fake). HONEST DIVERGENCE, not a gap to force |
+| D9 | slab slub_debug poison/red-zones | `slub_debug=` boot param semantics | absent; the out-of-band guard family (BUDDY_IN_USE, metawatch) serves the audit role. Roadmap row |
 
 ---
 
-## §2 Delete list
+## §2 EXTRA (多)
 
-Every bespoke instrument and ad-hoc debug print with NO Linux counterpart.
-Judged individually; call-site counts are greps of the 830da5bed tree
-(`crate::dfx::<mod>::` outside the module's own file). "Replacement" is the
-Linux-shaped surface that carries the need after deletion.
+Rux facilities with NO reference counterpart. Each carries a verdict:
+**KEEP** (justified divergence — the D-number discipline applies,
+`docs/architecture/design-divergences.md`) or **DELETE** (homegrown
+residue). The dbg-delete round removed 19 modules (12,730 lines,
+9e1fe53d6); what remains ungated or under-gated is called out.
 
-### 2.0 Deletion status (executed 2026-11-28, branch dbg-delete)
+### 2.1 KEEP rows
 
-All twelve S2.1 modules and the S2.2 print families below are DELETED
-(commits on branch `dbg-delete`, base 4efd954b3):
-
-| Module / family | Status |
-|---|---|
-| dfx/scribble.rs | DELETED @ 434244c7a |
-| dfx/wildwatch.rs | DELETED @ 07e32cbd0 |
-| dfx/slowtask.rs | DELETED @ 217284fe2 |
-| dfx/leakorigin.rs | DELETED @ 1a9a08d51 |
-| dfx/r83hunt.rs | DELETED @ b82eeed6c |
-| dfx/treehunt.rs | DELETED @ 9d7757322 |
-| dfx/schb.rs | DELETED @ 87c268ff7 (drct= pace counters reshaped onto syscost — merge-gate memory row keeps its instrument) |
-| dfx/scmtap.rs | DELETED @ 4923d9151 |
-| dfx/spinwatch.rs | DELETED @ 9914af33b |
-| dfx/hilogcensus.rs | DELETED @ b19519ed4 |
-| dfx/pathstash.rs | DELETED @ 6b19289bd |
-| dfx/reaper.rs | DELETED @ 7b004db26 |
-| rt2xdbg prints | DELETED @ be5221250 |
-| cycdbg prints | DELETED @ 717fd4ce1 |
-| fuxwatch/rwfrzwatch engines | DELETED @ d80e3d899 (fuxstuck census family kept) |
-| OH-hunt prints + sprobe master gate | DELETED @ 5d50dd39f |
-| binderprobe print family | DELETED @ bc2240d86 (census stamps kept) |
-| evdev IN-EV/IN-OPEN/echo prints | DELETED @ 37e4ed796 (input:* tracepoints are the surface) |
-| kpreempt | KEPT (conflict vs protection rules: it is the R1 RT kernel-preemption hook — preempt_schedule_irq-shaped behavior named in perf-gate A/B rows — not a print family; the doc row described a pre-verdict-cache shape) |
-| grqwedge cmdline twin | ALREADY CONSOLIDATED (the whole rig is behind the compile-time dfx-grq-wedge feature; nothing left to delete) |
-| faaround / mpkprobe / mpkguard / negmemo / cov_dump | UNTOUCHED (behavior toggles / compile-time-gated; flagged to their owning lanes per the rows) |
-| scribblepin / censusat= | died with scribble / schb |
-| dfx= switch table | shrunk to the two kept fault injectors (claiminject, oncpuinject); dfx= parsing stays for them |
-| tick-side PREEMPT-HEAL adjudication residue | DELETED (dbg-fill, 2026-12-01 heal-residue sweep): the adjudicator itself died with the per-CPU migration; three zero-reader residue families removed — `spinlock.rs` ACQUIRE_EVIDENCE (struct + static + `note_acquire_evidence` 64K-spin contended-path write + `acquire_evidence_fresh`), `softirq.rs` CARRIER_EVIDENCE (struct + static + `note/clear_carrier_evidence` boundary stamps + `carrier_evidence_fresh/age` + `in_progress_cpu`), `sched.rs` PARKWALK_CENSUS |
-| heal machinery that STAYS (justified) | scheduler slot-lie recovery is LIVE CORRECTNESS machinery, not hunt instrumentation: R56-heal body (RUNNING-but-nowhere task re-enqueue), R41-STALE-ONRQ / R56-SLOT-SELF-HEALED / SLOT-LIE-HEALED / PERCPU-SCRIBBLE-HEALED reports, `idle_heal_own_slot` (W2 deterministic slot repair), fair.rs R85 legs (`stale_claim_healed`/`stale_oncpu_healed`/SWEEP-CLAIM-RESET + the WW5 heal counters). All prints are budget-gated (`HEAL_N` cap / `heal_report_budget_ok`); the WW5 counters are the Tier-1 census band. `syscost` IFZ heal counters are the instrument's own model hygiene. TICK_ENTRY_PC/RIP stamps have live readers (taskdump strand rows). NSLPARK_RESCUED is live (lost-wake rescue). UR-PC-REPAIR, booking-stack, parkwalk: zero live code (parkwalk census deleted above; the rest are comment-only history) |
-
-Kept exception-class instruments are untouched: syscost, fsw, filerd,
-taskdump, cctx, forkprof, mmprof, allocwatch, memwatch, ledger,
-mmforensics, driftwatch, metawatch, lostpark, unixrd, wakewatch,
-sched_ev, oops, pstore, ksyms, backtrace, bug, taint, hung_task,
-softlockup, monowatch, and trace/ entirely.
-
-### 2.1 Whole-module deletions (kernel/src/dfx/)
-
-| Module | L / sites | Original purpose (hunt/campaign) | Deletion risk | Replacement | Verdict |
-|---|---|---|---|---|---|
-| `dfx/scribble.rs` | 1,644 / 48 | scribble-hunt: task-header corruption audit + gdb-park actions (park on pid1/64th task for QEMU watchpoints) — the quiet-statics wildwrite line | 48 sites across task registration/pick paths; `switches::set` cross-links the 3 park switches (`switches.rs:257-283`); x86_64-only so riscv64 builds unaffected | None direct. The park-ACTIONS are a kgdb/kdb-class capability: keep the three gdb-park switches ONLY if the wildwrite line reopens; otherwise delete module + `Scribble*` switches + `debugfs` knob rows. The detection engine's prints were already event-gated (`rux:scribble`). | **DELETE** (condition: wildwrite hunt owner sign-off) |
-| `dfx/r83hunt.rs` | 677 / 8 | R74/R83 producer hunt: live task-header audit + victim dumps (E8-REPAR family) | 8 call sites; `rux:r83scan` event dies with it | `sched_ev` ring already captures task-lifecycle events; oops/taskdump cover victim dumps | **DELETE** |
-| `dfx/treehunt.rs` | 235 / 1 | leg-29A: live task whose parent points at released memory (sc304 signal-Arc Oops) | single tick call `timer.rs:572` + `rux:treehunt` event | Convert to `debug_assert!` in the parent-clearing path (the invariant survives as a cheap check, the periodic scanner dies) | **DELETE** (after invariant lands) |
-| `dfx/wildwatch.rs` | 332 / 3 | wildwrite-hunt: RO-guard PTE tripwire on hpet quiet-statics + canary checksum | `dfx/mod.rs:184` calls `wildwatch::arm()` UNCONDITIONALLY on every x86_64 boot (PTE write-protects + CR0.WP) — a real release boot cost today; timer checksum gated by the switch (`timer.rs:1152`) | None (guard-page technique). If the wildwrite hunt is closed: delete module, arm() call, `WildWatch` switch, debugfs knob. If it stays: gate `arm()` behind the switch so release boots pay nothing | **DELETE or arm-gate** (decision with the wildwrite owner; either way `mod.rs:184` must stop being unconditional) |
-| `dfx/leakorigin.rs` | 1,194 / 26 | preempt-offset leak hunt: outermost acquire call-site attribution | 26 sites in sched/entry paths; `rux:leakhunt`/`rux:acqdiv` events die with it | `sched_switch`/`sched_waking` events + the preempt_count debug class (`kpreempt` prints, §2-B2) cover re-diagnosis | **DELETE** (condition: leaked-preempt hunt owner sign-off) |
-| `dfx/slowtask.rs` | 465 / 2 | leg-33B: tasks stuck ≥8 s on one syscall entry (nested-call cascade leaf naming) | 2 sites (syscall entry + timer) | hung_task (M46) once started — extend it with a RUNNING-state variant or a `sched:sched_stat_blocked`-style report; delete the bespoke body | **DELETE** (after M46 lands + one parity boot) |
-| `dfx/pathstash.rs` | 126 / 19 | leg-28 TXN-HANG: name the file a D-state thread is stuck opening | 19 sys_openat-path sites (hot path stashes on EVERY open) | hung_task report can walk the task's fd/path state on demand; no permanent stash needed | **DELETE** |
-| `dfx/reaper.rs` | 481 / 17 | reaper-waitid lane: SPAWN/ZEXIT/REAP4/ZLINGER audit of OH app-cycle children | 17 sites in fork/exit paths | `sched_process_{fork,exit,free,wait}` events (all exist, `trace/mod.rs:458-695`) — the prints ARE those events in worse shape | **DELETE** (convert the two still-referenced reports to event consumers first) |
-| `dfx/schb.rs` | 643 / 8 | sc-series quiet-quiet hunt: soft-wedge heartbeat + one-shot wedge census (`censusat=`) | 8 sites; kthread + timer hook | taskdump periodic dump (`rux:taskdump`) + hung_task cover the wedge census | **DELETE** |
-| `dfx/scmtap.rs` | 117 / 20 | gdm session-fifo hunt: per unix-fd hop/drop lines | 20 sites IN the unix SCM hot path (every fd transfer pays the armed-check) | `binder_transaction`-style unix fd event doesn't exist upstream — if the IPC gate ever needs it, it becomes a tracepoint; until then delete | **DELETE** |
-| `dfx/spinwatch.rs` | 148 / 5 | hilog-flood: zero-event epoll-return census | 5 epoll-path sites | `rux:epoll_wait_exit` event carries the zero-return count; the interest-set dump dies | **DELETE** |
-| `dfx/hilogcensus.rs` | 558 / 6 | hilog-flood: per-caller unix DGRAM + /dev/kmsg write census | hooked into the devkmsg write path (`printk.rs:1756`) | None (OH-campaign-specific); OH rigs re-arm from git history if the flood returns | **DELETE** |
-
-Kept (exception class — see §1.7 for matrix rows): `syscost, fsw, filerd,
-taskdump, cctx, forkprof, mmprof, allocwatch, memwatch, ledger, mmforensics,
-driftwatch, metawatch, lostpark, unixrd, oops, pstore, ksyms, backtrace, bug,
-taint, hung_task, softlockup`, `sched/wakewatch.rs`, `sched/sched_ev.rs`,
-`mm/unwatch.rs` (hp89 PTE-clearing attribution ring — goal-1 family, memory
-domain; keep while the fake-OOM/mallocng lines are active).
-
-### 2.2 Scattered ad-hoc print families outside dfx/
-
-| Family | Locations (file:line, count) | Purpose | Risk | Replacement | Verdict |
-|---|---|---|---|---|---|
-| `rt2xdbg` prints | `sched/sched.rs:414,521,543,2288,4311`, `sched/rt.rs:592`, `sync/futex.rs:6746,7119`, `process/task.rs:2447`, `arch/unsafe.rs:12422` (15 sites) | timer-gap lane: pinned-RT wedge-state, throttle lift/set, futex WAKE walk dumps | **Each site calls `cmdline::get_param` at runtime — full cmdline walk + heap `String` allocation per call EVEN WHEN OFF** (see §3-G1) | `sched_switch`/`sched_waking` + wakewatch census cover the wedge shapes | **DELETE** |
-| `cycdbg` prints | `timer.rs:1204` (+ ring) | cyclictest tail fire-lateness attribution | cmdline walk on the hrtimer fire path | pbench P-cases + `timer` events (M-timer family fill) | **DELETE** |
-| OH-hunt prints (`sprobe` family: mtprobe/bindwalk/bindrec/sbxbind/devopen-probe/mntslow/appclone/drm ioctl census) | `syscall/file.rs` (22), `fs/vfs.rs` (7), `drivers/drm/mod.rs` (6), `syscall/process.rs` (5), `syscall/memory.rs` (3), `sched/wakewatch.rs` (3), `trace/mod.rs` (4), `net/netlink.rs` (2), `process/task.rs` (2), `syscall/{dispatch,io,misc}.rs`, `fs/{devfs,procfs}/mod.rs` (~60 sites total) | OH boot hunts: mount/open/bind ioctl census prints; ~1.7k lines/boot at LOGLEVEL=4 | master gate `oh_hunt_prints_on()` (`dfx/switches.rs:214-217`) — now default-off behind `rux:ohhunt`; the PRINTS themselves have no Linux counterpart | `raw_syscalls`, `block`, ext4/net events already cover the observation needs | **DELETE** (the prints; keep the master-gate fn only until the last family dies, then delete it too) |
-| `binderprobe` print family (SAREG/SACSA/SLRD/SLTX/btx/payload-head) | `ipc/binder.rs:1319` (gate fn) + gated sites `:9478,10896,11435,11964,13870` | binder SA-chain forensics prints (~7k lines/boot when armed; measured 3 ms sender-window inflation) | second-level gate behind `rux:bindertrace`; hot-path short-circuit is correct | `rux:bindertrace` census (QPICK/BRTT stamps) + upstream `binder_transaction` family | **DELETE** the print family; KEEP the census stamps (binder guard) |
-| evdev `IN-EV`/`IN-OPEN`/itt prints | `drivers/input/evdev.rs:292-302` (push_event), `:825-838` (IN-OPEN + itt funnel), `:1760-1806` (itt_msg/line_atomic_write helpers) | inputtrace: raw arrival proof via taskdump funnel | gated by `rux:inputtrace` (correct), but the funnel bypasses the ring buffer — raw UART lines outside tracefs | `rux:evdev_read/open/wake` events already exist — emit those instead | **DELETE** prints, convert call sites to the existing events |
-| `wakewatch` console prints (default-ON under census) | `sched/wakewatch.rs:287` (`print_budget_ok() && probe_prints_on()`), `:513-515` (sprobe default TRUE), `ww_msg` → `putc_brief` | wake→pick outlier lines (~87 µs/byte UART charged to the picked task) | prints fire whenever `rux:wwcensus` is armed unless `sprobe=0`; rigs that arm the census get UART storms | same data via `sched_waking`/`sched_switch` records in the ring | **RESHAPE** (print paths → ring records; keep the counters) |
-| `fuxwatch` / `rwfrzwatch` futex word watchpoints | `sync/futex.rs:1486-1495` (rwfrzwatch arm), `fuxwatch_parse` (`dfx/switches.rs:296-297`), watch engine `futex.rs:6742+` | rwlock-livelock + fuxstuck hunts: watch one word's full wait/wake lifecycle | address-latched at boot; pi_min/timer-gap hunts closed | `rux:fuxstuck` event + `rux:futex_miss` | **DELETE** (after one confirming boot without them) |
-| `kpreempt` trap prints | `arch/riscv64/trap.rs:164`, `arch/x86_64/trap.rs:787,796` | preempt-count audit at trap | cmdline walk per trap in the audit path; off-path cost is the walk | preempt-leak hunts closed (leakorigin §2.1) | **DELETE** |
-| `faaround` toggle | `arch/unsafe.rs:9252,21538` | fault-around workaround behavior toggle (experiment, not observability) | behavior injector class | land the fixed behavior or make it a proper sysctl | **DELETE-or-promote** (decision with mm lane; not a debug instrument) |
-| `grqwedge` injection | `sched/sched.rs:2753` | reproducible GRQ wedge injection rig | dup of the compile-time `dfx-grq-wedge` feature (kernel/Cargo.toml:60-66) | keep exactly one: the compile-time feature | **DELETE** the cmdline twin |
-| `mpkprobe` / `mpkguard` | `kernel/src/lib.rs:382,388` (+ `arch/x86_64/mpk.rs`) | MPK capability probe + standing guard (safety-campaign experiments) | behavior/safety experiment, not observability | outside debug scope; keep until the MPK decision, then move out of the boot path | **NOTE** (not a delete-row; flag for the safety lane) |
-| `negmemo` memo | `dfx/fsw.rs:270-291` + `fs/vfs.rs` consumer | negative-lookup memo performance prototype | behavior-changing experiment riding a dfx file | land as a proper dcache feature or delete | **NOTE** (fs lane decision) |
-| `scribblepin` | `dfx/scribble.rs:354` | pin for gdb watch rigs | dies with scribble (§2.1) | — | **DELETE** (with scribble) |
-| `censusat=` | `dfx/schb.rs:264-270` | schb census timer arm | dies with schb (§2.1) | — | **DELETE** (with schb) |
-| `cov_dump` | `kernel/src/cov.rs` + sysctl `sysctl.rs:166-171` | coverage dump for `make coverage` | COMPILE-TIME gated (`cov-dump` feature, kernel/Cargo.toml:37-40) — correctly gated | keep | **KEEP** (compliant) |
-
-### 2.3 The frozen `dfx=` switch table
-
-`kernel/src/dfx/switches.rs` is already shrunk to SIX permanent switches
-(`switches.rs:70-81`): `claiminject`, `oncpuinject` (scheduling fault
-injectors — reproduce wedge shapes; no tracepoint form, documented
-`switches.rs:38-45`), `scribblepark/scribblepid1/scribblesweep` (gdb-park
-actions — die with §2.1 scribble), `wildwatch` (§2.1). The 43 retired tokens
-are gone from the table (`switches.rs:15-33` ledger; unknown tokens warn
-`switches.rs:311-316`).
-
-Consumers of `switches::enabled` in production code: `timer.rs:893,910,1152`
-(ClaimInject/OncpuInject/WildWatch), `dfx/wildwatch.rs:96`. That is the whole
-list — the table is nearly empty already. **Execution**: delete the table +
-`dfx=` parsing (`switches.rs:292-319`) once scribble/wildwatch resolve; keep
-ClaimInject/OncpuInject ONLY if a naming home outside debug is wanted (they
-are fault injectors — Linux's closest counterpart is KCSAN/KUnit fault
-injection, i.e. a compile-time test subsystem; move there or delete).
-
-Known boot-flag consumers to sweep with it (grep `get_param`): `dfx` itself,
-`sprobe`, `syscost/fsw/cctx/unixrd/forkprof/mmprof/hilogcensus/spinwatch`
-(exception-class keys — keep, they are the gated arming keys), `oops`,
-`scribblepin`, `censusat`, `grqwedge`, `kpreempt`, `faaround`, `tscclk`,
-`irqthread`, `mpkprobe`, `mpkguard`, `fuxwatch`, `fuxwatch2`, `rwfrzwatch`,
-`negmemo`, `binderprobe`, `rt2xdbg`, `cycdbg`, `idlepoll`.
-
----
-
-## §3 Release-gating compliance audit
-
-**Mechanism today.** `Kernel.toml` is compiled into `kernel/src/config.rs` by
-`kernel/build.rs` (no `[features]` debug section exists there — the feature
-mechanism for debug code is Cargo features in `kernel/Cargo.toml:30-66`):
-`dfx-lock-owner`, `dfx-taskdump-bt`, `dfx-futex-trace`,
-`dfx-aa64-uaccess-selftest`, `dfx-grq-wedge`, `cov-dump`, plus the platform
-features. Per the 2026-11-19 directive (release defaults all debug off; only
-exemption = measured zero impact), the ONLY compile-time-gated debug is the six
-features above; everything else is compiled into every release build and
-gated at RUNTIME:
-
-- trace events: `TraceEvent::armed()` — one relaxed load per site
-  (`trace/mod.rs:117-121`), `tracing_on` checked inside `record()`;
-- dfx instruments: internal `on()`/`armed()` relaxed-load checks
-  (`syscost.rs:10-13` documents the contract);
-- cmdline families: `cmdline::get_param` — **no cache**
-  (`kernel/src/cmdline.rs:725-737`): every call walks the whole cmdline string
-  and ALLOCATES a `String` for the value.
-
-**Verdict.** Zero-traffic-when-off is largely achieved (one load per site —
-measured-band evidence exists for the merge-gate instruments). COMPILED OUT in
-release: almost nothing. Both are short of the directive's bar ("zero
-release-performance impact"), and three families are actively mis-gated:
-
-| # | Offender | file:line | Cost when release boots today | Required gate |
+| # | Facility | What it is | Gate status | Verdict |
 |---|---|---|---|---|
-| G1 | `rt2xdbg` hot-path checks (15 sites) | `sched/sched.rs:414,521,543,2288,4311`, `sched/rt.rs:592`, `sync/futex.rs:6746,7119`, `process/task.rs:2447`, `arch/unsafe.rs:12422` | cmdline full walk + heap allocation PER EVENT on the futex-wake and scheduler paths even when off | **DELETE (§2-B2)**; any survivor must read a cached `AtomicBool` |
-| G2 | `wildwatch::arm()` unconditional | `dfx/mod.rs:184` | PTE write-protects + CR0.WP mutation on EVERY x86_64 boot; canary checksum tick gated but arming is not | delete or arm behind the switch (§2.1) |
-| G3 | `wakewatch` prints default-ON when census armed | `sched/wakewatch.rs:513-515` (`sprobe` default TRUE), `:287` | hunt rigs get 87 µs/byte UART lines; release is safe (census off) but the family violates print hygiene | prints → ring records (§2.2) |
-| G4 | `scribble` compiled into every x86_64 build | `dfx/mod.rs:73-74` (`cfg(feature = "x86_64")` is the PLATFORM feature, not a debug feature) — 1,644 lines + 48 sites | code size + task-registration branch load; park actions reachable via debugfs knobs | compile-time feature `dfx-scribble` or delete (§2.1) |
-| G5 | `get_param` no-cache walk | `kernel/src/cmdline.rs:725-737` — ~44 distinct cmdline keys consumed at runtime, several on hot paths (`binder_probe_on()` `ipc/binder.rs:1319` × 5 sites, `negmemo` `fsw.rs:278-291` on lookup paths, `sprobe` × 2) | per-call cmdline walk + String alloc | parse once at init into a static key table (atomic cached values); or compile-out per §2 deletions |
-| G6 | hung_task dead code | `dfx/mod.rs:186-188` (init commented) | code present, never runs — alignment gap (M46), not a perf cost | start it (P1 fill) |
-| G7 | Everything else (109 events, ~25 dfx instruments, exception-class probes) | trace sites e.g. `sched/sched.rs:4855` (armed + record), probes per §1.7 | one relaxed load per site when off — the measured-zero class the directive exempts | acceptable; document as the exemption with the syscost/pbench bands |
+| E1 | `dfx=` switch table + `/sys/kernel/debug/dfx/*` knobs | 2 behavior injectors only (`claiminject`, `oncpuinject` — scheduling-wedge reproducers that CHANGE kernel behavior; no tracepoint form possible, `debug/switches.rs:1-40`) | armed only by explicit `dfx=` cmdline; debugfs knobs Y/N always present (tiny) | **KEEP** — fault injection class (the reference's own probe/fail-injection analog lives outside mainline too). The frozen table must not grow (observability policy). Document as a D-number entry (injectors class) — pending |
+| E2 | `debug/bugdrill.rs` + `/sys/kernel/debug/ruxdbg/bugdrill` | synthetic planted-bug target proving the kprobe localization rig end-to-end | `debug-active` Cargo feature — compiled OUT of release builds | **KEEP** (CONFIG_TEST_* analog: self-test injectors exist upstream behind default-n configs) |
+| E3 | `debug/panicdrill.rs` + `panicdrill=` boot param | three synthetic panic shapes grading the panic-chain bar (deep/epoll/put) | armed ONLY by the boot param; inert otherwise; zero-cost when absent | **KEEP** — drill class; P3 RESHAPE candidate: move to a `drill-panicdrill.toml` fragment so ALL drills share the DRILL= config discipline (today it is the one debug boot-flag survivor) |
+| E4 | `debug/bootsample.rs` | boot-window tick sampler writing /data/perf.data | `debug-bootsample` compile-out; window value 0 = compiled but idle; release carries none | **KEEP** (gated) |
+| E5 | `debug/dlspin.rs` bundle | spinlock-deadlock last-gasp: holder peek, cross-CPU stack twin, spinpanic escalation | `debug-dlspin` compile-out; panic policy keys stay OFF in every profile | **KEEP** (D-31 landed) |
+| E6 | merge-gate instruments: syscost, fsw, filerd, cctx, unixrd, forkprof, mmprof, allocwatch, memwatch, ledger, mmforensics, driftwatch, metawatch, lostpark, monowatch, taskdump | the Tier-1/2 perf-gate vehicles and guarded-domain guardians (§1.7 of the previous matrix — that classification stands) | all config-keyed (`enable_debug_*`, default OFF, `Kernel.toml:332-366`); the measured-zero exemption class carries its merge-gate bands | **KEEP** — each is the named guardian of a merge-gate domain; reshape-to-tracepoint direction per module over time (the dfx-migrate ledger tracks it) |
+| E7 | `sched/wakewatch.rs` + `sched/sched_ev.rs` (GRQ one-word ring) | wake→pick latency forensics + the GRQ no-print-rule evidence ring | event-gated + GRQ-critical-section rule | **KEEP** (gate: the WAKE-REFUSED census and the GRQ span band are Tier-1 rows) |
+| E8 | `debug/hardconsole.rs` | irqsafe raw console writers the NMI splat needs | always compiled (support file, no surface) | **KEEP** |
+| E9 | `kernel/src/cov.rs` (+COV=1 build mode) | whole-kernel coverage profiling build variant | separate build profile, never shipped | **KEEP** (build-time instrument) |
+| E10 | kprobe BSR engine, ftrace enable-time patching, REMOTE-BT IPI | mechanism-internal divergences (user-visible contracts match the reference) | D-33 / D-34 landed; REMOTE-BT documented at INV-ARCH-IPI-25 | **KEEP** (D-numbered; listed here because a reader auditing "extras" must find them — they are mechanism, not surface) |
 
-**Compliant today**: `cov-dump` (feature), `dfx-futex-trace` (feature, off),
-`dfx-taskdump-bt` (feature, off), `dfx-lock-owner` (feature, off),
-`dfx-grq-wedge` (feature, off), `dfx-aa64-uaccess-selftest` (feature),
-`sched_schedstats` (default OFF, M37), PSI absent, all 109 events (armed
-default false except the marker, `trace/mod.rs:2766-2773`), `tracing_on`
-default OFF (`trace/mod.rs:2792`).
+### 2.2 DELETE rows
 
-**Gating sweep (execution batch B-G)**, in order: (1) §2-B2 deletions remove
-G1; (2) cache cmdline keys at init for every survivor (fixes G5 globally);
-(3) `scribble` feature-gate (G4); (4) wildwatch arm-gate or delete (G2);
-(5) audit new debug code in review against "compile-time feature or measured
-exemption" — the merge-gate checklist gains one line.
-
-### §3.1 Release-gate consolidation status (2026-12-01, branch dbg-fill)
-
-The audit table above is written against base 830da5bed; every item has
-since landed or been closed. The 2026-11-29 directive governs this section:
-**release 默认全关 — the only exemption is measured-zero impact carrying its
-merge-gate numbers**; any feature that cannot be fully compiled out must
-carry those numbers.
-
-| # | Original offender | State on this branch |
-|---|---|---|
-| G1 | `rt2xdbg` hot-path cmdline walk + alloc (15 sites) | CLOSED — deleted @ be5221250 (§2.0); zero `rt2xdbg` references remain |
-| G2 | `wildwatch::arm()` unconditional | CLOSED — module deleted (§2.0) |
-| G3 | `wakewatch` probe prints ungated | FIXED (dbg-fill) — `probe_prints_on()` returned `true` unconditionally (the comment claimed the census gate); it now reads `EVENT_WWCENSUS.armed()` (one relaxed load), the same gate the 1 Hz heartbeat applies. The strand counters keep running on every boot (the Tier-1 census band); only the 87 µs/byte print paths are census-gated. The prints→records reshape (B6) remains future work. |
-| G4 | `scribble` in every x86_64 build | CLOSED — module deleted @ 434244c7a (§2.0) |
-| G5 | `get_param` no-cache on hot paths | CLOSED (dbg-fill) — every hot-path consumer carries the one-shot verdict-cache discipline (`KP_ARMED`, `KVM_PV_IPI_ARMED`, `HILOGTAP_ARMED`, `idlepoll` window, ...); the last per-fault offender (`faaround`, 2 sites in `arch/unsafe.rs` on the anon-fault path) now uses the `FAAROUND_VERDICT` cache. Remaining `get_param` calls are init-time one-shots or armed-only paths (`forkprof` reads the cmdline only when `on()`). |
-| G6 | hung_task dead code | RESOLVED — `khungtaskd` started late-boot (lib.rs), sysctls landed (`hung_task_timeout_secs/hung_task_panic`); the release-gate consolidation moves its START behind `config::DEBUG_HUNG_TASK` (release default OFF). |
-| G7 | everything else (one relaxed load per site) | EXEMPTION CLASS — documented in Kernel.toml [features] with the §1.7 gate bands |
-
-**Debug feature domain (Kernel.toml `[features]`, build.rs `DEBUG_*`
-constants, build/Makefile `DEBUG_FEAT` + `RUX_DEBUG_PROFILE`).** Every debug
-facility is now inventoried in `Kernel.toml [features]` under
-`enable_debug_*` keys with a documented release default (all OFF) and a gate
-class:
-
-- **compile-out class** — a matching Cargo feature removes the code from
-  release builds entirely: `dfx-lock-owner`, `dfx-taskdump-bt`,
-  `dfx-futex-trace`, `dfx-grq-wedge`, `debug-trace-all`, `debug-active`
-  (kprobes/ftrace/bugdrill), and NEW `debug-dlspin` + `debug-bootsample`
-  (previously always-compiled; release nm now shows zero dlspin/bootsample
-  symbols). `DEBUG=1` (build/Makefile) arms the full Cargo list plus
-  `dfx-aa64-uaccess-selftest` (its only consumers are aarch64 debug boots;
-  inert on other arches). Deliberate arm-list exclusions, with cause:
-  `dfx-futex-trace` (flood class — one UART line per futex op contaminates
-  every other instrument; enable alone), `cov-dump` (needs
-  `-C instrument-coverage` RUSTFLAGS).
-- **runtime-start class** — always compiled, boot default from the config
-  constant: `enable_debug_hung_task` (khungtaskd start), `enable_debug_softlockup`
-  (detector start; the R57 CPU-liveness table feeding the scheduler's
-  slot-capture steal deliberately stays unconditional — `check()` refreshes
-  it ahead of the ENABLED gate), `enable_debug_schedstats` (/proc/schedstat
-  boot default). `DEBUG=1` exports `RUX_DEBUG_PROFILE=1` to build.rs, which
-  overrides ALL of them to ON.
-- **measured-zero exemption class** (the directive's only exemption) —
-  always compiled, one relaxed load per site when off, each with its
-  merge-gate band: the 109 trace event sites (armed default false,
-  tracing_on default off), the §1.7 merge-gate instruments, kallsyms
-  symbolization, sysrq, pstore, oops/taint, and the cmdline-windowed
-  `dlspin` arm flags + `bootsample` window (compiled out in release; even
-  in debug builds the cmdline flag/window stays the explicit second gate).
-
-**Release verification (item A of the dbg-fill lane)**: release-default
-`PLATFORM=x86_64 make build` → `nm` on the kernel ELF: zero
-`dbg_bug_*`/kprobe/`dlspin`/`bootsample` symbols; the corresponding
-debug-only strings absent. `make test` green on the release-default feature
-set. `DEBUG=1` build: every facility present at runtime (khungtaskd start
-line, softlockup armed, schedstats default-on, all events armed +
-tracing_on, kprobe_events/bugdrill published). Sizes reported release vs
-DEBUG=1 delta in the lane's final report.
-
-### §3.2 Config-domain arming (2026-12-01, branch dbg-config)
-
-User directive 2026-12-01 (照参考内核的做法): ALL project-internal debug
-arming moves OUT of boot cmdline parameters INTO the config domain; a
-debug kernel is a different CONFIG FILE, the way the reference ships
-debug kernels as a different `.config` — there is no env-var value
-channel. This section supersedes the `RUX_DEBUG_PROFILE` references
-above (they describe the superseded dbg-fill mechanism).
-
-**Mechanism (the scripts/kconfig/merge_config.sh analogy):**
-
-- `kernel/configs/*.toml` are TOML config fragments. Resolution order in
-  `kernel/build.rs`: `Kernel.toml` → fragments → `build/.config`
-  menuconfig overlay (the overlay still wins).
-- `make build DEBUG=1` merges `kernel/configs/debug.toml` (the debug
-  profile: the working debug set ON, every drill key OFF) AND arms the
-  compile-out Cargo features (DEBUG_FEAT). `make build DRILL=<name>`
-  additionally merges `kernel/configs/drill-<name>.toml` — exactly one
-  synthetic wedge armed by an explicit build. `RUX_CONFIG_FRAGMENTS`
-  names FILES only; it never carries values.
-- `kernel/build.rs` renders the EFFECTIVE config (Kernel.toml +
-  fragments + overlay) as kconfig-style CONFIG_* lines and embeds it:
-  `/proc/config.gz` serves it (the CONFIG_IKCONFIG_PROC property) plus
-  the hand-maintained LTP tst_kconfig coverage block. A debug build
-  serves a visibly different config than a release build.
-- Runtime tuning stays where the reference puts it: `nmi_watchdog`,
-  `watchdog_thresh`, `hung_task_*`, `panic_on_oops` remain sysctls;
-  `oops=panic` stays a boot param (the reference documents it);
-  observability arming stays tracefs (events, kprobe_events).
-
-**Boot-flag migration table (every removed `cmdline::get_param` debug
-site):**
-
-| Old boot flag | New config key | Class / profile placement |
-|---|---|---|
-| `perfsample=<s>` | `enable_debug_bootsample` + `debug_bootsample_window_secs` | compile-out code + window VALUE (0 = idle; debug profile keeps 0 — a debug boot never auto-writes /data/perf.data) |
-| `nmi_smoke=1` | `enable_debug_nmi_smoke` | runtime-start; debug profile arms |
-| `nmi_diag=1` | `enable_debug_nmi_diag` | runtime-start; debug profile arms |
-| `hardlockup=1` | `enable_debug_drill_hardlockup` | drill; explicit `DRILL=hardlockup` build only |
-| `softlockupdrill=1` | `enable_debug_drill_softlockup` | drill; explicit `DRILL=softlockup` build only |
-| `grqwedge=1` | `enable_debug_grq_wedge` (plain bool — the Cargo feature only compiles it) | drill; explicit `DRILL=grq` build only |
-| `spindeadlock=1` | `enable_debug_drill_dlspin` | drill; explicit `DRILL=dlspin` build only |
-| `spinpanic=1` | `enable_debug_dlspin_panic` | panic policy; no profile arms it (the reference's CONFIG_BOOTPARAM_*_PANIC shape) |
-| `nmi_watchdog=0` | (removed, not migrated) | the sysctl `/proc/sys/kernel/nmi_watchdog` is the reference interface and already exists |
-| `syscost=1` | `enable_debug_syscost` | probe key (measured-zero class, same one-relaxed-load cost) |
-| `fsw=1` | `enable_debug_fsw` | probe key |
-| `negmemo=1` | `enable_debug_negmemo` | probe key |
-| `unixrd=1` | `enable_debug_unixrd` | probe key |
-| `cctx=1` | `enable_debug_cctx` | probe key |
-| `forkprof=1` / `forkprof=2` | `enable_debug_forkprof` / `enable_debug_forkprof_trace` | probe keys (trace implies phases) |
-| `mmprof=1` | `enable_debug_mmprof` | probe key |
-| `hilogtap=1` | `enable_debug_hilogtap` | probe key |
-| `metawatch-selftest` | `enable_debug_metawatch_selftest` | probe key |
-| `mpkprobe=1` | `enable_debug_mpkprobe` | probe key (x86_64) |
-| `mpkguard=1` | `enable_debug_mpkguard` | CONFIG-class security selection; no profile arms it |
-
-Kept as boot params (the reference documents them): `root=`, `init=`,
-`ip=`, `nohz_full=`, `panic=`, `oops=panic`, `trace_buf_size=`,
-`ftrace=`, `trace_event=`, `apic=`, `nohpet=`, and the functional
-selectors (`irqthread`≈`threadirqs`, `tscclk`, `idlepoll`, `faaround`,
-`kpreempt`, `ohos.boot.hardware`).
-
-**Deferred**: the probes' tracefs/debugfs trigger-surface migration
-(the reference lkdtm/fail_* runtime-trigger shape) — this round only
-moves arming to config keys; a later round can add tracefs write
-arming on top.
+| # | Facility | Evidence | Verdict |
+|---|---|---|---|
+| X1 | 13 orphaned `rux:` event declarations | zero emitters under BOTH patterns (Appendix B list); post-dbg-delete residue | **DELETE** (Q5) — P2, trivial |
+| X2 | `/proc/filerd` procfs node | registered UNCONDITIONALLY (`fs/procfs/mod.rs:640`) — the one procfs node with no reference counterpart that a release build exposes | **RESHAPE P2**: gate the node behind `enable_debug_filerd` (the counters already are) or fold it into fsw; a release kernel should expose zero Rux-only proc nodes |
+| X3 | dead `dfx=` tokens | four tokens (`thpark`, `syncguard`, `syncwatch`, `pctlmon`) name instruments whose probe bodies no longer exist (switches.rs RETIRED note) | **DELETE P3** — they are already refused at parse ("unknown switch"); only the comment survives. Cosmetic honesty |
+| X4 | stale comments/links in `debug/mod.rs` | `debug/mod.rs:185-187` still says "hung_task detector is deferred... Enable after testing. `// hung_task::init();`" — it IS started (lib.rs:1058, config-gated); `softlockup::init()` is called TWICE in `init()` (once unconditional at `:176`, once config-gated at `:182-184` — the unconditional call arms the detector on EVERY boot, contradicting the `enable_debug_softlockup` release gate this same file documents) | **FIX (done in this lane)**: the unconditional call removed (release-gating violation — see Appendix C); the stale comment updated. This is the one under-gating finding of the audit |
 
 ---
 
-## §4 Execution order
+## §3 SHAPED DIFFERENTLY (形异实同 / 实异)
 
-Constraint: the P0 ext4/jbd2 data-corruption fix for 0fbf51a63 lands FIRST;
-batches B4, B6 and any ext4/jbd2-tracepoint fill rebase on top of it and must
-not touch the same files until it merges.
+Facilities present in both, with different shapes. Verdict per row:
+**DOCUMENT** (keep the divergence, record it — the D-number discipline)
+or **ALIGN** (the reference contract is user-visible; minimal fix).
 
-| Batch | Scope (files) | Content | Depends on | Lane collisions to avoid |
+| # | Surface | Reference shape | Rux shape | Verdict |
 |---|---|---|---|---|
-| **B1** — cheap deletes | `dfx/{r83hunt,treehunt,schb,scmtap,spinwatch,hilogcensus,pathstash,reaper}.rs` + their call sites (timer.rs, sysv_sem.rs, epoll, unix, printk.rs:1756, fork/exit paths) + `trace/mod.rs` event rows (`r83scan, treehunt, schb, scmtap, spinwatch, hilog_* , sysforensic, txnhang, fuxstuck`) | 8 module deletions (~3,000 lines), invariant assert for treehunt, reaper prints → existing sched events | — | None (no ext4/jbd2). timer.rs is shared with B2/B5 — sequence those |
-| **B2** — rt2xdbg/cycdbg/kpreempt deletes | `sched/{sched,rt}.rs`, `sync/futex.rs`, `process/task.rs`, `arch/unsafe.rs`, `arch/{riscv64,x86_64}/trap.rs`, `timer.rs` | 18 print sites + the fuxwatch/rwfrzwatch engines; fixes G1 | B1 for timer.rs sequencing | sched.rs is hot with the sched lanes — land via the scheduler lane's queue |
-| **B3** — OH-hunt print deletes | `syscall/{file,process,memory,dispatch,io,misc}.rs`, `fs/vfs.rs`, `fs/{devfs,procfs}/mod.rs`, `drivers/drm/mod.rs`, `net/netlink.rs`, `process/task.rs`, then delete `oh_hunt_prints_on` + `sprobe` (`dfx/switches.rs:203-217`) | ~60 sites; the master gate dies last | — | file.rs is high-traffic; rebase on 0fbf51a63 if it touches fs hot paths |
-| **B4** — binder print delete + inputtrace conversion | `ipc/binder.rs` (print family + `binder_probe_on`), `drivers/input/evdev.rs` (IN-EV/IN-OPEN → `trace_evdev_*`), keep census stamps | IPC/binder guarded-domain clean-up | 0fbf51a63 if binder.rs shares ext4 hot-path context (verify at land time) | binder.rs is binder-domain exclusive |
-| **B5** — big-module deletes (sign-off gated) | `dfx/{scribble,leakorigin,slowtask,wildwatch}.rs` + switches (`switches.rs` Scribble*/WildWatch rows + `dfx=` parse in `switches.rs:292-319`) + `dfx/mod.rs:184` arm call | ~3,600 lines; fixes G2/G4 | hunt-owner sign-offs; M46 for slowtask | switches.rs is shared with B-G |
-| **B6** — exception-class reshape wave 1 | `dfx/{fsw,filerd,reaper-fold}.rs`, `ipc/binder.rs` census, `sched/wakewatch.rs` prints→records | convert counters/prints to existing tracepoint families where parity exists | 0fbf51a63 (ext4/jbd2 files) | ext4 tracepoint fills same wave |
-| **B-G** — gating sweep | `kernel/src/cmdline.rs` (cached key table), `dfx/mod.rs` (knob rehome LKDTM-style), Cargo.toml (`dfx-scribble`), review checklist line | fixes G5 + G4 + knob layout | B1-B5 to avoid deleting what it edits | — |
-| **F1 (P1 fills)** | `dfx/hung_task.rs` + `dfx/mod.rs:186-188` + sysctls; `softlockup.rs` + watchdog sysctls; `fs/procfs/pid.rs` (stack, wchan, stat field 35); `sysctl.rs` (dmesg_restrict, kptr_restrict, kernel.sysrq); `fs/procfs/zoneinfo.rs` new | the P1 list below | none; pid.rs/sysctl.rs shared with M44/M25 — sequence within F1 | sysctl.rs shared with B-G (key table) — merge F1 first |
-| **F2 (P2 fills)** | trace: filter engine (`trace/mod.rs`+`files.rs`), `kprobe_events`, perf TRACEPOINT type, missing standard events (sched_stat_*, softirq_*, kmem_*, block_bio_*, signal_deliver, timer/hrtimer family, task_*, tlb_flush), PSI, slabinfo rows, dyndbg, `/proc/[pid]/syscall` | grouped per subsystem to keep review scope sane | 0fbf51a63 for the ext4/jbd2/vmscan event batches | one subsystem per lane |
-| **F3 (P3)** | ftrace function/function_graph + dynamic ftrace (after kprobes proves the hook mechanism), lockdep/lock_stat, kgdb, hard lockup, kdump, sanitizers, pagetypeinfo, vmallocinfo, module syms, pstore params | roadmap rows | F2 hook mechanism | — |
-
-**P1 fill list** (F1, in dependency order): (1) start khungtaskd + hung_task
-sysctls (M46) — biggest alignment gap per line of work; (2) watchdog/softlockup
-sysctls (M47); (3) `/proc/[pid]/stack` + `/proc/[pid]/wchan` + stat field 35
-(M42/M43/M40); (4) `dmesg_restrict` + `kptr_restrict` + `kernel.sysrq` sysctls
-(M7/M25/M26); (5) `/proc/zoneinfo` (M31).
+| S1 | kprobes engine | int3 patch + out-of-line single-step buffer (needs an x86 length decoder + relocation classifier) | breakpoint-step-rearm: original instruction executes AT ITS TRUE ADDRESS; riscv64 simulates prologue classes, unsupported instructions refused at install (the reference's blacklist class) | **DOCUMENT** (D-33 landed). User-visible contract (kprobe_events grammar, records, blacklisting class) matches |
+| S2 | ftrace function patching | all mcount sites NOP-patched at boot, filtered at runtime | batch breakpoint patching over the filtered symbol set at tracer-ENABLE (no -pg build step) | **DOCUMENT (D-34 landed) + KNOWN ISSUE (this audit).** Deltas with user-visible shape: graph leaves render as `func() {` + `} dur` pairs (no leaf collapse); per-hit cost 2 traps + 2 pokes. **The 2026-12-02 audit found the x86_64 tracer ARM unstable on SMP and it stays KNOWN-ISSUE after this lane's fixes** — evidence trail in Appendix C: (1) phantom low-LMA boot-block rows in the ksyms table (`_start` @ 0x10000c) — FIXED (gen-ksyms floor); (2) unclaimed fresh int3s under peer-CPU load (`marked=false byte@addr=0xcc`) — claim/retire windows narrowed (mark-before-poke, claim-keeps-mark, disable restore-first, capacity 65536 ≥ 34,158 symbols, mark-failure skips the poke) but the tracer still destabilizes within seconds of arming under shell load (third signature: `#GP in kernel mode` on a user rip during the step storm); (3) root cause per the reference's own design: batch cross-core text modification needs a stop_machine/text-poke-sync protocol and the per-hit step storm on hot functions needs it too — **Phase B proposal, not a same-lane fix**. The reference's recommended workflow (set_ftrace_filter to a narrow set on a quiet system, single-CPU or filtered drills — how the dbg-active lane validated it) is what the drill rigs should use until Phase B lands. The FILE surface (current_tracer/available_filter_functions/set_ftrace_filter grammar) audits clean |
+| S3 | `set_event_pid` matching | pid list matches task pid (tid) exactly | matches tid OR tgid — one service tgid captures its whole process tree | **DOCUMENT** (D-28 landed) — deliberate, strictly more useful for service-tree capture; the file/grammar shape matches |
+| S4 | ring-buffer layout | variable-length sub-buffers, binary record format (trace-cmd parses it via events/header_page) | fixed-slot rings; header_page generated from the actual (fixed-slot) layout — the binary-consumer contract is the fixed-slot shape, not the reference's | **DOCUMENT** (header_page content states it); P3 decision: if trace-cmd binary compat becomes a goal, this is the one structural change required |
+| S5 | snapshot | per-CPU buffer swap; `per_cpu/cpuN/snapshot` + `snapshot_raw` | one global saved buffer (copy-out + live restart) | **ALIGN P3** (per-cpu views, Q13) — the global swap semantics are a subset and honest about it |
+| S6 | `/proc/kallsyms` names | verbatim symbol strings | demangled Rust v0 names (the demangled name IS the name; the file header argues this, `fs/procfs/kallsyms.rs:33-35`) | **DOCUMENT** — Rust kernels have no unmangled form a C reader would prefer; masking behavior matches kallsyms_show_value |
+| S7 | `/proc/config.gz` content | the verbatim .config the kernel was built with | the EFFECTIVE resolved config (Kernel.toml + fragments + overlay) rendered as kconfig lines + the LTP kconfig block | **DOCUMENT** (file header states both blocks). Stricter than the reference: the served text is what the running build actually resolved |
+| S8 | klogd ownership | kernel provides the ring; userspace daemons (rsyslog/journald) read `/proc/kmsg` | a KERNEL kthread writes an ext4 persistent log (`printk.rs` klogd family) | **RESHAPE P3** — move the flush loop to userspace when the OH/GNOME images ship a syslog consumer; until then the kernel-side writer is load-bearing for those images (kept, documented) |
+| S9 | softlockup report | per-CPU hrtimer on the stuck CPU prints show_regs(regs) of the interrupted context | x86_64: the tick's interrupted frame IS printed (show_regs parity, `softlockup.rs:279-292`); PEER CPUs report via the REMOTE-BT IPI (the stuck CPU's own entry frame, INV-ARCH-IPI-25); riscv64/aarch64 print the register-less twin | **DOCUMENT** — report shape matches, capture mechanism differs (IPI vs per-CPU timer) because the tick on a LOCKED CPU cannot run |
+| S10 | nmi_watchdog mechanism | perf-based NMI from the PMU | cross-NMI watchdog: healthy CPUs send NMIs to peers on a watchdog_thresh/2 cadence from `nmiwd/N` kthreads (`debug/hardlockup.rs`) | **DOCUMENT** (same entry as D-ARCHNMI-1's design note) — sysctl face and report shape match the reference; no PMU dependency |
+| S11 | unprivileged_bpf_disabled policy | sysctl file, write-once | policy enforced (default-on) but NO sysctl file | **ALIGN** (Q4, trivial) |
+| S12 | bpf kprobe fire | full `struct pt_regs *` at the trampoline | dynamic probes call `fire_static(name, captured args)`; the `fire_pt_regs` interface exists and static sites declare per dynamic probe (`trace/kprobe.rs:611,1236,1368,1986`; D-32) | **ALIGN P2** — pass the trap frame's register image through; the ctx contract already matches pt_regs layout on all three arches |
+| S13 | perf freq mode | samples at the requested frequency | freq>HZ coalesces to tick rate (documented `perf/mod.rs:25-28`) | **DOCUMENT** (no higher-frequency clock source wired for sampling; the tick sampler is the alignment vehicle) |
+| S14 | tracefs mode bits | enable files 0644, read-only catalogs 0444 | mostly matched; some read catalogs 0440 and trace 0640 (stricter than reference) | **ALIGN P3** (cosmetic; only matters to non-root readers) |
+| S15 | debug-console flood on DEBUG builds | a reference debug kernel floods only with explicit trace_printk/verbose knobs | the DEBUG profile arms periodic heartbeat prints (wakewatch census lines ~1 Hz) unconditionally — the validation boot's serial is dominated by them | **ALIGN P2** — route the heartbeat dumps through trace events (they mostly are: rux:wwcensus) instead of direct prints, or gate the print riders behind their own key; a debug boot whose console drowns its own reports is worse for localization, not better |
 
 ---
 
-## Appendix: counts (base 830da5bed)
+## §4 Priority plan
 
-- Trace events: **109** (49 standard-group + 60 bespoke `rux:`) + 1 marker
-  pseudo-event; all 109 have live emitters; `tracing_on` default off.
-- `dfx/`: 39 files, 19,754 lines, split: §2.1 delete modules 12 files /
-  6,620 L; exception-keeps 15 files / 9,207 L; shared infra (mod, switches,
-  oops, pstore, ksyms, backtrace, bug, taint, hung_task, softlockup, unsafe
-  edges, monowatch) 12 files / 3,927 L.
-- `crate::dfx::` call sites: 1,331 across 107 files.
-- Scattered ad-hoc print sites: ~90 (rt2xdbg 15, OH-hunt ~60, binderprobe 5,
-  evdev ~4, kpreempt 3, cycdbg/grqwedge/faaround ~4).
-- Compile-time-gated debug today: 6 Cargo features only; runtime-relaxed-load
-  sites: everything else; active mis-gates: G1-G4.
-- Matrix tally (§1, 65 rows): ALIGNED 34, RESHAPE 11, MISSING 20
-  (P1 x3 — dmesg_restrict M7, /proc/[pid]/stack M42, /proc/[pid]/wchan M43;
-  P2 x10; P3 x7), plus the hung-task-start row (M46, RESHAPE P1) and
-  the §1.7 exception-class table (22 instruments kept, gated).
-  §2 delete rows: 12 modules + 15 scattered families.
+### Phase A — quick fills (each ≤ 1 day; do first)
+
+1. **Q5/X4** — delete the 13 orphaned `rux:` declarations + the X4
+   gating fix (DONE this lane for the gating half) + X3 dead tokens.
+   *0.5 day. Effort: trivial; test: build + suite.*
+2. **Q1** — per-event filter expression engine (files already exist;
+   the parser rides the declared field table). *1 day for the
+   comparison grammar; +0.5 for `&&`/`||`.*
+3. **Q3** — `softlockup_panic` sysctl. *0.5 day.*
+4. **Q2** — `hung_task_warnings` sysctl. *0.5 day.*
+5. **Q4** — `unprivileged_bpf_disabled` sysctl file. *0.5 day.*
+6. **Q6** — `/proc/zoneinfo`. *1 day (renderer + watermark plumbing).*
+7. **X2** — gate `/proc/filerd` behind its config key. *0.5 day.*
+8. **Q9** — `trace_options` compat alias. *0.5 day.*
+
+### Phase B — real features (days each; after Phase A)
+
+1. **S2 fix** — batch text-patch synchronization for the ftrace tracer
+   (stop_machine-analog or per-site poke sync + step-storm containment);
+   the tracer is KNOWN-ISSUE until this lands. *3-5 days.*
+2. **Q7** — PSI (`/proc/pressure/*` + stall accounting, default off,
+   merge-gated with numbers). *3-5 days.*
+2. **Q8** — slabinfo real rows from allocator class stats (needs mm
+   guardians' sign-off on the stat exposure). *2-3 days.*
+3. **F9** — `ftrace_dump_on_oops` (ring render through the panic
+   printer). *1-2 days.*
+4. **F1** — kprobe/ftrace engine on aarch64 (BRK routing + prologue
+   classes). *3-5 days.*
+5. **S12** — bpf kprobe full-register fire. *1-2 days.*
+6. **F6** — dyndbg site table + control file. *3 days.*
+7. **F3 (part)** — PERF_FORMAT_GROUP + PERF_TYPE_BREAKPOINT. *3 days.*
+8. **F5 (cheap rows)** — task/tlb/softirq event batch + net/timer
+   renames to upstream names. *2-3 days.*
+9. **S15** — de-flood the debug console heartbeat. *1-2 days.*
+10. **F2 (part)** — BPF_MAP_TYPE_RINGBUF + perf-side consumption. *3 days.*
+
+### Phase C — deep water (roadmap rows; plan before touching)
+
+lockdep runtime graph (D1), lock_stat (D2), sanitizers (D3),
+kdump/kexec (D4), kgdb (D5), ORC (D6), PMU (D7), trace-cmd binary
+compat decision (S4), buffer instances (Q13), additional ftrace
+tracers (F4), sysrq keyboard path (F10), module symbols (F11).
+
+---
+
+## Appendix A: validation-boot evidence (the audit rig)
+
+One boot: `PLATFORM=x86_64 make build DEBUG=1` rc=0 (bzImage
+22,646,848 bytes), booted under KVM (q35, `-accel kvm -cpu max -smp 2`)
+with a private minimal ext4 rootfs (`run/rootfs-x86.img`, mkfs
+`-O ^metadata_csum`, static busybox /bin/sh — the shared images are
+never touched: `-snapshot` + `file.locking=off`). Driver:
+`run/auditboot.py` sends `run/audit-cmds.txt` over serial with
+per-command markers; full serial capture `run/audit-x86-debug.log`
+(driver exit 0, zero marker timeouts, zero panics). The DEBUG profile
+floods the console with instrument prints (the S15 row in action), so
+short outputs interleave — every claim below is a line (or a marker
+rc) present in that log; `run/evidence.txt` holds the extracted
+per-command view. Caveat stated once: output LINES interleave
+mid-line; marker return codes are interleaving-proof and carry the
+positive/negative results.
+
+- tracefs layout: [boot] `ls /sys/kernel/tracing` lists tracing_on,
+  trace, trace_pipe, available_tracers, current_tracer,
+  available_events, set_event, buffer_size_kb, options/, events/,
+  per_cpu/, snapshot, set_event_pid, trace_marker, kprobe_events,
+  available_filter_functions, set_ftrace_filter, set_ftrace_notrace.
+- alias: [boot] `ls /sys/kernel/debug/tracing` succeeds (the alias
+  inode fix, 0d180b441; `fs/mount.rs:545-600` refuses the shadowing
+  remount).
+- events: [boot] `cat events/enable` renders `1` (debug-trace-all
+  armed everything); per-event enable/id/format/filter files render
+  (sched_switch shown); filter write `common_pid==1` → rc != 0 with
+  the read staying `none` (Q1 row); `set_event` arm/`!`-disarm/
+  read-back round-trips.
+- kprobes: [boot] `p:mx2w sys_write ...` + `r:mx2r sys_read` create
+  events (rc=0), `events/kprobes/mx2w/{enable,id,format,filter}`
+  exist, enabling fires records — the post-enable `cat trace | grep
+  -m4 -e mx2w -e mx2r` returned rc=0 (grep matched; the output lines
+  themselves are the console-interleave caveat above) — and
+  `echo > kprobe_events` clears (rc=0). debugfs
+  `kprobes/{list,blacklist}` render.
+- ftrace: [boot] `available_tracers` = `nop function function_graph`;
+  `grep -c . available_filter_functions` = 33264 (the post-floor
+  patchable set); `set_ftrace_filter`/`set_ftrace_notrace` glob
+  write/read-back round-trips; `current_tracer` reads `nop` — the
+  tracers are NOT armed on the audit boot (arming on x86_64 SMP is
+  the S2 known issue; the arming-instability evidence — three
+  distinct panic signatures captured across the diagnostic boots —
+  lives in Appendix C.3).
+- debugfs: [boot] `/sys/kernel/debug/x86/pat_memtype_list` renders;
+  `dfx/` switch knobs render Y/N; `ruxdbg/bugdrill` reads.
+- sysctls: [boot] the `cat kptr_restrict dmesg_restrict sysrq
+  watchdog watchdog_thresh nmi_watchdog hung_task_timeout_secs
+  hung_task_panic tainted panic_on_oops perf_event_paranoid` batch
+  renders `0 0 1 1 10 1 120 0 0 1 2`; the kptr_restrict=1 flip masks
+  /proc/kallsyms rows (all-zero addresses) and the 0 flip unmasks
+  (`ffffffff80200000 T __x86_64_start` — also the proof the phantom
+  boot-block rows are gone); `watchdog_thresh` write 176 clamps to 60.
+- procfs per-pid: [boot] for a sleeping task: `syscall` renders
+  `230 0x0 0x0 0x7fffffffe828 0x7fffffffe828 0x0 0x0 0x7fffffffe7d0
+  0x4ccd2e` (clock_nanosleep: nr + args + sp + pc); `wchan` and stat
+  field 35 render the blocked-in symbol
+  (`<rux::trace::TraceRing>::push` — the sleep probe parked inside a
+  traced path); `stack` renders the symbolized parked words.
+- detectors: [boot] dmesg names the khungtaskd start (debug profile)
+  and `nmi-watchdog: nmiwd/N sender on cpu=N (up)` lines; NMI-DIAG
+  counters tick (`recv=[0:9/s0,1:8/s0]`).
+- MISSING rows: [boot] `ls` returns ENOENT for saved_cmdlines,
+  error_log, trace_marker_raw, trace_options, per_cpu/cpu0/snapshot,
+  instances, /proc/pressure, /proc/zoneinfo, /proc/pagetypeinfo —
+  the absence claims are positive evidence, not grep folklore.
+- slabinfo/vmallocinfo: [boot] header-only / empty (Q8 evidence).
+- /proc/config.gz: [boot] zcat renders the kconfig-style effective
+  config (the IKCONFIG row).
+
+Boot-log provenance: `run/audit-x86-debug.log` (final audit),
+`run/audit-cmds.txt` (script), `run/auditboot.py` (driver),
+`run/extract.py` + `run/evidence.txt` (transcript helpers). The
+intermediate diagnostic boots that chased the ftrace panics are
+superseded; their verdicts are quoted in Appendix C.
+
+## Appendix B: orphan-event list (X1/Q5)
+
+13 events, declared in the `tracepoints!` table with zero live
+references outside trace/ (checked both `EVENT_<X>` and the
+declaration's own `trace_<fn>` emitter name, this tree):
+
+acqdiv, hilog_census, hilog_kmsg, hilog_top, ksprobe, r83scan, schb,
+scmtap, scribble, slowtask, spinwatch, spinwatch_fd, treehunt.
+
+Method note: the event NAME and its emitter fn can differ
+(`rux:tmpfsop` emits via `trace_tmpop`), so a name-only grep
+undercounts — check the declaration's triple
+(`EVENT_X / x_fmt / trace_y : "rux", "name", id`). Events that LOOK
+orphaned but are live via that method: hardlockup, tmpfsop, metawatch,
+pctlmon, vmap, writetrace, filerd, leakhunt, sfddbg, steptrace,
+strace1, syscalltrace, sysforensic, tcptrace, tfdcensus, datatap,
+dbtrace, epollscan, execcost, inputtrace, bindertrace, ams46.
+
+## Appendix C: changes carried by this revision
+
+The audit's kernel-code changes (each trivial and self-contained; the
+one deep fix is a proposal, see S2):
+
+1. **Release-gating violation in softlockup arming (FIXED).**
+   `kernel/src/debug/mod.rs` called `softlockup::init()` UNCONDITIONALLY
+   in `debug::init()` (a residue of the pre-dbg-fill code — the dbg-fill
+   consolidation added the config-gated call at `:182-184` but left the
+   old unconditional line at `:176`). `init()` sets `ENABLED = true`, so
+   the soft-lockup detector ran on every boot INCLUDING release builds,
+   contradicting the `enable_debug_softlockup = false` release default
+   and the 2026-11-29 release-gate directive both files document. The
+   R57 CPU-liveness consumers are unaffected: `check_inner` refreshes the
+   timer-count table BEFORE the ENABLED gate (`softlockup.rs:190-205`).
+
+2. **Phantom x86 ksyms rows — the first enable panic (FIXED).** The
+   first audit boot PANICKED on `echo function > current_tracer`:
+   `BUG: unable to handle kernel paging request at 10000c`,
+   `RIP memcpy+0x2c` (source RSI=0x10000c), chain `refresh+0x40d ←
+   set_tracer+0xc4 ← files::register closure ← tracefs_file_write ←
+   File::write ← write_file_core`, Oops `0000 [#1] PREEMPT SMP`.
+   Root cause: `build/gen-ksyms.py` takes every nm-'T/t/W/w' symbol —
+   on x86_64 the ELF ALSO links the 16-bit boot block at low LMAs
+   (`_start` @ 0x10000c, `boot_gdt`, ...) which the runtime MMU never
+   maps; the ftrace enable is the first path that walks the whole
+   table and dereferences each address (`trace/unsafe.rs text_read`
+   reads raw). `/proc/kallsyms` printed the same phantom rows. Fix:
+   `text_floor(target)` in gen-ksyms.py — keep only symbols at/above
+   the runtime image window (0xffffffff80000000 on x86_64/riscv64;
+   aarch64 has no boot block — floor 0). riscv64 tables are unchanged
+   (no rows below the floor); the x86 table drops exactly the boot
+   block (table head 0x10000c → 0xffffffff80200000; ksyms.bin
+   3,610,084 → 3,576,278 bytes).
+
+3. **ftrace dispatch-registry hardening (FIXED — narrowing fixes; the
+   tracer stays KNOWN-ISSUE, see S2).** Three further defects in the
+   enable/claim paths, each found live on the audit boots:
+   a. registry capacity: ADDR_SET held 32,768 slots for 34,158 text
+      symbols — failed marks left int3s unclaimed → capacity 65,536
+      (PAGE_SET 16,384), and a FAILED mark now SKIPS the poke (an
+      unmarked int3 is what panics);
+   b. publication/claim order: mark-before-poke (INV-KPROBE-1's own
+      discipline — the kprobe engine publishes the entry first), the
+      disable restores the bytes BEFORE retiring the entry, the rearm
+      guards on TRACER (never resurrects a disabled site);
+   c. claim semantics: the hit claim now RESTORES but KEEPS the mark
+      (INV-FTRACE-CLAIM: cc-at-addr ⟹ marked, at every instant every
+      CPU can observe — the old retire-then-restore left `marked=false
+      byte@addr=0xcc` live for the peer CPU; the diagnostic line in
+      trap.rs's unclaimed-int3 panic names probe/scan mark state +
+      counters and settled each theory in one boot).
+   REMAINING (Phase B): arming the tracer on x86_64 SMP still
+   destabilizes within seconds under shell load — third signature
+   `#GP in kernel mode at rip=<user>` during the step storm. Root
+   cause per the reference's own design: batch cross-core text
+   modification requires a stop_machine/text-poke-sync protocol (the
+   reference patches at boot with CPUs parked, or synchronizes
+   per-poke); a same-lane fix is NOT trivial. Until then the drill
+   workflow is the reference's own: narrow set_ftrace_filter on a
+   quiet system.
+
+## Appendix D: counts (base 2b479383f)
+
+- MISSING: 15 quick fills (Q1-Q15) + 11 feature rows (F1-F11) +
+  9 deep-water rows (D1-D9) = **35**.
+- EXTRA: 10 KEEP rows (E1-E10) + 4 DELETE/RESHAPE rows (X1-X4) = **14**.
+- SHAPED DIFFERENTLY: **15** rows (S1-S15; 3 carry landed D-numbers,
+  2 ALIGN verdicts this round: S11, S12; fixes this round: X4 + the
+  S2 hardening/known-issue split).
+
