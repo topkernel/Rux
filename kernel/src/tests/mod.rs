@@ -206,6 +206,8 @@ pub mod vfs_edges;
 #[cfg(all(feature = "unit-test", feature = "riscv64"))]
 pub mod syscall_dispatch_probe;
 #[cfg(feature = "unit-test")]
+pub mod futex_mach_drives;
+#[cfg(feature = "unit-test")]
 pub mod pipe_signal_edges;
 #[cfg(feature = "unit-test")]
 pub mod page_cache_sched;
@@ -818,6 +820,10 @@ pub fn run_all_tests() {
     // ===== Dark-file sweep (io_uring/module/trace/perf/debug/net-checksum/
     // condvar/panic-policy) — kernel/src/tests/kernel_misc.rs.
     kernel_misc::test_kernel_misc();
+
+    // Futex machinery drives (tests/futex_mach_drives.rs): the pure
+    // decode/timeout/error-arm surface of sync/futex.rs.
+    futex_mach_drives::test_futex_mach_drives();
 
     // ===== 13. Boundary (destructive, MUST be last) =====
     test_group_start("boundary");
