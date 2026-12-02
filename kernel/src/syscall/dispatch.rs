@@ -138,12 +138,14 @@ fn strace1_line(nr: u32, args: &SyscallArgs, result: i64) {
         204 => Some(("getsockname", None)),
         205 => Some(("getpeername", None)),
         206 => Some(("sendto", None)),
-        207 => Some(("recvfrom", None)),
+        // 207/211/212 (recvfrom/sendmsg/recvmsg) deliberately NOT traced:
+        // the message-pump hot calls flooded the console at millions of
+        // lines per boot (the dbus recvmsg pump alone was 5.5M S1 lines),
+        // burning the UART budget that the boot itself needs. The cold
+        // socket calls stay traced for the netlink-EFAULT class.
         208 => Some(("setsockopt", None)),
         209 => Some(("getsockopt", None)),
         210 => Some(("shutdown", None)),
-        211 => Some(("sendmsg", None)),
-        212 => Some(("recvmsg", None)),
         437 => Some(("clock_nanosleep", None)),
         230 => Some(("clock_nanosleep", None)),
         _ => None,
