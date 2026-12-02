@@ -294,6 +294,8 @@ pub fn flock_lock(file: &File, operation: i32) -> Result<(), crate::errno::Errno
         }
         LOCK_SH | LOCK_EX => {
             let exclusive = op == LOCK_EX;
+            #[cfg(debug_assertions)]
+            let mut wait_reported = false;
             loop {
                 // Try to install/convert under one lock hold: our own
                 // previous entry (same description) is replaced — a
@@ -320,6 +322,28 @@ pub fn flock_lock(file: &File, operation: i32) -> Result<(), crate::errno::Errno
                 if nonblock {
                     // EWOULDBLOCK == EAGAIN on Linux.
                     return Err(crate::errno::Errno::TryAgain);
+                }
+                // Debug builds name the contended file and its holders
+                // once per wait (debug builds only; the /proc/locks
+                // view of the same facts).
+                #[cfg(debug_assertions)]
+                if !wait_reported {
+                    wait_reported = true;
+                    let holders: alloc::vec::Vec<(u32, bool)> = FILE_LOCK_TABLE
+                        .lock()
+                        .iter()
+                        .filter(|e| {
+                            e.key == key && e.file_id != file_id && (exclusive || e.exclusive)
+                        })
+                        .map(|e| (e.owner_pid, e.exclusive))
+                        .collect();
+                    crate::pr_warn!(
+                        "flock: pid {} waits for a {} lock on {} (held by {:?})",
+                        owner_pid,
+                        if exclusive { "write" } else { "read" },
+                        file.path(),
+                        holders
+                    );
                 }
                 // Blocking: wait until no other description holds a
                 // conflicting lock (interruptible, prepare_to_wait
