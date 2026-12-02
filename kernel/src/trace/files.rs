@@ -28,6 +28,10 @@
 //! │                              `trace`)
 //! ├── options/            0755  one boolean file per trace option
 //! │   └── <option>        0644  "1\n"/"0\n"; write toggles
+//! ├── trace_options       0640  the deprecated single-file alias:
+//! │                              read lists "<name>"/"no<name>" per
+//! │                              option; write "<name>"/"no<name>"
+//! │                              sets/clears one (Q9)
 //! └── events/
 //!     ├── header_page     0440  the ring-buffer header format description
 //!     │                         (generated from the record layout)
@@ -367,6 +371,52 @@ pub fn register() {
             }),
         );
     }
+
+    // --- trace_options (the compat alias, Q9) --------------------------
+    // The reference's deprecated single-file form of options/: a read
+    // lists every option, one per line, as its NAME when set and
+    // "no<name>" when clear; a write takes one line — "<name>" sets it,
+    // "no<name>" clears it, an unknown name is EINVAL. Rendered and
+    // written over the SAME trace::OPTIONS table the options/ files
+    // serve (the two surfaces cannot drift).
+    tracefs::create_file(
+        &format!("{}/trace_options", TRACING_DIR),
+        0o640,
+        || {
+            let mut out = String::new();
+            for option in trace::OPTIONS.iter() {
+                if trace::option_enabled(option) {
+                    out.push_str(option.name);
+                } else {
+                    out.push_str("no");
+                    out.push_str(option.name);
+                }
+                out.push('\n');
+            }
+            out.into_bytes()
+        },
+        Some(|buf: &[u8]| {
+            let text = core::str::from_utf8(buf).unwrap_or("").trim();
+            // The shell's split trailing-newline write: no-op.
+            if text.is_empty() {
+                return 0;
+            }
+            let (name, on) = match text.strip_prefix("no") {
+                Some(rest) => (rest, false),
+                None => (text, true),
+            };
+            match trace::find_option(name) {
+                Some(option) => {
+                    option
+                        .set
+                        .store(on, core::sync::atomic::Ordering::Relaxed);
+                    0
+                }
+                // Unknown option — the reference's EINVAL.
+                None => crate::errno::Errno::InvalidArgument.as_neg_i32(),
+            }
+        }),
+    );
 
     // --- the event tree ------------------------------------------------
     let events_dir = format!("{}/events", TRACING_DIR);
