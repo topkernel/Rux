@@ -72,3 +72,27 @@ Next: dump the LOCK HOLDER's stack at deadlock time (watchdog currently
 prints only the spinner), audit free_kernel_stack/alloc_kernel_stack
 for lock-across-RCU-wait, and bisect 94bbdd3cf on the riscv64 fsfuzz
 repro.
+
+## F4 bisect result (2026-12-02, riscv64 fsfuzz)
+
+With the stack locks irqsave (60b743dce), the GLOBAL wedge class is
+gone on both arches (x86 pbench 2x: 0 stalls / 0 deadlocks / 32 rows
+complete, p2 1.513/1.593; riscv fsfuzz: 0 stalls, 0 panics) — but the
+swept fuzzer STILL parks after its first sweep on riscv64, and the
+close_range-vs-plain-close bisect says it is NOT the close_range
+syscall: a plain close() loop over 10..1024 parks identically (1 beat,
+0 ODD, silent sleeping park — no spin, so no watchdog fire).
+
+The raw pool leaks epoll fds (epoll_create1 is in the draw range) and
+the raw pool hammers epoll_pwait with garbage epfds (P1PWAIT lines:
+all rejected by the ops-type check). Prime suspect: the sweep closes a
+leaked EPOLL fd and epoll_file_close's pin-drain wait (the 114th UAF
+audit's "wait for notify pins to drain before freeing") never
+completes on riscv64 — a lost pin release, same family as the
+socksnap NULL-ep guard (f34698fd9) landed for the OH khungtaskd face.
+
+Next: dump the parked task's kernel stack (add a khungtaskd-style
+30 s dump for D-state/S-state tasks parked > 30 s with a syscall
+return address), audit the pin take/release pairs in
+epoll_notify_file vs epoll_file_close on riscv64, and re-run the
+window with epoll_create1 masked out of the raw draw to confirm.
