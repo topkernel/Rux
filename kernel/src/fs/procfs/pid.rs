@@ -1003,6 +1003,45 @@ pub fn generate_cwd_link(pid: u64) -> Vec<u8> {
     }
 }
 
+/// /proc/[pid]/root — the task's root directory (fs/proc/base.c
+/// proc_root_link): "/" unless the task is chrooted.
+pub fn generate_root_link(pid: u64) -> Vec<u8> {
+    use crate::process::{current_task, current_pid, find_task_by_pid};
+
+    let task = if current_pid() as u64 == pid {
+        current_task()
+    } else {
+        find_task_by_pid(pid as u32)
+    };
+    match task {
+        Some(t) => t.get_root().to_vec(),
+        None => b"/".to_vec(),
+    }
+}
+
+/// /proc/[pid]/statm — fs/proc/task_mmu.c task_statm: `size resident
+/// shared text lib data dt 0 0`, in pages. `size` and `resident` are the
+/// address space's totals (the same counters /proc/<pid>/status reports
+/// in kB); Rux does not split the rss by file/anon, so the remaining
+/// fields are 0 (no swap: the last two are always 0).
+pub fn generate_statm(pid: u64) -> Vec<u8> {
+    use crate::process::{current_task, current_pid, find_task_by_pid};
+
+    let task = if current_pid() as u64 == pid {
+        current_task()
+    } else {
+        find_task_by_pid(pid as u32)
+    };
+    let (size, resident) = match task {
+        Some(t) => match t.address_space_arc() {
+            Some(a) => (a.total_vm(), a.rss()),
+            None => (0, 0),
+        },
+        None => return Vec::new(),
+    };
+    alloc::format!("{} {} 0 0 0 0 0 0 0 0\n", size, resident).into_bytes()
+}
+
 /// Generate /proc/[pid]/environ content
 ///
 /// Format: VAR=value\0VAR=value\0...
