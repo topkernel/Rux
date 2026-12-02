@@ -498,6 +498,24 @@ fn wait_qs_sleepy(gen: u32, max_ms: u64, site: &'static str) -> bool {
             GP_CONSEC_FAIL.store(0, Ordering::Relaxed);
             return true;
         }
+        // synchronize_rcu_expedited shape (the reference's
+        // sync_rcu_exp_prepare/sync_resched): a CPU in a long userspace
+        // run reports its quiescent state only at its next context
+        // switch — with nohz it may sprint for seconds with the tick
+        // stopped, starving every GP round. Nudge each lagging CPU with
+        // a resched IPI so the switch (and the QS report) happens now.
+        // The ubx18 face: pid 325 (direxec) / pid 328
+        // (snapd-generator) sprinting userspace froze the QS generation
+        // for all fd-table frees behind them.
+        // The expedited nudge (resched IPI to each lagging CPU — the
+        // reference's synchronize_rcu_expedited) is NOT wired here: a
+        // drive-by nudge from this wait's contexts (task AND softirq —
+        // fdreap drains from ksoftirqd) crashed ubx19/ubx20 early. The
+        // reference runs its expedited IPIs from a dedicated kworker;
+        // wiring that discipline is the sched lane's follow-up. The
+        // bounded wait itself degrades safely (the caller proceeds on
+        // timeout). Evidence: ubx18's per-cpu QS dump (pid 325/328
+        // userspace sprints freezing QS_GEN).
         if crate::drivers::timer::get_jiffies() >= deadline {
             shared_grace_done();
             RCU_WAITERS.fetch_sub(1, Ordering::AcqRel);
