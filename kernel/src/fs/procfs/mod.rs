@@ -651,6 +651,9 @@ self.create_dynamic_file("cgroups", || {
         // Memory statistics (Linux layout).
         self.create_dynamic_file("vmstat", vmstat::generate);
         self.create_dynamic_file("buddyinfo", vmstat::generate_buddyinfo);
+        // /proc/zoneinfo — per-zone watermarks/pages/stat rows from the
+        // buddy accounting (mm/vmstat.c zoneinfo_show_print shape).
+        self.create_dynamic_file("zoneinfo", vmstat::generate_zoneinfo);
         // /proc/slabinfo and /proc/vmallocinfo (launcher-errno lane):
         // standard Linux root-owned debug files — OH init chmods/chowns
         // both at boot and the chmod SUCCEEDS on the reference (the
