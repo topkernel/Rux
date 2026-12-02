@@ -57,6 +57,9 @@ pub const PC_CPU_NUMBER: usize = 0x00;
 pub const PC_LAPIC_ID: usize = 0x04;
 pub const PC_TSS_RSP0: usize = 0x08;
 pub const PC_SYSCALL_SCRATCH: usize = 0x10;
+/// Offset of the RETIRED arch identity slot (D-38): the storage was
+/// removed; the offset survives only as the reserved-padding position
+/// (the layout is asm-pinned — see `reserved_current_task`).
 pub const PC_CURRENT_TASK: usize = 0x18;
 pub const PC_KERNEL_STACK_TOP: usize = 0x20;
 pub const PC_CPU_ONLINE: usize = 0x28;
@@ -86,8 +89,16 @@ pub struct PerCpu {
     pub syscall_scratch: AtomicU64,
 
     // --- line 0 (cont.): CPU-private ---
-    /// Current task pointer (0 = idle/none)
-    pub current_task: AtomicU64,
+    /// RETIRED (D-38, dualslot-elim 2026-12-02): this was the arch
+    /// current-task identity slot (`PER_CPU[cpu].current_task`) — the
+    /// second storage whose unpaired writers produced the dual-slot
+    /// identity desync (the P0 silent-child-hang root cause). The
+    /// identity is single-sourced in the scheduler's per-CPU slot
+    /// (`PerCpuState.current`, INV-SCE-11); the former accessors are
+    /// derived reads of it. The 8 bytes stay as RESERVED PADDING: the
+    /// PerCpu layout is asm-pinned (trap.S hardcodes PC_MAGIC_HI=0x34,
+    /// PC_TSS_RSP0=0x08, PC_SYSCALL_SCRATCH=0x10) and must not shift.
+    pub(crate) reserved_current_task: AtomicU64,
     /// Kernel stack top for TSS.rsp0 (private)
     pub kernel_stack_top: AtomicU64,
 
@@ -108,7 +119,7 @@ impl PerCpu {
             lapic_id: AtomicU32::new(u32::MAX),
             tss_rsp0: AtomicU64::new(0),
             syscall_scratch: AtomicU64::new(0),
-            current_task: AtomicU64::new(0),
+            reserved_current_task: AtomicU64::new(0),
             kernel_stack_top: AtomicU64::new(0),
             cpu_online: AtomicU32::new(0),
             started: AtomicU32::new(0),
@@ -132,7 +143,8 @@ pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, cpu_number) == PC
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, lapic_id) == PC_LAPIC_ID);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, tss_rsp0) == PC_TSS_RSP0);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, syscall_scratch) == PC_SYSCALL_SCRATCH);
-pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, current_task) == PC_CURRENT_TASK);
+pub(crate) const _: () =
+    assert!(core::mem::offset_of!(PerCpu, reserved_current_task) == PC_CURRENT_TASK);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_stack_top) == PC_KERNEL_STACK_TOP);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, cpu_online) == PC_CPU_ONLINE);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, started) == PC_STARTED);
@@ -227,25 +239,35 @@ pub fn cpu_id() -> u64 {
     gs_cpu_id()
 }
 
-// ---- current-task slot ----
+// ---- current-task identity (D-38: DERIVED READS of the single source) ----
+//
+// The x86_64 CPU identity has ONE storage: the scheduler's per-CPU slot
+// `PerCpuState.current` (the `sched::edges::PER_CPU` static, INV-SCE-10/11).
+// The former second storage — the arch slot `PER_CPU[cpu].current_task` —
+// is retired (the field is reserved padding now): its unpaired writers were
+// the dual-slot desync class (the P0 silent-child-hang root cause), and
+// with the storage gone the class is unrepresentable. There is NO setter
+// here by construction: the only sanctioned writers of the identity are the
+// scheduler's own (the __schedule pick, republish_current_after_abort,
+// publish_cpu_identity's heal writers, and the boot/bring-up idle
+// publishes) — all of them write the sched slot.
 
+#[inline]
 pub fn current_task_ptr() -> u64 {
-    PER_CPU[crate::arch::cpu_id() as usize].current_task.load(Ordering::Acquire)
+    crate::sched::sched::cpu_state(crate::arch::cpu_id() as usize).current as u64
 }
 
-/// Read ANOTHER CPU's current-task slot (adjudicates a
-/// sched-slot "parked" classification against the arch tp truth — a
-/// stale sched slot names someone else while the task still runs).
+/// Read ANOTHER CPU's current-task identity (diagnostic; cross-CPU reads
+/// accept mid-flight values, INV-SCE-10 read side — the pick publishes
+/// under the GRQ and the switch window is IRQs-off, so a mid-switch read
+/// names the picked task).
+#[inline]
 pub fn current_task_ptr_of(cpu: usize) -> u64 {
-    if cpu < PER_CPU.len() {
-        PER_CPU[cpu].current_task.load(Ordering::Acquire)
+    if cpu < crate::config::MAX_CPUS {
+        crate::sched::sched::cpu_state(cpu).current as u64
     } else {
         0
     }
-}
-
-pub fn set_current_task_ptr(task: u64) {
-    PER_CPU[crate::arch::cpu_id() as usize].current_task.store(task, Ordering::Release);
 }
 
 // ============================================================================
@@ -538,13 +560,11 @@ pub(crate) fn wait_started(cpu: usize, spins: u64) -> bool {
 pub(crate) use crate::arch::arch_floor::x86_64::smp::ap_entry64;
 pub(crate) use crate::arch::arch_floor::x86_64::smp::AP_BOOT_STACKS;
 
-/// resume-hunt: write ANOTHER cpu's identity slot (the pairing half of
-/// publish_cpu_identity — the heal writers run on the healing cpu but
-/// must keep the arch slot and the sched slot in lockstep; the slot is
-/// GRQ-protected at every writer, same as the sched-slot write beside
-/// which this is called).
-pub fn set_current_task_ptr_at(cpu: usize, task: u64) {
-    if cpu < MAX_CPUS {
-        PER_CPU[cpu].current_task.store(task, Ordering::Release);
-    }
-}
+// RETIRED (D-38, dualslot-elim): set_current_task_ptr_at — this was the
+// pairing half of publish_cpu_identity — the heal writers ran on the
+// healing cpu and had to keep the arch slot and the sched slot in
+// lockstep. With the identity single-sourced in the sched slot
+// (INV-SCE-11) there is no second storage to pair: the heal writers
+// write the sched slot directly and this setter is DELETED so no future
+// unpaired writer can exist. The riscv64/aarch64 stubs of this name
+// remain (they are documented no-ops beside the tp-register identity).

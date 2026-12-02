@@ -1364,7 +1364,7 @@ their job on the checker infrastructure itself):
 | INV-PERF-EV-1 | `perf/mod.rs` | (INV-PERF-EV-1: the perf-event family — the registry's Box<PerfEvent> |
 | INV-RCU-1 | `sync/rcu.rs` | (INV-RCU-1: the RCU family — grace-period state is per-CPU |
 | INV-RWLOCK-1 | `sync/rwlock.rs` | (INV-RWLOCK-1: the rwlock family — reader counts and the writer |
-| INV-SCE-11 | `sched/sched.rs` | INV-SCE-11: the tp-register derivation lives in the edges |
+| INV-SCE-11 | `sched/unsafe.rs` | INV-SCE-11: the single-source CPU identity (the sched slot on x86_64, the tp register on riscv64/aarch64) lives in the edges |
 | INV-SKB-1 | `net/buffer.rs` | (INV-SKB-1: the sk_buff family — heads are allocator-owned blocks |
 | INV-SMALLALLOC-1 | `mm/small_alloc.rs` | (INV-SMALLALLOC-1: the small allocator family — the magazine |
 | INV-SPIN-1 | `sync/spinlock.rs` | (INV-SPIN-1: the spinlock family — guards deref through the |
@@ -2313,6 +2313,98 @@ field addition can flip — with zero compile-time signal.
   either use the offset_of!-arithmetic idiom or carry repr(C) with a
   compile-time offset pin; the two epoll pins demonstrate the pattern
   and fail the build on reorder.
+
+## Dual-slot identity elimination round (2026-12-02): the P0 silent-child-hang structure removed — one identity storage per CPU (dualslot-elim lane, debug-alignment GAP 4)
+
+- **Bug-class elimination**: the x86_64 CPU identity lived in TWO
+  storages (the arch slot `PER_CPU[cpu].current_task` + the sched slot
+  `PerCpuState.current`) whose writer families had to be kept paired by
+  discipline — an unpaired heal writer desynced them and the CPU ran
+  the idle loop under a dead worker's identity (the P0
+  silent-child-hang family; resume-hunt convicted it and PAIRED all
+  writers). This round removes the structure: the arch slot storage is
+  retired (reserved padding at the asm-pinned offset 0x18 — trap.S
+  hardcodes PC_MAGIC_HI=0x34/PC_TSS_RSP0=0x08/PC_SYSCALL_SCRATCH=0x10,
+  none of which move), the raw setters are DELETED from the API
+  surface, the arch accessors are derived reads of the ONE slot
+  (INV-SCE-11 rewritten in sched/unsafe.rs), and every sanctioned
+  writer is the scheduler's own (pick publish, abort republish, heal
+  writers, boot/bring-up idle publishes). The desync class is
+  unrepresentable: there is no second storage whose writer could be
+  forgotten. Full consumer map + design: design-divergences.md D-38.
+- **Safety property landed**: identity consumers (fdtable/pid/ppid/
+  exec charging — the EBADF/hang faces) and scheduler bookkeeping now
+  observe the same storage, so a heal takes effect on every consumer
+  at the moment it lands; the R55/R65/R56d tp-vs-slot guards are
+  compile-time inert on x86_64 (tp == prev by construction) and stay
+  live on the tp-register arches where tp is a genuinely independent
+  hardware truth.
+- **Probe hardening (same change)**: the CURRENT-LIE syscall-entry
+  probe survives as the identity-vs-rsp0-stack-owner check (two
+  storages, different writers: the pick path vs x86_update_rsp0) and
+  gained a torn-read guard — a preempted probe used to report the very
+  context switch that interrupted it (measured: 9 firings across 8
+  baseline boots, all of that artifact class plus one real transient;
+  0 artifact firings after the guard).
+- **Same-rig A/B evidence** (wedge workload lat_syscall write, the
+  sink-write/fork family that produced the 4/6 CURRENT-LIE boots
+  pre-fix): baseline 96dbf9936 N=8 — CURRENT-LIE 5/8 boots, KERNPANIC
+  1/8 (pfault), ROFLAGS 1/8, hangs 0/8. dualslot-elim N=12 —
+  CURRENT-LIE 1/12 (one real slot-vs-rsp0 transient of the
+  pick-published-never-switched residual class, present on baseline
+  too (camp-base/boot5) and healed in-boot; ZERO arch-vs-sched desyncs
+  — structurally dead), KERNPANIC 0/12, hangs 0/12, ROFLAGS 2/12 (the
+  childhang lane's known open slots-Box aliasing face — fingerprint
+  identical: the runner's pfd[0] File with flags 0x800 and a CORRECT
+  immediate recheck, i.e. not an identity desync; baseline 1/8 shows
+  the same face), LMBENCH-TIMEOUT 2/12 (bench inner budget overrun
+  with full completion; baseline 0/8 — within the boot-to-boot noise
+  the resume-hunt campaign's own logs show on mainline), and all
+  resume-hunt instruments clean: RESUME-DELIVERY-LOST 0,
+  PENDING-RESUME-STUCK 0, stuck ti_resume_arm words 0, BENCHWATCH
+  exec-charging healthy (dexec ~0.97 s/s for the running worker).
+  Logs: run/camp-mine/, run/camp-base/.
+- **Four debug-acceptance drills re-run green on the final tree** (each
+  consumes identity paths): hardlockup (NMI splat names the IF=0 hog),
+  softlockup (BUG soft lockup + REMOTE-BT), grq (GRQ-CRIME-SCENE +
+  holder naming), dlspin ABBA (DEADLOCK names
+  holder=1 task=309(dlspin-holder)) — run/drill-*.log.
+- **Performance (same-rig A/B, perf-gate tiers 1+2, KVM, DEBUG
+  profile, OH quiet boot 780 s + pbench battery, run back-to-back on
+  the same host)**: the identity read swaps one GS-relative atomic
+  load for one direct load of a pinned-.bss field (same cost class);
+  the switch chain LOST one store (the mid-switch arch-slot write) and
+  the abort path lost one. Measured (run/perf-gate.log mine vs
+  run/perf-gate-base.log baseline@96dbf9936..origin/main): p1_null
+  0.982 vs 1.042 µs, p1_clock 1.052 vs 1.112 µs, p2_ctxsw 415.99 vs
+  422.91 µs, p6_append 483.7 vs 473.6 µs, p6_mkdrmdir 753.8 vs 738.8
+  µs, p6_unlink 93.4 vs 89.7 µs, p6_write_fsync 7783 vs 7045 µs —
+  parity within noise on every row, no regression. The FAIL-vs-anchor
+  rows (p1/p2/p6 vs the SP-7 re-bank anchors) fail IDENTICALLY on
+  baseline — the anchors predate the current mainline+pbench pairing
+  (the gate's own rerun-once note; a same-rig A/B is the honest
+  comparator until the pending Tier-1 re-bank lands). Tier-1 census:
+  TERM-DESCHED 4 vs 5, WAKE-REFUSED 7 vs 32 — both below the stale
+  8/32 bands; the REFUSED counter's documented boot-luck swing on
+  UNMODIFIED mainline spans 32..162 (perf-gate-baseline.md 2026-11-19
+  re-anchor note), so 7-vs-32 is inside that swing and in the benign
+  direction (fewer benign double-wake refusals); tick-dump parse rows
+  fail identically on both (the documented serial-garble parse
+  breakage).
+- **Merged-tree confirmation** (origin/main merged at ed88cac6e,
+  10 upstream commits): triple-arch builds rc=0; make test 1911/1911
+  on the private rootfs (run/make-test-merged.log); wedge campaign
+  N=6 — 0 CURRENT-LIE, 0 panics, 0 hangs (run/camp-merged/); the two
+  W-EBADF faces seen (1 ROFLAGS + 1 LOOKUP) carry the identical
+  slots-Box aliasing fingerprint (runner pfd[0] fid, correct recheck).
+- **Gates**: PLATFORM=x86_64 make build rc=0; riscv64 build rc=0;
+  PLATFORM=aarch64 make build rc=0; make test 1910/1910 pre-merge and
+  1911/1911 merged on the private rootfs (run/make-test-final.log,
+  run/make-test-merged.log); scripts/gate_unsafe_mainline.py rc=0;
+  the four debug-acceptance drills green (pre-merge x4, dlspin+grq
+  re-run green on the merged tree).
+  [dualslot-elim lane, 2026-12-02]
+
 
 ## Primitive INV index (literal ids — machine-greppable)
 
