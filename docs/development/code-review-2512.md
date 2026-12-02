@@ -40,6 +40,116 @@ discipline (coding-standards.md §3 rule 2/6); symbolize the holder by
 adding the deadlock watchdog's holder-stack dump (it currently prints
 only the spinner — the same gap noted in F4/F5).
 
+## G1 (fixed): owner-managed memory mapped into user space with no
+## mapping reference — the DRM GEM wild-write engine
+
+Trigger for this round: the OpenHarmony image (x86_64, KVM, 8 cpus / 8G)
+panicked in 4 of 5 boots once the display stack started creating
+buffers (three faces: a pid-hash chain node with `hash_next = 0x10093`;
+a thread-group member with a NULL children head in the wait4 walk; the
+access-token registry's BTreeMap root non-canonical). In two of the
+dumps `r13 = 0xffff89004ed00000` — the smashed HPET base the
+wildwrite-hunt archive records. The hunt's load never reached this
+point of the boot, which is why its 64 rounds stayed clean.
+
+Audit of every path that installs kernel-owned pages into a user
+address space (the "VMA does not hold a reference" class):
+
+| mapping | backing | mapping holds | verdict |
+|---|---|---|---|
+| DRM GEM (prime fd, MAP_DUMB) | kernel-heap block, Device VMA | nothing | **G1 — fixed**: `vm_ops` + private word per VMA record, `VmaManager` open/close (INV-VMA-5), release at zero |
+| DRM prime fd mmap offset | — | — | **fixed with G1**: the offset was added to the physical base unchecked (any guest memory mappable) |
+| framebuffer `/dev/fb0` | kernel-heap block, Device VMA | nothing | G2 (latent): the device static is never replaced today; the mmap offset is ignored and the length bounded to the framebuffer (no arbitrary physical mapping) |
+| binder buffer zone | `alloc_pages` block | page refcount per PTE | fine |
+| io_uring rings | `alloc_pages` blocks | page refcount per PTE | fine |
+| perf ring | order-0 pages | page refcount per PTE | fine |
+| ashmem | page pool | page refcount per PTE | fine |
+| SysV shm | page pool | page refcount per PTE + nattch | fine |
+| memfd, regular files, devfs files | none (fault copies file bytes into a private anon page) | n/a | fine |
+| vDSO | kernel image | n/a (static) | fine |
+
+PTE-walker check (every path that releases or re-targets a leaf, on all
+three architectures): `munmap` fast and slow walkers, the single-leaf
+zap, and the exit teardown skip foreign frames
+(`is_foreign_user_frame`; riscv64's `is_framebuffer_frame` includes
+it); the fork copy takes no reference on them and never COW-marks them,
+so the COW fault never sees one; vmscan and compaction pick victims from
+the LRU anonymous list only, which such frames never join. Two walkers
+did act on a leaf without identifying it — G6 and G7 below.
+
+The first cut of the G1 fix was itself holed four times: four paths
+rebuilt the VMA record field by field (`Vma::new` plus setters) and so
+dropped `vm_ops` — a partial `munmap` (the munmap loops of all three
+architectures), `mprotect`, `mlock`/`munlock`, and fork's VMA replay
+(all three architectures: the child's GEM mapping had no reference).
+Closed by rule: `Vma::slice` is the only way to derive a record (fork
+hands the whole record over), and the piece surgery goes through
+`VmaManager::replace`, which opens the pieces before the old record
+closes, so the owner's count cannot read zero in between. With that,
+`GEM_CLOSE` no longer releases at close time at all: it marks the entry
+and `gem_retire_pending` releases it once no mapping has shown it for
+100 ms and no other holder is left. Tests: `tests/vma_vmops.rs`
+(counting `VmaOps` through add/remove/merge/split/replace/clear/drop/
+fork copy; the GEM protocol at the table level; a hooked mapping of the
+test task driven through the real partial munmap, mprotect and
+mlock/munlock).
+
+Other arms of the same class, census only (not closed here):
+
+- **G2 (latent)**: `VirtioGpuDevice::drop` frees the framebuffer block
+  while `/dev/fb0` mappings show it. Safe today only because
+  `GPU_DEVICE` is set once at boot and never replaced
+  (`drivers/gpu/mod.rs`). A re-probe path would make it G1 again.
+- **G3**: the DRM handle table is global, not per open file: an
+  importer's GEM_CLOSE can retire the exporter's handle once no other
+  holder is left, and closing the device fd never closes its handles
+  (leak). Retirements are driven by DRM ioctls, `munmap` and prime fd
+  closes only — a process that closes its last handle and exits leaves
+  the entry until the next such call anywhere. Functional, not
+  memory-safety.
+- **G4 (open, memory corruption)**: with G1 fixed the OH boot still
+  corrupts a Task struct at 47–62 s (boot f5: `OS_DfxWatchdog` thread
+  of audio_server, `pk=66798`, `ticks`/`cgroup_ptr` holding user-range
+  values, preceded by `W3-FROZEN-EXEC-SLOT pid=340` lines). Kernel-side
+  writes through a stale `*mut Task`, not a user mapping. Census: 106
+  `find_task_by_pid`/`pid_hash_lookup` sites take no reference (26 use
+  the pinned variant); the documented contract ("short read: the reaper
+  cannot run on THIS cpu") is not an argument under preemption — the
+  reaper runs on another cpu, and 30 of the 106 sites write through the
+  pointer (sched_setscheduler/setparam/setattr, PI futex owner walks,
+  kill/tgkill, setpgid, rt_sigqueueinfo, ioprio_set, cgroup attach).
+  The reference shapes these as refcounted task references; the
+  `TaskRef` type already exists — the conversion is the fix.
+- **G5**: 106 `task.address_space()` borrows are unpinned; the MmStruct
+  drop waits a grace period for them (the #GP-in-btree-navigate
+  history). Same class as G4, softer failure.
+- **G6 (fixed)**: `mm/gup.rs` `pin_user_pages` took a descriptor
+  reference on ANY writable leaf, owner-managed frames included. A
+  direct-I/O request into a GEM mapping, with the mapping unmapped and
+  the handle closed before completion, kept DMAing into a released
+  kernel-heap block. The reference refuses GUP on such mappings; the
+  page is now a hole and the staged path serves it.
+- **G7 (fixed)**: `mm/compact.rs` `remap_page` installed the migrated
+  frame into EVERY task whose anonymous VMA covered the source's
+  numeric address — `leaf_pte_install` never looked at the leaf — and
+  the saved permission bits came from whichever task's leaf was walked
+  first. Another process with a heap page at the same address had it
+  replaced (its frame leaked; its later unmap dropped a reference it
+  never took). Trigger: any order>0 allocation failure reaching
+  compaction (`page_alloc.rs` slowpath). Fix: `leaf_pte_install`
+  requires the migration marker on all three architectures; remap walks
+  the source's index address plus its alternate slots and transfers
+  those slots to the destination; flags come from the leaf that maps the
+  source. Test: `tests/mm_compaction_remap.rs`. Residuals: a page with
+  more than four aliases (alternate-slot overflow) keeps unmigrated
+  aliases after a migration, and a migration that fails after the unmap
+  leaves markers behind (the page re-faults as zeros).
+- **G8 (functional, safe)**: `mremap` of a driver mapping copies page
+  contents into fresh pages instead of moving the mapping; the moved
+  range is a private copy that no longer reaches the object.
+- Virtio request-structure lifetime (device still referencing a freed
+  buffer) was NOT audited in this round — inventory row 12.
+
 ## Review inventory and status
 
 Method: per module, walk the diff-since-the-refactor-rebase first
@@ -58,7 +168,7 @@ their own commits referencing the finding id.
 | 6 | fs/rootfs | fs/rootfs.rs | PARTIAL | fallible growth landed; path-cache walk pending (F1 family) |
 | 7 | fs/ext4 | fs/ext4/* | PARTIAL (ftruncate/handle arms) | full walk pending |
 | 8 | fs/jbd2 | fs/jbd2/* | PARTIAL (K2 drain) | full walk pending |
-| 9 | mm | mm/* | NOT STARTED | |
+| 9 | mm | mm/* | PARTIAL (G1: vma.rs vm_ops refs, slice/replace; G6 gup; G7 compact remap) | G4 Task borrows census; full walk pending |
 | 10 | net | net/* | NOT STARTED | UDP loopback hang pending |
 | 11 | ipc | ipc/* | PARTIAL (K4 setpgid) | sysv/msg/sem/shm full walk pending |
 | 12 | drivers/virtio | drivers/virtio/* | NOT STARTED | |
@@ -70,11 +180,30 @@ their own commits referencing the finding id.
 | 18 | timer | timer/* | NOT STARTED | pid-keyed wake + nohz kick audited in F4 round |
 | 19 | drivers/intc | drivers/intc/* | PARTIAL (resched guard 2cdac2cdb) | |
 | 20 | ipc/binder | ipc/binder.rs | NOT STARTED | |
+| 21 | drivers/drm, drivers/gpu, mmap handlers | drivers/drm/mod.rs, drivers/gpu/*, mm/vma.rs, syscall/memory.rs mmap | DONE (G1 round) | G1 fixed; G2 latent; G3 open; G8 functional |
 
 ## Findings index
 
 - P0-U1: intermittent slab-128 spinlock-vs-IRQ deadlock, udev coldplug,
   Ubuntu boot 1-in-2. OPEN.
+- G1: DRM GEM kernel-heap backing freed under live user mappings
+  (wild-write engine), including the four VMA-derivation paths that
+  dropped the mapping reference. FIXED (INV-VMA-5).
+- G2: framebuffer block freed in VirtioGpuDevice::drop under /dev/fb0
+  mappings; latent (device static never replaced). OPEN.
+- G3: DRM global handle table (importer close retires exporter's
+  handle; device fd close leaks handles). OPEN.
+- G4: Task raw-pointer borrows without a reference — 106 unpinned
+  lookup sites, 30 writing through the pointer; OH boot still corrupts
+  a Task struct at 47-62 s after G1. OPEN (memory corruption).
+- G5: MmStruct unpinned borrows (106 address_space() sites), grace
+  wait at drop. OPEN.
+- G6: pin_user_pages pinned owner-managed frames (DMA into a released
+  GEM block). FIXED.
+- G7: compaction remap overwrote unrelated tasks' leaf PTEs. FIXED;
+  alias-overflow and failed-migration residuals OPEN.
+- G8: mremap of a driver mapping copies instead of moving. OPEN
+  (functional).
 - F4: riscv64 fsfuzz sleeping park, fdreap retire-cycle correlation.
   OPEN (race-class; see the F4/F5 doc for the full trail).
 - p2_ctxsw residual: 1.51-1.59 vs anchor 1.242 on post-wedge trees.

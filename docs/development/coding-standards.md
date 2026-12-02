@@ -113,6 +113,38 @@ Rules:
 8. Task/mm state split: process-wide state lives per-mm, thread state
    per-task. A brk/mm-counter on the wrong side corrupts sibling
    threads (the TRIMQ incident; break must be per-mm).
+9. Owner-managed memory shown to user space: a mapping installed by
+   physical address over kernel-owned backing (a Device VMA — DRM GEM
+   buffers, the framebuffer) is foreign to the PTE walkers
+   (`is_foreign_user_frame`: they neither count nor free such frames),
+   so the owner must account the mapping itself. The VMA carries
+   `vm_ops` plus a private word, `VmaManager` runs one `open` per record
+   that comes to exist and one `close` per record that stops existing
+   (INV-VMA-5, the `drm_gem_vm_open/close` shape), and the backing is
+   released only when that count is zero. Incident: GEM_CLOSE freed a
+   kernel-heap block while other processes still had the buffer mapped —
+   their writes landed in whatever the allocator reused the block for
+   (the wild-write family: ASCII bytes in pointer-bearing statics and
+   Task structs; 4 panics in 5 OH boots once the display stack ran).
+   The mmap offset of such a mapping is bounded to the object
+   (the prime fd added it to the physical base unchecked).
+   Two obligations follow. (a) A record derived from an existing one
+   keeps `vm_ops` and its private word: cut it with `Vma::slice`, and
+   let fork hand the whole record over — `Vma::new` plus setters drops
+   the reference, which re-opened the same hole through a partial
+   munmap, mprotect, mlock and fork's replay. (b) A record is never cut
+   by remove-then-re-add: `VmaManager::replace` opens the pieces before
+   the old record closes, so the owner's count cannot read zero between
+   the two steps (a close racing that read releases the object under
+   the pieces).
+10. A PTE walker that installs or pins a frame identifies the leaf by
+   its content, never by the address or the VMA type alone.
+   `leaf_pte_install` requires the migration marker: compaction's remap
+   installed the migrated frame into every unrelated task whose
+   anonymous VMA covered the same numeric address, over that task's own
+   page. `pin_user_pages` refuses owner-managed frames: a descriptor
+   reference does not hold the owner's memory, and the DMA would outlive
+   the owner's release (handle closed and unmapped while in flight).
 
 Review for:
 - [ ] New unsafe? Right file, per-statement granularity, INV comment
@@ -122,7 +154,12 @@ Review for:
       destination?
 - [ ] All early returns between guard and protected op audited?
 - [ ] Any state added to Task that is really per-mm (or vice versa)?
+- [ ] Any VMA record rebuilt field by field, or cut by
+      remove-then-re-add? Any PTE walker acting on a leaf it did not
+      identify?
 - [ ] Every refcount decrement arm double-release-audited?
+- [ ] Any mapping of owner-managed memory: one reference held per VMA
+      record, released only at zero, mmap offset bounded to the object?
 
 ## 3. Concurrency and lock discipline
 
