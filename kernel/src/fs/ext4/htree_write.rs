@@ -371,12 +371,38 @@ pub(crate) fn ext4_dx_add_entry(
     let root = &frames[0];
 
     // Plain insert first (reference add_dirent_to_buf; ENOSPC drives the
-    // split path).
+    // split path). In place: pin the leaf bh, edit through bh_data_mut,
+    // journal-register, and let sync_dirty_buffer defer under the
+    // handle — the linear path's dir-block discipline (namei.rs). The
+    // reference edits the pinned bh the same way (add_dirent_to_buf);
+    // the clone path this replaces paid a 4 K alloc+memcpy per insert
+    // on top of the full-block copy-back.
     let leaf_phys = get_dir_block_nr(fs, dir, leaf_logical as u64)?;
-    let mut leaf = read_block_to_vec(fs.device, leaf_phys, block_size)?;
-    if find_entry_space(&leaf, name.len(), block_size, 0).is_some() {
-        return insert_into_leaf(fs, dir_ino, &mut leaf, leaf_phys, name, new_ino, file_type);
+    // SAFETY: bh is pinned by bread for the whole edit window; the
+    // bh_data_mut edit and the journal register run inside it, brelse
+    // at every exit (linear-path dir-block discipline).
+    let bh = super::bio::bread(fs.device, leaf_phys).ok_or_else(eio)?;
+    let mut inserted = false;
+    {
+        let data = crate::fs::edges::bh_data_mut(bh);
+        if let Some(offset) = find_entry_space(data, name.len(), block_size, 0) {
+            if add_entry_to_block(data, offset, name, new_ino, file_type, block_size, 0).is_ok() {
+                dir_block_seal(fs, dir_ino, data);
+                super::bio::bh_set_state_bit(&bh, super::bio::BufferState::BH_Dirty);
+                if let Some(handle) = crate::fs::edges::current_jbd2_handle() {
+                    let _ = crate::fs::edges::jbd2_dirty_metadata(handle, bh);
+                }
+                inserted = true;
+            }
+        }
     }
+    if inserted {
+        let sync_res = super::bio::sync_dirty_buffer(bh);
+        super::bio::brelse(bh);
+        sync_res?;
+        return Ok(());
+    }
+    super::bio::brelse(bh);
 
     // Leaf full. Split the index first only if the root is full
     // (reference "Need to split index?"); a full root without large_dir
@@ -391,6 +417,10 @@ pub(crate) fn ext4_dx_add_entry(
 
     // do_split: halve the leaf, splice the new half into the root, then
     // insert the entry into whichever half owns its hash.
+    // Split path: re-read the leaf as an owned buffer (the compaction
+    // rebuilds both halves; the clone is the working set, not a hot-path
+    // cost — splits happen once per half-full leaf).
+    let leaf = read_block_to_vec(fs.device, leaf_phys, block_size)?;
     let target_phys = do_split(
         fs, dir_ino, dir, hash, root.at, root.entries_off, leaf_logical as u64, leaf,
     )?;
