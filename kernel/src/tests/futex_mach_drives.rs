@@ -57,7 +57,7 @@ pub fn test_futex_mach_drives() {
             let enc = (o << 28) | (c << 24);
             let (rop, _, rc, _) =
                 futex_wake_op_decode(enc).unwrap_or_else(|_| panic!("futwop: op={} cmp={} legal", o, c));
-            crate::test_assert!(rop == o && rc == c, "futwop: op={} cmp={} roundtrip", o, c);
+            crate::test_assert!(rop == o && rc == c, "futwop: op/cmp class roundtrip");
         }
     }
     // OPARG_SHIFT turns oparg into 1 << (oparg & 31)
