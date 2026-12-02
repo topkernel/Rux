@@ -33,6 +33,11 @@
 //!   per-page fallback discipline serves the bytes through the
 //!   existing staged paths for exactly those pages. Pinning never
 //!   fails a request that the staged path could have served.
+//! - Owner-managed frames — kernel heap mapped into user space (DRM GEM
+//!   buffers, the framebuffer; `is_foreign_user_frame`) — are never
+//!   pinned: a descriptor reference does not hold the owner's memory,
+//!   and the DMA would outlive the owner's release. The reference
+//!   refuses GUP on such mappings; here they are holes.
 //!
 //! The frames are exposed to the block layer as kernel direct-map
 //! aliases (`phys_to_virt`): `virt_to_phys` in the virtio submit path
@@ -323,15 +328,28 @@ pub fn pin_user_pages(va: usize, len: usize, write: bool) -> Option<PinnedUserPa
                 // (A genuinely read-only VMA fails the fault there and
                 // stays a hole — the staged fallback's semantics.)
                 Some((ppn, bits)) if bits & PageTableEntry::W != 0 => {
-                    // Descriptor of a machine frame (vmemmap-published);
-                    // mapped frame (refcount >= 1) — one reference,
-                    // dropped in unpin() (INV-MM-2).
-                    match super::edges::page_of(ppn as usize) {
-                        Some(page) => {
-                            page.get_page();
-                            Some(ppn << 12)
+                    // Owner-managed frame (kernel heap shown to user
+                    // space: DRM GEM buffers, the framebuffer —
+                    // is_foreign_user_frame). Its lifetime is the
+                    // owner's, not the descriptor's: a descriptor
+                    // reference pins nothing, and the DMA would outlive
+                    // the owner's release (handle closed + unmapped
+                    // while the request is in flight). The reference
+                    // refuses GUP on such mappings outright; here the
+                    // page is a hole and the staged path serves it.
+                    if super::page_alloc::is_foreign_user_frame((ppn as usize) << 12) {
+                        None
+                    } else {
+                        // Descriptor of a machine frame (vmemmap-published);
+                        // mapped frame (refcount >= 1) — one reference,
+                        // dropped in unpin() (INV-MM-2).
+                        match super::edges::page_of(ppn as usize) {
+                            Some(page) => {
+                                page.get_page();
+                                Some(ppn << 12)
+                            }
+                            None => None,
                         }
-                        None => None,
                     }
                 }
                 _ => None,
@@ -419,6 +437,12 @@ fn pin_one_faulted(
     // checks the root and every intermediate entry (INV-SY-1 walk
     // edge).
     let (ppn, _bits) = crate::sync::edges::pt_walk(root, page_va as u64)?;
+    // Owner-managed frame: never pinned (same rule as pass 1 — the
+    // lifetime belongs to the subsystem that mapped it).
+    if super::page_alloc::is_foreign_user_frame((ppn as usize) << 12) {
+        drop(guard);
+        return None;
+    }
     // Descriptor of a machine frame (vmemmap-published); the frame is
     // mapped (refcount >= 1) — the pin takes one reference, dropped in
     // unpin() (INV-MM-2).
