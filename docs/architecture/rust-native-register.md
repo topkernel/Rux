@@ -1298,3 +1298,67 @@ gdb — debug/panicdrill.rs shapes, driver scripts/test/panicchain_boot.py):
 - Gates: triple-arch build rc=0; make test green (private rootfs);
   gate_unsafe_mainline rc=0 (the walk's only unsafe stays in the
   audited debug edges, INV-FOR-2 layout notes updated).
+
+## W. One storage per CPU identity: the type system removes the dual-slot writer surface (dualslot-elim lane, 2026-12-02, evidence-backed)
+
+**Engineering, not translation.** Linux keeps a per-CPU `current_task`
+slot in two places by history (the arch per-CPU variable AND the
+scheduler's bookkeeping view must be kept in sync by discipline —
+`update_process_times`/heal paths that forgot the pairing were real
+upstream bug classes). Rux had the same dual structure on x86_64 (the
+arch slot `PER_CPU[cpu].current_task` + the sched slot
+`PerCpuState.current`); the P0 silent-child-hang family (resume-hunt
+conviction, origin/main 96dbf9936) was exactly an unpaired heal writer.
+Instead of hardening the pairing discipline, this change DELETED the
+second storage: the identity has one owner (the scheduler's per-CPU
+slot on x86_64, the tp register on riscv64/aarch64), the raw setters
+are removed from the API surface (`arch::smp::set_current_task_ptr{,_at}`
+/ `arch::x86_64::cpu::set_thread_id` deleted), and the arch accessors
+became derived reads. A future writer CANNOT re-create the desync
+class — there is no second slot to write. The retired storage's 8
+bytes stay as layout padding because the PerCpu layout is asm-pinned
+(trap.S hardcodes PC_MAGIC_HI=0x34/PC_TSS_RSP0=0x08/PC_SYSCALL_SCRATCH
+=0x10); the compile-time offset assert now pins the padding.
+
+**Mechanism.** (1) identity derivation (`sched::current()` /
+`get_current_pid`/`get_current_ppid`/`current_task_pt_regs` — the
+fdtable/pid/exec-charging paths) reads the ONE slot through unchanged
+accessor signatures, so the re-pointing is invisible to call sites;
+(2) the sanctioned writers are the scheduler's own (pick publish under
+the GRQ, the abort republish, the heal writers, the boot/bring-up idle
+publishes), each documented in the rewritten INV-SCE-11 contract in
+sched/unsafe.rs; (3) the independent truth that REMAINS (the rsp0
+stack-owner ledger, written only by the switch chain's
+x86_update_rsp0) backs the CURRENT-LIE syscall-entry probe, upgraded
+with a torn-read guard (re-read the slot; discard samples that
+straddled a context switch — the preempted-probe false-positive class
+measured live: 9 firings in 8 mainline baseline boots, 0 artifact
+firings after the guard).
+
+**Measured evidence** (wedge workload = lat_syscall write on the
+lmbench image, the sink-write/fork family that convicted the P0):
+same-rig A/B on the campaign classifier —
+- baseline 96dbf9936, N=8: CURRENT-LIE 5/8 boots (9 firings: the
+  torn-probe artifact class + the real pick-published-never-switched
+  transient), KERNPANIC 1/8 (pfault), ROFLAGS 1/8, LMBENCH-TIMEOUT
+  0/8 (run/camp-base/).
+- dualslot-elim, N=12: CURRENT-LIE 1/12 (one real slot-vs-rsp0
+  transient, healed in-boot; zero arch-vs-sched desyncs — the pair is
+  one storage now), KERNPANIC 0/12, hangs 0/12, RESUME-DELIVERY-LOST
+  0, PENDING-RESUME-STUCK 0, stuck ti_resume_arm words 0, BENCHWATCH
+  exec-charging healthy (dexec ~0.97 s/s for the running worker)
+  (run/camp-mine/).
+- The four debug-acceptance drills re-run green on the final tree
+  (they consume identity paths): hardlockup (NMI splat names the
+  IF=0 hog), softlockup (BUG soft lockup + REMOTE-BT), grq
+  (GRQ-CRIME-SCENE + holder naming), dlspin ABBA (DEADLOCK names
+  holder=1 task=309(dlspin-holder)) — run/drill-*.log.
+- Gates: triple-arch build rc=0; make test 1910/1910 (private rootfs);
+  gate_unsafe_mainline rc=0; perf gate tiers 1+2 vs the pb1 anchor
+  (numbers in the D-38 safety-ledger entry and run/perf-gate.log).
+
+**Cost.** The identity read swaps one GS-relative atomic load for one
+direct load of a pinned-.bss field (same cost class; the Tier-1/2
+gate measures the whole path). The trap-entry SCRIBBLE2-GUARD reads
+the same storage. No new locks; the heal writers keep their GRQ
+discipline.

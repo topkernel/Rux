@@ -226,19 +226,34 @@ pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
         let cpu = crate::arch::cpu_id() as usize;
         let slot_task = crate::arch::x86_64::smp::current_task_ptr_of(cpu);
         let rsp0_task = crate::arch::arch_floor::x86_64::trap::rsp0_task_of(cpu);
-        if slot_task != rsp0_task && slot_task != 0 && rsp0_task != 0 {
+        // D-38 anti-torn-read: the identity-vs-rsp0 pair is TWO loads; a
+        // preemption + context switch OF THIS CPU between them manufactured
+        // a false firing on every kernel (seen on mainline and here: the
+        // probe's second load observed the very switch that preempted it —
+        // slot 310 at load-1, sched/rsp0 = the switch target at load-2).
+        // Re-read the slot: a changed value means the probe straddled a
+        // switch — discard the sample. Only a STABLE slot that still
+        // disagrees with rsp0 is a reportable lie (steady state: the
+        // switch chain completed, pick-time slot publish vs the rsp0
+        // install disagree — the real divergence the heal machinery
+        // exists to close).
+        let slot_task2 = crate::arch::x86_64::smp::current_task_ptr_of(cpu);
+        if slot_task2 != slot_task {
+            // torn sample: preempted mid-probe, not a lie.
+        } else if slot_task2 != rsp0_task && slot_task2 != 0 && rsp0_task != 0 {
             static LIE_N: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
             if LIE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
                 use crate::console::putchar_no_lock as lieput;
                 let mut s = alloc::string::String::new();
                 use core::fmt::Write;
-                let sp = crate::sched::edges::task_shared(slot_task as *mut crate::process::task::Task);
+                let sp = crate::sched::edges::task_shared(slot_task2 as *mut crate::process::task::Task);
                 let rp = crate::sched::edges::task_shared(rsp0_task as *mut crate::process::task::Task);
-                // three-way: arch slot vs the sched-layer slot (they are
-                // repaired by different writers — the abort republish
-                // gates the sched-slot repair on the sched slot itself)
-                // vs the rsp0 stack owner.
+                // D-38: the identity legs (slot reads) are ONE storage —
+                // the report keeps both prints (they are the same value
+                // unless the storage moves under the report itself, which
+                // is itself diagnostic) against the independent rsp0
+                // stack owner (written only by x86_update_rsp0).
                 let sched_cur = crate::sched::sched::cpu_state(cpu).current;
                 let sched_pid = if sched_cur.is_null() {
                     0

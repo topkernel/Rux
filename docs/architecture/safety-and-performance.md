@@ -2271,6 +2271,71 @@ in-flight held ~10 unacked segments.
   test green on the private rootfs; scripts/gate_unsafe_mainline.py
   rc=0. [nmi-watch lane, 2026-12-01]
 
+## Dual-slot identity elimination round (2026-12-02): the P0 silent-child-hang structure removed — one identity storage per CPU (dualslot-elim lane, debug-alignment GAP 4)
+
+- **Bug-class elimination**: the x86_64 CPU identity lived in TWO
+  storages (the arch slot `PER_CPU[cpu].current_task` + the sched slot
+  `PerCpuState.current`) whose writer families had to be kept paired by
+  discipline — an unpaired heal writer desynced them and the CPU ran
+  the idle loop under a dead worker's identity (the P0
+  silent-child-hang family; resume-hunt convicted it and PAIRED all
+  writers). This round removes the structure: the arch slot storage is
+  retired (reserved padding at the asm-pinned offset 0x18 — trap.S
+  hardcodes PC_MAGIC_HI=0x34/PC_TSS_RSP0=0x08/PC_SYSCALL_SCRATCH=0x10,
+  none of which move), the raw setters are DELETED from the API
+  surface, the arch accessors are derived reads of the ONE slot
+  (INV-SCE-11 rewritten in sched/unsafe.rs), and every sanctioned
+  writer is the scheduler's own (pick publish, abort republish, heal
+  writers, boot/bring-up idle publishes). The desync class is
+  unrepresentable: there is no second storage whose writer could be
+  forgotten. Full consumer map + design: design-divergences.md D-38.
+- **Safety property landed**: identity consumers (fdtable/pid/ppid/
+  exec charging — the EBADF/hang faces) and scheduler bookkeeping now
+  observe the same storage, so a heal takes effect on every consumer
+  at the moment it lands; the R55/R65/R56d tp-vs-slot guards are
+  compile-time inert on x86_64 (tp == prev by construction) and stay
+  live on the tp-register arches where tp is a genuinely independent
+  hardware truth.
+- **Probe hardening (same change)**: the CURRENT-LIE syscall-entry
+  probe survives as the identity-vs-rsp0-stack-owner check (two
+  storages, different writers: the pick path vs x86_update_rsp0) and
+  gained a torn-read guard — a preempted probe used to report the very
+  context switch that interrupted it (measured: 9 firings across 8
+  baseline boots, all of that artifact class plus one real transient;
+  0 artifact firings after the guard).
+- **Same-rig A/B evidence** (wedge workload lat_syscall write, the
+  sink-write/fork family that produced the 4/6 CURRENT-LIE boots
+  pre-fix): baseline 96dbf9936 N=8 — CURRENT-LIE 5/8 boots, KERNPANIC
+  1/8 (pfault), ROFLAGS 1/8, hangs 0/8. dualslot-elim N=12 —
+  CURRENT-LIE 1/12 (one real slot-vs-rsp0 transient of the
+  pick-published-never-switched residual class, present on baseline
+  too (camp-base/boot5) and healed in-boot; ZERO arch-vs-sched desyncs
+  — structurally dead), KERNPANIC 0/12, hangs 0/12, ROFLAGS 2/12 (the
+  childhang lane's known open slots-Box aliasing face — fingerprint
+  identical: the runner's pfd[0] File with flags 0x800 and a CORRECT
+  immediate recheck, i.e. not an identity desync; baseline 1/8 shows
+  the same face), LMBENCH-TIMEOUT 2/12 (bench inner budget overrun
+  with full completion; baseline 0/8 — within the boot-to-boot noise
+  the resume-hunt campaign's own logs show on mainline), and all
+  resume-hunt instruments clean: RESUME-DELIVERY-LOST 0,
+  PENDING-RESUME-STUCK 0, stuck ti_resume_arm words 0, BENCHWATCH
+  exec-charging healthy (dexec ~0.97 s/s for the running worker).
+  Logs: run/camp-mine/, run/camp-base/.
+- **Four debug-acceptance drills re-run green on the final tree** (each
+  consumes identity paths): hardlockup (NMI splat names the IF=0 hog),
+  softlockup (BUG soft lockup + REMOTE-BT), grq (GRQ-CRIME-SCENE +
+  holder naming), dlspin ABBA (DEADLOCK names
+  holder=1 task=309(dlspin-holder)) — run/drill-*.log.
+- **Performance**: the identity read swaps one GS-relative atomic load
+  for one direct load of a pinned-.bss field (same cost class); no new
+  locks; the switch chain LOST one store (the mid-switch arch-slot
+  write) and the abort path lost one store. Perf gate tiers 1+2 vs the
+  pb1 anchor: see run/perf-gate.log (this round's gate record).
+- **Gates**: PLATFORM=x86_64 make build rc=0; riscv64 build rc=0;
+  PLATFORM=aarch64 make build rc=0; make test 1910/1910 on the private
+  rootfs (run/make-test-final.log); scripts/gate_unsafe_mainline.py
+  rc=0. [dualslot-elim lane, 2026-12-02]
+
 ## Primitive INV index (literal ids — machine-greppable)
 
 Every id below is spelled literally for the unsafe_gate artifact
