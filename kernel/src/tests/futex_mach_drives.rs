@@ -93,8 +93,13 @@ pub fn test_futex_mach_drives() {
     );
 
     // ---- do_futex op-dispatcher error arms ------------------------------
-    // A canonical unmapped user va: inside access_ok's window (so the
-    // resolver is reached) but never mapped by the init image.
+    // HOLE: a va inside access_ok's user window the init image never
+    // maps. NOTE: the word-READ arms (WAIT's compare, REQUEUE's cmpval,
+    // WAKE_OP's *uaddr2 op) are NOT pin-able headless — in the kernel-
+    // suite boot context get_user walks the boot task's page table where
+    // low memory aliases (one boot reads EFAULT, another reads alias
+    // RAM); those arms run on the guest kselftest rows. Only the
+    // decode/alignment arms are deterministic here.
     const HOLE: usize = 0x1000_0000;
     // bad op classes → ENOSYS before any memory access
     crate::test_assert!(
@@ -105,22 +110,35 @@ pub fn test_futex_mach_drives() {
         do_futex(HOLE, -1, 0, 0, 0, 0, 0) == -crate::errno::constants::ENOSYS as i64,
         "futdo: op -1 ENOSYS"
     );
-    // WAIT on an unmapped word: the physical resolver fails → EFAULT
-    let r = do_futex(HOLE, FUTEX_WAIT, 0, 0, 0, 0, 0);
-    crate::test_assert!(r == -crate::errno::constants::EFAULT as i64, "futdo: WAIT unmapped EFAULT");
-    // WAKE on an unmapped word: the key falls back to (mm, uaddr) and the
-    // bucket walk finds nothing — 0 wakeups, no fault (wake never reads
-    // the word).
+    // Every futex word must be 4-byte aligned (the reference
+    // get_futex_key rule) — the dispatcher's top gate rejects ALL ops
+    // with EINVAL before any memory access. Deterministic headless arm:
+    crate::test_assert!(
+        do_futex(HOLE + 1, FUTEX_WAIT, 0, 0, 0, 0, 0) == -crate::errno::constants::EINVAL as i64,
+        "futdo: WAIT misaligned EINVAL"
+    );
+    crate::test_assert!(
+        do_futex(HOLE + 2, FUTEX_WAKE, 1, 0, 0, 0, 0) == -crate::errno::constants::EINVAL as i64,
+        "futdo: WAKE misaligned EINVAL"
+    );
+    crate::test_assert!(
+        do_futex(HOLE + 1, FUTEX_REQUEUE, 1, 1, HOLE + 4, 0, 0)
+            == -crate::errno::constants::EINVAL as i64,
+        "futdo: REQUEUE misaligned EINVAL"
+    );
+    crate::test_assert!(
+        do_futex(HOLE + 1, FUTEX_CMP_REQUEUE, 1, 1, HOLE + 4, 0, 0)
+            == -crate::errno::constants::EINVAL as i64,
+        "futdo: CMP_REQUEUE misaligned EINVAL"
+    );
+    // WAKE on an aligned unmapped word: the key falls back to (mm, uaddr)
+    // (private ops do no page walk) and the bucket walk finds nothing —
+    // 0 wakeups, no fault. Deterministic: the walk never touches memory.
     let r = do_futex(HOLE, FUTEX_WAKE, 1, 0, 0, 0, 0);
     crate::test_assert!(r == 0, "futdo: WAKE unmapped answers 0");
     // WAKE_BITSET with bitset 0 → EINVAL before anything else
     let r = do_futex(HOLE, FUTEX_WAKE_BITSET, 1, 0, 0, 0, 0);
     crate::test_assert!(r == -crate::errno::constants::EINVAL as i64, "futdo: WAKE_BITSET bitset0 EINVAL");
-    // REQUEUE / CMP_REQUEUE / WAKE_OP on unmapped words
-    let r = do_futex(HOLE, FUTEX_REQUEUE, 1, 1, HOLE + 4, 0, 0);
-    crate::test_assert!(r == -crate::errno::constants::EFAULT as i64, "futdo: REQUEUE unmapped EFAULT");
-    let r = do_futex(HOLE, FUTEX_CMP_REQUEUE, 1, 1, HOLE + 4, 0, 0);
-    crate::test_assert!(r == -crate::errno::constants::EFAULT as i64, "futdo: CMP_REQUEUE unmapped EFAULT");
     // WAKE_OP's uaddr2 alignment gate (EINVAL before any decode/wake).
     // The unmapped-uaddr2 EFAULT arm is environment-dependent (in the
     // kernel-suite boot context get_user aliases low memory through the
