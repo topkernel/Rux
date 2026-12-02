@@ -36,29 +36,57 @@ impl ListHead {
         self.next == self as *const _ as *mut _
     }
 
-    pub unsafe fn add(&mut self, head: *mut ListHead) {
-        let next = (*head).next;
+    // --- raw link primitives (mirrored from the kernel's collected impl,
+    // kernel/src/unsafe.rs) — not compared directly by the sync checker,
+    // but add/add_tail/del below delegate to them, text-for-text ---
+
+    pub fn raw_next(head: *const ListHead) -> *mut ListHead {
+        unsafe { (*head).next }
+    }
+
+    pub fn raw_prev(head: *const ListHead) -> *mut ListHead {
+        unsafe { (*head).prev }
+    }
+
+    pub fn raw_link_between(&mut self, prev: *mut ListHead, next: *mut ListHead) {
         self.next = next;
-        self.prev = head;
-        (*head).next = self;
-        (*next).prev = self;
-    }
-
-    pub unsafe fn add_tail(&mut self, head: *mut ListHead) {
-        let prev = (*head).prev;
-        self.next = head;
         self.prev = prev;
-        (*head).prev = self;
-        (*prev).next = self;
+        unsafe {
+            (*prev).next = self;
+            (*next).prev = self;
+        }
     }
 
-    pub unsafe fn del(&mut self) {
+    pub fn raw_unlink(&mut self) {
         let next = self.next;
         let prev = self.prev;
-        (*next).prev = prev;
-        (*prev).next = next;
+        unsafe {
+            (*next).prev = prev;
+            (*prev).next = next;
+        }
+        // Mark as deleted (point to self, for debugging)
         self.next = self as *mut _;
         self.prev = self as *mut _;
+    }
+
+    // --- wrappers, text-for-text with kernel/src/list.rs ---
+
+    pub fn add(&mut self, head: *mut ListHead) {
+        let next = Self::raw_next(head);
+
+        // Insert current node between head and head->next
+        self.raw_link_between(head, next);
+    }
+
+    pub fn add_tail(&mut self, head: *mut ListHead) {
+        let prev = Self::raw_prev(head);
+
+        // Insert current node between head->prev and head
+        self.raw_link_between(prev, head);
+    }
+
+    pub fn del(&mut self) {
+        self.raw_unlink();
     }
 
     pub unsafe fn for_each<F>(head: *mut ListHead, mut f: F)
