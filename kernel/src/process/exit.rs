@@ -55,6 +55,24 @@ fn exit_robust_list(t: &Task) {
     if head == 0 || t.robust_list_len() != ROBUST_LIST_HEAD_SIZE {
         return; // not registered / legacy len — nothing to do
     }
+    // childhang lane: every nonzero exit walk — paired with the
+    // SET-ROBUST print to catch heads nobody registered (budget 8).
+    static ERL_N: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    if ERL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        use crate::console::putchar_no_lock as erput;
+        let mut s = alloc::string::String::new();
+        use core::fmt::Write;
+        let _ = write!(
+            s,
+            "EXIT-ROBUST pid={} head={:#x}\n",
+            t.pid(),
+            head
+        );
+        for &c in s.as_bytes() {
+            erput(c);
+        }
+    }
     #[cfg(feature = "dfx-futex-trace")]
     {
         use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
@@ -1320,6 +1338,36 @@ pub fn do_exit(exit_code: i32) -> ! {
             }
         }
     };
+    // resume-hunt: bench task exit marker. The kill-time inference
+    // "SIGTERM kills the frozen child" was never positively verified —
+    // this line (bench pids only, budget 8) names every bench-pid
+    // exit so the campaign can separate "child died at kill" from
+    // "child orphaned, boot powered down around its corpse".
+    {
+        static BX_N: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        let bpid = crate::process::current_pid();
+        if (306..320).contains(&bpid)
+            && BX_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
+        {
+            use crate::console::putchar_no_lock as bxput;
+            let mut s = alloc::string::String::new();
+            use core::fmt::Write;
+            let _ = write!(
+                s,
+                "BENCH-EXIT pid={} j={} code={} arm={:#x} ppid_view={} parent_ptr=0x{:x}\n",
+                bpid,
+                crate::drivers::timer::get_jiffies(),
+                exit_code,
+                cur.resume_arm_word(),
+                cur.ppid(),
+                cur.parent_task_ptr() as usize
+            );
+            for &c in s.as_bytes() {
+                bxput(c);
+            }
+        }
+    }
 
     // Leg-52 item 0 (fleet s19/s24-r30, stress-lane A/B verdict):
     // release the direct-reclaim gate if THIS task dies while still
@@ -1817,7 +1865,7 @@ pub fn do_exit(exit_code: i32) -> ! {
         }
     }
 
-    // forkprof (cmdline forkprof=1): leader-arm phase timings. The probe
+    // forkprof (enable_debug_forkprof): leader-arm phase timings. The probe
     // rig's children are single-threaded, so the leader arm is the exit
     // cost lmbench attributes to fork+exit.
     let fp = crate::debug::forkprof::on() && dying_pid == cur.tgid();
@@ -2278,6 +2326,31 @@ pub fn do_exit(exit_code: i32) -> ! {
             if !leader.is_null() {
                 // SAFETY: the leader is alive; the list is lock-guarded.
                 crate::process::edges::borrow_task(leader).dead_threads.lock().push(cur as *mut Task);
+            } else {
+                // ORPHAN-THREAD ADOPTION (K1, 2026-11-30 stress round):
+                // leader is null (already released — we are the orphaned
+                // last member). The old code parked NOWHERE: no list ever
+                // carried this Task, sweep_dead_threads had no trigger,
+                // and the Task stayed parked with (a) its kernel_stack
+                // unfreed (128KB leaked per orphan) and (b) its
+                // running_on_cpu claim UNCLEARED — the orphan-watch then
+                // reported LIVECLAIM on the structurally-live claim,
+                // PHANTOM-RELINK re-linked the dead task onto a runqueue,
+                // and its resume clobbered the freshly-allocated idle
+                // stack (the K1 idle-jump panic, 16-way monkey 8/16).
+                // Adopt onto init's dead_threads: init lives to shutdown,
+                // and every later thread exit opportunistically sweeps
+                // init's list (the same adoption symmetry as
+                // reparent_children_to_init above).
+                // crate::process::find_task_by_pid returns Option<&'static
+                // mut Task> (safe aliasing through the slot table; pid 1
+                // lives until shutdown — same contract as
+                // reparent_children_to_init).
+                if let Some(init_ref) = crate::process::find_task_by_pid(1) {
+                    init_ref.dead_threads.lock().push(cur as *mut Task);
+                }
+                // init absent (early boot): leak as before — nothing
+                // below frees it either way.
             }
 
             // Leave the ring (decrements the leader's nr_threads) — AFTER

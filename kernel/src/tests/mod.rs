@@ -265,7 +265,13 @@ pub mod lockkey;
 #[cfg(feature = "unit-test")]
 pub mod sync_locks;
 /// Spinlock-deadlock last-gasp synthetic test (debug-dlspin lane, D-31).
+/// The module under test is compile-out class (debug-dlspin feature) of
+/// the release-gate consolidation; the test build carries the feature
+/// (scripts/test/run.sh test feature set), so the suite count is
+/// unchanged. A bare unit-test build without the feature skips the
+/// module.
 #[cfg(feature = "unit-test")]
+#[cfg(feature = "debug-dlspin")]
 pub mod dlspin;
 
 // ===== Process management =====
@@ -396,6 +402,8 @@ pub mod syscall_memory;
 pub mod syscall_time;
 #[cfg(feature = "unit-test")]
 pub mod timer_wheel;
+#[cfg(feature = "unit-test")]
+pub mod timer_wheel_drives;
 #[cfg(feature = "unit-test")]
 pub mod syscall_network;
 #[cfg(feature = "unit-test")]
@@ -557,6 +565,7 @@ pub fn run_all_tests() {
     // Spinlock-deadlock last-gasp (debug-dlspin lane, D-31): the
     // synthetic 2-CPU wedge — the bundle must fire and name both sides
     // (the serial log is the full evidence).
+    #[cfg(feature = "debug-dlspin")]
     dlspin::test_dlspin();
 
     test_group_start("page_allocator");
@@ -758,6 +767,10 @@ pub fn run_all_tests() {
     test_group_start("timer-wheel");
     timer_wheel::test_timer_wheel();
 
+    // Timer-wheel map drives (kernel/src/tests/timer_wheel_drives.rs):
+    // add/snapshot/delete/exactly-once over the wheel's own bookkeeping.
+    timer_wheel_drives::test_timer_wheel_drives();
+
     test_group_start("syscall_network");
     syscall_network::test_syscall_network();
 
@@ -813,6 +826,7 @@ pub fn run_all_tests() {
     // dlspin suite-end verdict (debug-dlspin lane, D-31): the synthetic
     // deadlock launched at the sync_locks slot has been overlapping
     // the suite; collect its outcome now.
+    #[cfg(feature = "debug-dlspin")]
     dlspin::test_dlspin_verdict();
 
     // Print test summary

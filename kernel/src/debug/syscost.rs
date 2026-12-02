@@ -6,7 +6,7 @@
 //! histogram for the systematic performance-audit line
 //! (`feature/perf-audit`, docs/development/perf-audit.md).
 //!
-//! Everything here is armed by the kernel cmdline `syscost=1` and costs
+//! Everything here is armed by the enable_debug_syscost config key and costs
 //! nothing when off (one cached atomic load per syscall exit; the tick
 //! hooks are two relaxed adds). No `debug/switches.rs` bit is consumed —
 //! that file belongs to the wild-write line; this probe owns its own
@@ -114,7 +114,7 @@ static TICK_IDLE: [AtomicU64; crate::config::MAX_CPUS] =
 
 static LAST_DUMP: AtomicU64 = AtomicU64::new(0);
 
-/// Armed cache: 0 unknown, 1 off, 2 on (cmdline `syscost=1`).
+/// Armed cache: 0 unknown, 1 off, 2 on (config enable_debug_syscost).
 static ARMED: AtomicU8 = AtomicU8::new(0);
 
 
@@ -1325,24 +1325,18 @@ pub fn on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            // pa15: do NOT cache a verdict before the cmdline exists.
-            // The first caller used to be the first syscall (long after
-            // cmdline::init); the pa15 IF=0 zone hooks fire from the very
-            // first boot-time irqsave spinlock — mm/heap init, well before
-            // cmdline::init_from — and a cached "off" from that call kept
-            // syscost dead for the whole boot (pa15smoke: zero dumps).
-            let v = match crate::cmdline::get_cmdline() {
-                None => return false,
-                Some(_) => {
-                    if crate::cmdline::get_param("syscost").as_deref() == Some("1") {
-                        2
-                    } else {
-                        1
-                    }
-                }
-            };
-            ARMED.store(v, Ordering::Relaxed);
-            v == 2
+            // Arming is the enable_debug_syscost config key (the
+            // syscost=1 boot flag is gone; user directive 2026-12-01).
+            // The pa15 never-cache-before-cmdline guard existed because
+            // the verdict came from the cmdline — whose parse raced the
+            // first boot-time irqsave spinlock hooks; the verdict is a
+            // compile-time constant now, so the race is gone with it.
+            let v = crate::config::DEBUG_SYSCOST;
+            ARMED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            if v {
+                crate::pr_warn!("syscost: armed (config enable_debug_syscost)");
+            }
+            v
         }
     }
 }
@@ -1727,7 +1721,7 @@ pub fn dump() {
     }
 
     // 39th: AF_UNIX hot-path phase anatomy rides the same dump cadence
-    // (no-op unless the unixrd=1 cmdline param is armed).
+    // (no-op unless enable_debug_unixrd is armed).
     crate::debug::unixrd::dump();
     // rt-r4: per-caller binder WORLD section maxima (all WORLD sections
     // share one REST_SITES row — this splits the 6-8 ms class by caller).

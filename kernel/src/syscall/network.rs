@@ -4597,7 +4597,16 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
                         }
                     }
                 }
-                r.len as i64
+                // Linux recv(2)/recvfrom(2): with MSG_TRUNC on a
+                // datagram/seqpacket socket the return value is the REAL
+                // record length (the whole packet was consumed either
+                // way); without it, the copied count.
+                let ret_len = if r.truncated && (flags & MSG_TRUNC) != 0 {
+                    r.orig_len
+                } else {
+                    r.len
+                };
+                ret_len as i64
             }
             Err(e) => {
                 if e == -11 {

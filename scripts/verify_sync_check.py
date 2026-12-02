@@ -85,6 +85,45 @@ def extract_fn(text, name, impl_type=None):
     return None
 
 
+def extract_mod_chain(text, names):
+    """Return the text of a nested `pub mod` block: descend the modules
+    named in `names` (e.g. ["arch_floor", "riscv64", "uaccess"]) by brace
+    counting. Used to reach collected bodies inside the arch unsafe floor,
+    where kernel files hold single-statement delegates to the real code."""
+    lines = text.split('\n')
+    start = 0
+    end = len(lines)
+    for nm in names:
+        pat = re.compile(r'(?:pub\s+)?mod\s+' + re.escape(nm) + r'\b')
+        seg = lines[start:end]
+        idx = None
+        for i, l in enumerate(seg):
+            if pat.search(l):
+                idx = i
+                break
+        if idx is None:
+            return None
+        depth = 0
+        found_open = False
+        blk_end = None
+        j = idx
+        while j < len(seg):
+            for ch in seg[j]:
+                if ch == '{':
+                    depth += 1
+                    found_open = True
+                elif ch == '}':
+                    depth -= 1
+            if found_open and depth <= 0:
+                blk_end = j
+                break
+            j += 1
+        if blk_end is None:
+            return None
+        start, end = start + idx, start + blk_end + 1
+    return '\n'.join(lines[start:end])
+
+
 def extract_impl_pub_methods(text, type_name):
     """Extract all pub fn names from `impl TypeName { ... }` blocks.
 
@@ -164,6 +203,11 @@ def normalize(text):
     # pub(crate) -> pub
     text = re.sub(r'pub\(crate\)\s+', 'pub ', text)
 
+    # Visibility is not algorithm: strip `pub` before fn uniformly on both
+    # sides so a mirror that exposes a helper publicly (or vice versa) does
+    # not read as an algorithm divergence.
+    text = re.sub(r'\bpub\s+fn\b', 'fn', text)
+
     # Collapse multiple blank lines
     text = re.sub(r'\n{2,}', '\n', text)
 
@@ -227,6 +271,11 @@ MAPPINGS = [
         "type": "RawSpinlock",
         "compare": ["try_lock", "unlock", "is_locked"],
         "skip": ["lock", "new"],  # lock has deadlock warn stripped by design
+        # the kernel side routes the stamp through the sync edges module;
+        # the mirror holds the same function as a local fn
+        "transforms": [
+            (r'crate::sync::edges::caller_return_address', 'caller_return_address'),
+        ],
     },
     {
         # S-1 model-checking pilot: the extracted SleepMutex handoff
@@ -1530,7 +1579,27 @@ MAPPINGS = [
         # kernel body opens with `use super::mm::user_addr::...`; the verify
         # copy defines USER_START/USER_END as module constants instead, and
         # strncpy_from_user references the same path for its user_end read
-        "transforms": [(r'super::mm::user_addr::USER_END', 'USER_END')],
+        "transforms": [
+            (r'super::mm::user_addr::USER_END', 'USER_END'),
+            # get_user/strnlen_user/strncpy_from_user are delegates to the
+            # collected arch_floor body (resolved below); its strncpy reads
+            # USER_END through the full crate path.
+            (r'crate::arch::riscv64::mm::user_addr::USER_END', 'USER_END'),
+        ],
+        # The arch_floor bodies brace-wrap expressions in the collection
+        # format ({ unsafe { X } }) and sit inside nested modules — collapse
+        # whitespace so indentation/newlines cannot masquerade as divergence.
+        "collapse_ws": True,
+        # The delegates forward to the collected bodies; resolve them.
+        "delegate_modules": {
+            # kernel/src/arch/unsafe.rs IS the arch_floor module file (the
+            # `pub mod arch_floor;` declaration in arch/mod.rs maps to it),
+            # so the chain starts at the arch section.
+            "crate::arch::arch_floor::riscv64::uaccess": (
+                "kernel/src/arch/unsafe.rs",
+                ["riscv64", "uaccess"],
+            ),
+        },
         # The verify mirrors' user-memory model splits the user pointer's
         # two roles: the mirrored text reads the pointer's VALUE through
         # model_addr_of(p) (the MODEL_BASE-space address the kernel-side
@@ -1658,6 +1727,29 @@ def check_mapping(m, verbose=False):
         if kfn is None:
             results.append(("WARN", f"'{fn_name}' not found in kernel (removed?)"))
             continue
+
+        # Delegate resolution: a wrapper whose unsafe-carrying body was
+        # collected into the arch unsafe floor (arch::arch_floor) keeps
+        # only a single forwarding statement at the original path. Compare
+        # against the REAL body at the collection site, or every collected
+        # function would diverge from its own mirror forever.
+        dm = m.get("delegate_modules")
+        if dm:
+            kbody_nc = re.sub(r'\s*//[^\n]*\n?', '\n', kfn)
+            hit = None
+            for crate_path, (file_rel, chain) in dm.items():
+                if crate_path in kbody_nc:
+                    hit = (crate_path, file_rel, chain)
+                    break
+            if hit:
+                _, file_rel, chain = hit
+                fpath = ROOT / file_rel
+                if fpath.exists():
+                    modtext = extract_mod_chain(fpath.read_text(), chain)
+                    if modtext is not None:
+                        real = extract_fn(modtext, fn_name, impl_type=ktype)
+                        if real is not None:
+                            kfn = real
 
         vnorm = canon(vfn, v_transforms)
         knorm = canon(kfn, transforms)

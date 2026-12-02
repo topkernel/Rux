@@ -1978,3 +1978,182 @@ op; the linear scan is the whale). True journaling for the create path
 + capacity) is the round after — it needs the journal-area record
 writes the current fast path skips, so recovery covers unsynced
 creates.
+
+## Standing round 11 (2026-11-30, kernel htree-write c2d2bc0b5 — ext4 directory-index writer)
+
+Landed: the htree write side (htree_write.rs, reference
+make_indexed_dir/ext4_dx_add_entry/do_split ported against the fetched
+namei.c + namei.h). The three EOPNOTSUPP refusals are gone — entry
+insert, entry delete, and mkdir into an indexed parent now maintain
+the dx index. A single-block directory converts on first growth
+(reference trigger); later inserts hash-probe to the leaf and split on
+ENOSPC (compact halves, parent splice via dx_insert_block); deletes
+locate through the same descent and share the linear merge-edit.
+
+Measured (staged probe, 3000 creates into one ext4 dir, /tmp on the
+lmbench rig, same-rig A/B against main baf63a902): create wall
+1.04s → 0.68s (-33%), with the win asymptotic — the linear insert was
+O(N) per op (measured openpath: stage2 cumulative median 270µs +
+install 345µs at N=3000, both growing with N); the dx path is
+O(log leaves). Structural verification: e2fsck -f -n on the post-boot
+image shows zero htree/dx/rec_len errors, an intact primary
+superblock, EXT4_INDEX_FL set, and e2fsprogs' own htree walker parses
+the produced index.
+
+Data corruption caught pre-merge (data-corruption doctrine case):
+add_block_to_inode updated a copy of the caller's inode, so the
+htree writer recomputed a colliding logical index and resolved its
+own leaf to device block 0 through the stale snapshot — a directory
+leaf landed over the primary superblock (sb magic smashed, dirent
+data at bytes 0-2K). Found by the staged probe + post-boot e2fsck,
+root-caused to the stale snapshot (printed phys evidence:
+stayphys=0), fixed by making add_block_to_inode take &mut and update
+the caller's copy (the linear append path benefits identically).
+Recorded in the safety ledger's bug taxonomy.
+
+Two on-disk divergences from our own history caught the same way:
+Rux's mkdir writes a compact ".." (rec_len 24) where the reference
+spans it (blocksize-12) — entry starts are parsed from rec_len now,
+not assumed; and the split halves' last entries must carry the
+RELATIVE span length (block_size - last_offset) — an absolute
+block_size wrote a rec_len that overflowed the block and made
+find_entry_space report "full" on a half-empty leaf.
+
+Known pre-existing issue (reproduced identically on the unmodified
+kernel, filed here so it does not get blamed on htree): 650
+"entry references unused-region inode" e2fsck complaints after the
+create loop — the create path's inode-bitmap accounting lags the
+directory entries (kernel-side reads work; the bitmap says unused).
+Separate family, needs its own round.
+
+Queued next: the lat_fs 10k scoreboard row needs its rig-fs question
+answered (the lm-p0.img lat_fs cwd fs — tmpfs vs ext4 — decides what
+the create row measures; the htree change only moves ext4), then the
+true-journaling round (register dirty without the eager per-block
+syncs; commit on interval + capacity with journal-area records so
+recovery covers unsynced creates).
+
+### lat_fs -s 10240 post-htree A/B (2026-11-30, med-of-available-runs, kernel 85dbae914 vs baf63a902)
+
+Same rig (lm-p0.img, KVM q35 smp8, budget=200, runner /test/lmbench_run
+— cwd /test, ext4 rootfs confirmed). Rows: create rate, then the
+lookup-driven phase rate.
+
+- create: base median 5217/s (n=2: 5150, 5285) vs htree median
+  5012/s (n=2: 4906, 5118) — flat/noise. Pure-append inserts: the
+  linear tail-block-first scan is already O(1) per op here, and the dx
+  probe reads one extra block (the root); no create win was expected.
+- lookup phase: base median 20607/s (15012, 26202) vs htree median
+  154574/s (132995, 176154) — **7.5× faster**, the dx probe replacing
+  the O(blocks) linear scan per name at 10240 entries.
+
+The create row remains the structural gap (reference guest-in-guest
+band 206k-292k/s): that is the true-journaling round's target — the
+measured anchor is a per-create cost of ~125µs callback (journal
+bracket + 7 dirty registrations + publication-defer + dx probe, FSW
+sd=1/15083 zero device writes per op) + ~63µs install, plus the eager
+syncs already being deferred (they cost CPU, not device time).
+
+### The 650 "unused region" complaints: root cause + fix (2026-12-01, kernel 5921245bd)
+
+Fixed. The complaint family from round 11 was NOT bitmap accounting —
+the bitmap bits were all correct (verified bit-by-bit against the
+dirents). The culprit was bg_itable_unused (the group descriptor's
+lazy-init count): mke2fs ships group 0 with it = 0 (fully initialized
+table), and an earlier "R109 popcount refresh" (unused = ipg − used
+bits) overwrote that with a popcount-derived value that churn holes
+shrink without the real boundary moving — declared region shrank
+below live bits, e2fsck flagged every dirent naming one (the boundary
+arithmetic matched the flagged inode set exactly: declared end 5254
+vs flagged 5258+). The reference maintains the count INCREMENTALLY
+for exactly this reason (ext4_mark_inode_used / ext4_free_inode).
+
+Ported as InodeAllocator::maintain_itable_unused (allocation side
+unused = ipg − bit − 1, free side unused = ipg − ino) and wired into
+all three allocation paths — file create (previously NO maintenance),
+mkdir (popcount refresh replaced), free (refresh call removed — it
+rewrote the field after every free, discarding the incremental
+update). No table zeroing, matching the reference's allocation path
+(mkfs pre-zeroes; every claimed inode is fully initialized by its
+creator).
+
+Verification: probe green; e2fsck -f -n now reports ZERO "unused
+region" and zero reference errors on the same 3000-file workload
+(was 650); the field reads 0 post-run = pristine contract intact;
+riscv64 suite green; triple-arch builds green. A companion count
+mismatch seen on intermediate images ("free inode count wrong,
+98879 vs 98246") was an artifact of the earlier broken-conversion
+kernels — the current image has no count complaints.
+
+### Create-path tick profile (2026-12-01, bootsample 300 Hz, 10k creates)
+
+The in-tree bootsample sampler (perfsample=<s>) needed its dump
+durability fixed first (doc promised fsync, code never synced — the
+host saw a zero-byte dump behind a valid directory entry; sync added).
+With 300 Hz × the 10k-file probe (7307 records):
+
+- 1872 of 7307 samples are CPU idle (wfi) — the window covers boot.
+- The create work has NO single hot function. Top self-samples:
+  the TSC-monotonic ratchet's atomic fetch_max (69 — one global
+  cacheline, every clock read on every CPU locks it: tracepoint
+  timestamps, probe clock_gettime, timer code), enable_irq /
+  atomic_load groups (the IF=0 window + flag churn of ~20 block-cache
+  round trips per op), scan_dir_block_for_name (27 — pre-conversion
+  linear lookups + delete-path scans), IoCompletion::wait (18 —
+  deferred-write drains), memcpy/Vec-drop (allocation churn),
+  ext4_new_inode (14 total).
+
+Design conclusion for the create row: the ~191 µs/op is a thousand
+cuts (dozens of locked atomics, cache round trips, and allocations per
+operation), not a removable hotspot. The levers are structural, in
+order: (1) timestamp batching — one clock read per open instead of 4+
+(reduces the ratchet contention directly); (2) the TSC ratchet's
+cacheline locality (per-CPU ratchet — vdso-clock lane territory, the
+backward-clock poisoning family lives there, needs its own design
+round); (3) create-path block-set batching (one cache pass instead of
+~20 bread/write round trips); (4) true journaling (removing the
+per-op publication/registration chain). The lat_fs create gap vs the
+reference (~40×) is a rewrite-grade distance on this evidence; the
+lookup row is already closed by htree (7.5× the other way).
+
+### The O_TRUNC setattr segment: fine-stage decomposition + same-size early-out (2026-12-02, kernel d9625c79c)
+
+The openpath event grew stages 4/5/6 (create-result tuple / File::new
+/ ops+open+trunc; stage3 = fd install unchanged — all armed-gated on
+one openpath_on probe at file_open entry). The 47-sequence
+decomposition they produced (N=50 probe, in-flight trace_pipe drain —
+the per-CPU ring overflows past ~200 ops of 5-row events; drain
+in-flight or widen buffer_size_kb) split the install half that had
+never been examined:
+
+- resolve 3 µs; lookup+create callback 61-71 µs; dentry+inotify 6-7
+  µs; File::new 2 µs; **ops+open+O_TRUNC setattr 62 µs**; fd_install
+  +inotify 3 µs; total med 139 µs.
+
+The 62 µs segment: a file the same open just created has size 0 and
+O_TRUNC asks for 0 — the whole truncate machinery (page-flush probe,
+EXT4_BIG_LOCK, disk inode read, R108 classification, journal bracket,
+inode write-back, cache refresh) ran for a no-op. The reference's
+ext4_setattr marks the same-size case explicitly ("if (attr->ia_size
+== inode->i_size) inc_ivers = false"). Ported as a same-size
+early-out: stamp ctime/mtime, persist through the metadata write,
+refresh cache, re-store the VFS size, return — no flush probe (the
+cached size is the dirty-tail watermark), no lock classification, no
+journal bracket, R108 unreachable by construction. Real truncation
+(size differs) takes the unchanged full path, and the probe now
+exercises it (write 200 B, O_TRUNC reopen, read-back EOF).
+
+Measured: 3000-file create wall 0.380 s vs 0.669-0.699 s (-45%);
+300-file wall 0.022 s = 73 µs/op (was ~181 µs three rounds ago).
+e2fsck clean; truncation semantics green; riscv64 suite green;
+triple-arch builds green. Also in this round: the bootsample dump
+durability fix, the timestamp-gating lever (five clock reads per open
+removed from the unarmed path), and the per-CPU TSC ratchet (the
+global fetch_max line retired; serial wall within noise, aggregate
+profile share gone — honest numbers in the ledger above).
+
+Remaining create-path anatomy after this round: callback ~60-70 µs
+(journal bracket + balloc + dx insert + per-block work), install ~5
+µs, resolve ~3 µs — the create row continues toward the reference's
+~5 µs via the true-journaling round (the per-op registration/
+publication chain) and block-set batching.

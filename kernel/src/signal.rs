@@ -3589,7 +3589,39 @@ fn send_signal_locked_info(
         && task.sigmask & (1u64 << (sig - 1)) != 0;
     if !sig_blocked {
         if let Some(action) = signal_ref.get_action(sig) {
-            if action.action() == SigActionKind::Ignore && task.tracer_pid() == 0 {
+            // (vfs-alias lane) sig_kernel_ignore() arm — Linux sig_ignored()
+            // is SIG_IGN **OR SIG_DFL over the default-discard set**
+            // (SIGCHLD/SIGURG/SIGWINCH; signal(7)'s "ignore" column).
+            // execve resets every handler to SIG_DFL (POSIX), so every
+            // post-exec task holds SIGCHLD at kind=Default: each child
+            // exit previously pended SIGCHLD on the parent, and any
+            // interruptible wait in the parent — a blocked read of a
+            // $( ) substitution pipe, the toybox-sh command-substitution
+            // shape — returned -EINTR. Toybox readall treats ANY read
+            // error as fatal (no EINTR retry), so one SIGCHLD landing
+            // while the shell sat in read() emptied the whole
+            // substitution: the intermittent empty-read class on the
+            // debug-acceptance read loops (66/200 on the $(printf hello)
+            // floor probe, 10-17% per file on the 8-file acceptance
+            // harness). The reference never wakes an interruptible
+            // sleeper for these signals at all; discarding at send
+            // mirrors that. Blocked signals are exempt (checked above —
+            // signalfd/sigwaitinfo consumers keep them pending), traced
+            // tasks are exempt (the tracer must see every signal as a
+            // stop), and SIGCONT stays OUT of the default-discard set on
+            // purpose: its continue side effect must fire even at SIG_DFL
+            // (the reference prepare_signal runs it before the ignore
+            // drop; ours lives on the delivery path), so dropping the
+            // send would strand a stopped task.
+            let dfl_ignore = sig == Signal::SIGCHLD as i32
+                || sig == Signal::SIGURG as i32
+                || sig == Signal::SIGWINCH as i32;
+            let ignored = match action.action() {
+                SigActionKind::Ignore => true,
+                SigActionKind::Default => dfl_ignore,
+                SigActionKind::Handler => false,
+            };
+            if ignored && task.tracer_pid() == 0 {
                 emit(1);
                 return Ok(());
             }
@@ -3754,6 +3786,243 @@ fn send_signal_with_info_g(pid: u32, info: SigInfo, group: i32) -> Result<(), i3
         Some(t) => t,
         None => return Err(crate::errno::Errno::NoSuchProcess.as_neg_i32()),
     };
+    // childhang lane (rux:chbracket-gated): the silent child hang dies
+    // with its boot, so the only reliable observation point is the
+    // fatal-signal delivery itself — the runner's 35 s budget kills the
+    // hung bench with SIGTERM(+SIGKILL) and the boot powers down. At
+    // that moment dump the victim's EXACT position: trap frame (user
+    // rip/rsp/orig_rax — the spin or the blocked syscall, named) and a
+    // low-fd snapshot with per-pipe readable counts (which benchmp
+    // control byte is missing, per direction). Bench-shaped targets
+    // only (comm prefix "lat_"), budget 8/boot. See the event doc.
+    if (sig == 9 || sig == 15) && crate::trace::EVENT_CHBRACKET.armed() {
+        static CHB_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if CHB_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            let comm = alloc::string::ToString::to_string(&task_ref.comm_str());
+            if comm.starts_with("lat_") {
+                crate::trace::trace_chbracket(0, task_ref.pid(), sig as u64, 0);
+                use crate::console::putchar_no_lock as chput;
+                let mut s = alloc::string::String::new();
+                use core::fmt::Write;
+                // resume-hunt: execution-truth fields. arm = the per-task
+                // resume-delivery word (magic "RS" in the top 16 bits +
+                // jiffies at arm): non-zero means the switch chain
+                // affirmed this task and its first instruction NEVER
+                // ran. pk/claim name the pick state machine at kill.
+                let armw = task_ref.resume_arm_word();
+                let _ = write!(
+                    s,
+                    "CHBRACKET pid={} comm='{}' sig={} state={:?} on_cpu={} ti_cpu={} pk={} claim={} arm={:#x} arm_age={} ",
+                    task_ref.pid(),
+                    comm,
+                    sig,
+                    task_ref.state(),
+                    task_ref.on_cpu() as u8,
+                    task_ref.ti_cpu(),
+                    task_ref.pick_state(),
+                    task_ref.running_on_cpu.load(core::sync::atomic::Ordering::Relaxed),
+                    armw,
+                    if (armw >> 48) == crate::process::task::Task::RESUME_ARM_MAGIC {
+                        crate::drivers::timer::get_jiffies()
+                            .wrapping_sub(armw & 0xFFFF_FFFF_FFFF)
+                    } else {
+                        0
+                    }
+                );
+                #[cfg(feature = "x86_64")]
+                {
+                    let ra = task_ref.thread.callee.ret_addr as u64;
+                    let rsym = crate::debug::ksyms::lookup(ra)
+                        .map(|(n, _, off)| alloc::format!("{}+{:#x}", n, off))
+                        .unwrap_or_else(|| alloc::string::String::from("?"));
+                    let _ = write!(s, "retaddr={:#x} ({}) ", ra, rsym);
+                }
+                #[cfg(feature = "x86_64")]
+                match task_ref.pt_regs_ref() {
+                    Some(r) => {
+                        let mode = if r.cs & 3 == 3 { "user" } else { "kernel" };
+                        let sym = crate::debug::ksyms::lookup(r.rip)
+                            .map(|(n, _, off)| alloc::format!("{}+{:#x}", n, off))
+                            .unwrap_or_else(|| alloc::string::String::from("?"));
+                        let _ = write!(
+                            s,
+                            "frame={} rip={:#x} ({}) rsp={:#x} orig_rax={}\n",
+                            mode, r.rip, sym, r.rsp, r.orig_rax as i64
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(s, "frame=none");
+                    }
+                }
+                #[cfg(not(feature = "x86_64"))]
+                {
+                    let _ = writeln!(s, "frame=<arch-gated>");
+                }
+                if let Some(ft) = task_ref.try_fdtable() {
+                    for fd in 0usize..8 {
+                        if let Some(f) = ft.get_file_borrow(fd) {
+                            match crate::fs::pipe::oh67_pipe_ready(f) {
+                                Some((readable, wclosed)) => {
+                                    let _ = write!(
+                                        s,
+                                        "fd{}=pipe:readable={} wclosed={} fl={:#x}@{:#x} fid={}",
+                                        fd, readable, wclosed,
+                                        f.flags_bits(),
+                                        f as *const _ as usize,
+                                        f.file_id
+                                    );
+                                }
+                                None => {
+                                    let _ = write!(
+                                        s,
+                                        "fd{}=file fl={:#x}@{:#x} fid={}",
+                                        fd,
+                                        f.flags_bits(),
+                                        f as *const _ as usize,
+                                        f.file_id
+                                    );
+                                }
+                            }
+                            let _ = write!(s, " ");
+                        }
+                    }
+                    let _ = writeln!(s);
+                }
+                for &c in s.as_bytes() {
+                    chput(c);
+                }
+                // resume-hunt: per-CPU ownership truth at the freeze
+                // instant. The frozen tasks' slots name their CPUs
+                // (on_cpu=1); these lines say whether each CPU is (a)
+                // genuinely still inside the named task's switch chain
+                // (SWITCHING_OUT set + fresh), (b) parked mid-chain
+                // (marker aged), or (c) running something else entirely
+                // while the slot lies (the lost-release terminal state).
+                #[cfg(feature = "x86_64")]
+                {
+                    use crate::console::putchar_no_lock as chput2;
+                    // The victim's address-space root, for the CR3 match
+                    // check against the remote-bt capture.
+                    let victim_root = task_ref.address_space().map(|m| m.root_ppn());
+                    let pend = task_ref.pending.signal.load(core::sync::atomic::Ordering::Relaxed);
+                    let mut s3 = alloc::string::String::new();
+                    use core::fmt::Write;
+                    let _ = write!(
+                        s3,
+                        "CHBRACKET-VICTIM pid={} mm_root={:?} pending={:#x} ticks_total={}\n",
+                        task_ref.pid(),
+                        victim_root,
+                        pend,
+                        crate::fs::procfs::interrupts::timer_count(task_ref.ti_cpu().max(0) as usize)
+                    );
+                    let _ = write!(s3, "CHBRACKET-CPU");
+                    for c in 0..crate::config::MAX_CPUS.min(8) {
+                        let sw =
+                            crate::sched::sched::SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire);
+                        let swj =
+                            crate::sched::sched::switching_out_jif_of(c).unwrap_or(0);
+                        let cur = crate::arch::x86_64::smp::current_task_ptr_of(c);
+                        let curpid = if cur == 0 {
+                            0u64
+                        } else {
+                            // pid offset: read via the borrow edges.
+                            crate::sched::edges::task_shared(cur as *mut crate::process::task::Task).pid() as u64
+                        };
+                        let _ = write!(
+                            s3,
+                            " cpu{}: cur_pid={} sw=0x{:x} sw_age_jif={} ticks={}",
+                            c,
+                            curpid,
+                            sw,
+                            crate::drivers::timer::get_jiffies().wrapping_sub(swj),
+                            crate::fs::procfs::interrupts::timer_count(c)
+                        );
+                    }
+                    let _ = writeln!(s3);
+                    for &c in s3.as_bytes() {
+                        chput2(c);
+                    }
+                    // Remote stacks of the OTHER cpus: names what a
+                    // slot-naming cpu is actually executing at the
+                    // freeze instant (mid-loop in the victim's context
+                    // vs idle vs a foreign task). The second sample 1 s
+                    // later answers "is the rip MOVING" (a genuinely
+                    // spinning task samples at different rips; a parked
+                    // cpu repeats the same rip) — the discriminator the
+                    // single sample could not provide.
+                    let my = crate::arch::cpu_id() as usize;
+                    for c in 0..crate::config::MAX_CPUS.min(4) {
+                        if c != my {
+                            let _ = crate::arch::ipi::remote_backtrace(c, "chbracket");
+                        }
+                    }
+                    let j0 = crate::drivers::timer::get_jiffies();
+                    while crate::drivers::timer::get_jiffies().wrapping_sub(j0)
+                        < crate::config::KERNEL_HZ as u64
+                    {
+                        core::hint::spin_loop();
+                    }
+                    for c in 0..crate::config::MAX_CPUS.min(4) {
+                        if c != my {
+                            let _ = crate::arch::ipi::remote_backtrace(c, "chbracket-1s");
+                        }
+                    }
+                }
+                // resume-hunt: the bench PAIR freezes together but only
+                // the signal target receives the fatal signal — dump
+                // every OTHER lat_ task here too (compact one-liner),
+                // or the child's frozen ownership state is never
+                // observed (smoke1: the child sat linked+pickable on its
+                // runqueue at kill with no record of it).
+                crate::process::pid_hash::pid_hash_for_each_task(|t| {
+                    if CHB_N.load(core::sync::atomic::Ordering::Relaxed) > 8 {
+                        return;
+                    }
+                    let c2 = alloc::string::ToString::to_string(&t.comm_str());
+                    if !c2.starts_with("lat_") || t.pid() == task_ref.pid() {
+                        return;
+                    }
+                    let armw2 = t.resume_arm_word();
+                    let mut s2 = alloc::string::String::new();
+                    let _ = write!(
+                        s2,
+                        "CHBRACKET-PEER pid={} comm='{}' state={:?} on_cpu={} ti_cpu={} pk={} claim={} arm={:#x} exec={:#x} ",
+                        t.pid(),
+                        c2,
+                        t.state(),
+                        t.on_cpu() as u8,
+                        t.ti_cpu(),
+                        t.pick_state(),
+                        t.running_on_cpu.load(core::sync::atomic::Ordering::Relaxed),
+                        armw2,
+                        t.sched_entity()
+                            .sum_exec_runtime
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                    );
+                    #[cfg(feature = "x86_64")]
+                    {
+                        let ra2 = t.thread.callee.ret_addr as u64;
+                        let sp2 = t.thread.sp as usize;
+                        let rsym2 = crate::debug::ksyms::lookup(ra2)
+                            .map(|(n, _, off)| alloc::format!("{}+{:#x}", n, off))
+                            .unwrap_or_else(|| alloc::string::String::from("?"));
+                        let _ = write!(s2, "retaddr={:#x} ({}) sp={:#x}", ra2, rsym2, sp2);
+                        if sp2 > 0x1000 {
+                            let w0 = crate::sync::edges::read_volatile_u64(sp2);
+                            let w1 = crate::sync::edges::read_volatile_u64(sp2 + 8);
+                            let w2 = crate::sync::edges::read_volatile_u64(sp2 + 16);
+                            let _ = write!(s2, " stk={:#x},{:#x},{:#x}", w0, w1, w2);
+                        }
+                    }
+                    let _ = writeln!(s2);
+                    for &c in s2.as_bytes() {
+                        chput(c);
+                    }
+                });
+            }
+        }
+    }
     send_signal_locked_info(&*task_ref, sig, Some(info), group)
 }
 

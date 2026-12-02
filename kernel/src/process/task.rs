@@ -988,6 +988,26 @@ pub struct Task {
     /// re-enqueued it, running one task on two harts.
     pub ti_pick_state: core::sync::atomic::AtomicU32,
 
+    /// resume-hunt (fork-child resume-loss, 2026-12-02): per-task
+    /// EXECUTION-TRUTH word for the switch-in delivery. ARMED at the
+    /// affirm site (x86_switch_publish, right after the PICKED→LIVE CAS
+    /// wins — the pick chain is committed to restoring this task's
+    /// registers); DISARMED only at the task's own FIRST INSTRUCTIONS
+    /// (schedule_tail for newborns/kthreads, the resumed __schedule tail
+    /// in context_switch's post-call code for regular resumes, and the
+    /// affirm-then-abort repair in x86_switch_abort). Encoding:
+    /// high 16 bits = magic 0x5253 ("RS"), low 48 bits = jiffies at arm
+    /// time. A task whose arm word is still set while it is demonstrably
+    /// not executing = the resume was issued and NEVER delivered — the
+    /// exact window prodhunt2's boot8 convicted (affirmed LIVE,
+    /// ret_from_fork never ran) and the per-CPU PENDING_RESUME slot
+    /// cannot see (it is cleared/overwritten by unrelated later switches
+    /// on the picking CPU, so a stale clear there proves nothing about
+    /// per-task delivery). Stores are relaxed — the word is a
+    /// diagnostic, and the arm→disarm pair already sits inside the
+    /// switch path's existing ordering.
+    pub ti_resume_arm: core::sync::atomic::AtomicU64,
+
     /// R11 (oh-launch round 11, the terminal-release window): set ONLY
     /// when this task's FINAL context switch-out has really completed —
     /// written at the SWITCHING_OUT retire sites (sched.rs) in the
@@ -1796,6 +1816,7 @@ impl Task {
             ti_on_cpu: core::sync::atomic::AtomicBool::new(false),
             running_on_cpu: core::sync::atomic::AtomicI32::new(-1),
             ti_pick_state: core::sync::atomic::AtomicU32::new(PICK_PICKED),
+            ti_resume_arm: core::sync::atomic::AtomicU64::new(0),
             terminal_switch_done: core::sync::atomic::AtomicBool::new(false),
             terminal_pacing: core::sync::atomic::AtomicBool::new(false),
             journal_handle: core::cell::Cell::new(core::ptr::null_mut()),
@@ -3796,6 +3817,45 @@ impl Task {
             ),
             Ok(_)
         )
+    }
+
+    // ===================================================================
+    // resume-hunt: per-task resume-delivery execution truth.
+    // ===================================================================
+
+    /// Magic in the top 16 bits of [`Task::ti_resume_arm`] ("RS").
+    pub const RESUME_ARM_MAGIC: u64 = 0x5253;
+
+    /// True when the arm word is set (magic matches) — the resume was
+    /// issued at the affirm site and this task's first instruction has
+    /// NOT yet executed (or ever did).
+    #[inline]
+    pub fn resume_armed(&self) -> bool {
+        (self.ti_resume_arm.load(core::sync::atomic::Ordering::Relaxed) >> 48)
+            == Self::RESUME_ARM_MAGIC
+    }
+
+    /// Raw arm word (decode: high 16 = magic, low 48 = jiffies at arm).
+    #[inline]
+    pub fn resume_arm_word(&self) -> u64 {
+        self.ti_resume_arm.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// ARM (affirm site): the pick chain is committed to restoring this
+    /// task's registers. See the field doc.
+    #[inline]
+    pub fn resume_arm_set(&self) {
+        let v = (Self::RESUME_ARM_MAGIC << 48)
+            | (crate::drivers::timer::get_jiffies() & 0xFFFF_FFFF_FFFF);
+        self.ti_resume_arm.store(v, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// DISARM (execution truth: this task's first instructions are
+    /// running — schedule_tail / the resumed __schedule tail / the
+    /// abort repair). Idempotent.
+    #[inline]
+    pub fn resume_arm_clear(&self) {
+        self.ti_resume_arm.store(0, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// R65-pick (probe-slow): dual-bit ownership test for the class picks,

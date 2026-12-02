@@ -1966,3 +1966,10 @@ pub(crate) use crate::arch::arch_floor::x86_64::trap::ret_from_fork_kernel;
 // trampoline — no wrapper; this re-export keeps the original
 // path and fn identity).
 pub(crate) use crate::arch::arch_floor::x86_64::trap::ret_from_fork;
+
+/// resume-hunt: read the RSP0-stack-owner ledger for `cpu` (the gate-free
+/// truth source for the syscall-entry CURRENT-LIE check; written only by
+/// x86_update_rsp0).
+pub fn rsp0_task_of(cpu: usize) -> u64 {
+    crate::arch::arch_floor::x86_64::trap::rsp0_task_of(cpu)
+}

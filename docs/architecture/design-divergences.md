@@ -1566,9 +1566,93 @@ price, the honest no-mcount trade. Per-task graph/kretprobe instances are
 bounded 6 deep; deeper nesting degrades to entry-only capture with the
 return address untouched. Guard: the in-kernel kprobe_active suite group.
 
+## D-35: Cross-NMI hard-lockup watchdog — ICR delivery-mode-NMI IPIs instead of PMU-counter PMIs (nmi-watch lane, debug-alignment GAP 1)
+
+**Design.** The reference arms a per-CPU perf counter at watchdog_thresh/2;
+its overflow raises a PMI delivered as NMI through LVT PERFCNT, and the
+NMI handler on the SAME CPU compares serviced-interrupt progress across
+consecutive samples (kernel/watchdog.c + kernel/events/watchdog.c). Rux
+has no PMU wiring (crate::perf is software-tick based; guest PMU emulation
+is hypervisor-flag dependent), so the NMI source is the LAPIC ICR
+delivery-mode-NMI IPI (apic::send_nmi, delivery mode 100b, vector 2 —
+KVM delivers it to the guest IDT NMI gate; smoke-tested first:
+`NMI-SMOKE: DELIVERED` on both the self-IPI and the cross-CPU path,
+run/nmi-smoke.log). The watchdog is therefore CROSS-CPU: every CPU hosts
+a pinned nmiwd/N sender (the reference watchdog/N shape) that wakes every
+watchdog_thresh/2 and NMIs every other started CPU; each CPU's vector-2
+handler (stub_nmi, trap.S) snapshots its serviced-tick count, and two
+consecutive NMIs with a frozen count equal the reference's
+is_hardlockup predicate.
+
+**Advantage.** The one property the tree lacked is now real: a
+non-maskable interrupt is the ONLY in-guest witness of a CPU spinning
+with IRQs off — the OH boot wedge class where the REMOTE-BT IRQ_WORK
+IPI always ended TIMEOUT with zero evidence. The splat prints the
+interrupted context's FULL register set + symbolized kernel chain from
+NMI context, rate-limited once per episode, with the interrupted task
+named — the exact evidence REMOTE-BT could never produce. Measured
+acceptance drill (x86_64 KVM q35 SMP2, hardlockup=1): soft lockup at
+10 s with REMOTE-BT TIMEOUT, then `BUG: hard lockup - CPU#1 stuck for
+15s!` with EFLAGS 0x46 (IF=0), RIP inside
+rux::debug::hardlockup::drill_hog_fn, full GPR rows and the
+interrupted-context chain; exactly one splat across the 90 s wedge; the
+wedge released and the boot continued clean.
+
+**Compatibility evidence.** /proc/sys/kernel/nmi_watchdog carries the
+reference name/semantics (0/1, default on = the reference default;
+coupled to watchdog + watchdog_thresh live). Delivery smoke + IF=0
+drill + masked-timer negative control (softlockupdrill=1: occasional
+re-armed ticks count as servicing progress — the detector correctly
+stays silent) on KVM; triple-arch builds green (the module is x86_64
+only); no new panic/OOM classes across the drill boots.
+
+**Known cost (honest gap).** No local NMI source exists, so coverage
+is "as long as one CPU keeps servicing its timers": a machine whose
+EVERY CPU wedges simultaneously, or a single-CPU machine, has no NMI
+sender left — the reference's local PMU would still fire there. The
+sender sleeps at most 1.8 s (census-safe) with a per-target rate gate
+of one NMI per target per watchdog_thresh/2: at the default 10 s
+threshold that is 0.2 NMIs/s per target — negligible against the
+perf-gate IRQ/IPI bands, and each handler body is ~a dozen relaxed
+atomic accesses. Guard: nmi_diag=1 census (per-pass NMI receive/streak
+counters), the rux:hardlockup tracepoint, and the two drills
+(hardlockup=1, softlockupdrill=1) as standing boot-time proofs.
+
+## D-36: No architectural NMI on riscv64/aarch64 — the hard-lockup gap is documented, not faked (nmi-watch lane)
+
+**Design.** riscv64 (SBI/PLIC machine) and aarch64 (GICv3) have no
+architectural NMI class Rux could arm: there is no delivery mode that
+ignores the interrupt-enable state, and no PMU-overflow-as-NMI wiring
+exists on this tree for either port. The NMI hard-lockup detector is
+therefore compiled ONLY for x86_64 (#[cfg(feature = "x86_64")]);
+/proc/sys/kernel/nmi_watchdog reads 0 on those arches and writes are
+accepted but inert. The soft-lockup and hung-task detectors remain the
+watchdogs there — unchanged from before this lane.
+
+**Advantage.** Honesty over theater: the obvious "cheap" substitutes
+(a per-CPU timer at thresh/2 that checks the same timestamps, or an SMI
+class shim) are NOT non-maskable — on the exact wedge class they exist
+to catch (IF=0 spins) they never fire, so they would ship a detector
+that is silent precisely when it matters, dressed up with a reference
+shaped name. The divergence is stated instead: on riscv64/aarch64 an
+IF=0 wedge is still invisible to every in-guest observer (REMOTE-BT
+timeout is then the evidence, as it has been).
+
+**Compatibility evidence.** No user-visible interface changed on those
+arches (nmi_watchdog reads 0; watchdog/watchdog_thresh/hung_task_*
+keep their existing behavior); PLATFORM=aarch64 make build rc=0 and
+the riscv64 default build + suite are part of this lane's gates.
+
+**Known cost.** The hard-lockup detection gap on riscv64/aarch64
+remains open until an NMI-class source exists (RISC-V: the RNMI
+extension is not implemented in QEMU virt; aarch64: no nIRQ/FIQ
+non-maskable wiring). Revisit when the platforms grow one; the
+detector's capture side (full PtRegs from an interrupt frame) is
+arch-generic-ready via the same REMOTE-BT extension.
+
 ---
 
-## D-35: SMP trampoline consume-ack (callin at the trampoline itself)
+## D-37: SMP trampoline consume-ack (callin at the trampoline itself)
 
 **Design.** The AP bring-up's shared scratch (TRAMP_CPU/TRAMP_STACK/
 TRAMP_GSBASE/TRAMP_ENTRY at phys 0x8000, poked per AP by the BSP) is
@@ -1612,3 +1696,4 @@ divergence list — never observed.
 **Guard.** The per-AP entry forensics line is the standing gate: any
 future boot with `bootslot != cpu` (or `bootslot=-`) at ap_entry is a
 regression of this invariant, independent of whether a panic follows.
+

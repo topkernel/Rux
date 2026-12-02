@@ -784,6 +784,10 @@ impl<'a> InodeAllocator<'a> {
 
                 // Update group descriptor (decrement free inode count)
                 self.update_group_desc_free_inodes(group_idx as u64, free_inodes - 1)?;
+                // Grow the group's initialized inode-table region when the
+                // claim crosses its boundary (reference
+                // ext4_mark_inode_used).
+                self.maintain_itable_unused(group_idx as u64, inode_offset, true)?;
 
                 // Update superblock (decrement free inode count)
                 self.update_superblock_free_inodes(-1)?;
@@ -838,9 +842,9 @@ impl<'a> InodeAllocator<'a> {
 
             // Update group descriptor (increment free inode count)
             self.update_group_desc_free_inodes(group_idx, free_inodes + 1)?;
-            // R109: keep bg_itable_unused consistent with the bitmap
-            // (e2fsck validates it; see refresh_bg_itable_unused).
-            let _ = self.refresh_bg_itable_unused(group_idx);
+            // Extend the group's uninitialized tail when the freed inode
+            // sits at/into it (reference ext4_free_inode).
+            self.maintain_itable_unused(group_idx, inode_offset as u64, false);
 
             // Update superblock (increment free inode count)
             self.update_superblock_free_inodes(1)?;
@@ -929,81 +933,67 @@ impl<'a> InodeAllocator<'a> {
         })
     }
 
-    /// R109 (metadata_csum interop): refresh bg_itable_unused from the
-    /// group's inode bitmap. e2fsck validates this field as
-    /// `inodes_per_group - popcount(inode bitmap)` (measured: the -fy
-    /// repair wrote exactly that; the pristine ships it consistent). Our
-    /// allocator never touched it, so a mkfs'd image kept its initial
-    /// value while the kernel allocated thousands of inodes — e2fsck's
-    /// pass 0 flags "unused inode count invalid", and the -fy cascade
-    /// then treats every kernel-allocated inode past the stale boundary
-    /// as garbage and CLEARS it (2404 inodes on the fv6 image, all live
-    /// files). Called after every inode alloc (namei ext4_new_inode)
-    /// and free (free_inode). Durability-deferred like the other GD
-    /// counters (order-unconstrained; a crash window here is the same
-    /// e2fsck class as the free counters, never a data hazard).
-    pub fn refresh_bg_itable_unused(&self, group_idx: u64) -> Result<(), i32> {
-        let inodes_per_group = self.fs.inodes_per_group as u64;
-        let bitmap_block = {
+    /// On-disk offsets (ext4-corrupt lane, family a): unused_lo at 0x1C,
+    /// unused_hi at 0x32 — the reference layout puts the u16 hi counters
+    /// at 0x2C/0x2E/0x30/0x32, and an earlier version of this maintenance
+    /// zeroed 0x3A "as the hi half", erasing the just-sealed inode-bitmap
+    /// checksum hi word on every alloc/free (e2fsck "group N inode bitmap
+    /// does not match checksum"). Do not widen the writes past 0x32.
+    /// bg_itable_unused maintenance, reference ext4_mark_inode_used /
+    /// ext4_free_inode tails (fs/ext4/ialloc.c): the group descriptor's
+    /// lazy-init count tracks the initialized head of the inode table.
+    /// Allocation at/into the uninit region grows it (itable_unused =
+    /// ipg - bit - 1); a free at/into the tail extends it (itable_unused
+    /// = ipg - bit). No table zeroing here, same as the reference's own
+    /// allocation path: mkfs leaves the table zeroed (INODE_ZEROED) and
+    /// every claimed inode is fully initialized by its creator. Without
+    /// this, e2fsck pass 2 flags every dirent whose inode sits past the
+    /// stale boundary ("inode is in the unused region of the inode
+    /// table") — no allocation path maintained it (an earlier popcount
+    /// refresh computed the boundary from total used bits, which churn
+    /// holes shrink without moving the real boundary; the incremental
+    /// rule replaced it).
+    ///
+    /// `rel_index` is the group-relative 0-based bit; `allocating` picks
+    /// the reference's allocation-side vs free-side rule.
+    pub(crate) fn maintain_itable_unused(&self, group_idx: u64, rel_index: u64, allocating: bool) -> Result<(), i32> {
+        let ipg = self.fs.inodes_per_group as u64;
+        let cur = {
             let group_descs = self.fs.group_descs.lock();
-            if group_idx >= group_descs.len() as u64 {
-                return Err(errno::Errno::InvalidArgument.as_neg_i32());
-            }
             let gd = &group_descs[group_idx as usize];
-            (gd.bg_inode_bitmap_lo as u64) | ((gd.bg_inode_bitmap_hi as u64) << 32)
+            (gd.bg_itable_unused_lo as u64) | ((gd.bg_itable_unused_hi as u64) << 16)
         };
-        // Popcount the used range of the bitmap (ipg bits, rounded up to
-        // bytes — 8192/8 = 1024 for the OH geometry).
-        let nbits = inodes_per_group as usize;
-        let nbytes = nbits.div_ceil(8);
-        let used = {
-            // SAFETY: bread returns a valid BufferHead; the read range is
-            // the bitmap block's first nbytes bytes.
-            {
-                let bh = bio::bread(self.fs.device, bitmap_block)
-                    .ok_or(errno::Errno::IOError.as_neg_i32())?;
-                let data = crate::fs::edges::bh_data(bh);
-                let used: u32 = data[..nbytes.min(data.len())]
-                    .iter()
-                    .map(|b| b.count_ones())
-                    .sum();
-                bio::brelse(bh);
-                used
+        let new_unused = if allocating {
+            // bit >= ipg - unused  ->  unused = ipg - bit - 1
+            let free_boundary = ipg - cur;
+            if rel_index < free_boundary {
+                return Ok(());
             }
+            ipg - rel_index - 1
+        } else {
+            // ino > ipg - unused  ->  unused = ipg - ino
+            let free_boundary = ipg - cur;
+            if rel_index <= free_boundary {
+                return Ok(());
+            }
+            ipg - rel_index
         };
-        let unused = (inodes_per_group - used as u64) as u16;
-
         // In-memory copy first (subsequent reads use it).
         {
             let mut group_descs = self.fs.group_descs.lock();
-            group_descs[group_idx as usize].bg_itable_unused_lo = unused;
+            group_descs[group_idx as usize].bg_itable_unused_lo = new_unused as u16;
             group_descs[group_idx as usize].bg_itable_unused_hi = 0;
         }
-
-        // On-disk descriptor: bg_itable_unused_lo at slot offset 0x1C,
-        // bg_itable_unused_hi at 0x32 (desc_size >= 64), csum re-sealed.
-        // Offset fix (ext4-corrupt lane, family a): the reference layout
-        // (linux-6.6 fs/ext4/ext4.h struct ext4_group_desc) puts the
-        // 64-bit tail's u32 hi pointers at 0x20/0x24/0x28, the u16 hi
-        // counters at 0x2C/0x2E/0x30/0x32 — so bg_itable_unused_hi is
-        // 0x32 and 0x3A is bg_inode_bitmap_csum_hi. This write used to
-        // zero 0x3A "as the hi half of unused", erasing the just-sealed
-        // inode-bitmap checksum hi word on EVERY inode alloc/free (the
-        // mark_inode_used/free_inode seal runs first, then this refresh
-        // undid half of it). e2fsck compares the full 32-bit csum with
-        // desc_size >= 64 and failed every cooked image with "group N
-        // inode bitmap does not match checksum" (c8 evidence: stored
-        // hi=0 vs calc hi=0x0649, lo matched — the zeroing signature).
+        // On-disk descriptor: bg_itable_unused_lo at 0x1C, hi at 0x32
+        // (the deferred edge owns dirty+journal).
         let group_desc_size = self.fs.desc_size as usize;
         let group_desc_start_block = if self.fs.block_size == 1024 { 2 } else { 1 };
         let desc_per_block = self.fs.block_size as u64 / group_desc_size as u64;
         let desc_block = group_desc_start_block + (group_idx / desc_per_block);
         let desc_offset = ((group_idx % desc_per_block) as usize) * group_desc_size;
-        // The writes below are in-bounds of the descriptor slot; the
-        // deferred edge owns dirty+journal (F4-R2 class).
         bio::with_block_deferred_mut(self.fs.device, desc_block, |data, _| {
             if desc_offset + 0x1E <= data.len() {
-                crate::safety::bytes::write_at::<u16>(data, desc_offset + 0x1C, unused);
+                crate::safety::bytes::write_at::<u16>(data, desc_offset + 0x1C, new_unused as u16);
             }
             if group_desc_size >= 64 && desc_offset + 0x34 <= data.len() {
                 crate::safety::bytes::write_at::<u16>(data, desc_offset + 0x32, 0);

@@ -20,6 +20,41 @@
 // then the collected scatter (per-source-file modules; INV-ARCH-*)
 // ===========================================================================
 
+/// faaround verdict cache (release-gate consolidation, audit item G5:
+/// cmdline::get_param walks the whole cmdline string and allocates a
+/// String PER CALL — never on the page-fault path). Verdict values:
+/// 0 = unresolved, 1 = disabled (faaround=0), 2 = enabled (the
+/// default, absent or any other value). The first fault can fire
+/// BEFORE cmdline::init: an unresolved verdict takes the enabled
+/// default (the toggle only ever disables) and the cache stays
+/// unresolved so the real answer is taken once the cmdline exists.
+/// Same discipline as the trap path's KP_ARMED verdict cache.
+static FAAROUND_VERDICT: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+/// One resolved faaround verdict for both call sites (the
+/// fault-around window fn and the fault dispatch condition).
+pub(crate) fn faaround_enabled() -> bool {
+    match FAAROUND_VERDICT.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            match crate::cmdline::get_cmdline() {
+                // cmdline not parsed yet: enabled default, stay unresolved.
+                None => true,
+                Some(_) => {
+                    let v = match crate::cmdline::get_param("faaround") {
+                        Some(ref s) if s == "0" => 1u8,
+                        _ => 2u8,
+                    };
+                    FAAROUND_VERDICT.store(v, core::sync::atomic::Ordering::Relaxed);
+                    v == 2
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "riscv64")]
 pub mod riscv64 {
     // ---------------------------------------------------------------------------
@@ -246,6 +281,15 @@ pub mod riscv64 {
             // pick targets) — the one register/stack switch edge.
             { unsafe { __switch_to(prev, next) } };
 
+            // resume-hunt: EXECUTION-TRUTH disarm (regular resume, riscv64
+            // twin of the x86 resumed-tail site). The __switch_to return
+            // landed HERE in the resumed task's own continuation; the
+            // newborn path bypasses this tail and disarms at
+            // schedule_tail instead.
+            if let Some(cur) = crate::sched::current() {
+                cur.resume_arm_clear();
+            }
+
             // Restore the incoming task's FPU state (review ARCH-H1). tp and the
             // per-CPU current now refer to `next`; locals above are invalid, so
             // resolve the task via sched::current(). Without this, every task
@@ -255,10 +299,10 @@ pub mod riscv64 {
             if let Some(cur) = crate::sched::current() {
                 // cur is the task now running on this hart.
                 // SAFETY: cur is the task now running on this hart.
-                
+
                     cur.thread_mut().restore_fpu();
                     cur.thread_mut().restore_vstate();
-                
+
             }
         }
 
@@ -1183,7 +1227,13 @@ pub mod riscv64 {
                 // Each node was allocated via Box::new and is valid. The sender is
                 // spin-waiting on done, so the Box is not freed until after we store true.
                 {
-                    let csd = node as *mut CallSingleData;
+                    // F3 sweep (2026-12-02): the embedded node is NOT the
+                    // first field — recover the container with the
+                    // computed offset (the offset_of! call reflects the
+                    // actual repr(Rust) layout, so a field reorder cannot
+                    // bias the pointer).
+                    let list_off = core::mem::offset_of!(CallSingleData, list);
+                    let csd = unsafe { (node as *mut u8).sub(list_off) as *mut CallSingleData };
                     let next = unsafe { (*node).next };
                     let f = unsafe { (*csd).func };
                     let arg = unsafe { (*csd).info };
@@ -2844,6 +2894,11 @@ pub mod riscv64 {
                     puthex(fault_addr);
                     putfrag(b" epc=0x");
                     puthex(regs.epc);
+                    // panic-chain lane: the faulting pc SELF-NAMES (the
+                    // allocation-free ksyms resolution; x86_64 twin parity).
+                    putfrag(b" [");
+                    crate::debug::backtrace::write_sym_raw(&mut |b: u8| putb(b), regs.epc);
+                    putb(b']');
                     putfrag(b" ra=0x");
                     puthex(regs.ra);
                     putfrag(b" sp=0x");
@@ -2882,6 +2937,21 @@ pub mod riscv64 {
                             if i % 4 == 3 { putb(b'\n'); }
                         }
                         if 24 % 4 != 0 { putb(b'\n'); }
+                        // panic-chain lane (x86_64 twin parity): the
+                        // INTERRUPTED context's validated symbolized frame
+                        // chain, from the pt_regs s0. THE reliable walk —
+                        // fp plausibility-gated, every ra must be kernel
+                        // text resolving in ksyms, first unresolved frame
+                        // prints "?" and the walk stops. This is what the
+                        // riscv panic scenes never had (the old path
+                        // printed 24 raw stack words and zero named
+                        // callers — every case switched to x86 or gdb).
+                        putfrag(b"kp-frame (validated):\n");
+                        crate::debug::backtrace::print_chain_raw(
+                            regs.s0,
+                            16,
+                            &mut |b: u8| putb(b),
+                        );
                     } else {
                         putfrag(b"trap: user-sp (not dumped)\n");
                     }
@@ -8850,6 +8920,7 @@ pub mod riscv64 {
             /// RSS-counted exactly like an individually faulted page (the Anonymous
             /// arm of the single-page path above). `faaround=0` on the kernel
             /// cmdline disables the whole mechanism.
+
             pub(crate) fn anon_faultaround_forward(
                 addr_space: &AddressSpace,
                 root_ppn: u64,
@@ -8858,7 +8929,7 @@ pub mod riscv64 {
                 pte_flags: u64,
             )  {
 
-                if crate::cmdline::get_param("faaround").map(|v| v == "0").unwrap_or(false) {
+                if !crate::arch::arch_floor::faaround_enabled() {
                     return;
                 }
                 let window_end = (from_page + ANON_FAULTAROUND_PAGES * PAGE_SIZE_USIZE).min(vma_end);
@@ -10390,6 +10461,18 @@ pub mod x86_64 {
             // (the SWITCHIN-DEAD arm aborts after a successful affirm —
             // its pending marker must retire with the pick).
             crate::sched::sched::pending_resume_clear(cpu);
+            // resume-hunt: the SWITCHIN-DEAD arm can abort AFTER a
+            // successful affirm — next's execution-truth arm must retire
+            // with the aborted pick too (the resume will never be
+            // delivered by this chain; the task stays unpicked until
+            // re-picked, which re-arms through the publish twin).
+            if !next.is_null() {
+                // SAFETY: the asm/early-check callers pass the two pick
+                // targets (same liveness proof as the borrow above).
+                if let Some(n) = crate::process::task_ref::TaskBorrow::from_raw(next) {
+                    n.resume_arm_clear();
+                }
+            }
             crate::sched::sched::republish_current_after_abort(cpu, prev.as_ptr());
             crate::sched::sched::r56_report_switch_abort(cpu, prev.pid());
 
@@ -10617,6 +10700,20 @@ pub mod x86_64 {
             // pick targets) — the one register/stack switch edge.
             { unsafe { __switch_to(prev, next) } };
 
+            // resume-hunt: EXECUTION-TRUTH disarm (regular resume). The
+            // ret from __switch_to landed HERE for every non-newborn
+            // switch-in — this frame is the resumed task's own
+            // continuation (current == next after a successful switch;
+            // == prev on the abort path, whose arm word was already
+            // cleared or never set). A task whose arm word survives this
+            // point never had its resume delivered.
+            {
+                let cur = crate::sched::current();
+                if let Some(c) = cur {
+                    c.resume_arm_clear();
+                }
+            }
+
             // cctx: the incoming task closes the asm bracket parked by the
             // outgoing task on this CPU (IRQs stayed off across the switch).
             {
@@ -10690,6 +10787,21 @@ pub mod x86_64 {
                 Some(t) => t.get_kernel_stack().map_or(0, |p| p as u64),
                 None => 0,
             };
+            // resume-hunt: the RSP0-STACK OWNER ledger. Every syscall
+            // entry frame is pushed on TSS.rsp0 — THIS task's stack — so
+            // the frame-vs-slot comparison in syscall_handler has a
+            // gate-free truth source: the task rsp0 names. Updated here
+            // (the only rsp0 writer on the switch path), read-only
+            // elsewhere. The abort path never touches rsp0 (the
+            // .Lswitch_abort branch precedes this call), so the pair
+            // {slot, rsp0_task} stays consistent across aborted switches
+            // too — a divergence at syscall entry is a lying current.
+            {
+                let cpu = crate::arch::cpu_id() as usize;
+                if cpu < crate::config::MAX_CPUS {
+                    crate::arch::arch_floor::x86_64::trap::RSP0_TASK[cpu].store(task.as_ref().map(|t| t.as_ptr() as u64).unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
+                }
+            }
             // Kernel stacks live in the kernel heap region of the direct map
             // (VIRTUAL 0xffff8880_40000000 — the physical 0x40000000 base plus
             // the linear-map prefix), sized by KERNEL_HEAP_SIZE (512MB for the
@@ -10831,6 +10943,16 @@ pub mod x86_64 {
                     // 1 Hz pending-resume watchdog convicts a chain that
                     // never finishes — the boot8 fork-resume-loss face).
                     crate::sched::sched::pending_resume_set(cpu as usize, next.pid());
+                    // resume-hunt: per-task EXECUTION-TRUTH arm. From here
+                    // the asm is committed to restoring next's registers;
+                    // the word retires ONLY when next's own first
+                    // instructions run (schedule_tail / the resumed
+                    // __schedule tail) or at the abort repair. Unlike the
+                    // per-CPU PENDING_RESUME slot this survives later
+                    // switches on this CPU — a child affirmed here whose
+                    // ret_from_fork never ran stays armed forever, which
+                    // is exactly the boot8 face (see resume_arm_watchdog).
+                    next.resume_arm_set();
                 }
             }
             crate::arch::smp::set_current_task_ptr(
@@ -11777,6 +11899,21 @@ pub mod x86_64 {
         /// spinner, softlockup detector): no locks, no jiffies, no allocation —
         /// the bounded wait is a pure spin over relaxed loads. Returns true
         /// when the target answered, false on timeout / not-inflight.
+        /// The captured full register image (see the INV-ARCH-IPI-25 note
+        /// in remote_bt_self). One slot per CPU; valid after that CPU's
+        /// BT_DONE sequence advance.
+        pub(crate) static mut BT_REGS: [crate::arch::x86_64::pt_regs::PtRegs; MAX_CPUS] =
+            [const { crate::arch::x86_64::pt_regs::PtRegs::new() }; MAX_CPUS];
+
+        /// resume-hunt: the interrupted context's CR3 (address-space
+        /// root) captured alongside BT_REGS. The kill-time CHBRACKET
+        /// compares it with the frozen victim's own mm root: a mismatch
+        /// means the cpu was executing the victim's slot with a FOREIGN
+        /// address space (the alias face), a match means the victim's
+        /// own program was genuinely running.
+        pub(crate) static BT_CR3: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+            [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+
         pub fn remote_backtrace(target: usize, why: &str) -> bool  {
 
             if target >= MAX_CPUS || !crate::arch::smp::cpu_started(target) {
@@ -11841,8 +11978,9 @@ pub mod x86_64 {
                 let cname = core::str::from_utf8(&cbuf[..cl]).unwrap_or("?");
                 let _ = core::fmt::Write::write_fmt(
                     &mut w,
-                    format_args!("REMOTE-BT[{}] cpu={} task={}({}) rip={:#x} rsp={:#x} rbp={:#x}\n",
-                        why, target, pid, cname, rip, rsp, rbp),
+                    format_args!("REMOTE-BT[{}] cpu={} task={}({}) rip={:#x} rsp={:#x} rbp={:#x} cr3_ppn={:#x}\n",
+                        why, target, pid, cname, rip, rsp, rbp,
+                        BT_CR3[target].load(Ordering::Relaxed) >> 12),
                 );
             }
             if rbp == 0 {
@@ -11855,6 +11993,27 @@ pub mod x86_64 {
                     &mut w,
                     format_args!("REMOTE-BT  #{:02} {:#x}\n", i, a),
                 );
+            }
+            // INV-ARCH-IPI-25 read side (nmi-watch, GAP 2): the target
+            // interrupted BEFORE this IPI was serviced — its entry frame is
+            // a complete register image of the stuck context. Print it in
+            // the reference show_regs layout plus a symbolized chain (the
+            // softlockup report's register parity; the IF=0 wedge class
+            // never gets here — TIMEOUT above — and is the NMI hard-lockup
+            // detector's job, debug/hardlockup.rs). Format_symbol allocates;
+            // this runs on the (healthy) observer's tick where allocation
+            // is legal — same context the oops path prints in.
+            {
+                let snap = &raw const BT_REGS;
+                let r: &crate::arch::x86_64::pt_regs::PtRegs = unsafe { &(*snap)[target] };
+                crate::arch::x86_64::trap::oops_show_regs(&mut w, r);
+                for i in 0..n.min(REMOTE_BT_MAX_FRAMES) {
+                    let a = BT_FRAMES[base + i].load(Ordering::Relaxed);
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut w,
+                        format_args!("  #{:02} {:#x} {}\n", i, a, crate::debug::ksyms::format_symbol(a)),
+                    );
+                }
             }
             BT_INFLIGHT.store(false, Ordering::Release);
             true
@@ -11877,39 +12036,56 @@ pub mod x86_64 {
             }
             BT_RIP[cpu].store(regs.rip, Ordering::Relaxed);
             BT_RSP[cpu].store(regs.rsp, Ordering::Relaxed);
+            // resume-hunt: interrupted context's address-space root.
+            BT_CR3[cpu].store(
+                crate::arch::x86_64::cpu::read_cr3(),
+                Ordering::Relaxed,
+            );
             let mut n: u32 = 0;
             if regs.kernel_mode() {
                 BT_RBP[cpu].store(regs.rbp, Ordering::Relaxed);
-                // Frame-pointer walk from the interrupted rbp — the same
-                // validation discipline as debug::backtrace::walk_stack_trace
-                // (8-aligned, kernel range, strictly ascending, sane gap), but
-                // starting from the INTERRUPTED frame so the walk is the live
-                // chain of whatever the CPU was executing, not this handler's.
-                let mut fp = regs.rbp;
-                while n < REMOTE_BT_MAX_FRAMES as u32 {
-                    if fp == 0 || fp % 8 != 0 || fp < 0x8000_0000 {
-                        break;
+                // Frame-pointer walk from the interrupted rbp — now THE
+                // shared validated engine (debug::backtrace::
+                // walk_frames_validated): fp readable/aligned/ascending,
+                // ra kernel text + ksyms-resolved, mark-and-stop. Same
+                // contract as the splat paths (panic-chain lane: one
+                // implementation, no per-path divergent walkers), starting
+                // from the INTERRUPTED frame so the walk is the live chain
+                // of whatever the CPU was executing, not this handler's.
+                // Allocation-free and lock-free — IRQ_WORK context.
+                let mut chain = [const {
+                    crate::debug::backtrace::ChainFrame {
+                        ra: 0,
+                        fp: 0,
+                        resolved: false,
                     }
-                    // SAFETY: fp validated above (aligned, kernel range); the
-                    // two frame-word reads are the standard unwind operation on
-                    // a live kernel stack.
-                    let (ret, next) = {
-                        unsafe {
-                        (*((fp + 8) as *const u64), *(fp as *const u64))
-                        }
-                    };
+                }; REMOTE_BT_MAX_FRAMES];
+                let got = crate::debug::backtrace::walk_frames_validated(regs.rbp, &mut chain);
+                while n < got as u32 {
+                    let ret = chain[n as usize].ra;
                     if ret == 0 {
                         break;
                     }
                     BT_FRAMES[cpu * REMOTE_BT_MAX_FRAMES + n as usize].store(ret, Ordering::Relaxed);
                     n += 1;
-                    if next <= fp || next - fp > 0x4000 {
-                        break;
-                    }
-                    fp = next;
                 }
             } else {
                 BT_RBP[cpu].store(0, Ordering::Relaxed);
+            }
+            // INV-ARCH-IPI-25 (nmi-watch lane, debug-alignment GAP 2): the
+            // full interrupted-context register image. The IRQ_WORK entry
+            // frame IS a complete PtRegs of whatever the target CPU was
+            // executing — the exact capture the reference's show_regs parity
+            // needs. Copied BEFORE the BT_DONE publish (Release) so the
+            // requester reads it only after observing BT_DONE (Acquire):
+            // the same message-passing sequencing the atomic slots above
+            // use; the raw-pointer interior access is the static-mut shape,
+            // the ownership argument is the publish/ordering pair.
+            {
+                let slot = &raw mut BT_REGS;
+                unsafe {
+                (*slot)[cpu] = *regs;
+                }
             }
             BT_NFRAMES[cpu].store(n, Ordering::Relaxed);
             // Publish AFTER all slots (Release; pairs with the requester's
@@ -13306,6 +13482,17 @@ pub mod x86_64 {
                         crate::console::uart_putc_raw(b);
                     }
                     kp_put_hex(regs.rip);
+                    // panic-chain lane: the faulting pc SELF-NAMES — the
+                    // ksyms resolution is allocation-free (write_sym_raw),
+                    // so the raw-uart report carries the symbol the gdb
+                    // DWARF walk used to be needed for.
+                    for &b in b" [" {
+                        crate::console::uart_putc_raw(b);
+                    }
+                    crate::debug::backtrace::write_sym_raw(&mut |b: u8| crate::console::uart_putc_raw(b), regs.rip);
+                    for &b in b"]" {
+                        crate::console::uart_putc_raw(b);
+                    }
                     for &b in b" rsp=0x" {
                         crate::console::uart_putc_raw(b);
                     }
@@ -13347,33 +13534,27 @@ pub mod x86_64 {
                         kp_put_hex(v);
                         crate::console::uart_putc_raw(b'\n');
                     }
-                    // Frame-pointer walk: [rbp] = next rbp, [rbp+8] = return
-                    // address. Stops at the stack top or the first bogus frame.
-                    let stack_top = (regs.rsp | 0x3fff) + 1;
-                    let mut rbp = regs.rbp;
-                    for _ in 0..10 {
-                        if rbp & 7 != 0 || rbp + 16 >= stack_top || rbp < regs.rsp {
-                            break;
-                        }
-                        // SAFETY: bounds-checked reads of the current kernel stack.
-                        let (next, ret) = {
-                            unsafe {
-                            (
-                                core::ptr::read_volatile(rbp as *const u64),
-                                core::ptr::read_volatile((rbp + 8) as *const u64),
-                            )
-                            }
-                        };
-                        for &b in b"kp-frame " {
-                            crate::console::uart_putc_raw(b);
-                        }
-                        kp_put_hex(ret);
-                        crate::console::uart_putc_raw(b'\n');
-                        if next <= rbp || next >= stack_top {
-                            break;
-                        }
-                        rbp = next;
+                    // Frame-pointer walk — THE validated symbolized walker
+                    // (debug::backtrace::print_chain_raw): each frame's fp
+                    // is plausibility-gated (readable kernel memory,
+                    // aligned, strictly ascending) and each return address
+                    // must sit in kernel text AND resolve in the ksyms
+                    // table, else the frame prints as "?" and the walk
+                    // stops. Starts at the INTERRUPTED frame's rbp from the
+                    // pt_regs — the faulting function's own caller chain,
+                    // not this printer's. Allocation-free (ksyms::lookup +
+                    // manual hex): legal on this raw-uart path where the
+                    // heap may be the thing that just died. Replaces the
+                    // old 10-iteration raw-hex kp-frame loop (which named
+                    // nothing in-boot and forced every crash to gdb).
+                    for &b in b"kp-frame (validated):\n" {
+                        crate::console::uart_putc_raw(b);
                     }
+                    crate::debug::backtrace::print_chain_raw(
+                        regs.rbp,
+                        16,
+                        &mut |b: u8| crate::console::uart_putc_raw(b),
+                    );
                     // Forensic ring tail: the last 12 completed syscalls before
                     // the crash (pid/nr/a0/ret), oldest first. Identifies the
                     // in-flight syscall for interrupt-time crashes. The ring is
@@ -14708,8 +14889,11 @@ pub mod x86_64 {
             // 2. Scheduler tick
             crate::sched::scheduler_tick();
 
-            // 3. Check for soft lockups
-            crate::debug::softlockup::check();
+            // 3. Check for soft lockups — carrying THIS tick's interrupted
+            //    frame (GAP 2, nmi-watch): when the check names this CPU,
+            //    the frame IS the stuck context's register image (the
+            //    reference's show_regs(regs) mechanism).
+            crate::debug::softlockup::check_intr(regs);
 
             // 4. Reschedule if needed (the trap-exit asm path owns the user-mode
             //    preemption; this in-IRQ switch only fires when preemptible,
@@ -14727,6 +14911,25 @@ pub mod x86_64 {
 
         // INV-ARCH-TRAP-51 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
+
+        // INV-ARCH-TRAP-77 (nmi-watch lane, debug-alignment GAP 1): the
+        // NMI entry thunk. The vector-2 stub (trap.S stub_nmi) calls
+        // this with ITS OWN frame pointer and the GS-read CPU number.
+        // Owned by the floor because (a) `#[no_mangle]` is an
+        // unsafe-attribute (the safe debug module is
+        // forbid(unsafe_code)) and (b) the raw frame-pointer adoption is
+        // the INV-FOR-3 edge's owner decision: the frame is the stub's
+        // own pushed PtRegs at the top of the interrupted stack —
+        // machine-lifetime for the handler's body, nested-NMI entries
+        // push below it (see the stub_nmi nesting comment). Everything
+        // downstream (counter updates, splat, walk) is safe code in
+        // debug/hardlockup.rs under the module's no-lock/no-alloc/
+        // no-printk NMI contract.
+        #[no_mangle]
+        pub extern "C" fn x86_nmi_entry(regs: *mut PtRegs, cpu: usize)  {
+
+            crate::debug::hardlockup::nmi_entry(regs, cpu)
+        }
 
         /// Trap handler — called by trap.S stubs with the frame pointer, CPU id,
         /// and the raw vector number (third argument: x86 has no scause-like
@@ -14868,13 +15071,15 @@ pub mod x86_64 {
 
                         vec::NM => handle_device_not_available(),
 
-                        vec::NMI => {
-                            // No NMI source is configured on this board (no PMU/
-                            // perfctr wiring); a stray NMI is worth one line.
-                            // HOTPATH-PRINT: unreachable per-hit — no NMI source
-                            // exists on this board; one line per stray NMI.
-                            crate::pr_warn!("trap: unexpected NMI at rip={:#x}", regs_ref.rip);
-                        }
+                        // vec::NMI (2) never reaches this dispatcher: the IDT
+                        // wires vector 2 to the dedicated stub_nmi (trap.S),
+                        // whose handler is x86_nmi_entry (debug/hardlockup.rs)
+                        // and whose exit tail is a bare restore — NMI context
+                        // must not run trap_exit's signal/resched machinery,
+                        // and must work while the interrupted CPU has IF=0
+                        // (the whole point of the hard-lockup detector). The
+                        // stray-NMI line this arm used to print moved into
+                        // hardlockup's STRAY counter + nmiwd report pass.
 
                         LOCAL_TIMER => {
                             // Fleet s2 session-6 discriminator, x86_64 twin: the
@@ -15544,6 +15749,10 @@ pub mod x86_64 {
                     static stub_228: u8;
                     static stub_229: u8;
                     static stub_129: u8;
+                    // vector 2 NMI gate (debug-alignment GAP 1): dedicated
+                    // entry — its own handler call and a bare restore tail,
+                    // never trap_exit (no signal/resched from NMI context).
+                    static stub_nmi: u8;
                 }
 
                 let stubs: [*const u8; 48] = [
@@ -15571,9 +15780,15 @@ pub mod x86_64 {
                 let idt =  &raw mut IDT_X86 ;
                 for (v, entry) in { unsafe { (*idt).iter_mut() } }.enumerate() {
                     // int1/int3/into are reachable from user mode (DPL 3); #DF
-                    // uses IST1; everything else is a plain kernel interrupt gate.
+                    // uses IST1; vector 2 (NMI) gets the dedicated stub_nmi
+                    // (its own handler + bare restore tail — see the
+                    // stub_nmi block in trap.S for why the generic
+                    // trap_exit tail is forbidden in NMI context);
+                    // everything else is a plain kernel interrupt gate.
                     let lv = crate::drivers::intc::apic::LOCAL_TIMER_VECTOR as usize;
-                    let stub: *const u8 = if v < 48 {
+                    let stub: *const u8 = if v == 2 {
+                        &raw const stub_nmi
+                    } else if v < 48 {
                         stubs[v]
                     } else if v >= lv && v <= crate::arch::ipi::IPI_LAST as usize {
                         apic_stubs[v - lv]
@@ -15651,6 +15866,15 @@ pub mod x86_64 {
 
         /// Update TSS.rsp0 (the kernel stack top user entries switch to) and
         /// its %gs-readable mirror (syscall_entry).  Runs on the local CPU.
+        /// resume-hunt: read the RSP0-stack-owner ledger for `cpu`.
+        pub fn rsp0_task_of(cpu: usize) -> u64  {
+            if cpu < crate::config::MAX_CPUS {
+                RSP0_TASK[cpu].load(core::sync::atomic::Ordering::Relaxed)
+            } else {
+                0
+            }
+        }
+
         pub fn set_tss_rsp0(top: u64)  {
 
             let cpu = crate::arch::cpu_id() as usize;
@@ -15669,6 +15893,15 @@ pub mod x86_64 {
         // INV-ARCH-TRAP-70 (collected 2026-11-27): static/const moved verbatim from x86_64/trap.rs
 
         #[link_section = ".bss.stack"]
+        /// resume-hunt: the RSP0-STACK OWNER per CPU (the task whose
+        /// kernel stack user-mode syscall entries land on). Written only
+        /// by x86_update_rsp0 (the switch path); read by the
+        /// syscall-entry CURRENT-LIE check as the gate-free truth
+        /// source (the per-CPU slot can lie; the stack a frame was
+        /// pushed on cannot).
+        pub static RSP0_TASK: [core::sync::atomic::AtomicU64; crate::config::MAX_CPUS] =
+            [const { core::sync::atomic::AtomicU64::new(0) }; crate::config::MAX_CPUS];
+
         pub(crate) static mut DOUBLE_FAULT_STACKS: [DoubleFaultStack; crate::config::MAX_CPUS] =
             [const { DoubleFaultStack([0; 16384]) }; crate::config::MAX_CPUS];
         // INV-ARCH-TRAP-73 (collected 2026-11-27): the unsafe-carrying methods of this
@@ -16605,9 +16838,14 @@ pub mod x86_64 {
                                         use core::fmt::Write;
                                         let _ = write!(
                                             s,
-                                            "KUFILL-REFUSED pid={} addr={:#x} res={:?} ",
+                                            "KUFILL-REFUSED pid={} addr={:#x} sys={} krip={:#x} ({}) res={:?} ",
                                             current.pid(),
                                             fault_addr.bits(),
+                                            regs.orig_rax as i64,
+                                            regs.rip,
+                                            crate::debug::ksyms::lookup(regs.rip)
+                                                .map(|(n, _, off)| alloc::format!("{}+{:#x}", n, off))
+                                                .unwrap_or_else(|| alloc::string::String::from("?")),
                                             result
                                         );
                                         let vr = addr_space.vma_read();
@@ -16637,6 +16875,10 @@ pub mod x86_64 {
                             // 84th EFAULT hunt, miss arm: covered=false AND no
                             // GROWSDOWN candidate — the raw refusal input for
                             // uaccess EFAULTs whose address no VMA claims.
+                            // childhang lane: name the faulting syscall (orig_rax)
+                            // and the kernel rip (symbolized) — the bench-hang
+                            // face faults inside a specific uaccess and the
+                            // caller must be named to bracket it.
                             static KFM_N: core::sync::atomic::AtomicUsize =
                                 core::sync::atomic::AtomicUsize::new(0);
                             if KFM_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60 {
@@ -16645,10 +16887,51 @@ pub mod x86_64 {
                                 use core::fmt::Write;
                                 let _ = write!(
                                     s,
-                                    "KUFILL-MISS pid={} addr={:#x} — no VMA, no growable stack\n",
+                                    "KUFILL-MISS pid={} addr={:#x} sys={} krip={:#x} ({}) — no VMA, no growable stack\n",
                                     current.pid(),
-                                    fault_addr.bits()
+                                    fault_addr.bits(),
+                                    regs.orig_rax as i64,
+                                    regs.rip,
+                                    crate::debug::ksyms::lookup(regs.rip)
+                                        .map(|(n, _, off)| alloc::format!("{}+{:#x}", n, off))
+                                        .unwrap_or_else(|| alloc::string::String::from("?"))
                                 );
+                                // childhang lane: the caller chain of the
+                                // kernel-context deref — first 4 events get the
+                                // validated walk from the fault frame's rbp.
+                                static KFM_BT: core::sync::atomic::AtomicUsize =
+                                    core::sync::atomic::AtomicUsize::new(0);
+                                if KFM_BT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                                    let mut frames: [crate::debug::backtrace::ChainFrame; 8] =
+                                        core::array::from_fn(|_| {
+                                            crate::debug::backtrace::ChainFrame {
+                                                ra: 0,
+                                                fp: 0,
+                                                resolved: false,
+                                            }
+                                        });
+                                    let n = crate::debug::backtrace::walk_frames_validated(
+                                        regs.rbp,
+                                        &mut frames,
+                                    );
+                                    for f in frames.iter().take(n) {
+                                        let sym = crate::debug::ksyms::lookup_ra(f.ra)
+                                            .map(|(nm, _, off)| alloc::format!("{}+{:#x}", nm, off))
+                                            .unwrap_or_else(|| {
+                                                alloc::string::String::from("?")
+                                            });
+                                        let _ = writeln!(
+                                            s,
+                                            "  bt: {:#x} {}{}",
+                                            f.ra,
+                                            sym,
+                                            if f.resolved { "" } else { " (unresolved)" }
+                                        );
+                                    }
+                                    if n == 0 {
+                                        let _ = writeln!(s, "  bt: no validated frames");
+                                    }
+                                }
                                 for &c in s.as_bytes() {
                                     putchar(c);
                                 }
@@ -19413,9 +19696,7 @@ pub mod x86_64 {
                     && is_write
                     && !vma_flags.contains(crate::mm::vma::VmaFlags::SHARED)
                     && vma_end - vma_start >= ANON_FAULTAROUND_MIN_VMA
-                    && crate::cmdline::get_param("faaround")
-                        .map(|v| v != "0")
-                        .unwrap_or(true)
+                    && crate::arch::arch_floor::faaround_enabled()
                 {
                     let fault_page = page_virt_addr.as_usize() & !(PAGE_SIZE_USIZE - 1);
                     // Window: forward pages up to the first ALREADY-MAPPED one (the
@@ -20230,6 +20511,13 @@ pub mod aarch64 {
             __switch_to(prev, next);
             }
             }
+
+            // resume-hunt: EXECUTION-TRUTH disarm (regular resume,
+            // aarch64 twin of the x86/riscv64 resumed-tail sites; the
+            // newborn path disarms at schedule_tail).
+            if let Some(cur) = crate::sched::current() {
+                cur.resume_arm_clear();
+            }
         }
 
         // INV-ARCH-CONTEXT-3 (collected 2026-11-27 from aarch64/context.rs): verbatim body; callers use the safe
@@ -20895,7 +21183,13 @@ pub mod aarch64 {
             let mut node = head;
             while node != queue_ptr {
                 {
-                    let csd = node as *mut CallSingleData;
+                    // F3 sweep (2026-12-02): the embedded node is NOT the
+                    // first field — recover the container with the
+                    // computed offset (the offset_of! call reflects the
+                    // actual repr(Rust) layout, so a field reorder cannot
+                    // bias the pointer).
+                    let list_off = core::mem::offset_of!(CallSingleData, list);
+                    let csd = unsafe { (node as *mut u8).sub(list_off) as *mut CallSingleData };
                     let next = unsafe { (*node).next };
                     let f = unsafe { (*csd).func };
                     let arg = unsafe { (*csd).info };

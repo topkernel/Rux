@@ -142,7 +142,12 @@ stub_\vec:
      * restores the user's own flags on return to user. */
     cld
     .if \ec == 0
-    pushq $0                     /* dummy error code -> orig_rax slot */
+    /* orig_rax = -1 on non-syscall entries (the reference's entry_64
+     * `movq $-1, ORIG_RAX` convention): the slot distinguishes
+     * "syscall frame, slot = nr" from "any other frame, no nr" —
+     * /proc/[pid]/syscall keys on it, and nothing else reads the
+     * dummy on non-EC frames (EC frames push the hw error code). */
+    pushq $-1
     .endif
     /* GPRs in reverse struct order: rdi ends highest (0x70), r15 lowest */
     pushq %rdi
@@ -271,7 +276,7 @@ TRAP_STUB 47
 .global stub_spurious
 .hidden stub_spurious
 stub_spurious:
-    pushq $0
+    pushq $-1                    /* orig_rax dummy: not a syscall frame */
     pushq %rdi
     pushq %rsi
     pushq %rdx
@@ -328,6 +333,123 @@ TRAP_STUB 229
 
 /* ---- vector 129 (0x81): virtio-blk MSI-X completion (DIO-CONC) ---- */
 TRAP_STUB 129
+
+/* ============================================================================
+ * NMI entry (vector 2) — stub_nmi (debug-alignment GAP 1, nmi-watch lane)
+ *
+ * Why NOT the generic TRAP_STUB: an NMI is the one interrupt class that
+ * (a) arrives regardless of IF — it is the only in-guest witness of a
+ * CPU spinning with IRQs off (the OH boot wedge class REMOTE-BT could
+ * never observe), and (b) can NEST — including inside its own handler
+ * and inside the iretq that exits it. The generic stub ends in
+ * trap_exit, which runs signal delivery, need-resched checks and
+ * asm_schedule — ALL forbidden in NMI context (they take scheduler /
+ * signal locks a nested NMI could deadlock on, and scheduling from NMI
+ * would corrupt the preempt bookkeeping). So vector 2 gets its own
+ * stub: same prologue discipline (R70 cld, GS pairing + bad-iret
+ * repair + magic authenticity check), then a dedicated C handler
+ * (x86_nmi_entry — debug/hardlockup.rs, lock-free by contract), then a
+ * bare restore tail: pop + iretq, never touching signals/resched.
+ * IF is restored from the frame's saved rflags by the iretq itself.
+ *
+ * Nesting design (the reference's asm_exc_nmi cookie trick is NOT
+ * needed here, and this is why): the reference runs its NMI handler on
+ * a dedicated IST stack, where a nested NMI resets RSP to the IST top
+ * and clobbers the outer handler's frame — the reentrancy window its
+ * first_nmi/iret-cookie machinery exists to close. This stub runs the
+ * handler on the CURRENT (interrupted) stack — kernel stack in kernel
+ * mode, TSS rsp0 stack for user-origin entries — so a nested NMI
+ * pushes its frame BELOW the outer handler's frames and nothing is
+ * clobbered, at any nesting depth. The 80 KB kernel stacks (Kernel.toml)
+ * vs the handler's ~hundreds-of-bytes depth make the depth concern
+ * moot. Re-entrancy into the HANDLER is serialized by the
+ * hardlockup.rs state itself (per-CPU latches; a nested entry only
+ * bumps counters — no second printer can interleave). NMI latching
+ * (blocked from handler entry until iretq) gives the same loss
+ * semantics as the reference: at most one nested NMI is pended while
+ * the handler runs, delivered after the outer iretq.
+ * ============================================================================
+ */
+.global stub_nmi
+.hidden stub_nmi
+stub_nmi:
+    cld                          /* R70: same DF discipline as TRAP_STUB */
+    pushq $0                     /* NMI pushes no error code -> orig_rax slot */
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rax
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %rbp
+    andq $-16, %rsp              /* SysV: RSP 16-aligned at the call */
+    testb $3, PT_CS(%rbp)
+    jz 8f
+    swapgs                       /* came from user: GS -> percpu       */
+    jmp 9f
+8:  /* Bad-iret repair — same window, same overlay as TRAP_STUB's
+     * kernel-origin arm: an NMI landing exactly on trap_exit's iretq
+     * (after that path already swapgs'ed to the USER base) enters with
+     * CS=0x08 and a USER GS base. Run on the user base is the scribble
+     * engine; repair by swapping back and overlaying the pending user
+     * words so the pairing stays balanced (see TRAP_STUB for the full
+     * SCRIBBLE2 story). */
+    cmpq $user_iret_label, PT_RIP(%rbp)
+    jne 9f
+    swapgs
+    movq PT_RIP+0x28(%rbp), %rax
+    movq %rax, PT_RIP(%rbp)
+    movq PT_CS+0x28(%rbp), %rax
+    movq %rax, PT_CS(%rbp)
+    movq PT_RFLAGS+0x28(%rbp), %rax
+    movq %rax, PT_RFLAGS(%rbp)
+    movq PT_RSP+0x28(%rbp), %rax
+    movq %rax, PT_RSP(%rbp)
+    movq PT_SS+0x28(%rbp), %rax
+    movq %rax, PT_SS(%rbp)
+9:  /* GS-base authenticity check (SCRIBBLE2) — identical to TRAP_STUB:
+     * a wrong base cannot match the PerCpu magic's high dword. */
+    movl %gs:PC_MAGIC_HI, %esi
+    cmpl $PC_MAGIC_PATTERN, %esi
+    je 7f
+    swapgs
+7:  movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id                       */
+    movq %rbp, %rdi              /* arg0: regs (the NMI frame)         */
+    call x86_nmi_entry           /* debug/hardlockup.rs — NO locks     */
+    movq %rbp, %rsp              /* unwind to the exact frame          */
+    /* NMI exit tail: no signal delivery, no resched, no frame
+     * validation — restore + iretq. Pairing rule (mirror of
+     * trap_exit's): swapgs ONLY on the user-return path, immediately
+     * before the iretq. IF comes back from the saved rflags. */
+    testb $3, PT_CS(%rsp)
+    jz 2f
+    swapgs
+2:  popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rax
+    popq %rcx
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    addq $8, %rsp                /* skip orig_rax slot */
+    iretq
 
 /* ============================================================================
  * Double fault (#DF, vector 8) — IST1

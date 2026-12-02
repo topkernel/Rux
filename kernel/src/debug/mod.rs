@@ -25,6 +25,10 @@
 //! bug!()                    // Unconditional fatal BUG
 //! ```
 
+/// Boot-window tick sampler (debug-bootsample feature — compile-out class of
+/// the release-gate consolidation; the DEBUG=1 profile arms it, the
+/// debug_bootsample_window_secs config window stays explicit).
+#[cfg(feature = "debug-bootsample")]
 pub mod bootsample;
 pub mod mmforensics;
 pub mod taint;
@@ -38,6 +42,13 @@ pub mod bug;
 
 pub mod softlockup;
 pub mod hung_task;
+/// NMI hard-lockup detector (x86_64 only — the other arches have no
+/// architectural NMI; see docs/architecture/design-divergences.md
+/// D-ARCHNMI-1): the debug-alignment GAP 1 detector. Config keys
+/// enable_debug_nmi_smoke/nmi_diag/drill_hardlockup/drill_softlockup;
+/// sysctl /proc/sys/kernel/nmi_watchdog.
+#[cfg(feature = "x86_64")]
+pub mod hardlockup;
 // (round-5: debug/sbi_debug.rs DELETED — the SBI low-level print helpers
 // had zero consumers anywhere in the tree; same dead-hunt-module class
 // as round-4D's hexdump.rs.)
@@ -122,9 +133,21 @@ pub mod lostpark;
 /// lane): NS-sum brackets for the __schedule, context_switch, wake and
 /// semop/pipe/unix bodies, dumped at shutdown; see debug/cctx.rs.
 pub mod cctx;
+/// panicdrill (the panic-chain lane's synthetic shapes): the deep
+/// chain / khungtaskd-snapshot / free_pages-reject panics the
+/// in-boot-chain bar is graded against — see debug/panicdrill.rs.
+pub mod panicdrill;
 /// Spinlock-deadlock last-gasp bundle (D-31, debug-dlspin lane): inline
 /// symbolization + cross-CPU holder peek + all-CPU stack twin +
 /// spinpanic escalation on the 100M-spin deadlock warn path.
+/// Compile-out class (debug-dlspin feature) of the release-gate
+/// consolidation: release builds carry none of it; the DEBUG=1 profile
+/// arms it and spinpanic=/spindeadlock= stay the second-stage arm.
+// NMI/irqsafe raw console writers — always compiled (the NMI hard
+// lockup splat needs them regardless of the dlspin drill gate).
+mod hardconsole;
+
+#[cfg(feature = "debug-dlspin")]
 pub mod dlspin;
 
 /// Initialize the DFX subsystem.
@@ -138,10 +161,27 @@ pub fn init() {
     mmprof::ensure_dump_thread();
     // oops=panic seeds panic_on_oops (the sysctl can flip it later).
     oops::init_from_cmdline();
-    // spinpanic=/spindeadlock= (D-31): spinlock-deadlock last-gasp boot
-    // policy (standalone boot params, oops=/forkprof= pattern).
-    dlspin::init_from_cmdline();
+    // dlspin arm bits seed from the [features] debug domain (D-31):
+    // enable_debug_dlspin_panic (escalation policy, no profile arms it)
+    // and enable_debug_drill_dlspin (explicit DRILL=dlspin builds). The
+    // whole bundle is compile-out class (debug-dlspin feature): release
+    // builds carry none of it.
+    #[cfg(feature = "debug-dlspin")]
+    dlspin::init();
+    // nmi smoke/diag + lockup drills arm from the [features] debug
+    // domain (x86_64 module; sysctl /proc/sys/kernel/nmi_watchdog
+    // stays the runtime switch).
+    #[cfg(feature = "x86_64")]
+    hardlockup::init();
     softlockup::init();
+    // softlockup detector (boot-start class, config::DEBUG_SOFTLOCKUP —
+    // release default OFF per the 2026-11-29 directive; DEBUG=1 starts it).
+    // The R57 CPU-liveness table (touch/last_touch_ns/cpu_irq_frozen_ms)
+    // feeding the scheduler's slot-capture steal runs UNCONDITIONALLY —
+    // check() refreshes it ahead of the ENABLED gate.
+    if crate::config::DEBUG_SOFTLOCKUP {
+        softlockup::init();
+    }
     // hung_task detector is deferred — it requires kthread infrastructure
     // that may not be fully ready during early boot. Enable after testing.
     // hung_task::init();
@@ -150,6 +190,13 @@ pub fn init() {
     register_debugfs_knobs();
     // Publish the tracepoint control surface (tracefs).
     crate::trace::files::register();
+
+    // PAT memtype view (x86_64): /sys/kernel/debug/x86/pat_memtype_list —
+    // the reference's arch_debugfs_dir file, mode 0400 (S_IRUSR). The
+    // list composes the ranges the kernel programs uncached (see
+    // arch/x86_64/pat.rs); Rux programs no IA32_PAT, so no runtime gate.
+    #[cfg(feature = "x86_64")]
+    crate::arch::x86_64::pat::register_debugfs();
 
     // ACTIVE instrumentation (debug-active feature): the debugfs
     // kprobes/{list,blacklist} files (the tracefs kprobe_events + ftrace

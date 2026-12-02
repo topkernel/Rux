@@ -280,6 +280,8 @@ All twelve S2.1 modules and the S2.2 print families below are DELETED
 | faaround / mpkprobe / mpkguard / negmemo / cov_dump | UNTOUCHED (behavior toggles / compile-time-gated; flagged to their owning lanes per the rows) |
 | scribblepin / censusat= | died with scribble / schb |
 | dfx= switch table | shrunk to the two kept fault injectors (claiminject, oncpuinject); dfx= parsing stays for them |
+| tick-side PREEMPT-HEAL adjudication residue | DELETED (dbg-fill, 2026-12-01 heal-residue sweep): the adjudicator itself died with the per-CPU migration; three zero-reader residue families removed — `spinlock.rs` ACQUIRE_EVIDENCE (struct + static + `note_acquire_evidence` 64K-spin contended-path write + `acquire_evidence_fresh`), `softirq.rs` CARRIER_EVIDENCE (struct + static + `note/clear_carrier_evidence` boundary stamps + `carrier_evidence_fresh/age` + `in_progress_cpu`), `sched.rs` PARKWALK_CENSUS |
+| heal machinery that STAYS (justified) | scheduler slot-lie recovery is LIVE CORRECTNESS machinery, not hunt instrumentation: R56-heal body (RUNNING-but-nowhere task re-enqueue), R41-STALE-ONRQ / R56-SLOT-SELF-HEALED / SLOT-LIE-HEALED / PERCPU-SCRIBBLE-HEALED reports, `idle_heal_own_slot` (W2 deterministic slot repair), fair.rs R85 legs (`stale_claim_healed`/`stale_oncpu_healed`/SWEEP-CLAIM-RESET + the WW5 heal counters). All prints are budget-gated (`HEAL_N` cap / `heal_report_budget_ok`); the WW5 counters are the Tier-1 census band. `syscost` IFZ heal counters are the instrument's own model hygiene. TICK_ENTRY_PC/RIP stamps have live readers (taskdump strand rows). NSLPARK_RESCUED is live (lost-wake rescue). UR-PC-REPAIR, booking-stack, parkwalk: zero live code (parkwalk census deleted above; the rest are comment-only history) |
 
 Kept exception-class instruments are untouched: syscost, fsw, filerd,
 taskdump, cctx, forkprof, mmprof, allocwatch, memwatch, ledger,
@@ -405,6 +407,132 @@ G1; (2) cache cmdline keys at init for every survivor (fixes G5 globally);
 (3) `scribble` feature-gate (G4); (4) wildwatch arm-gate or delete (G2);
 (5) audit new debug code in review against "compile-time feature or measured
 exemption" — the merge-gate checklist gains one line.
+
+### §3.1 Release-gate consolidation status (2026-12-01, branch dbg-fill)
+
+The audit table above is written against base 830da5bed; every item has
+since landed or been closed. The 2026-11-29 directive governs this section:
+**release 默认全关 — the only exemption is measured-zero impact carrying its
+merge-gate numbers**; any feature that cannot be fully compiled out must
+carry those numbers.
+
+| # | Original offender | State on this branch |
+|---|---|---|
+| G1 | `rt2xdbg` hot-path cmdline walk + alloc (15 sites) | CLOSED — deleted @ be5221250 (§2.0); zero `rt2xdbg` references remain |
+| G2 | `wildwatch::arm()` unconditional | CLOSED — module deleted (§2.0) |
+| G3 | `wakewatch` probe prints ungated | FIXED (dbg-fill) — `probe_prints_on()` returned `true` unconditionally (the comment claimed the census gate); it now reads `EVENT_WWCENSUS.armed()` (one relaxed load), the same gate the 1 Hz heartbeat applies. The strand counters keep running on every boot (the Tier-1 census band); only the 87 µs/byte print paths are census-gated. The prints→records reshape (B6) remains future work. |
+| G4 | `scribble` in every x86_64 build | CLOSED — module deleted @ 434244c7a (§2.0) |
+| G5 | `get_param` no-cache on hot paths | CLOSED (dbg-fill) — every hot-path consumer carries the one-shot verdict-cache discipline (`KP_ARMED`, `KVM_PV_IPI_ARMED`, `HILOGTAP_ARMED`, `idlepoll` window, ...); the last per-fault offender (`faaround`, 2 sites in `arch/unsafe.rs` on the anon-fault path) now uses the `FAAROUND_VERDICT` cache. Remaining `get_param` calls are init-time one-shots or armed-only paths (`forkprof` reads the cmdline only when `on()`). |
+| G6 | hung_task dead code | RESOLVED — `khungtaskd` started late-boot (lib.rs), sysctls landed (`hung_task_timeout_secs/hung_task_panic`); the release-gate consolidation moves its START behind `config::DEBUG_HUNG_TASK` (release default OFF). |
+| G7 | everything else (one relaxed load per site) | EXEMPTION CLASS — documented in Kernel.toml [features] with the §1.7 gate bands |
+
+**Debug feature domain (Kernel.toml `[features]`, build.rs `DEBUG_*`
+constants, build/Makefile `DEBUG_FEAT` + `RUX_DEBUG_PROFILE`).** Every debug
+facility is now inventoried in `Kernel.toml [features]` under
+`enable_debug_*` keys with a documented release default (all OFF) and a gate
+class:
+
+- **compile-out class** — a matching Cargo feature removes the code from
+  release builds entirely: `dfx-lock-owner`, `dfx-taskdump-bt`,
+  `dfx-futex-trace`, `dfx-grq-wedge`, `debug-trace-all`, `debug-active`
+  (kprobes/ftrace/bugdrill), and NEW `debug-dlspin` + `debug-bootsample`
+  (previously always-compiled; release nm now shows zero dlspin/bootsample
+  symbols). `DEBUG=1` (build/Makefile) arms the full Cargo list plus
+  `dfx-aa64-uaccess-selftest` (its only consumers are aarch64 debug boots;
+  inert on other arches). Deliberate arm-list exclusions, with cause:
+  `dfx-futex-trace` (flood class — one UART line per futex op contaminates
+  every other instrument; enable alone), `cov-dump` (needs
+  `-C instrument-coverage` RUSTFLAGS).
+- **runtime-start class** — always compiled, boot default from the config
+  constant: `enable_debug_hung_task` (khungtaskd start), `enable_debug_softlockup`
+  (detector start; the R57 CPU-liveness table feeding the scheduler's
+  slot-capture steal deliberately stays unconditional — `check()` refreshes
+  it ahead of the ENABLED gate), `enable_debug_schedstats` (/proc/schedstat
+  boot default). `DEBUG=1` exports `RUX_DEBUG_PROFILE=1` to build.rs, which
+  overrides ALL of them to ON.
+- **measured-zero exemption class** (the directive's only exemption) —
+  always compiled, one relaxed load per site when off, each with its
+  merge-gate band: the 109 trace event sites (armed default false,
+  tracing_on default off), the §1.7 merge-gate instruments, kallsyms
+  symbolization, sysrq, pstore, oops/taint, and the cmdline-windowed
+  `dlspin` arm flags + `bootsample` window (compiled out in release; even
+  in debug builds the cmdline flag/window stays the explicit second gate).
+
+**Release verification (item A of the dbg-fill lane)**: release-default
+`PLATFORM=x86_64 make build` → `nm` on the kernel ELF: zero
+`dbg_bug_*`/kprobe/`dlspin`/`bootsample` symbols; the corresponding
+debug-only strings absent. `make test` green on the release-default feature
+set. `DEBUG=1` build: every facility present at runtime (khungtaskd start
+line, softlockup armed, schedstats default-on, all events armed +
+tracing_on, kprobe_events/bugdrill published). Sizes reported release vs
+DEBUG=1 delta in the lane's final report.
+
+### §3.2 Config-domain arming (2026-12-01, branch dbg-config)
+
+User directive 2026-12-01 (照参考内核的做法): ALL project-internal debug
+arming moves OUT of boot cmdline parameters INTO the config domain; a
+debug kernel is a different CONFIG FILE, the way the reference ships
+debug kernels as a different `.config` — there is no env-var value
+channel. This section supersedes the `RUX_DEBUG_PROFILE` references
+above (they describe the superseded dbg-fill mechanism).
+
+**Mechanism (the scripts/kconfig/merge_config.sh analogy):**
+
+- `kernel/configs/*.toml` are TOML config fragments. Resolution order in
+  `kernel/build.rs`: `Kernel.toml` → fragments → `build/.config`
+  menuconfig overlay (the overlay still wins).
+- `make build DEBUG=1` merges `kernel/configs/debug.toml` (the debug
+  profile: the working debug set ON, every drill key OFF) AND arms the
+  compile-out Cargo features (DEBUG_FEAT). `make build DRILL=<name>`
+  additionally merges `kernel/configs/drill-<name>.toml` — exactly one
+  synthetic wedge armed by an explicit build. `RUX_CONFIG_FRAGMENTS`
+  names FILES only; it never carries values.
+- `kernel/build.rs` renders the EFFECTIVE config (Kernel.toml +
+  fragments + overlay) as kconfig-style CONFIG_* lines and embeds it:
+  `/proc/config.gz` serves it (the CONFIG_IKCONFIG_PROC property) plus
+  the hand-maintained LTP tst_kconfig coverage block. A debug build
+  serves a visibly different config than a release build.
+- Runtime tuning stays where the reference puts it: `nmi_watchdog`,
+  `watchdog_thresh`, `hung_task_*`, `panic_on_oops` remain sysctls;
+  `oops=panic` stays a boot param (the reference documents it);
+  observability arming stays tracefs (events, kprobe_events).
+
+**Boot-flag migration table (every removed `cmdline::get_param` debug
+site):**
+
+| Old boot flag | New config key | Class / profile placement |
+|---|---|---|
+| `perfsample=<s>` | `enable_debug_bootsample` + `debug_bootsample_window_secs` | compile-out code + window VALUE (0 = idle; debug profile keeps 0 — a debug boot never auto-writes /data/perf.data) |
+| `nmi_smoke=1` | `enable_debug_nmi_smoke` | runtime-start; debug profile arms |
+| `nmi_diag=1` | `enable_debug_nmi_diag` | runtime-start; debug profile arms |
+| `hardlockup=1` | `enable_debug_drill_hardlockup` | drill; explicit `DRILL=hardlockup` build only |
+| `softlockupdrill=1` | `enable_debug_drill_softlockup` | drill; explicit `DRILL=softlockup` build only |
+| `grqwedge=1` | `enable_debug_grq_wedge` (plain bool — the Cargo feature only compiles it) | drill; explicit `DRILL=grq` build only |
+| `spindeadlock=1` | `enable_debug_drill_dlspin` | drill; explicit `DRILL=dlspin` build only |
+| `spinpanic=1` | `enable_debug_dlspin_panic` | panic policy; no profile arms it (the reference's CONFIG_BOOTPARAM_*_PANIC shape) |
+| `nmi_watchdog=0` | (removed, not migrated) | the sysctl `/proc/sys/kernel/nmi_watchdog` is the reference interface and already exists |
+| `syscost=1` | `enable_debug_syscost` | probe key (measured-zero class, same one-relaxed-load cost) |
+| `fsw=1` | `enable_debug_fsw` | probe key |
+| `negmemo=1` | `enable_debug_negmemo` | probe key |
+| `unixrd=1` | `enable_debug_unixrd` | probe key |
+| `cctx=1` | `enable_debug_cctx` | probe key |
+| `forkprof=1` / `forkprof=2` | `enable_debug_forkprof` / `enable_debug_forkprof_trace` | probe keys (trace implies phases) |
+| `mmprof=1` | `enable_debug_mmprof` | probe key |
+| `hilogtap=1` | `enable_debug_hilogtap` | probe key |
+| `metawatch-selftest` | `enable_debug_metawatch_selftest` | probe key |
+| `mpkprobe=1` | `enable_debug_mpkprobe` | probe key (x86_64) |
+| `mpkguard=1` | `enable_debug_mpkguard` | CONFIG-class security selection; no profile arms it |
+
+Kept as boot params (the reference documents them): `root=`, `init=`,
+`ip=`, `nohz_full=`, `panic=`, `oops=panic`, `trace_buf_size=`,
+`ftrace=`, `trace_event=`, `apic=`, `nohpet=`, and the functional
+selectors (`irqthread`≈`threadirqs`, `tscclk`, `idlepoll`, `faaround`,
+`kpreempt`, `ohos.boot.hardware`).
+
+**Deferred**: the probes' tracefs/debugfs trigger-surface migration
+(the reference lkdtm/fail_* runtime-trigger shape) — this round only
+moves arming to config keys; a later round can add tracefs write
+arming on top.
 
 ---
 

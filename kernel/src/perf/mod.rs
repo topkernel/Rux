@@ -441,6 +441,12 @@ pub(crate) struct PerfEvent {
     /// Counted value (ns for clocks; counts for switch/fault events
     /// only in the charged sense — see read_value()).
     counter: AtomicU64,
+    /// LIVE-COUNTER BASELINE: for task-scoped switch/fault events whose
+    /// read_value() reads the task's live totals directly, the task
+    /// total at open (or at RESET) — read_value returns
+    /// `live_total - baseline`, so RESET is observable for these events
+    /// too (the reference restarts from 0 after PERF_EVENT_IOC_RESET).
+    live_baseline: AtomicU64,
     /// Ring state; None until mmap.
     inner: Spinlock<PerfInner>,
     /// Readers/pollers blocked waiting for records.
@@ -1062,10 +1068,11 @@ pub fn softirq_tick() {
         // Registry edge lives in the audited unsafe.rs (INV-PERF-EVENTREF-1).
         edges::event_wake_all(p);
     }
-    // bootsample (debug/bootsample.rs, cmdline perfsample=<s>): while a
+    // bootsample (debug/bootsample.rs, debug_bootsample_window_secs): while a
     // boot-window recording is live, every tick charge is also one
     // bootsample record — independent of any userspace event, the dump
     // is written kernel-side at the window end.
+    #[cfg(feature = "debug-bootsample")]
     if crate::debug::bootsample::recording() {
         let walk = |fp: u64, out: &mut [u64; MAX_CALLCHAIN]| match mode {
             MODE_USER => user_callchain(fp, out),
@@ -1307,9 +1314,14 @@ pub fn hook_exit(tgid: u32, tid: u32) {
 /// Counted value for read(2): clocks are charged ns; switch/fault
 /// events read their absolute per-CPU (or per-task) counters.
 fn read_value(ev: &PerfEvent) -> u64 {
+    // LIVE-COUNTER events (task-scoped switch/fault totals) report
+    // live_total - live_baseline: the baseline captured at open and
+    // re-captured at RESET makes IOC_RESET observable for these events
+    // (the reference restarts from 0 after PERF_EVENT_IOC_RESET).
+    let baseline = ev.live_baseline.load(Ordering::Relaxed);
     match ev.config {
         PERF_COUNT_SW_CONTEXT_SWITCHES => {
-            if ev.target_cpu >= 0 {
+            let live = if ev.target_cpu >= 0 {
                 CTXSW[ev.target_cpu as usize % crate::config::MAX_CPUS].load(Ordering::Relaxed)
             } else {
                 // task-scoped: nvcsw+nivcsw of the target task
@@ -1323,10 +1335,11 @@ fn read_value(ev: &PerfEvent) -> u64 {
                     }
                     _ => 0,
                 }
-            }
+            };
+            live.saturating_sub(baseline)
         }
         PERF_COUNT_SW_PAGE_FAULTS => {
-            if ev.target_cpu >= 0 {
+            let live = if ev.target_cpu >= 0 {
                 PFAULT[ev.target_cpu as usize % crate::config::MAX_CPUS].load(Ordering::Relaxed)
             } else {
                 // task-scoped: per-task major+minor faults (ru_minflt+
@@ -1340,7 +1353,8 @@ fn read_value(ev: &PerfEvent) -> u64 {
                     }
                     _ => 0,
                 }
-            }
+            };
+            live.saturating_sub(baseline)
         }
         _ => ev.counter.load(Ordering::Relaxed),
     }
@@ -1910,6 +1924,33 @@ fn perf_ioctl(file: &crate::fs::File, request: u32, arg: usize) -> i64 {
         IOC_RESET => {
             ev.counter.store(0, Ordering::Relaxed);
             ev.running_ns.store(0, Ordering::Relaxed);
+            // LIVE-COUNTER events: re-capture the task's current total as
+            // the new baseline, so the next read restarts from 0 (the
+            // reference's reset-to-zero-restart semantics).
+            if ev.config == PERF_COUNT_SW_CONTEXT_SWITCHES
+                || ev.config == PERF_COUNT_SW_PAGE_FAULTS
+            {
+                if ev.target_cpu < 0 {
+                    let t = crate::process::pid_hash::pid_hash_lookup_pinned(ev.target_tid);
+                    if !t.is_null() {
+                        let live = if ev.config == PERF_COUNT_SW_CONTEXT_SWITCHES {
+                            edges::pinned_ctxsw(t)
+                        } else {
+                            edges::pinned_faults(t)
+                        };
+                        crate::process::task::Task::task_put(t);
+                        ev.live_baseline.store(live, Ordering::Relaxed);
+                    }
+                } else if ev.target_cpu >= 0 {
+                    let idx = ev.target_cpu as usize % crate::config::MAX_CPUS;
+                    let live = if ev.config == PERF_COUNT_SW_CONTEXT_SWITCHES {
+                        CTXSW[idx].load(Ordering::Relaxed)
+                    } else {
+                        PFAULT[idx].load(Ordering::Relaxed)
+                    };
+                    ev.live_baseline.store(live, Ordering::Relaxed);
+                }
+            }
             0
         }
         IOC_PERIOD => {
@@ -2355,6 +2396,7 @@ pub fn sys_perf_event_open(args: crate::syscall::SyscallArgs) -> i64 {
         open_ns: now_ns(),
         running_ns: AtomicU64::new(0),
         counter: AtomicU64::new(0),
+            live_baseline: AtomicU64::new(0),
         inner: Spinlock::new(PerfInner::new()),
         wait_queue: WaitQueueHead::new(),
     });
@@ -2461,6 +2503,7 @@ pub(crate) fn test_make_event_with_ring(npages_data: usize) -> usize {
         open_ns: now_ns(),
         running_ns: AtomicU64::new(0),
         counter: AtomicU64::new(0),
+            live_baseline: AtomicU64::new(0),
         inner: Spinlock::new(PerfInner::new()),
         wait_queue: WaitQueueHead::new(),
     });

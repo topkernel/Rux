@@ -226,6 +226,123 @@ pub fn lastsys_latch_arm() {
 }
 
 pub extern "C" fn syscall_handler(regs: &mut PtRegs) {
+    // resume-hunt CURRENT-LIE check (GATE-FREE form): the syscall entry
+    // frame was pushed on TSS.rsp0 — the stack of the task the switch-in
+    // installed (x86_update_rsp0). The per-CPU current slot was
+    // published for the SAME task at the same switch. A divergence at
+    // syscall entry = the slot names a FOREIGN task, and every
+    // current()-derivation in this syscall (fdtable, pid, files, creds)
+    // acts on the foreign task's state: the bench child's result write
+    // lands in a foreign pipe (benchmp's write is unchecked) and its
+    // parent waits forever — the silent-child-hang chain; the
+    // W-EBADF-ROFLAGS face (first read foreign, recheck correct) is its
+    // transient leg. The previous form gated on current_pid() — which is
+    // the LYING pid itself — so a fully-foreign current() hid from its
+    // own detector. The rsp0-task ledger is the truth source: written
+    // only by x86_update_rsp0 (the abort branch never reaches it, so
+    // aborted switches keep the pair consistent). Zero extra cost beyond
+    // two atomic loads per syscall; the report is budget-gated.
+    #[cfg(feature = "x86_64")]
+    {
+        let cpu = crate::arch::cpu_id() as usize;
+        let slot_task = crate::arch::x86_64::smp::current_task_ptr_of(cpu);
+        let rsp0_task = crate::arch::arch_floor::x86_64::trap::rsp0_task_of(cpu);
+        if slot_task != rsp0_task && slot_task != 0 && rsp0_task != 0 {
+            static LIE_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            if LIE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                use crate::console::putchar_no_lock as lieput;
+                let mut s = alloc::string::String::new();
+                use core::fmt::Write;
+                let sp = crate::sched::edges::task_shared(slot_task as *mut crate::process::task::Task);
+                let rp = crate::sched::edges::task_shared(rsp0_task as *mut crate::process::task::Task);
+                // three-way: arch slot vs the sched-layer slot (they are
+                // repaired by different writers — the abort republish
+                // gates the sched-slot repair on the sched slot itself)
+                // vs the rsp0 stack owner.
+                let sched_cur = crate::sched::sched::cpu_state(cpu).current;
+                let sched_pid = if sched_cur.is_null() {
+                    0
+                } else {
+                    crate::sched::edges::task_shared(sched_cur).pid()
+                };
+                let _ = write!(
+                    s,
+                    "CURRENT-LIE cpu={} arch_pid={} comm='{}' sched_pid={} rsp0_pid={} rsp0_comm='{}' nr={} writer={} writer_task=0x{:x}\n",
+                    cpu,
+                    sp.pid(),
+                    core::str::from_utf8(&*sp.comm()).unwrap_or("?"),
+                    sched_pid,
+                    rp.pid(),
+                    core::str::from_utf8(&*rp.comm()).unwrap_or("?"),
+                    syscall_get_nr(regs) as i64,
+                    crate::sched::sched::SLOT_WRITER[cpu].load(core::sync::atomic::Ordering::Relaxed),
+                    crate::sched::sched::SLOT_WRITER_TASK[cpu].load(core::sync::atomic::Ordering::Relaxed),
+                );
+                for &c in s.as_bytes() {
+                    lieput(c);
+                }
+            }
+        }
+    }
+    // childhang lane: 1 Hz per-pid ALL-syscall census for the bench-era
+    // pids (rux:chbracket-gated) — distinguishes "spinning in kernel
+    // round-trips" (deltas ~1M/s) from "pure user-mode spin" (deltas 0).
+    {
+        static SC_PID: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        static SC_N: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static SC_MARK: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static SC_LAST: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static SCP_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        let pid = crate::process::current_pid();
+        if (306..320).contains(&pid) {
+            if SC_PID.load(core::sync::atomic::Ordering::Relaxed) != pid {
+                SC_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
+                SC_N.store(0, core::sync::atomic::Ordering::Relaxed);
+                // resume-hunt fix: the slot churn between the bench pids
+                // (parent select vs child write) left the previous pid's
+                // SC_LAST in place; the next boundary printed
+                // n - last with n reset to ~1 and last at the previous
+                // pid's multi-million total — a u64 subtract overflow
+                // that PANICKED the picking CPU mid-syscall (debug
+                // build) and produced a synthetic strand of the exact
+                // silent-child-hang shape (smoke1, j≈3259). Reset the
+                // whole window with the pid.
+                SC_LAST.store(0, core::sync::atomic::Ordering::Relaxed);
+                SC_MARK.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
+            let n = SC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            let j = crate::drivers::timer::get_jiffies();
+            let mark = SC_MARK.load(core::sync::atomic::Ordering::Relaxed);
+            if j >= mark + 100 {
+                if SC_MARK.swap(j, core::sync::atomic::Ordering::Relaxed) != 0
+                    && SCP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40
+                {
+                    let last = SC_LAST.swap(n, core::sync::atomic::Ordering::Relaxed);
+                    use crate::console::putchar_no_lock as scput;
+                    let mut s = alloc::string::String::new();
+                    use core::fmt::Write;
+                    let _ = write!(
+                        s,
+                        "SC pid={} j={} total={} delta={} nr={}\n",
+                        pid,
+                        j,
+                        n,
+                        n.wrapping_sub(last),
+                        syscall_get_nr(regs) as i64
+                    );
+                    for &c in s.as_bytes() {
+                        scput(c);
+                    }
+                }
+            }
+        }
+    }
     let sc_nr = syscall_get_nr(regs) as usize;
     let sc_t0 = crate::debug::syscost::enter();
     // The raw_syscalls:sys_enter / sys_exit tracepoints, recorded

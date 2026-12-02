@@ -184,6 +184,8 @@ boundary — 10 rows:*
 | 31 | GRQ keyed-lock swap discarded the returned guard — the lock silently released at end-of-statement, every critical section ran unexcluded (CFS-timeline btree corruption panic family; convicted by 13-boot paired bisection) | safe API misuse; guards are `#[must_use]` since | 2b092c49, convicted b1fe066f/623c4736; mechanism corrected 75dbf637 |
 | 32 | recvmsg family re-fetched the user iovec array after validating it — a racing thread redirected scatter copies to unvalidated addresses (review-found) | safe TOCTOU protocol | 32fd359f |
 | 33 | PCACHE_SHARED defined as bit 10 — bit 10 is PPN[0] in Sv39, every shared mapping aliased a frame 4 KiB off the cache page (silent neighbour-page corruption; caught in snapshot review before any boot ran it) | safe constant at the unsafe PTE boundary | 6b49140ba1c6 |
+| 34 | `add_block_to_inode` attached the new block to a COPY of the caller's inode — the caller's snapshot stayed stale (old i_size/extents); the htree directory writer then recomputed a colliding logical index and resolved its own leaf through the stale snapshot to block 0, writing a directory leaf over the primary superblock (dirent data over bytes 0-2K, sb magic smashed). Caught pre-merge by the htree verification probe + post-boot e2fsck; fixed by taking `&mut` and updating the caller's copy (fs/ext4/namei.rs) | safe copy-instead-of-mutate signature — staleness/ownership decision in safe code | 6d4f69e60 |
+
 | 34 | preempt_count leak carriers (sc69-sc73: guard add/drop split across task contexts) left user-bound tasks permanently unpreemptible/unswitchable until the tick-side PREEMPT-HEAL stripped the count MID-KERNEL — the theft that produced the HZ=1000 sampling-rig crash family (wild-PC #UD/#PF/#GP, double-run cpu slots, measured 4/4 300 s lmbench+sample windows on b8ccee477) | repair at the one provably-safe boundary: user return (all guard frames unwound, count must be 0) zeroes stranded bits in the task's own context; kernel-thread carriers still rely on the tick heal, the upstream producer hunt stays open | b9957277b (UR-PC-REPAIR; evidence: live LEAK-ORIGIN captures pid 1 cnt=4 / pid 311 cnt=2, fdreapd PARK-REFUSED with the small_alloc class lock as outermost acquire) |
 
 **Boundary rows — corruption-class consequences without a kernel
@@ -209,13 +211,13 @@ brk_lock, A/B 3/12 boots hit -> 0/12, f6e3b8837).
 "every memory-corruption-class bug found lived inside an
 explicitly-audited unsafe block; zero in safe code." The sweep
 falsifies the strict form and replaces it with the residency split:
-**33 memory-corruption-class bugs; 23 had the defect inside an
+**34 memory-corruption-class bugs; 23 had the defect inside an
 explicit unsafe block, arch assembly, or an unsafe interior (raw
-`*mut Task`/cgroup protocols, `UnsafeCell` allocator metadata); 10 had
-the defect in safe code — and every one of those ten is an
-ownership/refcount/lock-protocol/stack-depth decision that safe Rust
-does not type-check today, executed through a trusted unsafe boundary
-or an unguarded stack.** Zero pointer-expression defects (indexing
+`*mut Task`/cgroup protocols, `UnsafeCell` allocator metadata); 11 had
+the defect in safe code — and every one of those eleven is an
+ownership/refcount/lock-protocol/stack-depth/staleness decision that
+safe Rust does not type-check today, executed through a trusted unsafe
+boundary or an unguarded stack.** Zero pointer-expression defects (indexing
 overrun, iterator invalidation, format-string, wild pointer
 arithmetic) ever appeared in safe code: the classic C expression-level
 classes are compile errors here. The one safe-code would-be
@@ -2216,6 +2218,101 @@ in-flight held ~10 unacked segments.
 - **Gates**: triple-arch build rc=0; in-kernel suite 1792/1792
   (riscv64, private rootfs, rc=0); unsafe gate rc=0. [bigalloc lane,
   2026-11-29]
+
+## NMI hard-lockup watchdog round (2026-12-01): the one observer IF cannot stop, with the NMI-context unsafe surface in the arch floor (nmi-watch lane, debug-alignment GAP 1+2)
+
+- **Safety property landed**: a CPU spinning with IRQs off — the class
+  every same-CPU observer (tick, softlockup check, cond_resched) is
+  blind on, and where the REMOTE-BT IRQ_WORK IPI always timed out — is
+  now interrupted by a non-maskable interrupt and its live register
+  image + kernel chain printed from NMI context. The vector-2 entry
+  (stub_nmi) runs its handler on the INTERRUPTED stack (no IST), so a
+  nested NMI pushes below the outer frames: the reference's
+  asm_exc_nmi iret-cookie machinery is not needed, and no NMI path can
+  clobber a live frame. NMI context takes NO locks, allocates NOTHING,
+  and never touches the printk ring — the splat goes through the
+  lockless raw console and the audited diagnostic edges.
+- **Unsafe confinement**: exactly two new unsafe-carrying items, both
+  in the arch floor with INV notes — INV-ARCH-TRAP-77 (the
+  `x86_nmi_entry` no_mangle thunk + the raw frame-pointer adoption:
+  the frame is the stub's own pushed PtRegs, machine-lifetime for the
+  handler body) and INV-ARCH-IPI-25 (the full-PtRegs REMOTE-BT capture
+  slots: static-mut written by the owning CPU, published under the
+  BT_DONE Release/Acquire pair the atomic slots already used). The
+  detector body (debug/hardlockup.rs) is #![forbid(unsafe_code)] and
+  reads only through forensics_edges. gate_unsafe_mainline rc=0.
+- **Bug-class elimination**: "wedge with zero evidence" — the OH boot
+  wedge (CPU spinning IF=0, every instrument TIMEOUT or observer-blind)
+  is now named: the acceptance drill prints
+  `BUG: hard lockup - CPU#1 stuck for 15s!` with EFLAGS 0x46 (IF=0),
+  RIP inside the spinning function, full GPR rows, and the
+  interrupted-context chain, rate-limited once per episode
+  (run/nmi-drill.log). The soft-lockup report gained the same register
+  parity wherever the stuck CPU still services any interrupt
+  (run/nmi-softdrill.log: REMOTE-BT succeeds and prints the captured
+  full PtRegs + symbolized chain naming the spin site).
+- **Honest gaps recorded**: riscv64/aarch64 have no architectural NMI —
+  the detector is x86_64-only, nmi_watchdog reads 0 there, and the gap
+  is documented in design-divergences.md D-36 (no silent fake). The
+  cross-NMI source also cannot see a machine-wide simultaneous wedge or
+  a single-CPU machine (no local PMU) — D-35's Known cost.
+- **Performance**: the steady-state overhead is one NMI per CPU per
+  watchdog_thresh/2 (0.2/s per target at the default threshold), a
+  handler body of ~a dozen relaxed atomic accesses, and N sender
+  threads sleeping 1.8 s with a per-target CAS rate gate. The sender's
+  sleep is census-shaped (1.8 s < the 2 s strand threshold) so the
+  wakewatch baseline does not move. Detector default follows the
+  reference default (on); nmi_watchdog=0 / the sysctl disarm it for
+  A/B. No tier-band boot evidence was taken this round (the drill
+  boots are wedge boots); the standing gates carry the regression
+  burden via the suite and the next scheduled Tier-1 boot.
+- **Gates**: PLATFORM=x86_64 make build rc=0 (debug+default);
+  riscv64 default build rc=0; PLATFORM=aarch64 make build rc=0; make
+  test green on the private rootfs; scripts/gate_unsafe_mainline.py
+  rc=0. [nmi-watch lane, 2026-12-01]
+
+## Layout-contract round (2026-12-02): the repr(Rust) field-reorder
+## hazard audited tree-wide — one live root cause, two latent biased
+## casts, and the offset-based recoveries verified immune
+
+A bug CLASS eliminated (user directive after the fsfuzz fleet caught
+F3): code that recovers a container pointer from an embedded-field
+pointer silently assumes the field sits at offset 0; the default
+repr(Rust) reorders fields, so the assumption is a coin flip that any
+field addition can flip — with zero compile-time signal.
+
+- **Live root cause (F3, convicted)**: EpollWakeNode's `list` field was
+  NOT at offset 0 in the shipped binary (convicted by a compile-time
+  offset_of! assert failing the build on the first attempt). Every
+  list_entry container_of in the epoll wake-shard protocol operated on
+  biased pointers: unlinks wrote the wrong allocation's fields, walks
+  read garbage links — the 0x0100000000000014 neighbor fault in
+  epoll_wake_unregister_all under fsfuzz (2 panics per 4-minute
+  window; 0 after the repr(C) fix). Fix: repr(C) on both intrusive
+  containers (EpollWakeNode, EpollEntry) + permanent compile-time
+  offset pins (326a3495d).
+- **Latent (fixed same round)**: the riscv64 and aarch64
+  smp_call_function drains recovered CallSingleData with an offset-0
+  cast while `list` is the struct's THIRD field — working today only
+  because repr(Rust) happens to place `list` first; a field addition
+  would have broken every cross-CPU call with no signal. Both drains
+  converted to the computed-offset recovery (offset_of! + sub) the x86
+  drain already used (f0611d0f3).
+- **Audited immune (offset-based recovery — reorder-safe by
+  construction, `offset_of!` reflects the actual layout)**:
+  sched::task_of_rt_list / task_of_node / node_key (GRQ timeline),
+  Task::from_sibling_node (process tree), the tasklet drain
+  (TaskletStruct), ListHead::entry via OffsetHelper (offset_of! macro),
+  the x86_64 CSD drain.
+- **Audited not-applicable**: jbd2's i_list / t_inode_list (declared,
+  never recovered); transmute sites (safety_cast size-asserted
+  same-type round-trips, usize/fn-pointer round-trips — no layout
+  order involved); SysV IPC / signal-frame UAPI structs (repr(C) with
+  field-by-field population); no unions in the tree.
+- **The guard is structural now**: any future container_of site must
+  either use the offset_of!-arithmetic idiom or carry repr(C) with a
+  compile-time offset pin; the two epoll pins demonstrate the pattern
+  and fail the build on reorder.
 
 ## Primitive INV index (literal ids — machine-greppable)
 

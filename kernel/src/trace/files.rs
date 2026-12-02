@@ -29,6 +29,8 @@
 //! ├── options/            0755  one boolean file per trace option
 //! │   └── <option>        0644  "1\n"/"0\n"; write toggles
 //! └── events/
+//!     ├── header_page     0440  the ring-buffer header format description
+//!     │                         (generated from the record layout)
 //!     ├── enable          0640  all events (1/0/X, X = mixed)
 //!     └── <group>/
 //!         ├── enable      0640  the group's events (1/0/X)
@@ -464,6 +466,18 @@ pub fn register() {
         );
     }
 
+    // events/header_page: the ring-buffer header format description (the
+    // reference's binary-consumer contract, trace-cmd's parse input).
+    // Content is generated from the ring's actual record layout — see
+    // trace::header_page for the field list and the documented delta
+    // (fixed-slot ring vs the reference's variable-length sub-buffer).
+    tracefs::create_file(
+        &format!("{}/header_page", events_dir),
+        0o440,
+        || trace::header_page().into_bytes(),
+        None::<fn(&[u8]) -> i32>,
+    );
+
     // The whole-tree switch (events/enable): 1/0/X across every event.
     tracefs::create_file(
         &format!("{}/enable", events_dir),
@@ -673,10 +687,15 @@ pub fn init_from_cmdline() {
             if name.is_empty() {
                 continue;
             }
+            #[cfg(feature = "debug-active")]
             if trace::ftrace::set_tracer(name) == 0 {
                 picked += 1;
             } else {
                 crate::println!("[trace] ftrace=: no such tracer '{}'", name);
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                let _ = name;
             }
         }
         if picked > 0 {
@@ -775,7 +794,16 @@ fn register_active_files() {
     tracefs::create_file(
         &format!("{}/available_filter_functions", TRACING_DIR),
         0o444,
-        || trace::ftrace::available_filter_functions().into_bytes(),
+        || {
+            #[cfg(feature = "debug-active")]
+            {
+                trace::ftrace::available_filter_functions().into_bytes()
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                alloc::vec::Vec::new()
+            }
+        },
         None::<fn(&[u8]) -> i32>,
     );
     tracefs::create_file(
@@ -784,7 +812,14 @@ fn register_active_files() {
         || glob_list_text(trace::ftrace_filter_globs_path()),
         Some(|buf: &[u8]| {
             let globs = parse_glob_lines(buf);
-            trace::ftrace::set_filter(&globs);
+            #[cfg(feature = "debug-active")]
+            {
+                trace::ftrace::set_filter(&globs);
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                let _ = &globs;
+            }
             0
         }),
     );
@@ -794,7 +829,14 @@ fn register_active_files() {
         || glob_list_text(trace::ftrace_notrace_globs_path()),
         Some(|buf: &[u8]| {
             let globs = parse_glob_lines(buf);
-            trace::ftrace::set_notrace(&globs);
+            #[cfg(feature = "debug-active")]
+            {
+                trace::ftrace::set_notrace(&globs);
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                let _ = &globs;
+            }
             0
         }),
     );

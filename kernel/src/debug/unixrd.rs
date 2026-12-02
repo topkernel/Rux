@@ -155,17 +155,16 @@ pub fn on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let v = match crate::cmdline::get_cmdline() {
-                None => return false,
-                Some(_) => crate::cmdline::get_param("unixrd").as_deref() == Some("1"),
-            };
+            // Arming is the enable_debug_unixrd config key (the unixrd=1
+            // boot flag is gone; user directive 2026-12-01) — the verdict
+            // is a constant, so the old never-cache-before-cmdline dance
+            // has nothing left to guard.
+            let v = crate::config::DEBUG_UNIXRD;
             ARMED8.store(if v { 2 } else { 1 }, Relaxed);
             ENABLED.store(v, Relaxed);
-            crate::pr_warn!(
-                "unixrd: {} (cmdline unixrd param = {:?})",
-                if v { "armed" } else { "off" },
-                crate::cmdline::get_param("unixrd")
-            );
+            if v {
+                crate::pr_warn!("unixrd: armed (config enable_debug_unixrd)");
+            }
             v
         }
     }

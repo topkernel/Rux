@@ -2830,6 +2830,51 @@ tracepoints! {
         let kind = args[0];
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
+
+    /// rux:hardlockup — the NMI hard-lockup detector (debug-alignment
+    /// GAP 1, nmi-watch lane; the event IS the detector's structured
+    /// observation — the human splat goes to the lockless console
+    /// because NMI context cannot printk). Emitted once per lockup
+    /// episode from NMI context (rate-limited by the episode latch):
+    /// kind=0 SPLAT, pid= the interrupted task, a= the frozen
+    /// serviced-tick count, b= the elapsed seconds.
+    EVENT_HARDLOCKUP / hardlockup_fmt / trace_hardlockup :
+        "rux", "hardlockup", 111,
+    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
+    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
+             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
+             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
+    call (kind: u32, pid: u32, a: u64, b: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        let kind = args[0];
+        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
+    };
+
+    /// rux:chbracket — the silent-child-hang bracket (childhang lane;
+    /// the event IS the gate for the fatal-signal bracket dump). When a
+    /// bench-shaped task (comm prefix "lat_") receives SIGTERM/SIGKILL
+    /// from userspace, the delivery site dumps the victim's exact
+    /// position: task state, trap frame (user rip/rsp/orig_rax), and a
+    /// low-fd snapshot with per-pipe readable counts — the byte-level
+    /// state of the benchmp control pipes at kill time. Budget lives at
+    /// the call site (8/boot); the human splat is serial pr_warn
+    /// because the hang windows die with the boot.
+    EVENT_CHBRACKET / chbracket_fmt / trace_chbracket :
+        "rux", "chbracket", 112,
+    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"BRACKET\" }), REC->kind, REC->pid, REC->a, REC->b",
+    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
+             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
+             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
+    call (kind: u32, pid: u32, a: u64, b: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        let kind = match args[0] {
+            0 => "BRACKET",
+            _ => "?",
+        };
+        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
+    };
 }
 /// The trace_marker pseudo-event. NOT in EVENTS on purpose: a marker
 /// is not an enable-gated tracepoint (the reference records marker
@@ -3056,6 +3101,65 @@ pub const RING_MIN_KB: usize = 8;
 /// value). Rux clamps explicitly instead of attempting the allocation:
 /// a silent no-op resize reads as a bug, a clamped read-back does not.
 pub const RING_MAX_KB: usize = 8192;
+
+/// The tracefs `events/header_page` body: the ring-buffer header format
+/// description the reference exposes for its binary page consumers
+/// (trace-cmd parses this file to learn the buffer layout). The
+/// reference's shape is four `field:` lines over its variable-length
+/// sub-buffer page (timestamp / commit / overwrite / data); Rux's ring
+/// is a per-CPU FIXED-SLOT ring, so the file describes the actual slot
+/// header — every line is generated from the `TraceRecord` layout
+/// (`core::mem::offset_of!` / `size_of`, so the description cannot
+/// drift from the struct), in the reference's exact line grammar:
+/// `\tfield: <type> <name>;\toffset:<o>;\tsize:<s>;\tsigned:<b>;\n`.
+///
+/// Delta vs the reference (honest, documented): no commit/overwrite
+/// split — Rux records are whole-slot writes under the ring's seqlock
+/// discipline (INV-TRACERING-2), so there is no partial-commit word to
+/// describe; `data` corresponds to the whole fixed 128-byte slot.
+pub fn header_page() -> String {
+    let mut out = String::with_capacity(512);
+    let mut line = |out: &mut String, ty: &str, name: &str, off: usize, size: usize, signed: bool| {
+        out.push_str("\tfield: ");
+        out.push_str(ty);
+        out.push(' ');
+        out.push_str(name);
+        out.push_str(";\toffset:");
+        push_usize(out, off);
+        out.push_str(";\tsize:");
+        push_usize(out, size);
+        out.push_str(";\tsigned:");
+        out.push_str(if signed { "1" } else { "0" });
+        out.push_str(";\n");
+    };
+    line(&mut out, "u64", "seq", core::mem::offset_of!(TraceRecord, seq), core::mem::size_of::<u64>(), false);
+    line(&mut out, "u64", "timestamp", core::mem::offset_of!(TraceRecord, ts_ns), core::mem::size_of::<u64>(), false);
+    line(&mut out, "u32", "pid", core::mem::offset_of!(TraceRecord, pid), core::mem::size_of::<u32>(), false);
+    line(&mut out, "u16", "cpu", core::mem::offset_of!(TraceRecord, cpu), core::mem::size_of::<u16>(), false);
+    line(&mut out, "u16", "event_id", core::mem::offset_of!(TraceRecord, event_id), core::mem::size_of::<u16>(), false);
+    line(&mut out, "char[5]", "flags", core::mem::offset_of!(TraceRecord, flags), 5, false);
+    line(&mut out, "char[16]", "comm", core::mem::offset_of!(TraceRecord, comm), 16, false);
+    line(&mut out, "u64[10]", "args", core::mem::offset_of!(TraceRecord, args), core::mem::size_of::<[u64; TRACE_ARGS]>(), false);
+    out
+}
+
+/// Decimal push helper for the header_page lines (no allocation).
+fn push_usize(out: &mut String, mut v: usize) {
+    let mut buf = [0u8; 20];
+    let mut n = 0;
+    if v == 0 {
+        buf[0] = b'0';
+        n = 1;
+    }
+    while v > 0 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in (0..n).rev() {
+        out.push(buf[i] as char);
+    }
+}
 
 /// One buffer's size in KiB -> capacity in records (TraceRecord is
 /// 128 bytes, so exactly 8 records per KiB; the arithmetic below

@@ -1,0 +1,13 @@
+# Drill build: the synthetic spinlock deadlock (kernel/configs/
+# drill-dlspin.toml). Selected by `make build DRILL=dlspin` (which also
+# arms the debug-dlspin Cargo feature — the bundle is compile-out
+# gated, so the drill build needs both the feature and this key).
+#
+# After SMP comes up, a holder kthread freezes holding the test lock
+# with interrupts disabled and a driver task spins on it; the dlspin
+# last-gasp bundle must name HOLDER + waiter from the log alone. The
+# holder releases once the bundle completed (240 s safety cap), so the
+# boot continues. A drill boot is ALWAYS an explicit build.
+
+[features]
+enable_debug_drill_dlspin = true

@@ -82,6 +82,16 @@ impl fmt::Write for ConsoleWriter {
                 self.buf[self.len] = b'\r';
                 self.buf[self.len + 1] = b'\n';
                 self.len += 2;
+                // panic-chain lane: FLUSH EVERY LINE. The writer used to
+                // flush only at 128-byte staging boundaries and at Drop —
+                // and a panic report that wedges mid-write (IPI loop,
+                // pstore, dump fault) lost every byte still staged (the
+                // drop flush never ran): observed live on the riscv
+                // drill boot — the report died mid-message and the CSR
+                // dump, register dump and the whole named Call Trace
+                // never reached the serial line. A diagnostic report
+                // must be ON THE WIRE when its line is written.
+                self.flush();
             } else {
                 if self.len == self.buf.len() {
                     self.flush();
@@ -131,134 +141,320 @@ pub(crate) fn caller_return_address() -> u64 {
 
 /// Unwind one frame: given a frame pointer, return (return_addr, next_fp).
 ///
-/// riscv64 frame layout: [fp] = saved_fp, [fp+8] = return_addr.
-/// x86_64 frame layout:  [rbp] = saved_rbp, [rbp+8] = return_addr.
-/// The frame-word reads are the audited edge's INV-FOR-2 arm.
+/// The per-arch saved-pair layouts live in the audited edge
+/// (forensics_edges::unwind_frame_raw): riscv64 keeps the pair BELOW
+/// the frame top ([fp-8] = ra, [fp-0x10] = saved s0); x86_64 and
+/// aarch64 keep it AT/above it ([fp] = caller's fp, [fp+8] = ra).
 #[inline]
 fn unwind_frame(fp: u64) -> Option<(u64, u64)> {
     crate::debug::forensics_edges::unwind_frame_raw(fp)
 }
 
-/// Walk frame pointers and call the callback for each frame.
-///
-/// Reads the current frame pointer via inline asm, then iterates the frame
-/// pointer chain: `[fp]` = saved_fp, `[fp+8]` = return_addr.
-///
-/// # Arguments
-/// * `cb` - Callback called as `cb(program_counter, frame_pointer)` for each frame.
-///
-/// # Safety
-/// Reads from memory via frame pointer chain. Caller must ensure the stack
-/// is in a valid state (not corrupted). Validates alignment and address range.
-pub fn walk_stack_trace(cb: &mut dyn FnMut(u64, u64)) {
-    let mut fp: u64 = current_frame_pointer();
+// ============================================================================
+// The validated frame-pointer walk (ONE implementation, every splat path)
+// ============================================================================
 
-    let mut frame_count = 0u32;
-    while fp != 0 && frame_count < 32 {
-        // Validate fp: must be 8-byte aligned and inside a window the
-        // kernel actually maps — the old `>= 0x8000_0000` lower bound
-        // let a junk frame pointer like 0x4f30_0000_edfe_0dd8 through (8
-        // aligned, inside the giant band, but unmapped): the WARN path
-        // faulted the kernel mid-print (KERNPANIC re-entered during
-        // dump, coverage-suite boot 2026-11-28). Two windows are legal
-        // per arch: the IMAGE half (boot/init stacks + text) and the
-        // DIRECT MAP (task stacks from the compact-stack slab / heap
-        // live here). Per-arch constants mirror the memory-layout
-        // modules' PAGE_OFFSET / KERNEL_LINK_ADDR. Anything else cannot
-        // be a frame.
-        #[cfg(feature = "riscv64")]
-        {
-            const IMG_LO: u64 = 0xffff_ffff_8000_0000;
-            const IMG_HI: u64 = 0xffff_ffff_8200_0000;
-            const MAP_LO: u64 = 0xffff_ffd6_0000_0000;
-            const MAP_HI: u64 = 0xffff_ffe0_0000_0000; // 64 GiB direct map
-            let ok = (fp >= IMG_LO && fp < IMG_HI) || (fp >= MAP_LO && fp < MAP_HI);
-            if !ok || fp % 8 != 0 {
-                break;
-            }
-        }
-        #[cfg(feature = "x86_64")]
-        {
-            const IMG_LO: u64 = 0xffff_ffff_8000_0000;
-            const IMG_HI: u64 = 0xffff_ffff_8200_0000;
-            const MAP_LO: u64 = 0xffff_8880_0000_0000;
-            const MAP_HI: u64 = 0xffff_c880_0000_0000; // 64 TiB direct map
-            let ok = (fp >= IMG_LO && fp < IMG_HI) || (fp >= MAP_LO && fp < MAP_HI);
-            if !ok || fp % 8 != 0 {
-                break;
-            }
-        }
-        #[cfg(feature = "aarch64")]
-        {
-            const IMG_LO: u64 = 0xffff_ffff_8000_0000;
-            const IMG_HI: u64 = 0xffff_ffff_ff00_0000;
-            const MAP_LO: u64 = 0xffff_c000_0000_0000;
-            const MAP_HI: u64 = 0xffff_e000_0000_0000; // linear map half
-            let ok = (fp >= IMG_LO && fp < IMG_HI) || (fp >= MAP_LO && fp < MAP_HI);
-            if !ok || fp % 8 != 0 {
-                break;
-            }
-        }
-        #[cfg(not(any(feature = "riscv64", feature = "x86_64", feature = "aarch64")))]
-        {
-            let _ = fp;
-            break;
-        }
+/// Kernel-text membership: `pc` inside [_stext, _etext). All three arch
+/// linker scripts define the pair (x86_64/riscv64/aarch64). The frame
+/// walk uses ksyms resolution as the trust criterion and this range as
+/// the rejection screen — a .rodata/data/heap word read from a bad slot
+/// can be a canonical kernel address but is never inside [_stext,
+/// _etext).
+pub fn in_kernel_text(pc: u64) -> bool {
+    extern "C" {
+        static _stext: u8;
+        static _etext: u8;
+    }
+    // Linker-script absolute symbols: addr_of! only (never dereference
+    // — their "storage" is the .text section itself).
+    let lo = core::ptr::addr_of!(_stext) as u64;
+    let hi = core::ptr::addr_of!(_etext) as u64;
+    lo != 0 && hi > lo && pc >= lo && pc < hi
+}
 
-        if let Some((ret_addr, next_fp)) = unwind_frame(fp) {
-            cb(ret_addr, fp);
+/// One recorded frame of a validated walk.
+pub struct ChainFrame {
+    /// Return address saved in this frame (a pc inside the caller).
+    pub ra: u64,
+    /// The frame pointer this frame was read from.
+    pub fp: u64,
+    /// True when `ra` sits in kernel text AND resolves in the ksyms
+    /// table (the reliable-frame bar). False = the walk stops here and
+    /// the frame prints as "?".
+    pub resolved: bool,
+}
 
-            // Check if next fp is valid (should be > current fp or 0)
-            if next_fp <= fp {
-                break;
-            }
-            fp = next_fp;
-        } else {
-            break;
-        }
-        frame_count += 1;
+/// Is `fp` a frame pointer this CPU's walk may dereference?
+///
+/// The gates, in order (a frame failing ANY of them ends the chain):
+/// non-zero, 8-byte aligned, readable kernel memory
+/// (memwatch::kernel_va_readable — the bounded image + linear-map
+/// predicate the DFX walkers share, NOT the old arch-window
+/// hand-constants), and strictly above the previous frame (stacks grow
+/// down; a chain that descends or repeats is a loop or junk).
+fn plausible_frame_fp(fp: u64, prev: Option<u64>) -> bool {
+    if fp == 0 || fp & 7 != 0 {
+        return false;
+    }
+    if !crate::debug::memwatch::kernel_va_readable(fp as usize) {
+        return false;
+    }
+    match prev {
+        Some(p) => fp > p,
+        None => true,
     }
 }
 
-/// Print formatted stack trace to console (bypasses printk ring buffer).
+/// THE validated frame-pointer walk — one implementation for every
+/// stack-printing path (panic, oops, KERNPANIC, WARN/BUG, softlockup,
+/// hung-task, REMOTE-BT). Reference bar (user directive 2026-12-01):
+/// each candidate frame is validated — frame pointer readable and
+/// ascending, return address a kernel-text address that resolves in
+/// the ksyms symbol table; the first unreliable frame is RECORDED with
+/// resolved=false (prints as "?") and the walk STOPS — frames beyond
+/// an unreliable link are not evidence.
 ///
-/// Output format:
+/// `start_fp` is the frame to record FIRST (its saved return address
+/// lands in out[0]). Pass `current_frame_pointer()` for the current
+/// stack (read it in the caller's frame — the helper is #[inline(always)]
+/// for that reason), or a captured pt_regs fp for an interrupted
+/// context. Returns the number of frames recorded (0..=N).
+///
+/// Allocation-free and lock-free: safe on the panic path (the raw
+/// sink is the caller's).
+pub fn walk_frames_validated<const N: usize>(start_fp: u64, out: &mut [ChainFrame; N]) -> usize {
+    for slot in out.iter_mut() {
+        slot.ra = 0;
+        slot.fp = 0;
+        slot.resolved = false;
+    }
+    let mut fp = start_fp;
+    let mut prev: Option<u64> = None;
+    let mut n = 0usize;
+    while n < N {
+        if !plausible_frame_fp(fp, prev) {
+            break;
+        }
+        let Some((ra, next)) = unwind_frame(fp) else {
+            break;
+        };
+        // lookup_ra (not lookup): a frame's ra is a RETURN ADDRESS — at
+        // a symbol boundary it belongs to the predecessor (tail-region
+        // call), not to the neighbor that owns the next address.
+        let resolved = in_kernel_text(ra) && crate::debug::ksyms::lookup_ra(ra).is_some();
+        out[n] = ChainFrame {
+            ra,
+            fp,
+            resolved,
+        };
+        n += 1;
+        if !resolved {
+            // mark-and-stop: a frame whose return address is not a
+            // resolvable kernel-text pc ends the reliable chain here.
+            break;
+        }
+        prev = Some(fp);
+        fp = next;
+    }
+    n
+}
+
+/// Walk the CURRENT stack with the validated engine and call the
+/// callback for each frame (callback shape preserved for the existing
+/// consumers; the last callback call may be the marked-unreliable
+/// frame the walk stopped at).
+///
+/// # Safety
+/// Reads from memory via the frame-pointer chain. Every frame word is
+/// validated before the read (aligned, readable kernel memory,
+/// strictly ascending) — a corrupted chain terminates the walk instead
+/// of faulting.
+pub fn walk_stack_trace(cb: &mut dyn FnMut(u64, u64)) {
+    let fp: u64 = current_frame_pointer();
+    let mut frames = [const {
+        ChainFrame {
+            ra: 0,
+            fp: 0,
+            resolved: false,
+        }
+    }; 32];
+    let n = walk_frames_validated(fp, &mut frames);
+    for f in frames.iter().take(n) {
+        cb(f.ra, f.fp);
+    }
+}
+
+/// Symbolize one RETURN ADDRESS into a raw byte sink, ALLOCATION-FREE
+/// (the KERNPANIC printers must not format! through a possibly-dead
+/// heap): `name+0xoff/0xsize` when the ksyms table resolves the ra
+/// (lookup_ra — boundary-aware), `?` when it does not.
+pub fn write_sym_raw(put: &mut dyn FnMut(u8), pc: u64) {
+    match crate::debug::ksyms::lookup_ra(pc) {
+        Some((name, addr, size)) => {
+            for &b in name.as_bytes() {
+                put(b);
+            }
+            const PLUS: &[u8] = b"+0x";
+            for &b in PLUS {
+                put(b);
+            }
+            put_hex_raw(put, pc.wrapping_sub(addr));
+            if size > 0 {
+                const SLASH: &[u8] = b"/0x";
+                for &b in SLASH {
+                    put(b);
+                }
+                put_hex_raw(put, size);
+            }
+        }
+        None => put(b'?'),
+    }
+}
+
+fn put_hex_raw(put: &mut dyn FnMut(u8), v: u64) {
+    // v == 0 prints "0"; otherwise strip leading zero nibbles. The
+    // shift below is bounded at 60 — the first draft's `v >> 64`
+    // tripped the debug build's shift-overflow panic INSIDE the
+    // reject-chain drill (observed live: the printer itself panicked
+    // before printing a single frame — a chain printer must never be
+    // able to panic).
+    if v == 0 {
+        put(b'0');
+        return;
+    }
+    let mut sh: i32 = 60;
+    while sh > 0 && (v >> sh) & 0xF == 0 {
+        sh -= 4;
+    }
+    while sh >= 0 {
+        let nib = (v >> sh) & 0xF;
+        put(if nib < 10 {
+            b'0' + nib as u8
+        } else {
+            b'a' + (nib - 10) as u8
+        });
+        sh -= 4;
+    }
+}
+
+/// Linux-style rendering of a RETURN ADDRESS (`func+0x1a/0x40` /
+/// `?`) through the boundary-aware [`ksyms::lookup_ra`].
+fn format_ra(pc: u64) -> alloc::string::String {
+    match crate::debug::ksyms::lookup_ra(pc) {
+        Some((name, addr, size)) => {
+            let off = pc - addr;
+            if size > 0 {
+                alloc::format!("{}+0x{:x}/0x{:x}", name, off, size)
+            } else {
+                alloc::format!("{}+0x{:x}", name, off)
+            }
+        }
+        None => "?".into(),
+    }
+}
+
+/// Print a validated chain through a raw byte sink — the trap/panic
+/// printers' shape (uart_putc_raw / putfrag; no locks, no allocation,
+/// no printk ring). Each line:
+///
 /// ```text
-/// Call trace:
-///   [<ffffffff80001234>] (current)
-///   [<ffffffff80005678>]
-///   [<ffffffff80009abc>]
+///   #00 [<ffffffff80123456>] rux::some::fn+0x12/0x40
+///   #02 [<ffffffff89001234>] ?
+/// ```
+///
+/// The "?" line is the frame the walk stopped at (unresolved return
+/// address) — the reliable chain is everything above it.
+pub fn print_chain_raw(start_fp: u64, max_frames: usize, put: &mut dyn FnMut(u8)) {
+    let mut frames = [const {
+        ChainFrame {
+            ra: 0,
+            fp: 0,
+            resolved: false,
+        }
+    }; 32];
+    let n = walk_frames_validated(start_fp, &mut frames);
+    let count = n.min(max_frames).min(32);
+    for (i, f) in frames.iter().take(count).enumerate() {
+        const H0: &[u8] = b"  #";
+        for &b in H0 {
+            put(b);
+        }
+        put_hex_raw(put, i as u64);
+        const H1: &[u8] = b" [<";
+        for &b in H1 {
+            put(b);
+        }
+        put_hex_raw(put, f.ra);
+        const H2: &[u8] = b">] ";
+        for &b in H2 {
+            put(b);
+        }
+        write_sym_raw(put, f.ra);
+        put(b'\n');
+    }
+    if count == 0 {
+        const NONE: &[u8] = b"  (no reliable frames - fp chain invalid or empty)\n";
+        for &b in NONE {
+            put(b);
+        }
+    }
+}
+
+/// Print the validated chain of the CURRENT stack to the console
+/// (bypasses printk ring buffer).
+///
+/// Output format (Linux's classic frame format: address, function name
+/// with offset/size; "?" on the first unreliable frame, where the walk
+/// stops):
+/// ```text
+/// Call Trace:
+///   [<ffffffff80001234>] rux::panic::handler+0x1a/0x40 (current)
+///   [<ffffffff80005678>] rux::victim::fn+0x0/0x30
+///   [<ffffffff80009abc>] ?
 /// ```
 pub fn dump_stack() {
     let mut w = ConsoleWriter::new();
 
-    // Print current ra first
-    let ra: u64 = caller_return_address();
+    // The first frame is read from THIS function's own frame pointer
+    // (current_frame_pointer is inline(always) — the read executes in
+    // dump_stack's frame), so out[0] is dump_stack's immediate caller:
+    // the report glue (panic/oops/warn handler) that "current" names.
+    let fp: u64 = current_frame_pointer();
+    let mut frames = [const {
+        ChainFrame {
+            ra: 0,
+            fp: 0,
+            resolved: false,
+        }
+    }; 32];
+    let n = walk_frames_validated(fp, &mut frames);
 
-    // Linux's classic frame format: the address, then the function name
-    // with the offset and the function size (Linux 4.x and still what
-    // most people read); "?" when the address resolves to no symbol.
     let _ = w.write_str("Call Trace:\n");
-    let _ = write!(
-        w,
-        "  [<{:016x}>] {} (current)\n",
-        ra,
-        crate::debug::ksyms::format_symbol(ra)
-    );
-
-    walk_stack_trace(&mut |pc, _fp| {
-        let _ = write!(
-            w,
-            "  [<{:016x}>] {}\n",
-            pc,
-            crate::debug::ksyms::format_symbol(pc)
-        );
-    });
+    for (i, f) in frames.iter().take(n).enumerate() {
+        if i == 0 {
+            let _ = write!(
+                w,
+                "  [<{:016x}>] {} (current)\n",
+                f.ra,
+                format_ra(f.ra)
+            );
+        } else {
+            let _ = write!(
+                w,
+                "  [<{:016x}>] {}\n",
+                f.ra,
+                format_ra(f.ra)
+            );
+        }
+    }
+    if n == 0 {
+        let _ = w.write_str("  (no reliable frames)\n");
+    }
 
     let _ = w.write_str("\n");
 }
 
-/// Same frame walk as dump_stack(), but through the printk ring
+/// Same validated walk as dump_stack(), but through the printk ring
 /// (KERN_ERR) instead of the raw UART.
 ///
 /// The raw-uart dump_stack() stays for true-panic contexts (trap/panic
@@ -268,20 +464,34 @@ pub fn dump_stack() {
 /// never entered the printk ring, so `dmesg` missed the report entirely
 /// and it was lost after reboot (2026-11-28 drill b3).
 pub fn dump_stack_ring() {
-    let ra: u64 = caller_return_address();
+    let fp: u64 = current_frame_pointer();
+    let mut frames = [const {
+        ChainFrame {
+            ra: 0,
+            fp: 0,
+            resolved: false,
+        }
+    }; 32];
+    let n = walk_frames_validated(fp, &mut frames);
     crate::pr_err!("Call Trace:");
-    crate::pr_err!(
-        "  [<{:016x}>] {} (current)",
-        ra,
-        crate::debug::ksyms::format_symbol(ra)
-    );
-    walk_stack_trace(&mut |pc, _fp| {
-        crate::pr_err!(
-            "  [<{:016x}>] {}",
-            pc,
-            crate::debug::ksyms::format_symbol(pc)
-        );
-    });
+    for (i, f) in frames.iter().take(n).enumerate() {
+        if i == 0 {
+            crate::pr_err!(
+                "  [<{:016x}>] {} (current)",
+                f.ra,
+                format_ra(f.ra)
+            );
+        } else {
+            crate::pr_err!(
+                "  [<{:016x}>] {}",
+                f.ra,
+                format_ra(f.ra)
+            );
+        }
+    }
+    if n == 0 {
+        crate::pr_err!("  (no reliable frames)");
+    }
 }
 
 // ============================================================================

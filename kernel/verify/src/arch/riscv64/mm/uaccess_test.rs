@@ -316,39 +316,51 @@ fn model_readable(addr: usize, n: usize) -> usize {
     })
 }
 
-unsafe fn copy_from_user(to: *mut u8, from: *const u8, n: usize) -> usize {
+fn copy_from_user(to: *mut u8, from: *const u8, n: usize) -> usize {
     let key = model_addr_of(from);
     let readable = model_readable(key, n);
     let off = key - MODEL_BASE;
     BACKING.with(|b| {
         let b = b.borrow();
         for (i, byte) in b[off..off + readable].iter().enumerate() {
-            *to.add(i) = *byte;
+            unsafe {
+                *to.add(i) = *byte;
+            }
         }
     });
     n - readable
 }
 
-unsafe fn copy_to_user(to: *mut u8, from: *const u8, n: usize) -> usize {
+fn copy_to_user(to: *mut u8, from: *const u8, n: usize) -> usize {
     let key = model_addr_of(to);
     let writable = model_readable(key, n);
     let off = key - MODEL_BASE;
     BACKING.with(|b| {
         let mut b = b.borrow_mut();
-        b[off..off + writable].copy_from_slice(core::slice::from_raw_parts(from, writable));
+        unsafe {
+            b[off..off + writable].copy_from_slice(core::slice::from_raw_parts(from, writable));
+        }
     });
     n - writable
 }
 
-unsafe fn __copy_from_user(to: *mut u8, from: *const u8, n: usize) -> usize {
+fn __copy_from_user(to: *mut u8, from: *const u8, n: usize) -> usize {
     copy_from_user(to, from, n)
 }
 
 // --- text-faithful mirror of kernel/src/arch/riscv64/uaccess.rs ---
+//
+// The three delegates below (get_user / strnlen_user / strncpy_from_user)
+// forward to `arch::arch_floor::riscv64::uaccess` in the kernel; the sync
+// checker resolves the delegate and compares against the arch_floor body.
+// The mirror bodies here are those arch_floor bodies verbatim, with the
+// model's `model_addr_of(p)` substituted for the kernel's `p as usize`
+// (the checker's v_transform canonicalizes it back for comparison) and
+// the USER_END constant in place of the kernel's crate path.
 
-/// Mirror of kernel get_user (riscv64/uaccess.rs).
-#[inline]
-pub unsafe fn get_user<T: Copy>(from: *const T) -> Option<T> {
+/// Mirror of the arch_floor get_user body (the real algorithm behind the
+/// kernel delegate).
+pub fn get_user<T: Copy>(from: *const T) -> Option<T> {
     let size = core::mem::size_of::<T>();
 
     if !access_ok(model_addr_of(from), size) {
@@ -364,15 +376,20 @@ pub unsafe fn get_user<T: Copy>(from: *const T) -> Option<T> {
     );
 
     if uncopied == 0 {
+        {
+        unsafe {
         Some(value.assume_init())
+        }
+        }
     } else {
         None
     }
 }
 
-/// Mirror of kernel put_user (riscv64/uaccess.rs).
-#[inline]
-pub unsafe fn put_user<T: Copy>(to: *mut T, value: T) -> bool {
+/// Mirror of kernel put_user (riscv64/uaccess.rs) — the body stayed at the
+/// original path (only the unsafe-carrying copy ops were collected), so
+/// this mirrors the wrapper text itself.
+pub fn put_user<T: Copy>(to: *mut T, value: T) -> bool {
     let size = core::mem::size_of::<T>();
 
     if !access_ok(model_addr_of(to), size) {
@@ -388,8 +405,9 @@ pub unsafe fn put_user<T: Copy>(to: *mut T, value: T) -> bool {
     uncopied == 0
 }
 
-/// Mirror of kernel strnlen_user (riscv64/uaccess.rs).
-pub unsafe fn strnlen_user(str: *const u8, maxlen: usize) -> usize {
+/// Mirror of the arch_floor strnlen_user body (the real algorithm behind
+/// the kernel delegate).
+pub fn strnlen_user(str: *const u8, maxlen: usize) -> usize {
     if maxlen == 0 {
         return 0;
     }
@@ -400,19 +418,24 @@ pub unsafe fn strnlen_user(str: *const u8, maxlen: usize) -> usize {
 
     let mut len = 0;
     while len < maxlen {
+        {
+        unsafe {
         match get_user(str.add(len) as *const u8) {
             Some(0) => return len + 1, // Include null terminator
             Some(_) => len += 1,
             None => return 0,
+        }
+        }
         }
     }
 
     0 // String too long
 }
 
-/// Mirror of kernel strncpy_from_user (riscv64/uaccess.rs). The
-/// `super::mm::user_addr::USER_END` path is canonicalized to this file's
-/// USER_END constant by the sync-checker transform.
+/// Mirror of the arch_floor strncpy_from_user body (the real algorithm
+/// behind the kernel delegate). The kernel's
+/// `crate::arch::riscv64::mm::user_addr::USER_END` path is canonicalized
+/// to this file's USER_END constant by the sync-checker transform.
 pub fn strncpy_from_user<'a>(from: *const u8, max_len: usize, buf: &'a mut [u8]) -> Result<&'a [u8], i64> {
     // EFAULT = 14
     const EFAULT: i64 = 14;
@@ -446,15 +469,19 @@ pub fn strncpy_from_user<'a>(from: *const u8, max_len: usize, buf: &'a mut [u8])
         // SAFETY: buf is `limit` bytes; done+want stays inside it. The
         // raw exception-table copy handles user faults: it returns the
         // bytes NOT copied of this chunk.
-        let uncopied = unsafe {
+        let uncopied = {
+            unsafe {
             __copy_from_user(buf.as_mut_ptr().add(done), from.add(done), want)
+            }
         };
         let got = want - uncopied;
         if uncopied > 0 {
             // SAFETY: zero the never-written tail so the NUL scan below
             // cannot see stale kernel bytes.
-            unsafe {
+            {
+                unsafe {
                 core::ptr::write_bytes(buf.as_mut_ptr().add(done + got), 0, uncopied)
+                }
             };
         }
         if let Some(rel) = buf[done..done + got].iter().position(|&b| b == 0) {

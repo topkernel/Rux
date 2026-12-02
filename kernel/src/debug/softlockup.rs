@@ -166,21 +166,44 @@ pub fn cpu_irq_frozen_ms(cpu: usize) -> u64 {
     (now - seen_at) / 1_000_000
 }
 
-/// Check all CPUs for softlockup.
-///
-/// Called periodically from timer interrupt handler.
-/// Reports any CPU that hasn't been touched for longer than the threshold.
+/// Check all CPUs for softlockup (no register frame available — the
+/// riscv64/aarch64 twin call sites keep this form).
 pub fn check() {
+    check_inner(None);
+}
+
+/// Check all CPUs for softlockup, carrying the TICK'S INTERRUPTED
+/// FRAME (debug-alignment GAP 2, nmi-watch lane). When the detector
+/// names THIS CPU, `regs` IS the stuck context's full register image
+/// (the tick interrupted the spinner on the stuck CPU itself — the
+/// reference's show_regs(regs) mechanism: its hrtimer callback receives
+/// the interrupted pt_regs from the tick run loop and prints them).
+/// When it names a PEER, the registers come from the peer's own
+/// interrupt frame via the extended REMOTE-BT capture (INV-ARCH-IPI-25)
+/// — both paths capture registers ON the stuck CPU by an interrupting
+/// frame, never fabricated from task->thread.sp guesses.
+pub fn check_intr(regs: &crate::arch::pt_regs::PtRegs) {
+    check_inner(Some(regs));
+}
+
+fn check_inner(regs: Option<&crate::arch::pt_regs::PtRegs>) {
+    // R57: refresh the timer-count liveness table on EVERY boot, before
+    // any consumer (the scheduler's slot-capture steal) reads it. This
+    // used to sit after the ENABLED gate — safe only because init() armed
+    // the detector on every boot; the release-gate consolidation makes
+    // the detector default-OFF (config::DEBUG_SOFTLOCKUP), and the
+    // scheduler's cpu_irq_frozen_ms/last_touch_ns consumers are
+    // load-bearing whether or not the detector reports. The cost when the
+    // detector is off is exactly this refresh loop (the part the
+    // scheduler depends on) + one Acquire load.
+    let now = now_ns();
+    note_irq_counts(now);
+
     if !ENABLED.load(Ordering::Acquire) || !watchdog_enabled() {
         return;
     }
 
-    let now = now_ns();
     let threshold_ns = threshold_secs().saturating_mul(1_000_000_000);
-
-    // R57: refresh the timer-count liveness table before any consumer
-    // (the scheduler's slot-capture steal) reads it.
-    note_irq_counts(now);
 
     for cpu in 0..MAX_CPUS {
         // Skip CPUs that haven't received any timer interrupt yet.
@@ -252,6 +275,21 @@ pub fn check() {
                 crate::pr_err!("  CPU: {} PID: {} pc={:#x}", cpu, pid, pc);
             }
 
+            // GAP 2 (nmi-watch): show_regs parity. Self case — this CPU's
+            // own tick frame IS the stuck context (the tick interrupted the
+            // spinner); print the full register set + the interrupted
+            // kernel chain from it (reference show_regs shape). Peer case
+            // — the extended REMOTE-BT below now captures and prints the
+            // peer's own entry-frame registers.
+            #[cfg(feature = "x86_64")]
+            if cpu == crate::arch::cpu_id() as usize {
+                if let Some(r) = regs {
+                    let mut w = backtrace::ConsoleWriter::new();
+                    crate::arch::x86_64::trap::oops_show_regs(&mut w, r);
+                    print_chain_ring(&mut w, r.rbp);
+                }
+            }
+
             // Stack trace — ring variant (raw-uart dump_stack() is
             // panic-only).
             backtrace::dump_stack_ring();
@@ -270,5 +308,39 @@ pub fn check() {
             // Taint kernel
             taint::add_taint(taint::TaintFlags::SOFTLOCKUP);
         }
+    }
+}
+
+/// GAP 2 helper: print the interrupted context's kernel frame-pointer
+/// chain through the printk-ring writer. THE validated walk
+/// (walk_frames_validated — fp readable/aligned/ascending, ra kernel
+/// text + ksyms-resolved, first unresolved frame prints "?" and the
+/// walk stops): one implementation for every splat path, no per-path
+/// divergent walkers. Symbolization uses ksyms::format_symbol —
+/// allocation is legal here (this runs on the healthy observer's tick,
+/// the same context the oops report prints in).
+#[cfg(feature = "x86_64")]
+fn print_chain_ring(w: &mut backtrace::ConsoleWriter, start_rbp: u64) {
+    use core::fmt::Write;
+    let _ = w.write_str("Call trace (interrupted context):\n");
+    let mut frames = [const {
+        backtrace::ChainFrame {
+            ra: 0,
+            fp: 0,
+            resolved: false,
+        }
+    }; 24];
+    let n = backtrace::walk_frames_validated(start_rbp, &mut frames);
+    for (i, f) in frames.iter().take(n).enumerate() {
+        let _ = writeln!(
+            w,
+            "  #{:02} {:#x} {}",
+            i,
+            f.ra,
+            crate::debug::ksyms::format_symbol(f.ra)
+        );
+    }
+    if n == 0 {
+        let _ = w.write_str("  (no frames - interrupted in user mode or wild rbp)\n");
     }
 }

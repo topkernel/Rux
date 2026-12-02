@@ -29,9 +29,11 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// The runtime gate (the sysctl's storage). Default OFF, like the
-/// reference.
-static SCHEDSTATS: AtomicBool = AtomicBool::new(false);
+/// The runtime gate (the sysctl's storage). Release default OFF, like the
+/// reference; the debug profile (config::DEBUG_SCHEDSTATS — Kernel.toml
+/// enable_debug_schedstats, armed by DEBUG=1) turns the accounting on at
+/// boot.
+static SCHEDSTATS: AtomicBool = AtomicBool::new(crate::config::DEBUG_SCHEDSTATS);
 
 /// Is per-task scheduler statistics accounting on?
 #[inline]

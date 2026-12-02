@@ -5266,7 +5266,18 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
     // callback goes through the INV-VFSOPS-1 dispatchers.
     // rux:openpath stage timing (the lat_fs open(O_CREAT) campaign):
     // cumulative ns since entry at each stage gate.
-    let op_t0 = crate::drivers::timer::read_time();
+    // The openpath stage traces are debug instrumentation (armed only
+    // via trace_event=openpath), but the arguments evaluate at the CALL
+    // SITE — each stage burned a read_time (lfence + the global
+    // TSC-ratchet cacheline lock) per open even with the event off, five
+    // clock reads per open(2) on the create hot path. Gate the whole
+    // family on one armed probe: no clock reads when unarmed.
+    let openpath_on = crate::trace::EVENT_OPENPATH.armed();
+    let op_t0 = if openpath_on {
+        crate::drivers::timer::read_time()
+    } else {
+        0
+    };
     {
         let o_creat = (flags & FileFlags::O_CREAT) != 0;
         let o_excl = (flags & FileFlags::O_EXCL) != 0;
@@ -5343,22 +5354,26 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
         // (Linux handle_truncate runs only when the open did NOT create
         // the file — a fresh O_CREAT inode starts empty and stays silent).
         let mut existed_before_trunc = false;
-        crate::trace::trace_openpath(
-            0,
-            if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
-            (crate::drivers::timer::read_time() - op_t0) / 10,
-        );
+        if openpath_on {
+            crate::trace::trace_openpath(
+                0,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
         let (inode, opened_dentry) = match path_lookup(filename, lookup_flags) {
             Ok(vpath) => {
                 if o_excl && o_creat {
                     return Err(errno::Errno::FileExists.as_neg_i32());
                 }
                 let inode = vpath.inode.ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
-                crate::trace::trace_openpath(
-                    1,
-                    if o_creat { 1 } else { 0 },
-                    (crate::drivers::timer::read_time() - op_t0) / 10,
-                );
+                if openpath_on {
+                    crate::trace::trace_openpath(
+                        1,
+                        if o_creat { 1 } else { 0 },
+                        (crate::drivers::timer::read_time() - op_t0) / 10,
+                    );
+                }
                 // Deferred mount-ro gate (see the header comment): a
                 // write-intent open of an EXISTING file fails EROFS on a
                 // read-only mount ONLY for regular files (the LTP
@@ -5495,11 +5510,13 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
                     inherit_setgid_dir_gid(&parent_inode, &new_inode);
                     vfs_dir_epoch_bump();
                     parent_inode.dir_mut_gen_bump();
-                    crate::trace::trace_openpath(
-                        2,
-                        1,
-                        (crate::drivers::timer::read_time() - op_t0) / 10,
-                    );
+                    if openpath_on {
+                        crate::trace::trace_openpath(
+                            2,
+                            1,
+                            (crate::drivers::timer::read_time() - op_t0) / 10,
+                        );
+                    }
                     new_inode
                 };
                 // Cache new dentry (replace stale/negative dentry)
@@ -5526,6 +5543,14 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             }
             Err(e) => return Err(e),
         };
+        if openpath_on {
+            crate::trace::trace_openpath(
+                4,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
+
 
         // Directory -> redirect to opendir
         if inode.mode.is_directory() {
@@ -5643,6 +5668,13 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             file.set_dentry(d);
         }
 
+        if openpath_on {
+            crate::trace::trace_openpath(
+                5,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
         // Get FileOps from inode callback (INV-VFSOPS-1 dispatchers;
         // absent ops map to no-op, matching the original None branches).
         if let Some(ops) = inode.ops {
@@ -5671,6 +5703,13 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             trunc_modified = existed_before_trunc;
         }
 
+        if openpath_on {
+            crate::trace::trace_openpath(
+                6,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
         match get_file_fd_install(Arc::clone(&file)) {
             Some(fd) => {
                 // inotify: successful open → IN_OPEN (parent watches get
@@ -5680,11 +5719,13 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
                 if trunc_modified {
                     crate::fs::inotify::notify_file(&file, ino::IN_MODIFY);
                 }
-                crate::trace::trace_openpath(
-                    3,
-                    u64::from((flags & FileFlags::O_CREAT) != 0),
-                    (crate::drivers::timer::read_time() - op_t0) / 10,
-                );
+                if openpath_on {
+                    crate::trace::trace_openpath(
+                        3,
+                        u64::from((flags & FileFlags::O_CREAT) != 0),
+                        (crate::drivers::timer::read_time() - op_t0) / 10,
+                    );
+                }
                 Ok(fd)
             }
             None => Err(errno::Errno::TooManyOpenFiles.as_neg_i32()),
@@ -5770,6 +5811,15 @@ pub fn file_read(fd: usize, buf: &mut [u8], count: usize) -> Result<usize, i32> 
     // (unsafe-slim r3) slice-typed dispatch (File::read_slice).
     match get_file_fd(fd) {
         Some(file) => {
+            // Mode-bit gate (reference fmode READ check): a descriptor
+            // opened write-only must not serve reads — read(2) answers
+            // EBADF (LTP read02 family; the kselftest divergence pin
+            // 2026-11-30 saw the read served).
+            if file.flags().bits() & crate::fs::file::FileFlags::O_ACCMODE
+                == crate::fs::file::FileFlags::O_WRONLY
+            {
+                return Err(errno::Errno::BadFileNumber.as_neg_i32());
+            }
             let read_count = count.min(buf.len());
             let result = file.read_slice(&mut buf[..read_count]);
             if result < 0 {
@@ -5797,6 +5847,14 @@ pub fn file_write(fd: usize, buf: &[u8], count: usize) -> Result<usize, i32> {
     // (unsafe-slim r3) slice-typed dispatch (File::write_slice).
     match get_file_fd(fd) {
         Some(file) => {
+            // Mode-bit gate (reference fmode WRITE check): a descriptor
+            // opened read-only must not serve writes — write(2) answers
+            // EBADF.
+            if file.flags().bits() & crate::fs::file::FileFlags::O_ACCMODE
+                == crate::fs::file::FileFlags::O_RDONLY
+            {
+                return Err(errno::Errno::BadFileNumber.as_neg_i32());
+            }
             let write_count = count.min(buf.len());
             let result = file.write_slice(&buf[..write_count]);
             if result < 0 {

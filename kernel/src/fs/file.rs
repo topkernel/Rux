@@ -1270,7 +1270,46 @@ impl FdTable {
         }
         // The slot now owns one reference (published with Release so the
         // File's fields are visible to lock-free readers' Acquire loads).
-        self.slots[fd].0.store(Arc::into_raw(file) as *mut File, Ordering::Release);
+        let installed_raw = Arc::into_raw(file.clone()) as *mut File;
+        let file_id_snapshot = file.file_id;
+        drop(file);
+        let installed = installed_raw;
+        // childhang lane: the bench child's fd3 slot was rewritten
+        // post-fork to another File (FORK-FD3 proved the copy correct).
+        // Log every low-fd install with its owning table for bench-era
+        // tasks (budget 16) — a misdirected install names itself here.
+        {
+            static INSL_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            if INSL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 28 && fd < 16 {
+                if let Some(t) = crate::sched::current() {
+                    let comm = t.comm_str();
+                    if alloc::string::ToString::to_string(&comm).starts_with("lat_")
+                        || t.pid() == 1
+                        || (t.pid() >= 300 && t.pid() < 320)
+                    {
+                        use crate::console::putchar_no_lock as iput;
+                        let mut s = alloc::string::String::new();
+                        use core::fmt::Write;
+                        let _ = write!(
+                            s,
+                            "FD-INSTALL pid={} j={} table={:#x} box={:#x} fd={} file={:#x} fid={}\n",
+                            t.pid(),
+                            crate::drivers::timer::get_jiffies(),
+                            self as *const _ as usize,
+                            self.slots_box_base(),
+                            fd,
+                            installed as usize,
+                            file_id_snapshot
+                        );
+                        for &c in s.as_bytes() {
+                            iput(c);
+                        }
+                    }
+                }
+            }
+        }
+        self.slots[fd].0.store(installed, Ordering::Release);
         // Clear any stale CLOEXEC bit from a previous occupant of this fd
         // number (regression round 5, MED: closed CLOEXEC fds leaked the
         // bit to the next file that reused the number).
@@ -1505,6 +1544,12 @@ impl FdTable {
         crate::fs::fdreap::retire_complete(file);
     }
 
+    /// childhang lane: the slots Box base address (allocation identity)
+    /// — two FdTables whose slot words alias name it in one print.
+    pub fn slots_box_base(&self) -> usize {
+        self.slots.as_ptr() as *const _ as usize
+    }
+
     /// Duplicate file descriptor
     pub fn dup_fd(&self, oldfd: usize) -> Option<usize> {
         if oldfd >= MAX_FDS {
@@ -1575,7 +1620,43 @@ impl FdTable {
             let dup_arc = crate::fs::edges::arc_take(src);
             // SAFETY: the swap takes the previous occupant's reference out
             // atomically (single-word, no torn window for readers).
-            let prev = self.slots[newfd].0.swap(Arc::into_raw(dup_arc) as *mut File, Ordering::Release);
+            let dup_raw = Arc::into_raw(dup_arc) as *mut File;
+            // childhang lane: the runner's fork-child dup2s its pfd pipe
+            // onto fd1/fd2 right before execve — log the atomic dup2
+            // installs for the bench-era tasks (budget 16, low fds).
+            {
+                static DUP2_N: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if DUP2_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16
+                    && newfd < 16
+                {
+                    if let Some(t) = crate::sched::current() {
+                        let comm = t.comm_str();
+                        if alloc::string::ToString::to_string(&comm).starts_with("lat_")
+                            || t.pid() == 1
+                            || (t.pid() >= 300 && t.pid() < 320)
+                        {
+                            use crate::console::putchar_no_lock as dput;
+                            let mut s = alloc::string::String::new();
+                            use core::fmt::Write;
+                            let _ = write!(
+                                s,
+                                "FD-DUP2 pid={} j={} table={:#x} oldfd={} newfd={} file={:#x}\n",
+                                t.pid(),
+                                crate::drivers::timer::get_jiffies(),
+                                self as *const _ as usize,
+                                oldfd,
+                                newfd,
+                                dup_raw as usize
+                            );
+                            for &c in s.as_bytes() {
+                                dput(c);
+                            }
+                        }
+                    }
+                }
+            }
+            let prev = self.slots[newfd].0.swap(dup_raw, Ordering::Release);
             // dup2 clears FD_CLOEXEC on the new descriptor (POSIX);
             // install_fd already cleared the stale bit only when the slot
             // was empty, so clear it here unconditionally.
@@ -1752,10 +1833,14 @@ impl FastFd {
 /// deref lives here, not in forbid(unsafe) callers.
 pub fn get_file_fd_fast(fd: usize) -> Option<FastFd> {
     let cur = crate::sched::current()?;
-    // SAFETY: current() yields a live task pointer.
-            if !(*cur).fdtable_unshared() {
-            return (*cur).try_fdtable().and_then(|t| t.get_file(fd)).map(FastFd::Owned);
-        }
+    // childhang lane: a bench write resolved its fd through ANOTHER
+    // task's fdtable (the runner's). Snapshot the fdget identity and,
+    // when it disagrees with a fresh re-derivation, print both sides
+    // (budget 8, bench-shaped tasks, fd<8).
+    let cur_pid = cur.pid();
+    let cur_table = (*cur).try_fdtable().map(|t| t as *const _ as usize);
+    let cur_slot3 = (*cur).try_fdtable().and_then(|t| t.get_file_borrow(3)).map(|f| f as *const _ as usize);
+    let out = if (*cur).fdtable_unshared() {
         // The unshared table outlives the syscall (owned by this task);
         // extend the borrow to 'static through the raw pointer.
         let tbl: &'static FdTable = (*cur).try_fdtable()?;
@@ -1765,7 +1850,46 @@ pub fn get_file_fd_fast(fd: usize) -> Option<FastFd> {
             // (the lifetime-extension view rides RAWREF).
             crate::fs::edges::raw_ref(f as *const File)
         }).map(FastFd::Borrowed)
-    
+    } else {
+        (*cur).try_fdtable().and_then(|t| t.get_file(fd)).map(FastFd::Owned)
+    };
+    {
+        static FFG_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if FFG_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200000 {
+            if fd < 8 && cur_pid >= 306 && cur_pid <= 320 {
+                let t2 = crate::sched::current()?;
+                let t2_pid = t2.pid();
+                let t2_table = t2.try_fdtable().map(|t| t as *const _ as usize);
+                let t2_slot3 = t2.try_fdtable().and_then(|t| t.get_file_borrow(3)).map(|f| f as *const _ as usize);
+                if t2_pid != cur_pid || t2_table != cur_table || t2_slot3 != cur_slot3 {
+                    static FFG_PRINTED: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    if FFG_PRINTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        use crate::console::putchar_no_lock as fput;
+                        let mut s = alloc::string::String::new();
+                        use core::fmt::Write;
+                        let _ = write!(
+                            s,
+                            "FDGET-MISMATCH pid_now={} pid_fdget={} table_now={:?} table_fdget={:?} slot3_now={:?} slot3_fdget={:?} fd={} cpu={}\n",
+                            t2_pid,
+                            cur_pid,
+                            t2_table,
+                            cur_table,
+                            t2_slot3,
+                            cur_slot3,
+                            fd,
+                            crate::arch::cpu_id()
+                        );
+                        for &c in s.as_bytes() {
+                            fput(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Safe-typed fd lookup for the kernel capsule boundary: identical
