@@ -216,25 +216,23 @@ pub fn get_core_id() -> u64 {
     super::cpu_id()
 }
 
-/// Read ANOTHER CPU's current-task pointer slot (diagnostic).
+/// Read ANOTHER CPU's current-task identity (diagnostic). D-38: a derived
+/// read of the single-sourced sched slot (no arch identity slot exists).
 #[inline]
 pub fn get_thread_id_of(cpu: usize) -> u64 {
     super::smp::current_task_ptr_of(cpu)
 }
 
-/// Get the current-task pointer slot value.
+/// Get the current-task identity.
 ///
-/// On riscv64 the equivalent reads `tp`; x86_64 keeps the current task
-/// in a per-CPU slot maintained by trap entry / __switch_to.
+/// On riscv64 the equivalent reads the `tp` register (the single hardware
+/// source); on x86_64 there is NO hardware task register — the identity is
+/// the scheduler's per-CPU slot (`PerCpuState.current`, INV-SCE-11), and
+/// since D-38 this read is a derived read of that ONE storage (the former
+/// second storage, the arch slot, is retired; there is no setter).
 #[inline]
 pub fn get_thread_id() -> u64 {
     crate::arch::smp::current_task_ptr()
-}
-
-/// Set the current-task pointer slot.
-#[inline]
-pub fn set_thread_id(tid: u64) {
-    crate::arch::smp::set_current_task_ptr(tid);
 }
 
 /// Get counter frequency — the rate of [`read_counter`] in Hz, i.e. the

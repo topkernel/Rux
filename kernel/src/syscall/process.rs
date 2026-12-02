@@ -2607,6 +2607,14 @@ pub fn sys_setpgid(args: SyscallArgs) -> i64 {
     // Cannot set pgid for processes in different sessions
     if target_pid as u32 == current_pid {
         // Setting own pgid (current is the running task's reference).
+        // Reference sys.c set_pgid: a SESSION LEADER can never change
+        // its process group — setpgid(own_pid, ...) fails EPERM when
+        // pid == sid, joining another group included. (K4 audit,
+        // 2026-12-02: Rux was missing this rule entirely and let a
+        // session leader re-group itself.)
+        if current.sid() == current_pid {
+            return -(errno::EPERM as i64);
+        }
         {
             // Joining a process group whose LEADER lives in another
             // session is EPERM (LTP setpgid03: parent joins the
@@ -2638,6 +2646,11 @@ pub fn sys_setpgid(args: SyscallArgs) -> i64 {
             }
             // Target must be in same session
             if target.sid() != current.sid() {
+                return -(errno::EPERM as i64);
+            }
+            // Reference sys.c: the TARGET being a session leader is
+            // EPERM for the parent-move arm too.
+            if target.sid() == target_pid as u32 {
                 return -(errno::EPERM as i64);
             }
             // Once the child has exec'd, the parent may no longer move it

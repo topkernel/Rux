@@ -173,18 +173,21 @@ pub fn init() {
     // stays the runtime switch).
     #[cfg(feature = "x86_64")]
     hardlockup::init();
-    softlockup::init();
     // softlockup detector (boot-start class, config::DEBUG_SOFTLOCKUP —
     // release default OFF per the 2026-11-29 directive; DEBUG=1 starts it).
     // The R57 CPU-liveness table (touch/last_touch_ns/cpu_irq_frozen_ms)
     // feeding the scheduler's slot-capture steal runs UNCONDITIONALLY —
     // check() refreshes it ahead of the ENABLED gate.
+    // (An unconditional softlockup::init() used to sit here — it armed
+    // the detector on every boot including release, contradicting the
+    // config gate below; removed 2026-12-02, dbg-matrix2 audit.)
     if crate::config::DEBUG_SOFTLOCKUP {
         softlockup::init();
     }
-    // hung_task detector is deferred — it requires kthread infrastructure
-    // that may not be fully ready during early boot. Enable after testing.
-    // hung_task::init();
+    // hung_task detector starts in the LATE-boot slot (lib.rs, next to
+    // panicdrill) — after secondaries are online, the same context
+    // discipline as khungtaskd's sleeps; config::DEBUG_HUNG_TASK gates
+    // it (release default OFF).
     // Publish the instrument switches in debugfs so they can be armed
     // and disarmed while the system runs.
     register_debugfs_knobs();

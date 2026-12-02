@@ -2211,25 +2211,25 @@ fn slot_tag_write(cpu: usize, tag: u32, task: *mut Task) {
     }
 }
 
-/// resume-hunt (the fork-child freeze root cause): the identity is
-/// TWO storages — the arch slot (PER_CPU[cpu].current_task, read by
-/// get_thread_id()/current()/every userspace identity derivation) and
-/// the sched-layer slot (PerCpuState.current, read by the scheduler's
-/// bookkeeping). The heal/repair writers updated ONLY the sched slot,
-/// so the two desynced: a cpu whose sched slot was healed to idle kept
-/// presenting the STALE task through current() — scheduler_tick charged
-/// the stale task (dexec ~1s/s for a task that never ran), __schedule
-/// derived prev from the stale tp and the `next == prev` repick fast
-/// path then skipped the context switch forever ("prev never stopped
-/// running" — false: the idle loop was physically executing) — the
-/// linked worker was never resumed: the fork-child freeze, RUNNING
-/// on_cpu=true pk=LIVE, exactly the P0 face. Fix: ONE publish writes
-/// BOTH slots, at every writer. The arch slot is the identity userspace
-/// sees; the sched slot is the bookkeeping mirror.
+/// D-38 (dualslot-elim): the CPU identity is SINGLE-SOURCED — the
+/// sched-layer slot (`PerCpuState.current`, read by get_thread_id()/
+/// current()/every userspace identity derivation on x86_64; INV-SCE-11).
+/// The former second storage (the arch slot PER_CPU[cpu].current_task)
+/// is retired, so there is nothing to pair: this publish writes THE
+/// identity slot and stamps the writer tags. History: the identity used
+/// to live in TWO storages and the heal/repair writers updated only the
+/// sched one — a cpu whose slot was healed to idle kept presenting the
+/// STALE task through current() (scheduler_tick charged it ~1s/s for a
+/// task that never ran, the `next == prev` repick fast path skipped the
+/// context switch forever, the linked worker was never resumed: the
+/// fork-child freeze, RUNNING on_cpu=true pk=LIVE, exactly the P0 face).
+/// resume-hunt first PAIRED every writer (write both slots); this change
+/// removes the second storage outright so an unpaired writer is
+/// structurally impossible.
 #[inline]
 fn publish_cpu_identity(cpu: usize, tag: u32, task: *mut Task) {
     if cpu < MAX_CPUS {
-        crate::arch::smp::set_current_task_ptr_at(cpu, task as u64);
+        cpu_state_mut(cpu).current = task;
         SLOT_WRITER[cpu].store(tag, core::sync::atomic::Ordering::Relaxed);
         SLOT_WRITER_TASK[cpu].store(task as u64, core::sync::atomic::Ordering::Relaxed);
     }
@@ -3100,27 +3100,39 @@ pub fn init_secondary(cpu_id: usize) {
     {
         let idle_ptr = crate::sched::edges::idle_task_ptr(cpu_id);
 
-        // Verify the current-task pointer matches the pre-created idle task
+        // Verify the current-task pointer matches the pre-created idle task.
+        // D-38 ordering: publish the idle identity into the sched slot
+        // FIRST on x86_64 — get_thread_id() derives from this very slot
+        // there, so the assert below is only meaningful after the
+        // publish (and passes trivially; the real x86_64 boot-order
+        // check is the AP bring-up publish in smp ap_entry64). On
+        // riscv64 tp comes from boot.S and the assert checks it.
         let current_tp = crate::arch::cpu::get_thread_id() as usize;
-        #[cfg(not(feature = "aarch64"))]
-        debug_assert_eq!(current_tp, idle_ptr as usize,
-            "init_secondary: current-task ptr mismatch! tp={:#x}, expected={:#x}", current_tp, idle_ptr as usize);
         // aarch64 secondary bring-up parks the cpu INDEX in TPIDR_EL1
         // (boot.S secondary_start has no __secondary_idle_tasks
         // protocol); the idle task pointer is installed HERE — the
         // moment the per-task protocol begins. Until this port's IRQ
         // bring-up, secondaries never got past their masked-wfi park,
-        // so the riscv64-shaped assert above never fired here.
+        // so the riscv64-shaped assert below never fired here.
         #[cfg(feature = "aarch64")]
         if current_tp != idle_ptr as usize {
             crate::arch::cpu::set_thread_id(idle_ptr as u64);
         }
 
-        crate::sched::edges::clear_trap_scratch();
-
         let pcpu = cpu_state_mut(cpu_id);
         pcpu.idle = idle_ptr;
         pcpu.current = idle_ptr;
+
+        #[cfg(not(feature = "aarch64"))]
+        debug_assert_eq!(
+            crate::arch::cpu::get_thread_id() as usize,
+            idle_ptr as usize,
+            "init_secondary: current-task ptr mismatch! tp={:#x}, expected={:#x}",
+            current_tp,
+            idle_ptr as usize
+        );
+
+        crate::sched::edges::clear_trap_scratch();
     }
 }
 
@@ -3183,6 +3195,13 @@ pub fn init() {
 
             if cpu == boot_cpu {
                 crate::sched::edges::clear_trap_scratch();
+                // D-38: on x86_64 there is no arch identity slot to set —
+                // the pcpu.current store below IS the identity publish
+                // (and nothing can read identity before it: this is the
+                // BSP's first idle publish). On riscv64/aarch64 this
+                // write installs the idle pointer into the hardware tp
+                // register (the single identity source there).
+                #[cfg(not(feature = "x86_64"))]
                 crate::arch::cpu::set_thread_id(idle_ptr as u64);
 
                 let pcpu = cpu_state_mut(cpu);
@@ -4335,6 +4354,12 @@ fn __schedule() {
             }
             pcpu.idle = static_idle;
         }
+        // D-38: the null-current heal (resync the slot from the arch
+        // tp truth) compiles out on x86_64 — with the identity
+        // single-sourced, get_thread_id() READS this very slot there,
+        // so the heal would be a null-to-null no-op. It stays live on
+        // the tp-register arches, where tp is an independent source.
+        #[cfg(not(feature = "x86_64"))]
         if pcpu.current.is_null() {
             let tp0 = crate::arch::cpu::get_thread_id() as *mut Task;
             if !tp0.is_null() {
@@ -4362,6 +4387,16 @@ fn __schedule() {
     // proceed with the TRUE prev — so its dequeue/requeue bookkeeping
     // lands on the task that is actually leaving the CPU (the misdirect
     // shape that produced every phantom capture).
+    //
+    // D-38: on x86_64 this guard is structurally inert — get_thread_id()
+    // is a derived read of the SAME single storage as `prev` above (the
+    // sched slot), so tp == prev by construction and the mismatch branch
+    // is unreachable there. It stays LIVE on riscv64/aarch64, where tp
+    // is the hardware register (a genuinely independent truth that can
+    // disagree with a steered/poisoned slot). The x86_64 replacement
+    // guard for "is the slot lying about what executes here" is the
+    // CURRENT-LIE slot-vs-rsp0-stack-owner probe at syscall entry (an
+    // independent storage with a different writer: x86_update_rsp0).
     let tp: *mut Task = crate::arch::cpu::get_thread_id() as *mut Task;
     if !tp.is_null() && tp != prev {
         // Locate the slot that still accounts tp (it was scheduled SOMEWHERE).
@@ -4876,17 +4911,14 @@ fn __schedule() {
     // Update per-CPU current under lock
         // grq-lock-1st: the holder-naming rig's checkpoint (publish).
         grq_site_mark_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_PUBLISH));
+    // D-38: THIS store is the identity publish on every arch. On x86_64
+    // the identity IS this sched slot (single-sourced; every
+    // current()-derivation — fdtable, pid, exec charging — reads it
+    // through the derived accessors). On riscv64/aarch64 the hardware
+    // tp register moves at the switch; the slot is the bookkeeping view
+    // of the same truth. The resume-hunt pairing write (the arch slot)
+    // is gone with the retired storage.
     this_cpu_mut().current = next;
-    // resume-hunt: the pick-time publish now pairs the arch identity
-    // slot with the sched slot. Before this, the arch slot moved only
-    // at the switch-in (x86_switch_publish) — a pick whose switch-in
-    // never materialized left the arch slot at the PREVIOUS task while
-    // the sched slot named the pick, and every current()-derivation on
-    // this CPU (fdtable, pid, exec charging) acted on the stale task
-    // until the next successful switch-in.
-    if cpu_id < MAX_CPUS && !next.is_null() {
-        crate::arch::smp::set_current_task_ptr_at(cpu_id, next as u64);
-    }
     if switching {
         crate::sched::sched::ww_record(next, WW_EV_PICK_PUB);
     }
@@ -6599,12 +6631,10 @@ pub fn wake_up_enqueue_opt(
             return false;
         }
         // Reference try_to_wake_up discipline (the ttwu-exit race guard):
-        // a target with PF_EXITING set is never woken — its park state
-        // belongs to its own exit path and every external wake of it is
-        // stale. In-tree this screens the mid-exit window where the
-        // exiting task's state still reads RUNNING (the terminal-desched
-        // retry family): without the screen the R46 arm below heals and
-        // links it, and its next pick resumes a Task whose kernel stack
+        // the mid-exit window where the exiting task's state still reads
+        // RUNNING (the terminal-desched retry family) must never be
+        // healed-and-linked — its park state belongs to its own exit
+        // path, and its next pick would resume a Task whose kernel stack
         // the deferred-free path may already have handed back — the K1
         // container. Captured live (16-way monkey, serial-8): R46 healed
         // pid=302 right after two ORPHAN-WATCH-LIVECLAIM sightings, the
@@ -6612,10 +6642,22 @@ pub fn wake_up_enqueue_opt(
         // thread.sp 0x...fee0 vs death sp 0x...fdb0), PID 0 died at
         // epc=0x68. The relink sweep already screens PF_EXITING; this
         // closes the wake-path twin.
-        if crate::sched::edges::task_shared(task).ti_flags()
+        //
+        // SLEEPING exiting targets keep the normal wake path: the
+        // reference wakes PF_EXITING sleepers the same way (exit_aio's
+        // wait_for_completion, msleep inside do_exit) — a parked stack
+        // whose exit path is still driving it is not the K1 risk shape
+        // (that needs the task switched away). The blanket refusal
+        // wedged the init-exit powerdown cascade (round-17 hunt): PID 1
+        // runs the cascade inside do_exit, its ext4 sync's completion
+        // wakes AND the io-completion 10s deadline-timer wakes were all
+        // refused here, and the sync slept forever holding
+        // EXT4-BIGLOCK (waiter 302 stranded; every init-exit boot with
+        // dirty page cache hung at "reboot: syncing filesystems").
+        let exiting = crate::sched::edges::task_shared(task).ti_flags()
             & crate::process::task::task_flags::TaskFlags::PF_EXITING.bits()
-            != 0
-        {
+            != 0;
+        if exiting && !(st.is_sleeping() || st.contains(TaskState::STOPPED)) {
             return false;
         }
         if !(st.is_sleeping() || st.contains(TaskState::STOPPED)) {
@@ -9348,8 +9390,9 @@ where
 }
 
 pub fn current() -> Option<&'static mut Task> {
-    // INV-SCE-11: the tp-register derivation lives in the edges
-    // framework; this is its public face.
+    // INV-SCE-11: the single-source identity derivation lives in the
+    // edges framework (sched slot on x86_64, the tp register on
+    // riscv64/aarch64); this is its public face.
     crate::sched::edges::current_task_mut()
 }
 
