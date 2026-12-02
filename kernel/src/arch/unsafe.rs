@@ -14733,6 +14733,10 @@ pub mod x86_64 {
 
             // Increment interrupt counter for /proc/interrupts
             crate::fs::procfs::interrupts::timer_inc(cpu);
+            // update_process_times(user) -> rcu_sched_clock_irq(user):
+            // the reference reports this CPU's quiescent state from the
+            // scheduler tick (see sync::rcu::rcu_sched_clock_irq).
+            crate::sync::rcu::rcu_sched_clock_irq(regs.user_mode());
 
             // Wakewatch long-IRQ-off-window probe (UART perf gate round 2,
             // 2026-10-20): THIS tick arriving >100 ms after the previous one on

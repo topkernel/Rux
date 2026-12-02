@@ -411,6 +411,41 @@ pub fn report_self_quiescent() {
     RCU_QS_GEN[cpu].store(gen, Ordering::Release);
 }
 
+/// The scheduler-tick quiescent-state report — the reference's
+/// `rcu_sched_clock_irq(user)` (kernel/rcu/tree.c →
+/// `rcu_flavor_sched_clock_irq`): a tick that interrupts the idle task
+/// or user mode reports a quiescent state for this CPU, unless the
+/// preempt count shows an RCU read-side critical section or a
+/// preempt/softirq section. Contexts are found by the preempt count
+/// exactly as the reference does: `rcu_read_lock()` is
+/// `preempt_disable()`, so the PREEMPT and SOFTIRQ fields are the test
+/// (the tick's own HARDIRQ bit is not in it).
+///
+/// Until this hook a CPU reported only at a context switch, an idle
+/// entry or a kernel→user return. A CPU in a long user-mode stretch
+/// with no syscall reports nothing, and every grace period announced in
+/// the stretch waits its whole budget: fdreapd requeued its batch on
+/// each timeout, so every closed file — with the dentry and inode it
+/// pinned — stayed allocated for the rest of the boot and a full
+/// desktop boot exhausted the kernel heap (x86 Ubuntu, 2026-12-02:
+/// RCU-GP-BOUND site=fdreap with one user-mode CPU a generation behind).
+pub fn rcu_sched_clock_irq(user: bool) {
+    if RCU_WAITERS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // No QS: inside an RCU read-side critical section or a
+    // preempt/softirq section.
+    if crate::interrupt::preempt::preempt_count()
+        & (crate::interrupt::preempt::PREEMPT_MASK | crate::interrupt::preempt::SOFTIRQ_MASK)
+        != 0
+    {
+        return;
+    }
+    if user || crate::sched::sched::cpu_running_idle(crate::arch::cpu_id() as usize) {
+        report_self_quiescent();
+    }
+}
+
 /// Public twin: release the held waiter count.
 pub fn grace_waiter_release() {
     RCU_WAITERS.fetch_sub(1, Ordering::AcqRel);
