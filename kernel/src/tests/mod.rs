@@ -213,6 +213,8 @@ pub mod futex_mach_drives;
 pub mod dispatch_probe3;
 #[cfg(all(feature = "unit-test", feature = "riscv64"))]
 pub mod dispatch_probe4;
+#[cfg(all(feature = "unit-test", feature = "riscv64"))]
+pub mod dispatch_probe5;
 #[cfg(feature = "unit-test")]
 pub mod jbd2_parse_drives;
 #[cfg(feature = "unit-test")]
@@ -896,6 +898,11 @@ pub fn run_all_tests() {
     // inotify, timerfd).
     #[cfg(feature = "riscv64")]
     dispatch_probe4::test_dispatch_probe4();
+
+    // Dispatch sweep part 5 (tests/dispatch_probe5.rs): socket-family +
+    // keyring validation arms.
+    #[cfg(feature = "riscv64")]
+    dispatch_probe5::test_dispatch_probe5();
 
     // ===== 13. Boundary (destructive, MUST be last) =====
     test_group_start("boundary");
