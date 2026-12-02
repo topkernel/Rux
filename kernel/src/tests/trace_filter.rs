@@ -36,6 +36,16 @@ fn expect_fail(name: &str, expr: &str) {
     }
 }
 
+/// The expression parses and evaluates FALSE on the record (the
+/// negative-match half of expect_pass).
+fn expect_no_match(name: &str, expr: &str) {
+    match eval_on(expr) {
+        Ok(false) => test_pass(name),
+        Ok(true) => test_fail(name, "expression unexpectedly matched the record"),
+        Err(e) => test_fail(name, e),
+    }
+}
+
 /// The suite entry (run_all_tests calls this group).
 pub fn test_trace_filter() {
     // --- numeric operators (the reference's == != < <= > >= &) ---
@@ -56,7 +66,9 @@ pub fn test_trace_filter() {
     // --- logic combination (&& binds tighter than ||) + parens + ! ---
     test_group_start("trace-filter-logic");
     expect_pass("filter-logic-and", "prev_pid == 120 && next_pid == 0");
-    expect_pass("filter-logic-and-false", "!prev_pid == 120 && next_pid == 0");
+    // !(120 == 120) is false, so the conjunction is false — the
+    // negation inverts the PREDICATE, not the whole expression.
+    expect_no_match("filter-logic-and-false", "!prev_pid == 120 && next_pid == 0");
     expect_pass("filter-logic-or", "prev_pid == 1 || next_pid == 0");
     expect_pass(
         "filter-logic-precedence",
@@ -82,7 +94,8 @@ pub fn test_trace_filter() {
     expect_pass("filter-str-glob-middle", "prev_comm ~ \"*as*\"");
     expect_pass("filter-str-glob-qmark", "prev_comm ~ \"?ash\"");
     expect_pass("filter-str-glob-class", "prev_comm ~ \"[bp]ash\"");
-    expect_pass("filter-str-glob-class-neg", "prev_comm ~ \"[!b]ash\"");
+    // [!b] excludes the leading 'b' — "bash" cannot match.
+    expect_no_match("filter-str-glob-class-neg", "prev_comm ~ \"[!b]ash\"");
     expect_pass("filter-str-glob-neg-pattern", "prev_comm ~ \"!zz*\"");
     expect_pass("filter-str-glob-pat-neg-miss", "!prev_comm ~ \"!ba*\"");
     expect_pass("filter-str-next", "next_comm ~ \"swap*\"");
