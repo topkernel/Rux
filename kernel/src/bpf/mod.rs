@@ -26,12 +26,13 @@
 //!   PERF_TYPE_TRACEPOINT) + PERF_EVENT_IOC_SET_BPF + ENABLE, firing
 //!   from trace::record() — tp.rs.
 //!
-//! Privilege model: `kernel.unprivileged_bpf_disabled=1` semantics —
+//! Privilege model: `kernel.unprivileged_bpf_disabled=2` semantics —
 //! every bpf(2) command requires CAP_BPF or CAP_SYS_ADMIN (the
 //! reference's default since 5.x for all but socket_filter, which this
-//! port does not have). Unprivileged callers get EPERM, matching the
-//! reference sysctl default. There is no sysctl file yet: the policy
-//! is fixed on for v1.
+//! port does not have). Unprivileged callers get EPERM. The
+//! /proc/sys/kernel/unprivileged_bpf_disabled file serves the constant
+//! 2 (disabled AND locked — the honest self-description of this fixed
+//! policy) and refuses writes.
 //!
 //! Release gating: eBPF is a NORMAL subsystem, not debug-gated (the
 //! reference's CONFIG_BPF is default-y); Kernel.toml [features]
@@ -50,6 +51,7 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::errno::constants as errno;
 use crate::fs::file::{get_file_fd, get_file_fd_install, File, FileFlags, FileOps};
@@ -66,6 +68,48 @@ pub mod verify;
 
 use map::BpfMap;
 use prog::BpfProg;
+
+// ==================== kernel.bpf_stats_enabled ====================
+//
+// The reference's runtime-stats toggle (kernel/bpf/syscall.c
+// bpf_stats_enabled_handler, static key BPF_PROG_RUN_STATS): when on,
+// every program run counts {run_cnt, run_time_ns} into the program
+// object (prog::BpfProgStats, accumulated at the interp entry). Off =
+// one relaxed load at the interp entry, no accounting. The readout is
+// the reference's BPF_OBJ_GET_INFO_BY_FD run-stats block, which is
+// Phase 3 surface (the counters accumulate now; the info-by-fd command
+// exposing them is not part of this port yet — documented delta).
+
+static STATS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Is per-program run accounting on?
+pub fn stats_enabled() -> bool {
+    STATS_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Set the per-program run accounting (the sysctl write).
+pub fn set_stats_enabled(v: bool) {
+    STATS_ENABLED.store(v, Ordering::Relaxed);
+}
+
+// ==================== kernel.unprivileged_bpf_disabled ====================
+//
+// The privilege policy the bpf(2) gate enforces is FIXED ON: every
+// command requires CAP_BPF or CAP_SYS_ADMIN (see sys_bpf — the
+// reference's default since 5.x for everything but socket_filter,
+// which this port does not have). Value 2 is the reference's shape for
+// a policy that is both disabled-and-locked: unprivileged calls
+// refused AND the knob itself no longer writable. The sysctl file
+// serves this constant and refuses writes with EPERM — the honest
+// self-description of the code's actual policy.
+
+static UNPRIVILEGED_BPF_DISABLED: AtomicU32 = AtomicU32::new(2);
+
+/// The effective unprivileged_bpf_disabled value (always 2 — the policy
+/// is fixed on and locked; see the module privilege-model doc).
+pub fn unprivileged_bpf_disabled() -> u32 {
+    UNPRIVILEGED_BPF_DISABLED.load(Ordering::Relaxed)
+}
 
 // ==================== registry ====================
 //
@@ -557,6 +601,7 @@ fn prog_load(attr: &[u8]) -> i64 {
         insns,
         maps: Vec::new(),
         verified: false,
+        stats: prog::BpfProgStats::new(),
     };
 
     // ctx extent per program type (the reference's per-type ctx-size
@@ -626,6 +671,7 @@ pub(crate) fn test_make_prog_typed(
         insns,
         maps: Vec::new(),
         verified: false,
+        stats: prog::BpfProgStats::new(),
     })
 }
 

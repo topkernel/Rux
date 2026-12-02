@@ -962,6 +962,24 @@ self.create_dynamic_file("cgroups", || {
             sysctl::write_nmi_watchdog,
             self.alloc_ino(),
         )));
+        // eBPF knobs — reference names, registered ONLY when eBPF is
+        // built in (enable_bpf): a kernel without CONFIG_BPF carries
+        // neither /proc/sys/kernel/bpf_stats_enabled nor
+        // /proc/sys/kernel/unprivileged_bpf_disabled, and neither do we.
+        if crate::config::ENABLE_BPF {
+            kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+                b"bpf_stats_enabled".to_vec(),
+                sysctl::generate_bpf_stats_enabled,
+                sysctl::write_bpf_stats_enabled,
+                self.alloc_ino(),
+            )));
+            kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+                b"unprivileged_bpf_disabled".to_vec(),
+                sysctl::generate_unprivileged_bpf_disabled,
+                sysctl::write_unprivileged_bpf_disabled,
+                self.alloc_ino(),
+            )));
+        }
         // Highest supported capability number (read by libcap-ng init()).
         kernel.add_child(Arc::new(ProcFSNode::new_dynamic_file(
             b"cap_last_cap".to_vec(),

@@ -373,6 +373,51 @@ pub fn generate_watchdog() -> Vec<u8> {
     .into_bytes()
 }
 
+// ============================================================================
+// eBPF knobs (reference names; a kernel built without CONFIG_BPF
+// registers neither file — the same absence rule, see the registration
+// site in mod.rs)
+// ============================================================================
+
+/// /proc/sys/kernel/bpf_stats_enabled — per-program run-statistics toggle
+/// (default 0). When on, every program run counts {run_cnt, run_time_ns}
+/// into its program object (bpf::prog::BpfProgStats, accumulated at the
+/// interp entry — the reference's static-key enter/exit accounting).
+/// The userspace readout is BPF_OBJ_GET_INFO_BY_FD run stats, a Phase-3
+/// surface: the counters accumulate now, the info command is documented
+/// absent (bpf/mod.rs).
+pub fn generate_bpf_stats_enabled() -> Vec<u8> {
+    alloc::format!(
+        "{}\n",
+        if crate::bpf::stats_enabled() { 1 } else { 0 }
+    )
+    .into_bytes()
+}
+
+pub fn write_bpf_stats_enabled(input: &[u8]) -> i32 {
+    match parse_u64(input) {
+        Ok(v @ 0..=1) => {
+            crate::bpf::set_stats_enabled(v == 1);
+            0
+        }
+        _ => -(crate::errno::constants::EINVAL as i32),
+    }
+}
+
+/// /proc/sys/kernel/unprivileged_bpf_disabled — the privilege-policy
+/// self-description. Rux's policy is fixed on (every bpf(2) command
+/// requires CAP_BPF/CAP_SYS_ADMIN, bpf/mod.rs), which is the reference
+/// value 2: unprivileged calls disabled AND the knob itself locked. The
+/// file serves the constant 2; writes are refused (EPERM, the
+/// locked-at-2 semantics — there is nothing the write could change).
+pub fn generate_unprivileged_bpf_disabled() -> Vec<u8> {
+    alloc::format!("{}\n", crate::bpf::unprivileged_bpf_disabled()).into_bytes()
+}
+
+pub fn write_unprivileged_bpf_disabled(_input: &[u8]) -> i32 {
+    -(crate::errno::constants::EPERM as i32)
+}
+
 pub fn write_watchdog(input: &[u8]) -> i32 {
     match parse_u64(input) {
         Ok(v @ 0..=1) => {
