@@ -416,6 +416,8 @@ pub mod syscall_sched;
 pub mod syscall_signal;
 #[cfg(feature = "unit-test")]
 pub mod syscall_misc;
+#[cfg(feature = "unit-test")]
+pub mod trace_filter;
 
 /// Install a fresh fdtable (with the UART console as fd 0) on the current
 /// boot task so fd-allocating syscall tests exercise the real fd path.
@@ -473,6 +475,9 @@ pub fn run_all_tests() {
 
     test_group_start("bpf");
     bpf::test_bpf();
+
+    test_group_start("trace-filter");
+    trace_filter::test_trace_filter();
 
     test_group_start("config");
     config_test::test_config();

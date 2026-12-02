@@ -206,8 +206,44 @@ pub fn task_ownership_qword(t: *const Task) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// INV-SCE-11: the trap frame + the tp register
+// INV-SCE-11: the CPU current-task identity (single storage) + the trap frame
 // ---------------------------------------------------------------------------
+//
+// D-38 (dualslot-elim, 2026-12-02) — the invariant REPLACES the
+// dual-writer pairing discipline that resume-hunt installed. Each CPU's
+// current-task identity has EXACTLY ONE storage per arch:
+//
+// - x86_64: the sched-layer slot `PerCpuState.current` (this file's
+//   PER_CPU static, INV-SCE-10). There is NO arch identity slot — the
+//   former `PER_CPU[cpu].current_task` storage is retired (reserved
+//   padding in the asm-pinned PerCpu layout), and the raw setters
+//   (`set_current_task_ptr{,_at}`, x86 `set_thread_id`) are DELETED, so
+//   an unpaired second writer is structurally impossible. The arch
+//   accessors (`arch::x86_64::smp::current_task_ptr{,_of}`,
+//   `arch::x86_64::cpu::get_thread_id{,_of}`) are DERIVED READS of this
+//   slot. Sanctioned writers (all of the scheduler): the `__schedule`
+//   pick publish (GRQ-held), `republish_current_after_abort` (the
+//   switch-abort repair, GRQ-held), the heal writers through
+//   `publish_cpu_identity` (GRQ-held), and the boot/bring-up idle
+//   publishes (sched::init / init_secondary / the AP bring-up publish,
+//   all before any identity consumer runs on that CPU). Identity flips
+//   at pick time; the switch window between pick and resume runs with
+//   IRQs off under the GRQ, so no same-CPU identity consumer executes
+//   in the window; cross-CPU reads accept mid-flight values (INV-SCE-10
+//   read side).
+// - riscv64/aarch64: the hardware tp register (TPIDR_EL1 on aarch64) —
+//   written by the switch asm / bring-up, never by heal paths. The
+//   `set_current_task_ptr_at` stubs there are documented no-ops.
+//
+// The desync this invariant eliminates: two storages with two writer
+// families (identity consumers on one, scheduler bookkeeping on the
+// other) desynced under an unpaired heal writer — the CPU executed the
+// idle loop under a dead worker's identity and the repick fast path
+// skipped the context switch forever (the P0 silent-child-hang family,
+// resume-hunt conviction 96dbf9936). Standing guard: the CURRENT-LIE
+// probe at syscall entry compares the identity against the rsp0
+// stack-owner ledger — an independent storage with a different writer
+// (x86_update_rsp0, the switch chain).
 
 /// The interrupted kernel RIP (INV-SCE-11): the instruction pointer of
 /// the trap frame the arch layer derives from the tp register /
@@ -226,20 +262,23 @@ pub fn current_trap_ip() -> u64 {
     unsafe { (*pr).instruction_pointer() }
 }
 
-/// The executing task (INV-SCE-11): the hardware tp register IS the
-/// per-CPU current-task pointer — the one derivation the whole kernel
-/// is built on ([`crate::sched::sched::current`]'s engine). Null and
-/// low-address checks mirror the register's boot states (0 before the
-/// first context switch; sub-kernel addresses name not-yet-task state).
+/// The executing task (INV-SCE-11): the per-arch single identity source —
+/// on riscv64/aarch64 the tp register read through `get_thread_id()`;
+/// on x86_64 the derived read of the sched slot that `get_thread_id()`
+/// is. THE derivation the whole kernel is built on
+/// ([`crate::sched::sched::current`]'s engine). Null and low-address
+/// checks mirror the source's boot states (0 before the first context
+/// switch / idle publish; sub-kernel addresses name not-yet-task state).
 #[inline]
 pub fn current_task_mut() -> Option<&'static mut Task> {
     let tp = crate::arch::cpu::get_thread_id() as *mut Task;
     if tp.is_null() || (tp as usize) < 0x80000000 {
         None
     } else {
-        // SAFETY: INV-SCE-11 — tp is set by context_switch to a valid
-        // Task pointer; this CPU has exclusive mutable access to its
-        // current task.
+        // SAFETY: INV-SCE-11 — tp is the single-sourced CPU identity
+        // (sched slot on x86_64, tp register elsewhere), set by the
+        // sanctioned writers above to a valid Task pointer; this CPU
+        // has exclusive mutable access to its current task.
         Some(unsafe { &mut *tp })
     }
 }

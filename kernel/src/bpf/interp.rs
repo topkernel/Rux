@@ -88,6 +88,17 @@ pub fn run(prog: &BpfProg, ctx: &[u8]) -> u64 {
         crate::pr_warn!("bpf: refusing to run unverified prog {}", prog.id);
         return 0;
     }
+    // kernel.bpf_stats_enabled: two clock reads + two relaxed adds per
+    // measured run, gated by one relaxed load — the reference's
+    // static-key enter/exit pair. The knob is off (and the cost is the
+    // single load) on every default build.
+    if super::stats_enabled() {
+        let t0 = crate::drivers::timer::monotonic_ns_since_boot();
+        let r = run_verified(prog, ctx, &prog.maps);
+        let t1 = crate::drivers::timer::monotonic_ns_since_boot();
+        prog.stats.record_run(t1.saturating_sub(t0));
+        return r;
+    }
     run_verified(prog, ctx, &prog.maps)
 }
 

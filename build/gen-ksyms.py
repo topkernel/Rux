@@ -36,8 +36,28 @@ def tool_prefix(target: str) -> str:
     return ""
 
 
-def read_text_symbols(nm: str, elf: str):
-    """(addr, size, mangled name) for every text symbol, sorted by addr."""
+def text_floor(target: str) -> int:
+    """Lowest address that is a RUNTIME kernel-text symbol on this target.
+
+    The x86_64 ELF links the 16-bit boot block at low LMAs (the
+    0x100000 region: _start, boot_gdt, ...) and nm classifies those as
+    text. The RUNNING kernel never maps that block (the MMU window is
+    the 0xffffffff80000000 image), so those rows made /proc/kallsyms
+    print phantom symbols and the ftrace function-tracer enable PANIC
+    (text_read dereferenced 0x10000c raw — found live on the dbg-matrix2
+    audit boot, 2026-12-02). Everything at or above the image base is
+    the runtime window. riscv64 shares the same image base (no boot
+    block exists there, the floor is a no-op). aarch64 has no such
+    block today (its _start sits at the runtime base); add a floor here
+    if one ever appears.
+    """
+    if target in ("x86_64-unknown-none", "riscv64gc-unknown-none-elf"):
+        return 0xFFFFFFFF80000000
+    return 0
+
+
+def read_text_symbols(nm: str, elf: str, floor: int):
+    """(addr, size, mangled name) for every runtime text symbol, sorted by addr."""
     out = subprocess.run(
         [nm, "-n", "--defined-only", "-S", elf],
         check=True, capture_output=True, text=True,
@@ -62,6 +82,8 @@ def read_text_symbols(nm: str, elf: str):
             addr = int(addr_s, 16)
             size = int(size_s, 16)
         except ValueError:
+            continue
+        if addr < floor:
             continue
         syms.append((addr, size, name, typ))
 
@@ -104,7 +126,7 @@ def main() -> int:
     addr2line = prefix + "addr2line"
 
     try:
-        syms = read_text_symbols(nm, elf)
+        syms = read_text_symbols(nm, elf, text_floor(target))
     except (OSError, subprocess.CalledProcessError) as exc:
         print("gen-ksyms: nm failed: %s" % exc, file=sys.stderr)
         return 1

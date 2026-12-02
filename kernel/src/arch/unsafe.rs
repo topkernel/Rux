@@ -10439,21 +10439,21 @@ pub mod x86_64 {
                 
             }
 
-            // Arch current-task slot (tp twin): x86_switch_publish flips
-            // PER_CPU[cpu].current_task to `next` AFTER the affirm CAS
-            // wins and BEFORE the SWITCHIN-DEAD-TASK check can abort
-            // (dead-task resume guard). The abort resumes PREV, so the
-            // flip must be undone — sched::current()/get_thread_id()
-            // derive from this slot, and leaving it naming a dead or
-            // stackless task meant the resumed prev RAN with a corpse's
-            // identity: its GRQ guards booked preempt bits on the corpse
-            // (the PICK-PC-ZERO phantom-count family), every current()
-            // consumer (futex keys, signals, fds) targeted the corpse,
-            // and the corpse's page could be recycled by fork under the
-            // live tp pointer. (The wrapper's early-check call site
-            // never moved the slot, so restoring to prev is a same-value
-            // store there — cheap and harmless.)
-            crate::arch::smp::set_current_task_ptr(prev.as_ptr() as u64);
+            // D-38 (dualslot-elim): the old identity repair store into the
+            // arch slot is gone — the storage is retired. The identity is
+            // the single sched slot, and the repair below
+            // (republish_current_after_abort) is THE repair of that slot:
+            // x86_switch_publish used to flip the arch slot to `next`
+            // AFTER the affirm CAS won and BEFORE the SWITCHIN-DEAD-TASK
+            // check could abort; the abort resumes PREV, so leaving any
+            // slot naming a dead or stackless task meant the resumed prev
+            // RAN with a corpse's identity (its GRQ guards booked preempt
+            // bits on the corpse — the PICK-PC-ZERO phantom-count family —
+            // every current() consumer targeted the corpse, and the
+            // corpse's page could be recycled under the live pointer).
+            // On the single source the pick-time publish named `next`
+            // until this repair rewires it to prev — no identity consumer
+            // can run in between (IRQs off, GRQ held by the switch chain).
 
             // Sched slot + tripwire.
             let cpu = crate::arch::cpu_id() as usize;
@@ -10955,9 +10955,13 @@ pub mod x86_64 {
                     next.resume_arm_set();
                 }
             }
-            crate::arch::smp::set_current_task_ptr(
-                next.as_ref().map(|n| n.as_ptr() as u64).unwrap_or(0),
-            );
+            // D-38 (dualslot-elim): the old arch identity-slot store here is
+            // gone with the retired storage. The identity (the single sched
+            // slot, INV-SCE-11) was already published for `next` at pick
+            // time (__schedule's this_cpu_mut().current = next, GRQ-held);
+            // this switch-in used to rewrite the same value idempotently.
+            // The affirm gate, the execution-truth arm, and the guards
+            // below are unchanged.
             // SCRIBBLE2-GUARD (switch-in sp): the resume point __switch_to is
             // about to load must lie inside next's own kernel stack.  A foreign
             // sp (stale/double-run save or a scribbled thread.sp) makes the task
@@ -12536,7 +12540,11 @@ pub mod x86_64 {
             // can arrive right after STI) finds a valid task on this CPU, and
             // touch this CPU's watchdog so the boot-time gap (idle task created
             // on the BSP seconds ago under TCG) cannot read as a lockup.
-            crate::arch::cpu::set_thread_id(crate::sched::idle_task_ptr(cpu) as u64);
+            // D-38: the identity is the single sched slot on x86_64 — this
+            // IS its publish (the old arch-slot store is retired). Runs
+            // before STI/first-tick, so the parked-HLT window's ticks
+            // resolve current() = the idle task exactly as before.
+            crate::sched::edges::per_cpu_mut(cpu).current = crate::sched::edges::idle_task_ptr(cpu);
             crate::debug::softlockup::touch(cpu);
 
             PER_CPU[cpu].cpu_online.store(1, Ordering::Release);
@@ -14979,9 +14987,12 @@ pub mod x86_64 {
             if cpu_id < crate::config::MAX_CPUS && vector != SYSCALL_VECTOR {
                 let user_entry = { unsafe { ((*regs).cs & 3) != 0 } };
                 if user_entry {
-                    let tp = crate::arch::x86_64::smp::PER_CPU[cpu_id]
-                        .current_task
-                        .load(core::sync::atomic::Ordering::Relaxed) as *mut crate::process::task::Task;
+                    // D-38: identity is the single sched slot (INV-SCE-11);
+                    // cross-CPU-style read of THIS cpu's slot at entry —
+                    // steady state here (the switch chain completed before
+                    // the user frame ran), so the value is the running task.
+                    let tp = crate::sched::sched::cpu_state(cpu_id).current
+                        as *mut crate::process::task::Task;
                     let frame = regs as usize;
                     if !tp.is_null() && !frame_in_task_stack(tp, frame) {
                         scribble_foreign_entry(cpu_id, vector, regs, tp, frame);
@@ -15422,7 +15433,9 @@ pub mod x86_64 {
             }
             scribble_put_str(b"\nSLOTS:");
             for c in 0..crate::config::MAX_CPUS {
-                let t = crate::arch::x86_64::smp::PER_CPU[c].current_task.load(core::sync::atomic::Ordering::Relaxed);
+                // D-38: the single-sourced identity slot (the arch slot is
+                // retired — this dump shows the one storage that exists).
+                let t = crate::sched::sched::cpu_state(c).current as u64;
                 scribble_put_str(b" c");
                 let mut cc = c as u64;
                 if cc >= 10 {

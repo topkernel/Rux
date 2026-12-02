@@ -636,8 +636,13 @@ self.create_dynamic_file("cgroups", || {
         self.create_dynamic_file("mountinfo", mounts::generate_mountinfo);
         self.create_dynamic_file("interrupts", interrupts::generate);
         // Cached-read cost anatomy (rux:filerd (retired dfx=filerd) probe; counters are inert
-        // unless the switch armed them).
-        self.create_dynamic_file("filerd", crate::debug::filerd::generate);
+        // unless the switch armed them). X2 (debug-alignment EXTRA): the
+        // ONE Rux-only procfs node, registered only under its
+        // enable_debug_filerd config key — a release kernel exposes zero
+        // Rux-only proc nodes.
+        if crate::config::DEBUG_FILERD {
+            self.create_dynamic_file("filerd", crate::debug::filerd::generate);
+        }
         // Per-CPU time accounting + system counters (Linux layout).
         self.create_dynamic_file("stat", stat::generate);
         // The kernel symbol table (Linux layout).
@@ -651,6 +656,9 @@ self.create_dynamic_file("cgroups", || {
         // Memory statistics (Linux layout).
         self.create_dynamic_file("vmstat", vmstat::generate);
         self.create_dynamic_file("buddyinfo", vmstat::generate_buddyinfo);
+        // /proc/zoneinfo — per-zone watermarks/pages/stat rows from the
+        // buddy accounting (mm/vmstat.c zoneinfo_show_print shape).
+        self.create_dynamic_file("zoneinfo", vmstat::generate_zoneinfo);
         // /proc/slabinfo and /proc/vmallocinfo (launcher-errno lane):
         // standard Linux root-owned debug files — OH init chmods/chowns
         // both at boot and the chmod SUCCEEDS on the reference (the
@@ -930,6 +938,18 @@ self.create_dynamic_file("cgroups", || {
             self.alloc_ino(),
         )));
         kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"hung_task_warnings".to_vec(),
+            sysctl::generate_hung_task_warnings,
+            sysctl::write_hung_task_warnings,
+            self.alloc_ino(),
+        )));
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"softlockup_panic".to_vec(),
+            sysctl::generate_softlockup_panic,
+            sysctl::write_softlockup_panic,
+            self.alloc_ino(),
+        )));
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
             b"watchdog".to_vec(),
             sysctl::generate_watchdog,
             sysctl::write_watchdog,
@@ -950,6 +970,24 @@ self.create_dynamic_file("cgroups", || {
             sysctl::write_nmi_watchdog,
             self.alloc_ino(),
         )));
+        // eBPF knobs — reference names, registered ONLY when eBPF is
+        // built in (enable_bpf): a kernel without CONFIG_BPF carries
+        // neither /proc/sys/kernel/bpf_stats_enabled nor
+        // /proc/sys/kernel/unprivileged_bpf_disabled, and neither do we.
+        if crate::config::ENABLE_BPF {
+            kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+                b"bpf_stats_enabled".to_vec(),
+                sysctl::generate_bpf_stats_enabled,
+                sysctl::write_bpf_stats_enabled,
+                self.alloc_ino(),
+            )));
+            kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+                b"unprivileged_bpf_disabled".to_vec(),
+                sysctl::generate_unprivileged_bpf_disabled,
+                sysctl::write_unprivileged_bpf_disabled,
+                self.alloc_ino(),
+            )));
+        }
         // Highest supported capability number (read by libcap-ng init()).
         kernel.add_child(Arc::new(ProcFSNode::new_dynamic_file(
             b"cap_last_cap".to_vec(),

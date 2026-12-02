@@ -16,6 +16,16 @@
 //! ```text
 //! Node 0, zone   Normal 129316  64015  23064  12589 ...
 //! ```
+//!
+//! /proc/zoneinfo renders the per-zone rows (mm/vmstat.c
+//! zoneinfo_show_print): the pages free/boost/min/low/high/spanned/
+//! present/managed block, the per-zone stat item rows and the
+//! node_unreclaimable/start_pfn trailer. Honest subset: the reference's
+//! promo/cma watermark rows, the protection line (lowmem_reserve — no
+//! such machinery here) and the pagesets section (the PCP counts live
+//! behind the pcp module's audited raw-pointer peeks) are omitted, not
+//! faked; boost reports 0 (the watermark_boost machinery is absent and
+//! the reference reports 0 whenever no boost is pending).
 
 use alloc::format;
 use alloc::string::String;
@@ -168,6 +178,75 @@ pub fn generate_buddyinfo() -> Vec<u8> {
                 out.push_str(&format!("{:>6} ", stats.free_blocks[order]));
             }
             out.push('\n');
+        }
+    }
+    out.into_bytes()
+}
+
+/// The per-zone stat item rows of /proc/zoneinfo: the reference's
+/// NR_VM_ZONE_STAT_ITEMS block (mm/vmstat.c zoneinfo_show_print's
+/// `"      %-12s %lu"` rows). Only nr_free_pages carries a real per-zone
+/// value here; the rest report 0 — the same zero-report the global
+/// /proc/vmstat rows above carry for the absent accounting, and what a
+/// reference box without those features reports.
+const ZONE_STAT_ITEMS: [(&str, fn(&ZoneStatsSnapshot) -> u64); 12] = [
+    ("nr_free_pages", |s| s.free_pages as u64),
+    ("nr_zone_inactive_anon", |_| 0),
+    ("nr_zone_active_anon", |_| 0),
+    ("nr_zone_inactive_file", |_| 0),
+    ("nr_zone_active_file", |_| 0),
+    ("nr_zone_unevictable", |_| 0),
+    ("nr_zone_write_pending", |_| 0),
+    ("nr_mlock", |_| 0),
+    ("nr_zspages", |_| 0),
+    ("nr_free_cma", |_| 0),
+    ("nr_isolated_anon", |_| 0),
+    ("nr_isolated_file", |_| 0),
+];
+
+/// Alias so the stat table can name its input (the zone.stats()
+/// snapshot type spelled out — ZoneStats itself).
+type ZoneStatsSnapshot = crate::mm::zone::ZoneStats;
+
+/// Generate /proc/zoneinfo content: one block per initialized zone
+/// (mm/vmstat.c zoneinfo_show_print — the pages/watermark block, the
+/// per-zone stat rows and the node_unreclaimable/start_pfn trailer).
+pub fn generate_zoneinfo() -> Vec<u8> {
+    let mut out = String::new();
+    if let Some(node) = crate::mm::pglist::first_online_node() {
+        for zt in ZONE_ORDER {
+            let zone = match node.zone(zt) {
+                Some(z) if z.is_initialized() => z,
+                _ => continue,
+            };
+            let stats = zone.stats();
+            // Header: "Node %d, zone %8s" (no trailing newline — the
+            // pages block opens with its own).
+            out.push_str(&format!("Node {}, zone {:>8}", stats.node_id, zone_name(zt)));
+            // The pages/watermark block: free/boost/min/low/high/
+            // spanned/present/managed (the reference's promo/cma rows
+            // omitted — no promotion or CMA machinery; see module doc).
+            out.push_str(&format!(
+                "\n  pages free     {}\n        boost    {}\n        min      {}\n        low      {}\n        high     {}\n        spanned  {}\n        present  {}\n        managed  {}",
+                stats.free_pages,
+                0u64, // watermark_boost — never set by any Rux path
+                zone.watermark(crate::mm::zone::WMARK_MIN),
+                zone.watermark(crate::mm::zone::WMARK_LOW),
+                zone.watermark(crate::mm::zone::WMARK_HIGH),
+                stats.spanned_pages,
+                stats.present_pages,
+                stats.managed_pages,
+            ));
+            // The per-zone stat rows ("      %-12s %lu").
+            for (name, get) in ZONE_STAT_ITEMS.iter() {
+                out.push_str(&format!("      {:<12} {}\n", name, get(&stats)));
+            }
+            // The trailer (the reference's node_unreclaimable +
+            // start_pfn; its highatomic rows omitted — no such pool).
+            out.push_str(&format!(
+                "  node_unreclaimable:  {}\n  start_pfn:           {}\n",
+                0u32, stats.start_pfn
+            ));
         }
     }
     out.into_bytes()

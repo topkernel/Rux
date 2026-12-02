@@ -68,6 +68,7 @@ pub static EVENT_FTRACE_FUNC: TraceEvent = TraceEvent {
              \tfield:unsigned long parent_ip;\toffset:16;\tsize:8;\tsigned:0;\n",
     enabled: core::sync::atomic::AtomicBool::new(true),
     fmt_args: func_fmt,
+    filter: super::filter::EventFilter::new(),
 };
 pub static EVENT_FTRACE_GRAPH_ENTRY: TraceEvent = TraceEvent {
     group: "ftrace",
@@ -78,6 +79,7 @@ pub static EVENT_FTRACE_GRAPH_ENTRY: TraceEvent = TraceEvent {
              \tfield:int depth;\toffset:16;\tsize:8;\tsigned:0;\n",
     enabled: core::sync::atomic::AtomicBool::new(true),
     fmt_args: graph_entry_fmt,
+    filter: super::filter::EventFilter::new(),
 };
 pub static EVENT_FTRACE_GRAPH_EXIT: TraceEvent = TraceEvent {
     group: "ftrace",
@@ -89,6 +91,7 @@ pub static EVENT_FTRACE_GRAPH_EXIT: TraceEvent = TraceEvent {
              \tfield:unsigned long duration_ns;\toffset:24;\tsize:8;\tsigned:0;\n",
     enabled: core::sync::atomic::AtomicBool::new(true),
     fmt_args: graph_exit_fmt,
+    filter: super::filter::EventFilter::new(),
 };
 
 fn func_fmt(args: &[u64; TRACE_ARGS]) -> String {
@@ -306,7 +309,15 @@ pub fn available_filter_functions() -> String {
 /// Open-addressed map: addr -> packed original bytes (u32, big-endian
 /// in the low 4 bytes; count in the high 8 bits is the per-PAGE count,
 /// stored in the parallel PAGE_SET).
-const ADDR_SET_SIZE: usize = 32768;
+/// Registry capacity. Sized ABOVE the whole text-symbol table (the
+/// unfiltered function tracer patches every candidate symbol): the
+/// x86_64 DEBUG build carries 34,158 text symbols, which overflowed
+/// the old 32,768-slot table — marks then failed while the poke still
+/// planted the int3, and the next hit on such a site panicked on the
+/// legacy kernel-int3 path (found live, dbg-matrix2 audit boot
+/// 2026-12-02; the same capacity ceiling is why the filtered drills
+/// never saw it). Debug-active builds only (this whole module).
+const ADDR_SET_SIZE: usize = 65536;
 static ADDR_SET: [AtomicU64; ADDR_SET_SIZE] = {
     const Z: AtomicU64 = AtomicU64::new(0);
     [Z; ADDR_SET_SIZE]
@@ -314,7 +325,7 @@ static ADDR_SET: [AtomicU64; ADDR_SET_SIZE] = {
 
 /// Per-page patched-function counts (the dispatch fast path checks
 /// page membership first — one hash probe instead of two).
-const PAGE_SET_SIZE: usize = 8192;
+const PAGE_SET_SIZE: usize = 16384;
 static PAGE_SET: [AtomicU64; PAGE_SET_SIZE] = {
     const Z: AtomicU64 = AtomicU64::new(0);
     [Z; PAGE_SET_SIZE]
@@ -337,7 +348,10 @@ static ADDR_KEYS: [AtomicU64; ADDR_SET_SIZE] = {
     [Z; ADDR_SET_SIZE]
 };
 
-fn addr_mark_full(addr: u64, orig: &[u8], plen: usize) {
+/// Publish the dispatch entry for `addr`. FALSE = no slot (registry
+/// saturated): the caller MUST NOT plant the int3 — an unmarked int3
+/// would panic on the legacy dispatch path (see ADDR_SET_SIZE).
+fn addr_mark_full(addr: u64, orig: &[u8], plen: usize) -> bool {
     let mut packed = 0u32;
     for (i, b) in orig.iter().take(plen).enumerate() {
         packed |= (*b as u32) << (24 - 8 * i);
@@ -347,15 +361,46 @@ fn addr_mark_full(addr: u64, orig: &[u8], plen: usize) {
     for _ in 0..64 {
         match ADDR_KEYS[h].compare_exchange(0, addr, Ordering::AcqRel, Ordering::Relaxed) {
             Ok(_) => {
+                // The key is published BEFORE the value: a claimer that
+                // wins the race in between reads plen 0 (a real mark
+                // never carries plen 0 — patches are 1..4 bytes) and
+                // treats the site as mid-publication: the bytes are
+                // still ORIGINAL there (the poke follows the mark), so
+                // the transparent passthrough is the correct action.
                 ADDR_SET[h].store(val, Ordering::Release);
                 page_bump(addr >> 12, 1);
-                return;
+                return true;
             }
-            Err(cur) if cur == addr => return,
+            Err(cur) if cur == addr => return true,
             Err(_) => {}
         }
         h = (h + 1) % ADDR_SET_SIZE;
     }
+    false
+}
+
+/// Peek a mark's original bytes WITHOUT retiring it (the disable path
+/// restores the text before retiring — see refresh's disable order).
+fn addr_peek(addr: u64) -> Option<([u8; 4], usize)> {
+    let mut h = addr_hash(addr);
+    for _ in 0..64 {
+        let cur = ADDR_KEYS[h].load(Ordering::Acquire);
+        if cur == 0 {
+            return None;
+        }
+        if cur == addr {
+            let val = ADDR_SET[h].load(Ordering::Acquire);
+            let plen = (val >> 32) as usize;
+            let packed = (val & 0xffff_ffff) as u32;
+            let mut orig = [0u8; 4];
+            for i in 0..plen.min(4) {
+                orig[i] = (packed >> (24 - 8 * i)) as u8;
+            }
+            return Some((orig, plen));
+        }
+        h = (h + 1) % ADDR_SET_SIZE;
+    }
+    None
 }
 
 fn addr_unmark_full(addr: u64) -> Option<([u8; 4], usize)> {
@@ -397,6 +442,26 @@ fn addr_is_marked(addr: u64) -> bool {
     false
 }
 
+/// Diagnostics face for the unclaimed-int3 panic (trap.rs): the mark
+/// state is exactly what the dispatch gate read — an unclaimed int3 at
+/// a MARKED address is a different bug from one at an unmarked address.
+/// `probe_marked` re-runs the bounded probe; `scan_marked` walks the
+/// WHOLE key table (O(n), panic-only): if scan finds the key but the
+/// probe does not, the probe chain is broken (hash/cluster bug); if
+/// neither finds it, the entry truly is retired while the byte is live.
+pub fn is_marked_dbg(addr: u64) -> (bool, bool, u64, u64, u64, u64) {
+    let probe = addr_is_marked(addr);
+    let mut scan = false;
+    for k in ADDR_KEYS.iter() {
+        if k.load(Ordering::Acquire) == addr {
+            scan = true;
+            break;
+        }
+    }
+    let (i3, db, rok, rmiss) = crate::trace::kprobe::dbg_counters();
+    (probe, scan, i3, db, rok, rmiss)
+}
+
 fn page_bump(page: u64, delta: i64) {
     let mut hp = page_hash(page);
     for _ in 0..PAGE_SET_SIZE {
@@ -422,6 +487,7 @@ fn page_bump(page: u64, delta: i64) {
     }
 }
 
+#[allow(dead_code)]
 fn page_has(page: u64) -> bool {
     let mut hp = page_hash(page);
     for _ in 0..PAGE_SET_SIZE {
@@ -508,17 +574,37 @@ fn refresh() {
                 continue;
             }
             let _g = kprobe::POKE_LOCK.lock_irqsave();
-            if edges::text_poke(addr, &patch[..plen]) {
-                addr_mark_full(addr, &orig, plen);
+            // INV-KPROBE-1 discipline (the kprobe engine's own order):
+            // publish the dispatch entry FIRST, then plant the byte.
+            // Poking first left a window where a racing CPU that trapped
+            // on the fresh int3 found NO entry and fell through to the
+            // legacy "kernel-mode int3" panic (found live on the
+            // dbg-matrix2 audit boot, 2026-12-02: enable of the function
+            // tracer with the shell running on the peer CPU). A marked
+            // entry whose byte is not yet planted is harmless — a trap
+            // at the address requires the planted byte. A FAILED mark
+            // (registry saturated) skips the poke entirely — the site
+            // just stays untraced, never half-armed.
+            if addr_mark_full(addr, &orig, plen) && !edges::text_poke(addr, &patch[..plen]) {
+                // Poke failed: retract the entry (the text is unchanged).
+                addr_unmark_full(addr);
             }
         } else if !should && is_marked {
             let _g = kprobe::POKE_LOCK.lock_irqsave();
-            if let Some((orig, olen)) = addr_unmark_full(addr) {
-                if !edges::text_poke(addr, &orig[..olen]) {
-                    // Restore failed: re-mark (the text still carries
-                    // the breakpoint).
-                    addr_mark_full(addr, &orig, olen);
+            // Disable order: RESTORE the bytes first, THEN retire the
+            // entry. Retiring first re-opens a window with the int3
+            // planted and no entry — a trap in that window falls to the
+            // legacy kernel-int3 panic. Restoring first keeps the entry
+            // claimable (hit_record claims by mark) for any in-flight
+            // trap; a trap AFTER the restore cannot happen (the byte is
+            // gone). A concurrent hit that wins the unmark first is
+            // fine: it restores the same bytes (idempotent) and steps.
+            if let Some((orig, olen)) = addr_peek(addr) {
+                if edges::text_poke(addr, &orig[..olen]) {
+                    addr_unmark_full(addr);
                 }
+                // Poke failed: leave the entry marked (the int3 is
+                // still live and claimable; the sweep retries).
             }
         }
     }
@@ -545,26 +631,70 @@ pub struct FtraceHit {
 
 /// The ftrace hit check + record. Returns None when the address is not
 /// ours (the caller falls through to the legacy handling).
+///
+/// INV-FTRACE-CLAIM (the invariant this function exists to hold): an
+/// int3 byte at a site implies a live registry entry for it, at every
+/// instant every CPU can observe. The diagnostic line in the unclaimed
+/// int3 panic (trap.rs) settled the 2026-12-02 audit: the OLD claim
+/// (retire the entry, THEN restore the byte) left a window where the
+/// byte was 0xcc and the mark was gone — a peer CPU executing the same
+/// hot function trapped inside that window and the dispatch refused
+/// (`marked=false byte@addr=0xcc`), panicking on the legacy path. The
+/// kprobe engine never has this race because its registry entry
+/// OUTLIVES claims (only `active` toggles); this function now matches
+/// that property: the claim RESTORES the bytes but KEEPS the mark —
+/// only the disable path retires an entry, and only after the byte is
+/// gone. Consequences:
+/// - a second CPU that trapped on the same site microseconds behind
+///   the first still finds the mark and claims the same way (the
+///   record may duplicate — cosmetic; the reference's own concurrent
+///   same-site hits degrade similarly);
+/// - the #DB rearm replants the int3 on a site that stays marked (see
+///   rearm: ensure-mark + poke, not skip-if-marked);
+/// - `plen == 0` in the returned hit means the mark was retired
+///   mid-claim (the disable won) or is mid-publication — the bytes at
+///   the address are the ORIGINALS either way, and the caller must
+///   transparently step (no record, no re-arm), never fall through to
+///   the legacy kernel-int3 panic.
 pub fn hit_record(addr: u64, regs: &mut crate::arch::pt_regs::PtRegs) -> Option<FtraceHit> {
+    // Claim by MARK, not by tracer state: the disable path (refresh)
+    // flips TRACER to nop BEFORE it walks the sites, so a trap on an
+    // int3 planted by the enable side can arrive while the tracer
+    // reads nop. What makes an int3 ours is the dispatch entry (the
+    // mark), not the tracer selection.
+    if !addr_is_marked(addr) {
+        return None;
+    }
+    // Restore the bytes WITHOUT retiring the entry (INV-FTRACE-CLAIM).
+    // A lost race against refresh's retire — or a mid-publication read
+    // (key published, value not yet) — surfaces as plen 0: that is the
+    // passthrough marker, NOT a miss (returning None here would fall
+    // through to the legacy kernel-int3 panic).
+    let (orig, plen) = match addr_peek(addr) {
+        Some((o, p)) if p > 0 => (o, p),
+        _ => return Some(FtraceHit { orig: [0u8; 4], plen: 0 }),
+    };
+    if !edges::text_poke(addr, &orig[..plen]) {
+        // Restore failed: the int3 is still planted and the mark stays
+        // (the site remains claimable). Do NOT pretend the claim
+        // succeeded — a None here is the honest loud failure; entry
+        // patches under POKE_LOCK via the fixmap alias do not fail in
+        // practice (they are 1-4 in-page bytes).
+        return None;
+    }
     let t = TRACER.load(Ordering::Relaxed);
-    if t == TRACER_NOP {
-        return None;
-    }
-    if !page_has(addr >> 12) || !addr_is_marked(addr) {
-        return None;
-    }
-    // Take the mark (the byte is about to be restored for the step;
-    // re-arm re-marks it).
-    let (orig, plen) = addr_unmark_full(addr)?;
     if t == TRACER_FUNCTION {
         record_func(addr, regs);
-    } else {
+    } else if t == TRACER_GRAPH {
         // function_graph: push the instance + rewrite the return.
         let depth = crate::sched::current()
             .map(|t| t.ret_stack_len())
             .unwrap_or(0);
         graph_entry(addr, regs, depth);
     }
+    // t == TRACER_NOP: claimed but silent (the disable is in flight);
+    // the caller still steps through and the nop-guarded rearm will
+    // not replant.
     Some(FtraceHit { orig, plen })
 }
 
@@ -599,13 +729,22 @@ fn caller_addr(regs: &crate::arch::pt_regs::PtRegs) -> u64 {
 
 /// Re-arm a stepped ftrace probe (the step-trap path calls this for
 /// kind == STEP_FTRACE).
+///
+/// INV-FTRACE-CLAIM's replant face: the claim (hit_record) restores
+/// the bytes but KEEPS the mark, so "marked" no longer implies "the
+/// int3 is planted" — a marked site with original bytes is exactly
+/// what a claimed-and-stepping site looks like. This replants
+/// unconditionally (under POKE_LOCK): ensure the mark, then poke the
+/// int3. The nop guard stays: a disabled tracer owns no planted sites,
+/// and refresh's disable has already restored this one (or is about
+/// to) — never resurrect a site the user turned off.
 pub fn rearm(addr: u64) {
-    if addr_is_marked(addr) {
-        return; // already re-armed (or a refresh raced us)
+    if TRACER.load(Ordering::Relaxed) == TRACER_NOP {
+        return;
     }
     let _g = kprobe::POKE_LOCK.lock_irqsave();
     // The original bytes come from memory (the text is ORIGINAL now —
-    // the step restored it); the patch length follows the instruction.
+    // the claim restored it); the patch length follows the instruction.
     let mut orig = [0u8; 4];
     if !edges::text_read(addr, &mut orig) {
         return;
@@ -614,8 +753,15 @@ pub fn rearm(addr: u64) {
     if plen == 0 {
         return;
     }
-    if edges::text_poke(addr, &patch[..plen]) {
-        addr_mark_full(addr, &orig, plen);
+    // Ensure-mark (a concurrent claimant may have retired... no — the
+    // claim KEEPS the mark; the mark can only be missing if this site
+    // was NEVER marked, i.e. the enable's mark failed: publish it now
+    // so the invariant cc-at-addr ⟹ marked holds), then plant.
+    // INV-KPROBE-1 order (the rearm runs on the stepping CPU with
+    // IF=0, but the PEER CPUs keep running and can trap on the fresh
+    // int3 the instant it lands).
+    if addr_mark_full(addr, &orig, plen) && !edges::text_poke(addr, &patch[..plen]) {
+        addr_unmark_full(addr);
     }
 }
 

@@ -1697,3 +1697,137 @@ divergence list — never observed.
 future boot with `bootslot != cpu` (or `bootslot=-`) at ap_entry is a
 regression of this invariant, independent of whether a panic follows.
 
+
+## D-38: Single-source CPU current-task identity on x86_64 (the arch identity slot retired)
+
+**Motivation.** The P0 silent-child-hang family (resume-hunt conviction,
+origin/main 96dbf9936): the CPU current-task identity lived in TWO
+storages on x86_64 — the arch slot `PER_CPU[cpu].current_task` (read by
+`get_thread_id()`/`current()` and therefore by every userspace identity
+derivation: fdtable, pid, ppid, exec charging) and the sched-layer slot
+`PerCpuState.current` (read by the scheduler's bookkeeping, the heal
+scans, and the pick/switch machinery). The heal/repair writers updated
+only the sched slot; every identity consumer read the arch slot; the two
+desynced and the CPU executed the idle loop under a dead worker's
+identity (`arch_pid=309 sched_pid=0 rsp0_pid=0` — the CURRENT-LIE
+capture shape) while the scheduler believed the worker still ran: the
+repick fast path skipped the context switch forever, the linked worker
+was never resumed, the bench parent waited forever. resume-hunt paired
+all writers (`publish_cpu_identity` writes both slots) — 0/10 boots
+post-fix — but the STRUCTURE stayed: two storages, two writer families,
+one pairing discipline that any future unpaired writer silently breaks.
+riscv64/aarch64 never had the dual slot: their identity is the tp
+register (single hardware source, written by the switch asm).
+
+**Divergence.** Single-source: the sched-layer slot
+(`PerCpuState.current`, the `sched::edges::PER_CPU` static under
+INV-SCE-10) is THE identity on x86_64. The arch slot storage is RETIRED
+(the `PerCpu.current_task` field becomes reserved padding at offset
+0x18 — the layout is asm-pinned: trap.S hardcodes `PC_MAGIC_HI = 0x34`,
+`PC_TSS_RSP0 = 0x08`, `PC_SYSCALL_SCRATCH = 0x10`, and none of the
+asm-visible offsets shift). Every former arch-slot reader is re-pointed
+to the single storage through the same accessor names
+(`arch::x86_64::smp::current_task_ptr{,_of}()` /
+`arch::x86_64::cpu::get_thread_id{,_of}()` keep their signatures — their
+bodies become derived reads of `cpu_state(cpu).current`). Every former
+arch-slot setter is DELETED
+(`arch::smp::set_current_task_ptr{,_at}()` /
+`arch::x86_64::cpu::set_thread_id()` on x86_64 — the riscv64/aarch64
+twins are the tp-register writes and stay). The invariant replaces the
+dual-writer pairing discipline: there is no second storage left to pair.
+
+**Consumer map (the audit this change is built on).** Readers of the
+arch slot, classified:
+
+- Identity derivations (re-pointed, call sites unchanged):
+  `sched::edges::current_task_mut()` -> `sched::current()` ->
+  `process::{current_task,current_pid,current_pgid}`,
+  `sched::{get_current_pid,get_current_ppid}`,
+  `arch::current_task_pt_regs` (fork/exec frame derivation), the
+  softirq tick diagnostics, the sched-internal identity reads
+  (`__schedule` prev derivation, wakewatch, taskdump). All flow through
+  the re-pointed accessors.
+- Cross-CPU diagnostics (re-pointed): `wakewatch` per-CPU identity,
+  the childhang CHBRACKET census (`signal.rs`), the resume-hunt
+  CURRENT-LIE probe (`syscall/dispatch.rs` — its arch-slot leg and
+  sched-slot leg merge into one; the probe survives as the
+  slot-vs-rsp0-stack-owner check, which is still a REAL check: rsp0
+  names the stack the switch path installed, written only by
+  `x86_update_rsp0`).
+- Trap-entry mechanics (re-pointed): the SCRIBBLE2-GUARD
+  foreign-frame check in `trap_handler` (frame-inside-current-task's-
+  stack validation) and the scribble forensics SLOTS dump.
+- True asm-mechanical consumers: NONE. The `__switch_to` asm restores
+  registers from `next->thread` through the register argument
+  (rdi/rsi -> rbx/r12) and never reads the per-CPU identity slot;
+  `x86_update_rsp0` reads `task->kernel_stack` directly. TSS.rsp0 is a
+  per-task STACK pointer, not an identity slot — its chain (the
+  OH-hunter forensics territory) is untouched, semantics identical.
+- The R55/R65/R56d tp-vs-slot guards in `__schedule`: structurally
+  DEGENERATE on x86_64 after this change (the "hardware truth" read
+  and the slot are the same storage; the mismatch branch is
+  unreachable) — kept and LIVE only for the tp-register arches
+  (riscv64/aarch64), where tp is a genuinely independent source; the
+  x86_64 build compiles them out.
+
+Writers of the arch slot, classified:
+
+- `__schedule` pick publish (sched.rs:4879/4888): the sched-slot write
+  IS the identity publish; the paired arch write is deleted.
+- `x86_switch_publish` (mid-switch): the arch store deleted; the
+  affirm gate, resume-arm, SCRIBBLE2 guard and diagnostics unchanged.
+- `x86_switch_abort`: the arch repair store deleted;
+  `republish_current_after_abort` (GRQ-held) is THE repair of the
+  single slot.
+- `publish_cpu_identity` (the five heal writers — idle_heal_own_slot,
+  R56d, R56c, steal, abort-repub tags): now writes the single slot +
+  writer tags; heals take effect on identity consumers immediately
+  (before this, an identity consumer could keep reading the stale arch
+  slot until the next switch).
+- Boot paths: `sched::init` BSP publish (pcpu.current = idle_ptr),
+  `sched::init_secondary`, and the AP bring-up publish (arch side,
+  before the first AP tick can fire) — all write the sched slot;
+  order fixed so the slot write precedes the first identity read.
+
+**Invariant (replaces the resume-hunt pairing invariant).**
+INV-SCE-11 (rewritten in sched/unsafe.rs): x86_64 CPU identity has ONE
+storage — `PerCpuState.current`. Sanctioned writers: the `__schedule`
+pick (GRQ-held), `republish_current_after_abort`, the heal writers via
+`publish_cpu_identity`, and the boot/bring-up idle publishes. The
+`arch::x86_64::smp::current_task_ptr*` accessors are derived reads of
+that storage. The desync class is unrepresentable: there is no second
+storage whose writer could be forgotten. Timing is unchanged from the
+resume-hunt shape: identity flips at pick time (the pick publish wrote
+both slots at pick time on mainline already), the switch window runs
+IRQs-off under the GRQ, cross-CPU slot scans accept mid-flight values
+(INV-SCE-10 read side).
+
+**Advantage / evidence.** The resume-hunt instruments re-run on the
+convicting workload (lat_syscall write on the lmbench image, the
+sink-write/fork family that produced 4/6 CURRENT-LIE boots pre-fix):
+CURRENT-LIE structurally cannot fire on the arch-vs-sched legs (one
+storage), and the wedge boots report 0 CURRENT-LIE / 0 hangs /
+0 W-EBADF-ROFLAGS (the fd-face of the same desync) across the N-boot
+campaign — numbers in docs/architecture/safety-and-performance.md
+(the dual-slot class closure entry) and this lane's run/ logs.
+
+**Compatibility.** No external interface touched. The internal
+`get_thread_id()` family keeps its signatures (interface parity with
+the riscv64::cpu module is preserved). One extra pointer-load indirection
+is possible in the accessor (PER_CPU GS-read replaced by the sched
+PER_CPU static read); both are one relaxed load from pinned .bss — no
+measurable delta expected on the syscost/pbench tiers, which this
+change gates on.
+
+**Known cost.** The trap-entry SCRIBBLE2-GUARD now reads the sched
+slot (same cost class: one load from pinned .bss). The retired slot's
+8 bytes stay as padding (asm layout pinned). The R55/R65/R56d
+tp-truth guards are compile-time dead on x86_64 — their protective
+role against a lying slot transfers to the CURRENT-LIE slot-vs-rsp0
+probe (independent storage, different writer), which remains armed.
+
+**Guard.** The CURRENT-LIE probe (syscall entry, budget-gated) is the
+standing gate: any firing on a quiet or wedge boot after this change
+is a REAL divergence between the sched slot and the rsp0 stack owner
+(the switch chain itself), not a bookkeeping artifact — it blocks the
+merge until explained.
