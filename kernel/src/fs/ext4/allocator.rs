@@ -827,32 +827,36 @@ impl<'a> InodeAllocator<'a> {
                     | ((group_desc.bg_inode_bitmap_hi as u64) << 32))
         };
 
-        // Read inode bitmap
-        let mut bitmap = self.read_inode_bitmap(inode_bitmap_block)?;
-
-        // Clear corresponding bit in bitmap
-        let byte_idx = inode_offset / 8;
-        let bit_idx = inode_offset % 8;
-
-        if byte_idx < bitmap.len() {
-            bitmap[byte_idx] &= !(1 << bit_idx);
-
-            // Write back bitmap
-            self.write_inode_bitmap(inode_bitmap_block, &bitmap)?;
-
-            // Update group descriptor (increment free inode count)
-            self.update_group_desc_free_inodes(group_idx, free_inodes + 1)?;
-            // Extend the group's uninitialized tail when the freed inode
-            // sits at/into it (reference ext4_free_inode).
-            self.maintain_itable_unused(group_idx, inode_offset as u64, false);
-
-            // Update superblock (increment free inode count)
-            self.update_superblock_free_inodes(1)?;
-
+        // Clear the bit in place (same page-cache discipline as
+        // mark_inode_used: one touch, no 4 K clone + copy-back).
+        bio::with_block_mut(self.fs.device, inode_bitmap_block, |data, _| {
+            let byte_idx = inode_offset / 8;
+            let bit_idx = inode_offset % 8;
+            if byte_idx >= data.len() {
+                return Err(errno::Errno::InvalidArgument.as_neg_i32());
+            }
+            data[byte_idx] &= !(1 << bit_idx);
+            // metadata_csum: recompute + re-seal in the group descriptor.
+            if self.fs.metadata_csum {
+                let size = (self.fs.inodes_per_group as usize) / 8;
+                let c = super::csum::bitmap_csum(self.fs.csum_seed, data, size);
+                if let Some(g) = group_of_bitmap(self.fs, inode_bitmap_block, true) {
+                    let _ = set_bitmap_csum_in_gd(self.fs, g, true, c);
+                }
+            }
             Ok(())
-        } else {
-            Err(errno::Errno::InvalidArgument.as_neg_i32())
-        }
+        })?;
+
+        // Update group descriptor (increment free inode count)
+        self.update_group_desc_free_inodes(group_idx, free_inodes + 1)?;
+        // Extend the group's uninitialized tail when the freed inode
+        // sits at/into it (reference ext4_free_inode).
+        self.maintain_itable_unused(group_idx, inode_offset as u64, false);
+
+        // Update superblock (increment free inode count)
+        self.update_superblock_free_inodes(1)?;
+
+        Ok(())
     }
 
     /// Read inode bitmap
@@ -886,18 +890,31 @@ impl<'a> InodeAllocator<'a> {
 
     /// Mark inode as used
     fn mark_inode_used(&self, _group_idx: u64, inode_offset: usize, bitmap_block: u64) -> Result<(), i32> {
-        let mut bitmap = self.read_inode_bitmap(bitmap_block)?;
-
-        let byte_idx = inode_offset / 8;
-        let bit_idx = inode_offset % 8;
-
-        if byte_idx < bitmap.len() {
-            bitmap[byte_idx] |= 1 << bit_idx;
-            self.write_inode_bitmap(bitmap_block, &bitmap)?;
+        // In-place bit set (reference ext4_read_inode_bitmap + the pinned
+        // bh edit in __ext4_new_inode): one page-cache touch, no 4 K
+        // clone + full-block copy-back. The dirty state carries to
+        // writeback/journal as before (with_block_mut defers under a
+        // journal handle, matching write_inode_bitmap's contract).
+        bio::with_block_mut(self.fs.device, bitmap_block, |data, _| {
+            let byte_idx = inode_offset / 8;
+            let bit_idx = inode_offset % 8;
+            if byte_idx >= data.len() {
+                return Err(errno::Errno::InvalidArgument.as_neg_i32());
+            }
+            data[byte_idx] |= 1 << bit_idx;
+            // metadata_csum: recompute the bitmap csum from the now-edited
+            // bytes and re-seal it in the group descriptor (the same rule
+            // write_inode_bitmap applies; csum lives in the desc, not the
+            // bitmap block).
+            if self.fs.metadata_csum {
+                let size = (self.fs.inodes_per_group as usize) / 8;
+                let c = super::csum::bitmap_csum(self.fs.csum_seed, data, size);
+                if let Some(g) = group_of_bitmap(self.fs, bitmap_block, true) {
+                    let _ = set_bitmap_csum_in_gd(self.fs, g, true, c);
+                }
+            }
             Ok(())
-        } else {
-            Err(errno::Errno::InvalidArgument.as_neg_i32())
-        }
+        })
     }
 
     /// Update free inode count in group descriptor
