@@ -299,12 +299,31 @@ pub static NULLDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::bui
 /// discipline, termios settings shared with the pty layer); write does
 /// OPOST/ONLCR translation then hits the UART atomically per chunk.
 pub(crate) fn condev_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
+    use crate::errno::constants::{EAGAIN, EINTR};
     let nonblock = (file.flags().bits() & crate::fs::file::FileFlags::O_NONBLOCK) != 0;
-    // Feed the tty queue from the UART RX ring first (see
-    // console::uart_rx_bridge_to_tty): the IRQ only fills the ring that
-    // exec-provided stdin drains.
-    crate::console::uart_rx_bridge_to_tty();
-    crate::fs::tty::console().read_input(buf, nonblock)
+    // Hand the UART RX ring to the line discipline, then take what it
+    // committed (see console::uart_rx_bridge_to_tty): the RX IRQ only
+    // fills the ring that exec-provided stdin drains, and it wakes the
+    // console tty's readers (console::wake_console_tty_readers) — the
+    // reference's tty_flip_buffer_push → n_tty_receive_buf → wake_up
+    // chain, with the receive half deferred into this reader's context.
+    // A blocking read therefore loops: bridge → nonblocking read → wait
+    // for RX (ring bytes) or for input another reader bridged.
+    loop {
+        crate::console::uart_rx_bridge_to_tty();
+        let r = crate::fs::tty::console().read_input(buf, true);
+        if r != -(EAGAIN as isize) || nonblock {
+            return r;
+        }
+        let ret = crate::wait_event_interruptible!(
+            &crate::fs::tty::console().read_waitq,
+            crate::console::uart_has_data()
+                || crate::fs::tty::console().input_poll_ready()
+        );
+        if ret != 0 {
+            return -(EINTR as isize);
+        }
+    }
 }
 
 pub(crate) fn condev_write(_file: &crate::fs::file::File, buf: &[u8]) -> isize {
@@ -353,6 +372,8 @@ pub(crate) fn condev_write(_file: &crate::fs::file::File, buf: &[u8]) -> isize {
 pub(crate) fn condev_poll(_file: &crate::fs::file::File, events: u16) -> u16 {
     use crate::fs::event_notify::poll_events::*;
     let mut ready = 0u16;
+    // RX bytes still in the UART ring are input too (see condev_read).
+    crate::console::uart_rx_bridge_to_tty();
     if events & POLLIN != 0 && crate::fs::tty::console().input_poll_ready() {
         ready |= POLLIN | POLLRDNORM;
     }
