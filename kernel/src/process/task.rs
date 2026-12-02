@@ -173,6 +173,19 @@ pub(crate) struct KstackBlocks {
 // Send impl lives in unsafe.rs (the edges file) (task.rs carries zero unsafe).
 
 #[cfg(target_arch = "x86_64")]
+// F4/F5 (2026-12-02): both stack locks are taken from SOFTIRQ context
+// (an exited task's kernel stack is freed from the timer softirq's
+// task work), so the sections MUST be irqsave — the old plain locks
+// let an interrupt land on the same CPU while a thread held the lock
+// mid-Vec::push (the slow path grows the Vecs), and the interrupted-
+// context softirq spun on it forever: timer softirq dead -> RCU never
+// quiesces -> fdreapd's grace wait never completes -> silent full-box
+// wedge (the live capture: DEADLOCK spinlock stuck lock=KSTACK_BLOCKS,
+// TIMER-SOFTIRQ-STALL age -> 20 min, zero panics).
+// Residual 115th-class note: the slow path's Vec::push growth and the
+// STACK_CACHE overflow's heap_dealloc now run under irqsave — a
+// bounded, rare allocator section; the perf-gate allocator domain
+// watches it.
 static KSTACK_BLOCKS: Spinlock<KstackBlocks> = Spinlock::new(KstackBlocks {
     bases: alloc::vec::Vec::new(),
     maps: alloc::vec::Vec::new(),
@@ -185,7 +198,7 @@ static KSTACK_BLOCKS: Spinlock<KstackBlocks> = Spinlock::new(KstackBlocks {
 fn kstack_slab_alloc() -> *mut u8 {
     // Fast path: existing block with a free slot.
     {
-        let mut g = KSTACK_BLOCKS.lock();
+        let mut g = KSTACK_BLOCKS.lock_irqsave();
         for bi in 0..g.maps.len() {
             if g.maps[bi] == 0b111 {
                 continue;
@@ -210,7 +223,7 @@ fn kstack_slab_alloc() -> *mut u8 {
         return core::ptr::null_mut();
     }
     {
-        let mut g = KSTACK_BLOCKS.lock();
+        let mut g = KSTACK_BLOCKS.lock_irqsave();
         g.bases.push(block);
         g.maps.push(0b001); // slot 0 taken by this allocation
     }
@@ -226,7 +239,7 @@ fn kstack_slab_free(bottom: *mut u8) -> bool {
     let addr = bottom as usize;
     let mut free_block: *mut u8 = core::ptr::null_mut();
     {
-        let mut g = KSTACK_BLOCKS.lock();
+        let mut g = KSTACK_BLOCKS.lock_irqsave();
         let mut bi = 0usize;
         let mut found = false;
         while bi < g.bases.len() {
@@ -295,7 +308,7 @@ fn stack_cache_alloc() -> *mut u8 {
     // heap allocation (BUDDY nest) and the leg-16 probe zeroing run
     // OUTSIDE it — no 128KB memset under a spinlock.
     {
-        let mut cache = STACK_CACHE.lock();
+        let mut cache = STACK_CACHE.lock_irqsave();
         let _ = &mut cache;
     }
     // Leg-17: on x86_64 stacks come from the packed slab first (two
@@ -426,7 +439,7 @@ fn stack_cache_free(stack_bottom: *mut u8) {
             }
         }
     }
-    let mut cache = STACK_CACHE.lock();
+    let mut cache = STACK_CACHE.lock_irqsave();
     // SAFETY: stack_bottom was allocated by stack_cache_alloc().
     cache.push(stack_bottom);
 }
