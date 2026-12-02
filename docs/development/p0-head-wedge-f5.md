@@ -41,3 +41,34 @@ serial silence with timers dead).
   append/fsync keep their improvement-direction readings. Rerun-once
   pending; if it reproduces, the parity claim and the switch-path
   cost of the identity re-pointing go back to the dualslot lane.
+
+## Unified conviction (2026-12-02, F4+F5+rerun = one wedge class)
+
+All three silent wedges are the same deadlock, now captured live with
+the deadlock watchdog on x86/KVM (pbench rerun, rows through
+p4_fork_exit, hang before p5a_pipe):
+
+```
+DEADLOCK: spinlock stuck cpu=0 lock=0xffffffff81385cf8
+          ra=RawSpinlock::lock+0x15  locked=0x01
+lock symbol: rux::process::task::KSTACK_BLOCKS
+RCU-GP-BOUND site=fdreap: no full quiescent round (cpu0 never reports)
+```
+
+cpu0 spins IRQs-off on the kernel-stack block lock; the grace period
+fdreapd waits for can never quiesce (cpu0 can't report), so every
+close/exit needing the fdreap grace stalls — the box dies silently.
+Trigger on all three: heavy fork/exit churn (the fuzzer's per-round
+fork children; pbench's p4_fork_exit right before the hang).
+
+Prime suspects, in order: (1) the exit thread-stack-free path calling
+synchronize_rcu_bounded_pollfirst("thread-stack-free") while any
+KSTACK_BLOCKS-section lock is held (exit.rs:659 region); (2) the
+slub_debug stack-poison round (94bbdd3cf) doing the freed-stack fill /
+verify-at-reclaim inside the KSTACK_BLOCKS section; (3) the fdreap
+retire path taking KSTACK_BLOCKS across its grace wait.
+
+Next: dump the LOCK HOLDER's stack at deadlock time (watchdog currently
+prints only the spinner), audit free_kernel_stack/alloc_kernel_stack
+for lock-across-RCU-wait, and bisect 94bbdd3cf on the riscv64 fsfuzz
+repro.
