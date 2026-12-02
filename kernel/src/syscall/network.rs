@@ -2469,6 +2469,61 @@ pub fn sys_getsockopt(args: SyscallArgs) -> i64 {
     if crate::fs::get_file_fd(fd).is_none() {
         return -(errno::EBADF as i64);
     }
+    // NETLINK_LIST_MEMBERSHIPS handles optval == NULL itself (the size
+    // query): the reference's af_netlink.c case runs before any blanket
+    // optval check — its loop writes nothing when the buffer is too
+    // small or NULL, and the group count comes back through optlen.
+    // The blanket NULL rejection below turned systemd's netlink size
+    // query into EFAULT ("Failed to open netlink, ignoring: Bad
+    // address") and with it the whole device-monitor setup.
+    const SOL_NETLINK_GET: i32 = 270;
+    const NETLINK_LIST_MEMBERSHIPS_GET: i32 = 9;
+    if level == SOL_NETLINK_GET && optname == NETLINK_LIST_MEMBERSHIPS_GET {
+        if optlen_ptr.is_null() {
+            return -(errno::EFAULT as i64);
+        }
+        let Some(nlsock) = crate::net::netlink::netlink_socket_from_fd(fd) else {
+            return -(errno::ENOTSOCK as i64);
+        };
+        let groups = nlsock.groups.load(core::sync::atomic::Ordering::Acquire);
+        let cap = if optval.is_null() {
+            0usize
+        } else {
+            match crate::arch::uaccess_safe::read_user::<u32>(optlen_ptr as usize) {
+                Some(v) => core::cmp::min(v as usize / 4, 32),
+                None => 0,
+            }
+        };
+        let mut pos = 0u32;
+        for idx in 0..32u32 {
+            if groups & (1u32 << idx) != 0 {
+                if (pos as usize) < cap {
+                    let bytes = idx.to_le_bytes();
+                    let uncopied = crate::arch::uaccess::copy_to_user(
+                        optval.wrapping_add(pos as usize * 4),
+                        bytes.as_ptr(),
+                        4,
+                    );
+                    if uncopied != 0 {
+                        return -(errno::EFAULT as i64);
+                    }
+                }
+                pos += 1;
+            }
+        }
+        // put_user(pos, optlen): the count lands even when optval was
+        // NULL (the size query).
+        let count = pos.to_le_bytes();
+        let uncopied = crate::arch::uaccess::copy_to_user(
+            optlen_ptr as *mut u8,
+            count.as_ptr(),
+            4,
+        );
+        if uncopied != 0 {
+            return -(errno::EFAULT as i64);
+        }
+        return pos as i64;
+    }
     if optval.is_null() || optlen_ptr.is_null() {
         return -(errno::EFAULT as i64);
     }
