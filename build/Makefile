@@ -79,7 +79,6 @@ LOCKOWNER_FEAT := $(if $(LOCKOWNER),$(comma)dfx-lock-owner,)
 #                    kprobe_events + the ftrace function/function_graph
 #                    tracers + the bugdrill synthetic-bug target.
 DEBUG_FEAT := $(if $(DEBUG),$(comma)dfx-lock-owner$(comma)dfx-taskdump-bt$(comma)dfx-grq-wedge$(comma)debug-trace-all$(comma)debug-list$(comma)debug-active$(comma)debug-dlspin$(comma)debug-bootsample$(comma)dfx-aa64-uaccess-selftest,)
-n/main
 ifeq ($(PLATFORM),x86_64)
 CARGO_TARGET := x86_64-unknown-none
 CARGO_FEATURE_FLAGS := --no-default-features --features x86_64$(LOCKOWNER_FEAT)$(DEBUG_FEAT)$(DRILL_FEAT)
