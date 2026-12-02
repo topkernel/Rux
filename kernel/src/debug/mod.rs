@@ -38,6 +38,7 @@ pub mod taint;
 /// see debug/allocwatch.rs.
 pub mod allocwatch;
 pub mod backtrace;
+pub mod hbpwatch;
 pub mod bug;
 
 pub mod softlockup;

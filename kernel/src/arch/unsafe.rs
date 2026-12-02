@@ -15658,6 +15658,10 @@ pub mod x86_64 {
         /// Per-CPU trap bring-up on an AP: FPU, its own GDT/TSS (LTR), the
         /// shared IDT, and the syscall MSRs (STAR/LSTAR/FMASK are per-CPU).
         pub fn init_secondary(cpu: usize)  {
+            // hbpwatch: arm this CPU's DR0/DR7 for the wide data
+            // watchpoint (boot-param gated; DRs are per-CPU so wide =
+            // arm on every cpu at bring-up).
+            crate::debug::hbpwatch::arm_this_cpu();
 
             // SAFETY: one-time per-CPU feature setup, interrupts still off.
             {

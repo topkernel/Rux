@@ -1283,6 +1283,11 @@ fn handle_debug(regs: &mut PtRegs) {
                                            crate::signal::force_unblock_current(crate::signal::Signal::SIGTRAP as i32);
                                        }
                                    } else {
+                                       // hbpwatch: a data-watchpoint hit (DR6 B0) — report the
+                                       // writer's rip and frames, resume past the write.
+                                       if crate::debug::hbpwatch::hit_db(regs.rip, regs.rsp, regs.rbp) {
+                                           return;
+                                       }
                                        // ACTIVE instrumentation (debug builds): a probe's in-place
                                        // single-step completing — re-arm its breakpoint and consume
                                        // the per-CPU step state. Nothing else runs.

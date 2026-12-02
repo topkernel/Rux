@@ -1029,6 +1029,11 @@ pub fn rust_main_tail() -> ! {
         // but they do NOT enable timer interrupts until cpu_idle_loop(),
         // so they won't participate in scheduling until boot CPU is ready.
         // (start_secondaries emits its own structured status row.)
+        // hbpwatch: parse hbpwatch= and arm the BSP's DR0/DR7 BEFORE
+        // secondaries come up (each AP arms its own in init_secondary;
+        // DRs are per-CPU so wide = arm everywhere).
+        crate::debug::hbpwatch::init_from_cmdline();
+        crate::debug::hbpwatch::arm_this_cpu();
         arch::smp::start_secondaries();
 
         // aarch64: drop boot.S's early TTBR0 identity window now that
