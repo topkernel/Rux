@@ -1521,7 +1521,12 @@ pub fn ext4_create(
     set_current_handle(&mut handle);
     // PRE-capture window (see defer_entry_publication).
     handle.begin_pre_capture(crate::fs::bio::dev_key_of(fs.device));
-    let result = ext4_create_inner(fs, dir_ino, name, mode);
+    let t0 = if crate::trace::EVENT_OPENPATH.armed() {
+        crate::drivers::timer::read_time()
+    } else {
+        0
+    };
+    let result = ext4_create_inner(fs, dir_ino, name, mode, t0);
     // SAFETY: clear_current_handle resets the thread-local journal handle to None; no other references to handle exist after this point.
     clear_current_handle();
     super::journal::ext4_journal_stop(&mut handle)?;
@@ -1533,6 +1538,7 @@ fn ext4_create_inner(
     dir_ino: u32,
     name: &[u8],
     mode: u16,
+    t0: u64,
 ) -> Result<u32, i32> {
     // Check name length (NAME_MAX; Linux returns ENAMETOOLONG — review 5.5:
     // name_len u8 截断无检查, the u8 field would silently truncate)
@@ -1549,9 +1555,24 @@ fn ext4_create_inner(
 
     // Write new inode (empty file)
     super::inode::write_inode_disk(fs, new_ino, &new_inode)?;
+    let armed = crate::trace::EVENT_OPENPATH.armed();
+    if armed {
+        crate::trace::trace_openpath(
+            7,
+            1,
+            (crate::drivers::timer::read_time().saturating_sub(t0)) / 10,
+        );
+    }
 
     // Add entry to parent directory
     ext4_add_entry_locked(fs, dir_ino, name, new_ino, file_type::EXT4_FT_REG_FILE)?;
+    if armed {
+        crate::trace::trace_openpath(
+            8,
+            1,
+            (crate::drivers::timer::read_time().saturating_sub(t0)) / 10,
+        );
+    }
 
     // Parent directory timestamps (review 5.5)
     touch_parent_dir(fs, dir_ino);
