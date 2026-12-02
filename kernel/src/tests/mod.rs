@@ -211,6 +211,8 @@ pub mod dispatch_probe2;
 pub mod futex_mach_drives;
 #[cfg(all(feature = "unit-test", feature = "riscv64"))]
 pub mod dispatch_probe3;
+#[cfg(all(feature = "unit-test", feature = "riscv64"))]
+pub mod dispatch_probe4;
 #[cfg(feature = "unit-test")]
 pub mod jbd2_parse_drives;
 #[cfg(feature = "unit-test")]
@@ -888,6 +890,12 @@ pub fn run_all_tests() {
     // validation arms through the real entry.
     #[cfg(feature = "riscv64")]
     dispatch_probe3::test_dispatch_probe3();
+
+    // Dispatch sweep part 4 (tests/dispatch_probe4.rs): misc wait-family
+    // validation arms (poll/ppoll/pselect6, epoll, signalfd, eventfd,
+    // inotify, timerfd).
+    #[cfg(feature = "riscv64")]
+    dispatch_probe4::test_dispatch_probe4();
 
     // ===== 13. Boundary (destructive, MUST be last) =====
     test_group_start("boundary");
