@@ -150,6 +150,54 @@ Other arms of the same class, census only (not closed here):
 - Virtio request-structure lifetime (device still referencing a freed
   buffer) was NOT audited in this round — inventory row 12.
 
+## G9 (fixed): the user SIGSEGV forensics parked one CPU per boot
+
+Found 2026-12-03 reading the serial logs of six OH boots (f6, f7, f8,
+f9, c6, c7): every one carried the line `trap: user_segv_forensics
+re-entered; halting cpu=N` three seconds in. `user_segv_forensics`
+(x86_64 trap path) guarded its dump with one global "entered" flag, and
+the budget-exhausted exit (`USEGV-L`, reached on the third NULL
+dereference of the image's usb_host) returned without clearing it. The
+fourth user segfault of the boot, on whichever CPU it landed, was
+misread as a fault inside the dump and parked that CPU with interrupts
+off for the rest of the boot, its queued tasks stranded. A segfault on
+another CPU while a dump was in flight would have parked that CPU as
+well (f8 parked two).
+
+Fix, in two parts. The printers (KERNPANIC raw dumps, this forensics,
+the oops report) serialize with the report lock instead,
+`debug::oops::die_lock_enter` / `die_lock_exit` — the reference
+`oops_begin` / `oops_end` protocol: one CPU prints at a time, only the
+owner CPU entering again is the nested case (port-fixes bb2d8725b, from
+the Ubuntu 24.04 avahi-daemon twin segfault). This round adds the
+missing half: the budget-exhausted return releases the lock too. Left
+as it was on that branch, the third NULL dereference kept the lock
+taken for good and the next faulting CPU spun in `die_lock_enter` for
+the rest of the boot — or parked, on the owner CPU. Test:
+`tests/segv_forensics_lock.rs` (four calls through the NULL-deref
+budget, lock checked after each). Boot evidence, measured with a
+per-CPU latch cut of the same fix — stock OH image, 8 cores, 8 GB,
+240 s, serial line counts:
+
+| line | f6 | f7 | f8 | f9 | g1 (fixed) |
+|---|---|---|---|---|---|
+| forensics halt | 1 | 1 | 2 | 1 | 0 |
+| frozen exec slot (appspawn) | 39 | 0 | 33 | 0 | 0 |
+| binder transaction over 2 s | 34 | 22 | 40 | 22 | 1 |
+| stranded-task dump | 11 | 9 | 4 | 10 | 0 |
+| double fault | 0 | 5 | 0 | 0 | 0 |
+| kernel panic | 0 | 0 | 0 | 0 | 0 |
+
+With all eight CPUs alive the screen reaches the lock screen at 40 s
+(before: black after the first page flip). Not fixed by this: the
+memory-corruption crashes (f7 double faults at 181 s; c6 at 85 s; c7
+paging faults in the buddy allocator from the timer tick and in the
+syscost dump on an IRQ stack; c9 a #GP on the `ret` that ends
+`schedule` — a clobbered return address; p1 a #GP in `FdTable::get_file`
+on a non-canonical slot pointer) — G4/G5 stay open. Residual: a genuine
+nested fault still parks the CPU instead of dying with the registers on
+the serial line (the reference oopses).
+
 ## Review inventory and status
 
 Method: per module, walk the diff-since-the-refactor-rebase first
@@ -172,7 +220,7 @@ their own commits referencing the finding id.
 | 10 | net | net/* | NOT STARTED | UDP loopback hang pending |
 | 11 | ipc | ipc/* | PARTIAL (K4 setpgid) | sysv/msg/sem/shm full walk pending |
 | 12 | drivers/virtio | drivers/virtio/* | NOT STARTED | |
-| 13 | arch/x86_64 | arch/x86_64/*, arch/unsafe.rs x86 parts | PARTIAL (CSD) | entry/exit asm walk pending |
+| 13 | arch/x86_64 | arch/x86_64/*, arch/unsafe.rs x86 parts | PARTIAL (CSD, G9) | G9 fixed; entry/exit asm walk pending |
 | 14 | arch/riscv64 | arch/riscv64/* | PARTIAL (CSD) | |
 | 15 | arch/aarch64 | arch/aarch64/* | PARTIAL (CSD) | |
 | 16 | syscall layer | syscall/*.rs | PARTIAL (setpgid, epoll) | per-call walk pending |
@@ -204,6 +252,10 @@ their own commits referencing the finding id.
   alias-overflow and failed-migration residuals OPEN.
 - G8: mremap of a driver mapping copies instead of moving. OPEN
   (functional).
+- G9: user SIGSEGV forensics — one global "entered" flag, left set by
+  the budget-exhausted exit; one CPU parked three seconds into every OH
+  boot. FIXED (report lock, port-fixes bb2d8725b; lock released on the
+  budget return, this round).
 - F4: riscv64 fsfuzz sleeping park, fdreap retire-cycle correlation.
   OPEN (race-class; see the F4/F5 doc for the full trail).
 - p2_ctxsw residual: 1.51-1.59 vs anchor 1.242 on post-wedge trees.

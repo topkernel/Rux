@@ -131,6 +131,12 @@ pub fn die_lock_exit() {
     DIE_LOCK.store(false, Ordering::Release);
 }
 
+/// Is a CPU inside a crash report right now? (read-only; for tests
+/// that check a printer released the lock on every exit path)
+pub fn die_lock_held() -> bool {
+    DIE_LOCK.load(Ordering::Acquire)
+}
+
 /// Release the report lock from the nested branch, which parks this
 /// CPU for good.
 pub fn die_lock_release_parking() {

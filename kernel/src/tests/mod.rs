@@ -217,6 +217,8 @@ pub mod jbd2_parse_drives;
 pub mod vma_vmops;
 #[cfg(feature = "unit-test")]
 pub mod mm_compaction_remap;
+#[cfg(all(feature = "unit-test", target_arch = "x86_64"))]
+pub mod segv_forensics_lock;
 #[cfg(feature = "unit-test")]
 pub mod pipe_signal_edges;
 #[cfg(feature = "unit-test")]
@@ -858,6 +860,11 @@ pub fn run_all_tests() {
     // Compaction's remap step rebuilds a leaf only over the migration
     // marker (tests/mm_compaction_remap.rs).
     mm_compaction_remap::test_compaction_remap_marker_guard();
+
+    // The user SIGSEGV forensics releases the report lock on every exit
+    // (tests/segv_forensics_lock.rs).
+    #[cfg(target_arch = "x86_64")]
+    segv_forensics_lock::test_segv_forensics_lock_released();
 
     // Dispatch sweep part 3 (tests/dispatch_probe3.rs): file.rs wrapper
     // validation arms through the real entry.

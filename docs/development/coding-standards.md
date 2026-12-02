@@ -199,6 +199,20 @@ Rules:
 7. Flag-pair publication: a state bit and its index/owner word move as
    one observable unit where consumers require it (the ownership
    qword's single aligned 8-byte store discipline, R65/R67).
+8. A crash-report printer runs under the report lock
+   (`debug::oops::die_lock_enter` / `die_lock_exit`, the reference
+   `oops_begin` / `oops_end` protocol): one CPU prints at a time, and
+   only the owner CPU entering again is the nested case. Whoever takes
+   the lock releases it on every exit — early returns and
+   budget-exhausted returns included; keep one exit or a scope guard,
+   and release before a park (a lock must not die with its owner).
+   Incidents: each printer had one global "entered" flag that could not
+   tell the owner from another CPU, so a second CPU faulting while a
+   report was in flight was parked; and the user-SIGSEGV forensics'
+   budget-exhausted return left the lock taken, so the third NULL
+   dereference of a boot made the next faulting CPU spin in
+   `die_lock_enter` for the rest of the boot (the OH usb_host storm,
+   code-review-2512.md G9).
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
@@ -209,6 +223,8 @@ Review for:
 - [ ] Multi-writer state added without naming its serialization?
 - [ ] Any two-word state published non-atomically where a consumer
       reads both?
+- [ ] Any crash-report printer that can take the report lock and return
+      without releasing it (early or budget return, park)?
 
 ## 4. Scheduler and task lifecycle
 

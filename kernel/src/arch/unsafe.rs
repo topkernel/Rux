@@ -13931,6 +13931,14 @@ pub mod x86_64 {
                             None => alloc::string::String::new(),
                         }
                     );
+                    // Budget-exhausted exit: a report exit like the full
+                    // dump, and it releases the report lock the same way.
+                    // It used to return with the lock held: the third NULL
+                    // dereference of the boot (the OH usb_host storm) left it
+                    // taken for good, and the next user SIGSEGV on another
+                    // CPU spun in die_lock_enter for the rest of the boot —
+                    // or, on the owner CPU, parked it.
+                    crate::debug::oops::die_lock_exit();
                     return;
                 }
             }
