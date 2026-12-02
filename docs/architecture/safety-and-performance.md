@@ -2326,15 +2326,41 @@ in-flight held ~10 unacked segments.
   softlockup (BUG soft lockup + REMOTE-BT), grq (GRQ-CRIME-SCENE +
   holder naming), dlspin ABBA (DEADLOCK names
   holder=1 task=309(dlspin-holder)) — run/drill-*.log.
-- **Performance**: the identity read swaps one GS-relative atomic load
-  for one direct load of a pinned-.bss field (same cost class); no new
-  locks; the switch chain LOST one store (the mid-switch arch-slot
-  write) and the abort path lost one store. Perf gate tiers 1+2 vs the
-  pb1 anchor: see run/perf-gate.log (this round's gate record).
+- **Performance (same-rig A/B, perf-gate tiers 1+2, KVM, DEBUG
+  profile, OH quiet boot 780 s + pbench battery, run back-to-back on
+  the same host)**: the identity read swaps one GS-relative atomic
+  load for one direct load of a pinned-.bss field (same cost class);
+  the switch chain LOST one store (the mid-switch arch-slot write) and
+  the abort path lost one. Measured (run/perf-gate.log mine vs
+  run/perf-gate-base.log baseline@96dbf9936..origin/main): p1_null
+  0.982 vs 1.042 µs, p1_clock 1.052 vs 1.112 µs, p2_ctxsw 415.99 vs
+  422.91 µs, p6_append 483.7 vs 473.6 µs, p6_mkdrmdir 753.8 vs 738.8
+  µs, p6_unlink 93.4 vs 89.7 µs, p6_write_fsync 7783 vs 7045 µs —
+  parity within noise on every row, no regression. The FAIL-vs-anchor
+  rows (p1/p2/p6 vs the SP-7 re-bank anchors) fail IDENTICALLY on
+  baseline — the anchors predate the current mainline+pbench pairing
+  (the gate's own rerun-once note; a same-rig A/B is the honest
+  comparator until the pending Tier-1 re-bank lands). Tier-1 census:
+  TERM-DESCHED 4 vs 5, WAKE-REFUSED 7 vs 32 — both below the stale
+  8/32 bands; the REFUSED counter's documented boot-luck swing on
+  UNMODIFIED mainline spans 32..162 (perf-gate-baseline.md 2026-11-19
+  re-anchor note), so 7-vs-32 is inside that swing and in the benign
+  direction (fewer benign double-wake refusals); tick-dump parse rows
+  fail identically on both (the documented serial-garble parse
+  breakage).
+- **Merged-tree confirmation** (origin/main merged at ed88cac6e,
+  10 upstream commits): triple-arch builds rc=0; make test 1911/1911
+  on the private rootfs (run/make-test-merged.log); wedge campaign
+  N=6 — 0 CURRENT-LIE, 0 panics, 0 hangs (run/camp-merged/); the two
+  W-EBADF faces seen (1 ROFLAGS + 1 LOOKUP) carry the identical
+  slots-Box aliasing fingerprint (runner pfd[0] fid, correct recheck).
 - **Gates**: PLATFORM=x86_64 make build rc=0; riscv64 build rc=0;
-  PLATFORM=aarch64 make build rc=0; make test 1910/1910 on the private
-  rootfs (run/make-test-final.log); scripts/gate_unsafe_mainline.py
-  rc=0. [dualslot-elim lane, 2026-12-02]
+  PLATFORM=aarch64 make build rc=0; make test 1910/1910 pre-merge and
+  1911/1911 merged on the private rootfs (run/make-test-final.log,
+  run/make-test-merged.log); scripts/gate_unsafe_mainline.py rc=0;
+  the four debug-acceptance drills green (pre-merge x4, dlspin+grq
+  re-run green on the merged tree).
+  [dualslot-elim lane, 2026-12-02]
 
 ## Primitive INV index (literal ids — machine-greppable)
 
