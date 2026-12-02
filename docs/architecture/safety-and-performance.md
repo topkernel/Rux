@@ -2314,6 +2314,50 @@ field addition can flip — with zero compile-time signal.
   compile-time offset pin; the two epoll pins demonstrate the pattern
   and fail the build on reorder.
 
+## Idle-stack round (2026-12-02): the first memory-corruption-class
+## bug produced by safe code — taxonomy amended
+
+The §2.1 taxonomy held that every memory-corruption-class bug lived in
+audited `unsafe` and none in safe code. This round breaks that claim
+and the taxonomy is amended rather than the bug reclassified.
+
+- **Bug**: the idle tasks ran on the static 64 KB `AP_BOOT_STACKS[cpu]`
+  while every other task had a 128 KB heap stack. A kernel thread
+  spawn reached in idle context (the periodic task dump's lazy censusd
+  creation) called `Task::new_task_at`, whose body built the 15 KB
+  `Task` by value twice on the caller's stack (0x7e78 bytes of frame in
+  the DEBUG profile); 37 KB deep already, the frame grew through the
+  slot floor into the neighbouring cpu's slot and zeroed its idle
+  frames. The victim ret'd to 0 on its next switch to idle
+  ("Attempted to kill the idle task", rip=0, 8 boots, CPU and depth
+  varying per boot).
+- **Conviction**: a hardware write watchpoint on each boot-stack slot's
+  top word (`hbpwatch`, the `register_wide_hw_breakpoint` shape) caught
+  the writer: `cpu=2 pid=0`, `rip=memcpy+0x23`,
+  `new_task_at ← alloc_task_slot ← kernel_thread_create`, `rsp` already
+  0x1288 bytes below the writer's own slot floor.
+- **Why safe code produced it**: no `unsafe` in the producer path. A
+  stack overflow is memory corruption of a neighbour; the type system
+  proves the *writes* in-bounds of the object being written (the stack
+  temporary) and says nothing about which stack the frame lives on or
+  how big that stack is. Safe Rust bounds frames, not stacks.
+- **Fix, reference shape**: (1) idle tasks continue on their own
+  kernel stacks — `initial_stack = idle->thread.sp`, `fork_idle()` an
+  ordinary `copy_process`; (2) constructors place into the slot and
+  write through the placed reference — the `dup_task_struct` shape,
+  one by-value temporary instead of two; (3) `kernel_thread_create`
+  carries the `might_sleep` check and censusd is created at
+  `debug::init` in process context.
+- **Verification**: two DEBUG boots of the Ubuntu 24.04 image ran past
+  the deterministic panic point (~497 KB of serial) to 1.29 MB with 0
+  idle-jump panics, 0 watchpoint hits, 0 `MIGHT-SLEEP-ATOMIC` splats;
+  the task dump shows every idle task on a `0xffff8880…` stack.
+- **Honest residue**: one 15 KB by-value temporary per task creation
+  remains in unoptimized builds (the safe struct-literal constructor
+  cannot write in place at opt-level 0 without the field ladder that
+  had the drift history); the reference has none. Kernel thread
+  creation still runs on the caller's stack instead of a kthreadd's.
+
 ## Primitive INV index (literal ids — machine-greppable)
 
 Every id below is spelled literally for the unsafe_gate artifact

@@ -204,6 +204,19 @@ Rules:
 5. One task on one hart at all times: the affirm CAS (R56) is the last
    word — any path that can resume a task whose pick was already
    affirmed is a design bug, not a race to gate.
+6. Task-sized values never live on a kernel stack by value, and task
+   creation never runs on an undersized stack. The idle tasks run on
+   their own kernel stacks (the reference's `fork_idle` /
+   `initial_stack = idle->thread.sp`); constructors place the value
+   into the slot and write the deltas through the placed reference
+   (`dup_task_struct` shape — no by-value temporaries of the 15 KB
+   `Task`); `kernel_thread_create` carries the `might_sleep` check.
+   History: 2026-12-02, the idle-jump family — a lazy kthread spawn
+   reached from the periodic task dump in idle context built a `Task`
+   with two by-value temporaries (32 KB of frame in the DEBUG profile)
+   on a 64 KB idle boot stack, 37 KB deep already; the overflow zeroed
+   the neighbouring cpu's idle frames and that cpu ret'd to 0 on its
+   next switch to idle (8 boots, hbpwatch convicted the memcpy).
 
 Review for:
 - [ ] Any path linking a task without all five relink screens?
@@ -211,6 +224,7 @@ Review for:
 - [ ] Any half-write of the ownership qword?
 - [ ] Any new deferred-free whose sweep trigger is not guaranteed?
 - [ ] Any second-resume path that bypasses the affirm CAS?
+- [ ] Any lazy kthread spawn reachable from atomic/idle context? Any struct of a kilobyte or more passed or returned by value on a kernel stack?
 
 ## 5. Syscall and ABI conformance
 
