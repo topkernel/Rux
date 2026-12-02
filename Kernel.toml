@@ -340,6 +340,11 @@ enable_debug_syscost = false
 # fsw: fs hot-path counters (ext4/bio; the pbench fs-gate counter
 # source).
 enable_debug_fsw = false
+# filerd: cached-read cost anatomy probe. The /proc/filerd node — the
+# ONE Rux-only procfs node — is registered only under this key (the
+# debug-alignment X2 verdict: a release kernel exposes zero Rux-only
+# proc nodes).
+enable_debug_filerd = false
 # negmemo: negative-lookup-memo behavior probe.
 enable_debug_negmemo = false
 # unixrd: AF_UNIX recvmsg/writev per-op phase anatomy (the 24 us writev

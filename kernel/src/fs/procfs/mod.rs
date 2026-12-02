@@ -636,8 +636,13 @@ self.create_dynamic_file("cgroups", || {
         self.create_dynamic_file("mountinfo", mounts::generate_mountinfo);
         self.create_dynamic_file("interrupts", interrupts::generate);
         // Cached-read cost anatomy (rux:filerd (retired dfx=filerd) probe; counters are inert
-        // unless the switch armed them).
-        self.create_dynamic_file("filerd", crate::debug::filerd::generate);
+        // unless the switch armed them). X2 (debug-alignment EXTRA): the
+        // ONE Rux-only procfs node, registered only under its
+        // enable_debug_filerd config key — a release kernel exposes zero
+        // Rux-only proc nodes.
+        if crate::config::DEBUG_FILERD {
+            self.create_dynamic_file("filerd", crate::debug::filerd::generate);
+        }
         // Per-CPU time accounting + system counters (Linux layout).
         self.create_dynamic_file("stat", stat::generate);
         // The kernel symbol table (Linux layout).

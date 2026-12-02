@@ -41,3 +41,6 @@ enable_debug_schedstats = true
 # --- NMI watchdog delivery self-checks (x86_64 hardlockup module) ---
 enable_debug_nmi_smoke = true
 enable_debug_nmi_diag = true
+# --- /proc/filerd (the Rux-only procfs node, X2): release builds hide
+# it, the debug profile keeps it visible ---
+enable_debug_filerd = true
