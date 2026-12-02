@@ -105,6 +105,9 @@ const EPOLL_RECHECK_JIFFIES: u64 = {
 /// entries spins; that stall was the terminal wedge of the failing OH
 /// boots (CPU frozen at pc=0x103 spinning on an EpollFile.entries lock).
 #[repr(C)]
+// F3 twin: same container_of discipline as EpollWakeNode — `list` feeds
+// offset-based container_of, so the layout must be C-fixed.
+#[repr(C)]
 struct EpollEntry {
     list: crate::list::ListHead,
     fd: i32,

@@ -1227,7 +1227,13 @@ pub mod riscv64 {
                 // Each node was allocated via Box::new and is valid. The sender is
                 // spin-waiting on done, so the Box is not freed until after we store true.
                 {
-                    let csd = node as *mut CallSingleData;
+                    // F3 sweep (2026-12-02): the embedded node is NOT the
+                    // first field — recover the container with the
+                    // computed offset (the offset_of! call reflects the
+                    // actual repr(Rust) layout, so a field reorder cannot
+                    // bias the pointer).
+                    let list_off = core::mem::offset_of!(CallSingleData, list);
+                    let csd = unsafe { (node as *mut u8).sub(list_off) as *mut CallSingleData };
                     let next = unsafe { (*node).next };
                     let f = unsafe { (*csd).func };
                     let arg = unsafe { (*csd).info };
@@ -21177,7 +21183,13 @@ pub mod aarch64 {
             let mut node = head;
             while node != queue_ptr {
                 {
-                    let csd = node as *mut CallSingleData;
+                    // F3 sweep (2026-12-02): the embedded node is NOT the
+                    // first field — recover the container with the
+                    // computed offset (the offset_of! call reflects the
+                    // actual repr(Rust) layout, so a field reorder cannot
+                    // bias the pointer).
+                    let list_off = core::mem::offset_of!(CallSingleData, list);
+                    let csd = unsafe { (node as *mut u8).sub(list_off) as *mut CallSingleData };
                     let next = unsafe { (*node).next };
                     let f = unsafe { (*csd).func };
                     let arg = unsafe { (*csd).info };
