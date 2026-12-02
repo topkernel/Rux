@@ -26,3 +26,18 @@ suspects are the recent merges on the pick/wake path (resume-hunt
 identity pairing 51cf2373f; f6a4084b5 wake-narrowing) and the timer
 softirq delivery chain both wedges share (F4's kernel also showed
 serial silence with timers dead).
+
+## Update (2026-12-02, dualslot retest)
+
+- Old tree (pre-dualslot bzImage, re-run): completed but with 1,175
+  TIMER-SOFTIRQ-STALL prints (p2 1.618). The wedged rep had 376 and
+  died. Dualslot tree: **0 stalls** — the timer-softirq stall activity
+  tracks the dual-slot identity era and is gone with single-sourcing.
+  F5's stall face is closed by dualslot-elim (1bb5ff9ff).
+- NEW OPEN LEAD: p2_ctxsw on the dualslot kernel reads **2.550**
+  (single rep; old tree 1.503–1.618; anchor 1.242) with a heavy tail
+  (max 623 µs) — contradicting the dualslot-elim "perf parity every
+  pbench row" claim for this row. p1_null 0.301 in band; p6
+  append/fsync keep their improvement-direction readings. Rerun-once
+  pending; if it reproduces, the parity claim and the switch-path
+  cost of the identity re-pointing go back to the dualslot lane.
