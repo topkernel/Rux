@@ -93,30 +93,70 @@ const E_INVALID_FILTER: &str = "Meaningless filter expression";
 const E_INVALID_VALUE: &str = "Invalid value (did you forget quotes)?";
 const E_NO_FILTER: &str = "No filter found";
 
-/// One parsed field of the event's format table (name, byte offset,
-/// byte size, signedness, static-string class).
+/// How a field's value is sourced at eval time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Src {
+    /// A word of the record's arg slots (the packer model).
+    Slot,
+    /// The record's pid (the common block's common_pid — the args
+    /// slots do NOT carry the common block; the record header does).
+    Pid,
+    /// The event's id, constant per event (common_type).
+    Type,
+}
+
+/// One resolved filter field: the arg-slot model, NOT the format
+/// file's byte offsets. The declared offsets include the 8-byte
+/// common header and pack sub-word fields adjacently, while the
+/// record's arg slots are the PACKER's layout (tracepoints! macro):
+/// each scalar argument owns one whole slot, a 16-byte comm owns two,
+/// a 32-byte sample four, a dynamic blob the rest, and a numeric
+/// [N] array packs N scalar slots. The filter table therefore walks
+/// the declaration in order and assigns slots by the same widths the
+/// packer uses — the two cannot disagree because both read the same
+/// declaration.
+#[derive(Clone, Copy)]
 struct Field {
-    offset: usize,
+    /// First arg slot (Src::Slot fields).
+    slot: usize,
+    /// Slot count for string fields (words of bytes, NUL-trimmed).
+    words: usize,
+    /// Declared byte size (scalar mask width).
     size: usize,
     signed: bool,
     is_str: bool,
+    src: Src,
+    /// Src::Type only: the event id the field stands for.
+    cval: u64,
 }
 
-/// Resolve the filterable field table for an event: the four common
-/// fields every record carries (the format file's common block) plus
-/// the event's own fields parsed from the declaration's field lines
-/// (`\tfield:<type> <name>[N];\toffset:N;\tsize:N;\tsigned:B;\n`).
+/// Resolve the filterable field table for an event: the two common
+/// fields the record actually carries (common_pid from the record
+/// header, common_type = the event id — constant per event and
+/// substituted at set time) plus the event's own fields in packer
+/// slot layout. common_flags / common_preempt_count are NOT
+/// filterable here (the engine evaluates only what the record
+/// carries — documented subset).
 fn field_table(event: &TraceEvent) -> Vec<(String, Field)> {
     let mut out: Vec<(String, Field)> = Vec::new();
-    // The common block (TraceEvent::format_file renders the same four).
-    out.push(("common_type".to_string(), Field { offset: 0, size: 2, signed: false, is_str: false }));
-    out.push(("common_flags".to_string(), Field { offset: 2, size: 1, signed: false, is_str: false }));
-    out.push(("common_preempt_count".to_string(), Field { offset: 3, size: 1, signed: false, is_str: false }));
-    out.push(("common_pid".to_string(), Field { offset: 4, size: 4, signed: true, is_str: false }));
+    out.push((
+        "common_pid".to_string(),
+        Field { slot: 0, words: 0, size: 4, signed: true, is_str: false, src: Src::Pid, cval: 0 },
+    ));
+    out.push((
+        "common_type".to_string(),
+        Field {
+            slot: 0,
+            words: 0,
+            size: 2,
+            signed: false,
+            is_str: false,
+            src: Src::Type,
+            cval: event.id as u64,
+        },
+    ));
 
-    // The event fields: split the declaration on line boundaries, one
-    // `field:` item per line (the source literal carries \n continuations
-    // that Rust already folded — the string is one line per field).
+    let mut cur = 0usize;
     for line in event.fields.split('\n') {
         let line = line.trim_start();
         let Some(rest) = line.strip_prefix("field:") else {
@@ -126,35 +166,70 @@ fn field_table(event: &TraceEvent) -> Vec<(String, Field)> {
         let mut parts = rest.split(';');
         let Some(decl) = parts.next() else { continue };
         let decl = decl.trim();
-        // The type is everything before the final space; the name may
-        // carry the [N] array suffix.
         let Some(sp) = decl.rfind(' ') else { continue };
         let (ty, name) = (decl[..sp].trim(), decl[sp + 1..].trim());
-        let mut offset = None;
         let mut size = None;
         let mut signed = false;
         for kv in parts {
             let kv = kv.trim();
-            if let Some(v) = kv.strip_prefix("offset:") {
-                offset = v.parse::<usize>().ok();
-            } else if let Some(v) = kv.strip_prefix("size:") {
+            if let Some(v) = kv.strip_prefix("size:") {
                 size = v.parse::<usize>().ok();
             } else if let Some(v) = kv.strip_prefix("signed:") {
                 signed = v == "1";
             }
         }
-        let (Some(offset), Some(size)) = (offset, size) else { continue };
+        let Some(size) = size else { continue };
         if name.is_empty() {
             continue;
         }
-        // Static-string class: char array (the reference's
-        // filter_assign_type FILTER_STATIC_STRING).
-        let is_str = ty.contains("char") && name.contains('[');
-        // The filter-facing name drops the array subscript — the
-        // reference's field table stores the bare name ("comm", not
-        // "comm[16]"; arrays filter as one value).
         let base = name.split('[').next().unwrap_or(name);
-        out.push((base.to_string(), Field { offset, size, signed, is_str }));
+        let arr_len: Option<usize> = name
+            .split_once('[')
+            .and_then(|(_, r)| r.trim_end_matches(']').parse::<usize>().ok());
+        let is_char = ty.contains("char");
+        let field = if is_char && arr_len.is_some() {
+            // Static string: one word per 8 bytes (comm = 2 slots).
+            let words = (size / 8).max(1);
+            if cur + words > TRACE_ARGS {
+                break;
+            }
+            let f = Field { slot: cur, words, size, signed, is_str: true, src: Src::Slot, cval: 0 };
+            cur += words;
+            f
+        } else if let Some(n) = arr_len.filter(|_| !is_char) {
+            // Numeric array (sys_enter's args[6]): the packer emits N
+            // scalar slots; a filter reads the FIRST element (the
+            // reference's pred reads the bytes at the field offset).
+            if cur + n > TRACE_ARGS {
+                break;
+            }
+            let f = Field { slot: cur, words: 0, size: size / n.max(1), signed, is_str: false, src: Src::Slot, cval: 0 };
+            cur += n;
+            f
+        } else if size > 32 {
+            // Dynamic blob: every remaining slot, little-endian words.
+            let f = Field {
+                slot: cur,
+                words: TRACE_ARGS - cur,
+                size,
+                signed,
+                is_str: true,
+                src: Src::Slot,
+                cval: 0,
+            };
+            cur = TRACE_ARGS;
+            f
+        } else {
+            // Scalar: one whole slot regardless of byte width (the
+            // packer zero-extends).
+            if cur >= TRACE_ARGS {
+                break;
+            }
+            let f = Field { slot: cur, words: 0, size, signed, is_str: false, src: Src::Slot, cval: 0 };
+            cur += 1;
+            f
+        };
+        out.push((base.to_string(), field));
     }
     out
 }
@@ -217,44 +292,48 @@ struct Program {
 }
 
 impl Program {
-    fn eval(&self, args: &[u64; TRACE_ARGS]) -> bool {
-        eval_node(&self.root, args)
+    fn eval(&self, args: &[u64; TRACE_ARGS], pid: u32) -> bool {
+        eval_node(&self.root, args, pid)
     }
 }
 
-fn eval_node(node: &Node, args: &[u64; TRACE_ARGS]) -> bool {
+fn eval_node(node: &Node, args: &[u64; TRACE_ARGS], pid: u32) -> bool {
     match node {
-        Node::And(a, b) => eval_node(a, args) && eval_node(b, args),
-        Node::Or(a, b) => eval_node(a, args) || eval_node(b, args),
-        Node::Not(n) => !eval_node(n, args),
-        Node::Pred(p) => eval_pred(p, args),
+        Node::And(a, b) => eval_node(a, args, pid) && eval_node(b, args, pid),
+        Node::Or(a, b) => eval_node(a, args, pid) || eval_node(b, args, pid),
+        Node::Not(n) => !eval_node(n, args, pid),
+        Node::Pred(p) => eval_pred(p, args, pid),
     }
 }
 
-/// The record's field word: the slot the field's byte offset lands in,
-/// shifted and masked to the field's size (the common block's
-/// sub-word fields — common_pid at byte 4 — extract the same way).
-fn field_word(f: &Field, args: &[u64; TRACE_ARGS]) -> Option<u64> {
-    let slot = f.offset / 8;
-    if slot >= TRACE_ARGS {
-        return None;
+/// The record's field word: the field's own arg slot (the packer
+/// gives every scalar a whole slot, zero-extended), masked to the
+/// declared byte width.
+fn field_word(f: &Field, args: &[u64; TRACE_ARGS], pid: u32) -> Option<u64> {
+    match f.src {
+        Src::Pid => Some(pid as u64),
+        Src::Type => None, // substituted at set time, never evaluated
+        Src::Slot => {
+            if f.slot >= TRACE_ARGS {
+                return None;
+            }
+            let mask = if f.size >= 8 {
+                u64::MAX
+            } else if f.size == 0 {
+                return None;
+            } else {
+                (1u64 << (f.size * 8)) - 1
+            };
+            Some(args[f.slot] & mask)
+        }
     }
-    let shift = ((f.offset % 8) * 8) as u32;
-    let mask = if f.size >= 8 {
-        u64::MAX
-    } else if f.size == 0 {
-        return None;
-    } else {
-        (1u64 << (f.size * 8)) - 1
-    };
-    Some((args[slot] >> shift) & mask)
 }
 
-fn eval_pred(p: &Pred, args: &[u64; TRACE_ARGS]) -> bool {
+fn eval_pred(p: &Pred, args: &[u64; TRACE_ARGS], pid: u32) -> bool {
     if p.field.is_str {
         return eval_str_pred(p, args);
     }
-    let Some(raw) = field_word(&p.field, args) else { return false };
+    let Some(raw) = field_word(&p.field, args, pid) else { return false };
     let bits = p.field.size * 8;
     // Sign-extend signed fields to their declared width.
     let signed = p.field.signed
@@ -287,23 +366,23 @@ fn eval_pred(p: &Pred, args: &[u64; TRACE_ARGS]) -> bool {
     }
 }
 
-/// Rebuild the field's byte string from the record's slots (up to the
-/// declared size, NUL-trimmed like the reference's static-string
-/// regex matches).
+/// Rebuild a string field's bytes from its slots: `words`
+/// little-endian words, NUL-trimmed like the reference's static-string
+/// regex matches.
 fn field_bytes(f: &Field, args: &[u64; TRACE_ARGS]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(f.size.min(80));
-    let take = f.size.min(80);
-    for i in 0..take {
-        let byte_off = f.offset + i;
-        let slot = byte_off / 8;
+    let mut out = Vec::with_capacity(f.words * 8);
+    for w in 0..f.words {
+        let slot = f.slot + w;
         if slot >= TRACE_ARGS {
             break;
         }
-        let b = (args[slot] >> (((byte_off % 8) * 8) as u32)) & 0xff;
-        if b == 0 {
-            break; // NUL-terminated
+        let mut word = args[slot].to_le_bytes();
+        // NUL-terminated: cut at the first zero byte inside the word.
+        if let Some(z) = word.iter().position(|&b| b == 0) {
+            out.extend_from_slice(&word[..z]);
+            return out;
         }
-        out.push(b as u8);
+        out.extend_from_slice(&word);
     }
     out
 }
@@ -611,7 +690,7 @@ impl<'a> Parser<'a> {
         }
         let name = core::str::from_utf8(&self.s[name_start..self.i]).ok()?;
         let field = match self.fields.iter().find(|(n, _)| n == name) {
-            Some((_, f)) => Field { offset: f.offset, size: f.size, signed: f.signed, is_str: f.is_str },
+            Some((_, f)) => *f,
             None => {
                 let pos = name_start;
                 self.fail(E_FIELD_NOT_FOUND, pos);
@@ -755,6 +834,13 @@ impl<'a> Parser<'a> {
             // Narrower-than-64-bit fields bound the value the same way
             // the reference's typed pred functions truncate — keep the
             // full u64; the field word is masked/extended at eval.
+            let mut val = val;
+            // common_type stands for this event's id (constant per
+            // event — the program is compiled per event, so the
+            // constant substitutes at set time).
+            if field.src == Src::Type {
+                val = field.cval;
+            }
             Pred { field, op, val, pat: None }
         };
         self.preds += 1;
@@ -1047,7 +1133,7 @@ fn render_group_error(group: &'static str, text: &str, msg: &'static str, pos: u
 /// filter exists anywhere; the predicate tree walks only for the
 /// filtered event's records (the module doc carries the budget).
 #[inline]
-pub fn record_passes(event: &TraceEvent, args: &[u64; TRACE_ARGS]) -> bool {
+pub fn record_passes(event: &TraceEvent, args: &[u64; TRACE_ARGS], pid: u32) -> bool {
     if FILTER_COUNT.load(Ordering::Acquire) == 0 {
         return true;
     }
@@ -1061,13 +1147,13 @@ pub fn record_passes(event: &TraceEvent, args: &[u64; TRACE_ARGS]) -> bool {
         };
         return match &g.prog {
             None => true,
-            Some(prog) => prog.eval(args),
+            Some(prog) => prog.eval(args, pid),
         };
     }
     let g = event.filter.cell.lock_irqsave();
     match &g.prog {
         None => true,
-        Some(prog) => prog.eval(args),
+        Some(prog) => prog.eval(args, pid),
     }
 }
 
@@ -1083,13 +1169,14 @@ pub(crate) mod tests {
     /// A sched_switch-shaped field table for parser/eval tests.
     fn test_fields() -> Vec<(String, Field)> {
         vec![
-            ("common_pid".to_string(), Field { offset: 4, size: 4, signed: true, is_str: false }),
-            ("prev_comm".to_string(), Field { offset: 8, size: 16, signed: false, is_str: true }),
-            ("prev_pid".to_string(), Field { offset: 24, size: 4, signed: true, is_str: false }),
-            ("prev_prio".to_string(), Field { offset: 28, size: 4, signed: true, is_str: false }),
-            ("prev_state".to_string(), Field { offset: 32, size: 8, signed: true, is_str: false }),
-            ("next_comm".to_string(), Field { offset: 40, size: 16, signed: false, is_str: true }),
-            ("next_pid".to_string(), Field { offset: 56, size: 4, signed: true, is_str: false }),
+            ("common_pid".to_string(), Field { slot: 0, words: 0, size: 4, signed: true, is_str: false, src: Src::Pid, cval: 0 }),
+            ("common_type".to_string(), Field { slot: 0, words: 0, size: 2, signed: false, is_str: false, src: Src::Type, cval: 3 }),
+            ("prev_comm".to_string(), Field { slot: 0, words: 2, size: 16, signed: false, is_str: true, src: Src::Slot, cval: 0 }),
+            ("prev_pid".to_string(), Field { slot: 2, words: 0, size: 4, signed: true, is_str: false, src: Src::Slot, cval: 0 }),
+            ("prev_prio".to_string(), Field { slot: 3, words: 0, size: 4, signed: true, is_str: false, src: Src::Slot, cval: 0 }),
+            ("prev_state".to_string(), Field { slot: 4, words: 0, size: 8, signed: true, is_str: false, src: Src::Slot, cval: 0 }),
+            ("next_comm".to_string(), Field { slot: 5, words: 2, size: 16, signed: false, is_str: true, src: Src::Slot, cval: 0 }),
+            ("next_pid".to_string(), Field { slot: 7, words: 0, size: 4, signed: true, is_str: false, src: Src::Slot, cval: 0 }),
         ]
     }
 
@@ -1116,24 +1203,22 @@ pub(crate) mod tests {
         }
     }
 
-    /// A record image: common_pid=7, prev "bash"/120/10/0,
-    /// next "swapper/0"/0/120.
+    /// A record image in the packer layout: prev "bash"/120/10/0,
+    /// next "swapper/0"/0. The record's pid (common_pid) is 7 —
+    /// passed to eval separately now, not carried in the slots.
     fn rec() -> [u64; TRACE_ARGS] {
         let mut a = [0u64; TRACE_ARGS];
-        a[0] = 7u64 << 32; // common_pid at byte 4
-        let put = |a: &mut [u64; TRACE_ARGS], off: usize, bytes: &[u8]| {
+        let put = |a: &mut [u64; TRACE_ARGS], slot: usize, bytes: &[u8]| {
             for (i, &b) in bytes.iter().enumerate() {
-                let o = off + i;
-                a[o / 8] |= (b as u64) << ((o % 8) * 8);
+                a[slot + i / 8] |= (b as u64) << ((i % 8) * 8);
             }
         };
-        put(&mut a, 8, b"bash");
-        a[3] = 120; // prev_pid byte 24
-        a[3] |= 10 << 32; // prev_prio byte 28
-        a[4] = 0; // prev_state byte 32
-        put(&mut a, 40, b"swapper/0");
-        // next_pid at byte 56 = slot 7 low half
-        a[7] = 0;
+        put(&mut a, 0, b"bash"); // prev_comm slots 0-1
+        a[2] = 120; // prev_pid
+        a[3] = 10; // prev_prio
+        a[4] = 0; // prev_state
+        put(&mut a, 5, b"swapper/0"); // next_comm slots 5-6
+        a[7] = 0; // next_pid
         a
     }
 
@@ -1142,63 +1227,63 @@ pub(crate) mod tests {
     /// below run under a standard cargo test harness, which the kernel
     /// suite does not use).
     pub fn compile_and_eval(text: &str) -> Result<bool, &'static str> {
-        Ok(compile(text)?.eval(&rec()))
+        Ok(compile(text)?.eval(&rec(), 7))
     }
 
     #[test]
     fn filter_num_ops() {
         let r = rec();
-        assert!(compile("prev_pid == 120").unwrap().eval(&r));
-        assert!(!compile("prev_pid == 121").unwrap().eval(&r));
-        assert!(compile("prev_pid != 121").unwrap().eval(&r));
-        assert!(compile("prev_pid < 121").unwrap().eval(&r));
-        assert!(compile("prev_pid <= 120").unwrap().eval(&r));
-        assert!(compile("prev_pid > 119").unwrap().eval(&r));
-        assert!(compile("prev_pid >= 120").unwrap().eval(&r));
-        assert!(compile("prev_pid & 8").unwrap().eval(&r)); // 120 & 8 = 8
-        assert!(!compile("prev_pid & 7").unwrap().eval(&r)); // 120 & 7 = 0
-        assert!(compile("common_pid == 7").unwrap().eval(&r));
+        assert!(compile("prev_pid == 120").unwrap().eval(&r, 7));
+        assert!(!compile("prev_pid == 121").unwrap().eval(&r, 7));
+        assert!(compile("prev_pid != 121").unwrap().eval(&r, 7));
+        assert!(compile("prev_pid < 121").unwrap().eval(&r, 7));
+        assert!(compile("prev_pid <= 120").unwrap().eval(&r, 7));
+        assert!(compile("prev_pid > 119").unwrap().eval(&r, 7));
+        assert!(compile("prev_pid >= 120").unwrap().eval(&r, 7));
+        assert!(compile("prev_pid & 8").unwrap().eval(&r, 7)); // 120 & 8 = 8
+        assert!(!compile("prev_pid & 7").unwrap().eval(&r, 7)); // 120 & 7 = 0
+        assert!(compile("common_pid == 7").unwrap().eval(&r, 7));
         // Signed compare: -1 as a value must not match pid 120.
-        assert!(!compile("prev_pid == -1").unwrap().eval(&r));
+        assert!(!compile("prev_pid == -1").unwrap().eval(&r, 7));
         // Hex / octal.
-        assert!(compile("prev_pid == 0x78").unwrap().eval(&r));
-        assert!(compile("prev_pid == 0170").unwrap().eval(&r));
+        assert!(compile("prev_pid == 0x78").unwrap().eval(&r, 7));
+        assert!(compile("prev_pid == 0170").unwrap().eval(&r, 7));
     }
 
     #[test]
     fn filter_logic_ops() {
         let r = rec();
-        assert!(compile("prev_pid == 120 && next_pid == 0").unwrap().eval(&r));
-        assert!(!compile("prev_pid == 120 && next_pid == 5").unwrap().eval(&r));
-        assert!(compile("prev_pid == 1 || next_pid == 0").unwrap().eval(&r));
+        assert!(compile("prev_pid == 120 && next_pid == 0").unwrap().eval(&r, 7));
+        assert!(!compile("prev_pid == 120 && next_pid == 5").unwrap().eval(&r, 7));
+        assert!(compile("prev_pid == 1 || next_pid == 0").unwrap().eval(&r, 7));
         // && binds tighter than ||.
-        assert!(compile("prev_pid == 1 || prev_pid == 120 && next_pid == 0").unwrap().eval(&r));
-        assert!(!compile("prev_pid == 1 || prev_pid == 120 && next_pid == 9").unwrap().eval(&r));
+        assert!(compile("prev_pid == 1 || prev_pid == 120 && next_pid == 0").unwrap().eval(&r, 7));
+        assert!(!compile("prev_pid == 1 || prev_pid == 120 && next_pid == 9").unwrap().eval(&r, 7));
         // Parens.
-        assert!(compile("(prev_pid == 1 || prev_pid == 120) && next_pid == 0").unwrap().eval(&r));
+        assert!(compile("(prev_pid == 1 || prev_pid == 120) && next_pid == 0").unwrap().eval(&r, 7));
         // Negation.
-        assert!(!compile("!prev_pid == 120").unwrap().eval(&r));
-        assert!(compile("!(prev_pid == 1 || next_pid == 9)").unwrap().eval(&r));
+        assert!(!compile("!prev_pid == 120").unwrap().eval(&r, 7));
+        assert!(compile("!(prev_pid == 1 || next_pid == 9)").unwrap().eval(&r, 7));
     }
 
     #[test]
     fn filter_string_ops() {
         let r = rec();
-        assert!(compile("prev_comm == \"bash\"").unwrap().eval(&r));
-        assert!(!compile("prev_comm != \"bash\"").unwrap().eval(&r));
-        assert!(compile("prev_comm != \"sh\"").unwrap().eval(&r));
+        assert!(compile("prev_comm == \"bash\"").unwrap().eval(&r, 7));
+        assert!(!compile("prev_comm != \"bash\"").unwrap().eval(&r, 7));
+        assert!(compile("prev_comm != \"sh\"").unwrap().eval(&r, 7));
         // Glob forms.
-        assert!(compile("prev_comm ~ \"ba*\"").unwrap().eval(&r));
-        assert!(compile("prev_comm ~ \"*ash\"").unwrap().eval(&r));
-        assert!(compile("prev_comm ~ \"*as*\"").unwrap().eval(&r));
-        assert!(compile("prev_comm ~ \"?ash\"").unwrap().eval(&r));
-        assert!(compile("prev_comm ~ \"[bp]ash\"").unwrap().eval(&r));
-        assert!(!compile("prev_comm ~ \"[!b]ash\"").unwrap().eval(&r));
-        assert!(!compile("prev_comm ~ \"b*x\"").unwrap().eval(&r));
+        assert!(compile("prev_comm ~ \"ba*\"").unwrap().eval(&r, 7));
+        assert!(compile("prev_comm ~ \"*ash\"").unwrap().eval(&r, 7));
+        assert!(compile("prev_comm ~ \"*as*\"").unwrap().eval(&r, 7));
+        assert!(compile("prev_comm ~ \"?ash\"").unwrap().eval(&r, 7));
+        assert!(compile("prev_comm ~ \"[bp]ash\"").unwrap().eval(&r, 7));
+        assert!(!compile("prev_comm ~ \"[!b]ash\"").unwrap().eval(&r, 7));
+        assert!(!compile("prev_comm ~ \"b*x\"").unwrap().eval(&r, 7));
         // Pattern negation.
-        assert!(!compile("prev_comm ~ \"!ba*\"").unwrap().eval(&r));
-        assert!(compile("prev_comm ~ \"!zz*\"").unwrap().eval(&r));
-        assert!(compile("next_comm ~ \"swap*\"").unwrap().eval(&r));
+        assert!(!compile("prev_comm ~ \"!ba*\"").unwrap().eval(&r, 7));
+        assert!(compile("prev_comm ~ \"!zz*\"").unwrap().eval(&r, 7));
+        assert!(compile("next_comm ~ \"swap*\"").unwrap().eval(&r, 7));
     }
 
     #[test]

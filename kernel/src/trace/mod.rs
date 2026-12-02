@@ -3264,8 +3264,8 @@ pub fn record(event: &TraceEvent, args: [u64; TRACE_ARGS]) -> bool {
     // already the slow path. The hook is allocation-free
     // (bpf::tp::INV-BPF-NOALLOC-1) so allocator-internal events
     // (kmem:kmalloc) cannot re-enter the allocator through it.
+    let pid = crate::sched::current().map(|t| t.pid() as u32).unwrap_or(0);
     if crate::bpf::tp::TP_ANY.load(Ordering::Relaxed) {
-        let pid = crate::sched::current().map(|t| t.pid() as u32).unwrap_or(0);
         crate::bpf::tp::tp_fire(event.id as u32, &args, pid);
     }
     if !TRACING_ON.load(Ordering::Relaxed) {
@@ -3281,8 +3281,9 @@ pub fn record(event: &TraceEvent, args: [u64; TRACE_ARGS]) -> bool {
     // records while a filter is installed (trace/filter.rs carries the
     // cost budget). Gating sits before the ring reserve — a filtered-out
     // record pays no comm copy and no ring slot, the reference's
-    // filter_match_preds placement.
-    if !filter::record_passes(event, &args) {
+    // filter_match_preds placement. common_pid resolves from the record
+    // header's pid (the args slots carry only the event's own fields).
+    if !filter::record_passes(event, &args, pid) {
         return false;
     }
     let cpu = crate::arch::cpu_id() as usize;
@@ -3294,10 +3295,8 @@ pub fn record(event: &TraceEvent, args: [u64; TRACE_ARGS]) -> bool {
     // swapper/N in the sched_switch arguments and <idle> in the
     // TASK-PID column — the renderer handles the column name.
     let mut comm = [0u8; COMM_LEN];
-    let mut pid = 0u32;
     if let Some(cur) = crate::sched::current() {
         comm = *cur.comm();
-        pid = cur.pid() as u32;
     }
     let ring = &RINGS[cpu];
     // Per-CPU sequencing: this CPU's ring counter, not a global one —
