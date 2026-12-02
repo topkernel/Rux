@@ -930,6 +930,12 @@ self.create_dynamic_file("cgroups", || {
             self.alloc_ino(),
         )));
         kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"softlockup_panic".to_vec(),
+            sysctl::generate_softlockup_panic,
+            sysctl::write_softlockup_panic,
+            self.alloc_ino(),
+        )));
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
             b"watchdog".to_vec(),
             sysctl::generate_watchdog,
             sysctl::write_watchdog,

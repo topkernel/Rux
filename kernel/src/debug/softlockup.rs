@@ -26,6 +26,13 @@ static SOFTLOCKUP_THRESHOLD_SECS: AtomicU64 = AtomicU64::new(10);
 /// kernel.hung_task_timeout_secs knob (reference split).
 static WATCHDOG_ENABLED: AtomicBool = AtomicBool::new(true);
 
+/// Panic when a soft lockup is reported (default: off) —
+/// /proc/sys/kernel/softlockup_panic. The reference's report-then-policy
+/// ordering: the splat (BUG: soft lockup + show_regs + call trace) is
+/// emitted FIRST, and only then does the policy escalate
+/// (kernel/watchdog.c: `if (softlockup_panic) panic("softlockup: hung tasks")`).
+static SOFTLOCKUP_PANIC: AtomicBool = AtomicBool::new(false);
+
 /// Live threshold (s) — sysctl read face.
 pub fn threshold_secs() -> u64 {
     SOFTLOCKUP_THRESHOLD_SECS.load(Ordering::Relaxed)
@@ -38,6 +45,16 @@ pub fn set_threshold_secs(v: u64) {
 
 pub fn watchdog_enabled() -> bool {
     WATCHDOG_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Is the soft-lockup report policy set to escalate to panic?
+pub fn softlockup_panic() -> bool {
+    SOFTLOCKUP_PANIC.load(Ordering::Relaxed)
+}
+
+/// Set the panic escalation (the sysctl write).
+pub fn set_softlockup_panic(v: bool) {
+    SOFTLOCKUP_PANIC.store(v, Ordering::Relaxed);
 }
 
 /// Enable/disable the softlockup detector. On re-enable, re-stamp every
@@ -307,6 +324,15 @@ fn check_inner(regs: Option<&crate::arch::pt_regs::PtRegs>) {
 
             // Taint kernel
             taint::add_taint(taint::TaintFlags::SOFTLOCKUP);
+
+            // kernel.softlockup_panic=1: escalate AFTER the report (the
+            // reference's report-then-policy ordering — watchdog_timer_fn
+            // splats the report first, then panics with the same message
+            // class). The message carries the same prefix the reference
+            // panics with.
+            if softlockup_panic() {
+                panic!("softlockup: hung tasks - CPU#{} stuck for {}s", cpu, elapsed_secs);
+            }
         }
     }
 }

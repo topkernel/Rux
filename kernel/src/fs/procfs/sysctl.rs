@@ -309,6 +309,28 @@ pub fn write_hung_task_panic(input: &[u8]) -> i32 {
     }
 }
 
+/// /proc/sys/kernel/softlockup_panic — panic instead of continuing when a
+/// soft lockup is reported (default 0 = report only; 1 = the report is
+/// emitted first, then the policy panics — the reference's
+/// report-then-policy ordering).
+pub fn generate_softlockup_panic() -> Vec<u8> {
+    alloc::format!(
+        "{}\n",
+        if crate::debug::softlockup::softlockup_panic() { 1 } else { 0 }
+    )
+    .into_bytes()
+}
+
+pub fn write_softlockup_panic(input: &[u8]) -> i32 {
+    match parse_u64(input) {
+        Ok(v @ 0..=1) => {
+            crate::debug::softlockup::set_softlockup_panic(v == 1);
+            0
+        }
+        _ => -(crate::errno::constants::EINVAL as i32),
+    }
+}
+
 /// /proc/sys/kernel/watchdog — master softlockup-detector switch
 /// (default 1 = on, the pre-knob behavior).
 pub fn generate_watchdog() -> Vec<u8> {
