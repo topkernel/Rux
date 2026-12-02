@@ -12558,6 +12558,38 @@ pub mod x86_64 {
             // Join the scheduler (registers this CPU's idle task in the
             // per-CPU scheduler state, then never returns).
             crate::sched::init_secondary(cpu);
+            // The idle task continues on ITS OWN kernel stack — the one
+            // sched::init allocated for it like every other task's (the
+            // stack budget, the cache canary and the rsp0 bookkeeping all
+            // name that stack). The reference hands an AP the idle
+            // thread's stack as its initial stack (fork_idle() is an
+            // ordinary copy_process; arch/x86/kernel/smpboot.c:
+            // `initial_stack = idle->thread.sp`); the static boot stack
+            // above is bring-up scratch only.
+            //
+            // 2026-12-02, the idle-jump family ("Attempted to kill the
+            // idle task", rip=0, 8 boots): the idle loop ran on the 64KB
+            // boot stack, where a deep idle-context chain (the periodic
+            // task dump → kthread_run → Task::new_task_at: 37KB + 32KB of
+            // frames in the DEBUG profile) grew past the slot bottom into
+            // the neighbouring cpu's slot and zeroed its idle frames —
+            // hbpwatch caught new_task_at's memcpy writing there.
+            if let Some(top) = crate::sched::current().and_then(|t| t.get_kernel_stack()) {
+                // SAFETY: final handoff — `call` with a 16-aligned rsp
+                // gives the callee the ABI entry alignment; the pushed
+                // return address is never used (cpu_idle_loop is `!`).
+                // No frame of the boot stack is live after the switch.
+                unsafe {
+                    core::arch::asm!(
+                        "mov rsp, {sp}",
+                        "xor rbp, rbp",
+                        "call {entry}",
+                        sp = in(reg) top as usize,
+                        entry = in(reg) crate::sched::cpu_idle_loop as usize,
+                        options(noreturn),
+                    )
+                }
+            }
             crate::sched::cpu_idle_loop();
         }
 
