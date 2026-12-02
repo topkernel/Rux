@@ -68,6 +68,7 @@ pub static EVENT_FTRACE_FUNC: TraceEvent = TraceEvent {
              \tfield:unsigned long parent_ip;\toffset:16;\tsize:8;\tsigned:0;\n",
     enabled: core::sync::atomic::AtomicBool::new(true),
     fmt_args: func_fmt,
+    filter: super::filter::EventFilter::new(),
 };
 pub static EVENT_FTRACE_GRAPH_ENTRY: TraceEvent = TraceEvent {
     group: "ftrace",
@@ -78,6 +79,7 @@ pub static EVENT_FTRACE_GRAPH_ENTRY: TraceEvent = TraceEvent {
              \tfield:int depth;\toffset:16;\tsize:8;\tsigned:0;\n",
     enabled: core::sync::atomic::AtomicBool::new(true),
     fmt_args: graph_entry_fmt,
+    filter: super::filter::EventFilter::new(),
 };
 pub static EVENT_FTRACE_GRAPH_EXIT: TraceEvent = TraceEvent {
     group: "ftrace",
@@ -89,6 +91,7 @@ pub static EVENT_FTRACE_GRAPH_EXIT: TraceEvent = TraceEvent {
              \tfield:unsigned long duration_ns;\toffset:24;\tsize:8;\tsigned:0;\n",
     enabled: core::sync::atomic::AtomicBool::new(true),
     fmt_args: graph_exit_fmt,
+    filter: super::filter::EventFilter::new(),
 };
 
 fn func_fmt(args: &[u64; TRACE_ARGS]) -> String {
