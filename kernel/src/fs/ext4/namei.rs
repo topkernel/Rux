@@ -2078,12 +2078,63 @@ fn find_dir_entry(
 /// Update a directory's mtime/ctime (wall-clock epoch seconds — see the
 /// ext4_setattr timestamp note).
 fn touch_parent_dir(fs: &Ext4FileSystem, dir_ino: u32) {
-    if let Ok(mut dir) = super::inode::read_inode(fs, dir_ino) {
-        let sec = crate::drivers::rtc::wall_secs() as u32;
-        dir.i_mtime = sec;
-        dir.i_ctime = sec;
-        let _ = super::inode::write_inode_disk(fs, dir_ino, &dir);
+    // In-place time stamp (reference add_dirent_to_buf: the dir's
+    // mtime/ctime are set in the VFS in-memory inode and persisted by
+    // mark_inode_dirty — no synchronous disk round trip on the create
+    // path). The old shape was read_inode (bread + 4 K clone) +
+    // write_inode_disk (bread + in-place memcpy + dirty): two page-cache
+    // round trips + two 4 K clones per create for a two-word stamp.
+    // Same math as write_inode_disk; the dirty state carries through
+    // with_block_mut's deferred edge (journal handle active → deferred
+    // sync, matching the rest of the entry path).
+    if dir_ino == 0 || dir_ino > fs.total_inodes || fs.inodes_per_group == 0
+        || fs.inode_size == 0 || fs.inode_size as u32 > fs.block_size
+    {
+        return;
     }
+    let group = (dir_ino - 1) / fs.inodes_per_group;
+    let index = (dir_ino - 1) % fs.inodes_per_group;
+    let inode_table_start = {
+        let group_descs = fs.group_descs.lock();
+        if group as usize >= group_descs.len() {
+            return;
+        }
+        let gd = &group_descs[group as usize];
+        (gd.bg_inode_table_lo as u64) | ((gd.bg_inode_table_hi as u64) << 32)
+    };
+    let inodes_per_block = fs.block_size / (fs.inode_size as u32);
+    let block_offset = index / inodes_per_block;
+    let in_block_offset = ((index % inodes_per_block) * (fs.inode_size as u32)) as usize;
+    let copy_len = core::cmp::min(
+        core::mem::size_of::<crate::fs::ext4::inode::Ext4InodeOnDisk>(),
+        fs.inode_size as usize,
+    );
+    let sec = crate::drivers::rtc::wall_secs() as u32;
+    // i_mtime and i_ctime u32 field byte offsets within the on-disk
+    // inode slot (repr(C): i_mode 0, i_uid 4, i_size_lo 8, i_atime 12,
+    // i_ctime 16, i_mtime 20 — the reference layout).
+    const CTIME_OFF: usize = 16;
+    const MTIME_OFF: usize = 20;
+    bio::with_block_mut(fs.device, inode_table_start + block_offset as u64, |data, _| -> Result<(), i32> {
+        let end = in_block_offset + copy_len;
+        if end > data.len() {
+            return Ok(());
+        }
+        let slot = &mut data[in_block_offset..end];
+        slot[CTIME_OFF..CTIME_OFF + 4].copy_from_slice(&sec.to_le_bytes());
+        slot[MTIME_OFF..MTIME_OFF + 4].copy_from_slice(&sec.to_le_bytes());
+        // metadata_csum: the inode slot csum must be re-sealed after any
+        // edit (the write paths' convention).
+        if fs.metadata_csum {
+            let generation = super::inode::read_inode(fs, dir_ino)
+                .map(|i| i.i_generation)
+                .unwrap_or(0);
+            let seed = super::csum::dir_csum_seed(fs.csum_seed, dir_ino, generation);
+            super::csum::inode_csum_set(seed, dir_ino, slot);
+        }
+        Ok(())
+    })
+    .ok();
 }
 
 /// Map an inode mode to the ext4 directory-entry file type.
