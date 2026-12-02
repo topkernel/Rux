@@ -2674,6 +2674,14 @@ pub fn resched_curr() {
 
 /// Send reschedule IPI to target CPU
 pub fn resched_cpu(cpu: usize) {
+    // Offline target: nothing to schedule and the SBI IPI to a
+    // nonexistent hart fails (INVALID_PARAM). The nohz-full kick loops
+    // iterate 0..MAX_CPUS, so a 2-CPU boot drew this six times per
+    // kick (F4 window: send_ipi to hart 4/5/6/7 failed). The reference
+    // resched_cpu is likewise a no-op for !cpu_online.
+    if !cpu_online(cpu) {
+        return;
+    }
     // cctx probe: the IPI send itself (APIC write cost, waker-side).
     let cc_t = crate::debug::cctx::now();
     crate::debug::cctx::bump(&crate::debug::cctx::IPI_N);
