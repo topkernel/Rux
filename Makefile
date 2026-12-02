@@ -140,18 +140,22 @@ $(UBUNTU_IMG):
 # real image bytes never enter a worktree); this rule only wires
 # symlinks (OH_IMAGES overrides the store location). The boot itself
 # is the tracked scripts/test/run-oh.sh — same shape as the Ubuntu
-# flow: make oh-image && make oh-run.
-OH_IMAGES ?= images/oh
+# flow: make oh-image && make oh-run. The default is the standing store
+# itself (the same default oh-link.sh and pa_boot.sh carry): a
+# project-local images/oh link only ever existed as untracked state in
+# one tree, and every other tree failed the oh-image step with "store
+# not found" before QEMU ever started.
+OH_IMAGES ?= /home/william/rux-images/oh
 OH_IMGDIR ?= run/oh-img
 
 .PHONY: oh-image oh-run
 oh-image:
 	@bash scripts/test/oh-link.sh "$(OH_IMAGES)" "$(OH_IMGDIR)"
 
-# Boot OpenHarmony (x86_64, TCG, GTK window; serial console on this
-# terminal). The stock image boots 135+ services to the launcher.
+# Boot OpenHarmony (x86_64; KVM by default, GTK window; serial console
+# on this terminal). The stock image boots 135+ services to the launcher.
 oh-run: build-x86-release oh-image
-	@echo "Starting OpenHarmony (x86_64, TCG, GTK window)..."
+	@echo "Starting OpenHarmony (x86_64, KVM, GTK window)..."
 	@bash scripts/test/run-oh.sh "$(OH_IMGDIR)" gui
 
 # Run kernel test script (PLATFORM=riscv64 default; PLATFORM=aarch64 /
