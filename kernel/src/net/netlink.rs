@@ -1055,11 +1055,13 @@ pub fn netlink_recv(
     nonblock: bool,
     deadline: Option<u64>,
 ) -> Result<usize, i32> {
-    netlink_recv_ext(sock, buf, nonblock, deadline, false, false).map(|(copied, _)| copied)
+    netlink_recv_ext(sock, buf, nonblock, deadline, false, false).map(|(copied, _, _)| copied)
 }
 
 /// Extended receive with MSG_PEEK/MSG_TRUNC semantics; returns
-/// (bytes_copied_into_buf, reported_length).
+/// (bytes_copied_into_buf, datagram_length, reported_length) — the
+/// datagram length is the raw skb->len (the caller derives MSG_TRUNC
+/// from it), the reported length is skb->len only under MSG_TRUNC.
 pub fn netlink_recv_ext(
     sock: &Arc<NetlinkSocket>,
     buf: &mut [u8],
@@ -1067,7 +1069,7 @@ pub fn netlink_recv_ext(
     deadline: Option<u64>,
     peek: bool,
     report_full: bool,
-) -> Result<(usize, usize), i32> {
+) -> Result<(usize, usize, usize), i32> {
     loop {
         // MSG_PEEK: clone the front without popping; normal receive pops.
         // The queue lock is dropped before the copy (guard scoped).
@@ -1083,10 +1085,10 @@ pub fn netlink_recv_ext(
             let copied = msg.len().min(buf.len());
             buf[..copied].copy_from_slice(&msg[..copied]);
             let reported = if report_full { msg.len() } else { copied };
-            return Ok((copied, reported));
+            return Ok((copied, msg.len(), reported));
         }
         if *sock.closed.lock() {
-            return Ok((0, 0)); // EOF
+            return Ok((0, 0, 0)); // EOF
         }
         if nonblock {
             return Err(-11); // EAGAIN

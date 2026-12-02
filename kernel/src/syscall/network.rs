@@ -3478,11 +3478,20 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
     const STAGED_MAX: usize = crate::syscall::io::RW_CHUNK.saturating_mul(4);
     let staged_len = total_buf_len.min(STAGED_MAX);
 
-    if total_buf_len == 0 {
-        zero_controllen();
-        return 0;
-    }
-
+    // A zero-length iovec is NOT a short circuit: the reference's
+    // recvmsg has no total-length special case — the address family
+    // decides. The datagram families answer the standard size probe
+    // (an empty iovec with MSG_PEEK|MSG_TRUNC) with the next datagram's
+    // length (af_netlink.c netlink_recvmsg / af_unix.c
+    // __unix_dgram_recvmsg: copied = skb->len under MSG_TRUNC, the
+    // datagram left queued by the peek). The old `return 0` here made
+    // every such probe read "0-byte message": sd-netlink sizes each
+    // pending reply this way before allocating its buffer
+    // (netlink-socket.c socket_recv_message, peek), read 0, found the
+    // socket still readable, and pid 1 spun poll -> recvmsg inside
+    // loopback_setup for the rest of the boot (2026-12-02, x86
+    // Ubuntu). A non-socket fd now reaches the ENOTSOCK gate below, as
+    // in the reference.
     // P0-1: AF_UNIX recvmsg — one receive with SCM_RIGHTS delivery and a
     // sockaddr_un source address. Dispatched BEFORE the kernel bounce
     // buffer allocation: the reference never stages a recvmsg through a
@@ -3668,7 +3677,7 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
         let deadline = nlsock.rcvtimeo_deadline();
         let peek = (flags & MSG_PEEK) != 0;
         let report_full = (flags & MSG_TRUNC) != 0;
-        let (copied, n) = match crate::net::netlink::netlink_recv_ext(
+        let (copied, full_len, n) = match crate::net::netlink::netlink_recv_ext(
             &nlsock,
             &mut buf,
             nonblock,
@@ -3679,6 +3688,18 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
             Ok(r) => r,
             Err(e) => return e as i64,
         };
+        // msg_flags (offset 48): the reference's netlink_recvmsg sets
+        // MSG_TRUNC whenever the datagram was longer than the buffer
+        // (af_netlink.c: `if (len < copied) { msg->msg_flags |=
+        // MSG_TRUNC; copied = len; }`). The size probe reads its answer
+        // only when this flag comes back set.
+        let mut out_flags: u32 = 0;
+        if copied < full_len {
+            out_flags |= MSG_TRUNC as u32;
+        }
+        // msg_ptr validated with access_ok(64) at entry; write_user is
+        // the exception-table copy path.
+        let _ = crate::arch::uaccess_safe::write_user::<u32>(msg_ptr as usize + 48, out_flags);
         // Scatter only the bytes actually staged into `buf` — `n` may
         // exceed buf.len() under MSG_TRUNC (report-only).
         let staged = core::cmp::min(copied, buf.len());
@@ -4502,7 +4523,7 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
                     peek,
                     true,
                 ) {
-                    Ok((_, reported)) => reported as i64,
+                    Ok((_, _full_len, reported)) => reported as i64,
                     Err(e) => e as i64,
                 };
             }
@@ -4664,7 +4685,7 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
             peek,
             report_full,
         ) {
-            Ok((copied, n)) => {
+            Ok((copied, _full_len, n)) => {
                 if copied > 0 {
                     // buf_ptr validated with access_ok(len) above; copy_out
                     // is the exception-table copy path.
