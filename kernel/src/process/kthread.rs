@@ -55,12 +55,23 @@ static KTHREAD_MAP: Spinlock<BTreeMap<u32, KthreadInfo>> = Spinlock::new(BTreeMa
 /// Reference to the new Task, or None on failure.
 ///
 /// # Safety
-/// Must be called from process context (after scheduler init).
+/// Must be called from process context (after scheduler init). Checked
+/// through the reference's might_sleep discipline (a nonzero preempt
+/// count splats `MIGHT-SLEEP-ATOMIC site=kthread_create`).
 pub fn kernel_thread_create(
     fn_ptr: extern "C" fn(*mut core::ffi::c_void) -> i32,
     arg: *mut core::ffi::c_void,
     name: &'static str,
 ) -> Option<&'static mut Task> {
+    // The reference's kthread_create is process-context only (GFP_KERNEL
+    // allocations and wait_for_completion under might_sleep; only
+    // kthreadd ever runs the creation). Rux builds the task inline, on the
+    // CALLER's stack, so the same rule is enforced the same way: a
+    // nonzero preempt count here is the atomic-context spawn the
+    // reference forbids. 2026-12-02: a lazy censusd spawn from the
+    // periodic task dump, reached in idle context, built the task on an
+    // idle stack (the idle-jump family).
+    crate::interrupt::preempt::might_sleep_check("kthread_create");
     // 1. Allocate a task slot (includes kernel stack allocation)
     let task_ptr = sched::alloc_task_slot()?;
     // alloc_task_slot returns a valid, properly aligned slot with an
