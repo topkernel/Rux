@@ -41,7 +41,9 @@
 //!         ├── filter     0640  the global-filter note (the standard text)
 //!         └── <event>/
 //!             ├── enable  0640  1/0
-//!             ├── filter  0640  "none" (no filter engine)
+//!             ├── filter  0640  the filter expression ("none" when
+//!             │                 clear; a failed parse renders the
+//!             │                 string + caret + parse_error line)
 //!             ├── id      0440  the numeric event id
 //!             └── format  0440  the TRACE_EVENT field description
 //! ```
@@ -68,9 +70,6 @@ use crate::trace;
 /// is mounted at /sys/kernel/tracing and, the same instance, at
 /// /sys/kernel/debug/tracing).
 const TRACING_DIR: &str = "";
-
-/// The group-level filter file text (standard wording) (events/<group>/filter).
-const GROUP_FILTER_TEXT: &str = "### global filter ###\n# Use this to set filters for multiple events.\n# Only events with the given fields will be affected.\n# If no events are modified, an error message will be displayed here\n";
 
 /// Parse a boolean knob the standard way: any number is accepted,
 /// zero is off, everything else is on.
@@ -467,13 +466,16 @@ pub fn register() {
                 None::<fn(&[u8]) -> i32>,
             );
 
-            // The event filter — no filter engine, so like a standard
-            // event with no filter set: reads "none", accepts nothing.
+            // The event filter — the per-event filter expression
+            // (Q1): "none" when clear, the expression (or the
+            // parse-error render) otherwise; a write compiles against
+            // the event's declared field table. trace/filter.rs.
+            let filter_event: &'static trace::TraceEvent = event;
             tracefs::create_file(
                 &format!("{}/filter", event_dir),
                 0o640,
-                || b"none\n".to_vec(),
-                Some(|_buf: &[u8]| crate::errno::Errno::InvalidArgument.as_neg_i32()),
+                move || trace::filter::filter_text(filter_event).into_bytes(),
+                Some(move |buf: &[u8]| trace::filter::set_filter(filter_event, buf)),
             );
         }
 
@@ -507,12 +509,21 @@ pub fn register() {
             }),
         );
 
-        // The group filter — the standard global-filter note.
+        // The group filter — the reference's subsystem filter: a write
+        // compiles the expression against EVERY event of the group and
+        // installs it where the fields exist (events that lack a field
+        // keep their previous filter); "0" clears the group; the read
+        // shows the standard global-filter note (or the pending error
+        // render). trace/filter.rs.
         tracefs::create_file(
             &format!("{}/filter", group_dir),
             0o640,
-            || GROUP_FILTER_TEXT.as_bytes().to_vec(),
-            Some(|_buf: &[u8]| crate::errno::Errno::InvalidArgument.as_neg_i32()),
+            move || trace::filter::group_filter_text(group).into_bytes(),
+            Some(move |buf: &[u8]| {
+                let members: alloc::vec::Vec<&'static trace::TraceEvent> =
+                    trace::EVENTS.iter().filter(|e| e.group == group).copied().collect();
+                trace::filter::set_group_filter(group, &members, buf)
+            }),
         );
     }
 
@@ -997,11 +1008,14 @@ pub fn create_dynamic_event_files(event: &'static trace::TraceEvent) {
         move || event.format_file().into_bytes(),
         None::<fn(&[u8]) -> i32>,
     );
+    // The dynamic event's filter (Q1 engine — the kprobe fetch fields
+    // are numeric, so the numeric operator subset applies).
+    let filter_event: &'static trace::TraceEvent = event;
     tracefs::create_file(
         &format!("{}/filter", event_dir),
         0o640,
-        || b"none\n".to_vec(),
-        Some(|_buf: &[u8]| crate::errno::Errno::InvalidArgument.as_neg_i32()),
+        move || trace::filter::filter_text(filter_event).into_bytes(),
+        Some(move |buf: &[u8]| trace::filter::set_filter(filter_event, buf)),
     );
 }
 

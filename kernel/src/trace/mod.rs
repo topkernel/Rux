@@ -65,6 +65,12 @@ pub mod edges;
 
 pub mod files;
 
+/// The per-event filter expression engine (the tracefs
+/// `events/<group>/<event>/filter` grammar, Q1 of the alignment
+/// matrix): predicates over the declared fields, `&&`/`||`/parens/`!`,
+/// applied at `record` behind the armed-filter fast gate.
+pub mod filter;
+
 /// ACTIVE instrumentation (debug builds only — the `debug-active`
 /// feature; compiled OUT of release per the DEBUG-gate discipline):
 /// kprobes/kretprobes + the ftrace function/function_graph tracers,
@@ -138,6 +144,12 @@ pub struct TraceEvent {
     pub enabled: AtomicBool,
     /// The argument renderer.
     pub fmt_args: ArgFormatter,
+    /// The per-event filter (the tracefs `filter` file): display text +
+    /// compiled program behind an irqsave cell — trace/filter.rs. The
+    /// eval cost lands only on this event's records while a filter is
+    /// installed (the trace::filter::FILTER_COUNT fast gate covers the
+    /// no-filter-anywhere case at one relaxed load).
+    pub filter: filter::EventFilter,
 }
 
 // Send/Sync commitments for TraceEvent live in unsafe.rs (the
@@ -354,6 +366,7 @@ macro_rules! tracepoints {
             fields: $fields,
             enabled: AtomicBool::new(false),
             fmt_args: $fmt,
+            filter: filter::EventFilter::new(),
         };
 
         #[allow(unused_variables)]
@@ -2593,7 +2606,7 @@ pub static EVENT_TRACE_MARKER: TraceEvent = TraceEvent {
     print_fmt: "\"%s\", REC->buf",
     fields: "\tfield:char buf[];\toffset:8;\tsize:0;\tsigned:0;\n",
     enabled: AtomicBool::new(true),
-    fmt_args: fmt_trace_marker,
+    fmt_args: fmt_trace_marker,    filter: filter::EventFilter::new(),
 };
 
 /// Arm/disarm an event by id (the perf tracepoint-bpf ENABLE/DISABLE
@@ -3261,6 +3274,15 @@ pub fn record(event: &TraceEvent, args: [u64; TRACE_ARGS]) -> bool {
     // set_event_pid: one acquire load when a filter is armed; a single
     // relaxed zero-load when not (the common case).
     if !event_pid_passes() {
+        return false;
+    }
+    // Per-event filter expression (Q1): one relaxed load when no filter
+    // exists anywhere; the predicate tree walks only for this event's
+    // records while a filter is installed (trace/filter.rs carries the
+    // cost budget). Gating sits before the ring reserve — a filtered-out
+    // record pays no comm copy and no ring slot, the reference's
+    // filter_match_preds placement.
+    if !filter::record_passes(event, &args) {
         return false;
     }
     let cpu = crate::arch::cpu_id() as usize;
