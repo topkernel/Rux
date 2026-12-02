@@ -157,3 +157,14 @@ Separate finding: `sbi: send_ipi to hart 4/5/6/7 failed (-3
 INVALID_PARAM)` in the same window — an IPI caller iterating harts
 past the 2-CPU online count. Benign-looking but a real bounds bug;
 own line for the IPI sweep.
+
+## send_ipi bounds (2026-12-02): the hart 4-7 caller
+
+send_ipi_type guards `target >= MAX_CPUS` (8) but the boot is 2 CPUs
+online: targets 2..7 pass the guard and hit SBI INVALID_PARAM. The
+caller passing an offline hart is likely the pid-keyed timer-wake
+family (rcu.rs sleepy waits arm add_timer_wakeup(pid); the expiry
+side maps pid -> hart and IPIs it). Fix shape: consult the ONLINE cpu
+count at send_ipi_type (offline target -> no IPI; the task is on the
+global queue and any live cpu's tick picks it), then find the caller
+that maps pid -> hart by modulo and route the wake to an online cpu.
