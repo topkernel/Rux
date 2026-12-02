@@ -2271,6 +2271,49 @@ in-flight held ~10 unacked segments.
   test green on the private rootfs; scripts/gate_unsafe_mainline.py
   rc=0. [nmi-watch lane, 2026-12-01]
 
+## Layout-contract round (2026-12-02): the repr(Rust) field-reorder
+## hazard audited tree-wide — one live root cause, two latent biased
+## casts, and the offset-based recoveries verified immune
+
+A bug CLASS eliminated (user directive after the fsfuzz fleet caught
+F3): code that recovers a container pointer from an embedded-field
+pointer silently assumes the field sits at offset 0; the default
+repr(Rust) reorders fields, so the assumption is a coin flip that any
+field addition can flip — with zero compile-time signal.
+
+- **Live root cause (F3, convicted)**: EpollWakeNode's `list` field was
+  NOT at offset 0 in the shipped binary (convicted by a compile-time
+  offset_of! assert failing the build on the first attempt). Every
+  list_entry container_of in the epoll wake-shard protocol operated on
+  biased pointers: unlinks wrote the wrong allocation's fields, walks
+  read garbage links — the 0x0100000000000014 neighbor fault in
+  epoll_wake_unregister_all under fsfuzz (2 panics per 4-minute
+  window; 0 after the repr(C) fix). Fix: repr(C) on both intrusive
+  containers (EpollWakeNode, EpollEntry) + permanent compile-time
+  offset pins (326a3495d).
+- **Latent (fixed same round)**: the riscv64 and aarch64
+  smp_call_function drains recovered CallSingleData with an offset-0
+  cast while `list` is the struct's THIRD field — working today only
+  because repr(Rust) happens to place `list` first; a field addition
+  would have broken every cross-CPU call with no signal. Both drains
+  converted to the computed-offset recovery (offset_of! + sub) the x86
+  drain already used (f0611d0f3).
+- **Audited immune (offset-based recovery — reorder-safe by
+  construction, `offset_of!` reflects the actual layout)**:
+  sched::task_of_rt_list / task_of_node / node_key (GRQ timeline),
+  Task::from_sibling_node (process tree), the tasklet drain
+  (TaskletStruct), ListHead::entry via OffsetHelper (offset_of! macro),
+  the x86_64 CSD drain.
+- **Audited not-applicable**: jbd2's i_list / t_inode_list (declared,
+  never recovered); transmute sites (safety_cast size-asserted
+  same-type round-trips, usize/fn-pointer round-trips — no layout
+  order involved); SysV IPC / signal-frame UAPI structs (repr(C) with
+  field-by-field population); no unions in the tree.
+- **The guard is structural now**: any future container_of site must
+  either use the offset_of!-arithmetic idiom or carry repr(C) with a
+  compile-time offset pin; the two epoll pins demonstrate the pattern
+  and fail the build on reorder.
+
 ## Primitive INV index (literal ids — machine-greppable)
 
 Every id below is spelled literally for the unsafe_gate artifact
