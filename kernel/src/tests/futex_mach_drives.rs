@@ -26,20 +26,20 @@ pub fn test_futex_mach_drives() {
     crate::tests::test_group_start("futex: machinery drives");
 
     // ---- op → flags decode (the full private/shared × CLOCKRT matrix) ---
-    let f = futex_to_flags(FUTEX_WAIT); // private (bit7 clear = shared? no:
+    let f = futex_to_flags(FUTEX_WAIT as u32); // PRIVATE_FLAG is 128; bare WAIT lacks it
     // PRIVATE_FLAG is 128; WAIT=0 lacks it → SHARED)
     crate::test_assert!(f == FLAGS_SHARED, "futfl: bare WAIT decodes shared");
-    let f = futex_to_flags(FUTEX_WAIT | FUTEX_PRIVATE_FLAG);
+    let f = futex_to_flags((FUTEX_WAIT | FUTEX_PRIVATE_FLAG) as u32);
     crate::test_assert!(f == 0, "futfl: private WAIT decodes no shared");
-    let f = futex_to_flags(FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME);
+    let f = futex_to_flags((FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME) as u32);
     crate::test_assert!(
         f & FLAGS_SHARED != 0 && f & FLAGS_CLOCKRT != 0,
         "futfl: bitset+RT keeps shared and clockrt"
     );
-    let f = futex_to_flags(FUTEX_WAKE | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    let f = futex_to_flags((FUTEX_WAKE | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME) as u32);
     crate::test_assert!(f == FLAGS_CLOCKRT, "futfl: private+RT only clockrt");
     // The cmd mask strips both flag bits: every cmd byte survives it.
-    let raw = (FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME) as u32;
+    let raw = (FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME) as u32; // i32|i32
     crate::test_assert!(
         (raw & FUTEX_CMD_MASK as u32) == FUTEX_CMP_REQUEUE as u32,
         "futfl: cmd mask strips flag bits"
