@@ -1314,6 +1314,19 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64) -> bool 
         // re-reads the bytes from memory — the restore MUST happen
         // first, or the "originals" would be the breakpoint bytes and
         // the mark would corrupt permanently).
+        //
+        // plen == 0 is the passthrough marker (the mark was retired by
+        // refresh's disable or is mid-publication): the bytes at addr
+        // are the ORIGINALS — simulate from memory and resume, never
+        // re-arm (rearm's nop guard would skip it anyway).
+        if fhit.plen == 0 {
+            let mut orig = [0u8; 4];
+            let _ = edges::text_read(addr, &mut orig);
+            let sim = rv_sim::simulate(regs, addr, &orig);
+            regs.epc = addr.wrapping_add(sim as u64);
+            DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+            return true;
+        }
         if !edges::text_poke(addr, &fhit.orig[..fhit.plen]) {
             crate::pr_warn!("ftrace: text restore failed at {:#x}", addr);
             DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
@@ -1414,6 +1427,21 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64, kind: u8
     } else if let Some(fhit) = super::ftrace::hit_record(addr, regs) {
         // Function tracer / function_graph hit: the same in-place step,
         // re-armed at the step trap by ftrace::rearm.
+        //
+        // plen == 0 is the passthrough marker (hit_record lost the mark
+        // to refresh's retire, or the mark was mid-publication): the
+        // bytes at addr are the ORIGINALS already — step transparently,
+        // never re-arm (rearm's nop guard would skip it anyway).
+        if fhit.plen == 0 {
+            regs.rip = addr;
+            const TF: u64 = 1 << 8;
+            regs.rflags |= TF;
+            st.addr.store(addr, Ordering::Release);
+            st.slot.store(usize::MAX, Ordering::Release);
+            st.kind.store(STEP_PASSTHROUGH, Ordering::Release);
+            DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+            return true;
+        }
         if !edges::text_poke(addr, &fhit.orig[..fhit.plen]) {
             crate::pr_warn!("ftrace: text restore failed at {:#x}", addr);
             DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
