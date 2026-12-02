@@ -4764,14 +4764,31 @@ pub fn vfs_chmod(pathname: &str, mode: u32) -> Result<(), i32> {
     let inode = vpath.inode.as_ref()
         .ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
 
-    // Permission check: root or owner
+    // Linux chmod_common → notify_change → setattr_prepare (fs/attr.c):
+    // "Make sure a caller can chmod" is inode_owner_or_capable()
+    // (fs/inode.c) — the caller's fsuid IS the inode owner, or the caller
+    // holds CAP_FOWNER. There is no uid-0 arm: root passes because it
+    // carries the capability.
+    //
+    // The old rule (euid == 0 || euid == owner) had no capability arm.
+    // A service running as a dedicated user with CAP_CHOWN + CAP_FOWNER —
+    // OH's ueventd (uid ueventd; caps DAC_OVERRIDE MKNOD CHOWN FOWNER
+    // SETGID) — creates a node it owns, chowns it to root (CAP_CHOWN,
+    // accepted by vfs_chown), is then no longer the owner, and every
+    // chmod on its nodes failed EPERM: 37 nodes per boot including
+    // /dev/dri/card0 and /dev/dri/renderD128 (ueventd.config: 0666 0
+    // 1003), which stayed owner-only so render_service could not open the
+    // GPU (black screen, 2026-12-02). The reference kernel runs the same
+    // ueventd with zero such warnings.
     let cred = if let Some(task) = crate::sched::current() {
         task.cred().clone()
     } else {
         crate::process::task::Cred::new_init()
     };
     let inode_uid = inode.uid.load(Ordering::Relaxed);
-    if cred.euid != 0 && cred.euid != inode_uid {
+    if cred.fsuid != inode_uid
+        && !crate::security::has_capability(&cred, crate::security::CAP_FOWNER)
+    {
         return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
     }
 
@@ -4779,15 +4796,15 @@ pub fn vfs_chmod(pathname: &str, mode: u32) -> Result<(), i32> {
     // (S_IALLUGO = 0o7777) are honored — type bits in the request are
     // ignored, not rejected (LTP chmod05 passes S_IFDIR|mode).
     let mode = mode & 0o7777;
-    // notify_change: an unprivileged caller that is not in the file's group
-    // loses S_ISGID on chmod (setgid dirs/ executables must not survive a
-    // downgrade by a non-owner). Root (CAP_FSETID) keeps it.
+    // notify_change "Also check the setgid bit!" — in_group_or_capable():
+    // a caller that is not in the file's group (fsgid or supplementary)
+    // and does not hold CAP_FSETID loses S_ISGID on chmod (setgid dirs /
+    // executables must not survive a downgrade by a non-member).
     let inode_gid = inode.gid.load(Ordering::Relaxed);
-    let mode = if mode & 0o2000 != 0
-        && cred.euid != 0
-        && cred.egid != inode_gid
-        && !cred.groups.contains(&inode_gid)
-    {
+    let in_group = cred.fsgid == inode_gid || cred.groups.contains(&inode_gid);
+    let keeps_sgid = in_group
+        || crate::security::has_capability(&cred, crate::security::CAP_FSETID);
+    let mode = if mode & 0o2000 != 0 && !keeps_sgid {
         mode & !0o2000
     } else {
         mode
