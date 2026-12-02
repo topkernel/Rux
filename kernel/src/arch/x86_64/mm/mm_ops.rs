@@ -987,38 +987,26 @@ impl MmStruct {
 
         self.release_unmapped_pages(vs, ve, seg_start, piece_end);
         let pinned = self.get_vma_file(vs);
-        let _ = vma_mgr.remove(vkey);
-        self.unpin_vma_file(vs);
+        // Derived records keep every attribute of `v`, `vm_ops` and its
+        // private word included (Vma::slice) — the surviving pieces still
+        // map what `v` mapped. One step for the vm_ops hooks: the pieces
+        // open before the whole record closes (VmaManager::replace), so
+        // the mapped object's reference count never dips to zero here.
+        let mut pieces = [*v, *v];
+        let mut n = 0;
         if vs < seg_start {
-            let mut head = Vma::new(
-                v.start(),
-                crate::mm::page::VirtAddr::new(seg_start),
-                v.flags(),
-            );
-            head.set_type(v.vma_type());
-            head.set_origin(v.origin());
-            head.set_file_fd(v.file_fd());
-            head.set_file_size(v.file_size());
-            head.set_offset(v.offset());
-            let _ = vma_mgr.add(head);
-            if let Some(f) = pinned.clone() {
-                self.pin_vma_file(vs, f);
-            }
+            pieces[n] = v.slice(v.start(), crate::mm::page::VirtAddr::new(seg_start));
+            n += 1;
         }
         if piece_end < ve {
-            let mut tail = Vma::new(
-                crate::mm::page::VirtAddr::new(piece_end),
-                v.end(),
-                v.flags(),
-            );
-            tail.set_type(v.vma_type());
-            tail.set_origin(v.origin());
-            tail.set_file_fd(v.file_fd());
-            tail.set_file_size(v.file_size());
-            tail.set_offset(v.offset() + (piece_end - vs));
-            let _ = vma_mgr.add(tail);
+            pieces[n] = v.slice(crate::mm::page::VirtAddr::new(piece_end), v.end());
+            n += 1;
+        }
+        let _ = vma_mgr.replace(vkey, &pieces[..n]);
+        self.unpin_vma_file(vs);
+        for p in &pieces[..n] {
             if let Some(f) = pinned.clone() {
-                self.pin_vma_file(piece_end, f);
+                self.pin_vma_file(p.start().as_usize(), f);
             }
         }
     }
@@ -3546,7 +3534,7 @@ impl MmStruct {
                     // snapshot / COW walk / VMA replay. One relaxed load when off.
                     let fp = crate::debug::forkprof::on();
                     let fp_t_snap = if fp { crate::debug::forkprof::now() } else { 0 };
-                    let (cow_exempt, vma_snapshot, vma_ranges): (Vec<(u64, u64)>, Vec<(PageVirtAddr, PageVirtAddr, VmaFlags, VmaType, i32, u64, usize, VmaOrigin)>, Vec<(u64, u64)>) = {
+                    let (cow_exempt, vma_snapshot, vma_ranges): (Vec<(u64, u64)>, Vec<Vma>, Vec<(u64, u64)>) = {
                         let parent_vma_guard = self.vma_read();
 
                         // COW-exempt VMA regions (MAP_SHARED / device mappings). fork's COW
@@ -3567,11 +3555,11 @@ impl MmStruct {
                             .collect();
 
                         // Snapshot VMA data under the SAME parent read-guard (R-WRITESTORM-3
-                        // consistency era — see the comment above).
-                        let snapshot: Vec<(PageVirtAddr, PageVirtAddr, VmaFlags, VmaType, i32, u64, usize, VmaOrigin)> =
-                            parent_vma_guard.iter().map(|vma| {
-                                (vma.start(), vma.end(), vma.flags(), vma.vma_type(), vma.file_fd(), vma.file_size(), vma.offset(), vma.origin())
-                            }).collect();
+                        // consistency era — see the comment above). Whole records: the
+                        // child is built from them as-is (Vma is Copy), so `vm_ops` and
+                        // its private word — the mapping's reference on a driver's
+                        // object — cross with the rest (INV-VMA-5).
+                        let snapshot: Vec<Vma> = parent_vma_guard.iter().copied().collect();
 
                         // (sysmm-2x lane) Full VMA range list, same guard, same era:
                         // bounds the COW walk's leaf-table scans (see
@@ -3618,20 +3606,21 @@ impl MmStruct {
                         let fp_t_replay = if fp { crate::debug::forkprof::now() } else { 0 };
                         if !vma_snapshot.is_empty() {
                             let mut new_vma_mgr = new_space.vma_write();
-                            for (start, end, flags, vma_type, file_fd, file_size, offset, origin) in vma_snapshot {
-                                let mut new_vma = Vma::new(start, end, flags);
-                                new_vma.set_type(vma_type);
-                                // Fork copy: inherit the parent's origin stamp and add
-                                // the FORKED modifier (adjudication: "mprotect+FORK"
-                                // = an mprotect established the shape pre-fork).
-                                let mut o = origin;
+                            for parent_vma in vma_snapshot {
+                                let start = parent_vma.start();
+                                let vma_type = parent_vma.vma_type();
+                                let file_fd = parent_vma.file_fd();
+                                // The child's record IS the parent's record (the
+                                // Vma::slice rule: never rebuilt field by field —
+                                // `vm_ops` and its private word ride along). Only
+                                // the origin stamp changes: inherit the parent's
+                                // stamp and add the FORKED modifier (adjudication:
+                                // "mprotect+FORK" = an mprotect established the
+                                // shape pre-fork).
+                                let mut new_vma = parent_vma;
+                                let mut o = parent_vma.origin();
                                 o.mark_forked();
                                 new_vma.set_origin(o);
-                                new_vma.set_file_fd(file_fd);
-                                new_vma.set_file_size(file_size);
-                                // File-offset continuity across fork (P1: also needed by
-                                // the exec-image-backed segment VMAs' fd fallback path).
-                                new_vma.set_offset(offset);
                                 // Clone the parent's pinned vm_file so the child's
                                 // demand faults read the file even after fd close.
                                 if vma_type == crate::mm::vma::VmaType::FileBacked {

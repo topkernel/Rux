@@ -965,7 +965,7 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
                             if crate::drivers::drm::is_drm_file(&file)
                                 || crate::drivers::drm::is_prime_file(&file)
                             {
-                                let Some((phys, len)) =
+                                let Some((phys, len, gem_id)) =
                                     crate::drivers::drm::gem_mmap_resolve(&file, offset, actual_length)
                                 else {
                                     // oh-svc T1 attribution tap (known-gap 4):
@@ -1022,6 +1022,54 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
                                         return mmap_error::ENOMEM;
                                     }
                                 };
+                                // INV-VMA-5: stamp the record with the
+                                // GEM's vm_ops and id and take its reference
+                                // BEFORE any page goes in — the object now
+                                // outlives this mapping (drm_gem_vm_open).
+                                // The record went in without vm_ops, so
+                                // nothing could merge into it (can_merge
+                                // compares vm_ops) and `add` opened nothing;
+                                // open it here, under the write lock, on the
+                                // record still covering exactly our range.
+                                {
+                                    let start = VirtAddr::new(placement);
+                                    let end = placement + actual_length;
+                                    let mut vma_mgr = address_space.vma_write();
+                                    let intact = match vma_mgr.get_mut(start) {
+                                        Some(v)
+                                            if v.end().as_usize() == end
+                                                && v.vma_type()
+                                                    == crate::mm::vma::VmaType::Device
+                                                && v.vm_ops().is_none() =>
+                                        {
+                                            v.set_vm_ops(
+                                                &crate::drivers::drm::GEM_VM_OPS,
+                                                gem_id as usize,
+                                            );
+                                            true
+                                        }
+                                        _ => false,
+                                    };
+                                    if !intact {
+                                        // Another thread of this mm already
+                                        // changed the range it was never
+                                        // told about: drop what is left of
+                                        // it and fail the mmap.
+                                        let mut cur = start;
+                                        while let Some(v) = vma_mgr.find(cur) {
+                                            let (vs, ve) = (v.start(), v.end());
+                                            if vs.as_usize() >= end {
+                                                break;
+                                            }
+                                            let _ = vma_mgr.remove(vs);
+                                            cur = VirtAddr::new(ve.as_usize());
+                                        }
+                                        return mmap_error::ENOMEM;
+                                    }
+                                    if let Some(v) = vma_mgr.get(start) {
+                                        (crate::drivers::drm::GEM_VM_OPS.open)(v);
+                                    }
+                                }
                                 let root = address_space.root_ppn();
                                 // Root is the task's page-table root;
                                 // phys..+len is the GEM object's
@@ -1479,6 +1527,11 @@ pub fn sys_munmap(args: [u64; 6]) -> i64 {
                             // cgroup v2 (U1b): give the unmapped length
                             // back to the cgroup memory charge.
                             crate::sched::cgroup::cgroup_memory_uncharge(length);
+                            // The range may have shown a DRM buffer whose
+                            // handle was closed earlier and whose last
+                            // mapping this was (INV-VMA-5): re-evaluate.
+                            // One relaxed load while nothing is pending.
+                            crate::drivers::drm::gem_retire_pending();
                             0
                         }
                         Err(e) => {
@@ -2081,46 +2134,30 @@ fn sys_mprotect_inner(args: [u64; 6]) -> i64 {
                         | ((prot & 0x4 != 0) as u32) << 2;              // PROT_EXEC
 
                     let full_flags = vma.flags();
-                    let old_type = vma.vma_type();
-                    let old_fd = vma.file_fd();
-                    let old_fsz = vma.file_size();
-                    let old_off = vma.offset();
-                    // Origin: head/tail pieces preserve the original
-                    // stamp; the covered piece (the one whose flags
-                    // changed) carries MPROTECT — the adjudication
-                    // signal for permission-shape faults.
-                    let old_origin = vma.origin();
 
+                    // Derived records keep every attribute of `vma`,
+                    // `vm_ops` and its private word included (Vma::slice):
+                    // the pieces still map what the whole record mapped.
+                    // Origin: head/tail pieces preserve the original stamp;
+                    // the covered piece (the one whose flags changed)
+                    // carries MPROTECT — the adjudication signal for
+                    // permission-shape faults.
                     // Head piece [v_start, range_start): keep original flags.
                     let head = if v_start < range_start {
-                        let mut h = crate::mm::vma::Vma::new(
+                        Some(vma.slice(
                             crate::mm::page::VirtAddr::new(v_start),
                             crate::mm::page::VirtAddr::new(range_start),
-                            full_flags,
-                        );
-                        h.set_type(old_type);
-                        h.set_origin(old_origin);
-                        h.set_file_fd(old_fd);
-                        h.set_file_size(old_fsz);
-                        h.set_offset(old_off);
-                        Some(h)
+                        ))
                     } else {
                         None
                     };
 
                     // Tail piece [range_end, v_end): keep original flags.
                     let tail = if v_end > range_end {
-                        let mut t = crate::mm::vma::Vma::new(
+                        Some(vma.slice(
                             crate::mm::page::VirtAddr::new(range_end),
                             crate::mm::page::VirtAddr::new(v_end),
-                            full_flags,
-                        );
-                        t.set_type(old_type);
-                        t.set_origin(old_origin);
-                        t.set_file_fd(old_fd);
-                        t.set_file_size(old_fsz);
-                        t.set_offset(old_off + (range_end - v_start));
-                        Some(t)
+                        ))
                     } else {
                         None
                     };
@@ -2129,43 +2166,40 @@ fn sys_mprotect_inner(args: [u64; 6]) -> i64 {
                     // new permission bits, non-permission flags preserved.
                     let cov_start = v_start.max(range_start);
                     let cov_end = v_end.min(range_end);
-                    let mut cov = crate::mm::vma::Vma::new(
+                    let mut cov = vma.slice(
                         crate::mm::page::VirtAddr::new(cov_start),
                         crate::mm::page::VirtAddr::new(cov_end),
-                        crate::mm::vma::VmaFlags::from_bits(
-                            (full_flags.bits() & !0x7) | perm_bits,
-                        ),
                     );
-                    cov.set_type(old_type);
+                    cov.set_flags(crate::mm::vma::VmaFlags::from_bits(
+                        (full_flags.bits() & !0x7) | perm_bits,
+                    ));
                     cov.set_origin(crate::mm::vma::VmaOrigin::from_bits(
                         crate::mm::vma::VmaOrigin::MPROTECT,
                     ));
-                    cov.set_file_fd(old_fd);
-                    cov.set_file_size(old_fsz);
-                    cov.set_offset(old_off + (cov_start - v_start));
 
-                    // Swap: remove original, re-add pieces (with pins).
-                    let _ = vma_mgr.remove(crate::mm::page::VirtAddr::new(v_start));
-                    addr_space.unpin_vma_file(v_start);
+                    // Swap: the original makes room for its pieces, as ONE
+                    // step for the vm_ops hooks (the pieces open before the
+                    // whole record closes), then the pins follow.
+                    let mut pieces = [cov, cov, cov];
+                    let mut n = 0;
                     if let Some(h) = head {
-                        let hs = h.start().as_usize();
-                        let _ = vma_mgr.add(h);
-                        if let Some(f) = pinned_file.as_ref() {
-                            addr_space.pin_vma_file(hs, f.clone());
-                        }
+                        pieces[n] = h;
+                        n += 1;
                     }
-                    {
-                        let cs = cov.start().as_usize();
-                        let _ = vma_mgr.add(cov);
-                        if let Some(f) = pinned_file.as_ref() {
-                            addr_space.pin_vma_file(cs, f.clone());
-                        }
-                    }
+                    pieces[n] = cov;
+                    n += 1;
                     if let Some(t) = tail {
-                        let ts = t.start().as_usize();
-                        let _ = vma_mgr.add(t);
-                        if let Some(f) = pinned_file.as_ref() {
-                            addr_space.pin_vma_file(ts, f.clone());
+                        pieces[n] = t;
+                        n += 1;
+                    }
+                    let _ = vma_mgr.replace(
+                        crate::mm::page::VirtAddr::new(v_start),
+                        &pieces[..n],
+                    );
+                    addr_space.unpin_vma_file(v_start);
+                    if let Some(f) = pinned_file.as_ref() {
+                        for p in &pieces[..n] {
+                            addr_space.pin_vma_file(p.start().as_usize(), f.clone());
                         }
                     }
                 }
@@ -3420,22 +3454,11 @@ pub fn sys_mincore(args: [u64; 6]) -> i64 {
 
     0  // Success
 }
-/// Derive a sub-VMA of `v` covering [s, e) — same attributes, file
-/// offset advanced by the sub-range start.
+/// Derive a sub-VMA of `v` covering [s, e) — every attribute of the
+/// source mapping kept (`Vma::slice`), file offset advanced by the
+/// sub-range start.
 fn sub_vma(v: &crate::mm::vma::Vma, s: usize, e: usize) -> crate::mm::vma::Vma {
-    let page_delta = (s - v.start().as_usize()) / crate::mm::page::PAGE_SIZE;
-    let mut nv = crate::mm::vma::Vma::new(
-        crate::mm::page::VirtAddr::new(s),
-        crate::mm::page::VirtAddr::new(e),
-        v.flags(),
-    );
-    nv.set_offset(v.offset() + page_delta * crate::mm::page::PAGE_SIZE);
-    nv.set_type(v.vma_type());
-    // Derived piece keeps the source mapping's origin.
-    nv.set_origin(v.origin());
-    nv.set_file_fd(v.file_fd());
-    nv.set_file_size(v.file_size());
-    nv
+    v.slice(crate::mm::page::VirtAddr::new(s), crate::mm::page::VirtAddr::new(e))
 }
 
 /// sys_mlock - Lock memory
@@ -3562,15 +3585,22 @@ fn mlock_impl(raw_addr: usize, length: usize, onfault: bool) -> i64 {
             flags.insert(VmaFlags::LOCKED);
             mid.set_flags(flags);
 
-            // Remove the original and re-add the (up to three) pieces.
-            let _ = mgr.remove(VirtAddr::new(vs));
+            // The original makes room for its (up to three) pieces, as
+            // ONE step for the vm_ops hooks (the pieces open before the
+            // whole record closes — VmaManager::replace).
+            let mut pieces = [mid, mid, mid];
+            let mut n = 0;
             if vs < seg_start {
-                let _ = mgr.add(sub_vma(&vma, vs, seg_start));
+                pieces[n] = sub_vma(&vma, vs, seg_start);
+                n += 1;
             }
-            let _ = mgr.add(mid);
+            pieces[n] = mid;
+            n += 1;
             if seg_end < ve {
-                let _ = mgr.add(sub_vma(&vma, seg_end, ve));
+                pieces[n] = sub_vma(&vma, seg_end, ve);
+                n += 1;
             }
+            let _ = mgr.replace(VirtAddr::new(vs), &pieces[..n]);
 
             prefault_spans.push((
                 seg_start,
@@ -3724,14 +3754,20 @@ pub fn sys_munlock(args: [u64; 6]) -> i64 {
             flags.remove(VmaFlags::LOCKED);
             mid.set_flags(flags);
 
-            let _ = mgr.remove(VirtAddr::new(vs));
+            // Same one-step piece rebuild as mlock (VmaManager::replace).
+            let mut pieces = [mid, mid, mid];
+            let mut n = 0;
             if vs < seg_start {
-                let _ = mgr.add(sub_vma(&vma, vs, seg_start));
+                pieces[n] = sub_vma(&vma, vs, seg_start);
+                n += 1;
             }
-            let _ = mgr.add(mid);
+            pieces[n] = mid;
+            n += 1;
             if seg_end < ve {
-                let _ = mgr.add(sub_vma(&vma, seg_end, ve));
+                pieces[n] = sub_vma(&vma, seg_end, ve);
+                n += 1;
             }
+            let _ = mgr.replace(VirtAddr::new(vs), &pieces[..n]);
             if ve >= end {
                 break;
             }

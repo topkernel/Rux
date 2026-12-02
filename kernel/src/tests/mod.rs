@@ -214,6 +214,8 @@ pub mod dispatch_probe3;
 #[cfg(feature = "unit-test")]
 pub mod jbd2_parse_drives;
 #[cfg(feature = "unit-test")]
+pub mod vma_vmops;
+#[cfg(feature = "unit-test")]
 pub mod pipe_signal_edges;
 #[cfg(feature = "unit-test")]
 pub mod page_cache_sched;
@@ -844,6 +846,12 @@ pub fn run_all_tests() {
     // jbd2 recovery parse drives (tests/jbd2_parse_drives.rs): the tag
     // machinery and circular-block walk on synthetic journal blocks.
     jbd2_parse_drives::test_jbd2_parse_drives();
+
+    // VMA vm_ops open/close accounting and the DRM GEM mapping-reference
+    // protocol built on it (tests/vma_vmops.rs, INV-VMA-5).
+    vma_vmops::test_vma_vmops();
+    vma_vmops::test_drm_gem_mapping_refs();
+    vma_vmops::test_drm_gem_mapping_survives_surgery();
 
     // Dispatch sweep part 3 (tests/dispatch_probe3.rs): file.rs wrapper
     // validation arms through the real entry.

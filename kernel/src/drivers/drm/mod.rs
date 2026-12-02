@@ -29,12 +29,13 @@
 #![forbid(unsafe_code)]
 
 use alloc::alloc::{alloc_zeroed, dealloc, Layout};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::mm::vma::{Vma, VmaOps};
 use crate::sync::spinlock::Spinlock;
 
 // ============================================================================
@@ -568,6 +569,22 @@ pub struct GemObject {
     /// first scanout.
     virtio_res: AtomicU32,
 
+    /// Mapping references (INV-VMA-5): one per VMA record whose pages
+    /// are this object's (drm_gem_vm_open/close). The backing is
+    /// kernel-heap memory shown to user space by physical address, so it
+    /// may be released only at zero.
+    vma_refs: AtomicU32,
+    /// A GEM_CLOSE was issued on the handle while mappings or prime fds
+    /// still referenced the object: the entry is kept for them alone
+    /// and retires (vma_refs == 0, table the only Arc holder).
+    handle_closed: AtomicBool,
+    /// Jiffies at which the mapping count last fell to zero while
+    /// `handle_closed` was set (0 = not idle). Retirement waits a grace
+    /// interval from here: VMA surgery (mprotect split, mremap, a
+    /// MAP_FIXED re-map) takes a record out of the tree and re-adds its
+    /// pieces, and a surgeon preempted between the two must not find its
+    /// object released.
+    idle_since: AtomicU64,
 }
 
 
@@ -603,6 +620,9 @@ struct DrmState {
     /// virtio resource currently bound to scanout 0 (0 = the boot fbdev
     /// resource owned by the fbdev driver).
     scanout_res: u32,
+    /// Closed handles kept alive for their mappings, waiting for
+    /// `gem_retire_pending` (see GemObject::handle_closed).
+    retire_pending: BTreeSet<u32>,
 }
 
 static DRM_STATE: Spinlock<DrmState> = Spinlock::new(DrmState {
@@ -610,6 +630,7 @@ static DRM_STATE: Spinlock<DrmState> = Spinlock::new(DrmState {
     fbs: BTreeMap::new(),
     blobs: BTreeMap::new(),
     scanout_res: 0,
+    retire_pending: BTreeSet::new(),
 });
 
 static NEXT_GEM_ID: AtomicU32 = AtomicU32::new(1000);
@@ -683,6 +704,9 @@ fn prime_close(file: &crate::fs::file::File) -> i32 {
         // The Box<Arc<GemObject>> the export stored (sole ref); the
         // reclaim crosses the audited INV-DRV-BOX edge.
         drop(crate::drivers::edges::box_take(ptr as *mut Arc<GemObject>));
+        // This fd may have been the last holder besides the table of a
+        // handle closed while mapped (INV-VMA-5): re-evaluate.
+        gem_retire_pending();
     }
     0
 }
@@ -782,6 +806,132 @@ fn prime_file_gem(file: &crate::fs::file::File) -> Option<Arc<GemObject>> {
     Some(crate::drivers::edges::raw_ref(ptr as *const Arc<GemObject>).clone())
 }
 
+// --- mapping references (INV-VMA-5) ------------------------------------------
+//
+// drm_gem_vm_open / drm_gem_vm_close: every VMA record that shows a GEM
+// holds one reference on it. The backing is a kernel-heap block mapped
+// into user space by physical address (gem_mmap_resolve), so the object
+// must outlive every mapping: before these hooks a GEM_CLOSE freed the
+// block while other processes still had it mapped, and their writes
+// landed in whatever the allocator had reused it for (the wild-write
+// family: ASCII bytes in pointer-bearing statics and in Task structs,
+// firing once the display stack ran — 4 panics in 5 OH boots).
+
+/// Grace interval before a closed handle with no mapping left is
+/// released. VMA surgery (mprotect split, mremap, MAP_FIXED re-map)
+/// removes a record and re-adds its pieces; a surgeon preempted between
+/// the two steps reads zero references in between.
+pub const RETIRE_GRACE_JIFFIES: u64 = crate::config::KERNEL_HZ as u64 / 10;
+
+fn gem_vm_open(vma: &Vma) {
+    gem_vma_ref(vma.vm_private() as u32);
+}
+
+fn gem_vm_close(vma: &Vma) {
+    gem_vma_unref(vma.vm_private() as u32);
+}
+
+/// `vm_ops` of every DRM GEM mapping; `vm_private` is the GEM id.
+pub static GEM_VM_OPS: VmaOps = VmaOps {
+    open: gem_vm_open,
+    close: gem_vm_close,
+};
+
+/// One more VMA record shows GEM `id`.
+fn gem_vma_ref(id: u32) {
+    let st = DRM_STATE.lock_irqsave();
+    match st.gems.get(&id) {
+        Some(gem) => {
+            gem.vma_refs.fetch_add(1, Ordering::AcqRel);
+            gem.idle_since.store(0, Ordering::Release);
+        }
+        None => {
+            static MISSED: AtomicU32 = AtomicU32::new(0);
+            if MISSED.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::pr_err!(
+                    "drm: VMA shows GEM {} but no such entry — its backing is already released",
+                    id
+                );
+            }
+        }
+    }
+}
+
+/// One VMA record showing GEM `id` went away. May run in any context
+/// (the manager's drop at exit_mmap, munmap, split surgery): it only
+/// accounts; the release itself is gem_retire_pending's.
+fn gem_vma_unref(id: u32) {
+    let mut st = DRM_STATE.lock_irqsave();
+    let Some(gem) = st.gems.get(&id) else {
+        static MISSED: AtomicU32 = AtomicU32::new(0);
+        if MISSED.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::pr_err!("drm: VMA stopped showing GEM {} but no such entry", id);
+        }
+        return;
+    };
+    if gem.vma_refs.load(Ordering::Acquire) == 0 {
+        static UNDERFLOW: AtomicU32 = AtomicU32::new(0);
+        if UNDERFLOW.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::pr_err!("drm: GEM {} mapping reference underflow", id);
+        }
+        return;
+    }
+    if gem.vma_refs.fetch_sub(1, Ordering::AcqRel) == 1
+        && gem.handle_closed.load(Ordering::Acquire)
+    {
+        gem.idle_since
+            .store(crate::drivers::timer::get_jiffies(), Ordering::Release);
+        st.retire_pending.insert(id);
+        RETIRE_HAS_PENDING.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Release closed handles whose mappings are all gone (for the grace
+/// interval) and that no prime fd or framebuffer holds. Process context
+/// only: GemObject::drop talks to the device and frees heap.
+///
+/// Callers on non-DRM paths (munmap) pay one relaxed load while nothing
+/// is pending.
+static RETIRE_HAS_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn gem_retire_pending() {
+    if !RETIRE_HAS_PENDING.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut retired: Vec<Arc<GemObject>> = Vec::new();
+    {
+        let mut st = DRM_STATE.lock_irqsave();
+        if st.retire_pending.is_empty() {
+            RETIRE_HAS_PENDING.store(false, Ordering::Relaxed);
+            return;
+        }
+        let now = crate::drivers::timer::get_jiffies();
+        let candidates: Vec<u32> = st.retire_pending.iter().copied().collect();
+        for id in candidates {
+            let ready = match st.gems.get(&id) {
+                Some(gem) => {
+                    let idle = gem.idle_since.load(Ordering::Acquire);
+                    gem.vma_refs.load(Ordering::Acquire) == 0
+                        && idle != 0
+                        && now.saturating_sub(idle) >= RETIRE_GRACE_JIFFIES
+                        && Arc::strong_count(gem) == 1
+                }
+                None => false,
+            };
+            if ready {
+                st.retire_pending.remove(&id);
+                if let Some(gem) = st.gems.remove(&id) {
+                    retired.push(gem);
+                }
+            }
+        }
+        if st.retire_pending.is_empty() {
+            RETIRE_HAS_PENDING.store(false, Ordering::Relaxed);
+        }
+    }
+    drop(retired);
+}
+
 // ============================================================================
 // uaccess helpers
 // ============================================================================
@@ -845,6 +995,10 @@ fn wru64(b: &mut [u8], off: usize, v: u64) {
 
 /// Handle a DRM ioctl on a /dev/dri node.
 pub fn drm_ioctl(request: u32, arg: usize) -> i64 {
+    // A handle closed while mapped outlives its mappings only until the
+    // next re-evaluation (INV-VMA-5): retire what the grace interval has
+    // released.
+    gem_retire_pending();
     let ret = drm_ioctl_inner(request, arg);
     trace_seq(request, ret);
     trace_ioctl(request, ret);
@@ -1605,24 +1759,19 @@ fn get_prop_blob(arg: usize) -> i64 {
 
 // --- GEM / dumb buffers ------------------------------------------------------------
 
-fn create_dumb(arg: usize) -> i64 {
-    let Some(mut b) = copy_in::<32>(arg, 32) else { return -14 };
-    let height = rdu32(&b, 0);
-    let width = rdu32(&b, 4);
-    let bpp = rdu32(&b, 8);
-    if width == 0 || height == 0 || (bpp != 32 && bpp != 16 && bpp != 24) {
-        return -22;
-    }
-    let pitch = width * (bpp / 8);
-    let size = (pitch as u64 * height as u64) as usize;
+/// Allocate a GEM object of `size` bytes: a page-aligned kernel-heap
+/// block (linear-mapped, so `phys` is what virtio ATTACH_BACKING and the
+/// user mapping both address) entered in the handle table. The table
+/// holds one reference; the caller gets another.
+pub fn gem_create(size: usize) -> Result<Arc<GemObject>, i64> {
     let layout = match Layout::from_size_align(size, 4096) {
         Ok(l) => l,
-        Err(_) => return -22,
+        Err(_) => return Err(-22), // EINVAL
     };
     // Layout has non-zero size; null-checked below (INV-DRV-ALLOC).
     let kva = crate::drivers::edges::raw_alloc_zeroed(layout);
     if kva.is_null() {
-        return -12; // ENOMEM
+        return Err(-12); // ENOMEM
     }
     let phys = crate::arch::mm::virt_to_phys(crate::arch::mm::VirtAddr::new(kva as u64)).0;
     let id = NEXT_GEM_ID.fetch_add(1, Ordering::Relaxed);
@@ -1633,12 +1782,32 @@ fn create_dumb(arg: usize) -> i64 {
         size,
         layout,
         virtio_res: AtomicU32::new(0),
+        vma_refs: AtomicU32::new(0),
+        handle_closed: AtomicBool::new(false),
+        idle_since: AtomicU64::new(0),
     });
     let mut st = DRM_STATE.lock_irqsave();
-    st.gems.insert(id, gem);
+    st.gems.insert(id, gem.clone());
     drop(st);
+    Ok(gem)
+}
 
-    wru32(&mut b, 16, id); // handle
+fn create_dumb(arg: usize) -> i64 {
+    let Some(mut b) = copy_in::<32>(arg, 32) else { return -14 };
+    let height = rdu32(&b, 0);
+    let width = rdu32(&b, 4);
+    let bpp = rdu32(&b, 8);
+    if width == 0 || height == 0 || (bpp != 32 && bpp != 16 && bpp != 24) {
+        return -22;
+    }
+    let pitch = width * (bpp / 8);
+    let size = (pitch as u64 * height as u64) as usize;
+    let gem = match gem_create(size) {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+
+    wru32(&mut b, 16, gem.id); // handle
     wru32(&mut b, 20, pitch);
     wru64(&mut b, 24, size as u64);
     if !copy_out(arg, &b, 32) {
@@ -1647,7 +1816,7 @@ fn create_dumb(arg: usize) -> i64 {
     0
 }
 
-fn gem_close(handle: u32) -> i64 {
+pub(crate) fn gem_close(handle: u32) -> i64 {
     if handle == 0 {
         return -22;
     }
@@ -1655,42 +1824,60 @@ fn gem_close(handle: u32) -> i64 {
     // handle namespace: an exporter's GEM_CLOSE only removes ITS file's
     // handle and the object lives while any other file's handle (or the
     // prime import) keeps a reference. This kernel's table is global, so
-    // the faithful proxy is reference-count-shaped: when another holder
-    // still has a clone (RS's cached EGLImage resolves through this
-    // entry), keep the entry — removing it unconditionally left the
+    // the faithful proxy is reference-count-shaped: the entry stays while
+    // another holder still has a clone (RS's cached EGLImage resolves
+    // through this entry) — removing it unconditionally left the
     // compositor's next MAP_DUMB of handle 1003 with a dead key and
     // Mesa's llvmpipe assert-aborted render_service on every first
-    // composition (oh-svc lane, boot oh-glm5). The entry goes away when
-    // the caller's close is the last reference.
-    enum CloseOutcome {
-        Removed(Arc<GemObject>),
-        SharedKeep,
-        NotFound,
-    }
-    let outcome = {
+    // composition (oh-svc lane, boot oh-glm5).
+    //
+    // Mappings count as holders too (INV-VMA-5): the backing is kernel
+    // heap shown to user space by physical address, and a close that
+    // freed it while another process still had the buffer mapped handed
+    // that process write access to whatever the allocator reused the
+    // block for (the wild-write family: ASCII bytes in pointer-bearing
+    // statics and Task structs, once the display stack ran).
+    //
+    // The release itself is never done HERE. With no mapping left the
+    // entry only becomes a retire candidate: VMA surgery on another
+    // thread (mprotect split, a partial munmap) takes a record out and
+    // puts its pieces back, so "zero mappings" read at close time can be
+    // a transient. gem_retire_pending releases the entry once no mapping
+    // has shown it for the grace interval AND no other holder is left.
+    {
         let mut st = DRM_STATE.lock_irqsave();
-        match st.gems.get(&handle) {
-            Some(gem) if Arc::strong_count(gem) > 1 => CloseOutcome::SharedKeep,
-            Some(_) => CloseOutcome::Removed(st.gems.remove(&handle).unwrap()),
-            None => CloseOutcome::NotFound,
+        let Some(gem) = st.gems.get(&handle) else {
+            return -22;
+        };
+        gem.handle_closed.store(true, Ordering::Release);
+        if gem.vma_refs.load(Ordering::Acquire) == 0 {
+            gem.idle_since
+                .store(crate::drivers::timer::get_jiffies(), Ordering::Release);
         }
-    };
-    match outcome {
-        // Drop OUTSIDE the state lock: GemObject::drop runs virtio
-        // RESOURCE_UNREF, which polls the device for milliseconds.
-        CloseOutcome::Removed(gem) => {
-            drop(gem);
-            0
-        }
-        // The caller's handle close SUCCEEDED — the object merely stays
-        // for its other holders. The reference's per-file handle tables
-        // make a close never fail because another file shares the
-        // OBJECT; reporting -EINVAL here made Mesa's GEM_CLOSE on
-        // shared buffers look failed (errno-shape divergence; the
-        // shared-keep behavior itself is the oh-glm5 fix above).
-        CloseOutcome::SharedKeep => 0,
-        CloseOutcome::NotFound => -22,
+        st.retire_pending.insert(handle);
+        RETIRE_HAS_PENDING.store(true, Ordering::Relaxed);
     }
+    // The caller's handle close SUCCEEDED — the object merely stays for
+    // its mappings and other holders. The reference's per-file handle
+    // tables make a close never fail because another file shares the
+    // OBJECT; reporting -EINVAL here made Mesa's GEM_CLOSE on shared
+    // buffers look failed (errno-shape divergence; the shared-keep
+    // behavior itself is the oh-glm5 fix above).
+    0
+}
+
+/// Table view of GEM `id`, for the tests and for diagnostics: its mapping
+/// references, whether the handle was closed, and how many owners hold
+/// the object (the table's reference included). `None` once released.
+pub fn gem_debug_state(id: u32) -> Option<(u32, bool, usize)> {
+    let st = DRM_STATE.lock_irqsave();
+    st.gems.get(&id).map(|gem| {
+        (
+            gem.vma_refs.load(Ordering::Acquire),
+            gem.handle_closed.load(Ordering::Acquire),
+            Arc::strong_count(gem),
+        )
+    })
 }
 
 fn map_dumb(arg: usize) -> i64 {
@@ -2332,14 +2519,17 @@ fn wait_vblank(arg: usize) -> i64 {
 // mmap resolution (called from the mmap syscall path)
 // ============================================================================
 
-/// Resolve an mmap on a DRM file into a (phys, len) pair the syscall
-/// path can map. `offset` is 0 for prime fds (their private GEM) or the
-/// fake offset from MAP_DUMB for /dev/dri nodes.
+/// Resolve an mmap on a DRM file into a (phys, len, gem id) triple the
+/// syscall path maps. `offset` is 0 for prime fds (their private GEM) or
+/// the fake offset from MAP_DUMB for /dev/dri nodes. The id is what the
+/// mapping's VMA carries as `vm_private` (GEM_VM_OPS): the caller must
+/// stamp it on the VMA before the record's `open` so the object outlives
+/// the mapping (INV-VMA-5).
 pub fn gem_mmap_resolve(
     file: &crate::fs::file::File,
     offset: u64,
     len: usize,
-) -> Option<(u64, usize)> {
+) -> Option<(u64, usize, u32)> {
     // Bring-up trace (compose-content): who maps which GEM — RS's
     // llvmpipe must map the SAME objects the composer flips.
     // 110th (probe-retire): the ohhunt-gated bring-up trace was deleted
@@ -2349,7 +2539,13 @@ pub fn gem_mmap_resolve(
     let trace = false;
     if is_prime_file(file) {
         let gem = prime_file_gem(file)?;
-        let n = len.min(gem.size);
+        // dma_buf_mmap: the mapping must lie inside the buffer. The
+        // offset was added to the physical base unchecked — any offset
+        // mapped arbitrary guest memory into the caller.
+        if offset >= gem.size as u64 {
+            return None;
+        }
+        let n = len.min(gem.size - offset as usize);
         if trace {
             crate::pr_warn!(
                 "drm: prime mmap#{} pid={} gem={} off={:#x} len={} -> phys={:#x}",
@@ -2361,7 +2557,7 @@ pub fn gem_mmap_resolve(
                 gem.phys
             );
         }
-        return Some((gem.phys + offset, n));
+        return Some((gem.phys + offset, n, gem.id));
     }
     if is_drm_file(file) {
         let handle = (offset >> 12) as u32;
@@ -2381,7 +2577,7 @@ pub fn gem_mmap_resolve(
                 gem.phys
             );
         }
-        return Some((gem.phys + off, n));
+        return Some((gem.phys + off, n, gem.id));
     }
     None
 }

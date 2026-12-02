@@ -1044,12 +1044,14 @@ pub static FOREIGN_LEAF_SKIPS: core::sync::atomic::AtomicUsize =
 /// slab, vmemmap, dtb). A USER leaf PTE mapping such a frame points at
 /// FOREIGN memory: drm GEM dumb buffers and the virtio-gpu framebuffer
 /// backing are kernel-heap allocations that get mmap(2)'d into userspace
-/// (see drm::create_dumb + gem_mmap_resolve). No mapping-side refcount
-/// was ever taken and the page_desc belongs to whichever subsystem owns
-/// the frame, so every PTE walk (fork copy, unmap/zap, full teardown)
-/// must SKIP these frames entirely: no get_page, no rmap, no put_page,
-/// no free — the owner releases the frame through its own path
-/// (GemObject::drop -> heap dealloc).
+/// (see drm::create_dumb + gem_mmap_resolve). The pageDesc belongs to
+/// whichever subsystem owns the frame, so every PTE walk (fork copy,
+/// unmap/zap, full teardown) must SKIP these frames entirely: no
+/// get_page, no rmap, no put_page, no free. The owner accounts the
+/// mappings on its own — one `vm_ops` reference per VMA record
+/// (INV-VMA-5) — and releases the frame through its own path when that
+/// count reaches zero (GemObject::drop → heap dealloc); a walk that
+/// counted these frames too would free the owner's memory.
 ///
 /// History: before this discriminator, fork's COW copy get_page()'d the
 /// foreign GEM frames and the LAST teardown's put hit 0 and called
