@@ -170,12 +170,33 @@ pub(crate) const EPOLL_WAKE_SHARDS: usize = 64;
 pub type WakeFn = fn(ep: *mut u8, file_id: u64);
 
 
+// F3 ROOT CAUSE (2026-12-02, convicted by the compile-time pin below):
+// the default repr(Rust) REORDERS fields — `list` was NOT at offset 0
+// in the shipped binary, so every container_of through list_entry /
+// list_entry_mut produced a biased node pointer: unlinks wrote the
+// wrong allocation's fields and walks read garbage links (the
+// 0x0100000000000014 neighbor fault in epoll_wake_unregister_all).
+// Intrusive-list containers handed to offset-based container_of must
+// carry repr(C) — the same discipline as the reference kernel's
+// list_head embeddings.
+#[repr(C)]
 pub struct EpollWakeNode {
     pub(crate) list: crate::list::ListHead,
     pub(crate) file_id: u64,
     pub(crate) ep: *mut u8,
     pub(crate) wake: WakeFn,
 }
+
+// F3 containment (2026-12-02, fsfuzz fleet catch): the walk helpers
+// container_of from the list head with offset 0 — a field reorder would
+// bias every list_entry/list_entry_mut and corrupt the WRONG allocation
+// on unlink. Pin the layout fact the whole shard protocol assumes, at
+// compile time.
+const _: () = {
+    assert!(core::mem::offset_of!(EpollWakeNode, list) == 0);
+    assert!(core::mem::offset_of!(crate::list::ListHead, next) == 0);
+    assert!(core::mem::offset_of!(crate::list::ListHead, prev) == 8);
+};
 
 /// ALLOCATION-FREE SHARD BODY (115th, allocator-under-shard-lock hunt):
 /// the shard is an intrusive list of `EpollWakeNode`s — linking and

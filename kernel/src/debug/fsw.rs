@@ -2,7 +2,7 @@
 //!
 //! Copyright (c) 2026 Fei Wang
 //!
-//! ext4/bio cost-anatomy counters (perf-audit line, cmdline `fsw=1`).
+//! ext4/bio cost-anatomy counters (perf-audit line, enable_debug_fsw).
 //!
 //! Leg-18 F4 diagnosis: the ext4 metadata family measures 100-300x Linux
 //! per-op (open 271 us, fsync 90 ms). This probe counts the VOLUMES under
@@ -12,8 +12,9 @@
 //! (counter delta) x (per-event cost implied by the syscall table),
 //! instead of guessing from code reading.
 //!
-//! Discipline: same contract as debug/syscost.rs — own cmdline key (`fsw=1`),
-//! lazy-armed after cmdline init, one dump every FSW_DUMP_SECS from the
+//! Discipline: same contract as debug/syscost.rs — own config key
+//! (enable_debug_fsw), lazy-armed verdict from the constant, one dump
+//! every FSW_DUMP_SECS from the
 //! timer softirq, zero traffic when off, Relaxed atomics only (the counts
 //! are statistics, not invariants).
 //!
@@ -267,7 +268,7 @@ pub fn note_negstale() {
     NEGSTALE.fetch_add(1, Ordering::Relaxed);
 }
 
-// (21st successor) cmdline `negmemo=1`: bounded negative-lookup memo in
+// (21st successor) enable_debug_negmemo: bounded negative-lookup memo in
 // the path walk (ext4 ENOENT results cached as negative dentry children,
 // invalidated by per-parent mut_gen, capped per parent). Gated separately
 // from the counters so a boot can measure the miss class with the fix
@@ -280,16 +281,13 @@ pub fn negmemo_on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let v = match crate::cmdline::get_cmdline() {
-                None => return false,
-                Some(_) => crate::cmdline::get_param("negmemo").as_deref() == Some("1"),
-            };
+            // Arming is the enable_debug_negmemo config key (the
+            // negmemo=1 boot flag is gone; user directive 2026-12-01).
+            let v = crate::config::DEBUG_NEGMEMO;
             NEG_MEMO_ARMED8.store(if v { 2 } else { 1 }, Ordering::Relaxed);
-            crate::pr_warn!(
-                "negmemo: {} (cmdline negmemo param = {:?})",
-                if v { "armed" } else { "off" },
-                crate::cmdline::get_param("negmemo")
-            );
+            if v {
+                crate::pr_warn!("negmemo: armed (config enable_debug_negmemo)");
+            }
             v
         }
     }
@@ -316,8 +314,9 @@ pub fn pc_add(dst: &AtomicU64, t0: u64) {
     }
 }
 
-/// Probe armed? Lazy verdict after cmdline init (syscost's pa15 lesson:
-/// never cache a verdict before the cmdline exists). Tri-state AtomicU8
+/// Probe armed? Lazy verdict (now a compile-time constant — the pa15
+/// never-cache-before-cmdline lesson applies to cmdline-derived
+/// verdicts, which no longer exist here). Tri-state AtomicU8
 /// exactly like syscost (0 = unresolved, 1 = off, 2 = on) plus a one-shot
 /// resolution print so a dead probe is diagnosable from the serial.
 static ARMED8: AtomicU8 = AtomicU8::new(0);
@@ -328,17 +327,15 @@ pub fn on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            // Do NOT cache a verdict before the cmdline exists (pa15).
-            let v = match crate::cmdline::get_cmdline() {
-                None => return false,
-                Some(_) => crate::cmdline::get_param("fsw").as_deref() == Some("1"),
-            };
+            // Arming is the enable_debug_fsw config key (the fsw=1 boot
+            // flag is gone; user directive 2026-12-01) — the verdict is a
+            // constant, so the pa15 never-cache-before-cmdline guard has
+            // nothing left to guard.
+            let v = crate::config::DEBUG_FSW;
             ARMED8.store(if v { 2 } else { 1 }, Ordering::Relaxed);
-            crate::pr_warn!(
-                "fsw: {} (cmdline fsw param = {:?})",
-                if v { "armed" } else { "off" },
-                crate::cmdline::get_param("fsw")
-            );
+            if v {
+                crate::pr_warn!("fsw: armed (config enable_debug_fsw)");
+            }
             v
         }
     }

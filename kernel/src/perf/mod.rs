@@ -1062,7 +1062,7 @@ pub fn softirq_tick() {
         // Registry edge lives in the audited unsafe.rs (INV-PERF-EVENTREF-1).
         edges::event_wake_all(p);
     }
-    // bootsample (debug/bootsample.rs, cmdline perfsample=<s>): while a
+    // bootsample (debug/bootsample.rs, debug_bootsample_window_secs): while a
     // boot-window recording is live, every tick charge is also one
     // bootsample record — independent of any userspace event, the dump
     // is written kernel-side at the window end.

@@ -141,6 +141,148 @@ fn refused_free_note(kind: usize, addr: usize, order: usize, meta_order: u8, met
     REFUSED_RING[slot + 3].store(meta_free as usize, Ordering::Relaxed);
 }
 
+// ---------------------------------------------------------------------------
+// Buddy IN-USE guard (childhang lane, 2026-12-02) — the packed-layer
+// lying-slot treatment (9e4f4b108) extended to the page-granular layer.
+//
+// Defect class this convicts: page-granular blocks handed out while
+// already owned. The live capture that motivates it: two FdTables'
+// `slots: Box<[FdSlot; 1024]>` blocks (8 KB each, buddy order 1) read
+// each other's slot words — the bench child's fd3 resolved the runner's
+// pfd[0] File (fid-verified; W-EBADF-ROFLAGS flags=0x800 = pfd[0]'s
+// genuine O_RDONLY|O_NONBLOCK) while an immediate re-read of the same
+// task's own table returned the correct /dev/null File, and the fdget
+// identity was stable — i.e. the slot WORD was physically shared
+// (two owners, last writer visible). The 8 KB Box is a buddy order-1
+// handout: the packed layers' IN-USE bitmaps cannot see it, which is
+// exactly why no GUARD_ALLOC_COLLIDE ever printed.
+//
+// Mechanism (packed-layer parity): an OUT-OF-BAND per-page IN-USE
+// bitmap, checked at BOTH slot transitions under the existing heap
+// lock. Alloc arm: a block whose pages are already IN-USE is never
+// handed out — the block is retired from its free list (a bounded,
+// LOUD leak), the heap is tainted, and the handoff is named with the
+// taker's first frames. Free arm: a block whose pages are not all
+// IN-USE is a double/foreign free — refused + tainted. The bitmap is
+// whole-page (one bit per page): order-0/1 blocks — the alias sizes —
+// cost one word RMW per transition; a MAX_ORDER block costs 64.
+//
+// Not covered by design: single-owner writes THROUGH a live block to a
+// neighboring live block's memory are address-space corruption above
+// this layer (the packed guard's boundary, too). This guard convicts
+// the allocator's own double-handoff/double-reclaim transitions.
+// ---------------------------------------------------------------------------
+
+/// One IN-USE bit per heap page (INV-HEAP-4): set at alloc handoff,
+/// cleared at accepted free. Out-of-band — never lives inside a block.
+static BUDDY_IN_USE: [AtomicU64; FREE_BITMAP_WORDS] =
+    [const { AtomicU64::new(0) }; FREE_BITMAP_WORDS];
+
+/// Colliding handoffs observed (the packed layer's GUARD_ALLOC_COLLIDE
+/// page-granular twin).
+pub static BUDDY_GUARD_COLLIDE: AtomicUsize = AtomicUsize::new(0);
+/// Refused foreign/double frees observed at the page layer.
+pub static BUDDY_GUARD_REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+/// Any page of [page_idx, page_idx + npages) already IN-USE?
+/// Caller holds the heap lock (the bits are buddy-lock-protected).
+fn guard_range_in_use(page_idx: usize, npages: usize) -> bool {
+    let mut i = page_idx;
+    let end = page_idx + npages;
+    while i < end {
+        if BUDDY_IN_USE[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 == 1 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Mark [page_idx, page_idx + npages) IN-USE (alloc handoff).
+fn guard_range_set(page_idx: usize, npages: usize) {
+    let mut i = page_idx;
+    let end = page_idx + npages;
+    while i < end {
+        BUDDY_IN_USE[i / 64].fetch_or(1u64 << (i % 64), Ordering::Relaxed);
+        i += 1;
+    }
+}
+
+/// Clear [page_idx, page_idx + npages) IN-USE (accepted free).
+fn guard_range_clear(page_idx: usize, npages: usize) {
+    let mut i = page_idx;
+    let end = page_idx + npages;
+    while i < end {
+        BUDDY_IN_USE[i / 64].fetch_and(!(1u64 << (i % 64)), Ordering::Relaxed);
+        i += 1;
+    }
+}
+
+/// Budgeted collision report + taint. `ra` names the taker (the fp walk
+/// is bounded to 4 frames; the buddy lock is held — direct console bytes,
+/// the deadlock-printer discipline).
+fn guard_note_collide(addr: usize, page_idx: usize, npages: usize, order: usize) {
+    BUDDY_GUARD_COLLIDE.fetch_add(1, Ordering::Relaxed);
+    crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+    static COLL_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    if COLL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+        let mut frames = [0u64; 4];
+        let s0 = crate::debug::backtrace::current_frame_pointer();
+        crate::mm::edges::walk_fp_chain(s0, &mut frames);
+        let f0 = crate::debug::ksyms::lookup_ra(frames[0])
+            .map(|(n, _, off)| alloc::format!("{}+{:#x}", n, off))
+            .unwrap_or_else(|| alloc::string::String::from("?"));
+        use crate::console::putchar_no_lock as gput;
+        let mut s = alloc::string::String::new();
+        use core::fmt::Write;
+        // name the first colliding page offset inside the block
+        let mut first = npages;
+        let mut i = page_idx;
+        while i < page_idx + npages {
+            if BUDDY_IN_USE[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 == 1 {
+                first = i - page_idx;
+                break;
+            }
+            i += 1;
+        }
+        let _ = write!(
+            s,
+            "GUARD-ALLOC-COLLIDE block=[{:#x},{:#x}) order={} first-owned-page-off={} taker ra={:#x} ({})\n",
+            addr,
+            addr + npages * PAGE_SIZE,
+            order,
+            first,
+            frames[0],
+            f0
+        );
+        for &c in s.as_bytes() {
+            gput(c);
+        }
+    }
+}
+
+/// Budgeted free-side refusal report + taint.
+fn guard_note_refuse(addr: usize, npages: usize, order: usize) {
+    BUDDY_GUARD_REFUSED.fetch_add(1, Ordering::Relaxed);
+    crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+    static REF_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    if REF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+        use crate::console::putchar_no_lock as gput;
+        let mut s = alloc::string::String::new();
+        use core::fmt::Write;
+        let _ = write!(
+            s,
+            "GUARD-FREE-REFUSED block=[{:#x},{:#x}) order={} (pages not IN-USE: double/foreign free)\n",
+            addr,
+            addr + npages * PAGE_SIZE,
+            order
+        );
+        for &c in s.as_bytes() {
+            gput(c);
+        }
+    }
+}
+
 
 /// Block metadata (stored separately, not mixed with user data).
 /// `pub(super)`: the audited unsafe file's INV-MM-14 edges hand out
@@ -562,9 +704,28 @@ impl BuddyAllocator {
     fn alloc_blocks(&self, order: usize) -> *mut u8 {
         // Search starting from specified order
         for mut current_order in order..=MAX_ORDER {
+            // childhang IN-USE guard: re-read the head after retiring a
+            // colliding block so the same order keeps serving clean ones.
+            loop {
             let list_head = self.free_lists[current_order].load(Ordering::Acquire);
 
             if list_head != EMPTY_LIST && list_head < MAX_PAGES {
+                // IN-USE guard (alloc arm): a block whose pages are still
+                // marked handed-out must never be given a second owner.
+                // The colliding block is retired from its free list (a
+                // bounded, LOUD leak) and the handoff named; the search
+                // continues with the next block of this order.
+                let block_pages = 1usize << current_order;
+                if guard_range_in_use(list_head, block_pages) {
+                    self.remove_from_free_list(list_head, current_order);
+                    guard_note_collide(
+                        self.page_idx_to_addr(list_head),
+                        list_head,
+                        block_pages,
+                        current_order,
+                    );
+                    continue;
+                }
                 // Found free block
                 self.remove_from_free_list(list_head, current_order);
 
@@ -598,6 +759,8 @@ impl BuddyAllocator {
 
                 // Ensure final block is marked as allocated
                 self.init_block(page_idx, order, false);
+                // IN-USE guard (alloc arm): publish the handoff.
+                guard_range_set(page_idx, 1usize << order);
                 NET_PAGES[order].fetch_add(1usize << order, Ordering::Relaxed);
 
                 let addr = self.page_idx_to_addr(page_idx);
@@ -619,6 +782,9 @@ impl BuddyAllocator {
                     crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE); // R18-1 double-handoff
                 }
                 return addr as *mut u8;
+            }
+            // This order is exhausted (empty list) — try the next order.
+            break;
             }
         }
 
@@ -644,6 +810,18 @@ impl BuddyAllocator {
         // R17-A3: the free arm consults the per-page bitmap (exact for
         // aliased interior pages too), the order arm the `order` byte
         // (leaders exact, interiors filled by fill_interior_order).
+        // IN-USE guard (free arm): every page of the block must be marked
+        // handed-out. A clear bit = a double free or a foreign free (the
+        // caller is freeing memory it was never given at this range) —
+        // refuse before the tripwire check and leave the pages untouched.
+        {
+            let block_pages = 1usize << order;
+            if !guard_range_in_use(page_idx, block_pages) {
+                guard_note_refuse(addr, block_pages, order);
+                return;
+            }
+            guard_range_clear(page_idx, block_pages);
+        }
         {
             let meta = self.meta.get(page_idx);
             if self.page_is_free(page_idx) || meta.order != order as u8 {

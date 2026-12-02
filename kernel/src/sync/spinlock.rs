@@ -747,7 +747,7 @@ impl RawSpinlock {
         // state/remote preempt + bounded symbolized kernel-stack scan —
         // the only observer that sees an IF=0-frozen holder, whose own
         // tick and the REMOTE-BT IPI servicing above are both dead),
-        // the all-CPU stack twin, pstore staging and the spinpanic=1
+        // the all-CPU stack twin, pstore staging and the enable_debug_dlspin_panic
         // escalation. Cold path (100M spin boundary), lock-free and
         // allocation-free; the module's registry caps it at one bundle
         // per wedged lock per boot.

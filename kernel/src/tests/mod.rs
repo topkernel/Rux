@@ -403,6 +403,8 @@ pub mod syscall_time;
 #[cfg(feature = "unit-test")]
 pub mod timer_wheel;
 #[cfg(feature = "unit-test")]
+pub mod timer_wheel_drives;
+#[cfg(feature = "unit-test")]
 pub mod syscall_network;
 #[cfg(feature = "unit-test")]
 pub mod syscall_sched;
@@ -764,6 +766,10 @@ pub fn run_all_tests() {
 
     test_group_start("timer-wheel");
     timer_wheel::test_timer_wheel();
+
+    // Timer-wheel map drives (kernel/src/tests/timer_wheel_drives.rs):
+    // add/snapshot/delete/exactly-once over the wheel's own bookkeeping.
+    timer_wheel_drives::test_timer_wheel_drives();
 
     test_group_start("syscall_network");
     syscall_network::test_syscall_network();

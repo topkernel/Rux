@@ -1135,6 +1135,19 @@ pub extern "C" fn asm_schedule() {
 
 #[no_mangle]
 pub extern "C" fn schedule_tail(_prev: *mut Task) {
+    // resume-hunt: EXECUTION-TRUTH disarm (newborn/kthread first
+    // instructions). This frame IS the affirmed pick's delivery — the
+    // switch chain restored these registers and the ret landed here.
+    // Clearing the per-task arm word here (vs. waiting for any later
+    // switch on the picking CPU, which is what blunted the per-CPU
+    // PENDING_RESUME evidence) is what makes a stuck arm word mean
+    // "ret_from_fork never ran".
+    {
+        let cur = crate::sched::current();
+        if let Some(c) = cur {
+            c.resume_arm_clear();
+        }
+    }
     // forkprof: first Rust code in the newborn's frame — splits the
     // switch machinery (context_switch entry -> here) from the
     // return-to-user tail (here -> first syscall entry).

@@ -61,7 +61,7 @@ pub fn tick(current: u64) {
         // inject a single bad free_bits bit under the heap lock, expect
         // the audit to flag it, restore, expect clean. All before any
         // real scan — the boot either proves its tripwire or says so.
-        if crate::cmdline::get_param("metawatch-selftest").is_some() {
+        if crate::config::DEBUG_METAWATCH_SELFTEST {
             if buddy_allocator::buddy_meta_selftest() {
                 crate::pr_err!(
                     "METAWATCH-SELFTEST PASS: injected free_bits bit flagged (BitmapClearListed) and restored, re-audit clean"

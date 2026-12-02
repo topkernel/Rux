@@ -1,0 +1,11 @@
+# Drill build: the synthetic hard-lockup wedge (kernel/configs/
+# drill-hardlockup.toml). Selected by `make build DRILL=hardlockup`.
+#
+# One CPU spins with IF=0 for 90 s (debug/hardlockup.rs drill_hog_fn);
+# the NMI watchdog must splat it with the full register set. A drill
+# boot is ALWAYS an explicit build — this key never arms in the debug
+# profile (reference discipline: self-test injectors are CONFIG options
+# with default n).
+
+[features]
+enable_debug_drill_hardlockup = true

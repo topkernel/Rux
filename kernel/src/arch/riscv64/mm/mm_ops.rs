@@ -201,13 +201,21 @@ impl MmStruct {
                     && !hint_heap_conflict;
                 let mut use_hint = false;
                 if hint_ok {
-                    let test_vma = Vma::new(
-                        PageVirtAddr::new(hint),
-                        PageVirtAddr::new(hint + aligned_size),
-                        flags,
-                    );
-                    let has_vma_conflict =
-                        vma_mgr.iter().any(|v| v.overlaps(&test_vma));
+                    // Stack guard gap (reference vm_start_gap): the same
+                    // 1 MiB effective-start extension as find_free_area —
+                    // a hinted placement may not land within the gap below
+                    // a GROWSDOWN stack VMA either.
+                    const HINT_STACK_GUARD_GAP: usize = 0x10_0000;
+                    let hint_end = hint + aligned_size;
+                    let has_vma_conflict = vma_mgr.iter().any(|v| {
+                        let v_start = if v.flags().contains(VmaFlags::GROWSDOWN) {
+                            v.start().as_usize().saturating_sub(HINT_STACK_GUARD_GAP)
+                        } else {
+                            v.start().as_usize()
+                        };
+                        let v_end = v.end().as_usize();
+                        hint < v_end && v_start < hint_end
+                    });
                     use_hint = !has_vma_conflict;
                 }
                 if use_hint {
@@ -327,8 +335,22 @@ impl MmStruct {
         let mut search_start = MMAP_START;
         let search_end = MMAP_END.min(USER_END - aligned_size);
 
+        // Stack guard gap (reference vm_start_gap): a GROWSDOWN stack VMA's
+        // EFFECTIVE start extends 1 MiB below its mapped start, so kernel-
+        // chosen placements (mmap without a hint, mremap moves) never land
+        // within the gap below the stack. The documented "no guard-gap
+        // model" divergence above is closed here — the mremap MAYMOVE
+        // corruption of the caller's stack (kselftest boot 2026-11-30:
+        // main's saved s0 zeroed, user-mode segfault at the next CHECK
+        // print) was exactly a placement inside that gap.
+        const STACK_GUARD_GAP: usize = 0x10_0000; // 1 MiB, reference gap value
+
         for vma in vma_mgr.iter() {
-            let vma_start = vma.start().as_usize();
+            let vma_start = if vma.flags().contains(VmaFlags::GROWSDOWN) {
+                vma.start().as_usize().saturating_sub(STACK_GUARD_GAP)
+            } else {
+                vma.start().as_usize()
+            };
 
             if vma_start > search_start {
                 let gap_size = vma_start - search_start;

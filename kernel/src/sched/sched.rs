@@ -1320,6 +1320,19 @@ static SWITCHING_OUT_JIF: [core::sync::atomic::AtomicU64; MAX_CPUS] =
 /// generous by three orders of magnitude).
 const SWITCHING_OUT_STALE_JIF: u64 = 50;
 
+/// resume-hunt: raw birth stamp of CPU c's SWITCHING_OUT marker (for
+/// the kill-time CHBRACKET ownership truth). None when the marker is
+/// clear.
+pub fn switching_out_jif_of(c: usize) -> Option<u64> {
+    if c < MAX_CPUS {
+        let v = SWITCHING_OUT_JIF[c].load(core::sync::atomic::Ordering::Acquire);
+        if v != 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// R63: whether `task` is the prev of a context switch in flight on any
 /// CPU. Called with the GRQ lock held (same discipline as the R49
 /// current-slot scan).
@@ -1773,6 +1786,231 @@ fn pending_resume_watchdog() {
     }
 }
 
+// resume-hunt (fork-child resume-loss, 2026-12-02): the pending-resume
+// watchdog above CANNOT see the surviving face. Its slot is per-CPU and
+// is cleared at the __schedule incoming tail / schedule_tail / abort of
+// whichever task resumes next on that CPU — an unrelated later switch
+// erases the evidence of one specific child's undelivered resume
+// (prodhunt2: PENDING-RESUME-STUCK never fired in any hang boot). The
+// per-task execution-truth word (Task::ti_resume_arm) survives that
+// churn: ARMED at the affirm site (x86_switch_publish), DISARMED only at
+// the task's own first instructions (schedule_tail / the resumed
+// __schedule tail / x86_switch_abort). A task still armed seconds later
+// = the switch chain committed to its resume and the delivery never
+// happened — the loss window is isolated between those two probes.
+//
+// This watchdog walks the pid hash at the same 1 Hz cadence and reports
+// any task whose arm word has been set for > 2 s ACROSS TWO consecutive
+// sweeps (the two-sighting rule rides out a starved vCPU whose
+// ret_from_fork is merely late to disarm — KVM preemption can delay a
+// live delivery past one sweep; two sightings 1 s apart cannot be a
+// live path). Report-only — the crime scene is left intact for the
+// kill-time CHBRACKET dump. Budget 4 lines/boot.
+fn resume_arm_watchdog() {
+    static RAW_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static SIGHTING_JIF: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static SIGHTING_KEY: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    static BW_TICKS: [core::sync::atomic::AtomicU64; 4] =
+        [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+    // bench-pid sighting counter for the RAWSWEEP-ALIVE heartbeat: if
+    // the walk never sees the bench tasks, the heartbeat says so (the
+    // try-walk's skipped buckets / the pid hash are then the suspects,
+    // not the BENCHWATCH gating).
+    static SEEN_BENCH: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+    // 1 Hz system-wide gate: the idle loop passes here on every tick
+    // wake; one CAS makes one CPU the sweeper per second.
+    static LAST_SWEEP: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    {
+        let j = crate::drivers::timer::get_jiffies();
+        let last = LAST_SWEEP.load(core::sync::atomic::Ordering::Acquire);
+        if j.wrapping_sub(last) < crate::config::KERNEL_HZ as u64 {
+            return;
+        }
+        if LAST_SWEEP
+            .compare_exchange(last, j, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+    }
+    // Heartbeat (first 60 sweeps = the whole campaign boot): proves the
+    // sweep itself is alive and whether it ever saw a bench pid.
+    {
+        static ALIVE_N: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        let n = ALIVE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n < 60 {
+            use crate::console::putchar_no_lock as ap;
+            let mut s = alloc::string::String::new();
+            use core::fmt::Write;
+            let _ = write!(
+                s,
+                "RAWSWEEP-ALIVE j={} cpu={} seen_bench={}\n",
+                crate::drivers::timer::get_jiffies(),
+                crate::arch::cpu_id(),
+                SEEN_BENCH.load(core::sync::atomic::Ordering::Relaxed)
+            );
+            for &c in s.as_bytes() {
+                ap(c);
+            }
+        }
+    }
+    if RAW_N.load(core::sync::atomic::Ordering::Relaxed) >= 4 {
+        return;
+    }
+    let now = crate::drivers::timer::get_jiffies();
+    crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
+        let ts = crate::sched::edges::task_shared(t as *const Task as *mut Task);
+        let bpid = ts.pid();
+        let mut bl = *ts.comm();
+        if bl[15] != 0 {
+            bl[15] = 0;
+        }
+        let bench = bpid >= 306
+            && bpid <= 320
+            && core::str::from_utf8(&bl).unwrap_or("?").starts_with("lat_");
+        if bench {
+            SEEN_BENCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        if RAW_N.load(core::sync::atomic::Ordering::Relaxed) >= 4 {
+            return;
+        }
+        // resume-hunt BENCHWATCH: positive 1 Hz witness for the bench
+        // pids — the WC/SC census only prints ON syscall activity, so a
+        // task whose syscall stream stopped is evidenced only by
+        // ABSENCE. This line names the frozen state every second with
+        // the exec-clock DELTA (charged by scheduler_tick for genuinely
+        // executing tasks — frozen = not executing, advancing = a live
+        // spin), the stale trap frame's syscall, and the
+        // execution-truth arm word. Budget 40 lines/boot.
+        if bench {
+            static BW_N: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            // PER-PID slots (keyed pid%16): a single-key slot churns
+            // between 306/309/310 within one sweep (the walk visits all
+            // of them) and the delta never matures — the exact bug class
+            // the merged WC/SC census died of.
+            static BW_J: [core::sync::atomic::AtomicU64; 16] =
+                [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+            static BW_EXEC: [core::sync::atomic::AtomicU64; 16] =
+                [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+            let slot = (bpid % 16) as usize;
+            let exec = ts
+                .sched_entity()
+                .sum_exec_runtime
+                .load(core::sync::atomic::Ordering::Relaxed);
+            let pj = BW_J[slot].load(core::sync::atomic::Ordering::Relaxed);
+            let pex = BW_EXEC[slot].load(core::sync::atomic::Ordering::Relaxed);
+            BW_J[slot].store(now, core::sync::atomic::Ordering::Relaxed);
+            BW_EXEC[slot].store(exec, core::sync::atomic::Ordering::Relaxed);
+            if pj != 0 && BW_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
+                let armw = ts.resume_arm_word();
+                let mut ticks_line = alloc::string::String::new();
+                for c in 0..crate::config::MAX_CPUS.min(4) {
+                    let tc = crate::fs::procfs::interrupts::timer_count(c);
+                    let pt = BW_TICKS[c].swap(tc, core::sync::atomic::Ordering::Relaxed);
+                    use core::fmt::Write as _;
+                    let _ = write!(ticks_line, " t{}={}", c, tc.wrapping_sub(pt));
+                }
+                let mut s = alloc::string::String::new();
+                use core::fmt::Write;
+                let _ = write!(
+                    s,
+                    "BENCHWATCH pid={} j={} state={:#x} on_cpu={} ti_cpu={} pk={} claim={} arm={:#x} dexec={} lastsys={}{}\n",
+                    bpid,
+                    now,
+                    ts.state().bits(),
+                    ts.on_cpu() as u8,
+                    ts.ti_cpu(),
+                    ts.pick_state(),
+                    ts.running_on_cpu.load(core::sync::atomic::Ordering::Relaxed),
+                    armw,
+                    exec.wrapping_sub(pex),
+                    ts.last_syscall_nr.load(core::sync::atomic::Ordering::Relaxed),
+                    ticks_line,
+                );
+                use crate::console::putchar_no_lock as bwput;
+                for &c in s.as_bytes() {
+                    bwput(c);
+                }
+            }
+        }
+        // resume-hunt: per-task resume-delivery watchdog.
+        if bpid == 0 || bpid == TASK_POISON {
+            return;
+        }
+        let arm = ts.resume_arm_word();
+        if (arm >> 48) != crate::process::task::Task::RESUME_ARM_MAGIC {
+            return;
+        }
+        let born = arm & 0xFFFF_FFFF_FFFF;
+        let age = now.wrapping_sub(born);
+        if age < 2 * (crate::config::KERNEL_HZ as u64) {
+            return;
+        }
+        // Two-sighting rule: the same task must have been seen armed on
+        // a previous sweep at least 1 s ago.
+        let key = (t as *const Task as *mut Task) as usize;
+        let prev_key = SIGHTING_KEY.swap(key, core::sync::atomic::Ordering::Relaxed);
+        let prev_jif = SIGHTING_JIF.swap(now, core::sync::atomic::Ordering::Relaxed);
+        if prev_key != key
+            || now.wrapping_sub(prev_jif) < crate::config::KERNEL_HZ as u64
+        {
+            return;
+        }
+        let pk = ts.pick_state();
+        let oncpu = ts.on_cpu() as u8;
+        let claim = ts.running_on_cpu.load(core::sync::atomic::Ordering::Relaxed);
+        let st = ts.state().bits();
+        let exec = ts
+            .sched_entity()
+            .sum_exec_runtime
+            .load(core::sync::atomic::Ordering::Relaxed);
+        let mut comm = *ts.comm();
+        if comm[15] != 0 {
+            comm[15] = 0;
+        }
+        let retaddr = {
+            #[cfg(feature = "x86_64")]
+            {
+                ts.thread.callee.ret_addr as u64
+            }
+            #[cfg(not(feature = "x86_64"))]
+            {
+                ts.thread.ra as u64
+            }
+        };
+        if RAW_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 4 {
+            return;
+        }
+        // Raw console (the idle loop takes no locks here; putchar_no_lock
+        // is lock-free — same discipline as the pending-resume watchdog).
+        use crate::console::putchar_no_lock as rawput;
+        let mut s = alloc::string::String::new();
+        use core::fmt::Write;
+        let _ = write!(
+            s,
+            "RESUME-DELIVERY-LOST pid={} comm='{}' arm_age_jif={} pk={} on_cpu={} claim={} state={:#x} exec={:#x} retaddr={:#x}\n",
+            bpid,
+            core::str::from_utf8(&comm).unwrap_or("?"),
+            age,
+            pk,
+            oncpu,
+            claim,
+            st,
+            exec,
+            retaddr
+        );
+        for &c in s.as_bytes() {
+            rawput(c);
+        }
+    });
+}
+
 /// Rate-limited report that a qword release was gated by
 /// [`switch_owner_maybe_live`] — the heal side deferred, the owning cpu
 /// is expected to complete its own switch (or die past the bar, at which
@@ -1968,6 +2206,30 @@ pub static SLOT_WRITER_TASK: [core::sync::atomic::AtomicU64; MAX_CPUS] =
 #[inline]
 fn slot_tag_write(cpu: usize, tag: u32, task: *mut Task) {
     if cpu < MAX_CPUS {
+        SLOT_WRITER[cpu].store(tag, core::sync::atomic::Ordering::Relaxed);
+        SLOT_WRITER_TASK[cpu].store(task as u64, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// resume-hunt (the fork-child freeze root cause): the identity is
+/// TWO storages — the arch slot (PER_CPU[cpu].current_task, read by
+/// get_thread_id()/current()/every userspace identity derivation) and
+/// the sched-layer slot (PerCpuState.current, read by the scheduler's
+/// bookkeeping). The heal/repair writers updated ONLY the sched slot,
+/// so the two desynced: a cpu whose sched slot was healed to idle kept
+/// presenting the STALE task through current() — scheduler_tick charged
+/// the stale task (dexec ~1s/s for a task that never ran), __schedule
+/// derived prev from the stale tp and the `next == prev` repick fast
+/// path then skipped the context switch forever ("prev never stopped
+/// running" — false: the idle loop was physically executing) — the
+/// linked worker was never resumed: the fork-child freeze, RUNNING
+/// on_cpu=true pk=LIVE, exactly the P0 face. Fix: ONE publish writes
+/// BOTH slots, at every writer. The arch slot is the identity userspace
+/// sees; the sched slot is the bookkeeping mirror.
+#[inline]
+fn publish_cpu_identity(cpu: usize, tag: u32, task: *mut Task) {
+    if cpu < MAX_CPUS {
+        crate::arch::smp::set_current_task_ptr_at(cpu, task as u64);
         SLOT_WRITER[cpu].store(tag, core::sync::atomic::Ordering::Relaxed);
         SLOT_WRITER_TASK[cpu].store(task as u64, core::sync::atomic::Ordering::Relaxed);
     }
@@ -2868,11 +3130,14 @@ pub fn init_secondary(cpu_id: usize) {
 pub fn init() {
     let boot_cpu = crate::arch::cpu_id() as u64 as usize;
 
-    // grq-lock-1st: arm the wedge injection when the diagnostic build is
-    // asked for it (`grqwedge=1`). The injection itself is compile-time
-    // gated; the arming is a one-shot cmdline read at init.
+    // grq-lock-1st: arm the wedge injection when the drill build asks
+    // for it. The injection is compile-time gated (dfx-grq-wedge Cargo
+    // feature); the arming is the enable_debug_grq_wedge config key —
+    // flipped only by kernel/configs/drill-grq.toml (an explicit
+    // DRILL=grq build; the grqwedge= boot flag is gone, user directive
+    // 2026-12-01). DEBUG=1 compiles the code but does NOT arm it.
     #[cfg(feature = "dfx-grq-wedge")]
-    if crate::cmdline::get_param("grqwedge").as_deref() == Some("1") {
+    if crate::config::DEBUG_GRQ_WEDGE {
         grq_wedge_arm();
     }
 
@@ -4175,7 +4440,7 @@ fn __schedule() {
             // is harvestable through wake_up_enqueue's phantom path.
             this_cpu_mut().current = tp;
             prev = tp;
-            slot_tag_write(cpu_id, SLOT_W_R56D, tp);
+            publish_cpu_identity(cpu_id, SLOT_W_R56D, tp);
             // r11: the lying name's generation (if any was in flight) is
             // superseded by this resync.
             pick_gen_supersede(cpu_id, tp);
@@ -4612,6 +4877,16 @@ fn __schedule() {
         // grq-lock-1st: the holder-naming rig's checkpoint (publish).
         grq_site_mark_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_PUBLISH));
     this_cpu_mut().current = next;
+    // resume-hunt: the pick-time publish now pairs the arch identity
+    // slot with the sched slot. Before this, the arch slot moved only
+    // at the switch-in (x86_switch_publish) — a pick whose switch-in
+    // never materialized left the arch slot at the PREVIOUS task while
+    // the sched slot named the pick, and every current()-derivation on
+    // this CPU (fdtable, pid, exec charging) acted on the stale task
+    // until the next successful switch-in.
+    if cpu_id < MAX_CPUS && !next.is_null() {
+        crate::arch::smp::set_current_task_ptr_at(cpu_id, next as u64);
+    }
     if switching {
         crate::sched::sched::ww_record(next, WW_EV_PICK_PUB);
     }
@@ -6323,6 +6598,26 @@ pub fn wake_up_enqueue_opt(
         if crate::sched::edges::task_shared(task).pid() == 0 {
             return false;
         }
+        // Reference try_to_wake_up discipline (the ttwu-exit race guard):
+        // a target with PF_EXITING set is never woken — its park state
+        // belongs to its own exit path and every external wake of it is
+        // stale. In-tree this screens the mid-exit window where the
+        // exiting task's state still reads RUNNING (the terminal-desched
+        // retry family): without the screen the R46 arm below heals and
+        // links it, and its next pick resumes a Task whose kernel stack
+        // the deferred-free path may already have handed back — the K1
+        // container. Captured live (16-way monkey, serial-8): R46 healed
+        // pid=302 right after two ORPHAN-WATCH-LIVECLAIM sightings, the
+        // pick crossed into the CPU-1 idle stack region (heal record
+        // thread.sp 0x...fee0 vs death sp 0x...fdb0), PID 0 died at
+        // epc=0x68. The relink sweep already screens PF_EXITING; this
+        // closes the wake-path twin.
+        if crate::sched::edges::task_shared(task).ti_flags()
+            & crate::process::task::task_flags::TaskFlags::PF_EXITING.bits()
+            != 0
+        {
+            return false;
+        }
         if !(st.is_sleeping() || st.contains(TaskState::STOPPED)) {
             // RUNNING (woken elsewhere / never slept), ZOMBIE, or DEAD —
             // the wake is stale or redundant; drop it. (Freed-page poison
@@ -6414,8 +6709,7 @@ pub fn wake_up_enqueue_opt(
                     } else {
                         let idle_task = cpu_state(c).idle;
                         if !idle_task.is_null() && idle_task != task {
-                            cpu_state_mut(c).current = idle_task;
-                            slot_tag_write(c, SLOT_W_R56C, idle_task);
+                            publish_cpu_identity(c, SLOT_W_R56C, idle_task);
                             // r11: the healed-away pick never reached its
                             // switch — supersede its generation.
                             pick_gen_supersede(c, idle_task);
@@ -8259,6 +8553,15 @@ pub fn scheduler_tick() {
     // cannot self-report (they are parked IN the allocator, printing
     // allocates). See debug/allocwatch.rs.
     crate::debug::allocwatch::tick_check();
+    // resume-hunt: the per-task resume-delivery watchdog + the bench
+    // BENCHWATCH witness ride the tick (1 Hz self-gated). The idle-loop
+    // placement starves exactly when it is needed: a busy vCPU (the
+    // frozen bench child spinning) never lets its idle loop iterate, so
+    // the sweep only ever fired in the first second of the boot. The
+    // walk is pid-hash try-locks only (no GRQ — the tick head runs
+    // GRQ-free; the try-locks cannot block) — same order as the
+    // existing GRQ→bucket users.
+    resume_arm_watchdog();
 
     // OH-launcher wall (2026-10-31): CLAIM-SWEEP — position-independent
     // stale-claim heal. The pick-side STALE-CLAIM-RESET only reaches a
@@ -9855,8 +10158,7 @@ pub fn harvest_relink(task: *mut Task) -> bool {
                     if cpu_state(c).current == task {
                         let idle_task = cpu_state(c).idle;
                         if !idle_task.is_null() && idle_task != task {
-                            cpu_state_mut(c).current = idle_task;
-                            slot_tag_write(c, SLOT_W_STEAL, idle_task);
+                            publish_cpu_identity(c, SLOT_W_STEAL, idle_task);
                             // r11: the revoked pick's generation is
                             // superseded (the aborted switch-in's
                             // republish would supersede again — harmless).
@@ -10467,14 +10769,12 @@ pub fn idle_heal_own_slot(cpu: usize) -> *mut Task {
         // page is at its last refcount (exiting), still rewrite the
         // stale name but do not hand a dead page to the wake path.
         if !crate::process::task::Task::try_pin(curr) {
-            cpu_state_mut(cpu).current = idle_task;
-            slot_tag_write(cpu, SLOT_W_IDLE_HEAL, idle_task);
+            publish_cpu_identity(cpu, SLOT_W_IDLE_HEAL, idle_task);
             // r11: the provably-stale name's generation is superseded.
             pick_gen_supersede(cpu, idle_task);
             return core::ptr::null_mut();
         }
-        cpu_state_mut(cpu).current = idle_task;
-        slot_tag_write(cpu, SLOT_W_IDLE_HEAL, idle_task);
+        publish_cpu_identity(cpu, SLOT_W_IDLE_HEAL, idle_task);
         pick_gen_supersede(cpu, idle_task);
         // r-strand (lat_fs conviction round, 2026-11-19): the victim may
         // be CURRENT on ANOTHER cpu — a task is named by exactly one
@@ -10771,10 +11071,24 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
                     let q_claim = (q >> 32) as i32;
                     if q_oncpu || q_claim != -1 {
                         if switch_owner_maybe_live(task) {
+                            // K1-b (2026-12-02, 16-way monkey serial panics):
+                            // this arm previously gated ONLY the release and
+                            // fell through to the insert below — the sweep
+                            // LINKED a task whose owner may still be
+                            // mid-switch toward it, the exact move the R87P
+                            // write-up forbids ("the qword clear handed the
+                            // task to a second CPU on the switcher's live
+                            // stack"). A second resume tears the first
+                            // instance's live frames (captured twice:
+                            // epc=ra=0x02ffffff_8044ad28 / _804a756c, a
+                            // saved-ra slot torn between two writers on one
+                            // stack, death right after PHANTOM-RELINK).
+                            // Defer the WHOLE rescue: the next 1 Hz round
+                            // re-adjudicates with fresh marker/claim data.
                             report_release_gated(task, "switchin-dead");
-                        } else {
-                            crate::sched::edges::task_shared(task).release_pick_ownership();
+                            continue;
                         }
+                        crate::sched::edges::task_shared(task).release_pick_ownership();
                     }
                 }
                 if linked {
@@ -10875,6 +11189,63 @@ pub fn relink_unlinked_running_phantoms() -> u32 {
                         }
                     }
                     continue;
+                }
+                // K1-b aging (2026-12-02): {RUNNING, unlinked, slotless,
+                // qword clear} is unproducible by the scheduler itself, but
+                // a LIVE task TRANSITS the shape — a heal links it, it runs,
+                // its own schedule() re-parks it — and the panic captures
+                // show the same pid re-forming the shape at jiffy cadence
+                // (R46-RUNNING-PHANTOM healed at jif 237/240/241/243, then
+                // PHANTOM-RELINK, then the torn-frame death). Enqueue only
+                // on a SECOND consecutive sighting with the exec clock
+                // frozen since the first: a task that executed between
+                // sweeps advances sum_exec_runtime and is deferred again.
+                // A never-ran candidate (exec == 0) is never confirmed —
+                // frozen-at-zero is vacuous evidence (the orphan-watch
+                // never-ran exemption); its own wake path owns it.
+                {
+                    static AGE_PID: [core::sync::atomic::AtomicU32; 16] =
+                        [const { core::sync::atomic::AtomicU32::new(0) }; 16];
+                    static AGE_EXEC: [core::sync::atomic::AtomicU64; 16] =
+                        [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+                    let pid_now = tk.pid();
+                    let exec_now = tk
+                        .sched_entity()
+                        .sum_exec_runtime
+                        .load(core::sync::atomic::Ordering::Relaxed);
+                    let mut slot: Option<usize> = None;
+                    for (i, s) in AGE_PID.iter().enumerate() {
+                        let v = s.load(core::sync::atomic::Ordering::Acquire);
+                        if v == pid_now {
+                            slot = Some(i);
+                            break;
+                        }
+                        if v == 0 && slot.is_none() {
+                            slot = Some(i);
+                        }
+                    }
+                    let mut confirmed = false;
+                    if let Some(i) = slot {
+                        let s = &AGE_PID[i];
+                        if s.load(core::sync::atomic::Ordering::Acquire) != pid_now {
+                            // First sight: record and defer to the next round.
+                            s.store(pid_now, core::sync::atomic::Ordering::Release);
+                            AGE_EXEC[i].store(exec_now, core::sync::atomic::Ordering::Release);
+                        } else {
+                            let prev = AGE_EXEC[i].load(core::sync::atomic::Ordering::Acquire);
+                            confirmed = exec_now != 0 && prev == exec_now;
+                            AGE_EXEC[i].store(exec_now, core::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    if !confirmed {
+                        continue;
+                    }
+                    // Confirmed contextless corpse: retire the aging slot so
+                    // a future re-forming phantom starts a fresh window.
+                    if let Some(i) = slot {
+                        AGE_PID[i].store(0, core::sync::atomic::Ordering::Release);
+                        AGE_EXEC[i].store(0, core::sync::atomic::Ordering::Release);
+                    }
                 }
                 // Same insert pair as wake_up_enqueue_opt: plain insert,
                 // then the R41 stale-flag heal if the insert refused.
@@ -11012,6 +11383,18 @@ pub fn cpu_idle_loop() -> ! {
         // tuned for x86 timing, the harvest stays riscv64-only; R56c
         // (lying-slot heal, refused unless idle-marked and unlinked) and
         // R56d (own-slot resync) remain active on both arches.
+        // resume-hunt: the per-task execution-truth watchdog (and the
+        // bench-pid BENCHWITch witness) runs from the idle loop on ALL
+        // arches. It lived inside harvest_orphan_tasks, which is
+        // riscv64-only (the x86-scribble4 gate below) — so on x86 the
+        // 1 Hz sweep never ran at all: prodhunt2's PENDING-RESUME-STUCK
+        // was structurally dead on the x86 rig, not just churn-blinded,
+        // and every "watchdog never fired" conclusion from those
+        // campaigns is void. This watchdog takes no GRQ (pid-hash
+        // try-locks only, same as the harvest's walk) and 1 Hz gates
+        // itself; keep it OUTSIDE the riscv64 cfg.
+        resume_arm_watchdog();
+
         #[cfg(feature = "riscv64")]
         {
             harvest_orphan_tasks(cpu_id);
