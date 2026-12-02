@@ -3375,10 +3375,13 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
         // falls back to the 10ms re-check slice instead of growing the
         // Vec inside the lock.
         const EPOLL_WIRE_CAP: usize = 512;
+        // (file, poll mask, EPOLLET snapshot, report mask = interest set
+        // | EPOLLERR | EPOLLHUP — the scan's delivery condition).
         let mut watched: alloc::vec::Vec<(
             alloc::sync::Arc<crate::fs::File>,
             u16,
             core::option::Option<u32>,
+            u32,
         )> = alloc::vec::Vec::with_capacity(EPOLL_WIRE_CAP);
         loop {
         let mut entries = epoll.entries.lock();
@@ -3563,6 +3566,23 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 if revents & POLLERR != 0 { ep_events |= EPOLLERR; }
                 if revents & POLLHUP != 0 { ep_events |= EPOLLHUP; }
 
+                // Linux always reports EPOLLERR/EPOLLHUP even when the
+                // registration did not subscribe to them — they are not
+                // maskable. Only the I/O readiness bits honor entry.events.
+                let report_mask = entry.events | EPOLLERR | EPOLLHUP;
+                // The reference's ep_item_poll() masks the file's poll
+                // verdict with the registered interest set and the ready
+                // list walk skips a zero result (fs/eventpoll.c:
+                // "revents = ep_item_poll(epi, &pt, 1); if (!revents)
+                // continue;"). Readiness outside the interest set is not
+                // an event. The old code pushed it as an events == 0
+                // record: epoll_wait returned at once with an event no
+                // caller can act on, and a caller that ignores zero
+                // events spun at full speed.
+                if ep_events & report_mask == 0 {
+                    continue;
+                }
+
                 // EPOLLET (P2): edge-triggered registrations only report
                 // on a readiness TRANSITION. The readiness snapshot is
                 // the full converted event set (pre-mask): a repeated
@@ -3582,10 +3602,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     entry.oneshot_fired = true;
                 }
 
-                // Linux always reports EPOLLERR/EPOLLHUP even when the
-                // registration did not subscribe to them — they are not
-                // maskable. Only the I/O readiness bits honor entry.events.
-                let report_mask = entry.events | EPOLLERR | EPOLLHUP;
                 if crate::trace::EVENT_EPOLL_DELIVERY.armed() || crate::trace::EVENT_EPOLL_DELIVERY.armed() {
                     trace_fds.push((
                         entry.fd,
@@ -3817,6 +3833,12 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     cur = edges::list_next(cur);
                     match fdtable.get_file(entry.fd as usize) {
                         Some(f) if f.file_id == entry.file_id => {
+                            // A consumed EPOLLONESHOT delivers nothing until
+                            // re-armed (the scan skips it) — it must not
+                            // wake the waiter either.
+                            if entry.events & EPOLLONESHOT != 0 && entry.oneshot_fired {
+                                continue;
+                            }
                             let mut poll_mask: u16 = 0;
                             if entry.events & EPOLLIN != 0 { poll_mask |= POLLIN; }
                             if entry.events & EPOLLOUT != 0 { poll_mask |= POLLOUT; }
@@ -3825,6 +3847,7 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                             } else {
                                 None
                             };
+                            let report_mask = entry.events | EPOLLERR | EPOLLHUP;
                             if watched.len() >= EPOLL_WIRE_CAP {
                                 // Slice fallback (same contract as a dead
                                 // interest below): never grow under the
@@ -3832,7 +3855,7 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                                 wired = false;
                                 break;
                             }
-                            watched.push((f, poll_mask, et_last));
+                            watched.push((f, poll_mask, et_last, report_mask));
                         }
                         // Dead interest: the slice path (and the next scan's
                         // dead-fd purge) handles it.
@@ -3849,14 +3872,18 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     None => return 0, // no task context: cannot block
                 };
                 // Quick readiness re-check inside the wait round. Mirrors
-                // the scan's ET logic: an edge-triggered entry whose current
-                // readiness equals its last-reported snapshot contributes
-                // nothing (sleeping is correct — the scan would skip it).
+                // the scan's delivery condition exactly: readiness outside
+                // the interest set (report mask) is not an event, and an
+                // edge-triggered entry whose current readiness equals its
+                // last-reported snapshot contributes nothing. A re-check
+                // looser than the scan returned Woken with nothing to
+                // deliver, and the caller looped scan → re-check → scan
+                // without ever sleeping.
                 let quick_ready = || -> bool {
-                    for (f, mask, et_last) in watched.iter() {
+                    for (f, mask, et_last, report_mask) in watched.iter() {
                         // Central dispatch (D-6): capability fn or the
                         // always-ready fallback (same epoll mapping as
-                        // the old mask-echo — see the scan above).
+                        // the scan above).
                         let revents = f.poll_dispatch(*mask);
                         if revents == 0 {
                             continue;
@@ -3866,6 +3893,9 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                         if revents & (POLLOUT | POLLWRNORM) != 0 { ep_events |= EPOLLOUT; }
                         if revents & POLLERR != 0 { ep_events |= EPOLLERR; }
                         if revents & POLLHUP != 0 { ep_events |= EPOLLHUP; }
+                        if ep_events & *report_mask == 0 {
+                            continue; // readiness outside the interest set
+                        }
                         if let Some(last) = et_last {
                             if ep_events == *last {
                                 continue; // same ET edge — already reported
@@ -3876,7 +3906,7 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     false
                 };
                 match poll_event_wait_round(
-                    &watched.iter().map(|(f, _, _)| alloc::sync::Arc::clone(f))
+                    &watched.iter().map(|(f, _, _, _)| alloc::sync::Arc::clone(f))
                         .collect::<alloc::vec::Vec<_>>(),
                     current,
                     deadline_ns,

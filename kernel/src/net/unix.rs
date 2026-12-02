@@ -303,6 +303,12 @@ pub struct UnixSocket {
     /// on close/shutdown (wake_all — reference unix_release_sock /
     /// unix_shutdown).
     pub peer_wait: WaitQueueHead,
+    /// A sender is waiting for room on THIS socket's receive queue: set
+    /// by a refused send or a POLLOUT poller registration on the peer,
+    /// and re-checked by every drain (unix_peer_write_space — the
+    /// reference's sock_wfree -> unix_write_space wake of the sender).
+    /// Unset, the drain pays one relaxed load.
+    pub(crate) write_space_wanted: AtomicBool,
     /// Stored socket options (shared shape with the AF_INET layer)
     pub options: Spinlock<SocketOptions>,
     /// Creator's credentials — reported to the peer by SO_PEERCRED /
@@ -358,6 +364,7 @@ impl UnixSocket {
             err: ErrLatch::new(),
             wait_queue: WaitQueueHead::new(),
             peer_wait: WaitQueueHead::new(),
+            write_space_wanted: AtomicBool::new(false),
             options: Spinlock::new(SocketOptions::new()),
             creds: Spinlock::new(current_unix_cred()),
             file_id: AtomicU64::new(0),
@@ -546,8 +553,21 @@ impl UnixSocket {
                 }
                 match self.peer_arc() {
                     Some(peer) => {
-                        let cap = self.options.lock().sndbuf as usize;
-                        peer.queued_truesize() < cap
+                        // The reference's unix_writable() (af_unix.c):
+                        // state != TCP_LISTEN && (sk_wmem_alloc << 2) <=
+                        // sk_sndbuf — writable only while at most a quarter
+                        // of the send buffer is charged. With the stream
+                        // partial send in unix_send (a POLLOUT report is
+                        // always followed by a send(2) that copies > 0
+                        // bytes) the poll verdict and the send verdict
+                        // cannot disagree. The old test — peer queue
+                        // below sndbuf — reported POLLOUT while a segment
+                        // larger than the remaining room was refused as a
+                        // whole: dbus-daemon spun in epoll_wait → sendmsg
+                        // → EAGAIN on one CPU (x86 Ubuntu 2026-12-03).
+                        // sndbuf_m is the value the enqueue gate charges
+                        // against (the option's accounting value).
+                        !self.send_room_waiting()
                     }
                     // No peer link (listener/unconnected): send() would
                     // return ENOTCONN/EPIPE immediately — "ready".
@@ -558,6 +578,18 @@ impl UnixSocket {
             // target's queue is checked at send time; a dead target is an
             // immediate error).
             UnixKind::Dgram => true,
+        }
+    }
+
+    /// Is the peer's receive queue charged past the writable threshold
+    /// (the negation of unix_writable's test)? `cap` is sndbuf_m.
+    fn send_room_waiting(&self) -> bool {
+        match self.peer_arc() {
+            Some(peer) => {
+                let cap = self.sndbuf_m.load(Ordering::Relaxed) as usize;
+                peer.queued_truesize() << 2 > cap
+            }
+            None => false,
         }
     }
 
@@ -1207,6 +1239,7 @@ fn unix_recvmsg_user(
             // Record consumed: reference wakes the receive queue's
             // peer_wait ONCE per freed record (wq_has_sleeper-guarded).
             sock.peer_wait.wake_up_one();
+            unix_peer_write_space(sock);
             // Peer writability rose (EPOLLOUT edge — see unix_recv).
             if let Some(peer) = sock.peer_arc() {
                 let fid = peer.file_id.load(Ordering::Acquire);
@@ -1248,6 +1281,7 @@ fn unix_recvmsg_user(
                 // -> unix_write_space per consumed skb (nr_exclusive = 1) —
                 // ONE parked sender per freed segment off our peer_wait.
                 sock.peer_wait.wake_up_one();
+                unix_peer_write_space(sock);
                 // First-touch ancillary pickup (see unix_recv).
                 files.extend(seg.files.drain(..));
                 if cred.is_none() {
@@ -1875,8 +1909,12 @@ pub fn err_data_offset() -> usize {
         + crate::sync::spinlock::Spinlock::<i32>::data_offset()
 }
 
+/// Per-segment heap cost added on top of the payload (the queued
+/// UnixSeg plus its allocator slack) — Linux charges skb->truesize for
+/// the same reason.
+const SEG_OVERHEAD: usize = core::mem::size_of::<UnixSeg>() + 512;
+
 fn seg_charge(len: usize) -> usize {
-    const SEG_OVERHEAD: usize = core::mem::size_of::<UnixSeg>() + 512;
     len + SEG_OVERHEAD
 }
 
@@ -1901,6 +1939,36 @@ fn target_has_room(target: &Arc<UnixSocket>, len: usize, cap: usize) -> bool {
     }
     let queued = target.queued_truesize();
     queued == 0 || queued + seg_charge(len) <= cap
+}
+
+/// The reference's write-space wake for the SENDER after a receive-side
+/// drain: consume_skb -> sock_wfree -> sk_write_space = unix_write_space
+/// wakes the sender's poll waiters (EPOLLOUT) once it is writable again
+/// (af_unix.c). Rux's drains woke the parked sender (peer_wait, one per
+/// freed record) but never the sender's poll/epoll waiters, so a sender
+/// that slept in poll(POLLOUT) on a full peer queue stayed asleep until
+/// an unrelated event on its own socket. The queue has no poll keys, so
+/// a wake per freed record would also disturb POLLIN-only waiters (the
+/// reference filters by key); instead the sender flags its wait
+/// (`write_space_wanted`, set by a refused send or a POLLOUT poller
+/// registration) and the drain wakes the peer's waiters only when that
+/// flag is set and the peer is writable now.
+fn unix_peer_write_space(sock: &Arc<UnixSocket>) {
+    if !sock.write_space_wanted.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(peer) = sock.peer_arc() else {
+        return;
+    };
+    if !peer.send_ready() {
+        return;
+    }
+    sock.write_space_wanted.store(false, Ordering::Release);
+    peer.wait_queue.wake_up_all();
+    let fid = peer.file_id.load(Ordering::Acquire);
+    if fid != 0 {
+        crate::fs::event_notify::epoll_notify_file(fid);
+    }
 }
 
 /// Send one message (segment). `dest` overrides the connected destination
@@ -1931,6 +1999,9 @@ pub fn unix_send(
         return Err(-32); // EPIPE
     }
     let cap = sock.sndbuf_m.load(Ordering::Relaxed) as usize;
+    // Owned by the loop: a stream send may hand over a prefix of it
+    // (see the enqueue gate).
+    let mut data = data;
 
     // sc102 spin detector: a sender whose rip parks in the writev wrapper
     // while stime runs away (183-190 ticks, utime ~0) is LOOPING here —
@@ -2607,7 +2678,30 @@ pub fn unix_send(
             // leg-34: the running RecvQueue::charge replaces the
             // O(depth) walk that used to run here on every send.
             let queued: usize = q.charge;
-            if queued == 0 || queued + seg_charge(data.len()) <= cap {
+            // SOCK_STREAM partial write (the reference's
+            // unix_stream_sendmsg queues data skb by skb and returns the
+            // bytes copied so far; EAGAIN only when NOTHING could be
+            // queued). The whole-segment gate below stays for
+            // SOCK_SEQPACKET and SOCK_DGRAM (record semantics). The old
+            // all-or-nothing gate refused a stream segment larger than
+            // the remaining room while poll(2) still reported POLLOUT:
+            // a non-blocking sender told "writable" got EAGAIN on every
+            // retry. dbus-daemon spun in epoll_wait → sendmsg → EAGAIN
+            // on one CPU and the system bus served nobody (x86 Ubuntu
+            // 2026-12-03). The caller re-sends from the returned count.
+            let mut payload = core::mem::take(&mut data);
+            if matches!(sock.kind, UnixKind::Stream)
+                && queued != 0
+                && queued + seg_charge(payload.len()) > cap
+            {
+                let avail = cap.saturating_sub(queued + SEG_OVERHEAD);
+                if avail > 0 && avail < payload.len() {
+                    // A right-sized Vec: the oversized original is freed
+                    // here instead of riding on the queue until read.
+                    payload = payload[..avail].to_vec();
+                }
+            }
+            if queued == 0 || queued + seg_charge(payload.len()) <= cap {
                 // leg-34: Arc clone of the bind-time cache (refcount
                 // bump), not a per-segment String allocation.
                 let src = sock.src_arc.lock().clone();
@@ -2647,11 +2741,11 @@ pub fn unix_send(
                 {
                     cred = Some(current_unix_cred());
                 }
-                let charge = seg_charge(data.len());
+                let charge = seg_charge(payload.len());
                 q.charge += charge;
-                let sent_len = data.len();
+                let sent_len = payload.len();
                 q.segs.push_back(UnixSeg {
-                    data,
+                    data: payload,
                     files,
                     cred,
                     src,
@@ -2675,8 +2769,13 @@ pub fn unix_send(
                 }
                 return Ok(sent_len);
             }
+            // Not sent this round: the payload stays with the retry.
+            data = payload;
         }
 
+        // Room refused: flag the wait so the peer's next drain re-checks
+        // writability and wakes a poller (unix_peer_write_space).
+        target.write_space_wanted.store(true, Ordering::Release);
         if nonblock {
             return Err(-11); // EAGAIN
         }
@@ -2899,6 +2998,7 @@ pub fn unix_recv(
                 // reference's per-skb write_space wake on the sender's
                 // sk_sleep; one pass reports the same readiness with fewer
                 // spurious reader wakes).
+                unix_peer_write_space(sock);
                 for _ in 0..whole {
                     sock.peer_wait.wake_up_one();
                 }
@@ -2950,6 +3050,7 @@ pub fn unix_recv(
                 // wake_up_interruptible_sync_poll (nr_exclusive = 1) — ONE
                 // parked sender per freed record, wq_has_sleeper-guarded.
                 sock.peer_wait.wake_up_one();
+                unix_peer_write_space(sock);
                 // Peer writability rose (see the STREAM branch above).
                 if let Some(peer) = sock.peer_arc() {
                     let fid = peer.file_id.load(Ordering::Acquire);
@@ -3517,6 +3618,7 @@ fn unix_recv_stream_user(
             // unix_write_space per consumed skb (nr_exclusive = 1). ONE
             // parked sender per freed segment off our peer_wait.
             sock.peer_wait.wake_up_one();
+            unix_peer_write_space(sock);
             // First-touch ancillary pickup (mirror of the engine drain).
             if !anc_seen && (!seg.files.is_empty() || seg.cred.is_some()) {
                 anc_seen = true;
@@ -3713,6 +3815,15 @@ pub fn unix_poll_wait(file: &File, task: *mut crate::process::task::Task) -> boo
             socket
                 .wait_queue
                 .add(crate::process::wait::WaitQueueEntry::new(task, false));
+            // A poller registered while this socket has no room to send
+            // is waiting for the peer's drain: flag the peer so its next
+            // drain re-checks writability and wakes us (the reference's
+            // unix_write_space path; see unix_peer_write_space).
+            if socket.send_room_waiting() {
+                if let Some(peer) = socket.peer_arc() {
+                    peer.write_space_wanted.store(true, Ordering::Release);
+                }
+            }
             true
         }
         None => false,

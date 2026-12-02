@@ -219,6 +219,13 @@ pub enum PidFileKind {
     /// an in-syscall task, `-1 sp pc` when not in one, `running` when
     /// the task is on a CPU; the M44 fill).
     Syscall,
+    /// /proc/[pid]/statm — the memory-status triple-plus page counts
+    /// (fs/proc/task_mmu.c task_statm: `size resident shared text lib
+    /// data dt 0 0`).
+    Statm,
+    /// /proc/[pid]/root — symlink to the task's root directory
+    /// (proc_root_link).
+    Root,
 }
 
 /// ProcFS node type
@@ -474,8 +481,9 @@ impl ProcFSNode {
                 PidFileKind::Stack => pid::generate_stack(pid),
                 PidFileKind::Wchan => pid::generate_wchan(pid),
                 PidFileKind::Syscall => pid::generate_syscall(pid),
+                PidFileKind::Statm => pid::generate_statm(pid),
                 // Symlinks handled by get_link_target()
-                PidFileKind::Exe | PidFileKind::Cwd => Vec::new(),
+                PidFileKind::Exe | PidFileKind::Cwd | PidFileKind::Root => Vec::new(),
             };
             self.cached_size.store(content.len() as u64, Ordering::Relaxed);
             return content;
@@ -499,6 +507,7 @@ impl ProcFSNode {
             return match kind {
                 PidFileKind::Exe => pid::generate_exe_link(pid),
                 PidFileKind::Cwd => pid::generate_cwd_link(pid),
+                PidFileKind::Root => pid::generate_root_link(pid),
                 _ => Vec::new(),
             };
         }
@@ -1623,6 +1632,8 @@ fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
             b"stack" => PidFileKind::Stack,
             b"wchan" => PidFileKind::Wchan,
             b"syscall" => PidFileKind::Syscall,
+            b"statm" => PidFileKind::Statm,
+            b"root" => PidFileKind::Root,
             _ => {
                 // /proc/[pid]/fd — the fd subdirectory (review 5.7: used to
                 // exist only behind a syscall-layer string special case, so
@@ -1765,10 +1776,23 @@ fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     }
 
     // Synthetic fd-link symlink (/proc/[pid]/fd/N): stat as a symlink.
+    // The ns/attr/task offsets sit inside the fd-link numeric range
+    // (300..1324); they must not be taken for a descriptor link — the
+    // test used to shadow the task/attr-directory and ns-link branches
+    // below, so `stat /proc/<pid>/task` answered a symlink.
     if inode.private_data.is_none() {
         let pid_val = inode.ino / 10000;
         let rem = inode.ino % 10000;
-        if pid::is_valid_pid(pid_val) && rem >= FD_LINK_INO_OFF && rem < FD_LINK_INO_OFF + 1024 {
+        let other_special = rem == NS_DIR_INO_OFF
+            || (rem >= NS_LINK_INO_OFF && rem < NS_LINK_INO_OFF + 6)
+            || rem == ATTR_DIR_INO_OFF
+            || (rem >= ATTR_FILE_INO_OFF && rem < ATTR_FILE_INO_OFF + 6)
+            || rem == TASK_DIR_INO_OFF;
+        if !other_special
+            && pid::is_valid_pid(pid_val)
+            && rem >= FD_LINK_INO_OFF
+            && rem < FD_LINK_INO_OFF + 1024
+        {
             let target = pid::generate_fd_link(pid_val, (rem - FD_LINK_INO_OFF) as u32);
             stat.st_ino = inode.ino;
             stat.st_mode = InodeMode::S_IFLNK | 0o777;
@@ -1839,6 +1863,26 @@ fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
 
     // /proc/[pid]/task directory: plain synthetic directory.
     if inode.private_data.is_none() && is_task_dir(inode.ino) {
+        stat.st_ino = inode.ino;
+        stat.st_mode = InodeMode::S_IFDIR | 0o555;
+        stat.st_size = 0;
+        stat.st_nlink = 2;
+        stat.st_uid = 0;
+        stat.st_gid = 0;
+        stat.st_rdev = 0;
+        stat.st_blksize = 4096;
+        stat.st_blocks = 0;
+        stat.st_atime = 0;
+        stat.st_atime_nsec = 0;
+        stat.st_mtime = 0;
+        stat.st_mtime_nsec = 0;
+        stat.st_ctime = 0;
+        stat.st_ctime_nsec = 0;
+        return 0;
+    }
+
+    // /proc/[pid]/fdinfo directory: plain synthetic directory.
+    if inode.private_data.is_none() && is_fdinfo_dir(inode.ino) {
         stat.st_ino = inode.ino;
         stat.st_mode = InodeMode::S_IFDIR | 0o555;
         stat.st_size = 0;
@@ -2007,6 +2051,8 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
             b"stack" => PidFileKind::Stack,
             b"wchan" => PidFileKind::Wchan,
             b"syscall" => PidFileKind::Syscall,
+            b"statm" => PidFileKind::Statm,
+            b"root" => PidFileKind::Root,
             _ => {
                 // /proc/[pid]/fd directory (review 5.7): a synthetic
                 // directory whose readdir lists the target's open fds —
@@ -2082,7 +2128,7 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
             }
         };
 
-        let is_symlink = matches!(kind, PidFileKind::Exe | PidFileKind::Cwd);
+        let is_symlink = matches!(kind, PidFileKind::Exe | PidFileKind::Cwd | PidFileKind::Root);
         let mode = if is_symlink {
             InodeMode::new(InodeMode::S_IFLNK | 0o777)
         } else if kind == PidFileKind::OomScoreAdj {
@@ -2676,6 +2722,10 @@ fn generate_pid_dir_entries(pid: u64) -> alloc::vec::Vec<crate::fs::inode::VfsDi
         (b"cgroup", file_type::DT_REG),
         (b"exe", file_type::DT_LNK),
         (b"cwd", file_type::DT_LNK),
+        (b"root", file_type::DT_LNK),
+        (b"statm", file_type::DT_REG),
+        (b"smaps", file_type::DT_REG),
+        (b"syscall", file_type::DT_REG),
         (b"fd", file_type::DT_DIR),
         (b"fdinfo", file_type::DT_DIR),
         (b"ns", file_type::DT_DIR),

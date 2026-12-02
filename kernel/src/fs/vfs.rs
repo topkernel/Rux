@@ -5968,24 +5968,21 @@ pub fn stat_file_by_path_with_flags(path: &str, stat: &mut Stat, flags: u32) -> 
     let inode = vpath.inode.as_ref()
         .ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
 
-    if let Some(ops) = inode.ops.as_ref() {
-        // INV-VFSOPS-1 dispatcher; unsupported = EINVAL (the original
-        // fn-None fall-through result below).
-        let result = ops.call_getattr(
-            inode.as_ref(),
-            stat,
-            errno::Errno::InvalidArgument.as_neg_i32(),
-        );
-        if result == 0 {
-            // st_dev: the instance's anonymous device (Linux
-            // s_dev) — same stamp as vfs_stat.
-            stat.st_dev = crate::fs::inode::stat_dev_user(inode.fs_id);
-            return Ok(());
-        } else {
-            return Err(result);
-        }
+    // vfs_getattr_nosec(): a filesystem without a getattr operation
+    // gets the generic fill from the inode (generic_fillattr), it does
+    // not fail. The EINVAL here made every stat/statx of an inode whose
+    // ops leave getattr unset fail — /proc/<pid>/fd (PROCFS_DIR_OPS)
+    // answered EINVAL to `ls`/`stat`/`statx` while its readdir worked
+    // (x86 Ubuntu 24.04, 2026-12-03). Same path as vfs_stat (fstat).
+    let result = inode.op_getattr(stat);
+    if result == 0 {
+        // st_dev: the instance's anonymous device (Linux s_dev) —
+        // same stamp as vfs_stat.
+        stat.st_dev = crate::fs::inode::stat_dev_user(inode.fs_id);
+        Ok(())
+    } else {
+        Err(result)
     }
-    Err(errno::Errno::InvalidArgument.as_neg_i32())
 }
 
 /// fcntl command constants

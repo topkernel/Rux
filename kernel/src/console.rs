@@ -571,6 +571,7 @@ pub fn init_irq() {
         }
         if received > 0 {
             UART_READ_WAITQ.wake_up_one();
+            wake_console_tty_readers();
         }
     }
 
@@ -727,10 +728,26 @@ fn uart_irq_handler(_irq: u32, _dev_id: usize) -> crate::interrupt::IrqReturn {
 
         if chars_received > 0 {
             UART_READ_WAITQ.wake_up_one();
+            wake_console_tty_readers();
         }
     }
 
     crate::interrupt::IrqReturn::Handled
+}
+
+/// RX IRQ half of the console tty wake: the reference's RX path ends in
+/// `tty_flip_buffer_push()` → flush_to_ldisc → n_tty_receive_buf, which
+/// wakes the tty's readers. Here the bytes land in UART_RX_BUF and the
+/// hand-over to the line discipline runs in the READER's context
+/// (`uart_rx_bridge_to_tty`: ISIG delivery may not run in the IRQ), so
+/// the IRQ wakes the console tty's readers itself — /dev/console,
+/// /dev/tty and /dev/ttyS0 readers wait on this queue. Without it a
+/// task blocked in read() on the serial tty was never woken by input:
+/// the bridge ran only at the next read()/poll() entry, so the first
+/// blocking read starved forever (serial getty / serial shell, x86
+/// Ubuntu 2026-12-03).
+fn wake_console_tty_readers() {
+    crate::fs::tty::console().read_waitq.wake_up_all();
 }
 
 /// Pending ISIG signal recorded by the RX IRQ (producer) and delivered in
@@ -1098,6 +1115,7 @@ pub fn init_irq() {
                 let _ = write!(w, "PL011: first RX irq, {} bytes\n", received);
             }
             UART_READ_WAITQ.wake_up_one();
+            wake_console_tty_readers();
         }
         crate::interrupt::IrqReturn::Handled
     }
