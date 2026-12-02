@@ -2185,3 +2185,25 @@ applied to the remaining clone sites); (c) dir_blocks_purge goes away
 when the block memo reads the current bh state instead of a stale
 snapshot. Each is a bounded change; together they target the ~73 µs
 callback + tail.
+
+### Bitmap RMW in-place conversion (2026-12-02, kernel c16a57f3a)
+
+mark_inode_used and free_inode converted from the read_block_to_vec →
+bit set/clear → write_inode_bitmap pattern (two page-cache touches, a
+4 K clone, two 4 K memcpys per one-bit change) to bio::with_block_mut
+in place (one touch, set/clear the bit, metadata_csum re-seal in the
+group descriptor). The csum lives in the descriptor, not the bitmap
+block, so the in-place edit must recompute it after each change —
+the same offsets discipline the earlier refresh_bg_itable_unused
+ext4-corrupt-lane fix applied (0x1C lo / 0x32 hi, never touch 0x3A).
+
+alloc_inode's free-bit scan keeps its Vec shape (read-only pass
+returning an index); read_inode_bitmap/write_inode_bitmap survive as
+its helpers until that scan converts too.
+
+Functional probe green (create/lookup/delete/verify/churn);
+e2fsck clean; riscv64 suite green; triple-arch builds green
+(x86 rebuilt last per the shared bzImage path lesson — after the
+non-x86 gate builds the x86 path carries a foreign kernel until the
+next x86 rebuild; three boots this round ran a riscv image by
+accident before this was nailed down).
