@@ -309,6 +309,38 @@ pub fn write_hung_task_panic(input: &[u8]) -> i32 {
     }
 }
 
+/// /proc/sys/kernel/hung_task_warnings — the global warning-report budget
+/// (default 10; -1 = unlimited; 0 = silent). The reference stores it as an
+/// int with a SYSCTL_NEG_ONE floor; a lower value is EINVAL.
+pub fn generate_hung_task_warnings() -> Vec<u8> {
+    alloc::format!("{}\n", crate::debug::hung_task::warnings()).into_bytes()
+}
+
+pub fn write_hung_task_warnings(input: &[u8]) -> i32 {
+    let einval = -(crate::errno::constants::EINVAL as i32);
+    // Signed parse (the budget accepts -1): optional '-' then the decimal
+    // digits, then nothing but whitespace — the parse_u64 discipline.
+    // (The whitespace-only payload never reaches the handlers: the procfs
+    // sysctl write dispatch intercepts it before dispatch — the shell's
+    // split trailing-newline write is a no-op at that layer.)
+    let text = core::str::from_utf8(input).unwrap_or("");
+    let trimmed = text.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n');
+    let (neg, digits) = trimmed.strip_prefix('-').map_or((false, trimmed), |d| (true, d));
+    match digits.parse::<u64>() {
+        Ok(v) => {
+            let signed = i64::try_from(v).ok();
+            match signed.map(|s| if neg { -s } else { s }) {
+                Some(v @ -1..=i64::MAX) => {
+                    crate::debug::hung_task::set_warnings(v);
+                    0
+                }
+                _ => einval,
+            }
+        }
+        Err(_) => einval,
+    }
+}
+
 /// /proc/sys/kernel/softlockup_panic — panic instead of continuing when a
 /// soft lockup is reported (default 0 = report only; 1 = the report is
 /// emitted first, then the policy panics — the reference's
