@@ -116,3 +116,20 @@ transaction/handle wait with no deadline (the K2 family shape:
 jbd2 handle starvation under allocation pressure).
 Repro: probes.tar.gz fsfuzz.c (per-draw trace variant), 512M image,
 parks deterministically ~round 4 (nr=45).
+
+## RETRACTION (2026-12-02): the ftruncate park conviction is withdrawn
+
+The nr=45/ftruncate conviction was built on a misread: the 600 per-
+draw prints are exactly three complete rounds, so the park is at the
+NEXT round's start — and after the rootfs/devfs fallible-growth fixes
+the park MOVED EARLIER, which a draw-determined hang cannot do. A
+state-dependent park moves when fd/fs state changes; a
+draw-determined one cannot. The rootfs/devfs fallible-growth fixes
+stay (they close a real unbounded-allocation-under-node-lock hazard
+the audit found regardless of the park).
+
+Park facts that stand: sleeping park (no spin, no watchdog fire),
+points move with state, deterministic per boot. Next probe: a
+sleeping-task kernel-stack dump for the parked fuzzer (khungtaskd
+covers UNINTERRUPTIBLE only), then the pin-drain wait in
+epoll_file_close and the sweep's close() of leaked special fds.
