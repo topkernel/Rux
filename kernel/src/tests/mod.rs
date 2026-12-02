@@ -210,6 +210,8 @@ pub mod dispatch_probe2;
 #[cfg(feature = "unit-test")]
 pub mod futex_mach_drives;
 #[cfg(feature = "unit-test")]
+pub mod jbd2_parse_drives;
+#[cfg(feature = "unit-test")]
 pub mod pipe_signal_edges;
 #[cfg(feature = "unit-test")]
 pub mod page_cache_sched;
@@ -836,6 +838,10 @@ pub fn run_all_tests() {
     // wrapper validation arms through the real entry.
     #[cfg(feature = "riscv64")]
     dispatch_probe2::test_dispatch_probe2();
+
+    // jbd2 recovery parse drives (tests/jbd2_parse_drives.rs): the tag
+    // machinery and circular-block walk on synthetic journal blocks.
+    jbd2_parse_drives::test_jbd2_parse_drives();
 
     // ===== 13. Boundary (destructive, MUST be last) =====
     test_group_start("boundary");

@@ -339,7 +339,7 @@ fn count_tags(bh: *mut bio::BufferHead, tag_size: usize, hdr_size: usize, tail_s
 /// `data`+`off` must name `tag_size` readable bytes (bounds-checked by
 /// the callers against the block tail) — the offsets ride the unaligned
 /// edges (INV-FS-UNALIGN-1).
-fn tag_flags(data: &[u8], off: usize, tag_size: usize) -> u32 {
+pub(crate) fn tag_flags(data: &[u8], off: usize, tag_size: usize) -> u32 {
     if tag_size == size_of::<journal_block_tag3_t>() {
         u32::from_be(crate::fs::edges::read_unaligned_u32(data, off + 4))
     } else {
@@ -350,13 +350,13 @@ fn tag_flags(data: &[u8], off: usize, tag_size: usize) -> u32 {
 /// One descriptor tag's replay inputs: target fs block and the tag
 /// checksum when the journal carries CSUM_V2/V3 (V3: full u32 at +12;
 /// V2: truncated u16 at +4).
-struct TagEntry {
-    blocknr: u64,
-    csum: Option<u32>,
+pub(crate) struct TagEntry {
+    pub(crate) blocknr: u64,
+    pub(crate) csum: Option<u32>,
 }
 
 /// `data`+`off` must name `tag_size` readable bytes (INV-FS-UNALIGN-1).
-fn parse_tag(data: &[u8], off: usize, tag_size: usize) -> TagEntry {
+pub(crate) fn parse_tag(data: &[u8], off: usize, tag_size: usize) -> TagEntry {
     let blocknr = u32::from_be(crate::fs::edges::read_unaligned_u32(data, off)) as u64;
     let (blocknr, csum) = if tag_size == size_of::<journal_block_tag3_t>() {
         let high = u32::from_be(crate::fs::edges::read_unaligned_u32(data, off + 8));
@@ -375,7 +375,7 @@ fn parse_tag(data: &[u8], off: usize, tag_size: usize) -> TagEntry {
 
 /// Parse all tags of a descriptor block into replay entries.
 /// `data` spans the whole block (INV-FS-BHDATA-1).
-fn parse_tag_entries(data: &[u8], tag_size: usize, hdr_size: usize, tail_size: usize, blk_size: usize) -> Vec<TagEntry> {
+pub(crate) fn parse_tag_entries(data: &[u8], tag_size: usize, hdr_size: usize, tail_size: usize, blk_size: usize) -> Vec<TagEntry> {
     let mut tags = Vec::new();
     let mut off = hdr_size;
     while off + tag_size <= blk_size - tail_size {
@@ -516,7 +516,7 @@ fn tag_csum_truncated(journal: &Arc<Journal>) -> bool {
 }
 
 #[inline]
-fn wrap_block(block: u64, first: u64, last: u64) -> u64 {
+pub(crate) fn wrap_block(block: u64, first: u64, last: u64) -> u64 {
     let n = block + 1;
     if n >= last { first } else { n }
 }
