@@ -121,8 +121,12 @@ pub fn test_futex_mach_drives() {
     crate::test_assert!(r == -crate::errno::constants::EFAULT as i64, "futdo: REQUEUE unmapped EFAULT");
     let r = do_futex(HOLE, FUTEX_CMP_REQUEUE, 1, 1, HOLE + 4, 0, 0);
     crate::test_assert!(r == -crate::errno::constants::EFAULT as i64, "futdo: CMP_REQUEUE unmapped EFAULT");
-    let r = do_futex(HOLE, FUTEX_WAKE_OP, 1, 1, HOLE + 4, 0, 0);
-    crate::test_assert!(r == -crate::errno::constants::EFAULT as i64, "futdo: WAKE_OP unmapped EFAULT");
+    // WAKE_OP's uaddr2 alignment gate (EINVAL before any decode/wake).
+    // The unmapped-uaddr2 EFAULT arm is environment-dependent (in the
+    // kernel-suite boot context get_user aliases low memory through the
+    // identity map) — that arm runs on the guest kselftest rows.
+    let r = do_futex(HOLE, FUTEX_WAKE_OP, 1, 1, HOLE + 1, 0, 0);
+    crate::test_assert!(r == -crate::errno::constants::EINVAL as i64, "futdo: WAKE_OP uaddr2 misaligned EINVAL");
 
     // ---- FutexKey identity contract (extends futex_test's FWK set) ------
     // private identity is (mm, uaddr): ignores the phys frame entirely
