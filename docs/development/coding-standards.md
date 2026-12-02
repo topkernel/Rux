@@ -305,6 +305,15 @@ Rules:
    regression.
 5. LTP/TIMEOUT-class failures are P0 and handled before any
    optimization work.
+6. Release builds ship with every debug feature OFF by default; the
+   only exemption is a feature with measured zero performance impact
+   (gate numbers required). The lock forensics watchdog qualifies as
+   slow-path; anything else re-opens the gate question.
+7. Everything that CAN run in parallel, runs in parallel (Kani -j,
+   separate CARGO_TARGET_DIRs, multi-arch builds) — on the 32-core
+   host serial runs are a review reject. Lane parallelism is separate:
+   the main session works serially (no concurrency budget for
+   parallel agents).
 
 Review for:
 - [ ] Gate tier satisfied and the domain check reported?
