@@ -446,7 +446,6 @@ pub fn freed_stack_containing(sp: usize) -> Option<(usize, u32, u64)> {
     best.map(|(_, top, pid, age)| (top, pid, age))
 }
 
-/// Free a kernel stack (with caching)
 fn stack_cache_free(stack_bottom: *mut u8) {
     // R18-2: verify the canary before returning the stack to the cache —
     // a smashed value is direct proof the task ran past its stack into
@@ -4103,12 +4102,14 @@ impl Task {
             );
 
             if recycle_ok {
-                // slub_debug stack discipline (reference slab poison
-                // shape, boot-param gated): fill the freed stack with
-                // POISON_FREE. A wrongful free — a task still executing
-                // on it — leaves the owner's stores overwriting the
-                // poison; kstack_slab_free's block-to-buddy scan then
-                // names the slot and offset of every post-free write.
+                // Poison at FREE TIME (before the slab slot is released):
+                // the slot is immediately reusable once kstack_slab_free
+                // clears its map bit, so any post-free treatment (the
+                // deferred-park experiment) poisons the NEXT owner's
+                // live stack — the release DOUBLE-FAULT face. The
+                // deferred recycle needs the slot release deferred with
+                // it (the reference's call_rcu defers BOTH together);
+                // until that lands, poison stays immediate here.
                 if crate::mm::small_alloc::slub_on() {
                     crate::mm::edges::sa_fill(
                         stack_bottom as usize,
