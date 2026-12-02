@@ -233,6 +233,7 @@ const _: () = assert!(core::mem::size_of::<BinderWriteRead>() == 48);
 
 /// struct flat_binder_object (24 bytes on LP64)
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct FlatBinderObject {
     pub hdr_type: u32,
     pub flags: u32,
@@ -371,8 +372,12 @@ fn align8(v: usize) -> usize {
 ///
 /// Reads/writes stay volatile exactly as before the conversion (the
 /// buffer is concurrently observable through the target's user mapping).
-/// Misaligned object offsets were UB-shaped volatile reads before; now
-/// they are a clean None -> BR_FAILED_REPLY.
+/// Object offsets follow the reference's alignment rule — 4 bytes
+/// (`binder_get_object`: `IS_ALIGNED(offset, sizeof(u32))`); an object
+/// at a 4 mod 8 offset is ordinary Parcel layout and is gathered and
+/// scattered bytewise into and out of an aligned local (the reference's
+/// copy-out/translate/copy-back), so no misaligned reference is ever
+/// materialized and no legal transaction is refused.
 struct TxnBlock {
     /// Kernel-side base of the whole binder buffer allocation
     /// (BinderAlloc::kvirt). Never handed out except by the audited
@@ -482,57 +487,46 @@ impl TxnBlock {
     }
 
     /// Volatile-read one `Copy` POD at data-area offset `at`
-    /// (BinderBufferObject / BinderFdArrayObject reads; sizes match
-    /// binder_object_size for their types).
+    /// (BinderBufferObject / BinderFdArrayObject / FlatBinderObject
+    /// reads; sizes match binder_object_size for their types). The
+    /// alignment rule is the reference's binder_get_object one — 4 bytes
+    /// (`IS_ALIGNED(offset, sizeof(u32))`): a flat object at a 4 mod 8
+    /// offset is ordinary libbinder Parcel layout, so no natural-
+    /// alignment demand is made here (the edge gathers bytewise).
     fn data_obj<T: Copy>(&self, at: usize) -> Option<T> {
         let abs = self.block_off.checked_add(at)?;
-        if !self.span_ok(abs, core::mem::size_of::<T>())
-            || !self.aligned(abs, core::mem::align_of::<T>())
-        {
+        if !self.span_ok(abs, core::mem::size_of::<T>()) || !self.aligned(abs, 4) {
             return None;
         }
-        // INV-BINDER-BLOCKVIEW — span_ok (bounds) + native alignment
-        // checked; T is Copy (no drop glue hazard on the volatile read).
+        // INV-BINDER-BLOCKVIEW — span_ok + 4-alignment checked; T is
+        // Copy (no drop glue hazard on the bytewise volatile gather).
         Some(crate::ipc::edges::block_read_obj(self.base, abs))
     }
 
-    /// Volatile-write one `Copy` POD back at data-area offset `at`.
+    /// Volatile-write one `Copy` POD back at data-area offset `at`
+    /// (same 4-byte rule as `data_obj`; bytewise scatter).
     fn write_data_obj<T: Copy>(&self, at: usize, v: T) -> Option<()> {
         let abs = self.block_off.checked_add(at)?;
-        if !self.span_ok(abs, core::mem::size_of::<T>())
-            || !self.aligned(abs, core::mem::align_of::<T>())
-        {
+        if !self.span_ok(abs, core::mem::size_of::<T>()) || !self.aligned(abs, 4) {
             return None;
         }
-        // INV-BINDER-BLOCKVIEW — span_ok + native alignment checked;
+        // INV-BINDER-BLOCKVIEW — span_ok + 4-alignment checked;
         // exclusive block ownership (see struct doc).
         crate::ipc::edges::block_write_obj(self.base, abs, v);
         Some(())
     }
 
-    /// Materialize `&mut T` at data-area offset `at` for a caller that
-    /// rewrites fields (FlatBinderObject translation). Alignment +
-    /// bounds checked; the block is exclusively owned by this txn.
-    fn data_obj_mut<T>(&mut self, at: usize) -> Option<&mut T> {
-        let abs = self.block_off.checked_add(at)?;
-        if !self.span_ok(abs, core::mem::size_of::<T>())
-            || !self.aligned(abs, core::mem::align_of::<T>())
-        {
-            return None;
-        }
-        // INV-BINDER-BLOCKVIEW — span_ok + native alignment checked;
-        // no other reference into the block exists (struct doc).
-        Some(crate::ipc::edges::block_ref_mut(self.base, abs))
-    }
-
     /// Volatile-read the i-th entry of the offsets array (sender-
     /// controlled usize; the caller re-validates it against data_size).
+    /// The offsets array starts 8-aligned, but the entries are read with
+    /// the reference's plain-copy rule, so only 4-byte alignment is
+    /// demanded of the entry's address.
     fn offsets_entry(&self, i: usize) -> Option<usize> {
         let abs = self.block_off + self.offsets_base + i.checked_mul(8)?;
-        if !self.span_ok(abs, 8) || !self.aligned(abs, 8) {
+        if !self.span_ok(abs, 8) || !self.aligned(abs, 4) {
             return None;
         }
-        // INV-BINDER-BLOCKVIEW — span_ok + 8-alignment checked.
+        // INV-BINDER-BLOCKVIEW — span_ok + 4-alignment checked.
         Some(crate::ipc::edges::block_read_u64(self.base, abs) as usize)
     }
 
@@ -10998,8 +10992,13 @@ fn binder_transaction(
                     }
                 }
                 _ => {
-                    // flat binder/handle objects (24 bytes).
-                    let obj = match block.data_obj_mut::<FlatBinderObject>(obj_off) {
+                    // flat binder/handle objects (24 bytes). The
+                    // reference's shape: binder_get_object copies the
+                    // object out to an aligned local, the translation
+                    // edits that local, and the result is copied back —
+                    // never a reference into the (possibly 4 mod 8)
+                    // block offset.
+                    let mut obj: FlatBinderObject = match block.data_obj(obj_off) {
                         Some(o) => o,
                         None => {
                             fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
@@ -11008,7 +11007,7 @@ fn binder_transaction(
                             return;
                         }
                     };
-                    if !translate_object(proc, obj, &target) {
+                    if !translate_object(proc, &mut obj, &target) {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
                         // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!(
@@ -11016,6 +11015,12 @@ fn binder_transaction(
                             obj.hdr_type,
                             obj.handle
                         );
+                        return;
+                    }
+                    if block.write_data_obj(obj_off, obj).is_none() {
+                        fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
+                        crate::pr_info!("binder: flat object at {} write back failed", obj_off);
                         return;
                     }
                 }

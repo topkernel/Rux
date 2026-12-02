@@ -212,7 +212,11 @@ pub fn pod_bytes<T: Copy>(v: &T) -> &[u8] {
 // block carved from the binder mmap. Every edge here requires the
 // caller to have proven, before calling:
 //   (a) `abs .. abs+width` is inside the block (`span_ok`), and
-//   (b) the access alignment (native or caller-checked), and
+//   (b) the access alignment: 4 bytes for the object/offsets edges
+//       (the reference's binder_get_object rule — `IS_ALIGNED(offset,
+//       sizeof(u32))`; flat objects at 4 mod 8 offsets are ordinary
+//       Parcel layout, so those edges gather/scatter bytewise and need
+//       no natural alignment), native for the u32/u64 scalar edges, and
 //   (c) no other live reference aliases the range (the TxnBlock is the
 //       sole window; mutation goes through &mut self or WORLD).
 // The edges perform the raw access; the audit is this block, once.
@@ -239,11 +243,26 @@ pub fn block_write_u32(base: *mut u8, abs: usize, v: u32) {
     unsafe { core::ptr::write_volatile(base.add(abs) as *mut u32, v) }
 }
 
-/// Volatile-read one u64 at block offset `abs`.
+/// Volatile-read one u64 at block offset `abs` (an offsets-array entry).
+/// A naturally aligned address takes the single load; a 4-aligned one is
+/// gathered bytewise — the reference reads offsets with a plain copy, so
+/// either alignment is legal here.
 #[inline]
 pub fn block_read_u64(base: *const u8, abs: usize) -> u64 {
-    // SAFETY: INV-BINDER-BLOCKVIEW (a)+(b): span_ok + 8-alignment.
-    unsafe { core::ptr::read_volatile(base.add(abs) as *const u64) }
+    // SAFETY: INV-BINDER-BLOCKVIEW (a)+(b) — span_ok + 4-alignment; the
+    // single load is taken only on the 8-aligned fast path, the bytewise
+    // gather needs no natural alignment.
+    unsafe {
+        if (base as usize + abs) % 8 == 0 {
+            core::ptr::read_volatile(base.add(abs) as *const u64)
+        } else {
+            let mut v = 0u64;
+            for i in 0..8 {
+                v |= (core::ptr::read_volatile(base.add(abs + i)) as u64) << (8 * i);
+            }
+            v
+        }
+    }
 }
 
 /// Volatile-write one u64 at block offset `abs`.
@@ -254,28 +273,55 @@ pub fn block_write_u64(base: *mut u8, abs: usize, v: u64) {
 }
 
 /// Volatile-read one `Copy` POD at block offset `abs` (binder object
-/// headers; size/alignment caller-checked against the object size).
+/// bodies). A naturally aligned object takes the single volatile read;
+/// one at a 4 mod 8 offset (ordinary libbinder Parcel layout) is
+/// gathered bytewise into an aligned local — the reference's
+/// binder_get_object memcpy into a stack object — so no misaligned
+/// reference is ever materialized.
 #[inline]
 pub fn block_read_obj<T: Copy>(base: *const u8, abs: usize) -> T {
-    // SAFETY: INV-BINDER-BLOCKVIEW (a)+(b); T is Copy (no drop glue
-    // half-value hazard on a by-value volatile read).
-    unsafe { core::ptr::read_volatile(base.add(abs) as *const T) }
+    // SAFETY: INV-BINDER-BLOCKVIEW (a)+(b) — span_ok + 4-alignment
+    // checked by the caller; T is Copy (no drop glue hazard on a
+    // by-value read). The fast path is the old single read, taken only
+    // when the address is naturally aligned for T; the gather touches
+    // exactly size_of::<T>() bytes of the in-block span.
+    unsafe {
+        if (base as usize + abs) % core::mem::align_of::<T>() == 0 {
+            core::ptr::read_volatile(base.add(abs) as *const T)
+        } else {
+            let mut out = core::mem::MaybeUninit::<T>::uninit();
+            let dst = out.as_mut_ptr() as *mut u8;
+            for i in 0..core::mem::size_of::<T>() {
+                core::ptr::write_volatile(
+                    dst.add(i),
+                    core::ptr::read_volatile(base.add(abs + i)),
+                );
+            }
+            out.assume_init()
+        }
+    }
 }
 
-/// Volatile-write one `Copy` POD at block offset `abs`.
+/// Volatile-write one `Copy` POD at block offset `abs` (the
+/// translation's copy-modify-write-back). Naturally aligned: the single
+/// store; 4 mod 8: bytewise scatter.
 #[inline]
 pub fn block_write_obj<T: Copy>(base: *mut u8, abs: usize, v: T) {
-    // SAFETY: INV-BINDER-BLOCKVIEW (a)+(b)+(c): exclusive block.
-    unsafe { core::ptr::write_volatile(base.add(abs) as *mut T, v) }
-}
-
-/// Materialize `&mut T` at block offset `abs` for field rewrites
-/// (FlatBinderObject translation). T is a plain repr(C) struct (any bit
-/// pattern valid).
-#[inline]
-pub fn block_ref_mut<'a, T>(base: *mut u8, abs: usize) -> &'a mut T {
-    // SAFETY: INV-BINDER-BLOCKVIEW (a)+(b)+(c); sole reference.
-    unsafe { &mut *(base.add(abs) as *mut T) }
+    let src = &v as *const T as *const u8;
+    // SAFETY: INV-BINDER-BLOCKVIEW (a)+(b)+(c) — span_ok + 4-alignment,
+    // exclusive block; the fast path is the old single store (naturally
+    // aligned addresses only), the scatter touches exactly
+    // size_of::<T>() bytes of the in-block span; T is Copy (v is read,
+    // not moved).
+    unsafe {
+        if (base as usize + abs) % core::mem::align_of::<T>() == 0 {
+            core::ptr::write_volatile(base.add(abs) as *mut T, v);
+        } else {
+            for i in 0..core::mem::size_of::<T>() {
+                core::ptr::write_volatile(base.add(abs + i), core::ptr::read(src.add(i)));
+            }
+        }
+    }
 }
 
 /// Copy `bytes` (+ NUL) into the block at offset `abs`. Caller proved
