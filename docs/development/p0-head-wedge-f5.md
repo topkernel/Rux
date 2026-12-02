@@ -168,3 +168,22 @@ side maps pid -> hart and IPIs it). Fix shape: consult the ONLINE cpu
 count at send_ipi_type (offline target -> no IPI; the task is on the
 global queue and any live cpu's tick picks it), then find the caller
 that maps pid -> hart by modulo and route the wake to an online cpu.
+
+## F4 park recharacterized (2026-12-02): a race, not a deterministic draw
+
+With the low-rate trace (progress markers before each raw call), the
+fuzzer parks at ROUND 0's FIRST RAW CALL — before any marker. Pre-fix
+traces ran 600 calls on the same seed. The park point MOVES with every
+kernel code change (sweep shape, rootfs/devfs fixes, pin protocol):
+this is a RACE whose window shifts with codegen, not a deterministic
+syscall hang. The nr=45 conviction is withdrawn (recorded above); the
+fuzzer-side sweep/mask/trace changes were tools, not causes.
+
+Unified theory fitting all captures: init's first openat is a REAL
+ext4 create (the /tmp dir now exists) — the first journal handle of
+the boot. The jbd2d lazy-start handover (464a62da9) + the K2 sleeping
+drain (db139c996) + the fdreap RCU interplay (F4/F5's KSTACK era)
+all touch the same first-create path; pre-fix trees won the arm race
+differently and parked later. Next step: re-run the window with the
+open-path stage tracer (d9625c79c's openpath stages) armed, to name
+the exact stage the first create parks in.
