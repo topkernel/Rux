@@ -324,13 +324,17 @@ fn migrate_page(src_pfn: usize, dst_pfn: usize) -> bool {
     // leaks (refcount 1, unlinked) — safer than a second owner.
     dst.set_refcount(1);
 
-    // Save original mapcount — transfer exactly to dst (matches Linux behavior)
+    // Save original mapcount — transfer exactly to dst (the reference
+    // kernel's behavior).
     let saved_mapcount = src.mapcount();
 
     // Save the PTE permission bits BEFORE unmapping: try_to_unmap zeroes the
     // PTE, so remap_page cannot recover the R/W/X/U flags afterwards, and a
     // walk of the cleared PTE returns None (which used to silently skip the
     // remap entirely — see review MM-C2).
+    // Only the leaf that maps the SOURCE page carries its permission bits:
+    // the same numeric address in another task is some other page, with
+    // protection of its own.
     // FD-1: the flag mask is the arch's pte_flag_bits (riscv64 keeps the
     // historical & 0x3FF; x86_64 also carries NX so a migrated NX mapping
     // does not widen back to executable; aarch64 carries the descriptor
@@ -357,10 +361,12 @@ fn migrate_page(src_pfn: usize, dst_pfn: usize) -> bool {
         }
         // R25-2: the Arc pins the address space (see rmap.rs note) — this
         // loop had NO lock at all.
-        if let Some((_ppn, bits)) = crate::arch::mm::mm_ops::PageTableWalker::walk(
+        if let Some((ppn, bits)) = crate::arch::mm::mm_ops::PageTableWalker::walk(
             mm_arc.pgd(), old_vaddr as u64,
         ) {
-            saved_flags_cell.set(crate::arch::mm::mm_ops::pte_flag_bits(bits));
+            if ppn as usize == src_pfn {
+                saved_flags_cell.set(crate::arch::mm::mm_ops::pte_flag_bits(bits));
+            }
         }
     }
     let saved_pte_flags = saved_flags_cell.get();
@@ -402,8 +408,9 @@ fn migrate_page_window(
     // Step 3: Copy page contents
     super::edges::compact_copy_page(src_pfn, page_to_pfn(dst as *const Page));
 
-    // Step 4: Install new PTEs pointing to dst_pfn
-    remap_page(dst, old_vaddr, saved_pte_flags);
+    // Step 4: Install new PTEs pointing to dst_pfn (over the markers
+    // step 2 left, at every address the source page was mapped at)
+    remap_page(src, dst, old_vaddr, saved_pte_flags);
 
     // Step 5: Transfer mapcount from src to dst (exact copy, not per-PTE counting)
     dst.reset_mapcount();
@@ -461,18 +468,37 @@ fn migrate_page_window(
 // PTE remap
 // ============================================================================
 
-/// Install PTEs mapping `old_vaddr` to the new page (`dst`).
-///
-/// Walks all tasks' page tables looking for anonymous VMAs that contain
-/// `old_vaddr`, and updates the PTE's PPN to point to the new page.
-/// This is the reverse of `try_to_unmap()`.
+/// Rebuild, in every address space that held one, the PTEs
+/// `try_to_unmap_migration` turned into migration markers for the
+/// source page. This is the reverse of `try_to_unmap()`: the same
+/// candidate set (the source's index address plus its alternate
+/// reverse-mapping slots) times every address space, and a leaf is
+/// replaced ONLY when it currently holds the marker —
+/// `leaf_pte_install` checks that — because the marker sits in exactly
+/// the leaves that mapped the source frame. An earlier cut matched on
+/// "an anonymous VMA covers the address" alone and installed the
+/// migrated frame into every unrelated task whose anonymous VMA covered
+/// the same numeric address, over that task's own page (its frame then
+/// leaked, and its later unmap dropped a reference the task never took).
 ///
 /// # Safety
-/// `dst` must be a valid, initialized page descriptor. `old_vaddr` must
-/// be a virtual address that was previously mapped to the source page.
-fn remap_page(dst: &Page, old_vaddr: usize, saved_flags: u64) {
+/// `src` and `dst` must be valid, initialized page descriptors;
+/// `old_vaddr` is the source's index address; the migration window is
+/// open.
+fn remap_page(src: &Page, dst: &Page, old_vaddr: usize, saved_flags: u64) {
     let new_pfn = page_to_pfn(dst as *const Page);
     let new_ppn = new_pfn as u64;
+
+    // Candidate addresses: the index address plus every alternate
+    // mapping (a page mapped several times by MAP_FIXED lives at each).
+    let mut target_vaddrs: Vec<usize> = Vec::new();
+    target_vaddrs.push(old_vaddr);
+    src.rmap_alt_for_each(|_mm, vpn| {
+        let vaddr = vpn * (super::PAGE_SIZE as usize);
+        if !target_vaddrs.contains(&vaddr) {
+            target_vaddrs.push(vaddr);
+        }
+    });
 
     // mm-teardown vs spinlocks: collect the pinned mm Arcs under the
     // pid-hash bucket locks (an Arc dropped there could run the
@@ -496,40 +522,59 @@ fn remap_page(dst: &Page, old_vaddr: usize, saved_flags: u64) {
         // to prevent concurrent mmap/munmap from invalidating the page table
         // structure. Write lock needed because we modify PTEs (fixes F03-06).
         let vma_mgr = mm.vma_write();
-        let vma_matches = vma_mgr.iter().any(|vma| {
-            vma.vma_type() == super::vma::VmaType::Anonymous
-                && vma.contains(super::page::VirtAddr::new(old_vaddr))
-        });
 
-        if !vma_matches {
-            continue;
-        }
-        // vma_mgr still held — protects page table walk below
+        for target_vaddr in target_vaddrs.iter() {
+            let target_vaddr = *target_vaddr;
+            // Same VMA gate as the unmap walk (rmap.rs): anonymous VMAs,
+            // and file VMAs that host private COW copies.
+            let vma_matches = vma_mgr.iter().any(|vma| {
+                vma.contains(super::page::VirtAddr::new(target_vaddr))
+                    && matches!(
+                        vma.vma_type(),
+                        super::vma::VmaType::Anonymous | super::vma::VmaType::FileBacked
+                    )
+            });
 
-        // Do NOT gate this on PageTableWalker::walk: the PTE was just
-        // cleared by try_to_unmap, so a walk returns None and the remap
-        // would be silently skipped (review MM-C2). leaf_pte_install only
-        // requires the page-table LEVELS to exist; the leaf entry is
-        // rebuilt from the saved permission bits.
-        // FD-1: the install (lock, arch leaf encoding, unlock) is the
-        // arch's leaf_pte_install — the manual Sv39 descent that used to
-        // live here indexed the root with the wrong bits on the 4-level
-        // arches and never installed the new mapping (migration always
-        // aborted after freeing the source). TLB flush stays local here;
-        // rmap's try_to_unmap pass already broadcast the shootdown.
-        let root_ppn = mm.pgd();
-        // leaf_pte_install is a safe fn — the old wrapper was vestigial
-        // (same class as leaf_pte_replace).
-        if crate::arch::mm::mm_ops::leaf_pte_install(
-            mm,
-            root_ppn,
-            old_vaddr as u64,
-            new_ppn,
-            saved_flags,
-        ) {
-            // Flush TLB for this address
-            crate::mm::flush_tlb_page_local(old_vaddr as u64);
+            if !vma_matches {
+                continue;
+            }
+            // vma_mgr still held — protects page table walk below
+
+            // Do NOT gate this on PageTableWalker::walk: the leaf holds
+            // the migration marker (not present), so a walk returns None
+            // and the remap would be silently skipped (review MM-C2).
+            // leaf_pte_install requires the page-table LEVELS to exist and
+            // the leaf to be the marker; the entry is rebuilt from the
+            // saved permission bits.
+            // FD-1: the install (lock, arch leaf encoding, unlock) is the
+            // arch's leaf_pte_install — the manual Sv39 descent that used to
+            // live here indexed the root with the wrong bits on the 4-level
+            // arches and never installed the new mapping (migration always
+            // aborted after freeing the source). TLB flush stays local here;
+            // rmap's try_to_unmap pass already broadcast the shootdown.
+            let root_ppn = mm.pgd();
+            // leaf_pte_install is a safe fn — the old wrapper was vestigial
+            // (same class as leaf_pte_replace).
+            if crate::arch::mm::mm_ops::leaf_pte_install(
+                mm,
+                root_ppn,
+                target_vaddr as u64,
+                new_ppn,
+                saved_flags,
+            ) {
+                // Flush TLB for this address
+                crate::mm::flush_tlb_page_local(target_vaddr as u64);
+            }
         }
         // vma_mgr dropped here — lock released after PTE update
+    }
+
+    // The alternate mappings now show dst: their reverse-map slots
+    // follow, so a later unmap or reclaim of dst finds every mapping.
+    src.rmap_alt_for_each(|mm, vpn| {
+        dst.rmap_alt_add(mm, vpn);
+    });
+    if src.test_flag(PageFlag::RmapOverflow) {
+        dst.set_flag(PageFlag::RmapOverflow);
     }
 }

@@ -937,10 +937,14 @@ pub fn leaf_pte_replace(
 
 /// Rebuild a VALID 4K L3 descriptor mapping `pfn` at `vaddr` from saved
 /// flag bits ([`pte_flag_bits`] shape), under this mm's PTE lock. The
-/// leaf slot may currently hold a non-valid marker (the compaction
-/// migration window) — only the intermediate levels must exist. The
-/// valid bit is OR-ed in unconditionally. Returns true when installed;
-/// the caller owns the TLB flush.
+/// leaf slot MUST currently hold the compaction migration marker
+/// ([`crate::mm::swap::is_migration_entry`]) — the unmap step leaves it
+/// in exactly the leaves that mapped the migrated frame, so a leaf
+/// holding anything else (another task's page at the same numeric
+/// address, an empty slot) is left untouched and false is returned. Only
+/// the intermediate levels must exist. The valid bit is OR-ed in
+/// unconditionally. Returns true when installed; the caller owns the
+/// TLB flush.
 ///
 /// # Safety
 /// `root_ppn` must be a live page-table root of `mm` (pinned by the
@@ -978,6 +982,11 @@ pub fn leaf_pte_install(
     let Some(t3) = PtTable::from_phys(l2.ppn() << PAGE_SHIFT) else {
         return false;
     };
+    // Only a migration marker leaf is ours to rebuild (see the doc
+    // comment): never a live mapping of some other frame.
+    if !crate::mm::swap::is_migration_entry(t3.get(idx(12)).bits()) {
+        return false;
+    }
     let new_bits = (pfn << 12) | pte_flag_bits(flags) | PageTableEntry::V;
     t3.set(idx(12), PageTableEntry::from_bits(new_bits));
     true

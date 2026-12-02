@@ -216,6 +216,8 @@ pub mod jbd2_parse_drives;
 #[cfg(feature = "unit-test")]
 pub mod vma_vmops;
 #[cfg(feature = "unit-test")]
+pub mod mm_compaction_remap;
+#[cfg(feature = "unit-test")]
 pub mod pipe_signal_edges;
 #[cfg(feature = "unit-test")]
 pub mod page_cache_sched;
@@ -852,6 +854,10 @@ pub fn run_all_tests() {
     vma_vmops::test_vma_vmops();
     vma_vmops::test_drm_gem_mapping_refs();
     vma_vmops::test_drm_gem_mapping_survives_surgery();
+
+    // Compaction's remap step rebuilds a leaf only over the migration
+    // marker (tests/mm_compaction_remap.rs).
+    mm_compaction_remap::test_compaction_remap_marker_guard();
 
     // Dispatch sweep part 3 (tests/dispatch_probe3.rs): file.rs wrapper
     // validation arms through the real entry.
