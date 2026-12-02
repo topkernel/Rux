@@ -1691,9 +1691,24 @@ fn rootfs_setattr(inode: &Inode, attr: u32, value: u64, _value2: u64) -> i32 {
     if attr == setattr_attr::ATTR_SIZE {
         // O_TRUNC / ftruncate: resize the SHARED buffer in place (hard
         // links must observe the truncation — review 5.4 + VFS-M2).
+        // F4 (2026-12-02, fsfuzz trace): GROWTH must be fallible — the
+        // old eager resize(2 GB) on a 1 GB box parked the caller
+        // forever inside the allocator retry loop WITH node.data.lock()
+        // held (fuzzer ftruncate(fd=1=ramfs console, 0x7fffffff),
+        // deterministic). try_reserve_exact converts the failed
+        // allocation into ENOSPC without touching the size. The
+        // reference tmpfs is sparse (pages materialize on fault); this
+        // eager-buffer implementation answers ENOSPC instead — a
+        // recorded divergence, never a hang.
         let new_size = value as usize;
         {
             let mut buf = node.data.lock();
+            if new_size > buf.len() {
+                let need = new_size - buf.len();
+                if buf.try_reserve_exact(need).is_err() {
+                    return errno::Errno::NoSpaceLeftOnDevice.as_neg_i32();
+                }
+            }
             buf.resize(new_size, 0);
         }
         // Keep the generic Inode.size coherent (mmap/fault paths read it,

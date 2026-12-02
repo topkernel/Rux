@@ -2362,7 +2362,22 @@ fn devfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
                         }
                     }
                     if entry.shared_pages.lock_irqsave().is_none() {
-                        entry.data.lock().resize(arg1 as usize, 0);
+                        // F4 twin (2026-12-02): fallible growth — the
+                        // rootfs twin parked the caller forever when the
+                        // fuzzer ftruncated a regular devfs file to
+                        // 0x7fffffff on a 1 GB box (allocator retry loop
+                        // under entry.data.lock()). ENOSPC instead of a
+                        // hang; the reference devtmpfs answers ENOSPC the
+                        // same way for eager-backed nodes.
+                        let mut data = entry.data.lock();
+                        if arg1 as usize > data.len() {
+                            let need = arg1 as usize - data.len();
+                            if data.try_reserve_exact(need).is_err() {
+                                drop(data);
+                                return errno::Errno::NoSpaceLeftOnDevice.as_neg_i32();
+                            }
+                        }
+                        data.resize(arg1 as usize, 0);
                     }
                     // Entry-authoritative size (cross-open readers — the
                     // mmap EOF gate reads this through
