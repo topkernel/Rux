@@ -81,7 +81,25 @@ main lands, do not cherry-pick rows.
 | metric | baseline | band |
 |---|---|---|
 | TERM-DESCHED census | 8 | 6–10 |
-| WAKE-REFUSED census | 32 | 28–36 |
+| WAKE-REFUSED census | 228 (2026-12-02 re-anchor; see below) | 128–328 |
+
+> **WAKE-REFUSED re-anchor (2026-12-02, cov-campaign gate runs)**: the
+> counter is boot-progress-coupled on the OH quiet boot. A/B across
+> the F4 park fixes landing the same morning: the pre-fix bzImage
+> parked OH init at its first ext4 create (the F4 race) — the boot
+> stalled early and the census read **3**; the post-fix bzImage ran
+> init through the full service storm (refusals on pids up to 884,
+> init deep in /data/service creation) and read **228**. Same anatomy
+> as the 2026-11-19 note: every row target state=0x0 linked=true
+> curr_on=false — a second wake racing a queued-but-unpicked task
+> (benign double-wake; the reference refuses those identically via
+> the state gate). Band 128–328 is deliberately wide: the counter
+> conflates boot progress with wake health until wakewatch splits
+> redundant from lost. Everything else in both runs was in band
+> (TERM-DESCHED 8 exact, panics 0, OOM 0, WAKE-STRANDED 3 organic,
+> no grid class). Known instrument gap (both runs): pa-boot emits no
+> tick dumps, so the gate's tick-rate row cannot rate on this shape —
+> the tick/rig reconciliation belongs to the perf lane.
 | WAKE-STRANDED | 23–31 organic, 1–2 s family (pa109dbg/pa112tok/pa113tok), max 32–107 s; seed-vehicle reads 0–65 organic, max 297 s (pa-116 series, 2026-11-04) with the same no-grid verdict | no 1001ms-grid class |
 | tick rate per CPU | 99.74–99.98 /s (pre-2026-11-01 semantics); 104–124+/s class on the current arc (hooks fire beyond jiffies — pa116 series reads 104–107/s) | ≥99.5 sustained (quiet window; one-CPU marginal misses under heavy foreign-QEMU load are the documented flake class) |
 | kernel panics / new OOM classes | 0 | 0 |

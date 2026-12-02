@@ -24,7 +24,7 @@
 #   --pbench-baseline     a pbench results file whose medians are the
 #                         anchor (default: the pb1 smoke column below)
 # Env: SMP ACCEL (passed to pa-boot.sh), VOLUME_BASE=107500000,
-#      TERM_BASE=8 TERM_BAND=2, REFUSED_BASE=32 REFUSED_BAND=4,
+#      TERM_BASE=8 TERM_BAND=2, REFUSED_BASE=228 REFUSED_BAND=100,
 #      TICK_MIN=99.5, CGAVG_US_BAND="3 4.8", NANOAVG_MS_MAX=244
 #
 # Boots are sequential and this script runs at most one QEMU at a
@@ -71,7 +71,17 @@ VOLUME_BASE="${VOLUME_BASE:-126000000}"     # pa115debt1 re-bank (main@afc41b8b,
                                             # load1 6-11): 6394e8ee deepens boots
                                             # ~36%; enforce load-gated (+-10%)
 TERM_BASE="${TERM_BASE:-8}"; TERM_BAND="${TERM_BAND:-2}"
-REFUSED_BASE="${REFUSED_BASE:-32}"; REFUSED_BAND="${REFUSED_BAND:-4}"
+# WAKE-REFUSED is boot-progress-coupled on the OH quiet boot: the rows
+# are benign double-wakes (target state=0x0 linked=true — a second wake
+# racing a queued-but-unpicked task; the reference's try_to_wake_up
+# refuses those identically), and the count scales with how far OH init
+# gets spawning services. 2026-12-02 A/B across the F4 park fixes
+# (epoll notify pin + ftruncate fallibility): pre-fix bzImage parked
+# init at its first ext4 create -> 3 events; post-fix bzImage ran the
+# full service storm -> 228. Band re-anchored at 228 +-100 (wide on
+# purpose; the counter conflates progress with wake health until
+# wakewatch splits redundant from lost).
+REFUSED_BASE="${REFUSED_BASE:-228}"; REFUSED_BAND="${REFUSED_BAND:-100}"
 TICK_MIN="${TICK_MIN:-99.5}"                # ticks/s/CPU sustained
 CGAVG_US_MIN="${CGAVG_US_MIN:-3}"           # clock_gettime avg band
 CGAVG_US_MAX="${CGAVG_US_MAX:-4.8}"         # 3-4us +-20%
