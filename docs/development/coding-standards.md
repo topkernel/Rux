@@ -1,0 +1,477 @@
+# Rux Coding Standards and Review Checklist
+
+Status: binding. Grown from the project's actual bug history — every
+rule below cites the incidents that produced it (commit hashes, doc
+links). Maintained long-term: **every merged round that closes a new
+bug class appends the class here in the same change** (same rule as the
+safety-and-performance ledger). Reviewers walk the checklist per
+section before approving; the "Review for" items are the pass/fail
+questions.
+
+Sources mined: all 3,358+ deduplicated commit subjects (the round-3
+taxonomy sweep in `docs/architecture/safety-and-performance.md` §2.1
+and its later rounds), the lane hunt ledgers, the stress-campaign
+reports (`docs/test/stress-2026-11-30.md`, K1/K2/F1/F2/F3), the merge
+gate policy (AGENTS.md), and the standing user directives.
+
+Legend: each rule names its class; each checklist item is a question a
+reviewer answers about the diff. "Reference" = the kernel we track for
+external behavior.
+
+---
+
+## 1. Layout and ABI contracts
+
+repr(Rust) reorders fields. Any code that ASSUMES field order (an
+offset-0 container cast, a hand-computed byte offset, an asm literal)
+is a latent corruption that no test catches until a field addition
+flips the layout.
+
+Incidents: F3 — the epoll wake-shard UAF, twice, under fsfuzz:
+`offset_of!(EpollWakeNode, list) != 0` despite `list` being written
+first; every container_of operated on biased pointers (unlinks wrote
+the wrong allocation). The same-day sweep found two more biased casts
+in the riscv64/aarch64 `smp_call_function` drains (`node as *mut
+CallSingleData` with `list` as the THIRD field — working only by
+layout luck; TLB shootdowns ride that path). Full audit recorded in
+the ledger "Layout-contract round" (2026-12-02).
+
+Rules:
+1. A struct that feeds offset-based container_of (a pointer to its
+   embedded link field is cast back to the container) must be
+   `#[repr(C)]`, and its offset-0 assumption must be pinned by a
+   compile-time `const _: () = assert!(offset_of!(T, field) == 0);`.
+2. Everywhere else, container recovery uses computed offsets:
+   `(field_ptr as *mut u8).sub(offset_of!(T, field)) as *mut T` —
+   this is reorder-safe because `offset_of!` reflects the actual
+   layout. The sched core (task_of_rt_list/task_of_node), the tasklet
+   drain, and `ListHead::entry` all use this idiom; follow it.
+3. UAPI structs (anything whose bytes cross the syscall boundary:
+   siginfo, ucontext, shmid_ds, ipc_perm, epol_event, stat...) are
+   `#[repr(C)]` with a comment naming the reference header they must
+   match, and are populated FIELD BY FIELD from the kernel-internal
+   struct — never raw-copied from a repr(Rust) internal type.
+4. Structs touched by assembly consume layout only through
+   `offset_of!`-derived constants (task_offsets::*, THREAD_*); asm
+   never carries literal numeric offsets for Rust-owned structs.
+5. `transmute`/`transmute_copy` only through the audited
+   `safety_cast` edge (size-asserted, Copy, same-type round trip) or
+   for usize/fn-pointer round trips. No struct-to-struct transmutes.
+
+Review for:
+- [ ] Does any diff add/modify a struct that feeds container_of? If
+      yes: repr(C) + offset pin present?
+- [ ] Any `as *mut Container` cast from a field pointer in the diff?
+      Must be offset_of-computed (or the container pinned repr(C)).
+- [ ] Any new UAPI struct or changed UAPI field layout? repr(C) +
+      reference-header comment + field-by-field population?
+- [ ] Any literal byte offset in comments/asm for a Rust-owned
+      struct? Replace with the offset_of-derived const.
+- [ ] Any new transmute? Must route through safety_cast with the
+      size assert, or be a usize/fn-pointer round trip.
+
+## 2. Memory safety and ownership
+
+The taxonomy (ledger §2.1) holds the full history: 23 corruption rows
+live inside explicit unsafe/asm/unsafe-interior, 10 more were safe
+code driving a trusted unsafe boundary. Corollary: review effort
+concentrates on the unsafe boundary's CONTRACTS, not on general safe
+code.
+
+Incidents to internalize: kthread pt_regs zeroing overran 28 KB past
+the frame (d047afad); x86 entry left EFLAGS.DF dirty so `rep movsb`
+wrote N−1 bytes below destination (e7070224); buddy split left one
+block unmarked → double allocation (016b3fa1); exec init early-return
+dropped an RAII guard and freed init's live page tables (7350fc30);
+`Arc::as_ptr` stored without an owning clone (69f45692); io_uring SQE
+index from the shared ring used unchecked (5465735f); ext4
+`from_raw_parts` length taken from on-disk desc_size over a 32-byte
+struct (8bbb94fd).
+
+Rules:
+1. New unsafe goes only into the audited per-subsystem `unsafe.rs`
+   files (machine gate: `scripts/gate_unsafe_mainline.py`; 401 files
+   carry `#![forbid(unsafe_code)]`). A diff adding unsafe elsewhere
+   fails review outright.
+2. Every unsafe region is per-statement (E0133 granularity) — a block
+   wider than the compiler demands is a review reject.
+3. Every raw pointer crossing into unsafe carries its INV contract:
+   what pins it, who frees it, under which lock. No bare
+   `unsafe { &*ptr }` without the liveness argument in a comment.
+4. Arc/raw duality: `as_ptr` without an owning clone is forbidden
+   (devfs incident). If a raw pointer outlives the statement, name the
+   owner that keeps it alive.
+5. Indices/lengths from userspace or from disk are validated against
+   the destination before any by-size API (the io_uring SQE and ext4
+   desc_size class).
+6. RAII guards on early-return paths: every `return`/`?` between
+   guard creation and the protected operation must be checked for
+   guard semantics (the exec init incident).
+7. Refcount transitions: every decrement arm (including <= 0 and
+   saturated arms) audited for double-release (the vmscan/page_cache
+   double-free family).
+8. Task/mm state split: process-wide state lives per-mm, thread state
+   per-task. A brk/mm-counter on the wrong side corrupts sibling
+   threads (the TRIMQ incident; break must be per-mm).
+
+Review for:
+- [ ] New unsafe? Right file, per-statement granularity, INV comment
+      naming pin/owner/lock?
+- [ ] Any pointer stored across statements without a named owner?
+- [ ] Any length/count used before validation against the
+      destination?
+- [ ] All early returns between guard and protected op audited?
+- [ ] Any state added to Task that is really per-mm (or vice versa)?
+- [ ] Every refcount decrement arm double-release-audited?
+
+## 3. Concurrency and lock discipline
+
+`docs/architecture/lock-ordering.md` holds the INV-LOCK-* invariants;
+they are binding. History: the 115th allocation-under-lock round (a
+Vec push inside an irqsave section took the small_alloc class lock and
+300 ms of KVM time per window — every producer of that shard spun
+IRQs-off around it); the K2 deadlock (jbd2_journal_stop spun 1M
+iterations holding VFS_MUTATION_LOCK waiting for a sibling handle —
+45-minute wedge, fixed by replacing the spin with a sleeping drain,
+db139c996); the Geekbench MC double-run (a heal retired an open switch
+marker and handed the task to a second CPU on the switcher's live
+stack).
+
+Rules:
+1. Lock acquisition order follows lock-ordering.md; any new nesting is
+   documented there in the same commit.
+2. The allocator (alloc OR dealloc) never runs inside an irqsave
+   section. Pre-allocate before the lock (the 115th discipline); if a
+   container may grow, pre-reserve or use an intrusive/freelist shape.
+3. A lock held across a wait must use a sleeping wait (bounded,
+   with a deadline), never a spin hint loop (the K2 discipline). If
+   the holder can't make progress without the waiter releasing, the
+   protocol is wrong — restructure, don't timeout.
+4. Heuristic "heals" that write scheduler/state on suspicion are
+   forbidden (user directive: fix the source; detectors stay as
+   assertions, correction paths are deleted). A heal may clear a state
+   only when its liveness proof is positive (the R57 positive-death
+   pair discipline: the claim CPU's scheduler touch AND its IRQ count
+   frozen ≥ 5 s).
+5. Single-writer protocols: a field with multiple writers needs its
+   serialization named (the resume-hunt dual-slot identity desync —
+   arch slot vs sched slot, heal writers updated only one; fixed by
+   publishing both slots paired, 96dbf9936).
+6. Reset/teardown of shared state holds the SAME lock its writers
+   hold; check all writer sites, not just the obvious one.
+7. Flag-pair publication: a state bit and its index/owner word move as
+   one observable unit where consumers require it (the ownership
+   qword's single aligned 8-byte store discipline, R65/R67).
+
+Review for:
+- [ ] New lock nesting documented in lock-ordering.md?
+- [ ] Any alloc/dealloc inside an irqsave section?
+- [ ] Any spin-while-holding-waiting-for-others? (K2 class)
+- [ ] Any new "heal" writing state on suspicion instead of a positive
+      liveness proof?
+- [ ] Multi-writer state added without naming its serialization?
+- [ ] Any two-word state published non-atomically where a consumer
+      reads both?
+
+## 4. Scheduler and task lifecycle
+
+The rescue machinery must never convert suspicion into runnability.
+History: K1-b (the phantom-relink sweep linked tasks whose owner may
+still be mid-switch toward them and relinked on first sighting with no
+aging — two harts resumed one task and tore the first instance's live
+frames; fixed a241436ea/52ea1469b); the wake-path twin (no PF_EXITING
+screen — a mid-exit task got healed-and-linked and resumed on a stack
+the deferred-free path had already handed back; fixed 34539e4e2); the
+R87P write-up (the qword clear "handed the task to a second CPU on the
+switcher's live stack").
+
+Rules:
+1. A task may be linked/picked only when its previous execution
+   context is provably parked: not slot-named, not SWITCHING_OUT
+   marked (or the marker provably stale per R87P), ownership qword
+   clear, and — for rescue paths — the shape observed on TWO
+   consecutive sweeps with a frozen exec clock (never confirmed at
+   exec == 0).
+2. try_to_wake_up discipline: a target with PF_EXITING is never
+   woken; every external wake of an exiting task is stale.
+3. Ownership qword updates use the single aligned 8-byte store helpers
+   (publish_pick_ownership / release_pick_ownership / the switch asm
+   store); half-writes of the pair are forbidden.
+4. Exit paths free their kernel stacks on a guaranteed schedule or
+   route the Task to a reaper that owns it (the K1 orphan-adoption
+   fix); a Task whose stack may already be freed must be unreachable
+   by every pick path (the relink stack screen).
+5. One task on one hart at all times: the affirm CAS (R56) is the last
+   word — any path that can resume a task whose pick was already
+   affirmed is a design bug, not a race to gate.
+
+Review for:
+- [ ] Any path linking a task without all five relink screens?
+- [ ] Any wake targeting a task that may be mid-exit?
+- [ ] Any half-write of the ownership qword?
+- [ ] Any new deferred-free whose sweep trigger is not guaranteed?
+- [ ] Any second-resume path that bypasses the affirm CAS?
+
+## 5. Syscall and ABI conformance
+
+Core principle: 100% POSIX / reference-ABI compatible. Every new
+feature is implemented against the reference source FIRST (user
+directive), and structural mappings (per-rq → GRQ etc.) are recorded
+in design-divergences.md.
+
+Incidents: ppoll validated sigsetsize unconditionally and broke
+glibc's poll() forwarding ppoll(..., NULL, 0) — the GNOME black screen;
+the signal send path dropped the SIG_DFL sig_kernel_ignore set
+(SIGCHLD/SIGURG/SIGWINCH) and command substitution got empty results
+on EINTR; tracefs/debugfs alias mounts split one inode set and live
+child reads intermittently returned empty/ENOENT; setpgid EPERM on a
+session leader (K4, semantics to match the reference exactly).
+
+Rules:
+1. Implement against the reference implementation, function by
+   function; a structural divergence (GRQ, compact stacks) is recorded
+   in design-divergences.md with its three-gate justification.
+2. Errno semantics match the reference exactly — including which
+   errno a partial failure returns (the W3 lesson: a protocol-table
+   exhaustion must be EMFILE, not EIO).
+3. Optional-length/optional-pointer arguments (sigsetsize-class) are
+   validated only when non-null; check the reference's condition.
+4. The input-validation boundary sits at the syscall entry: fds are
+   type-checked before their private data is typed (sys_epoll_ctl's
+   EPOLL_OPS identity check is the pattern), pointers pass access_ok
+   with the exact size.
+5. Alias mounts (tracefs/debugfs-class) share one inode set; a mount
+   that aliases another's tree must not create a second identity.
+
+Review for:
+- [ ] Reference implementation consulted (diff cites the function)?
+- [ ] Errno values match the reference for each failure arm?
+- [ ] Optional args validated conditionally, mirroring the reference?
+- [ ] Every fd→private-data downcast guarded by an ops/type check?
+- [ ] Any new mount/tree sharing that could split inode identity?
+
+## 6. Error handling and panic discipline
+
+Safe Rust turns most corruption classes into loud panics — that is the
+design. A panic found by stress/fuzz is fixed FIRST (user directive:
+whoever finds it fixes it immediately), and data corruption outranks
+everything.
+
+Rules:
+1. Do not wrap low-level failures into fake high-level errnos (the
+   EIO-wrapping family: a mount failure, an mkdtemp and a pbench
+   mkdir all surfacing EIO from one used.idx race masked the root
+   cause for weeks). Propagate the real cause.
+2. No invented healers for lock/ownership state; the fix is in the
+   protocol construction (user directive; the lying-slot heal
+   precedent was reverted for cause).
+3. Panic paths: the printer is non-sleeping (lock-free ring + NMI
+   direct write + deferred drain), prints epc/ra/sp/badaddr + stack
+   words, Location BEFORE the long message, and is re-entrancy-safe
+   (KERNPANIC re-entry halts the cpu).
+4. Symbolization uses the booted ELF's own symbols (cgu hashes are
+   not build identities) — a panic triage that skips this mislocates.
+5. Containment (gates, screens, asserts) is welcome; silent repair is
+   not. A detector that corrects state on suspicion is deleted, not
+   kept.
+
+Review for:
+- [ ] Any errno wrapping that hides a lower-level distinct cause?
+- [ ] Any new corrective write to suspicious-but-unproven state?
+- [ ] Panic-path changes keep the printer non-sleeping and
+      re-entrancy-safe?
+- [ ] Any new detector that heals instead of reporting?
+
+## 7. Performance discipline
+
+The merge gate (AGENTS.md) is binding: functional AND performance are
+both merge dimensions. General principle: if a change's performance
+effect cannot be measured with existing tools, ADD the tool —
+measuring is part of the change.
+
+Rules:
+1. Tier-1 census boot for every kernel change; Tier-2 pbench for
+   hot-path changes (mm/sched/fs/ipc/binder/timer/arch-trap); Tier-3
+   IF=0 for allocator/IRQ-path changes. Named guarded domains report
+   their domain check explicitly.
+2. Hot paths carry no prints (budgeted, first-N only, and never under
+   the GRQ — a printk under the GRQ re-acquires it through the kmsg
+   wake: the grq-lock-1st discipline; capture fields under the lock,
+   emit after release).
+3. Invariant checks on hot paths use asserts, not prints (the
+   printk-GRQ self-deadlock precedent).
+4. Benchmarks compare same-accel both sides (KVM vs TCG is a 6x
+   distortion); rerun-once on out-of-band reads before calling a
+   regression.
+5. LTP/TIMEOUT-class failures are P0 and handled before any
+   optimization work.
+
+Review for:
+- [ ] Gate tier satisfied and the domain check reported?
+- [ ] Any print added on a hot path? Budget + lock context?
+- [ ] Any invariant check expressed as a print instead of an assert?
+- [ ] Cross-accel comparisons in the evidence?
+
+## 8. Observability
+
+New observability goes through the unified trace-event framework
+(`kernel/src/trace/`, tracefs-exposed), reference-shaped. The bespoke
+`dfx=` switch table is FROZEN legacy — it works for lanes still
+hunting with it but must not grow.
+
+Review for:
+- [ ] New diagnostics as tracepoints, not new dfx= switches?
+- [ ] Tracepoint naming/shape matches the reference event?
+
+## 9. Testing
+
+Rules:
+1. All kernel unit tests live in `kernel/src/tests/` (test_layout_gate
+   blocks cfg(test)/#[test] blocks elsewhere); no test-only cfg
+   switches in production code paths.
+2. Guest probe sources are archived as `userspace/tests/probes.tar.gz`
+   + extraction script ONLY — never loose guest sources under `test/`.
+3. Flakes vs regressions: any new failure in a wide scan is rerun
+   twice in isolation before it is called a regression (host load
+   produces timeout/precision flakes).
+4. The fuzz fleet stays armed: a new image builder script goes in
+   `scripts/test/` (mkfleet-fsfuzz.sh is the pattern), images live in
+   run/fleet/images/, and every FSFUZZ-ODD class is filed in the
+   stress report with a quantified rate.
+5. Panic-class findings get the fix FIRST, then the filing.
+6. Coverage work runs on its own worktree (cov-metrics pattern) so
+   measurements don't fight foreign sessions for shared images.
+
+Review for:
+- [ ] Tests in kernel/src/tests/? Gate green?
+- [ ] Guest sources tarballed, not loose?
+- [ ] New failure rerun 2x isolated before regression is claimed?
+- [ ] New fuzz findings quantified and filed?
+
+## 10. Build, images, and runtime infrastructure
+
+Rules:
+1. Never place real image bytes inside a worktree; images live in
+   /home/william/rux-images/ (or run/ for rebuildable scratch) and
+   worktrees reference them by SYMLINK; boots use -snapshot +
+   file.locking=off.
+2. One ELF per target path at a time: NEVER run `make test` (or any
+   rebuild) concurrently with a boot campaign reading the same target
+   ELF — the booted kernel silently becomes the wrong binary (a full
+   16-way round was invalidated exactly this way). Use separate
+   CARGO_TARGET_DIR or sequence the runs.
+3. Insertion/linker changes keep .ex_table (KEEP) and the layout
+   ASSERTs (28/32 MB window) — a gc-sections drop of the exception
+   table makes every user-space fault panic.
+4. ksyms.bin/ksyms_generated.rs are regenerated and committed when
+   kernel symbols change ("regenerated for ..." commits); don't leave
+   them dirty across pushes.
+5. A memory-layout resize (LAYOUT-n) updates the linker ASSERT and
+   the boot-time reserve together, with the old window documented.
+6. Shared images with a live writer need the lock-check before boot;
+   a failed suite launch on "write lock" is retried, not debugged.
+
+Review for:
+- [ ] Any concurrent rebuild against an ELF a boot is reading?
+- [ ] Image bytes placed inside a worktree?
+- [ ] Linker section changes re-checked against ex_table and the
+      layout ASSERTs?
+- [ ] ksyms regenerated and committed with the symbol change?
+
+## 11. Git and repository hygiene
+
+Rules:
+1. Every independent functional point is its own commit; no omnibus
+   commits. Each commit builds.
+2. Commit messages, comments, docs, code — English only.
+3. Push is chained on a build success (a bad tree was pushed once,
+   feb54f0a — never again); after push, verify origin builds (the
+   shared-origin poisoning incident: parallel sessions re-hashed and
+   merged unreviewed products).
+4. The main repo root stays clean: no scratch scripts/drivers/logs.
+   Boot drivers and temp scripts live in YOUR worktree's run/;
+   shareable scripts go to scripts/test/ with a committed purpose.
+5. Never `git add -A` in the main repo; never stash across sessions
+   (--keep-index took a doc edit into a stash and reverted the file —
+   the stash round-trip must be checked before continuing).
+6. Merge conflicts that touch the same subsystem get semantic
+   reconciliation, not mechanical hunk splicing.
+7. New work happens in /home/william/rux-agents/<name>/ worktrees;
+   the main tree is the integration point.
+
+Review for:
+- [ ] One functional point per commit, each builds?
+- [ ] Push chained on build success? origin verified after?
+- [ ] Any scratch files added to the repo root?
+- [ ] Any -A staging or cross-session stash?
+
+## 12. Language and documentation
+
+Rules:
+1. Standard technical language only — no invented jargon (ledger→
+   audit record, ratchet→monotonicity check, battery→test suite,
+   seam→interface...). The test: an engineer with no project history
+   reads any page once and understands.
+2. First use of a project term carries its definition; examples cite
+   actual code comments, not invented paraphrases.
+3. The word "Linux" and comparative claims appear ONLY in README;
+   everywhere else: "the reference kernel", "reference shape", with
+   data. No "better than" comparatives anywhere — design intent +
+   measured numbers.
+4. Every architectural advantage lands in rust-native-register.md
+   WITH measured evidence in the same change; every divergence in
+   design-divergences.md; every safety property in the ledger.
+5. Data pages keep only the LATEST reading — no best-of-N, no
+   cherry-picked runs; a worse number is reported as the regression
+   signal it is.
+
+Review for:
+- [ ] Any coined term in the diff? Replace or define at first use.
+- [ ] "Linux"/comparatives outside README?
+- [ ] Register/ledger/divergence entries updated with numbers in the
+      same change?
+- [ ] Only latest readings in data pages?
+
+## 13. Host operations (the harness environment)
+
+Rules:
+1. `pgrep -f <pattern>` matches its OWN command line — a waiter loop
+   testing `pgrep -f X` never exits, and a `pkill -f X` can self-kill.
+   Use `pgrep -x` (mind the 15-char comm truncation) or ps+grep.
+2. `pkill qemu` is forbidden; kill only PIDs you started, mapped
+   back to your worktree via /proc/PID/cwd.
+3. /tmp filling kills everything (ENOSPC with silent empty outputs);
+   the recovery is a zero-output rm of the filling files. Gate-image
+   scratch is deleted after use.
+4. Background chains avoid `cd X && A & B` forms (the cd leaks into
+   B); background work goes through a script file.
+5. Backticks inside double-quoted commit messages execute as command
+   substitution (two commit messages lost words this way) — write
+   messages via -F file for anything with markup.
+6. Foreign QEMUs are other lanes' work: the perf gate refuses at 2+
+   foreign instances; wait for the fleet to drain rather than killing
+   other lanes' boots. Stale instances whose owning driver is gone
+   (verify: no live driver process, cwd maps to a finished campaign)
+   are cleaned by the patrol.
+7. Quota-death protocol: no quota → run the full test daemon; quota
+   back → aggregate status, stop the daemon, resume lanes.
+
+Review for:
+- [ ] Any new waiter/pkill with a self-matching pattern?
+- [ ] Any host scratch left to accumulate in /tmp?
+- [ ] Background chains with cd-leak forms?
+- [ ] Commit messages with markup written inline instead of -F?
+
+## 14. Maintenance protocol
+
+- This document is append-mostly. A merged round that closes a new
+  bug class adds the class to the relevant section with its incident
+  citation and checklist item(s), in the same change (same discipline
+  as the safety-and-performance ledger).
+- Rules are retired only when the class is structurally impossible
+  (say so in the entry; keep the history line).
+- Conflicts between this document and AGENTS.md resolve in favor of
+  AGENTS.md (policy) with this document carrying the technical detail.
+- Reviewers: walk sections 1–6 for kernel diffs; 7–9 for anything
+  touching hot paths or diagnostics; 10–13 for infrastructure and
+  tooling diffs.
