@@ -1388,7 +1388,28 @@ fn handle_breakpoint(regs: &mut PtRegs) {
                                                 return;
                                             }
                                             // Kernel-mode int3 is a kernel bug (kgdb-style breakpoints are
-                                            // not wired up).
+                                            // not wired up). With the active-instrumentation layer
+                                            // compiled in, an unclaimed int3 is a BUG IN THE ENGINE —
+                                            // name the refusal reason (mark state + the byte actually
+                                            // at the address) instead of a bare rip: the dbg-matrix2
+                                            // audit chased the ftrace-enable panic through three
+                                            // wrong theories before this line settled it.
+                                            #[cfg(feature = "debug-active")]
+                                            {
+                                                let addr = regs.rip.wrapping_sub(1);
+                                                let mut byte = [0u8; 1];
+                                                let byte_ok =
+                                                    crate::trace::edges::text_read(addr, &mut byte);
+                                                let (probe_marked, scan_marked, i3, db, rok, rmiss) =
+                                                    crate::trace::ftrace::is_marked_dbg(addr);
+                                                panic!(
+                                                    "trap: int3 in kernel mode at rip={:#x} (addr={:#x} probe_marked={} scan_marked={} byte@addr={:#x} byte_ok={} i3={} db={} rearm_ok={} rearm_miss={})",
+                                                    regs.rip, addr, probe_marked, scan_marked,
+                                                    if byte_ok { byte[0] } else { 0xFF },
+                                                    byte_ok, i3, db, rok, rmiss
+                                                );
+                                            }
+                                            #[cfg(not(feature = "debug-active"))]
                                             panic!("trap: int3 in kernel mode at rip={:#x}", regs.rip);
                                         }
 
