@@ -1078,6 +1078,7 @@ pub fn record_passes(event: &TraceEvent, args: &[u64; TRACE_ARGS]) -> bool {
 #[cfg(feature = "unit-test")]
 pub(crate) mod tests {
     use super::*;
+    use alloc::vec;
 
     /// A sched_switch-shaped field table for parser/eval tests.
     fn test_fields() -> Vec<(String, Field)> {
@@ -1134,6 +1135,14 @@ pub(crate) mod tests {
         // next_pid at byte 56 = slot 7 low half
         a[7] = 0;
         a
+    }
+
+    /// Compile + evaluate on the test record — the guest-suite entry
+    /// (kernel/src/tests/trace_filter.rs drives this; the #[test] fns
+    /// below run under a standard cargo test harness, which the kernel
+    /// suite does not use).
+    pub fn compile_and_eval(text: &str) -> Result<bool, &'static str> {
+        Ok(compile(text)?.eval(&rec()))
     }
 
     #[test]
