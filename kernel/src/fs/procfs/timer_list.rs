@@ -96,10 +96,17 @@ pub fn generate() -> Vec<u8> {
                 // The expiry, in nanoseconds. A jiffy-only timer has
                 // no high-resolution deadline; it is reported at the
                 // jiffy grid (KERNEL_HZ = 100).
+                // Wide intermediate, clamped to u64: a far-future expiry (a
+                // relative timerfd of centuries gives `expires` beyond
+                // u64::MAX / 1e9) overflowed the jiffy product here — a
+                // debug-build panic on a plain `cat /proc/timer_list`
+                // (x86 Ubuntu 24.04, 2026-12-03).
                 let expires_ns = if timer.expires_time != 0 {
-                    timer.expires_time * TICKS_TO_NS
+                    (timer.expires_time as u128 * TICKS_TO_NS as u128).min(u64::MAX as u128) as u64
                 } else {
-                    timer.expires * 1_000_000_000 / crate::config::KERNEL_HZ as u64
+                    ((timer.expires as u128 * 1_000_000_000)
+                        / crate::config::KERNEL_HZ as u128)
+                        .min(u64::MAX as u128) as u64
                 };
                 let in_ns = expires_ns.saturating_sub(now_ns);
                 out.push_str(&format!(
