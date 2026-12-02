@@ -10,7 +10,7 @@
 //! for longer than the threshold.
 
 #![forbid(unsafe_code)]
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use crate::debug::taint;
 use crate::debug::backtrace;
 
@@ -22,6 +22,14 @@ static HUNG_TASK_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(120);
 /// Panic instead of reporting when a hung task is detected (default: off)
 /// — /proc/sys/kernel/hung_task_panic.
 static HUNG_TASK_PANIC: AtomicBool = AtomicBool::new(false);
+
+/// Number of warning reports left before the detector goes silent
+/// (default 10; -1 = unlimited) — /proc/sys/kernel/hung_task_warnings.
+/// This IS the live budget the reference's sysctl_hung_task_warnings is:
+/// decremented per REPORT (not per detection round), a sysctl write
+/// resets it, 0 silences further reports. A negative other than -1 is
+/// refused by the sysctl writer.
+static HUNG_TASK_WARNINGS: AtomicI64 = AtomicI64::new(10);
 
 /// Live timeout (s) — sysctl read face.
 pub fn timeout_secs() -> u64 {
@@ -39,6 +47,38 @@ pub fn panic_on_hung_task() -> bool {
 
 pub fn set_panic_on_hung_task(v: bool) {
     HUNG_TASK_PANIC.store(v, Ordering::Relaxed);
+}
+
+/// Warning budget left (-1 = unlimited) — sysctl read face.
+pub fn warnings() -> i64 {
+    HUNG_TASK_WARNINGS.load(Ordering::Relaxed)
+}
+
+/// Reset the warning budget (the sysctl write; the reference resets its
+/// budget the same way — a write re-arms the reports).
+pub fn set_warnings(v: i64) {
+    HUNG_TASK_WARNINGS.store(v, Ordering::Relaxed);
+}
+
+/// Consume one warning from the budget. Returns false when the budget is
+/// exhausted (0): the report is suppressed. -1 (unlimited) never exhausts.
+fn consume_warning() -> bool {
+    loop {
+        let left = HUNG_TASK_WARNINGS.load(Ordering::Relaxed);
+        if left == 0 {
+            return false;
+        }
+        let next = if left > 0 { left - 1 } else { left }; // -1 stays
+        match HUNG_TASK_WARNINGS.compare_exchange(
+            left,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(_) => continue, // raced a concurrent report or sysctl write
+        }
+    }
 }
 
 /// Whether khungtaskd is running
@@ -205,10 +245,20 @@ fn check_tasks() {
                 let elapsed = now.saturating_sub(last_time);
                 if elapsed > timeout_ns {
                     // Hung task detected!
-                    report_hung_task(task, elapsed / 1_000_000_000);
+                    //
+                    // kernel.hung_task_warnings: the splat carries a global
+                    // budget (default 10, -1 = unlimited; the reference's
+                    // sysctl_hung_task_warnings, consumed per report). When
+                    // exhausted the report is suppressed — the detection
+                    // bookkeeping (panic policy, since-reset) runs exactly
+                    // the same, the reference's suppression semantics.
+                    if consume_warning() {
+                        report_hung_task(task, elapsed / 1_000_000_000);
+                    }
 
                     // kernel.hung_task_panic=1: die instead of waiting for
-                    // more reports (reference check_hung_task panic path).
+                    // more reports (reference check_hung_task panic path;
+                    // independent of the warning budget).
                     if panic_on_hung_task() {
                         panic!(
                             "hung_task: task {} blocked for more than {} seconds",

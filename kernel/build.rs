@@ -847,6 +847,11 @@ pub const DEBUG_SYSCOST: bool = {};
 /// fsw: fs hot-path counters (ext4/bio).
 pub const DEBUG_FSW: bool = {};
 
+/// filerd: cached-read cost anatomy probe — gates the /proc/filerd node
+/// (the ONE Rux-only procfs node; a release kernel exposes zero
+/// Rux-only proc nodes, the debug-alignment X2 verdict).
+pub const DEBUG_FILERD: bool = {};
+
 /// negmemo: negative-lookup-memo behavior probe.
 pub const DEBUG_NEGMEMO: bool = {};
 
@@ -1102,6 +1107,7 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         get_bool("features", "enable_debug_drill_softlockup", false),
         get_bool("features", "enable_debug_syscost", false),
         get_bool("features", "enable_debug_fsw", false),
+        get_bool("features", "enable_debug_filerd", false),
         get_bool("features", "enable_debug_negmemo", false),
         get_bool("features", "enable_debug_unixrd", false),
         get_bool("features", "enable_debug_cctx", false),

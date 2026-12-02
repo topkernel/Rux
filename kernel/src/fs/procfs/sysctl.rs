@@ -309,6 +309,60 @@ pub fn write_hung_task_panic(input: &[u8]) -> i32 {
     }
 }
 
+/// /proc/sys/kernel/hung_task_warnings — the global warning-report budget
+/// (default 10; -1 = unlimited; 0 = silent). The reference stores it as an
+/// int with a SYSCTL_NEG_ONE floor; a lower value is EINVAL.
+pub fn generate_hung_task_warnings() -> Vec<u8> {
+    alloc::format!("{}\n", crate::debug::hung_task::warnings()).into_bytes()
+}
+
+pub fn write_hung_task_warnings(input: &[u8]) -> i32 {
+    let einval = -(crate::errno::constants::EINVAL as i32);
+    // Signed parse (the budget accepts -1): optional '-' then the decimal
+    // digits, then nothing but whitespace — the parse_u64 discipline.
+    // (The whitespace-only payload never reaches the handlers: the procfs
+    // sysctl write dispatch intercepts it before dispatch — the shell's
+    // split trailing-newline write is a no-op at that layer.)
+    let text = core::str::from_utf8(input).unwrap_or("");
+    let trimmed = text.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n');
+    let (neg, digits) = trimmed.strip_prefix('-').map_or((false, trimmed), |d| (true, d));
+    match digits.parse::<u64>() {
+        Ok(v) => {
+            let signed = i64::try_from(v).ok();
+            match signed.map(|s| if neg { -s } else { s }) {
+                Some(v @ -1..=i64::MAX) => {
+                    crate::debug::hung_task::set_warnings(v);
+                    0
+                }
+                _ => einval,
+            }
+        }
+        Err(_) => einval,
+    }
+}
+
+/// /proc/sys/kernel/softlockup_panic — panic instead of continuing when a
+/// soft lockup is reported (default 0 = report only; 1 = the report is
+/// emitted first, then the policy panics — the reference's
+/// report-then-policy ordering).
+pub fn generate_softlockup_panic() -> Vec<u8> {
+    alloc::format!(
+        "{}\n",
+        if crate::debug::softlockup::softlockup_panic() { 1 } else { 0 }
+    )
+    .into_bytes()
+}
+
+pub fn write_softlockup_panic(input: &[u8]) -> i32 {
+    match parse_u64(input) {
+        Ok(v @ 0..=1) => {
+            crate::debug::softlockup::set_softlockup_panic(v == 1);
+            0
+        }
+        _ => -(crate::errno::constants::EINVAL as i32),
+    }
+}
+
 /// /proc/sys/kernel/watchdog — master softlockup-detector switch
 /// (default 1 = on, the pre-knob behavior).
 pub fn generate_watchdog() -> Vec<u8> {
@@ -317,6 +371,51 @@ pub fn generate_watchdog() -> Vec<u8> {
         if crate::debug::softlockup::watchdog_enabled() { 1 } else { 0 }
     )
     .into_bytes()
+}
+
+// ============================================================================
+// eBPF knobs (reference names; a kernel built without CONFIG_BPF
+// registers neither file — the same absence rule, see the registration
+// site in mod.rs)
+// ============================================================================
+
+/// /proc/sys/kernel/bpf_stats_enabled — per-program run-statistics toggle
+/// (default 0). When on, every program run counts {run_cnt, run_time_ns}
+/// into its program object (bpf::prog::BpfProgStats, accumulated at the
+/// interp entry — the reference's static-key enter/exit accounting).
+/// The userspace readout is BPF_OBJ_GET_INFO_BY_FD run stats, a Phase-3
+/// surface: the counters accumulate now, the info command is documented
+/// absent (bpf/mod.rs).
+pub fn generate_bpf_stats_enabled() -> Vec<u8> {
+    alloc::format!(
+        "{}\n",
+        if crate::bpf::stats_enabled() { 1 } else { 0 }
+    )
+    .into_bytes()
+}
+
+pub fn write_bpf_stats_enabled(input: &[u8]) -> i32 {
+    match parse_u64(input) {
+        Ok(v @ 0..=1) => {
+            crate::bpf::set_stats_enabled(v == 1);
+            0
+        }
+        _ => -(crate::errno::constants::EINVAL as i32),
+    }
+}
+
+/// /proc/sys/kernel/unprivileged_bpf_disabled — the privilege-policy
+/// self-description. Rux's policy is fixed on (every bpf(2) command
+/// requires CAP_BPF/CAP_SYS_ADMIN, bpf/mod.rs), which is the reference
+/// value 2: unprivileged calls disabled AND the knob itself locked. The
+/// file serves the constant 2; writes are refused (EPERM, the
+/// locked-at-2 semantics — there is nothing the write could change).
+pub fn generate_unprivileged_bpf_disabled() -> Vec<u8> {
+    alloc::format!("{}\n", crate::bpf::unprivileged_bpf_disabled()).into_bytes()
+}
+
+pub fn write_unprivileged_bpf_disabled(_input: &[u8]) -> i32 {
+    -(crate::errno::constants::EPERM as i32)
 }
 
 pub fn write_watchdog(input: &[u8]) -> i32 {

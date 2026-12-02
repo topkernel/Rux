@@ -2157,3 +2157,31 @@ Remaining create-path anatomy after this round: callback ~60-70 µs
 µs, resolve ~3 µs — the create row continues toward the reference's
 ~5 µs via the true-journaling round (the per-op registration/
 publication chain) and block-set batching.
+
+### Create-callback fine attribution (2026-12-02, openpath stages 7/8, 300-file linear regime)
+
+Stage 7 fires after ext4_new_inode + write_inode_disk inside
+ext4_create_inner; stage 8 after ext4_add_entry_locked. 93 complete
+sequences:
+
+- resolve 1 µs; **(0→7) bracket+locks+orlov+bitmap RMW+desc
+  updates+itable+write_inode 19 µs**; **(7→8) add_entry_locked
+  (dir purge + dir inode read + dx probe + insert + seal) 27 µs**;
+  **(8→2) journal_stop + publication drain + touch_parent_dir (a full
+  parent-inode RMW per create) + refresh_parent_dir_cache +
+  create_vfs_inode_in 27 µs**; dentry 4 + File 1 + ops 3 + install 1.
+
+The reference side of each segment (namei.c/ialloc.c): handle credit
+arithmetic + pinned-bh bitmap bit + pinned desc edit + in-memory inode
+init + mark_inode_dirty (segment 1); dx probe on pinned bhs + in-place
+insert + mark dirty (segment 2); mark_inode_dirty on the in-memory
+parent inode — no disk round trip (segment 3). Linux total ≈ 5 µs.
+
+The reference-shaped fixes, in order: (a) touch_parent_dir keeps the
+parent inode in the in-memory cache and batches the time update — no
+per-create disk RMW; (b) the bitmap RMW and the dir-inode read convert
+to pinned-bh in-place edits (the leaf-insert conversion from delta 1,
+applied to the remaining clone sites); (c) dir_blocks_purge goes away
+when the block memo reads the current bh state instead of a stale
+snapshot. Each is a bounded change; together they target the ~73 µs
+callback + tail.

@@ -10,9 +10,39 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::map::BpfMap;
 use super::uapi;
+
+/// Per-program run statistics, accumulated while
+/// `kernel.bpf_stats_enabled` is on — the reference's bpf_prog::stats
+/// {run_time_ns, run_cnt} pair (its static-branch-gated enter/exit
+/// accounting; Rux measures with two clock reads + two relaxed adds per
+/// run, gated by one relaxed load of the knob at the interp entry).
+pub struct BpfProgStats {
+    /// How many times the program ran while stats were enabled.
+    pub run_cnt: AtomicU64,
+    /// Cumulative interpreter time across those runs, in ns.
+    pub run_time_ns: AtomicU64,
+}
+
+impl BpfProgStats {
+    pub const fn new() -> Self {
+        Self {
+            run_cnt: AtomicU64::new(0),
+            run_time_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Account one execution (called by interp::run only while stats
+    /// are enabled — the knob is the gate, the reference's static key).
+    #[inline]
+    pub fn record_run(&self, elapsed_ns: u64) {
+        self.run_cnt.fetch_add(1, Ordering::Relaxed);
+        self.run_time_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    }
+}
 
 /// One decoded eBPF instruction (uapi bpf_insn, byte layout
 /// code/dst:src/off/imm, little-endian).
@@ -59,6 +89,9 @@ pub struct BpfProg {
     /// order. The fire path pre-locks these (id order) — INV-BPF-1.
     pub maps: Vec<Arc<BpfMap>>,
     pub verified: bool,
+    /// Run statistics (kernel.bpf_stats_enabled) — zero-cost until the
+    /// knob is on (interp::run skips the accounting entirely when off).
+    pub stats: BpfProgStats,
 }
 
 impl BpfProg {
