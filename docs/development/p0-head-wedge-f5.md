@@ -133,3 +133,27 @@ points move with state, deterministic per boot. Next probe: a
 sleeping-task kernel-stack dump for the parked fuzzer (khungtaskd
 covers UNINTERRUPTIBLE only), then the pin-drain wait in
 epoll_file_close and the sweep's close() of leaked special fds.
+
+## F4 sharpened (2026-12-02): the park correlates with the fdreap retire cycle
+
+Park-window facts (riscv64 fsfuzz, sweep-era): the last kernel lines
+before silence are `REAP-DIAG run=0` then `run=1` — fdreapd ran two
+reaper rounds and stopped printing; the fuzzer's close loop parks
+waiting for a retire that never completes. The TICKET semaphore
+(audited this round) is disciplined — post-R77 CAS counting never
+loses a token (up = fetch_add + wake_one; down = CAS-take with the
+register/recheck lost-wake discipline). The interaction to instrument
+next is the RETRY LOOP, not the semaphore: when
+synchronize_rcu_forced_sleepy("fdreap") fails its budget, fdreapd
+requeues + up()s its own ticket + re-downs — a paced kernel-mode
+retry that never prints a run line; the RCU-GP-BOUND prints
+("no full quiescent round") show the grace it waits for can never
+close while the only other CPU is the parked fuzzer. The audit
+question: does the fuzzer's close-side retire wait report QS (via its
+schedule point) — if that report is missing on the riscv64 close
+path, the grace starves exactly as captured.
+
+Separate finding: `sbi: send_ipi to hart 4/5/6/7 failed (-3
+INVALID_PARAM)` in the same window — an IPI caller iterating harts
+past the 2-CPU online count. Benign-looking but a real bounds bug;
+own line for the IPI sweep.
