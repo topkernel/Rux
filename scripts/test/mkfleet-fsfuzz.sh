@@ -24,7 +24,7 @@ trap 'rm -rf "$STAGING"' EXIT
 command -v riscv64-linux-gnu-gcc >/dev/null || { echo "need riscv64-linux-gnu-gcc" >&2; exit 1; }
 [ -f "$SDK/lib/crt1.o" ] || { echo "need the riscv64 musl SDK (make sdk)" >&2; exit 1; }
 
-mkdir -p "$OUT_DIR" "$STAGING/test"
+mkdir -p "$OUT_DIR" "$STAGING/test" "$STAGING/tmp" "$STAGING/dev" "$STAGING/proc" "$STAGING/etc"
 
 riscv64-linux-gnu-gcc -march=rv64gc_zba_zbb_zbs -static -O1 -Wall \
     -nostdinc -isystem "$SDK/include" -nostdlib \
