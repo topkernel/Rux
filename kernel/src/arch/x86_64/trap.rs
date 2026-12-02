@@ -1521,8 +1521,6 @@ pub fn segv_hist_age(tid: u32) -> Option<(u64, u64)> {
 /// garbage pointer (the gnome-shell ELF-magic wild-jump class:
 /// fault == 0x010102464c457f == LE bytes "\x7fELF\x02\x01\x01\x00").
 /// Diagnostic only: every read is checked through the page-table walk.
-pub(crate) static USEGV_FOR_ENTERED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
 // HOTPATH-PRINT (whole fn): fatal-path forensics — one dump per user
 // SIGSEGV death; the sending task exits immediately after.
 /// Collected into `arch::arch_floor` (INV-ARCH-TRAP-43): the unsafe floor moved there
@@ -1540,8 +1538,6 @@ pub(crate) fn user_segv_forensics(regs: &PtRegs, fault_addr: u64) {
 /// recursion prints the dump again and faults again — the print/read
 /// loop that wedged sc195's cpu0 for ~855 s (hardirq-held, rip parked
 /// in the UART `inb`). Second entry prints one marker and halts.
-pub(crate) static KP_DUMP_ENTERED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
 /// Collected into `arch::arch_floor` (INV-ARCH-TRAP-42): the unsafe floor moved there
 /// verbatim; this safe wrapper keeps the original call path.
 pub(crate) fn handle_page_fault(regs: &mut PtRegs) {

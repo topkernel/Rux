@@ -2856,7 +2856,9 @@ pub mod riscv64 {
                     // entry prints one marker and halts) and a bounded walk (the
                     // task's real kernel-stack top; 16K-aligned sp heuristic
                     // otherwise).
-                    if KP_DUMP_ENTERED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                    if crate::debug::oops::die_lock_enter() {
+                        // The lock must not die with this CPU: later oopsing CPUs wait on it.
+                        crate::debug::oops::die_lock_release_parking();
                         putfrag(b"trap: KERNPANIC re-entered during dump; halting cpu=");
                         {
                             let c = crate::arch::cpu_id();
@@ -2918,7 +2920,7 @@ pub mod riscv64 {
                     // aligned sp heuristic when there is no task context):
                     // "the kernel stack is always mapped" is false for the
                     // boot stack at the image end, and a past-top read is the
-                    // print/read recursion the KP_DUMP_ENTERED latch above
+                    // print/read recursion the die_lock (debug::oops::die_lock_enter) above
                     // exists to stop.
                     if regs.kernel_mode() {
                         let kstack_top: usize = crate::sched::current()
@@ -3136,6 +3138,9 @@ pub mod riscv64 {
                     // real panic (interrupt context, oops=panic, idle task —
                     // pstore + panic= apply) or the faulting task dies with
                     // SIGSEGV and the machine keeps running.
+                    // The raw dump is done: oops_end()'s die_lock release,
+                    // before the Linux-shaped report takes the lock itself.
+                    crate::debug::oops::die_lock_exit();
                     crate::debug::oops::oops(
                         crate::debug::oops::Kind::PageFault { addr: fault_addr },
                         &|w: &mut crate::debug::backtrace::ConsoleWriter| {
@@ -13441,7 +13446,9 @@ pub mod x86_64 {
                     // - the kp-stk walk is bounded by the task's real
                     //   kernel-stack top (16K-aligned rsp heuristic when there is
                     //   no task context), stopping at the first past-top word.
-                    if KP_DUMP_ENTERED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                    if crate::debug::oops::die_lock_enter() {
+                        // The lock must not die with this CPU: later oopsing CPUs wait on it.
+                        crate::debug::oops::die_lock_release_parking();
                         // gw2 (oh-launch round 6, gdbstub on the live wedge): a
                         // CPU arriving here parks in the eternal halt loop WITH
                         // WHATEVER IT HELD — seven CPUs spun on the GRQ behind
@@ -13541,7 +13548,7 @@ pub mod x86_64 {
                     // kernel-stack top (16K-aligned rsp heuristic when there is
                     // no task context). A read past the mapping would fault back
                     // into this handler — the exact print/read recursion that
-                    // wedged sc195's cpu0 for ~855 s; the KP_DUMP_ENTERED latch
+                    // wedged sc195's cpu0 for ~855 s; the die_lock (debug::oops::die_lock_enter)
                     // above is the safety net if any dump read still faults.
                     let mut kstack_top: usize = crate::sched::current()
                         .map(|t|  (*t).kernel_stack_top() )
@@ -13719,7 +13726,7 @@ pub mod x86_64 {
                             if p.is_null() { return 0; }
                             // SAFETY: kernel linear-map diagnostic read, same
                             // contract as the kp-stk scan above (bounded by the
-                            // KP_DUMP_ENTERED latch; the page is mapped or the
+                            // die_lock (debug::oops::die_lock_enter); the page is mapped or the
                             // latch stops the recursion).
                             { unsafe { core::ptr::read_volatile(p as *const u64) } }
                         }
@@ -13783,6 +13790,9 @@ pub mod x86_64 {
                     // report, pstore capture, then either a real panic
                     // (interrupt context / oops=panic / idle) or the faulting
                     // task dies with SIGSEGV and the machine keeps running.
+                    // The raw dump is done: oops_end()'s die_lock release,
+                    // before the Linux-shaped report takes the lock itself.
+                    crate::debug::oops::die_lock_exit();
                     crate::debug::oops::oops(
                         crate::debug::oops::Kind::PageFault { addr: fault_addr },
                         &|w: &mut crate::debug::backtrace::ConsoleWriter| {
@@ -13809,7 +13819,9 @@ pub mod x86_64 {
             // Second entry: one raw marker, release any stranded runqueue, IRQs
             // off, eternal halt (the round-11 parked-CPU discipline — a dead CPU
             // never takes interrupts again).
-            if USEGV_FOR_ENTERED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            if crate::debug::oops::die_lock_enter() {
+                // The lock must not die with this CPU: later oopsing CPUs wait on it.
+                crate::debug::oops::die_lock_release_parking();
                 for &b in b"trap: user_segv_forensics re-entered; halting cpu=" {
                     crate::console::uart_putc_raw(b);
                 }
@@ -14404,7 +14416,7 @@ pub mod x86_64 {
             // whole-boot wedge with the forensics silenced (the mmap05->shmdt01
             // pair-reproducer face). The recursion guard itself is unchanged:
             // a fault WHILE this dump is in flight still takes the fr13 halt.
-            USEGV_FOR_ENTERED.store(false, core::sync::atomic::Ordering::Release);
+            crate::debug::oops::die_lock_exit();
         }
 
         // INV-ARCH-TRAP-44 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe

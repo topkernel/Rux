@@ -45,7 +45,7 @@
 
 #![forbid(unsafe_code)]
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use crate::debug::backtrace::ConsoleWriter;
 use crate::debug::taint;
@@ -70,11 +70,72 @@ pub enum Kind {
 /// `die_counter`, per boot).
 static OOPS_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Re-entrancy latch: a fault INSIDE this report (a wild frame pointer
-/// in the stack walk, a bad comm pointer) must not recurse — the
-/// second entry parks that CPU with one marker line, the same
-/// discipline as the trap printers' `KP_DUMP_ENTERED`.
-static OOPS_ENTERED: AtomicBool = AtomicBool::new(false);
+/// The report lock — `oops_begin()`/`oops_end()`'s `die_lock` protocol
+/// (arch/x86/kernel/dumpstack.c):
+///
+/// ```c
+/// if (!arch_spin_trylock(&die_lock)) {
+///         if (cpu == die_owner)
+///                 /* nested oops. should stop eventually */;
+///         else
+///                 arch_spin_lock(&die_lock);
+/// }
+/// die_nest_count++;
+/// die_owner = cpu;
+/// ```
+///
+/// One CPU prints at a time; a second CPU oopsing while the first
+/// prints WAITS for it; only a fault nested on the owner CPU takes the
+/// nested branch. Every trap-path report printer shares it: the
+/// KERNPANIC raw dumps (x86_64, riscv64), the user-SIGSEGV forensics
+/// and this report.
+///
+/// The Rux printers park the CPU on the nested branch — a fault inside
+/// a report's own probing does not "stop eventually" here — and release
+/// before parking, because a lock must not die with its owner. The old
+/// shape was one global "entered" flag per printer that could not tell
+/// the owner from another CPU: two processes faulting on two CPUs in
+/// the same instant (avahi-daemon's parent and child, x86 Ubuntu
+/// 2026-12-02) parked the second CPU forever in the halt loop — a CPU
+/// lost to a diagnostic printer — and the oops flag was never cleared
+/// on the task-dies path, so the next oops on any CPU parked too.
+static DIE_LOCK: AtomicBool = AtomicBool::new(false);
+static DIE_OWNER: AtomicIsize = AtomicIsize::new(-1);
+
+/// Take the report lock; `true` = the calling CPU is the owner already
+/// (the nested branch).
+pub fn die_lock_enter() -> bool {
+    let cpu = crate::arch::cpu_id() as isize;
+    if DIE_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        if DIE_OWNER.load(Ordering::Relaxed) == cpu {
+            return true;
+        }
+        // Another CPU is printing its report: wait for it.
+        while DIE_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+    }
+    DIE_OWNER.store(cpu, Ordering::Relaxed);
+    false
+}
+
+/// Release the report lock (the `oops_end` half).
+pub fn die_lock_exit() {
+    DIE_OWNER.store(-1, Ordering::Relaxed);
+    DIE_LOCK.store(false, Ordering::Release);
+}
+
+/// Release the report lock from the nested branch, which parks this
+/// CPU for good.
+pub fn die_lock_release_parking() {
+    die_lock_exit();
+}
 
 /// `panic_on_oops` — seeded from the `oops=panic` kernel parameter
 /// (Linux panic.c's `oops_setup`) and writable at runtime through
@@ -113,7 +174,8 @@ pub fn set_panic_on_oops(on: bool) {
 pub fn oops(kind: Kind, regs_dump: &dyn Fn(&mut ConsoleWriter)) -> ! {
     // Latch first: recursion inside the report parks here instead of
     // nesting forever.
-    if OOPS_ENTERED.swap(true, Ordering::Relaxed) {
+    if die_lock_enter() {
+        die_lock_release_parking();
         // INV-FOR-6 raw-console edge (panic path, locks down).
     let mut put = |b: u8| crate::debug::forensics_edges::console_put_raw(b);
         for &b in b"trap: oops re-entered during report; halting\n" {
@@ -218,6 +280,10 @@ pub fn oops(kind: Kind, regs_dump: &dyn Fn(&mut ConsoleWriter)) -> ! {
     }
 
     // ---- policy: Linux oops_end / make_task_dead ----
+    // oops_end() drops die_lock BEFORE the policy runs: the park arms
+    // below must not leave the lock with a dead owner, and the
+    // task-dies arm never comes back through here.
+    die_lock_exit();
     // gw2/fm5 (oh-launch round 6): EVERY arm of this policy either parks
     // the CPU (the panic!s) or runs the dying task's exit (do_exit) —
     // and the fault that brought us here may have struck INSIDE a GRQ

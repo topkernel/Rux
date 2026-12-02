@@ -731,8 +731,6 @@ fn sigbus_has_handler() -> bool {
 /// frame walk on a wild fp) re-enters the handler; without the latch the
 /// print/read recursion never terminates (the riscv64 unit-test
 /// double-fault family). Second entry prints one marker and halts.
-pub(crate) static KP_DUMP_ENTERED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
 /// Collected into `arch::arch_floor` (INV-ARCH-TRAP-21): the unsafe floor moved there
 /// verbatim; this safe wrapper keeps the original call path.
 pub(crate) fn handle_page_fault(regs: &mut PtRegs, access_type: u32) {
