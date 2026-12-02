@@ -2856,7 +2856,9 @@ pub mod riscv64 {
                     // entry prints one marker and halts) and a bounded walk (the
                     // task's real kernel-stack top; 16K-aligned sp heuristic
                     // otherwise).
-                    if KP_DUMP_ENTERED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                    if crate::debug::oops::die_lock_enter() {
+                        // The lock must not die with this CPU: later oopsing CPUs wait on it.
+                        crate::debug::oops::die_lock_release_parking();
                         putfrag(b"trap: KERNPANIC re-entered during dump; halting cpu=");
                         {
                             let c = crate::arch::cpu_id();
@@ -2918,7 +2920,7 @@ pub mod riscv64 {
                     // aligned sp heuristic when there is no task context):
                     // "the kernel stack is always mapped" is false for the
                     // boot stack at the image end, and a past-top read is the
-                    // print/read recursion the KP_DUMP_ENTERED latch above
+                    // print/read recursion the die_lock (debug::oops::die_lock_enter) above
                     // exists to stop.
                     if regs.kernel_mode() {
                         let kstack_top: usize = crate::sched::current()
@@ -3136,6 +3138,9 @@ pub mod riscv64 {
                     // real panic (interrupt context, oops=panic, idle task —
                     // pstore + panic= apply) or the faulting task dies with
                     // SIGSEGV and the machine keeps running.
+                    // The raw dump is done: oops_end()'s die_lock release,
+                    // before the Linux-shaped report takes the lock itself.
+                    crate::debug::oops::die_lock_exit();
                     crate::debug::oops::oops(
                         crate::debug::oops::Kind::PageFault { addr: fault_addr },
                         &|w: &mut crate::debug::backtrace::ConsoleWriter| {
@@ -12566,6 +12571,38 @@ pub mod x86_64 {
             // Join the scheduler (registers this CPU's idle task in the
             // per-CPU scheduler state, then never returns).
             crate::sched::init_secondary(cpu);
+            // The idle task continues on ITS OWN kernel stack — the one
+            // sched::init allocated for it like every other task's (the
+            // stack budget, the cache canary and the rsp0 bookkeeping all
+            // name that stack). The reference hands an AP the idle
+            // thread's stack as its initial stack (fork_idle() is an
+            // ordinary copy_process; arch/x86/kernel/smpboot.c:
+            // `initial_stack = idle->thread.sp`); the static boot stack
+            // above is bring-up scratch only.
+            //
+            // 2026-12-02, the idle-jump family ("Attempted to kill the
+            // idle task", rip=0, 8 boots): the idle loop ran on the 64KB
+            // boot stack, where a deep idle-context chain (the periodic
+            // task dump → kthread_run → Task::new_task_at: 37KB + 32KB of
+            // frames in the DEBUG profile) grew past the slot bottom into
+            // the neighbouring cpu's slot and zeroed its idle frames —
+            // hbpwatch caught new_task_at's memcpy writing there.
+            if let Some(top) = crate::sched::current().and_then(|t| t.get_kernel_stack()) {
+                // SAFETY: final handoff — `call` with a 16-aligned rsp
+                // gives the callee the ABI entry alignment; the pushed
+                // return address is never used (cpu_idle_loop is `!`).
+                // No frame of the boot stack is live after the switch.
+                unsafe {
+                    core::arch::asm!(
+                        "mov rsp, {sp}",
+                        "xor rbp, rbp",
+                        "call {entry}",
+                        sp = in(reg) top as usize,
+                        entry = in(reg) crate::sched::cpu_idle_loop as usize,
+                        options(noreturn),
+                    )
+                }
+            }
             crate::sched::cpu_idle_loop();
         }
 
@@ -13417,7 +13454,9 @@ pub mod x86_64 {
                     // - the kp-stk walk is bounded by the task's real
                     //   kernel-stack top (16K-aligned rsp heuristic when there is
                     //   no task context), stopping at the first past-top word.
-                    if KP_DUMP_ENTERED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                    if crate::debug::oops::die_lock_enter() {
+                        // The lock must not die with this CPU: later oopsing CPUs wait on it.
+                        crate::debug::oops::die_lock_release_parking();
                         // gw2 (oh-launch round 6, gdbstub on the live wedge): a
                         // CPU arriving here parks in the eternal halt loop WITH
                         // WHATEVER IT HELD — seven CPUs spun on the GRQ behind
@@ -13517,11 +13556,24 @@ pub mod x86_64 {
                     // kernel-stack top (16K-aligned rsp heuristic when there is
                     // no task context). A read past the mapping would fault back
                     // into this handler — the exact print/read recursion that
-                    // wedged sc195's cpu0 for ~855 s; the KP_DUMP_ENTERED latch
+                    // wedged sc195's cpu0 for ~855 s; the die_lock (debug::oops::die_lock_enter)
                     // above is the safety net if any dump read still faults.
-                    let kstack_top: usize = crate::sched::current()
+                    let mut kstack_top: usize = crate::sched::current()
                         .map(|t|  (*t).kernel_stack_top() )
                         .unwrap_or(((regs.rsp as usize | 0x3fff) + 1));
+                    // The idle tasks run on the STATIC per-CPU boot stacks
+                    // while their declared stack is the boot-time slab stack
+                    // (numerically below the image), so the declared bound
+                    // trips at the first word and the words at the faulting
+                    // sp never print. When rsp itself lies in a boot-stack
+                    // slot, the slot top is the real bound (the reference's
+                    // show_stack prints around the faulting sp).
+                    let (bs_lo, bs_hi) = crate::arch::x86_64::smp::ap_boot_stacks_range();
+                    let in_boot_slot = (regs.rsp as usize) >= bs_lo && (regs.rsp as usize) < bs_hi;
+                    if in_boot_slot {
+                        let slot_sz = crate::config::SMP_BOOT_STACK_SIZE;
+                        kstack_top = bs_lo + ((regs.rsp as usize - bs_lo) / slot_sz + 1) * slot_sz;
+                    }
                     for i in 0..16usize {
                         let addr = regs.rsp as usize + i * 8;
                         if addr + 8 > kstack_top {
@@ -13541,6 +13593,76 @@ pub mod x86_64 {
                         crate::console::uart_putc_raw(b' ');
                         kp_put_hex(v);
                         crate::console::uart_putc_raw(b'\n');
+                    }
+                    // Boot-stack slot shape (idle-jump forensics, 2026-12-02:
+                    // the idle task resumes into a zeroed frame pair and rets
+                    // to 0). One char per 64 bytes of the slot, bottom-up
+                    // (offset from the slot base): Z = all zero, P = all
+                    // slub free-poison (0x6b), D = data. The faulting rsp's
+                    // depth from the slot top is printed first; this
+                    // printer's own frames sit BELOW rsp (low offsets).
+                    if in_boot_slot {
+                        let slot_sz = crate::config::SMP_BOOT_STACK_SIZE;
+                        let base = kstack_top - slot_sz;
+                        for &b in b"kp-slot base=" {
+                            crate::console::uart_putc_raw(b);
+                        }
+                        kp_put_hex(base as u64);
+                        for &b in b" rsp_depth=" {
+                            crate::console::uart_putc_raw(b);
+                        }
+                        kp_put_hex((kstack_top - regs.rsp as usize) as u64);
+                        crate::console::uart_putc_raw(b'\n');
+                        for &b in b"kp-slot top words (top-8 downward):\n" {
+                            crate::console::uart_putc_raw(b);
+                        }
+                        for i in 1..=16usize {
+                            let a = kstack_top - i * 8;
+                            // SAFETY: bounded read of the mapped slot (R73).
+                            let v = { unsafe { core::ptr::read_volatile(a as *const u64) } };
+                            for &b in b"kp-slot " {
+                                crate::console::uart_putc_raw(b);
+                            }
+                            kp_put_hex(a as u64);
+                            crate::console::uart_putc_raw(b':');
+                            crate::console::uart_putc_raw(b' ');
+                            kp_put_hex(v);
+                            crate::console::uart_putc_raw(b'\n');
+                        }
+                        // 8 lines of 128 chars = 8 KiB per line.
+                        let line_blocks: usize = slot_sz / 8192 * 16;
+                        for line in 0..(slot_sz / (line_blocks * 64)) {
+                            for &b in b"kp-slot map +" {
+                                crate::console::uart_putc_raw(b);
+                            }
+                            kp_put_hex((line * line_blocks * 64) as u64);
+                            for &b in b": " {
+                                crate::console::uart_putc_raw(b);
+                            }
+                            for blk in 0..line_blocks {
+                                let mut all_zero = true;
+                                let mut all_poison = true;
+                                for w in 0..8usize {
+                                    let a = base + (line * line_blocks + blk) * 64 + w * 8;
+                                    // SAFETY: bounded read of the mapped slot (R73).
+                                    let v = { unsafe { core::ptr::read_volatile(a as *const u64) } };
+                                    if v != 0 {
+                                        all_zero = false;
+                                    }
+                                    if v != 0x6b6b_6b6b_6b6b_6b6b {
+                                        all_poison = false;
+                                    }
+                                }
+                                crate::console::uart_putc_raw(if all_zero {
+                                    b'Z'
+                                } else if all_poison {
+                                    b'P'
+                                } else {
+                                    b'D'
+                                });
+                            }
+                            crate::console::uart_putc_raw(b'\n');
+                        }
                     }
                     // Frame-pointer walk — THE validated symbolized walker
                     // (debug::backtrace::print_chain_raw): each frame's fp
@@ -13612,7 +13734,7 @@ pub mod x86_64 {
                             if p.is_null() { return 0; }
                             // SAFETY: kernel linear-map diagnostic read, same
                             // contract as the kp-stk scan above (bounded by the
-                            // KP_DUMP_ENTERED latch; the page is mapped or the
+                            // die_lock (debug::oops::die_lock_enter); the page is mapped or the
                             // latch stops the recursion).
                             { unsafe { core::ptr::read_volatile(p as *const u64) } }
                         }
@@ -13676,6 +13798,9 @@ pub mod x86_64 {
                     // report, pstore capture, then either a real panic
                     // (interrupt context / oops=panic / idle) or the faulting
                     // task dies with SIGSEGV and the machine keeps running.
+                    // The raw dump is done: oops_end()'s die_lock release,
+                    // before the Linux-shaped report takes the lock itself.
+                    crate::debug::oops::die_lock_exit();
                     crate::debug::oops::oops(
                         crate::debug::oops::Kind::PageFault { addr: fault_addr },
                         &|w: &mut crate::debug::backtrace::ConsoleWriter| {
@@ -13702,7 +13827,9 @@ pub mod x86_64 {
             // Second entry: one raw marker, release any stranded runqueue, IRQs
             // off, eternal halt (the round-11 parked-CPU discipline — a dead CPU
             // never takes interrupts again).
-            if USEGV_FOR_ENTERED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            if crate::debug::oops::die_lock_enter() {
+                // The lock must not die with this CPU: later oopsing CPUs wait on it.
+                crate::debug::oops::die_lock_release_parking();
                 for &b in b"trap: user_segv_forensics re-entered; halting cpu=" {
                     crate::console::uart_putc_raw(b);
                 }
@@ -14297,7 +14424,7 @@ pub mod x86_64 {
             // whole-boot wedge with the forensics silenced (the mmap05->shmdt01
             // pair-reproducer face). The recursion guard itself is unchanged:
             // a fault WHILE this dump is in flight still takes the fr13 halt.
-            USEGV_FOR_ENTERED.store(false, core::sync::atomic::Ordering::Release);
+            crate::debug::oops::die_lock_exit();
         }
 
         // INV-ARCH-TRAP-44 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe
@@ -14626,6 +14753,10 @@ pub mod x86_64 {
 
             // Increment interrupt counter for /proc/interrupts
             crate::fs::procfs::interrupts::timer_inc(cpu);
+            // update_process_times(user) -> rcu_sched_clock_irq(user):
+            // the reference reports this CPU's quiescent state from the
+            // scheduler tick (see sync::rcu::rcu_sched_clock_irq).
+            crate::sync::rcu::rcu_sched_clock_irq(regs.user_mode());
 
             // Wakewatch long-IRQ-off-window probe (UART perf gate round 2,
             // 2026-10-20): THIS tick arriving >100 ms after the previous one on
@@ -15671,6 +15802,10 @@ pub mod x86_64 {
         /// Per-CPU trap bring-up on an AP: FPU, its own GDT/TSS (LTR), the
         /// shared IDT, and the syscall MSRs (STAR/LSTAR/FMASK are per-CPU).
         pub fn init_secondary(cpu: usize)  {
+            // hbpwatch: arm this CPU's DR0/DR7 for the wide data
+            // watchpoint (boot-param gated; DRs are per-CPU so wide =
+            // arm on every cpu at bring-up).
+            crate::debug::hbpwatch::arm_this_cpu();
 
             // SAFETY: one-time per-CPU feature setup, interrupts still off.
             {

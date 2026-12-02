@@ -270,6 +270,10 @@ fn handle_timer_interrupt(regs: &mut PtRegs, cpu: usize) {
 
                                                          // Increment interrupt counter for /proc/interrupts
                                                          crate::fs::procfs::interrupts::timer_inc(cpu);
+                                                         // update_process_times(user) -> rcu_sched_clock_irq(user):
+                                                         // the reference reports this CPU's quiescent state from the
+                                                         // scheduler tick (see sync::rcu::rcu_sched_clock_irq).
+                                                         crate::sync::rcu::rcu_sched_clock_irq(regs.user_mode());
 
                                                          // Re-arm timer: push CNTV_CVAL to the next grid deadline so the
                                                          // level-triggered PPI deasserts BEFORE the GIC EOI (an EOI with the

@@ -294,6 +294,16 @@ pub(crate) fn sp_read_raw() -> u64 {
     sp
 }
 
+/// Volatile 8-byte kernel-memory read (INV-FOR-4 family: a forensics
+/// reader, never a data path). Consumer: hbpwatch prints the value the
+/// watched word holds at the #DB hit. Contract: `addr` is a kernel
+/// direct-mapped or image address the caller already justified.
+#[inline]
+pub(crate) fn read_u64_raw(addr: usize) -> u64 {
+    // SAFETY: INV-FOR-4 — single volatile load from the caller's address.
+    unsafe { core::ptr::read_volatile(addr as *const u64) }
+}
+
 /// The calling function's return address, raw read (INV-FOR-4; on
 /// x86_64 `[rbp+8]` — frame pointers are forced on). inline(always)
 /// for the same frame-context reason as [`fp_read_raw`].

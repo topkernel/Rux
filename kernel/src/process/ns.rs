@@ -189,6 +189,19 @@ pub struct MountNamespace {
     /// watchdog. Linux unmounts a private namespace's mounts when its
     /// last task exits; Drop below restores exactly that contract.
     pub vfs_mounts: Spinlock<Vec<Arc<crate::fs::dentry::VfsMountInternal>>>,
+    /// The ancestor namespaces' mount views, outermost (init) first, as
+    /// `(ancestor inum, attach sequence up to which that ancestor's mounts
+    /// were copied into this namespace's lineage)`. The reference gives a
+    /// namespace its view by copying the parent's mount tree when the
+    /// namespace is created (copy_mnt_ns: copy_tree of the old namespace's
+    /// tree, then `q->mnt_ns = new_ns`), so a namespace sees the mounts
+    /// it attached itself plus the mounts of each ancestor that existed
+    /// when the next namespace down was created — never a sibling's.
+    /// Rux attaches every namespace's mounts into one dentry tree, so the
+    /// view is recorded instead of implied by list membership (see
+    /// mount_in_current_view and VfsMountInternal::owner_ns). Only the
+    /// init namespace has an empty chain.
+    pub chain: Vec<(u64, u64)>,
 }
 
 impl Drop for MountNamespace {
@@ -205,13 +218,68 @@ impl Drop for MountNamespace {
 }
 
 impl MountNamespace {
-    fn new(inum: u64, mounts: Vec<MountEntry>) -> Self {
+    fn new(inum: u64, mounts: Vec<MountEntry>, chain: Vec<(u64, u64)>) -> Self {
         Self {
             inum,
             root: Spinlock::new(crate::fs::vfs::get_vfs_root()),
             mounts: Spinlock::new(mounts),
             vfs_mounts: Spinlock::new(Vec::new()),
+            chain,
         }
+    }
+
+    /// The chain of a namespace created NOW whose parent view is `parent`
+    /// (None = the init namespace): the parent's chain plus the parent
+    /// itself, with the current attach sequence as the copy point.
+    fn child_chain(parent: Option<&Arc<MountNamespace>>) -> Vec<(u64, u64)> {
+        let upto = crate::fs::dentry::mount_seq_now();
+        let parent = parent.cloned().unwrap_or_else(init_mnt_ns);
+        let mut chain = parent.chain.clone();
+        chain.push((parent.inum, upto));
+        chain
+    }
+}
+
+/// The mount namespace a mount attached by the CURRENT task belongs to
+/// (struct mount::mnt_ns): None in the init namespace, otherwise the
+/// namespace's inum. Never creates the init namespace.
+pub fn current_mnt_ns_inum() -> Option<u64> {
+    let ns = crate::sched::current().and_then(|t| t.ns_mount.clone())?;
+    let is_init = INIT_MNT.lock().as_ref().map(|i| i.inum == ns.inum).unwrap_or(false);
+    if is_init {
+        None
+    } else {
+        Some(ns.inum)
+    }
+}
+
+/// Is the mount `(owner_ns, seq)` part of the CURRENT task's view?
+///
+/// The reference gets this from list membership: a recursive bind clones
+/// the mounts of the caller's namespace tree (do_loopback: check_mnt,
+/// copy_tree walking mnt_mounts), and each mount belongs to exactly one
+/// namespace. With Rux's single dentry tree the view is reconstructed:
+/// own mounts always; an ancestor's mounts only up to the sequence copied
+/// when the next namespace down was created; an unrelated namespace's
+/// never.
+pub fn mount_in_current_view(owner_ns: Option<u64>, seq: u64) -> bool {
+    let ns = current_mnt_ns();
+    let owner = match owner_ns {
+        // Init-owned: init is chain[0] of every private namespace.
+        None => {
+            return match ns.chain.first() {
+                Some((_, upto)) => seq <= *upto,
+                None => true,
+            };
+        }
+        Some(o) => o,
+    };
+    if ns.inum == owner {
+        return true;
+    }
+    match ns.chain.iter().find(|(inum, _)| *inum == owner) {
+        Some((_, upto)) => seq <= *upto,
+        None => false,
     }
 }
 
@@ -344,7 +412,11 @@ pub fn init_mnt_ns() -> Arc<MountNamespace> {
     if let Some(ns) = guard.as_ref() {
         return ns.clone();
     }
-    let ns = Arc::new(MountNamespace::new(alloc_ns_inum(), boot_mount_entries()));
+    let ns = Arc::new(MountNamespace::new(
+        alloc_ns_inum(),
+        boot_mount_entries(),
+        Vec::new(),
+    ));
     *guard = Some(ns.clone());
     ns
 }
@@ -731,7 +803,11 @@ pub fn copy_namespaces(parent: &Task, child: &mut Task, flags: u64) -> Result<()
             Some(p) => p.mounts.lock().clone(),
             None => init_mnt_ns().mounts.lock().clone(),
         };
-        let ns = Arc::new(MountNamespace::new(alloc_ns_inum(), table));
+        let ns = Arc::new(MountNamespace::new(
+            alloc_ns_inum(),
+            table,
+            MountNamespace::child_chain(parent.ns_mount.as_ref()),
+        ));
         // Inherit the parent's pivot anchor: CLONE_NEWNS inside a pivoted
         // ns keeps the same view (the copy sees the same ns root).
         if let Some(p) = parent.ns_mount.as_ref() {
@@ -847,7 +923,11 @@ pub fn unshare_namespaces(flags: u64) -> Result<(), i32> {
                 .as_ref()
                 .map(|p| p.root.lock().clone())
                 .unwrap_or_else(|| crate::fs::vfs::get_vfs_root());
-            let ns = Arc::new(MountNamespace::new(alloc_ns_inum(), table));
+            let ns = Arc::new(MountNamespace::new(
+                alloc_ns_inum(),
+                table,
+                MountNamespace::child_chain(task.ns_mount.as_ref()),
+            ));
             // Inherit the previous ns's pivot anchor (see the clone site).
             *ns.root.lock() = old_root;
             task.ns_mount = Some(ns);

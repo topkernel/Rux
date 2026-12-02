@@ -38,6 +38,7 @@ pub mod taint;
 /// see debug/allocwatch.rs.
 pub mod allocwatch;
 pub mod backtrace;
+pub mod hbpwatch;
 pub mod bug;
 
 pub mod softlockup;
@@ -159,6 +160,17 @@ pub fn init() {
     // mmprof (cmdline mmprof=1): spawn the task-context dump thread here
     // (cmdline is parsed; the thread prints with the task emit budget).
     mmprof::ensure_dump_thread();
+    // The taskdump census consumer (censusd) is created HERE, in process
+    // context at boot — the reference's kthread_create is process-context
+    // only. Its old lazy spawn ran from defer_emit_line, which the
+    // periodic task dump reaches in idle context: the task build landed
+    // on an idle stack (2026-12-02 idle-jump family). defer_emit_line's
+    // call now only finds the thread already up.
+    // Only where the census producers are armed at boot
+    // (debug-trace-all — the DEBUG profile): a release boot never
+    // queued a census line and gains no thread.
+    #[cfg(feature = "debug-trace-all")]
+    taskdump::ensure_defer_thread();
     // oops=panic seeds panic_on_oops (the sysctl can flip it later).
     oops::init_from_cmdline();
     // dlspin arm bits seed from the [features] debug domain (D-31):

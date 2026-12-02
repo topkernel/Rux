@@ -141,6 +141,61 @@ pub fn read_volatile_u32(addr: usize) -> u32 {
     unsafe { core::ptr::read_volatile(addr as *const u32) }
 }
 
+// Debug-register edges (INV-SY-DR-1): DR0..DR3/DR7 arm and DR6 status
+// for the hbpwatch wide data watchpoints (the reference hw_breakpoint DR
+// discipline — up to HBP_NUM=4 words watched per cpu, write-only, 8
+// bytes each).
+
+/// Load watch address `addr` into DRn (n = 0..3). The caller arms DR7
+/// separately once every slot is loaded. x86_64 only.
+#[cfg(feature = "x86_64")]
+#[inline]
+pub fn hbp_set_drn(n: u32, addr: u64) {
+    // SAFETY: INV-SY-DR-1 — pure debug-register write (DRn = watch
+    // address). No memory access.
+    unsafe {
+        match n {
+            0 => core::arch::asm!("mov dr0, {a}", a = in(reg) addr, options(nostack)),
+            1 => core::arch::asm!("mov dr1, {a}", a = in(reg) addr, options(nostack)),
+            2 => core::arch::asm!("mov dr2, {a}", a = in(reg) addr, options(nostack)),
+            _ => core::arch::asm!("mov dr3, {a}", a = in(reg) addr, options(nostack)),
+        }
+    }
+}
+
+/// Load DR7 (the enable/condition word the caller composed). x86_64 only.
+#[cfg(feature = "x86_64")]
+#[inline]
+pub fn hbp_write_dr7(d7: u64) {
+    // SAFETY: INV-SY-DR-1 — pure debug-register write (arm bits).
+    unsafe {
+        core::arch::asm!("mov dr7, {d}", d = in(reg) d7, options(nostack));
+    }
+}
+
+/// Read DR6 (the #DB status word; Bn set = DRn hit). x86_64 only.
+#[cfg(feature = "x86_64")]
+#[inline]
+pub fn hbp_read_dr6() -> u64 {
+    let v: u64;
+    // SAFETY: INV-SY-DR-1 — pure debug-register read.
+    unsafe {
+        core::arch::asm!("mov {v}, dr6", v = out(reg) v, options(nomem, nostack));
+    }
+    v
+}
+
+/// Write DR6. The #DB handler writes the reference's DR6_RESET_VALUE
+/// (0xFFFF0FF0: every trap bit 0, the reserved 1s). x86_64 only.
+#[cfg(feature = "x86_64")]
+#[inline]
+pub fn hbp_write_dr6(v: u64) {
+    // SAFETY: INV-SY-DR-1 — pure debug-register write (condition clear).
+    unsafe {
+        core::arch::asm!("mov dr6, {v}", v = in(reg) v, options(nostack));
+    }
+}
+
 /// copy_from_user with a byte count (INV-SY-3): fault-isolated user
 /// read into kernel memory; returns the bytes NOT copied (Linux
 /// convention — 0 means full success).

@@ -74,6 +74,7 @@ const NLM_F_CREATE: u16 = 0x400;
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
+const RTM_SETLINK: u16 = 19;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
@@ -309,13 +310,24 @@ pub fn iface_set_netmask(index: u32, netmask: u32) -> bool {
 // ============================================================================
 
 /// Append a netlink message (header + payload, padded to 4) to `out`.
-fn nlmsg_push(out: &mut Vec<u8>, msg_type: u16, flags: u16, seq: u32, payload: &[u8]) {
+///
+/// `portid` is the DESTINATION port id and lands in `nlmsg_pid`, exactly
+/// as the reference's `__nlmsg_put(skb, portid, seq, type, len, flags)`
+/// does: a reply built by `netlink_ack`/`netlink_dump` carries
+/// `NETLINK_CB(in_skb).portid` — the requesting socket's port id — and
+/// the sender identity (the kernel) travels in the `recvmsg` source
+/// `sockaddr_nl`, not in the header. The old form wrote 0 here, and
+/// sd-netlink's `parse_message_one` ("not broadcast and not for us":
+/// `group == 0 && hdr->nlmsg_pid != nl->sockaddr.nl.nl_pid`) dropped
+/// every reply on the floor — systemd's loopback setup waited for three
+/// ACKs that had arrived and been discarded (2026-12-02).
+fn nlmsg_push(out: &mut Vec<u8>, portid: u32, seq: u32, msg_type: u16, flags: u16, payload: &[u8]) {
     let total = 16 + payload.len();
     out.extend_from_slice(&(total as u32).to_le_bytes());
     out.extend_from_slice(&msg_type.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // pid = kernel (0)
+    out.extend_from_slice(&portid.to_le_bytes());
     out.extend_from_slice(payload);
     while out.len() % 4 != 0 {
         out.push(0);
@@ -334,7 +346,7 @@ fn rtattr_push(payload: &mut Vec<u8>, rta_type: u16, data: &[u8]) {
 }
 
 /// Build one RTM_NEWLINK response message for an interface.
-fn build_link_msg(seq: u32, index: u32, name: &str, multi: bool) -> Vec<u8> {
+fn build_link_msg(portid: u32, seq: u32, index: u32, name: &str, multi: bool) -> Vec<u8> {
     let (flags, mtu, mac, htype) = iface_hw(index);
     let mut ifinfo = Vec::new();
     ifinfo.push(0u8); // family = AF_UNSPEC
@@ -358,16 +370,17 @@ fn build_link_msg(seq: u32, index: u32, name: &str, multi: bool) -> Vec<u8> {
     let mut out = Vec::new();
     nlmsg_push(
         &mut out,
+        portid,
+        seq,
         RTM_NEWLINK,
         if multi { NLM_F_MULTI } else { 0 },
-        seq,
         &payload,
     );
     out
 }
 
 /// Build one RTM_NEWADDR response message for an interface address.
-fn build_addr_msg(seq: u32, index: u32, ip: u32, prefix: u8, name: &str, multi: bool) -> Vec<u8> {
+fn build_addr_msg(portid: u32, seq: u32, index: u32, ip: u32, prefix: u8, name: &str, multi: bool) -> Vec<u8> {
     let mut ifaddr = Vec::new();
     ifaddr.push(2u8); // family = AF_INET
     ifaddr.push(prefix);
@@ -387,16 +400,17 @@ fn build_addr_msg(seq: u32, index: u32, ip: u32, prefix: u8, name: &str, multi: 
     let mut out = Vec::new();
     nlmsg_push(
         &mut out,
+        portid,
+        seq,
         RTM_NEWADDR,
         if multi { NLM_F_MULTI } else { 0 },
-        seq,
         &payload,
     );
     out
 }
 
 /// Build one RTM_NEWROUTE response message for a route entry.
-fn build_route_msg(seq: u32, route: &crate::net::ipv4::route::RouteEntry, multi: bool) -> Vec<u8> {
+fn build_route_msg(portid: u32, seq: u32, route: &crate::net::ipv4::route::RouteEntry, multi: bool) -> Vec<u8> {
     let mut rtm = Vec::new();
     rtm.push(2u8); // family = AF_INET
     rtm.push(mask_to_prefix(route.mask));
@@ -423,28 +437,29 @@ fn build_route_msg(seq: u32, route: &crate::net::ipv4::route::RouteEntry, multi:
     let mut out = Vec::new();
     nlmsg_push(
         &mut out,
+        portid,
+        seq,
         RTM_NEWROUTE,
         if multi { NLM_F_MULTI } else { 0 },
-        seq,
         &payload,
     );
     out
 }
 
 /// Build an NLMSG_ERROR (error = 0 means ACK).
-fn build_error_msg(seq: u32, error: i32, orig_hdr: &[u8]) -> Vec<u8> {
+fn build_error_msg(portid: u32, seq: u32, error: i32, orig_hdr: &[u8]) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(&error.to_le_bytes());
     payload.extend_from_slice(orig_hdr);
     let mut out = Vec::new();
-    nlmsg_push(&mut out, NLMSG_ERROR, 0, seq, &payload);
+    nlmsg_push(&mut out, portid, seq, NLMSG_ERROR, 0, &payload);
     out
 }
 
 /// Build the NLMSG_DONE terminator of a dump.
-fn build_done_msg(seq: u32) -> Vec<u8> {
+fn build_done_msg(portid: u32, seq: u32) -> Vec<u8> {
     let mut out = Vec::new();
-    nlmsg_push(&mut out, NLMSG_DONE, NLM_F_MULTI, seq, &0i32.to_le_bytes());
+    nlmsg_push(&mut out, portid, seq, NLMSG_DONE, NLM_F_MULTI, &0i32.to_le_bytes());
     out
 }
 
@@ -642,6 +657,10 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
 
     let ack_requested = flags & NLM_F_ACK != 0;
     let _ = flags & NLM_F_REQUEST; // informational
+    // Every response below is a reply to this socket: the reference
+    // addresses it with NETLINK_CB(in_skb).portid (the requester's port
+    // id) — see nlmsg_push.
+    let portid = sock.portid.load(core::sync::atomic::Ordering::Relaxed);
 
     match msg_type {
         NLMSG_NOOP | NLMSG_ERROR | NLMSG_DONE => {}
@@ -660,9 +679,9 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
                     .map(|i| (i.index, i.name))
                     .collect();
                 for (index, name) in entries {
-                    sock.push_response(build_link_msg(seq, index, name, true));
+                    sock.push_response(build_link_msg(portid, seq, index, name, true));
                 }
-                sock.push_response(build_done_msg(seq));
+                sock.push_response(build_done_msg(portid, seq));
             } else if ifindex != 0 {
                 let found = IFACES
                     .lock()
@@ -671,27 +690,32 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
                     .map(|i| i.name);
                 match found {
                     Some(name) => {
-                        sock.push_response(build_link_msg(seq, ifindex, name, false));
+                        sock.push_response(build_link_msg(portid, seq, ifindex, name, false));
                         if ack_requested {
-                            sock.push_response(build_error_msg(seq, 0, orig_hdr));
+                            sock.push_response(build_error_msg(portid, seq, 0, orig_hdr));
                         }
                     }
-                    None => sock.push_response(build_error_msg(seq, -19, orig_hdr)), // ENODEV
+                    None => sock.push_response(build_error_msg(portid, seq, -19, orig_hdr)), // ENODEV
                 }
             } else {
-                sock.push_response(build_error_msg(seq, -22, orig_hdr)); // EINVAL
+                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr)); // EINVAL
             }
         }
-        RTM_NEWLINK => {
+        // RTM_SETLINK takes the same do_setlink() path as RTM_NEWLINK on
+        // an existing device (rtnetlink.c: rtnl_setlink resolves
+        // ifi_index and calls do_setlink; rtnl_newlink ends there for a
+        // known index). systemd brings `lo` up with RTM_SETLINK
+        // (loopback-setup.c start_loopback).
+        RTM_NEWLINK | RTM_SETLINK => {
             // L3 wiring (sec-r1): rtnl_newlink checks
             // netlink_net_capable(CAP_NET_ADMIN) before any payload work.
             if !crate::security::capable(crate::security::CAP_NET_ADMIN) {
-                sock.push_response(build_error_msg(seq, -1, orig_hdr)); // EPERM
+                sock.push_response(build_error_msg(portid, seq, -1, orig_hdr)); // EPERM
                 return;
             }
             // ifinfomsg: family, pad, type(u16), index(i32), flags(u32), change(u32)
             if payload.len() < 16 {
-                sock.push_response(build_error_msg(seq, -22, orig_hdr));
+                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr));
                 return;
             }
             let ifindex = read_u32(&payload[4..8]).unwrap_or(0);
@@ -700,25 +724,30 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
             iface_init_locked();
             let known = IFACES.lock().iter().any(|i| i.index == ifindex);
             if !known {
-                // Creating new links is out of scope for this round.
-                sock.push_response(build_error_msg(seq, -95, orig_hdr)); // EOPNOTSUPP
+                if msg_type == RTM_SETLINK {
+                    // rtnl_setlink: __dev_get_by_index() miss.
+                    sock.push_response(build_error_msg(portid, seq, -19, orig_hdr)); // ENODEV
+                } else {
+                    // Creating new links is out of scope for this round.
+                    sock.push_response(build_error_msg(portid, seq, -95, orig_hdr)); // EOPNOTSUPP
+                }
                 return;
             }
             if ifi_change & IFF_UP != 0 {
                 iface_set_up(ifindex, ifi_flags & IFF_UP != 0);
             }
             if ack_requested {
-                sock.push_response(build_error_msg(seq, 0, orig_hdr));
+                sock.push_response(build_error_msg(portid, seq, 0, orig_hdr));
             }
         }
         RTM_DELLINK => {
             // L3 wiring (sec-r1): rtnl_dellink gate (EPERM precedes the
             // EOPNOTSUPP this port answers for link deletion).
             if !crate::security::capable(crate::security::CAP_NET_ADMIN) {
-                sock.push_response(build_error_msg(seq, -1, orig_hdr)); // EPERM
+                sock.push_response(build_error_msg(portid, seq, -1, orig_hdr)); // EPERM
                 return;
             }
-            sock.push_response(build_error_msg(seq, -95, orig_hdr)); // EOPNOTSUPP
+            sock.push_response(build_error_msg(portid, seq, -95, orig_hdr)); // EOPNOTSUPP
         }
         RTM_GETADDR => {
             iface_init_locked();
@@ -735,10 +764,10 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
                     .collect();
                 for (index, name, addrs) in entries {
                     for (ip, prefix) in addrs {
-                        sock.push_response(build_addr_msg(seq, index, ip, prefix, name, true));
+                        sock.push_response(build_addr_msg(portid, seq, index, ip, prefix, name, true));
                     }
                 }
-                sock.push_response(build_done_msg(seq));
+                sock.push_response(build_done_msg(portid, seq));
             } else if ifindex != 0 {
                 let found = IFACES
                     .lock()
@@ -748,27 +777,27 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
                 match found {
                     Some((name, addrs)) => {
                         for (ip, prefix) in addrs {
-                            sock.push_response(build_addr_msg(seq, ifindex, ip, prefix, name, false));
+                            sock.push_response(build_addr_msg(portid, seq, ifindex, ip, prefix, name, false));
                         }
                         if ack_requested {
-                            sock.push_response(build_error_msg(seq, 0, orig_hdr));
+                            sock.push_response(build_error_msg(portid, seq, 0, orig_hdr));
                         }
                     }
-                    None => sock.push_response(build_error_msg(seq, -19, orig_hdr)),
+                    None => sock.push_response(build_error_msg(portid, seq, -19, orig_hdr)),
                 }
             } else {
-                sock.push_response(build_error_msg(seq, -22, orig_hdr));
+                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr));
             }
         }
         RTM_NEWADDR => {
             // L3 wiring (sec-r1): rtnl_newaddr CAP_NET_ADMIN gate.
             if !crate::security::capable(crate::security::CAP_NET_ADMIN) {
-                sock.push_response(build_error_msg(seq, -1, orig_hdr)); // EPERM
+                sock.push_response(build_error_msg(portid, seq, -1, orig_hdr)); // EPERM
                 return;
             }
             // ifaddrmsg: family, prefixlen, flags, scope, ifindex(u32)
             if payload.len() < 8 {
-                sock.push_response(build_error_msg(seq, -22, orig_hdr));
+                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr));
                 return;
             }
             let prefix = payload[1];
@@ -786,23 +815,23 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
                 Some(ip) => {
                     if iface_set_addr(ifindex, ip, prefix) {
                         if ack_requested {
-                            sock.push_response(build_error_msg(seq, 0, orig_hdr));
+                            sock.push_response(build_error_msg(portid, seq, 0, orig_hdr));
                         }
                     } else {
-                        sock.push_response(build_error_msg(seq, -19, orig_hdr));
+                        sock.push_response(build_error_msg(portid, seq, -19, orig_hdr));
                     }
                 }
-                None => sock.push_response(build_error_msg(seq, -22, orig_hdr)),
+                None => sock.push_response(build_error_msg(portid, seq, -22, orig_hdr)),
             }
         }
         RTM_DELADDR => {
             // L3 wiring (sec-r1): rtnl_deladdr CAP_NET_ADMIN gate.
             if !crate::security::capable(crate::security::CAP_NET_ADMIN) {
-                sock.push_response(build_error_msg(seq, -1, orig_hdr)); // EPERM
+                sock.push_response(build_error_msg(portid, seq, -1, orig_hdr)); // EPERM
                 return;
             }
             if payload.len() < 8 {
-                sock.push_response(build_error_msg(seq, -22, orig_hdr));
+                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr));
                 return;
             }
             let ifindex = read_u32(&payload[4..8]).unwrap_or(0);
@@ -813,29 +842,29 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
                 refresh_connected(entry);
                 drop(ifaces);
                 if ack_requested {
-                    sock.push_response(build_error_msg(seq, 0, orig_hdr));
+                    sock.push_response(build_error_msg(portid, seq, 0, orig_hdr));
                 }
             } else {
                 drop(ifaces);
-                sock.push_response(build_error_msg(seq, -19, orig_hdr));
+                sock.push_response(build_error_msg(portid, seq, -19, orig_hdr));
             }
         }
         RTM_GETROUTE => {
             let routes = crate::net::ipv4::route::route_dump();
             for route in &routes {
-                sock.push_response(build_route_msg(seq, route, true));
+                sock.push_response(build_route_msg(portid, seq, route, true));
             }
-            sock.push_response(build_done_msg(seq));
+            sock.push_response(build_done_msg(portid, seq));
         }
         RTM_NEWROUTE => {
             // L3 wiring (sec-r1): rtnl_newroute CAP_NET_ADMIN gate.
             if !crate::security::capable(crate::security::CAP_NET_ADMIN) {
-                sock.push_response(build_error_msg(seq, -1, orig_hdr)); // EPERM
+                sock.push_response(build_error_msg(portid, seq, -1, orig_hdr)); // EPERM
                 return;
             }
             // rtmsg: family, dst_len, src_len, tos, table, proto, scope, type, flags(u32)
             if payload.len() < 12 {
-                sock.push_response(build_error_msg(seq, -22, orig_hdr));
+                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr));
                 return;
             }
             let dst_len = payload[1] as u32;
@@ -871,20 +900,20 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
             };
             if crate::net::ipv4::route::route_add(dst, mask, gw, oif, 1500).is_ok() {
                 if ack_requested {
-                    sock.push_response(build_error_msg(seq, 0, orig_hdr));
+                    sock.push_response(build_error_msg(portid, seq, 0, orig_hdr));
                 }
             } else {
-                sock.push_response(build_error_msg(seq, -12, orig_hdr)); // ENOMEM (table full)
+                sock.push_response(build_error_msg(portid, seq, -12, orig_hdr)); // ENOMEM (table full)
             }
         }
         RTM_DELROUTE => {
             // L3 wiring (sec-r1): rtnl_delroute CAP_NET_ADMIN gate.
             if !crate::security::capable(crate::security::CAP_NET_ADMIN) {
-                sock.push_response(build_error_msg(seq, -1, orig_hdr)); // EPERM
+                sock.push_response(build_error_msg(portid, seq, -1, orig_hdr)); // EPERM
                 return;
             }
             if payload.len() < 12 {
-                sock.push_response(build_error_msg(seq, -22, orig_hdr));
+                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr));
                 return;
             }
             let dst_len = payload[1] as u32;
@@ -902,14 +931,14 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
             let mask = if dst_len == 0 { 0 } else { mask };
             if crate::net::ipv4::route::route_remove(dst, mask) {
                 if ack_requested {
-                    sock.push_response(build_error_msg(seq, 0, orig_hdr));
+                    sock.push_response(build_error_msg(portid, seq, 0, orig_hdr));
                 }
             } else {
-                sock.push_response(build_error_msg(seq, -19, orig_hdr)); // ENODEV (no such route → ESRCH really)
+                sock.push_response(build_error_msg(portid, seq, -19, orig_hdr)); // ENODEV (no such route → ESRCH really)
             }
         }
         _ => {
-            sock.push_response(build_error_msg(seq, -95, orig_hdr)); // EOPNOTSUPP
+            sock.push_response(build_error_msg(portid, seq, -95, orig_hdr)); // EOPNOTSUPP
         }
     }
 }
@@ -1055,11 +1084,13 @@ pub fn netlink_recv(
     nonblock: bool,
     deadline: Option<u64>,
 ) -> Result<usize, i32> {
-    netlink_recv_ext(sock, buf, nonblock, deadline, false, false).map(|(copied, _)| copied)
+    netlink_recv_ext(sock, buf, nonblock, deadline, false, false).map(|(copied, _, _)| copied)
 }
 
 /// Extended receive with MSG_PEEK/MSG_TRUNC semantics; returns
-/// (bytes_copied_into_buf, reported_length).
+/// (bytes_copied_into_buf, datagram_length, reported_length) — the
+/// datagram length is the raw skb->len (the caller derives MSG_TRUNC
+/// from it), the reported length is skb->len only under MSG_TRUNC.
 pub fn netlink_recv_ext(
     sock: &Arc<NetlinkSocket>,
     buf: &mut [u8],
@@ -1067,7 +1098,7 @@ pub fn netlink_recv_ext(
     deadline: Option<u64>,
     peek: bool,
     report_full: bool,
-) -> Result<(usize, usize), i32> {
+) -> Result<(usize, usize, usize), i32> {
     loop {
         // MSG_PEEK: clone the front without popping; normal receive pops.
         // The queue lock is dropped before the copy (guard scoped).
@@ -1083,10 +1114,10 @@ pub fn netlink_recv_ext(
             let copied = msg.len().min(buf.len());
             buf[..copied].copy_from_slice(&msg[..copied]);
             let reported = if report_full { msg.len() } else { copied };
-            return Ok((copied, reported));
+            return Ok((copied, msg.len(), reported));
         }
         if *sock.closed.lock() {
-            return Ok((0, 0)); // EOF
+            return Ok((0, 0, 0)); // EOF
         }
         if nonblock {
             return Err(-11); // EAGAIN

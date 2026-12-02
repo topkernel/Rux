@@ -1159,6 +1159,18 @@ fn collect_subtree_mounts(
             if !visited.insert(mptr) {
                 continue;
             }
+            // Only the caller's own view: copy_tree() walks mnt_mounts,
+            // the parent→child links inside ONE namespace's tree, so a
+            // mount of another namespace is never reached from there.
+            // With the single dentry tree every namespace's mount sits in
+            // the same buckets (each systemd-executor's private
+            // `rbind / /run/systemd/mount-rootfs` used to re-clone every
+            // sibling executor's clones: 28 namespaces took the registry
+            // from ~11k to 106k mounts and exhausted the kernel heap).
+            // Out of view: not cloned, and not descended into either.
+            if !crate::process::ns::mount_in_current_view(mnt.owner_ns, mnt.seq) {
+                continue;
+            }
             // Never clone the just-attached bind onto itself.
             if Arc::ptr_eq(&mnt.root, fresh_root) {
                 continue;

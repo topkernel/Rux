@@ -509,6 +509,33 @@ impl crate::list::ListHead {
     /// __list_add bracket.
     #[inline]
     pub fn raw_link_between(&mut self, prev: *mut crate::list::ListHead, next: *mut crate::list::ListHead) {
+        // debug-list (CONFIG_DEBUG_LIST shape, reference lib/list_debug.c
+        // __list_add_valid): the triple must be genuinely adjacent before
+        // the splice. A torn list is walked into cycles by every reader
+        // (the 2026-12-01 wedge: the epoll wake-registry scan never
+        // returned, stranding two CPUs' timer softirqs inside the shard
+        // lock). On violation: report in the reference's words and REFUSE
+        // the splice — corrupt links are never written through.
+        #[cfg(feature = "debug-list")]
+        {
+            let nprev = unsafe { (*next).prev };
+            let pnext = unsafe { (*prev).next };
+            if nprev != prev || pnext != next {
+                static BAD_ADD_N: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                let n = BAD_ADD_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if n < 8 {
+                    crate::pr_err!(
+                        "list_add corruption. prev={:p}, next={:p}. next->prev should be {:p}, but was {:p}. (prev->next={:p})",
+                        prev, next, prev as *mut crate::list::ListHead, nprev, pnext
+                    );
+                }
+                // Mark refused; the node stays unlinked (point to self).
+                self.next = self as *mut _;
+                self.prev = self as *mut _;
+                return;
+            }
+        }
         self.next = next;
         self.prev = prev;
         // SAFETY: INV-LIST-RAW-1 — live neighbors of the owning lock's
@@ -526,6 +553,33 @@ impl crate::list::ListHead {
     /// live nodes of the list the caller's lock owns.
     #[inline]
     pub fn raw_unlink(&mut self) {
+        // debug-list (CONFIG_DEBUG_LIST shape, reference
+        // __list_del_entry_valid): the node must be genuinely linked
+        // between its claimed neighbors. Refuse + report on violation —
+        // splicing an unlinked/double-freed node hands its neighbors'
+        // pointers to whoever wrote them last.
+        #[cfg(feature = "debug-list")]
+        {
+            let next = self.next;
+            let prev = self.prev;
+            let pnext = unsafe { (*prev).next };
+            let nprev = unsafe { (*next).prev };
+            if next == self as *mut _ || prev == self as *mut _ || pnext != self as *mut _ || nprev != self as *mut _ {
+                static BAD_DEL_N: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                let n = BAD_DEL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if n < 8 {
+                    crate::pr_err!(
+                        "list_del corruption. prev->next should be {:p}, but was {:p}. (next={:p}, next->prev={:p})",
+                        self as *mut crate::list::ListHead, pnext, next, nprev
+                    );
+                }
+                // Mark as deleted and return without touching neighbors.
+                self.next = self as *mut _;
+                self.prev = self as *mut _;
+                return;
+            }
+        }
         let next = self.next;
         let prev = self.prev;
         // SAFETY: INV-LIST-RAW-1 — live neighbors; the splice keeps the

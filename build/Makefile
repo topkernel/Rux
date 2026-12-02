@@ -78,77 +78,7 @@ LOCKOWNER_FEAT := $(if $(LOCKOWNER),$(comma)dfx-lock-owner,)
 #                    2026-11-29): kprobes/kretprobes via tracefs
 #                    kprobe_events + the ftrace function/function_graph
 #                    tracers + the bugdrill synthetic-bug target.
-#                    Disarmed cost at call sites is zero (no probe = no
-#                    patched byte); the layer compiles OUT of release
-#                    builds per the DEBUG-gate discipline.
-#   debug-dlspin     the spinlock-deadlock last-gasp bundle (holder peek,
-#                    all-CPU stack twin, spinpanic escalation). DEBUG=1
-#                    compiles the bundle in; the spinpanic escalation
-#                    policy and the synthetic-deadlock drill arm only in
-#                    explicit drill builds (DRILL=dlspin) or explicit
-#                    config keys — the profile never changes panic
-#                    policy by itself.
-#   debug-bootsample the boot-window tick sampler (kernel/src/debug/
-#                    bootsample.rs). DEBUG=1 compiles it in; the record
-#                    window (debug_bootsample_window_secs) stays 0 by
-#                    default so a debug boot never auto-writes
-#                    /data/perf.data — a sampling build sets the window.
-#   dfx-aa64-uaccess-selftest  the aarch64 bring-up uaccess fault-
-#                    containment probe. Its only consumers are aarch64
-#                    debug-class boots, so the debug profile arms it
-#                    (inert on x86_64/riscv64 — the code is
-#                    cfg(all(feature="aarch64", this-feature))).
-#
-# Runtime facilities (boot-start class) flip through the config fragment:
-# DEBUG=1 merges kernel/configs/debug.toml over Kernel.toml, and that
-# fragment carries the working debug set ON (khungtaskd, softlockup
-# detector, schedstats boot default, nmi smoke/diag). Release builds merge
-# no fragment and keep everything off (2026-11-29 directive: release
-# defaults all-off). Always compiled, measured-zero class (the directive's
-# exemption, each with its merge-gate band in debug-alignment.md §1.7):
-# the trace event sites (armed() default false), kallsyms symbolization,
-# sysrq, pstore, oops/taint, and the merge-gate instruments (syscost, fsw,
-# cctx, ... — each now config-keyed: enable_debug_<name>, default off).
-# Deliberately NOT in the profile: dfx-futex-trace (one uart line per
-# futex op — a flood class that contaminates measurement and log-reading;
-# enable it alone when hunting a specific futex-protocol bug), cov-dump
-# (coverage vehicle, needs -C instrument-coverage), every drill key.
-#
-# DRILL=<name> — a drill build (user directive 2026-12-01: the synthetic
-# injectors arm from config, never from boot flags; reference discipline
-# = the self-test injectors are CONFIG options, default n):
-#   DRILL=hardlockup  kernel/configs/drill-hardlockup.toml — the
-#                     synthetic IF=0 hard-lockup wedge.
-#   DRILL=softlockup  kernel/configs/drill-softlockup.toml — the
-#                     tick-masked soft-lockup parity wedge.
-#   DRILL=grq         kernel/configs/drill-grq.toml + the dfx-grq-wedge
-#                     Cargo feature — the GRQ critical-section wedge.
-#   DRILL=dlspin      kernel/configs/drill-dlspin.toml + the debug-dlspin
-#                     Cargo feature — the synthetic spinlock deadlock.
-# Drill keys stay OFF in the debug profile: a drill boot is ALWAYS an
-# explicit build.
-DEBUG_FEAT := $(if $(DEBUG),$(comma)dfx-lock-owner$(comma)dfx-taskdump-bt$(comma)dfx-grq-wedge$(comma)debug-trace-all$(comma)debug-active$(comma)debug-dlspin$(comma)debug-bootsample$(comma)dfx-aa64-uaccess-selftest,)
-# Drill validation + the Cargo features each drill's compile-out code
-# needs (the fragment carries the arm key; the feature compiles the code).
-ifneq ($(DRILL),)
-ifeq ($(filter hardlockup softlockup grq dlspin,$(DRILL)),)
-$(error Unknown DRILL '$(DRILL)' — valid drills: hardlockup, softlockup, grq, dlspin)
-endif
-endif
-DRILL_FEAT := $(if $(filter grq,$(DRILL)),$(comma)dfx-grq-wedge,)$(if $(filter dlspin,$(DRILL)),$(comma)debug-dlspin,)
-# Exported to kernel/build.rs: the fragment FILES to merge over Kernel.toml
-# (debug profile first, then the drill fragment so a drill key can only
-# ever be flipped on). rerun-if-env-changed is declared, so DEBUG=1 <->
-# release flips rebuild config.rs correctly.
-RUX_CONFIG_FRAGMENTS := $(if $(DEBUG),kernel/configs/debug.toml)
-ifneq ($(DRILL),)
-ifneq ($(RUX_CONFIG_FRAGMENTS),)
-RUX_CONFIG_FRAGMENTS := $(RUX_CONFIG_FRAGMENTS)$(comma)kernel/configs/drill-$(DRILL).toml
-else
-RUX_CONFIG_FRAGMENTS := kernel/configs/drill-$(DRILL).toml
-endif
-endif
-RUX_CONFIG_FRAGMENTS_ENV := $(if $(RUX_CONFIG_FRAGMENTS),RUX_CONFIG_FRAGMENTS=$(RUX_CONFIG_FRAGMENTS),)
+DEBUG_FEAT := $(if $(DEBUG),$(comma)dfx-lock-owner$(comma)dfx-taskdump-bt$(comma)dfx-grq-wedge$(comma)debug-trace-all$(comma)debug-list$(comma)debug-active$(comma)debug-dlspin$(comma)debug-bootsample$(comma)dfx-aa64-uaccess-selftest,)
 ifeq ($(PLATFORM),x86_64)
 CARGO_TARGET := x86_64-unknown-none
 CARGO_FEATURE_FLAGS := --no-default-features --features x86_64$(LOCKOWNER_FEAT)$(DEBUG_FEAT)$(DRILL_FEAT)

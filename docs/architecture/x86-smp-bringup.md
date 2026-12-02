@@ -31,7 +31,13 @@ Files: `kernel/src/arch/x86_64/smp.rs` (BSP driver, per-CPU areas),
    the online accounting.
 6. `ap_entry64` switches CR3, brings up GDT/TSS/IDT/LAPIC, publishes
    `started`/`cpu_online`, parks (HLT, IRQs on) until boot completion,
-   then joins the scheduler.
+   then joins the scheduler **on the idle task's own kernel stack**:
+   `sched::init_secondary` registers the idle task as current, the
+   entry switches `rsp` to that task's stack top (`rbp = 0`, a `call`
+   into `cpu_idle_loop`) and never touches the boot stack again. The
+   static `AP_BOOT_STACKS[cpu]` is bring-up scratch only — the idle
+   task runs with the stack budget, the cache canary and the rsp0
+   bookkeeping of every other task.
 
 ## Reference correspondence (aligned shape)
 
@@ -42,6 +48,7 @@ Files: `kernel/src/arch/x86_64/smp.rs` (BSP driver, per-CPU areas),
 | `TRAMP_ACK` consume receipt polled by the BSP before the next iteration's poke | `cpu_callin_mask` checkin polled by `do_boot_cpu` (timeout → CPU marked failed, BSP proceeds) before the next AP's poke | Same discipline (callin-before-next-poke); ours checks in at the trampoline itself, the earliest possible point |
 | Late/duplicate AP detection (`AP-REENTRY` print on `started==1` at entry) | Ghost-start detection at `cpu_init` (online-bit already set → BUG) | Same class; ours is a print, see divergence (3) |
 | Identity delivered through the poked per-CPU area (`PER_CPU[cpu].cpu_number`, read via `gs:[0]`) | Identity delivered through the poked per-CPU area (`gs:pcpu_hot.cpu_number`) | Same |
+| The idle task continues on its own kernel stack (switched at the end of `ap_entry64`); the boot stack only carries bring-up | `initial_stack = idle->thread.sp` — the AP starts on the idle thread's regular task stack (`fork_idle()` is an ordinary `copy_process`) | Same |
 
 ## Divergences from the reference (recorded per policy)
 

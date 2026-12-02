@@ -83,6 +83,15 @@ pub struct VfsMountInternal {
     /// attach order — identical to the old registry-order linear scan —
     /// so stacked clones always attach parents before children.
     pub seq: u64,
+    /// The mount namespace this mount belongs to (struct mount::mnt_ns):
+    /// None = the init namespace, otherwise that namespace's inum. The
+    /// reference's per-namespace mount lists make a recursive bind clone
+    /// only the caller's own tree (copy_tree walks mnt_mounts, the
+    /// parent→child links inside one namespace); Rux attaches all
+    /// namespaces' mounts into one dentry tree, so the MS_REC clone scan
+    /// (fs::vfs::collect_subtree_mounts) filters on this instead —
+    /// process::ns::mount_in_current_view.
+    pub owner_ns: Option<u64>,
 }
 
 /// sc181: mount attach-sequence allocator (see VfsMountInternal::seq).
@@ -94,8 +103,16 @@ impl VfsMountInternal {
             root,
             flags: Spinlock::new(flags),
             seq: MOUNT_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            owner_ns: crate::process::ns::current_mnt_ns_inum(),
         }
     }
+}
+
+/// Current attach sequence. A mount namespace records it when it is
+/// created as the copy point of its view (copy_mnt_ns copies the old
+/// namespace's mount tree at that moment).
+pub fn mount_seq_now() -> u64 {
+    MOUNT_SEQ.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 // ============================================================================

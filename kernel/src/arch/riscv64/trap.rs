@@ -250,6 +250,10 @@ fn handle_timer_interrupt(regs: &mut PtRegs, cpu: usize) {
 
                                                          // Increment interrupt counter for /proc/interrupts
                                                          interrupts::timer_inc(cpu);
+                                                         // update_process_times(user) -> rcu_sched_clock_irq(user):
+                                                         // the reference reports this CPU's quiescent state from the
+                                                         // scheduler tick (see sync::rcu::rcu_sched_clock_irq).
+                                                         crate::sync::rcu::rcu_sched_clock_irq(regs.user_mode());
 
                                                          // Re-arm timer: set stimecmp to a future deadline.
                                                          crate::drivers::timer::set_next_trigger();
@@ -727,8 +731,6 @@ fn sigbus_has_handler() -> bool {
 /// frame walk on a wild fp) re-enters the handler; without the latch the
 /// print/read recursion never terminates (the riscv64 unit-test
 /// double-fault family). Second entry prints one marker and halts.
-pub(crate) static KP_DUMP_ENTERED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
 /// Collected into `arch::arch_floor` (INV-ARCH-TRAP-21): the unsafe floor moved there
 /// verbatim; this safe wrapper keeps the original call path.
 pub(crate) fn handle_page_fault(regs: &mut PtRegs, access_type: u32) {

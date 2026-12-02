@@ -206,9 +206,46 @@ fn kstack_slab_alloc() -> *mut u8 {
             for s in 0..KSTACK_SLOTS {
                 if g.maps[bi] & (1 << s) == 0 {
                     g.maps[bi] |= 1 << s;
+                    let slot = crate::process::edges::slot_ptr(
+                        g.bases[bi],
+                        s * KERNEL_STACK_SIZE,
+                    );
+                    // slub_debug stack discipline: a re-handed slot must
+                    // still carry the free-fill poison. Non-poison words
+                    // = the freed slot was written after its free (the
+                    // wrongful-free face, named by offset).
+                    if crate::mm::small_alloc::slub_on() {
+                        let base = slot as usize;
+                        let fill = u64::from_ne_bytes([
+                            crate::mm::small_alloc::POISON_FREE;
+                            8
+                        ]);
+                        let words = KERNEL_STACK_SIZE / 8;
+                        for wi in 0..words {
+                            let w =
+                                crate::mm::edges::sa_read_u64(base + wi * 8);
+                            if w != fill {
+                                static WAF_N: core::sync::atomic::AtomicUsize =
+                                    core::sync::atomic::AtomicUsize::new(0);
+                                let n = WAF_N.fetch_add(
+                                    1,
+                                    core::sync::atomic::Ordering::Relaxed,
+                                );
+                                if n < 8 {
+                                    crate::pr_err!(
+                                        "slub_debug: stack slot {:#x} off {} word {:#x} (expected fill) — post-free write before reuse",
+                                        base,
+                                        wi * 8,
+                                        w
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
                     // Block base is a live allocation of KSTACK_BLOCK
                     // bytes; slot s fits (const assert above).
-                    return crate::process::edges::slot_ptr(g.bases[bi], s * KERNEL_STACK_SIZE);
+                    return slot;
                 }
             }
         }
@@ -270,6 +307,52 @@ fn kstack_slab_free(bottom: *mut u8) -> bool {
         }
     }
     if !free_block.is_null() {
+        // slub_debug stack scan (reference slab poison shape): a fully
+        // empty block returning to buddy must be poison in every freed
+        // slot. Any other word is a post-free write — a task kept
+        // executing on (or writing through) a stack after its free, the
+        // wrongful-free face behind the recycled-stack corruption
+        // family. Report the first hits (slot, offset, word), budget 8.
+        if crate::mm::small_alloc::slub_on() {
+            let fill = u64::from_ne_bytes([
+                crate::mm::small_alloc::POISON_FREE;
+                8
+            ]);
+            static WAF_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let base = free_block as usize;
+            let words = KSTACK_BLOCK / 8;
+            let mut viols = 0usize;
+            let mut reported = 0usize;
+            for wi in 0..words {
+                let a = base + wi * 8;
+                let w = crate::mm::edges::sa_read_u64(a);
+                if w != fill {
+                    viols += 1;
+                    if reported < 8 {
+                        reported += 1;
+                        let n = WAF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if n < 8 {
+                            let off = wi * 8;
+                            crate::pr_err!(
+                                "slub_debug: stack block {:#x} slot {} off {} word {:#x} (expected fill) — post-free write, wrongful-free face",
+                                base,
+                                off / KERNEL_STACK_SIZE,
+                                off % KERNEL_STACK_SIZE,
+                                w
+                            );
+                        }
+                    }
+                }
+            }
+            if viols > 0 {
+                crate::pr_err!(
+                    "slub_debug: stack block {:#x} returned to buddy with {} post-free-write words",
+                    base,
+                    viols
+                );
+            }
+        }
         // Buddy free OUTSIDE the slab lock; the block was allocated by
         // kstack_slab_alloc with this layout and is now fully empty.
         crate::process::edges::heap_dealloc(
@@ -376,7 +459,6 @@ pub fn freed_stack_containing(sp: usize) -> Option<(usize, u32, u64)> {
     best.map(|(_, top, pid, age)| (top, pid, age))
 }
 
-/// Free a kernel stack (with caching)
 fn stack_cache_free(stack_bottom: *mut u8) {
     // R18-2: verify the canary before returning the stack to the cache —
     // a smashed value is direct proof the task ran past its stack into
@@ -1945,7 +2027,12 @@ impl Task {
     /// Contract: `ptr` is a fresh, aligned, Task-sized, unaliased slot
     /// (INV-PROC-PLACE-1).
     pub fn new_idle_at(ptr: *mut Task) {
-        let mut task = Self::new(0, SchedPolicy::Idle);
+        // In-place construction (the reference's dup_task_struct shape):
+        // place the constructor value, then write the idle deltas through
+        // the placed reference — no Task-sized by-value temporaries on the
+        // caller's stack (see new_task_at).
+        crate::process::edges::place_task(ptr, Self::new(0, SchedPolicy::Idle));
+        let task = crate::process::edges::borrow_task_mut(ptr);
         // Idle deltas from the generic constructor: the self-ring thread
         // group (single member), the all-CPUs mask, no pgid/sid, and the
         // idle loop entry.
@@ -1964,7 +2051,6 @@ impl Task {
             0, // set when the kernel stack is allocated
         );
         Self::register_slot_deferred_sizes();
-        crate::process::edges::place_task(ptr, task);
         // INV-PROC-PLACE-2: the self-referential list heads are
         // re-anchored inside place_task (the single placement choke
         // point) — nothing constructor-side needed here.
@@ -2006,7 +2092,18 @@ impl Task {
     /// initialized), keeping free_task_slot's drop_in_place sound (the
     /// sched.rs contract).
     pub fn new_task_at(ptr: *mut Task, pid: Pid, policy: SchedPolicy) -> bool {
-        let mut task = Self::new(pid, policy);
+        // Place the constructor value INTO the slot first and write the
+        // clone-path deltas through the placed reference — the reference
+        // initializes task_struct at its final address (dup_task_struct:
+        // alloc, then arch_dup_task_struct(tsk, orig), then field writes
+        // through tsk). The earlier build-then-place body
+        // (`let mut task = Self::new(..); mutate; place_task(ptr, task)`)
+        // held two Task-sized by-value temporaries on the CALLER's stack
+        // in unoptimized builds: 0x7e78 bytes of frame for this function
+        // in the DEBUG profile, enough to push an idle-context caller's
+        // stack through its floor (2026-12-02 idle-jump family).
+        crate::process::edges::place_task(ptr, Self::new(pid, policy));
+        let t = crate::process::edges::borrow_task_mut(ptr);
         // Clone-path deltas from the generic constructor:
         // - R52: TASK_NEW, not RUNNING — the task is hash-visible from
         //   pid_hash_insert until enqueue_task, and must be unwakeable in
@@ -2017,14 +2114,13 @@ impl Task {
         // - pgid/sid stay 0: init.rs sets pid 1's (LTP getpgid01), and
         //   fork copies the parent's before the child runs.
         // - The constructor time slice (100 ticks), as before.
-        task.state = AtomicU32::new(TaskState::TASK_NEW);
-        task.group_leader = ptr;
-        task.next_thread = ptr;
-        task.pgid = 0;
-        task.sid = 0;
-        task.time_slice = HZ;
+        t.state = AtomicU32::new(TaskState::TASK_NEW);
+        t.group_leader = ptr;
+        t.next_thread = ptr;
+        t.pgid = 0;
+        t.sid = 0;
+        t.time_slice = HZ;
         Self::register_slot_deferred_sizes();
-        crate::process::edges::place_task(ptr, task);
         // INV-PROC-PLACE-2 (the beeb17524 lesson, enforced at the edge):
         // Task::new's ListHead::init() self-points children/sibling/
         // rt_run_list at the CONSTRUCTOR TEMPORARY's stack address, and
@@ -2032,14 +2128,13 @@ impl Task {
         // ladder initialized these heads IN PLACE at the final address;
         // the Round-B rewrite silently lost it and every later list op
         // dereferenced stale stack memory (the fio null-walk / user-
-        // range-node corruption family). The re-anchor now lives INSIDE
+        // range-node corruption family). The re-anchor lives INSIDE
         // place_task (the single placement choke point), so no
         // constructor route can forget it. group_leader/next_thread
         // above write the FINAL slot address explicitly, which is its
         // own correct anchor.
 
         // Allocate kernel stack
-        let t = crate::process::edges::borrow_task_mut(ptr);
         if t.alloc_kernel_stack().is_none() {
             // R10-9: do NOT continue — the task would context-switch to
             // sp=0 and kernel_stack_bottom stays uninitialized. Propagate
@@ -4033,6 +4128,21 @@ impl Task {
             );
 
             if recycle_ok {
+                // Poison at FREE TIME (before the slab slot is released):
+                // the slot is immediately reusable once kstack_slab_free
+                // clears its map bit, so any post-free treatment (the
+                // deferred-park experiment) poisons the NEXT owner's
+                // live stack — the release DOUBLE-FAULT face. The
+                // deferred recycle needs the slot release deferred with
+                // it (the reference's call_rcu defers BOTH together);
+                // until that lands, poison stays immediate here.
+                if crate::mm::small_alloc::slub_on() {
+                    crate::mm::edges::sa_fill(
+                        stack_bottom as usize,
+                        KERNEL_STACK_SIZE,
+                        crate::mm::small_alloc::POISON_FREE,
+                    );
+                }
                 // Return to cache instead of deallocating
                 stack_cache_free(stack_bottom);
             }

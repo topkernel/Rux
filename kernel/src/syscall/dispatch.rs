@@ -121,6 +121,31 @@ fn strace1_line(nr: u32, args: &SyscallArgs, result: i64) {
         13 => Some(("rt_sigaction", None)),
         135 => Some(("rt_sigprocmask", None)), // legacy sigprocmask
         431 => Some(("clone3", None)),        // modern spawn path
+        // socket family (netlink-EFAULT hunt 2026-12-01: systemd's
+        // earliest netlink ops report EFAULT — name the failing call).
+        25 => Some(("fcntl", None)),          // BOTH domains covered: the
+        29 => Some(("ioctl", None)),          // x86->generic translation is
+        21 => Some(("epoll_ctl", None)),      // partial (epoll_ctl empirically
+        233 => Some(("epoll_ctl", None)),     // arrives native; sockets arrive
+        22 => Some(("epoll_wait", None)),     // generic) — trace both domains.
+        232 => Some(("epoll_wait", None)),    // (netlink-EFAULT hunt)
+        198 => Some(("socket", None)),        // asm-generic numbers (the
+        199 => Some(("socketpair", None)),    // whole table is generic-domain)
+        200 => Some(("bind", None)),
+        201 => Some(("listen", None)),
+        202 => Some(("accept", None)),
+        203 => Some(("connect", None)),
+        204 => Some(("getsockname", None)),
+        205 => Some(("getpeername", None)),
+        206 => Some(("sendto", None)),
+        // 207/211/212 (recvfrom/sendmsg/recvmsg) deliberately NOT traced:
+        // the message-pump hot calls flooded the console at millions of
+        // lines per boot (the dbus recvmsg pump alone was 5.5M S1 lines),
+        // burning the UART budget that the boot itself needs. The cold
+        // socket calls stay traced for the netlink-EFAULT class.
+        208 => Some(("setsockopt", None)),
+        209 => Some(("getsockopt", None)),
+        210 => Some(("shutdown", None)),
         437 => Some(("clock_nanosleep", None)),
         230 => Some(("clock_nanosleep", None)),
         _ => None,
@@ -149,6 +174,10 @@ fn strace1_line(nr: u32, args: &SyscallArgs, result: i64) {
             }
         }
         None => match name {
+            "getsockopt" | "setsockopt" => line.push_str(&alloc::format!(
+                "fd={} level={} optname={:#x}",
+                args[0] as i64, args[1] as i64, args[2]
+            )),
             "mmap" => line.push_str(&alloc::format!(
                 "addr={:#x} len={:#x} prot={:#x} flags={:#x} fd={} off={:#x}",
                 args[0], args[1], args[2], args[3], args[4] as i64, args[5]
