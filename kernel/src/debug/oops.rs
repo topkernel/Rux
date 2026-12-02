@@ -280,10 +280,6 @@ pub fn oops(kind: Kind, regs_dump: &dyn Fn(&mut ConsoleWriter)) -> ! {
     }
 
     // ---- policy: Linux oops_end / make_task_dead ----
-    // oops_end() drops die_lock BEFORE the policy runs: the park arms
-    // below must not leave the lock with a dead owner, and the
-    // task-dies arm never comes back through here.
-    die_lock_exit();
     // gw2/fm5 (oh-launch round 6): EVERY arm of this policy either parks
     // the CPU (the panic!s) or runs the dying task's exit (do_exit) —
     // and the fault that brought us here may have struck INSIDE a GRQ
@@ -298,6 +294,17 @@ pub fn oops(kind: Kind, regs_dump: &dyn Fn(&mut ConsoleWriter)) -> ! {
     // struck. IPI-free by construction (the holder has IRQs off).
     crate::sched::sched::grq_dump_holder("oops");
     crate::sched::sched::terminal_release_grq_if_held();
+    // die_lock stays HELD through the fatal arms (x86 Ubuntu 2026-12-03):
+    // three timer softirqs faulted on the same tick; the first CPU
+    // finished its report, released the lock and started its panic
+    // report, and the second CPU's oops report printed straight through
+    // it character by character — both unreadable. The fatal arms never
+    // return, so the lock is simply never released: the next oopsing CPU
+    // spins in die_lock_enter with interrupts off (it cannot take the
+    // Stop IPI either way) and the first CPU's panic report prints
+    // alone. The reference gets the same single-writer report from the
+    // console lock (every report byte goes through it). Only the
+    // recoverable arm releases the lock — that CPU keeps running.
     if crate::interrupt::preempt::in_interrupt() {
         panic!("Fatal exception in interrupt");
     }
@@ -319,6 +326,7 @@ pub fn oops(kind: Kind, regs_dump: &dyn Fn(&mut ConsoleWriter)) -> ! {
             // region here (a policy-escalated oops does not: the panic
             // handler writes its own console record right after, and
             // the staged sink bytes — the oops report — ride inside it).
+            die_lock_exit();
             crate::debug::pstore::oops_capture(n);
             crate::process::exit::do_exit(-(crate::signal::Signal::SIGSEGV as i32));
         }
