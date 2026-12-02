@@ -1531,31 +1531,6 @@ tracepoints! {
         )
     };
 
-    /// rux:hilog_top — the top row of the hilogtap census dump (aggregate-
-    /// as-event: the OH log fabric runs at up to 10^6 msg/s, so the
-    /// unified-framework event carries the 30-60 s AGGREGATE, not the
-    /// per-message stream). pid/comm identify the top unix-dgram log
-    /// sender; n/ea are the cumulative delivered / EAGAIN counts.
-    EVENT_HILOG_TOP / hilog_top_fmt / trace_hilog_top :
-        "rux", "hilog_top", 52,
-    print: "\"pid=%d comm=%s delivered=%llu eagain=%llu\", REC->pid, REC->comm, REC->delivered, REC->eagain",
-    fields: "\tfield:int pid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:char comm[16];\toffset:16;\tsize:16;\tsigned:0;\n\
-             \tfield:unsigned long long delivered;\toffset:32;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long eagain;\toffset:40;\tsize:8;\tsigned:0;\n",
-    call (pid: i32, comm: &[u8; COMM_LEN], delivered: u64, eagain: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let comm = comm_from_words(args[1], args[2]);
-        let end = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
-        format!(
-            "pid={} comm={} delivered={} eagain={}",
-            args[0] as i32,
-            core::str::from_utf8(&comm[..end]).unwrap_or("?"),
-            args[3],
-            args[4]
-        )
-    };
-
     /// input:input_event — one input event crossed from a virtio input
     /// device (virtio-keyboard / virtio-tablet) into the kernel input
     /// core, i.e. it was drained off the virtqueue and is about to enter
@@ -1652,125 +1627,6 @@ tracepoints! {
             args[3] as u32,
             args[4] as i32,
             args[5] as u32,
-        )
-    };
-
-    /// rux:hilog_census — the hilog-flood census's ARM SWITCH and its
-    /// per-sender aggregate row in one event (obs-hygiene migration of
-    /// the bespoke `hilogcensus=1` cmdline token into the unified
-    /// framework; aggregate-as-event: the fabric runs up to 10^6 msg/s,
-    /// so the event carries the 30-60 s dump row, never a message).
-    /// Arming `rux:hilog_census` (trace_event= or set_event) runs the
-    /// counting hooks; each dumped top-sender row then records here.
-    /// The old `hilogcensus=1` token remains as a compatibility alias
-    /// that arms this event at boot.
-    EVENT_HILOG_CENSUS / hilog_census_fmt / trace_hilog_census :
-        "rux", "hilog_census", 57,
-    print: "\"pid=%d comm=%s delivered=%llu eagain=%llu err=%llu bytes=%llu relay=%llu miss=%llu\", REC->pid, REC->comm, REC->delivered, REC->eagain, REC->err, REC->bytes, REC->relay, REC->miss",
-    fields: "\tfield:int pid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:char comm[16];\toffset:16;\tsize:16;\tsigned:0;\n\
-             \tfield:unsigned long long delivered;\toffset:32;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long eagain;\toffset:40;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long err;\toffset:48;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long bytes;\toffset:56;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long relay;\toffset:64;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long miss;\toffset:72;\tsize:8;\tsigned:0;\n",
-    call (pid: i32, comm: &[u8; COMM_LEN], delivered: u64, eagain: u64, err: u64,
-          bytes: u64, relay: u64, miss: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let comm = comm_from_words(args[1], args[2]);
-        let end = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
-        format!(
-            "pid={} comm={} delivered={} eagain={} err={} bytes={} relay={} miss={}",
-            args[0] as i32,
-            String::from_utf8_lossy(&comm[..end]),
-            args[3],
-            args[4],
-            args[5],
-            args[6],
-            args[7],
-            args[8],
-        )
-    };
-
-    /// rux:hilog_kmsg — one /dev/kmsg writer's census row: pid, comm,
-    /// cumulative write count and the LAST line-head sample (32 bytes —
-    /// the repeating-pattern evidence the serial HILOGTAP kmsg lines
-    /// carry; longer heads truncate at the fixed record capacity).
-    /// Same migration round as rux:hilog_census.
-    EVENT_HILOG_KMSG / hilog_kmsg_fmt / trace_hilog_kmsg :
-        "rux", "hilog_kmsg", 58,
-    print: "\"pid=%d comm=%s n=%llu head=%s\", REC->pid, REC->comm, REC->n, REC->head",
-    fields: "\tfield:int pid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:char comm[16];\toffset:16;\tsize:16;\tsigned:0;\n\
-             \tfield:unsigned long long n;\toffset:32;\tsize:8;\tsigned:0;\n\
-             \tfield:char head[32];\toffset:40;\tsize:32;\tsigned:0;\n",
-    call (pid: i32, comm: &[u8; COMM_LEN], n: u64, head: &[u8; 32]),
-    render |args: &[u64; TRACE_ARGS]| {
-        let comm = comm_from_words(args[1], args[2]);
-        let cend = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
-        let mut head = [0u8; 32];
-        for (i, word) in args[4..8].iter().enumerate() {
-            head[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
-        }
-        let hend = head.iter().position(|&b| b == 0).unwrap_or(32);
-        format!(
-            "pid={} comm={} n={} head={}",
-            args[0] as i32,
-            String::from_utf8_lossy(&comm[..cend]),
-            args[3],
-            String::from_utf8_lossy(&head[..hend]),
-        )
-    };
-
-    /// rux:spinwatch — the stuck-epoll spin detector's ARM SWITCH and
-    /// report marker in one event (obs-hygiene migration of the bespoke
-    /// `spinwatch=1` cmdline token). Records when a task crosses the
-    /// zero-event epoll_wait threshold (>80 per 200 ms): pid, comm,
-    /// epfd and the window count at the report. The per-fd interest
-    /// rows ride rux:spinwatch_fd on the same report.
-    EVENT_SPINWATCH / spinwatch_fmt / trace_spinwatch :
-        "rux", "spinwatch", 59,
-    print: "\"pid=%d comm=%s epfd=%d n=%u\", REC->pid, REC->comm, REC->epfd, REC->n",
-    fields: "\tfield:int pid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:char comm[16];\toffset:16;\tsize:16;\tsigned:0;\n\
-             \tfield:int epfd;\toffset:32;\tsize:4;\tsigned:1;\n\
-             \tfield:__u32 n;\toffset:36;\tsize:4;\tsigned:0;\n",
-    call (pid: i32, comm: &[u8; COMM_LEN], epfd: i32, n: u32),
-    render |args: &[u64; TRACE_ARGS]| {
-        let comm = comm_from_words(args[1], args[2]);
-        let end = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
-        format!(
-            "pid={} comm={} epfd={} n={}",
-            args[0] as i32,
-            String::from_utf8_lossy(&comm[..end]),
-            args[3] as i32,
-            args[4] as u32,
-        )
-    };
-
-    /// rux:spinwatch_fd — one fd row of a spinwatch interest-set dump:
-    /// the fd, the wanted event mask, the CURRENT poll verdict and the
-    /// file-ops table pointer (%pS — names the file class without a
-    /// print budget). The stuck-ready fd inside a spinner's wait set
-    /// shows itself in the ring, no serial parse needed.
-    EVENT_SPINWATCH_FD / spinwatch_fd_fmt / trace_spinwatch_fd :
-        "rux", "spinwatch_fd", 60,
-    print: "\"epfd=%d fd=%d want=%#x ready=%#x ops=%pS\", REC->epfd, REC->fd, REC->want, REC->ready, (void *)REC->ops",
-    fields: "\tfield:int epfd;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:int fd;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:__u32 want;\toffset:16;\tsize:4;\tsigned:0;\n\
-             \tfield:__u32 ready;\toffset:20;\tsize:4;\tsigned:0;\n\
-             \tfield:void *ops;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (epfd: i32, fd: i32, want: u32, ready: u32, ops: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        format!(
-            "epfd={} fd={} want={:#x} ready={:#x} ops={}",
-            args[0] as i32,
-            args[1] as i32,
-            args[2] as u32,
-            args[3] as u32,
-            ps_render(args[4])
         )
     };
 
@@ -2094,30 +1950,6 @@ tracepoints! {
         )
     };
 
-    /// rux:schb — the soft-wedge heartbeat family (dfx-migrate round 5, retired
-    /// token `rux:schb (retired dfx=schb)`; the event IS the family's gate — the schbd
-    /// kthread start, the COW/reclaim pace counters, the proc-open ring
-    /// and the wedge census all key off it). Each heartbeat beat records
-    /// one row; pid=pidmax, a=flow, b=bw15. The SC-HB / SC-ANAT /
-    /// SC-WEDGE serial lines stay as echo of the same enable.
-    EVENT_SCHB / schb_fmt / trace_schb :
-        "rux", "schb", 71,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"BEAT\" }, { 1, \"CENSUS\" }, { 2, \"PROC_OPEN\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "BEAT",
-            1 => "CENSUS",
-            2 => "PROC_OPEN",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
     /// rux:parkdump — the futex park-dump family (retired token `rux:parkdump (retired dfx=parkdump)`; the
     /// event IS the gate — the RWFRZ writer-park dump and the APP-PARK
     /// child dump with their APPMAP/fd-table companions). One row per
@@ -2156,27 +1988,6 @@ tracepoints! {
     render |args: &[u64; TRACE_ARGS]| {
         let kind = match args[0] {
             0 => "SNAP",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
-    /// rux:ksprobe — the kernel-stack high-water probe (retired token `rux:ksprobe (retired dfx=ksprobe)`;
-    /// the event IS the gate — zero-at-alloc / scan-at-free over every
-    /// fresh kernel stack plus the SC-KREC stash; consumed by the
-    /// rux:schb anatomy lines, so boots that want the kHW column arm
-    /// both events). Gate-only this round: residue hits stay serial.
-    EVENT_KSPROBE / ksprobe_fmt / trace_ksprobe :
-        "rux", "ksprobe", 74,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"HIT\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "HIT",
             _ => "?",
         };
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
@@ -2384,27 +2195,6 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:slowtask — the slow-kernel-entry audit (retired token `rux:slowtask (retired dfx=slowtask)`; the
-    /// event IS the gate — the ~4 s rounds of unchanged-entry tasks
-    /// with their parked kernel-stack chains). One row per reported
-    /// task: pid, a=syscall nr, b=epc.
-    EVENT_SLOWTASK / slowtask_fmt / trace_slowtask :
-        "rux", "slowtask", 86,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"SLOWTASK\" }, { 1, \"SUMMARY\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "SLOWTASK",
-            1 => "SUMMARY",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
     /// rux:execcost — the execve per-stage cost ladder (retired token `rux:execcost (retired dfx=execcost)`;
     /// the event IS the gate for the ladder/image lines). Gate-only:
     /// the printed ladder is the observation.
@@ -2438,22 +2228,6 @@ tracepoints! {
             0 => "WINDOW",
             _ => "?",
         };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
-    /// rux:scmtap — the SCM_RIGHTS relay tap (retired token `rux:scmtap (retired dfx=scmtap)`; the
-    /// event IS the gate — per sendmsg/recvmsg/drop fd-relay lines).
-    /// Gate-only.
-    EVENT_SCMTAP / scmtap_fmt / trace_scmtap :
-        "rux", "scmtap", 89,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
@@ -2531,22 +2305,6 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:r83scan — the periodic 2 MiB-slice heap fingerprint scan (retired token
-    /// `rux:r83scan (retired dfx=r83scan)`; the event IS the gate for the magic_scan sweep).
-    /// Gate-only: hit prints stay serial.
-    EVENT_R83SCAN / r83scan_fmt / trace_r83scan :
-        "rux", "r83scan", 94,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
     /// rux:leakhunt — the preempt-leak origin probe (retired token `rux:leakhunt (retired dfx=leakhunt)`;
     /// the event IS the engine gate — the outermost-acquire side
     /// table, the user-return checks and the PREEMPT-LEAK reports all
@@ -2564,47 +2322,11 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:acqdiv — the acquire-divergent live print (retired token `rux:acqdiv (retired dfx=acqdiv)`;
-    /// the event IS the gate for the ACQUIRE-DIVERGENT print inside
-    /// the leakorigin tap — it fires only when rux:leakhunt is armed
-    /// too; the retired boot token arms both). Gate-only.
-    EVENT_ACQDIV / acqdiv_fmt / trace_acqdiv :
-        "rux", "acqdiv", 96,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
     /// rux:metawatch — the buddy-meta shadow audit (retired token `rux:metawatch (retired dfx=metawatch)`;
     /// the event IS the gate — the 10 s shadow free-set cross-check).
     /// Gate-only: META-SMASH findings stay serial (multi-line).
     EVENT_METAWATCH / metawatch_fmt / trace_metawatch :
         "rux", "metawatch", 97,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
-    /// rux:scribble — the byte-level scribble hunter engine (retired token
-    /// `rux:scribble (retired dfx=scribble)`; the event IS the engine gate — the shadow
-    /// canary writes, the switch-out/timer verification and the CONS
-    /// report ring). The gdb-park companions (rux:scribblepark (retired dfx=scribblepark) /
-    /// -pid1 / -sweep) remain bespoke switches: parking a CPU for an
-    /// external debugger is an action, not observation.
-    EVENT_SCRIBBLE / scribble_fmt / trace_scribble :
-        "rux", "scribble", 98,
     print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
     fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
              \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
@@ -2650,26 +2372,6 @@ tracepoints! {
     call (kind: u32, pid: u32, a: u64, b: u64),
     render |args: &[u64; TRACE_ARGS]| {
         let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
-    /// rux:treehunt — the process-tree invariant validator (retired token
-    /// `rux:treehunt (retired dfx=treehunt)`; the event IS the gate for the ~1 Hz walk). One
-    /// row per flagged task: pid, a=parent snapshot, b=leader
-    /// parent.
-    EVENT_TREEHUNT / treehunt_fmt / trace_treehunt :
-        "rux", "treehunt", 101,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"IMPLAUSIBLE\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "IMPLAUSIBLE",
-            _ => "?",
-        };
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
@@ -2875,6 +2577,7 @@ tracepoints! {
         };
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
+
 }
 /// The trace_marker pseudo-event. NOT in EVENTS on purpose: a marker
 /// is not an enable-gated tracepoint (the reference records marker
