@@ -96,3 +96,23 @@ Next: dump the parked task's kernel stack (add a khungtaskd-style
 return address), audit the pin take/release pairs in
 epoll_notify_file vs epoll_file_close on riscv64, and re-run the
 window with epoll_create1 masked out of the raw draw to confirm.
+
+## F4 park point named (2026-12-02, deterministic-seed trace)
+
+With a per-draw trace build (seed 7 -> identical draw sequence every
+boot), the fuzzer parks mid-round-4 at **nr = 45 = ftruncate** (asm-
+generic numbering), with the fd drawn from the leak pool (a real
+regular file) and the length drawn from the pool that includes
+0x7fffffff / 1<<20 / -1. A huge-length ftruncate on a real ext4 file
+hangs the caller forever — a legitimate ftruncate must return success
+or ENOSPC/EINVAL, never park. The earlier epoll/identity suspects are
+exonerated for THIS park (the epoll_create1 mask and the plain-close
+sweep changed nothing; the trace names ftruncate).
+
+Kernel next step: the ext4 ftruncate extension path under fs/ext4 —
+the 2 GB length draw vs the snapshot-limited image (1G file, 512M
+image) — block-allocation loop without an ENOSPC exit, or a
+transaction/handle wait with no deadline (the K2 family shape:
+jbd2 handle starvation under allocation pressure).
+Repro: probes.tar.gz fsfuzz.c (per-draw trace variant), 512M image,
+parks deterministically ~round 4 (nr=45).
