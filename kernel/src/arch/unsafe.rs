@@ -13511,9 +13511,22 @@ pub mod x86_64 {
                     // into this handler — the exact print/read recursion that
                     // wedged sc195's cpu0 for ~855 s; the KP_DUMP_ENTERED latch
                     // above is the safety net if any dump read still faults.
-                    let kstack_top: usize = crate::sched::current()
+                    let mut kstack_top: usize = crate::sched::current()
                         .map(|t|  (*t).kernel_stack_top() )
                         .unwrap_or(((regs.rsp as usize | 0x3fff) + 1));
+                    // The idle tasks run on the STATIC per-CPU boot stacks
+                    // while their declared stack is the boot-time slab stack
+                    // (numerically below the image), so the declared bound
+                    // trips at the first word and the words at the faulting
+                    // sp never print. When rsp itself lies in a boot-stack
+                    // slot, the slot top is the real bound (the reference's
+                    // show_stack prints around the faulting sp).
+                    let (bs_lo, bs_hi) = crate::arch::x86_64::smp::ap_boot_stacks_range();
+                    let in_boot_slot = (regs.rsp as usize) >= bs_lo && (regs.rsp as usize) < bs_hi;
+                    if in_boot_slot {
+                        let slot_sz = crate::config::SMP_BOOT_STACK_SIZE;
+                        kstack_top = bs_lo + ((regs.rsp as usize - bs_lo) / slot_sz + 1) * slot_sz;
+                    }
                     for i in 0..16usize {
                         let addr = regs.rsp as usize + i * 8;
                         if addr + 8 > kstack_top {
@@ -13533,6 +13546,76 @@ pub mod x86_64 {
                         crate::console::uart_putc_raw(b' ');
                         kp_put_hex(v);
                         crate::console::uart_putc_raw(b'\n');
+                    }
+                    // Boot-stack slot shape (idle-jump forensics, 2026-12-02:
+                    // the idle task resumes into a zeroed frame pair and rets
+                    // to 0). One char per 64 bytes of the slot, bottom-up
+                    // (offset from the slot base): Z = all zero, P = all
+                    // slub free-poison (0x6b), D = data. The faulting rsp's
+                    // depth from the slot top is printed first; this
+                    // printer's own frames sit BELOW rsp (low offsets).
+                    if in_boot_slot {
+                        let slot_sz = crate::config::SMP_BOOT_STACK_SIZE;
+                        let base = kstack_top - slot_sz;
+                        for &b in b"kp-slot base=" {
+                            crate::console::uart_putc_raw(b);
+                        }
+                        kp_put_hex(base as u64);
+                        for &b in b" rsp_depth=" {
+                            crate::console::uart_putc_raw(b);
+                        }
+                        kp_put_hex((kstack_top - regs.rsp as usize) as u64);
+                        crate::console::uart_putc_raw(b'\n');
+                        for &b in b"kp-slot top words (top-8 downward):\n" {
+                            crate::console::uart_putc_raw(b);
+                        }
+                        for i in 1..=16usize {
+                            let a = kstack_top - i * 8;
+                            // SAFETY: bounded read of the mapped slot (R73).
+                            let v = { unsafe { core::ptr::read_volatile(a as *const u64) } };
+                            for &b in b"kp-slot " {
+                                crate::console::uart_putc_raw(b);
+                            }
+                            kp_put_hex(a as u64);
+                            crate::console::uart_putc_raw(b':');
+                            crate::console::uart_putc_raw(b' ');
+                            kp_put_hex(v);
+                            crate::console::uart_putc_raw(b'\n');
+                        }
+                        // 8 lines of 128 chars = 8 KiB per line.
+                        let line_blocks: usize = slot_sz / 8192 * 16;
+                        for line in 0..(slot_sz / (line_blocks * 64)) {
+                            for &b in b"kp-slot map +" {
+                                crate::console::uart_putc_raw(b);
+                            }
+                            kp_put_hex((line * line_blocks * 64) as u64);
+                            for &b in b": " {
+                                crate::console::uart_putc_raw(b);
+                            }
+                            for blk in 0..line_blocks {
+                                let mut all_zero = true;
+                                let mut all_poison = true;
+                                for w in 0..8usize {
+                                    let a = base + (line * line_blocks + blk) * 64 + w * 8;
+                                    // SAFETY: bounded read of the mapped slot (R73).
+                                    let v = { unsafe { core::ptr::read_volatile(a as *const u64) } };
+                                    if v != 0 {
+                                        all_zero = false;
+                                    }
+                                    if v != 0x6b6b_6b6b_6b6b_6b6b {
+                                        all_poison = false;
+                                    }
+                                }
+                                crate::console::uart_putc_raw(if all_zero {
+                                    b'Z'
+                                } else if all_poison {
+                                    b'P'
+                                } else {
+                                    b'D'
+                                });
+                            }
+                            crate::console::uart_putc_raw(b'\n');
+                        }
                     }
                     // Frame-pointer walk — THE validated symbolized walker
                     // (debug::backtrace::print_chain_raw): each frame's fp
