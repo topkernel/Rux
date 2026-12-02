@@ -87,6 +87,7 @@ pub(crate) fn create_event(
         fields: Box::leak(fields.into_boxed_str()),
         enabled: core::sync::atomic::AtomicBool::new(false),
         fmt_args: dyn_fmt,
+        filter: super::filter::EventFilter::new(),
     }));
 
     let slot = (0..MAX_PROBES).find(|s| SLOTS[*s].load(Ordering::Acquire) == 0);

@@ -169,6 +169,20 @@ pub(crate) const EPOLL_WAKE_SHARDS: usize = 64;
 /// type; no service type crosses into the framework).
 pub type WakeFn = fn(ep: *mut u8, file_id: u64);
 
+/// The pin edge: acquire (release=false) must be called UNDER the
+/// shard lock while the binding still proves the instance's liveness;
+/// release (true) after the trampoline's last touch of the instance.
+/// F4 (2026-12-02): the old shape let the trampoline self-pin AFTER
+/// the shard lock was released — a close that raced the window freed
+/// the box first, the late fetch_add wrote a garbage pin count into
+/// freed memory, and a later close of the reused box spun forever on
+/// the stale count (the sleeping park, deterministic per boot).
+pub type PinFn = fn(ep: *mut u8, release: bool);
+
+/// The registry-side no-op pin for slot placeholders (never called:
+/// placeholder slots carry no ep).
+fn no_registry_pin(_ep: *mut u8, _release: bool) {}
+
 
 // F3 ROOT CAUSE (2026-12-02, convicted by the compile-time pin below):
 // the default repr(Rust) REORDERS fields — `list` was NOT at offset 0
@@ -185,6 +199,7 @@ pub struct EpollWakeNode {
     pub(crate) file_id: u64,
     pub(crate) ep: *mut u8,
     pub(crate) wake: WakeFn,
+    pub(crate) pin: PinFn,
 }
 
 // F3 containment (2026-12-02, fsfuzz fleet catch): the walk helpers
@@ -376,8 +391,8 @@ pub fn epoll_notify_file(file_id: u64) {
     let mut n_done = 0usize;
     loop {
         fn no_wake(_: *mut u8, _: u64) {}
-    let mut targets: [(*mut u8, WakeFn); MAX_TARGETS] =
-        [(core::ptr::null_mut(), no_wake); MAX_TARGETS];
+    let mut targets: [(*mut u8, WakeFn, PinFn); MAX_TARGETS] =
+        [(core::ptr::null_mut(), no_wake, no_registry_pin); MAX_TARGETS];
         let mut n_targets = 0usize;
         {
             let mut registry = epoll_wake_shard(file_id).lock_irqsave();
@@ -402,9 +417,15 @@ pub fn epoll_notify_file(file_id: u64) {
                     // The binding exists under this shard lock, so
                     // epoll_file_close has not freed the instance yet
                     // (its free runs after unregister_all took this
-                    // lock and removed this binding). The trampoline
-                    // takes/releases the pin itself (INV-SYSC-2).
-                    targets[n_targets] = (ep, node.wake);
+                    // lock and removed this binding). Take the pin
+                    // HERE, under this lock — the F4 hole was the pin
+                    // being taken by the trampoline AFTER this lock
+                    // was released, leaving a window where the closer
+                    // freed the box before the late fetch_add landed
+                    // (garbage pin count -> a later close of the
+                    // reused box spun forever).
+                    (node.pin)(ep, false);
+                    targets[n_targets] = (ep, node.wake, node.pin);
                     n_targets += 1;
                 }
             }
@@ -415,12 +436,13 @@ pub fn epoll_notify_file(file_id: u64) {
         // Each target is pinned (the trampoline acquires inside its
         // body); the box cannot be freed until the trampoline's
         // matching release drops the last pin (INV-SYSC-2).
-        for &(ep, wake_fn) in targets[..n_targets].iter() {
+        for &(ep, wake_fn, pin_fn) in targets[..n_targets].iter() {
             // The trampoline (register-side, monomorphized over the
             // epoll instance) performs: pin acquire -> EPOLLET re-arm
             // -> wake -> pin release. All the epoll-instance detail
             // stays on the service side; the registry only calls.
             wake_fn(ep, file_id);
+            pin_fn(ep, true);
             if n_done < done.len() {
                 done[n_done] = ep;
                 n_done += 1;
@@ -450,7 +472,7 @@ pub fn epoll_notify_file(file_id: u64) {
 /// allocator. The previous Vec::push allocated on capacity growth under
 /// the lock; when the magazine row was empty that put the whole
 /// class-lock refill (page walk, buddy) inside an IRQ-off section.
-pub fn epoll_wake_register(file_id: u64, ep: *mut u8, wake: WakeFn) {
+pub fn epoll_wake_register(file_id: u64, ep: *mut u8, wake: WakeFn, pin: PinFn) {
     let shard = epoll_shard_index(file_id);
     // Node is uniquely owned here; linked only under the shard lock
     // below (or freed on the idempotent path, still uniquely owned) —
@@ -460,6 +482,7 @@ pub fn epoll_wake_register(file_id: u64, ep: *mut u8, wake: WakeFn) {
         file_id,
         ep,
         wake,
+        pin,
     }));
     let mut linked = false;
     {

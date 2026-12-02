@@ -116,3 +116,74 @@ transaction/handle wait with no deadline (the K2 family shape:
 jbd2 handle starvation under allocation pressure).
 Repro: probes.tar.gz fsfuzz.c (per-draw trace variant), 512M image,
 parks deterministically ~round 4 (nr=45).
+
+## RETRACTION (2026-12-02): the ftruncate park conviction is withdrawn
+
+The nr=45/ftruncate conviction was built on a misread: the 600 per-
+draw prints are exactly three complete rounds, so the park is at the
+NEXT round's start — and after the rootfs/devfs fallible-growth fixes
+the park MOVED EARLIER, which a draw-determined hang cannot do. A
+state-dependent park moves when fd/fs state changes; a
+draw-determined one cannot. The rootfs/devfs fallible-growth fixes
+stay (they close a real unbounded-allocation-under-node-lock hazard
+the audit found regardless of the park).
+
+Park facts that stand: sleeping park (no spin, no watchdog fire),
+points move with state, deterministic per boot. Next probe: a
+sleeping-task kernel-stack dump for the parked fuzzer (khungtaskd
+covers UNINTERRUPTIBLE only), then the pin-drain wait in
+epoll_file_close and the sweep's close() of leaked special fds.
+
+## F4 sharpened (2026-12-02): the park correlates with the fdreap retire cycle
+
+Park-window facts (riscv64 fsfuzz, sweep-era): the last kernel lines
+before silence are `REAP-DIAG run=0` then `run=1` — fdreapd ran two
+reaper rounds and stopped printing; the fuzzer's close loop parks
+waiting for a retire that never completes. The TICKET semaphore
+(audited this round) is disciplined — post-R77 CAS counting never
+loses a token (up = fetch_add + wake_one; down = CAS-take with the
+register/recheck lost-wake discipline). The interaction to instrument
+next is the RETRY LOOP, not the semaphore: when
+synchronize_rcu_forced_sleepy("fdreap") fails its budget, fdreapd
+requeues + up()s its own ticket + re-downs — a paced kernel-mode
+retry that never prints a run line; the RCU-GP-BOUND prints
+("no full quiescent round") show the grace it waits for can never
+close while the only other CPU is the parked fuzzer. The audit
+question: does the fuzzer's close-side retire wait report QS (via its
+schedule point) — if that report is missing on the riscv64 close
+path, the grace starves exactly as captured.
+
+Separate finding: `sbi: send_ipi to hart 4/5/6/7 failed (-3
+INVALID_PARAM)` in the same window — an IPI caller iterating harts
+past the 2-CPU online count. Benign-looking but a real bounds bug;
+own line for the IPI sweep.
+
+## send_ipi bounds (2026-12-02): the hart 4-7 caller
+
+send_ipi_type guards `target >= MAX_CPUS` (8) but the boot is 2 CPUs
+online: targets 2..7 pass the guard and hit SBI INVALID_PARAM. The
+caller passing an offline hart is likely the pid-keyed timer-wake
+family (rcu.rs sleepy waits arm add_timer_wakeup(pid); the expiry
+side maps pid -> hart and IPIs it). Fix shape: consult the ONLINE cpu
+count at send_ipi_type (offline target -> no IPI; the task is on the
+global queue and any live cpu's tick picks it), then find the caller
+that maps pid -> hart by modulo and route the wake to an online cpu.
+
+## F4 park recharacterized (2026-12-02): a race, not a deterministic draw
+
+With the low-rate trace (progress markers before each raw call), the
+fuzzer parks at ROUND 0's FIRST RAW CALL — before any marker. Pre-fix
+traces ran 600 calls on the same seed. The park point MOVES with every
+kernel code change (sweep shape, rootfs/devfs fixes, pin protocol):
+this is a RACE whose window shifts with codegen, not a deterministic
+syscall hang. The nr=45 conviction is withdrawn (recorded above); the
+fuzzer-side sweep/mask/trace changes were tools, not causes.
+
+Unified theory fitting all captures: init's first openat is a REAL
+ext4 create (the /tmp dir now exists) — the first journal handle of
+the boot. The jbd2d lazy-start handover (464a62da9) + the K2 sleeping
+drain (db139c996) + the fdreap RCU interplay (F4/F5's KSTACK era)
+all touch the same first-create path; pre-fix trees won the arm race
+differently and parked later. Next step: re-run the window with the
+open-path stage tracer (d9625c79c's openpath stages) armed, to name
+the exact stage the first create parks in.

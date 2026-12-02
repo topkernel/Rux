@@ -60,15 +60,15 @@ evidence of absence in THIS tree, a proposal, and a priority.
 
 | # | Facility | Reference shape | Evidence of absence | Proposal | Priority |
 |---|---|---|---|---|---|
-| Q1 | Per-event filter expressions | `events/<g>/<e>/filter` runs a predicate engine over declared fields (`echo 'field==x && field2!=y' > filter`); matches gate record emission | Files exist but serve `"none"` and every write is EINVAL (`trace/files.rs:420-427` and the per-group copy at `:460-466`, confirmed on the boot: write returns error, read stays `none`) | Minimal parser: `field cmp value` (+ `==`, `!=`, `>`, `<`, `&` masks, `&&`/`||`) evaluated over the record's TRACE_ARGS slots at `trace::record()` behind the existing per-event `enabled` gate; group filters AND into per-event masks. The format-file field table already names each field's offset — the engine reads it | **P1** — the single highest-value fill: every hunt narrows by pid/comm/latency without bespoke probes |
-| Q2 | `hung_task_warnings` sysctl | number of hung-task reports before the detector goes silent (`kernel.hung_task_warnings`, default 10) | no `warnings` in `debug/hung_task.rs`; only `timeout_secs`/`panic_on_hung_task` | one AtomicU64 + the sysctl row (copy the `hung_task_panic` writer shape, `sysctl.rs:292-306`) | P3 |
-| Q3 | `softlockup_panic` sysctl | `kernel.softlockup_panic` (0/1) — report then panic instead of continuing | report path ends at taint (`debug/softlockup.rs:296-302`); no panic hook, no sysctl | atomic flag + `panic!("soft lockup")` after the report when set + sysctl row; mirror the reference's report-then-policy ordering | P2 |
-| Q4 | `unprivileged_bpf_disabled` sysctl file | `/proc/sys/kernel/unprivileged_bpf_disabled` (write-once 0→1; default 1 in modern configs) | the POLICY is fixed-on in code (`bpf/mod.rs` header: every cmd needs CAP_BPF/CAP_SYS_ADMIN) but NO sysctl file exists — an unprivileged reader sees nothing | serve the constant `2` (or `1`) read-only, accept a one-way 0→1 write; the permission check already implements the semantics | P3 (policy correct; the self-description is missing) |
-| Q5 | orphaned `rux:` event declarations | n/a (this is the delete-side of alignment — the catalog must be honest) | 13 `rux:` events declared in the `tracepoints!` table with ZERO live emitters — checked BOTH patterns (`EVENT_<X>` and `trace_<fn>` outside trace/, this tree; Appendix B list): acqdiv, hilog_census, hilog_kmsg, hilog_top, ksprobe, r83scan, schb, scmtap, scribble, slowtask, spinwatch, spinwatch_fd, treehunt | delete the 13 table entries (`trace/mod.rs`); no emitter code exists to touch. Catalog, available_events, and the debug-trace-all arm loop all shrink | **P2** — trivial, keeps `available_events` honest |
-| Q6 | `zoneinfo` | `/proc/zoneinfo`: per-zone free/min/low/high/watermark boost + per-stat rows | not registered in `fs/procfs/mod.rs` root init; `ls /proc/zoneinfo` → ENOENT on the boot | render from `mm/zone.rs` (the same numbers buddyinfo already reads, `procfs/vmstat.rs::generate_buddyinfo`) | P2 |
+| Q1 | Per-event filter expressions | `events/<g>/<e>/filter` runs a predicate engine over declared fields (`echo 'field==x && field2!=y' > filter`); matches gate record emission | WAS: files served `"none"`, every write EINVAL | **LANED (dbg-fill2, trace/filter.rs)**: the events.rst §5 grammar subset — numeric `== != < <= > >= &`, string `== != ~` (glob), `&&`/`||`/parens/`!`, reference err_text error renders (`parse_error:` + caret in the read-back, write EINVAL, old filter keeps running), `0` clears, group filters install per member. Fields resolve on the PACKER slot model; common_pid from the record pid, common_type = event id, common_flags/preempt_count not filterable (documented subset). Fire path: one relaxed armed-count load when no filter exists; the predicate walk only for filtered events' records. Dynamic kprobe events carry the same file (numeric subset). Boot evidence: Appendix E.3 | DONE |
+| Q2 | `hung_task_warnings` sysctl | number of hung-task reports before the detector goes silent (`kernel.hung_task_warnings`, default 10) | WAS: no `warnings` in `debug/hung_task.rs` | **LANDED (dbg-fill2)**: AtomicI64 budget (default 10, -1 unlimited, floor -1), consumed per report, sysctl write resets; the panic policy and since-reset run regardless of budget (reference suppression semantics). Boot evidence: Appendix E.3 | DONE |
+| Q3 | `softlockup_panic` sysctl | `kernel.softlockup_panic` (0/1) — report then panic instead of continuing | WAS: report path ended at taint | **LANDED (dbg-fill2)**: 0/1 knob beside hung_task_panic; the escalation fires AFTER report + taint, the reference's report-then-policy ordering (its panic message class `softlockup: hung tasks`). Boot evidence: Appendix E.3 | DONE |
+| Q4 | `unprivileged_bpf_disabled` sysctl file | `/proc/sys/kernel/unprivileged_bpf_disabled` (write-once; 2 = disabled-and-locked in modern configs) | WAS: policy fixed-on in code, no sysctl file | **LANDED (dbg-fill2)**: serves the constant 2 (the honest self-description of the fixed CAP_BPF/CAP_SYS_ADMIN policy — disabled AND locked), writes EPERM. Plus the sibling the mission named: `/proc/sys/kernel/bpf_stats_enabled` — live 0/1 toggle feeding per-program `BpfProgStats {run_cnt, run_time_ns}` accounting at the interp entry (one relaxed knob load when off); the userspace readout (BPF_OBJ_GET_INFO_BY_FD run stats) is the documented Phase-3 delta. Both register only under enable_bpf. Boot evidence: Appendix E.3 | DONE |
+| Q5 | orphaned `rux:` event declarations | n/a (this is the delete-side of alignment — the catalog must be honest) | WAS: 13 `rux:` events declared with ZERO live emitters (Appendix B list) | **LANDED (dbg-fill2)**: the 13 declarations deleted after re-verifying each orphaned in-tree against the declaration triple; 113 → 100 events (boot: available_events renders 100 rows, the 13 names grep-empty — Appendix E.3) | DONE |
+| Q6 | `zoneinfo` | `/proc/zoneinfo`: per-zone free/min/low/high/watermark boost + per-stat rows | WAS: ENOENT | **LANDED (dbg-fill2)**: procfs/vmstat.rs generate_zoneinfo — the zoneinfo_show_print shape (pages free/boost/min/low/high/spanned/present/managed from the zone watermarks, per-zone stat rows, node_unreclaimable/start_pfn trailer; promo/cma/protection/pagesets omitted-not-faked, module doc states it). Boot evidence: Appendix E.3 | DONE |
 | Q7 | `/proc/pressure` (PSI) | `/proc/pressure/{cpu,memory,io}` with avg10/avg60/avg300 + total; `kernel.psi=` boot toggle; stall tracking in the wait paths (`Documentation/accounting/psi.rst`) | grep over the whole tree: no PSI anywhere (word-boundary; not even a stub) | stall accounting hooks in the scheduler wait/memstall/io-wait paths behind a boot-time-off default; the file family renders the exponential averages. MUST follow the merge-gate rules: armed-off by default, one relaxed update per stall event, measured before merge | P2 (feature) — Phase B |
 | Q8 | slabinfo real rows | `/proc/slabinfo` v2.1 with one row per cache (name, active/num objs, objsize, objperslab, pagesperslab, tunables, slabdata) | stub with the header only (`fs/procfs/mod.rs:2969-2977`, boot confirms zero cache rows) | small_alloc/slab class stats exist internally (allocwatch reads them) — render them as cache-shaped rows. The allocator is not SLAB; row semantics map class→cache 1:1. Keep the file when empty | P2 — Phase B (needs allocator stat plumbing sign-off from the mm guardians) |
-| Q9 | `trace_options` (compat alias) | deprecated single-file form of `options/` (read = all option states; write = `option`/`nooption`) | only `options/` exists (4 booleans); `ls trace_options` → ENOENT on the boot | 20-line renderer/writer over the same `trace::OPTIONS` table | P3 |
+| Q9 | `trace_options` (compat alias) | deprecated single-file form of `options/` (read = `<name>`/`no<name>` per option; write sets/clears one) | WAS: ENOENT | **LANDED (dbg-fill2)**: files.rs renderer/writer over the SAME trace::OPTIONS table options/ serves (the surfaces cannot drift); unknown names EINVAL. The common reference options outside our table (print-timestamps, latency-format, stacktrace, ...) are NOT added as accepted-but-inert entries — omitted-not-faked stands. Boot evidence: Appendix E.3 | DONE |
 | Q10 | `saved_cmdlines`/`saved_tgids` | pid→comm map so ring records resolve comms at render time (`echo sleep 100 > ...` traces show `sleep-123`) | absent (boot: ENOENT); records that carry comm inline (sched_switch) render it; syscall/kmem records print raw pids | 32-slot comm map updated on fork/exec/exit events (the sched events already carry comm); render consults it | P3 |
 | Q11 | `tracing/error_log` | last N tracefs parse errors with timestamps (`echo garbage > events/.../filter` logs there) | absent (boot: ENOENT) | ring of strings fed by set_event/kprobe_events/filter write parsers | P3 (pairs with Q1) |
 | Q12 | `trace_marker_raw` | binary variant of trace_marker (raw record, no text render) | absent (boot: ENOENT) | trivial once a binary record path exists — see S4 (ring layout); hold until then | P3 |
@@ -135,8 +135,8 @@ residue). The dbg-delete round removed 19 modules (12,730 lines,
 
 | # | Facility | Evidence | Verdict |
 |---|---|---|---|
-| X1 | 13 orphaned `rux:` event declarations | zero emitters under BOTH patterns (Appendix B list); post-dbg-delete residue | **DELETE** (Q5) — P2, trivial |
-| X2 | `/proc/filerd` procfs node | registered UNCONDITIONALLY (`fs/procfs/mod.rs:640`) — the one procfs node with no reference counterpart that a release build exposes | **RESHAPE P2**: gate the node behind `enable_debug_filerd` (the counters already are) or fold it into fsw; a release kernel should expose zero Rux-only proc nodes |
+| X1 | 13 orphaned `rux:` event declarations | zero emitters under BOTH patterns (Appendix B list); post-dbg-delete residue | **DELETED (dbg-fill2, Q5)** |
+| X2 | `/proc/filerd` procfs node | WAS: registered UNCONDITIONALLY — the one procfs node with no reference counterpart that a release build exposes | **RESHAPED (dbg-fill2)**: new `enable_debug_filerd` key (default OFF, debug domain) → `DEBUG_FILERD`; the node registers only under it; debug.toml arms it for DEBUG=1 boots. Release boot: ENOENT; debug boot: renders (Appendix E.3) |
 | X3 | dead `dfx=` tokens | four tokens (`thpark`, `syncguard`, `syncwatch`, `pctlmon`) name instruments whose probe bodies no longer exist (switches.rs RETIRED note) | **DELETE P3** — they are already refused at parse ("unknown switch"); only the comment survives. Cosmetic honesty |
 | X4 | stale comments/links in `debug/mod.rs` | `debug/mod.rs:185-187` still says "hung_task detector is deferred... Enable after testing. `// hung_task::init();`" — it IS started (lib.rs:1058, config-gated); `softlockup::init()` is called TWICE in `init()` (once unconditional at `:176`, once config-gated at `:182-184` — the unconditional call arms the detector on EVERY boot, contradicting the `enable_debug_softlockup` release gate this same file documents) | **FIX (done in this lane)**: the unconditional call removed (release-gating violation — see Appendix C); the stale comment updated. This is the one under-gating finding of the audit |
 
@@ -372,12 +372,102 @@ one deep fix is a proposal, see S2):
    workflow is the reference's own: narrow set_ftrace_filter on a
    quiet system.
 
-## Appendix D: counts (base 2b479383f)
+## Appendix D: counts (base 2b479383f; Phase A landed by dbg-fill2)
 
 - MISSING: 15 quick fills (Q1-Q15) + 11 feature rows (F1-F11) +
-  9 deep-water rows (D1-D9) = **35**.
-- EXTRA: 10 KEEP rows (E1-E10) + 4 DELETE/RESHAPE rows (X1-X4) = **14**.
+  9 deep-water rows (D1-D9) = 35, of which **7 landed** (Q1, Q2, Q3,
+  Q4, Q5, Q6, Q9 — the Phase A batch minus Q4's sibling addendum).
+- EXTRA: 10 KEEP rows (E1-E10) + 4 DELETE/RESHAPE rows (X1-X4) = 14,
+  of which **X1 and X2 closed** (X4 was closed by dbg-matrix2).
 - SHAPED DIFFERENTLY: **15** rows (S1-S15; 3 carry landed D-numbers,
-  2 ALIGN verdicts this round: S11, S12; fixes this round: X4 + the
-  S2 hardening/known-issue split).
+  2 ALIGN verdicts landed: S11 = Q4 above, S12 pending).
+
+## Appendix E: the dbg-fill2 round (Phase A quick-fill batch, 2026-12-02)
+
+Branch `dbg-fill2`, one commit per item, based on origin/main
+(8f884f72a, fetch+merged twice during the round). English commits;
+not pushed (integration by the main session per the workflow).
+
+### E.1 Commits
+
+1. `c5dbc4bdc` — Q3 softlockup_panic sysctl.
+2. `e60f85e5d` — Q2 hung_task_warnings sysctl.
+3. `efd818845` — Q4 unprivileged_bpf_disabled + the mission-named
+   bpf_stats_enabled (per-program BpfProgStats accounting at the
+   interp entry; both files gated on enable_bpf).
+4. `69d52c896` — Q6 /proc/zoneinfo.
+5. `62feb0493` — X2 /proc/filerd behind enable_debug_filerd.
+6. `231ccddb6` — Q9 trace_options alias.
+7. `d96f3dc43` — Q5/X1 the 13 orphaned declarations deleted.
+8. `a650ad38e` — Q1 the filter expression engine (+ ftrace
+   pseudo-events' filter cell followup, + the packer slot-model
+   fixup, + the suite wiring + two test-expectation fixes).
+
+### E.2 Gates (final tree)
+
+- `PLATFORM=x86_64 make build` rc=0; `rm build/.config && make build`
+  rc=0; `PLATFORM=aarch64 make build` rc=0; `DEBUG=1` build rc=0 (the
+  ftrace pseudo-events' missing filter field was caught by exactly
+  this gate).
+- `scripts/gate_unsafe_mainline.py` rc=0 (unsafe only in the 19
+  per-subsystem unsafe.rs files + tests/).
+- Unit-test suites on the final tree, private rootfs copy
+  (`ROOTFS_IMG=$PWD/run/rootfs-own.img`; the shared image untouched):
+  riscv64 **ALL TESTS PASSED** (1961 PASS, 0 FAIL; run/maketest-rv64.log)
+  — the trace-filter group alone carries 45 passing assertions
+  (num/logic/string/glob/parse-error classes on a sched_switch-shaped
+  record); x86_64 suite verdict green (run/maketest-x64.log, wrapper
+  rc=124 = the kernel halted and the timeout reaped the idle QEMU).
+
+### E.3 Validation boots (evidence logs in the worktree run/)
+
+Driver: `run/verifyboot.py` (the dbg-matrix2 auditboot.py shape —
+q35, `-accel kvm -cpu max -smp 2`, `-snapshot` +
+`file.locking=off`, a private minimal ext4 rootfs with static
+busybox, marker-per-command over serial). `run/fill2-debug-serial.log`
+(DEBUG=1 boot), `run/fill2-rel-serial.log` (plain boot),
+`run/fill2-kprobe-serial.log` (dynamic-event deep dive),
+`run/fill2-ab-serial.log` (merge-base A/B). Zero marker timeouts,
+zero panics. Driver-extracted per-command rc map (81 commands) plus
+read-backs:
+
+- Q3: `cat softlockup_panic` 0 → write 1 → reads 1 → write 2 EINVAL
+  (rc 1) → reads 0. Release boot: the file exists, reads 0.
+- Q2: reads 10 → write -1 ok (reads -1) → write -2 EINVAL → write 10
+  restores. Release boot: exists, reads 10.
+- Q4/bpf_stats: bpf_stats_enabled 0 → 1 → 0 round-trip;
+  unprivileged_bpf_disabled reads 2, write 0 EPERM (rc 1, the shell
+  prints "Operation not permitted"), reads 2 after. Release boot:
+  both exist (enable_bpf on).
+- Q5/X1: available_events renders 100 rows (was 113); the 13 orphan
+  names grep-empty (rc 1).
+- X2: DEBUG boot `head -4 /proc/filerd` renders the counters
+  (tsc_hz 4291881762 ...); RELEASE boot `ls /proc/filerd` → "No such
+  file or directory".
+- Q6: `head -20 /proc/zoneinfo` renders `Node 0, zone   Normal` /
+  `pages free     242484` / min/low/high/boost/spanned/present/
+  managed + the stat rows + trailer; exists on the release boot too.
+- Q9: trace_options renders the option list; `nocontext-info` write
+  → options/context-info reads 0 → `context-info` restores 1 →
+  `bogus-option` EINVAL.
+- Q1 (static events): filter reads `none`; `prev_pid == 1` installs,
+  read-back shows the expression; with the event armed the baseline
+  1s window holds 20 records and after the filter the trace holds
+  exactly the shell's records (rendered lines cite `prev_comm=sh
+  prev_pid=1 prev_prio=120 prev_state=S`); `prev_pid == 999999`
+  records 0 (grep rc 1); `prev_comm ~ "sh*" && common_pid != 0`
+  installs and evaluates; `nosuchfield == 1` → EINVAL +
+  `parse_error: Field not found` render; `prev_pid = 1` → EINVAL +
+  `parse_error: Invalid operator`; `0` clears to none; the group
+  filter `common_pid == 1` shows on both sched members and `0`
+  clears to none. Release boot: the same install/read/clear
+  round-trip works.
+- Q1 (dynamic events): the kprobe event's filter file exists,
+  installs `__probe_ip == 0`, reads back, `0` clears — all rc 0.
+  Caveat recorded: the dynamic event itself records 0 records on
+  this tree even unfiltered, and the merge-base A/B boot
+  (run/fill2-ab-serial.log, tree 8f884f72a with no engine) shows the
+  SAME zero — pre-existing kprobe-fire behavior on the base, NOT
+  introduced by this round (this lane never touches the hit path);
+  chase separately, the S2 known-issue family is the first suspect.
 

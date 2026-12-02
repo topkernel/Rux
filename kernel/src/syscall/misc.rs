@@ -28,7 +28,9 @@ fn epoll_wake_trampoline(ep: *mut u8, file_id: u64) {
     // collected, and the pin below keeps the box alive through the pass
     // (INV-SYSC-2; the registry's collect-inside/unlock-outside shape).
     let epoll = edges::boxed_ref(ep as *mut EpollFile);
-    epoll.notify_pins.fetch_add(1, core::sync::atomic::Ordering::Acquire);
+    // F4: the pin is now acquired by the registry's collect loop UNDER
+    // the shard lock (the binding proves liveness there); this
+    // trampoline runs entirely inside the pin's protection.
     {
         let mut entries = epoll.entries.lock();
         let head = entries.init_once();
@@ -42,10 +44,29 @@ fn epoll_wake_trampoline(ep: *mut u8, file_id: u64) {
         }
     }
     epoll.wait_queue.wake_up_all();
-    epoll.notify_pins.fetch_sub(1, core::sync::atomic::Ordering::Release);
 }
 
 fn ep_erased(ep: *mut EpollFile) -> *mut u8 { ep as *mut u8 }
+
+/// The registry's pin edge for EpollFile (F4): acquire runs UNDER the
+/// shard lock where the binding proves the box is alive; release runs
+/// after the trampoline's last touch. Plain fetch_add/sub on the
+/// instance's notify_pins — no box dereference beyond the counter.
+fn epoll_pin_edge(ep: *mut u8, release: bool) {
+    // INV-SYSC-2 edge: the acquire arm runs under the shard lock where
+    // the binding proves the box is alive; the release arm runs while
+    // the pin just taken is still held. boxed_ref is the audited
+    // borrow edge; only the counter word is touched.
+    let epoll = edges::boxed_ref(ep as *mut EpollFile);
+    let pins = &epoll.notify_pins;
+    if release {
+        pins.fetch_sub(1, core::sync::atomic::Ordering::Release);
+    } else {
+        pins.fetch_add(1, core::sync::atomic::Ordering::Acquire);
+    }
+}
+
+fn no_pin(_ep: *mut u8, _release: bool) {}
 
 
 // The event-notification plumbing moved to the framework home
@@ -54,7 +75,7 @@ pub use crate::fs::event_notify::{poll_events, epoll_events, EPollEvent};
 use crate::fs::event_notify::{
     self, epoll_notify_file, epoll_wake_register, epoll_wake_unregister,
     epoll_wake_unregister_all, signalfd_notify_task, signalfd_register,
-    signalfd_unregister,
+    signalfd_unregister, PinFn,
 };
 use crate::fs::event_notify::{EpollWakeNode, WakeFn};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -2503,10 +2524,10 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
             // Registry helpers are called WITHOUT holding `entries` — the
             // lock order is always registry → entries (see epoll_notify_file).
             match reg {
-                Reg::Add(id) => epoll_wake_register(id, ep_erased(epoll_ptr), epoll_wake_trampoline),
+                Reg::Add(id) => epoll_wake_register(id, ep_erased(epoll_ptr), epoll_wake_trampoline, epoll_pin_edge),
                 Reg::Rebind(old, new) => {
                     epoll_wake_unregister(old, ep_erased(epoll_ptr));
-                    epoll_wake_register(new, ep_erased(epoll_ptr), epoll_wake_trampoline);
+                    epoll_wake_register(new, ep_erased(epoll_ptr), epoll_wake_trampoline, epoll_pin_edge);
                 }
                 Reg::Exists => unreachable!(),
             }
