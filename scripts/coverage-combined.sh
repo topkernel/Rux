@@ -35,17 +35,25 @@ for f in "$SUITE_RAW" "$USER_RAW"; do
 done
 
 mkdir -p "$OUT_DIR"
-echo "=== Merging suite + userspace-test profiles ==="
-"$PROFDATA" merge -sparse "$SUITE_RAW" "$USER_RAW" -o "$OUT_DIR/combined.profdata"
+echo "=== Per-leg profdata (the exports take profdata, not profraw) ==="
+"$PROFDATA" merge -sparse "$SUITE_RAW" -o "$OUT_DIR/suite.profdata"
+"$PROFDATA" merge -sparse "$USER_RAW" -o "$OUT_DIR/user.profdata"
 
-echo "=== Combined report ==="
+echo "=== Combined report (stable line-level union) ==="
 # Each profile's counters only match the ELF that generated them (the
 # suite boots a unit-test+cov-dump kernel, the userspace test a plain
-# cov-dump kernel); export against BOTH preserved objects.
-"$COVTOOL" export -object "$SUITE_ELF" -object "$USER_ELF" \
-    -instr-profile="$OUT_DIR/combined.profdata" --summary-only \
-    > "$OUT_DIR/cov.json"
-python3 scripts/coverage_summary.py "$OUT_DIR/cov.json" \
+# cov-dump build), and llvm-cov's multi-object export does NOT union
+# the line universes (observed 2026-12-02: -object A -object B
+# collapses to the first object's mapping; the historical headline
+# drifted 212k -> 194k -> 164k across runs of one round because of
+# it). Export each leg's DETAILED mapping against its own preserved
+# object and union at the line level in coverage_summary_combined.py.
+"$COVTOOL" export "$SUITE_ELF" -instr-profile="$OUT_DIR/suite.profdata" \
+    > "$OUT_DIR/suite.detail.json"
+"$COVTOOL" export "$USER_ELF" -instr-profile="$OUT_DIR/user.profdata" \
+    > "$OUT_DIR/user.detail.json"
+python3 scripts/coverage_summary_combined.py \
+    "$OUT_DIR/suite.detail.json" "$OUT_DIR/user.detail.json" \
     $(find kernel/src -name '*.rs' | sort) | tee "$OUT_DIR/report.txt"
 
 if [ "${1:-}" = "--record" ]; then
