@@ -64,6 +64,9 @@ pub enum Kind {
     /// A kernel-mode exception the arch has no specific handler for
     /// (`cause` is the arch's trap-cause word, riscv64 scause).
     UnknownException { cause: u64 },
+    /// Kernel-mode general protection fault (x86_64), with the
+    /// processor's error code.
+    GeneralProtection { error: u64 },
 }
 
 /// The oops counter — the `[#N]` in the die banner (Linux's
@@ -246,6 +249,10 @@ pub fn oops(kind: Kind, regs_dump: &dyn Fn(&mut ConsoleWriter)) -> ! {
                 #[cfg(feature = "x86_64")]
                 let _ = write!(w, "BUG: unhandled kernel exception, vector={:#x}\n", cause);
             }
+            Kind::GeneralProtection { .. } => {
+                // die("general protection fault", ...): the head line is
+                // the banner below, with the processor's error code.
+            }
         }
 
         // ---- die banner: die()'s "%s [#%d]" (riscv) / __die's
@@ -254,7 +261,18 @@ pub fn oops(kind: Kind, regs_dump: &dyn Fn(&mut ConsoleWriter)) -> ! {
         #[cfg(feature = "riscv64")]
         let _ = write!(w, "Oops [#{}]\n", n);
         #[cfg(feature = "x86_64")]
-        let _ = write!(w, "Oops: 0000 [#{}] PREEMPT SMP\n", n);
+        match kind {
+            Kind::GeneralProtection { error } => {
+                let _ = write!(
+                    w,
+                    "general protection fault: {:04x} [#{}] PREEMPT SMP\n",
+                    error, n
+                );
+            }
+            _ => {
+                let _ = write!(w, "Oops: 0000 [#{}] PREEMPT SMP\n", n);
+            }
+        }
 
         // ---- context line: show_regs_print_info ----
         let cpu = crate::arch::cpu_id();

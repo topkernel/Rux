@@ -1171,9 +1171,16 @@ pub(crate) fn handle_general_protection(regs: &mut PtRegs) {
         // huks-wedge lane (hw5): group death (Linux do_group_exit).
         crate::process::exit::do_exit_group(-(crate::signal::Signal::SIGSEGV as i32));
     } else {
-        panic!(
-            "trap: #GP in kernel mode at rip={:#x}, error={:#x}",
-            regs.rip, regs.orig_rax
+        // die("general protection fault", regs, error_code): the report
+        // carries the faulting frame — every register, CR2/CR3 and the
+        // stack — then applies the oops policy. The bare panic! named
+        // only rip and the error code; the corrupted pointer and the
+        // caller were never on the serial line.
+        crate::debug::oops::oops(
+            crate::debug::oops::Kind::GeneralProtection { error: regs.orig_rax },
+            &|w: &mut crate::debug::backtrace::ConsoleWriter| {
+                oops_show_regs(w, regs);
+            },
         );
     }
 }

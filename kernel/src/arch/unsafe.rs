@@ -13155,17 +13155,89 @@ pub mod x86_64 {
         // INV-ARCH-TRAP-40 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 
-        /// Double-fault dump (IST1 stub target).  Raw serial only: no locks, no
+        /// Double-fault dump (IST1 stub target).  Raw serial only: no
         /// allocation, no printk machinery — the kernel state is unrecoverable.
+        ///
+        /// Reports the faulting frame the processor pushed on the IST1
+        /// stack (error code, RIP, CS, RFLAGS, RSP, SS) and the general
+        /// registers as the fault left them — `stub_8` runs `cld` and the
+        /// call, nothing else. The reference's `exc_double_fault` dies
+        /// with `show_regs`; the one-line marker named nothing but the IST
+        /// stack, so five simultaneous double faults read as five identical
+        /// lines (the OH boots c6/f7/p3).
         #[no_mangle]
         pub extern "C" fn x86_double_fault_dump()  {
 
-            use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
-            let rsp: u64;
-            // SAFETY: reading rsp is side-effect free.
-            { unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) } };
+            use crate::debug::taskdump::{taskdump_dec, taskdump_hex, taskdump_raw_line};
+
+            fn field(name: &[u8], v: u64) {
+                use crate::debug::taskdump::{taskdump_hex, taskdump_raw_line};
+                taskdump_raw_line(name);
+                taskdump_hex(v);
+            }
+
+            // The frame the processor pushed on IST1 sits behind the call's
+            // return address: error code, RIP, CS, RFLAGS, RSP, SS. It is
+            // read first — the printers below push their frames below it,
+            // never into it.
+            let (sp, error, rip, cs, rflags, rsp, ss);
+            let (rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15, rbx, rbp, cr2, cr3);
+            // SAFETY: register, control-register and IST-frame reads only.
+            unsafe {
+                core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+                let frame = |off: u64| core::ptr::read_volatile((sp + off) as *const u64);
+                (error, rip, cs, rflags, rsp, ss) =
+                    (frame(8), frame(16), frame(24), frame(32), frame(40), frame(48));
+                // Every general register as an explicit output of one empty
+                // asm block: the body does not touch them, so each variable
+                // receives the fault-time value, and no register is used as
+                // scratch before the others are read.
+                core::arch::asm!(
+                    "/* faulting registers */",
+                    out("rax") rax, out("rcx") rcx, out("rdx") rdx, out("rsi") rsi, out("rdi") rdi,
+                    out("r8") r8, out("r9") r9, out("r10") r10, out("r11") r11,
+                    out("r12") r12, out("r13") r13, out("r14") r14, out("r15") r15,
+                    options(nomem, nostack, preserves_flags)
+                );
+                // rbx is reserved by LLVM and rbp may be the frame pointer:
+                // neither can be an explicit operand. Both are read into
+                // ordinary outputs after the block above, so the scratch
+                // register an output may pick is already saved.
+                core::arch::asm!("mov {}, rbx", out(reg) rbx, options(nomem, nostack, preserves_flags));
+                core::arch::asm!("mov {}, rbp", out(reg) rbp, options(nomem, nostack, preserves_flags));
+                core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+                core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+            }
+
             taskdump_raw_line(b"\ntrap: DOUBLE FAULT (#8) on IST1, rsp=");
-            taskdump_dec(rsp);
+            taskdump_dec(sp);
+            taskdump_raw_line(b"\nDF: error=");
+            taskdump_hex(error);
+            field(b" rip=", rip);
+            field(b" cs=", cs);
+            field(b" rflags=", rflags);
+            field(b" rsp=", rsp);
+            field(b" ss=", ss);
+            taskdump_raw_line(b"\nDF: rax=");
+            taskdump_hex(rax);
+            field(b" rbx=", rbx);
+            field(b" rcx=", rcx);
+            field(b" rdx=", rdx);
+            field(b" rsi=", rsi);
+            field(b" rdi=", rdi);
+            field(b" rbp=", rbp);
+            taskdump_raw_line(b"\nDF: r8=");
+            taskdump_hex(r8);
+            field(b" r9=", r9);
+            field(b" r10=", r10);
+            field(b" r11=", r11);
+            field(b" r12=", r12);
+            field(b" r13=", r13);
+            field(b" r14=", r14);
+            field(b" r15=", r15);
+            taskdump_raw_line(b"\nDF: cr2=");
+            taskdump_hex(cr2);
+            field(b" cr3=", cr3);
             taskdump_raw_line(b" - kernel state unrecoverable, halting\n");
         }
 

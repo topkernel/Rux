@@ -211,6 +211,11 @@ pub fn taskdump_dec(v: u64) {
     put_dec(v);
 }
 
+/// Hex helper matching taskdump_raw_line (16 digits, no prefix).
+pub fn taskdump_hex(v: u64) {
+    put_hex(v);
+}
+
 /// DFX: replay the forensic syscall ring for one pid (last 48 entries).
 pub fn dump_syscall_ring_for(pid: u32) {    use crate::syscall::dispatch::{SYSCALL_CURSOR, SYSCALL_RING};
     let cur = SYSCALL_CURSOR.load(core::sync::atomic::Ordering::Relaxed);
