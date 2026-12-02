@@ -59,6 +59,25 @@ use super::namei::{
 };
 use super::Ext4FileSystem;
 
+/// Read-only view over a pinned block (reference discipline: dx_probe
+/// reads the index blocks in the page cache and edits nothing — the
+/// mutations happen through separate owned buffers at write time). The
+/// closure keeps the borrow contained; brelse runs on every return.
+fn with_block_data<T>(
+    fs: &Ext4FileSystem,
+    blocknr: u64,
+    f: impl FnOnce(&[u8]) -> T,
+) -> Result<T, i32> {
+    let bh = super::bio::bread(fs.device, blocknr)
+        .ok_or(crate::errno::Errno::IOError.as_neg_i32())?;
+    // SAFETY: bh is pinned by bread; the closure reads block_size bytes
+    // of b_data through the verified edge (same contract as every
+    // read-only bh_data site in namei.rs).
+    let r = f(crate::fs::bio::bh_data(&bh));
+    super::bio::brelse(bh);
+    Ok(r)
+}
+
 /// The reference's ERR_BAD_DX_DIR sentinel (namei.c): "the index is
 /// corrupt/unusable — fall back to linear". Kept as a private errno so
 /// callers can distinguish index corruption from real I/O errors (the
@@ -162,44 +181,58 @@ fn dx_probe_write(
     let block_size = fs.block_size as usize;
 
     // ---- root (logical block 0) ---------------------------------------
-    let root_vec =
-        read_block_to_vec(fs.device, get_dir_block_nr(fs, dir, 0).ok()?, block_size).ok()?;
-    if root_vec.len() < block_size {
-        return None;
-    }
-    let d = &root_vec[..];
-    // dx_probe's validation order: hash version, unused flags, levels.
-    let hash_version = d[28];
-    let levels = d[30] as usize;
-    if !(hash_version == 0 || hash_version == 1 || hash_version == 2) {
-        return None;
-    }
-    if d[31] & 1 != 0 || levels > 1 {
-        return None;
-    }
-    let rlen0 = u16::from_le_bytes(d[4..6].try_into().ok()?) as usize;
-    if rlen0 != 12 {
-        return None;
-    }
-    let rlen1 = u16::from_le_bytes(d[16..18].try_into().ok()?) as usize;
-    if rlen1 != block_size - 12 {
-        return None;
-    }
-    let reserved_zero = u32::from_le_bytes(d[24..28].try_into().ok()?);
-    let info_length = d[29];
-    if reserved_zero != 0 || info_length != 8 {
-        return None;
-    }
-    let entries_off = 32usize;
-    let count = get_count(d, entries_off);
-    if get_limit(d, entries_off) != dx_root_limit(block_size) || count == 0 {
-        return None;
-    }
-    let version = hash_version + if fs.hash_unsigned { 3 } else { 0 };
-    let (hash, _minor) = super::htree::dirhash(name, version, &fs.hash_seed)?;
-    let at = bisect(d, entries_off, count, hash);
-    let mut child = entry_block(d, entries_off, at);
-    drop(d);
+    // In-place read (reference dx_probe reads the pinned bh): extract
+    // the descent metadata, brelse, return pure values.
+    let root_phys = match get_dir_block_nr(fs, dir, 0) {
+        Ok(p) => p,
+        Err(_) => return None,
+    };
+    let parsed = with_block_data(
+        fs,
+        root_phys,
+        |d| -> Option<(u32, usize, usize, u32, usize, usize)> {
+            if d.len() < block_size {
+                return None;
+            }
+            // dx_probe's validation order: hash version, unused flags,
+            // levels.
+            let hash_version = d[28];
+            let levels = d[30] as usize;
+            if !(hash_version == 0 || hash_version == 1 || hash_version == 2) {
+                return None;
+            }
+            if d[31] & 1 != 0 || levels > 1 {
+                return None;
+            }
+            let rlen0 = u16::from_le_bytes(d[4..6].try_into().ok()?) as usize;
+            if rlen0 != 12 {
+                return None;
+            }
+            let rlen1 = u16::from_le_bytes(d[16..18].try_into().ok()?) as usize;
+            if rlen1 != block_size - 12 {
+                return None;
+            }
+            let reserved_zero = u32::from_le_bytes(d[24..28].try_into().ok()?);
+            let info_length = d[29];
+            if reserved_zero != 0 || info_length != 8 {
+                return None;
+            }
+            let entries_off = 32usize;
+            let count = get_count(d, entries_off);
+            if get_limit(d, entries_off) != dx_root_limit(block_size) || count == 0 {
+                return None;
+            }
+            let version = hash_version + if fs.hash_unsigned { 3 } else { 0 };
+            let (hash, _minor) = super::htree::dirhash(name, version, &fs.hash_seed)?;
+            let at = bisect(d, entries_off, count, hash);
+            let child = entry_block(d, entries_off, at);
+            Some((hash, levels, at, child, count, entries_off))
+        },
+    )
+    .ok()?;
+    let (hash, levels, at, mut child, count, entries_off) = parsed?;
+    let mut frames = alloc::vec::Vec::with_capacity(levels + 1);
+    frames.push(WFrame { logical: 0, entries_off, count, at });
     let mut frames = alloc::vec::Vec::with_capacity(levels + 1);
     frames.push(WFrame { logical: 0, entries_off, count, at });
 
@@ -214,30 +247,42 @@ fn dx_probe_write(
         }
         visited[level + 1] = child;
         let node_logical = child;
-        let node_vec = read_block_to_vec(
-            fs.device,
-            get_dir_block_nr(fs, dir, node_logical as u64).ok()?,
-            block_size,
+        // In-place read (see the root read above).
+        let parsed = with_block_data(
+            fs,
+            match get_dir_block_nr(fs, dir, node_logical as u64) {
+                Ok(p) => p,
+                Err(_) => return None,
+            },
+            |nd| -> Option<(usize, usize, u32)> {
+                if nd.len() < block_size {
+                    return None;
+                }
+                // dx_node: fake dirent rec_len == blocksize, countlimit at 8.
+                let rlen = u16::from_le_bytes(nd[4..6].try_into().ok()?) as usize;
+                if rlen != block_size {
+                    return None;
+                }
+                let eoff = 8usize;
+                let ncount = get_count(nd, eoff);
+                if get_limit(nd, eoff) != dx_node_limit(block_size) || ncount == 0 {
+                    return None;
+                }
+                let nat = bisect(nd, eoff, ncount, hash);
+                Some((eoff, ncount, entry_block(nd, eoff, nat)))
+            },
         )
         .ok()?;
-        let nd = &node_vec[..];
-        if nd.len() < block_size {
+        let Some((eoff, ncount, nat)) = parsed else {
             return None;
-        }
-        // dx_node: fake dirent rec_len == blocksize, countlimit at 8.
-        let rlen = u16::from_le_bytes(nd[4..6].try_into().ok()?) as usize;
-        if rlen != block_size {
-            return None;
-        }
-        let eoff = 8usize;
-        let ncount = get_count(nd, eoff);
-        if get_limit(nd, eoff) != dx_node_limit(block_size) || ncount == 0 {
-            return None;
-        }
-        let nat = bisect(nd, eoff, ncount, hash);
-        child = entry_block(nd, eoff, nat);
-        drop(nd);
-        frames.push(WFrame { logical: node_logical as u64, entries_off: eoff, count: ncount, at: nat });
+        };
+        child = nat;
+        frames.push(WFrame {
+            logical: node_logical as u64,
+            entries_off: eoff,
+            count: ncount,
+            at: nat as usize,
+        });
     }
     // `child` now names the leaf; frames.last() is its parent index block.
     Some((hash, frames, child))
