@@ -187,3 +187,15 @@ all touch the same first-create path; pre-fix trees won the arm race
 differently and parked later. Next step: re-run the window with the
 open-path stage tracer (d9625c79c's openpath stages) armed, to name
 the exact stage the first create parks in.
+
+## F4 CLOSED (2026-12-03): the s10 clamp targeted dup(2), not epoll_pwait
+
+The leak-ledger build rewrote the draw order and accidentally added
+the missing nr==21 clamp — the park vanished (three full rounds, sweep
+clean, zero anomalies). Root cause: the anti-self-park clamp from the
+s10 round targeted nr 22 (dup), while the blocking draw is
+epoll_pwait(21) with timeout -1 against a leaked epoll fd. Kernel
+exonerated for this signature; clamp corrected in the probe, archive
+repacked, fleet image rebuilt. The kernel findings made along the way
+(stack-lock irqsave, fallible fs growth, pin-under-shard-lock,
+resched offline guard) are committed on their own evidence.

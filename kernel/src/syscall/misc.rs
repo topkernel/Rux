@@ -32,7 +32,7 @@ fn epoll_wake_trampoline(ep: *mut u8, file_id: u64) {
     // the shard lock (the binding proves liveness there); this
     // trampoline runs entirely inside the pin's protection.
     {
-        let mut entries = epoll.entries.lock();
+        let mut entries = epoll.entries.lock_irqsave();
         let head = entries.init_once();
         let mut cur = edges::list_first(head);
         while cur != head {
@@ -267,7 +267,7 @@ pub fn epoll_dump_for_file(file_id: u64) {
             let mut row: alloc::vec::Vec<(i32, u32, u64, u32, u64)> =
                 alloc::vec::Vec::with_capacity(24);
             {
-                let mut entries = epoll.entries.lock();
+                let mut entries = epoll.entries.lock_irqsave();
                 // Intrusive-list walk (117th): read-only pass, no
                 // allocation under the entries lock (row is pre-sized).
                 let head = entries.init_once();
@@ -379,7 +379,7 @@ pub fn epoll_interest_snapshot() {
                     alloc::vec::Vec::with_capacity(24);
                 let mut total: usize = 0;
                 {
-                    let mut entries = epoll.entries.lock();
+                    let mut entries = epoll.entries.lock_irqsave();
                     // Intrusive-list walk (117th): read-only pass, no
                     // allocation under the entries lock (row is pre-sized;
                     // `total` counts every entry, past the 24-row cap).
@@ -475,7 +475,7 @@ fn epoll_file_close(file: &crate::fs::File) -> i32 {
                     let mut n_batch = 0usize;
                     let mut hit_end;
                     {
-                        let mut entries = epoll.entries.lock();
+                        let mut entries = epoll.entries.lock_irqsave();
                         let head = entries.init_once();
                         // Walk under the entries lock; `next` is captured
                         // before the unlink, and an unlinked node is
@@ -535,7 +535,7 @@ fn epoll_has_ready_events(epoll: &EpollFile) -> bool {
         Some(f) => f,
         None => return false,
     };
-    let mut entries = epoll.entries.lock();
+    let mut entries = epoll.entries.lock_irqsave();
     let head = entries.init_once();
     // Read-only walk of nodes linked under this lock (INV-SYSC-1).
     let mut cur = edges::list_first(head);
@@ -2426,7 +2426,7 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
                 Exists,
             }
             let reg = {
-                let mut entries = epoll.entries.lock();
+                let mut entries = epoll.entries.lock_irqsave();
                 let head = entries.init_once();
                 // Nodes are linked and unlinked only under this entries
                 // lock (INV-SYSC-1 via edges::list_*).
@@ -2529,7 +2529,7 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
             let mut dead: core::option::Option<*mut EpollEntry> = None;
             let mut removed_id: u64 = 0;
             {
-                let mut entries = epoll.entries.lock();
+                let mut entries = epoll.entries.lock_irqsave();
                 let head = entries.init_once();
                 // Nodes are linked and unlinked only under this entries
                 // lock (INV-SYSC-1).
@@ -2602,7 +2602,7 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
             // Intrusive-list walk (117th): mutate in place, no allocation.
             let mut found = false;
             {
-                let mut entries = epoll.entries.lock();
+                let mut entries = epoll.entries.lock_irqsave();
                 let head = entries.init_once();
                 // Nodes are linked and unlinked only under this entries
                 // lock (INV-SYSC-1).
@@ -3077,7 +3077,7 @@ pub fn pid1_epoll_interest_dump(pid: crate::process::task::Pid) {
         // epoll_ptr came from Box::into_raw in sys_epoll_create; valid
         // while the fdtable holds this Arc (cloned above) (INV-SYSC-2).
         let epoll = edges::boxed_ref(_epoll_ptr);
-        let mut entries = epoll.entries.lock();
+        let mut entries = epoll.entries.lock_irqsave();
         // Intrusive-list walk (117th): count first for the header, then
         // the per-entry rows (diagnostic path, rux:pid1spin (retired dfx=pid1spin)-gated).
         let head = entries.init_once();
@@ -3363,7 +3363,7 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             u32,
         )> = alloc::vec::Vec::with_capacity(EPOLL_WIRE_CAP);
         loop {
-        let mut entries = epoll.entries.lock();
+        let mut entries = epoll.entries.lock_irqsave();
         ready_events.clear();
         trace_fds.clear();
         dead_nodes.clear();
@@ -3800,7 +3800,7 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             watched.clear();
             let mut wired = true;
             {
-                let mut entries = epoll.entries.lock();
+                let mut entries = epoll.entries.lock_irqsave();
                 // Intrusive-list walk (117th): read-only pass, no
                 // allocation under the entries lock.
                 let head = entries.init_once();
@@ -5794,7 +5794,7 @@ pub fn epoll_purge_closed_fd(fd: usize, dying_file_id: u64) {
         let mut dead: core::option::Option<*mut EpollEntry> = None;
         let mut removed_id: u64 = 0;
         {
-            let mut entries = epoll.entries.lock();
+            let mut entries = epoll.entries.lock_irqsave();
             // Intrusive-list walk (117th): unlink the matching dead
             // interest under the lock (two pointer writes — the old
             // Vec::retain compacted the whole set); the node free runs

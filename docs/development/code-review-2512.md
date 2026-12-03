@@ -264,3 +264,23 @@ their own commits referencing the finding id.
 - KSTACK_BLOCKS wedge: FIXED 60b743dce.
 - F3 epoll wake-shard UAF: FIXED (repr(C) + pins).
 - K4 setpgid session-leader rule: FIXED 4994ae9cc.
+
+## Stress campaign (2026-12-03): stress24 runner live
+
+run/stress24.sh: alternating fsfuzz windows + 16-way monkey rounds,
+findings dropped to run/stress24/findings.log. Round 1 triage:
+
+- fz#1: the F4 park signature — CLOSED same round: the s10 anti-park
+  clamp targeted nr 22 (dup) instead of nr 21 (epoll_pwait), so the
+  raw pool's leaked-epoll infinite wait parked the fuzz loop. Clamp
+  corrected (probes + fleet image rebuilt).
+- P0-U1 (Ubuntu x86 boot deadlock): FIXED ca4552a21 —
+  EpollFile.entries sections were plain-locked while the notify
+  trampoline takes them from SOFTIRQ (unix-socket enqueue); on the
+  SMP1 Ubuntu boot the coldplug storm self-deadlocked on a slab-128
+  object. 3/3 verification boots clean past udevd.
+- mk#1 CLEAN=3 WEDGE=13 — LOAD-CONTAMINATED (concurrent Ubuntu
+  verification boots + kernel builds during the round). Wedge
+  signatures: mkfifo-on-ext4 stalls x5, klogd "ext4 write error" x5,
+  one sleep stall. Quiet-host mk#2 pending before these count as
+  kernel findings.
