@@ -998,8 +998,8 @@ pub struct Task {
     /// time. A task whose arm word is still set while it is demonstrably
     /// not executing = the resume was issued and NEVER delivered — the
     /// exact window prodhunt2's boot8 convicted (affirmed LIVE,
-    /// ret_from_fork never ran) and the per-CPU PENDING_RESUME slot
-    /// cannot see (it is cleared/overwritten by unrelated later switches
+    /// ret_from_fork never ran) that a per-CPU slot cannot see (it is
+    /// cleared/overwritten by unrelated later switches
     /// on the picking CPU, so a stale clear there proves nothing about
     /// per-task delivery). Stores are relaxed — the word is a
     /// diagnostic, and the arm→disarm pair already sits inside the

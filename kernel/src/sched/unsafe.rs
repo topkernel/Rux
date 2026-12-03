@@ -1177,8 +1177,7 @@ pub extern "C" fn schedule_tail(_prev: *mut Task) {
     // instructions). This frame IS the affirmed pick's delivery — the
     // switch chain restored these registers and the ret landed here.
     // Clearing the per-task arm word here (vs. waiting for any later
-    // switch on the picking CPU, which is what blunted the per-CPU
-    // PENDING_RESUME evidence) is what makes a stuck arm word mean
+    // switch on the picking CPU) is what makes a stuck arm word mean
     // "ret_from_fork never ran".
     {
         let cur = crate::sched::current();
@@ -1216,9 +1215,6 @@ pub extern "C" fn schedule_tail(_prev: *mut Task) {
     // linger until this CPU's next context switch and keep the phantom
     // heal conservative for a task that is already fully switched out.
     crate::sched::sched::SWITCHING_OUT[crate::arch::cpu_id() as usize].store(0, core::sync::atomic::Ordering::Release);
-    // prodhunt2: the affirm→restore window closed (newborn resume; the
-    // PENDING_RESUME watchdog reads this — see sched.rs).
-    crate::sched::sched::pending_resume_clear(crate::arch::cpu_id() as usize);
     // R11 (terminal-release window): the newborn's context is by
     // definition not the replaced task's — the replaced prev's final
     // switch-out has really completed here, so publish the positive

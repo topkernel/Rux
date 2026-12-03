@@ -1515,59 +1515,6 @@ pub fn switching_out_names(task: *mut Task) -> bool {
 /// a dead cpu heals immediately, and on a live one after the bar).
 pub const PICK_RELEASE_DEAD_MS: u64 = 30_000;
 
-// prodhunt2 (residual wedge family, 2026-11-28): picker-side
-// pending-resume probe. x86_switch_publish sets this after a successful
-// affirm CAS (the switch chain is between the affirm and the register
-// restore); the __schedule incoming tail, schedule_tail (newborns) and
-// x86_switch_abort clear it. A slot left set for >1 s names a switch
-// chain that never finished — the boot8 face (fork child affirmed LIVE,
-// exec frozen 0x0 at ret_from_fork for 228+ jiffies, case lost to the
-// runner's 35 s budget). Budgeted raw-console prints from the 1 Hz
-// sweep; the store/clear pair is two relaxed stores on the switch path.
-pub static PENDING_RESUME: [core::sync::atomic::AtomicU64; MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
-
-pub fn pending_resume_set(cpu: usize, pid: u32) {
-    if cpu < MAX_CPUS {
-        let v = (pid as u64) | ((crate::drivers::timer::get_jiffies() as u64) << 32);
-        PENDING_RESUME[cpu].store(v | 0x8000_0000, core::sync::atomic::Ordering::Release);
-    }
-}
-
-pub fn pending_resume_clear(cpu: usize) {
-    if cpu < MAX_CPUS {
-        PENDING_RESUME[cpu].store(0, core::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Watchdog leg: report any cpu whose affirm→restore window is still
-/// open after 1 s (100 jiffies). First 8 per boot.
-#[cfg(feature = "riscv64")]
-fn pending_resume_watchdog() {
-    static PRW_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    if PRW_N.load(core::sync::atomic::Ordering::Relaxed) >= 8 {
-        return;
-    }
-    let now = crate::drivers::timer::get_jiffies();
-    for c in 0..MAX_CPUS {
-        let v = PENDING_RESUME[c].load(core::sync::atomic::Ordering::Acquire);
-        if v & 0x8000_0000 == 0 {
-            continue;
-        }
-        let born = (v >> 32) & 0x7FFF_FFFF;
-        let pid = v & 0xFFFF;
-        let age = now.wrapping_sub(born);
-        if age < 100 {
-            continue;
-        }
-        if PRW_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 8 {
-            return;
-        }
-        r56_print_pid(b"PENDING-RESUME-STUCK cpu=", c as u32, b" pid=");
-        r56_print_pid(b"", pid as u32, b" age_jif=");
-        r56_print_pid(b"", age as u32, b"\n");
-    }
-}
 
 // resume-hunt (fork-child resume-loss, 2026-12-02): the pending-resume
 // watchdog above CANNOT see the surviving face. Its slot is per-CPU and
@@ -4415,9 +4362,6 @@ fn __schedule() {
     // idempotent.
     if switching {
         SWITCHING_OUT[crate::arch::cpu_id() as usize].store(0, core::sync::atomic::Ordering::Release);
-        // prodhunt2: the affirm→restore window closed — this incoming
-        // frame IS the resumed next (see PENDING_RESUME above).
-        pending_resume_clear(crate::arch::cpu_id() as usize);
         let real_prev = crate::arch::sched_switch_prev_task();
         if !real_prev.is_null()
             && crate::sched::current().map(|c| c as *mut Task) != Some(real_prev)

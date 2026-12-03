@@ -10431,10 +10431,6 @@ pub mod x86_64 {
 
             // Sched slot + tripwire.
             let cpu = crate::arch::cpu_id() as usize;
-            // prodhunt2: the affirm→restore window is closed by the abort
-            // (the SWITCHIN-DEAD arm aborts after a successful affirm —
-            // its pending marker must retire with the pick).
-            crate::sched::sched::pending_resume_clear(cpu);
             // resume-hunt: the SWITCHIN-DEAD arm can abort AFTER a
             // successful affirm — next's execution-truth arm must retire
             // with the aborted pick too (the resume will never be
@@ -10913,19 +10909,15 @@ pub mod x86_64 {
                         // next and returns with prev still running.
                         return 1;
                     }
-                    // prodhunt2: mark the affirm→restore window open (the
-                    // 1 Hz pending-resume watchdog convicts a chain that
-                    // never finishes — the boot8 fork-resume-loss face).
-                    crate::sched::sched::pending_resume_set(cpu as usize, next.pid());
                     // resume-hunt: per-task EXECUTION-TRUTH arm. From here
                     // the asm is committed to restoring next's registers;
                     // the word retires ONLY when next's own first
                     // instructions run (schedule_tail / the resumed
                     // __schedule tail) or at the abort repair. Unlike the
-                    // per-CPU PENDING_RESUME slot this survives later
+                    // per-CPU slot this survives later
                     // switches on this CPU — a child affirmed here whose
                     // ret_from_fork never ran stays armed forever, which
-                    // is exactly the boot8 face (see resume_arm_watchdog).
+                    // is exactly the boot8 face.
                     next.resume_arm_set();
                 }
             }
