@@ -12557,7 +12557,13 @@ pub mod x86_64 {
             // IS its publish (the old arch-slot store is retired). Runs
             // before STI/first-tick, so the parked-HLT window's ticks
             // resolve current() = the idle task exactly as before.
+            // The idle pointer is published here too: a tick inside the park
+            // can schedule() (the IRQ-exit preemption path), and both
+            // __schedule()'s check of the per-CPU state and pick_next_task()'s
+            // nothing-runnable answer read it. sched::init_secondary() below
+            // re-publishes the pair after the park, too late for that tick.
             crate::sched::edges::per_cpu_mut(cpu).current = crate::sched::edges::idle_task_ptr(cpu);
+            crate::sched::edges::per_cpu_mut(cpu).idle = crate::sched::edges::idle_task_ptr(cpu);
             crate::debug::softlockup::touch(cpu);
 
             PER_CPU[cpu].cpu_online.store(1, Ordering::Release);
