@@ -45,7 +45,15 @@ pub fn trigger_cpumask_backtrace(mask: u64) {
     if targets == 0 {
         return;
     }
-    crate::pr_warn!("NMI backtrace requested for CPUs {:#x}", targets);
+    // Raw console, not printk: the requester runs inside a wedge where
+    // the printk flush paths (locks / klog threads) are exactly what is
+    // stuck - the first live request printed nothing under pr_warn.
+    {
+        use crate::debug::taskdump::{taskdump_hex, taskdump_raw_line};
+        taskdump_raw_line(b"\nNMI backtrace requested for CPUs 0x");
+        taskdump_hex(targets);
+        taskdump_raw_line(b"\n");
+    }
     BACKTRACE_MASK.fetch_or(targets, Ordering::AcqRel);
     while targets != 0 {
         let cpu = targets.trailing_zeros() as usize;
