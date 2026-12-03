@@ -30,7 +30,7 @@
  * User-mode entries: the CPU loaded TSS.rsp0 before pushing, so the
  * frame lands exactly at stack_top - 168 — the same contract the riscv64
  * twin keeps and `Task::pt_regs()` computes.  Kernel-mode entries push
- * on the current stack (nested frames, like Linux).
+ * on the current stack (nested frames, like the reference).
  *
  * ## C ABI alignment
  *
@@ -101,9 +101,6 @@
 .set PC_CPU_NUMBER,      0x00
 .set PC_TSS_RSP0,        0x08
 .set PC_SYSCALL_SCRATCH, 0x10
-.set PC_MAGIC_HI,        0x34             /* high dword of the magic  */
-.set PC_MAGIC_PATTERN,   0x52585258
-
 /* selector values (GDT indices pinned in trap.rs) */
 .set __KERNEL_CS, 0x08
 .set __KERNEL_DS, 0x10
@@ -143,7 +140,7 @@
 .global stub_\vec
 .hidden stub_\vec
 stub_\vec:
-    /* R70 (direction-flag discipline, Linux entry-cld): user code may
+    /* R70 (direction-flag discipline, reference entry-cld): user code may
      * leave EFLAGS.DF set when an exception/IRQ arrives — interrupt-gate
      * entry clears IF/TF but NOTHING clears DF (only SYSCALL masks it,
      * via IA32_FMASK TF|IF|DF, see trap.rs). The kernel's compiled code
@@ -191,7 +188,7 @@ stub_\vec:
     jz 8f
     swapgs                       /* came from user: GS -> percpu       */
     jmp 9f
-8:  /* Kernel-origin.  Bad-iret repair (SCRIBBLE2, Linux error_entry
+8:  /* Kernel-origin.  Bad-iret repair (SCRIBBLE2, reference error_entry
      * discipline): trap_exit's user return runs `cli; pops; swapgs;
      * iretq` — an iretq that faults (#GP on a non-canonical user rip,
      * #SS/#PF on the user stack words) pushes THIS frame with CS=0x08
@@ -218,18 +215,7 @@ stub_\vec:
     movq %rax, PT_RSP(%rbp)
     movq PT_SS+0x28(%rbp), %rax
     movq %rax, PT_SS(%rbp)
-9:  /* GS-base authenticity check (SCRIBBLE2): the magic's HIGH dword is
-     * a fixed pattern present only inside a real PerCpu slot.  A wrong
-     * base (user GS 0 — the residue the repair above plus NMI-style
-     * windows can leave — or a garbage base) reads user/BIOS bytes and
-     * cannot match.  The old "cpu number < 64" heuristic was blind to
-     * a zero-mapped page 0 and silently ran whole handlers on the
-     * wrong CPU's slots. */
-    movl %gs:PC_MAGIC_HI, %esi
-    cmpl $PC_MAGIC_PATTERN, %esi
-    je 7f
-    swapgs
-7:  movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id                      */
+9:  movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id                      */
     movq $\vec, %rdx             /* arg2: vector                      */
     movq %rbp, %rdi              /* arg0: regs                        */
     call trap_handler
@@ -290,7 +276,7 @@ TRAP_STUB 47
 
 /* ---- vectors 48..255: shared catch-all (unexpected IRQ/exception) ----
  * Passed as vector 255; trap_handler routes it through the conservative
- * external-IRQ EOI path (early-Linux style). */
+ * external-IRQ EOI path (early reference style). */
 .global stub_spurious
 .hidden stub_spurious
 stub_spurious:
@@ -329,12 +315,7 @@ stub_spurious:
     movq %rax, PT_RSP(%rbp)
     movq PT_SS+0x28(%rbp), %rax
     movq %rax, PT_SS(%rbp)
-9:  movl %gs:PC_MAGIC_HI, %esi
-    /* GS-base authenticity check (see TRAP_STUB) */
-    cmpl $PC_MAGIC_PATTERN, %esi
-    je 7f
-    swapgs
-7:  movl %gs:PC_CPU_NUMBER, %esi
+9:  movl %gs:PC_CPU_NUMBER, %esi
     movq %rbp, %rdi
     movq $255, %rdx
     call trap_handler
@@ -904,7 +885,7 @@ stub_8:
  * reads through %gs (PerCpu.tss_rsp0 — the same value trap.rs keeps in
  * TSS.rsp0 for interrupt entries).  rcx/r11 are ABI-clobbered by the
  * syscall itself (hardware), so their pt_regs slots carry the user
- * rip/rflags — same as Linux.
+ * rip/rflags — same as the reference.
  *
  * The user RSP is stashed in a per-CPU scratch slot because the stack
  * switch happens before it can be pushed and no register is free to
@@ -919,20 +900,7 @@ syscall_entry:
      * user-controlled direction flag. */
     cld
     swapgs
-    /* GS-base authenticity check (SCRIBBLE2): compare the magic pattern
-     * IN MEMORY (rcx/r10/r11 all carry live ABI values here).  A CPU
-     * that was already on the KERNEL base (mis-paired residue) just got
-     * flipped to the USER base by the swapgs above — every following
-     * %gs-relative access would then go through near-null addresses
-     * (with page 0 user-mapped, through USER BYTES: a zero page made
-     * the old cpu-number heuristic read "cpu 0" and silently build the
-     * whole syscall frame on the wrong per-CPU slots — the foreign-rsp0
-     * scribble).  The pattern check is content-independent: swap back
-     * unless the real PerCpu magic answers. */
-    cmpl $PC_MAGIC_PATTERN, %gs:PC_MAGIC_HI
-    je 1f
-    swapgs
-1:  movq %rsp, %gs:PC_SYSCALL_SCRATCH  /* stash user rsp                */
+    movq %rsp, %gs:PC_SYSCALL_SCRATCH  /* stash user rsp                */
     movq %gs:PC_TSS_RSP0, %rsp         /* kernel stack top (this CPU)  */
     pushq $__USER_DS                   /* 0xa0 ss                       */
     pushq %gs:PC_SYSCALL_SCRATCH       /* 0x98 rsp (user)               */
@@ -971,7 +939,7 @@ syscall_entry:
  * tail.  The entry stub parked the hardware rcx/r11 (user rip/rflags)
  * in PT_RCX/PT_R11; on the untouched fast path they still mirror
  * PT_RIP/PT_EFLAGS and SYSRET can return with them — cheaper than the
- * full iretq state machine (the Linux syscall_return_via_sysret
+ * full iretq state machine (the reference syscall_return_via_sysret
  * discipline).  ANY frame rewrite (signal delivery, ptrace, sigreturn,
  * execve) breaks the mirror and falls into the common iret tail.
  *
@@ -1043,7 +1011,7 @@ trap_exit_syscall:
     /* SYSRET path.  IF is cleared here and SYSRET re-enables it from
      * the restored r11 (user rflags) — the same contract iretq gives.
      * Pops keep the KERNEL GS active (the SMP pairing rule); rsp only
-     * becomes the user stack at the final pop, the Linux
+     * becomes the user stack at the final pop, the reference
      * popq-rsp/swapgs/sysretq shape. */
     cli
     popq %r15
@@ -1120,7 +1088,7 @@ trap_exit:
      * half-kernel half-user control words (the observed cs=0x33-with-
      * garbage-ss shapes); iretq would #GP inside the exit path at best
      * and execute through a mixed frame at worst. Strict selectors or
-     * the task dies (Linux fixup_bad_iret discipline). */
+     * the task dies (reference fixup_bad_iret discipline). */
     cmpq $__USER_CS, PT_CS(%rsp)
     jne .Lbad_frame
     cmpq $__USER_DS, PT_SS(%rsp)
@@ -1136,8 +1104,11 @@ trap_exit:
      * onto other tasks' stacks — the byte-level scribble family).
      * Popping FIRST keeps the kernel GS active through the pops, and
      * swapgs becomes the immediately-preceding instruction of iretq.
-     * The residual bad window is the iretq itself (frame still bad);
-     * the stub-side GS self-heal (see TRAP_STUB) covers that entry. */
+     * The residual bad window is the iretq itself (frame still bad):
+     * an exception there enters as kernel-origin with the user GS base,
+     * and the bad-iret repair at the head of the stub (the
+     * user_iret_label check, the reference error_entry discipline) is
+     * what swaps the base back for it. */
     cli
     popq %r15
     popq %r14
@@ -1175,7 +1146,7 @@ user_iret_label:
      * frame whose control tail was overwritten by a wild writer, then
      * loaded by this iretq — the kernel executed user page-0 bytes and
      * cascaded. Refuse the frame: report forensics and kill the task
-     * (the frame's owner is doomed; the SYSTEM survives — the Linux
+     * (the frame's owner is doomed; the SYSTEM survives — the reference
      * fixup_bad_iret discipline for the bad-frame class).
      * Bounds derive from the LINKER SYMBOLS (the R57 lesson: hand-set
      * constants drift) — the old hardcoded [0xffffffff80000000,
