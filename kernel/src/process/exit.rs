@@ -513,9 +513,9 @@ pub fn de_thread(current: &Task) -> bool {
 ///
 /// R87 (oh-launch round 10, the scribbler producer): returns FALSE —
 /// freeing NOTHING — when the bounded wait's deadline adjudication could
-/// not confirm with positive knowledge that no owner remains (a slot or
-/// a SWITCHING_OUT marker of any age still names the member; see
-/// member_release_stale_ownership). The caller must then RE-PARK the
+/// not confirm that no owner remains (a slot or a SWITCHING_OUT marker
+/// of any age still names the member; see member_switch_out_owned). The
+/// caller must then RE-PARK the
 /// member on the leader's dead_threads list for the next sweep. The old
 /// shape had exactly two failure modes, both fatal somewhere: spin
 /// forever (r16type/r20type — one CPU lost per wedged member), or
@@ -553,13 +553,13 @@ fn free_dead_member(claim: crate::sched::reapdrain::ReapClaim) -> Option<crate::
     // R86 (GNOME no-light wedge): the wait is now BOUNDED. A legitimate
     // final switch-out clears on_cpu in micro-to-milliseconds even under
     // TCG storms; 300 jiffies (3 s) is ~1000x that margin. Past the
-    // deadline the ownership is adjudicated against scheduler truth
-    // (member_release_stale_ownership): a DEAD, unlinked member named by
-    // no CPU slot and no in-flight switch-out is in the R85 lost-release
-    // terminal state — nothing will ever clear on_cpu, and the old
-    // forever-spin here cost this CPU for the rest of the boot (r16type/
-    // r20type: both SMP2 CPUs lost mid shell-init, screen dark 2700 s,
-    // PREEMPT-HEAL 255/466 firings, kernel otherwise healthy).
+    // deadline the ownership is checked against the scheduler state
+    // (member_switch_out_owned): a slot or SWITCHING_OUT marker still
+    // naming the member defers the free to the next sweep; a mark named
+    // by neither has no owner left and is a BUG
+    // (bug_member_orphan_ownership). The old forever-spin here cost this
+    // CPU for the rest of the boot (r16type/r20type: both SMP2 CPUs lost
+    // mid shell-init, screen dark 2700 s).
     //
     // R87: the adjudication is now POSITIVE-KNOWLEDGE and ONE-SHOT. The
     // heal fires only on the pure lost-release face (named by no slot
@@ -633,16 +633,18 @@ fn free_dead_member(claim: crate::sched::reapdrain::ReapClaim) -> Option<crate::
                 .wrapping_sub(armed_at)
                 >= FDM_STALE_RELEASE_JIFFIES
             {
-                // R86/R87: past the deadline — ONE adjudication per call.
-                // A true heal (pure lost-release, marks released) makes
-                // on_cpu false and exits the loop; anything else is a
-                // live or ambiguous owner — DEFER to the next sweep,
-                // never free what a live owner claims.
-                if !crate::sched::sched::member_release_stale_ownership(member) {
+                // Past the deadline — one check per interval, under the
+                // GRQ. Either a CPU still names the member (its switch-out
+                // or the incoming context's post-switch tail is in flight:
+                // defer the free to the next sweep), or nothing does while
+                // the ownership mark is still set: the release store was
+                // lost and nothing will ever clear it. That is a BUG; the
+                // mark used to be released here (FDM-STALE-RELEASE).
+                if crate::sched::sched::member_switch_out_owned(member) {
                     deferred = true;
                     break;
                 }
-                armed_at = crate::drivers::timer::get_jiffies();
+                crate::sched::sched::bug_member_orphan_ownership(member);
             }
             spins = spins.wrapping_add(1);
             if spins % FDM_SPIN_BATCH == 0 {

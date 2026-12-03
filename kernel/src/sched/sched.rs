@@ -1431,121 +1431,66 @@ pub fn switching_out_mask(task: *mut Task) -> u32 {
     m
 }
 
-/// R86 (exit-side lost-release adjudication): the exit-path twin of the
-/// R85 pick-side heal. free_dead_member's `while member.on_cpu()` wait
-/// assumes the member's final __switch_to release store will land —
-/// true for every legitimate in-flight switch-out (the member is named
-/// by its CPU's slot until the pick completes, and by SWITCHING_OUT
-/// until the release store has landed, both published under the GRQ).
-/// But a DEAD, unlinked member showing {on_cpu=1, claim=X} while named
-/// by NO slot and NO in-flight switch is the R85 lost-release terminal
-/// microstate striking the EXIT path: no picker ever scans it again
-/// (it is not linked), so the pick-side heal cannot reach it, and the
-/// reaper spins here forever — one CPU lost per wedged sweep, and the
-/// GNOME no-light class when it lands during shell init (r16type/r20type:
-/// both SMP2 CPUs spinning in this loop behind lost releases, shell
-/// wakeups WAKE-STRANDED, screen dark for the whole 2700 s run while
-/// the kernel stayed panic-free).
+/// Does any CPU still own `member`? The exit path's wait for a dead
+/// member's final switch-out (free_dead_member) asks this under the GRQ
+/// once its deadline has passed.
 ///
-/// Adjudicate under the GRQ (the same discipline as the pick-side heal:
-/// the slot flip and SWITCHING_OUT publish share one GRQ hold, so a
-/// GRQ-held reader can never observe the publish half-done and free a
-/// task whose switch-out is still writing its saved context). When no
-/// owner is found, release the marks with the exact store the switch
-/// protocol would have made — idempotent if the real release ever
-/// lands — and report loudly (first 8 per boot).
+/// A CPU owns the member iff its SWITCHING_OUT mark names it (any age: the
+/// mark brackets the whole set of references to the member's kernel
+/// stack, from before the slot flip until the incoming context's
+/// post-switch tail) or its current slot names it and the CPU is not
+/// idle-marked (an idle-marked CPU runs only its idle task).
 ///
-/// R87 (oh-launch round 10, the scribbler producer): the adjudication is
-/// EXIT-STRICT — stricter than pick_owner_live in exactly one dimension:
-/// a SWITCHING_OUT marker naming the member counts as a LIVE in-flight
-/// switch REGARDLESS OF AGE. The mark's window is not just the register
-/// swap: between the mark's publish (under the GRQ, before the slot
-/// flip) and the asm release store, the switching CPU still executes the
-/// whole publish chain — x86_switch_publish, the rsp0 install, every
-/// armed diagnostic — ON THE MEMBER'S OWN KERNEL STACK, with IRQs off.
-/// Under a monopolist window, a KVM host deschedule, or a long armed-boot
-/// ring dump, that window can exceed any fixed age bar; the 50-jiffy
-/// discount then read a still-live switch as stale, this heal
-/// force-cleared the ownership qword, the FDM wait exited, and
-/// free_kernel_stack freed pages the switching CPU was still executing
-/// on — the producer behind the string-byte execution hijacks
-/// (rip='s.boot.s', rsp='os.requi'), the 0xb9 page-table face, and the
-/// R83 ti_kernel_sp family. The pick side keeps its age discount (a
-/// wrong call there relinks a task); the exit side may not (a wrong call
-/// here frees a live stack). An aged mark is AMBIGUOUS and ambiguity
-/// defers: free_dead_member re-parks the member for the next sweep
-/// instead of proceeding.
-pub fn member_release_stale_ownership(member: *mut Task) -> bool {
+/// The ownership mark of a dead, unlinked member named by neither has no
+/// owner left: the switch-out release store was lost, and nothing will
+/// ever clear it. That state is reported by bug_member_orphan_ownership().
+pub fn member_switch_out_owned(member: *mut Task) -> bool {
     if member.is_null() {
         return false;
     }
-    let guard = grq().lock_irqsave();
-    // Exit-strict liveness (R87): any SWITCHING_OUT marker (ANY age) or
-    // any non-idle-discounted current slot names a live owner. The idle
-    // discount keeps pick_owner_live's sound half: an idle-marked cpu
-    // runs only its idle task (its idle bit is cleared under the same
-    // GRQ hold as every real-task pick), so a member's name surviving in
-    // an idle-marked slot is the lost-slot-flip face — and the idle task
-    // never touches the member's kernel stack.
+    let _guard = grq().lock_irqsave();
     let idle_mask = grq().idle_cpus.load(core::sync::atomic::Ordering::Acquire);
-    let mut live = false;
-    for c in 0..MAX_CPUS {
+    (0..MAX_CPUS).any(|c| {
         if SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire) == member as u64 {
-            live = true; // in-flight switch-out, any age (R87)
-            break;
+            return true;
         }
         if c < 32 && idle_mask & (1u32 << c) != 0 {
-            continue;
+            return false;
         }
-        if cpu_state(c).current == member {
-            live = true;
-            break;
-        }
-    }
-    if live {
-        return false; // guard drops here — owned or ambiguous, keep waiting
-    }
-    // SAFETY: the member is DEAD and unlinked (the caller's dead-list
-    // invariant); no picker can touch it, and the GRQ hold above excludes
-    // every in-flight switch-out, so the qword write races nothing.
-    let (pid, claim, pk, st, tcpu, slot, swout, n) = {
-        // INV-SCE-2: the caller's dead-list invariant pins the member.
-        let member = crate::sched::edges::task_shared(member);
-        let pid = member.pid();
-        let claim = member.running_on_cpu.load(core::sync::atomic::Ordering::Acquire);
-        let pk = member.ti_pick_state.load(core::sync::atomic::Ordering::Acquire);
-        let st = member.state().bits();
-        let tcpu = member.ti_cpu() as u32;
-        let slot = owner_slot_mask(core::ptr::from_ref(member) as *mut _);
-        let swout = switching_out_mask(core::ptr::from_ref(member) as *mut _);
-        member.release_pick_ownership();
-        static FDM_STALE_SEEN: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        let n = FDM_STALE_SEEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        (pid, claim, pk, st, tcpu, slot, swout, n)
+        cpu_state(c).current == member
+    })
+}
+
+/// BUG report for a dead member that still carries its ownership mark
+/// while no CPU names it (the exit-path twin of the pick screen's
+/// check): pid, claim, pick state, task state, the slots and the
+/// SWITCHING_OUT marks. The exit path used to release the mark here
+/// (FDM-STALE-RELEASE) and free the member.
+pub fn bug_member_orphan_ownership(member: *mut Task) -> ! {
+    let (pid, claim, pk, st, tcpu, slot, swout) = {
+        let _guard = grq().lock_irqsave();
+        // INV-SCE-2: the caller's dead-list claim pins the member.
+        let m = crate::sched::edges::task_shared(member);
+        (
+            m.pid(),
+            m.running_on_cpu.load(core::sync::atomic::Ordering::Acquire),
+            m.ti_pick_state.load(core::sync::atomic::Ordering::Acquire),
+            m.state().bits(),
+            m.ti_cpu() as u32,
+            owner_slot_mask(member),
+            switching_out_mask(member),
+        )
     };
-    // PROBE-LOCK DISCIPLINE (grq-lock-1st): report AFTER the guard drop.
-    // printk's ring-buffer write ends in `KMSG_READ_WQ.wake_up_all()`, whose
-    // waitqueue lock is held across `wake_up_process` -> the GRQ acquire.
-    // A printk issued under the GRQ therefore re-acquires the GRQ on this
-    // cpu (self-deadlock with IRQs off) or forms the GRQ->WQ / WQ->GRQ
-    // ABAA with another cpu. Every field the report needs was captured
-    // above, so release-then-report cannot change the outcome.
-    drop(guard);
-    if n < 8 {
-        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above); polled-UART cost bounded by the budget.
-        crate::pr_warn!(
-            "FDM-STALE-RELEASE pid={} claim={} pk={} st={:#x} tcpu={} slot={:#x} swout={:#x}",
-            pid,
-            claim,
-            pk,
-            st,
-            tcpu,
-            slot,
-            swout
-        );
-    }
-    true
+    r56_print_pid(b"\nBUG: dead member keeps its ownership mark, no owner pid=", pid, b" claim=");
+    r56_print_pid(b"", claim as u32, b" pk=");
+    r56_print_pid(b"", pk, b" state=0x");
+    r56_print_hex(st as u64);
+    r56_print_pid(b" ti_cpu=", tcpu, b" slots=0x");
+    r56_print_hex(slot as u64);
+    r56_print_pid(b" switching_out=0x", 0, b"");
+    r56_print_hex(swout as u64);
+    r56_print_msg(b"\n");
+    crate::bug!()
 }
 
 /// R87 (stack-free tail window, oh-launch round 10): does any CPU's
@@ -8558,7 +8503,7 @@ pub fn republish_current_after_abort(cpu: usize, prev: *mut Task) {
 /// STALE-ONCPU-RESET by a foreign CPU, mixed-context resume).
 ///
 /// Adjudicate under the GRQ (same discipline as
-/// member_release_stale_ownership): when `next` still carries THIS cpu's
+/// member_switch_out_owned): when `next` still carries THIS cpu's
 /// full ownership marks ({on_cpu=1, claim=cpu}), is linked on no class
 /// queue, and is named by no slot and no in-flight switch-out, the
 /// abort's own publish is the marks' only author and nobody else can be
