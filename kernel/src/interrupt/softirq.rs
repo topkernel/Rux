@@ -443,8 +443,18 @@ pub fn __do_softirq() -> bool {
 
 /// Called from `irq_exit()` to process pending softirqs.
 ///
-/// If we're in hardirq context (on IRQ stack), runs inline.
-/// Otherwise, switches to per-CPU IRQ stack for consistent stack usage.
+/// Mirrors the reference's invoke_softirq() context split for x86_64
+/// (kernel/softirq.c + arch/x86 Kconfig selections):
+/// - HAVE_IRQ_EXIT_ON_IRQ_STACK arm: when the window already runs on the
+///   hardirq stack (in_irq() from a nested booking, or the P1 cond wrapper
+///   switched this CPU onto it — hardirq_stack_in_use()), run __do_softirq
+///   inline; the stack is near-empty at that stage.  Reaching do_softirq_own_stack
+///   from ON the stack would overwrite the outer switch's parked
+///   interrupted-RSP slot (its last qword) — the inline arm exists to keep
+///   that impossible.
+/// - HAVE_SOFTIRQ_ON_OWN_STACK arm: otherwise (task context: ksoftirqd-side,
+///   bh-enable paths, or an irq-exit whose entry ran in place on the empty
+///   task stack) switch to the per-CPU hardirq stack via do_softirq_own_stack().
 #[inline]
 pub fn invoke_softirq() {
     let cpu = crate::arch::cpu_id() as usize;
@@ -456,12 +466,16 @@ pub fn invoke_softirq() {
         return;
     }
 
-    let overflow = if crate::interrupt::preempt::in_irq() {
-        // Already on IRQ stack (called from irq_exit) — run inline
+    let overflow = if crate::interrupt::preempt::in_irq()
+        || crate::arch::hardirq_stack_in_use()
+    {
+        // Already on the hardirq stack (hardirq window or switched irq-exit
+        // path) — run inline, like the reference's
+        // CONFIG_HAVE_IRQ_EXIT_ON_IRQ_STACK arm.
         __do_softirq()
     } else {
-        // Not on IRQ stack (called from ksoftirqd or other context)
-        // Switch to per-CPU IRQ stack for consistent stack usage
+        // Task stack (or an in-place user-origin irq entry): run softirqs on
+        // the per-CPU hardirq stack.
         do_softirq_own_stack()
     };
 
@@ -480,18 +494,18 @@ pub fn softirq_pending_raw(cpu: usize) -> u32 {
 }
 
 
-/// Run `__do_softirq()` on the per-CPU interrupt stack.
+/// Run `__do_softirq()` on the per-CPU hardirq stack (x86_64) or on the
+/// current stack (other arches — arch/mod.rs hook).
 ///
-/// Process softirqs on a separate stack.
-///
-/// NOTE: The original inline-asm stack-switch implementation had a subtle
-/// `ra` clobber bug (`call` inside asm clobbers ra but the compiler didn't
-/// know).  Even with `out("ra")` added, different compiler optimization
-/// levels could still miscompile it.  For robustness, call __do_softirq
-/// directly (without stack switch).  The stack-switch optimisation can be
-/// re-introduced later using a proper separate assembly file.
+/// do_softirq_own_stack (irq_stack.h CONFIG_SOFTIRQ_ON_OWN_STACK port):
+/// the reference marks hardirq_stack_inuse, call_on_irqstack(__do_softirq),
+/// unmarks.  The 2026 removal note below described the OLD hand-rolled
+/// switch that was deleted over a ra-clobber bug; the rebuild routes
+/// through the audited call_on_stack primitive in the x86_64 arch floor
+/// (full caller-saved clobber list, INV-ARCH-TRAP-79), so the switch is
+/// back exactly as the reference defines it.
 fn do_softirq_own_stack() -> bool {
-    __do_softirq()
+    crate::arch::do_softirq_own_stack()
 }
 
 // ============================================================================

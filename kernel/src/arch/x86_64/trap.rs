@@ -329,6 +329,24 @@ pub fn init() {
 pub fn init_secondary(cpu: usize) {
     crate::arch::arch_floor::x86_64::trap::init_secondary(cpu)
 }
+
+/// do_softirq_own_stack (irq_stack.h CONFIG_SOFTIRQ_ON_OWN_STACK port):
+/// run __do_softirq on this CPU's 16 KiB hardirq stack with the inuse flag
+/// marked — see the arch_floor for the switch contract.
+///
+/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-79): the unsafe floor
+/// moved there verbatim; this safe wrapper keeps the original call path.
+pub fn do_softirq_own_stack() -> bool {
+    crate::arch::arch_floor::x86_64::trap::do_softirq_own_stack()
+}
+
+/// This CPU's hardirq-stack-inuse flag (pcpu_hot.hardirq_stack_inuse).
+///
+/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-78): the unsafe floor
+/// moved there verbatim; this safe wrapper keeps the original call path.
+pub fn hardirq_stack_in_use() -> bool {
+    crate::arch::arch_floor::x86_64::trap::hardirq_stack_in_use()
+}
 /// Initialize syscall MSRs (STAR/LSTAR/FMASK) and EFER.SCE.
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-TRAP-65): the unsafe floor moved there
