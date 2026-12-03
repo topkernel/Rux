@@ -393,6 +393,17 @@ trap_entry:
     sd t2, PT_BADADDR(sp)
     sd t3, PT_CAUSE(sp)
 
+    // Set sscratch to 0, so that if a nested exception occurs, the
+    // exception vector knows it came from the kernel (the reference's
+    // handle_exception does this right after saving the context, for
+    // every origin). The entry swap left the interrupted task pointer in
+    // sscratch; keeping it for the handler's duration made a context
+    // switch inside the handler (the irq-exit kernel preemption) hand the
+    // incoming task a poisoned sscratch — its next kernel trap took
+    // .Lfrom_user with tp = the OLD task, and the frame's PT_TP made the
+    // wrong identity permanent.
+    csrw sscratch, zero
+
     j .Lcall_handler
 
 // ============================================================================
