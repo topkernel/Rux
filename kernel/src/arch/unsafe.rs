@@ -15107,18 +15107,22 @@ pub mod x86_64 {
         // wrapper at the original path — obligations unchanged.
 
         // INV-ARCH-TRAP-77 (nmi-watch lane, debug-alignment GAP 1): the
-        // NMI entry thunk. The vector-2 stub (trap.S stub_nmi) calls
-        // this with ITS OWN frame pointer and the GS-read CPU number.
+        // NMI entry thunk. The vector-2 stub (trap.S stub_nmi, the
+        // reference asm_exc_nmi shape) calls this with ITS OWN frame pointer
+        // and the GS-read CPU number.
         // Owned by the floor because (a) `#[no_mangle]` is an
         // unsafe-attribute (the safe debug module is
         // forbid(unsafe_code)) and (b) the raw frame-pointer adoption is
         // the INV-FOR-3 edge's owner decision: the frame is the stub's
-        // own pushed PtRegs at the top of the interrupted stack —
-        // machine-lifetime for the handler's body, nested-NMI entries
-        // push below it (see the stub_nmi nesting comment). Everything
-        // downstream (counter updates, splat, walk) is safe code in
-        // debug/hardlockup.rs under the module's no-lock/no-alloc/
-        // no-printk NMI contract.
+        // own pushed pt_regs — on this CPU's NMI IST stack for a
+        // kernel-origin NMI, on the current task's kernel stack top for a
+        // user-origin one (where every other user entry puts it) —
+        // machine-lifetime for the handler's body.  A nested NMI
+        // re-enters at the top of the IST stack and is redirected by the
+        // stub's nesting check before it pushes a frame (see the
+        // stub_nmi block in trap.S). Everything downstream (counter
+        // updates, splat, walk) is safe code in debug/hardlockup.rs
+        // under the module's no-lock/no-alloc/no-printk NMI contract.
         #[no_mangle]
         pub extern "C" fn x86_nmi_entry(regs: *mut PtRegs, cpu: usize)  {
 
@@ -15898,7 +15902,6 @@ pub mod x86_64 {
                 extern "C" {
                     static stub_0: u8;
                     static stub_1: u8;
-                    static stub_2: u8;
                     static stub_3: u8;
                     static stub_4: u8;
                     static stub_5: u8;
@@ -15959,7 +15962,7 @@ pub mod x86_64 {
                 }
 
                 let stubs: [*const u8; 48] = [
-                    &raw const stub_0, &raw const stub_1, &raw const stub_2, &raw const stub_3,
+                    &raw const stub_0, &raw const stub_1, &raw const stub_nmi, &raw const stub_3,
                     &raw const stub_4, &raw const stub_5, &raw const stub_6, &raw const stub_7,
                     &raw const stub_8, &raw const stub_9, &raw const stub_10, &raw const stub_11,
                     &raw const stub_12, &raw const stub_13, &raw const stub_14, &raw const stub_15,
@@ -15983,15 +15986,11 @@ pub mod x86_64 {
                 let idt =  &raw mut IDT_X86 ;
                 for (v, entry) in { unsafe { (*idt).iter_mut() } }.enumerate() {
                     // int1/int3/into are reachable from user mode (DPL 3); #DF
-                    // uses IST1; vector 2 (NMI) gets the dedicated stub_nmi
-                    // (its own handler + bare restore tail — see the
-                    // stub_nmi block in trap.S for why the generic
-                    // trap_exit tail is forbidden in NMI context);
-                    // everything else is a plain kernel interrupt gate.
+                    // uses IST1 and NMI (vector 2, stub_nmi) uses IST2 — the
+                    // reference's ISTG shape for both; everything else is a
+                    // plain kernel interrupt gate.
                     let lv = crate::drivers::intc::apic::LOCAL_TIMER_VECTOR as usize;
-                    let stub: *const u8 = if v == 2 {
-                        &raw const stub_nmi
-                    } else if v < 48 {
+                    let stub: *const u8 = if v < 48 {
                         stubs[v]
                     } else if v >= lv && v <= crate::arch::ipi::IPI_LAST as usize {
                         apic_stubs[v - lv]
@@ -16001,7 +16000,13 @@ pub mod x86_64 {
                         &raw const stub_spurious
                     };
                     let dpl = if v == 1 || v == 3 || v == 4 { 3 } else { 0 };
-                    let ist = if v == 8 { 1 } else { 0 };
+                    let ist = if v == 8 {
+                        1
+                    } else if v == 2 {
+                        2
+                    } else {
+                        0
+                    };
                     entry.set_handler(stub as u64, ist, dpl);
                 }
 
@@ -16026,10 +16031,25 @@ pub mod x86_64 {
                 // ---- TSS ----
                 let tss = &raw mut TSS_PER_CPU;
                 let ist1 = unsafe { DOUBLE_FAULT_STACKS[cpu].0.as_ptr() as usize + DOUBLE_FAULT_STACKS[cpu].0.len() };
+                // IST2: the NMI entry stack (trap.S stub_nmi runs on it,
+                // reference asm_exc_nmi shape).
+                let ist2 = unsafe { NMI_STACKS[cpu].0.as_ptr() as usize + NMI_STACKS[cpu].0.len() };
                 unsafe {
                 (*tss)[cpu].write_u64(TSS_OFF_IST1, ist1 as u64);
+                (*tss)[cpu].write_u64(TSS_OFF_IST2, ist2 as u64);
                 }
                 unsafe { (*tss)[cpu].write_u64(TSS_OFF_RSP0, 0); } // no task kernel stack until the scheduler starts
+
+                // ---- GDT: entry 3 = per-CPU cpu/node segment (sel 0x18),
+                // the reference's setup_getcpu: the CPU number lives in
+                // the descriptor's LIMIT field; paranoid_entry reads it
+                // with LSL because it cannot go through %gs.  type=5 (RO
+                // data, expand down, accessed), dpl=3, s=1, p=1, d=1,
+                // base=0. ----
+                let gdt = &raw mut GDT_PER_CPU;
+                unsafe {
+                (*gdt)[cpu].0[3] = 0x0000_4000_F500_0000 | (cpu as u64 & 0xFFFF);
+                }
 
                 // ---- GDT: fill the TSS system descriptor (idx 7/8, sel 0x38) ----
                 // System-descriptor base layout: base[23:0] at bits 16..39,
@@ -16107,6 +16127,21 @@ pub mod x86_64 {
 
         pub(crate) static mut DOUBLE_FAULT_STACKS: [DoubleFaultStack; crate::config::MAX_CPUS] =
             [const { DoubleFaultStack([0; 16384]) }; crate::config::MAX_CPUS];
+
+        /// IST2 — the per-CPU NMI entry stacks (trap.S stub_nmi; its
+        /// `NMI_IST_SIZE` is the array length here).
+        pub(crate) static mut NMI_STACKS: [NmiStack; crate::config::MAX_CPUS] =
+            [const { NmiStack([0; 16384]) }; crate::config::MAX_CPUS];
+
+        /// The reference's `__per_cpu_offset`: each CPU's kernel GS base
+        /// (its PerCpu slot), indexed by CPU number.  Read by trap.S
+        /// paranoid_entry through a RIP-relative address — the one
+        /// per-CPU lookup that cannot go through %gs, because it is the
+        /// code that installs %gs (FSGSBASE form).  Written by
+        /// x86_64/smp.rs load_per_cpu_base next to the MSR it mirrors.
+        #[no_mangle]
+        pub static x86_per_cpu_offset: [core::sync::atomic::AtomicU64; crate::config::MAX_CPUS] =
+            [const { core::sync::atomic::AtomicU64::new(0) }; crate::config::MAX_CPUS];
         // INV-ARCH-TRAP-73 (collected 2026-11-27): the unsafe-carrying methods of this
         // inherent impl, moved verbatim from x86_64/trap.rs (inherent impls may
         // split across modules; the safe methods stayed in place).

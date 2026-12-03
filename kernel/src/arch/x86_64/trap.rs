@@ -136,9 +136,12 @@ pub const TSS_SELECTOR: u16 = 0x38;
 pub const TSS_OFF_RSP0: usize = 0x04;
 pub const TSS_OFF_SP2: usize = 0x14;
 pub const TSS_OFF_IST1: usize = 0x24;
+pub const TSS_OFF_IST2: usize = 0x2c;
 pub const TSS_SIZE: usize = 0x68;
 
-pub(crate) const _: () = assert!(TSS_OFF_RSP0 == 4 && TSS_OFF_SP2 == 0x14 && TSS_OFF_IST1 == 0x24);
+pub(crate) const _: () = assert!(
+    TSS_OFF_RSP0 == 4 && TSS_OFF_SP2 == 0x14 && TSS_OFF_IST1 == 0x24 && TSS_OFF_IST2 == 0x2c
+);
 
 /// The syscall vector used between trap.S and trap_handler (not an IDT
 /// entry — syscalls arrive through LSTAR).
@@ -233,8 +236,8 @@ impl Tss {
 }
 
 /// Per-CPU TSS tables (the TSS referenced by each CPU's own GDT at
-/// selector 0x38; IST1 = per-CPU double-fault stack, rsp0 = the current
-/// task's kernel stack top).
+/// selector 0x38; IST1 = per-CPU double-fault stack, IST2 = per-CPU NMI
+/// stack, rsp0 = the current task's kernel stack top).
 pub(crate) static mut TSS_PER_CPU: [Tss; crate::config::MAX_CPUS] =
     [const { Tss::zeroed() }; crate::config::MAX_CPUS];
 
@@ -243,8 +246,17 @@ pub(crate) static mut TSS_PER_CPU: [Tss; crate::config::MAX_CPUS] =
 #[repr(align(16))]
 pub(crate) struct DoubleFaultStack(pub(crate) [u8; 16384]);
 
+/// IST2 stack for the NMI entry (16K per CPU, TSS IST2).  The size is
+/// `NMI_IST_SIZE` in trap.S: the nested-NMI check compares the
+/// interrupted RSP against [top - NMI_IST_SIZE, top).
+#[repr(align(16))]
+pub(crate) struct NmiStack(pub(crate) [u8; 16384]);
 
-/// GDT: null, code64, data, (2 unused), user data, user code64, TSS(16B).
+/// GDT: null, code64, data, per-CPU cpu/node segment, (1 unused), user
+/// data, user code64, TSS(16B).  Entry 3 (selector 0x18) is the
+/// reference's GDT_ENTRY_CPUNODE: its limit field carries the CPU
+/// number, read with LSL by code that must not go through %gs
+/// (trap.S paranoid_entry).
 #[repr(C, align(8))]
 pub(crate) struct Gdt(pub(crate) [u64; 9]);
 

@@ -171,6 +171,12 @@ fn load_per_cpu_base(cpu: usize) {
                                      wrmsr(MSR_GS_BASE, base);
                                      wrmsr(MSR_KERNEL_GS_BASE, 0);
 
+                                 // Publish the same base in the offset table trap.S
+                                 // paranoid_entry reads without %gs (the FSGSBASE
+                                 // form installs %gs from it).
+                                 crate::arch::arch_floor::x86_64::trap::x86_per_cpu_offset[cpu]
+                                     .store(base, Ordering::Release);
+
 
 }
 

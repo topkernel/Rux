@@ -44,22 +44,28 @@
  *
  * ## GS / swapgs pairing (SMP)
  *
- * Kernel GS base = &PerCpu[cpu]; user GS base = 0 (glibc TLS lives on
- * FS, so a NULL user GS is the correct ABI state).  User-origin entries
- * (CS & 3 != 0) SWAPGS on entry and the user-return path SWAPGS pairs
- * it back before IRETQ; kernel-origin entries never touch GS.  The
- * SYSCALL entry SWAPGS first thing (hardware does not switch GS).
- * SYSCALL therefore also cannot recover the user stack from GS; it
- * stashes RSP in a per-CPU scratch slot instead (the Linux
- * entry_SYSCALL_64 trick).
- */
-
-/* ## GS / per-CPU (SMP)
+ * Kernel GS base = &PerCpu[cpu]; user GS base is whatever the task last
+ * set (arch_prctl(ARCH_SET_GS) or wrgsbase; 0 unless it did).  Three
+ * entry classes, the reference's division:
  *
- * Kernel GS base = &PerCpu[cpu] (established at CPU bring-up); user GS
- * base = 0 (glibc TLS lives on FS).  Entries from user mode SWAPGS
- * first (a user-origin frame has CPL3 in CS), the return-to-user path
- * pairs it back before IRETQ; kernel-origin entries never touch GS.
+ *  - Ordinary exceptions and IRQs (TRAP_STUB, error_entry's shape) run
+ *    with interrupts masked from the ring switch on, so CS is a sound
+ *    guide: user-origin entries SWAPGS, kernel-origin entries never
+ *    touch GS, and the one kernel-CS-with-user-GS site — the iretq at
+ *    user_iret_label — is recognized by RIP (bad-iret repair).
+ *
+ *  - SYSCALL swaps GS first thing (hardware does not switch GS) and so
+ *    cannot recover the user stack from GS either; it stashes RSP in a
+ *    per-CPU scratch slot (the reference entry_SYSCALL_64 trick).
+ *
+ *  - NMI, #DB and #MC can land on ANY instruction, including the two
+ *    windows where CS says kernel but the user GS base is active (after
+ *    the ring switch, before the interrupted stub's swapgs; after a
+ *    user return's swapgs, before its iretq).  They go through
+ *    paranoid_entry, which reads the real GS base instead of trusting
+ *    CS.  The user-return paths keep SWAPGS as the instruction right
+ *    before iretq/sysretq so no other such window exists.
+ *
  * The stubs read the CPU number from %gs:PC_CPU_NUMBER for
  * trap_handler's per-CPU pt_regs slot.
  */
@@ -100,8 +106,21 @@
 
 /* selector values (GDT indices pinned in trap.rs) */
 .set __KERNEL_CS, 0x08
+.set __KERNEL_DS, 0x10
 .set __USER_CS,   0x33
 .set __USER_DS,   0x2b
+/* Per-CPU GDT entry 3 (selector 0x18 | RPL 3), the reference's
+ * GDT_ENTRY_CPUNODE: its LIMIT field carries the CPU number, so code
+ * that must not go through %gs reads the number with LSL
+ * (paranoid_entry installs %gs and cannot read it first). */
+.set __CPUNODE_SEG,      (3 * 8 + 3)
+.set VDSO_CPUNODE_MASK,  0xfff
+
+.set MSR_GS_BASE,        0xC0000101       /* IA32_GS_BASE */
+.set CR4_FSGSBASE,       16
+.set X86_EFLAGS_DF,      0x400
+/* Per-CPU NMI IST stack size — mirrors NMI_STACKS in the arch floor. */
+.set NMI_IST_SIZE,       16384
 
 .set SYSCALL_VECTOR, 0x80
 
@@ -218,11 +237,11 @@ stub_\vec:
     jmp trap_exit
 .endm
 
-/* ---- CPU exceptions 0..31 (error-code vectors: 8,10-14,17,21) ---- */
+/* ---- CPU exceptions 0..31 (error-code vectors: 8,10-14,17,21) ----
+ * Vector 2 (NMI) is stub_nmi below; vectors 3 (#DB) and 18 (#MC) are
+ * PARANOID_STUBs below. */
 TRAP_STUB 0
 TRAP_STUB 1
-TRAP_STUB 2
-TRAP_STUB 3
 TRAP_STUB 4
 TRAP_STUB 5
 TRAP_STUB 6
@@ -237,7 +256,6 @@ TRAP_STUB 14, 1
 TRAP_STUB 15
 TRAP_STUB 16
 TRAP_STUB 17, 1
-TRAP_STUB 18
 TRAP_STUB 19
 TRAP_STUB 20
 TRAP_STUB 21, 1
@@ -335,46 +353,267 @@ TRAP_STUB 229
 TRAP_STUB 129
 
 /* ============================================================================
- * NMI entry (vector 2) — stub_nmi (debug-alignment GAP 1, nmi-watch lane)
+ * NMI entry (vector 2) — stub_nmi, a port of the reference's asm_exc_nmi
+ * (arch/x86/entry/entry_64.S).  Interrupt gate on IST2: the per-CPU NMI
+ * stack (NMI_STACKS in the arch floor, TSS IST2).  Only the parts that
+ * exist here are ported: no CR3 switch, no IBRS, no unwind hints.
  *
- * Why NOT the generic TRAP_STUB: an NMI is the one interrupt class that
- * (a) arrives regardless of IF — it is the only in-guest witness of a
- * CPU spinning with IRQs off (the OH boot wedge class REMOTE-BT could
- * never observe), and (b) can NEST — including inside its own handler
- * and inside the iretq that exits it. The generic stub ends in
- * trap_exit, which runs signal delivery, need-resched checks and
- * asm_schedule — ALL forbidden in NMI context (they take scheduler /
- * signal locks a nested NMI could deadlock on, and scheduling from NMI
- * would corrupt the preempt bookkeeping). So vector 2 gets its own
- * stub: same prologue discipline (R70 cld, GS pairing + bad-iret
- * repair + magic authenticity check), then a dedicated C handler
- * (x86_nmi_entry — debug/hardlockup.rs, lock-free by contract), then a
- * bare restore tail: pop + iretq, never touching signals/resched.
- * IF is restored from the frame's saved rflags by the iretq itself.
+ * Why the reference runs the handler on an IST stack and keeps nesting
+ * state in the stack itself — copied verbatim, because both properties
+ * are load-bearing:
  *
- * Nesting design (the reference's asm_exc_nmi cookie trick is NOT
- * needed here, and this is why): the reference runs its NMI handler on
- * a dedicated IST stack, where a nested NMI resets RSP to the IST top
- * and clobbers the outer handler's frame — the reentrancy window its
- * first_nmi/iret-cookie machinery exists to close. This stub runs the
- * handler on the CURRENT (interrupted) stack — kernel stack in kernel
- * mode, TSS rsp0 stack for user-origin entries — so a nested NMI
- * pushes its frame BELOW the outer handler's frames and nothing is
- * clobbered, at any nesting depth. The 80 KB kernel stacks (Kernel.toml)
- * vs the handler's ~hundreds-of-bytes depth make the depth concern
- * moot. Re-entrancy into the HANDLER is serialized by the
- * hardlockup.rs state itself (per-CPU latches; a nested entry only
- * bumps counters — no second printer can interleave). NMI latching
- * (blocked from handler entry until iretq) gives the same loss
- * semantics as the reference: at most one nested NMI is pended while
- * the handler runs, delivered after the outer iretq.
+ *  - An NMI can interrupt ANY code/stack state, including the syscall
+ *    entry window where ring 0 still runs on the user's RSP; a frame
+ *    pushed there is not survivable.  The IST stack is always valid.
+ *
+ *  - GS is not decided from CS.  paranoid_entry (below) reads the real
+ *    GS base and installs this CPU's kernel base; the exit restores
+ *    what it found.  An NMI landing between the CPU's ring switch and
+ *    the interrupted stub's own swapgs (kernel CS, user GS base) used
+ *    to fault on its first %gs-relative access, and the #PF stub then
+ *    re-entered the same window: an unbounded recursion that wrote
+ *    through 385 MiB of memory before it died.
+ *
+ *  - Nesting.  A nested NMI re-enters at the TOP of the IST stack and
+ *    would overwrite the outer NMI's frames.  The reference keeps an
+ *    "NMI executing" marker plus two copies of the interrupt frame in
+ *    the stack and makes a nested NMI redirect the outer NMI's return
+ *    to repeat_nmi instead of running the handler twice.
  * ============================================================================
  */
 .global stub_nmi
 .hidden stub_nmi
 stub_nmi:
-    cld                          /* R70: same DF discipline as TRAP_STUB */
-    pushq $0                     /* NMI pushes no error code -> orig_rax slot */
+    cld
+    /* Use %rdx as our temp variable throughout */
+    pushq %rdx
+
+    /*
+     * If %cs was not the kernel segment, then the NMI triggered in user
+     * space, which means it is definitely not nested.  (16(%rsp) is the
+     * interrupted CS: the frame sits eight bytes above the saved rdx.)
+     */
+    testb $3, 16(%rsp)
+    jz .Lnmi_from_kernel
+
+    /*
+     * NMI from user mode.  We need to run on the thread stack, but we
+     * can't go through the normal entry paths: NMIs are masked, and
+     * we don't want to enable interrupts, because then we'll end
+     * up in an awkward situation in which IRQs are on but NMIs
+     * are off.
+     *
+     * We also must not push anything to the stack before switching
+     * stacks lest we corrupt the "NMI executing" variable.
+     */
+    swapgs
+    movq %rsp, %rdx
+    movq %gs:PC_TSS_RSP0, %rsp    /* top of the current task's kernel stack */
+    pushq 5*8(%rdx)	/* pt_regs->ss */
+    pushq 4*8(%rdx)	/* pt_regs->rsp */
+    pushq 3*8(%rdx)	/* pt_regs->flags */
+    pushq 2*8(%rdx)	/* pt_regs->cs */
+    pushq 1*8(%rdx)	/* pt_regs->rip */
+    pushq $-1		/* pt_regs->orig_ax */
+    pushq (%rdx)	/* pt_regs->rdx (stashed on entry) */
+    pushq %rcx
+    pushq %rax
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id */
+    movq %rbp, %rdi              /* arg0: regs */
+    call x86_nmi_entry           /* debug/hardlockup.rs — NO locks */
+    /*
+     * Return back to user mode.  We must *not* do the normal exit
+     * work, because we don't want to enable interrupts.  .Lrestore_all's
+     * user half is the tail every user return takes (pops, swapgs, the
+     * iretq at user_iret_label): a fault on that iretq is repaired by
+     * the exception stubs' bad-iret path like any other user return.
+     * (RBP still holds the frame; .Lrestore_all reloads RSP from it.)
+     */
+    jmp .Lrestore_all
+
+.Lnmi_from_kernel:
+    /*
+     * Stack frame, from the top of this CPU's NMI stack downward:
+     * +---------------------------------------------------------+
+     * | original SS                                             |
+     * | original Return RSP                                     |
+     * | original RFLAGS                                         |
+     * | original CS                                             |
+     * | original RIP                                            |
+     * +---------------------------------------------------------+
+     * | temp storage for rdx                                    |
+     * +---------------------------------------------------------+
+     * | "NMI executing" variable                                |
+     * +---------------------------------------------------------+
+     * | iret SS          |  Copied from "outermost" frame        |
+     * | iret Return RSP  |  on each loop iteration; overwritten  |
+     * | iret RFLAGS      |  by a nested NMI to force another     |
+     * | iret CS          |  iteration if needed.                 |
+     * | iret RIP         |                                       |
+     * +---------------------------------------------------------+
+     * | outermost SS          |  initialized in first_nmi;       |
+     * | outermost Return RSP  |  will not be changed before      |
+     * | outermost RFLAGS      |  NMI processing is done.         |
+     * | outermost CS          |  Copied to "iret" frame on each  |
+     * | outermost RIP         |  iteration.                      |
+     * +---------------------------------------------------------+
+     * | pt_regs                                                 |
+     * +---------------------------------------------------------+
+     *
+     * The "original" frame is used by hardware.  Before re-enabling
+     * NMIs, we need to be done with it, and we need to leave enough
+     * space for the asm code here.
+     *
+     * We return by executing IRET while RSP points to the "iret" frame.
+     * That will either return for real or it will loop back into NMI
+     * processing.
+     *
+     * The "outermost" frame is copied to the "iret" frame on each
+     * iteration of the loop, so each iteration starts with the "iret"
+     * frame pointing to the final return target.
+     */
+
+    /*
+     * Determine whether we're a nested NMI.
+     *
+     * If we interrupted kernel code between repeat_nmi and
+     * end_repeat_nmi, then we are a nested NMI.  We must not
+     * modify the "iret" frame because it's being written by
+     * the outer NMI.  That's okay; the outer NMI handler is
+     * about to about to call x86_nmi_entry() anyway, so we can just
+     * resume the outer NMI.
+     */
+    movq $.Lrepeat_nmi, %rdx
+    cmpq 8(%rsp), %rdx
+    ja 1f
+    movq $.Lend_repeat_nmi, %rdx
+    cmpq 8(%rsp), %rdx
+    ja .Lnested_nmi_out
+1:
+    /*
+     * Now check "NMI executing".  If it's set, then we're nested.
+     * This will not detect if we interrupted an outer NMI just
+     * before IRET.
+     */
+    cmpl $1, -8(%rsp)
+    je .Lnested_nmi
+
+    /*
+     * Now test if the previous stack was an NMI stack.  This covers
+     * the case where we interrupt an outer NMI after it clears
+     * "NMI executing" but before IRET.  We need to be careful, though:
+     * there is one case in which RSP could point to the NMI stack
+     * despite there being no NMI active: naughty userspace controls
+     * RSP at the very beginning of the SYSCALL targets.  We can
+     * pull a fast one on naughty userspace, though: we program
+     * SYSCALL to mask DF, so userspace cannot cause DF to be set
+     * if it controls the kernel's RSP.  We set DF before we clear
+     * "NMI executing".
+     */
+    lea 6*8(%rsp), %rdx
+    /* Compare the NMI stack (rdx) with the stack we came from (4*8(%rsp)) */
+    cmpq %rdx, 4*8(%rsp)
+    /* If the stack pointer is above the NMI stack, this is a normal NMI */
+    ja .Lfirst_nmi
+
+    subq $NMI_IST_SIZE, %rdx
+    cmpq %rdx, 4*8(%rsp)
+    /* If it is below the NMI stack, it is a normal NMI */
+    jb .Lfirst_nmi
+
+    /* Ah, it is within the NMI stack. */
+
+    testb $(X86_EFLAGS_DF >> 8), (3*8 + 1)(%rsp)
+    jz .Lfirst_nmi	/* RSP was user controlled. */
+
+    /* This is a nested NMI. */
+
+.Lnested_nmi:
+    /*
+     * Modify the "iret" frame to point to repeat_nmi, forcing another
+     * iteration of NMI handling.
+     */
+    subq $8, %rsp
+    leaq -10*8(%rsp), %rdx
+    pushq $__KERNEL_DS
+    pushq %rdx
+    pushfq
+    pushq $__KERNEL_CS
+    pushq $.Lrepeat_nmi
+
+    /* Put stack back */
+    addq $(6*8), %rsp
+
+.Lnested_nmi_out:
+    popq %rdx
+
+    /* We are returning to kernel mode, so this cannot result in a fault. */
+    iretq
+
+.Lfirst_nmi:
+    /* Restore rdx. */
+    movq (%rsp), %rdx
+
+    /* Make room for "NMI executing". */
+    pushq $0
+
+    /* Leave room for the "iret" frame */
+    subq $(5*8), %rsp
+
+    /* Copy the "original" frame to the "outermost" frame */
+    .rept 5
+    pushq 11*8(%rsp)
+    .endr
+
+    /* Everything up to here is safe from nested NMIs */
+
+.Lrepeat_nmi:
+    /*
+     * If there was a nested NMI, the first NMI's iret will return
+     * here. But NMIs are still enabled and we can take another
+     * nested NMI. The nested NMI checks the interrupted RIP to see
+     * if it is between repeat_nmi and end_repeat_nmi, and if so
+     * it will just return, as we are about to repeat an NMI anyway.
+     * This makes it safe to copy to the stack frame that a nested
+     * NMI will update.
+     *
+     * RSP is pointing to "outermost RIP".  gsbase is unknown, but, if
+     * we're repeating an NMI, gsbase has the same value that it had on
+     * the first iteration.  paranoid_entry will load the kernel
+     * gsbase if needed before we call x86_nmi_entry().  "NMI executing"
+     * is zero.
+     */
+    movq $1, 10*8(%rsp)		/* Set "NMI executing". */
+
+    /*
+     * Copy the "outermost" frame to the "iret" frame.  NMIs that nest
+     * here must not modify the "iret" frame while we're writing to
+     * it or it will end up containing garbage.
+     */
+    addq $(10*8), %rsp
+    .rept 5
+    pushq -6*8(%rsp)
+    .endr
+    subq $(5*8), %rsp
+.Lend_repeat_nmi:
+    /*
+     * Everything below this point can be preempted by a nested NMI.
+     * If this happens, then the inner NMI will change the "iret"
+     * frame to point back to repeat_nmi.
+     */
+    pushq $-1				/* ORIG_RAX: no syscall to restart */
     pushq %rdi
     pushq %rsi
     pushq %rdx
@@ -391,49 +630,27 @@ stub_nmi:
     pushq %r14
     pushq %r15
     movq %rsp, %rbp
-    andq $-16, %rsp              /* SysV: RSP 16-aligned at the call */
-    testb $3, PT_CS(%rbp)
-    jz 8f
-    swapgs                       /* came from user: GS -> percpu       */
-    jmp 9f
-8:  /* Bad-iret repair — same window, same overlay as TRAP_STUB's
-     * kernel-origin arm: an NMI landing exactly on trap_exit's iretq
-     * (after that path already swapgs'ed to the USER base) enters with
-     * CS=0x08 and a USER GS base. Run on the user base is the scribble
-     * engine; repair by swapping back and overlaying the pending user
-     * words so the pairing stays balanced (see TRAP_STUB for the full
-     * SCRIBBLE2 story). */
-    cmpq $user_iret_label, PT_RIP(%rbp)
-    jne 9f
-    swapgs
-    movq PT_RIP+0x28(%rbp), %rax
-    movq %rax, PT_RIP(%rbp)
-    movq PT_CS+0x28(%rbp), %rax
-    movq %rax, PT_CS(%rbp)
-    movq PT_RFLAGS+0x28(%rbp), %rax
-    movq %rax, PT_RFLAGS(%rbp)
-    movq PT_RSP+0x28(%rbp), %rax
-    movq %rax, PT_RSP(%rbp)
-    movq PT_SS+0x28(%rbp), %rax
-    movq %rax, PT_SS(%rbp)
-9:  /* GS-base authenticity check (SCRIBBLE2) — identical to TRAP_STUB:
-     * a wrong base cannot match the PerCpu magic's high dword. */
-    movl %gs:PC_MAGIC_HI, %esi
-    cmpl $PC_MAGIC_PATTERN, %esi
-    je 7f
-    swapgs
-7:  movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id                       */
-    movq %rbp, %rdi              /* arg0: regs (the NMI frame)         */
-    call x86_nmi_entry           /* debug/hardlockup.rs — NO locks     */
-    movq %rbp, %rsp              /* unwind to the exact frame          */
-    /* NMI exit tail: no signal delivery, no resched, no frame
-     * validation — restore + iretq. Pairing rule (mirror of
-     * trap_exit's): swapgs ONLY on the user-return path, immediately
-     * before the iretq. IF comes back from the saved rflags. */
-    testb $3, PT_CS(%rsp)
-    jz 2f
-    swapgs
-2:  popq %r15
+    andq $-16, %rsp
+    /*
+     * Use paranoid_entry to handle SWAPGS, but no need to use paranoid_exit
+     * as we should not be calling schedule in NMI context.
+     * Even with normal interrupts enabled. An NMI should not be
+     * setting NEED_RESCHED or anything that normal interrupts and
+     * exceptions might do.
+     */
+    call paranoid_entry
+    movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id */
+    movq %rbp, %rdi              /* arg0: regs */
+    call x86_nmi_entry           /* debug/hardlockup.rs — NO locks */
+    /*
+     * paranoid_entry stored the GSBASE-related information in R/EBX;
+     * x86_nmi_entry is a C entry, so RBX is callee-saved.  If FSGSBASE
+     * is enabled, restore the saved GSBASE value unconditionally,
+     * otherwise take the conditional SWAPGS path.
+     */
+    call paranoid_exit
+    movq %rbp, %rsp
+    popq %r15
     popq %r14
     popq %r13
     popq %r12
@@ -448,8 +665,214 @@ stub_nmi:
     popq %rdx
     popq %rsi
     popq %rdi
-    addq $8, %rsp                /* skip orig_rax slot */
+    /*
+     * Skip orig_ax and the "outermost" frame to point RSP at the "iret"
+     * frame.
+     */
+    addq $6*8, %rsp
+    /*
+     * Clear "NMI executing".  Set DF first so that we can easily
+     * distinguish the remaining code between here and IRET from
+     * the SYSCALL entry and exit paths.
+     *
+     * We arguably should just inspect RIP instead, but I (Andy) wrote
+     * this code when I had the misapprehension that Xen PV supported
+     * NMIs, and Xen PV would break that approach.
+     */
+    std
+    movq $0, 5*8(%rsp)		/* clear "NMI executing" */
+    /*
+     * iretq reads the "iret" frame and exits the NMI stack in a
+     * single instruction.  We are returning to kernel mode, so this
+     * cannot result in a fault.  Similarly, we don't need to worry
+     * about espfix64 on the way back to kernel mode.
+     */
     iretq
+
+/* ============================================================================
+ * paranoid_entry / paranoid_exit — the GS part of the reference's pair
+ * (arch/x86/entry/entry_64.S), as called subroutines.  Used by the
+ * entries that can interrupt ANY code/stack state (NMI, #DB, #MC), where
+ * CS does not tell whether the kernel or the user GS base is active: the
+ * window between the CPU's ring switch and the interrupted stub's own
+ * swapgs, and the tail of a user return after its swapgs.
+ *
+ * On entry the caller has saved the GPRs (RBX, RAX, RCX, RDX are scratch
+ * here) and aligned RSP.  On return this CPU's kernel GS base is
+ * installed, and RBX carries what paranoid_exit needs, depending on the
+ * availability of the FSGSBASE instructions:
+ *
+ * CR4.FSGSBASE  RBX
+ *     clear     0 -> SWAPGS on exit
+ *               1 -> no SWAPGS on exit
+ *     set       GS base found at entry, restored with WRGSBASE on exit
+ *
+ * Handling GSBASE depends on the availability of FSGSBASE.
+ *
+ * Without FSGSBASE the kernel enforces that negative GSBASE
+ * values indicate kernel GSBASE. With FSGSBASE no assumptions
+ * can be made about the GSBASE value when entering from user
+ * space.
+ *
+ * The reference selects the two forms with a static ALTERNATIVE keyed
+ * on X86_FEATURE_FSGSBASE; the feature is armed by setting
+ * CR4.FSGSBASE, so reading that CR4 bit is the same selection.
+ * ============================================================================
+ */
+.hidden paranoid_entry
+paranoid_entry:
+    movq %cr4, %rax
+    testl $(1 << CR4_FSGSBASE), %eax
+    jz .Lparanoid_entry_checkgs
+
+    /*
+     * Read the current GSBASE and store it in %rbx unconditionally,
+     * retrieve and set the current CPUs kernel GSBASE. The stored value
+     * has to be restored in paranoid_exit unconditionally.
+     *
+     * The unconditional write to GS base below ensures that no subsequent
+     * loads based on a mispredicted GS base can happen, therefore no LFENCE
+     * is needed here.
+     */
+    rdgsbase %rbx
+    /* GET_PERCPU_BASE: the CPU number from the per-CPU GDT entry's
+     * limit, then this CPU's kernel GS base from the offset table. */
+    movq $__CPUNODE_SEG, %rax
+    lsl %rax, %rax
+    andl $VDSO_CPUNODE_MASK, %eax
+    leaq x86_per_cpu_offset(%rip), %rdx
+    movq (%rdx,%rax,8), %rax
+    wrgsbase %rax
+    jmp .Lparanoid_gsbase_done
+
+.Lparanoid_entry_checkgs:
+    /* EBX = 1 -> kernel GSBASE active, no restore required */
+    movl $1, %ebx
+
+    /*
+     * The kernel-enforced convention is a negative GSBASE indicates
+     * a kernel value. No SWAPGS needed on entry and exit.
+     */
+    movl $MSR_GS_BASE, %ecx
+    rdmsr
+    testl %edx, %edx
+    js .Lparanoid_kernel_gsbase
+
+    /* EBX = 0 -> SWAPGS required on exit */
+    xorl %ebx, %ebx
+    swapgs
+.Lparanoid_kernel_gsbase:
+    /*
+     * FENCE_SWAPGS_KERNEL_ENTRY: prevent the swapgs from getting
+     * speculatively skipped when coming from user space.  The
+     * reference patches the LFENCE in only on the CPUs that need it
+     * (X86_FEATURE_FENCE_SWAPGS_KERNEL); this is a cold path, so the
+     * fence is unconditional here.
+     */
+    lfence
+.Lparanoid_gsbase_done:
+    ret
+
+/*
+ * "Paranoid" exit path.  This is invoked only on return from NMI, #DB
+ * and #MC that came from kernel space.
+ *
+ * We may be returning to very strange contexts (e.g. very early
+ * in syscall entry), so checking for preemption here would
+ * be complicated.  Fortunately, there's no good reason to try
+ * to handle preemption here.
+ *
+ * R/EBX contains the GSBASE related information left by paranoid_entry
+ * (see above).
+ */
+.hidden paranoid_exit
+paranoid_exit:
+    /* Handle the two GSBASE cases */
+    movq %cr4, %rax
+    testl $(1 << CR4_FSGSBASE), %eax
+    jz .Lparanoid_exit_checkgs
+
+    /* With FSGSBASE enabled, unconditionally restore GSBASE */
+    wrgsbase %rbx
+    ret
+
+.Lparanoid_exit_checkgs:
+    /* On non-FSGSBASE systems, conditionally do SWAPGS */
+    testl %ebx, %ebx
+    jnz 1f
+
+    /* We are returning to a context with user GSBASE */
+    swapgs
+1:  ret
+
+/* ============================================================================
+ * #DB (vector 3) and #MC (vector 18) — a port of the reference's
+ * idtentry_mce_db (arch/x86/entry/entry_64.S), minus the IST stack: the
+ * reference gives both vectors IST stacks because they "can hit any
+ * random state"; here they run on the interrupted stack (every #DB/#MC
+ * source in this kernel fires from kernel or user code that has a valid
+ * kernel stack), and only the GS handling is copied:
+ *
+ * If the entry comes from user space it uses the normal entry path
+ * including the return to user space work and preemption checks on
+ * exit.
+ *
+ * If hits in kernel mode then it needs to go through the paranoid
+ * entry as the exception can hit any random state. No preemption
+ * check on exit to keep the paranoid path simple.
+ * ============================================================================
+ */
+.macro PARANOID_STUB vec
+.global stub_\vec
+.hidden stub_\vec
+stub_\vec:
+    cld
+    pushq $-1
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rax
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    /*
+     * If the entry is from userspace, treat it as a normal entry.
+     */
+    testb $3, PT_CS(%rbp)
+    jz .Lparanoid_kernel_\vec
+    swapgs
+    movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id */
+    movq $\vec, %rdx             /* arg2: vector */
+    movq %rbp, %rdi              /* arg0: regs */
+    call trap_handler
+    movq %rbp, %rsp
+    jmp trap_exit
+
+    /* paranoid_entry returns GS information for paranoid_exit in EBX. */
+.Lparanoid_kernel_\vec:
+    call paranoid_entry
+    movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id */
+    movq $\vec, %rdx             /* arg2: vector */
+    movq %rbp, %rdi              /* arg0: regs */
+    call trap_handler
+    call paranoid_exit
+    movq %rbp, %rsp
+    /* restore_regs_and_return_to_kernel */
+    jmp .Lrestore_kernel_tail
+.endm
+
+PARANOID_STUB 3
+PARANOID_STUB 18
 
 /* ============================================================================
  * Double fault (#DF, vector 8) — IST1
