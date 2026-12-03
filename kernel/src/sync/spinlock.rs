@@ -432,6 +432,36 @@ impl RawSpinlock {
             crate::console::uart_putc_raw(c);
         }
 
+        // Reference trigger_single_cpu_backtrace discipline (RCU stall /
+        // hung task): the holder CPU is IN the lock word (owner = cpu+1,
+        // grq-source-fix encoding — every RawSpinlock carries it).  Give
+        // the holder an NMI so IT prints its own interrupted registers
+        // and frame chain; a maskable IPI cannot reach a holder spinning
+        // with IF=0, and scraping its stack from here only reads residue
+        // from earlier stack epochs.  Rate-limited once per 30 s: the
+        // spin watchdog re-fires this warn about once a second while a
+        // wedge lasts (662 reports in one OH boot), and the flood was
+        // what pushed the holder's own backtrace into the UART drop
+        // window.  Process-tree-lock wedge, round uisearch/round3:
+        // holder cpu2 unnamed while sys_wait4 / deferred_exit_pid /
+        // thread_group_join / kill_other_threads stacked 662 reports.
+        #[cfg(feature = "x86_64")]
+        {
+            static LAST_HOLDER_BT_JIF: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let now_j = crate::drivers::timer::get_jiffies();
+            let prev_j = LAST_HOLDER_BT_JIF.load(Ordering::Acquire);
+            if lw != 0
+                && (lw as usize) <= crate::config::MAX_CPUS
+                && now_j.wrapping_sub(prev_j) >= 30 * crate::config::KERNEL_HZ as u64
+                && LAST_HOLDER_BT_JIF
+                    .compare_exchange(prev_j, now_j, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(lw as usize - 1);
+            }
+        }
+
         // Holder identity: owner = hart+1 (0 = free / mid-handoff).
         // oh-crash 91st extension (the meltdown holder hunt): the owner
         // CPU's current task (pid/comm), the heap allocation CONTAINING
