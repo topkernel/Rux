@@ -4073,30 +4073,69 @@ fn __schedule() {
     crate::bug_on!(prev.is_null());
     let tp: *mut Task = crate::arch::cpu::get_thread_id() as *mut Task;
     if !tp.is_null() && tp != prev {
-        // BUG line: both identities, and which slots name the hardware one.
-        let tp_pid = if kernel_task_ptr_range_ok(tp as *const u8) {
-            crate::sched::edges::task_shared(tp).pid()
-        } else {
-            TASK_POISON
-        };
-        r56_print_pid(b"\nBUG: __schedule: current slot and tp differ cpu=", cpu_id as u32, b" slot=0x");
-        r56_print_hex(prev as usize as u64);
-        r56_print_pid(b"(pid ", crate::sched::edges::task_shared(prev).pid(), b") tp=0x");
-        r56_print_hex(tp as usize as u64);
-        r56_print_pid(b"(pid ", tp_pid, b") tp is idle task of cpu ");
+        // BUG line: both identities, which slots name the hardware one, and
+        // which of the two kernel stacks is executing (the live sp).
+        let msg = |m: &[u8]| r56_print_msg(m);
+        let dec = |v: u32| r56_print_pid(b"", v, b"");
+        let hx = |v: u64| r56_print_hex(v);
+        let range_ok = |t: *mut Task| kernel_task_ptr_range_ok(t as *const u8);
+        let tp_pid = if range_ok(tp) { crate::sched::edges::task_shared(tp).pid() } else { TASK_POISON };
+        let prev_t = crate::sched::edges::task_shared(prev);
+        msg(b"\nBUG: __schedule: current slot and tp differ cpu=");
+        dec(cpu_id as u32);
+        msg(b" sp=0x");
+        hx(crate::sched::edges::idle_guard_sp() as u64);
+        msg(b"\n  slot: task=0x");
+        hx(prev as usize as u64);
+        msg(b" pid=");
+        dec(prev_t.pid());
+        msg(b" stack=0x");
+        hx(prev_t.get_kernel_stack().map_or(0, |p| p as usize as u64));
+        msg(b"..0x");
+        hx(prev_t.get_kernel_stack().map_or(0, |p| p as usize as u64 - crate::config::KERNEL_STACK_SIZE as u64));
+        msg(b" saved_sp=0x");
+        hx(prev_t.thread().sp as u64);
+        msg(b" state=0x");
+        hx(prev_t.state().bits() as u64);
+        msg(b" qword=0x");
+        hx(crate::sched::edges::task_ownership_qword(prev));
+        msg(b" linked=");
+        dec(grq_diag_cfs_linked(prev).map_or(2, |l| l as u32));
+        msg(b"\n  tp: task=0x");
+        hx(tp as usize as u64);
+        msg(b" pid=");
+        dec(tp_pid);
+        if range_ok(tp) {
+            let t = crate::sched::edges::task_shared(tp);
+            msg(b" ti_cpu=");
+            dec(t.ti_cpu() as u32);
+            msg(b" stack=0x");
+            hx(t.get_kernel_stack().map_or(0, |p| p as usize as u64));
+            msg(b"..0x");
+            hx(t.get_kernel_stack().map_or(0, |p| p as usize as u64 - crate::config::KERNEL_STACK_SIZE as u64));
+            msg(b" saved_sp=0x");
+            hx(t.thread().sp as u64);
+            msg(b" state=0x");
+            hx(t.state().bits() as u64);
+        }
         let mut idle_of = -1i32;
         for c in 0..MAX_CPUS {
             if crate::sched::edges::idle_task_ptr(c) == tp {
                 idle_of = c as i32;
             }
         }
-        r56_print_pid(b"", idle_of as u32, b"; slots naming tp:");
+        msg(b"\n  tp is idle task of cpu ");
+        dec(idle_of as u32);
+        msg(b"; slots naming tp:");
         for c in 0..MAX_CPUS {
             if cpu_state(c).current == tp {
-                r56_print_pid(b" cpu=", c as u32, b"");
+                msg(b" cpu=");
+                dec(c as u32);
             }
         }
-        r56_print_pid(b"; slot idle-marked=", (grq().idle_cpus.load(core::sync::atomic::Ordering::Acquire) >> cpu_id) as u32 & 1, b"\n");
+        msg(b"; idle mask=0x");
+        hx(grq().idle_cpus.load(core::sync::atomic::Ordering::Acquire) as u64);
+        msg(b"\n");
         crate::bug!();
     }
 
