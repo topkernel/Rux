@@ -1358,7 +1358,18 @@ pub fn init_secondary() {
 
     reg_write(XAPIC_SVR, X2APIC_SVR, SPURIOUS_VECTOR | 0x100);
     reg_write(XAPIC_TPR, X2APIC_TPR, 0);
-    reg_write(XAPIC_LVT_LINT0, X2APIC_LVT_LINT0, LVT_EXTINT);
+    // Only the BSP takes the 8259's INT on LINT0 (the reference's
+    // setup_local_APIC: every cpu other than cpu 0 gets
+    // APIC_DM_EXTINT | APIC_LVT_MASKED). An AP with LINT0 unmasked
+    // accepts the same PIC interrupt as the BSP: two cpus then race
+    // the INTA, both run the line's handler, and one cpu's EOI clears
+    // the ISR bit the other has just claimed, so the second entry finds
+    // no in-service line, never runs the handler, and the device's
+    // level never produces another edge. On 2026-12-03 that killed the
+    // serial console on three Ubuntu boots while a file was pasted
+    // (KVM trace: vCPU0 EOI at +3 us after vCPU6's INTA of IRQ4; UART
+    // FIFO stayed full, line high, no further interrupt).
+    reg_write(XAPIC_LVT_LINT0, X2APIC_LVT_LINT0, LVT_EXTINT | LVT_MASKED);
     reg_write(XAPIC_LVT_LINT1, X2APIC_LVT_LINT1, LVT_MASKED);
 
     timer_start();
