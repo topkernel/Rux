@@ -555,6 +555,17 @@ pub fn init_irq() {
 #[cfg(feature = "x86_64")]
 pub fn init_irq() {
     fn uart4_irq_line() {
+        // serial8250_default_handle_irq shape: read IIR first and return
+        // on "no interrupt pending" instead of polling LSR.DR, so a spurious
+        // or late line assertion costs one port read and never touches RBR.
+        // (Reading IIR does NOT clear the FIFO character-timeout
+        // indication, only an RBR read does, and it is not what fixed the
+        // console going deaf: that was two cpus racing the 8259 INTA, see
+        // the LINT0 comment in apic::init_secondary.)
+        let iir = read_reg(COM1_BASE, UART_IIR);
+        if iir & 0x01 != 0 {
+            return;
+        }
         let mut received = 0usize;
         while read_reg(COM1_BASE, UART_LSR) & LSR_DR != 0 {
             // SAFETY: COM1 RBR read consumes the byte; the handler owns
