@@ -2085,8 +2085,15 @@ impl CfsRunQueue {
                     // told from a mark that stays; a mark that stays is a
                     // BUG. It used to be reset here after a 50-jiffy
                     // orphan watch (STALE-CLAIM-RESET / STALE-ONCPU-RESET).
+                    // The refusal above and this re-read straddle the
+                    // switch-out release on the owning CPU: a task that
+                    // was {on_cpu, claim} at the first load can read
+                    // {0, -1} here, released and pickable from the next
+                    // pass on. That is not an ownership mark.
+                    const RELEASED_QWORD: u64 = 0xffff_ffff_0000_0000;
                     let owner_live = crate::sched::sched::pick_owner_live(task);
                     if !owner_live
+                        && whole_qword != RELEASED_QWORD
                         && crate::sched::edges::task_ownership_qword(task) == whole_qword
                     {
                         use crate::sched::sched::{r56_print_hex, r56_print_pid};
