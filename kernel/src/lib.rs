@@ -597,6 +597,13 @@ pub fn rust_main_tail() -> ! {
         arch::mm::setup_device_mappings();
         print_status("mm", "device mappings created", true);
 
+        // Task kernel stacks with guard pages (the reference's
+        // CONFIG_VMAP_STACK shape; mm/vmap_stack.rs, x86_64; no-op
+        // elsewhere). MUST run before the first fork: the arena's PML4
+        // slot installed here is shared into every address space copied
+        // after it, so guarded stacks are reachable under every CR3.
+        mm::vmap_stack::init_arena();
+
         // x86_64: bring up the HPET clocksource before any timekeeper
         // consumer (RTC epoch read below, vDSO page, printk stamps) so
         // the whole boot runs on the exact virtual-clock timebase.

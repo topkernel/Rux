@@ -10765,7 +10765,14 @@ pub mod x86_64 {
                 // STACKFREE-LIVE-RSP0). Accept the boot-stack range explicitly.
                 let (bs_lo, bs_hi) = crate::arch::x86_64::smp::ap_boot_stacks_range();
                 let static_boot_stack = (top as usize) >= bs_lo && (top as usize) < bs_hi;
-                if !static_boot_stack || top & 0xF != 0 {
+                // P3 (stack-align): guarded vmap stacks (mm/vmap_stack.rs)
+                // live in the kernel-VA arena — outside the heap bounds by
+                // construction, a legitimate rsp0 class alongside the boot
+                // stacks. Arena tops are page-aligned, so the alignment
+                // rule holds.
+                let (va_lo, va_hi) = crate::mm::vmap_stack::arena_range();
+                let vmap_stack_top = (top as usize) >= va_lo && (top as usize) < va_hi;
+                if !(static_boot_stack || vmap_stack_top) || top & 0xF != 0 {
                     // Raw-uart bounded report (the old print was putchar_no_lock —
                     // blind on release builds; the campaign's sixth blind printer):
                     // a genuinely out-of-range top is corruption-class evidence.
