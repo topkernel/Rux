@@ -501,10 +501,22 @@ pub fn get_timer_state(id: u64) -> Option<(u64, u64)> {
 
 /// Timer softirq handler.
 ///
-/// Called from `__do_softirq()` when Hrtimer softirq is raised.
-/// Advances the wheel, collects due expiries (typed tokens), and
-/// delivers outside the lock. Periodic timers are re-armed
-/// automatically (same id, re-routed in place).
+/// Called from `__do_softirq()` when the Hrtimer softirq is raised.
+/// Advances the wheel, collects due expiries (typed tokens) and delivers
+/// outside the lock; periodic timers are re-armed automatically (same id,
+/// re-routed in place). That is the whole of it — the reference's
+/// `run_timer_softirq` (kernel/time/timer.c) is likewise nothing but
+/// `__run_timers` on the local bases.
+///
+/// No diagnostics run here. A 1 Hz "heartbeat" used to live in this
+/// handler: nine census/audit passes, two timer-table snapshots and an
+/// unconditional walk of every task (bucket at a time, IRQs off, reading
+/// each task's kernel stack). A timer softirq is the wrong place for any
+/// of that — it runs on every CPU every tick with preemption off — and its
+/// walk of the PID hash is where a corrupted chain finally surfaced, as
+/// three CPUs faulting on freed task storage inside one tick. Invariants
+/// are now checked where the structures are used, and a violated one
+/// panics there.
 pub fn timer_softirq_handler(_nr: usize) {
     let current = timer::get_jiffies();
     let last = LAST_TICK.load(Ordering::Relaxed);
@@ -513,384 +525,6 @@ pub fn timer_softirq_handler(_nr: usize) {
     // at a sub-jiffy deadline re-runs this scan even in the same jiffy.
     let now_time = crate::drivers::timer::read_time();
     let hres_due = HRES_NEXT.load(Ordering::Acquire) <= now_time;
-
-    // Wakewatch forensics: stamp this CPU's Hrtimer-softirq entry
-    // unconditionally (even a deduped no-op run proves the vector is
-    // being serviced), then run the 1 Hz heartbeat + stall watchdog.
-    {
-        let cpu = crate::arch::cpu_id() as usize;
-        if cpu < crate::config::MAX_CPUS {
-            WW_HRES_LAST[cpu].store(now_time, Ordering::Release);
-            WW_HRES_N[cpu].fetch_add(1, Ordering::Relaxed);
-        }
-        // Stall watchdog: a CPU whose last Hrtimer run aged past 1 s
-        // while the machine is up is timer-starved (IRQ-off windows or
-        // softirq overflow with a starved ksoftirqd). One print per
-        // episode start, rate-gated globally.
-        //
-        // UART perf gate (2026-10-20): the report now also carries the
-        // stalled CPU's timer-IRQ arrival age and its current task
-        // (pid/preempt_count/RIP). tick_age ≈ softirq age ⇒ that CPU's
-        // timer IRQs stopped arriving too ⇒ a long IF=0 window (UART
-        // THRE poll under the console lock was the convicted producer).
-        // tick_age small but softirq age large ⇒ IRQs arrived and the
-        // dispatch was skipped (in_softirq deferral to a starved
-        // ksoftirqd, or stuck SOFTIRQ_IN_PROGRESS).
-        for c in 0..crate::config::MAX_CPUS {
-            let l = WW_HRES_LAST[c].load(Ordering::Acquire);
-            if l != 0 && now_time.saturating_sub(l) > crate::config::TIMER_CLOCK_FREQ_HZ {
-                if ww_latefire_budget_ok() {
-                    let tick_age_ms = ww_tick_age_ms(c);
-                    let (pid, pc, rip) = crate::sched::sched::ww_stalled_cpu_state(c);
-                    // sc167 storm gate: a USER-space rip means the stalled
-                    // CPU was running userspace with IRQs enabled — the
-                    // tick simply stopped ARRIVING (KVM hrtimer delay under
-                    // host load; 2477 of sc166's 2503 STALL lines were this
-                    // family). It is not a Rux IF=0 window; printing it
-                    // burns a direct-console line with IF=0 and feeds the
-                    // storm. Only report stalls whose current context is
-                    // kernel text.
-                    let (klo, khi) = crate::sched::sched::kernel_text_window();
-                    if rip >= klo && rip < khi {
-                        crate::pr_err!(
-                            "WW: TIMER-SOFTIRQ-STALL cpu={} age={}ms tick_age={}ms n={} pid={} pc={:#x} rip={:#x}",
-                            c,
-                            (now_time.saturating_sub(l)) * 1000
-                                / crate::config::TIMER_CLOCK_FREQ_HZ,
-                            tick_age_ms,
-                            WW_HRES_N[c].load(Ordering::Relaxed),
-                            pid,
-                            pc,
-                            rip
-                        );
-                    }
-                }
-            }
-        }
-        // 1 Hz heartbeat (100 jiffies at HZ=100).
-        let hb_last = WW_LAST_HEARTBEAT.load(Ordering::Relaxed);
-        if current.wrapping_sub(hb_last) >= 100 && WW_LAST_HEARTBEAT
-            .compare_exchange(hb_last, current, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            // Hunt instrument (serial-noise policy): the WW/WW2/WW3 census
-            // lines print only on rux:wwcensus (retired dfx=wwcensus) boots; ordinary boots keep
-            // a clean serial prompt.
-            if crate::trace::EVENT_WWCENSUS.armed() {
-                ww_heartbeat(now_time);
-            }
-            // leg-27: in-flight binder txn hang audit (rux:txnhunt (retired dfx=txnhunt),
-            // self-gated + rate-capped inside). Runs on the same ~1 Hz
-            // heartbeat slot; zero cost when off.
-            crate::ipc::binder::txn_hang_audit();
-            // holder-chain lane (rux:txnhunt (retired dfx=txnhunt), same switch): BWR-park
-            // audit — every binder thread with a transaction stack (or
-            // an anomalous ioctl park) gets one line naming its CURRENT
-            // syscall + the decoded write sub-command of the BWR it is
-            // parked in; the FFRT mutex holders parked inside a binder
-            // ioctl (the futex-census blind spot) surface here.
-            crate::ipc::binder::bwr_park_audit();
-            // leg-30B: AMS46 node/proc census (rux:ams46 (retired dfx=ams46), self-gated +
-            // rate-capped inside) — the Gate-1 delivery adjudication
-            // backdrop for the accountmgr->AMS StartUser oneway.
-            crate::ipc::binder::ams46_audit();
-            // 17th successor: futex-stuck census (rux:fuxstuck (retired dfx=fuxstuck), self-gated
-            // + rate-capped inside) — per-condvar producer-starvation
-            // adjudication for the OH post-creation stall web.
-            crate::sync::futex::futex_stuck_census();
-            // 53rd (52nd §6a): early-cadence S-state sleep snapshot
-            // (rux:sleepsnap (retired dfx=sleepsnap) inside): every ~5 s for the first minute, so
-            // a 7.4 s park (hilogd main) is captured with its parked
-            // kernel stack while the boot is still young; the khungtaskd
-            // 60 s cadence continues afterward.
-            crate::debug::taskdump::sleep_snapshot_early();
-            // 69th (105-family hunt): pid=1 RUNNING-spin watch (rux:
-            // pid1spin, self-gated + rate-capped inside) — init going
-            // 100%-CPU silent is the sole remaining 105 cause; this
-            // names the spin site via the kernel-entry frame.
-            crate::debug::taskdump::pid1spin_audit();
-            // 99th (§87.8 wait4/SIGCHLD wakeup-loss hunt): wait4-park
-            // census — self-gated 1 Hz + anomaly-gated inside (zero
-            // serial on healthy boots); a parked waiter with a reapable
-            // zombie child prints the full wake-chain verdict line.
-            crate::process::exit::wait4_park_audit();
-            // stress-port SP-5: direct-reclaim gate census — names the
-            // holder's phase/wait-site when the gate has been held >=2 s
-            // (self-gated: one atomic load when the gate is free; zero
-            // serial on standard boots).
-            crate::mm::page_alloc::reclaim_gate_census();
-            // stress-port SP-7: per-page swap skip-reason census — one
-            // line per second ONLY while anon reclaim is being exercised
-            // (self-gated on census deltas; zero serial otherwise).
-            crate::mm::vmscan::vscan_heartbeat();
-            // stress-port r9 (kill10 face-1 handoff): overdue-wheel
-            // anomaly — an entry still IN the wheel more than 2 s past
-            // its deadline is a wheel-side loss (the delivery-loss face
-            // leaves the wheel EMPTY while the waiter stays parked;
-            // absence + a parked waiter is the other branch). Anomaly-
-            // gated unconditional print (ticktrap precedent), globally
-            // rate-capped at 1/s, max 4 entries per heartbeat.
-            {
-                let snaps = snapshot_timers();
-                let mut budget = if ww_latefire_budget_ok() { 4u32 } else { 0u32 };
-                for t in snaps.iter() {
-                    let overdue_ticks = if t.expires_time != 0 {
-                        now_time.saturating_sub(t.expires_time)
-                    } else {
-                        // jiffy-only entry: compare at the jiffy grid
-                        current
-                            .saturating_sub(t.expires)
-                            .saturating_mul(crate::config::TIMER_CLOCK_FREQ_HZ
-                                / crate::config::KERNEL_HZ as u64)
-                    };
-                    if overdue_ticks > 2 * crate::config::TIMER_CLOCK_FREQ_HZ && budget > 0 {
-                        budget -= 1;
-                        crate::pr_err!(
-                            "HRES-OVERDUE id={:#x} expires_time={} age_ms={} pid={} signo={} wake_pid={} interval_jiffies={}",
-                            t.id,
-                            t.expires_time,
-                            overdue_ticks / (crate::config::TIMER_CLOCK_FREQ_HZ / 1000),
-                            t.pid,
-                            t.signo,
-                            t.wake_pid,
-                            t.interval_jiffies
-                        );
-                    }
-                }
-            }
-            // r41v17 ticktrap: the OTHER branch of the r9 dichotomy —
-            // "absence + a parked waiter". Every task parked in a timed
-            // sleep (shadow kind set, state sleeping, age >= 2 s) gets
-            // one line naming its loss branch:
-            //   deadline PASSSED + wheel entry absent -> lost fire/wake
-            //     (the futex R32 class, or a wheel-side loss);
-            //   deadline in the FUTURE (entry absent or present) -> an
-            //     intended-or-garbage LONG sleep (r41v15 power_host
-            //     adjudication);
-            //   entry present + not due -> healthy.
-            // No user memory is read (the bwr_park_audit lesson). Same
-            // r9 precedent: anomaly-gated, unconditional, globally
-            // rate-limited 1/s, pid-deduped 60 s, max 4 lines/beat.
-            {
-                struct TtRow {
-                    pid: u32,
-                    kind: u32,
-                    armed_j: u32,
-                    deadline: u64,
-                    timer_id: u64,
-                    dur_ms: u32,
-                    /// GHOST branch: parked with a nanosleep-class entry
-                    /// frame but NO shadow — the frame's syscall is not
-                    /// where the task sleeps. Carries stack words from
-                    /// the saved kernel sp for offline symbolization.
-                    ghost: bool,
-                    ghost_sys: u64,
-                    stk: [u64; 4],
-                }
-                // Per-arch nanosleep-class syscall numbers (entry-frame
-                // decode, same contract as the TXN-HANG sys= read).
-                #[cfg(feature = "x86_64")]
-                const NS_SYS: [u64; 2] = [35, 230]; // nanosleep, clock_nanosleep
-                #[cfg(feature = "riscv64")]
-                const NS_SYS: [u64; 2] = [35, 415]; // nanosleep, clock_nanosleep_time64
-                #[cfg(feature = "aarch64")]
-                const NS_SYS: [u64; 2] = [115, 115]; // clock_nanosleep
-                // Entry-frame read through the typed accessor: the walk
-                // hands &Task (pinned by the pid-hash walk), and
-                // Task::pt_regs_ref() is the shared read view of the
-                // frame at the top of the task's own kernel stack.
-                let entry_sys = |tk: &crate::process::Task| -> u64 {
-                    let regs = match tk.pt_regs_ref() {
-                        Some(r) => r,
-                        None => return 0,
-                    };
-                    #[cfg(feature = "x86_64")]
-                    {
-                        return regs.orig_rax;
-                    }
-                    #[cfg(feature = "riscv64")]
-                    {
-                        return regs.a7;
-                    }
-                    #[cfg(feature = "aarch64")]
-                    {
-                        return regs.syscallno;
-                    }
-                };
-                let mut rows: [Option<TtRow>; 16] = [None, None, None, None, None, None, None,
-                    None, None, None, None, None, None, None, None, None];
-                let mut ghost_rows = 0usize;
-                let nfound = crate::sched::for_each_task_try(|t| {
-                    // Diagnostic reads of a live task pinned by the
-                    // pid-hash walk — plain &Task reads.
-                    let (kind, sleeping) = (
-                        t.timed_sleep_kind.load(Ordering::Acquire),
-                        t.state().is_sleeping(),
-                    );
-                    if !sleeping {
-                        return;
-                    }
-                    if kind == TSLEEP_NONE {
-                        // GHOST hunt: parked under a nanosleep-class
-                        // entry frame with no live nanosleep — the
-                        // r41v15/v17/v18 power_host shape (sys=35,
-                        // INTERRUPTIBLE for minutes, shadow never set).
-                        // Cap ghosts at 4 rows.
-                        if ghost_rows < 4 {
-                            let sys = entry_sys(t);
-                            if NS_SYS.contains(&sys) {
-                                ghost_rows += 1;
-                                // Saved-sp words from the CONTEXT-SWITCH
-                                // saved sp (thread().sp — the live park
-                                // site), NOT ti_kernel_sp (creation-time
-                                // only). Same read contract as TXN-HANG-STK.
-                                let mut stk = [0u64; 4];
-                                // Stack-word scan through the bounds-checked
-                                // window primitive (INV-WINDOW-*): the walk's
-                                // &Task keeps the stack live for the read.
-                                if let Some(top) = t.kernel_stack_top_checked() {
-                                    let base = top - crate::config::KERNEL_STACK_SIZE;
-                                    if let Some(win) = crate::safety::frame::KernelStackWindow::new(base, top) {
-                                        let sp = t.thread().sp as usize;
-                                        win.read_frame(sp, &mut stk);
-                                    }
-                                }
-                                let pid = t.pid();
-                                for r in rows.iter_mut() {
-                                    if r.is_none() {
-                                        *r = Some(TtRow {
-                                            pid,
-                                            kind: 0,
-                                            armed_j: 0,
-                                            deadline: 0,
-                                            timer_id: 0,
-                                            dur_ms: 0,
-                                            ghost: true,
-                                            ghost_sys: sys,
-                                            stk,
-                                        });
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        return;
-                    }
-                    // Per-kind age gate: a parked hres (nanosleep) wait
-                    // >= 2 s is already unusual; FFRT's routine 60 s
-                    // futex timeouts would flood the print, so the jiffy
-                    // class reports only >= 30 s parks.
-                    // SAFETY: same diagnostic-read contract.
-                    let (pid, armed_j, deadline, tid, dur) = (
-                        t.pid(),
-                        t.timed_sleep_armed_j.load(Ordering::Acquire),
-                        t.timed_sleep_deadline.load(Ordering::Acquire),
-                        t.timed_sleep_timer_id.load(Ordering::Acquire),
-                        t.timed_sleep_dur_ms.load(Ordering::Acquire),
-                    );
-                    let gate = if kind == TSLEEP_HRES { 200 } else { 3000 };
-                    if current.wrapping_sub(armed_j as u64) < gate {
-                        return;
-                    }
-                    for r in rows.iter_mut() {
-                        if r.is_none() {
-                            *r = Some(TtRow { pid, kind, armed_j, deadline, timer_id: tid, dur_ms: dur, ghost: false, ghost_sys: 0, stk: [0; 4] });
-                            break;
-                        }
-                    }
-                });
-                if nfound > 0 && rows.iter().any(|r| r.is_some()) {
-                    // Own 1/s budget — the WW family's shared gate must
-                    // not starve this print (r41v18: benign wake-drops
-                    // consumed every second, the ticktrap never fired).
-                    static TT_LAST: core::sync::atomic::AtomicU64 =
-                        core::sync::atomic::AtomicU64::new(0);
-                    let tl = TT_LAST.load(Ordering::Relaxed);
-                    let tt_ok = current.wrapping_sub(tl) >= 100
-                        && TT_LAST
-                            .compare_exchange(tl, current, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok();
-                    let snaps = snapshot_timers();
-                    let mut printed = 0;
-                    for r in rows.iter().flatten() {
-                        if printed >= 4 || !tt_ok {
-                            break;
-                        }
-                        printed += 1;
-                        if r.ghost {
-                            crate::pr_debug!(
-                            "TIMEDSLEEP-GHOST pid={} sys={} no-shadow stk={:#x} {:#x} {:#x} {:#x}",
-                                r.pid,
-                                r.ghost_sys,
-                                r.stk[0],
-                                r.stk[1],
-                                r.stk[2],
-                                r.stk[3]
-                            );
-                            continue;
-                        }
-                        // Wheel state for this sleeper: the live
-                        // registration (by id) or any wake entry
-                        // targeting the pid.
-                        let mut wheel = "none";
-                        'w: for s in snaps.iter() {
-                            if (r.timer_id != 0 && s.id == r.timer_id)
-                                || (s.wake_pid == r.pid && s.wake_pid != 0)
-                            {
-                                wheel = "entry";
-                                break 'w;
-                            }
-                        }
-                        let (domain, passed) = if r.kind == TSLEEP_HRES {
-                            ("hres", now_time >= r.deadline)
-                        } else {
-                            ("jiffy", current >= r.deadline)
-                        };
-                        // L6-routed overflow (2026-11-20, 2/2 debug fio
-                        // boots): `deadline` is a per-task atomic that a
-                        // dying/recycled or scribbled page can leave with
-                        // garbage (ch=[...0xdeadbeef...] repro) or with the
-                        // WRONG domain's units — a jiffy-class value read
-                        // against the hres ns clock makes |d| ~1e13 and
-                        // d.abs()*1000 overflows i64 (debug panics at
-                        // timer.rs:835; release wraps, which is why the fio
-                        // lanes never saw it). A garbage registration is an
-                        // INPUT to this diagnostic, not an invariant
-                        // violation: saturate the scale-up and let the row
-                        // itself carry the report (the printed deadline-ms
-                        // clamps at the saturation bound).
-                        let scale_ms = |d: i64, hz: i64| -> i64 {
-                            d.abs().saturating_mul(1000) / hz.max(1)
-                        };
-                        let (rel_ms, rel_txt) = if r.kind == TSLEEP_HRES {
-                            let d = now_time as i64 - r.deadline as i64;
-                            (
-                                scale_ms(d, crate::config::TIMER_CLOCK_FREQ_HZ as i64),
-                                if d >= 0 { "past" } else { "future" },
-                            )
-                        } else {
-                            let d = current as i64 - r.deadline as i64;
-                            (
-                                scale_ms(d, crate::config::KERNEL_HZ as i64),
-                                if d >= 0 { "past" } else { "future" },
-                            )
-                        };
-                        crate::pr_debug!(
-                            "TIMEDSLEEP-PARK pid={} kind={} age_s={} dur_ms={} deadline_{}ms_{} wheel={} timer_id={:#x}",
-                            r.pid,
-                            domain,
-                            current.wrapping_sub(r.armed_j as u64) / 100,
-                            r.dur_ms,
-                            rel_ms,
-                            rel_txt,
-                            wheel,
-                            r.timer_id
-                        );
-                    }
-                }
-            }
-        }
-    }
 
     if current == last && !hres_due {
         return;
@@ -901,48 +535,11 @@ pub fn timer_softirq_handler(_nr: usize) {
     // full scan ran on every raise (TIMERS/ACTIONS lock churn).
     LAST_TICK.store(current, Ordering::Release);
 
-    // VW forensic instrumentation: per-jiffy virtio completion-lag
-    // watchdog (prints walker/ring state when PENDING_LAST lags the used
-    // ring with no scheduled consumer — the ftest01 wedge family).
-    crate::drivers::virtio::vw_lag_watchdog(current);
-
-    // rux:claiminject (retired dfx=claiminject) (GNOME-wedge adjudication): every 50 jiffies, leak
-    // a foreign claim onto the linked pickable set. Unpatched kernels
-    // must wedge (the g2 stranding reproduced deterministically); kernels
-    // with the pick-side stale-claim heal must keep scheduling.
-    if crate::debug::switches::enabled(crate::debug::switches::DfxSwitch::ClaimInject)
-        && current % 50 == 0
-    {
-        let n = crate::sched::sched::dfx_claim_inject();
-        if n > 0 {
-            crate::pr_debug!(
-                            "CLAIM-INJECT poisoned={}", n);
-        }
-    }
-
-    // rux:oncpuinject (retired dfx=oncpuinject) (R85 tail-wedge adjudication): every 50 jiffies,
-    // stamp the lost-release ownership shape {on_cpu=1, claim=7, LIVE}
-    // onto the linked pickable set. Unpatched kernels strand the poisoned
-    // tasks exactly like the pid-1 tail wedge (every pick skips them
-    // why=1 forever); kernels with the R85 pick-side ownership
-    // adjudication must sweep the poison (STALE-ONCPU-RESET) and keep
-    // scheduling.
-    if crate::debug::switches::enabled(crate::debug::switches::DfxSwitch::OncpuInject)
-        && current % 50 == 0
-    {
-        let n = crate::sched::sched::dfx_oncpu_inject();
-        if n > 0 {
-            crate::pr_debug!(
-                            "ONCPU-INJECT poisoned={}", n);
-        }
-    }
-
     // Advance + collect under the lock; deliver AFTER releasing it
     // (R12-3 — see the delivery block below). The sweep body lives in
     // `run_wheel_sweep` (RT-2X split) so the hardirq fast path
-    // `expire_hres_inline` runs the identical sequence at the top of
-    // the timer IRQ; the diagnostics above this point stay
-    // softirq-side only.
+    // `expire_hres_inline` runs the identical sequence at the top of the
+    // timer IRQ.
     static EXPIRED_BUF: crate::sync::percpu::CpuLocal<
         [FiredToken; wheel::EXPIRY_BUDGET],
         { crate::config::MAX_CPUS },
@@ -953,7 +550,6 @@ pub fn timer_softirq_handler(_nr: usize) {
         deadline: 0,
     }; wheel::EXPIRY_BUDGET]);
     run_wheel_sweep(current, now_time, hres_due, &EXPIRED_BUF);
-    softirq_diagnostics(current);
 }
 
 /// RT-2X item 4 (paired-test queue): hardirq-context fast expiry, the
@@ -1044,17 +640,6 @@ pub fn expire_hres_inline() -> bool {
     if HRES_NEXT.load(Ordering::Acquire) > now_time {
         return false;
     }
-    // Wakewatch stamping parity with the softirq path (the stall
-    // watchdog reads these; the softirq dispatch later in the same IRQ
-    // re-stamps — a few ns of atomics, worth keeping the forensics
-    // unambiguous).
-    {
-        let cpu = crate::arch::cpu_id() as usize;
-        if cpu < crate::config::MAX_CPUS {
-            WW_HRES_LAST[cpu].store(now_time, Ordering::Release);
-            WW_HRES_N[cpu].fetch_add(1, Ordering::Relaxed);
-        }
-    }
     // nanosleep-loss fix (lost-wake, the pichek class): the hardirq
     // fast path's token buffer is PER-CPU. The single shared row raced
     // across CPUs — CPU A's expire_hres_inline had collected its tokens
@@ -1137,88 +722,6 @@ fn run_wheel_sweep(
         let expired: &[FiredToken] = &row[..expired_len];
         deliver_fired(expired, ctx);
     });
-}
-
-/// The softirq-side 1 Hz-class diagnostics that used to trail the sweep
-/// inside `timer_softirq_handler` (RT-2X split: the hardirq fast path
-/// runs the sweep only, never these). `current` is the jiffy at dispatch.
-fn softirq_diagnostics(current: u64) {
-    // DFX rux:periodic (retired dfx=periodic): a task snapshot every PERIODIC_DUMP_SECS. Silent
-    // hangs (form-B) trip no watchdog and swallow the UART magic (a wedged
-    // shell stops draining the RX path) — a timed snapshot from the timer
-    // softirq always lands. SBI-direct, no locks held here.
-    // sc115: the 500-jiffy (5 s) interval x ~500 tasks floods the
-    // busy-poll UART (~87 us/byte charged to whoever is current); 3000
-    // jiffies (30 s) still catches a hung launcher child's parked
-    // syscall — the children live ~10 s between LIFETIME_TIMEOUT and
-    // the AMS restart, so every other dump sees one — without
-    // distorting the boot it is diagnosing.
-    if crate::trace::EVENT_TASKDUMP.armed()
-        && current.saturating_sub(LAST_PERIODIC_DUMP.load(Ordering::Relaxed)) >= 3000
-    {
-        LAST_PERIODIC_DUMP.store(current, Ordering::Relaxed);
-        // dfx-migrate: rux:taskdump kind=PERIODIC row + the serial dump
-        // (echo consumer of the same event).
-        crate::trace::trace_taskdump(1, current);
-        crate::debug::taskdump::dump_all_tasks("periodic");
-        {
-            // R34 direct-console discipline (this runs in the timer
-            // softirq; a printk here has been observed dropped).
-            use crate::debug::taskdump::putc_brief as putchar;
-            for &b in b"\nVWWAIT ".iter() { putchar(b); }
-            let line = crate::debug::taskdump::vw_wait_counters_line();
-            for &b in line.as_bytes() { putchar(b); }
-        }
-    }
-
-    // lmbench-fix lane: sweep the unlinked-RUNNING phantom (the
-    // lat_sem/lat_connect/bw_tcp wedge family — a task frozen
-    // RUNNING+unqueued+slotless is reached by no pick and no wake).
-    // 1 Hz, unconditional: the scan is a pid-hash walk with an early
-    // state filter; the GRQ is taken only when a candidate exists.
-    if current.saturating_sub(LAST_PHANTOM_RELINK.load(Ordering::Relaxed)) >= 100 {
-        LAST_PHANTOM_RELINK.store(current, Ordering::Relaxed);
-        crate::sched::sched::relink_unlinked_running_phantoms();
-    }
-
-    // perf-audit line (enable_debug_syscost): whole-syscall cost table +
-    // tick-mode accounting + kernel-rip histogram dump every 60 s from
-    // this softirq. Own cmdline key — no rux:switches (retired dfx=switches).rs bit consumed.
-    crate::debug::syscost::tick(current);
-
-    // vm-op stage profiler (enable_debug_mmprof, oh-launcher perf
-    // handoff): mmap/munmap/mprotect stage table, same 60s cadence.
-    crate::debug::mmprof::tick(current);
-
-    // perf events (PERF_TYPE_SOFTWARE sampling): charge the tick stash
-    // captured by the hard IRQ into the armed events and emit sample
-    // records. Bails on one relaxed load when nothing is armed.
-    crate::perf::softirq_tick();
-
-    // perf-audit line (cmdline `fsw=1`): ext4/bio cost-anatomy counters
-    // (F4 diagnosis), same 60 s cadence.
-    crate::debug::fsw::tick(current);
-
-    // rux:monowatch (retired dfx=monowatch): ~1 Hz timebase jump tripwire (backward motion or
-    // multi-second spikes, clocksource named) — same printk discipline
-    // as the periodic dump above.
-    if crate::trace::EVENT_MONOWATCH.armed() {
-        crate::debug::monowatch::tick(current);
-    }
-
-
-    // rux:metawatch (retired dfx=metawatch): buddy-meta shadow audit on a 10 s cadence (the
-    // buddy face of the wild writer — see debug/metawatch.rs). Throttle
-    // is internal to the module.
-    if crate::trace::EVENT_METAWATCH.armed() {
-        crate::debug::metawatch::tick(current);
-    }
-
-    // rux:ledger (retired dfx=ledger): run a pending on-demand accounting census latched by the
-    // "LEDGER!" UART magic. The RX IRQ itself only sets the flag (printk
-    // from IRQ context is the classic self-wedge); this softirq already
-    // hosts the periodic dumps, so printk discipline is the same.
-    crate::debug::ledger::run_pending();
 }
 
 /// Deliver collected expiries. Takes the `SoftirqCtx` capability —
@@ -1387,10 +890,6 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
     }
 }
 
-/// Jiffies of the last periodic DFX snapshot (rux:periodic (retired dfx=periodic)).
-static LAST_PERIODIC_DUMP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static LAST_PHANTOM_RELINK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
 /// Jiffies of the last reaper zombie-linger scan (rux:schedtrace (retired dfx=schedtrace)).
 
 
@@ -1412,10 +911,6 @@ static LAST_PHANTOM_RELINK: core::sync::atomic::AtomicU64 = core::sync::atomic::
 //   - heartbeat: one printk line per second with the cumulative view
 //     (fires, late max, per-CPU softirq age, wake→run stats from
 //     sched::wakewatch).
-static WW_HRES_LAST: [AtomicU64; crate::config::MAX_CPUS] =
-    [const { AtomicU64::new(0) }; crate::config::MAX_CPUS];
-static WW_HRES_N: [AtomicU64; crate::config::MAX_CPUS] =
-    [const { AtomicU64::new(0) }; crate::config::MAX_CPUS];
 static WW_FIRE_N: AtomicU64 = AtomicU64::new(0);
 static WW_FIRE_LATE_MAX_MS: AtomicU64 = AtomicU64::new(0);
 /// rt-r4 (R2 residual attribution): fire-lateness SUM in time ticks over
@@ -1429,7 +924,6 @@ static WW_FIRE_SUM_TICKS: AtomicU64 = AtomicU64::new(0);
 static WW_FIRE_MAX_US: AtomicU64 = AtomicU64::new(0);
 static WW_FIRE_LATE_N: AtomicU64 = AtomicU64::new(0);
 static WW_PIDMISS_N: AtomicU64 = AtomicU64::new(0);
-static WW_LAST_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 /// Wakewatch: nanosleep belt-and-braces re-arms (one-shot token
 /// consumed before deadline — the early-fire family).
 static WW_REARM_N: AtomicU64 = AtomicU64::new(0);
@@ -1572,294 +1066,6 @@ pub fn ww_tick_age_ms(cpu: usize) -> u64 {
     }
     let age = crate::drivers::timer::read_time().saturating_sub(last);
     age * 1000 / crate::config::TIMER_CLOCK_FREQ_HZ
-}
-
-/// Per-CPU softirq-run age in ms (heartbeat helper); 0 = never ran.
-pub fn ww_hres_age_ms(cpu: usize) -> u64 {
-    if cpu >= crate::config::MAX_CPUS {
-        return 0;
-    }
-    let last = WW_HRES_LAST[cpu].load(Ordering::Acquire);
-    if last == 0 {
-        return 0;
-    }
-    let age = crate::drivers::timer::read_time().saturating_sub(last);
-    age * 1000 / crate::config::TIMER_CLOCK_FREQ_HZ
-}
-
-/// Print one WW heartbeat line (called from the softirq, printk-safe
-/// context — the claim-inject probe above prints from here too).
-/// v2: adds the softirq-storm counters (per-vector dispatch deltas,
-/// softirq busy ticks), timer-IRQ rate, scheduler slots (per-CPU current
-/// pid/state/preempt_count, idle + need_resched masks, queue depths)
-/// and the wheel census (len, overdue backlog) — everything the wt1/wt2
-/// collapse discrimination needs on one line per second.
-fn ww_heartbeat(now_time: u64) {
-    use crate::interrupt::softirq::{WW_SOFTIRQ_RUNS, WW_SOFTIRQ_TICKS, WW_VEC_RUN};
-    static LAST_VEC: [AtomicU64; crate::interrupt::softirq::NR_SOFTIRQS] =
-        [const { AtomicU64::new(0) }; crate::interrupt::softirq::NR_SOFTIRQS];
-    static LAST_RUNS: AtomicU64 = AtomicU64::new(0);
-    static LAST_TICKS: AtomicU64 = AtomicU64::new(0);
-    static LAST_IRQ: [AtomicU64; crate::config::MAX_CPUS] =
-        [const { AtomicU64::new(0) }; crate::config::MAX_CPUS];
-
-    let fire_n = WW_FIRE_N.load(Ordering::Relaxed);
-    let late_max = WW_FIRE_LATE_MAX_MS.load(Ordering::Relaxed);
-    let pidmiss = WW_PIDMISS_N.load(Ordering::Relaxed);
-
-    let runs_d = WW_SOFTIRQ_RUNS.load(Ordering::Relaxed)
-        .saturating_sub(LAST_RUNS.load(Ordering::Relaxed));
-    // Divide first: raw tick deltas can approach u64::MAX (e.g. HRES_NEXT
-    // sentinel) and a *1000 would overflow in the debug build.
-    let ticks_per_ms = crate::config::TIMER_CLOCK_FREQ_HZ / 1000;
-    let busy_ms = WW_SOFTIRQ_TICKS
-        .load(Ordering::Relaxed)
-        .saturating_sub(LAST_TICKS.load(Ordering::Relaxed))
-        / ticks_per_ms;
-    let mut vecs = [0u64; crate::interrupt::softirq::NR_SOFTIRQS];
-    for v in 0..crate::interrupt::softirq::NR_SOFTIRQS {
-        vecs[v] = WW_VEC_RUN[v].load(Ordering::Relaxed) as u64
-            - LAST_VEC[v].load(Ordering::Relaxed);
-        LAST_VEC[v].store(WW_VEC_RUN[v].load(Ordering::Relaxed) as u64, Ordering::Relaxed);
-    }
-    LAST_RUNS.store(WW_SOFTIRQ_RUNS.load(Ordering::Relaxed), Ordering::Relaxed);
-    LAST_TICKS.store(WW_SOFTIRQ_TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
-
-    let mut irq_d = [0u64; crate::config::MAX_CPUS];
-    for c in 0..crate::config::MAX_CPUS {
-        let cur = WW_TICK_IRQ[c].load(Ordering::Relaxed);
-        irq_d[c] = cur.saturating_sub(LAST_IRQ[c].load(Ordering::Relaxed));
-        LAST_IRQ[c].store(cur, Ordering::Relaxed);
-    }
-
-    // s15 (A2 idle-mark/WFI hunt): idle-loop phase stamps + tp-vs-slot
-    // mismatch deltas. phase codes: 0=not-idle-loop 1=entering-schedule
-    // 2=marked+recheck 3=pre-WFI 4=inside-WFI 5=post-WFI-accounting;
-    // slotmm = per-second delta of tick-entry samples where the hardware
-    // tp register disagreed with cpu_state.current (lying slot).
-    static LAST_MM: [AtomicU64; crate::config::MAX_CPUS] =
-        [const { AtomicU64::new(0) }; crate::config::MAX_CPUS];
-    let mm = crate::sched::sched::ww_slot_mismatch_counters();
-    let mut mm_d = [0u64; 2];
-    for c in 0..2 {
-        mm_d[c] = mm[c].saturating_sub(LAST_MM[c].load(Ordering::Relaxed));
-        LAST_MM[c].store(mm[c], Ordering::Relaxed);
-    }
-    let phase0 = crate::sched::sched::WW_IDLE_PHASE[0].load(Ordering::Acquire);
-    let phase1 = crate::sched::sched::WW_IDLE_PHASE[1].load(Ordering::Acquire);
-
-    // Wheel census (short lock; heartbeat is 1 Hz and holds no timer
-    // locks at this point). Wheel-side: len + overdue hres backlog.
-    let (wheel_len, overdue) = {
-        let table = TIMER_TABLE.lock_irqsave();
-        (table.len(), table.overdue_hres(Time::from_time(now_time)))
-    };
-
-    let sched = crate::sched::sched::ww_sched_snapshot();
-
-    // nanosleep-loss hunt: arm/fire accounting — NEXT_TIMER_ID-1 is the
-    // total arms ever; fires + live entries + cancels must cover it. A
-    // gap = entries vanishing unfired.
-    {
-        use crate::debug::taskdump::putc_brief as putchar;
-        fn pdec9(mut v: u64) {
-            use crate::debug::taskdump::putc_brief as p;
-            let mut buf = [0u8; 20];
-            let mut n = 0;
-            if v == 0 { p(b'0'); return; }
-            while v > 0 && n < buf.len() { buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
-            for k in (0..n).rev() { p(buf[k]); }
-        }
-        for &b in b"NSLPARK rescued=" { putchar(b); }
-        pdec9(crate::sched::sched::NSLPARK_RESCUED.load(Ordering::Relaxed));
-        putchar(b'\n');
-        for &b in b"ARMS id=" { putchar(b); }
-        pdec9(NEXT_TIMER_ID.load(Ordering::Relaxed).saturating_sub(1));
-        for &b in b" fires=" { putchar(b); }
-        pdec9(WW_FIRE_N.load(Ordering::Relaxed));
-        for &b in b" live=" { putchar(b); }
-        {
-            let table = TIMER_TABLE.lock_irqsave();
-            pdec9(table.len() as u64);
-        }
-        putchar(b'\n');
-    }
-    // nanosleep-loss lane (hunt): per-task pick-phase census — every
-    // heartbeat, one line per task: pid, last pick-phase (1 walk-unlink,
-    // 2 mark_picked, 3 slot-published, 4 repick-return, 5 wrapper-enter,
-    // 6 affirm-ok, 7 affirm-fail, 8 early-abort, 9 asm-abort), phase age
-    // (jiffies), ownership qword, pk, linked, state. A frozen task names
-    // its terminal phase directly.
-    {
-        use crate::debug::taskdump::putc_brief as putchar;
-        fn pdec(mut v: u64) {
-            use crate::debug::taskdump::putc_brief as p;
-            let mut buf = [0u8; 20];
-            let mut n = 0;
-            if v == 0 { p(b'0'); return; }
-            while v > 0 && n < buf.len() { buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
-            for k in (0..n).rev() { p(buf[k]); }
-        }
-        static PTBUDGET: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        // nanosleep-loss: CPU-0 only — the direct-console census writes
-        // garble when both CPUs print concurrently.
-        if crate::arch::cpu_id() as usize == 0
-            && PTBUDGET.fetch_add(1, Ordering::Relaxed) < 60 {
-            putchar(b'\n');
-            crate::process::pid_hash::pid_hash_for_each_task_try(|task| {
-                // The walk hands &Task under the bucket lock — plain reads.
-                // Helper APIs taking raw identity get the safe &-to-raw cast.
-                let task_raw = task as *const crate::process::task::Task
-                    as *mut crate::process::task::Task;
-                {
-                let pid = task.pid();
-                if pid == 0 || pid == crate::sched::sched::TASK_POISON { return; }
-                let q = super::timer::edges::ti_on_cpu_volatile_read(task);
-                let st = task.state().bits();
-                let linked = match task.policy() {
-                    crate::process::task::SchedPolicy::Fifo
-                    | crate::process::task::SchedPolicy::Rr => false,
-                    _ => task.sched_entity().timeline_key().is_some(),
-                };
-                let (ptc, ptj) =
-                    match crate::sched::sched::pick_trace_peek(task_raw) {
-                        Some(x) => x,
-                        None => (0, 0),
-                    };
-                for &b in b"PTC pid=" { putchar(b); }
-                pdec(pid as u64);
-                for &b in b" ph=" { putchar(b); }
-                pdec(ptc as u64);
-                for &b in b" ago=" { putchar(b); }
-                pdec(ptj);
-                for &b in b" q=0x" { putchar(b); }
-                pdec(q);
-                for &b in b" pk=" { putchar(b); }
-                pdec(task.pick_state() as u64);
-                for &b in b" lnk=" { putchar(b); }
-                pdec(linked as u64);
-                let tid = task.timed_sleep_timer_id.load(Ordering::Relaxed);
-                let tdl = task.timed_sleep_deadline.load(Ordering::Relaxed);
-                let tpend = crate::timer::timer_pending(tid);
-                for &b in b" tid=" { putchar(b); }
-                pdec(tid);
-                for &b in b" tp=" { putchar(b); }
-                pdec(tpend as u64);
-                for &b in b" tdl-now=" { putchar(b); }
-                let nowt = crate::drivers::timer::read_time();
-                if tdl > nowt {
-                    pdec((tdl - nowt) * 1000 / crate::config::TIMER_CLOCK_FREQ_HZ as u64);
-                } else {
-                    putchar(b'-');
-                    pdec((nowt - tdl) * 1000 / crate::config::TIMER_CLOCK_FREQ_HZ as u64);
-                }
-                for &b in b" st=0x" { putchar(b); }
-                pdec(st as u64);
-                for &b in b" itr=" { putchar(b); }
-                pdec(crate::timer::nsleep_iter_of(task_raw));
-                // last fire-record for this pid (per-pid table)
-                for k in 0..32 {
-                    if FWT_PID[k].load(Ordering::Relaxed) == pid {
-                        for &b in b" fwj=" { putchar(b); }
-                        pdec(crate::drivers::timer::get_jiffies().saturating_sub(
-                            FWT_JIF[k].load(Ordering::Relaxed)));
-                        for &b in b" fw=(ok:" { putchar(b); }
-                        pdec(FWT_OK[k].load(Ordering::Relaxed) as u64);
-                        for &b in b",onrq:" { putchar(b); }
-                        pdec(FWT_ONRQ[k].load(Ordering::Relaxed) as u64);
-                        for &b in b",key:" { putchar(b); }
-                        pdec(FWT_KEY[k].load(Ordering::Relaxed) as u64);
-                        for &b in b",st:0x" { putchar(b); }
-                        pdec(FWT_ST[k].load(Ordering::Relaxed) as u64);
-                        putchar(b')');
-                        break;
-                    }
-                }
-                putchar(b'\n');
-                }
-            });
-        }
-    }
-    // s16 (WW5, A2 census): pick-walk and heal deltas plus cumulative
-    // sub-gate strand counts — the counter-based adjudication of the
-    // msg-region strand family (see fair.rs WW_* counters). OWN pr_info:
-    // the WW..WW4 block above is already ~250 bytes and printk truncates
-    // at RECORD_TEXT_SIZE (256) — appending here silently cut the tail.
-    static LAST_WALKS: AtomicU64 = AtomicU64::new(0);
-    static LAST_OH: AtomicU64 = AtomicU64::new(0);
-    static LAST_CH: AtomicU64 = AtomicU64::new(0);
-    let walks_total = crate::sched::fair::ww_pick_walks();
-    let walks_d = walks_total.saturating_sub(LAST_WALKS.load(Ordering::Relaxed));
-    LAST_WALKS.store(walks_total, Ordering::Relaxed);
-    let (oh, ch) = crate::sched::fair::ww_heals();
-    let oh_d = oh.saturating_sub(LAST_OH.load(Ordering::Relaxed));
-    let ch_d = ch.saturating_sub(LAST_CH.load(Ordering::Relaxed));
-    LAST_OH.store(oh, Ordering::Relaxed);
-    LAST_CH.store(ch, Ordering::Relaxed);
-    let (s250, s500, s750) = crate::sched::wakewatch::ww_subgate_counts();
-    crate::pr_info!(
-        "WW5: walks={} oncpu_heal={} claim_heal={} s250={} s500={} s750={}",
-        walks_d, oh_d, ch_d, s250, s500, s750
-    );
-    // s16: WW4 (phase/slotmm) in its own pr_info too — as the TAIL of
-    // the big block it was the part most often garbled by the per-CPU
-    // wakewatch heartbeat racing the UART, and slotmm is the family-B
-    // standing watch (it must stay parseable).
-    crate::pr_info!(
-        "WW4: phase=[{},{}] slotmm=[{},{}]",
-        phase0,
-        phase1,
-        mm_d[0],
-        mm_d[1]
-    );
-
-    // rt-r4 (R2 residual attribution): the AVG side of the CYC brackets —
-    // cumulative hres fire-lateness mean/max plus the RT-class wake→pick
-    // mean/max. With a cyclictest FIFO run, cyclictest_avg ≈ fire_avg +
-    // rt_pick_avg + switch/user overhead; the residual attribution names
-    // the top term from these two lines. Divide-first tick→µs (the WW
-    // overflow discipline: sums can grow unbounded across a long boot).
-    {
-        let ticks_per_us = (crate::config::TIMER_CLOCK_FREQ_HZ / 1_000_000).max(1);
-        let f_n = WW_FIRE_N.load(Ordering::Relaxed);
-        let f_sum_us = WW_FIRE_SUM_TICKS.load(Ordering::Relaxed) / ticks_per_us;
-        let f_avg = if f_n > 0 { f_sum_us / f_n } else { 0 };
-        let (rt_n, rt_avg, rt_max) = crate::sched::wakewatch::ww_rt_pick_stats();
-        crate::pr_info!(
-            "WW6: fire_n={} fire_avg={}us fire_max={}us rt_pick_n={} rt_pick_avg={}us rt_pick_max={}us",
-            f_n,
-            f_avg,
-            WW_FIRE_MAX_US.load(Ordering::Relaxed),
-            rt_n,
-            rt_avg,
-            rt_max
-        );
-    }
-
-    crate::pr_info!(
-        "WW: fires={} late_max={}ms pidmiss={} rearm={} wheel={}/{} hres_next={}ms\nWW2: si_runs={} si_busy={}ms ticks=[{},{}] vec=[{},{},{},{},{},{},{},{},{},{}]\nWW3: grq={} cfs={} idle={:#x} nr={} cpu0=(pid={} st={:#x} pc={}) cpu1=(pid={} st={:#x} pc={})",
-        fire_n,
-        late_max,
-        pidmiss,
-        WW_REARM_N.load(Ordering::Relaxed),
-        overdue,
-        wheel_len,
-        HRES_NEXT.load(Ordering::Acquire).saturating_sub(now_time) / ticks_per_ms,
-        runs_d,
-        busy_ms,
-        irq_d[0],
-        irq_d[1],
-        vecs[0], vecs[1], vecs[2], vecs[3], vecs[4],
-        vecs[5], vecs[6], vecs[7], vecs[8], vecs[9],
-        sched[0], sched[1], sched[2], sched[3],
-        sched[4], sched[5], sched[6],
-        sched[7], sched[8], sched[9]
-    );
-    crate::sched::wakewatch::heartbeat();
-    // sc158 (Session R): one-shot park dump for wedged foundation/sa_main
-    // registrar threads - see wakewatch::stallwatch_tick.
-    crate::sched::wakewatch::stallwatch_tick();
 }
 
 /// Rate-gated direct-console print for fire-lateness outliers (no GRQ
