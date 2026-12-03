@@ -346,10 +346,6 @@ static PROBE_LOCK: crate::sync::spinlock::Spinlock<()> = crate::sync::spinlock::
 pub(crate) static POKE_LOCK: crate::sync::spinlock::Spinlock<()> =
     crate::sync::spinlock::Spinlock::new(());
 
-/// A probe was passed through with its byte left restored (the
-/// recursion-guard path); the next dispatch sweeps it back armed.
-static ANY_REPAIR: AtomicBool = AtomicBool::new(false);
-
 /// TEMP-DEBUG (dbg-active lane): step/dispatch event counters (the
 /// serial console is lossy from trap context — the suite asserts on
 /// these instead).
@@ -1393,12 +1389,10 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64, kind: u8
             if is_ret {
                 kretprobe_arm(entry, regs);
             }
-        } else {
-            ANY_REPAIR.store(true, Ordering::Relaxed);
         }
         // Restore the original bytes for the in-place step. The step
-        // kind decides what the #DB does: re-arm (active probe) or
-        // nothing (depth-capped passthrough — repaired by the sweep).
+        // kind decides what the #DB does: re-arm, or nothing for a
+        // probe that is no longer enabled.
         let (orig, olen) = entry.orig();
         if !edges::text_poke(addr, &orig[..olen]) {
             // Poke failure: leave the byte as-is (int3 remains); do NOT
@@ -1412,10 +1406,15 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64, kind: u8
         // tracks the patched byte exactly — the #DB re-arm's
         // `!active` guard keys on this).
         entry.active.store(false, Ordering::Relaxed);
-        let step_kind = if record && depth < MAX_DISPATCH_DEPTH {
-            kind // re-arm at the step trap
+        // The step trap re-arms every enabled probe, dispatched or
+        // depth-capped alike: the recursion cap bounds how many handlers
+        // run nested, not whether the breakpoint comes back. (The old
+        // depth-capped passthrough left the probe disarmed for a sweep
+        // that no code path ever ran.)
+        let step_kind = if entry.enabled.load(Ordering::Relaxed) {
+            kind
         } else {
-            STEP_PASSTHROUGH // sweep repairs it later
+            STEP_PASSTHROUGH
         };
         regs.rip = addr;
         const TF: u64 = 1 << 8;
@@ -1469,28 +1468,6 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64, kind: u8
         return false;
     }
     true
-}
-
-/// Sweep the repair flag: re-arm probes left restored by the
-/// depth-capped passthrough. Called opportunistically from the tracefs
-/// read paths (trace/trace_pipe/kprobe_events reads).
-pub fn repair_sweep() {
-    if !ANY_REPAIR.swap(false, Ordering::AcqRel) {
-        return;
-    }
-    let _g = POKE_LOCK.lock_irqsave();
-    for e in PROBES.iter() {
-        let addr = e.addr.load(Ordering::Relaxed);
-        if addr != 0
-            && !e.active.load(Ordering::Relaxed)
-            && e.enabled.load(Ordering::Relaxed)
-        {
-            let (patch, plen) = e.patch();
-            if poke(addr, &patch[..plen]) {
-                e.active.store(true, Ordering::Relaxed);
-            }
-        }
-    }
 }
 
 // ============================================================================
