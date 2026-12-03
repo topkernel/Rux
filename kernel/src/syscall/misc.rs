@@ -1125,6 +1125,8 @@ pub fn sys_poll(args: SyscallArgs) -> i64 {
                     task,
                     deadline_ns,
                     &quick_ready,
+                    // poll/ppoll have no ep wake arm — per-fd queues only.
+                    None,
                 ) {
                     PollEventWait::Interrupted => return -(errno::EINTR as i64),
                     PollEventWait::Woken => continue,
@@ -1369,6 +1371,14 @@ fn poll_event_wait_round(
     // timeouts fire between grid ticks, not at the next 10 ms jiffy.
     deadline: Option<u64>,
     ready: &dyn Fn() -> bool,
+    // The epoll instance's own wait queue (epoll_wait only). The data-
+    // arrival wake chain (epoll_notify_file → epoll_wake_trampoline →
+    // wake_up on this queue) targets the EP's queue — the same structure
+    // as the reference's ep_poll_callback → wake_up(&ep->wq). Without
+    // registering here, a P3 sleeper reachable only through the per-fd
+    // queues is invisible to that wake (the logind bus-freeze root
+    // cause: the trampoline's wake_up found waiters==0 and returned).
+    extra_queue: Option<&crate::process::wait::WaitQueueHead>,
 ) -> PollEventWait {
     use crate::process::task::TaskState;
     use crate::process::wait::WaitQueueEntry;
@@ -1387,6 +1397,13 @@ fn poll_event_wait_round(
         t.set_state(TaskState::new(TaskState::INTERRUPTIBLE));
     }
 
+    // 1b. Register on the ep's own wait queue FIRST, so even a
+    //     registration failure on one of the files below unwinds a fully
+    //     paired add/remove set.
+    if let Some(q) = extra_queue {
+        q.add(WaitQueueEntry::new(task, false));
+    }
+
     // 2. Resolve + register on every file's queues. Any file without a
     // wake path forces the caller back to the timed-slice fallback
     // (its readiness must still be re-checked periodically).
@@ -1395,6 +1412,9 @@ fn poll_event_wait_round(
         match poll_wait_impls(f) {
             Some((reg, unreg)) => {
                 if !reg(f, task) {
+                    if let Some(q) = extra_queue {
+                        q.remove(task);
+                    }
                     for (i, r) in regs.iter().enumerate() {
                         r(&files[i], task);
                     }
@@ -1408,6 +1428,9 @@ fn poll_event_wait_round(
                 regs.push(unreg);
             }
             None => {
+                if let Some(q) = extra_queue {
+                    q.remove(task);
+                }
                 for (i, r) in regs.iter().enumerate() {
                     r(&files[i], task);
                 }
@@ -1420,6 +1443,9 @@ fn poll_event_wait_round(
     }
 
     let unwait_all = |task: *mut crate::process::task::Task| {
+        if let Some(q) = extra_queue {
+            q.remove(task);
+        }
         for (i, r) in regs.iter().enumerate() {
             r(&files[i], task);
         }
@@ -3925,6 +3951,10 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     current,
                     deadline_ns,
                     &quick_ready,
+                    // The trampoline (epoll_notify_file's wake arm) wakes
+                    // THIS queue — the sleeper must be on it (see the
+                    // extra_queue doc on poll_event_wait_round).
+                    Some(&epoll.wait_queue),
                 ) {
                     PollEventWait::Interrupted => return -(errno::EINTR as i64),
                     PollEventWait::Woken => {
