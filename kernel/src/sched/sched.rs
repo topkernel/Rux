@@ -4319,7 +4319,33 @@ fn __schedule() {
     let prev = pcpu.current;
     crate::bug_on!(prev.is_null());
     let tp: *mut Task = crate::arch::cpu::get_thread_id() as *mut Task;
-    crate::bug_on!(!tp.is_null() && tp != prev);
+    if !tp.is_null() && tp != prev {
+        // BUG line: both identities, and which slots name the hardware one.
+        let tp_pid = if kernel_task_ptr_range_ok(tp as *const u8) {
+            crate::sched::edges::task_shared(tp).pid()
+        } else {
+            TASK_POISON
+        };
+        r56_print_pid(b"\nBUG: __schedule: current slot and tp differ cpu=", cpu_id as u32, b" slot=0x");
+        r56_print_hex(prev as usize as u64);
+        r56_print_pid(b"(pid ", crate::sched::edges::task_shared(prev).pid(), b") tp=0x");
+        r56_print_hex(tp as usize as u64);
+        r56_print_pid(b"(pid ", tp_pid, b") tp is idle task of cpu ");
+        let mut idle_of = -1i32;
+        for c in 0..MAX_CPUS {
+            if crate::sched::edges::idle_task_ptr(c) == tp {
+                idle_of = c as i32;
+            }
+        }
+        r56_print_pid(b"", idle_of as u32, b"; slots naming tp:");
+        for c in 0..MAX_CPUS {
+            if cpu_state(c).current == tp {
+                r56_print_pid(b" cpu=", c as u32, b"");
+            }
+        }
+        r56_print_pid(b"; slot idle-marked=", (grq().idle_cpus.load(core::sync::atomic::Ordering::Acquire) >> cpu_id) as u32 & 1, b"\n");
+        crate::bug!();
+    }
 
     // One INV-SCE-2 derivation serves every read below; the raw `prev`
     // stays the identity currency (comparisons, helpers).
