@@ -734,6 +734,26 @@ pub fn grq_site_name(site: u32) -> &'static str {
 /// the raw serial port (`uart_putc_raw`) — printk may be the very thing
 /// that is wedged.
 pub fn grq_dump_holder(why: &str) {
+    // Once per 30 s: the deadlock watchdog calls this every tick, and a
+    // full crime scene every tick floods the UART hard enough to drop
+    // the very evidence this dump produces - including the holder's NMI
+    // backtrace ("UART TX stalled, dropped N bytes" was in every wedge).
+    static LAST_DUMP_JIF: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    let now0 = crate::drivers::timer::get_jiffies();
+    let prev0 = LAST_DUMP_JIF.load(core::sync::atomic::Ordering::Acquire);
+    if now0.wrapping_sub(prev0) < 30 * crate::config::KERNEL_HZ as u64
+        || LAST_DUMP_JIF
+            .compare_exchange(
+                prev0,
+                now0,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+    {
+        return;
+    }
     // Nothing to report unless some cpu is inside (or trying to enter) a
     // GRQ section — the dump is called from generic deadlock paths.
     let mut any = false;
@@ -782,22 +802,7 @@ pub fn grq_dump_holder(why: &str) {
     // Once per 30 s: the deadlock watchdog re-calls this dump per tick.
     #[cfg(feature = "x86_64")]
     if let Some(h) = holder {
-        static LAST_NMI_BT_JIF: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        let now_j = crate::drivers::timer::get_jiffies();
-        let prev_j = LAST_NMI_BT_JIF.load(core::sync::atomic::Ordering::Acquire);
-        if now_j.wrapping_sub(prev_j) >= 30 * crate::config::KERNEL_HZ as u64
-            && LAST_NMI_BT_JIF
-                .compare_exchange(
-                    prev_j,
-                    now_j,
-                    core::sync::atomic::Ordering::AcqRel,
-                    core::sync::atomic::Ordering::Acquire,
-                )
-                .is_ok()
-        {
-            crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(h);
-        }
+        crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(h);
     }
     for cpu in 0..MAX_CPUS {
         let site = GRQ_SITE[cpu].load(core::sync::atomic::Ordering::Relaxed);
