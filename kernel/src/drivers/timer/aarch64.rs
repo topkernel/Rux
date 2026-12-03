@@ -88,6 +88,17 @@ pub fn jiffy_floor_of_time(t: u64) -> u64 {
     t.saturating_sub(base) / ticks_per_period()
 }
 
+/// The inverse of `jiffy_floor_of_time`: the counter value at which
+/// jiffy `j` begins (`base + j * period`). /proc/timer_list converts
+/// jiffy-domain expiries to nanoseconds through it, so a jiffy timer and
+/// the `now at` line sit on the same origin.
+#[inline]
+pub fn jiffy_to_time(j: u64) -> u64 {
+    JIFFIES_BASE
+        .load(Ordering::Acquire)
+        .saturating_add(j.saturating_mul(ticks_per_period()))
+}
+
 /// Coarse time in nanoseconds since boot, snapped to the NOMINAL tick
 /// grid and computed from the LIVE timebase (riscv64 twin has the LTP
 /// utime01 history; same contract here)
