@@ -15047,193 +15047,14 @@ pub mod x86_64 {
                         // hardlockup's STRAY counter + nmiwd report pass.
 
                         LOCAL_TIMER => {
-                            // Fleet s2 session-6 discriminator, x86_64 twin: the
-                            // interrupted task's OWN preempt_count at tick entry,
-                            // before irq_enter books the tick's HARDIRQ_OFFSET.
-                            // Lets a tick-side PREEMPT-LEAK pc=0x10001 split into
-                            // "task already carried the bit" (pctick!=0) vs "the
-                            // bit landed during the tick" (pctick==0). The riscv64
-                            // twin has written this since fleet s2; the x86 side
-                            // (the OH lane's arch) read a dead 0 until now.
-                            // SP-5 r6 freeze ring: the 0xe0 service heartbeat
-                            // entry, at entry before anything else (the re-arm
-                            // lands as its own TIMER_OP_ONESHOT entry later in
-                            // the tick handling).
-                            crate::drivers::intc::apic::timer_event_record(
-                                cpu_id,
-                                crate::drivers::intc::apic::TIMER_OP_SERVICE,
-                                0,
-                                0,
-                            );
-                            crate::interrupt::preempt::TICK_ENTRY_PC[cpu_id].store(
-                                crate::sched::current()
-                                    .map(
-                                        |_| crate::interrupt::preempt::preempt_count(),
-                                    )
-                                    .unwrap_or(0) as u32,
-                                core::sync::atomic::Ordering::Relaxed,
-                            );
-                            // 118th monopolist capture: count consecutive ticks
-                            // whose current task carries preempt_count >= 2 (a
-                            // REAL leaked base pair — one base is any in-kernel
-                            // spin section; two held across >= 50 ticks = 0.5 s is
-                            // the unpreemptible incumbent shape). Diagnostic print
-                            // only — no state is rewritten (the 29c2acba/393c04cf8
-                            // ban is on wake-path heals and time-based slot
-                            // CONVICTIONS, not on naming). One-shot per boot.
-                            {
-                                static MONO_TICKS: [core::sync::atomic::AtomicU32; 8] =
-                                    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
-                                static MONO_PID: [core::sync::atomic::AtomicU32; 8] =
-                                    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
-                                static MONO_DONE: core::sync::atomic::AtomicBool =
-                                    core::sync::atomic::AtomicBool::new(false);
-                                let ci = (cpu_id & 7) as usize;
-                                if let Some(t) = crate::sched::current() {
-                                    // SAFETY: read-only diagnostic access to the
-                                    // interrupted current task.
-                                    // PER-CPU MIGRATION: cpu word.
-                                    let (pc, pid) = (
-                                        crate::interrupt::preempt::preempt_count(),
-                                        unsafe { (*t).pid() },
-                                    );
-                                    if pc >= 2 {
-                                        let prev_pid =
-                                            MONO_PID[ci].load(core::sync::atomic::Ordering::Relaxed);
-                                        if prev_pid != pid as u32 {
-                                            MONO_PID[ci].store(pid as u32, core::sync::atomic::Ordering::Relaxed);
-                                            MONO_TICKS[ci].store(1, core::sync::atomic::Ordering::Relaxed);
-                                        } else {
-                                            let n = MONO_TICKS[ci]
-                                                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                                            if n == 50
-                                                && !MONO_DONE.swap(true, core::sync::atomic::Ordering::AcqRel)
-                                            {
-                                                // SAFETY: read-only comm access.
-                                                let cb =  (*t).comm() ;
-                                                let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
-                                                let comm =
-                                                    core::str::from_utf8(&cb[..cl]).unwrap_or("?");
-                                                // HOTPATH-PRINT: budget-gated —
-                                                // one-shot at 50 consecutive
-                                                // monopolist ticks (MONO_TICKS
-                                                // latch above).
-                                                crate::pr_warn!(
-                                                    "MONOPOLIST-TICK pid={} ({}) preempt={} cpu={} last_rip={:#x} — remote bt follows",
-                                                    pid,
-                                                    comm,
-                                                    pc,
-                                                    cpu_id,
-                                                    regs_ref.rip
-                                                );
-                                                crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(
-                                                    cpu_id as usize,
-                                                );
-                                            }
-                                        }
-                                    } else {
-                                        MONO_TICKS[ci].store(0, core::sync::atomic::Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                            // leg-33B: the interrupted RIP rides the same slot —
-                            // the strand census's incumbent attribution
-                            // (TICK_ENTRY_RIP).
-                            crate::interrupt::preempt::TICK_ENTRY_RIP[cpu_id].store(
-                                regs_ref.rip,
-                                core::sync::atomic::Ordering::Relaxed,
-                            );
-                            // runq-strand lane: mode + identity + freshness for
-                            // that RIP — the monopolist census needs to know
-                            // whether the spin is USER or KERNEL mode and which
-                            // incumbent the stamp belongs to.
-                            crate::interrupt::preempt::TICK_ENTRY_CS[cpu_id].store(
-                                regs_ref.cs as u64,
-                                core::sync::atomic::Ordering::Relaxed,
-                            );
-                            crate::interrupt::preempt::TICK_ENTRY_PID[cpu_id].store(
-                                crate::sched::current()
-                                    .map(|t| t.pid())
-                                    .unwrap_or(0),
-                                core::sync::atomic::Ordering::Relaxed,
-                            );
-                            crate::interrupt::preempt::TICK_ENTRY_JIF[cpu_id].store(
-                                crate::drivers::timer::get_jiffies(),
-                                core::sync::atomic::Ordering::Relaxed,
-                            );
-                            // 118th param-stall conviction dump (one-shot once
-                            // jiffies >= 30 000 = 300 s, rux:schedtrace (retired dfx=schedtrace)-gated): the
-                            // OH ladder stall reduces to init handling zero
-                            // param-set messages — this dumps init's fd inventory +
-                            // socket queue depths + epoll interest sets + the trace
-                            // tail, naming which hypothesis owns it (ET edge loss /
-                            // always-ready fd / empty-queue sender wedge). Diagnostic
-                            // prints only; one per boot.
-                            {
-                                // Arm the LASTSYS latch from the first tick on
-                                // hunt boots (see dispatch.rs lastsys_latch_arm).
-                                crate::syscall::dispatch::lastsys_latch_arm();
-                                // 118th PID-1 WATCH: the ladder break is init's
-                                // main thread parked in a never-returning
-                                // epoll_pwait(5,-1) while a sibling thread iterates
-                                // the SAME epoll instance (721 scans) — the wake
-                                // reaches one waiter and not the other. Put pid 1
-                                // on the wakewatch from tick one so its ring names
-                                // which stage (wake/link/pick) eats its events.
-                                // 119th conviction fix: the old guard required
-                                // current().is_none(), but a timer tick interrupts
-                                // a live task — current() is Some — so the add
-                                // NEVER RAN and the first capture's empty ring was
-                                // an artifact of the guard, not evidence. Add
-                                // unconditionally (once); ww_watch_add is
-                                // idempotent anyway.
-                                static WW_P1_DONE: core::sync::atomic::AtomicBool =
-                                    core::sync::atomic::AtomicBool::new(false);
-                                if !WW_P1_DONE.load(core::sync::atomic::Ordering::Relaxed) {
-                                    // SAFETY: read-only lookup in the pid hash.
-                                    let t =  crate::sched::find_task_by_pid(1) ;
-                                    if !t.is_null() {
-                                        crate::sched::sched::ww_watch_add(t);
-                                        WW_P1_DONE.store(true, core::sync::atomic::Ordering::Release);
-                                        // HOTPATH-PRINT: timer-tick one-shot/budgeted above
-                                        crate::pr_warn!(
-                                            "WW-P1-WATCH-ADD task={:#x} landed at jiffies={}",
-                                            t as usize,
-                                            crate::drivers::timer::get_jiffies()
-                                        );
-                                    }
-                                }
-                                static PS_DONE: core::sync::atomic::AtomicBool =
-                                    core::sync::atomic::AtomicBool::new(false);
-                                static PS_DONE2: core::sync::atomic::AtomicBool =
-                                    core::sync::atomic::AtomicBool::new(false);
-                                if !PS_DONE2.load(core::sync::atomic::Ordering::Relaxed)
-                                    && crate::drivers::timer::get_jiffies() >= 24_000
-                                    && crate::trace::EVENT_SCHEDTRACE.armed()
-                                    && !PS_DONE2.swap(true, core::sync::atomic::Ordering::AcqRel)
-                                {
-                                    // HOTPATH-PRINT: one-shot at 240s
-                                    // (PS_DONE2 latch above).
-                                    crate::pr_warn!("=== SECOND DUMP (240s trend) ===");
-                                    crate::syscall::misc::param_stall_dump();
-                                }
-                                if !PS_DONE.load(core::sync::atomic::Ordering::Relaxed)
-                                    && crate::drivers::timer::get_jiffies() >= 18_000
-                                    && crate::trace::EVENT_SCHEDTRACE.armed()
-                                    && !PS_DONE.swap(true, core::sync::atomic::Ordering::AcqRel)
-                                {
-                                    crate::syscall::misc::param_stall_dump();
-                                }
-                            }
-                            crate::drivers::input::input_debug_tick();
-                            crate::interrupt::preempt::irq_enter();
-                            // LAPIC EOI FIRST (same discipline as the PIC path):
-                            // the scheduler call below can switch tasks, and the
-                            // in-service bit would block further delivery.
-                            crate::drivers::intc::apic::eoi();
-                            handle_timer_tick(regs_ref, cpu_id);
-                            crate::interrupt::preempt::irq_exit();
-                            irq_exit_maybe_preempt_kernel(regs_ref);
+                            // run_sysvec_on_irqstack_cond shape: the whole
+                            // tick service (event record, census stamps,
+                            // irq_enter/EOI/handle_timer_tick/irq_exit) runs
+                            // on the hardirq stack via the cond wrapper; the
+                            // idtentry-exit pieces (kernel preemption hook)
+                            // stay on the interrupted stack below.
+                            run_irq_on_irqstack_cond(irq_arm_local_timer, regs, cpu_id, vector);
+irq_exit_maybe_preempt_kernel(regs_ref);
                         }
 
 
@@ -15618,9 +15439,9 @@ pub mod x86_64 {
                                                     cpu_id,
                                                     regs_ref.rip
                                                 );
-                                                let _ = crate::arch::ipi::remote_backtrace(
+                                                // reference trigger_single_cpu_backtrace (NMI backtrace)
+                                                crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(
                                                     cpu_id as usize,
-                                                    "monopolist-tick",
                                                 );
                                             }
                                         }
