@@ -180,12 +180,19 @@ pub fn pid_hash_remove(pid: u32) {
 /// cpu mid-read, and retrofitting 56 call sites with puts would leak
 /// slots on every missed one.
 pub fn pid_hash_lookup_pinned(pid: u32) -> *mut Task {
+    // get_task_struct() inside the read-side section (the reference's
+    // find_task_by_vpid() caller): the count must be taken while
+    // rcu_read_lock() still holds, because that is the only thing a
+    // grace period waits for. Taken after rcu_read_unlock(), the object
+    // may already be freed and the increment lands on freed memory.
+    rcu::rcu_read_lock();
     let t = pid_hash_lookup(pid);
     if !t.is_null() {
         crate::process::edges::borrow_task(t)
             .task_refcnt
             .fetch_add(1, Ordering::AcqRel);
     }
+    rcu::rcu_read_unlock();
     t
 }
 
