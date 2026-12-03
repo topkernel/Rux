@@ -309,6 +309,22 @@ pub fn free_fork_pt_regs(t: &Task) {
     unsafe { dealloc(p as *mut u8, layout) };
 }
 
+/// Address of a task's `rcu_head`, for `call_rcu()`.
+///
+/// INV-PROC-RCU-1: `p` is non-null and points at a `Task` that is off
+/// every CPU and unreachable (pid hash and process tree detached), and
+/// whose `rcu` head has not been queued before (one `call_rcu()` per
+/// task). The grace period keeps the page mapped until the callback
+/// returns, and the callback recovers the task from the head with
+/// `sync::edges::rcu_container_of`.
+#[inline]
+pub fn task_rcu_head(p: *mut Task) -> *const crate::sync::RcuHead {
+    debug_assert!(!p.is_null());
+    // SAFETY: INV-PROC-RCU-1 — an address computation through a pointer
+    // the caller proves live; no field is read or written.
+    unsafe { core::ptr::addr_of!((*p).rcu) }
+}
+
 /// The exit path's return to the kernel root page table before the mm
 /// is dropped.
 ///

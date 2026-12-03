@@ -111,6 +111,7 @@ never had), so every state a CPU can sit in is accounted for:
 | `get_state_synchronize_rcu`, `start_poll_synchronize_rcu(_common)`, `poll_state_synchronize_rcu`, `cond_synchronize_rcu` | same | |
 | `ct_nmi_enter`, `ct_nmi_exit`, `ct_idle_enter`, `ct_idle_exit`, `rcu_dynticks_snap`, `rcu_dynticks_in_eqs(_since)`, `rcu_momentary_dyntick_idle` | `ct_irq_enter`, `ct_irq_exit`, `ct_idle_enter`, `ct_idle_exit`, same | |
 | `rcu_init`, `rcu_cpu_starting`, `rcu_spawn_gp_kthread` | same | see §5 |
+| `put_task_struct_rcu_user`, `delayed_put_task_struct` (kernel/exit.c) | `process/exit.rs`, same names | the head is `Task.rcu`; see §6 |
 
 ## 5. Differences from the reference
 
@@ -183,9 +184,23 @@ what a grace period guarantees.
 
 ## 6. Call sites
 
-Until the exit and reclaim paths move to `call_rcu()` (the reference's
-`delayed_put_task_struct` / `__mmdrop` / `file_free_rcu` shapes), they
-keep their old names and each is the reference primitive it meant:
+**Tasks.** `release_task`, the dead-thread sweep and the deferred-leader
+finisher end in `put_task_struct_rcu_user()`: `call_rcu(&task.rcu,
+delayed_put_task_struct)`, queued once the task's final context switch
+is known complete, and the callback frees the kernel stack and the task
+storage in the RCU softirq. The reference knows the switch is complete
+through the scheduler's `rcu_users` reference, dropped in
+`finish_task_switch`; Rux knows it through its switch markers
+(`on_cpu`, the switch-out marker, `terminal_switch_done`), which this
+port left as they were. `sched/reapdrain.rs` is the tick drainer that
+watches those markers for reaped tasks; a completed entry is queued
+with the same call. Before 2026-12-03 each of these paths slept a
+grace period (`synchronize_rcu()`), and the drainer polled
+`poll_state_synchronize_rcu()` once per tick.
+
+**Files.** Until the file release moves to `call_rcu(file_free_rcu)`,
+`fs/fdreap.rs` keeps its old names; each is the reference primitive it
+meant:
 
 | Old name | Now |
 |---|---|

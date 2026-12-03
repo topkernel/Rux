@@ -1688,6 +1688,12 @@ pub struct Task {
     /// contract as journal_handle above.
     #[cfg(feature = "debug-active")]
     pub kr_ret_stack: crate::trace::kprobe::RetStack,
+
+    /// `struct rcu_head rcu`: the handoff to delayed_put_task_struct.
+    /// A task that is off every CPU and unreachable is queued here
+    /// (put_task_struct_rcu_user()); the callback frees its kernel stack
+    /// and storage after the grace period. Usable once per task.
+    pub rcu: crate::sync::RcuHead,
 }
 
 /// One classic BPF instruction (struct sock_filter): { code, jt, jf, k }.
@@ -2002,6 +2008,7 @@ impl Task {
             cgroup_mem_charged: AtomicU64::new(0),
             #[cfg(feature = "debug-active")]
             kr_ret_stack: crate::trace::kprobe::RetStack::new(),
+            rcu: crate::sync::RcuHead::new(),
         };
 
         // Initialize children and sibling lists (must be after struct construction)

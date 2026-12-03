@@ -672,24 +672,13 @@ fn free_dead_member(claim: crate::sched::reapdrain::ReapClaim) -> Option<crate::
         }
         return Some(claim);
     }
-    // BOUNDED (lb125 decode): monopolist windows stalled this wait for
-    // tens of seconds, freezing the exit — and every parent behind it.
-    crate::sync::rcu::synchronize_rcu_bounded_pollfirst(1500, "thread-stack-free");
-
-    m.free_kernel_stack();
-
-    // Heap PtRegs from the legacy fork path (unused by the live path).
-    crate::process::edges::free_fork_pt_regs(m);
-
-    // Drop remaining Arc references (mm/fdtable were dropped at exit).
-    m.set_address_space(None);
-    m.set_fdtable(None);
-    m.signal = None;
-    m.set_fs(None);
-
-    crate::process::task::Task::task_put(member);
-    // The burn: the obligation is consumed (the free above ran; the
-    // claim dies with it — no re-park path holds it).
+    // The frame is abandoned, so the storage free is the grace period's
+    // (put_task_struct_rcu_user()): delayed_put_task_struct frees the
+    // stack and the Task once no pid-hash reader can still name this
+    // member. Nothing on the exit path waits for a grace period.
+    put_task_struct_rcu_user(member);
+    // The burn: the obligation is consumed (the callback owns the free;
+    // the claim dies here — no re-park path holds it).
     core::mem::forget(claim);
     None
 }
@@ -844,19 +833,22 @@ const RELEASE_DRAIN_JIFFIES: u64 = 300;
 /// Release task resources when being reaped by parent
 ///
 /// This function is called by do_wait() when reaping a zombie child.
-/// It frees all resources associated with the task:
+/// It finishes the reap semantics (pid hash, process tree, rusage fold,
+/// PID) and hands the storage to the tick drainer:
 /// - Kernel stack
 /// - Address space (Arc reference)
 /// - File descriptor table (Arc reference)
 /// - Signal struct (Arc reference)
 /// - Filesystem info (Arc reference)
-/// - PID
+///
+/// The storage free is `call_rcu()` (put_task_struct_rcu_user()): once
+/// the drainer has seen the final context switch complete it queues the
+/// task, and delayed_put_task_struct frees it after the grace period.
+/// No reader can hold a stale reference past that point.
 ///
 /// # Safety
 /// Caller must ensure task is in ZOMBIE state and not currently running
 // Contract: caller guarantees task is a zombie and no CPU is running it.
-// The RCU grace period in synchronize_rcu() ensures no readers hold stale
-// references.
 pub(crate) fn release_task(task: *mut Task) {
     // SAFETY: zombie per the contract above; the reaper owns the release.
     let t = crate::process::edges::borrow_task_mut(task);
@@ -1120,7 +1112,7 @@ pub(crate) fn release_task(task: *mut Task) {
     // single-threaded shape), so 1000 reaps = 3000 s and P4 could
     // never finish. Over cap (wedged drainer) the old bounded
     // synchronous path stands as the fallback.
-    if !crate::sched::reapdrain::defer_reap_storage(task, t.parent_ptr().map(|p: *const Task| crate::process::edges::borrow_task(p as *mut Task).pid()).unwrap_or(0)) {
+    if !crate::sched::reapdrain::defer_reap_storage(task) {
         // Over-cap fallback: the obligation the drainer could not take
         // is minted here and burned synchronously (the cold path's
         // exactly-once, typed the same way).
@@ -1130,11 +1122,12 @@ pub(crate) fn release_task(task: *mut Task) {
     }
 }
 
-/// The storage half of release_task: everything that actually returns
-/// memory (RCU grace for pid_hash readers, on_cpu wait, kernel stack,
-/// fork PtRegs, Arc references, Task slot). Runs in the reaper's
-/// context on the normal path, and in the LAST dying member's context
-/// for a deferred-release leader (see sweep_dead_threads's finisher).
+/// The storage half of release_task for the fallback paths (the
+/// drainer's over-cap fallback and the deferred-release leader's
+/// finisher): waits for the final context switch, then queues the
+/// storage free (put_task_struct_rcu_user()). Runs in the reaper's
+/// context, or in the LAST dying member's context (see
+/// sweep_dead_threads's finisher).
 ///
 /// # Safety
 /// Caller must ensure `task` is a dead/zombie task no longer reachable
@@ -1160,13 +1153,6 @@ fn release_task_storage(claim: crate::sched::reapdrain::ReapClaim) {
     // SAFETY: unreachable through the pid hash / process tree (the
     // release contract); this call owns the storage.
     let t = crate::process::edges::borrow_task_mut(task);
-    // Wait for any RCU readers that may still be traversing this task's
-    // pid_hash_links node to finish before we free the task memory.
-    // BOUNDED (lb125 decode): pid_hash read sections are preempt-disable
-    // and microseconds long; an unbounded wait here parked init's reaping
-    // behind monopolist windows. 1.5 s is ~1000x any real reader.
-    crate::sync::rcu::synchronize_rcu_bounded_pollfirst(1500, "release-task");
-
     // R9 (NEW2 engine #2): do_exit sets ZOMBIE BEFORE its final schedule(),
     // so a reaping parent could scan the early ZOMBIE and free this task's
     // kernel stack and Task while it is STILL EXECUTING its exit tail on
@@ -1294,26 +1280,66 @@ fn release_task_storage(claim: crate::sched::reapdrain::ReapClaim) {
         core::hint::spin_loop();
     }
 
-    // Free kernel stack
+    // The final switch is done: the grace period owns the free from here.
+    put_task_struct_rcu_user(task);
+    // The burn: the obligation is consumed (the callback owns the free;
+    // the claim dies with it).
+    core::mem::forget(claim);
+}
+
+/// put_task_struct_rcu_user(): queue the storage free of a task that is
+/// off every CPU and unreachable (pid hash and process tree detached).
+/// The reference's release_task ends the same way — it never waits for
+/// a grace period.
+pub(crate) fn put_task_struct_rcu_user(task: *mut Task) {
+    crate::sync::call_rcu(crate::process::edges::task_rcu_head(task), delayed_put_task_struct);
+}
+
+/// delayed_put_task_struct(): the RCU callback. It runs in the RCU
+/// softirq on the cpu that queued it, one grace period later, when no
+/// reader that opened a section before the hash removal can still name
+/// the task. It frees the kernel stack and the task storage, then
+/// re-runs the parent's wake arm (boot-118: a parent parked in wait4 on
+/// this child is notified again in case its park raced the exit's own
+/// notify).
+fn delayed_put_task_struct(head: *mut crate::sync::RcuHead) {
+    let task = crate::sync::edges::rcu_container_of::<Task>(head, core::mem::offset_of!(Task, rcu));
+    let (parent_pid, child_pid) = free_task_storage(task);
+    notify_parent_if_any(parent_pid, child_pid);
+}
+
+/// Everything that returns memory for one task: the kernel stack, the
+/// fork PtRegs, the remaining Arc references (dropped at exit already —
+/// no-ops here) and the Task slot through task_put (R12-5: an
+/// outstanding lookup pin delays the slot free to its own put). Returns
+/// the parent's and the child's pid, read before the page can leave our
+/// hands.
+fn free_task_storage(task: *mut Task) -> (u32, u32) {
+    let t = crate::process::edges::borrow_task_mut(task);
+    let parent_pid = t
+        .parent_ptr()
+        .map(|p| crate::process::edges::borrow_task(p as *mut Task).pid())
+        .unwrap_or(0);
+    let child_pid = t.pid();
     t.free_kernel_stack();
-
-    // Free heap-allocated PtRegs from fork.
-    // copy_thread() allocates PtRegs on the heap for the child's first
-    // context switch; clear_fork_child() keeps the pointer so we can free it here.
     crate::process::edges::free_fork_pt_regs(t);
-
-    // Clear Arc references (this will decrement reference counts)
     t.set_address_space(None);
     t.set_fdtable(None);
     t.signal = None;
     t.set_fs(None);
-
-    // Free Task struct back to kernel heap — via task_put (R12-5): any
-    // outstanding lookup pins delay the actual free to their own put.
     crate::process::task::Task::task_put(task);
-    // The burn: the obligation is consumed (this is the synchronous
-    // path's exactly-once free; the claim dies with it).
-    core::mem::forget(claim);
+    (parent_pid, child_pid)
+}
+
+/// The parent wake arm: a parent parked in wait4 on this child must
+/// observe the completion even when the free ran outside the reaper's
+/// own context. The deferred-notify machinery is the proven channel
+/// (processed on the next schedule tail / repick on the parent's CPU;
+/// single-slot overwrite fires predecessors inline).
+fn notify_parent_if_any(parent_pid: u32, child_pid: u32) {
+    if parent_pid != 0 && parent_pid != child_pid {
+        crate::sched::sched::defer_exit_notify(parent_pid, child_pid);
+    }
 }
 
 /// Process exit
@@ -2358,22 +2384,19 @@ pub fn do_exit(exit_code: i32) -> ! {
             let leader = Task::thread_group_leave(cur);
 
             // r16 (mechanism B, re-landed on the RELEASE-DEFER drain): the
-            // sweep below can SLEEP — free_dead_member ->
-            // synchronize_rcu_bounded_pollfirst/_sleepy arms a PID-keyed
-            // one-shot timer wake for every 1-jiffy poll round (and the
-            // deferred-release finisher at the sweep's tail parks the same
-            // way). Freeing our pid BEFORE the sweep made each such wake
+            // sweep below can SLEEP — free_dead_member's wait for a dead
+            // member's final switch-out yields with schedule() (and the
+            // deferred-release finisher at the sweep's tail waits the same
+            // way). Freeing our pid BEFORE the sweep made a timed wake
             // unresolvable: the expiry hit a freed (possibly reused) pid,
             // WAKE-PID-MISS dropped the token, and the waiter parked past
             // its own deadline — the bound is only re-checked on wake, so
             // the "bounded" wait became a permanent mid-exit sleep (the GB
             // worker wedges; the OH SIGKILL storms reproduce the class).
-            // The hash remove + free now run AFTER the sweep: the tid
-            // lingers only across the sweep, the task never returns to
-            // userspace, and a tgkill/gettid racing this window observes a
-            // PF_EXITING task — the reference's own pre-reap shape.
-            // rcu.rs keeps an independent guard (RCU-SLEEPY-PID-FREE) for
-            // any future pid-then-sleep order.
+            // The hash remove + free run AFTER the sweep: the tid lingers
+            // only across the sweep, the task never returns to userspace,
+            // and a tgkill/gettid racing this window observes a PF_EXITING
+            // task — the reference's own pre-reap shape.
 
             // Opportunistically reclaim older dead members (frees stacks of
             // previously-joined threads; `current` is skipped — on_cpu).

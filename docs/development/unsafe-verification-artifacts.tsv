@@ -2582,3 +2582,4 @@ e78ed1628925	kernel/src/trace/mod.rs	<module>	97		INV:INV-SENDSYNC-1
 d07ead523b93	kernel/src/trace/mod.rs	<module>	2994		INV:INV-TRACERING-1
 b6cd85071784	kernel/src/trace/mod.rs	slot	3004		INV:INV-TRACERING-1
 ce551e850567	kernel/src/trace/mod.rs	slot_mut	3015		INV:INV-TRACERING-1
+400033710ce5	kernel/src/process/unsafe.rs	task_rcu_head	325		INV:INV-PROC-RCU-1
