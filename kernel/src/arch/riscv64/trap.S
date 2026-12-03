@@ -66,8 +66,9 @@
 // riscv64 mainline entry paths already do exactly that (.Lfrom_kernel /
 // .Lfrom_user nest on the task kernel stack). The macro's only consumers
 // were two degenerate paths, both now handled without a switch:
-//   - .Lfrom_user_early (dead-defensive early-boot path): the frame nests
-//     on the current stack (the hart's static boot stack — a kernel VA).
+//   - .Lfrom_user_early (dead-defensive early-boot path): routes to
+//     .Lbadsp_park (no kernel stack exists to recover onto at that
+//     stage; pushing at the user sp would store-fault forever).
 //   - .Luse_trap_stack_user (trap on a task without a kernel stack — the
 //     pathological bringup/dead-task routing window): routes to
 //     .Lbadsp_park, the file's own no-recovery-context response, instead
@@ -371,70 +372,16 @@ trap_entry:
 // ============================================================================
 //
 // There is no user mode before the scheduler starts, and sscratch is
-// initialized by then, so this path cannot be reached in practice. Kept as a
-// safety net with the original (temp-clobbering) behavior.
+// initialized by then, so this path cannot be reached in practice. With the
+// per-CPU interrupt stack removed (reference-riscv64 parity) there is no
+// kernel stack to recover onto here: sp is a USER sp, and pushing the frame
+// at it would store-fault (SUM=0) and re-enter this dispatcher forever — a
+// silent wedge. Park the hart loudly (the .Lbadsp_park response the bad-sp
+// path and .Luse_trap_stack_user use) instead of running on a stack the
+// task does not own.
 //
 .Lfrom_user_early:
-    // In early boot phase, only CPU 0 is running
-    // Save user sp
-    mv t1, sp
-
-    // No stack switch: the frame nests on the current stack (the hart's
-    // static boot stack — a kernel VA). The per-CPU interrupt stack this
-    // path used to switch to is removed (reference-riscv64 parity).
-
-    // Allocate PtRegs space
-    addi sp, sp, -PT_SIZE
-
-    // Save user sp
-    sd t1, PT_SP(sp)
-
-    // Save user tp (hart_id)
-    sd tp, PT_TP(sp)
-
-    // Save general purpose registers
-    sd x1,  PT_RA(sp)
-    sd x3,  PT_GP(sp)
-    // tp already saved
-    sd x5,  PT_T0(sp)
-    sd x6,  PT_T1(sp)
-    sd x7,  PT_T2(sp)
-    sd x8,  PT_S0(sp)
-    sd x9,  PT_S1(sp)
-    sd x10, PT_A0(sp)
-    sd x11, PT_A1(sp)
-    sd x12, PT_A2(sp)
-    sd x13, PT_A3(sp)
-    sd x14, PT_A4(sp)
-    sd x15, PT_A5(sp)
-    sd x16, PT_A6(sp)
-    sd x17, PT_A7(sp)
-    sd x18, PT_S2(sp)
-    sd x19, PT_S3(sp)
-    sd x20, PT_S4(sp)
-    sd x21, PT_S5(sp)
-    sd x22, PT_S6(sp)
-    sd x23, PT_S7(sp)
-    sd x24, PT_S8(sp)
-    sd x25, PT_S9(sp)
-    sd x26, PT_S10(sp)
-    sd x27, PT_S11(sp)
-    sd x28, PT_T3(sp)
-    sd x29, PT_T4(sp)
-    sd x30, PT_T5(sp)
-    sd x31, PT_T6(sp)
-
-    // NOW read CSR (after all registers are saved)
-    csrr t0, sstatus
-    csrr t1, sepc
-    csrr t2, stval
-    csrr t3, scause
-    sd t0, PT_STATUS(sp)
-    sd t1, PT_EPC(sp)
-    sd t2, PT_BADADDR(sp)
-    sd t3, PT_CAUSE(sp)
-
-    j .Lcall_handler
+    j .Lbadsp_park
 
 // ============================================================================
 // Enter trap from user space (normal mode)
