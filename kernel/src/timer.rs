@@ -604,6 +604,13 @@ pub fn expire_hres_inline() -> bool {
     // sides once per 60 s — the wedge is then readable directly as
     // "next is in the wrong domain/unit" or "now is frozen" instead of
     // being inferred from stranded sleepers.
+    //
+    // A future deadline that is legitimately FAR (a 5 s systemd timeout
+    // timer) also satisfies "next > now" on every tick — the streak
+    // fires on healthy boots. The monitor only means something while
+    // the deadline is WITHIN reach (the gate should have opened by
+    // now): guard the streak on `next <= now + one grid period`, and
+    // reset it whenever the deadline moves out of reach.
     {
         static GATE_FALSE_STREAK: [core::sync::atomic::AtomicU64;
             crate::config::MAX_CPUS] =
@@ -616,7 +623,12 @@ pub fn expire_hres_inline() -> bool {
         let cpu = crate::arch::cpu_id() as usize;
         if cpu < crate::config::MAX_CPUS {
             let next = HRES_NEXT.load(Ordering::Acquire);
-            if next > now_time {
+            // One grid period in the time-CSR domain (TIMER_CLOCK_FREQ_HZ
+            // ticks per second, KERNEL_HZ ticks per second).
+            let grid =
+                crate::config::TIMER_CLOCK_FREQ_HZ as u64 / crate::config::KERNEL_HZ as u64;
+            let overdue = next != u64::MAX && next <= now_time.saturating_add(grid);
+            if overdue {
                 let streak = GATE_FALSE_STREAK[cpu].fetch_add(1, Ordering::Relaxed) + 1;
                 if streak >= 100 {
                     let j = crate::drivers::timer::get_jiffies();
