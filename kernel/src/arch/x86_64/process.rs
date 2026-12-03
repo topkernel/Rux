@@ -149,6 +149,14 @@ fn sys_arch_prctl(args: crate::syscall::SyscallArgs) -> i64 {
                                                                     if ok { 0 } else { -crate::errno::constants::EFAULT as i64 }
                                                                 }
                                                                 ARCH_SET_GS => {
+                                                                    // Reference do_arch_prctl_common: a GS base
+                                                                    // at or above TASK_SIZE_MAX is -EPERM.  The
+                                                                    // bound is what makes "a negative GS base
+                                                                    // is the kernel's" true without FSGSBASE
+                                                                    // (trap.S paranoid_entry relies on it).
+                                                                    if addr >= crate::arch::x86_64::mm::memory_layout::TASK_SIZE as u64 {
+                                                                        return -crate::errno::constants::EPERM as i64;
+                                                                    }
                                                                     // SAFETY: see ARCH_SET_FS.
 
                                                                         (*current).thread_mut().gs_base = addr;
