@@ -2193,11 +2193,6 @@ pub const SLOT_W_R56D: u32 = 2;
 pub const SLOT_W_R56C: u32 = 3;
 pub const SLOT_W_STEAL: u32 = 4;
 pub const SLOT_W_ABORT_REPUB: u32 = 5;
-/// r24 (kill10 wedge): idle-loop own-slot heal — the executing idle task
-/// found its own slot naming a real task (the lying-busy-slot shape that
-/// parks wake victims forever on x86_64, where the pid-hash harvester is
-/// gated off).
-pub const SLOT_W_IDLE_HEAL: u32 = 6;
 pub static SLOT_WRITER: [core::sync::atomic::AtomicU32; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CPUS];
 pub static SLOT_WRITER_TASK: [core::sync::atomic::AtomicU64; MAX_CPUS] =
@@ -2206,30 +2201,6 @@ pub static SLOT_WRITER_TASK: [core::sync::atomic::AtomicU64; MAX_CPUS] =
 #[inline]
 fn slot_tag_write(cpu: usize, tag: u32, task: *mut Task) {
     if cpu < MAX_CPUS {
-        SLOT_WRITER[cpu].store(tag, core::sync::atomic::Ordering::Relaxed);
-        SLOT_WRITER_TASK[cpu].store(task as u64, core::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// D-38 (dualslot-elim): the CPU identity is SINGLE-SOURCED — the
-/// sched-layer slot (`PerCpuState.current`, read by get_thread_id()/
-/// current()/every userspace identity derivation on x86_64; INV-SCE-11).
-/// The former second storage (the arch slot PER_CPU[cpu].current_task)
-/// is retired, so there is nothing to pair: this publish writes THE
-/// identity slot and stamps the writer tags. History: the identity used
-/// to live in TWO storages and the heal/repair writers updated only the
-/// sched one — a cpu whose slot was healed to idle kept presenting the
-/// STALE task through current() (scheduler_tick charged it ~1s/s for a
-/// task that never ran, the `next == prev` repick fast path skipped the
-/// context switch forever, the linked worker was never resumed: the
-/// fork-child freeze, RUNNING on_cpu=true pk=LIVE, exactly the P0 face).
-/// resume-hunt first PAIRED every writer (write both slots); this change
-/// removes the second storage outright so an unpaired writer is
-/// structurally impossible.
-#[inline]
-fn publish_cpu_identity(cpu: usize, tag: u32, task: *mut Task) {
-    if cpu < MAX_CPUS {
-        cpu_state_mut(cpu).current = task;
         SLOT_WRITER[cpu].store(tag, core::sync::atomic::Ordering::Relaxed);
         SLOT_WRITER_TASK[cpu].store(task as u64, core::sync::atomic::Ordering::Relaxed);
     }
@@ -8940,21 +8911,6 @@ fn orphan_watch_clear(task: *mut Task) {
     }
 }
 
-/// Per-policy on_rq flag read (cheap, unlocked — a pre-filter only; the
-/// GRQ-locked paths never trust it).
-fn task_onrq_flag(t: &Task) -> bool {
-    match t.policy() {
-        SchedPolicy::Fifo | SchedPolicy::Rr => t.rt_entity().is_on_rq(),
-        SchedPolicy::Deadline => t
-            .dl_entity()
-            .on_rq
-            .load(core::sync::atomic::Ordering::Acquire),
-        SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-            t.sched_entity().is_on_rq()
-        }
-    }
-}
-
 /// Milliseconds since the given CPU last took a scheduler tick (0 when
 /// unknown/early-boot). A slot owned by a CPU that keeps ticking names a
 /// healthy runner; a frozen TOUCH_TS names a hart that stopped executing
@@ -9284,230 +9240,6 @@ pub fn r56_report_switch_abort(cpu: usize, pid: u32) {
     r56_print_pid(b"", pid, b"\n");
 }
 
-/// Lost-park idle-lie report (fix-lostpark lane, rux:lostpark (retired dfx=lostpark)): called
-/// from the idle loop when the CPU's own slot names a real task after
-/// schedule() returned. Rate-limited to one line per CPU per 10 jiffies
-/// with a global budget, direct-console (R34 discipline — the caller may
-/// not hold the GRQ, but the diag path must stay lock-free anyway).
-fn lp_idle_lie_report(cpu: usize) {
-    use crate::debug::taskdump::putc_brief as putchar;
-    static LP_N: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0);
-    static LP_LAST: [core::sync::atomic::AtomicU64; MAX_CPUS] =
-        [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
-    if LP_N.load(core::sync::atomic::Ordering::Relaxed) >= 128 {
-        return;
-    }
-    let jif = crate::drivers::timer::get_jiffies();
-    let last = LP_LAST[cpu.min(MAX_CPUS - 1)].load(core::sync::atomic::Ordering::Relaxed);
-    if jif.wrapping_sub(last) < 10 {
-        return;
-    }
-    if LP_LAST[cpu.min(MAX_CPUS - 1)]
-        .compare_exchange(
-            last,
-            jif,
-            core::sync::atomic::Ordering::AcqRel,
-            core::sync::atomic::Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return;
-    }
-    LP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    fn pdec(mut v: u64) {
-        use crate::debug::taskdump::putc_brief as putchar;
-        let mut buf = [0u8; 20];
-        let mut n = 0;
-        if v == 0 {
-            putchar(b'0');
-            return;
-        }
-        while v > 0 {
-            buf[n] = b'0' + (v % 10) as u8;
-            v /= 10;
-            n += 1;
-        }
-        while n > 0 {
-            n -= 1;
-            putchar(buf[n]);
-        }
-    }
-    fn phex(v: u64) {
-        use crate::debug::taskdump::putc_brief as putchar;
-        for sh in (0..16u32).rev() {
-            let nb = ((v >> (sh * 4)) & 0xF) as u8;
-            putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-        }
-    }
-    // SAFETY: diagnostic reads of the slot-named task; the slot pins it
-    // as this CPU's published current (it cannot be freed while named).
-    {
-        let curr = cpu_state(cpu).current;
-        const M: &[u8] = b"\nLP-IDLE-LIE cpu=";
-        for &b in M {
-            putchar(b);
-        }
-        pdec(cpu as u64);
-        const M2: &[u8] = b" slot_pid=";
-        for &b in M2 {
-            putchar(b);
-        }
-        pdec(crate::sched::edges::task_shared(curr).pid() as u64);
-        const M3: &[u8] = b" st=0x";
-        for &b in M3 {
-            putchar(b);
-        }
-        phex(crate::sched::edges::task_shared(curr).state().bits() as u64);
-        const M4: &[u8] = b" pc=0x";
-        for &b in M4 {
-            putchar(b);
-        }
-        phex(crate::interrupt::preempt::preempt_count() as u64);
-        const M5: &[u8] = b" oncpu=";
-        for &b in M5 {
-            putchar(b);
-        }
-        pdec(crate::sched::edges::task_shared(curr).on_cpu() as u64);
-        let claim = crate::sched::edges::task_shared(curr).running_on_cpu.load(core::sync::atomic::Ordering::Relaxed);
-        const M6: &[u8] = b" cl=";
-        for &b in M6 {
-            putchar(b);
-        }
-        if (claim as i64) < 0 {
-            putchar(b'-');
-        }
-        pdec((claim as i64).unsigned_abs() as u64);
-        const M7: &[u8] = b" pk=";
-        for &b in M7 {
-            putchar(b);
-        }
-        pdec(crate::sched::edges::task_shared(curr).pick_state() as u64);
-        const M8: &[u8] = b" onrq=";
-        for &b in M8 {
-            putchar(b);
-        }
-        pdec(task_onrq_flag(crate::sched::edges::task_shared(curr)) as u64);
-        const M9: &[u8] = b" slotw=";
-        for &b in M9 {
-            putchar(b);
-        }
-        pdec(SLOT_WRITER[cpu].load(core::sync::atomic::Ordering::Relaxed) as u64);
-        const M10: &[u8] = b" wtask=0x";
-        for &b in M10 {
-            putchar(b);
-        }
-        phex(SLOT_WRITER_TASK[cpu].load(core::sync::atomic::Ordering::Relaxed));
-        const M11: &[u8] = b" nr=";
-        for &b in M11 {
-            putchar(b);
-        }
-        pdec(GlobalRunQueue::grq_nr_running() as u64);
-        putchar(b'\n');
-    }
-}
-
-/// r24 (kill10 wedge, LTP lane): idle-loop own-slot heal.
-///
-/// The executing context is this CPU's IDLE task (the only caller is
-/// cpu_idle_loop, after its schedule() returned) — that fact alone makes
-/// the CPU the sole authority on what it is running. If this CPU's slot
-/// names a REAL task at that point, the name is provably stale: every
-/// in-tree path that publishes a real task into a slot does so from
-/// that CPU's own pick inside schedule(), and if the pick had switched,
-/// control would not be back in the idle loop. The named task is left
-/// RUNNING/unlinked with every future wake refused by the curr_on scan
-/// (the WAKE-HEAL-SKIP why=c / W2 family) — permanent on x86_64, where
-/// the pid-hash orphan harvester is gated off (the x86-scribble4 steal
-/// crash) and R56c only heals IDLE-marked slots. kill10's fork/exit
-/// signal storm produces this shape within seconds and parks the whole
-/// process graph; the r23 census carries it as the kill10 FAIL.
-///
-/// Heal deterministically (no time heuristics, no steal of a possibly
-/// live task — the executing idle task IS the proof the slot lies):
-/// rewrite the slot to the idle task under the GRQ, return the un-named
-/// task PINNED (caller requeues it via wake_up_enqueue and task_put's
-/// the pin). Foreign slot writers all hold the GRQ, so the re-read
-/// under the lock closes the race with a concurrent repair.
-pub fn idle_heal_own_slot(cpu: usize) -> *mut Task {
-    if cpu >= MAX_CPUS {
-        return core::ptr::null_mut();
-    }
-    let idle_task = cpu_state(cpu).idle;
-    if idle_task.is_null() {
-        return core::ptr::null_mut();
-    }
-    let mut victim: *mut Task = core::ptr::null_mut();
-    let mut victim_pid = 0u32;
-    let mut prev_tag = 0u32;
-    {
-        let _g = grq().lock_irqsave();
-        let curr = cpu_state(cpu).current;
-        if curr.is_null() || curr == idle_task || crate::sched::edges::task_shared(curr).pid() == 0 {
-            return core::ptr::null_mut();
-        }
-        prev_tag = SLOT_WRITER[cpu].load(core::sync::atomic::Ordering::Relaxed);
-        victim_pid = crate::sched::edges::task_shared(curr).pid();
-        // Pin the page before dropping the slot's implicit pin; if the
-        // page is at its last refcount (exiting), still rewrite the
-        // stale name but do not hand a dead page to the wake path.
-        if !crate::process::task::Task::try_pin(curr) {
-            publish_cpu_identity(cpu, SLOT_W_IDLE_HEAL, idle_task);
-            // r11: the provably-stale name's generation is superseded.
-            pick_gen_supersede(cpu, idle_task);
-            return core::ptr::null_mut();
-        }
-        publish_cpu_identity(cpu, SLOT_W_IDLE_HEAL, idle_task);
-        pick_gen_supersede(cpu, idle_task);
-        // r-strand (lat_fs conviction round, 2026-11-19): the victim may
-        // be CURRENT on ANOTHER cpu — a task is named by exactly one
-        // slot; a second naming cpu holds a stale slot from a switch
-        // whose publish was lost. Requeueing a live-owned victim
-        // inserts a GHOST NODE (linked while running elsewhere — every
-        // later pick refuses it, the tree degrades, the strand
-        // re-forms). Rewrite THIS slot only; the live owner keeps the
-        // task. (The dump evidence: cpu slots `0 319 319 0 ...` — two
-        // slots naming one worker.)
-        let mut live_elsewhere = false;
-        for c in 0..MAX_CPUS {
-            if c != cpu
-                && (cpu_state(c).current == curr
-                    || (SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire)
-                        == curr as u64
-                        && {
-                            let born = SWITCHING_OUT_JIF[c].load(
-                                core::sync::atomic::Ordering::Acquire,
-                            );
-                            born != 0
-                                && crate::drivers::timer::get_jiffies()
-                                    .wrapping_sub(born)
-                                    < SWITCHING_OUT_STALE_JIF
-                        }))
-            {
-                live_elsewhere = true;
-                break;
-            }
-        }
-        if !live_elsewhere {
-            victim = curr;
-        }
-    }
-    // Census (rate-limited): the healed pid + the tag of the writer that
-    // left the stale name — the producer hunt's anchor.
-    static HEAL_N: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0);
-    if HEAL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
-        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above); polled-UART cost bounded by the budget.
-        crate::pr_warn!(
-            "SLOT-LIE-HEALED cpu={} pid={} prev_writer_tag={}",
-            cpu,
-            victim_pid,
-            prev_tag
-        );
-    }
-    victim
-}
-
 pub fn cpu_idle_loop() -> ! {
     use crate::arch;
 
@@ -9624,201 +9356,164 @@ pub fn cpu_idle_loop() -> ! {
             crate::timer::nohz::tick_nohz_idle_enter();
         }
 
-        // Lost-park lie detector (fix-lostpark lane, rux:lostpark (retired dfx=lostpark)): this
-        // CPU just ran schedule() and is about to idle-mark/halt, but its
-        // slot names a REAL task. With an empty global queue that task is
-        // registered-nowhere and "running-nowhere" — every wake of it is
-        // refused by the curr_on scan (the WAKE-HEAL-SKIP why=c family),
-        // so this is exactly the moment the wedge becomes permanent.
-        // Report the victim's ownership word and the SLOT_WRITER tag (the
-        // last writer of the lying slot: 1=pick 2=R56d 3=R56c 4=steal
-        // 5=abort-republish) so the producer is named live.
-        if !is_idle
-            && crate::trace::EVENT_LOSTPARK.armed()
-        {
-            lp_idle_lie_report(cpu_id);
-        }
+        // This frame runs as the idle task only. When schedule() returns
+        // here, this CPU's current slot names the idle task again: a
+        // pick that published another task switched away, and an aborted
+        // switch-in puts prev back (republish_current_after_abort). A
+        // real task named here executes nowhere and every wake of it is
+        // refused; it used to be rewritten to the idle task with the task
+        // re-queued (SLOT-LIE-HEALED). It is a BUG.
+        crate::bug_on!(!is_idle);
+        grq().mark_idle(cpu_id);
+        crate::sync::rcu::rcu_note_context_switch();
+        // WW_IDLE_PHASE 2: idle-marked, inside the R20-2 recheck window.
+        WW_IDLE_PHASE[cpu_id].store(2, core::sync::atomic::Ordering::Release);
 
-        // r24 (kill10 wedge): the same condition, healed instead of only
-        // reported. We are the executing idle task of THIS cpu — the
-        // slot naming a real task here is provably a stale pick mark.
-        // Rewrite it to the idle task and requeue the un-named victim;
-        // its parked wake waiters (WAKE-HEAL-SKIP why=c / W2 refusals)
-        // then succeed on the next kick. Without this, x86_64 has no
-        // healer for the shape at all (harvester gated riscv64-only) and
-        // the whole process graph parks forever (kill10, and the
-        // both-CPU permanent halt variant).
-        let mut is_idle = is_idle;
-        if !is_idle {
-            let victim = idle_heal_own_slot(cpu_id);
-            if !victim.is_null() {
-                is_idle = {
-                    let pcpu = this_cpu();
-                    let curr = pcpu.current;
-                    !curr.is_null() && crate::sched::edges::task_shared(curr).pid() == 0
-                };
-                // Requeue outside the heal's GRQ section (probe-lock
-                // discipline): the pin keeps the page alive; the R46
-                // phantom path inside re-verifies linkage/ownership
-                // under its own lock and refuses a task that exited
-                // under the pin.
-                wake_up_enqueue(victim);
-                crate::process::task::Task::task_put(victim);
-            }
-        }
-
-        if is_idle {
-            grq().mark_idle(cpu_id);
-            crate::sync::rcu::rcu_note_context_switch();
-            // WW_IDLE_PHASE 2: idle-marked, inside the R20-2 recheck window.
-            WW_IDLE_PHASE[cpu_id].store(2, core::sync::atomic::Ordering::Release);
-
-            // R20-2: a task may have been enqueued between schedule()'s
-            // nr_running==0 fast-path read and mark_idle — enqueue_task's
-            // find_idle_cpu missed us (the idle bit was not set yet), so no
-            // resched IPI was sent and WFI would sleep until the next timer
-            // tick (up to 10ms of needless latency). Re-check now: the
-            // mark_idle above makes any enqueue after this point visible to
-            // find_idle_cpu, so the check-then-WFI sequence is closed.
-            if GlobalRunQueue::grq_nr_running() > 0 {
-                grq().clear_idle(cpu_id);
-                continue;
-            }
-
-            // Poll window before halting (closegap lane, 2026-11-02): a
-            // wake dispatch to this idle CPU sets NEED_RESCHED and — while
-            // POLLING_IDLE is published — SKIPS the resched IPI (see
-            // resched_cpu). The poll loop turns the IPI + halt-exit +
-            // idle-loop pass (~2-5 us of KVM exit latency per handoff,
-            // cctx probe: IPI send alone 935-1139 ns waker-side) into a
-            // tens-of-ns spin observe for every idle period shorter than
-            // the window — the lmbench ping-pong class (lat_pipe/lat_ctx/
-            // lat_sem/lat_unix) idles for microseconds between handoffs.
-            // Lost-wake protocol: POLLING_IDLE is cleared BEFORE the final
-            // nr_running/need_resched recheck below, and resched_cpu only
-            // skips the IPI while the flag is set — a dispatch racing the
-            // clear either sees the flag still set (no IPI, but the final
-            // recheck observes the enqueue/flag) or sees it clear (sends
-            // the IPI, which interrupts the halt). Same shape as the
-            // reference's polling-idle / need_resched-before-halt.
-            POLLING_IDLE[cpu_id].store(true, core::sync::atomic::Ordering::Release);
-            let poll_t0 = crate::drivers::timer::monotonic_ns_since_boot();
-            // paired-test 2 (perf-r3, 2026-11-03): the 30 us window already
-            // absorbs most ping-pong handoffs, but the unix r/w roundtrip
-            // anatomy showed IPIs still firing (815/1915 wakes) at a mean
-            // 995 ns — handoffs landing just past the window. Widening to
-            // 120 us keeps the idler spinning through the remaining
-            // near-idle handoffs (each saves the ~1 us IPI+halt-exit
-            // exit latency); the window still closes well before a 250 Hz
-            // tick. Pure-spin, no allocations.
-            //
-            // RT-R4 (idlepoll=us boot knob, the reference's idle=poll
-            // shape): under KVM every halt costs the fire and pick paths
-            // a halt-exit each (the WW6 flat terms: fire ~10 us, pick
-            // ~11-13 us at host load 4-6). An RT workload (cyclictest
-            // i=1000: ~950 us of idle per period) can spend that idle
-            // polling instead — the i=100 rows (no halt crossed) run the
-            // whole wake at the 3 us pick class. Default stays 120 us
-            // (standard boots keep halt power savings); the RT campaign
-            // boots pass idlepoll= to widen it. Parsed once, cached in a
-            // static (cmdline::get_param allocates — never on the idle
-            // path).
-            static IDLE_POLL_WINDOW_NS_CFG: core::sync::atomic::AtomicU64 =
-                core::sync::atomic::AtomicU64::new(u64::MAX);
-            let mut window =
-                IDLE_POLL_WINDOW_NS_CFG.load(core::sync::atomic::Ordering::Relaxed);
-            if window == u64::MAX {
-                window = crate::cmdline::get_param("idlepoll")
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map(|us| us.saturating_mul(1_000))
-                    .unwrap_or(120_000);
-                IDLE_POLL_WINDOW_NS_CFG.store(window, core::sync::atomic::Ordering::Relaxed);
-            }
-            let IDLE_POLL_WINDOW_NS: u64 = window;
-            while crate::drivers::timer::monotonic_ns_since_boot()
-                .saturating_sub(poll_t0)
-                < IDLE_POLL_WINDOW_NS
-            {
-                if need_resched()
-                    || GlobalRunQueue::grq_nr_running() > 0
-                {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-            POLLING_IDLE[cpu_id].store(false, core::sync::atomic::Ordering::Release);
-            // Dekker pairing fence (see resched_cpu): orders this
-            // flag-clear before the recheck loads below against the
-            // waker's NEED_RESCHED-store / flag-load sequence — at least
-            // one side of the race observes the other, so a skipped IPI
-            // is always covered by this recheck and a sent IPI always
-            // interrupts the halt.
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-
-            // Final recheck (closes the poll-clear window; also the R20-2
-            // discipline against an enqueue that landed during the poll).
-            if need_resched() || GlobalRunQueue::grq_nr_running() > 0 {
-                grq().clear_idle(cpu_id);
-                continue;
-            }
-
-            // Poll UART for pending data before entering WFI.
-            // WW_IDLE_PHASE 3: recheck passed, pre-WFI (uart poll window).
-            WW_IDLE_PHASE[cpu_id].store(3, core::sync::atomic::Ordering::Release);
-            // closegap: the port read is a VM exit under KVM — only pay it
-            // when a console reader is actually parked (interactive boots
-            // keep it; benchmark boots with no reader skip one exit per
-            // idle pass, one of the idle-side handoff costs).
-            if crate::console::read_waitq().has_sleepers()
-                && crate::console::uart_has_data()
-            {
-                crate::console::read_waitq().wake_up_one();
-            }
-
-            // printk deferred-console drain (Rule 2, grq-lock-1st): the
-            // idle loop runs with IRQs ON and holds no lock — the best
-            // context to pay the serial baud time of console lines that
-            // printk deferred out of atomic/locked callers. Budget 4 per
-            // idle pass; the tick drains 1/tick as the floor, so a busy
-            // box still drains at ~100 lines/s (the serial line's own
-            // physical rate class).
-            if crate::printk::console_emit_pending_flag() {
-                crate::printk::console_drain_pending(4);
-            }
-
-            // Close the IPI-before-halt window for wake dispatches to an
-            // idle CPU (perf-ipc): a resched IPI that lands between the
-            // nr_running recheck above and the halt below is SERVICED but
-            // consumed — the subsequent WFI would sleep with the task
-            // enqueued and the idle bit already cleared by the claim, and
-            // nothing wakes us until the next tick. The IPI handler sets
-            // our NEED_RESCHED flag; honoring it here (the reference's
-            // need_resched-check-before-halt discipline) skips the halt
-            // and the loop's schedule() picks the dispatched task.
-            if need_resched() {
-                grq().clear_idle(cpu_id);
-                continue;
-            }
-
-            // Enter WFI to halt CPU until next interrupt (timer, UART, IPI).
-            // IRQs must be enabled (SIE=1) so timer ticks and wake-ups arrive.
-            // Charge the WFI residency to the per-CPU idle accounting that
-            // feeds /proc/uptime's second column (P2: real idle stats).
-            let idle_t0 = crate::arch::cpu::read_time();
-            // WW_IDLE_PHASE 4: about to WFI (the mark is set here — a
-            // strand heartbeat reading phase=4 with idle bit CLEAR is the
-            // lost-mark shape directly).
-            WW_IDLE_PHASE[cpu_id].store(4, core::sync::atomic::Ordering::Release);
-            crate::arch::cpu::wfi();
-            // WW_IDLE_PHASE 5: WFI returned, idle accounting + mark clear.
-            WW_IDLE_PHASE[cpu_id].store(5, core::sync::atomic::Ordering::Release);
-            crate::fs::procfs::uptime::account_idle_cycles(
-                cpu_id,
-                crate::arch::cpu::read_time().wrapping_sub(idle_t0),
-            );
-
+        // R20-2: a task may have been enqueued between schedule()'s
+        // nr_running==0 fast-path read and mark_idle — enqueue_task's
+        // find_idle_cpu missed us (the idle bit was not set yet), so no
+        // resched IPI was sent and WFI would sleep until the next timer
+        // tick (up to 10ms of needless latency). Re-check now: the
+        // mark_idle above makes any enqueue after this point visible to
+        // find_idle_cpu, so the check-then-WFI sequence is closed.
+        if GlobalRunQueue::grq_nr_running() > 0 {
             grq().clear_idle(cpu_id);
+            continue;
         }
+
+        // Poll window before halting (closegap lane, 2026-11-02): a
+        // wake dispatch to this idle CPU sets NEED_RESCHED and — while
+        // POLLING_IDLE is published — SKIPS the resched IPI (see
+        // resched_cpu). The poll loop turns the IPI + halt-exit +
+        // idle-loop pass (~2-5 us of KVM exit latency per handoff,
+        // cctx probe: IPI send alone 935-1139 ns waker-side) into a
+        // tens-of-ns spin observe for every idle period shorter than
+        // the window — the lmbench ping-pong class (lat_pipe/lat_ctx/
+        // lat_sem/lat_unix) idles for microseconds between handoffs.
+        // Lost-wake protocol: POLLING_IDLE is cleared BEFORE the final
+        // nr_running/need_resched recheck below, and resched_cpu only
+        // skips the IPI while the flag is set — a dispatch racing the
+        // clear either sees the flag still set (no IPI, but the final
+        // recheck observes the enqueue/flag) or sees it clear (sends
+        // the IPI, which interrupts the halt). Same shape as the
+        // reference's polling-idle / need_resched-before-halt.
+        POLLING_IDLE[cpu_id].store(true, core::sync::atomic::Ordering::Release);
+        let poll_t0 = crate::drivers::timer::monotonic_ns_since_boot();
+        // paired-test 2 (perf-r3, 2026-11-03): the 30 us window already
+        // absorbs most ping-pong handoffs, but the unix r/w roundtrip
+        // anatomy showed IPIs still firing (815/1915 wakes) at a mean
+        // 995 ns — handoffs landing just past the window. Widening to
+        // 120 us keeps the idler spinning through the remaining
+        // near-idle handoffs (each saves the ~1 us IPI+halt-exit
+        // exit latency); the window still closes well before a 250 Hz
+        // tick. Pure-spin, no allocations.
+        //
+        // RT-R4 (idlepoll=us boot knob, the reference's idle=poll
+        // shape): under KVM every halt costs the fire and pick paths
+        // a halt-exit each (the WW6 flat terms: fire ~10 us, pick
+        // ~11-13 us at host load 4-6). An RT workload (cyclictest
+        // i=1000: ~950 us of idle per period) can spend that idle
+        // polling instead — the i=100 rows (no halt crossed) run the
+        // whole wake at the 3 us pick class. Default stays 120 us
+        // (standard boots keep halt power savings); the RT campaign
+        // boots pass idlepoll= to widen it. Parsed once, cached in a
+        // static (cmdline::get_param allocates — never on the idle
+        // path).
+        static IDLE_POLL_WINDOW_NS_CFG: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(u64::MAX);
+        let mut window =
+            IDLE_POLL_WINDOW_NS_CFG.load(core::sync::atomic::Ordering::Relaxed);
+        if window == u64::MAX {
+            window = crate::cmdline::get_param("idlepoll")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|us| us.saturating_mul(1_000))
+                .unwrap_or(120_000);
+            IDLE_POLL_WINDOW_NS_CFG.store(window, core::sync::atomic::Ordering::Relaxed);
+        }
+        let IDLE_POLL_WINDOW_NS: u64 = window;
+        while crate::drivers::timer::monotonic_ns_since_boot()
+            .saturating_sub(poll_t0)
+            < IDLE_POLL_WINDOW_NS
+        {
+            if need_resched()
+                || GlobalRunQueue::grq_nr_running() > 0
+            {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        POLLING_IDLE[cpu_id].store(false, core::sync::atomic::Ordering::Release);
+        // Dekker pairing fence (see resched_cpu): orders this
+        // flag-clear before the recheck loads below against the
+        // waker's NEED_RESCHED-store / flag-load sequence — at least
+        // one side of the race observes the other, so a skipped IPI
+        // is always covered by this recheck and a sent IPI always
+        // interrupts the halt.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+        // Final recheck (closes the poll-clear window; also the R20-2
+        // discipline against an enqueue that landed during the poll).
+        if need_resched() || GlobalRunQueue::grq_nr_running() > 0 {
+            grq().clear_idle(cpu_id);
+            continue;
+        }
+
+        // Poll UART for pending data before entering WFI.
+        // WW_IDLE_PHASE 3: recheck passed, pre-WFI (uart poll window).
+        WW_IDLE_PHASE[cpu_id].store(3, core::sync::atomic::Ordering::Release);
+        // closegap: the port read is a VM exit under KVM — only pay it
+        // when a console reader is actually parked (interactive boots
+        // keep it; benchmark boots with no reader skip one exit per
+        // idle pass, one of the idle-side handoff costs).
+        if crate::console::read_waitq().has_sleepers()
+            && crate::console::uart_has_data()
+        {
+            crate::console::read_waitq().wake_up_one();
+        }
+
+        // printk deferred-console drain (Rule 2, grq-lock-1st): the
+        // idle loop runs with IRQs ON and holds no lock — the best
+        // context to pay the serial baud time of console lines that
+        // printk deferred out of atomic/locked callers. Budget 4 per
+        // idle pass; the tick drains 1/tick as the floor, so a busy
+        // box still drains at ~100 lines/s (the serial line's own
+        // physical rate class).
+        if crate::printk::console_emit_pending_flag() {
+            crate::printk::console_drain_pending(4);
+        }
+
+        // Close the IPI-before-halt window for wake dispatches to an
+        // idle CPU (perf-ipc): a resched IPI that lands between the
+        // nr_running recheck above and the halt below is SERVICED but
+        // consumed — the subsequent WFI would sleep with the task
+        // enqueued and the idle bit already cleared by the claim, and
+        // nothing wakes us until the next tick. The IPI handler sets
+        // our NEED_RESCHED flag; honoring it here (the reference's
+        // need_resched-check-before-halt discipline) skips the halt
+        // and the loop's schedule() picks the dispatched task.
+        if need_resched() {
+            grq().clear_idle(cpu_id);
+            continue;
+        }
+
+        // Enter WFI to halt CPU until next interrupt (timer, UART, IPI).
+        // IRQs must be enabled (SIE=1) so timer ticks and wake-ups arrive.
+        // Charge the WFI residency to the per-CPU idle accounting that
+        // feeds /proc/uptime's second column (P2: real idle stats).
+        let idle_t0 = crate::arch::cpu::read_time();
+        // WW_IDLE_PHASE 4: about to WFI (the mark is set here — a
+        // strand heartbeat reading phase=4 with idle bit CLEAR is the
+        // lost-mark shape directly).
+        WW_IDLE_PHASE[cpu_id].store(4, core::sync::atomic::Ordering::Release);
+        crate::arch::cpu::wfi();
+        // WW_IDLE_PHASE 5: WFI returned, idle accounting + mark clear.
+        WW_IDLE_PHASE[cpu_id].store(5, core::sync::atomic::Ordering::Release);
+        crate::fs::procfs::uptime::account_idle_cycles(
+            cpu_id,
+            crate::arch::cpu::read_time().wrapping_sub(idle_t0),
+        );
+
+        grq().clear_idle(cpu_id);
     }
 }
 
