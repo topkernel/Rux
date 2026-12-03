@@ -325,10 +325,10 @@ fn handle_timer_interrupt(regs: &mut PtRegs, cpu: usize) {
                                                          // 3. Check for soft lockups
                                                          crate::debug::softlockup::check();
 
-                                                         // 4. Reschedule if needed
-                                                         if crate::sched::need_resched() && crate::interrupt::preempt::preemptible() {
-                                                             crate::sched::schedule();
-                                                         }
+                                                         // The tick only raises need_resched (the reference's
+                                                         // scheduler_tick); a hardirq handler cannot schedule — the
+                                                         // irq_enter() bracket holds HARDIRQ_OFFSET and the switch
+                                                         // belongs to the interrupt exit.
 
 }
 
