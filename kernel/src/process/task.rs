@@ -126,6 +126,7 @@ impl StackCache {
 /// Global stack cache instance (wrapped in Spinlock, no separate lock needed).
 static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
 
+
 // ===== Leg-17 packed kstack slab — x86_64 ONLY =====
 //
 // The buddy only serves power-of-two blocks, so a non-power-of-two
@@ -530,19 +531,27 @@ fn stack_cache_free(stack_bottom: *mut u8) {
             }
         }
     }
-    // P3 (stack-align): release decision made under the lock, the
-    // (possibly slow) vmap release performed OUTSIDE it — see push().
-    let defer_arena_free = {
+    // P3 (stack-align): arena stacks bypass the STACK_CACHE freelist —
+    // they are queued for the kstack-reap kernel thread (mm/vmap_stack.rs),
+    // which performs the release in PROCESS context.  The free path's PTE
+    // section + buddy page release + TLB broadcast are unsafe from this
+    // task-work context (timer softirq, IF=0): spinning there on a lock
+    // held by this cpu's own interrupted fork/reclaim is the silent
+    // self-deadlock class (OH 12-04 captures: DEADLOCK ra=Zone::free_pages,
+    // leaked SOFTIRQ_OFFSET on cpu words, frozen grace periods).  The
+    // queue itself is the zombie delay (a dying task can still execute its
+    // final exit-path bytes on the stack — the reference defers vfree the
+    // same way), bounded by ARENA_EVICT_CAP with leak-on-overflow.
+    #[cfg(target_arch = "x86_64")]
+    if crate::mm::vmap_stack::is_arena_stack(stack_bottom as usize) {
+        crate::mm::vmap_stack::defer_release(stack_bottom);
+        return;
+    }
+    {
         let mut cache = STACK_CACHE.lock_irqsave();
         // SAFETY: stack_bottom was allocated by stack_cache_alloc().
-        cache.push(stack_bottom)
-    };
-    #[cfg(target_arch = "x86_64")]
-    if defer_arena_free {
-        crate::mm::vmap_stack::free_stack(stack_bottom);
+        cache.push(stack_bottom);
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = defer_arena_free;
 }
 
 /// Process state flags (bitmap form)

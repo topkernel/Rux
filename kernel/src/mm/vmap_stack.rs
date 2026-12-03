@@ -98,15 +98,28 @@ pub fn alloc_stack() -> *mut u8 {
     core::ptr::null_mut()
 }
 
-/// Free one arena stack (unmap + release pages + recycle the slot).  The
-/// caller has already run the canary verification and the live-rsp0 wait.
+/// Queue one arena stack for release.  Called from the exit path's task
+/// work — timer SOFTIRQ context, IF=0.  Only ENQUEUES (and wakes the
+/// reaper); the release itself (PTE section + page release + broadcast
+/// flush) runs in the reaper's PROCESS context: spinning for the PTE or
+/// ZONE lock from the softirq window is the silent self-deadlock shape
+/// (this cpu's own interrupted fork/reclaim holds them; observed OH
+/// 12-04: DEADLOCK ra=Zone::free_pages, cpu words leaking SOFTIRQ_OFFSET,
+/// grace periods frozen).  Bounded: past ARENA_EVICT_CAP entries the
+/// OLDEST is dropped — leaked, never freed (the file family's leak-beats-
+/// wedge policy); the storm-rate reaper drains far below that cap.
 #[cfg(target_arch = "x86_64")]
-pub fn free_stack(bottom: *mut u8) {
-    imp::free_stack(bottom)
+pub fn defer_release(bottom: *mut u8) {
+    imp::defer_release(bottom)
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn free_stack(_bottom: *mut u8) {}
+pub fn defer_release(_bottom: *mut u8) {}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn free_stack(_bottom: *mut u8) -> bool {
+    true
+}
 
 /// Live (allocated or cached) arena slot count.
 #[cfg(target_arch = "x86_64")]
@@ -181,6 +194,8 @@ mod imp {
 
     /// Arena ready flag: set by init_arena after the PML4 slot exists.
     static READY: AtomicBool = AtomicBool::new(false);
+    /// Release-reaper spawned flag (first arena allocation spawns it).
+    static REAPER_SPAWNED: AtomicBool = AtomicBool::new(false);
     pub static LIVE_SLOTS: AtomicUsize = AtomicUsize::new(0);
     pub static TOTAL_ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
@@ -316,6 +331,13 @@ mod imp {
             return core::ptr::null_mut();
         }
 
+        // The release reaper is spawned from the first allocation (fork /
+        // kthread context — the scheduler is live there; init_arena runs
+        // before it).
+        if !REAPER_SPAWNED.swap(true, Ordering::AcqRel) {
+            spawn_reaper();
+        }
+
         // VA reuse: other CPUs may hold stale translations of this range
         // from its previous owner.  Broadcast a range flush
         // (map_kernel_page already flushed this CPU per page).
@@ -339,15 +361,22 @@ mod imp {
         bottom as *mut u8
     }
 
-    pub fn free_stack(bottom: *mut u8) {
+    pub fn free_stack(bottom: *mut u8) -> bool {
         let addr = bottom as usize;
         let slot = addr - GUARD_SIZE;
 
-        // Unmap the stack body and reclaim the pages.
+        // Unmap the stack body and reclaim the pages.  NON-BLOCKING: this
+        // runs from the timer softirq's task work (IF=0); the PTE section
+        // may be held by THIS cpu's interrupted fork mid-map — spinning
+        // would deadlock silently (the interrupted holder cannot progress
+        // until the iret we never reach).  Busy → deferred release.
         let pages = STACK_SIZE / GUARD_SIZE;
         {
-            let _pte_guard =
-                crate::arch::x86_64::mm::mm_ops::PTE_MODIFY_LOCK.lock();
+            let Some(_pte_guard) =
+                crate::arch::x86_64::mm::mm_ops::PTE_MODIFY_LOCK.try_lock()
+            else {
+                return false;
+            };
             for i in 0..pages {
                 let va = addr + i * GUARD_SIZE;
                 let pa = clear_stack_leaf(va);
@@ -366,6 +395,107 @@ mod imp {
         let mut g = ARENA.lock_irqsave();
         g.free.push(slot);
         LIVE_SLOTS.fetch_sub(1, Ordering::Relaxed);
+        true
+    }
+
+    // ==================== Release FIFO + reaper kthread ====================
+
+    /// Cap on queued releases: past this the OLDEST is dropped (leaked —
+    /// VA + pages never released; the wedge-free failure mode).
+    pub const ARENA_EVICT_CAP: usize = 1024;
+
+    static ARENA_EVICT_FIFO: Spinlock<alloc::collections::VecDeque<usize>> =
+        Spinlock::new(alloc::collections::VecDeque::new());
+    static REAPER_WAKE: AtomicBool = AtomicBool::new(false);
+    static REAPER_TASK: crate::safety::slot::OnceSlot<usize> =
+        crate::safety::slot::OnceSlot::new();
+
+    /// Enqueue one stack bottom for release (SOFTIRQ context — enqueue
+    /// and wake only).
+    pub fn defer_release(bottom: *mut u8) {
+        {
+            let mut fifo = ARENA_EVICT_FIFO.lock_irqsave();
+            if fifo.len() >= ARENA_EVICT_CAP {
+                // Over cap: drop the OLDEST (leak beats wedge).
+                let _ = fifo.pop_front();
+            }
+            fifo.push_back(bottom as usize);
+        }
+        wake_reaper();
+    }
+
+    fn wake_reaper() {
+        if REAPER_WAKE.swap(true, Ordering::AcqRel) {
+            return; // already flagged
+        }
+        if let Some(&addr) = REAPER_TASK.get() {
+            crate::process::task::Task::wake_up(addr as *mut crate::process::task::Task);
+        }
+    }
+
+    /// The release worker: unmap + page release + TLB broadcast in
+    /// PROCESS context (blocking PTE/zone waits are safe here).
+    extern "C" fn reap_fn(_arg: *mut core::ffi::c_void) -> i32 {
+        loop {
+            if crate::process::kthread::kthread_should_stop() {
+                break;
+            }
+            REAPER_WAKE.store(false, Ordering::Release);
+
+            loop {
+                let next = ARENA_EVICT_FIFO.lock_irqsave().pop_front();
+                let Some(bottom) = next else { break };
+                if !free_stack(bottom as *mut u8) {
+                    // PTE section busy (another cpu): re-queue at the
+                    // front and YIELD — process context, so the schedule
+                    // is safe and lets the holder finish; the wake flag
+                    // path or the next pick re-runs the drain.
+                    ARENA_EVICT_FIFO.lock_irqsave().push_front(bottom);
+                    crate::sched::schedule();
+                    break;
+                }
+            }
+
+            // Sleep unless the queue refilled (the ksoftirqd pattern:
+            // set INTERRUPTIBLE, re-check, schedule).
+            if !ARENA_EVICT_FIFO.lock_irqsave().is_empty() {
+                continue;
+            }
+            if let Some(current) = crate::sched::current() {
+                current.set_state(crate::process::task::TaskState::new(
+                    crate::process::task::TaskState::INTERRUPTIBLE,
+                ));
+            }
+            if !ARENA_EVICT_FIFO.lock_irqsave().is_empty() {
+                if let Some(current) = crate::sched::current() {
+                    current.set_state(crate::process::task::TaskState::new(
+                        crate::process::task::TaskState::RUNNING,
+                    ));
+                    crate::sched::dequeue_task(&*current);
+                }
+                continue;
+            }
+            crate::sched::schedule();
+        }
+        0
+    }
+
+    /// Spawn the reaper (once; first arena allocation — process context).
+    fn spawn_reaper() {
+        let task = crate::process::kthread::kthread_run(
+            reap_fn,
+            core::ptr::null_mut(),
+            "kstack-reap",
+        );
+        if let Some(t) = task {
+            REAPER_TASK.publish(t as *mut _ as usize);
+        } else {
+            // Spawn failed (pre-OOM): fall back to leaking — frees stay
+            // queued, nothing is ever released (the wedge-free failure
+            // mode); the next boot re-runs spawn on first alloc.
+            REAPER_SPAWNED.store(false, Ordering::Release);
+            crate::pr_err!("vmap_stack: kstack-reap spawn failed (releases deferred indefinitely)");
+        }
     }
 
     /// Clear one 4K leaf in the static kernel root; returns the mapped
