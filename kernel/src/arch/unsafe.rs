@@ -1761,9 +1761,17 @@ pub mod riscv64 {
             // boot_complete flag forever. Spin instead — the wait is bounded by
             // the BSP's init tail and secondaries have nothing useful to do
             // until then anyway.
+            // Parked until the boot cpu is done: this hart runs no kernel
+            // code at all, which is an extended quiescent state for RCU
+            // (ct_idle_enter) — a grace period must not wait on it.
+            crate::sync::rcu::ct_idle_enter();
             while !is_boot_complete() {
                 core::hint::spin_loop();
             }
+            crate::sync::rcu::ct_idle_exit();
+            // Join the grace periods (idempotent: a cpu the boot cpu
+            // already enrolled on its behalf does nothing here).
+            crate::sync::rcu::rcu_cpu_starting(hart_id);
 
             // Boot CPU has finished init — safe to call kmalloc now.
             crate::sched::init_secondary(hart_id);
@@ -12563,10 +12571,18 @@ pub mod x86_64 {
             // Park until the BSP finished all single-CPU initialization.  HLT
             // with IRQs on: the local timer tick wakes us to re-check the flag
             // (cheap under TCG — a spinning AP would steal host time slices).
+            // The park is an extended quiescent state for RCU (ct_idle_enter):
+            // only the tick interrupts it, and that interrupt's own
+            // enter/exit pair brackets whatever it runs.
+            crate::sync::rcu::ct_idle_enter();
             while !is_boot_complete() {
                 crate::arch::cpu::enable_irq();
                 crate::arch::cpu::wfi();
             }
+            crate::sync::rcu::ct_idle_exit();
+            // Join the grace periods (idempotent: a cpu the boot cpu
+            // already enrolled on its behalf does nothing here).
+            crate::sync::rcu::rcu_cpu_starting(cpu);
 
             // Join the scheduler (registers this CPU's idle task in the
             // per-CPU scheduler state, then never returns).
@@ -21746,9 +21762,16 @@ pub mod aarch64 {
 
             // Wait for boot CPU to finish ALL single-CPU initialization.
             // WFI yields the CPU in QEMU tcg mode.
+            // The park is an extended quiescent state for RCU (ct_idle_enter):
+            // only interrupts leave their enter/exit bracket on it.
+            crate::sync::rcu::ct_idle_enter();
             while !is_boot_complete() {
                 crate::arch::cpu::wfi();
             }
+            crate::sync::rcu::ct_idle_exit();
+            // Join the grace periods (idempotent: a cpu the boot cpu
+            // already enrolled on its behalf does nothing here).
+            crate::sync::rcu::rcu_cpu_starting(cpu);
 
             // Boot CPU has finished init — safe to call kmalloc now.
             crate::sched::init_secondary(cpu);

@@ -340,59 +340,413 @@ pub(crate) fn cpu_local_val<'a, T>(p: *mut T) -> &'a mut T {
     unsafe { &mut *p }
 }
 
-/// Enqueue `head`'s list node onto cpu's callback list (INV-SY-7): the
-/// caller holds the cb_list lock for `cpu`; head.list was initialised
-/// via init() (the RcuHead protocol).
-pub fn rcu_call_enqueue(head: &mut crate::sync::rcu::RcuHead, cpu: usize) {
-    // SAFETY: INV-SY-7 — cb_list lock held; the &mut to the static-mut
-    // element is the lock's own exclusivity.
-    unsafe { crate::sync::rcu::list_add_tail(&mut head.list, &mut crate::sync::rcu::RCU_CBS[cpu]) }
+// ===========================================================================
+// INV-SY-7: the RCU state family (tree RCU port, 2026-12-03).
+// - `RcuData` sits in a static array and `RcuNode` in a static: their
+//   addresses are stable for the life of the kernel.
+// - Every `rcu_seg*` edge mutates or reads ONE cpu's callback list. Only
+//   that cpu touches its own list, and only with its interrupts disabled
+//   (call_rcu, rcu_core and rcu_do_batch all bracket their edits with
+//   local_irq_save): the disabled interrupts are the list's lock, exactly
+//   the reference's rcu_lockdep_assert_cblist_protected().
+// - `rcu_head_setup`/`rcu_cb_invoke` write and read the two words of an
+//   RcuHead that its owner handed to call_rcu; from the enqueue to the
+//   end of its callback the head belongs to the list.
+// ===========================================================================
+
+/// The per-cpu RCU state (`this_cpu_ptr(&rcu_data)` / `per_cpu_ptr`).
+#[inline]
+pub(crate) fn rcu_rdp(cpu: usize) -> &'static crate::sync::rcu::RcuData {
+    // SAFETY: INV-SY-7 — static array element; the caller passes a cpu
+    // below MAX_CPUS (smp_processor_id() or an online mask iteration).
+    unsafe { &crate::sync::rcu::RCU_DATA[cpu] }
 }
 
-/// Re-initialize cpu's callback-list head (INV-SY-7: boot-time init,
-/// or under the cb_list lock).
-pub fn rcu_cbs_init(cpu: usize) {
-    // SAFETY: INV-SY-7 — the cb_list lock protocol serializes this.
-    unsafe { crate::sync::rcu::RCU_CBS[cpu].init() }
+/// The single rcu_node (`rcu_get_root()`).
+#[inline]
+pub(crate) fn rcu_rnp() -> &'static crate::sync::rcu::RcuNode {
+    // SAFETY: INV-SY-7 — the static node.
+    unsafe { &crate::sync::rcu::RCU_NODE }
 }
 
-/// Detach the per-cpu callback list into `batch` (the splice). Caller
-/// holds the cb_list lock for `cpu` (RCU_CBS[cpu] is only accessed by
-/// us); the list pointers were initialised in init().
-pub fn rcu_detach_batch(cpu: usize, batch: &mut crate::list::ListHead) {
-    // SAFETY: INV-SY-7 — cb_list lock held; raw list surgery on
-    // initialized nodes.
+/// rcu_segcblist_init(): all four tails point at the list head.
+pub(crate) fn rcu_seg_init(cpu: usize) {
+    // SAFETY: INV-SY-7 — boot or irq-disabled own-cpu access.
     unsafe {
-        let cbs = &mut crate::sync::rcu::RCU_CBS[cpu];
-        if !cbs.is_empty() {
-            // Splice the list into `batch`.
-            batch.next = cbs.next;
-            batch.prev = cbs.prev;
-            (*batch.next).prev = batch;
-            (*batch.prev).next = batch;
-            cbs.init();
+        let raw = crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get();
+        (*raw).head = core::ptr::null_mut();
+        for t in (*raw).tails.iter_mut() {
+            *t = core::ptr::addr_of_mut!((*raw).head);
+        }
+        crate::sync::rcu::RCU_DATA[cpu].cblist.len.store(0, core::sync::atomic::Ordering::Relaxed);
+        (*raw).seglen = [0; 4];
+        (*raw).flags |= crate::sync::rcu::SEGCBLIST_ENABLED;
+    }
+}
+
+#[inline]
+pub(crate) fn rcu_seg_enabled(cpu: usize) -> bool {
+    // SAFETY: INV-SY-7 — own-cpu read.
+    unsafe { (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).flags & crate::sync::rcu::SEGCBLIST_ENABLED != 0 }
+}
+
+/// rcu_segcblist_empty(): !rsclp->head.
+#[inline]
+pub(crate) fn rcu_seg_empty(cpu: usize) -> bool {
+    // SAFETY: INV-SY-7 — own-cpu read.
+    unsafe { (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).head.is_null() }
+}
+
+/// rcu_segcblist_restempty(rsclp, seg): !*rsclp->tails[seg].
+#[inline]
+pub(crate) fn rcu_seg_restempty(cpu: usize, seg: usize) -> bool {
+    // SAFETY: INV-SY-7 — own-cpu read of a tail that always points into
+    // the list (the head word or a queued RcuHead's next).
+    unsafe { (*(*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).tails[seg]).is_null() }
+}
+
+/// rcu_segcblist_ready_cbs(): enabled && &head != tails[RCU_DONE_TAIL].
+#[inline]
+pub(crate) fn rcu_seg_ready_cbs(cpu: usize) -> bool {
+    // SAFETY: INV-SY-7 — own-cpu read.
+    unsafe {
+        let rsclp = crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get();
+        let enabled = (*rsclp).flags & crate::sync::rcu::SEGCBLIST_ENABLED != 0;
+        enabled
+            && core::ptr::addr_of_mut!((*rsclp).head) as *mut *mut _
+                != (*rsclp).tails[crate::sync::rcu::RCU_DONE_TAIL]
+    }
+}
+
+/// rcu_segcblist_pend_cbs(rsclp): enabled && !restempty(RCU_DONE_TAIL).
+#[inline]
+pub(crate) fn rcu_seg_pend_cbs(cpu: usize) -> bool {
+    // SAFETY: INV-SY-7 — own-cpu read of the enabled flag and one tail.
+    unsafe {
+        let rsclp = crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get();
+        (*rsclp).flags & crate::sync::rcu::SEGCBLIST_ENABLED != 0
+            && !(*(*rsclp).tails[crate::sync::rcu::RCU_DONE_TAIL]).is_null()
+    }
+}
+
+/// rcu_segcblist_n_cbs(): rsclp->len (kept in an atomic word: rcu_barrier
+/// class readers may look locklessly).
+#[inline]
+pub(crate) fn rcu_seg_n_cbs(cpu: usize) -> i64 {
+    crate::sync::rcu::RCU_DATA[cpu].cblist.len.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn rcu_seg_add_len(cpu: usize, v: i64) {
+    crate::sync::rcu::RCU_DATA[cpu].cblist.len.fetch_add(v, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn rcu_seg_get_seglen(cpu: usize, seg: usize) -> i64 {
+    // SAFETY: INV-SY-7 — own-cpu read.
+    unsafe { (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).seglen[seg] }
+}
+
+#[inline]
+pub(crate) fn rcu_seg_move_seglen(cpu: usize, from: usize, to: usize) {
+    // SAFETY: INV-SY-7 — own-cpu write.
+    unsafe {
+        let seglen = &raw mut (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).seglen;
+        (*seglen)[to] += (*seglen)[from];
+        (*seglen)[from] = 0;
+    }
+}
+
+#[inline]
+pub(crate) fn rcu_seg_set_seglen(cpu: usize, seg: usize, v: i64) {
+    // SAFETY: INV-SY-7 — own-cpu write.
+    unsafe { (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).seglen[seg] = v }
+}
+
+#[inline]
+pub(crate) fn rcu_seg_gp_seq(cpu: usize, seg: usize) -> u64 {
+    // SAFETY: INV-SY-7 — own-cpu read.
+    unsafe { (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).gp_seq[seg] }
+}
+
+#[inline]
+pub(crate) fn rcu_seg_set_gp_seq(cpu: usize, seg: usize, v: u64) {
+    // SAFETY: INV-SY-7 — own-cpu write.
+    unsafe { (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).gp_seq[seg] = v }
+}
+
+#[inline]
+fn tails_differ(a: *mut *mut crate::sync::rcu::RcuHead, b: *mut *mut crate::sync::rcu::RcuHead) -> bool {
+    a != b
+}
+
+/// rcu_segcblist_segempty(rsclp, seg): tails[seg-1] == tails[seg].
+#[inline]
+pub(crate) fn rcu_seg_segempty(cpu: usize, seg: usize) -> bool {
+    // SAFETY: INV-SY-7 — own-cpu read of two tail words.
+    unsafe {
+        let rsclp = crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get();
+        if seg == crate::sync::rcu::RCU_DONE_TAIL {
+            core::ptr::addr_of!((*rsclp).head) as *mut *mut _ == (*rsclp).tails[0]
+        } else {
+            tails_differ((*rsclp).tails[seg - 1], (*rsclp).tails[seg])
         }
     }
 }
 
-/// Invoke every callback of a detached batch (the caller owns the list
-/// exclusively after rcu_detach_batch). Each RcuHead was registered via
-/// call_rcu with a valid func pointer and remains valid until the
-/// callback executes.
-pub fn rcu_invoke_batch(batch: &mut crate::list::ListHead) {
-    // SAFETY: INV-SY-7 — exclusive ownership of the detached batch.
+/// rcu_segcblist_enqueue(): append at RCU_NEXT_TAIL.
+pub(crate) fn rcu_seg_enqueue(cpu: usize, rhp: *mut crate::sync::rcu::RcuHead) {
+    // SAFETY: INV-SY-7 — own-cpu, interrupts disabled (the list's lock);
+    // *tails[NEXT] addresses the last queued head's next word (or the
+    // list head) while rhp is not yet reachable from any other cpu.
     unsafe {
-        let sentinel = batch as *mut crate::list::ListHead;
-        let mut node = batch.next;
-        while node != sentinel {
-            let next = (*node).next;
-            let head = node as *mut crate::sync::rcu::RcuHead;
-            let func = (*head).func;
-            func(head as *mut core::ffi::c_void);
-            node = next;
+        let rsclp = crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get();
+        crate::sync::rcu::RCU_DATA[cpu].cblist.len.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        (*rsclp).seglen[crate::sync::rcu::RCU_NEXT_TAIL] += 1;
+        let raw = (*rhp).inner.get();
+        (*raw).next = core::ptr::null_mut();
+        *(*rsclp).tails[crate::sync::rcu::RCU_NEXT_TAIL] = rhp;
+        (*rsclp).tails[crate::sync::rcu::RCU_NEXT_TAIL] = core::ptr::addr_of_mut!((*raw).next);
+    }
+}
+
+/// rcu_segcblist_extract_done_cbs(): move the ready segment to `rclp`.
+pub(crate) fn rcu_seg_extract_done_cbs(cpu: usize, rclp: &mut crate::sync::rcu::RcuCblist) {
+    // SAFETY: INV-SY-7 — own-cpu, interrupts disabled. The splice moves
+    // the [head, *tails[DONE]) chain out and repoints every tail that
+    // sat at the DONE tail back to the (now empty) list head.
+    unsafe {
+        let rsclp = crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get();
+        let done = crate::sync::rcu::RCU_DONE_TAIL;
+        let enabled = (*rsclp).flags & crate::sync::rcu::SEGCBLIST_ENABLED != 0;
+        if !(enabled && core::ptr::addr_of_mut!((*rsclp).head) as *mut *mut _ != (*rsclp).tails[done]) {
+            return;
+        }
+        // ->len stays: rcu_barrier()-class readers must stay conservative
+        // until rcu_do_batch() accounts the invoked count.
+        rclp.len = (*rsclp).seglen[done];
+        *rclp.tail = (*rsclp).head;
+        rclp.tail = (*rsclp).tails[done];
+        (*rsclp).head = *(*rsclp).tails[done];
+        *(*rsclp).tails[done] = core::ptr::null_mut();
+        let headp = core::ptr::addr_of_mut!((*rsclp).head) as *mut *mut _;
+        for i in (done..crate::sync::rcu::RCU_CBLIST_NSEGS).rev() {
+            if (*rsclp).tails[i] == (*rsclp).tails[done] {
+                (*rsclp).tails[i] = headp;
+            }
+        }
+        (*rsclp).seglen[done] = 0;
+    }
+}
+
+/// rcu_segcblist_insert_done_cbs(): put `rclp` back at the list head.
+pub(crate) fn rcu_seg_insert_done_cbs(cpu: usize, rclp: &mut crate::sync::rcu::RcuCblist) {
+    // SAFETY: INV-SY-7 — own-cpu, interrupts disabled; rclp is the
+    // caller's private extraction list.
+    unsafe {
+        if rclp.head.is_null() {
+            return;
+        }
+        let rsclp = crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get();
+        (*rsclp).seglen[crate::sync::rcu::RCU_DONE_TAIL] += rclp.len;
+        *rclp.tail = (*rsclp).head;
+        (*rsclp).head = rclp.head;
+        let headp = core::ptr::addr_of_mut!((*rsclp).head) as *mut *mut _;
+        for i in 0..4 {
+            if headp == (*rsclp).tails[i] {
+                (*rsclp).tails[i] = rclp.tail;
+            } else {
+                break;
+            }
+        }
+        rclp.head = core::ptr::null_mut();
+        rclp.tail = core::ptr::addr_of_mut!(rclp.head);
+    }
+}
+
+/// rcu_segcblist_advance(rsclp, seq): segments whose ->gp_seq is at or
+/// below `seq` become ready to invoke.
+pub(crate) fn rcu_seg_advance(cpu: usize, seq: u64) {
+    // SAFETY: INV-SY-7 — own-cpu, interrupts disabled; every tail word
+    // written below belongs to this list.
+    unsafe {
+        let rsclp = crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get();
+        let (done, wait, next) = (crate::sync::rcu::RCU_DONE_TAIL, crate::sync::rcu::RCU_WAIT_TAIL, crate::sync::rcu::RCU_NEXT_TAIL);
+        if (*(*rsclp).tails[done]).is_null() {
+            return;
+        }
+        let mut i = wait;
+        while i < next {
+            if seq < (*rsclp).gp_seq[i] {
+                break;
+            }
+            (*rsclp).tails[done] = (*rsclp).tails[i];
+            (*rsclp).seglen[done] += (*rsclp).seglen[i];
+            (*rsclp).seglen[i] = 0;
+            i += 1;
+        }
+        if i == wait {
+            return;
+        }
+        let mut j = wait;
+        while j < i {
+            (*rsclp).tails[j] = (*rsclp).tails[done];
+            j += 1;
+        }
+        // Compact: a now-empty WAIT segment with a non-empty
+        // NEXT_READY segment gets the latter copied down into the gap.
+        let mut j = wait;
+        while i < next {
+            if (*rsclp).tails[j] == (*rsclp).tails[next] {
+                break;
+            }
+            (*rsclp).tails[j] = (*rsclp).tails[i];
+            (*rsclp).seglen[j] += (*rsclp).seglen[i];
+            (*rsclp).seglen[i] = 0;
+            (*rsclp).gp_seq[j] = (*rsclp).gp_seq[i];
+            j += 1;
+            i += 1;
         }
     }
 }
+
+/// rcu_segcblist_accelerate(rsclp, seq): merge every non-done segment
+/// whose ->gp_seq precedes `seq` (and the new-callback segment) into one
+/// segment completed by `seq`. Returns true when callbacks remain
+/// pending for `seq`.
+pub(crate) fn rcu_seg_accelerate(cpu: usize, seq: u64) -> bool {
+    // SAFETY: INV-SY-7 — own-cpu, interrupts disabled; every tail word
+    // written below belongs to this list.
+    unsafe {
+        let rsclp = crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get();
+        let (done, next) = (crate::sync::rcu::RCU_DONE_TAIL, crate::sync::rcu::RCU_NEXT_TAIL);
+        if (*(*rsclp).tails[done]).is_null() {
+            return false;
+        }
+        let mut i = crate::sync::rcu::RCU_NEXT_READY_TAIL;
+        while i > done {
+            if (*rsclp).tails[i] != (*rsclp).tails[i - 1] && (*rsclp).gp_seq[i] < seq {
+                break;
+            }
+            i -= 1;
+        }
+        // rcu_segcblist_restempty(rsclp, i)
+        if (*(*rsclp).tails[i]).is_null() {
+            return false;
+        }
+        i += 1;
+        if i >= next {
+            return false;
+        }
+        let mut j = i + 1;
+        while j <= next {
+            (*rsclp).seglen[i] += (*rsclp).seglen[j];
+            (*rsclp).seglen[j] = 0;
+            j += 1;
+        }
+        while i < next {
+            (*rsclp).tails[i] = (*rsclp).tails[next];
+            (*rsclp).gp_seq[i] = seq;
+            i += 1;
+        }
+        true
+    }
+}
+
+/// rcu_cblist_init().
+pub(crate) fn rcu_cblist_init(rclp: &mut crate::sync::rcu::RcuCblist) {
+    // SAFETY: the caller's private list; tail takes its own head's address.
+    unsafe {
+        rclp.head = core::ptr::null_mut();
+        rclp.tail = core::ptr::addr_of_mut!(rclp.head);
+        rclp.len = 0;
+    }
+}
+
+/// rcu_cblist_dequeue(): pop the first head.
+pub(crate) fn rcu_cblist_dequeue(rclp: &mut crate::sync::rcu::RcuCblist) -> *mut crate::sync::rcu::RcuHead {
+    // SAFETY: the caller's private list; the popped head left the list
+    // before this returns.
+    unsafe {
+        let rhp = rclp.head;
+        if !rhp.is_null() {
+            rclp.head = (*(*rhp).inner.get()).next;
+            if rclp.head.is_null() {
+                rclp.tail = core::ptr::addr_of_mut!(rclp.head);
+            }
+            (*(*rhp).inner.get()).next = core::ptr::null_mut();
+        }
+        rhp
+    }
+}
+
+/// __call_rcu_common(): head->func = func; head->next = NULL.
+pub(crate) fn rcu_head_setup(rhp: *const crate::sync::rcu::RcuHead, func: crate::sync::rcu::RcuCallback) {
+    // SAFETY: INV-SY-7 — rhp is the caller's live object; not yet queued.
+    unsafe {
+        (*(*rhp).inner.get()).func = Some(func);
+        (*(*rhp).inner.get()).next = core::ptr::null_mut();
+    }
+}
+
+/// rcu_do_batch(): read the callback and clear it before the call.
+pub(crate) fn rcu_cb_invoke(rhp: *mut crate::sync::rcu::RcuHead) -> crate::sync::rcu::RcuCallback {
+    // SAFETY: INV-SY-7 — rhp was popped from the caller's private
+    // extraction list; its object lives until the callback returns.
+    unsafe {
+        let raw = (*rhp).inner.get();
+        let f = (*raw).func.unwrap_or(|_| {});
+        (*raw).func = None;
+        f
+    }
+}
+
+/// container_of(): the object that embeds `rhp`, from the field offset the
+/// caller computed with `offset_of!` on its own type.
+#[inline]
+pub(crate) fn rcu_container_of<T>(rhp: *mut crate::sync::rcu::RcuHead, off: usize) -> *mut T {
+    // SAFETY: `off` is the offset of an RcuHead field inside T, so the
+    // subtraction lands on the start of the live T that holds rhp.
+    unsafe { rhp.byte_sub(off) as *mut T }
+}
+
+/// wakeme_after_rcu()'s completion: the on-stack rcu_synchronize the
+/// head belongs to is marked done and its sleeper is woken.
+pub(crate) fn rcu_synchronize_complete(head: *mut crate::sync::rcu::RcuHead) {
+    // SAFETY: INV-SY-7 — `head` is the `head` field of a live
+    // RcuSynchronize (wait_rcu_gp keeps it on its stack until done).
+    unsafe {
+        let rsyn = rcu_container_of::<crate::sync::rcu::RcuSynchronize>(
+            head,
+            core::mem::offset_of!(crate::sync::rcu::RcuSynchronize, head),
+        );
+        (*rsyn).completion.store(true, core::sync::atomic::Ordering::Release);
+        let t = (*rsyn).task.load(core::sync::atomic::Ordering::Relaxed);
+        if !t.is_null() {
+            crate::process::task::Task::wake_up(t);
+        }
+    }
+}
+
+/// The completion flag of the caller's own on-stack rcu_synchronize.
+#[inline]
+pub(crate) fn rcu_synchronize_done(rs: &crate::sync::rcu::RcuSynchronize) -> bool {
+    rs.completion.load(core::sync::atomic::Ordering::Acquire)
+}
+
+// SAFETY: INV-SY-7 — an RcuHead in a static is only written through the
+// call_rcu() edges; its raw pointer is never dereferenced through a shared
+// reference.
+unsafe impl Sync for crate::sync::rcu::RcuHead {}
+// SAFETY: INV-SY-7 — RcuData's cross-cpu words are all atomics; the raw
+// pointers of its callback list are only ever touched through the
+// own-cpu, interrupts-off edges above.
+unsafe impl Sync for crate::sync::rcu::RcuData {}
+// SAFETY: every field is an atomic or a RawSpinlock.
+unsafe impl Sync for crate::sync::rcu::RcuNode {}
+// SAFETY: every field is an atomic; the wait queue's own Sync
+// commitment covers gp_wq.
+unsafe impl Sync for crate::sync::rcu::RcuState {}
 
 // ===========================================================================
 // INV-SY-8: the seqlock snapshot (mainline consolidation, 2026-11-27).

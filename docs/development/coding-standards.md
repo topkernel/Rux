@@ -213,6 +213,29 @@ Rules:
    dereference of a boot made the next faulting CPU spin in
    `die_lock_enter` for the rest of the boot (the OH usb_host storm,
    code-review-2512.md G9).
+9. A grace period is the reference's protocol (docs/architecture/rcu.md):
+   `synchronize_rcu()` returns only after every CPU has passed a
+   quiescent state that followed the call, and `call_rcu()` callbacks
+   run only after the grace period covering their queueing. No
+   "bounded" or "snapshot" grace wait, and no timeout that proceeds to
+   free: a CPU that has not reported is an RCU stall to print, never a
+   reason to release the memory anyway. Incident: the pre-2026-12-03
+   `synchronize_rcu()` compared each CPU's report against a counter
+   that only moved after a callback batch, so it returned at once; the
+   exit paths freed kernel stacks, `MmStruct`s and task storage on that
+   strength and OH boots corrupted memory seconds after the lock
+   screen (two `slub_debug=1` kernels died at the same pid-hash walk
+   reading a freed task).
+10. A CPU state that runs kernel code must be watched by RCU, and a
+   state that runs none must be an extended quiescent state
+   (`ct_irq_enter`/`ct_irq_exit`, `ct_idle_enter`/`ct_idle_exit`). A
+   new place a CPU can idle or park marks itself with them: the kthread
+   credits an unwatched CPU with a quiescent state it never took.
+   Incidents: the secondaries' boot-complete park (the suite's first
+   `synchronize_rcu()` never returned — fixed by marking the park);
+   `pid_hash_lookup_pinned()` takes its reference after the read-side
+   section ended (still open: the count is taken outside
+   `rcu_read_lock()`, which the grace period does not cover).
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
@@ -225,6 +248,12 @@ Review for:
       reads both?
 - [ ] Any crash-report printer that can take the report lock and return
       without releasing it (early or budget return, park)?
+- [ ] Any grace wait that returns on a timeout or on a snapshot rather
+      than on a completed grace period?
+- [ ] Any new idle/park loop a CPU can sit in without
+      `ct_idle_enter()`/`ct_irq_enter()` accounting?
+- [ ] Any RCU lookup that takes a reference to the found object after
+      `rcu_read_unlock()`?
 
 ## 4. Scheduler and task lifecycle
 

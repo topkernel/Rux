@@ -318,6 +318,7 @@ pub mod futex_test;
 pub mod smp;
 #[cfg(feature = "unit-test")]
 pub mod smp_schedule;
+pub mod rcu;
 #[cfg(feature = "unit-test")]
 pub mod preemptive_scheduler;
 pub mod fair_timeline;
@@ -649,6 +650,9 @@ pub fn run_all_tests() {
 
     test_group_start("smp_schedule");
     smp_schedule::test_smp_schedule();
+
+    test_group_start("rcu");
+    rcu::test_rcu();
 
     test_group_start("preemptive_scheduler");
     preemptive_scheduler::test_preemptive_scheduler();

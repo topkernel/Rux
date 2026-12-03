@@ -358,6 +358,10 @@ pub fn __do_softirq() -> bool {
                 // is dispatching when the window wedges.
                 win_note(cpu, true, bit, restart_count, pending);
                 h(bit);
+                // kernel/softirq.c __do_softirq(): a finished handler
+                // ended every read-side section it held, which is a
+                // quiescent point of this cpu (rcu_softirq_qs()).
+                crate::sync::rcu::rcu_softirq_qs();
             }
         }
 

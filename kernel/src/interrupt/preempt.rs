@@ -388,6 +388,10 @@ pub fn check_user_return() {
 #[inline]
 #[track_caller]
 pub fn irq_enter() {
+    // ct_irq_enter(): an interrupt that hits an extended-quiescent cpu
+    // puts it back under RCU's watch for the duration of its handlers
+    // (kernel/context_tracking.c).
+    crate::sync::rcu::ct_irq_enter();
     // Depth bookkeeping: the schedule-entry count clamp consults "is a
     // hardirq bracket in flight on this cpu" (the IRQ-class bits on the
     // word are legal nesting while it is).
@@ -611,6 +615,10 @@ pub fn irq_exit() {
         }
     }
     crate::debug::syscost::zone_hardirq_exit(); // syscost probe (iret frame boundary; no-op when off)
+    // ct_irq_exit(): last, after the softirqs — the outermost exit of an
+    // interrupt that hit an extended-quiescent cpu restores the quiescent
+    // state (kernel/softirq.c irq_exit(): __irq_exit_rcu() then ct_irq_exit()).
+    crate::sync::rcu::ct_irq_exit();
 }
 
 // ============================================================================

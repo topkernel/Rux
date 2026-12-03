@@ -669,6 +669,15 @@ line per id; the contract lives in the owning module.
 - **INV-SREF-1** — StaticRef machine-lifetime storage (kernel/src/safety/ptr.rs)
 - **INV-SY-1** — sync framework edges (kernel/src/sync/edges.rs, L1)
 - **INV-SY-3** — sync framework edges (kernel/src/sync/edges.rs, L1)
+- **INV-SY-7** — the RCU state family (kernel/src/sync/unsafe.rs): `RcuData` sits in a
+  static array and `RcuNode` in a static, so their addresses are stable for the life of the
+  kernel; every `rcu_seg*` edge mutates or reads one cpu's segmented callback list, which only
+  that cpu touches and only with its interrupts disabled (`call_rcu`, `rcu_core` and
+  `rcu_do_batch` bracket their edits with `local_irq_save` — the disabled interrupts are the
+  list's lock, the reference's `rcu_lockdep_assert_cblist_protected()`); `rcu_head_setup` and
+  `rcu_cb_invoke` write and read the two words of an `RcuHead` its owner handed to `call_rcu`,
+  which belongs to the list from the enqueue to the end of its callback; `rcu_container_of`
+  subtracts an `offset_of!` the caller computed on its own type.
 - **INV-UACCESS-1** — UserPtr family (arch/uaccess_safe.rs)
 - **INV-WINDOW-1** — KernelStackWindow stack reads (kernel/src/safety/frame.rs)
 

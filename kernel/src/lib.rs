@@ -1087,6 +1087,16 @@ pub fn rust_main_tail() -> ! {
         // sleeps and grace waits need secondaries online; it must be up
         // before the first userspace close (until then parks take the
         // inline bounded-grace fallback).
+        // The RCU grace-period kthread (rcu_spawn_gp_kthread): same
+        // late-boot slot as the reapers — it sleeps on a wait queue, so it
+        // needs the scheduler and the secondaries online. Every grace
+        // period until now was vacuous (nothing waited for one this early).
+        if crate::sync::rcu::rcu_spawn_gp_kthread() {
+            print_status("sync", "rcu_sched grace-period kthread", true);
+        } else {
+            print_status("sync", "rcu_sched grace-period kthread", false);
+        }
+
         {
             crate::fs::fdreap::init();
             print_status("fs", "fdreapd fd retire reaper", true);

@@ -39,6 +39,6 @@ pub use rwlock::{
     RwSpinlockBhReadGuard, RwSpinlockBhWriteGuard,
 };
 pub use rwsem::{RwSemaphore, Rwsem, RwsemReadGuard, RwsemWriteGuard};
-pub use rcu::{RcuHead, RcuCallback, rcu_read_lock, rcu_read_unlock, call_rcu, synchronize_rcu, synchronize_rcu_bounded};
+pub use rcu::{RcuHead, RcuCallback, rcu_read_lock, rcu_read_unlock, call_rcu, synchronize_rcu};
 pub use percpu::{CpuLocal, CpuLocalRef};
 pub use seqlock::{SeqLock, SeqLockWriteGuard, RawSeqLock};

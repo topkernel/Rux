@@ -1,4 +1,89 @@
 # id	file	fn	line	categories	artifact — machine truth for the gate; edit the artifact column only
+477e6293c78d	kernel/src/sync/unsafe.rs	read_bytes_via_task	57		INV:INV-SY-7
+31f574bcef24	kernel/src/sync/unsafe.rs	read_bytes_via_task	71	volatile,ptr-ops	INV:INV-SY-7
+62abefe979d0	kernel/src/sync/unsafe.rs	read_u32_via_task	85		INV:INV-SY-7
+4fdb9e8d2ff5	kernel/src/sync/unsafe.rs	read_u32_via_task	91	volatile,ptr-ops	INV:INV-SY-7
+8f810f6dff4e	kernel/src/sync/unsafe.rs	word_read	104	ptr-ops	INV:INV-SY-7
+da6ad40d4f64	kernel/src/sync/unsafe.rs	word_cas	114	ptr-ops	INV:INV-SY-7
+46c347a62ad6	kernel/src/sync/unsafe.rs	pt_walk	124		INV:INV-SY-7
+9231e93c2d7c	kernel/src/sync/unsafe.rs	read_volatile_u64	134	volatile,ptr-ops	INV:INV-SY-7
+98539e8c0648	kernel/src/sync/unsafe.rs	read_volatile_u32	141	volatile,ptr-ops	INV:INV-SY-7
+a626373a31f0	kernel/src/sync/unsafe.rs	hbp_set_drn	156	asm	INV:INV-SY-7
+00373feda8e6	kernel/src/sync/unsafe.rs	hbp_write_dr7	171	asm	INV:INV-SY-7
+7cee2d204069	kernel/src/sync/unsafe.rs	hbp_read_dr6	182	asm	INV:INV-SY-7
+b042e60eed4b	kernel/src/sync/unsafe.rs	hbp_write_dr6	194	asm	INV:INV-SY-7
+206b499770ff	kernel/src/sync/unsafe.rs	copy_from_user_bytes	205	ptr-ops	INV:INV-SY-7
+b53eba3f77ab	kernel/src/sync/unsafe.rs	word_write	212	ptr-ops	INV:INV-SY-7
+9f0d417b2b72	kernel/src/sync/unsafe.rs	cell_ref	230		INV:INV-SY-7
+7fc6550783de	kernel/src/sync/unsafe.rs	cell_mut	237		INV:INV-SY-7
+5d17d708b5ae	kernel/src/sync/unsafe.rs	caller_return_address	255	asm	INV:INV-SY-7
+dc3e336f51f4	kernel/src/sync/unsafe.rs	caller_return_address	261	asm	INV:INV-SY-7
+370318e6e30c	kernel/src/sync/unsafe.rs	rawspin_ref	278		INV:INV-SY-7
+9ca5ab329af7	kernel/src/sync/unsafe.rs	read_unaligned_u64	287	ptr-ops	INV:INV-SY-7
+5d3df4a01a6a	kernel/src/sync/unsafe.rs	cpu_local_row_ptr	306		INV:INV-SY-7
+d915f03ad490	kernel/src/sync/unsafe.rs	cpu_local_field_ptrs	315		INV:INV-SY-7
+f846c1b2cdf4	kernel/src/sync/unsafe.rs	cpu_local_in_use	325		INV:INV-SY-7
+0aa3d7b463ba	kernel/src/sync/unsafe.rs	cpu_local_in_use_set	332		INV:INV-SY-7
+80e4debd0d05	kernel/src/sync/unsafe.rs	cpu_local_val	340		INV:INV-SY-7
+49f6e9d0269d	kernel/src/sync/unsafe.rs	rcu_rdp	362		INV:INV-SY-7
+2666106d0906	kernel/src/sync/unsafe.rs	rcu_rnp	369		INV:INV-SY-7
+4cc655ecc04a	kernel/src/sync/unsafe.rs	rcu_seg_init	375		INV:INV-SY-7
+b283795016e1	kernel/src/sync/unsafe.rs	rcu_seg_enabled	390		INV:INV-SY-7
+93f19da681e5	kernel/src/sync/unsafe.rs	rcu_seg_empty	397		INV:INV-SY-7
+e3303c1aa186	kernel/src/sync/unsafe.rs	rcu_seg_restempty	405		INV:INV-SY-7
+316ca839ec1a	kernel/src/sync/unsafe.rs	rcu_seg_ready_cbs	412	ptr-ops	INV:INV-SY-7
+0dd5a0a3ca2b	kernel/src/sync/unsafe.rs	rcu_seg_pend_cbs	425		INV:INV-SY-7
+905f5b2e4879	kernel/src/sync/unsafe.rs	rcu_seg_get_seglen	447		INV:INV-SY-7
+06d13622f713	kernel/src/sync/unsafe.rs	rcu_seg_move_seglen	453		INV:INV-SY-7
+703de1e7fa95	kernel/src/sync/unsafe.rs	rcu_seg_set_seglen	463		INV:INV-SY-7
+f9551fe71691	kernel/src/sync/unsafe.rs	rcu_seg_gp_seq	469		INV:INV-SY-7
+123d3dd184e3	kernel/src/sync/unsafe.rs	rcu_seg_set_gp_seq	475		INV:INV-SY-7
+eae8d4f64095	kernel/src/sync/unsafe.rs	rcu_seg_segempty	487	ptr-ops	INV:INV-SY-7
+c1818b2d965e	kernel/src/sync/unsafe.rs	rcu_seg_enqueue	502		INV:INV-SY-7
+b0c13119c2b5	kernel/src/sync/unsafe.rs	rcu_seg_extract_done_cbs	517	ptr-ops	INV:INV-SY-7
+772d69f8c4df	kernel/src/sync/unsafe.rs	rcu_seg_insert_done_cbs	545	ptr-ops	INV:INV-SY-7
+5a8e479c2c4d	kernel/src/sync/unsafe.rs	rcu_seg_advance	571		INV:INV-SY-7
+f90b52b610e3	kernel/src/sync/unsafe.rs	rcu_seg_accelerate	619		INV:INV-SY-7
+eefab1559e21	kernel/src/sync/unsafe.rs	rcu_cblist_init	658		INV:INV-SY-7
+a275c4277694	kernel/src/sync/unsafe.rs	rcu_cblist_dequeue	669		INV:INV-SY-7
+bdab710c4cfe	kernel/src/sync/unsafe.rs	rcu_head_setup	685		INV:INV-SY-7
+cef9759e911d	kernel/src/sync/unsafe.rs	rcu_cb_invoke	695		INV:INV-SY-7
+b9916b589ed2	kernel/src/sync/unsafe.rs	rcu_container_of	708	ptr-ops	INV:INV-SY-7
+7fc3c8150370	kernel/src/sync/unsafe.rs	rcu_synchronize_complete	716	layout-meta	INV:INV-SY-7
+0f106078c6a5	kernel/src/sync/unsafe.rs	<module>	738		INV:INV-SY-7
+3b849e483ace	kernel/src/sync/unsafe.rs	<module>	740		INV:INV-SY-7
+5f1e035fec69	kernel/src/sync/unsafe.rs	<module>	743		INV:INV-SY-7
+bececac3c592	kernel/src/sync/unsafe.rs	volatile_read_cell	754	volatile	INV:INV-SY-7
+177969c11fbc	kernel/src/sync/unsafe.rs	keyed_raw_unlock	769		INV:INV-SY-7
+b43f05e7f00c	kernel/src/sync/unsafe.rs	<module>	783		INV:INV-SY-7
+5656e9ff4884	kernel/src/sync/unsafe.rs	<module>	784		INV:INV-SY-7
+c6838bbd2656	kernel/src/sync/unsafe.rs	<module>	791		INV:INV-SY-7
+bb75ee635ee9	kernel/src/sync/unsafe.rs	<module>	792		INV:INV-SY-7
+b057f1f48037	kernel/src/sync/unsafe.rs	<module>	796		INV:INV-SY-7
+9bdc263dee1a	kernel/src/sync/unsafe.rs	<module>	797		INV:INV-SY-7
+2b441c82247c	kernel/src/sync/unsafe.rs	<module>	801		INV:INV-SY-7
+bb87aa6cf1b9	kernel/src/sync/unsafe.rs	<module>	802		INV:INV-SY-7
+e435ace6826c	kernel/src/sync/unsafe.rs	<module>	807		INV:INV-SY-7
+618af679d9bb	kernel/src/sync/unsafe.rs	<module>	810		INV:INV-SY-7
+763ae2e8bbc1	kernel/src/sync/unsafe.rs	<module>	813		INV:INV-SY-7
+47ac905bc253	kernel/src/sync/unsafe.rs	<module>	818		INV:INV-SY-7
+ef67ed7b16e9	kernel/src/sync/unsafe.rs	<module>	819		INV:INV-SY-7
+e1c011e68403	kernel/src/sync/unsafe.rs	<module>	822		INV:INV-SY-7
+1513652e2a84	kernel/src/sync/unsafe.rs	<module>	825		INV:INV-SY-7
+d666a5887ab8	kernel/src/sync/unsafe.rs	<module>	828		INV:INV-SY-7
+111b8c3b8517	kernel/src/sync/unsafe.rs	<module>	831		INV:INV-SY-7
+ae496bf9e387	kernel/src/sync/unsafe.rs	<module>	834		INV:INV-SY-7
+6657b0445cfe	kernel/src/sync/unsafe.rs	<module>	837		INV:INV-SY-7
+fc65297a99cd	kernel/src/sync/unsafe.rs	<module>	840		INV:INV-SY-7
+5ef42d8ee0d0	kernel/src/sync/unsafe.rs	<module>	841		INV:INV-SY-7
+80b37fb25031	kernel/src/sync/unsafe.rs	<module>	844		INV:INV-SY-7
+fdb2660b63a1	kernel/src/sync/unsafe.rs	<module>	846		INV:INV-SY-7
+ec7396a0e449	kernel/src/sync/unsafe.rs	<module>	848		INV:INV-SY-7
+d0e97f4cbb20	kernel/src/sync/unsafe.rs	<module>	849		INV:INV-SY-7
+86be5f602f52	kernel/src/sync/unsafe.rs	<module>	850		INV:INV-SY-7
+d70216bfecaf	kernel/src/sync/unsafe.rs	<module>	853		INV:INV-SY-7
+b685b24b4472	kernel/src/sync/unsafe.rs	<module>	856		INV:INV-SY-7
+3f79232212ad	kernel/src/sync/unsafe.rs	<module>	859		INV:INV-SY-7
 b3ce257c19ec	kernel/src/arch/aarch64/boot.rs	get_dtb_pointer	29		INV:F12
 6d10bd2a4eb3	kernel/src/arch/aarch64/context.rs	<module>	332	asm	INV:F19
 7d0a21a55d57	kernel/src/arch/aarch64/context.rs	__switch_mm_linear	335	asm	INV:F19

@@ -444,12 +444,19 @@ pub fn tick_nohz_irq_exit() {
 pub fn tick_nohz_idle_enter() {
     let cpu = crate::arch::cpu_id() as usize;
     ts_of(cpu).inidle.store(true, Ordering::Release);
+    // ct_idle_enter(): from here to the matching exit the cpu is an
+    // extended quiescent state for RCU (kernel/time/tick-sched.c
+    // tick_nohz_idle_enter() -> ct_idle_enter()).
+    crate::sync::rcu::ct_idle_enter();
 }
 
 /// void tick_nohz_idle_exit(void) — clear inidle (state stamp).
 pub fn tick_nohz_idle_exit() {
     let cpu = crate::arch::cpu_id() as usize;
     ts_of(cpu).inidle.store(false, Ordering::Release);
+    // ct_idle_exit(): kernel code runs again — RCU watches this cpu
+    // (kernel/time/tick-sched.c tick_nohz_idle_exit() -> ct_idle_exit()).
+    crate::sync::rcu::ct_idle_exit();
 }
 
 /// The grid period in the nominal read_time() domain (1 s = 10 MHz

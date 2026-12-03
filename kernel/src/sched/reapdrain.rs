@@ -210,9 +210,9 @@ static DRAIN_ACTIVE: core::sync::atomic::AtomicBool =
 /// The in-flight grace batch (switch-stage graduates awaiting grace).
 static GRACE_BATCH: crate::sync::spinlock::Spinlock<Vec<PendingReap>> =
     crate::sync::spinlock::Spinlock::new(Vec::new());
-/// The batch's target generation (0 = none open).
-static GRACE_TARGET: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
+/// The batch's target: the grace-period state cookie poll_state_synchronize_rcu() polls (0 = none open).
+static GRACE_TARGET: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 /// Consecutive drainer runs the current target has been unmet.
 static GRACE_STALL_RUNS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
