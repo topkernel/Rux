@@ -396,19 +396,25 @@ stub_nmi:
     pushq 2*8(%rdx)	/* pt_regs->cs */
     pushq 1*8(%rdx)	/* pt_regs->rip */
     pushq $-1		/* pt_regs->orig_ax */
-    pushq (%rdx)	/* pt_regs->rdx (stashed on entry) */
-    pushq %rcx
-    pushq %rax
-    pushq %r8
-    pushq %r9
-    pushq %r10
-    pushq %r11
-    pushq %rbx
-    pushq %rbp
-    pushq %r12
-    pushq %r13
-    pushq %r14
-    pushq %r15
+    /* ALL 15 GPRs, PUSH_AND_CLEAR_REGS order — the frame must be a full
+     * pt_regs: the 12-03 build missed rdi/rsi here, the frame came out
+     * 16 bytes short with every field above rdx shifted, and every
+     * user-origin NMI killed its task at the exit selector check. */
+    pushq %rdi		/* pt_regs->di */
+    pushq %rsi		/* pt_regs->si */
+    pushq (%rdx)	/* pt_regs->dx (stashed on entry) */
+    pushq %rcx		/* pt_regs->cx */
+    pushq %rax		/* pt_regs->ax */
+    pushq %r8		/* pt_regs->r8 */
+    pushq %r9		/* pt_regs->r9 */
+    pushq %r10		/* pt_regs->r10 */
+    pushq %r11		/* pt_regs->r11 */
+    pushq %rbx		/* pt_regs->bx */
+    pushq %rbp		/* pt_regs->bp */
+    pushq %r12		/* pt_regs->r12 */
+    pushq %r13		/* pt_regs->r13 */
+    pushq %r14		/* pt_regs->r14 */
+    pushq %r15		/* pt_regs->r15 */
     movq %rsp, %rbp
     andq $-16, %rsp
     movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id */
