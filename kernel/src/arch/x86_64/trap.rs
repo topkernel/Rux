@@ -137,10 +137,17 @@ pub const TSS_OFF_RSP0: usize = 0x04;
 pub const TSS_OFF_SP2: usize = 0x14;
 pub const TSS_OFF_IST1: usize = 0x24;
 pub const TSS_OFF_IST2: usize = 0x2c;
+pub const TSS_OFF_IST3: usize = 0x34;
+pub const TSS_OFF_IST4: usize = 0x3c;
 pub const TSS_SIZE: usize = 0x68;
 
 pub(crate) const _: () = assert!(
-    TSS_OFF_RSP0 == 4 && TSS_OFF_SP2 == 0x14 && TSS_OFF_IST1 == 0x24 && TSS_OFF_IST2 == 0x2c
+    TSS_OFF_RSP0 == 4
+        && TSS_OFF_SP2 == 0x14
+        && TSS_OFF_IST1 == 0x24
+        && TSS_OFF_IST2 == 0x2c
+        && TSS_OFF_IST3 == 0x34
+        && TSS_OFF_IST4 == 0x3c
 );
 
 /// The syscall vector used between trap.S and trap_handler (not an IDT
@@ -248,9 +255,16 @@ pub(crate) struct DoubleFaultStack(pub(crate) [u8; 16384]);
 
 /// IST2 stack for the NMI entry (16K per CPU, TSS IST2).  The size is
 /// `NMI_IST_SIZE` in trap.S: the nested-NMI check compares the
-/// interrupted RSP against [top - NMI_IST_SIZE, top).
+/// interrupted RSP against [top - NMI_IST_SIZE, top).  The size is
+/// injected into the assembly through the global_asm! template so the
+/// two cannot drift.
 #[repr(align(16))]
 pub(crate) struct NmiStack(pub(crate) [u8; 16384]);
+
+/// IST3/IST4 stacks for the #DB and #MC entries (16K per CPU each,
+/// TSS IST3/IST4 — the reference's IST_INDEX_DB / IST_INDEX_MCE).
+#[repr(align(16))]
+pub(crate) struct IstStack(pub(crate) [u8; 16384]);
 
 /// GDT: null, code64, data, per-CPU cpu/node segment, (1 unused), user
 /// data, user code64, TSS(16B).  Entry 3 (selector 0x18) is the

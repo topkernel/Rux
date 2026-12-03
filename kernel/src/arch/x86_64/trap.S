@@ -117,7 +117,7 @@
 .set CR4_FSGSBASE,       16
 .set X86_EFLAGS_DF,      0x400
 /* Per-CPU NMI IST stack size — mirrors NMI_STACKS in the arch floor. */
-.set NMI_IST_SIZE,       16384
+.set NMI_IST_SIZE,       {nmi_ist_size}  /* injected from NmiStack's size */
 
 .set SYSCALL_VECTOR, 0x80
 
@@ -793,20 +793,22 @@ paranoid_exit:
 1:  ret
 
 /* ============================================================================
- * #DB (vector 3) and #MC (vector 18) — a port of the reference's
- * idtentry_mce_db (arch/x86/entry/entry_64.S), minus the IST stack: the
- * reference gives both vectors IST stacks because they "can hit any
- * random state"; here they run on the interrupted stack (every #DB/#MC
- * source in this kernel fires from kernel or user code that has a valid
- * kernel stack), and only the GS handling is copied:
+ * #DB (vector 3, IST3) and #MC (vector 18, IST4) — a port of the
+ * reference's idtentry_mce_db (arch/x86/entry/entry_64.S): both vectors
+ * get IST stacks ("they can hit any random state" — the interrupted
+ * kernel stack may be anywhere, including deep inside an entry stub),
+ * and the GS handling is the paranoid pair:
  *
- * If the entry comes from user space it uses the normal entry path
- * including the return to user space work and preemption checks on
- * exit.
+ * If the entry comes from user space the IST still applies (an IST gate
+ * switches RSP regardless of CPL), so the stub switches DOWN from the
+ * IST stack to the current task's kernel stack — the reference's
+ * noist_-prefix path (.Lfrom_usermode_switch_stack_) — rebuilds the
+ * full frame there and runs the normal entry path including the return
+ * to user space work and preemption checks on exit.
  *
- * If hits in kernel mode then it needs to go through the paranoid
- * entry as the exception can hit any random state. No preemption
- * check on exit to keep the paranoid path simple.
+ * If it hits in kernel mode it stays on the IST stack and goes through
+ * the paranoid entry as the exception can hit any random state. No
+ * preemption check on exit to keep the paranoid path simple.
  * ============================================================================
  */
 .macro PARANOID_STUB vec
@@ -814,10 +816,30 @@ paranoid_exit:
 .hidden stub_\vec
 stub_\vec:
     cld
-    pushq $-1
+    /* Stash dx first — it is the scratch register below, and the
+     * hardware frame sits one slot down: rip@8, cs@16, rflags@24,
+     * rsp@32, ss@40. */
+    pushq %rdx
+    testb $3, 16(%rsp)
+    jz .Lparanoid_kernel_\vec
+
+    /* User origin: the IST applied, but the reference runs user hits
+     * as noist on the regular task stack.  Copy the five hardware
+     * words off the IST frame and rebuild the whole pt_regs at the
+     * task stack top (swapgs first — a ring3->ring0 switch has no
+     * user-GS window). */
+    swapgs
+    movq %rsp, %rdx
+    movq %gs:PC_TSS_RSP0, %rsp
+    pushq 40(%rdx)	/* pt_regs->ss */
+    pushq 32(%rdx)	/* pt_regs->rsp */
+    pushq 24(%rdx)	/* pt_regs->flags */
+    pushq 16(%rdx)	/* pt_regs->cs */
+    pushq 8(%rdx)	/* pt_regs->rip */
+    pushq $-1		/* pt_regs->orig_ax */
     pushq %rdi
     pushq %rsi
-    pushq %rdx
+    pushq (%rdx)	/* pt_regs->dx (stashed on entry) */
     pushq %rcx
     pushq %rax
     pushq %r8
@@ -832,12 +854,6 @@ stub_\vec:
     pushq %r15
     movq %rsp, %rbp
     andq $-16, %rsp
-    /*
-     * If the entry is from userspace, treat it as a normal entry.
-     */
-    testb $3, PT_CS(%rbp)
-    jz .Lparanoid_kernel_\vec
-    swapgs
     movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id */
     movq $\vec, %rdx             /* arg2: vector */
     movq %rbp, %rdi              /* arg0: regs */
@@ -845,8 +861,29 @@ stub_\vec:
     movq %rbp, %rsp
     jmp trap_exit
 
-    /* paranoid_entry returns GS information for paranoid_exit in EBX. */
+    /* Kernel origin: the frame is already on the IST stack; GPRs are
+     * still live.  (%rsp) is the dx stash from the entry — pushed in
+     * the dx slot.  paranoid_entry returns GS information for
+     * paranoid_exit in EBX. */
 .Lparanoid_kernel_\vec:
+    pushq $-1
+    pushq %rdi
+    pushq %rsi
+    pushq (%rsp)	/* pt_regs->dx (stashed on entry) */
+    pushq %rcx
+    pushq %rax
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %rbp
+    andq $-16, %rsp
     call paranoid_entry
     movl %gs:PC_CPU_NUMBER, %esi /* arg1: cpu id */
     movq $\vec, %rdx             /* arg2: vector */

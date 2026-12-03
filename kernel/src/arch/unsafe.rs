@@ -15800,10 +15800,16 @@ pub mod x86_64 {
                         &raw const stub_spurious
                     };
                     let dpl = if v == 1 || v == 3 || v == 4 { 3 } else { 0 };
+                    // IST wiring = the reference's ISTG table: #DF IST1,
+                    // NMI IST2, #DB IST3, #MC IST4 (IST_INDEX_DF/NMI/DB/MC).
                     let ist = if v == 8 {
                         1
                     } else if v == 2 {
                         2
+                    } else if v == 3 {
+                        3
+                    } else if v == 18 {
+                        4
                     } else {
                         0
                     };
@@ -15832,11 +15838,16 @@ pub mod x86_64 {
                 let tss = &raw mut TSS_PER_CPU;
                 let ist1 = unsafe { DOUBLE_FAULT_STACKS[cpu].0.as_ptr() as usize + DOUBLE_FAULT_STACKS[cpu].0.len() };
                 // IST2: the NMI entry stack (trap.S stub_nmi runs on it,
-                // reference asm_exc_nmi shape).
+                // reference asm_exc_nmi shape).  IST3/IST4: the #DB and
+                // #MC entry stacks (PARANOID_STUB, idtentry_mce_db shape).
                 let ist2 = unsafe { NMI_STACKS[cpu].0.as_ptr() as usize + NMI_STACKS[cpu].0.len() };
+                let ist3 = unsafe { DB_STACKS[cpu].0.as_ptr() as usize + DB_STACKS[cpu].0.len() };
+                let ist4 = unsafe { MCE_STACKS[cpu].0.as_ptr() as usize + MCE_STACKS[cpu].0.len() };
                 unsafe {
                 (*tss)[cpu].write_u64(TSS_OFF_IST1, ist1 as u64);
                 (*tss)[cpu].write_u64(TSS_OFF_IST2, ist2 as u64);
+                (*tss)[cpu].write_u64(TSS_OFF_IST3, ist3 as u64);
+                (*tss)[cpu].write_u64(TSS_OFF_IST4, ist4 as u64);
                 }
                 unsafe { (*tss)[cpu].write_u64(TSS_OFF_RSP0, 0); } // no task kernel stack until the scheduler starts
 
@@ -15929,9 +15940,17 @@ pub mod x86_64 {
             [const { DoubleFaultStack([0; 16384]) }; crate::config::MAX_CPUS];
 
         /// IST2 — the per-CPU NMI entry stacks (trap.S stub_nmi; its
-        /// `NMI_IST_SIZE` is the array length here).
+        /// `NMI_IST_SIZE` is the array length here, injected through the
+        /// global_asm! template so the asm constant cannot drift).
         pub(crate) static mut NMI_STACKS: [NmiStack; crate::config::MAX_CPUS] =
             [const { NmiStack([0; 16384]) }; crate::config::MAX_CPUS];
+
+        /// IST3/IST4 — the per-CPU #DB and #MC entry stacks (trap.S
+        /// PARANOID_STUB 3/18; the reference's IST_INDEX_DB/IST_INDEX_MCE).
+        pub(crate) static mut DB_STACKS: [IstStack; crate::config::MAX_CPUS] =
+            [const { IstStack([0; 16384]) }; crate::config::MAX_CPUS];
+        pub(crate) static mut MCE_STACKS: [IstStack; crate::config::MAX_CPUS] =
+            [const { IstStack([0; 16384]) }; crate::config::MAX_CPUS];
 
         /// The reference's `__per_cpu_offset`: each CPU's kernel GS base
         /// (its PerCpu slot), indexed by CPU number.  Read by trap.S
@@ -16050,7 +16069,14 @@ pub mod x86_64 {
         }
 
         // INV-ARCH-TRAP-77 (collected 2026-11-27): global_asm! invocation moved verbatim from x86_64/trap.rs
-        core::arch::global_asm!(include_str!("x86_64/trap.S"), options(att_syntax));
+        core::arch::global_asm!(
+            include_str!("x86_64/trap.S"),
+            // The NMI nesting check walks [top - NMI_IST_SIZE, top); the
+            // size must equal the NmiStack array element and lives here so
+            // one definition feeds both (riscv64 trap.S template precedent).
+            nmi_ist_size = const core::mem::size_of::<NmiStack>(),
+            options(att_syntax)
+        );
         // extern declarations duplicated from x86_64/trap.rs (the original
         // block stays in place; duplicate extern decls unify)
         extern "C" {
