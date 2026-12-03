@@ -76,14 +76,6 @@ pub(super) fn region_page_put(page: *mut crate::mm::page_desc::Page) -> i32 {
     unsafe { (*page).put_page() }
 }
 
-/// Take a mapping reference on one region page (the mmap install walk,
-/// review 2R.6).
-pub(super) fn region_page_get(page: *mut crate::mm::page_desc::Page) {
-    // SAFETY: the caller null-checked the pfn_to_page_mut result; the
-    // descriptor exists for this in-RAM page (INV-IOURING-REGION-1).
-    unsafe { (*page).get_page(); }
-}
-
 // ------------------------------------------------------------------
 // Pinned ring derefs
 // ------------------------------------------------------------------

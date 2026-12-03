@@ -68,8 +68,6 @@ pub struct PglistData {
     /// Node present pages (excluding holes)
     node_present_pages: AtomicUsize,
 
-    /// Total reserved pages
-    total_reserved_pages: AtomicUsize,
 
     /// Initialized flag
     initialized: AtomicBool,
@@ -101,7 +99,6 @@ impl PglistData {
             node_start_pfn: AtomicUsize::new(0),
             node_spanned_pages: AtomicUsize::new(0),
             node_present_pages: AtomicUsize::new(0),
-            total_reserved_pages: AtomicUsize::new(0),
             initialized: AtomicBool::new(false),
             lru_heads: {
                 const INIT: AtomicUsize = AtomicUsize::new(0);

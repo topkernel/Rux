@@ -684,6 +684,7 @@ pub(crate) fn do_execve_elf(
     const AT_RANDOM: u64 = 25;
     const AT_EXECFN: u64 = 31;
     /// P2 vDSO: address of the mapped vDSO ELF header page.
+#[cfg(feature = "x86_64")]
     const AT_SYSINFO_EHDR: u64 = 33;
 
     let phent = ehdr.e_phentsize as u64;
@@ -1359,6 +1360,7 @@ pub(crate) fn do_execve_elf(
 
         // Directly modify current trap frame
         // SPP = 0 means return to user mode, SPIE = 1 means enable interrupts
+#[cfg(feature = "riscv64")]
         const SR_SPIE: u64 = 1 << 5;
 
         // SUM is deliberately NOT set (SUM convergence, review SEC): the

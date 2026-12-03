@@ -4618,6 +4618,7 @@ pub(crate) fn seccomp_attach_allowed() -> bool {
 }
 
 /// STRICT-mode allowed set, for the unit rows (per-arch native numbers).
+#[cfg(all(any(target_arch = "riscv64", target_arch = "x86_64"), any(feature = "aarch64", feature = "debug-dlspin")))]
 #[cfg(any(target_arch = "riscv64", target_arch = "x86_64"))]
 pub(crate) fn strict_allowed_for_test() -> &'static [u64; 5] {
     &STRICT_ALLOWED
@@ -6058,6 +6059,7 @@ pub fn sys_riscv_hwprobe(args: SyscallArgs) -> i64 {
     const KEY_IMA_EXT_0: u64 = 4;
     const IMA_EXT_FD: u64 = 1 << 0;
     const IMA_EXT_C: u64 = 1 << 1;
+#[cfg(feature = "riscv64")]
     const IMA_EXT_V: u64 = 1 << 2;
 
     // The V bit follows the boot-primed hart capability (DTB riscv,isa):

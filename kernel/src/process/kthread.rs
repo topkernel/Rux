@@ -23,8 +23,6 @@ use crate::sched;
 struct KthreadInfo {
     /// Whether kthread_stop() has been called
     should_stop: AtomicBool,
-    /// Return value from the thread function
-    result: AtomicI32,
     /// Thread name (shown as "Name:"/comm in /proc like Linux kthreads)
     name: &'static str,
 }
@@ -194,7 +192,6 @@ pub fn kernel_thread_create(
         let mut map = KTHREAD_MAP.lock();
         map.insert(pid, KthreadInfo {
             should_stop: AtomicBool::new(false),
-            result: AtomicI32::new(0),
             name: name,
         });
     }

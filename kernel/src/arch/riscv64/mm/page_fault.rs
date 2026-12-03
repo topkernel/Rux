@@ -70,22 +70,8 @@ pub enum MmFaultResult {
 }
 
 // ==================== Stack Expansion ====================
-/// Try to expand stack when page fault occurs below current stack bottom
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-PAGE-FAULT-10): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn try_expand_stack( addr_space: &AddressSpace, fault_addr: VirtAddr, flags: u32, root_ppn: u64, ) -> MmFaultResult {
-    crate::arch::arch_floor::riscv64::mm::page_fault::try_expand_stack(addr_space, fault_addr, flags, root_ppn)
-}
 
 // ==================== filemap_fault (page-cache mapping, riscv64 port) ====================
-/// Pin the page-cache frame for one page-shaped file offset, populating
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-PAGE-FAULT-9): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn filemap_pin_cache_page( file: &crate::fs::file::File, file_offset: usize, effective_size: usize, hole_as_zero: bool, ) -> Option<u64> {
-    crate::arch::arch_floor::riscv64::mm::page_fault::filemap_pin_cache_page(file, file_offset, effective_size, hole_as_zero)
-}
 
 // ==================== Main Fault Handler ====================
 
@@ -137,13 +123,6 @@ pub(crate) const ANON_FAULTAROUND_PAGES: usize = 32;
 /// sc181: minimum VMA size that gets fault-around (small stacks/brk keep
 /// exact one-page semantics).
 pub(crate) const ANON_FAULTAROUND_MIN_VMA: usize = 1024 * 1024;
-/// sc181: install a FORWARD window of zero pages after a successful
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-PAGE-FAULT-7): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn anon_faultaround_forward( addr_space: &AddressSpace, root_ppn: u64, from_page: usize, vma_end: usize, pte_flags: u64, ) {
-    crate::arch::arch_floor::riscv64::mm::page_fault::anon_faultaround_forward(addr_space, root_ppn, from_page, vma_end, pte_flags)
-}
 
 // ==================== Utility ====================
 
@@ -214,13 +193,6 @@ pub(crate) fn is_protnone_marker(raw: u64) -> bool {
         && (raw & (PageTableEntry::R | PageTableEntry::W | PageTableEntry::X)) == 0
         && (raw >> 10) != 0 // has a PPN
 }
-/// R-WRITESTORM-2: write one 4K leaf PTE (raw bits), same 3-level walk as
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-PAGE-FAULT-6): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn write_pte_raw(root_ppn: u64, vaddr: VirtAddr, bits: u64) {
-    crate::arch::arch_floor::riscv64::mm::page_fault::write_pte_raw(root_ppn, vaddr, bits)
-}
 
 pub(crate) fn read_pte_raw(root_ppn: u64, vaddr: VirtAddr) -> Option<u64> {
     use super::PAGE_SHIFT;
@@ -252,11 +224,4 @@ pub(crate) fn read_pte_raw(root_ppn: u64, vaddr: VirtAddr) -> Option<u64> {
 
         Some(raw)
     }
-}
-/// Handle a swap fault — read the page back from swap and map it.
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-PAGE-FAULT-5): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn handle_swap_fault( addr_space: &AddressSpace, fault_addr: VirtAddr, flags: u32, swap_entry: u64, root_ppn: u64, ) -> MmFaultResult {
-    crate::arch::arch_floor::riscv64::mm::page_fault::handle_swap_fault(addr_space, fault_addr, flags, swap_entry, root_ppn)
 }

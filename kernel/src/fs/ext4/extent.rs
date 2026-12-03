@@ -436,116 +436,6 @@ fn ext4_ext_get_block_ex_inner(
     Ok((0, false))
 }
 
-/// Write-time conversion for unwritten extents: mark the single logical
-/// block WRITTEN, splitting its extent into up to three entries
-/// (unwritten prefix / one written block / unwritten suffix) inside the
-/// root node. Returns the physical block (which the caller must then
-/// materialize — zero it — before any read-modify-write).
-///
-/// Returns `Ok(None)` when the logical block has no extent (hole) and
-/// `Err(IOError)` for deep trees or when the split would overflow the
-/// four root inline entries.
-fn materialize_block_inline(
-    i_block: &mut [u32; 15],
-    logical_block: u64,
-) -> Result<Option<u64>, i32> {
-    // Copy out the scalars first — the mutable rewrite below reborrows
-    // i_block, which the live &Ext4ExtentHeader borrow would conflict with.
-    let (magic, mut n_entries, eh_max, depth): (u16, u16, u16, u16) = {
-        let header = get_extent_header(i_block);
-        (header.eh_magic, header.eh_entries, header.eh_max, header.eh_depth)
-    };
-    if magic != EXT4_EXT_MAGIC || depth != 0 {
-        return Err(errno::Errno::IOError.as_neg_i32());
-    }
-    let max_entries = (60 - core::mem::size_of::<Ext4ExtentHeader>())
-        / core::mem::size_of::<Ext4Extent>();
-    if n_entries as usize > max_entries {
-        return Err(errno::Errno::IOError.as_neg_i32());
-    }
-
-    // Find the covering entry index.
-    let mut hit: Option<usize> = None;
-    {
-        // INV-EXT-VIEW: count validated above.
-        let entries = node_extents(i_block_bytes(i_block), n_entries as usize);
-        for (i, ext) in entries.iter().enumerate() {
-            let start = ext.ee_block as u64;
-            let end = start + ext.length() as u64;
-            if logical_block >= start && logical_block < end {
-                if !ext.is_unwritten() {
-                    // Already written — nothing to convert.
-                    return Ok(Some(ext.start_block() + (logical_block - start)));
-                }
-                hit = Some(i);
-                break;
-            }
-        }
-    }
-    let Some(idx) = hit else {
-        return Ok(None); // hole
-    };
-
-    // Work on a mutable entry view for the split (INV-EXT-VIEW: idx was
-    // found within the validated entry count).
-    let (ee_block, ee_len, phys) = {
-        let entries = node_extents_mut(i_block_bytes_mut(i_block), n_entries as usize);
-        let e = &entries[idx];
-        (e.ee_block, e.length(), e.start_block())
-    };
-
-    let prefix = (logical_block - ee_block as u64) as u16; // blocks before
-    let suffix = ee_len - prefix - 1; // blocks after
-    let needed_extra = (prefix > 0) as u16 + (suffix > 0) as u16;
-    if n_entries + needed_extra > eh_max.min(max_entries as u16) {
-        return Err(errno::Errno::IOError.as_neg_i32());
-    }
-
-    // Rebuild the entry list with the split pieces (single memmove-sized
-    // shift; root arrays are at most 4 entries; INV-EXT-VIEW).
-    {
-        let entries = node_extents_mut(i_block_bytes_mut(i_block), max_entries);
-        // Shift the tail right by needed_extra slots.
-        let tail_len = n_entries as usize - idx - 1;
-        for i in (idx + 1..idx + 1 + tail_len).rev() {
-            entries[i + needed_extra as usize] = entries[i];
-        }
-        let mut slot = idx;
-        if prefix > 0 {
-            entries[slot] = Ext4Extent {
-                ee_block,
-                ee_len: prefix | EXT4_EXT_UNWRITTEN,
-                ee_start_hi: (phys >> 32) as u16,
-                ee_start_lo: phys as u32,
-            };
-            slot += 1;
-        }
-        entries[slot] = Ext4Extent {
-            ee_block: (ee_block as u64 + prefix as u64) as u32,
-            ee_len: 1, // written
-            ee_start_hi: ((phys + prefix as u64) >> 32) as u16,
-            ee_start_lo: (phys + prefix as u64) as u32,
-        };
-        slot += 1;
-        if suffix > 0 {
-            entries[slot] = Ext4Extent {
-                ee_block: (ee_block as u64 + prefix as u64 + 1) as u32,
-                ee_len: suffix | EXT4_EXT_UNWRITTEN,
-                ee_start_hi: ((phys + prefix as u64 + 1) >> 32) as u16,
-                ee_start_lo: (phys + prefix as u64 + 1) as u32,
-            };
-        }
-        // Update the entry count (INV-EXT-VIEW).
-        {
-            let hdr = node_header_mut(i_block_bytes_mut(i_block));
-            hdr.eh_entries = n_entries + needed_extra;
-            n_entries = hdr.eh_entries;
-        }
-    }
-
-    Ok(Some(phys + prefix as u64))
-}
-
 /// Insert a WRITTEN extent entry covering [ee_block, ee_block+len) at
 /// physical `phys`, keeping the root array sorted by ee_block, merging
 /// with a logically+physically contiguous neighbor when possible.
@@ -738,8 +628,6 @@ pub fn exthunt_read_hole(ino: u32, i_block: &[u32; 15], logical_block: u64) {
 // ring) so boot-time I/O cannot eat the caps before the probe file's
 // story is captured. OFF by default, like every exthunt probe.
 
-const HUNT_CAP_WR: usize = 500;
-const HUNT_CAP_RD: usize = 500;
 const HUNT_WATCH: usize = 8;
 // leg-11: raised so a full 5-file zzprobe4 pass (every chunk's data
 // block + read prints incl. the O_DIRECT phase) fits before the caps.

@@ -237,7 +237,6 @@ pub(crate) struct EpollWakeShard {
 impl EpollWakeShard {
     // pub(crate) surface: the epoll diagnostics in syscall/misc walk the
     // shards read-only under the lock (same discipline as notify).
-    pub(crate) fn locked_head(&mut self) -> *mut ListHead { self.init_once() }
     /// Return the sentinel pointer, self-linking it on first use. Must be
     /// called with the shard lock held.
     #[inline]

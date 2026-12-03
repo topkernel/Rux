@@ -3064,10 +3064,6 @@ impl TcpSocket {
 pub struct TcpConnectionManager {
     /// Listening sockets
     listen_sockets: alloc::vec::Vec<TcpSocket>,
-    /// Established connections
-    established_connections: alloc::vec::Vec<TcpSocket>,
-    /// Pending connection queue (for accept)
-    pending_connections: alloc::vec::Vec<TcpSocket>,
 }
 
 /// W3: which protocol slots a dispatched segment affected — tcp_rcv wakes
@@ -3085,8 +3081,6 @@ impl TcpConnectionManager {
     pub fn new() -> Self {
         Self {
             listen_sockets: alloc::vec::Vec::new(),
-            established_connections: alloc::vec::Vec::new(),
-            pending_connections: alloc::vec::Vec::new(),
         }
     }
 

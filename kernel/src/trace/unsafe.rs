@@ -301,6 +301,7 @@ pub(crate) fn stack_write(regs: &crate::arch::pt_regs::PtRegs, n: u64, val: u64)
 
 /// Dereference a fetcharg address (kernel linear-map pointer) for
 /// `+OFF(%REG)` fetchargs and string capture. None = not mapped.
+#[cfg(all(feature = "debug-active", any(feature = "riscv64", feature = "x86_64")))]
 #[cfg(feature = "debug-active")]
 pub(crate) fn load_qword(addr: u64) -> Option<u64> {
     if addr < 0xffff_8000_0000_0000 {
@@ -331,6 +332,7 @@ pub(crate) fn store_qword(addr: u64, val: u64) -> bool {
 
 /// Capture a NUL-terminated kernel string (the `string` fetcharg),
 /// capped at `cap` bytes. Returns the captured bytes.
+#[cfg(all(feature = "debug-active", any(feature = "riscv64", feature = "x86_64")))]
 #[cfg(feature = "debug-active")]
 pub(crate) fn read_cstr(addr: u64, cap: usize) -> alloc::vec::Vec<u8> {
     let mut out = alloc::vec::Vec::new();

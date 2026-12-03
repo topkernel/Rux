@@ -76,8 +76,6 @@ pub struct PosixMq {
     stime: AtomicI64,
     /// Time of last receive.
     rtime: AtomicI64,
-    /// Time of last attribute change.
-    ctime: AtomicI64,
     /// Whether this queue has been unlinked.
     unlinked: AtomicI32,
     /// Number of open file descriptors referencing this queue.
@@ -128,7 +126,6 @@ impl PosixMq {
             }),
             stime: AtomicI64::new(0),
             rtime: AtomicI64::new(0),
-            ctime: AtomicI64::new(ipc_current_time()),
             unlinked: AtomicI32::new(0),
             refcount: AtomicI32::new(1),
             wq_send: WaitQueueHead::new(),
@@ -172,16 +169,6 @@ pub fn set_queues_max(v: i32) -> bool {
     }
     MQ_QUEUES_MAX.store(v, Ordering::Relaxed);
     true
-}
-
-/// Count queues currently reachable by name (unlinked ones are invisible to
-/// new opens, matching /proc/sys/fs/mqueue accounting in spirit).
-fn mq_count_live() -> usize {
-    let table = MQ_TABLE.lock();
-    table.iter().filter(|s| match s {
-        Some(m) => !m.is_unlinked(),
-        None => false,
-    }).count()
 }
 
 // ============================================================================

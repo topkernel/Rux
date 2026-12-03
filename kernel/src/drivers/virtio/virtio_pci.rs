@@ -33,29 +33,6 @@ pub enum VirtIOCapType {
     PciCfg = 5,        // VIRTIO_PCI_CAP_PCI_CFG
 }
 
-/// VirtIO PCI Capability structure
-#[repr(C)]
-#[derive(Debug)]
-struct VirtioPCICap {
-    cap_vndr: u8,   // Generic PCI field: PCI_CAP_ID_VNDR
-    cap_next: u8,    // Generic PCI field: next ptr
-    cap_len: u8,     // Generic PCI field: capability length
-    cfg_type: u8,    // Identifies the structure (VirtIOCapType)
-    bar: u8,         // Where to find it
-    id: u8,          // Multiple capabilities of same type
-    padding: [u8; 2], // Pad to full dword
-    offset: u32,     // Offset within bar (little-endian)
-    length: u32,     // Length of structure in bytes (little-endian)
-}
-
-/// VirtIO PCI Notify Capability structure (extended)
-#[repr(C)]
-#[derive(Debug)]
-struct VirtioPCINotifyCap {
-    cap: VirtioPCICap,
-    notify_off_multiplier: u32,  // Queue notification offset multiplier
-}
-
 /// PCI Capability list pointer
 const PCI_CAPABILITY_LIST: u8 = 0x34;
 const PCI_CAP_ID_VNDR: u8 = 0x09;  // Vendor-specific capability
@@ -337,8 +314,6 @@ impl VirtIOPCI {
         // would fight the firmware (and the old window overlaps the kernel
         // heap at phys 0x40000000). Keep the firmware values: BAR_ASSIGN_BASE
         // is only used for size probing fallback.
-        #[cfg(feature = "x86_64")]
-        const PCI_MMIO_BASE: u64 = 0xfd000000;
 
         // Use global static variable to track MMIO offset, avoiding address conflicts between devices
         use core::sync::atomic::{AtomicU64, Ordering};
@@ -969,9 +944,7 @@ impl VirtIOPCI {
         // Allocate three descriptors
         let virt_queue_opt: Option<queue::VirtQueue> = queue::VirtQueue::new(8u16,
             0,  // queue_index
-            self.notify_cfg_bar + offset::QUEUE_NOTIFY as u64,
-            self.common_cfg_bar + offset::INTERRUPT_STATUS as u64,
-            self.common_cfg_bar + offset::INTERRUPT_ACK as u64);
+            self.notify_cfg_bar + offset::QUEUE_NOTIFY as u64);
         let mut virt_queue = match virt_queue_opt {
             None => return Err("Failed to create VirtQueue"),
             Some(q) => q,
@@ -1106,9 +1079,7 @@ impl VirtIOPCI {
 
         let virt_queue_opt: Option<queue::VirtQueue> = queue::VirtQueue::new(8u16,
             0,
-            self.notify_cfg_bar + offset::QUEUE_NOTIFY as u64,
-            self.common_cfg_bar + offset::INTERRUPT_STATUS as u64,
-            self.common_cfg_bar + offset::INTERRUPT_ACK as u64);
+            self.notify_cfg_bar + offset::QUEUE_NOTIFY as u64);
         let mut virt_queue = match virt_queue_opt {
             None => return Err("Failed to create VirtQueue"),
             Some(q) => q,

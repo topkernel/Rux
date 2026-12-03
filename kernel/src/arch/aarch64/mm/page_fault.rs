@@ -104,13 +104,6 @@ pub enum MmFaultResult {
 }
 
 // ==================== Stack Expansion ====================
-/// Try to expand stack when a page fault occurs below the current stack
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-PAGE-FAULT-4): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn try_expand_stack( addr_space: &AddressSpace, fault_addr: VirtAddr, flags: u32, root_ppn: u64, ) -> MmFaultResult {
-    crate::arch::arch_floor::aarch64::mm::page_fault::try_expand_stack(addr_space, fault_addr, flags, root_ppn)
-}
 
 // ==================== PROT_NONE marker re-presentation ====================
 /// R-WRITESTORM-2 twin: a fault landed on a PROT_NONE marker leaf

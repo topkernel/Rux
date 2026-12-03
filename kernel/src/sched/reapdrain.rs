@@ -172,14 +172,6 @@ impl ReapClaim {
 
 struct PendingReap {
     claim: ReapClaim,
-    /// The parent's pid at reap time (boot-118's WAIT4-PARK fix: a
-    /// parent parked in wait4 on THIS child gets a deferred-notify
-    /// wake when the drainer completes the child's storage — the
-    /// reaper-side notify already ran in do_exit, but a racing park
-    /// could have missed it; this is the belt-and-braces arm, 0 = no
-    /// parent known). Captured at MINT (release_task still knows the
-    /// tree), consumed at BURN.
-    parent_pid: u32,
     /// Consecutive ticks the entry has held the R85 conjunction.
     r85_ticks: u32,
     /// Past the switch stage, waiting for the batch grace target.
@@ -236,7 +228,7 @@ pub static PACED_BLOCKED: core::sync::atomic::AtomicU32 =
 
 /// Hand the storage free of a fully-released task to the drainer.
 /// `false` = over cap: the caller must run the synchronous fallback.
-pub fn defer_reap_storage(task: *mut Task, parent_pid: u32) -> bool {
+pub fn defer_reap_storage(task: *mut Task) -> bool {
     // The mint: the obligation leaves the reaper's hands here. On
     // over-cap return the OBLIGATION stays with the caller (the raw
     // fallback frees it) — the claim is not minted.
@@ -257,7 +249,6 @@ pub fn defer_reap_storage(task: *mut Task, parent_pid: u32) -> bool {
     }
     p.push(PendingReap {
         claim,
-        parent_pid,
         r85_ticks: 0,
         grace: false,
     });

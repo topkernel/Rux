@@ -66,8 +66,6 @@ fn epoll_pin_edge(ep: *mut u8, release: bool) {
     }
 }
 
-fn no_pin(_ep: *mut u8, _release: bool) {}
-
 
 // The event-notification plumbing moved to the framework home
 // (fs/event_notify.rs, crate-plan step 2); historical paths re-export.
@@ -99,7 +97,6 @@ pub mod epoll_ctl_ops {
 }
 
 // Global epoll instance counter (simplified implementation)
-static EPOLL_INSTANCE_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 /// epoll_wait re-check interval (P1 busy-yield elimination): waiters sleep
 /// on the instance's wait queue and are re-woken at least every 10ms to
@@ -210,24 +207,6 @@ struct EpollFile {
 // ============================================================================
 // Epoll wake registry (groundwork for fd-side callback wakeups)
 // ============================================================================
-
-/// Monitored-file identity → epoll instances watching it.
-///
-/// `epoll_ctl(ADD)` binds (file_id, *mut EpollFile); fd-side data-arrival
-/// points (unix socket enqueue, peer EOF, ...) call
-/// `epoll_notify_file(file.file_id)` to (a) re-arm edge-triggered
-/// registrations — resetting their readiness snapshot so the next
-/// epoll_wait reports the arrival — and (b) wake any blocked waiters.
-/// This is the load-bearing wake path for edge-triggered users: Xorg's
-/// client sockets are EPOLLET, and a snapshot-only model silently swallows
-/// an arrival that lands between a drain and the next wait (the write
-/// edge happened while the entry still said "already reported").
-/// Wrapper so the raw-pointer registry is `Send` (entries are only touched
-/// under the registry lock; epoll pointers are unregistered in the owning
-/// EpollFile's close op before the box is freed).
-pub(crate) struct EpollWakeRegistry {
-    pub(crate) bindings: alloc::vec::Vec<(u64, *mut EpollFile)>,
-}
 
 // ============================================================================
 // EPOLL_WAKE_REGISTRY sharding (leg-31, 8.10 lever L3)

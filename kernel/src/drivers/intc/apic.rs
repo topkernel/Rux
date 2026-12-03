@@ -166,7 +166,6 @@ pub fn lapic_id(cpu: usize) -> u32 {
 // ---------------------------------------------------------------------------
 
 // ICR delivery commands (fixed physical mode, assert level, edge).
-const ICR_FIXED: u32 = 0x0000;
 const ICR_INIT: u32 = 0x0500;
 const ICR_STARTUP: u32 = 0x0600;
 const ICR_LEVEL_ASSERT: u32 = 1 << 14;
@@ -878,22 +877,6 @@ fn read_phys_u16(phys: usize) -> u16 {
         crate::arch::mm::memory_layout::PhysAddr::new(phys as u64),
     );
     crate::safety::mmio::MmioRegion::new(va.as_usize(), 2).read_u16(0)
-}
-
-/// Volatile 32-bit read from a linear-mapped physical address.
-fn read_phys_u32(phys: usize) -> u32 {
-    let va = crate::arch::mm::memory_layout::phys_to_virt(
-        crate::arch::mm::memory_layout::PhysAddr::new(phys as u64),
-    );
-    crate::safety::mmio::MmioRegion::new(va.as_usize(), 4).read_u32(0)
-}
-
-/// Volatile 64-bit read from a linear-mapped physical address.
-fn read_phys_u64(phys: usize) -> u64 {
-    let va = crate::arch::mm::memory_layout::phys_to_virt(
-        crate::arch::mm::memory_layout::PhysAddr::new(phys as u64),
-    );
-    crate::safety::mmio::MmioRegion::new(va.as_usize(), 8).read_u64(0)
 }
 
 /// Byte-composed 64-bit read for PACKED firmware-table fields at

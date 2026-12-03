@@ -163,7 +163,6 @@ struct WFrame {
     /// Logical dir block holding this index block (root = 0).
     logical: u64,
     entries_off: usize,
-    count: usize,
     /// Selected entry index (binary-search result; 0 = the sentinel).
     at: usize,
 }
@@ -230,11 +229,11 @@ fn dx_probe_write(
         },
     )
     .ok()?;
-    let (hash, levels, at, mut child, count, entries_off) = parsed?;
+    let (hash, levels, at, mut child, _count, entries_off) = parsed?;
     let mut frames = alloc::vec::Vec::with_capacity(levels + 1);
-    frames.push(WFrame { logical: 0, entries_off, count, at });
+    frames.push(WFrame { logical: 0, entries_off, at });
     let mut frames = alloc::vec::Vec::with_capacity(levels + 1);
-    frames.push(WFrame { logical: 0, entries_off, count, at });
+    frames.push(WFrame { logical: 0, entries_off, at });
 
     // ---- descend indirect levels (cycle-checked like the read probe) --
     let mut visited: alloc::vec::Vec<u32> = alloc::vec![u32::MAX; levels + 1];
@@ -280,7 +279,6 @@ fn dx_probe_write(
         frames.push(WFrame {
             logical: node_logical as u64,
             entries_off: eoff,
-            count: ncount,
             at: nat as usize,
         });
     }

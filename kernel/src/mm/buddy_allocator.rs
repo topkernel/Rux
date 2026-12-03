@@ -58,8 +58,6 @@ const PAGE_SIZE: usize = 4096;
 // Use config value for max order
 const MAX_ORDER: usize = crate::config::BUDDY_MAX_ORDER;
 
-const MIN_ORDER: usize = 0;
-
 // Hardcoded heap start address for early boot.
 // Uses phys_to_virt() to get the virtual address in the linear mapping region.
 // riscv64: PAGE_OFFSET 0xffffffd600000000 over PHYS base 0x80000000.

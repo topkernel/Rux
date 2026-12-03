@@ -36,12 +36,6 @@ pub struct AnonVma {
     /// Reference count
     refcount: AtomicUsize,
 
-    /// Root anon_vma (for hierarchical anon_vmas)
-    root: AtomicPtr<AnonVma>,
-
-    /// List of child anon_vmas
-    children: RwSpinlock<Vec<Arc<AnonVma>>>,
-
     /// Associated VMA
     vma: AtomicUsize,
 }
@@ -51,8 +45,6 @@ impl AnonVma {
     pub fn new() -> Self {
         Self {
             refcount: AtomicUsize::new(1),
-            root: AtomicPtr::new(core::ptr::null_mut()),
-            children: RwSpinlock::new(Vec::new()),
             vma: AtomicUsize::new(0),
         }
     }

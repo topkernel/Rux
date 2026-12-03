@@ -1684,7 +1684,6 @@ pub fn sys_ioctl(args: SyscallArgs) -> i64 {
     // non-directory fds keep ENOTTY (Linux file_ioctl gate).
     if request == 0x8008_6601 || request == 0x4008_6602 {
         const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
-        const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
         use crate::fs::inode::{
             FS_APPEND_FL, FS_FL_USER_MODIFIABLE, FS_FL_USER_VISIBLE, FS_IMMUTABLE_FL,
         };

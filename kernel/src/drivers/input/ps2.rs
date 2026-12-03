@@ -17,11 +17,6 @@ use super::event::*;
 // PS/2 port definitions (x86 only)
 // ============================================================================
 
-/// PS/2 data port
-const PS2_DATA_PORT: u16 = 0x60;
-/// PS/2 command/status port
-const PS2_CMD_PORT: u16 = 0x64;
-
 // ============================================================================
 // PS/2 keyboard scancodes (Set 1)
 // ============================================================================
@@ -102,16 +97,12 @@ pub mod scancode {
 /// PS/2 keyboard state
 pub struct PS2Keyboard {
     shift_pressed: bool,
-    ctrl_pressed: bool,
-    alt_pressed: bool,
 }
 
 impl PS2Keyboard {
     pub const fn new() -> Self {
         Self {
             shift_pressed: false,
-            ctrl_pressed: false,
-            alt_pressed: false,
         }
     }
 

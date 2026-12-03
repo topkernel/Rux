@@ -31,12 +31,6 @@
 
 use core::arch::global_asm;
 
-/// The probe's sacrificial page (page-aligned BSS static; its PTE gets
-/// the pkey bits).
-#[repr(align(4096))]
-pub(crate) struct ProbePage(pub(crate) [u8; 4096]);
-pub(crate) static mut PROBE_PAGE: ProbePage = ProbePage([0u8; 4096]);
-
 // The fault-injection write: ONE instruction, bracketed by an
 // exception-table entry so the protected-region #PF returns 1 instead
 // of taking the machine down (the same discipline as the uaccess
@@ -44,7 +38,6 @@ pub(crate) static mut PROBE_PAGE: ProbePage = ProbePage([0u8; 4096]);
 
 
 extern "C" {
-    fn mpk_probe_write(target: *mut u64) -> u32;
 }
 /// RDPKRU — the protection-key register (EAX = value; ECX/EDX must be
 ///
@@ -269,7 +262,6 @@ pub fn untag_kernel_pages(va: usize, len: usize) -> usize {
 
 
 extern "C" {
-    fn mpk_guard_escape(target: *mut u64) -> u32;
 }
 /// The standing-guard negative test: with the zone CLOSED, a raw write
 ///

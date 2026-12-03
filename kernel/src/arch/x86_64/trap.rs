@@ -178,8 +178,6 @@ pub(crate) struct PseudoDescriptor {
 
 // asm table-load helpers defined in the global_asm! block below.
 extern "C" {
-    fn x86_load_gdt(pd: *const PseudoDescriptor);
-    fn x86_load_idt(pd: *const PseudoDescriptor);
 }
 
 /// 16-byte IDT gate descriptor (64-bit mode).
@@ -291,11 +289,6 @@ pub fn set_tss_rsp0(top: u64) {
 // IRREDUCIBLE F-ROW (F-BOOT-X1): per-CPU GDT/TSS bring-up (static-mut
 // per-CPU tables + lgdt/ltr) — reference kernel arch/x86/kernel/cpu/
 // common.c cpu_init_exception_handling; boot-section ownership.
-/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-68): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn init_cpu_state(cpu: usize) {
-    crate::arch::arch_floor::x86_64::trap::init_cpu_state(cpu)
-}
 /// Initialize trap handling on the boot CPU: FPU, per-CPU GDT/TSS, the
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-TRAP-67): the unsafe floor moved there
@@ -477,8 +470,6 @@ fn mask_irq_line(line: u8) {
 // IRQ line dispatch table (trap.rs-owned; the generic irq-domain layer
 // is PLIC-shaped and arrives with the LAPIC/IOAPIC phase)
 // ============================================================================
-
-pub(crate) type IrqLineHandler = fn();
 
 pub(crate) static IRQ_LINE_HANDLERS: [core::sync::atomic::AtomicU64; 16] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 16];
@@ -705,14 +696,6 @@ pub fn current_task_pt_regs() -> Option<&'static mut PtRegs> {
     crate::arch::arch_floor::x86_64::trap::current_task_pt_regs()
 }
 
-/// Is `frame` inside `task`'s kernel stack [bottom, top)?  False for null
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-53): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn frame_in_task_stack(task: *mut crate::process::task::Task, frame: usize) -> bool {
-    crate::arch::arch_floor::x86_64::trap::frame_in_task_stack(task, frame)
-}
-
 pub(crate) fn scribble_put_hex(mut v: u64) {
     for _ in 0..16 {
         let n = (v >> 60) as u8;
@@ -726,13 +709,6 @@ pub(crate) fn scribble_put_str(s: &[u8]) {
         crate::console::putchar_no_lock(b);
     }
 }
-/// Raw (lock-free) report of a user-origin trap frame landing outside the
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-52): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn scribble_foreign_entry( cpu: usize, vector: u64, regs: *mut PtRegs, tp: *mut crate::process::task::Task, frame: usize, ) {
-    crate::arch::arch_floor::x86_64::trap::scribble_foreign_entry(cpu, vector, regs, tp, frame)
-}
 
 // ============================================================================
 // Trap dispatch
@@ -742,22 +718,16 @@ pub(crate) fn scribble_foreign_entry( cpu: usize, vector: u64, regs: *mut PtRegs
 pub(crate) mod vec {
     pub const DE: u64 = 0; // divide error
     pub const DB: u64 = 1; // debug
-    pub const NMI: u64 = 2;
     pub const BP: u64 = 3; // breakpoint (int3)
     pub const OF: u64 = 4; // overflow (into)
     pub const BR: u64 = 5; // bound range
     pub const UD: u64 = 6; // invalid opcode
     pub const NM: u64 = 7; // device not available
-    pub const DF: u64 = 8; // double fault (never routed here - IST stub)
-    pub const TS: u64 = 10;
-    pub const NP: u64 = 11;
-    pub const SS: u64 = 12;
     pub const GP: u64 = 13;
     pub const PF: u64 = 14;
     pub const MF: u64 = 16; // x87 math fault
     pub const AC: u64 = 17; // alignment check
     pub const XM: u64 = 19; // SIMD (SSE) math fault
-    pub const CP: u64 = 21; // control protection
     pub const IRQ0: u64 = 32; // PIC timer vector (virtual-wire fallback)
     pub const IRQ_LAST: u64 = 47; // PIC slave line 15 vector
 }
@@ -1104,13 +1074,6 @@ pub(crate) fn handle_syscall(regs: &mut PtRegs) {
     crate::syscall::syscall_handler(regs);
 
 }
-/// Handle illegal instruction (#UD).
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-49): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn handle_illegal_instruction(regs: &mut PtRegs) {
-    crate::arch::arch_floor::x86_64::trap::handle_illegal_instruction(regs)
-}
 
 /// SIGILL (4) disposition check for the #UD path (processdump/CFI crash
 /// catchers in OH install one).
@@ -1251,7 +1214,6 @@ fn handle_debug(regs: &mut PtRegs) {
 
 
                                    const TF: u64 = 1 << 8;
-                                   const RF: u64 = 1 << 16;
                                    if regs.user_mode() {
                                        // Stop stepping before delivering anything, or iretq/sysret
                                        // would re-trap on the first handler/user instruction.
@@ -1555,21 +1517,6 @@ pub fn segv_hist_age(tid: u32) -> Option<(u64, u64)> {
 /// verbatim; this safe wrapper keeps the original call path.
 pub(crate) fn user_segv_forensics(regs: &PtRegs, fault_addr: u64) {
     crate::arch::arch_floor::x86_64::trap::user_segv_forensics(regs, fault_addr)
-}
-
-/// Handle page fault (#PF): decode the error code (in the orig_rax slot)
-/// into FaultFlags and hand off to `exception::do_page_fault`, then
-/// mirror the twin's outcome routing.
-/// R73: one-shot latch for the KERNPANIC raw dump. A fault DURING the
-/// dump (stack walk past the mapping, scribble park hook, frame walk on
-/// a wild rbp) re-enters `handle_page_fault`; without the latch that
-/// recursion prints the dump again and faults again — the print/read
-/// loop that wedged sc195's cpu0 for ~855 s (hardirq-held, rip parked
-/// in the UART `inb`). Second entry prints one marker and halts.
-/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-42): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn handle_page_fault(regs: &mut PtRegs) {
-    crate::arch::arch_floor::x86_64::trap::handle_page_fault(regs)
 }
 
 /// The oops register block — the FAULTING frame in the reference's

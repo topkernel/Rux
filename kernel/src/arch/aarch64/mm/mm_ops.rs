@@ -838,9 +838,6 @@ pub fn pte_lock_for(
     mm.pte_lock()
 }
 
-pub(crate) static PTE_GLOBAL_HANDLE: crate::mm::mm_struct::PteLock =
-    crate::mm::mm_struct::PteLock::new();
-
 // ==================== Leaf primitives for shared mm code (FD-1) ====================
 //
 // mm/rmap.rs (try_to_unmap_inner) and mm/compact.rs (remap_page) used to

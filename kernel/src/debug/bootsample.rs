@@ -325,8 +325,6 @@ fn dump_write(blob: &[u8]) -> bool {
     false
 }
 
-const DUMP_PATH: &str = "/data/perf.data";
-
 /// Per-CPU record buffers (own lock per CPU — a tick-context append
 /// never contends with another CPU).
 static CPU_BUF: [crate::sync::spinlock::Spinlock<Option<Vec<u8>>>; crate::config::MAX_CPUS] =

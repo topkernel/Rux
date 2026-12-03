@@ -56,12 +56,6 @@ enum ParsedSockAddr {
 }
 
 impl ParsedSockAddr {
-    fn as_ip_addr(&self) -> crate::net::ipv6::IpAddr {
-        match self {
-            ParsedSockAddr::V4 { addr, .. } => crate::net::ipv6::IpAddr::V4(*addr),
-            ParsedSockAddr::V6 { addr, .. } => crate::net::ipv6::IpAddr::V6(*addr),
-        }
-    }
 }
 
 /// P1 IPv6: parse a sockaddr_in OR sockaddr_in6 from user memory.
@@ -1214,28 +1208,6 @@ pub fn sys_connect(args: SyscallArgs) -> i64 {
         // W3: fd resolves but is not a socket -> ENOTSOCK
         -(errno::ENOTSOCK as i64)
     }
-}
-
-/// sys_sendto - Send data (possibly to specified destination address)
-///
-/// # Arguments
-/// - args[0]: fd - socket file descriptor
-/// - args[1]: buf - pointer to data buffer
-/// - args[2]: len - data length
-/// - args[3]: flags - flags
-/// - args[4]: addr - pointer to destination address (optional)
-/// - args[5]: addrlen - address length (optional)
-///
-/// # Returns
-/// Returns number of bytes sent on success, negative error code on failure
-/// Parse the nl_groups field (offset 8) of a sockaddr_nl DESTINATION
-/// supplied as a sendmsg msg_name / sendto addr. Returns 0 when no
-/// full 12-byte sockaddr_nl is supplied (rtnetlink requests send with
-/// no or a pid-only destination). Used to route netlink sends: a
-/// nonzero group destination is a monitor multicast (libudev header +
-/// property blob, no nlmsghdr), not an rtnetlink request.
-fn parse_netlink_dest_groups(addr_ptr: *const u8, addrlen: u32) -> u32 {
-    parse_netlink_dest(addr_ptr, addrlen).1
 }
 
 /// Parse (nl_pid, nl_groups) — offsets 4 and 8 — of a sockaddr_nl
@@ -2440,9 +2412,6 @@ pub fn sys_getsockopt(args: SyscallArgs) -> i64 {
     const SO_BROADCAST: i32 = 6;
     const SO_SNDBUF: i32 = 7;
     const SO_RCVBUF: i32 = 8;
-    const SO_OOBINLINE: i32 = 10;
-    const SO_NO_CHECK: i32 = 11;
-    const SO_PRIORITY: i32 = 12;
     const SO_LINGER: i32 = 13;
     const SO_RCVLOWAT: i32 = 18;
     const SO_SNDLOWAT: i32 = 19;

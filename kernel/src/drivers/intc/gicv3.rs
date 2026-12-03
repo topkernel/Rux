@@ -105,7 +105,6 @@ mod gicd_ctlr_bits {
     // redistributor (GICR_ISPENDINGR0 bit 27 latched) without ever
     // reaching the CPU interface. Group-1 forwarding is bit 1.
     pub const ENABLE_G1: u32 = 1 << 1;    // Group-1 (NS) forwarding
-    pub const ENABLE_G0: u32 = 1 << 0;    // Group-0 forwarding (unused)
 }
 
 // ==================== GICR register offsets ====================
@@ -115,7 +114,6 @@ mod gicd_ctlr_bits {
 
 mod gicr {
     // RD_base
-    pub const CTLR: usize = 0x0000;       // RWP = bit 3
     pub const TYPER: usize = 0x0008;      // 64-bit: aff [63:32], Last bit 4
     pub const WAKER: usize = 0x0014;      // ProcessorSleep bit1 ChildrenAsleep bit2
 
@@ -127,7 +125,6 @@ mod gicr {
 }
 
 mod gicr_ctlr_bits {
-    pub const RWP: u32 = 1 << 3;
 }
 
 mod gicr_waker_bits {

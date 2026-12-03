@@ -65,6 +65,7 @@ pub fn zeropage_initrd_hint() -> Option<(usize, usize)> {
 
 use crate::cmdline::MemoryRegion;
 
+#[cfg(feature = "x86_64")]
 static mut REGIONS: [MemoryRegion; 64] = [MemoryRegion { base: 0, size: 0 }; 64];
 
 /// Fill the boot region table from the arch map; returns the live slice.

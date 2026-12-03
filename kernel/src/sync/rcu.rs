@@ -101,8 +101,6 @@ fn rcu_jiffies_till_stall_check() -> u64 {
     21 * crate::drivers::timer::HZ + 2
 }
 
-const HZ: u64 = crate::drivers::timer::HZ;
-
 /// ULONG_CMP_LT / ULONG_CMP_GE: wrap-safe unsigned comparison.
 #[inline]
 fn ulong_cmp_lt(a: u64, b: u64) -> bool {
@@ -159,11 +157,6 @@ fn rcu_seq_current(sp: &AtomicU64) -> u64 {
 #[inline]
 fn rcu_seq_started(sp: &AtomicU64, s: u64) -> bool {
     ulong_cmp_lt((s - 1) & !RCU_SEQ_STATE_MASK, rcu_seq_current(sp))
-}
-
-#[inline]
-fn rcu_seq_done(sp: &AtomicU64, s: u64) -> bool {
-    ulong_cmp_ge(rcu_seq_current(sp), s)
 }
 
 /// rcu_seq_done_exact(): no (ULONG_MAX / 2) guard band.
@@ -347,7 +340,6 @@ pub(crate) struct RcuState {
     pub gp_end: AtomicU64,
     pub gp_max: AtomicU64,
     pub n_force_qs: AtomicU64,
-    pub n_force_qs_gpseq: AtomicU64,
     pub n_qs: AtomicU64,
     pub jiffies_stall: AtomicU64,
     pub jiffies_resched: AtomicU64,
@@ -370,7 +362,6 @@ impl RcuState {
             gp_end: AtomicU64::new(0),
             gp_max: AtomicU64::new(0),
             n_force_qs: AtomicU64::new(0),
-            n_force_qs_gpseq: AtomicU64::new(0),
             n_qs: AtomicU64::new(0),
             jiffies_stall: AtomicU64::new(0),
             jiffies_resched: AtomicU64::new(0),

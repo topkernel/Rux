@@ -15,8 +15,6 @@
 
 /// Device tree pointer (set by boot.S)
 extern "C" {
-    /// Device tree pointer (passed by OpenSBI via a1 register)
-    static dtb_pointer: u64;
 }
 
 pub fn get_core_id() -> u64 {

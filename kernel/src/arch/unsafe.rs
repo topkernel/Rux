@@ -29,11 +29,13 @@
 /// default (the toggle only ever disables) and the cache stays
 /// unresolved so the real answer is taken once the cmdline exists.
 /// Same discipline as the trap path's KP_ARMED verdict cache.
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 static FAAROUND_VERDICT: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 
 /// One resolved faaround verdict for both call sites (the
 /// fault-around window fn and the fault dispatch condition).
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 pub(crate) fn faaround_enabled() -> bool {
     match FAAROUND_VERDICT.load(core::sync::atomic::Ordering::Relaxed) {
         1 => false,
@@ -746,30 +748,6 @@ pub mod riscv64 {
         );
         // INV-ARCH-CONTEXT-18 (collected 2026-11-27 from riscv64/context.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
-
-        /// Get current task pointer from tp register
-        ///
-        /// After __switch_to, the tp register contains a pointer to the current task.
-        /// This function reads tp and returns it as a Task reference.
-        ///
-        /// # Safety
-        /// This function is safe to call after __switch_to has set tp to a valid task pointer.
-        #[inline]
-        pub(crate) fn current_task() -> &'static mut Task  {
-
-            // SAFETY: tp was set to a valid Task pointer by __switch_to (assembly context switch);
-            // the Task object is allocated by the task subsystem and lives for the task's lifetime.
-
-                let tp: u64;
-                unsafe {
-                asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, pure));
-                }
-                // tp is guaranteed to be a valid task pointer after __switch_to
-                unsafe {
-                &mut *(tp as *mut Task)
-                }
-
-        }
 
         // extern declarations duplicated from riscv64/context.rs (the original
         // block stays in place; duplicate extern decls unify)
@@ -19425,7 +19403,7 @@ pub mod x86_64 {
                                         
                                                     .map(|t| (t, region));
                                                 }
-                                                let mut installed = false;
+                                                let installed;
                                                 match l1 {
                                                     Some((table, _)) => {
                                                         let slot = (va >> 12) & 0x1FF;

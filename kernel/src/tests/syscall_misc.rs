@@ -45,21 +45,11 @@ pub fn test_syscall_misc() {
 fn test_sys_prlimit64() {
     // Resource limit types
     const RLIMIT_CPU: i32 = 0;
-    const RLIMIT_FSIZE: i32 = 1;
-    const RLIMIT_DATA: i32 = 2;
     const RLIMIT_STACK: i32 = 3;
     const RLIMIT_CORE: i32 = 4;
-    const RLIMIT_RSS: i32 = 5;
     const RLIMIT_NPROC: i32 = 6;
     const RLIMIT_NOFILE: i32 = 7;
-    const RLIMIT_MEMLOCK: i32 = 8;
     const RLIMIT_AS: i32 = 9;
-    const RLIMIT_LOCKS: i32 = 10;
-    const RLIMIT_SIGPENDING: i32 = 11;
-    const RLIMIT_MSGQUEUE: i32 = 12;
-    const RLIMIT_NICE: i32 = 13;
-    const RLIMIT_RTPRIO: i32 = 14;
-    const RLIMIT_RTTIME: i32 = 15;
 
     test_assert!(RLIMIT_CPU == 0 && RLIMIT_NOFILE == 7 && RLIMIT_AS == 9,
         "sys_prlimit64 resource types");

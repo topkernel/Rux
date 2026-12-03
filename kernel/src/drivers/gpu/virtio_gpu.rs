@@ -23,7 +23,6 @@ const VIRTIO_GPU_PCI_VENDOR: u16 = 0x1AF4;
 
 /// VirtIO queue indices
 const CTRL_QUEUE: u16 = 0;   // Control queue
-const CURSOR_QUEUE: u16 = 1; // Cursor queue
 
 /// VirtIO-GPU device
 pub struct VirtioGpuDevice {
@@ -279,8 +278,6 @@ impl VirtioGpuDevice {
             queue_size,
             CTRL_QUEUE,
             self.pci.get_notify_addr(CTRL_QUEUE),
-            isr.base() as u64,
-            (isr.base() + 4) as u64,
         )?;
 
         // Convert virtual addresses to physical addresses (typed

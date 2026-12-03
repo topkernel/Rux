@@ -118,20 +118,6 @@ fn prime_hart_has_v(dtb_phys: u64) {
                                    HAS_V.store(if has { 2 } else { 1 }, Ordering::Relaxed);
 
 }
-/// True when the hart's vector length fits the fixed per-task buffer.
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-VEXT-5): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn vlen_fits() -> bool {
-    crate::arch::arch_floor::riscv64::vext::vlen_fits()
-}
-/// Drop VS back to Off (vlen probe rejected the hart).
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-VEXT-4): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn vs_disable() {
-    crate::arch::arch_floor::riscv64::vext::vs_disable()
-}
 
 pub(crate) static VLEN_WARNED: AtomicBool = AtomicBool::new(false);
 /// First vector use on this task: enable VS in the LIVE sstatus and

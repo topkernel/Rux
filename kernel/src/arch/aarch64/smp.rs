@@ -140,7 +140,6 @@ pub(crate) const PSCI_CPU_ON: u64 = 0xC400_0003;
 /// PSCI return codes (negative errno-style, delivered in x0).
 pub(crate) const PSCI_NOT_SUPPORTED: i64 = -1;
 pub(crate) const PSCI_INVALID_PARAMS: i64 = -2;
-pub(crate) const PSCI_DENIED: i64 = -3;
 pub(crate) const PSCI_ALREADY_ON: i64 = -4;
 
 /// Conduit instruction detected from the DTB /psci node ("hvc" or "smc").
@@ -151,13 +150,6 @@ pub(crate) static CONDUIT_HVC: core::sync::atomic::AtomicBool = core::sync::atom
 pub(crate) static CPU_ON_FN: AtomicU32 = AtomicU32::new(PSCI_CPU_ON as u32);
 /// PSCI version reported by PSCI_VERSION (0 = probe not run / unsupported).
 pub(crate) static PSCI_VERSION_REG: AtomicU32 = AtomicU32::new(0);
-/// Issue a PSCI call through the detected conduit. Returns x0 (signed).
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-SMP-10): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn psci_call(fnid: u64, a1: u64, a2: u64, a3: u64) -> i64 {
-    crate::arch::arch_floor::aarch64::smp::psci_call(fnid, a1, a2, a3)
-}
 
 /// Parse the DTB `/psci` node for the conduit method and the CPU_ON
 /// function id. Mirrors the manual FDT walk in cmdline.rs (arch-neutral,
@@ -305,7 +297,6 @@ use core::sync::atomic::AtomicU64;
 /// restores the saved MMU state and jumps to secondary_cpu_entry with
 /// x0 = cpu index).
 extern "C" {
-    fn secondary_start();
 }
 
 /// Per-CPU boot stacks for secondary CPUs (physical == image .bss; the

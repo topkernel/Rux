@@ -127,10 +127,6 @@ pub(crate) mod layout {
     #[allow(dead_code)]
     #[cfg(feature = "x86_64")]
     pub(crate) const SP_OFF: usize = 0x98; // rsp
-    #[cfg(feature = "riscv64")]
-    pub(crate) const SP_OFF: usize = 0x10; // sp (x2)
-    #[cfg(feature = "aarch64")]
-    pub(crate) const SP_OFF: usize = 31 * 8; // sp (field after regs[31])
 }
 
 /// The site table's declared-site row.

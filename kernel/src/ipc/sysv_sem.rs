@@ -149,8 +149,6 @@ pub struct SemArray {
     sem_ctime: AtomicI64,
     /// PID of last semop.
     sem_padid: AtomicU32,
-    /// Lock for the entire semaphore set (protects sems vector existence).
-    lock: Spinlock<()>,
     /// Wait queue for processes blocked on semop.
     wq: crate::process::wait::WaitQueueHead,
 }
@@ -181,7 +179,6 @@ impl SemArray {
             sem_otime: AtomicI64::new(0),
             sem_ctime: AtomicI64::new(ipc_current_time()),
             sem_padid: AtomicU32::new(0),
-            lock: Spinlock::new(()),
             wq: crate::process::wait::WaitQueueHead::new(),
         }
     }
@@ -942,6 +939,7 @@ pub fn sys_semtimedop(args: [u64; 6]) -> i64 {
 /// (tests/sysv_sem_block.rs): same validation as the syscall, sops
 /// built in the kernel (the unit-test boot task has no user mm to
 /// uaccess through). Exercises the exact production apply/block loop.
+#[cfg(feature = "debug-dlspin")]
 pub(crate) fn semop_kernel(semid: i32, sops: &[SemBuf]) -> i64 {
     if sops.is_empty() {
         return -(errno::EINVAL as i64);

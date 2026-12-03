@@ -66,20 +66,6 @@ impl StackCache {
     /// Maximum number of cached stacks
     const MAX_CACHED_STACKS: usize = 64;
 
-    /// Pop a stack from cache
-    fn pop(&mut self) -> Option<*mut u8> {
-        if self.head.is_null() {
-            return None;
-        }
-        // (canary written at the very bottom AFTER zeroing in stack_cache_alloc)
-        // head is non-null (checked above) and was pushed by push() under
-        // the STACK_CACHE lock (INV-PROC-KSTACK-1).
-        let entry = self.head;
-        self.head = crate::process::edges::freelist_next(entry as *mut u8) as *mut FreeStackEntry;
-        self.count -= 1;
-        Some(entry as *mut u8)
-    }
-
     /// Push a stack to cache
     /// R18-2: stack-overflow canary — written below the usable stack at
     /// cache-pop time, verified at push time. A smashed canary means some

@@ -73,8 +73,6 @@ pub struct VirtIOBlkDevice {
     pub disk: GenDisk,
     /// Capacity (sectors)
     capacity: u64,
-    /// Block size
-    block_size: u32,
     /// Initialization status
     initialized: Spinlock<bool>,
     /// VirtQueue (for I/O operations)
@@ -91,7 +89,6 @@ impl VirtIOBlkDevice {
             base_addr,
             disk: GenDisk::new("virtblk", 0, 1, 512, None as Option<&BlockDeviceOps>),
             capacity: 0,
-            block_size: 512,
             initialized: Spinlock::new(false),
             virtqueue: Spinlock::new(None),
             queue_size: 0,
@@ -105,7 +102,6 @@ impl VirtIOBlkDevice {
         const VERSION_OFFSET: u64 = 0x004;
         const DEVICE_ID_OFFSET: u64 = 0x008;
         const STATUS_OFFSET: u64 = 0x070;
-        const GUEST_PAGE_SIZE_OFFSET: u64 = 0x028;
         const DEVICE_FEATURES_OFFSET: u64 = 0x010;
         const DRIVER_FEATURES_OFFSET: u64 = 0x020;
         const QUEUE_SEL_OFFSET: u64 = 0x030;
@@ -227,8 +223,6 @@ impl VirtIOBlkDevice {
                 self.queue_size,
                 0,  // queue_index: block device only uses queue 0
                 self.base_addr + 0x50,  // queue_notify
-                self.base_addr + 0x60,  // interrupt_status
-                self.base_addr + 0x64,  // interrupt_ack
                 queue::NotifyWidth::W32,
             ) {
                 Some(vq) => vq,
@@ -708,13 +702,6 @@ impl VirtIOBlkDevice {
         }
     }
 }
-
-/// VirtIO block device operations
-static VIRTIO_BLK_OPS: BlockDeviceOps = BlockDeviceOps {
-    open: None,
-    release: None,
-    getgeo: None,
-};
 
 // Async I/O methods (added in a separate impl block)
 impl VirtIOBlkDevice {
@@ -1249,6 +1236,8 @@ fn pci_blk_contended_forensics(slot: usize, waiter_site: usize) {
 /// `PCI_BLK_LOCKS[slot].lock_irqsave()` (irqsave + preempt disable).
 pub(crate) struct PciBlkGuard {
     slot: usize,
+    // Held for its Drop (unlocks and restores IRQ state); never read.
+    #[allow(dead_code)]
     inner: SpinlockIrqGuard<'static, ()>,
 }
 
@@ -2697,105 +2686,6 @@ pub fn vw_snap_direct() {
     putchar(b'\n');
 }
 
-/// Timer-cadence lag watchdog: called once per jiffy from the Timer
-/// softirq (the context that keeps running when everything else wedges).
-/// When a ready disk's used ring runs ahead of the walker for >= 3s,
-/// print the full forensic snapshot (rate-limited to one per 10s).
-pub fn vw_lag_watchdog(now: u64) {
-    // Holder watchdog first: a BLK lock held > 5 s is a wedge in
-    // progress even when the rings look healthy (b125 shape — spinner
-    // on the lock, no lag anywhere).
-    pci_blk_holder_watchdog(now);
-    static FIRST_LAG: [core::sync::atomic::AtomicU64; MAX_PCI_BLK_DISKS] =
-        [const { core::sync::atomic::AtomicU64::new(0) }; MAX_PCI_BLK_DISKS];
-    static LAST_PRINT: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(0);
-    for disk in 0..MAX_PCI_BLK_DISKS {
-        if !PCI_BLK_READY[disk].load(core::sync::atomic::Ordering::Acquire) {
-            continue;
-        }
-        let (used_ring, queue_sz) = match get_pci_device_queue_at(disk) {
-            Some(q) => (q.used_ring_ptr(), q.queue_size),
-            None => continue,
-        };
-        if queue_sz == 0 {
-            continue;
-        }
-        // SAFETY: same idx read as the walker's fast path.
-        let used_idx =             queue::used_ring_idx(used_ring);
-        let last = PCI_BLK_PENDING_LAST[disk].load(core::sync::atomic::Ordering::Acquire);
-        // Device-side stall component: chains published to the avail ring
-        // that the device has NOT completed (avail_shadow - used). Combined
-        // with unkicked, separates "device working" from "LOST KICK"
-        // (quiet-submitted chains nobody ever notified).
-        let _ = &used_ring; // keep the ptr alive for both branches
-        let lag_used = used_idx != last;
-        // avail_shadow lives in the VirtQueue; get it via the queue helper.
-        let avail_shadow = get_pci_device_queue_at(disk)
-            .map(|q| q.avail_shadow_snapshot())
-            .unwrap_or(0);
-        let at_device = (avail_shadow.wrapping_sub(used_idx)) & 0xFFFF;
-        let unkicked_now = PCI_BLK_UNKICKED[disk]
-            .load(core::sync::atomic::Ordering::Acquire);
-        let stalled = lag_used || (at_device != 0 && unkicked_now != 0);
-        if !stalled {
-            FIRST_LAG[disk].store(0, core::sync::atomic::Ordering::Release);
-            continue;
-        }
-        let first = FIRST_LAG[disk].load(core::sync::atomic::Ordering::Acquire);
-        if first == 0 {
-            FIRST_LAG[disk].store(now, core::sync::atomic::Ordering::Release);
-            continue;
-        }
-        if now.saturating_sub(first) < 300 {
-            continue; // < 3s of lag: not yet a wedge
-        }
-        let last_print = LAST_PRINT.load(core::sync::atomic::Ordering::Acquire);
-        if now.saturating_sub(last_print) < 1000 {
-            continue; // rate limit 10s
-        }
-        LAST_PRINT.store(now, core::sync::atomic::Ordering::Release);
-        let expected = PCI_BLK_EXPECTED_USED_IDX[disk]
-            .load(core::sync::atomic::Ordering::Acquire);
-        let unkicked = PCI_BLK_UNKICKED[disk]
-            .load(core::sync::atomic::Ordering::Acquire);
-        crate::pr_err!(
-            "VW-WEDGE disk={} used={} last={} lag={} expected={} unkicked={} \
-             at_device={} avail_shadow={} \
-             irqs={} walks={} exits fp={} cu={} wm={} budget={} zero={} \
-             last_lag_exit={} softirq_pending=0x{:x}/0x{:x}",
-            disk,
-            used_idx,
-            last,
-            (used_idx.wrapping_sub(last)) & 0xFFFF,
-            expected,
-            unkicked,
-            at_device,
-            avail_shadow,
-            VW_IRQS[disk].load(core::sync::atomic::Ordering::Acquire),
-            VW_WALKS.load(core::sync::atomic::Ordering::Acquire),
-            VW_EXITS[0].load(core::sync::atomic::Ordering::Acquire),
-            VW_EXITS[1].load(core::sync::atomic::Ordering::Acquire),
-            VW_EXITS[2].load(core::sync::atomic::Ordering::Acquire),
-            VW_EXITS[3].load(core::sync::atomic::Ordering::Acquire),
-            VW_EXITS[4].load(core::sync::atomic::Ordering::Acquire),
-            VW_LAST_LAG_EXIT_AT.load(core::sync::atomic::Ordering::Acquire),
-            crate::interrupt::softirq::softirq_pending_raw(0),
-            crate::interrupt::softirq::softirq_pending_raw(1),
-        );
-        // One-shot full task dump at the FIRST wedge of the boot: names the
-        // stranded waiters' states (polling with a guard vs asleep on the
-        // sync queue), any preempt-marked incumbent, and ksoftirqd's
-        // runnability — the candidate engines of this wedge (lb66 installs
-        // mkdir/journal hang + make-test sgid_mode VW-WEDGE used=28).
-        static WEDGE_DUMPED: core::sync::atomic::AtomicBool =
-            core::sync::atomic::AtomicBool::new(false);
-        if !WEDGE_DUMPED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-            crate::debug::taskdump::dump_all_tasks("vw-wedge");
-        }
-    }
-}
-
 /// Process completed PCI async reads: walk the used ring from the last
 /// processed index and fire the pending I/O matching each entry's chain.
 ///
@@ -2882,7 +2772,6 @@ pub fn pci_process_async_completions_slot(slot: usize) -> usize {
         let mut done: [Option<PendingIo>; CHUNK] = [const { None }; CHUNK];
         let mut collected = 0usize;
         let mut walked = 0usize; // entries consumed this pass (matched+skipped)
-        let mut unmatched = 0usize;
         let i_end;
         {
             // SOFTIRQ DEFERRAL (the kvm-r1 starvation observation): a
@@ -3018,7 +2907,6 @@ pub fn pci_process_async_completions_slot(slot: usize) -> usize {
                         // it loudly. The entry is consumed (PENDING_LAST
                         // advances) so one bad entry cannot stall the whole
                         // queue; the log makes the accounting hole visible.
-                        unmatched += 1;
                         let n = VIRTIO_PCI_UNMATCHED_EVENTS
                             .fetch_add(1, core::sync::atomic::Ordering::AcqRel)
                             + 1;
@@ -3701,7 +3589,6 @@ pub fn block_bh_handler(_vec: usize) {
                     // is fired ONLY by the used-ring entry that names its
                     // own chain.
                     let queue_sz = queue.queue_size as usize;
-                    let mut unmatched = 0usize;
                     let mut i = last_processed;
                     while i != used_idx {
                         core::sync::atomic::fence(
@@ -3767,7 +3654,6 @@ pub fn block_bh_handler(_vec: usize) {
                                 // chain completed), never a silent
                                 // misfire: count it loudly and move on so
                                 // one bad entry cannot stall the queue.
-                                unmatched += 1;
                                 let n = VIRTIO_MMIO_UNMATCHED_EVENTS
                                     .fetch_add(
                                         1,

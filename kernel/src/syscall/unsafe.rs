@@ -109,11 +109,6 @@ pub fn list_link_tail(node: *mut ListHead, head: *mut ListHead) {
 // contracts the inline impls documented).
 // ---------------------------------------------------------------------------
 
-// SAFETY: the registry's epoll pointers are only dereferenced under the
-// registry/shard lock and are removed in the owning EpollFile's close
-// op, which runs before the box is freed (INV-SYSC-1/2 serialization).
-unsafe impl Send for crate::syscall::misc::EpollWakeRegistry {}
-
 // SAFETY: same contract as EpollWakeRegistry: `ep` is only dereferenced
 // while the binding is linked (shard lock held or pinned per
 // notify_pins), and the node is unlinked before the epoll's close op

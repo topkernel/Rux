@@ -25,27 +25,39 @@ use crate::arch::mm::fixmap::uart_virt_addr;
 // UART 16550A Register Offsets
 // ============================================================================
 
+#[cfg(feature = "x86_64")]
 const UART_THR: usize = 0; // Transmit Holding Register (write)
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const UART_RBR: usize = 0; // Receive Buffer Register (read)
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const UART_IER: usize = 1; // Interrupt Enable Register
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const UART_IIR: usize = 2; // Interrupt Identification Register (read)
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const UART_FCR: usize = 2; // FIFO Control Register (write)
+#[cfg(feature = "x86_64")]
 const UART_LCR: usize = 3; // Line Control Register
+#[cfg(feature = "x86_64")]
 const UART_MCR: usize = 4; // Modem Control Register
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const UART_LSR: usize = 5; // Line Status Register
 
 // IER bits
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const IER_RX_ENABLE: u8 = 0x01; // Enable RX data interrupt
-const IER_TX_ENABLE: u8 = 0x02; // Enable TX holding register empty interrupt
 
 // FCR bits
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const FCR_ENABLE_FIFO: u8 = 0x01; // Enable FIFOs
+#[cfg(feature = "x86_64")]
 const FCR_CLEAR_RX: u8 = 0x02; // Clear receive FIFO
+#[cfg(feature = "x86_64")]
 const FCR_CLEAR_TX: u8 = 0x04; // Clear transmit FIFO
-const FCR_TRIGGER_8: u8 = 0x80; // Trigger at 8 bytes (half of 16-byte FIFO)
 
 // LSR bits
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const LSR_DR: u8 = 0x01; // Data Ready
+#[cfg(feature = "x86_64")]
 const LSR_THRE: u8 = 0x20; // THR Empty
 
 // ============================================================================
@@ -62,6 +74,7 @@ const LSR_THRE: u8 = 0x20; // THR Empty
 /// subsequent byte costs a single probe until THRE returns. Losing a byte
 /// beats wedging the box — Linux 8250 drivers bound their TX waits the
 /// same way.
+#[cfg(feature = "x86_64")]
 static TX_STALLED: AtomicBool = AtomicBool::new(false);
 
 /// Bytes dropped due to TX stalls (diagnostic; reported on recovery).
@@ -137,6 +150,7 @@ pub fn report_tx_stall_recovery() {
 }
 
 /// UART IRQ number on QEMU virt
+#[cfg(feature = "riscv64")]
 const UART_IRQ: u32 = 10;
 
 // ============================================================================
@@ -191,9 +205,6 @@ static UART_READ_WAITQ: crate::process::wait::WaitQueueHead =
 // ============================================================================
 // UART base address
 // ============================================================================
-
-#[cfg(feature = "aarch64")]
-const UART0_BASE: usize = 0x0900_0000;
 
 #[cfg(feature = "x86_64")]
 const COM1_BASE: u16 = 0x3f8;
@@ -698,6 +709,7 @@ fn uart_rx_debug_magic(c: u8) {
 }
 
 /// UART interrupt handler — drain hardware FIFO into ring buffer.
+#[cfg(feature = "riscv64")]
 fn uart_irq_handler(_irq: u32, _dev_id: usize) -> crate::interrupt::IrqReturn {
     #[cfg(feature = "riscv64")]
     {

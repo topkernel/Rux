@@ -91,7 +91,6 @@ const E_ILLEGAL_INTVAL: &str = "Illegal integer value";
 const E_TOO_MANY_PREDS: &str = "Too many terms in predicate expression";
 const E_INVALID_FILTER: &str = "Meaningless filter expression";
 const E_INVALID_VALUE: &str = "Invalid value (did you forget quotes)?";
-const E_NO_FILTER: &str = "No filter found";
 
 /// How a field's value is sourced at eval time.
 #[derive(Clone, Copy, PartialEq, Eq)]

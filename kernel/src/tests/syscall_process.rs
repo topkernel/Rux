@@ -107,24 +107,8 @@ fn test_sys_clone() {
     const CLONE_FS: u64 = 0x00000200;
     const CLONE_FILES: u64 = 0x00000400;
     const CLONE_SIGHAND: u64 = 0x00000800;
-    const CLONE_PTRACE: u64 = 0x00002000;
     const CLONE_VFORK: u64 = 0x00004000;
-    const CLONE_PARENT: u64 = 0x00008000;
     const CLONE_THREAD: u64 = 0x00010000;
-    const CLONE_NEWNS: u64 = 0x00020000;
-    const CLONE_SYSVSEM: u64 = 0x00040000;
-    const CLONE_SETTLS: u64 = 0x00080000;
-    const CLONE_PARENT_SETTID: u64 = 0x00100000;
-    const CLONE_CHILD_CLEARTID: u64 = 0x00200000;
-    const CLONE_DETACHED: u64 = 0x00400000;
-    const CLONE_UNTRACED: u64 = 0x00800000;
-    const CLONE_CHILD_SETTID: u64 = 0x01000000;
-    const CLONE_NEWUTS: u64 = 0x04000000;
-    const CLONE_NEWIPC: u64 = 0x08000000;
-    const CLONE_NEWUSER: u64 = 0x10000000;
-    const CLONE_NEWPID: u64 = 0x20000000;
-    const CLONE_NEWNET: u64 = 0x40000000;
-    const CLONE_IO: u64 = 0x80000000;
 
     if CLONE_VM == 0x100 && CLONE_FS == 0x200 && CLONE_FILES == 0x400 {
         test_pass("sys_clone flags defined");

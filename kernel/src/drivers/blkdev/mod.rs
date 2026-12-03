@@ -234,8 +234,6 @@ pub enum ReqCmd {
 pub(crate) struct BlockDeviceManager {
     /// Block device list
     disks: Spinlock<Vec<Option<Box<GenDisk>>>>,
-    /// Device number allocator
-    major_next: AtomicU32,
 }
 
 
@@ -243,7 +241,6 @@ impl BlockDeviceManager {
     const fn new() -> Self {
         Self {
             disks: Spinlock::new(Vec::new()),
-            major_next: AtomicU32::new(1),
         }
     }
 

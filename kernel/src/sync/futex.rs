@@ -554,9 +554,6 @@ fn ftx_opname(op: i32) -> &'static [u8] {
     }
 }
 
-#[cfg(not(feature = "dfx-futex-trace"))]
-fn ftx_trace(_tag: &[u8], _uaddr: usize, _a: u64, _b: u64) {}
-
 /// Waiter information
 pub(crate) struct Waiter {
     /// Futex key
@@ -4792,7 +4789,6 @@ pub fn futex_stuck_census() {
         rep_uret_n: usize,
         rep_u2v_ok: bool,
         rep_u2v_start: usize,
-        rep_u2v_end: usize,
         rep_u2v_off: usize,
         rep_u2v_cls: u8,
         // 85th: app-frame decodes + park-page structure signature.
@@ -4866,7 +4862,6 @@ pub fn futex_stuck_census() {
                         rep_uret_n: s.uret_n,
                         rep_u2v_ok: s.u2v_ok,
                         rep_u2v_start: s.u2v_start,
-                        rep_u2v_end: s.u2v_end,
                         rep_u2v_off: s.u2v_off,
                         rep_u2v_cls: s.u2v_cls,
                         rep_u3v_ok: s.u3v_ok,
@@ -7122,7 +7117,7 @@ pub fn dfx_dump_futex_state(uaddr: usize, parked_pid: u32) {
     taskdump_dec(bucket as u64);
     taskdump_raw_line(b" chain:");
     let head = HASH_HEADS[bucket].lock_irqsave();
-    let mut idx = *head;
+    let mut idx = head.head;
     let mut n = 0;
     while let Some(i) = idx {
         let (t, ua, wk) = {
@@ -8842,6 +8837,7 @@ pub fn kill_dump_tgid(tgid: u32) {
 
 /// sc97: type name for a File by fops identity (the kernel-image symbol
 /// at the ops address names any not listed here, offline via nm).
+#[cfg(feature = "x86_64")]
 fn kd_fd_type(file: &crate::fs::File) -> &'static str {
     let ops = match file.get_ops() {
         Some(o) => o as *const crate::fs::FileOps as *const (),
@@ -8875,6 +8871,7 @@ fn kd_fd_type(file: &crate::fs::File) -> &'static str {
 /// sc97: deep dump of the wedged syscall's fd and user arguments.
 /// `t` is the live Task whose entry frame the args came from (INV-SCE-2
 /// derivation; `tk` is its shared reference).
+#[cfg(feature = "x86_64")]
 fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
     use core::fmt::Write;
     // sc97 discriminator: RUNNING-state at SIGKILL time means the entry
@@ -10270,6 +10267,7 @@ pub fn ctd_decode(tgid: u32, word: u64, tag: &str) {
 /// (size in byte0>>1, chars at +1) or long form (size@+8, ptr@+16).
 /// Bounded 64 bytes; the label identifies the FFRT task (queue names,
 /// sq_collect lambdas, service entry labels).
+#[cfg(feature = "x86_64")]
 fn ctd_label(
     rd: &dyn Fn(u64) -> Option<u64>,
     va: u64,
@@ -10458,10 +10456,6 @@ fn rwfz_emit_prio(s: &str, prio: bool) {
             part += 1;
         }
     }
-}
-
-fn rwfz_emit(s: &str) {
-    rwfz_emit_prio(s, false);
 }
 
 /// One user-stack frame line resolved to its covering VMA (Session F's

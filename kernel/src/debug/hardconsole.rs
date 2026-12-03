@@ -9,6 +9,7 @@
 
 /// Raw byte write (SBI/UART, no locks, IRQ-off safe — same writer
 /// family taskdump uses).
+#[cfg(any(feature = "debug-dlspin", feature = "x86_64"))]
 pub(crate) fn putc(b: u8) {
     crate::console::putchar_no_lock(b);
 }
@@ -17,10 +18,12 @@ pub(crate) fn putc(b: u8) {
 /// register traffic than per-byte putc, and far smaller interleave
 /// windows when another CPU chats raw-serial at the same time
 /// (same lock-free writer family).
+#[cfg(any(feature = "debug-dlspin", feature = "x86_64"))]
 pub(crate) fn put_lit(s: &[u8]) {
     crate::console::puts_bytes_no_lock(s);
 }
 
+#[cfg(any(feature = "debug-dlspin", feature = "x86_64"))]
 pub(crate) fn put_hex(v: u64) {
     let mut shift = 64;
     while shift > 0 {
@@ -34,6 +37,7 @@ pub(crate) fn put_hex(v: u64) {
     }
 }
 
+#[cfg(any(feature = "debug-dlspin", feature = "x86_64"))]
 pub(crate) fn put_dec(mut v: u64) {
     let mut buf = [0u8; 20];
     let mut n = 0;
@@ -51,6 +55,7 @@ pub(crate) fn put_dec(mut v: u64) {
     }
 }
 
+#[cfg(feature = "debug-dlspin")]
 pub(crate) fn put_dec_i(v: i64) {
     if v < 0 {
         putc(b'-');
@@ -63,6 +68,7 @@ pub(crate) fn put_dec_i(v: i64) {
 /// Print `name+0xoff/0xsize` for a code address WITHOUT allocating
 /// (`ksyms::format_symbol` returns a String — the heap may be the
 /// wedged subsystem). `?` when the table cannot resolve it.
+#[cfg(any(feature = "debug-dlspin", feature = "x86_64"))]
 pub(crate) fn put_sym(pc: u64) {
     match crate::debug::ksyms::lookup(pc) {
         Some((name, addr, size)) => {

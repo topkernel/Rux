@@ -152,18 +152,13 @@ const FLAG_MMAP: u64 = 1 << 8;
 const FLAG_COMM: u64 = 1 << 9;
 const FLAG_FREQ: u64 = 1 << 10;
 const FLAG_ENABLE_ON_EXEC: u64 = 1 << 12;
-const FLAG_WATERMARK: u64 = 1 << 14;
 const FLAG_MMAP_DATA: u64 = 1 << 17;
-const FLAG_SAMPLE_ID_ALL: u64 = 1 << 18;
 
 /// perf_event_open flags argument.
 const PERF_FLAG_FD_NO_GROUP: u64 = 1 << 1;
-const PERF_FLAG_FD_OUTPUT: u64 = 1 << 2;
 const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
-const PERF_FLAG_PID_CGROUP: u64 = 1 << 4;
 
 // Record types (perf_event_header.type).
-const PERF_RECORD_MMAP: u32 = 1;
 pub const PERF_RECORD_LOST: u32 = 2;
 const PERF_RECORD_COMM: u32 = 3;
 const PERF_RECORD_EXIT: u32 = 4;

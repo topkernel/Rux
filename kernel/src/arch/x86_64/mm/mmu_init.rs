@@ -40,8 +40,6 @@ use crate::println;
 // VMA end of the kernel image (linker script). LMA = VMA - KERNEL_LINK_BASE.
 extern "C" {
     static __kernel_end: u8;
-    /// Bootstrap identity PUD (boot_pdpt_lo, .boot.pt section — VMA == LMA).
-    static boot_pdpt_lo: [u8; 4096];
 }
 
 /// Physical end of the mapped kernel image window.

@@ -296,8 +296,6 @@ pub struct MemBlock {
     bottom: usize,
     /// Top of available memory
     top: usize,
-    /// Current allocation pointer
-    current: usize,
 }
 
 impl MemBlock {
@@ -308,7 +306,6 @@ impl MemBlock {
             initialized: AtomicBool::new(false),
             bottom: 0,
             top: 0,
-            current: 0,
         }
     }
 

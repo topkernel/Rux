@@ -52,8 +52,6 @@ pub fn root_page_table_ppn() -> u64 {
     crate::arch::arch_floor::riscv64::mm::mmu_init::root_page_table_ppn()
 }
 
-pub(crate) static MMU_INITIALIZED: AtomicBool = AtomicBool::new(false);
-
 // TRAP_STACKS + get_trap_stack() REMOVED (wave-6, review 2.6): 16KB x
 // MAX_CPUS of .bss with zero callers (kernel traps run on the current
 // task stack; IRQ stacks live in the interrupt subsystem).
@@ -124,11 +122,6 @@ pub fn pt_ops_set_late() {
     ALLOC_STAGE.store(AllocStage::Late as u8, Ordering::Release);
 }
 
-/// Check if frame allocator is ready
-#[inline]
-pub(crate) fn is_frame_allocator_ready() -> bool {
-    get_alloc_stage() == AllocStage::Late
-}
 /// Allocate a page table and return its physical address
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-39): the unsafe floor moved there
@@ -1017,40 +1010,12 @@ pub(crate) fn pt_alloc_fail(level: &str, va: u64) {
         );
     }
 }
-/// Map one 4K page; returns false when the mapping could NOT be installed
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-31): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn map_page_noflush(root_ppn: u64, virt: VirtAddr, phys: PhysAddr, flags: u64) -> bool {
-    crate::arch::arch_floor::riscv64::mm::mmu_init::map_page_noflush(root_ppn, virt, phys, flags)
-}
 /// Map a single page in page table
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-30): the unsafe floor moved there
 /// verbatim; this safe wrapper keeps the original call path.
 pub fn map_page(root_ppn: u64, virt: VirtAddr, phys: PhysAddr, flags: u64) -> bool {
     crate::arch::arch_floor::riscv64::mm::mmu_init::map_page(root_ppn, virt, phys, flags)
-}
-/// Map a region with identity mapping
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-29): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn map_region(root_ppn: u64, start: u64, size: u64, flags: u64) {
-    crate::arch::arch_floor::riscv64::mm::mmu_init::map_region(root_ppn, start, size, flags)
-}
-/// Map a 2MB huge page using PMD leaf entry
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-28): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn map_pmd_huge_page(virt: usize, phys: usize, flags: u64) {
-    crate::arch::arch_floor::riscv64::mm::mmu_init::map_pmd_huge_page(virt, phys, flags)
-}
-/// Map a kernel virtual page to a physical page WITHOUT flushing the TLB.
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-27): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn map_kernel_page_noflush(virt: u64, phys: u64, flags: u64) -> bool {
-    crate::arch::arch_floor::riscv64::mm::mmu_init::map_kernel_page_noflush(virt, phys, flags)
 }
 /// Map a kernel virtual page to a physical page
 ///

@@ -60,7 +60,6 @@ pub mod hardlockup;
 // a CHILD of this module and would inherit a forbid. The per-file
 // #![forbid(unsafe_code)] in every hunt/diagnostic file carries the
 // boundary instead.
-pub mod switches;
 /// Runtime kernel symbol table (/proc/kallsyms, symbolized traces).
 pub mod ksyms;
 pub mod taskdump;
@@ -156,7 +155,6 @@ pub mod dlspin;
 /// Called during kernel boot after `sched::init()`.
 /// Starts the softlockup detector and hung task detector.
 pub fn init() {
-    switches::init_from_cmdline();
     // mmprof (cmdline mmprof=1): spawn the task-context dump thread here
     // (cmdline is parsed; the thread prints with the task emit budget).
     mmprof::ensure_dump_thread();
@@ -196,13 +194,6 @@ pub fn init() {
     if crate::config::DEBUG_SOFTLOCKUP {
         softlockup::init();
     }
-    // hung_task detector starts in the LATE-boot slot (lib.rs, next to
-    // panicdrill) — after secondaries are online, the same context
-    // discipline as khungtaskd's sleeps; config::DEBUG_HUNG_TASK gates
-    // it (release default OFF).
-    // Publish the instrument switches in debugfs so they can be armed
-    // and disarmed while the system runs.
-    register_debugfs_knobs();
     // Publish the tracepoint control surface (tracefs).
     crate::trace::files::register();
 
@@ -232,117 +223,6 @@ pub fn init() {
     // pointer, so cmdline parsing falls back to the default string).
     #[cfg(all(feature = "aarch64", feature = "dfx-aa64-uaccess-selftest"))]
     crate::arch::aarch64::uaccess::selftest();
-}
-
-/// Register the DFX instrument switches in debugfs.
-///
-/// Linux keeps runtime debug knobs out of the stable userspace ABI and
-/// exposes them in debugfs instead. Rux follows the same rule and the
-/// same conventions:
-///
-/// - one file per switch, named after its `dfx=` spelling;
-/// - the file reads `Y` or `N` (Linux's `debugfs_create_bool`
-///   convention);
-/// - writing `Y`/`y`/`1` arms the instrument, `N`/`n`/`0` disarms it,
-///   anything else is `EINVAL` (Linux's `debugfs_bool_set`).
-///
-/// ```text
-/// /sys/kernel/debug/dfx/taskdump   -> Y
-/// ```
-///
-/// Returns the number of knobs registered.
-pub fn register_debugfs_knobs() -> usize {
-    use crate::fs::debugfs;
-    if !debugfs::create_dir("/dfx") {
-        return 0;
-    }
-    let mut count = 0;
-    for sw in switches::ALL {
-        let path = alloc::format!("/dfx/{}", sw.name());
-        let gen = move || {
-            // Linux debugfs bool files: "Y\n" / "N\n".
-            let mut out = alloc::vec![b'N', b'\n'];
-            if switches::enabled(sw) {
-                out[0] = b'Y';
-            }
-            out
-        };
-        let store = move |buf: &[u8]| -> i32 {
-            let text = core::str::from_utf8(buf).unwrap_or("").trim();
-            if text.is_empty() {
-                // The guest's `echo v > file` writes the value and the
-                // trailing newline as SEPARATE write() calls: the empty
-                // second write is a no-op, not an error (same convention
-                // as /proc/[pid]/oom_score_adj).
-                return 0;
-            }
-            let on = match text {
-                "Y" | "y" | "1" | "true" | "on" => true,
-                "N" | "n" | "0" | "false" | "off" => false,
-                _ => return crate::errno::Errno::InvalidArgument.as_neg_i32(),
-            };
-            switches::set(sw, on);
-            crate::pr_info!(
-                "dfx: runtime switch '{}' {}",
-                sw.name(),
-                if on { "enabled" } else { "disabled" }
-            );
-            0
-        };
-        if debugfs::create_file(&path, 0o644, gen, Some(store)) {
-            count += 1;
-        }
-    }
-
-    // The oops provoquer — LKDTM's provoke-crash discipline: a debugfs
-    // write that faults in kernel mode on purpose, so the Oops path
-    // (report, pstore capture, task-death policy) is exercisable from
-    // a guest shell instead of waiting for a real kernel bug. The
-    // faulting read sits on no lock path: the write handler itself
-    // performs it, so the recoverable oops kills only the writer.
-    // Kinds: "pagefault" (the default) — a NULL-adjacent kernel read
-    // with no exception-table entry; "illegal" — an M-mode CSR in
-    // S-mode (riscv64) / ud2 (x86_64).
-    {
-        let gen = || {
-            b"write: pagefault | illegal\n".to_vec()
-        };
-        let store = |buf: &[u8]| -> i32 {
-            let text = core::str::from_utf8(buf).unwrap_or("").trim();
-            match text {
-                "" => 0, // the trailing-newline write, same convention
-                "pagefault" | "1" => {
-                    crate::pr_info!("dfx: provoking kernel page fault oops");
-                    // INV-FOR-5 deliberate-fault edge: read address 0x10
-                    // (a NULL-adjacent page with no mapping and no fixup
-                    // entry on this instruction); the fault is the point.
-                    crate::debug::forensics_edges::provoke_null_page_read();
-                    // Unreachable when the oops policy runs; if the
-                    // fault was fixed up somehow, report it.
-                    crate::pr_err!("dfx: provoke-oops fault did not fire");
-                    crate::errno::Errno::IOError.as_neg_i32()
-                }
-                "illegal" => {
-                    crate::pr_info!("dfx: provoking kernel illegal-instruction oops");
-                    #[cfg(feature = "riscv64")]
-                    // INV-FOR-5 deliberate-fault edge: machine-mode CSR
-                    // access from S-mode traps IllegalInstruction.
-                    crate::debug::forensics_edges::provoke_illegal_insn_riscv();
-                    #[cfg(feature = "x86_64")]
-                    // INV-FOR-5 deliberate-fault edge: ud2 is reserved
-                    // for traps (the BUG instruction).
-                    crate::debug::forensics_edges::provoke_illegal_insn_x86();
-                    crate::pr_err!("dfx: provoke-oops illegal did not fire");
-                    crate::errno::Errno::IOError.as_neg_i32()
-                }
-                _ => crate::errno::Errno::InvalidArgument.as_neg_i32(),
-            }
-        };
-        if debugfs::create_file("/dfx/provoke-oops", 0o644, gen, Some(store)) {
-            count += 1;
-        }
-    }
-    count
 }
 
 // ============================================================================
@@ -416,6 +296,7 @@ macro_rules! bug {
 /// tables (round-4 consolidation — the ONE audited PageTableWalker edge
 /// for the dfx family; INV-DFXWALK-1: `root` is the diagnosed task's own
 /// mm root and the read is read-only through the linear map).
+#[cfg(feature = "dfx-futex-trace")]
 pub(crate) fn walk_read<T: Copy>(root: u64, va: u64) -> Option<T> {
     // INV-DFXWALK-1 unchanged; the raw body is the audited edge
     // (forensics_edges::dfx_walk_read_raw).

@@ -141,6 +141,7 @@ pub(super) fn ring_page_zero(kv: *mut u8, page_size: usize) {
 
 /// Test-bridge ring snapshot copy: `got` bytes from a ring page slice
 /// (ring_slice output) into `dst[n..]` of the snapshot buffer.
+#[cfg(feature = "debug-dlspin")]
 pub(super) fn ring_snapshot_copy(dst: &mut [u8], n: usize, src: *const u8, got: usize) {
     // SAFETY: INV-PERF-RINGMEM-1 — src points into our own ring page
     // (ring_slice's in-page window); dst[n..] has room for `got` (the
