@@ -5694,29 +5694,19 @@ fn mark_picked_on_cpu(task: &mut Task, is_repick: bool) {
     }
 }
 
-/// R41 (stale on_rq defense, shared): after a REFUSED enqueue_task_locked,
-/// find out whether the refusal hid a stale on_rq=true on an UNLINKED task
-/// and heal it. Returns true when the task is linked when this returns —
-/// either it verifiably already was (legitimate refusal: RR tick rotation,
-/// a racing wake, change_task_policy's re-enqueue — a forced insert there
-/// would double-link), or the heal cleared the stale flag and re-inserted
-/// through the normal path.
+/// After a REFUSED `enqueue_task_locked`, find out whether the refusal
+/// hid a task that is on no queue at all. Returns true when the task is
+/// linked on its class queue — the legitimate refusal: the target wrote
+/// its sleep state before its own __schedule dropped its link (RR tick
+/// rotation, a racing wake, change_task_policy's re-enqueue; a forced
+/// insert there would double-link). Returns false when nothing is to be
+/// done: a freed or dead task, or a throttled deadline task (legitimately
+/// unlinked until its budget window expires; the replenish timer is the
+/// wake that re-links it).
 ///
-/// The R41 audit found every on_rq write point in the tree link/unlink-
-/// paired under the GRQ lock (fair.rs enqueue/dequeue/pick*, rt.rs
-/// enqueue/dequeue, deadline.rs enqueue/dequeue/pick*), so no CURRENT-code
-/// path manufactures a stale on_rq=true — it can only arrive from a pre-R39
-/// legacy state, an out-of-scheduler memory-corruption engine (this
-/// kernel's documented smash families), or a future regression. This
-/// defense makes both wedge morphologies unconstructible regardless of
-/// provenance: the B-form (prev preempted while phantom-flagged → RUNNING,
-/// unlinked, never picked; round-41 capture: pid 359/360 of
-/// `echo PP | cat`, 4 CPUs wfi-idle, stacks frozen in
-/// schedule → __schedule → context_switch) via requeue_prev_locked, and
-/// the A-form twin (wake of a phantom-flagged sleeper refused → the
-/// wait-queue's one-shot wake token silently consumed) via
-/// wake_up_enqueue. The tripwire print turns every incident into a loud,
-/// self-healing event that pins the manufacturer for the follow-up hunt.
+/// A task flagged on_rq that sits on no class queue cannot be produced
+/// by any enqueue/dequeue pair in the tree (all of them write the flag
+/// under the GRQ lock, paired with the link). It is a BUG.
 ///
 /// Called with the GRQ lock held, only on the refused path.
 fn ensure_linked_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
@@ -5724,16 +5714,15 @@ fn ensure_linked_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
     // rqueues match on the embedded node's address).
     let task_ptr = core::ptr::from_mut(task);
     // Re-run the guards that legitimately refuse (freed-page poison,
-    // exiting task) BEFORE any field read below — a freed page cannot be
-    // healed, and the policy/entity reads must not touch it.
+    // exiting task) BEFORE any field read below — a freed page cannot
+    // be examined, and the policy/entity reads must not touch it.
     if task.pid() == TASK_POISON || task.state().is_dead() {
         return false;
     }
 
     // Batch 8 (CBS): a throttled DL task is LEGITIMATELY unlinked — its
-    // budget window has not expired. Do not "heal" it (the forced re-insert
-    // below would re-open the 100%-CPU hole CBS closes); the replenish
-    // timer is the guaranteed wake that re-links it.
+    // budget window has not expired. The replenish timer is the guaranteed
+    // wake that re-links it.
     if task.policy() == SchedPolicy::Deadline
         && task.dl_entity().dl_throttled.load(core::sync::atomic::Ordering::Acquire)
     {
@@ -5741,7 +5730,7 @@ fn ensure_linked_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
         return false;
     }
 
-    // Check ACTUAL linkage — never trust the flag that just lied.
+    // Check ACTUAL linkage — never trust the flag that just refused.
     let policy = task.policy();
     let linked = match policy {
         SchedPolicy::Fifo | SchedPolicy::Rr => grq.rt_rq.is_linked(task_ptr),
@@ -5754,43 +5743,21 @@ fn ensure_linked_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
         return true; // legitimate refusal: already queued exactly once
     }
 
-    // Stale on_rq=true on an unlinked task — the wedge precursor. Report
-    // (SBI direct write: we hold the GRQ lock — R34 discipline), clear the
-    // stale flag, and re-insert through the normal path.
-    {
-        const MSG: &[u8] = b"R41-STALE-ONRQ healed pid=0x";
-        for &b in MSG {
-            crate::debug::taskdump::putc_brief(b);
-        }
-        let v = task.pid() as u64;
-        let mut sh = 64;
-        while sh > 0 {
-            sh -= 4;
-            let nb = ((v >> sh) & 0xF) as u8;
-            crate::debug::taskdump::putc_brief(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-        }
-        crate::debug::taskdump::putc_brief(b'\n');
-    }
-    match policy {
-        SchedPolicy::Fifo | SchedPolicy::Rr => {
-            task.rt_entity().set_on_rq(false);
-        }
+    // on_rq says queued, the class queue does not hold the task.
+    let on_rq = match policy {
+        SchedPolicy::Fifo | SchedPolicy::Rr => task.rt_entity().is_on_rq(),
         SchedPolicy::Deadline => {
-            task.dl_entity().on_rq.store(
-                false,
-                core::sync::atomic::Ordering::Release,
-            );
+            task.dl_entity().on_rq.load(core::sync::atomic::Ordering::Acquire)
         }
         SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-            task.sched_entity().set_on_rq(false);
+            task.sched_entity().is_on_rq()
         }
-    }
-    // With the flag cleared the class insert is admitted, and its success
-    // pairs set_state(RUNNING) + grq.nr_running with the actual linkage
-    // (R7-B5 discipline).
-    // Bridge (until enqueue_task_locked's own conversion lands): the one
-    // audited call with pointer currency, same INV-SCE-1 exclusion.
-    enqueue_task_locked(grq, task)
+    };
+    r56_print_pid(b"BUG: on_rq flag set, task on no queue pid=", task.pid(), b" state=");
+    r56_print_pid(b"", task.state().bits(), b" policy=");
+    r56_print_pid(b"", policy as u32, b" on_rq=");
+    r56_print_pid(b"", on_rq as u32, b"\n");
+    crate::bug!()
 }
 
 /// R41 (B-form phantom — prev re-enqueue): requeue `prev` for its upcoming
@@ -6669,54 +6636,19 @@ pub fn wake_up_enqueue_opt(
             return false;
         }
         if !(st.is_sleeping() || st.contains(TaskState::STOPPED)) {
-            // RUNNING (woken elsewhere / never slept), ZOMBIE, or DEAD —
-            // the wake is stale or redundant; drop it. (Freed-page poison
-            // keeps bit0 set so it passes is_sleeping(); it is caught one
-            // step later by the pid poison check — and the dead-guard —
-            // inside enqueue_task_locked.)
-            //
-            // R46 (B-form phantom — the refused-wake mirror of R41): RUNNING
-            // is legitimate ONLY while the task is on a CPU (on_cpu, set at
-            // pick, cleared by __switch_to once the outgoing context is
-            // saved) or linked on a class queue. __schedule's discipline
-            // makes every context switch-out leave prev either
-            // (RUNNING ∧ linked) or (¬RUNNING ∧ unlinked), and every RUNNING
-            // write in the tree is paired with an insert or with
-            // on-CPU-ness — so RUNNING ∧ !on_cpu ∧ unlinked is NOT
-            // producible by any interleaving of the scheduler itself. It
-            // arrives from outside (a zero/write into the state word by the
-            // documented Task-struct smash families — note RUNNING == 0 —
-            // or a future regression), and because every upstream wake
-            // filter refuses a RUNNING target, nothing would ever schedule
-            // the task again: no queue holds it, no wake reaches it
-            // (round-46 capture: pid 335, state=RUNNING, on_rq=0, 4 CPUs
-            // wfi-idle, stack frozen in trap_exit -> asm_need_resched ->
-            // schedule -> __schedule -> context_switch). Verify ACTUAL
-            // linkage (never trust the flag), report, and fall through to
-            // the insert below, which links it; a co-existing stale
-            // on_rq=true is healed by the R41 branch this falls into, so
-            // both mirror phantoms now heal at the same point.
-            //
-            // R49 (on_cpu clear-protocol gap — the orphaned pick mark): a
-            // pick mark is OWNED by the PER_CPU slot it was booked into
-            // (__schedule writes current = next under this same GRQ lock,
-            // before releasing it), so under the lock "is on a CPU" is
-            // decidable by scanning the current slots — no CPU can be
-            // mid-pick while we hold the lock, and every completed pick
-            // has already published current == picked. A RUNNING task that
-            // is unlinked AND owned by no CPU's current slot carries an
-            // ORPHANED mark: the mark's CPU fast-path-returned or resolved
-            // prev from a diverged PER_CPU slot (the R49 steer TOCTOU
-            // cascade), so no __switch_to will ever run with it as prev
-            // and clear the mark — while the class picks (fair/rt/dl)
-            // REFUSE on_cpu-marked tasks and every wake route refused it
-            // (round-49 capture: pid 344/345/356, RUNNING, on_cpu=1,
-            // linked=0, on_rq=0, all CPUs wfi). The on_cpu read is
-            // therefore no longer part of the phantom predicate; the
-            // current-slot scan is authoritative. An orphaned mark must be
-            // cleared BEFORE the re-link below, or the freshly linked task
-            // remains unpickable (the pick skip treats a queued on_cpu
-            // task as "context not saved yet").
+            // Reference try_to_wake_up(): a target that is not sleeping
+            // in a matching state is not woken — ttwu_state_match()
+            // fails and the call returns 0. That covers ZOMBIE, DEAD
+            // and exiting tasks.
+            if st != TaskState::new(TaskState::RUNNING) || exiting {
+                return false;
+            }
+            // RUNNING: the task is waiting for a pick (linked on its
+            // class queue) or executing on a CPU (that CPU's current
+            // slot names it from its pick until its next __schedule,
+            // both under this lock). A task that is neither is reached
+            // by no pick and by no wake. The reference kernel cannot
+            // produce the state; finding one is a BUG, not a relink.
             let linked = match crate::sched::edges::task_shared(task).policy() {
                 SchedPolicy::Fifo | SchedPolicy::Rr => grq_guard.rt_rq.is_linked(task),
                 SchedPolicy::Deadline => grq_guard.dl_rq.is_linked(task),
@@ -6724,583 +6656,43 @@ pub fn wake_up_enqueue_opt(
                     grq_guard.cfs_rq.is_linked(task)
                 }
             };
-            // R56c (slot-capture orphan): a slot that names this task while
-            // its CPU is IDLE-MARKED is lying. In-tree the combination is
-            // grq-lock-1st: checkpoint before the current-slot scan (the
-            // R56c lying-slot heal).
-            grq_site_mark_at(
-                crate::arch::cpu_id() as usize,
-                grq_site(GRQ_CALLER_WAKE, GRQ_STEP_CLASS_OP),
-            );
-            // unconstructible: a pick publishes current=next and clears its
-            // idle bit BEFORE releasing this lock, and mark_idle runs only
-            // from the idle loop with the slot naming the idle task
-            // (current.pid == 0), so no interleaving of the scheduler itself
-            // can leave a real task named in an idle-marked slot. Reaching
-            // this state means the pick that published the slot never
-            // reached its context switch (the orphaned-mark capture family).
-            // Heal the lying slots (rewrite them to the idle task — a wedged
-            // CPU resolving prev from its slot would otherwise re-queue and
-            // re-pick the orphan forever without ever running it) and treat
-            // the task as unowned. A BUSY slot that names the task keeps
-            // refusing the wake exactly as before: it is either genuinely
-            // running it or mid-switch-to-it, and the idle-loop harvester's
-            // time-confirmed steal (harvest_relink) owns that shape.
-            let mut curr_on = false;
+            let idle_mask = grq()
+                .idle_cpus
+                .load(core::sync::atomic::Ordering::Acquire);
+            let mut on_cpu = false;
             for c in 0..MAX_CPUS {
                 if cpu_state(c).current == task {
-                    let slot_idle = grq()
-                        .idle_cpus
-                        .load(core::sync::atomic::Ordering::Acquire)
-                        & (1u32 << c)
-                        != 0;
-                    if !slot_idle {
-                        curr_on = true;
-                    } else {
-                        let idle_task = cpu_state(c).idle;
-                        if !idle_task.is_null() && idle_task != task {
-                            publish_cpu_identity(c, SLOT_W_R56C, idle_task);
-                            // r11: the healed-away pick never reached its
-                            // switch — supersede its generation.
-                            pick_gen_supersede(c, idle_task);
-                        }
-                    }
+                    // A slot naming the task on an idle-marked CPU is
+                    // the same impossible state one step removed: a
+                    // pick publishes the slot and clears the idle bit
+                    // in one GRQ hold, and only the idle loop sets the
+                    // bit, with its slot naming the idle task.
+                    crate::bug_on!(idle_mask & (1u32 << c) != 0);
+                    on_cpu = true;
                 }
             }
-            // 119th (epoll-pwait conviction — WAKE side): the
-            // contradiction-keyed guard, NARROWED by measurement.
-            //
-            // MEASURED FACT (119th, boot 3/4/5 PARAM-INIT + PARAM-SENDER
-            // dumps): `pk == PICK_LIVE` is NOT a contradiction — it is the
-            // NORMAL value for every task that has ever run (the pick
-            // publishes LIVE at the switch-in affirm and nothing resets
-            // it on the way out; all 20+ sampled tasks — sleeping OS_IPC
-            // workers included — carry pk=1). A woken-but-not-yet-picked
-            // task therefore always shows {pk=1, on_cpu=0, claim=-1} and
-            // is still PICKABLE (ownership_pickable: !oncpu && claim==-1
-            // → true), so clearing that mark would be a wake-path state
-            // write on EVERY wake with no strand to remove — the r74a
-            // double-run recipe for nothing.
-            //
-            // The shape that IS a strand: a RUNNING task with a LIVE
-            // mark that NO run queue holds (linked == false) and no CPU
-            // owns (no slot names it, no SWITCHING_OUT mark, claim==-1,
-            // on_cpu==0). Such a task is on no timeline → no pick can
-            // ever take it → its wake is refused forever. Under this GRQ
-            // hold no pick can be in flight (a pick publishes the mark
-            // and the slot in ONE hold), so the combination cannot be a
-            // transient. Clear the stale mark so the pick-skip protocol
-            // cannot veto it, and let the insert below link it.
-            {
-                let pk = crate::sched::edges::task_shared(task).pick_state();
-                let claim = crate::sched::edges::task_shared(task).running_on_cpu.load(core::sync::atomic::Ordering::Relaxed);
-                let mid_sw = task_is_mid_switch_out(task);
-                if !linked
-                    && pk == crate::process::task::PICK_LIVE
-                    && !curr_on
-                    && !mid_sw
-                    && claim == -1
-                    && !crate::sched::edges::task_shared(task).on_cpu()
-                {
-                    crate::sched::edges::task_shared(task).release_pick_ownership();
-                    crate::sched::edges::task_shared(task).ti_pick_state.store(
-                        crate::process::task::PICK_PICKED,
-                        core::sync::atomic::Ordering::Release,
-                    );
-                    // Rule 1 (grq-lock-1st): event ring, not the console.
-                    crate::sched::sched_ev::sched_ev(
-                        crate::sched::sched_ev::EV_R119_STALE_LIVE,
-                        crate::sched::edges::task_shared(task).pid(),
-                        0,
-                        0,
-                    );
-                }
-            }
-            // Not RUNNING-and-unowned: ZOMBIE/DEAD/TASK_NEW, already linked,
-            // or some (live) CPU's current — refuse exactly as before.
-            if st != TaskState::new(TaskState::RUNNING) || linked || curr_on {
-                // sc99: this refusal was silent, and the binder-stall
-                // WAKE-RUN-LEAK family shows tasks parked in exactly the
-                // refused shapes for minutes while REKICKs keep arriving —
-                // name the refusing guard so the next capture says which
-                // condition ate the wake (curr_on = a lying busy slot).
-                // PROBE-LOCK DISCIPLINE (the C-line ABAA conviction): this
-                // branch runs under the GRQ irqsave lock, and printk ->
-                // write_to_ring_buffer -> KMSG_READ_WQ.wake_up_all() ->
-                // wake_up_process -> wake_up_enqueue re-takes the GRQ: a
-                // same-CPU self-deadlock (IRQs off) whenever a kmsg reader
-                // is parked, a cross-CPU GRQ<->waitqueue ABAA otherwise.
-                // Capture every print field into locals here, drop the
-                // guard at the branch tail, then printk. Same line formats
-                // as before (the W3 census greps stay stable).
-                static W3_N: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                // Budget guard (brkseq repro, leg-20): a refusal of a
-                // RUNNING task that a non-idle slot legitimately names
-                // (a wake racing the task's own execution — the brkseq
-                // death window produced 4+ per SIGSEGV child) is the
-                // BENIGN form of curr_on; printed unconditionally it ate
-                // the whole 32-line budget in 8 deaths and blinded the
-                // census for the shapes it exists for. The pathological
-                // RUNNING+curr_on twin is exactly what the frozen-exec
-                // conviction below distinguishes, so defer this shape's
-                // plain refusal to the W3-FROZEN-EXEC-SLOT line and
-                // spend the budget on everything else (sleeping-state
-                // refusals, dead/zombie targets, linked-but-starved).
-                let w3_benign_running =
-                    st == TaskState::new(TaskState::RUNNING) && curr_on;
-                let mut w3_print_refused = false;
-                // Serial-cleanliness: the W3 refusal census joins the
-                // wwcensus family — ordinary boots stay clean.
-                if !w3_benign_running
-                    && crate::trace::EVENT_WWCENSUS.armed()
-                    && crate::drivers::timer::get_jiffies() > 300
-                {
-                    w3_print_refused =
-                        W3_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400;
-                }
-                let w3_pid = crate::sched::edges::task_shared(task).pid();
-                let w3_st_bits = st.bits();
-                let w3_on_cpu = crate::sched::edges::task_shared(task).on_cpu();
-                let w3_pk = crate::sched::edges::task_shared(task).pick_state();
-                let w3_cpu = crate::sched::edges::task_shared(task).ti_cpu();
-                // nanosleep-loss lane (hunt instrument, printed after the
-                // guard drop below): the linked-true refusal is the freeze's
-                // visible face — capture the ownership qword, the stored
-                // timeline key, on_rq, and the timeline's head rows so one
-                // boot adjudicates "node in tree but skipped" (vr position
-                // + wall) against "stale key, node unreachable" (the walk
-                // never lists the pid).
-                let w3_qword = crate::sched::edges::task_ownership_qword(task);
-                let w3_onrq = crate::sched::edges::task_shared(task).sched_entity().on_rq.load(core::sync::atomic::Ordering::Relaxed);
-                let (w3_key_vr, w3_key_id) =
-                    match crate::sched::edges::task_shared(task).sched_entity().timeline_key() {
-                        Some(k) => (k.vruntime, k.task_id),
-                        None => (u64::MAX, u64::MAX),
-                    };
-                let w3_cfs_nr = grq_guard.cfs_rq.nr_running();
-                let mut w3_tree: [(u32, u64, bool, i32); 6] = [(0, 0, false, 0); 6];
-                let w3_tree_total =
-                    grq_guard.cfs_rq.timeline_head_diag(&mut w3_tree);
-                // nanosleep-loss lane: the observing cpu's count word and
-                // the victim's saved kernel context (switch-out retaddr +
-                // first stack words) — names the loop a spin-shaped freeze
-                // sits in. (PER-CPU MIGRATION: the victim carries no count
-                // of its own anymore.)
-                let w3_pc = crate::interrupt::preempt::preempt_count();
-                #[cfg(feature = "x86_64")]
-                let (w3_ra, w3_sp, w3_w) = {
-                    let sp = crate::sched::edges::task_shared(task).thread.sp as *const u64;
-                    let mut ws = [0u64; 24];
-                    if sp as usize > 0x1000 {
-                        for k in 0..24 {
-                            ws[k] = crate::sync::edges::read_volatile_u64((sp as usize) + 8 * k);
-                        }
-                    }
-                    (crate::sched::edges::task_shared(task).thread.callee.ret_addr as u64, sp as u64, ws)
-                };
-                #[cfg(not(feature = "x86_64"))]
-                let (w3_ra, w3_sp, w3_w) = {
-                    let sp = crate::sched::edges::task_shared(task).thread.sp as *const u64;
-                    let mut ws = [0u64; 24];
-                    if sp as usize > 0x1000 {
-                        for k in 0..24 {
-                            ws[k] = crate::sync::edges::read_volatile_u64((sp as usize) + 8 * k);
-                        }
-                    }
-                    (crate::sched::edges::task_shared(task).thread.ra as u64, sp as u64, ws)
-                };
-                // Frozen-slot capture (filled by the W3S block below; read
-                // out after the guard drop).
-                let mut w3_fz_ready = false;
-                let mut w3_fz_naming = MAX_CPUS;
-                let mut w3_fz_exec: u64 = 0;
-                let mut w3_fz_djif: u64 = 0;
-                let mut w3_fz_retaddr: u64 = 0;
-                let mut w3_fz_sp: u64 = 0;
-                let mut w3_fz_w: [u64; 4] = [0; 4];
-                // sc184 (session R, lane 1 wake-loss): the perf-audit census
-                // splits the residual WAKE-RUN-LEAK family into "lying busy
-                // slots" (curr_on refusal) and "linked but starved". A lying
-                // busy slot is convicted by PROGRESS: a CPU genuinely
-                // executing the named task advances its sum_exec_runtime; a
-                // slot that keeps naming a task whose exec clock is FROZEN
-                // (and which stays RUNNING+unlinked across repeated kicks)
-                // is stale bookkeeping nobody will ever clear. Record
-                // (task, sum_exec_runtime, jiffies) per refusal and print
-                // the frozen-clock signature when it matures. The saved
-                // switch retaddr + first stack words discriminate the
-                // legitimate userspace-spinner shape offline.
-                if curr_on && !linked && st == TaskState::new(TaskState::RUNNING) {
-                    const W3S: usize = 8;
-                    static W3_TASK: [core::sync::atomic::AtomicUsize; W3S] =
-                        [const { core::sync::atomic::AtomicUsize::new(0) }; W3S];
-                    static W3_EXEC: [core::sync::atomic::AtomicU64; W3S] =
-                        [const { core::sync::atomic::AtomicU64::new(0) }; W3S];
-                    static W3_JIF: [core::sync::atomic::AtomicU64; W3S] =
-                        [const { core::sync::atomic::AtomicU64::new(0) }; W3S];
-                    let jif = crate::drivers::timer::get_jiffies();
-                    let exec = crate::sched::edges::task_shared(task)
-                        .sched_entity()
-                        .sum_exec_runtime
-                        .load(core::sync::atomic::Ordering::Relaxed);
-                    let key = task as usize;
-                    for s in 0..W3S {
-                        let prev = W3_TASK[s].load(core::sync::atomic::Ordering::Relaxed);
-                        if prev == key {
-                            let prev_exec =
-                                W3_EXEC[s].load(core::sync::atomic::Ordering::Relaxed);
-                            let prev_jif =
-                                W3_JIF[s].load(core::sync::atomic::Ordering::Relaxed);
-                            W3_EXEC[s].store(exec, core::sync::atomic::Ordering::Relaxed);
-                            W3_JIF[s].store(jif, core::sync::atomic::Ordering::Relaxed);
-                            if exec == prev_exec && jif > prev_jif + (crate::config::KERNEL_HZ as u64) * 2 {
-                                let mut naming = MAX_CPUS;
-                                for c in 0..MAX_CPUS {
-                                    if cpu_state(c).current == task {
-                                        naming = c;
-                                        break;
-                                    }
-                                }
-                                let sp = crate::sched::edges::task_shared(task).thread.sp;
-                                // Capture (task fields + stack words) while
-                                // the GRQ still pins the task; print after
-                                // the guard drop.
-                                w3_fz_naming = naming;
-                                w3_fz_exec = exec;
-                                w3_fz_djif = jif - prev_jif;
-                                #[cfg(feature = "x86_64")]
-                                {
-                                    w3_fz_retaddr =
-                                        crate::sched::edges::task_shared(task).thread.callee.ret_addr as u64;
-                                }
-                                #[cfg(not(feature = "x86_64"))]
-                                {
-                                    w3_fz_retaddr = crate::sched::edges::task_shared(task).thread.ra as u64;
-                                }
-                                w3_fz_sp = sp as u64;
-                                w3_fz_w[0] =
-                                    crate::sync::edges::read_volatile_u64(sp as usize);
-                                w3_fz_w[1] = crate::sync::edges::read_volatile_u64((sp as usize) + 8);
-                                w3_fz_w[2] = crate::sync::edges::read_volatile_u64((sp as usize) + 16);
-                                w3_fz_w[3] = crate::sync::edges::read_volatile_u64((sp as usize) + 24);
-                                w3_fz_ready = true;
-                            }
-                            break;
-                        }
-                        if prev == 0
-                            && W3_TASK[s]
-                                .compare_exchange(
-                                    0,
-                                    key,
-                                    core::sync::atomic::Ordering::Relaxed,
-                                    core::sync::atomic::Ordering::Relaxed,
-                                )
-                                .is_ok()
-                        {
-                            W3_EXEC[s].store(exec, core::sync::atomic::Ordering::Relaxed);
-                            W3_JIF[s].store(jif, core::sync::atomic::Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                }
-                // Drop the GRQ BEFORE printk (PROBE-LOCK DISCIPLINE above):
-                // the refusal decision is complete and every field was
-                // captured under the lock, so release-then-print cannot
-                // change the outcome; the printk wake path may then take
-                // the GRQ freely.
-                drop(grq_guard);
-                if w3_print_refused {
-        // HOTPATH-PRINT: hunt-era diagnostic on a cold/rare path (wedge adjudication); rate-bounded by its trigger condition.
-                    crate::pr_warn!(
-                        "W3-RUNWAKE-REFUSED pid={} state={:#x} linked={} curr_on={} on_cpu={} pk={} cpu={}",
-                        w3_pid,
-                        w3_st_bits,
-                        linked,
-                        curr_on,
-                        w3_on_cpu,
-                        w3_pk,
-                        w3_cpu
-                    );
-                    // nanosleep-loss lane: the same refusal with the
-                    // linkage/ownership anatomy (see the capture above).
-        // HOTPATH-PRINT: hunt-era diagnostic on a cold/rare path (wedge adjudication); rate-bounded by its trigger condition.
-                    crate::pr_warn!(
-                        "W3-ANATOMY pid={} qword={:#x} on_rq={} key={:#x}/{} cfs_nr={} tree_total={} head={:?} stashovf={} skipall={}",
-                        w3_pid,
-                        w3_qword,
-                        w3_onrq,
-                        w3_key_vr,
-                        w3_key_id,
-                        w3_cfs_nr,
-                        w3_tree_total,
-                        w3_tree,
-                        crate::sched::fair::pick_giveups().0,
-                        crate::sched::fair::pick_giveups().1
-                    );
-        // HOTPATH-PRINT: hunt-era diagnostic on a cold/rare path (wedge adjudication); rate-bounded by its trigger condition.
-                    crate::pr_warn!(
-                        "W3-CTX pid={} preempt={:#x} ra={:#x} sp={:#x} pt={:?} sw={:?}",
-                        w3_pid,
-                        w3_pc,
-                        w3_ra,
-                        w3_sp,
-                        pick_trace_peek(task),
-                        w3_w
-                    );
-                    {
-                        // user trap frame at stack_top-168: dump the frame
-                        // words (userspace rip/cs/rfl/rsp/ss live there)
-                        let mut uf = [0u64; 21];
-                        let okf = crate::sched::edges::task_shared(task).get_kernel_stack().map_or(false, |top| {
-                            let base = (top as usize).saturating_sub(168) as *const u64;
-                            // SAFETY: diagnostic read of the task's own
-                            // kernel-stack entry frame region.
-                            {
-                                for k in 0..21 {
-                                    uf[k] = crate::sync::edges::read_volatile_u64((base as usize) + 8 * k);
-                                }
-                            }
-                            true
-                        });
-        // HOTPATH-PRINT: hunt-era diagnostic on a cold/rare path (wedge adjudication); rate-bounded by its trigger condition.
-                        crate::pr_warn!(
-                            "W3-USER pid={} frame_ok={} uf={:?}",
-                            w3_pid,
-                            okf,
-                            uf
-                        );
-                        let k = crate::sched::edges::task_shared(task).timed_sleep_kind.load(core::sync::atomic::Ordering::Relaxed);
-                        let d = crate::sched::edges::task_shared(task).timed_sleep_deadline.load(core::sync::atomic::Ordering::Relaxed);
-                        let n = crate::drivers::timer::read_time();
-        // HOTPATH-PRINT: hunt-era diagnostic on a cold/rare path (wedge adjudication); rate-bounded by its trigger condition.
-                        crate::pr_warn!(
-                            "W3-TSL pid={} kind={} deadline={} now={} delta_ms={} dur_ms={} timer_id={} sigpend={:#x} sigmask={:#x}",
-                            w3_pid,
-                            k,
-                            d,
-                            n,
-                            d.saturating_sub(n) * 1000 / crate::config::TIMER_CLOCK_FREQ_HZ as u64,
-                            crate::sched::edges::task_shared(task).timed_sleep_dur_ms.load(core::sync::atomic::Ordering::Relaxed),
-                            crate::sched::edges::task_shared(task).timed_sleep_timer_id.load(core::sync::atomic::Ordering::Relaxed),
-                            crate::sched::edges::task_shared(task).pending.get_all(),
-                            crate::sched::edges::task_shared(task).sigmask,
-                        );
-                    }
-                    // nanosleep-loss lane: enroll the refusing pid in the
-                    // WW watch on first sight, and on every later refusal
-                    // dump its lifecycle ring (W/L/P/S/D/K/R/A tokens) —
-                    // the pick/abort livelock vs the wake/link loop vs the
-                    // silent park, told apart in one line.
-                    {
-                        static W3_WATCHED: [core::sync::atomic::AtomicU32; 8] =
-                            [const {
-                                core::sync::atomic::AtomicU32::new(0)
-                            }; 8];
-                        let mut enrolled = false;
-                        for s in W3_WATCHED.iter() {
-                            if s.load(core::sync::atomic::Ordering::Relaxed) == w3_pid {
-                                enrolled = true;
-                                break;
-                            }
-                        }
-                        if !enrolled {
-                            for s in W3_WATCHED.iter() {
-                                if s
-                                    .compare_exchange(
-                                        0,
-                                        w3_pid,
-                                        core::sync::atomic::Ordering::AcqRel,
-                                        core::sync::atomic::Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                                {
-                                    ww_watch_add(task);
-                                    break;
-                                }
-                            }
-                        } else {
-                            let mut buf = alloc::string::String::new();
-                            use core::fmt::Write;
-                            let _ = write!(
-                                &mut buf,
-                                "W3-WWDUMP pid={} ",
-                                w3_pid
-                            );
-                            ww_append_dump(
-                                &mut buf,
-                                task,
-                                crate::drivers::timer::get_jiffies(),
-                            );
-        // HOTPATH-PRINT: hunt-era diagnostic on a cold/rare path (wedge adjudication); rate-bounded by its trigger condition.
-                            crate::pr_warn!("{}", buf);
-                        }
-                    }
-                }
-                if w3_fz_ready {
-        // HOTPATH-PRINT: hunt-era diagnostic on a cold/rare path (wedge adjudication); rate-bounded by its trigger condition.
-                    crate::pr_warn!(
-                        "W3-FROZEN-EXEC-SLOT pid={} naming_cpu={} exec={:#x} frozen for {}jif pk={} on_cpu={} retaddr={:#x}",
-                        w3_pid,
-                        w3_fz_naming,
-                        w3_fz_exec,
-                        w3_fz_djif,
-                        w3_pk,
-                        w3_on_cpu,
-                        w3_fz_retaddr,
-                    );
-        // HOTPATH-PRINT: hunt-era diagnostic on a cold/rare path (wedge adjudication); rate-bounded by its trigger condition.
-                    crate::pr_warn!(
-                        "W3-FROZEN-EXEC-STK pid={} sp={:#x} w={:#x} {:#x} {:#x} {:#x}",
-                        w3_pid,
-                        w3_fz_sp,
-                        w3_fz_w[0],
-                        w3_fz_w[1],
-                        w3_fz_w[2],
-                        w3_fz_w[3],
-                    );
-                    // timer-gap lane: name the naming cpu's LIVE position —
-                    // the frozen slot alone cannot distinguish "vCPU dead
-                    // mid-switch" from "vCPU alive elsewhere with a stale
-                    // name". One remote bt per boot, gated to SMP2+ boots
-                    // (the reporter would deadlock self-IPI'ing its own
-                    // cpu on a UP box).
-                }
+            if linked || on_cpu {
                 return false;
             }
-            // R63: RUNNING ∧ unlinked ∧ owned by no current slot still has
-            // TWO producers. (a) A CPU is INSIDE context_switch with this
-            // task as prev right now (its current slot already shows next,
-            // but its callee-saved/fpu context is not saved until the
-            // switch publish). (b) A genuinely orphaned mark (the R49
-            // capture family). Only (b) may be cleared; for (a) the mark
-            // is the ONLY thing holding every class pick's skip, and the
-            // outgoing publish clears it itself once the context is fully
-            // saved. Either way we fall through to the enqueue below —
-            // linking the task is always safe (the pick skip sequences
-            // the actual resume); the difference is solely whether the
-            // mark survives until the publish.
-            let mid_switch_out = task_is_mid_switch_out(task);
-            if !mid_switch_out && crate::sched::edges::task_shared(task).on_cpu() {
-                // R74 (false-orphan double-run): the pick-state machine is
-                // AUTHORITATIVE while on_cpu is set — on_cpu/claim are
-                // published together at pick time (publish_pick_ownership)
-                // and released together by the switch-out, so {on_cpu=1,
-                // claim=X} means CPU X's pick is still in flight (or the
-                // task is LIVE on X). The slot scan above protects only the
-                // window where X's slot still names the task; once any
-                // heal/abort rewrote that slot, this branch was the last
-                // line of defense — and it cleared the mark anyway,
-                // producing linked+{on_cpu=0, claim=X}: the pick-side
-                // stale-claim reset then handed the LIVE task to a second
-                // CPU (r74a capture: R49-ONCPU-ORPHAN healed pid=344 with
-                // claim=0, STALE-CLAIM-RESET by_cpu=3, instant double-run
-                // KERNPANIC). Mirror harvest_relink's discipline: LIVE is
-                // executing somewhere — refuse; PICKED must be revoked so
-                // a starved-but-live picker aborts at its affirm CAS; only
-                // then may the orphaned mark be cleared.
-                let ps = crate::sched::edges::task_shared(task).pick_state();
-                if ps == crate::process::task::PICK_LIVE {
-                    // R80 (LIVE-phantom heal, the v1-r1 Xorg capture): we
-                    // are holding the GRQ with the task RUNNING ∧ unlinked ∧
-                    // owned by no slot (the curr_on scan above — lying idle
-                    // slots were already rewritten — and no SWITCHING_OUT
-                    // names it). A LIVE pick-state is published together
-                    // with the publisher's slot naming the task (fresh
-                    // PICKED + slot at pick; LIVE either by the switch-in
-                    // affirm or by the repick/forced-LIVE publish — all
-                    // under this lock, all with slot == task). A hart
-                    // executing the task keeps its slot naming it until its
-                    // next __schedule, and that __schedule either releases
-                    // the ownership qword (full switch-out) or leaves the
-                    // mid-switch-out mark. NONE of those legs can present
-                    // LIVE ∧ unlinked ∧ slotless ∧ !SWITCHING_OUT — the
-                    // state is impossible in-tree, and the v1-r1 capture
-                    // held it for 30 minutes with every picker, waker and
-                    // harvester refusing on the LIVE word alone. Time-confirm
-                    // through the orphan watch (fed by the harvester's
-                    // retries): a LIVE mark that persists >=50 jiffies in this shape
-                    // is stale, and clearing it un-strands the task. The
-                    // m25 double-run lesson is respected — the r74a capture
-                    // cleared a mark whose claimer's slot STILL advanced only
-                    // because the R49 heal ran without the pick-state
-                    // adjudication; here the slot scan, the SWITCHING_OUT
-                    // check and the time confirmation all run under one GRQ
-                    // hold, and a hart that is genuinely resuming the task
-                    // keeps its slot naming it for the whole affirm window.
-                    if !orphan_watch_confirm(
-                        task,
-                        crate::sched::edges::task_shared(task).pid(),
-                        crate::drivers::timer::get_jiffies(),
-                        50,
-                    ) {
-                        return false;
-                    }
-                    // R87P: the frozen-exec conviction proves nobody RAN
-                    // it; it does not prove the marking cpu is gone. An
-                    // aged SWITCHING_OUT mark on a stalled-but-live
-                    // switcher presents exactly this shape (the wake's
-                    // mid-switch whitelist linked the task, the switcher
-                    // is descheduled mid-window) — releasing the qword
-                    // here resumes the task on a second CPU while the
-                    // switcher still owns its stack. Defer while any
-                    // naming cpu services ticks (the Geekbench MC
-                    // double-run leg).
-                    if switch_owner_maybe_live(task) {
-                        report_release_gated(task, "wake-r80");
-                        return false;
-                    }
-                    // (Threshold 50 jiffies = 500 ms, two orders above
-                    // every legitimate in-flight window. R81: conviction
-                    // is the frozen exec clock, so the threshold matures
-                    // at ANY observer cadence — the old [50,60]-jiffy
-                    // window could never open for 15-s-apart rekicks.)
-                    // Rule 1 (grq-lock-1st): event ring, not the console.
-                    crate::sched::sched_ev::sched_ev(
-                        crate::sched::sched_ev::EV_R80_LIVE_PHANTOM,
-                        crate::sched::edges::task_shared(task).pid(),
-                        0,
-                        0,
-                    );
-                    // Fall through to the release + insert below.
-                } else if ps == crate::process::task::PICK_PICKED
-                    && !crate::sched::edges::task_shared(task).revoke_pending_pick()
-                {
-                    // The picker affirmed LIVE under us (it is resuming
-                    // the task right now) — not healable.
-                    return false;
+            let tk = crate::sched::edges::task_shared(task);
+            let q = crate::sched::edges::task_ownership_qword(task);
+            r56_print_pid(b"BUG: RUNNING task on no queue and no CPU pid=", tk.pid(), b" comm=");
+            {
+                let cb = tk.comm();
+                let cl = cb.iter().position(|&b| b == 0).unwrap_or(16).min(16);
+                for &b in &cb[..cl] {
+                    crate::debug::taskdump::putc_brief(b);
                 }
-                // Rule 1 (grq-lock-1st): event ring, not the console
-                // (a = the stale ownership qword being cleared).
-                crate::sched::sched_ev::sched_ev(
-                    crate::sched::sched_ev::EV_R49_ONCPU_ORPHAN,
-                    crate::sched::edges::task_shared(task).pid(),
-                    crate::sched::edges::task_ownership_qword(task),
-                    0,
-                );
-                // No CPU owns this mark (curr_on == false under the lock AND
-                // no in-flight switch names it): clearing it cannot break the
-                // NEW2 pick-skip protocol.
-                // R74: release the FULL ownership qword ({on_cpu=false,
-                // claim=-1}), not the byte alone — a byte-only clear leaves
-                // {false, foreign-claim}, the protocol-impossible linked
-                // state the pick-side stale-claim reset was invented for;
-                // with a live claimer that reset double-ran the task (r74a).
-                crate::sched::edges::task_shared(task).release_pick_ownership();
             }
-            // Rule 1 (grq-lock-1st): the R46 heal record — event ring,
-            // not the console. a = the stale ownership qword, b = the
-            // parked kernel sp (the producer-hunt anchor; the historical
-            // in-line stack-words dump is gone with the print).
-            crate::sched::sched_ev::sched_ev(
-                crate::sched::sched_ev::EV_R46_RUNNING_PHANTOM,
-                crate::sched::edges::task_shared(task).pid(),
-                crate::sched::edges::task_ownership_qword(task),
-                crate::sched::edges::task_shared(task).thread().sp as u64,
+            r56_print_pid(
+                b" qword=",
+                (q & 0xFFFF_FFFF) as u32,
+                b":",
             );
-            // Fall through: enqueue_task_locked links the task (its
-            // set_state(RUNNING) is a no-op re-write; nr_running pairs with
-            // the new linkage per R7-B5).
+            r56_print_pid(b"", (q >> 32) as u32, b" pk=");
+            r56_print_pid(b"", tk.pick_state(), b" mid_switch_out=");
+            r56_print_pid(b"", task_is_mid_switch_out(task) as u32, b"\n");
+            crate::bug!();
         }
         // R39: propagate the insert result. A refused insert (only possible
         // via a guard divergence for a sleeping/STOPPED target) leaves the
@@ -7345,10 +6737,10 @@ pub fn wake_up_enqueue_opt(
         // try_to_wake_up right after the state match passes, before the
         // enqueue attempt. This is the matching point in the funnel:
         // every target that still reaches the enqueue below (a genuinely
-        // sleeping/STOPPED task, or a healed phantom the R46 family just
-        // re-armed) is "about to be woken"; the refused stale shapes
-        // returned above, exactly like the reference's state-mismatch
-        // goto-out before the tracepoint. GRQ is held here; record()
+        // sleeping/STOPPED task) is "about to be woken"; the refused
+        // stale shapes returned above, exactly like the reference's
+        // state-mismatch goto-out before the tracepoint. GRQ is held
+        // here; record()
         // takes no locks (the sched_switch site relies on the same
         // contract under IRQs-off).
         if crate::trace::EVENT_SCHED_WAKING.armed() {
@@ -7400,8 +6792,9 @@ pub fn wake_up_enqueue_opt(
             pick_trace(task, 11);
             true
         } else {
-            // W2 twin: both the insert and the heal refused (sc78: the
-            // reply-delivery lost-wake hunt). Rule 1 (grq-lock-1st): the
+            // W2 twin: the insert was refused and the task is on no
+            // class queue (sc78: the reply-delivery lost-wake hunt).
+            // Rule 1 (grq-lock-1st): the
             // event ring carries it; the tick drain prints it.
             crate::sched::sched_ev::sched_ev(
                 crate::sched::sched_ev::EV_W2_ENQ_HEAL_REFUSED,
