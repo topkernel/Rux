@@ -183,33 +183,23 @@ pub(crate) fn irq_exit_maybe_preempt_kernel(regs: &PtRegs) {
                 Some(_) => {
                     // Same cmdline contract as the x86_64 twin:
                     // kpreempt=1 arms, kpreempt=0 disarms, ABSENT takes
-                    // the arch default. riscv64 default: OFF — this
-                    // twin's first A/B (pbench p2f, 2026-10-31) hit the
-                    // pick-machinery corruption the asm comments warn
-                    // about (R46/R49 phantom-heal cascade into an idle-
-                    // task user-frame KERNPANIC ~30s into the quiet
-                    // regime) while the x86_64 twin, whose guards were
-                    // tuned through sc65-sc73, runs the same suite
-                    // clean. Stabilize against the R53/R84/R85 asm
-                    // families first (the .Lcheck_resched_kernel dead
-                    // path documents the missing frame discipline), then
-                    // flip this default with suite + soak numbers.
-                    let v = if crate::cmdline::get_param("kpreempt")
-                        .as_deref()
-                        == Some("1")
-                    {
-                        2u8
-                    } else {
-                        1u8
-                    };
-                    KP_ARMED.store(v, core::sync::atomic::Ordering::Relaxed);
-                    if v == 2 {
-                        // HOTPATH-PRINT: preempt-leak report — one-shot latch above
-                        crate::pr_info!(
-                            "sched: kernel-preempt armed by cmdline (cpu={})",
-                            crate::arch::cpu_id()
-                        );
+                    // the arch default. riscv64 default: OFF. The first
+                    // call decides and stores the verdict; a disarmed
+                    // verdict returns here like the `1 =>` arm below —
+                    // the old code fell through on that first call, so
+                    // the kernel preempted exactly once at the first
+                    // interrupt exit with need_resched set, whatever the
+                    // cmdline said.
+                    let armed = crate::cmdline::get_param("kpreempt").as_deref() == Some("1");
+                    KP_ARMED.store(if armed { 2u8 } else { 1u8 }, core::sync::atomic::Ordering::Relaxed);
+                    if !armed {
+                        return;
                     }
+                    // HOTPATH-PRINT: preempt-leak report — one-shot latch above
+                    crate::pr_info!(
+                        "sched: kernel-preempt armed by cmdline (cpu={})",
+                        crate::arch::cpu_id()
+                    );
                 }
             }
         }
