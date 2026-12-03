@@ -4082,6 +4082,10 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 my_pid,
             ),
         };
+        // WAKE-HUNT (logind epoll wedge): the P1 slice sleep — which task
+        // parked with a re-check timer, and whether the arm succeeded.
+        // Filtered to the hunt's processes; budgeted diagnostic; removed
+        // with the hunt.
         if timer_id == 0 {
             // Timer pool exhausted: degrade to a single yield rather than
             // sleep forever (nothing else is guaranteed to wake us).
