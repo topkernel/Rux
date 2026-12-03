@@ -20,7 +20,6 @@
 /// blob's address; QEMU's ELF -kernel entry zeroes x0, so there is no
 /// firmware pointer to save — see docs/architecture/aarch64.md)
 extern "C" {
-    static dtb_pointer: u64;
 }
 
 pub fn get_core_id() -> u64 {

@@ -81,7 +81,6 @@ fn test_sys_brk() {
 
 fn test_sys_mmap() {
     // mmap protection flags
-    const PROT_NONE: u32 = 0x0;
     const PROT_READ: u32 = 0x1;
     const PROT_WRITE: u32 = 0x2;
     const PROT_EXEC: u32 = 0x4;
@@ -95,7 +94,6 @@ fn test_sys_mmap() {
     // mmap mapping flags
     const MAP_SHARED: u32 = 0x01;
     const MAP_PRIVATE: u32 = 0x02;
-    const MAP_FIXED: u32 = 0x10;
     const MAP_ANONYMOUS: u32 = 0x20;
 
     if MAP_SHARED == 1 && MAP_PRIVATE == 2 && MAP_ANONYMOUS == 0x20 {

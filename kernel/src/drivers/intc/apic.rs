@@ -166,7 +166,6 @@ pub fn lapic_id(cpu: usize) -> u32 {
 // ---------------------------------------------------------------------------
 
 // ICR delivery commands (fixed physical mode, assert level, edge).
-const ICR_FIXED: u32 = 0x0000;
 const ICR_INIT: u32 = 0x0500;
 const ICR_STARTUP: u32 = 0x0600;
 const ICR_LEVEL_ASSERT: u32 = 1 << 14;
@@ -880,22 +879,6 @@ fn read_phys_u16(phys: usize) -> u16 {
     crate::safety::mmio::MmioRegion::new(va.as_usize(), 2).read_u16(0)
 }
 
-/// Volatile 32-bit read from a linear-mapped physical address.
-fn read_phys_u32(phys: usize) -> u32 {
-    let va = crate::arch::mm::memory_layout::phys_to_virt(
-        crate::arch::mm::memory_layout::PhysAddr::new(phys as u64),
-    );
-    crate::safety::mmio::MmioRegion::new(va.as_usize(), 4).read_u32(0)
-}
-
-/// Volatile 64-bit read from a linear-mapped physical address.
-fn read_phys_u64(phys: usize) -> u64 {
-    let va = crate::arch::mm::memory_layout::phys_to_virt(
-        crate::arch::mm::memory_layout::PhysAddr::new(phys as u64),
-    );
-    crate::safety::mmio::MmioRegion::new(va.as_usize(), 8).read_u64(0)
-}
-
 /// Byte-composed 64-bit read for PACKED firmware-table fields at
 /// non-8-aligned physical addresses (XSDT entries at table+36).
 fn read_phys_packed_u64(phys: usize) -> u64 {
@@ -1358,7 +1341,18 @@ pub fn init_secondary() {
 
     reg_write(XAPIC_SVR, X2APIC_SVR, SPURIOUS_VECTOR | 0x100);
     reg_write(XAPIC_TPR, X2APIC_TPR, 0);
-    reg_write(XAPIC_LVT_LINT0, X2APIC_LVT_LINT0, LVT_EXTINT);
+    // Only the BSP takes the 8259's INT on LINT0 (the reference's
+    // setup_local_APIC: every cpu other than cpu 0 gets
+    // APIC_DM_EXTINT | APIC_LVT_MASKED). An AP with LINT0 unmasked
+    // accepts the same PIC interrupt as the BSP: two cpus then race
+    // the INTA, both run the line's handler, and one cpu's EOI clears
+    // the ISR bit the other has just claimed, so the second entry finds
+    // no in-service line, never runs the handler, and the device's
+    // level never produces another edge. On 2026-12-03 that killed the
+    // serial console on three Ubuntu boots while a file was pasted
+    // (KVM trace: vCPU0 EOI at +3 us after vCPU6's INTA of IRQ4; UART
+    // FIFO stayed full, line high, no further interrupt).
+    reg_write(XAPIC_LVT_LINT0, X2APIC_LVT_LINT0, LVT_EXTINT | LVT_MASKED);
     reg_write(XAPIC_LVT_LINT1, X2APIC_LVT_LINT1, LVT_MASKED);
 
     timer_start();

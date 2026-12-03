@@ -68,7 +68,6 @@ const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_MULTI: u16 = 0x02;
 const NLM_F_ACK: u16 = 0x04;
 const NLM_F_DUMP: u16 = 0x300; // ROOT | MATCH
-const NLM_F_CREATE: u16 = 0x400;
 
 // rtnetlink message types
 const RTM_NEWLINK: u16 = 16;
@@ -101,7 +100,6 @@ const IFF_UP: u32 = 0x1;
 const IFF_BROADCAST: u32 = 0x2;
 const IFF_LOOPBACK: u32 = 0x8;
 const IFF_RUNNING: u32 = 0x40;
-const IFF_MULTICAST: u32 = 0x1000;
 
 // rt scope / protocol
 const RT_SCOPE_UNIVERSE: u8 = 0;

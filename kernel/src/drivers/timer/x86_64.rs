@@ -134,10 +134,6 @@ fn ratchet_tick(c: usize, v: u64) -> u64 {
     }
 }
 
-/// Lane instrumentation (vdso-clock): times read_time() fell off the TSC
-/// track to the HPET fallback while the track was active.
-static HPET_FALLBACK: AtomicU64 = AtomicU64::new(0);
-
 /// Consecutive track-read failures in read_time() (reset on success;
 /// ≥ TRACK_FAIL_ESCAPE trips the HPET escape hatch).
 static TRACK_FAIL: AtomicU64 = AtomicU64::new(0);

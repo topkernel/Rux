@@ -181,13 +181,6 @@ pub(crate) static mut CSD_QUEUES: [ListHead; MAX_CPUS] = {
 
 /// Per-CPU writer lock for CSD queue (protects list_add_tail).
 pub(crate) static CSD_LOCKS: [Spinlock<()>; MAX_CPUS] = [const { Spinlock::new(()) }; MAX_CPUS];
-/// Initialize CSD queues. Called once during boot.
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-IPI-15): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn csd_init() {
-    crate::arch::arch_floor::riscv64::ipi::csd_init()
-}
 /// Call a function on a remote CPU and wait for completion.
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-IPI-14): the unsafe floor moved there
@@ -222,21 +215,9 @@ pub(crate) fn ipi_reschedule_handler() {
 pub(crate) fn ipi_call_function_handler() {
     csd_flush_queue();
 }
-/// Collected into `arch::arch_floor` (INV-ARCH-IPI-12): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn ipi_stop_handler() {
-    crate::arch::arch_floor::riscv64::ipi::ipi_stop_handler()
-}
 
 pub(crate) fn ipi_irq_work_handler() {
     // Placeholder — no users yet
-}
-/// TLB shootdown handler: full flush of all non-global translations on
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-IPI-11): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn ipi_tlb_flush_handler() {
-    crate::arch::arch_floor::riscv64::ipi::ipi_tlb_flush_handler()
 }
 
 // ============================================================================

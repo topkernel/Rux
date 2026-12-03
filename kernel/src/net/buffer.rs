@@ -141,9 +141,6 @@ impl Drop for SkBuff {
     }
 }
 
-/// SkBuff global allocator ID
-static SKBUFF_ALLOCATOR_ID: AtomicU64 = AtomicU64::new(0);
-
 impl SkBuff {
     /// Allocate a new SkBuff
     ///

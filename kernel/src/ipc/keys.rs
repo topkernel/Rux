@@ -117,7 +117,6 @@ const KEY_VIEW: u32 = 0x01;
 const KEY_READ: u32 = 0x02;
 const KEY_WRITE: u32 = 0x04;
 const KEY_SEARCH: u32 = 0x08;
-const KEY_LINK: u32 = 0x10;
 const KEY_SETATTR: u32 = 0x20;
 const KEY_ALL: u32 = 0x3f;
 const KEY_PERM_MASK: u32 = 0x3f3f_3f3f;
@@ -153,8 +152,6 @@ impl KeyType {
 }
 
 struct Key {
-    /// Own serial (possession check needs it without a KEYS lookup).
-    serial: u32,
     ktype: KeyType,
     desc: Vec<u8>,
     /// User/Logon payload bytes.
@@ -310,7 +307,6 @@ pub fn exec_clear_thread_keyring() {
 fn create_key(ktype: KeyType, desc: &[u8], payload: Vec<u8>, cred: &Cred) -> u32 {
     let serial = alloc_serial();
     let key = Key {
-        serial,
         ktype,
         desc: desc.to_vec(),
         payload,
@@ -817,7 +813,6 @@ pub fn sys_request_key(args: [u64; 6]) -> i64 {
             KEYS.lock().insert(
                 serial,
                 Key {
-                    serial,
                     ktype,
                     desc,
                     payload: Vec::new(),

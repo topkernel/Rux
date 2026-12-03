@@ -113,8 +113,6 @@ impl VirtIONetDevice {
             const QUEUE_NUM: u64 = 0x38;
             const QUEUE_READY: u64 = 0x44;
             const QUEUE_NOTIFY: u64 = 0x50;
-            const INTERRUPT_STATUS: u64 = 0x60;
-            const INTERRUPT_ACK: u64 = 0x64;
             const STATUS: u64 = 0x70;
             const QUEUE_DESC_LO: u64 = 0x80;
             const QUEUE_DESC_HI: u64 = 0x84;
@@ -233,8 +231,6 @@ impl VirtIONetDevice {
                 self.queue_size,
                 0,  // queue_index: RX queue is queue 0
                 self.base_addr + QUEUE_NOTIFY,
-                self.base_addr + INTERRUPT_STATUS,
-                self.base_addr + INTERRUPT_ACK,
                 queue::NotifyWidth::W32,
             ) {
                 Some(q) => q,
@@ -281,8 +277,6 @@ impl VirtIONetDevice {
                 self.queue_size,
                 1,  // queue_index: TX queue is queue 1
                 self.base_addr + QUEUE_NOTIFY,
-                self.base_addr + INTERRUPT_STATUS,
-                self.base_addr + INTERRUPT_ACK,
                 queue::NotifyWidth::W32,
             ) {
                 Some(q) => q,
@@ -376,7 +370,6 @@ impl VirtIONetDevice {
 
         // VirtIO descriptor flags
         const VIRTQ_DESC_F_NEXT: u16 = 1;
-        const VIRTQ_DESC_F_WRITE: u16 = 2;
 
         // Allocate two descriptors (chain_len=2: this header+data pair —
         // R24: passing the real chain length lets the limiter account net
@@ -983,13 +976,10 @@ pub fn init_pci(pci_dev: &mut VirtIOPCI) -> Result<(), &'static str> {
     }
     let queue_size = if rx_max < 8 { rx_max } else { rx_max.min(QUEUE_SIZE_CAP) };
     pci_set_queue_size(pci_dev, queue_size);
-    let isr_base = pci_dev.isr_cfg_bar;
     let rx_queue = queue::VirtQueue::new(
         queue_size,
         0,
         pci_dev.get_notify_addr(0),
-        isr_base,
-        isr_base,
     )
     .ok_or("virtio-net-pci: RX vring allocation failed")?;
     pci_dev.setup_queue(0, &rx_queue)?;
@@ -1004,8 +994,6 @@ pub fn init_pci(pci_dev: &mut VirtIOPCI) -> Result<(), &'static str> {
         queue_size,
         1,
         pci_dev.get_notify_addr(1),
-        isr_base,
-        isr_base,
     )
     .ok_or("virtio-net-pci: TX vring allocation failed")?;
     pci_dev.setup_queue(1, &tx_queue)?;

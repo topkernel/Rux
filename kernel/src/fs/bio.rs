@@ -1529,7 +1529,6 @@ pub fn invalidate_device(device: &blkdev::GenDisk) {
 /// report -EIO so the syscall unwinds and the task stays killable.
 fn wait_buffer_io_done(bh: *mut BufferHead) -> i32 {
     const WAIT_DEADLINE_JIFFIES: u64 = crate::drivers::timer::msecs_to_jiffies(10_000);
-    let mut slept = 0u32;
     let deadline = crate::drivers::timer::get_jiffies().saturating_add(WAIT_DEADLINE_JIFFIES);
     loop {
         // SAFETY: INV-BIO-PIN — the owner's reference pins the buffer
@@ -1556,7 +1555,6 @@ fn wait_buffer_io_done(bh: *mut BufferHead) -> i32 {
             if id != 0 {
                 crate::timer::del_timer(id);
             }
-            slept += 1;
         } else {
             // Early boot / IRQ context: no task to sleep, no timer budget —
             // spin as before (bounded by the caller's poll budget).
@@ -3122,7 +3120,7 @@ pub fn publication_defer(
             pre.push(b);
         }
     }
-    let mut over_hiwat = false;
+    let over_hiwat;
     {
         let mut pend = PENDING_PUBLICATIONS.lock();
         pend.push(Publication {
@@ -3156,7 +3154,7 @@ pub fn publication_defer_entry_only(
     entry_block: u64,
 ) -> u64 {
     let id = NEXT_PUBLICATION_ID.fetch_add(1, Ordering::Relaxed);
-    let mut over_hiwat = false;
+    let over_hiwat;
     {
         let mut pend = PENDING_PUBLICATIONS.lock();
         pend.push(Publication {

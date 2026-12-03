@@ -114,10 +114,6 @@ impl AshmemPages {
         Some(Self { pages })
     }
 
-    fn page_count(&self) -> usize {
-        self.pages.len()
-    }
-
     fn get_page(&self, idx: usize) -> Option<usize> {
         self.pages.get(idx).copied()
     }

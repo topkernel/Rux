@@ -799,7 +799,6 @@ impl RbTimeline {
                 succ_parent = succ;
             } else {
                 loop {
-                    succ_parent = succ;
                     succ = unsafe { (*succ).left };
                     if !Self::node_ok(succ) {
                         return false;

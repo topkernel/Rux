@@ -363,39 +363,8 @@ fn pair_of<'a>(file: &'a File) -> Option<&'a PtyPair> {
     crate::fs::edges::file_privdata_arc_ref::<PtyPair>(file)
 }
 
-/// Clone the File's PtyPair Arc without consuming the slot's reference
-/// (the close/TIOCGPTPASS revival edge, same shape as net's INV-NETARC-1).
-fn pair_arc(file: &File) -> Option<Arc<PtyPair>> {
-    let ptr = file.private_data_ptr()? as *const PtyPair;
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: ptr is a live Arc::into_raw value (file-lifetime); the
-    // increment balances the from_raw below.
-    Some(crate::fs::edges::arc_clone_leak(ptr))
-}
-
-/// Take the File's PtyPair Arc out of the slot (close paths — the last
-/// user of this open file description).
-fn take_pair_arc(file: &File) -> Option<()> {
-    let ptr = file.private_data_ptr()? as *const PtyPair;
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: consuming the slot's sole Arc reference.
-    drop(crate::fs::edges::arc_take(ptr));
-    file.clear_private_data();
-    Some(())
-}
-
 fn nonblock(file: &File) -> bool {
     file.flags().bits() & FileFlags::O_NONBLOCK != 0
-}
-
-fn send_sigpipe() {
-    if let Some(current) = crate::sched::current() {
-        let _ = crate::signal::send_signal((*current).pid(), Signal::SIGPIPE as i32);
-    }
 }
 
 // ============================================================================

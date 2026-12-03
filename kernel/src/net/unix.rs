@@ -393,12 +393,6 @@ impl UnixSocket {
         timeout_to_deadline(self.sndtimeo_us_m.load(Ordering::Relaxed))
     }
 
-    /// Bytes currently queued for the receiver.
-    fn queued_bytes(&self) -> usize {
-        let q = self.recv_queue.lock();
-        q.segs.iter().map(|s| s.data.len()).sum()
-    }
-
     /// sc97 KILLDUMP support: flow-control snapshot for the
     /// wedged-writer forensics — (queued_bytes, queued_truesize,
     /// sndbuf_cap, recv_queue_len).

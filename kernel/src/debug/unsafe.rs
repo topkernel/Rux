@@ -43,6 +43,7 @@ use crate::process::task::Task;
 /// reader tolerates garbage). The reference's hang-task checker makes
 /// the same trade (tasklist_lock does not pin a refcount for
 /// sched_show_task's dereferences).
+#[cfg(any(feature = "debug-dlspin", feature = "x86_64"))]
 pub(crate) fn adopt_task(task: *const Task) -> Option<&'static Task> {
     if task.is_null() {
         return None;
@@ -59,40 +60,6 @@ pub(crate) fn t_pid(task: *const Task) -> u32 {
     unsafe { (*task).pid() }
 }
 
-/// Stale task comm read (INV-FOR-1).
-pub(crate) fn t_comm(task: *const Task) -> &'static [u8; 16] {
-    // SAFETY: INV-FOR-1 — the comm buffer lives for the struct's
-    // lifetime; a racing writer can at worst tear the copy.
-    unsafe { (*task).comm() }
-}
-
-/// One volatile qword at an arbitrary address the diagnostic captured
-/// (stack scans, victim-page sampling, seed verification).
-///
-/// INV-FOR-2 (raw word): `addr` names memory the producer believes is
-/// mapped (a kernel stack top captured earlier, a guarded page, the
-/// linear map). The read is volatile, at most 8 bytes, and its result
-/// is TREATED AS DATA, never dereferenced further by these edges.
-pub(crate) fn raw_qword(addr: u64) -> u64 {
-    // SAFETY: INV-FOR-2 — single volatile read of mapped-or-guarded
-    // memory; the value is only printed or compared. addr MUST be
-    // 8-aligned (a misaligned u64 volatile read is UB — the compiler's
-    // alignment check panics in debug builds).
-    debug_assert!(addr % 8 == 0, "raw_qword: misaligned u64 read at {:#x}", addr);
-    unsafe { core::ptr::read_volatile(addr as usize as *const u64) }
-}
-
-/// One volatile u32 at an arbitrary captured address — the width-correct
-/// twin of raw_qword for 4-mod-8 field offsets (u32 Task fields sit at
-/// 4-aligned, not 8-aligned, offsets after the layout drift).
-///
-/// SAFETY: INV-FOR-2 — single aligned volatile read of mapped-or-guarded
-/// memory; the value is only printed or compared.
-pub(crate) fn raw_u32(addr: u64) -> u32 {
-    debug_assert!(addr % 4 == 0, "raw_u32: misaligned u32 read at {:#x}", addr);
-    unsafe { core::ptr::read_volatile(addr as usize as *const u32) }
-}
-
 /// View a captured `&'static Location` key (the panic-location tables
 /// the syscost family keys its histograms by).
 ///
@@ -103,14 +70,6 @@ pub(crate) fn location(key: usize) -> &'static core::panic::Location<'static> {
     // SAFETY: INV-FOR-3 — the stored value is a rodata-backed Location
     // reference; the relabel adds no lifetime the value lacks.
     unsafe { &*(key as *const core::panic::Location<'static>) }
-}
-
-/// Adopt a lock-site reference from the hunt tables (INV-FOR-3 twin for
-/// the `&'static Location` values the acquire-site recorders store).
-pub(crate) fn location_ref<T>(site: *const T) -> &'static T {
-    // SAFETY: the stored value is a rodata-backed reference (the
-    // site tables only ever store real code-location references).
-    unsafe { &*site }
 }
 
 // ---------------------------------------------------------------------------
@@ -140,58 +99,6 @@ pub(crate) fn task_borrow(p: *mut Task) -> Option<TaskBorrow> {
     // SAFETY: INV-FOR-1 — possibly-stale diagnostic adoption; callers
     // treat every field read as best-effort.
     unsafe { TaskBorrow::from_raw(p) }
-}
-
-/// Stale task state read (INV-FOR-1).
-pub(crate) fn t_state(task: *const Task) -> crate::process::task::TaskState {
-    // SAFETY: INV-FOR-1 — state is a stable field until the final put.
-    unsafe { (*task).state() }
-}
-
-/// Stale task on-cpu flag read (INV-FOR-1 best-effort arm: the flag is
-/// momentarily stale by design — the caller prints it).
-pub(crate) fn t_on_cpu(task: *const Task) -> bool {
-    // SAFETY: INV-FOR-1 — plain bool field read.
-    unsafe { (*task).on_cpu() }
-}
-
-/// Stale task kernel-stack-top read (INV-FOR-1 best-effort arm).
-pub(crate) fn t_get_kernel_stack(task: *const Task) -> Option<*mut u8> {
-    // SAFETY: INV-FOR-1 — the stack pointer is stable while the Task
-    /// page is allocated; a freed task reads garbage the caller tolerates.
-    unsafe { (*task).get_kernel_stack() }
-}
-
-/// Stale task kernel-stack-bottom read (INV-FOR-1 best-effort arm).
-pub(crate) fn t_kernel_stack_bottom(task: *const Task) -> usize {
-    // SAFETY: INV-FOR-1 — stable while the Task page is allocated.
-    unsafe { (*task).kernel_stack_bottom() }
-}
-
-/// Stale task thread-struct read (INV-FOR-1: the ThreadStruct lives
-/// inside the Task allocation; shared borrow for field reads).
-pub(crate) fn t_thread(task: *const Task) -> &'static crate::arch::thread::ThreadStruct {
-    // SAFETY: INV-FOR-1 — same-allocation borrow, machine-lifetime
-    /// relative to the possibly-stale adoption.
-    unsafe { (*task).thread() }
-}
-
-/// Stale task address-space flag read (INV-FOR-1).
-pub(crate) fn t_has_address_space(task: *const Task) -> bool {
-    // SAFETY: INV-FOR-1 — plain flag read.
-    unsafe { (*task).has_address_space() }
-}
-
-/// Stale task sched-entity on-rq flag read (INV-FOR-1 best-effort arm).
-pub(crate) fn t_sched_on_rq(task: *const Task) -> bool {
-    // SAFETY: INV-FOR-1 — diagnostic scheduling-flag read.
-    unsafe { (*task).sched_entity().is_on_rq() }
-}
-
-/// Stale task ti_cpu read (INV-FOR-1).
-pub(crate) fn t_ti_cpu(task: *const Task) -> i32 {
-    // SAFETY: INV-FOR-1 — stable field read.
-    unsafe { (*task).ti_cpu() }
 }
 
 
@@ -275,6 +182,7 @@ pub(crate) fn fp_read_raw() -> u64 {
 /// frame-context contract as [`fp_read_raw`]: the read must execute in
 /// the capture site's own frame). Consumer: the SMP handoff forensics
 /// print in ap_entry64 (idle-on-wrong-bootstack face).
+#[cfg(feature = "x86_64")]
 #[inline(always)]
 pub(crate) fn sp_read_raw() -> u64 {
     let sp: u64;
@@ -298,6 +206,7 @@ pub(crate) fn sp_read_raw() -> u64 {
 /// reader, never a data path). Consumer: hbpwatch prints the value the
 /// watched word holds at the #DB hit. Contract: `addr` is a kernel
 /// direct-mapped or image address the caller already justified.
+#[cfg(feature = "x86_64")]
 #[inline]
 pub(crate) fn read_u64_raw(addr: usize) -> u64 {
     // SAFETY: INV-FOR-4 — single volatile load from the caller's address.
@@ -544,61 +453,6 @@ pub(crate) fn percpu_magic_read() -> u64 {
     v
 }
 
-/// The cpu id the ACTIVE GS base points at (`gs:[0]`, the low u32)
-/// (INV-FOR-4 gs-data arm; a wrong GS reads garbage — that is the
-/// point of the scribble GS tripwire).
-#[cfg(feature = "x86_64")]
-pub(crate) fn gs_cpu_dword_read() -> u32 {
-    let id: u32;
-    // SAFETY: INV-FOR-4 — one %gs-relative u32 read; MSR reads are
-    // data-safe.
-    unsafe {
-        core::arch::asm!(
-            "mov {0:e}, dword ptr gs:[0]",
-            out(reg) id,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    id
-}
-
-
-// ---------------------------------------------------------------------------
-// INV-FOR-5: the deliberate-fault family (the provoke-oops and
-// deliberate-fault tripwires — the fault is the DESIGN).
-// ---------------------------------------------------------------------------
-
-/// Deliberate NULL-adjacent page read at 0x10 (INV-FOR-5: the oops
-/// provocation — a NULL-adjacent page with no mapping and no fixup
-/// entry on this instruction; the fault is the expected outcome).
-pub(crate) fn provoke_null_page_read() {
-    let p = 0x10usize as *const u64;
-    // SAFETY: INV-FOR-5 — deliberate fault (the provoke-oops store
-    /// asked for exactly this).
-    let _ = unsafe { core::ptr::read_volatile(p) };
-}
-
-/// Deliberate machine-mode CSR access from S-mode (INV-FOR-5: traps
-/// IllegalInstruction — the illegal-instruction provocation, riscv64).
-#[cfg(feature = "riscv64")]
-pub(crate) fn provoke_illegal_insn_riscv() {
-    // SAFETY: INV-FOR-5 — deliberate fault (the provoke-oops store
-    /// asked for exactly this).
-    unsafe {
-        core::arch::asm!("csrr x0, 0x300", options(nomem, nostack));
-    }
-}
-
-/// Deliberate ud2 (INV-FOR-5: ud2 is reserved for traps — the BUG
-/// instruction; the illegal-instruction provocation, x86_64).
-#[cfg(feature = "x86_64")]
-pub(crate) fn provoke_illegal_insn_x86() {
-    // SAFETY: INV-FOR-5 — deliberate fault (the provoke-oops store
-    /// asked for exactly this).
-    unsafe {
-        core::arch::asm!("ud2", options(nomem, nostack));
-    }
-}
 
 // ---------------------------------------------------------------------------
 // INV-FOR-6: the raw-console and report-buffer family (the panic/oops
@@ -777,6 +631,7 @@ pub(crate) fn page_diag_flags(
 // ---------------------------------------------------------------------------
 
 /// Read one `T: Copy` through a task's page tables (INV-FOR-10).
+#[cfg(feature = "dfx-futex-trace")]
 pub(crate) fn dfx_walk_read_raw<T: Copy>(root: u64, va: u64) -> Option<T> {
     use crate::arch::mm::memory_layout::{phys_to_virt, PhysAddr};
     use crate::arch::mm::mm_ops::PageTableWalker;
@@ -866,30 +721,3 @@ pub(crate) fn pstore_capture_write(
 // ---------------------------------------------------------------------------
 // INV-FOR-1/2 extension arms.
 // ---------------------------------------------------------------------------
-
-/// Stale task hung_task_since read (INV-FOR-1: the header canary word —
-/// written by the hung-task checker; a boot-relative ns timestamp or 0).
-pub(crate) fn t_hung_task_since(task: *const Task) -> u64 {
-    // SAFETY: INV-FOR-1 — atomic load through the possibly-stale
-    /// adoption; plain data read.
-    unsafe { (*task).hung_task_since.load(core::sync::atomic::Ordering::Acquire) }
-}
-
-/// Stale task running_on_cpu claim read (INV-FOR-1: the ownership word).
-pub(crate) fn t_running_on_cpu(task: *const Task) -> i32 {
-    // SAFETY: INV-FOR-1 — atomic load through the possibly-stale
-    /// adoption; plain data read.
-    unsafe { (*task).running_on_cpu.load(core::sync::atomic::Ordering::Relaxed) }
-}
-
-/// The kernel text range from the linker symbols (INV-FOR-2 image-bound
-/// arm: machine-lifetime linker symbols; addresses only, never
-/// dereferenced).
-pub(crate) fn kernel_text_range_raw() -> (u64, u64) {
-    extern "C" {
-        static _stext: u8;
-        static _etext: u8;
-    }
-    // SAFETY: INV-FOR-2 — address-taking of linker symbols only.
-    unsafe { (&_stext as *const u8 as u64, &_etext as *const u8 as u64) }
-}

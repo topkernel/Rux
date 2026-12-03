@@ -615,21 +615,6 @@ extern "C" fn irq_thread_fn(arg: *mut core::ffi::c_void) -> i32 {
     0
 }
 
-/// Wake an IRQ's thread (called from its hardirq top half).
-fn irq_thread_wake(irq: u32) {
-    let desc = match irq_to_desc(irq) {
-        Some(d) => d,
-        None => return,
-    };
-    let ptr = desc.thread_task.load(Ordering::Acquire) as *const Task;
-    if ptr.is_null() {
-        return; // the thread has not spawned (or failed)
-    }
-    // Set once at spawn and never cleared; the raw-handle wake is
-    // sched's audited contract.
-    crate::sched::wake_up_process(ptr as *mut Task);
-}
-
 /// Spawn the per-IRQ thread (called from request_irq's first-action arm
 /// when forced threading is on; unbound kthread_run — no bind race).
 /// Before the scheduler is up this no-ops (the handle_fasteoi_irq inline

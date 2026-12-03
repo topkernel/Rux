@@ -39,8 +39,6 @@ const IORING_OP_WRITE:   u8 = 23;
 const IORING_OP_FADVISE: u8 = 28;
 
 // Features reported to userspace
-const IORING_FEAT_SINGLE_MMAP:   u32 = 1 << 0;
-const IORING_FEAT_NODROP:        u32 = 1 << 1;
 const IORING_FEAT_SUBMIT_STABLE: u32 = 1 << 2;
 const IORING_FEAT_RW_CUR_POS:    u32 = 1 << 3;
 
@@ -450,19 +448,6 @@ fn io_uring_create(entries: u32, params: &mut IoUringParams) -> Result<Box<IoUri
 /// mmap read the pointer and try_ref under the same lock. The lock lives
 /// outside the IoUring because close's final unref may free the ring.
 static LIFECYCLE_LOCK: Spinlock<()> = Spinlock::new(());
-
-/// Acquire a pinned reference to the ring of an ops-verified io_uring file.
-/// Returns None if the ring is absent or being torn down.
-fn pin_ring(file: &File) -> Option<RingRef> {
-    let _guard = LIFECYCLE_LOCK.lock();
-    let ptr = file.get_private_data()? as *const IoUring;
-    // Pinned deref edge lives in the audited unsafe.rs (INV-IOURING-PIN-1).
-    let ring = edges::ring_ref(ptr);
-    if !ring.try_ref() {
-        return None;
-    }
-    Some(RingRef(ptr))
-}
 
 fn io_uring_close(file: &File) -> i32 {
     let _guard = LIFECYCLE_LOCK.lock();

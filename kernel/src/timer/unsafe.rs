@@ -26,20 +26,6 @@ pub(super) fn task_borrow_from_raw(p: *mut Task) -> Option<TaskBorrow> {
     unsafe { TaskBorrow::from_raw(p) }
 }
 
-/// INV-TIMER-TIONCPU-1: the diagnostic volatile read of `ti_on_cpu`
-/// targets the task the wheel callback is currently running on (its
-/// execution pins the page); the field is 8-byte aligned (compile-time
-/// assert in task.rs) so a u64 volatile read is well-formed, and the
-/// read is diagnostic-only.
-///
-/// Volatile read of the task's ti_on_cpu word (diagnostics).
-pub(super) fn ti_on_cpu_volatile_read(task: &Task) -> u64 {
-    // SAFETY: INV-TIMER-TIONCPU-1 above (pinned task, aligned field).
-    unsafe {
-        core::ptr::read_volatile(core::ptr::addr_of!(task.ti_on_cpu) as *const u64)
-    }
-}
-
 /// INV-TIMER-TESTWHEEL-1: `TEST_WHEEL` is fixed `.bss` storage handed
 /// out as an exclusive borrow. The unit-test suite is single-threaded
 /// (boot CPU, timer IRQs disabled before `run_all_tests`) and the test

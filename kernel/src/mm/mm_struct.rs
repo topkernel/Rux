@@ -299,8 +299,6 @@ pub struct MmStruct {
     /// mmap region base address
     mmap_base: AtomicUsize,
 
-    /// mmap region legacy base address
-    mmap_legacy_base: AtomicUsize,
 
     /// Highest virtual memory end address
     highest_vm_end: AtomicUsize,
@@ -454,7 +452,6 @@ impl MmStruct {
             rss: AtomicU64::new(0),
             // mmap region
             mmap_base: AtomicUsize::new(mmap_base),
-            mmap_legacy_base: AtomicUsize::new(mmap_base),
             highest_vm_end: AtomicUsize::new(0),
             // Reference counting
             mm_users: AtomicI32::new(1),

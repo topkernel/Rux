@@ -90,10 +90,6 @@ pub struct VirtQueue {
     queue_notify: u64,
     /// Notify register access width for this transport
     notify_width: NotifyWidth,
-    /// Interrupt status address (VIRTIO_MMIO_INTERRUPT_STATUS - Read Only)
-    interrupt_status: u64,
-    /// Interrupt acknowledge address (VIRTIO_MMIO_INTERRUPT_ACK - Write Only)
-    interrupt_ack: u64,
     /// The vring allocation (None after free_vring): one DMA block
     /// (INV-DMA-1) carved into desc/avail/used (INV-DMA-2).
     vring: Option<Vring>,
@@ -218,14 +214,12 @@ impl VirtQueue {
     /// - `queue_size`: Queue size (must be power of 2)
     /// - `queue_index`: Queue index (written when notifying device)
     /// - `queue_notify`: Queue notification register address
-    /// - `interrupt_status`: Interrupt status register address
-    /// - `interrupt_ack`: Interrupt acknowledge register address
-    pub fn new(queue_size: u16, queue_index: u16, queue_notify: u64, interrupt_status: u64, interrupt_ack: u64) -> Option<Self> {
-        Self::with_notify_width(queue_size, queue_index, queue_notify, interrupt_status, interrupt_ack, NotifyWidth::W16)
+    pub fn new(queue_size: u16, queue_index: u16, queue_notify: u64) -> Option<Self> {
+        Self::with_notify_width(queue_size, queue_index, queue_notify, NotifyWidth::W16)
     }
 
     /// Create new VirtQueue with an explicit notify access width.
-    pub fn with_notify_width(queue_size: u16, queue_index: u16, queue_notify: u64, interrupt_status: u64, interrupt_ack: u64, notify_width: NotifyWidth) -> Option<Self> {
+    pub fn with_notify_width(queue_size: u16, queue_index: u16, queue_notify: u64, notify_width: NotifyWidth) -> Option<Self> {
         let desc_size = queue_size as usize * 16;
         let avail_size = 2 + 2 + queue_size as usize * 2 + 2;
         let used_size = 2 + 2 + queue_size as usize * 8 + 2;
@@ -292,8 +286,6 @@ impl VirtQueue {
             queue_index,
             queue_notify,
             notify_width,
-            interrupt_status,
-            interrupt_ack,
             vring: Some(Vring {
                 // MPK phase 1: tag the AVAIL section's pages pkey=1
                 // (the guard is a no-op returning 0 pages when
@@ -1421,16 +1413,6 @@ break 'wait_done prev_used;
         } else {
             None
         }
-    }
-
-    /// Mutable view of the available-ring header (driver-owned; same
-    /// caller-lock discipline as [`desc_mut`]).
-    pub(crate) fn avail_header_mut(&self) -> Option<&mut AvailRing> {
-        let vr = self.vring.as_ref()?;
-        let base = vr.avail.as_ptr();
-        // Disjoint slot (INV-DMA-2); the avail header is driver-written;
-        // caller's device lock serializes (the audited raw_mut edge).
-        Some(crate::drivers::edges::raw_mut(base))
     }
 
     /// Volatile write of avail ring slot `ring_idx` (device reads).

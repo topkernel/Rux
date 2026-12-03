@@ -30,34 +30,9 @@ use alloc::vec;
 pub(crate) static CMDLINE_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 pub(crate) static CMDLINE_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Maximum command line argument length - from config
-const MAX_CMDLINE_LEN: usize = crate::config::MAX_CMDLINE_LEN;
-
 /// Default command line arguments (U2: init defaults to /sbin/init for
 /// systemd-style userspace; boot loaders that pass init= override it).
 const DEFAULT_CMDLINE: &str = "root=/dev/vda rw console=ttyS0 init=/sbin/init";
-
-/// Device tree header structure
-#[repr(C)]
-struct FdtHeader {
-    magic: u32,           // 0xd00dfeed
-    totalsize: u32,
-    off_dt_struct: u32,
-    off_dt_strings: u32,
-    off_mem_rsvmap: u32,
-    version: u32,
-    last_comp_version: u32,
-    boot_cpuid_phys: u32,
-    size_dt_strings: u32,
-    size_dt_struct: u32,
-}
-
-/// Device tree property structure
-#[repr(C)]
-struct FdtProp {
-    len: u32,
-    nameoff: u32,
-}
 
 /// Memory region descriptor (from device tree)
 #[derive(Debug, Clone, Copy)]

@@ -338,12 +338,6 @@ pub struct FileBuffer {
 }
 
 impl FileBuffer {
-    /// One zeroed chunk, allocated without transiting the (small) kernel
-    /// stack: with_capacity mmaps from the heap directly.
-    fn new_chunk() -> Vec<u8> {
-        let mut c = crate::fs::edges::zeroed_vec(FILE_BUFFER_CHUNK);
-        c
-    }
 
     /// Create new file buffer
     pub fn new() -> Self {

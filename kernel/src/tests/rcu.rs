@@ -48,12 +48,17 @@ fn wait_until(max_jiffies: u64, f: impl Fn() -> bool) -> bool {
 // The reader side of the exclusion test: runs on a remote cpu, inside
 // the smp_call_function IPI, with a read-side section held across a long
 // preempt-disabled spin.
+#[cfg(feature = "x86_64")]
 static READER_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "x86_64")]
 static READER_END_JIFFIES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "x86_64")]
 static READER_MAGIC_SEEN: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "x86_64")]
 const MAGIC: u64 = 0x5243_5552_4341_4c4c; // "RCURCALL"
 
+#[cfg(feature = "x86_64")]
 fn remote_reader(_info: *mut core::ffi::c_void) {
     READER_STARTED.store(true, Ordering::Release);
     crate::sync::rcu::rcu_read_lock();

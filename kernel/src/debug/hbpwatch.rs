@@ -20,10 +20,15 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// HBP_NUM: the x86_64 architectural debug-address registers (DR0..DR3).
+#[cfg(feature = "x86_64")]
 const HBP_NUM: usize = 4;
+#[cfg(feature = "x86_64")]
 static WATCH_ADDR: [AtomicU64; HBP_NUM] = [const { AtomicU64::new(0) }; HBP_NUM];
+#[cfg(feature = "x86_64")]
 static ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "x86_64")]
 static N_WATCH: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "x86_64")]
 static HIT_N: AtomicUsize = AtomicUsize::new(0);
 
 /// Parse `hbpwatch=0xADDR[,0xADDR...]` from the cmdline and mark armed.
@@ -67,11 +72,13 @@ fn init_from_cmdline_x86() {
 }
 
 /// Fixed scene buffer (no allocation: legal from #DB context).
+#[cfg(feature = "x86_64")]
 struct SceneBuf {
     b: [u8; 2048],
     n: usize,
 }
 
+#[cfg(feature = "x86_64")]
 impl SceneBuf {
     fn new() -> Self {
         Self {
@@ -91,6 +98,7 @@ impl SceneBuf {
 }
 
 /// 16 hex digits through `put` (the taskdump printers' shape).
+#[cfg(feature = "x86_64")]
 fn hex64(put: &mut dyn FnMut(u8), v: u64) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for i in (0..16).rev() {

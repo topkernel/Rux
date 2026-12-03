@@ -71,8 +71,6 @@ pub(crate) static mut BOOT_CMDLINE: [u8; CMDLINE_MAX] = [0; CMDLINE_MAX];
 pub(crate) static mut BOOT_MAGIC: u32 = 0;
 
 extern "C" {
-    static boot_mb_magic: u32;
-    static boot_mb_info: u32;
 }
 /// Get the multiboot magic (0x2BADB002 when booted by a multiboot loader).
 ///

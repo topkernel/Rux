@@ -1361,13 +1361,12 @@ pub fn vfs_bind_mount(
             // and the synchronous UART writes alone pushed every spawn
             // past appspawn's 3s child watchdog (exit -9 mid-prep,
             // forever). The clone list is visible in the first 200.
-            static BINDREC_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
             bind_clone_attach(&fresh_root, &anc, &rel, &root, flags);
         }
         #[cfg(feature = "x86_64")]
         {
             let t4 = crate::arch::x86_64::cpu::read_counter();
+#[cfg(any(feature = "aarch64", feature = "riscv64"))]
             static MTPROBE_N: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
         }
@@ -2614,8 +2613,6 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     // vs task-root (chroot) dentry pointers and the root's view of
     // "storage"/"mnt" — the divergence the errnos point at.
     if normalized.as_ref() == "/storage/media" || normalized.as_ref() == "/mnt/sandbox" {
-        static WALKPRB_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
     }
 
     // Get VFS root dentry
@@ -7047,7 +7044,6 @@ pub fn file_getdents64(fd: usize, buf: &mut [u8], count: usize) -> Result<usize,
 /// In-memory file content (stored in File's private_data)
 struct MemFileContent {
     data: alloc::vec::Vec<u8>,
-    offset: usize,
     /// Dynamic-content hook (the procfs mount tables): regenerate
     /// `data` when the file is rewound — Linux seq_file semantics, where
     /// lseek(0) restarts the iterator and a re-read shows CURRENT state
@@ -7514,7 +7510,6 @@ pub fn open_mem_file_regen(
         file.set_ops(&MEM_FILE_OPS);
         let content = alloc::boxed::Box::new(MemFileContent {
             data,
-            offset: 0,
             regen,
         });
         file.set_private_data(alloc::boxed::Box::into_raw(content) as *mut u8);

@@ -447,53 +447,6 @@ pub(crate) fn rcu_seg_get_seglen(cpu: usize, seg: usize) -> i64 {
     unsafe { (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).seglen[seg] }
 }
 
-#[inline]
-pub(crate) fn rcu_seg_move_seglen(cpu: usize, from: usize, to: usize) {
-    // SAFETY: INV-SY-7 — own-cpu write.
-    unsafe {
-        let seglen = &raw mut (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).seglen;
-        (*seglen)[to] += (*seglen)[from];
-        (*seglen)[from] = 0;
-    }
-}
-
-#[inline]
-pub(crate) fn rcu_seg_set_seglen(cpu: usize, seg: usize, v: i64) {
-    // SAFETY: INV-SY-7 — own-cpu write.
-    unsafe { (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).seglen[seg] = v }
-}
-
-#[inline]
-pub(crate) fn rcu_seg_gp_seq(cpu: usize, seg: usize) -> u64 {
-    // SAFETY: INV-SY-7 — own-cpu read.
-    unsafe { (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).gp_seq[seg] }
-}
-
-#[inline]
-pub(crate) fn rcu_seg_set_gp_seq(cpu: usize, seg: usize, v: u64) {
-    // SAFETY: INV-SY-7 — own-cpu write.
-    unsafe { (*crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get()).gp_seq[seg] = v }
-}
-
-#[inline]
-fn tails_differ(a: *mut *mut crate::sync::rcu::RcuHead, b: *mut *mut crate::sync::rcu::RcuHead) -> bool {
-    a != b
-}
-
-/// rcu_segcblist_segempty(rsclp, seg): tails[seg-1] == tails[seg].
-#[inline]
-pub(crate) fn rcu_seg_segempty(cpu: usize, seg: usize) -> bool {
-    // SAFETY: INV-SY-7 — own-cpu read of two tail words.
-    unsafe {
-        let rsclp = crate::sync::rcu::RCU_DATA[cpu].cblist.inner.get();
-        if seg == crate::sync::rcu::RCU_DONE_TAIL {
-            core::ptr::addr_of!((*rsclp).head) as *mut *mut _ == (*rsclp).tails[0]
-        } else {
-            tails_differ((*rsclp).tails[seg - 1], (*rsclp).tails[seg])
-        }
-    }
-}
-
 /// rcu_segcblist_enqueue(): append at RCU_NEXT_TAIL.
 pub(crate) fn rcu_seg_enqueue(cpu: usize, rhp: *mut crate::sync::rcu::RcuHead) {
     // SAFETY: INV-SY-7 — own-cpu, interrupts disabled (the list's lock);

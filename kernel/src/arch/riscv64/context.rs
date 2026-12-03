@@ -46,13 +46,6 @@ use super::mm::PageTableEntry;
 
 /// sstatus.SUM bit mask
 pub const SR_SUM: u64 = 1 << 18;
-/// Get current task pointer from tp register
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-CONTEXT-18): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn current_task() -> &'static mut Task {
-    crate::arch::arch_floor::riscv64::context::current_task()
-}
 
 // ============================================================================
 // __switch_to

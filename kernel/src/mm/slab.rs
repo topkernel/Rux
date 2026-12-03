@@ -23,9 +23,6 @@ use crate::sync::spinlock::Spinlock;
 /// Page size
 const PAGE_SIZE: usize = 4096;
 
-/// Minimum object size (8 bytes)
-const MIN_OBJECT_SIZE: usize = 8;
-
 /// Maximum object size (one page)
 const MAX_OBJECT_SIZE: usize = PAGE_SIZE;
 
@@ -36,17 +33,6 @@ const NUM_CACHES: usize = OBJECT_SIZES.len();
 const OBJECT_SIZES: [usize; 10] = [
     8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096
 ];
-
-/// Slab state
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlabState {
-    /// Completely free
-    Free,
-    /// Partially used
-    Partial,
-    /// Completely used
-    Full,
-}
 
 /// Slab header (stored at the beginning of each slab page)
 ///
@@ -77,18 +63,6 @@ pub(super) struct SlabHeader {
 }
 
 impl SlabHeader {
-    const fn new() -> Self {
-        Self {
-            cache_idx: 0,
-            object_size: 0,
-            total_objects: 0,
-            free_objects: 0,
-            free_index: 0,
-            next: 0,
-            prev: 0,
-            _pad: 0,
-        }
-    }
 }
 
 /// Slab cache

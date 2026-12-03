@@ -89,6 +89,7 @@ pub fn vdso_ehdr() -> u64 {
 /// The shared vDSO data page (4 KiB aligned), refreshed by
 /// `vdso_data_tick()`.
 #[repr(align(4096))]
+#[allow(dead_code)] // mapped into user space by address; never read as a field
 struct VdsoDataPage([u8; 4096]);
 
 static mut VDSO_DATA_PAGE: VdsoDataPage = VdsoDataPage([0; 4096]);
@@ -536,6 +537,7 @@ pub fn is_vdso_phys(phys: u64) -> bool {
 
 /// The vDSO ELF page (4 KiB aligned), built once by `vdso_init()`.
 #[repr(align(4096))]
+#[allow(dead_code)] // mapped into user space by address; never read as a field
 struct VdsoCodePage([u8; 4096]);
 
 static mut VDSO_CODE_PAGE: VdsoCodePage = VdsoCodePage([0; 4096]);
@@ -883,11 +885,6 @@ mod x86 {
             self.fixups32.push((l, self.bytes.len() + 1));
             self.b(&[0xE9, 0, 0, 0, 0]);
         }
-        /// Near jcc (0F 8x rel32).
-        fn jcc32(&mut self, op: u8, l: usize) {
-            self.fixups32.push((l, self.bytes.len() + 2));
-            self.b(&[0x0F, op, 0, 0, 0, 0]);
-        }
         fn finish(mut self) -> Vec<u8> {
             for (_, l, at) in self.fixups.drain(..) {
                 let target = self.labels[l].expect("vdso x86: undefined label") as i64;
@@ -1219,11 +1216,11 @@ fn build_code_page() -> [u8; 4096] {
         "__vdso_clock_getres",
     ];
     let mut name_offs = [0usize; 3];
-    let mut strtab_len = 1usize; // leading NUL (null symbol name)
+    let strtab_len; // filled below: the names start with the NUL (null symbol name)
     // rwlock-livelock (Go vdso crash): the version strings live in the
     // same strtab — vda_name offsets into it.
-    let mut vda_soname_off = 0usize;
-    let mut vda_linux26_off = 0usize;
+    let vda_soname_off;
+    let vda_linux26_off;
     {
         page[STRTAB_OFF] = 0;
         let mut p = STRTAB_OFF + 1;

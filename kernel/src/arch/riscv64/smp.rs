@@ -82,8 +82,6 @@ pub fn init() -> bool {
 }
 
 extern "C" {
-    /// Assembly entry point in boot.S for secondary CPUs.
-    fn secondary_start();
 }
 
 /// Per-CPU boot stacks for secondary CPUs.

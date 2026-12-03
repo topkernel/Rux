@@ -355,27 +355,6 @@ pub fn scan_revoke_block(
     }
 }
 
-/// Write one revoke record
-fn write_one_revoke_record(
-    journal: &Arc<Journal>,
-    record: &Jbd2RevokeRecord,
-    bh: &mut *mut BufferHead,
-    offset: &mut i32,
-) -> Result<(), i32> {
-    // Write a single revoke record to a descriptor block
-    // If the block is full, it starts a new one
-
-    Ok(())
-}
-
-/// Flush a revoke descriptor block
-fn flush_descriptor(journal: &Arc<Journal>, bh: *mut BufferHead, offset: i32) {
-    // Steps:
-    // 1. Sets up the header
-    // 2. Calculates checksum
-    // 3. Submits the block for write
-}
-
 // ============================================================================
 // Revoke feature
 // ============================================================================

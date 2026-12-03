@@ -335,6 +335,8 @@ pub mod fstat;
 #[cfg(feature = "unit-test")]
 pub mod fcntl;
 #[cfg(feature = "unit-test")]
+pub mod tty_input;
+#[cfg(feature = "unit-test")]
 pub mod mkdir_unlink;
 #[cfg(feature = "unit-test")]
 pub mod link;
@@ -677,6 +679,9 @@ pub fn run_all_tests() {
 
     test_group_start("fcntl");
     fcntl::test_fcntl();
+
+    test_group_start("tty_input");
+    tty_input::test_tty_input();
 
     test_group_start("mkdir_unlink");
     mkdir_unlink::test_mkdir_unlink();

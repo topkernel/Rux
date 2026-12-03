@@ -3479,8 +3479,11 @@ impl MmStruct {
                         addr = block_end;
                     }
 
-                    // Release the tail of the pin batch (the macro borrows the locals).
-                    flush_pin_batch!();
+                    // Release the tail of the pin batch.
+                    if pin_n > 0 {
+                        crate::fs::page_cache::get_page_cache()
+                            .put_range_by_key(pin_key, &pin_batch[..pin_n]);
+                    }
                     if rss_delta > 0 {
                         self.sub_rss(rss_delta);
                     }

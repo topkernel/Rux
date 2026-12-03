@@ -308,9 +308,6 @@ pub(crate) const PDE_PS: u64 = 1 << 7;
 extern "C" {
     static __ap_trampoline_start: u8;
     static __ap_trampoline_end: u8;
-    static tramp_gdt: u8;
-    static pm32: u8;
-    static long64: u8;
 }
 
 /// SMP boot stack size (interface parity with the riscv64 twin).

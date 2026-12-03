@@ -14,18 +14,6 @@ use crate::fs::bio;
 
 pub const POINTERS_PER_BLOCK: usize = 1024;
 
-#[derive(Debug, Clone)]
-struct BlockMappingLayer {
-    /// Level index (0=direct block, 1=single indirect, 2=double indirect, 3=triple indirect)
-    level: u32,
-    /// Offset in block
-    offset: usize,
-    /// Pointed block number
-    block: u64,
-    /// Indirect block's own block number (for allocation)
-    indirect_block: u64,
-}
-
 pub struct Ext4BlockIterator {
     /// Current block index
     current_block: u64,
@@ -310,13 +298,5 @@ pub fn get_indirect_level(size: u64, block_size: u64) -> u32 {
     }
 
     3
-}
-
-fn reinterpret_slice<T>(data: &[u8]) -> &[T] {
-    crate::fs::edges::slice_as_t(data)
-}
-
-fn reinterpret_slice_mut<T>(data: &mut [u8]) -> &mut [T] {
-    crate::fs::edges::slice_as_t_mut(data)
 }
 

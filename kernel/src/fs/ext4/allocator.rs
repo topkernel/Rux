@@ -869,25 +869,6 @@ impl<'a> InodeAllocator<'a> {
         Ok(bitmap)
     }
 
-    /// Write back inode bitmap. JOURNAL DISCIPLINE: registered with the
-    /// current handle (family b fix — see write_block_bitmap).
-    fn write_inode_bitmap(&self, bitmap_block: u64, bitmap: &[u8]) -> Result<(), i32> {
-        bio::with_block_mut(self.fs.device, bitmap_block, |data, _| {
-            data.copy_from_slice(bitmap);
-            Ok(())
-        })?;
-        // metadata_csum: inode bitmap csum lives in the group
-        // descriptor (see write_block_bitmap).
-        if self.fs.metadata_csum {
-            let size = (self.fs.inodes_per_group as usize) / 8;
-            let c = super::csum::bitmap_csum(self.fs.csum_seed, bitmap, size);
-            if let Some(g) = group_of_bitmap(self.fs, bitmap_block, true) {
-                let _ = set_bitmap_csum_in_gd(self.fs, g, true, c);
-            }
-        }
-        Ok(())
-    }
-
     /// Mark inode as used
     fn mark_inode_used(&self, _group_idx: u64, inode_offset: usize, bitmap_block: u64) -> Result<(), i32> {
         // In-place bit set (reference ext4_read_inode_bitmap + the pinned

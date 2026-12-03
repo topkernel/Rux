@@ -1054,7 +1054,6 @@ fn format_record_header(buf: &mut [u8; MAX_HEADER_LEN], level: u8, pid: u32, cpu
     let mut digits = 0usize;
     if s == 0 {
         sec_buf[5] = b'0';
-        digits = 1;
     } else {
         while s > 0 && digits < 6 {
             sec_buf[5 - digits] = b'0' + (s % 10) as u8;
@@ -1576,7 +1575,7 @@ fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
 
             // Format into a local buffer
             let mut line_buf = [0u8; 300];
-            let mut lpos = 0;
+            let mut lpos;
 
             // Write "level,seq,timestamp_us,-;"
             let header = alloc::format!("{},{},{},-;", record.level, record.seq, timestamp_us);

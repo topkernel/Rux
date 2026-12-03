@@ -477,9 +477,6 @@ pub(crate) static RANDDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileO
 /// virtio-blk major on this platform (matches sysfs /sys/class/block/vda).
 pub const VIRTIO_BLK_MAJOR: u32 = 254;
 
-/// virtio-blk root disk name.
-const ROOT_DISK_NAME: &str = "vda";
-
 /// Is a virtio-blk GenDisk present (MMIO or PCI)?
 fn root_disk_present() -> bool {
     crate::drivers::virtio::get_pci_gen_disk().is_some()

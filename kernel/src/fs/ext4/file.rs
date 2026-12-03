@@ -553,15 +553,21 @@ fn ext4_dio_read_batched(
                     }
                     completions[c].reset();
                 }
-                count = 0;
-                blocks_in_window = 0;
                 if cut_at != usize::MAX && cut_at < total_read {
                     total_read = cut_at;
                 }
                 buf_offset = total_read;
-                current_offset = offset + total_read as u64;
             }
         }};
+    }
+    // A drain that the read loop continues after: restart the batch counters.
+    macro_rules! drain_mid {
+        () => {
+            drain!();
+            count = 0;
+            blocks_in_window = 0;
+            current_offset = offset + total_read as u64;
+        };
     }
 
     // Outer resume loop (GUP-DIO): the drain's descriptor-budget wave
@@ -585,7 +591,7 @@ fn ext4_dio_read_batched(
                     continue;
                 }
                 None => {
-                    drain!();
+                    drain_mid!();
                     return Some(total_read.min(buf_offset));
                 }
             }
@@ -605,7 +611,7 @@ fn ext4_dio_read_batched(
         ) {
             Ok(v) => v,
             Err(_) => {
-                drain!();
+                drain_mid!();
                 if total_read > 0 {
                     return Some(total_read);
                 }
@@ -639,7 +645,7 @@ fn ext4_dio_read_batched(
                     current_offset += n as u64;
                 }
                 None => {
-                    drain!();
+                    drain_mid!();
                     return Some(total_read);
                 }
             }
@@ -678,14 +684,14 @@ fn ext4_dio_read_batched(
                     continue;
                 }
                 None => {
-                    drain!();
+                    drain_mid!();
                     return Some(total_read.min(buf_offset));
                 }
             }
         }
 
         if count == MAX_BATCH || blocks_in_window + n > MAX_BLOCKS_PER_WINDOW {
-            drain!();
+            drain_mid!();
         }
 
         let span_bytes = n as usize * block_size;
@@ -1570,7 +1576,6 @@ pub(crate) enum DioWriteSrc<'a> {
     /// memory and never fault.
     User {
         pins: &'a crate::mm::gup::PinnedUserPages,
-        va: usize,
     },
 }
 
@@ -4334,7 +4339,6 @@ fn ext4_dio_write_gup_run(
         true,
         DioWriteSrc::User {
             pins: &pins,
-            va: src as usize,
         },
         &[0],
         true,

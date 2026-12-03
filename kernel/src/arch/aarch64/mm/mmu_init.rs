@@ -39,15 +39,12 @@ use super::pagetable::{PageTable, PageTableEntry, Satp};
 /// the Rust-side builder extends the SAME live root instead of filling a
 /// table the MMU never consults.
 extern "C" {
-    static kern_l0: PageTable;
 }
 
 /// boot.S's early TTBR0 identity root (idmap_l0 → idmap_l1, phys
 /// [0, 2GB)) — torn down by [`teardown_early_identity_map`] once every
 /// core runs high-VA.
 extern "C" {
-    static idmap_l0: PageTable;
-    static idmap_l1: PageTable;
 }
 
 /// Adopt boot.S's early TTBR1 root into ROOT_PAGE_TABLE and switch
@@ -59,11 +56,6 @@ extern "C" {
 // IRREDUCIBLE F-ROW (F-BOOT-A1): TTBR1 adoption + the boot-table
 // teardown/linear-map setup — reference kernel arch/arm64/kernel/head.S
 // + mmu.c map_mem; pre-linear-map phys addressing.
-/// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-14): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn adopt_boot_ttbr1() {
-    crate::arch::arch_floor::aarch64::mm::mmu_init::adopt_boot_ttbr1()
-}
 /// Get the physical page number of the kernel root table
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-13): the unsafe floor moved there

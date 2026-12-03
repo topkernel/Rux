@@ -195,29 +195,6 @@ pub fn vscan_census_line() -> alloc::string::String {
     )
 }
 
-/// SP-7 heartbeat: print the census line once per second while new
-/// anon-scan activity accrues (self-gated — the line is silent unless
-/// reclaim_anonymous_pages ran since the last heartbeat). Sits next to
-/// the SP-5 reclaim-gate census on the 1 Hz timer heartbeat; standard
-/// boots (no anon pressure) never print.
-pub fn vscan_heartbeat() {
-    use core::sync::atomic::Ordering::Relaxed;
-    const VS_HB_BUDGET: u64 = 300;
-    static LAST_CALLS: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(0);
-    static PRINTS: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(0);
-    let calls = VS_CALLS.load(Relaxed);
-    if calls == LAST_CALLS.load(Relaxed) {
-        return; // no anon scan activity since the last heartbeat
-    }
-    LAST_CALLS.store(calls, Relaxed);
-    if PRINTS.fetch_add(1, Relaxed) >= VS_HB_BUDGET {
-        return; // bounded: an hours-long storm cannot flood the console
-    }
-    crate::pr_info!("{}", vscan_census_line());
-}
-
 
 // ==================== Public API ====================
 

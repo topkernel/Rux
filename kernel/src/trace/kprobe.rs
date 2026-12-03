@@ -218,12 +218,16 @@ pub struct FetchSpec {
 // ============================================================================
 
 /// Step-kind marker stored in the per-CPU step state at hit time.
+#[cfg(feature = "x86_64")]
 const STEP_NONE: u8 = 0;
 /// kprobe entry re-arm at the step trap.
+#[cfg(feature = "x86_64")]
 const STEP_KPROBE: u8 = 1;
 /// ftrace re-arm at the step trap.
+#[cfg(feature = "x86_64")]
 const STEP_FTRACE: u8 = 2;
 /// Transparent passthrough (stale/retired probe): step only, no re-arm.
+#[cfg(feature = "x86_64")]
 const STEP_PASSTHROUGH: u8 = 3;
 
 /// One probe. `addr == 0` marks a free slot; a slot, once published,
@@ -371,7 +375,9 @@ pub fn dbg_counters() -> (u64, u64, u64, u64) {
 /// Recursion/nesting guard: how many dispatch frames this CPU is inside.
 /// Over MAX_DISPATCH_DEPTH a probe hit passes through transparently
 /// (records nothing, still restores + steps correctly).
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const MAX_DISPATCH_DEPTH: u32 = 4;
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 static DEPTH: [AtomicU32; crate::config::MAX_CPUS] = {
     const Z: AtomicU32 = AtomicU32::new(0);
     [Z; crate::config::MAX_CPUS]
@@ -692,6 +698,7 @@ pub fn lookup_retired(addr: u64) -> Option<&'static ProbeEntry> {
         .find(|e| e.addr.load(Ordering::Acquire) == addr && addr != 0)
 }
 
+#[cfg(feature = "x86_64")]
 fn probe_slot(addr: u64) -> usize {
     PROBES
         .iter()
@@ -1099,6 +1106,7 @@ fn poke(addr: u64, patch: &[u8]) -> bool {
 }
 
 /// Re-arm a probe's breakpoint (step-trap path).
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 pub(crate) fn rearm(addr: u64, patch: &[u8]) -> bool {
     let _g = POKE_LOCK.lock_irqsave();
     edges::text_poke(addr, patch)
@@ -1109,6 +1117,7 @@ pub(crate) fn rearm(addr: u64, patch: &[u8]) -> bool {
 // ============================================================================
 
 /// Per-CPU single-step state.
+#[cfg(feature = "x86_64")]
 struct StepState {
     /// The address awaiting its step trap (0 = none).
     addr: AtomicU64,
@@ -1117,6 +1126,7 @@ struct StepState {
     /// What to do at the step trap (STEP_*).
     kind: AtomicU8,
 }
+#[cfg(feature = "x86_64")]
 static STEP: [StepState; crate::config::MAX_CPUS] = {
     const Z: StepState = StepState {
         addr: AtomicU64::new(0),
@@ -1126,6 +1136,7 @@ static STEP: [StepState; crate::config::MAX_CPUS] = {
     [Z; crate::config::MAX_CPUS]
 };
 
+#[cfg(feature = "x86_64")]
 #[inline]
 fn step_state() -> Option<&'static StepState> {
     let cpu = crate::arch::cpu_id() as usize;
@@ -1189,6 +1200,7 @@ pub fn dispatch_step_db(regs: &mut crate::arch::pt_regs::PtRegs) -> bool {
     true
 }
 
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 #[inline]
 fn cpu_of() -> usize {
     (crate::arch::cpu_id() as usize).min(crate::config::MAX_CPUS - 1)
@@ -1481,6 +1493,7 @@ pub fn dispatch_hit(regs: &mut crate::arch::pt_regs::PtRegs, addr: u64, kind: u8
 /// C string at render time). A kretprobe EXIT record carries the
 /// ENTRY-captured args relayed through the per-task instance plus
 /// `$retval` in slot 4 (written by the trampoline handler).
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 pub(crate) fn capture_args(
     entry: &ProbeEntry,
     regs: &mut crate::arch::pt_regs::PtRegs,
@@ -1522,6 +1535,7 @@ pub(crate) fn capture_args(
 }
 
 /// One fetch value out of the frame.
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 fn fetch_value(f: &FetchSpec, regs: &crate::arch::pt_regs::PtRegs, retval: u64) -> u64 {
     match f.src {
         FetchSrc::Arg(i) | FetchSrc::Reg(i) => abi_arg(regs, i as usize),

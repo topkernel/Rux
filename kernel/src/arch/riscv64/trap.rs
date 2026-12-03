@@ -309,13 +309,6 @@ fn handle_timer_interrupt(regs: &mut PtRegs, cpu: usize) {
                                                          // for a kernel-origin frame, ret_from_exception for a user one).
 
 }
-/// Handle software interrupt (IPI)
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-29): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn handle_software_interrupt(_regs: &mut PtRegs, cpu: usize) {
-    crate::arch::arch_floor::riscv64::trap::handle_software_interrupt(_regs, cpu)
-}
 
 /// Handle external interrupt
 ///
@@ -337,13 +330,6 @@ pub(crate) fn handle_external_interrupt(_regs: &mut PtRegs, cpu: usize) {
             crate::drivers::intc::plic::complete(cpu, hwirq);
         }
     }
-}
-/// Handle system call
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-28): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn handle_syscall(regs: &mut PtRegs) {
-    crate::arch::arch_floor::riscv64::trap::handle_syscall(regs)
 }
 /// Handle illegal instruction
 ///
@@ -716,17 +702,6 @@ fn sigbus_has_handler() -> bool {
 
 }
 
-
-/// R73: one-shot latch for the KERNPANIC raw dump — mirrors the x86_64
-/// twin. A fault DURING the dump (stack walk past the mapping, tp deref,
-/// frame walk on a wild fp) re-enters the handler; without the latch the
-/// print/read recursion never terminates (the riscv64 unit-test
-/// double-fault family). Second entry prints one marker and halts.
-/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-21): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn handle_page_fault(regs: &mut PtRegs, access_type: u32) {
-    crate::arch::arch_floor::riscv64::trap::handle_page_fault(regs, access_type)
-}
 
 /// The oops register block — the FAULTING frame in the reference's
 /// `__show_regs` layout (arch/riscv/kernel/traps.c, Linux 5.15): rows

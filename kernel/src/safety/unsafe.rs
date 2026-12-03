@@ -104,12 +104,6 @@ pub(crate) fn drop_in_place<T>(ptr: *mut T) {
     unsafe { core::ptr::drop_in_place(ptr) }
 }
 
-/// In-object offset (caller bounds-checked).
-pub(crate) fn ptr_add<T>(p: *const T, off: usize) -> *const T {
-    // SAFETY: caller-validated (p+off within the object/window).
-    unsafe { (p as *const u8).add(off) as *const T }
-}
-
 /// In-object mutable offset (caller bounds-checked).
 pub(crate) fn ptr_add_mut<T>(p: *mut T, off: usize) -> *mut T {
     // SAFETY: caller-validated (p+off within the object/window).
@@ -205,10 +199,6 @@ unsafe impl<T: Send> Send for super::slot::OnceSlot<T> {}
 // ------------------------------------------------------------------
 // Misc: c_void import kept for the DMA helpers' raw shapes
 // ------------------------------------------------------------------
-
-/// The c_void alias the DMA descriptor views name (kept here so the
-/// framework files stay import-clean).
-pub(crate) type Void = c_void;
 
 // ------------------------------------------------------------------
 // Slot/ring cell primitives

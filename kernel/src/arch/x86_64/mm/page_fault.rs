@@ -67,13 +67,6 @@ pub enum MmFaultResult {
 }
 
 // ==================== Stack Expansion ====================
-/// Try to expand stack when page fault occurs below current stack bottom
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-PAGE-FAULT-16): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn try_expand_stack( addr_space: &AddressSpace, fault_addr: VirtAddr, flags: u32, root_ppn: u64, ) -> MmFaultResult {
-    crate::arch::arch_floor::x86_64::mm::page_fault::try_expand_stack(addr_space, fault_addr, flags, root_ppn)
-}
 
 // ==================== Fault-Around ====================
 
@@ -113,22 +106,8 @@ pub(crate) const ANON_FAULTAROUND_PAGES: usize = 32;
 /// sc181: minimum VMA size that gets the anonymous fault-around (small
 /// stacks/heaps/brk keep exact one-page semantics).
 pub(crate) const ANON_FAULTAROUND_MIN_VMA: usize = 1024 * 1024;
-/// Fill one freshly allocated (exclusively owned) user page from `file`
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-PAGE-FAULT-15): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn fill_file_page( file: &crate::fs::file::File, file_offset: usize, page_ptr: *mut u8, effective_size: usize, ) {
-    crate::arch::arch_floor::x86_64::mm::page_fault::fill_file_page(file, file_offset, page_ptr, effective_size)
-}
 
 // ==================== filemap_fault (page-cache mapping) ====================
-/// Pin the page-cache frame for one page-shaped file offset, populating
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-PAGE-FAULT-14): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn filemap_pin_cache_page( file: &crate::fs::file::File, file_offset: usize, effective_size: usize, hole_as_zero: bool, ) -> Option<u64> {
-    crate::arch::arch_floor::x86_64::mm::page_fault::filemap_pin_cache_page(file, file_offset, effective_size, hole_as_zero)
-}
 
 /// Bookkeeping for a successfully mapped page-cache frame: one descriptor
 /// reference (dropped by unmap/COW's put_page) and mapcount visibility.

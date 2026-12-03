@@ -34,27 +34,10 @@ const VIRTIO_INPUT_PCI_DEVICE: u16 = 0x1052;
 
 /// Event queue (device -> driver)
 const EVENT_QUEUE: u16 = 0;
-/// Status queue (driver -> device)
-const STATUS_QUEUE: u16 = 1;
 
 // ============================================================================
 // VirtIO Input configuration structures
 // ============================================================================
-
-/// VirtIO Input configuration registers
-#[repr(C)]
-struct VirtioInputConfig {
-    /// Configuration select register
-    select: u8,
-    /// Sub-select register
-    subsel: u8,
-    /// Data size
-    size: u8,
-    /// Reserved
-    reserved: [u8; 5],
-    /// Configuration data (union)
-    payload: [u8; 128],
-}
 
 /// VirtIO Input event (8 bytes)
 #[repr(C)]
@@ -72,16 +55,8 @@ pub struct VirtioInputEvent {
 // Configuration selectors
 // ============================================================================
 
-/// Unused configuration
-const VIRTIO_INPUT_CFG_UNSET: u8 = 0x00;
 /// ID name string
 const VIRTIO_INPUT_CFG_ID_NAME: u8 = 0x01;
-/// ID serial number string
-const VIRTIO_INPUT_CFG_ID_SERIAL: u8 = 0x02;
-/// ID device IDs
-const VIRTIO_INPUT_CFG_ID_DEVIDS: u8 = 0x03;
-/// Property bitmap
-const VIRTIO_INPUT_CFG_PROP_BITS: u8 = 0x10;
 /// Event bitmap
 const VIRTIO_INPUT_CFG_EV_BITS: u8 = 0x11;
 /// Absolute axis info
@@ -204,14 +179,11 @@ impl VirtioInputDevice {
         // via get_notify_addr (reads queue_notify_off from common cfg; the
         // old inline `queue_index * multiplier * 2` scaled the multiplier
         // — already in bytes — a second time, review BUG "notify ×2").
-        let isr_base = self.pci.isr_cfg_bar + self.pci.isr_cfg_offset as u64;
 
         let queue = VirtQueue::new(
             queue_size,
             EVENT_QUEUE,
             self.pci.get_notify_addr(EVENT_QUEUE),
-            isr_base,
-            isr_base + 4,
         )?;
 
         // Get queue physical addresses
@@ -525,13 +497,6 @@ impl VirtioInputDevice {
             Some(vals)
         }
     }
-}
-
-/// Used ring element
-#[repr(C)]
-struct UsedElem {
-    id: u32,
-    len: u32,
 }
 
 impl Drop for VirtioInputDevice {

@@ -514,29 +514,6 @@ fn ww_u64(mut v: u64) {
     }
 }
 
-/// Hex printer (leg-33B): tick RIPs read as text are unreadable; the
-/// strand census prints them 0x-prefixed for direct addr2line use.
-fn ww_hex(v: u64) {
-    ww_msg(b"0x");
-    let mut buf = [0u8; 16];
-    let mut n = 0;
-    let mut v = v;
-    if v == 0 {
-        buf[0] = b'0';
-        n = 1;
-    } else {
-        while v > 0 && n < buf.len() {
-            let d = (v & 0xf) as u8;
-            buf[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
-            v >>= 4;
-            n += 1;
-        }
-    }
-    for i in (0..n).rev() {
-        crate::debug::taskdump::putc_brief(buf[i]);
-    }
-}
-
 // ============================================================================
 // sc158 STALLWATCH (Session R): one-shot park dump for the foundation/
 // sa_main registrar threads.

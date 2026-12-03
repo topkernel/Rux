@@ -3067,7 +3067,6 @@ pub fn sys_madvise(args: [u64; 6]) -> i64 {
     const MADV_NOHUGEPAGE: i32 = 15;  // Don't use huge pages
     const MADV_DONTDUMP: i32 = 16;    // Don't dump to core
     const MADV_DODUMP: i32 = 17;      // Dump to core
-    const MADV_HWPOISON: i32 = 100;   // Mark as corrupted
 
     // Validate arguments
     if length == 0 {

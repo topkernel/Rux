@@ -285,12 +285,6 @@ fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
     panic!("Allocation error: {:?}", layout);
 }
 
-/// 16-hex-digit formatting into a fixed buffer (no allocator — usable on
-/// the exhausted-heap path above; `format!` is NOT).
-fn format_hex(v: u64) -> &'static str {
-    boot_edges::panic_hex(v)
-}
-
 
 /// The post-heap half of rust_main. x86_64 enters it on the fresh 4MB
 /// kernel stack via boot_stack_continuation; riscv64 calls it directly
@@ -1420,8 +1414,6 @@ const KERNEL_RESERVE_SIZE: usize = 0x220_0000; // 34MB
 // phantom scarcity. This is the x86_64 engine of the "fake OOM at
 // ~342 MB/2G" family.
 const KERNEL_RESERVE_SIZE: usize = 0x280_0000; // 40MB
-#[cfg(feature = "aarch64")]
-const KERNEL_RESERVE_SIZE: usize = 0x1C0_0000; // 28MB static window (RUX-RISCV-LAYOUT-7; the aarch64 reserve arm below uses its own top)
 /// Effective (RAM-clamped) static-region sizes computed by the early
 /// boot block from the discovered memory map (layout.rs
 /// effective_static_regions). HEAP_SIZE_EFF feeds the heap buddy's

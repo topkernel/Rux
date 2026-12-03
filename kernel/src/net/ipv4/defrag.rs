@@ -258,11 +258,3 @@ fn dispatch_reassembled(hdr: [u8; IPHDR_LEN], payload: &[u8], src_ip: u32, dest_
     super::ip_dispatch(&mut skb, &hdr, src_ip, dest_ip);
     skb.free();
 }
-
-/// Fragment offset helper: (offset_bytes, mf).
-pub fn frag_fields(ip_hdr: &IpHdr) -> (u32, bool) {
-    let raw = u16::from_be(ip_hdr.frag_off);
-    let off = (raw & ip_frag_flags::OFFSET_MASK) as u32 * 8;
-    let mf = (raw & ip_frag_flags::MF) != 0;
-    (off, mf)
-}

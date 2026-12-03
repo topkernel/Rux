@@ -1172,23 +1172,6 @@ pub const SIGSTKSZ: usize = 8192;
 /// Signal stack minimum size
 pub const MINSIGSTKSZ: usize = 2048;
 
-/// Signal return trampoline code (RISC-V)
-///
-/// When signal handler returns, it jumps to this address,
-/// then executes rt_sigreturn syscall to restore context
-///
-/// RISC-V instruction encoding:
-/// - li a7, 139      # rt_sigreturn syscall number
-/// - ecall           # Execute syscall
-///
-/// Encoding:
-/// - addi a7, zero, 139 = 0x08b00893 (li a7, 139)
-/// - ecall = 0x00000073
-const SIGRETURN_TRAMPOLINE_RISCV: &[u8] = &[
-    0x93, 0x08, 0x8b, 0x00,  // li a7, 139 (addi a7, zero, 139)
-    0x73, 0x00, 0x00, 0x00,  // ecall
-];
-
 /// Signal frame - constructed on user stack (riscv64 layout)
 ///
 #[cfg(feature = "riscv64")]
@@ -2411,6 +2394,7 @@ fn restore_sigcontext_riscv64(
     const SSTATUS_SIE: u64 = 1 << 2;
     const SSTATUS_UBE: u64 = 1 << 6;
     const SSTATUS_MXR: u64 = 1 << 19;
+#[cfg(any(feature = "aarch64", feature = "x86_64"))]
     const SSTATUS_SUM: u64 = 1 << 18;
     regs.status = saved_status
         & !(SSTATUS_SPP | SSTATUS_SPIE | SSTATUS_SIE | SSTATUS_UBE | SSTATUS_MXR)

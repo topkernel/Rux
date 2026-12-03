@@ -750,44 +750,6 @@ impl RootFSSuperBlock {
         result
     }
 
-    /// Internal function that actually performs path traversal (does not support symbolic links)
-    fn lookup_walk(&self, path: &str) -> Option<Arc<RootFSNode>> {
-        if path == "/" {
-            return Some(self.root_node.clone());
-        }
-
-        let components: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-
-        if components.is_empty() {
-            return Some(self.root_node.clone());
-        }
-
-        // Traverse path starting from root node
-        let mut current = self.root_node.clone();
-
-        for (i, component) in components.iter().enumerate() {
-            let component_bytes = component.as_bytes();
-
-            // Lookup child node from tree
-            match current.find_child(component_bytes) {
-                Some(child) => {
-                    if !child.is_dir() && i < components.len() - 1 {
-                        // Not a directory, but path is not finished
-                        return None;
-                    }
-
-                    current = child;
-                }
-                None => {
-                    // Lookup failed
-                    return None;
-                }
-            }
-        }
-
-        Some(current)
-    }
-
     /// List directory contents
     pub fn list_dir(&self, path: &str) -> Result<Vec<Arc<RootFSNode>>, i32> {
         let node = self.lookup(path).ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;

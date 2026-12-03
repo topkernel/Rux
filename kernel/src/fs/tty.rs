@@ -311,6 +311,12 @@ impl WinSize {
 /// TTY input ring capacity (post line-discipline bytes).
 const TTY_INPUT_BUF: usize = 4096;
 
+/// The byte queued as the line terminator for VEOF (the reference's
+/// `__DISABLED_CHAR`, drivers/tty/n_tty.c n_tty_receive_char_canon). It is
+/// never copied to a reader; a read that meets it with no data in front of it
+/// returns 0.
+pub(crate) const EOF_TERM: u8 = 0;
+
 /// Input state guarded by a spinlock.
 ///
 /// One ring plus absolute counters implements both canonical and raw mode:
@@ -320,43 +326,65 @@ const TTY_INPUT_BUF: usize = 4096;
 ///   byte is committed on arrival)
 /// - `written` — bytes stored, including the uncommitted canonical line
 ///   currently being edited (ERASE/VKILL retract this tail)
-struct TtyInput {
+/// - `term_bits` — line-terminator marks, one bit per ring slot (the
+///   reference's `read_flags`): the slot holding the terminator that ended a
+///   canonical line ('\n', VEOL, VEOL2, or the VEOF terminator) carries its
+///   bit until the reader has consumed that terminator. In canonical mode a
+///   read stops at the first marked slot.
+pub(crate) struct TtyInput {
     data: [u8; TTY_INPUT_BUF],
     consumed: usize,
     committed: usize,
     written: usize,
-    /// One-shot EOF (VEOF on an empty line): the NEXT read returns 0 once.
-    eof_pending: bool,
+    term_bits: [u64; TTY_INPUT_BUF / 64],
 }
 
 impl TtyInput {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             data: [0; TTY_INPUT_BUF],
             consumed: 0,
             committed: 0,
             written: 0,
-            eof_pending: false,
+            term_bits: [0; TTY_INPUT_BUF / 64],
         }
     }
 
     /// Append a byte to the uncommitted tail. false = ring full.
-    fn push(&mut self, c: u8) -> bool {
+    pub(crate) fn push(&mut self, c: u8) -> bool {
         if self.written - self.consumed >= TTY_INPUT_BUF {
             return false;
         }
-        self.data[self.written % TTY_INPUT_BUF] = c;
+        let slot = self.written % TTY_INPUT_BUF;
+        self.data[slot] = c;
+        // The slot is reused: a terminator mark left by an earlier line
+        // must not turn this byte into a line end.
+        self.term_bits[slot / 64] &= !(1u64 << (slot % 64));
         self.written += 1;
         true
     }
 
-    /// Canonical line currently being edited (not yet readable).
-    fn uncommitted_len(&self) -> usize {
-        self.written - self.committed
+    /// Append a line terminator and commit the line (the reference's
+    /// n_tty_receive_handle_newline: the terminator is queued, marked, and
+    /// the canonical head advances past it). false = ring full, nothing
+    /// stored.
+    pub(crate) fn push_terminator(&mut self, c: u8) -> bool {
+        if !self.push(c) {
+            return false;
+        }
+        let slot = (self.written - 1) % TTY_INPUT_BUF;
+        self.term_bits[slot / 64] |= 1u64 << (slot % 64);
+        self.committed = self.written;
+        true
+    }
+
+    pub(crate) fn is_terminator(&self, pos: usize) -> bool {
+        let slot = pos % TTY_INPUT_BUF;
+        self.term_bits[slot / 64] & (1u64 << (slot % 64)) != 0
     }
 
     /// ERASE: retract one uncommitted byte. true if a byte was erased.
-    fn erase_last(&mut self) -> bool {
+    pub(crate) fn erase_last(&mut self) -> bool {
         if self.written > self.committed {
             self.written -= 1;
             true
@@ -366,45 +394,67 @@ impl TtyInput {
     }
 
     /// VKILL: retract the whole uncommitted line.
-    fn kill_line(&mut self) {
+    pub(crate) fn kill_line(&mut self) {
         self.written = self.committed;
     }
 
-    /// Commit the uncommitted line (terminator / VEOF / ring pressure).
-    fn commit(&mut self) {
+    /// Commit the uncommitted line without a terminator (ring pressure).
+    pub(crate) fn commit(&mut self) {
         self.committed = self.written;
     }
 
-    fn set_eof(&mut self) {
-        self.eof_pending = true;
+    /// Drop everything, including marks (TCSETSF discipline flush).
+    pub(crate) fn flush(&mut self) {
+        self.consumed = self.written;
+        self.committed = self.written;
+        self.term_bits = [0; TTY_INPUT_BUF / 64];
     }
 
-    /// Bytes available to the reader right now.
-    fn readable_len(&self) -> usize {
+    /// Bytes available to the reader right now (terminators included).
+    pub(crate) fn readable_len(&self) -> usize {
         self.committed - self.consumed
     }
 
     /// Consume readable bytes into `buf`. In canonical mode a read returns
-    /// at most one line (up to and including the first newline).
-    fn read(&mut self, buf: &mut [u8], canon: bool) -> usize {
+    /// at most one line: everything up to and including the first marked
+    /// terminator (canon_copy_from_read_buf), except that the VEOF
+    /// terminator is not copied. The second field is true when the line was
+    /// a bare VEOF, i.e. the caller reports end of file (a read of 0).
+    /// `buf` shorter than the line returns the line's leading bytes and the
+    /// rest stays queued.
+    pub(crate) fn read(&mut self, buf: &mut [u8], canon: bool) -> (usize, bool) {
         let avail = self.readable_len();
         if avail == 0 {
-            return 0;
+            return (0, false);
         }
         let mut n = avail.min(buf.len());
+        let mut eol = None;
         if canon {
             for i in 0..n {
-                if self.data[(self.consumed + i) % TTY_INPUT_BUF] == b'\n' {
-                    n = i + 1;
+                if self.is_terminator(self.consumed + i) {
+                    eol = Some(i);
                     break;
                 }
             }
         }
+        let eof = match eol {
+            Some(i) => {
+                let slot = (self.consumed + i) % TTY_INPUT_BUF;
+                let is_eof = self.data[slot] == EOF_TERM;
+                self.term_bits[slot / 64] &= !(1u64 << (slot % 64));
+                n = if is_eof { i } else { i + 1 };
+                is_eof && i == 0
+            }
+            None => false,
+        };
         for i in 0..n {
             buf[i] = self.data[(self.consumed + i) % TTY_INPUT_BUF];
         }
-        self.consumed += n;
-        n
+        self.consumed += match eol {
+            Some(i) => i + 1, // the terminator is consumed with the line
+            None => n,
+        };
+        (n, eof)
     }
 }
 
@@ -553,19 +603,22 @@ impl TtyDevice {
                 return;
             }
             if c == tio.c_cc[VEOF] && tio.c_cc[VEOF] != VDISABLE {
-                let became_readable = {
-                    let mut inp = self.input.lock_irqsave();
-                    if inp.uncommitted_len() > 0 {
-                        inp.commit(); // deliver the partial line
-                        true
-                    } else {
-                        inp.set_eof(); // empty line → one-shot EOF
-                        false
-                    }
-                };
-                if became_readable {
-                    self.read_waitq.wake_up_all();
+                // The reference (n_tty_receive_char_canon: EOF_CHAR takes
+                // n_tty_receive_handle_newline): VEOF is a line terminator
+                // of its own, queued and marked like '\n', so the line in
+                // front of it (if any) is delivered, and a reader that
+                // meets the terminator with nothing in front of it gets a
+                // read of 0. Because it is queued it keeps its place: a
+                // ^D followed by more input in the same burst still ends
+                // the file before that input, which stays for the next
+                // reader. A ring that is already full cannot take the
+                // terminator; the pending line is committed then (the
+                // ring-pressure rule below) and the ^D is lost.
+                let stored = self.input.lock_irqsave().push_terminator(EOF_TERM);
+                if !stored && canon {
+                    self.input.lock_irqsave().commit();
                 }
+                self.read_waitq.wake_up_all();
                 return;
             }
         }
@@ -591,8 +644,10 @@ impl TtyDevice {
 
         let became_readable = {
             let mut inp = self.input.lock_irqsave();
-            if inp.push(ch) {
-                if terminate || !canon {
+            if terminate {
+                inp.push_terminator(ch)
+            } else if inp.push(ch) {
+                if !canon {
                     inp.commit();
                     true
                 } else {
@@ -648,11 +703,11 @@ impl TtyDevice {
         self.input.lock_irqsave().readable_len()
     }
 
-    /// Reader-relevant readiness: committed data OR a pending one-shot EOF
-    /// (poll must wake a reader that is blocked after a ^D).
+    /// Reader-relevant readiness: committed input. A ^D queues its own
+    /// terminator, so a reader blocked after a ^D is woken and polled like
+    /// any other input.
     pub fn input_poll_ready(&self) -> bool {
-        let inp = self.input.lock_irqsave();
-        inp.readable_len() > 0 || inp.eof_pending
+        self.input.lock_irqsave().readable_len() > 0
     }
 
     /// Read processed input. Canonical mode returns at most one line.
@@ -668,20 +723,14 @@ impl TtyDevice {
             let canon = self.get_termios().canonical();
             let (n, eof) = {
                 let mut inp = self.input.lock_irqsave();
-                let n = inp.read(buf, canon);
-                // Consume the one-shot EOF flag atomically with the empty
-                // read (two racing readers must not both see it).
-                let eof = n == 0 && inp.eof_pending;
-                if eof {
-                    inp.eof_pending = false;
-                }
-                (n, eof)
+                inp.read(buf, canon)
             };
             if n > 0 {
                 return n as isize;
             }
 
-            // Queue empty: one-shot VEOF first, then hangup = persistent EOF.
+            // A bare VEOF terminator: end of file for this one read.
+            // Then hangup = persistent EOF.
             if eof {
                 return 0;
             }
@@ -702,10 +751,7 @@ impl TtyDevice {
             self.read_waitq.prepare_to_wait(current, false, true);
 
             // Re-check AFTER registering (lost-wakeup guard).
-            let has_data = {
-                let inp = self.input.lock_irqsave();
-                inp.readable_len() > 0 || inp.eof_pending
-            };
+            let has_data = self.input.lock_irqsave().readable_len() > 0;
             if has_data || self.hungup.load(Ordering::Acquire) {
                 self.read_waitq.finish_wait(current);
                 crate::sched::dequeue_task(&*current);
@@ -733,10 +779,7 @@ impl TtyDevice {
 
     /// Flush the input queue (TCSETSF discipline flush).
     pub fn flush_input(&self) {
-        let mut inp = self.input.lock_irqsave();
-        inp.consumed = inp.written;
-        inp.committed = inp.written;
-        inp.eof_pending = false;
+        self.input.lock_irqsave().flush();
     }
 
     // ---------------- output ----------------

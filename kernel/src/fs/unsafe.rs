@@ -621,21 +621,6 @@ pub(crate) fn file_privdata_ptr_take(file: &File) -> Option<*mut u8> {
     unsafe { (*file.private_data.get()).take() }
 }
 
-/// INV-FS-KCOPY-1: kernel-side page copies. `kva` is a live, mapped
-/// kernel page (sharedmem/shared-fault backing); the slice side is
-/// caller-valid over the same length. Copies stay within one page per
-/// call (the callers' in-page chunking).
-pub(crate) fn page_copy_to_slice(kva: *const u8, dst: &mut [u8]) {
-    // SAFETY: INV-FS-KCOPY-1.
-    unsafe { core::ptr::copy_nonoverlapping(kva, dst.as_mut_ptr(), dst.len()) }
-}
-
-/// The write twin of [`page_copy_to_slice`] (INV-FS-KCOPY-1).
-pub(crate) fn page_copy_from_slice(kva: *mut u8, src: &[u8]) {
-    // SAFETY: INV-FS-KCOPY-1.
-    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), kva, src.len()) }
-}
-
 /// INV-FS-ZERO-1: byte-fill of a mapped kernel span (device/shared
 /// pages, segment BSS). `dst` mapped+writable over `n` bytes.
 pub(crate) fn fill_bytes(dst: *mut u8, byte: u8, n: usize) {

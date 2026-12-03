@@ -438,12 +438,9 @@ pub fn init_pci_block_devices() -> usize {
                     // bring-up aid — every value is re-derivable from the
                     // PCI capability layout — and it polluted the
                     // structured boot table on every boot.)
-                    let dummy_isr_addr = virtio_dev.common_cfg_bar;
                     match crate::drivers::virtio::queue::VirtQueue::new(queue_max,
                         0,  // queue_index
-                        virtio_dev.get_notify_addr(0),
-                        dummy_isr_addr,
-                        dummy_isr_addr) {
+                        virtio_dev.get_notify_addr(0)) {
                         None => {
                             crate::pr_warn!(
                                 "virtio-blk: queue alloc failed at {:#x} (queue_max {})",
