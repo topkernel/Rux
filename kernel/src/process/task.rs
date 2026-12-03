@@ -73,17 +73,19 @@ impl StackCache {
     /// (the suspected zeroing writer).
     const STACK_CANARY: u64 = 0xCAFE_F00D_DEAD_BEEF;
 
-    fn push(&mut self, stack_bottom: *mut u8) {
+    /// Push a stack to cache.  Returns `true` when the cache is full and
+    /// the caller must release the stack OUTSIDE the STACK_CACHE section —
+    /// P3 (stack-align): a guarded vmap stack's release (unmap + page
+    /// release + slot recycle) takes PTE_MODIFY_LOCK and broadcasts a TLB
+    /// flush IPI, work too heavy for the STACK_CACHE-held region (the same
+    /// discipline that keeps the buddy free outside it below); the caller
+    /// performs the release after the guard drops.
+    fn push(&mut self, stack_bottom: *mut u8) -> bool {
         if self.count >= Self::MAX_CACHED_STACKS {
-            // P3 (stack-align): guarded vmap stacks release through the
-            // arena (unmap + page release + slot recycle) — never through
-            // the slab/heap paths below, whose address spaces are disjoint
-            // from the vmap arena.
             #[cfg(target_arch = "x86_64")]
             {
                 if crate::mm::vmap_stack::is_arena_stack(stack_bottom as usize) {
-                    crate::mm::vmap_stack::free_stack(stack_bottom);
-                    return;
+                    return true;
                 }
             }
             // Leg-17: on x86_64 route through the packed slab (slot map
@@ -96,7 +98,7 @@ impl StackCache {
             #[cfg(target_arch = "x86_64")]
             {
                 if kstack_slab_free(stack_bottom) {
-                    return;
+                    return false;
                 }
             }
             // stack_bottom was allocated by stack_cache_alloc() with the
@@ -104,7 +106,7 @@ impl StackCache {
             let layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16)
                 .unwrap_or_else(|_| Layout::new::<[u8; KERNEL_STACK_SIZE]>());
             crate::process::edges::heap_dealloc(stack_bottom, layout);
-            return;
+            return false;
         }
         // stack_bottom was returned by alloc(); the unused bottom region
         // carries the free-list linkage (INV-PROC-KSTACK-1).
@@ -115,6 +117,7 @@ impl StackCache {
         );
         self.head = entry;
         self.count += 1;
+        false
     }
 }
 
@@ -527,9 +530,19 @@ fn stack_cache_free(stack_bottom: *mut u8) {
             }
         }
     }
-    let mut cache = STACK_CACHE.lock_irqsave();
-    // SAFETY: stack_bottom was allocated by stack_cache_alloc().
-    cache.push(stack_bottom);
+    // P3 (stack-align): release decision made under the lock, the
+    // (possibly slow) vmap release performed OUTSIDE it — see push().
+    let defer_arena_free = {
+        let mut cache = STACK_CACHE.lock_irqsave();
+        // SAFETY: stack_bottom was allocated by stack_cache_alloc().
+        cache.push(stack_bottom)
+    };
+    #[cfg(target_arch = "x86_64")]
+    if defer_arena_free {
+        crate::mm::vmap_stack::free_stack(stack_bottom);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = defer_arena_free;
 }
 
 /// Process state flags (bitmap form)
