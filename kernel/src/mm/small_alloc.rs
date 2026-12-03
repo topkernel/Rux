@@ -355,12 +355,21 @@ struct Magazine {
 static MAGAZINES: crate::sync::percpu::CpuLocal<[Magazine; 8], { crate::config::MAX_CPUS }> =
     crate::sync::percpu::CpuLocal::new([Magazine { buf: [0; MAG_DEPTH], len: 0 }; 8]);
 
-/// r8final forensics: times a magazine row was found with len >
-/// MAG_DEPTH (transient two-CPU entry via a cpu_id()/ti_cpu divergence,
-/// or a wild write into the row) and healed by the bounded drain. Zero
-/// on a healthy boot; every nonzero value names a real divergence event
-/// for the scheduler/wild-write hunt lanes. Printed by census_line().
-static MAG_ALIAS_EVENTS: AtomicUsize = AtomicUsize::new(0);
+/// A per-CPU magazine row found with len past MAG_DEPTH: another CPU
+/// ran this row's fast path at the same time, or a wild write hit the
+/// row. The row's entries are unknown from that point on — the
+/// reference kernel panics on a corrupted per-CPU freelist instead of
+/// draining it. Reports the class and the length, then BUGs.
+fn bug_magazine_depth(ci: usize, len: usize) -> ! {
+    use core::fmt::Write;
+    let mut w = crate::debug::backtrace::ConsoleWriter::new();
+    let _ = write!(
+        w,
+        "BUG: small_alloc magazine past its depth: class={} len={} depth={}\n",
+        ci, len, MAG_DEPTH
+    );
+    crate::bug!()
+}
 
 /// Allocate a small object. Returns null when the layout does not fit
 /// this layer OR the backing page could not be created — the caller
@@ -463,21 +472,13 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
     // irq-off window: ~46M cli/sti pairs per boot on the fast paths
     // alone, a top deferred-PMI (`enable_irq+0x1d`) sample producer.
     //
-    // r8final guard (2026-10-25): runs/gnome-r8final died at t=515s in
-    // "index out of bounds: the len is 16 but the index is 16" here and
-    // in the free() snapshot loop. len > MAG_DEPTH means the row was
-    // entered by two CPUs at once (a transient cpu_id()/ti_cpu divergence
-    // — the R55/R74 scheduler hunt family; every in-tree steer is
-    // gated but residual windows remain), and the racing
-    // check-then-increment pushes both ran with len == 15, leaving len
-    // == 17 with no out-of-bounds write at push time. A pop at 17 would
-    // read buf[16], one past the row. Survive it: skip the fast path
-    // (the locked body still serves), and let free()'s bounded drain
-    // heal the row. Counted + tainted there, once per heal.
     if let Some(ptr) = MAGAZINES
         .with_preempt(|mut row| {
             let mag = &mut row[ci];
-            (mag.len > 0 && mag.len <= MAG_DEPTH).then(|| {
+            if mag.len > MAG_DEPTH {
+                bug_magazine_depth(ci, mag.len);
+            }
+            (mag.len > 0).then(|| {
                 mag.len -= 1;
                 mag.buf[mag.len]
             })
@@ -771,47 +772,17 @@ pub fn free(addr: usize) -> bool {
             // window (the guard ends with the closure — no row pointer
             // survives it), then flush the snapshot and push addr
             // after — the batch flush below empties the row, so the
-            // push always has room.
-            //
-            // r8final guard (2026-10-25): the drain is bounded on BOTH
-            // sides. A row raced to len == MAG_DEPTH+1 (two pushes that
-            // both saw len == 15 — see the alloc() fast-path comment)
-            // would otherwise read buf[MAG_DEPTH] here and panic the
-            // kernel; a wild-written len (any value) would read past
-            // the row outright. Indices >= MAG_DEPTH are fictitious
-            // entries that were never written by any push (a push
-            // would have panicked at its own store first) — dropping
-            // them is always safe, and flush_batch re-validates every
-            // surviving entry against the page header anyway. The heal
-            // is counted and tainted so the divergence is named, not
-            // silently absorbed.
-            if mag.len > 2 * MAG_DEPTH {
-                // A racing double-entry adds single increments past the
-                // cap; anything beyond 2x the depth is a scribble, not a
-                // race product. Draining it one decrement at a time under
-                // IF=0 would stall the CPU for billions of iterations —
-                // drop the row wholesale instead. Up to MAG_DEPTH pending
-                // frees leak (bounded); every surviving entry the row ever
-                // hands out is page-header-validated at flush time.
-                mag.len = 0;
-                MAG_ALIAS_EVENTS.fetch_add(1, Ordering::Relaxed);
-                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+            // push always has room. A length past the depth is a
+            // corrupted row, not a full one.
+            if mag.len > MAG_DEPTH {
+                bug_magazine_depth(ci_guess, mag.len);
             }
             let mut snap: [usize; MAG_DEPTH] = [0; MAG_DEPTH];
             let mut n = 0usize;
-            let mut dropped = 0usize;
-            while mag.len > 0 && n < MAG_DEPTH {
+            while mag.len > 0 {
                 mag.len -= 1;
-                if mag.len < MAG_DEPTH {
-                    snap[n] = mag.buf[mag.len];
-                    n += 1;
-                } else {
-                    dropped += 1;
-                }
-            }
-            if dropped > 0 {
-                MAG_ALIAS_EVENTS.fetch_add(1, Ordering::Relaxed);
-                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                snap[n] = mag.buf[mag.len];
+                n += 1;
             }
             Step::SnapFlush { snap, n }
         })
@@ -1236,12 +1207,6 @@ pub fn census_peek3(ci: usize) {
 pub fn census_line() {
     use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
     taskdump_raw_line(b"SMALLALLOC cls objs-alloc objs-free pages-made pages-reclaimed\n");
-    let alias = MAG_ALIAS_EVENTS.load(Ordering::Relaxed);
-    if alias > 0 {
-        taskdump_raw_line(b" mag-alias-heals=");
-        taskdump_dec(alias as u64);
-        taskdump_raw_line(b"\n");
-    }
     for ci in 0..8 {
         let c = &CACHES[ci];
         let a = c.obj_allocs.load(Ordering::Relaxed);
