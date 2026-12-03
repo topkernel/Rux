@@ -1686,6 +1686,16 @@ pub fn generate_fdinfo(pid: u64, fd: u32) -> Vec<u8> {
     out.push_str(&alloc::format!("flags:\t{:o}\n", file.flags_bits()));
     out.push_str("mnt_id:\t0\n");
 
+    // epoll instances: one tfd/events/data triple per interest (the
+    // reference's ep_show_fdinfo() output, fdinfo(5)).
+    if let Some(rows) = crate::syscall::misc::epoll_fdinfo_rows(&file) {
+        for (fd, events, data) in rows {
+            out.push_str(&alloc::format!("tfd:\t{}\n", fd));
+            out.push_str(&alloc::format!("events:\t{:x}\n", events));
+            out.push_str(&alloc::format!("data:\t{:x}\n", data));
+        }
+    }
+
     // pidfd descriptors (fdinfo(5) + the reference's pidfd_show_fdinfo):
     // the Pid:/NSpid: lines are how userspace verifies a pidfd —
     // systemd's pidfd_get_pid() treats their absence as ENOTTY and

@@ -636,6 +636,34 @@ pub(crate) static EPOLL_OPS: crate::fs::FileOps = crate::fs::FileOps::builder()
     .poll(epoll_file_poll)
     .build();
 
+/// /proc/<pid>/fdinfo/<epfd>: the interest set as (fd, events, data)
+/// rows — the reference's ep_show_fdinfo() content (fs/eventpoll.c),
+/// rendered by procfs as the `tfd:`/`events:`/`data:` triple per
+/// interest. `None` when `file` is not an epoll instance. Interests
+/// whose fd no longer resolves to the registered open file
+/// description are listed too: epoll_wait drops them at its next scan
+/// (the reference unlinks them at close(2) instead), and showing them
+/// here is how that state is told apart from a lost one.
+pub(crate) fn epoll_fdinfo_rows(
+    file: &crate::fs::File,
+) -> Option<alloc::vec::Vec<(i32, u32, u64)>> {
+    let ops = file.get_ops()? as *const crate::fs::FileOps as *const ();
+    if !core::ptr::eq(ops, &EPOLL_OPS as *const _ as *const ()) {
+        return None;
+    }
+    let epoll = edges::boxed_ref(file.private_data_ptr()? as *const EpollFile);
+    let mut rows: alloc::vec::Vec<(i32, u32, u64)> = alloc::vec::Vec::new();
+    let mut entries = epoll.entries.lock();
+    let head = entries.init_once();
+    let mut cur = edges::list_first(head);
+    while cur != head {
+        let entry: &EpollEntry = edges::list_entry(cur);
+        cur = edges::list_next(cur);
+        rows.push((entry.fd, entry.events, entry.data));
+    }
+    Some(rows)
+}
+
 /// D-6 shape-test accessors: expose the (otherwise private) converted
 /// ops tables to the unit-test group `fileops-caps`
 /// (kernel/src/tests/fileops_caps.rs) without widening the runtime API.
@@ -1363,7 +1391,7 @@ fn poll_event_wait_round(
     // wake path forces the caller back to the timed-slice fallback
     // (its readiness must still be re-checked periodically).
     let mut regs: alloc::vec::Vec<PollWaitUnregFn> = alloc::vec::Vec::new();
-    for f in files.iter() {
+    for (fi, f) in files.iter().enumerate() {
         match poll_wait_impls(f) {
             Some((reg, unreg)) => {
                 if !reg(f, task) {
@@ -1373,6 +1401,8 @@ fn poll_event_wait_round(
                     // Restore RUNNING before returning (we never slept; a
                     // racing wake may have enqueued us — undo).
                     task_park_unwind(task);
+                    // WAKE-HUNT (logind epoll wedge): which fd refused the
+                    // registration. Filtered to the hunt's processes.
                     return PollEventWait::NotWired;
                 }
                 regs.push(unreg);
@@ -1383,6 +1413,7 @@ fn poll_event_wait_round(
                 }
                 // See above.
                 task_park_unwind(task);
+                // WAKE-HUNT: same, for the no-wake-path fd class.
                 return PollEventWait::NotWired;
             }
         }
@@ -3850,6 +3881,10 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     Some(t) => t,
                     None => return 0, // no task context: cannot block
                 };
+                // WAKE-HUNT (logind epoll wedge): the task is about to park
+                // on the P3 queue-registration path with these fds watched —
+                // print the interest so a wedge names its exact fd set.
+                // Budgeted diagnostic; removed with the hunt.
                 // Quick readiness re-check inside the wait round. Mirrors
                 // the scan's delivery condition exactly: readiness outside
                 // the interest set (report mask) is not an event, and an
@@ -3956,6 +3991,10 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 my_pid,
             ),
         };
+        // WAKE-HUNT (logind epoll wedge): the P1 slice sleep — which task
+        // parked with a re-check timer, and whether the arm succeeded.
+        // Filtered to the hunt's processes; budgeted diagnostic; removed
+        // with the hunt.
         if timer_id == 0 {
             // Timer pool exhausted: degrade to a single yield rather than
             // sleep forever (nothing else is guaranteed to wake us).
