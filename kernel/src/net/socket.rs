@@ -1945,64 +1945,48 @@ impl SocketTable {
     }
 
     /// W3: wake every VFS socket wrapping the given TCP protocol slot
-    /// (data landed / connection established or aborted).
-    fn wake_tcp_matches(&self, tcp_fd: i32) {
+    /// (data landed / connection established or aborted). Collect under
+    /// the table lock, wake OUTSIDE it (same SocketTable → WQ → GRQ
+    /// deadlock class as collect_tcp).
+    fn collect_tcp_matches(&self, tcp_fd: i32, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) {
         for slot in self.sockets.iter() {
             if let Some(s) = slot {
                 if s.tcp_fd.load(core::sync::atomic::Ordering::Acquire) == tcp_fd {
-                    s.wait_queue.wake_up_all();
-                    // EPOLLET lost-edge fix: the rise must also re-arm
-                    // edge-triggered epoll interests and wake epoll
-                    // sleepers (reference: ep_poll_callback rides every
-                    // sk wake). See the file_id field note.
-                    let fid = s.file_id.load(core::sync::atomic::Ordering::Acquire);
-                    if fid != 0 {
-                        crate::fs::event_notify::epoll_notify_file(fid);
-                    }
+                    out.push(alloc::sync::Arc::clone(s));
                 }
             }
         }
     }
 
     /// W3: wake every VFS socket wrapping the given UDP protocol slot.
-    fn wake_udp_matches(&self, udp_fd: i32) {
-        let mut matched = 0u32;
+    /// W3: collect the UDP sockets wrapping the given protocol slot —
+    /// the wake itself runs OUTSIDE the table lock (same deadlock class
+    /// as collect_tcp).
+    fn collect_udp_matches(&self, udp_fd: i32, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) {
         for slot in self.sockets.iter() {
             if let Some(s) = slot {
                 if s.udp_fd.load(core::sync::atomic::Ordering::Acquire) == udp_fd {
-                    matched += 1;
-                    // net:udp_wake (r13 lat_udp strand hunt): matched =
-                    // how many VFS sockets wrap this protocol slot (0 =
-                    // the wake call found no queue to touch); sleepers =
-                    // the queue's lock-free waiters counter read just
-                    // before the walk (0 = the empty fast path returns
-                    // without waking anything); woken = wake_up_all's
-                    // own count of tasks it transitioned.
-                    let sleepers =
-                        s.wait_queue.has_sleepers() as u32;
-                    let woken = s.wait_queue.wake_up_all();
-                    let fid = s.file_id.load(core::sync::atomic::Ordering::Acquire);
-                    if fid != 0 {
-                        crate::fs::event_notify::epoll_notify_file(fid);
-                    }
-                    crate::trace::trace_net_udp_wake(
-                        udp_fd,
-                        matched,
-                        sleepers,
-                        woken as u32,
-                    );
+                    out.push(alloc::sync::Arc::clone(s));
                 }
             }
         }
     }
 
-    /// W3: wake all TCP-socket waiters (coarse — used by the timer tick,
-    /// whose state transitions span arbitrary slots; waiters re-check).
-    fn wake_all_tcp(&self) {
+    /// W3: collect the TCP sockets for a wake OUTSIDE the table lock.
+    /// The old shape waked INSIDE the table's irqsave critical section:
+    /// wake_up_all takes the queue's own irqsave lock and then drives
+    /// wake_up_process (GRQ) — a SocketTable → WQ → GRQ nesting that
+    /// deadlocked against wake paths taking these locks in other orders
+    /// (the dbg-boot dlspin captures: tcp_timer_tick softirq holder
+    /// frozen at preempt=259 with every other CPU spinning on
+    /// SocketTable). The reference's timer callbacks hold the hash-table
+    /// lock only to ITERATE — sock_hold pins the socket and the wake
+    /// runs after unlock; the Arc clone is this tree's sock_hold.
+    fn collect_tcp(&self, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) {
         for slot in self.sockets.iter() {
             if let Some(s) = slot {
                 if s.sock_type == SocketType::Tcp {
-                    s.wait_queue.wake_up_all();
+                    out.push(alloc::sync::Arc::clone(s));
                 }
             }
         }
@@ -2031,20 +2015,68 @@ pub fn socket_table_lock() -> crate::sync::spinlock::SpinlockIrqGuard<'static, S
 
 /// Wake the wait queue of every VFS socket bound to TCP protocol slot `tcp_fd`.
 pub fn wake_tcp_socket(tcp_fd: i32) {
-    // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we hold the lock.
-    SOCKET_TABLE.lock_irqsave().wake_tcp_matches(tcp_fd)
+    // Collect under the table lock, wake OUTSIDE it (the WQ lock and
+    // epoll_notify_file's shard lock must not nest inside SocketTable's
+    // irqsave lock — the dbg-boot dlspin deadlock class).
+    let socks = {
+        let mut v = alloc::vec::Vec::new();
+        // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we
+        // hold the lock for the collection only.
+        SOCKET_TABLE.lock_irqsave().collect_tcp_matches(tcp_fd, &mut v);
+        v
+    };
+    for s in &socks {
+        s.wait_queue.wake_up_all();
+        // EPOLLET lost-edge fix: the rise must also re-arm
+        // edge-triggered epoll interests and wake epoll
+        // sleepers (reference: ep_poll_callback rides every
+        // sk wake). See the file_id field note.
+        let fid = s.file_id.load(core::sync::atomic::Ordering::Acquire);
+        if fid != 0 {
+            crate::fs::event_notify::epoll_notify_file(fid);
+        }
+    }
 }
 
 /// Wake the wait queue of every VFS socket bound to UDP protocol slot `udp_fd`.
 pub fn wake_udp_socket(udp_fd: i32) {
-    // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we hold the lock.
-    SOCKET_TABLE.lock_irqsave().wake_udp_matches(udp_fd)
+    // Collect under the table lock, wake OUTSIDE it (deadlock class
+    // above). net:udp_wake (r13 lat_udp strand hunt): matched = how
+    // many VFS sockets wrap this protocol slot; sleepers = the queue's
+    // lock-free waiters counter read just before the walk; woken =
+    // wake_up_all's own count of tasks it transitioned.
+    let socks = {
+        let mut v = alloc::vec::Vec::new();
+        // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we
+        // hold the lock for the collection only.
+        SOCKET_TABLE.lock_irqsave().collect_udp_matches(udp_fd, &mut v);
+        v
+    };
+    for (i, s) in socks.iter().enumerate() {
+        let sleepers = s.wait_queue.has_sleepers() as u32;
+        let woken = s.wait_queue.wake_up_all();
+        let fid = s.file_id.load(core::sync::atomic::Ordering::Acquire);
+        if fid != 0 {
+            crate::fs::event_notify::epoll_notify_file(fid);
+        }
+        crate::trace::trace_net_udp_wake(udp_fd, (i + 1) as u32, sleepers, woken as u32);
+    }
 }
 
 /// Wake every TCP socket's wait queue (timer-tick state transitions).
+/// Collect under the table lock, wake OUTSIDE it (see collect_tcp —
+/// the SocketTable → WQ → GRQ nesting deadlocked the dbg boots).
 pub fn wake_all_tcp_sockets() {
-    // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we hold the lock.
-    SOCKET_TABLE.lock_irqsave().wake_all_tcp()
+    let socks = {
+        let mut v = alloc::vec::Vec::new();
+        // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we
+        // hold the lock for the collection only.
+        SOCKET_TABLE.lock_irqsave().collect_tcp(&mut v);
+        v
+    };
+    for s in &socks {
+        s.wait_queue.wake_up_all();
+    }
 }
 
 /// Create socket and return file descriptor
