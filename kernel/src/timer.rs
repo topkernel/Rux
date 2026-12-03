@@ -1156,84 +1156,9 @@ pub fn tick_trap_report(site: &str) {
         ),
     }
 
-    // --- PEERS via IRQ_WORK snapshot probe ---
-    for cpu in 0..crate::config::MAX_CPUS {
-        if cpu == me || !crate::arch::smp::cpu_started(cpu) {
-            continue;
-        }
-        let lapic_id = apic::lapic_id(cpu);
-        if lapic_id == u32::MAX {
-            continue;
-        }
-        let req = crate::arch::ipi::SNAP_REQ[cpu].fetch_add(1, Ordering::AcqRel) + 1;
-        apic::send_ipi(lapic_id, crate::arch::ipi::VECTOR_IRQ_WORK as u8);
-        // Timebase-bounded poll (50 ms nominal): jiffies are dead by
-        // hypothesis, and this CPU must not hang on an unresponsive peer.
-        let deadline = tb_now + crate::config::TIMER_CLOCK_FREQ_HZ / 20;
-        let mut served = false;
-        while crate::drivers::timer::read_time() < deadline {
-            if crate::arch::ipi::SNAP_DONE[cpu].load(Ordering::Acquire) >= req {
-                served = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !served {
-            // The peer did not service the IPI within 50 ms: it is either
-            // stuck with IF=0, halted with no interrupt source, or its
-            // LAPIC is not accepting. Its frozen tickirq counter plus the
-            // timeout is itself the (b)/(d) discrimination; the peer's
-            // OPEN cli segment (syscost model, cross-CPU read) names the
-            // stuck region's opener.
-            crate::println!(
-                "TICKTRAP[{}] peer cpu={} TIMEOUT no-ipi-service tickirq={} tickage_ms={} armseq={} armop={} schedphase={} cli_open={}",
-                site, cpu,
-                WW_TICK_IRQ[cpu].load(Ordering::Relaxed),
-                ww_tick_age_ms(cpu),
-                apic::TIMER_ARM_SEQ[cpu].load(Ordering::Relaxed),
-                apic::TIMER_ARM_OP[cpu].load(Ordering::Relaxed),
-                crate::sched::sched::SCHED_CS_PHASE[cpu].load(Ordering::Relaxed),
-                match crate::debug::syscost::open_cli_segment(cpu) {
-                    Some((file, line, age_raw)) => alloc::format!(
-                        "{}:{} age_ms~{}",
-                        file,
-                        line,
-                        age_raw / (apic::TSC_FREQ.load(Ordering::Relaxed) / 1000).max(1)
-                    ),
-                    None => alloc::string::String::from("-"),
-                },
-            );
-            continue;
-        }
-        let s = apic::LapicTimerSnapshot {
-            lvt: crate::arch::ipi::SNAP_LVT[cpu].load(Ordering::Relaxed),
-            tmict: crate::arch::ipi::SNAP_TMICT[cpu].load(Ordering::Relaxed),
-            tmcct: crate::arch::ipi::SNAP_TMCCT[cpu].load(Ordering::Relaxed),
-            tdcr: 0,
-            svr: crate::arch::ipi::SNAP_SVR[cpu].load(Ordering::Relaxed),
-            tpr: crate::arch::ipi::SNAP_TPR[cpu].load(Ordering::Relaxed),
-            irr7: crate::arch::ipi::SNAP_IRR7[cpu].load(Ordering::Relaxed),
-            isr7: crate::arch::ipi::SNAP_ISR7[cpu].load(Ordering::Relaxed),
-        };
-        let peer_tb = crate::arch::ipi::SNAP_TB[cpu].load(Ordering::Relaxed);
-        crate::println!(
-            "TICKTRAP[{}] peer cpu={} lvt={:#x} tmict={} tmcct={} svr={:#x} tpr={:#x} irr7={:#x} isr7={:#x} verdict={} armseq={} armop={} arm_tb_delta={} arm_deadline={} arm_counts={} tickirq={} tickage_ms={} snap_age_ms={}",
-            site, cpu,
-            s.lvt, s.tmict, s.tmcct, s.svr, s.tpr, s.irr7, s.isr7,
-            apic::tick_trap_adjudicate(&s),
-            crate::arch::ipi::SNAP_ARMSEQ[cpu].load(Ordering::Relaxed),
-            apic::TIMER_ARM_OP[cpu].load(Ordering::Relaxed),
-            crate::drivers::timer::read_time().saturating_sub(apic::TIMER_ARM_TB[cpu].load(Ordering::Relaxed)),
-            apic::TIMER_ARM_DEADLINE[cpu].load(Ordering::Relaxed),
-            apic::TIMER_ARM_COUNTS[cpu].load(Ordering::Relaxed),
-            WW_TICK_IRQ[cpu].load(Ordering::Relaxed),
-            ww_tick_age_ms(cpu),
-            crate::drivers::timer::read_time().saturating_sub(peer_tb) * 1000
-                / crate::config::TIMER_CLOCK_FREQ_HZ,
-        );
-    }
-}
 
+
+}
 #[cfg(not(target_arch = "x86_64"))]
 pub fn tick_trap_report(_site: &str) {}
 

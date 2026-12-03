@@ -481,6 +481,13 @@ pub fn nmi_entry(regs: *mut crate::arch::pt_regs::PtRegs, cpu: usize) {
     // of the current stack - machine-lifetime for the handler's body.
     let frame = crate::debug::forensics_edges::raw_ref(regs);
 
+    // Reference nmi_cpu_backtrace: a backtrace request rides the same
+    // NMI and is serviced BEFORE the watchdog sampling; its registers
+    // are not watchdog data.
+    if crate::debug::nmi_backtrace::nmi_cpu_backtrace(frame, cpu) {
+        return;
+    }
+
     NMI_RECV[cpu].fetch_add(1, Ordering::Relaxed);
 
     if !enabled() {
@@ -630,35 +637,43 @@ fn nmi_splat(
     if frame.user_mode() {
         put_lit(b"    (interrupted in USER mode - no kernel chain)\n");
     } else {
-        let mut fp = frame.rbp;
-        let mut shown = 0usize;
-        while shown < 24 {
-            if fp == 0 || fp % 8 != 0 || fp < 0x8000_0000 {
-                break;
-            }
-            // INV-FOR-2 reads: the caller validated alignment + kernel
-            // canon range; the two frame words are the standard unwind.
-            let ret = crate::debug::forensics_edges::diag_read_qword((fp + 8) as usize);
-            let next = crate::debug::forensics_edges::diag_read_qword(fp as usize);
-            if ret == 0 {
-                break;
-            }
-            put_lit(b"    ");
-            put_hex(ret);
-            putc(b' ');
-            put_sym(ret);
-            putc(b'\n');
-            shown += 1;
-            if next <= fp || next.wrapping_sub(fp) > 0x4000 {
-                break;
-            }
-            fp = next;
-        }
-        if shown == 0 {
-            put_lit(b"    (no frames - wild or torn rbp)\n");
-        }
+        print_frame_chain(frame.rbp);
     }
     put_lit(b"--- hard lockup report end (rate-limited: once per episode) ---\n");
+}
+
+/// The interrupted-context kernel frame-pointer chain walk, shared by
+/// the hardlockup splat and the NMI backtrace (both print the same
+/// "Call Trace" shape from NMI context, reference show_regs parity).
+pub fn print_frame_chain(rbp0: u64) {
+    use crate::debug::hardconsole::{putc, put_hex, put_lit, put_sym};
+    let mut fp = rbp0;
+    let mut shown = 0usize;
+    while shown < 24 {
+        if fp == 0 || fp % 8 != 0 || fp < 0x8000_0000 {
+            break;
+        }
+        // INV-FOR-2 reads: the caller validated alignment + kernel
+        // canon range; the two frame words are the standard unwind.
+        let ret = crate::debug::forensics_edges::diag_read_qword((fp + 8) as usize);
+        let next = crate::debug::forensics_edges::diag_read_qword(fp as usize);
+        if ret == 0 {
+            break;
+        }
+        put_lit(b"    ");
+        put_hex(ret);
+        putc(b' ');
+        put_sym(ret);
+        putc(b'\n');
+        shown += 1;
+        if next <= fp || next.wrapping_sub(fp) > 0x4000 {
+            break;
+        }
+        fp = next;
+    }
+    if shown == 0 {
+        put_lit(b"    (no frames - wild or torn rbp)\n");
+    }
 }
 
 /// 4-hex-digit field (the oops_show_regs CS/SS column width).

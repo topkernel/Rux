@@ -668,7 +668,8 @@ impl RawSpinlock {
                     .is_ok()
             {
                 if let Some(h) = holder_cpu {
-                    let _ = crate::arch::ipi::remote_backtrace(h, "deadlock-holder");
+                    // reference RCU-stall discipline: trigger_single_cpu_backtrace
+                    crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(h);
                 }
             }
         }

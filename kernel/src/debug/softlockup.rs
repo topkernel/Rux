@@ -319,7 +319,7 @@ fn check_inner(regs: Option<&crate::arch::pt_regs::PtRegs>) {
             // stopped servicing interrupts entirely). x86_64 only.
             #[cfg(feature = "x86_64")]
             {
-                crate::arch::ipi::remote_backtrace(cpu, "softlockup");
+                crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(cpu);
             }
 
             // Taint kernel

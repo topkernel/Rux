@@ -2615,7 +2615,8 @@ impl Task {
                                             pc,
                                             cpu
                                         );
-                                        let _ = crate::arch::ipi::remote_backtrace(cpu, "monopolist-w2");
+                                        // reference trigger_single_cpu_backtrace (NMI backtrace)
+                                        crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(cpu);
                                     }
                                 }
                             }

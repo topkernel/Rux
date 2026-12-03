@@ -50,6 +50,11 @@ pub mod hung_task;
 /// sysctl /proc/sys/kernel/nmi_watchdog.
 #[cfg(feature = "x86_64")]
 pub mod hardlockup;
+/// NMI backtrace (x86_64 only, same reason as hardlockup): the
+/// reference nmi_trigger_cpumask_backtrace / trigger_single_cpu_backtrace
+/// / nmi_cpu_backtrace and the sysrq 'l' backend.
+#[cfg(feature = "x86_64")]
+pub mod nmi_backtrace;
 // (round-5: debug/sbi_debug.rs DELETED — the SBI low-level print helpers
 // had zero consumers anywhere in the tree; same dead-hunt-module class
 // as round-4D's hexdump.rs.)

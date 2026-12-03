@@ -3935,23 +3935,17 @@ fn send_signal_with_info_g(pid: u32, info: SigInfo, group: i32) -> Result<(), i3
                     // spinning task samples at different rips; a parked
                     // cpu repeats the same rip) — the discriminator the
                     // single sample could not provide.
+                    // NMI backtrace (reference nmi_trigger_cpumask_backtrace):
+                    // a maskable IPI cannot reach an IF=0 CPU; the NMI class
+                    // can, and each target prints its own interrupted context.
                     let my = crate::arch::cpu_id() as usize;
-                    for c in 0..crate::config::MAX_CPUS.min(4) {
-                        if c != my {
-                            let _ = crate::arch::ipi::remote_backtrace(c, "chbracket");
+                    let mut m = 0u64;
+                    for c in 0..crate::config::MAX_CPUS.min(64) {
+                        if c != my && crate::arch::smp::cpu_started(c) {
+                            m |= 1u64 << c;
                         }
                     }
-                    let j0 = crate::drivers::timer::get_jiffies();
-                    while crate::drivers::timer::get_jiffies().wrapping_sub(j0)
-                        < crate::config::KERNEL_HZ as u64
-                    {
-                        core::hint::spin_loop();
-                    }
-                    for c in 0..crate::config::MAX_CPUS.min(4) {
-                        if c != my {
-                            let _ = crate::arch::ipi::remote_backtrace(c, "chbracket-1s");
-                        }
-                    }
+                    crate::debug::nmi_backtrace::trigger_cpumask_backtrace(m);
                 }
                 // resume-hunt: the bench PAIR freezes together but only
                 // the signal target receives the fatal signal — dump

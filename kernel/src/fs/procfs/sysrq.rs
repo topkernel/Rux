@@ -100,6 +100,19 @@ fn run_command(cmd: u8) {
         }
         // Write the current task list and task information to the console.
         b't' => crate::debug::taskdump::dump_all_tasks("sysrq"),
+        // reference sysrq 'l' — show a backtrace of all active CPUs
+        // (NMI delivery exists only on x86_64 here, same as hardlockup)
+        #[cfg(feature = "x86_64")]
+        b'l' => {
+            let me = crate::arch::cpu_id() as usize;
+            let mut m = 0u64;
+            for c in 0..crate::config::MAX_CPUS.min(64) {
+                if c != me && crate::arch::smp::cpu_started(c) {
+                    m |= 1u64 << c;
+                }
+            }
+            crate::debug::nmi_backtrace::trigger_cpumask_backtrace(m);
+        }
         // Remount all mounted filesystems read-only.
         b'u' => {
             crate::println!("sysrq: remounting read-only is not supported");
