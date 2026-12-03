@@ -73,8 +73,21 @@ impl StackCache {
     /// (the suspected zeroing writer).
     const STACK_CANARY: u64 = 0xCAFE_F00D_DEAD_BEEF;
 
-    fn push(&mut self, stack_bottom: *mut u8) {
+    /// Push a stack to cache.  Returns `true` when the cache is full and
+    /// the caller must release the stack OUTSIDE the STACK_CACHE section —
+    /// P3 (stack-align): a guarded vmap stack's release (unmap + page
+    /// release + slot recycle) takes PTE_MODIFY_LOCK and broadcasts a TLB
+    /// flush IPI, work too heavy for the STACK_CACHE-held region (the same
+    /// discipline that keeps the buddy free outside it below); the caller
+    /// performs the release after the guard drops.
+    fn push(&mut self, stack_bottom: *mut u8) -> bool {
         if self.count >= Self::MAX_CACHED_STACKS {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if crate::mm::vmap_stack::is_arena_stack(stack_bottom as usize) {
+                    return true;
+                }
+            }
             // Leg-17: on x86_64 route through the packed slab (slot map
             // + empty-block reclaim); the plain GlobalAlloc dealloc is
             // the non-slab path (every other arch) and the fallback for
@@ -85,7 +98,7 @@ impl StackCache {
             #[cfg(target_arch = "x86_64")]
             {
                 if kstack_slab_free(stack_bottom) {
-                    return;
+                    return false;
                 }
             }
             // stack_bottom was allocated by stack_cache_alloc() with the
@@ -93,7 +106,7 @@ impl StackCache {
             let layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16)
                 .unwrap_or_else(|_| Layout::new::<[u8; KERNEL_STACK_SIZE]>());
             crate::process::edges::heap_dealloc(stack_bottom, layout);
-            return;
+            return false;
         }
         // stack_bottom was returned by alloc(); the unused bottom region
         // carries the free-list linkage (INV-PROC-KSTACK-1).
@@ -104,6 +117,7 @@ impl StackCache {
         );
         self.head = entry;
         self.count += 1;
+        false
     }
 }
 
@@ -111,6 +125,7 @@ impl StackCache {
 
 /// Global stack cache instance (wrapped in Spinlock, no separate lock needed).
 static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
+
 
 // ===== Leg-17 packed kstack slab — x86_64 ONLY =====
 //
@@ -387,7 +402,16 @@ fn stack_cache_alloc() -> *mut u8 {
     // 128KB is already one perfectly-packed order-5 block.
     #[cfg(target_arch = "x86_64")]
     let bottom = {
-        let mut b = kstack_slab_alloc();
+        // P3 (stack-align): guarded vmap stacks FIRST — each stack gets
+        // its own kernel-VA mapping with an unmapped guard page below, so
+        // overflow faults at the guard instead of writing through into
+        // the adjacent slot (the reference's CONFIG_VMAP_STACK shape,
+        // mm/vmap_stack.rs). The slab/plain paths remain as the pre-init
+        // and exhaustion fallbacks.
+        let mut b = crate::mm::vmap_stack::alloc_stack();
+        if b.is_null() {
+            b = kstack_slab_alloc();
+        }
         if b.is_null() {
             b = plain_kstack_alloc();
         }
@@ -507,9 +531,27 @@ fn stack_cache_free(stack_bottom: *mut u8) {
             }
         }
     }
-    let mut cache = STACK_CACHE.lock_irqsave();
-    // SAFETY: stack_bottom was allocated by stack_cache_alloc().
-    cache.push(stack_bottom);
+    // P3 (stack-align): arena stacks bypass the STACK_CACHE freelist —
+    // they are queued for the kstack-reap kernel thread (mm/vmap_stack.rs),
+    // which performs the release in PROCESS context.  The free path's PTE
+    // section + buddy page release + TLB broadcast are unsafe from this
+    // task-work context (timer softirq, IF=0): spinning there on a lock
+    // held by this cpu's own interrupted fork/reclaim is the silent
+    // self-deadlock class (OH 12-04 captures: DEADLOCK ra=Zone::free_pages,
+    // leaked SOFTIRQ_OFFSET on cpu words, frozen grace periods).  The
+    // queue itself is the zombie delay (a dying task can still execute its
+    // final exit-path bytes on the stack — the reference defers vfree the
+    // same way), bounded by ARENA_EVICT_CAP with leak-on-overflow.
+    #[cfg(target_arch = "x86_64")]
+    if crate::mm::vmap_stack::is_arena_stack(stack_bottom as usize) {
+        crate::mm::vmap_stack::defer_release(stack_bottom);
+        return;
+    }
+    {
+        let mut cache = STACK_CACHE.lock_irqsave();
+        // SAFETY: stack_bottom was allocated by stack_cache_alloc().
+        cache.push(stack_bottom);
+    }
 }
 
 /// Process state flags (bitmap form)
@@ -4013,9 +4055,15 @@ impl Task {
                 use crate::console::putchar;
                 let addr = stack_bottom as usize;
                 let (hs, he) = crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.heap_bounds();
-                let bogus = addr & 0xF != 0
-                    || addr + KERNEL_STACK_SIZE > he
-                    || addr < hs;
+                // P3 (stack-align): guarded vmap stacks live in the vmap
+                // arena (mm/vmap_stack.rs), outside the heap bounds by
+                // construction — accept them explicitly, same as the
+                // static boot stacks are accepted in x86_update_rsp0's
+                // screen. Alignment: arena slots are page-aligned, so the
+                // 16-byte rule holds there too.
+                let arena_ok = crate::mm::vmap_stack::is_arena_stack(addr);
+                let bogus = (addr & 0xF != 0 && !arena_ok)
+                    || (!arena_ok && (addr + KERNEL_STACK_SIZE > he || addr < hs));
                 if bogus {
                     const MSG: &[u8] = b"stackfree: BOGUS bottom=0x";
                     for &b in MSG { putchar(b); }

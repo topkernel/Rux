@@ -1622,61 +1622,17 @@ pub mod riscv64 {
         use core::sync::atomic::{AtomicU32, Ordering};
         use crate::arch::riscv64::smp::*;
 
-        // INV-ARCH-SMP-13 (collected 2026-11-27 from riscv64/smp.rs): verbatim body; callers use the safe
-        // wrapper at the original path — obligations unchanged.
+        // The riscv64 per-CPU interrupt stacks are REMOVED (stack-align lane,
+        // 2026-12-03): the reference kernel's riscv64 has no separate
+        // interrupt stack — IRQs run on the interrupted task's kernel stack.
+        // Former members: get_per_cpu_intr_stack_top (INV-ARCH-SMP-13, no
+        // remaining callers), init_per_cpu_intr_stacks (INV-ARCH-SMP-14,
+        // wrote __per_cpu_intr_stacks_base — the assembly indirection is
+        // deleted with the stack), PER_CPU_INTR_STACKS (INV-ARCH-SMP-15,
+        // 16 KiB x MAX_CPUS of .bss). init_per_cpu_intr_stacks survives at
+        // the riscv64::smp wrapper as a documented no-op (boot-sequence
+        // interface parity with x86_64/aarch64).
 
-        /// Get current CPU's interrupt stack top address
-        #[no_mangle]
-        #[inline(never)]
-        pub extern "C" fn get_per_cpu_intr_stack_top() -> usize  {
-
-            let cpu = cpu_id();
-            if cpu < MAX_CPUS {
-                // SAFETY: PER_CPU_INTR_STACKS is a static array of size MAX_CPUS, indexed by
-                // a bounds-checked cpu_id. Each stack is INTR_STACK_SIZE bytes; adding that
-                // gives the stack top. Only the owning CPU accesses its own stack.
-                {
-                    let stack_base = unsafe { PER_CPU_INTR_STACKS[cpu].as_ptr() as usize };
-                    stack_base + INTR_STACK_SIZE
-                }
-            } else {
-                // Fallback to CPU 0 stack if CPU ID is invalid
-                // SAFETY: PER_CPU_INTR_STACKS[0] always exists (MAX_CPUS >= 1).
-                {
-                    let stack_base = unsafe { PER_CPU_INTR_STACKS[0].as_ptr() as usize };
-                    stack_base + INTR_STACK_SIZE
-                }
-            }
-        }
-
-        // INV-ARCH-SMP-14 (collected 2026-11-27 from riscv64/smp.rs): verbatim body; callers use the safe
-        // wrapper at the original path — obligations unchanged.
-
-        /// Initialize per-CPU interrupt stack base pointer for assembly code
-        /// This must be called early in boot before any traps occur
-        pub fn init_per_cpu_intr_stacks()  {
-
-            // SAFETY: __per_cpu_intr_stacks_base is a mutable global defined in boot.S.
-            // Only called once during early boot before any traps occur, so no races.
-
-                // Set the assembly variable to point to our stack array
-                extern "C" {
-                    static mut __per_cpu_intr_stacks_base: usize;
-                }
-                unsafe {
-                __per_cpu_intr_stacks_base = PER_CPU_INTR_STACKS.as_ptr() as usize;
-                }
-
-        }
-
-        // INV-ARCH-SMP-15 (collected 2026-11-27): static/const moved verbatim from riscv64/smp.rs
-
-        /// Per-CPU interrupt stacks
-        /// Each CPU has its own dedicated interrupt stack to avoid races
-        /// Uses AlignedStack wrapper to ensure 16-byte alignment for proper PtRegs access
-        #[link_section = ".bss"]
-        #[used]
-        pub static mut PER_CPU_INTR_STACKS: [AlignedStack; MAX_CPUS] = [const { AlignedStack([0u8; INTR_STACK_SIZE]) }; MAX_CPUS];
         // INV-ARCH-SMP-16 (collected 2026-11-27 from riscv64/smp.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 
@@ -10809,7 +10765,14 @@ pub mod x86_64 {
                 // STACKFREE-LIVE-RSP0). Accept the boot-stack range explicitly.
                 let (bs_lo, bs_hi) = crate::arch::x86_64::smp::ap_boot_stacks_range();
                 let static_boot_stack = (top as usize) >= bs_lo && (top as usize) < bs_hi;
-                if !static_boot_stack || top & 0xF != 0 {
+                // P3 (stack-align): guarded vmap stacks (mm/vmap_stack.rs)
+                // live in the kernel-VA arena — outside the heap bounds by
+                // construction, a legitimate rsp0 class alongside the boot
+                // stacks. Arena tops are page-aligned, so the alignment
+                // rule holds.
+                let (va_lo, va_hi) = crate::mm::vmap_stack::arena_range();
+                let vmap_stack_top = (top as usize) >= va_lo && (top as usize) < va_hi;
+                if !(static_boot_stack || vmap_stack_top) || top & 0xF != 0 {
                     // Raw-uart bounded report (the old print was putchar_no_lock —
                     // blind on release builds; the campaign's sixth blind printer):
                     // a genuinely out-of-range top is corruption-class evidence.
@@ -15084,6 +15047,319 @@ pub mod x86_64 {
                         // hardlockup's STRAY counter + nmiwd report pass.
 
                         LOCAL_TIMER => {
+                            // run_sysvec_on_irqstack_cond shape: the whole
+                            // tick service (event record, census stamps,
+                            // irq_enter/EOI/handle_timer_tick/irq_exit) runs
+                            // on the hardirq stack via the cond wrapper; the
+                            // idtentry-exit pieces (kernel preemption hook)
+                            // stay on the interrupted stack below.
+                            run_irq_on_irqstack_cond(irq_arm_local_timer, regs, cpu_id, vector);
+irq_exit_maybe_preempt_kernel(regs_ref);
+                        }
+
+
+                        v if (crate::arch::ipi::IPI_FIRST..=crate::arch::ipi::IPI_LAST)
+                            .contains(&v) =>
+                        {
+                            // run_sysvec_on_irqstack_cond shape: enter/dispatch/
+                            // exit on the hardirq stack (cond wrapper below);
+                            // the idtentry-exit pieces stay on the task stack.
+                            run_irq_on_irqstack_cond(irq_arm_ipi, regs, cpu_id, v);
+                            irq_exit_maybe_preempt_kernel(regs_ref);
+                            // tick_nohz_irq_exit: the kick (a dep 0->1 transition)
+                            // re-evaluates the tick stop decision here.
+                            crate::timer::nohz::tick_nohz_irq_exit();
+                        }
+
+                        // virtio-blk MSI-X completion vector (DIO-CONC, x86_64):
+                        // the posted-MSI delivery replaces the PIC-INTx + ISR-read
+                        // + Block-softirq chain. EOI first, same discipline as the
+                        // timer and IPI arms: the wake below can switch tasks.
+                        //
+                        // RT-plan R5: under forced threading (irqthread=1) the
+                        // walker no longer runs inline — the top half only wakes
+                        // the per-vector SCHED_FIFO 50 kthread ("irq/129-blk"),
+                        // which runs msix_blk_isr preemptibly (the reference's
+                        // threadirqs shape; mainline keeps the inline hardirq
+                        // walker, which is what the else-branch preserves). MSI
+                        // is edge-delivered: a completion arriving while the
+                        // thread runs posts a fresh vector and re-pends; the
+                        // pending flag coalesces and the walker drains the whole
+                        // used ring, so nothing is lost.
+                        v if v == crate::drivers::virtio::MSIX_BLK_VECTOR as u64 => {
+                            run_irq_on_irqstack_cond(irq_arm_blk_msix, regs, cpu_id, v);
+                            irq_exit_maybe_preempt_kernel(regs_ref);
+                        }
+
+                        vec::IRQ0 => {
+                            run_irq_on_irqstack_cond(irq_arm_pic_timer, regs, cpu_id, vector);
+                            irq_exit_maybe_preempt_kernel(regs_ref);
+                        }
+
+                        v if v > vec::IRQ0 && v <= vec::IRQ_LAST => {
+                            run_irq_on_irqstack_cond(irq_arm_pic_ext, regs, cpu_id, v);
+                        }
+
+                        _ => handle_unknown_exception(regs_ref, vector),
+                    }
+                }
+
+                // Restore previous PtRegs pointer (handles nested interrupt
+                // case; syscalls never stored, so they never restore)
+                if !syscall_vec {
+                    CURRENT_PT_REGS[cpu_id].store(prev_pt_regs, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+
+            // Leak-origin tripwire (rux:leakhunt (retired dfx=leakhunt)): this frame returns to
+            // userspace, so the task's preempt_count must be exactly 0 (no
+            // in-flight IRQ, every syscall-path guard dropped). A nonzero count
+            // here is a leaked PREEMPT_OFFSET caught at the earliest possible
+            // moment. (Coroutine note: after an in-handler schedule() this tail
+            // runs in the incoming task's own frozen frame with its own regs, so
+            // the check validates whichever task actually returns to user.)
+            if frame.user_mode() {
+                // Return-to-user quiescent state (rcu.rs; see the riscv64 twin).
+                crate::sync::rcu::rcu_note_context_switch();
+                // USER-RETURN COUNT REPAIR: the count must be exactly 0 here
+                // (no in-flight IRQ, every syscall-path guard dropped) —
+                // zero stranded phantom bits before the sret (see
+                // preempt.rs check_user_return).
+                crate::interrupt::preempt::check_user_return();
+            }
+        }
+
+        
+        // INV-ARCH-TRAP-78 (stack-align lane, 2026-12-03): the per-CPU
+        // hardirq-stack switch — `call_on_stack` / `call_on_irqstack` /
+        // `run_irq_on_irqstack_cond` ported from the reference
+        // arch/x86/include/asm/irq_stack.h + arch/x86/kernel/irq_64.c.
+        // Structural mapping (recorded for review):
+        //   reference                              Rux
+        //   asm_common_interrupt (frame on the     TRAP_STUB (frame on the
+        //   interrupted stack, entry asm only)     interrupted stack, entry asm
+        //                                          unchanged — trap.S untouched)
+        //   irqentry_enter (interrupted stack)     trap_handler prelude: GS checks,
+        //                                          SCRIBBLE2 guard, SavedFrame
+        //                                          formation, CURRENT_PT_REGS save
+        //   run_irq_on_irqstack_cond covering      run_irq_on_irqstack_cond covering
+        //   irq_enter_rcu + handler + irq_exit_rcu  preempt::irq_enter + handler +
+        //   (all on the hardirq stack)             preempt::irq_exit (all on the
+        //                                          hardirq stack) — one wrapper per
+        //                                          dispatch arm (LOCAL_TIMER, IPI,
+        //                                          MSIX-blk, PIC timer, PIC device)
+        //   irqentry_exit (interrupted stack)      trap_handler tail + trap_exit:
+        //                                          irq_exit_maybe_preempt_kernel,
+        //                                          tick_nohz_irq_exit, user-return
+        //                                          checks stay on the interrupted
+        //                                          stack
+        // The reference places the switch INSIDE the C entry function via the
+        // inline-asm macro (asm_common_interrupt only builds the frame and
+        // calls common_interrupt), so the Rux equivalent is this Rust-side
+        // wrapper with inline asm — not an edit of trap.S. Hardware semantics
+        // preserved: a user-origin frame is pushed by the CPU at TSS.rsp0
+        // (victim kernel stack) before any switch; the switch moves only the
+        // C execution; the exit restores RSP to the frame before the stub's
+        // register pops/iretq; kernel-origin frames stay where they are and
+        // get the same cond-switch; a trap inside an IRQ handler does NOT
+        // switch stacks (exceptions keep the plain stub path).
+
+        /// `call_on_stack` (irq_stack.h port) for the three-argument handler
+        /// shape (regs, cpu, vector — the stub ABI).  Same instruction
+        /// sequence as the reference macro:
+        ///   movq %rsp, (%r11)   1. park the interrupted RSP at the top of
+        ///                       the irq stack (unwinder back-link)
+        ///   movq %r11, %rsp     2. switch to the irq stack
+        ///   call *%r10          3. invoke the handler
+        ///   popq %rsp           4. restore the interrupted RSP
+        /// %r11 holds the top-of-stack slot (PER_CPU.hardirq_stack_ptr =
+        /// base + IRQ_STACK_SIZE - 8); the callee's frames grow below it and
+        /// never overwrite the parked pointer.  Clobbers are the full
+        /// caller-saved set (the callee is arbitrary Rust code); memory and
+        /// flags clobbered by default.  The soft-float target never emits
+        /// aligned-SIMD spills, so the reference's one-time entry alignment
+        /// property (callee entered with rsp % 16 == 0) is tolerated exactly
+        /// as the reference tolerates it.
+        ///
+        /// SAFETY: RSP leaves and re-enters the current stack around a plain
+        /// call; the parked pointer lives in the irq stack's last qword, the
+        /// callee cannot reach above it.  Callers must hold the hardirq-stack
+        /// inuse flag (interrupt gate closed), or run from task context with
+        /// IRQs interruptible-safe (do_softirq_own_stack path).
+        pub fn call_on_irqstack_3(f: fn(*mut PtRegs, usize, u64), regs: *mut PtRegs, cpu_id: usize, vector: u64)  {
+
+            let mut tos = crate::arch::x86_64::smp::PER_CPU[cpu_id]
+                .hardirq_stack_ptr
+                .load(core::sync::atomic::Ordering::Relaxed) as usize;
+            let mut fp = f as usize;
+            let mut a0 = regs as usize;
+            let mut a1 = cpu_id as u64;
+            let mut a2 = vector as u64;
+            // SAFETY: the four-instruction stack switch documented above;
+            // every register clobber the callee can produce is declared.
+            unsafe {
+                core::arch::asm!(
+                    "mov [r11], rsp",
+                    "mov rsp, r11",
+                    "call r10",
+                    "pop rsp",
+                    inlateout("r11") tos,
+                    inlateout("r10") fp,
+                    inlateout("rdi") a0,
+                    inlateout("rsi") a1,
+                    inlateout("rdx") a2,
+                    out("rax") _,
+                    out("rcx") _,
+                    out("r8") _,
+                    out("r9") _,
+                );
+            }
+        }
+
+        /// `run_irq_on_irqstack_cond` / `run_sysvec_on_irqstack_cond`
+        /// (irq_stack.h port): run `f` on this CPU's hardirq stack unless
+        /// (a) the entry came from user mode — the victim kernel stack is
+        /// empty at TSS.rsp0, so running in place is free — or (b) the
+        /// hardirq stack is already in use on this CPU (nested IRQ entry:
+        /// run in place like the reference's hardirq_stack_inuse arm).
+        /// The inuse flag is marked before and unmarked after the switch,
+        /// with the interrupt gate closed for the whole window (the stubs
+        /// run through interrupt gates; NMI does not consult this flag).
+        pub fn run_irq_on_irqstack_cond(
+            f: fn(*mut PtRegs, usize, u64),
+            regs: *mut PtRegs,
+            cpu_id: usize,
+            vector: u64,
+        )  {
+            let cpu = if cpu_id < crate::config::MAX_CPUS {
+                cpu_id
+            } else {
+                // Unreachable through the stubs (trap_handler parks a CPU
+                // whose GS does not decode a real cpu id); run in place.
+                f(regs, cpu_id, vector);
+                return;
+            };
+            let user_entry = { unsafe { ((*regs).cs & 3) != 0 } };
+            let inuse = crate::arch::x86_64::smp::PER_CPU[cpu]
+                .hardirq_stack_inuse
+                .load(core::sync::atomic::Ordering::Relaxed);
+            if user_entry || inuse {
+                f(regs, cpu_id, vector);
+            } else {
+                crate::arch::x86_64::smp::PER_CPU[cpu]
+                    .hardirq_stack_inuse
+                    .store(true, core::sync::atomic::Ordering::Release);
+                call_on_irqstack_3(f, regs, cpu_id, vector);
+                crate::arch::x86_64::smp::PER_CPU[cpu]
+                    .hardirq_stack_inuse
+                    .store(false, core::sync::atomic::Ordering::Release);
+            }
+        }
+
+        // INV-ARCH-TRAP-79 (stack-align lane, 2026-12-03): do_softirq_own_stack
+        // — the reference's CONFIG_SOFTIRQ_ON_OWN_STACK shape
+        // (arch/x86/include/asm/irq_stack.h: mark hardirq_stack_inuse, call
+        // call_on_irqstack(__do_softirq), unmark).  The old Rux inline-asm
+        // switch here was removed over a ra-clobber bug; this rebuild uses the
+        // same audited switch primitive as the IRQ arms (full caller-saved
+        // clobber list, return value carried in rax).
+
+        /// `call_on_stack` for the zero-argument __do_softirq shape, with the
+        /// bool return (overflow — pending softirqs remain) carried back in
+        /// rax.  Instruction sequence identical to [`call_on_irqstack_3`].
+        ///
+        /// SAFETY: same stack-switch contract as call_on_irqstack_3.
+        pub fn call_on_softirq_own_stack(cpu: usize) -> bool  {
+
+            let mut tos = crate::arch::x86_64::smp::PER_CPU[cpu]
+                .hardirq_stack_ptr
+                .load(core::sync::atomic::Ordering::Relaxed) as usize;
+            let mut fp = crate::interrupt::softirq::__do_softirq as usize;
+            let mut ret: usize = 0;
+            // SAFETY: the four-instruction stack switch (see
+            // call_on_irqstack_3); rax returns __do_softirq's overflow flag.
+            unsafe {
+                core::arch::asm!(
+                    "mov [r11], rsp",
+                    "mov rsp, r11",
+                    "call r10",
+                    "pop rsp",
+                    inlateout("r11") tos,
+                    inlateout("r10") fp,
+                    inlateout("rax") ret,
+                    out("rcx") _,
+                    out("rdx") _,
+                    out("rsi") _,
+                    out("rdi") _,
+                    out("r8") _,
+                    out("r9") _,
+                );
+            }
+            ret != 0
+        }
+
+        /// `do_softirq_own_stack` (irq_stack.h CONFIG_SOFTIRQ_ON_OWN_STACK
+        /// port): run __do_softirq on THIS CPU's hardirq stack with the inuse
+        /// flag marked, so a device IRQ arriving mid-softirq (IF re-enabled
+        /// inside handlers) runs in place on the interrupted stack instead of
+        /// double-switching.  The reference notes the stack "cannot be in use
+        /// here" from its task-context call sites; Rux additionally reaches
+        /// this path from the irq-exit window when the interrupted context did
+        /// NOT switch stacks (user-origin entry on the empty kernel stack) —
+        /// the flag is unset there, so the switch is the intended one.  When
+        /// irq_exit DOES run on the hardirq stack (switched entry), the
+        /// softirq layer takes the in_irq()/in-use inline branch instead and
+        /// this function is not reached (the reference's
+        /// HAVE_IRQ_EXIT_ON_IRQ_STACK arm).
+        pub fn do_softirq_own_stack() -> bool  {
+
+            let cpu = crate::arch::cpu_id() as usize;
+            if cpu >= crate::config::MAX_CPUS {
+                return crate::interrupt::softirq::__do_softirq();
+            }
+            let ptr = crate::arch::x86_64::smp::PER_CPU[cpu]
+                .hardirq_stack_ptr
+                .load(core::sync::atomic::Ordering::Relaxed);
+            if ptr == 0 {
+                // Slot not yet initialized (pre-init window); run in place.
+                return crate::interrupt::softirq::__do_softirq();
+            }
+            crate::arch::x86_64::smp::PER_CPU[cpu]
+                .hardirq_stack_inuse
+                .store(true, core::sync::atomic::Ordering::Release);
+            let overflow = call_on_softirq_own_stack(cpu);
+            crate::arch::x86_64::smp::PER_CPU[cpu]
+                .hardirq_stack_inuse
+                .store(false, core::sync::atomic::Ordering::Release);
+            overflow
+        }
+
+        /// Read this CPU's hardirq-stack-inuse flag (the reference's
+        /// pcpu_hot.hardirq_stack_inuse).  The softirq layer ORs it into its
+        /// on-stack check: while a switched IRQ handler is running, softirq
+        /// dispatch at that window's irq_exit must run INLINE on the irq stack
+        /// (the reference's HAVE_IRQ_EXIT_ON_IRQ_STACK arm) — switching onto
+        /// the same stack again would overwrite the parked interrupted-RSP
+        /// slot of the outer switch.
+        pub fn hardirq_stack_in_use() -> bool  {
+
+            let cpu = crate::arch::cpu_id() as usize;
+            cpu < crate::config::MAX_CPUS
+                && crate::arch::x86_64::smp::PER_CPU[cpu]
+                    .hardirq_stack_inuse
+                    .load(core::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// LOCAL_TIMER arm body — moved verbatim out of the trap_handler
+        /// match when the hardirq-stack switch landed (only the trailing
+        /// irq_exit_maybe_preempt_kernel stayed in the arm, on the
+        /// interrupted stack, mirroring idtentry_exit).
+        fn irq_arm_local_timer(regs: *mut PtRegs, cpu_id: usize, _vector: u64)  {
+
+            // SAFETY: the stub passes the live frame pointer (the same
+            // adoption proof as trap_handler's SavedFrame::from_trap);
+            // the runner owns it for its body duration.
+            let regs_ref = { unsafe { &mut *regs } };
                             // Fleet s2 session-6 discriminator, x86_64 twin: the
                             // interrupted task's OWN preempt_count at tick entry,
                             // before irq_enter books the tick's HARDIRQ_OFFSET.
@@ -15163,6 +15439,7 @@ pub mod x86_64 {
                                                     cpu_id,
                                                     regs_ref.rip
                                                 );
+                                                // reference trigger_single_cpu_backtrace (NMI backtrace)
                                                 crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(
                                                     cpu_id as usize,
                                                 );
@@ -15270,91 +15547,54 @@ pub mod x86_64 {
                             crate::drivers::intc::apic::eoi();
                             handle_timer_tick(regs_ref, cpu_id);
                             crate::interrupt::preempt::irq_exit();
-                            irq_exit_maybe_preempt_kernel(regs_ref);
-                        }
+        }
 
-                        v if (crate::arch::ipi::IPI_FIRST..=crate::arch::ipi::IPI_LAST)
-                            .contains(&v) =>
-                        {
-                            crate::interrupt::preempt::irq_enter();
-                            crate::drivers::intc::apic::eoi();
-                            crate::arch::ipi::handle_ipi_vector(v, regs_ref);
-                            crate::interrupt::preempt::irq_exit();
-                            irq_exit_maybe_preempt_kernel(regs_ref);
-                            // tick_nohz_irq_exit: the kick (a dep 0->1 transition)
-                            // re-evaluates the tick stop decision here.
-                            crate::timer::nohz::tick_nohz_irq_exit();
-                        }
+        /// IPI arm body (vectors IPI_FIRST..=IPI_LAST) — verbatim move.
+        fn irq_arm_ipi(regs: *mut PtRegs, _cpu_id: usize, vector: u64)  {
 
-                        // virtio-blk MSI-X completion vector (DIO-CONC, x86_64):
-                        // the posted-MSI delivery replaces the PIC-INTx + ISR-read
-                        // + Block-softirq chain. EOI first, same discipline as the
-                        // timer and IPI arms: the wake below can switch tasks.
-                        //
-                        // RT-plan R5: under forced threading (irqthread=1) the
-                        // walker no longer runs inline — the top half only wakes
-                        // the per-vector SCHED_FIFO 50 kthread ("irq/129-blk"),
-                        // which runs msix_blk_isr preemptibly (the reference's
-                        // threadirqs shape; mainline keeps the inline hardirq
-                        // walker, which is what the else-branch preserves). MSI
-                        // is edge-delivered: a completion arriving while the
-                        // thread runs posts a fresh vector and re-pends; the
-                        // pending flag coalesces and the walker drains the whole
-                        // used ring, so nothing is lost.
-                        v if v == crate::drivers::virtio::MSIX_BLK_VECTOR as u64 => {
-                            crate::interrupt::preempt::irq_enter();
-                            crate::drivers::intc::apic::eoi();
-                            if !crate::interrupt::irqdesc::force_threaded()
-                                || !BLK_MSIX_IRQ_THREAD.wake()
-                            {
-                                // Unthreaded, or the spawn race (vector live
-                                // before the thread): run the walker inline.
-                                crate::drivers::virtio::msix_blk_isr();
-                            }
-                            crate::interrupt::preempt::irq_exit();
-                            irq_exit_maybe_preempt_kernel(regs_ref);
-                        }
+            // SAFETY: the stub passes the live frame pointer (the same
+            // adoption proof as trap_handler's SavedFrame::from_trap);
+            // the runner owns it for its body duration.
+            let regs_ref = { unsafe { &mut *regs } };
+            crate::interrupt::preempt::irq_enter();
+            crate::drivers::intc::apic::eoi();
+            crate::arch::ipi::handle_ipi_vector(vector, regs_ref);
+            crate::interrupt::preempt::irq_exit();
+        }
 
-                        vec::IRQ0 => {
-                            crate::interrupt::preempt::irq_enter();
-                            handle_timer_interrupt(regs_ref, cpu_id);
-                            crate::interrupt::preempt::irq_exit();
-                            irq_exit_maybe_preempt_kernel(regs_ref);
-                        }
+        /// virtio-blk MSI-X completion arm body (vector 129) — verbatim move.
+        fn irq_arm_blk_msix(regs: *mut PtRegs, _cpu_id: usize, _vector: u64)  {
 
-                        v if v > vec::IRQ0 && v <= vec::IRQ_LAST => {
-                            crate::interrupt::preempt::irq_enter();
-                            handle_external_interrupt(v);
-                            crate::interrupt::preempt::irq_exit();
-                        }
-
-                        _ => handle_unknown_exception(regs_ref, vector),
-                    }
-                }
-
-                // Restore previous PtRegs pointer (handles nested interrupt
-                // case; syscalls never stored, so they never restore)
-                if !syscall_vec {
-                    CURRENT_PT_REGS[cpu_id].store(prev_pt_regs, core::sync::atomic::Ordering::Relaxed);
-                }
+            crate::interrupt::preempt::irq_enter();
+            crate::drivers::intc::apic::eoi();
+            if !crate::interrupt::irqdesc::force_threaded()
+                || !BLK_MSIX_IRQ_THREAD.wake()
+            {
+                // Unthreaded, or the spawn race (vector live
+                // before the thread): run the walker inline.
+                crate::drivers::virtio::msix_blk_isr();
             }
+            crate::interrupt::preempt::irq_exit();
+        }
 
-            // Leak-origin tripwire (rux:leakhunt (retired dfx=leakhunt)): this frame returns to
-            // userspace, so the task's preempt_count must be exactly 0 (no
-            // in-flight IRQ, every syscall-path guard dropped). A nonzero count
-            // here is a leaked PREEMPT_OFFSET caught at the earliest possible
-            // moment. (Coroutine note: after an in-handler schedule() this tail
-            // runs in the incoming task's own frozen frame with its own regs, so
-            // the check validates whichever task actually returns to user.)
-            if frame.user_mode() {
-                // Return-to-user quiescent state (rcu.rs; see the riscv64 twin).
-                crate::sync::rcu::rcu_note_context_switch();
-                // USER-RETURN COUNT REPAIR: the count must be exactly 0 here
-                // (no in-flight IRQ, every syscall-path guard dropped) —
-                // zero stranded phantom bits before the sret (see
-                // preempt.rs check_user_return).
-                crate::interrupt::preempt::check_user_return();
-            }
+        /// PIC timer arm body (vector IRQ0, virtual-wire fallback) — verbatim move.
+        fn irq_arm_pic_timer(regs: *mut PtRegs, cpu_id: usize, _vector: u64)  {
+
+            // SAFETY: the stub passes the live frame pointer (the same
+            // adoption proof as trap_handler's SavedFrame::from_trap);
+            // the runner owns it for its body duration.
+            let regs_ref = { unsafe { &mut *regs } };
+            crate::interrupt::preempt::irq_enter();
+            handle_timer_interrupt(regs_ref, cpu_id);
+            crate::interrupt::preempt::irq_exit();
+        }
+
+        /// PIC device-line arm body (vectors IRQ0+1..=IRQ_LAST) — verbatim move.
+        fn irq_arm_pic_ext(_regs: *mut PtRegs, _cpu_id: usize, vector: u64)  {
+
+            crate::interrupt::preempt::irq_enter();
+            handle_external_interrupt(vector);
+            crate::interrupt::preempt::irq_exit();
         }
 
         // INV-ARCH-TRAP-52 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe

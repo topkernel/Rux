@@ -73,6 +73,64 @@ pub const PC_STARTED: usize = 0x2C;
 pub const PC_MAGIC: usize = 0x30;
 /// The high-dword pattern (0x52585258 = "RXRX").
 pub const PC_MAGIC_HI: u32 = 0x5258_5258;
+/// Per-CPU hardirq stack top-of-stack slot (reference pcpu_hot
+/// .hardirq_stack_ptr): holds `IRQ stack base + IRQ_STACK_SIZE - 8`, i.e.
+/// the last qword of the stack — `call_on_irqstack` parks the interrupted
+/// RSP exactly there and `popq %rsp` recovers it (arch/unsafe.rs).
+pub const PC_IRQ_STACK_PTR: usize = 0x38;
+/// Per-CPU hardirq-stack-inuse flag (reference pcpu_hot
+/// .hardirq_stack_inuse): set while this CPU executes an IRQ/system-vector
+/// handler on its hardirq stack; entries that find it set run in place.
+pub const PC_IRQ_STACK_INUSE: usize = 0x40;
+
+// ==================== Per-CPU hardirq stack (irq_64.c port) ====================
+//
+// The reference defines one page-aligned 16 KiB interrupt stack per CPU
+// (DEFINE_PER_CPU_PAGE_ALIGNED(irq_stack_backing_store),
+// IRQ_STACK_SIZE = PAGE_SIZE << IRQ_STACK_ORDER(2)) and points
+// pcpu_hot.hardirq_stack_ptr at `base + IRQ_STACK_SIZE - 8`.  Device IRQ
+// and system-vector handlers run there (run_irq_on_irqstack_cond /
+// run_sysvec_on_irqstack_cond); traps keep the interrupted stack.  Rux
+// mirrors this with a static page-aligned backing array (the reference's
+// !CONFIG_VMAP_STACK variant — same layout, guard-page vmap comes with the
+// task-stack VMAP_STACK work).
+
+/// One CPU's hardirq stack: 16 KiB, page-aligned.
+/// Reference: `struct irq_stack` (arch/x86/include/asm/irq_stack.h /
+/// irq_64.c irq_stack_backing_store), size = PAGE_SIZE << 2.
+pub const IRQ_STACK_SIZE: usize = 4096 << 2;
+
+/// Reference `struct irq_stack`: raw backing bytes, page-aligned so the
+/// top-of-stack slot (base + SIZE - 8) sits inside the last page.
+#[repr(C, align(4096))]
+pub struct IrqStackBacking(pub(crate) [u8; IRQ_STACK_SIZE]);
+
+/// Per-CPU hardirq stack backing store (reference
+/// `irq_stack_backing_store`).  Initialized once per CPU by
+/// [`init_hardirq_stack_slot`] before that CPU can receive interrupts.
+pub static IRQ_STACKS: [IrqStackBacking; MAX_CPUS] =
+    [const { IrqStackBacking([0; IRQ_STACK_SIZE]) }; MAX_CPUS];
+
+/// Point this CPU's `hardirq_stack_ptr` slot at its backing store's
+/// top-of-stack qword (reference map_irq_stack: "Store actual TOS to
+/// avoid adjustment in the hotpath").  Must run before the CPU can take
+/// any external interrupt: BSP from [`init`], secondaries from
+/// `start_secondaries` before the SIPI.
+pub fn init_hardirq_stack_slot(cpu: usize) {
+    let tos = (&IRQ_STACKS[cpu] as *const IrqStackBacking as usize) + IRQ_STACK_SIZE - 8;
+    PER_CPU[cpu]
+        .hardirq_stack_ptr
+        .store(tos as u64, Ordering::Release);
+}
+
+/// hardirq_stack_ptr of a CPU (top-of-stack slot; 0 before init).
+pub fn hardirq_stack_ptr_of(cpu: usize) -> u64 {
+    if cpu < MAX_CPUS {
+        PER_CPU[cpu].hardirq_stack_ptr.load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
 
 #[repr(C)]
 #[repr(align(64))]
@@ -109,6 +167,12 @@ pub struct PerCpu {
     pub started: AtomicU32,
     /// Authenticity magic (see PC_MAGIC): {pattern, cpu_number}.
     pub magic: AtomicU64,
+    /// Hardirq stack top-of-stack slot (PC_IRQ_STACK_PTR): base + SIZE - 8.
+    /// Written once per CPU before interrupts are enabled.
+    pub hardirq_stack_ptr: AtomicU64,
+    /// Hardirq-stack-inuse flag (PC_IRQ_STACK_INUSE): a handler is running
+    /// on this CPU's hardirq stack — nested IRQ entries run in place.
+    pub hardirq_stack_inuse: AtomicBool,
     pub(crate) _pad: [u32; 12],
 }
 
@@ -124,6 +188,8 @@ impl PerCpu {
             cpu_online: AtomicU32::new(0),
             started: AtomicU32::new(0),
             magic: AtomicU64::new(0),
+            hardirq_stack_ptr: AtomicU64::new(0),
+            hardirq_stack_inuse: AtomicBool::new(false),
             _pad: [0; 12],
         }
     }
@@ -149,6 +215,9 @@ pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_stack_top)
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, cpu_online) == PC_CPU_ONLINE);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, started) == PC_STARTED);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, magic) == PC_MAGIC);
+pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, hardirq_stack_ptr) == PC_IRQ_STACK_PTR);
+pub(crate) const _: () =
+    assert!(core::mem::offset_of!(PerCpu, hardirq_stack_inuse) == PC_IRQ_STACK_INUSE);
 
 // ============================================================================
 // GS base management
@@ -212,6 +281,9 @@ pub fn init() {
     PER_CPU[0].cpu_online.store(1, Ordering::Release);
     PER_CPU[0].started.store(1, Ordering::Release);
     PER_CPU[0].arm_magic(0);
+    // Hardirq stack slot (irq_init_percpu_irqstack(0) shape): set before
+    // this CPU can take any external interrupt.
+    init_hardirq_stack_slot(0);
 }
 
 /// (interface parity — per-CPU interrupt stacks are IST/TSS on x86)
@@ -435,6 +507,10 @@ pub fn start_secondaries() {
         PER_CPU[cpu].started.store(0, Ordering::Release);
         PER_CPU[cpu].cpu_online.store(0, Ordering::Release);
         PER_CPU[cpu].arm_magic(cpu);
+        // Hardirq stack slot before the AP runs (irq_init_percpu_irqstack
+        // shape): the slot is ready before the first SIPI, so any interrupt
+        // the AP can take finds the stack pointer already installed.
+        init_hardirq_stack_slot(cpu);
 
         // Clear the consume-ack BEFORE publishing this iteration's
         // handoff words, so a stale ack from a previous iteration can

@@ -128,37 +128,22 @@ pub fn num_started_cpus() -> usize {
     count
 }
 
-// ==================== Per-CPU Interrupt Stack ====================
+// ==================== Per-CPU Interrupt Stack (REMOVED) ====================
+//
+// The self-invented per-CPU 16 KiB interrupt stacks are removed
+// (stack-align lane, 2026-12-03): the reference kernel's riscv64 has no
+// separate interrupt stack — IRQs run on the interrupted task's kernel
+// stack, frames nesting downward (trap_entry keeps that shape on all
+// mainline paths). Former members: INTR_STACK_SIZE / AlignedStack /
+// PER_CPU_INTR_STACKS / get_per_cpu_intr_stack_top /
+// init_per_cpu_intr_stacks (floor). The boot-sequence hook survives as a
+// documented no-op for interface parity with the x86_64/aarch64 twins.
 
-/// Per-CPU interrupt stack size (16KB each)
-pub const INTR_STACK_SIZE: usize = 16384;
-
-/// Aligned stack wrapper to ensure 16-byte alignment
-#[repr(C, align(16))]
-pub(crate) struct AlignedStack(pub(crate) [u8; INTR_STACK_SIZE]);
-
-impl AlignedStack {
-    /// Get a pointer to the underlying stack buffer
-    pub const fn as_ptr(&self) -> *const u8 {
-        self.0.as_ptr()
-    }
-}
-
-/// Initialize per-CPU interrupt stack base pointer for assembly code
+/// Boot-sequence hook (lib.rs rust_main_impl): retained as a no-op.
 ///
-/// Collected into `arch::arch_floor` (INV-ARCH-SMP-14): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub fn init_per_cpu_intr_stacks() {
-    crate::arch::arch_floor::riscv64::smp::init_per_cpu_intr_stacks()
-}
-
-// Collected-unsafe re-exports: the unsafe floor for these names lives in
-// kernel/src/arch/unsafe.rs (INV-ARCH-*); these keep the original paths.
-// INV-ARCH note: get_per_cpu_intr_stack_top moved to arch::arch_floor::riscv64::smp (naked
-// trampoline — no wrapper; this re-export keeps the original
-// path and fn identity).
-pub(crate) use crate::arch::arch_floor::riscv64::smp::get_per_cpu_intr_stack_top;
-pub(crate) use crate::arch::arch_floor::riscv64::smp::PER_CPU_INTR_STACKS;
+/// (interface parity — the reference's riscv64 has no per-CPU interrupt
+/// stack; riscv64 IRQ entry nests on the task kernel stack)
+pub fn init_per_cpu_intr_stacks() {}
 // INV-ARCH note: secondary_cpu_entry moved to arch::arch_floor::riscv64::smp (naked
 // trampoline — no wrapper; this re-export keeps the original
 // path and fn identity).

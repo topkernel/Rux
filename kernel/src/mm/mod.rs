@@ -40,6 +40,7 @@ pub mod swap;
 pub mod compact;
 pub mod deferred_free;
 pub mod small_alloc;
+pub mod vmap_stack;
 pub mod vdso;
 /// hp89 hunt: PTE-clearing-event attribution ring (see module doc).
 pub mod unwatch;

@@ -56,80 +56,25 @@
 .extern asm_schedule
 
 // ============================================================================
-// Per-CPU interrupt stack helper
+// Per-CPU interrupt stack: REMOVED (stack-align lane, 2026-12-03)
 // ============================================================================
-
-// GET_PER_CPU_INTR_STACK - Get current CPU's interrupt stack top
 //
-// Usage: GET_PER_CPU_INTR_STACK dest_reg
-//
-// Clobbers: t0, t1, t2
-//
-// Implementation:
-//   1. Check tp value to determine CPU ID source
-//   2. If tp < TASK_STRUCT_THRESHOLD: tp = hart_id (early boot)
-//   3. Otherwise: read cpu_id from task_struct.ti_cpu at offset 0x18
-//   4. Calculate stack address: base + cpu_id * INTR_STACK_SIZE + INTR_STACK_SIZE
-.macro GET_PER_CPU_INTR_STACK dest
-    // Check if tp is a small value (early boot phase)
-    li t0, TASK_STRUCT_THRESHOLD
-    bltu tp, t0, .Learly_boot_stack\@
-
-    // Validate tp is a plausible kernel virtual address (SV39).
-    // Valid kernel pointers have bits [63:47] all set (upper half).
-    // A corrupted tp (e.g., 0x8000000000000000) would cause a
-    // recursive page fault when dereferenced below.
-    srli t1, tp, 47
-    li t0, 0x1FFFF
-    bne t1, t0, .Learly_boot_stack\@
-
-    // Normal operation: tp points to task_struct
-    // Get CPU ID from task_struct.ti_cpu (offset 0x18)
-    // IMPORTANT: Must use lw (4-byte load), NOT ld!
-    // ti_cpu is AtomicI32 (4 bytes) at offset 0x18, followed by
-    // cpus_allowed (AtomicU32) at offset 0x1c. Using ld would load both
-    // fields, corrupting the CPU ID with the affinity mask when it is
-    // nonzero, producing a wrong interrupt stack address.
-    li t0, TASK_STRUCT_THRESHOLD
-    lw t1, {task_ti_cpu}(tp)
-    // Defensive: clamp invalid ti_cpu (negative or >= MAX_CPUS) to CPU 0.
-    // ti_cpu is i32 sign-extended by lw; -1 becomes 0xFFFFFFFF which
-    // causes index-out-of-bounds if used unclamped.
-    // {max_cpus} is injected from config (R86): the literal `4` here
-    // survived the MAX_CPUS 4->8 bump, so every hart 4..7 took CPU 0's
-    // interrupt stack (concurrent hardirqs on one 16 KiB stack) — the
-    // smp8 corruption producer. Derived constants cannot drift.
-    li   t0, {max_cpus}
-    bltu t1, t0, .Lcalc_stack\@
-    li   t1, 0            // Invalid → fall back to CPU 0
-    j .Lcalc_stack\@
-
-.Learly_boot_stack\@:
-    // Early boot / corrupted tp: tp = hart_id directly
-    // When tp is corrupted (e.g., 0x8000000000000000), clamp to 0
-    // as a safe fallback — uses CPU 0's interrupt stack.
-    li t0, {max_cpus}
-    bgeu tp, t0, .Lfallback_stack\@
-    mv t1, tp
-    j .Lcalc_stack\@
-
-.Lfallback_stack\@:
-    // Corrupted tp — fallback to CPU 0's stack
-    li t1, 0
-
-.Lcalc_stack\@:
-    // Calculate per-CPU interrupt stack top
-    // stack_top = __per_cpu_intr_stacks_base + cpu_id * INTR_STACK_SIZE + INTR_STACK_SIZE
-    la t0, __per_cpu_intr_stacks_base
-    ld t0, 0(t0)           // t0 = base address of stacks array
-
-    // t1 = cpu_id, calculate offset: cpu_id * INTR_STACK_SIZE
-    li t2, INTR_STACK_SIZE
-    mul t1, t1, t2          // t1 = cpu_id * INTR_STACK_SIZE
-
-    add t0, t0, t1          // t0 = base + offset
-    add \dest, t0, t2       // dest = stack_top = base + offset + size
-.endm
+// The self-invented per-CPU 16 KiB interrupt stacks
+// (GET_PER_CPU_INTR_STACK / __per_cpu_intr_stacks_base) are gone: the
+// reference kernel's riscv64 has NO separate interrupt stack — IRQs run on
+// the interrupted task's kernel stack, frames nesting downward. The Rux
+// riscv64 mainline entry paths already do exactly that (.Lfrom_kernel /
+// .Lfrom_user nest on the task kernel stack). The macro's only consumers
+// were two degenerate paths, both now handled without a switch:
+//   - .Lfrom_user_early (dead-defensive early-boot path): routes to
+//     .Lbadsp_park (no kernel stack exists to recover onto at that
+//     stage; pushing at the user sp would store-fault forever).
+//   - .Luse_trap_stack_user (trap on a task without a kernel stack — the
+//     pathological bringup/dead-task routing window): routes to
+//     .Lbadsp_park, the file's own no-recovery-context response, instead
+//     of silently continuing on a dedicated stack.
+// Freed: 16 KiB x MAX_CPUS of .bss (PER_CPU_INTR_STACKS) and the
+// __per_cpu_intr_stacks_base indirection.
 
 // PtRegs offset constants (consistent with pt_regs.rs)
 .set PT_EPC,      0x00
@@ -427,69 +372,16 @@ trap_entry:
 // ============================================================================
 //
 // There is no user mode before the scheduler starts, and sscratch is
-// initialized by then, so this path cannot be reached in practice. Kept as a
-// safety net with the original (temp-clobbering) behavior.
+// initialized by then, so this path cannot be reached in practice. With the
+// per-CPU interrupt stack removed (reference-riscv64 parity) there is no
+// kernel stack to recover onto here: sp is a USER sp, and pushing the frame
+// at it would store-fault (SUM=0) and re-enter this dispatcher forever — a
+// silent wedge. Park the hart loudly (the .Lbadsp_park response the bad-sp
+// path and .Luse_trap_stack_user use) instead of running on a stack the
+// task does not own.
 //
 .Lfrom_user_early:
-    // In early boot phase, only CPU 0 is running
-    // Save user sp
-    mv t1, sp
-
-    // Get per-CPU interrupt stack (will use CPU 0 during early boot)
-    GET_PER_CPU_INTR_STACK sp
-
-    // Allocate PtRegs space
-    addi sp, sp, -PT_SIZE
-
-    // Save user sp
-    sd t1, PT_SP(sp)
-
-    // Save user tp (hart_id)
-    sd tp, PT_TP(sp)
-
-    // Save general purpose registers
-    sd x1,  PT_RA(sp)
-    sd x3,  PT_GP(sp)
-    // tp already saved
-    sd x5,  PT_T0(sp)
-    sd x6,  PT_T1(sp)
-    sd x7,  PT_T2(sp)
-    sd x8,  PT_S0(sp)
-    sd x9,  PT_S1(sp)
-    sd x10, PT_A0(sp)
-    sd x11, PT_A1(sp)
-    sd x12, PT_A2(sp)
-    sd x13, PT_A3(sp)
-    sd x14, PT_A4(sp)
-    sd x15, PT_A5(sp)
-    sd x16, PT_A6(sp)
-    sd x17, PT_A7(sp)
-    sd x18, PT_S2(sp)
-    sd x19, PT_S3(sp)
-    sd x20, PT_S4(sp)
-    sd x21, PT_S5(sp)
-    sd x22, PT_S6(sp)
-    sd x23, PT_S7(sp)
-    sd x24, PT_S8(sp)
-    sd x25, PT_S9(sp)
-    sd x26, PT_S10(sp)
-    sd x27, PT_S11(sp)
-    sd x28, PT_T3(sp)
-    sd x29, PT_T4(sp)
-    sd x30, PT_T5(sp)
-    sd x31, PT_T6(sp)
-
-    // NOW read CSR (after all registers are saved)
-    csrr t0, sstatus
-    csrr t1, sepc
-    csrr t2, stval
-    csrr t3, scause
-    sd t0, PT_STATUS(sp)
-    sd t1, PT_EPC(sp)
-    sd t2, PT_BADADDR(sp)
-    sd t3, PT_CAUSE(sp)
-
-    j .Lcall_handler
+    j .Lbadsp_park
 
 // ============================================================================
 // Enter trap from user space (normal mode)
@@ -626,11 +518,14 @@ trap_entry:
 .Luse_trap_stack_user:
     // ti_kernel_sp == 0: no task kernel stack. Only tasks that never execute
     // user code (idle tasks during bringup) can reach a "user-mode" trap in
-    // this state — fork/exec always allocate a kernel stack — so the t0-t2
-    // values clobbered by GET_PER_CPU_INTR_STACK (before they can be saved)
-    // are never observable.
-    GET_PER_CPU_INTR_STACK sp
-    j .Lfrom_user_frame
+    // this state — fork/exec always allocate a kernel stack — so reaching
+    // this path is the broken-machine routing window, not a recoverable
+    // state. The dedicated per-CPU interrupt stack this path used to switch
+    // to is removed (reference-riscv64 parity: IRQs run on the interrupted
+    // stack); with no kernel stack to recover onto, park the hart loudly
+    // (the same .Lbadsp_park response the bad-sp path uses) instead of
+    // silently continuing on a stack the task does not own.
+    j .Lbadsp_park
 
 // Kernel-origin trap that arrived through the sscratch=tp window (see the
 // ROUTING FIX comment above). tp already holds the task pointer (correct
@@ -1204,11 +1099,3 @@ ret_from_fork_kernel_asm:
 ret_from_fork:
     j ret_from_fork_user_asm
 
-// ============================================================================
-// Per-CPU interrupt stack pointer (defined in smp.rs)
-// ============================================================================
-.section .data
-.align 8
-.global __per_cpu_intr_stacks_base
-__per_cpu_intr_stacks_base:
-    .8byte 0  // Will be initialized by Rust code

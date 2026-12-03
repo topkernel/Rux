@@ -82,6 +82,17 @@ impl GlobalPteLock {
     pub fn lock_irqsave(&self) -> crate::sync::rwlock::RwSpinlockIrqWriteGuard<'_, ()> {
         self.raw.write_irqsave()
     }
+
+    /// Whole-domain exclusive PTE section, NON-BLOCKING.  Returns None
+    /// when the section is held elsewhere.  For interrupt/softirq-context
+    /// releasers (stack-align: the exited-stack vmap release runs from the
+    /// timer softirq's task work, where spinning on a lock held by this
+    /// cpu's own interrupted syscall — fork's kernel-root map section —
+    /// is a silent self-deadlock; those callers must defer instead).
+    #[inline]
+    pub fn try_lock(&self) -> Option<crate::sync::rwlock::RwSpinlockWriteGuard<'_, ()>> {
+        self.raw.try_write()
+    }
 }
 
 /// Per-mm leaf-PTE exclusion lock (x86_64 split mode; see `GlobalPteLock`).

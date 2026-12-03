@@ -105,6 +105,32 @@ pub fn sched_switch_prev_task() -> *mut crate::process::task::Task {
     crate::arch::aarch64::context::get_prev_task()
 }
 
+/// do_softirq_own_stack hook: x86_64 runs __do_softirq on the per-CPU 16
+/// KiB hardirq stack (the reference's CONFIG_SOFTIRQ_ON_OWN_STACK); the
+/// other arches run it on the current stack (the reference's
+/// generic-arch behavior — their IRQ entry never switches stacks).
+#[cfg(feature = "x86_64")]
+pub fn do_softirq_own_stack() -> bool {
+    crate::arch::x86_64::trap::do_softirq_own_stack()
+}
+
+#[cfg(not(feature = "x86_64"))]
+pub fn do_softirq_own_stack() -> bool {
+    crate::interrupt::softirq::__do_softirq()
+}
+
+/// Is this CPU currently executing on its hardirq stack?  x86_64 reads the
+/// per-CPU inuse flag; the other arches never switch stacks, so false.
+#[cfg(feature = "x86_64")]
+pub fn hardirq_stack_in_use() -> bool {
+    crate::arch::x86_64::trap::hardirq_stack_in_use()
+}
+
+#[cfg(not(feature = "x86_64"))]
+pub fn hardirq_stack_in_use() -> bool {
+    false
+}
+
 /// MPK (pkey) guard shim: the real implementation is x86_64-only; the
 /// other arches get always-off stubs so generic code (safety/dma.rs)
 /// compiles unchanged.
