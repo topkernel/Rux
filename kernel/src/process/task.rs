@@ -3294,7 +3294,7 @@ impl Task {
     /// before our swap (it then holds a real reference — our drop of the
     /// old Arc cannot free the mm) or observes the new value. The old
     /// Arc is dropped AFTER releasing the lock: its Drop may run the
-    /// full page-table teardown (synchronize_rcu + free_user_page_tables)
+    /// full page-table teardown (VMA release + free_user_page_tables)
     /// and must never run under this (irqsave) spinlock.
     pub fn set_address_space(&mut self, addr_space: Option<alloc::sync::Arc<AddressSpace>>) {
         let old = {
@@ -3326,7 +3326,8 @@ impl Task {
     ///
     /// NOTE: the returned Arc's DROP must not happen while holding a
     /// spinlock — if it is the last reference, MmStruct::drop runs the
-    /// page-table teardown, which may schedule (grace-period wait).
+    /// page-table teardown, which takes the VMA write lock and may
+    /// schedule.
     pub fn address_space_arc(&self) -> Option<alloc::sync::Arc<AddressSpace>> {
         let _g = self.mm_slot_lock.lock_irqsave();
         self.address_space.clone()

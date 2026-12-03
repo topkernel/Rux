@@ -766,7 +766,7 @@ pub fn ffrt_chain_walk(
     if usp == 0 {
         return None;
     }
-    let aspace = tk.address_space()?;
+    let aspace = tk.address_space_arc()?;
     let root = aspace.root_ppn();
     let mgr = aspace.vma_try_read()?;
     let rd = |va: u64| -> Option<u64> {
@@ -967,7 +967,7 @@ pub fn ffrt_mutex_scan(task: *mut crate::process::Task) -> Option<alloc::string:
     if usp == 0 {
         return None;
     }
-    let aspace = tk.address_space()?;
+    let aspace = tk.address_space_arc()?;
     let root = aspace.root_ppn();
     let mgr = aspace.vma_try_read()?;
     let rd = |va: u64| -> Option<u64> {
@@ -1219,7 +1219,7 @@ pub fn fuxw_word_shape(task: *mut crate::process::Task, uaddr: u64) -> Option<al
     if tk.kernel_stack_top_checked().is_none() {
         return None;
     }
-    let aspace = tk.address_space()?;
+    let aspace = tk.address_space_arc()?;
     let root = aspace.root_ppn();
     let mgr = aspace.vma_try_read()?;
     let rd = |va: u64| -> Option<u64> {
@@ -1304,7 +1304,7 @@ pub fn deep_ufw(task: *mut crate::process::Task) -> Option<alloc::string::String
     if ursp == 0 {
         return None;
     }
-    let aspace = tk.address_space()?;
+    let aspace = tk.address_space_arc()?;
     let root = aspace.root_ppn();
     let rd = |va: u64| -> Option<u64> {
         // SAFETY: read-only page-table walk of the parked task's mm.
@@ -1432,7 +1432,7 @@ pub fn ffrt_lock_region_scan(tgid: u32, lock: u64) -> alloc::string::String {
         if tk.tgid() as u32 != tgid {
             return;
         }
-        let Some(aspace) = tk.address_space() else {
+        let Some(aspace) = tk.address_space_arc() else {
             return;
         };
         let Some(mgr) = aspace.vma_try_read() else {
@@ -1678,7 +1678,7 @@ pub fn oh67_poll_decode(
     // SAFETY: diagnostic reads of the audited task under the census
     // contract (the task is pinned by the caller's iteration).
     let tk = crate::sched::edges::task_shared(task);
-    let Some(aspace) = tk.address_space() else {
+    let Some(aspace) = tk.address_space_arc() else {
         return alloc::string::String::new();
     };
     let root = aspace.root_ppn();
@@ -1752,7 +1752,7 @@ pub fn oh67_m2_decode() -> alloc::string::String {
         if done || tk.tgid() as u32 != tgid {
             return;
         }
-        let Some(aspace) = tk.address_space() else {
+        let Some(aspace) = tk.address_space_arc() else {
             return;
         };
         let root = aspace.root_ppn();
@@ -2071,7 +2071,7 @@ pub fn oh68_holder_decode_tgid(tgid: u32) -> alloc::string::String {
         if tk.tgid() as u32 != tgid {
             return;
         }
-        if let Some(aspace) = tk.address_space() {
+        if let Some(aspace) = tk.address_space_arc() {
             OH68_ROOT.store(aspace.root_ppn(), Relaxed);
         }
     });
@@ -2102,7 +2102,7 @@ pub fn oh68_holder_decode_tgid(tgid: u32) -> alloc::string::String {
             if tk.tgid() as u32 != tgid {
                 return;
             }
-            if let Some(aspace) = tk.address_space() {
+            if let Some(aspace) = tk.address_space_arc() {
                 if let Some(mgr) = aspace.vma_try_read() {
                     for vma in mgr.iter() {
                         if vma.flags().is_executable() && exec_vmas.len() < 48 {
@@ -2351,7 +2351,7 @@ pub fn oh68_holder_decode_tgid(tgid: u32) -> alloc::string::String {
                             if tk.tgid() as u32 != tgid {
                                 return;
                             }
-                            if let Some(aspace) = tk.address_space() {
+                            if let Some(aspace) = tk.address_space_arc() {
                                 if let Some(mgr) = aspace.vma_try_read() {
                                     if let Some(v) = mgr.find(crate::mm::vma::VirtAddr::new(
                                         rip as usize,
@@ -2866,7 +2866,7 @@ pub fn sqwalk_slice() {
         if root != 0 || tk.tgid() as u32 != tgid {
             return;
         }
-        if let Some(aspace) = tk.address_space() {
+        if let Some(aspace) = tk.address_space_arc() {
             root = aspace.root_ppn();
             if let Some(mgr) = aspace.vma_try_read() {
                 for vma in mgr.iter() {
@@ -3556,7 +3556,7 @@ pub fn ffrt_mutex_heap_map(tgid: u32, known_lock: u64) -> alloc::string::String 
         if tk.tgid() as u32 != tgid || sig != 0 {
             return;
         }
-        if let Some(aspace) = tk.address_space() {
+        if let Some(aspace) = tk.address_space_arc() {
             root = aspace.root_ppn();
             sig = rd_word(root, known_lock).unwrap_or(0);
         }
@@ -3591,7 +3591,7 @@ pub fn ffrt_mutex_heap_map(tgid: u32, known_lock: u64) -> alloc::string::String 
         if tk.tgid() as u32 != tgid {
             return;
         }
-        let Some(aspace) = tk.address_space() else {
+        let Some(aspace) = tk.address_space_arc() else {
             return;
         };
         if aspace.root_ppn() != root {
@@ -3715,7 +3715,7 @@ pub fn ffrt_lock_holder_scan(tgid: u32, lock: u64) -> alloc::string::String {
         if usp == 0 {
             return;
         }
-        let Some(aspace) = tk.address_space() else {
+        let Some(aspace) = tk.address_space_arc() else {
             return;
         };
         let root = aspace.root_ppn();
@@ -3773,7 +3773,7 @@ pub fn ffrt_lock_holder_scan(tgid: u32, lock: u64) -> alloc::string::String {
                             return;
                         }
                     }
-                    let Some(aspace2) = tk.address_space() else {
+                    let Some(aspace2) = tk.address_space_arc() else {
                         return;
                     };
                     let root2 = aspace2.root_ppn();
@@ -4164,7 +4164,7 @@ pub fn futex_stuck_census() {
                 // VMA lookups under a TRY read lock (softirq context —
                 // skip the decode this burst rather than spin IF=0
                 // against an mmap/munmap writer).
-                if let Some(aspace) = tk.address_space() {
+                if let Some(aspace) = tk.address_space_arc() {
                     if let Some(mgr) = aspace.vma_try_read() {
                         use crate::mm::vma::{VirtAddr, VmaType};
                         // (a) uaddr's mapping
@@ -5425,7 +5425,7 @@ pub fn futex_stuck_census() {
                 if tk.pid() != samgr_pid || maps_n >= 72 {
                     return;
                 }
-                if let Some(aspace) = tk.address_space() {
+                if let Some(aspace) = tk.address_space_arc() {
                     if let Some(mgr) = aspace.vma_try_read() {
                         use crate::mm::vma::VmaType;
                         for vma in mgr.iter() {
@@ -8240,7 +8240,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                             }
                                         }
                                         // VMA start bytes (ELF check)
-                                        if let Some(aspace2) = tk.address_space() {
+                                        if let Some(aspace2) = tk.address_space_arc() {
                                             let vmas2 = aspace2.vma_read();
                                             if let Some(vm) = vmas2.find(
                                                 crate::mm::page::VirtAddr::new(
@@ -9513,7 +9513,7 @@ pub fn musl_anchor(tgid: u32) -> Option<(u64, u64)> {
         if tk.tgid() as u32 != tgid {
             return;
         }
-        if let Some(aspace) = tk.address_space() {
+        if let Some(aspace) = tk.address_space_arc() {
             if let Some(mgr) = aspace.vma_try_read() {
                 for vma in mgr.iter() {
                     if !vma.flags().is_executable() {
@@ -9801,7 +9801,7 @@ pub fn ctd_decode(tgid: u32, word: u64, tag: &str) {
             if tk.tgid() as u32 != tgid {
                 return;
             }
-            if let Some(aspace) = tk.address_space() {
+            if let Some(aspace) = tk.address_space_arc() {
                 root = aspace.root_ppn();
             }
         });
@@ -9828,7 +9828,7 @@ pub fn ctd_decode(tgid: u32, word: u64, tag: &str) {
             if tk.tgid() as u32 != tgid {
                 return;
             }
-            if let Some(aspace) = tk.address_space() {
+            if let Some(aspace) = tk.address_space_arc() {
                 if let Some(mgr) = aspace.vma_try_read() {
                     for vma in mgr.iter() {
                         if vma.flags().is_executable()

@@ -4629,7 +4629,7 @@ fn holder_forensics(t: &Arc<BinderThread>, out: &mut alloc::string::String) {
         // waiter is a lost futex wake; an owned word names the
         // owner to chase.
         let word = tk
-            .address_space()
+            .address_space_arc()
             .and_then(|aspace| probe_u32(aspace.root_ppn(), uaddr as u64));
         match word {
             Some(v) => {
@@ -4641,7 +4641,7 @@ fn holder_forensics(t: &Arc<BinderThread>, out: &mut alloc::string::String) {
                 for (k, slot) in nb.iter_mut().enumerate() {
                     let addr = uaddr + 4 + 4 * k;
                     if let Some(x) = tk
-                        .address_space()
+                        .address_space_arc()
                         .and_then(|aspace| probe_u32(aspace.root_ppn(), addr as u64))
                     {
                         *slot = x;
@@ -4810,7 +4810,7 @@ pub fn dump_latched_maps_taskctx() {
         let Some(tk) = crate::process::find_task_by_pid(tgid) else {
             continue;
         };
-        let aspace = match tk.address_space() {
+        let aspace = match tk.address_space_arc() {
             Some(a) => a,
             None => continue,
         };
@@ -5145,7 +5145,7 @@ pub fn sleep_snapshot() {
                         // whole boot walked mapless.
                         let mut dumped_ok = false;
                         if dump_budget {
-                            if let Some(aspace) = tk.address_space() {
+                            if let Some(aspace) = tk.address_space_arc() {
                                 if let Some(vm) = aspace.vma_try_read() {
                                     for v in vm.iter() {
                                         if !v.flags().is_executable() {
@@ -5288,7 +5288,7 @@ pub fn sleep_snapshot() {
                     if !seen_recent {
                         UFW_SEEN[idx].store(key, core::sync::atomic::Ordering::Relaxed);
                         UFW_SEEN_T[idx].store(now100, core::sync::atomic::Ordering::Relaxed);
-                        if let Some(aspace) = tk.address_space() {
+                        if let Some(aspace) = tk.address_space_arc() {
                             let root = aspace.root_ppn();
                             // INV-BINDER-PROBE: the walk+volatile-read
                             // lives in probe_u64; this adds only the
@@ -5421,7 +5421,7 @@ pub fn sleep_snapshot() {
                 // parked poll's fd IS the wait object; without it the
                 // park names nothing (hilogd main polls ONE fd forever).
                 if sys == 7 && a1 >= 1 && a1 <= 4 {
-                    if let Some(aspace) = tk.address_space() {
+                    if let Some(aspace) = tk.address_space_arc() {
                         let root = aspace.root_ppn();
                         let read_u64_at = |va: u64| -> Option<u64> {
                             // INV-BINDER-PROBE (walk+volatile-read) plus
@@ -6020,7 +6020,7 @@ pub fn txn_hang_audit() {
                             if tk.tgid() as u32 != samgr {
                                 return;
                             }
-                            if let Some(aspace) = tk.address_space() {
+                            if let Some(aspace) = tk.address_space_arc() {
                                 let (owner, count) = aspace.vma_rwsem_diag();
                                 let _ = writeln!(
                                     w,
@@ -7724,7 +7724,7 @@ fn user_task_park_stack_w(
     // lookup (contract named at the call sites); the fn is the
     // park-stack capsule (audited borrow edge).
     let tk = crate::process::edges::borrow_task(task);
-    let Some(aspace) = tk.address_space() else { return };
+    let Some(aspace) = tk.address_space_arc() else { return };
     let root = aspace.root_ppn();
     let read_u64_at = |va: u64| -> Option<u64> {
         // INV-BINDER-PROBE (walk+volatile-read) plus the page-crossing
@@ -7766,7 +7766,7 @@ fn user_task_park_stack_w(
             // shift and offline VA mapping across boots fails (ohw135's
             // tid-1583 frame sat in a vma no decode table covered).
             let name: alloc::string::String = tk
-                .address_space()
+                .address_space_arc()
                 .and_then(|a| a.try_get_vma_file(vm.start().as_usize()))
                 .map(|f| f.path())
                 .unwrap_or_default()

@@ -201,6 +201,17 @@ The bounded forms have no counterpart in the reference: a grace period
 ends when every CPU has passed a quiescent state, and a CPU that does
 not is a stall to report (§5.8), not a timeout to return from.
 
+The address space is the one object released without a grace period,
+as in the reference: `__mmdrop()` frees an `mm_struct` at its last
+reference, and so does `MmStruct::drop`. That is sound because every
+reader that can outlive the task it reads holds a reference — the
+procfs generators, ptrace, coredump, rmap and the cross-task decoders
+pin the mm with `address_space_arc()` (`get_task_mm()` there). The
+other `address_space()` borrows are the running task's own. Until
+2026-12-03 `MmStruct::drop` also slept one grace period for raw
+borrows of a foreign task's mm; none was left, and the wait cost every
+process exit a grace period inside `exit_mm`.
+
 ## 7. Tests
 
 `kernel/src/tests/rcu.rs`:

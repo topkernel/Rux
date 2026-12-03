@@ -3904,7 +3904,7 @@ fn send_signal_with_info_g(pid: u32, info: SigInfo, group: i32) -> Result<(), i3
                     use crate::console::putchar_no_lock as chput2;
                     // The victim's address-space root, for the CR3 match
                     // check against the remote-bt capture.
-                    let victim_root = task_ref.address_space().map(|m| m.root_ppn());
+                    let victim_root = task_ref.address_space_arc().map(|m| m.root_ppn());
                     let pend = task_ref.pending.signal.load(core::sync::atomic::Ordering::Relaxed);
                     let mut s3 = alloc::string::String::new();
                     use core::fmt::Write;

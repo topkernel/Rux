@@ -835,7 +835,7 @@ pub fn pte_install_log(root_ppn: u64, va: u64, ppn: u64) {
 ///
 /// `pte` is the PTE section the teardown chunks take (INV-LOCK-7): the
 /// DYING mm's own PteLock from MmStruct::drop (uncontended by
-/// construction — last-Arc + synchronize_rcu drain), or
+/// construction — it is the mm's last reference), or
 /// FRESH_TREE_PTE_LOCK for unpublished trees (exec error path, tests).
 pub fn free_user_page_tables(
     pte: &crate::mm::mm_struct::PteLock,
@@ -904,9 +904,8 @@ pub fn free_user_page_tables(
     // huge-leaf entry, and each upper-table free) is processed in its own
     // short section chunk (`pte`, the dying mm's own PteLock) with a
     // cond_resched() boundary between chunks. Exclusion:
-    // - this tree has no other users: Drop runs at the LAST Arc, every
-    //   fork/rmap/compact walker pins the mm by reference, and raw
-    //   borrowers were drained by the synchronize_rcu in MmStruct::drop;
+    // - this tree has no other users: Drop runs at the LAST Arc, and
+    //   every fork/rmap/compact walker pins the mm by reference;
     // - the NEW2 reuse race (a freed data/table frame immediately
     //   reallocated as a page table or COW copy by another CPU) is a
     //   per-frame race: each frame's put_page/free happens entirely

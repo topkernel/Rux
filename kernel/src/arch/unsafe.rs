@@ -2993,7 +2993,7 @@ pub mod riscv64 {
                                     // PER-CPU MIGRATION: this cpu's word.
                                     crate::interrupt::preempt::preempt_count(),
                                     crate::interrupt::preempt::in_interrupt(),
-                                    (*task).address_space().is_some());
+                                    (*task).address_space_arc().is_some());
                             
                         } else {
                             let _ = write!(w,
@@ -8114,7 +8114,7 @@ pub mod riscv64 {
                                 unsafe { !owner_task.is_null() && (*owner_task).pid() == owner_pid };
                             if owner_found {
                                 let root = unsafe { (*owner_task)
-                                    .address_space()
+                                    .address_space_arc()
                                     .map(|mm| mm.root_ppn())
                                     .unwrap_or(0) };
                                 (true, owner_maps_pfn(root, pfn), root)
@@ -8142,7 +8142,7 @@ pub mod riscv64 {
                                 // Diagnostic read-only pid + mm-root access on the
                                 // rare report path (same pattern as task_pid_alive).
                                 let root = t
-                                    .address_space()
+                                    .address_space_arc()
                                     .map(|mm| mm.root_ppn())
                                     .unwrap_or(0);
                                 if root != 0 {
@@ -8256,7 +8256,7 @@ pub mod riscv64 {
                 if !owner_found {
                     return 0;
                 }
-                let root = { unsafe { (*owner_task).address_space() } }
+                let root = { unsafe { (*owner_task).address_space_arc() } }
                     .map(|mm| mm.root_ppn())
                     .unwrap_or(0);
                 if root == 0 {

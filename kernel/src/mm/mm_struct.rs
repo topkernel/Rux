@@ -1373,8 +1373,7 @@ impl Drop for MmStruct {
             // reader that armed before us blocks the write acquisition
             // until it finishes; readers after see an empty (dying) tree.
             // Same treatment for the pinned-file table (get_vma_file
-            // readers). The struct's own heap slot still follows the
-            // grace-period wait below.
+            // readers).
             //
             // (sysmm-2x lane) The VMA range list is snapshotted under the
             // SAME write guard, before the tree is released: the teardown
@@ -1395,33 +1394,15 @@ impl Drop for MmStruct {
                 crate::debug::forkprof::add(crate::debug::forkprof::P_DROP_VMAFREE, fp_t_vma);
             }
 
-            // ===== Grace-period wait: hold off the free under raw borrowers =====
-            // procfs generate_maps/smaps/status take `task.address_space()` —
-            // an UNACCOUNTED &MmStruct borrow of a foreign task. A CPU
-            // mid-syscall never reports an RCU quiescent state (quiescence
-            // needs a context switch, idle entry, or user return), so one
-            // grace period after the LAST task slot went None guarantees
-            // every such in-flight borrow has finished before we free the
-            // page tables and (with the struct) the VMA btree. This is the
-            // same idea as Linux freeing mm_struct via call_rcu in mmdrop.
-            // Skipped when we cannot schedule (spinlock held / IRQs off /
-            // softirq — e.g. an OOM-scan Arc dropped under a pid-hash
-            // bucket lock): those callers are restructured to drop outside
-            // their locks, this is the belt-and-braces guard.
-            let fp_t_rcu = if fp { crate::debug::forkprof::now() } else { 0 };
-            if crate::interrupt::preempt::preempt_count() == 0
-                && crate::arch::cpu::get_interrupts_state()
-            {
-                // BOUNDED (lb125 decode): the unbounded wait froze every
-                // exit — and init, and the whole service graph — behind
-                // monopolist windows; see synchronize_rcu_bounded. The
-                // bound matches the deferred_free wall-clock discipline
-                // (1.5 s) that still holds the struct free afterwards.
-                crate::sync::rcu::synchronize_rcu_bounded_pollfirst(1500, "mm-drop");
-            }
-            if fp {
-                crate::debug::forkprof::add(crate::debug::forkprof::P_DROP_RCU, fp_t_rcu);
-            }
+            // ===== No grace-period wait =====
+            // The reference frees an mm at its last reference (__mmdrop):
+            // every reader that can outlive the task holds a reference of
+            // its own — get_task_mm() there, address_space_arc() here (the
+            // procfs generators, ptrace, coredump, rmap, the diagnostic
+            // decoders). A grace-period wait used to stand here for raw
+            // `task.address_space()` borrows of a foreign task; none is
+            // left outside current-task use, and the wait cost every
+            // process exit a full grace period inside exit_mm.
 
             // Teardown-context witness (FUT-STALE family): a teardown in a
             // context that is not the (still-live) owner names a
@@ -1466,7 +1447,7 @@ impl Drop for MmStruct {
 
             let fp_t_pt = if fp { crate::debug::forkprof::now() } else { 0 };
             // The dying mm's OWN PteLock (INV-LOCK-7): uncontended by
-            // construction here (last-Arc + synchronize_rcu drain), so
+            // construction here (this is the last reference), so
             // the teardown chunks never queue behind a live mm's
             // sections (free_user_page_tables is a safe fn — the old
             // wrapper was vestigial).

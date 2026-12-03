@@ -4,31 +4,29 @@
 //!
 //! Time-deferred heap frees for teardown-raced objects.
 //!
-//! Rationale (exitwalk probe, exit/teardown family): procfs walkers
-//! (generate_maps/smaps/status) take `task.address_space()` — an
-//! unaccounted `&MmStruct` borrow of a foreign task. Even with the
-//! teardown's vma_write walker-exclusion and the RCU grace-period wait,
-//! a reader preempted mid-syscall can resume AFTER the last Arc drop
-//! freed the MmStruct and the heap reused its memory: the reader then
-//! locks a garbage rwlock word and iterates a garbage tree pointer —
-//! the #GP-in-btree-navigate family (reference OH log pid 554,
-//! exitwalk pid 314/315: atomic_load inside the node comparison
-//! chasing a non-canonical child pointer).
+//! Rationale (exitwalk probe, exit/teardown family): some readers hold a
+//! `&Task` — or through it an `&MmStruct` — without taking a reference:
+//! the pid-hash scans and the diagnostic decoders that borrow a task
+//! found by pid. When the last reference drops while such a reader is
+//! mid-walk, the reader can resume AFTER the object was freed and the
+//! heap reused its memory: it then locks a garbage rwlock word and
+//! iterates a garbage tree pointer — the #GP-in-btree-navigate family
+//! (reference OH log pid 554, exitwalk pid 314/315: atomic_load inside
+//! the node comparison chasing a non-canonical child pointer).
 //!
 //! Mitigation: frees of allocations whose size matches a registered
 //! "deferred size" are held back for DEFER_MS before returning to the
 //! heap. By then the teardown has left the object in a coherent
 //! post-teardown state (empty VMA tree — late readers navigate a valid
 //! EMPTY BTreeMap, not freed memory) and any in-flight borrower of the
-//! old object has long finished. This is the same idea as Linux freeing
-//! mm_struct via call_rcu, but wall-clock based so kernel-preempted
-//! readers are covered too (our RCU counts preemption points as
-//! quiescent states, which a mid-syscall borrower is not).
+//! old object has long finished.
 //!
-//! The remaining window (a reader parked >DEFER_MS mid-syscall) is
-//! negligible; the proper fix — pinning the mm with address_space_arc()
-//! in the procfs generators — is a one-line-per-site change in fs/ that
-//! this lane does not touch.
+//! The readers that can outlive the task they read hold a reference
+//! instead: the procfs generators and the cross-task decoders pin the mm
+//! with `address_space_arc()` (the get_task_mm() shape), so the mm is
+//! freed at its last reference with no grace-period wait. This pool is
+//! the backstop for a raw borrow an audit misses — a delay, not a
+//! reference.
 //!
 //! Bounded: the pool is a fixed ring; on overflow the free is immediate
 //! (normal semantics). Reclamation is driven opportunistically from the

@@ -45,7 +45,7 @@ use crate::process::task::Task;
 /// Returns how many bytes were actually read.
 pub fn read_bytes_via_task(task: *const Task, va: usize, buf: &mut [u8]) -> usize {
     let tk = crate::sched::edges::task_shared(task);
-    let aspace = match tk.address_space() {
+    let aspace = match tk.address_space_arc() {
         Some(a) => a,
         None => return 0,
     };
@@ -79,7 +79,7 @@ pub fn read_bytes_via_task(task: *const Task, va: usize, buf: &mut [u8]) -> usiz
 /// (khungtaskd's get_user would read through the wrong mm).
 pub fn read_u32_via_task(task: *const Task, va: usize) -> Option<u32> {
     let tk = crate::sched::edges::task_shared(task);
-    let aspace = tk.address_space()?;
+    let aspace = tk.address_space_arc()?;
     let root = aspace.root_ppn();
     // SAFETY: INV-SY-1 — read-only page-table walk.
     let (ppn, _) = unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va as u64)? };

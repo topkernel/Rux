@@ -18,7 +18,7 @@
 //!   copy_thread, fdtable deep copy, the whole mm fork (and inside it:
 //!   VMA snapshot, COW page-table walk, VMA replay), enqueue.
 //! - do_exit (leader arm): mm drop (and inside MmStruct::drop: VMA
-//!   release, synchronize_rcu grace wait, page-table free), orphan
+//!   release, page-table free), orphan
 //!   reparent, exit-notify defer.
 //!
 //! Dump: `report()` prints one line per phase (count, avg, max in us)
