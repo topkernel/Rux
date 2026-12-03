@@ -404,6 +404,10 @@ mod imp {
     /// VA + pages never released; the wedge-free failure mode).
     pub const ARENA_EVICT_CAP: usize = 1024;
 
+    /// Zombie-delay water mark: the reaper releases only past this many
+    /// queued stacks (see the drain loop).
+    pub const ARENA_EVICT_WATER: usize = 16;
+
     static ARENA_EVICT_FIFO: Spinlock<alloc::collections::VecDeque<usize>> =
         Spinlock::new(alloc::collections::VecDeque::new());
     static REAPER_WAKE: AtomicBool = AtomicBool::new(false);
@@ -443,7 +447,22 @@ mod imp {
             REAPER_WAKE.store(false, Ordering::Release);
 
             loop {
-                let next = ARENA_EVICT_FIFO.lock_irqsave().pop_front();
+                // Zombie delay: pop only past the water mark.  A dying
+                // task can still be executing its final exit-path bytes on
+                // the stack when free_kernel_stack runs (the reuse-disabled
+                // STACK_CACHE exists for the same reason on the carve
+                // path); releasing the just-pushed bottom would unmap it
+                // under the zombie — the reference defers stack vfree the
+                // same way (RCU delay).  ARENA_EVICT_WATER exits of delay
+                // bound the zombie's lifetime.
+                let next = {
+                    let mut fifo = ARENA_EVICT_FIFO.lock_irqsave();
+                    if fifo.len() > ARENA_EVICT_WATER {
+                        fifo.pop_front()
+                    } else {
+                        None
+                    }
+                };
                 let Some(bottom) = next else { break };
                 if !free_stack(bottom as *mut u8) {
                     // PTE section busy (another cpu): re-queue at the
