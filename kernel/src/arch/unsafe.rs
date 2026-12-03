@@ -5099,29 +5099,12 @@ pub mod riscv64 {
 
                 // Check if in interrupt context
                 if in_interrupt() {
-                    // R74 (preempt-count corruption self-heal): a NEGATIVE
-                    // preempt_count is never legal — it means an unpaired decrement
-                    // (double-executed spinlock-guard drop: the double-run engine's
-                    // fingerprint; r74g/r74h captures: two harts both executing as
-                    // the same pid, both faulting in user mode with preempt == -1
-                    // and dying through this no_context path as "in interrupt").
-                    // Treat it as corruption, not an IRQ context: reset the count and
-                    // let the fault be served as the ordinary user fault it is. The
-                    // task keeps running (and scheduling) instead of taking the
-                    // whole machine down; the R74-DOUBLE-SEED / noctx prints keep
-                    // naming the underlying double-run for the producer hunt.
-                    let pc = crate::interrupt::preempt::preempt_count();
-                    if pc < 0 {
-                        use core::fmt::Write;
-                        let mut w = crate::debug::backtrace::ConsoleWriter::new();
-                        let _ = write!(w,
-                            "trap: PREEMPT-UNDERFLOW pid={} pc={:#x} — healed to 0\n",
-                            crate::sched::get_current_pid(), pc);
-                        crate::interrupt::preempt::preempt_count_reset();
-                    } else {
-                        // Cannot sleep in interrupt context
-                        return no_context(regs, fault_addr);
-                    }
+                    // Cannot sleep in interrupt context. A negative
+                    // preempt_count (an unpaired decrement, the
+                    // double-run fingerprint) reads as interrupt context
+                    // too and takes the same path; it used to be reset to
+                    // 0 here so the fault was served as a user fault.
+                    return no_context(regs, fault_addr);
                 }
 
                     // Kernel mode access

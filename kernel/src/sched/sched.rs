@@ -3835,8 +3835,6 @@ pub fn schedule_dead_never_returns() {
     if let Some(cur0) = current() {
         cur0.terminal_pacing.store(true, core::sync::atomic::Ordering::Release);
     }
-    static TERM_RETRY_N: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0);
     static TERM_ENGAGE_N: core::sync::atomic::AtomicU32 =
         core::sync::atomic::AtomicU32::new(0);
     let mut rounds = 0u32;
@@ -3900,20 +3898,18 @@ pub fn schedule_dead_never_returns() {
                 cur_t.release_pick_ownership();
                 let pc = crate::interrupt::preempt::preempt_count();
                 if pc != 0 {
-                    // Leaked bits protect nothing on a task that will
-                    // never run again. Name them once per boot for the
-                    // count-producer hunt (F1 lane), then clear.
-                    let n = TERM_RETRY_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if n < 4 {
-        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above); polled-UART cost bounded by the budget.
-                        crate::pr_warn!(
-                            "TERM-DESCHED pid={} leaked preempt_count={:#x} cleared for final switch (round {})",
-                            crate::sched::edges::task_shared(cur).pid(),
-                            pc,
-                            rounds
-                        );
-                    }
-                    crate::interrupt::preempt::preempt_count_reset();
+                    // Reference do_exit(): "note: %s[%d] exited with
+                    // preempt_count %d", then preempt_count_set(
+                    // PREEMPT_ENABLED) — leaked bits protect nothing on a
+                    // task that will never run again. The count's producer
+                    // is the bug; this names it on every exit.
+                    crate::pr_warn!(
+                        "note: {}[{}] exited with preempt_count {:#x}",
+                        crate::sched::edges::task_shared(cur).comm_str(),
+                        crate::sched::edges::task_shared(cur).pid(),
+                        pc
+                    );
+                    crate::interrupt::preempt::preempt_count_repair();
                 }
                 // gw1 (oh-launch round 6): the count clear above is only
                 // half the terminal cleanup — see terminal_release_grq_

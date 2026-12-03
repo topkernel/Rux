@@ -292,24 +292,26 @@ pub fn preempt_count_sub2_at(
     let Some(w) = this_word() else {
         return;
     };
-    let prev = w.cnt.fetch_sub(val, core::sync::atomic::Ordering::Release);
-    let after = prev.wrapping_sub(val);
-    if after < 0 {
-        // Underflow is never legal: clamp to zero and report (the
-        // reference's DEBUG_PREEMPT warns; it never steals a live
-        // bracket). The report names the guard's drop site.
-        w.cnt.store(0, core::sync::atomic::Ordering::Release);
+    // Reference __preempt_count_sub(): a subtraction larger than the count
+    // is refused after a warning (DEBUG_LOCKS_WARN_ON) — the count is left
+    // as it is. It used to be clamped to 0 here, which hid the unpaired
+    // decrement. The report names the guard's drop site.
+    if let Err(prev) = w.cnt.fetch_update(
+        core::sync::atomic::Ordering::Release,
+        core::sync::atomic::Ordering::Relaxed,
+        |cur| if val > cur { None } else { Some(cur - val) },
+    ) {
         let pid = crate::sched::get_current_pid();
         crate::process::task::preempt_underflow_report(pid, prev, val, loc, site);
     }
 }
 
-/// USER-RETURN REPAIR (the per-CPU form of the UR-PC-REPAIR boundary
-/// fix): zero THIS cpu's word at the user-return boundary — the one
-/// point where any residue is provably phantom (the returning task's
-/// guard frames are fully unwound; the trap-exit IRQ accounting is
-/// complete). Called only from check_user_return with the capture line
-/// already emitted; budget/rate gates live there.
+/// preempt_count_set(PREEMPT_ENABLED) for this CPU: zero the count word.
+/// The reference kernel resets the count in two places, and only there —
+/// schedule_debug() after "BUG: scheduling while atomic", and do_exit()
+/// after "exited with preempt_count" — and this is their counterpart.
+/// The count itself is never repaired anywhere else: a wrong count is a
+/// bug to fix at its producer.
 #[inline]
 pub fn preempt_count_repair() {
     if let Some(w) = this_word() {
@@ -322,12 +324,6 @@ pub fn preempt_count_repair() {
 /// (double-executed guard drop during a double-run). Called only from
 /// the fault-path corruption self-heal, with a loud print alongside.
 #[inline]
-pub fn preempt_count_reset() {
-    if let Some(w) = this_word() {
-        w.cnt.store(0, core::sync::atomic::Ordering::Release);
-    }
-}
-
 /// USER-RETURN COUNT AUDIT (reference-shaped detection, no repair — the
 /// reference kernel has no count "repair" either: CONFIG_DEBUG_PREEMPT
 /// only BUGs on underflow, __might_sleep WARNs on invalid-context
