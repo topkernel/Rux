@@ -61,7 +61,7 @@ pub fn warn(file: &str, line: u32, condition: &str) {
 ///
 /// Called by the `bug_on!` macro — do not call directly in normal code.
 #[track_caller]
-pub fn bug(file: &str, line: u32) {
+pub fn bug(file: &str, line: u32) -> ! {
     let mut w = ConsoleWriter::new();
 
     // "cut here" marker
@@ -82,7 +82,7 @@ pub fn bug(file: &str, line: u32) {
     taint::add_taint(taint::TaintFlags::DIE);
 
     // Trigger panic — this never returns
-    panic!("BUG: kernel BUG at {}:{}", file, line);
+    panic!("BUG: kernel BUG at {}:{}", file, line)
 }
 
 /// WARN_ON_ONCE support: per-callsite `AtomicBool` to ensure a warning

@@ -404,11 +404,12 @@ macro_rules! bug_on {
 
 /// `bug!` — Unconditional fatal BUG.
 ///
-/// Always triggers a BUG and calls `panic!()`.
+/// Always triggers a BUG and calls `panic!()`. As an expression it has
+/// the never type, so it can close a branch that must produce a value.
 #[macro_export]
 macro_rules! bug {
     () => {
-        $crate::debug::bug::bug(file!(), line!());
+        $crate::debug::bug::bug(file!(), line!())
     };
 }
 
