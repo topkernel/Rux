@@ -1036,63 +1036,27 @@ pub(crate) fn release_task(task: *mut Task) {
         }
     }
 
-    // Leg-29A release-time heal: every child still linked on this dying
-    // task's children list at release was missed by every earlier
-    // reparent (the PF_EXITING-dest race's residue, or any future hole).
-    // Its Task page is about to be poisoned and reused — move the
-    // survivors to init NOW or their parent pointers dangle into freed
-    // memory forever (the TREE-PARENT-DEAD / sc304 chain class). Should
-    // stay empty on a fixed kernel; a TREE-RELEASE-HEAL line is the
-    // always-on detector that a hole reopened.
+    // Every child of this task was reparented when the task died (the
+    // reference's exit_notify → forget_original_parent does it for every
+    // thread, so release_task finds the list empty by construction and
+    // has no check here). A child still linked here would keep a parent
+    // pointer into the storage that is about to be freed. This used to
+    // move such children to init and report (TREE-RELEASE-HEAL). A child
+    // found here is a hole in the reparent path: report it, then BUG.
     {
         let mut stranded: alloc::vec::Vec<*mut Task> = alloc::vec::Vec::new();
         t.collect_children_pinned(&mut stranded);
         if !stranded.is_empty() {
-            let init = crate::sched::find_task_by_pid(1);
-            if !init.is_null() {
-                static HEAL_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if HEAL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-                    crate::pr_info!(
-                        "TREE-RELEASE-HEAL: pid {} released with {} children still linked; moved to init",
-                        t.pid(),
-                        stranded.len()
-                    );
-                }
-                for child in stranded {
-                    let ok = t.move_child(child, init);
-                    if !ok {
-                        Task::task_put(child);
-                        continue;
-                    }
-                    // A healed ZOMBIE child must be signalled so init
-                    // reaps it (same contract as the reparent mover:
-                    // full child_exit siginfo, child's exit_signal).
-                    // `child` is pinned (collect_children_pinned) and
-                    // still linked.
-                    let c = crate::process::edges::borrow_task(child);
-                    if c.state()
-                        == crate::process::task::TaskState::new(
-                            crate::process::task::TaskState::ZOMBIE,
-                        )
-                    {
-                        let mut info = crate::signal::SigInfo::child_exit(
-                            c.pid(),
-                            c.cred().uid,
-                            c.exit_code(),
-                            c.core_dumped(),
-                        );
-                        let orphan_sig = c.get_exit_signal();
-                        if orphan_sig != 0 {
-                            if orphan_sig != crate::signal::Signal::SIGCHLD as u8 {
-                                info.si_signo = orphan_sig as i32;
-                            }
-                            let _ = crate::signal::send_signal_with_info(1, info);
-                        }
-                    }
-                    Task::task_put(child);
-                }
+            crate::pr_err!(
+                "BUG: pid {} released with {} children still linked",
+                t.pid(),
+                stranded.len()
+            );
+            for child in &stranded {
+                let c = crate::process::edges::borrow_task(*child);
+                crate::pr_err!("BUG:   still-linked child pid {} state={:#x}", c.pid(), c.state().bits());
             }
+            crate::bug!();
         }
     }
 
