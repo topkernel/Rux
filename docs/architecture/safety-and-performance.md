@@ -2459,6 +2459,71 @@ and the taxonomy is amended rather than the bug reclassified.
   had the drift history); the reference has none. Kernel thread
   creation still runs on the caller's stack instead of a kthreadd's.
 
+## Self-heal removal round + entry discipline (2026-12-03/04)
+
+Round on branch rcu-tree (merged into main through 293c468d2): the
+scheduler/allocator/timer self-heal machinery that the reference has no
+counterpart for was deleted, the invariants moved to their use sites as
+BUG conditions, and the x86_64 NMI entry bug that produced the 12-03
+write-through family was fixed by porting the reference entry mechanics.
+
+Deleted mechanisms (each with its commit on rcu-tree):
+- scheduler: periodic orphan-rescan/relink, orphan watch, pending-resume
+  probe + watchdog, GrqPendingReport channel, timed-sleep rescue path
+  callers, pick-lie repair paths reachable from the wakeup path;
+- small_alloc: magazine-depth heal (alloc/free now BUG on the impossible
+  state instead of draining the magazine);
+- HPET: read-failure heal (heal_report/LAST_GOOD/backward clamp;
+  validated paired reads, BUG on mismatch);
+- kprobes: repair_sweep (a disabled entry steps passthrough instead of
+  being repaired);
+- process exit: release_task with children still linked is a BUG with
+  per-child state dump (the reference has no check here - children are
+  re-parented in exit_notify/forget_original_parent before release).
+
+Bug fixes found while the hiding places were removed:
+- riscv64 intermittent BUG: the trap entry left sscratch stale after the
+  first entry, so the next user->kernel entry read a kernel address as
+  the task pointer (2298cc53f, d559004c9); the irq-exit preemption path
+  called schedule() on its first invocation in a context that had never
+  fully entered (1251a6d19).
+- a take-path misjudgment introduced by this round itself (release qword
+  read as an ownership mark) was caught by the OH boot in 85s and fixed
+  (4bb815195): the audit fired because the condition existed, not because
+  the audit was wrong.
+
+x86_64 entry discipline (2b1cc7404, 293c468d2):
+- NMI entry ported from the reference asm_exc_nmi: IST stack (TSS IST2),
+  first_nmi/repeat_nmi nesting machinery, paranoid_entry/exit (both the
+  FSGSBASE and the rdmsr forms), user-origin frame on the task stack,
+  ARCH_SET_GS >= TASK_SIZE -> -EPERM. Before this commit the vector-2
+  stub trusted CS and then read %gs for a magic check - an NMI landing
+  in the pre-swapgs window faulted on the user base and the recursion
+  wrote through 385MB of memory (the root cause behind the "double
+  allocation" / "RCU grace period" / "epoll sleep" families).
+- Evidence: x86 release build rc=0; x86 suite all green (2062/2062
+  baseline, this tree: all passed); OH boots with the NMI watchdog ON:
+  5 boots, zero panics, zero double faults (pre-fix trees crashed within
+  minutes on the same image, P1 24s / c12 64s); riscv64 suite x10
+  2214/2214 (tip prefix 0c8e30b44, the two later commits touch
+  x86-only modules); aarch64 suite 1990/1993 with the 3 pre-existing
+  bpf: kprobe failures; riscv64+aarch64 builds rc=0 at the tip.
+
+Honest gaps:
+- the performance gate (syscost census / pbench / IF=0) was NOT run for
+  this round; the deleted paths were all cold diagnostics, the entry
+  changes are off the syscall hot path, but the gate has not produced
+  numbers - report stands as not-run;
+- #DB/#MC still lack their reference IST stacks (only the paranoid GS
+  handling is ported); tracked with the stack-infrastructure lane;
+- the %gs magic authenticity check in the ordinary entry paths
+  (TRAP_STUB/stub_spurious/syscall_entry) is still present; the
+  reference has no such self-heal - removal is a separate, separately
+  verified commit;
+- the NMI IST stack is a plain 16KB .bss array (reference: 8KB in
+  cpu_entry_area with guard pages); protection belongs to the
+  stack-infrastructure lane.
+
 ## Primitive INV index (literal ids — machine-greppable)
 
 Every id below is spelled literally for the unsafe_gate artifact

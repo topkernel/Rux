@@ -57,6 +57,19 @@ Rules:
 5. `transmute`/`transmute_copy` only through the audited
    `safety_cast` edge (size-asserted, Copy, same-type round trip) or
    for usize/fn-pointer round trips. No struct-to-struct transmutes.
+6. A trap entry that parks a register somewhere for the handler body's
+   duration resets that place before the handler body runs, because
+   the handler may switch context: the next task's first kernel-origin
+   trap would read the stale value. riscv64: the entry swaps `tp` into
+   `sscratch` and the reference's `handle_exception` stores zero there
+   right after saving the context. History: 2026-12-03, 3 of 26
+   riscv64 unit-test boots hit the `__schedule` identity BUG — a
+   kernel-origin frame was handled with `sscratch` still holding the
+   previous task's `tp`, the handler switched context (the irq-exit
+   preemption's first call fell through into `schedule()`), the new
+   task's next kernel-mode trap exchanged `tp` for the stale value and
+   the saved frame fixed the wrong identity for good (2298cc53f,
+   d559004c9).
 
 Review for:
 - [ ] Does any diff add/modify a struct that feeds container_of? If
@@ -69,6 +82,9 @@ Review for:
       struct? Replace with the offset_of-derived const.
 - [ ] Any new transmute? Must route through safety_cast with the
       size assert, or be a usize/fn-pointer round trip.
+- [ ] Any change to a trap entry or exit: is every register the entry
+      parks for the handler reset before the handler can reach the
+      scheduler, on every origin (user and kernel)?
 
 ## 2. Memory safety and ownership
 
@@ -257,7 +273,12 @@ Review for:
 
 ## 4. Scheduler and task lifecycle
 
-The rescue machinery must never convert suspicion into runnability.
+There is no rescue machinery. Since 2026-12-03 the wake path, the
+pick screen, `__schedule`'s entry, the idle loop and the exit path
+check each invariant where it is used and BUG on failure, like the
+reference; no scan re-links a task, rewrites a slot or releases an
+ownership mark. The rules below keep the history of the machinery that
+used to do so.
 History: K1-b (the phantom-relink sweep linked tasks whose owner may
 still be mid-switch toward them and relinked on first sighting with no
 aging — two harts resumed one task and tore the first instance's live
@@ -270,19 +291,24 @@ switcher's live stack").
 Rules:
 1. A task may be linked/picked only when its previous execution
    context is provably parked: not slot-named, not SWITCHING_OUT
-   marked (or the marker provably stale per R87P), ownership qword
-   clear, and — for rescue paths — the shape observed on TWO
-   consecutive sweeps with a frozen exec clock (never confirmed at
-   exec == 0).
-2. try_to_wake_up discipline: a target with PF_EXITING is never
-   woken; every external wake of an exiting task is stale.
+   marked, ownership qword clear. (History: the rescue paths that
+   used to re-link on a shape seen on two consecutive sweeps with a
+   frozen exec clock are removed; a RUNNING task on no queue and no
+   CPU is a BUG at the wake path.)
+2. try_to_wake_up discipline: an exiting task that is not sleeping
+   (RUNNING mid-exit, ZOMBIE, DEAD) is never woken — the reference's
+   `ttwu_state_match` returns 0. A sleeping task with PF_EXITING takes
+   the normal wake path: exit paths that sleep (the reference's
+   `exit_aio`) must be woken by their completion. History: the blanket
+   refusal wedged init's exit cascade (round 17 of the OH launch hunt).
 3. Ownership qword updates use the single aligned 8-byte store helpers
    (publish_pick_ownership / release_pick_ownership / the switch asm
    store); half-writes of the pair are forbidden.
 4. Exit paths free their kernel stacks on a guaranteed schedule or
    route the Task to a reaper that owns it (the K1 orphan-adoption
    fix); a Task whose stack may already be freed must be unreachable
-   by every pick path (the relink stack screen).
+   by every pick path. (History: the relink stack screen; the relink
+   paths are removed.)
 5. One task on one hart at all times: the affirm CAS (R56) is the last
    word — any path that can resume a task whose pick was already
    affirmed is a design bug, not a race to gate.
@@ -301,8 +327,10 @@ Rules:
    next switch to idle (8 boots, hbpwatch convicted the memcpy).
 
 Review for:
-- [ ] Any path linking a task without all five relink screens?
-- [ ] Any wake targeting a task that may be mid-exit?
+- [ ] Any path that re-links a task, rewrites a current slot or
+      releases an ownership mark on suspicion instead of BUGging?
+- [ ] Any wake that re-links or resumes a RUNNING task with PF_EXITING
+      set, or that refuses a sleeping one?
 - [ ] Any half-write of the ownership qword?
 - [ ] Any new deferred-free whose sweep trigger is not guaranteed?
 - [ ] Any second-resume path that bypasses the affirm CAS?
