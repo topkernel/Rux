@@ -525,7 +525,20 @@ pub fn vfs_remount(mountpoint: &str, new_flags: crate::fs::mount::MntFlags) -> R
             }
             Ok(())
         }
-        None => Err(errno::Errno::InvalidArgument.as_neg_i32()),
+        // The path sits on the root filesystem (no mount object covers
+        // it — the global root mount is inode-replacement and carries no
+        // VfsMountInternal to flag). Linux do_remount re-flags the
+        // mount COVERING the path (the parent filesystem here); this
+        // design has no flag object for it, so — exactly like
+        // vfs_remount_dentry's root case above — accept the remount
+        // with no flag change. Returning EINVAL here killed every
+        // namespace-sandbox setup that remounts a non-mountpoint
+        // read-only: systemd's ProtectSystem=strict re-flags "/", and
+        // StateDirectory preparation re-flags "/var/lib" — both EINVAL
+        // made accounts-daemon die 238/STATE_DIRECTORY, its dbus
+        // activation then timed out, and gdm3 exited 1 before ever
+        // spawning Xorg (ub2404, 2026-12-04).
+        None => Ok(()),
     }
 }
 
