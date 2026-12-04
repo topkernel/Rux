@@ -2483,7 +2483,16 @@ impl Task {
                     // benign redundant re-wake (an earlier wake or signal
                     // already made it runnable — the reference's
                     // ttwu_state_match drop).
-                    if t.state().is_sleeping() {
+                    // The verdict is the one wake_up_enqueue_opt made
+                    // UNDER the GRQ hold (WAKE_LOCKED_SLEEPING), never a
+                    // fresh state load: the lock is released by now and the
+                    // target is free to run and park again in between
+                    // (ubx151: rcu_sched was RUNNING at the locked read —
+                    // the reference's state-mismatch drop, enqueue funnel
+                    // refused nothing — and INTERRUPTIBLE again at the
+                    // old unlocked re-read microseconds later).
+                    let locked_sleeping = crate::sched::sched::wake_locked_verdict();
+                    if locked_sleeping == 1 {
                         // PID-0 exemption: the idle tasks are owned by
                         // their cpu's idle loop and wake_up_enqueue_opt
                         // refuses them by design (the documented
@@ -2557,15 +2566,23 @@ impl Task {
                             .running_on_cpu
                             .load(core::sync::atomic::Ordering::Acquire);
                         let anat_oc = t.on_cpu();
+                        // Which guard of the enqueue funnel refused (see
+                        // ENQ_REFUSAL): site in the high word, payload low.
+                        let anat_refusal = crate::sched::sched::ENQ_REFUSAL
+                            [crate::arch::cpu_id() as usize]
+                            .load(core::sync::atomic::Ordering::Relaxed);
                         panic!(
-                            "W2-WAKE-REFUSED-SLEEPING: sleeping target pid={} state={:#x} policy={:?} se.on_rq={} claim={} on_cpu={} pk={} (lost wake — the impossible refusal shape fired, fix the guard whose precondition is real)",
+                            "W2-WAKE-REFUSED-SLEEPING: target sleeping at the locked read pid={} {} state_now={:#x} policy={:?} se.on_rq={} claim={} on_cpu={} pk={} ti_flags={:#x} enq_refusal={:#x} (lost wake — a sleeping target left the enqueue funnel unlinked; enq_refusal site: 1=poison 2=dead 3=dl-throttled 4+policy=class-insert 0x10=unlinked; fix the guard whose precondition is real)",
                             pid,
+                            &*t.comm_str(),
                             t.state().bits(),
                             anat_policy,
                             anat_onrq,
                             anat_claim,
                             anat_oc,
-                            t.pick_state()
+                            t.pick_state(),
+                            t.ti_flags(),
+                            anat_refusal
                         );
                     }
                     return false;
