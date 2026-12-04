@@ -391,3 +391,16 @@ unbounded there — the UART driver's hex-debug printer family).
 Immediate mitigation for the fleet: the fuzzer's trace writes move to
 a file (already proven to change the shape) and the per-draw prints
 are dropped.
+
+## P0-U3 next-round instrument (2026-12-04): HMP sp capture at park
+
+The NMI backtrace printed only the leaf 5 frames (all core::fmt
+integer/hex formatting); the caller chain above is the hunt target.
+The capture also yields the spinning sp (0xffffffd602838840 class) —
+the next boot adds `-monitor unix:/home/william/rux-agents/soakline/
+hmp.sock,server,nowait`, triggers sysrq-l via /proc/sysrq-trigger
+(port-fixes' hmpread.py pattern), then reads x/64gx at the printed sp
+IN THE SAME park window (the spin is stable) and symbolizes the full
+frame chain with ksym.py. The tty console output layer is pure byte
+passthrough (write_output_raw -> puts_bytes) — the fmt spin lives in
+a caller above the captured leaf frames.
