@@ -12996,6 +12996,76 @@ pub mod x86_64 {
         // INV-ARCH-TRAP-40 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 
+        /// The faulting context's call chain and raw stack — the reference
+        /// oops's Call Trace plus Stack dump.  The frame-pointer chain
+        /// first, then every kernel-text word from the faulting rsp up to
+        /// the stack top (symbolized) and an ASCII rendering of the same
+        /// range.  The chain stops at an interrupt frame, so a task
+        /// interrupted deep inside the kernel is only visible in the raw
+        /// stack.  Reads go through the fault-safe probe helper: nothing
+        /// is written.
+        fn df_dump_stack(rsp: u64, rbp: u64, bottom: u64) {
+            use crate::debug::taskdump::{taskdump_hex, taskdump_raw_line};
+            taskdump_raw_line(b"\nCall chain (from the #DF frame):\n");
+            crate::debug::hardlockup::print_frame_chain(rbp);
+            // The frame-pointer chain stops at an interrupt frame,
+            // so a task interrupted deep inside the kernel shows
+            // only the interrupt's own frames.  Print the raw stack
+            // as well (the reference oops's `Stack:` dump): every
+            // kernel-text word from the faulting rsp up to the
+            // stack top, symbolized.
+            taskdump_raw_line(b"Stack (kernel-text words, rsp to the stack top):\n");
+            let top = bottom + crate::config::KERNEL_STACK_SIZE as u64;
+            let mut shown = 0;
+            // ASCII rendering of the same range, 64 bytes per line
+            // (the reference oops's raw Stack dump): lines with no
+            // printable byte are skipped.
+            const LINE: u64 = 64;
+            let mut line_start = rsp & !(LINE - 1);
+            let mut shown_lines = 0;
+            let mut a = line_start;
+            let mut col = 0usize;
+            let mut any = false;
+            let mut text = [0u8; LINE as usize];
+            while a + 8 <= top && shown < 200 && shown_lines < 300 {
+                let v = crate::debug::forensics_edges::diag_read_qword(a as usize);
+                if let Some((name, base, _size)) = crate::debug::ksyms::lookup(v) {
+                    taskdump_raw_line(b" [");
+                    taskdump_hex(a);
+                    taskdump_raw_line(b"] ");
+                    taskdump_raw_line(name.as_bytes());
+                    taskdump_raw_line(b"+0x");
+                    taskdump_hex(v.wrapping_sub(base));
+                    taskdump_raw_line(b"\n");
+                    shown += 1;
+                }
+                if v != 0 {
+                    any = true;
+                }
+                let bytes = v.to_le_bytes();
+                for (i, b) in bytes.iter().enumerate() {
+                    let c = if (0x20..0x7f).contains(b) { *b } else { b'.' };
+                    let idx = (col * 8 + i) % LINE as usize;
+                    text[idx] = c;
+                }
+                col += 1;
+                a += 8;
+                if col == (LINE / 8) as usize {
+                    if any {
+                        taskdump_raw_line(b"  ");
+                        taskdump_hex(line_start);
+                        taskdump_raw_line(b"  ");
+                        taskdump_raw_line(&text);
+                        taskdump_raw_line(b"\n");
+                        shown_lines += 1;
+                    }
+                    line_start = a;
+                    col = 0;
+                    any = false;
+                    text = [0u8; LINE as usize];
+                }
+            }
+        }
         /// Double-fault dump (IST1 stub target).  Raw serial only: no
         /// allocation, no printk machinery — the kernel state is unrecoverable.
         ///
@@ -13111,6 +13181,12 @@ pub mod x86_64 {
             // task's own cr3): the rsp at a nested #DF delivery is
             // already wherever the first fault left it, so an rsp band
             // rejects genuine deep overflows.
+            // The chain and the raw stack print for every #DF, before
+            // the classification below: a miss (which halts the machine)
+            // needs the same context as a stack overflow.
+            if bottom != 0 {
+                df_dump_stack(rsp, rbp, bottom);
+            }
             let guard_hit = own_cr3
                 && cr2 >= bottom.saturating_sub(GUARD_SPAN)
                 && cr2 < bottom;
@@ -13130,39 +13206,6 @@ pub mod x86_64 {
                     taskdump_raw_line(b" comm=");
                     taskdump_raw_line(&cb[..cl]);
                     taskdump_raw_line(b"\n(the system continues; the task is killed - the reference's handle_stack_overflow policy)\n");
-                    // The reference oopses WITH the full stack trace
-                    // (show_regs + call trace): the overflowed chain's own
-                    // frames are what name the stack hog.  Walk the
-                    // faulting context's rbp chain through the NMI-safe
-                    // probe (the frames are below the guard, in the dead
-                    // task's stack - reads fault-safe via __ex_table).
-                    taskdump_raw_line(b"Overflowed chain (from the #DF frame):\n");
-                    crate::debug::hardlockup::print_frame_chain(rbp);
-                    // The frame-pointer chain stops at an interrupt frame,
-                    // so a task interrupted deep inside the kernel shows
-                    // only the interrupt's own frames.  Print the raw stack
-                    // as well (the reference oops's `Stack:` dump): every
-                    // kernel-text word from the faulting rsp up to the
-                    // stack top, symbolized.
-                    taskdump_raw_line(b"Stack (kernel-text words, rsp to the stack top):\n");
-                    let top = bottom + crate::config::KERNEL_STACK_SIZE as u64;
-                    let mut shown = 0;
-                    let mut a = rsp & !7;
-                    while a + 8 <= top && shown < 200 {
-                        let v = crate::debug::forensics_edges::diag_read_qword(a as usize);
-                        if let Some((name, base, _size)) = crate::debug::ksyms::lookup(v) {
-                            taskdump_raw_line(b" [");
-                            taskdump_hex(a);
-                            taskdump_raw_line(b"] ");
-                            taskdump_raw_line(name.as_bytes());
-                            taskdump_raw_line(b"+0x");
-                            taskdump_hex(v.wrapping_sub(base));
-                            taskdump_raw_line(b"\n");
-                            shown += 1;
-                        }
-                        a += 8;
-                    }
-                    taskdump_raw_line(b"\n");
                 }
                 // Kill the overflowing task from the safe IST1 context and
                 // let the exit schedule the next task in (the reference's
