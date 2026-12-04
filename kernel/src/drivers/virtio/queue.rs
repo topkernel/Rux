@@ -640,18 +640,18 @@ impl VirtQueue {
         // 10s deadline + kick-and-walk leg; the poll path had NEITHER —
         // poll_only skipped the deadline entirely and its only "recovery"
         // was the caller's post-timeout retry, which re-poll the same dead
-        // ring. Now the poll path gets the same discipline, wall-clock
-        // based (read_time: TSC-derived, IRQ-independent — a deadline on
+        // ring. The poll path gets the same wall-clock deadline
+        // (read_time: TSC-derived, IRQ-independent — a deadline on
         // jiffies would never fire under an irqsave guard):
-        //   - every 10 ms: re-kick the device (covers a lost/quiet kick —
-        //     an un-kicked chain's completion NEVER arrives no matter how
-        //     long we spin) and run the completion walker in this task's
-        //     context (covers irq_exit softirq deferral: with a preempt
-        //     guard held, irq_exit defers Block softirqs to ksoftirqd,
-        //     and ksoftirqd cannot run under our guard on this CPU — the
-        //     walker is the last-line consumer when no interrupt dispatch
-        //     will ever come; process-context calls take the blocking
-        //     acquire, exactly like the drain/rescue paths);
+        //   - every 10 ms: run the completion walker in this task's
+        //     context (the designed consumer for a guard-held context:
+        //     irq_exit defers Block softirqs to ksoftirqd, and ksoftirqd
+        //     cannot run under our guard on this CPU — no interrupt
+        //     dispatch will ever drain the ring for us). NO-HEAL
+        //     (2026-12-04): the re-kick that used to precede the walk is
+        //     deleted — retrying a lost/quiet kick hid the submission
+        //     bug; a chain that was never kicked now surfaces at the
+        //     deadline below.
         //   - at the 10 s deadline: same terminal behavior as the sleep
         //     path — return the prev_used sentinel so the caller runs its
         //     bounded late-drain, flags the tombstone, and fails loudly.
@@ -694,23 +694,15 @@ impl VirtQueue {
         let mut deadline = 0u64;
         let mut deadline_timer = 0u64; // 0 = not armed
         let mut poll_fallback = false; // timer budget exhausted: 1-jiffy re-arms
-        // SLEEP-PATH RECOVER LEG (oh-speed, the bistable 10s boot cliff):
-        // the waiter-side rescue below only runs when a WAKE arrives; a
-        // fully lost interrupt (device completed, no wake ever comes)
-        // left the sleeper stranded until the 10s deadline — measured on
-        // the OH boots as one 10.00s EXT4-BIGLOCK hold (holder blocked in
-        // a single sync read while EVERY other ext4 op queued behind the
-        // global lock; samgr InitProfile spent 10037ms locked out; the
-        // face hits ~1/8-1/14 boots and turns a 4.5s boot into 14.5s).
-        // The poll path got a 10ms re-kick+walk leg (lb66); the sleep
-        // path now gets the same discipline at a coarser cadence: a
-        // periodic recover WAKE (timer) so the kick/walk/rescue below
-        // runs every SLEEP_RECOVER_MS instead of only at the 10s edge.
-        // The timer is armed per sleep and deleted on wake — a healthy
-        // completion (interrupt wake in µs/ms) never observes it.
-        const SLEEP_RECOVER_MS: u64 = 250;
-        let mut recover_at = u64::MAX; // gate: only the !poll_only path arms it
-        let mut wait_started = 0u64;
+        // NO-HEAL (2026-12-04): the sleep-path recover leg (a 250 ms
+        // periodic recover wake driving re-kick + walk) is deleted. It
+        // kept a wait alive through a dead interrupt engine (the bistable
+        // 10s boot cliff: on ~1/8-1/14 OH boots the lost-IRQ face turned a
+        // 4.5 s boot into 14.5 s of covered stalls) — the strand never
+        // surfaced. A lost engine now surfaces at the wall-clock deadline
+        // as the prev_used sentinel and the caller's loud late-drain.
+        // The 10 s deadline timer below is the reference-shaped timeout
+        // (blk-mq -> fail the request); it stays.
         if !poll_only {
             deadline = crate::drivers::timer::get_jiffies()
                 .saturating_add(crate::drivers::timer::msecs_to_jiffies(10_000));
@@ -719,10 +711,6 @@ impl VirtQueue {
             if deadline_timer == 0 {
                 poll_fallback = true;
             }
-            let now = crate::drivers::timer::get_jiffies();
-            wait_started = now;
-            recover_at = now
-                .saturating_add(crate::drivers::timer::msecs_to_jiffies(SLEEP_RECOVER_MS));
         }
 
         let result = 'wait_done: {
@@ -759,10 +747,19 @@ impl VirtQueue {
                                     );
                                     break 'wait_done prev_used;
                                 }
-                                // Recovery pass: lost/quiet kick, or a
-                                // completion the deferred softirq never
-                                // consumed. Cheap when caught up.
-                                crate::drivers::virtio::pci_blk_kick(blk_slot);
+                                // NO-HEAL (2026-12-04): the recovery pass
+                                // used to re-KICK the device here first —
+                                // a retry of a lost/quiet kick, i.e. the
+                                // submission bug papered over every 10 ms.
+                                // The kick is gone; the WALK stays (it is
+                                // the designed completion consumer for a
+                                // guard-held context — the block softirq
+                                // cannot run under our guard, so this
+                                // task is the only task that can drain
+                                // real landed completions). A chain whose
+                                // kick was genuinely lost now surfaces at
+                                // the wall-clock deadline as the
+                                // POLLSTALL-DL sentinel below.
                                 crate::drivers::virtio::pci_process_async_completions_slot(
                                     blk_slot,
                                 );
@@ -812,37 +809,18 @@ impl VirtQueue {
                     break 'wait_done used_ring_idx(used_ring);
                 }
 
-                // SLEEP-PATH RECOVER PASS (see the SLEEP_RECOVER_MS block
-                // above): the completion has NOT landed and the recover
-                // gate is due — re-kick the device (a lost/quiet kick's
-                // completion never arrives no matter how long we sleep)
-                // and run the completion walker in this task's context
-                // (covers a used ring the deferred softirq never consumed
-                // AND the lagged-completion freeze the waiter-side rescue
-                // below handles per-wake — here it runs even with no wake
-                // at all, because the recover TIMER woke us). Mirrors the
-                // poll path's 10ms leg at this path's coarser cadence.
-                // The forensic print fires only for waits already >=1s
-                // outstanding (a genuinely anomalous IO under this rig's
-                // µs-ms completion class) so a host-load hiccup cannot
-                // spam the serial.
-                if crate::drivers::timer::get_jiffies() >= recover_at {
-                    let now = crate::drivers::timer::get_jiffies();
-                    if now >= wait_started
-                        + crate::drivers::timer::msecs_to_jiffies(1_000)
-                    {
-                        crate::drivers::virtio::vw_report("sync-recover");
-                    }
-                    crate::drivers::virtio::pci_blk_kick(blk_slot);
-                    crate::drivers::virtio::pci_process_async_completions_slot(blk_slot);
-                    // SAFETY: resp_done reads the caller-owned response byte.
-                    if resp_done(resp_status) {
-                        break 'wait_done used_ring_idx(used_ring);
-                    }
-                    recover_at = now.saturating_add(
-                        crate::drivers::timer::msecs_to_jiffies(SLEEP_RECOVER_MS),
-                    );
-                }
+                // NO-HEAL (2026-12-04): the 250 ms recover pass (re-kick
+                // + walk driven by a periodic recover timer) is deleted.
+                // The re-kick retried a lost/quiet kick — the submission
+                // bug — every 250 ms; the timer kept the wait alive
+                // through a dead interrupt engine so the strand never
+                // surfaced until the 10 s deadline. A lost engine now
+                // surfaces at the deadline as the prev_used sentinel and
+                // the caller's loud late-drain path; a lost kick
+                // surfaces the same way instead of self-healing. The
+                // per-wake lag drain below still consumes real landed
+                // completions after genuine wakes (walker-lag
+                // consumption, not recovery).
 
                 // Register on the wait queue with the task state set to
                 // INTERRUPTIBLE under the queue lock (prepare_to_wait), then
@@ -883,17 +861,21 @@ impl VirtQueue {
                 // so this is the last point the deadline can abort without a
                 // wake. The deadline timer (or the 1-jiffy fallback re-arm)
                 // makes sure schedule() comes back at or after it.
+                //
+                // NO-HEAL (2026-12-04): the "final chance" re-kick is
+                // deleted — retrying the submit notification at the
+                // failure edge recovered lost kicks and hid their
+                // producer. The final WALK stays: consuming real landed
+                // completions before abandoning is correctness (a
+                // completed-but-unconsumed request must deliver its
+                // status, not time out).
                 if (deadline_timer != 0 || poll_fallback)
                     && crate::drivers::timer::get_jiffies() >= deadline
                 {
                     wait_queue.finish_wait(current);
                     // Same R36-B2 compensation as above.
                     crate::sched::dequeue_task(&*current);
-                    // Final chance: a lost KICK (quiet batch submit nobody
-                    // drained) recovers here — kick and walk once, then
-                    // re-check before reporting the timeout sentinel.
                     crate::drivers::virtio::vw_report("sync-deadline");
-                    crate::drivers::virtio::pci_blk_kick(blk_slot);
                     crate::drivers::virtio::pci_process_async_completions_slot(blk_slot);
                     if resp_done(resp_status) {
                         break 'wait_done used_ring_idx(used_ring);
@@ -933,32 +915,19 @@ break 'wait_done prev_used;
                         continue;
                     }
                 } else {
-                    // Sleep until woken by interrupt
-                    // R54: schedule() now restores the caller's SIE state; wait-path callers re-arm explicitly (semaphore.rs discipline) so ticks/IPIs reach this CPU across the wait loop.
-                    //
-                    // SLEEP-PATH RECOVER WAKE (see the SLEEP_RECOVER_MS
-                    // block): with ONLY the wait-queue as a wake source, a
-                    // fully lost interrupt meant schedule() never returned
-                    // until the 10s deadline timer. Arm a short one-shot
-                    // wakeup so the recover pass above runs every
-                    // SLEEP_RECOVER_MS even with no interrupt at all; the
-                    // timer is deleted on wake (a healthy completion in
-                    // µs/ms never observes it). Timer-table exhaustion
-                    // degrades to the old behavior (wait-queue + 10s
-                    // deadline) — never worse than before.
-                    let rid = {
-                        let pid = crate::sched::get_current_pid();
-                        let at = crate::drivers::timer::get_jiffies().saturating_add(
-                            crate::drivers::timer::msecs_to_jiffies(SLEEP_RECOVER_MS),
-                        );
-                        crate::timer::add_timer_wakeup(at, pid)
-                    };
+                    // Sleep until woken by interrupt (or by the 10 s
+                    // deadline timer). NO-HEAL (2026-12-04): the 250 ms
+                    // recover wake that used to be armed here is deleted
+                    // with the recover pass — a dead interrupt engine
+                    // surfaces at the deadline now, it is not kept alive
+                    // by periodic synthetic wakes.
+                    // R54: schedule() restores the caller's SIE state;
+                    // wait-path callers re-arm explicitly (semaphore.rs
+                    // discipline) so ticks/IPIs reach this CPU across the
+                    // wait loop.
                     crate::arch::cpu::restore_irq(true);
                     crate::sched::schedule();
                     VW_WAIT_SCHED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if rid != 0 {
-                        crate::timer::del_timer(rid);
-                    }
                 }
 
                 // Remove from wait queue and restore RUNNING state, then loop

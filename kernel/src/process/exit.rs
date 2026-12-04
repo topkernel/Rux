@@ -1025,15 +1025,26 @@ pub(crate) fn release_task(task: *mut Task) {
     // E8-REPAR: screen the parent pointer first — do_wait claimed the
     // child under the tree lock (parent forced None), so a Some here is
     // either the normal pre-claim path or a stale pointer planted by
-    // older corruption; never dereference an implausible one.
+    // older corruption.
+    // NO-HEAL (2026-12-04): the screen stays as the DETECTOR; the old
+    // code silently SKIPPED the detach for an implausible pointer —
+    // hiding the corruption while the child's stale parent link survived
+    // into the free. A live claimed child's parent pointer is
+    // tree-lock-maintained; implausible means the discipline is broken.
     let parent_ptr = t.parent_ptr();
     if let Some(parent) = parent_ptr {
-        if Task::is_plausible_task_ptr(parent) {
-            // Screened plausible above; remove_child takes the tree
-            // lock itself.
-            crate::process::edges::borrow_task(parent as *mut Task)
-                .remove_child(task);
+        if !Task::is_plausible_task_ptr(parent) {
+            crate::pr_err!(
+                "BUG: release of pid {} names implausible parent 0x{:x} (tree-lock discipline broken)",
+                t.pid(),
+                parent as usize
+            );
+            crate::bug!();
         }
+        // Screened plausible above; remove_child takes the tree
+        // lock itself.
+        crate::process::edges::borrow_task(parent as *mut Task)
+            .remove_child(task);
     }
 
     // Every child of this task was reparented when the task died (the
@@ -2734,8 +2745,22 @@ fn reparent_children_to_init(dying: &Task) {
             // The final8 panic died on `(*pp).signal` of a freed
             // ancestor at exit.rs:954; a stale hop now bails to init
             // instead of faulting.
+            //
+            // NO-HEAL (2026-12-04): the plausibility screen stays as the
+            // DETECTOR, but the silent bail-to-init is gone. The walk
+            // runs under PROCESS_TREE_LOCK from the LEADER's maintained
+            // parent field, and every chain release must pass
+            // remove_child under this lock first — no hop can be freed
+            // or stale by the locking discipline. A stale hop is a
+            // discipline violation (the final8 panic class); reparenting
+            // the orphans to init on the side hides it.
             if !Task::is_plausible_task_ptr(pp) {
-                break;
+                crate::pr_err!(
+                    "BUG: subreaper walk hop 0x{:x} implausible after {} hops (parent chain discipline broken)",
+                    pp as usize,
+                    hops
+                );
+                crate::bug!();
             }
             if pp == dying_p || pp == init || hops > 64 {
                 break;
@@ -2743,25 +2768,25 @@ fn reparent_children_to_init(dying: &Task) {
             let is_reaper = crate::process::edges::borrow_task(pp)
                 .signal
                 .as_ref()
-                .and_then(|s| {
-                    // E8-REPAR follow-up (sc304 Oops): a recycled
-                    // ancestor's Task passed is_plausible_task_ptr but
-                    // its `signal` Arc slot held a USER-range garbage
-                    // pointer — AtomicBool::load faulted at
-                    // 0x7ff08b80f820 under this lock and the Oops-killed
-                    // task wedged the boot holding PROCESS_TREE_LOCK.
-                    // Validate the SignalStruct pointer's RANGE (same
-                    // linear-map window as the task check; SignalStruct
-                    // is heap-allocated inside it) before the atomic
-                    // load; garbage => treat the hop as non-reaper and
-                    // stop the walk here (dest stays init).
+                .map(|s| {
+                    // E8-REPAR follow-up (sc304 Oops) — NO-HEAL
+                    // (2026-12-04): the range check stays as the
+                    // DETECTOR; the old code treated a USER-range garbage
+                    // SignalStruct pointer as "non-reaper" and stopped
+                    // the walk (dest stays init), hiding tree/page
+                    // corruption. Under the tree lock a live hop's
+                    // signal slot cannot be garbage: panic.
                     const MAP_BASE: usize = crate::arch::mm::memory_layout::PAGE_OFFSET;
                     const MAP_SPAN: usize = 0x10_0000_0000; // 64 GiB
                     let raw = alloc::sync::Arc::as_ptr(s) as usize;
                     if raw < MAP_BASE || raw >= MAP_BASE + MAP_SPAN {
-                        return None;
+                        crate::pr_err!(
+                            "BUG: subreaper walk hop pid-level corruption: signal struct 0x{:x} out of kernel range",
+                            raw
+                        );
+                        crate::bug!();
                     }
-                    Some(s.is_child_subreaper.load(core::sync::atomic::Ordering::Acquire))
+                    s.is_child_subreaper.load(core::sync::atomic::Ordering::Acquire)
                 })
                 .unwrap_or(false);
             let pp_exiting = crate::process::edges::borrow_task(pp)
