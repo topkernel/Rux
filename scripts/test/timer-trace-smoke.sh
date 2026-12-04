@@ -120,8 +120,8 @@ grep -a "===TT" "$LOG" | head -20
 
 # Verdict (the serial console appends \r; strip it before matching)
 fail=0
-tr -d '\r' < "$LOG" | grep -aq "^timer:timer_expire_entry$" || { echo "FAIL: timer_expire_entry not in available_events"; fail=1; }
-tr -d '\r' < "$LOG" | grep -aq "^timer:timer_expire_exit$" || { echo "FAIL: timer_expire_exit not in available_events"; fail=1; }
+grep -aq "^timer:timer_expire_entry$" < <(tr -d '\r' < "$LOG") || { echo "FAIL: timer_expire_entry not in available_events"; fail=1; }
+grep -aq "^timer:timer_expire_exit$" < <(tr -d '\r' < "$LOG") || { echo "FAIL: timer_expire_exit not in available_events"; fail=1; }
 grep -aq "timer_expire_entry: timer=" "$LOG" || { echo "FAIL: no entry records"; fail=1; }
 grep -aq "timer_expire_exit: timer=" "$LOG" || { echo "FAIL: no exit records"; fail=1; }
 if [ "$fail" = 0 ]; then echo "timer-trace-smoke: PASS ($ARCH)"; else echo "timer-trace-smoke: FAIL ($ARCH)"; fi

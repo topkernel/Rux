@@ -96,12 +96,12 @@ grep -a "===DD" "$LOG" | head -12
 fail=0
 PROMPT='root.*#'
 L=$(tr -d '\r' < "$LOG")
-echo "$L" | grep -q "process/fork.rs:[0-9]* \[rux\]pr_debug -p \"" || { echo "FAIL: no listing rows"; fail=1; }
+grep -q "process/fork.rs:[0-9]* \[rux\]pr_debug -p \"" <<<"$L" || { echo "FAIL: no listing rows"; fail=1; }
 # After arming, at least one fork.rs row flips to +p
-echo "$L" | grep -q "process/fork.rs:[0-9]* \[rux\]pr_debug +p \"" || { echo "FAIL: file +p arm did not stick"; fail=1; }
+grep -q "process/fork.rs:[0-9]* \[rux\]pr_debug +p \"" <<<"$L" || { echo "FAIL: file +p arm did not stick"; fail=1; }
 # A fired site printed through the console between arm and disarm
-echo "$L" | grep -q "fork: parent=" || { echo "FAIL: no debug line fired"; fail=1; }
+grep -q "fork: parent=" <<<"$L" || { echo "FAIL: no debug line fired"; fail=1; }
 # func query rejected with the module's EINVAL note
-echo "$L" | grep -q "func queries unsupported" || { echo "FAIL: func query not rejected"; fail=1; }
+grep -q "func queries unsupported" <<<"$L" || { echo "FAIL: func query not rejected"; fail=1; }
 if [ "$fail" = 0 ]; then echo "dyndbg-smoke: PASS ($ARCH)"; else echo "dyndbg-smoke: FAIL ($ARCH)"; fi
 exit $fail
