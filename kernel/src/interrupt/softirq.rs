@@ -466,15 +466,17 @@ pub fn invoke_softirq() {
         return;
     }
 
-    // Run inline, like the reference's CONFIG_HAVE_IRQ_EXIT_ON_IRQ_STACK=n
-    // configuration.  The own-stack switch (do_softirq_own_stack) is
-    // KVM-timing-fragile: under KVM the first OH boot triple-faults at the
-    // first UART IRQ (29-33 boot-loop resets per round, never reaching
-    // appspawn), while TCG boots deep with the switch enabled - the switch
-    // has a race window that TCG never hits.  Re-enable only after that
-    // race is root-caused (tracked separately); until then the softirqs
-    // run on the interrupted stack, the configuration the reference ships
-    // when HAVE_IRQ_EXIT_ON_IRQ_STACK is off.
+    // Run inline on the interrupted stack, like the reference's
+    // CONFIG_HAVE_IRQ_EXIT_ON_IRQ_STACK=n configuration (the state main
+    // ships since f8c4b5e66).  The own-stack switch is RESTORED and kept
+    // mechanically verified (kernel/src/tests/p2_own_stack_switch.rs,
+    // do_softirq_own_stack + hardirq_stack_in_use are live), but it is NOT
+    // wired back into this dispatch site: with the window on the hardirq
+    // stack, KVM OH boots reset-loop (29-33 reset cycles, deaths mid-print,
+    // hres-gate flapping x183/boot, zero on every control) — see the
+    // race notes in do_softirq_own_stack for the captured evidence (the
+    // GS-bracket desync is fixed; a second, timer/hres-correlated face
+    // remains open).
     let overflow = __do_softirq();
 
     if overflow {
@@ -501,7 +503,10 @@ pub fn softirq_pending_raw(cpu: usize) -> u32 {
 /// switch that was deleted over a ra-clobber bug; the rebuild routes
 /// through the audited call_on_stack primitive in the x86_64 arch floor
 /// (full caller-saved clobber list, INV-ARCH-TRAP-79), so the switch is
-
+/// back exactly as the reference defines it.
+fn do_softirq_own_stack() -> bool {
+    crate::arch::do_softirq_own_stack()
+}
 
 // ============================================================================
 // Query functions
