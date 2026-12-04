@@ -98,7 +98,7 @@ kernel_stack_size = 131072
 # and the P5 watermark harness had already measured the same task class
 # at 126,368/131,072 (96%) on a healthy boot.  128 KB is measurably
 # insufficient for the OH service storm; 256 KB = 2x the observed max.
-kernel_stack_size_x86_64 = 262144
+kernel_stack_size_x86_64 = 131072
 # Buddy allocator max order
 buddy_max_order = 20
 # Slab cache count

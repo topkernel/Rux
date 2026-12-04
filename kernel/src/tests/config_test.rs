@@ -57,13 +57,13 @@ pub fn test_config() {
     // 131,072-byte vmap stack, and the P5 watermark harness measured the
     // same task class at 126,368/131,072 (96%) on a healthy boot.
     #[cfg(target_arch = "x86_64")]
-    test_assert_eq!(KERNEL_STACK_SIZE, 262144, "KERNEL_STACK_SIZE == 256KB (x86_64)");
+    test_assert_eq!(KERNEL_STACK_SIZE, 131072, "KERNEL_STACK_SIZE == 128KB (reverted for bisect)");
     #[cfg(not(target_arch = "x86_64"))]
     test_assert_eq!(KERNEL_STACK_SIZE, 131072, "KERNEL_STACK_SIZE == 128KB (non-x86_64)");
     // kernel_stack_size: 128KB on every arch since 8734020c; x86_64
     // 256KB per the measured OH depth above.
     #[cfg(target_arch = "x86_64")]
-    test_assert_eq!(KERNEL_STACK_SIZE, 262144, "KERNEL_STACK_SIZE == 256KB");
+    test_assert_eq!(KERNEL_STACK_SIZE, 131072, "KERNEL_STACK_SIZE == 128KB");
     #[cfg(not(target_arch = "x86_64"))]
     test_assert_eq!(KERNEL_STACK_SIZE, 131072, "KERNEL_STACK_SIZE == 128KB");
 
