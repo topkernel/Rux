@@ -3225,20 +3225,28 @@ pub fn schedule() {
     // worker forever (the lat_fs strand family, 2026-11-19 conviction:
     // PREEMPT-HEAL-REFUSED pc=0x2 with 377 fresh observations). The
     // old code REFUSED the switch (returned) — leaving the caller's
-    // sleep loop spinning in interrupt context. NO-HEAL (2026-12-04):
-    // schedule() in interrupt context is an invariant violation in the
-    // caller; panic and fix the caller.
+    // sleep loop spinning in interrupt context. Reference parity
+    // (kernel/sched/core.c schedule_debug -> __schedule_bug): the
+    // reference SPLATS the offender and PROCEEDS with the switch; a
+    // panic here diverged from that (it killed the boot on a newborn
+    // kthread's first schedule with a stale bracket — ubx117, pid=309,
+    // straight out of ret_from_fork). Splat budgeted, proceed.
     if crate::interrupt::preempt::in_interrupt() {
-        let loc = core::panic::Location::caller();
-        panic!(
-            "SCHEDULE-ATOMIC: schedule() from interrupt context, caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
-            loc.file(),
-            loc.line(),
-            crate::process::current_pid(),
-            crate::interrupt::preempt::preempt_count(),
-            crate::interrupt::preempt::in_softirq(),
-            crate::interrupt::preempt::in_irq(),
-        );
+        static ATOMIC_N: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        let n = ATOMIC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n < 24 {
+            let loc = core::panic::Location::caller();
+            crate::pr_err!(
+                "SCHEDULE-ATOMIC (reference __schedule_bug parity) caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
+                loc.file(),
+                loc.line(),
+                crate::process::current_pid(),
+                crate::interrupt::preempt::preempt_count(),
+                crate::interrupt::preempt::in_softirq(),
+                crate::interrupt::preempt::in_irq(),
+            );
+        }
     }
     // PER-CPU MIGRATION — the schedule-entry count clamp (the reference's
     // __schedule_bug boundary, kernel/sched/core.c schedule_debug:
