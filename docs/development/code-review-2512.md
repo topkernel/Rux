@@ -437,3 +437,15 @@ Next: walk the mm drop/free path for the ledger clear call
 (set_live_bit(ppn,false)); boot SMP2 repeatedly to bound the rate;
 check whether the ledger clear site runs before or after the actual
 buddy free under the new call_rcu deferral.
+
+## P0-U4 sharpened (2026-12-04): the unchecked free_page_table variant
+
+free_user_page_tables' table frees go through free_page_table_checked
+(which does the ledger take). free_page_table — the UNCHECKED variant —
+skips the ledger take entirely (its comment says the take "used to live
+here" and was removed as a duplicate) AND early-returns when
+alloc_stage != Late. Any PT frame freed through the unchecked variant
+(skipped take) leaves the ledger live bit set -> the next allocation of
+that frame is a convicted DOUBLE-ALLOC, exactly P0-U4. Enumerate every
+free_page_table (unchecked) caller and route PT-classified frames
+through the checked variant.
