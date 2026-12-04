@@ -429,6 +429,8 @@ fn generate_config_gz_text(config: &toml::Value) {
     if existing != content {
         fs::write(&out_file, content).expect("Failed to write config_text_generated.rs");
     }
+}
+
 /// Scan the kernel source tree for `pr_debug!` call sites and emit the
 /// dynamic-debug site table (OUT_DIR/dyndbg_sites.rs): (file, line,
 /// format) rows, file relative to kernel/src — the same spelling the
