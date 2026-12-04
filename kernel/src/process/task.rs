@@ -127,25 +127,15 @@ impl StackCache {
 static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
 
 
-// ===== Leg-17 packed kstack slab — x86_64 ONLY =====
+// ===== Packed kstack slab — x86_64 ONLY =====
 //
-// The buddy only serves power-of-two blocks, so a non-power-of-two
-// stack request consumes a whole larger block. KERNEL_STACK_SIZE on
-// x86_64 is 128KB (see Kernel.toml kernel_stack_size_x86_64): the
-// interim 80KB carve (3 x 80KB = 240KB per 256KB order-6 block, ~15KB
-// margin) held for OH boots but NOT under LTP — the depth-capped (40)
-// recursive symlink resolution in fs/vfs.rs costs ~2240B of stack per
-// nested hop ≈ 90KB for a maximal chain, past the 80KB bottom before
-// the depth counter can return ELOOP (nftw01 chunk@700 boot panic,
-// 4/4 deterministic, 2026-11-02; rsp 19KB below the bottom, frames
-// torn through a recycled adjacent slot, ret to rip=0). 128KB restores
-// the riscv64-parity floor this file's history already documents for
-// deep-nesting kernels.
-//
-// At 128KB the carver serves TWO slots per 256KB order-6 block with
-// zero tail waste, and the buddy fallback is one perfectly-packed
-// order-5 block (the slab is then pure bookkeeping; kept so exhausted
-// order-6 blocks still fall back cleanly).
+// STACK-SIZE ALIGNMENT (2026-12-04 user directive): KERNEL_STACK_SIZE is
+// the reference's THREAD_SIZE (16KB) on every arch (see Kernel.toml for
+// the history it unmasks).  A chain that overflows it is a stack hog
+// (oversized on-stack buffer or unbounded recursion) surfaced by the
+// guard-page #DF overflow kill — locate and fix the hog, do not grow the
+// stack.  The slab carves one order-4 buddy block into four exact 16KB
+// slots.
 //
 // Slot state lives in a side table under KSTACK_BLOCKS — the stack
 // pages themselves stay pure (R18-2 canary still sits at each SLOT
@@ -153,15 +143,11 @@ static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
 // alloc/free runs OUTSIDE it (take the lock, pick/insert, drop, then
 // touch the buddy). Fully-empty blocks return to the buddy.
 #[cfg(target_arch = "x86_64")]
-const KSTACK_BLOCK: usize = 262144; // order-6, 64 pages
+const KSTACK_BLOCK: usize = 65536; // order-4, 16 pages
 #[cfg(target_arch = "x86_64")]
-const KSTACK_SLOTS: usize = 2;
+const KSTACK_SLOTS: usize = 4;
 // The slot carve must fit the block (compile-time guard against a
-// future kernel_stack_size_x86_64 edit, e.g. 96KB would need 288KB).
-// compat-r3: 128KB stacks again (the 80KB/3-slot packing's margin was
-// an OH-load figure; the LTP class overflowed it — nftw01's wild-jump
-// boot panic + the nice=-120 corruption signature, see Kernel.toml).
-// Two 128KB slots per 256KB block: exact fit, zero carve waste.
+// future kernel_stack_size_x86_64 edit).
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(KSTACK_SLOTS * KERNEL_STACK_SIZE <= KSTACK_BLOCK);
 
@@ -367,7 +353,7 @@ fn kstack_slab_free(bottom: *mut u8) -> bool {
 
 /// Plain buddy allocation of one kernel stack (the pre-slab path).
 /// On x86_64 this is only the packed-slab exhaustion fallback (the
-/// 128KB request is one perfectly-packed order-5 block); elsewhere it
+/// 16KB request is one order-2 block); elsewhere it
 /// is THE allocation path.
 fn plain_kstack_alloc() -> *mut u8 {
     let layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16)
@@ -390,16 +376,16 @@ fn stack_cache_alloc() -> *mut u8 {
     //
     // With reuse disabled the lock guards nothing on this path, so the
     // heap allocation (BUDDY nest) and the leg-16 probe zeroing run
-    // OUTSIDE it — no 128KB memset under a spinlock.
+    // OUTSIDE it — no memset under a spinlock.
     {
         let mut cache = STACK_CACHE.lock_irqsave();
         let _ = &mut cache;
     }
-    // Leg-17: on x86_64 stacks come from the packed slab first (two
-    // 128KB slots per 256KB order-6 block — see the slab block comment);
-    // a whole order-5 buddy block is only the exhaustion fallback.
-    // Every other arch keeps the plain power-of-two allocation, where
-    // 128KB is already one perfectly-packed order-5 block.
+    // On x86_64 stacks come from the packed slab first (four 16KB
+    // slots per 64KB order-4 block — see the slab block comment);
+    // a whole order-2 buddy block is only the exhaustion fallback.
+    // Every other arch keeps the plain power-of-two allocation: 16KB
+    // is one order-2 block.
     #[cfg(target_arch = "x86_64")]
     let bottom = {
         // P3 (stack-align): guarded vmap stacks FIRST — each stack gets

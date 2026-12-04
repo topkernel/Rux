@@ -1228,7 +1228,7 @@ pub fn parked_kstack_syms(t: &crate::process::task::Task) -> alloc::string::Stri
     };
     // Walk upward: live caller frames of the parked chain, bounded by
     // the task's own stack top.
-    // ohc27 lesson: kernel stacks are 128 KiB (config::KERNEL_STACK_SIZE)
+    // ohc27 lesson: the kernel stack size is config::KERNEL_STACK_SIZE
     // and the reference-parity wait site can sit many KiB above the saved
     // switch sp — a 256-word (2 KiB) window found only the switch
     // machinery. Walk to the stack top (up to 4096 words = 32 KiB).

@@ -24,7 +24,7 @@
 //! kernel-VA arena inside the vmalloc range:
 //!
 //! ```text
-//!   slot: [ guard page (UNMAPPED) ][ 128 KiB stack (32 pages, P|RW|NX) ]
+//!   slot: [ guard (2 pages) ][ stack (KERNEL_STACK_SIZE, P|RW|NX) ]
 //! ```
 //!
 //! Slots are contiguous, so each stack is fenced below by its own guard
@@ -151,7 +151,7 @@ mod imp {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// Guard below every stack (CONFIG_VMAP_STACK guard), TWO pages:
-    ///   [.. | unmapped page | READ-ONLY detector page | 128 KiB stack ..]
+    ///   [.. | unmapped page | READ-ONLY detector page | stack ..]
     /// The overflow's first cross writes into the READ-ONLY detector page —
     /// that #PF is deliverable (the nested delivery converts to #DF on the
     /// safe IST1, whose handler detects the guard range and kills the
@@ -166,7 +166,8 @@ mod imp {
     /// here (see the guard comment).
     pub const DETECTOR_SIZE: usize = crate::arch::x86_64::mm::memory_layout::PAGE_SIZE as usize;
 
-    /// Stack size served here — the configured task kernel stack (128 KiB).
+    /// Stack size served here — the configured task kernel stack
+    /// (KERNEL_STACK_SIZE, 16 KiB).
     const STACK_SIZE: usize = crate::config::KERNEL_STACK_SIZE;
 
     /// One arena slot: guard + stack pages.
