@@ -153,7 +153,7 @@ static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
 // alloc/free runs OUTSIDE it (take the lock, pick/insert, drop, then
 // touch the buddy). Fully-empty blocks return to the buddy.
 #[cfg(target_arch = "x86_64")]
-const KSTACK_BLOCK: usize = 262144; // order-6, 64 pages
+const KSTACK_BLOCK: usize = 524288; // order-9, 128 pages (256KB stacks: 2 slots)
 #[cfg(target_arch = "x86_64")]
 const KSTACK_SLOTS: usize = 2;
 // The slot carve must fit the block (compile-time guard against a

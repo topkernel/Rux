@@ -91,7 +91,14 @@ kernel_stack_size = 131072
 # the depth counter can return ELOOP. At 128KB the packed slab serves
 # two slots per 256KB order-6 block with ZERO tail waste (and the buddy
 # fallback is one perfectly-packed order-5 block, like riscv64).
-kernel_stack_size_x86_64 = 131072
+# stack-align P2 round (2026-12-04, measured): the OH DRM-phase deepest
+# task chain crosses 128 KB under KVM — the vmcore death dump captured
+# rsp 132,320 bytes deep on a 131,072-byte vmap stack (the guard page
+# caught it; the guard #PF's nested delivery is what reset the machine),
+# and the P5 watermark harness had already measured the same task class
+# at 126,368/131,072 (96%) on a healthy boot.  128 KB is measurably
+# insufficient for the OH service storm; 256 KB = 2x the observed max.
+kernel_stack_size_x86_64 = 262144
 # Buddy allocator max order
 buddy_max_order = 20
 # Slab cache count
