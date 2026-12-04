@@ -13089,18 +13089,24 @@ pub mod x86_64 {
             // reference answers with handle_stack_overflow: oops the task,
             // kill it, THE SYSTEM LIVES.  Before this arm the handler
             // halted the whole machine, turning one deep task into a
-            // reset loop.  Detection: the fault address within 4 KiB
-            // below the task's kernel_stack_bottom (the guard slot), on
-            // the task's own CR3.
+            // reset loop.  Detection: the fault address inside the current
+            // task's guard span below kernel_stack_bottom, on the task's
+            // own CR3.  GUARD SPAN: the P3 guard is TWO pages (RO detector
+            // + unmapped hard stop) below the stack body, so the fault
+            // address can land anywhere in [bottom - 0x2000, bottom).
+            const GUARD_SPAN: u64 = 0x2000;
             let bottom = crate::sched::current()
                 .map(|t| t.kernel_stack_bottom())
                 .unwrap_or(0) as u64;
             let own_cr3 = bottom != 0 && cr3 == crate::arch::x86_64::cpu::read_cr3();
+            // The reference's handle_stack_overflow decides on the FAULT
+            // ADDRESS alone (cr2 within the task's guard region on the
+            // task's own cr3): the rsp at a nested #DF delivery is
+            // already wherever the first fault left it, so an rsp band
+            // rejects genuine deep overflows.
             let guard_hit = own_cr3
-                && cr2 >= bottom.saturating_sub(0x1000)
-                && cr2 < bottom
-                && rsp >= bottom.saturating_sub(0x1000)
-                && rsp < bottom + 0x1000;
+                && cr2 >= bottom.saturating_sub(GUARD_SPAN)
+                && cr2 < bottom;
             if guard_hit {
                 taskdump_raw_line(b"\nKERNEL STACK OVERFLOW: guard hit at cr2=");
                 taskdump_hex(cr2);
@@ -13117,6 +13123,15 @@ pub mod x86_64 {
                     taskdump_raw_line(b" comm=");
                     taskdump_raw_line(&cb[..cl]);
                     taskdump_raw_line(b"\n(the system continues; the task is killed - the reference's handle_stack_overflow policy)\n");
+                    // The reference oopses WITH the full stack trace
+                    // (show_regs + call trace): the overflowed chain's own
+                    // frames are what name the stack hog.  Walk the
+                    // faulting context's rbp chain through the NMI-safe
+                    // probe (the frames are below the guard, in the dead
+                    // task's stack - reads fault-safe via __ex_table).
+                    taskdump_raw_line(b"Overflowed chain (from the #DF frame):\n");
+                    crate::debug::hardlockup::print_frame_chain(rbp);
+                    taskdump_raw_line(b"\n");
                 }
                 // Kill the overflowing task from the safe IST1 context and
                 // let the exit schedule the next task in (the reference's
@@ -13133,6 +13148,18 @@ pub mod x86_64 {
                 crate::process::exit::do_exit(-(crate::signal::Signal::SIGKILL as i32));
                 taskdump_raw_line(b"\nDF: exit returned unexpectedly - halting\n");
             }
+            // Miss diagnostics: the halt path prints the discriminator
+            // values, so a detection gap shows itself in the DF dump
+            // instead of vanishing.
+            taskdump_raw_line(b"\nDF: overflow-detect miss: bottom=");
+            taskdump_hex(bottom);
+            taskdump_raw_line(b" own_cr3=");
+            taskdump_dec(own_cr3 as u64);
+            taskdump_raw_line(b" cr2=");
+            taskdump_hex(cr2);
+            taskdump_raw_line(b" rsp=");
+            taskdump_hex(rsp);
+            taskdump_raw_line(b"\n");
             taskdump_raw_line(b" - kernel state unrecoverable, halting\n");
         }
 
