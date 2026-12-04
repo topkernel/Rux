@@ -2990,7 +2990,7 @@ pub fn sys_prctl(args: SyscallArgs) -> i64 {
                 }
             }
         }
-        29 => {
+        30 => {
             // PR_SET_TIMERSLACK: nanoseconds; 0 resets to the process's
             // DEFAULT slack (Linux kernel/sys.c PR_SET_TIMERSLACK). The
             // default is set at fork to the parent's CURRENT value
@@ -3010,8 +3010,10 @@ pub fn sys_prctl(args: SyscallArgs) -> i64 {
             }
             0
         }
-        30 => {
-            // PR_GET_TIMERSLACK
+        29 => {
+            // PR_GET_TIMERSLACK (Linux 29; the old numbering swapped
+            // GET/SET against kernel/sys.c and broke PR_SET_TIMERSLACK
+            // callers).
             if let Some(ref sig) = current.signal {
                 sig.timer_slack_ns.load(core::sync::atomic::Ordering::Relaxed) as i64
             } else {
@@ -3028,7 +3030,7 @@ pub fn sys_prctl(args: SyscallArgs) -> i64 {
             // arg3 = struct sock_fprog *).
             prctl_set_seccomp(arg2, arg3)
         }
-        39 => {
+        38 => {
             // PR_SET_NO_NEW_PRIVS (seccomp-grade sandboxing prerequisite).
             // Reference shape (kernel/sys.c, pinned by LTP prctl02): the
             // attribute is ONE-WAY — arg2 must be exactly 1 (there is no
@@ -3037,6 +3039,12 @@ pub fn sys_prctl(args: SyscallArgs) -> i64 {
             // set: execve ignores setuid/setgid bits (the exec'd program
             // runs with the caller's credentials) and seccomp filter
             // attach is legal without CAP_SYS_ADMIN.
+            // Option number is 38 (Linux PR_SET_NO_NEW_PRIVS); the old
+            // 39/40 numbering answered GET as SET and broke every
+            // NoNewPrivileges=yes service (systemd children exited
+            // 227/NO_NEW_PRIVILEGES with "Failed to disable new
+            // privileges: Invalid argument" — power-profiles-daemon,
+            // ub2404 2026-12-04).
             if arg2 != 1 || arg3 != 0 || arg4 != 0 || args[4] != 0 {
                 return -(errno::EINVAL as i64);
             }
@@ -3044,7 +3052,7 @@ pub fn sys_prctl(args: SyscallArgs) -> i64 {
             current.set_no_new_privs(true);
             0
         }
-        40 => {
+        39 => {
             // PR_GET_NO_NEW_PRIVS: returns the attribute (0 or 1); any
             // nonzero arg2..arg5 is EINVAL (reference shape, prctl02).
             if arg2 != 0 || arg3 != 0 || arg4 != 0 || args[4] != 0 {
