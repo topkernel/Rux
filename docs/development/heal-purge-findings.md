@@ -109,7 +109,12 @@ commits; the three branch commits are panic-relaxations only):
 - boot A (heal-purge): 2 panic events, first at t=12 (NX/RSVD page
   fault in userspace, arch/unsafe.rs frame).
 - boot B (origin/main): 2 panic events, full 150 s window.
-- boots C/D: see run/oh-ab-summary.log (same alternation).
+- boot C (heal-purge): 2 panic events.
+- boot D (origin/main): 2 panic events.
+
+Final tally: 2/2/2/2 panic events across the four alternating boots —
+exact parity. Both kernels panic at the same rate with the same
+nondeterministic site spread.
 
 Panic sites seen across boots are nondeterministic and in code this
 lane did not touch (Task::free_kernel_stack vmap-stack page fault via
