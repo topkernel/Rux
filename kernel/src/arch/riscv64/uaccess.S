@@ -432,3 +432,36 @@ __futex_cmpxchg_u32:
     slli    a0, a0, 32
     ret
 .size __futex_cmpxchg_u32, . - __futex_cmpxchg_u32
+
+// ============================================================================
+// __rv_probe_read_qword - fault-safe kernel-memory u64 probe read
+//
+// The reference's copy_from_kernel_nofault shape: a single load covered
+// by an exception-table entry. On a faulting load, the fixup_exception()
+// search finds the entry and redirects the trap to the safe return —
+// the caller sees the fault flag instead of a kernel panic. Lock-free,
+// allocation-free, extable-search-only in the fault path: callable from
+// NMI / IF=0 diagnostic contexts (critscan lane, 2026-12-04, finding #3:
+// the KernelStackWindow walkers race the vmap-stack reaper's unmap).
+//
+// Arguments:
+//   a0: kernel address to read
+//
+// Returns:
+//   a0: the loaded value (0 on fault)
+//   a1: fault flag (0 = ok, 1 = faulted)
+// ============================================================================
+.global __rv_probe_read_qword
+.type __rv_probe_read_qword, @function
+__rv_probe_read_qword:
+.Lprobe_ld:
+    ld      a0, 0(a0)
+    EXTABLE .Lprobe_ld, .Lprobe_fault
+    li      a1, 0
+    ret
+
+.Lprobe_fault:
+    li      a0, 0
+    li      a1, 1
+    ret
+.size __rv_probe_read_qword, . - __rv_probe_read_qword

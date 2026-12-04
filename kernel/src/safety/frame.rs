@@ -27,6 +27,12 @@
 //!   volatile: the memory may be concurrently written by the task
 //!   that owns the stack (or already dead); a read never tears under
 //!   the kernel's 8-byte accesses.
+//! * **INV-WINDOW-4 (unmapped-in-flight)** — the read is
+//!   fault-safe (the reference's copy_from_kernel_nofault shape): a
+//!   vmap-arena stack can be unmapped by the kstack-reap thread while
+//!   a walk is in flight; the probe read turns that #PF into a
+//!   `None` (walk ends) instead of a no-fixup kernel panic
+//!   (critscan lane, 2026-12-04, finding #3).
 
 /// A bounded view over one task's kernel stack (or any checked
 /// kernel-memory window) for forensic word reads.
@@ -54,8 +60,13 @@ impl KernelStackWindow {
         self.top
     }
 
-    /// Volatile read of one u64 at `addr` (INV-WINDOW-1/2/3). `None`
-    /// when the address is outside the window or misaligned.
+    /// Fault-safe volatile read of one u64 at `addr`
+    /// (INV-WINDOW-1/2/3/4). `None` when the address is outside the
+    /// window, misaligned, or the load faults (the window's pages were
+    /// unmapped mid-walk — the vmap-stack reaper racing a diagnostic
+    /// walk). The fault arm is the extable probe read
+    /// (`crate::arch::uaccess::probe_read_kernel_qword`), so the walk
+    /// ends cleanly instead of panicking.
     #[inline]
     pub fn read_u64(&self, addr: usize) -> Option<u64> {
         // checked_add (Layer-2.2 Kani conviction #2): a hostile addr
@@ -69,9 +80,10 @@ impl KernelStackWindow {
         if addr < self.base || end > self.top || addr & 7 != 0 {
             return None;
         }
-        // SAFETY: INV-WINDOW-1/2 — bounds and alignment checked above;
-        // INV-WINDOW-3 — volatile read of possibly-live stack memory.
-        Some(super::edges::volatile_read(addr as *const u64))
+        // INV-WINDOW-3 — volatile read of possibly-live stack memory;
+        // INV-WINDOW-4 — the probe makes an unmapped-in-flight window a
+        // clean refusal instead of a no-fixup #PF.
+        crate::arch::uaccess::probe_read_kernel_qword(addr)
     }
 
     /// Read the saved frame words at a candidate frame pointer into

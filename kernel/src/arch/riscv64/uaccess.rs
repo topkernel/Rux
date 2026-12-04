@@ -105,6 +105,24 @@ extern "C" {
     fn __futex_cmpxchg_u32(uaddr: *mut u32, expected: u32, new: u32) -> u64;
     fn __clear_user(to: *mut u8, n: usize) -> usize;
 }
+
+/// Fault-safe u64 read of kernel memory (the reference's
+/// copy_from_kernel_nofault shape, INV-ARCH-UACCESS-19b in the arch
+/// floor): an extable-covered asm load in uaccess.S. `None` when the
+/// load faults (unmapped / guard page / stack window unmapped-in-flight
+/// by the reaper) — the caller treats it as "stop the walk". Lock-free,
+/// allocation-free, extable-search-only in the fault path: safe from
+/// NMI and IF=0 diagnostic contexts (critscan lane, 2026-12-04,
+/// finding #3).
+pub fn probe_read_kernel_qword(addr: usize) -> Option<u64> {
+    let (v, fault) =
+        crate::arch::arch_floor::riscv64::uaccess::rv_probe_read_kernel_qword_raw(addr);
+    if fault != 0 {
+        None
+    } else {
+        Some(v)
+    }
+}
 /// Copy data from kernel to user space
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-UACCESS-18): the unsafe floor moved there

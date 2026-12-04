@@ -4396,6 +4396,30 @@ pub mod riscv64 {
             fn __copy_from_user(to: *mut u8, from: *const u8, n: usize) -> usize;
             fn __futex_cmpxchg_u32(uaddr: *mut u32, expected: u32, new: u32) -> u64;
             fn __clear_user(to: *mut u8, n: usize) -> usize;
+            fn __rv_probe_read_qword(addr: usize) -> (u64, u64);
+        }
+
+        // INV-ARCH-UACCESS-19b (critscan lane, 2026-12-04): the kernel-side
+        // fault-safe probe read — the reference's copy_from_kernel_nofault
+        // shape; the `ld` core and its EXTABLE entry live in uaccess.S.
+        // Exposed for the KernelStackWindow diagnostic walkers
+        // (safety/frame.rs) whose windows a vmap-stack reclaim can unmap
+        // mid-walk: on a faulting load, fixup_exception() finds the
+        // .ex_table entry and redirects the trap to the safe return — the
+        // caller sees the fault flag, not a kernel panic. Lock-free,
+        // allocation-free, extable-search-only in the fault path: callable
+        // from NMI / IF=0 diagnostic contexts.
+        /// Fault-safe u64 read of kernel memory: returns `(value, fault)`;
+        /// fault = 1 when the load faulted and the caller must treat the
+        /// read as "stop the walk".
+        ///
+        /// # Safety
+        /// The .ex_table entry covers the single `ld a0, 0(a0)` in
+        /// __rv_probe_read_qword; on fault the trap handler redirects to
+        /// the safe return with the fault flag set.
+        pub fn rv_probe_read_kernel_qword_raw(addr: usize) -> (u64, u64) {
+            // SAFETY: see the INV-ARCH-UACCESS-19b note above.
+            unsafe { __rv_probe_read_qword(addr) }
         }
     }
 
@@ -16894,6 +16918,54 @@ irq_exit_maybe_preempt_kernel(regs_ref);
             fn __x64_copy_from_user(to: *mut u8, from: *const u8, n: usize) -> usize;
             fn __x64_clear_user(to: *mut u8, n: usize) -> usize;
             fn __x64_futex_cmpxchg_u32(uaddr: *mut u32, expected: u32, new: u32) -> u64;
+            fn __x64_probe_read_qword(addr: usize) -> (u64, u64);
+        }
+
+        // INV-ARCH-UACCESS-29 (critscan lane, 2026-12-04): the kernel-side
+        // fault-safe probe read — the reference's copy_from_kernel_nofault
+        // shape (arch/x86/mm/extable.c), same extable pattern as
+        // mpk_guard_escape above and the stack-align lane's
+        // nmi_probe_read_qword (INV-ARCH-TRAP-80). Exposed for the
+        // KernelStackWindow diagnostic walkers (safety/frame.rs) whose
+        // windows a vmap-stack reclaim can unmap mid-walk: on a faulting
+        // load, fixup_exception() finds the __ex_table entry and redirects
+        // RIP to the safe return — the caller sees the fault flag, not a
+        // nested #PF. Lock-free, allocation-free, extable-search-only in
+        // the fault path: callable from NMI / IF=0 diagnostic contexts.
+        core::arch::global_asm!(
+            ".section .text.uaccess",
+            ".align 8",
+            ".global __x64_probe_read_qword",
+            ".hidden __x64_probe_read_qword",
+            "__x64_probe_read_qword:",
+            "0: movq (%rdi), %rax",
+            "   xorl %edx, %edx",
+            "   ret",
+            "1: xorl %eax, %eax",
+            "   movl $1, %edx",
+            "   ret",
+            ".pushsection __ex_table, \"a\"",
+            ".balign 8",
+            ".quad 0b",
+            ".quad 1b",
+            ".popsection",
+            options(att_syntax)
+        );
+
+        /// Fault-safe u64 read of kernel memory (the reference's
+        /// copy_from_kernel_nofault shape): an extable-covered asm load.
+        /// Returns `(value, fault)` — fault = 1 when the load faulted
+        /// (unmapped / guard page / stack window unmapped-in-flight by
+        /// the reaper) and the caller must treat the read as "stop the
+        /// walk". Safe from NMI and IF=0 diagnostic contexts.
+        ///
+        /// # Safety
+        /// The extable entry covers the single `movq (%rdi), %rax` load;
+        /// on fault the #PF handler redirects to the safe return with the
+        /// fault flag set before any callee frame is built.
+        pub fn x64_probe_read_kernel_qword_raw(addr: usize) -> (u64, u64) {
+            // SAFETY: see the INV-ARCH-UACCESS-29 note above.
+            unsafe { __x64_probe_read_qword(addr) }
         }
     }
         pub mod mm {
@@ -23139,6 +23211,49 @@ pub mod aarch64 {
             fn __aa64_copy_from_user(to: *mut u8, from: *const u8, n: usize) -> usize;
             fn __aa64_clear_user(to: *mut u8, n: usize) -> usize;
             fn __aa64_futex_cmpxchg_u32(uaddr: *mut u32, expected: u32, new: u32) -> u64;
+            fn __aa64_probe_read_qword(addr: usize) -> (u64, u64);
+        }
+
+        // INV-ARCH-UACCESS-9b (critscan lane, 2026-12-04): the kernel-side
+        // fault-safe probe read — the reference's copy_from_kernel_nofault
+        // shape, same .ex_table pattern as the copy cores above. Exposed
+        // for the KernelStackWindow diagnostic walkers (safety/frame.rs)
+        // whose windows a vmap-stack reclaim can unmap mid-walk: on a
+        // faulting load, fixup_exception() finds the entry and redirects
+        // the trap to the safe return — the caller sees the fault flag,
+        // not a kernel panic. Lock-free, allocation-free,
+        // extable-search-only in the fault path: callable from NMI /
+        // IF=0 diagnostic contexts.
+        core::arch::global_asm!(
+            ".section .text.uaccess",
+            ".align 4",
+            ".global __aa64_probe_read_qword",
+            ".type __aa64_probe_read_qword, %function",
+            "__aa64_probe_read_qword:",
+            "0: ldr x0, [x0]",
+            "   mov x1, xzr",
+            "   ret",
+            "1: mov x0, xzr",
+            "   mov x1, #1",
+            "   ret",
+            ".pushsection .ex_table, \"a\"",
+            ".balign 8",
+            ".quad 0b",
+            ".quad 1b",
+            ".popsection",
+        );
+
+        /// Fault-safe u64 read of kernel memory: returns `(value, fault)`;
+        /// fault = 1 when the load faulted and the caller must treat the
+        /// read as "stop the walk".
+        ///
+        /// # Safety
+        /// The .ex_table entry covers the single `ldr x0, [x0]` in
+        /// __aa64_probe_read_qword; on fault the trap handler redirects
+        /// to the safe return with the fault flag set.
+        pub fn aa64_probe_read_kernel_qword_raw(addr: usize) -> (u64, u64) {
+            // SAFETY: see the INV-ARCH-UACCESS-9b note above.
+            unsafe { __aa64_probe_read_qword(addr) }
         }
     }
         pub mod mm {
