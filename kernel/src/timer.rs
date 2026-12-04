@@ -844,13 +844,15 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
                     // which, live.
                     if !ok {
                         // Same pinned-target adopt as above.
-                        let (st, on_rq, pk) = match super::timer::edges::task_borrow_from_raw(task) {
+                        let (st, on_rq, pk, oc, cl) = match super::timer::edges::task_borrow_from_raw(task) {
                             Some(t) => (
                                 t.state().bits(),
                                 t.sched_entity().on_rq.load(Ordering::Relaxed),
                                 t.pick_state(),
+                                t.on_cpu() as u64,
+                                t.running_on_cpu.load(Ordering::Relaxed) as i64 as u64,
                             ),
-                            None => (0xFFFF, false, 0),
+                            None => (0xFFFF, false, 0, 0, u64::MAX),
                         };
                         // A RUNNING target at delivery is the benign
                         // recheck-window class (r41v17 boots show one
@@ -871,11 +873,13 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
                         // survived.
                         if st != 0 {
                             panic!(
-                                "TIMER-WAKE-DROPPED pid={} state={:#x} on_rq={} pk={} (timer fired, wake did not stick — fix the delivery hole)",
+                                "TIMER-WAKE-DROPPED pid={} state={:#x} on_rq={} pk={} on_cpu={} claim={} (timer fired, wake did not stick — on_cpu=0/claim=-1 names a filter-race producer, a slot-backed pair names a stale mid-pick slot)",
                                 pid,
                                 st,
                                 on_rq,
-                                pk
+                                pk,
+                                oc,
+                                cl as i64
                             );
                         }
                     }
