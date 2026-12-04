@@ -404,3 +404,36 @@ IN THE SAME park window (the spin is stable) and symbolizes the full
 frame chain with ksym.py. The tty console output layer is pure byte
 passthrough (write_output_raw -> puts_bytes) — the fmt spin lives in
 a caller above the captured leaf frames.
+
+## P0-U4 (open, data-corruption class): page-table pages double-allocated
+## live on the x86 Ubuntu boot (2026-12-03/04)
+
+SMP2 boot of ub2404 on current main (rcu-tree + heal-purge integrated):
+
+```
+PTLEDGER: DOUBLE-ALLOC ppn=0x27e262 by pid=336 (still live)
+PTLEDGER: DOUBLE-ALLOC ppn=0x27e261 by pid=336 (still live)
+  -> ledger poison_table quarantine fired by design
+KERNPANIC pfault addr=0x10 rip=[ext4::file::stamp_write]
+KERNPANIC re-entered / control-flow corruption (rip=data addresses)
+```
+
+The ledger's poison quarantine contained the double-tracked frames and
+the follow-on crashes are the designed loud containment — but the root
+is REAL: the allocator handed out page-table frames whose ledger live
+bit was still set, i.e. a free path released them without the ledger
+clear (or cleared the wrong frame). Consecutive ppns = one teardown
+run. This invalidates the 11-11 "rig artifact" verdict for the live
+Ubuntu configuration — the double-allocation is live now.
+
+Prime suspect: the rcu-tree mm-exit rework (12a6c83ca — the mm drop
+path dropped its synchronous grace for call_rcu; the task-storage
+call_rcu conversion is flagged VERIFICATION-IN-PROGRESS in the lane
+notes): if the deferred PT-page free skips the ledger clear (or the
+ledger clear races the re-allocation under SMP), the ledger's live bit
+goes stale exactly as captured.
+
+Next: walk the mm drop/free path for the ledger clear call
+(set_live_bit(ppn,false)); boot SMP2 repeatedly to bound the rate;
+check whether the ledger clear site runs before or after the actual
+buddy free under the new call_rcu deferral.
