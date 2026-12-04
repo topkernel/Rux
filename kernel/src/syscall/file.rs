@@ -259,7 +259,7 @@ fn sys_openat_impl(args: SyscallArgs) -> i64 {
                     // resolution failures return before every later trace, so
                     // name the dirfd-relative resolution failure directly.
                     if dirfd != -100 {
-                        let mut pb = [0u8; PATH_MAX];
+                        let mut pb = path_buf();
                         let name = match strncpy_from_user(pathname_ptr, pb.len(), &mut pb) {
                             Ok(s) => core::str::from_utf8(s).unwrap_or(""),
                             Err(_) => "",
@@ -1282,7 +1282,7 @@ pub fn sys_mkdir(args: SyscallArgs) -> i64 {
     let pathname_ptr = args[0] as *const u8;
     let mode = args[1] as u32; // passed through like mkdirat (review SYSA-M1)
 
-    let mut buf = [0u8; PATH_MAX];
+    let mut buf = path_buf();
     let pathname = match read_user_path(pathname_ptr, &mut buf) {
         Ok(s) => s,
         Err(e) => return e as i64,
@@ -1372,7 +1372,7 @@ pub fn sys_mkdirat(args: SyscallArgs) -> i64 {
 pub fn sys_rmdir(args: SyscallArgs) -> i64 {
     let pathname_ptr = args[0] as *const u8;
 
-    let mut buf = [0u8; PATH_MAX];
+    let mut buf = path_buf();
     let pathname = match read_user_path(pathname_ptr, &mut buf) {
         Ok(s) => s,
         Err(e) => return e as i64,
@@ -1392,7 +1392,7 @@ pub fn sys_rmdir(args: SyscallArgs) -> i64 {
 pub fn sys_unlink(args: SyscallArgs) -> i64 {
     let pathname_ptr = args[0] as *const u8;
 
-    let mut buf = [0u8; PATH_MAX];
+    let mut buf = path_buf();
     let pathname = match read_user_path(pathname_ptr, &mut buf) {
         Ok(s) => s,
         Err(e) => return e as i64,
@@ -1566,7 +1566,7 @@ pub fn sys_readlinkat(args: SyscallArgs) -> i64 {
                 let target = file
                     .get_inode()
                     .map(|i| {
-                        let mut tb = [0u8; 4096];
+                        let mut tb = path_buf();
                         let n = i.op_readlink(&mut tb);
                         if n < 0 { None } else { Some((tb, n as usize)) }
                     })
@@ -1658,7 +1658,7 @@ pub fn sys_readlinkat(args: SyscallArgs) -> i64 {
         if !inode.mode.is_symlink() {
             return Err(-(errno::EINVAL as i64));
         }
-        let mut target_buf = [0u8; PATH_MAX];
+        let mut target_buf = path_buf();
         let n = inode.op_readlink(&mut target_buf);
         if n < 0 {
             return Err(n as i64);
@@ -1812,7 +1812,7 @@ pub fn sys_lseek(args: SyscallArgs) -> i64 {
 pub fn sys_chdir(args: SyscallArgs) -> i64 {
     let pathname_ptr = args[0] as *const u8;
 
-    let mut buf = [0u8; PATH_MAX];
+    let mut buf = path_buf();
     let pathname = match read_user_path(pathname_ptr, &mut buf) {
         Ok(s) => s,
         Err(e) => return e as i64,
@@ -2173,7 +2173,7 @@ fn sys_mount_inner(args: SyscallArgs, ph: &mut MntPhases) -> i64 {
     // Linux order: copy source (EFAULT on a bad pointer — LTP mount03
     // "EFAULT for filesystemtype/source" cases) BEFORE capability checks
     // on the strings; CAP_SYS_ADMIN gates the actual mount.
-    let mut source_buf = [0u8; PATH_MAX];
+    let mut source_buf = path_buf();
     // FIX8: a NULL source is legal for anonymous filesystems (tmpfs,
     // proc, ...). Linux path_mount passes the NULL dev_name through and
     // only filesystems with FS_REQUIRES_DEV reject it later — LTP's
@@ -2196,7 +2196,7 @@ fn sys_mount_inner(args: SyscallArgs, ph: &mut MntPhases) -> i64 {
         return crate::errno::Errno::OperationNotPermitted.as_neg_i32() as i64;
     }
 
-    let mut target_buf = [0u8; PATH_MAX];
+    let mut target_buf = path_buf();
     let target = match ph.t(2, || read_user_path(args[1] as *const u8, &mut target_buf)) {
         Ok(s) => s,
         Err(e) => return e as i64,
@@ -2668,7 +2668,7 @@ pub fn sys_umount(args: SyscallArgs) -> i64 {
         return crate::errno::Errno::OperationNotPermitted.as_neg_i32() as i64;
     }
 
-    let mut target_buf = [0u8; PATH_MAX];
+    let mut target_buf = path_buf();
     let target = match read_user_path(args[0] as *const u8, &mut target_buf) {
         Ok(s) => s,
         Err(e) => return e as i64,
@@ -3204,12 +3204,25 @@ pub fn sys_futimesat_native(args: SyscallArgs) -> i64 {
     }
 }
 
+/// A zeroed PATH_MAX byte buffer on the heap, for copying a user path
+/// string into.
+///
+/// The reference's getname() takes its PATH_MAX buffer from a cache
+/// (names_cachep) and never keeps one on the kernel stack.  As stack
+/// arrays these were 4 KiB each of a 16 KiB kernel stack: sys_mount held
+/// three of them (a 9,032-byte frame) and overflowed on the OH boot's
+/// /data mount when a timer interrupt landed on it (2026-12-05).
+#[must_use]
+pub(crate) fn path_buf() -> alloc::vec::Vec<u8> {
+    alloc::vec![0u8; PATH_MAX]
+}
+
 /// Read a null-terminated path string from user space into a kernel buffer.
 /// Returns a borrowed &str with lifetime tied to the buffer.
 /// Does NOT resolve relative paths or combine with CWD.
 fn read_user_path<'a>(
     pathname_ptr: *const u8,
-    buf: &'a mut [u8; PATH_MAX],
+    buf: &'a mut [u8],
 ) -> Result<&'a str, u64> {
     if pathname_ptr.is_null() {
         return Err(-errno::EFAULT as u64);
@@ -3265,7 +3278,7 @@ fn read_user_str<'a>(
 pub fn resolve_user_path(dirfd: i32, pathname_ptr: *const u8) -> Result<alloc::string::String, u64> {
     const AT_FDCWD: i32 = -100;
 
-    let mut buf = [0u8; PATH_MAX];
+    let mut buf = path_buf();
     let pathname_str = read_user_path(pathname_ptr, &mut buf)?;
 
     // Linux getname(): an EMPTY pathname is ENOENT, never the cwd. The old
@@ -3923,7 +3936,7 @@ pub fn sys_symlinkat(args: SyscallArgs) -> i64 {
     let linkpath_ptr = args[2] as *const u8;
 
     // Read target path (symlink content — NOT resolved against CWD)
-    let mut target_buf = [0u8; PATH_MAX];
+    let mut target_buf = path_buf();
     let target = match read_user_path(target_ptr, &mut target_buf) {
         Ok(s) => s,
         Err(e) => return e as i64,
@@ -4244,7 +4257,7 @@ pub fn sys_openat2(args: SyscallArgs) -> i64 {
     if !crate::arch::uaccess::access_ok(pathname_ptr as usize, 1) {
         return -(errno::EFAULT as i64);
     }
-    let mut raw = [0u8; 4096];
+    let mut raw = path_buf();
     // SAFETY: pathname_ptr access_ok-checked; read a bounded window and
     // stop at the first NUL below.
     let _ = crate::arch::uaccess_safe::copy_in(&mut raw, pathname_ptr as usize);
@@ -6424,7 +6437,7 @@ pub fn sys_open_tree(args: SyscallArgs) -> i64 {
         return -(errno::EINVAL as i64);
     }
 
-    let mut pbuf = [0u8; PATH_MAX];
+    let mut pbuf = path_buf();
     let path: &str = match read_user_path(args[1] as *const u8, &mut pbuf) {
         Ok(s) => s,
         Err(e) => return e as i64,
@@ -6579,7 +6592,7 @@ pub fn sys_move_mount(args: SyscallArgs) -> i64 {
     }
 
     // ---- FROM side ----
-    let mut fbuf = [0u8; PATH_MAX];
+    let mut fbuf = path_buf();
     let from_path: Option<&str> = match read_user_path(args[1] as *const u8, &mut fbuf) {
         Ok(s) => Some(s),
         Err(e) => return e as i64,
@@ -6677,7 +6690,7 @@ pub fn sys_move_mount(args: SyscallArgs) -> i64 {
     };
 
     // ---- TO side ----
-    let mut tbuf = [0u8; PATH_MAX];
+    let mut tbuf = path_buf();
     let to_path: Option<&str> = match read_user_path(args[3] as *const u8, &mut tbuf) {
         Ok(s) => Some(s),
         Err(e) => return e as i64,
@@ -7016,7 +7029,7 @@ pub fn sys_fsconfig(args: SyscallArgs) -> i64 {
                 Ok(k) => k,
                 Err(e) => return e,
             };
-            let mut vbuf = [0u8; PATH_MAX];
+            let mut vbuf = path_buf();
             let value: alloc::string::String = match read_user_path(args[3] as *const u8, &mut vbuf) {
                 Ok(v) => alloc::string::String::from(v),
                 Err(e) => return e as i64,
@@ -7168,7 +7181,7 @@ pub fn sys_fspick(args: SyscallArgs) -> i64 {
         return -(errno::EINVAL as i64);
     }
 
-    let mut pbuf = [0u8; PATH_MAX];
+    let mut pbuf = path_buf();
     let path: &str = match read_user_path(args[1] as *const u8, &mut pbuf) {
         Ok(s) => s,
         Err(e) => return e as i64,
@@ -7376,7 +7389,7 @@ pub fn sys_mount_setattr_tap(args: SyscallArgs) -> i64 {
         static MS_N: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
         if MS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-            let mut pbuf = [0u8; PATH_MAX];
+            let mut pbuf = path_buf();
             let path = if args[1] != 0 {
                 read_user_path(args[1] as *const u8, &mut pbuf)
                     .map(|s| {
@@ -7464,7 +7477,7 @@ pub fn sys_mount_setattr(args: SyscallArgs) -> i64 {
         return -(errno::EPERM as i64);
     }
 
-    let mut pbuf = [0u8; PATH_MAX];
+    let mut pbuf = path_buf();
     let path: &str = match read_user_path(args[1] as *const u8, &mut pbuf) {
         Ok(s) => s,
         Err(e) => return e as i64,
