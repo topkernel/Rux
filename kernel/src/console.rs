@@ -472,22 +472,15 @@ impl Uart {
                 }
                 core::hint::spin_loop();
             }
-            // SAFETY: same COM1 THR string-IO as puts_batch.
-            unsafe {
-                core::arch::asm!(
-                    "cld",
-                    "rep outsb",
-                    in("dx") COM1_BASE,
-                    in("rcx") chunk.len() as u64,
-                    in("rsi") chunk.as_ptr(),
-                    lateout("rcx") _,
-                    lateout("rsi") _,
-                    options(nostack)
-                );
-            }
+            // INV-CONSOLE-UART-1 (the audited edge, shared with
+            // puts_batch): COM1 THR is the standard 8250 data port; the
+            // string IO writes exactly chunk.len() bytes, DF cleared per
+            // the ABI before `rep`. The raw asm lives in boot_edges —
+            // this module forbids unsafe.
+            crate::boot_edges::com1_rep_outsb(COM1_BASE, chunk);
             consumed += chunk.len();
             for &b in chunk {
-                crate::dfx::pstore::sink(b);
+                crate::debug::pstore::sink(b);
             }
         }
         consumed
