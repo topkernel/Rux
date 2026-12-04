@@ -477,22 +477,6 @@ pub fn nmi_entry(regs: *mut crate::arch::pt_regs::PtRegs, cpu: usize) {
     if cpu >= MAX_CPUS {
         return; // gs-hell class: the stub read a garbage CPU number - no state updates
     }
-    // Book NMI context in the preempt count (the reference's
-    // irqentry_nmi_enter parity): in_interrupt() becomes true inside the
-    // NMI handler, blocking schedule() from the handler's callees.
-    // The paired sub runs in the wrapper below.
-    crate::interrupt::preempt::preempt_count_add(
-        crate::interrupt::preempt::NMI_OFFSET,
-    );
-    nmi_entry_inner(regs, cpu);
-    crate::interrupt::preempt::preempt_count_sub(
-        crate::interrupt::preempt::NMI_OFFSET,
-    );
-}
-
-/// The NMI watchdog body — called with NMI_OFFSET booked (in_interrupt
-/// true); every return path is covered by the wrapper's paired sub.
-fn nmi_entry_inner(regs: *mut crate::arch::pt_regs::PtRegs, cpu: usize) {
     // INV-FOR-3 adoption: `regs` is the NMI stub's own frame at the top
     // of the current stack - machine-lifetime for the handler's body.
     let frame = crate::debug::forensics_edges::raw_ref(regs);
