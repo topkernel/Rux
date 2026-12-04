@@ -78,3 +78,21 @@ Reference kernel: linux 6.6
 
 - a8cba58b2 sched/wake: the sleep/wake chain stops healing, panics at the cause
 - 05b6af52d virtio/io_completion: delivery retries deleted; exit-tree screens become BUGs
+
+## Suite-caught follow-ups (the panics doing their job)
+
+Two legitimate by-design shapes surfaced in the rv suite when the new
+panics went in — both are the funnel's PID-0 refusal, not lost wakes:
+
+- test [98] rcu aims wakes at PARKED IDLE tasks (pid=0, state
+  sleeping). wake_up_enqueue_opt refuses wakes aimed at idle tasks BY
+  DESIGN (owned by their own CPU's idle loop; park/resume runs through
+  the exiting interrupt, not the wake funnel — same class as the
+  reference's swapper never being a ttwu target). Exempted pid=0 in
+  the caller-side invariant checks (task.rs W2 arm 898148c46, wait.rs
+  W1 + sc100 arms b6decdd2f). Every non-idle refused sleeping target
+  still panics.
+- rv suite on the final tree: ALL TESTS PASSED, 2218 PASS asserts.
+  x86 suite on the final tree: *** ALL TESTS PASSED ***, 2067 PASS
+  asserts. No invariant panic fired anywhere in either suite beyond
+  the two suite-caught PID-0 classifications above.
