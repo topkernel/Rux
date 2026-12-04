@@ -67,7 +67,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/loader_vma console=ttyS0 dfx=syscalltrace"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+           "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", "2G", "-smp", "2",
            "-display", "none",
            "-serial", "file:" + serial,

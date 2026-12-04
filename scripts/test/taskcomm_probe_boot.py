@@ -15,7 +15,7 @@ killing the whole HDF chain (composer_host -> no display HDI -> no UI).
   timeout                       -> rc 3
 
 Usage:
-  ./taskcomm_probe_boot.py [--timeout 180] [--smp 2] [--mem 2G]
+  ./taskcomm_probe_boot.py [--timeout 180] [--smp 8] [--mem 2G]
 """
 import argparse
 import os
@@ -80,7 +80,7 @@ def main():
         return 1
 
     serial_path = os.path.join(WORK, "taskcomm_probe_serial.log")
-    cmd = [QEMU, "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+    cmd = [QEMU, "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", args.mem, "-smp", str(args.smp),
            "-display", "none",
            "-no-reboot",

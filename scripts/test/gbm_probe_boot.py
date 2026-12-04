@@ -14,7 +14,7 @@ plus /etc/ld-musl-x86_64.path from the ramdisk.
 
 Verdict: GBM_PROBE RESULT: PASS n/n -> rc 0, else 1; panic -> 2; timeout -> 3.
 
-Usage: ./gbm_probe_boot.py [--timeout 420] [--smp 1] [--mem 2G]
+Usage: ./gbm_probe_boot.py [--timeout 420] [--smp 8] [--mem 2G]
 """
 import argparse
 import os
@@ -121,7 +121,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/gbm_probe console=ttyS0"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+           "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", args.mem, "-smp", str(args.smp),
            "-display", "none",
            "-device", "virtio-gpu-pci,id=gpu0,xres=720,yres=1280",

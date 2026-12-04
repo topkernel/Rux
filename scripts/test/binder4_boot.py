@@ -10,7 +10,7 @@ from-walk / wake-eligibility probe as init and report the verdict.
   kernel panic             -> rc 2
   timeout                  -> rc 3
 
-Usage: ./binder4_boot.py [--smp 2] [--timeout 120] [--kernel bzImage]
+Usage: ./binder4_boot.py [--smp 8] [--timeout 120] [--kernel bzImage]
 """
 import argparse
 import os
@@ -72,7 +72,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/binder4_probe console=ttyS0"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi",
+           "-M", "q35", "-accel", "kvm",
            "-m", args.mem, "-smp", str(args.smp),
            "-display", "none", "-serial", "stdio",
            "-drive", "file=%s,if=none,id=rootfs,format=raw" % img,

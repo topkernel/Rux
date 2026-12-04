@@ -14,7 +14,7 @@ userdata-tok) but:
     compact trace is printed at the end.
 
 Usage:
-  ./ohdrift_boot.py [--secs 1500] [--smp 2] [--accel kvm,thread=multi]
+  ./ohdrift_boot.py [--secs 1500] [--smp 8] [--accel kvm,thread=multi]
       [--kernel bzImage] [--magic-every 120] [--log PATH] [--tag NAME]
 """
 import argparse

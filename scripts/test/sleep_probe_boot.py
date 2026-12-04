@@ -73,7 +73,7 @@ def main():
     serial = os.path.join(WORK, "sleep_probe_serial.log")
     if os.path.exists(serial):
         os.remove(serial)
-    accel = "kvm" if args.kvm else "tcg,thread=multi"
+    accel = "kvm" if args.kvm else "kvm"
     cmd = [QEMU, "-M", "q35", "-accel", accel, "-cpu", "max",
            "-m", "2G", "-smp", "1", "-display", "none",
            "-serial", "file:" + serial,

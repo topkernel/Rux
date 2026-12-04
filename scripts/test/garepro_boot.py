@@ -78,7 +78,7 @@ def main():
     ap.add_argument("--secs", default="300")
     ap.add_argument("--smp", default="8")
     ap.add_argument("--mem", default="4G")
-    ap.add_argument("--accel", default="kvm", choices=["kvm", "tcg"])
+    ap.add_argument("--accel", default="kvm", choices=["kvm", "kvm"])
     ap.add_argument("--pushers", default="6")
     ap.add_argument("--idle-ms", default="15000")
     ap.add_argument("--kernel", default=os.path.join(
@@ -127,7 +127,7 @@ def main():
                + (f" {args.append_cmdline}" if args.append_cmdline else ""))
 
     accel = ["-accel", "kvm"] if args.accel == "kvm" else \
-            ["-accel", "tcg,thread=multi"]
+            ["-accel", "kvm"]
     cmd = [QEMU, "-M", "q35", "-m", args.mem, "-smp", args.smp,
            *accel, "-cpu", "max",
            "-display", "none", "-serial", "stdio", "-monitor", "none",

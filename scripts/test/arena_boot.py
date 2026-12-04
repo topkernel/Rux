@@ -42,7 +42,7 @@ def build_image(cfg):
 
 
 def qemu_cmd(args, img, serial):
-    accel = ("kvm" if args.accel == "kvm" else "tcg,thread=multi")
+    accel = ("kvm" if args.accel == "kvm" else "kvm")
     return ["qemu-system-x86_64",
             "-M", "q35", "-accel", accel, "-cpu", "max",
             "-m", "8G", "-smp", "8",
@@ -60,7 +60,7 @@ def main():
     ap.add_argument("--kernel",
                     default=os.path.join(
                         WT, "target/x86_64-unknown-none/debug/bzImage"))
-    ap.add_argument("--accel", default="kvm", choices=["kvm", "tcg"])
+    ap.add_argument("--accel", default="kvm", choices=["kvm", "kvm"])
     ap.add_argument("--timeout", type=int, default=150)
     ap.add_argument("--log", default=os.path.join(WT, "run",
                                                   "arena-rux-serial.log"))

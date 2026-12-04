@@ -79,7 +79,7 @@ def build_image(cfg, path, probe, ldso_src):
 
 def qemu_cmd(cfg, img, serial):
     return [cfg["qemu"],
-            "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+            "-M", "q35", "-accel", "kvm", "-cpu", "max",
             "-m", cfg["mem"], "-smp", "2",
             "-display", "none",
             "-serial", "file:" + serial,

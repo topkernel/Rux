@@ -6,7 +6,7 @@ bash command). Nightly default. Builds:
 - riscv64 regression (MUST stay exit 0): cargo build --target riscv64gc-unknown-none-elf
 - x86: cargo build --target x86_64-unknown-none --no-default-features --features x86_64
   then python3 build/mkbzimage.py target/x86_64-unknown-none/debug/rux target/x86_64-unknown-none/debug/bzImage
-- x86 boot probe: timeout 240 qemu-system-x86_64 -M q35 -m 2G -smp 1 -accel tcg,thread=single -cpu max -nic none -nographic -serial mon:stdio -drive file=ROOTFS,if=none,id=rootfs,format=raw,file.locking=off -device virtio-blk-pci,disable-legacy=on,drive=rootfs -kernel target/x86_64-unknown-none/debug/bzImage
+- x86 boot probe: timeout 240 qemu-system-x86_64 -M q35 -m 8G -smp 8 -accel kvm -cpu max -nic none -nographic -serial mon:stdio -drive file=ROOTFS,if=none,id=rootfs,format=raw,file.locking=off -device virtio-blk-pci,disable-legacy=on,drive=rootfs -kernel target/x86_64-unknown-none/debug/bzImage
   (/tmp/rootfs-x86.img = riscv rootfs + /sbin/init replaced by x86_64 freestanding hello)
 - x86 kernel boot chain status: SeaBIOS -> trampoline -> long mode -> banner
   -> PML4 switch -> full subsystem table -> virtio-blk -> ext4 mount ->
