@@ -813,11 +813,26 @@ impl RawSpinlock {
         // word names the holder's cpu; this names the mismatched unlock
         // site, so the code review starts at the right function).
         let rel_ra = crate::sync::edges::caller_return_address();
-        if self.locked.load(Ordering::Relaxed) != Self::held_word() {
+        let word_now = self.locked.load(Ordering::Relaxed);
+        if word_now != Self::held_word() {
+            // word == some OTHER cpu's held mark on this release = the
+            // holder's cpu at ACQUIRE time differs from the releasing
+            // cpu: the holder MIGRATED between the cmpxchg and the
+            // store. Within lock_irqsave that should be impossible
+            // (IRQs off + PREEMPT_OFFSET held); a migration here names
+            // the bracket-leak producer (the same family as the idle
+            // PREEMPT-residue RCU stalls). word == 0 = a genuine
+            // double release or an unlock of an unheld lock.
+            let shape = if word_now == 0 {
+                "UNHELD-UNLOCK (double release)"
+            } else {
+                "HOLDER-MIGRATED (bracket leak — the preempt bracket did not hold through the section)"
+            };
             panic!(
-                "spinlock released by non-holder: lock={:#x} word={:#x} cpu={} unlock_site={:#x}",
+                "spinlock released by non-holder: {} lock={:#x} word={:#x} cpu={} unlock_site={:#x}",
+                shape,
                 (&self.locked as *const _ as usize),
-                self.locked.load(Ordering::Relaxed),
+                word_now,
                 crate::arch::cpu_id(),
                 rel_ra
             );
