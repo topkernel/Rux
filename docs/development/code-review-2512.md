@@ -334,3 +334,29 @@ CPU-count threshold, dump the parked vcpu register state at the
 KERNPANIC (HMP), and walk the dualslot-elim x86 diffs
 (51cf2373f/96dbf9936) for per-cpu or slot writes whose index can
 exceed the online count.
+
+## Tree re-baseline (2026-12-04): the rcu-tree + heal-purge line
+
+Main moved to the rcu-tree integration (d97b0b9a8): the RCU rewrite
+(0c1ae554e/4cec6d017, reference tree.c port), the self-heal purge
+(round 22+, the magic-heal deletion fee0cb51d), the GS shadow-write
+fix (53b644c92), the NMI entry rewrite family (2b1cc7404 and
+follow-ups), and the stack-align integration (13e4ed0ad). Every open
+finding above is re-baselined against THIS tree:
+
+- F4 (riscv fsfuzz park): still reproduces on the re-based tree
+  (stress24 fz#2, beats=1). The fdreap grace interaction it captured
+  predates the RCU rewrite — re-adjudicate on the new RCU
+  implementation before the next hunt step.
+- P0-U2 (x86 SMP8 preempt corruption): the parallel stack-align lane
+  holds SMP8 console-init reset as a known OPEN face (owned by the
+  fix lane); this ledger's preempt-corruption capture may be the same
+  face or a sibling — the SMP2/4/8 ladder re-runs on the re-based
+  tree decide. The GS shadow-write fix (53b644c92) landed after the
+  original capture and is a candidate closure.
+- P0-U1 (epoll entries irqsave): fix stands (ca4552a21); the Ubuntu
+  leg in the runner re-verifies each cycle (nr_cpus=4 pinned — the
+  SMP8 console-reset face is owned by the fix lane).
+
+The stress24 runner rotates fsfuzz -> monkey x1 -> x86 Ubuntu at one
+QEMU at a time (user directive 12-04) and re-files findings per cycle.
