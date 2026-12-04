@@ -463,3 +463,23 @@ allocation is the convicted DOUBLE-ALLOC. The captured pair
 data run. Audit the three free_pages sites' level classification
 (what guards separate data leaves from table frames there) against
 the extent/huge-page shapes the fuzzer's draws produce.
+
+## P0-U5 (open, hardening): CR4.SMAP arming blocked by an early U=1
+## kernel mapping (2026-12-04)
+
+The boot-log warning is real: CPUID says SMAP is available, CR4 bit 21
+is 0. Arming was deliberately disabled (sec-r1, 2026-11-02): every
+tested pre-IDT arming point (arch_init, fpu_init) triple-faulted on
+the FIRST kernel data access after the CR4 store — the early page
+tables map at least one kernel structure (prime suspect: the boot
+stack or a per-CPU slot) with the USER bit set, so SMAP=1 makes that
+kernel deref fault.
+
+Fix shape (reference head_64.S parity): the reference arms SMAP in
+the earliest CR4 setup because its early kernel mappings are
+kernel-only. Hunt = find the early boot.S/pagetable mapping that
+carries the USER flag on a kernel range, clear it, then arm SMAP
+(enable_smap with the CPUID.7.0:EBX[20] guard, setting SMAP_ENABLED)
+at arch_init after the fix. Verification: the WARNING disappears,
+live CR4 bit 21 = 1, and the full Ubuntu boot passes udevd (SMAP on
+exercises every uaccess STAC window).
