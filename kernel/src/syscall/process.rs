@@ -6330,7 +6330,9 @@ pub fn sys_clone3(args: SyscallArgs) -> i64 {
         return -(errno::EFAULT as i64);
     }
 
-    let mut buf = [0u8; 4096];
+    // On the heap: as a stack array this was 4 KiB of a 16 KiB kernel
+    // stack on every clone3 call.
+    let mut buf = alloc::vec![0u8; 4096];
     // access_ok-validated pointer; exception-table copy.
     if crate::arch::uaccess_safe::copy_in(&mut buf[..size], uargs as usize) != 0 {
         return -(errno::EFAULT as i64);

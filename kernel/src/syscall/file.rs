@@ -4168,7 +4168,7 @@ pub fn sys_openat2(args: SyscallArgs) -> i64 {
     // 24-byte v0 layout; read up to `size` bytes into a padded buffer and
     // require every byte past the known tail to be zero (E2BIG otherwise,
     // matching copy_struct_from_user semantics).
-    let mut buf = [0u8; OPEN_HOW_MAX_SIZE + 4096];
+    let mut buf = alloc::vec![0u8; OPEN_HOW_MAX_SIZE + 4096];
     // SAFETY: how_ptr validated with access_ok(size); copies size bytes from
     // user into a buffer of at least that size (bounded above).
     let uncopied = crate::arch::uaccess_safe::copy_in(&mut buf[..size], how_ptr as usize);

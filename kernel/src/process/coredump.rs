@@ -482,7 +482,9 @@ pub fn do_coredump(task: &Task, sig: i32) -> bool {
         return false;
     }
 
-    let mut page_buf = [0u8; CHUNK];
+    // On the heap: as a stack array this was one 4 KiB page of a 16 KiB
+    // kernel stack.
+    let mut page_buf = alloc::vec![0u8; CHUNK];
     for (off, vaddr, filesz, _) in &planned {
         let mut written: u64 = 0;
         while written < *filesz {

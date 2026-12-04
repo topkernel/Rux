@@ -2252,7 +2252,7 @@ fn epoll_watches_epoll(
     let root_ref = edges::boxed_ref(root);
     // Cold path (nested-epoll ADD only, LTP epoll_ctl04/05 — never in OH
     // boots): collect the member list under the entries lock into a
-    // BOUNDED stack array, release, then walk — the fdtable lookups and
+    // BOUNDED buffer, release, then walk — the fdtable lookups and
     // the recursion stay OUT of the lock, and nothing inside the lock
     // section touches the allocator (the old Vec collect allocated under
     // the lock; a wedge there freezes every other thread on this epoll).
@@ -2261,7 +2261,12 @@ fn epoll_watches_epoll(
     // ADD is refused with ELOOP instead of letting a possibly-cyclic
     // membership through unexamined.
     const MAX_NEST_MEMBERS: usize = 256;
-    let mut members: [(i32, u64); MAX_NEST_MEMBERS] = [(0, 0); MAX_NEST_MEMBERS];
+    // The buffer is allocated here, BEFORE the lock is taken; the lock
+    // section below only pushes into the existing capacity.  As a stack
+    // array it was 4 KiB per recursion level — 24 KiB over the six-level
+    // walk, more than a 16 KiB kernel stack.
+    let mut members: alloc::vec::Vec<(i32, u64)> =
+        alloc::vec::Vec::with_capacity(MAX_NEST_MEMBERS);
     let mut n_members = 0usize;
     let mut overflow = false;
     {
@@ -2273,7 +2278,7 @@ fn epoll_watches_epoll(
             let e: &EpollEntry = edges::list_entry(cur);
             cur = edges::list_next(cur);
             if n_members < MAX_NEST_MEMBERS {
-                members[n_members] = (e.fd, e.file_id);
+                members.push((e.fd, e.file_id));
                 n_members += 1;
             } else {
                 overflow = true;
@@ -2320,7 +2325,12 @@ fn epoll_chain_depth(
     // refused with EINVAL instead of under-counting a possibly-deep
     // chain.
     const MAX_NEST_MEMBERS: usize = 256;
-    let mut members: [(i32, u64); MAX_NEST_MEMBERS] = [(0, 0); MAX_NEST_MEMBERS];
+    // The buffer is allocated here, BEFORE the lock is taken; the lock
+    // section below only pushes into the existing capacity.  As a stack
+    // array it was 4 KiB per recursion level — 24 KiB over the six-level
+    // walk, more than a 16 KiB kernel stack.
+    let mut members: alloc::vec::Vec<(i32, u64)> =
+        alloc::vec::Vec::with_capacity(MAX_NEST_MEMBERS);
     let mut n_members = 0usize;
     let mut overflow = false;
     {
@@ -2332,7 +2342,7 @@ fn epoll_chain_depth(
             let e: &EpollEntry = edges::list_entry(cur);
             cur = edges::list_next(cur);
             if n_members < MAX_NEST_MEMBERS {
-                members[n_members] = (e.fd, e.file_id);
+                members.push((e.fd, e.file_id));
                 n_members += 1;
             } else {
                 overflow = true;
@@ -5160,7 +5170,7 @@ pub fn sys_inotify_add_watch(args: SyscallArgs) -> i64 {
 
     // Read the path from user space (CWD-relative allowed — Linux resolves
     // it against the caller's working directory).
-    let mut buf = [0u8; 4096];
+    let mut buf = crate::syscall::file::path_buf();
     let path = match read_inotify_path(pathname_ptr, &mut buf) {
         Ok(p) => p,
         Err(e) => return e,
@@ -5188,7 +5198,7 @@ pub fn sys_inotify_rm_watch(args: SyscallArgs) -> i64 {
 
 /// NUL-terminated user-path reader for inotify_add_watch. Returns the
 /// (absolute) path or the negative errno as i64.
-fn read_inotify_path(ptr: *const u8, buf: &mut [u8; 4096]) -> Result<alloc::string::String, i64> {
+fn read_inotify_path(ptr: *const u8, buf: &mut [u8]) -> Result<alloc::string::String, i64> {
     use crate::arch::uaccess::{access_ok, strncpy_from_user};
 
     if ptr.is_null() {

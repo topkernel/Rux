@@ -287,7 +287,9 @@ pub fn swap_activate(
     // its page count (version 1, magic "SWAPSPACE2" at page offset 4086).
     // The boot-time carve does not write a header, so a missing/invalid
     // header falls back to the config-derived slot count.
-    let mut header = [0u8; PAGE_SIZE];
+    // On the heap: as a stack array this was one 4 KiB page of a 16 KiB
+    // kernel stack.
+    let mut header = alloc::vec![0u8; PAGE_SIZE];
     if crate::drivers::blkdev::blkdev_read(disk, start_sector, &mut header).is_ok() {
         if &header[4086..4096] == b"SWAPSPACE2" {
             let version = u32::from_le_bytes(

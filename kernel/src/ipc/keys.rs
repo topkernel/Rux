@@ -526,7 +526,9 @@ fn read_cstr(ptr: u64, max: usize) -> Result<Vec<u8>, i32> {
     if ptr == 0 {
         return Err(errno::EFAULT);
     }
-    let mut buf = [0u8; KEY_MAX_DESC_SIZE + 1];
+    // On the heap: as a stack array this was 4 KiB of a 16 KiB kernel
+    // stack on every key-ring description read.
+    let mut buf = alloc::vec![0u8; KEY_MAX_DESC_SIZE + 1];
     let n = max.min(buf.len());
     match strncpy_from_user(ptr as *const u8, n, &mut buf) {
         Ok(s) => Ok(s.to_vec()),
