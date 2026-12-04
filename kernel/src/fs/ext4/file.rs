@@ -199,13 +199,34 @@ fn ext4_dio_read_batched(
     const MAX_MERGE_BLOCKS: u64 = 256;
     let sectors_per_block = (block_size / 512) as u64;
 
-    let mut completions: [IoCompletion; MAX_BATCH] = [const { IoCompletion::new() }; MAX_BATCH];
+    // The batch state is on the heap.  On the stack these ten arrays
+    // were a 10,520-byte frame — two thirds of a 16 KiB kernel stack
+    // before the callers are counted.  Every slot in use is assigned
+    // before it is read, so the drain state is allocated once per call
+    // and reused across drains.
+    let mut completions: alloc::vec::Vec<IoCompletion> =
+        (0..MAX_BATCH).map(|_| IoCompletion::new()).collect();
     // Per in-flight request: (dst offset in buf, file offset, bytes).
-    let mut req_dst = [0usize; MAX_BATCH];
-    let mut req_off = [0u64; MAX_BATCH];
-    let mut req_len = [0usize; MAX_BATCH];
+    let mut req_dst: alloc::vec::Vec<usize> = alloc::vec![0; MAX_BATCH];
+    let mut req_off: alloc::vec::Vec<u64> = alloc::vec![0; MAX_BATCH];
+    let mut req_len: alloc::vec::Vec<usize> = alloc::vec![0; MAX_BATCH];
     // Device-side start sector of each run (the fusion key).
-    let mut req_sector = [0u64; MAX_BATCH];
+    let mut req_sector: alloc::vec::Vec<u64> = alloc::vec![0; MAX_BATCH];
+    // Drain state (see the drain! macro below).
+    const MAX_SEGS: usize = crate::drivers::virtio::MAX_SG_SEGS_PER_CHAIN;
+    const GUP_SEG_CAP: usize = 128;
+    let empty_seg = crate::drivers::blkdev::DmaSeg {
+        ptr: core::ptr::null_mut(),
+        len: 0,
+    };
+    let mut chain_run: alloc::vec::Vec<usize> = alloc::vec![0; MAX_BATCH];
+    let mut chain_dst: alloc::vec::Vec<usize> = alloc::vec![0; MAX_BATCH];
+    let mut chain_len: alloc::vec::Vec<usize> = alloc::vec![0; MAX_BATCH];
+    let mut chain_armed: alloc::vec::Vec<bool> = alloc::vec![false; MAX_BATCH];
+    let mut segs: alloc::vec::Vec<crate::drivers::blkdev::DmaSeg> =
+        alloc::vec![empty_seg; MAX_SEGS];
+    let mut gup_segs: alloc::vec::Vec<crate::drivers::blkdev::DmaSeg> =
+        alloc::vec![empty_seg; GUP_SEG_CAP];
     let mut count = 0usize;
     let mut blocks_in_window: u64 = 0;
 
@@ -279,33 +300,18 @@ fn ext4_dio_read_batched(
     macro_rules! drain {
         () => {{
             if count > 0 {
-                const MAX_SEGS: usize =
-                    crate::drivers::virtio::MAX_SG_SEGS_PER_CHAIN;
-                // GUP packing cap: bounded stack segment array (2 KiB),
-                // clipped by the negotiated seg_max at drain time.
-                const GUP_SEG_CAP: usize = 128;
-                // Flat chain list: chain c covers [chain_dst[c],
-                // +chain_len[c]) of the request inside run chain_run[c];
-                // chain_armed[c] = false marks a range that could NOT be
-                // submitted (SG refused / pin hole / table full) — the
-                // settle phase re-serves it per-block instead of waiting.
-                let mut chain_run = [0usize; MAX_BATCH];
-                let mut chain_dst = [0usize; MAX_BATCH];
-                let mut chain_len = [0usize; MAX_BATCH];
-                let mut chain_armed = [false; MAX_BATCH];
+                // GUP packing cap: the segment array is clipped by the
+                // negotiated seg_max at drain time.
+                // Flat chain list (allocated once per call, above): chain
+                // c covers [chain_dst[c], +chain_len[c]) of the request
+                // inside run chain_run[c]; chain_armed[c] = false marks a
+                // range that could NOT be submitted (SG refused / pin hole
+                // / table full) — the settle phase re-serves it per-block
+                // instead of waiting.
                 let mut chains = 0usize;
                 let mut cut_at = usize::MAX;
 
-                let mut segs: [crate::drivers::blkdev::DmaSeg; MAX_SEGS] =
-                    [crate::drivers::blkdev::DmaSeg {
-                        ptr: core::ptr::null_mut(),
-                        len: 0,
-                    }; MAX_SEGS];
-                let mut gup_segs: [crate::drivers::blkdev::DmaSeg; GUP_SEG_CAP] =
-                    [crate::drivers::blkdev::DmaSeg {
-                        ptr: core::ptr::null_mut(),
-                        len: 0,
-                    }; GUP_SEG_CAP];
+                // segs / gup_segs: allocated once per call, above.
                 // GUP chain geometry from the negotiated ring depth.
                 let gup_slot = (*fs.device).private_data
                     .map(|p| p as usize)
@@ -2092,11 +2098,18 @@ fn ext4_file_write_src(
                                 let (seg_max, _w_budget) =
                                     crate::drivers::virtio::pci_blk_sg_limits(gup_slot);
                                 let pack_cap = seg_max.min(W_SEG_CAP);
-                                let mut segs: [crate::drivers::blkdev::DmaSeg; W_SEG_CAP] =
-                                    [crate::drivers::blkdev::DmaSeg {
+                                // Segment list on the heap (2 KiB as a stack
+                                // array, on top of this function's other
+                                // locals).
+                                let mut segs: alloc::vec::Vec<
+                                    crate::drivers::blkdev::DmaSeg,
+                                > = alloc::vec![
+                                    crate::drivers::blkdev::DmaSeg {
                                         ptr: core::ptr::null_mut(),
                                         len: 0,
-                                    }; W_SEG_CAP];
+                                    };
+                                    W_SEG_CAP
+                                ];
                                 let run_dst = buf_offset;
                                 let run_end = buf_offset + span_bytes;
                                 let mut o = run_dst;
@@ -5471,14 +5484,17 @@ pub fn ext4_flush_dirty_inode(
     // on the plugged-span kernel showed the 128 MB fsync wall is the
     // per-run core (2048 runs x ~3 ms), not span submission.
     const CHUNK: usize = 64;
-    let mut chunk: [(u64, u64); CHUNK] = [(0, 0); CHUNK];
+    // Collected-run tables on the heap (2.5 KiB together as stack
+    // arrays, on a path that also carries the span flusher).
+    let mut chunk: alloc::vec::Vec<(u64, u64)> = alloc::vec![(0, 0); CHUNK];
     // Per-entry write outcomes for flush_done: an entry may only go clean
     // when its bytes verifiably reached the file (full write or a
     // legitimate discard). A FAILED write keeps the page dirty — for a
     // page whose mapping already unmapped (the flush is the only copy
     // left) clearing the bit would make the sole surviving frame
     // evictable and its data silently losable.
-    let mut done: [(u64, u64, bool); CHUNK] = [(0, 0, false); CHUNK];
+    let mut done: alloc::vec::Vec<(u64, u64, bool)> =
+        alloc::vec![(0, 0, false); CHUNK];
     // RUN-BATCHED FLUSH (flush-wall, 2026-11): contiguous dirty pages are
     // staged into this buffer and written through ONE ext4_write_at_core
     // per RUN (16x fewer journal brackets / read_inode / write_inode /
