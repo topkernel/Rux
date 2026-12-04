@@ -284,3 +284,33 @@ findings dropped to run/stress24/findings.log. Round 1 triage:
   signatures: mkfifo-on-ext4 stalls x5, klogd "ext4 write error" x5,
   one sleep stall. Quiet-host mk#2 pending before these count as
   kernel findings.
+
+## P0-U2 (open): x86_64 SMP8 boot crashes — preempt count corrupted by a
+## stale retired-slot writer (post dualslot-elim)
+
+The unified boot (q35 kvm 8cpu 8G, current main) brings APs 1-8 up,
+then dies at D-Bus start in a boot-crash loop (5+ KERNPANICs, 593
+failed units, PREEMPT-UNDERFLOW storm):
+
+```
+PREEMPT-UNDERFLOW pid=154 count_was=81e07892 sub=1
+  at sync/spinlock.rs:335 (unlock_irqretain -> preempt_enable)
+KERNPANIC pfault rip=0xffffffff80593211
+  = alloc::collections::btree::search::find_key_index<KthreadInfo>
+SCHEDULE-ATOMIC (reference __schedule_bug parity)
+```
+
+count_was 0x81e07892 is the HIGH HALF of a heap pointer
+(0xffffffd6_81e07892 shape): something wrote a 64-bit pointer at a
+4-mod-8 offset over the Task's preempt word — or at the coordinates
+of the RETIRED arch identity slot. dualslot-elim retired the x86 arch
+slot into reserved padding and re-pointed consumers; the SMP1/2 boots
+survive because the corrupted field only collides on the AP per-cpu
+path (AP entry asm / per-cpu init) that SMP8 exercises. Boot-crash
+loop confirmed: the log carries 5+ iPXE restart rounds.
+
+Next: grep the x86 asm + per-cpu init for the RETIRED arch-slot offset
+constants (the dualslot-elim commit names the field), verify no stale
+writer remains on the AP path; check the Task field adjacency
+(preempt vs the retired slot) for an overlapping write; boot SMP2 vs
+SMP8 A/B to pin the CPU-count dependence.
