@@ -350,18 +350,7 @@ fn read_exec_file(path: &str) -> Option<alloc::vec::Vec<u8>> {
     if let Ok(fd) = crate::fs::vfs::file_open(path, 0 /* O_RDONLY */, 0) {
         let file = crate::fs::file::get_file_fd(fd);
         if let Some(file) = file {
-            let mut data = alloc::vec::Vec::new();
-            let mut chunk = [0u8; 16384];
-            loop {
-                let n = file.read_slice(&mut chunk);
-                if n <= 0 {
-                    break;
-                }
-                data.extend_from_slice(&chunk[..n as usize]);
-                if (n as usize) < chunk.len() {
-                    break;
-                }
-            }
+            let data = read_file_to_vec(&file, 0);
             // fd came from file_open on the current task's table.
             let _ = crate::fs::file::close_file_fd(fd);
             if !data.is_empty() {
@@ -447,6 +436,39 @@ pub(crate) fn resolve_exec_file(path: &str) -> Result<ExecFile, i32> {
     })
 }
 
+/// Read `file` to EOF straight into a `Vec`: every read lands in the
+/// vector's spare tail, grown one chunk at a time once the capacity
+/// hint is used up.
+///
+/// No on-stack chunk.  The exec readers used a 16 KiB stack buffer,
+/// equal to the whole kernel stack: with stacks aligned to the
+/// reference's 16 KiB THREAD_SIZE it overflowed on every exec (OH boot,
+/// `do_execve` → `read_file_via`, 2,856 bytes past the guard,
+/// 2026-12-05).  The vector is zero-filled up front for its whole
+/// capacity, one memset per exec.
+fn read_file_to_vec(
+    file: &crate::fs::file::File,
+    cap: usize,
+) -> alloc::vec::Vec<u8> {
+    const READ_CHUNK: usize = 16384;
+    let mut data = alloc::vec![0u8; cap];
+    let mut len = 0usize;
+    loop {
+        if len == data.len() {
+            // No spare tail: the file reached (or outgrew) its size hint.
+            // One more chunk decides between EOF and a larger file.
+            data.resize(len + READ_CHUNK, 0);
+        }
+        let n = file.read_slice(&mut data[len..]);
+        if n <= 0 {
+            break;
+        }
+        len += n as usize;
+    }
+    data.truncate(len);
+    data
+}
+
 /// Read the whole file through a kernel-internal File Arc, presized from
 /// the inode size so the doubling-growth realloc copies of the old loop
 /// disappear (the exec target is a regular file; a bogus hint only costs
@@ -457,18 +479,7 @@ fn read_file_via(
     size_hint: u64,
 ) -> Option<alloc::vec::Vec<u8>> {
     let cap = usize::try_from(size_hint).unwrap_or(0).min(64 * 1024 * 1024);
-    let mut data = alloc::vec::Vec::with_capacity(cap);
-    let mut chunk = [0u8; 16384];
-    loop {
-        let n = file.read_slice(&mut chunk);
-        if n <= 0 {
-            break;
-        }
-        data.extend_from_slice(&chunk[..n as usize]);
-        if (n as usize) < chunk.len() {
-            break;
-        }
-    }
+    let data = read_file_to_vec(file, cap);
     if data.is_empty() {
         None
     } else {
