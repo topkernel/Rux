@@ -369,6 +369,8 @@ impl WaitQueueHead {
         // discriminates incarnations; mismatched entries are evicted
         // here, under the same lock, self-healing the queue at the next
         // wake. Fixed array, no heap: queues hold single-digit entries.
+        // NO-HEAL (2026-12-04): detection is now the assertion below —
+        // no eviction pass, the invariant violation stops the machine.
         let mut stale: [*mut Task; 16] = [core::ptr::null_mut(); 16];
         let mut stale_n: usize = 0;
 
@@ -395,11 +397,12 @@ impl WaitQueueHead {
                 cur_pid != entry.registered_pid()
             };
             if entry_stale {
-                if stale_n < stale.len() && !stale[..stale_n].contains(&entry_task) {
-                    stale[stale_n] = entry_task;
-                    stale_n += 1;
-                }
-                continue;
+                let reg = entry.registered_pid();
+                panic!(
+                    "WQ-STALE-ENTRY: entry names task {:?} registered pid={} but page now carries pid!=reg (task exited without unwinding its park)",
+                    entry_task as usize,
+                    reg
+                );
             }
 
             if !entry.is_woken() {
@@ -420,24 +423,28 @@ impl WaitQueueHead {
                         crate::sched::wake_up_process(task)
                     };
                     if !woke {
-                        entry.clear_woken();
-                        // Lost-park ring (rux:lostpark tracepoint; retired token rux:lostpark (retired dfx=lostpark)): the refused-wake
-                        // token return — pid, state bits, preempt_count.
-                        if crate::debug::lostpark::armed() {
-                            let st = crate::process::edges::borrow_task(task).state();
-                            // PER-CPU MIGRATION: the count is per-cpu now.
-            let pc = crate::interrupt::preempt::cpu_preempt_count(
-                crate::process::edges::borrow_task(task).ti_cpu() as usize,
-            );
+                        // NO-HEAL (2026-12-04): a refusal that leaves the
+                        // target SLEEPING is a lost wake — the reference
+                        // cannot produce one (ttwu either transitions the
+                        // state under pi_lock or the state never matched),
+                        // so this shape is unrepresentable. Panic and fix
+                        // the refusing guard's producer. A refusal that
+                        // leaves the target RUNNING is the benign
+                        // already-awake race — return the token and move
+                        // on (the reference drops stale wakes the same
+                        // way).
+                        let st = crate::process::edges::borrow_task(task).state();
+                        if st.is_sleeping()
+                            || st.contains(crate::process::task::TaskState::STOPPED)
+                        {
                             let pid = crate::process::edges::borrow_task(task).pid();
-                            crate::debug::lostpark::record(
-                                4,
-                                pid as u64,
-                                st.bits() as u64,
-                                pc as u32 as u64,
-                                crate::drivers::timer::get_jiffies(),
+                            panic!(
+                                "WQ-WAKE-REFUSED-SLEEPING: wake_up_process refused a sleeping target, pid={} state={:#x} (lost wake — the scheduler's refusal is the bug)",
+                                pid,
+                                st.bits()
                             );
                         }
+                        entry.clear_woken();
                         // Do not count a refused wake as awakened: no task
                         // transition happened. Continue scanning so other
                         // entries on this queue still get their chance.
@@ -454,77 +461,51 @@ impl WaitQueueHead {
                     budget -= 1;
                 }
             } else {
-                // sc100 (sticky-token lost wake): a woken-flagged entry
-                // whose task is SLEEPING is a consumed one-shot token
-                // whose wake never reached the task — the binder-stall
-                // census captured the shape live (q=1 woken=1 while the
-                // task sat INTERRUPTIBLE ∧ unlinked ∧ owned by no cpu
-                // slot for minutes; every REKICK skipped the entry and
-                // no other wake path exists). The token was spent, so
-                // this queue will never deliver the task another wake
-                // unless it is re-issued HERE. Re-issue it for sleeping
-                // targets only: a genuinely running task's refusal is
-                // benign (it either holds a live slot or the R46 heal
-                // path owns it), and a freed target is caught by
-                // wake_up_process's own poison/floor guards.
+                // A woken-flagged entry whose task is STILL SLEEPING is a
+                // consumed one-shot token whose wake never reached the
+                // task (the binder-stall census captured the shape live:
+                // q=1 woken=1 while the task sat INTERRUPTIBLE, every
+                // later wake skipped the entry, no other wake path
+                // existed). The old code re-issued the wake here — a
+                // self-heal that masked the producer. The reference has
+                // no sticky token at all (autoremove_wake_function
+                // removes the entry at wake time), so a spent token on a
+                // sleeping target is unrepresentable: panic and fix the
+                // producer (no-heal directive 2026-12-04).
                 let task = entry.task();
                 if !task.is_null() {
-                    // SAFETY: read-only state snapshot; wake_up_process's
-                    // WP2/R15-6 guards handle stale task pointers.
+                    // SAFETY: read-only state snapshot of an entry whose
+                    // task is proven live (it survived the staleness
+                    // screen above and R12-1's lock-hold liveness proof).
                     let st = crate::process::edges::borrow_task(task).state();
                     if st.is_sleeping() || st.contains(crate::process::task::TaskState::STOPPED) {
-                        if crate::sched::wake_up_process(task) {
-                            awakened += 1;
-                        }
+                        let pid = crate::process::edges::borrow_task(task).pid();
+                        panic!(
+                            "WQ-SPENT-TOKEN-SLEEPING: woken-flagged entry with sleeping task, pid={} state={:#x} (wake was consumed without delivery — fix the producer, do not re-issue)",
+                            pid,
+                            st.bits()
+                        );
                     }
                 }
+                // A RUNNING/ZOMBIE target under a spent token is the
+                // benign delivered-elsewhere race (the reference's stale
+                // wake drop); leave it be.
             }
         }
 
-        // R127 eviction pass: drop the stale entries collected above
-        // (still under the lock — no interleaving remove/add can race
-        // it) and keep the `waiters` counter exact so the leg-36
-        // fast path re-engages once the queue drains.
-        if stale_n > 0 {
-            let before = list.len();
-            // Per-task count mirror: group the evicted entries' tasks so
-            // each freed page's wq_regs decrements exactly once per
-            // evicted entry naming it (the page may be recycled already —
-            // the count then lands on the new incarnation, which the
-            // reset-at-reuse list re-zeroes anyway; a DEAD-but-unfreed
-            // page keeps an accurate count).
-            let mut per_task: [(*mut Task, u32); 16] = [(core::ptr::null_mut(), 0); 16];
-            let mut per_task_n = 0usize;
-            list.retain(|e| {
-                if stale[..stale_n].contains(&e.task()) {
-                    let t = e.task();
-                    if !t.is_null() {
-                        if let Some(slot) =
-                            per_task[..per_task_n].iter_mut().find(|(x, _)| *x == t)
-                        {
-                            slot.1 += 1;
-                        } else if per_task_n < per_task.len() {
-                            per_task[per_task_n] = (t, 1);
-                            per_task_n += 1;
-                        }
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-            let evicted = before - list.len();
-            for (t, n) in per_task[..per_task_n].iter() {
-                // SAFETY: diagnostic count bookkeeping on a page that was
-                // on this queue an instant ago (kernel linear map; the
-                // same read-contract as the staleness screen above).
-                wq_regs_dec(*t, *n);
-            }
-            if evicted > 0 {
-                self.waiters.fetch_sub(evicted, Ordering::Release);
-                WQ_STALE_EVICTED.fetch_add(evicted as u64, Ordering::Relaxed);
-            }
-        }
+        // R127 became an invariant check (no-heal directive 2026-12-04):
+        // a stale entry means its task EXITED without unwinding its park
+        // (the OH capture: a poller thread died with evdev poll entries
+        // still queued). The old code silently evicted such entries and
+        // moved on — masking the exit-path bug that produced them. The
+        // reference cannot reach this shape (task_struct lifetime is RCU
+        // protected and wake entries autoremove at wake time), so any
+        // stale entry is unrepresentable: panic at the detection site
+        // (in the scan loop above) and fix the producer's exit path.
+        assert_eq!(
+            stale_n, 0,
+            "WQ-STALE-ENTRY: wait-queue entry outlived its task (exit without unwind)"
+        );
         drop(list);
 
         awakened

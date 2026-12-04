@@ -2656,11 +2656,9 @@ pub(crate) fn task_page_unmark(ptr: *mut u8) {
 pub static IN_TASK_ALLOC: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// nanosleep-loss: parks refused because the sleeper's one-shot wheel
-/// entry was already consumed (the lost-wake rescue counter; live —
-/// incremented in the park path, printed by the WW5 heartbeat).
-pub static NSLPARK_RESCUED: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+// (NSLPARK_RESCUED counter deleted 2026-12-04: the park-decision rescue
+// it counted is now the NSLPARK-DEAD-TIMER panic — the counter had no
+// reader after the rescue path became an invariant violation.)
 
 // (parkwalk census deleted: the r3 parkwalk walker died with the
 // leakhunt module (§2.0 delete list) and the counters had zero
@@ -3226,26 +3224,21 @@ pub fn schedule() {
     // task contexts, and the migrated +SOFTIRQ_OFFSET stranded on a
     // worker forever (the lat_fs strand family, 2026-11-19 conviction:
     // PREEMPT-HEAL-REFUSED pc=0x2 with 377 fresh observations). The
-    // switch is REFUSED here (the count cannot migrate); the sleeping
-    // primitive's wait fails/spins and the offender is named.
+    // old code REFUSED the switch (returned) — leaving the caller's
+    // sleep loop spinning in interrupt context. NO-HEAL (2026-12-04):
+    // schedule() in interrupt context is an invariant violation in the
+    // caller; panic and fix the caller.
     if crate::interrupt::preempt::in_interrupt() {
-        static ATOMIC_N: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        let n = ATOMIC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n < 24 {
-            let loc = core::panic::Location::caller();
-        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above); polled-UART cost bounded by the budget.
-            crate::pr_err!(
-                "SCHEDULE-ATOMIC (reference __schedule_bug parity) caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
-                loc.file(),
-                loc.line(),
-                crate::process::current_pid(),
-                crate::interrupt::preempt::preempt_count(),
-                crate::interrupt::preempt::in_softirq(),
-                crate::interrupt::preempt::in_irq(),
-            );
-        }
-        return;
+        let loc = core::panic::Location::caller();
+        panic!(
+            "SCHEDULE-ATOMIC: schedule() from interrupt context, caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
+            loc.file(),
+            loc.line(),
+            crate::process::current_pid(),
+            crate::interrupt::preempt::preempt_count(),
+            crate::interrupt::preempt::in_softirq(),
+            crate::interrupt::preempt::in_irq(),
+        );
     }
     // PER-CPU MIGRATION — the schedule-entry count clamp (the reference's
     // __schedule_bug boundary, kernel/sched/core.c schedule_debug:
@@ -3934,25 +3927,22 @@ fn __schedule() {
     let cc_acct = crate::debug::cctx::now();
     crate::debug::cctx::add(&crate::debug::cctx::SCH_ACCT_NS, cc_t2);
     let mut prev_running = prev_t.state() == TaskState::new(TaskState::RUNNING);
-    // nanosleep-loss fix (reference shape): a timed sleeper parks ONLY
-    // with a live waker — hrtimer_nanosleep's
-    //     set_current_state(TASK_INTERRUPTIBLE);
-    //     if (likely(t.task)) ret = schedule();
-    // where the callback (or its cancellation) clears t.task BEFORE the
-    // sleeper can schedule on it; a consumed sleeper never sleeps. Here
-    // the equivalent adjudication runs at the park decision itself, under
-    // this GRQ hold (the same lock the wake path's state gate and enqueue
-    // serialize on): a task carrying a timed-sleep shadow whose wheel
-    // entry is GONE (fired — its wake was delivered into the RUNNING
-    // phase of the park protocol and consumed as the designed-benign
-    // redundant class, or otherwise spent) must NOT park — it has no
-    // waker left. Flip it back to RUNNING so the requeue branch below
-    // keeps it runnable; its wait loop re-checks the condition (now
-    // past-deadline) and re-arms through the guard's belt-and-braces
-    // path. Lock order note: this introduces GRQ -> TIMER_TABLE
-    // (timer_pending's lock); no path holds TIMER_TABLE and takes GRQ
-    // (delivery happens after the table lock is released — R12-3), so
-    // the order is safe.
+    // Timed-sleep park adjudication: a task carrying a timed-sleep
+    // shadow whose wheel entry is GONE while its state is still SLEEPING
+    // is about to park with NO live waker — the timer fired and its wake
+    // never reached this task (the delivery hole the nanosleep-loss
+    // family captured). NO-HEAL (2026-12-04): the old code flipped the
+    // task back to RUNNING here (NSLPARK_RESCUED) so the wait loop
+    // re-armed — healing the symptom while the timer-delivery hole
+    // stayed open; the reference never reaches this shape (its timer
+    // wake transitions the state to RUNNING before the sleeper can
+    // block, so __schedule's prev_running check already covers it).
+    // Panic and fix the delivery hole.
+    // (The DyingTask branch below is reference-parity bookkeeping: a
+    // dying task may call schedule() with STALE timer records from its
+    // earlier timed sleeps — clearing the record is correct for a task
+    // that is not in a sleep at all. Only a genuinely SLEEPING prev
+    // with a dead wake timer is the violation.)
     if !prev_running && prev_pid != 0 {
         let kind = prev_t
             .timed_sleep_kind
@@ -3965,29 +3955,17 @@ fn __schedule() {
             // one nested lock the schedule path takes under the GRQ).
             grq_site_mark_fp_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_NESTED_LOCK));
             if id != 0 && !crate::timer::timer_pending(id) {
-                // R13 (oh-launch round 13, the pid-312 strand): the rescue
-                // may flip ONLY a task that actually went to sleep
-                // voluntarily — a SLEEPING prev. The terminal deschedule
-                // path (schedule_dead_never_returns) calls schedule() with
-                // STALE timer ids/kinds left over from the dying task's
-                // earlier timed sleeps, and the unconditional
-                // set_state(RUNNING) here kept flipping the parked-dying
-                // task DEAD -> RUNNING on EVERY retry round (fr11:
-                // TERM-DESCHED stuck pid=312 rounds=N state=0x1 pacing
-                // 13+ seconds under the abort storm; every relink screen
-                // then legitimately treats it as a live RUNNING task —
-                // the harvest, the phantom sweep, the picks). A DEAD or
-                // otherwise non-sleeping prev is never "rescued" from a
-                // sleep it is not in; clear the stale id so the dead leg
-                // does not re-evaluate every round.
                 if prev_t.state().is_sleeping() {
-                    // SAFETY: prev is this CPU's current task.
-                    prev_t.set_state(TaskState::new(TaskState::RUNNING));
-                    prev_running = true;
-                    NSLPARK_RESCUED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    panic!(
+                        "NSLPARK-DEAD-TIMER: sleeping pid={} parks with a consumed wake timer id={} kind={} (timer wake was lost — fix the delivery hole)",
+                        prev_pid,
+                        id,
+                        kind
+                    );
                 } else {
                     // SAFETY: prev is this CPU's current task; clearing its
-                    // own stale sleep-timer record.
+                    // own stale sleep-timer record (a dying task that is
+                    // not in a sleep at all).
                     prev_t
                         .timed_sleep_timer_id
                         .store(0, core::sync::atomic::Ordering::Relaxed);

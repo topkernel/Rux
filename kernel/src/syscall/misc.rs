@@ -1472,7 +1472,11 @@ fn poll_event_wait_round(
     // 4. Arm the timeout timer for the FULL remaining wait (no re-check
     // slice: fd-side events are the wake source now). HIGH-RESOLUTION:
     // the precise ns deadline rides the time CSR (between grid ticks);
-    // the jiffy value is the wheel bookkeeping/fallback.
+    // the jiffy value is the wheel bookkeeping/fallback. An infinite
+    // deadline arms NO timer — the reference's ep_poll with timeout -1
+    // sleeps on ep->wq until a wake or signal, full stop. If a wake is
+    // dropped the task freezes forever and THAT is the bug the system
+    // must surface, not mask (no-watchdog policy 2026-12-04).
     let timer_id = deadline
         .map(|dl| {
             let id = crate::timer::add_timer_wakeup_hres(
@@ -1522,6 +1526,10 @@ fn poll_event_wait_round(
     if crate::signal::signal_pending() {
         return PollEventWait::Interrupted;
     }
+    // No readiness and no signal: the caller's loop re-rounds (same shape
+    // as the reference's ep_poll — harvest, re-register, sleep again). A
+    // dropped wake surfaces as a permanent freeze here BY DESIGN: no
+    // re-park watchdog (no-watchdog policy 2026-12-04).
     PollEventWait::Woken
 }
 
