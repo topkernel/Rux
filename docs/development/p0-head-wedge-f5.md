@@ -239,3 +239,19 @@ the softirq counters at j=200 (standard tools); walk the RAWSWEEP
 print loop's arming condition for this boot's cmdline; bisect
 softirq-delivery commits (the stack-align lane's f8c4b5e66
 softirq-in-place config is a candidate).
+
+## Correction (2026-12-04): RAWSWEEP-ALIVE is host-side tooling
+
+RAWSWEEP-ALIVE is not a kernel print — it is the rcu-tree lane's
+host-side monitor (reading guest jiffies via HMP). Its absence in my
+fsfuzz windows is because the monitor was not running, NOT "kernel
+periodic work dying at j=22". That conclusion is withdrawn.
+
+Standing park facts: pid 1 spins in KERNEL context (sysrq dump:
+state=RUNNING, on_cpu=1, migrated cpus between dumps, 60+ s), the box
+is otherwise healthy (sysrq works, softirqs fine, no stalls), and
+every fuzzer-side mask is ineffective. The sysrq-l NMI-backtrace
+capture (the standard spin-catcher, f5be6193f) at park time is the
+decisive next probe — the first pipe-injection attempt was flaky
+(commands never reached the shell); retry with a longer pre-delay and
+verify the shell echo-loop before waiting for the park.
