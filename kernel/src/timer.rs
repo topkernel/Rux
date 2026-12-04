@@ -870,64 +870,26 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
                     } else {
                         fw_record(pid, ok, false, false, 0xFFFF);
                     }
-                    // r41v17 ticktrap: a delivered timer wake that did not
-                    // stick — the fire happened, the entry left the wheel,
-                    // and the target did not end up woken. If the target
-                    // was RUNNING at delivery (the sleeper's own recheck
-                    // window) this drop is recoverable by the waiter's
-                    // protocol; if it was SLEEPING the wake was refused
-                    // and the sleeper may be stranded — the line names
-                    // which, live.
-                    if !ok {
-                        // Same pinned-target adopt as above.
-                        let (st, on_rq, pk, oc, cl, kind, tid) = match super::timer::edges::task_borrow_from_raw(task) {
-                            Some(t) => (
-                                t.state().bits(),
-                                t.sched_entity().on_rq.load(Ordering::Relaxed),
-                                t.pick_state(),
-                                t.on_cpu() as u64,
-                                t.running_on_cpu.load(Ordering::Relaxed) as i64 as u64,
-                                t.timed_sleep_kind.load(Ordering::Relaxed) as u64,
-                                t.timed_sleep_timer_id.load(Ordering::Relaxed),
-                            ),
-                            None => (0xFFFF, false, 0, 0, u64::MAX, 0, 0),
-                        };
-                        // A RUNNING target at delivery is the benign
-                        // recheck-window class (r41v17 boots show one
-                        // phase per busy poller, ~1/s each — not worth a
-                        // line, and NOT worth the shared 1/s budget
-                        // either: r41v18 proved a steady stream of these
-                        // starved the ticktrap print). Anything else — a
-                        // SLEEPING target whose enqueue was refused, a
-                        // dead/poisoned shape — is the anomaly class:
-                        // budget only for those.
-                        // NO-HEAL (2026-12-05): a fired wake timer whose
-                        // wake did not stick on a SLEEPING target is a lost
-                        // wakeup — the sleeper now has no live waker and the
-                        // wheel entry is consumed. The budgeted pr_err named
-                        // the shape live (ubx114: pid=348 state=0x1 during
-                        // boot) but left the victim parked forever. Panic:
-                        // the timer-delivery hole must be fixed, not
-                        // survived.
-                        if st != 0 {
-                            // kind!=0: the sleeper is a registered timed-sleep
-                            // site (the NSLPARK invariant object) — the kind
-                            // NAMES the sleep primitive whose arm/recheck
-                            // raced. kind==0: an unregistered pid-timer path
-                            // (setitimer/alarm-family) armed the wake.
-                            panic!(
-                                "TIMER-WAKE-DROPPED pid={} state={:#x} on_rq={} pk={} on_cpu={} claim={} tsleep_kind={} tsleep_timer={} (on_cpu=0/claim=-1 = filter-race producer; slot-backed pair = stale mid-pick slot; kind!=0 names the sleep primitive)",
-                                pid,
-                                st,
-                                on_rq,
-                                pk,
-                                oc,
-                                cl as i64,
-                                kind,
-                                tid
-                            );
-                        }
-                    }
+                    // A refused wake here is the reference's ttwu
+                    // state-mismatch drop. wake_up_process returns false
+                    // exactly when its filter read the target RUNNING (no
+                    // transition happened — the timer found the task awake,
+                    // e.g. a sleeper still in its pre-park window or one
+                    // that already left the sleep this timer belonged to),
+                    // or for the two design refusals (pid 0 / a throttled
+                    // SCHED_DEADLINE target). The lost-wake shape — a
+                    // SLEEPING target whose enqueue was refused — never
+                    // returns as `false`: Task::wake_up_impl's W2 check
+                    // panics at the decision point, under the GRQ hold.
+                    //
+                    // The TIMER-WAKE-DROPPED re-read that used to live here
+                    // (state != RUNNING after a refused wake => panic) was
+                    // unsound: the wake path itself takes unbounded time
+                    // (GRQ contention, census prints), and the target is
+                    // free to enter its NEXT sleep in that time. ubx146
+                    // convicted it as a false positive: the timer found
+                    // journald RUNNING between two poll rounds and the
+                    // re-read saw the next round's park microseconds later.
                     crate::process::task::Task::task_put(task);
                 } else {
                     // NO-HEAL (2026-12-05): the wheel consumed a fired
