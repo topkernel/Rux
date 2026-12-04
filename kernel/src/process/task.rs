@@ -2519,6 +2519,17 @@ impl Task {
                     // already made it runnable — the reference's
                     // ttwu_state_match drop).
                     if t.state().is_sleeping() {
+                        // PID-0 exemption: the idle tasks are owned by
+                        // their cpu's idle loop and wake_up_enqueue_opt
+                        // refuses them by design (the documented
+                        // R46-phantom carve-out). That refusal is a
+                        // legitimate drop, not a lost wake. The riscv64
+                        // suite's rcu test wakes an offline hart's idle
+                        // task (state parked UNINTERRUPTIBLE) and hit
+                        // this branch before the exemption existed.
+                        if pid == 0 {
+                            return false;
+                        }
                         // NO-HEAL (2026-12-05): a SLEEPING target with
                         // on_cpu set and a busy slot naming it was
                         // exempted here as "mid-pick, the in-flight pick
