@@ -423,27 +423,17 @@ impl WaitQueueHead {
                         crate::sched::wake_up_process(task)
                     };
                     if !woke {
-                        // NO-HEAL (2026-12-04): a refusal that leaves the
-                        // target SLEEPING is a lost wake — the reference
-                        // cannot produce one (ttwu either transitions the
-                        // state under pi_lock or the state never matched),
-                        // so this shape is unrepresentable. Panic and fix
-                        // the refusing guard's producer. A refusal that
-                        // leaves the target RUNNING is the benign
-                        // already-awake race — return the token and move
-                        // on (the reference drops stale wakes the same
-                        // way).
-                        let st = crate::process::edges::borrow_task(task).state();
-                        if st.is_sleeping()
-                            || st.contains(crate::process::task::TaskState::STOPPED)
-                        {
-                            let pid = crate::process::edges::borrow_task(task).pid();
-                            panic!(
-                                "WQ-WAKE-REFUSED-SLEEPING: wake_up_process refused a sleeping target, pid={} state={:#x} (lost wake — the scheduler's refusal is the bug)",
-                                pid,
-                                st.bits()
-                            );
-                        }
+                        // The refusal is the reference's benign
+                        // ttwu_state_match drop: the unlocked filter read
+                        // the target as RUNNING — awake elsewhere or in
+                        // its pre-park phase. Re-reading the state here to
+                        // "catch a still-sleeping target" would be an
+                        // UNLOCKED read racing the target's own re-park
+                        // (a transient true convicts nothing); the
+                        // authoritative refusal site is the W2 branch
+                        // under the GRQ hold in Task::wake_up_impl, which
+                        // panics on the genuine lost-wake shapes. Return
+                        // the token and move on.
                         entry.clear_woken();
                         // Do not count a refused wake as awakened: no task
                         // transition happened. Continue scanning so other
