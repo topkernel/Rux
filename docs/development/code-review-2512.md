@@ -449,3 +449,17 @@ alloc_stage != Late. Any PT frame freed through the unchecked variant
 that frame is a convicted DOUBLE-ALLOC, exactly P0-U4. Enumerate every
 free_page_table (unchecked) caller and route PT-classified frames
 through the checked variant.
+
+## P0-U4 final sharpening (2026-12-04): the walk's free_pages data-frees
+
+set_live_bit uses fetch_or/fetch_and (atomic) — the bitmap RMW race is
+excluded. The mm drop walk frees LEAF pages via generic free_pages at
+three sites (mmu_init.rs walk lines ~161/237/350 absolute): a leaf
+page misclassified as data (level confusion — a table frame reaching a
+PTE-level branch, e.g. a split-huge-page remnant) gets free_pages'd
+WITHOUT the ledger take -> its live bit goes stale -> the next
+allocation is the convicted DOUBLE-ALLOC. The captured pair
+(0x27e261/0x27e262, consecutive) fits adjacent table pages freed as a
+data run. Audit the three free_pages sites' level classification
+(what guards separate data leaves from table frames there) against
+the extent/huge-page shapes the fuzzer's draws produce.
