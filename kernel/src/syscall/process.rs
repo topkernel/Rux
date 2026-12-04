@@ -502,6 +502,10 @@ const MAX_ARG_TOTAL: usize = 2 * 1024 * 1024;
 /// Read argv array from user space using fault-safe uaccess helpers.
 /// Returns Err(E2BIG) when a limit is exceeded (execve must fail, not
 /// truncate).
+///
+/// The per-string staging buffer is on the heap: as a stack array it
+/// was 8 KiB (MAX_ARG_STRLEN) in each of the argv and envp readers,
+/// half of a 16 KiB kernel stack on every execve.
 fn copy_argv_from_user(argv_ptr: *const *const u8) -> Result<alloc::vec::Vec<alloc::string::String>, i64> {
     use alloc::string::String;
     let mut args = alloc::vec::Vec::new();
@@ -510,7 +514,7 @@ fn copy_argv_from_user(argv_ptr: *const *const u8) -> Result<alloc::vec::Vec<all
     }
 
     let mut total = 0usize;
-    let mut buf = [0u8; MAX_ARG_STRLEN];
+    let mut buf = alloc::vec![0u8; MAX_ARG_STRLEN];
     for i in 0..MAX_ARG_STRINGS {
         if i == MAX_ARG_STRINGS - 1 {
             // Hit the entry cap with no NULL terminator seen.
@@ -554,7 +558,7 @@ fn copy_envp_from_user(envp_ptr: *const *const u8) -> Result<alloc::vec::Vec<all
     }
 
     let mut total = 0usize;
-    let mut buf = [0u8; MAX_ARG_STRLEN];
+    let mut buf = alloc::vec![0u8; MAX_ARG_STRLEN];
     for i in 0..MAX_ARG_STRINGS {
         if i == MAX_ARG_STRINGS - 1 {
             return Err(-(errno::E2BIG as i64));
