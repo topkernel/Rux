@@ -1257,6 +1257,39 @@ fn netlink_of_file(file: &File) -> Option<Arc<NetlinkSocket>> {
     crate::net::file_arc::<NetlinkSocket>(file)
 }
 
+/// Register `task` on the netlink socket's wait queue (the sock's own
+/// wake arm: every enqueue/delivery path in this file wakes
+/// wait_queue). Without this registration every poll()/epoll_wait()
+/// that watches a netlink fd (systemd-logind's udev monitor socket is
+/// exactly one) took the NotWired path — the round unwound ALL its
+/// queue registrations and fell back to the unregistered 10 ms slice,
+/// whose one consumed wake parks the watcher forever (the logind
+/// freeze recurrence on ubx124: logind's watch set had narrowed to
+/// {netlink, unix-bus, timerfd}, the netlink leg forced NotWired every
+/// round, ep.wq waiters=0 at the freeze, both wake legs no-op'd
+/// silently).
+pub(crate) fn netlink_poll_wait(file: &File, task: *mut crate::process::task::Task) -> bool {
+    // SAFETY: the dispatcher identity-checked the File against
+    // NETLINK_OPS; private_data was installed by netlink_socket_install
+    // and stays valid while the File exists (INV-NETARC-1).
+    let socket = match netlink_of_file(file) {
+        Some(v) => v,
+        None => return false,
+    };
+    socket
+        .wait_queue
+        .add(crate::process::wait::WaitQueueEntry::new(task, false));
+    true
+}
+
+/// Remove a registration added by netlink_poll_wait.
+pub(crate) fn netlink_poll_unwait(file: &File, task: *mut crate::process::task::Task) {
+    // SAFETY: same contract as netlink_poll_wait.
+    if let Some(socket) = netlink_of_file(file) {
+        socket.wait_queue.remove(task);
+    }
+}
+
 fn netlink_file_read(file: &File, buf: &mut [u8]) -> isize {
     // SAFETY: ops identity was verified — created by netlink_socket_install.
     let socket = match netlink_of_file(file) {
