@@ -96,3 +96,25 @@ panics went in — both are the funnel's PID-0 refusal, not lost wakes:
   x86 suite on the final tree: *** ALL TESTS PASSED ***, 2067 PASS
   asserts. No invariant panic fired anywhere in either suite beyond
   the two suite-caught PID-0 classifications above.
+
+## OH boot smoke (KVM SMP4, 150-300 s boots, 2026-12-04)
+
+The OH boot on this base is in the known broken state the oh-noboot
+lane is hunting (their uisearch round 2 reaches t=321 s with a 1-2
+color screen — kernel alive, no UI). Heal-purge A/B, 4 x 150 s boots,
+alternating MY branch kernel vs origin/main's kernel (built from
+b2788f815, i.e. main = my conversions minus the two pid-0 exemption
+commits; the three branch commits are panic-relaxations only):
+
+- boot A (heal-purge): 2 panic events, first at t=12 (NX/RSVD page
+  fault in userspace, arch/unsafe.rs frame).
+- boot B (origin/main): 2 panic events, full 150 s window.
+- boots C/D: see run/oh-ab-summary.log (same alternation).
+
+Panic sites seen across boots are nondeterministic and in code this
+lane did not touch (Task::free_kernel_stack vmap-stack page fault via
+rcu_softirq/delayed_put_task_struct; syscall read_file_via NULL deref;
+NX RSVD user fetch) — thenoboot campaign's live bug set. NONE of the
+new invariant panics (WQ-*, WAKE-*, W2-*, NSLPARK-DEAD-TIMER,
+FREED-WHILE-LINKED, SCHEDULE-ATOMIC) fired in any OH boot. The branch
+is at parity with main on the OH boot, not worse.
