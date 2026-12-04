@@ -2094,13 +2094,12 @@ pub fn bfree_multi(bh: *mut BufferHead) {
 /// of the PCI submit path matches it.
 pub const MAX_WRITE_BATCH: usize = 32;
 
-/// One inline batch slot: DMA source plus its completion (SUBMIT-2X:
-/// the old shape Box-allocated the IoCompletion per span and pushed
-/// both the entry and the results Vec — three global-allocator round
-/// trips per 4 KiB direct write, ~half the write half's per-op delta
-/// vs the read side, which already drains a stack completion array.
-/// The inline slots cost a ~3 KiB zeroing construction, an order of
-/// magnitude cheaper, and never touch the heap in the steady state).
+/// One batch slot: DMA source plus its completion (SUBMIT-2X: the old
+/// shape Box-allocated the IoCompletion per span and pushed both the
+/// entry and the results Vec — three global-allocator round trips per
+/// 4 KiB direct write, ~half the write half's per-op delta vs the read
+/// side).  The slots are one heap allocation per batch: never the
+/// allocator per span, and never the caller's kernel stack.
 struct WriteSlot {
     /// Valid only while the slot is live (index < len): the span's DMA
     /// source. Reset to the empty Borrowed shape by flush().
@@ -2153,8 +2152,16 @@ impl WriteSlot {
 /// sees work at the kick, which has always happened at drain. Devices
 /// without SG support keep the immediate per-span submission shape.
 pub struct WriteBatch {
-    /// Inline slots; entries are slots[0..len].
-    slots: [WriteSlot; MAX_WRITE_BATCH],
+    /// The MAX_WRITE_BATCH slots on the heap; entries are slots[0..len].
+    ///
+    /// Inline, the array was ~3 KiB of the caller's kernel stack at
+    /// every construction site — the ext4 write path builds one in
+    /// ext4_file_write_src and one inside SpanFlusher under
+    /// ext4_flush_dirty_inode, 17 KiB of frames on a 16 KiB stack (OH
+    /// boot, fsync -> flush dirty inode, 3,320 bytes past the guard,
+    /// 2026-12-05).  One allocation per batch is noise next to the
+    /// per-span copies the batch already makes.
+    slots: Box<[WriteSlot]>,
     /// Live entry count.
     len: usize,
     /// Per-entry outcome of the LAST flush(), indexed by submission
@@ -2216,7 +2223,7 @@ impl WriteSource {
 impl WriteBatch {
     pub fn new() -> Self {
         Self {
-            slots: [const { WriteSlot::EMPTY }; MAX_WRITE_BATCH],
+            slots: (0..MAX_WRITE_BATCH).map(|_| WriteSlot::EMPTY).collect(),
             len: 0,
             results: [0; MAX_WRITE_BATCH],
             results_n: 0,
