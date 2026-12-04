@@ -1814,30 +1814,36 @@ impl Clone for PosixTimerState {
     }
 }
 
-impl Task {
-    /// Create new task
-    ///
-    pub fn new(pid: Pid, policy: SchedPolicy) -> Self {
-        // PRIO_TO_PRIO: static_prio 120 -> prio 120
-        let static_prio = 120; // DEFAULT_PRIO
-        let normal_prio = static_prio; // For SCHED_NORMAL, normal_prio == static_prio
-        let prio = normal_prio;
-
-        // Idle task doesn't need file descriptor table and signal handling
-        // Temporarily disable FdTable and Signal creation to avoid heap allocation issues
-        let (fdtable, signal) = (None, None);
-
-        let state = AtomicU32::new(TaskState::RUNNING);
-        let pending = SigPending::new();
-        let sigstack = crate::signal::SignalStack::new();
-
-        let mut task = Self {
+/// The field initializer list of a fresh [`Task`] — the single source of
+/// truth, consumed through one of the two macros below.
+///
+/// A callback macro, not a by-value constructor, on purpose.  `Task` is
+/// 14,848 bytes; a constructor returning it by value put the whole struct
+/// on the caller's kernel stack as a temporary (`alloc_task_slot` held a
+/// 0x3a40-byte frame and overflowed a 16 KiB stack on the first clone:
+/// OH boot, PID 1 in `do_clone`, 2026-12-05).  [`task_write_fields_at`]
+/// stores every field straight into the task slot instead — the
+/// reference initializes task_struct at its final address the same way
+/// (`dup_task_struct`: alloc, `arch_dup_task_struct`, field writes
+/// through `tsk`).
+///
+/// Field completeness stays compiler-checked: [`task_from_fields`] turns
+/// the same list into a struct literal, which `TASK_FIELD_LIST_IS_COMPLETE`
+/// type-checks without ever building a value.
+///
+/// The list carries every field except `kr_ret_stack`, whose existence
+/// depends on the `debug-active` feature; `init_at` writes that one
+/// separately and [`task_from_fields`] adds it under the same cfg.
+macro_rules! task_field_inits {
+    ($consumer:ident, $dst:expr, $pid:expr, $policy:expr) => {
+        $consumer! {
+            $dst,
             // thread_info style fields
             ti_flags: AtomicU32::new(0),
             ti_kernel_sp: core::sync::atomic::AtomicU64::new(0),
             ti_user_sp: core::sync::atomic::AtomicU64::new(0),
             ti_cpu: core::sync::atomic::AtomicI32::new(-1),
-            cpus_allowed: core::sync::atomic::AtomicU32::new(Self::default_cpus_allowed()),
+            cpus_allowed: core::sync::atomic::AtomicU32::new(Task::default_cpus_allowed()),
             hung_task_since: core::sync::atomic::AtomicU64::new(0),
             wq_regs: core::sync::atomic::AtomicU32::new(0),
             timed_sleep_deadline: core::sync::atomic::AtomicU64::new(0),
@@ -1851,7 +1857,9 @@ impl Task {
             ti_resume_arm: core::sync::atomic::AtomicU64::new(0),
             terminal_switch_done: core::sync::atomic::AtomicBool::new(false),
             terminal_pacing: core::sync::atomic::AtomicBool::new(false),
-            journal_handle: core::cell::Cell::new(core::ptr::null_mut()),
+            // The value's type is annotated: the field type no longer
+            // supplies it (each field is a separate store).
+            journal_handle: core::cell::Cell::new(core::ptr::null_mut::<crate::fs::jbd2::Handle>()),
             task_refcnt: core::sync::atomic::AtomicU32::new(1),
             ti_a0: core::sync::atomic::AtomicU64::new(0),
             ti_a1: core::sync::atomic::AtomicU64::new(0),
@@ -1883,27 +1891,27 @@ impl Task {
             last_syscall_a1: AtomicU64::new(0),
 
             // task_struct fields
-            state,
-            pid,
+            state: core::sync::atomic::AtomicU32::new(TaskState::RUNNING),
+            pid: $pid,
             sigmask_restore: 0,
             sigmask_restore_valid: false,
             futex_wait_enqueued: AtomicBool::new(false),
-            pid_hash_next: ptr::null_mut(),
-            tgid: pid, // Single-threaded process tgid == pid
-            group_leader: ptr::null_mut(), // fixed up by group_leader_ptr() / new_task_at
-            next_thread: ptr::null_mut(),  // fixed up by next_thread_ptr() / new_task_at
+            pid_hash_next: ptr::null_mut::<Task>(),
+            tgid: $pid, // Single-threaded process tgid == pid
+            group_leader: ptr::null_mut::<Task>(), // fixed up by group_leader_ptr() / new_task_at
+            next_thread: ptr::null_mut::<Task>(),  // fixed up by next_thread_ptr() / new_task_at
             nr_threads: AtomicU32::new(1),
-            dead_threads: Spinlock::new(alloc::vec::Vec::new()),
+            dead_threads: Spinlock::new(alloc::vec::Vec::<*mut Task>::new()),
             cred: Cred::new_init(),
             // OpenHarmony access-token bookkeeping (see
             // drivers/access_tokenid.rs); fork inherits token and clears
             // ftoken (process/fork.rs).
             access_token: AtomicU64::new(0),
             access_ftoken: AtomicU64::new(0),
-            policy,
-            prio,
-            static_prio,
-            normal_prio,
+            policy: $policy,
+            prio: 120, // PRIO_TO_PRIO: static_prio 120 -> prio 120
+            static_prio: 120, // DEFAULT_PRIO
+            normal_prio: 120, // SCHED_NORMAL: normal_prio == static_prio
             time_slice: DEFAULT_TIME_SLICE, // Default time slice (10 clock ticks = 100ms)
             sched_entity: crate::sched::fair::SchedEntity::new(),
             rt_priority: 0,
@@ -1911,24 +1919,24 @@ impl Task {
             rt_entity: crate::sched::rt::SchedRtEntity::new(),
             dl_entity: crate::sched::deadline::SchedDlEntity::new(),
             sched_reset_on_fork: core::sync::atomic::AtomicBool::new(false),
-            kernel_stack: None,
+            kernel_stack: None::<*mut u8>,
             kernel_stack_bottom: 0,
             is_fork_child: core::sync::atomic::AtomicBool::new(false),
             fork_pt_regs: core::sync::atomic::AtomicU64::new(0),
-            address_space: None,
+            address_space: None::<alloc::sync::Arc<AddressSpace>>,
             mm_slot_lock: Spinlock::new(()),
-            active_mm: None,
+            active_mm: None::<*const AddressSpace>,
             thread: crate::arch::thread::ThreadStruct::new(),
-            fdtable,
-            signal,
-            pending,
+            fdtable: None::<alloc::sync::Arc<FdTable>>,
+            signal: None::<alloc::sync::Arc<SignalStruct>>,
+            pending: SigPending::new(),
             release_deferred: core::sync::atomic::AtomicBool::new(false),
             sigmask: 0,  // Initial signal mask is empty
             personality: 0, // PER_LINUX
-            sigstack,
+            sigstack: crate::signal::SignalStack::new(),
             sigframe_addr: 0,
-            sigframe: None,
-            parent: None,
+            sigframe: None::<crate::signal::SignalFrame>,
+            parent: None::<*const Task>,
             exit_code: 0,
             exit_signal: 17, // SIGCHLD default (clone exit_signal)
             stop_signal: 0,
@@ -1936,14 +1944,14 @@ impl Task {
             comm: [0u8; 16],
             pdeath_signal: 0,
             dumpable: 1, // SUID_DUMP_USER (Linux default)
-            pgid: pid,
-            sid: pid,
+            pgid: $pid,
+            sid: $pid,
             execed: core::sync::atomic::AtomicBool::new(false),
             children: ListHead::new(),
             sibling: ListHead::new(),
-            parent_children_head: ptr::null_mut(),
-            clear_child_tid: ptr::null_mut(),
-            robust_list_head: ptr::null(),
+            parent_children_head: ptr::null_mut::<ListHead>(),
+            clear_child_tid: ptr::null_mut::<i32>(),
+            robust_list_head: ptr::null::<u8>(),
             robust_list_len: 0,
             wait_chldexit: crate::process::wait::WaitQueueHead::new(),
             vfork_parent: core::sync::atomic::AtomicU64::new(0),
@@ -1951,8 +1959,8 @@ impl Task {
             oom_score_adj: core::sync::atomic::AtomicI32::new(0),
             ioprio: core::sync::atomic::AtomicI32::new(0),
             fs: Some(alloc::sync::Arc::new(crate::fs::FsStruct::new())),
-            exe_path: Box::from(&b""[..]),
-            sem_undo: Spinlock::new(alloc::vec::Vec::new()),
+            exe_path: Box::<[u8]>::from(&b""[..]),
+            sem_undo: Spinlock::new(alloc::vec::Vec::<crate::ipc::util::SemUndoEntry>::new()),
             itimer_ids: [
                 core::sync::atomic::AtomicU64::new(0),
                 core::sync::atomic::AtomicU64::new(0),
@@ -1961,7 +1969,7 @@ impl Task {
             itimer_virt: [AtomicU64::new(0), AtomicU64::new(0)],
             itimer_prof: [AtomicU64::new(0), AtomicU64::new(0)],
             itimer_real: [AtomicU64::new(0), AtomicU64::new(0)],
-            posix_timers: Spinlock::new(alloc::vec::Vec::new()),
+            posix_timers: Spinlock::new(alloc::vec::Vec::<PosixTimerState>::new()),
             rlimits: Spinlock::new(default_rlimits()),
             cpu_time_last_sigxcpu: AtomicU64::new(0),
             utime_ticks: AtomicU64::new(0),
@@ -2001,45 +2009,106 @@ impl Task {
             tracer_pid: AtomicU32::new(0),
             ptrace_options: AtomicU64::new(0),
             ptrace_sigdeliver: AtomicU32::new(0),
-            ptrace_siginfo: Spinlock::new(None),
+            ptrace_siginfo: Spinlock::new(None::<crate::signal::SigInfo>),
             ss_addr: AtomicU64::new(0),
             ss_active: core::sync::atomic::AtomicBool::new(false),
             ss_saved_insn: AtomicU64::new(0),
             core_dumped: core::sync::atomic::AtomicBool::new(false),
-            ns_mount: None,
-            ns_uts: None,
-            ns_ipc: None,
-            ns_pid: None,
-            ns_pid_for_children: None,
-            ns_net: None,
-            ns_user: None,
-            ns_local_pid: pid,
-            ns_upids: alloc::vec::Vec::new(),
+            ns_mount: None::<alloc::sync::Arc<crate::process::ns::MountNamespace>>,
+            ns_uts: None::<alloc::sync::Arc<crate::process::ns::UtsNamespace>>,
+            ns_ipc: None::<alloc::sync::Arc<crate::process::ns::IpcNamespace>>,
+            ns_pid: None::<alloc::sync::Arc<crate::process::ns::PidNamespace>>,
+            ns_pid_for_children: None::<alloc::sync::Arc<crate::process::ns::PidNamespace>>,
+            ns_net: None::<alloc::sync::Arc<crate::process::ns::NetNamespace>>,
+            ns_user: None::<alloc::sync::Arc<crate::process::ns::UserNamespace>>,
+            ns_local_pid: $pid,
+            ns_upids: alloc::vec::Vec::<(
+                alloc::sync::Arc<crate::process::ns::PidNamespace>,
+                u32,
+            )>::new(),
             seccomp_mode: AtomicU32::new(0),
-            seccomp_filter: Spinlock::new(None),
+            seccomp_filter: Spinlock::new(None::<alloc::vec::Vec<SockFilter>>),
             no_new_privs: AtomicBool::new(false),
-            cgroup_ptr: ptr::null_mut(),
+            cgroup_ptr: ptr::null_mut::<crate::sched::cgroup::CgroupNode>(),
             cgroup_mem_charged: AtomicU64::new(0),
-            #[cfg(feature = "debug-active")]
-            kr_ret_stack: crate::trace::kprobe::RetStack::new(),
             rcu: crate::sync::RcuHead::new(),
-        };
+        }
+    };
+}
 
-        // Initialize children and sibling lists (must be after struct construction)
-        task.children.init();
-        task.sibling.init();
-        task.rt_run_list.init();
-        task.pid_hash_next = ptr::null_mut();
+/// Consumer: the list as a struct literal (the completeness check).
+macro_rules! task_from_fields {
+    ($dst:expr $(, $field:ident : $init:expr)* $(,)?) => {{
+        let _ = $dst;
+        #[cfg(not(feature = "debug-active"))]
+        {
+            Task { $($field: $init),* }
+        }
+        #[cfg(feature = "debug-active")]
+        {
+            Task {
+                $($field: $init,)*
+                kr_ret_stack: crate::trace::kprobe::RetStack::new(),
+            }
+        }
+    }};
+}
 
-        task
+/// Consumer: the list written field by field to the uninitialized Task
+/// slot at `$dst`, through the audited edge
+/// [`crate::process::edges::write_field_at`] (the one `unsafe` store;
+/// this module stays `forbid(unsafe_code)`).
+macro_rules! task_write_fields_at {
+    ($dst:expr $(, $field:ident : $init:expr)* $(,)?) => {{
+        let dst: *mut Task = $dst;
+        $(
+            crate::process::edges::write_field_at(
+                dst,
+                core::mem::offset_of!(Task, $field),
+                $init,
+            );
+        )*
+    }};
+}
+
+/// Type-checks [`task_from_fields`] over the field list: a missing or
+/// renamed field fails the build here instead of leaving a recycled
+/// slot's old bytes in place of the initializer (the sc130/R9-1/R68a
+/// class the hand-written `offset_of` ladder had).
+const TASK_FIELD_LIST_IS_COMPLETE: fn(Pid, SchedPolicy) -> Task =
+    |pid, policy| task_field_inits!(task_from_fields, core::ptr::null_mut::<Task>(), pid, policy);
+
+impl Task {
+    /// Initialize a fresh [`Task`] at `ptr`, field by field at its final
+    /// address (see [`task_field_inits`]).
+    ///
+    /// Contract (INV-PROC-PLACE-1): `ptr` is non-null, aligned to
+    /// `align_of::<Task>()`, and denotes `size_of::<Task>()` writable
+    /// bytes of a fresh, unaliased, uninitialized task slot.
+    pub(crate) fn init_at(ptr: *mut Task, pid: Pid, policy: SchedPolicy) {
+        task_field_inits!(task_write_fields_at, ptr, pid, policy);
+        #[cfg(feature = "debug-active")]
+        crate::process::edges::write_field_at(
+            ptr,
+            core::mem::offset_of!(Task, kr_ret_stack),
+            crate::trace::kprobe::RetStack::new(),
+        );
+    }
+
+    /// A fresh [`Task`] on the heap, for callers that need an owned task
+    /// (the unit tests).  Initialized in place inside the box through
+    /// [`crate::process::edges::boxed_task`] — no Task-sized temporary
+    /// on the caller's stack.
+    pub fn new_boxed(pid: Pid, policy: SchedPolicy) -> alloc::boxed::Box<Self> {
+        crate::process::edges::boxed_task(pid, policy)
     }
 
     /// Construct idle task at the given task slot.
     ///
-    /// The Task value is built by the safe struct-literal constructor
-    /// ([`Task::new`]) and placed into the slot with ONE framework edge
-    /// ([`crate::process::edges::place_task`], INV-PROC-PLACE-1).
-    /// The compiler checks the value's field completeness, retiring the
+    /// The Task is initialized at its final address by ONE framework edge
+    /// ([`crate::process::edges::place_task`], INV-PROC-PLACE-1) from the
+    /// compiler-checked field list ([`task_field_inits`]), then the idle
+    /// deltas are written through the placed reference.  This retires the
     /// hand-maintained `offset_of` write ladder and its drift history
     /// (sc130/R9-1/R68a: a field silently missing from the hand list
     /// read the recycled page's previous life — the non-zeroing buddy
@@ -2049,12 +2118,12 @@ impl Task {
     /// (INV-PROC-PLACE-1).
     pub fn new_idle_at(ptr: *mut Task) {
         // In-place construction (the reference's dup_task_struct shape):
-        // place the constructor value, then write the idle deltas through
-        // the placed reference — no Task-sized by-value temporaries on the
-        // caller's stack (see new_task_at).
-        crate::process::edges::place_task(ptr, Self::new(0, SchedPolicy::Idle));
+        // initialize at the slot, then write the idle deltas through the
+        // placed reference — no Task-sized temporary on the caller's
+        // stack (see new_task_at).
+        crate::process::edges::place_task(ptr, 0, SchedPolicy::Idle);
         let task = crate::process::edges::borrow_task_mut(ptr);
-        // Idle deltas from the generic constructor: the self-ring thread
+        // Idle deltas from the generic field list: the self-ring thread
         // group (single member), the all-CPUs mask, no pgid/sid, and the
         // idle loop entry.
         task.group_leader = ptr;
@@ -2073,8 +2142,8 @@ impl Task {
         );
         Self::register_slot_deferred_sizes();
         // INV-PROC-PLACE-2: the self-referential list heads are
-        // re-anchored inside place_task (the single placement choke
-        // point) — nothing constructor-side needed here.
+        // anchored inside place_task (the single placement choke point)
+        // — nothing constructor-side needed here.
     }
 
     /// Slot-size registrations shared by both constructors.
@@ -2102,10 +2171,10 @@ impl Task {
 
     /// Construct a normal task at the given task slot.
     ///
-    /// Same placement-new doctrine as [`Task::new_idle_at`]: the value
-    /// comes from the safe constructor and lands in the slot through
-    /// the single audited edge (INV-PROC-PLACE-1); the 293 raw-pointer
-    /// field writes this body used to carry are gone.
+    /// Same in-place doctrine as [`Task::new_idle_at`]: the Task is
+    /// initialized at the slot through the single audited edge
+    /// (INV-PROC-PLACE-1); the 293 raw-pointer field writes this body
+    /// used to carry are gone.
     ///
     /// Returns false when the kernel-stack allocation fails (R10-9) —
     /// the task must then be discarded by the caller. The failure
@@ -2113,19 +2182,17 @@ impl Task {
     /// initialized), keeping free_task_slot's drop_in_place sound (the
     /// sched.rs contract).
     pub fn new_task_at(ptr: *mut Task, pid: Pid, policy: SchedPolicy) -> bool {
-        // Place the constructor value INTO the slot first and write the
-        // clone-path deltas through the placed reference — the reference
-        // initializes task_struct at its final address (dup_task_struct:
-        // alloc, then arch_dup_task_struct(tsk, orig), then field writes
-        // through tsk). The earlier build-then-place body
-        // (`let mut task = Self::new(..); mutate; place_task(ptr, task)`)
-        // held two Task-sized by-value temporaries on the CALLER's stack
-        // in unoptimized builds: 0x7e78 bytes of frame for this function
-        // in the DEBUG profile, enough to push an idle-context caller's
-        // stack through its floor (2026-12-02 idle-jump family).
-        crate::process::edges::place_task(ptr, Self::new(pid, policy));
+        // Initialize the Task AT the slot and write the clone-path deltas
+        // through the placed reference — the reference initializes
+        // task_struct at its final address (dup_task_struct: alloc, then
+        // arch_dup_task_struct(tsk, orig), then field writes through
+        // tsk). No constructor may return a Task by value: Task is
+        // 14,848 bytes, and the by-value temporary on the caller's stack
+        // overflowed a 16 KiB kernel stack (alloc_task_slot, 0x3a40-byte
+        // frame, the first clone of the OH boot, 2026-12-05).
+        crate::process::edges::place_task(ptr, pid, policy);
         let t = crate::process::edges::borrow_task_mut(ptr);
-        // Clone-path deltas from the generic constructor:
+        // Clone-path deltas from the generic field list:
         // - R52: TASK_NEW, not RUNNING — the task is hash-visible from
         //   pid_hash_insert until enqueue_task, and must be unwakeable in
         //   that window (see TaskState::TASK_NEW). enqueue_task_locked
@@ -2143,13 +2210,13 @@ impl Task {
         t.time_slice = HZ;
         Self::register_slot_deferred_sizes();
         // INV-PROC-PLACE-2 (the beeb17524 lesson, enforced at the edge):
-        // Task::new's ListHead::init() self-points children/sibling/
+        // a constructor's ListHead::init() self-points children/sibling/
         // rt_run_list at the CONSTRUCTOR TEMPORARY's stack address, and
-        // build-then-place kills that temporary — the old offset_of
-        // ladder initialized these heads IN PLACE at the final address;
-        // the Round-B rewrite silently lost it and every later list op
-        // dereferenced stale stack memory (the fio null-walk / user-
-        // range-node corruption family). The re-anchor lives INSIDE
+        // copying the value to the slot kills that temporary — the old
+        // offset_of ladder initialized these heads IN PLACE at the final
+        // address; the Round-B rewrite silently lost it and every later
+        // list op dereferenced stale stack memory (the fio null-walk /
+        // user-range-node corruption family). The re-anchor lives INSIDE
         // place_task (the single placement choke point), so no
         // constructor route can forget it. group_leader/next_thread
         // above write the FINAL slot address explicitly, which is its

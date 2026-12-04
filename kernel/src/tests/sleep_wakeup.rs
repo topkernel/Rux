@@ -64,7 +64,7 @@ pub fn test_sleep_and_wakeup() {
     }
 
     // Test 2: Verify state setting and getting
-    let mut task = Task::new(999, crate::process::task::SchedPolicy::Normal);
+    let mut task = Task::new_boxed(999, crate::process::task::SchedPolicy::Normal);
     if !task.state().is_running() {
         test_fail("initial state", "should be Running");
         return;

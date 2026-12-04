@@ -15,21 +15,21 @@ pub fn test_process_tree() {
     test_group_start("process tree management");
 
     // Create parent process
-    let mut parent_task_box = Box::new(Task::new(1, SchedPolicy::Normal));
+    let mut parent_task_box = Task::new_boxed(1, SchedPolicy::Normal);
     parent_task_box.children.init();
     parent_task_box.sibling.init();
     let parent_task = Box::leak(parent_task_box) as *mut Task;
     test_pass("create parent task (PID 1)");
 
     // Create child process 1
-    let mut child1_box = Box::new(Task::new(2, SchedPolicy::Normal));
+    let mut child1_box = Task::new_boxed(2, SchedPolicy::Normal);
     child1_box.children.init();
     child1_box.sibling.init();
     let child1 = Box::leak(child1_box) as *mut Task;
     test_pass("create child1 (PID 2)");
 
     // Create child process 2
-    let mut child2_box = Box::new(Task::new(3, SchedPolicy::Normal));
+    let mut child2_box = Task::new_boxed(3, SchedPolicy::Normal);
     child2_box.children.init();
     child2_box.sibling.init();
     let child2 = Box::leak(child2_box) as *mut Task;

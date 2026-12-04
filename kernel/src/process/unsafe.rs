@@ -118,46 +118,83 @@ pub fn set_task_user_tls(task: &mut Task, tls: u64) {
     }
 }
 
-/// Placement-new of a `Task` value into a task slot.
+/// In-place initialization of a fresh `Task` at its final address.
 ///
 /// INV-PROC-PLACE-1: `ptr` is non-null, aligned to `align_of::<Task>()`
 /// and denotes `size_of::<Task>()` writable bytes of a FRESH task slot
 /// (from the task allocator) that does not overlap any live object and
 /// is not aliased by any reference — the slot is uninitialized memory
-/// until this call. After the write the slot holds an initialized
-/// `Task` and every field-inclusion error class the offset_of ladder
-/// carried (sc130/R9-1/R68a: fields silently missing from the hand list)
-/// is impossible: the compiler checks the value's completeness.
+/// until this call. After the call the slot holds an initialized `Task`
+/// and every field-inclusion error class the offset_of ladder carried
+/// (sc130/R9-1/R68a: fields silently missing from the hand list) is
+/// impossible: `Task::init_at` writes the compiler-checked field list.
+///
+/// No Task-sized temporary on a kernel stack: `Task::init_at` stores
+/// every field directly at its final address.  The former
+/// build-then-place route returned the 14,848-byte Task by value through
+/// the caller's stack — `alloc_task_slot` held a 0x3a40-byte frame,
+/// which overflowed a 16 KiB kernel stack on the first clone (OH boot,
+/// PID 1 in `do_clone`, 2026-12-05).  The reference initializes
+/// task_struct at its final address the same way (`dup_task_struct`:
+/// alloc, `arch_dup_task_struct`, field writes through `tsk`).
 ///
 /// INV-PROC-PLACE-2 (self-reference rule, added by the slim4-fix lane
-/// 2026-11-20, hardened same day): the placed value must NOT carry
-/// addresses of itself. Build-then-place copies the struct to the slot,
-/// so a self-referential field initialized inside the constructor
+/// 2026-11-20, hardened same day): a self-referential field must be
+/// anchored at the FINAL address.  Build-then-place copied the struct
+/// to the slot, so a head initialized inside the constructor
 /// (ListHead::init() pointing children/sibling/rt_run_list at the
-/// TEMPORARY's own address) dangles at the dead temporary after the
-/// copy — every empty-list head then dereferences freed stack memory on
+/// TEMPORARY's own address) dangled at the dead temporary after the
+/// copy — every empty-list head then dereferenced freed stack memory on
 /// the next list op (the Round-B fio null-walk corruption family,
-/// convicted beeb17524). The re-anchor is ENFORCED HERE, at the single
-/// placement choke point: every constructor route goes through this
-/// edge, so the rule holds by construction and a future constructor
-/// cannot forget it. Self-referential fields that a delta legitimately
-/// overwrites with a FINAL address (group_leader/next_thread) are
-/// simply re-set after placement, which also re-anchors them.
+/// convicted beeb17524).  The field list's heads are
+/// `ListHead::new()` (non-self-pointing) and are anchored HERE, at the
+/// single placement choke point, through the placed reference — so the
+/// rule holds by construction and a future field list cannot forget
+/// it. Self-referential fields that a delta legitimately overwrites
+/// with a FINAL address (group_leader/next_thread) are simply re-set
+/// after placement, which also re-anchors them.
 #[inline]
-pub fn place_task(ptr: *mut Task, task: Task) {
+pub fn place_task(ptr: *mut Task, pid: crate::process::task::Pid, policy: crate::process::task::SchedPolicy) {
     debug_assert!(!ptr.is_null());
     debug_assert!(ptr as usize % core::mem::align_of::<Task>() == 0);
-    // SAFETY: INV-PROC-PLACE-1 — fresh, aligned, unaliased,
-    // Task-sized-and-larger slot; `write` places the value without
-    // dropping the (uninitialized) destination.
-    unsafe { core::ptr::write(ptr, task) }
-    // INV-PROC-PLACE-2: re-anchor the self-referential list heads AT
-    // THE PLACED ADDRESS (init() is idempotent; the constructor-side
-    // anchors were redundant once the edge owns the rule).
+    Task::init_at(ptr, pid, policy);
+    // INV-PROC-PLACE-2: anchor the self-referential list heads AT THE
+    // PLACED ADDRESS (init() is idempotent).
     let t = borrow_task_mut(ptr);
     t.children.init();
     t.sibling.init();
     t.rt_run_list.init();
+}
+
+/// Store `val` into the field at byte offset `off` of the uninitialized
+/// task slot `base`: one field of `Task::init_at`'s compiler-checked
+/// list.
+///
+/// INV-PROC-PLACE-1 holds for `base` (fresh, aligned, Task-sized,
+/// unaliased slot).  `off` is always `offset_of!(Task, <field>)` and
+/// the field list's `field: init` type agreement is type-checked
+/// through its struct-literal consumer, so the destination is a field
+/// place of `T`'s type, in bounds and aligned.  The store neither reads
+/// nor drops the uninitialized destination.
+#[inline]
+pub fn write_field_at<T>(base: *mut Task, off: usize, val: T) {
+    debug_assert!(!base.is_null());
+    debug_assert!(off < core::mem::size_of::<Task>());
+    // SAFETY: INV-PROC-PLACE-1 — in-bounds field place of a fresh
+    // Task-sized slot (checked against the field offsets by the list's
+    // struct-literal consumer); unaliased and uninitialized.
+    unsafe { core::ptr::write((base as *mut u8).add(off) as *mut T, val) }
+}
+
+/// A fresh `Task` on the heap, initialized in place inside its box
+/// through [`place_task`] (INV-PROC-PLACE-1 holds for the fresh
+/// allocation: no alias, nothing overlapping).
+pub fn boxed_task(pid: crate::process::task::Pid, policy: crate::process::task::SchedPolicy) -> alloc::boxed::Box<Task> {
+    let mut slot = alloc::boxed::Box::<core::mem::MaybeUninit<Task>>::new_uninit();
+    place_task(slot.as_mut_ptr().cast::<Task>(), pid, policy);
+    // SAFETY: place_task initialized the whole allocation above; the
+    // box is reborn over the same allocation as an initialized Task.
+    unsafe { alloc::boxed::Box::from_raw(alloc::boxed::Box::into_raw(slot) as *mut Task) }
 }
 
 /// Read one page of target user memory through its page tables into
