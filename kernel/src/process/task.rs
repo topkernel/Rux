@@ -2528,10 +2528,30 @@ impl Task {
                         {
                             return false;
                         }
+                        // Full anatomy: the R39/R41 design says a sleeping
+                        // SCHED_NORMAL target cannot be refused by insert+heal
+                        // (the refusal shapes are poison/dead/DL-throttle, all
+                        // handled upstream). This panic firing means one of the
+                        // "impossible" preconditions is real — the anatomy
+                        // names which one.
+                        let anat_policy = t.policy();
+                        let anat_onrq = t
+                            .sched_entity()
+                            .on_rq
+                            .load(core::sync::atomic::Ordering::Relaxed);
+                        let anat_claim = t
+                            .running_on_cpu
+                            .load(core::sync::atomic::Ordering::Acquire);
+                        let anat_oc = t.on_cpu();
                         panic!(
-                            "W2-WAKE-REFUSED-SLEEPING: sleeping target pid={} state={:#x} refused by enqueue+heal (lost wake — fix the refusing guard's producer)",
+                            "W2-WAKE-REFUSED-SLEEPING: sleeping target pid={} state={:#x} policy={:?} se.on_rq={} claim={} on_cpu={} pk={} (lost wake — the impossible refusal shape fired, fix the guard whose precondition is real)",
                             pid,
-                            t.state().bits()
+                            t.state().bits(),
+                            anat_policy,
+                            anat_onrq,
+                            anat_claim,
+                            anat_oc,
+                            t.pick_state()
                         );
                     }
                     return false;
