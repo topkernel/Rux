@@ -2960,6 +2960,11 @@ pub fn send_signal_from_user(pid: u32, sig: i32) -> Result<(), i32> {
 /// return chain at the moment of a self-raised SIGABRT. See the tap in
 /// send_signal_from_user_tkill — runs on the raising task, in its
 /// syscall context, so user registers and user memory are live.
+///
+/// Not inlined into the tkill path: it is an event-gated diagnostic,
+/// and inlining it put its working set in the frame of every
+/// tkill/tgkill call.
+#[inline(never)]
 fn abort_reason_dump(leader_tid: u32) {
 
 
@@ -3001,7 +3006,10 @@ fn abort_reason_dump(leader_tid: u32) {
     // executable VMA's range. render_service maps hundreds of libraries;
     // the pass must cover ALL of them or the abort chain's return
     // addresses fall outside the snapshot.
-    let mut ranges: [(u64, u64, usize); 1024] = [(0, 0, 0); 1024];
+    // On the heap: as a stack array this was 24,576 bytes, larger than
+    // the whole 16 KiB kernel stack.
+    let mut ranges: alloc::vec::Vec<(u64, u64, usize)> =
+        alloc::vec![(0, 0, 0); 1024];
     let mut n = 0usize;
     {
         let vma_mgr = aspace.vma_read();
