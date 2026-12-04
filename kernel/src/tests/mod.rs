@@ -275,6 +275,9 @@ pub mod file_buffer;
 pub mod mount_flags;
 #[cfg(feature = "unit-test")]
 pub mod percpu;
+
+#[cfg(target_arch = "x86_64")]
+pub mod p2_own_stack_switch;
 pub mod lockkey;
 #[cfg(feature = "unit-test")]
 pub mod sync_locks;
@@ -542,6 +545,7 @@ pub fn run_all_tests() {
     test_group_start("safety primitives");
     safety_primitives::test_safety_primitives();
     safety_primitives::test_safety_primitives_r4();
+    safety_primitives::test_probe_read_kernel();
 
     test_group_start("path");
     path::test_path();
@@ -573,6 +577,11 @@ pub fn run_all_tests() {
 
     test_group_start("percpu");
     percpu::test_percpu();
+
+    #[cfg(target_arch = "x86_64")]
+    test_group_start("p2_own_stack_switch");
+    #[cfg(target_arch = "x86_64")]
+    p2_own_stack_switch::test_p2_own_stack_switch();
 
     // Typed lock keys (§3 GRQ typed-key slice): the CanNestInside
     // mechanics + the GRQ claim pattern.

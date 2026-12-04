@@ -204,6 +204,17 @@ impl PerCpu {
 /// The BSP uses slot 0; SIPI secondaries take 1..MAX_CPUS
 pub static PER_CPU: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
 
+/// Cross-CPU-safe read of one CPU's hardirq-stack-inuse flag
+/// (pcpu_hot.hardirq_stack_inuse).  Unit-test diagnostic accessor
+/// (p2_own_stack_switch): a stuck-set flag after the own-stack switch
+/// test means the mark/clear pair leaked.
+pub fn hardirq_stack_inuse_flag(cpu: usize) -> bool {
+    if cpu >= MAX_CPUS {
+        return false;
+    }
+    PER_CPU[cpu].hardirq_stack_inuse.load(Ordering::Acquire)
+}
+
 // Pin the asm-visible offsets to the actual struct layout.
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, cpu_number) == PC_CPU_NUMBER);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, lapic_id) == PC_LAPIC_ID);

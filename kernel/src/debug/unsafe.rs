@@ -111,28 +111,29 @@ pub(crate) fn task_borrow(p: *mut Task) -> Option<TaskBorrow> {
 /// already window-checked the address — kernel linear map / registered
 /// guard region / live task page; at most 8 bytes, result is data).
 ///
-/// NMI-FAULT-SAFE (stack-align, 2026-12-04): routed through the arch
-/// floor's extable-covered probe (`nmi_probe_read_qword`) instead of a
-/// raw volatile load.  On an unmapped/torn address, the #PF handler's
-/// `fixup_exception()` finds the `__ex_table` entry and redirects to
-/// the safe return (rax = 0) — the read never faults into a nested
-/// delivery that could kill the machine from NMI/IF=0 context.  The
-/// caller's `== 0` chain-terminator checks naturally stop the walk.
-/// A genuine 0 at a VALID address is indistinguishable from a faulted
-/// read, which is correct for the diagnostic walks (both mean "stop").
+/// NMI-FAULT-SAFE (stack-align, 2026-12-04): routed through an
+/// extable-covered probe read instead of a raw volatile load.  On an
+/// unmapped/torn address, the fault handler's `fixup_exception()`
+/// finds the exception-table entry and redirects to the safe return —
+/// the read never faults into a nested delivery that could kill the
+/// machine from NMI/IF=0 context.  The caller's `== 0`
+/// chain-terminator checks naturally stop the walk.  A genuine 0 at a
+/// VALID address is indistinguishable from a faulted read, which is
+/// correct for the diagnostic walks (both mean "stop").
+///
+/// TRI-ARCH (critscan, 2026-12-04): routed through the per-arch
+/// `probe_read_kernel_qword` (extable cores in each arch's uaccess
+/// layer) so riscv64 and aarch64 build and get the same fault safety —
+/// the previous routing (`arch_floor::x86_64::mpk::nmi_probe_read_qword`)
+/// broke the riscv64/aarch64 builds (no such floor item on those
+/// arches).
 pub(crate) fn diag_read_qword(addr: usize) -> u64 {
-    // The extable-covered probe exists on x86_64 (NMI/#DB/#MC are the
-    // IF-immune classes there); the other arches have no NMI, so their
-    // walks run in ordinary contexts and keep the plain volatile read.
-    #[cfg(feature = "x86_64")]
-    {
-        crate::arch::arch_floor::x86_64::mpk::nmi_probe_read_qword(addr)
-    }
-    #[cfg(not(feature = "x86_64"))]
-    {
-        // SAFETY: INV-FOR-2 — caller-validated single volatile read.
-        unsafe { core::ptr::read_volatile(addr as *const u64) }
-    }
+    // critscan resolution (2026-12-04): the tri-arch per-arch probe
+    // supersedes both earlier routings — the x86 floor's
+    // nmi_probe_read_qword AND the non-x86 raw-volatile fallback (which
+    // had no fault safety at all).  Every arch now gets the
+    // extable-covered probe.
+    crate::arch::uaccess::probe_read_kernel_qword(addr).unwrap_or(0)
 }
 
 /// Volatile u64 write at `addr` (INV-FOR-2 write arm: the caller owns

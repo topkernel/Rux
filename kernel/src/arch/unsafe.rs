@@ -4396,6 +4396,30 @@ pub mod riscv64 {
             fn __copy_from_user(to: *mut u8, from: *const u8, n: usize) -> usize;
             fn __futex_cmpxchg_u32(uaddr: *mut u32, expected: u32, new: u32) -> u64;
             fn __clear_user(to: *mut u8, n: usize) -> usize;
+            fn __rv_probe_read_qword(addr: usize) -> (u64, u64);
+        }
+
+        // INV-ARCH-UACCESS-19b (critscan lane, 2026-12-04): the kernel-side
+        // fault-safe probe read — the reference's copy_from_kernel_nofault
+        // shape; the `ld` core and its EXTABLE entry live in uaccess.S.
+        // Exposed for the KernelStackWindow diagnostic walkers
+        // (safety/frame.rs) whose windows a vmap-stack reclaim can unmap
+        // mid-walk: on a faulting load, fixup_exception() finds the
+        // .ex_table entry and redirects the trap to the safe return — the
+        // caller sees the fault flag, not a kernel panic. Lock-free,
+        // allocation-free, extable-search-only in the fault path: callable
+        // from NMI / IF=0 diagnostic contexts.
+        /// Fault-safe u64 read of kernel memory: returns `(value, fault)`;
+        /// fault = 1 when the load faulted and the caller must treat the
+        /// read as "stop the walk".
+        ///
+        /// # Safety
+        /// The .ex_table entry covers the single `ld a0, 0(a0)` in
+        /// __rv_probe_read_qword; on fault the trap handler redirects to
+        /// the safe return with the fault flag set.
+        pub fn rv_probe_read_kernel_qword_raw(addr: usize) -> (u64, u64) {
+            // SAFETY: see the INV-ARCH-UACCESS-19b note above.
+            unsafe { __rv_probe_read_qword(addr) }
         }
     }
 
@@ -13046,6 +13070,60 @@ pub mod x86_64 {
             taskdump_raw_line(b"\nDF: cr2=");
             taskdump_hex(cr2);
             field(b" cr3=", cr3);
+
+            // ---- VMAP stack-overflow detection (stack-align lane, the
+            // reference's handle_stack_overflow shape): a #DF whose
+            // interrupted RSP/CR2 sit inside the CURRENT task's own stack
+            // guard page is a kernel stack overflow — the guard #PF fired,
+            // its handler could not run (the delivery pushes land in the
+            // same unmapped page) and the nesting became this #DF.  The
+            // reference answers with handle_stack_overflow: oops the task,
+            // kill it, THE SYSTEM LIVES.  Before this arm the handler
+            // halted the whole machine, turning one deep task into a
+            // reset loop.  Detection: the fault address within 4 KiB
+            // below the task's kernel_stack_bottom (the guard slot), on
+            // the task's own CR3.
+            let bottom = crate::sched::current()
+                .map(|t| t.kernel_stack_bottom())
+                .unwrap_or(0) as u64;
+            let own_cr3 = bottom != 0 && cr3 == crate::arch::x86_64::cpu::read_cr3();
+            let guard_hit = own_cr3
+                && cr2 >= bottom.saturating_sub(0x1000)
+                && cr2 < bottom
+                && rsp >= bottom.saturating_sub(0x1000)
+                && rsp < bottom + 0x1000;
+            if guard_hit {
+                taskdump_raw_line(b"\nKERNEL STACK OVERFLOW: guard hit at cr2=");
+                taskdump_hex(cr2);
+                taskdump_raw_line(b" stack_bottom=");
+                taskdump_hex(bottom);
+                taskdump_raw_line(b" overflow depth>=");
+                taskdump_dec(0x1000 - (cr2 - (bottom - 0x1000)));
+                taskdump_raw_line(b" bytes past the guard edge\n");
+                if let Some(t) = crate::sched::current() {
+                    let cb = t.comm();
+                    let cl = cb.iter().position(|&b| b == 0).unwrap_or(cb.len());
+                    taskdump_raw_line(b"KILLING TASK pid=");
+                    taskdump_dec(t.pid() as u64);
+                    taskdump_raw_line(b" comm=");
+                    taskdump_raw_line(&cb[..cl]);
+                    taskdump_raw_line(b"\n(the system continues; the task is killed - the reference's handle_stack_overflow policy)\n");
+                }
+                // Kill the overflowing task from the safe IST1 context and
+                // let the exit schedule the next task in (the reference's
+                // make_task_dead precedent: the exit machinery runs on the
+                // IST stack and the context switch abandons both the
+                // overflowed stack and this IST frame mid-exit — the dying
+                // task never resumes).  Any locks the task held at the
+                // overflow leak, as with every oops-kill; the machine does
+                // not reset.
+                //
+                // SAFETY: the exit path runs for the CURRENT task named by
+                // the scheduler slot; the IST frame is abandoned by design
+                // (the first schedule() switch away rewrites rsp).
+                crate::process::exit::do_exit(-(crate::signal::Signal::SIGKILL as i32));
+                taskdump_raw_line(b"\nDF: exit returned unexpectedly - halting\n");
+            }
             taskdump_raw_line(b" - kernel state unrecoverable, halting\n");
         }
 
@@ -15337,7 +15415,35 @@ irq_exit_maybe_preempt_kernel(regs_ref);
         /// bool return (overflow — pending softirqs remain) carried back in
         /// rax.  Instruction sequence identical to [`call_on_irqstack_3`].
         ///
+        /// SAFETY: same stack-switch contract as call_on_irqstack_3.
+        pub fn call_on_softirq_own_stack(cpu: usize) -> bool  {
 
+            let mut tos = crate::arch::x86_64::smp::PER_CPU[cpu]
+                .hardirq_stack_ptr
+                .load(core::sync::atomic::Ordering::Relaxed) as usize;
+            let mut fp = crate::interrupt::softirq::__do_softirq as usize;
+            let mut ret: usize = 0;
+            // SAFETY: the four-instruction stack switch (see
+            // call_on_irqstack_3); rax returns __do_softirq's overflow flag.
+            unsafe {
+                core::arch::asm!(
+                    "mov [r11], rsp",
+                    "mov rsp, r11",
+                    "call r10",
+                    "pop rsp",
+                    inlateout("r11") tos,
+                    inlateout("r10") fp,
+                    inlateout("rax") ret,
+                    out("rcx") _,
+                    out("rdx") _,
+                    out("rsi") _,
+                    out("rdi") _,
+                    out("r8") _,
+                    out("r9") _,
+                );
+            }
+            ret != 0
+        }
 
         /// `do_softirq_own_stack` (irq_stack.h CONFIG_SOFTIRQ_ON_OWN_STACK
         /// port): run __do_softirq on THIS CPU's hardirq stack with the inuse
@@ -15351,7 +15457,29 @@ irq_exit_maybe_preempt_kernel(regs_ref);
         /// irq_exit DOES run on the hardirq stack (switched entry), the
         /// softirq layer takes the in_irq()/in-use inline branch instead and
         /// this function is not reached (the reference's
+        /// HAVE_IRQ_EXIT_ON_IRQ_STACK arm).
+        pub fn do_softirq_own_stack() -> bool  {
 
+            let cpu = crate::arch::cpu_id() as usize;
+            if cpu >= crate::config::MAX_CPUS {
+                return crate::interrupt::softirq::__do_softirq();
+            }
+            let ptr = crate::arch::x86_64::smp::PER_CPU[cpu]
+                .hardirq_stack_ptr
+                .load(core::sync::atomic::Ordering::Relaxed);
+            if ptr == 0 {
+                // Slot not yet initialized (pre-init window); run in place.
+                return crate::interrupt::softirq::__do_softirq();
+            }
+            crate::arch::x86_64::smp::PER_CPU[cpu]
+                .hardirq_stack_inuse
+                .store(true, core::sync::atomic::Ordering::Release);
+            let overflow = call_on_softirq_own_stack(cpu);
+            crate::arch::x86_64::smp::PER_CPU[cpu]
+                .hardirq_stack_inuse
+                .store(false, core::sync::atomic::Ordering::Release);
+            overflow
+        }
 
         /// Read this CPU's hardirq-stack-inuse flag (the reference's
         /// pcpu_hot.hardirq_stack_inuse).  The softirq layer ORs it into its
@@ -15359,6 +15487,15 @@ irq_exit_maybe_preempt_kernel(regs_ref);
         /// dispatch at that window's irq_exit must run INLINE on the irq stack
         /// (the reference's HAVE_IRQ_EXIT_ON_IRQ_STACK arm) — switching onto
         /// the same stack again would overwrite the parked interrupted-RSP
+        /// slot (its last qword) of the outer switch.
+        pub fn hardirq_stack_in_use() -> bool  {
+
+            let cpu = crate::arch::cpu_id() as usize;
+            cpu < crate::config::MAX_CPUS
+                && crate::arch::x86_64::smp::PER_CPU[cpu]
+                    .hardirq_stack_inuse
+                    .load(core::sync::atomic::Ordering::Relaxed)
+        }
 
 
         /// LOCAL_TIMER arm body — moved verbatim out of the trap_handler
@@ -16781,6 +16918,54 @@ irq_exit_maybe_preempt_kernel(regs_ref);
             fn __x64_copy_from_user(to: *mut u8, from: *const u8, n: usize) -> usize;
             fn __x64_clear_user(to: *mut u8, n: usize) -> usize;
             fn __x64_futex_cmpxchg_u32(uaddr: *mut u32, expected: u32, new: u32) -> u64;
+            fn __x64_probe_read_qword(addr: usize) -> (u64, u64);
+        }
+
+        // INV-ARCH-UACCESS-29 (critscan lane, 2026-12-04): the kernel-side
+        // fault-safe probe read — the reference's copy_from_kernel_nofault
+        // shape (arch/x86/mm/extable.c), same extable pattern as
+        // mpk_guard_escape above and the stack-align lane's
+        // nmi_probe_read_qword (INV-ARCH-TRAP-80). Exposed for the
+        // KernelStackWindow diagnostic walkers (safety/frame.rs) whose
+        // windows a vmap-stack reclaim can unmap mid-walk: on a faulting
+        // load, fixup_exception() finds the __ex_table entry and redirects
+        // RIP to the safe return — the caller sees the fault flag, not a
+        // nested #PF. Lock-free, allocation-free, extable-search-only in
+        // the fault path: callable from NMI / IF=0 diagnostic contexts.
+        core::arch::global_asm!(
+            ".section .text.uaccess",
+            ".align 8",
+            ".global __x64_probe_read_qword",
+            ".hidden __x64_probe_read_qword",
+            "__x64_probe_read_qword:",
+            "0: movq (%rdi), %rax",
+            "   xorl %edx, %edx",
+            "   ret",
+            "1: xorl %eax, %eax",
+            "   movl $1, %edx",
+            "   ret",
+            ".pushsection __ex_table, \"a\"",
+            ".balign 8",
+            ".quad 0b",
+            ".quad 1b",
+            ".popsection",
+            options(att_syntax)
+        );
+
+        /// Fault-safe u64 read of kernel memory (the reference's
+        /// copy_from_kernel_nofault shape): an extable-covered asm load.
+        /// Returns `(value, fault)` — fault = 1 when the load faulted
+        /// (unmapped / guard page / stack window unmapped-in-flight by
+        /// the reaper) and the caller must treat the read as "stop the
+        /// walk". Safe from NMI and IF=0 diagnostic contexts.
+        ///
+        /// # Safety
+        /// The extable entry covers the single `movq (%rdi), %rax` load;
+        /// on fault the #PF handler redirects to the safe return with the
+        /// fault flag set before any callee frame is built.
+        pub fn x64_probe_read_kernel_qword_raw(addr: usize) -> (u64, u64) {
+            // SAFETY: see the INV-ARCH-UACCESS-29 note above.
+            unsafe { __x64_probe_read_qword(addr) }
         }
     }
         pub mod mm {
@@ -23026,6 +23211,49 @@ pub mod aarch64 {
             fn __aa64_copy_from_user(to: *mut u8, from: *const u8, n: usize) -> usize;
             fn __aa64_clear_user(to: *mut u8, n: usize) -> usize;
             fn __aa64_futex_cmpxchg_u32(uaddr: *mut u32, expected: u32, new: u32) -> u64;
+            fn __aa64_probe_read_qword(addr: usize) -> (u64, u64);
+        }
+
+        // INV-ARCH-UACCESS-9b (critscan lane, 2026-12-04): the kernel-side
+        // fault-safe probe read — the reference's copy_from_kernel_nofault
+        // shape, same .ex_table pattern as the copy cores above. Exposed
+        // for the KernelStackWindow diagnostic walkers (safety/frame.rs)
+        // whose windows a vmap-stack reclaim can unmap mid-walk: on a
+        // faulting load, fixup_exception() finds the entry and redirects
+        // the trap to the safe return — the caller sees the fault flag,
+        // not a kernel panic. Lock-free, allocation-free,
+        // extable-search-only in the fault path: callable from NMI /
+        // IF=0 diagnostic contexts.
+        core::arch::global_asm!(
+            ".section .text.uaccess",
+            ".align 4",
+            ".global __aa64_probe_read_qword",
+            ".type __aa64_probe_read_qword, %function",
+            "__aa64_probe_read_qword:",
+            "0: ldr x0, [x0]",
+            "   mov x1, xzr",
+            "   ret",
+            "1: mov x0, xzr",
+            "   mov x1, #1",
+            "   ret",
+            ".pushsection .ex_table, \"a\"",
+            ".balign 8",
+            ".quad 0b",
+            ".quad 1b",
+            ".popsection",
+        );
+
+        /// Fault-safe u64 read of kernel memory: returns `(value, fault)`;
+        /// fault = 1 when the load faulted and the caller must treat the
+        /// read as "stop the walk".
+        ///
+        /// # Safety
+        /// The .ex_table entry covers the single `ldr x0, [x0]` in
+        /// __aa64_probe_read_qword; on fault the trap handler redirects
+        /// to the safe return with the fault flag set.
+        pub fn aa64_probe_read_kernel_qword_raw(addr: usize) -> (u64, u64) {
+            // SAFETY: see the INV-ARCH-UACCESS-9b note above.
+            unsafe { __aa64_probe_read_qword(addr) }
         }
     }
         pub mod mm {

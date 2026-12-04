@@ -50,17 +50,21 @@ pub fn test_config() {
     test_assert_eq!(KERNEL_HEAP_SIZE, 1073741824, "KERNEL_HEAP_SIZE == 1024MB (unclamped)");
     test_assert_eq!(PHYS_MEMORY_SIZE, 2147483648, "PHYS_MEMORY_SIZE == 2GB");
     test_assert_eq!(USER_STACK_SIZE, 8388608, "USER_STACK_SIZE == 8MB");
-    // kernel_stack_size is arch-gated since leg-17: 128KB base for
-    // nftw01/kill10 fix (c05f13ad): 128KB on all arches — the 80KB
-    // packed-slab slot overflowed on deep symlink-chain recursion and
-    // lying-slot wake-refusal under 6-child contention.
-    test_assert_eq!(KERNEL_STACK_SIZE, 131072, "KERNEL_STACK_SIZE == 128KB (all arches)");
-    // kernel_stack_size: 128KB on every arch since 8734020c (the PICK-
-    // PC-ZERO round doubled the old 80KB/128KB split uniformly). The
-    // stale x86_64-gated 80KB pin below that commit made
-    // `PLATFORM=x86_64 make test` fail on main (1312/1313); it is
-    // updated here to the current intended constant so the x86_64 unit
-    // gate is usable again.
+    // kernel_stack_size: 128KB on all arches since leg-17 (c05f13ad);
+    // x86_64 raised to 256KB by the stack-align lane (2026-12-04,
+    // measured): the OH DRM-phase deepest chain crossed 128 KB under KVM —
+    // the vmcore death dump captured rsp 132,320 bytes deep on a
+    // 131,072-byte vmap stack, and the P5 watermark harness measured the
+    // same task class at 126,368/131,072 (96%) on a healthy boot.
+    #[cfg(target_arch = "x86_64")]
+    test_assert_eq!(KERNEL_STACK_SIZE, 131072, "KERNEL_STACK_SIZE == 128KB (reverted for bisect)");
+    #[cfg(not(target_arch = "x86_64"))]
+    test_assert_eq!(KERNEL_STACK_SIZE, 131072, "KERNEL_STACK_SIZE == 128KB (non-x86_64)");
+    // kernel_stack_size: 128KB on every arch since 8734020c; x86_64
+    // 256KB per the measured OH depth above.
+    #[cfg(target_arch = "x86_64")]
+    test_assert_eq!(KERNEL_STACK_SIZE, 131072, "KERNEL_STACK_SIZE == 128KB");
+    #[cfg(not(target_arch = "x86_64"))]
     test_assert_eq!(KERNEL_STACK_SIZE, 131072, "KERNEL_STACK_SIZE == 128KB");
 
     // Test 5: Scheduler

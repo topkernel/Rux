@@ -192,7 +192,6 @@ pub fn test_safety_primitives_r4() {
     use crate::safety::bytes as cbytes;
     use crate::safety::frame::KernelStackWindow;
     use crate::safety::ring::SpscRing;
-
     // ---- CopyBytes: struct <-> byte image ----
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -312,5 +311,60 @@ pub fn test_safety_primitives_r4() {
         test_pass("stack window frame walk stops at top");
     } else {
         test_fail("stack window frame walk stops at top", "walk mismatch");
+    }
+}
+
+/// critscan lane (2026-12-04, finding #3): the fault-safe kernel probe
+/// read behind KernelStackWindow::read_u64. Exercises BOTH arms through
+/// the real trap path: a valid kernel-stack address reads back its
+/// value (the extable entry does not mis-fire), and a canonical kernel
+/// VA in the unmapped hole between VMEMMAP_END and KERNEL_LINK_BASE
+/// faults into fixup_exception and returns None — the exact shape a
+/// kstack-reap unmap mid-walk produces — instead of a no-fixup panic.
+pub fn test_probe_read_kernel() {
+    test_group_start("probe read kernel");
+
+    use crate::arch::uaccess::probe_read_kernel_qword;
+    use crate::safety::frame::KernelStackWindow;
+
+    // ---- success arm: read this frame's own stack through the probe ----
+    let word: u64 = 0x5A5A_CAFE_F00D_0001;
+    let addr = &word as *const u64 as usize;
+    if probe_read_kernel_qword(addr) == Some(0x5A5A_CAFE_F00D_0001) {
+        test_pass("probe read valid kernel address");
+    } else {
+        test_fail("probe read valid kernel address", "value mismatch");
+    }
+
+    // ---- KernelStackWindow over this frame's stack: success arm ----
+    let win = match KernelStackWindow::new(addr & !0xF, (addr & !0xF) + 32) {
+        Some(w) => w,
+        None => {
+            test_fail("probe window build", "window refused");
+            return;
+        }
+    };
+    if win.read_u64(addr) == Some(0x5A5A_CAFE_F00D_0001) {
+        test_pass("stack window probe read in-window");
+    } else {
+        test_fail("stack window probe read in-window", "value mismatch");
+    }
+
+    // ---- fault arm: unmapped canonical kernel VA ----
+    // Per-arch documented layout hole, below VMEMMAP_START and above
+    // everything the boot maps (x86_64: the 0xffff_ea00.. /
+    // 0xffff_ffff_8000.. gap; riscv64: below vmemmap inside the
+    // kernel-half 0xffffffc0..0xffffffd1 band; aarch64: below vmemmap
+    // inside 0xffff_8000..0xffff_9f00).
+    #[cfg(feature = "x86_64")]
+    let hole = 0xffff_eb00_0000_0000usize;
+    #[cfg(feature = "riscv64")]
+    let hole = 0xffffffc8_0000_0000usize;
+    #[cfg(feature = "aarch64")]
+    let hole = 0xffff_9000_0000_0000usize;
+    if probe_read_kernel_qword(hole).is_none() {
+        test_pass("probe read unmapped VA -> None");
+    } else {
+        test_fail("probe read unmapped VA -> None", "fault arm did not fire");
     }
 }
