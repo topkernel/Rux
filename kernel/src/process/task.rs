@@ -2519,13 +2519,18 @@ impl Task {
                     // already made it runnable — the reference's
                     // ttwu_state_match drop).
                     if t.state().is_sleeping() {
-                        // MID-PICK discrimination: on_cpu set and a live
-                        // busy slot names the target — a pick is in
-                        // flight and delivers this wake's information by
-                        // resuming the task; the double-insert guard's
-                        // refusal here is correct (the reference drops
-                        // the same race in ttwu_state_match). Everything
-                        // else is the lost-wake shape: stop the machine.
+                        // NO-HEAL (2026-12-05): a SLEEPING target with
+                        // on_cpu set and a busy slot naming it was
+                        // exempted here as "mid-pick, the in-flight pick
+                        // delivers" — but a pick publishes the slot and
+                        // the pick mark in ONE GRQ hold, so under this
+                        // GRQ hold no pick is in flight: the shape can
+                        // only be a STALE slot whose switch never
+                        // completed (the frozen-switch family). ubx116
+                        // captured it live: a futex waiter parked
+                        // sleeping+unlinked while cpu1's slot named it,
+                        // every wake refused by this exemption, the
+                        // victim stranded forever. Panic.
                         let mid_pick = t.on_cpu() && {
                             let mut backed = false;
                             for c in 0..crate::config::MAX_CPUS {
@@ -2539,7 +2544,15 @@ impl Task {
                             backed
                         };
                         if mid_pick {
-                            return false;
+                            let claim = t
+                                .running_on_cpu
+                                .load(core::sync::atomic::Ordering::Acquire);
+                            panic!(
+                                "W2-STALE-MIDPICK: sleeping pid={} state={:#x} on_cpu=1 claim={} named by a cpu slot while parked (frozen switch — fix the switch-out producer)",
+                                pid,
+                                t.state().bits(),
+                                claim
+                            );
                         }
                         // CBS exemption (Batch-8): a DL-throttled target
                         // is LEGITIMATELY unlinked until its replenish
