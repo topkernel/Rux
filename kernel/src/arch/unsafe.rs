@@ -10587,22 +10587,27 @@ pub mod x86_64 {
                      crate::arch::x86_64::cpu::wrfsbase(fs_next) ;
                 }
                 if gs_next != gs_prev {
-                    // Write the SHADOW (KERNEL_GS_BASE), not the live percpu
-                    // GS.base: swapgs exchanges them, WRGSBASE writes the (now
-                    // live) shadow slot, swapgs restores the kernel's percpu
-                    // view. Three native instructions.
-                    // SAFETY: FSGSBASE armed; gs_next is a cached canonical base.
-                    {
-                        unsafe {
-                        core::arch::asm!(
-                            "swapgs",
-                            "wrgsbase {}",
-                            "swapgs",
-                            in(reg) gs_next,
-                            options(nostack, preserves_flags)
-                        )
-                        }
-                    };
+                    // Write the SHADOW (KERNEL_GS_BASE) via the MSR — NEVER
+                    // via the FSGSBASE dance.  The native form of this write
+                    // is swapgs + WRGSBASE + swapgs (exchange, write the
+                    // live slot, exchange back): a 2-instruction window in
+                    // which ANY entry that heals its GS pairing with a single
+                    // unpaired swapgs (the stub magic-check heal, kernel
+                    // -origin exit has none) permanently desynchronizes the
+                    // pair — the cpu then runs with a user TLS pointer as the
+                    // ACTIVE kernel GS base (captured live under KVM,
+                    // 2026-12-04: GS base = a bss-tail address, not a PerCpu
+                    // slot; every %gs:PER_CPU read garbage; park slots,
+                    // rsp0 mirrors and IRQ stacks wrong; vmap guard faults;
+                    // triple faults; the OH reset loop).  The reference
+                    // protects the same dance with local_irq_save
+                    // (x86_gsbase_write_cpu_inactive) and pairs its heal in
+                    // paranoid_entry/exit — Rux's NMI/#DB heal is unpaired,
+                    // so the MSR write is the only safe form.  Cost: one MSR
+                    // exit per gs-CHANGING switch pair (rare: same-TLS and
+                    // the common zero-shadow pairs skip both writes).
+                    // SAFETY: cached per-task mirror value.
+                     wrmsr(MSR_KERNEL_GS_BASE, gs_next) ;
                 }
             } else {
                 if fs_next != fs_prev {
