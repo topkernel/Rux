@@ -2196,6 +2196,20 @@ impl Task {
         self.state.store(state.bits(), Ordering::Release);
     }
 
+    /// Sleeper-side state transition — the reference's `set_current_state()`
+    /// (`smp_store_mb(current->__state, state)`): the store is followed by
+    /// a full barrier so the condition re-check every wait site performs
+    /// after setting its state cannot run (compiler reordering, or a
+    /// weakly ordered CPU) before the new state is visible to wakers. A
+    /// plain Release store only orders PRIOR accesses before the store;
+    /// the waker's side is the plain `set_state` (the reference's
+    /// `WRITE_ONCE(p->__state, TASK_RUNNING)` under pi_lock).
+    #[inline]
+    pub fn set_state_mb(&self, state: TaskState) {
+        self.state.store(state.bits(), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+
     /// Check if process is in specified state
     #[inline]
     pub fn is_state(&self, flag: u32) -> bool {

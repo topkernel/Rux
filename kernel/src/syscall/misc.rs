@@ -1364,9 +1364,9 @@ enum PollEventWait {
 }
 
 /// One event-driven sleep round across `files` (every fd the caller is
-/// waiting on): register on each file's readiness queue, re-check
-/// `ready()` under the registration (lost-wake discipline), arm a timeout
-/// timer for the full remaining deadline, and sleep until woken.
+/// waiting on): register on each file's readiness queue (running), arm a
+/// timeout timer for the full remaining deadline, set the sleeping state
+/// and re-check `ready()` (lost-wake discipline), and sleep until woken.
 ///
 /// SAFETY contract: `task` is the current task; the caller keeps every
 /// Arc<File> in `files` alive for the duration (they are cloned from the
@@ -1392,30 +1392,20 @@ fn poll_event_wait_round(
     use crate::process::task::TaskState;
     use crate::process::wait::WaitQueueEntry;
 
-    // 1. State transition BEFORE registering on the queues (the
-    //    prepare_to_wait discipline: a producer wake must never find the
-    //    task RUNNING with entries already on the queue — wake_up_process
-    //    would take the R46 refuse path and merely mark the entry woken;
-    //    with the state already INTERRUPTIBLE the wake enqueues us and the
-    //    re-check below catches the readiness). A wake racing with the
-    //    registration window enqueues us; step 3's ready() re-check then
-    //    returns without sleeping (dequeue_task undoes the racing enqueue).
-    // task is the current task (INV-PROC-BORROW-1 CPU-ownership arm).
-    {
-        let t = crate::process::edges::borrow_task(task);
-        t.set_state(TaskState::new(TaskState::INTERRUPTIBLE));
-    }
-
-    // 1b. Register on the ep's own wait queue FIRST, so even a
-    //     registration failure on one of the files below unwinds a fully
-    //     paired add/remove set.
+    // 1. Register on every queue with the task still RUNNING. The
+    //    reference registers poll waiters in the running state
+    //    (fs/select.c __pollwait -> add_wait_queue; fs/eventpoll.c
+    //    ep_poll's __add_wait_queue_exclusive): registration takes locks
+    //    and allocates, and a preemption anywhere inside it must leave
+    //    the task runnable. The state transition is NOT made here — an
+    //    INTERRUPTIBLE task that gets preempted is dequeued as a sleeper
+    //    by __schedule, and until 2026-12-05 that could happen with the
+    //    registrations half done and no timeout timer armed (ubx146:
+    //    systemd-journald preempted inside this loop's `regs.push`, on
+    //    queue nowhere, its epoll timeout never armed).
     if let Some(q) = extra_queue {
         q.add(WaitQueueEntry::new(task, false));
     }
-
-    // 2. Resolve + register on every file's queues. Any file without a
-    // wake path forces the caller back to the timed-slice fallback
-    // (its readiness must still be re-checked periodically).
     let mut regs: alloc::vec::Vec<PollWaitUnregFn> = alloc::vec::Vec::new();
     for (fi, f) in files.iter().enumerate() {
         match poll_wait_impls(f) {
@@ -1427,11 +1417,6 @@ fn poll_event_wait_round(
                     for (i, r) in regs.iter().enumerate() {
                         r(&files[i], task);
                     }
-                    // Restore RUNNING before returning (we never slept; a
-                    // racing wake may have enqueued us — undo).
-                    task_park_unwind(task);
-                    // WAKE-HUNT (logind epoll wedge): which fd refused the
-                    // registration. Filtered to the hunt's processes.
                     return PollEventWait::NotWired;
                 }
                 regs.push(unreg);
@@ -1443,9 +1428,6 @@ fn poll_event_wait_round(
                 for (i, r) in regs.iter().enumerate() {
                     r(&files[i], task);
                 }
-                // See above.
-                task_park_unwind(task);
-                // WAKE-HUNT: same, for the no-wake-path fd class.
                 return PollEventWait::NotWired;
             }
         }
@@ -1460,32 +1442,34 @@ fn poll_event_wait_round(
         }
     };
 
-    // 3. Re-check readiness AFTER registering (lost-wake discipline): an
-    // event that landed between the caller's readiness scan and the
-    // queue registration is caught here.
+    // 2. Readiness / signal checks, still RUNNING: an event that landed
+    //    between the caller's readiness scan and the registration is
+    //    caught here. A wake that raced the registration found the task
+    //    RUNNING and was refused with its queue token returned
+    //    (WaitQueueHead::wake_up), so nothing is left half-consumed.
     if ready() {
         unwait_all(task);
-        // A racing wake may have enqueued us while still executing — take
-        // ourselves back off (NEW-C2 discipline).
-        task_park_unwind(task);
         return PollEventWait::Woken;
     }
 
     if crate::signal::signal_pending() {
         unwait_all(task);
-        // See above.
-        task_park_unwind(task);
         return PollEventWait::Interrupted;
     }
 
-    // 4. Arm the timeout timer for the FULL remaining wait (no re-check
-    // slice: fd-side events are the wake source now). HIGH-RESOLUTION:
-    // the precise ns deadline rides the time CSR (between grid ticks);
-    // the jiffy value is the wheel bookkeeping/fallback. An infinite
-    // deadline arms NO timer — the reference's ep_poll with timeout -1
-    // sleeps on ep->wq until a wake or signal, full stop. If a wake is
-    // dropped the task freezes forever and THAT is the bug the system
-    // must surface, not mask (no-watchdog policy 2026-12-04).
+    // 3. Arm the timeout timer for the FULL remaining wait (no re-check
+    //    slice: fd-side events are the wake source now). HIGH-RESOLUTION:
+    //    the precise ns deadline rides the time CSR (between grid ticks);
+    //    the jiffy value is the wheel bookkeeping/fallback. An infinite
+    //    deadline arms NO timer — the reference's ep_poll with timeout -1
+    //    sleeps on ep->wq until a wake or signal, full stop.
+    //
+    //    The timer is armed BEFORE the state transition (the reference
+    //    arms after `__set_current_state`; here the sleeper's state is a
+    //    plain scheduler word, and a task preempted between the state
+    //    store and the arm would be parked as a sleeper with no timer).
+    //    A timer that fires in between finds the task RUNNING — a refused
+    //    wake, a no-op — and step 4's pending check then skips the sleep.
     let timer_id = deadline
         .map(|dl| {
             let id = crate::timer::add_timer_wakeup_hres(
@@ -1503,14 +1487,47 @@ fn poll_event_wait_round(
         .unwrap_or(0);
     if deadline.is_some() && timer_id == 0 {
         // Timer pool exhausted: a timed wait would sleep forever — fall
-        // back to the slice path for this round.
+        // back to the slice path for this round. The task never left the
+        // running state, so there is nothing to unwind but the entries.
         unwait_all(task);
-        // See above.
-        {
-            let t = crate::process::edges::borrow_task(task);
-            t.set_state(TaskState::new(TaskState::RUNNING));
-        }
         return PollEventWait::NotWired;
+    }
+
+    // 4. State transition, then the final checks (the reference's
+    //    prepare_to_wait / ep_poll shape: set the state, re-check the
+    //    condition, sleep). `set_state_mb` is `set_current_state` — the
+    //    full barrier keeps the checks below behind the state store.
+    {
+        let t = crate::process::edges::borrow_task(task);
+        t.set_state_mb(TaskState::new(TaskState::INTERRUPTIBLE));
+    }
+    let mut interrupted = false;
+    let mut abort = ready();
+    if !abort && crate::signal::signal_pending() {
+        abort = true;
+        interrupted = true;
+    }
+    // The reference's `if (likely(t.task)) schedule()`
+    // (kernel/time/hrtimer.c schedule_hrtimeout_range_clock): the fired
+    // timer is not slept on. Rux's timer names the task by pid (no
+    // t->task handshake), so the equivalent is the wheel's pending query.
+    if !abort && timer_id != 0 && !crate::timer::timer_pending(timer_id) {
+        abort = true;
+    }
+    if abort {
+        // The task was INTERRUPTIBLE and unlinked while still executing:
+        // a wake that raced this window may have enqueued it — take
+        // ourselves back off (NEW-C2 discipline), then unwind.
+        task_park_unwind(task);
+        if timer_id != 0 && crate::timer::timer_pending(timer_id) {
+            crate::timer::del_timer(timer_id);
+        }
+        unwait_all(task);
+        return if interrupted {
+            PollEventWait::Interrupted
+        } else {
+            PollEventWait::Woken
+        };
     }
 
     // 5. Sleep. Syscall context runs with SIE=0; __schedule must see
@@ -4001,16 +4018,13 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             Some(t) => t,
             None => return 0, // no task context: cannot block
         };
-        epoll.wait_queue.prepare_to_wait(current, false, true);
-        // Re-check for signals after prepare_to_wait (lost-wake discipline —
-        // a signal landing between the check above and the state transition
-        // must not be slept through).
-        if crate::signal::signal_pending() {
-            epoll.wait_queue.finish_wait(current);
-            // current is the running task's reference; undo a concurrent
-            // wake enqueue (NEW-C2 discipline).
-            crate::sched::dequeue_task(current);
-            return -(errno::EINTR as i64);
+        // Same ordering as poll_event_wait_round: register on the ep's
+        // queue in the running state, arm the slice timer, THEN set the
+        // sleeping state and re-check (the reference's set_current_state ->
+        // condition -> schedule tail).
+        {
+            let task_ptr: *mut crate::process::task::Task = current;
+            epoll.wait_queue.add(crate::process::wait::WaitQueueEntry::new(task_ptr, false));
         }
         // One slice = min(remaining timeout, 10ms re-check interval) —
         // and when the remaining wait fits inside one slice, the wake is
@@ -4038,10 +4052,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 my_pid,
             ),
         };
-        // WAKE-HUNT (logind epoll wedge): the P1 slice sleep — which task
-        // parked with a re-check timer, and whether the arm succeeded.
-        // Filtered to the hunt's processes; budgeted diagnostic; removed
-        // with the hunt.
         if timer_id == 0 {
             // Timer pool exhausted: degrade to a single yield rather than
             // sleep forever (nothing else is guaranteed to wake us).
@@ -4071,6 +4081,24 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             // current is the running task's reference.
             crate::sched::dequeue_task(current);
             crate::sched::yield_cpu();
+            continue;
+        }
+        // State transition, then the final checks (the reference's
+        // `if (likely(t.task)) schedule()`: a slice timer that already
+        // fired is not slept on).
+        current.set_state_mb(crate::process::task::TaskState::new(
+            crate::process::task::TaskState::INTERRUPTIBLE,
+        ));
+        let interrupted = crate::signal::signal_pending();
+        if interrupted || !crate::timer::timer_pending(timer_id) {
+            // INTERRUPTIBLE and unlinked while still executing: a racing
+            // wake may have enqueued us — undo (NEW-C2 discipline).
+            epoll.wait_queue.finish_wait(current);
+            crate::sched::dequeue_task(current);
+            crate::timer::del_timer(timer_id);
+            if interrupted {
+                return -(errno::EINTR as i64);
+            }
             continue;
         }
         // Enable interrupts before schedule(): syscall context runs with
