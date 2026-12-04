@@ -150,8 +150,21 @@ mod imp {
     use crate::sync::spinlock::Spinlock;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    /// One unmapped guard page below every stack (CONFIG_VMAP_STACK guard).
-    pub const GUARD_SIZE: usize = crate::arch::x86_64::mm::memory_layout::PAGE_SIZE as usize;
+    /// Guard below every stack (CONFIG_VMAP_STACK guard), TWO pages:
+    ///   [.. | unmapped page | READ-ONLY detector page | 128 KiB stack ..]
+    /// The overflow's first cross writes into the READ-ONLY detector page —
+    /// that #PF is deliverable (the nested delivery converts to #DF on the
+    /// safe IST1, whose handler detects the guard range and kills the
+    /// offending task), so the overflow is DIAGNOSABLE instead of racing
+    /// the page-fault delivery into a KVM emulation failure.  Deeper
+    /// writes hit the unmapped page: the hard stop.
+    pub const GUARD_SIZE: usize =
+        2 * crate::arch::x86_64::mm::memory_layout::PAGE_SIZE as usize;
+
+    /// The read-only detector page sits directly below the stack body:
+    /// [bottom - PAGE_SIZE, bottom) — the overflow's first crossing lands
+    /// here (see the guard comment).
+    pub const DETECTOR_SIZE: usize = crate::arch::x86_64::mm::memory_layout::PAGE_SIZE as usize;
 
     /// Stack size served here — the configured task kernel stack (128 KiB).
     const STACK_SIZE: usize = crate::config::KERNEL_STACK_SIZE;
@@ -266,17 +279,29 @@ mod imp {
                 }
             }
         };
+        // Detector page: one real page mapped READ-ONLY directly below the
+        // stack body (allocated with the body; released with it).
+        let detector_pa = crate::mm::page_alloc::alloc_page(
+            crate::mm::zone::GfpFlags::GFP_KERNEL,
+        );
+        if detector_pa == 0 {
+            let mut g = ARENA.lock_irqsave();
+            g.free.push(slot);
+            return core::ptr::null_mut();
+        }
         let bottom = slot + GUARD_SIZE;
 
         // Fresh physical pages for the stack body (allocated OUTSIDE the
         // PTE section; released below on any failure).
-        let pages = STACK_SIZE / GUARD_SIZE;
+        let page = crate::arch::x86_64::mm::memory_layout::PAGE_SIZE as usize;
+        let pages = STACK_SIZE / page;
         let mut got: alloc::vec::Vec<usize> = alloc::vec::Vec::with_capacity(pages);
         for _ in 0..pages {
             let pa = crate::mm::page_alloc::alloc_page(
                 crate::mm::zone::GfpFlags::GFP_KERNEL,
             );
             if pa == 0 {
+                crate::mm::page_alloc::free_page(detector_pa);
                 for pa in got.drain(..) {
                     crate::mm::page_alloc::free_page(pa);
                 }
@@ -287,24 +312,48 @@ mod imp {
             got.push(pa);
         }
 
-        // Map the stack body: P|RW|ACCESSED|DIRTY|NX — data, never
-        // executed.  Kernel-root maps serialize under PTE_MODIFY_LOCK
-        // (the mm_ops contract for kernel-root maps).
+        // Map the detector page READ-ONLY directly below the stack body:
+        // PRESENT so the overflow's first cross is a WRITE fault on a
+        // MAPPED page (the #PF is deliverable; the nested delivery lands on
+        // IST1 where the #DF handler detects the guard range and kills the
+        // offending task), READ-ONLY so the write faults.  Then the stack
+        // body: P|RW|ACCESSED|DIRTY|NX — data, never executed.  Kernel-root
+        // maps serialize under PTE_MODIFY_LOCK (the mm_ops contract for
+        // kernel-root maps).
         let mapped = {
-            let flags = crate::arch::x86_64::mm::pagetable::PageTableEntry::P
+            let rw_flags = crate::arch::x86_64::mm::pagetable::PageTableEntry::P
                 | crate::arch::x86_64::mm::pagetable::PageTableEntry::RW
                 | crate::arch::x86_64::mm::pagetable::PageTableEntry::ACCESSED
                 | crate::arch::x86_64::mm::pagetable::PageTableEntry::DIRTY
                 | crate::arch::x86_64::mm::pagetable::PageTableEntry::NX;
+            let ro_flags = crate::arch::x86_64::mm::pagetable::PageTableEntry::P
+                | crate::arch::x86_64::mm::pagetable::PageTableEntry::ACCESSED
+                | crate::arch::x86_64::mm::pagetable::PageTableEntry::DIRTY
+                | crate::arch::x86_64::mm::pagetable::PageTableEntry::NX;
+            let detector_va = slot + GUARD_SIZE - DETECTOR_SIZE;
             let _pte_guard =
                 crate::arch::x86_64::mm::mm_ops::PTE_MODIFY_LOCK.lock();
+            let ok_det = crate::arch::x86_64::mm::mmu_init::map_kernel_page(
+                detector_va as u64,
+                detector_pa as u64,
+                ro_flags,
+            );
+            if !ok_det {
+                for pa in got.drain(..) {
+                    crate::mm::page_alloc::free_page(pa);
+                }
+                crate::mm::page_alloc::free_page(detector_pa);
+                let mut g = ARENA.lock_irqsave();
+                g.free.push(slot);
+                return core::ptr::null_mut();
+            }
             let mut mapped = 0usize;
             while mapped < pages {
-                let va = bottom + mapped * GUARD_SIZE;
+                let va = bottom + mapped * page;
                 let ok = crate::arch::x86_64::mm::mmu_init::map_kernel_page(
                     va as u64,
                     got[mapped] as u64,
-                    flags,
+                    rw_flags,
                 );
                 if !ok {
                     break;
@@ -370,21 +419,30 @@ mod imp {
         // may be held by THIS cpu's interrupted fork mid-map — spinning
         // would deadlock silently (the interrupted holder cannot progress
         // until the iret we never reach).  Busy → deferred release.
-        let pages = STACK_SIZE / GUARD_SIZE;
+        let page = crate::arch::x86_64::mm::memory_layout::PAGE_SIZE as usize;
+        let pages = STACK_SIZE / page;
+        let body_order = pages.trailing_zeros() as usize;
         {
             let Some(_pte_guard) =
                 crate::arch::x86_64::mm::mm_ops::PTE_MODIFY_LOCK.try_lock()
             else {
                 return false;
             };
+            let detector_va = slot + GUARD_SIZE - DETECTOR_SIZE;
+            let dpa = clear_stack_leaf(detector_va);
+            crate::arch::cpu::invlpg(detector_va as u64);
+            if dpa != 0 {
+                crate::mm::page_alloc::free_page(dpa);
+            }
             for i in 0..pages {
-                let va = addr + i * GUARD_SIZE;
+                let va = addr + i * page;
                 let pa = clear_stack_leaf(va);
                 crate::arch::cpu::invlpg(va as u64);
-                if pa != 0 {
-                    crate::mm::page_alloc::free_page(pa);
-                }
+                let _ = pa; // the whole block is freed once, below
             }
+            // One contiguous buddy block backs the whole body: release it
+            // once (its first page PA) instead of 64 single frees.
+            crate::mm::page_alloc::free_pages(addr, body_order);
         }
         // The unmap must be visible on every CPU before the VA recycles.
         crate::arch::x86_64::ipi::flush_tlb_others(
