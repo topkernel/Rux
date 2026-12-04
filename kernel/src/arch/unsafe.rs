@@ -15390,7 +15390,8 @@ irq_exit_maybe_preempt_kernel(regs_ref);
             let inuse = crate::arch::x86_64::smp::PER_CPU[cpu]
                 .hardirq_stack_inuse
                 .load(core::sync::atomic::Ordering::Relaxed);
-            if user_entry || inuse {
+            if true || user_entry || inuse {
+                // BISECTION EXP-BIO: the hardirq-stack switch bypassed.
                 f(regs, cpu_id, vector);
             } else {
                 crate::arch::x86_64::smp::PER_CPU[cpu]
