@@ -1295,6 +1295,12 @@ fn poll_wait_impls(file: &crate::fs::File) -> Option<(PollWaitRegFn, PollWaitUnr
     if is(&crate::fs::sysfs::SYSFS_FILE_OPS) {
         return Some((sysfs_poll_wait, sysfs_poll_unwait));
     }
+    if is(&crate::net::netlink::NETLINK_OPS) {
+        return Some((
+            crate::net::netlink::netlink_poll_wait,
+            crate::net::netlink::netlink_poll_unwait,
+        ));
+    }
     if is(&super::EVENTFD_OPS) {
         return Some((eventfd_poll_wait, eventfd_poll_unwait));
     }
