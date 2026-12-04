@@ -2491,8 +2491,8 @@ impl Task {
                     // the reference's state-mismatch drop, enqueue funnel
                     // refused nothing — and INTERRUPTIBLE again at the
                     // old unlocked re-read microseconds later).
-                    let locked_sleeping = crate::sched::sched::wake_locked_verdict();
-                    if locked_sleeping == 1 {
+                    let locked_verdict = crate::sched::sched::wake_locked_verdict();
+                    if locked_verdict & crate::sched::sched::WAKE_V_SLEEPING != 0 {
                         // PID-0 exemption: the idle tasks are owned by
                         // their cpu's idle loop and wake_up_enqueue_opt
                         // refuses them by design (the documented
@@ -2516,24 +2516,22 @@ impl Task {
                         // sleeping+unlinked while cpu1's slot named it,
                         // every wake refused by this exemption, the
                         // victim stranded forever. Panic.
-                        let mid_pick = t.on_cpu() && {
-                            let mut backed = false;
-                            for c in 0..crate::config::MAX_CPUS {
-                                if crate::sched::sched::cpu_state(c).current
-                                    == task
-                                {
-                                    backed = true;
-                                    break;
-                                }
-                            }
-                            backed
-                        };
+                        // Both facts of the frozen-switch shape (on_cpu
+                        // set, a CPU slot naming the target) are read
+                        // under the GRQ hold inside wake_up_enqueue_opt —
+                        // never here: the lock is released by now and the
+                        // target may have been picked and run to ZOMBIE in
+                        // between (ubx156: a shell finishing its own
+                        // do_exit, woken for a SIGCHLD, read as mid-pick).
+                        let mid_pick = locked_verdict
+                            & crate::sched::sched::WAKE_V_SLOT_BACKED
+                            != 0;
                         if mid_pick {
                             let claim = t
                                 .running_on_cpu
                                 .load(core::sync::atomic::Ordering::Acquire);
                             panic!(
-                                "W2-STALE-MIDPICK: sleeping pid={} state={:#x} on_cpu=1 claim={} named by a cpu slot while parked (frozen switch — fix the switch-out producer)",
+                                "W2-STALE-MIDPICK: sleeping pid={} state_now={:#x} claim_now={} — on_cpu set and named by a cpu slot at the locked read while parked (frozen switch — fix the switch-out producer)",
                                 pid,
                                 t.state().bits(),
                                 claim
