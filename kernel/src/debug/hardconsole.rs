@@ -7,20 +7,22 @@
 //! console::putchar_no_lock / puts_bytes_no_lock (the lock-free writer
 //! family), symbol resolution through ksyms::lookup without a String.
 
-/// Raw byte write (SBI/UART, no locks, IRQ-off safe — same writer
-/// family taskdump uses).
+/// Raw byte write (UART, no locks, IRQ-off and NMI safe).  Goes through
+/// `uart_putc_raw`, NOT `putchar_no_lock`: the latter compiles to a no-op
+/// in release builds, which silently blanked every NMI-context report
+/// (hard lockup splat, NMI backtrace, #DF dump) on release kernels.
 #[cfg(any(feature = "debug-dlspin", feature = "x86_64"))]
 pub(crate) fn putc(b: u8) {
-    crate::console::putchar_no_lock(b);
+    crate::console::uart_putc_raw(b);
 }
 
 /// Batched TX (one bounded THRE wait per burst): ~16x less UART
 /// register traffic than per-byte putc, and far smaller interleave
-/// windows when another CPU chats raw-serial at the same time
-/// (same lock-free writer family).
+/// windows when another CPU chats raw-serial at the same time (same
+/// lock-free writer family).
 #[cfg(any(feature = "debug-dlspin", feature = "x86_64"))]
 pub(crate) fn put_lit(s: &[u8]) {
-    crate::console::puts_bytes_no_lock(s);
+    crate::console::Uart::new().puts_batch(s);
 }
 
 #[cfg(any(feature = "debug-dlspin", feature = "x86_64"))]
