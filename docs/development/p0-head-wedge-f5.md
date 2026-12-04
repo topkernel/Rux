@@ -199,3 +199,18 @@ exonerated for this signature; clamp corrected in the probe, archive
 repacked, fleet image rebuilt. The kernel findings made along the way
 (stack-lock irqsave, fallible fs growth, pin-under-shard-lock,
 resched offline guard) are committed on their own evidence.
+
+## F4 UN-RETRACTED + pinned to the call (2026-12-04, flood trace)
+
+The per-call flood trace on the current tree stops EXACTLY at
+round 2's last raw call: `N199 nr=45` (ftruncate) with no further
+print — the park IS inside that ftruncate syscall. The earlier
+retraction over-interpreted the print count.
+
+The fallible rootfs/devfs growth fixes did NOT remove the park =>
+the hanging ftruncate targets an EXT4 file (raw openat creates are
+on the ext4 root): the ext4 ATTR_SIZE arm (shrink or 2 GB-extension
+shape) under fs/ext4/mod.rs hangs the caller. The arm's shrink side
+(R108 gather/classify/rebuild over a huge extent set) and the
+post-fix interactions are the hunt surface; the repro is
+deterministic (seed 7 parks at round 2's call 199 every boot).
