@@ -14474,6 +14474,67 @@ pub mod x86_64 {
                 }
                 // HOTPATH-PRINT: fatal-path forensics — bounded stack read for the death report
                 crate::pr_err!("USEGV-FOR: stack@rsp:{}", line);
+                // Fault-argument forensics: the four callee-saved registers
+                // of the dying frame name the data the faulting libc
+                // primitive was operating on (avahi-daemon's log formatter:
+                // rbx/r12/r13/r14 = the avahi .bss globals holding the log
+                // buffer pointer and its capacity). Dump 8 qwords at each.
+                for (name, reg) in [("rbx", regs.rbx), ("r12", regs.r12), ("r13", regs.r13), ("r14", regs.r14)] {
+                    let b = (reg & !0x7) as u64;
+                    if b < 0x1000 || b >= 0x0000_8000_0000_0000 { continue; }
+                    let mut l2 = alloc::string::String::new();
+                    use core::fmt::Write as _;
+                    let _ = write!(l2, "{:#x}:", b);
+                    for i in 0..8usize {
+                        match fore_read_u64(root, b + (i * 8) as u64) {
+                            Some(v) => { let _ = write!(l2, " {:#x}", v); }
+                            None => { let _ = write!(l2, " ??"); }
+                        }
+                    }
+                    crate::pr_err!("USEGV-FOR: reg {} -> {}", name, l2);
+                }
+                // RBP-chain walk (frame-pointer based caller recovery): the
+                // flat stack@rsp dump reads poisoned residue; the rbp chain
+                // walks the LIVE frame graph (each frame: [rbp]=saved rbp,
+                // [rbp+8]=return address). Every resolved return address gets
+                // its owning VMA named, which identifies the calling LIBRARY
+                // even where symbols are absent. Walks at most 6 frames and
+                // stops at any unmapped/edge-of-stack read.
+                if let Some(vmas2) = addr_space.as_ref().map(|a| a.vma_read()) {
+                    let mut fp = regs.rbp;
+                    for depth in 0..6usize {
+                        if fp < 0x1000 || fp >= 0x0000_8000_0000_0000 {
+                            break;
+                        }
+                        let saved_rbp = match fore_read_u64(root, fp) {
+                            Some(v) if v > fp && v < 0x0000_8000_0000_0000 => v,
+                            _ => break,
+                        };
+                        let ret = match fore_read_u64(root, fp + 8) {
+                            Some(v) => v,
+                            None => break,
+                        };
+                        match vmas2
+                            .find(crate::mm::page::VirtAddr::new(ret as usize))
+                        {
+                            Some(v) => crate::pr_err!(
+                                "USEGV-FOR: frame{} rbp={:#x} ret={:#x} vma {:#x}-{:#x}",
+                                depth,
+                                fp,
+                                ret,
+                                v.start().0,
+                                v.end().0
+                            ),
+                            None => crate::pr_err!(
+                                "USEGV-FOR: frame{} rbp={:#x} ret={:#x} vma NONE",
+                                depth,
+                                fp,
+                                ret
+                            ),
+                        }
+                        fp = saved_rbp;
+                    }
+                }
                 // leg-31B: name the VMA (+origin) behind each stack word that
                 // looks like a user code pointer — the faulting frame's return
                 // addresses name the CALLER library without a guest-side
