@@ -13046,6 +13046,60 @@ pub mod x86_64 {
             taskdump_raw_line(b"\nDF: cr2=");
             taskdump_hex(cr2);
             field(b" cr3=", cr3);
+
+            // ---- VMAP stack-overflow detection (stack-align lane, the
+            // reference's handle_stack_overflow shape): a #DF whose
+            // interrupted RSP/CR2 sit inside the CURRENT task's own stack
+            // guard page is a kernel stack overflow — the guard #PF fired,
+            // its handler could not run (the delivery pushes land in the
+            // same unmapped page) and the nesting became this #DF.  The
+            // reference answers with handle_stack_overflow: oops the task,
+            // kill it, THE SYSTEM LIVES.  Before this arm the handler
+            // halted the whole machine, turning one deep task into a
+            // reset loop.  Detection: the fault address within 4 KiB
+            // below the task's kernel_stack_bottom (the guard slot), on
+            // the task's own CR3.
+            let bottom = crate::sched::current()
+                .map(|t| t.kernel_stack_bottom())
+                .unwrap_or(0) as u64;
+            let own_cr3 = bottom != 0 && cr3 == crate::arch::x86_64::cpu::read_cr3();
+            let guard_hit = own_cr3
+                && cr2 >= bottom.saturating_sub(0x1000)
+                && cr2 < bottom
+                && rsp >= bottom.saturating_sub(0x1000)
+                && rsp < bottom + 0x1000;
+            if guard_hit {
+                taskdump_raw_line(b"\nKERNEL STACK OVERFLOW: guard hit at cr2=");
+                taskdump_hex(cr2);
+                taskdump_raw_line(b" stack_bottom=");
+                taskdump_hex(bottom);
+                taskdump_raw_line(b" overflow depth>=");
+                taskdump_dec(0x1000 - (cr2 - (bottom - 0x1000)));
+                taskdump_raw_line(b" bytes past the guard edge\n");
+                if let Some(t) = crate::sched::current() {
+                    let cb = t.comm();
+                    let cl = cb.iter().position(|&b| b == 0).unwrap_or(cb.len());
+                    taskdump_raw_line(b"KILLING TASK pid=");
+                    taskdump_dec(t.pid() as u64);
+                    taskdump_raw_line(b" comm=");
+                    taskdump_raw_line(&cb[..cl]);
+                    taskdump_raw_line(b"\n(the system continues; the task is killed - the reference's handle_stack_overflow policy)\n");
+                }
+                // Kill the overflowing task from the safe IST1 context and
+                // let the exit schedule the next task in (the reference's
+                // make_task_dead precedent: the exit machinery runs on the
+                // IST stack and the context switch abandons both the
+                // overflowed stack and this IST frame mid-exit — the dying
+                // task never resumes).  Any locks the task held at the
+                // overflow leak, as with every oops-kill; the machine does
+                // not reset.
+                //
+                // SAFETY: the exit path runs for the CURRENT task named by
+                // the scheduler slot; the IST frame is abandoned by design
+                // (the first schedule() switch away rewrites rsp).
+                crate::process::exit::do_exit(-(crate::signal::Signal::SIGKILL as i32));
+                taskdump_raw_line(b"\nDF: exit returned unexpectedly - halting\n");
+            }
             taskdump_raw_line(b" - kernel state unrecoverable, halting\n");
         }
 
