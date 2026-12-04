@@ -78,15 +78,18 @@ pub fn sys_brk(args: [u64; 6]) -> i64 {
             // space (the reference's mmap_lock discipline): a concurrent
             // grow in another thread must not interleave with a shrink's
             // value store, or the break value falls behind the heap VMA
-            // and the NEXT shrink releases live pages. Lock order:
-            // brk_lock is OUTERMOST (before the mm-surgery section and
-            // the VMA write lock); nothing else takes brk_lock.
-            let _brk_guard = current_task
-                .address_space()
-                .map(|aspace| aspace.brk_lock().lock_irqsave());
-
-            // hp89: whole-call mm-surgery section (see MmStruct::
-            // mm_surgery) — shrink runs munmap, grow runs VMA surgery.
+            // and the NEXT shrink releases live pages.
+            //
+            // The mm-surgery rwsem IS that serialization (the reference's
+            // mmap_lock(write); shrink runs munmap, grow runs VMA surgery
+            // under it). No irq-saving spinlock may sit outside it: this
+            // call can SLEEP — the surgery guard and the VMA write lock
+            // both park a contended writer (rwsem.rs: restore_irq +
+            // schedule). The per-mm brk_lock that used to be taken first
+            // was held across that park; the woken task could resume on
+            // another cpu and its unlock read "spinlock released by
+            // non-holder: HOLDER-MIGRATED" (OH boot, pid 331, word named
+            // cpu 1, released on cpu 2).
             let _surgery = current_task
                 .address_space()
                 .map(|mm| mm.mm_surgery_guard());
