@@ -2557,6 +2557,19 @@ impl Task {
                         // with them (a sleeping target backed by a live
                         // slot is itself one of the shapes
                         // wake_up_enqueue_opt panics on).
+                        //
+                        // The one benign refusal that reaches this arm:
+                        // a PID-0 (idle) target. wake_up_enqueue_opt
+                        // refuses wakes aimed at idle tasks BY DESIGN
+                        // (the idle task is owned by its own CPU's idle
+                        // loop; its park/resume protocol does not run
+                        // through the wake funnel — suite test [98]
+                        // rcu caught this when an rcu IPI path aimed a
+                        // wake at a parked idle task). Same class as the
+                        // reference's swapper never being a ttwu target.
+                        if t.pid() == 0 {
+                            return false;
+                        }
                         let pid_w2 = t.pid();
                         let st_w2 = t.state().bits();
                         let oncpu_w2 = t.on_cpu();
