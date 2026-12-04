@@ -2561,7 +2561,10 @@ impl Task {
                     // reference's state-mismatch drop, the enqueue funnel
                     // refused nothing — and INTERRUPTIBLE again at the
                     // old unlocked re-read microseconds later).
-                    if crate::sched::sched::wake_locked_verdict() == 1 {
+                    if crate::sched::sched::wake_locked_verdict()
+                        & crate::sched::sched::WAKE_V_SLEEPING
+                        != 0
+                    {
                         // NO-HEAL (2026-12-04): the W2 branch used to
                         // retry the enqueue ONCE ("transient guard
                         // window") and, when the retry also refused,

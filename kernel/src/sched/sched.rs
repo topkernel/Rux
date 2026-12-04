@@ -4995,10 +4995,26 @@ pub static ENQ_REFUSAL: [core::sync::atomic::AtomicU64; MAX_CPUS] =
 pub static WAKE_LOCKED_SLEEPING: [core::sync::atomic::AtomicU64; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; MAX_CPUS];
 
+/// verdict bit: the target was sleeping/stopped at the locked read.
+pub const WAKE_V_SLEEPING: u64 = 1;
+/// verdict bit: at the locked read the target carried on_cpu AND a CPU
+/// slot named it — the "frozen switch" shape (a pick published the slot
+/// and never completed the switch-out). Read under the same hold as the
+/// sleeping bit, so the two describe one instant.
+pub const WAKE_V_SLOT_BACKED: u64 = 2;
+
 #[inline]
 fn wake_locked_verdict_set(sleeping: bool) {
     WAKE_LOCKED_SLEEPING[crate::arch::cpu_id() as usize].store(
         sleeping as u64,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+#[inline]
+fn wake_locked_verdict_or(extra: u64) {
+    WAKE_LOCKED_SLEEPING[crate::arch::cpu_id() as usize].fetch_or(
+        extra,
         core::sync::atomic::Ordering::Relaxed,
     );
 }
@@ -5761,7 +5777,27 @@ pub fn wake_up_enqueue_opt(
         // queue/ledger helpers on pointer currency.
         let task_t = crate::sched::edges::task_shared(task);
         let st = task_t.state();
-        wake_locked_verdict_set(st.is_sleeping() || st.contains(TaskState::STOPPED));
+        let st_sleeping = st.is_sleeping() || st.contains(TaskState::STOPPED);
+        wake_locked_verdict_set(st_sleeping);
+        if st_sleeping && task_t.on_cpu() {
+            // Under this hold no pick is in flight (a pick publishes the
+            // slot and the pick mark in one hold), so a sleeping target
+            // that carries on_cpu and is named by a slot is the frozen-
+            // switch shape. Record it HERE, under the lock: the caller
+            // must not re-derive it from unlocked reads (ubx156 — a
+            // shell finishing its own do_exit was read as "mid-pick"
+            // microseconds after the locked decision).
+            let mut backed = false;
+            for c in 0..MAX_CPUS {
+                if cpu_state(c).current == task {
+                    backed = true;
+                    break;
+                }
+            }
+            if backed {
+                wake_locked_verdict_or(WAKE_V_SLOT_BACKED);
+            }
+        }
         // PID-0 tasks (per-CPU idles, the boot init's idle) are RUNNING by
         // design and are owned by their own cpu's idle loop — no wake path
         // ever legitimately targets one. The idle task of an OFFLINE cpu
