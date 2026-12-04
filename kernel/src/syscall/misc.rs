@@ -1292,6 +1292,9 @@ fn poll_wait_impls(file: &crate::fs::File) -> Option<(PollWaitRegFn, PollWaitUnr
     if is(&TIMERFD_OPS) {
         return Some((timerfd_poll_wait, timerfd_poll_unwait));
     }
+    if is(&crate::fs::sysfs::SYSFS_FILE_OPS) {
+        return Some((sysfs_poll_wait, sysfs_poll_unwait));
+    }
     if is(&super::EVENTFD_OPS) {
         return Some((eventfd_poll_wait, eventfd_poll_unwait));
     }
@@ -4584,6 +4587,39 @@ pub(crate) static TIMERFD_OPS: crate::fs::FileOps = crate::fs::FileOps::builder(
 // ============================================================================
 // Poll-wait registration: timerfd / signalfd (P3: event-driven poll)
 // ============================================================================
+
+/// Register `task` on the sysfs attribute's wait queue (kernfs poll
+/// parity): the reference's kernfs attributes are pollable and
+/// systemd-logind's console watch (/sys/class/tty/tty0/active) rides
+/// them. Without this entry, every poll()/epoll_wait() that watches a
+/// sysfs fd took the NotWired path: the round unwound ALL its queue
+/// registrations and fell back to the 10 ms re-check slice — no waker
+/// but the slice timer. A slice timer whose wake is consumed (the
+/// timer-delivery hole) then parks the watcher forever with zero
+/// registrations: the systemd-logind freeze on ub2404 (a lost slice
+/// wake left logind parked with ep.wq and every fd queue empty, all
+/// dbus on the desktop timing out behind it).
+fn sysfs_poll_wait(file: &crate::fs::File, task: *mut crate::process::task::Task) -> bool {
+    // SAFETY: the dispatcher identity-checked the File against SYSFS_FILE_OPS;
+    // private_data was installed by sysfs_open as Box::into_raw and stays
+    // valid while the File exists.
+    let content = match crate::process::edges::file_private_data_ref::<crate::fs::sysfs::SysfsFileContent>(file) {
+        Some(v) => v,
+        None => return false,
+    };
+    content
+        .wait_queue
+        .add(crate::process::wait::WaitQueueEntry::new(task, false));
+    true
+}
+
+/// Remove a registration added by sysfs_poll_wait.
+fn sysfs_poll_unwait(file: &crate::fs::File, task: *mut crate::process::task::Task) {
+    // SAFETY: same contract as sysfs_poll_wait.
+    if let Some(content) = crate::process::edges::file_private_data_ref::<crate::fs::sysfs::SysfsFileContent>(file) {
+        content.wait_queue.remove(task);
+    }
+}
 
 /// Register `task` on the timerfd's wait queue; timerfd_expire_notify
 /// wakes it when the timer fires.
