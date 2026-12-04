@@ -2313,24 +2313,23 @@ impl Task {
         sync: bool,
     ) -> bool {
         if task.is_null() {
-            // WAKE-REFUSE-PT1 (runq-strand hunt) — RETIRED (probe-retire):
-            // behind rux:schedtrace (retired dfx=schedtrace) like the rest of the refusal-point
-            // family; also fixes a latent null-deref in the print itself.
-            if crate::trace::EVENT_SCHEDTRACE.armed() {
-                static RF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                let rn = RF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if rn < 12 { crate::pr_warn!("WAKE-REFUSE-PT1 tid=0"); }
-            }
-            return false;
+            // NO-HEAL (2026-12-04): the old code dropped a null wake
+            // silently. A null wake target is a caller holding garbage —
+            // the reference would fault on the dereference; stop here
+            // instead.
+            panic!("WAKE-NULL-PTR: wake_up called with a null task pointer");
         }
 
-        // WP2 (wild-pointer guard): a wake entered here with task ==
+        // WP2 (wild-pointer check): a wake entered here with task ==
         // 0x00000000FFFFFFFF (u32::MAX zero-extended — GNOME panic at
         // guest+452s, epc=Task::pid offset 92, ra=Task::wake_up). Every
         // legitimate Task lives in the kernel linear map or the kernel
         // image; anything below the arch's floor is user range or an
-        // integer sentinel misread as a pointer. Dropping the wake loses
-        // one wakeup at worst; dereferencing panicked the kernel.
+        // integer sentinel misread as a pointer. The old code DROPPED
+        // such wakes ("loses one wakeup at worst" — one lost wakeup is a
+        // permanent freeze for the target). A wild wake pointer is a
+        // use-after-free in the caller's bookkeeping: panic and fix the
+        // producer (no-heal directive 2026-12-04).
         // (Per-arch floor: 0xFFFFFFC000000000 is the riscv64 layout — on
         // x86_64 every legitimate linear-map Task sits at 0xFFFF8880...,
         // below that constant, so the riscv floor dropped them all and
@@ -2345,49 +2344,27 @@ impl Task {
         #[cfg(feature = "riscv64")]
         const WAKE_PTR_FLOOR: usize = 0xFFFF_FFC0_0000_0000;
         if (task as usize) < WAKE_PTR_FLOOR {
-            use crate::console::putchar;
-            const MSG: &[u8] = b"WAKE-WILD-PTR dropped ptr=0x";
-            for &b in MSG { putchar(b); }
-            let mut v = task as usize;
-            for _ in 0..16 {
-                let n = (v >> 60) as u8;
-                putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-                v <<= 4;
-            }
-            putchar(b'\n');
-            // WAKE-REFUSE-PT2 — RETIRED (probe-retire): rux:schedtrace (retired dfx=schedtrace)
-            // gates the refusal-point family; the wild-pointer DROP itself
-            // stays unconditional (crash-class guard above).
-            if crate::trace::EVENT_SCHEDTRACE.armed() {
-                static RF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                let rn = RF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if rn < 12 { crate::pr_warn!("WAKE-REFUSE-PT2 tid=0x{:x}", task as usize); }
-            }
-            return false;
+            panic!(
+                "WAKE-WILD-PTR: wake target {:?} is below the kernel linear map (stale pointer in the caller's bookkeeping)",
+                task as usize
+            );
         }
 
-        // R15-6 (S-R resurrection guard): refuse to touch a FREED Task.
+        // R15-6 (S-R resurrection check): refuse to touch a FREED Task.
         // free_task_slot poisons pid with 0xDEADBEEF; without this check a
-        // stale wake (unreliable RCU grace period) would first WRITE
-        // set_state/set_ti_cpu into the freed (possibly reused) page, then
-        // enqueue the dead pointer — the pick then context-switches onto
-        // foreign data (__switch_to rets through a reused thread.ra: the
-        // linear-map illegal-instruction signature). See also the guard in
-        // enqueue_task_locked.
+        // stale wake would first WRITE set_state/set_ti_cpu into the freed
+        // (possibly reused) page, then enqueue the dead pointer — the pick
+        // then context-switches onto foreign data. A poisoned wake target
+        // means the caller kept a task pointer past its free: that is a
+        // use-after-free, not a droppable wake. Panic (no-heal directive
+        // 2026-12-04).
         {
             let pid = crate::process::edges::borrow_task(task).pid();
             if pid == crate::sched::sched::TASK_POISON {
-                use crate::console::putchar;
-                const MSG: &[u8] = b"WAKE-POISONED-TASK dropped\n";
-                for &b in MSG { putchar(b); }
-                // WAKE-REFUSE-PT3 — RETIRED (probe-retire): rux:schedtrace (retired dfx=schedtrace)
-                // gates the refusal-point family; the poison DROP stays.
-                if crate::trace::EVENT_SCHEDTRACE.armed() {
-                    static RF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                    let rn = RF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if rn < 12 { crate::pr_warn!("WAKE-REFUSE-PT3 tid={} (poison)", pid); }
-                }
-                return false;
+                panic!(
+                    "WAKE-POISONED-TASK: wake target {:?} was freed (pid=0xDEADBEEF) — use-after-free in the caller",
+                    task as usize
+                );
             }
         }
 
@@ -2479,38 +2456,27 @@ impl Task {
                 // trap-with-sp-on-heap-address full-system wedge. The locked
                 // re-check refuses ZOMBIE/DEAD/RUNNING.
                 if !crate::sched::wake_up_enqueue_opt(task, bucket) {
-                    // W2 (sc78): a SLEEPING target's enqueue+heal both
-                    // refused — per the R39/R41/R42 design this is
-                    // unreachable, yet the binder ring proves replies sit
-                    // unconsumed on parked readers' todos for minutes.
-                    // Rate-limited branch report so the refusing guard
-                    // names itself live.
-                    // r24 extension (kill10 wedge): capture the refusing
-                    // guard's own discriminators under the lock — class
-                    // linkage, owning busy/idle slots, exec clock, quantum —
-                    // so "linked but starved" vs "orphaned live pick mark"
-                    // vs "lying busy slot" are told apart on the line.
-                    // FWK (futex-lostwake): a target that is no longer
-                    // SLEEPING at the recheck is the benign redundant
-                    // re-wake class — an earlier wake (or signal) already
-                    // made it runnable (state RUNNING, executing or
-                    // enqueued), so this wake's information is delivered;
-                    // skip the report so the hunt line stays strand-only.
-                    // (on_cpu alone was not enough: a just-enqueued task
-                    // is RUNNING-but-not-yet-executing and flips on_cpu
-                    // between the gate and the marshal.)
+                    // NO-HEAL (2026-12-04): a target that is STILL
+                    // SLEEPING after the locked enqueue+heal both refused
+                    // is unrepresentable (per R39/R41 the refusal shapes
+                    // are poison/dead/DL-throttled, all handled as
+                    // legitimate drops inside, and the stale-onrq shape
+                    // now panics at its own site). The old code retried
+                    // once and printed a census — masking the producer.
+                    // Panic and fix the producer.
+                    //
+                    // A target no longer SLEEPING at the recheck is the
+                    // benign redundant re-wake (an earlier wake or signal
+                    // already made it runnable — the reference's
+                    // ttwu_state_match drop).
                     if t.state().is_sleeping() {
-                        // wake-fastrepro gate tightening: a target that is
-                        // MID-PICK (on_cpu set and a live busy slot backs
-                        // the claim) is about to be switched to — the
-                        // in-flight pick delivers this wake's information
-                        // by resuming the task. The refusal here is the
-                        // enqueue's double-insert guard doing its job, not
-                        // a lost wake; printing it floods the census with
-                        // boot-settle races (gate-r1: pid 314 at jif 11,
-                        // leg otherwise clean, max_gap 1 ms over 6060
-                        // parks). Pre-check the two census discriminators
-                        // before the budgeted report.
+                        // MID-PICK discrimination: on_cpu set and a live
+                        // busy slot names the target — a pick is in
+                        // flight and delivers this wake's information by
+                        // resuming the task; the double-insert guard's
+                        // refusal here is correct (the reference drops
+                        // the same race in ttwu_state_match). Everything
+                        // else is the lost-wake shape: stop the machine.
                         let mid_pick = t.on_cpu() && {
                             let mut backed = false;
                             for c in 0..crate::config::MAX_CPUS {
@@ -2523,104 +2489,26 @@ impl Task {
                             }
                             backed
                         };
-                        // 121st (user-GUI storm): the first refusal raced
-                        // a TRANSIENT of the double-insert guard's window —
-                        // the census WW-PROBE has proven that a re-issued
-                        // wake in exactly this state links 0->1 instantly.
-                        // Retry ONCE, bounded, before reporting: on link,
-                        // the wake is delivered (nudge its last CPU like
-                        // the requeue path at wake_up_enqueue_opt's call
-                        // below); only a refused retry is a real W2.
-                        if !mid_pick {
-                            let retry_n =
-                                crate::sched::wake_up_enqueue_opt(task, bucket);
-                            if retry_n {
-                                crate::sched::resched_cpu(t.ti_cpu() as usize);
-                                crate::pr_debug!(
-                                    "W2-RETRY-LINKED pid={} (transient guard window)",
-                                    pid
-                                );
-                                return true;
-                            }
+                        if mid_pick {
+                            return false;
                         }
-                        static W2_N: core::sync::atomic::AtomicU32 =
-                            core::sync::atomic::AtomicU32::new(0);
-                        // W2 print + monopolist capture — RETIRED
-                        // (probe-retire): the wake-refusal census COUNTERS
-                        // stay always-on (merge-gate band); the per-event
-                        // serial lines move behind rux:schedtrace (retired dfx=schedtrace).
-                        if crate::trace::EVENT_SCHEDTRACE.armed()
-                            && !mid_pick
-                            && W2_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16
+                        // CBS exemption (Batch-8): a DL-throttled target
+                        // is LEGITIMATELY unlinked until its replenish
+                        // timer re-links it — the wake's refusal here is
+                        // the reference's throttled-DL semantics, not a
+                        // lost wake (the timer is the guaranteed wake).
+                        if t.policy() == crate::process::task::SchedPolicy::Deadline
+                            && t.dl_entity()
+                                .dl_throttled
+                                .load(core::sync::atomic::Ordering::Acquire)
                         {
-                            let w2 = crate::sched::w2_refusal_census(task);
-                            // 118th: name the target (the pk=1 monopolist
-                            // census lines were anonymous).
-                            let cb = t.comm();
-                            let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
-                            let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("?");
-                            crate::pr_warn!(
-                                "W2-WAKE-REFUSED-SLEEPING pid={} ({}) state={:#x} on_cpu={} pk={} cpu={} {}",
-                                pid,
-                                comm,
-                                t.state().bits(),
-                                t.on_cpu(),
-                                t.pick_state(),
-                                t.ti_cpu(),
-                                w2
-                            );
-                            // dfx-migrate: the refusal also records into
-                            // the unified framework (rux:schedtrace
-                            // kind=WAKE_REFUSED — the event is also the
-                            // family's arm switch).
-                            crate::trace::trace_schedtrace(
-                                1,
-                                pid as u32,
-                                t.state().bits() as u64,
-                                t.ti_cpu() as u64,
-                            );
-                                // 118th monopolist capture: a RUNNING+on_cpu refusal
-                                // target with preempt_count>=2 is a REAL leaked-base
-                                // incumbent (the sysevent_source shape — userspace
-                                // last rip, honest busy slot, every blocking syscall
-                                // degenerating into the park-refusal poll). One-shot
-                                // per boot: IPI its CPU for the interrupted RIP +
-                                // live stack — that names the kernel loop the leak
-                                // rides in.
-                                #[cfg(feature = "x86_64")]
-                                {
-                                    static MONO_DONE: core::sync::atomic::AtomicBool =
-                                        core::sync::atomic::AtomicBool::new(false);
-                                    // PER-CPU MIGRATION: the count is the
-                                    // capture target's cpu word.
-                                    let pc = crate::interrupt::preempt::cpu_preempt_count(
-                                        t.ti_cpu().max(0) as usize,
-                                    );
-                                    if pc >= 2
-                                        && t.on_cpu()
-                                        && !MONO_DONE.swap(true, core::sync::atomic::Ordering::AcqRel)
-                                    {
-                                        let cpu = t.ti_cpu().max(0) as usize;
-                                        crate::pr_warn!(
-                                            "MONOPOLIST-CAPTURE pid={} ({}) preempt={} cpu={} — remote bt follows",
-                                            pid,
-                                            comm,
-                                            pc,
-                                            cpu
-                                        );
-                                        let _ = crate::arch::ipi::remote_backtrace(cpu, "monopolist-w2");
-                                    }
-                                }
-                            }
+                            return false;
                         }
-                    // WAKE-REFUSE-PT4 — RETIRED (probe-retire):
-                    // rux:schedtrace (retired dfx=schedtrace) gates the refusal-point family.
-                    if crate::trace::EVENT_SCHEDTRACE.armed() {
-                        static RF4: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                        let rn = RF4.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        if rn < 12 {
-                            crate::pr_warn!("WAKE-REFUSE-PT4 tid={} state={:#x}", t.pid(), t.state().bits());
-                        }
+                        panic!(
+                            "W2-WAKE-REFUSED-SLEEPING: sleeping target pid={} state={:#x} refused by enqueue+heal (lost wake — fix the refusing guard's producer)",
+                            pid,
+                            t.state().bits()
+                        );
                     }
                     return false;
                 }

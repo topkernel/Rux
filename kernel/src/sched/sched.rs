@@ -3025,11 +3025,9 @@ pub(crate) fn task_page_unmark(ptr: *mut u8) {
 pub static IN_TASK_ALLOC: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// nanosleep-loss: parks refused because the sleeper's one-shot wheel
-/// entry was already consumed (the lost-wake rescue counter; live —
-/// incremented in the park path, printed by the WW5 heartbeat).
-pub static NSLPARK_RESCUED: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+// (NSLPARK_RESCUED counter deleted 2026-12-04: the park-decision rescue
+// it counted is now the NSLPARK-DEAD-TIMER panic — the counter had no
+// reader after the rescue path became an invariant violation.)
 
 // (parkwalk census deleted: the r3 parkwalk walker died with the
 // leakhunt module (§2.0 delete list) and the counters had zero
@@ -3595,26 +3593,21 @@ pub fn schedule() {
     // task contexts, and the migrated +SOFTIRQ_OFFSET stranded on a
     // worker forever (the lat_fs strand family, 2026-11-19 conviction:
     // PREEMPT-HEAL-REFUSED pc=0x2 with 377 fresh observations). The
-    // switch is REFUSED here (the count cannot migrate); the sleeping
-    // primitive's wait fails/spins and the offender is named.
+    // old code REFUSED the switch (returned) — leaving the caller's
+    // sleep loop spinning in interrupt context. NO-HEAL (2026-12-04):
+    // schedule() in interrupt context is an invariant violation in the
+    // caller; panic and fix the caller.
     if crate::interrupt::preempt::in_interrupt() {
-        static ATOMIC_N: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        let n = ATOMIC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n < 24 {
-            let loc = core::panic::Location::caller();
-        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above); polled-UART cost bounded by the budget.
-            crate::pr_err!(
-                "SCHEDULE-ATOMIC (reference __schedule_bug parity) caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
-                loc.file(),
-                loc.line(),
-                crate::process::current_pid(),
-                crate::interrupt::preempt::preempt_count(),
-                crate::interrupt::preempt::in_softirq(),
-                crate::interrupt::preempt::in_irq(),
-            );
-        }
-        return;
+        let loc = core::panic::Location::caller();
+        panic!(
+            "SCHEDULE-ATOMIC: schedule() from interrupt context, caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
+            loc.file(),
+            loc.line(),
+            crate::process::current_pid(),
+            crate::interrupt::preempt::preempt_count(),
+            crate::interrupt::preempt::in_softirq(),
+            crate::interrupt::preempt::in_irq(),
+        );
     }
     // PER-CPU MIGRATION — the schedule-entry count clamp (the reference's
     // __schedule_bug boundary, kernel/sched/core.c schedule_debug:
@@ -4464,25 +4457,22 @@ fn __schedule() {
     let cc_acct = crate::debug::cctx::now();
     crate::debug::cctx::add(&crate::debug::cctx::SCH_ACCT_NS, cc_t2);
     let mut prev_running = prev_t.state() == TaskState::new(TaskState::RUNNING);
-    // nanosleep-loss fix (reference shape): a timed sleeper parks ONLY
-    // with a live waker — hrtimer_nanosleep's
-    //     set_current_state(TASK_INTERRUPTIBLE);
-    //     if (likely(t.task)) ret = schedule();
-    // where the callback (or its cancellation) clears t.task BEFORE the
-    // sleeper can schedule on it; a consumed sleeper never sleeps. Here
-    // the equivalent adjudication runs at the park decision itself, under
-    // this GRQ hold (the same lock the wake path's state gate and enqueue
-    // serialize on): a task carrying a timed-sleep shadow whose wheel
-    // entry is GONE (fired — its wake was delivered into the RUNNING
-    // phase of the park protocol and consumed as the designed-benign
-    // redundant class, or otherwise spent) must NOT park — it has no
-    // waker left. Flip it back to RUNNING so the requeue branch below
-    // keeps it runnable; its wait loop re-checks the condition (now
-    // past-deadline) and re-arms through the guard's belt-and-braces
-    // path. Lock order note: this introduces GRQ -> TIMER_TABLE
-    // (timer_pending's lock); no path holds TIMER_TABLE and takes GRQ
-    // (delivery happens after the table lock is released — R12-3), so
-    // the order is safe.
+    // Timed-sleep park adjudication: a task carrying a timed-sleep
+    // shadow whose wheel entry is GONE while its state is still SLEEPING
+    // is about to park with NO live waker — the timer fired and its wake
+    // never reached this task (the delivery hole the nanosleep-loss
+    // family captured). NO-HEAL (2026-12-04): the old code flipped the
+    // task back to RUNNING here (NSLPARK_RESCUED) so the wait loop
+    // re-armed — healing the symptom while the timer-delivery hole
+    // stayed open; the reference never reaches this shape (its timer
+    // wake transitions the state to RUNNING before the sleeper can
+    // block, so __schedule's prev_running check already covers it).
+    // Panic and fix the delivery hole.
+    // (The DyingTask branch below is reference-parity bookkeeping: a
+    // dying task may call schedule() with STALE timer records from its
+    // earlier timed sleeps — clearing the record is correct for a task
+    // that is not in a sleep at all. Only a genuinely SLEEPING prev
+    // with a dead wake timer is the violation.)
     if !prev_running && prev_pid != 0 {
         let kind = prev_t
             .timed_sleep_kind
@@ -4495,29 +4485,17 @@ fn __schedule() {
             // one nested lock the schedule path takes under the GRQ).
             grq_site_mark_fp_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_NESTED_LOCK));
             if id != 0 && !crate::timer::timer_pending(id) {
-                // R13 (oh-launch round 13, the pid-312 strand): the rescue
-                // may flip ONLY a task that actually went to sleep
-                // voluntarily — a SLEEPING prev. The terminal deschedule
-                // path (schedule_dead_never_returns) calls schedule() with
-                // STALE timer ids/kinds left over from the dying task's
-                // earlier timed sleeps, and the unconditional
-                // set_state(RUNNING) here kept flipping the parked-dying
-                // task DEAD -> RUNNING on EVERY retry round (fr11:
-                // TERM-DESCHED stuck pid=312 rounds=N state=0x1 pacing
-                // 13+ seconds under the abort storm; every relink screen
-                // then legitimately treats it as a live RUNNING task —
-                // the harvest, the phantom sweep, the picks). A DEAD or
-                // otherwise non-sleeping prev is never "rescued" from a
-                // sleep it is not in; clear the stale id so the dead leg
-                // does not re-evaluate every round.
                 if prev_t.state().is_sleeping() {
-                    // SAFETY: prev is this CPU's current task.
-                    prev_t.set_state(TaskState::new(TaskState::RUNNING));
-                    prev_running = true;
-                    NSLPARK_RESCUED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    panic!(
+                        "NSLPARK-DEAD-TIMER: sleeping pid={} parks with a consumed wake timer id={} kind={} (timer wake was lost — fix the delivery hole)",
+                        prev_pid,
+                        id,
+                        kind
+                    );
                 } else {
                     // SAFETY: prev is this CPU's current task; clearing its
-                    // own stale sleep-timer record.
+                    // own stale sleep-timer record (a dying task that is
+                    // not in a sleep at all).
                     prev_t
                         .timed_sleep_timer_id
                         .store(0, core::sync::atomic::Ordering::Relaxed);
@@ -5497,43 +5475,17 @@ fn ensure_linked_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
         return true; // legitimate refusal: already queued exactly once
     }
 
-    // Stale on_rq=true on an unlinked task — the wedge precursor. Report
-    // (SBI direct write: we hold the GRQ lock — R34 discipline), clear the
-    // stale flag, and re-insert through the normal path.
-    {
-        const MSG: &[u8] = b"R41-STALE-ONRQ healed pid=0x";
-        for &b in MSG {
-            crate::debug::taskdump::putc_brief(b);
-        }
-        let v = task.pid() as u64;
-        let mut sh = 64;
-        while sh > 0 {
-            sh -= 4;
-            let nb = ((v >> sh) & 0xF) as u8;
-            crate::debug::taskdump::putc_brief(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-        }
-        crate::debug::taskdump::putc_brief(b'\n');
-    }
-    match policy {
-        SchedPolicy::Fifo | SchedPolicy::Rr => {
-            task.rt_entity().set_on_rq(false);
-        }
-        SchedPolicy::Deadline => {
-            task.dl_entity().on_rq.store(
-                false,
-                core::sync::atomic::Ordering::Release,
-            );
-        }
-        SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-            task.sched_entity().set_on_rq(false);
-        }
-    }
-    // With the flag cleared the class insert is admitted, and its success
-    // pairs set_state(RUNNING) + grq.nr_running with the actual linkage
-    // (R7-B5 discipline).
-    // Bridge (until enqueue_task_locked's own conversion lands): the one
-    // audited call with pointer currency, same INV-SCE-1 exclusion.
-    enqueue_task_locked(grq, task)
+    // NO-HEAL (2026-12-04): stale on_rq=true on an unlinked task is the
+    // wedge precursor the R41 capture caught live. The old code cleared
+    // the stale flag and re-inserted — healing the symptom while the
+    // producer (an enqueue/dequeue pairing bug in the class queues)
+    // stayed alive. The reference cannot reach this shape (dequeue
+    // clears on_rq under the rq lock in every path), so it is
+    // unrepresentable: panic and fix the producer.
+    panic!(
+        "R41-STALE-ONRQ: unlinked task pid={} with stale on_rq flag (enqueue/dequeue pairing bug)",
+        task.pid()
+    );
 }
 
 /// R41 (B-form phantom — prev re-enqueue): requeue `prev` for its upcoming
@@ -6500,13 +6452,18 @@ pub fn wake_up_enqueue_opt(
                     if !slot_idle {
                         curr_on = true;
                     } else {
-                        let idle_task = cpu_state(c).idle;
-                        if !idle_task.is_null() && idle_task != task {
-                            publish_cpu_identity(c, SLOT_W_R56C, idle_task);
-                            // r11: the healed-away pick never reached its
-                            // switch — supersede its generation.
-                            pick_gen_supersede(c, idle_task);
-                        }
+                        // NO-HEAL (2026-12-04): a slot that names this task
+                        // while its CPU is IDLE-MARKED is lying — no
+                        // interleaving of the scheduler can produce it (a
+                        // pick publishes current=next and clears its idle
+                        // bit in ONE GRQ hold). The old code rewrote the
+                        // slot to the idle task (SLOT_W_R56C) and moved on,
+                        // masking the producer. Panic and fix the producer.
+                        panic!(
+                            "R56C-LYING-SLOT: cpu={} is idle-marked but its slot names a real task pid={} (pick never reached its switch)",
+                            c,
+                            crate::sched::edges::task_shared(task).pid()
+                        );
                     }
                 }
             }
@@ -6538,6 +6495,13 @@ pub fn wake_up_enqueue_opt(
                 let pk = crate::sched::edges::task_shared(task).pick_state();
                 let claim = crate::sched::edges::task_shared(task).running_on_cpu.load(core::sync::atomic::Ordering::Relaxed);
                 let mid_sw = task_is_mid_switch_out(task);
+                // NO-HEAL (2026-12-04): a RUNNING task with a LIVE pick
+                // mark that no queue holds and no CPU owns is on no
+                // timeline — no pick can ever take it, its wake is
+                // refused forever (the strand the 119th capture caught).
+                // Under this GRQ hold the shape cannot be a transient.
+                // The old code cleared the stale mark and let the insert
+                // link the task — masking the mark-leak producer. Panic.
                 if !linked
                     && pk == crate::process::task::PICK_LIVE
                     && !curr_on
@@ -6545,19 +6509,23 @@ pub fn wake_up_enqueue_opt(
                     && claim == -1
                     && !crate::sched::edges::task_shared(task).on_cpu()
                 {
-                    crate::sched::edges::task_shared(task).release_pick_ownership();
-                    crate::sched::edges::task_shared(task).ti_pick_state.store(
-                        crate::process::task::PICK_PICKED,
-                        core::sync::atomic::Ordering::Release,
-                    );
-                    // Rule 1 (grq-lock-1st): event ring, not the console.
-                    crate::sched::sched_ev::sched_ev(
-                        crate::sched::sched_ev::EV_R119_STALE_LIVE,
-                        crate::sched::edges::task_shared(task).pid(),
-                        0,
-                        0,
+                    panic!(
+                        "R119-STALE-LIVE: RUNNING pid={} carries a live pick mark but is on no queue and no cpu (pick mark leaked)",
+                        crate::sched::edges::task_shared(task).pid()
                     );
                 }
+            }
+            // NO-HEAL (2026-12-04): the remaining fall-through below —
+            // RUNNING ∧ unlinked ∧ owned by no cpu ∧ no stale-LIVE
+            // flavor — is the R46 phantom family (every mark flavor the
+            // R49/R63 captures name). The old code fell through and let
+            // the insert relink the phantom (PHANTOM-RELINK was the
+            // mechanism the 12-03 cleanup order removed). Panic.
+            if st == TaskState::new(TaskState::RUNNING) && !linked && !curr_on {
+                panic!(
+                    "R46-RUNNING-UNLINKED: RUNNING pid={} is on no queue and no cpu slot (orphaned ownership mark family)",
+                    crate::sched::edges::task_shared(task).pid()
+                );
             }
             // Not RUNNING-and-unowned: ZOMBIE/DEAD/TASK_NEW, already linked,
             // or some (live) CPU's current — refuse exactly as before.
