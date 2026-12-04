@@ -844,13 +844,15 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
                     // which, live.
                     if !ok {
                         // Same pinned-target adopt as above.
-                        let (st, on_rq, pk) = match super::timer::edges::task_borrow_from_raw(task) {
+                        let (st, on_rq, pk, oc, cl) = match super::timer::edges::task_borrow_from_raw(task) {
                             Some(t) => (
                                 t.state().bits(),
                                 t.sched_entity().on_rq.load(Ordering::Relaxed),
                                 t.pick_state(),
+                                t.on_cpu() as u64,
+                                t.running_on_cpu.load(Ordering::Relaxed) as i64 as u64,
                             ),
-                            None => (0xFFFF, false, 0),
+                            None => (0xFFFF, false, 0, 0, u64::MAX),
                         };
                         // A RUNNING target at delivery is the benign
                         // recheck-window class (r41v17 boots show one
@@ -861,21 +863,36 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
                         // SLEEPING target whose enqueue was refused, a
                         // dead/poisoned shape — is the anomaly class:
                         // budget only for those.
-                        if st != 0 && ww_latefire_budget_ok() {
-                            crate::pr_err!(
-                                "TIMER-WAKE-DROPPED pid={} state={:#x} on_rq={} pk={} (timer fired, wake did not stick)",
+                        // NO-HEAL (2026-12-05): a fired wake timer whose
+                        // wake did not stick on a SLEEPING target is a lost
+                        // wakeup — the sleeper now has no live waker and the
+                        // wheel entry is consumed. The budgeted pr_err named
+                        // the shape live (ubx114: pid=348 state=0x1 during
+                        // boot) but left the victim parked forever. Panic:
+                        // the timer-delivery hole must be fixed, not
+                        // survived.
+                        if st != 0 {
+                            panic!(
+                                "TIMER-WAKE-DROPPED pid={} state={:#x} on_rq={} pk={} on_cpu={} claim={} (timer fired, wake did not stick — on_cpu=0/claim=-1 names a filter-race producer, a slot-backed pair names a stale mid-pick slot)",
                                 pid,
                                 st,
                                 on_rq,
-                                pk
+                                pk,
+                                oc,
+                                cl as i64
                             );
                         }
                     }
                     crate::process::task::Task::task_put(task);
-                } else if ww_latefire_budget_ok() {
-                    WW_PIDMISS_N.fetch_add(1, Ordering::Relaxed);
-                    crate::pr_err!(
-                        "WW: WAKE-PID-MISS pid={} (timer fired but target unresolved — wake dropped)",
+                } else {
+                    // NO-HEAL (2026-12-05): the wheel consumed a fired
+                    // one-shot and the pid could not resolve — the wake is
+                    // lost. The reference never looks a pid up at fire time
+                    // (hrtimer_wakeup holds the task_struct pointer; the
+                    // exit path cancels every pending timer), so an
+                    // unresolved pid is unrepresentable. Panic.
+                    panic!(
+                        "WAKE-PID-MISS pid={} (timer fired but target unresolved — wake dropped; exit path must cancel pending timers)",
                         pid
                     );
                 }
