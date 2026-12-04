@@ -214,3 +214,28 @@ shape) under fs/ext4/mod.rs hangs the caller. The arm's shrink side
 (R108 gather/classify/rebuild over a huge extent set) and the
 post-fix interactions are the hunt surface; the repro is
 deterministic (seed 7 parks at round 2's call 199 every boot).
+
+## F4 filetrace round (2026-12-04): kernel prints die at j=22; the park
+## is state-dependent at round 2 call 0
+
+Console-write theory EXCLUDED (trace to a file still parks). New hard
+facts from the persistent-image run: the kernel's own diagnostic print
+loop (RAWSWEEP-ALIVE, every 100 jiffies in sibling boots) NEVER RUNS
+on this boot — kernel serial output stops at j=22 (FD-INSTALL /
+REAP-DIAG run=0) — while the USERSPACE fuzzer keeps issuing raw
+syscalls (400+ N-markers, park at round 2 call 0) and /tmp/fuzzout.txt
+never reaches disk (page cache never written back — writeback never
+runs).
+
+Shape: kernel-side periodic work (printk drain, the RAWSWEEP print
+loop, writeback) is dead from early boot on this configuration while
+syscall execution continues — consistent with a softirq/kworker
+delivery wedge that the RCU-tree era already associates with the SMP8
+console-reset face. The fuzzer park is a SECOND symptom, not the
+disease.
+
+Next: boot the SAME image with a shell and check /proc/timer_list +
+the softirq counters at j=200 (standard tools); walk the RAWSWEEP
+print loop's arming condition for this boot's cmdline; bisect
+softirq-delivery commits (the stack-align lane's f8c4b5e66
+softirq-in-place config is a candidate).
