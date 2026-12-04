@@ -466,18 +466,16 @@ pub fn invoke_softirq() {
         return;
     }
 
-    let overflow = if crate::interrupt::preempt::in_irq()
-        || crate::arch::hardirq_stack_in_use()
-    {
-        // Already on the hardirq stack (hardirq window or switched irq-exit
-        // path) — run inline, like the reference's
-        // CONFIG_HAVE_IRQ_EXIT_ON_IRQ_STACK arm.
-        __do_softirq()
-    } else {
-        // Task stack (or an in-place user-origin irq entry): run softirqs on
-        // the per-CPU hardirq stack.
-        do_softirq_own_stack()
-    };
+    // Run inline, like the reference's CONFIG_HAVE_IRQ_EXIT_ON_IRQ_STACK=n
+    // configuration.  The own-stack switch (do_softirq_own_stack) is
+    // KVM-timing-fragile: under KVM the first OH boot triple-faults at the
+    // first UART IRQ (29-33 boot-loop resets per round, never reaching
+    // appspawn), while TCG boots deep with the switch enabled - the switch
+    // has a race window that TCG never hits.  Re-enable only after that
+    // race is root-caused (tracked separately); until then the softirqs
+    // run on the interrupted stack, the configuration the reference ships
+    // when HAVE_IRQ_EXIT_ON_IRQ_STACK is off.
+    let overflow = __do_softirq();
 
     if overflow {
         wakeup_ksoftirqd();
@@ -503,10 +501,7 @@ pub fn softirq_pending_raw(cpu: usize) -> u32 {
 /// switch that was deleted over a ra-clobber bug; the rebuild routes
 /// through the audited call_on_stack primitive in the x86_64 arch floor
 /// (full caller-saved clobber list, INV-ARCH-TRAP-79), so the switch is
-/// back exactly as the reference defines it.
-fn do_softirq_own_stack() -> bool {
-    crate::arch::do_softirq_own_stack()
-}
+
 
 // ============================================================================
 // Query functions

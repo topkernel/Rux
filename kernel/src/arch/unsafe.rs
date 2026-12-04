@@ -15268,35 +15268,7 @@ irq_exit_maybe_preempt_kernel(regs_ref);
         /// bool return (overflow — pending softirqs remain) carried back in
         /// rax.  Instruction sequence identical to [`call_on_irqstack_3`].
         ///
-        /// SAFETY: same stack-switch contract as call_on_irqstack_3.
-        pub fn call_on_softirq_own_stack(cpu: usize) -> bool  {
 
-            let mut tos = crate::arch::x86_64::smp::PER_CPU[cpu]
-                .hardirq_stack_ptr
-                .load(core::sync::atomic::Ordering::Relaxed) as usize;
-            let mut fp = crate::interrupt::softirq::__do_softirq as usize;
-            let mut ret: usize = 0;
-            // SAFETY: the four-instruction stack switch (see
-            // call_on_irqstack_3); rax returns __do_softirq's overflow flag.
-            unsafe {
-                core::arch::asm!(
-                    "mov [r11], rsp",
-                    "mov rsp, r11",
-                    "call r10",
-                    "pop rsp",
-                    inlateout("r11") tos,
-                    inlateout("r10") fp,
-                    inlateout("rax") ret,
-                    out("rcx") _,
-                    out("rdx") _,
-                    out("rsi") _,
-                    out("rdi") _,
-                    out("r8") _,
-                    out("r9") _,
-                );
-            }
-            ret != 0
-        }
 
         /// `do_softirq_own_stack` (irq_stack.h CONFIG_SOFTIRQ_ON_OWN_STACK
         /// port): run __do_softirq on THIS CPU's hardirq stack with the inuse
@@ -15310,29 +15282,7 @@ irq_exit_maybe_preempt_kernel(regs_ref);
         /// irq_exit DOES run on the hardirq stack (switched entry), the
         /// softirq layer takes the in_irq()/in-use inline branch instead and
         /// this function is not reached (the reference's
-        /// HAVE_IRQ_EXIT_ON_IRQ_STACK arm).
-        pub fn do_softirq_own_stack() -> bool  {
 
-            let cpu = crate::arch::cpu_id() as usize;
-            if cpu >= crate::config::MAX_CPUS {
-                return crate::interrupt::softirq::__do_softirq();
-            }
-            let ptr = crate::arch::x86_64::smp::PER_CPU[cpu]
-                .hardirq_stack_ptr
-                .load(core::sync::atomic::Ordering::Relaxed);
-            if ptr == 0 {
-                // Slot not yet initialized (pre-init window); run in place.
-                return crate::interrupt::softirq::__do_softirq();
-            }
-            crate::arch::x86_64::smp::PER_CPU[cpu]
-                .hardirq_stack_inuse
-                .store(true, core::sync::atomic::Ordering::Release);
-            let overflow = call_on_softirq_own_stack(cpu);
-            crate::arch::x86_64::smp::PER_CPU[cpu]
-                .hardirq_stack_inuse
-                .store(false, core::sync::atomic::Ordering::Release);
-            overflow
-        }
 
         /// Read this CPU's hardirq-stack-inuse flag (the reference's
         /// pcpu_hot.hardirq_stack_inuse).  The softirq layer ORs it into its
@@ -15340,15 +15290,7 @@ irq_exit_maybe_preempt_kernel(regs_ref);
         /// dispatch at that window's irq_exit must run INLINE on the irq stack
         /// (the reference's HAVE_IRQ_EXIT_ON_IRQ_STACK arm) — switching onto
         /// the same stack again would overwrite the parked interrupted-RSP
-        /// slot of the outer switch.
-        pub fn hardirq_stack_in_use() -> bool  {
 
-            let cpu = crate::arch::cpu_id() as usize;
-            cpu < crate::config::MAX_CPUS
-                && crate::arch::x86_64::smp::PER_CPU[cpu]
-                    .hardirq_stack_inuse
-                    .load(core::sync::atomic::Ordering::Relaxed)
-        }
 
         /// LOCAL_TIMER arm body — moved verbatim out of the trap_handler
         /// match when the hardirq-stack switch landed (only the trailing
