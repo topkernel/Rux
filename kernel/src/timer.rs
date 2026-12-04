@@ -880,15 +880,17 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
                     // which, live.
                     if !ok {
                         // Same pinned-target adopt as above.
-                        let (st, on_rq, pk, oc, cl) = match super::timer::edges::task_borrow_from_raw(task) {
+                        let (st, on_rq, pk, oc, cl, kind, tid) = match super::timer::edges::task_borrow_from_raw(task) {
                             Some(t) => (
                                 t.state().bits(),
                                 t.sched_entity().on_rq.load(Ordering::Relaxed),
                                 t.pick_state(),
                                 t.on_cpu() as u64,
                                 t.running_on_cpu.load(Ordering::Relaxed) as i64 as u64,
+                                t.timed_sleep_kind.load(Ordering::Relaxed) as u64,
+                                t.timed_sleep_timer_id.load(Ordering::Relaxed),
                             ),
-                            None => (0xFFFF, false, 0, 0, u64::MAX),
+                            None => (0xFFFF, false, 0, 0, u64::MAX, 0, 0),
                         };
                         // A RUNNING target at delivery is the benign
                         // recheck-window class (r41v17 boots show one
@@ -908,14 +910,21 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
                         // the timer-delivery hole must be fixed, not
                         // survived.
                         if st != 0 {
+                            // kind!=0: the sleeper is a registered timed-sleep
+                            // site (the NSLPARK invariant object) — the kind
+                            // NAMES the sleep primitive whose arm/recheck
+                            // raced. kind==0: an unregistered pid-timer path
+                            // (setitimer/alarm-family) armed the wake.
                             panic!(
-                                "TIMER-WAKE-DROPPED pid={} state={:#x} on_rq={} pk={} on_cpu={} claim={} (timer fired, wake did not stick — on_cpu=0/claim=-1 names a filter-race producer, a slot-backed pair names a stale mid-pick slot)",
+                                "TIMER-WAKE-DROPPED pid={} state={:#x} on_rq={} pk={} on_cpu={} claim={} tsleep_kind={} tsleep_timer={} (on_cpu=0/claim=-1 = filter-race producer; slot-backed pair = stale mid-pick slot; kind!=0 names the sleep primitive)",
                                 pid,
                                 st,
                                 on_rq,
                                 pk,
                                 oc,
-                                cl as i64
+                                cl as i64,
+                                kind,
+                                tid
                             );
                         }
                     }
