@@ -8,7 +8,10 @@
 # compile recipe as scripts/test/probe-common.sh's leg_build_musl.
 #
 # Usage: scripts/test/mkfleet-fsfuzz.sh [size]
-#   size defaults to 512M.
+#   size defaults to 512M. Output: the protected image store
+#   (/home/william/rux-images/testimages/) — never inside run/ (the
+#   run/ cleanup passes wipe it; the image-store rule keeps images in
+#   the protected store).
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -16,7 +19,7 @@ cd "$ROOT"
 
 SIZE="${1:-512M}"
 SDK="$ROOT/toolchain/riscv64-rux-linux-musl"
-OUT_DIR="$ROOT/run/fleet/images"
+OUT_DIR="${FSFUZZ_OUT_DIR:-/home/william/rux-images/testimages}"
 IMG="$OUT_DIR/fleet-fsfuzz-rootfs.img"
 STAGING=$(mktemp -d /tmp/rux-fsfuzz.XXXXXX)
 trap 'rm -rf "$STAGING"' EXIT
