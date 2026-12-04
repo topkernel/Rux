@@ -423,14 +423,24 @@ impl WaitQueueHead {
                         // target RUNNING (or dead) is the benign
                         // already-awake race — the reference drops stale
                         // wakes the same way; the token stays spent.
+                        //
+                        // PID-0 exemption: wake_up_enqueue_opt refuses
+                        // wakes aimed at idle tasks BY DESIGN (owned by
+                        // their own idle loop, park/resume via the
+                        // exiting interrupt — rv suite test [98] rcu);
+                        // a parked idle task's state can still read
+                        // sleeping at this re-read instant. Same class
+                        // as the reference's swapper never being a ttwu
+                        // target.
+                        let pid0 = crate::process::edges::borrow_task(task).pid() == 0;
                         let st = crate::process::edges::borrow_task(task).state();
-                        if st.is_sleeping()
-                            || st.contains(crate::process::task::TaskState::STOPPED)
+                        if !pid0
+                            && (st.is_sleeping()
+                                || st.contains(crate::process::task::TaskState::STOPPED))
                         {
-                            let pid = crate::process::edges::borrow_task(task).pid();
                             panic!(
                                 "WQ-WAKE-REFUSED-SLEEPING: wake_up_process refused a sleeping target, pid={} state={:#x} (lost wake — the refusing guard is the bug)",
-                                pid,
+                                crate::process::edges::borrow_task(task).pid(),
                                 st.bits()
                             );
                         }
@@ -469,11 +479,19 @@ impl WaitQueueHead {
                     // task is proven live (it survived the staleness
                     // screen above and R12-1's lock-hold liveness proof).
                     let st = crate::process::edges::borrow_task(task).state();
-                    if st.is_sleeping() || st.contains(crate::process::task::TaskState::STOPPED) {
-                        let pid = crate::process::edges::borrow_task(task).pid();
+                    // PID-0 exemption: wakes aimed at idle tasks are
+                    // refused by design (owned by their own idle loop —
+                    // see the W1 arm above), so a spent token on a
+                    // parked idle task is the same benign refusal class,
+                    // not a lost wake.
+                    let pid0 = crate::process::edges::borrow_task(task).pid() == 0;
+                    if !pid0
+                        && (st.is_sleeping()
+                            || st.contains(crate::process::task::TaskState::STOPPED))
+                    {
                         panic!(
                             "WQ-SPENT-TOKEN-SLEEPING: woken-flagged entry with sleeping task, pid={} state={:#x} (wake consumed without delivery — fix the producer, do not re-issue)",
-                            pid,
+                            crate::process::edges::borrow_task(task).pid(),
                             st.bits()
                         );
                     }
