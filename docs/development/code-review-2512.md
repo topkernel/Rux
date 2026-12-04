@@ -284,3 +284,53 @@ findings dropped to run/stress24/findings.log. Round 1 triage:
   signatures: mkfifo-on-ext4 stalls x5, klogd "ext4 write error" x5,
   one sleep stall. Quiet-host mk#2 pending before these count as
   kernel findings.
+
+## P0-U2 (open): x86_64 SMP8 boot crashes — preempt count corrupted by a
+## stale retired-slot writer (post dualslot-elim)
+
+The unified boot (q35 kvm 8cpu 8G, current main) brings APs 1-8 up,
+then dies at D-Bus start in a boot-crash loop (5+ KERNPANICs, 593
+failed units, PREEMPT-UNDERFLOW storm):
+
+```
+PREEMPT-UNDERFLOW pid=154 count_was=81e07892 sub=1
+  at sync/spinlock.rs:335 (unlock_irqretain -> preempt_enable)
+KERNPANIC pfault rip=0xffffffff80593211
+  = alloc::collections::btree::search::find_key_index<KthreadInfo>
+SCHEDULE-ATOMIC (reference __schedule_bug parity)
+```
+
+count_was 0x81e07892 is the HIGH HALF of a heap pointer
+(0xffffffd6_81e07892 shape): something wrote a 64-bit pointer at a
+4-mod-8 offset over the Task's preempt word — or at the coordinates
+of the RETIRED arch identity slot. dualslot-elim retired the x86 arch
+slot into reserved padding and re-pointed consumers; the SMP1/2 boots
+survive because the corrupted field only collides on the AP per-cpu
+path (AP entry asm / per-cpu init) that SMP8 exercises. Boot-crash
+loop confirmed: the log carries 5+ iPXE restart rounds.
+
+Next: grep the x86 asm + per-cpu init for the RETIRED arch-slot offset
+constants (the dualslot-elim commit names the field), verify no stale
+writer remains on the AP path; check the Task field adjacency
+(preempt vs the retired slot) for an overlapping write; boot SMP2 vs
+SMP8 A/B to pin the CPU-count dependence.
+
+## P0-U2 sharpened (2026-12-03): the corrupting value IS a pointer into
+## PREEMPT_WORDS itself
+
+0xffffffff81e07892 resolves INSIDE PREEMPT_WORDS (base
+0xffffffff81e07740; +0x152 = row 5 + 18) — the writer stored a
+pointer INTO the preempt-words array into a row's cnt word, not a
+foreign struct pointer. IRQ_PAIR_TASK (the adjacent suspect) is
+bounds-guarded and leakhunt-gated — exonerated. The underflow clamp
+worked (cnt restored to 0, the print fired); the boot-loop crash is
+the same writer corrupting BTreeMap nodes elsewhere — a stale/garbage
+base pointer whose value lands in the per-CPU .bss range, i.e. the
+post-dualslot stale-pointer family, not a preempt-subsystem bug.
+
+The x86 SMP8 trigger remains CPU-count specific while SMP1/2 boot
+clean. Next: boot SMP2 vs SMP4 vs SMP8 on the current tree to pin the
+CPU-count threshold, dump the parked vcpu register state at the
+KERNPANIC (HMP), and walk the dualslot-elim x86 diffs
+(51cf2373f/96dbf9936) for per-cpu or slot writes whose index can
+exceed the online count.

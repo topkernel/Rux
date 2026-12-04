@@ -217,9 +217,9 @@ main() {
             timeout --signal=TERM --kill-after=30 "$TIMEOUT_SECS" \
                 qemu-system-x86_64 \
                 -M q35 \
-                -accel tcg,thread=single \
-                -m 2G \
-                -smp 4 \
+                -accel kvm \
+                -m 8G \
+                -smp 8 \
                 -nographic \
                 -drive file=${ROOTFS_IMG:-test/rootfs.img},if=none,id=rootfs,format=raw \
                 -device virtio-blk-pci,disable-legacy=on,drive=rootfs \

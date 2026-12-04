@@ -17,7 +17,7 @@
 # Usage: test/pstore-x86-smoke.sh [bzImage] [logfile]
 # Env:   BOOT_DELAY (default 25), TIMEOUT (default 420)
 #
-# -m 2G, not 1G: the x86 layout's kernel heap starts at the 1 GiB mark,
+# -m 8G, not 1G: the x86 layout's kernel heap starts at the 1 GiB mark,
 # so a 1 GiB guest panics during early boot (ALLOCTHROW at main.rs:277,
 # the same failure pbench_boot.py documents for --mem 1G). TIMEOUT 420
 # (was 300): two boots (panic + reboot + read-back) under a loaded host

@@ -20,7 +20,7 @@ Verdict lines:
   MONOSTAT RESULT: PASS ...     (from the in-guest probe)
 rc 0 = both PASS, 1 = FAIL, 3 = timeout/panic.
 
-Usage: monostat_boot.py [--accel kvm] [--smp 2] [--mem 1G]
+Usage: monostat_boot.py [--accel kvm] [--smp 8] [--mem 1G]
                         [--kernel PATH] [--pause 10] [--duration 60]
 """
 import argparse

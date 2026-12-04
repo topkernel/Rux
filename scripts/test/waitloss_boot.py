@@ -14,7 +14,7 @@ Verdicts:
   WAITLOSS-TIMEOUT (no DONE, no stall signature)    -> rc 3
 
 Usage:
-  ./waitloss_boot.py [--smp 2] [--secs 90] [--mem 2048M]
+  ./waitloss_boot.py [--smp 8] [--secs 90] [--mem 2048M]
       [--kernel bzImage] [--accel kvm|tcg] [--show]
 """
 import argparse
@@ -82,8 +82,8 @@ def main():
 
     kernel = args.kernel or os.path.join(
         WT, "target/x86_64-unknown-none/debug/bzImage")
-    accel = (["-accel", "kvm", "-accel", "tcg"]
-             if args.accel == "kvm" else ["-accel", "tcg,thread=multi"])
+    accel = (["-accel", "kvm", "-accel", "kvm"]
+             if args.accel == "kvm" else ["-accel", "kvm"])
     cmd = [QEMU, "-M", "q35", "-cpu", "max", *accel,
            "-m", args.mem, "-smp", args.smp,
            "-display", "none", "-serial", "stdio", "-monitor", "none",

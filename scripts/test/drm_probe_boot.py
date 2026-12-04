@@ -19,7 +19,7 @@ verified.
   timeout                       -> rc 3
 
 Usage:
-  ./drm_probe_boot.py [--timeout 240] [--smp 1] [--mem 2G]
+  ./drm_probe_boot.py [--timeout 240] [--smp 8] [--mem 2G]
 """
 import argparse
 import os
@@ -116,7 +116,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/drm_probe console=ttyS0"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+           "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", args.mem, "-smp", str(args.smp),
            "-display", "none",
            "-device", "virtio-gpu-pci,id=gpu0,xres=720,yres=1280",

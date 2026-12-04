@@ -13,7 +13,7 @@ Verdict discipline (exitwalk_boot.py family):
   timeout (no PASS line)                -> rc 3
 
 Usage:
-  ./subreap_boot.py [--smp 2] [--secs 30] [--mem 512M]
+  ./subreap_boot.py [--smp 8] [--secs 30] [--mem 512M]
       [--kernel bzImage] [--accel kvm|tcg] [--show]
 """
 import argparse
@@ -83,8 +83,8 @@ def main():
     img = os.path.join(WT, "work", "subreap_churn-x86.img")
     build_image(img, binp, "subreap_churn")
 
-    accel = ["-accel", "kvm", "-accel", "tcg"] if args.accel == "kvm" else \
-        ["-accel", "tcg,thread=multi"]
+    accel = ["-accel", "kvm", "-accel", "kvm"] if args.accel == "kvm" else \
+        ["-accel", "kvm"]
     cmd = [QEMU, "-M", "q35", *accel,
            "-cpu", "max", "-m", args.mem, "-smp", args.smp,
            "-display", "none", "-serial", "stdio", "-monitor", "none",
