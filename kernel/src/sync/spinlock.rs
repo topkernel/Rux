@@ -838,13 +838,21 @@ impl RawSpinlock {
         // the holder the word names. A double unlock, a foreign unlock,
         // or a corrupted word all land here instead of silently
         // corrupting someone else's section.
-        debug_assert!(
-            self.locked.load(Ordering::Relaxed) == Self::held_word(),
-            "spinlock released by non-holder: lock={:#x} word={:#x} cpu={}",
-            (&self.locked as *const _ as usize),
-            self.locked.load(Ordering::Relaxed),
-            crate::arch::cpu_id(),
-        );
+        // Releaser identity (2026-12-05, the cross-cpu release captures):
+        // the foreign unlock name must include WHO is unlocking — the
+        // unlock call site is the productive half of the bug report (the
+        // word names the holder's cpu; this names the mismatched unlock
+        // site, so the code review starts at the right function).
+        let rel_ra = crate::sync::edges::caller_return_address();
+        if self.locked.load(Ordering::Relaxed) != Self::held_word() {
+            panic!(
+                "spinlock released by non-holder: lock={:#x} word={:#x} cpu={} unlock_site={:#x}",
+                (&self.locked as *const _ as usize),
+                self.locked.load(Ordering::Relaxed),
+                crate::arch::cpu_id(),
+                rel_ra
+            );
+        }
         // RT-plan R1 completion: pair of the acquire-side bump (see lock).
         // Sub BEFORE the store: the glib-mutex ORDER FIX discipline (preempt
         // sub precedes the unlock store) — the grq-10ns capture convicted
