@@ -483,3 +483,22 @@ carries the USER flag on a kernel range, clear it, then arm SMAP
 at arch_init after the fix. Verification: the WARNING disappears,
 live CR4 bit 21 = 1, and the full Ubuntu boot passes udevd (SMAP on
 exercises every uaccess STAC window).
+
+## P0-U5 VERIFIED + two new later-stage panics (2026-12-04)
+
+P0-U5 FIXED: the kernel/user table-link split (new_table drops US;
+new_table_user for user-mm links) + late SMAP arming in smap_report.
+Verified on SMP2 Ubuntu: live CR4 bit 21 = 1 (0x350620), the
+NOT-armed warning is gone, 117 OK units (the boot reaches deep into
+systemd with SMAP enforcing — zero SMAP violations during boot).
+
+Two NEW later-stage panics the deeper boot exposed (next round):
+- SEED-ALLOC-BAD-POP pfn=2616472 from order=3 (want 0): the allocator
+  popped a page from the WRONG order freelist (refcount=1) — an
+  order-tracking bug in the seed allocator's pop path.
+- KERNPANIC pfault addr=0x1f08 / 0x1f80 after "Freezing execution."
+  (systemd freeze stage) — NULL+0x1f08 dereferences, same region,
+  likely the first corruption's follow-on.
+
+dev-mqueue.mount keeps failing (the mount_setattr -22 family) — also
+queued.
