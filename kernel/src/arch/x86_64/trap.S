@@ -901,8 +901,12 @@ PARANOID_STUB 18
 /* ============================================================================
  * Double fault (#DF, vector 8) — IST1
  *
- * The kernel is unrecoverable here: no pt_regs, no unwinding, no locks.
- * The IST switch gave us a fresh 16K stack; just raw-print and halt.
+ * Build the faulting context's pt_regs on IST1, the reference's idtentry
+ * shape (PUSH_AND_CLEAR_REGS over the CPU-pushed frame).  #DF pushes an
+ * error code, which lands in the pt_regs->orig_ax slot by itself — only
+ * the vectors WITHOUT an error code pad that slot with -1.  The GPRs are
+ * still live on entry — nothing may run before they are pushed, or the
+ * dump prints its own registers instead of the fault's.
  * x86_double_fault_dump must not take locks or allocate (it uses the
  * same raw serial path as the dfx taskdump helpers).
  * ============================================================================
@@ -911,6 +915,22 @@ PARANOID_STUB 18
 .hidden stub_8
 stub_8:
     cld                          /* R70: same DF discipline as TRAP_STUB */
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rax
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %rdi              /* arg0: regs */
     call x86_double_fault_dump
 1:  cli
     hlt

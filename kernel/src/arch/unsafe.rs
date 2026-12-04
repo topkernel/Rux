@@ -12999,15 +12999,13 @@ pub mod x86_64 {
         /// Double-fault dump (IST1 stub target).  Raw serial only: no
         /// allocation, no printk machinery — the kernel state is unrecoverable.
         ///
-        /// Reports the faulting frame the processor pushed on the IST1
-        /// stack (error code, RIP, CS, RFLAGS, RSP, SS) and the general
-        /// registers as the fault left them — `stub_8` runs `cld` and the
-        /// call, nothing else. The reference's `exc_double_fault` dies
-        /// with `show_regs`; the one-line marker named nothing but the IST
-        /// stack, so five simultaneous double faults read as five identical
-        /// lines (the OH boots c6/f7/p3).
+        /// Reports the faulting context through the pt_regs `stub_8` built
+        /// on the IST1 stack (the reference's idtentry shape: the CPU frame
+        /// plus every general register as the fault left them), with CR2
+        /// and CR3 read here.  The reference's `exc_double_fault` dies
+        /// with `show_regs`.
         #[no_mangle]
-        pub extern "C" fn x86_double_fault_dump()  {
+        pub extern "C" fn x86_double_fault_dump(regs: *const PtRegs)  {
 
             use crate::debug::taskdump::{taskdump_dec, taskdump_hex, taskdump_raw_line};
 
@@ -13017,44 +13015,53 @@ pub mod x86_64 {
                 taskdump_hex(v);
             }
 
-            // The frame the processor pushed on IST1 sits behind the call's
-            // return address: error code, RIP, CS, RFLAGS, RSP, SS. It is
-            // read first — the printers below push their frames below it,
-            // never into it.
-            let (sp, error, rip, cs, rflags, rsp, ss);
-            let (rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15, rbx, rbp, cr2, cr3);
-            // SAFETY: register, control-register and IST-frame reads only.
-            unsafe {
-                core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
-                let frame = |off: u64| core::ptr::read_volatile((sp + off) as *const u64);
-                (error, rip, cs, rflags, rsp, ss) =
-                    (frame(8), frame(16), frame(24), frame(32), frame(40), frame(48));
-                // Every general register as an explicit output of one empty
-                // asm block: the body does not touch them, so each variable
-                // receives the fault-time value, and no register is used as
-                // scratch before the others are read.
-                core::arch::asm!(
-                    "/* faulting registers */",
-                    out("rax") rax, out("rcx") rcx, out("rdx") rdx, out("rsi") rsi, out("rdi") rdi,
-                    out("r8") r8, out("r9") r9, out("r10") r10, out("r11") r11,
-                    out("r12") r12, out("r13") r13, out("r14") r14, out("r15") r15,
-                    options(nomem, nostack, preserves_flags)
-                );
-                // rbx is reserved by LLVM and rbp may be the frame pointer:
-                // neither can be an explicit operand. Both are read into
-                // ordinary outputs after the block above, so the scratch
-                // register an output may pick is already saved.
-                core::arch::asm!("mov {}, rbx", out(reg) rbx, options(nomem, nostack, preserves_flags));
-                core::arch::asm!("mov {}, rbp", out(reg) rbp, options(nomem, nostack, preserves_flags));
+            // SAFETY: stub_8 passes the pt_regs it just built on IST1.
+            let regs = unsafe { &*regs };
+            let sp = regs as *const PtRegs as u64;
+            let error = regs.orig_rax;
+            let rip = regs.rip;
+            let cs = regs.cs;
+            let rflags = regs.rflags;
+            let rsp = regs.rsp;
+            let ss = regs.ss;
+            let rax = regs.rax;
+            let rcx = regs.rcx;
+            let rdx = regs.rdx;
+            let rsi = regs.rsi;
+            let rdi = regs.rdi;
+            let r8 = regs.r8;
+            let r9 = regs.r9;
+            let r10 = regs.r10;
+            let r11 = regs.r11;
+            let r12 = regs.r12;
+            let r13 = regs.r13;
+            let r14 = regs.r14;
+            let r15 = regs.r15;
+            let rbx = regs.rbx;
+            let rbp = regs.rbp;
+            // SAFETY: control-register reads only.
+            let (cr2, cr3) = unsafe {
+                let cr2: u64;
+                let cr3: u64;
                 core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
                 core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-            }
+                (cr2, cr3)
+            };
 
-            taskdump_raw_line(b"\ntrap: DOUBLE FAULT (#8) on IST1, rsp=");
-            taskdump_dec(sp);
+            taskdump_raw_line(b"\ntrap: DOUBLE FAULT (#8) on IST1, regs=");
+            taskdump_hex(sp);
             taskdump_raw_line(b"\nDF: error=");
             taskdump_hex(error);
             field(b" rip=", rip);
+            taskdump_raw_line(b" (");
+            if let Some((name, base, _size)) = crate::debug::ksyms::lookup(rip) {
+                taskdump_raw_line(name.as_bytes());
+                taskdump_raw_line(b"+0x");
+                taskdump_hex(rip - base);
+            } else {
+                taskdump_raw_line(b"?");
+            }
+            taskdump_raw_line(b")");
             field(b" cs=", cs);
             field(b" rflags=", rflags);
             field(b" rsp=", rsp);
@@ -13131,6 +13138,30 @@ pub mod x86_64 {
                     // task's stack - reads fault-safe via __ex_table).
                     taskdump_raw_line(b"Overflowed chain (from the #DF frame):\n");
                     crate::debug::hardlockup::print_frame_chain(rbp);
+                    // The frame-pointer chain stops at an interrupt frame,
+                    // so a task interrupted deep inside the kernel shows
+                    // only the interrupt's own frames.  Print the raw stack
+                    // as well (the reference oops's `Stack:` dump): every
+                    // kernel-text word from the faulting rsp up to the
+                    // stack top, symbolized.
+                    taskdump_raw_line(b"Stack (kernel-text words, rsp to the stack top):\n");
+                    let top = bottom + crate::config::KERNEL_STACK_SIZE as u64;
+                    let mut shown = 0;
+                    let mut a = rsp & !7;
+                    while a + 8 <= top && shown < 200 {
+                        let v = crate::debug::forensics_edges::diag_read_qword(a as usize);
+                        if let Some((name, base, _size)) = crate::debug::ksyms::lookup(v) {
+                            taskdump_raw_line(b" [");
+                            taskdump_hex(a);
+                            taskdump_raw_line(b"] ");
+                            taskdump_raw_line(name.as_bytes());
+                            taskdump_raw_line(b"+0x");
+                            taskdump_hex(v.wrapping_sub(base));
+                            taskdump_raw_line(b"\n");
+                            shown += 1;
+                        }
+                        a += 8;
+                    }
                     taskdump_raw_line(b"\n");
                 }
                 // Kill the overflowing task from the safe IST1 context and
