@@ -1302,24 +1302,25 @@ fn fill_page_cache_batch(
 ) {
     const MAX_BATCH: usize = MAX_BATCH_DRAIN; // requests per sleep/wake cycle
 
-    // Stack-depth fix (leg-16 KSTACK-HW attribution, resize2fs chain):
-    // `core::array::from_fn` in the DEBUG build materialises the array
-    // through try_from_fn's NeverShortCircuit/erased wrapper layers —
-    // several full copies of the [IoCompletion; 128] batch alive at once,
-    // a measured ~80KB kernel-stack span (the deepest chain in the boot,
-    // the reason KERNEL_STACK_SIZE is 128KB, and ~358MB of heap at the
-    // launcher floor). The inline-const repeat constructs each element
-    // in place: no intermediate array copies. Same values, one codegen
-    // change; verified by the KSTACK-HW probe on the next roll.
-    let mut completions: [IoCompletion; MAX_BATCH] =
-        [const { IoCompletion::new() }; MAX_BATCH];
-    let mut bh_ptrs = [core::ptr::null_mut::<bio::BufferHead>(); MAX_BATCH];
+    // The batch arrays live on the HEAP.  On the stack they were 12 KiB
+    // (8 KiB of completions alone): with kernel stacks at the reference's
+    // 16 KiB THREAD_SIZE, `execve` → this read path overflowed by 232
+    // bytes (OH boot, 2026-12-05; the earlier from_fn → inline-const
+    // change only removed the debug-build copies, the array itself
+    // stayed on the stack).  One batch fill is 128 block requests against
+    // up to half a megabyte of page cache, so five small allocations per
+    // call are noise.  The completions are built element by element on
+    // the heap (no Clone, and no array temporary on the stack).
+    let mut completions: alloc::vec::Vec<IoCompletion> =
+        (0..MAX_BATCH).map(|_| IoCompletion::new()).collect();
+    let mut bh_ptrs: alloc::vec::Vec<*mut bio::BufferHead> =
+        alloc::vec![core::ptr::null_mut(); MAX_BATCH];
     // Per submitted request: first file page index, first physical block,
     // and block count (skipped/sparse pages must not shift insert indices —
     // review EXT4-H6 discipline).
-    let mut ra_idx: [u64; MAX_BATCH] = [0; MAX_BATCH];
-    let mut ra_blk: [u64; MAX_BATCH] = [0; MAX_BATCH];
-    let mut ra_len: [u32; MAX_BATCH] = [0; MAX_BATCH];
+    let mut ra_idx: alloc::vec::Vec<u64> = alloc::vec![0; MAX_BATCH];
+    let mut ra_blk: alloc::vec::Vec<u64> = alloc::vec![0; MAX_BATCH];
+    let mut ra_len: alloc::vec::Vec<u32> = alloc::vec![0; MAX_BATCH];
     let mut count = 0usize;
     let mut blocks_in_batch: u64 = 0;
 
