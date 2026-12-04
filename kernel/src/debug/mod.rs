@@ -112,6 +112,7 @@ pub mod filerd;
 /// table is emitted from the source tree at compile time (build.rs
 /// emit_dyndbg_sites), the control file arms sites at run time, and
 /// release builds compile the table out; see debug/dyndbg.rs.
+#[cfg(debug_assertions)]
 pub mod dyndbg;
 /// pstore-lite: the last panic's record in reserved RAM, re-exposed as
 /// /sys/fs/pstore/console-ramoops-0 after the reboot (Tranche 5); see
@@ -225,6 +226,13 @@ pub fn init() {
     // debug/ruxdbg/bugdrill — inert at boot.
     #[cfg(feature = "debug-active")]
     bugdrill::register();
+
+    // Dynamic-debug control file (debug builds; the pr_debug! macro and
+    // this module both compile out of release): /sys/kernel/debug/
+    // dynamic_debug/control — read lists the sites, write applies
+    // queries (file/line/format selectors + [+-=]p flags; func rejected).
+    #[cfg(debug_assertions)]
+    dyndbg::register();
 
     // aarch64 bring-up probe (dfx-aa64-uaccess-selftest): exercise the
     // uaccess exception-table fault containment with a poisoned user

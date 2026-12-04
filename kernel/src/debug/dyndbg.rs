@@ -106,6 +106,42 @@ fn resolve(file: &str, line: u32) -> i32 {
     -1
 }
 
+/// Register the debugfs control surface:
+/// /sys/kernel/debug/dynamic_debug/control — the reference's
+/// dynamic_debug.c file (mode 0644). Read = the full site listing
+/// (`render_control`); write = one query per line (`apply_query`),
+/// selectors then the flags op, `func` queries rejected with EINVAL.
+/// Debug builds only — the module compiles out of release.
+pub fn register() {
+    use crate::fs::debugfs;
+    if !debugfs::create_dir("/dynamic_debug") {
+        crate::pr_warn!("dyndbg: could not create the debugfs dir — control file absent");
+        return;
+    }
+    debugfs::create_file(
+        "/dynamic_debug/control",
+        0o644,
+        || render_control(),
+        Some(|buf: &[u8]| {
+            // One query per line; the first failure wins (the reference
+            // applies each written query and reports the last error).
+            let text = core::str::from_utf8(buf).unwrap_or("");
+            let mut rc = 0;
+            for line in text.split('\n') {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let r = apply_query(line);
+                if r < 0 {
+                    rc = r;
+                }
+            }
+            rc
+        }),
+    );
+}
+
 /// Render the control file's listing, the reference's shape:
 ///
 /// ```text
