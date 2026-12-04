@@ -120,7 +120,42 @@ fn strace1_line(nr: u32, args: &SyscallArgs, result: i64) {
         34 => Some(("rt_sigprocmask", None)),
         13 => Some(("rt_sigaction", None)),
         135 => Some(("rt_sigprocmask", None)), // legacy sigprocmask
-        431 => Some(("clone3", None)),        // modern spawn path
+        435 => Some(("clone3", None)),        // modern spawn path (431 is fsconfig)
+        // mount / namespace family: systemd's per-service sandbox
+        // (ProtectSystem=, StateDirectory=, PrivateDevices= ...) is assembled
+        // by PID 1's forked child with these calls right before execve; a
+        // refusal here is what the 226/NAMESPACE and 238/STATE_DIRECTORY
+        // exits are made of, and none of them was traceable before.
+        // (generic-domain numbers: x86_64 native 165/166/161/155/272/308
+        // arrive here as 40/39/51/41/97/268 via x86_compat::translate.)
+        40 => Some(("mount", Some(1))),          // (source, TARGET, fstype, flags, data)
+        39 => Some(("umount2", Some(0))),
+        51 => Some(("chroot", Some(0))),
+        41 => Some(("pivot_root", Some(0))),
+        97 => Some(("unshare", None)),
+        268 => Some(("setns", None)),
+        428 => Some(("open_tree", Some(1))),
+        429 => Some(("move_mount", Some(0))),
+        430 => Some(("fsopen", Some(0))),
+        431 => Some(("fsconfig", None)),
+        432 => Some(("fsmount", None)),
+        433 => Some(("fspick", Some(1))),
+        437 => Some(("openat2", Some(1))),
+        442 => Some(("mount_setattr", None)),
+        436 => Some(("close_range", None)),
+        // directory-setup family (the sandbox child's StateDirectory= /
+        // RuntimeDirectory= assembly: mkdirat, fchownat, fchmodat, statx,
+        // open, readlinkat, execve). Path-taking ones decode the path.
+        34 => Some(("mkdirat", Some(1))),
+        54 => Some(("fchownat", Some(1))),
+        53 => Some(("fchmodat", Some(1))),
+        452 => Some(("fchmodat2", Some(1))),
+        291 => Some(("statx", Some(1))),
+        38 => Some(("renameat", Some(1))),
+        221 => Some(("execve", Some(0))),
+        61 => Some(("getdents64", None)),
+        17 => Some(("getcwd", None)),
+        49 => Some(("chdir", Some(0))),
         // socket family (netlink-EFAULT hunt 2026-12-01: systemd's
         // earliest netlink ops report EFAULT — name the failing call).
         25 => Some(("fcntl", None)),          // BOTH domains covered: the
@@ -146,7 +181,6 @@ fn strace1_line(nr: u32, args: &SyscallArgs, result: i64) {
         208 => Some(("setsockopt", None)),
         209 => Some(("getsockopt", None)),
         210 => Some(("shutdown", None)),
-        437 => Some(("clock_nanosleep", None)),
         230 => Some(("clock_nanosleep", None)),
         _ => None,
     };
@@ -159,18 +193,33 @@ fn strace1_line(nr: u32, args: &SyscallArgs, result: i64) {
     match path_arg {
         Some(i) => {
             let mut buf = [0u8; 128];
-            let shown = match crate::arch::uaccess::strncpy_from_user(
-                args[i] as *const u8, buf.len(), &mut buf,
-            ) {
-                Ok(s) => core::str::from_utf8(s).unwrap_or("<non-utf8>"),
-                Err(_) => "<efault>",
+            // "dirfd" only names a directory fd for the *at family; for the
+            // mount family args[0] is the source path / tree fd instead.
+            let at_family = matches!(name, "openat" | "openat2" | "open_tree" | "fspick" | "faccessat" | "readlinkat" | "fstatat" | "mkdirat" | "fchownat" | "fchmodat" | "fchmodat2" | "statx" | "renameat");
+            let shown = if args[i] == 0 {
+                "<NULL>"
+            } else {
+                match crate::arch::uaccess::strncpy_from_user(
+                    args[i] as *const u8, buf.len(), &mut buf,
+                ) {
+                    Ok(s) => core::str::from_utf8(s).unwrap_or("<non-utf8>"),
+                    Err(_) => "<efault>",
+                }
             };
             line.push_str(&alloc::format!("\"{}\"", shown));
-            if i > 0 {
+            if i > 0 && at_family {
                 line.push_str(&alloc::format!(", dirfd={}", args[0]));
             }
-            if name == "openat" {
+            if name == "openat" || name == "openat2" || name == "open_tree" {
                 line.push_str(&alloc::format!(", flags={:#x}", args[2]));
+            }
+            match name {
+                "mkdirat" => line.push_str(&alloc::format!(", mode={:#o}", args[2])),
+                "fchownat" => line.push_str(&alloc::format!(", uid={}, gid={}, flags={:#x}", args[2] as i64, args[3] as i64, args[4])),
+                "fchmodat" => line.push_str(&alloc::format!(", mode={:#o}", args[2])),
+                "fchmodat2" => line.push_str(&alloc::format!(", mode={:#o}, flags={:#x}", args[2], args[3])),
+                "statx" => line.push_str(&alloc::format!(", flags={:#x}, mask={:#x}", args[2], args[3])),
+                _ => {}
             }
         }
         None => match name {
@@ -186,6 +235,53 @@ fn strace1_line(nr: u32, args: &SyscallArgs, result: i64) {
                 "fd={} count={:#x}{}", args[0] as i64, args[2],
                 if name == "pread64" { alloc::format!(", off={:#x}", args[3]) } else { alloc::string::String::new() }
             )),
+            "fsopen" => line.push_str(&alloc::format!("flags={:#x}", args[1])),
+            "mount" | "move_mount" => {
+                // The remaining string arguments, decoded: mount's source
+                // and fstype, move_mount's source path. A NULL pointer is
+                // legal (mount(NULL, target, ...)) and printed as such.
+                let pairs: &[(usize, &str)] = if name == "mount" { &[(0, "src"), (2, "type")] } else { &[(0, "src")] };
+                for &(idx, label) in pairs {
+                    if args[idx] == 0 {
+                        line.push_str(&alloc::format!(", {}=NULL", label));
+                        continue;
+                    }
+                    let mut b2 = [0u8; 64];
+                    match crate::arch::uaccess::strncpy_from_user(args[idx] as *const u8, b2.len(), &mut b2) {
+                        Ok(sv) => line.push_str(&alloc::format!(", {}={:?}", label, core::str::from_utf8(sv).unwrap_or("<non-utf8>"))),
+                        Err(_) => line.push_str(&alloc::format!(", {}=EFAULT", label)),
+                    }
+                }
+                if name == "mount" {
+                    line.push_str(&alloc::format!(", flags={:#x}", args[3]));
+                } else {
+                    line.push_str(&alloc::format!(", flags={:#x}", args[5]));
+                }
+            }
+            "fsconfig" => {
+                // (fs_fd, cmd, key, value, aux)
+                let mut k = [0u8; 48];
+                let mut v = [0u8; 48];
+                let ks = if args[2] != 0 {
+                    crate::arch::uaccess::strncpy_from_user(args[2] as *const u8, k.len(), &mut k)
+                        .map(|sv| alloc::string::String::from(core::str::from_utf8(sv).unwrap_or("<non-utf8>")))
+                        .unwrap_or_else(|_| alloc::string::String::from("EFAULT"))
+                } else { alloc::string::String::from("NULL") };
+                let vs = if args[3] != 0 {
+                    crate::arch::uaccess::strncpy_from_user(args[3] as *const u8, v.len(), &mut v)
+                        .map(|sv| alloc::string::String::from(core::str::from_utf8(sv).unwrap_or("<non-utf8>")))
+                        .unwrap_or_else(|_| alloc::string::String::from("EFAULT"))
+                } else { alloc::string::String::from("0") };
+                line.push_str(&alloc::format!("cmd={} key={:?} value={:?} aux={:#x}", args[1] as u32, ks, vs, args[4]));
+            }
+            "mount_setattr" | "unshare" | "setns" => line.push_str(&alloc::format!(
+                "{:#x}, {:#x}, {:#x}, {:#x}",
+                args[0], args[1], args[2], args[3]
+            )),
+            "umount2" | "chroot" | "pivot_root" => line.push_str(&alloc::format!(", flags={:#x}", args[1])),
+            "fchownat" => line.push_str(&alloc::format!(", uid={}, gid={}, flags={:#x}", args[2] as i64, args[3] as i64, args[4])),
+            "fchmodat" | "fchmodat2" => line.push_str(&alloc::format!(", mode={:#o}, flags={:#x}", args[2], args[3])),
+            "mkdirat" => line.push_str(&alloc::format!(", mode={:#o}", args[2])),
             _ => line.push_str(&alloc::format!(
                 "{}{}", args[0] as i64,
                 if name == "write" || name == "lseek" || name == "fstat" || name == "close" {
@@ -199,6 +295,14 @@ fn strace1_line(nr: u32, args: &SyscallArgs, result: i64) {
         },
     }
     line.push_str(&alloc::format!(") = {}", result));
+    // Non-PID-1 callers (the mount/namespace family) carry their pid and
+    // comm so the line can be attributed to the forked sandbox child.
+    if crate::process::current_pid() != 1 {
+        let comm = crate::sched::current()
+            .map(|t| t.comm_str().into_owned())
+            .unwrap_or_default();
+        line.push_str(&alloc::format!(" [pid={} {}]", crate::process::current_pid(), comm));
+    }
     crate::pr_warn!("{}", line);
 }
 
@@ -1101,8 +1205,34 @@ fn syscall_handler_inner(regs: &mut PtRegs) {
     // musl ld.so's "Error loading shared library" carries no errno — this
     // turns that into "which step failed" (search-open, fstat, mmap,
     // header read).
+    // The mount / namespace family is traced for EVERY caller: PID 1 forks
+    // a child that assembles each service's sandbox (StateDirectory=,
+    // ProtectSystem=, PrivateDevices= ...) with these calls and _exit()s
+    // with 226/NAMESPACE or 238/STATE_DIRECTORY on the first refusal —
+    // a non-PID-1 process whose last calls were invisible to the PID-1
+    // filter. Cold path: a few dozen calls per service start.
+    let ns_family = matches!(
+        syscall_no,
+        40 | 39 | 51 | 41 | 97 | 268 | 428 | 429 | 430 | 431 | 432 | 433 | 437 | 442 | 436
+    );
+    // Every syscall of PID 1's short-lived spawn children (comm truncated
+    // to "x-daemon" / "sd-xxxxxx": the forked child that assembles a
+    // service's sandbox and execs it, or _exit()s with a 2xx status
+    // before exec). Their last calls are what the 226/238 exits are made
+    // of. Matched on comm so no pid bookkeeping is needed.
+    let dir_family = matches!(
+        syscall_no,
+        34 | 54 | 53 | 452 | 291 | 38 | 221 | 61 | 17 | 49
+    );
+    let spawn_child = crate::sched::current()
+        .map(|t| {
+            let c = t.comm();
+            let n = c.iter().position(|&b| b == 0).unwrap_or(c.len());
+            c.starts_with(b"sd-") || (n >= 8 && &c[1..8] == b"-daemon")
+        })
+        .unwrap_or(false);
     if crate::trace::EVENT_STRACE1.armed()
-        && crate::process::current_pid() == 1
+        && (crate::process::current_pid() == 1 || ns_family || dir_family && spawn_child)
     {
         strace1_line(syscall_no as u32, &args, result);
     }
