@@ -360,3 +360,34 @@ finding above is re-baselined against THIS tree:
 
 The stress24 runner rotates fsfuzz -> monkey x1 -> x86 Ubuntu at one
 QEMU at a time (user directive 12-04) and re-files findings per cycle.
+
+## P0-U3 (open): the console/tty write path spins forever in core::fmt
+## integer formatting — the F4 park's true face (2026-12-04)
+
+The sysrq-l NMI backtrace (standard tool, landed f5be6193f) captured
+the parked fuzzer live — CPU1, pid=1, on_cpu=1, idle=false:
+
+```
+CPU1: pid=1 state=0x0 on_cpu=1 idle=false
+  sp=0xffffffd602838840 text:
+    0xffffffff8046d198  core::fmt Display::fmt (log crate ctx)
+    0xffffffff80584a30  core::fmt::num::imp Display for i32::fmt
+    0xffffffff8046d234  core::fmt Display::fmt
+    0xffffffff805862b2  core::fmt::num LowerHex::fmt
+    0xffffffff8057bf50  core::fmt::num::imp Display::fmt
+```
+
+The park is the FUZZER'S OWN trace write (dprintf → write → the
+console/tty path) spinning forever inside core::fmt integer/hex
+formatting — under the print flood. Every syscall-level suspect
+(ftruncate / epoll_pwait / io_getevents / the masks) is exonerated:
+the masks were ineffective because the park rides on the trace writes
+themselves. The earlier "deterministic nr=45" and the retraction were
+both shadows of this: the flood of trace writes is what parks.
+
+Kernel next: the tty/console write path's formatting loop (who calls
+core::fmt per byte/integer under a console write, and what length is
+unbounded there — the UART driver's hex-debug printer family).
+Immediate mitigation for the fleet: the fuzzer's trace writes move to
+a file (already proven to change the shape) and the per-draw prints
+are dropped.
