@@ -107,6 +107,12 @@ pub mod syscost;
 /// `rux:filerd (retired dfx=filerd)`): RDTSC phase counters around the ext4 read fast path,
 /// reported via /proc/filerd; see debug/filerd.rs.
 pub mod filerd;
+/// Dynamic debug (the reference's dynamic_debug discipline): every
+/// `pr_debug!` site becomes a generated, queryable call site — the site
+/// table is emitted from the source tree at compile time (build.rs
+/// emit_dyndbg_sites), the control file arms sites at run time, and
+/// release builds compile the table out; see debug/dyndbg.rs.
+pub mod dyndbg;
 /// pstore-lite: the last panic's record in reserved RAM, re-exposed as
 /// /sys/fs/pstore/console-ramoops-0 after the reboot (Tranche 5); see
 /// debug/pstore.rs.

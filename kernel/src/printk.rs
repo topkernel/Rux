@@ -2054,12 +2054,25 @@ macro_rules! pr_info {
 }
 
 /// printk with KERN_DEBUG level (7) - debug-level messages
-/// Only compiled in with debug_assertions.
+///
+/// DYNAMIC DEBUG (debug-design.md §7 item 2): every call site is a
+/// dynamic-debug site (kernel/src/debug/dyndbg.rs) — listed in
+/// /sys/kernel/debug/dynamic_debug/control, disabled by default,
+/// printable at run time with a `+p` query (the reference's
+/// kernel/debug/dynamic_debug.c discipline). Release builds keep the
+/// no-op below: debug features are debug-build only.
 #[cfg(debug_assertions)]
 #[macro_export]
 macro_rules! pr_debug {
     ($($arg:tt)*) => ({
-        $crate::printk::printk_ln($crate::printk::loglevel::KERN_DEBUG, format_args!($($arg)*))
+        static __DYNDBG_IDX: core::sync::atomic::AtomicI32 =
+            core::sync::atomic::AtomicI32::new(-1);
+        $crate::debug::dyndbg::fire(
+            &__DYNDBG_IDX,
+            file!(),
+            line!(),
+            format_args!($($arg)*),
+        )
     });
 }
 
