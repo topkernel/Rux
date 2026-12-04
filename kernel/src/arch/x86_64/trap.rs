@@ -248,23 +248,26 @@ impl Tss {
 pub(crate) static mut TSS_PER_CPU: [Tss; crate::config::MAX_CPUS] =
     [const { Tss::zeroed() }; crate::config::MAX_CPUS];
 
-/// IST1 stack for the double-fault handler (16K per CPU, .bss.stack so
-/// it sits with the other privileged stacks).
+/// IST1 stack for the double-fault handler: the reference's
+/// EXCEPTION_STKSZ (8KB per CPU; .bss.stack so it sits with the other
+/// privileged stacks).
 #[repr(align(16))]
-pub(crate) struct DoubleFaultStack(pub(crate) [u8; 16384]);
+pub(crate) struct DoubleFaultStack(pub(crate) [u8; 8192]);
 
-/// IST2 stack for the NMI entry (16K per CPU, TSS IST2).  The size is
+/// IST2 stack for the NMI entry (8KB per CPU, TSS IST2 — the reference's
+/// EXCEPTION_STKSZ).  The size is
 /// `NMI_IST_SIZE` in trap.S: the nested-NMI check compares the
 /// interrupted RSP against [top - NMI_IST_SIZE, top).  The size is
 /// injected into the assembly through the global_asm! template so the
 /// two cannot drift.
 #[repr(align(16))]
-pub(crate) struct NmiStack(pub(crate) [u8; 16384]);
+pub(crate) struct NmiStack(pub(crate) [u8; 8192]);
 
-/// IST3/IST4 stacks for the #DB and #MC entries (16K per CPU each,
-/// TSS IST3/IST4 — the reference's IST_INDEX_DB / IST_INDEX_MCE).
+/// IST3/IST4 stacks for the #DB and #MC entries (8KB per CPU each — the
+/// reference's EXCEPTION_STKSZ, TSS IST3/IST4 — the reference's
+/// IST_INDEX_DB / IST_INDEX_MCE).
 #[repr(align(16))]
-pub(crate) struct IstStack(pub(crate) [u8; 16384]);
+pub(crate) struct IstStack(pub(crate) [u8; 8192]);
 
 /// GDT: null, code64, data, per-CPU cpu/node segment, (1 unused), user
 /// data, user code64, TSS(16B).  Entry 3 (selector 0x18) is the

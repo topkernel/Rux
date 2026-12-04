@@ -16401,20 +16401,20 @@ irq_exit_maybe_preempt_kernel(regs_ref);
             [const { core::sync::atomic::AtomicU64::new(0) }; crate::config::MAX_CPUS];
 
         pub(crate) static mut DOUBLE_FAULT_STACKS: [DoubleFaultStack; crate::config::MAX_CPUS] =
-            [const { DoubleFaultStack([0; 16384]) }; crate::config::MAX_CPUS];
+            [const { DoubleFaultStack([0; 8192]) }; crate::config::MAX_CPUS];
 
         /// IST2 — the per-CPU NMI entry stacks (trap.S stub_nmi; its
         /// `NMI_IST_SIZE` is the array length here, injected through the
         /// global_asm! template so the asm constant cannot drift).
         pub(crate) static mut NMI_STACKS: [NmiStack; crate::config::MAX_CPUS] =
-            [const { NmiStack([0; 16384]) }; crate::config::MAX_CPUS];
+            [const { NmiStack([0; 8192]) }; crate::config::MAX_CPUS];
 
         /// IST3/IST4 — the per-CPU #DB and #MC entry stacks (trap.S
         /// PARANOID_STUB 3/18; the reference's IST_INDEX_DB/IST_INDEX_MCE).
         pub(crate) static mut DB_STACKS: [IstStack; crate::config::MAX_CPUS] =
-            [const { IstStack([0; 16384]) }; crate::config::MAX_CPUS];
+            [const { IstStack([0; 8192]) }; crate::config::MAX_CPUS];
         pub(crate) static mut MCE_STACKS: [IstStack; crate::config::MAX_CPUS] =
-            [const { IstStack([0; 16384]) }; crate::config::MAX_CPUS];
+            [const { IstStack([0; 8192]) }; crate::config::MAX_CPUS];
 
         /// The reference's `__per_cpu_offset`: each CPU's kernel GS base
         /// (its PerCpu slot), indexed by CPU number.  Read by trap.S
