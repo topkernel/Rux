@@ -11911,6 +11911,70 @@ pub mod x86_64 {
         // INV-ARCH-MPK-3 (collected 2026-11-27 from x86_64/mpk.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 
+        // INV-ARCH-TRAP-80 (stack-align lane, 2026-12-04): the NMI-safe
+        // probe read — `copy_from_kernel_nofault` shape.  A hand-written
+        // asm u64 load with an `__ex_table` entry: on fault, the #PF
+        // handler finds the fixup and redirects here to the safe return
+        // (rax = 0), so the caller's `ret == 0` chain-terminator check
+        // naturally stops the walk.  Lock-free, allocation-free,
+        // extable-search-only in the fault path — callable from NMI
+        // context (the reference's exception-table approach for
+        // copy_from_kernel_nofault, arch/x86/mm/extable.c).  The
+        // mpk_guard_escape above is the same extable pattern; this probe
+        // extends it to diagnostic reads.
+        global_asm!(
+            ".global nmi_probe_read_qword",
+            ".hidden nmi_probe_read_qword",
+            "nmi_probe_read_qword:",
+            "0: movq (%rdi), %rax",
+            "   ret",
+            "1: xorl %eax, %eax",
+            "   ret",
+            ".pushsection __ex_table, \"a\"",
+            ".balign 8",
+            ".quad 0b",
+            ".quad 1b",
+            ".popsection",
+            options(att_syntax)
+        );
+
+        /// NMI-safe u64 probe read (the reference's
+        /// copy_from_kernel_nofault shape): a hand-written asm load with
+        /// an `__ex_table` entry.  On fault (unmapped / guard / torn
+        /// address), the #PF handler's fixup_exception() finds the
+        /// entry and redirects to the safe return (rax = 0).  The
+        /// caller's `ret == 0` chain-terminator check naturally stops
+        /// the walk at the fault.  Lock-free, allocation-free,
+        /// extable-search-only in the fault path — callable from NMI
+        /// context (INV-ARCH-TRAP-80).
+        ///
+        /// SAFETY: the extable entry covers the single `movq (%rdi),
+        /// %rax` load; on fault the #PF handler redirects to the safe
+        /// return before any callee frame is built.  The probe is
+        /// called from NMI/IF=0 diagnostic contexts only.
+        pub fn nmi_probe_read_qword(addr: usize) -> u64  {
+
+            let v: u64;
+            // SAFETY: the extable-covered probe (see the global_asm
+            // above); the caller validates the address range, and the
+            // extable fixup covers the fault.
+            unsafe {
+                core::arch::asm!(
+                    "call nmi_probe_read_qword",
+                    in("rdi") addr as u64,
+                    out("rax") v,
+                    out("rcx") _,
+                    out("rdx") _,
+                    out("rsi") _,
+                    out("r8") _,
+                    out("r9") _,
+                    out("r10") _,
+                    out("r11") _,
+                );
+            }
+            v
+        }
+
 
         // INV-ARCH-MPK-4 (collected 2026-11-27 from x86_64/mpk.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
