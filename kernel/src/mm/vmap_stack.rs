@@ -45,8 +45,8 @@
 //! lazily by the map helper inside the already-shared slot, exactly like
 //! the ioremap arena above the device windows.
 //!
-//! The stacks stay 128 KiB (the compat-r3 floor, Kernel.toml); shrinking
-//! toward the reference's 16 KiB is a separately measured change (P5).
+//! The stack size is the configured task kernel stack
+//! (KERNEL_STACK_SIZE — the reference's THREAD_SIZE, 16 KiB).
 //!
 //! Other arches: the hooks below degrade to "unavailable" and task.rs
 //! keeps the buddy-carve path (unchanged behavior).
@@ -172,7 +172,7 @@ mod imp {
     /// One arena slot: guard + stack pages.
     pub const SLOT_SIZE: usize = GUARD_SIZE + STACK_SIZE;
 
-    /// Arena size: 1 GiB of VA — ~8100 slots; task churn recycles slots,
+    /// Arena size: 1 GiB of VA — ~43,000 slots; task churn recycles slots,
     /// so the cap bounds worst-case VA growth only.
     const ARENA_SIZE: usize = 1024 * 1024 * 1024;
 
@@ -414,14 +414,23 @@ mod imp {
         let addr = bottom as usize;
         let slot = addr - GUARD_SIZE;
 
-        // Unmap the stack body and reclaim the pages.  NON-BLOCKING: this
-        // runs from the timer softirq's task work (IF=0); the PTE section
-        // may be held by THIS cpu's interrupted fork mid-map — spinning
-        // would deadlock silently (the interrupted holder cannot progress
-        // until the iret we never reach).  Busy → deferred release.
-        let page = crate::arch::x86_64::mm::memory_layout::PAGE_SIZE as usize;
-        let pages = STACK_SIZE / page;
-        let body_order = pages.trailing_zeros() as usize;
+        // Unmap the stack body and reclaim the pages.  The PTE section is
+        // taken NON-BLOCKING: busy → deferred release (the caller
+        // re-queues and yields).  The frames go back to the buddy only
+        // after the section is dropped — the allocation side takes none
+        // under it either.
+        const PAGE: usize = crate::arch::x86_64::mm::memory_layout::PAGE_SIZE as usize;
+        const PAGES: usize = STACK_SIZE / PAGE;
+        // One PA per body page.  The body was built page by page from
+        // SEPARATELY allocated frames (alloc_stack: one alloc_page per
+        // page, the reference's __vmalloc_node_range order-0 fallback
+        // shape), so it is released the way vfree does: frame by frame.
+        // It is NOT one buddy block — a block free at the first frame's
+        // PA handed the physically adjacent frames (other owners' pages,
+        // live page tables among them) to the buddy and leaked the
+        // body's own.
+        let mut body_pas = [0usize; PAGES];
+        let mut detector_pa = 0usize;
         {
             let Some(_pte_guard) =
                 crate::arch::x86_64::mm::mm_ops::PTE_MODIFY_LOCK.try_lock()
@@ -429,26 +438,20 @@ mod imp {
                 return false;
             };
             let detector_va = slot + GUARD_SIZE - DETECTOR_SIZE;
-            let dpa = clear_stack_leaf(detector_va);
+            detector_pa = clear_stack_leaf(detector_va);
             crate::arch::cpu::invlpg(detector_va as u64);
-            if dpa != 0 {
-                crate::mm::page_alloc::free_page(dpa);
-            }
-            // The body is one contiguous buddy block.  Unmap each VA, then
-            // free the block at the FIRST page's PA (the buddy works in
-            // physical addresses; passing the vmap VA here would be a
-            // WILD free that corrupts the buddy's free lists).
-            let mut body_pa = 0usize;
-            for i in 0..pages {
-                let va = addr + i * page;
-                let pa = clear_stack_leaf(va);
+            for (i, pa) in body_pas.iter_mut().enumerate() {
+                let va = addr + i * PAGE;
+                *pa = clear_stack_leaf(va);
                 crate::arch::cpu::invlpg(va as u64);
-                if i == 0 && pa != 0 {
-                    body_pa = pa;
-                }
             }
-            if body_pa != 0 {
-                crate::mm::page_alloc::free_pages(body_pa, body_order);
+        }
+        if detector_pa != 0 {
+            crate::mm::page_alloc::free_page(detector_pa);
+        }
+        for pa in body_pas {
+            if pa != 0 {
+                crate::mm::page_alloc::free_page(pa);
             }
         }
         // The unmap must be visible on every CPU before the VA recycles.
