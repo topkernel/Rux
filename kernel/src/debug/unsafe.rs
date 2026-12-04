@@ -121,7 +121,19 @@ pub(crate) fn task_borrow(p: *mut Task) -> Option<TaskBorrow> {
 /// A genuine 0 at a VALID address is indistinguishable from a faulted
 /// read, which is correct for the diagnostic walks (both mean "stop").
 pub(crate) fn diag_read_qword(addr: usize) -> u64 {
-    crate::arch::arch_floor::x86_64::mpk::nmi_probe_read_qword(addr)
+    // The extable-covered probe is an x86_64 construct (#PF fixup via
+    // __ex_table). The other arches keep the plain volatile read: their
+    // NMI-class contexts are the same walks, and a faulted read there
+    // surfaces as a normal (diagnostic) fault rather than the x86
+    // nested-delivery hazard.
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::arch_floor::x86_64::mpk::nmi_probe_read_qword(addr)
+    }
+    #[cfg(not(feature = "x86_64"))]
+    {
+        unsafe { core::ptr::read_volatile(addr as *const u64) }
+    }
 }
 
 /// Volatile u64 write at `addr` (INV-FOR-2 write arm: the caller owns
