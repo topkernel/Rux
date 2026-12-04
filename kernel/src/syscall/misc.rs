@@ -1214,6 +1214,24 @@ fn poll_sleep_slice(deadline_ns: Option<u64>) {
         crate::sched::dequeue_task(current);
         crate::timer::del_timer(timer_id);
     } else {
+        // Lost-wake discipline (the nanosleep/hrtimer_active re-check):
+        // the single-shot slice timer may have FIRED while we were
+        // preempted between add_timer_wakeup and the state transition
+        // above (a long window under load). Its wake_up_process found
+        // our RUNNING state and refused; the one-shot is consumed and
+        // nothing else would ever wake us. timer_pending()==false now
+        // proves the wake was consumed — do not schedule; undo and let
+        // the caller rescan (it re-arms the next slice). This is the
+        // exact hole that froze systemd-logind: it watches the sysfs
+        // tty-activation file, which has no poll_wait registration, so
+        // its epoll_wait(-1) rounds return NotWired into THIS path, and
+        // one lost slice timer on the gdm startup burst parked it
+        // forever (4/5 boots, ping rescued only by USR1).
+        if !crate::timer::timer_pending(timer_id) {
+            current.set_state(TaskState::new(TaskState::RUNNING));
+            crate::sched::dequeue_task(current);
+            return;
+        }
         // Enable interrupts so the tick can reach us, then sleep. Syscall
         // context runs with SIE=0; __schedule must see SIE=1 (same
         // contract as wait_event! / sys_epoll_wait).
