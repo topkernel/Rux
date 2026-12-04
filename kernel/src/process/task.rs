@@ -2553,7 +2553,15 @@ impl Task {
                     // (on_cpu alone was not enough: a just-enqueued task
                     // is RUNNING-but-not-yet-executing and flips on_cpu
                     // between the gate and the marshal.)
-                    if t.state().is_sleeping() {
+                    // The verdict is the one wake_up_enqueue_opt made
+                    // UNDER the GRQ hold (WAKE_LOCKED_SLEEPING), never a
+                    // fresh state load: the lock is released by now and
+                    // the target is free to run and park again in between
+                    // (ubx151: rcu_sched read RUNNING under the lock — the
+                    // reference's state-mismatch drop, the enqueue funnel
+                    // refused nothing — and INTERRUPTIBLE again at the
+                    // old unlocked re-read microseconds later).
+                    if crate::sched::sched::wake_locked_verdict() == 1 {
                         // NO-HEAL (2026-12-04): the W2 branch used to
                         // retry the enqueue ONCE ("transient guard
                         // window") and, when the retry also refused,
@@ -2588,8 +2596,15 @@ impl Task {
                         let st_w2 = t.state().bits();
                         let oncpu_w2 = t.on_cpu();
                         panic!(
-                            "W2-ENQ-REFUSED-SLEEPING: wake_up_enqueue_opt refused a still-sleeping target pid={} state={:#x} on_cpu={} (no legitimate refusal reaches the caller — the funnel panics at the cause)",
-                            pid_w2, st_w2, oncpu_w2,
+                            "W2-ENQ-REFUSED-SLEEPING: wake_up_enqueue_opt refused a still-sleeping target pid={} {} state={:#x} on_cpu={} on_rq={} claim={} enq_refusal={:#x} (no legitimate refusal reaches the caller — the funnel panics at the cause; enq_refusal site: 1=poison 2=dead 3=dl-throttled 4+policy=class-insert 0x10=unlinked)",
+                            pid_w2,
+                            &*t.comm_str(),
+                            st_w2,
+                            oncpu_w2,
+                            t.sched_entity().on_rq.load(core::sync::atomic::Ordering::Relaxed),
+                            t.running_on_cpu.load(core::sync::atomic::Ordering::Acquire),
+                            crate::sched::sched::ENQ_REFUSAL[crate::arch::cpu_id() as usize]
+                                .load(core::sync::atomic::Ordering::Relaxed),
                         );
                     }
                     // WAKE-REFUSE-PT4 — RETIRED (probe-retire):

@@ -4974,6 +4974,51 @@ fn requeue_prev_locked(grq: &mut GlobalRunQueue, prev: &mut Task) {
 /// task's state is left untouched (SLEEPING stays wakeable; a prev that was
 /// already RUNNING stays RUNNING — it is on_cpu, so the divergence is the
 /// pre-existing stale-on_rq form, not manufactured here).
+/// Last `enqueue_task_locked` refusal reason, per CPU (diagnostic only — read
+/// by the wake path's lost-wake panic so the assertion names the guard that
+/// fired instead of leaving the reader to re-derive it). Written on every
+/// `false` return of the enqueue funnel; GRQ-serialized by the caller.
+pub static ENQ_REFUSAL: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+
+/// Encode a refusal: (site << 32) | (payload & 0xffffffff).
+/// What the last `wake_up_enqueue_opt` saw UNDER the GRQ hold, per CPU:
+/// 1 = the target was sleeping/stopped when the locked re-read was made
+/// (so a `false` return is a real refused wake), 0 = it was not (the
+/// reference's ttwu state-mismatch drop — the caller's unlocked filter
+/// raced the target's own wake/run/re-park), u64::MAX = not yet written.
+/// The wake path's lost-wake assertion must read THIS, not a fresh
+/// unlocked state load: between the locked drop and the caller's re-read
+/// the target is free to run and park again (ubx151: rcu_sched found
+/// RUNNING under the lock, INTERRUPTIBLE by the caller's unlocked read,
+/// enq_refusal=0 — the enqueue funnel refused nothing).
+pub static WAKE_LOCKED_SLEEPING: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; MAX_CPUS];
+
+#[inline]
+fn wake_locked_verdict_set(sleeping: bool) {
+    WAKE_LOCKED_SLEEPING[crate::arch::cpu_id() as usize].store(
+        sleeping as u64,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The locked verdict of the most recent `wake_up_enqueue_opt` on this CPU.
+#[inline]
+pub fn wake_locked_verdict() -> u64 {
+    WAKE_LOCKED_SLEEPING[crate::arch::cpu_id() as usize].load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Encode a refusal: (site << 32) | (payload & 0xffffffff).
+#[inline]
+fn enq_refuse(site: u32, payload: u32) -> bool {
+    ENQ_REFUSAL[crate::arch::cpu_id() as usize].store(
+        ((site as u64) << 32) | payload as u64,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    false
+}
+
 #[track_caller]
 fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
     let ENQ_CALLER: &'static core::panic::Location<'static> = core::panic::Location::caller();
@@ -5008,7 +5053,7 @@ fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
                 0,
                 0,
             );
-            return false;
+            return enq_refuse(1, 0);
         }
     }
 
@@ -5034,7 +5079,7 @@ fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
                 st.bits() as u64,
                 0,
             );
-            return false;
+            return enq_refuse(2, st.bits());
         }
     }
 
@@ -5094,7 +5139,7 @@ fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
                     (deadline.saturating_sub(now)) / 1_000_000,
                     dl.replenish_timer.load(core::sync::atomic::Ordering::Acquire) as u64,
                 );
-                return false;
+                return enq_refuse(3, 0);
             }
             // Drop any stale timer so a late wake cannot double-enqueue.
             let stale = dl.replenish_timer.swap(0, core::sync::atomic::Ordering::AcqRel);
@@ -5123,6 +5168,14 @@ fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
         }
     };
 
+    if !inserted {
+        // The class enqueue refused (on_rq double-enqueue guard, a poisoned
+        // timeline descent, or the idle/rt class guards): payload = se.on_rq
+        // + the timeline-key presence, the two class-level refusal inputs.
+        let onrq = task.sched_entity().on_rq.load(core::sync::atomic::Ordering::Relaxed) as u32;
+        let key = task.sched_entity().timeline_key().is_some() as u32;
+        return enq_refuse(4 + policy as u32, (onrq << 1) | key);
+    }
     if inserted {
         // Linked (or verifiably already linked) — now make the state match
         // the queue membership (R39 ordering, see above).
@@ -5688,6 +5741,8 @@ pub fn wake_up_enqueue_opt(
     task: *mut Task,
     nested: Option<&crate::sync::lockkey::NestProof<'_, crate::sync::lockkey::FutexBucketKey>>,
 ) -> bool {
+    // Default verdict: nothing under the lock said "sleeping" yet.
+    wake_locked_verdict_set(false);
     if task.is_null() {
         return false;
     }
@@ -5706,6 +5761,7 @@ pub fn wake_up_enqueue_opt(
         // queue/ledger helpers on pointer currency.
         let task_t = crate::sched::edges::task_shared(task);
         let st = task_t.state();
+        wake_locked_verdict_set(st.is_sleeping() || st.contains(TaskState::STOPPED));
         // PID-0 tasks (per-CPU idles, the boot init's idle) are RUNNING by
         // design and are owned by their own cpu's idle loop — no wake path
         // ever legitimately targets one. The idle task of an OFFLINE cpu
@@ -5940,6 +5996,7 @@ pub fn wake_up_enqueue_opt(
                 r56_print_pid(b"", tk.policy() as u32, b" qword=");
                 r56_print_pid(b"", (q & 0xFFFF_FFFF) as u32, b":");
                 r56_print_pid(b"", (q >> 32) as u32, b"\n");
+                enq_refuse(0x10, 0);
                 crate::bug!()
             }
         };
