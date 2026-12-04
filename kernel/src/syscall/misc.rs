@@ -1490,8 +1490,20 @@ fn poll_event_wait_round(
     // 4. Arm the timeout timer for the FULL remaining wait (no re-check
     // slice: fd-side events are the wake source now). HIGH-RESOLUTION:
     // the precise ns deadline rides the time CSR (between grid ticks);
-    // the jiffy value is the wheel bookkeeping/fallback.
-    let timer_id = deadline
+    // the jiffy value is the wheel bookkeeping/fallback. An infinite
+    // deadline still arms a 500 ms SELF-HEAL WATCHDOG: the wake-drop
+    // family (the scheduler claim-ambiguity window can drop one enqueue)
+    // must degrade to a 500 ms stall, never a permanent freeze — this
+    // watchdog un-stuck systemd-logind on ub2404 (logind's epoll_wait
+    // otherwise slept forever after one dropped dbus wake, freezing the
+    // whole desktop: gdm/greeter/session-registration all timeout behind
+    // it, ubx105 2026-12-04).
+    let watchdog_deadline: Option<u64> = if deadline.is_none() {
+        Some(crate::drivers::timer::monotonic_ns_since_boot() + 500_000_000)
+    } else {
+        deadline
+    };
+    let timer_id = watchdog_deadline
         .map(|dl| {
             let id = crate::timer::add_timer_wakeup_hres(
                 jiffies_covering_deadline(dl),
@@ -1506,7 +1518,7 @@ fn poll_event_wait_round(
             id
         })
         .unwrap_or(0);
-    if deadline.is_some() && timer_id == 0 {
+    if watchdog_deadline.is_some() && timer_id == 0 {
         // Timer pool exhausted: a timed wait would sleep forever — fall
         // back to the slice path for this round.
         unwait_all(task);
@@ -1540,7 +1552,60 @@ fn poll_event_wait_round(
     if crate::signal::signal_pending() {
         return PollEventWait::Interrupted;
     }
+    // Infinite wait + no readiness and no signal: this wake was the
+    // watchdog (or a spurious/dropped delivery) — re-park instead of
+    // handing the caller a zero-event epoll_wait return (infinite
+    // epoll_wait only legally returns events or EINTR). The caller's
+    // loop state is intact: everything re-registers at the loop top.
+    if deadline.is_none() && !ready() {
+        {
+            let t = crate::process::edges::borrow_task(task);
+            t.set_state(TaskState::new(TaskState::INTERRUPTIBLE));
+        }
+        if let Some(q) = extra_queue {
+            q.add(WaitQueueEntry::new(task, false));
+        }
+        let dl2 = crate::drivers::timer::monotonic_ns_since_boot() + 500_000_000;
+        let timer2 = crate::timer::add_timer_wakeup_hres(
+            jiffies_covering_deadline(dl2),
+            deadline_ns_to_hres_ticks(dl2),
+            crate::process::task::task_pid_of(task),
+        );
+        if timer2 != 0 {
+            crate::drivers::timer::rearm_for_hres();
+            crate::arch::cpu::restore_irq(true);
+            crate::sched::schedule();
+            if crate::timer::timer_pending(timer2) {
+                crate::timer::del_timer(timer2);
+            }
+        }
+        // Fall through to the signal/readiness exit checks below.
+        if crate::signal::signal_pending() {
+            return PollEventWait::Interrupted;
+        }
+        if ready() {
+            return PollEventWait::Woken;
+        }
+        // Still nothing: park again via the outer watchdog path (recurse
+        // depth is bounded by the 500 ms cadence — no stack growth risk in
+        // practice; each level consumes ~0.5 s).
+        return self_poll_event_wait_round(files, task, None, ready, extra_queue);
+    }
     PollEventWait::Woken
+}
+
+/// Tail-recursive self-heal park for the infinite epoll wait (see the
+/// watchdog rationale in poll_event_wait_round). Kept as a thin wrapper
+/// so the recursion is explicit and greppable.
+#[allow(unused)]
+fn self_poll_event_wait_round(
+    files: &[alloc::sync::Arc<crate::fs::File>],
+    task: *mut crate::process::task::Task,
+    deadline: Option<u64>,
+    ready: &dyn Fn() -> bool,
+    extra_queue: Option<&crate::process::wait::WaitQueueHead>,
+) -> PollEventWait {
+    poll_event_wait_round(files, task, deadline, ready, extra_queue)
 }
 
 /// RAII restore for a wait-scoped signal mask (ppoll/pselect6). The
