@@ -434,15 +434,22 @@ mod imp {
             if dpa != 0 {
                 crate::mm::page_alloc::free_page(dpa);
             }
+            // The body is one contiguous buddy block.  Unmap each VA, then
+            // free the block at the FIRST page's PA (the buddy works in
+            // physical addresses; passing the vmap VA here would be a
+            // WILD free that corrupts the buddy's free lists).
+            let mut body_pa = 0usize;
             for i in 0..pages {
                 let va = addr + i * page;
                 let pa = clear_stack_leaf(va);
                 crate::arch::cpu::invlpg(va as u64);
-                let _ = pa; // the whole block is freed once, below
+                if i == 0 && pa != 0 {
+                    body_pa = pa;
+                }
             }
-            // One contiguous buddy block backs the whole body: release it
-            // once (its first page PA) instead of 64 single frees.
-            crate::mm::page_alloc::free_pages(addr, body_order);
+            if body_pa != 0 {
+                crate::mm::page_alloc::free_pages(body_pa, body_order);
+            }
         }
         // The unmap must be visible on every CPU before the VA recycles.
         crate::arch::x86_64::ipi::flush_tlb_others(
