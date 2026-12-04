@@ -2300,7 +2300,10 @@ fn sysfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
         None => Vec::new(),
     };
     attr.cached_size.store(content.len() as u64, Ordering::Relaxed);
-    let snapshot = Box::new(SysfsFileContent { data: content });
+    let snapshot = Box::new(SysfsFileContent {
+        data: content,
+        wait_queue: crate::process::wait::WaitQueueHead::new(),
+    });
     file.set_private_data(Box::into_raw(snapshot) as *mut u8);
     0
 }
@@ -2384,6 +2387,15 @@ pub static SYSFS_INODE_OPS: INodeOps = INodeOps {
 pub struct SysfsFileContent {
     /// generated content
     pub data: Vec<u8>,
+    /// Poll waiters (kernfs kn->poll.wait parity): sysfs attributes are
+    /// pollable on the reference — sd-event watches /sys/class/tty/tty0/active
+    /// and an epoll_ctl ADD on this file class must not force the watcher's
+    /// whole epoll_wait onto the 10 ms re-check slice (the NotWired path),
+    /// which is what froze systemd-logind: a lost slice timer left it parked
+    /// with every queue registration unwound. The queue never fires today
+    /// (kernfs_notify is not implemented) — the reference's resting state is
+    /// the same: a static attribute reports no readiness.
+    pub wait_queue: crate::process::wait::WaitQueueHead,
 }
 
 /// read: serve from the open-time snapshot at the file position.
