@@ -357,11 +357,9 @@ pub fn push_event(&self, event: InputEvent) {
                 // signature; w=0 confirms nobody is registered at all.
                 l.push(b" w=");
                 l.u64(pre_waiters as u64);
-                // stE= the R127 wake-time stale-eviction total: stE>0 on
-                // this boot means the screen has already self-healed
-                // leaked entries from dead parkers upstream of this push.
-                l.push(b" stE=");
-                l.u64(crate::process::wait::WQ_STALE_EVICTED.load(Ordering::Relaxed));
+                // (stE= row removed with the R127 eviction path: the
+                // staleness screen is an invariant check now, there is
+                // no eviction total.)
                 l.push(b"\n");
                 l.flush();
             }

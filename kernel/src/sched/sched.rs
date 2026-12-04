@@ -2656,11 +2656,9 @@ pub(crate) fn task_page_unmark(ptr: *mut u8) {
 pub static IN_TASK_ALLOC: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// nanosleep-loss: parks refused because the sleeper's one-shot wheel
-/// entry was already consumed (the lost-wake rescue counter; live —
-/// incremented in the park path, printed by the WW5 heartbeat).
-pub static NSLPARK_RESCUED: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+// (NSLPARK_RESCUED counter deleted 2026-12-04: the park-decision rescue
+// it counted is now the NSLPARK-DEAD-TIMER panic — the counter had no
+// reader after the rescue path became an invariant violation.)
 
 // (parkwalk census deleted: the r3 parkwalk walker died with the
 // leakhunt module (§2.0 delete list) and the counters had zero
@@ -3008,55 +3006,38 @@ pub fn free_task_slot(task_ptr: *mut Task) {
         }
     }
 
-        // FREED-WHILE-LINKED UNLINK (oh-display b61-b66 family): a Task
-        // page returned to the heap while still linked on a class queue
-        // gets recycled (new Tasks, BTreeMap nodes, kernel stacks), and
-        // every later walk of that queue dereferences the recycled page —
-        // the "POISONED rq entry" / pick-path KERNPANIC family at
-        // T+15-19min. The old check only REPORTED and only under
-        // rux:scribble (retired dfx=scribble); unlink for real, unconditionally, while the page
-        // is still valid so del()/BTreeMap-removal write to the real
-        // neighbors. RT uses force_unlink (does not trust the possibly
-        // stale on_rq flag); CFS/DL dequeue scan by pointer and are
-        // flag-independent already. grq.nr_running is paired per actual
-        // removal.
+        // FREED-WHILE-LINKED screen (oh-display b61-b66 family) — NO-HEAL
+        // (2026-12-04): a Task page returned to the heap while still
+        // linked on a class queue gets recycled, and every later walk of
+        // that queue dereferences the recycled page (the "POISONED rq
+        // entry" / pick-path KERNPANIC family). The old code silently
+        // unlinked the task here (RT force_unlink, CFS/DL scan-by-
+        // pointer) and logged an event — healing the queue and letting
+        // the exit-path bug that left it linked survive. A task on a
+        // class queue cannot reach its free: its own __schedule dequeues
+        // it before the terminal switch, and no wake can re-link a dead
+        // target (the R33/R46 guards) — the reference frees task_structs
+        // only after the final schedule for the same reason. unlinked > 0
+        // is a design mismatch: panic with the queue evidence, fix the
+        // exit path.
         {
             let mut guard = grq().lock_irqsave();
-            let mut unlinked = 0usize;
-            // SAFETY: task_ptr is non-null and still a valid Task (poison
-            // and dealloc happen below); the GRQ lock is held.
-            {
-                if guard.rt_rq.force_unlink(task_ptr) {
-                    unlinked += 1;
-                }
-                if guard.cfs_rq.is_linked(task_ptr)
-                    && guard.cfs_rq.dequeue(task_ptr)
-                {
-                    unlinked += 1;
-                }
-                if guard.dl_rq.is_linked(task_ptr)
-                    && guard.dl_rq.dequeue(task_ptr)
-                {
-                    unlinked += 1;
-                }
-            }
-            for _ in 0..unlinked {
-                guard.nr_running.fetch_update(
-                    core::sync::atomic::Ordering::SeqCst,
-                    core::sync::atomic::Ordering::SeqCst,
-                    |v| v.checked_sub(1),
-                );
-            }
-            if unlinked > 0 {
-                // Rule 1 (grq-lock-1st): event ring, not the console
-                // (pid = the dying task's last pid, a = the task page,
-                // b = how many class queues it was unlinked from).
-                crate::sched::sched_ev::sched_ev(
-                    crate::sched::sched_ev::EV_FREED_WHILE_LINKED,
+            let rt_linked = guard.rt_rq.is_linked(task_ptr);
+            let cfs_linked = guard.cfs_rq.is_linked(task_ptr);
+            let dl_linked = guard.dl_rq.is_linked(task_ptr);
+            if rt_linked || cfs_linked || dl_linked {
+                // Rule 1 exception: this is the end of the line — a loud
+                // direct print is fine under the GRQ (the machine stops
+                // right after).
+                crate::pr_err!(
+                    "FREED-WHILE-LINKED: task pid={} 0x{:x} is being freed while linked rt={} cfs={} dl={} (exit path skipped its own dequeue — fix the producer)",
                     crate::sched::edges::task_shared(task_ptr).pid(),
-                    task_ptr as usize as u64,
-                    unlinked as u64,
+                    task_ptr as usize,
+                    rt_linked as u8,
+                    cfs_linked as u8,
+                    dl_linked as u8,
                 );
+                crate::bug!();
             }
         }
         // Heap-v3 leak fix: run the Task field destructors BEFORE returning
@@ -3215,37 +3196,29 @@ pub fn preempt_check_wake_sync(task: *mut Task) {
 #[inline(never)]
 #[track_caller]
 pub fn schedule() {
-    // __schedule_bug parity (the reference's kernel/sched/core.c
-    // discipline): schedule() from interrupt context is forbidden — in
-    // the reference it splats __schedule_bug(prev) and every sleeping
-    // primitive BUGs first via might_sleep(), so the invariant
-    // "SOFTIRQ/HARDIRQ_OFFSET exists only inside its own bracket and a
-    // switch can never carry it to another task" holds structurally.
-    // This tree lacked the check: a softirq-context sleeper's schedule
-    // proceeded silently, the bracket's add/sub pair straddled two
-    // task contexts, and the migrated +SOFTIRQ_OFFSET stranded on a
-    // worker forever (the lat_fs strand family, 2026-11-19 conviction:
-    // PREEMPT-HEAL-REFUSED pc=0x2 with 377 fresh observations). The
-    // switch is REFUSED here (the count cannot migrate); the sleeping
-    // primitive's wait fails/spins and the offender is named.
+    // NO-HEAL (2026-12-04): schedule() from interrupt context. The old
+    // code printed (budgeted) and REFUSED the switch — leaving the
+    // caller's sleep primitive to fail or spin in interrupt context, a
+    // band-aid over the caller's invariant violation. The reference's
+    // answer (__schedule_bug) reports and CONTINUES, but that shape is
+    // unrepresentable here: the reference's preempt count is PER-TASK
+    // and travels with the context switch, while Rux's count is PER-CPU
+    // — a switch from a context holding SOFTIRQ/HARDIRQ_OFFSET would
+    // strand the bracket on the worker forever (the lat_fs strand
+    // family, 2026-11-19 conviction: PREEMPT-HEAL-REFUSED pc=0x2 with
+    // 377 fresh observations). With continue and refuse both unusable,
+    // the violation stops the machine at its cause.
     if crate::interrupt::preempt::in_interrupt() {
-        static ATOMIC_N: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        let n = ATOMIC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n < 24 {
-            let loc = core::panic::Location::caller();
-        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above); polled-UART cost bounded by the budget.
-            crate::pr_err!(
-                "SCHEDULE-ATOMIC (reference __schedule_bug parity) caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
-                loc.file(),
-                loc.line(),
-                crate::process::current_pid(),
-                crate::interrupt::preempt::preempt_count(),
-                crate::interrupt::preempt::in_softirq(),
-                crate::interrupt::preempt::in_irq(),
-            );
-        }
-        return;
+        let loc = core::panic::Location::caller();
+        panic!(
+            "SCHEDULE-ATOMIC: schedule() from interrupt context, caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
+            loc.file(),
+            loc.line(),
+            crate::process::current_pid(),
+            crate::interrupt::preempt::preempt_count(),
+            crate::interrupt::preempt::in_softirq(),
+            crate::interrupt::preempt::in_irq(),
+        );
     }
     // PER-CPU MIGRATION — the schedule-entry count clamp (the reference's
     // __schedule_bug boundary, kernel/sched/core.c schedule_debug:
@@ -3934,25 +3907,26 @@ fn __schedule() {
     let cc_acct = crate::debug::cctx::now();
     crate::debug::cctx::add(&crate::debug::cctx::SCH_ACCT_NS, cc_t2);
     let mut prev_running = prev_t.state() == TaskState::new(TaskState::RUNNING);
-    // nanosleep-loss fix (reference shape): a timed sleeper parks ONLY
-    // with a live waker — hrtimer_nanosleep's
-    //     set_current_state(TASK_INTERRUPTIBLE);
-    //     if (likely(t.task)) ret = schedule();
-    // where the callback (or its cancellation) clears t.task BEFORE the
-    // sleeper can schedule on it; a consumed sleeper never sleeps. Here
-    // the equivalent adjudication runs at the park decision itself, under
-    // this GRQ hold (the same lock the wake path's state gate and enqueue
-    // serialize on): a task carrying a timed-sleep shadow whose wheel
-    // entry is GONE (fired — its wake was delivered into the RUNNING
-    // phase of the park protocol and consumed as the designed-benign
-    // redundant class, or otherwise spent) must NOT park — it has no
-    // waker left. Flip it back to RUNNING so the requeue branch below
-    // keeps it runnable; its wait loop re-checks the condition (now
-    // past-deadline) and re-arms through the guard's belt-and-braces
-    // path. Lock order note: this introduces GRQ -> TIMER_TABLE
-    // (timer_pending's lock); no path holds TIMER_TABLE and takes GRQ
-    // (delivery happens after the table lock is released — R12-3), so
-    // the order is safe.
+    // Timed-sleep park adjudication: a task carrying a timed-sleep
+    // shadow whose wheel entry is GONE while its state is still SLEEPING
+    // is about to park with NO live waker — the timer fired and its wake
+    // never reached this task (the delivery hole the nanosleep-loss
+    // family captured).
+    //
+    // NO-HEAL (2026-12-04): the old code flipped the task back to
+    // RUNNING here (NSLPARK_RESCUED) so the wait loop re-armed — healing
+    // the symptom while the timer-delivery hole stayed open. The
+    // reference never reaches this shape: hrtimer_nanosleep checks
+    // t.task BEFORE schedule() (a consumed sleeper never parks), and its
+    // timer wake transitions the state under pi_lock, so __schedule's
+    // prev_running check already covers the race window. Panic and fix
+    // the delivery hole.
+    //
+    // (A non-sleeping prev with a stale shadow — the terminal deschedule
+    // path re-entering schedule() with records from the dying task's
+    // earlier timed sleeps — is NOT a violation: clear the record, the
+    // same bookkeeping the dying task's own path owes. Only a genuinely
+    // SLEEPING prev with a dead wake timer is the delivery hole.)
     if !prev_running && prev_pid != 0 {
         let kind = prev_t
             .timed_sleep_kind
@@ -3965,29 +3939,17 @@ fn __schedule() {
             // one nested lock the schedule path takes under the GRQ).
             grq_site_mark_fp_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_NESTED_LOCK));
             if id != 0 && !crate::timer::timer_pending(id) {
-                // R13 (oh-launch round 13, the pid-312 strand): the rescue
-                // may flip ONLY a task that actually went to sleep
-                // voluntarily — a SLEEPING prev. The terminal deschedule
-                // path (schedule_dead_never_returns) calls schedule() with
-                // STALE timer ids/kinds left over from the dying task's
-                // earlier timed sleeps, and the unconditional
-                // set_state(RUNNING) here kept flipping the parked-dying
-                // task DEAD -> RUNNING on EVERY retry round (fr11:
-                // TERM-DESCHED stuck pid=312 rounds=N state=0x1 pacing
-                // 13+ seconds under the abort storm; every relink screen
-                // then legitimately treats it as a live RUNNING task —
-                // the harvest, the phantom sweep, the picks). A DEAD or
-                // otherwise non-sleeping prev is never "rescued" from a
-                // sleep it is not in; clear the stale id so the dead leg
-                // does not re-evaluate every round.
                 if prev_t.state().is_sleeping() {
-                    // SAFETY: prev is this CPU's current task.
-                    prev_t.set_state(TaskState::new(TaskState::RUNNING));
-                    prev_running = true;
-                    NSLPARK_RESCUED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    panic!(
+                        "NSLPARK-DEAD-TIMER: sleeping pid={} parks with a consumed wake timer id={} kind={} (timer wake was lost — fix the delivery hole, do not rescue the park)",
+                        prev_pid,
+                        id,
+                        kind
+                    );
                 } else {
                     // SAFETY: prev is this CPU's current task; clearing its
-                    // own stale sleep-timer record.
+                    // own stale sleep-timer record (a dying task that is
+                    // not in a sleep at all).
                     prev_t
                         .timed_sleep_timer_id
                         .store(0, core::sync::atomic::Ordering::Relaxed);
@@ -4973,22 +4935,33 @@ fn ensure_linked_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
 /// R41 (B-form phantom — prev re-enqueue): requeue `prev` for its upcoming
 /// switch-out. `prev` is this CPU's current with state==RUNNING; once the
 /// context_switch below stores its context it is on NO cpu, so it MUST be
-/// linked on a class queue when this returns. A plain enqueue_task_locked
-/// call trusted the class on_rq guard — a stale-true flag dropped prev
-/// permanently (RUNNING-but-unlinked, never picked again). On refusal the
-/// shared ensure_linked_locked verifies actual linkage and heals only the
-/// genuine divergence, so legitimately-linked prevs (RR rotation, racing
-/// wake, policy-change re-enqueue) are never double-linked.
+/// linked on a class queue when this returns.
+///
+/// NO-HEAL (2026-12-04): on refusal this used to "verify actual linkage
+/// and heal only the genuine divergence" (the stale on_rq re-insert).
+/// The verify side is now an invariant check: `ensure_linked_locked`
+/// returns true only when prev is genuinely linked (the legitimate
+/// refusal — RR rotation, racing wake, policy-change re-enqueue), arms
+/// the replenish timer for a throttled-DL prev, and PANICS on a stale
+/// on_rq flag (an enqueue/dequeue pairing bug — prev would leave this
+/// section RUNNING-but-unlinked and never be picked again, which the
+/// reference cannot produce). No repair, no relink.
 ///
 /// Called with the GRQ lock held.
 fn requeue_prev_locked(grq: &mut GlobalRunQueue, prev: &mut Task) {
-    // Bridge (same as ensure_linked_locked's tail): pointer currency for
-    // the pre-conversion enqueue path.
     if enqueue_task_locked(grq, prev) {
         return; // normal path: fresh insert linked prev (state already RUNNING)
     }
-    // Refused — verify and heal (no-op skip when prev is already linked).
-    ensure_linked_locked(grq, prev);
+    // Refused — verify actual linkage; a stale flag panics inside.
+    //
+    // prev is RUNNING under this GRQ hold, so the poison and dead arms
+    // (contradicted by a live RUNNING state) and the CBS-throttle arm
+    // (dl_throttle flips RUNNING -> INTERRUPTIBLE before it marks) are
+    // all unrepresentable here: the only legitimate refusal is "already
+    // linked", which returns true. A false return is a guard divergence
+    // — prev would leave __schedule RUNNING and unlinked (the B-form
+    // phantom).
+    crate::bug_on!(!ensure_linked_locked(grq, prev));
 }
 
 /// Enqueue a task into the global RQ (called with GRQ lock held).
@@ -5690,81 +5663,10 @@ pub fn ww_append_dump<W: core::fmt::Write>(out: &mut W, task: *mut Task, now: u6
     let _ = writeln!(out, "]");
 }
 
-/// r24 (kill10 wedge hunt): discriminator census for the W2
-/// WAKE-REFUSED-SLEEPING report — captured under the GRQ lock so the
-/// line tells "linked but starved" from "orphaned live pick mark" from
-/// "lying busy slot". Probe-lock discipline: this helper ONLY reads and
-/// formats; the caller prints after the guard is dropped.
-pub struct W2RefusalCensus {
-    pub linked: bool,
-    pub on_rq: bool,
-    pub busy_slot: i32,
-    pub idle_slot: i32,
-    pub exec_ns: u64,
-    pub jiffies: u64,
-    pub quantum_ms: u32,
-}
-
-impl core::fmt::Display for W2RefusalCensus {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "linked={} on_rq={} busy_slot={} idle_slot={} exec_ns={} jif={} q_ms={}",
-            self.linked,
-            self.on_rq,
-            self.busy_slot,
-            self.idle_slot,
-            self.exec_ns,
-            self.jiffies,
-            self.quantum_ms
-        )
-    }
-}
-
-/// Snapshot the refusing guard's view of `task` (used by task.rs's W2
-/// report). Takes the GRQ lock briefly, mirroring wake_up_enqueue_opt's
-/// own acquisition (same context, same IRQ discipline).
-pub fn w2_refusal_census(task: *mut Task) -> W2RefusalCensus {
-    let mut out = W2RefusalCensus {
-        linked: false,
-        on_rq: false,
-        busy_slot: -1,
-        idle_slot: -1,
-        exec_ns: 0,
-        jiffies: crate::drivers::timer::get_jiffies(),
-        quantum_ms: 0,
-    };
-    if task.is_null() {
-        return out;
-    }
-    let grq_guard = grq().lock_irqsave();
-    {
-        out.linked = match crate::sched::edges::task_shared(task).policy() {
-            SchedPolicy::Fifo | SchedPolicy::Rr => grq_guard.rt_rq.is_linked(task),
-            SchedPolicy::Deadline => grq_guard.dl_rq.is_linked(task),
-            SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-                grq_guard.cfs_rq.is_linked(task)
-            }
-        };
-        let se = crate::sched::edges::task_shared(task).sched_entity();
-        out.on_rq = se.on_rq.load(core::sync::atomic::Ordering::Acquire);
-        out.exec_ns = se
-            .sum_exec_runtime
-            .load(core::sync::atomic::Ordering::Acquire);
-        out.quantum_ms = crate::sched::edges::task_shared(task).get_time_slice();
-        let idle_mask = grq().idle_cpus.load(core::sync::atomic::Ordering::Acquire);
-        for c in 0..MAX_CPUS {
-            if cpu_state(c).current == task {
-                if idle_mask & (1u32 << c) != 0 {
-                    out.idle_slot = c as i32;
-                } else {
-                    out.busy_slot = c as i32;
-                }
-            }
-        }
-    }
-    out
-}
+// (w2_refusal_census / W2RefusalCensus deleted with the W2 census
+// 2026-12-04: a refused sleeping-target wake now panics inside
+// wake_up_enqueue_opt at the cause; there is no caller-side report to
+// feed.)
 
 /// INV-LOCK-5 load-bearing twin: wake while a futex bucket lock is
 /// held (futex_wake's R12-2 section). The proof is required by
@@ -5904,44 +5806,36 @@ pub fn wake_up_enqueue_opt(
             r56_print_pid(b"", task_is_mid_switch_out(task) as u32, b"\n");
             crate::bug!();
         }
-        // R39: propagate the insert result. A refused insert (only possible
-        // via a guard divergence for a sleeping/STOPPED target) leaves the
-        // task SLEEPING — honest and still wakeable — and now also REPORTED
-        // to the caller as a failed wake instead of a silent success that
-        // consumed the waker's one-shot token while linking nothing.
-        //
-        // R41 (A-form twin): "still wakeable" is only true if a LATER wake
-        // can succeed — but the refusing guard was the task's own stuck
-        // on_rq=true, which nothing else clears for an unlinked task, so
-        // without the heal below every future wake would also be refused
-        // (the sleeper wedges permanently while the waker's token was
-        // consumed). On refusal, verify actual linkage and heal the stale
-        // flag — the same defense requeue_prev_locked applies to prev.
+        // R39: propagate the insert result. A refused insert for a
+        // sleeping/STOPPED target is either the R42 window below, the
+        // CBS-throttle defer, or an invariant violation (panic).
         //
         // R42 (lost wakeup in the sleeper's link-drop window): a `true`
-        // from ensure_linked_locked means the task is LINKED — but this
-        // function's contract is "transitioned AND enqueued", and there is
+        // from ensure_linked_locked means the target is LINKED. There is
         // a fully legitimate, frequently raced producer of exactly this
         // refusal: the target is between its prepare_to_wait/set_state
         // (SLEEPING written under the WAITQUEUE/futex-bucket lock, NOT the
         // GRQ lock) and its own schedule() — still linked on its class
         // queue (the link is dropped only by its __schedule, under this
-        // same GRQ lock). The waker's one-shot token (wait-queue entry
-        // marked woken, futex waiter unlinked from the chain, semaphore/
-        // pipe token consumed) is spent BEFORE Task::wake_up returns, and
-        // wait-queue/futex wakers ignore the result — so leaving the state
-        // SLEEPING here lets the sleeper's __schedule dequeue it with no
-        // future wake available: a permanent SMP hang (the silent form-A
-        // residual in every gate since R39; the R41 tripwire never fires
-        // because the task is genuinely linked — this is NOT the stale
-        // flag the heal below targets). Flip the state, exactly as the
+        // same GRQ lock). Flip the state to RUNNING, exactly as the
         // pre-R39 unconditional set_state did for this window: the
         // sleeper's schedule() then sees prev_running, stays linked, and
         // its wait loop re-checks the condition the waker just made true
-        // (a spurious wake simply loops back to sleep). For the heal
-        // branch ensure_linked_locked's re-insert already set RUNNING;
-        // for the poison/dead refusal it returned false and we pass that
-        // through untouched.
+        // (a spurious wake simply loops back to sleep).
+        //
+        // REFERENCE VERDICT (no-heal audit 2026-12-04): this flip is
+        // ttwu_runnable() parity, not a self-heal. The reference's
+        // try_to_wake_up takes the __task_rq_lock, finds
+        // task_on_rq_queued(p) (the same race window — the sleeper wrote
+        // its state but has not dequeued yet), calls ttwu_do_wakeup()
+        // (WRITE_ONCE(p->__state, TASK_RUNNING)) and returns success
+        // WITHOUT enqueueing — wake_up_enqueue_opt's refused-insert +
+        // set-RUNNING arm is the same transition. Kept as-is.
+        //
+        // The stale-on_rq relink heal that used to sit in this position
+        // (R41) is gone: ensure_linked_locked panics on a stale flag
+        // since the no-heal conversion (enqueue/dequeue pairing bug —
+        // surface it, never relink through it).
         //
         // The sched:sched_waking tracepoint — the reference records it in
         // try_to_wake_up right after the state match passes, before the
@@ -5992,8 +5886,9 @@ pub fn wake_up_enqueue_opt(
         // finally landed (woken=1) or was silently dropped there
         // (woken=0) — the bit that separates a refused-diagnostic wake
         // (concomitant) from a genuinely lost one.
-        // route the two true-arms through one binding first (the else
-        // arm keeps its inline refusal print).
+        // route the two true-arms through one binding first; the third
+        // arm is either the CBS-throttle defer (delivered-by-timer) or
+        // an invariant violation (panic).
         let woken = if enqueue_task_locked(&mut *grq_guard, crate::sched::edges::task_mut(task)) {
             pick_trace(task, 11);
             true
@@ -6002,21 +5897,57 @@ pub fn wake_up_enqueue_opt(
             pick_trace(task, 11);
             true
         } else {
-            // W2 twin: the insert was refused and the task is on no
-            // class queue (sc78: the reply-delivery lost-wake hunt).
-            // Rule 1 (grq-lock-1st): the
-            // event ring carries it; the tick drain prints it.
-            crate::sched::sched_ev::sched_ev(
-                crate::sched::sched_ev::EV_W2_ENQ_HEAL_REFUSED,
-                crate::sched::edges::task_shared(task).pid(),
-                0,
-                0,
-            );
-            false
+            // NO-HEAL (2026-12-04): the insert was refused and the task
+            // is on no class queue. Two sub-cases:
+            //
+            // (1) A CBS-throttled DL target inside its throttle window:
+            // legitimately unlinked until its budget window expires; the
+            // replenish timer (armed, idempotent, re-checked by both
+            // refusing arms above) is the DESIGNED wake that re-links
+            // it. The reference reports this wake as DELIVERED (ttwu
+            // transitions the state via ttwu_do_wakeup after
+            // enqueue_task_dl's throttled early-return and returns
+            // success; the bandwidth timer owns the re-link). Rux keeps
+            // the state SLEEPING here — flipping to RUNNING would break
+            // the timer's own re-link wake (a RUNNING∧unlinked target
+            // is the R46 phantom) — but the wake ownership has
+            // transferred to the timer, so the funnel reports delivered.
+            //
+            // (2) Anything else: an invariant violation. Every guard
+            // that can refuse a sleeping/STOPPED target has already
+            // been screened under this same GRQ hold (poison and dead
+            // by the R15-6/R33 guards, the double-insert window by the
+            // R42 arm above, the stale on_rq flag by
+            // ensure_linked_locked's own panic). A refusal with none of
+            // those causes is a guard-divergence bug. The old code
+            // recorded EV_W2_ENQ_HEAL_REFUSED and returned false — the
+            // waker's one-shot token consumed while nothing was woken
+            // (the sc78 reply-delivery wedge shape). Panic with the
+            // funnel's evidence.
+            let tk = crate::sched::edges::task_shared(task);
+            let dl = tk.dl_entity();
+            let dl_deferred = tk.policy() == SchedPolicy::Deadline
+                && dl.dl_throttled.load(core::sync::atomic::Ordering::Acquire)
+                && crate::sched::fair::sched_clock()
+                    < dl.deadline.load(core::sync::atomic::Ordering::Acquire);
+            if dl_deferred {
+                pick_trace(task, 11);
+                true
+            } else {
+                let q = crate::sched::edges::task_ownership_qword(task);
+                r56_print_pid(b"BUG: W2 refused wake pid=", tk.pid(), b" state=");
+                r56_print_pid(b"", tk.state().bits(), b" policy=");
+                r56_print_pid(b"", tk.policy() as u32, b" qword=");
+                r56_print_pid(b"", (q & 0xFFFF_FFFF) as u32, b":");
+                r56_print_pid(b"", (q >> 32) as u32, b"\n");
+                crate::bug!()
+            }
         };
-        // Wakewatch: the funnel's verdict for this task (W=linked and
-        // RUNNING, R=refused) with the jiffies stamp.
-        ww_record(task, if woken { WW_EV_WAKE_OK } else { WW_EV_WAKE_REFUSED });
+        // Wakewatch: the funnel's verdict with the jiffies stamp (the
+        // R=refused verdict no longer exists: every wake that reaches
+        // this line was delivered or transferred to the replenish timer;
+        // anything else panicked above).
+        ww_record(task, WW_EV_WAKE_OK);
         // r12 (LP-OUTCOME): for every wake whose lying-slot observation
         // printed above, name the FINAL outcome — the enqueue below is
         // the step the LP protocol analysis says cannot drop the wake;

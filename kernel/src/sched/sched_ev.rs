@@ -87,10 +87,14 @@ pub const EV_R119_STALE_LIVE: u32 = 4; // "R119-STALE-LIVE-MARK-CLEARED"
 pub const EV_R49_ONCPU_ORPHAN: u32 = 5; // "R49-ONCPU-ORPHAN healed"
 pub const EV_R80_LIVE_PHANTOM: u32 = 6; // "R80-LIVE-PHANTOM-CLEARED"
 pub const EV_R46_RUNNING_PHANTOM: u32 = 7; // "R46-RUNNING-PHANTOM healed"
-pub const EV_W2_ENQ_HEAL_REFUSED: u32 = 8; // "W2-ENQUEUE-HEAL-REFUSED"
+// (EV_W2_ENQ_HEAL_REFUSED = 8 retired 2026-12-04: the W2 heal-refused
+// event died with the W2 heal-refusal arm — a refused wake with no
+// CBS-throttle cause now panics.)
 pub const EV_LP_WAKE_OUTCOME: u32 = 9; // "LP-WAKE-OUTCOME"
 pub const EV_LP_WAKE_SKIP_EMPTY: u32 = 10; // "LP-WAKE-SKIP-EMPTY"
-pub const EV_FREED_WHILE_LINKED: u32 = 11; // "FREED-WHILE-LINKED-UNLINKED"
+// (EV_FREED_WHILE_LINKED = 11 retired 2026-12-04: freeing a task still
+// linked on a class queue now panics in free_task_slot — the unlink
+// event has no producer.)
 pub const EV_NR_RUNNING_DESYNC: u32 = 12; // "NR-RUNNING-DESYNC"
 pub const EV_R56_STEAL: u32 = 13; // "R56-STEAL"
 pub const EV_R56_SLOT_CAPTURE: u32 = 14; // "R56-SLOT-CAPTURE-HEALED"
@@ -136,10 +140,10 @@ fn tag_name(tag: u32) -> &'static str {
         EV_R49_ONCPU_ORPHAN => "R49-ONCPU-ORPHAN healed",
         EV_R80_LIVE_PHANTOM => "R80-LIVE-PHANTOM-CLEARED",
         EV_R46_RUNNING_PHANTOM => "R46-RUNNING-PHANTOM healed",
-        EV_W2_ENQ_HEAL_REFUSED => "W2-ENQUEUE-HEAL-REFUSED",
+        // (8 = W2-ENQUEUE-HEAL-REFUSED, retired 2026-12-04)
         EV_LP_WAKE_OUTCOME => "LP-WAKE-OUTCOME",
         EV_LP_WAKE_SKIP_EMPTY => "LP-WAKE-SKIP-EMPTY",
-        EV_FREED_WHILE_LINKED => "FREED-WHILE-LINKED-UNLINKED",
+        // (11 = FREED-WHILE-LINKED-UNLINKED, retired 2026-12-04)
         EV_NR_RUNNING_DESYNC => "NR-RUNNING-DESYNC",
         EV_R56_STEAL => "R56-STEAL",
         EV_R56_SLOT_CAPTURE => "R56-SLOT-CAPTURE-HEALED",
