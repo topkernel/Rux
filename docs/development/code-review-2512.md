@@ -502,3 +502,73 @@ Two NEW later-stage panics the deeper boot exposed (next round):
 
 dev-mqueue.mount keeps failing (the mount_setattr -22 family) — also
 queued.
+
+## P0-U4/U5/U6 round MERGED (2026-12-05)
+
+P0-U5 LANDED: the kernel/user table-link split (new_table drops US —
+the reference's _KERNPG_TABLE; new_table_user for user-mm links —
+_USER_PGTABLE, U set at EVERY level or user walks fault) + late SMAP
+arming in smap_report. copy_page_table_cow and the huge-page mapping
+paths switched to new_table_user for user trees.
+
+P0-U4 LANDED: RAW-FREE-OF-LIVE-TABLE refusal on the page_alloc::
+free_pages PCP fast path. The zone-side watchpoint (mmforensics
+2026-11-15) never ran on exactly the frees mm teardown produces —
+every leaf and table free is order 0, and the order-0/ZoneNormal
+branch handed frames to pcp::free_order0 BEFORE Zone::free_pages, so
+a live-stamped frame re-entered circulation with its ledger bit stale
+(the "PTLEDGER: DOUBLE-ALLOC (still live)" engine behind the x86_64
+Ubuntu crash-loop). Same contract as the zone side: report (first 6,
+with stack), deep capture, poison, leak. driftwatch counter
+free_refused_livetable added.
+
+P0-U6 LANDED (SEED-ALLOC-BAD-POP containment): the pop side now
+REFUSES a block carrying a live refcount instead of printing and
+handing it out — the handout WAS the two-owner collision (the
+producer: a free of a frame some owner still holds — allocated-frame
+re-free or a table/data run freed through the raw path — relinking it
+into the buddy; the cascade ended in the NULL+0x1f08 dereferences
+after the freeze stage). Refusal sites: alloc_from_order (returns
+None; alloc_pages_locked falls through to the next higher order
+instead of failing), the order-0 bulk drain (frame leaks, list and
+free_pages/nr_free accounting stay consistent), the shatter source
+(block leaks whole, members never circulate). Plus a free-side
+refusal: Zone::free_pages refuses blocks with refcount > 1 (R15-3
+discipline — taint + MULTIREF_FREE_COUNT, no console traffic under
+the zone lock); refcount==1 frees stay exempt because multiple
+legitimate caller disciplines (page-table frames via
+free_page_table, compaction, vmap stacks) arrive at exactly 1 — the
+put-first unification (reference __free_pages decrement semantics)
+is the open root work below.
+
+Verification (SMP2 KVM, ub2404, release): CR4.SMAP armed (bit 21 = 1,
+0x350620), zero PTLEDGER lines, zero RAW-FREE refusals, zero
+SEED-ALLOC-BAD-POP refusals, boot reaches nss-lookup.target with
+systemd services up (same depth as the pre-round boots). riscv64
+unit suite green (U6 guards compiled in; skip count matches the
+morning baseline).
+
+## P0-U6 root work still open (2026-12-05)
+
+The pop-side refusal CONTAINS the two-owner class (leak beats
+corruption); the producer remains open: WHICH caller frees a frame
+another owner still holds. Captured instance pfn=2616472 from
+order=3 fits the U4 final-sharpening shape (adjacent table pages
+freed as a data run — the walk's free_pages data-leaf classification,
+mmu_init.rs walk lines ~161/237/350); the U4 PCP guard may already
+have removed that producer family. The full fix is the free-side
+discipline unification: make the funnel decrement-then-free-on-zero
+(the reference __free_pages semantics) and sweep the ~50 raw callers
+(compact/vmap_stack/binder arrive at rc==1 by design today). Queued
+behind the corruption P0s.
+
+Boot-stage #DF (16 KiB task stacks, landed 2026-12-05 4b2c253c9):
+reap_fn double-faults dropping the kthread-registry guard once the
+boot reaches the systemd services stage — the reaper unmaps a stack
+a zombie task is still executing on. Owned by the stack-align line:
+the uncommitted reference-shaped fix (free_thread_stack → call_rcu
+grace-period delay, CONFIG_VMAP_STACK parity) is under its boot
+series. Not part of this round.
+
+dev-mqueue mount_setattr -22 stays queued (mount feature gap, not
+corruption class).

@@ -2627,6 +2627,46 @@ Honest gaps:
   profile shifts every band; re-measure and re-bank at the next gate
   run.
 
+## Two-owner containment round (2026-12-05): the allocator stops
+## handing out live frames (P0-U4 PCP refusal + P0-U6 pop refusals)
+
+Three safety properties landed in one round, all of the same shape —
+a frame/block that is provably not free never circulates again:
+
+- P0-U4 (page_alloc::free_pages): the PCP order-0 fast path refused
+  raw frees of live-stamped page-table frames. Before the guard the
+  fastest free path bypassed the zone-side RAW-FREE-OF-LIVE-TABLE
+  watchpoint entirely (every mm-teardown free is order 0), so a live
+  table frame re-entered circulation with its ledger bit stale — the
+  PTLEDGER DOUBLE-ALLOC engine behind the x86_64 Ubuntu crash-loop.
+  Refusal = report (capped) + deep capture + poison + leak.
+- P0-U6 pop side (mm/zone.rs): a popped block carrying a live
+  refcount is refused at all three handout points (alloc_from_order,
+  the order-0 bulk drain, the shatter source). The old detectors
+  printed and handed the frame out anyway — the handout WAS the
+  two-owner collision. Now: taint + capped report + leak; the
+  allocation falls through to the next higher order instead of
+  failing while good blocks sit above the refused one.
+- P0-U6 free side (mm/zone.rs): frees carrying refcount > 1 are
+  refused (MULTIREF_FREE_COUNT + taint, silent under the zone lock).
+  refcount == 1 frees stay exempt — multiple legitimate caller
+  disciplines (page-table frames, compaction, vmap stacks) arrive at
+  exactly 1 by design; the put-first unification to the reference's
+  __free_pages decrement semantics is the recorded open root work.
+
+Verification: SMP2 KVM Ubuntu 24.04 boot with all three guards armed
+— zero PTLEDGER lines, zero refusal lines, zero taints, systemd
+services stage reached (nss-lookup.target); riscv64 unit suite green
+on the same tree. The guards' cost: two atomic loads per pop on the
+bulk/shatter/alloc paths (the descriptor read the detectors already
+did), no new locks, no new allocation.
+
+Known open boot-stage failure, NOT from this round: the vmap-stack
+reaper #DF on the 16 KiB task stacks (landed 4b2c253c9 the same
+morning) — the reference-shaped call_rcu delay fix is under
+verification in its own line; the boots above stop at the same stage
+with or without this round's guards.
+
 ## Primitive INV index (literal ids — machine-greppable)
 
 Every id below is spelled literally for the unsafe_gate artifact
