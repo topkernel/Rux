@@ -617,3 +617,45 @@ SUCCESS (rc=0) — while sys_mremap_inner has rejected non-page-aligned
 old_addr since March (6da297574). A ring word pair was overwritten
 between the syscall write and the crash dump: the Task-adjacent heap
 corruption reaches the per-task forensic rings too.
+
+## Face 3 adjudicated by HMP (2026-12-05): the GRQ wedge is the
+## strand panic's containment shape — handed to the strand lane
+
+The wedge reproduced on the next SMP8 boot (fixed kernel; gdm
+stage) and the HMP monitor socket captured the live machine state
+per vCPU:
+
+```
+cpu 1/2/4/6/7: RawSpinlock::lock+0x4ef, HLT=0 — spinning on the GRQ
+               lock word (RBX=0xffffffff813bea28 = sched::edges::GRQ)
+cpu 5:         panic_policy::apply+0x3c1, HLT=1 — the panicking CPU,
+               halted by the panic= policy WHILE HOLDING THE GRQ
+cpu 0/3:       irq_arm_i+0x112, HLT=1 — idle
+```
+
+The trigger printed before the freeze:
+
+```
+PANIC: PICK-STRAND-LIVE: RUNNING pid=304 comm=ksoftirqd/0 aff=0x1
+  by-cpu=5 idle_mask=0x0 refused-strand why=3 qword=oncpu=false
+  claim=-1 pk=1
+```
+
+Verdict: the panic handler's containment ALREADY matches the
+reference (the smp_send_stop loop is the first thing panic() does,
+before the first report byte). The wedge mechanism is inherent to the
+shape: the Stop IPI is maskable, and the CPUs that would need to take
+it are spinning inside RawSpinlock::lock with IF=0, so they never see
+it — the same limitation the reference's smp_send_stop has; a panic
+while holding a global runqueue lock leaves the reference's other
+CPUs spinning the same way. The REAL upstream event is the strand
+itself: PICK-STRAND-LIVE fired on cpu5 for ksoftirqd/0 (RUNNING,
+owned by nobody, why=3) — the pick-strand invariant family
+(cf2731881 + the report-convergence series) that its own lane is
+actively hunting. The HMP capture, the lock-word values (locked=0x06
+this boot, 0x08 the previous one — the word encodes more than a
+boolean), and the full panic line above are the hand-off evidence.
+
+Boots and tools from this round (all under
+rux-agents/p0-merge/run/): boot-ub-smpn.sh (SMP-variable boot driver
+with an HMP monitor socket), hmp-cpus.py (per-vCPU RIP/RSP/HLT dump).
