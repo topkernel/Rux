@@ -577,16 +577,27 @@ mod imp {
                 };
                 let Some(rc) = next else { break };
                 let bottom = unsafe { (*rc).bottom };
-                drop(unsafe { alloc::boxed::Box::from_raw(rc) });
                 if !free_stack(bottom as *mut u8) {
-                    // PTE section busy (another cpu): re-queue at the
-                    // front and YIELD — process context, so the schedule
-                    // is safe and lets the holder finish; the wake flag
-                    // path or the next pick re-runs the drain.
+                    // PTE section busy (another cpu): re-queue the box
+                    // (still OWNED — it is dropped only after a successful
+                    // release below) at the front and YIELD — process
+                    // context, so the schedule is safe and lets the holder
+                    // finish; the wake flag path or the next pick re-runs
+                    // the drain.  Dropping the box before this check and
+                    // re-pushing its pointer (the 12-05 bug) left the FIFO
+                    // holding a freed chunk: the retry read the box's
+                    // fields out of reused memory — name/path text became
+                    // `bottom`, and free_stack walked page tables with it,
+                    // unmapping and freeing frames owned by other
+                    // allocations (the buddy then handed those frames to a
+                    // second owner — file content appeared inside kernel
+                    // objects: the rcu callback func, Task fields, the
+                    // memset-dest GPFs with "get_reso"/"nt/san").
                     ARENA_EVICT_FIFO.lock_irqsave().push_front(RcuPtr(rc));
                     crate::sched::schedule();
                     break;
                 }
+                drop(unsafe { alloc::boxed::Box::from_raw(rc) });
             }
 
             // Sleep unless the queue refilled (the ksoftirqd pattern:
