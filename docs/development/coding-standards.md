@@ -161,6 +161,52 @@ Rules:
    page. `pin_user_pages` refuses owner-managed frames: a descriptor
    reference does not hold the owner's memory, and the DMA would outlive
    the owner's release (handle closed and unmapped while in flight).
+11. Memory is released in the shape it was acquired, by the same
+   granularity. A region built from separately allocated frames is
+   released frame by frame; a block free is legitimate only over a
+   block allocation. Incident: the vmap stack allocator built each task
+   stack from order-0 frames (one `alloc_page` per page) and released it
+   as one buddy block (`free_pages(first_frame_pa, log2(pages))`). The
+   frames physically adjacent to the first one belonged to other owners:
+   every stack release handed the buddy 31 live frames (3 at 16 KiB
+   stacks), live page tables among them, and leaked the stack's own.
+   Three OH boots: `RAW-FREE-OF-LIVE-TABLE`, three CPUs in #DF at once
+   with `cr2 == rsp-8` on valid stack addresses (one PTE page of the
+   stack arena gone), `SEED-ALLOC-BAD-POP ... refcount=1` then a page
+   fault with a reserved bit set. The allocator's `free_pages` inspects
+   only the head frame's state, so a block free over foreign frames
+   raises nothing on the way in.
+12. The task kernel stack is the reference THREAD_SIZE (16 KiB,
+   `kernel_stack_size`), and a frame that does not fit is fixed at the
+   source — growing the stack is not a fix (user directive 2026-12-04;
+   the 80 KiB and 128 KiB values only hid the hogs below). Shapes
+   convicted when the 16 KiB stack went in, with the frame before the
+   fix:
+   - a large structure built by value and then copied to its place
+     (`Task::new() -> Self`, 14,848 bytes on the caller's frame):
+     initialize at the final address (`Task::init_at`);
+   - a large buffer on the stack: a 16 KiB file-read chunk in exec,
+     twenty `[u8; PATH_MAX]` path buffers (`sys_mount` alone 9,032
+     bytes), 8 KiB argv/envp staging, the 4 KiB buffers of clone3,
+     openat2, inotify, keys, coredump and swap: heap-allocate
+     (`syscall::file::path_buf()`);
+   - batch state arrays (`[IoCompletion; 128]` with its bookkeeping:
+     12 KiB in the ext4 read-ahead path; `WriteBatch`'s 32 inline slots
+     on the write path): heap-allocate;
+   - a diagnostic function inlined into a hot path: the abort-reason
+     dump's `[(u64, u64, usize); 1024]` (24 KiB) sat in `tkill`'s frame
+     with the event unarmed: `#[inline(never)]`, and its table on the
+     heap;
+   - recursion with a large array per level: the epoll nesting check
+     took 4 KiB per level over six levels: reserve outside the lock,
+     push inside it.
+   Measurement is part of the change: `python3
+   scripts/gate_stack_frames.py` measures every function's frame from
+   the release kernel's disassembly and fails on a function at or above
+   1 KiB that is not in `scripts/stack_frames_baseline.txt`, or one
+   whose frame grew. The check needs no boot. (The cargo dev profile is
+   opt-level 0, where a single frame reaches 21 KiB; it runs with
+   `kernel_stack_size_debug`, so the gate reads the release build.)
 
 Review for:
 - [ ] New unsafe? Right file, per-statement granularity, INV comment
@@ -176,6 +222,11 @@ Review for:
 - [ ] Every refcount decrement arm double-release-audited?
 - [ ] Any mapping of owner-managed memory: one reference held per VMA
       record, released only at zero, mmap offset bounded to the object?
+- [ ] Every release in the same shape as its acquisition (per frame for
+      per-frame allocations; block free only over a block allocation)?
+- [ ] Any array or by-value structure of a few hundred bytes or more on
+      the stack of a task, interrupt or softirq path? Was
+      `scripts/gate_stack_frames.py` run on the release build?
 
 ## 3. Concurrency and lock discipline
 
@@ -252,6 +303,21 @@ Rules:
    `pid_hash_lookup_pinned()` takes its reference after the read-side
    section ended (still open: the count is taken outside
    `rcu_read_lock()`, which the grace period does not cover).
+11. A sleeping lock is never acquired with a raw spinlock or a
+   preemption-disabled section held. A contended rwsem parks
+   (`restore_irq` + `schedule`), and the woken task may resume on
+   another CPU: the spinlock it still holds is then released by a
+   non-holder, and everything the irqsave section was keeping out ran
+   in the meantime. Take the sleeping lock first and keep the spinlock
+   inside it, or drop the spinlock when the sleeping lock already
+   serializes the same region. Incident: `sys_brk` took the per-mm
+   `brk_lock` (`lock_irqsave`) and then the mm-surgery rwsem and the
+   VMA write lock; a contended writer parked inside the section
+   (`SCHEDULE-HOLDOUT caller=rwsem.rs`), resumed on another CPU and
+   panicked with "spinlock released by non-holder: HOLDER-MIGRATED"
+   (OH boot, pid 331). The rwsem was already the whole-call
+   serialization the reference's mmap_lock provides, so the spinlock
+   was removed.
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
@@ -270,6 +336,8 @@ Review for:
       `ct_idle_enter()`/`ct_irq_enter()` accounting?
 - [ ] Any RCU lookup that takes a reference to the found object after
       `rcu_read_unlock()`?
+- [ ] Any rwsem, mutex or allocation that can park taken while a raw
+      spinlock or an irqsave/preempt-disabled section is held?
 
 ## 4. Scheduler and task lifecycle
 
