@@ -19188,15 +19188,41 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                     return MmFaultResult::PermissionDenied;
                 }
 
-                // Find VMA
-                let vma_mgr = addr_space.vma_read();
-                let vma = match vma_mgr.find(page_virt_addr) {
-                    Some(v) => v,
-                    None => {
+                // Find VMA. DEFECT-C (the LTP mmap1 false-kill class): the VMA
+                // read guard is dropped before the fill (the R73 pinch rule),
+                // so a sibling thread's munmap can complete between the
+                // faulting instruction and this lookup — the find sees
+                // absence for a mapping that WAS live at fault time, and
+                // refusing here killed an innocent task. The guard cannot be
+                // held across the fill's file read; instead RETRY the find
+                // once under a fresh guard before refusing: only a mapping
+                // absent on BOTH lookups falls to the
+                // stack-expansion/SIGSEGV path.
+                let mut vma_mgr = addr_space.vma_read();
+                let mut vma = vma_mgr.find(page_virt_addr);
+                if vma.is_none() {
+                    drop(vma_mgr);
+                    vma_mgr = addr_space.vma_read();
+                    vma = vma_mgr.find(page_virt_addr);
+                    if vma.is_none() {
                         drop(vma_mgr);
+                        // Budgeted refusal print (12/boot): absent on BOTH
+                        // finds — the true-gap face (the racing thread
+                        // really unmapped), which the expansion fallback
+                        // decides.
+                        static MISS_N: core::sync::atomic::AtomicUsize =
+                            core::sync::atomic::AtomicUsize::new(0);
+                        if MISS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+                            crate::pr_err!(
+                                "UFILL-MISS2 pid={} addr={:#x} — absent on retry",
+                                crate::process::current_pid(),
+                                fault_addr.as_usize()
+                            );
+                        }
                         return try_expand_stack(addr_space, fault_addr, flags, root_ppn);
                     }
-                };
+                }
+                let vma = vma.unwrap();
 
                 // Get VMA attributes
                 let vma_flags = vma.flags();
