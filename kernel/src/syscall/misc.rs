@@ -4282,7 +4282,11 @@ pub(crate) static EVENTFD_OPS: crate::fs::FileOps = crate::fs::FileOps::builder(
 
 /// timerfd backend: timer + expiration counter
 struct TimerFd {
-    /// Clock ID (CLOCK_REALTIME=0, CLOCK_MONOTONIC=1)
+    /// Clock ID as passed to timerfd_create: CLOCK_REALTIME=0,
+    /// CLOCK_MONOTONIC=1, CLOCK_BOOTTIME=7 and the ALARM variants
+    /// CLOCK_REALTIME_ALARM=8 / CLOCK_BOOTTIME_ALARM=9. With no suspend
+    /// support BOOTTIME tracks MONOTONIC, and an ALARM clock is its base
+    /// clock — only the REALTIME-derived ids need the wallclock shift.
     clockid: i32,
     /// Kernel timer ID (0 = disarmed)
     kernel_timer_id: u64,
@@ -5066,7 +5070,8 @@ fn read_inotify_path(ptr: *const u8, buf: &mut [u8]) -> Result<alloc::string::St
 /// sys_timerfd_create - Create timer file descriptor
 ///
 /// # Arguments
-/// - args[0]: clockid - clock ID (CLOCK_REALTIME=0, CLOCK_MONOTONIC=1)
+/// - args[0]: clockid - clock ID (CLOCK_REALTIME=0, CLOCK_MONOTONIC=1,
+///   CLOCK_BOOTTIME=7, CLOCK_REALTIME_ALARM=8, CLOCK_BOOTTIME_ALARM=9)
 /// - args[1]: flags - TFD_CLOEXEC, TFD_NONBLOCK
 pub fn sys_timerfd_create(args: SyscallArgs) -> i64 {
     // lb-lane hunt (syscost census): nr=281 (timerfd_create) ran 111k
@@ -5134,16 +5139,41 @@ fn sys_timerfd_create_inner(args: SyscallArgs) -> i64 {
     let clockid = args[0] as i32;
     let flags = args[1] as i32;
 
-    // Only CLOCK_REALTIME and CLOCK_MONOTONIC supported
-    if clockid != 0 && clockid != 1 {
-        return -(errno::EINVAL as i64);
-    }
-
-    // Validate flags
+    // Validate flags (TFD_CLOEXEC, TFD_NONBLOCK are the whole set —
+    // reference TFD_CREATE_FLAGS).
     const TFD_CLOEXEC: i32 = 0x80000;
     const TFD_NONBLOCK: i32 = 0x800;
     if flags & !(TFD_CLOEXEC | TFD_NONBLOCK) != 0 {
         return -(errno::EINVAL as i64);
+    }
+
+    // The reference's accepted clockids: MONOTONIC, REALTIME, BOOTTIME and
+    // the two ALARM variants. sd-event opens its per-clock timerfd with
+    // the caller's clock id as is — systemd-timesyncd arms its save-time
+    // event on CLOCK_BOOTTIME, which used to fail here with EINVAL and
+    // kill the daemon ("Failed to add save time event: Invalid argument").
+    const CLOCK_REALTIME: i32 = 0;
+    const CLOCK_MONOTONIC: i32 = 1;
+    const CLOCK_REALTIME_ALARM: i32 = 8;
+    const CLOCK_BOOTTIME: i32 = 7;
+    const CLOCK_BOOTTIME_ALARM: i32 = 9;
+    if !matches!(
+        clockid,
+        CLOCK_REALTIME
+            | CLOCK_MONOTONIC
+            | CLOCK_REALTIME_ALARM
+            | CLOCK_BOOTTIME
+            | CLOCK_BOOTTIME_ALARM
+    ) {
+        return -(errno::EINVAL as i64);
+    }
+
+    // The ALARM clockids wake the system from suspend: CAP_WAKE_ALARM
+    // (reference timerfd_create: EPERM without it).
+    if (clockid == CLOCK_REALTIME_ALARM || clockid == CLOCK_BOOTTIME_ALARM)
+        && !crate::security::capable(crate::security::CAP_WAKE_ALARM)
+    {
+        return -(errno::EPERM as i64);
     }
 
     let fdtable = match crate::sched::get_current_fdtable() {
@@ -5358,8 +5388,10 @@ pub fn sys_timerfd_settime(args: SyscallArgs) -> i64 {
         let abs_ns = (val_sec.max(0) as u64)
             .saturating_mul(1_000_000_000)
             .saturating_add(val_nsec.max(0) as u64);
-        let abs_mono_ns = if tfd.clockid == 0 {
-            // CLOCK_REALTIME: shift into the monotonic domain.
+        // REALTIME-derived clocks (CLOCK_REALTIME and CLOCK_REALTIME_ALARM)
+        // carry wallclock values: shift into the monotonic domain. The
+        // MONOTONIC/BOOTTIME family is already boot-relative.
+        let abs_mono_ns = if tfd.clockid == 0 || tfd.clockid == 8 {
             abs_ns.saturating_sub(crate::syscall::time::wall_epoch_offset_ns())
         } else {
             abs_ns

@@ -304,6 +304,8 @@ pub mod reparent_safety;
 #[cfg(feature = "unit-test")]
 pub mod cgroup_membership;
 #[cfg(feature = "unit-test")]
+pub mod timerfd_clockids;
+#[cfg(feature = "unit-test")]
 pub mod fork;
 #[cfg(feature = "unit-test")]
 pub mod execve;
@@ -637,6 +639,8 @@ pub fn run_all_tests() {
     // cgroup v2 membership hooks on a synthetic task (attach / migrate /
     // fork-inherit / exit-leave): kernel/src/tests/cgroup_membership.rs.
     cgroup_membership::test_cgroup_membership();
+    // timerfd_create clockid set (kernel/src/tests/timerfd_clockids.rs).
+    timerfd_clockids::test_timerfd_clockids();
 
     test_group_start("fork");
     fork::test_fork();
