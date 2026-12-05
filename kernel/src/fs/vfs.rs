@@ -3858,7 +3858,20 @@ pub fn vfs_mkdir(pathname: &str, mode: u32) -> Result<(), i32> {
 
     // Call mkdir through inode_operations (INV-VFSOPS-1 dispatcher; the
     // unsupported errno below is the original fn-None branch — EROFS).
-    let inode_mode = InodeMode::new(InodeMode::S_IFDIR | (mode & 0o7777));
+    //
+    // Linux vfs_prepare_mode for a directory (vfs_mkdir: mask_perms
+    // S_IRWXUGO | S_ISVTX, type 0): mode_strip_sgid leaves a directory's
+    // mode alone, then mode_strip_umask ANDs out the calling task's umask
+    // (no Rux filesystem carries POSIX ACLs, so the strip is never
+    // deferred to the filesystem). File creation always took this step
+    // (prepare_create_mode); mkdir did not, so `mkdir(p, 0777)` under
+    // umask 022 came out 0777 — systemd's /run/user landed world-writable
+    // (ub2404).
+    let umask = match crate::sched::current() {
+        Some(task) => task.get_umask(),
+        None => 0o022,
+    };
+    let inode_mode = InodeMode::new(InodeMode::S_IFDIR | ((mode & 0o7777) & !umask));
     let new_inode = match ops.call_mkdir(
         parent_inode.as_ref(),
         name.as_bytes(),
