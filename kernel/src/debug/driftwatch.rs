@@ -75,7 +75,8 @@ pub static ZERO_PUT: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITE
 /// free_pages() outcomes (page_alloc::free_pages):
 /// 0 = returned to a zone, 1 = refused still-MAPPED, 2 = WILD addr,
 /// 3 = refused boot-reserved, 4 = refused text-stamp foreign,
-/// 5 = no zone matched (fell off the end).
+/// 5 = no zone matched (fell off the end),
+/// 6 = refused live-PT-stamp raw free (P0-U4 PCP bypass guard).
 pub static FREE_OK: AtomicUsize = AtomicUsize::new(0);
 pub static FREE_REFUSED_MAPPED: AtomicUsize = AtomicUsize::new(0);
 pub static FREE_DROPPED_WILD: AtomicUsize = AtomicUsize::new(0);
@@ -106,6 +107,13 @@ pub static MM_POISONED: AtomicUsize = AtomicUsize::new(0);
 /// Free attempts REFUSED because the frame is quarantined (the free-side
 /// half of the quarantine: poisoned frames never re-enter the allocator).
 pub static MM_POISON_FREES: AtomicUsize = AtomicUsize::new(0);
+/// Raw frees REFUSED because the frame carries a LIVE PT-ledger stamp on
+/// the page_alloc::free_pages funnel (P0-U4, 2026-12-04: the PCP order-0
+/// fast path bypassed the zone-side RAW-FREE-OF-LIVE-TABLE watchpoint, so
+/// a live page-table frame re-entered circulation with its stamp stale —
+/// the "PTLEDGER: DOUBLE-ALLOC (still live)" engine). Each refusal leaked
+/// one frame instead of double-tracking it.
+pub static FREE_REFUSED_LIVETABLE: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 pub fn note_zero_put(site: usize) {
@@ -139,6 +147,10 @@ pub fn report() {
     let v = FREE_REFUSED_TEXT.load(Ordering::Relaxed);
     if v != 0 {
         crate::println!("DRIFTWATCH free_refused_text={}", v);
+    }
+    let v = FREE_REFUSED_LIVETABLE.load(Ordering::Relaxed);
+    if v != 0 {
+        crate::println!("DRIFTWATCH free_refused_livetable={}", v);
     }
     let v = FREE_NO_ZONE.load(Ordering::Relaxed);
     if v != 0 {

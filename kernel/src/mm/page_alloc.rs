@@ -1334,6 +1334,42 @@ pub fn free_pages(addr: usize, order: usize) {
 
     let pfn = phys_to_pfn(addr);
 
+    // P0-U4 (2026-12-04): RAW-FREE-OF-LIVE-TABLE refusal for the PCP fast
+    // path. The order-0/ZoneNormal branch below hands the frame to
+    // pcp::free_order0 BEFORE Zone::free_pages — so the zone-side
+    // RAW-FREE-OF-LIVE-TABLE watchpoint (mmforensics 2026-11-15: refuse +
+    // poison a live-stamped page-table frame freed through the raw path)
+    // never ran on exactly the frees mm teardown produces (every leaf and
+    // table free is order 0). A frame freed that way re-entered
+    // circulation with its ledger bit still set, and the next table
+    // allocation of that frame printed
+    // "PTLEDGER: DOUBLE-ALLOC ppn=... (still live)" and poisoned — the
+    // x86_64 Ubuntu crash-loop. A live ledger stamp has NO legitimate raw
+    // free (legit table frees clear the stamp via PtLedger::take() first);
+    // same contract as the zone-side watchpoint: report, poison, leak.
+    if crate::arch::mm::mmu_init::alloc_stage_is_late()
+        && crate::arch::mm::mmu_init::PtLedger::is_live_table(pfn as u64)
+    {
+        dw::FREE_REFUSED_LIVETABLE
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        static LIVETABLE_REPORTS: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if LIVETABLE_REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 6 {
+            crate::pr_err!(
+                "free_pages: RAW-FREE-OF-LIVE-TABLE pfn={:#x} order={} by pid={} — refused + poisoned (PCP bypass, P0-U4)",
+                pfn,
+                order,
+                crate::process::current_pid()
+            );
+            crate::debug::backtrace::dump_stack();
+        }
+        // Deep capture names the frame's incarnation history and the live
+        // tree still linking it (internally gated + rate-limited).
+        crate::debug::mmforensics::capture_frame(pfn, "raw-free-live-table-pcp");
+        crate::arch::mm::mmu_init::PtLedger::poison_table(pfn as u64);
+        return;
+    }
+
     // Try to free to the Zone system first
     // SAFETY: exclusive node access — caller must ensure no concurrent mutation.
     if let Some(node) = super::pglist::first_node_mut() {
@@ -1355,7 +1391,8 @@ pub fn free_pages(addr: usize, order: usize) {
                         // Per-CPU pageset fast path (perf review
                         // 2026-10-31): eligible order-0 frames cache on
                         // this CPU with no zone-lock round trip; every
-                        // tripwire above (mapped/wild/reserved/text) has
+                        // tripwire above (mapped/wild/reserved/text and
+                        // the P0-U4 RAW-FREE-OF-LIVE-TABLE refusal) has
                         // already passed, and pcp::free_order0 owns the
                         // OnPcp double-free tripwire. Cache full -> the
                         // drain inside free_order0 returns frames to the
