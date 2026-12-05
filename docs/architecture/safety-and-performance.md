@@ -2808,3 +2808,19 @@ every accepted-vs-refused IPI event is visible on the console, and
 the INIT-face hypothesis (IPIs aimed at a cpu parked in
 INIT/SIPI-wait) is directly testable: refused sends ARE the face's
 witness.
+
+## First live catch (2026-12-05, same boot): an early-boot send
+## refusal, witnessed by the ESR as it happened
+
+The verification boot stalled EARLY (7.5 KB, pre-mount) with the ESR
+channel firing: cpu1's error latch = Send accept error (bit 2) +
+Redirectable IPI (bit 4), 27 reports at the cap — while cpu0 sat in
+smp_call_function (+0xc8: the send/wait path) and cpu1 in the IPI arm
+body. The witness works: an IPI send was refused by its destination
+cpu at a live moment, exactly the class the INIT-face hypothesis
+predicted (a target cpu not accepting delivery), and the ESR names
+it on the console at the moment it happens. Attribution (which send
+site, which target, and whether the target was in an INIT/SIPI-wait
+window at that instant) is the next capture round — the standing
+instruments (show_regs full frame on faults, the ESR channel, the
+leakhunt flag) are all in place.
