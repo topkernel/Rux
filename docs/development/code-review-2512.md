@@ -925,3 +925,29 @@ aged candidate) and the refusing gate names itself.
 Hand-off: merge-bf's strand lane (active); captures complete —
 reproducer, two frozen machines, the idle-protocol statics, and the
 why=3 decode.
+
+## The flood face (2026-12-05): the corruptor live on current main,
+## diagnostic values printed as garbage
+
+The panic=5 cycling boot on current main caught the corruptor in its
+flood face: ~30 KB/s of console output with NO panic — the
+PARAM-STALL printer (pid1's stall detector) re-firing endlessly,
+its unix-fd inventory rows printing the template with EMPTY/garbage
+values; the EPREBIND/P1PWAIT/socksnap diagnostics likewise printing
+empty templates and binary fragments; the PARAM-STALL "trace-tail
+begin/end" block EMPTY between the markers; the post-panic reboot
+wedge (panic_reboot never completes). cpu0 sat in
+Uart::puts_batch driving the flood; cpu1 looped in
+handle_page_fault.
+
+Reading: the diagnostic TEMPLATES (rodata) print intact — the
+VALUES are garbage: the objects the diagnostics read (pid1's
+fdtable/socket state, the trace-tail record ring) are scribbled.
+This is the broadest observed face of the roaming corruptor on the
+current main (previously: rcu callback list, Task fields, mm_ops
+ring, softirq stack text). The flood face is a live reproduction
+vehicle for the hunt: every PARAM-STALL pass prints the corrupted
+values on the console — the value distribution across passes
+characterizes the writer. The show_regs full-frame capture remains
+armed for the strike face; the flood face adds the value-capture
+channel (the serial log of a flooded boot IS the sample set).
