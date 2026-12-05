@@ -1387,8 +1387,13 @@ pub fn init_secondary() {
 /// standing budget discipline (static-N cap — an error storm cannot
 /// flood the console).
 pub fn esr_error_handler() {
-    // First tickle the hardware, only then report what went on.
-    reg_write(XAPIC_LVT_ERROR, X2APIC_LVT_ERROR, APIC_ERROR_VECTOR as u32);
+    // First tickle the hardware, only then report what went on. The
+    // tickle is a ZERO write to the ESR ITSELF (0x280/0x803) — that is
+    // what clears the latched bits (the reference's apic_write(APIC_ESR,
+    // 0)); rewriting the LVT ERR entry leaves the latch set and the
+    // vector refires forever (the interrupt storm that stalled the
+    // first armed boot behind the print cap).
+    reg_write(0x280, 0x803, 0);
     let v = reg_read(0x280, 0x803) & 0xff;
     if v == 0 {
         return;
