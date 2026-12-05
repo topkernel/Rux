@@ -6609,9 +6609,50 @@ pub fn wake_up_enqueue_opt(
                     && claim == -1
                     && !crate::sched::edges::task_shared(task).on_cpu()
                 {
+                    // Producer-hunt payload (all under this GRQ hold): the
+                    // pick→switch ledger verdict (an intact publish with no
+                    // affirm/abort = a SWITCHLESS pick, and psledger names
+                    // the publishing cpu), the per-task pick phase, the
+                    // slot table with its writer tags, the SWITCHING_OUT
+                    // marks, and the victim's own timeline words.
+                    let ledger = crate::sched::sched::psledger_peek(task);
+                    let phase = crate::sched::sched::pick_trace_peek(task);
+                    let mut slot_words: [(u64, u64, u64); MAX_CPUS] =
+                        [(0, 0, 0); MAX_CPUS];
+                    for c in 0..MAX_CPUS {
+                        slot_words[c] = (
+                            cpu_state(c).current as u64,
+                            SLOT_WRITER[c].load(core::sync::atomic::Ordering::Relaxed) as u64,
+                            SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire) as u64,
+                        );
+                    }
+                    let onrq = crate::sched::edges::task_shared(task)
+                        .sched_entity()
+                        .on_rq
+                        .load(core::sync::atomic::Ordering::Relaxed);
+                    let (sp, ra) = {
+                        let th = crate::sched::edges::task_shared(task).thread();
+                        (th.sp as u64, th.callee.ret_addr as u64)
+                    };
                     panic!(
-                        "R119-STALE-LIVE: RUNNING pid={} carries a live pick mark but is on no queue and no cpu (pick mark leaked)",
-                        crate::sched::edges::task_shared(task).pid()
+                        "R119-STALE-LIVE: RUNNING pid={} carries a live pick mark but is on no queue and no cpu (pick mark leaked) comm={} qword=oncpu={} claim={} pk={} linked={} on_rq={} ti_cpu={} sp={:#x} ra={:#x} psledger={:?} pick_phase={:?} slots={:?}",
+                        crate::sched::edges::task_shared(task).pid(),
+                        {
+                            let c = crate::sched::edges::task_shared(task).comm();
+                            let n = c.iter().position(|&b| b == 0).unwrap_or(c.len());
+                            core::str::from_utf8(&c[..n]).unwrap_or("?")
+                        },
+                        crate::sched::edges::task_shared(task).on_cpu(),
+                        claim,
+                        pk,
+                        linked,
+                        onrq,
+                        crate::sched::edges::task_shared(task).ti_cpu(),
+                        sp,
+                        ra,
+                        ledger,
+                        phase,
+                        slot_words,
                     );
                 }
             }
