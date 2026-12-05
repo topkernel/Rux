@@ -175,6 +175,12 @@ static NEXT_INO_BASE: AtomicU64 = AtomicU64::new(1 + CGROUP_INO_STRIDE);
 /// period-rollover tree walk to "there is at least one limited cgroup").
 static CPU_LIMITED_NODES: AtomicU64 = AtomicU64::new(0);
 
+/// Number of cgroups that currently carry a memory.max limit. At zero no
+/// charge can exceed a limit, so charge_bytes skips the per-level limit
+/// verification (which takes the controllers lock at every ancestor of
+/// the mmap caller's chain) — one atomic load instead.
+static MEMORY_LIMITED_NODES: AtomicU64 = AtomicU64::new(0);
+
 impl CgroupNode {
     /// Root node constructor.
     fn new_root() -> Self {
@@ -401,9 +407,12 @@ pub fn cgroup_rmdir(parent: &Arc<CgroupNode>, name: &str) -> Result<(), i32> {
     }
 
     // A limited cgroup disappearing must not leave the tick-time walk
-    // counting a dead node.
+    // counting a dead node, nor the charge verification gated open.
     if node.controllers.lock_irqsave().cpu_quota_ns.load(Ordering::Acquire) != LIMIT_MAX {
         CPU_LIMITED_NODES.fetch_sub(1, Ordering::AcqRel);
+    }
+    if node.controllers.lock_irqsave().memory_max_bytes.load(Ordering::Acquire) != LIMIT_MAX {
+        MEMORY_LIMITED_NODES.fetch_sub(1, Ordering::AcqRel);
     }
 
     let removed = children.remove(name);
@@ -761,6 +770,16 @@ pub fn note_cpu_limit_changed(node: &Arc<CgroupNode>, was_limited: bool, now_lim
     }
 }
 
+/// Account for a memory.max write (fs::cgroup): track the limited-node
+/// count that gates the limit verification in charge_bytes.
+pub fn note_memory_limit_changed(was_limited: bool, now_limited: bool) {
+    if was_limited && !now_limited {
+        MEMORY_LIMITED_NODES.fetch_sub(1, Ordering::AcqRel);
+    } else if !was_limited && now_limited {
+        MEMORY_LIMITED_NODES.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 // ============================================================================
 // memory controller
 // ============================================================================
@@ -773,7 +792,11 @@ fn charge_bytes(node: &CgroupNode, bytes: u64) -> bool {
     node.for_each_ancestor(|n| {
         n.memory_usage_bytes.fetch_add(bytes, Ordering::AcqRel);
     });
-    // ...then verify every level, rolling back on failure.
+    // ...then verify every level, rolling back on failure. With no cgroup
+    // limited anywhere no level can refuse, so the locked pass is skipped.
+    if MEMORY_LIMITED_NODES.load(Ordering::Acquire) == 0 {
+        return true;
+    }
     let mut over = false;
     node.for_each_ancestor(|n| {
         let controllers = n.controllers.lock_irqsave();

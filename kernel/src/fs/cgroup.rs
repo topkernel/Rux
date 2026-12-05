@@ -420,10 +420,15 @@ fn apply_memory_max(node: &CgroupNode, input: &str) -> i32 {
             Err(_) => return errno::Errno::InvalidArgument.as_neg_i32(),
         }
     };
-    node.controllers
-        .lock_irqsave()
-        .memory_max_bytes
-        .store(max, Ordering::Release);
+    let was_limited;
+    let now_limited;
+    {
+        let controllers = node.controllers.lock_irqsave();
+        was_limited = controllers.memory_max_bytes.load(Ordering::Acquire) != LIMIT_MAX;
+        controllers.memory_max_bytes.store(max, Ordering::Release);
+        now_limited = max != LIMIT_MAX;
+    }
+    cgroup::note_memory_limit_changed(was_limited, now_limited);
     0
 }
 
