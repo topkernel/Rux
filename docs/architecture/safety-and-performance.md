@@ -2524,6 +2524,109 @@ Honest gaps:
   cpu_entry_area with guard pages); protection belongs to the
   stack-infrastructure lane.
 
+## Stack-size alignment round (2026-12-05): the task stack at the reference THREAD_SIZE
+
+The task kernel stack went from 128 KiB to the reference THREAD_SIZE
+(16 KiB; `Kernel.toml` `kernel_stack_size`), the IST exception stacks
+from 16 KiB to the reference EXCEPTION_STKSZ (8 KiB x 4), and every
+chain that overflowed the new size was fixed at the source. The earlier
+80 KiB / 128 KiB values had only hidden the hogs; the user directive of
+2026-12-04 makes a frame that does not fit a defect, never a reason to
+grow the stack.
+
+Frames removed from task paths (release build, frame bytes before ->
+after):
+- `alloc_task_slot` 14,912 -> 64: `Task` (14,848 bytes) was returned by
+  value and copied through the caller's frame; it is now written field
+  by field at its final address (`Task::init_at`, the field list shared
+  with the struct literal by a macro so a missing field cannot compile);
+- `do_execve` 16,384-class -> 1,088: the ELF image was read through a
+  16 KiB stack chunk; it is read straight into the heap buffer;
+- `fill_page_cache_batch` 12,072 -> 328, `ext4_dio_read_batched`
+  10,520 -> 600, `sync_dirty_blocks_batched` 6,920 -> 312,
+  `ext4_flush_dirty_inode` 9,864 -> 968: batch bookkeeping arrays
+  (`[IoCompletion; 128]`, `WriteBatch`'s 32 inline slots) moved to the
+  heap;
+- `send_signal_from_user_tkill` 24,840 -> under 1 KiB: the
+  abort-reason dump with its `[(u64, u64, usize); 1024]` table was
+  inlined into `tkill` even with the event unarmed;
+- `sys_mount` 9,032 -> 872 and twenty other syscall sites: `[u8;
+  PATH_MAX]` path buffers replaced by `syscall::file::path_buf()`;
+  argv/envp staging (8 KiB x 2), clone3, openat2, inotify, key
+  descriptions, coredump and swap (4 KiB each) likewise;
+- the epoll nesting check took a 4 KiB member array per recursion level
+  (six levels): the array is reserved outside the lock and filled
+  inside it.
+
+Two memory-corruption bugs the smaller stack exposed:
+- the vmap stack release freed separately allocated frames as one buddy
+  block (`free_stack`: `free_pages(first_frame_pa, log2(pages))` over a
+  body built one `alloc_page` per page). Every stack release handed the
+  buddy frames that belonged to other owners - 31 per release at 128 KiB
+  stacks, 3 at 16 KiB - live page tables among them, and leaked the
+  stack's own. Observed before the fix: `RAW-FREE-OF-LIVE-TABLE`; three
+  CPUs in #DF at once with `cr2 == rsp-8` on valid stack addresses (one
+  PTE page of the stack arena gone); `SEED-ALLOC-BAD-POP ... refcount=1`
+  followed by "#PF RSVD-bit set in paging structures". Released frame
+  by frame now, the way the reference's `vfree` does.
+- `sys_brk` held an irq-saving spinlock (`brk_lock`) across the sleeping
+  mm-surgery rwsem; a contended writer parked inside the section and
+  resumed on another CPU: "spinlock released by non-holder:
+  HOLDER-MIGRATED". The rwsem is the whole-call serialization (the
+  reference's mmap_lock role); the spinlock is gone.
+
+Guard: `scripts/gate_stack_frames.py` reads the release kernel's
+disassembly, measures every function's stack reservation (8 bytes per
+push plus every `sub $imm,%rsp`), and fails on a function at or above
+1 KiB that is not in `scripts/stack_frames_baseline.txt` or whose frame
+grew. Static; no boot needed.
+
+Evidence (x86_64 release, KVM, SMP4, OH image):
+- 16 KiB stack without the hog fixes: the boot overflowed at its second
+  exec. With them: exec 16 services, pid 540+, zero stack overflow in
+  every boot since (11 boots counted in this round).
+- after the release-shape fix: 7 consecutive boots with no page-table
+  ledger report, no #DF, no stack overflow; the boot reaches
+  render_service and its first DRM ioctl in 2-4 s of guest time
+  (earlier boots needed most of 130 s to reach a corrupted pid 540+).
+- remaining frames at or above 2.5 KiB in the release build, not on the
+  boot path: `ext4_file_write_src` 5,176; `timer_softirq_handler` 4,328;
+  `do_clone` 3,208; `handle_debug` 3,000; `capture_frame` 2,928;
+  `do_execve_elf` 2,824; `handle_mm_fault` 2,696; the standard
+  library's stable-sort driver 4,152 at each of its instantiations.
+
+Adopted in the same round: the dev profile now compiles optimized
+(`[profile.dev]` opt-level 2 — the reference builds everything -O2; its
+debug kernels are -O2 + debug info). At opt-level 0 the dev kernel could
+not run the 16 KiB stack at all (95 functions at 4 KiB or more, the
+syscall dispatch frame alone 21,656 bytes); at opt-level 2 the dev
+frames sit at the release class (task-path max 4,856 vs release 5,176),
+every profile runs the same 16 KiB stack, and the suite exercises the
+configuration the release kernel runs. The earlier A/B (the 108th
+experiment) already showed the optimized dev profile boots better:
+4/4 OH ladders, median 21.82 s, vs 1/4 for opt-level 0. Costs, on the
+record: gdb debugging pays optimized codegen (variables optimized out,
+stepping jumps), and the perf-gate bands need re-measuring at the next
+gate run (stated as not-run this round).
+
+Honest gaps:
+- riscv64 and aarch64 task stacks have no guard page: an overflow
+  there is silent.
+- the OH boot on the 16 KiB kernel still stops around pid 600 after the
+  two fixes above, by two remaining causes under investigation: a
+  return address of the stack-reaper thread found written into the
+  HPET timekeeper's static page (the kernel BUGs on the pair mismatch),
+  and an exit of the virtual machine with no further serial output.
+- suites at commit time: riscv64 unit suite green (all passed, failed 0,
+  the real opt2 rebuild); the x86 suite needs a longer wrapper budget on
+  the 16 KiB kernel (900 s timed out mid-suite with every group up to
+  its stop point passing; rerunning with 1800 s), aarch64 rerun queued
+  behind it; both verdicts report when they land.
+- the performance gate (syscost census / pbench / IF=0) was NOT run for
+  this round: report stands as not-run. Adopting the optimized dev
+  profile shifts every band; re-measure and re-bank at the next gate
+  run.
+
 ## Primitive INV index (literal ids — machine-greppable)
 
 Every id below is spelled literally for the unsafe_gate artifact
