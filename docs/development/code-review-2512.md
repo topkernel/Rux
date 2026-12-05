@@ -989,3 +989,18 @@ to the vector in both apic init paths, and print with a rate cap
 same budget discipline as every other report). Payoff: a corrupted
 ICR write (the INIT-face candidate) fires the ESR on the SENDING
 cpu and the console names it in the reference's own format.
+
+## SKIP_HIST scan result (2026-12-05): the idle walk's refusals are
+## outside the recording points
+
+trace_event=rux:schedtrace arms (no "no such event" warning on the
+boot log), the event gates are open — yet the SKIP_HIST table scans
+EMPTY (all 256 slots zero) on the frozen strand machine. The
+strand candidate's refusals flow through pick-walk branches that do
+not reach note_pick_skip: the recording points cover the decision
+path of one walk shape, and the IDLE walk's refusal path (the
+50+ ticks that refused ksoftirqd/1 on its own pinned cpu) is outside
+them. Next step: extend the recording to the idle walk's refusal
+point (same note_pick_skip, same event gate — a coverage fix, not a
+new instrument), re-run the reproducer, and the histogram names the
+gate directly.
