@@ -86,6 +86,15 @@ use core::sync::atomic::{AtomicU64, AtomicUsize};
 // caller_return_address moved to crate::sync::edges (unsafe.rs) —
 // mainline consolidation; the register-read contract lives with it.
 
+/// Set by the panic handler before smp_send_stop: spinners see it and
+/// park themselves (panic_smp_self_stop) instead of burning their cpu on
+/// a lock whose holder is parked in the panic halt (the strand panic
+/// halts cpu0 holding the GRQ; every other cpu spins on the GRQ word
+/// forever — the observed full-machine freeze after the OH strand
+/// panic).
+pub static PANIC_IN_PROGRESS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 pub struct RawSpinlock {
     /// THE single authority for the lock's state: `0` = free,
     /// `cpu + 1` = held by `cpu` (grq-source-fix, 2026-11-19).
@@ -316,6 +325,17 @@ impl RawSpinlock {
                 break;
             }
             while self.locked.load(Ordering::Relaxed) != 0 {
+                // Reference panic_smp_self_stop (kernel/panic.c): once
+                // some cpu panicked, spinners stop THEMSELVES instead of
+                // burning their cpu on a lock whose holder is parked in
+                // the panic halt (the strand panic halts cpu0 holding the
+                // GRQ; every other cpu spins on the GRQ word forever).
+                if PANIC_IN_PROGRESS.load(Ordering::Acquire) {
+                    crate::arch::cpu::disable_irq();
+                    loop {
+                        crate::arch::cpu::wfi();
+                    }
+                }
                 spins = spins.wrapping_add(1);
                 // RUNQ-STRAND fix: a provably-preemptible waiter must not
                 // monopolize its CPU until the holder releases — yield

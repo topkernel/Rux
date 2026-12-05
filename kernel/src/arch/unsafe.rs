@@ -14440,6 +14440,85 @@ irq_exit_maybe_preempt_kernel(regs_ref);
         }
 
         /// IPI arm body (vectors IPI_FIRST..=IPI_LAST) — verbatim move.
+        /// The panic-path Stop IPI parks the cpu forever; BEFORE parking,
+        /// the interrupted context is snapshotted here (indexed by cpu) so
+        /// the frozen machine stays diagnosable — the reference's
+        /// nmi_shootdown saves each cpu's processor state before stop;
+        /// without it the Stop IPI destroys the only evidence of what the
+        /// stopped cpu was doing (every panic-freeze capture showed only
+        /// the park loop). #[no_mangle] keeps the symbol for the
+        /// post-freeze inspection tooling; the writes are the reason this
+        /// lives in the audited floor.
+        #[repr(C)]
+        pub struct StopCpuState {
+            pub saved: core::sync::atomic::AtomicU64,
+            pub rip: core::sync::atomic::AtomicU64,
+            pub rsp: core::sync::atomic::AtomicU64,
+            pub rbp: core::sync::atomic::AtomicU64,
+            pub rflags: core::sync::atomic::AtomicU64,
+            pub cs: core::sync::atomic::AtomicU64,
+            pub ss: core::sync::atomic::AtomicU64,
+            pub gpr: [core::sync::atomic::AtomicU64; 14], // rax rbx rcx rdx rsi rdi rbp r8..r15
+            pub cr3: core::sync::atomic::AtomicU64,
+        }
+
+        // SAFETY: each slot is written only by its own cpu (indexed by
+        // cpu_id) with the live interrupted frame; Relaxed stores suffice
+        // (single writer, crash-context readback by the host inspector).
+        #[no_mangle]
+        pub static mut STOP_CPU_STATE:
+            [StopCpuState; crate::config::MAX_CPUS] =
+            [const {
+                StopCpuState {
+                    saved: core::sync::atomic::AtomicU64::new(0),
+                    rip: core::sync::atomic::AtomicU64::new(0),
+                    rsp: core::sync::atomic::AtomicU64::new(0),
+                    rbp: core::sync::atomic::AtomicU64::new(0),
+                    rflags: core::sync::atomic::AtomicU64::new(0),
+                    cs: core::sync::atomic::AtomicU64::new(0),
+                    ss: core::sync::atomic::AtomicU64::new(0),
+                    gpr: [const { core::sync::atomic::AtomicU64::new(0) }; 14],
+                    cr3: core::sync::atomic::AtomicU64::new(0),
+                }
+            }; crate::config::MAX_CPUS];
+
+        /// Snapshot the interrupted frame into this cpu's slot.
+        ///
+        /// SAFETY: called only from the Stop arm with this cpu's live
+        /// frame; the slot is cpu-exclusive.
+        pub(crate) unsafe fn stop_cpu_state_capture(
+            regs: &PtRegs,
+            cpu: usize,
+        ) {
+            use crate::config::MAX_CPUS;
+            if cpu >= MAX_CPUS {
+                return;
+            }
+            let slot = &mut STOP_CPU_STATE[cpu];
+            slot.saved.store(1, core::sync::atomic::Ordering::Relaxed);
+            slot.rip.store(regs.rip, core::sync::atomic::Ordering::Relaxed);
+            slot.rsp.store(regs.rsp, core::sync::atomic::Ordering::Relaxed);
+            slot.rbp.store(regs.rbp, core::sync::atomic::Ordering::Relaxed);
+            slot.rflags.store(regs.rflags, core::sync::atomic::Ordering::Relaxed);
+            slot.cs.store(regs.cs, core::sync::atomic::Ordering::Relaxed);
+            slot.ss.store(regs.ss, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[0].store(regs.rax, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[1].store(regs.rbx, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[2].store(regs.rcx, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[3].store(regs.rdx, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[4].store(regs.rsi, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[5].store(regs.rdi, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[6].store(regs.rbp, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[7].store(regs.r8, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[8].store(regs.r9, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[9].store(regs.r10, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[10].store(regs.r11, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[11].store(regs.r12, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[12].store(regs.r13, core::sync::atomic::Ordering::Relaxed);
+            slot.gpr[13].store(regs.r15, core::sync::atomic::Ordering::Relaxed);
+            slot.cr3.store(crate::arch::x86_64::cpu::read_cr3(), core::sync::atomic::Ordering::Relaxed);
+        }
+
         fn irq_arm_ipi(regs: *mut PtRegs, _cpu_id: usize, vector: u64)  {
 
             // SAFETY: the stub passes the live frame pointer (the same
@@ -14454,7 +14533,9 @@ irq_exit_maybe_preempt_kernel(regs_ref);
             // processor state before stop — without it the only evidence
             // of what the stopped cpu was doing is destroyed).
             if vector == crate::arch::x86_64::ipi::VECTOR_STOP {
-                crate::arch::x86_64::ipi::stop_cpu_state_capture(regs_ref, _cpu_id);
+                // SAFETY: this cpu's own live interrupted frame (the Stop
+                // arm); the slot is cpu-exclusive.
+                unsafe { stop_cpu_state_capture(regs_ref, _cpu_id) };
             }
             crate::arch::ipi::handle_ipi_vector(vector, regs_ref);
             crate::interrupt::preempt::irq_exit();

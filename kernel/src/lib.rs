@@ -1992,6 +1992,11 @@ fn panic(info: &PanicInfo) -> ! {
     // record (one relaxed load per byte on the disarmed path of every
     // other boot).
     crate::debug::pstore::arm_sink();
+    // Reference panic(): mark the panic BEFORE stopping the other cpus —
+    // the spinners (cpus stuck in RawSpinlock::lock with IF=0, which the
+    // Stop IPI cannot reach) park themselves on this flag
+    // (panic_smp_self_stop shape) instead of burning their cpus forever.
+    crate::sync::spinlock::PANIC_IN_PROGRESS.store(true, core::sync::atomic::Ordering::Release);
 
     // Stop the other CPUs (Linux panic → smp_send_stop) — and do it
     // BEFORE THE FIRST REPORT BYTE. The header/loc/message writes used
