@@ -114,6 +114,13 @@ pub static MM_POISON_FREES: AtomicUsize = AtomicUsize::new(0);
 /// the "PTLEDGER: DOUBLE-ALLOC (still live)" engine). Each refusal leaked
 /// one frame instead of double-tracking it.
 pub static FREE_REFUSED_LIVETABLE: AtomicUsize = AtomicUsize::new(0);
+/// Wait-queue wakes DROPPED as the benign already-awake race (the
+/// funnel's under-lock verdict said RUNNING at wake time — the
+/// reference's state-mismatch return 0). Counting only: the sleeping-
+/// refusal invariant is owned by the funnel's W2-ENQ-REFUSED-SLEEPING
+/// panic; the old post-hoc state re-read here produced false
+/// convictions (P0-U2 SMP8 face, 2026-12-05).
+pub static WQ_WAKE_DROPPED: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 pub fn note_zero_put(site: usize) {
@@ -151,6 +158,10 @@ pub fn report() {
     let v = FREE_REFUSED_LIVETABLE.load(Ordering::Relaxed);
     if v != 0 {
         crate::println!("DRIFTWATCH free_refused_livetable={}", v);
+    }
+    let v = WQ_WAKE_DROPPED.load(Ordering::Relaxed);
+    if v != 0 {
+        crate::println!("DRIFTWATCH wq_wake_dropped={}", v);
     }
     let v = FREE_NO_ZONE.load(Ordering::Relaxed);
     if v != 0 {

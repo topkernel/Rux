@@ -410,40 +410,36 @@ impl WaitQueueHead {
                         crate::sched::wake_up_process(task)
                     };
                     if !woke {
-                        // NO-HEAL (2026-12-04): the old code returned the
-                        // entry's one-shot token here (clear_woken) so a
-                        // later wake could retry — a retry band-aid over
-                        // the scheduler's refusing guard. A refusal that
-                        // leaves the target SLEEPING is a lost wake; the
-                        // reference cannot produce one (ttwu either
-                        // transitions the state under pi_lock or the
-                        // state never matched), so this shape is
-                        // unrepresentable: panic and fix the refusing
-                        // guard's producer. A refusal that leaves the
-                        // target RUNNING (or dead) is the benign
-                        // already-awake race — the reference drops stale
-                        // wakes the same way; the token stays spent.
+                        // A false return here is the benign already-awake
+                        // drop: every true sleeping-refusal panics INSIDE
+                        // the funnel under the GRQ hold
+                        // (W2-ENQ-REFUSED-SLEEPING, with the enq_refusal
+                        // site), so what reaches this arm is the
+                        // state-mismatch return 0 (the funnel saw RUNNING
+                        // under the lock and dropped the stale wake —
+                        // the reference drops these the same way), a dead
+                        // target, or a PID-0 idle target refused by
+                        // design. The token stays spent — the old
+                        // clear_woken retry was a self-heal and is gone.
                         //
-                        // PID-0 exemption: wake_up_enqueue_opt refuses
-                        // wakes aimed at idle tasks BY DESIGN (owned by
-                        // their own idle loop, park/resume via the
-                        // exiting interrupt — rv suite test [98] rcu);
-                        // a parked idle task's state can still read
-                        // sleeping at this re-read instant. Same class
-                        // as the reference's swapper never being a ttwu
-                        // target.
-                        let pid0 = crate::process::edges::borrow_task(task).pid() == 0;
-                        let st = crate::process::edges::borrow_task(task).state();
-                        if !pid0
-                            && (st.is_sleeping()
-                                || st.contains(crate::process::task::TaskState::STOPPED))
-                        {
-                            panic!(
-                                "WQ-WAKE-REFUSED-SLEEPING: wake_up_process refused a sleeping target, pid={} state={:#x} (lost wake — the refusing guard is the bug)",
-                                crate::process::edges::borrow_task(task).pid(),
-                                st.bits()
-                            );
-                        }
+                        // P0-U2 SMP8 face (2026-12-05, boot evidence): the
+                        // old post-hoc panic re-read the target's state
+                        // AFTER the (unlocked) return and panicked when it
+                        // read SLEEPING — a false conviction. The target
+                        // is free to run and PARK AGAIN before any
+                        // unlocked re-read (the task.rs ubx151 shape:
+                        // rcu_sched read RUNNING under the lock and
+                        // INTERRUPTIBLE again microseconds later), so the
+                        // re-read proves nothing about the wake-time
+                        // state. The SMP8 boot died on exactly this
+                        // (avahi's event loop re-parks constantly, pid=442
+                        // state=0x1 at re-read, zero funnel refusals).
+                        // The reference's autoremove_wake_function ignores
+                        // the return value entirely. Count the drop, keep
+                        // the token spent, never panic on post-hoc
+                        // evidence.
+                        crate::debug::driftwatch::WQ_WAKE_DROPPED
+                            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         entry.clear_woken();
                         // Do not count a refused wake as awakened: no task
                         // transition happened. Continue scanning so other
