@@ -90,6 +90,14 @@ pub struct SocketOptions {
     /// recvmsg carries no credentials cmsg — Linux netlinkRecvmsg attaches
     /// {0,0,0} creds for kernel-originated messages when the option is on).
     pub passcred: bool,
+    /// IP_PKTINFO: attach an IP_PKTINFO cmsg (struct in_pktinfo) to every
+    /// received IPv4 datagram — names the datagram's destination address
+    /// and interface (systemd-resolved's DNS stub reads it to learn which
+    /// of its addresses a query was sent to).
+    pub ip_pktinfo: bool,
+    /// IP_RECVTTL: attach an IP_TTL cmsg (int) with every received IPv4
+    /// datagram — the TTL of the packet as delivered.
+    pub ip_recvttl: bool,
 }
 
 impl SocketOptions {
@@ -113,6 +121,8 @@ impl SocketOptions {
             mcast_groups: [0u32; 4],
             mcast_group_count: 0,
             passcred: false,
+            ip_pktinfo: false,
+            ip_recvttl: false,
         }
     }
 }

@@ -810,6 +810,96 @@ fn deliver_netlink_cred_cmsg(msg_ptr: *mut u8) -> Result<usize, i64> {
     Ok(cmsg.len())
 }
 
+/// IP_PKTINFO / IP_RECVTTL delivery for an IPv4 UDP receive (reference
+/// ip_cmsg_recv → ip_cmsg_recv_pktinfo / ip_cmsg_recv_ttl): write the
+/// cmsg chain the socket asked for into the caller's msg_control and set
+/// msg_controllen to the bytes written. A cmsg that does not fit is
+/// dropped and flagged MSG_CTRUNC, like the reference. Also writes the
+/// message's msg_flags (the caller's `base_flags` plus MSG_CTRUNC).
+///
+/// Contract: `msg_ptr` must have been access_ok-validated for at least
+/// 64 bytes by the recvmsg entry (the msghdr header size).
+fn deliver_udp_ip_cmsgs(
+    msg_ptr: *mut u8,
+    dst_addr: u32,
+    ttl: u8,
+    pktinfo: bool,
+    recvttl: bool,
+    base_flags: u32,
+) -> Result<usize, i64> {
+    use crate::arch::uaccess::access_ok;
+    use crate::arch::uaccess_safe as ua;
+
+    // cmsg level/type values (uapi linux/in.h): IPPROTO_IP with the
+    // IP_PKTINFO / IP_TTL kinds.
+    const IPPROTO_IP_LEVEL: i32 = 0;
+    const IP_PKTINFO_KIND: i32 = 8;
+    const IP_TTL_KIND: i32 = 2;
+
+    // One cmsg: { usize cmsg_len; i32 cmsg_level; i32 cmsg_type } + payload.
+    fn push(cmsg: &mut alloc::vec::Vec<u8>, level: i32, kind: i32, payload: &[u8]) {
+        let len = 16 + payload.len();
+        let start = cmsg.len();
+        cmsg.resize(start + len, 0);
+        cmsg[start..start + 8].copy_from_slice(&(len as usize).to_ne_bytes());
+        cmsg[start + 8..start + 12].copy_from_slice(&level.to_ne_bytes());
+        cmsg[start + 12..start + 16].copy_from_slice(&kind.to_ne_bytes());
+        cmsg[start + 16..start + len].copy_from_slice(payload);
+        // CMSG_SPACE: the next header starts 8-byte aligned.
+        cmsg.resize(start + ((len + 7) & !7), 0);
+    }
+
+    // struct in_pktinfo { int ipi_ifindex; struct in_addr ipi_spec_dst;
+    //                     struct in_addr ipi_addr; } — addresses in network
+    // order. The datagram's destination doubles as the source address a
+    // reply should use (the reference fills ipi_spec_dst from the route's
+    // preferred source, which for a local address is that address); the
+    // interface is the loopback (index 1) for 127/8, the single NIC
+    // otherwise.
+    let mut pktinfo_msg = alloc::vec::Vec::new();
+    if pktinfo {
+        let ifindex: i32 = if (dst_addr >> 24) == 127 { 1 } else { 2 };
+        let mut payload = [0u8; 12];
+        payload[0..4].copy_from_slice(&ifindex.to_ne_bytes());
+        payload[4..8].copy_from_slice(&dst_addr.to_be().to_ne_bytes());
+        payload[8..12].copy_from_slice(&dst_addr.to_be().to_ne_bytes());
+        push(&mut pktinfo_msg, IPPROTO_IP_LEVEL, IP_PKTINFO_KIND, &payload);
+    }
+    let mut ttl_msg = alloc::vec::Vec::new();
+    if recvttl {
+        push(&mut ttl_msg, IPPROTO_IP_LEVEL, IP_TTL_KIND, &(ttl as i32).to_ne_bytes());
+    }
+
+    // msg_ptr was validated by the caller.
+    let control = ua::read_user::<usize>(msg_ptr as usize + 32).unwrap_or(0);
+    let controllen = ua::read_user::<usize>(msg_ptr as usize + 40).unwrap_or(0);
+
+    let mut out = alloc::vec::Vec::new();
+    let mut truncated = false;
+    for part in [pktinfo_msg, ttl_msg] {
+        if part.is_empty() {
+            continue;
+        }
+        if control == 0 || out.len() + part.len() > controllen {
+            truncated = true;
+            continue;
+        }
+        out.extend_from_slice(&part);
+    }
+    if !out.is_empty() {
+        if !access_ok(control, out.len()) {
+            return Err(-(errno::EFAULT as i64));
+        }
+        // control/out.len() validated with access_ok above.
+        if ua::copy_out(control, &out) != 0 {
+            return Err(-(errno::EFAULT as i64));
+        }
+    }
+    let _ = ua::write_user::<u32>(msg_ptr as usize + 48, base_flags | if truncated { MSG_CTRUNC as u32 } else { 0 });
+    let _ = ua::write_user::<usize>(msg_ptr as usize + 40, out.len());
+    Ok(out.len())
+}
+
 fn socket_file_of(fd: usize) -> Option<(alloc::sync::Arc<crate::net::socket::Socket>, bool)> {
     let fdtable = crate::sched::get_current_fdtable()?;
     let file = fdtable.get_file(fd)?;
@@ -1874,6 +1964,8 @@ pub fn sys_setsockopt(args: SyscallArgs) -> i64 {
     const IPPROTO_IP: i32 = 0;
     const IP_TOS: i32 = 1;
     const IP_TTL: i32 = 2;
+    const IP_PKTINFO: i32 = 8;
+    const IP_RECVTTL: i32 = 12;
     const IP_MULTICAST_TTL: i32 = 33;
     const IP_MULTICAST_LOOP: i32 = 34;
     const IP_ADD_MEMBERSHIP: i32 = 35;
@@ -2073,7 +2165,8 @@ pub fn sys_setsockopt(args: SyscallArgs) -> i64 {
                     _ => -(errno::EINVAL as i64),
                 }
             }
-            (0, 1 /* IP_TOS */ | 33 /* IP_MULTICAST_TTL */ | 34 /* IP_MULTICAST_LOOP */) => 0,
+            (0, 1 /* IP_TOS */ | 33 /* IP_MULTICAST_TTL */ | 34 /* IP_MULTICAST_LOOP */
+                | 8 /* IP_PKTINFO */ | 12 /* IP_RECVTTL */) => 0,
             (263, _) => 0, // SOL_PACKET (PACKET_AUXDATA)
             _ => -(errno::ENOPROTOOPT as i64),
         };
@@ -2324,6 +2417,24 @@ pub fn sys_setsockopt(args: SyscallArgs) -> i64 {
                     0
                 }
             }
+            // IP_PKTINFO / IP_RECVTTL: stored flags. While set, recvmsg
+            // attaches the matching cmsg (struct in_pktinfo / int TTL) to
+            // every received IPv4 datagram — see deliver_udp_ip_cmsgs.
+            // systemd-resolved sets both on its DNS stub listener and
+            // treats any other answer as fatal.
+            IP_PKTINFO | IP_RECVTTL => {
+                let v = match read_i32(4) {
+                    Some(v) => v,
+                    None => return -(errno::EFAULT as i64),
+                };
+                let mut opts = socket.options.lock();
+                if optname == IP_PKTINFO {
+                    opts.ip_pktinfo = v != 0;
+                } else {
+                    opts.ip_recvttl = v != 0;
+                }
+                0
+            }
             IP_TOS | IP_MULTICAST_TTL | IP_MULTICAST_LOOP => 0,
             // RFC 3678 MCAST_JOIN_GROUP (42) / MCAST_LEAVE_GROUP (45):
             // struct group_req { u32 gr_interface; pad; sockaddr_storage
@@ -2431,6 +2542,8 @@ pub fn sys_getsockopt(args: SyscallArgs) -> i64 {
     const IPPROTO_IP: i32 = 0;
     const IP_TOS: i32 = 1;
     const IP_TTL: i32 = 2;
+    const IP_PKTINFO: i32 = 8;
+    const IP_RECVTTL: i32 = 12;
 
     // Linux sockfd_lookup: a nonexistent fd is EBADF, a valid non-socket
     // fd is ENOTSOCK (LTP getsockopt01 probes fd=400 then /dev/null).
@@ -2947,6 +3060,16 @@ pub fn sys_getsockopt(args: SyscallArgs) -> i64 {
                         }
                     };
                     write_int(optval, optlen, optlen_ptr, v);
+                }
+                IP_PKTINFO | IP_RECVTTL => {
+                    let opts = sock.options.lock();
+                    let v = if optname == IP_PKTINFO {
+                        opts.ip_pktinfo
+                    } else {
+                        opts.ip_recvttl
+                    };
+                    drop(opts);
+                    write_int(optval, optlen, optlen_ptr, v as i32);
                 }
                 _ => {
                     return -(errno::ENOPROTOOPT as i64);
@@ -3897,9 +4020,27 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
     // (datagram_truncated was measured pre-receive; see above.)
     // msg_ptr validated with access_ok(64); write_user is the
     // exception-table copy path.
-    let _ = crate::arch::uaccess_safe::write_user::<u32>(msg_ptr as usize + 48, out_flags);
-    // Generic socket receive writes no cmsgs — report 0 control bytes.
-    zero_controllen();
+    // IP_PKTINFO / IP_RECVTTL on a UDP socket: the datagram's destination
+    // address and TTL ride along as cmsgs (reference ip_cmsg_recv). Any
+    // other socket reports no cmsgs — 0 control bytes.
+    let (want_pktinfo, want_recvttl) = {
+        let o = socket.options.lock();
+        (o.ip_pktinfo, o.ip_recvttl)
+    };
+    if socket.sock_type == crate::net::socket::SocketType::Udp && (want_pktinfo || want_recvttl) {
+        let udp_proto = socket.udp_fd.load(core::sync::atomic::Ordering::Acquire);
+        let (dst_addr, ttl) = if udp_proto >= 0 {
+            crate::net::udp::udp_last_rx_meta(udp_proto).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        if let Err(e) = deliver_udp_ip_cmsgs(msg_ptr, dst_addr, ttl, want_pktinfo, want_recvttl, out_flags) {
+            return e;
+        }
+    } else {
+        let _ = crate::arch::uaccess_safe::write_user::<u32>(msg_ptr as usize + 48, out_flags);
+        zero_controllen();
+    }
 
     bytes_read as i64
 }

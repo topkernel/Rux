@@ -73,6 +73,11 @@ pub struct UdpPacket {
     pub src_port: u16,
     /// P1 IPv6: source address for v6 datagrams (unspecified for v4)
     pub src_addr6: crate::net::ipv6::Ipv6Addr,
+    /// Destination address of the datagram (host order, v4 only) — the
+    /// IP_PKTINFO cmsg's ipi_addr (0 for v6 datagrams: no v4 cmsg applies)
+    pub dst_addr: u32,
+    /// TTL of the received IPv4 header — the IP_RECVTTL cmsg's value
+    pub ttl: u8,
 }
 
 /// UDP Socket structure
@@ -113,6 +118,12 @@ pub struct UdpSocket {
     pub recv_buffer: alloc::collections::VecDeque<UdpPacket>,
     /// R24 (MED-9): queued payload bytes — pairs with UDP_RCVBUF_BUDGET.
     pub recv_bytes: usize,
+    /// Destination address and TTL of the datagram the LAST receive
+    /// (recvfrom/recvmsg, peek included) delivered — recvmsg reads them
+    /// after the receive to build the IP_PKTINFO / IP_RECVTTL cmsgs the
+    /// socket asked for. Host order; 0/0 for a v6 datagram.
+    pub last_rx_dst: u32,
+    pub last_rx_ttl: u8,
 }
 
 impl UdpSocket {
@@ -136,6 +147,8 @@ impl UdpSocket {
             memberships: alloc::vec::Vec::new(),
             recv_buffer: alloc::collections::VecDeque::new(),
             recv_bytes: 0,
+            last_rx_dst: 0,
+            last_rx_ttl: 0,
         }
     }
 
@@ -813,6 +826,7 @@ pub fn udp_recvfrom_ext(
     // (reference udp_recvmsg MSG_PEEK — even a truncated peek leaves the
     // datagram queued). The v6 source address reporting mirrors the
     // consuming arm through the same head borrow.
+    let is_v6 = socket.is_v6;
     let dequeued;
     let head = if peek {
         socket.peek_packet()
@@ -820,20 +834,29 @@ pub fn udp_recvfrom_ext(
         dequeued = socket.dequeue_packet();
         dequeued.as_ref()
     };
-    match head {
-        Some(packet) => {
-            let copy_len = packet.data.len().min(buf.len());
-            buf[..copy_len].copy_from_slice(&packet.data[..copy_len]);
-            // v6 sockets report the datagram's v6 source; a v4 datagram
-            // (cannot normally match a v6 slot) falls back to its u32.
-            let src = if socket.is_v6
-                && packet.src_addr6 != crate::net::ipv6::IPV6_ADDR_UNSPECIFIED
-            {
-                crate::net::ipv6::IpAddr::V6(packet.src_addr6)
-            } else {
-                crate::net::ipv6::IpAddr::V4(packet.src_addr)
-            };
-            Ok((copy_len as isize, src, packet.src_port))
+    // Copy out under the head borrow; the slot is written after it ends.
+    let taken = head.map(|packet| {
+        let copy_len = packet.data.len().min(buf.len());
+        buf[..copy_len].copy_from_slice(&packet.data[..copy_len]);
+        // v6 sockets report the datagram's v6 source; a v4 datagram
+        // (cannot normally match a v6 slot) falls back to its u32.
+        let src = if is_v6
+            && packet.src_addr6 != crate::net::ipv6::IPV6_ADDR_UNSPECIFIED
+        {
+            crate::net::ipv6::IpAddr::V6(packet.src_addr6)
+        } else {
+            crate::net::ipv6::IpAddr::V4(packet.src_addr)
+        };
+        (copy_len, src, packet.src_port, packet.dst_addr, packet.ttl)
+    });
+    match taken {
+        Some((copy_len, src, src_port, dst_addr, ttl)) => {
+            // Keep the delivery's destination address and TTL for the
+            // recvmsg cmsg pass (IP_PKTINFO / IP_RECVTTL) that follows
+            // this receive.
+            socket.last_rx_dst = dst_addr;
+            socket.last_rx_ttl = ttl;
+            Ok((copy_len as isize, src, src_port))
         }
         None => {
             if socket.pending_error != 0 {
@@ -843,6 +866,16 @@ pub fn udp_recvfrom_ext(
             }
         }
     }
+}
+
+/// Destination address (host order) and TTL of the datagram the last
+/// receive on `fd` delivered — the values recvmsg reports through the
+/// IP_PKTINFO / IP_RECVTTL cmsgs. None for a descriptor with no UDP slot.
+pub fn udp_last_rx_meta(fd: i32) -> Option<(u32, u8)> {
+    let _g = UDP_TABLE_LOCK.lock_irqsave();
+    // SAFETY: UDP_SOCKET_TABLE is a global accessed under UDP_TABLE_LOCK.
+    let socket = udp_socket_get(fd)?;
+    Some((socket.last_rx_dst, socket.last_rx_ttl))
 }
 
 /// Receive and process an IPv6 UDP packet (called from ipv6_rcv with the
@@ -904,6 +937,8 @@ pub fn udp_rcv6(
                             src_addr: 0,
                             src_port: src_port,
                             src_addr6: *src6,
+                            dst_addr: 0,
+                            ttl: 0,
                         };
                         let queued = socket.enqueue_packet(packet);
                         trace_fd = if queued { i as i32 } else { -2 };
@@ -1440,10 +1475,12 @@ pub fn udp_csum_accepts(computed: u16, stated: u16) -> bool {
 /// - `skb`: SkBuff (containing UDP packet)
 /// - `src_ip`: Source IP address (host order)
 /// - `dest_ip`: Destination IP address (host order)
+/// - `ttl`: TTL of the received IPv4 header (kept with the datagram for
+///   the IP_RECVTTL cmsg)
 ///
 /// # Returns
 /// Ok(()) on success, Err(()) on failure
-pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32) -> Result<(), ()> {
+pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32, ttl: u8) -> Result<(), ()> {
     // Parse UDP header
     let udp_hdr = match udp_parse_packet(skb) {
         Some(h) => h,
@@ -1557,6 +1594,8 @@ pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32) -> Result<(), ()> {
                             src_addr: src_ip,
                             src_port: src_port,
                             src_addr6: crate::net::ipv6::IPV6_ADDR_UNSPECIFIED,
+                            dst_addr: dest_ip,
+                            ttl,
                         };
                         let queued = socket.enqueue_packet(packet);
                         trace_fd = if queued { i as i32 } else { -2 };

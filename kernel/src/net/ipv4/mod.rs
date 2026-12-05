@@ -409,7 +409,7 @@ pub fn ip_dispatch(skb: &mut SkBuff, ip_hdr: &IpHdr, src_ip: u32, dest_ip: u32) 
             let _ = crate::net::tcp::tcp_rcv(skb, src_ip, dest_ip);
         }
         17 => {
-            let _ = crate::net::udp::udp_rcv(skb, src_ip, dest_ip);
+            let _ = crate::net::udp::udp_rcv(skb, src_ip, dest_ip, ip_hdr.ttl);
         }
         1 => {
             let _ = crate::net::icmp::icmp_rcv(skb, src_ip, dest_ip);
