@@ -166,6 +166,33 @@ fn generate_procs(node: &CgroupNode) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// cgroup.procs lists one line per PROCESS — the thread-group leader id of
+/// every member task, each group once (reference cgroup_procs_show →
+/// task_tgid_nr_ns). The membership table holds task ids, so a thread of a
+/// multi-threaded daemon must not show as its own line here.
+fn generate_procs_leaders(node: &CgroupNode) -> Vec<u8> {
+    // Snapshot under the lock, look up outside it: the pid hash lookup
+    // must not run with the membership lock held (the table is written
+    // from every fork and exit). A member that fails the lookup has been
+    // reaped meanwhile — the line is simply gone on the next read.
+    let members: Vec<u32> = node.tasks.lock_irqsave().clone();
+    let mut leaders: Vec<u32> = Vec::with_capacity(members.len());
+    for pid in members {
+        let tgid = match crate::process::find_task_by_pid(pid) {
+            Some(t) => t.tgid() as u32,
+            None => continue,
+        };
+        if !leaders.contains(&tgid) {
+            leaders.push(tgid);
+        }
+    }
+    let mut s = String::new();
+    for tgid in leaders {
+        s.push_str(&format!("{}\n", tgid));
+    }
+    s.into_bytes()
+}
+
 fn generate_controllers() -> Vec<u8> {
     let mut s = String::new();
     for name in cgroup::CONTROLLER_NAMES {
@@ -264,7 +291,8 @@ fn generate_pids_current(node: &CgroupNode) -> Vec<u8> {
 fn generate_content(node: &CgroupNode, kind: CgroupFileKind) -> Vec<u8> {
     match kind {
         CgroupFileKind::Dir => Vec::new(),
-        CgroupFileKind::CgroupProcs | CgroupFileKind::Tasks => generate_procs(node),
+        CgroupFileKind::CgroupProcs => generate_procs_leaders(node),
+        CgroupFileKind::Tasks => generate_procs(node),
         CgroupFileKind::CgroupControllers => generate_controllers(),
         CgroupFileKind::CgroupSubtreeControl => generate_subtree_control(node),
         CgroupFileKind::CgroupEvents => generate_events(node),
