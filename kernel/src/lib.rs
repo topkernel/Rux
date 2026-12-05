@@ -2053,19 +2053,27 @@ fn panic(info: &PanicInfo) -> ! {
         let _ = write!(w, "INT-CTX epc: {:#x} {}\n", pc, debug::ksyms::format_symbol(pc));
         #[cfg(not(feature = "riscv64"))]
         let _ = write!(w, "INT-CTX RIP: {:#x} {}\n", pc, debug::ksyms::format_symbol(pc));
-        // Caller-saved registers at the FAULT moment (the panic path's own
-        // save_regs only has callee-saved values — rax/rcx/rdx were clobbered
-        // by the panic path itself). The poison-pointer call class faults on
-        // `call rax` with the CALLED VALUE still in the trap frame's rax:
-        // one line names the poison (ASCII text = a path-copy writer, a
-        // heap pointer = a misrouted store).
+        // show_regs parity (the reference's die path): the interrupted
+        // context's FULL register file, in the reference __show_regs layout —
+        // every register, not a hand-picked subset. The panic path's own
+        // save_regs block only carries callee-saved values; the caller-saved
+        // set at the fault moment lives here.
         #[cfg(feature = "x86_64")]
-        {
-            let (rax, rcx, rdx, rsi, rdi) = arch::trap::pt_regs_caller_regs_for_cpu(cpu);
+        if let Some(r) = arch::trap::pt_regs_snapshot_for_cpu(cpu) {
             let _ = write!(
                 w,
-                "INT-CTX regs: rax={:#x} rsi={:#x} rdi={:#x} rcx={:#x} rdx={:#x}\n",
-                rax, rsi, rdi, rcx, rdx
+                "RAX: {:016x} RBX: {:016x} RCX: {:016x}\n\
+                 RDX: {:016x} RSI: {:016x} RDI: {:016x}\n\
+                 RBP: {:016x} R08: {:016x} R09: {:016x}\n\
+                 R10: {:016x} R11: {:016x} R12: {:016x}\n\
+                 R13: {:016x} R14: {:016x} R15: {:016x}\n\
+                 ORIG_RAX: {:016x}\n",
+                r.rax, r.rbx, r.rcx,
+                r.rdx, r.rsi, r.rdi,
+                r.rbp, r.r8, r.r9,
+                r.r10, r.r11, r.r12,
+                r.r13, r.r14, r.r15,
+                r.orig_rax
             );
         }
     }

@@ -14897,32 +14897,28 @@ irq_exit_maybe_preempt_kernel(regs_ref);
             { unsafe { core::ptr::addr_of!((*p).rip).read() } }
         }
 
-        /// Interrupted-context caller-saved registers for the panic report's
-        /// INT-CTX line: the panic path's `save_regs` only captures the
-        /// panic-context (callee-saved) values — rax/rcx/rdx at the FAULT
-        /// moment live only in the per-CPU trap frame. The corruptor class
-        /// faults on an indirect call through a poisoned pointer (the rcu
-        /// callback func): rax at the #GP IS the value that was called.
-        /// Returns (rax, rcx, rdx, rsi, rdi); zeros when no frame is recorded.
-        pub fn pt_regs_caller_regs_for_cpu(cpu: usize) -> (u64, u64, u64, u64, u64)  {
+        /// Snapshot the per-CPU last trap frame — the interrupted context's
+        /// full register file, the panic report's show_regs input (the
+        /// reference's die path prints show_regs(regs); the panic path's
+        /// save_regs only has the panic-context values). None when no frame
+        /// is recorded or the pointer fails the kernel-canonical bound.
+        pub fn pt_regs_snapshot_for_cpu(cpu: usize) -> Option<PtRegs>  {
 
             if cpu >= crate::config::MAX_CPUS {
-                return (0, 0, 0, 0, 0);
+                return None;
             }
             let p = CURRENT_PT_REGS[cpu].load(core::sync::atomic::Ordering::Relaxed) as *const PtRegs;
             if p.is_null()
                 || (p as u64) < 0xffff_8000_0000_0000
                 || !crate::sched::sched::kernel_ptr_canonical(p as *const u8)
             {
-                return (0, 0, 0, 0, 0);
+                return None;
             }
             // SAFETY: same contract as pt_regs_rip_for_cpu — the frame page
-            // stays mapped; five scalar reads of the recorded frame, the
-            // consumer tolerates stale values.
-            unsafe {
-                let r = &*p;
-                (r.rax, r.rcx, r.rdx, r.rsi, r.rdi)
-            }
+            // stays mapped while any task on that stack exists; one
+            // by-value copy of the recorded frame, the consumer tolerates
+            // stale values.
+            unsafe { Some(core::ptr::read(p)) }
         }
 
         // INV-ARCH-TRAP-57 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe

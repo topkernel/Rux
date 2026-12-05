@@ -744,11 +744,10 @@ pub fn pt_regs_rip_for_cpu(cpu: usize) -> u64 {
     crate::arch::arch_floor::x86_64::trap::pt_regs_rip_for_cpu(cpu)
 }
 
-/// Interrupted-context caller-saved registers (rax, rcx, rdx, r11) from the
-/// per-CPU last trap frame — the panic report's INT-CTX companion (the
-/// poison-pointer call class faults with the called value in rax).
-pub fn pt_regs_caller_regs_for_cpu(cpu: usize) -> (u64, u64, u64, u64, u64) {
-    crate::arch::arch_floor::x86_64::trap::pt_regs_caller_regs_for_cpu(cpu)
+/// Snapshot of the per-CPU last trap frame — the interrupted context's
+/// full register file for the panic report's show_regs dump.
+pub fn pt_regs_snapshot_for_cpu(cpu: usize) -> Option<crate::arch::x86_64::pt_regs::PtRegs> {
+    crate::arch::arch_floor::x86_64::trap::pt_regs_snapshot_for_cpu(cpu)
 }
 /// pt_regs of the current task's user frame (stack_top - sizeof(PtRegs))
 ///
