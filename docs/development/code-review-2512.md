@@ -1117,3 +1117,30 @@ against the epoll wait-queue lock, and fix the printer's access
 path (the reference's /proc/<pid>/fdinfo reads the epoll set under
 the eventpoll's lock from a TASK context — a printer running in
 timer/callback context needs the same lock or must defer).
+
+## LOGIN REACHED (2026-12-05) + the post-login faces (next round)
+
+The SMP2 Ubuntu boot on the journal-fix main REACHED THE LOGIN
+PROMPT ("ub2404 login:" on the console) — the first run through the
+full userspace bringup on this flow (previous boots died at
+nss-lookup/upower). The journal deadlock fix plus the parallel
+lanes' GS/GDT fixes closed the death zone.
+
+Post-login faces for the next round (the machine survived them and
+kept booting — gdm respawned workers, PrimeOff started):
+1. hres-gate stuck on BOTH cpus (streak=100 each): the hres one-shot
+   wheel stopped processing after login — timed wakes stall. The
+   nohz re-arm rules (one-shot re-arm three precepts) are the first
+   audit target.
+2. handle_page_fault NULL+8 deref (rip=+0xfe4, pid=528
+   gdm-session-wor, its first fault after exec — the worker died
+   SIGSEGV, gdm respawned the next one). The full register file is
+   in the serial log (the show_regs capture); "no reliable frames"
+   from the walker — the faulting access inside the pf handler is
+   the read target (likely a NULL mm/vma field on a fresh-execed
+   task's first fault).
+3. The SCHEDULE-HOLDOUT preempt leak (misc.rs:3961) fired once mid
+   boot — the leakhunt boot names the acquire site when it returns.
+4. modprobe jobs hang per-invocation (~90 s to the systemd timeout,
+   five of them) — the modprobe task parks before/at its syscall;
+   its trap frame names the syscall and the wait point.
