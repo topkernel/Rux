@@ -480,6 +480,42 @@ pub fn task_cgroup(task: *const Task) -> Option<&'static CgroupNode> {
     crate::sched::edges::cgroup_node_ref(ptr)
 }
 
+/// Absolute hierarchy path of `node` in the unified hierarchy — the path
+/// field of a `/proc/[pid]/cgroup` line. "/" for the root.
+///
+/// Names are created through valid_cgroup_name (no '/', no "." or ".."),
+/// so joining the parent chain with '/' is unambiguous.
+pub fn cgroup_path(node: &CgroupNode) -> alloc::string::String {
+    let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    let mut cur = node;
+    while let Some(parent) = cur.parent.as_ref() {
+        parts.push(cur.name.as_str());
+        cur = parent;
+    }
+    if parts.is_empty() {
+        return alloc::string::String::from("/");
+    }
+    let mut path = alloc::string::String::with_capacity(
+        parts.iter().map(|p| p.len() + 1).sum::<usize>(),
+    );
+    for part in parts.iter().rev() {
+        path.push('/');
+        path.push_str(part);
+    }
+    path
+}
+
+/// The cgroup path a task reports in `/proc/[pid]/cgroup`: its own node's
+/// path, or "/" for an unattached task (kernel threads, and what they
+/// spawn before anything attaches it — the reference puts those in the
+/// root cgroup too).
+pub fn task_cgroup_path(task: *const Task) -> alloc::string::String {
+    match task_cgroup(task) {
+        Some(node) => cgroup_path(node),
+        None => alloc::string::String::from("/"),
+    }
+}
+
 /// Attach a task to a cgroup (sets cgroup_ptr and records the pid).
 ///
 /// `node` must be a reference into an `Arc<CgroupNode>` allocation — the

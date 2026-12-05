@@ -188,42 +188,37 @@ pub fn generate_comm(pid: u64) -> Vec<u8> {
     }
 }
 
-/// Generate /proc/[pid]/cgroup content (U2).
+/// Generate /proc/[pid]/cgroup content: one unified-hierarchy line,
+/// `0::<path>`, where `<path>` is the cgroup the task is really in.
 ///
-/// When NO cgroup2 hierarchy is mounted the file is EMPTY — reference
-/// kernels list mounted hierarchies only, and systemd's
-/// cg_pid_get_path() translates the empty read into -ENOMEDIUM
-/// ("cgroup2 not mounted").
+/// The path is the task's membership in sched::cgroup — the node a
+/// `echo <pid> > cgroup.procs` write attached it to, inherited by fork
+/// ("/" for an unattached task: kernel threads and the usermode helpers
+/// they spawn, which the reference keeps in the root cgroup as well).
 ///
-/// When the hierarchy is mounted, each task reports a per-task user
-/// slice path (`/user.slice/user-<uid>.slice/user@<uid>.service`)
-/// instead of the root group. Two reasons (gdm bring-up r74):
+/// It used to be assembled from the task's uid instead
+/// (`/user.slice/user-<uid>.slice/user@<uid>.service` for every task,
+/// gdm bring-up r74/r17b). That stood in for a working hierarchy in two
+/// places but named no real cgroup, and logind resolves a session from
+/// the caller's cgroup path (manager_get_session_by_pid ->
+/// cg_pid_get_session): every "PID does not belong to any known
+/// session" answer, the X server's failed logind integration, and every
+/// session-scope walk that found no members came from it. Both original
+/// reasons hold with the real path:
 ///
-/// 1. sd-bus creds AUGMENTATION (systemd 249 bus-creds.c): every
-///    SD_BUS_CREDS_OWNER_UID query — logind's
-///    /org/freedesktop/login1/user/self dispatch, which the gdm
-///    greeter's gnome-shell needs to build its LoginManager proxy —
-///    resolves the owner uid by parsing the task's cgroup path
-///    (cg_path_get_owner_uid wants a `user-<uid>.slice` component).
-///    The bare "0::/" root path does not parse; before this fix the
-///    user/self GetAll died of -ENOMEDIUM at cg_unified_cached()
-///    instead (statfs on the unmounted /sys/fs/cgroup) — gnome-shell
-///    then crashed with "this._userProxy.Display is null"
-///    (loginManager.js:111) and gdm looped the greeter forever.
+/// 1. sd-bus owner-uid augmentation (bus-creds.c, cg_path_get_owner_uid
+///    wants a `user-<uid>.slice` component): a session's processes are
+///    in `/user.slice/user-<uid>.slice/session-<id>.scope`, which parses;
+///    a system service has no owner uid on the reference either.
+/// 2. udevd's idle worker cleanup (cg_kill on its own cgroup): udevd is
+///    in `/system.slice/systemd-udevd.service`, its workers in the `udev`
+///    child — the sweep reaches only those.
 ///
-/// 2. udevd storm immunity (gdm bring-up r17b): with "0::/" for
-///    every task, udevd (sd_booted()>0) recorded the ROOT cgroup as
-///    its own and its idle cleanup cg_kill()ed the whole root
-///    cgroup.procs list — the silent mass-kill storm. The fabricated
-///    per-task directories do NOT exist in the hierarchy, so any
-///    cg_kill() against them hits cgroup.procs ENOENT, which
-///    cg_kill_items() treats as an empty group (no-op). No task ever
-///    names the root group either, so nothing sweeps it.
-///
-/// PID 1 reports `/init.scope`: cg_get_root_path() strips that suffix
-/// so every other task's path shifts against "/" (the reference
-/// layout for a systemd-managed box; the strip keeps the arithmetic
-/// correct with runit as PID 1 too).
+/// PID 1 reports `/init.scope` once the init system has moved itself
+/// there (it starts in the root cgroup, like every boot task):
+/// cg_get_root_path() strips that suffix so every other task's path
+/// shifts against "/" (the strip keeps the arithmetic correct with
+/// runit as PID 1 too).
 pub fn generate_cgroup(pid: u64) -> Vec<u8> {
     // The cgroup2 mount flag is only set after systemd mounts it, but
     // systemd reads /proc/self/cgroup BEFORE its own mount (to determine
@@ -231,28 +226,23 @@ pub fn generate_cgroup(pid: u64) -> Vec<u8> {
     // (init_cgroupfs runs from the boot path), so the content is valid
     // from the start — don't gate on the mount flag (noble-desktop
     // "Cannot determine cgroup" freeze, 2026-11-13).
-    if false {
-        return Vec::new();
-    }
-    if pid == 1 {
-        return b"0::/init.scope\n".to_vec();
-    }
-    // Effective uid of the task (0 for kernel threads / lookup races).
     let mut pinned;
     let task = if crate::process::current_pid() as u64 == pid {
         crate::process::current_task()
     } else {
         pinned = match PinnedTask::lookup(pid as u32) {
             Some(g) => g,
-            None => return b"0::/user.slice/user-0.slice/user@0.service\n".to_vec(),
+            // No such task: the reference has no /proc/[pid] directory at
+            // all. An empty line keeps the file readable for a racing reader.
+            None => return Vec::new(),
         };
         Some(pinned.get())
     };
-    let euid = match task {
-        Some(t) => t.cred().euid,
-        None => 0,
+    let path = match task {
+        Some(t) => crate::sched::cgroup::task_cgroup_path(t as *mut _ as *const _),
+        None => alloc::string::String::from("/"),
     };
-    alloc::format!("0::/user.slice/user-{euid}.slice/user@{euid}.service\n").into_bytes()
+    alloc::format!("0::{path}\n").into_bytes()
 }
 
 /// Generate /proc/[pid]/status content
