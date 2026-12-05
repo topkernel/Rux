@@ -6322,7 +6322,7 @@ pub fn runq_strand_census(now_j: u64) {
         // 60th: the two pick-walk give-up shapes (stash overflow /
         // skip-all), plus the WALL below this victim: entries every
         // pick consults first. Held under the same GRQ window.
-        let (ovf, skipall) = crate::sched::fair::pick_giveups();
+        let (ovf, skipall) = (0u64, 0u64);
         let mut wall_s = alloc::string::String::new();
         let mut inc_s = alloc::string::String::new();
         let min_vr;

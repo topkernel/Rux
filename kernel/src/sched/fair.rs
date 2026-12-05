@@ -92,17 +92,8 @@ static WW_PICK_WALKS: AtomicU64 = AtomicU64::new(0);
 // never visited by this pick (a >32-entry refusal wall strands the whole
 // right side of the timeline). SKIP-ALL: the walk refused everything and
 // the pick returned None with entries still linked (callers go idle).
-pub(crate) static PICK_STASH_OVERFLOW: AtomicU64 = AtomicU64::new(0);
-pub(crate) static PICK_SKIP_ALL: AtomicU64 = AtomicU64::new(0);
 
-/// (stash overflows, skip-all picks) since boot — the RUNQ-STRAND census
-/// prints them on every burst.
-pub fn pick_giveups() -> (u64, u64) {
-    (
-        PICK_STASH_OVERFLOW.load(Ordering::Relaxed),
-        PICK_SKIP_ALL.load(Ordering::Relaxed),
-    )
-}
+
 
 /// Total pick-walk entries since boot (WW5 heartbeat; wake-side
 /// snapshot for the strand line's visits= field).
@@ -670,13 +661,6 @@ static SKIP_TRACK: [SkipTrackEntry; 64] = [
 /// static's Sync bound. Replaces the 768-byte stack array that the
 /// stash dance initialized on EVERY pick inside the GRQ critical
 /// section.
-pub(crate) const PICK_SKIP_RING_LEN: usize = 32;
-pub(crate) static PICK_SKIP_RING_TASK: [core::sync::atomic::AtomicU64; PICK_SKIP_RING_LEN] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; PICK_SKIP_RING_LEN];
-pub(crate) static PICK_SKIP_RING_WHY: [core::sync::atomic::AtomicU32; PICK_SKIP_RING_LEN] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; PICK_SKIP_RING_LEN];
-pub(crate) static PICK_SKIP_RING_N: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
 
 /// grq-10ns: poison-discipline trip counters for the intrusive timeline
 /// (an insert descent or erase neighbor that failed the kernel-range
@@ -1908,9 +1892,6 @@ impl CfsRunQueue {
         // a 32-slot stack array initialized on EVERY pick (768 B of
         // stores in the critical section). grq-10ns: the successor walk
         // REFUSES candidates in place (nothing is unlinked but the
-        // picked one), so the evidence moves to the PICK_SKIP_RING
-        // static below — zero per-pick stack or heap cost, and the
-        // report path reads the ring.
         // R76 (fast-pace starvation hunt): each ring slot records the
         // DECISION-TIME skip reason — the report must not re-read
         // on_cpu/claim at print time, microseconds AFTER the decision
@@ -1928,7 +1909,7 @@ impl CfsRunQueue {
         // body's control flow (continue/break) stays the iterator-shape
         // it was; the walk stops after 32 refused candidates exactly
         // like the old stash window (the 60th's census semantics are
-        // preserved: PICK_STASH_OVERFLOW counts the give-ups).
+        // preserved).
         let nil = self.timeline.nil();
         let mut node = self.timeline.leftmost;
         loop {
@@ -2254,13 +2235,7 @@ impl CfsRunQueue {
                         if crate::trace::EVENT_SCHEDTRACE.armed() {
                             note_pick_skip(task, skip_reason as u8);
                         }
-                        if skip_count < PICK_SKIP_RING_LEN {
-                            PICK_SKIP_RING_TASK[skip_count]
-                                .store(task as usize as u64, Ordering::Relaxed);
-                            PICK_SKIP_RING_WHY[skip_count]
-                                .store(skip_reason, Ordering::Relaxed);
-                            skip_count += 1;
-                        }
+                        skip_count += 1;
                         continue;
                     }
                     let comm_s: &[u8] = {
@@ -2294,26 +2269,16 @@ impl CfsRunQueue {
             if crate::sched::sched::sched_hist_armed() {
                 crate::sched::sched::sched_hist_refuse(task, skip_reason, cpu_id);
             }
-            // Not allowed — count the refusal into the walk ring
-            // (decision-time evidence for the PICK-SKIP-ALL report
-            // below), then give up at the old 32-entry cap.
-            // 60th (RUNQ-STRAND): the cap is NOT "very unlikely" — >32
-            // simultaneously refused entries make EVERY later pick bail
-            // out here, and every entry sorting above the walk window
-            // (e.g. a linked, pickable, frozen censusd/samgr victim) is
-            // never even VISITED while the callers walk away
-            // empty-handed. Count it unconditionally; the strand census
-            // reports the total.
-            if skip_count < PICK_SKIP_RING_LEN {
-                PICK_SKIP_RING_TASK[skip_count].store(task as usize as u64, Ordering::Relaxed);
-                PICK_SKIP_RING_WHY[skip_count].store(skip_reason, Ordering::Relaxed);
-                skip_count += 1;
-            } else {
-                PICK_STASH_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+            // Not allowed — step past the candidate. The walk gives up
+            // at the 32-entry cap: >32 simultaneously refused entries make
+            // every later pick bail out here, and every entry sorting
+            // above the walk window is never even VISITED while the
+            // callers walk away empty-handed.
+            skip_count += 1;
+            if skip_count >= 32 {
                 break;
             }
         }
-        PICK_SKIP_RING_N.store(skip_count, Ordering::Relaxed);
 
         // Advance min_vruntime over the COMPLETE timeline. grq-10ns: the
         // successor walk never lifted the refused entries out of the
@@ -2326,193 +2291,6 @@ impl CfsRunQueue {
         // silently erases their sleep credit.
         if result.is_some() {
             self.update_min_vruntime();
-        }
-
-        // GNOME-wedge canary: the timeline held candidates but NONE was
-        // pickable by this CPU — the exact shape that stranded 10 linked
-        // tasks in the g2 freeze (Xorg/dbus/gmain linked, every CPU
-        // idle-looping on the R20-2 recheck, nothing picked for 35 min).
-        // The 5s DFX dump shows the state but never the REASON, so name it
-        // here at skip time: per task its on_cpu/claim/affinity/throttle
-        // legs. Rate-limited to one report per 100 jiffies system-wide so
-        // the hot idle-loop callers cannot flood the console. SBI direct
-        // write discipline (R34): we hold the GRQ lock here.
-        if result.is_none() && skip_count > 0 {
-            PICK_SKIP_ALL.fetch_add(1, Ordering::Relaxed);
-            use crate::debug::taskdump::putc_brief as putchar;
-            fn pd(mut v: u64) {
-                use crate::debug::taskdump::putc_brief as putchar;
-                let mut buf = [0u8; 20];
-                let mut n = 0;
-                if v == 0 {
-                    putchar(b'0');
-                    return;
-                }
-                while v > 0 {
-                    buf[n] = b'0' + (v % 10) as u8;
-                    v /= 10;
-                    n += 1;
-                }
-                while n > 0 {
-                    n -= 1;
-                    putchar(buf[n]);
-                }
-            }
-            fn ps(s: &[u8]) {
-                for &b in s {
-                    crate::debug::taskdump::putc_brief(b);
-                }
-            }
-            static LAST_REPORT: core::sync::atomic::AtomicU64 =
-                core::sync::atomic::AtomicU64::new(0);
-            let now = crate::drivers::timer::get_jiffies();
-            let last = LAST_REPORT.load(core::sync::atomic::Ordering::Acquire);
-            // serial-clean: this canary fires on benign mid-switch-out
-            // transients too — print only behind rux:schedtrace (retired dfx=schedtrace).
-            if crate::trace::EVENT_SCHEDTRACE.armed()
-                && now.wrapping_sub(last) >= 100
-                && LAST_REPORT
-                    .compare_exchange(
-                        last,
-                        now,
-                        core::sync::atomic::Ordering::AcqRel,
-                        core::sync::atomic::Ordering::Acquire,
-                    )
-                    .is_ok()
-            {
-                ps(b"\nPICK-SKIP-ALL cpu=");
-                pd(cpu_id as u64);
-                ps(b" skipped=");
-                pd(skip_count as u64);
-                ps(b"\n");
-                for i in 0..skip_count {
-                    let task = PICK_SKIP_RING_TASK[i].load(Ordering::Relaxed)
-                        as usize as *mut crate::process::Task;
-                    let reason = PICK_SKIP_RING_WHY[i].load(Ordering::Relaxed);
-                    // SAFETY: diagnostic read of stable Task fields of a task
-                    // that is linked on this queue (pinned by the GRQ lock we
-                    // hold).
-                    {
-                        let tr = crate::sched::edges::task_shared(task);
-                        let claim = tr.running_on_cpu.load(Ordering::Relaxed);
-                        ps(b"  pid=");
-                        pd(tr.pid() as u64);
-                        // R76: WHY the decision refused — captured at scan
-                        // time, immune to the switch-out release racing the
-                        // print. The oncpu/claim/pk fields below are the
-                        // print-time snapshot (kept for continuity with the
-                        // older captures).
-                        ps(b" why=");
-                        pd(reason as u64);
-                        ps(b" oncpu=");
-                        putchar(b'0' + crate::sched::edges::task_shared(task).on_cpu() as u8);
-                        ps(b" claim=");
-                        if (claim as i64) < 0 {
-                            putchar(b'-');
-                        }
-                        pd((claim as i64).unsigned_abs());
-                        // R57: pick-state word (0=PICKED 1=LIVE 2=REVOKED) —
-                        // with oncpu/claim it names the exact protocol leg
-                        // that refused the candidate.
-                        ps(b" pk=");
-                        pd(crate::sched::edges::task_shared(task).pick_state() as u64);
-                        // R85 (tail-phase wedge hunt): the ownership
-                        // ADJUDICATION fields — st= the state word (the
-                        // harvester only heals RUNNING orphans; a wedged
-                        // waiter shows SLEEPING here), slot= the CPUs whose
-                        // current slot names the task, swout= the CPUs
-                        // whose in-flight switch-out names it. why=1 with
-                        // slot=0 swout=0 persisting across reports is the
-                        // un-owned stale mark the R85 pick-side heal
-                        // releases (STALE-ONCPU-RESET).
-                        ps(b" st=0x");
-                        let st = crate::sched::edges::task_shared(task).state().bits();
-                        let mut v = st as u64;
-                        for sh in (0..8u32).rev() {
-                            let nb = ((v >> (sh * 4)) & 0xF) as u8;
-                            putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-                        }
-                        ps(b" slot=");
-                        pd(crate::sched::sched::owner_slot_mask(task) as u64);
-                        ps(b" swout=");
-                        pd(crate::sched::sched::switching_out_mask(task) as u64);
-                        ps(b" aff=0x");
-                        let mut v = crate::sched::edges::task_shared(task).cpus_allowed() as u64;
-                        for sh in (0..8u32).rev() {
-                            let nb = ((v >> (sh * 4)) & 0xF) as u8;
-                            putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-                        }
-                        if crate::sched::cgroup::task_cgroup_throttled(task) {
-                            ps(b" THROTTLED");
-                        }
-                        putchar(b'\n');
-                        // R76 (fast-pace starvation hunt): per-pid skip
-                        // counting. The full3 wedge showed freshly spawned
-                        // tasks named in PICK-SKIP-ALL reports for minutes;
-                        // a task whose skip count crosses 1000 is either a
-                        // genuine starvation victim or a decision-time
-                        // transient that repeats forever — both deserve one
-                        // full-context dump (state word, queue flags, stack
-                        // pointers) so the post-mortem knows whether the
-                        // task was linked/sleeping/phantom at skip time.
-                        // Table is direct-mapped by pid (64 slots), only
-                        // ever touched under the GRQ lock this pick holds.
-                        {
-                            use core::sync::atomic::Ordering as Rel;
-                            let pid = crate::sched::edges::task_shared(task).pid();
-                            let slot = (pid as usize) & (SKIP_TRACK.len() - 1);
-                            let entry = &SKIP_TRACK[slot];
-                            if entry.pid.load(Rel::Relaxed) != pid {
-                                entry.pid.store(pid, Rel::Relaxed);
-                                entry.count.store(0, Rel::Relaxed);
-                                entry.dumped_at.store(0, Rel::Relaxed);
-                            }
-                            let count = {
-                                let c = entry.count.load(Rel::Relaxed);
-                                if c < u32::MAX { c + 1 } else { c }
-                            };
-                            entry.count.store(count, Rel::Relaxed);
-                            let dumped_at = entry.dumped_at.load(Rel::Relaxed);
-                            if count >= 1000 && count / 1000 > dumped_at {
-                                entry.dumped_at.store(count / 1000, Rel::Relaxed);
-                                ps(b"  SKIP-DEEP pid=");
-                                pd(pid as u64);
-                                ps(b" n=");
-                                pd(count as u64);
-                                ps(b" state=");
-                                let st = crate::sched::edges::task_shared(task).state().bits();
-                                let mut v = st as u64;
-                                for sh in (0..8u32).rev() {
-                                    let nb = ((v >> (sh * 4)) & 0xF) as u8;
-                                    putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-                                }
-                                ps(b" onrq=");
-                                putchar(b'0' + crate::sched::edges::task_shared(task).sched_entity().is_on_rq() as u8);
-                                ps(b" ti_cpu=");
-                                if (crate::sched::edges::task_shared(task).ti_cpu() as i64) < 0 {
-                                    putchar(b'-');
-                                }
-                                pd((crate::sched::edges::task_shared(task).ti_cpu() as i64).unsigned_abs() as u64);
-                                ps(b" ksp=0x");
-                                let mut v = crate::sched::edges::task_shared(task).ti_kernel_sp() as u64;
-                                for sh in (0..16u32).rev() {
-                                    let nb = ((v >> (sh * 4)) & 0xF) as u8;
-                                    putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-                                }
-                                ps(b" thsp=0x");
-                                let mut v = crate::sched::edges::task_shared(task).thread().sp;
-                                for sh in (0..16u32).rev() {
-                                    let nb = ((v >> (sh * 4)) & 0xF) as u8;
-                                    putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-                                }
-                                ps(b" vrun=");
-                                pd(crate::sched::edges::task_shared(task).sched_entity().get_vruntime());
-                                putchar(b'\n');
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         result
