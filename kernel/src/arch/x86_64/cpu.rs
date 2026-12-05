@@ -372,6 +372,23 @@ pub fn smap_report() {
     let present = ebx & (1 << 20) != 0;
     let cr4 = read_cr4();
     let armed = cr4 & (1u64 << 21) != 0;
+    // P0-U5 (2026-12-04): arm SMAP here when the CPU has it and the
+    // boot has not. The kernel page-table links are now
+    // supervisor-only (PageTableEntry::new_table dropped US; the
+    // sec-r1 triple-fault was the kernel faulting on its own U=1
+    // tables), so arming at this late stage is safe — every user-page
+    // kernel access outside a STAC window now faults loudly (SMAP
+    // enforcement), matching the reference's post-head arm point.
+    if present && !armed {
+        let mut v = read_cr4();
+        v |= 1u64 << 21;
+        write_cr4(v);
+        if read_cr4() & (1u64 << 21) != 0 {
+            SMAP_ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let cr4 = read_cr4();
+    let armed = cr4 & (1u64 << 21) != 0;
     match (present, armed) {
         (true, true) => crate::println!(
             "arch: CR4.SMAP armed (CPUID.7.0:EBX[20]=1, live CR4={:#x}, bit 21 = 1)",

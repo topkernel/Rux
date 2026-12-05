@@ -124,7 +124,19 @@ impl PageTableEntry {
     /// forever on exactly this.  Kernel tables are unaffected: their
     /// leaves keep U=0, and the combined rule still denies user access
     /// one level below the link.
+    /// KERNEL page-table link: supervisor-only (P5 reference
+    /// _KERNPG_TABLE — no _PAGE_USER). The old unconditional US made
+    /// every kernel table user-accessible, which blocked CR4.SMAP
+    /// arming (P0-U5: the first kernel data access after the CR4
+    /// store faulted on these U=1 tables).
     pub const fn new_table(ppn: u64) -> Self {
+        PageTableEntry((ppn << 12) | Self::P | Self::RW)
+    }
+
+    /// USER mm page-table link (P5 reference _USER_PGTABLE): U must be
+    /// set at EVERY level of a user translation or user walks fault
+    /// (pagetable.rs's combined-rule note).
+    pub const fn new_table_user(ppn: u64) -> Self {
         PageTableEntry((ppn << 12) | Self::P | Self::RW | Self::US)
     }
 

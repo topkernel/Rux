@@ -1458,7 +1458,7 @@ pub(crate) fn map_pmd_huge_page(virt: usize, phys: usize, flags: u64) {
     } else {
         let table_phys = alloc_page_table().expect("map_pmd_huge_page: failed to allocate PUD table");
         let ppn = table_phys >> PAGE_SHIFT;
-        root.set(vpn4, PageTableEntry::new_table(ppn));
+        root.set(vpn4, PageTableEntry::new_table_user(ppn));
         ppn
     };
 
@@ -1473,7 +1473,7 @@ pub(crate) fn map_pmd_huge_page(virt: usize, phys: usize, flags: u64) {
     } else {
         let table_phys = alloc_page_table().expect("map_pmd_huge_page: failed to allocate PMD table");
         let ppn = table_phys >> PAGE_SHIFT;
-        table3_ref.set(vpn3, PageTableEntry::new_table(ppn));
+        table3_ref.set(vpn3, PageTableEntry::new_table_user(ppn));
         ppn
     };
 
@@ -1507,7 +1507,7 @@ pub(crate) fn map_pud_huge_page(virt: usize, phys: usize, flags: u64) {
     } else {
         let table_phys = alloc_page_table().expect("map_pud_huge_page: failed to allocate PUD table");
         let ppn = table_phys >> PAGE_SHIFT;
-        root.set(vpn4, PageTableEntry::new_table(ppn));
+        root.set(vpn4, PageTableEntry::new_table_user(ppn));
         ppn
     };
 

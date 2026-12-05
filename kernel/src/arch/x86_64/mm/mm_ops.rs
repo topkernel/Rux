@@ -2356,7 +2356,7 @@ pub fn copy_page_table_cow(
         child_root.set(
             vpn4,
             PageTableEntry::from_bits(
-                PageTableEntry::new_table(child_ppn3).bits() | (pte4.bits() & PageTableEntry::US),
+                PageTableEntry::new_table_user(child_ppn3).bits() | (pte4.bits() & PageTableEntry::US),
             ),
         );
 
@@ -2397,7 +2397,7 @@ pub fn copy_page_table_cow(
             child_pud_ref.set(
                 vpn3,
                 PageTableEntry::from_bits(
-                    PageTableEntry::new_table(child_ppn2).bits() | (pte3.bits() & PageTableEntry::US),
+                    PageTableEntry::new_table_user(child_ppn2).bits() | (pte3.bits() & PageTableEntry::US),
                 ),
             );
 
@@ -2479,7 +2479,7 @@ pub fn copy_page_table_cow(
                         child_pmd_ref.set(
                             vpn2,
                             PageTableEntry::from_bits(
-                                PageTableEntry::new_table(child_ppn1).bits() | (pte2.bits() & PageTableEntry::US),
+                                PageTableEntry::new_table_user(child_ppn1).bits() | (pte2.bits() & PageTableEntry::US),
                             ),
                         );
 
