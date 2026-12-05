@@ -2084,6 +2084,24 @@ pub fn do_exit(exit_code: i32) -> ! {
         // ===== exit_files: Release file descriptor table reference =====
         cur.set_fdtable(None);
 
+        // ===== exit_fs / exit_task_namespaces =====
+        // The fs_struct and the mount-namespace reference are released
+        // here, in the exiting task's own context (reference do_exit():
+        // exit_fs() and exit_task_namespaces() both run before
+        // exit_notify()). The last Arc<MountNamespace> reference may run
+        // MountNamespace::drop, which unmounts the namespace's mounts
+        // under the VFS state lock — process-context work. Until now
+        // neither reference was dropped on this path (only the non-leader
+        // arm below dropped fs), so both reached the storage free:
+        // delayed_put_task_struct runs in the RCU softirq, and its
+        // drop_task_in_place unmounted a namespace in interrupt context on
+        // top of whatever the interrupted task held. OH boot, 2026-12-05:
+        // CPU 1 spun in Arc::drop_slow on a namespace lock inside
+        // RCU_SOFTIRQ with systemui interrupted underneath, and the other
+        // three CPUs queued on VFS_STATE.
+        cur.set_fs(None);
+        cur.ns_mount = None;
+
         // ===== Clean up futex waiters =====
         crate::sync::futex::futex_cleanup(cur);
         // PI futexes: release held locks (owner-died handoff to the top
@@ -2134,7 +2152,7 @@ pub fn do_exit(exit_code: i32) -> ! {
             // Our mm Arc reference is already dropped above; other members
             // keep the address space alive.
             cur.signal = None; // shared with the leader; drop our ref
-            cur.set_fs(None); // CLONE_FS-shared; drop our ref
+            // (fs and the mount namespace were released above, on the common path.)
 
             // Park on the leader's dead list BEFORE leaving the ring.
             // Ordering matters: nr_threads hits 1 in thread_group_leave,
