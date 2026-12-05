@@ -2720,3 +2720,29 @@ free cascades into VFS/task locks. Phase 1 results: io_completion
 wait_deliveries callers are both task context (legal); the virtio
 timeout sweep is task context (legal); the remaining work unit is
 the timer-callback table and the full call_rcu callback enumeration.
+
+## Atomic-context sweep, phase 2 (2026-12-05): the timer delivery path
+## and the allocator audited clean
+
+Continuing the sweep method from the previous entry:
+
+- The timer wheel's delivery path (deliver_fired, softirq context,
+  SoftirqCtx-token gated): the action dispatch is wake / signal /
+  timerfd-notify only; delivery runs OUTSIDE the timer locks (R12-3,
+  the in-lock wake_up_process TIMERS→GRQ nesting already removed);
+  the signal path's allocations route through the small_alloc
+  allocator, whose class locks are ALL lock_irqsave (six call sites,
+  no plain lock() on any softirq-reachable path) — softirq-safe.
+- The call_rcu callback inventory audited: delayed_put_task_struct
+  (the spin fix above; the field drops are no-ops by exit-path
+  construction), kstack_rcu_release (lock_irqsave + reaper wake,
+  release in the reaper's process context), wakeme_after_rcu
+  (completion store + wake — the reference shape).
+- io_completion wait_deliveries and the virtio timeout sweep: both
+  callers are task context (legal).
+
+Standing remainder: the hardirq driver handlers (the virtio
+completion paths — historically audited, bug-dense), the net softirq
+family, and the per-face verification runs (the leakhunt boots name
+the preempt_disable leak site; the strike boots keep feeding the
+show_regs capture).
