@@ -7674,7 +7674,7 @@ pub mod riscv64 {
                 }
                 if let Some((owner_pid, owner_va)) = stamp {
                     if owner_pid != dying
-                        && crate::trace::EVENT_MMFORENSICS.armed()
+                       
                     {
                         // Who is the owner right now?
                         // SAFETY: the scheduler's task-table raw-pointer lookups

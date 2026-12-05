@@ -1277,7 +1277,7 @@ pub fn free_pages(addr: usize, order: usize) {
                 // perturbs timing enough to soft-lockup the box. The count
                 // is readable from the FOREIGN report below.
                 TEXT_OWN_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            } else if crate::trace::EVENT_MMFORENSICS.armed() {
+            } else {
                 crate::mm::page_desc::text_stamp_remove(pfn);
                 #[cfg(feature = "riscv64")]
                 {
@@ -1310,9 +1310,6 @@ pub fn free_pages(addr: usize, order: usize) {
                         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }
                 return;
-            } else {
-                // Switch off: keep historical behavior, just drop the stamp.
-                crate::mm::page_desc::text_stamp_remove(pfn);
             }
         }
     }

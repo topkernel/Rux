@@ -1755,36 +1755,6 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:mmforensics — one mm-forensics hit row (dfx-migrate
-    /// migration of `rux:mmforensics (retired dfx=mmforensics)`; the event IS the family's gate —
-    /// the PTEI/PT_STAMP/PT_FREE rings, the double-teardown detector
-    /// and capture_frame all key off it). `kind` names the hit:
-    ///   0 FUT_REPEAT — a page-table root was torn down twice (the
-    ///                  double-own bug signature; a=root ppn,
-    ///                  b=prev pid<<32|now pid)
-    ///   1 PTEI       — a PTE install landed in the forensic ring
-    ///                  (a=root ppn, b=va, pid=recording task)
-    ///   2 PT_STAMP   — a table alloc/free stamp (a=ppn, b=site char)
-    ///   3 CAPTURE    — a suspect frame was captured (a=pfn,
-    ///                  b=first 8 bytes of the why-tag)
-    EVENT_MMFORENSICS / mmforensics_fmt / trace_mmforensics :
-        "rux", "mmforensics", 64,
-    print: "\"kind=%s root=%#lx b=%#lx pid=%d\", __print_symbolic(REC->kind, { 0, \"FUT_REPEAT\" }, { 1, \"PTEI\" }, { 2, \"PT_STAMP\" }, { 3, \"CAPTURE\" }), REC->root, REC->b, REC->pid",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:unsigned long root;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:32;\tsize:4;\tsigned:1;\n",
-    call (kind: u32, root: u64, b: u64, pid: u32),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] as u32 {
-            0 => "FUT_REPEAT",
-            1 => "PTEI",
-            2 => "PT_STAMP",
-            3 => "CAPTURE",
-            _ => "?",
-        };
-        format!("kind={} root={:#x} b={:#x} pid={}", kind, args[1], args[2], args[3] as i32)
-    };
 
 
     /// rux:ohhunt — one OH graphics-hunt tap row (dfx-migrate migration
