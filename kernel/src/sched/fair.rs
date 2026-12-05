@@ -2189,6 +2189,57 @@ impl CfsRunQueue {
                     && !crate::sched::sched::pick_owner_live(task)
                     && !crate::sched::sched::task_is_mid_switch_out(task)
                 {
+                    // Wait-duration gate: a busy cpu holds its candidate's
+                    // only-allowed cpu for milliseconds (a legit ksoftirqd
+                    // wait); the strand is a refusal that survives 50
+                    // jiffies. Side table keyed by task pointer with the
+                    // first-seen jiffy; panic only on the aged hit.
+                    const STRAND_SLOTS: usize = 16;
+                    struct StrandWin {
+                        task: core::sync::atomic::AtomicU64,
+                        first: core::sync::atomic::AtomicU64,
+                    }
+                    static STRAND_WIN: [StrandWin; STRAND_SLOTS] = {
+                        #[allow(clippy::declare_interior_mutable_const)]
+                        const ZERO: StrandWin = StrandWin {
+                            task: core::sync::atomic::AtomicU64::new(0),
+                            first: core::sync::atomic::AtomicU64::new(0),
+                        };
+                        [ZERO; STRAND_SLOTS]
+                    };
+                    let now_j = crate::drivers::timer::get_jiffies();
+                    let mut aged = false;
+                    let mut known = false;
+                    for w in STRAND_WIN.iter() {
+                        if w.task.load(Ordering::Acquire) == task as u64 {
+                            known = true;
+                            let f = w.first.load(Ordering::Acquire);
+                            if f != 0 && now_j.wrapping_sub(f) > 50 {
+                                aged = true;
+                            }
+                            break;
+                        }
+                    }
+                    if !known {
+                        for w in STRAND_WIN.iter() {
+                            if w.task
+                                .compare_exchange(
+                                    0,
+                                    task as u64,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                w.first.store(now_j, Ordering::Relaxed);
+                                known = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !aged {
+                        continue;
+                    }
                     let ledger = crate::sched::sched::psledger_peek(task);
                     let phase = crate::sched::sched::pick_trace_peek(task);
                     let mut slot_words: [(u64, u64, u64); MAX_CPUS] = [(0, 0, 0); MAX_CPUS];
