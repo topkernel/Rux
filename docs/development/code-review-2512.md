@@ -1004,3 +1004,35 @@ them. Next step: extend the recording to the idle walk's refusal
 point (same note_pick_skip, same event gate — a coverage fix, not a
 new instrument), re-run the reproducer, and the histogram names the
 gate directly.
+
+## The walk's refusal histogram is out (2026-12-05): the gate is
+## CGROUP THROTTLED — two tasks refused 59,876 and 29,527 times
+
+SKIP_HIST scanned on the frozen strand machine (schedtrace armed,
+256-slot table read via the HMP physical window at 0x12e3d68):
+
+```
+slot88:  task=0xffff88807cc58000 n=2      foreign-claim=2
+slot116: task=0xffff88807c474000 n=29527  throttled=29527
+slot120: task=0xffff88807c478000 n=5      throttled=5
+slot216: task=0xffff88807cfd8000 n=293    throttled=293
+slot224: task=0xffff88807cfe0000 n=59876  throttled=59876
+```
+
+The dominant refusals are the CGROUP THROTTLED gate (task_cgroup_
+throttled, skip_reason=4): two tasks refused ~30-60K times each.
+A throttled task refused by the pick is normal WHILE the bandwidth
+window is exhausted — 60K refusals means the replenish side never
+opened the window for it (or the throttled bit is stuck). The panicking
+strand (nmiwd/1, why=3 affinity) is a separate candidate shape; the
+throttle-gate counts are the walk's real mass.
+
+Next: identify the two tasks (pid/comm from the task addresses), read
+their cgroup bandwidth state (quota/period/runtime), and check the
+replenish timer (the reference's cfs_bandwidth slack_timer/start_
+cfs_bandwidth_width path) — a lost replenish turns the throttle into
+a permanent strand and, when the throttled set grows, the pick walk
+spends its budget refusing it (the walk-cost face).
+
+Method note: the SKIP_HIST physical-read scan works end to end
+(skiphist-scan.py; the physical window 0x12e3d68 = VA-0xffffffff80000000).
