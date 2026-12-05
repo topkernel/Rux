@@ -2687,3 +2687,36 @@ comment carries the full contract text.
 - INV-FOR-1 (stale adoption) — dfx/forensics_edges.rs: task came from a diagnostic slot; read-only view of a possibly-freed task, pid stable for the struct's lifetime.
 - INV-FOR-2 (raw word) — dfx/forensics_edges.rs: addr names memory the producer believes mapped; single volatile read of mapped-or-guarded memory.
 - INV-FOR-3 (location key) — dfx/forensics_edges.rs: key was stored from a real event; the value is a rodata-backed Location.
+
+## Atomic-context discipline round (2026-12-05): the softirq spin in
+## the task-free path removed, the sweep method established
+
+The corruptor hunt's strike forensics (rcu_softirq GPFs on the
+tasklet vector) led to an atomic-context audit of every operation
+reachable from softirq/callback context. First violation found and
+fixed:
+
+- free_kernel_stack runs on the exit path AND from
+  delayed_put_task_struct (the RCU softirq). Its stale-TSS.rsp0
+  resolution spun up to 3 jiffies; from the softirq that starves the
+  whole vec=9 delivery (SOFTIRQ-STUCK) and every grace period riding
+  on it. From atomic context the recycle question is now answered
+  WITHOUT waiting: one check, still-stale → withhold (leak beats
+  spin, the budget arm's own contract). The bounded wait remains
+  legal for task-context callers. (b7de9efac)
+- Verified in the same pass: do_exit drops mm/fdtable/signal/fs
+  BEFORE the rcu deferral, so the field drops in the rcu callback
+  are no-ops on the normal flow (the reference's put_task_struct
+  discipline — resources go in the exit path, the callback frees
+  storage).
+- Arena stacks already defer to the reaper kthread (process context)
+  with the discipline documented at the defer site.
+
+Sweep method (the standing audit): enumerate atomic contexts (hardirq
+handlers, timer softirq callbacks, tasklet/vec-9 handlers, call_rcu
+callbacks), walk each call graph, and flag: bounded spin waits
+(get_jiffies + loop), lock acquisitions against interrupted holders,
+free cascades into VFS/task locks. Phase 1 results: io_completion
+wait_deliveries callers are both task context (legal); the virtio
+timeout sweep is task context (legal); the remaining work unit is
+the timer-callback table and the full call_rcu callback enumeration.
