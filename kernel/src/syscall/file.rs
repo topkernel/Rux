@@ -7598,12 +7598,43 @@ pub fn sys_fchmodat2(args: SyscallArgs) -> i64 {
     if flags & AT_SYMLINK_NOFOLLOW != 0 {
         return -(errno::EOPNOTSUPP as i64);
     }
-    if flags & AT_EMPTY_PATH != 0 && args[1] != 0 {
-        // chmod through the fd the path argument names. An empty path
-        // with a nonempty string is EINVAL; a plain empty string with
-        // AT_EMPTY_PATH operates on dirfd itself.
+    if flags & AT_EMPTY_PATH != 0 {
+        // Reference do_fchmodat adds LOOKUP_EMPTY for AT_EMPTY_PATH: an
+        // empty pathname then names the dirfd itself, and user_path_at
+        // takes that descriptor with fdget_raw — an O_PATH descriptor is
+        // accepted, which is what the flag exists for (plain fchmod answers
+        // EBADF on one). systemd's chmod_and_chown opens the directory
+        // O_PATH and sets its mode through exactly this call; answering
+        // ENOENT here made accounts-daemon's sandbox child exit
+        // 238/STATE_DIRECTORY, and gdm never reached its greeter.
+        let path_ptr = args[1] as *const u8;
+        let mut probe = [0u8; 1];
+        let empty = crate::arch::uaccess::access_ok(path_ptr as usize, 1)
+            && crate::arch::uaccess_safe::copy_in(&mut probe, path_ptr as usize) == 0
+            && probe[0] == 0;
+        if empty {
+            return fchmodat2_empty_path(args[0] as i32, args[2] as u32 & 0o7777);
+        }
     }
     sys_fchmodat(args)
+}
+
+/// fchmodat2's LOOKUP_EMPTY branch: the empty pathname names the dirfd's
+/// own file; AT_FDCWD names the current directory (path_init).
+fn fchmodat2_empty_path(dirfd: i32, mode: u32) -> i64 {
+    if dirfd == -100 {
+        let cwd = crate::fs::vfs::get_cwd_user();
+        return match crate::fs::vfs::vfs_chmod(cwd.as_ref(), mode) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        };
+    }
+    match crate::fs::get_file_fd(dirfd as usize) {
+        // The core without the plain-fchmod O_PATH gate: fdget_raw
+        // accepts O_PATH, so this route does too.
+        Some(file) => fchmod_file_core(&file, mode),
+        None => -(errno::EBADF as i64),
+    }
 }
 
 /// sys_map_shadow_stack - Map shadow stack (NR 453)
