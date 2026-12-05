@@ -5273,91 +5273,25 @@ pub mod riscv64 {
                     }
                     crate::arch::mm::MmFaultResult::Segfault => {
                         // Address not in any VMA
-                        // FORENSIC: identify mixed-state tasks — exe_path tells whether
-                        // exec completed for THIS task; satp vs pgd tells whether the
-                        // active root matches task->mm.
+                        // Address not in any VMA. One bounded report (8 per
+                        // boot); the forensic walks that used to follow —
+                        // stack-top copy, STACKPG/PAGE/STACK dumps, the
+                        // PLTGOT GPROBE sweep — are removed: tracefs and
+                        // gdbstub cover the class.
                         if access_type & FaultFlags::EXEC != 0 {
-                            let satp_val: u64;
-                            { unsafe { core::arch::asm!("csrr {}, satp", out(reg) satp_val); } }
-                            let exe = crate::sched::current()
-                                .map(|t|  (*t).get_exe_path() )
-                                .unwrap_or(&[]);
-                            let exe_str = core::str::from_utf8(exe).unwrap_or("?");
-                            let pgd = addr_space.pgd() as u64;
-            crate::pr_err!(
-                                "NOVMA-EXEC: addr={:#x} pid={} exe={} pgd={:#x} satp_ppn={:#x}{} frame={:#x} ksp={:#x}",
-                                fault_addr.bits(),
-                                crate::sched::get_current_pid(),
-                                exe_str,
-                                pgd,
-                                satp_val & 0xFFF_FFFF_FFFF,
-                                if (satp_val & 0xFFF_FFFF_FFFF) == pgd { "" } else { " MISMATCH" },
-                                regs as *mut _ as usize,
-                                crate::sched::current().map(|t| (*t).ti_kernel_sp() as usize).unwrap_or(0)
-                            );
-                            // Dump the exec-built stack top (argv/envp/auxv area):
-                            // the victim dies in ld.so's pure-memory phase, so a bad
-                            // value on this stack is the remaining candidate source.
-                            {
-                                use crate::arch::uaccess::copy_from_user;
-                                let base = 0x3fffffe_a80u64; // exec-built argv/envp/auxv zone (fixed layout for this rootfs)
-                                let mut buf = [0u8; 128];
-                                let unc =  copy_from_user(buf.as_mut_ptr(), base as *const u8, 128) ;
-                                // refcount of the stack page: must be exclusively 1 —
-                                // a higher count means a fork/teardown lost an update and
-                                // someone else still maps (and zeroes) this frame.
-                                {
-                                    use crate::arch::mm::mm_ops::PageTableWalker;
-                                    if let Some((ppn, bits)) =  PageTableWalker::walk(addr_space.pgd() as u64, 0x3fffffe000u64)  {
-                                        use crate::mm::page_desc::pfn_to_page_mut;
-                                        let page = pfn_to_page_mut(ppn as usize);
-                                        if !page.is_null() {
-                                            crate::pr_err!("  STACKPG ppn={:#x} pte={:#x} refcount={} mapcount={}",
-                                                ppn, bits,
-                                                unsafe { (*page).refcount() },
-                                                unsafe { (*page).mapcount() });
-                                        }
-                                    }
-                                }
-                                if unc == 0 {
-                                    // 整页首 256B：判别"整页清零"(fill/预零) vs "定点清零"
-                                    let page_va = {
-                                        use crate::arch::mm::mm_ops::PageTableWalker;
-                                        match  PageTableWalker::walk(addr_space.pgd() as u64, 0x3fffffe000u64)  {
-                                            Some(p) => crate::arch::mm::phys_to_virt(
-                                                crate::arch::mm::PhysAddr::new(p.0 as u64 * 4096)
-                                            ).bits() as usize,
-                                            None => 0,
-                                        }
-                                    };
-                                    if page_va != 0 {
-                                    for w in 0..16 {
-                                        let v = { unsafe { core::ptr::read_volatile((page_va + w*8) as *const u64) } };
-                                        crate::pr_err!("  PAGE[+{:#04x}] = {:#018x}", w*8, v);
-                                    }
-                                    }
-                                    for w in 0..16 {
-                                        crate::pr_err!("  STACK[{:#x}] = {:#018x}",
-                                            base + (w*8) as u64,
-                                            u64::from_le_bytes(buf[w*8..w*8+8].try_into().unwrap()));
-                                    }
-                                }
-                            }
-                            // Read the victim's PLTGOT through its page tables.
-                            {
-                                use crate::arch::mm::mm_ops::PageTableWalker;
-                                for probe in [0x1842usize, 0x184eusize, 0x17208usize, 0x17210usize, 0x17218usize, 0x17330usize] {
-                                    match  PageTableWalker::walk(addr_space.pgd() as u64, probe as u64)  {
-                                        Some((ppn, bits)) => {
-                                            let va = crate::arch::mm::phys_to_virt(
-                                                crate::arch::mm::PhysAddr::new(ppn as u64 * 4096)
-                                            ).bits() as usize + (probe & 0xFFF);
-                                            let v = { unsafe { core::ptr::read_volatile(va as *const u64) } };
-                                            crate::pr_err!("  GPROBE {:#x} -> ppn={:#x} pte={:#x} val={:#x}", probe, ppn, bits, v);
-                                        }
-                                        None => crate::pr_err!("  GPROBE {:#x} UNMAPPED", probe),
-                                    }
-                                }
+                            static NOVMA_REPORTS: core::sync::atomic::AtomicUsize =
+                                core::sync::atomic::AtomicUsize::new(0);
+                            if NOVMA_REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                                let exe = crate::sched::current()
+                                    .map(|t|  (*t).get_exe_path() )
+                                    .unwrap_or(&[]);
+                                crate::pr_err!(
+                                    "NOVMA pid={} addr={:#x} exe={} rip={:#x}",
+                                    crate::sched::get_current_pid(),
+                                    fault_addr.bits(),
+                                    core::str::from_utf8(exe).unwrap_or("?"),
+                                    regs.epc
+                                );
                             }
                         }
                         return bad_area(regs, access_type, fault_addr);
