@@ -7401,12 +7401,21 @@ pub fn sys_mount_setattr_tap(args: SyscallArgs) -> i64 {
             } else {
                 alloc::string::String::from("<null>")
             };
-            // HOTPATH-PRINT: mount_setattr error path only; budget MS_N<8
+            // HOTPATH-PRINT: mount_setattr error path only; budget MS_N<8.
+            // flags/size name the pre-copy_in checks (size/null/unknown
+            // flag); the set/clr/prop snapshot (stored after copy_in,
+            // before the content checks) names the rejecting content
+            // check directly (the dev-mqueue -22 family).
             crate::pr_info!(
-                "mount_setattr-fail[{}] dfd={} path='{}' -> {} (pid {})",
+                "mount_setattr-fail[{}] dfd={} path='{}' flags={:#x} set={:#x} clr={:#x} prop={:#x} size={} -> {} (pid {})",
                 MS_N.load(core::sync::atomic::Ordering::Relaxed),
                 args[0] as i32,
                 path,
+                args[2],
+                MSA_LAST_SET.load(core::sync::atomic::Ordering::Relaxed),
+                MSA_LAST_CLR.load(core::sync::atomic::Ordering::Relaxed),
+                MSA_LAST_PROP.load(core::sync::atomic::Ordering::Relaxed),
+                args[4],
                 r,
                 crate::process::current_pid()
             );
@@ -7414,6 +7423,15 @@ pub fn sys_mount_setattr_tap(args: SyscallArgs) -> i64 {
     }
     r
 }
+
+/// Last parsed mount_setattr attr snapshot (set/clr/propagation), stored
+/// after every successful copy_in — the failure tap reads it to name the
+/// rejecting check (dev-mqueue -22 family). Overwritten per call; the
+/// seq guard distinguishes a fresh snapshot from a stale one.
+static MSA_LAST_SET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MSA_LAST_CLR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MSA_LAST_PROP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MSA_LAST_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// sys_mount_setattr - Change mount attributes (NR 442). Applies
 /// MOUNT_ATTR_* set/clear bitmaps to the covering mount of a path, or
@@ -7457,6 +7475,13 @@ pub fn sys_mount_setattr(args: SyscallArgs) -> i64 {
     let attr_clr = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     let propagation = u64::from_le_bytes(buf[16..24].try_into().unwrap());
     let userns_fd = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+    // Snapshot for the failure tap (error-path only; see the statics
+    // above). Store BEFORE any of the content checks so the tap names
+    // the check that rejected this exact attr payload.
+    MSA_LAST_SET.store(attr_set, core::sync::atomic::Ordering::Relaxed);
+    MSA_LAST_CLR.store(attr_clr, core::sync::atomic::Ordering::Relaxed);
+    MSA_LAST_PROP.store(propagation, core::sync::atomic::Ordering::Relaxed);
+    MSA_LAST_SEQ.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     // Idmapped mounts need a real userns mapping model; reject rather
     // than lie (EINVAL — the reference's pre-idmap answer).
     if userns_fd != 0 {
