@@ -1167,3 +1167,40 @@ tick re-arm), so LAPIC reprogram decisions never interleave with
 table updates. set_timer is called from hardirq too — the lock must
 be irqsave and the call sites enumerated (add paths, idle enter,
 tick re-arm, hrtimer inline expiry).
+
+## The corruptor's producer found and fixed (2026-12-05, dcd3d3880):
+## the kstack reaper requeued a DROPPED box — freed memory became the
+## release path's own arguments
+
+The OH-side strikes kept one fingerprint across every face: 8 bytes of
+name/path text sitting in a pointer slot (the rcu callback func
+"alinput."/"crypttest", the softirq stack qword "temd/jou", the
+PARAM-STALL flood values, and this round the memset-dest GPFs —
+RDI=RDX=R14=0x6f7365725f746567 = "get_reso" in an OS_FFRT_2_0 worker,
+RIP memset+0x34; a prior strike on init decoded RDI/RDX/R14 =
+0x6e61732f746effff = "\xff\xffnt/san" with RIP unreadable). "get_reso"
+matches userspace JS-native function-registration names (system.img /
+vendor.img content) — file text, not kernel rodata: the poisoned
+pointer VALUES were file bytes, i.e. the writer freed a small heap
+chunk and the reader consumed whatever reused it.
+
+That reader was the kstack-reap drain itself (mm/vmap_stack.rs): on
+the busy-PTE retry it dropped the KstackRcu box and then pushed the
+now-dangling pointer back onto the FIFO. The next drain read
+stamp/bottom out of the freed chunk — a name/path buffer by then —
+and called free_stack() with that text as the stack bottom: the page
+table walk unmapped and freed whatever frames the garbage VA hit, the
+buddy handed those frames to a second owner, and file content landed
+inside live kernel objects (rcu callback lists, Task fields, fdtables
+— the whole flood face). The deterministic per-boot victim address,
+per-boot name variation, and pointer-shaped AND text-shaped poison
+samples are all one mechanism; the earlier "pointer-shaped, not text"
+decode was a sample whose reused chunk held a stale pointer instead of
+text.
+
+Fix (dcd3d3880): the box is dropped only AFTER free_stack succeeds;
+the busy path requeues the still-owned box. A/B: the buggy build
+struck 1-in-1 verification boots on 6f797b573 (oh-tip-1, SMP2 OH);
+the fixed build's series runs as oh-fix-*. The same free-then-read
+shape should be screened in the RCU-callback era strikes' producer
+(the RCU line owns that ledger page).
