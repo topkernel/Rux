@@ -2344,22 +2344,6 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:epollscan — the epoll interest-scan trace (retired token `rux:epollscan (retired dfx=epollscan)`;
-    /// the event IS the gate for the per-epoll_wait scan lines; the
-    /// round-3 rux:epoll_* family carries the structured rows).
-    /// Gate-only.
-    EVENT_EPOLLSCAN / epollscan_fmt / trace_epollscan :
-        "rux", "epollscan", 100,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
 
     /// rux:tcptrace — the TCP per-segment forensics (retired token `rux:tcptrace (retired dfx=tcptrace)`;
     /// the event IS the gate for the seq/ack/len/flags lines).
