@@ -796,7 +796,7 @@ pub mod riscv64 {
             // SAFETY: sstatus is a supervisor CSR; reading it is always safe.
             {
                 unsafe {
-                asm!("csrr {}, sstatus", out(reg) sstatus, options(nomem, nostack, pure));
+                asm!("csrr {}, sstatus", out(reg) sstatus, options(nomem, nostack));
                 }
             }
             // sstatus.SIE bit (bit 1)
@@ -929,6 +929,16 @@ pub mod riscv64 {
 
             let time: u64;
             // SAFETY: time is a read-only supervisor CSR; reading it is always safe.
+            // NOT `pure`: the time counter advances with no input change.
+            // Marking the read pure lets LLVM CSE two reads inside one
+            // bounded-wait loop into a constant, turning every budgeted
+            // retry loop that reads the clock into an infinite spin
+            // (observed: try_console_emit_lock's budget loop on aarch64
+            // spun forever in dump_stack's nested ConsoleWriter acquire —
+            // the aarch64 unit suite hung at its WARN self-test). The
+            // same applies to the interrupt-state and per-task tp reads
+            // below: their values change with no input change (IRQ
+            // enable/disable, preemption).
             // Stress-fleet fix (2026-10-25): this used `csrrw {}, time, zero`,
             // the WRITE-flavored form — csrrw with a non-x0 rs1 performs a write
             // attempt on the CSR, and `time` is read-only per the privileged
@@ -941,7 +951,7 @@ pub mod riscv64 {
             // the same read semantics the reference kernel's timing helpers use.
             {
                 unsafe {
-                core::arch::asm!("csrr {}, time", out(reg) time, options(nomem, nostack, pure));
+                core::arch::asm!("csrr {}, time", out(reg) time, options(nomem, nostack));
                 }
             }
             time
@@ -974,7 +984,7 @@ pub mod riscv64 {
             let tp: u64;
             {
                 unsafe {
-                core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, pure));
+                core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack));
                 }
             }
             tp
@@ -1418,7 +1428,7 @@ pub mod riscv64 {
 
                 let tp_value: u64;
                 unsafe {
-                asm!("mv {}, tp", out(reg) tp_value, options(nomem, nostack, pure));
+                asm!("mv {}, tp", out(reg) tp_value, options(nomem, nostack));
                 }
 
                 // Check if tp is a small value (hart_id during early boot phase)
@@ -1856,7 +1866,7 @@ pub mod riscv64 {
             let tp_value: u64 = {
                 let v;
                 unsafe {
-                asm!("mv {}, tp", out(reg) v, options(nomem, nostack, pure));
+                asm!("mv {}, tp", out(reg) v, options(nomem, nostack));
                 }
                 v
             };
@@ -21595,7 +21605,7 @@ pub mod aarch64 {
             // SAFETY: DAIF is a read-only view register at EL1.
             {
                 unsafe {
-                core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, pure));
+                core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
                 }
             }
             // IRQ mask bit is bit 7 (I)
@@ -21762,7 +21772,7 @@ pub mod aarch64 {
             let val: u64;
             {
                 unsafe {
-                core::arch::asm!("mrs {}, cntvct_el0", out(reg) val, options(nomem, nostack, pure));
+                core::arch::asm!("mrs {}, cntvct_el0", out(reg) val, options(nomem, nostack));
                 }
             }
             val
@@ -21813,7 +21823,7 @@ pub mod aarch64 {
             let tp: u64;
             {
                 unsafe {
-                core::arch::asm!("mrs {}, tpidr_el1", out(reg) tp, options(nomem, nostack, pure));
+                core::arch::asm!("mrs {}, tpidr_el1", out(reg) tp, options(nomem, nostack));
                 }
             }
             tp
@@ -22475,7 +22485,7 @@ pub mod aarch64 {
             let tp: u64 = {
                 let v;
                 unsafe {
-                core::arch::asm!("mrs {}, tpidr_el1", out(reg) v, options(nomem, nostack, pure));
+                core::arch::asm!("mrs {}, tpidr_el1", out(reg) v, options(nomem, nostack));
                 }
                 v
             };
