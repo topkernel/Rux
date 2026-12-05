@@ -2199,6 +2199,27 @@ impl CfsRunQueue {
                             crate::sched::sched::SWITCHING_OUT[c].load(Ordering::Acquire) as u64,
                         );
                     }
+                    // Name the incumbent of every cpu (volatile reads; a
+                    // corrupted slot prints garbage — itself evidence).
+                    let mut slot_names: [(u32, u64); MAX_CPUS] = [(0, 0); MAX_CPUS];
+                    for c in 0..MAX_CPUS {
+                        let cur = crate::sched::sched::cpu_state(c).current;
+                        if cur.is_null() {
+                            continue;
+                        }
+                        slot_names[c] = (
+                            crate::sched::edges::task_pid_volatile(cur),
+                            {
+                                let cc = crate::sched::edges::task_shared(cur).comm();
+                                let n = cc.iter().position(|&x| x == 0).unwrap_or(cc.len());
+                                let mut w = 0u64;
+                                for k in 0..n.min(8) {
+                                    w |= (cc[k] as u64) << (8 * k);
+                                }
+                                w
+                            },
+                        );
+                    }
                     let aff = ts.cpus_allowed();
                     // Idle-reachability: an affinity-restricted candidate
                     // (ksoftirqd/N pinned to its cpu) legally waits for ITS
@@ -2229,12 +2250,13 @@ impl CfsRunQueue {
                         &c[..n.min(16)]
                     };
                     panic!(
-                        "PICK-STRAND-LIVE: RUNNING pid={} comm={} aff={:#x} by-cpu={} idle_mask={:#x} is refused while owned by nobody and no idle cpu may take it (strand) why={} qword=oncpu={} claim={} pk={} psledger={:?} pick_phase={:?} slots={:?}",
+                        "PICK-STRAND-LIVE: RUNNING pid={} comm={} aff={:#x} by-cpu={} idle_mask={:#x} slot_pids_comms={:?} refused-strand why={} qword=oncpu={} claim={} pk={} psledger={:?} pick_phase={:?} slots={:?}",
                         ts.pid(),
                         core::str::from_utf8(comm_s).unwrap_or("?"),
                         aff,
                         cpu_id,
                         idle_cpus,
+                        slot_names,
                         skip_reason,
                         oncpu_r,
                         claim_r,
