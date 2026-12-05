@@ -3838,11 +3838,6 @@ impl Task {
                     self as *const Task as *mut Task,
                     crate::sched::sched::WW_EV_AFFIRM,
                 );
-                // pick→switch ledger (wake-fastrepro): the pick
-                // terminated — consume its publication record.
-                crate::sched::sched::psledger_consume(
-                    self as *const Task as *mut Task,
-                );
                 Ok(())
             }
             Err(observed) => {

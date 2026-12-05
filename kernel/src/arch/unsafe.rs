@@ -10446,7 +10446,6 @@ pub mod x86_64 {
             // name an aborted pick as switchless.
             if !next.is_null() {
                 crate::sched::sched::abort_next_release_orphans(cpu, next);
-                crate::sched::sched::psledger_consume(next);
                 crate::sched::sched::pick_trace(next, 9);
             }
         }

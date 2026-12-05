@@ -4692,65 +4692,6 @@ pub fn pick_trace_peek(task: *mut Task) -> Option<(u32, u64)> {
 // heal time names the publisher CPU, the published pick-state and the
 // publish's age — the creation interleaving on one line.
 
-pub static PSLEDGER_TASK: [core::sync::atomic::AtomicUsize; 1024] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; 1024];
-pub static PSLEDGER_CPU: [core::sync::atomic::AtomicU32; 1024] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 1024];
-pub static PSLEDGER_JIF: [core::sync::atomic::AtomicU64; 1024] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
-pub static PSLEDGER_PK: [core::sync::atomic::AtomicU32; 1024] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 1024];
-
-#[inline]
-fn psl_slot(task: *mut Task) -> usize {
-    ((task as usize) >> 4) & 1023
-}
-
-/// Record a pick publication (GRQ held; single writer per task).
-/// rux:leakhunt (retired dfx=leakhunt)-gated: the unconditional cost is one relaxed load.
-pub fn psledger_note_publish(task: *mut Task, cpu: usize, pk: u32) {
-    if !crate::trace::EVENT_LEAKHUNT.armed() {
-        return;
-    }
-    let s = psl_slot(task);
-    PSLEDGER_TASK[s].store(task as usize, core::sync::atomic::Ordering::Release);
-    PSLEDGER_CPU[s].store(cpu as u32, core::sync::atomic::Ordering::Release);
-    PSLEDGER_PK[s].store(pk, core::sync::atomic::Ordering::Release);
-    PSLEDGER_JIF[s]
-        .store(crate::drivers::timer::get_jiffies(), core::sync::atomic::Ordering::Release);
-}
-
-/// Consume the ledger at a pick termination (affirm or abort). Returns
-/// the consumed entry for the caller's reporting.
-pub fn psledger_consume(task: *mut Task) -> bool {
-    if !crate::trace::EVENT_LEAKHUNT.armed() {
-        return false;
-    }
-    let s = psl_slot(task);
-    PSLEDGER_TASK[s]
-        .compare_exchange(
-            task as usize,
-            0,
-            core::sync::atomic::Ordering::AcqRel,
-            core::sync::atomic::Ordering::Acquire,
-        )
-        .is_ok()
-}
-
-/// Read the ledger without consuming (heal-side diagnostic).
-pub fn psledger_peek(task: *mut Task) -> Option<(u32, u32, u64)> {
-    let s = psl_slot(task);
-    if PSLEDGER_TASK[s].load(core::sync::atomic::Ordering::Acquire) == task as usize {
-        Some((
-            PSLEDGER_CPU[s].load(core::sync::atomic::Ordering::Acquire),
-            PSLEDGER_PK[s].load(core::sync::atomic::Ordering::Acquire),
-            PSLEDGER_JIF[s].load(core::sync::atomic::Ordering::Acquire),
-        ))
-    } else {
-        None
-    }
-}
-
 /// Mark a picked task on-CPU (R8-1b). Called under the GRQ lock; __switch_to
 /// clears it after the task's outgoing context is saved. Other CPUs' picks
 /// skip on-CPU tasks, so a RUNNING-but-unsaved task can never be picked
@@ -4854,14 +4795,6 @@ fn mark_picked_on_cpu(task: &mut Task, is_repick: bool) {
         // a count at all (the count is this cpu's word; whatever it
         // holds belongs to the executing context, never to the pick).
         task.publish_pick_ownership(crate::arch::cpu_id() as i32, live);
-        // pick→switch ledger: record the publication; the switch-in
-        // affirm/abort consume it. An intact record at a later stale
-        // heal = switchless pick.
-        psledger_note_publish(
-            task_ptr,
-            crate::arch::cpu_id() as usize,
-            if live { crate::process::task::PICK_LIVE } else { crate::process::task::PICK_PICKED },
-        );
         pick_trace(task_ptr, 2);
     }
 }
