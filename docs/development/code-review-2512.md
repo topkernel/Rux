@@ -880,3 +880,17 @@ illegal — the final release defers to process context (a worker /
 kthread), which the first RCU-delay fix's reaper shape had right.
 Hand-off unchanged: the durable fix is deferral-to-process-context,
 not a longer delay.
+
+## Verification update (2026-12-05): both faces quiet on current main
+
+The nine-boot dual hunt (six corruptor-sample boots + three
+leakhunt-armed boots) on the current main: ZERO corruptor GPF
+strikes (the face collapsed after the RCU-delay revert and the
+vmap_stack fixes), and ZERO SCHEDULE-HOLDOUT recurrences (the
+3-of-6 deterministic face stopped reproducing as the stack-align
+lane's fixes landed — the leakhunt instrument stays one boot-flag
+away if it returns). The dominant face left on these boots is
+PICK-STRAND-LIVE (2 of 6; merge-bf's lane has the reproducer and
+the captures). The show_regs full-frame capture and the leakhunt
+flag remain the standing instruments: whichever face returns names
+itself on the console.
