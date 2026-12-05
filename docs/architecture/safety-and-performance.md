@@ -2746,3 +2746,29 @@ completion paths — historically audited, bug-dense), the net softirq
 family, and the per-face verification runs (the leakhunt boots name
 the preempt_disable leak site; the strike boots keep feeding the
 show_regs capture).
+
+## Atomic-context sweep, phase 3 (2026-12-05): the softirq vector
+## table audited end to end
+
+All eight softirq vectors' handlers walked:
+
+- Hi/Tasklet: the tasklet machinery + the rcu core (the free_kernel_stack
+  spin here was the one violation, fixed; the rcu_do_batch list
+  discipline is reference-shaped; the callback inventory audited).
+- Timer (net/tcp_timer): one lock, irqsave; no allocations, no frees.
+- NetRx (ethernet_poll): arp_pending_gc takes ARP_PENDING under
+  lock_irqsave and frees OUTSIDE the lock; the poll loops are
+  budgeted per source with the re-arm pattern (NetRx re-raise from
+  softirq wakes ksoftirqd instead of extending the window).
+- Block (block_bh): virtqueue and MMIO-pending locks all irqsave.
+- Hrtimer: the wheel sweep → deliver_fired (audited in phase 2).
+- Sched/IrqPoll: default None (no registrants).
+- The virtio completion paths — the historically bug-dense area —
+  are THREADED interrupts (irqthread kthread, the reference's
+  irq_thread_fn shape): the hardirq marks pending and wakes; the
+  service runs in process context. No hardirq-context completion
+  work exists.
+
+Remaining sweep item: the RT-2X hardirq timer fast path (what the
+tick delivers directly in hardirq vs what defers to the wheel
+softirq) — the one delivery channel not yet walked.
