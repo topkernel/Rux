@@ -2199,9 +2199,17 @@ impl CfsRunQueue {
                             crate::sched::sched::SWITCHING_OUT[c].load(Ordering::Acquire) as u64,
                         );
                     }
+                    let aff = ts.cpus_allowed();
+                    let comm_s: &[u8] = {
+                        let c = ts.comm();
+                        let n = c.iter().position(|&x| x == 0).unwrap_or(c.len());
+                        &c[..n.min(16)]
+                    };
                     panic!(
-                        "PICK-STRAND-LIVE: RUNNING pid={} is refused by every pick while owned by nobody (strand) why={} qword=oncpu={} claim={} pk={} psledger={:?} pick_phase={:?} slots={:?}",
+                        "PICK-STRAND-LIVE: RUNNING pid={} comm={} aff={:#x} is refused by every pick while owned by nobody (strand) why={} qword=oncpu={} claim={} pk={} psledger={:?} pick_phase={:?} slots={:?}",
                         ts.pid(),
+                        core::str::from_utf8(comm_s).unwrap_or("?"),
+                        aff,
                         skip_reason,
                         oncpu_r,
                         claim_r,
