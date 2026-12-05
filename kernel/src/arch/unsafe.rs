@@ -15024,9 +15024,24 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                 // with LSL because it cannot go through %gs.  type=5 (RO
                 // data, expand down, accessed), dpl=3, s=1, p=1, d=1,
                 // base=0. ----
+                // Encoding = the reference's pack: access byte (P|DPL3|S|
+                // type5 = 0xF5) at bits 40..47, flags nibble (D=1 = 0x4)
+                // at bits 52..55, base 0, limit = cpu.  The old literal
+                // 0x0000_4000_F500_0000 shifted BOTH fields down one byte
+                // (access landed at base[23:16], the flags nibble at
+                // access bits 40..43): the descriptor decoded as
+                // P=0/DPL=2/S=0/type=0 — every LSL of __CPUNODE_SEG then
+                // raised #GP (system segment, invalid LSL type), so the
+                // FIRST kernel-origin NMI/#DB/#MC on every CPU died in
+                // paranoid_entry's FSGSBASE heal (caught in the ubx corpse
+                // GDTs: CPUNODE present=0, and in the 2026-12-05 boots
+                // frozen in systemd assembly with concurrent KERNPANIC
+                // dumpers).  Same shape as seg_desc(access, flags) used
+                // for the other entries of this table.
                 let gdt = &raw mut GDT_PER_CPU;
                 unsafe {
-                (*gdt)[cpu].0[3] = 0x0000_4000_F500_0000 | (cpu as u64 & 0xFFFF);
+                (*gdt)[cpu].0[3] = ((0x4 as u64) << 52) | ((0xF5 as u64) << 40)
+                    | (cpu as u64 & 0xFFFF);
                 }
 
                 // ---- GDT: fill the TSS system descriptor (idx 7/8, sel 0x38) ----
