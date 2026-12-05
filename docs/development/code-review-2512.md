@@ -572,3 +572,48 @@ series. Not part of this round.
 
 dev-mqueue mount_setattr -22 stays queued (mount feature gap, not
 corruption class).
+
+## P0-U2 re-adjudication ladder (2026-12-05): preempt face closed,
+## wake-guard panic face fixed, GRQ-holder wedge is the new face
+
+The SMP2/4/8 ladder re-ran on the current tree (the GS shadow-write
+fix 53b644c92 and everything since; SMP8 as the discriminating run,
+SMP2 already proven by the round boots):
+
+- The ORIGINAL P0-U2 face (PREEMPT-UNDERFLOW storm, boot-crash loop
+  at D-Bus start): ZERO recurrence on SMP8 — the preempt-corruption
+  capture does not reproduce on the re-based tree; face closed as
+  superseded/candidate-closed by the landed fixes (the ledger's own
+  re-baseline named 53b644c92 as the candidate closure).
+- Face 2, FOUND AND FIXED the same round: the boot died one stage
+  later on the WQ layer's post-hoc panic —
+  WQ-WAKE-REFUSED-SLEEPING (wait.rs) fired with pid=442 state=0x1.
+  The panic re-read the target's state AFTER the unlocked return:
+  every true sleeping-refusal already panics INSIDE the funnel under
+  the GRQ hold (W2-ENQ-REFUSED-SLEEPING), so a false return reaching
+  the WQ layer is the benign already-awake drop (the reference's
+  state-mismatch return 0), and the target can re-park before any
+  unlocked re-read reads it (the task.rs ubx151 shape) — the re-read
+  proves nothing about wake-time state. Fixed: count the drop
+  (driftwatch wq_wake_dropped), never panic on post-hoc evidence;
+  the reference's autoremove_wake_function ignores the return value
+  entirely. Verified: the SMP8 boot with the fix passes the old
+  death point and reaches gdm start — the deepest SMP8 boot on
+  record.
+- Face 3, NEW, open: with the panic gone the SMP8 boot wedges at the
+  gdm stage — multiple CPUs (1,2,4,5,6 observed) spin forever on the
+  GRQ lock word (sched::edges::GRQ+0x6e8, waiters in
+  wake_up_enqueue_opt and schedule, lock word 0x08); the holder is a
+  non-waiting CPU (0/3/7) and never releases. Same wedge FAMILY as
+  the OH stop-shape (timer-delivery wedge, self-held lock word).
+  Next round: HMP-instrumented boot driver (monitor socket) to read
+  the holder CPU's stack in the wedge window, plus the GRQ
+  owner-word decode (locked=0x08 semantics).
+
+Side evidence from the same boot, for the roaming-corruptor hunt
+(stack16 lane): the fatal-path mm_ops forensic ring printed an
+impossible entry — mremap(old_addr=0x5, old_size=0x7) recorded as
+SUCCESS (rc=0) — while sys_mremap_inner has rejected non-page-aligned
+old_addr since March (6da297574). A ring word pair was overwritten
+between the syscall write and the crash dump: the Task-adjacent heap
+corruption reaches the per-task forensic rings too.
