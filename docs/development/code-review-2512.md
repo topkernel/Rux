@@ -894,3 +894,34 @@ PICK-STRAND-LIVE (2 of 6; merge-bf's lane has the reproducer and
 the captures). The show_regs full-frame capture and the leakhunt
 flag remain the standing instruments: whichever face returns names
 itself on the console.
+
+## The strand's sharpest capture yet (2026-12-05): the pinned cpu was
+## idle AND mid-pick — its own walk refuses the candidate 50+ times
+
+Frozen machine on the newest strand panic (ksoftirqd/1, aff=0x2,
+by-cpu=0, idle_mask=0x0), HMP + physical reads of the idle-protocol
+statics:
+
+- cpu0: panic_policy::apply (the panicking pick walk, GRQ held)
+- cpu1: idle halt (irq_arm_i+0x112, HLT) — WW_IDLE_PHASE[1] = 1
+  ("about to enter schedule"), POLLING_IDLE[0..1] = 0 (out of the
+  poll window)
+- why=3 decoded: the AFFINITY refusal (cpu_allowed false) — correct
+  for cpu0 (aff=0x2 names cpu1 only)
+
+The contradiction that IS the bug: idle_mask read 0x0 (no idle cpus)
+while cpu1 was factually idle-halted — and cpu1's own idle pick runs
+every 10 ms tick, walks the same timeline the detector found the
+task in, affinity-clean for cpu1 — yet it refused/missed
+ksoftirqd/1 for 50+ ticks. The refusal is therefore NOT affinity
+(cpu1 passes) but one of the walk's OTHER gates (ownership_ok /
+throttle / the timeline key the walk matches under). The strand is:
+a task whose qword reads {RUNNING, on_cpu=0, claim=-1, LIVE} is
+refused by EVERY cpu's pick — including the idle cpu the affinity
+names. The gate that rejects it under those exact qword values is
+the producer; instrument the per-cpu pick's skip decision
+(note_pick_skip already records it per walk — arm the report on the
+aged candidate) and the refusing gate names itself.
+Hand-off: merge-bf's strand lane (active); captures complete —
+reproducer, two frozen machines, the idle-protocol statics, and the
+why=3 decode.
