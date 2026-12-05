@@ -1080,3 +1080,40 @@ Fix plan (next session, with the per-caller restructure):
   VFS window's lookup already resolved. Interleaving another
   mutation during the wait is the reference's normal parallelism
   (per-inode i_rwsem there, no global VFS mutex at all).
+
+## The journal fix VERIFIED + the next face captured (2026-12-05)
+
+jbd2 deadlock fix (6abab5d4c) VERIFIED on the SMP2 Ubuntu boot: the
+boot PASSED the previous death point (32-33 KB strand panics),
+reached getty.target (login prompts) at 110 KB — the deepest run on
+this flow — and kept going (146+ KB). Zero strand events. The
+diagnostic VALUES all print correct (the flood face's garbage
+templates did not reproduce): the journal deadlock was the feeding
+ground for both the strand face and the flood face, and both went
+quiet with it.
+
+The NEXT face, captured live with the new instruments: at the
+upower.service stage the box stalled with
+
+- cpu1 stuck in sys_epoll_wait's wait-queue RawSpinlock (ra at the
+  lock return), the lock held by cpu0 (holder bitmap 0x01)
+- cpu0 running the stall-diagnostic suite (PARAM-STALL /
+  PID1EPOLL-UNWATCHED / RWFRZ frames interleaving on the console —
+  the values are all CORRECT now)
+- the preempt-leak site self-named: SCHEDULE-HOLDOUT caller=kernel/
+  src/syscall/misc.rs:3961 pid=337 base=0x1 (the epoll path leaked
+  one preempt_disable)
+- the NMI backtrace of cpu1 requested (output pending in the log)
+
+The working hypothesis for this face: the stall-diagnostic pass on
+cpu0 enumerates pid1's fdtable AND epoll interest set — the
+enumeration takes the epoll wait-queue lock from cpu0's context
+while cpu1's epoll_wait holds/is-waiting on it — the diagnostics
+themselves are a deadlock party (the printer must not take the
+wait-queue lock; pid1's interest-set snapshot has to read without
+it, or the pass must run on a cpu that cannot hold it). Next: map
+the diagnostic pass's lock set (PARAM-STALL/PID1EPOLL printers)
+against the epoll wait-queue lock, and fix the printer's access
+path (the reference's /proc/<pid>/fdinfo reads the epoll set under
+the eventpoll's lock from a TASK context — a printer running in
+timer/callback context needs the same lock or must defer).
