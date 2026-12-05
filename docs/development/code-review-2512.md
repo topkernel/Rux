@@ -845,3 +845,38 @@ itself. (Classifier note: the collector's 420 s timeout kills
 healthy-but-slow boots; the "quiet death" label needs the raw-log
 check that this analysis did — the three quiet boots are the
 SCHEDULE-HOLDOUT face, not timeouts.)
+
+## The strike vector is the tasklet softirq (2026-12-05): both
+## rcu_softirq strikes inlined into tasklet_hi_action, same vector as
+## the SOFTIRQ-STUCK face — the softirq-context release is the poison
+## vector
+
+Symbolizing around the two strikes puts both INSIDE the tasklet
+softirq function (the rcu core is raised and processed on the
+tasklet vector, vec=9 — the same vector the time-box interim's
+stack-release callbacks run on):
+
+- strike 1: +0x2a2 `mov 0x8(%rax),%rdx` — callback-list unlink,
+  rax = poisoned entry (non-canonical, pointer-shaped)
+- strike 2: +0x265 `mov (%rdi),%rax` — callback-list walk, rdi =
+  poisoned node (NOT captured by the 4-register print; the
+  five-register and now full-show_regs versions carry it)
+- the SOFTIRQ-STUCK-WINDOW reports on the time-box build: vec=9,
+  rip = RawSpinlock::lock — softirq-context lock acquisition against
+  interrupted holders (the VFS_STATE self-deadlock already handed
+  over)
+
+Timeline correlation: the strikes widened when the stack release
+moved onto call_rcu (the reverted RCU-delay fix added kstack-release
+callbacks to exactly this vector) and changed shape again with the
+revert. rcu_do_batch's own list discipline is reference-shaped
+(extract under irqsave, invoke from the private copy) — the
+corruption vector is the CONTEXT the releases run in: the interim
+pulls allocator/VFS/GP-machinery locks and object drops into the
+tasklet softirq, where they collide with interrupted holders
+(self-deadlocks) and with the callback machinery's own state. The
+reference's discipline is unambiguous: vfree from atomic context is
+illegal — the final release defers to process context (a worker /
+kthread), which the first RCU-delay fix's reaper shape had right.
+Hand-off unchanged: the durable fix is deferral-to-process-context,
+not a longer delay.
