@@ -373,12 +373,27 @@ mod imp {
         if mapped < pages {
             // Table allocation failed (fake-OOM family): unmap what
             // landed, release everything, give the slot back.
+            //
+            // Rollback stride MUST match the map loop above (bottom +
+            // i * PAGE). The old `i * GUARD_SIZE` walked 8192 instead
+            // of 4096: every odd body page kept its leaf while its
+            // frame was freed below — a stale PTE pointing at a frame
+            // the buddy re-arms as anything (the freed-frame-still-
+            // mapped scribbler class) — and the stride reached PAST
+            // this slot into the next arena slot, unmapping a page of
+            // a LIVE task's stack (its next stack access is a kernel
+            // #PF on an unmapped own-stack page, i.e. the nested-fault
+            // freeze shape). The detector leaf is cleared here too:
+            // its frame is released below, so leaving the RO leaf
+            // behind would hand the buddy a still-mapped frame.
+            let detector_va = slot + GUARD_SIZE - DETECTOR_SIZE;
             {
                 let _pte_guard =
                     crate::arch::x86_64::mm::mm_ops::PTE_MODIFY_LOCK.lock();
                 for i in 0..mapped {
-                    clear_stack_leaf(bottom + i * GUARD_SIZE);
+                    clear_stack_leaf(bottom + i * page);
                 }
+                clear_stack_leaf(detector_va);
             }
             for pa in got.drain(..) {
                 crate::mm::page_alloc::free_page(pa);
