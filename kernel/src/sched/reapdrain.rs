@@ -294,23 +294,6 @@ pub fn reap_drain_tick() {
     } else {
         DRAIN_BUDGET
     };
-    // wedge-hunt diagnostic: name the pacing-gate blocker growth and
-    // the pending depth on a budgeted cadence.
-    static DIAG_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    let dn = DIAG_N.fetch_add(1, Ordering::Relaxed);
-    if dn < 8 || dn % 512 == 0 {
-        let paced = PACED_BLOCKED.load(Ordering::Relaxed);
-        let depth = depth;
-        crate::debug::taskdump::taskdump_raw_line(b"REAP-DIAG run=");
-        crate::debug::taskdump::taskdump_dec(dn as u64);
-        crate::debug::taskdump::taskdump_raw_line(b" paced=");
-        crate::debug::taskdump::taskdump_dec(paced as u64);
-        crate::debug::taskdump::taskdump_raw_line(b" depth=");
-        crate::debug::taskdump::taskdump_dec(depth as u64);
-        crate::debug::taskdump::taskdump_raw_line(b" r85=");
-        crate::debug::taskdump::taskdump_dec(R85_FREED.load(Ordering::Relaxed) as u64);
-        crate::debug::taskdump::taskdump_raw_line(b"\n");
-    }
     // Snapshot-and-clear of this tick's candidates.
     let mut batch: Vec<PendingReap> = {
         let mut p = PENDING.lock();

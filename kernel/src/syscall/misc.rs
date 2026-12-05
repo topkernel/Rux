@@ -2672,31 +2672,6 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
             if let Some(node) = dead {
                 // 79th (ohw124): init's paramservice child fd 21 lost its
                 // epoll interest between two snapshots with no purge print
-                // — attribute EVERY interest removal (pid, fd, file_id,
-                // whether the fd still resolves to the same description:
-                // a DEL of a still-live registered fd is the dark-child
-                // signature; a foreign-process DEL names the diverging
-                // caller directly). rux:pid1spin (retired dfx=pid1spin)-gated.
-                if crate::trace::EVENT_PID1SPIN.armed() {
-                    static DEL_N: core::sync::atomic::AtomicUsize =
-                        core::sync::atomic::AtomicUsize::new(0);
-                    let n = DEL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if n < 300 {
-                        let live = crate::sched::get_current_fdtable()
-                            .and_then(|ft| ft.get_file(fd as usize))
-                            .map(|f| f.file_id)
-                            .unwrap_or(0);
-                        crate::pr_warn!(
-                            "EPDEL #{} pid={} epfd={} fd={} fid={:#x} fd_now={:#x}",
-                            n,
-                            crate::process::current_pid(),
-                            epfd,
-                            fd,
-                            removed_id,
-                            live
-                        );
-                    }
-                }
                 epoll_wake_unregister(removed_id, ep_erased(epoll_ptr));
                 // rux:epoll_ctl_remove — the interest is gone.
                 if crate::trace::EVENT_EPOLL_CTL_REMOVE.armed() {
@@ -3399,23 +3374,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
         // by the next round, so removal stays correct, just deferred.
         let mut dead_nodes: alloc::vec::Vec<*mut EpollEntry> =
             alloc::vec::Vec::with_capacity(128);
-        // 119th (epoll-pwait conviction): the per-round readiness probe
-        // for init's main thread (pid 1). Stack buffers — no allocation
-        // under the entries lock.
-        //
-        // RETIRED (probe-retire): the probe was armed for pid 1 on EVERY
-        // boot and printed a summary every 500 rounds — an unbounded
-        // flood (22 lines in the first 90 s of an ub2404 boot, growing
-        // forever). It now lives behind the existing epoll delivery
-        // trace switch (rux:epolltrace (retired dfx=epolltrace)), which is the switch whose doc
-        // names exactly this hunt ("permanently ready fds that spin
-        // epoll_pwait/ppoll callers").
-        const PROBE_CAP: usize = 48;
-        let mut probe_fds: [i32; PROBE_CAP] = [0; PROBE_CAP];
-        let mut probe_rev: [u16; PROBE_CAP] = [0; PROBE_CAP];
-        let probe_n = core::sync::atomic::AtomicUsize::new(0);
-        let probe_armed = crate::process::current_pid() == 1
-            && crate::trace::EVENT_EPOLL_DELIVERY.armed();
         // P3 wiring set (see the event-driven wait block below): hoisted
         // so the per-round build never allocates under the entries lock.
         // EPOLL_WIRE_CAP bounds it — an interest set larger than the cap
@@ -3596,14 +3554,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             // "a ready fd the scan failed to report" (a mapping bug)
             // from "nothing is ready" (the event was consumed by the
             // sibling waiter before this scan).
-            if probe_armed {
-                let n = probe_n.load(core::sync::atomic::Ordering::Relaxed);
-                if n < PROBE_CAP {
-                    probe_fds[n] = entry.fd;
-                    probe_rev[n] = revents;
-                    probe_n.store(n + 1, core::sync::atomic::Ordering::Relaxed);
-                }
-            }
 
             if revents != 0 {
                 let mut ep_events: u32 = 0;
@@ -3669,28 +3619,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             }
         }
         drop(entries);
-        // 119th (epoll-pwait conviction): the per-round readiness
-        // summary for init's main thread. Printed AFTER the entries lock
-        // is dropped (printk may allocate) and only for pid 1.
-        if probe_armed {
-            let n = probe_n.load(core::sync::atomic::Ordering::Relaxed).min(PROBE_CAP);
-            use core::sync::atomic::{AtomicU32, Ordering as Rel};
-            static PROBE_ROUNDS: AtomicU32 = AtomicU32::new(0);
-            let r = PROBE_ROUNDS.fetch_add(1, Rel::Relaxed);
-            if r < 20 || r % 500 == 0 {
-                let mut s = alloc::format!("EPPROBE round={} nfd={} ready=[", r, n);
-                let mut nonzero = 0usize;
-                for i in 0..n {
-                    if probe_rev[i] != 0 {
-                        nonzero += 1;
-                        s.push_str(&alloc::format!("{}:{:#x} ", probe_fds[i], probe_rev[i]));
-                    }
-                }
-                s.push_str(&alloc::format!("] nonzero={} events={}", nonzero, ready_events.len()));
-                crate::pr_warn!("{}", s);
-            }
-            probe_n.store(0, Rel::Relaxed);
-        }
         // Free the dead-interest nodes the scan unlinked — OUTSIDE the
         // entries lock (117th allocation discipline: a free can hit the
         // allocator's slow path, which must never run under the lock).

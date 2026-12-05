@@ -437,37 +437,6 @@ impl FutexKey {
             let phys = if shared_vma { resolve_futex_phys(uaddr) } else { 0 };
             Self { uaddr, mm, flags, phys, object: shared_vma && phys != 0 }
         };
-        // FXK (r23 setpgid03 hunt): name every futex key construction —
-        // uaddr AND the resolved physical identity — so a lost cross-
-        // process wake (parent WAIT vs exec'd child WAKE on a MAP_SHARED
-        // page) shows which side resolved which frame. Gated behind
-        // rux:futextrace (retired dfx=futextrace) (console-cost discipline; see FXDV2 note).
-        if crate::trace::EVENT_FUTEX_MISS.armed() {
-            static FXK_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            let n = FXK_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if n < 400 {
-                let pid = crate::sched::current()
-                    .map(|t| t.pid())
-                    .unwrap_or(0);
-                let comm = crate::sched::current()
-                    .map(|t| {
-                        alloc::string::String::from(t.comm_str())
-                    })
-                    .unwrap_or_else(|| alloc::string::String::from("?"));
-                // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
-                crate::pr_warn!(
-                    "FXK #{} pid={}({}) uaddr={:#x} phys={:#x} shared={} object={}",
-                    n,
-                    pid,
-                    comm,
-                    uaddr,
-                    k.phys,
-                    k.flags & FLAGS_SHARED != 0,
-                    k.object
-                );
-            }
-        }
         k
     }
 

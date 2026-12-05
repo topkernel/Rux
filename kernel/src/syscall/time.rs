@@ -244,13 +244,11 @@ pub fn sys_nanosleep(args: SyscallArgs) -> i64 {
 
     // Check if req_ptr is in valid user space
     if !crate::arch::uaccess::access_ok(req_ptr as usize, core::mem::size_of::<Timespec>()) {
-        nsfault("nanosleep access_ok(req)", req_ptr as usize);
         return -(errno::EFAULT as i64);
     }
 
     // Check rem_ptr if provided
     if !rem_ptr.is_null() && !crate::arch::uaccess::access_ok(rem_ptr as usize, core::mem::size_of::<Timespec>()) {
-        nsfault("nanosleep access_ok(rem)", rem_ptr as usize);
         return -(errno::EFAULT as i64);
     }
 
@@ -259,7 +257,6 @@ pub fn sys_nanosleep(args: SyscallArgs) -> i64 {
     {
         let uncopied = crate::arch::uaccess_safe::copy_in_t(&mut req, req_ptr as usize);
         if uncopied != 0 {
-            nsfault("nanosleep copy_from_user(req)", req_ptr as usize);
             return -(errno::EFAULT as i64);
         }
     }
@@ -348,7 +345,6 @@ fn nanosleep_impl(req: &Timespec, rem_ptr: *mut Timespec) -> i64 {
     let current = match crate::sched::current() {
         Some(c) => c,
         None => {
-            nsfault("sched::current()=None", 0);
             return -(errno::EFAULT as i64);
         }
     };
@@ -537,21 +533,6 @@ fn nanosleep_impl(req: &Timespec, rem_ptr: *mut Timespec) -> i64 {
     }
 }
 
-/// NSFAULT (sleep-EFAULT hunt): python's time.sleep intermittently (and
-/// sometimes deterministically) surfaces EFAULT; name the refusing branch
-/// and the user pointer so the console distinguishes access_ok from the
-/// copy path from the current()-None path. Rate-limited.
-fn nsfault(site: &str, ptr: usize) {
-    static NS_N: core::sync::atomic::AtomicUsize =
-        core::sync::atomic::AtomicUsize::new(0);
-    if NS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 20 {
-        crate::pr_info!(
-            "NSFAULT: pid={} site={} ptr={:#x}",
-            crate::process::current_pid(),
-            site, ptr
-        );
-    }
-}
 
 /// sys_clock_settime - Set time of specified clock
 ///
@@ -1072,14 +1053,12 @@ pub fn sys_clock_nanosleep(args: SyscallArgs) -> i64 {
 
     // Check if rqtp is in valid user space
     if !crate::arch::uaccess::access_ok(rqtp as usize, core::mem::size_of::<Timespec>()) {
-        nsfault("access_ok(rqtp)", rqtp as usize);
         return fail(errno::EFAULT);
     }
 
     // Check rmtp if provided (only meaningful without TIMER_ABSTIME, but
     // validate whatever the caller passed)
     if !rmtp.is_null() && !crate::arch::uaccess::access_ok(rmtp as usize, core::mem::size_of::<Timespec>()) {
-        nsfault("access_ok(rmtp)", rmtp as usize);
         return fail(errno::EFAULT);
     }
 
@@ -1090,7 +1069,6 @@ pub fn sys_clock_nanosleep(args: SyscallArgs) -> i64 {
     {
         let uncopied = crate::arch::uaccess_safe::copy_in_t(&mut req, rqtp as usize);
         if uncopied != 0 {
-            nsfault("copy_from_user(rqtp)", rqtp as usize);
             return fail(errno::EFAULT);
         }
     }
