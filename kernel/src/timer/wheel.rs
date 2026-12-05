@@ -377,6 +377,11 @@ pub struct FiredToken {
     /// covered it (TIMER_ARM_DEADLINE at delivery discriminates "armed
     /// coarse" from "armed right, fired late").
     pub deadline: u64,
+    /// The entry's pinned wake target, ownership MOVED into the token
+    /// (0 = none): the delivery path wakes it and drops the reference.
+    /// Never set together with a periodic re-arm (a periodic WAKE is
+    /// unrepresentable — see [`WheelEntry::pin`]).
+    pub pin: u64,
 }
 
 /// Delivery-context capability: proves the caller is the timer softirq
@@ -452,6 +457,14 @@ struct WheelEntry {
     /// periodic WAKE timer is unrepresentable: the wake arming paths
     /// pass no interval, so `None` is the only value they can produce.
     interval: Option<NonZeroU64>,
+    /// The pinned wake target (a `*mut Task` carrying one strong
+    /// reference; 0 = none). The reference's hrtimer_wakeup holds the
+    /// task_struct instead of looking a pid up at fire time — the
+    /// firing wheel must not panic because the sleeper exited and was
+    /// reaped before the deadline (WAKE-PID-MISS, OH 12-05). Owned by
+    /// the entry: the fire path consumes it (wake + task_put), the
+    /// delete path drops it (task_put).
+    pin: u64,
     /// Intrusive next link within `bucket`'s list (NIL = tail).
     next: u32,
     /// Which bucket list this entry is linked into (see the layout
@@ -676,6 +689,7 @@ impl TimerWheel {
         expires: u64,
         action: OneshotAction,
         id: u64,
+        pin: u64,
     ) -> bool {
         self.arm_entry(
             Expiry::Jiffy(Deadline::<JiffyClock> {
@@ -685,6 +699,7 @@ impl TimerWheel {
             action.action(),
             None,
             id,
+            pin,
         )
     }
 
@@ -707,6 +722,7 @@ impl TimerWheel {
             action.action(),
             Some(interval),
             id,
+            0,
         )
     }
 
@@ -721,6 +737,7 @@ impl TimerWheel {
         horizon: u64,
         action: OneshotAction,
         id: u64,
+        pin: u64,
     ) -> bool {
         self.arm_entry(
             Expiry::Hres {
@@ -733,6 +750,7 @@ impl TimerWheel {
             action.action(),
             None,
             id,
+            pin,
         )
     }
 
@@ -759,6 +777,7 @@ impl TimerWheel {
             action.action(),
             Some(interval),
             id,
+            0,
         )
     }
 
@@ -771,6 +790,7 @@ impl TimerWheel {
         action: Action,
         interval: Option<NonZeroU64>,
         id: u64,
+        pin: u64,
     ) -> bool {
         let route_abs = match expiry {
             Expiry::Jiffy(d) => d.abs(),
@@ -786,6 +806,7 @@ impl TimerWheel {
             expiry,
             action,
             interval,
+            pin,
             next: NIL,
             bucket: b,
         };
@@ -797,17 +818,19 @@ impl TimerWheel {
     /// entry was high-resolution (the caller recomputes HRES_NEXT),
     /// `None` for a jiffy entry, `None` from `find_by_id` miss wrapped
     /// as Option<Option<u64>> — see the facade for the bool mapping.
-    pub fn remove(&mut self, id: u64) -> RemoveOutcome {
+    pub fn remove(&mut self, id: u64) -> (RemoveOutcome, u64) {
         let idx = match self.find_by_id(id) {
             Some(i) => i,
-            None => return RemoveOutcome::NotFound,
+            None => return (RemoveOutcome::NotFound, 0),
         };
         let was_hres = self.slots[idx].and_then(|s| s.expiry.hres_abs());
+        let pin = self.slots[idx].map(|s| s.pin).unwrap_or(0);
         self.free(idx);
-        match was_hres {
+        let outcome = match was_hres {
             Some(t) => RemoveOutcome::RemovedHres(t),
             None => RemoveOutcome::RemovedJiffy,
-        }
+        };
+        (outcome, pin)
     }
 
     /// Is `id` currently armed?
@@ -1041,6 +1064,7 @@ impl TimerWheel {
                             action: slot.action,
                             late_ticks: 0,
                             deadline: 0,
+                            pin: slot.pin,
                         };
                         n += 1;
                     }
@@ -1057,6 +1081,7 @@ impl TimerWheel {
                             action: slot.action,
                             late_ticks,
                             deadline,
+                            pin: slot.pin,
                         };
                         n += 1;
                     }

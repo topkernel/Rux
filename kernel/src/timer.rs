@@ -222,6 +222,20 @@ pub fn add_timer_wakeup(expires: u64, wake_pid: u32) -> u64 {
         return 0;
     }
 
+    // Pin the target at arm time (the reference's hrtimer shape: the
+    // sleepers' own wake timers hold the task_struct, so a fire after
+    // the sleeper exited wakes a PINNED, refused task instead of
+    // panicking on an unresolved pid — WAKE-PID-MISS, OH 12-05). Only
+    // the self-sleep family (the dominant arm volume: nanosleep/poll/
+    // futex pass get_current_pid()) is pinned; arming for another pid
+    // keeps the fire-time lookup, and the arming worker families' own
+    // cancel discipline covers them.
+    let pin = if wake_pid != 0 && wake_pid == crate::sched::get_current_pid() {
+        crate::process::pid_hash::pid_hash_lookup_pinned(wake_pid) as u64
+    } else {
+        0
+    };
+
     let action = if wake_pid != 0 {
         OneshotAction::Wake { pid: wake_pid }
     } else {
@@ -234,9 +248,13 @@ pub fn add_timer_wakeup(expires: u64, wake_pid: u32) -> u64 {
     // family).
     let mut need_reprogram = false;
     let mut table = TIMER_TABLE.lock_irqsave();
-    if table.arm_oneshot_jiffy(expires, action, id) {
+    if table.arm_oneshot_jiffy(expires, action, id, pin) {
         id
     } else {
+        // Pool full: the pin never entered the wheel — drop it here.
+        if pin != 0 {
+            crate::process::task::Task::task_put(pin as *mut crate::process::task::Task);
+        }
         0 // pool full (the old `timers.len() >= MAX_TIMERS` check)
     }
 }
@@ -258,6 +276,14 @@ pub fn add_timer_wakeup_hres(expires: u64, expires_time: u64, wake_pid: u32) -> 
         return 0;
     }
 
+    // Pin the target at arm time (see add_timer_wakeup — the reference's
+    // hrtimer shape; the self-sleep family only).
+    let pin = if wake_pid != 0 && wake_pid == crate::sched::get_current_pid() {
+        crate::process::pid_hash::pid_hash_lookup_pinned(wake_pid) as u64
+    } else {
+        0
+    };
+
     let action = if wake_pid != 0 {
         OneshotAction::Wake { pid: wake_pid }
     } else {
@@ -267,7 +293,11 @@ pub fn add_timer_wakeup_hres(expires: u64, expires_time: u64, wake_pid: u32) -> 
 
     let mut need_reprogram = false;
     let mut table = TIMER_TABLE.lock_irqsave();
-    if !table.arm_oneshot_hres(expires_time, horizon, action, id) {
+    if !table.arm_oneshot_hres(expires_time, horizon, action, id, pin) {
+        // Pool full: the pin never entered the wheel — drop it here.
+        if pin != 0 {
+            crate::process::task::Task::task_put(pin as *mut crate::process::task::Task);
+        }
         return 0; // pool full
     }
     // Keep the global earliest-hres view current so the caller (on its own
@@ -341,6 +371,7 @@ pub fn add_timer_with_action(
             expires,
             OneshotAction::from_legacy_oneshot(pid, signo, tfd_addr),
             id,
+            0,
         ),
         Some(interval) => table.arm_periodic_jiffy(
             expires,
@@ -382,6 +413,7 @@ pub fn add_timer_with_action_hres(
             horizon,
             OneshotAction::from_legacy_oneshot(pid, signo, tfd_addr),
             id,
+            0,
         ),
         Some(interval) => table.arm_periodic_hres(
             expires_time,
@@ -422,7 +454,13 @@ pub fn del_timer(id: u64) -> bool {
     // R37: single lock — the old TIMERS→ACTIONS nesting (the lock-order
     // comment used to live here) is gone: entry and action are one slot.
     let mut table = TIMER_TABLE.lock_irqsave();
-    match table.remove(id) {
+    let (outcome, pin) = table.remove(id);
+    if pin != 0 {
+        // The deleted entry's pinned target leaves the wheel here —
+        // the arm-time strong reference goes with it.
+        crate::process::task::Task::task_put(pin as *mut crate::process::task::Task);
+    }
+    match outcome {
         wheel::RemoveOutcome::NotFound => false,
         wheel::RemoveOutcome::RemovedJiffy => true,
         wheel::RemoveOutcome::RemovedHres(_) => {
@@ -548,6 +586,7 @@ pub fn timer_softirq_handler(_nr: usize) {
         action: Action::None,
         late_ticks: 0,
         deadline: 0,
+        pin: 0,
     }; wheel::EXPIRY_BUDGET]);
     run_wheel_sweep(current, now_time, hres_due, &EXPIRED_BUF);
 }
@@ -669,7 +708,7 @@ pub fn expire_hres_inline() -> bool {
         [FiredToken; wheel::EXPIRY_BUDGET],
         { crate::config::MAX_CPUS },
     > = crate::sync::percpu::CpuLocal::new(
-        [FiredToken { id: 0, action: Action::None, late_ticks: 0, deadline: 0 }; wheel::EXPIRY_BUDGET],
+        [FiredToken { id: 0, action: Action::None, late_ticks: 0, deadline: 0, pin: 0 }; wheel::EXPIRY_BUDGET],
     );
     let current = timer::get_jiffies();
     run_wheel_sweep(current, now_time, true, &HRES_FAST_BUF);
@@ -836,7 +875,18 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
             Action::Wake { pid } => {
                 // R13-3: pinned (softirq wake racing a concurrent reap) — the
                 // last unpinned cross-CPU wake path.
-                let task = crate::process::pid_hash::pid_hash_lookup_pinned(pid);
+                // The pinned shape first (NO-HEAL 12-05 follow-up): a
+                // self-sleep timer carries its target's strong reference
+                // from arm time (see add_timer_wakeup), so a fire after
+                // the sleeper exited resolves to the pinned, refusing
+                // task instead of panicking on a reaped pid. Ownership:
+                // the token's pin IS the +1 reference the lookup below
+                // would have taken — the tail task_put covers both.
+                let task = if token.pin != 0 {
+                    token.pin as *mut crate::process::task::Task
+                } else {
+                    crate::process::pid_hash::pid_hash_lookup_pinned(pid)
+                };
                 if !task.is_null() {
                     let ok = crate::sched::wake_up_process(task);
                     // nanosleep-loss conviction: fire-side direct map —
