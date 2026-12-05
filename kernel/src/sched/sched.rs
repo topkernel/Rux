@@ -1005,6 +1005,16 @@ fn grq_init() {
 }
 
 /// Get a shared reference to GRQ.
+/// Panic-halt path: release the GRQ lock word unconditionally (the
+/// panic may have fired inside the pick walk's GRQ hold — the halt
+/// policy would otherwise park the cpu with the lock word stuck, and
+/// every other cpu spinning to acquire it would burn forever). The
+/// other cpus are parked or will park; the lock word's only job after
+/// this point is to let stranded spinners finish their schedule().
+pub fn grq_force_unlock() {
+    crate::sched::edges::grq_ref().lock.force_unlock_terminal();
+}
+
 pub fn grq() -> &'static GlobalRunQueue {
     if !crate::sched::sched::grq_is_ready() {
         panic!("GRQ accessed before initialization");

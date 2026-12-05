@@ -73,6 +73,15 @@ impl PanicPolicy {
 
 /// Run the policy. Never returns.
 pub fn apply() -> ! {
+    // The panic may have fired while this cpu held a scheduler lock
+    // (the pick walk's GRQ hold, an irqsave spinlock section). The
+    // panic handler's smp_send_stop parked every cpu it could reach —
+    // but cpus spinning to ACQUIRE those same locks (IF=0, the Stop
+    // IPI pending behind their cli) never take it: they spin forever
+    // on a word the halting cpu holds. Release the scheduler lock
+    // here so the stranded spinners complete their schedule(), see
+    // the already-panicking state, and park quietly themselves.
+    crate::sched::sched::grq_force_unlock();
     match PanicPolicy::current() {
         PanicPolicy::Halt => {
             // This cpu is dead and parked forever. The panic entered
