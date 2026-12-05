@@ -163,6 +163,34 @@ pub fn guard_on() -> bool {
     GUARD.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// Per-CPU arm at AP bring-up (init_secondary): CR4.PKE and the PKRU are
+/// PER-CPU state — the BSP's [`guard_arm`] arms only the BSP, and any
+/// RDPKRU/WRPKRU on an un-armed AP #UDs (kernel SIGILL on the AP's first
+/// context switch, `switch_rearm`'s wrpkru: CPU 1, PID 0,
+/// handle_illegal_instruction -> "Attempted to kill the idle task"). The
+/// tagged kernel-PT leaves are shared, so only the register arm is
+/// per-CPU. Runs before the AP's first STI and schedule; no-op when the
+/// guard is off.
+pub fn cpu_online_arm() {
+    if !guard_on() {
+        return;
+    }
+    let (_, _, ecx, _) = super::cpu::cpuid(7, 0);
+    if ecx & (1 << 3) == 0 {
+        crate::println!(
+            "mpkguard: cpu{} has no PKU — guard NOT armed here",
+            crate::arch::cpu_id()
+        );
+        return;
+    }
+    // CR4 update with the PKE bit only, CPUID-gated and idempotent
+    // (the guard_arm template; read_cr4/write_cr4 are the safe
+    // wrappers over the arch floor).
+    let cr4 = super::cpu::read_cr4();
+    super::cpu::write_cr4(cr4 | (1 << 22));
+    wrpkru(closed_pkru());
+}
+
 /// Open the key-1 zone: returns the PKRU to restore. Every access to a
 /// tagged page runs between this and [`zone_close`]. IRQ-nesting-safe
 /// (save/restore, not open/close counting).

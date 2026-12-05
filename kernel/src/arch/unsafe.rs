@@ -12163,6 +12163,15 @@ pub mod x86_64 {
                     "xor edx, edx",
                     "wrpkru",
                     in("eax") v,
+                    // ECX/EDX DECLARED CLOBBERED (out(_), like rdpkru):
+                    // the template's "xor ecx,ecx" ran undeclared, so the
+                    // compiler legally kept a loop induction variable in
+                    // ECX across the asm; an undeclared clobber is UB in
+                    // every caller context (observed: a warmup loop's
+                    // `dec ecx; jne` counted 0 -> 0xFFFFFFFF, ~2^32
+                    // iterations, boot hang).
+                    out("ecx") _,
+                    out("edx") _,
                     options(nostack)
                 );
                 }
@@ -16131,6 +16140,11 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                 }
             }
             init_syscall();
+            // MPK per-CPU arm (before this AP's first STI/schedule): CR4.PKE
+            // and the PKRU are per-CPU state — the BSP's guard_arm armed
+            // only itself, and switch_rearm's wrpkru would #UD here
+            // otherwise. No-op when the guard is off.
+            crate::arch::x86_64::mpk::cpu_online_arm();
         }
 
         // INV-ARCH-TRAP-67 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe
