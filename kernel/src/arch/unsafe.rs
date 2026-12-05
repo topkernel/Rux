@@ -13266,6 +13266,20 @@ pub mod x86_64 {
         // INV-ARCH-TRAP-42 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 
+        /// PF-CRIME (2026-12-06, the DF-CRIME pattern applied to page
+        /// faults): the kernel-pfault console report loses races to
+        /// concurrent printers (the unit-phase deaths lost badaddr+rip
+        /// every time), so the frame lands FIRST in a lock-free BSS
+        /// static that a paused-VM monitor dig reads. Layout: 0=magic
+        /// 0xPF0, 1=badaddr, 2=rip, 3=rsp, 4=error_code, 5=cr3, 6=tsc;
+        /// PF_CRIME_CPU[0]=the faulting cpu.
+        pub static PF_CRIME: [core::sync::atomic::AtomicU64; 8] = [const {
+            core::sync::atomic::AtomicU64::new(0)
+        }; 8];
+        pub static PF_CRIME_CPU: [core::sync::atomic::AtomicU64; 1] = [const {
+            core::sync::atomic::AtomicU64::new(0)
+        }; 1];
+
         pub(crate) fn handle_page_fault(regs: &mut PtRegs)  {
 
             use crate::arch::mm::exception::do_page_fault;
@@ -13273,6 +13287,32 @@ pub mod x86_64 {
 
             let error_code = regs.orig_rax;
             let fault_addr = crate::arch::x86_64::cpu::read_cr2();
+            // PF-CRIME record (see the statics above): plain stores, no
+            // locks, no printing — the paused-VM dig reads it. KERNEL-mode
+            // faults only: a user fault is a normal event and must not
+            // overwrite the record.
+            if regs.kernel_mode() {
+                PF_CRIME[0].store(0xFA0, core::sync::atomic::Ordering::Relaxed);
+                PF_CRIME[1].store(fault_addr, core::sync::atomic::Ordering::Relaxed);
+                PF_CRIME[2].store(regs.rip, core::sync::atomic::Ordering::Relaxed);
+                PF_CRIME[3].store(regs.rsp, core::sync::atomic::Ordering::Relaxed);
+                PF_CRIME[4].store(
+                    error_code as u64,
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+                PF_CRIME[5].store(
+                    crate::arch::x86_64::cpu::read_cr3(),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+                PF_CRIME[6].store(
+                    crate::drivers::timer::read_time(),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+                PF_CRIME_CPU[0].store(
+                    crate::arch::cpu_id() as u64,
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
 
             // Error-code bits: 1 W (write), 2 U (user), 4 I/D (instruction fetch).
             let mut access = 0u32;
