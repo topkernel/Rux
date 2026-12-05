@@ -5896,6 +5896,42 @@ pub fn wake_up_enqueue_opt(
             r56_print_pid(b"", (q >> 32) as u32, b" pk=");
             r56_print_pid(b"", tk.pick_state(), b" mid_switch_out=");
             r56_print_pid(b"", task_is_mid_switch_out(task) as u32, b"\n");
+            // Producer-hunt payload (all under this GRQ hold): the
+            // pick-to-switch handoff ledger verdict (an intact publish
+            // with no affirm/abort names a SWITCHLESS pick and its
+            // publishing cpu), the per-task pick phase, and the slot
+            // table with its writer tags and SWITCHING_OUT marks. The
+            // shape every publish/termination protocol here claims
+            // unrepresentable needs its creation interleaving on the
+            // report, not another bare impossible-state line.
+            if let Some((lcpu, lpk, ljif)) = crate::sched::sched::psledger_peek(task) {
+                r56_print_pid(b" psledger_cpu=", lcpu, b" psledger_pk=");
+                r56_print_pid(b"", lpk, b" age_jif=");
+                r56_print_pid(
+                    b"",
+                    crate::drivers::timer::get_jiffies().saturating_sub(ljif) as u32,
+                    b"\n",
+                );
+            } else {
+                r56_print_pid(b" psledger=none\n", 0, b"");
+            }
+            if let Some((code, ago)) = crate::sched::sched::pick_trace_peek(task) {
+                r56_print_pid(b" pick_phase=0x", code as u32, b" age_jif=");
+                r56_print_pid(b"", ago as u32, b"\n");
+            }
+            for c in 0..MAX_CPUS {
+                let cur = cpu_state(c).current as usize;
+                let sw = SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire) as usize;
+                if cur == task as usize || sw == task as usize {
+                    r56_print_pid(b" cpu=", c as u32, b" names the task: slotw=");
+                    r56_print_pid(
+                        b"",
+                        SLOT_WRITER[c].load(core::sync::atomic::Ordering::Relaxed),
+                        b" swo=",
+                    );
+                    r56_print_pid(b"", (sw != 0) as u32, b"\n");
+                }
+            }
             crate::bug!();
         }
         // R39: propagate the insert result. A refused insert for a
