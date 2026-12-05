@@ -1312,3 +1312,12 @@ oh-v3/v4 boot logs' overflow dumps (56/104/168/824-byte spills across
 toybox/hilog/device_manager/foundation/OS_FFRT chains), and the
 survival data (a process-context kill reaches full boot depth,
 drm=144).
+
+EACCES source correction: the node mode is NOT the issue — devfs
+mknod carries 0o666 through new_char_device_with_mode (the P1 fix)
+and the VFS permission check passes 0666 for any uid. The EACCES
+comes from deeper in the char-node open path (the vfs layer's
+device-open gate or the registry dispatch). The next boot arms the
+fail printer with the failing LAYER (the vfs permission result vs
+the registry dispatch result — two lines, same budget discipline)
+and the layer names the fix site directly.
