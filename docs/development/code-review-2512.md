@@ -659,3 +659,35 @@ boolean), and the full panic line above are the hand-off evidence.
 Boots and tools from this round (all under
 rux-agents/p0-merge/run/): boot-ub-smpn.sh (SMP-variable boot driver
 with an HMP monitor socket), hmp-cpus.py (per-vCPU RIP/RSP/HLT dump).
+
+## PICK-STRAND-LIVE fast reproducer (2026-12-05, for the strand lane)
+
+The strand shape from the x86 SMP8 wedge reproduces in ~30 SECONDS on
+riscv64: boot the fsfuzz fleet image (fsfuzz flooding dmesg as a
+background child) on `-M virt -accel tcg -smp 4` and the pick-strand
+invariant fires on essentially every boot:
+
+```
+PANIC: PICK-STRAND-LIVE: RUNNING pid=306 comm=ksoftirqd/3 aff=0x8
+  by-cpu=1 idle_mask=0x0 refused-strand why=3 qword=oncpu=false
+  claim=-1 pk=1
+```
+
+Same shape as the x86 SMP8 capture (ksoftirqd/N, pinned, RUNNING,
+on_cpu=0, claim=-1, PICK_LIVE, aged >50 jiffies, zero idle CPUs in
+the mask) on a second arch — arch-generic, load-timing-driven (the
+flood drives ksoftirqd into the window), and fast enough to iterate
+on. Detector logic adjudicated correct as-is (the shape is
+pathological; the 0.5 s aging gate excludes legitimate busy-CPU
+holds). The open question stays upstream: WHO leaves ksoftirqd/N in
+this shape for 0.5 s while its pinned CPU never picks it (cpu3 busy
+the whole window — a long GRQ-held section on the pinned CPU is the
+prime suspect).
+
+Reproducer rig (rux-agents/p0-merge/run/): boot-fsfuzz.sh
+(fleet image + PCI virtio-blk + HMP socket), sysrql.c (static-ELF
+init: spawns /test/fsfuzz, loops sysrq-l into /proc/sysrq-trigger
+every 30 s — the fsfuzz image ships with it as /test/sysrql; note
+the init loader accepts ELF only, shebang scripts fail as
+"not found"). The panic=5 reboot-cycle variant keeps the rig alive
+across strand panics for the parallel fmt-spin park hunt (P0-U3).
