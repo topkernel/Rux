@@ -16070,6 +16070,34 @@ irq_exit_maybe_preempt_kernel(regs_ref);
             { unsafe { core::ptr::addr_of!((*p).rip).read() } }
         }
 
+        /// Interrupted-context caller-saved registers for the panic report's
+        /// INT-CTX line: the panic path's `save_regs` only captures the
+        /// panic-context (callee-saved) values — rax/rcx/rdx at the FAULT
+        /// moment live only in the per-CPU trap frame. The corruptor class
+        /// faults on an indirect call through a poisoned pointer (the rcu
+        /// callback func): rax at the #GP IS the value that was called.
+        /// Returns (rax, rcx, rdx, r11); zeros when no frame is recorded.
+        pub fn pt_regs_caller_regs_for_cpu(cpu: usize) -> (u64, u64, u64, u64)  {
+
+            if cpu >= crate::config::MAX_CPUS {
+                return (0, 0, 0, 0);
+            }
+            let p = CURRENT_PT_REGS[cpu].load(core::sync::atomic::Ordering::Relaxed) as *const PtRegs;
+            if p.is_null()
+                || (p as u64) < 0xffff_8000_0000_0000
+                || !crate::sched::sched::kernel_ptr_canonical(p as *const u8)
+            {
+                return (0, 0, 0, 0);
+            }
+            // SAFETY: same contract as pt_regs_rip_for_cpu — the frame page
+            // stays mapped; four scalar reads of the recorded frame, the
+            // consumer tolerates stale values.
+            unsafe {
+                let r = &*p;
+                (r.rax, r.rcx, r.rdx, r.r11)
+            }
+        }
+
         // INV-ARCH-TRAP-57 (collected 2026-11-27 from x86_64/trap.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 

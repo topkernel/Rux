@@ -2053,6 +2053,21 @@ fn panic(info: &PanicInfo) -> ! {
         let _ = write!(w, "INT-CTX epc: {:#x} {}\n", pc, debug::ksyms::format_symbol(pc));
         #[cfg(not(feature = "riscv64"))]
         let _ = write!(w, "INT-CTX RIP: {:#x} {}\n", pc, debug::ksyms::format_symbol(pc));
+        // Caller-saved registers at the FAULT moment (the panic path's own
+        // save_regs only has callee-saved values — rax/rcx/rdx were clobbered
+        // by the panic path itself). The poison-pointer call class faults on
+        // `call rax` with the CALLED VALUE still in the trap frame's rax:
+        // one line names the poison (ASCII text = a path-copy writer, a
+        // heap pointer = a misrouted store).
+        #[cfg(feature = "x86_64")]
+        {
+            let (rax, rcx, rdx, r11) = arch::trap::pt_regs_caller_regs_for_cpu(cpu);
+            let _ = write!(
+                w,
+                "INT-CTX regs: rax={:#x} rcx={:#x} rdx={:#x} r11={:#x}\n",
+                rax, rcx, rdx, r11
+            );
+        }
     }
     debug::backtrace::dump_stack();
 
