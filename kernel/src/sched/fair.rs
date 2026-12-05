@@ -2240,37 +2240,6 @@ impl CfsRunQueue {
                     if !aged {
                         continue;
                     }
-                    let ledger = crate::sched::sched::psledger_peek(task);
-                    let phase = crate::sched::sched::pick_trace_peek(task);
-                    let mut slot_words: [(u64, u64, u64); MAX_CPUS] = [(0, 0, 0); MAX_CPUS];
-                    for c in 0..MAX_CPUS {
-                        slot_words[c] = (
-                            crate::sched::sched::cpu_state(c).current as u64,
-                            crate::sched::sched::SLOT_WRITER[c].load(Ordering::Relaxed) as u64,
-                            crate::sched::sched::SWITCHING_OUT[c].load(Ordering::Acquire) as u64,
-                        );
-                    }
-                    // Name the incumbent of every cpu (volatile reads; a
-                    // corrupted slot prints garbage — itself evidence).
-                    let mut slot_names: [(u32, u64); MAX_CPUS] = [(0, 0); MAX_CPUS];
-                    for c in 0..MAX_CPUS {
-                        let cur = crate::sched::sched::cpu_state(c).current;
-                        if cur.is_null() {
-                            continue;
-                        }
-                        slot_names[c] = (
-                            crate::sched::edges::task_pid_volatile(cur),
-                            {
-                                let cc = crate::sched::edges::task_shared(cur).comm();
-                                let n = cc.iter().position(|&x| x == 0).unwrap_or(cc.len());
-                                let mut w = 0u64;
-                                for k in 0..n.min(8) {
-                                    w |= (cc[k] as u64) << (8 * k);
-                                }
-                                w
-                            },
-                        );
-                    }
                     let aff = ts.cpus_allowed();
                     // Idle-reachability: an affinity-restricted candidate
                     // (ksoftirqd/N pinned to its cpu) legally waits for ITS
@@ -2300,21 +2269,20 @@ impl CfsRunQueue {
                         let n = c.iter().position(|&x| x == 0).unwrap_or(c.len());
                         &c[..n.min(16)]
                     };
+                    // Payload = the task's own scheduler state only (the
+                    // show_regs field set: identity, affinity, state word,
+                    // ownership marks) — no side tables.
                     panic!(
-                        "PICK-STRAND-LIVE: RUNNING pid={} comm={} aff={:#x} by-cpu={} idle_mask={:#x} slot_pids_comms={:?} refused-strand why={} qword=oncpu={} claim={} pk={} psledger={:?} pick_phase={:?} slots={:?}",
+                        "PICK-STRAND-LIVE: RUNNING pid={} comm={} aff={:#x} by-cpu={} idle_mask={:#x} refused-strand why={} qword=oncpu={} claim={} pk={}",
                         ts.pid(),
                         core::str::from_utf8(comm_s).unwrap_or("?"),
                         aff,
                         cpu_id,
                         idle_cpus,
-                        slot_names,
                         skip_reason,
                         oncpu_r,
                         claim_r,
                         pk_r,
-                        ledger,
-                        phase,
-                        slot_words,
                     );
                 }
             }
