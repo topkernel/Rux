@@ -1170,7 +1170,6 @@ pub(crate) fn handle_general_protection(regs: &mut PtRegs) {
         // metadata would name the ring writer as the corrupting agent.
         user_segv_forensics(regs, regs.rip);
         gp_regmem_dump(regs);
-        gp_mmhistory_dump(regs);
         // Handler-first routing (same as the page-fault Segfault path):
         // debuggers/crash catchers must see the SIGSEGV; the default
         // disposition kills here. A fault inside the (blocked) SIGSEGV
@@ -1504,13 +1503,6 @@ pub(crate) fn sigfpe_has_handler() -> bool {
 /// verbatim; this safe wrapper keeps the original call path.
 pub(crate) fn gp_regmem_dump(regs: &PtRegs) {
     crate::arch::arch_floor::x86_64::trap::gp_regmem_dump(regs)
-}
-/// hp89 hunt: the victim tgid's mm-syscall history at user-#GP time.
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-TRAP-44): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub(crate) fn gp_mmhistory_dump(regs: &PtRegs) {
-    crate::arch::arch_floor::x86_64::trap::gp_mmhistory_dump(regs)
 }
 
 // huks-wedge lane (hw2): SEGV-history ring — (tid, fault jiffies) for

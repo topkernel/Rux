@@ -20,7 +20,7 @@
 //! This ring records every such event (kind, pid, key addresses, leaf
 //! count) into a small fixed array under one spinlock — NO printk on
 //! the record path (serial spam provably closes the race being hunted,
-//! hp88f/i). The #GP forensics (trap.rs gp_mmhistory_dump) prints the
+//! hp88f/i). The #GP forensics report prints the
 //! tail at fault time; correlating the victim VAs/PFNs against the
 //! entries names the clearing path in one corrupting boot.
 
