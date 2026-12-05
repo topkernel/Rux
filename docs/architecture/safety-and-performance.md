@@ -2772,3 +2772,22 @@ All eight softirq vectors' handlers walked:
 Remaining sweep item: the RT-2X hardirq timer fast path (what the
 tick delivers directly in hardirq vs what defers to the wheel
 softirq) — the one delivery channel not yet walked.
+
+## Atomic-context sweep, phase 4 (2026-12-05): the RT-2X hardirq
+## timer fast path — the last delivery channel — audited clean
+
+expire_hres_inline (the hrtimer_interrupt shape: precise-sleep wakes
+delivered at the TOP of the timer IRQ) collects under
+TIMER_TABLE.lock_irqsave and delivers outside the locks via the same
+deliver_fired audited in phase 2 — wake_up_process (atomic-context
+ttwu, the reference's hrtimer wake shape), send_signal (allocations
+through the irqsave-safe allocator; signal locks irqsave), timerfd
+notify. It uses its own per-CPU token row (the nanosleep-loss fix:
+hardirq and softirq passes never share the in-flight buffer). No
+sleeping, no spinning, no frees.
+
+Sweep complete across every delivery channel: the hardirq tick fast
+path, all eight softirq vectors, the threaded IRQ kthreads, and the
+call_rcu callbacks. One violation found and fixed (the
+free_kernel_stack softirq spin); everything else verified clean by
+the same method.
