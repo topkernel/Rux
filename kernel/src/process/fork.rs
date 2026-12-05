@@ -377,24 +377,6 @@ pub fn do_clone(args: CloneArgs) -> Result<Pid, i32> {
     // throughout clone; task_ptr is freshly allocated by alloc_task_slot().
     // All modifications to child task fields are done before it is
     // enqueued, so no concurrent access.
-    #[cfg(feature = "dfx-futex-trace")]
-    {
-        use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
-        let pid = crate::sched::current().map(|c| c.pid() as u64).unwrap_or(0);
-        taskdump_raw_line(b"FTX CLONE pid=");
-        taskdump_dec(pid);
-        taskdump_raw_line(b" flags=");
-        let f = args.flags;
-        let mut sh: i32 = 64;
-        while sh > 0 {
-            sh -= 4;
-            let nb = ((f >> sh) & 0xF) as u8;
-            taskdump_raw_line(&[(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 })]);
-        }
-        taskdump_raw_line(b" stack=");
-        taskdump_dec(args.stack);
-        taskdump_raw_line(b"\n");
-    }
     {
         // Get current task (parent process) — the typed &'static mut
         // handle; pointer-taking APIs receive `current as *mut Task` at
@@ -837,48 +819,6 @@ pub fn do_clone(args: CloneArgs) -> Result<Pid, i32> {
                 crate::arch::mm::pt_pending_drain();
                 match parent_as.fork() {
                     Ok(child_as) => {
-                        #[cfg(feature = "dfx-futex-trace")]
-                        {
-                            use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
-                            let child_arc = alloc::sync::Arc::new(child_as);
-                            let p_root = parent_as.root_ppn();
-                            let c_root = child_arc.root_ppn();                            for va in [0x1c8000u64, 0x1c9000, 0x100000] {
-                                {
-                                    let p = crate::process::edges::fork_pt_walk(p_root, va);
-                                    let c = crate::process::edges::fork_pt_walk(c_root, va);
-                                    taskdump_raw_line(b"FTX-COWCHK parent=");
-                                    taskdump_dec(current.pid() as u64);
-                                    taskdump_raw_line(b" child=");
-                                    taskdump_dec(child.pid() as u64);
-                                    taskdump_raw_line(b" va=");
-                                    taskdump_dec(va);
-                                    taskdump_raw_line(b" p=");
-                                    taskdump_dec(p.map(|x| x.0).unwrap_or(0));
-                                    taskdump_raw_line(b"/pte:");
-                                    taskdump_dec(p.map(|x| x.1).unwrap_or(0));
-                                    taskdump_raw_line(b" c=");
-                                    taskdump_dec(c.map(|x| x.0).unwrap_or(0));
-                                    taskdump_raw_line(b"/pte:");
-                                    taskdump_dec(c.map(|x| x.1).unwrap_or(0));
-                                    taskdump_raw_line(b" refcnt=");
-                                    let rf = p.and_then(|x| {
-                                        let pg = crate::mm::page_desc::pfn_to_page_mut(x.0 as usize);
-                                        crate::process::edges::page_refcount(pg)
-                                    });
-                                    taskdump_dec(rf.unwrap_or(-1i32) as i64 as u64);
-                                    taskdump_raw_line(b"\n");
-                                }
-                            }
-                            child.set_address_space(Some(child_arc));
-                            // CLONE_CHILD_SETTID (fork path): store the
-                            // child's TID through the child's OWN page
-                            // tables — see the comment at the flag check.
-                            if child_settid_pending
-                                && !write_child_settid(c_root, args.child_tid, pid as i32, child)
-                            {
-                                return unwind(task_ptr, efault());
-                            }
-                        }
                         #[cfg(not(feature = "dfx-futex-trace"))]
                         {
                             let child_arc = alloc::sync::Arc::new(child_as);
@@ -1209,13 +1149,6 @@ pub fn do_clone(args: CloneArgs) -> Result<Pid, i32> {
             // Parent resumes here after child exec'd or exited
         }
 
-        #[cfg(feature = "dfx-futex-trace")]
-        {
-            use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
-            taskdump_raw_line(b"FTX CLONE-OK child=");
-            taskdump_dec(pid as u64);
-            taskdump_raw_line(b"\n");
-        }
 
         // /proc/stat "processes": the number of forks since boot.
         crate::fs::procfs::stat::note_fork();

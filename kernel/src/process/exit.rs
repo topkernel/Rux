@@ -73,15 +73,6 @@ fn exit_robust_list(t: &Task) {
             erput(c);
         }
     }
-    #[cfg(feature = "dfx-futex-trace")]
-    {
-        use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
-        taskdump_raw_line(b"FTX ROBUST-EXIT pid=");
-        taskdump_dec(t.pid() as u64);
-        taskdump_raw_line(b" head=");
-        taskdump_dec(head as u64);
-        taskdump_raw_line(b"\n");
-    }
     let my_tid = t.pid();
     let mm_id = crate::sync::futex::task_futex_mm_id(t);
 
@@ -194,15 +185,6 @@ fn exit_clear_child_tid(t: &mut Task) {
         return;
     }
     let mm_id = crate::sync::futex::task_futex_mm_id(t);
-    #[cfg(feature = "dfx-futex-trace")]
-    {
-        use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
-        taskdump_raw_line(b"FTX CLEARTID-EXIT pid=");
-        taskdump_dec(t.pid() as u64);
-        taskdump_raw_line(b" u=");
-        taskdump_dec(tid_ptr as usize as u64);
-        taskdump_raw_line(b"\n");
-    }
 
     // Write 0 to the tid pointer in user memory (the typed
     // exception-table copy path).
@@ -1996,17 +1978,6 @@ pub fn do_exit(exit_code: i32) -> ! {
             );
         }
 
-        #[cfg(feature = "dfx-futex-trace")]
-        {
-            use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
-            taskdump_raw_line(b"FTX EXIT pid=");
-            taskdump_dec(current_pid as u64);
-            taskdump_raw_line(b" code=");
-            taskdump_dec(exit_code as i64 as u64);
-            taskdump_raw_line(b" threads=");
-            taskdump_dec(cur.nr_threads() as u64);
-            taskdump_raw_line(b"\n");
-        }
 
         // Set exit code
         cur.set_exit_code(exit_code);
