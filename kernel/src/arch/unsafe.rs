@@ -14448,6 +14448,14 @@ irq_exit_maybe_preempt_kernel(regs_ref);
             let regs_ref = { unsafe { &mut *regs } };
             crate::interrupt::preempt::irq_enter();
             crate::drivers::intc::apic::eoi();
+            // The panic-path Stop IPI parks this cpu FOREVER: snapshot the
+            // interrupted context FIRST so the frozen machine stays
+            // diagnosable (the reference's nmi_shootdown saves each cpu's
+            // processor state before stop — without it the only evidence
+            // of what the stopped cpu was doing is destroyed).
+            if vector == crate::arch::x86_64::ipi::VECTOR_STOP {
+                crate::arch::x86_64::ipi::stop_cpu_state_capture(regs_ref, _cpu_id);
+            }
             crate::arch::ipi::handle_ipi_vector(vector, regs_ref);
             crate::interrupt::preempt::irq_exit();
         }

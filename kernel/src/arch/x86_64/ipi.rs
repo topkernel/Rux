@@ -216,6 +216,71 @@ pub fn tlb_epochs_advanced(targets: u64, snaps: &[u64; MAX_CPUS]) -> bool {
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-IPI-24): the unsafe floor moved there
 /// verbatim; this safe wrapper keeps the original call path.
+/// The panic-path Stop IPI parks the cpu forever; BEFORE parking, the
+/// interrupted context is snapshotted here (indexed by cpu) so the frozen
+/// machine stays diagnosable — the reference's nmi_shootdown saves each
+/// cpu's processor state before stop; without it the Stop IPI destroys
+/// the only evidence of what the stopped cpu was doing (every
+/// panic-freeze capture used to show only the park loop).
+#[repr(C)]
+pub struct StopCpuState {
+    pub saved: AtomicU64,
+    pub rip: AtomicU64,
+    pub rsp: AtomicU64,
+    pub rbp: AtomicU64,
+    pub rflags: AtomicU64,
+    pub cs: AtomicU64,
+    pub ss: AtomicU64,
+    pub gpr: [AtomicU64; 14], // rax rbx rcx rdx rsi rdi rbp r8..r15
+    pub cr3: AtomicU64,
+}
+
+pub static STOP_CPU_STATE: [StopCpuState; MAX_CPUS] = [const {
+    StopCpuState {
+        saved: AtomicU64::new(0),
+        rip: AtomicU64::new(0),
+        rsp: AtomicU64::new(0),
+        rbp: AtomicU64::new(0),
+        rflags: AtomicU64::new(0),
+        cs: AtomicU64::new(0),
+        ss: AtomicU64::new(0),
+        gpr: [const { AtomicU64::new(0) }; 14],
+        cr3: AtomicU64::new(0),
+    }
+}; MAX_CPUS];
+
+/// SAFETY: the Stop arm runs on the target cpu with the live interrupted
+/// frame; the slot is this cpu's alone (indexed by cpu_id) — single
+/// writer, Relaxed stores suffice.
+pub fn stop_cpu_state_capture(regs: &crate::arch::pt_regs::PtRegs, cpu: usize) {
+    if cpu >= MAX_CPUS {
+        return;
+    }
+    let slot = &STOP_CPU_STATE[cpu];
+    slot.gpr[0].store(regs.rax, Ordering::Relaxed);
+    slot.gpr[1].store(regs.rbx, Ordering::Relaxed);
+    slot.gpr[2].store(regs.rcx, Ordering::Relaxed);
+    slot.gpr[3].store(regs.rdx, Ordering::Relaxed);
+    slot.gpr[4].store(regs.rsi, Ordering::Relaxed);
+    slot.gpr[5].store(regs.rdi, Ordering::Relaxed);
+    slot.gpr[6].store(regs.rbp, Ordering::Relaxed);
+    slot.gpr[7].store(regs.r8, Ordering::Relaxed);
+    slot.gpr[8].store(regs.r9, Ordering::Relaxed);
+    slot.gpr[9].store(regs.r10, Ordering::Relaxed);
+    slot.gpr[10].store(regs.r11, Ordering::Relaxed);
+    slot.gpr[11].store(regs.r12, Ordering::Relaxed);
+    slot.gpr[12].store(regs.r13, Ordering::Relaxed);
+    slot.gpr[13].store(regs.r15, Ordering::Relaxed);
+    slot.rip.store(regs.rip, Ordering::Relaxed);
+    slot.rsp.store(regs.rsp, Ordering::Relaxed);
+    slot.rbp.store(regs.rbp, Ordering::Relaxed);
+    slot.rflags.store(regs.rflags, Ordering::Relaxed);
+    slot.cs.store(regs.cs, Ordering::Relaxed);
+    slot.ss.store(regs.ss, Ordering::Relaxed);
+    slot.cr3.store(crate::arch::cpu::read_cr3(), Ordering::Relaxed);
+    slot.saved.store(1, Ordering::Release);
+}
+
 pub 
 fn handle_ipi_vector(vector: u64, regs: &crate::arch::pt_regs::PtRegs) {
 
@@ -258,10 +323,12 @@ fn handle_ipi_vector(vector: u64, regs: &crate::arch::pt_regs::PtRegs) {
                                                                                    TLB_FLUSH_EPOCH[cpu].fetch_add(1, Ordering::Release);
                                                                                }
                                                                            }
-                                                                           VECTOR_STOP => loop {
+                                                                           VECTOR_STOP => {
+                                                                               // The interrupted context was snapshotted
+                                                                               // by stop_cpu_state_capture() before
+                                                                               // handle_ipi_vector. Park forever.
                                                                                crate::arch::cpu::disable_irq();
-                                                                               // HLT parks this CPU forever (panic path); WFI's SAFETY
-                                                                               // contract holds by construction here.
+                                                                               // HLT parks this CPU forever (panic path).
                                                                                crate::arch::cpu::wfi();
                                                                            },
                                                                            VECTOR_IRQ_WORK => {
