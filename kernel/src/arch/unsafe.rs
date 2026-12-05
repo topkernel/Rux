@@ -5317,45 +5317,6 @@ pub mod riscv64 {
                                                 unsafe { (*page).refcount() },
                                                 unsafe { (*page).mapcount() });
                                         }
-                                        // PTE-rewrite discriminator: the victim's OWN exec
-                                        // recorded its stack phys base — compare with the
-                                        // currently-walked stack ppn.
-                                        {
-                                            use core::sync::atomic::Ordering::Relaxed;
-                                            use crate::process::exec::STACKZERO_RING;
-                                            let me = crate::sched::get_current_pid();
-                                            for i in 0..STACKZERO_RING.len() {
-                                                let zp = STACKZERO_RING[i].pid.load(Relaxed);
-                                                if zp != me { continue; }
-                                                let b = STACKZERO_RING[i].base.load(Relaxed);
-                                                let l = STACKZERO_RING[i].len.load(Relaxed);
-                                                let pa = ppn as u64 * 4096;
-                                                let inside = pa >= b && pa < b + l;
-                                                crate::pr_err!(
-                                                    "  OWNSTACK: pid={} exec base={:#x}+{:#x}; walked ppn pa={:#x} inside={}",
-                                                    me, b, l, pa, inside
-                                                );
-                                            }
-                                        }
-                                        // Correlate with the exec stack-zeroing ledger.
-                                        {
-                                            use core::sync::atomic::Ordering::Relaxed;
-                                            use crate::process::exec::STACKZERO_RING;
-                                            let me = crate::sched::get_current_pid();
-                                            let pa = ppn as u64 * 4096;
-                                            for i in 0..STACKZERO_RING.len() {
-                                                let b = STACKZERO_RING[i].base.load(Relaxed);
-                                                if b == 0 { continue; }
-                                                let l = STACKZERO_RING[i].len.load(Relaxed);
-                                                let zp = STACKZERO_RING[i].pid.load(Relaxed);
-                                                if pa >= b && pa < b + l && zp != me {
-                                                    crate::pr_err!(
-                                                        "  ZEROCOLLIDE: victim pid={} stack ppn={:#x} ZEROED by exec of pid={} (range {:#x}+{:#x})",
-                                                        me, ppn, zp, b, l
-                                                    );
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                                 if unc == 0 {
@@ -5396,27 +5357,6 @@ pub mod riscv64 {
                                         }
                                         None => crate::pr_err!("  GPROBE {:#x} UNMAPPED", probe),
                                     }
-                                }
-                            }
-                            // Replay this pid's full mmap history from the ring.
-                            {
-                                use core::sync::atomic::Ordering::Relaxed;
-                                use crate::syscall::memory::{MMAP_RING, MMAP_CURSOR};
-                                let pid = crate::sched::get_current_pid();
-                                let cur = MMAP_CURSOR.load(Relaxed);
-                                crate::pr_err!("  MMAP ring cursor={}", cur);
-                                // replay the last 8 entries regardless of pid: a mis-attributed
-                                // mmap (recorded under a neighbor's pid) is visible this way
-                                for k in 0..8usize {
-                                    if k >= cur.min(MMAP_RING.len()) { break; }
-                                    let i = (cur - 1 - k) % MMAP_RING.len();
-                                    let e = &MMAP_RING[i];
-                                    crate::pr_err!(
-                                        "  MMAP[-{}] pid={} addr={:#x} len={:#x} flags={:#x} fd={} off={:#x} ret={:#x}",
-                                        k, e.pid.load(Relaxed), e.addr.load(Relaxed), e.len.load(Relaxed),
-                                        e.flags.load(Relaxed), e.fd.load(Relaxed),
-                                        e.off.load(Relaxed), e.ret.load(Relaxed)
-                                    );
                                 }
                             }
                         }
