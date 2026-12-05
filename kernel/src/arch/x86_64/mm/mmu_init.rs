@@ -209,42 +209,6 @@ pub(crate) fn free_page_table_checked_rooted(phys_addr: u64, site: &str, root_pp
         }
     }
     crate::debug::memwatch::FUT_TABLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    // 0xb9 canary (oh-launch round 7): scan the table's content BEFORE
-    // the free for flags-only entries — PRESENT with zero address bits
-    // (phys page 0 is never a legal target; the x86 boot reserves
-    // 0..image_end). The hilogd teardown fault walked exactly such an
-    // entry (0xb9 = P|PWT|PCD|A|PS). A hit here means the entry was
-    // corrupt while the tree was LIVE (this frame passed the ledger's
-    // ownership takes) — the producer wrote it before death; the
-    // install-side validator names the writer when it happens live.
-    // Gated by rux:mmforensics; deferred printk (lock-safe post
-    // e1a2a5b1a); zero cost when not armed.
-    if crate::trace::EVENT_MMFORENSICS.armed() {
-        let mut bad: u64 = 0;
-        let mut first: u64 = 0;
-        if let Some(t) = PtTable::from_phys(phys_addr) {
-            for i in 0..512usize {
-                let e = t.get_raw(i);
-                if (e & 0x1) != 0 && (e & 0x000F_FFFF_FFFF_F000) == 0 {
-                    bad += 1;
-                    if first == 0 {
-                        first = e;
-                    }
-                }
-            }
-        }
-        if bad > 0 {
-            crate::pr_err!(
-                "PT-CANARY: table {:#x} (site {} root {:#x} pid {}) has {} flags-only entr(ies), first={:#x}",
-                phys_addr,
-                site,
-                root_ppn,
-                crate::sched::get_current_pid(),
-                bad,
-                first
-            );
-        }
-    }
     free_page_table(phys_addr)
 }
 
@@ -1352,12 +1316,6 @@ pub fn free_user_page_tables(
         }
     }
 
-    // mmforensics: deep capture naming the first stale table frame (the
-    // stale-tree census witness — bounded reverse scan answers who else
-    // still references it).
-    if stale_count > 0 {
-        crate::debug::mmforensics::capture_frame(stale_tables[0].3 as usize, "fut-stale-table");
-    }
 
     // Free root table (PML4)
     free_page_table_checked_rooted(root_phys, "root", root_ppn);
@@ -1954,14 +1912,6 @@ pub fn get_kernel_page_table_ppn() -> u64 {
     root_static_ppn()
 }
 
-// ==================== mmforensics: live-tree reverse scan ====================
-/// Bounded reverse scan: which LIVE page-table trees still reference
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-44): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub fn forensics_scan_trees( target_ppn: u64, out: &mut [crate::debug::mmforensics::TreeHit], ) -> (usize, usize, usize, usize) {
-    crate::arch::arch_floor::x86_64::mm::mmu_init::forensics_scan_trees(target_ppn, out)
-}
 
 // Collected-unsafe re-exports: the unsafe floor for these names lives in
 // kernel/src/arch/unsafe.rs (INV-ARCH-*); these keep the original paths.

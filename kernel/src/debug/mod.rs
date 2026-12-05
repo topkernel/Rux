@@ -30,7 +30,6 @@
 /// debug_bootsample_window_secs config window stays explicit).
 #[cfg(feature = "debug-bootsample")]
 pub mod bootsample;
-pub mod mmforensics;
 pub mod taint;
 /// Allocator class-lock holder watch (cmdline `rux:allocwatch (retired dfx=allocwatch)`): cross-CPU
 /// naming of a small_alloc/slab/buddy class-lock holder frozen mid-section

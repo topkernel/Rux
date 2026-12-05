@@ -3905,11 +3905,6 @@ fn release_page_frame(pfn: usize) {
             );
             crate::debug::backtrace::dump_stack();
         }
-        // mmforensics: deep capture at the producer-side refusal (the
-        // capture takes no page-cache locks — it only reads descriptors,
-        // rings and foreign trees — so running it from this lock-held
-        // context is safe).
-        crate::debug::mmforensics::capture_frame(pfn, "pcache-live-pt-refused");
         // QUARANTINE the frame (mmforensics lane): the capture evidence
         // showed such frames keep colliding with re-allocation for the
         // rest of the boot (one frame re-stamped by five trees); the
@@ -3928,7 +3923,7 @@ fn release_page_frame(pfn: usize) {
     // + a live mapping key + UpToDate into the descriptor; all four
     // stores must be undone before the frame reaches the buddy, or the
     // frame either leaks through free_pages' cache-ownership screen
-    // (mmforensics-armed boots: the REFUSED phantom-put face) or
+    // (the REFUSED phantom-put face) or
     // re-enters the allocator carrying a stale cache descriptor that
     // identity-consulting paths misread (the poisoning face — reclaim
     // walks re-pick a frame whose descriptor still points at a dead

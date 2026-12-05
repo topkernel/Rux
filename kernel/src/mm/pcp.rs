@@ -267,7 +267,6 @@ pub fn free_order0(pfn: usize, zone: &Zone) -> bool {
         // PtLedger::take() before reaching here), so refuse, quarantine,
         // and leak. Silent + taint + counter (free contexts hold locks;
         // printk here can wedge the console — INV-PCP-3's irq-off window
-        // is near). The mmforensics capture (switch-gated) still names
         // the frame on forensic boots.
         if crate::arch::mm::mmu_init::alloc_stage_is_late() {
             let ppn = pfn as u64;
@@ -275,7 +274,6 @@ pub fn free_order0(pfn: usize, zone: &Zone) -> bool {
                 crate::arch::mm::mmu_init::PtLedger::poison_table(ppn);
                 crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
                 crate::debug::driftwatch::MM_POISONED.fetch_add(1, Ordering::Relaxed);
-                crate::debug::mmforensics::capture_frame(pfn, "pcp-raw-free-live-table");
                 return true; // handled: leaked, never cached
             }
             if crate::arch::mm::mmu_init::PtLedger::is_poisoned(ppn) {
@@ -425,33 +423,3 @@ pub fn cached_pages_per_cpu() -> [usize; MAX_CPUS] {
     out
 }
 
-/// mmforensics capture support: which CPU rows currently hold `pfn`.
-///
-/// Racy by design (diagnostic only): rows are read through raw pointers
-/// without the owning CPU's irq-off window, mirroring the
-/// `cached_pages_total` peeks. Writes the cpu ids of hits into `out`
-/// (capped) and returns the total number of rows holding the frame.
-pub fn forensics_scan_rows(pfn: usize, out: &mut [usize]) -> usize {
-    let mut total = 0usize;
-    for c in 0..MAX_CPUS {
-        // Read-only peek of the row's list/count — no reference escapes;
-        // moment-stale values are fine for a forensic snapshot
-        // (INV-MM-5 peek arm).
-        let r = super::edges::pcp_row_ref_peek(c);
-        let count = r.count.min(PCP_HIGH);
-        let mut hit = false;
-        for i in 0..count {
-            if r.list[i] == pfn {
-                hit = true;
-                break;
-            }
-        }
-        if hit {
-            if total < out.len() {
-                out[total] = c;
-            }
-            total += 1;
-        }
-    }
-    total
-}

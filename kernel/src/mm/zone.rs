@@ -822,12 +822,6 @@ impl Zone {
                     crate::pr_err!("  RAW-FREE frame {:#x}", f);
                 }
             }
-            // mmforensics (pcachewedge §6 residual): deep capture — full
-            // tracking state, the frame's incarnation history, and the
-            // bounded reverse scan of every live tree for links naming
-            // this pfn (the stale-pointer origin). Runs BEFORE the zone
-            // lock is taken; internally gated + rate-limited.
-            crate::debug::mmforensics::capture_frame(pfn, "raw-free-live-table");
             // mmforensics fix (2026-11-15): REFUSE the free and QUARANTINE
             // the frame. The capture evidence (pfn 0x6bd1 boot) showed the
             // old print-then-free behavior is the double-availability

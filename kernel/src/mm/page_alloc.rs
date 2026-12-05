@@ -1074,11 +1074,6 @@ pub fn pcache_leaf_phantom_zero_put(phys: usize, site: &str) {
             n + 1
         );
     }
-    // mmforensics (early-put hunt): the PRODUCER-side capture — this is
-    // the moment the mapping's descriptor reference is proven missing.
-    // The ref-transition ring replay in the capture names the path that
-    // consumed it early. Takes no locks (PTE-lock context is fine).
-    crate::debug::mmforensics::capture_frame(phys >> 12, "pcache-phantom-put");
     // Intentionally NO free: the page cache owns the frame.
     // QUARANTINE (mmforensics lane): the mapping's reference was consumed
     // early — the frame is (or is about to be) double-tracked. Mark it so
@@ -1134,10 +1129,6 @@ pub fn free_pages(addr: usize, order: usize) {
                 );
                 crate::debug::backtrace::dump_stack();
             }
-            // mmforensics (early-put hunt): a free of a still-mapped
-            // frame is the premature-free face of the same producer
-            // family — capture names the frame and its referees.
-            crate::debug::mmforensics::capture_frame(phys_to_pfn(addr), "free-while-mapped");
             return;
         }
     }
@@ -1155,34 +1146,32 @@ pub fn free_pages(addr: usize, order: usize) {
     // hold the fresh evidence — the install sites, the transition
     // sequence) and REFUSE the free (quarantine-leak), so the frame
     // never re-enters circulation and scrambles the trail.
-    if crate::trace::EVENT_MMFORENSICS.armed() {
-        // Read-only descriptor access on the diagnostic path
-        // (INV-MM-2).
-        if let Some(p) = super::edges::page_ref_of(phys_to_pfn(addr)) {
-            if p.page_type() == crate::mm::page_desc::PageType::PageCache
-                && !p.mapping().is_null()
-            {
-                static CACHE_FREES: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                let n = CACHE_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if n < 8 {
-                    // HOTPATH-PRINT: allocator diagnostic — gated/budgeted (static-N cap, trace-event, or error-path arm; see the guard above)
-                    crate::pr_err!(
-                        "free_pages: REFUSED frame {:#x} still CACHE-OWNED (type PageCache, mapping key live, refcount {}) pid {} — phantom-put free face",
-                        addr,
-                        p.refcount(),
-                        crate::process::current_pid()
-                    );
-                    crate::debug::backtrace::dump_stack();
-                }
-                crate::debug::mmforensics::capture_frame(
-                    phys_to_pfn(addr),
-                    "free-of-live-cache-entry",
+    // A frame arriving here still PageCache-typed with its mapping key
+    // live is being freed by a foreign path (the phantom-put free face;
+    // every legitimate cache-side free funnels through
+    // page_cache::release_page_frame, which clears the type and the keys
+    // BEFORE the free_page call). REFUSE the free and poison: the frame
+    // never re-enters circulation while its cache entry survives.
+    if let Some(p) = super::edges::page_ref_of(phys_to_pfn(addr)) {
+        if p.page_type() == crate::mm::page_desc::PageType::PageCache
+            && !p.mapping().is_null()
+        {
+            static CACHE_FREES: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let n = CACHE_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                // HOTPATH-PRINT: allocator diagnostic — gated/budgeted (static-N cap, trace-event, or error-path arm; see the guard above)
+                crate::pr_err!(
+                    "free_pages: REFUSED frame {:#x} still CACHE-OWNED (type PageCache, mapping key live, refcount {}) pid {} — phantom-put free face",
+                    addr,
+                    p.refcount(),
+                    crate::process::current_pid()
                 );
-                crate::debug::driftwatch::MM_POISON_FREES
-                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                return;
+                crate::debug::backtrace::dump_stack();
             }
+            crate::debug::driftwatch::MM_POISON_FREES
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return;
         }
     }
 
@@ -1363,9 +1352,6 @@ pub fn free_pages(addr: usize, order: usize) {
             );
             crate::debug::backtrace::dump_stack();
         }
-        // Deep capture names the frame's incarnation history and the live
-        // tree still linking it (internally gated + rate-limited).
-        crate::debug::mmforensics::capture_frame(pfn, "raw-free-live-table-pcp");
         crate::arch::mm::mmu_init::PtLedger::poison_table(pfn as u64);
         return;
     }

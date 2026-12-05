@@ -970,11 +970,6 @@ pub fn free_user_page_tables(
         }
     }
 
-    // mmforensics: deep capture naming the first stale table frame (the
-    // stale-tree census witness — x86_64 parity).
-    if stale_count > 0 {
-        crate::debug::mmforensics::capture_frame(stale_tables[0].3 as usize, "fut-stale-table");
-    }
 
     // Free root table (L2)
     free_page_table_checked(root_phys, "root");
@@ -1217,14 +1212,6 @@ fn get_kernel_page_table_ppn() -> u64 {
 
 }
 
-// ==================== mmforensics: live-tree reverse scan ====================
-/// Bounded reverse scan: which LIVE Sv39 trees still reference
-///
-/// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-16): the unsafe floor moved there
-/// verbatim; this safe wrapper keeps the original call path.
-pub fn forensics_scan_trees( target_ppn: u64, out: &mut [crate::debug::mmforensics::TreeHit], ) -> (usize, usize, usize, usize) {
-    crate::arch::arch_floor::riscv64::mm::mmu_init::forensics_scan_trees(target_ppn, out)
-}
 
 // Collected-unsafe re-exports: the unsafe floor for these names lives in
 // kernel/src/arch/unsafe.rs (INV-ARCH-*); these keep the original paths.
