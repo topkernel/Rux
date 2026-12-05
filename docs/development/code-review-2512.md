@@ -1255,3 +1255,33 @@ softirq context (SCHEDULE-ATOMIC, exit.rs:315). The
 handle_stack_overflow policy needs the same context gate the
 reference uses (die in atomic = panic, not do_exit), or the kill must
 defer to process context.
+
+## The gdm/Xorg face (2026-12-05): /dev/dri/card0 EACCES — the logind
+## chain gap
+
+The journal-fixed main boots through the WHOLE userspace stack to
+the GDM X session: Xorg exec'd via Xorg.wrap, the boot reached 180+
+KB with all diagnostics printing correct values — and Xorg loops on
+`open('/dev/dri/card0') -> EACCES (errno 13, pid 914)`.
+
+The node EXISTS (devtmpfs created it — not ENOENT): the DENIAL is
+permissions. The reference flow: Xorg.wrap asks systemd-logind (as
+root) to open the device and pass the fd — and user@117.service (the
+User Manager for UID 117/gdm) FAILED earlier in this boot, so the
+logind path is down; the fallback direct-open runs as the dropped-
+privilege gdm user and hits root:video 0660.
+
+Fix candidates (next round, reference order):
+1. user@117.service / the systemd --user manager gap (why it failed
+   — its log this boot: needs the journal/user slice runtime) — the
+   proper reference chain.
+2. The device-node ACL: devtmpfs/static-nodes tmpfiles sets
+   video:video 0660 + the udev uaccess tag; a boot-stage equivalent
+   (mode 0666 on card0/renderD128 for the forensic boots) unblocks
+   Xorg without logind.
+3. Xorg.wrap's root-fallback flag (the reference's -configXorg.wrap
+   needs-user flag path).
+
+Also captured this boot: ERR-LATCH/ERR-WRITE sock recovery lines
+(ECONNRESET handled — the unix socket reset/recovery working), zero
+corruptor faces, zero strand events through 180+ KB.
