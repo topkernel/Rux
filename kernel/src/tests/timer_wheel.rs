@@ -324,7 +324,7 @@ pub fn test_timer_wheel() {
         let w = TimerWheel::test_shared();
         w.reset();
         w.advance(Now::new(100, 0));
-        if !w.arm_oneshot_jiffy(140, OneshotAction::Wake { pid: 3 }, 3000) {
+        if !w.arm_oneshot_jiffy(140, OneshotAction::Wake { pid: 3 }, 3000, 0) {
             test_fail("arm remove", "pool");
             return;
         }
@@ -332,23 +332,23 @@ pub fn test_timer_wheel() {
             test_fail("pending/state", "readback");
             return;
         }
-        match w.remove(3000) {
+        match w.remove(3000).0 {
             wheel::RemoveOutcome::RemovedJiffy => {}
             _ => {
                 test_fail("remove jiffy", "outcome");
                 return;
             }
         }
-        if w.contains(3000) || w.remove(3000) != wheel::RemoveOutcome::NotFound {
+        if w.contains(3000) || w.remove(3000).0 != wheel::RemoveOutcome::NotFound {
             test_fail("remove idempotence", "ghost");
             return;
         }
         // hres remove reports the class (HRES_NEXT recompute driver).
-        if !w.arm_oneshot_hres(9_999_999, 120, OneshotAction::None, 3001) {
+        if !w.arm_oneshot_hres(9_999_999, 120, OneshotAction::None, 3001, 0) {
             test_fail("arm hres remove", "pool");
             return;
         }
-        match w.remove(3001) {
+        match w.remove(3001).0 {
             wheel::RemoveOutcome::RemovedHres(t) if t == 9_999_999 => {}
             _ => {
                 test_fail("remove hres", "outcome");
@@ -365,7 +365,7 @@ pub fn test_timer_wheel() {
         w.reset();
         let mut out = tokens();
         let target = 300000u64; // > 262144 span
-        if !w.arm_oneshot_jiffy(target, OneshotAction::None, 4000) {
+        if !w.arm_oneshot_jiffy(target, OneshotAction::None, 4000, 0) {
             test_fail("arm far", "pool");
             return;
         }
@@ -403,7 +403,7 @@ pub fn test_timer_wheel() {
         w.reset();
         let mut armed = 0usize;
         for i in 0..wheel::MAX_TIMERS as u64 + 1 {
-            if w.arm_oneshot_jiffy(i + 1, OneshotAction::None, 5000 + i) {
+            if w.arm_oneshot_jiffy(i + 1, OneshotAction::None, 5000 + i, 0) {
                 armed += 1;
             }
         }
