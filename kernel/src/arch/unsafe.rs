@@ -13084,6 +13084,18 @@ pub mod x86_64 {
         /// plus every general register as the fault left them), with CR2
         /// and CR3 read here.  The reference's `exc_double_fault` dies
         /// with `show_regs`.
+        /// DF-CRIME (2026-12-05): the frame lands FIRST in a lock-free BSS
+        /// static (see the stores in the body) — the console report loses
+        /// every race and the paused-VM monitor dig reads the static
+        /// instead. Layout: 0=magic 0xDF0, 1=rip, 2=error, 3=cr2, 4=rsp,
+        /// 5=cs, 6=cr3, 7=tsc; DF_CRIME_CPU[0]=the faulting cpu.
+        pub static DF_CRIME: [core::sync::atomic::AtomicU64; 8] = [const {
+            core::sync::atomic::AtomicU64::new(0)
+        }; 8];
+        pub static DF_CRIME_CPU: [core::sync::atomic::AtomicU64; 1] = [const {
+            core::sync::atomic::AtomicU64::new(0)
+        }; 1];
+
         #[no_mangle]
         pub extern "C" fn x86_double_fault_dump(regs: *const PtRegs)  {
 
@@ -13127,6 +13139,30 @@ pub mod x86_64 {
                 core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
                 (cr2, cr3)
             };
+
+            // DF-CRIME record FIRST (the DF-CRIME pattern, as PF_CRIME): the
+            // console report loses races — the corruption's wild store reaches
+            // the ACPI S5 register (or the cascade reaches the triple fault)
+            // within the first printed line, and the paused box freezes the
+            // rest. Plain stores into a lock-free BSS static; the paused-VM
+            // monitor dig reads it before anything prints.
+            {
+                DF_CRIME[0].store(0xDF0, core::sync::atomic::Ordering::Relaxed);
+                DF_CRIME[1].store(rip, core::sync::atomic::Ordering::Relaxed);
+                DF_CRIME[2].store(error as u64, core::sync::atomic::Ordering::Relaxed);
+                DF_CRIME[3].store(cr2, core::sync::atomic::Ordering::Relaxed);
+                DF_CRIME[4].store(rsp, core::sync::atomic::Ordering::Relaxed);
+                DF_CRIME[5].store(cs, core::sync::atomic::Ordering::Relaxed);
+                DF_CRIME[6].store(cr3, core::sync::atomic::Ordering::Relaxed);
+                DF_CRIME[7].store(
+                    crate::drivers::timer::read_time(),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+                DF_CRIME_CPU[0].store(
+                    crate::arch::cpu_id() as u64,
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
 
             taskdump_raw_line(b"\ntrap: DOUBLE FAULT (#8) on IST1, regs=");
             taskdump_hex(sp);
