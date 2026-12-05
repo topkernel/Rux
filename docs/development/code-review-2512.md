@@ -691,3 +691,38 @@ every 30 s — the fsfuzz image ships with it as /test/sysrql; note
 the init loader accepts ELF only, shebang scripts fail as
 "not found"). The panic=5 reboot-cycle variant keeps the rig alive
 across strand panics for the parallel fmt-spin park hunt (P0-U3).
+
+## Frozen-machine HMP capture of the strand (2026-12-05): the pinned
+## CPU was spinning AT the GRQ when the strand aged out
+
+The strand panic froze the machine (panic= policy, default Halt) and
+the HMP monitor captured all four vCPUs at the strand moment — the
+riscv64 reproducer boot (ksoftirqd/2, aff=0x4, by-cpu=1, idle_mask=
+0x0, why=3), addresses symbolized against the booted debug ELF with
+addr2line:
+
+```
+cpu 0: ipi_stop_handler (unsafe.rs:1169)            — took the stop
+        IPI, parked in the containment loop (smp_send_stop worked)
+cpu 1: handle_software_ipi (riscv64/ipi.rs:139)     — the panic
+        reporter ("by-cpu=1"), now servicing an IPI
+cpu 2: software-interrupt trap; ra chain = panic_policy::apply:78
+        (atomic load inlined) — a CPU inside the panic-policy loop
+cpu 3: RawSpinlock::lock:318 <- grq_site_mark_at (sched.rs:674),
+        s1 = 0xffffffff81395d68 = the GRQ lock word — THE PINNED CPU
+        (ksoftirqd/2's own cpu) was spinning AT the GRQ
+cpu 2 and cpu 3 both spin on that same GRQ word (cpus 2/3 s1 equal).
+```
+
+Mechanism reading (evidence, not yet conviction): during the strand
+window the pinned CPU sat in grq_site_mark_at waiting for the GRQ —
+a CPU that cannot get the GRQ cannot pick, so its own pinned
+ksoftirqd strands past the 50-jiffy gate while every other CPU
+legally refuses it on affinity. Whoever held the GRQ through that
+window is the producer; this capture is POST-panic so the original
+holder is not directly visible — the next capture wants a sysrq-l
+landing INSIDE the 0.5 s strand window (the sysrql helper fires
+every 30 s; the panic=5 cycling rig keeps sampling) or a pick-time
+refusal trace. Hand-off evidence complete for the strand lane:
+the reproducer, two arch captures, the frozen-machine vCPU state,
+and the grq_site_mark_at waiter identity.
