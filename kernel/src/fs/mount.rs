@@ -452,7 +452,8 @@ pub fn do_mount(
             // (own inode number space + icache fs_id). Register the fs type
             // so the registry-based mount path also accepts "tmpfs".
             crate::fs::tmpfs::ensure_registered();
-            let root_inode = crate::fs::tmpfs::create_mount_instance(data);
+            let root_attrs = crate::fs::tmpfs::parse_root_attrs(data)?;
+            let root_inode = crate::fs::tmpfs::create_mount_instance_root(data, root_attrs);
             crate::fs::vfs::vfs_mount(target, root_inode, mnt_flags);
             register_mount("tmpfs", target, "tmpfs", if mnt_flags.is_readonly() { "ro" } else { "rw" });
         }
@@ -463,7 +464,8 @@ pub fn do_mount(
         // dirs (gdm's first failure family).
         "ramfs" | "rootfs" => {
             crate::fs::tmpfs::ensure_registered();
-            let root_inode = crate::fs::tmpfs::create_mount_instance(data);
+            let root_attrs = crate::fs::tmpfs::parse_root_attrs(data)?;
+            let root_inode = crate::fs::tmpfs::create_mount_instance_root(data, root_attrs);
             crate::fs::vfs::vfs_mount(target, root_inode, mnt_flags);
             register_mount(fs_type, target, fs_type, if mnt_flags.is_readonly() { "ro" } else { "rw" });
         }

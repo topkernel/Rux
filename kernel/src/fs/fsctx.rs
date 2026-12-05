@@ -298,13 +298,10 @@ pub fn create_fs_root(
 ) -> Result<(Arc<Inode>, bool), i32> {
     let src = source.unwrap_or("");
     match fs_type {
-        "tmpfs" | "shm" => {
+        "tmpfs" | "shm" | "ramfs" | "rootfs" => {
             crate::fs::tmpfs::ensure_registered();
-            Ok((crate::fs::tmpfs::create_mount_instance(data), false))
-        }
-        "ramfs" | "rootfs" => {
-            crate::fs::tmpfs::ensure_registered();
-            Ok((crate::fs::tmpfs::create_mount_instance(data), false))
+            let root_attrs = crate::fs::tmpfs::parse_root_attrs(data)?;
+            Ok((crate::fs::tmpfs::create_mount_instance_root(data, root_attrs), false))
         }
         "devpts" => {
             crate::fs::tmpfs::ensure_registered();

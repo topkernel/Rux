@@ -196,6 +196,21 @@ impl TmpfsNode {
         }
     }
 
+    /// Mount-time attributes of an instance root (see RootAttrs): the
+    /// permission bits of the root and the ids the mount named. Runs before
+    /// the tree is published, on the root only.
+    fn apply_mount_attrs(&self, root: &RootAttrs) {
+        let mut mode = self.mode.lock();
+        *mode = (*mode & InodeMode::S_IFMT) | (root.mode & 0o7777);
+        drop(mode);
+        if let Some(uid) = root.uid {
+            self.uid.store(uid, Ordering::Relaxed);
+        }
+        if let Some(gid) = root.gid {
+            self.gid.store(gid, Ordering::Relaxed);
+        }
+    }
+
     /// Node name as a byte slice.
     pub fn name(&self) -> &[u8] {
         // name is only mutated via set_name(), which requires the
@@ -788,6 +803,74 @@ pub(crate) fn parse_size_pages(data: Option<&str>) -> u64 {
     0
 }
 
+/// Root attributes a mount hands its tmpfs / ramfs instance: the `mode=`,
+/// `uid=` and `gid=` options of the mount data.
+///
+/// The reference starts the tmpfs and ramfs root inode with exactly these
+/// (shmem_fill_super / ramfs_fill_super: mode `S_IFDIR | ctx->mode`, the
+/// ctx uid and gid). logind mounts a user's runtime directory as
+/// `tmpfs mode=0700,uid=<uid>,gid=<gid> /run/user/<uid>`, and pam_systemd
+/// refuses to export XDG_RUNTIME_DIR unless the directory is owned by that
+/// uid — with the options dropped every `systemd --user` failed with
+/// "$XDG_RUNTIME_DIR is not set" (ub2404, the gdm greeter chain).
+///
+/// `mode` carries permission bits only (the root keeps S_IFDIR); a `None`
+/// id is the mounting task's, which the node constructor already applied
+/// (the inode_init_owner rule).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RootAttrs {
+    pub mode: u32,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+impl RootAttrs {
+    /// The root without any of the three options: mode 0777, owned by the
+    /// mounting task.
+    pub const DEFAULT: Self = Self {
+        mode: 0o777,
+        uid: None,
+        gid: None,
+    };
+}
+
+/// Parse `mode=` (octal), `uid=` and `gid=` (decimal) out of the mount
+/// data. Option names are matched exactly, as in the reference. A
+/// malformed value for one of the three is EINVAL, as in the reference:
+/// ignoring it would hand out a wider root directory than the mount asked
+/// for. Every other option belongs to parse_size_pages or is not
+/// implemented, and stays ignored.
+pub(crate) fn parse_root_attrs(data: Option<&str>) -> Result<RootAttrs, i32> {
+    let mut attrs = RootAttrs::DEFAULT;
+    let data = match data {
+        Some(d) if !d.is_empty() => d,
+        _ => return Ok(attrs),
+    };
+    // The reference's match_octal / match_int consume the whole token.
+    let whole = |radix: u32, v: &str| -> Option<u32> {
+        if v.is_empty() || !v.bytes().all(|b| (b as char).is_digit(radix)) {
+            return None;
+        }
+        u32::from_str_radix(v, radix).ok()
+    };
+    for token in data.split(',') {
+        let (key, value) = match token.trim().split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        let value = value.trim();
+        let bad = errno::Errno::InvalidArgument.as_neg_i32();
+        match key {
+            "mode" => attrs.mode = whole(8, value).ok_or(bad)? & 0o7777,
+            // (uid_t)-1 is the invalid id (make_kuid rejects it).
+            "uid" => attrs.uid = Some(whole(10, value).filter(|&u| u != u32::MAX).ok_or(bad)?),
+            "gid" => attrs.gid = Some(whole(10, value).filter(|&g| g != u32::MAX).ok_or(bad)?),
+            _ => {}
+        }
+    }
+    Ok(attrs)
+}
+
 /// Wrapper so the raw-pointer registry is `Send` (access only under the
 /// Spinlock; pointers are leaked mount-lifetime allocations, never freed).
 pub(super) struct TmpfsInstances {
@@ -801,6 +884,15 @@ static TMPFS_INSTANCES: Spinlock<TmpfsInstances> =
 /// Called by `mount::do_mount("tmpfs")`. `data` is the mount(2) options
 /// string ("size=32M,mode=700,..."); None = defaults (unlimited).
 pub fn create_mount_instance(data: Option<&str>) -> Arc<Inode> {
+    create_mount_instance_root(data, RootAttrs::DEFAULT)
+}
+
+/// `create_mount_instance` with root attributes for the instance root —
+/// the tmpfs and ramfs mounts pass what parse_root_attrs read from `data`;
+/// the instance-backed pseudo-filesystems (devpts, securityfs, configfs,
+/// mqueue) keep the default root (devpts' own `mode=`/`gid=` describe the
+/// pty nodes, not the root).
+pub fn create_mount_instance_root(data: Option<&str>, root: RootAttrs) -> Arc<Inode> {
     let instance = TMPFS_INSTANCE_COUNTER.fetch_add(1, Ordering::AcqRel);
     let sb = Box::new(TmpfsSuperBlock::new(instance, parse_size_pages(data)));
     let sb_ptr = Box::into_raw(sb) as *mut TmpfsSuperBlock; // leaked: mount lifetime
@@ -812,6 +904,7 @@ pub fn create_mount_instance(data: Option<&str>) -> Arc<Inode> {
 
     // sb_ptr is a leaked, valid superblock.
     let root_node = crate::fs::edges::raw_ref(sb_ptr).root_node.clone();
+    root_node.apply_mount_attrs(&root);
     tmpfs_make_inode(&root_node)
 }
 
