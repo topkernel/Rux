@@ -341,6 +341,15 @@ Review for:
       `rcu_read_unlock()`?
 - [ ] Any rwsem, mutex or allocation that can park taken while a raw
       spinlock or an irqsave/preempt-disabled section is held?
+- [ ] Any inline asm that reads a register whose value changes without
+      an input change (a counter, an interrupt mask, a per-task `tp`)
+      marked `pure`? `pure` licenses CSE: two reads in one loop fold
+      into a constant and every budgeted retry degenerates to an
+      infinite spin (incident: the aarch64 unit suite hung at its WARN
+      self-test — `dump_stack`'s nested console-lock acquire spun
+      forever because the clock re-read was folded away; x86_64 passed
+      only because its `rdtsc` asm never carried `pure`). Only truly
+      constant per-core registers (`mpidr_el1`, `cntfrq_el0`) keep it.
 
 ## 4. Scheduler and task lifecycle
 
