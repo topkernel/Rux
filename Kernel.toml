@@ -74,6 +74,15 @@ swap_size_mb = 256
 kernel_stack_size = 16384
 # x86_64 arch override: the same THREAD_SIZE (16KB).
 kernel_stack_size_x86_64 = 16384
+# Debug-profile builds (the cargo dev profile, opt-level 0). Unoptimized
+# codegen gives every temporary its own stack slot: measured on the x86_64
+# dev build, 95 functions reserve 4 KiB or more and the syscall dispatch
+# frame (syscall_handler_inner) alone is 21,656 bytes. That is a property
+# of opt-level 0, not a function to fix, so the unoptimized build keeps
+# the earlier 128KB on every arch. The release kernel is what the
+# stack-size rule guards (docs/development/coding-standards.md, and
+# scripts/gate_stack_frames.py on its frames).
+kernel_stack_size_debug = 131072
 # Buddy allocator max order
 buddy_max_order = 20
 # Slab cache count

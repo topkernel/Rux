@@ -25,10 +25,9 @@ use core::alloc::Layout;
 use core::mem::offset_of;
 use crate::list::ListHead;
 
-/// Kernel stack size - from config
-///
-/// RISC-V typically uses 16KB kernel stack, but we increase to 32KB
-/// because some operations (like FdTable creation) need larger stack space
+/// Kernel stack size - from config (Kernel.toml kernel_stack_size: the
+/// reference THREAD_SIZE, 16KB; kernel_stack_size_debug in a
+/// debug-profile build).
 pub(crate) const KERNEL_STACK_SIZE: usize = crate::config::KERNEL_STACK_SIZE;
 
 // ==================== Stack Cache Implementation ====================
@@ -134,8 +133,10 @@ static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
 // the history it unmasks).  A chain that overflows it is a stack hog
 // (oversized on-stack buffer or unbounded recursion) surfaced by the
 // guard-page #DF overflow kill — locate and fix the hog, do not grow the
-// stack.  The slab carves one order-4 buddy block into four exact 16KB
-// slots.
+// stack.  The slab carves one buddy block into slots of exactly
+// KERNEL_STACK_SIZE: 16KB stacks take an order-4 block with four slots;
+// the debug profile's 128KB stack (Kernel.toml kernel_stack_size_debug)
+// takes the order-6 block with two slots it always had.
 //
 // Slot state lives in a side table under KSTACK_BLOCKS — the stack
 // pages themselves stay pure (R18-2 canary still sits at each SLOT
@@ -143,9 +144,9 @@ static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
 // alloc/free runs OUTSIDE it (take the lock, pick/insert, drop, then
 // touch the buddy). Fully-empty blocks return to the buddy.
 #[cfg(target_arch = "x86_64")]
-const KSTACK_BLOCK: usize = 65536; // order-4, 16 pages
+const KSTACK_BLOCK: usize = if KERNEL_STACK_SIZE <= 16384 { 65536 } else { 262144 }; // order-4 / order-6
 #[cfg(target_arch = "x86_64")]
-const KSTACK_SLOTS: usize = 4;
+const KSTACK_SLOTS: usize = KSTACK_BLOCK / KERNEL_STACK_SIZE;
 // The slot carve must fit the block (compile-time guard against a
 // future kernel_stack_size_x86_64 edit).
 #[cfg(target_arch = "x86_64")]
@@ -352,9 +353,8 @@ fn kstack_slab_free(bottom: *mut u8) -> bool {
 }
 
 /// Plain buddy allocation of one kernel stack (the pre-slab path).
-/// On x86_64 this is only the packed-slab exhaustion fallback (the
-/// 16KB request is one order-2 block); elsewhere it
-/// is THE allocation path.
+/// On x86_64 this is only the packed-slab exhaustion fallback; elsewhere
+/// it is THE allocation path (one power-of-two block per stack).
 fn plain_kstack_alloc() -> *mut u8 {
     let layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16)
         .unwrap_or_else(|_| Layout::new::<[u8; KERNEL_STACK_SIZE]>());
@@ -381,11 +381,9 @@ fn stack_cache_alloc() -> *mut u8 {
         let mut cache = STACK_CACHE.lock_irqsave();
         let _ = &mut cache;
     }
-    // On x86_64 stacks come from the packed slab first (four 16KB
-    // slots per 64KB order-4 block — see the slab block comment);
-    // a whole order-2 buddy block is only the exhaustion fallback.
-    // Every other arch keeps the plain power-of-two allocation: 16KB
-    // is one order-2 block.
+    // On x86_64 stacks come from the packed slab first (see the slab
+    // block comment); a whole buddy block is only the exhaustion
+    // fallback. Every other arch keeps the plain power-of-two allocation.
     #[cfg(target_arch = "x86_64")]
     let bottom = {
         // P3 (stack-align): guarded vmap stacks FIRST — each stack gets
