@@ -1196,52 +1196,60 @@ fn poll_sleep_slice(deadline_ns: Option<u64>) {
         crate::sched::yield_cpu();
         return;
     }
-    // current is the running task's reference.
-    current.set_state(TaskState::new(TaskState::INTERRUPTIBLE));
-    // Lost-wake discipline (khungtaskd pattern): the timer may have fired
-    // between arming and the state transition — either its wake captured
-    // the INTERRUPTIBLE state, or the deadline is already visible. With a
-    // deadline the check is the precise ns clock (the hres wake may be
-    // mid-tick); without one the slice never "expires" early.
-    let already_due = match deadline_ns {
+    // State transition, then the final checks (the reference's
+    // `if (likely(t.task)) schedule()` — kernel/time/hrtimer.c
+    // schedule_hrtimeout_range_clock). `set_state_mb` is
+    // `set_current_state` — the store + full barrier keeps the checks
+    // below behind the state store, so a waker that reads our state
+    // under the GRQ either sees INTERRUPTIBLE (and links us, token
+    // spent) or sees RUNNING only BEFORE the store — in which case the
+    // checks here see its consumed one-shot and refuse the sleep. The
+    // previous plain store had no barrier: a waker could read the stale
+    // RUNNING, drop the one-shot wake, and the sleeper then read
+    // timer_pending()==true (its read preceded the fire) and parked
+    // with no live waker — the lost-slice-timer strand that froze
+    // systemd-logind on the gdm startup burst (4/5 boots, USR1-rescue
+    // only). The check order matters as much as the barrier: the timer
+    // was armed BEFORE the store, so a fire between arm and store is
+    // caught by the pending check AFTER it (the reference arms after
+    // __set_current_state and re-checks via t.task; here the sleeper's
+    // state is a plain scheduler word, and a preempted sleeper between
+    // the store and schedule is dequeued by __schedule with the timer
+    // still armed — the same window the reference closes with the
+    // t->task handshake).
+    current.set_state_mb(TaskState::new(TaskState::INTERRUPTIBLE));
+    let mut abort = match deadline_ns {
         Some(dl) => crate::drivers::timer::monotonic_ns_since_boot() >= dl,
         None => false,
     };
-    if already_due {
-        // A racing wake may have enqueued us while still executing — take
-        // ourselves back off.
+    // Lost-wake discipline (the nanosleep/hrtimer_active re-check):
+    // timer_pending()==false now proves the one-shot already fired and
+    // its wake was consumed (it found us RUNNING at the store barrier)
+    // — do not schedule; undo and let the caller rescan (it re-arms the
+    // next slice).
+    if !abort && !crate::timer::timer_pending(timer_id) {
+        abort = true;
+    }
+    if abort {
+        // INTERRUPTIBLE and unlinked while still executing: a racing
+        // wake may have enqueued us — take ourselves back off
+        // (NEW-C2 discipline).
         current.set_state(TaskState::new(TaskState::RUNNING));
         crate::sched::dequeue_task(current);
-        crate::timer::del_timer(timer_id);
-    } else {
-        // Lost-wake discipline (the nanosleep/hrtimer_active re-check):
-        // the single-shot slice timer may have FIRED while we were
-        // preempted between add_timer_wakeup and the state transition
-        // above (a long window under load). Its wake_up_process found
-        // our RUNNING state and refused; the one-shot is consumed and
-        // nothing else would ever wake us. timer_pending()==false now
-        // proves the wake was consumed — do not schedule; undo and let
-        // the caller rescan (it re-arms the next slice). This is the
-        // exact hole that froze systemd-logind: it watches the sysfs
-        // tty-activation file, which has no poll_wait registration, so
-        // its epoll_wait(-1) rounds return NotWired into THIS path, and
-        // one lost slice timer on the gdm startup burst parked it
-        // forever (4/5 boots, ping rescued only by USR1).
-        if !crate::timer::timer_pending(timer_id) {
-            current.set_state(TaskState::new(TaskState::RUNNING));
-            crate::sched::dequeue_task(current);
-            return;
-        }
-        // Enable interrupts so the tick can reach us, then sleep. Syscall
-        // context runs with SIE=0; __schedule must see SIE=1 (same
-        // contract as wait_event! / sys_epoll_wait).
-        crate::arch::cpu::restore_irq(true);
-        crate::sched::schedule();
-        // Spurious wake before expiry: drop the timer so it cannot enqueue
-        // us again while running.
         if crate::timer::timer_pending(timer_id) {
             crate::timer::del_timer(timer_id);
         }
+        return;
+    }
+    // Enable interrupts so the tick can reach us, then sleep. Syscall
+    // context runs with SIE=0; __schedule must see SIE=1 (same
+    // contract as wait_event! / sys_epoll_wait).
+    crate::arch::cpu::restore_irq(true);
+    crate::sched::schedule();
+    // Spurious wake before expiry: drop the timer so it cannot enqueue
+    // us again while running.
+    if crate::timer::timer_pending(timer_id) {
+        crate::timer::del_timer(timer_id);
     }
 }
 
