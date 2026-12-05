@@ -1204,3 +1204,17 @@ struck 1-in-1 verification boots on 6f797b573 (oh-tip-1, SMP2 OH);
 the fixed build's series runs as oh-fix-*. The same free-then-read
 shape should be screened in the RCU-callback era strikes' producer
 (the RCU line owns that ledger page).
+
+## hres-gate fix VERIFIED (2026-12-05): zero gate events through login
+## with the serialization lock
+
+The armed boot (hres_arm_lock wrapping the add-path reprogram and all
+four nohz reprogram sites) reached the login prompt with ZERO
+hres-gate events — the previous login run had the gate stuck on both
+cpus at streak=100 immediately after login. The boot continued past
+login (77 KB+, snapd failed non-blocking, the system live). The
+post-login timer freeze face is closed.
+
+Standing instruments: the show_regs full frame, the leakhunt flag,
+the strike collector, and the SKIP_HIST scan all remain one boot-flag
+away.
