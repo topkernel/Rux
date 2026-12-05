@@ -2536,6 +2536,33 @@ tracepoints! {
     render |args: &[u64; TRACE_ARGS]| {
         format!("timer={:#x} function={}", args[0], args[1])
     };
+
+    /// sched:sched_enqueue — a task was linked on a run queue (recorded
+    /// after the insert succeeded, run-queue lock held). `cpu` is the CPU
+    /// that did the insert: the waker for a wake-up, the task's own CPU
+    /// for a re-enqueue after a switch-out.
+    EVENT_SCHED_ENQUEUE / sched_enqueue_fmt / trace_sched_enqueue :
+        "sched", "sched_enqueue", 115,
+    print: "\"comm=%s pid=%d prio=%d cpu=%d\", REC->comm, REC->pid, REC->prio, REC->cpu",
+    fields: "\tfield:char comm[16];\toffset:8;\tsize:16;\tsigned:0;\n\
+             \tfield:pid_t pid;\toffset:24;\tsize:4;\tsigned:1;\n\
+             \tfield:int prio;\toffset:28;\tsize:4;\tsigned:1;\n\
+             \tfield:int cpu;\toffset:32;\tsize:4;\tsigned:1;\n",
+    call (comm: &[u8; COMM_LEN], pid: u32, prio: i32, cpu: i32),
+    render |args: &[u64; TRACE_ARGS]| { fmt_sched_enqdeq(args) };
+
+    /// sched:sched_dequeue — a task left a run queue: it was picked for a
+    /// CPU, or an explicit dequeue took it off. `cpu` is the CPU that took
+    /// it off, i.e. the CPU a picked task is about to run on.
+    EVENT_SCHED_DEQUEUE / sched_dequeue_fmt / trace_sched_dequeue :
+        "sched", "sched_dequeue", 116,
+    print: "\"comm=%s pid=%d prio=%d cpu=%d\", REC->comm, REC->pid, REC->prio, REC->cpu",
+    fields: "\tfield:char comm[16];\toffset:8;\tsize:16;\tsigned:0;\n\
+             \tfield:pid_t pid;\toffset:24;\tsize:4;\tsigned:1;\n\
+             \tfield:int prio;\toffset:28;\tsize:4;\tsigned:1;\n\
+             \tfield:int cpu;\toffset:32;\tsize:4;\tsigned:1;\n",
+    call (comm: &[u8; COMM_LEN], pid: u32, prio: i32, cpu: i32),
+    render |args: &[u64; TRACE_ARGS]| { fmt_sched_enqdeq(args) };
 }
 /// The trace_marker pseudo-event. NOT in EVENTS on purpose: a marker
 /// is not an enable-gated tracepoint (the reference records marker
@@ -3794,6 +3821,20 @@ fn fmt_sched_wakeup(args: &[u64; TRACE_ARGS]) -> String {
     let end = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
     format!(
         "comm={} pid={} prio={} target_cpu={:03}",
+        String::from_utf8_lossy(&comm[..end]),
+        args[2] as u32,
+        args[3] as i32,
+        args[4] as i32,
+    )
+}
+
+/// sched_enqueue / sched_dequeue share one field set: comm (two slots),
+/// pid, prio, cpu.
+fn fmt_sched_enqdeq(args: &[u64; TRACE_ARGS]) -> String {
+    let comm = comm_from_words(args[0], args[1]);
+    let end = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
+    format!(
+        "comm={} pid={} prio={} cpu={}",
         String::from_utf8_lossy(&comm[..end]),
         args[2] as u32,
         args[3] as i32,

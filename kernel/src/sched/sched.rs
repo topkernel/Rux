@@ -4067,6 +4067,11 @@ fn __schedule() {
     } else {
         0
     };
+    // The sched:sched_dequeue tracepoint: the pick took `next` off a run
+    // queue. A same-task repick and the idle task were never queued.
+    if !next.is_null() && next_pid != 0 && next != prev {
+        trace_dequeue(next);
+    }
 
     // R63 + stress-port r8: publish the switch-out ownership BEFORE the
     // per-CPU slot flips to next. The marker makes every mid-switch
@@ -4866,6 +4871,37 @@ fn enq_refuse(site: u32, payload: u32) -> bool {
     false
 }
 
+/// The sched:sched_enqueue tracepoint: `task` was just linked on a run
+/// queue by this CPU. Recorded under the GRQ; the record path takes no lock.
+#[inline]
+fn trace_enqueue(task: &Task) {
+    if crate::trace::EVENT_SCHED_ENQUEUE.armed() {
+        crate::trace::trace_sched_enqueue(
+            task.comm(),
+            task.pid(),
+            task.prio(),
+            crate::arch::cpu_id() as i32,
+        );
+    }
+}
+
+/// The sched:sched_dequeue tracepoint: `task` just left a run queue. The
+/// idle task is never queued, so a pick that returns it records nothing.
+#[inline]
+fn trace_dequeue(task: *mut Task) {
+    if crate::trace::EVENT_SCHED_DEQUEUE.armed() {
+        let t = crate::sched::edges::task_shared(task);
+        if t.pid() != 0 {
+            crate::trace::trace_sched_dequeue(
+                t.comm(),
+                t.pid(),
+                t.prio(),
+                crate::arch::cpu_id() as i32,
+            );
+        }
+    }
+}
+
 #[track_caller]
 fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
     let ENQ_CALLER: &'static core::panic::Location<'static> = core::panic::Location::caller();
@@ -5028,6 +5064,7 @@ fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
         // the queue membership (R39 ordering, see above).
         task.set_state(TaskState::new(TaskState::RUNNING));
         grq.nr_running.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        trace_enqueue(task);
         // sched_update_tick_dependency (add_nr_running tail, sched.h):
         // every load increase re-evaluates the tick dependency — the
         // 0->1 transition kicks the stopped CPUs so they restart their
@@ -6578,6 +6615,7 @@ pub fn dequeue_task(task: &Task) {
     };
 
     if actually_dequeued {
+        trace_dequeue(task_ptr);
         grq_guard.nr_running.fetch_update(
             core::sync::atomic::Ordering::SeqCst,
             core::sync::atomic::Ordering::SeqCst,
@@ -6654,6 +6692,7 @@ pub fn change_task_policy(task: *mut Task, new_policy: crate::process::task::Sch
             }
         };
         if dequeued {
+            trace_dequeue(task);
             grq_guard.nr_running.fetch_update(
                 core::sync::atomic::Ordering::SeqCst,
                 core::sync::atomic::Ordering::SeqCst,
@@ -6737,6 +6776,7 @@ pub fn dequeue_if_enqueued(task: &Task) {
         _ => false,
     };
     if dequeued {
+        trace_dequeue(task_ptr);
         grq_guard.nr_running.fetch_update(
             core::sync::atomic::Ordering::SeqCst,
             core::sync::atomic::Ordering::SeqCst,
