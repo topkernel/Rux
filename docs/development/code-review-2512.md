@@ -1218,3 +1218,40 @@ post-login timer freeze face is closed.
 Standing instruments: the show_regs full frame, the leakhunt flag,
 the strike collector, and the SKIP_HIST scan all remain one boot-flag
 away.
+## The stack face after the first two hogs (2026-12-05): shallower
+## spills on new victims, the frame census names the next three
+
+The notify-scratch box (1,944 -> 184 B) and the lock-table insertion
+pass (driftsort 4,152 B gone from F_SETLK) shrank the overflow: the
+OS_FFRT ftruncate kill went 232 bytes past the guard (fix-boot 2,
+abandoned locks, 304 DEADLOCK wedge) to 56/168-byte spills in NEW
+victims on the same two chains (oh-v3-4: hilog in do_execve, survived
+- kill without wedge, drm=144 to window end; oh-v3-5: device_manager
+in the SAME ftruncate chain, kill from softirq context ->
+SCHEDULE-ATOMIC panic at exit.rs:315). The per-frame census on the
+fixed binary (objdump, push*8 + sub %rsp) names what is left on these
+chains:
+
+- handle_mm_fault 2,680 B - every nested demand-paging fault pays it
+  (the exec chain's segment faults, the ftruncate chain's copy faults)
+- tcp_timer timer_softirq_handler 4,312 B - runs on the interrupted
+  task's stack (our softirqs do not switch stacks); a tick storm over
+  any deep syscall chain carries this
+- do_execve_elf 2,840 B + do_execve 1,192 B - the exec chain
+  (hilog's spill)
+- ext4_file_write_src 5,192 B - the write chain (known baseline entry)
+- driftsort_main<T> 4,152 B PER INSTANTIATION - remaining: binder,
+  memblock, TimerTable, x86_64 arch families (the RecordLock one is
+  gone)
+
+Also in this round: the WAKE-PID-MISS panic (fix-boot 3, timer.rs:901)
+got the reference shape - add_timer_wakeup/_hres pin the target at arm
+time for the self-sleep family (58be8f122); a fire after the sleeper's
+exit now wakes a pinned refusing task instead of panicking on a
+reaped pid.
+
+Open policy face from oh-v3-5: the overflow kill ran do_exit from
+softirq context (SCHEDULE-ATOMIC, exit.rs:315). The
+handle_stack_overflow policy needs the same context gate the
+reference uses (die in atomic = panic, not do_exit), or the kill must
+defer to process context.
