@@ -726,3 +726,49 @@ every 30 s; the panic=5 cycling rig keeps sampling) or a pick-time
 refusal trace. Hand-off evidence complete for the strand lane:
 the reproducer, two arch captures, the frozen-machine vCPU state,
 and the grq_site_mark_at waiter identity.
+
+CORRECTION (same day): the DEADLOCK watchdog's `locked=` field is
+the HOLDER bitmap (1 << owner cpu): 0x02 on the riscv64 SMP4 boot =
+cpu1 — the panic reporter held the GRQ (the pick walk runs under
+the GRQ, so the detector's own panic fires with it held — the
+containment shape, not the producer). With that decode the u3e
+frozen capture's cpu3 grq_site_mark_at spin is POST-panic downstream
+(cpu1 held the GRQ into the apply loop; cpu3 arrived at the lock
+after), NOT the strand-window state. The pre-panic GRQ holder is
+still uncaptured; the strand window analysis above is accordingly
+downgraded to open.
+
+## The roaming corruptor, live bytes captured (2026-12-05, for the
+## heapaudit lane): one qword of "/run/systemd/journal" text on the
+## softirq stack
+
+The merged main (rcu reaper fix landed) boots PAST the reaper wedge
+and now dies at the corruptor strike the stack-align commit
+predicted: GPF at rcu_softirq_handler+0x2a2, "Fatal exception in
+interrupt" (x86 SMP2, services stage — observed twice back-to-back).
+HMP memory read at the faulting CPU's stack (mqueue-a boot, machine
+kept alive post-panic):
+
+```
+ffffca000006a4d8: 0x756f6a2f646d6574   = ASCII "temd/jou"
+```
+
+One qword of ASCII path text sits mid-stack in the softirq frame —
+bytes 7..14 of "/run/systemd/journal/..." (the journald control
+socket path; systemd is hammering /run/systemd/journal/socket at
+exactly this boot stage). Everything around it is coherent stack
+data (user pointers 0x2aaaab0a5330, frame links), so a SINGLE
+8-byte chunk of a sun_path-style string landed where it does not
+belong — the AF_UNIX path-copy family (sockaddr sun_path handling in
+bind/connect/sendmsg) is the prime producer suspect: a copy that
+targets kernel memory where the reference copies to user (or a
+length/source mixup writing past its buffer). This matches the
+corruptor's other faces: the rcu callback func overwritten with path
+text (stack-align boot), the impossible mm_ops ring entry (mremap
+addr=0x5 recorded as success — Task-adjacent scratch), and the
+SEED-ALLOC-BAD-POP producer family.
+
+Hand-off: the heapaudit round owns the hunt (stack-align lane). The
+per-boot strike is deterministic enough to bisect: the text content
+names journald's control socket as the path in flight at every
+observed strike.

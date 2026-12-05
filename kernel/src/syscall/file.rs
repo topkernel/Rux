@@ -2166,6 +2166,59 @@ pub fn sys_mount(args: SyscallArgs) -> i64 {
     let t0 = crate::arch::cpu::read_counter();
     let mut ph = MntPhases::new();
     let r = sys_mount_inner(args, &mut ph);
+    if r < 0 {
+        // RETIRED-probe discipline (same shape as mount_setattr-fail):
+        // the failure budget was unbounded here once; a genuine error
+        // path keeps ONE budgeted line. The fstype/target fields name
+        // the failing arm directly (the dev-mqueue family: the mount(2)
+        // itself fails with no visible cause while the dispatch arm
+        // looks complete — the phase tells whether the request even
+        // reached the per-fstype match).
+        static M_FN: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if M_FN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            let mut sbuf = path_buf();
+            let src = if args[0] == 0 {
+                "none".into()
+            } else {
+                read_user_path(args[0] as *const u8, &mut sbuf)
+                    .map(|s| {
+                        let end = s.len().min(32);
+                        alloc::string::String::from(&s[..end])
+                    })
+                    .unwrap_or_else(|_| alloc::string::String::from("<bad-ptr>"))
+            };
+            let mut tbuf = path_buf();
+            let tgt = read_user_path(args[1] as *const u8, &mut tbuf)
+                .map(|s| {
+                    let end = s.len().min(48);
+                    alloc::string::String::from(&s[..end])
+                })
+                .unwrap_or_else(|_| alloc::string::String::from("<bad-ptr>"));
+            let mut fbuf = path_buf();
+            let fst = if args[2] == 0 {
+                "<null>".into()
+            } else {
+                read_user_str(args[2] as *const u8, &mut fbuf)
+                    .map(|s| {
+                        let end = s.len().min(16);
+                        alloc::string::String::from(&s[..end])
+                    })
+                    .unwrap_or_else(|_| alloc::string::String::from("<bad-ptr>"))
+            };
+            // HOTPATH-PRINT: mount error path only; budget M_FN<8
+            crate::pr_info!(
+                "mount-fail[{}] src='{}' tgt='{}' fstype='{}' flags={:#x} -> {} (pid {})",
+                M_FN.load(core::sync::atomic::Ordering::Relaxed),
+                src,
+                tgt,
+                fst,
+                args[3],
+                r,
+                crate::process::current_pid()
+            );
+        }
+    }
     r
 }
 
