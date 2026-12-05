@@ -1144,3 +1144,26 @@ kept booting — gdm respawned workers, PrimeOff started):
 4. modprobe jobs hang per-invocation (~90 s to the systemd timeout,
    five of them) — the modprobe task parks before/at its syscall;
    its trap frame names the syscall and the wait point.
+
+## The hres-gate race scoped (2026-12-05): the add-path reprogram vs
+## the idle-enter re-arm run unsynchronized
+
+add_timer_wakeup_hres reprograms the calling cpu's LAPIC OUTSIDE the
+table lock (deliberate — the clockevent write ordering comment), and
+the nohz idle-enter re-arm/disarm on the same cpu reads the wheel
+state WITHOUT synchronizing against that reprogram window. The race:
+set_timer(fresh deadline) lands; the calling task sleeps; the cpu
+enters nohz idle; idle-enter re-arms (or CANCELS) the LAPIC from a
+stale view — the fresh deadline is disarmed into silence. Both cpus
+idle at login → nobody fires → hres-gate stuck on both (streak=100).
+
+The reference closes this with the clockevent base lock: the idle
+reprogram decision and the hrtimer reprogram share it, so a deadline
+landing during the idle transition either reprograms AFTER the idle
+arm (visible) or the idle arm reads it. Fix shape for this tree: a
+small hres-reprogram serialization (a dedicated irqsave spinlock
+around both set_timer call sites — the add path and the idle-enter/
+tick re-arm), so LAPIC reprogram decisions never interleave with
+table updates. set_timer is called from hardirq too — the lock must
+be irqsave and the call sites enumerated (add paths, idle enter,
+tick re-arm, hrtimer inline expiry).
