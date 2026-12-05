@@ -7631,7 +7631,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
     ) {
         fuxw_push(cmd as u8, uaddr as u64, ret as i32);
     }
-    // 76th (launcher lane, rux:txnhunt (retired dfx=txnhunt)): samgr FFRT wake audit. The
+    // 76th (launcher lane, txnhang-gated): samgr FFRT wake audit. The
     // accountmgr ready-flag gate (ohw106): accountmgr's four SA-listener
     // subscribes post two subscribe-time OnAddSystemAbility notify tasks
     // into samgr's FFRT workHandler queue ~30 ms apart — the FIRST runs
@@ -7641,7 +7641,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
     // this tap prints every WAKE-class op issued by a samgr thread
     // during the first 70 s so the missing PostTask's wake (and its ret
     // — whether a parked worker was actually found) is visible. Zero
-    // cost when rux:txnhunt (retired dfx=txnhunt) is off.
+    // cost when the gate is off.
     if matches!(
         cmd,
         FUTEX_WAKE | FUTEX_WAKE_BITSET | FUTEX_WAKE_OP | FUTEX_REQUEUE | FUTEX_CMP_REQUEUE

@@ -2097,23 +2097,6 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:ams46 — the StartUser(46) lifecycle arsenal (retired token `rux:ams46 (retired dfx=ams46)`;
-    /// the event IS the gate — enqueue/route/read/free/sweep/silence
-    /// traces plus the ~5 s node census). Gate-only: the census prints
-    /// are the observation.
-    EVENT_AMS46 / ams46_fmt / trace_ams46 :
-        "rux", "ams46", 83,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
     /// rux:vmap — the VMA-origin adjudication taps (retired token `rux:vmap (retired dfx=vmap)`; the
     /// event IS the gate — PROT_NONE mprotect and small anonymous
     /// PROT_NONE mmap traces). Gate-only.

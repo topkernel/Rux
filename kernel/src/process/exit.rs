@@ -1317,7 +1317,7 @@ pub fn do_exit(exit_code: i32) -> ! {
             let segv = crate::arch::x86_64::trap::segv_hist_age(dying_pid);
             #[cfg(not(feature = "x86_64"))]
             let segv: Option<(u64, u64)> = None;
-            // Edge B (114th): the txnhunt LIVE OWING arm — a thread (or
+            // Edge B (114th): the LIVE OWING arm — a thread (or
             // any thread of a tgid) the audit last saw owing a sync
             // binder reply. The frozen-word arm below is blind for the
             // first 60 s of a wedge; this arm catches the silent
@@ -1408,7 +1408,7 @@ pub fn do_exit(exit_code: i32) -> ! {
     // return address (pt_regs at do_exit: the instruction after the
     // exit/exit_group syscall site in libc, or the interruption point
     // of a killed thread), the last-syscall latch with args, the parent
-    // (pid+comm) that will or will not reap, and the txnhunt owing
+    // (pid+comm) that will or will not reap, and the owing
     // snapshot. FuxStuck-gated like the holder block above.
     {
         use core::sync::atomic::Ordering::Relaxed as Rel;
@@ -1584,7 +1584,7 @@ pub fn do_exit(exit_code: i32) -> ! {
     // an FFRT/binder worker that exits while holding a userspace
     // ffrt::mutex leaves every later locker parked forever with no
     // kernel-visible holder (the mutex has no owner field in the
-    // image's libffrt). rux:txnhunt (retired dfx=txnhunt) prints every NON-LEADER exit in
+    // image's libffrt). The txnhang-gated audit prints every NON-LEADER exit in
     // the registered samgr pid, bounded to 64/boot.
     {
         use core::sync::atomic::Ordering::Relaxed;
@@ -1601,7 +1601,7 @@ pub fn do_exit(exit_code: i32) -> ! {
             let comm = core::str::from_utf8(cur.comm())
                 .unwrap_or("")
                 .trim_end_matches('\0');
-            // HOTPATH-PRINT: rux:txnhunt (retired dfx=txnhunt)-gated samgr thread exit line.
+            // HOTPATH-PRINT: txnhang-gated samgr thread exit line.
             crate::pr_warn!(
                 "SAMGR-THREADEXIT tid={} comm='{}' code={}",
                 dying_pid,
