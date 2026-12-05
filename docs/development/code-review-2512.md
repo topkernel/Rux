@@ -951,3 +951,16 @@ values on the console — the value distribution across passes
 characterizes the writer. The show_regs full-frame capture remains
 armed for the strike face; the flood face adds the value-capture
 channel (the serial log of a flooded boot IS the sample set).
+
+CORRECTION (log analysis): the flood is ONE formatter invocation in
+an infinite loop, not thousands of printer passes — the whole 9.8 MB
+contains a single `unix fd=` line, identical at head and tail
+(template + the same rodata fragments: "32bpp framebuffer",
+"kernel/src/process/pid.rs"). The format machinery's argument walk
+was poisoned: it walked past its argument array into adjacent
+rodata descriptors and kept appending fragments forever; cpu0 sat in
+Uart::puts_batch flushing the unbounded staging buffer. The poison
+therefore landed in the fmt call's own stack state (the argument
+array/index of the PARAM-STALL pr_warn) — one write event, one
+infinite symptom. The next flood occurrence read LIVE via HMP at the
+formatter frame names the poisoned slot precisely.
