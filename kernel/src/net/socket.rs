@@ -1938,6 +1938,39 @@ impl SocketTable {
         self.sockets.get(fd)?.clone()
     }
 
+    /// Number of slots (live or freed) — the bound a caller reserves its
+    /// collection Vec for BEFORE taking the table lock (see
+    /// [`push_no_grow`]).
+    fn len(&self) -> usize {
+        self.sockets.len()
+    }
+
+    /// Push a table reference into `out` WITHOUT allocating.
+    ///
+    /// The collects below run with SOCKET_TABLE held from the NetRx and
+    /// timer softirqs (irq_exit / timer_softirq_handler), on the
+    /// interrupted task's stack. A `Vec::push` that outgrows its capacity
+    /// allocates under that irqsave lock, and an allocation failure there
+    /// panics with the lock held — the R34 wedge signature in
+    /// tcp_timer::tick. Callers therefore `try_reserve` the capacity
+    /// first and take the lock only for the collection; this push never
+    /// grows. A full `out` means the table grew between the caller's
+    /// sizing read and this lock: the surplus slot's wake lands on its
+    /// next event (every collector is re-driven by traffic or by the
+    /// next tick).
+    #[inline]
+    fn push_no_grow(
+        out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>,
+        s: &alloc::sync::Arc<Socket>,
+    ) -> bool {
+        if out.len() < out.capacity() {
+            out.push(alloc::sync::Arc::clone(s));
+            true
+        } else {
+            false
+        }
+    }
+
     fn free(&mut self, fd: usize) {
         if fd < self.sockets.len() {
             self.sockets[fd] = None;
@@ -1947,29 +1980,35 @@ impl SocketTable {
     /// W3: wake every VFS socket wrapping the given TCP protocol slot
     /// (data landed / connection established or aborted). Collect under
     /// the table lock, wake OUTSIDE it (same SocketTable → WQ → GRQ
-    /// deadlock class as collect_tcp).
-    fn collect_tcp_matches(&self, tcp_fd: i32, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) {
+    /// deadlock class as collect_tcp). Returns true when matches were
+    /// left behind for lack of reserved capacity.
+    fn collect_tcp_matches(&self, tcp_fd: i32, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) -> bool {
+        let mut overflowed = false;
         for slot in self.sockets.iter() {
             if let Some(s) = slot {
                 if s.tcp_fd.load(core::sync::atomic::Ordering::Acquire) == tcp_fd {
-                    out.push(alloc::sync::Arc::clone(s));
+                    overflowed |= !Self::push_no_grow(out, s);
                 }
             }
         }
+        overflowed
     }
 
     /// W3: wake every VFS socket wrapping the given UDP protocol slot.
     /// W3: collect the UDP sockets wrapping the given protocol slot —
     /// the wake itself runs OUTSIDE the table lock (same deadlock class
-    /// as collect_tcp).
-    fn collect_udp_matches(&self, udp_fd: i32, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) {
+    /// as collect_tcp). Returns true on a capacity overflow (see
+    /// collect_tcp_matches).
+    fn collect_udp_matches(&self, udp_fd: i32, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) -> bool {
+        let mut overflowed = false;
         for slot in self.sockets.iter() {
             if let Some(s) = slot {
                 if s.udp_fd.load(core::sync::atomic::Ordering::Acquire) == udp_fd {
-                    out.push(alloc::sync::Arc::clone(s));
+                    overflowed |= !Self::push_no_grow(out, s);
                 }
             }
         }
+        overflowed
     }
 
     /// W3: collect the TCP sockets for a wake OUTSIDE the table lock.
@@ -1982,11 +2021,14 @@ impl SocketTable {
     /// SocketTable). The reference's timer callbacks hold the hash-table
     /// lock only to ITERATE — sock_hold pins the socket and the wake
     /// runs after unlock; the Arc clone is this tree's sock_hold.
+    ///
+    /// Capacity is the caller's (see push_no_grow): the timer tick
+    /// reserves the table length before taking the lock.
     fn collect_tcp(&self, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) {
         for slot in self.sockets.iter() {
             if let Some(s) = slot {
                 if s.sock_type == SocketType::Tcp {
-                    out.push(alloc::sync::Arc::clone(s));
+                    let _ = Self::push_no_grow(out, s);
                 }
             }
         }
@@ -2013,17 +2055,58 @@ pub fn socket_table_lock() -> crate::sync::spinlock::SpinlockIrqGuard<'static, S
 // tcp_v4_err / the TCP timer tick) AFTER releasing their table locks.
 // irqsave: the NetRx softirq invokes these at irq_exit (R34 discipline).
 
+/// Reserve a collection Vec OUTSIDE the table lock, run `collect` under
+/// it, and return the collected sockets.
+///
+/// The shared shape of the W3 wake hooks (all reached from the NetRx and
+/// timer softirqs at irq_exit): the collects never grow the Vec
+/// (push_no_grow), so no allocation happens under SOCKET_TABLE.
+/// `initial` is the first reservation — `None` means the whole table,
+/// read under the lock before the reservation. When `collect` reports
+/// matches left behind, the collect reruns with a reservation for the
+/// whole table (a slot added between the sizing read and the lock keeps
+/// its wake for the next event). A failed reservation ends the wake —
+/// the socket's next event (peer retransmit, the timer tick) re-drives
+/// it, which is the R34 "clean deferral" in place of an
+/// alloc_error_handler panic under the lock.
+fn collect_reserved(
+    initial: Option<usize>,
+    mut collect: impl FnMut(&SocketTable, &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) -> bool,
+) -> Option<alloc::vec::Vec<alloc::sync::Arc<Socket>>> {
+    // `sized`: the reservation already covers the whole table.
+    let mut sized = initial.is_none();
+    let mut cap = match initial {
+        Some(c) => c,
+        None => socket_table_lock().len(),
+    };
+    loop {
+        let mut v = alloc::vec::Vec::new();
+        if v.try_reserve_exact(cap).is_err() {
+            return None;
+        }
+        let overflowed = collect(&socket_table_lock(), &mut v);
+        if !overflowed || sized {
+            return Some(v);
+        }
+        cap = socket_table_lock().len();
+        sized = true;
+    }
+}
+
+/// One protocol slot is normally wrapped by ONE table slot (dup and fork
+/// share the File), so the per-slot hooks reserve a handful first.
+const WAKE_SLOT_RESERVE: usize = 8;
+
 /// Wake the wait queue of every VFS socket bound to TCP protocol slot `tcp_fd`.
 pub fn wake_tcp_socket(tcp_fd: i32) {
     // Collect under the table lock, wake OUTSIDE it (the WQ lock and
     // epoll_notify_file's shard lock must not nest inside SocketTable's
     // irqsave lock — the dbg-boot dlspin deadlock class).
-    let socks = {
-        let mut v = alloc::vec::Vec::new();
-        // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we
-        // hold the lock for the collection only.
-        SOCKET_TABLE.lock_irqsave().collect_tcp_matches(tcp_fd, &mut v);
-        v
+    let socks = match collect_reserved(Some(WAKE_SLOT_RESERVE), |table, out| {
+        table.collect_tcp_matches(tcp_fd, out)
+    }) {
+        Some(v) => v,
+        None => return,
     };
     for s in &socks {
         s.wait_queue.wake_up_all();
@@ -2045,12 +2128,11 @@ pub fn wake_udp_socket(udp_fd: i32) {
     // many VFS sockets wrap this protocol slot; sleepers = the queue's
     // lock-free waiters counter read just before the walk; woken =
     // wake_up_all's own count of tasks it transitioned.
-    let socks = {
-        let mut v = alloc::vec::Vec::new();
-        // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we
-        // hold the lock for the collection only.
-        SOCKET_TABLE.lock_irqsave().collect_udp_matches(udp_fd, &mut v);
-        v
+    let socks = match collect_reserved(Some(WAKE_SLOT_RESERVE), |table, out| {
+        table.collect_udp_matches(udp_fd, out)
+    }) {
+        Some(v) => v,
+        None => return,
     };
     for (i, s) in socks.iter().enumerate() {
         let sleepers = s.wait_queue.has_sleepers() as u32;
@@ -2066,13 +2148,18 @@ pub fn wake_udp_socket(udp_fd: i32) {
 /// Wake every TCP socket's wait queue (timer-tick state transitions).
 /// Collect under the table lock, wake OUTSIDE it (see collect_tcp —
 /// the SocketTable → WQ → GRQ nesting deadlocked the dbg boots).
+///
+/// Reached from timer_softirq_handler every tick a TCP socket exists:
+/// the collection is reserved for the whole table before the lock, so
+/// the tick's wake allocates once, outside SOCKET_TABLE, and defers
+/// cleanly on failure instead of panicking under the lock.
 pub fn wake_all_tcp_sockets() {
-    let socks = {
-        let mut v = alloc::vec::Vec::new();
-        // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we
-        // hold the lock for the collection only.
-        SOCKET_TABLE.lock_irqsave().collect_tcp(&mut v);
-        v
+    let socks = match collect_reserved(None, |table, out| {
+        table.collect_tcp(out);
+        false
+    }) {
+        Some(v) => v,
+        None => return,
     };
     for s in &socks {
         s.wait_queue.wake_up_all();
