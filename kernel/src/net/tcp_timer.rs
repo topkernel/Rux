@@ -96,9 +96,15 @@ impl TcpTimerManager {
         // the CPU in `wfi` holding TCP_TABLE_LOCK while the other 3 CPUs
         // spin on it forever — the observed "holder never returns"
         // signature). The table is bounded by TCP_SOCKET_TABLE_SIZE, so a
-        // fixed stack array removes the allocation entirely.
-        let mut freeable = [0usize; crate::net::tcp::TCP_SOCKET_TABLE_SIZE];
-        let mut freeable_len = 0usize;
+        // fixed-size index set removes the allocation entirely.
+        //
+        // The set is a BITMAP, not an index array: `[0usize; 512]` was a
+        // 4 KiB frame, and this tick is inlined into timer_softirq_handler
+        // — the largest single frame on the timer softirq path, which runs
+        // on the interrupted task's kernel stack. 512 slots fit in 64
+        // bytes (TCP_SOCKET_TABLE_SIZE / 64 words); an index is < the
+        // table size by construction, so `idx / 64` is always in bounds.
+        let mut freeable = [0u64; (TCP_SOCKET_TABLE_SIZE + 63) / 64];
         for (idx, slot) in sockets.iter().enumerate() {
             if slot
                 .as_ref()
@@ -109,13 +115,17 @@ impl TcpTimerManager {
                 })
                 .unwrap_or(false)
             {
-                freeable[freeable_len] = idx;
-                freeable_len += 1;
+                freeable[idx / 64] |= 1u64 << (idx % 64);
             }
         }
         drop(sockets);
-        for idx in freeable.iter().take(freeable_len) {
-            table.free(*idx);
+        for (word, bits) in freeable.iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 {
+                let idx = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                table.free(idx);
+            }
         }
     }
 
