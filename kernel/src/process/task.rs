@@ -4074,6 +4074,19 @@ impl Task {
             #[cfg(feature = "x86_64")]
             let recycle_ok = {
                 const SFR_RSP0_WAIT_JIFFIES: u64 = 3;
+                // ATOMIC-CONTEXT DISCIPLINE (the reference's vfree shape):
+                // this free runs on the exit path (task context) AND from
+                // delayed_put_task_struct — the RCU softirq. The bounded
+                // wait below SPINS for up to 3 jiffies; spinning from the
+                // softirq starves the whole vec=9 delivery on this cpu
+                // (the SOFTIRQ-STUCK face) and any grace period that
+                // depends on it. From atomic context there is NO wait:
+                // one check, and a still-stale rsp0 goes straight to the
+                // withhold arm (leak beats spin — the same contract the
+                // budget-exceeded arm already implements). The wait
+                // remains for the task-context callers (the exit path),
+                // where it is bounded and legal.
+                let atomic_ctx = crate::interrupt::preempt::in_interrupt();
                 let sfr_armed_at = crate::drivers::timer::get_jiffies();
                 loop {
                     let mut stale_cpu: usize = usize::MAX;
@@ -4088,6 +4101,10 @@ impl Task {
                     }
                     if stale_cpu == usize::MAX {
                         break true;
+                    }
+                    // Atomic context: no spin, no second pass — withhold.
+                    if atomic_ctx {
+                        break false;
                     }
                     if crate::drivers::timer::get_jiffies()
                         .wrapping_sub(sfr_armed_at)
