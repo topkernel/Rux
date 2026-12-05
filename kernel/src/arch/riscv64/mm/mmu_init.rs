@@ -290,86 +290,12 @@ impl PtLedger {
             // Double-tracked frame: quarantine.
             Self::poison_table(ppn);
         }
-        // FORENSIC (fake-OOM family): alloc-side ring — pairs with
-        // PT_FREE_RING to replay a frame's full table-incarnation history.
-        {
-            let idx = PT_STAMP_CURSOR.fetch_add(1, Relaxed) % PT_FREE_RING.len();
-            PT_STAMP_RING[idx].ppn.store(ppn, Relaxed);
-            PT_STAMP_RING[idx].pid.store(pid, Relaxed);
-            PT_STAMP_RING[idx].site.store(b'S' as u64, Relaxed);
-            // mmforensics (x86_64 parity): record the stamping tree's
-            // root; fetch gated off the default hot path.
-            let root = if crate::trace::EVENT_MMFORENSICS.armed() {
-                crate::sched::current()
-                    .and_then(|t| t.address_space().map(|mm| mm.root_ppn()))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            PT_STAMP_RING[idx].root.store(root, Relaxed);
-        }
     }
 
 }
 pub static PT_LEDGER: PtLedger = PtLedger::new();
 
-// FORENSIC (fake-OOM family): ring of successful page-table frees, recorded
-// by PtLedger::take() — replayed when the stale-tree census fires.
-pub struct PtFreeEntry {
-    pub ppn: core::sync::atomic::AtomicU64,
-    pub pid: core::sync::atomic::AtomicU32,
-    pub site: core::sync::atomic::AtomicU64,
-    /// Root of the tree that stamped/freed the frame (mmforensics
-    /// parity with x86_64: at a RAW-FREE echo this names the frame's
-    /// other owner).
-    pub root: core::sync::atomic::AtomicU64,
-}
-impl PtFreeEntry {
-    pub(crate) const fn new() -> Self {
-        Self {
-            ppn: core::sync::atomic::AtomicU64::new(0),
-            pid: core::sync::atomic::AtomicU32::new(0),
-            site: core::sync::atomic::AtomicU64::new(0),
-            root: core::sync::atomic::AtomicU64::new(0),
-        }
-    }
-}
-pub(crate) const PT_FREE_NEW: PtFreeEntry = PtFreeEntry::new();
-pub static PT_FREE_RING: [PtFreeEntry; 4096] = [PT_FREE_NEW; 4096];
-pub static PT_FREE_CURSOR: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-pub static PT_STAMP_RING: [PtFreeEntry; 4096] = [PT_FREE_NEW; 4096];
-pub static PT_STAMP_CURSOR: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
 
-// FORENSIC (fake-OOM family): fork-mm registry — every AddressSpace::fork
-// records its fresh root. When a registered root's ledger stamp is taken,
-// the taker is compared against the registered owner: a free by any other
-// context while the owner task is still alive is the EARLY-TEARDOWN
-// witness (the seed of the stale-tree corruption family).
-pub struct ForkRootReg {
-    pub root: core::sync::atomic::AtomicU64,
-    pub owner: core::sync::atomic::AtomicU32,
-}
-impl ForkRootReg {
-    pub(crate) const fn new() -> Self {
-        Self {
-            root: core::sync::atomic::AtomicU64::new(0),
-            owner: core::sync::atomic::AtomicU32::new(0),
-        }
-    }
-}
-pub(crate) const FORK_ROOT_NEW: ForkRootReg = ForkRootReg::new();
-pub static FORK_ROOTS: [ForkRootReg; 256] = [FORK_ROOT_NEW; 256];
-pub static FORK_ROOT_CURSOR: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-pub fn register_fork_root(root_ppn: u64, owner_pid: u32) {
-    let idx = FORK_ROOT_CURSOR.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-        % FORK_ROOTS.len();
-    FORK_ROOTS[idx].root.store(root_ppn, core::sync::atomic::Ordering::Relaxed);
-    FORK_ROOTS[idx].owner.store(owner_pid, core::sync::atomic::Ordering::Relaxed);
-}
 /// Collected into `arch::arch_floor` (INV-ARCH-MMU-INIT-34): the unsafe floor moved there
 /// verbatim; this safe wrapper keeps the original call path.
 pub(crate) 
@@ -419,11 +345,6 @@ impl PtLedger {
         self.live_bit(ppn) as u64
     }
 
-    /// FORENSIC: pid that last successfully freed this ppn's stamp
-    /// (most recent PT_FREE_RING entry naming the ppn; 0 = unknown).
-    pub fn freed_by_peek(&self, ppn: u64) -> u32 {
-        pt_free_ring_prev_free_pid(ppn)
-    }
 
     /// FORENSIC (fake-OOM family): does this frame carry a LIVE table stamp?
     /// Used by the raw-free watchpoint in Zone::free_pages — a raw
@@ -472,45 +393,6 @@ impl PtLedger {
     }
 }
 
-/// FORENSIC: newest PT_FREE_RING entry naming `ppn` — the pid context of its
-/// most recent legitimate free (0 when the frame never freed within the
-/// ring window). Backwards scan from the cursor; the freshest match wins.
-pub(crate) fn pt_free_ring_prev_free_pid(ppn: u64) -> u32 {
-    use core::sync::atomic::Ordering::Relaxed;
-    let cur = PT_FREE_CURSOR.load(Relaxed);
-    for k in 0..PT_FREE_RING.len() {
-        let idx = (cur + PT_FREE_RING.len() - 1 - k) % PT_FREE_RING.len();
-        if PT_FREE_RING[idx].ppn.load(Relaxed) == ppn {
-            return PT_FREE_RING[idx].pid.load(Relaxed) as u32;
-        }
-    }
-    0
-}
-
-pub struct FutEntry {
-    pub root: core::sync::atomic::AtomicU64,
-    pub pid: core::sync::atomic::AtomicU64,
-}
-impl FutEntry {
-    pub(crate) const fn new() -> Self {
-        Self {
-            root: core::sync::atomic::AtomicU64::new(0),
-            pid: core::sync::atomic::AtomicU64::new(0),
-        }
-    }
-}
-pub(crate) const FUT_NEW: FutEntry = FutEntry::new();
-pub static FUT_RING: [FutEntry; 1024] = [FUT_NEW; 1024];
-pub static FUT_RING_CURSOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-/// Global cap on "REPEAT teardown" forensic reports. Even with a
-/// 1024-entry ring, high fork-churn tests (epoll-ltp: 13824 fork/exit
-/// protected regions) recycle root ppns within the ring window
-/// constantly — every benign teardown can match a stale entry and print,
-/// flooding the serial console (10k+ lines per test) and drowning every
-/// other diagnostic. The first handful of reports carry the forensic
-/// value; the rest are duplicates.
-pub static FUT_REPEAT_REPORTS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
 
 /// Free all page tables and user data pages used by a user address space
 ///
@@ -542,42 +424,6 @@ pub(crate) fn is_framebuffer_frame(phys: u64) -> bool {
     crate::mm::page_alloc::is_foreign_user_frame(phys as usize)
 }
 
-// FORENSIC: PTE-install ledger — every user PTE installation records
-// (root, va, ppn). At a crash we replay which roots EVER mapped the
-// victim's frame: an alias installed without a matching allocation.
-pub struct PteInstall {
-    pub root: core::sync::atomic::AtomicU64,
-    pub va: core::sync::atomic::AtomicU64,
-    pub ppn: core::sync::atomic::AtomicU64,
-}
-impl PteInstall {
-    pub(crate) const fn new() -> Self {
-        Self {
-            root: core::sync::atomic::AtomicU64::new(0),
-            va: core::sync::atomic::AtomicU64::new(0),
-            ppn: core::sync::atomic::AtomicU64::new(0),
-        }
-    }
-}
-pub(crate) const PTEI_NEW: PteInstall = PteInstall::new();
-pub static PTEI_RING: [PteInstall; 65536] = [PTEI_NEW; 65536];
-pub static PTEI_CUR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-#[inline]
-pub fn pte_install_log(root_ppn: u64, va: u64, ppn: u64) {
-    use core::sync::atomic::Ordering::Relaxed;
-    // Hot path (every user PTE install — a fork copies hundreds of them):
-    // the ring writes are forensic-only (fake-OOM PTE-alias hunt) and cost
-    // 4 emulated atomics per copied PTE under TCG. Behind the
-    // rux:mmforensics (retired dfx=mmforensics) runtime switch — LTP fork_procs lost seconds per
-    // 1000 fork+exit cycles to this logging.
-    if !crate::trace::EVENT_MMFORENSICS.armed() {
-        return;
-    }
-    let i = PTEI_CUR.fetch_add(1, Relaxed) % PTEI_RING.len();
-    PTEI_RING[i].root.store(root_ppn, Relaxed);
-    PTEI_RING[i].va.store(va, Relaxed);
-    PTEI_RING[i].ppn.store(ppn, Relaxed);
-}
 
 // ==================== SIGILL foreign-free adjudication (gnome-sigill) ====================
 
@@ -665,46 +511,6 @@ pub fn free_user_page_tables(
 ) {
     use crate::mm::{page_desc, phys_to_pfn, phys_valid, page_desc::PageFlag, free_pages};
     crate::debug::memwatch::FUT_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    // Double-teardown detector: the same root walked twice means two
-    // MmStructs ended up owning one page-table tree — the second walk
-    // chases recycled frames full of foreign data (the corruption family
-    // behind do_wait children-list panics). Ring is small; a hit here is
-    // not proof for old trees, but a fresh repeat IS.
-    // Every exit pays a 1024-entry linear scan for it — behind the
-    // rux:mmforensics (retired dfx=mmforensics) runtime switch (see pte_install_log).
-    if crate::trace::EVENT_MMFORENSICS.armed() {
-        use core::sync::atomic::Ordering::Relaxed;
-        for k in 0..FUT_RING.len() {
-            if FUT_RING[k].root.load(Relaxed) == root_ppn && root_ppn != 0 {
-                if FUT_REPEAT_REPORTS.fetch_add(1, Relaxed) < 8 {
-                    crate::pr_err!(
-                        "FUT: REPEAT teardown of root ppn={:#x} (ring[{}], prev pid={}, now pid={})",
-                        root_ppn, k,
-                        FUT_RING[k].pid.load(Relaxed),
-                        crate::sched::get_current_pid()
-                    );
-                    // dfx-migrate: the double-teardown hit also records
-                    // into the unified framework (rux:mmforensics
-                    // kind=FUT_REPEAT; b packs prev<<32|now pid).
-                    crate::trace::trace_mmforensics(
-                        0,
-                        root_ppn,
-                        (FUT_RING[k].pid.load(Relaxed) << 32)
-                            | crate::sched::get_current_pid() as u64,
-                        crate::sched::get_current_pid() as u32,
-                    );
-                }
-                // Consume the matched entry even past the report cap —
-                // leaving it makes every later teardown of a recycled
-                // root ppn re-match the same stale slot.
-                FUT_RING[k].root.store(0, Relaxed);
-                break;
-            }
-        }
-        let idx = FUT_RING_CURSOR.fetch_add(1, Relaxed) % FUT_RING.len();
-        FUT_RING[idx].root.store(root_ppn, Relaxed);
-        FUT_RING[idx].pid.store(crate::sched::get_current_pid() as u64, Relaxed);
-    }
     // FORENSIC (fake-OOM family): stale-tree census. Every intermediate
     // table frame this walk reaches must carry a LIVE ledger stamp (its
     // allocation incarnation). A missing stamp means the frame was freed
@@ -907,66 +713,9 @@ pub fn free_user_page_tables(
             }
             // Root-slot forensics: who freed THIS root's ledger stamp last?
             crate::pr_err!(
-                "  FUT-STALE: root slot peek={:#x} last-freed-by pid={}",
+                "  FUT-STALE: root slot peek={:#x}",
                 PT_LEDGER.peek(root_ppn),
-                PT_LEDGER.freed_by_peek(root_ppn)
             );
-            // Replay of the stamp/free rings: search them for the FIRST few
-            // stale ppns (+ the root) and print every recorded incarnation.
-            use core::sync::atomic::Ordering::Relaxed;
-            let mut probes = [0u64; 4];
-            let mut nprobes = 0usize;
-            for i in 0..stale_count.min(stale_tables.len()) {
-                if nprobes == probes.len() { break; }
-                probes[nprobes] = stale_tables[i].3;
-                nprobes += 1;
-            }
-            let scur = PT_STAMP_CURSOR.load(Relaxed);
-            for k in 0..PT_STAMP_RING.len() {
-                let idx = (scur + PT_STAMP_RING.len() - 1 - k) % PT_STAMP_RING.len();
-                let ppn = PT_STAMP_RING[idx].ppn.load(Relaxed);
-                if ppn == 0 {
-                    continue;
-                }
-                if probes.iter().any(|&p| p == ppn) || ppn == root_ppn {
-                    crate::pr_err!(
-                        "  PT-HIST stamp[{}]: ppn={:#x} by pid={} (age {})",
-                        idx, ppn, PT_STAMP_RING[idx].pid.load(Relaxed), k
-                    );
-                }
-            }
-            let fcur = PT_FREE_CURSOR.load(Relaxed);
-            for k in 0..PT_FREE_RING.len() {
-                let idx = (fcur + PT_FREE_RING.len() - 1 - k) % PT_FREE_RING.len();
-                let ppn = PT_FREE_RING[idx].ppn.load(Relaxed);
-                if ppn == 0 {
-                    continue;
-                }
-                if probes.iter().any(|&p| p == ppn) || ppn == root_ppn {
-                    crate::pr_err!(
-                        "  PT-HIST free[{}]: ppn={:#x} by pid={} site={} (age {})",
-                        idx, ppn,
-                        PT_FREE_RING[idx].pid.load(Relaxed),
-                        PT_FREE_RING[idx].site.load(Relaxed) as u8 as char,
-                        k
-                    );
-                }
-            }
-            // Recent teardown history — with a 1024-entry ring this reaches
-            // back past a full repro round; entries naming THIS root are the
-            // early teardown(s).
-            let cur = FUT_RING_CURSOR.load(core::sync::atomic::Ordering::Relaxed);
-            for k in 0..FUT_RING.len() {
-                let idx = (cur + FUT_RING.len() - 1 - k) % FUT_RING.len();
-                let r = FUT_RING[idx].root.load(core::sync::atomic::Ordering::Relaxed);
-                let p = FUT_RING[idx].pid.load(core::sync::atomic::Ordering::Relaxed);
-                if r == root_ppn {
-                    crate::pr_err!(
-                        "  FUT-HIST: root={:#x} torn down in pid={} context (age {})",
-                        r, p, k
-                    );
-                }
-            }
         }
     }
 

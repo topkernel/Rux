@@ -5317,62 +5317,6 @@ pub mod riscv64 {
                                                 unsafe { (*page).refcount() },
                                                 unsafe { (*page).mapcount() });
                                         }
-                                        // PTE-install replay: which roots EVER mapped this ppn.
-                                        {
-                                            use core::sync::atomic::Ordering::Relaxed;
-                                            use crate::arch::mm::mmu_init::{PTEI_RING, PTEI_CUR};
-                                            let my_root = addr_space.pgd() as u64;
-                                            let mut n = 0;
-                                            for i in 0..PTEI_RING.len() {
-                                                let e = &PTEI_RING[i];
-                                                if e.ppn.load(Relaxed) == ppn as u64 {
-                                                    let r = e.root.load(Relaxed);
-                                                    let v = e.va.load(Relaxed);
-                                                    if n < 6 {
-                                                        crate::pr_err!(
-                                                            "  PTEI: ppn={:#x} root={:#x}{} va={:#x}",
-                                                            ppn, r,
-                                                            if r == my_root { " (SELF)" } else { " ALIEN!" },
-                                                            v
-                                                        );
-                                                    }
-                                                    n += 1;
-                                                }
-                                            }
-                                            crate::pr_err!("  PTEI total installs of ppn={:#x}: {}", ppn, n);
-                                        }
-                                        // Zone-ledger replay: alloc/free history of this ppn.
-                                        {
-                                            use core::sync::atomic::Ordering::Relaxed;
-                                            use crate::mm::zone::{ZTRACE_ALLOC, ZALLOC_CUR, ZTRACE_FREE, ZFREE_CUR};
-                                            let covers = |entry: u64| -> bool {
-                                                let b = entry >> 4;
-                                                let o = (entry & 0xF) as u64;
-                                                (ppn as u64) >= b && (ppn as u64) < b + (1u64 << o)
-                                            };
-                                            let mut na = 0; let mut nf = 0;
-                                            let mut fa: [u64; 6] = [0; 6];
-                                            let mut ff: [u64; 6] = [0; 6];
-                                            for i in 0..ZTRACE_ALLOC.len() {
-                                                let e = ZTRACE_ALLOC[i].load(Relaxed);
-                                                if e != 0 && covers(e) {
-                                                    if na < 6 { fa[na] = i as u64; }
-                                                    na += 1;
-                                                }
-                                            }
-                                            for i in 0..ZTRACE_FREE.len() {
-                                                let e = ZTRACE_FREE[i].load(Relaxed);
-                                                if e != 0 && covers(e) {
-                                                    if nf < 6 { ff[nf] = i as u64; }
-                                                    nf += 1;
-                                                }
-                                            }
-                                            crate::pr_err!(
-                                                "  ZLEDGER ppn={:#x}: allocs={}@{:?} frees={}@{:?} (cursors a={}/f={})",
-                                                ppn, na, fa, nf, ff,
-                                                ZALLOC_CUR.load(Relaxed), ZFREE_CUR.load(Relaxed)
-                                            );
-                                        }
                                         // PTE-rewrite discriminator: the victim's OWN exec
                                         // recorded its stack phys base — compare with the
                                         // currently-walked stack ppn.
@@ -5452,29 +5396,6 @@ pub mod riscv64 {
                                         }
                                         None => crate::pr_err!("  GPROBE {:#x} UNMAPPED", probe),
                                     }
-                                }
-                            }
-                            // GOT-page PTE history: if relocation results live on a
-                            // different ppn than the crash-time PTE, a post-relocation
-                            // page replacement reset the file-initial contents.
-                            {
-                                use crate::arch::mm::mm_ops::PageTableWalker;
-                                if let Some((gppn, _)) =  PageTableWalker::walk(addr_space.pgd() as u64, 0x17208)  {
-                                    use core::sync::atomic::Ordering::Relaxed;
-                                    use crate::arch::mm::mmu_init::{PTEI_RING, PTEI_CUR};
-                                    let mut n = 0;
-                                    for i in 0..PTEI_RING.len() {
-                                        let e = &PTEI_RING[i];
-                                        if e.ppn.load(Relaxed) == gppn as u64 {
-                                            if n < 6 {
-                                                crate::pr_err!("  GOTPTE ppn={:#x} root={:#x} va={:#x}",
-                                                    gppn, e.root.load(Relaxed), e.va.load(Relaxed));
-                                            }
-                                            n += 1;
-                                        }
-                                    }
-                                    crate::pr_err!("  GOTPTE installs of ppn={:#x}: {} (cursor={})",
-                                        gppn, n, PTEI_CUR.load(Relaxed));
                                 }
                             }
                             // Replay this pid's full mmap history from the ring.
@@ -6315,11 +6236,6 @@ pub mod riscv64 {
                             };
 
                             child_table0_ref.set(vpn0, new_pte);
-                            crate::arch::mm::mmu_init::pte_install_log(
-                                child_root_ppn,
-                                (vpn2 << 30) as u64 | ((vpn1 as u64) << 21) | ((vpn0 as u64) << 12),
-                                new_pte.ppn(),
-                            );
                         }
                     }
                 }
@@ -7839,7 +7755,6 @@ pub mod riscv64 {
                 let pte_bits: u64 = (ppn << 10) | flags;
 
                 table0_ref.set(vpn0, PageTableEntry::from_bits(pte_bits));
-                pte_install_log(root_ppn, virt_addr, ppn);
                 true
             }
 
@@ -8068,57 +7983,12 @@ pub mod riscv64 {
 
                     use core::sync::atomic::Ordering::Relaxed;
                     if self.set_live_bit(ppn, false) {
-                        // FORENSIC (fake-OOM family): ring of successful table frees —
-                        // at a stale-tree event this names who freed each frame and from
-                        // which teardown site ('r'=root, '0'=l0, '1'=l1).
-                        {
-                            let idx = PT_FREE_CURSOR.fetch_add(1, Relaxed) % PT_FREE_RING.len();
-                            PT_FREE_RING[idx].ppn.store(ppn, Relaxed);
-                            PT_FREE_RING[idx].pid.store(pid, Relaxed);
-                            PT_FREE_RING[idx].site.store(site.as_bytes()[0] as u64, Relaxed);
-                            let root = if crate::trace::EVENT_MMFORENSICS.armed() {
-                                crate::sched::current()
-                                    .and_then(|t| t.address_space().map(|mm| mm.root_ppn()))
-                                    .unwrap_or(0)
-                            } else {
-                                0
-                            };
-                            PT_FREE_RING[idx].root.store(root, Relaxed);
-                        }
-                        // EARLY-TEARDOWN WITNESS: a registered fork-mm root is being
-                        // freed. If the freeing context is NOT the registered owner and
-                        // the owner task is still alive, another mm shared this root (or
-                        // the tree was torn down out from under its live owner).
-                        // The registry entry is CONSUMED on the first root free of this
-                        // frame — the frame returns to the allocator and its next
-                        // incarnation as a fork root gets a fresh registration; a stale
-                        // entry turns every recycled root into a false-positive witness.
-                        if site == "root" {
-                            for k in 0..FORK_ROOTS.len() {
-                                let r = FORK_ROOTS[k].root.load(Relaxed);
-                                if r == ppn && r != 0 {
-                                    let owner = FORK_ROOTS[k].owner.load(Relaxed);
-                                    if owner != pid && task_pid_alive(owner) {
-                                        static EARLY_REPORTS: core::sync::atomic::AtomicUsize =
-                                            core::sync::atomic::AtomicUsize::new(0);
-                                        if EARLY_REPORTS.fetch_add(1, Relaxed) < 8 {
-                                            crate::pr_debug!(
-                                                "EARLY-ROOT-FREE root={:#x} owner pid={} ALIVE, freed in pid={} context",
-                                                ppn, owner, pid
-                                            );
-                                        }
-                                    }
-                                    FORK_ROOTS[k].root.store(0, Relaxed);
-                                    break;
-                                }
-                            }
-                        }
                         return true;
                     }
                     if self.reported.fetch_add(1, Relaxed) < 8 {
                         crate::pr_err!(
-                            "PTLEDGER: DOUBLE-FREE ppn={:#x} at {} by pid={} REFUSED (prev-free pid={}, boot={})",
-                            ppn, site, pid, pt_free_ring_prev_free_pid(ppn), self.is_boot(ppn)
+                            "PTLEDGER: DOUBLE-FREE ppn={:#x} at {} by pid={} REFUSED (boot={})",
+                            ppn, site, pid, self.is_boot(ppn)
                         );
                         // FORENSIC (fake-OOM family): the frame's live descriptor state
                         // distinguishes "freed earlier, still on freelist" (OnFreelist,
@@ -8144,15 +8014,6 @@ pub mod riscv64 {
                                     "  PTLEDGER: frame state refcount={} on_freelist={} lru={} anon={}",
                                     rc, linked, lru, anon
                                 );
-                            }
-                        }
-                        let cur = FUT_RING_CURSOR.load(core::sync::atomic::Ordering::Relaxed);
-                        for k in 0..32 {
-                            let idx = (cur + FUT_RING.len() - 1 - k) % FUT_RING.len();
-                            let r = FUT_RING[idx].root.load(core::sync::atomic::Ordering::Relaxed);
-                            let p = FUT_RING[idx].pid.load(core::sync::atomic::Ordering::Relaxed);
-                            if r != 0 {
-                                crate::pr_err!("  FUT ring[{}] root={:#x} pid={}", idx, r, p);
                             }
                         }
                     }
@@ -18165,7 +18026,6 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                     }
                 }
                 table1_ref.set(vpn1, PageTableEntry::from_bits(pte_bits));
-                pte_install_log(root_ppn, virt_addr, ppn);
                 true
             }
 
@@ -18192,50 +18052,12 @@ irq_exit_maybe_preempt_kernel(regs_ref);
 
                     use core::sync::atomic::Ordering::Relaxed;
                     if self.set_live_bit(ppn, false) {
-                        // FORENSIC: ring of successful table frees — at a stale-tree
-                        // event this names who freed each frame and from which
-                        // teardown site ('r'=root, '0'=PT, '1'=PMD, '2'=PUD).
-                        {
-                            let idx = PT_FREE_CURSOR.fetch_add(1, Relaxed) % PT_FREE_RING.len();
-                            PT_FREE_RING[idx].ppn.store(ppn, Relaxed);
-                            PT_FREE_RING[idx].pid.store(pid, Relaxed);
-                            PT_FREE_RING[idx].site.store(site.as_bytes()[0] as u64, Relaxed);
-                            PT_FREE_RING[idx].root.store(root_ppn, Relaxed);
-                        }
-                        // EARLY-TEARDOWN WITNESS: a registered fork-mm root is being
-                        // freed. If the freeing context is NOT the registered owner and
-                        // the owner task is still alive, another mm shared this root.
-                        // The registry entry is CONSUMED on the first root free of this
-                        // frame — the frame returns to the allocator and its next
-                        // incarnation as a fork root gets a fresh registration;
-                        // leaving the stale entry made every recycled root a
-                        // false-positive witness (exitwalk probe, seconds in).
-                        if site == "root" {
-                            for k in 0..FORK_ROOTS.len() {
-                                let r = FORK_ROOTS[k].root_ppn.load(Relaxed);
-                                if r == ppn && r != 0 {
-                                    let owner = FORK_ROOTS[k].owner_pid.load(Relaxed);
-                                    if owner != pid && task_pid_alive(owner) {
-                                        static EARLY_REPORTS: AtomicUsize = AtomicUsize::new(0);
-                                        if EARLY_REPORTS.fetch_add(1, Relaxed) < 8 {
-                                            crate::pr_debug!(
-                                                "EARLY-ROOT-FREE root={:#x} owner pid={} ALIVE, freed in pid={} context",
-                                                ppn, owner, pid
-                                            );
-                                        }
-                                    }
-                                    FORK_ROOTS[k].root_ppn.store(0, Relaxed);
-                                    break;
-                                }
-                            }
-                        }
                         return true;
                     }
                     if self.reported.fetch_add(1, Relaxed) < 8 {
                         crate::pr_err!(
-                            "PTLEDGER: DOUBLE-FREE ppn={:#x} at {} by pid={} REFUSED (prev-free pid={} root={:#x}, boot={})",
-                            ppn, site, pid, pt_free_ring_prev_free_pid(ppn),
-                            pt_free_ring_prev_free_root(ppn), self.is_boot(ppn)
+                            "PTLEDGER: DOUBLE-FREE ppn={:#x} at {} by pid={} REFUSED (boot={})",
+                            ppn, site, pid,                             self.is_boot(ppn)
                         );
                         // FORENSIC: the frame's live descriptor state distinguishes
                         // "freed earlier, still on freelist" (OnFreelist, refcount 0)
@@ -18261,15 +18083,6 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                                     "  PTLEDGER: frame state refcount={} on_freelist={} lru={} anon={}",
                                     rc, linked, lru, anon
                                 );
-                            }
-                        }
-                        let cur = FUT_RING_CURSOR.load(core::sync::atomic::Ordering::Relaxed);
-                        for k in 0..32 {
-                            let idx = (cur + FUT_RING.len() - 1 - k) % FUT_RING.len();
-                            let r = FUT_RING[idx].root.load(core::sync::atomic::Ordering::Relaxed);
-                            let p = FUT_RING[idx].pid.load(core::sync::atomic::Ordering::Relaxed);
-                            if r != 0 {
-                                crate::pr_err!("  FUT ring[{}] root={:#x} pid={}", idx, r, p);
                             }
                         }
                     }

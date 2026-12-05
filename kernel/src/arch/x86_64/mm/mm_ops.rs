@@ -2638,11 +2638,6 @@ pub fn copy_page_table_cow(
                     if fp_count {
                         crate::debug::forkprof::bump(crate::debug::forkprof::S_COW_PTES, 1);
                     }
-                    pte_install_log(
-                        child_root_ppn,
-                        leaf_va,
-                        new_pte.ppn(),
-                    );
                         }
                         } // (sysmm-2x) end VMA-range-bounded leaf scan window
                     } // else (non-leaf) — end of leaf-table processing

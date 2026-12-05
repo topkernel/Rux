@@ -197,8 +197,6 @@ pub use super::unsafe_edges::get_page_table_virt;
 
 // ==================== PT ledger (dfx instrumentation) ====================
 //
-/// Register a fork root (ledger bookkeeping; stage-2 wiring)
-pub fn register_fork_root(_root_ppn: u64, _owner_pid: u32) {}
 
 /// Free a user address space's page tables (ledger-checked 4-level walk)
 ///

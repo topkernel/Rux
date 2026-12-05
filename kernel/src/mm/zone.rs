@@ -371,8 +371,7 @@ impl Zone {
     ///
     /// BUFW-PARITY (2026-11-18): the per-page body inside the lock also
     /// paid one locked RMW on EACH shared line per page — free_pages,
-    /// free_area[0].nr_free, the ZTRACE_ALLOC ring cursor and the vmstat
-    /// pgalloc counter — plus the full order-scan and a double descriptor
+    /// free_area[0].nr_free and the vmstat pgalloc counter — plus the full order-scan and a double descriptor
     /// init (alloc_from_order stamps refcount/order/next_free, then
     /// alloc_pages_locked's loop re-stamps flags/mapcount/refcount). The
     /// TSC phase probe measured ~188 c/page here (~48k cycles per 1 MiB
@@ -384,25 +383,20 @@ impl Zone {
     /// init stays inside the zone lock). When the order-0 list empties
     /// mid-batch the existing single-page path (alloc_pages_locked(0),
     /// which splits a higher-order block and re-seeds the order-0 list)
-    /// serves the remainder with its original exact accounting; the
-    /// ZTRACE ring cursor is claimed once per batch for the bulk-popped
-    /// segment only, so every entry still names a real page (the ring is
-    /// a best-effort relaxed forensic ledger — see mmforensics).
+    /// serves the remainder with its original exact accounting.
     pub fn alloc_pages_order0_batch(&self, n: usize, out: &mut [usize]) -> usize {
         let _guard = self.lock.lock();
         let want = n.min(out.len());
         let mut got = 0usize;
         let mut bulk = 0usize; // pages served off the zone fast path:
         // list-drain pops + full-shatter hand-outs (free_pages/vmstat/
-        // ZTRACE are claimed once for all of them below).
+        // are claimed once for all of them below).
         let mut drained = 0usize; // subset popped off the order-0 free
         // list (free_area[0].nr_free covers exactly these; shatter
         // hand-outs were counted at nr_free[shard_order], not here).
         let mut leaked = 0usize; // P0-U6: refused two-owner heads — off
         // the list but never handed out; self.free_pages drops by this
-        // too (they are not free anymore), vmstat/ZTRACE do not.
-        let mut bulk_pfns: [usize; 64] = [0; 64]; // ZTRACE entries (capped segments)
-        const BULK_PFNS_MAX: usize = 64;
+        // too (they are not free anymore); vmstat does not.
 
         while got < want {
             // Bulk segment: drain the order-0 free list directly.
@@ -475,9 +469,6 @@ impl Zone {
                     p.set_next_free(FREE_LIST_NULL);
                 }
                 out[got] = head;
-                if bulk < BULK_PFNS_MAX {
-                    bulk_pfns[bulk] = head;
-                }
                 got += 1;
                 bulk += 1;
                 drained += 1;
@@ -569,9 +560,6 @@ impl Zone {
                             p.set_next_free(FREE_LIST_NULL);
                         }
                         out[got + i] = block + i;
-                        if bulk < BULK_PFNS_MAX {
-                            bulk_pfns[bulk] = block + i;
-                        }
                         bulk += 1;
                     }
                     got += n_take;
@@ -600,7 +588,7 @@ impl Zone {
                 }
             }
             // Small remainder: the original per-page path (its
-            // free_pages/nr_free/vmstat/ZTRACE accounting stays per-page
+            // free_pages/nr_free/vmstat accounting stays per-page
             // and exact — the counters below only cover the bulk segment).
             match self.alloc_pages_locked(0) {
                 Some(pfn) => {
@@ -616,12 +604,6 @@ impl Zone {
             self.free_pages.fetch_sub(bulk + leaked, Ordering::Relaxed);
             self.free_area[0].nr_free.fetch_sub(drained, Ordering::Relaxed);
             super::vmstat::note_alloc(self.zone_type, bulk as u64);
-            let claimed = bulk.min(BULK_PFNS_MAX);
-            let base = ZALLOC_CUR.fetch_add(claimed, Ordering::Relaxed);
-            for i in 0..claimed {
-                ZTRACE_ALLOC[(base + i) % ZTRACE_ALLOC.len()]
-                    .store((bulk_pfns[i] as u64) << 4, Ordering::Relaxed);
-            }
         }
         got
     }
@@ -655,9 +637,6 @@ impl Zone {
                     // protection is the member-state check in free_pages()
                     // (an order>0 block is only released when every member
                     // is unreferenced).
-                    // FORENSIC alloc ledger (atomic ring; crash-time replay).
-                    ZTRACE_ALLOC[ZALLOC_CUR.fetch_add(1, Ordering::Relaxed) % ZTRACE_ALLOC.len()]
-                        .store((pfn as u64) << 4 | (order as u64 & 0xF), Ordering::Relaxed);
                     let count = 1usize << order;
                     // /proc/vmstat pgalloc_* counters.
                     super::vmstat::note_alloc(self.zone_type, count as u64);
@@ -776,9 +755,6 @@ impl Zone {
         // /proc/vmstat pgfree counter (the pages really go back to the
         // free lists further down, after the range check).
         super::vmstat::note_free(1u64 << order);
-        // FORENSIC free ledger.
-        ZTRACE_FREE[ZFREE_CUR.fetch_add(1, Ordering::Relaxed) % ZTRACE_FREE.len()]
-            .store((pfn as u64) << 4 | (order as u64 & 0xF), Ordering::Relaxed);
 
         if order > MAX_ORDER {
             return;
@@ -1344,13 +1320,6 @@ pub fn print_zone_info(zone: &Zone) {
     }
 }
 
-// FORENSIC zone alloc/free ledgers for crash-time replay.
-pub static ZTRACE_ALLOC: [core::sync::atomic::AtomicU64; 4096] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 4096];
-pub static ZALLOC_CUR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-pub static ZTRACE_FREE: [core::sync::atomic::AtomicU64; 4096] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 4096];
-pub static ZFREE_CUR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 // FORENSIC (fake-OOM family): rate-limit counters for the seed detectors —
 // SEED-ALLOC-BAD-POP (allocating a block that was live or unlinked) and the
