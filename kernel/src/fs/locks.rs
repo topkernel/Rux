@@ -681,7 +681,25 @@ fn apply_owner_lock(
     // FIRST conflicting lock, and Linux's per-inode lists are ordered by
     // start offset (see find_conflict). Stable sort keeps same-start
     // ties in their existing relative order.
-    table.sort_by(|a, b| (a.key, a.start, a.end).cmp(&(b.key, b.start, b.end)));
+    // In-place insertion pass instead of slice::sort_by: the table is
+    // nearly ordered after a mutation (one new/merged entry, usually
+    // appended at the end), so this is O(n) — and it keeps the
+    // driftsort frame (4,152 B for this RecordLock instantiation) off
+    // the F_SETLK call chain, which overflowed a 16 KiB task stack when
+    // a truncate's lease path ran inside a deep journal chain under a
+    // nested timer tick (OH 12-05, OS_FFRT_2_0 overflow-kill →
+    // abandoned locks → allocator wedge). Insertion sort is stable, so
+    // the same-start tie order is identical to the sort it replaces.
+    for i in 1..table.len() {
+        let mut j = i;
+        while j > 0
+            && (table[j - 1].key, table[j - 1].start, table[j - 1].end)
+                > (table[j].key, table[j].start, table[j].end)
+        {
+            table.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     note_table_len(table);
     removed
 }

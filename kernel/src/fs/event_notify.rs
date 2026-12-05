@@ -385,13 +385,31 @@ pub fn epoll_notify_file(file_id: u64) {
     // distinct instances on one description, far beyond any real load;
     // beyond that, warn once and rely on the direct file-queue wakes.
     const MAX_PASSES: usize = 4;
-    let mut done: [*mut u8; MAX_TARGETS * MAX_PASSES] =
-        [core::ptr::null_mut(); MAX_TARGETS * MAX_PASSES];
+    // Scratch lives in ONE heap box allocated up-front — BEFORE any lock
+    // is taken — instead of on the stack. 1,792 B of arrays in this frame
+    // (on the notify chain under every unix/pipe enqueue and ext4
+    // truncate) overflowed a 16 KiB task stack when a deep truncate path
+    // plus a nested timer tick landed here (OH 12-05, OS_FFRT_2_0
+    // overflow-kill → abandoned locks → wedge). The allocation stays
+    // outside every shard/entries lock, so the AB-BA rule the stack
+    // arrays were chosen for ("no allocation under the shard lock") is
+    // not disturbed: the allocator lock is never taken while a shard
+    // lock is held.
+    fn no_wake(_: *mut u8, _: u64) {}
+    let mut scratch: alloc::boxed::Box<(
+        [*mut u8; MAX_TARGETS * MAX_PASSES],
+        [(*mut u8, WakeFn, PinFn); MAX_TARGETS],
+    )> = alloc::boxed::Box::new((
+        [core::ptr::null_mut(); MAX_TARGETS * MAX_PASSES],
+        [(core::ptr::null_mut(), no_wake, no_registry_pin); MAX_TARGETS],
+    ));
+    let done: &mut [*mut u8; MAX_TARGETS * MAX_PASSES] = &mut scratch.0;
+    let targets: &mut [(*mut u8, WakeFn, PinFn); MAX_TARGETS] = &mut scratch.1;
     let mut n_done = 0usize;
     loop {
-        fn no_wake(_: *mut u8, _: u64) {}
-    let mut targets: [(*mut u8, WakeFn, PinFn); MAX_TARGETS] =
-        [(core::ptr::null_mut(), no_wake, no_registry_pin); MAX_TARGETS];
+        for t in targets.iter_mut() {
+            *t = (core::ptr::null_mut(), no_wake, no_registry_pin);
+        }
         let mut n_targets = 0usize;
         {
             let mut registry = epoll_wake_shard(file_id).lock_irqsave();
