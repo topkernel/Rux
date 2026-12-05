@@ -5613,11 +5613,19 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             use crate::fs::permission::{inode_permission, MAY_READ, MAY_WRITE};
             let accmode = flags & FileFlags::O_ACCMODE;
             let mut mask = 0;
-            if accmode == FileFlags::O_RDONLY || accmode == FileFlags::O_RDWR {
-                mask |= MAY_READ;
-            }
-            if accmode == FileFlags::O_WRONLY || accmode == FileFlags::O_RDWR || o_trunc {
-                mask |= MAY_WRITE;
+            // build_open_flags (fs/open.c): an O_PATH request carries no
+            // access mode — the descriptor names the path, it neither reads
+            // nor writes. procfs's 0200 nodes (/proc/sysrq-trigger) are
+            // therefore openable O_PATH by anyone who may search the
+            // directory; systemd's ProtectKernelTunables table does exactly
+            // that before binding each node read-only.
+            if flags & FileFlags::O_PATH == 0 {
+                if accmode == FileFlags::O_RDONLY || accmode == FileFlags::O_RDWR {
+                    mask |= MAY_READ;
+                }
+                if accmode == FileFlags::O_WRONLY || accmode == FileFlags::O_RDWR || o_trunc {
+                    mask |= MAY_WRITE;
+                }
             }
             if mask != 0 && !inode_permission(&inode, mask) {
                 return Err(errno::Errno::PermissionDenied.as_neg_i32());
@@ -5640,7 +5648,7 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
         // before breaking the lease by force (LTP fcntl33). Write leases
         // conflict with ANY open; read leases with write-mode opens.
         // Directories never carry leases (set_lease rejects them).
-        if inode.mode.is_regular_file() {
+        if inode.mode.is_regular_file() && flags & FileFlags::O_PATH == 0 {
             let writer = flags & FileFlags::O_ACCMODE != FileFlags::O_RDONLY;
             crate::fs::locks::break_lease(&inode, writer)
             .map_err(|e| e.as_neg_i32())?;
@@ -5661,6 +5669,26 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             {
                 return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
             }
+        }
+
+        // do_dentry_open (fs/open.c): an O_PATH descriptor carries the
+        // path and nothing else — no ->open callback, no file ops, no
+        // lease break, and a FIFO is not opened for flow control. procfs's
+        // open callback refused every non-write open of the 0200 node
+        // /proc/sysrq-trigger, and systemd's ProtectKernelTunables= opens
+        // exactly that O_PATH to bind it read-only: each such service's
+        // sandbox child died with 226/NAMESPACE (accounts-daemon,
+        // systemd-timesyncd, systemd-resolved on Ubuntu 24.04).
+        if flags & FileFlags::O_PATH != 0 {
+            let file = Arc::new(File::new(FileFlags::new(flags)));
+            file.set_inode(Arc::clone(&inode));
+            if let Some(d) = opened_dentry.clone() {
+                file.set_dentry(d);
+            }
+            return match get_file_fd_install(Arc::clone(&file)) {
+                Some(fd) => Ok(fd),
+                None => Err(errno::Errno::TooManyOpenFiles.as_neg_i32()),
+            };
         }
 
         // FIFO (P1 mknod/mkfifo): named-pipe open semantics — a blocking
