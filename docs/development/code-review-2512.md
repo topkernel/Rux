@@ -1285,3 +1285,30 @@ Fix candidates (next round, reference order):
 Also captured this boot: ERR-LATCH/ERR-WRITE sock recovery lines
 (ECONNRESET handled — the unix socket reset/recovery working), zero
 corruptor faces, zero strand events through 180+ KB.
+
+## Next-round plan for the aggregate frames (2026-12-05, census-backed)
+
+The two remaining trap/mm/exec monsters are NOT single-array frames:
+do_execve_elf's explicit buffers are [u8;16]/[u8;8] plus heap Vecs,
+and handle_mm_fault's 2,680 B is the compiler's layout of the whole
+fault pipeline's locals. The treatment is function SPLITTING - break
+each giant into noinline stages so one call chain never holds every
+stage's locals (the ext4_file_write_src 5,192 B entry predates this
+note and belongs to the same class). Each split is a perf-gate-domain
+change (fs/mm/net+timer): measure before/after with the in-tree DFX
+tools, same-rig A/B, before merging.
+
+Candidates in census order:
+1. tcp_timer tick 4,312 B - runs in softirq on the interrupted task's
+   stack; a noinline split of manager tick / emit / wake legs takes
+   ~3 KB off EVERY task stack the TCP softirq ever lands on.
+2. do_execve_elf 2,840 B + do_execve 1,192 B - the exec chain
+   (hilog's 56-byte spill sits here).
+3. handle_mm_fault 2,680 B - every nested demand-paging fault.
+4. ext4_file_write_src 5,192 B - the write chain.
+
+Evidence base: run/frames-fix3.dis (post-hog-fix disassembly), the
+oh-v3/v4 boot logs' overflow dumps (56/104/168/824-byte spills across
+toybox/hilog/device_manager/foundation/OS_FFRT chains), and the
+survival data (a process-context kill reaches full boot depth,
+drm=144).
