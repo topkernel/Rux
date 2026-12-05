@@ -964,3 +964,28 @@ therefore landed in the fmt call's own stack state (the argument
 array/index of the PARAM-STALL pr_warn) — one write event, one
 infinite symptom. The next flood occurrence read LIVE via HMP at the
 formatter frame names the poisoned slot precisely.
+
+## Facility gap for the next session: the APIC error vector (ESR) is
+## not implemented — the INIT-face sender cannot self-report
+
+The silent-face boots (register reads failing from the HMP while the
+machine is alive = a vcpu parked in INIT/SIPI-wait) point at a
+corrupted ICR write self-delivering an INIT. The reference's
+standard self-report for exactly this is the APIC error vector — and
+Rux has NONE: no LVT ERR programming, no ESR read, no error vector
+handler anywhere in the tree.
+
+The reference shape is captured (apic.c sysvec_error_interrupt):
+tickle the ESR first (write 0, Pentium erratum 3AP), read APIC_ESR,
+EOI, then "APIC error on CPU%d: %02x" with the decoded
+reason table (Send/Receive CS error, Send/Receive accept error,
+Redirectable IPI, Send illegal vector, Received illegal vector,
+Illegal register address). Wiring plan for this tree: vector 0xE6
+next to the 0xE0-0xE5 APIC family (declare stub_230, extend the
+apic_stubs array, route it next to irq_arm_ipi — a small ESR arm
+with NO stop-capture), program LVT ERR (xAPIC 0x370 / x2APIC 0x83F)
+to the vector in both apic init paths, and print with a rate cap
+(the handler fires only when ESR != 0 — an error storm gets the
+same budget discipline as every other report). Payoff: a corrupted
+ICR write (the INIT-face candidate) fires the ESR on the SENDING
+cpu and the console names it in the reference's own format.
