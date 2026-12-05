@@ -332,7 +332,7 @@ pub fn add_timer_wakeup_hres(expires: u64, expires_time: u64, wake_pid: u32) -> 
         // fresh deadline's set_timer, leaving the deadline unarmed into
         // silence (both cpus idle at login: hres-gate stuck, streak=100
         // on both). irqsave: the tick re-arm fires from hardirq.
-        let arm_guard = crate::drivers::intc::apic::hres_arm_lock();
+        let arm_guard = nohz::hres_arm_lock();
         let cpu = crate::arch::cpu_id() as usize;
         let armed = crate::drivers::intc::apic::last_arm_deadline(cpu);
         if armed == 0 || expires_time < armed {

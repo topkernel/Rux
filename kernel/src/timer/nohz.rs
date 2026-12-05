@@ -29,6 +29,24 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+/// The clock-event reprogram serialization (the hres-gate race fix,
+/// 2026-12-05): the add-path reprogram (timer.rs) and the nohz
+/// idle-enter/tick re-arms below take this ONE irqsave lock around
+/// their decision+write pairs — unsynchronized, the idle enter could
+/// reprogram or cancel the one-shot device from a stale view right
+/// after a fresh deadline's set_timer, leaving the deadline unarmed
+/// into silence (the post-login hres-gate freeze on x86_64, both cpus
+/// at streak=100). irqsave: the tick re-arm fires from hardirq.
+///
+/// The lock lives in the timer layer, not the clock-event driver: the
+/// three call sites below are generic code, and the reprogram decision
+/// is the timer subsystem's on every arch.
+pub fn hres_arm_lock() -> crate::sync::spinlock::SpinlockIrqGuard<'static, ()> {
+    static LOCK: crate::sync::spinlock::Spinlock<()> = crate::sync::spinlock::Spinlock::new(());
+    LOCK.lock_irqsave()
+}
+
+
 /// KTIME_MAX — "no event / disarm to the device maximum".
 pub const KTIME_MAX: u64 = u64::MAX;
 
@@ -316,11 +334,11 @@ fn tick_nohz_stop_tick(cpu: usize, expires: u64) {
     if tick == KTIME_MAX {
         // "If the expiration time == KTIME_MAX, then we simply stop the
         // tick timer." The one-shot arm clamps to the device maximum.
-        let _g = crate::drivers::intc::apic::hres_arm_lock();
+        let _g = hres_arm_lock();
         crate::drivers::timer::set_timer(KTIME_MAX);
         return;
     }
-    let _g = crate::drivers::intc::apic::hres_arm_lock();
+    let _g = hres_arm_lock();
     crate::drivers::timer::set_timer(tick);
 }
 
@@ -347,7 +365,7 @@ fn tick_nohz_restart_sched_tick(cpu: usize, now: u64, grid: u64) {
     // tick_nohz_restart(): tick_do_update_jiffies64(now) — Rux's jiffies
     // advance from the timebase in the handler; arm the next grid tick.
     let deadline = (now / grid + 1) * grid;
-    let _g = crate::drivers::intc::apic::hres_arm_lock();
+    let _g = hres_arm_lock();
     crate::drivers::timer::set_timer(deadline);
 }
 
@@ -486,7 +504,7 @@ pub fn tick_nohz_rearm_local() {
         tick_nohz_restart_sched_tick(cpu, now, grid);
     } else {
         // Not stopped and cannot stop: the plain grid-glue arm.
-        let _g = crate::drivers::intc::apic::hres_arm_lock();
+        let _g = hres_arm_lock();
         let deadline = (now / grid + 1) * grid;
         let hres = crate::timer::hres_next_deadline();
         let deadline = if hres < deadline { hres.max(now + 1) } else { deadline };
