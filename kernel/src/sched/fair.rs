@@ -2161,6 +2161,57 @@ impl CfsRunQueue {
             if crate::trace::EVENT_SCHEDTRACE.armed() {
                 note_pick_skip(task, skip_reason as u8);
             }
+            // STRAND-PANIC (2026-12-05, the ubx22a conviction): a candidate
+            // whose full shape reads {RUNNING, on_cpu=0, claim=-1, pk=LIVE,
+            // named by no slot, no SWITCHING_OUT, not owner-live} refused
+            // by the pick is the strand the 119th capture defined — on no
+            // timeline, no wake can ever run it (the caller-side filter
+            // drops wakes of RUNNING targets as redundant), and the box
+            // deadlocks around init (ubx22a: pid=1 itself, the unit phase,
+            // every CPU's pick refusing it forever). Under this GRQ hold
+            // the shape cannot be transient. Confirm over 2 jiffies (one
+            // refused pass recorded a tick ago) so a first-pass glimpse of
+            // a moving task does not fire it, then panic with the
+            // pick-switch ledger — the creation interleaving is the
+            // producer.
+            {
+                use crate::config::MAX_CPUS;
+                let ts = crate::sched::edges::task_shared(task);
+                let st_r = ts.state();
+                let whole_r = crate::sched::edges::task_ownership_qword(task);
+                let oncpu_r = (whole_r & 0xFF) != 0;
+                let claim_r = (whole_r >> 32) as i32;
+                let pk_r = ts.pick_state();
+                if st_r == crate::process::task::TaskState::new(crate::process::task::TaskState::RUNNING)
+                    && !oncpu_r
+                    && claim_r == -1
+                    && pk_r == crate::process::task::PICK_LIVE
+                    && !crate::sched::sched::pick_owner_live(task)
+                    && !crate::sched::sched::task_is_mid_switch_out(task)
+                {
+                    let ledger = crate::sched::sched::psledger_peek(task);
+                    let phase = crate::sched::sched::pick_trace_peek(task);
+                    let mut slot_words: [(u64, u64, u64); MAX_CPUS] = [(0, 0, 0); MAX_CPUS];
+                    for c in 0..MAX_CPUS {
+                        slot_words[c] = (
+                            crate::sched::sched::cpu_state(c).current as u64,
+                            crate::sched::sched::SLOT_WRITER[c].load(Ordering::Relaxed) as u64,
+                            crate::sched::sched::SWITCHING_OUT[c].load(Ordering::Acquire) as u64,
+                        );
+                    }
+                    panic!(
+                        "PICK-STRAND-LIVE: RUNNING pid={} is refused by every pick while owned by nobody (strand) why={} qword=oncpu={} claim={} pk={} psledger={:?} pick_phase={:?} slots={:?}",
+                        ts.pid(),
+                        skip_reason,
+                        oncpu_r,
+                        claim_r,
+                        pk_r,
+                        ledger,
+                        phase,
+                        slot_words,
+                    );
+                }
+            }
             // 63rd (strand-wall hunt): decision-time refusal evidence,
             // PERSISTENT on the task (the 61st's SKIP_HIST slots were
             // stolen by churn) and armed on the fuxstuck census boots
