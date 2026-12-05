@@ -2568,7 +2568,9 @@ impl Task {
                 // stack (__switch_to loads thread.sp into sp) — the observed
                 // trap-with-sp-on-heap-address full-system wedge. The locked
                 // re-check refuses ZOMBIE/DEAD/RUNNING.
-                if !crate::sched::wake_up_enqueue_opt(task, bucket) {
+                let (wake_enqueued, wake_verdict) =
+                    crate::sched::wake_up_enqueue_opt(task, bucket);
+                if !wake_enqueued {
                     // W2 (sc78): a SLEEPING target's enqueue+heal both
                     // refused — per the R39/R41/R42 design this is
                     // unreachable, yet the binder ring proves replies sit
@@ -2590,17 +2592,19 @@ impl Task {
                     // is RUNNING-but-not-yet-executing and flips on_cpu
                     // between the gate and the marshal.)
                     // The verdict is the one wake_up_enqueue_opt made
-                    // UNDER the GRQ hold (WAKE_LOCKED_SLEEPING), never a
-                    // fresh state load: the lock is released by now and
-                    // the target is free to run and park again in between
-                    // (ubx151: rcu_sched read RUNNING under the lock — the
-                    // reference's state-mismatch drop, the enqueue funnel
-                    // refused nothing — and INTERRUPTIBLE again at the
-                    // old unlocked re-read microseconds later).
-                    if crate::sched::sched::wake_locked_verdict()
-                        & crate::sched::sched::WAKE_V_SLEEPING
-                        != 0
-                    {
+                    // UNDER the GRQ hold — carried in its return value,
+                    // never a fresh state load and never a per-CPU slot:
+                    // the lock is released by now and the target is free
+                    // to run and park again in between (ubx151: rcu_sched
+                    // read RUNNING under the lock — the reference's
+                    // state-mismatch drop, the enqueue funnel refused
+                    // nothing — and INTERRUPTIBLE again at the old
+                    // unlocked re-read microseconds later). With the slot,
+                    // an interrupt's own wake between the funnel's irq
+                    // restore and the read handed its SLEEPING verdict to
+                    // this benign refusal (OH boot 2026-12-05, pid 9054
+                    // RUNNING and queued: the state-mismatch drop).
+                    if wake_verdict & crate::sched::sched::WAKE_V_SLEEPING != 0 {
                         // NO-HEAL (2026-12-04): the W2 branch used to
                         // retry the enqueue ONCE ("transient guard
                         // window") and, when the retry also refused,
@@ -2810,7 +2814,7 @@ impl Task {
                     // sleep_wakeup suite hit it deterministically once
                     // the first wake's enqueue had been picked+dequeued
                     // elsewhere, leaving the heal as the only arm.
-                    if crate::sched::wake_up_enqueue_opt(task, bucket) {
+                    if crate::sched::wake_up_enqueue_opt(task, bucket).0 {
                         // Linked again — nudge its last CPU so it is
                         // picked promptly instead of waiting for the
                         // next idle tick.

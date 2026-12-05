@@ -4826,20 +4826,28 @@ fn requeue_prev_locked(grq: &mut GlobalRunQueue, prev: &mut Task) {
 pub static ENQ_REFUSAL: [core::sync::atomic::AtomicU64; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
 
-/// Encode a refusal: (site << 32) | (payload & 0xffffffff).
-/// What the last `wake_up_enqueue_opt` saw UNDER the GRQ hold, per CPU:
-/// 1 = the target was sleeping/stopped when the locked re-read was made
-/// (so a `false` return is a real refused wake), 0 = it was not (the
-/// reference's ttwu state-mismatch drop — the caller's unlocked filter
-/// raced the target's own wake/run/re-park), u64::MAX = not yet written.
+/// What `wake_up_enqueue_opt` saw UNDER the GRQ hold, returned with its
+/// result (the second tuple element):
+/// bit [`WAKE_V_SLEEPING`] = the target was sleeping/stopped when the
+/// locked re-read was made (so a `false` return is a real refused wake);
+/// 0 = it was not (the reference's ttwu state-mismatch drop — the
+/// caller's unlocked filter raced the target's own wake/run/re-park).
 /// The wake path's lost-wake assertion must read THIS, not a fresh
 /// unlocked state load: between the locked drop and the caller's re-read
 /// the target is free to run and park again (ubx151: rcu_sched found
 /// RUNNING under the lock, INTERRUPTIBLE by the caller's unlocked read,
 /// enq_refusal=0 — the enqueue funnel refused nothing).
-pub static WAKE_LOCKED_SLEEPING: [core::sync::atomic::AtomicU64; MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; MAX_CPUS];
-
+///
+/// It travels in the return value, not through a per-CPU slot: the slot
+/// was written by every funnel call on the CPU, and a task-context wake
+/// runs with interrupts enabled once the funnel has dropped the GRQ —
+/// an interrupt's own wake between that irq restore and the caller's
+/// read replaced a benign `false` (target already RUNNING) with the
+/// interrupt's SLEEPING verdict, and the caller's W2 assertion panicked
+/// on it (OH boot, 2026-12-05: "W2-ENQ-REFUSED-SLEEPING ... state=0x0
+/// on_rq=true" — a RUNNING, queued target is the state-mismatch drop,
+/// not a refused wake).
+///
 /// verdict bit: the target was sleeping/stopped at the locked read.
 pub const WAKE_V_SLEEPING: u64 = 1;
 /// verdict bit: at the locked read the target carried on_cpu AND a CPU
@@ -4847,28 +4855,6 @@ pub const WAKE_V_SLEEPING: u64 = 1;
 /// and never completed the switch-out). Read under the same hold as the
 /// sleeping bit, so the two describe one instant.
 pub const WAKE_V_SLOT_BACKED: u64 = 2;
-
-#[inline]
-fn wake_locked_verdict_set(sleeping: bool) {
-    WAKE_LOCKED_SLEEPING[crate::arch::cpu_id() as usize].store(
-        sleeping as u64,
-        core::sync::atomic::Ordering::Relaxed,
-    );
-}
-
-#[inline]
-fn wake_locked_verdict_or(extra: u64) {
-    WAKE_LOCKED_SLEEPING[crate::arch::cpu_id() as usize].fetch_or(
-        extra,
-        core::sync::atomic::Ordering::Relaxed,
-    );
-}
-
-/// The locked verdict of the most recent `wake_up_enqueue_opt` on this CPU.
-#[inline]
-pub fn wake_locked_verdict() -> u64 {
-    WAKE_LOCKED_SLEEPING[crate::arch::cpu_id() as usize].load(core::sync::atomic::Ordering::Relaxed)
-}
 
 /// Encode a refusal: (site << 32) | (payload & 0xffffffff).
 #[inline]
@@ -5293,7 +5279,7 @@ pub fn steer_task_cpu(task: *mut Task, target: i32) {
 ///     set_state(RUNNING)).
 /// Returns true if the task was transitioned and enqueued.
 pub fn wake_up_enqueue(task: *mut Task) -> bool {
-    wake_up_enqueue_opt(task, None)
+    wake_up_enqueue_opt(task, None).0
 }
 
 
@@ -5311,21 +5297,22 @@ pub fn wake_up_enqueue_nested<'a>(
     task: *mut Task,
     proof: &crate::sync::lockkey::NestProof<'a, crate::sync::lockkey::FutexBucketKey>,
 ) -> bool {
-    wake_up_enqueue_opt(task, Some(proof))
+    wake_up_enqueue_opt(task, Some(proof)).0
 }
 
 /// Shared body of the wake-up enqueue entry points. `nested` selects
 /// the proof-checked GRQ acquire (one predictable branch; the proof
 /// itself is zero-sized). Public for `Task::wake_up_impl`'s call sites
-/// (task.rs).
+/// (task.rs). Returns `(woken, verdict)`: `verdict` is what the locked
+/// re-read saw ([`WAKE_V_SLEEPING`] | [`WAKE_V_SLOT_BACKED`]).
 pub fn wake_up_enqueue_opt(
     task: *mut Task,
     nested: Option<&crate::sync::lockkey::NestProof<'_, crate::sync::lockkey::FutexBucketKey>>,
-) -> bool {
-    // Default verdict: nothing under the lock said "sleeping" yet.
-    wake_locked_verdict_set(false);
+) -> (bool, u64) {
+    // Nothing under the lock has said "sleeping" yet.
+    let mut verdict: u64 = 0;
     if task.is_null() {
-        return false;
+        return (false, verdict);
     }
     let mut grq_guard = match nested {
         Some(proof) => grq().lock_irqsave_nested_site(proof, grq_site(GRQ_CALLER_WAKE, GRQ_STEP_TRY)),
@@ -5343,7 +5330,7 @@ pub fn wake_up_enqueue_opt(
         let task_t = crate::sched::edges::task_shared(task);
         let st = task_t.state();
         let st_sleeping = st.is_sleeping() || st.contains(TaskState::STOPPED);
-        wake_locked_verdict_set(st_sleeping);
+        verdict = st_sleeping as u64;
         if st_sleeping && task_t.on_cpu() {
             // Under this hold no pick is in flight (a pick publishes the
             // slot and the pick mark in one hold), so a sleeping target
@@ -5360,7 +5347,7 @@ pub fn wake_up_enqueue_opt(
                 }
             }
             if backed {
-                wake_locked_verdict_or(WAKE_V_SLOT_BACKED);
+                verdict |= WAKE_V_SLOT_BACKED;
             }
         }
         // PID-0 tasks (per-CPU idles, the boot init's idle) are RUNNING by
@@ -5372,7 +5359,7 @@ pub fn wake_up_enqueue_opt(
         // "R46-RUNNING-PHANTOM healed pid=0x0 ... cpu=3" on a 2-cpu boot)
         // only for the pick-side PID-0 gates to drop it again. Refuse.
         if crate::sched::edges::task_shared(task).pid() == 0 {
-            return false;
+            return (false, verdict);
         }
         // Reference try_to_wake_up discipline (the ttwu-exit race guard):
         // the mid-exit window where the exiting task's state still reads
@@ -5402,7 +5389,7 @@ pub fn wake_up_enqueue_opt(
             & crate::process::task::task_flags::TaskFlags::PF_EXITING.bits()
             != 0;
         if exiting && !(st.is_sleeping() || st.contains(TaskState::STOPPED)) {
-            return false;
+            return (false, verdict);
         }
         if !(st.is_sleeping() || st.contains(TaskState::STOPPED)) {
             // Reference try_to_wake_up(): a target that is not sleeping
@@ -5410,7 +5397,7 @@ pub fn wake_up_enqueue_opt(
             // fails and the call returns 0. That covers ZOMBIE, DEAD
             // and exiting tasks.
             if st != TaskState::new(TaskState::RUNNING) || exiting {
-                return false;
+                return (false, verdict);
             }
             // RUNNING: the task is waiting for a pick (linked on its
             // class queue) or executing on a CPU (that CPU's current
@@ -5441,7 +5428,7 @@ pub fn wake_up_enqueue_opt(
                 }
             }
             if linked || on_cpu {
-                return false;
+                return (false, verdict);
             }
             let tk = crate::sched::edges::task_shared(task);
             let q = crate::sched::edges::task_ownership_qword(task);
@@ -5645,7 +5632,7 @@ pub fn wake_up_enqueue_opt(
                 crate::sched::edges::task_shared(task).ti_cpu(),
             );
         }
-        woken
+        (woken, verdict)
     }
 }
 
