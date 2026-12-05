@@ -412,6 +412,10 @@ pub mod initrd;
 #[cfg(feature = "unit-test")]
 pub mod tmpfs_mknod;
 
+// ===== devfs (devtmpfs) regular files: append mode and in-place writes =====
+#[cfg(feature = "unit-test")]
+pub mod devfs_append;
+
 // ===== getdents64 listing cache (F4 route-4) =====
 #[cfg(feature = "unit-test")]
 pub mod getdents_cache;
@@ -511,6 +515,10 @@ pub fn run_all_tests() {
 
     test_group_start("tmpfs-mknod");
     tmpfs_mknod::test_tmpfs_mknod();
+
+    // devfs regular files: O_APPEND lands at the end, an in-place write
+    // keeps the size.
+    devfs_append::test_devfs_append();
 
     // getdents64 listing cache (F4 route-4): stability + invalidation.
     getdents_cache::test_getdents_cache();

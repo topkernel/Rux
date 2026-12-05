@@ -2085,42 +2085,59 @@ fn shared_read_off(entry: &DevfsEntry, logical: usize, off: usize, buf: &mut [u8
 }
 
 /// Write `buf` at `off` INTO the shared backing, growing it (and the
-/// inode size) when the write extends the file. Returns bytes written.
+/// inode size) when the write extends the file. With `append` the
+/// position is the current end of file, resolved under the backing lock
+/// so that two appenders never pick the same offset (the reference
+/// resolves it under the inode lock: generic_write_checks inside
+/// shmem_file_write_iter). Returns (bytes written, offset written at).
 fn shared_write_off(
     entry: &DevfsEntry,
     inode: &crate::fs::inode::Inode,
     off: usize,
     buf: &[u8],
-) -> usize {
+    append: bool,
+) -> (usize, usize) {
     let page = crate::mm::page::PAGE_SIZE as usize;
-    let need = off.saturating_add(buf.len());
-    let backed = shared_grow_locked(entry, need);
-    if backed < need {
-        return 0;
+    loop {
+        let off = if append {
+            entry.size.load(Ordering::Acquire) as usize
+        } else {
+            off
+        };
+        let need = off.saturating_add(buf.len());
+        let backed = shared_grow_locked(entry, need);
+        let guard = entry.shared_pages.lock_irqsave();
+        if append && entry.size.load(Ordering::Acquire) as usize != off {
+            // Another appender finished while this one grew the backing
+            // (the grow runs without the lock): resolve the end again.
+            continue;
+        }
+        let Some(sp) = guard.as_ref() else { return (0, off) };
+        if backed < need {
+            return (0, off);
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pi = (off + done) / page;
+            let Some(pfn) = sp.pfns.get(pi) else { break };
+            let kva = crate::arch::mm::phys_to_virt(
+                crate::arch::mm::memory_layout::PhysAddr(((*pfn as u64) << 12)),
+            )
+            .as_usize() as *mut u8;
+            let in_page = (off + done) % page;
+            let chunk = core::cmp::min(page - in_page, buf.len() - done);
+            // SAFETY: kva is a live shared page; the chunk is in-page; the
+            // source slice is caller-valid.
+            crate::fs::edges::page_copy_from_slice_at(kva, in_page, &buf[done..done + chunk]);
+
+            done += chunk;
+        }
+        if done > 0 && (off + done) as u64 > inode.get_size() {
+            inode.set_size((off + done) as u64);
+            entry.size.store((off + done) as u64, Ordering::Release);
+        }
+        return (done, off);
     }
-    let guard = entry.shared_pages.lock_irqsave();
-    let Some(sp) = guard.as_ref() else { return 0 };
-    let mut done = 0usize;
-    while done < buf.len() {
-        let pi = (off + done) / page;
-        let Some(pfn) = sp.pfns.get(pi) else { break };
-        let kva = crate::arch::mm::phys_to_virt(
-            crate::arch::mm::memory_layout::PhysAddr(((*pfn as u64) << 12)),
-        )
-        .as_usize() as *mut u8;
-        let in_page = (off + done) % page;
-        let chunk = core::cmp::min(page - in_page, buf.len() - done);
-        // SAFETY: kva is a live shared page; the chunk is in-page; the
-        // source slice is caller-valid.
-        crate::fs::edges::page_copy_from_slice_at(kva, in_page, &buf[done..done + chunk]);
-        
-        done += chunk;
-    }
-    if done > 0 && (off + done) as u64 > inode.get_size() {
-        inode.set_size((off + done) as u64);
-        entry.size.store((off + done) as u64, Ordering::Release);
-    }
-    done
 }
 
 fn devfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
@@ -2166,16 +2183,28 @@ fn devfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
             None => return -9,
         };
         let off = file.get_pos() as usize;
+        // O_APPEND (generic_write_checks): the position is the CURRENT
+        // end of file, resolved afresh on every write. reg_file_write,
+        // tmpfs and ext4 do this in their own write ops; this one never
+        // did, so an append-mode descriptor wrote over the START of the
+        // file on every write (OH debug shell, 2026-12-06: `echo x >>
+        // /dev/f` left the last line only, over the earlier content).
+        let append = file.flags_bits() & crate::fs::FileFlags::O_APPEND != 0;
         // Coherent shared backing active: write into it (it grows and
         // keeps inode.size current).
         if let Some((sentry, _)) = shared_entry_of(file) {
-            let n = shared_write_off(sentry, inode, off, buf);
+            let (n, at) = shared_write_off(sentry, inode, off, buf, append);
             if n > 0 {
-                file.set_pos((off + n) as u64);
+                file.set_pos((at + n) as u64);
             }
             return n as isize;
         }
         let mut data = entry.data.lock();
+        // While no shared backing is active entry.data is the content
+        // store (the read op serves it by its own length), so its length
+        // IS the end of file; the lock makes the resolve and the store
+        // one step for concurrent appenders.
+        let off = if append { data.len() } else { off };
         let need = off.saturating_add(buf.len());
         if data.len() < need {
             data.resize(need, 0);
@@ -2184,8 +2213,12 @@ fn devfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
         file.set_pos(need as u64);
         // Keep the generic Inode.size coherent (mmap EOF checks read it)
         // and the entry-authoritative size in sync (cross-open readers).
-        entry.size.store(need as u64, Ordering::Release);
-        inode.set_size(need as u64);
+        // A write that lands inside the file leaves the size alone; the
+        // old unconditional store shrank the file to off+len.
+        if need as u64 > entry.size.load(Ordering::Acquire) {
+            entry.size.store(need as u64, Ordering::Release);
+            inode.set_size(need as u64);
+        }
         buf.len() as isize
     }
 }
