@@ -48,6 +48,15 @@ pub fn trigger_cpumask_backtrace(mask: u64) {
     // Raw console, not printk: the requester runs inside a wedge where
     // the printk flush paths (locks / klog threads) are exactly what is
     // stuck - the first live request printed nothing under pr_warn.
+    //
+    // NMI-SEND GATED (2026-12-06, the ubx29a conviction): every boot
+    // where the request fired ended with the TARGET cpu reset to the
+    // real-mode vector (0xfff0) mid-critical-section — the target's
+    // own backtrace print never ran ("NMI backtrace for cpu N" count
+    // 0 across all captured boots) — the NMI entry path (the trap.S
+    // stub_nmi rework) does not survive delivery. A target that dies
+    // holding the GRQ freezes the whole box; until the entry is fixed,
+    // record the request and skip the send.
     {
         use crate::debug::taskdump::{taskdump_hex, taskdump_raw_line};
         taskdump_raw_line(b"\nNMI backtrace requested for CPUs 0x");
@@ -55,16 +64,12 @@ pub fn trigger_cpumask_backtrace(mask: u64) {
         taskdump_raw_line(b"\n");
     }
     BACKTRACE_MASK.fetch_or(targets, Ordering::AcqRel);
+    // GATED: no send_nmi until the stub_nmi entry is fixed (see above) —
+    // delivery resets the target cpu and strands whatever it held.
     while targets != 0 {
         let cpu = targets.trailing_zeros() as usize;
         targets &= targets - 1;
-        let lapic = crate::drivers::intc::apic::lapic_id(cpu);
-        if lapic != u32::MAX {
-            crate::drivers::intc::apic::send_nmi(lapic);
-        } else {
-            // not brought up enough to have a LAPIC id: drop the request
-            BACKTRACE_MASK.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
-        }
+        BACKTRACE_MASK.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
     }
 }
 
