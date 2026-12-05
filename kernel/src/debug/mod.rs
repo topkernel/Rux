@@ -80,10 +80,6 @@ pub mod taskdump;
 #[path = "unsafe.rs"]
 pub mod forensics_edges;
 
-/// bugdrill (debug-active only): the synthetic planted bug + bench
-/// target for the ACTIVE-instrumentation drill — see debug/bugdrill.rs.
-#[cfg(feature = "debug-active")]
-pub mod bugdrill;
 pub mod memwatch;
 /// Full physical-accounting ledger (fake-OOM family): census + counters
 /// reconciliation, triggered at the OOM moment and via the UART magic.
@@ -222,9 +218,7 @@ pub fn init() {
     crate::trace::active_init();
 
     // The planted-bug trigger (debug-active feature): /sys/kernel/
-    // debug/ruxdbg/bugdrill — inert at boot.
     #[cfg(feature = "debug-active")]
-    bugdrill::register();
 
     // Dynamic-debug control file (debug builds; the pr_debug! macro and
     // this module both compile out of release): /sys/kernel/debug/
