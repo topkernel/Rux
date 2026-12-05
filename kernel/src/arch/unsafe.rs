@@ -12763,6 +12763,21 @@ pub mod x86_64 {
                     taskdump_raw_line(&cb[..cl]);
                     taskdump_raw_line(b"\n(the system continues; the task is killed - the reference's handle_stack_overflow policy)\n");
                 }
+                // The reference's die-path context gate (die(): "if the
+                // fault happened in interrupt context, the kernel cannot
+                // continue - panic"): an overflow while OUR softirqs run
+                // on the interrupted task's stack means the dying task
+                // would do_exit + schedule() in interrupt context — the
+                // SCHEDULE-ATOMIC panic at exit.rs:315 (OH 12-05,
+                // device_manager, ftruncate chain + nested tick). Kill in
+                // process context; die in atomic.
+                if crate::interrupt::preempt::in_interrupt() {
+                    let pid = crate::sched::current().map(|t| t.pid()).unwrap_or(0);
+                    panic!(
+                        "KERNEL STACK OVERFLOW in atomic context pid={} — kill-in-atomic is the reference's die() panic, not do_exit (schedule-in-interrupt is unsound)",
+                        pid
+                    );
+                }
                 // Kill the overflowing task from the safe IST1 context and
                 // let the exit schedule the next task in (the reference's
                 // make_task_dead precedent: the exit machinery runs on the
