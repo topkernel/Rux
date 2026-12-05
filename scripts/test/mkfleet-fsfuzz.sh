@@ -27,7 +27,25 @@ trap 'rm -rf "$STAGING"' EXIT
 command -v riscv64-linux-gnu-gcc >/dev/null || { echo "need riscv64-linux-gnu-gcc" >&2; exit 1; }
 [ -f "$SDK/lib/crt1.o" ] || { echo "need the riscv64 musl SDK (make sdk)" >&2; exit 1; }
 
-mkdir -p "$OUT_DIR" "$STAGING/test" "$STAGING/tmp" "$STAGING/dev" "$STAGING/proc" "$STAGING/etc"
+mkdir -p "$OUT_DIR" "$STAGING/test" "$STAGING/tmp" "$STAGING/dev" "$STAGING/proc" "$STAGING/etc" "$STAGING/bin"
+# Optional sysrq-t capture rig: toybox sh + an init script that parks
+# the fuzzer in the background and dumps all task states (sysrq t) at
+# the park timestamp. TOYBOX=1 enables it (boot init=/test/run.sh).
+if [ "${TOYBOX:-0}" = "1" ] && [ -x "$ROOT/userspace/toybox/toybox/toybox" ]; then
+    cp "$ROOT/userspace/toybox/toybox/toybox" "$STAGING/bin/sh"
+    chmod +x "$STAGING/bin/sh"
+    cat > "$STAGING/test/run.sh" <<'RUNSH'
+#!/bin/sh
+mount -t proc proc /proc 2>/dev/null
+/test/fsfuzz &
+sleep 100
+echo t > /proc/sysrq-trigger
+sleep 60
+echo t > /proc/sysrq-trigger
+while true; do sleep 10; done
+RUNSH
+    chmod +x "$STAGING/test/run.sh"
+fi
 
 riscv64-linux-gnu-gcc -march=rv64gc_zba_zbb_zbs -static -O1 -Wall \
     -nostdinc -isystem "$SDK/include" -nostdlib \
