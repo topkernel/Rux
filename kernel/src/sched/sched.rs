@@ -3961,7 +3961,6 @@ fn __schedule() {
         }
     }
     if !prev_running && prev_pid != 0 {
-        pick_trace(prev, 10);
         match prev_policy {
             SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
         // grq-lock-1st: checkpoint before the prev dequeue (class op).
@@ -4106,7 +4105,6 @@ fn __schedule() {
         crate::sched::sched::ww_record(next, WW_EV_PICK_PUB);
     }
     if !next.is_null() {
-        pick_trace(next, if switching { 3 } else { 4 });
     }
     slot_tag_write(cpu_id, SLOT_W_SCHED_PICK, next);
     // r11: open this CPU's pick generation — retired when the picked
@@ -4603,95 +4601,6 @@ fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Task) -> *
     pcpu.idle
 }
 
-// ==================== nanosleep-loss pick-phase tracer (hunt) ================
-//
-// Per-task milestone stamps across the pick→switch handoff, so a frozen
-// task's last recorded phase names exactly where its pick died. Phases:
-// 1 walk-unlinked   (fair.rs walk allowed-branch, post-unlink)
-// 2 mark_picked     (publish done)
-// 3 slot-published  (__schedule current=next)
-// 4 repick-return   (__schedule next==prev fast path)
-// 5 wrapper-enter   (context_switch entry)
-// 6 affirm-ok       (try_affirm_pick Ok)
-// 7 affirm-fail     (try_affirm_pick Err)
-// 8 early-abort     (wrapper revoked-pick check)
-// 9 asm-abort       (x86_switch_abort)
-// a post-switch     (context_switch returned / new context)
-// Side table keyed by task pointer (validated); 32 slots.
-
-pub static PT_TASK: [core::sync::atomic::AtomicUsize; 32] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; 32];
-pub static PT_CODE: [core::sync::atomic::AtomicU32; 32] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 32];
-pub static PT_JIF: [core::sync::atomic::AtomicU64; 32] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 32];
-
-#[inline]
-pub fn pick_trace(task: *mut Task, code: u32) {
-    let t = task as usize;
-    if t == 0 {
-        return;
-    }
-    for s in 0..32 {
-        let cur = PT_TASK[s].load(core::sync::atomic::Ordering::Relaxed);
-        if cur == t {
-            PT_CODE[s].store(code, core::sync::atomic::Ordering::Relaxed);
-            PT_JIF[s].store(
-                crate::drivers::timer::get_jiffies(),
-                core::sync::atomic::Ordering::Relaxed,
-            );
-            return;
-        }
-    }
-    // claim a free slot (racy claim is fine — worst case a lost stamp)
-    for s in 0..32 {
-        if PT_TASK[s]
-            .compare_exchange(
-                0,
-                t,
-                core::sync::atomic::Ordering::Relaxed,
-                core::sync::atomic::Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            PT_CODE[s].store(code, core::sync::atomic::Ordering::Relaxed);
-            PT_JIF[s].store(
-                crate::drivers::timer::get_jiffies(),
-                core::sync::atomic::Ordering::Relaxed,
-            );
-            return;
-        }
-    }
-}
-
-/// Reader-side: the task's last recorded phase (code, jiffies-ago).
-pub fn pick_trace_peek(task: *mut Task) -> Option<(u32, u64)> {
-    let t = task as usize;
-    for s in 0..32 {
-        if PT_TASK[s].load(core::sync::atomic::Ordering::Relaxed) == t {
-            return Some((
-                PT_CODE[s].load(core::sync::atomic::Ordering::Relaxed),
-                crate::drivers::timer::get_jiffies().saturating_sub(
-                    PT_JIF[s].load(core::sync::atomic::Ordering::Relaxed),
-                ),
-            ));
-        }
-    }
-    None
-}
-
-// ==================== pick→switch handoff ledger (wake-fastrepro) ====================
-//
-// ORPHAN-MARK hunt: exactly ONE site publishes the ownership qword
-// (mark_picked_on_cpu) and exactly TWO terminations consume a pick (the
-// switch-in affirm CAS and the switch-in abort). A pick whose
-// publication has neither termination is a SWITCHLESS PICK — the R56
-// slot-capture orphan at its creation moment. This side table (no Task
-// layout change) records the last publish per task and is cleared by
-// both terminations; the stale-claim heal reads it: an intact entry at
-// heal time names the publisher CPU, the published pick-state and the
-// publish's age — the creation interleaving on one line.
-
 /// Mark a picked task on-CPU (R8-1b). Called under the GRQ lock; __switch_to
 /// clears it after the task's outgoing context is saved. Other CPUs' picks
 /// skip on-CPU tasks, so a RUNNING-but-unsaved task can never be picked
@@ -4795,7 +4704,6 @@ fn mark_picked_on_cpu(task: &mut Task, is_repick: bool) {
         // a count at all (the count is this cpu's word; whatever it
         // holds belongs to the executing context, never to the pick).
         task.publish_pick_ownership(crate::arch::cpu_id() as i32, live);
-        pick_trace(task_ptr, 2);
     }
 }
 
@@ -5936,11 +5844,9 @@ pub fn wake_up_enqueue_opt(
         // arm is either the CBS-throttle defer (delivered-by-timer) or
         // an invariant violation (panic).
         let woken = if enqueue_task_locked(&mut *grq_guard, crate::sched::edges::task_mut(task)) {
-            pick_trace(task, 11);
             true
         } else if ensure_linked_locked(&mut *grq_guard, crate::sched::edges::task_mut(task)) {
             crate::sched::edges::task_shared(task).set_state(TaskState::new(TaskState::RUNNING));
-            pick_trace(task, 11);
             true
         } else {
             // NO-HEAL (2026-12-04): the insert was refused and the task
@@ -5977,7 +5883,6 @@ pub fn wake_up_enqueue_opt(
                 && crate::sched::fair::sched_clock()
                     < dl.deadline.load(core::sync::atomic::Ordering::Acquire);
             if dl_deferred {
-                pick_trace(task, 11);
                 true
             } else {
                 let q = crate::sched::edges::task_ownership_qword(task);
@@ -7738,7 +7643,6 @@ pub fn scheduler_tick() {
 
 fn context_switch(prev: &mut Task, next: &mut Task) {
     let cpu_id = crate::arch::cpu_id() as u64 as usize;
-    pick_trace(next, 5);
 
     // cctx probe: CW_N counted here; the phase stamps live inside
     // arch::context::context_switch (the phases — FPU save, CR3, MSRs,

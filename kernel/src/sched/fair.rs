@@ -2144,7 +2144,6 @@ impl CfsRunQueue {
 
                 result = Some(task);
                 crate::sched::sched::ww_record(task, crate::sched::sched::WW_EV_UNLINK_PICK);
-                crate::sched::sched::pick_trace(task, 1);
                 break;
             }
 
