@@ -133,10 +133,8 @@ static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
 // the history it unmasks).  A chain that overflows it is a stack hog
 // (oversized on-stack buffer or unbounded recursion) surfaced by the
 // guard-page #DF overflow kill — locate and fix the hog, do not grow the
-// stack.  The slab carves one buddy block into slots of exactly
-// KERNEL_STACK_SIZE: 16KB stacks take an order-4 block with four slots;
-// the debug profile's 128KB stack (Kernel.toml kernel_stack_size_debug)
-// takes the order-6 block with two slots it always had.
+// stack.  The slab carves one order-4 buddy block (64KB) into four
+// slots of exactly KERNEL_STACK_SIZE (16KB, every build profile).
 //
 // Slot state lives in a side table under KSTACK_BLOCKS — the stack
 // pages themselves stay pure (R18-2 canary still sits at each SLOT
@@ -144,9 +142,9 @@ static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
 // alloc/free runs OUTSIDE it (take the lock, pick/insert, drop, then
 // touch the buddy). Fully-empty blocks return to the buddy.
 #[cfg(target_arch = "x86_64")]
-const KSTACK_BLOCK: usize = if KERNEL_STACK_SIZE <= 16384 { 65536 } else { 262144 }; // order-4 / order-6
+const KSTACK_BLOCK: usize = 65536; // order-4, 16 pages
 #[cfg(target_arch = "x86_64")]
-const KSTACK_SLOTS: usize = KSTACK_BLOCK / KERNEL_STACK_SIZE;
+const KSTACK_SLOTS: usize = KSTACK_BLOCK / KERNEL_STACK_SIZE; // 4
 // The slot carve must fit the block (compile-time guard against a
 // future kernel_stack_size_x86_64 edit).
 #[cfg(target_arch = "x86_64")]

@@ -204,9 +204,12 @@ Rules:
    scripts/gate_stack_frames.py` measures every function's frame from
    the release kernel's disassembly and fails on a function at or above
    1 KiB that is not in `scripts/stack_frames_baseline.txt`, or one
-   whose frame grew. The check needs no boot. (The cargo dev profile is
-   opt-level 0, where a single frame reaches 21 KiB; it runs with
-   `kernel_stack_size_debug`, so the gate reads the release build.)
+   whose frame grew. The check needs no boot. (Every build profile
+   compiles optimized — `[profile.dev]` is opt-level 2, the reference
+   builds everything -O2 — so dev frames sit at the release class and
+   the same 16 KiB stack fits both; at opt-level 0 the dispatch frame
+   alone measured 21 KiB, which is why unoptimized kernel builds are
+   not used.)
 
 Review for:
 - [ ] New unsafe? Right file, per-statement granularity, INV comment

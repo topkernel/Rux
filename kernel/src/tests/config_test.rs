@@ -50,21 +50,12 @@ pub fn test_config() {
     test_assert_eq!(KERNEL_HEAP_SIZE, 1073741824, "KERNEL_HEAP_SIZE == 1024MB (unclamped)");
     test_assert_eq!(PHYS_MEMORY_SIZE, 2147483648, "PHYS_MEMORY_SIZE == 2GB");
     test_assert_eq!(USER_STACK_SIZE, 8388608, "USER_STACK_SIZE == 8MB");
-    // kernel_stack_size: the release kernel's task stack is the reference
-    // THREAD_SIZE (16 KiB) on every arch (stack-size alignment,
-    // 2026-12-05); a chain that overflows it is fixed at the source.
-    // A debug-profile build reads kernel_stack_size_debug instead (128
-    // KiB): unoptimized codegen's frames do not fit 16 KiB. The suite
-    // runs in the dev profile, so that is the value asserted here.
-    test_assert_eq!(
-        KERNEL_STACK_SIZE,
-        if option_env!("RUX_BUILD_PROFILE") == Some("debug") {
-            131072
-        } else {
-            16384
-        },
-        "KERNEL_STACK_SIZE == kernel_stack_size_debug (dev build) / THREAD_SIZE (release)"
-    );
+    // kernel_stack_size: the reference THREAD_SIZE (16 KiB) on every
+    // arch and in every build profile (stack-size alignment, 2026-12-05;
+    // the dev profile compiles optimized — Cargo.toml [profile.dev]
+    // opt-level 2 — so it fits 16 KiB like the release kernel). A chain
+    // that overflows it is fixed at the source.
+    test_assert_eq!(KERNEL_STACK_SIZE, 16384, "KERNEL_STACK_SIZE == THREAD_SIZE (16 KiB)");
 
     // Test 5: Scheduler
     test_assert_eq!(KERNEL_HZ, 100, "KERNEL_HZ == 100");

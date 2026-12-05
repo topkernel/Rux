@@ -1071,18 +1071,14 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         get_usize("memory", "user_stack_size", 8) * 1024 * 1024,
         get_usize("memory", "user_stack_max_size", 8388608),
         get_usize("memory", "user_heap_max_size", 134217728),
-        // kernel_stack_size: the release value is the reference THREAD_SIZE
-        // (16 KiB) on every arch; x86_64 may override it (leg-17 re-land,
-        // fee7774f lesson). A debug-profile build reads
-        // kernel_stack_size_debug instead, on every arch: unoptimized
-        // codegen gives every temporary its own stack slot (the x86_64
-        // dev build's syscall dispatch frame alone is 21,656 bytes), which
-        // is a property of opt-level 0 rather than a function to fix.
+        // kernel_stack_size: the reference THREAD_SIZE (16 KiB) in EVERY
+        // build profile — the dev profile compiles optimized (Cargo.toml
+        // [profile.dev] opt-level 2), so its frames sit at the release
+        // class and the suite exercises the same stack the release kernel
+        // runs. x86_64 may override it (leg-17 re-land, fee7774f lesson).
         {
-            let debug_build = env::var("PROFILE").as_deref() == Ok("debug");
-            let key = if debug_build { "kernel_stack_size_debug" } else { "kernel_stack_size" };
-            let kstack_base = get_usize("memory", key, 131072);
-            if target_platform == "x86_64" && !debug_build {
+            let kstack_base = get_usize("memory", "kernel_stack_size", 131072);
+            if target_platform == "x86_64" {
                 get_usize("memory", "kernel_stack_size_x86_64", kstack_base as i64)
             } else {
                 kstack_base
