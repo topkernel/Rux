@@ -802,3 +802,46 @@ first RCU-delay fix had this right; the interim time box moved the
 release back into atomic context and reintroduced the face. Hand-off:
 the lane iterating the interim has the full anatomy; the durable
 shape is the reference's (deferral, not a longer/shorter delay).
+
+## The corruptor's poison value decoded (2026-12-05): pointer-shaped,
+## not text — the sun_path suspect is dead, "misrouted pointer store"
+## is the family
+
+The INT-CTX regs instrument (7b605776a) caught its first strike on
+the second deterministic-strike boot: at the rcu_softirq list-unlink
+GPF, the trap frame's rax = **0x0025C0832D5AB500** — the poisoned
+list-entry pointer. Non-canonical (bits 63:48 = 0x0025, bit 47 = 0).
+Not ASCII: the "path-text writer" hypothesis is withdrawn — the
+value is pointer-SHAPED (low bytes look like an address tail, the
+top 3 bytes are foreign), i.e. a PARTIALLY-overwritten or misrouted
+pointer store. Producer family: a stale/dangling pointer written
+back into a list (use-after-free of an rcu_head's neighborhood), not
+a string copy. (One sample; the shape stability check continues on
+future strikes — the instrument prints rax on every one.)
+
+## Six-boot verdict distribution (2026-12-05, the same release build)
+
+strike-collector ran six sequential SMP2 Ubuntu boots and classified
+each: 1x corruptor GPF (rax decoded above), 1x kernel #DF at 59 KB
+(the deepest run; DF: overflow-detect miss, cr2 = user-pattern
+0x2aaaac614000, task stack in the direct map — the stack16 wp5
+face), 1x PICK-STRAND-LIVE (nmiwd/1 — the NMI watchdog thread also
+strands; the strand family is not ksoftirqd-specific), and 3x the
+SAME deterministic silent freeze:
+
+```
+[OK] Reached target nss-lookup.target
+SCHEDULE-HOLDOUT caller=kernel/src/sched/sched.rs:7981 pid=0 base=0x1 (clamped)
+<serial silence>
+```
+
+SCHEDULE-HOLDOUT = schedule() entry with a nonzero PREEMPT_MASK base:
+ONE preempt_disable() leaked (never re-enabled) on the idle task's
+schedule path, 3 of 6 boots, always at the same stage. The gate
+comment names the standard instrument: the rux:leakhunt event arms
+the acquire-site dump — the next boots run with
+trace_event=rux:leakhunt so the leaking preempt_disable site names
+itself. (Classifier note: the collector's 420 s timeout kills
+healthy-but-slow boots; the "quiet death" label needs the raw-log
+check that this analysis did — the three quiet boots are the
+SCHEDULE-HOLDOUT face, not timeouts.)
