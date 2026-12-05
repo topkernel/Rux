@@ -1464,8 +1464,6 @@ impl CfsRunQueue {
             // Update minimum vruntime
             self.update_min_vruntime();
 
-            crate::sched::sched::ww_record(task, crate::sched::sched::WW_EV_LINK);
-
             true
         }
     }
@@ -1940,7 +1938,6 @@ impl CfsRunQueue {
             if !crate::sched::sched::kernel_task_ptr_range_ok(task as *const u8) {
                 TL_POISON.erases.fetch_add(1, Ordering::Relaxed);
                 crate::sched::sched::report_poisoned_rq_entry(cpu_id, task as usize);
-                crate::sched::sched::ww_record(task, crate::sched::sched::WW_EV_UNLINK_POISON);
                 break;
             }
 
@@ -2124,7 +2121,6 @@ impl CfsRunQueue {
                 }
 
                 result = Some(task);
-                crate::sched::sched::ww_record(task, crate::sched::sched::WW_EV_UNLINK_PICK);
                 break;
             }
 

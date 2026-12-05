@@ -2975,43 +2975,6 @@ pub fn param_stall_dump() {
         .collect();
     crate::pr_warn!("PARAM-STALL trace-tail begin");
     // 119th conviction: the verification print the first capture lacked —
-    // dump the WW_WATCH slot table itself (slot, task ptr, pid/comm, and
-    // the per-task mini-ring fill index) so an empty PARAM-INIT-WW ring is
-    // PROVABLY "watched but zero events" vs "never watched" (the 118th's
-    // watch-add was guarded by current().is_none() which never fires in
-    // tick context — see trap.rs WW-P1-WATCH-ADD).
-    if crate::trace::EVENT_SCHEDTRACE.armed() {
-        let mut p1_watched = false;
-        for (i, w) in crate::sched::sched::WW_WATCH.iter().enumerate() {
-            let t = w.load(core::sync::atomic::Ordering::Relaxed);
-            if t == 0 {
-                continue;
-            }
-            // Read-only pid/comm read of a watched task; the slot was
-            // pinned by ww_watch_add and tasks on the watch list are
-            // never freed past a note_task_freed barrier (sched.rs) —
-            // INV-PROC-BORROW-1 watch-pin arm.
-            let watched = crate::process::edges::borrow_task(t as *mut crate::process::task::Task);
-            let (pid, comm) = (watched.pid(), watched.comm());
-            let cl = comm.iter().position(|&b| b == 0).unwrap_or(16);
-            let comm_str = core::str::from_utf8(&comm[..cl]).unwrap_or("?");
-            let n0 = crate::sched::sched::ww_tail_fill(i);
-            if pid == 1 {
-                p1_watched = true;
-            }
-            crate::pr_warn!(
-                "WW-WATCH-SLOT #{} task={:#x} pid={} ({}) ring_events={}",
-                i,
-                t,
-                pid,
-                comm_str,
-                n0
-            );
-        }
-        if !p1_watched {
-            crate::pr_warn!("WW-WATCH-SLOT pid 1 NOT on the watch list (watch-add failed?)");
-        }
-    }
     crate::pr_warn!("{}", tail);
     crate::pr_warn!("PARAM-STALL trace-tail end");
     // 118th: pid 1's own threads' parked syscalls (the LASTSYS latch is
@@ -3043,19 +3006,6 @@ pub fn param_stall_dump() {
                 a0,
                 a1
             );
-            // 118th: dump this thread's wakewatch mini-ring — for pid 1's
-            // main thread this names which scheduler stage last touched
-            // it (W wake-ok / L link / P pick-unlink / K publish /
-            // A affirm) while it sits in the never-returning pwait.
-            let mut wws = alloc::string::String::new();
-            crate::sched::sched::ww_append_dump(
-                &mut wws,
-                t,
-                crate::drivers::timer::get_jiffies(),
-            );
-            if !wws.is_empty() {
-                crate::pr_warn!("PARAM-INIT-WW{}", wws);
-            }
         });
     }
     param_sender_dump();

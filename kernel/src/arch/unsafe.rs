@@ -15814,36 +15814,6 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                                 // Arm the LASTSYS latch from the first tick on
                                 // hunt boots (see dispatch.rs lastsys_latch_arm).
                                 crate::syscall::dispatch::lastsys_latch_arm();
-                                // 118th PID-1 WATCH: the ladder break is init's
-                                // main thread parked in a never-returning
-                                // epoll_pwait(5,-1) while a sibling thread iterates
-                                // the SAME epoll instance (721 scans) — the wake
-                                // reaches one waiter and not the other. Put pid 1
-                                // on the wakewatch from tick one so its ring names
-                                // which stage (wake/link/pick) eats its events.
-                                // 119th conviction fix: the old guard required
-                                // current().is_none(), but a timer tick interrupts
-                                // a live task — current() is Some — so the add
-                                // NEVER RAN and the first capture's empty ring was
-                                // an artifact of the guard, not evidence. Add
-                                // unconditionally (once); ww_watch_add is
-                                // idempotent anyway.
-                                static WW_P1_DONE: core::sync::atomic::AtomicBool =
-                                    core::sync::atomic::AtomicBool::new(false);
-                                if !WW_P1_DONE.load(core::sync::atomic::Ordering::Relaxed) {
-                                    // SAFETY: read-only lookup in the pid hash.
-                                    let t =  crate::sched::find_task_by_pid(1) ;
-                                    if !t.is_null() {
-                                        crate::sched::sched::ww_watch_add(t);
-                                        WW_P1_DONE.store(true, core::sync::atomic::Ordering::Release);
-                                        // HOTPATH-PRINT: timer-tick one-shot/budgeted above
-                                        crate::pr_warn!(
-                                            "WW-P1-WATCH-ADD task={:#x} landed at jiffies={}",
-                                            t as usize,
-                                            crate::drivers::timer::get_jiffies()
-                                        );
-                                    }
-                                }
                                 static PS_DONE: core::sync::atomic::AtomicBool =
                                     core::sync::atomic::AtomicBool::new(false);
                                 static PS_DONE2: core::sync::atomic::AtomicBool =

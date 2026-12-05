@@ -3833,10 +3833,6 @@ impl Task {
             Ok(_) => {
                 // Wakewatch (rux:schedtrace (retired dfx=schedtrace)): the switch-in affirm — the
                 // pick materialized into a register restore.
-                crate::sched::sched::ww_record(
-                    self as *const Task as *mut Task,
-                    crate::sched::sched::WW_EV_AFFIRM,
-                );
                 Ok(())
             }
             Err(observed) => {
