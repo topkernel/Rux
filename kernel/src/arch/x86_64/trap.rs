@@ -860,6 +860,19 @@ pub(crate) fn ww_irqwin_budget_ok() -> bool {
 ///   IRQ-flag discipline (R54) returns each side to its own IF state.
 /// - After schedule() returns, the frame unwinds normally through
 ///   trap_handler's tail and trap_exit's kernel restore.
+/// - Shape of the reference's irqentry_exit() → preempt_schedule_irq():
+///   a kernel frame preempts only when it ran with interrupts enabled
+///   (`else if (!regs_irqs_disabled(regs))`), and the preemption "is
+///   called and returns with irqs disabled. This will protect us against
+///   recursive calling from irq" (kernel/sched/core.c). The hook returns
+///   to trap_handler with IF=0: nothing after it may rely on schedule()
+///   having re-enabled interrupts. schedule() returns with IF=1, and the
+///   code that used to run after it in the IPI arm (the tick re-arm) ran
+///   with interrupts on inside an interrupt handler — the OH boot
+///   staircase of 2026-12-05: RESCHEDULE IPI → hook → schedule() →
+///   re-arm at IF=1 → the next IPI injected at the VM entry of the TMICT
+///   write → hook → ... 16 levels at 0x3b0 each on init's stack, until
+///   the stack overflow took the machine down.
 pub(crate) fn irq_exit_maybe_preempt_kernel(regs: &PtRegs) {
     use crate::process::task::task_flags::TaskFlags;
     // LANDING STATE after the sc69-sc73 A/B ladder:
@@ -975,6 +988,12 @@ pub(crate) fn irq_exit_maybe_preempt_kernel(regs: &PtRegs) {
     if regs.user_mode() {
         return; // user path: trap_exit asm owns preemption
     }
+    // irqentry_exit(): `else if (!regs_irqs_disabled(regs))` — an
+    // interrupt that interrupted an IF=0 context (another handler's
+    // body, a raw cli section) never preempts on exit.
+    if regs.irqs_disabled() {
+        return;
+    }
     if !crate::sched::need_resched() {
         return;
     }
@@ -985,7 +1004,14 @@ pub(crate) fn irq_exit_maybe_preempt_kernel(regs: &PtRegs) {
     // this task (a tick can land in __schedule's tail after the incoming
     // task's saved IF was restored). TIF_IN_SCHED is a task flag, not a
     // count bit — a stale set only disables preemption for this task.
-    if cur.test_ti_flag(TaskFlags::TIF_IN_SCHED.bits()) {
+    // TIF_IRQ_PREEMPT is the preempt_disable() bracket of the reference's
+    // preempt_schedule_irq(): it covers the whole preemption, including the
+    // tail after schedule() has cleared TIF_IN_SCHED, where the reference's
+    // raw_irqentry_exit_cond_resched() still sees a nonzero preempt_count()
+    // and skips.
+    if cur.test_ti_flag(TaskFlags::TIF_IN_SCHED.bits())
+        || cur.test_ti_flag(TaskFlags::TIF_IRQ_PREEMPT.bits())
+    {
         return;
     }
     static FIRED: core::sync::atomic::AtomicBool =
@@ -997,7 +1023,30 @@ pub(crate) fn irq_exit_maybe_preempt_kernel(regs: &PtRegs) {
             crate::arch::cpu_id()
         );
     }
-    crate::sched::schedule();
+    // preempt_schedule_irq() (kernel/sched/core.c):
+    //     do {
+    //         preempt_disable();
+    //         local_irq_enable();
+    //         __schedule(SM_PREEMPT);
+    //         local_irq_disable();
+    //         sched_preempt_enable_no_resched();
+    //     } while (need_resched());
+    // schedule() enables interrupts inside __schedule and returns with
+    // IF=1; the disable_irq() right after it is the reference's
+    // local_irq_disable() — the only interruptible stretch of the whole
+    // preemption is inside schedule() itself, where TIF_IN_SCHED refuses
+    // re-entry. "Check for someone having preempted us before we
+    // resumed. If so, we should start the loop over again" — a loop, not
+    // a nested interrupt frame.
+    cur.set_ti_flag(TaskFlags::TIF_IRQ_PREEMPT.bits());
+    loop {
+        crate::sched::schedule();
+        crate::arch::cpu::disable_irq();
+        if !crate::sched::need_resched() {
+            break;
+        }
+    }
+    cur.clear_ti_flag(TaskFlags::TIF_IRQ_PREEMPT.bits());
 }
 /// Shared timer-tick body (used by both the LAPIC-timer vector and the
 ///

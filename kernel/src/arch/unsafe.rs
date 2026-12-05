@@ -13998,10 +13998,17 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                             // exit on the hardirq stack (cond wrapper below);
                             // the idtentry-exit pieces stay on the task stack.
                             run_irq_on_irqstack_cond(irq_arm_ipi, regs, cpu_id, v);
-                            irq_exit_maybe_preempt_kernel(regs_ref);
                             // tick_nohz_irq_exit: the kick (a dep 0->1 transition)
-                            // re-evaluates the tick stop decision here.
+                            // re-evaluates the tick stop decision here. The
+                            // reference reaches it from tick_irq_exit(), the
+                            // last step of __irq_exit_rcu() — BEFORE the
+                            // exit's preemption point — so the re-arm runs
+                            // with interrupts off. Placed after the hook it
+                            // ran at IF=1 (schedule() returns with interrupts
+                            // on): the VM entry of the TMICT write injected
+                            // the next pending IPI into the re-arm.
                             crate::timer::nohz::tick_nohz_irq_exit();
+                            irq_exit_maybe_preempt_kernel(regs_ref);
                         }
 
                         // virtio-blk MSI-X completion vector (DIO-CONC, x86_64):
@@ -14080,12 +14087,16 @@ irq_exit_maybe_preempt_kernel(regs_ref);
         //   (all on the hardirq stack)             preempt::irq_exit (all on the
         //                                          hardirq stack) — one wrapper per
         //                                          dispatch arm (LOCAL_TIMER, IPI,
-        //                                          MSIX-blk, PIC timer, PIC device)
+        //                                          MSIX-blk, PIC timer, PIC device);
+        //                                          tick_nohz_irq_exit (the
+        //                                          reference's tick_irq_exit, the
+        //                                          tail of __irq_exit_rcu)
+        //                                          follows on the interrupted
+        //                                          stack, before the hook
         //   irqentry_exit (interrupted stack)      trap_handler tail + trap_exit:
         //                                          irq_exit_maybe_preempt_kernel,
-        //                                          tick_nohz_irq_exit, user-return
-        //                                          checks stay on the interrupted
-        //                                          stack
+        //                                          user-return checks stay on the
+        //                                          interrupted stack
         // The reference places the switch INSIDE the C entry function via the
         // inline-asm macro (asm_common_interrupt only builds the frame and
         // calls common_interrupt), so the Rux equivalent is this Rust-side

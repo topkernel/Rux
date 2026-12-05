@@ -682,6 +682,13 @@ pub mod task_flags {
              * discipline, while a leaked flag here only disables
              * preemption for the task. */
             const TIF_IN_SCHED   = 0x00400000;
+            /* The preempt_disable() bracket of the reference's
+             * preempt_schedule_irq() (kernel/sched/core.c), as a task flag
+             * for the same reason as TIF_IN_SCHED: it spans the whole
+             * IRQ-exit preemption — schedule() AND the hook's own frame up
+             * to the local_irq_disable() that hands the frame back — so an
+             * interrupt landing in that tail cannot re-enter the hook. */
+            const TIF_IRQ_PREEMPT = 0x00800000;
         }
     }
 }

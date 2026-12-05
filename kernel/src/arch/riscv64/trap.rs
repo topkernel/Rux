@@ -220,15 +220,26 @@ pub(crate) fn irq_exit_maybe_preempt_kernel(regs: &PtRegs) {
     if !crate::interrupt::preempt::preemptible() {
         return; // holds a lock / bh / RCU / nested IRQ
     }
-    if cur.test_ti_flag(TaskFlags::TIF_IN_SCHED.bits()) {
+    if cur.test_ti_flag(TaskFlags::TIF_IN_SCHED.bits())
+        || cur.test_ti_flag(TaskFlags::TIF_IRQ_PREEMPT.bits())
+    {
         return;
     }
     // Enable around schedule() like the asm twin (preempt_schedule_irq
     // discipline); re-disable after so the remaining handler frames and
-    // the sret ritual run SIE=0 (R53 form-B window).
-    crate::arch::cpu::restore_irq(true);
-    crate::sched::schedule();
-    crate::arch::cpu::restore_irq(false);
+    // the sret ritual run SIE=0 (R53 form-B window). TIF_IRQ_PREEMPT is
+    // the reference's preempt_disable() bracket over the whole loop —
+    // the x86_64 twin's comment has the full shape.
+    cur.set_ti_flag(TaskFlags::TIF_IRQ_PREEMPT.bits());
+    loop {
+        crate::arch::cpu::restore_irq(true);
+        crate::sched::schedule();
+        crate::arch::cpu::restore_irq(false);
+        if !crate::sched::need_resched() {
+            break;
+        }
+    }
+    cur.clear_ti_flag(TaskFlags::TIF_IRQ_PREEMPT.bits());
 }
 /// Handle timer interrupt
 ///
