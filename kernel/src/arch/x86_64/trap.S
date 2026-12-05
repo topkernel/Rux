@@ -322,14 +322,13 @@ stub_spurious:
     movq %rbp, %rsp
     jmp trap_exit
 
-/* ---- vectors 224..230: LAPIC timer + IPIs + APIC error (ipi.rs) ---- */
+/* ---- vectors 224..229: LAPIC timer + IPIs (see arch/x86_64/ipi.rs) ---- */
 TRAP_STUB 224
 TRAP_STUB 225
 TRAP_STUB 226
 TRAP_STUB 227
 TRAP_STUB 228
 TRAP_STUB 229
-TRAP_STUB 230
 
 /* ---- vector 129 (0x81): virtio-blk MSI-X completion (DIO-CONC) ---- */
 TRAP_STUB 129
