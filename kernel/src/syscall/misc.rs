@@ -3119,6 +3119,13 @@ pub fn pid1_epoll_interest_dump(pid: crate::process::task::Pid) {
         );
         // fd numbers covered by an interest (for the fdtable diff below).
         let mut watched_fds: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
+        // R37 snapshot rows: formatted under the entries lock, printed
+        // after the drop — never pr_warn while holding the eventpoll
+        // entries spinlock (the stall dumper holding it for the whole
+        // 20-line UART walk was a deadlock party with sys_epoll_wait's
+        // wait-queue critical section: jfix boot, the upower stage).
+        let mut pid1_epoll_rows: alloc::vec::Vec<alloc::string::String> =
+            alloc::vec::Vec::new();
         // Read-only walk of linked EpollEntry nodes; nodes are unlinked
         // only under this same lock (the loop body only reads) —
         // INV-SYSC-1.
@@ -3178,7 +3185,10 @@ pub fn pid1_epoll_interest_dump(pid: crate::process::task::Pid) {
                 }
                 None => (false, alloc::string::String::new(), 0, ""),
             };
-            crate::pr_warn!(
+            // R37 snapshot discipline: format the row under the lock
+            // (the data reads need it), print AFTER the drop — the UART
+            // walk must never run under the eventpoll entries spinlock.
+            pid1_epoll_rows.push(alloc::format!(
                 "PID1EPOLL  fd={} mask={:#x} et={} oneshot={} reports={} file_id_match={} ops={:#x}{}{}{}{}",
                 entry.fd,
                 entry.events,
@@ -3205,9 +3215,12 @@ pub fn pid1_epoll_interest_dump(pid: crate::process::task::Pid) {
                         .unwrap_or_default();
                     p
                 }
-            );
+            ));
         }
         drop(entries);
+        for row in pid1_epoll_rows.iter() {
+            crate::pr_warn!("{}", row);
+        }
         // 69th addendum (the ohw82 second face): a paramservice child
         // that is IN the fdtable but has NO epoll interest is invisible
         // to the dump above — yet its queue is where client sends land
