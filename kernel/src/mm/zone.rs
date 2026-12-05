@@ -398,6 +398,9 @@ impl Zone {
         let mut drained = 0usize; // subset popped off the order-0 free
         // list (free_area[0].nr_free covers exactly these; shatter
         // hand-outs were counted at nr_free[shard_order], not here).
+        let mut leaked = 0usize; // P0-U6: refused two-owner heads — off
+        // the list but never handed out; self.free_pages drops by this
+        // too (they are not free anymore), vmstat/ZTRACE do not.
         let mut bulk_pfns: [usize; 64] = [0; 64]; // ZTRACE entries (capped segments)
         const BULK_PFNS_MAX: usize = 64;
 
@@ -422,14 +425,36 @@ impl Zone {
                     p.test_flag(PageFlag::OnFreelist),
                     p.next_free(),
                 );
-                // SEED-ALLOC-BAD-POP twin (fake-OOM family): a popped block
-                // must be refcount==0 and carry OnFreelist — same forensic
-                // as alloc_from_order, kept per page.
-                if rc != 0 || !linked {
+                // P0-U6 bad_page backstop (same contract as
+                // alloc_from_order): a popped head with a live refcount is
+                // a two-owner frame — REFUSE the handout, leak the frame.
+                // The unlink below still advances the list (it stays
+                // consistent) and the batched accounting counts the frame
+                // in both free_pages and nr_free as gone (leaked, not
+                // handed out).
+                if rc != 0 {
+                    crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
                     if SEED_ALARMS.fetch_add(1, Ordering::Relaxed) < 8 {
                         crate::pr_err!(
-                            "SEED-ALLOC-BAD-POP pfn={} bulk order=0: refcount={} on_freelist={} zone_free_cnt={}",
+                            "SEED-ALLOC-BAD-POP pfn={} bulk order=0: refcount={} on_freelist={} zone_free_cnt={} — REFUSED, two-owner frame leaked (P0-U6)",
                             head, rc, linked,
+                            self.free_pages.load(Ordering::Relaxed)
+                        );
+                    }
+                    self.free_area[0].free_list.store(next, Ordering::Release);
+                    drained += 1;
+                    leaked += 1;
+                    head = next;
+                    continue;
+                }
+                // A clear OnFreelist here (rc==0) is counter/list desync —
+                // the pop itself relinks the frame consistently; report the
+                // first few and proceed.
+                if !linked {
+                    if SEED_ALARMS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::pr_err!(
+                            "SEED-ALLOC-BAD-POP pfn={} bulk order=0: UNLINKED head (desync) — relinked by pop, refcount={} zone_free_cnt={}",
+                            head, rc,
                             self.free_pages.load(Ordering::Relaxed)
                         );
                     }
@@ -491,11 +516,36 @@ impl Zone {
                             p.refcount(),
                             p.test_flag(PageFlag::OnFreelist),
                         );
-                        if rc != 0 || !linked {
+                        if rc != 0 {
+                            // P0-U6 bad_page backstop: a shatter source
+                            // block with a live head refcount is a
+                            // two-owner frame — refuse the whole handout
+                            // and leak the block (its members never
+                            // circulate; the live owner keeps its count).
+                            // The unlink keeps the lists consistent and
+                            // frees the next head for the retry pass.
+                            crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
                             if SEED_ALARMS.fetch_add(1, Ordering::Relaxed) < 8 {
                                 crate::pr_err!(
-                                    "SEED-ALLOC-BAD-POP pfn={} shatter order={}: refcount={} on_freelist={} zone_free_cnt={}",
-                                    block, shard_order, rc, linked,
+                                    "SEED-ALLOC-BAD-POP pfn={} shatter order={}: refcount={} zone_free_cnt={} — REFUSED, two-owner block leaked (P0-U6)",
+                                    block, shard_order, rc,
+                                    self.free_pages.load(Ordering::Relaxed)
+                                );
+                            }
+                            self.remove_from_free_list(block, shard_order);
+                            self.free_pages
+                                .fetch_sub(1usize << shard_order, Ordering::Relaxed);
+                            continue;
+                        }
+                        // rc==0 with a clear OnFreelist is counter/list
+                        // desync — remove_from_free_list below relinks the
+                        // bookkeeping consistently; report the first few
+                        // and proceed with the handout.
+                        if !linked {
+                            if SEED_ALARMS.fetch_add(1, Ordering::Relaxed) < 8 {
+                                crate::pr_err!(
+                                    "SEED-ALLOC-BAD-POP pfn={} shatter order={}: UNLINKED head (desync) — relinked by pop, refcount={} zone_free_cnt={}",
+                                    block, shard_order, rc,
                                     self.free_pages.load(Ordering::Relaxed)
                                 );
                             }
@@ -562,8 +612,8 @@ impl Zone {
         }
 
         // Batched shared-line accounting for the bulk segment only.
-        if bulk > 0 {
-            self.free_pages.fetch_sub(bulk, Ordering::Relaxed);
+        if bulk > 0 || leaked > 0 {
+            self.free_pages.fetch_sub(bulk + leaked, Ordering::Relaxed);
             self.free_area[0].nr_free.fetch_sub(drained, Ordering::Relaxed);
             super::vmstat::note_alloc(self.zone_type, bulk as u64);
             let claimed = bulk.min(BULK_PFNS_MAX);
@@ -637,7 +687,14 @@ impl Zone {
                         // never propagated).
                     }
                 }
-                return result;
+                if result.is_some() {
+                    return result;
+                }
+                // P0-U6: alloc_from_order refused this order's head
+                // (two-owner frame — leaked off every list). Fall through
+                // to the next higher order instead of failing the
+                // allocation while good blocks sit above it.
+                continue;
             }
         }
 
@@ -651,34 +708,37 @@ impl Zone {
             return None;
         }
 
-        // FORENSIC seed detector (fake-OOM family): a block popped from a
-        // free list must be refcount==0 AND carry OnFreelist. A live
-        // refcount here means a live frame was wired into the buddy (it is
-        // about to be handed out a second time); a clear OnFreelist means
-        // the head is not actually linked (counter/list desync). Either is
-        // a primary corruption event — print the first few.
+        // Remove from free list
+        self.remove_from_free_list(head, current_order);
+
+        // P0-U6 bad_page backstop (2026-12-05, fake-OOM family): a popped
+        // block carrying a live refcount is a TWO-OWNER frame — its producer
+        // is a free of a frame some owner still holds (allocated-frame
+        // re-free, or a table/data run freed through the raw path), which
+        // relinked it here. The old detector printed and handed the frame
+        // out anyway: the handout IS the collision (the second owner
+        // scribbles over the first; the cascade ends in the NULL+offset
+        // dereferences observed after the systemd freeze stage). The
+        // reference's check_new_page refuses such a page and leaks it —
+        // mirror that: the block stays off every list (leaked, never
+        // circulated) and the allocation fails loudly instead.
         {
-            // Read-only descriptor access under the zone lock
-            // (INV-MM-2 locked-chain arm).
+            // Descriptor access under the zone lock (INV-MM-2 locked-chain
+            // arm).
             if let Some(p) = super::edges::page_ref_of(head) {
-                let (rc, linked) = (
-                    p.refcount(),
-                    p.test_flag(PageFlag::OnFreelist),
-                );
-                if rc != 0 || !linked {
+                if p.refcount() != 0 {
+                    crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
                     if SEED_ALARMS.fetch_add(1, Ordering::Relaxed) < 8 {
                         crate::pr_err!(
-                            "SEED-ALLOC-BAD-POP pfn={} from order={} (want {}): refcount={} on_freelist={} zone_free_cnt={}",
-                            head, current_order, target_order, rc, linked,
+                            "SEED-ALLOC-BAD-POP pfn={} from order={} (want {}): refcount={} zone_free_cnt={} — REFUSED, two-owner frame leaked (P0-U6)",
+                            head, current_order, target_order, p.refcount(),
                             self.free_pages.load(Ordering::Relaxed)
                         );
                     }
+                    return None;
                 }
             }
         }
-
-        // Remove from free list
-        self.remove_from_free_list(head, current_order);
 
         let mut pfn = head;
         let mut order = current_order;
@@ -837,6 +897,23 @@ impl Zone {
             crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
             crate::debug::driftwatch::MM_POISON_FREES.fetch_add(1, Ordering::Relaxed);
             return;
+        }
+        // P0-U6 (2026-12-05): a free carrying MORE than one reference is
+        // broken in every known caller discipline — put-first teardowns
+        // arrive at 0, the single-reference disciplines (page-table frames
+        // via free_page_table, compaction, vmap stacks) arrive at exactly
+        // 1. rc >= 2 means the block still has two or more owners; linking
+        // it here hands it to a third. Refuse the free (the block leaks
+        // with its owners intact). R15-3 reporting discipline: zone lock
+        // held — taint + counter only, no console traffic.
+        {
+            if let Some(page) = page_desc(pfn) {
+                if page.refcount() > 1 {
+                    crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                    MULTIREF_FREE_COUNT.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
         }
         // Member-state invariant for high-order frees (review 4.4):
         // the block's members are reset by add_to_free_list() when the
@@ -1286,4 +1363,8 @@ pub static ZFREE_CUR: core::sync::atomic::AtomicUsize = core::sync::atomic::Atom
 // OnFreelist double-free tripwire in free_pages().
 pub static SEED_ALARMS: AtomicUsize = AtomicUsize::new(0);
 pub static DOUBLE_FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// P0-U6 (2026-12-05): frees REFUSED because the block still carries two
+/// or more references (multi-owner frame — linking it would hand it to a
+/// third owner). The block leaks with its owners intact.
+pub static MULTIREF_FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
