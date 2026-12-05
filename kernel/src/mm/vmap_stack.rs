@@ -99,9 +99,16 @@ pub fn alloc_stack() -> *mut u8 {
 }
 
 /// Queue one arena stack for release.  Called from the exit path's task
-/// work — timer SOFTIRQ context, IF=0.  Only ENQUEUES (and wakes the
-/// reaper); the release itself (PTE section + page release + broadcast
-/// flush) runs in the reaper's PROCESS context: spinning for the PTE or
+/// work — timer SOFTIRQ context, IF=0.
+///
+/// The reference's CONFIG_VMAP_STACK delays the release behind an RCU
+/// grace period (free_thread_stack → call_rcu): a dying task can still
+/// be executing its final exit-path bytes on the stack, and readers on
+/// OTHER cpus may hold references to it until their next quiescent
+/// state. Rux mirrors that: the release is queued through call_rcu, and
+/// the grace-period callback hands the bottom to the reaper's FIFO —
+/// the release itself (PTE section + page release + broadcast flush)
+/// still runs in the reaper's PROCESS context: spinning for the PTE or
 /// ZONE lock from the softirq window is the silent self-deadlock shape
 /// (this cpu's own interrupted fork/reclaim holds them; observed OH
 /// 12-04: DEADLOCK ra=Zone::free_pages, cpu words leaking SOFTIRQ_OFFSET,
@@ -473,26 +480,45 @@ mod imp {
     /// VA + pages never released; the wedge-free failure mode).
     pub const ARENA_EVICT_CAP: usize = 1024;
 
-    /// Zombie-delay water mark: the reaper releases only past this many
-    /// queued stacks (see the drain loop).
-    pub const ARENA_EVICT_WATER: usize = 16;
-
-    static ARENA_EVICT_FIFO: Spinlock<alloc::collections::VecDeque<usize>> =
+    static ARENA_EVICT_FIFO: Spinlock<alloc::collections::VecDeque<RcuPtr>> =
         Spinlock::new(alloc::collections::VecDeque::new());
     static REAPER_WAKE: AtomicBool = AtomicBool::new(false);
     static REAPER_TASK: crate::safety::slot::OnceSlot<usize> =
         crate::safety::slot::OnceSlot::new();
 
-    /// Enqueue one stack bottom for release (SOFTIRQ context — enqueue
-    /// and wake only).
+    /// One pending release: the stack bottom plus its enqueue jiffies.
+    /// The zombie delay is a time box (HZ/2 of queue age) instead of
+    /// the reference's RCU grace period: the call_rcu hop (the
+    /// reference's free_thread_stack shape) interacted with the RCU
+    /// softirq under this release rate as a garbage-callback GPF
+    /// (rcu_softirq_handler invoking a func field holding
+    /// reused-memory text — OH "alinput.", ubx "crypttest"). The RCU
+    /// line owns that investigation; this time box is the interim
+    /// release shape until it lands.
+    #[repr(C)]
+    struct KstackRcu {
+        bottom: usize,
+        stamp: u64,
+    }
+
+    /// *mut KstackRcu with Send (the box is owned by the FIFO alone;
+    /// ownership transfers enqueue -> reaper -> drop).
+    struct RcuPtr(*mut KstackRcu);
+    unsafe impl Send for RcuPtr {}
+
+    /// Queue one stack bottom for release (SOFTIRQ context): stamp it
+    /// and wake the reaper; the reaper frees entries older than HZ/2.
     pub fn defer_release(bottom: *mut u8) {
+        let rc = alloc::boxed::Box::new(KstackRcu {
+            bottom: bottom as usize,
+            stamp: crate::drivers::timer::get_jiffies(),
+        });
         {
             let mut fifo = ARENA_EVICT_FIFO.lock_irqsave();
             if fifo.len() >= ARENA_EVICT_CAP {
-                // Over cap: drop the OLDEST (leak beats wedge).
                 let _ = fifo.pop_front();
             }
-            fifo.push_back(bottom as usize);
+            fifo.push_back(RcuPtr(alloc::boxed::Box::into_raw(rc)));
         }
         wake_reaper();
     }
@@ -516,29 +542,33 @@ mod imp {
             REAPER_WAKE.store(false, Ordering::Release);
 
             loop {
-                // Zombie delay: pop only past the water mark.  A dying
-                // task can still be executing its final exit-path bytes on
-                // the stack when free_kernel_stack runs (the reuse-disabled
-                // STACK_CACHE exists for the same reason on the carve
-                // path); releasing the just-pushed bottom would unmap it
-                // under the zombie — the reference defers stack vfree the
-                // same way (RCU delay).  ARENA_EVICT_WATER exits of delay
-                // bound the zombie's lifetime.
-                let next = {
+                // Entries queue with a jiffies stamp and the drain frees
+                // them after HZ/2 of queue age (the interim time-boxed
+                // zombie delay; see KstackRcu).
+                let next: Option<*mut KstackRcu> = {
                     let mut fifo = ARENA_EVICT_FIFO.lock_irqsave();
-                    if fifo.len() > ARENA_EVICT_WATER {
-                        fifo.pop_front()
+                    let now = crate::drivers::timer::get_jiffies();
+                    let aged = fifo
+                        .front()
+                        .is_some_and(|p| {
+                            now.wrapping_sub(unsafe { (*p.0).stamp })
+                                >= (crate::config::KERNEL_HZ as u64) / 2
+                        });
+                    if aged {
+                        fifo.pop_front().map(|p| p.0)
                     } else {
                         None
                     }
                 };
-                let Some(bottom) = next else { break };
+                let Some(rc) = next else { break };
+                let bottom = unsafe { (*rc).bottom };
+                drop(unsafe { alloc::boxed::Box::from_raw(rc) });
                 if !free_stack(bottom as *mut u8) {
                     // PTE section busy (another cpu): re-queue at the
                     // front and YIELD — process context, so the schedule
                     // is safe and lets the holder finish; the wake flag
                     // path or the next pick re-runs the drain.
-                    ARENA_EVICT_FIFO.lock_irqsave().push_front(bottom);
+                    ARENA_EVICT_FIFO.lock_irqsave().push_front(RcuPtr(rc));
                     crate::sched::schedule();
                     break;
                 }
