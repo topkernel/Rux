@@ -2061,11 +2061,11 @@ fn panic(info: &PanicInfo) -> ! {
         // heap pointer = a misrouted store).
         #[cfg(feature = "x86_64")]
         {
-            let (rax, rcx, rdx, r11) = arch::trap::pt_regs_caller_regs_for_cpu(cpu);
+            let (rax, rcx, rdx, rsi, rdi) = arch::trap::pt_regs_caller_regs_for_cpu(cpu);
             let _ = write!(
                 w,
-                "INT-CTX regs: rax={:#x} rcx={:#x} rdx={:#x} r11={:#x}\n",
-                rax, rcx, rdx, r11
+                "INT-CTX regs: rax={:#x} rsi={:#x} rdi={:#x} rcx={:#x} rdx={:#x}\n",
+                rax, rsi, rdi, rcx, rdx
             );
         }
     }

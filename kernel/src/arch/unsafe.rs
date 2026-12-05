@@ -14903,25 +14903,25 @@ irq_exit_maybe_preempt_kernel(regs_ref);
         /// moment live only in the per-CPU trap frame. The corruptor class
         /// faults on an indirect call through a poisoned pointer (the rcu
         /// callback func): rax at the #GP IS the value that was called.
-        /// Returns (rax, rcx, rdx, r11); zeros when no frame is recorded.
-        pub fn pt_regs_caller_regs_for_cpu(cpu: usize) -> (u64, u64, u64, u64)  {
+        /// Returns (rax, rcx, rdx, rsi, rdi); zeros when no frame is recorded.
+        pub fn pt_regs_caller_regs_for_cpu(cpu: usize) -> (u64, u64, u64, u64, u64)  {
 
             if cpu >= crate::config::MAX_CPUS {
-                return (0, 0, 0, 0);
+                return (0, 0, 0, 0, 0);
             }
             let p = CURRENT_PT_REGS[cpu].load(core::sync::atomic::Ordering::Relaxed) as *const PtRegs;
             if p.is_null()
                 || (p as u64) < 0xffff_8000_0000_0000
                 || !crate::sched::sched::kernel_ptr_canonical(p as *const u8)
             {
-                return (0, 0, 0, 0);
+                return (0, 0, 0, 0, 0);
             }
             // SAFETY: same contract as pt_regs_rip_for_cpu — the frame page
-            // stays mapped; four scalar reads of the recorded frame, the
+            // stays mapped; five scalar reads of the recorded frame, the
             // consumer tolerates stale values.
             unsafe {
                 let r = &*p;
-                (r.rax, r.rcx, r.rdx, r.r11)
+                (r.rax, r.rcx, r.rdx, r.rsi, r.rdi)
             }
         }
 
