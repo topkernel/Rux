@@ -13675,10 +13675,6 @@ pub mod x86_64 {
                             });
                         }
                     }
-                    // DIE marker: this fault is the one entering the die
-                    // path (the dig reads PF_CRIME[7] to tell the fatal
-                    // frame from benign later kernel faults).
-                    PF_CRIME[7].store(1, core::sync::atomic::Ordering::Relaxed);
                     for &b in b"trap: KERNPANIC pfault badaddr=0x" {
                         crate::console::uart_putc_raw(b);
                     }
