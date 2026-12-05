@@ -9961,10 +9961,17 @@ pub mod x86_64 {
             // saved values in prev->thread are exactly the live-at-entry ones).
             if msrs_switched != 0 {
                 // SAFETY: cached per-task mirror values (register writes).
-                
+                // FS only: the KERNEL_GS_BASE shadow must stay pinned to this
+                // CPU's per-CPU base (load_per_cpu_base) — staging a task's
+                // user gs_base (0 for every task that never called
+                // arch_prctl) into the shadow made the next user-origin
+                // SWAPGS install GS = 0 for the whole kernel side, and the
+                // null-page per-CPU reads that follow (cpu "0xff53", junk
+                // kernel_stack_top) pushed trap frames into the EARLY_TABLES
+                // pool = the live kernel root tables (par-forensics
+                // 2026-12-05, gdbstub watchpoint on EARLY_TABLES[0]+4080).
                     wrmsr(MSR_FS_BASE, prev.thread().fs_base);
-                    wrmsr(MSR_KERNEL_GS_BASE, prev.thread().gs_base);
-                
+
             }
 
             // D-38 (dualslot-elim): the old identity repair store into the
@@ -10152,66 +10159,44 @@ pub mod x86_64 {
             let cc_c2 = crate::debug::cctx::now();
             crate::debug::cctx::add(&crate::debug::cctx::CW_MM_NS, cc_c1);
 
-            // Step 3: FS base (TLS pointer) and the GS shadow
-            // (IA32_KERNEL_GS_BASE). thread.fs_base / thread.gs_base are the
-            // AUTHORITATIVE per-task mirrors — every in-kernel writer keeps both
-            // in sync (arch_prctl ARCH_SET_FS writes cache+MSR, ARCH_SET_GS
-            // writes cache+MSR, flush_thread zeroes cache+MSRs, smp bring-up
-            // zeroes the MSR with ThreadStruct::new() zeroes) — so the switch
-            // needs no rdmsr: the outgoing task's cached values ARE the live
-            // ones, and the incoming pair is written only when it differs from
-            // the outgoing pair (two ping-ponging tasks with distinct TLS
-            // pointers still pay one FS write; same-TLS and the common
-            // zero-shadow GS pairs skip both).
+            // Step 3: FS base (TLS pointer).  thread.fs_base is the
+            // AUTHORITATIVE per-task mirror — every in-kernel writer keeps it
+            // in sync (arch_prctl ARCH_SET_FS writes cache+MSR,
+            // flush_thread zeroes cache+MSRs) — so the switch needs no rdmsr:
+            // the outgoing task's cached value IS the live one, and the
+            // incoming value is written only when it differs from the
+            // outgoing one (two ping-ponging tasks with distinct TLS
+            // pointers still pay one FS write; same-TLS pairs skip it).
             //
-            // The write path itself: with FSGSBASE armed the FS store is
-            // WRFSBASE (a plain instruction, not intercepted) and the GS shadow
-            // pair becomes swapgs + WRGSBASE + swapgs (writes the shadow without
-            // an MSR exit); otherwise the wrmsr pair (intercepted under KVM).
-            // The swapgs pairing in trap.S holds per task as before: the kernel
-            // runs with GS = percpu and the SHADOW carries the task's user GS
-            // base, which SWAPGS installs on the user return.
+            // The GS side is pinned, not switched: the KERNEL_GS_BASE shadow
+            // stays at this CPU's per-CPU base (load_per_cpu_base), so every
+            // SWAPGS — paired or mispaired — leaves GS on the per-CPU area.
+            // Staging next.thread().gs_base (0 for every task that never
+            // called arch_prctl) into the shadow here made the next
+            // user-origin SWAPGS install GS = 0 for the whole kernel side:
+            // %gs:PC_CPU_NUMBER read the NULL page (the IVT word, cpu
+            // "0xff53"), %gs:PC_KERNEL_STACK_TOP handed out junk stack tops,
+            // and the entry pushes wrote trap frames into the EARLY_TABLES
+            // pool = the live kernel root tables — the deterministic ub2404
+            // systemd-assembly freeze (par-forensics 2026-12-05: gdbstub
+            // hardware watchpoint on EARLY_TABLES[0]+4080 caught stub_14
+            // pushing with GS = 0 on 7/8 CPUs).  thread.gs_base keeps being
+            // tracked for ARCH_GET_GS/fork bookkeeping; arch_prctl
+            // ARCH_SET_GS no longer installs (its old install path staged
+            // the user value into the same shadow and re-opened this hole —
+            // the user-visible GS was already pinned to the per-CPU base).
             let fs_prev = prev.thread().fs_base;
-            let gs_prev = prev.thread().gs_base;
             let fs_next = next.thread().fs_base;
-            let gs_next = next.thread().gs_base;
             if crate::arch::x86_64::cpu::fsgsbase_enabled() {
                 if fs_next != fs_prev {
                     // SAFETY: CR4.FSGSBASE armed (gates this branch); fs_next is
                     // the incoming task's cached canonical base.
                      crate::arch::x86_64::cpu::wrfsbase(fs_next) ;
                 }
-                if gs_next != gs_prev {
-                    // Write the SHADOW (KERNEL_GS_BASE) via the MSR — NEVER
-                    // via the FSGSBASE dance.  The native form of this write
-                    // is swapgs + WRGSBASE + swapgs (exchange, write the
-                    // live slot, exchange back): a 2-instruction window in
-                    // which ANY entry that heals its GS pairing with a single
-                    // unpaired swapgs (the stub magic-check heal, kernel
-                    // -origin exit has none) permanently desynchronizes the
-                    // pair — the cpu then runs with a user TLS pointer as the
-                    // ACTIVE kernel GS base (captured live under KVM,
-                    // 2026-12-04: GS base = a bss-tail address, not a PerCpu
-                    // slot; every %gs:PER_CPU read garbage; park slots,
-                    // rsp0 mirrors and IRQ stacks wrong; vmap guard faults;
-                    // triple faults; the OH reset loop).  The reference
-                    // protects the same dance with local_irq_save
-                    // (x86_gsbase_write_cpu_inactive) and pairs its heal in
-                    // paranoid_entry/exit — Rux's NMI/#DB heal is unpaired,
-                    // so the MSR write is the only safe form.  Cost: one MSR
-                    // exit per gs-CHANGING switch pair (rare: same-TLS and
-                    // the common zero-shadow pairs skip both writes).
-                    // SAFETY: cached per-task mirror value.
-                     wrmsr(MSR_KERNEL_GS_BASE, gs_next) ;
-                }
             } else {
                 if fs_next != fs_prev {
                     // SAFETY: cached per-task mirror value.
                      wrmsr(MSR_FS_BASE, fs_next) ;
-                }
-                if gs_next != gs_prev {
-                    // SAFETY: cached per-task mirror value.
-                     wrmsr(MSR_KERNEL_GS_BASE, gs_next) ;
                 }
             }
             let cc_c3 = crate::debug::cctx::now();

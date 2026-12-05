@@ -112,14 +112,17 @@ long64:
 	/* AP boot stack (higher-half VA, mapped by the kernel upper half). */
 	movq	0x0E58(%r15), %rsp
 
-	/* GS base = &PER_CPU[cpu] (BSP-written value); user shadow = 0. */
+	/* GS base = &PER_CPU[cpu] (BSP-written value) in BOTH GS MSRs: the
+	 * SWAPGS shadow must carry the kernel base too, so the user→kernel
+	 * entry SWAPGS (trap.S) lands GS on the per-CPU area instead of the
+	 * zero shadow (a zero shadow made mispaired/unpaired swapgs run the
+	 * kernel with GS = 0 — the NULL page as the per-CPU area; see
+	 * smp.rs load_per_cpu_base, par-forensics 2026-12-05). */
 	movq	0x0E60(%r15), %rax
 	movl	$0xC0000101, %ecx	/* IA32_GS_BASE */
 	movq	%rax, %rdx
 	shrq	$32, %rdx		/* edx = base[63:32]; eax = base[31:0] */
 	wrmsr
-	xorl	%eax, %eax
-	xorl	%edx, %edx
 	movl	$0xC0000102, %ecx	/* IA32_KERNEL_GS_BASE */
 	wrmsr
 

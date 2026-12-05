@@ -7,12 +7,26 @@
 //!
 //! ## GS discipline
 //!
-//! Kernel GS base (IA32_GS_BASE) points at this CPU's [`PerCpu`];
-//! the user shadow (IA32_KERNEL_GS_BASE) stays 0 — glibc keeps its TLS
-//! on FS, so a NULL user GS is the correct ABI state.  Trap/syscall
-//! entries from user mode execute SWAPGS (see trap.S) and the
-//! return-to-user path pairs it back; the trap stubs read the CPU
-//! number from `%gs:PC_CPU_NUMBER`.
+//! BOTH GS MSRs (IA32_GS_BASE and the IA32_KERNEL_GS_BASE shadow) carry
+//! this CPU's [`PerCpu`] base, and they must always do: glibc keeps its
+//! TLS on FS, so a NULL user GS was considered the correct ABI state —
+//! but the trap/syscall entry paths pair SWAPGS on every user→kernel
+//! transition (trap.S), and SWAPGS exchanges the two MSRs.  With the
+//! shadow parked at 0, the kernel side of the first user-origin trap —
+//! and of every trap after a kthread switch re-cleared the shadow —
+//! ran with GS = 0: `%gs:PC_CPU_NUMBER` read the NULL page (the SeaBIOS
+//! IVT word, cpu "0xff53"), `%gs:PC_KERNEL_STACK_TOP` handed out junk
+//! stack tops, and the entry pushes landed wherever that junk pointed —
+//! including the EARLY_TABLES static pool, whose first pages ARE the
+//! live kernel root PDPT/PD.  Each push overwrote root page-table
+//! entries (PDPT entry 510 = the kernel-text 1GB link) until instruction
+//! fetch itself faulted → #DF cascade → machine freeze (par-forensics
+//! lane, 2026-12-05: caught live with a gdbstub hardware watchpoint on
+//! EARLY_TABLES[0]+4080; 7/8 CPUs captured in stub_14 with GS = 0, the
+//! one healthy CPU carrying GS = its own PerCpu base).  With the shadow
+//! carrying the kernel base, every SWAPGS — paired or mispaired — lands
+//! GS back on the per-CPU area; the user continues to see the per-CPU
+//! base as its GS exactly as before (glibc uses FS).
 //!
 //! ## AP bring-up (per CPU)
 //!
@@ -236,20 +250,35 @@ pub(crate) const _: () =
 
 pub(crate) const MSR_GS_BASE: u32 = 0xC000_0101;
 pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
-/// Point this CPU's GS base at its PerCpu slot and zero the user shadow
+/// Point this CPU's GS MSRs at its PerCpu slot — BOTH of them.
+///
+/// The IA32_KERNEL_GS_BASE shadow previously parked at 0 (the "user GS
+/// is NULL" reading of the ABI).  The trap/syscall entry paths pair
+/// SWAPGS on every user→kernel transition, and SWAPGS exchanges the two
+/// MSRs: a zero shadow made the kernel side of those entries run with
+/// GS = 0 — the NULL page as the per-CPU area (cpu "0xff53" from the
+/// IVT, junk kernel_stack_top) — and the resulting wild traps pushed
+/// pt_regs into the EARLY_TABLES pool, i.e. the live kernel root
+/// tables.  With the shadow carrying the kernel base, any SWAPGS —
+/// paired or mispaired — lands GS back on the per-CPU area.  The user
+/// keeps seeing the per-CPU base as its GS (its ABI state is
+/// unchanged: glibc uses FS; arch_prctl(ARCH_SET_GS) keeps tracking
+/// thread.gs_base without installing it, which matches the previous
+/// behavior where installing it corrupted the kernel view).
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-SMP-25): the unsafe floor moved there
 /// verbatim; this safe wrapper keeps the original call path.
-pub 
+pub
 fn load_per_cpu_base(cpu: usize) {
 
 
                                  let base = &PER_CPU[cpu] as *const PerCpu as u64;
-                                 // SAFETY: WRMSR of the GS base MSRs with a kernel .bss address and
-                                 // zero; both values are valid in any context that runs kernel code.
+                                 // SAFETY: WRMSR of the GS base MSRs with a kernel .bss
+                                 // address; both values are valid in any context that runs
+                                 // kernel code.
 
                                      wrmsr(MSR_GS_BASE, base);
-                                     wrmsr(MSR_KERNEL_GS_BASE, 0);
+                                     wrmsr(MSR_KERNEL_GS_BASE, base);
 
                                  // Publish the same base in the offset table trap.S
                                  // paranoid_entry reads without %gs (the FSGSBASE

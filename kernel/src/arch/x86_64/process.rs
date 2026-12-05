@@ -78,14 +78,23 @@ fn flush_thread() {
                           //
                           // GS discipline note: the ACTIVE GS base (0xC0000101) is the
                           // CPU's per-CPU pointer (smp.rs) and must NEVER be cleared
-                          // from task context.  The task's user GS base lives in the
-                          // SWAPGS shadow (0xC0000102) — that is what "no TLS on a
-                          // fresh image" clears here.
-                          // SAFETY: cached-mirror clears (the live per-CPU GS at
+                          // from task context.  The SWAPGS shadow (0xC0000102) must
+                          // NEVER hold a task/user value either: the user→kernel
+                          // entry paths SWAPGS-install the shadow as the ACTIVE
+                          // kernel GS base, and a zero (or user) shadow made the
+                          // kernel run with GS = 0 — the NULL page as the per-CPU
+                          // area (cpu "0xff53" from the IVT, junk kernel_stack_top,
+                          // trap frames pushed into the EARLY_TABLES pool = the
+                          // live kernel root tables; the ub2404 systemd-assembly
+                          // freeze, par-forensics 2026-12-05).  The exec'ing image
+                          // has no user TLS until set_thread_area/arch_prctl
+                          // installs one, and user TLS lives on FS on this port —
+                          // so there is nothing to clear here: leave the shadow at
+                          // the per-CPU base.
+                          // SAFETY: cached-mirror clear (the live per-CPU GS at
                           // 0xC0000101 is untouched — see the note above).
 
                               crate::arch::x86_64::cpu::wrmsr(0xC000_0100, 0); // MSR_FS_BASE
-                              crate::arch::x86_64::cpu::wrmsr(0xC000_0102, 0); // MSR_KERNEL_GS_BASE (user shadow)
 
 
                           // LAZY FPU: the live registers still hold the OLD image's
@@ -108,7 +117,9 @@ pub(crate) const ARCH_SET_FS: u64 = 0x1002;
 pub(crate) const ARCH_GET_FS: u64 = 0x1003;
 pub(crate) const ARCH_GET_GS: u64 = 0x1004;
 pub(crate) const MSR_FS_BASE: u32 = 0xC000_0100;
-pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+// MSR_KERNEL_GS_BASE (0xC000_0102) is intentionally never written from
+// task context: the SWAPGS shadow must stay pinned to this CPU's
+// per-CPU base (smp.rs load_per_cpu_base) — see ARCH_SET_GS above.
 /// arch_prctl(code, addr) — TLS base management. glibc/musl startup calls
 ///
 /// Collected into `arch::arch_floor` (INV-ARCH-PROCESS-5): the unsafe floor moved there
@@ -160,13 +171,18 @@ fn sys_arch_prctl(args: crate::syscall::SyscallArgs) -> i64 {
                                                                     // SAFETY: see ARCH_SET_FS.
 
                                                                         (*current).thread_mut().gs_base = addr;
-                                                                        // closegap/cache-parity: program the SWAPGS shadow too, so
-                                                                        // the live MSR matches thread.gs_base immediately (the
-                                                                        // context switch no longer re-reads the MSR to refresh the
-                                                                        // cache — a stale shadow here would otherwise be saved
-                                                                        // nowhere and visible to userspace until the next switch).
-                                                                        // The ACTIVE GS base (percpu) is untouched, as before.
-                                                                        crate::arch::x86_64::cpu::wrmsr(MSR_KERNEL_GS_BASE, addr);
+                                                                        // GS install note (par-forensics 2026-12-05): the
+                                                                        // SWAPGS shadow (MSR_KERNEL_GS_BASE) must stay
+                                                                        // pinned to this CPU's per-CPU base — staging the
+                                                                        // user addr there made the next user-origin SWAPGS
+                                                                        // install GS = addr (a user VA) as the ACTIVE
+                                                                        // kernel GS base, sending every %gs: per-CPU read
+                                                                        // to user memory and the entry pushes into the
+                                                                        // EARLY_TABLES pool (the live kernel root tables).
+                                                                        // thread.gs_base keeps tracking the requested value
+                                                                        // for ARCH_GET_GS; the live GS view stays pinned to
+                                                                        // the per-CPU area (user TLS lives on FS on this
+                                                                        // port).
 
                                                                     0
                                                                 }
