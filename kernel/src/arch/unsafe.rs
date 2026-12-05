@@ -5477,30 +5477,6 @@ pub mod riscv64 {
                                         gppn, n, PTEI_CUR.load(Relaxed));
                                 }
                             }
-                            // Replay this pid's final syscalls from the global ring.
-                            // Recorded only under rux:sysring (retired dfx=sysring) (perf lane 2026-11).
-                            if crate::trace::EVENT_SYSRING.armed() {
-                                use core::sync::atomic::Ordering::Relaxed;
-                                use crate::syscall::dispatch::{SYSCALL_RING, SYSCALL_CURSOR};
-                                let pid = crate::sched::get_current_pid();
-                                let cur = SYSCALL_CURSOR.load(Relaxed);
-                                let mut shown = 0;
-                                for k in 0..SYSCALL_RING.len() {
-                                    if shown >= 28 { break; }
-                                    let i = (cur + SYSCALL_RING.len() - 1 - k) % SYSCALL_RING.len();
-                                    let e = &SYSCALL_RING[i];
-                                    if e.pid.load(Relaxed) == pid {
-                                        shown += 1;
-                                        crate::pr_err!(
-                                            "  SYSCALL[-{}] pid={} nr={} a0={:#x} a1={:#x} ret={:#x}",
-                                            shown, pid, e.nr.load(Relaxed),
-                                            e.a0.load(Relaxed), e.a1.load(Relaxed), e.ret.load(Relaxed)
-                                        );
-                                    }
-                                }
-                            } else {
-                                crate::pr_err!("  SYSCALL ring off (boot with rux:sysring (retired dfx=sysring))");
-                            }
                             // Replay this pid's full mmap history from the ring.
                             {
                                 use core::sync::atomic::Ordering::Relaxed;

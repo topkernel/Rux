@@ -216,44 +216,6 @@ pub fn taskdump_hex(v: u64) {
     put_hex(v);
 }
 
-/// DFX: replay the forensic syscall ring for one pid (last 48 entries).
-pub fn dump_syscall_ring_for(pid: u32) {    use crate::syscall::dispatch::{SYSCALL_CURSOR, SYSCALL_RING};
-    let cur = SYSCALL_CURSOR.load(core::sync::atomic::Ordering::Relaxed);
-    let len = SYSCALL_RING.len();
-    taskdump_raw_line(b"FTX-RING pid=");
-    taskdump_dec(pid as u64);
-    taskdump_raw_line(b"\n");
-    // Walk backwards from the oldest surviving entry to the newest.
-    let start = if cur > len { cur - len } else { 0 };
-    let mut shown = 0;
-    for i in start..cur {
-        let e = &SYSCALL_RING[i % len];
-        let (p, nr, a0, a1, ret) = (
-            e.pid.load(core::sync::atomic::Ordering::Relaxed),
-            e.nr.load(core::sync::atomic::Ordering::Relaxed),
-            e.a0.load(core::sync::atomic::Ordering::Relaxed),
-            e.a1.load(core::sync::atomic::Ordering::Relaxed),
-            e.ret.load(core::sync::atomic::Ordering::Relaxed),
-        );
-        if p == 0 || p != pid {
-            continue;
-        }
-        taskdump_raw_line(b"FTX-SYS nr=");
-        taskdump_dec(nr as u64);
-        taskdump_raw_line(b" a0=");
-        taskdump_dec(a0);
-        taskdump_raw_line(b" ret=");
-        taskdump_dec(ret as i64 as u64);
-        taskdump_raw_line(b"\n");
-        shown += 1;
-        if shown >= 48 {
-            break;
-        }
-    }
-    if shown == 0 {
-        taskdump_raw_line(b"FTX-RING-EMPTY\n");
-    }
-}
 
 /// DFX: dump a parked task's user stack words that look like code pointers,
 /// read through the task's own page tables (its mm is not active here).

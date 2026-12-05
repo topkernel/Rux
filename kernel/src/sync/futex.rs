@@ -7092,7 +7092,6 @@ pub fn futex_wake_op(
 #[cfg(feature = "dfx-futex-trace")]
 pub fn dfx_dump_futex_state(uaddr: usize, parked_pid: u32) {
     use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
-    use crate::debug::taskdump::dump_syscall_ring_for;
     let bucket = uaddr % HASH_SIZE;
     taskdump_raw_line(b"FTX-STATE u=");
     taskdump_dec(uaddr as u64);
@@ -7151,13 +7150,6 @@ pub fn dfx_dump_futex_state(uaddr: usize, parked_pid: u32) {
     }
     drop(head);
     taskdump_raw_line(b"\n");
-    // Also replay this task's recent syscalls (completed ones) from the
-    // forensic ring — the parked wait never records, so the tail shows
-    // exactly what led up to it. One-shot: the ring is global/boot-long.
-    static RING_DUMPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if !RING_DUMPED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        dump_syscall_ring_for(parked_pid);
-    }
 }
 
 /// do_futex - main dispatch function

@@ -2917,9 +2917,6 @@ pub fn param_stall_dump() {
             }
         }
     }
-    // …and the last 48 syscalls of pid 1 — the userspace loop's actual
-    // behavior at the stall (needs rux:sysforensic (retired dfx=sysforensic) to be recording).
-    crate::debug::taskdump::dump_syscall_ring_for(1);
     // SAFETY: read-only diagnostic walk of pid 1's fdtable.
     let tk = crate::process::edges::borrow_task(task);
     let fdtable = match tk.try_fdtable_mut() {

@@ -1786,33 +1786,6 @@ tracepoints! {
         format!("kind={} root={:#x} b={:#x} pid={}", kind, args[1], args[2], args[3] as i32)
     };
 
-    /// rux:sysring — one row of the forensic SYSCALL_RING's replayed
-    /// views (dfx-migrate migration of `rux:sysring (retired dfx=sysring)`; the event IS the
-    /// family's gate — the ring record at syscall exit, the panic/NOVMA
-    /// replays and the childexit dump all key off it). The record
-    /// mirrors one ring entry: pid, nr, a0, a1, ret. The raw per-
-    /// syscall stream already lives in raw_syscalls:sys_enter/sys_exit;
-    /// this event carries the ring REPLAY rows (childexit sequence,
-    /// census tail) that the hunts grep off the serial.
-    EVENT_SYSRING / sysring_fmt / trace_sysring :
-        "rux", "sysring", 65,
-    print: "\"pid=%d nr=%u a0=%#lx a1=%#lx ret=%#lx\", REC->pid, REC->nr, REC->a0, REC->a1, REC->ret",
-    fields: "\tfield:pid_t pid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:__u32 nr;\toffset:12;\tsize:4;\tsigned:0;\n\
-             \tfield:unsigned long a0;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long a1;\toffset:24;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long ret;\toffset:32;\tsize:8;\tsigned:0;\n",
-    call (pid: u32, nr: u32, a0: u64, a1: u64, ret: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        format!(
-            "pid={} nr={} a0={:#x} a1={:#x} ret={:#x}",
-            args[0] as i32,
-            args[1] as u32,
-            args[2],
-            args[3],
-            args[4],
-        )
-    };
 
     /// rux:ohhunt — one OH graphics-hunt tap row (dfx-migrate migration
     /// of `rux:ohhunt (retired dfx=ohhunt)`; the event IS the family's gate — the drm ioctl
