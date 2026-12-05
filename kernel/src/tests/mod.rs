@@ -302,6 +302,8 @@ pub mod scheduler;
 pub mod process_tree;
 pub mod reparent_safety;
 #[cfg(feature = "unit-test")]
+pub mod cgroup_membership;
+#[cfg(feature = "unit-test")]
 pub mod fork;
 #[cfg(feature = "unit-test")]
 pub mod execve;
@@ -632,6 +634,9 @@ pub fn run_all_tests() {
 
     test_group_start("reparent_safety");
     reparent_safety::test_reparent_safety();
+    // cgroup v2 membership hooks on a synthetic task (attach / migrate /
+    // fork-inherit / exit-leave): kernel/src/tests/cgroup_membership.rs.
+    cgroup_membership::test_cgroup_membership();
 
     test_group_start("fork");
     fork::test_fork();
