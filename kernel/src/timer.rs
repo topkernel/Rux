@@ -325,11 +325,20 @@ pub fn add_timer_wakeup_hres(expires: u64, expires_time: u64, wake_pid: u32) -> 
     // cannot re-enter the locked region.
     #[cfg(feature = "x86_64")]
     if need_reprogram {
+        // P0 (2026-12-05, the post-login hres-gate freeze): the LAPIC
+        // reprogram decisions serialize against the nohz idle-enter
+        // re-arm on ONE lock — unsynchronized, the idle enter could
+        // reprogram/cancel the LAPIC from a stale view right after this
+        // fresh deadline's set_timer, leaving the deadline unarmed into
+        // silence (both cpus idle at login: hres-gate stuck, streak=100
+        // on both). irqsave: the tick re-arm fires from hardirq.
+        let arm_guard = crate::drivers::intc::apic::hres_arm_lock();
         let cpu = crate::arch::cpu_id() as usize;
         let armed = crate::drivers::intc::apic::last_arm_deadline(cpu);
         if armed == 0 || expires_time < armed {
             crate::drivers::timer::set_timer(expires_time);
         }
+        drop(arm_guard);
     }
 
     id

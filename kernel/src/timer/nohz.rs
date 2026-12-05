@@ -316,9 +316,11 @@ fn tick_nohz_stop_tick(cpu: usize, expires: u64) {
     if tick == KTIME_MAX {
         // "If the expiration time == KTIME_MAX, then we simply stop the
         // tick timer." The one-shot arm clamps to the device maximum.
+        let _g = crate::drivers::intc::apic::hres_arm_lock();
         crate::drivers::timer::set_timer(KTIME_MAX);
         return;
     }
+    let _g = crate::drivers::intc::apic::hres_arm_lock();
     crate::drivers::timer::set_timer(tick);
 }
 
@@ -345,6 +347,7 @@ fn tick_nohz_restart_sched_tick(cpu: usize, now: u64, grid: u64) {
     // tick_nohz_restart(): tick_do_update_jiffies64(now) — Rux's jiffies
     // advance from the timebase in the handler; arm the next grid tick.
     let deadline = (now / grid + 1) * grid;
+    let _g = crate::drivers::intc::apic::hres_arm_lock();
     crate::drivers::timer::set_timer(deadline);
 }
 
@@ -483,6 +486,7 @@ pub fn tick_nohz_rearm_local() {
         tick_nohz_restart_sched_tick(cpu, now, grid);
     } else {
         // Not stopped and cannot stop: the plain grid-glue arm.
+        let _g = crate::drivers::intc::apic::hres_arm_lock();
         let deadline = (now / grid + 1) * grid;
         let hres = crate::timer::hres_next_deadline();
         let deadline = if hres < deadline { hres.max(now + 1) } else { deadline };

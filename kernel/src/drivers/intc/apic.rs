@@ -584,6 +584,18 @@ pub static TIMER_ARM_TB: [AtomicU64; crate::config::MAX_CPUS] =
 /// Read by the tick-trap diagnostics to separate "one-shot armed at a
 /// LATER deadline" (kernel coarse arm) from "armed at the deadline,
 /// KVM delivered late" (host term).
+/// The LAPIC one-shot reprogram serialization (the hres-gate race
+/// fix, 2026-12-05): the add-path reprogram (timer.rs) and the nohz
+/// idle-enter/tick re-arms (nohz.rs) take this ONE irqsave lock around
+/// their decision+write pairs — unsynchronized, the idle enter could
+/// reprogram/cancel the LAPIC from a stale view right after a fresh
+/// deadline's set_timer, leaving the deadline unarmed into silence
+/// (the post-login hres-gate freeze, both cpus streak=100).
+pub fn hres_arm_lock() -> crate::sync::spinlock::SpinlockIrqGuard<'static, ()> {
+    static LOCK: crate::sync::spinlock::Spinlock<()> = crate::sync::spinlock::Spinlock::new(());
+    LOCK.lock_irqsave()
+}
+
 pub fn last_arm_deadline(cpu: usize) -> u64 {
     if cpu >= crate::config::MAX_CPUS {
         return 0;
