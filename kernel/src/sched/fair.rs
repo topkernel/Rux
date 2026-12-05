@@ -2200,16 +2200,41 @@ impl CfsRunQueue {
                         );
                     }
                     let aff = ts.cpus_allowed();
+                    // Idle-reachability: an affinity-restricted candidate
+                    // (ksoftirqd/N pinned to its cpu) legally waits for ITS
+                    // cpu while every other pick refuses it — only when NO
+                    // idle cpu is inside the mask does the wait have no
+                    // future (a busy cpu releases it at its next tick
+                    // preemption, an idle cpu picks it here).
+                    let idle_cpus = crate::sched::sched::grq()
+                        .idle_cpus
+                        .load(Ordering::Acquire);
+                    if aff & idle_cpus != 0 {
+                        // an idle cpu can still take it — not a strand
+                        if crate::trace::EVENT_SCHEDTRACE.armed() {
+                            note_pick_skip(task, skip_reason as u8);
+                        }
+                        if skip_count < PICK_SKIP_RING_LEN {
+                            PICK_SKIP_RING_TASK[skip_count]
+                                .store(task as usize as u64, Ordering::Relaxed);
+                            PICK_SKIP_RING_WHY[skip_count]
+                                .store(skip_reason, Ordering::Relaxed);
+                            skip_count += 1;
+                        }
+                        continue;
+                    }
                     let comm_s: &[u8] = {
                         let c = ts.comm();
                         let n = c.iter().position(|&x| x == 0).unwrap_or(c.len());
                         &c[..n.min(16)]
                     };
                     panic!(
-                        "PICK-STRAND-LIVE: RUNNING pid={} comm={} aff={:#x} is refused by every pick while owned by nobody (strand) why={} qword=oncpu={} claim={} pk={} psledger={:?} pick_phase={:?} slots={:?}",
+                        "PICK-STRAND-LIVE: RUNNING pid={} comm={} aff={:#x} by-cpu={} idle_mask={:#x} is refused while owned by nobody and no idle cpu may take it (strand) why={} qword=oncpu={} claim={} pk={} psledger={:?} pick_phase={:?} slots={:?}",
                         ts.pid(),
                         core::str::from_utf8(comm_s).unwrap_or("?"),
                         aff,
+                        cpu_id,
+                        idle_cpus,
                         skip_reason,
                         oncpu_r,
                         claim_r,

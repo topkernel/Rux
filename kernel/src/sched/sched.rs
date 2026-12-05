@@ -87,7 +87,7 @@ pub struct GlobalRunQueue {
     /// Total runnable task count (read atomically for idle checks)
     pub nr_running: core::sync::atomic::AtomicUsize,
     /// Bitmap of idle CPUs: bit N = 1 means CPU N is idle
-    idle_cpus: core::sync::atomic::AtomicU32,
+    pub idle_cpus: core::sync::atomic::AtomicU32,
 }
 
 /// Rotating scan start for find_idle_cpu (review batch 8 — idle spreading).
@@ -1005,7 +1005,7 @@ fn grq_init() {
 }
 
 /// Get a shared reference to GRQ.
-fn grq() -> &'static GlobalRunQueue {
+pub fn grq() -> &'static GlobalRunQueue {
     if !crate::sched::sched::grq_is_ready() {
         panic!("GRQ accessed before initialization");
     }
