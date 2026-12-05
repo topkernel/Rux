@@ -2878,9 +2878,12 @@ pub fn param_stall_dump() {
     let mut unix_rows: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     fdtable.for_each_file(|fd, f| {
         n_total += 1;
-        let ops = f.get_ops().map(|o| o as *const _ as usize).unwrap_or(0);
-        if core::ptr::eq(f.get_ops().unwrap(), &EPOLL_OPS as *const _) {
-            n_epoll += 1;
+        let ops_ptr = f.get_ops();
+        let ops = ops_ptr.map(|o| o as *const _ as usize).unwrap_or(0);
+        if let Some(o) = ops_ptr {
+            if core::ptr::eq(o, &EPOLL_OPS as *const _) {
+                n_epoll += 1;
+            }
         }
         // Unix sockets: queue depth + peer liveness (diag contract —
         // read-only, own locks).

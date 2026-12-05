@@ -2028,9 +2028,18 @@ fn panic(info: &PanicInfo) -> ! {
     // The location is the one irreplaceable datum; emit it before the
     // (possibly truncated) message.
     if let Some(loc) = info.location() {
-        let _ = write!(w, "  Location: {}: {}\n", loc.file(), loc.line());
+        let ok = w.write_str("  Location: ").is_ok()
+            && write!(w, "{}: {}\n", loc.file(), loc.line()).is_ok();
+        if !ok {
+            for &b in b"  Location: <lost; console path failed>\n" { crate::console::uart_putc_raw(b); }
+        }
+    } else {
+        for &b in b"  Location: <none>\n" { crate::console::uart_putc_raw(b); }
     }
-    let _ = write!(w, "PANIC: {}\n", info.message());
+    let msg_ok = write!(w, "PANIC: {}\n", info.message()).is_ok();
+    if !msg_ok {
+        for &b in b"PANIC: <message lost; console path failed>\n" { crate::console::uart_putc_raw(b); }
+    }
 
     // Separator
     let _ = w.write_str("\n---[ end Kernel panic - not syncing ]---\n\n");

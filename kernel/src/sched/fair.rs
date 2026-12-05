@@ -1898,7 +1898,23 @@ impl CfsRunQueue {
         // 1 = on_cpu set (mid switch-out / fast-path repick window),
         // 2 = foreign live claim (claim=X, picker sees X as alive),
         // 3 = affinity mask, 4 = cgroup throttled, 5 = stale claim healed.
+        // first-seen jiffy; panic only on the aged hit.
+        const STRAND_SLOTS: usize = 16;
+        struct StrandWin {
+        task: core::sync::atomic::AtomicU64,
+        first: core::sync::atomic::AtomicU64,
+        }
+        static STRAND_WIN: [StrandWin; STRAND_SLOTS] = {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const ZERO: StrandWin = StrandWin {
+        task: core::sync::atomic::AtomicU64::new(0),
+        first: core::sync::atomic::AtomicU64::new(0),
+        };
+        [ZERO; STRAND_SLOTS]
+        };
+
         let mut skip_count = 0usize;
+        let mut aff_skip_count = 0usize;
         let mut result = None;
 
         // grq-10ns: SUCCESSOR WALK (the reference's rb_next iteration
@@ -2121,6 +2137,21 @@ impl CfsRunQueue {
                 }
 
                 result = Some(task);
+                // A task that just got PICKED is demonstrably not
+                // stranded: reset its strand window, or a hot task's
+                // routine switch-out transient refusals (first load
+                // {on_cpu,claim}, re-read {0,-1} — the race the
+                // ownership comment above documents) would age the
+                // 50-jiffy window across unrelated refusals and fire a
+                // false PICK-STRAND-LIVE (ubx213: systemd-udevd,
+                // aff=0xff, 2.3 MB into boot with every cpu busy).
+                for w in STRAND_WIN.iter() {
+                    if w.task.load(Ordering::Acquire) == task as u64 {
+                        w.task.store(0, Ordering::Release);
+                        w.first.store(0, Ordering::Relaxed);
+                        break;
+                    }
+                }
                 break;
             }
 
@@ -2164,25 +2195,20 @@ impl CfsRunQueue {
                     && pk_r == crate::process::task::PICK_LIVE
                     && !crate::sched::sched::pick_owner_live(task)
                     && !crate::sched::sched::task_is_mid_switch_out(task)
+                    // ubx212 correction: a why=3 (affinity) refusal on
+                    // this shape is NOT a no-future strand — the task's
+                    // own allowed cpu is inside the mask and busy, and a
+                    // busy cpu picks it at its next need_resched (the
+                    // gate's own comment says so). The true strand is a
+                    // protocol refusal: ownership marks (why=1/2) that
+                    // name a cpu which does not have the task, so no pick
+                    // anywhere can take it and no wake re-runs it.
+                    && (skip_reason == 1 || skip_reason == 2)
                 {
                     // Wait-duration gate: a busy cpu holds its candidate's
                     // only-allowed cpu for milliseconds (a legit ksoftirqd
                     // wait); the strand is a refusal that survives 50
                     // jiffies. Side table keyed by task pointer with the
-                    // first-seen jiffy; panic only on the aged hit.
-                    const STRAND_SLOTS: usize = 16;
-                    struct StrandWin {
-                        task: core::sync::atomic::AtomicU64,
-                        first: core::sync::atomic::AtomicU64,
-                    }
-                    static STRAND_WIN: [StrandWin; STRAND_SLOTS] = {
-                        #[allow(clippy::declare_interior_mutable_const)]
-                        const ZERO: StrandWin = StrandWin {
-                            task: core::sync::atomic::AtomicU64::new(0),
-                            first: core::sync::atomic::AtomicU64::new(0),
-                        };
-                        [ZERO; STRAND_SLOTS]
-                    };
                     let now_j = crate::drivers::timer::get_jiffies();
                     let mut aged = false;
                     let mut known = false;
@@ -2270,9 +2296,29 @@ impl CfsRunQueue {
             // every later pick bail out here, and every entry sorting
             // above the walk window is never even VISITED while the
             // callers walk away empty-handed.
-            skip_count += 1;
-            if skip_count >= 32 {
-                break;
+            //
+            // Strand fix (2026-12-05, the ubx211 nmiwd/1 conviction):
+            // affinity-only refusals (why=3, one cpus_allowed AND) must
+            // NOT consume the cap. A pinned task refused why=3 sits
+            // {RUNNING, on_cpu=0, claim=-1} with its own cpu inside the
+            // mask — that cpu's pick takes it the moment it reaches the
+            // node — but with every cpu's walk bailing at 32 refused
+            // pinned neighbours (boot churn: 8 cpus x pinned kthreads),
+            // NO walk ever reaches it and it strands forever (the
+            // caller-side filter drops re-wakes of RUNNING targets, so
+            // nothing re-kicks). The 32 budget now counts only
+            // protocol-significant refusals (ownership/throttle); a
+            // separate hard cap bounds the pathological all-pinned walk.
+            if skip_reason != 3 {
+                skip_count += 1;
+                if skip_count >= 32 {
+                    break;
+                }
+            } else {
+                aff_skip_count += 1;
+                if aff_skip_count >= 1024 {
+                    break;
+                }
             }
         }
 

@@ -74,9 +74,19 @@ impl PanicPolicy {
 /// Run the policy. Never returns.
 pub fn apply() -> ! {
     match PanicPolicy::current() {
-        PanicPolicy::Halt => loop {
-            crate::arch::cpu::wfi();
-        },
+        PanicPolicy::Halt => {
+            // This cpu is dead and parked forever. The panic entered
+            // from whatever bookkeeping the panicking context held
+            // (irq/preempt bits) and will never unwind to restore
+            // them; leave them stranded and the tick-side PREEMPT-LEAK
+            // watcher spams the serial once a second forever. One
+            // store zeroes this cpu's count — the park itself keeps
+            // the cpu out of every scheduler decision.
+            crate::interrupt::preempt::reset_this_cpu_count();
+            loop {
+                crate::arch::cpu::wfi();
+            }
+        }
         PanicPolicy::RebootNow => {
             crate::println!("panic: rebooting (panic= immediate)");
             crate::process::reboot::panic_reboot();

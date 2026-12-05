@@ -142,6 +142,19 @@ fn this_word() -> Option<&'static PreemptWord> {
 
 /// Remote diagnostic read of cpu `cpu`'s count (Relaxed; a concurrent
 /// own-CPU update may win — the value is a sample, not a barrier).
+/// Park hygiene (panic_policy::apply): the panicked cpu is dead and
+/// parked forever; the panic entered from whatever bookkeeping the
+/// panicking context held and will never unwind to restore it. Zero
+/// the word so the tick-side PREEMPT-LEAK watcher does not spam the
+/// serial once a second for the rest of the boot. Dead-cpu hygiene,
+/// not a heal: nothing reads this count for scheduling on a parked
+/// cpu (it never re-enters the scheduler).
+pub fn reset_this_cpu_count() {
+    if let Some(w) = this_word() {
+        w.cnt.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub fn cpu_preempt_count(cpu: usize) -> i32 {
     if cpu < crate::config::MAX_CPUS {
         PREEMPT_WORDS[cpu].cnt.load(core::sync::atomic::Ordering::Relaxed)
