@@ -772,3 +772,33 @@ Hand-off: the heapaudit round owns the hunt (stack-align lane). The
 per-boot strike is deterministic enough to bisect: the text content
 names journald's control socket as the path in flight at every
 observed strike.
+
+## The time-box interim's wedge, located (2026-12-05, for the stack
+## align lane): Arc<VFS object> final drop takes VFS_STATE in softirq
+
+The time-box build (7e6f9514c) wedges at the services stage with a
+SOFTIRQ-STUCK storm (225 watchdog reports, no panic). HMP on the
+frozen machine:
+
+```
+cpu0/cpu1 both spinning in RawSpinlock::lock,
+  RBX = 0xffffffff80745fa8 = fs::vfs::VFS_STATE
+  callers: alloc::rcs::Arc drop paths (+0x1ee / +0x31d) — an
+  Arc<VFS object> final-ref drop
+  DEADLOCK reports: locked=0x01 = holder bitmap bit0 = cpu0 —
+  but cpu0 itself is IN the spin loop: self-held (the softirq
+  interrupted a task context holding VFS_STATE, and the softirq's
+  own Arc drop asks for the same lock on the same CPU)
+```
+
+Chain: the time-box zombie delay releases stacks from the timer
+softirq context → the release cascade drops the last Arc references
+to VFS objects → the object Drop takes VFS_STATE → self-deadlock
+against the interrupted task context. This is the exact context
+problem the reference's dput solves with trylock + defer-to-
+process-context (dentry_kill never spins on the parent locks from
+atomic context — it defers). The reaper-process-context shape of the
+first RCU-delay fix had this right; the interim time box moved the
+release back into atomic context and reintroduced the face. Hand-off:
+the lane iterating the interim has the full anatomy; the durable
+shape is the reference's (deferral, not a longer/shorter delay).
