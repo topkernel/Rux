@@ -1036,3 +1036,47 @@ spends its budget refusing it (the walk-cost face).
 
 Method note: the SKIP_HIST physical-read scan works end to end
 (skiphist-scan.py; the physical window 0x12e3d68 = VA-0xffffffff80000000).
+
+## The ext4 deadlock identified (2026-12-05, user-confirmed): the
+## journal stop waits for sibling handles under the VFS mutation mutex
+
+The user identified the stall face as an ext4 deadlock. The cycle,
+matching every capture this round:
+
+- Task A (unlink/create/mkdir): takes VFS_MUTATION_LOCK (SleepMutex,
+  the lookup+mutate window guard at vfs.rs:3787/3958) → the ext4
+  inode op takes EXT4_BIG_LOCK → jbd2_journal_stop → the wait loop
+  (transaction.rs 360-425) waits for txn.t_updates to drain.
+- t_updates drains only when the SIBLING handles stop — and every
+  sibling's journal_start/stop runs inside its OWN vfs_* mutation
+  call, BLOCKED on the mutex A holds. The K2 comment (2026-11-30)
+  documented this hostage family: the old 1M-iteration spin wedged
+  the VFS lock for 45 minutes (12 instances).
+- The K2 fix bounded the wait (600 schedule rounds, then spin_loop
+  to the 30 s EIO deadline) — the wedges became 30-second whole-FS
+  freezes instead of 45-minute ones. The hostage structure itself
+  remains: A still holds BOTH locks through the entire wait.
+- Downstream chain: the 30 s freezes stall services → systemd
+  throttles their cgroups → the walk-refusal histogram's 30-60K
+  throttled refusals (the SKIP_HIST capture above) → strand panics
+  on the throttle-refused tasks' kin. The histogram counts are the
+  systemd-side symptom of THIS deadlock.
+
+The reference shape: journal stop waits on the transaction holding
+NO namespace/VFS locks (the reference's VFS locks protect the
+namespace window and are released before journal activity; journal
+handles are per-filesystem and never need the namespace lock to
+drain).
+
+Fix plan (next session, with the per-caller restructure):
+- The journal-stop wait loop must run with BOTH locks released —
+  release VFS_MUTATION_LOCK + EXT4_BIG_LOCK for the wait rounds and
+  reacquire after. SleepMutex has release_if_owner(pid) but the
+  scoped guard's Drop would double-release — the release needs the
+  guard-lifetime restructure at the vfs_* callers (the reference's
+  own structure: namespace lock scope ends before journal activity)
+  or a manual guard that tolerates mid-section release.
+- Sanity: EXT4_BIG_LOCK still serializes the fs-side mutation; the
+  VFS window's lookup already resolved. Interleaving another
+  mutation during the wait is the reference's normal parallelism
+  (per-inode i_rwsem there, no global VFS mutex at all).
