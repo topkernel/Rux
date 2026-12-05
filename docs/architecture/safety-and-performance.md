@@ -2791,3 +2791,20 @@ path, all eight softirq vectors, the threaded IRQ kthreads, and the
 call_rcu callbacks. One violation found and fixed (the
 free_kernel_stack softirq spin); everything else verified clean by
 the same method.
+
+## The APIC error vector landed (2026-12-05): the ESR self-report
+## works and fired on its first boot
+
+The reference facility gap is closed: LVT ERR armed on every cpu
+(xAPIC 0x370 / x2APIC 0x83F → vector 0xE6), the handler is the
+reference's sysvec_error_interrupt shape (ESR tickle per the 3AP
+erratum, read, the 8-reason decode, rate-capped print). It fired on
+its FIRST boot: "APIC error on CPU1: 14 : Send accept error :
+Redirectable IPI" — 27+ reports, starting at the smp bringup moment
+(cpu1 online) and repeating: cpu1's sends are hitting a destination
+that does not accept. Attribution open (PV-IPI path / bringup latch
+residue / a destination that died): the report channel now exists —
+every accepted-vs-refused IPI event is visible on the console, and
+the INIT-face hypothesis (IPIs aimed at a cpu parked in
+INIT/SIPI-wait) is directly testable: refused sends ARE the face's
+witness.

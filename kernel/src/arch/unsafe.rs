@@ -14921,6 +14921,7 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                     static stub_227: u8;
                     static stub_228: u8;
                     static stub_229: u8;
+                    static stub_230: u8;
                     static stub_129: u8;
                     // vector 2 NMI gate (debug-alignment GAP 1): dedicated
                     // entry — its own handler call and a bare restore tail,
@@ -14942,10 +14943,12 @@ irq_exit_maybe_preempt_kernel(regs_ref);
                     &raw const stub_40, &raw const stub_41, &raw const stub_42, &raw const stub_43,
                     &raw const stub_44, &raw const stub_45, &raw const stub_46, &raw const stub_47,
                 ];
-                // LAPIC timer (0xE0) + IPI vectors 0xE1..0xE5 (see arch/x86_64/ipi.rs).
-                let apic_stubs: [*const u8; 6] = [
+                // LAPIC timer (0xE0) + IPI vectors 0xE1..0xE5 + APIC error
+                // 0xE6 (see arch/x86_64/ipi.rs).
+                let apic_stubs: [*const u8; 7] = [
                     &raw const stub_224, &raw const stub_225, &raw const stub_226,
                     &raw const stub_227, &raw const stub_228, &raw const stub_229,
+                    &raw const stub_230,
                 ];
 
                 // SAFETY: single-CPU boot section; the static-mut IDT is

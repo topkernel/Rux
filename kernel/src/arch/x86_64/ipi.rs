@@ -37,9 +37,10 @@ pub const VECTOR_RESCHEDULE: u64 = 0xE2;
 pub const VECTOR_TLB_FLUSH: u64 = 0xE3;
 pub const VECTOR_STOP: u64 = 0xE4;
 pub const VECTOR_IRQ_WORK: u64 = 0xE5;
+pub const VECTOR_APIC_ERROR: u64 = 0xE6;
 
 pub const IPI_FIRST: u64 = VECTOR_CALL_FUNCTION;
-pub const IPI_LAST: u64 = VECTOR_IRQ_WORK;
+pub const IPI_LAST: u64 = VECTOR_APIC_ERROR;
 
 // ============================================================================
 // IPI types (interface parity with the riscv64 twin)
@@ -334,6 +335,13 @@ fn handle_ipi_vector(vector: u64, regs: &crate::arch::pt_regs::PtRegs) {
                                                                            VECTOR_IRQ_WORK => {
                                                                                // The reference's IRQ-work vector; this tree
                                                                                // has no irq-work queue users yet.
+                                                                           }
+                                                                           VECTOR_APIC_ERROR => {
+                                                                               // The reference's sysvec_error_interrupt:
+                                                                               // the local APIC's ESR self-report (bad
+                                                                               // ICR writes, illegal vectors). The body
+                                                                               // lives with the other LVT programming.
+                                                                               crate::drivers::intc::apic::esr_error_handler();
                                                                            }
                                                                            _ => {}
                                                                        }

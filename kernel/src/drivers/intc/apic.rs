@@ -55,6 +55,13 @@ const XAPIC_TIMER_INIT: u32 = 0x380;
 const XAPIC_TIMER_CURR: u32 = 0x390;
 const XAPIC_TIMER_DIV: u32 = 0x3E0;
 const XAPIC_LVT_LINT0: u32 = 0x350;
+/// LVT error entry (xAPIC / x2APIC MSR form) — the reference's APIC_LVTERR.
+const XAPIC_LVT_ERROR: u32 = 0x370;
+const X2APIC_LVT_ERROR: u32 = 0x83F;
+/// The local APIC error vector: the ESR self-report (the reference's
+/// ERROR_APIC_VECTOR role). Routed by the 0xE6 stub into
+/// esr_error_handler below.
+pub const APIC_ERROR_VECTOR: u8 = 0xE6;
 const XAPIC_LVT_LINT1: u32 = 0x356;
 const XAPIC_TPR: u32 = 0x080;
 // xAPIC ISR/IRR bits 255:224 (SP-5 r5 trap: vector 0xE0 lives there)
@@ -1302,6 +1309,15 @@ pub fn init() {
     // LINT0 = ExtINT (virtual wire keeps the 8259 flowing), LINT1 masked.
     reg_write(XAPIC_LVT_LINT0, X2APIC_LVT_LINT0, LVT_EXTINT);
     reg_write(XAPIC_LVT_LINT1, X2APIC_LVT_LINT1, LVT_MASKED);
+    // LVT error entry: ESR self-report on THIS cpu (the reference arms
+    // LVTERR on every cpu in setup_local_APIC). Bad ICR writes (the
+    // INIT-face candidate) latch the ESR on the SENDING cpu and fire
+    // this vector — the sender names its own bad write.
+    reg_write(
+        XAPIC_LVT_ERROR,
+        X2APIC_LVT_ERROR,
+        APIC_ERROR_VECTOR as u32,
+    );
 
     // Discover CPUs (MADT); a missing table degrades to single-CPU.
     map_acpi_windows();
@@ -1354,8 +1370,61 @@ pub fn init_secondary() {
     // FIFO stayed full, line high, no further interrupt).
     reg_write(XAPIC_LVT_LINT0, X2APIC_LVT_LINT0, LVT_EXTINT | LVT_MASKED);
     reg_write(XAPIC_LVT_LINT1, X2APIC_LVT_LINT1, LVT_MASKED);
+    // LVT error entry on the AP too (same ESR self-report; the reference
+    // arms LVTERR on every cpu).
+    reg_write(
+        XAPIC_LVT_ERROR,
+        X2APIC_LVT_ERROR,
+        APIC_ERROR_VECTOR as u32,
+    );
 
     timer_start();
+}
+
+/// sysvec_error_interrupt (the reference's shape): tickle the ESR first
+/// (write 0 — Pentium erratum 3AP), read it, decode the 8 reason bits.
+/// Runs on the LOCAL vector (hardirq, IF=0): console print with the
+/// standing budget discipline (static-N cap — an error storm cannot
+/// flood the console).
+pub fn esr_error_handler() {
+    // First tickle the hardware, only then report what went on.
+    reg_write(XAPIC_LVT_ERROR, X2APIC_LVT_ERROR, APIC_ERROR_VECTOR as u32);
+    let v = reg_read(0x280, 0x803) & 0xff;
+    if v == 0 {
+        return;
+    }
+    static ESR_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let n = ESR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n >= 32 {
+        return;
+    }
+    static REASONS: [&str; 8] = [
+        "Send CS error",             /* APIC Error Bit 0 */
+        "Receive CS error",          /* APIC Error Bit 1 */
+        "Send accept error",         /* APIC Error Bit 2 */
+        "Receive accept error",      /* APIC Error Bit 3 */
+        "Redirectable IPI",          /* APIC Error Bit 4 */
+        "Send illegal vector",       /* APIC Error Bit 5 */
+        "Received illegal vector",   /* APIC Error Bit 6 */
+        "Illegal register address",  /* APIC Error Bit 7 */
+    ];
+    let mut bits = v;
+    let mut reasons = alloc::string::String::new();
+    let mut i = 0usize;
+    while bits != 0 {
+        if bits & 0x1 != 0 {
+            reasons.push_str(" : ");
+            reasons.push_str(REASONS[i]);
+        }
+        i += 1;
+        bits >>= 1;
+    }
+    crate::pr_err!(
+        "APIC error on CPU{}: {:02x}{}",
+        crate::arch::cpu_id(),
+        v,
+        reasons
+    );
 }
 
 fn reg_read(reg_xapic: u32, msr_x2apic: u32) -> u32 {
