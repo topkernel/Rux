@@ -3188,3 +3188,107 @@ recorded as leftover 3.
    wait silently becomes untimed) and re-arms it only after a wake, so a
    timer that fires before the park is lost the same way. Both make a
    bounded wait unbounded.
+
+## Stress-fleet round (2026-12-06): three bugs the exec, timer and socket-pair storms found
+
+The stress fleet runs one QEMU x86_64 + KVM boot per class (`-smp 2 -m 2G`,
+`init=/test/stress-ng/rsrun`, the class's command injected through
+debugfs, the verdict read from the serial log: CLEAN / FAILRC / WEDGE /
+TIMEOUT). Forty-six classes ran against `main` 25fa8d4f3; three kernel
+bugs surfaced in the first ten rounds. Each is fixed at its source and
+has a before/after count on the same rig.
+
+**1. exec reached the new image's entry through the OLD page tables
+(4b02fe42a).** The page-table root was switched first and the mm slot
+later, with interrupts on and an `Arc::new` in between. `context_switch`
+loads the root from `task->mm`, so a preemption in that gap re-loaded
+the old root on the way back and the task finished exec on the old
+tables. The other order is not safe either: swapping the slot first ran
+the old Arc's drop before the root switch, and its teardown freed frames
+this CPU was still translating through.
+
+*Fix.* `Task::swap_address_space` installs the new mm and hands the
+displaced Arc back; exec runs it and `exec_switch_address_space` inside
+one irq-off section (the reference's `exec_mmap()`) and drops the old
+Arc after the section.
+
+*Evidence.* Exec storm (4 workers fork + exec /bin/true). Unfixed: 3
+children dead at `_start` in 3950 execs of one boot, all
+`USEGV comm='true' rip=0x4010bd cr2=0x0` - the entry address decoded
+through the parent's image, whose bytes there are `00 00`. Fixed: 0 in
+908,159 execs across 7 boots.
+
+**2. The pending-signal queue lock was taken without irqs saved
+(8fafbfcb4).** `SigQueue` was a plain `Spinlock<VecDeque<SigInfo>>`, and
+the queue is also used from hardirq context: a high-resolution timer
+that expires inside the clock interrupt (`timer::expire_hres_inline`)
+delivers its SIGEV_SIGNAL there. A task holding the lock in
+`SigPending::add` was interrupted by its own CPU's timer interrupt, the
+handler re-entered `enqueue` and spun on the lock the interrupted code
+still holds, at IF=0.
+
+*Fix.* Every access takes `lock_irqsave` (the reference's siglock and
+`it_lock` discipline). Enqueue grows the deque outside the section
+(`SigQueue::lock_with_room`): the push at capacity reallocated under
+the irqsave section, against the 115th discipline.
+
+*Evidence.* Timer storm (4 workers arming interval timers, 60 s).
+Unfixed: 8 boots = 2 CLEAN / 2 TIMEOUT / 4 WEDGE, every wedged boot
+ending in `DEADLOCK: spinlock stuck ... locked=0x02` with the request
+address in `<rux::signal::SigPending>::add +0x54`. Fixed: 8 of 8 CLEAN
+on 25fa8d4f3 + the fix, and 8 of 8 CLEAN on 47a6735d7 + the three fixes.
+
+**3. A blocking AF_UNIX stream send returned a prefix of the request
+(01315c95e).** `unix_send`'s enqueue gate cut the payload to the
+receiving queue's remaining room for blocking senders too. The
+reference's `unix_stream_sendmsg()` queues whole skbs (sized by the send
+buffer) and blocks for room until the whole request is queued; a partial
+count is the non-blocking sender's answer only.
+
+*Fix.* The prefix applies to the non-blocking path alone.
+
+*Evidence.* Socket-pair storm (4 workers, 4 KB writes through
+`socketpair(AF_UNIX, SOCK_STREAM)`). Unfixed: `RS-ERR short write
+worker=N n=1072` in 8 of 8 boots. Fixed: none in 12 boots (6 on
+25fa8d4f3 + the three fixes, 6 on 47a6735d7 + the three fixes).
+
+**Verification** (the merged tree, 47a6735d7 + the three fixes). x86_64
+suite 2155 PASS / 0 FAIL. riscv64 suite 2337 PASS / 0 FAIL. aarch64
+build rc=0. The same kernel ran the targeted storms above and the
+fleet's classes for two rounds.
+
+**Leftovers.**
+1. OPEN - the exec storm exhausts the kernel heap. On the merged tree
+   3 of 4 boots refuse `fork` with `clone-gate: ENOMEM` after
+   132,039-224,198 execs (the gate is 8 MiB of free heap). The heap
+   census (`trace_event=memwatch`, read out with sysrq `m` every 4 s)
+   shows what grows: 25,168 order-2 blocks (16 KiB - the Task), 25,161
+   single pages (the forked child's signal structure) and 7,487
+   order-4 blocks, i.e. tasks that exited and were not released. It is
+   a backlog, not a straight leak: in one boot the heap went 495 MB
+   (4 s) -> 57 MB (8 s) -> 826 MB (12 s) -> 966 MB, exhausted - the
+   backlog is released in one batch when a grace period completes, and
+   the storm fills the heap between two of them. After the exhaustion
+   every counter stayed frozen for 60 s, and the log carries
+
+       rcu: INFO: rcu_sched self-detected stall on CPU (jiffies since
+       grace-period start 2103)
+       rcu: cpu=1 gp_seq=0x65 this_cpu_gp_seq=0x65 core_needs_qs=0
+       cpu_no_qs=0 dynticks=0xb04f000 preempt=0x10000 pid=0()
+
+   twice more at 4207 and 6303 jiffies with the same `gp_seq`: one
+   grace period (0x65) did not complete for 63 s while the printing
+   CPU owed nothing - the other CPU did. Not fixed; next step is the
+   reporting CPU's state at that point.
+2. OPEN, probably closed by 161c24b62 - the writer/reader mutual wait
+   (both ends asleep in `write` / `read` on one pipe or socket pair,
+   only SIGKILL unwedged them; 2 of 8 boots before that fix). Its shape
+   is the lost-wake round's: the reader's wake lands before the writer
+   queues its wait entry, and a preemption parks the writer between
+   `prepare_to_wait` and its condition check. On 47a6735d7 + the three
+   fixes the socket-pair storm is 6 of 6 CLEAN; a multi-boot run of the
+   dedicated detector is still owed.
+3. Not diagnosed yet, deterministic FAILRC classes: px-brksegv-churn
+   (`BRKSEQ-GROW-FAIL`), px-execaudit, px-gwp-churn, px-futex-lost,
+   px-subreap-churn, px-unixstress, px-forkbench, px-oomchurn,
+   px-vma-storm.

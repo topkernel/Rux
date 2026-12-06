@@ -366,6 +366,23 @@ Rules:
     may only shrink. A pin must not span a context switch (the count
     bracket would split across two CPUs' words — `__schedule` drops
     its pin at the GRQ acquire) and must not be held across a sleep.
+13. A spinlock that hardirq context also takes is taken with irqs
+    saved at EVERY site — the reference's
+    `spin_lock_irqsave(&sighand->siglock)` and
+    `spin_lock_irqsave(&timr->it_lock)`. A plain `lock()` holder is
+    interrupted on its own CPU by the handler that re-enters the same
+    lock and spins on it at IF=0. When a shared structure is introduced,
+    name its hardirq users; when one is added, convert every accessor
+    with it. The container growth such a conversion exposes allocates
+    outside the section (rule 2). Incident (2026-12-06): the per-task
+    signal queue was a plain `Spinlock<VecDeque<SigInfo>>` in all ten
+    accesses while a high-resolution timer expiring inside the clock
+    interrupt (`timer::expire_hres_inline`) delivers its SIGEV_SIGNAL
+    there; the stress fleet's timer storm (4 workers arming interval
+    timers) wedged 4 of 8 boots with `DEADLOCK: spinlock stuck ...
+    locked=0x02`, ra in `SigPending::add`. Fixed by `lock_irqsave()`
+    everywhere plus `SigQueue::lock_with_room`, which grows the deque
+    before the section.
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
@@ -402,6 +419,9 @@ Review for:
       `CpuWord` token (INV-PCPU-1). Does `scripts/percpu_gate.py`
       stay clean, and does a new allowlist row carry its context
       verdict?
+- [ ] Any lock that an interrupt handler (or something it calls) takes
+      while one of its sites acquires it without `lock_irqsave()`? Name
+      the hardirq users of every new shared structure.
 
 ## 4. Scheduler and task lifecycle
 
@@ -474,6 +494,20 @@ Rules:
    the interrupt taken between `prepare_to_wait` and the condition
    check), no grace period started again, and every exiting task leaked
    its 14,848-byte Task until ALLOCTHROW panicked the boot.
+8. exec installs the new mm with ONE irq-off section for both the mm
+   slot and the page-table root — `Task::swap_address_space` followed
+   by `exec_switch_address_space` — and releases the old mm's last
+   reference only after it: the reference's `exec_mmap()` (`tsk->mm` and
+   `activate_mm()` together, `mmput(old)` afterwards). `context_switch`
+   loads the root from `task->mm`, so with interrupts on between the
+   two steps a preemption on the way back re-loads the OLD root and the
+   task finishes exec on the old tables; releasing the old mm before
+   the root switch frees frames the CPU is still translating through.
+   History (2026-12-06, the stress fleet's exec storm): the root was
+   switched first and the slot swapped later, an `Arc::new` in between;
+   3 children exec'ing /bin/true died at `_start` with cr2=0 in 3950
+   execs of one boot (the entry address decoded through the parent's
+   image), and 0 in 908,159 execs across 7 fixed boots.
 
 Review for:
 - [ ] Any path that re-links a task, rewrites a current slot or
@@ -485,6 +519,9 @@ Review for:
 - [ ] Any second-resume path that bypasses the affirm CAS?
 - [ ] Any lazy kthread spawn reachable from atomic/idle context? Any struct of a kilobyte or more passed or returned by value on a kernel stack?
 - [ ] Any preemption point that calls the voluntary `schedule()` (it would deactivate a task that wrote a sleeping state but has not evaluated its condition yet)? A new wait site re-checks its condition after `prepare_to_wait` and re-prepares on every loop.
+- [ ] Any mm install whose slot swap and root switch are not inside one
+      irq-off section, or whose old mm is dropped before the root
+      switch?
 
 ## 5. Syscall and ABI conformance
 
@@ -516,6 +553,18 @@ Rules:
    with the exact size.
 5. Alias mounts (tracefs/debugfs-class) share one inode set; a mount
    that aliases another's tree must not create a second identity.
+6. A blocking stream write never returns a partial count for lack of
+   buffer room: the reference's `unix_stream_sendmsg()` queues whole
+   skbs (sized by the send buffer) and blocks for room —
+   `unix_wait_for_peer`, then retry — until the whole request is
+   queued. A partial count is the NON-BLOCKING sender's answer only
+   (`EAGAIN` when nothing was queued), so a "truncate to the remaining
+   room" gate belongs on the non-blocking path alone. Incident
+   (2026-12-06): `unix_send`'s enqueue gate cut the payload to the
+   receiving queue's remaining room for blocking senders too; the
+   stress fleet's socket-pair storm reported `short write n=1072` for
+   a 4 KB `write(2)` in 8 of 8 boots, and the tail of a split request
+   reached the reader as a record of its own.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -523,6 +572,9 @@ Review for:
 - [ ] Optional args validated conditionally, mirroring the reference?
 - [ ] Every fd→private-data downcast guarded by an ops/type check?
 - [ ] Any new mount/tree sharing that could split inode identity?
+- [ ] Any blocking I/O path that returns a partial count for an
+      internal reason (buffer room, a segment limit) instead of
+      waiting? Compare with the reference's blocking path.
 
 ## 6. Error handling and panic discipline
 
