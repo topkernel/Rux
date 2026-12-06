@@ -422,6 +422,10 @@ pub mod devfs_append;
 #[cfg(feature = "unit-test")]
 pub mod ext4_dir_times;
 
+// ===== unix datagram sendto to an abstract address =====
+#[cfg(feature = "unit-test")]
+pub mod unix_abstract_dgram;
+
 // ===== getdents64 listing cache (F4 route-4) =====
 #[cfg(feature = "unit-test")]
 pub mod getdents_cache;
@@ -906,6 +910,10 @@ pub fn run_all_tests() {
     // ext4 directory inode time stamp (tests/ext4_dir_times.rs): the
     // slot verifies again after the stamp on a metadata_csum filesystem.
     ext4_dir_times::test_ext4_dir_times();
+
+    // unix datagram sendto to an abstract address (tests/unix_abstract_dgram.rs):
+    // the reply path to an autobound sender.
+    unix_abstract_dgram::test_unix_abstract_dgram();
 
     // VMA vm_ops open/close accounting and the DRM GEM mapping-reference
     // protocol built on it (tests/vma_vmops.rs, INV-VMA-5).

@@ -751,6 +751,13 @@ fn key_shown(s: &str) -> &str {
 /// bound socket is the CALLER's "no node" case (ECONNREFUSED).
 fn fs_reg_key(raw: &str) -> Result<String, i32> {
     const PATH_LIMIT: usize = 4096;
+    // An abstract name is its own registry key: the caller resolves it
+    // directly (unix_connect, unix_send).
+    debug_assert!(
+        !raw.starts_with('\0'),
+        "unix: abstract name {:?} must not reach the filesystem resolver",
+        raw
+    );
     if raw.len() > PATH_LIMIT {
         return Err(-36); // ENAMETOOLONG
     }
@@ -2054,11 +2061,23 @@ pub fn unix_send(
                     autobind(sock);
                 }
                 if let Some(a) = dest {
-                    // sendto resolves to the node's inode identity — a
-                    // symlink alias reaches the same DGRAM target.
-                    let key = match fs_reg_key(&a.key) {
-                        Ok(k) => k,
-                        Err(e) => return Err(e), // lookup errno (ENOENT, ...)
+                    // An explicit destination resolves the way connect(2)
+                    // does: a filesystem path to the node's inode identity
+                    // (a symlink alias reaches the same DGRAM target), an
+                    // ABSTRACT name (leading NUL) as the registry key
+                    // itself. Running the abstract key through the
+                    // filesystem resolver failed every send to an abstract
+                    // address with ENOENT, so a server's reply to the
+                    // autobound address of an unbound client never left
+                    // (reference unix_dgram_sendmsg → unix_find_other →
+                    // unix_find_socket_byname).
+                    let key = if a.key.starts_with('\0') {
+                        a.key.clone()
+                    } else {
+                        match fs_reg_key(&a.key) {
+                            Ok(k) => k,
+                            Err(e) => return Err(e), // lookup errno (ENOENT, ...)
+                        }
                     };
                     match lookup(&key) {
                         Some(t) => t,
