@@ -3178,8 +3178,8 @@ recorded as leftover 3.
    `swait_event_idle_exclusive` is not interruptible); with Rux's
    hung-task detector having no TASK_IDLE state, the interruptible wait
    is the one that is not reported as a hang, so it stays.
-3. OPEN — the second park, not caused by this change and not fixed by
-   it: a grace period in progress that only the kthread's
+3. CLOSED (the RCU round below) — the second park, not caused by this
+   change and not fixed by it: a grace period in progress that only the kthread's
    forced-quiescent-state pass can finish (two boots: `qsmask=0x10`, one
    cpu still owing a quiescent state with its own `core_needs_qs=0`),
    and the kthread parked in the FQS timed wait with no wake timer
@@ -3187,7 +3187,9 @@ recorded as leftover 3.
    entry (`add_timer_wakeup` returns 0 when the pool is full and the
    wait silently becomes untimed) and re-arms it only after a wake, so a
    timer that fires before the park is lost the same way. Both make a
-   bounded wait unbounded.
+   bounded wait unbounded. Both are fixed: the predicate
+   (af8429984) and the arm-after-sleep ordering with the pool-full
+   fallback (91d4848b5).
 
 ## Stress-fleet round (2026-12-06): three bugs the exec, timer and socket-pair storms found
 
@@ -3278,8 +3280,9 @@ fleet's classes for two rounds.
 
    twice more at 4207 and 6303 jiffies with the same `gp_seq`: one
    grace period (0x65) did not complete for 63 s while the printing
-   CPU owed nothing - the other CPU did. Not fixed; next step is the
-   reporting CPU's state at that point.
+   CPU owed nothing - the other CPU did. CLOSED by the RCU round
+   below (af8429984): the line is the predicate's signature - the cpu
+   has the new grace-period number and `core_needs_qs=0`.
 2. OPEN, probably closed by 161c24b62 - the writer/reader mutual wait
    (both ends asleep in `write` / `read` on one pipe or socket pair,
    only SIGKILL unwedged them; 2 of 8 boots before that fix). Its shape
@@ -3292,3 +3295,104 @@ fleet's classes for two rounds.
    (`BRKSEQ-GROW-FAIL`), px-execaudit, px-gwp-churn, px-futex-lost,
    px-subreap-churn, px-unixstress, px-forkbench, px-oomchurn,
    px-vma-storm.
+
+## RCU round (2026-12-07): the second park — the grace-period number predicate and the timed wait (the heap-exhaustion family, part 2)
+
+The lost-wake round left one park open (its leftover 3), and the
+stress fleet met the same shape (its leftover 1): with preemption no
+longer parking `rcu_sched` in the INIT wait, four boots under the fork
+load still stopped twice, at 469 s and 1080 s — a grace period in
+progress that never ended, the freed-task counter frozen at 16,904 and
+38,182 while the two clean boots of the same four reached 141,628 and
+138,625 at the same uptime, and 43,623 / 43,607 callbacks queued
+against a ceiling of 81 in the clean boots.
+
+**Root cause 1 — `rcu_seq_new_gp()`.** The reference compares the
+rounded-up old grace-period number with the new one as it is:
+
+    ULONG_CMP_LT((old + RCU_SEQ_STATE_MASK) & ~RCU_SEQ_STATE_MASK, new)
+
+The port compared `old & ~MASK` with `new & ~MASK`. A cpu that had
+noted the completed value of grace period N (a multiple of four) and
+then saw N+1 start (that value plus one) got the same number on both
+sides: `__note_gp_changes()` skipped the start part, `core_needs_qs`
+stayed clear, and from then on every quiescent-state report of that
+cpu was refused. The stall lines of the two parked boots say exactly
+that — the cpu HAS the new number and does not know it owes a report:
+
+    rcu: cpu=4 gp_seq=0x1325 this_cpu_gp_seq=0x1325 core_needs_qs=0 cpu_no_qs=0 ...
+    rcu: cpu=1 gp_seq=0x284d this_cpu_gp_seq=0x284d core_needs_qs=0 cpu_no_qs=0 ...
+
+with `qsmask` reduced to that one cpu. The stress fleet's line is the
+same shape (`gp_seq=0x65 this_cpu_gp_seq=0x65 core_needs_qs=0`).
+
+**Root cause 2 — `gp_wait()`'s wake timer.** It was armed before the
+sleeping state was written: once at entry and again after each wake,
+both while the kthread was still running. A timer that fired in that
+stretch (an already-due re-arm is collected by the next sweep on any
+cpu) had its wake dropped as a state mismatch, nothing re-armed it, and
+the bounded wait parked with no wake source. In the two parked boots
+gdbstub found `rcu_sched` asleep with `gp_state=WAIT_FQS`,
+`gp_activity` 22 jiffies after `gp_start`, `gp_flags=0`, and no timer
+of its own in `/proc/timer_list`. A full wake-timer pool turned the
+timed wait into an untimed one silently as well.
+
+**Fix.**
+- `rcu_seq_new_gp()` is the reference expression (af8429984).
+- `gp_wait()` arms the wake timer inside the loop, after
+  `prepare_to_wait()` has queued the entry — the `schedule_timeout()`
+  ordering: a timer that fires at once still wakes the kthread, because
+  it is already asleep as far as the wake path is concerned. A timer
+  from an earlier round of the same wait is kept (the deadline is
+  absolute). When the pool is full the wait is polled to the deadline
+  (91d4848b5).
+
+**Direct evidence.**
+- Seven predicate rows on the numbers the kthread writes (in progress
+  4k+1, completed 4k+4, next started 4k+5); "N completed -> N+1
+  started" is the row the old form got wrong (7 PASS, 7 PASS).
+- A grace period ends by reports again: in the suite `synchronize_rcu`
+  49 -> 5 jiffies and `call_rcu` 18 -> 5 on x86_64, 200 -> 89 and
+  180 -> 90 on riscv64 (main 47a6735d7 vs this tree). Before, the
+  grace period ended only through the forced scan's timeouts.
+
+**A test the fix exposed.** `tests/timer_wheel_drives.rs` compared the
+pending-timer count across three snapshots taken with preemption
+enabled. While a grace period could not end, the kthread's wake timer
+neither came nor went during the suite; with grace periods ending again
+it ran between two snapshots in 2 of 24 boots (the difference: one
+entry, `wake_pid 312`, three jiffies out). The three reads are one
+non-preemptible, interrupts-off window now (`pin_irqsave()`), verdicts
+printed after it (fd04b8a50): 30 suite boots after, 30.
+
+**Verification.** x86_64 suite 30 boots, 2162 PASS / 0 FAIL each; riscv64 suite 2349 PASS / 0 FAIL;
+aarch64 build rc=0; x86_64 build rc=0.
+
+**Leftovers.**
+1. OPEN at the time of this entry — the stress re-run with this kernel
+   (four boots, same fork load, gdbstub poll) has not been done yet;
+   the result is appended below when it is.
+2. OPEN, found by this round's suite re-runs and not part of it — a
+   test image was damaged by the suite's own file writes. One lineage of
+   six suite boots on the musl test image, same kernel binary in all
+   six: boots 4-6 printed 238 / 185 / 323 `VW-POLLSTALL` lines against
+   0 / 15 / 47 before. For a synchronous write the device's used index
+   stayed where it was while the submission ordinal advanced by one per
+   retry (`used=76 walker=76 shadow=80 ... 97`, `unkicked=0`): chains
+   published, the device consuming them only at a later retry. Each of
+   the three boots then failed a synchronous inode-table-block write in
+   the fs_io truncate path (`R108-FREE-SKIPPED ... map not durable`),
+   and the image ended with three blocks holding content that is not
+   theirs: block 1 (the group descriptors) the fs_io payload
+   `(i*7+3)`, block 129 (the block bitmap) a group-descriptor block,
+   block 2 a zeroed page. The next boot panicked at mount on the wild
+   inode-table number (the sector multiplication in bio.rs; a release
+   build reads a wild block instead). Kernel 47a6735d7 and this tree
+   both panic on that image and both boot from an undamaged copy, so
+   the image carries the damage and a kernel wrote it. NOT established:
+   the step from the stalled chain submissions to the misplaced blocks.
+   The image is kept at `rux-images/scratch/damaged-gdt-20261206.img`
+   (outside every repository). Also missing: the mount path's
+   group-descriptor validation (the reference's
+   `ext4_check_descriptors()`), which refuses such an image instead of
+   reading through it.
