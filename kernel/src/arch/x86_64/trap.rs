@@ -1244,6 +1244,13 @@ pub(crate) fn handle_general_protection(regs: &mut PtRegs) {
             return;
         }
         let _ = crate::signal::send_signal_with_info_directed(pid, gp_info);
+        // A traced task reports the fault to its tracer first
+        // (fault_signal_reports_to_tracer_first).
+        if crate::signal::fault_signal_reports_to_tracer_first(
+            crate::signal::Signal::SIGSEGV as i32,
+        ) {
+            return;
+        }
         // huks-wedge lane (hw5): group death (Linux do_group_exit).
         crate::process::exit::do_exit_group(-(crate::signal::Signal::SIGSEGV as i32));
     } else {
@@ -1270,6 +1277,11 @@ pub(crate) fn handle_arith_exception(regs: &mut PtRegs, vector: u64) {
         let pid = crate::process::current_pid();
         let _ = crate::signal::send_signal_directed(pid, crate::signal::Signal::SIGFPE as i32);
         if !sigfpe_has_handler() {
+            if crate::signal::fault_signal_reports_to_tracer_first(
+                crate::signal::Signal::SIGFPE as i32,
+            ) {
+                return;
+            }
             // huks-wedge lane (hw5): group death (Linux do_group_exit).
             crate::process::exit::do_exit_group(-(crate::signal::Signal::SIGFPE as i32));
         }
@@ -1284,6 +1296,11 @@ pub(crate) fn handle_alignment_check(regs: &mut PtRegs) {
         let pid = crate::process::current_pid();
         let _ = crate::signal::send_signal_directed(pid, crate::signal::Signal::SIGBUS as i32);
         if !sigbus_has_handler() {
+            if crate::signal::fault_signal_reports_to_tracer_first(
+                crate::signal::Signal::SIGBUS as i32,
+            ) {
+                return;
+            }
             // huks-wedge lane (hw5): group death (Linux do_group_exit).
             crate::process::exit::do_exit_group(-(crate::signal::Signal::SIGBUS as i32));
         }
@@ -1439,8 +1456,23 @@ fn handle_breakpoint(regs: &mut PtRegs) {
                                                     return;
                                                 }
                                             }
-                                            crate::process::exit::do_exit(-(crate::signal::Signal::SIGTRAP as i32));
-                                            // Do NOT advance rip — the task is ZOMBIE and will not resume
+                                            // Without a tracer the reference's do_int3 is
+                                            // force_sig_fault(SIGTRAP, TRAP_BRKPT, pc): a catchable fault
+                                            // signal. A handler runs; without one the default action
+                                            // kills. (A traced task returned above.)
+                                            let pid = crate::process::current_pid();
+                                            let _ = crate::signal::send_signal_directed(
+                                                pid,
+                                                crate::signal::Signal::SIGTRAP as i32,
+                                            );
+                                            if sigtrap_has_handler() && !sigtrap_blocked_current() {
+                                                crate::signal::force_unblock_current(
+                                                    crate::signal::Signal::SIGTRAP as i32,
+                                                );
+                                            } else {
+                                                crate::process::exit::do_exit(-(crate::signal::Signal::SIGTRAP as i32));
+                                                // Do NOT advance rip — the task is ZOMBIE and will not resume
+                                            }
                                         } else {
                                             // ACTIVE instrumentation (debug builds): a probe breakpoint —
                                             // dispatch (record + step). Unclaimed kernel int3s keep the

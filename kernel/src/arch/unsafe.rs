@@ -13266,6 +13266,14 @@ pub mod x86_64 {
                             return;
                         }
                         let _ = crate::signal::send_signal_with_info_directed(pid, info);
+                        // A traced task reports the fault to its tracer first;
+                        // the signal-delivery stop is taken in do_signal on the
+                        // way back to userspace (fault_signal_reports_to_tracer_first).
+                        if crate::signal::fault_signal_reports_to_tracer_first(
+                            crate::signal::Signal::SIGSEGV as i32,
+                        ) {
+                            return;
+                        }
                         // huks-wedge lane (hw5): GROUP death — a synchronous
                         // SIGSEGV with default disposition terminates the whole
                         // process under Linux (do_group_exit from get_signal);
@@ -13319,6 +13327,13 @@ pub mod x86_64 {
                             return;
                         }
                         let _ = crate::signal::send_signal_with_info_directed(pid, info);
+                        // A traced task reports the fault to its tracer first
+                        // (same as the SEGV_MAPERR arm above).
+                        if crate::signal::fault_signal_reports_to_tracer_first(
+                            crate::signal::Signal::SIGSEGV as i32,
+                        ) {
+                            return;
+                        }
                         // huks-wedge lane (hw5): group death (Linux do_group_exit)
                         // — see the SEGV_MAPERR arm above for the full rationale.
                         crate::process::exit::do_exit_group(-(crate::signal::Signal::SIGSEGV as i32));
@@ -13808,6 +13823,13 @@ pub mod x86_64 {
                     return;
                 }
                 let _ = crate::signal::send_signal_directed(pid, crate::signal::Signal::SIGILL as i32);
+                // A traced task reports the fault to its tracer first
+                // (fault_signal_reports_to_tracer_first).
+                if crate::signal::fault_signal_reports_to_tracer_first(
+                    crate::signal::Signal::SIGILL as i32,
+                ) {
+                    return;
+                }
                 // huks-wedge lane (hw5): fault-path default deaths are GROUP
                 // deaths (Linux: fatal default action → do_group_exit).
                 crate::process::exit::do_exit_group(-(crate::signal::Signal::SIGILL as i32));

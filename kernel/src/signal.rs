@@ -3249,6 +3249,26 @@ pub fn force_unblock_current(sig: i32) {
     }
 }
 
+/// A synchronous fault signal raised by the trap path for a TRACED task.
+///
+/// The reference's force_sig_fault() only queues the signal. On the return to
+/// userspace get_signal() calls ptrace_signal() before any disposition, so
+/// the tracer gets its signal-delivery stop first and the handler or the
+/// default action runs only after the tracer passes the signal on. The
+/// caller has queued `sig` on the current task; this unblocks it (so
+/// do_signal selects it even under a mask the fault happened under) and
+/// tells the caller to return to userspace instead of running the default
+/// action itself.
+pub fn fault_signal_reports_to_tracer_first(sig: i32) -> bool {
+    match crate::sched::current() {
+        Some(t) if t.tracer_pid() != 0 => {
+            force_unblock_current(sig);
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn send_signal(pid: u32, sig: i32) -> Result<(), i32> {    // Check if signal number is valid
     send_signal_g(pid, sig, 1)
 }
