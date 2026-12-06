@@ -520,6 +520,12 @@ pub struct NetlinkSocket {
     /// Atomic: written at bind (syscall context), read by getsockname
     /// and the send routing on any CPU.
     pub portid: core::sync::atomic::AtomicU32,
+    /// The peer recorded by connect(): nl_pid (the reference's
+    /// nlk->nl_peer_pid) and the destination multicast group as a bit
+    /// mask (nlk->dst_group). Both stay 0 until a connect names them;
+    /// getpeername reports them whether or not the socket is connected.
+    pub peer_portid: core::sync::atomic::AtomicU32,
+    pub dst_group: core::sync::atomic::AtomicU32,
     /// Multicast subscription mask (bit N-1 set = group N joined).
     /// Linux keeps this in nlk->groups and netlink_broadcast delivers
     /// only to sockets whose mask covers the destination group
@@ -554,6 +560,8 @@ impl NetlinkSocket {
             portid: core::sync::atomic::AtomicU32::new(
                 crate::sched::get_current_pid(),
             ),
+            peer_portid: core::sync::atomic::AtomicU32::new(0),
+            dst_group: core::sync::atomic::AtomicU32::new(0),
             groups: core::sync::atomic::AtomicU32::new(0),
             recv_queue: Spinlock::new(VecDeque::new()),
             closed: Spinlock::new(false),

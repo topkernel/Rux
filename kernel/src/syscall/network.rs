@@ -1242,11 +1242,38 @@ pub fn sys_connect(args: SyscallArgs) -> i64 {
         };
     }
 
-    // P0-2: AF_NETLINK connect — the default peer is the kernel (pid 0);
-    // accepted without further state.
+    // AF_NETLINK connect — netlink_connect records the peer's port id
+    // and its destination multicast group (group number N as the bit
+    // mask 1 << (N-1)); nothing is verified beyond the address family
+    // and the length.
     if sin_family == crate::net::netlink::AF_NETLINK as u16 {
+        const SOCKADDR_NL_LEN: usize = crate::net::netlink::SOCKADDR_NL_LEN;
+        let want = (addrlen as usize).min(SOCKADDR_NL_LEN);
+        if (addrlen as usize) < SOCKADDR_NL_LEN {
+            return -(errno::EINVAL as i64);
+        }
+        if !crate::arch::uaccess::access_ok(addr_ptr as usize, want) {
+            return -(errno::EFAULT as i64);
+        }
+        let mut nbuf = [0u8; SOCKADDR_NL_LEN];
+        if crate::arch::uaccess_safe::UserSlice::new(addr_ptr as usize, want).copy_in(&mut nbuf[..want])
+            != 0
+        {
+            return -(errno::EFAULT as i64);
+        }
+        let nl_pid = u32::from_le_bytes([nbuf[4], nbuf[5], nbuf[6], nbuf[7]]);
+        let nl_groups = u32::from_le_bytes([nbuf[8], nbuf[9], nbuf[10], nbuf[11]]);
         return match crate::net::netlink::netlink_socket_from_fd(fd as usize) {
-            Some(_) => 0,
+            Some(nlsock) => {
+                let group_mask = if nl_groups == 0 {
+                    0
+                } else {
+                    1u32.checked_shl(nl_groups - 1).unwrap_or(0)
+                };
+                nlsock.peer_portid.store(nl_pid, core::sync::atomic::Ordering::Release);
+                nlsock.dst_group.store(group_mask, core::sync::atomic::Ordering::Release);
+                0
+            }
             None => -(errno::ENOTSOCK as i64),
         };
     }
@@ -1709,10 +1736,13 @@ pub fn sys_getsockname(args: SyscallArgs) -> i64 {
             return -(errno::EFAULT as i64);
         }
         // addr_ptr validated with access_ok; exception-table copy.
-        crate::net::netlink::put_sockaddr_nl_bound(
+        // netlink_getname reports the bound groups as a bit mask, which
+        // is the form the socket keeps them in.
+        crate::net::netlink::put_sockaddr_nl_bound_groups(
             addr_ptr,
             addrlen_ptr,
             nlsock.portid.load(core::sync::atomic::Ordering::Acquire),
+            nlsock.groups.load(core::sync::atomic::Ordering::Acquire),
         );
         return 0;
     }
@@ -1865,6 +1895,26 @@ pub fn sys_getpeername(args: SyscallArgs) -> i64 {
         };
         // addr_ptr validated with access_ok; exception-table copy.
         crate::net::unix::put_sockaddr_un(addr_ptr, addrlen_ptr, name.as_deref());
+        return 0;
+    }
+
+    // AF_NETLINK: netlink_getname fills { AF_NETLINK, nl_peer_pid,
+    // dst_group } from the socket's stored peer and has no ENOTCONN
+    // path — an unconnected socket simply reports peer pid 0. Dispatched
+    // before the inet addrlen<16 gate (a sockaddr_nl is 12 bytes, same
+    // exemption AF_UNIX and the netlink getsockname branch get).
+    if let Some(nlsock) = crate::net::netlink::netlink_socket_from_fd(fd) {
+        if !crate::arch::uaccess::access_ok(addr_ptr as usize, crate::net::netlink::SOCKADDR_NL_LEN)
+        {
+            return -(errno::EFAULT as i64);
+        }
+        // addr_ptr validated with access_ok; exception-table copy.
+        crate::net::netlink::put_sockaddr_nl_bound_groups(
+            addr_ptr,
+            addrlen_ptr,
+            nlsock.peer_portid.load(core::sync::atomic::Ordering::Acquire),
+            nlsock.dst_group.load(core::sync::atomic::Ordering::Acquire),
+        );
         return 0;
     }
 
