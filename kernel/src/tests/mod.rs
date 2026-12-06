@@ -190,6 +190,8 @@ pub mod fs_pins;
 #[cfg(feature = "unit-test")]
 pub mod mm_sched_pins;
 #[cfg(feature = "unit-test")]
+pub mod percpu_pins;
+#[cfg(feature = "unit-test")]
 pub mod net_hdrs;
 #[cfg(feature = "unit-test")]
 pub mod net_pins;
@@ -763,6 +765,13 @@ pub fn run_all_tests() {
     // page flags/refcount/mapcount, fair weights, cmdline parsers.
     fs_pins::test_fs_pins();
     mm_sched_pins::test_mm_sched_pins();
+
+    // Per-CPU access interface pins (kernel/src/tests/percpu_pins.rs):
+    // pin identity/nesting/count balance, irqsave restore, elem row
+    // indexing, the form-2 NEED_RESCHED word round-trip, and the
+    // lost-update proof (4 kthreads x 4000 non-atomic RMW through the
+    // pin; the sum is exact only if the pin excludes everything).
+    percpu_pins::test_percpu_pins();
 
     // Network pins (kernel/src/tests/net_pins.rs): skb core, header
     // sizes, UDP/TCP state machines, checksums, ARP, routes, IPv6,
