@@ -141,7 +141,7 @@ corruption.
 history, with residency:**
 
 *Defect inside an explicit unsafe block, arch assembly, or unsafe
-interior — 23 rows:*
+interior — 24 rows:*
 
 | # | Bug (root cause) | Residency | Citation |
 |---|---|---|---|
@@ -168,9 +168,10 @@ interior — 23 rows:*
 | 21 | io_uring SQE index read from the user-shared ring used unchecked in `kvirt.add(idx * 64)` raw-pointer read (review-found) | unsafe raw-pointer arithmetic | 5465735f8999 (F15-12) |
 | 22 | ext4 write_group_descriptor `from_raw_parts` length taken from on-disk desc_size over a 32-byte struct — 64-byte read/write, on-disk descriptor fields corrupted | unsafe block, ext4 | 8bbb94fd534d |
 | 23 | CR0.WP never set — supervisor stores ignored page-table RW bits; kernel-mode uaccess wrote through COW/share protections (cross-mapper content bleed with no trace) | boot asm config omission | 12f82297e85b |
+| 35 | ptrace took 256 bytes (the riscv64 `user_regs_struct`) as the register set on every architecture; the x86_64 trap frame is 168 bytes, so PTRACE_SETREGS, SETREGSET and POKEUSR at 216..255 stored up to 88 bytes past the frame into the tracee's kernel stack, under the tracer's control (review-found: the frame overrun of a work-in-progress fix was read back against the base) | unsafe `copy_nonoverlapping`, process/unsafe.rs | 2b26b32c6 |
 
 *Defect in SAFE code, corruption executed through a trusted unsafe
-boundary — 10 rows:*
+boundary — 11 rows:*
 
 | # | Bug (root cause) | Residency | Citation |
 |---|---|---|---|
@@ -211,7 +212,7 @@ brk_lock, A/B 3/12 boots hit -> 0/12, f6e3b8837).
 "every memory-corruption-class bug found lived inside an
 explicitly-audited unsafe block; zero in safe code." The sweep
 falsifies the strict form and replaces it with the residency split:
-**34 memory-corruption-class bugs; 23 had the defect inside an
+**35 memory-corruption-class bugs; 24 had the defect inside an
 explicit unsafe block, arch assembly, or an unsafe interior (raw
 `*mut Task`/cgroup protocols, `UnsafeCell` allocator metadata); 11 had
 the defect in safe code — and every one of those eleven is an
@@ -3663,3 +3664,100 @@ its group descriptors still read 129 / 130 / 131.
 `stall-old-{1,2,3}.img.stall-repro-copy` and
 `stall-{fix,final,reb}-*.img.stall-repro-copy` (the compared copies),
 with their serial logs.
+
+## Two uncommitted fixes landed (2026-12-07): the ext4 extent walk past the root, and the x86_64 ptrace register set and single step
+
+An inventory of the lanes' uncommitted and unmerged work on 2026-12-07
+found two finished fixes that had not reached main: one sat uncommitted
+in a worktree with a release build, the other uncommitted with no
+verifying run behind it. Both are landed here; what they closed follows.
+
+### The ext4 extent walk past the root
+
+**The defect (safe code, logic class).** `find_block_in_external_extent`
+read one extent-tree block inside a block scope and returned a bare
+`u64`: from a leaf, the physical block that maps the logical block;
+from an index block, the child block to read next. The caller took
+every non-zero answer for a child and read that block as a tree node,
+so the walk was right only for an inode whose extent tree is its root.
+
+**Consequence.** For every inode with a tree deeper than its root the
+walk read a data block as a tree block, failed the magic check and
+answered EIO. The file data path uses the second walker (`..._ex`,
+whose recursion sits inside the index arm), so file reads were
+served; the directory block mapping in `namei.rs` goes through
+`ext4_ext_get_block` and did not work for a directory whose extent
+tree is deeper than its root: unlink and rename failed in `/usr/bin`
+and `/var/lib/dpkg/info` on the desktop image. The EIO read as a
+damaged image.
+
+**The fix.** One node's answer is a typed step — `ExtentNodeStep`:
+`Mapped`, `Child` or `Hole` — produced by `extent_node_step`, which
+checks the on-disk count fields against the block's entry capacity;
+`walk_extent_blocks` follows the steps from the first block below the
+root for at most `EXT4_MAX_EXTENT_DEPTH` levels. Each step pins one
+block and releases it before the child is read; the old shape nested
+one buffer per level.
+
+**Pinned by.** `kernel/src/tests/ext4_extent_walk.rs` (22 asserts) on
+synthetic tree blocks: index then leaf, two index levels, a walk that
+starts at a leaf, a logical block below an index's first entry, an
+unreadable block, an index cycle, forged headers (entries past
+eh_max, eh_max past the block capacity), 1 KiB against 4 KiB capacity.
+
+### The x86_64 ptrace register set and single step
+
+**The defect (unsafe copies sized by the ABI; ABI siginfo).** The
+register-set accessors took 256 bytes — the riscv64 `user_regs_struct`
+— as the size of the trap frame's general-purpose part on every
+architecture, and PEEKUSR / POKEUSR accepted offsets below 256. The
+x86_64 frame is 21 words (168 bytes) and the set a tracer reads is
+`struct user_regs_struct` (27 words). `PTRACE_SINGLESTEP` used the
+software step of the architectures without a trap flag, displacing the
+instruction at the tracee's rip with the EBREAK encoding. The SIGTRAP
+of a trap-flag step carried `si_code = SI_KERNEL`, which is what an
+int3 reports (`TRAP_TRACE` with `si_addr = rip` in the reference's
+`send_sigtrap`). And the trap paths for SIGSEGV, SIGBUS, SIGFPE and
+SIGILL ran the default action themselves for a traced task without a
+handler.
+
+**Consequence.** A tracer got stack bytes for the last five words of
+the set and never saw fs_base or gs_base; PTRACE_SETREGS, SETREGSET and
+POKEUSR at 216..255 stored up to 88 bytes past the frame into the
+tracee's kernel stack, under the tracer's control (taxonomy row 35). A
+step request overwrote the tracee's text and reported no stop. With the
+right step stop in place, gdb 15 still took it for a software
+breakpoint: it rewound the pc by one, wrote that back and resumed the
+tracee one byte inside the instruction that had just run. A faulting
+traced task died before its tracer saw a stop.
+
+**Evidence.** LTP ptrace01-11 on the x86_64 LTP image (KVM): before,
+ptrace06 hung and was killed; after, 64/64 pass. gdb 15 on the Ubuntu
+24.04 image, `/bin/ls` under `starti`. Before the siginfo fix `si`
+went 0x...540 -> 0x...542 (the first instruction is 3 bytes) -> +1 ->
+the call target minus one -> no further movement. After: 0x...540 ->
+0x...543 -> `_dl_start` -> +4 -> +5 -> +12 along instruction
+boundaries; a breakpoint is planted, hit and stepped over; a register
+write reads back; the inferior runs to a normal exit.
+
+**The fix.** The set is built from the frame and the task's fs and gs
+base and written back through a checked copy of the frame's size (a
+foreign code or stack selector is refused, the direction flag is
+cleared). PEEKUSR answers 0 for the rest of `struct user` and EIO past
+its end. SINGLESTEP sets X86_EFLAGS_TF; CONT and DETACH clear a flag it
+set. The step stop's siginfo is `TRAP_TRACE` with the rip. A traced
+task's synchronous fault is queued and the trap path returns, so the
+return to userspace takes the signal-delivery stop first
+(`fault_signal_reports_to_tracer_first`).
+
+**Pinned by.** No in-kernel unit test: the path needs a tracer and a
+tracee. LTP ptrace01-11 and the gdb session above are the regression
+check (ptrace04 is i386-only in LTP, ptrace07 needs NT_X86_XSTATE,
+ptrace08-10 are CVE regressions outside ptrace and were broken before).
+
+**After.** Merged tree: suite 2286/2286 on x86_64 and 2473/2473 on
+riscv64, aarch64 build rc=0, the riscv64 boot regression clean. The
+performance gate was not run for this round. The extent walk is a path
+that answered EIO before, so it has no baseline. The ptrace and signal
+changes sit on the ptrace request path and on the no-handler arm of the
+fault traps; exec reads one atomic (the tracer pid) per exec.

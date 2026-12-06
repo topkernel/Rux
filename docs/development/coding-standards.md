@@ -70,6 +70,20 @@ Rules:
    task's next kernel-mode trap exchanged `tp` for the stale value and
    the saved frame fixed the wrong identity for good (2298cc53f,
    d559004c9).
+7. The register set a tracer reads is a UAPI layout, not the kernel's
+   trap frame. It is built field by field from the frame and the
+   task's thread state, sized for the tracer's ABI, and written back
+   through a checked copy of the frame's own size. A raw copy of the
+   frame is right only where the two layouts agree field for field,
+   and its length is never an ABI constant. History: 2026-12-07, `ptrace_read_gregset` copied
+   256 bytes (the riscv64 `user_regs_struct`) out of the frame and
+   `ptrace_write_gregset` / POKEUSR wrote up to byte 255 back into it
+   on every architecture; the x86_64 frame is 168 bytes, so PTRACE_SETREGS,
+   SETREGSET and POKEUSR at 216..255 stored up to 88 bytes past the
+   frame into the tracee's kernel stack, under the tracer's control
+   (2b26b32c6). The tracer's ABI also decides what else the request
+   answers: on x86_64 PEEKUSR reads 0 for the rest of `struct user`,
+   the debug registers included.
 
 Review for:
 - [ ] Does any diff add/modify a struct that feeds container_of? If
@@ -85,6 +99,9 @@ Review for:
 - [ ] Any change to a trap entry or exit: is every register the entry
       parks for the handler reset before the handler can reach the
       scheduler, on every origin (user and kernel)?
+- [ ] Any path that copies frame bytes to or from a tracer: is the
+      length the frame's size (per architecture) and the layout the
+      tracer's ABI's?
 
 ## 2. Memory safety and ownership
 
@@ -605,6 +622,20 @@ Rules:
    release. Incident (2026-12-07): one unconditional `peer.eof_m =
    true` made every closed datagram peer an eternal POLLIN with read
    returning 0.
+9. A synchronous fault signal carries the siginfo the reference's
+   `force_sig_fault` gives that trap, and a traced task gets the
+   signal-delivery stop before any disposition runs. `si_code` is
+   part of the ABI a tracer reads with PTRACE_GETSIGINFO: on x86_64 a
+   trap-flag step is `TRAP_TRACE` with `si_addr = rip` (`send_sigtrap`),
+   an int3 is `SI_KERNEL`, and a tracer classifies the stop by it.
+   The trap path queues the signal and returns to userspace; it does
+   not run the default action itself for a traced task (`force_sig_fault`
+   only queues, and `get_signal` reaches `ptrace_signal` first). History
+   (2026-12-07): the step stop carried `SI_KERNEL`, so gdb 15 took it
+   for a software breakpoint, rewound the pc by one and resumed the
+   tracee one byte inside the instruction that had just run; and a
+   faulting traced task was exited by its own trap path, so `run` under
+   gdb ended with no stop to examine (450846156, ba30e996a).
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -619,6 +650,9 @@ Review for:
       mask match what its readers wait for?
 - [ ] Any state written onto a peer socket at close/shutdown: does the
       reference do it for this socket kind?
+- [ ] Any new trap-path signal: is its siginfo the reference's for that
+      trap (class, address), and does a traced task stop for its tracer
+      before the default action?
 
 ## 6. Error handling and panic discipline
 
@@ -644,6 +678,17 @@ Rules:
 5. Containment (gates, screens, asserts) is welcome; silent repair is
    not. A detector that corrects state on suspicion is deleted, not
    kept.
+6. A step of a structural walk returns its kind in a type the caller
+   cannot re-read: an answer, the node to read next, or nothing. One
+   bare integer that means "the answer" from a leaf and "read this
+   next" from an index node is read as the second by every caller that
+   only knows "walk". State it as an enum (`Mapped`, `Child`, `Hole`).
+   History (2026-12-07): `find_block_in_external_extent` returned a
+   leaf's physical block from the block scope and the caller read that
+   block as the next tree block; every inode whose extent tree is
+   deeper than its root mapped to EIO, unlink and rename failed in
+   `/usr/bin` and `/var/lib/dpkg/info` on the desktop image, and the
+   EIO read as a damaged image (ba260be27).
 
 Review for:
 - [ ] Any errno wrapping that hides a lower-level distinct cause?
@@ -651,6 +696,8 @@ Review for:
 - [ ] Panic-path changes keep the printer non-sleeping and
       re-entrancy-safe?
 - [ ] Any new detector that heals instead of reporting?
+- [ ] Any structural walk added or changed: does a step's result carry
+      its kind, so the walk cannot read an answer as a node?
 
 ## 7. Performance discipline
 
