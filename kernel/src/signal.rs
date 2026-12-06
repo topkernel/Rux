@@ -258,6 +258,16 @@ pub struct SigPending {
 }
 
 /// Signal queue backed by Spinlock<VecDeque<SigInfo>>
+///
+/// Every access takes the lock with `lock_irqsave`. The queue is also
+/// taken from hardirq context — a high-resolution timer that expires in
+/// the clock interrupt (`timer::expire_hres_inline`) delivers its
+/// SIGEV_SIGNAL right there — so a plain-lock holder interrupted by its
+/// own CPU's timer interrupt re-enters `enqueue` and spins on the lock
+/// it holds, at IF=0, forever (the rs `--timer` storm's
+/// `DEADLOCK: spinlock stuck` in `SigPending::add`). The reference's
+/// siglock is taken with irqs disabled for the same reason
+/// (`posix_timer_fn` runs under `spin_lock_irqsave(&timr->it_lock)`).
 pub struct SigQueue {
     inner: crate::sync::spinlock::Spinlock<alloc::collections::VecDeque<SigInfo>>,
 }
@@ -274,22 +284,56 @@ impl SigQueue {
 
     /// Check if queue is empty
     pub fn is_empty(&self) -> bool {
-        self.inner.lock().is_empty()
+        self.inner.lock_irqsave().is_empty()
+    }
+
+    /// Take the queue with room for one more entry.
+    ///
+    /// A deque at capacity is replaced by a bigger one BEFORE the lock is
+    /// taken again, and the old buffer is released after the section: no
+    /// allocator call runs inside the irqsave section (the 115th
+    /// discipline — a container growth under such a section took the
+    /// allocator's class lock with interrupts off).
+    fn lock_with_room(
+        &self,
+    ) -> crate::sync::spinlock::SpinlockIrqGuard<'_, alloc::collections::VecDeque<SigInfo>> {
+        use alloc::collections::VecDeque;
+        loop {
+            let mut q = self.inner.lock_irqsave();
+            if q.len() < q.capacity() {
+                return q;
+            }
+            let cap = q.capacity().max(8) * 2;
+            drop(q);
+            let mut bigger: VecDeque<SigInfo> = VecDeque::with_capacity(cap);
+            let mut q = self.inner.lock_irqsave();
+            // Another enqueuer may have grown the queue meanwhile; the
+            // replacement is installed only when every entry fits it
+            // without an allocation.
+            if q.len() < bigger.capacity() {
+                bigger.append(&mut *q);
+                let old = core::mem::replace(&mut *q, bigger);
+                drop(q);
+                drop(old);
+                continue;
+            }
+            drop(q);
+        }
     }
 
     /// Enqueue: Add signal info to queue tail
     pub fn enqueue(&self, info: SigInfo) {
-        self.inner.lock().push_back(info);
+        self.lock_with_room().push_back(info);
     }
 
     /// Dequeue: Remove signal info from queue head
     pub fn dequeue(&self) -> Option<SigInfo> {
-        self.inner.lock().pop_front()
+        self.inner.lock_irqsave().pop_front()
     }
 
     /// Peek at queue head signal info (without removing)
     pub fn peek(&self) -> Option<SigInfo> {
-        self.inner.lock().front().cloned()
+        self.inner.lock_irqsave().front().cloned()
     }
 }
 
@@ -344,7 +388,7 @@ impl SigPending {
             // handler sees the most recent child state. Linux mirrors this:
             // the bitmap collapses duplicates while the queued info carries
             // the payload the delivery frame needs.
-            let mut queue = self.queue.inner.lock();
+            let mut queue = self.queue.lock_with_room();
             queue.retain(|i| i.si_signo != sig);
             queue.push_back(info);
         }
@@ -356,7 +400,7 @@ impl SigPending {
     /// SIGCHLD si_status/si_code) while the signal stays pending until
     /// the disposition completes.
     pub fn peek_info(&self, sig: i32) -> Option<SigInfo> {
-        let queue = self.queue.inner.lock();
+        let queue = self.queue.inner.lock_irqsave();
         queue.iter().find(|i| i.si_signo == sig).copied()
     }
 
@@ -366,7 +410,7 @@ impl SigPending {
     /// with a user-class si_code (LTP tgkill02: rlimit 0 + blocked
     /// SIGRTMIN must yield EAGAIN).
     pub fn rt_queued_count(&self) -> usize {
-        let queue = self.queue.inner.lock();
+        let queue = self.queue.inner.lock_irqsave();
         queue.iter().filter(|i| i.si_signo >= SIGRTMIN).count()
     }
 
@@ -383,7 +427,7 @@ impl SigPending {
         // coalesced standard-signal entry alike, so a consumed SIGCHLD
         // never leaks its payload into a later delivery.
         {
-            let mut queue = self.queue.inner.lock();
+            let mut queue = self.queue.inner.lock_irqsave();
             queue.retain(|i| i.si_signo != sig);
         }
 
@@ -445,7 +489,7 @@ impl SigPending {
     /// letting the delivery path run a handler.
     pub fn remove_one(&self, sig: i32) -> Option<SigInfo> {
         let bit = 1u64 << ((sig as u32) - 1);
-        let mut queue = self.queue.inner.lock();
+        let mut queue = self.queue.inner.lock_irqsave();
         self.signal.fetch_and(!bit, Ordering::AcqRel);
         if let Some(pos) = queue.iter().position(|i| i.si_signo == sig) {
             return queue.remove(pos);
@@ -1398,7 +1442,7 @@ pub fn do_signal(regs: *mut crate::arch::pt_regs::PtRegs) -> bool {
             core::sync::atomic::AtomicUsize::new(0);
         if DQ_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
             let qi = {
-                let q = current.pending.queue.inner.lock();
+                let q = current.pending.queue.inner.lock_irqsave();
                 q.front().cloned()
             };
             crate::pr_err!(

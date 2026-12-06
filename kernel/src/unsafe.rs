@@ -708,7 +708,9 @@ pub type SigHandler = unsafe extern "C" fn(i32);
 /// `Send`/`Sync` for the per-task signal queue.
 ///
 /// INV-SIG-QUEUE-1: SigQueue wraps `Spinlock<VecDeque<SigInfo>>`; every
-/// access is serialized by the spinlock, so sharing `&SigQueue` across
+/// access is serialized by the spinlock (taken with irqs saved — the
+/// queue is shared with hardirq context, see the type's doc), so sharing
+/// `&SigQueue` across
 /// cores (Sync) and moving ownership across CPUs (Send — queues live
 /// in tasks, tasks migrate) are sound.
 unsafe impl Send for crate::signal::SigQueue {}
