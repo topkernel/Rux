@@ -2028,7 +2028,9 @@ pub fn need_resched() -> bool {
 /// straddling the call.
 pub fn cond_resched() {
     if need_resched() && crate::interrupt::preempt::preemptible() {
-        schedule();
+        // preempt_schedule_common() -> __schedule(SM_PREEMPT): a preemption
+        // point, not a blocking one.
+        schedule_preempt();
     }
 }
 
@@ -3236,9 +3238,29 @@ pub fn preempt_check_wake_sync(task: *mut Task) {
     }
 }
 
+/// The voluntary blocking entry (the reference's schedule():
+/// `__schedule(SM_NONE)`): the caller is about to give up the CPU, and
+/// if it wrote a sleeping state beforehand it is deactivated here.
 #[inline(never)]
 #[track_caller]
 pub fn schedule() {
+    schedule_mode(false)
+}
+
+/// The preemption entry (the reference's preempt_schedule() and
+/// preempt_schedule_irq(): `__schedule(SM_PREEMPT)`): the caller is not
+/// going to sleep, it is only yielding the CPU to a better task. A task
+/// that wrote its sleeping state but has not yet reached its own
+/// schedule() stays runnable — see the deactivate decision in
+/// __schedule().
+#[inline(never)]
+#[track_caller]
+pub fn schedule_preempt() {
+    schedule_mode(true)
+}
+
+#[inline(never)]
+fn schedule_mode(preempt: bool) {
     // NO-HEAL (2026-12-04): schedule() from interrupt context. The old
     // code printed (budgeted) and REFUSED the switch — leaving the
     // caller's sleep primitive to fail or spin in interrupt context, a
@@ -3351,7 +3373,7 @@ pub fn schedule() {
     }
     // SAFETY: __schedule() manipulates raw task pointers and calls context_switch;
     // must be called from kernel context with valid current task pointer.
-    __schedule();
+    __schedule(preempt);
     if let Some(cur) = current() {
         cur.clear_ti_flag(IN_SCHED);
     }
@@ -3710,7 +3732,7 @@ fn swapper_comm(cpu: usize) -> [u8; 16] {
     out
 }
 
-fn __schedule() {
+fn __schedule(preempt: bool) {
     // INV-PCPU-1 (form 1): pin the CPU identity across the switch
     // decision. The slot read below used to be the two-step family's
     // worst member: read the CPU number, then — several statements
@@ -3980,7 +4002,36 @@ fn __schedule() {
     // Deactivate prev: dequeue from the correct class-specific runqueue.
     let cc_acct = crate::debug::cctx::now();
     crate::debug::cctx::add(&crate::debug::cctx::SCH_ACCT_NS, cc_t2);
-    let mut prev_running = prev_t.state() == TaskState::new(TaskState::RUNNING);
+    //
+    // Reference __schedule():
+    //
+    //     prev_state = READ_ONCE(prev->__state);
+    //     if (!(sched_mode & SM_MASK_PREEMPT) && prev_state)
+    //             deactivate_task(rq, prev, DEQUEUE_SLEEP | DEQUEUE_NOCLOCK);
+    //
+    // Only a voluntary schedule() deactivates prev. A preemption never
+    // does, whatever its state says: a waiter writes its sleeping state
+    // and queues its wait entry (prepare_to_wait) BEFORE it evaluates its
+    // condition, and it must stay runnable across that stretch.
+    // Deactivating it there parks a task that no wake is coming for —
+    // the condition setter found it running and skipped the wake (or the
+    // task set the flag itself, as rcu_gp_cleanup() does for the
+    // grace-period kthread), and its queued entry is only woken by a
+    // LATER request, which the already-set flag answers with "already
+    // requested". That is the parked-forever rcu_sched: no grace period
+    // starts again, so every exiting task leaks its Task (the heap
+    // exhaustion, 2026-12-06).
+    //
+    // Only the plain sleeping states are kept runnable. A stopped,
+    // traced, zombie or dead prev keeps the deactivating arm: a preemption
+    // that lands between such a state write and the task's own schedule()
+    // must not turn the stop or the exit back into a runnable task.
+    let prev_state = prev_t.state();
+    let prev_running = if preempt {
+        prev_state.bits() & !(TaskState::INTERRUPTIBLE | TaskState::UNINTERRUPTIBLE) == 0
+    } else {
+        prev_state == TaskState::new(TaskState::RUNNING)
+    };
     // Timed-sleep park adjudication: a task carrying a timed-sleep
     // shadow whose wheel entry is GONE while its state is still SLEEPING
     // is about to park with NO live waker — the timer fired and its wake

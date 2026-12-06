@@ -233,7 +233,11 @@ pub(crate) fn irq_exit_maybe_preempt_kernel(regs: &PtRegs) {
     cur.set_ti_flag(TaskFlags::TIF_IRQ_PREEMPT.bits());
     loop {
         crate::arch::cpu::restore_irq(true);
-        crate::sched::schedule();
+        // schedule_preempt() is __schedule(SM_PREEMPT): a preempted task
+        // is never deactivated, whatever state it wrote before the
+        // interrupt (a waiter between prepare_to_wait and its condition
+        // check stays runnable).
+        crate::sched::schedule_preempt();
         crate::arch::cpu::restore_irq(false);
         if !crate::sched::need_resched() {
             break;

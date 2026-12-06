@@ -192,6 +192,8 @@ pub mod mm_sched_pins;
 #[cfg(feature = "unit-test")]
 pub mod percpu_pins;
 #[cfg(feature = "unit-test")]
+pub mod wait_preempt;
+#[cfg(feature = "unit-test")]
 pub mod net_hdrs;
 #[cfg(feature = "unit-test")]
 pub mod net_pins;
@@ -780,6 +782,12 @@ pub fn run_all_tests() {
     // lost-update proof (4 kthreads x 4000 non-atomic RMW through the
     // pin; the sum is exact only if the pin excludes everything).
     percpu_pins::test_percpu_pins();
+
+    // Wait-queue preemption (kernel/src/tests/wait_preempt.rs): a waiter
+    // preempted between prepare_to_wait and its condition check stays
+    // runnable — the reference deactivates prev only on a voluntary
+    // schedule(), and a waiter parked there has no wake pending.
+    wait_preempt::test_wait_preempt();
 
     // Network pins (kernel/src/tests/net_pins.rs): skb core, header
     // sizes, UDP/TCP state machines, checksums, ARP, routes, IPv6,
