@@ -61,9 +61,22 @@ pub(super) fn tasklet_schedule(t: *mut TaskletStruct) {
             return;
         }
 
-        let cpu = crate::arch::cpu_id() as usize;
+        // INV-PCPU-1 (form 1): the SCHED fetch_or above can be reached
+        // from preemptible task context (drivers schedule tasklets from
+        // threads). The old form read the CPU number and locked/indexed
+        // with it in later instructions, preemptible in between — a tick
+        // in the window queued the tasklet under the OLD CPU's lock into
+        // the OLD CPU's vec while the raise armed the NEW CPU's pending
+        // bit: the tasklet then sat on a vec no irq-exit would drain
+        // (the driver's callback never ran). The pin holds the identity
+        // across the lock and the list link; its Drop restores the
+        // count after the guard's irqsave section — nesting is harmless.
+        let pin = crate::percpu::pin();
+        let cpu = pin.cpu();
         let _lock = TASKLET_LOCK[cpu].lock_irqsave();
         tasklet.list.add_tail(&mut TASKLET_VEC[cpu] as *mut ListHead);
+        drop(_lock);
+        drop(pin);
     }
 }
 
@@ -79,9 +92,15 @@ pub(super) fn tasklet_hi_schedule(t: *mut TaskletStruct) {
             return;
         }
 
-        let cpu = crate::arch::cpu_id() as usize;
+        // INV-PCPU-1 (form 1): same two-step race as tasklet_schedule
+        // above, on the HI vector — pin the identity across the lock and
+        // the list link.
+        let pin = crate::percpu::pin();
+        let cpu = pin.cpu();
         let _lock = TASKLET_HI_LOCK[cpu].lock_irqsave();
         tasklet.list.add_tail(&mut TASKLET_HI_VEC[cpu] as *mut ListHead);
+        drop(_lock);
+        drop(pin);
     }
 }
 

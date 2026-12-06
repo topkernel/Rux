@@ -173,6 +173,10 @@ pub fn tasklet_kill(t: *mut TaskletStruct) {
 
 /// TASKLET_SOFTIRQ action handler: detach the per-CPU list, then drain.
 fn tasklet_action(_vec: usize) {
+    // Context verdict (INV-PCPU-1 audit): softirq action — the dispatch
+    // books SOFTIRQ_OFFSET before the handler runs, so preemption is
+    // impossible here and the CPU number cannot go stale (the reference
+    // runs tasklet_action the same way, in_softirq()).
     let cpu = crate::arch::cpu_id() as usize;
 
     // 1. Detach the entire list under lock
@@ -189,6 +193,8 @@ fn tasklet_action(_vec: usize) {
 
 /// HI_SOFTIRQ action handler — identical path on the HI vector.
 fn tasklet_hi_action(_vec: usize) {
+    // Context verdict (INV-PCPU-1 audit): softirq action — see
+    // tasklet_action (SOFTIRQ_OFFSET booked, preemption impossible).
     let cpu = crate::arch::cpu_id() as usize;
 
     let mut local_head = ListHead::new();

@@ -107,18 +107,30 @@ extern "C" fn ksoftirqd_fn(arg: *mut core::ffi::c_void) -> i32 {
 /// Called by `raise_softirq()` (from process context) or `invoke_softirq()`
 /// (on overflow). Idempotent — multiple calls before ksoftirqd runs
 /// are collapsed by the AtomicBool flag.
+///
+/// INV-PCPU-1 (form 1): the raise that preceded this call armed THIS
+/// CPU's `SOFTIRQ_PENDING` word, so the wake must target the SAME CPU's
+/// ksoftirqd — the old two-step form read the CPU number and indexed
+/// `KSOFTIRQD_WAKE`/`KSOFTIRQD_TASK` with it in later instructions,
+/// preemptible in between (raise_softirq comes from task context): a
+/// tick in the window moved the task, the wake flag landed on the OLD
+/// CPU and the ksoftirqd woken was the OLD CPU's — the pending bits
+/// stayed armed on the raising CPU with nobody draining them until its
+/// next unrelated raise. The pin holds the identity from the read to
+/// the flag swap; the actual wake runs after the pin drops (it takes
+/// scheduler locks — no sleeping, but no reason to widen the window).
 pub fn wakeup_ksoftirqd() {
-    let cpu = crate::arch::cpu_id() as usize;
-    if cpu >= MAX_CPUS {
-        return;
-    }
-
-    // Avoid redundant wakeups
-    if KSOFTIRQD_WAKE[cpu].swap(true, Ordering::AcqRel) {
-        return; // already flagged
-    }
-
-    if let Some(&addr) = KSOFTIRQD_TASK[cpu].get() {
+    let wake_addr = {
+        let p = crate::percpu::pin();
+        let cpu = p.cpu();
+        // Avoid redundant wakeups
+        if p.elem(&KSOFTIRQD_WAKE).swap(true, Ordering::AcqRel) {
+            None // already flagged
+        } else {
+            p.elem(&KSOFTIRQD_TASK).get().map(|&addr| addr)
+        }
+    };
+    if let Some(addr) = wake_addr {
         crate::process::task::Task::wake_up(addr as *mut crate::process::task::Task);
     }
 }
