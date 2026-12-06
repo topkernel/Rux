@@ -1460,10 +1460,21 @@ fn read_block_once(
         // freed memory on the ROOT FS path. Late-drain the used-ring
         // index (R8-M2 discipline); a true timeout leaks the 64B block
         // instead of freeing in-flight DMA targets.
+        // The late drain waits for THIS chain's response byte. It used to
+        // take "used index != its expected value" for completed-late; an
+        // index still BEHIND the expected one satisfies that too, the
+        // normal state after a timeout with an earlier chain outstanding.
+        // The io_buf then went back to the pool while this chain still
+        // named it. Each retry of the request shared that io_buf, and so
+        // did the requests after it: the header's sector was rewritten
+        // while the stale chains waited at the device, and each wrote its
+        // request's data to the sector named at that moment (2026-12-07:
+        // with a test image's writes throttled, one buffer's content
+        // landed on five blocks at once — superblock, group descriptors,
+        // block bitmap and two more).
         let mut late = false;
         for _ in 0..2_000_000u64 {
-            let idx = queue::used_ring_idx(used_ring_ptr);
-            if idx != prev_expected {
+            if queue::resp_done(resp_ptr as *const u8) {
                 late = true;
                 break;
             }
@@ -1707,10 +1718,21 @@ fn write_block_once(
         // freed memory on the ROOT FS path. Late-drain the used-ring
         // index (R8-M2 discipline); a true timeout leaks the 64B block
         // instead of freeing in-flight DMA targets.
+        // The late drain waits for THIS chain's response byte. It used to
+        // take "used index != its expected value" for completed-late; an
+        // index still BEHIND the expected one satisfies that too, the
+        // normal state after a timeout with an earlier chain outstanding.
+        // The io_buf then went back to the pool while this chain still
+        // named it. Each retry of the request shared that io_buf, and so
+        // did the requests after it: the header's sector was rewritten
+        // while the stale chains waited at the device, and each wrote its
+        // request's data to the sector named at that moment (2026-12-07:
+        // with a test image's writes throttled, one buffer's content
+        // landed on five blocks at once — superblock, group descriptors,
+        // block bitmap and two more).
         let mut late = false;
         for _ in 0..2_000_000u64 {
-            let idx = queue::used_ring_idx(used_ring_ptr);
-            if idx != prev_expected {
+            if queue::resp_done(resp_ptr as *const u8) {
                 late = true;
                 break;
             }
@@ -1907,10 +1929,21 @@ fn flush_block_once(slot: usize) -> Result<usize, &'static str> {
         // Same R21-N2 discipline as the RW paths: descriptors still
         // submitted, late-drain bounded; a true timeout leaks the 64B
         // block instead of freeing in-flight DMA targets.
+        // The late drain waits for THIS chain's response byte. It used to
+        // take "used index != its expected value" for completed-late; an
+        // index still BEHIND the expected one satisfies that too, the
+        // normal state after a timeout with an earlier chain outstanding.
+        // The io_buf then went back to the pool while this chain still
+        // named it. Each retry of the request shared that io_buf, and so
+        // did the requests after it: the header's sector was rewritten
+        // while the stale chains waited at the device, and each wrote its
+        // request's data to the sector named at that moment (2026-12-07:
+        // with a test image's writes throttled, one buffer's content
+        // landed on five blocks at once — superblock, group descriptors,
+        // block bitmap and two more).
         let mut late = false;
         for _ in 0..2_000_000u64 {
-            let idx = queue::used_ring_idx(used_ring_ptr);
-            if idx != prev_expected {
+            if queue::resp_done(resp_ptr as *const u8) {
                 late = true;
                 break;
             }
