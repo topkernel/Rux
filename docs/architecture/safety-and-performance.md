@@ -3101,3 +3101,90 @@ arguments.
 `make verify` rejects a statement behind an unconditional return, and
 the compiler stays silent about it. The review checklist carries the
 rule (coding standards, section 2, item 13) until a gate is added.
+## Lost-wake round (2026-12-06): a preemption never deactivates the interrupted task (the heap-exhaustion root cause)
+
+Ubuntu 24.04 and OH boots died after minutes of `ALLOCTHROW heap
+free=0K`. Every exiting task leaked its 14,848-byte Task (four pages;
+forked children one more page for the child's signal structure), so the
+heap tracked the process-churn rate (about 0.8 MB/s under the greeter's
+restart storm).
+
+**Root cause.** The freed-task counter froze because no RCU grace
+period started again: `rcu_sched` sat in `gp_wait()` with
+`RCU_GP_FLAG_INIT` set, its wait entry un-woken, and no wake coming.
+`__schedule()` decided "is prev going to sleep" from `prev.state`
+alone, and Rux had ONE schedule entry for both the voluntary and the
+preemption case. The reference deactivates prev only for a voluntary
+`schedule()`:
+
+    prev_state = READ_ONCE(prev->__state);
+    if (!(sched_mode & SM_MASK_PREEMPT) && prev_state)
+            deactivate_task(rq, prev, DEQUEUE_SLEEP | DEQUEUE_NOCLOCK);
+
+`prepare_to_wait()` writes the sleeping state and queues the wait entry
+BEFORE the caller evaluates its condition; `rcu_gp_cleanup()` sets INIT
+itself and loops straight into that wait. An interrupt held off by the
+wait queue's irqsave section is delivered at that section's `sti`, so
+the exposure is every interrupt that arrives while the section runs.
+Its IRQ-exit preemption entered the scheduler, found a "sleeping" prev,
+unlinked it — and the parked kthread's condition was already true, so
+no later wake was ever addressed to it (a new request answers "already
+requested" and skips `rcu_gp_kthread_wake()`).
+
+**Direct evidence (gdbstub, no new probes).**
+- Four boots under the same load (100 forks every 13 s) parked
+  `rcu_sched`: kernel 59d14090d at 384 s, kernel 8f7263739 at 1127 s
+  and 2077 s, with `gp_flags=1 gp_state=1`, 39,694 / 38,632 / 15,978
+  callbacks queued and the freed-task counter frozen.
+- In the parked `rcu_sched` the wait queue held one entry
+  (`exclusive=1 woken=0`) and the saved interrupt frame's RIP was the
+  first instruction after the `sti` of `prepare_to_wait`'s guard drop,
+  with `gp_wait+0x99` (the call site of the condition closure) not yet
+  executed.
+- One `kill -TERM` to the interruptibly parked kthread resumed it: in
+  15 s the queues drained from 41,432 callbacks to 98 and the freed-task
+  counter went from 12,722 to 54,571 (41,849 Tasks released).
+
+**Fix.** `schedule()` is two entries now — the voluntary one (same
+semantics) and `schedule_preempt()` for `cond_resched()` and the IRQ-exit
+preemption hooks on x86_64 and riscv64 — and `__schedule()` takes the
+mode: a preemption never deactivates prev, so a waiter stays runnable
+across its prepare-to-wait window and reaches its own condition check
+(a condition that is false simply re-parks through the loop). A
+stopped, traced, zombie or dead prev keeps the deactivating arm under
+preemption too, so a stop or an exit is never turned back into a
+runnable task.
+
+**Verification.** `tests/wait_preempt.rs` pins the shape
+deterministically: a kthread does `prepare_to_wait`, forces a
+preemption, then checks an already-true condition, 200 times. Unfixed
+tree: parked after 0 rounds, a manual `wake_up_one()` returned 1; fixed
+tree: 200 rounds. x86_64 suite 2133 PASS / 0 FAIL. riscv64 suite 2320
+PASS / 0 FAIL. aarch64 build rc=0. Stress, same rig and load as the
+evidence above (100 forks every 13 s, gdbstub poll every 15 s): three
+of three unfixed boots parked in the INIT wait (384 s, 1127 s, 2077 s);
+four fixed boots never parked there — two ran clean to 1820 s (grace
+periods advancing, queues empty, freed-task counter tracking the fork
+count) and two stopped at 469 s and 1080 s in a DIFFERENT shape,
+recorded as leftover 3.
+
+**Leftovers.**
+1. The "decided not to sleep" paths (about 60 sites, the R8-5 idiom)
+   still call `dequeue_task(&*current)`, whose Normal-policy arm clears
+   the single CFS running-task slot when it names the caller; the
+   unlink-only `dequeue_if_enqueued()` is the matching helper (three
+   sites already use it). Cosmetic for accounting, mechanical to convert.
+2. `gp_wait()` waits interruptibly (the reference's
+   `swait_event_idle_exclusive` is not interruptible); with Rux's
+   hung-task detector having no TASK_IDLE state, the interruptible wait
+   is the one that is not reported as a hang, so it stays.
+3. OPEN — the second park, not caused by this change and not fixed by
+   it: a grace period in progress that only the kthread's
+   forced-quiescent-state pass can finish (two boots: `qsmask=0x10`, one
+   cpu still owing a quiescent state with its own `core_needs_qs=0`),
+   and the kthread parked in the FQS timed wait with no wake timer
+   armed. `gp_wait()` arms a wake timer from the 1024-slot pool at
+   entry (`add_timer_wakeup` returns 0 when the pool is full and the
+   wait silently becomes untimed) and re-arms it only after a wake, so a
+   timer that fires before the park is lost the same way. Both make a
+   bounded wait unbounded.

@@ -457,6 +457,23 @@ Rules:
    on a 64 KB idle boot stack, 37 KB deep already; the overflow zeroed
    the neighbouring cpu's idle frames and that cpu ret'd to 0 on its
    next switch to idle (8 boots, hbpwatch convicted the memcpy).
+7. Only a voluntary `schedule()` deactivates the caller; a preemption
+   entry (`cond_resched()`, the IRQ-exit preemption path) goes through
+   `schedule_preempt()` and never deactivates the interrupted task,
+   whatever state it carries — the reference's
+   `if (!(sched_mode & SM_MASK_PREEMPT) && prev_state)`. A waiter writes
+   its sleeping state and queues its wait entry (`prepare_to_wait`)
+   BEFORE it evaluates its condition, and it must stay runnable across
+   that stretch: the condition may already be true with no wake coming
+   (the setter found the task running, or the task set it itself), and
+   an interrupt held off by the wait queue's irqsave section is
+   delivered exactly at that section's restore. History: 2026-12-06,
+   the heap exhaustion — `rcu_gp_cleanup()` sets RCU_GP_FLAG_INIT and
+   loops straight into the wait; one tick landing at that restore
+   parked the grace-period kthread for good (its saved context showed
+   the interrupt taken between `prepare_to_wait` and the condition
+   check), no grace period started again, and every exiting task leaked
+   its 14,848-byte Task until ALLOCTHROW panicked the boot.
 
 Review for:
 - [ ] Any path that re-links a task, rewrites a current slot or
@@ -467,6 +484,7 @@ Review for:
 - [ ] Any new deferred-free whose sweep trigger is not guaranteed?
 - [ ] Any second-resume path that bypasses the affirm CAS?
 - [ ] Any lazy kthread spawn reachable from atomic/idle context? Any struct of a kilobyte or more passed or returned by value on a kernel stack?
+- [ ] Any preemption point that calls the voluntary `schedule()` (it would deactivate a task that wrote a sleeping state but has not evaluated its condition yet)? A new wait site re-checks its condition after `prepare_to_wait` and re-prepares on every loop.
 
 ## 5. Syscall and ABI conformance
 
