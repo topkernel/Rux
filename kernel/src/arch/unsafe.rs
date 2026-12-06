@@ -12158,6 +12158,69 @@ pub mod x86_64 {
             id as u64
         }
 
+        // INV-ARCH-SMP-27 (2026-12-06): this CPU's per-CPU words are reached with ONE
+        // `%gs:`-relative instruction each — the reference's this_cpu_read /
+        // raw_cpu_add on pcpu_hot. A per-CPU access in two instructions (read the
+        // CPU number with %gs:0, then index a per-CPU array with it) is not
+        // atomic against preemption: an interrupt between the two can move the
+        // task to another CPU (the global run queue resumes a preempted task
+        // elsewhere two times out of three), and the second instruction then
+        // addresses the OLD CPU's data with the old number (the
+        // running-task-reads-another-task's-identity family). The asm reads or
+        // writes memory and is deliberately NOT `nomem`/`pure`: the values
+        // change at every context switch and must not be folded or moved
+        // across other memory accesses.
+
+        /// A CPU's scheduler slot (`PerCpuState`) stored inside the per-CPU
+        /// area, so that this CPU reaches `current` with one `%gs:`
+        /// instruction (INV-ARCH-SMP-27). `UnsafeCell` is the interior
+        /// mutability the slot's writers need; a static needs `Sync`.
+        #[repr(transparent)]
+        pub struct SchedSlot(pub(crate) core::cell::UnsafeCell<crate::sched::sched::PerCpuState>);
+
+        // SAFETY: INV-SCE-10 — each slot belongs to one CPU: `current` is
+        // written only by that CPU's own pick path (GRQ held, IRQs off in
+        // the switch window) and by the boot bring-up before the CPU runs;
+        // other CPUs read it as an advisory, possibly mid-switch value.
+        // The pointer returned by `get` is dereferenced only through the
+        // scheduler's `per_cpu_shared` / `per_cpu_mut` rules.
+        unsafe impl Sync for SchedSlot {}
+
+        impl SchedSlot {
+            pub const fn new(s: crate::sched::sched::PerCpuState) -> Self {
+                SchedSlot(core::cell::UnsafeCell::new(s))
+            }
+
+            /// The slot's address (the caller applies the INV-SCE-10 rules).
+            #[inline]
+            pub fn get(&self) -> *mut crate::sched::sched::PerCpuState {
+                self.0.get()
+            }
+        }
+
+        /// This CPU's current task: one `%gs:`-relative load of the scheduler
+        /// slot's `current` field — the reference's
+        /// `this_cpu_read_stable(pcpu_hot.current_task)`.
+        #[inline]
+        pub fn this_cpu_current_task() -> u64  {
+
+            // SAFETY: a load from this CPU's own per-CPU area through the GS
+            // segment; the GS base is that area for as long as the CPU runs
+            // kernel code. Nothing else is read or written.
+            let p: u64;
+            {
+                unsafe {
+                core::arch::asm!(
+                    "mov {p}, qword ptr gs:[{off}]",
+                    p = out(reg) p,
+                    off = const crate::arch::x86_64::smp::PC_CURRENT_TASK,
+                    options(nostack, preserves_flags)
+                );
+                }
+            }
+            p
+        }
+
         // INV-ARCH-SMP-25 (collected 2026-11-27 from x86_64/smp.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 

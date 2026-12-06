@@ -213,10 +213,22 @@ pub fn task_ownership_qword(t: *const Task) -> u64 {
 // dual-writer pairing discipline that resume-hunt installed. Each CPU's
 // current-task identity has EXACTLY ONE storage per arch:
 //
-// - x86_64: the sched-layer slot `PerCpuState.current` (this file's
-//   PER_CPU static, INV-SCE-10). There is NO arch identity slot — the
-//   former `PER_CPU[cpu].current_task` storage is retired (reserved
-//   padding in the asm-pinned PerCpu layout), and the raw setters
+// - x86_64: the sched-layer slot `PerCpuState.current` (INV-SCE-10) —
+//   ONE storage that lives inside the per-CPU area
+//   (`arch::x86_64::smp::PER_CPU[cpu].sched`), because the GS segment
+//   base points at that area and the running CPU then reads the
+//   identity with ONE `%gs:`-relative instruction
+//   (`arch::x86_64::smp::current_task_ptr`, the reference's
+//   `this_cpu_read_stable(pcpu_hot.current_task)`). One instruction is
+//   atomic against preemption. Until 2026-12-06 the slot was a plain
+//   array and `current()` read the CPU number (`%gs:0`) in one
+//   instruction and indexed the array with it in another; an interrupt
+//   between the two could resume the task on another CPU (with the
+//   global run queue a preempted task resumes elsewhere two times out
+//   of three), and the index then named the OLD CPU's slot: the running
+//   task took another task's identity (sleep states written onto tasks
+//   that were not its own, `current()` disagreement with the interrupt
+//   path on the same CPU). There is NO second storage: the raw setters
 //   (`set_current_task_ptr{,_at}`, x86 `set_thread_id`) are DELETED, so
 //   an unpaired second writer is structurally impossible. The arch
 //   accessors (`arch::x86_64::smp::current_task_ptr{,_of}`,
@@ -1011,10 +1023,25 @@ pub fn grq_ptr_mut(p: *const GlobalRunQueue) -> &'static mut GlobalRunQueue {
 // INV-SCE-10: the per-CPU scheduler slots
 // ---------------------------------------------------------------------------
 
-/// The per-CPU scheduler state array (INV-SCE-10): each slot's `idle`
-/// is written once at CPU bring-up; `current` is written by this CPU's
-/// own pick/heal paths (GRQ-held or the IRQs-off switch window) and
-/// read cross-Cpu by heal scans that accept mid-flight values.
+/// The per-CPU scheduler state (INV-SCE-10): each slot's `idle` is
+/// written once at CPU bring-up; `current` is written by this CPU's own
+/// pick paths (GRQ-held or the IRQs-off switch window) and read
+/// cross-CPU by scans that accept mid-flight values.
+///
+/// Where the slots live is an arch decision:
+/// - x86_64: inside the per-CPU area
+///   (`arch::x86_64::smp::PER_CPU[cpu].sched`), because the GS segment
+///   base points at that area — the CPU running a task reads its slot's
+///   `current` with ONE `%gs:`-relative instruction
+///   (`arch::x86_64::smp::current_task_ptr`, the reference's
+///   `this_cpu_read_stable(pcpu_hot.current_task)`). The two-step form
+///   this replaces (read the CPU number, index a plain array with it)
+///   was not atomic against preemption: an interrupt between the two
+///   instructions could resume the task on another CPU, and the index
+///   then named the old CPU's slot.
+/// - riscv64/aarch64: this array (the identity there is the tp
+///   register; the slot is its bookkeeping view).
+#[cfg(not(feature = "x86_64"))]
 static mut PER_CPU: [super::sched::PerCpuState; crate::config::MAX_CPUS] =
     [const { super::sched::PerCpuState::new() }; crate::config::MAX_CPUS];
 
@@ -1022,9 +1049,18 @@ static mut PER_CPU: [super::sched::PerCpuState; crate::config::MAX_CPUS] =
 #[inline]
 pub fn per_cpu_shared(cpu: usize) -> &'static super::sched::PerCpuState {
     debug_assert!(cpu < crate::config::MAX_CPUS);
+    #[cfg(feature = "x86_64")]
     // SAFETY: INV-SCE-10 — indexed by the hardware cpu id; the boot
     // path initialized every slot before scheduling began.
-    unsafe { &PER_CPU[cpu.min(crate::config::MAX_CPUS - 1)] }
+    {
+        unsafe { &*crate::arch::x86_64::smp::per_cpu_slot(cpu) }
+    }
+    #[cfg(not(feature = "x86_64"))]
+    // SAFETY: INV-SCE-10 — indexed by the hardware cpu id; the boot
+    // path initialized every slot before scheduling began.
+    {
+        unsafe { &PER_CPU[cpu.min(crate::config::MAX_CPUS - 1)] }
+    }
 }
 
 /// Mutable view of cpu's slot (INV-SCE-10 write side: this CPU's own
@@ -1032,9 +1068,18 @@ pub fn per_cpu_shared(cpu: usize) -> &'static super::sched::PerCpuState {
 #[inline]
 pub fn per_cpu_mut(cpu: usize) -> &'static mut super::sched::PerCpuState {
     debug_assert!(cpu < crate::config::MAX_CPUS);
+    #[cfg(feature = "x86_64")]
     // SAFETY: INV-SCE-10 — same init story; exclusion from the caller's
     // cpu-ownership or GRQ discipline.
-    unsafe { &mut PER_CPU[cpu.min(crate::config::MAX_CPUS - 1)] }
+    {
+        unsafe { &mut *crate::arch::x86_64::smp::per_cpu_slot(cpu) }
+    }
+    #[cfg(not(feature = "x86_64"))]
+    // SAFETY: INV-SCE-10 — same init story; exclusion from the caller's
+    // cpu-ownership or GRQ discipline.
+    {
+        unsafe { &mut PER_CPU[cpu.min(crate::config::MAX_CPUS - 1)] }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -58,6 +58,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::cpu::{rdmsr, wrmsr};
 use crate::config::MAX_CPUS;
+use crate::arch::arch_floor::x86_64::smp::SchedSlot;
+use crate::sched::sched::PerCpuState;
 
 // The trampoline blob (copied to physical 0x8000; see smp_trampoline.S).
 
@@ -71,10 +73,6 @@ pub const PC_CPU_NUMBER: usize = 0x00;
 pub const PC_LAPIC_ID: usize = 0x04;
 pub const PC_TSS_RSP0: usize = 0x08;
 pub const PC_SYSCALL_SCRATCH: usize = 0x10;
-/// Offset of the RETIRED arch identity slot (D-38): the storage was
-/// removed; the offset survives only as the reserved-padding position
-/// (the layout is asm-pinned — see `reserved_current_task`).
-pub const PC_CURRENT_TASK: usize = 0x18;
 pub const PC_KERNEL_STACK_TOP: usize = 0x20;
 pub const PC_CPU_ONLINE: usize = 0x28;
 pub const PC_STARTED: usize = 0x2C;
@@ -96,6 +94,15 @@ pub const PC_IRQ_STACK_PTR: usize = 0x38;
 /// .hardirq_stack_inuse): set while this CPU executes an IRQ/system-vector
 /// handler on its hardirq stack; entries that find it set run in place.
 pub const PC_IRQ_STACK_INUSE: usize = 0x40;
+/// Offset of this CPU's scheduler slot (INV-SCE-10): the `PerCpuState`
+/// `{current, idle, stop}`. `current` is THE current-task identity
+/// (INV-SCE-11); this CPU reads it with one `%gs:`-relative load
+/// (`current_task_ptr`, the reference's
+/// `this_cpu_read_stable(pcpu_hot.current_task)`).
+pub const PC_SCHED_SLOT: usize = 0x48;
+/// Offset of the `current` field of the scheduler slot (the first field
+/// of `PerCpuState`, so it is also `PC_SCHED_SLOT`).
+pub const PC_CURRENT_TASK: usize = PC_SCHED_SLOT;
 
 // ==================== Per-CPU hardirq stack (irq_64.c port) ====================
 //
@@ -161,16 +168,10 @@ pub struct PerCpu {
     pub syscall_scratch: AtomicU64,
 
     // --- line 0 (cont.): CPU-private ---
-    /// RETIRED (D-38, dualslot-elim 2026-12-02): this was the arch
-    /// current-task identity slot (`PER_CPU[cpu].current_task`) — the
-    /// second storage whose unpaired writers produced the dual-slot
-    /// identity desync (the P0 silent-child-hang root cause). The
-    /// identity is single-sourced in the scheduler's per-CPU slot
-    /// (`PerCpuState.current`, INV-SCE-11); the former accessors are
-    /// derived reads of it. The 8 bytes stay as RESERVED PADDING: the
-    /// PerCpu layout is asm-pinned (trap.S hardcodes PC_MAGIC_HI=0x34,
-    /// PC_TSS_RSP0=0x08, PC_SYSCALL_SCRATCH=0x10) and must not shift.
-    pub(crate) reserved_current_task: AtomicU64,
+    /// Padding at the offset of the arch identity slot D-38 retired:
+    /// the layout is asm-pinned (`kernel_stack_top` must stay at
+    /// PC_KERNEL_STACK_TOP).
+    _pad_retired_slot: [u32; 2],
     /// Kernel stack top for TSS.rsp0 (private)
     pub kernel_stack_top: AtomicU64,
 
@@ -187,7 +188,20 @@ pub struct PerCpu {
     /// Hardirq-stack-inuse flag (PC_IRQ_STACK_INUSE): a handler is running
     /// on this CPU's hardirq stack — nested IRQ entries run in place.
     pub hardirq_stack_inuse: AtomicBool,
-    pub(crate) _pad: [u32; 12],
+    _pad_inuse: [u8; 7],
+    /// This CPU's scheduler slot (INV-SCE-10). It lives in the per-CPU
+    /// area — the storage D-38 left in a plain array — so that the
+    /// current-task identity (INV-SCE-11) is ONE `%gs:`-relative load
+    /// away for the CPU that runs the task: the reference's
+    /// `pcpu_hot.current_task`. The old form read the CPU number and
+    /// then indexed the array with it, two instructions with interrupts
+    /// enabled in between; with the global run queue a preempted task
+    /// resumes on another CPU two times out of three, and the second
+    /// instruction then returned THAT CPU's current task as "current".
+    /// Remote CPUs (diagnostics, the GRQ-held slot writers) index the
+    /// same storage by CPU number through `per_cpu_slot`.
+    pub(crate) sched: SchedSlot,
+    _pad: [u64; 4],
 }
 
 impl PerCpu {
@@ -197,14 +211,16 @@ impl PerCpu {
             lapic_id: AtomicU32::new(u32::MAX),
             tss_rsp0: AtomicU64::new(0),
             syscall_scratch: AtomicU64::new(0),
-            reserved_current_task: AtomicU64::new(0),
+            _pad_retired_slot: [0; 2],
             kernel_stack_top: AtomicU64::new(0),
             cpu_online: AtomicU32::new(0),
             started: AtomicU32::new(0),
             magic: AtomicU64::new(0),
             hardirq_stack_ptr: AtomicU64::new(0),
             hardirq_stack_inuse: AtomicBool::new(false),
-            _pad: [0; 12],
+            _pad_inuse: [0; 7],
+            sched: SchedSlot::new(PerCpuState::new()),
+            _pad: [0; 4],
         }
     }
 
@@ -234,8 +250,6 @@ pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, cpu_number) == PC
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, lapic_id) == PC_LAPIC_ID);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, tss_rsp0) == PC_TSS_RSP0);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, syscall_scratch) == PC_SYSCALL_SCRATCH);
-pub(crate) const _: () =
-    assert!(core::mem::offset_of!(PerCpu, reserved_current_task) == PC_CURRENT_TASK);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_stack_top) == PC_KERNEL_STACK_TOP);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, cpu_online) == PC_CPU_ONLINE);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, started) == PC_STARTED);
@@ -243,6 +257,10 @@ pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, magic) == PC_MAGI
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, hardirq_stack_ptr) == PC_IRQ_STACK_PTR);
 pub(crate) const _: () =
     assert!(core::mem::offset_of!(PerCpu, hardirq_stack_inuse) == PC_IRQ_STACK_INUSE);
+pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, sched) == PC_SCHED_SLOT);
+pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpuState, current) == 0);
+/// The per-CPU stride every `%gs:` base and the tools assume (0x80).
+pub(crate) const _: () = assert!(core::mem::size_of::<PerCpu>() == 0x80);
 
 // ============================================================================
 // GS base management
@@ -370,9 +388,25 @@ pub fn cpu_id() -> u64 {
 // publish_cpu_identity's heal writers, and the boot/bring-up idle
 // publishes) — all of them write the sched slot.
 
+/// This CPU's current task: ONE `%gs:`-relative load of the scheduler
+/// slot's `current` field — the reference's
+/// `this_cpu_read_stable(pcpu_hot.current_task)`. One instruction is
+/// atomic with respect to preemption. (The former form read the CPU
+/// number and indexed the slot array with it; an interrupt between the
+/// two instructions could move the task to another CPU, and the index
+/// then named the old CPU's slot.)
 #[inline]
 pub fn current_task_ptr() -> u64 {
-    crate::sched::sched::cpu_state(crate::arch::cpu_id() as usize).current as u64
+    crate::arch::arch_floor::x86_64::smp::this_cpu_current_task()
+}
+
+/// CPU `cpu`'s scheduler slot, addressed by CPU number (INV-SCE-10):
+/// for another CPU, for bring-up, and for this CPU's own writes in the
+/// IRQs-off switch window. This CPU's *reads* of `current` go through
+/// `current_task_ptr`.
+#[inline]
+pub(crate) fn per_cpu_slot(cpu: usize) -> *mut PerCpuState {
+    PER_CPU[cpu.min(MAX_CPUS - 1)].sched.get()
 }
 
 /// Read ANOTHER CPU's current-task identity (diagnostic; cross-CPU reads
