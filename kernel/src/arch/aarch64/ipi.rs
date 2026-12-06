@@ -116,7 +116,19 @@ pub fn send_reschedule_ipi(target_cpu: usize) {
 /// riscv64 review 4.10 twin). Fire-and-forget: handlers drain async.
 pub fn flush_tlb_others() {
     crate::arch::cpu::local_flush_tlb_all();
-    let me = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): `me` excludes THIS cpu from the shootdown
+    // (the caller flushes itself locally — see the local_flush_tlb_all
+    // above). A stale number here skipped the IPI to a cpu that still
+    // runs the mm or IPIed one that no longer does — cached
+    // translations of pages that just changed survive the flush (the
+    // stale-TLB use-after-unmap class). The pin holds the identity;
+    // the IPI sends run outside it.
+    let me = {
+        let pin = crate::percpu::pin();
+        let c = pin.cpu();
+        drop(pin);
+        c
+    };
     let online = crate::arch::smp::num_started_cpus().max(1);
     for cpu in 0..core::cmp::min(online, MAX_CPUS) {
         if cpu != me {

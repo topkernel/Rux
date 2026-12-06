@@ -119,7 +119,18 @@ pub fn send_reschedule_ipi(target_cpu: usize) {
 /// Safe to call from any context; returns immediately (fire-and-forget —
 /// remote harts flush asynchronously).
 pub fn flush_tlb_others() {
-    let me = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): `me` excludes THIS hart from the shootdown
+    // (the caller flushes itself locally). A stale number here skipped
+    // the IPI to the hart the task had just left or IPIed one it no
+    // longer runs — cached translations of pages that just changed
+    // survive the flush (the stale-TLB use-after-unmap class). The pin
+    // holds the identity; the IPI sends run outside it.
+    let me = {
+        let pin = crate::percpu::pin();
+        let c = pin.cpu();
+        drop(pin);
+        c
+    };
     let online = crate::arch::smp::num_started_cpus().max(1);
     for cpu in 0..core::cmp::min(online, MAX_CPUS) {
         if cpu != me {

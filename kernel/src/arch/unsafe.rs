@@ -1251,7 +1251,16 @@ pub mod riscv64 {
                 return;
             }
 
-            let current_cpu = crate::arch::cpu_id() as usize;
+            // INV-PCPU-1 (form 1): the local-execution decision — a stale
+            // number here ran a target-local callback on the hart the task
+            // migrated to instead of the requested target. The pin holds
+            // the identity; the callback runs outside it.
+            let current_cpu = {
+                let pin = crate::percpu::pin();
+                let c = pin.cpu();
+                drop(pin);
+                c
+            };
             if target == current_cpu {
                 // Local call — execute directly
                 func(info);
@@ -11305,7 +11314,14 @@ pub mod x86_64 {
             if target >= MAX_CPUS {
                 return false;
             }
-            let current_cpu = crate::arch::cpu_id() as usize;
+            // INV-PCPU-1 (form 1): the local-execution decision — see the
+            // smp_call_function note above.
+            let current_cpu = {
+                let pin = crate::percpu::pin();
+                let c = pin.cpu();
+                drop(pin);
+                c
+            };
             if target == current_cpu {
                 func(info);
                 return true;
@@ -20603,7 +20619,16 @@ pub mod aarch64 {
                 return;
             }
 
-            let current_cpu = crate::arch::cpu_id() as usize;
+            // INV-PCPU-1 (form 1): the local-execution decision — a stale
+            // number here ran a target-local callback on the hart the task
+            // migrated to instead of the requested target. The pin holds
+            // the identity; the callback runs outside it.
+            let current_cpu = {
+                let pin = crate::percpu::pin();
+                let c = pin.cpu();
+                drop(pin);
+                c
+            };
             if target == current_cpu {
                 func(info);
                 return;
