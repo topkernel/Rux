@@ -2105,36 +2105,60 @@ fn touch_parent_dir(fs: &Ext4FileSystem, dir_ino: u32) {
     let inodes_per_block = fs.block_size / (fs.inode_size as u32);
     let block_offset = index / inodes_per_block;
     let in_block_offset = ((index % inodes_per_block) * (fs.inode_size as u32)) as usize;
-    let copy_len = core::cmp::min(
-        core::mem::size_of::<crate::fs::ext4::inode::Ext4InodeOnDisk>(),
-        fs.inode_size as usize,
-    );
     let sec = crate::drivers::rtc::wall_secs() as u32;
-    // i_mtime and i_ctime u32 field byte offsets within the on-disk
-    // inode slot (repr(C): i_mode 0, i_uid 4, i_size_lo 8, i_atime 12,
-    // i_ctime 16, i_mtime 20 — the reference layout).
-    const CTIME_OFF: usize = 16;
-    const MTIME_OFF: usize = 20;
+    let (inode_size, csum_seed) = (fs.inode_size as usize, fs.csum_seed);
+    let metadata_csum = fs.metadata_csum;
     bio::with_block_mut(fs.device, inode_table_start + block_offset as u64, |data, _| -> Result<(), i32> {
-        let end = in_block_offset + copy_len;
-        if end > data.len() {
-            return Ok(());
-        }
-        let slot = &mut data[in_block_offset..end];
-        slot[CTIME_OFF..CTIME_OFF + 4].copy_from_slice(&sec.to_le_bytes());
-        slot[MTIME_OFF..MTIME_OFF + 4].copy_from_slice(&sec.to_le_bytes());
-        // metadata_csum: the inode slot csum must be re-sealed after any
-        // edit (the write paths' convention).
-        if fs.metadata_csum {
-            let generation = super::inode::read_inode(fs, dir_ino)
-                .map(|i| i.i_generation)
-                .unwrap_or(0);
-            let seed = super::csum::dir_csum_seed(fs.csum_seed, dir_ino, generation);
-            super::csum::inode_csum_set(seed, dir_ino, slot);
-        }
+        stamp_dir_inode_times(
+            data,
+            in_block_offset,
+            inode_size,
+            dir_ino,
+            sec,
+            metadata_csum,
+            csum_seed,
+        );
         Ok(())
     })
     .ok();
+}
+
+/// Stamp a directory inode's ctime and mtime in its inode-table block and
+/// re-seal the slot. `block` is the whole inode-table block,
+/// `in_block_offset` the slot's offset in it, `inode_size` s_inode_size.
+///
+/// The field offsets come from the on-disk struct: i_ctime at 12,
+/// i_mtime at 16 (i_dtime follows at 20). The seal covers the FULL slot
+/// under the filesystem seed — reference ext4_inode_csum_set, whose
+/// per-inode seed crc32c(crc32c(s_csum_seed, ino), generation) is what
+/// `inode_csum_set` folds in itself. The old shape wrote the stamp into
+/// i_mtime and i_dtime, and sealed only the 172-byte struct prefix under
+/// a seed that hashed the inode number twice: on a metadata_csum
+/// filesystem every create in a directory left the directory's inode
+/// failing read_inode's checksum, so each later unlink, rmdir or mkdir
+/// in it returned EIO.
+pub(crate) fn stamp_dir_inode_times(
+    block: &mut [u8],
+    in_block_offset: usize,
+    inode_size: usize,
+    dir_ino: u32,
+    sec: u32,
+    metadata_csum: bool,
+    csum_seed: u32,
+) {
+    const CTIME_OFF: usize = core::mem::offset_of!(super::inode::Ext4InodeOnDisk, i_ctime);
+    const MTIME_OFF: usize = core::mem::offset_of!(super::inode::Ext4InodeOnDisk, i_mtime);
+    let end = in_block_offset + inode_size;
+    if inode_size == 0 || end > block.len() || MTIME_OFF + 4 > inode_size {
+        return;
+    }
+    block[in_block_offset + CTIME_OFF..in_block_offset + CTIME_OFF + 4]
+        .copy_from_slice(&sec.to_le_bytes());
+    block[in_block_offset + MTIME_OFF..in_block_offset + MTIME_OFF + 4]
+        .copy_from_slice(&sec.to_le_bytes());
+    if metadata_csum {
+        super::csum::inode_csum_set(csum_seed, dir_ino, &mut block[in_block_offset..end]);
+    }
 }
 
 /// Map an inode mode to the ext4 directory-entry file type.

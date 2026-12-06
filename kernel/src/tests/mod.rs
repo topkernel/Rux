@@ -416,6 +416,10 @@ pub mod tmpfs_mknod;
 #[cfg(feature = "unit-test")]
 pub mod devfs_append;
 
+// ===== ext4 directory inode time stamp and checksum seal =====
+#[cfg(feature = "unit-test")]
+pub mod ext4_dir_times;
+
 // ===== getdents64 listing cache (F4 route-4) =====
 #[cfg(feature = "unit-test")]
 pub mod getdents_cache;
@@ -889,6 +893,10 @@ pub fn run_all_tests() {
     // jbd2 recovery parse drives (tests/jbd2_parse_drives.rs): the tag
     // machinery and circular-block walk on synthetic journal blocks.
     jbd2_parse_drives::test_jbd2_parse_drives();
+
+    // ext4 directory inode time stamp (tests/ext4_dir_times.rs): the
+    // slot verifies again after the stamp on a metadata_csum filesystem.
+    ext4_dir_times::test_ext4_dir_times();
 
     // VMA vm_ops open/close accounting and the DRM GEM mapping-reference
     // protocol built on it (tests/vma_vmops.rs, INV-VMA-5).
