@@ -943,18 +943,27 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
 
 /// sendmsg/sendto/write: parse a buffer of one or more netlink requests
 /// and execute them (responses are queued for recv).
+///
+/// The walk is the reference `netlink_rcv_skb`: whole messages are taken
+/// while at least a header remains, and a header shorter than
+/// NLMSG_HDRLEN — or a message running past the end of the buffer —
+/// stops the walk silently. The send itself succeeds either way: errors
+/// about the content travel as NLMSG_ERROR replies, never as the send's
+/// return value. Callers hand over their request struct whole, so the
+/// last message is routinely followed by zero padding (iproute2
+/// `rtnl_addrdump_req` sends the 152-byte struct holding a 24-byte
+/// request); the old walk read that padding as the next header's
+/// length and failed the send with EINVAL — `ip addr show` never got to
+/// its dump.
 pub fn netlink_send(sock: &Arc<NetlinkSocket>, buf: &[u8]) -> Result<usize, i32> {
     let mut off = 0usize;
-    while off + 16 <= buf.len() {
+    while buf.len() - off >= 16 {
         let len = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
-        if len < 16 || off + len > buf.len() {
-            return Err(-22); // EINVAL — malformed message
+        if len < 16 || len > buf.len() - off {
+            break;
         }
         netlink_exec(sock, &buf[off..off + len]);
-        off += (len + 3) & !3;
-    }
-    if off == 0 && !buf.is_empty() {
-        return Err(-22); // truncated header
+        off += ((len + 3) & !3).min(buf.len() - off);
     }
     Ok(buf.len())
 }
