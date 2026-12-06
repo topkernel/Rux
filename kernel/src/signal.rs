@@ -4232,7 +4232,7 @@ pub fn signal_pending() -> bool {
 /// - Wake up parent process to handle SIGCHLD in `do_exit()`
 /// - Any scenario requiring asynchronous wake up of sleeping process
 ///
-pub fn signal_wake_up_state(task: *mut crate::process::task::Task, _state: crate::process::task::TaskState) -> bool {
+pub fn signal_wake_up_state(task: *mut crate::process::task::Task, state: crate::process::task::TaskState) -> bool {
     if task.is_null() {
         return false;
     }
@@ -4266,7 +4266,16 @@ pub fn signal_wake_up_state(task: *mut crate::process::task::Task, _state: crate
     // wake_up_enqueue's locked current-slot scan can tell it from a
     // mark a CPU genuinely owns mid-pick. Route every RUNNING suspect;
     // the authoritative re-check refuses the legitimate ones.
-    if task_state.is_sleeping()
+    // A signal wakes a sleeper only when its state matches `state`: the
+    // reference wake_up_state() returns without touching a task whose
+    // state has none of the requested bits, so an UNINTERRUPTIBLE sleeper
+    // is not woken by a signal. `state` used to be ignored here, and every
+    // signal woke every sleeper: the vfork parent (uninterruptible by
+    // contract) resumed when SIGCHLD arrived for an unrelated child,
+    // glibc took that for the end of the vfork and unmapped the stack its
+    // spawn child was only just starting on.
+    let sleeper_matches = task_state.bits() & state.bits() != 0;
+    if sleeper_matches
         || task_state.contains(TaskState::STOPPED)
         || task_state == TaskState::new(TaskState::RUNNING)
     {
@@ -4284,7 +4293,9 @@ pub fn signal_wake_up_state(task: *mut crate::process::task::Task, _state: crate
 /// Wake up process (ignore state check)
 ///
 ///
-/// This is a simplified version of `signal_wake_up_state()`, doesn't check task state.
+/// Wakes INTERRUPTIBLE sleepers, stopped tasks and the phantom class
+/// described in `signal_wake_up_state()`; an UNINTERRUPTIBLE sleeper stays
+/// asleep.
 ///
 /// # Arguments
 /// * `task` - Task to wake up
