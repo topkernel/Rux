@@ -70,6 +70,8 @@ const NLM_F_ACK: u16 = 0x04;
 const NLM_F_DUMP: u16 = 0x300; // ROOT | MATCH
 /// Types below this are control messages; handlers run for 0x10 and up.
 const NLMSG_MIN_TYPE: u16 = 0x10;
+/// Maximum interface-name size including the trailing NUL.
+const IFNAMSIZ: usize = 16;
 
 // rtnetlink message types
 const RTM_NEWLINK: u16 = 16;
@@ -690,23 +692,58 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
                     sock.push_response(build_link_msg(portid, seq, index, name, true));
                 }
                 sock.push_response(build_done_msg(portid, seq));
-            } else if ifindex != 0 {
-                let found = IFACES
-                    .lock()
-                    .iter()
-                    .find(|i| i.index == ifindex)
-                    .map(|i| i.name);
+            } else if payload.len() < 16 {
+                // rtnl_valid_getlink_req: the message must carry a whole
+                // ifinfomsg.
+                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr)); // EINVAL
+            } else {
+                // rtnl_getlink: a nonzero ifi_index selects the device by
+                // index, otherwise IFLA_IFNAME (NLA_STRING, data at most
+                // IFNAMSIZ-1 bytes) selects it by name. Neither given is
+                // EINVAL; a device that does not exist is ENODEV. `ip link
+                // show eth0` and NetworkManager's link lookups come here
+                // with ifi_index 0 and the name attribute.
+                let mut want_name: Option<alloc::string::String> = None;
+                let mut name_too_long = false;
+                for_each_rtattr(&payload[16..], |t, d| {
+                    if t == IFLA_IFNAME && !name_too_long {
+                        if d.len() > IFNAMSIZ - 1 {
+                            name_too_long = true;
+                        } else {
+                            let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
+                            want_name =
+                                Some(alloc::string::String::from_utf8_lossy(&d[..end]).into_owned());
+                        }
+                    }
+                });
+                let found = if name_too_long {
+                    Err(-22) // EINVAL
+                } else if ifindex != 0 {
+                    IFACES
+                        .lock()
+                        .iter()
+                        .find(|i| i.index == ifindex)
+                        .map(|i| (i.index, i.name))
+                        .ok_or(-19) // ENODEV
+                } else if let Some(want) = want_name.as_deref() {
+                    IFACES
+                        .lock()
+                        .iter()
+                        .find(|i| i.name == want)
+                        .map(|i| (i.index, i.name))
+                        .ok_or(-19) // ENODEV
+                } else {
+                    Err(-22) // EINVAL
+                };
                 match found {
-                    Some(name) => {
-                        sock.push_response(build_link_msg(portid, seq, ifindex, name, false));
+                    Ok((index, name)) => {
+                        sock.push_response(build_link_msg(portid, seq, index, name, false));
                         if ack_requested {
                             sock.push_response(build_error_msg(portid, seq, 0, orig_hdr));
                         }
                     }
-                    None => sock.push_response(build_error_msg(portid, seq, -19, orig_hdr)), // ENODEV
+                    Err(e) => sock.push_response(build_error_msg(portid, seq, e, orig_hdr)),
                 }
-            } else {
-                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr)); // EINVAL
             }
         }
         // RTM_SETLINK takes the same do_setlink() path as RTM_NEWLINK on
@@ -765,9 +802,12 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
                 0
             };
             if flags & NLM_F_DUMP != 0 {
+                // inet_dump_ifaddr: a nonzero ifa_index limits the dump
+                // to that device (`ip addr show dev eth0`).
                 let entries: Vec<(u32, &'static str, Vec<(u32, u8)>)> = IFACES
                     .lock()
                     .iter()
+                    .filter(|i| ifindex == 0 || i.index == ifindex)
                     .map(|i| (i.index, i.name, i.addrs.clone()))
                     .collect();
                 for (index, name, addrs) in entries {
@@ -776,7 +816,13 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
                     }
                 }
                 sock.push_response(build_done_msg(portid, seq));
-            } else if ifindex != 0 {
+            } else if payload.len() < 8 {
+                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr)); // EINVAL
+            } else if ifindex == 0 {
+                // inet_rtm_getaddr names the device by ifa_index; without
+                // one there is no device to answer for.
+                sock.push_response(build_error_msg(portid, seq, -19, orig_hdr)); // ENODEV
+            } else {
                 let found = IFACES
                     .lock()
                     .iter()
@@ -793,8 +839,6 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
                     }
                     None => sock.push_response(build_error_msg(portid, seq, -19, orig_hdr)),
                 }
-            } else {
-                sock.push_response(build_error_msg(portid, seq, -22, orig_hdr));
             }
         }
         RTM_NEWADDR => {
