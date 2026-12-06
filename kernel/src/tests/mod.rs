@@ -432,6 +432,10 @@ pub mod unix_abstract_dgram;
 #[cfg(feature = "unit-test")]
 pub mod gather_append;
 
+// ===== stub device readiness =====
+#[cfg(feature = "unit-test")]
+pub mod stub_devices;
+
 // ===== getdents64 listing cache (F4 route-4) =====
 #[cfg(feature = "unit-test")]
 pub mod getdents_cache;
@@ -938,6 +942,10 @@ pub fn run_all_tests() {
     // commit that makes a gathered datagram visible to the send path.
     gather_append::test_gather_append();
     gather_append::test_gather_append_record();
+
+    // stub devices (tests/stub_devices.rs): /dev/bbox and the other
+    // node-only stubs report no poll readiness.
+    stub_devices::test_stub_devices();
 
     // VMA vm_ops open/close accounting and the DRM GEM mapping-reference
     // protocol built on it (tests/vma_vmops.rs, INV-VMA-5).

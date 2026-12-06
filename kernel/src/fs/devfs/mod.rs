@@ -287,6 +287,29 @@ pub static NULLDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::bui
     .poll(nulldev_poll)
     .build();
 
+/// Stub devices that exist only so the image's boot path finds the node
+/// (/dev/bbox, /dev/tun, /dev/fuse, /dev/xpm, /dev/dec,
+/// /dev/sched_rtg_ctrl): a read returns EOF and a write is swallowed, like
+/// /dev/null, but the node reports NO readiness. /dev/null may be always
+/// readable because nothing ever waits on it for data; the stubs' users
+/// do: hiview's event server polls /dev/bbox for kernel fault events
+/// (base/hiviewdfx/hiview event_server.cpp, BBoxDevice) and reads only
+/// what poll reports. With the /dev/null mask every epoll_wait reported
+/// the node readable, the read returned EOF, hiview logged "the data
+/// length=0 is invalid" and polled again: 160k rounds a second, a CPU
+/// burned for the whole boot and the hilog buffer flushed by the warnings.
+/// The reference driver (hievent_poll) reports POLLIN only while its ring
+/// holds an event and never POLLOUT; an empty ring reports 0.
+fn stubdev_poll(_file: &crate::fs::file::File, _events: u16) -> u16 {
+    0
+}
+
+pub static STUBDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::builder()
+    .read(nulldev_read)
+    .write(nulldev_write)
+    .poll(stubdev_poll)
+    .build();
+
 // ============================================================================
 // devtmpfs node stock: console/tty, mem(1) devices, random
 // (U2 — Ubuntu boot needs /dev/console writable by PID 1 and the
@@ -866,10 +889,11 @@ pub fn init() {
     // causality the same way the sc134 empty-DSO test did for the
     // enhance-lib: if children park identically with the nodes
     // present, XPM is exonerated; if they proceed, the driver needs a
-    // real implementation.
+    // real implementation. Read EOF / write swallowed, never ready (see
+    // STUBDEV_OPS).
     for (name, minor) in [("xpm", 240u32), ("dec", 241u32)] {
         let dev = crate::fs::dev_t::DevNo::new(crate::fs::dev_t::MISC_MAJOR, minor);
-        let _ = registry::register_char_device(dev, &NULLDEV_OPS);
+        let _ = registry::register_char_device(dev, &STUBDEV_OPS);
         let entry = Arc::new(DevfsEntry::new_char_device_with_mode(
             name,
             dev,
@@ -888,9 +912,10 @@ pub fn init() {
     // the reference). On the reference all four exist (ueventd creates
     // them from the drivers' uevents; init's chmod/chown succeeds),
     // ours was ENOENT — an ours-only error-row family. Null-semantics
-    // stubs (write swallowed, read EOF): the full semantics need the
-    // drivers, and no boot-path component on this image reads real
-    // data from them (the syscall errno census would show the opens).
+    // stubs (write swallowed, read EOF, never poll-ready; see
+    // STUBDEV_OPS): the full semantics need the drivers. hiview's event
+    // server does poll /dev/bbox for data (it reads only what poll
+    // reports), so "never ready" is what keeps it parked.
     for (name, minor) in [
         ("fuse", 229u32),
         ("tun", 200u32),
@@ -898,7 +923,7 @@ pub fn init() {
         ("sched_rtg_ctrl", 243u32),
     ] {
         let dev = crate::fs::dev_t::DevNo::new(crate::fs::dev_t::MISC_MAJOR, minor);
-        let _ = registry::register_char_device(dev, &NULLDEV_OPS);
+        let _ = registry::register_char_device(dev, &STUBDEV_OPS);
         let entry = Arc::new(DevfsEntry::new_char_device_with_mode(
             name,
             dev,

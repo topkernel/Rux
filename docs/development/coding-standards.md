@@ -565,6 +565,13 @@ Rules:
    stress fleet's socket-pair storm reported `short write n=1072` for
    a 4 KB `write(2)` in 8 of 8 boots, and the tail of a split request
    reached the reader as a record of its own.
+7. A node-only stub device reports no poll readiness unless its read
+   has something to return. `/dev/null` may be always readable because
+   nothing polls it for data; a stub that users poll (the OH `/dev/bbox`
+   event device) must carry its reference driver's empty-queue mask
+   (`hievent_poll` returns 0), or every level-triggered poller spins on
+   read-EOF. Check what the image does with the node before reusing
+   `NULLDEV_OPS` for it.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -575,6 +582,8 @@ Review for:
 - [ ] Any blocking I/O path that returns a partial count for an
       internal reason (buffer room, a segment limit) instead of
       waiting? Compare with the reference's blocking path.
+- [ ] Any stub device registered on a shared ops table: does its poll
+      mask match what its readers wait for?
 
 ## 6. Error handling and panic discipline
 

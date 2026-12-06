@@ -3396,3 +3396,64 @@ aarch64 build rc=0; x86_64 build rc=0.
    group-descriptor validation (the reference's
    `ext4_check_descriptors()`), which refuses such an image instead of
    reading through it.
+
+
+## Stub-device readiness round (2026-12-06): /dev/bbox reported
+## readable forever and hiview's event server spun
+## (irqstack lane)
+
+**The defect (safe code, ABI class).** `/dev/bbox`, `/dev/tun`,
+`/dev/fuse`, `/dev/xpm`, `/dev/dec` and `/dev/sched_rtg_ctrl` are
+node-only stubs: they exist so the image's boot path finds the node
+(init's chmod) and nobody had seen a component read them. They were
+registered with the `/dev/null` operations, whose poll mask is always
+readable (a `/dev/null` read returns at once, so "ready" is true). The
+reference driver of `/dev/bbox` (`hievent_poll` in
+`drivers/staging/hievent/hievent_driver.c`) reports POLLIN only while
+its event ring holds a record and never POLLOUT; an empty ring reports
+0.
+
+**Consequence.** hiview's event server (`event_server.cpp`,
+`BBoxDevice`) opens `/dev/bbox` nonblocking, adds it to its epoll set
+next to the two `hisysevent` sockets and reads only what poll reports.
+Every epoll_wait returned the node, the read returned EOF, one
+"the data length=0 is invalid" warning was logged and the next wait
+returned at once. One thread of hiview ran 160k rounds a second for the
+whole boot (one round every 6 µs in the trace sample), the three
+hilogd server threads received the warnings at the same rate, and the
+hilog buffer kept only the last few seconds of every type the warnings
+went to: the early boot logs were unreadable, which sent two earlier
+investigations down wrong paths.
+
+**Evidence.**
+- In-tree epoll tracepoints in the guest (`rux:epoll_wait_scan`,
+  `rux:epoll_delivery`), 10 ms at uptime 517 s, kernel 95b011fb0:
+  341 scans of epfd 36, each with 3 interests and 1 ready, each
+  delivering fd 35 with events 0x1; `/proc/332/fd/35` resolves to
+  `/dev/bbox`.
+- Same guest, uptime 59 s: the `sysevent_source` thread's utime+stime
+  read 11472 ticks, the hilogd server thread's 6176; uptime 141 s:
+  `/proc/stat` summed 10.73 idle seconds over 4 CPUs.
+- Guest probe on a socketpair's peer and on a regular file (to rule the
+  unix and epoll layers out): `epoll_pwait` on a regular-file
+  descriptor returns EINVAL; one datagram is delivered once.
+
+**The fix.** The stubs get their own operations table (`STUBDEV_OPS`):
+read EOF and write swallowed as before, poll 0. `/dev/null` keeps its
+always-ready mask.
+
+**After.** Same image, uptime 46 s: the `sysevent_source` thread read
+83 ticks of CPU; uptime 92.9 s: `/proc/stat` summed 328.5 idle seconds
+over 371.6. The hilog buffer starts at boot second 3 (SystemUI's first
+line) instead of second 43 to 51.
+
+**Pinned by.** `kernel/src/tests/stub_devices.rs` (31 asserts):
+`/dev/null` polls readable and writable; each of the six stubs opens on
+the stub table, polls 0 for POLLIN|POLLOUT and again 0 for POLLIN,
+reads EOF and swallows a write.
+
+**Honest gap.** The six nodes are still stubs. The reference device
+queues kernel fault events and blocks a reader until one arrives; a
+write must carry two iovecs (a check code, then the text). A stub read
+returns EOF where the reference would wait, and a stub write accepts
+what the reference would reject.
