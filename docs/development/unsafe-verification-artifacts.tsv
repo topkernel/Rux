@@ -2583,3 +2583,10 @@ d07ead523b93	kernel/src/trace/mod.rs	<module>	2994		INV:INV-TRACERING-1
 b6cd85071784	kernel/src/trace/mod.rs	slot	3004		INV:INV-TRACERING-1
 ce551e850567	kernel/src/trace/mod.rs	slot_mut	3015		INV:INV-TRACERING-1
 400033710ce5	kernel/src/process/unsafe.rs	task_rcu_head	325		INV:INV-PROC-RCU-1
+c9fc23a250d5	kernel/src/arch/unsafe.rs	<module>	12187		INV:INV-SCE-10
+2c98b5cd559c	kernel/src/arch/unsafe.rs	this_cpu_current_task	12212	asm	INV:INV-ARCH-SMP-27
+724bbf9916b3	kernel/src/arch/unsafe.rs	this_cpu_preempt_count_read	12235	asm	INV:INV-ARCH-SMP-28
+f62f27d0445b	kernel/src/arch/unsafe.rs	this_cpu_preempt_count_add	12255	asm	INV:INV-ARCH-SMP-28
+4133c569ebb3	kernel/src/arch/unsafe.rs	this_cpu_preempt_count_store	12274	asm	INV:INV-ARCH-SMP-28
+666b1985429d	kernel/src/sched/unsafe.rs	per_cpu_shared	1066		INV:INV-SCE-10
+af8c88c91a19	kernel/src/sched/unsafe.rs	per_cpu_mut	1085		INV:INV-SCE-10

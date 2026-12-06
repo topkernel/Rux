@@ -321,6 +321,21 @@ Rules:
    (OH boot, pid 331). The rwsem was already the whole-call
    serialization the reference's mmap_lock provides, so the spinlock
    was removed.
+12. A per-CPU value that is read or written in preemptible context is
+    reached in ONE instruction (`%gs:`-relative on x86_64,
+    INV-ARCH-SMP-27/28 in arch/unsafe.rs), or the whole access runs
+    under `preempt_disable()` / an irqsave section. Reading the CPU
+    number and using it as an array index in a later instruction is
+    correct only inside such a section: between the two instructions
+    an interrupt may schedule the task out and the global run queue
+    mostly resumes it on another CPU (67.7% of switch-ins in a traced
+    Ubuntu boot), and the index then names the OLD CPU's slot.
+    Incident (2026-12-06): `sched::current()` and the preempt count
+    had exactly that shape; a task read another CPU's `current` and
+    the preempt count, which produced the SCHEDULE-ATOMIC and
+    NSLPARK-DEAD-TIMER panics and a sleep state written onto the
+    wrong task (0a4edb48d, 62fd124da). The remaining per-CPU arrays
+    are listed in the ledger entry of that round.
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
@@ -350,6 +365,9 @@ Review for:
       forever because the clock re-read was folded away; x86_64 passed
       only because its `rdtsc` asm never carried `pure`). Only truly
       constant per-core registers (`mpidr_el1`, `cntfrq_el0`) keep it.
+- [ ] Any per-CPU access in preemptible context that reads the CPU
+      number in one instruction and uses it in another, without
+      `preempt_disable()` around both?
 
 ## 4. Scheduler and task lifecycle
 

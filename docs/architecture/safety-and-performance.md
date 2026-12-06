@@ -2824,3 +2824,95 @@ site, which target, and whether the target was in an INIT/SIPI-wait
 window at that instant) is the next capture round — the standing
 instruments (show_regs full frame on faults, the ESR channel, the
 leakhunt flag) are all in place.
+
+## Per-CPU access atomicity round (2026-12-06): the current task and the
+## preempt count of the executing CPU are read with one instruction (x86_64)
+
+**Bug.** On x86_64 an access to a per-CPU array took two instructions:
+`mov %gs:0` to read the CPU number, then a load or store into the static
+array indexed by that value. In preemptible context (interrupts enabled,
+preempt count zero) an interrupt between the two instructions could
+schedule the task out, and with the global run queue it mostly came back
+on another CPU: 37592 of 55520 switch-ins in one traced boot (67.7%) were
+on a different CPU than the switch-out. The second instruction then used
+the old CPU's index on the new CPU and read or wrote the old CPU's slot.
+
+**Where it lived.** The CPU-number read is one audited `asm!`; the indexed
+access that follows is ordinary safe code. Safe Rust bounds the index
+against the array; it says nothing about which CPU the index belonged
+to. This is the second memory-corruption-class bug produced by safe code
+(the first is the idle-stack round above), and it is recorded as such.
+
+**Observed as** (Ubuntu 24.04 x86_64 boots; every boot with the scheduler
+tracepoints armed panicked within 7-50 s):
+
+- a task acting as another task: udev-worker 381 resumed on cpu3 holding
+  cpu1's index and took gdm3, running on cpu1, as itself — it wrote its
+  own sleep state onto gdm3;
+- an epoll waiter spinning for minutes because each wait round acted on
+  whichever task ran on the other CPU;
+- `SCHEDULE-ATOMIC pc=0x0 in_softirq=false in_irq=false`: the check that
+  raised it read a nonzero preempt count and the panic's own arguments
+  read zero — two CPUs' words in one expression;
+- `preempt_count_repair()` zeroing another CPU's live count, which makes
+  that CPU preemptable inside its own spinlock sections.
+
+**Direct evidence.** A breakpoint on the slot load, conditioned on
+"index just loaded != 3 × the executing CPU", stopped on vcpu7 for
+(udev-worker) 396 with rax=12 (CPU 4's index): PER_CPU[4].current was
+(udev-worker) 391 and PER_CPU[7].current was 396. The trace rings of the
+same boot: `8580907600 ns cpu4 sched_switch (udev-worker)[396] ==>
+(udev-worker)[391] st=0x0` (preempted on cpu4) and `8580941200 ns cpu7
+sched_switch gdm3[526] ==> (udev-worker)[396]` (running on cpu7). The
+first instruction executed on cpu4, the second on cpu7.
+
+**Fix, reference shape.** The reference reaches both words with one
+instruction (`this_cpu_read_stable(pcpu_hot.current_task)`,
+`raw_cpu_read_4` / `raw_cpu_add_4` on `pcpu_hot.preempt_count`).
+
+- INV-ARCH-SMP-27 (`arch/unsafe.rs`, `arch_floor::x86_64::smp`): the
+  scheduler's per-CPU slot (`PerCpuState { current, idle, stop }`) lives
+  in the per-CPU area the GS base points at (`PerCpu::sched`, +0x48), and
+  the executing CPU reads its `current` with one `mov %gs:0x48` load. It
+  is still the single storage of INV-SCE-11: other CPUs and the bring-up
+  path index the same storage by CPU number (`per_cpu_slot(cpu)`).
+- INV-ARCH-SMP-28 (same module): the preempt count lives at `PerCpu`
+  +0x18; the executing CPU reads, adds and stores it with single `%gs:`
+  instructions; the underflow guard keeps the reference's DEBUG_PREEMPT
+  behaviour (read, refuse and report when val > count, else one
+  `lock addl`).
+- Checked in the disassembly: `sched::current()` is one `mov %gs:0x48`
+  load followed by the idle filter (5924 inlined sites in one build); the
+  `schedule()` entry check is one `mov %gs:0x18`.
+
+Commits: 5eef0a134 (trace: the `sched_enqueue` / `sched_dequeue` events
+the evidence was read from), 0a4edb48d (current task), 62fd124da (preempt
+count).
+
+**Verification.** Builds rc=0 on riscv64, x86_64 and aarch64. Suites:
+x86_64 2091/2091, riscv64 2278/2278, zero panics in either. Ubuntu 24.04
+x86_64 (8 CPUs, KVM) reaches `graphical.target` with zero panics on
+every boot of the fixed source — 4 boots. Two had the scheduler
+tracepoints armed on the command line and a manual gdm restart: 24
+minutes, and 31 minutes on a tree that additionally carried an
+unmerged tmpfs mount-option change from another lane. Two used the
+plain command line and were watched for 20 minutes each (target reached
+about 2.5 minutes after boot). Before the fix, with the tracepoints
+armed, every boot panicked within 7-50 s.
+
+**Honest residue.**
+
+1. 106 other per-CPU arrays are still addressed by a CPU number that was
+   read in a separate instruction (trace ring reserve/commit, the RCU
+   per-CPU state, the softirq pending words, timers, the allocator's
+   per-CPU caches, `CURRENT_PT_REGS`). Each is correct only where the
+   caller already runs with preemption or interrupts disabled. They are
+   to be audited one at a time, in the order of what they corrupt when
+   read on the wrong CPU.
+2. riscv64 and aarch64 keep the index-addressed preempt count (two steps
+   through `tp` -> `ti_cpu`) and need the same treatment.
+3. The `asm!` blocks carry no `nomem` option on purpose: the value
+   changes with every context switch and the compiler must treat each
+   read as a memory read. The performance effect of that choice is
+   measured in the gate run of this round (scheduling is a guarded
+   domain); until that run is recorded here it is an open item.

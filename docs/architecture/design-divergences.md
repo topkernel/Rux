@@ -1831,3 +1831,25 @@ standing gate: any firing on a quiet or wedge boot after this change
 is a REAL divergence between the sched slot and the rsp0 stack owner
 (the switch chain itself), not a bookkeeping artifact — it blocks the
 merge until explained.
+
+**Update 2026-12-06 (0a4edb48d, 62fd124da): the single storage moved
+into the per-CPU area.** The single-storage rule above is unchanged;
+its location is not. Reading the sched-layer static took two
+instructions (`mov %gs:0` for the CPU number, then the indexed load),
+and in preemptible context the task could move to another CPU between
+them and read the old CPU's `current` (evidence and numbers: the
+per-CPU access atomicity round in docs/architecture/safety-and-performance.md).
+The slot (`PerCpuState { current, idle, stop }`) now lives in the
+per-CPU area the GS base points at (`PerCpu::sched`, +0x48) and the
+executing CPU reads its `current` with one `mov %gs:0x48` — the
+reference's `this_cpu_read_stable(pcpu_hot.current_task)` shape. The
+former arch-slot bytes at +0x18 hold the preempt count (the reference
+keeps it in the same per-CPU structure), reached with one
+`%gs:`-relative instruction as well (INV-ARCH-SMP-27/28). Other CPUs
+and the bring-up path index the same storage by CPU number
+(`arch::x86_64::smp::per_cpu_slot(cpu)`); the accessor names and the
+writer list of the invariant are unchanged. With this, D-38 no longer
+describes a divergence from the reference in shape — only in naming:
+the reference keeps separate per-CPU variables, Rux keeps one slot
+struct — and the "Compatibility" paragraph's extra indirection is gone
+(the read is one load again).
