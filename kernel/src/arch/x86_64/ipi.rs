@@ -108,7 +108,19 @@ pub fn send_reschedule_ipi(target_cpu: usize) {
 /// the caller must have flushed its own TLB entry(ies) locally (the mm
 /// callers pair this with invlpg/flush_tlb).
 pub fn flush_tlb_others(_start: u64, _end: u64) {
-    let me = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): `me` decides which started CPU does NOT get
+    // an IPI (the caller flushes itself locally). A stale number here —
+    // read in preemptible task context, used after — silently drops one
+    // remote CPU from the shootdown when `me` coincided with it, or
+    // IPIs the CPU the task already left: stale TLB entries for a
+    // mapping that just changed (use-after-free via a cached mapping).
+    // The pin holds the identity; the IPI sends run outside it.
+    let me = {
+        let p = crate::percpu::pin();
+        let c = p.cpu();
+        drop(p);
+        c
+    };
     for cpu in 0..MAX_CPUS {
         if cpu != me && crate::arch::smp::cpu_started(cpu) {
             send_ipi_type(cpu, IpiType::TlbFlush);
@@ -127,7 +139,14 @@ pub fn flush_tlb_others(_start: u64, _end: u64) {
 ///
 /// `mask` bits beyond MAX_CPUS are ignored (ANDed with started CPUs).
 pub fn flush_tlb_others_mm(mask: u64, _start: u64, _end: u64) {
-    let me = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): same self-exclusion shape as flush_tlb_others
+    // — see there.
+    let me = {
+        let p = crate::percpu::pin();
+        let c = p.cpu();
+        drop(p);
+        c
+    };
     // CPUs not started can neither hold entries nor receive IPIs.
     let mut targets = mask & started_cpu_mask();
     if targets & !(1u64 << me) == 0 {
@@ -188,7 +207,14 @@ pub fn tlb_epoch_snapshot() -> [u64; MAX_CPUS] {
 /// the munmap syscall returns — see the protocol comment in
 /// mmu_init::unmap-emptied-table free path).
 pub fn tlb_remote_targets(mask: u64) -> u64 {
-    let me = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): same self-exclusion shape as flush_tlb_others
+    // — see there.
+    let me = {
+        let p = crate::percpu::pin();
+        let c = p.cpu();
+        drop(p);
+        c
+    };
     mask & started_cpu_mask() & !(1u64 << me)
 }
 
@@ -253,6 +279,10 @@ fn handle_ipi_vector(vector: u64, regs: &crate::arch::pt_regs::PtRegs) {
                                                                                // (fork-frag lane) Flush COMPLETED: publish the epoch advance
                                                                                // that releases deferred page-table frees waiting on this CPU
                                                                                // (see TLB_FLUSH_EPOCH above).
+                                                                               // Context verdict (INV-PCPU-1 audit): the CALL_FUNCTION IPI
+                                                                               // handler — hardirq context, the trap books HARDIRQ_OFFSET
+                                                                               // before the C entry runs; this CPU cannot be left between
+                                                                               // the read and the row update.
                                                                                let cpu = crate::arch::cpu_id() as usize;
                                                                                if cpu < MAX_CPUS {
                                                                                    TLB_FLUSH_EPOCH[cpu].fetch_add(1, Ordering::Release);
@@ -335,7 +365,17 @@ pub fn smp_call_function(
         return;
     }
 
-    let current_cpu = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): the local-execution decision — a stale
+    // number here ran a target-local callback on the CPU the task
+    // migrated to instead of the requested target (per-CPU work
+    // executing on the wrong CPU). The pin holds the identity; the
+    // callback runs outside it (it may do anything).
+    let current_cpu = {
+        let p = crate::percpu::pin();
+        let c = p.cpu();
+        drop(p);
+        c
+    };
     if target == current_cpu {
         // Local call — execute directly
         func(info);
