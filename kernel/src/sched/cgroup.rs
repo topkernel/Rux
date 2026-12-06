@@ -45,11 +45,12 @@
 //! allocation alive), so raw `cgroup_ptr`s in tasks and leaked
 //! cgroupfs inodes can never dangle.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::process::task::Task;
 use crate::sync::spinlock::Spinlock;
@@ -163,6 +164,33 @@ pub struct CgroupNode {
     /// `ino_base + file kind`, so the stride below must exceed the number
     /// of control files.
     pub ino_base: u64,
+
+    // ---- cgroupfs inode attributes ----
+    /// chmod/chown result for this cgroup's directory. Kept on the node
+    /// because the node outlives the VFS inode: the reference cgroupfs
+    /// stores iattr on the kernfs_node, so a chown survives a re-lookup.
+    pub dir_iattr: CgroupIattr,
+    /// chmod/chown results for the control files, indexed by file kind.
+    /// Empty until the first control-file setattr; the table is allocated
+    /// before the lock is taken.
+    pub file_iattr: Spinlock<Option<Box<[CgroupIattr]>>>,
+}
+
+/// chmod/chown result for one cgroupfs inode. `mode` 0 means "no chmod".
+pub struct CgroupIattr {
+    pub mode: AtomicU32,
+    pub uid: AtomicU32,
+    pub gid: AtomicU32,
+}
+
+impl CgroupIattr {
+    pub const fn new() -> Self {
+        Self {
+            mode: AtomicU32::new(0),
+            uid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
+        }
+    }
 }
 
 /// Inode-number stride between sibling cgroups (room for the control files).
@@ -199,6 +227,8 @@ impl CgroupNode {
             throttled_ns: AtomicU64::new(0),
             memory_usage_bytes: AtomicU64::new(0),
             ino_base: 1,
+            dir_iattr: CgroupIattr::new(),
+            file_iattr: Spinlock::new(None),
         }
     }
 
@@ -220,6 +250,8 @@ impl CgroupNode {
             throttled_ns: AtomicU64::new(0),
             memory_usage_bytes: AtomicU64::new(0),
             ino_base,
+            dir_iattr: CgroupIattr::new(),
+            file_iattr: Spinlock::new(None),
         }
     }
 
