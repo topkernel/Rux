@@ -3326,21 +3326,34 @@ impl Task {
     /// full page-table teardown (VMA release + free_user_page_tables)
     /// and must never run under this (irqsave) spinlock.
     pub fn set_address_space(&mut self, addr_space: Option<alloc::sync::Arc<AddressSpace>>) {
-        let old = {
-            let _g = self.mm_slot_lock.lock_irqsave();
-            // Update active_mm pointer (raw borrow mirror of the slot)
-            // inside the same critical section.
-            self.active_mm = addr_space.as_ref().map(|a| a.as_ref() as *const AddressSpace);
-            // Teardown-context attribution (FUT-STALE family): the task
-            // installing this mm is its owner; MmStruct::drop compares it
-            // against the dropping context to witness deferred teardowns.
-            if let Some(ref a) = addr_space {
-                a.set_owner_pid(self.pid() as i32);
-            }
-            core::mem::replace(&mut self.address_space, addr_space)
-        };
         // Refcount drop (possible last-reference teardown) outside the lock.
-        drop(old);
+        drop(self.swap_address_space(addr_space));
+    }
+
+    /// Install `addr_space` in the mm slot and hand the displaced Arc
+    /// back to the caller, which owns its release.
+    ///
+    /// Same slot-lock discipline as [`Task::set_address_space`], minus the
+    /// drop. A caller that is still translating through the old root when
+    /// it swaps the slot (exec: the CR3/satp switch follows the swap) must
+    /// hold that reference until its root switch has left the old page
+    /// tables — releasing the last reference earlier frees a tree this CPU
+    /// is still running on.
+    pub fn swap_address_space(
+        &mut self,
+        addr_space: Option<alloc::sync::Arc<AddressSpace>>,
+    ) -> Option<alloc::sync::Arc<AddressSpace>> {
+        let _g = self.mm_slot_lock.lock_irqsave();
+        // Update active_mm pointer (raw borrow mirror of the slot)
+        // inside the same critical section.
+        self.active_mm = addr_space.as_ref().map(|a| a.as_ref() as *const AddressSpace);
+        // Teardown-context attribution (FUT-STALE family): the task
+        // installing this mm is its owner; MmStruct::drop compares it
+        // against the dropping context to witness deferred teardowns.
+        if let Some(ref a) = addr_space {
+            a.set_owner_pid(self.pid() as i32);
+        }
+        core::mem::replace(&mut self.address_space, addr_space)
     }
 
     /// Get Arc reference to address space (for CLONE_VM / foreign-task mm

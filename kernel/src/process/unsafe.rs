@@ -735,8 +735,11 @@ pub fn exec_mm_new_user(user_ppn: u64) -> crate::mm::MmStruct {
 ///
 /// INV-PROC-EXEC-SWITCH-1: `user_ppn` is the new image's page-table
 /// root with the kernel half mapped (create_user_address_space links
-/// it) and `asid` was drawn for this mm; runs before the old mm's Arc
-/// drop so freeing the old tree is safe for this hart.
+/// it) and `asid` was drawn for this mm. The caller runs it in the same
+/// irq-off section as the mm-slot swap, after the slot already names
+/// the new mm (context_switch loads the root from task->mm), and
+/// releases the old mm's Arc only after it — so freeing the old tree is
+/// safe for this hart.
 #[inline]
 pub fn exec_switch_address_space(user_ppn: u64, asid: u16) {
     // SAFETY: INV-PROC-EXEC-SWITCH-1 — kernel half present on the new

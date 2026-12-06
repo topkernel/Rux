@@ -1292,25 +1292,42 @@ pub(crate) fn do_execve_elf(
             drop(p);
         }
 
-        // Switch to the NEW address space BEFORE dropping the old mm.
-        // The old order (set_address_space → switch_mm) had an SMP window:
-        // set_address_space drops the old mm's last Arc → teardown frees the
-        // old root/table frames → another CPU's exec immediately recycles
-        // (and zeroes) one of them → THIS task still executes on the OLD
-        // satp for the 17 lines until switch_mm ran → kernel-text fetch
-        // fault with the kernel half gone (the pid-309/1842 warmup lockups:
-        // 10s soft-lockups, task-list damage, do_wait children-list panics).
-        // The exit path (exit_mm) already switches satp before dropping;
-        // exec must too.
+        // Install the new mm. The order is the reference exec_mmap()'s:
+        // tsk->mm = mm and activate_mm() complete with interrupts off,
+        // and only then is the old mm put.
+        //
+        // Neither single step was safe on its own:
+        // - dropping the old Arc BEFORE the root switch: its teardown
+        //   frees the old root/table frames while THIS task still
+        //   translates through them (the pid-309/1842 warmup lockups:
+        //   10s soft-lockups, task-list damage, do_wait children-list
+        //   panics);
+        // - switching the root BEFORE the slot swap: a preemption between
+        //   the two ran context_switch, which loads the root from
+        //   task->mm — still the OLD mm — so the task came back on the
+        //   old page tables and returned to user mode through them at the
+        //   NEW image's entry (an exec-storm child exec'ing /bin/true
+        //   died at _start with cr2=0: the parent's image decodes 00 00
+        //   as add %al,(%rax) at that address, and rax is 0 at entry).
+        // The swap hands the old Arc back and shares one irq-off section
+        // with the root switch, so no interrupt-time reschedule can land
+        // between them. The old mm is released after the section: its
+        // Drop may tear down the whole old tree and must not run with
+        // interrupts off.
         // user_ppn is the new image's page-table root with the kernel
         // half mapped; the ASID was drawn above
         // (INV-PROC-EXEC-SWITCH-1).
-        crate::process::edges::exec_switch_address_space(user_ppn, new_asid);
-
-        // Set new address space (this will drop old Arc if no other
-        // references — with satp already on the new root, freeing the old
-        // tree is safe for this hart).
-        task.set_address_space(Some(alloc::sync::Arc::new(new_addr_space)));
+        let new_arc = alloc::sync::Arc::new(new_addr_space);
+        let old_arc = {
+            let flags = crate::arch::cpu::save_and_disable_irq();
+            let old = task.swap_address_space(Some(new_arc));
+            crate::process::edges::exec_switch_address_space(user_ppn, new_asid);
+            crate::arch::cpu::restore_irq(flags);
+            old
+        };
+        // With this CPU on the new root and task->mm naming it, the old
+        // mm's last reference can go.
+        drop(old_arc);
 
         // Update exe_path
         task.set_exe_path(pathname.as_bytes());
