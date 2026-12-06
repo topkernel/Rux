@@ -3369,9 +3369,18 @@ printed after it (fd04b8a50): 30 suite boots after, 30.
 aarch64 build rc=0; x86_64 build rc=0.
 
 **Leftovers.**
-1. OPEN at the time of this entry — the stress re-run with this kernel
-   (four boots, same fork load, gdbstub poll) has not been done yet;
-   the result is appended below when it is.
+1. CLOSED — the stress re-run with this kernel (the x86_64 build of
+   4646fcb6c): four Ubuntu 24.04 boots under the fork load (two loops
+   per guest, 100 forks then 3 s each), gdbstub poll every 15 s, all
+   four clean to 1800 s (13 -> 1808 s, 590 -> 1797 s, 588 -> 1794 s and
+   586 -> 1792 s of uptime): freed-task counter 757 -> 114,032,
+   25,442 -> 106,774, 23,984 -> 105,318 and 21,038 -> 102,330; callback
+   backlog at most 57 / 49 / 57 / 57; the kthread's activity timestamp
+   at most 277 / 206 / 134 / 193 jiffies behind, recovering every time.
+   Before the fix two of four boots parked at 469 s and 1080 s with
+   43,623 / 43,607 callbacks queued. Guest heap used stayed flat
+   (101.6 MB at 1825 s in the first boot, 75.6 MB at 1837 s in the
+   fourth).
 2. OPEN, found by this round's suite re-runs and not part of it — a
    test image was damaged by the suite's own file writes. One lineage of
    six suite boots on the musl test image, same kernel binary in all
