@@ -218,6 +218,57 @@ pub struct Request {
     /// (round-5: the never-registered `end_io` callback and the
     /// never-set `completion` token were deleted — dead ABI surface.)
     pub error: core::sync::atomic::AtomicI32,
+    /// Set by the driver through [`Request::mark_chain_in_flight`]: a
+    /// device chain built from `buffer` was abandoned unfinished, so the
+    /// device may still read the buffer (a write) or write it (a read)
+    /// after this request has returned to the caller.
+    chain_in_flight: bool,
+}
+
+impl Request {
+    /// A synchronous request of one block-device operation: `buffer` is
+    /// the request's DMA memory (the copy of a write's data, the landing
+    /// area of a read's).
+    pub fn new(cmd_type: ReqCmd, sector: u64, buffer: Vec<u8>, device: &'static GenDisk) -> Self {
+        Self {
+            cmd_type,
+            sector,
+            buffer,
+            device,
+            error: core::sync::atomic::AtomicI32::new(0),
+            chain_in_flight: false,
+        }
+    }
+
+    /// The device may still hold a chain that names this request's buffer
+    /// as its DMA memory: a synchronous chain that did not complete within
+    /// its deadline. The buffer then outlives the request — see the `Drop`
+    /// implementation. Called by the driver's request function before it
+    /// returns, for a failed request and for a retried one that succeeded
+    /// alike (the abandoned chain is out there either way).
+    pub fn mark_chain_in_flight(&mut self) {
+        self.chain_in_flight = true;
+    }
+}
+
+impl Drop for Request {
+    /// `buffer` is the DMA memory of whatever chain the driver built from
+    /// it. Once a chain was abandoned unfinished, handing the buffer back
+    /// to the allocator lets the device later write FROM memory that now
+    /// belongs to someone else — to the buffer's old sector — or write
+    /// INTO it. On 2026-12-07 that turned a slow virtio-blk device into
+    /// on-disk damage: a synchronous write gave up, its buffer was freed
+    /// and reused, and the chain the device still held wrote what the
+    /// memory held by then over the image's superblock, block bitmap and
+    /// inode-table blocks. The buffer is kept alive instead: a
+    /// leak is the price of a chain that outlives its waiter (the
+    /// discipline the virtio-blk driver already applies to its 64-byte
+    /// header/response block).
+    fn drop(&mut self) {
+        if self.chain_in_flight {
+            core::mem::forget(core::mem::take(&mut self.buffer));
+        }
+    }
 }
 
 #[repr(C)]
@@ -609,13 +660,7 @@ fn req_rwbs(cmd: &ReqCmd) -> &'static str {
 }
 
 pub fn blkdev_read(disk: &'static GenDisk, sector: u64, buf: &mut [u8]) -> Result<usize, i32> {
-    let mut req = Request {
-        cmd_type: ReqCmd::Read,
-        sector,
-        buffer: vec![0u8; buf.len()],
-        device: disk,
-        error: core::sync::atomic::AtomicI32::new(0),
-    };
+    let mut req = Request::new(ReqCmd::Read, sector, vec![0u8; buf.len()], disk);
 
     let ret = BLOCK_MANAGER.submit_request(disk, &mut req);
     if ret < 0 {
@@ -633,13 +678,7 @@ pub fn blkdev_read(disk: &'static GenDisk, sector: u64, buf: &mut [u8]) -> Resul
 }
 
 pub fn blkdev_write(disk: &'static GenDisk, sector: u64, buf: &[u8]) -> Result<usize, i32> {
-    let mut req = Request {
-        cmd_type: ReqCmd::Write,
-        sector,
-        buffer: buf.to_vec(),
-        device: disk,
-        error: core::sync::atomic::AtomicI32::new(0),
-    };
+    let mut req = Request::new(ReqCmd::Write, sector, buf.to_vec(), disk);
 
     let ret = BLOCK_MANAGER.submit_request(disk, &mut req);
     if ret < 0 {

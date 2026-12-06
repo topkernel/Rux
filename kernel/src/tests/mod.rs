@@ -461,6 +461,8 @@ pub mod timer_wheel;
 #[cfg(feature = "unit-test")]
 pub mod timer_wheel_drives;
 #[cfg(feature = "unit-test")]
+pub mod blkdev_request;
+#[cfg(feature = "unit-test")]
 pub mod syscall_network;
 #[cfg(feature = "unit-test")]
 pub mod syscall_sched;
@@ -843,6 +845,11 @@ pub fn run_all_tests() {
     // ===== 11. Drivers =====
     test_group_start("virtio_queue");
     virtio_queue::test_virtio_queue();
+
+    // The synchronous block request's buffer outlives the request once a
+    // chain built from it was abandoned unfinished (kernel/src/tests/
+    // blkdev_request.rs): the device may still DMA from or into it.
+    blkdev_request::test_blkdev_request_buffer();
 
     test_group_start("framebuffer");
     framebuffer::test_framebuffer();

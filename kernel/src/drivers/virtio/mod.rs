@@ -317,6 +317,12 @@ impl VirtIOBlkDevice {
             }
         };
 
+        // A synchronous chain of this request may be abandoned while the
+        // request runs; the count tells afterwards (same rule as the PCI
+        // request function: the Request keeps a buffer the device may
+        // still DMA from or into).
+        let abandoned_before = MMIO_ABANDONED_SYNC.load(core::sync::atomic::Ordering::Relaxed);
+
         // Execute operation based on command type
         let result = match req.cmd_type {
             crate::drivers::blkdev::ReqCmd::Read => {
@@ -332,6 +338,10 @@ impl VirtIOBlkDevice {
                 Ok(())
             }
         };
+
+        if MMIO_ABANDONED_SYNC.load(core::sync::atomic::Ordering::Relaxed) != abandoned_before {
+            req.mark_chain_in_flight();
+        }
 
         // R8-M2: record the device status on the Request itself —
         // submit_request returns 0 whenever a request_fn exists, so the
@@ -509,7 +519,10 @@ impl VirtIOBlkDevice {
             if !late {
                 // R21-N2 unchanged: LEAK header/resp on a true timeout
                 // (the device may still DMA into them) — KPtr must NOT
-                // drop here.
+                // drop here. The data buffer is the Request's, two callers
+                // up: this count makes that Request keep it (the leak
+                // discipline applied to the data).
+                MMIO_ABANDONED_SYNC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 core::mem::forget(header);
                 core::mem::forget(resp);
                 return Err(-5); // EIO — header/resp deliberately leaked
@@ -684,7 +697,10 @@ impl VirtIOBlkDevice {
             if !late {
                 // R21-N2 unchanged: LEAK header/resp on a true timeout
                 // (the device may still DMA into them) — KPtr must NOT
-                // drop here.
+                // drop here. The data buffer is the Request's, two callers
+                // up: this count makes that Request keep it (the leak
+                // discipline applied to the data).
+                MMIO_ABANDONED_SYNC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 core::mem::forget(header);
                 core::mem::forget(resp);
                 return Err(-5); // EIO — header/resp deliberately leaked
@@ -1650,6 +1666,11 @@ pub fn assert_no_virtio_lock(what: &str) {
 // same fire-and-forget read path the MMIO device already had.
 // ============================================================================
 
+/// Synchronous MMIO virtio-blk chains abandoned unfinished (the
+/// header/resp leak sites of VirtIOBlkDevice::read_block / write_block);
+/// read by the request function around each synchronous request.
+static MMIO_ABANDONED_SYNC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Pending async I/O slots for the PCI VirtIO block device.
 /// Must exceed the maximum in-flight chains (queue_size / 3 descriptors);
 /// QEMU's virtio-blk-pci default queue size is 128 → 41 chains max.
@@ -1901,6 +1922,12 @@ pub fn pci_publish_sync_chain(disk: usize, queue_size: u32, ordinal: u16, head_d
     }
 }
 
+/// Synchronous chains abandoned unfinished per PCI virtio-blk disk —
+/// counted in pci_flag_sync_tombstone_timed_out, read by the request
+/// function around each synchronous request (see pci_virtio_handle_request).
+static PCI_BLK_ABANDONED_SYNC: [core::sync::atomic::AtomicU64; MAX_PCI_BLK_DISKS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_PCI_BLK_DISKS];
+
 /// Flag a synchronous chain's tombstone as timed out.
 ///
 /// Called by read_block_once / write_block_once / flush_block_once when
@@ -1913,6 +1940,10 @@ pub fn pci_flag_sync_tombstone_timed_out(disk: usize, ordinal: u16) {
     if disk >= MAX_PCI_BLK_DISKS {
         return;
     }
+    // The chain's data buffer belongs to the Request two callers up, and
+    // the chain still names it: the count lets that Request keep the
+    // buffer alive (the leak discipline below, applied to the data).
+    PCI_BLK_ABANDONED_SYNC[disk].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let slot = ordinal as usize % MAX_PENDING_IO_PCI;
     // SUBMIT-2X: caller holds the BLK lock (see pci_publish_sync_chain).
     // SAFETY: BLK lock held by the caller on this disk.
@@ -3352,6 +3383,11 @@ fn pci_virtio_handle_request(req: &mut Request) {
         }
     };
 
+    // A synchronous chain of this request may be abandoned while the
+    // request runs (the deadline of read_block_once / write_block_once,
+    // or the spin budget their wait runs on); the count tells afterwards.
+    let abandoned_before = PCI_BLK_ABANDONED_SYNC[slot].load(core::sync::atomic::Ordering::Relaxed);
+
     // Execute operation based on command type
     let result = match req.cmd_type {
         ReqCmd::Read => {
@@ -3367,6 +3403,15 @@ fn pci_virtio_handle_request(req: &mut Request) {
             Ok(())
         }
     };
+
+    // The device may still hold a chain built from req.buffer — whether
+    // this request ended in an error or a later retry succeeded. The
+    // Request then keeps its buffer alive (2026-12-07: a chain abandoned
+    // at the spin budget wrote a freed and reused buffer over a test
+    // image's superblock, block bitmap and inode-table blocks).
+    if PCI_BLK_ABANDONED_SYNC[slot].load(core::sync::atomic::Ordering::Relaxed) != abandoned_before {
+        req.mark_chain_in_flight();
+    }
 
     // Record the device status (R9-4: blkdev_read/write check it — the
     // PCI path previously swallowed errors entirely).
