@@ -714,8 +714,17 @@ fn load_iattr(node: &CgroupNode, kind: CgroupFileKind) -> Option<(u32, u32, u32)
     if kind == CgroupFileKind::Dir {
         Some(read(&node.dir_iattr))
     } else {
+        // A control file never chmod'ed/chown'ed carries the owner its
+        // cgroup was created with (Linux cgroup_kn_set_ugid).
+        let owner = (
+            node.file_owner.0.load(Ordering::Relaxed),
+            node.file_owner.1.load(Ordering::Relaxed),
+        );
         let table = node.file_iattr.lock();
-        table.as_deref().and_then(|table| table.get(kind as usize)).map(read)
+        match table.as_deref().and_then(|table| table.get(kind as usize)) {
+            Some(ia) => Some(read(ia)),
+            None => Some((0, owner.0, owner.1)),
+        }
     }
 }
 
@@ -803,8 +812,25 @@ fn cgroupfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode
     }
 
     let node = cgroup::cgroup_create(&data.node, name_str)?;
-    // The mode kernfs_create_dir() receives (umask-applied by vfs_mkdir).
+    // Linux cgroup_mkdir(): kernfs_create_dir() takes the (umask-applied)
+    // mode, then cgroup_kn_set_ugid() makes the new directory — and the
+    // control files populated with it — the creating task's. A user
+    // manager builds its slices and services below its own cgroup this
+    // way; root-owned directories there refused every second-level
+    // mkdir with EACCES.
+    let (uid, gid) = match crate::sched::current() {
+        Some(task) => {
+            // SAFETY: sched::current() yields a valid task reference.
+            let cred = (*task).cred();
+            (cred.fsuid, cred.fsgid)
+        }
+        None => (0, 0),
+    };
     node.dir_iattr.mode.store(mode.bits() & 0o7777, Ordering::Relaxed);
+    node.dir_iattr.uid.store(uid, Ordering::Relaxed);
+    node.dir_iattr.gid.store(gid, Ordering::Relaxed);
+    node.file_owner.0.store(uid, Ordering::Relaxed);
+    node.file_owner.1.store(gid, Ordering::Relaxed);
     Ok(make_dir_inode(node))
 }
 

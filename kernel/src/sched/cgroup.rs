@@ -170,6 +170,10 @@ pub struct CgroupNode {
     /// because the node outlives the VFS inode: the reference cgroupfs
     /// stores iattr on the kernfs_node, so a chown survives a re-lookup.
     pub dir_iattr: CgroupIattr,
+    /// Owner the control files of this cgroup are created with (Linux
+    /// cgroup_kn_set_ugid: the creating task's fsuid/fsgid, root for the
+    /// root cgroup). Written once by mkdir, before the node is visible.
+    pub file_owner: (AtomicU32, AtomicU32),
     /// chmod/chown results for the control files, indexed by file kind.
     /// Empty until the first control-file setattr; the table is allocated
     /// before the lock is taken.
@@ -227,6 +231,7 @@ impl CgroupNode {
             throttled_ns: AtomicU64::new(0),
             memory_usage_bytes: AtomicU64::new(0),
             ino_base: 1,
+            file_owner: (AtomicU32::new(0), AtomicU32::new(0)),
             dir_iattr: CgroupIattr::new(),
             file_iattr: Spinlock::new(None),
         }
@@ -250,6 +255,7 @@ impl CgroupNode {
             throttled_ns: AtomicU64::new(0),
             memory_usage_bytes: AtomicU64::new(0),
             ino_base,
+            file_owner: (AtomicU32::new(0), AtomicU32::new(0)),
             dir_iattr: CgroupIattr::new(),
             file_iattr: Spinlock::new(None),
         }
