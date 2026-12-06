@@ -107,6 +107,16 @@ pub const PC_SCHED_SLOT: usize = 0x48;
 /// Offset of the `current` field of the scheduler slot (the first field
 /// of `PerCpuState`, so it is also `PC_SCHED_SLOT`).
 pub const PC_CURRENT_TASK: usize = PC_SCHED_SLOT;
+/// Offset of this CPU's NEED_RESCHED word — the per-CPU reschedule flag
+/// the whole machine touches (wake paths set it from task context,
+/// every preempt-enable and irq-enable path tests it, the tick sets it
+/// from hardirq). Form-2 word of INV-PCPU-4: one `%gs:` instruction
+/// per access from this CPU (`crate::percpu::CpuWord<WORD_NEED_RESCHED>`).
+pub const PC_NEED_RESCHED: usize = 0x60;
+/// Offset of this CPU's SOFTIRQ_PENDING bitmask — raised from every
+/// device IRQ handler and the tick, snapshotted at every irq-exit.
+/// Form-2 word of INV-PCPU-4.
+pub const PC_SOFTIRQ_PENDING: usize = 0x64;
 
 // ==================== Per-CPU hardirq stack (irq_64.c port) ====================
 //
@@ -213,7 +223,16 @@ pub struct PerCpu {
     /// Remote CPUs (diagnostics, the GRQ-held slot writers) index the
     /// same storage by CPU number through `per_cpu_slot`.
     pub(crate) sched: SchedSlot,
-    _pad: [u64; 4],
+    /// This CPU's reschedule flag (PC_NEED_RESCHED): the form-2 word of
+    /// `crate::percpu::CpuWord<WORD_NEED_RESCHED>` — one `%gs:` instruction
+    /// per this-CPU access. Was a `[AtomicBool; MAX_CPUS]` row indexed by a
+    /// CPU number read in a separate instruction (the two-step family).
+    pub need_resched: AtomicU32,
+    /// This CPU's softirq pending bitmask (PC_SOFTIRQ_PENDING): the form-2
+    /// word of `crate::percpu::CpuWord<WORD_SOFTIRQ_PENDING>`.
+    pub softirq_pending: AtomicU32,
+    /// Keeps the asm-pinned offsets above intact and the 0x80 stride.
+    _pad: [u64; 3],
 }
 
 impl PerCpu {
@@ -233,7 +252,9 @@ impl PerCpu {
             hardirq_stack_inuse: AtomicBool::new(false),
             _pad_inuse: [0; 7],
             sched: SchedSlot::new(PerCpuState::new()),
-            _pad: [0; 4],
+            need_resched: AtomicU32::new(0),
+            softirq_pending: AtomicU32::new(0),
+            _pad: [0; 3],
         }
     }
 
@@ -272,6 +293,9 @@ pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, hardirq_stack_ptr
 pub(crate) const _: () =
     assert!(core::mem::offset_of!(PerCpu, hardirq_stack_inuse) == PC_IRQ_STACK_INUSE);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, sched) == PC_SCHED_SLOT);
+pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, need_resched) == PC_NEED_RESCHED);
+pub(crate) const _: () =
+    assert!(core::mem::offset_of!(PerCpu, softirq_pending) == PC_SOFTIRQ_PENDING);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpuState, current) == 0);
 /// The per-CPU stride every `%gs:` base and the tools assume (0x80).
 pub(crate) const _: () = assert!(core::mem::size_of::<PerCpu>() == 0x80);
@@ -451,6 +475,63 @@ pub fn preempt_count_of(cpu: usize) -> i32 {
     } else {
         0
     }
+}
+
+// ==================== Form-2 per-CPU words (INV-PCPU-4) ====================
+//
+// The generic single-instruction edge behind `crate::percpu::CpuWord`.
+// `off` is one of the PC_* word offsets above, passed as a const from
+// the token's type parameter, so each instantiation compiles to ONE
+// `%gs:[off]` instruction (the reference's this_cpu_read/write/or/and/
+// xchg on a per-CPU word). Remote CPUs index the same storage through
+// PER_CPU by number (the reference's per_cpu(pcp, cpu)).
+
+/// This CPU's 32-bit per-CPU word at `off`: one `%gs:`-relative load.
+#[inline]
+pub fn this_cpu_word_load(off: usize) -> u32 {
+    crate::arch::arch_floor::x86_64::smp::this_cpu_word_load(off)
+}
+
+/// Overwrite this CPU's 32-bit per-CPU word at `off`: one `%gs:` store.
+#[inline]
+pub fn this_cpu_word_store(off: usize, v: u32) {
+    crate::arch::arch_floor::x86_64::smp::this_cpu_word_store(off, v)
+}
+
+/// Set bits in this CPU's word at `off`: one `lock or`.
+#[inline]
+pub fn this_cpu_word_or(off: usize, mask: u32) {
+    crate::arch::arch_floor::x86_64::smp::this_cpu_word_or(off, mask)
+}
+
+/// Clear bits in this CPU's word at `off`: one `lock and`.
+#[inline]
+pub fn this_cpu_word_and(off: usize, mask: u32) {
+    crate::arch::arch_floor::x86_64::smp::this_cpu_word_and(off, mask)
+}
+
+/// Exchange this CPU's word at `off`, returning the old value: one `xchg`.
+#[inline]
+pub fn this_cpu_word_xchg(off: usize, v: u32) -> u32 {
+    crate::arch::arch_floor::x86_64::smp::this_cpu_word_xchg(off, v)
+}
+
+/// Remote read of the 32-bit word at `off` in CPU `cpu`'s per-CPU area
+/// (the reference's `per_cpu(pcp, cpu)`; a shared-storage load — the
+/// caller owns the cross-CPU read semantics, same as any
+/// `PER_CPU[cpu].field` read).
+#[inline]
+pub fn per_cpu_word(off: usize, cpu: usize) -> u32 {
+    // SAFETY (in the floor): `off` is bounds-checked there; one aligned
+    // u32 load of the per-CPU static, mapped and live.
+    crate::arch::arch_floor::x86_64::smp::per_cpu_word(off, cpu)
+}
+
+/// Remote store of the 32-bit word at `off` in CPU `cpu`'s per-CPU area.
+#[inline]
+pub fn per_cpu_word_store(off: usize, cpu: usize, v: u32) {
+    // SAFETY (in the floor): as `per_cpu_word`.
+    crate::arch::arch_floor::x86_64::smp::per_cpu_word_store(off, cpu, v)
 }
 
 /// Read ANOTHER CPU's current-task identity (diagnostic; cross-CPU reads

@@ -722,3 +722,27 @@ pub fn irqentry_nmi_exit() {
     nmi_exit();
 }
 
+
+// ============================================================================
+// The reference's preempt_disable() / preempt_enable() spellings
+// ============================================================================
+
+/// Disable preemption (the reference's `preempt_disable()`): one
+/// PREEMPT-offset add on THIS CPU's preempt count word (INV-ARCH-SMP-28
+/// on x86_64 — one `lock addl` on the `%gs:`-addressed word). The
+/// scoped form is `crate::percpu::pin()`; this bare spelling exists for
+/// the caller-owned bracket pairs (rcu_read_lock/unlock) that a scope
+/// guard cannot express.
+#[inline]
+#[track_caller]
+pub fn preempt_disable() {
+    preempt_count_add(PREEMPT_OFFSET);
+}
+
+/// Re-enable preemption (the reference's `preempt_enable()`). The
+/// bracket's counterpart of [`preempt_disable`].
+#[inline]
+#[track_caller]
+pub fn preempt_enable() {
+    preempt_count_sub(PREEMPT_OFFSET);
+}

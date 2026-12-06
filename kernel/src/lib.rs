@@ -123,6 +123,12 @@ pub mod fs;
 pub mod signal;
 pub mod security;
 pub mod sync;
+// Per-CPU access: the two legal forms (INV-PCPU-1). The subsystem's
+// ONE audited unsafe file lives OUTSIDE the tree, declared here (the
+// syscall/unsafe.rs sibling convention).
+pub mod percpu;
+#[path = "percpu/unsafe.rs"]
+pub(crate) mod percpu_edges;
 pub mod errno;
 pub mod net;
 pub mod cmdline;

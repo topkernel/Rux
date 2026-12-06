@@ -12282,6 +12282,165 @@ pub mod x86_64 {
             }
         }
 
+        // INV-PCPU-4 (2026-12-06): the generic form-2 word edges behind
+        // `crate::percpu::CpuWord` — the reference's this_cpu_read /
+        // this_cpu_write / this_cpu_or / this_cpu_and / this_cpu_xchg on a
+        // 32-bit per-CPU word. `off` arrives in a register operand, so each
+        // function is still exactly ONE `%gs:[off]` instruction (the token
+        // instantiations pass a PC_* constant). The `lock` RMWs and the
+        // `xchg` write EFLAGS, so they must NOT claim `preserves_flags`;
+        // the plain mov forms may.
+        //
+        // The asm reads or writes memory and is deliberately NOT `nomem`:
+        // the words are the machine's cross-context state (reschedule flag,
+        // softirq pending) and must not be folded or cached across other
+        // memory accesses.
+
+        /// This CPU's 32-bit per-CPU word at `off`: one `%gs:` load.
+        #[inline]
+        pub fn this_cpu_word_load(off: usize) -> u32  {
+
+            // SAFETY: a load from this CPU's own per-CPU area through the
+            // GS segment; nothing else is read or written.
+            let v: u32;
+            {
+                unsafe {
+                core::arch::asm!(
+                    "mov {v:e}, dword ptr gs:[{off}]",
+                    v = out(reg) v,
+                    off = in(reg) off,
+                    options(nostack, preserves_flags)
+                );
+                }
+            }
+            v
+        }
+
+        /// Overwrite this CPU's 32-bit per-CPU word at `off`: one `%gs:`
+        /// store (the reference's `this_cpu_write(pcp, val)`).
+        #[inline]
+        pub fn this_cpu_word_store(off: usize, v: u32)  {
+
+            // SAFETY: a store to this CPU's own per-CPU area through the
+            // GS segment; nothing else is read or written.
+            {
+                unsafe {
+                core::arch::asm!(
+                    "mov dword ptr gs:[{off}], {v:e}",
+                    v = in(reg) v,
+                    off = in(reg) off,
+                    options(nostack, preserves_flags)
+                );
+                }
+            }
+        }
+
+        /// Set bits in this CPU's word at `off` (the reference's
+        /// `this_cpu_or(pcp, val)`): one `lock or`.
+        #[inline]
+        pub fn this_cpu_word_or(off: usize, mask: u32)  {
+
+            // SAFETY: a locked read-modify-write of this CPU's own per-CPU
+            // word through the GS segment; no other state is touched.
+            {
+                unsafe {
+                core::arch::asm!(
+                    "lock or dword ptr gs:[{off}], {m:e}",
+                    m = in(reg) mask,
+                    off = in(reg) off,
+                    options(nostack)
+                );
+                }
+            }
+        }
+
+        /// Clear bits in this CPU's word at `off` (the reference's
+        /// `this_cpu_and(pcp, val)`): one `lock and`.
+        #[inline]
+        pub fn this_cpu_word_and(off: usize, mask: u32)  {
+
+            // SAFETY: a locked read-modify-write of this CPU's own per-CPU
+            // word through the GS segment; no other state is touched.
+            {
+                unsafe {
+                core::arch::asm!(
+                    "lock and dword ptr gs:[{off}], {m:e}",
+                    m = in(reg) mask,
+                    off = in(reg) off,
+                    options(nostack)
+                );
+                }
+            }
+        }
+
+        /// Exchange this CPU's word at `off`, returning the old value (the
+        /// reference's `this_cpu_xchg(pcp, nval)`): one `xchg`.
+        #[inline]
+        pub fn this_cpu_word_xchg(off: usize, v: u32) -> u32  {
+
+            // SAFETY: an atomic exchange with this CPU's own per-CPU word
+            // through the GS segment; the old value is returned.
+            let old: u32;
+            {
+                unsafe {
+                core::arch::asm!(
+                    "xchg dword ptr gs:[{off}], {v:e}",
+                    v = inout(reg) v => old,
+                    off = in(reg) off,
+                    options(nostack)
+                );
+                }
+            }
+            old
+        }
+
+        /// CPU `cpu`'s 32-bit word at `off` in its per-CPU area (the
+        /// reference's `per_cpu(pcp, cpu)`): a volatile load of the shared
+        /// static — remote reads own their cross-CPU semantics, same as any
+        /// `PER_CPU[cpu].field` read.
+        #[inline]
+        pub fn per_cpu_word(off: usize, cpu: usize) -> u32  {
+
+            assert!(cpu < crate::config::MAX_CPUS, "percpu: cpu {} >= MAX_CPUS", cpu);
+            // SAFETY: `cpu` is bounds-checked above; the address is one
+            // aligned u32 inside the PER_CPU static (mapped .bss). `off`
+            // comes from the token's PC_* constants; a bogus off stays
+            // inside the static's pages for every PC_* value.
+            let v: u32;
+            {
+                unsafe {
+                let base = &crate::arch::x86_64::smp::PER_CPU[cpu] as *const crate::arch::x86_64::smp::PerCpu as usize;
+                core::arch::asm!(
+                    "mov {v:e}, dword ptr [{base}]",
+                    v = out(reg) v,
+                    base = in(reg) base + off,
+                    options(nostack, preserves_flags)
+                );
+                }
+            }
+            v
+        }
+
+        /// Store CPU `cpu`'s 32-bit word at `off` (bring-up and
+        /// resched-IPI paths that genuinely target a chosen CPU).
+        #[inline]
+        pub fn per_cpu_word_store(off: usize, cpu: usize, v: u32)  {
+
+            assert!(cpu < crate::config::MAX_CPUS, "percpu: cpu {} >= MAX_CPUS", cpu);
+            // SAFETY: as `per_cpu_word`, one aligned u32 store.
+            {
+                unsafe {
+                let base = &crate::arch::x86_64::smp::PER_CPU[cpu] as *const crate::arch::x86_64::smp::PerCpu as usize;
+                core::arch::asm!(
+                    "mov dword ptr [{base}], {v:e}",
+                    v = in(reg) v,
+                    base = in(reg) base + off,
+                    options(nostack, preserves_flags)
+                );
+                }
+            }
+        }
+
         // INV-ARCH-SMP-25 (collected 2026-11-27 from x86_64/smp.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 
