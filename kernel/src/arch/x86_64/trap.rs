@@ -1331,19 +1331,27 @@ fn handle_debug(regs: &mut PtRegs) {
                                        // Stop stepping before delivering anything, or iretq/sysret
                                        // would re-trap on the first handler/user instruction.
                                        regs.rflags &= !TF;
+                                       // The reference's send_sigtrap():
+                                       // force_sig_fault(SIGTRAP, TRAP_TRACE, regs->ip). A tracer
+                                       // reads this siginfo at the stop and tells a trap-flag step
+                                       // (TRAP_TRACE) from an int3 (SI_KERNEL) by si_code: reported
+                                       // like an int3, a PTRACE_SINGLESTEP stop makes the tracer
+                                       // rewind the pc to the "breakpoint" and resume there, one
+                                       // byte inside the instruction that just ran.
+                                       let sigtrap = crate::signal::Signal::SIGTRAP as i32;
+                                       let info = crate::signal::SigInfo::fault(
+                                           sigtrap,
+                                           crate::signal::si_code::TRAP_TRACE,
+                                           regs.rip,
+                                       );
                                        if let Some(task) = crate::sched::current() {
                                            if (*task).tracer_pid() != 0 {
                                                // SAFETY: task is the current task in its trap path.
 
                                                    crate::process::ptrace::ptrace_stop(
                                                        task,
-                                                       crate::signal::Signal::SIGTRAP as i32,
-                                                       crate::signal::SigInfo::new(
-                                                           crate::signal::Signal::SIGTRAP as i32,
-                                                           crate::signal::si_code::SI_KERNEL,
-                                                           (*task).pid(),
-                                                           0,
-                                                       ),
+                                                       sigtrap,
+                                                       info,
                                                    );
 
                                                return;
@@ -1358,7 +1366,7 @@ fn handle_debug(regs: &mut PtRegs) {
                                        // SIGTRAP (trap inside its own handler) is forced to the
                                        // default action, mirroring the SIGSEGV discipline.
                                        let pid = crate::process::current_pid();
-                                       let _ = crate::signal::send_signal_directed(pid, crate::signal::Signal::SIGTRAP as i32);
+                                       let _ = crate::signal::send_signal_with_info_directed(pid, info);
                                        if !sigtrap_has_handler() || sigtrap_blocked_current() {
                                            crate::process::exit::do_exit(-(crate::signal::Signal::SIGTRAP as i32));
                                        } else {
@@ -1411,39 +1419,6 @@ fn handle_breakpoint(regs: &mut PtRegs) {
 
                                         if regs.user_mode() {
                                             if let Some(task) = crate::sched::current() {
-                                                let step_addr = (*task).single_step_addr();
-                                                if (*task).single_step_active() && regs.rip == step_addr.wrapping_add(1) {
-                                                    let saved = (*task).single_step_saved_insn();
-                                                    let restored = crate::process::ptrace::write_target_word(task, step_addr, saved);
-                                                    (*task).clear_single_step();
-                                                    if !restored {
-                                                        // Tracee's text is gone racing the step — kill it.
-                                                        crate::process::exit::do_exit(
-                                                            -(crate::signal::Signal::SIGSEGV as i32),
-                                                        );
-                                                    }
-                                                    // Rewind past the int3 so the restored instruction
-                                                    // re-executes (x86 trap already advanced rip).
-                                                    regs.rip = step_addr;
-                                                    if (*task).tracer_pid() != 0 {
-                                                        // SAFETY: task is the current task in its trap path.
-
-                                                            crate::process::ptrace::ptrace_stop(
-                                                                task,
-                                                                crate::signal::Signal::SIGTRAP as i32,
-                                                                crate::signal::SigInfo::new(
-                                                                    crate::signal::Signal::SIGTRAP as i32,
-                                                                    crate::signal::si_code::SI_KERNEL,
-                                                                    (*task).pid(),
-                                                                    0,
-                                                                ),
-                                                            );
-
-                                                    } else {
-                                                        (*task).pending.add(crate::signal::Signal::SIGTRAP as i32);
-                                                    }
-                                                    return;
-                                                }
                                                 // A real user int3 under a tracer stops for the tracer
                                                 // (gdb inserts and relies on breakpoints); rip already
                                                 // points after the 1-byte int3, matching Linux do_int3.

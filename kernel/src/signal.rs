@@ -838,6 +838,10 @@ pub mod si_code {
     /// BUS: nonexistent address (SIGBUS on a truncated file mapping —
     /// the reference's filemap_fault past-EOF force_sig_bus code)
     pub const BUS_ADRERR: i32 = 2;
+    /// SIGTRAP: process trace trap — a trap-flag single step (the
+    /// reference's send_sigtrap with DR_STEP, read by a tracer through
+    /// PTRACE_GETSIGINFO)
+    pub const TRAP_TRACE: i32 = 2;
 }
 
 // ============================================================================

@@ -15,7 +15,8 @@
 //!   defines: on x86_64 `struct user_regs_struct` (27 × u64: the 21 frame
 //!   words, fs_base, gs_base, ds, es, fs, gs); on riscv64 the first 32
 //!   words of PtRegs (pc, ra, sp, gp, tp, t0..t6, s0..s11, a0..a7).
-//! - PTRACE_CONT / PTRACE_SINGLESTEP. RISC-V has no hardware single-step:
+//! - PTRACE_CONT / PTRACE_SINGLESTEP. x86_64 steps with the trap flag
+//!   (the #DB handler reports SIGTRAP). RISC-V has no hardware single-step:
 //!   SINGLESTEP displaces the instruction at the tracee's epc with a
 //!   temporary EBREAK and reports SIGTRAP from the trap handler, which
 //!   restores the displaced instruction (see trap.rs handle_breakpoint).
@@ -80,7 +81,9 @@ pub const GREGSET_BYTES: usize = 27 * 8;
 #[cfg(not(feature = "x86_64"))]
 pub const GREGSET_BYTES: usize = 32 * 8;
 
-/// EBREAK instruction encoding (used by PTRACE_SINGLESTEP).
+/// EBREAK instruction encoding (used by PTRACE_SINGLESTEP on the
+/// architectures without a trap flag).
+#[cfg(not(feature = "x86_64"))]
 pub const EBREAK_INSN: u64 = 0x0010_0073;
 
 /// The user area a tracer reads through PTRACE_PEEKUSR, in bytes. Its
@@ -471,6 +474,17 @@ fn dispatch_request(
                 t.set_ptrace_options(0);
                 t.clear_single_step();
             }
+            #[cfg(feature = "x86_64")]
+            if is_stopped {
+                // A step still pending at detach must not fire without a
+                // tracer: drop the trap flag this request's SINGLESTEP set.
+                let regs = crate::process::edges::borrow_task(target).pt_regs();
+                if !regs.is_null() {
+                    let at = regs as usize + core::mem::offset_of!(crate::arch::pt_regs::PtRegs, rflags);
+                    let flags = crate::process::edges::ptrace_read_word(at);
+                    crate::process::edges::ptrace_write_word(at, flags & !crate::arch::x86_64::pt_regs::EFLAGS_TF);
+                }
+            }
             if is_stopped {
                 crate::signal::signal_wake_up(target);
             }
@@ -495,16 +509,43 @@ fn dispatch_request(
             // SAFETY: lock-protected field.
             crate::process::edges::borrow_task(target).clear_ptrace_siginfo();
 
-            if request == PTRACE_SINGLESTEP {
-                // Displace the instruction at epc with EBREAK; the trap
-                // handler reports SIGTRAP and restores it.
-                // Pinned + stopped target has a quiescent frame
-                // (INV-PROC-FRAME-1's read arm).
-                let regs = crate::process::edges::borrow_task(target).pt_regs();
-                if regs.is_null() {
-                    return -EIO;
+            // Pinned + stopped target has a quiescent frame
+            // (INV-PROC-FRAME-1's read arm).
+            let regs = crate::process::edges::borrow_task(target).pt_regs();
+            if regs.is_null() {
+                return -EIO;
+            }
+            #[cfg(feature = "x86_64")]
+            {
+                // The reference's user_enable_single_step() /
+                // user_disable_single_step(): the trap flag in the saved
+                // rflags makes the next instruction trap with #DB, which
+                // handle_debug reports as SIGTRAP. A flag set by
+                // PTRACE_SINGLESTEP is cleared again by the next CONT or
+                // DETACH; the pending-step flag of the software step
+                // records that this request set it (address 0).
+                use crate::arch::x86_64::pt_regs::EFLAGS_TF;
+                let at = regs as usize + core::mem::offset_of!(crate::arch::pt_regs::PtRegs, rflags);
+                let step_by_us = || {
+                    let t = crate::process::edges::borrow_task(target);
+                    t.single_step_active() && t.single_step_addr() == 0
+                };
+                if request == PTRACE_SINGLESTEP {
+                    let flags = crate::process::edges::ptrace_read_word(at);
+                    crate::process::edges::ptrace_write_word(at, flags | EFLAGS_TF);
+                    crate::process::edges::borrow_task(target).arm_single_step(0, 0);
+                } else if step_by_us() {
+                    let flags = crate::process::edges::ptrace_read_word(at);
+                    crate::process::edges::ptrace_write_word(at, flags & !EFLAGS_TF);
+                    crate::process::edges::borrow_task(target).clear_single_step();
                 }
-                {
+                crate::arch::cpu::isb();
+            }
+            #[cfg(not(feature = "x86_64"))]
+            {
+                if request == PTRACE_SINGLESTEP {
+                    // Displace the instruction at epc with EBREAK; the trap
+                    // handler reports SIGTRAP and restores it.
                     let epc = crate::process::edges::frame_ref(regs).instruction_pointer();
                     match read_target_word(target, epc) {
                         Some(word) => {

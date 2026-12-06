@@ -83,6 +83,10 @@ const _: () = assert!(core::mem::size_of::<PtRegs>() == PT_REGS_SIZE);
 pub const USER_CS: u64 = 0x33;
 pub const USER_SS: u64 = 0x2b;
 
+/// Trap flag in rflags (the reference's X86_EFLAGS_TF): set for
+/// PTRACE_SINGLESTEP, the next instruction traps with #DB.
+pub const EFLAGS_TF: u64 = 1 << 8;
+
 /// Direction flag in rflags (the reference's X86_EFLAGS_DF): cleared when a
 /// tracer writes the register set, so string instructions still go forward.
 pub const EFLAGS_DF: u64 = 1 << 10;
