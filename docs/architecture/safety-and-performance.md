@@ -3381,7 +3381,8 @@ aarch64 build rc=0; x86_64 build rc=0.
    43,623 / 43,607 callbacks queued. Guest heap used stayed flat
    (101.6 MB at 1825 s in the first boot, 75.6 MB at 1837 s in the
    fourth).
-2. OPEN, found by this round's suite re-runs and not part of it — a
+2. CLOSED by the abandoned-chain round (2026-12-07, below) — found by
+   this round's suite re-runs and not part of it, a
    test image was damaged by the suite's own file writes. One lineage of
    six suite boots on the musl test image, same kernel binary in all
    six: boots 4-6 printed 238 / 185 / 323 `VW-POLLSTALL` lines against
@@ -3398,10 +3399,12 @@ aarch64 build rc=0; x86_64 build rc=0.
    inode-table number (the sector multiplication in bio.rs; a release
    build reads a wild block instead). Kernel 47a6735d7 and this tree
    both panic on that image and both boot from an undamaged copy, so
-   the image carries the damage and a kernel wrote it. NOT established:
-   the step from the stalled chain submissions to the misplaced blocks.
+   the image carries the damage and a kernel wrote it. The step from the
+   stalled chain submissions to the misplaced blocks is that round's
+   root cause.
    The image is kept at `rux-images/scratch/damaged-gdt-20261206.img`
-   (outside every repository). Also missing: the mount path's
+   (outside every repository). Still open, carried as that round's
+   leftover 3: the mount path's
    group-descriptor validation (the reference's
    `ext4_check_descriptors()`), which refuses such an image instead of
    reading through it.
@@ -3538,3 +3541,125 @@ and aarch64 regression boots were not run for this change. The per-send
 hot path is unchanged for name-connected datagram sockets and for
 connection-mode sockets; a socketpair datagram send pays one more atomic
 load (the peer's closed_m).
+
+
+## Abandoned-chain round (2026-12-07): a synchronous block request gave
+## its DMA memory back while the device still held its chain
+
+This is the RCU round's leftover 2: the step it could not establish,
+from stalled chain submissions to misplaced blocks.
+
+**The defect (DMA-memory ownership; two sites, both in the virtio-blk
+driver's synchronous path).**
+1. The late-completion drain of `read_block_once`, `write_block_once`
+   and `flush_block_once` runs after the wait has given up. It took "the
+   used index differs from its expected value" for "completed late". An
+   index still behind the expected value satisfies that comparison too,
+   and that is the normal state after a timeout with an earlier chain
+   outstanding. The 64-byte header/response block went back to the
+   per-CPU pool while the chain still named it, and the true-timeout leg
+   (tombstone flagged, block leaked) was not taken.
+2. `blkdev::Request` owns a private copy of the data (`blkdev_write`) or
+   the landing area (`blkdev_read`). After the fifth retry the request
+   failed with EIO and was dropped, which freed that buffer while up to
+   five of its chains still named it.
+
+**Consequence.** The retries of one request share one header block — each
+failed attempt freed it and the next attempt took it back — and so do the
+requests after it. The header's sector is rewritten while the stale
+chains wait at the device, and each stale chain then writes the request's
+data, or whatever the freed buffer holds by then, to the sector named at
+that moment.
+
+**Reproduction.** `scripts/test/virtio_blk_stall_repro.py`: the
+unit-test kernel on a copy of the test image, behind a virtio-blk device
+whose writes are throttled to 4096 B/s (the QEMU `throttle` block
+driver). The synchronous writes outwait their budget; once the suite
+reaches its verdict, the script checks the copy's superblock, group
+descriptors, block bitmap and first inode-table block. The
+block-by-block comparison below was made offline on the kept copies.
+
+| kernel | boots damaged | what the copy holds afterwards |
+| --- | --- | --- |
+| main 47a6735d7 (suite build), neither fix | 5 of 5 | first boot: ten blocks with foreign content, six of them one data block whole (block 1675 of the image, a text file). Other four: superblock (block 0), group descriptors (1), block bitmap (129), inode-table block 222 and root directory block 643 replaced whole, all five holding one buffer's content (the 0xaa fill of freed memory in three boots, an inode-table block in one); one boot also block 2302 and two inode-table blocks zeroed |
+| buffer kept, drain unfixed | 1 of 1 | blocks 0, 1, 131, 222, 643 one inode-table block's content; 129 and 130 zeroed |
+| both fixed | 0 of 9 | nine or ten blocks change, by 1 to 107 bytes each: superblock, group descriptors, block bitmap, inode bitmap, inode-table blocks 131, 177, 212 and 222 to 224, directory block 643, data block 2302 |
+
+The damaged and the intact boots meet the same stalls: 64
+`VW-POLLSTALL` lines in each of the first three boots of either kind.
+Four intact boots fail early the same way (2161 PASS / 4 FAIL); five run
+the whole suite at about one write per second, one to five minutes
+(2193 PASS / 2 FAIL in three, 2264 / 0 in two): 92 to 316
+`VW-POLLSTALL` lines, 6 to 18 reports of the sleeping path's 10 s
+deadline, and up to 55 chains waiting at the device.
+
+**The fix.**
+- The drain waits for the chain's own response byte (`queue::resp_done`,
+  the test the wait itself uses). A chain that has not answered is a
+  true timeout: the tombstone is flagged and the header block leaked, as
+  R21-N2 already prescribed (15df8ae5b).
+- The request function (`pci_virtio_handle_request`, the MMIO
+  `handle_request`) reads a per-disk count of abandoned synchronous
+  chains before and after the request; the count is bumped where the
+  tombstone is flagged. A moved count marks the Request and its `Drop`
+  implementation forgets the buffer. A request keeps its buffer whether
+  it finally failed or a later retry succeeded — the abandoned chain is
+  at the device either way. A concurrent abandonment on the same disk
+  marks an unrelated request too: a leak, never an early free (8c0e0ca21).
+
+**Cost.** One 4 KiB buffer and one 64-byte block leaked per abandoned
+chain, and only per chain that already failed its I/O with EIO. On a
+healthy boot the count does not move and nothing is kept.
+
+**Pinned by.** `kernel/src/tests/blkdev_request.rs`: 64 dropped
+one-block requests release their buffers when unmarked (+0 KiB of heap)
+and keep them when marked (+256 KiB).
+
+**Verification.** On main f2becef1b plus the two fixes (230615c88): x86_64
+suite 3 boots, 2264 PASS / 0 FAIL each; riscv64 suite 2451 PASS / 0 FAIL;
+aarch64 build rc=0; x86_64 build rc=0; the throttled boot 2 of 2 intact,
+the suite passing in both (2264 / 0). The same two fixes on 8b4649569,
+where the table was made: x86_64 suite 6 boots 2195 / 0, riscv64 suite
+2382 / 0, both builds rc=0. The suite boots and the riscv64 suite use
+the image read-write without a snapshot; after six suite boots and nine
+throttled boots on the fixed kernel the suite's image still mounts and
+its group descriptors still read 129 / 130 / 131.
+
+**Leftovers.**
+1. OPEN — the retry storm. A timed-out attempt publishes a duplicate
+   chain, up to five per request. Under a device that drains slower than
+   the attempts arrive the duplicates lengthen the device's own queue
+   (55 chains in one boot above), and every retry is one more abandoned
+   chain to leak a header block and a buffer for. A caller with
+   preemption disabled polls to the 10 s deadline; a pid-0 context (the
+   boot task, the idle task, the unit-test kernel) polls without one:
+   5,000,000 laps only, well under a second under KVM (the comment sizes
+   the budget for TCG), so a host I/O hiccup of that length is enough to
+   start the storm there. The reference publishes one request and waits
+   for its completion (`blk_execute_rq()`), with no retry. Direction: on
+   a timeout keep waiting for the chain already published instead of
+   publishing another.
+2. OPEN — borrowed buffers, the same class. `WriteBatch::submit_ref`
+   (buffer-head data of `sync_dirty_blocks_batched`, the direct-I/O
+   staging of `ext4/file.rs`) and the pinned user pages of
+   `GupWriteChains` go back to their owners when `IoCompletion::wait`
+   returns at its 10 s deadline while the chains may still be in flight.
+   The owners here are pages that normally stay allocated, so the
+   exposure needs a page to be released while its chain is still at the
+   device. The five slow boots reached the sleeping path's 10 s deadline
+   and their images stayed intact; that shows no misplaced block, not
+   that every borrowed page stayed allocated.
+3. OPEN — the mount path has no group-descriptor validation (the
+   reference's `ext4_check_descriptors()`): a damaged image is read
+   through instead of refused.
+4. OPEN — why the device fell behind on 2026-12-06 is not established
+   (host I/O latency or a lost kick).
+5. Note — the suite's `make test` writes its rootfs image directly, with
+   no snapshot. The throttled reproduction always boots a copy.
+
+**Kept images** (outside every repository, `rux-images/scratch/`):
+`damaged-gdt-20261206.img` (the natural occurrence),
+`damaged-throttle-20261207.img` (the first throttled boot),
+`stall-old-{1,2,3}.img.stall-repro-copy` and
+`stall-{fix,final,reb}-*.img.stall-repro-copy` (the compared copies),
+with their serial logs.

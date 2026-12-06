@@ -227,6 +227,24 @@ Rules:
    a kernel-context test (`kernel/src/tests/gather_append.rs`). A
    mechanical brace edit is reviewed as text: read the edited block
    after the edit, not the diff alone.
+14. Memory a device may still address is not released on a guess. A wait
+   that gives up, or a request that fails, does not end the device's
+   ownership: DMA memory (a request's data buffer, a header/response
+   block) is released only against the chain's own completion evidence
+   — its response byte, its used-ring entry — never against a ring
+   index that merely differs from an expected value. Incident: the
+   synchronous virtio-blk drain after a timeout took "used index !=
+   expected" for "completed late", which an index still behind satisfies
+   too. The header block went back to its pool while the chain named
+   it, each retry and each later request rewrote its sector, and the
+   stale chains wrote one buffer's content to five blocks of the test
+   image (superblock, group descriptors, block bitmap, an inode-table
+   block, the root directory); the request's data buffer was freed as
+   well when the request failed. Reproduced in one boot by
+   `scripts/test/virtio_blk_stall_repro.py` (writes throttled to
+   4096 B/s), pinned by `kernel/src/tests/blkdev_request.rs`
+   (15df8ae5b, 8c0e0ca21). A late-completion drain applies the same test
+   the wait applies; a chain abandoned unfinished keeps its memory.
 
 Review for:
 - [ ] New unsafe? Right file, per-statement granularity, INV comment
@@ -250,6 +268,10 @@ Review for:
 - [ ] After any brace-level edit (a block added, removed or re-indented):
       does any statement of the edited block now follow an
       unconditional return, continue or break?
+- [ ] Any memory a device may still address released after a timeout or
+      a failed request? Released only against the chain's own completion
+      evidence, with a late-completion drain applying the wait's own
+      test?
 
 ## 3. Concurrency and lock discipline
 
