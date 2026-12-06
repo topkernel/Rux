@@ -68,6 +68,8 @@ const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_MULTI: u16 = 0x02;
 const NLM_F_ACK: u16 = 0x04;
 const NLM_F_DUMP: u16 = 0x300; // ROOT | MATCH
+/// Types below this are control messages; handlers run for 0x10 and up.
+const NLMSG_MIN_TYPE: u16 = 0x10;
 
 // rtnetlink message types
 const RTM_NEWLINK: u16 = 16;
@@ -654,14 +656,22 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
     let orig_hdr = &msg[..16];
 
     let ack_requested = flags & NLM_F_ACK != 0;
-    let _ = flags & NLM_F_REQUEST; // informational
     // Every response below is a reply to this socket: the reference
     // addresses it with NETLINK_CB(in_skb).portid (the requester's port
     // id) — see nlmsg_push.
     let portid = sock.portid.load(core::sync::atomic::Ordering::Relaxed);
 
+    // netlink_rcv_skb runs no handler for a control message (type below
+    // NLMSG_MIN_TYPE) or for a message without NLM_F_REQUEST; both still
+    // get an ACK when they asked for one.
+    if msg_type < NLMSG_MIN_TYPE || flags & NLM_F_REQUEST == 0 {
+        if ack_requested {
+            sock.push_response(build_error_msg(portid, seq, 0, orig_hdr));
+        }
+        return;
+    }
+
     match msg_type {
-        NLMSG_NOOP | NLMSG_ERROR | NLMSG_DONE => {}
         RTM_GETLINK => {
             iface_init_locked();
             let ifindex = if payload.len() >= 16 {
