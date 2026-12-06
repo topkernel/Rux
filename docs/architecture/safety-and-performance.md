@@ -3466,3 +3466,75 @@ queues kernel fault events and blocks a reader until one arrives; a
 write must carry two iovecs (a check code, then the text). A stub read
 returns EOF where the reference would wait, and a stub write accepts
 what the reference would reject.
+
+## Datagram peer-close round (2026-12-07): a closed datagram peer
+## looked like end-of-file forever
+## (irqstack lane)
+
+**The defect (safe code, ABI class).** `unix_close` and `unix_shutdown`
+set the peer's EOF latch for every socket kind, and `unix_send` answered
+EPIPE toward a peer that was gone, whatever the sender's kind. The
+reference changes the peer's shutdown state only for SOCK_STREAM and
+SOCK_SEQPACKET (`unix_release_sock`, `unix_shutdown`). A datagram socket
+has no connection for its peer to see the end of. Its peer learns of the
+close from its next send: `unix_dgram_sendmsg` answers ECONNREFUSED for a
+peer holding SOCK_DEAD, drops the link, and `unix_dgram_disconnected`
+discards the datagrams the sender had not read; a further send without
+an address is ENOTCONN. The same `unix_dgram_disconnected` runs when a
+connect() moves a socket to another peer, and there a peer that is open
+and was connected back to it is told with one ECONNRESET.
+
+**Consequence.** After one end of a datagram pair (or of a connected
+datagram pair) closed, the surviving end's read returned 0 and its poll
+reported POLLIN on every call, for the rest of its life. A
+level-triggered poller that treats a short read as "try again" spins on
+it; one that treats 0 as end-of-file tears down a socket that is still
+usable.
+
+**Evidence.** Guest probe on the OH image (x86_64, KVM), one datagram
+socketpair, one end closed. Before (kernel 95b011fb0): on the survivor
+`epoll_wait(..., 0)` returned 1 and `read(64)` returned 0, again and
+again. After (kernel a499821af plus this change), through the real
+system calls:
+
+- nothing queued, survivor nonblocking: `epoll_wait` 0 before and after
+  the close (50 ms timeout); `read` -1 EAGAIN; `send` -1 ECONNREFUSED;
+  the next `send` -1 ENOTCONN; `read` still EAGAIN;
+- unread datagrams on the survivor: one reads normally after the close;
+  the refused send discards the other: `read` -1 EAGAIN, `epoll_wait` 0;
+- unread data on the closing side: the survivor reports no event, no
+  error (`epoll_wait` 0, `read` EAGAIN);
+- a blocking reader in a child process stays blocked: still blocked two
+  seconds after the peer closed (ended by its alarm, signal 14);
+- a client connected to a named datagram socket whose server closed:
+  `epoll_wait` 0, `read` EAGAIN, `send` ECONNREFUSED;
+- control, stream pair: `epoll_wait` reports IN and HUP, `read` returns
+  0.
+
+**The fix.** `unix_close` and `unix_shutdown` propagate EOF to the peer
+for connection-mode sockets only. In `unix_send`, a socketpair datagram
+socket whose peer closed or was freed gets the reference's dead-peer
+branch (`dgram_link_broken`): link dropped, state closed, own queue
+purged, ECONNREFUSED, and ENOTCONN afterwards. A datagram connect() to a
+different peer runs `dgram_disconnected`, which also replaces a
+socketpair link by the name.
+
+**Pinned by.** `kernel/src/tests/unix_dgram_peer_close.rs` (69 asserts):
+nothing queued on the closing side, object freed and object still
+referenced (not readable, recv EAGAIN, no POLLIN/POLLERR/POLLHUP, still
+POLLOUT, ECONNREFUSED, then ENOTCONN); unread data on the closing side
+(no error for the survivor); unread datagrams on the survivor (still
+readable, discarded by the refused send); a named socket's client and
+server are not told of each other's close, a queued request stays
+readable; SHUT_WR and SHUT_RDWR on a datagram socket leave the peer
+alone; connect() to the same peer keeps the queue, to another peer
+discards it, and a reconnecting socketpair end with unread data gets its
+old peer one ECONNRESET and no EOF, with nothing unread no signal; stream
+and seqpacket control rows (EOF and POLLHUP, ECONNRESET once with unread
+data on the closing side, EPIPE on a further send).
+
+**After.** Suite 2262/2262 on x86_64. Performance gate and the riscv64
+and aarch64 regression boots were not run for this change. The per-send
+hot path is unchanged for name-connected datagram sockets and for
+connection-mode sockets; a socketpair datagram send pays one more atomic
+load (the peer's closed_m).

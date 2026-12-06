@@ -21,7 +21,9 @@
 //!   (prepare_to_wait → re-check → schedule → finish_wait)
 //! - poll: Linux semantics — listeners report only POLLIN (never
 //!   POLLHUP); a connected STREAM/SEQPACKET socket whose peer CLOSED
-//!   reports POLLHUP plus a readable POLLIN while data remains
+//!   reports POLLHUP plus a readable POLLIN while data remains; the peer
+//!   of a SOCK_DGRAM socket reports nothing when the other end closes or
+//!   shuts down (there is no EOF on a datagram socket)
 //!
 //! Locking model:
 //! - UNIX_TABLE guards the namespace (bind/connect/close).
@@ -1782,6 +1784,30 @@ pub fn unix_connect(
             if sock.bound_name.lock().is_none() {
                 autobind(sock);
             }
+            // Reference unix_dgram_connect: a socket that already has a
+            // peer drops that link (unix_peer(sk) = other). When the new
+            // peer is a different one, unix_dgram_disconnected(sk,
+            // old_peer) discards what this socket had not read; the old
+            // peer is told (one ECONNRESET) only if it was connected back
+            // to this socket and is still open. A socketpair link gives
+            // way to the name.
+            let old_key = sock.dgram_peer.lock().clone();
+            let old_pair_peer = sock.peer.lock().take();
+            if old_key.is_some() || old_pair_peer.is_some() {
+                let same = old_key.as_deref() == Some(lookup_key.as_str())
+                    || old_pair_peer
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .is_some_and(|p| Arc::ptr_eq(&p, &target));
+                if !same {
+                    let old_peer = old_pair_peer
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .or_else(|| sock.dgram_peer_sock.lock().clone());
+                    dgram_disconnected(sock, old_peer.as_ref());
+                }
+                sock.has_peer_m.store(false, Ordering::Release);
+            }
             // 110th: prime the resolved-Arc cache alongside the name.
             *sock.dgram_peer.lock() = Some(lookup_key);
             *sock.dgram_peer_sock.lock() = Some(target);
@@ -1982,6 +2008,79 @@ fn unix_peer_write_space(sock: &Arc<UnixSocket>) {
 /// this Vec with the ONE user copy of the payload (perf-ipc: the old
 /// `&[u8]` + `data.to_vec()` at the enqueue made every unix send a
 /// double copy — staged user→kernel, then kernel→segment).
+/// The errno for a send toward a peer that is gone. The reference answers
+/// by the sender's kind: unix_dgram_sendmsg reports ECONNREFUSED for a
+/// peer holding SOCK_DEAD, unix_stream_sendmsg EPIPE.
+fn peer_gone_send_errno(kind: UnixKind) -> i32 {
+    if matches!(kind, UnixKind::Dgram) {
+        -111 // ECONNREFUSED
+    } else {
+        -32 // EPIPE
+    }
+}
+
+/// Discard every datagram queued on this socket: the reference's
+/// skb_queue_purge(&sk->sk_receive_queue). The segments are released
+/// outside the queue lock (one may hold the last reference to a passed
+/// descriptor). Answers whether anything was queued.
+fn purge_recv_queue(sock: &Arc<UnixSocket>) -> bool {
+    let dropped = {
+        let mut q = sock.recv_queue.lock();
+        let dropped = core::mem::take(&mut q.segs);
+        q.charge = 0;
+        dropped
+    };
+    let had = !dropped.is_empty();
+    drop(dropped);
+    if had {
+        // The room this freed reaches the senders parked on our peer_wait
+        // (reference: wake_up_interruptible_all(&u->peer_wait)).
+        sock.peer_wait.wake_up_all();
+        unix_peer_write_space(sock);
+    }
+    had
+}
+
+/// The reference's unix_dgram_disconnected(sk, other): a connected
+/// datagram socket drops its link to `other`. The datagrams queued here
+/// and not read yet are lost. When there were any, a peer that is still
+/// open and was connected back to this socket is told so with one
+/// ECONNRESET (its next recv or poll reports it); a peer that was not
+/// connected back (a client of a named socket) is not told. The reference
+/// calls it from two places only: a connect() to a different peer, and a
+/// send that finds its peer gone.
+fn dgram_disconnected(sock: &Arc<UnixSocket>, other: Option<&Arc<UnixSocket>>) {
+    if !purge_recv_queue(sock) {
+        return;
+    }
+    if let Some(other) = other {
+        let open = !other.closed_m.load(Ordering::Acquire);
+        let mutual = other.peer_arc().is_some_and(|back| Arc::ptr_eq(&back, sock));
+        if open && mutual {
+            other.err.store(-104); // ECONNRESET
+            // sk_error_report: the peer's waiters re-check now.
+            other.wait_queue.wake_up_all();
+            let fid = other.file_id.load(Ordering::Acquire);
+            if fid != 0 {
+                crate::fs::event_notify::epoll_notify_file(fid);
+            }
+        }
+    }
+}
+
+/// A connected datagram socket sends and finds its peer gone (reference
+/// unix_dgram_sendmsg, SOCK_DEAD with unix_peer(sk) == other): the link is
+/// dropped, the socket's state goes back to closed, and
+/// unix_dgram_disconnected discards what this socket had not read. The
+/// answer is ECONNREFUSED; the next send without an address finds no peer
+/// and answers ENOTCONN.
+fn dgram_link_broken(sock: &Arc<UnixSocket>) -> i32 {
+    *sock.peer.lock() = None;
+    *sock.state.lock() = UnixState::Closed;
+    dgram_disconnected(sock, None);
+    -111 // ECONNREFUSED
+}
+
 pub fn unix_send(
     sock: &Arc<UnixSocket>,
     data: alloc::vec::Vec<u8>,
@@ -2088,9 +2187,15 @@ pub fn unix_send(
                     // socketpair — no peer Weak can ever exist on a
                     // name-connected DGRAM socket, so the latch lets the
                     // fabric skip the peer lock pair per message.
-                    match sock.peer_arc() {
-                        Some(p) => p,
-                        None => return Err(-32), // EPIPE — peer closed
+                    let held = sock.peer.lock().clone();
+                    match held.as_ref().and_then(|w| w.upgrade()) {
+                        Some(p) if !p.closed_m.load(Ordering::Acquire) => p,
+                        // SOCK_DEAD: the peer closed, or is already freed.
+                        _ if held.is_some() => return Err(dgram_link_broken(sock)),
+                        // The link was dropped by that ECONNREFUSED:
+                        // `other = unix_peer_get(sk); if (!other)` with no
+                        // address answers ENOTCONN.
+                        _ => return Err(-107), // ENOTCONN
                     }
                 } else if let Some(cached) = sock.dgram_peer_sock.lock().clone() {
                     // 110th fast path: the connect()-resolved Arc, validated
@@ -2133,10 +2238,15 @@ pub fn unix_send(
 
         // 111st: closed_m fast gate (one-way latch stored before the
         // state=Closed/dead writes at unix_close; false proves not yet
-        // closed, true = the close began — EPIPE either way, the same
-        // concurrent-close race the reference exposes).
+        // closed, true = the close began; the error is immediate either
+        // way, the same concurrent-close race the reference exposes). The
+        // errno is the sender's kind: unix_dgram_sendmsg answers
+        // ECONNREFUSED for a peer that is gone (SOCK_DEAD),
+        // unix_stream_sendmsg EPIPE (the send half of the peer's
+        // SHUTDOWN_MASK). The socketpair datagram case was handled above,
+        // where the link is known.
         if target.closed_m.load(Ordering::Acquire) {
-            return Err(-32); // EPIPE
+            return Err(peer_gone_send_errno(sock.kind));
         }
         // RCV_SHUTDOWN parity (reference unix_dgram_sendmsg /
         // unix_stream_sendmsg: `other->sk_shutdown & RCV_SHUTDOWN ->
@@ -3132,15 +3242,21 @@ pub fn unix_shutdown(sock: &Arc<UnixSocket>, how: i32) -> Result<(), i32> {
         // 111st: latch first (see the mirror docs on UnixSocket).
         sock.shut_wr_m.store(true, Ordering::Release);
         *sock.shut_wr.lock() = true;
-        // Tell the peer its recvs will EOF (after draining).
-        if let Some(peer) = sock.peer_arc() {
-            peer.eof_m.store(true, Ordering::Release);
-            *peer.eof.lock() = true;
-            peer.wait_queue.wake_up_all();
-            // EOF is a readability edge for the peer's watchers too.
-            let fid = peer.file_id.load(Ordering::Acquire);
-            if fid != 0 {
-                crate::fs::event_notify::epoll_notify_file(fid);
+        // Tell the peer its recvs will EOF (after draining). Reference
+        // unix_shutdown: the peer's shutdown bits move only for
+        // SOCK_STREAM / SOCK_SEQPACKET. A datagram shutdown touches the
+        // calling socket alone; the peer keeps waiting for datagrams
+        // (its recv answers EAGAIN, its poll reports nothing).
+        if matches!(sock.kind, UnixKind::Stream | UnixKind::Seqpacket) {
+            if let Some(peer) = sock.peer_arc() {
+                peer.eof_m.store(true, Ordering::Release);
+                *peer.eof.lock() = true;
+                peer.wait_queue.wake_up_all();
+                // EOF is a readability edge for the peer's watchers too.
+                let fid = peer.file_id.load(Ordering::Acquire);
+                if fid != 0 {
+                    crate::fs::event_notify::epoll_notify_file(fid);
+                }
             }
         }
     }
@@ -3159,7 +3275,9 @@ pub fn unix_shutdown(sock: &Arc<UnixSocket>, how: i32) -> Result<(), i32> {
     Ok(())
 }
 
-/// close(): release the name, mark the peer's EOF, wake waiters.
+/// close(): release the name, tell the peer of a connection-mode socket
+/// (drain, then EOF), wake waiters. The peer of a datagram socket is not
+/// told.
 pub fn unix_close(sock: &Arc<UnixSocket>) {
     // 66th (rux:pctlmon (retired dfx=pctlmon)): last close of a param-service socket — either
     // init dropping an accepted client (unread queued requests die here,
@@ -3212,35 +3330,42 @@ pub fn unix_close(sock: &Arc<UnixSocket>) {
             // it to still exist.
         }
     }
-    // Peer gets drain-then-EOF semantics.
-    if let Some(peer) = sock.peer_arc() {
-        peer.eof_m.store(true, Ordering::Release);
-        *peer.eof.lock() = true;
-        // Reference unix_release_sock: when a SOCK_STREAM/SOCK_SEQPACKET
-        // socket closes with UNREAD data still in its receive queue, the
-        // surviving peer gets sk_err = ECONNRESET — its next recv (after
-        // draining what was already delivered to it) reports the reset,
-        // not a clean EOF. The closing side's own queued data is about to
-        // be discarded below.
-        if matches!(sock.kind, UnixKind::Stream | UnixKind::Seqpacket)
-            && !sock.recv_queue.lock().segs.is_empty()
-        {
-            peer.err.store(-104); // ECONNRESET
-        }
-        // skpair->sk_state_change(skpair) (sock_def_wakeup = wake_all on
-        // the PEER's sk_sleep): the peer's readers/acceptors/pollers see
-        // EOF/POLLHUP.
-        peer.wait_queue.wake_up_all();
-        // Senders parked on the PEER's peer_wait re-check and take EPIPE
-        // (the reference reaches them via the RCV_SHUTDOWN re-evaluation
-        // after their next wake; we wake them here so a blocked writev
-        // fails promptly instead of sleeping out its timeout).
-        peer.peer_wait.wake_up_all();
-        // Peer close raises the peer's POLLIN|POLLHUP readiness — an edge
-        // its EPOLLET watchers must see (Xorg detects dead clients this way).
-        let fid = peer.file_id.load(Ordering::Acquire);
-        if fid != 0 {
-            crate::fs::event_notify::epoll_notify_file(fid);
+    // Reference unix_release_sock: only a SOCK_STREAM / SOCK_SEQPACKET
+    // socket tells its peer. A datagram socket has no connection for the
+    // peer to see the end of: its peer's recv keeps answering EAGAIN and
+    // its poll reports nothing. The peer learns of the close on its next
+    // send (ECONNREFUSED, see dgram_link_broken). Setting the peer's EOF
+    // here made the survivor's read return 0 and its poll report POLLIN
+    // on every call, for the rest of its life.
+    if matches!(sock.kind, UnixKind::Stream | UnixKind::Seqpacket) {
+        if let Some(peer) = sock.peer_arc() {
+            // Peer gets drain-then-EOF semantics.
+            peer.eof_m.store(true, Ordering::Release);
+            *peer.eof.lock() = true;
+            // Reference unix_release_sock: when a SOCK_STREAM/SOCK_SEQPACKET
+            // socket closes with UNREAD data still in its receive queue, the
+            // surviving peer gets sk_err = ECONNRESET — its next recv (after
+            // draining what was already delivered to it) reports the reset,
+            // not a clean EOF. The closing side's own queued data is about to
+            // be discarded below.
+            if !sock.recv_queue.lock().segs.is_empty() {
+                peer.err.store(-104); // ECONNRESET
+            }
+            // skpair->sk_state_change(skpair) (sock_def_wakeup = wake_all on
+            // the PEER's sk_sleep): the peer's readers/acceptors/pollers see
+            // EOF/POLLHUP.
+            peer.wait_queue.wake_up_all();
+            // Senders parked on the PEER's peer_wait re-check and take EPIPE
+            // (the reference reaches them via the RCV_SHUTDOWN re-evaluation
+            // after their next wake; we wake them here so a blocked writev
+            // fails promptly instead of sleeping out its timeout).
+            peer.peer_wait.wake_up_all();
+            // Peer close raises the peer's POLLIN|POLLHUP readiness — an edge
+            // its EPOLLET watchers must see (Xorg detects dead clients this way).
+            let fid = peer.file_id.load(Ordering::Acquire);
+            if fid != 0 {
+                crate::fs::event_notify::epoll_notify_file(fid);
+            }
         }
     }
     // Drop the pinned socket-node inode (its identity was our reg key).

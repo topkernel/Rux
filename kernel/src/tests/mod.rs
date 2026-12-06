@@ -436,6 +436,10 @@ pub mod gather_append;
 #[cfg(feature = "unit-test")]
 pub mod stub_devices;
 
+// ===== a datagram socket's peer close is not EOF =====
+#[cfg(feature = "unit-test")]
+pub mod unix_dgram_peer_close;
+
 // ===== getdents64 listing cache (F4 route-4) =====
 #[cfg(feature = "unit-test")]
 pub mod getdents_cache;
@@ -946,6 +950,12 @@ pub fn run_all_tests() {
     // stub devices (tests/stub_devices.rs): /dev/bbox and the other
     // node-only stubs report no poll readiness.
     stub_devices::test_stub_devices();
+
+    // a datagram socket's peer close (tests/unix_dgram_peer_close.rs):
+    // no EOF on the surviving end, ECONNREFUSED for a send to the peer
+    // that is gone and ENOTCONN after it; a connect() to another peer
+    // discards what the socket had not read.
+    unix_dgram_peer_close::test_unix_dgram_peer_close();
 
     // VMA vm_ops open/close accounting and the DRM GEM mapping-reference
     // protocol built on it (tests/vma_vmops.rs, INV-VMA-5).

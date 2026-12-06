@@ -572,6 +572,17 @@ Rules:
    (`hievent_poll` returns 0), or every level-triggered poller spins on
    read-EOF. Check what the image does with the node before reusing
    `NULLDEV_OPS` for it.
+8. State written onto a peer socket is written for the socket kinds
+   the reference writes it for, and its errno is the sender's kind. The
+   reference's close and shutdown reach the peer's EOF / POLLHUP only
+   for SOCK_STREAM and SOCK_SEQPACKET; a datagram peer keeps waiting
+   (recv EAGAIN, poll 0), and a datagram send toward a gone peer is
+   ECONNREFUSED (EPIPE for a stream sender). Check the reference's
+   callers before porting a helper: `unix_dgram_disconnected` runs from
+   connect() to another peer and from the dead-peer send, not from
+   release. Incident (2026-12-07): one unconditional `peer.eof_m =
+   true` made every closed datagram peer an eternal POLLIN with read
+   returning 0.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -584,6 +595,8 @@ Review for:
       waiting? Compare with the reference's blocking path.
 - [ ] Any stub device registered on a shared ops table: does its poll
       mask match what its readers wait for?
+- [ ] Any state written onto a peer socket at close/shutdown: does the
+      reference do it for this socket kind?
 
 ## 6. Error handling and panic discipline
 
