@@ -3650,13 +3650,36 @@ its group descriptors still read 129 / 130 / 131.
    device. The five slow boots reached the sleeping path's 10 s deadline
    and their images stayed intact; that shows no misplaced block, not
    that every borrowed page stayed allocated.
-3. OPEN — the mount path has no group-descriptor validation (the
-   reference's `ext4_check_descriptors()`): a damaged image is read
-   through instead of refused.
+3. CLOSED (fa83a9166) — the mount runs the reference's
+   `ext4_check_descriptors()` over the table as it is read, with the
+   reference's messages, and fails with EUCLEAN. Booted on a copy of the
+   2026-12-06 image, the kernel prints `ext4_check_descriptors: Block
+   bitmap for group 0 not in group (block 17938377051875641859)!` and
+   `ext4: group descriptors corrupted!` and goes on without the
+   filesystem; the copy is byte-identical afterwards (before, the boot
+   died in the inode table lookup's sector arithmetic). The same rules
+   were run offline over every ext4 image of this host — the musl test
+   images, Ubuntu 24.04 and the Ubuntu GUI image, the aarch64 rootfs,
+   the LTP, lmbench, Geekbench and fsfuzz images, the seven OpenHarmony
+   images: all pass, the damaged test image is refused. That run caught
+   the port's first form, which advanced a group's first block by the
+   group number under FLEX_BG too and would have refused every Ubuntu
+   and OpenHarmony image at mount. `tests/ext4_group_desc.rs`: 30
+   asserts, on the test image's geometry and the Ubuntu image's.
 4. OPEN — why the device fell behind on 2026-12-06 is not established
    (host I/O latency or a lost kick).
 5. Note — the suite's `make test` writes its rootfs image directly, with
-   no snapshot. The throttled reproduction always boots a copy.
+   no snapshot. The throttled reproduction always boots a copy. One
+   suite boot of this round met a slow host (222 `VW-POLLSTALL` lines)
+   and the image stayed intact — after it and the three suite boots
+   that followed, ten blocks changed, by 205 bytes at the most. The
+   same boot showed the suite's verdict travelling over the serial
+   console only: the console reported `UART TX stalled, dropped
+   9574 bytes` at the last test, which is the suite's whole tail (9547
+   bytes in a healthy boot, the verdict included), and the wrapper
+   waited out its 600 s for want of a verdict. Nothing hung — 40 later
+   boots of the same kernel on a file-backed serial port all reached
+   the verdict in 4 to 10 s.
 
 **Kept images** (outside every repository, `rux-images/scratch/`):
 `damaged-gdt-20261206.img` (the natural occurrence),
