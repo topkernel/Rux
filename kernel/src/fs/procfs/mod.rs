@@ -1729,9 +1729,11 @@ fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     // Check for PID directory
     if pid::is_pid_dir(name) {
         if let Some(pid_val) = pid::parse_pid(name) {
-            // PID directories are dynamic - check if process exists
-            use crate::process::{current_pid, find_task_by_pid};
-            if current_pid() as u64 == pid_val || find_task_by_pid(pid_val as u32).is_some() {
+            // PID directories are dynamic: the name must be a live
+            // thread-group leader (proc_pid_lookup resolves PIDTYPE_TGID;
+            // a non-leader tid has no /proc/<tid> — its files are under
+            // /proc/[tgid]/task/<tid>).
+            if pid_val <= u32::MAX as u64 && pid::is_thread_group_leader(pid_val as u32) {
                 return Ok(pid_val);  // Use PID as inode number
             }
         }
@@ -2843,22 +2845,30 @@ fn procfs_readdir(inode: &Inode) -> Option<alloc::vec::Vec<crate::fs::inode::Vfs
         });
     }
 
-    // For procfs root (ino == 1), also list all active PID directories.
+    // For procfs root (ino == 1), also list the PID directories.
     if inode.ino == 1 {
-        use crate::process::pid_hash;
-        for pid in pid_hash::pid_hash_collect_all() {
-            // Linux-exact /proc root listing: pid 0 (the per-CPU idle
-            // tasks / swapper) NEVER appears — Linux keeps idle tasks out
-            // of the PID allocator, so no dirent is generated for them.
-            // Rux pre-creates MAX_CPUS idle Tasks and hash-inserts them
-            // all with pid 0 (sched::init), which used to surface one
-            // "0" entry per pre-created idle task here — four on every
-            // boot, regardless of the online CPU count. /proc/0 LOOKUP
-            // already refused them (pid::is_valid_pid); readdir now
-            // matches that.
-            if pid == 0 {
-                continue;
+        // Linux-exact /proc root listing: thread-group leaders only
+        // (proc_pid_readdir walks next_tgid; a process's threads live
+        // under /proc/[pid]/task). pid 0 (the per-CPU idle tasks /
+        // swapper) NEVER appears — Linux keeps idle tasks out of the PID
+        // allocator, so no dirent is generated for them. Rux pre-creates
+        // MAX_CPUS idle Tasks and hash-inserts them all with pid 0
+        // (sched::init), which used to surface one "0" entry per
+        // pre-created idle task here — four on every boot, regardless of
+        // the online CPU count. /proc/0 LOOKUP already refused them
+        // (pid::is_valid_pid); readdir now matches that.
+        //
+        // Raw tids are collected under the bucket locks and formatted
+        // after the walk (the same shape as the /proc/[pid]/task branch
+        // above: no allocation while holding the bucket spinlocks).
+        let mut tgids: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        crate::process::pid_hash::pid_hash_for_each_task(|t| {
+            if t.pid() != 0 && t.pid() == t.tgid() {
+                tgids.push(t.pid());
             }
+        });
+        tgids.sort_unstable();
+        for pid in tgids {
             entries.push(crate::fs::inode::VfsDirEntry {
                 ino: pid as u64,
                 name: alloc::format!("{}", pid).into_bytes(),

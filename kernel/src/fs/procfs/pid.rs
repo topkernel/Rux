@@ -39,6 +39,23 @@ pub fn is_valid_pid(pid: u64) -> bool {
     current_pid() as u64 == pid || find_task_by_pid(pid as u32).is_some()
 }
 
+/// True when `pid` is a thread-group leader (tid == tgid).
+///
+/// The top level of /proc names leaders only: the reference's
+/// proc_pid_readdir walks next_tgid and proc_pid_lookup resolves
+/// PIDTYPE_TGID, so /proc/<tid> of a non-leader thread is ENOENT and
+/// never appears in a readdir. Threads are reached through
+/// /proc/[pid]/task/<tid>. Listing threads here made every task-table
+/// walk in userspace count them as processes (`ps aux` printed one row
+/// per thread, `ls /proc` and pgrep returned thread ids).
+pub fn is_thread_group_leader(pid: u32) -> bool {
+    use crate::process::find_task_by_pid;
+    match find_task_by_pid(pid) {
+        Some(t) => t.pid() == t.tgid(),
+        None => false,
+    }
+}
+
 /// Parse PID from directory name.
 /// Rejects leading zeros (except "0" itself) and checks for overflow.
 pub fn parse_pid(name: &[u8]) -> Option<u64> {
