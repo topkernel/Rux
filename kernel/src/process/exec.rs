@@ -1473,5 +1473,18 @@ pub(crate) fn do_execve_elf(
             t - ec2_t0
         );
     }
+
+    // A traced task reports the exec to its tracer before the new image runs
+    // its first instruction (the reference's ptrace_event(PTRACE_EVENT_EXEC)
+    // in exec_binprm(): a task traced through PTRACE_TRACEME or
+    // PTRACE_ATTACH gets a SIGTRAP, and because it is traced the return to
+    // userspace is the tracer's signal-delivery stop). Handlers were reset
+    // and pending signals cleared above, so the signal is queued here, last;
+    // it is forced past the mask the exec preserved, like send_sig().
+    if task.tracer_pid() != 0 {
+        task.pending.add(crate::signal::Signal::SIGTRAP as i32);
+        crate::signal::force_unblock_current(crate::signal::Signal::SIGTRAP as i32);
+    }
+
     Ok(())
 }
