@@ -16,30 +16,43 @@ use crate::timer;
 pub fn test_timer_wheel_drives() {
     crate::tests::test_group_start("timer: wheel drives");
 
-    // baseline snapshot count
-    let base = timer::snapshot_timers().len();
+    // The three reads are one non-preemptible, interrupts-off window
+    // (the reference's local_lock_irqsave()). The table is shared: a
+    // thread scheduled between two snapshots — the grace-period kthread
+    // arms and deletes its wake timer in it — would be counted as this
+    // drive's own effect (2026-12-06: with grace periods ending by
+    // quiescent-state reports again, the count differed in 2 of 24
+    // suite boots, the extra entry being that kthread's wake timer).
+    // The verdicts are printed after the window.
+    let (id, seen, deleted, gone, counts) = {
+        let _pin = crate::percpu::pin_irqsave();
+        let base = timer::snapshot_timers().len();
 
-    // add a jiffy-armed one-shot far enough out that nothing fires while
-    // the test runs (expires = far future jiffies)
-    let id = timer::add_timer_wakeup(u64::MAX / 2, 0);
+        // A jiffy-armed one-shot far enough out that nothing fires while
+        // the test runs (expires = far future jiffies).
+        let id = timer::add_timer_wakeup(u64::MAX / 2, 0);
+        let after = timer::snapshot_timers();
+        let seen = after.iter().any(|s| s.id == id);
+        let deleted = timer::del_timer(id);
+        let after_del = timer::snapshot_timers();
+        let gone = !after_del.iter().any(|s| s.id == id);
+        (id, seen, deleted, gone, (base, after.len(), after_del.len()))
+    };
+
     crate::test_assert!(id != 0, "timer: add_timer_wakeup allocated");
-
-    // snapshot sees it
-    let after = timer::snapshot_timers();
-    crate::test_assert!(
-        after.iter().any(|s| s.id == id),
-        "timer: snapshot lists the armed timer"
-    );
-
-    // delete it, snapshot shrinks back
-    let deleted = timer::del_timer(id);
+    crate::test_assert!(seen, "timer: snapshot lists the armed timer");
     crate::test_assert!(deleted, "timer: del_timer on the live id");
-    let after_del = timer::snapshot_timers();
+    crate::test_assert!(gone, "timer: snapshot no longer lists it");
     crate::test_assert!(
-        !after_del.iter().any(|s| s.id == id),
-        "timer: snapshot no longer lists it"
+        counts.2 == counts.0,
+        "timer: count back to baseline",
+        &alloc::format!(
+            "base {} after arm {} after del {}",
+            counts.0,
+            counts.1,
+            counts.2
+        )
     );
-    crate::test_assert!(after_del.len() == base, "timer: count back to baseline");
 
     // deleting the same id again answers false (exactly-once removal)
     crate::test_assert!(!timer::del_timer(id), "timer: double delete answers false");
