@@ -423,6 +423,8 @@ pub mod devfs_append;
 // ===== ext4 directory inode time stamp and checksum seal =====
 #[cfg(feature = "unit-test")]
 pub mod ext4_dir_times;
+#[cfg(feature = "unit-test")]
+pub mod ext4_extent_walk;
 
 // ===== unix datagram sendto to an abstract address =====
 #[cfg(feature = "unit-test")]
@@ -944,6 +946,10 @@ pub fn run_all_tests() {
     // ext4 directory inode time stamp (tests/ext4_dir_times.rs): the
     // slot verifies again after the stamp on a metadata_csum filesystem.
     ext4_dir_times::test_ext4_dir_times();
+
+    // ext4 extent-tree walk below the root (tests/ext4_extent_walk.rs):
+    // a leaf's physical block is the answer, not the next node to read.
+    ext4_extent_walk::test_ext4_extent_walk();
 
     // unix datagram sendto to an abstract address (tests/unix_abstract_dgram.rs):
     // the reply path to an autobound sender.

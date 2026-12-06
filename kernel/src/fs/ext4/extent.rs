@@ -549,7 +549,7 @@ pub fn ext4_ext_get_block(
         return Err(errno::Errno::IOError.as_neg_i32());
     }
 
-    let r = find_block_in_extent_tree(fs, i_block, logical_block, 0);
+    let r = find_block_in_extent_tree(fs, i_block, logical_block);
     // rux:exthunt (retired dfx=exthunt): a read-side miss on a DEEP tree (depth >= 1) — the
     // reader is about to serve a hole for a file that grew past its
     // root. Print the root view so a stale cached root (old depth /
@@ -967,7 +967,6 @@ fn find_block_in_extent_tree(
     fs: &crate::fs::ext4::Ext4FileSystem,
     data: &[u32; 15],
     logical_block: u64,
-    depth: u32,
 ) -> Result<u64, i32> {
     // INV-EXT-VIEW: i_block is 60 bytes (header 12 + entries).
     let header = node_header(i_block_bytes(data));
@@ -1021,7 +1020,7 @@ fn find_block_in_extent_tree(
             return Ok(0);
         }
 
-        find_block_in_external_extent(fs, child_block, logical_block, depth + 1)
+        find_block_in_external_extent(fs, child_block, logical_block)
     }
 }
 
@@ -1113,85 +1112,114 @@ fn find_block_in_external_extent_ex(
     .unwrap_or_else(|| Err(errno::Errno::IOError.as_neg_i32()))
 }
 
-/// Read extent from external block and find logical block
+/// What one extent-tree node holds for a logical block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtentNodeStep {
+    /// Nothing at or below this node covers it: a leaf with no matching
+    /// extent, or an index whose first entry starts above it.
+    Hole,
+    /// A leaf node: the physical block that maps to it.
+    Mapped(u64),
+    /// An index node: the child block that holds the next node.
+    Child(u64),
+}
+
+/// ext4 extent trees are at most 5 levels deep (EXT4_MAX_EXTENT_DEPTH).
+const MAX_EXTENT_DEPTH: u32 = 5;
+
+/// Read one extent-tree node (`data`: one block) and say what it holds
+/// for `logical_block`. Both count fields come from disk and may be
+/// forged on a corrupted image: eh_entries is bounded by eh_max, and
+/// eh_max by the block's entry capacity ((block_size - 12) / 12 slots).
+pub(crate) fn extent_node_step(
+    data: &[u8],
+    logical_block: u64,
+    block_size: usize,
+) -> Result<ExtentNodeStep, i32> {
+    let header = node_header(data);
+
+    if header.eh_magic != EXT4_EXT_MAGIC {
+        return Err(errno::Errno::IOError.as_neg_i32());
+    }
+
+    let max_slots = (block_size - core::mem::size_of::<Ext4ExtentHeader>())
+        / core::mem::size_of::<Ext4Extent>();
+    if header.eh_entries > header.eh_max || header.eh_max as usize > max_slots {
+        return Err(errno::Errno::IOError.as_neg_i32());
+    }
+
+    if header.eh_depth == 0 {
+        // Leaf node: the extent covering the logical block is the answer.
+        // The step loses the unwritten flag; callers that need it use
+        // find_block_in_external_extent_ex.
+        for ext in node_extents(data, header.eh_entries as usize) {
+            let start = ext.ee_block as u64;
+            let end = start + ext.length() as u64;
+
+            if logical_block >= start && logical_block < end {
+                let offset = logical_block - start;
+                return Ok(ExtentNodeStep::Mapped(ext.start_block() + offset));
+            }
+        }
+
+        Ok(ExtentNodeStep::Hole)
+    } else {
+        // Index node: the last entry starting at or below the logical
+        // block names the child that holds the answer.
+        let mut child_block = 0u64;
+        for idx in node_indices(data, header.eh_entries as usize) {
+            if logical_block >= idx.ei_block as u64 {
+                child_block = idx.leaf_block();
+            } else {
+                break;
+            }
+        }
+
+        if child_block == 0 {
+            Ok(ExtentNodeStep::Hole)
+        } else {
+            Ok(ExtentNodeStep::Child(child_block))
+        }
+    }
+}
+
+/// Walk the extent-tree nodes below the root, starting at `block`: an
+/// index node names the node to read next and a leaf node answers (the
+/// physical block, or 0 for a hole). `read` returns the node stored at a
+/// block number, None for a block that cannot be read or parsed. A walk
+/// deeper than MAX_EXTENT_DEPTH levels is on-disk corruption or a block
+/// cycle: EIO.
+pub(crate) fn walk_extent_blocks(
+    block: u64,
+    read: impl Fn(u64) -> Option<ExtentNodeStep>,
+) -> Result<u64, i32> {
+    let mut current = block;
+    for _ in 0..MAX_EXTENT_DEPTH {
+        match read(current) {
+            Some(ExtentNodeStep::Mapped(phys)) => return Ok(phys),
+            Some(ExtentNodeStep::Hole) => return Ok(0),
+            Some(ExtentNodeStep::Child(child)) => current = child,
+            None => return Err(errno::Errno::IOError.as_neg_i32()),
+        }
+    }
+    Err(errno::Errno::IOError.as_neg_i32())
+}
+
+/// Read extent from external block and find logical block. The walk
+/// reads one node at a time: with_block pins the block for the step and
+/// releases it before the child is read.
 fn find_block_in_external_extent(
     fs: &crate::fs::ext4::Ext4FileSystem,
     block_num: u64,
     logical_block: u64,
-    depth: u32,
 ) -> Result<u64, i32> {
-    // ext4 extent trees are at most 5 levels deep (EXT4_MAX_EXTENT_DEPTH);
-    // a deeper tree means on-disk corruption or a block cycle.
-    if depth > 5 {
-        return Err(errno::Errno::IOError.as_neg_i32());
-    }
-
-    // SAFETY: bio::bread returns a valid buffer_head whose b_data is a properly
-    // aligned block-sized byte slice; the subsequent casts to Ext4ExtentHeader,
-    // Ext4Extent, and Ext4ExtentIdx are within this buffer and eh_entries is
-    // validated against the on-disk header.
-    // The read edge owns brelse on EVERY path (the interleaved
-    // release-on-error returns below were the raw shape).
-    match bio::with_block(fs.device, block_num, |data| -> Result<u64, i32> {
-        let header = node_header(data);
-
-        if header.eh_magic != EXT4_EXT_MAGIC {
-            return Err(errno::Errno::IOError.as_neg_i32());
-        }
-
-        // Validate eh_entries against eh_max, and eh_max itself against the
-        // actual buffer capacity ((block_size - 12) / 12 slots): both fields
-        // come from disk and may be forged on a corrupted image.
-        let max_slots = (fs.block_size as usize - core::mem::size_of::<Ext4ExtentHeader>())
-            / core::mem::size_of::<Ext4Extent>();
-        if header.eh_entries > header.eh_max
-            || header.eh_max as usize > max_slots
-        {
-            return Err(errno::Errno::IOError.as_neg_i32());
-        }
-
-        if header.eh_depth == 0 {
-            // Leaf node
-            let entries = node_extents(data, header.eh_entries as usize);
-
-            for ext in entries {
-                let start = ext.ee_block as u64;
-                let end = start + ext.length() as u64;
-
-                if logical_block >= start && logical_block < end {
-                    let offset = logical_block - start;
-                    // Ok(phys) loses the unwritten flag; callers that need
-                    // it use find_block_external_ex below.
-                    return Ok(ext.start_block() + offset);
-                }
-            }
-
-            Ok(0)
-        } else {
-            // Internal node: find the child index (binary-search-shaped
-            // scan), return it — the RECURSION runs outside the block
-            // scope (the child read takes its own buffer).
-            let indices = node_indices(data, header.eh_entries as usize);
-            let mut child_block = 0u64;
-            for idx in indices {
-                if logical_block >= idx.ei_block as u64 {
-                    child_block = idx.leaf_block();
-                } else {
-                    break;
-                }
-            }
-            Ok(child_block)
-        }
-    }) {
-        Some(Ok(0)) => Ok(0),
-        Some(Ok(child)) if child > 0 => {
-            // Recursive search (own buffer, released by its own edge).
-            find_block_in_external_extent(fs, child, logical_block, depth + 1)
-        }
-        Some(Ok(_)) => Ok(0),
-        Some(Err(e)) => Err(e),
-        None => Err(errno::Errno::IOError.as_neg_i32()),
-    }
+    let block_size = fs.block_size as usize;
+    walk_extent_blocks(block_num, |block| {
+        bio::with_block(fs.device, block, |data| {
+            extent_node_step(data, logical_block, block_size)
+        })
+        .and_then(|step| step.ok())
+    })
 }
 
 // ============================================================================
