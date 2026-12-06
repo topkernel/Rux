@@ -1419,6 +1419,11 @@ pub struct Task {
     /// The child wakes the parent when it calls execve() or _exit().
     /// 0 = not a vfork child (or vfork already completed).
     vfork_parent: core::sync::atomic::AtomicU64,
+    /// How many vfork waits this task has completed as a parent. The
+    /// parent snapshots it before cloning and sleeps until it changes
+    /// (the reference keeps a `struct completion vfork_done` on the
+    /// parent's kernel stack for this).
+    vfork_done: core::sync::atomic::AtomicU32,
 
     /// Process heap boundary (brk)
     ///
@@ -1938,6 +1943,7 @@ macro_rules! task_field_inits {
             robust_list_len: 0,
             wait_chldexit: crate::process::wait::WaitQueueHead::new(),
             vfork_parent: core::sync::atomic::AtomicU64::new(0),
+            vfork_done: core::sync::atomic::AtomicU32::new(0),
             brk: core::sync::atomic::AtomicU64::new(0),
             oom_score_adj: core::sync::atomic::AtomicI32::new(0),
             ioprio: core::sync::atomic::AtomicI32::new(0),
@@ -3398,6 +3404,18 @@ impl Task {
         self.vfork_parent.store(0, core::sync::atomic::Ordering::Release);
     }
 
+    /// The vfork completion generation (see `vfork_done`).
+    pub fn vfork_done_generation(&self) -> u32 {
+        self.vfork_done.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Publish one completed vfork wait: the generation moves before the
+    /// waker's `wake_up_process`, so a parent that resumes always sees
+    /// the new value.
+    fn note_vfork_done(&self) {
+        self.vfork_done.fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
+
     /// Get vfork parent task pointer, if any
     pub fn vfork_parent_ptr(&self) -> Option<*mut Task> {
         let val = self.vfork_parent.load(core::sync::atomic::Ordering::Acquire);
@@ -3410,6 +3428,11 @@ impl Task {
 /// Called from execve (after replacing address space) and do_exit (before ZOMBIE).
 /// This completes the vfork contract: parent resumes execution.
 ///
+/// The completion is a generation counter on the PARENT, published
+/// before the wake: the parent re-tests it after every wake and must
+/// not depend on the child's memory, which can be freed as soon as the
+/// child is reaped.
+///
 /// # Safety
 /// Caller must ensure `task` is a valid Task pointer and the task's
 /// vfork_parent (if set) points to a valid, still-alive Task.
@@ -3420,6 +3443,9 @@ pub fn vfork_wake_parent(task: *mut Task) {
     let t = crate::process::edges::borrow_task_mut(task);
     if let Some(parent) = t.vfork_parent_ptr() {
         t.clear_vfork_parent();
+        // The parent is alive — it cannot leave its clone() syscall
+        // before this release runs.
+        crate::process::edges::borrow_task(parent).note_vfork_done();
         crate::sched::wake_up_process(parent);
     }
 }

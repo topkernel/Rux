@@ -1032,7 +1032,12 @@ pub fn do_clone(args: CloneArgs) -> Result<Pid, i32> {
         // exec/exit before we finish — vfork_wake_parent must find the
         // parent pointer already set (review PROC-P02 race 1).
         let is_vfork = args.flags & CLONE_VFORK != 0;
+        let mut vfork_generation = 0u32;
         if is_vfork {
+            // The generation this wait belongs to, taken before the child
+            // can run: an earlier vfork's completion is already counted
+            // in it and cannot read as "child released" for this one.
+            vfork_generation = current.vfork_done_generation();
             child.set_vfork_parent(current as *mut Task);
         }
 
@@ -1130,20 +1135,29 @@ pub fn do_clone(args: CloneArgs) -> Result<Pid, i32> {
         if is_vfork {
             crate::pr_debug!("vfork: parent={} blocked, child={}",
                 current.pid(), pid);
-            current.set_state(TaskState::new(TaskState::UNINTERRUPTIBLE));
-
-            // Re-check AFTER marking ourselves sleeping: if the child already
-            // exec'd/exited above, its wake_up saw us RUNNING and was a
-            // no-op — detect the cleared vfork_parent and skip the sleep
-            // (prepare-to-wait pattern, review PROC-P02 race 2).
-            if child_ref.vfork_parent_ptr().is_none() {
-                current.set_state(TaskState::new(TaskState::RUNNING));
-                // A wake_up() racing the window above may have enqueued us
-                // on the run queue while we are in fact still executing —
-                // take ourselves back off before continuing, or a second
-                // CPU could pick and run this very task (review NEW-C2).
-                crate::sched::dequeue_if_enqueued(&*current);
-            } else {
+            // Sleep until the child releases us (exec or exit). The
+            // condition is re-tested after every wake, like the reference
+            // wait_for_vfork_done(): the child still runs on this task's
+            // address space until then, and glibc unmaps the stack it
+            // handed the child as soon as clone() returns here. Only the
+            // counter on this task is read — the child may be reaped and
+            // freed at any time after it exits.
+            loop {
+                current.set_state(TaskState::new(TaskState::UNINTERRUPTIBLE));
+                // Re-check AFTER marking ourselves sleeping: if the child
+                // already exec'd/exited, its wake_up saw us RUNNING and
+                // was a no-op — the generation has still moved
+                // (prepare-to-wait pattern, review PROC-P02 race 2).
+                if current.vfork_done_generation() != vfork_generation {
+                    current.set_state(TaskState::new(TaskState::RUNNING));
+                    // A wake_up() racing the window above may have
+                    // enqueued us on the run queue while we are in fact
+                    // still executing — take ourselves back off before
+                    // continuing, or a second CPU could pick and run this
+                    // very task (review NEW-C2).
+                    crate::sched::dequeue_if_enqueued(&*current);
+                    break;
+                }
                 crate::sched::schedule();
             }
             // Parent resumes here after child exec'd or exited
