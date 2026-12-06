@@ -202,3 +202,49 @@ pub fn test_rcu() {
     }
     }
 }
+
+/// The two predicates __note_gp_changes classifies a change of
+/// rcu_node::gp_seq with, on the numbers rcu_gp_init() and
+/// rcu_gp_cleanup() actually write: a grace period in progress is 4k+1,
+/// its completed value is 4k+4, and the next one starts at 4k+5.
+///
+/// A cpu that has noticed the completed value and then sees the next
+/// grace period start must answer "a grace period started" — otherwise
+/// it never sets core_needs_qs and never reports its quiescent state
+/// (the old rcu_seq_new_gp masked both sides and answered "no").
+pub fn test_rcu_gp_seq_predicates() {
+    test_group_start("rcu grace-period numbers");
+
+    let completed = crate::sync::rcu::test_seq_completed_gp;
+    let new_gp = crate::sync::rcu::test_seq_new_gp;
+    let base: u64 = 0x1320;
+    let prev_gp = base + 1; // noticed while grace period N was in progress
+    let prev_done = base + 4; // noticed after rcu_gp_cleanup() of N
+    let next_gp = base + 5; // grace period N+1 started
+    let next_done = base + 8; // grace period N+1 completed
+
+    let rows: [(&str, u64, u64, bool, bool); 7] = [
+        ("N in progress -> N+1 started", prev_gp, next_gp, true, true),
+        ("N completed -> N+1 started", prev_done, next_gp, false, true),
+        ("N in progress -> N completed", prev_gp, prev_done, true, false),
+        ("N completed, unchanged", prev_done, prev_done, false, false),
+        ("N in progress -> N+1 completed", prev_gp, next_done, true, true),
+        ("N+1 started -> N+1 completed", next_gp, next_done, true, false),
+        ("N+1 started, unchanged", next_gp, next_gp, false, false),
+    ];
+    for (name, old, new, want_completed, want_new) in rows {
+        let got = (completed(old, new), new_gp(old, new));
+        if got == (want_completed, want_new) {
+            test_pass(&alloc::format!("rcu_seq {name}: ({old:#x} -> {new:#x})"));
+        } else {
+            test_fail(
+                &alloc::format!("rcu_seq {name} ({old:#x} -> {new:#x})"),
+                &alloc::format!(
+                    "completed_gp/new_gp = {:?}, want {:?}",
+                    got,
+                    (want_completed, want_new)
+                ),
+            );
+        }
+    }
+}

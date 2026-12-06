@@ -173,9 +173,35 @@ fn rcu_seq_completed_gp(old: u64, new: u64) -> bool {
 }
 
 /// Has a grace period started since `old` was collected?
+///
+/// rcu_seq_new_gp(old, new): `ULONG_CMP_LT((old + RCU_SEQ_STATE_MASK) &
+/// ~RCU_SEQ_STATE_MASK, new)` — the rounded-up `old` against `new` as
+/// it is, state bits included. The earlier form compared `old & ~MASK`
+/// with `new & ~MASK`: for a cpu that had noted the COMPLETED value of
+/// grace period N (a multiple of four, written by rcu_gp_cleanup) and
+/// then saw N+1 start (that value plus one) both sides masked to the
+/// same number and the answer was "no new grace period". Such a cpu
+/// never set core_needs_qs for the new grace period and never reported
+/// its quiescent state, so the grace period could only end through the
+/// grace-period kthread's forced scan (2026-12-06, the second park: one
+/// cpu owing a quiescent state with core_needs_qs=0 in the stall
+/// report, the kthread waiting for a wake that never came).
 #[inline]
 fn rcu_seq_new_gp(old: u64, new: u64) -> bool {
-    ulong_cmp_lt(old & !RCU_SEQ_STATE_MASK, new & !RCU_SEQ_STATE_MASK)
+    ulong_cmp_lt(old.wrapping_add(RCU_SEQ_STATE_MASK) & !RCU_SEQ_STATE_MASK, new)
+}
+
+/// The two change predicates of __note_gp_changes, for the unit tests
+/// (kernel/src/tests/rcu.rs): the grace-period numbers are compared by
+/// exactly these functions, and a wrong answer parks grace periods.
+#[cfg(feature = "unit-test")]
+pub fn test_seq_completed_gp(old: u64, new: u64) -> bool {
+    rcu_seq_completed_gp(old, new)
+}
+
+#[cfg(feature = "unit-test")]
+pub fn test_seq_new_gp(old: u64, new: u64) -> bool {
+    rcu_seq_new_gp(old, new)
 }
 
 // ============================================================================

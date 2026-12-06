@@ -789,6 +789,13 @@ pub fn run_all_tests() {
     // schedule(), and a waiter parked there has no wake pending.
     wait_preempt::test_wait_preempt();
 
+    // Grace-period sequence-number predicates (kernel/src/tests/rcu.rs):
+    // the rcu_seq_completed_gp / rcu_seq_new_gp answers on the numbers
+    // the grace-period kthread writes, including "previous grace period
+    // completed -> next one started" for a cpu that noticed the
+    // completed value.
+    rcu::test_rcu_gp_seq_predicates();
+
     // Network pins (kernel/src/tests/net_pins.rs): skb core, header
     // sizes, UDP/TCP state machines, checksums, ARP, routes, IPv6,
     // loopback. LAST — it plants ARP/route table entries.
