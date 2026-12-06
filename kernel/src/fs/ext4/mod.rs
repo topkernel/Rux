@@ -458,6 +458,25 @@ impl Ext4FileSystem {
             let gd_start_block = if block_size == 1024 { 2 } else { 1 };
             let gds_per_block = block_size as usize / desc_size;
 
+            // What every descriptor must fit: the reference's
+            // ext4_check_descriptors() runs over the table as it is read.
+            let block_size_u64 = u64::from(block_size);
+            let descriptor_layout = superblock::DescriptorLayout {
+                sb_block: gd_start_block as u64 - 1,
+                last_bg_block: gd_start_block as u64 - 1
+                    + (u64::from(group_count) * desc_size as u64 + block_size_u64 - 1)
+                        / block_size_u64,
+                first_data_block: u64::from(ext4_sb.s_first_data_block),
+                blocks_per_group: u64::from(blocks_per_group),
+                last_fs_block: total_blocks - 1,
+                itb_per_group: (u64::from(inodes_per_group)
+                    * u64::from(ext4_sb.s_inode_size)
+                    + block_size_u64
+                    - 1)
+                    / block_size_u64,
+            };
+            let flex_bg = ext4_sb.s_feature_incompat & features::incompat::FLEX_BG != 0;
+
             let mut group_descs = Vec::new();
 
             for i in 0..group_count {
@@ -505,6 +524,33 @@ impl Ext4FileSystem {
                     if let Some(g) = crate::safety::bytes::from_bytes::<superblock::Ext4GroupDesc>(src_bytes) {
                         gd = g;
                     }
+                }
+
+                // The reference's ext4_check_descriptors(): a bitmap or an
+                // inode table outside its group, or over the superblock
+                // and the descriptor table, refuses the mount. Such a table
+                // comes from a damaged image; read through, it sends the
+                // metadata's reads and writes to other blocks' sectors
+                // (2026-12-06: a test image whose descriptor block had been
+                // overwritten was mounted, and the boot died in the inode
+                // table lookup's sector arithmetic).
+                if let Err((part, fault, block)) = descriptor_layout.check_group(
+                    i as u32,
+                    group_count as u32,
+                    ext4_sb.s_feature_incompat & features::incompat::B64BIT != 0,
+                    flex_bg,
+                    &gd,
+                ) {
+                    crate::pr_err!(
+                        "ext4_check_descriptors: {} for group {} {}",
+                        part.name(),
+                        i,
+                        fault.complaint(block)
+                    );
+                    crate::pr_err!("ext4: group descriptors corrupted!");
+                    bio::brelse(gd_bh);
+                    bio::brelse(sb_bh);
+                    return Err(-errno::constants::EUCLEAN); // EUCLEAN, the reference's EFSCORRUPTED
                 }
 
                 group_descs.push(Box::new(gd));

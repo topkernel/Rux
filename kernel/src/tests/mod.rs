@@ -361,6 +361,8 @@ pub mod pipe2;
 pub mod ext4_allocator;
 #[cfg(feature = "unit-test")]
 pub mod ext4_file_write;
+#[cfg(feature = "unit-test")]
+pub mod ext4_group_desc;
 
 // ===== IPC =====
 #[cfg(feature = "unit-test")]
@@ -752,6 +754,10 @@ pub fn run_all_tests() {
 
     test_group_start("ext4_allocator");
     ext4_allocator::test_ext4_allocator();
+
+    // The mount-time check of the group descriptors (tests/
+    // ext4_group_desc.rs), the reference's ext4_check_descriptors().
+    ext4_group_desc::test_ext4_group_descriptors();
 
     test_group_start("ext4_file_write");
     ext4_file_write::test_ext4_file_write();

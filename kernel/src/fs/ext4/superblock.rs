@@ -282,11 +282,174 @@ pub struct Ext4GroupDesc {
     pub bg_reserved: u32,
 }
 
+impl Ext4GroupDesc {
+    /// The group's block bitmap block: the low half, and the high half
+    /// when the filesystem has INCOMPAT_64BIT (`has_64bit`).
+    pub fn block_bitmap(&self, has_64bit: bool) -> u64 {
+        self.block(u64::from(self.bg_block_bitmap_lo), self.bg_block_bitmap_hi, has_64bit)
+    }
+
+    /// The group's inode bitmap block (same rule as [`Self::block_bitmap`]).
+    pub fn inode_bitmap(&self, has_64bit: bool) -> u64 {
+        self.block(u64::from(self.bg_inode_bitmap_lo), self.bg_inode_bitmap_hi, has_64bit)
+    }
+
+    /// The group's first inode-table block (same rule as [`Self::block_bitmap`]).
+    pub fn inode_table(&self, has_64bit: bool) -> u64 {
+        self.block(u64::from(self.bg_inode_table_lo), self.bg_inode_table_hi, has_64bit)
+    }
+
+    /// A block number of a descriptor: `lo`, with `hi` above it when the
+    /// filesystem has INCOMPAT_64BIT (the reference's `ext4_block_bitmap()`
+    /// and its two siblings read the high half only then).
+    fn block(&self, lo: u64, hi: u32, has_64bit: bool) -> u64 {
+        if has_64bit {
+            lo | (u64::from(hi) << 32)
+        } else {
+            lo
+        }
+    }
+}
+
 impl Default for Ext4GroupDesc {
     fn default() -> Self {
         // SAFETY: Ext4GroupDesc is #[repr(C)] with all integer fields;
         // zeroed memory is a valid representation.
         crate::fs::edges::zeroed_repr_c()
+    }
+}
+
+/// The pointer of a group descriptor that [`DescriptorLayout::check_group`]
+/// refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorPart {
+    /// `bg_block_bitmap`
+    BlockBitmap,
+    /// `bg_inode_bitmap`
+    InodeBitmap,
+    /// `bg_inode_table`
+    InodeTable,
+}
+
+impl DescriptorPart {
+    /// The reference's name for the pointer in its mount-time message.
+    pub fn name(self) -> &'static str {
+        match self {
+            DescriptorPart::BlockBitmap => "Block bitmap",
+            DescriptorPart::InodeBitmap => "Inode bitmap",
+            DescriptorPart::InodeTable => "Inode table",
+        }
+    }
+}
+
+/// Why [`DescriptorLayout::check_group`] refuses a pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorFault {
+    /// The pointer names the superblock's block.
+    OverlapsSuperblock,
+    /// The pointer names a block of the group descriptor table.
+    OverlapsDescriptors,
+    /// The pointer, an inode table with its last block, lies outside the
+    /// group.
+    NotInGroup,
+}
+
+impl DescriptorFault {
+    /// The reference's wording for the fault in its mount-time message;
+    /// `block` is the refused block number.
+    pub fn complaint(self, block: u64) -> alloc::string::String {
+        match self {
+            DescriptorFault::OverlapsSuperblock => {
+                alloc::string::String::from("overlaps superblock")
+            }
+            DescriptorFault::OverlapsDescriptors => {
+                alloc::string::String::from("overlaps block group descriptors")
+            }
+            DescriptorFault::NotInGroup => {
+                alloc::format!("not in group (block {})!", block)
+            }
+        }
+    }
+}
+
+/// Where the metadata of every block group must lie: the superblock
+/// geometry a filesystem's group descriptors are checked against at mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorLayout {
+    /// The superblock's block: 1 with 1024-byte blocks, 0 above.
+    pub sb_block: u64,
+    /// The last block of the descriptor table that follows the superblock.
+    pub last_bg_block: u64,
+    /// `s_first_data_block`.
+    pub first_data_block: u64,
+    /// `s_blocks_per_group`.
+    pub blocks_per_group: u64,
+    /// The filesystem's last block.
+    pub last_fs_block: u64,
+    /// Blocks in one group's inode table.
+    pub itb_per_group: u64,
+}
+
+impl DescriptorLayout {
+    /// The first and the last block of block group `group`, out of
+    /// `groups`: a full group is `blocks_per_group` blocks from
+    /// `first_data_block`, and the last group ends at the filesystem's
+    /// last block. With FLEX_BG the groups' metadata may sit anywhere in
+    /// the filesystem, so every group runs from `first_data_block` to the
+    /// last block.
+    pub fn group_range(&self, group: u32, groups: u32, flex_bg: bool) -> (u64, u64) {
+        let first = if flex_bg {
+            self.first_data_block
+        } else {
+            self.first_data_block + self.blocks_per_group * u64::from(group)
+        };
+        let last = if group + 1 == groups || flex_bg {
+            self.last_fs_block
+        } else {
+            first + self.blocks_per_group - 1
+        };
+        (first, last)
+    }
+
+    /// The reference's `ext4_check_descriptors()` for one group: the block
+    /// bitmap, the inode bitmap and the inode table lie inside the group
+    /// and do not name the superblock or the descriptor table. `has_64bit`
+    /// and `flex_bg` are the filesystem's INCOMPAT_64BIT and FLEX_BG.
+    ///
+    /// The kernel mounts read-write, so a pointer over the superblock or
+    /// the descriptor table is refused as it is on a read-write mount of
+    /// the reference (a read-only mount there tolerates it).
+    pub fn check_group(
+        &self,
+        group: u32,
+        groups: u32,
+        has_64bit: bool,
+        flex_bg: bool,
+        gd: &Ext4GroupDesc,
+    ) -> Result<(), (DescriptorPart, DescriptorFault, u64)> {
+        let (first, last) = self.group_range(group, groups, flex_bg);
+        let pointers = [
+            (DescriptorPart::BlockBitmap, gd.block_bitmap(has_64bit), 1),
+            (DescriptorPart::InodeBitmap, gd.inode_bitmap(has_64bit), 1),
+            (DescriptorPart::InodeTable, gd.inode_table(has_64bit), self.itb_per_group),
+        ];
+        for (part, block, blocks) in pointers {
+            if block == self.sb_block {
+                return Err((part, DescriptorFault::OverlapsSuperblock, block));
+            }
+            if block > self.sb_block && block <= self.last_bg_block {
+                return Err((part, DescriptorFault::OverlapsDescriptors, block));
+            }
+            // An end block past u64 is past the group as well.
+            let outside = block < first
+                || block
+                    .checked_add(blocks.saturating_sub(1))
+                    .map_or(true, |end_block| end_block > last);
+            if outside {
+                return Err((part, DescriptorFault::NotInGroup, block));
+            }
+        }
+        Ok(())
     }
 }
 
