@@ -2916,3 +2916,127 @@ armed, every boot panicked within 7-50 s.
    read as a memory read. The performance effect of that choice is
    measured in the gate run of this round (scheduling is a guarded
    domain); until that run is recorded here it is an open item.
+
+## The per-CPU access atomicity round, part 2 — every other per-CPU array (percpu-audit, 2026-12-06)
+
+Part 1 fixed `current` and the preempt count (INV-ARCH-SMP-27/28).
+Part 2 covers the rest of the family with an AGGREGATED interface —
+`kernel/src/percpu/` (INV-PCPU-1..4, docs/architecture/percpu.md) —
+instead of per-site locking: the scoped CPU pin (`percpu::pin()` /
+`pin_irqsave()`, the reference's local_lock / get_cpu as a guard) and
+single-instruction `CpuWord` tokens (the reference's this_cpu_*).
+
+**What was audited.** Full inventory regenerated from source: 106
+static arrays shaped `[T; MAX_CPUS]` (plus the fixed-8/16 rows indexed
+by CPU number) in 26 files; 265 `cpu_id()` call sites in 75 files;
+every site classified by execution context (hardirq / softirq /
+IRQs-off lock held / explicit preempt_disable / preemptible task
+context) and by what a stale CPU number would corrupt (state
+corruption vs unprotected race vs misattributed statistic).
+
+**What was fixed** (all in the 9 commits of the percpu-audit branch):
+- Form-2 words moved into the per-CPU area: NEED_RESCHED (+0x60),
+  SOFTIRQ_PENDING (+0x64), RCU_DYNTICKS (+0x68) — one `%gs:`
+  instruction per this-CPU access each, offsets `offset_of!`-asserted,
+  the 0x80 stride intact (INV-PCPU-4).
+- sched.rs: the `__schedule` slot read (the task-scheduling-as-another-
+  task family) — pinned from entry, guard dropped at the GRQ acquire
+  so no bracket spans the switch; pick publish via the pinned number;
+  defer_exit_notify (the SIGCHLD-loss family); grq_held_here;
+  terminal_release_grq_if_held; resched_cpu's IPI-skip test; the idle
+  loop's still-idle recheck.
+- softirq: SOFTIRQ_PENDING raise/snapshot via the form-2 word;
+  __do_softirq books SOFTIRQ_OFFSET BEFORE its first CPU read (the
+  recursion guard, window record and t0 stamp were all reachable
+  pre-booking from ksoftirqd); the exit clears IN_PROGRESS and samples
+  the pending mask before releasing the booking; wakeup_ksoftirqd
+  pinned (the drain-nobody family); tasklet schedule edges pinned
+  (the callback-never-runs family).
+- rcu: RCU_DYNTICKS form-2 (rcu_is_watching from NMI needs no pin);
+  ct_idle_enter/exit pin the NMI_NESTING row.
+- arch IPI: x86 flush_tlb_others/_mm/tlb_remote_targets +
+  smp_call_function; riscv64/aarch64 flush_tlb_others + their
+  smp_call_function floors + the x86 timeout arm (the stale-TLB and
+  wrong-target-callback classes).
+- nohz: idle_enter/exit/rearm + the dependency self-tests.
+- spinlock: the raw lock()/try_lock() winning CAS now disables
+  preemption before reading the CPU number and keeps it through the
+  CAS — the bracket IS the RT-plan R1 section (the HOLDER-MIGRATED
+  producer closed).
+- exec: the mm shootdown-mask record at the switch-bypass load site.
+
+**Kept with cited verdicts** (gate allowlist, scripts/
+percpu_gate.py): the tick/hardirq-side readers (HARDIRQ_OFFSET booked
+before the C entry), the GRQ-held diagnostics, the irq-off allocator
+windows (pcp.rs / small_alloc.rs — module-header contracts), the
+trap-entry CURRENT_PT_REGS save/restore, and the STAT families
+(syscost probes, tick accounting counters, hardlockup/softlockup and
+perf census counters, trace-ring cpu label, printk/panic stamps) where
+a stale CPU number only misattributes a statistic. Current gate state:
+63 detected two-step-shape sites, all covered by 118 verdict rows;
+`--baseline` proves the allowlist only shrinks.
+
+**Verification.** Builds rc=0 on x86_64, riscv64, aarch64 (fresh
+`rm build/.config` per arch, final tree). Suites on the final tree:
+x86_64 2132/2132, riscv64 2319/2319 (2314 + the 5 new percpu_pins
+tests), zero panics in either. Ubuntu 24.04 x86_64 KVM (-smp 8,
+snapshot + file.locking=off): the fixed kernel reached
+graphical.target with 0 KERNPANIC on two boots (plus one pre-fix-run
+boot of the same tree earlier in the day, also 0 panics); the
+baseline (origin/main 59d14090d) kernel reached graphical.target with
+0 KERNPANIC on its comparison boot. Unit tests: pin identity/nesting/
+count balance, irqsave restore, elem row indexing, the form-2
+NEED_RESCHED round-trip, and the lost-update proof (4 kthreads x 4000
+NON-atomic RMW through the pin, sum exact — exact only if the pin
+excludes every other task for the whole read-modify-write).
+
+**Performance (merge gate, scheduling + allocator + fs are guarded
+domains).** pbench P1-P7 battery, med-of-2 per row, same host (load
+avg 1.3-2.7), same rig (`--accel kvm`, q35, -smp 2, the pbench_boot
+driver), fixed kernel vs origin/main 59d14090d kernel. Every row
+within the ±20% band or improved: p1_null 0.050 -> 0.050 us,
+p1_clock 0.070 -> 0.070, p2_ctxsw 0.160 -> 0.145 (-9.4%), p3b_fault_cow
+0.616 -> 0.641 (+4.1%), p4_fork_exit 47.117 -> 47.283 (+0.4%),
+p4_fork_exec 80.159 -> 80.876 (+0.9%), p5a_pipe 0.230 -> 0.230,
+p5f_stream_dwait 0.331 -> 0.351 (+6.2%), p6_stat 0.271 -> 0.271,
+p6_openclose 0.651 -> 0.656, p6_getdents 36.944 -> 36.192 (-2.0%),
+p6_read_cached 0.947 -> 0.977 (+3.2%), p6_write_fsync 6350.258 ->
+6271.627 (-1.2%), p6_append 0.736 -> 0.741, p6_mkdrmdir 63.487 ->
+50.570 (-20.3%, improved — the band's "or improved" arm), p6_unlink
+14.752 -> 14.838 (+0.6%), p7_sleep1ms 3.541 -> 3.564. The full run
+logs are kept in the worktree's run/ (work/pbench-pb-{base,mine}{1,2}
+serial logs). The net effect: the form-2 words REPLACE a two-step
+access with one instruction on the machine's hottest flags, and the
+pins add two `%gs` preempt-count ops only on the paths that previously
+carried the unsound window.
+
+**Observation, not attributed to this change**: transient
+"hard lockup - CPU#N stuck for 0s (nmi-watchdog: 2 samples, ticks
+frozen)" reports and one "tsc-clock ... escaping to HPET" line appear
+on boots of BOTH kernels under a loaded host (5+ other sessions' QEMU
+instances); the reports are 2-sample border cases whose RIPs sit in
+wait loops (schedule/rcu_gp_wait/__switch_to/timer_arm_oneshot), and
+the boots continue to graphical.target with zero panics. Rerun on a
+quiet host before treating as a regression (the known-flaky rule).
+
+**Leftovers (explicit, for the next lanes):**
+1. riscv64/aarch64 still reach the preempt count through
+   tp -> thread_info ti_cpu -> PREEMPT_WORDS[ti_cpu] (three steps;
+   the ti_cpu load is stable per task, the array index is not — the
+   count can split across CPUs exactly as the x86 count did before
+   INV-ARCH-SMP-28). The fix is to move the count into task storage
+   (an ti-relative field reached with one tp-relative load, the
+   reference's pre-percpu thread_info preempt_count shape), which
+   touches the Task layout the scribble machinery offsets into and
+   the switch path's count discipline — its own lane, not rushed at
+   the end of this one.
+2. The STAT counter families stay on the gate allowlist (syscost
+   probe rings, TICK_USER/KERN/IDLE, perf CTXSW/PFAULT/STASH,
+   sched WW_*/SLOT_WRITER/PICK_GEN*/ENQ_REFUSAL/SCHED_CALLS/
+   IDLE_SP_FLOOR/PREV, hardlockup/softlockup probes, procfs
+   CPU_TIME, trace-ring cpu label, bpf IN_FIRE/KP_IN_FIRE reentry
+   guards, printk/panic cpu stamps). Each is one row with its verdict
+   in scripts/percpu_gate.py; the list may only shrink.
+3. The trace ring's per-CPU reserve/commit keeps its STAT verdict
+   (concurrent pushes are slot-exact via head.fetch_add; a stale cpu
+   only mislabels the record's cpu field).
