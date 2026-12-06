@@ -102,7 +102,9 @@ pub fn jbd2_journal_recover(journal: &Arc<Journal>) -> Result<RecoveryInfo, i32>
 
     let tag_size = journal.tag_size();
     let header_size = size_of::<journal_header_t>();
-    let tail_size = size_of::<journal_block_tail_t>();
+    // Reference recovery.c (descr_csum_size): the checksum tail is reserved
+    // from the tag area only when the journal carries CSUM_V2/V3.
+    let tail_size = if journal.has_csum_v2or3() { size_of::<journal_block_tail_t>() } else { 0 };
 
     let tags_per_block = if tag_size > 0 && header_size + tail_size < block_size {
         (block_size - header_size - tail_size) / tag_size
@@ -157,7 +159,14 @@ pub fn jbd2_journal_recover(journal: &Arc<Journal>) -> Result<RecoveryInfo, i32>
                     break;
                 }
                 if replay_start == 0 { replay_start = next_block; }
-                let nr = count_tags(bh, tag_size, header_size, tail_size, block_size);
+                let nr = parse_tag_entries(
+                    crate::fs::edges::bh_bytes(bh, (*crate::fs::edges::raw_ref(bh)).b_data.len()),
+                    tag_size,
+                    header_size,
+                    tail_size,
+                    block_size,
+                )
+                .len();
                 bio::brelse(bh);
                 for _ in 0..nr { next_block = wrap_block(next_block, journal_first, journal_last); scanned += 1; }
                 continue;
@@ -249,10 +258,17 @@ pub fn jbd2_journal_recover(journal: &Arc<Journal>) -> Result<RecoveryInfo, i32>
                         if super::revoke::block_is_revoked_for(journal, tag.blocknr, sequence) {
                             continue;
                         }
-                        replay_data(device, cur, tag.blocknr, journal, tag.csum, sequence);
+                        replay_data(device, cur, tag.blocknr, journal, tag.csum, tag.flags, sequence);
                     }
                 } else {
-                    let nr = count_tags(bh, tag_size, header_size, tail_size, block_size);
+                    let nr = parse_tag_entries(
+                        crate::fs::edges::bh_bytes(bh, (*crate::fs::edges::raw_ref(bh)).b_data.len()),
+                        tag_size,
+                        header_size,
+                        tail_size,
+                        block_size,
+                    )
+                    .len();
                     bio::brelse(bh);
                     for _ in 0..nr { cur = wrap_block(cur, journal_first, journal_last); scanned += 1; }
                 }
@@ -316,23 +332,6 @@ fn write_clean_sb(journal: &Arc<Journal>, next_seq: u32) -> Result<(), i32> {
     Ok(())
 }
 
-fn count_tags(bh: *mut bio::BufferHead, tag_size: usize, hdr_size: usize, tail_size: usize, blk_size: usize) -> usize {
-    let mut c = 0usize;
-    let mut off = hdr_size;
-    while off + tag_size <= blk_size - tail_size {
-        // off is bounds-checked against blk_size; b_data contains valid tag data.
-        let flags = tag_flags(
-            crate::fs::edges::bh_bytes(bh, blk_size),
-            off,
-            tag_size,
-        );
-        c += 1;
-        if flags & JBD2_FLAG_LAST_TAG != 0 { break; }
-        off += tag_size;
-    }
-    c
-}
-
 /// Read a tag's flag word from its on-disk bytes. V3 tags carry a 32-bit
 /// flag word at +4; V1/V2 tags carry a 16-bit flag word at +6 (after the
 /// truncated checksum).
@@ -347,11 +346,13 @@ pub(crate) fn tag_flags(data: &[u8], off: usize, tag_size: usize) -> u32 {
     }
 }
 
-/// One descriptor tag's replay inputs: target fs block and the tag
-/// checksum when the journal carries CSUM_V2/V3 (V3: full u32 at +12;
+/// One descriptor tag's replay inputs: target fs block, the flag word, and
+/// the tag checksum when the journal carries CSUM_V2/V3 (V3: full u32 at +12;
 /// V2: truncated u16 at +4).
+#[derive(Clone, Copy)]
 pub(crate) struct TagEntry {
     pub(crate) blocknr: u64,
+    pub(crate) flags: u32,
     pub(crate) csum: Option<u32>,
 }
 
@@ -370,20 +371,29 @@ pub(crate) fn parse_tag(data: &[u8], off: usize, tag_size: usize) -> TagEntry {
         let trunc = u16::from_be(crate::fs::edges::read_unaligned_u16(data, off + 4)) as u32;
         (blocknr, Some(trunc))
     };
-    TagEntry { blocknr, csum }
+    TagEntry { blocknr, flags: tag_flags(data, off, tag_size), csum }
 }
 
-/// Parse all tags of a descriptor block into replay entries.
+/// Parse all tags of a descriptor block into replay entries. This is also
+/// the tag count the scan passes need — one walk, so the blocks a
+/// descriptor claims are exactly the blocks the replay reads.
 /// `data` spans the whole block (INV-FS-BHDATA-1).
 pub(crate) fn parse_tag_entries(data: &[u8], tag_size: usize, hdr_size: usize, tail_size: usize, blk_size: usize) -> Vec<TagEntry> {
     let mut tags = Vec::new();
     let mut off = hdr_size;
     while off + tag_size <= blk_size - tail_size {
         let e = parse_tag(data, off, tag_size);
-        let flags = tag_flags(data, off, tag_size);
         tags.push(e);
-        if flags & JBD2_FLAG_LAST_TAG != 0 { break; }
         off += tag_size;
+        // Reference recovery.c: a tag without JBD2_FLAG_SAME_UUID is
+        // followed by the 16-byte UUID of the filesystem it describes —
+        // the first tag of every descriptor the reference writes. Reading
+        // those bytes as a tag shifted every later tag onto the wrong
+        // journal block, and recovery dropped them as checksum failures.
+        if e.flags & JBD2_FLAG_SAME_UUID == 0 {
+            off += JBD2_TAG_UUID_BYTES;
+        }
+        if e.flags & JBD2_FLAG_LAST_TAG != 0 { break; }
     }
     tags
 }
@@ -466,6 +476,7 @@ fn replay_data(
     fs_block: u64,
     journal: &Arc<Journal>,
     tag_csum: Option<u32>,
+    flags: u32,
     sequence: u32,
 ) {
     let data_abs = journal.jmap(journal_block);
@@ -504,6 +515,12 @@ fn replay_data(
         0,
         len,
     );
+    // Reference recovery.c: a journal copy whose first word is the journal
+    // magic is stored escaped (first word zeroed, JBD2_FLAG_ESCAPE); replay
+    // puts the magic back.
+    if flags & JBD2_FLAG_ESCAPE != 0 {
+        crate::fs::edges::bh_data_mut(fs_bh)[..4].copy_from_slice(&JBD2_MAGIC_NUMBER.to_be_bytes());
+    }
     bio::bh_set_state_bit(&fs_bh, crate::fs::bio::BufferState::BH_Dirty);
     bio::sync_dirty_buffer(fs_bh).ok();
     bio::brelse(fs_bh);

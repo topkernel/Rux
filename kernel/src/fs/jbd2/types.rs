@@ -66,6 +66,10 @@ pub const JBD2_FLAG_DELETED: u32 = 4;
 /// Last tag in this descriptor block
 pub const JBD2_FLAG_LAST_TAG: u32 = 8;
 
+/// Bytes of filesystem UUID that follow every tag without
+/// JBD2_FLAG_SAME_UUID (the first tag of each descriptor)
+pub const JBD2_TAG_UUID_BYTES: usize = 16;
+
 // ============================================================================
 // Feature flags
 // ============================================================================
