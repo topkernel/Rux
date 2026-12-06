@@ -2000,8 +2000,8 @@ pub fn unix_send(
         return Err(-32); // EPIPE
     }
     let cap = sock.sndbuf_m.load(Ordering::Relaxed) as usize;
-    // Owned by the loop: a stream send may hand over a prefix of it
-    // (see the enqueue gate).
+    // Owned by the loop: a non-blocking stream send may hand over a
+    // prefix of it (see the enqueue gate).
     let mut data = data;
 
     // sc102 spin detector: a sender whose rip parks in the writev wrapper
@@ -2703,7 +2703,18 @@ pub fn unix_send(
             // on one CPU and the system bus served nobody (x86 Ubuntu
             // 2026-12-03). The caller re-sends from the returned count.
             let mut payload = core::mem::take(&mut data);
-            if matches!(sock.kind, UnixKind::Stream)
+            // The prefix is a NON-BLOCKING sender's answer only. A
+            // blocking stream send never splits one request: the
+            // reference's unix_stream_sendmsg queues whole skbs (sized
+            // by the send buffer, not by the receiving queue's remaining
+            // room) and blocks for room — unix_wait_for_peer, then retry
+            // — until the whole request is queued, so one write(2) on a
+            // blocking socket returns its full length and stays one
+            // segment. Taking the prefix here returned short counts to
+            // blocking writers (the rs `--sock` "short write n=1072")
+            // and let a reader observe the tail as a record of its own.
+            if nonblock
+                && matches!(sock.kind, UnixKind::Stream)
                 && queued != 0
                 && queued + seg_charge(payload.len()) > cap
             {
