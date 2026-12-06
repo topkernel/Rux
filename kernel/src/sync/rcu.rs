@@ -391,7 +391,19 @@ static RCU_STATE: RcuState = RcuState::new();
 /// means an extended quiescent state. Every transition adds
 /// RCU_DYNTICKS_IDX, so the carry counter advances and no two states
 /// ever compare equal.
-static RCU_DYNTICKS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(RCU_DYNTICKS_IDX) }; MAX_CPUS];
+///
+/// Form-2 word (INV-PCPU-4): rcu_is_watching() is reachable from
+/// arbitrary task context (might_sleep paths, NOHZ decisions) AND from
+/// NMI — the reference reads it with one this_cpu instruction and so do
+/// we: on x86_64 the counter lives in the per-CPU area
+/// (PerCpu.rcu_dynticks, +0x68) and every this-CPU access is one
+/// `%gs:` instruction. The old form read the CPU number and indexed
+/// the array with it in a second instruction; from preemptible task
+/// context a tick in that window moved the task and the watching
+/// answer described the OLD CPU (a might_sleep check that judged the
+/// wrong cpu's quiescent state).
+static RCU_DYNTICKS: crate::percpu::CpuWord<{crate::percpu::WORD_RCU_DYNTICKS}, {RCU_DYNTICKS_IDX}> =
+    crate::percpu::CpuWord::new();
 /// ct->dynticks_nmi_nesting per cpu: 1 = the outermost interrupt hit an
 /// extended-quiescent cpu (3, 5, ... nested inside it); 0 = no interrupt
 /// from such a cpu is in flight (2, 4, ... = interrupts that hit a
@@ -440,8 +452,10 @@ fn time_after(a: u64, b: u64) -> bool {
 /// static __always_inline bool ct_rcu_watching(void)
 #[inline]
 pub fn ct_rcu_watching() -> bool {
-    let cpu = this_cpu();
-    cpu < MAX_CPUS && RCU_DYNTICKS[cpu].load(Ordering::Relaxed) & RCU_DYNTICKS_IDX != 0
+    // Form 2 (INV-PCPU-1): one `%gs:` load — the CPU number is never
+    // materialized (this function also runs in NMI, where no pin may be
+    // taken; the single instruction needs none).
+    RCU_DYNTICKS.load() & RCU_DYNTICKS_IDX != 0
 }
 
 /// bool rcu_is_watching(void)
@@ -450,16 +464,19 @@ pub fn rcu_is_watching() -> bool {
     ct_rcu_watching()
 }
 
-/// ct_kernel_enter_state(): RCU is now watching.
+/// ct_kernel_enter_state(): RCU is now watching. Form 2: one
+/// `lock xadd` against this CPU's word (the reference's
+/// this_cpu_add of RCU_DYNTICKS_IDX).
 #[inline]
 fn ct_kernel_enter_state() {
-    RCU_DYNTICKS[this_cpu()].fetch_add(RCU_DYNTICKS_IDX, Ordering::SeqCst);
+    RCU_DYNTICKS.fetch_add(RCU_DYNTICKS_IDX);
 }
 
-/// ct_kernel_exit_state(): RCU is no longer watching.
+/// ct_kernel_exit_state(): RCU is no longer watching. Form 2: one
+/// `lock xadd`.
 #[inline]
 fn ct_kernel_exit_state() {
-    RCU_DYNTICKS[this_cpu()].fetch_add(RCU_DYNTICKS_IDX, Ordering::SeqCst);
+    RCU_DYNTICKS.fetch_add(RCU_DYNTICKS_IDX);
 }
 
 /// void ct_nmi_enter(void) — every hardware interrupt entry. An interrupt
@@ -471,9 +488,13 @@ pub fn ct_irq_enter() {
     if this_cpu() >= MAX_CPUS {
         return;
     }
+    // Context verdict (INV-PCPU-1 audit): hardirq entry — the trap
+    // books HARDIRQ_OFFSET before the C entry runs, so this CPU cannot
+    // be left between the reads and the stores; the NMI_NESTING row and
+    // the (form-2) dynticks word all name this CPU.
     let cpu = this_cpu();
     let nesting = &RCU_DYNTICKS_NMI_NESTING[cpu];
-    if RCU_DYNTICKS[cpu].load(Ordering::Relaxed) & RCU_DYNTICKS_IDX == 0 {
+    if RCU_DYNTICKS.load() & RCU_DYNTICKS_IDX == 0 {
         ct_kernel_enter_state();
         nesting.store(1, Ordering::SeqCst);
     } else {
@@ -491,6 +512,8 @@ pub fn ct_irq_exit() {
     if this_cpu() >= MAX_CPUS {
         return;
     }
+    // Context verdict (INV-PCPU-1 audit): hardirq exit — same booking
+    // as ct_irq_enter (see there).
     let cpu = this_cpu();
     let nesting = &RCU_DYNTICKS_NMI_NESTING[cpu];
     let n = nesting.load(Ordering::Relaxed);
@@ -510,31 +533,46 @@ pub fn ct_irq_exit() {
 /// cpu is extended-quiescent, a running one is watched.
 #[inline]
 pub fn ct_idle_enter() {
-    if this_cpu() >= MAX_CPUS {
+    // INV-PCPU-1 (form 1): the idle loop runs in task context with the
+    // tick able to preempt it into schedule(), so the NMI_NESTING row
+    // access (a plain array — this is NOT a form-2 word) needs the pin
+    // between the CPU read and the store; a stale number there stranded
+    // a nesting count on the wrong CPU's row. The dynticks word itself
+    // is form 2 (single instruction, no pin needed).
+    let p = crate::percpu::pin();
+    if p.cpu() >= MAX_CPUS {
+        drop(p);
         return;
     }
     if ct_rcu_watching() {
         ct_kernel_exit_state();
-        RCU_DYNTICKS_NMI_NESTING[this_cpu()].store(0, Ordering::SeqCst);
+        RCU_DYNTICKS_NMI_NESTING[p.cpu()].store(0, Ordering::SeqCst);
     }
+    drop(p);
 }
 
 /// void ct_idle_exit(void)
 #[inline]
 pub fn ct_idle_exit() {
-    if this_cpu() >= MAX_CPUS {
+    // INV-PCPU-1 (form 1): see ct_idle_enter (NMI_NESTING row; the
+    // dynticks word is form 2).
+    let p = crate::percpu::pin();
+    if p.cpu() >= MAX_CPUS {
+        drop(p);
         return;
     }
     if !ct_rcu_watching() {
         ct_kernel_enter_state();
     }
+    drop(p);
 }
 
 /// int rcu_dynticks_snap(int cpu)
 fn rcu_dynticks_snap(cpu: usize) -> u32 {
     // Fundamental RCU ordering guarantee.
     core::sync::atomic::fence(Ordering::SeqCst);
-    RCU_DYNTICKS[cpu].load(Ordering::Acquire)
+    // Remote read of the form-2 word (the reference's per_cpu()).
+    RCU_DYNTICKS.load_of(cpu)
 }
 
 /// static bool rcu_dynticks_in_eqs(int snap)
@@ -559,10 +597,10 @@ pub fn rcu_momentary_dyntick_idle() {
     }
     // It is illegal to call this from an extended-quiescent state: there
     // is no watching window to bracket.
-    if RCU_DYNTICKS[cpu].load(Ordering::Relaxed) & RCU_DYNTICKS_IDX == 0 {
+    if RCU_DYNTICKS.load() & RCU_DYNTICKS_IDX == 0 {
         return;
     }
-    RCU_DYNTICKS[cpu].fetch_add(2 * RCU_DYNTICKS_IDX, Ordering::SeqCst);
+    RCU_DYNTICKS.fetch_add(2 * RCU_DYNTICKS_IDX);
 }
 
 // ============================================================================
@@ -1770,7 +1808,8 @@ fn dump_cpu_task(cpu: usize) {
         rdp.gp_seq.load(Ordering::Relaxed),
         rdp.core_needs_qs.load(Ordering::Relaxed) as u8,
         rdp.cpu_no_qs_norm.load(Ordering::Relaxed) as u8,
-        RCU_DYNTICKS[cpu].load(Ordering::Relaxed),
+        // Remote read of the form-2 word (the reference's per_cpu()).
+        RCU_DYNTICKS.load_of(cpu),
         preempt,
         pid,
         name
@@ -1833,7 +1872,7 @@ fn check_cpu_stall(rdp: &RcuData, cpu: usize) {
     }
     // An extended-quiescent cpu has nothing to report (and its tick should
     // not be running at all).
-    if rcu_dynticks_in_eqs(RCU_DYNTICKS[cpu].load(Ordering::Relaxed)) {
+    if rcu_dynticks_in_eqs(RCU_DYNTICKS.load_of(cpu)) {
         return;
     }
     let in_mask = rnp().qsmask.load(Ordering::Relaxed) & rdp.grpmask.load(Ordering::Relaxed) != 0;

@@ -1178,6 +1178,10 @@ pub mod riscv64 {
         /// Drain the per-CPU CSD queue (called by CallFunction IPI handler).
         pub(crate) fn csd_flush_queue()  {
 
+            // Context verdict (INV-PCPU-1 audit): the CALL_FUNCTION IPI
+            // handler — hardirq context (the trap books HARDIRQ_OFFSET
+            // before the C entry runs), so this CPU cannot be left
+            // between the CPU-number read and the queue/lock indexing.
             let cpu = crate::arch::cpu_id() as usize;
             if cpu >= MAX_CPUS {
                 return;
@@ -11218,6 +11222,11 @@ pub mod x86_64 {
         // wrapper at the original path — obligations unchanged.
 
         /// Drain the per-CPU CSD queue (CALL_FUNCTION IPI handler).
+        ///
+        /// Context verdict (INV-PCPU-1 audit): hardirq context — the trap
+        /// books HARDIRQ_OFFSET before the C entry runs, so this CPU
+        /// cannot be left between the CPU-number read and the queue/lock
+        /// indexing.
         pub(crate) fn csd_flush_queue()  {
 
             let cpu = crate::arch::cpu_id() as usize;
@@ -12385,6 +12394,27 @@ pub mod x86_64 {
                 unsafe {
                 core::arch::asm!(
                     "xchg dword ptr gs:[{off}], {v:e}",
+                    v = inout(reg) v => old,
+                    off = in(reg) off,
+                    options(nostack)
+                );
+                }
+            }
+            old
+        }
+
+        /// Add to this CPU's word at `off`, returning the old value (the
+        /// reference's `this_cpu_add_return(pcp, val)`): one `lock xadd`.
+        #[inline]
+        pub fn this_cpu_word_fetch_add(off: usize, v: u32) -> u32  {
+
+            // SAFETY: a locked read-modify-write of this CPU's own per-CPU
+            // word through the GS segment; the old value is returned.
+            let old: u32;
+            {
+                unsafe {
+                core::arch::asm!(
+                    "lock xadd dword ptr gs:[{off}], {v:e}",
                     v = inout(reg) v => old,
                     off = in(reg) off,
                     options(nostack)

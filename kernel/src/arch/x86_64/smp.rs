@@ -117,6 +117,12 @@ pub const PC_NEED_RESCHED: usize = 0x60;
 /// device IRQ handler and the tick, snapshotted at every irq-exit.
 /// Form-2 word of INV-PCPU-4.
 pub const PC_SOFTIRQ_PENDING: usize = 0x64;
+/// Offset of this CPU's RCU dynticks counter (`RCU_DYNTICKS`) — the
+/// context-tracking counter every rcu_is_watching() query (might_sleep
+/// paths, NOHZ decisions) reads from task context, and every
+/// irq/idle entry transition bumps from hardirq/idle context. Form-2
+/// word of INV-PCPU-4.
+pub const PC_RCU_DYNTICKS: usize = 0x68;
 
 // ==================== Per-CPU hardirq stack (irq_64.c port) ====================
 //
@@ -231,8 +237,11 @@ pub struct PerCpu {
     /// This CPU's softirq pending bitmask (PC_SOFTIRQ_PENDING): the form-2
     /// word of `crate::percpu::CpuWord<WORD_SOFTIRQ_PENDING>`.
     pub softirq_pending: AtomicU32,
+    /// This CPU's RCU dynticks counter (PC_RCU_DYNTICKS): the form-2 word
+    /// of `crate::percpu::CpuWord<WORD_RCU_DYNTICKS>`.
+    pub rcu_dynticks: AtomicU32,
     /// Keeps the asm-pinned offsets above intact and the 0x80 stride.
-    _pad: [u64; 3],
+    _pad: [u8; 20],
 }
 
 impl PerCpu {
@@ -254,7 +263,8 @@ impl PerCpu {
             sched: SchedSlot::new(PerCpuState::new()),
             need_resched: AtomicU32::new(0),
             softirq_pending: AtomicU32::new(0),
-            _pad: [0; 3],
+            rcu_dynticks: AtomicU32::new(crate::sync::rcu::RCU_DYNTICKS_IDX),
+            _pad: [0; 20],
         }
     }
 
@@ -296,6 +306,7 @@ pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, sched) == PC_SCHE
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, need_resched) == PC_NEED_RESCHED);
 pub(crate) const _: () =
     assert!(core::mem::offset_of!(PerCpu, softirq_pending) == PC_SOFTIRQ_PENDING);
+pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, rcu_dynticks) == PC_RCU_DYNTICKS);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpuState, current) == 0);
 /// The per-CPU stride every `%gs:` base and the tools assume (0x80).
 pub(crate) const _: () = assert!(core::mem::size_of::<PerCpu>() == 0x80);
@@ -514,6 +525,18 @@ pub fn this_cpu_word_and(off: usize, mask: u32) {
 #[inline]
 pub fn this_cpu_word_xchg(off: usize, v: u32) -> u32 {
     crate::arch::arch_floor::x86_64::smp::this_cpu_word_xchg(off, v)
+}
+
+/// Add to this CPU's word at `off`, returning the old value: one `lock xadd`.
+#[inline]
+pub fn this_cpu_word_fetch_add(off: usize, v: u32) -> u32 {
+    crate::arch::arch_floor::x86_64::smp::this_cpu_word_fetch_add(off, v)
+}
+
+/// Remote read of the RCU dynticks counter (arch/x86_64 form-2 word).
+#[inline]
+pub fn rcu_dynticks_of(cpu: usize) -> u32 {
+    per_cpu_word(PC_RCU_DYNTICKS, cpu)
 }
 
 /// Remote read of the 32-bit word at `off` in CPU `cpu`'s per-CPU area

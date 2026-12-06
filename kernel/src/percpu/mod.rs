@@ -272,11 +272,17 @@ pub const WORD_NEED_RESCHED: usize = crate::arch::x86_64::smp::PC_NEED_RESCHED;
 /// snapshotted at every irq-exit).
 #[cfg(feature = "x86_64")]
 pub const WORD_SOFTIRQ_PENDING: usize = crate::arch::x86_64::smp::PC_SOFTIRQ_PENDING;
+/// `PerCpu.rcu_dynticks` — this CPU's context-tracking counter
+/// (`RCU_DYNTICKS`; the RCU watching bit lives in it).
+#[cfg(feature = "x86_64")]
+pub const WORD_RCU_DYNTICKS: usize = crate::arch::x86_64::smp::PC_RCU_DYNTICKS;
 /// Placeholder offsets (unused storage-wise) on non-x86 arches.
 #[cfg(not(feature = "x86_64"))]
 pub const WORD_NEED_RESCHED: usize = 0;
 #[cfg(not(feature = "x86_64"))]
 pub const WORD_SOFTIRQ_PENDING: usize = 0;
+#[cfg(not(feature = "x86_64"))]
+pub const WORD_RCU_DYNTICKS: usize = 0;
 
 /// One 32-bit word of this CPU's state, in the reference's
 /// `this_cpu_*()` shape (INV-PCPU-4).
@@ -301,7 +307,7 @@ pub const WORD_SOFTIRQ_PENDING: usize = 0;
 /// ```ignore
 /// static NEED_RESCHED: CpuWord<WORD_NEED_RESCHED> = CpuWord::new();
 /// ```
-pub struct CpuWord<const OFF: usize> {
+pub struct CpuWord<const OFF: usize, const INIT: u32 = 0> {
     /// x86_64: the storage lives in `PerCpu`; the token carries
     /// nothing.
     #[cfg(feature = "x86_64")]
@@ -318,8 +324,12 @@ pub struct CpuWord<const OFF: usize> {
 // token's only field is an `[AtomicU32; MAX_CPUS]` (native Sync; every
 // access is an atomic op on one row).
 
-impl<const OFF: usize> CpuWord<OFF> {
-    /// Const constructor (see the declaration shape above).
+impl<const OFF: usize, const INIT: u32> CpuWord<OFF, INIT> {
+    /// Const constructor (see the declaration shape above). The initial
+    /// value of every CPU's row is the token's `INIT` parameter (0 for
+    /// plain flag words; the RCU dynticks token carries its watching
+    /// bit). On x86_64 the value lives in `PerCpu::new()` — the ZST
+    /// carries the offset only.
     #[inline]
     pub const fn new() -> Self {
         #[cfg(feature = "x86_64")]
@@ -329,7 +339,7 @@ impl<const OFF: usize> CpuWord<OFF> {
         #[cfg(not(feature = "x86_64"))]
         {
             CpuWord {
-                cells: [const { AtomicU32::new(0) }; MAX_CPUS],
+                cells: [const { AtomicU32::new(INIT) }; MAX_CPUS],
             }
         }
     }
@@ -392,6 +402,21 @@ impl<const OFF: usize> CpuWord<OFF> {
         }
     }
 
+    /// Add to this CPU's word, returning the old value (the reference's
+    /// `this_cpu_add_return()`; x86_64: one `lock xadd`).
+    #[inline]
+    pub fn fetch_add(&self, v: u32) -> u32 {
+        #[cfg(feature = "x86_64")]
+        {
+            crate::arch::arch_floor::x86_64::smp::this_cpu_word_fetch_add(OFF, v)
+        }
+        #[cfg(not(feature = "x86_64"))]
+        {
+            let p = pin();
+            self.cells[p.cpu()].fetch_add(v, Ordering::AcqRel)
+        }
+    }
+
     /// Exchange this CPU's word, returning the old value (the
     /// reference's `this_cpu_xchg()`; x86_64: one `xchg`).
     #[inline]
@@ -451,7 +476,7 @@ impl<const OFF: usize> CpuWord<OFF> {
     }
 }
 
-impl<const OFF: usize> Default for CpuWord<OFF> {
+impl<const OFF: usize, const INIT: u32> Default for CpuWord<OFF, INIT> {
     #[inline]
     fn default() -> Self {
         Self::new()
