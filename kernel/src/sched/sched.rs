@@ -963,7 +963,14 @@ pub fn grq_held_here() -> bool {
     if !crate::sched::sched::grq_is_ready() {
         return false;
     }
-    let cpu = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): callers run in arbitrary task context
+    // (printk paths, recursion checks). A stale CPU number here answers
+    // "the GRQ is held" about the WRONG CPU — a false no sends the
+    // caller into a self-deadlocking re-acquire. The pin holds the
+    // identity across the word read.
+    let p = crate::percpu::pin();
+    let cpu = p.cpu();
+    drop(p);
     // SAFETY: GRQ_READY checked; read-only lock word access.
     grq().lock.held_by(cpu)
 }
@@ -1576,8 +1583,24 @@ pub const PICK_RELEASE_DEAD_MS: u64 = 30_000;
 // live path). Report-only — the crime scene is left intact for the
 // kill-time CHBRACKET dump. Budget 4 lines/boot.
 
-/// Per-CPU reschedule flags
-static NEED_RESCHED: [core::sync::atomic::AtomicBool; MAX_CPUS] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CPUS];
+/// Per-CPU reschedule flags.
+///
+/// Form-2 word (INV-PCPU-4): the whole machine touches this flag — wake
+/// paths set it from task context, every preempt-enable and irq-enable
+/// path tests it, the tick sets it from hardirq, resched_cpu writes a
+/// REMOTE CPU's word before the resched IPI — so it lives in the per-CPU
+/// area (`PerCpu.need_resched`, PC_NEED_RESCHED) and every this-CPU
+/// access is ONE `%gs:` instruction. The previous form read the CPU
+/// number and indexed the array with it in a second instruction; from
+/// preemptible task context an interrupt between the two could move the
+/// task (the global run queue resumes it elsewhere two times out of
+/// three) and the test or the set would hit the OLD CPU's flag — a
+/// resched request lost on the CPU that asked, or a spurious preemption
+/// against a flag another CPU set for its own task. Remote readers
+/// (resched_cpu, the heartbeat, the wakewatch rows) go through
+/// `load_of`/`store_of` — the reference's `per_cpu(pcp, cpu)`.
+static NEED_RESCHED: crate::percpu::CpuWord<{crate::percpu::WORD_NEED_RESCHED}> =
+    crate::percpu::CpuWord::new();
 
 /// Per-CPU polling-idle flags (closegap lane): set while the idle loop
 /// is inside its pre-halt poll window. `resched_cpu` reads this and
@@ -1781,19 +1804,26 @@ fn unpack_notify(v: i64) -> (u32, u32) {
 /// exit status (SA_SIGINFO handlers — toybox timeout, glib, systemd —
 /// decode the outcome from si_code/si_status).
 pub fn defer_exit_notify(parent_pid: u32, child_pid: u32) {
-    let cpu = arch::cpu_id() as usize;
-    if cpu < MAX_CPUS {
-        // R11-4: single-slot overwrite lost notifications when two tasks
-        // exited on the same CPU before a context switch (echo + cat in a
-        // pipeline) — the parent's SIGCHLD vanished and mrsh's wait hung.
-        // Fire any pending predecessor INLINE (we are in syscall context,
-        // post-preempt-enable; send_signal + wake are safe here) before
-        // taking the slot.
+    // INV-PCPU-1 (form 1): the slot is this CPU's mailbox into
+    // __schedule's post-switch delivery — a notify written onto another
+    // CPU's slot is a SIGCHLD the parent never sees (the R11-4 mrsh
+    // wait-hang family lived here). The old form read the CPU number and
+    // swapped the slot in a later instruction, preemptible in between
+    // (do_exit runs with interrupts enabled): a tick in the window moved
+    // the exiting task and the notify landed on the OLD CPU's slot,
+    // where that CPU's next switch delivered it to whatever parent had
+    // parked there. The pin holds the identity across the swap only;
+    // the delivery of a displaced predecessor runs after the pin drops
+    // (send_signal takes locks — INV-PCPU-3 keeps it out of the window).
+    let old = {
+        let p = crate::percpu::pin();
         let new = pack_notify(parent_pid, child_pid);
-        let old = DEFERRED_EXIT_NOTIFY[cpu].swap(new, core::sync::atomic::Ordering::Relaxed);
-        if old != 0 && old != new {
-            process_deferred_exit_pid(old);
-        }
+        let old = p.elem(&DEFERRED_EXIT_NOTIFY).swap(new, core::sync::atomic::Ordering::Relaxed);
+        drop(p);
+        old
+    };
+    if old != 0 && old != pack_notify(parent_pid, child_pid) {
+        process_deferred_exit_pid(old);
     }
 }
 
@@ -1978,15 +2008,10 @@ pub(crate) fn process_deferred_exit_notify_cpu(cpu: usize) {
 
 #[inline]
 pub fn need_resched() -> bool {
-    // SAFETY: cpu_id is bounds-checked against MAX_CPUS before array access;
-    // NEED_RESCHED elements are AtomicBool, safe for concurrent reads.
-    {
-        let cpu_id = crate::arch::cpu_id() as u64 as usize;
-        if cpu_id >= MAX_CPUS {
-            return false;
-        }
-        NEED_RESCHED[cpu_id].load(core::sync::atomic::Ordering::Acquire)
-    }
+    // Form 2 (INV-PCPU-1): one `%gs:` load — the CPU number is never
+    // materialized, so no interrupt window can move the task between
+    // "read the number" and "read the flag" (the two-step family).
+    NEED_RESCHED.load() != 0
 }
 
 /// Voluntary preemption point (launcher perf gate round 3, 2026-10-20).
@@ -2062,20 +2087,16 @@ pub fn sched_can_stop_tick() -> bool {
 
 #[inline]
 pub fn set_need_resched() {
-    // The static is a plain Sync array of AtomicBool (unsafe-slim wave 5):
-    // only the current CPU writes its own entry.
-    let cpu_id = crate::arch::cpu_id() as u64 as usize;
-    if cpu_id < MAX_CPUS {
-        NEED_RESCHED[cpu_id].store(true, core::sync::atomic::Ordering::Release);
-    }
+    // Form 2 (INV-PCPU-1): one `%gs:` store against this CPU's word.
+    NEED_RESCHED.store(1);
 }
 
 #[inline]
 fn clear_need_resched() {
-    let cpu_id = crate::arch::cpu_id() as u64 as usize;
-    if cpu_id < MAX_CPUS {
-        NEED_RESCHED[cpu_id].store(false, core::sync::atomic::Ordering::Release);
-    }
+    // Form 2 (INV-PCPU-1): one `%gs:` store against this CPU's word —
+    // called from the pick path under the GRQ (IRQs off), where the old
+    // two-step was stable but needlessly slow.
+    NEED_RESCHED.store(0);
 }
 
 pub fn resched_curr() {
@@ -2098,8 +2119,22 @@ pub fn resched_cpu(cpu: usize) {
     // SAFETY: cpu is bounds-checked against MAX_CPUS; NEED_RESCHED[cpu] is AtomicBool.
     {
         if cpu < MAX_CPUS {
-            NEED_RESCHED[cpu].store(true, core::sync::atomic::Ordering::Release);
-            let this_cpu = crate::arch::cpu_id() as usize;
+            // Remote store (the reference's per_cpu(pcp, cpu) = 1): the
+            // TARGET CPU's word — this CPU has no business writing its own
+            // flag here.
+            NEED_RESCHED.store_of(cpu, 1);
+            // INV-PCPU-1 (form 1): `this` decides whether the IPI can be
+            // skipped (this == target means the tick on THIS cpu will
+            // observe the flag without one). A stale number here skips a
+            // resched IPI the migrated-from target genuinely needed —
+            // a lost wake. The pin holds the identity across the test;
+            // the IPI send itself runs outside it (APIC MMIO write).
+            let this_cpu = {
+                let p = crate::percpu::pin();
+                let c = p.cpu();
+                drop(p);
+                c
+            };
             // closegap: skip the IPI when the target is in its polling-idle
             // window — it observes NEED_RESCHED/nr_running itself within
             // tens of ns (the IPI + halt-exit costs ~2-5 us of KVM exit
@@ -2337,7 +2372,7 @@ pub fn ww_sched_snapshot() -> [u64; 10] {
         // values are diagnostic only).
         {
             if c < 2 {
-                out[3] |= (NEED_RESCHED[c].load(core::sync::atomic::Ordering::Acquire) as u64) << c;
+                out[3] |= (NEED_RESCHED.load_of(c) as u64) << c;
                 let cur = cpu_state(c).current;
                 let base = 4 + c * 3;
                 if !cur.is_null() {
@@ -2405,6 +2440,12 @@ pub fn ww_cfs_tie_mass_vr(vr: u64) -> u64 {
 // ==================== Per-CPU Accessors ====================
 
 /// Get per-CPU state for the current CPU.
+///
+/// INV-PCPU-1 context contract: callers must already be non-preemptible
+/// (hardirq — scheduler_tick — or GRQ-held). Preemptible callers use
+/// `crate::percpu::pin()` + `cpu_state(pin.cpu())` instead: the two-step
+/// read here is only sound where the task cannot be moved between the
+/// CPU-number read and the slot access.
 #[inline]
 fn this_cpu() -> &'static PerCpuState {
     // SAFETY: cpu_id is bounds-checked against MAX_CPUS; each CPU only reads its own slot.
@@ -2417,13 +2458,7 @@ fn this_cpu() -> &'static PerCpuState {
     }
 }
 
-/// Get per-CPU state for the current CPU (mutable).
-#[inline]
-fn this_cpu_mut() -> &'static mut PerCpuState {
-    // INV-SCE-10: this CPU mutates its own slot.
-    let cpu_id = crate::arch::cpu_id() as u64 as usize;
-    crate::sched::edges::per_cpu_mut(cpu_id)
-}
+
 
 /// Get per-CPU state for a specific CPU.
 #[inline]
@@ -3363,7 +3398,17 @@ pub fn schedule() {
 /// oops policy (before every arm), and the KERNPANIC re-entry park
 /// arms (x86_64 + riscv64 twins).
 pub fn terminal_release_grq_if_held() {
-    let cpu = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): a stale CPU number here reads the lock word
+    // as "held by ANOTHER cpu" and skips the release — the gw1/gw2
+    // wedge shape (CPUs piling behind a word the dying CPU owned). The
+    // pin holds the identity across the word read; the path is cold
+    // (death/park arms).
+    let cpu = {
+        let p = crate::percpu::pin();
+        let c = p.cpu();
+        drop(p);
+        c
+    };
     if !crate::sched::sched::grq_is_ready() {
         return;
     }
@@ -3666,6 +3711,24 @@ fn swapper_comm(cpu: usize) -> [u8; 16] {
 }
 
 fn __schedule() {
+    // INV-PCPU-1 (form 1): pin the CPU identity across the switch
+    // decision. The slot read below used to be the two-step family's
+    // worst member: read the CPU number, then — several statements
+    // (rcu_note_context_switch among them) later — index the per-CPU
+    // scheduler slot with it. In preemptible task context an interrupt
+    // between the two could park the task on another CPU (the global
+    // run queue resumes it there two times out of three) and `prev`
+    // became THAT CPU's running task: a task scheduling as another
+    // task, its sleep state written onto the other task, two tasks on
+    // one kernel stack. The pin disables preemption from before the
+    // number is read until the GRQ's irqsave lock below holds IRQs
+    // off — from there the identity is stable WITHOUT the pin, so the
+    // guard is dropped immediately after the acquire and NEVER spans
+    // the context switch (a preempt-count bracket dropped on another
+    // CPU than it was taken on is the stranded-bit family this file's
+    // booking discipline exists to avoid).
+    let sched_pin = crate::percpu::pin();
+    let cpu_id = sched_pin.cpu();
     // cctx probe (closegap lane): phase NS sums for the whole schedule
     // body. t0 at entry; the phases add below bracket guards, GRQ wait,
     // accounting, prev dequeue/requeue, pick, publish. Off = zero cost
@@ -3674,9 +3737,9 @@ fn __schedule() {
     crate::debug::cctx::bump(&crate::debug::cctx::SCH_N);
     // runq-strand lane: per-CPU schedule-entry count — the monopolist
     // census reads its per-burst delta (frozen = a CPU that stopped
-    // scheduling; the strand producer's signature).
+    // scheduling; the strand producer's signature). STAT verdict: with
+    // the pin alive the identity is exact anyway.
     {
-        let cpu_id = crate::arch::cpu_id() as u64 as usize;
         if cpu_id < MAX_CPUS {
             SCHED_CALLS[cpu_id].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
@@ -3685,8 +3748,6 @@ fn __schedule() {
 
     // Context switch is an RCU quiescent state.
     crate::sync::rcu::rcu_note_context_switch();
-
-    let cpu_id = crate::arch::cpu_id() as u64 as usize;
     // Reference __schedule(): prev = rq->curr. The per-CPU slot and the
     // hardware current (tp; on x86_64 the same storage) name one task
     // here: the slot is written by this CPU's own __schedule under the
@@ -3832,6 +3893,11 @@ fn __schedule() {
     sched_cs_stamp(cpu_id, 1);
     let mut grq_guard = grq().lock_irqsave_site(grq_site(GRQ_CALLER_SCHED, GRQ_STEP_TRY));
     sched_cs_stamp(cpu_id, 2);
+    // The GRQ is now held with IRQs off: this CPU cannot be left, so
+    // `cpu_id` stays valid for the whole switch decision without the
+    // pin — release it HERE, never let it span the context switch
+    // (see the entry comment).
+    drop(sched_pin);
     // grq-lock-1st (dfx-grq-wedge): the reproducible-wedge injection. The
     // cpu takes the GRQ and spins INSIDE the critical section — the
     // exact shape of the OH wedge (a holder that never releases, IRQs
@@ -4112,7 +4178,10 @@ fn __schedule() {
     // tp register moves at the switch; the slot is the bookkeeping view
     // of the same truth. The resume-hunt pairing write (the arch slot)
     // is gone with the retired storage.
-    this_cpu_mut().current = next;
+    // INV-PCPU-1: `cpu_id` is the pinned/GRQ-stable identity of THIS cpu
+    // (see __schedule's entry pin); the slot write below is the publish
+    // of the pick onto this CPU's own row.
+    crate::sched::edges::per_cpu_mut(cpu_id).current = next;
     if switching {
     }
     if !next.is_null() {
@@ -5789,7 +5858,7 @@ pub fn monopolist_census(now_j: u64) {
         let tjif = crate::interrupt::preempt::TICK_ENTRY_JIF[c].load(Relaxed);
         // SAFETY: NEED_RESCHED is an AtomicBool array sized MAX_CPUS;
         // static mut access is single-word atomic reads here.
-        let nrs = NEED_RESCHED[c].load(Acquire) as u8;
+        let nrs = NEED_RESCHED.load_of(c) as u8;
         let mode = if tcs & 3 == 3 { 'U' } else { 'K' };
         let stamp_age = now_j.saturating_sub(tjif);
         let _ = write!(
@@ -8018,10 +8087,16 @@ pub fn cpu_idle_loop() -> ! {
             schedule();
         }
 
-        // 2. Check if we're still running idle
+        // 2. Check if we're still running idle — INV-PCPU-1 (form 1):
+        // the idle loop runs in task context with preemption possible
+        // (the tick can preempt idle into schedule()), so the old
+        // two-step slot read could name another CPU's task and mislead
+        // the nohz idle-entry decision. Pin the identity across the
+        // read; nothing under it sleeps.
         let is_idle = {
-            let pcpu = this_cpu();
-            let curr = pcpu.current;
+            let p = crate::percpu::pin();
+            let curr = cpu_state(p.cpu()).current;
+            drop(p);
             !curr.is_null() && crate::sched::edges::task_shared(curr).pid() == 0
         };
 
