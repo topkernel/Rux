@@ -315,6 +315,21 @@ impl RawSpinlock {
         // an atomic RMW on every iteration, hammering the cacheline (and
         // the QEMU TCG atomic slow path) for the whole hold duration.
         loop {
+            // INV-PCPU-1 (form 1): the cmpxchg publishes lock + owner
+            // (held_word = this cpu's mark) together, but the CPU number
+            // inside held_word is a SECOND instruction after the read
+            // that produced it. With preemption still enabled a tick in
+            // that window could migrate the task, and the word would
+            // name a CPU the holder had already left — the
+            // HOLDER-MIGRATED panic unlock() detects (before that
+            // detector existed, a silent foreign unlock of someone
+            // else's section). Disable preemption across the read and
+            // the successful CAS: on success the disable IS the RT-plan
+            // R1 section bracket (the post-acquire bump below is
+            // skipped — unlock's sub pairs with exactly one add), on
+            // failure it is released so the spin/yield path below runs
+            // preemptible exactly as before.
+            crate::interrupt::preempt::preempt_disable();
             // Single cmpxchg publishes lock + owner together (see
             // `held_word`): the winner is self-describing in the word.
             if self
@@ -324,6 +339,7 @@ impl RawSpinlock {
             {
                 break;
             }
+            crate::interrupt::preempt::preempt_enable();
             while self.locked.load(Ordering::Relaxed) != 0 {
                 // Reference panic_smp_self_stop (kernel/panic.c): once
                 // some cpu panicked, spinners stop THEMSELVES instead of
@@ -373,9 +389,12 @@ impl RawSpinlock {
         // early-boot freeze when the hook went default-ON over the new
         // entity-embedded CFS timeline. The count is None-safe (early boot)
         // and nests (hardirq/softirq/grq chains each add their own).
-        crate::interrupt::preempt::preempt_count_add(
-            crate::interrupt::preempt::PREEMPT_OFFSET,
-        );
+        //
+        // INV-PCPU-1 note: that bump is ALREADY TAKEN — the winning CAS
+        // attempt above disables preemption before reading the CPU
+        // number and leaves it disabled on success (see the loop head);
+        // unlock's single sub pairs with it. Adding a second PREEMPT
+        // offset here would strand +1 on every lock after the first.
     }
 
     /// Print deadlock warning via SBI (works even with interrupts disabled).
@@ -837,16 +856,22 @@ impl RawSpinlock {
 
     #[inline]
     pub fn try_lock(&self) -> bool {
+        // INV-PCPU-1 (form 1): same shape as lock()'s winning attempt —
+        // the CPU number for held_word is read with preemption already
+        // disabled, so a tick cannot migrate the task between the read
+        // and the publishing CAS. On success the disable IS the RT-plan
+        // R1 bracket (no second add — unlock subs exactly once); on
+        // failure the count is restored.
+        crate::interrupt::preempt::preempt_disable();
         let ok = self
             .locked
             .compare_exchange(0, Self::held_word(), Ordering::Acquire, Ordering::Acquire)
             .is_ok();
         if ok {
             self.record_owner(crate::sync::edges::caller_return_address());
-            // RT-plan R1 completion: symmetric with lock()/unlock().
-            crate::interrupt::preempt::preempt_count_add(
-                crate::interrupt::preempt::PREEMPT_OFFSET,
-            );
+            // RT-plan R1 completion: held from the winning attempt above.
+        } else {
+            crate::interrupt::preempt::preempt_enable();
         }
         ok
     }

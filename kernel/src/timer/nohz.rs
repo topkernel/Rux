@@ -140,7 +140,17 @@ pub fn tick_nohz_dep_clear(bit: u32) {
 pub fn tick_nohz_dep_set_cpu(cpu: usize, bit: u32) {
     let ts = ts_of(cpu);
     let prev = ts.tick_dep_mask.fetch_or(bit, Ordering::AcqRel);
-    if prev == 0 && cpu == crate::arch::cpu_id() as usize {
+    // INV-PCPU-1 (form 1): the self-CPU test decides whether the kick
+    // can be skipped as local. A stale number skipped a self-kick (the
+    // dependency then waits for this CPU's next unrelated event) or
+    // self-kicked a remote caller's CPU. The pin holds the identity.
+    let is_self = {
+        let p = crate::percpu::pin();
+        let c = cpu == p.cpu();
+        drop(p);
+        c
+    };
+    if prev == 0 && is_self {
         tick_nohz_full_kick_cpu(cpu);
     }
 }
@@ -185,13 +195,28 @@ pub fn tick_nohz_full_kick_cpu(cpu: usize) {
     if !TICK_CPU_SCHED[cpu].tick_stopped.load(Ordering::Acquire) {
         return;
     }
-    if cpu != crate::arch::cpu_id() as usize {
+    // INV-PCPU-1 (form 1): same self-CPU test as tick_nohz_dep_set_cpu.
+    let is_self = {
+        let p = crate::percpu::pin();
+        let c = cpu == p.cpu();
+        drop(p);
+        c
+    };
+    if !is_self {
         crate::sched::sched::resched_cpu(cpu);
     }
 }
 
 fn tick_nohz_full_kick_stopped() {
-    let this = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): self-exclusion for the kick sweep — a stale
+    // number here re-kicked (or failed to skip) this CPU. See
+    // tick_nohz_dep_set_cpu.
+    let this = {
+        let p = crate::percpu::pin();
+        let c = p.cpu();
+        drop(p);
+        c
+    };
     for cpu in 0..crate::config::MAX_CPUS {
         if cpu != this && TICK_CPU_SCHED[cpu].tick_stopped.load(Ordering::Acquire) {
             crate::sched::sched::resched_cpu(cpu);
@@ -200,7 +225,14 @@ fn tick_nohz_full_kick_stopped() {
 }
 
 fn tick_nohz_full_kick_all() {
-    let this = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): self-exclusion for the kick sweep — see
+    // tick_nohz_full_kick_stopped.
+    let this = {
+        let p = crate::percpu::pin();
+        let c = p.cpu();
+        drop(p);
+        c
+    };
     for cpu in 0..crate::config::MAX_CPUS {
         if cpu != this {
             crate::sched::sched::resched_cpu(cpu);
@@ -463,8 +495,15 @@ pub fn tick_nohz_irq_exit() {
 /// void tick_nohz_idle_enter(void) — set inidle (state stamp; the stop
 /// decision runs in tick_nohz_irq_exit for both paths on this tree).
 pub fn tick_nohz_idle_enter() {
-    let cpu = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): the idle loop is task context — the tick can
+    // preempt it into schedule() between the CPU read and the ts row
+    // store, and the inidle stamp would land on the OLD CPU's row (that
+    // CPU's exit would then clear a stamp it never set, and this CPU's
+    // row keeps a stale inidle that misleads its next stop decision).
+    let p = crate::percpu::pin();
+    let cpu = p.cpu();
     ts_of(cpu).inidle.store(true, Ordering::Release);
+    drop(p);
     // ct_idle_enter(): from here to the matching exit the cpu is an
     // extended quiescent state for RCU (kernel/time/tick-sched.c
     // tick_nohz_idle_enter() -> ct_idle_enter()).
@@ -473,8 +512,11 @@ pub fn tick_nohz_idle_enter() {
 
 /// void tick_nohz_idle_exit(void) — clear inidle (state stamp).
 pub fn tick_nohz_idle_exit() {
-    let cpu = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): see tick_nohz_idle_enter.
+    let p = crate::percpu::pin();
+    let cpu = p.cpu();
     ts_of(cpu).inidle.store(false, Ordering::Release);
+    drop(p);
     // ct_idle_exit(): kernel code runs again — RCU watches this cpu
     // (kernel/time/tick-sched.c tick_nohz_idle_exit() -> ct_idle_exit()).
     crate::sync::rcu::ct_idle_exit();
@@ -494,7 +536,12 @@ fn grid_period() -> u64 {
 /// same way (and kicks a remote idle CPU via wake_up_nohz_cpu; a
 /// remote CPU here re-evaluates at its own next exit).
 pub fn tick_nohz_rearm_local() {
-    let cpu = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): the rearm decides THIS cpu's grid event — a
+    // stale number re-armed another CPU's timer row (its event fired
+    // spuriously, ours never did). See tick_nohz_idle_enter for the
+    // context shape (idle task, preemptible).
+    let p = crate::percpu::pin();
+    let cpu = p.cpu();
     let now = crate::drivers::timer::read_time();
     let grid = grid_period();
     let ts = ts_of(cpu);
@@ -510,4 +557,5 @@ pub fn tick_nohz_rearm_local() {
         let deadline = if hres < deadline { hres.max(now + 1) } else { deadline };
         crate::drivers::timer::set_timer(deadline);
     }
+    drop(p); // nothing in this body sleeps (timer programming only)
 }

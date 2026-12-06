@@ -1278,7 +1278,19 @@ pub(crate) fn do_execve_elf(
         // flush reaches this CPU's cached entries. context_switch sets
         // the bit on every OTHER load; exec is the one load site that
         // bypasses it.
-        new_addr_space.note_tlb_cpu(crate::arch::cpu_id() as usize);
+        // INV-PCPU-1 (form 1): exec runs in task context with interrupts
+        // enabled; the old two-step form could record the OLD cpu's
+        // number in the new mm's shootdown mask if a tick moved the task
+        // between the read and the mask store — a later munmap/COW
+        // flush would then IPI a cpu that no longer runs the mm and
+        // MISS the one that does: stale TLB entries for a mapping that
+        // just changed. The pin holds the identity across the mask
+        // store.
+        {
+            let p = crate::percpu::pin();
+            new_addr_space.note_tlb_cpu(p.cpu());
+            drop(p);
+        }
 
         // Switch to the NEW address space BEFORE dropping the old mm.
         // The old order (set_address_space → switch_mm) had an SMP window:
