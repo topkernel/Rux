@@ -52,6 +52,13 @@ pub const NETLINK_ROUTE: i32 = 0;
 /// blobs with NO nlmsghdr (Linux kobject_uevent wire format).
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 
+/// NETLINK_GENERIC (16) — the generic netlink family. The socket exists
+/// and answers the family controller; no subsystem registers a family
+/// yet, so a family lookup is ENOENT (NetworkManager opens two generic
+/// sockets before anything else and aborts when the protocol is
+/// unsupported).
+pub const NETLINK_GENERIC: i32 = 16;
+
 /// Socket types accepted for netlink
 pub const SOCK_RAW: i32 = 3;
 
@@ -72,6 +79,14 @@ const NLM_F_DUMP: u16 = 0x300; // ROOT | MATCH
 const NLMSG_MIN_TYPE: u16 = 0x10;
 /// Maximum interface-name size including the trailing NUL.
 const IFNAMSIZ: usize = 16;
+
+// generic netlink: the family controller
+/// Message type of the family controller (the first family, fixed id).
+const GENL_ID_CTRL: u16 = 0x10;
+/// sizeof(struct genlmsghdr): cmd, version, reserved.
+const GENL_HDRLEN: usize = 4;
+/// CTRL_CMD_GETFAMILY.
+const CTRL_CMD_GETFAMILY: u8 = 3;
 
 // rtnetlink message types
 const RTM_NEWLINK: u16 = 16;
@@ -663,6 +678,11 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
     // id) — see nlmsg_push.
     let portid = sock.portid.load(core::sync::atomic::Ordering::Relaxed);
 
+    if sock.protocol == NETLINK_GENERIC {
+        genl_exec(sock, msg_type, payload, flags, portid, seq, orig_hdr);
+        return;
+    }
+
     // netlink_rcv_skb runs no handler for a control message (type below
     // NLMSG_MIN_TYPE) or for a message without NLM_F_REQUEST; both still
     // get an ACK when they asked for one.
@@ -992,6 +1012,38 @@ fn netlink_exec(sock: &Arc<NetlinkSocket>, msg: &[u8]) {
         _ => {
             sock.push_response(build_error_msg(portid, seq, -95, orig_hdr)); // EOPNOTSUPP
         }
+    }
+}
+
+/// One request on a NETLINK_GENERIC socket (genl_rcv_msg).
+///
+/// Only the family controller answers. No family is registered, so a
+/// CTRL_CMD_GETFAMILY by name or by id gets the reference's ENOENT
+/// (ctrl_getfamily: `res == NULL → -ENOENT`) and a dump ends with an
+/// empty NLMSG_DONE. A command the controller does not carry is
+/// EOPNOTSUPP (genl_get_cmd miss), and so is any other message type.
+fn genl_exec(
+    sock: &Arc<NetlinkSocket>,
+    msg_type: u16,
+    payload: &[u8],
+    flags: u16,
+    portid: u32,
+    seq: u32,
+    orig_hdr: &[u8],
+) {
+    if msg_type != GENL_ID_CTRL || payload.len() < GENL_HDRLEN {
+        sock.push_response(build_error_msg(portid, seq, -95, orig_hdr)); // EOPNOTSUPP
+        return;
+    }
+    let cmd = payload[0];
+    if cmd != CTRL_CMD_GETFAMILY {
+        sock.push_response(build_error_msg(portid, seq, -95, orig_hdr)); // EOPNOTSUPP
+        return;
+    }
+    if flags & NLM_F_DUMP != 0 {
+        sock.push_response(build_done_msg(portid, seq));
+    } else {
+        sock.push_response(build_error_msg(portid, seq, -2, orig_hdr)); // ENOENT
     }
 }
 
@@ -1469,7 +1521,8 @@ pub fn netlink_socket_create(type_: i32, protocol: i32) -> Result<usize, i32> {
         SOCK_RAW | crate::net::socket::SOCK_DGRAM => {}
         _ => return Err(-94), // ESOCKTNOSUPPORT
     }
-    if protocol != NETLINK_ROUTE && protocol != NETLINK_KOBJECT_UEVENT {
+    if protocol != NETLINK_ROUTE && protocol != NETLINK_KOBJECT_UEVENT && protocol != NETLINK_GENERIC
+    {
         return Err(-93); // EPROTONOSUPPORT
     }
     let nonblock = (type_ & SOCK_NONBLOCK_FLAG) != 0;
