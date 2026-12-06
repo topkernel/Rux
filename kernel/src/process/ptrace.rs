@@ -11,8 +11,10 @@
 //!   read_target_user_mm)
 //! - PTRACE_POKETEXT / POKEDATA / POKEUSR
 //! - PTRACE_GETREGSET / SETREGSET (NT_PRSTATUS) and the legacy
-//!   GETREGS/SETREGS form (RISC-V user_regs_struct = 32 × u64, exactly the
-//!   first 32 words of PtRegs: pc, ra, sp, gp, tp, t0..t6, s0..s11, a0..a7)
+//!   GETREGS/SETREGS form. The register set is the one the tracer's ABI
+//!   defines: on x86_64 `struct user_regs_struct` (27 × u64: the 21 frame
+//!   words, fs_base, gs_base, ds, es, fs, gs); on riscv64 the first 32
+//!   words of PtRegs (pc, ra, sp, gp, tp, t0..t6, s0..s11, a0..a7).
 //! - PTRACE_CONT / PTRACE_SINGLESTEP. RISC-V has no hardware single-step:
 //!   SINGLESTEP displaces the instruction at the tracee's epc with a
 //!   temporary EBREAK and reports SIGTRAP from the trap handler, which
@@ -69,15 +71,40 @@ pub const PTRACE_SETREGSET: u32 = 0x4205;
 /// NT_PRSTATUS note type (elf.h).
 pub const NT_PRSTATUS: u32 = 1;
 
-/// RISC-V user_regs_struct size: 32 × u64 (pc, x1..x31).
+/// Size of the general-purpose register set a tracer sees.
+/// x86_64: the reference's `struct user_regs_struct`, 27 × u64 (the 21
+/// frame words r15..ss, then fs_base, gs_base, ds, es, fs, gs).
+/// riscv64 / aarch64: the first 32 words of the trap frame.
+#[cfg(feature = "x86_64")]
+pub const GREGSET_BYTES: usize = 27 * 8;
+#[cfg(not(feature = "x86_64"))]
 pub const GREGSET_BYTES: usize = 32 * 8;
 
 /// EBREAK instruction encoding (used by PTRACE_SINGLESTEP).
 pub const EBREAK_INSN: u64 = 0x0010_0073;
 
+/// The user area a tracer reads through PTRACE_PEEKUSR, in bytes. Its
+/// first GREGSET_BYTES are the register set. On x86_64 the reference's
+/// `struct user` (asm/user_64.h) goes on with the FP state and the
+/// segment fields to u_debugreg[8] at offset 848 and ends at 928: a
+/// read there answers 0 (no hardware breakpoint or watchpoint is set
+/// up through the debug registers), and a read past the end is EIO.
+#[cfg(feature = "x86_64")]
+pub const USER_SIZE: usize = 928;
+#[cfg(not(feature = "x86_64"))]
+pub const USER_SIZE: usize = GREGSET_BYTES;
+
+/// offsetof(struct user, u_debugreg[0]) on x86_64.
+#[cfg(feature = "x86_64")]
+const U_DEBUGREG: usize = 848;
+/// DR6 with no trap latched: the reference's DR6_RESERVED.
+#[cfg(feature = "x86_64")]
+const DR6_RESERVED: u64 = 0xffff_0ff0;
+
 const EPERM: i64 = 1;
 const ESRCH: i64 = 3;
 const EIO: i64 = 5;
+const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 
 // ==================== permission helpers ====================
@@ -535,18 +562,31 @@ fn dispatch_request(
             if !is_stopped {
                 return -ESRCH;
             }
-            if addr % 8 != 0 || addr as usize >= GREGSET_BYTES {
+            if addr % 8 != 0 || addr as usize >= USER_SIZE {
                 return -EIO;
             }
-            // Pinned + stopped; frame quiescent
-            // (INV-PROC-PTRACE-GREG-1/MEM-1).
-            let regs = crate::process::edges::borrow_task(target).pt_regs();
-            if regs.is_null() {
-                return -EIO;
+            let i = addr as usize;
+            let mut word = 0u64;
+            if i < GREGSET_BYTES {
+                // Pinned + stopped; frame quiescent
+                // (INV-PROC-PTRACE-GREG-1). The word is read from the register
+                // set as the tracer sees it: on x86_64 fs_base and gs_base are
+                // not in the trap frame.
+                let mut buf = [0u8; GREGSET_BYTES];
+                if !crate::process::edges::ptrace_read_gregset(target, &mut buf) {
+                    return -EIO;
+                }
+                word = u64::from_ne_bytes(buf[i..i + 8].try_into().unwrap());
             }
-            let word = crate::process::edges::ptrace_read_word(
-                regs as usize + addr as usize,
-            );
+            // x86_64, the rest of `struct user`: u_debugreg[6] (DR6) carries
+            // the reserved bits with no trap latched; the other debug
+            // registers read 0. A tracer reads DR6 after every single-step
+            // stop to tell a watchpoint hit from the step, and reports an
+            // error for the whole stop when the read fails.
+            #[cfg(feature = "x86_64")]
+            if i == U_DEBUGREG + 6 * 8 {
+                word = DR6_RESERVED;
+            }
             if data != 0 && access_ok(data as usize, 8) {
                 let _ = ua::write_user(data as usize, word);
             }
@@ -560,15 +600,18 @@ fn dispatch_request(
             if addr % 8 != 0 || addr as usize >= GREGSET_BYTES {
                 return -EIO;
             }
-            // Pinned + stopped; frame quiescent (INV-PROC-PTRACE-GREG-1).
-            let regs = crate::process::edges::borrow_task(target).pt_regs();
-            if regs.is_null() {
+            // Pinned + stopped; frame quiescent
+            // (INV-PROC-PTRACE-GREG-1). Read the set, replace the one word,
+            // write it back: the frame is never indexed past its own size.
+            let mut buf = [0u8; GREGSET_BYTES];
+            if !crate::process::edges::ptrace_read_gregset(target, &mut buf) {
                 return -EIO;
             }
-            crate::process::edges::ptrace_write_word(
-                regs as usize + addr as usize,
-                data,
-            );
+            let i = addr as usize;
+            buf[i..i + 8].copy_from_slice(&data.to_ne_bytes());
+            if !crate::process::edges::ptrace_write_gregset(target, &buf) {
+                return -EIO;
+            }
             crate::arch::cpu::isb();
             0
         }
@@ -578,40 +621,50 @@ fn dispatch_request(
                 return -ESRCH;
             }
             let mut buf = [0u8; GREGSET_BYTES];
-            // SAFETY: pinned + stopped.
-            if !crate::process::edges::ptrace_read_gregset(crate::process::edges::borrow_task(target).pt_regs(), &mut buf) {
+            // Pinned + stopped; frame quiescent (INV-PROC-PTRACE-GREG-1).
+            if !crate::process::edges::ptrace_read_gregset(target, &mut buf) {
                 return -EIO;
             }
             if request == PTRACE_GETREGS {
-                // data points at a 256-byte user_regs_struct.
+                // data points at a user_regs_struct of GREGSET_BYTES. An
+                // address the tracer cannot reach is EFAULT (the reference's
+                // copy_regset_to_user).
                 if data == 0 || !access_ok(data as usize, GREGSET_BYTES) {
-                    return -EINVAL;
+                    return -EFAULT;
                 }
                 // access_ok-validated; exception-table copy.
-                if ua::copy_out(data as usize, &buf[..GREGSET_BYTES]) != 0 {
+                if ua::copy_out(data as usize, &buf) != 0 {
                     return -EIO;
                 }
                 0
             } else {
                 // GETREGSET: addr = NT_* type (only NT_PRSTATUS here),
-                // data = struct iovec { base, len } in user memory.
+                // data = struct iovec { base, len } in user memory. The
+                // reference copies min(len, register set size) and reports
+                // the copied length.
                 if addr != NT_PRSTATUS as u64 {
-                    return -EINVAL;
+                    return -EIO;
                 }
+                // An unreadable iovec or buffer is EFAULT (the reference's
+                // copy_iovec_from_user / copyout_to_user).
                 if data == 0 || !access_ok(data as usize, 16) {
-                    return -EINVAL;
+                    return -EFAULT;
                 }
                 // Validated iovec reads via read_user.
                 let base = ua::read_user::<u64>(data as usize).unwrap_or(0);
                 let len = ua::read_user::<u64>(data as usize + 8).unwrap_or(0);
-                if base == 0 || len == 0 || !access_ok(base as usize, GREGSET_BYTES) {
-                    return -EINVAL;
-                }
-                if ua::copy_out(base as usize, &buf[..GREGSET_BYTES]) != 0 {
+                if base == 0 || len == 0 {
                     return -EIO;
                 }
-                // Report the actual copied length (256).
-                let _ = ua::write_user(data as usize + 8, GREGSET_BYTES as u64);
+                let n = (len as usize).min(GREGSET_BYTES);
+                if !access_ok(base as usize, n) {
+                    return -EFAULT;
+                }
+                // access_ok-validated; exception-table copy.
+                if ua::copy_out(base as usize, &buf[..n]) != 0 {
+                    return -EIO;
+                }
+                let _ = ua::write_user(data as usize + 8, n as u64);
                 0
             }
         }
@@ -621,47 +674,47 @@ fn dispatch_request(
                 return -ESRCH;
             }
             let mut buf = [0u8; GREGSET_BYTES];
+            // An unreadable source is EFAULT (the reference's
+            // copy_regset_from_user).
             let (src, len) = if request == PTRACE_SETREGS {
                 if data == 0 || !access_ok(data as usize, GREGSET_BYTES) {
-                    return -EINVAL;
+                    return -EFAULT;
                 }
                 (data, GREGSET_BYTES as u64)
             } else {
                 if addr != NT_PRSTATUS as u64 {
-                    return -EINVAL;
+                    return -EIO;
                 }
                 if data == 0 || !access_ok(data as usize, 16) {
-                    return -EINVAL;
+                    return -EFAULT;
                 }
                 // Validated iovec reads via read_user.
                 let base = ua::read_user::<u64>(data as usize).unwrap_or(0);
                 let len = ua::read_user::<u64>(data as usize + 8).unwrap_or(0);
                 if base == 0 || len == 0 {
-                    return -EINVAL;
+                    return -EIO;
                 }
                 (base, len)
             };
             let n = (len as usize).min(GREGSET_BYTES);
             if !access_ok(src as usize, n) {
-                return -EINVAL;
+                return -EFAULT;
             }
             // access_ok-validated; exception-table copy.
             if ua::copy_in(&mut buf[..n], src as usize) != 0 {
                 return -EIO;
             }
-            if !crate::process::edges::ptrace_write_gregset(
-                crate::process::edges::borrow_task(target).pt_regs(),
-                &buf[..n],
-            ) {
+            if !crate::process::edges::ptrace_write_gregset(target, &buf[..n]) {
                 return -EIO;
             }
             0
         }
 
         PTRACE_GETSIGINFO => {
-            // data points at a 128-byte siginfo_t.
+            // data points at a 128-byte siginfo_t. An address the tracer
+            // cannot reach is EFAULT (the reference's copy_siginfo_to_user).
             if data == 0 || !access_ok(data as usize, core::mem::size_of::<SigInfo>()) {
-                return -EINVAL;
+                return -EFAULT;
             }
             // SAFETY: lock-protected field read.
             let info = crate::process::edges::borrow_task(target).ptrace_siginfo();
@@ -682,8 +735,10 @@ fn dispatch_request(
         }
 
         PTRACE_SETSIGINFO => {
+            // An address the tracer cannot reach is EFAULT (the
+            // reference's copy_siginfo_from_user).
             if data == 0 || !access_ok(data as usize, core::mem::size_of::<SigInfo>()) {
-                return -EINVAL;
+                return -EFAULT;
             }
             // Validated read into a local zeroed siginfo (copy_in_t
             // owns the typed user read).

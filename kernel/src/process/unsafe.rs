@@ -1161,41 +1161,156 @@ pub fn ptrace_flush_icache(addr: u64) {
     }
 }
 
-/// Copy the tracee's gregset (32 u64 GP words) out of its saved trap
+/// Copy the tracee's general-purpose register set — in the layout a tracer
+/// reads it (the reference's `user_regs_struct`) — out of its saved trap
 /// frame.
 ///
-/// INV-PROC-PTRACE-GREG-1: `regs` is the pinned-and-stopped target's
-/// live trap frame (quiescent while stopped); the first 256 bytes are
-/// the 32 general-purpose words (the user_regs_struct layout).
+/// INV-PROC-PTRACE-GREG-1: `task` is the pinned-and-stopped target; its trap
+/// frame (`task.pt_regs()`) is quiescent while it is stopped.
+/// - riscv64 and aarch64: the first 32 words of the frame are the
+///   general-purpose words (256 bytes), copied as they are.
+/// - x86_64: the frame's 21 words come first, in the same order as the
+///   reference's `user_regs_struct`; they are followed by the task's FS and
+///   GS base and by zero for ds, es, fs and gs, which 64-bit user code does
+///   not use.
 #[inline]
-pub fn ptrace_read_gregset(regs: *mut crate::arch::pt_regs::PtRegs, out: &mut [u8]) -> bool {
+pub fn ptrace_read_gregset(task: *mut crate::process::task::Task, out: &mut [u8]) -> bool {
+    // SAFETY: INV-PROC-PTRACE-GREG-1 — `task` is the pinned target; reading
+    // its frame pointer while it is stopped.
+    let regs = unsafe { (*task).pt_regs() };
     if regs.is_null() {
         return false;
     }
-    // SAFETY: INV-PROC-PTRACE-GREG-1 — quiescent frame, fixed 256-byte
-    // head copy.
-    unsafe {
-        core::ptr::copy_nonoverlapping(regs as *const u8, out.as_mut_ptr(), 256);
+    #[cfg(feature = "x86_64")]
+    {
+        use crate::process::ptrace::GREGSET_BYTES;
+        let frame_bytes = core::mem::size_of::<crate::arch::pt_regs::PtRegs>();
+        if out.len() < GREGSET_BYTES {
+            return false;
+        }
+        // SAFETY: INV-PROC-PTRACE-GREG-1 — quiescent frame; exactly the
+        // frame's own bytes are read, and `out` was checked to be at least
+        // GREGSET_BYTES long.
+        unsafe {
+            core::ptr::copy_nonoverlapping(regs as *const u8, out.as_mut_ptr(), frame_bytes);
+            core::ptr::write_bytes(out.as_mut_ptr().add(frame_bytes), 0, GREGSET_BYTES - frame_bytes);
+        }
+        // SAFETY: INV-PROC-PTRACE-GREG-1 — the pinned target's own thread
+        // state, read while it is stopped.
+        let (fs_base, gs_base) = unsafe {
+            let th = (*task).thread();
+            (th.fs_base, th.gs_base)
+        };
+        out[168..176].copy_from_slice(&fs_base.to_ne_bytes());
+        out[176..184].copy_from_slice(&gs_base.to_ne_bytes());
+        true
     }
-    true
+    #[cfg(not(feature = "x86_64"))]
+    {
+        if out.len() < 256 {
+            return false;
+        }
+        // SAFETY: INV-PROC-PTRACE-GREG-1 — quiescent frame, fixed 256-byte
+        // head copy; `out` was checked to be at least 256 bytes long.
+        unsafe {
+            core::ptr::copy_nonoverlapping(regs as *const u8, out.as_mut_ptr(), 256);
+        }
+        true
+    }
 }
 
 /// Write the gregset back into the tracee's trap frame.
 ///
-/// INV-PROC-PTRACE-GREG-1 (write arm): only GP words written; the
-/// target is pinned and stopped.
+/// INV-PROC-PTRACE-GREG-1 (write arm): the target is pinned and stopped;
+/// at most the first `from.len()` bytes (8-aligned, never more than the
+/// register set) are written, so a tracer that sets one word through a
+/// shorter buffer leaves the rest alone.
+/// x86_64: the segment selectors are returned to through iretq as given, so
+/// a code or stack selector other than the user ones the frame carries is
+/// refused (the caller reports EIO and the frame stays as it was); the
+/// direction flag is cleared like the reference's enforce_valid_regs().
 #[inline]
-pub fn ptrace_write_gregset(regs: *mut crate::arch::pt_regs::PtRegs, from: &[u8]) -> bool {
+pub fn ptrace_write_gregset(task: *mut crate::process::task::Task, from: &[u8]) -> bool {
+    // SAFETY: INV-PROC-PTRACE-GREG-1 — `task` is the pinned target; reading
+    // its frame pointer while it is stopped.
+    let regs = unsafe { (*task).pt_regs() };
     if regs.is_null() {
         return false;
     }
-    let n = from.len().min(256);
-    // SAFETY: INV-PROC-PTRACE-GREG-1 — quiescent frame, GP-word head
-    // write.
-    unsafe {
-        core::ptr::copy_nonoverlapping(from.as_ptr(), regs as *mut u8, n);
+    #[cfg(feature = "x86_64")]
+    {
+        use crate::arch::x86_64::pt_regs::{EFLAGS_DF, USER_CS, USER_SS};
+        use crate::process::ptrace::GREGSET_BYTES;
+        const FRAME_BYTES: usize = core::mem::size_of::<crate::arch::pt_regs::PtRegs>();
+        let frame_bytes = FRAME_BYTES;
+        let n = from.len().min(GREGSET_BYTES);
+        if n < 8 || n % 8 != 0 {
+            return false;
+        }
+        type Frame = crate::arch::pt_regs::PtRegs;
+        let (off_cs, off_flags, off_ss) = (
+            core::mem::offset_of!(Frame, cs),
+            core::mem::offset_of!(Frame, rflags),
+            core::mem::offset_of!(Frame, ss),
+        );
+        let word = |off: usize| -> u64 {
+            u64::from_ne_bytes(from[off..off + 8].try_into().unwrap())
+        };
+        if n > off_cs && word(off_cs) & 0xffff != USER_CS {
+            return false;
+        }
+        if n > off_ss && word(off_ss) & 0xffff != USER_SS {
+            return false;
+        }
+        let mut tmp = [0u8; FRAME_BYTES];
+        let m = n.min(frame_bytes);
+        // SAFETY: INV-PROC-PTRACE-GREG-1 — quiescent frame; the frame is
+        // read into a copy of its own size, so words the tracer did not
+        // send keep their value.
+        unsafe {
+            core::ptr::copy_nonoverlapping(regs as *const u8, tmp.as_mut_ptr(), frame_bytes);
+        }
+        tmp[..m].copy_from_slice(&from[..m]);
+        if m > off_cs {
+            let cs = word(off_cs) & 0xffff;
+            tmp[off_cs..off_cs + 8].copy_from_slice(&cs.to_ne_bytes());
+        }
+        if m > off_ss {
+            let ss = word(off_ss) & 0xffff;
+            tmp[off_ss..off_ss + 8].copy_from_slice(&ss.to_ne_bytes());
+        }
+        if m > off_flags {
+            let flags = u64::from_ne_bytes(tmp[off_flags..off_flags + 8].try_into().unwrap());
+            tmp[off_flags..off_flags + 8].copy_from_slice(&(flags & !EFLAGS_DF).to_ne_bytes());
+        }
+        // SAFETY: INV-PROC-PTRACE-GREG-1 — quiescent frame; exactly the
+        // frame's own bytes are written, from the checked copy.
+        unsafe {
+            core::ptr::copy_nonoverlapping(tmp.as_ptr(), regs as *mut u8, frame_bytes);
+        }
+        // SAFETY: INV-PROC-PTRACE-GREG-1 — the pinned target's own thread
+        // state, written while it is stopped.
+        unsafe {
+            let th = (*task).thread_mut();
+            if n > 176 {
+                th.fs_base = word(168);
+            }
+            if n > 184 {
+                th.gs_base = word(176);
+            }
+        }
+        true
     }
-    true
+    #[cfg(not(feature = "x86_64"))]
+    {
+        let n = from.len().min(256);
+        // SAFETY: INV-PROC-PTRACE-GREG-1 — quiescent frame, GP-word head
+        // write of at most 256 bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(from.as_ptr(), regs as *mut u8, n);
+        }
+        true
+    }
 }
 
 /// Zeroed `SigInfo` for the SETSIGINFO read-in path.

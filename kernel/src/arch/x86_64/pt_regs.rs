@@ -78,6 +78,15 @@ pub const PT_REGS_SIZE: usize = 0xa8;
 // Static assertion: ensure PtRegs size is correct
 const _: () = assert!(core::mem::size_of::<PtRegs>() == PT_REGS_SIZE);
 
+/// Segment selectors a user frame carries (__USER_CS / __USER_DS in the GDT
+/// this port sets up).
+pub const USER_CS: u64 = 0x33;
+pub const USER_SS: u64 = 0x2b;
+
+/// Direction flag in rflags (the reference's X86_EFLAGS_DF): cleared when a
+/// tracer writes the register set, so string instructions still go forward.
+pub const EFLAGS_DF: u64 = 1 << 10;
+
 impl PtRegs {
     /// Create new empty PtRegs
     pub const fn new() -> Self {
@@ -104,8 +113,8 @@ impl PtRegs {
     /// Mark this frame as returning to user mode (CPL 3 segments).
     #[inline]
     pub fn mark_user_frame(&mut self) {
-        self.cs = 0x33; // __USER_CS
-        self.ss = 0x2b; // __USER_DS
+        self.cs = USER_CS;
+        self.ss = USER_SS;
     }
 
     /// Mark this frame as a kernel-mode frame (CPL 0 segments).
