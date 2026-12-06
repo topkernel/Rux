@@ -12221,6 +12221,67 @@ pub mod x86_64 {
             p
         }
 
+        // INV-ARCH-SMP-28 (2026-12-06): same rule for the preempt count.
+
+        /// This CPU's preempt count: one `%gs:`-relative load — the
+        /// reference's `raw_cpu_read_4(pcpu_hot.preempt_count)`.
+        #[inline]
+        pub fn this_cpu_preempt_count_read() -> i32  {
+
+            // SAFETY: a load from this CPU's own per-CPU area through the GS
+            // segment; nothing else is read or written.
+            let v: i32;
+            {
+                unsafe {
+                core::arch::asm!(
+                    "mov {v:e}, dword ptr gs:[{off}]",
+                    v = out(reg) v,
+                    off = const crate::arch::x86_64::smp::PC_PREEMPT_COUNT,
+                    options(nostack, preserves_flags)
+                );
+                }
+            }
+            v
+        }
+
+        /// Add `val` to this CPU's preempt count: one `lock addl` — the
+        /// reference's `raw_cpu_add_4(pcpu_hot.preempt_count, val)`.
+        #[inline]
+        pub fn this_cpu_preempt_count_add(val: i32)  {
+
+            // SAFETY: a locked read-modify-write of this CPU's own preempt
+            // count through the GS segment; no other state is touched.
+            {
+                unsafe {
+                core::arch::asm!(
+                    "lock add dword ptr gs:[{off}], {val:e}",
+                    val = in(reg) val,
+                    off = const crate::arch::x86_64::smp::PC_PREEMPT_COUNT,
+                    options(nostack, preserves_flags)
+                );
+                }
+            }
+        }
+
+        /// Overwrite this CPU's preempt count: one `%gs:`-relative store —
+        /// the reference's `preempt_count_set`.
+        #[inline]
+        pub fn this_cpu_preempt_count_store(v: i32)  {
+
+            // SAFETY: a store to this CPU's own preempt count through the GS
+            // segment; no other state is touched.
+            {
+                unsafe {
+                core::arch::asm!(
+                    "mov dword ptr gs:[{off}], {v:e}",
+                    v = in(reg) v,
+                    off = const crate::arch::x86_64::smp::PC_PREEMPT_COUNT,
+                    options(nostack, preserves_flags)
+                );
+                }
+            }
+        }
+
         // INV-ARCH-SMP-25 (collected 2026-11-27 from x86_64/smp.rs): verbatim body; callers use the safe
         // wrapper at the original path — obligations unchanged.
 

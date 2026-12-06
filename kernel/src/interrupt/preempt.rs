@@ -111,6 +111,7 @@ pub static TICK_ENTRY_JIF: [core::sync::atomic::AtomicU64;
 
 /// One CPU's preempt_count word (64-byte row: two CPUs' hot guard ops
 /// must not share a cache line).
+#[cfg(not(feature = "x86_64"))]
 #[repr(C, align(64))]
 pub struct PreemptWord {
     cnt: core::sync::atomic::AtomicI32,
@@ -121,6 +122,16 @@ pub struct PreemptWord {
 /// reference construction (you can only be preempted when your word is
 /// 0, and hardirq/softirq nesting is strictly per-CPU); remote READS
 /// are legal diagnostics — go through [`cpu_preempt_count`].
+///
+/// x86_64 has no such array: the word is a field of the per-CPU area
+/// (`arch::x86_64::smp::PerCpu::preempt_count`) and every access from
+/// the running CPU is ONE `%gs:`-relative instruction. Indexing an array
+/// by a CPU number read in an earlier instruction is not atomic against
+/// preemption — an interrupt between the two instructions can resume the
+/// task on another CPU, and the second instruction then hits the OLD
+/// CPU's word (an `in_interrupt()` that contradicts the count printed on
+/// the same panic line; a repair that zeroes another CPU's live count).
+#[cfg(not(feature = "x86_64"))]
 pub static PREEMPT_WORDS: [PreemptWord; crate::config::MAX_CPUS] = [const {
     PreemptWord {
         cnt: core::sync::atomic::AtomicI32::new(0),
@@ -130,6 +141,7 @@ pub static PREEMPT_WORDS: [PreemptWord; crate::config::MAX_CPUS] = [const {
 
 /// This CPU's word (None when the cpu id is out of range — the same
 /// survive-and-taint stance the per-CPU banks take).
+#[cfg(not(feature = "x86_64"))]
 #[inline]
 fn this_word() -> Option<&'static PreemptWord> {
     let id = crate::arch::cpu_id() as usize;
@@ -150,12 +162,22 @@ fn this_word() -> Option<&'static PreemptWord> {
 /// not a heal: nothing reads this count for scheduling on a parked
 /// cpu (it never re-enters the scheduler).
 pub fn reset_this_cpu_count() {
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::x86_64::smp::preempt_count_store(0);
+    }
+    #[cfg(not(feature = "x86_64"))]
     if let Some(w) = this_word() {
         w.cnt.store(0, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
 pub fn cpu_preempt_count(cpu: usize) -> i32 {
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::x86_64::smp::preempt_count_of(cpu)
+    }
+    #[cfg(not(feature = "x86_64"))]
     if cpu < crate::config::MAX_CPUS {
         PREEMPT_WORDS[cpu].cnt.load(core::sync::atomic::Ordering::Relaxed)
     } else {
@@ -166,6 +188,11 @@ pub fn cpu_preempt_count(cpu: usize) -> i32 {
 /// Read current task's preempt_count
 #[inline]
 pub fn preempt_count() -> i32 {
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::x86_64::smp::preempt_count_read()
+    }
+    #[cfg(not(feature = "x86_64"))]
     match this_word() {
         Some(w) => w.cnt.load(core::sync::atomic::Ordering::Relaxed),
         None => 0,
@@ -253,6 +280,11 @@ pub fn preempt_count_add(val: i32) {
     // — the release-side sub lands on the same word even if a switch
     // changed task identity inside the bracket (the per-task add/drop
     // split family is structurally impossible here).
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::x86_64::smp::preempt_count_add(val);
+    }
+    #[cfg(not(feature = "x86_64"))]
     if let Some(w) = this_word() {
         w.cnt.fetch_add(val, core::sync::atomic::Ordering::Release);
     }
@@ -266,9 +298,7 @@ pub fn preempt_count_add_at(
     val: i32,
     _loc: &'static core::panic::Location<'static>,
 ) {
-    if let Some(w) = this_word() {
-        w.cnt.fetch_add(val, core::sync::atomic::Ordering::Release);
-    }
+    preempt_count_add(val);
 }
 
 /// Subtract value from current task's preempt_count
@@ -302,6 +332,22 @@ pub fn preempt_count_sub2_at(
     loc: &'static core::panic::Location<'static>,
     site: usize,
 ) {
+    // x86_64: the count is one `%gs:`-addressed word in the per-CPU area
+    // (INV-ARCH-SMP-28). Read, refuse, then one `lock addl` of `-val`.
+    // From `val <= cur` on, the count is nonzero, so no preemption can
+    // move this task before the add — the pair lands on one CPU's word.
+    #[cfg(feature = "x86_64")]
+    {
+        let cur = crate::arch::x86_64::smp::preempt_count_read();
+        if val > cur {
+            let pid = crate::sched::get_current_pid();
+            crate::process::task::preempt_underflow_report(pid, cur, val, loc, site);
+            return;
+        }
+        crate::arch::x86_64::smp::preempt_count_add(-val);
+    }
+    #[cfg(not(feature = "x86_64"))]
+    {
     let Some(w) = this_word() else {
         return;
     };
@@ -317,6 +363,7 @@ pub fn preempt_count_sub2_at(
         let pid = crate::sched::get_current_pid();
         crate::process::task::preempt_underflow_report(pid, prev, val, loc, site);
     }
+    }
 }
 
 /// preempt_count_set(PREEMPT_ENABLED) for this CPU: zero the count word.
@@ -327,6 +374,11 @@ pub fn preempt_count_sub2_at(
 /// bug to fix at its producer.
 #[inline]
 pub fn preempt_count_repair() {
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::x86_64::smp::preempt_count_store(0);
+    }
+    #[cfg(not(feature = "x86_64"))]
     if let Some(w) = this_word() {
         w.cnt.store(0, core::sync::atomic::Ordering::Release);
     }

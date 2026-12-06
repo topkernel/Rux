@@ -54,7 +54,7 @@
 // (named INV-contracted operations); this file is compiler-enforced safe.
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::cpu::{rdmsr, wrmsr};
 use crate::config::MAX_CPUS;
@@ -73,6 +73,10 @@ pub const PC_CPU_NUMBER: usize = 0x00;
 pub const PC_LAPIC_ID: usize = 0x04;
 pub const PC_TSS_RSP0: usize = 0x08;
 pub const PC_SYSCALL_SCRATCH: usize = 0x10;
+/// Offset of this CPU's preempt count — the reference's
+/// `pcpu_hot.preempt_count`. interrupt/preempt.rs reaches it with single
+/// `%gs:`-relative instructions (`this_cpu` in that file).
+pub const PC_PREEMPT_COUNT: usize = 0x18;
 pub const PC_KERNEL_STACK_TOP: usize = 0x20;
 pub const PC_CPU_ONLINE: usize = 0x28;
 pub const PC_STARTED: usize = 0x2C;
@@ -168,10 +172,18 @@ pub struct PerCpu {
     pub syscall_scratch: AtomicU64,
 
     // --- line 0 (cont.): CPU-private ---
-    /// Padding at the offset of the arch identity slot D-38 retired:
-    /// the layout is asm-pinned (`kernel_stack_top` must stay at
-    /// PC_KERNEL_STACK_TOP).
-    _pad_retired_slot: [u32; 2],
+    /// This CPU's preempt count — the reference's
+    /// `pcpu_hot.preempt_count`. Every access from this CPU is ONE
+    /// `%gs:`-relative instruction (interrupt/preempt.rs): the previous
+    /// two-step form (read the CPU number, index a per-CPU array with
+    /// it) let an interrupt between the two instructions preempt the
+    /// task to another CPU, and the second instruction then hit the OLD
+    /// CPU's word — an `in_interrupt()` that disagreed with the count
+    /// printed on the same panic line, and a repair that zeroed another
+    /// CPU's live count.
+    pub preempt_count: AtomicI32,
+    /// Keeps `kernel_stack_top` at its asm-pinned offset.
+    _pad_preempt_count: u32,
     /// Kernel stack top for TSS.rsp0 (private)
     pub kernel_stack_top: AtomicU64,
 
@@ -211,7 +223,8 @@ impl PerCpu {
             lapic_id: AtomicU32::new(u32::MAX),
             tss_rsp0: AtomicU64::new(0),
             syscall_scratch: AtomicU64::new(0),
-            _pad_retired_slot: [0; 2],
+            preempt_count: AtomicI32::new(0),
+            _pad_preempt_count: 0,
             kernel_stack_top: AtomicU64::new(0),
             cpu_online: AtomicU32::new(0),
             started: AtomicU32::new(0),
@@ -250,6 +263,7 @@ pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, cpu_number) == PC
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, lapic_id) == PC_LAPIC_ID);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, tss_rsp0) == PC_TSS_RSP0);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, syscall_scratch) == PC_SYSCALL_SCRATCH);
+pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, preempt_count) == PC_PREEMPT_COUNT);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_stack_top) == PC_KERNEL_STACK_TOP);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, cpu_online) == PC_CPU_ONLINE);
 pub(crate) const _: () = assert!(core::mem::offset_of!(PerCpu, started) == PC_STARTED);
@@ -407,6 +421,36 @@ pub fn current_task_ptr() -> u64 {
 #[inline]
 pub(crate) fn per_cpu_slot(cpu: usize) -> *mut PerCpuState {
     PER_CPU[cpu.min(MAX_CPUS - 1)].sched.get()
+}
+
+/// This CPU's preempt count (the reference's
+/// `raw_cpu_read_4(pcpu_hot.preempt_count)`): one `%gs:`-relative load.
+#[inline]
+pub fn preempt_count_read() -> i32 {
+    crate::arch::arch_floor::x86_64::smp::this_cpu_preempt_count_read()
+}
+
+/// Add `val` to this CPU's preempt count (the reference's
+/// `raw_cpu_add_4(pcpu_hot.preempt_count, val)`): one `lock addl`.
+#[inline]
+pub fn preempt_count_add(val: i32) {
+    crate::arch::arch_floor::x86_64::smp::this_cpu_preempt_count_add(val)
+}
+
+/// Overwrite this CPU's preempt count (the reference's
+/// `preempt_count_set`): one `%gs:`-relative store.
+#[inline]
+pub fn preempt_count_store(v: i32) {
+    crate::arch::arch_floor::x86_64::smp::this_cpu_preempt_count_store(v)
+}
+
+/// CPU `cpu`'s preempt count (a remote CPU's sample; Relaxed).
+pub fn preempt_count_of(cpu: usize) -> i32 {
+    if cpu < MAX_CPUS {
+        PER_CPU[cpu].preempt_count.load(Ordering::Relaxed)
+    } else {
+        0
+    }
 }
 
 /// Read ANOTHER CPU's current-task identity (diagnostic; cross-CPU reads

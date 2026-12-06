@@ -243,6 +243,16 @@ pub fn task_ownership_qword(t: *const Task) -> u64 {
 //   IRQs off under the GRQ, so no same-CPU identity consumer executes
 //   in the window; cross-CPU reads accept mid-flight values (INV-SCE-10
 //   read side).
+//
+//   The same rule covers the preempt count (INV-ARCH-SMP-27/28 in the
+//   arch floor): it is a word of the per-CPU area and every access from
+//   the running CPU is one `%gs:`-relative instruction. Any OTHER
+//   per-CPU access that names a CPU in one instruction and uses the
+//   number in another is only correct where preemption is impossible
+//   (interrupts off, or the preempt count nonzero); in preemptible
+//   context it must be made one instruction or wrapped in
+//   preempt_disable — the reference's `this_cpu_ptr()` / `get_cpu()`
+//   rule.
 // - riscv64/aarch64: the hardware tp register (TPIDR_EL1 on aarch64) —
 //   written by the switch asm / bring-up, never by heal paths. The
 //   `set_current_task_ptr_at` stubs there are documented no-ops.
