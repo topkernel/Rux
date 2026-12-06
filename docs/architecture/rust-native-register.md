@@ -1362,3 +1362,69 @@ direct load of a pinned-.bss field (same cost class; the Tier-1/2
 gate measures the whole path). The trap-entry SCRIBBLE2-GUARD reads
 the same storage. No new locks; the heal writers keep their GRQ
 discipline.
+
+## X. The CPU pin: ownership bounds the preemption-disabled window (percpu-audit lane, 2026-12-06, evidence-backed)
+
+**Engineering, not translation.** The reference's `local_lock` /
+`get_cpu()`..`put_cpu()` is a PAIR the caller must bracket by hand:
+`put_cpu()` can be forgotten on an early return, `preempt_disable()`
+can leak a count across a sleep, and nothing in C connects the CPU
+number to the section that made it valid — the compiler cannot stop
+`smp_processor_id()` from being captured before `preempt_disable()`
+and used after it (the two-step bug class that resumed a preempted
+task on another CPU 67.7% of the time and then indexed the OLD CPU's
+array). Rux's `kernel/src/percpu/` makes the bracket a TYPE:
+`percpu::pin()` disables preemption and reads the CPU number AFTER
+that; the guard is `!Send` (the pinned identity cannot cross threads)
+and `#[must_use]`; `CpuPin::elem(&ARR)` hands out THIS CPU's array
+element tied to the guard's lifetime — a borrowed element cannot
+escape the window it is valid in, because the borrow cannot outlive
+the guard. An early return drops the guard and restores the count:
+the leak shape that needed review in C is unrepresentable here. The
+second form (`CpuWord<OFF>` tokens) is the reference's
+`this_cpu_read/write/or/and/xchg` on a per-CPU word, but the offset
+is the TYPE parameter and the storage offset is `offset_of!`-asserted
+in the same file that declares the field — a layout drift is a
+compile error, not a boot-time mystery.
+
+**Mechanism.** INV-PCPU-1..4 (docs/architecture/percpu.md): the pin
+holds preemption from before the CPU-number read until the Drop
+(INV-PCPU-2); nesting is harmless; a pin never spans a sleep
+(INV-PCPU-3) or a context switch (the `__schedule` entry pin drops at
+the GRQ acquire — a bracket dropped on another CPU's count word is
+the stranded-bit family). The form-2 words (NEED_RESCHED +0x60,
+SOFTIRQ_PENDING +0x64, RCU_DYNTICKS +0x68) sit beside the preempt
+count (+0x18) and the scheduler slot (+0x48); remote access is
+`load_of`/`store_of` (`per_cpu(pcp, cpu)`). The conversions are
+aggregated — one interface, converted call sites, no per-site locks:
+sched (`__schedule`'s `prev` resolution, the pick publish,
+defer_exit_notify, grq_held_here, terminal_release), softirq (raise /
+drain entry/exit booking / ksoftirqd wake), tasklet schedule edges,
+RCU dynticks + idle transitions, x86 IPI self-exclusion reads, nohz
+idle/self tests, raw spinlock's held-word CAS (the disable IS the
+RT-plan R1 section bracket), and exec's mm shootdown-mask record.
+
+**Measured evidence.**
+- The bug the pin closes, measured on the OLD shape: an interrupt
+  between the two instructions resumed the task on another CPU in
+  37592 of 55520 switch-ins (67.7%, one traced boot); the
+  current/preempt-count half of the class panicked every Ubuntu boot
+  within 7-50 s before INV-ARCH-SMP-27/28 (the ledger's per-CPU round).
+- The lost-update proof (kernel/src/tests/percpu_pins.rs): four
+  kthreads x 4000 NON-atomic read-modify-writes each on their pinned
+  bank row — the sum is exact only if the pin excludes every other
+  task on the row for the whole RMW; green in the suite.
+- The gate (scripts/percpu_gate.py): 63 detected two-step sites, all
+  covered by 118 context-verdict allowlist rows; `--baseline` proves
+  the allowlist only shrinks.
+- Gate numbers for this round (builds, suites, boots, pbench A/B vs
+  origin/main 59d14090d): in the safety-and-performance ledger's
+  per-CPU round entry (same change).
+
+**Cost.** The pin adds two preempt-count ops (x86_64: one
+`lock addl %gs:0x18` + one `lock subl`) and one `%gs:0` load per
+pin on the converted paths; the form-2 words replace the two-step
+array access with one instruction (a net instruction-count WIN on
+NEED_RESCHED/SOFTIRQ_PENDING/RCU_DYNTICKS sites). The pbench A/B in
+the ledger entry measures the whole effect; scheduling and allocator
+rows must stay in the ±20% band.

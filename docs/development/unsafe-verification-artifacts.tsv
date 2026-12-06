@@ -2590,3 +2590,12 @@ f62f27d0445b	kernel/src/arch/unsafe.rs	this_cpu_preempt_count_add	12255	asm	INV:
 4133c569ebb3	kernel/src/arch/unsafe.rs	this_cpu_preempt_count_store	12274	asm	INV:INV-ARCH-SMP-28
 666b1985429d	kernel/src/sched/unsafe.rs	per_cpu_shared	1066		INV:INV-SCE-10
 af8c88c91a19	kernel/src/sched/unsafe.rs	per_cpu_mut	1085		INV:INV-SCE-10
+86794352f45e	kernel/src/percpu/unsafe.rs	elem_raw	36	ptr-ops	INV:INV-PCPU-E1
+345c516673f3	kernel/src/arch/unsafe.rs	this_cpu_word_load	12246	asm	INV:INV-PCPU-4
+3235f14e3c2f	kernel/src/arch/unsafe.rs	this_cpu_word_store	12285	asm	INV:INV-PCPU-4
+e4e71a982618	kernel/src/arch/unsafe.rs	this_cpu_word_or	12357	asm	INV:INV-PCPU-4
+8810f9c725d9	kernel/src/arch/unsafe.rs	this_cpu_word_and	12376	asm	INV:INV-PCPU-4
+50cd3c920475	kernel/src/arch/unsafe.rs	this_cpu_word_xchg	12396	asm	INV:INV-PCPU-4
+90e68056d1e1	kernel/src/arch/unsafe.rs	this_cpu_word_fetch_add	12417	asm	INV:INV-PCPU-4
+df96afeef5ba	kernel/src/arch/unsafe.rs	per_cpu_word	12444	asm,ptr-ops	INV:INV-PCPU-4
+640d900d3010	kernel/src/arch/unsafe.rs	per_cpu_word_store	12465	asm,ptr-ops	INV:INV-PCPU-4

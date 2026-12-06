@@ -334,8 +334,18 @@ Rules:
     had exactly that shape; a task read another CPU's `current` and
     the preempt count, which produced the SCHEDULE-ATOMIC and
     NSLPARK-DEAD-TIMER panics and a sleep state written onto the
-    wrong task (0a4edb48d, 62fd124da). The remaining per-CPU arrays
-    are listed in the ledger entry of that round.
+    wrong task (0a4edb48d, 62fd124da).
+
+    The aggregated interface (INV-PCPU-1, docs/architecture/percpu.md):
+    use `crate::percpu::pin()` / `pin_irqsave()` + `CpuPin::elem(&ARR)`
+    (the reference's local_lock / get_cpu as a scoped guard), or a
+    `percpu::CpuWord` token for the words the whole machine touches
+    (one `%gs:` instruction per access on x86_64). `scripts/
+    percpu_gate.py` fails when a captured `cpu_id()` indexes a per-CPU
+    array outside its allowlist of context-verdict rows; the allowlist
+    may only shrink. A pin must not span a context switch (the count
+    bracket would split across two CPUs' words — `__schedule` drops
+    its pin at the GRQ acquire) and must not be held across a sleep.
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
@@ -367,7 +377,11 @@ Review for:
       constant per-core registers (`mpidr_el1`, `cntfrq_el0`) keep it.
 - [ ] Any per-CPU access in preemptible context that reads the CPU
       number in one instruction and uses it in another, without
-      `preempt_disable()` around both?
+      preemption disabled around both? Prefer the interface:
+      `percpu::pin()`/`pin_irqsave()` + `CpuPin::elem()`, or a
+      `CpuWord` token (INV-PCPU-1). Does `scripts/percpu_gate.py`
+      stay clean, and does a new allowlist row carry its context
+      verdict?
 
 ## 4. Scheduler and task lifecycle
 
