@@ -210,6 +210,23 @@ Rules:
    the same 16 KiB stack fits both; at opt-level 0 the dispatch frame
    alone measured 21 KiB, which is why unoptimized kernel builds are
    not used.)
+13. No statement sits behind an unconditional `return`, `continue` or
+   `break` in the same block. The compiler drops such a statement
+   silently: the `unreachable_code` lint fires only on an expression
+   that follows a `!`-typed operand, not on the statements of the block.
+   Incident: the 2026-11-27 removal of an `unsafe` block from
+   `fs::file::gather_append_user` (the writev(2) gather helper) closed
+   the `if !copied_ok` arm one brace too late and left the length
+   commit behind that arm's `return false`. The gathered Vec stayed
+   empty for nine days: writev(2) on unix datagram and sequenced-packet
+   sockets returned 0 and sent nothing, and every hilog record of the
+   OH guest was lost (libhilog writes each record as one writev).
+   Found by single-stepping one writev in the running guest (three
+   iovecs copied at offset 0, the length word never written). The
+   helper takes the copy-in as a closure now, so the commit is pinned by
+   a kernel-context test (`kernel/src/tests/gather_append.rs`). A
+   mechanical brace edit is reviewed as text: read the edited block
+   after the edit, not the diff alone.
 
 Review for:
 - [ ] New unsafe? Right file, per-statement granularity, INV comment
@@ -230,6 +247,9 @@ Review for:
 - [ ] Any array or by-value structure of a few hundred bytes or more on
       the stack of a task, interrupt or softirq path? Was
       `scripts/gate_stack_frames.py` run on the release build?
+- [ ] After any brace-level edit (a block added, removed or re-indented):
+      does any statement of the edited block now follow an
+      unconditional return, continue or break?
 
 ## 3. Concurrency and lock discipline
 

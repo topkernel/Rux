@@ -426,6 +426,10 @@ pub mod ext4_dir_times;
 #[cfg(feature = "unit-test")]
 pub mod unix_abstract_dgram;
 
+// ===== writev(2) gather append =====
+#[cfg(feature = "unit-test")]
+pub mod gather_append;
+
 // ===== getdents64 listing cache (F4 route-4) =====
 #[cfg(feature = "unit-test")]
 pub mod getdents_cache;
@@ -914,6 +918,11 @@ pub fn run_all_tests() {
     // unix datagram sendto to an abstract address (tests/unix_abstract_dgram.rs):
     // the reply path to an autobound sender.
     unix_abstract_dgram::test_unix_abstract_dgram();
+
+    // writev(2) gather append (tests/gather_append.rs): the length
+    // commit that makes a gathered datagram visible to the send path.
+    gather_append::test_gather_append();
+    gather_append::test_gather_append_record();
 
     // VMA vm_ops open/close accounting and the DRM GEM mapping-reference
     // protocol built on it (tests/vma_vmops.rs, INV-VMA-5).

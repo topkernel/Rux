@@ -3040,3 +3040,64 @@ quiet host before treating as a regression (the known-flaky rule).
 3. The trace ring's per-CPU reserve/commit keeps its STAT verdict
    (concurrent pushes are slot-exact via head.fetch_add; a stale cpu
    only mislabels the record's cpu field).
+
+## Unreachable-statement round (2026-12-06): the writev(2) gather
+## commit restored, nine days of silently dropped log records
+## (irqstack lane)
+
+**The defect (safe code, logic class).** `fs::file::gather_append_user`,
+the helper that gathers one writev(2) vector into the single record a
+datagram socket sends, never committed the length of its Vec. The
+2026-11-27 removal of the function's `unsafe` block closed the
+`if !copied_ok` arm one brace too late, which left the length commit
+inside that arm behind its unconditional `return false`. The compiler
+drops a statement behind a return without a diagnostic (the
+`unreachable_code` lint covers only an expression after a `!`-typed
+operand), so the commit disappeared from the binary.
+
+**Consequence.** Every append left the gathered Vec empty; `sys_writev`
+took its empty-vector exit and returned 0; nothing was sent. libhilog
+writes each log record as one writev(header, tag, content) on a
+connected datagram socket and treats a non-negative result as success,
+so the OH guest lost every log line from 2026-11-27 on, with no error
+anywhere.
+
+**Evidence.**
+- Guest probe on the OH image, kernel 44aeca85b: on one connected
+  SOCK_DGRAM socket, `writev(iov[3])` returned 0 with errno 0 and
+  `write("plain\n")` returned 6.
+- One writev single-stepped in the running guest through the gdbstub
+  (the kgdb stand-in): the three user copies landed at buffer offset 0,
+  0 and 0, the Vec length word read 0 before and after, the function
+  returned 0 in 2064 instructions.
+- Host reproduction of the function as written (40 lines, two nightly
+  compilers, 1.100.0 of 2026-08-20 and 1.101.0 of 2026-10-05): no
+  store to the Vec length; with the corrected brace layout the store is
+  emitted.
+- System-wide syscall trace of the OH guest (0.3 s, uptime 467 s):
+  zero unix-domain log sends; the hilogd reader thread parked in
+  `recvfrom(…, 2, MSG_PEEK)` from boot on with its receive queue never
+  allocated.
+
+**The fix.** The commit is reachable again and the helper takes the
+copy-in as a closure (`gather_append_with`), so the commit, the offset
+of each append behind the earlier ones, and the nothing-appended fault
+contract run in the kernel test context, which has no user mappings.
+`gather_append_user` is a three-line wrapper over the user copy.
+
+**Pinned by.** `kernel/src/tests/gather_append.rs` (14 asserts): first
+append commits, three appends concatenate in order to one 18-byte
+record, a failed append leaves the Vec unchanged, an append after a
+fault lands at the committed length, a zero-length append adds nothing.
+
+**Tree sweep for the class.** A lexical scan for a statement that
+follows an unconditional return, continue or break in the same block
+lists 33 sites under `kernel/src`; 1 was functional (this one), the
+rest are deliberate `0 // unreachable` tails after `do_exit`, an
+unconditional `return` inside a `#[cfg]` pair, and multi-line `panic!`
+arguments.
+
+**Honest gap.** The scan is a worktree script, not a gate: nothing in
+`make verify` rejects a statement behind an unconditional return, and
+the compiler stays silent about it. The review checklist carries the
+rule (coding standards, section 2, item 13) until a gate is added.

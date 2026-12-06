@@ -1781,27 +1781,49 @@ pub fn alloc_staging_buf(n: usize) -> alloc::vec::Vec<u8> {
     crate::fs::edges::vec_set_len_uninit(n)
 }
 
-/// Append `len` bytes from user address `src_user` to `dst`, one copy,
-/// no zero-fill of the appended window (perf-ipc: the writev gather used
-/// to resize(+0) — a memset of every iovec — before copy_in overwrote
-/// it). Returns false on a faulting user range or a failed reservation
-/// with NOTHING appended (the uncopied tail is discarded unexposed).
-pub fn gather_append_user(dst: &mut alloc::vec::Vec<u8>, src_user: usize, len: usize) -> bool {
+/// Append `len` bytes to the end of `dst`, filled by `fill` into the
+/// reserved window in one pass, with no zero-fill of the appended
+/// window (perf-ipc: the writev gather used to resize(+0), a memset of
+/// every iovec, before copy_in overwrote it). Returns false when the
+/// reservation fails or `fill` reports a fault, with NOTHING appended
+/// (the uncopied tail is discarded unexposed).
+///
+/// The length commit at the end is what makes the append visible to the
+/// caller. It was unreachable code from 2026-11-27 to 2026-12-06: the
+/// removal of the old `unsafe` block folded the commit into the body of
+/// the `if !copied_ok { return false; ... }` arm, and the compiler drops
+/// a statement behind an unconditional return without any diagnostic.
+/// Every append then left `dst` empty: writev(2) on a unix datagram
+/// socket returned 0 and sent nothing, and since libhilog writes each
+/// log record as one writev(header, tag, content), the OH guest lost
+/// every log line. Pinned by tests/gather_append.rs.
+pub(crate) fn gather_append_with(
+    dst: &mut alloc::vec::Vec<u8>,
+    len: usize,
+    fill: impl FnOnce(&mut [u8]) -> bool,
+) -> bool {
     let start = dst.len();
     if dst.try_reserve_exact(len).is_err() {
         return false;
     }
-    // SAFETY: capacity covers start..start+len; copy_from_user fills all
-    // of it or we return without exposing the bytes (set_len runs only
-    // on the fully-copied path).
-        let window = crate::fs::edges::kernel_slice_mut_at(dst.as_mut_ptr(), start, len);
-        let copied_ok =
-            crate::fs::edges::copy_from_user_bytes_at(window, src_user as *const u8, 0) == 0;
-        if !copied_ok {
-            return false;
-        crate::fs::edges::vec_set_len(&mut dst, start + len);
+    // INV-FS-KVIEW-1: the reservation covers start..start+len; `fill`
+    // writes the whole window or reports a fault, and the commit below
+    // exposes the bytes only on the fully-copied path.
+    let window = crate::fs::edges::kernel_slice_mut_at(dst.as_mut_ptr(), start, len);
+    if !fill(window) {
+        return false;
     }
+    crate::fs::edges::vec_set_len(dst, start + len);
     true
+}
+
+/// Append `len` bytes from user address `src_user` to `dst` (the
+/// gather-with-copy-in used by writev(2) on datagram sockets): false on
+/// a faulting user range or a failed reservation, nothing appended.
+pub fn gather_append_user(dst: &mut alloc::vec::Vec<u8>, src_user: usize, len: usize) -> bool {
+    gather_append_with(dst, len, |window| {
+        crate::fs::edges::copy_from_user_bytes_at(window, src_user as *const u8, 0) == 0
+    })
 }
 
 pub fn get_file_fd(fd: usize) -> Option<Arc<File>> {
