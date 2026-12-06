@@ -1523,11 +1523,23 @@ fn gp_wait(timeout: Option<u64>, cond: &dyn Fn() -> bool) {
     let deadline = timeout.map(|t| jiffies().wrapping_add(t));
     // The one-shot that ends a timed wait. Rux has no schedule_timeout();
     // a jiffy wake timer aimed at the sleeping kthread is the kernel's
-    // standing idiom for timed sleeps (nanosleep, khungtaskd).
+    // standing idiom for timed sleeps (nanosleep, khungtaskd). It is
+    // armed INSIDE the loop, after prepare_to_wait has written the
+    // sleeping state and queued the entry — schedule_timeout()'s ordering:
+    // a timer that fires at once then still wakes this kthread, because
+    // it is already asleep as far as the wake path is concerned.
+    //
+    // The old form armed the timer once at entry and re-armed it only
+    // after a wake, both while the kthread was still running: a timer
+    // that fired in that stretch (an already-due re-arm is collected by
+    // the next sweep on any cpu) had its wake dropped as a state
+    // mismatch, nothing re-armed it, and the bounded wait parked with no
+    // wake source at all (2026-12-06, the second park: the grace-period
+    // kthread asleep in the forced-quiescent-state wait with no timer).
     let mut timer = 0u64;
-    if let Some(d) = deadline {
-        timer = crate::timer::add_timer_wakeup(d, pid);
-    }
+    // Set when the wake-timer pool is full: the wait below is polled
+    // instead, so it stays bounded.
+    let mut untimed = false;
     loop {
         rs().gp_wq.prepare_to_wait(task, true, true);
         let mut done = cond();
@@ -1544,6 +1556,20 @@ fn gp_wait(timeout: Option<u64>, cond: &dyn Fn() -> bool) {
             crate::sched::dequeue_task(&*current);
             break;
         }
+        if let Some(d) = deadline {
+            // Arm, or re-arm a timer an earlier wake has consumed.
+            if timer == 0 || !crate::timer::timer_pending(timer) {
+                timer = crate::timer::add_timer_wakeup(d, pid);
+                if timer == 0 {
+                    // The wake-timer pool is full. A bounded wait must
+                    // not turn into an unbounded park: leave the wait
+                    // queue and poll to the deadline instead.
+                    untimed = true;
+                    rs().gp_wq.finish_wait(task);
+                    break;
+                }
+            }
+        }
         crate::arch::cpu::restore_irq(true);
         crate::sched::schedule();
         // Woken (or a stray wake): off the queue, loop and re-check.
@@ -1555,14 +1581,24 @@ fn gp_wait(timeout: Option<u64>, cond: &dyn Fn() -> bool) {
             if time_after(jiffies(), d) {
                 break;
             }
-            // The wake timer was consumed by an earlier wake: re-arm it.
-            if timer != 0 && !crate::timer::timer_pending(timer) {
-                timer = crate::timer::add_timer_wakeup(d, pid);
-            }
         }
     }
     if timer != 0 {
         crate::timer::del_timer(timer);
+    }
+    if untimed {
+        // No wake timer could be armed: yield until the condition or the
+        // deadline. Bounded by the timeout (one to three jiffies per
+        // wait), and only reached when the pool is exhausted.
+        while !cond() {
+            if let Some(d) = deadline {
+                if time_after(jiffies(), d) {
+                    break;
+                }
+            }
+            crate::arch::cpu::restore_irq(true);
+            crate::sched::yield_cpu();
+        }
     }
 }
 
