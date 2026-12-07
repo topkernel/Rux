@@ -21,13 +21,17 @@
 //! explicit "not supported" line instead of silently doing nothing —
 //! a silent no-op would read as "the kernel has no such problem".
 
+// (INV-SYSRQ-1: the sysrq diagnostic family — task words/stacks
+// read through TaskBorrow/pins held across the print (the same
+// short-borrow contract as INV-TASKREF-1); diagnostics only.)
+#![forbid(unsafe_code)]
 use crate::errno;
 
 /// Execute one sysrq command. `cmd` is the command character.
 fn run_command(cmd: u8) {
     match cmd {
         // Restart the machine immediately.
-        b'b' => crate::syscall::process::force_reboot(),
+        b'b' => crate::process::reboot::force_reboot(),
         // Force a crash (a dump is created if crash dumping is configured).
         b'c' => {
             crate::println!("sysrq: crashing the kernel on request");
@@ -68,16 +72,16 @@ fn run_command(cmd: u8) {
             if let Ok(text) = core::str::from_utf8(&info) {
                 crate::println!("{}", text);
             }
-            crate::dfx::memwatch::dump_mem();
+            crate::debug::memwatch::dump_mem();
         }
         // Make real-time tasks nice-able.
         b'n' => {
             crate::println!("sysrq: making RT tasks nice-able is not supported");
         }
         // Power the system off.
-        b'o' => crate::syscall::process::force_power_off(),
+        b'o' => crate::process::reboot::force_power_off(),
         // Write the current registers and flags to the console.
-        b'p' => crate::dfx::backtrace::dump_regs_inline(),
+        b'p' => crate::debug::backtrace::dump_regs_inline(),
         // Display the armed per-CPU high-resolution timer lists.
         b'q' => {
             crate::println!("sysrq: hrtimer lists are not supported");
@@ -95,7 +99,20 @@ fn run_command(cmd: u8) {
             }
         }
         // Write the current task list and task information to the console.
-        b't' => crate::dfx::taskdump::dump_all_tasks("sysrq"),
+        b't' => crate::debug::taskdump::dump_all_tasks("sysrq"),
+        // reference sysrq 'l' — show a backtrace of all active CPUs
+        // (NMI delivery exists only on x86_64 here, same as hardlockup)
+        #[cfg(feature = "x86_64")]
+        b'l' => {
+            let me = crate::arch::cpu_id() as usize;
+            let mut m = 0u64;
+            for c in 0..crate::config::MAX_CPUS.min(64) {
+                if c != me && crate::arch::smp::cpu_started(c) {
+                    m |= 1u64 << c;
+                }
+            }
+            crate::debug::nmi_backtrace::trigger_cpumask_backtrace(m);
+        }
         // Remount all mounted filesystems read-only.
         b'u' => {
             crate::println!("sysrq: remounting read-only is not supported");
@@ -106,8 +123,17 @@ fn run_command(cmd: u8) {
         }
         // Display tasks stuck in uninterruptible/blocked state.
         b'w' => dump_blocked_tasks(),
+        // Dump the ftrace buffer (the reference's sysrq-ftrace-dump:
+        // "z — Dump the ftrace buffer"; kernel/trace/trace.c
+        // sysrq_ftrace_dump -> ftrace_dump(DUMP_ALL) prints the ring
+        // through the console — flood is the point: this is how a hung
+        // machine shows its last function-call tail).
+        b'z' => {
+            crate::println!("sysrq: dumping the ftrace buffer");
+            crate::println!("{}", crate::trace::render_trace());
+        }
         // Architecture-specific (xmon / PMU registers / TLB dump).
-        b'x' | b'y' | b'z' => {
+        b'x' | b'y' => {
             crate::println!("sysrq: command '{}' is architecture-specific", cmd as char);
         }
         // Set the console log level (0-9).
@@ -129,7 +155,7 @@ fn signal_all_except_init(sig: i32) {
     let mut sent = 0u32;
     crate::process::pid_hash::pid_hash_for_each_task(|task| {
         // SAFETY: the pid-hash walk hands out live task pointers.
-        let pid = unsafe { (*task).pid() };
+        let pid =  (*task).pid() ;
         if pid > 1 {
             let _ = crate::signal::send_signal(pid, sig);
             sent += 1;
@@ -146,7 +172,7 @@ fn signal_all_except_init(sig: i32) {
 fn dump_all_cpu_stacks() {
     // The calling CPU's own backtrace, symbolized (Linux's 'l' prints
     // a backtrace per CPU; the other CPUs' stacks are scanned below).
-    crate::dfx::backtrace::dump_stack();
+    crate::debug::backtrace::dump_stack();
     let currents = crate::sched::sched::grq_diag_cpu_currents();
     for (cpu, (pid, is_idle, task)) in currents.iter().enumerate() {
         if task.is_null() {
@@ -154,7 +180,7 @@ fn dump_all_cpu_stacks() {
             continue;
         }
         // SAFETY: per-CPU current task pointer, read-only diagnostics.
-        let t: &crate::process::task::Task = unsafe { &**task };
+        let t: &crate::process::task::Task = crate::process::edges::borrow_task(*task);
         crate::println!(
             "CPU{}: pid={} state={:#x} on_cpu={} idle={}",
             cpu,
@@ -198,7 +224,7 @@ fn print_task_stack_words(task: &crate::process::task::Task) {
     let mut shown = 0;
     for k in 0..80 {
         // SAFETY: diagnostic read within the task's own kernel stack.
-        let v = unsafe { core::ptr::read_volatile(base.add(k)) };
+        let v = crate::fs::edges::volatile_read_at(base, k);
         if v >= lo && v < hi && (v & 1) == 0 {
             crate::println!("    {:#x}", v);
             shown += 1;
@@ -217,7 +243,7 @@ fn dump_blocked_tasks() {
     let mut count = 0u32;
     crate::process::pid_hash::pid_hash_for_each_task(|task| {
         // SAFETY: the pid-hash walk hands out live task pointers.
-        let t: &crate::process::task::Task = unsafe { &*task };
+        let t: &crate::process::task::Task =  &*task ;
         let state = t.state().bits();
         // TASK_UNINTERRUPTIBLE / TASK_KILLABLE / TASK_NOLOAD: the states
         // a task can sit in while blocked on I/O.
@@ -259,6 +285,61 @@ fn print_help() {
     crate::println!("sysrq: _cmd    - run several commands in sequence");
 }
 
+// ============================================================================
+// /proc/sys/kernel/sysrq — the mask (the reference's __sysrq_enabled).
+//
+// Reference semantics (Documentation/admin-guide/sysrq.rst):
+//   0  = disable every SysRq function;
+//   1  = enable all functions (the mainline default,
+//        CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE = 1);
+//   >1 = a per-function-class bitmask (include/linux/sysrq.h):
+//        0x0002 loglevel, 0x0004 keyboard (SAK/unraw), 0x0008 dumps
+//        (tasks/regs/mem/timers/locks/backtraces), 0x0010 sync,
+//        0x0020 remount-ro, 0x0040 signalling (e/i/f), 0x0080
+//        boot/poweroff, 0x0100 nice-RT.
+// A masked-off operation prints the reference's "SysRq: This sysrq
+// operation is disabled." line. Unlisted keys fall to the help text
+// without a mask check (the reference's table lookup fails first).
+static SYSRQ_MASK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// Read-back for the sysctl.
+pub fn mask_value() -> u32 {
+    SYSRQ_MASK.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sysctl write side: the raw mask (0/1/bitmask, no range validation —
+/// the reference proc handler is an unconstrained int and 1 keeps its
+/// "all" meaning on read-back).
+pub fn set_mask_value(v: u32) {
+    SYSRQ_MASK.store(v, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Does the current mask allow the operation class `bit`?
+#[inline]
+fn sysrq_allows(bit: u32) -> bool {
+    let v = mask_value();
+    v == 1 || (v != 0 && v & bit != 0)
+}
+
+/// The per-command enable_mask, the upstream sysrq_key_table values
+/// (include/linux/sysrq.h SYSRQ_ENABLE_*). `None` for keys with no
+/// upstream table entry (they print help, ungated).
+fn enable_mask(cmd: u8) -> Option<u32> {
+    match cmd {
+        b'0'..=b'9' => Some(0x0002),                 // SYSRQ_ENABLE_LOG
+        b'r' | b'k' => Some(0x0004),                 // SYSRQ_ENABLE_KEYBOARD
+        b'c' | b'd' | b'l' | b'm' | b'p' | b'q' | b't' | b'w' | b'x' | b'y' | b'z' => {
+            Some(0x0008)                             // SYSRQ_ENABLE_DUMP
+        }
+        b's' => Some(0x0010),                        // SYSRQ_ENABLE_SYNC
+        b'u' => Some(0x0020),                        // SYSRQ_ENABLE_REMOUNT
+        b'e' | b'f' | b'i' => Some(0x0040),          // SYSRQ_ENABLE_SIGNAL
+        b'b' | b'o' => Some(0x0080),                 // SYSRQ_ENABLE_BOOT
+        b'n' => Some(0x0100),                        // SYSRQ_ENABLE_RTNICE
+        _ => None,
+    }
+}
+
 /// Write handler for `/proc/sysrq-trigger`.
 pub fn write_trigger(buf: &[u8]) -> i32 {
     let text = match core::str::from_utf8(buf) {
@@ -275,11 +356,23 @@ pub fn write_trigger(buf: &[u8]) -> i32 {
         // Several commands in sequence: the underscore prefix is Linux's
         // way of saying "every following character is a command".
         for cmd in rest.bytes() {
-            run_command(cmd);
+            gated_run(cmd);
         }
     } else {
         // Otherwise only the first character is handled.
-        run_command(text.as_bytes()[0]);
+        gated_run(text.as_bytes()[0]);
     }
     buf.len() as i32
+}
+
+/// One command with the kernel.sysrq mask check (the reference's
+/// __handle_sysrq check_mask step: a table entry whose enable_mask the
+/// mask does not cover prints the disabled line instead of running).
+fn gated_run(cmd: u8) {
+    match enable_mask(cmd) {
+        Some(bit) if !sysrq_allows(bit) => {
+            crate::println!("SysRq: This sysrq operation is disabled.");
+        }
+        _ => run_command(cmd),
+    }
 }

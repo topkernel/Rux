@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """lostwake_boot.py — boot the x86_64 Rux kernel with the lostwake probe
 as init on a tiny private ext4 image, under KVM SMP, and grade the run.
 
 Rig (mirrors scripts/test/run-oh.sh flags):
-    qemu-system-x86_64 -M q35 -accel kvm -cpu max -m 1G -smp 8
+    qemu-system-x86_64 -M q35 -accel kvm -cpu max -m 8G -smp 8
     -snapshot + file.locking=off, serial to a log file.
 
 Verdict:
@@ -84,7 +87,7 @@ def main():
     accel = args.accel
     if accel == "kvm" and not os.path.exists("/dev/kvm"):
         print("NOTE: /dev/kvm missing, falling back to tcg", file=sys.stderr)
-        accel = "tcg,thread=multi"
+        accel = "kvm"
     accel_arg = f"-accel {accel}" if accel else "-accel kvm"
 
     append = (f"root=/dev/vda rw init=/test/lostwake console=ttyS0 "

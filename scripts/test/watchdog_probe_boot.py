@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """watchdog_probe_boot.py — boot the Rux x86_64 kernel with the
 /dev/watchdog + stat-shape probe as init and report the verdict.
 
@@ -14,7 +17,7 @@ device ioctl round-trip (init_watchdog.c sequence).
   timeout                       -> rc 3
 
 Usage:
-  ./watchdog_probe_boot.py [--timeout 120] [--smp 1] [--mem 1G]
+  ./watchdog_probe_boot.py [--timeout 120] [--smp 8] [--mem 1G]
 """
 import argparse
 import os
@@ -88,7 +91,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/watchdog_probe console=ttyS0"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+           "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", args.mem, "-smp", str(args.smp),
            "-display", "none",
            "-serial", "file:" + serial,

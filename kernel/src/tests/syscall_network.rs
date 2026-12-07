@@ -355,7 +355,6 @@ fn test_sys_sockopt() {
 
     // TCP options
     const TCP_NODELAY: i32 = 1;
-    const TCP_CORK: i32 = 3;
 
     if TCP_NODELAY == 1 {
         test_pass("sys_setsockopt TCP options");

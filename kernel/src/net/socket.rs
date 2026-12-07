@@ -4,6 +4,7 @@
 //!
 //! Socket Abstraction Layer
 
+#![forbid(unsafe_code)]
 use alloc::sync::Arc;
 use alloc::collections::VecDeque;
 use crate::sync::spinlock::Spinlock;
@@ -89,6 +90,14 @@ pub struct SocketOptions {
     /// recvmsg carries no credentials cmsg — Linux netlinkRecvmsg attaches
     /// {0,0,0} creds for kernel-originated messages when the option is on).
     pub passcred: bool,
+    /// IP_PKTINFO: attach an IP_PKTINFO cmsg (struct in_pktinfo) to every
+    /// received IPv4 datagram — names the datagram's destination address
+    /// and interface (systemd-resolved's DNS stub reads it to learn which
+    /// of its addresses a query was sent to).
+    pub ip_pktinfo: bool,
+    /// IP_RECVTTL: attach an IP_TTL cmsg (int) with every received IPv4
+    /// datagram — the TTL of the packet as delivered.
+    pub ip_recvttl: bool,
 }
 
 impl SocketOptions {
@@ -112,6 +121,8 @@ impl SocketOptions {
             mcast_groups: [0u32; 4],
             mcast_group_count: 0,
             passcred: false,
+            ip_pktinfo: false,
+            ip_recvttl: false,
         }
     }
 }
@@ -135,6 +146,7 @@ pub enum SocketType {
 
 /// Socket address
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SockAddrIn {
     pub sin_family: u16,
     pub sin_port: u16,
@@ -148,11 +160,7 @@ impl SockAddrIn {
         if data.len() < 16 {
             return None;
         }
-        // SAFETY: data is at least 16 bytes (size_of::<SockAddrIn>), and the
-        // pointer is valid for that duration since it comes from a slice reference.
-        unsafe {
-            Some(&*(data.as_ptr() as *const SockAddrIn))
-        }
+        crate::net::buffer::hdr_view::<SockAddrIn>(data)
     }
 
     /// Get port number (host byte order)
@@ -171,6 +179,7 @@ impl SockAddrIn {
 /// are handed to the protocol layers as [u8;16], v4-mapped contents are
 /// normalized to the v4 fast path.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SockAddrIn6 {
     pub sin6_family: u16,
     pub sin6_port: u16,
@@ -188,11 +197,7 @@ impl SockAddrIn6 {
         if data.len() < SOCKADDR_IN6_LEN {
             return None;
         }
-        // SAFETY: length checked above; natural alignment of the repr(C)
-        // fields (u16/u32) is satisfied by the copy-based caller path.
-        unsafe {
-            Some(&*(data.as_ptr() as *const SockAddrIn6))
-        }
+        crate::net::buffer::hdr_view::<SockAddrIn6>(data)
     }
 
     /// Port (host byte order)
@@ -300,8 +305,8 @@ pub struct Socket {
     pub file_id: core::sync::atomic::AtomicU64,
 }
 
-// SAFETY: Socket uses Spinlocks for all mutable shared state.
-unsafe impl Sync for Socket {}
+// Sync commitment moved to the audited net edges file
+// (net/unsafe.rs, 2026-11-27 consolidation), SAFETY note intact.
 
 impl Socket {
     /// Create a new Socket
@@ -796,6 +801,22 @@ impl Socket {
                                             == crate::net::tcp::TcpState::TCP_SYN_RECV
                                     {
                                         Err(-11) // EAGAIN — connect() in progress
+                                    } else if socket.state
+                                        == crate::net::tcp::TcpState::TCP_ESTABLISHED
+                                        && socket.send_buffer.len()
+                                            >= socket.sndbuf_m.load(
+                                                core::sync::atomic::Ordering::Relaxed,
+                                            ) as usize
+                                    {
+                                        // bigalloc fix: the send buffer is at
+                                        // its SO_SNDBUF high-water mark —
+                                        // EAGAIN (reference tcp_sendmsg parks
+                                        // in sk_stream_wait_memory here).
+                                        // Blocking writers wait in
+                                        // socket_wait_round (Send) until ACKs
+                                        // drain space; nonblocking callers get
+                                        // EAGAIN per POSIX.
+                                        Err(-11) // EAGAIN — sndbuf full
                                     } else {
                                         Err(-5) // EIO
                                     }
@@ -1261,7 +1282,7 @@ fn socket_wait_round(socket: &Socket, kind: WaitKind, deadline: Option<u64>) -> 
         SocketType::Udp => socket.udp_fd.load(core::sync::atomic::Ordering::Acquire),
         SocketType::Tcp => socket.tcp_fd.load(core::sync::atomic::Ordering::Acquire),
     };
-    let tpid = unsafe { (*current).pid() } as i32;
+    let tpid = current.pid() as i32;
 
     // Atomically set INTERRUPTIBLE and add to the queue under the same
     // lock — prevents the lost-wakeup race (prepare_to_wait contract).
@@ -1417,9 +1438,8 @@ pub fn inet_socket_type(file: &File) -> Option<SocketType> {
 fn checked_socket_ptr(file: &File, site: &'static str) -> Option<usize> {
     // SAFETY: private_data cell read; set at socket creation, cleared
     // only by close (serialized with the ops dispatch by the fd table).
-    let raw = match unsafe { *file.private_data.get() } {
-        Some(p) => p as usize,
-        None => return None,
+    let Some(raw) = file.private_data_ptr().map(|p| p as usize) else {
+        return None;
     };
     let (lo, _) = crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.heap_bounds();
     // Valid kernel-heap pointer: at/after the buddy heap start, within
@@ -1441,9 +1461,10 @@ fn checked_socket_ptr(file: &File, site: &'static str) -> Option<usize> {
         // Arc layout: [strong:u64, weak:u64, data...] — into_raw hands
         // out &data, so the counts live at raw-16/raw-8 (the first c3
         // run read *raw = the Socket's first field, not the count).
-        // SAFETY: diagnostic reads of two u64s in the same allocation.
-        let strong = unsafe { core::ptr::read_volatile((raw - 16) as *const u64) };
-        let weak = unsafe { core::ptr::read_volatile((raw - 8) as *const u64) };
+        // INV-NET-DIAG-1 — diagnostic reads of two u64s in the same
+        // allocation (audited volatile-read edge).
+        let strong = crate::net::edges::volatile_read_u64((raw - 16) as *const u64);
+        let weak = crate::net::edges::volatile_read_u64((raw - 8) as *const u64);
         if (1..=(1 << 20)).contains(&strong) {
             // Plausible live Arc — classify as valid, forensics only.
             static MAG_N: core::sync::atomic::AtomicU32 =
@@ -1498,9 +1519,10 @@ fn checked_socket_ptr(file: &File, site: &'static str) -> Option<usize> {
 /// table's dispatch serialization.
 fn socket_borrow(file: &File, site: &'static str) -> Option<&'static Socket> {
     let ptr = checked_socket_ptr(file, site)?;
-    // SAFETY: validated in-kernel-heap pointer naming a live Arc<Socket>
-    // (strong ref held by private_data for the file's lifetime).
-    Some(unsafe { &*(ptr as *const Socket) })
+    // INV-NETARC-1 — validated in-kernel-heap pointer naming a live
+    // Arc<Socket> (strong ref held by private_data for the file's
+    // lifetime; audited raw-ref edge).
+    Some(crate::net::edges::raw_ref(ptr as *const Socket))
 }
 
 fn socket_read(file: &File, buf: &mut [u8]) -> isize {
@@ -1586,20 +1608,32 @@ fn socket_send_flush(
                 }
             }
             Err(e) => {
-                // POSIX: an error after a partial write reports the partial count.
-                if sent > 0 {
+                // bigalloc fix: EAGAIN (sndbuf full) on a BLOCKING socket
+                // must fall through to the wait round even with a partial
+                // accept held — the reference's tcp_sendmsg parks in
+                // sk_stream_wait_memory and finishes the buffer. The old
+                // "error after partial reports the partial count" rule
+                // surfaced a short write here, which stream callers
+                // (lmbench bw_tcp's `while (write(...) == m)`) read as
+                // end-of-stream and dropped the connection.
+                if e != -11 && sent > 0 {
                     return Ok(sent);
                 }
                 if e != -11 {
                     return Err(e);
                 }
-                // EAGAIN: connect() still in flight.
+                // EAGAIN: sndbuf full, or connect() still in flight.
                 if nonblock {
+                    if sent > 0 {
+                        return Ok(sent); // partial accepted — report it
+                    }
                     return Err(-11);
                 }
             }
         }
         if let Err(e) = socket_wait_round(socket, WaitKind::Send, deadline) {
+            // EINTR / SO_SNDTIMEO expiry: a partial write so far is
+            // POSIX-legal to report (bytes were accepted and will drain).
             if sent > 0 {
                 return Ok(sent);
             }
@@ -1628,18 +1662,16 @@ fn socket_write(file: &File, buf: &[u8]) -> isize {
 
 fn socket_close(file: &File) -> i32 {
     // SAFETY: private_data was set during socket creation from Arc::into_raw.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
-        None => return 0,
-    };
+    let Some(ptr) = file.private_data_ptr() else { return 0 };
 
-    // Reconstruct the Arc that was leaked via into_raw so it can be properly
-    // dropped.  This consumes the raw pointer, so we must clear private_data
-    // first to prevent a second reconstruction.
-    // SAFETY: ptr was created by Arc::into_raw(Arc::clone(&socket)) in
-    // sys_socket_create, so it is a valid Arc with a +1 strong count.
-    unsafe { *file.private_data.get() = None; }
-    let socket_arc = unsafe { Arc::from_raw(ptr as *const Socket) };
+    // Reconstruct the Arc that was leaked via into_raw so it can be
+    // properly dropped (INV-NETARC-1: ptr came from Arc::into_raw in
+    // sys_socket_create with a +1 strong count; clearing first prevents
+    // a second reconstruction).
+    file.clear_private_data();
+    // INV-NETARC-1 — the slot's sole Arc reference, checked above
+    // (audited take edge).
+    let socket_arc = crate::net::edges::arc_take(ptr as *const Socket);
 
     // MSG_MORE cork release (Linux inet_release/ip_cork_release): data
     // held by send(MSG_MORE) is flushed, best-effort and nonblocking,
@@ -1664,7 +1696,7 @@ fn socket_close(file: &File) -> i32 {
 }
 
 fn socket_file_poll(file: &File, events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     let mut ready = 0u16;
 
     let socket = match socket_borrow(file, "poll") {
@@ -1856,14 +1888,9 @@ pub fn socket_file_stat(file: &File, stat: &mut crate::fs::Stat) -> Option<i32> 
 
 /// Recover the Arc<Socket> behind an AF_INET socket File.
 fn socket_of_file(file: &File) -> Option<Arc<Socket>> {
-    // SAFETY: the dispatcher identity-checked the File against SOCKET_OPS;
-    // private_data was installed by socket creation as Arc::into_raw and
-    // stays valid while the File exists. Clone without consuming.
-    let ptr = unsafe { *file.private_data.get() }?;
-    let arc = unsafe { Arc::from_raw(ptr as *const Socket) };
-    let cloned = Arc::clone(&arc);
-    core::mem::forget(arc);
-    Some(cloned)
+    // The dispatcher identity-checked the File against SOCKET_OPS; the
+    // shared net-family edge clones without consuming the slot's ref.
+    crate::net::file_arc::<Socket>(file)
 }
 
 /// Register `task` on the socket's wait queue. RX landing (wake_tcp_matches
@@ -1921,6 +1948,39 @@ impl SocketTable {
         self.sockets.get(fd)?.clone()
     }
 
+    /// Number of slots (live or freed) — the bound a caller reserves its
+    /// collection Vec for BEFORE taking the table lock (see
+    /// [`push_no_grow`]).
+    fn len(&self) -> usize {
+        self.sockets.len()
+    }
+
+    /// Push a table reference into `out` WITHOUT allocating.
+    ///
+    /// The collects below run with SOCKET_TABLE held from the NetRx and
+    /// timer softirqs (irq_exit / timer_softirq_handler), on the
+    /// interrupted task's stack. A `Vec::push` that outgrows its capacity
+    /// allocates under that irqsave lock, and an allocation failure there
+    /// panics with the lock held — the R34 wedge signature in
+    /// tcp_timer::tick. Callers therefore `try_reserve` the capacity
+    /// first and take the lock only for the collection; this push never
+    /// grows. A full `out` means the table grew between the caller's
+    /// sizing read and this lock: the surplus slot's wake lands on its
+    /// next event (every collector is re-driven by traffic or by the
+    /// next tick).
+    #[inline]
+    fn push_no_grow(
+        out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>,
+        s: &alloc::sync::Arc<Socket>,
+    ) -> bool {
+        if out.len() < out.capacity() {
+            out.push(alloc::sync::Arc::clone(s));
+            true
+        } else {
+            false
+        }
+    }
+
     fn free(&mut self, fd: usize) {
         if fd < self.sockets.len() {
             self.sockets[fd] = None;
@@ -1928,106 +1988,192 @@ impl SocketTable {
     }
 
     /// W3: wake every VFS socket wrapping the given TCP protocol slot
-    /// (data landed / connection established or aborted).
-    fn wake_tcp_matches(&self, tcp_fd: i32) {
+    /// (data landed / connection established or aborted). Collect under
+    /// the table lock, wake OUTSIDE it (same SocketTable → WQ → GRQ
+    /// deadlock class as collect_tcp). Returns true when matches were
+    /// left behind for lack of reserved capacity.
+    fn collect_tcp_matches(&self, tcp_fd: i32, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) -> bool {
+        let mut overflowed = false;
         for slot in self.sockets.iter() {
             if let Some(s) = slot {
                 if s.tcp_fd.load(core::sync::atomic::Ordering::Acquire) == tcp_fd {
-                    s.wait_queue.wake_up_all();
-                    // EPOLLET lost-edge fix: the rise must also re-arm
-                    // edge-triggered epoll interests and wake epoll
-                    // sleepers (reference: ep_poll_callback rides every
-                    // sk wake). See the file_id field note.
-                    let fid = s.file_id.load(core::sync::atomic::Ordering::Acquire);
-                    if fid != 0 {
-                        crate::syscall::misc::epoll_notify_file(fid);
-                    }
+                    overflowed |= !Self::push_no_grow(out, s);
                 }
             }
         }
+        overflowed
     }
 
     /// W3: wake every VFS socket wrapping the given UDP protocol slot.
-    fn wake_udp_matches(&self, udp_fd: i32) {
-        let mut matched = 0u32;
+    /// W3: collect the UDP sockets wrapping the given protocol slot —
+    /// the wake itself runs OUTSIDE the table lock (same deadlock class
+    /// as collect_tcp). Returns true on a capacity overflow (see
+    /// collect_tcp_matches).
+    fn collect_udp_matches(&self, udp_fd: i32, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) -> bool {
+        let mut overflowed = false;
         for slot in self.sockets.iter() {
             if let Some(s) = slot {
                 if s.udp_fd.load(core::sync::atomic::Ordering::Acquire) == udp_fd {
-                    matched += 1;
-                    // net:udp_wake (r13 lat_udp strand hunt): matched =
-                    // how many VFS sockets wrap this protocol slot (0 =
-                    // the wake call found no queue to touch); sleepers =
-                    // the queue's lock-free waiters counter read just
-                    // before the walk (0 = the empty fast path returns
-                    // without waking anything); woken = wake_up_all's
-                    // own count of tasks it transitioned.
-                    let sleepers =
-                        s.wait_queue.has_sleepers() as u32;
-                    let woken = s.wait_queue.wake_up_all();
-                    let fid = s.file_id.load(core::sync::atomic::Ordering::Acquire);
-                    if fid != 0 {
-                        crate::syscall::misc::epoll_notify_file(fid);
-                    }
-                    crate::trace::trace_net_udp_wake(
-                        udp_fd,
-                        matched,
-                        sleepers,
-                        woken as u32,
-                    );
+                    overflowed |= !Self::push_no_grow(out, s);
                 }
             }
         }
+        overflowed
     }
 
-    /// W3: wake all TCP-socket waiters (coarse — used by the timer tick,
-    /// whose state transitions span arbitrary slots; waiters re-check).
-    fn wake_all_tcp(&self) {
+    /// W3: collect the TCP sockets for a wake OUTSIDE the table lock.
+    /// The old shape waked INSIDE the table's irqsave critical section:
+    /// wake_up_all takes the queue's own irqsave lock and then drives
+    /// wake_up_process (GRQ) — a SocketTable → WQ → GRQ nesting that
+    /// deadlocked against wake paths taking these locks in other orders
+    /// (the dbg-boot dlspin captures: tcp_timer_tick softirq holder
+    /// frozen at preempt=259 with every other CPU spinning on
+    /// SocketTable). The reference's timer callbacks hold the hash-table
+    /// lock only to ITERATE — sock_hold pins the socket and the wake
+    /// runs after unlock; the Arc clone is this tree's sock_hold.
+    ///
+    /// Capacity is the caller's (see push_no_grow): the timer tick
+    /// reserves the table length before taking the lock.
+    fn collect_tcp(&self, out: &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) {
         for slot in self.sockets.iter() {
             if let Some(s) = slot {
                 if s.sock_type == SocketType::Tcp {
-                    s.wait_queue.wake_up_all();
+                    let _ = Self::push_no_grow(out, s);
                 }
             }
         }
     }
 }
 
-static mut SOCKET_TABLE: Spinlock<SocketTable> = Spinlock::new(SocketTable::new());
+static SOCKET_TABLE: Spinlock<SocketTable> = Spinlock::new(SocketTable::new());
 
 /// Allocate a slot in the global socket table (one consolidated
 /// static-mut access; the Spinlock serializes all users, irqsave for
 /// the NetRx softirq's wake hooks).
 fn socket_table_alloc(socket: Arc<Socket>) -> Result<usize, ()> {
     // SAFETY: static-mut access under the table Spinlock.
-    unsafe { SOCKET_TABLE.lock_irqsave().alloc(socket) }
+    SOCKET_TABLE.lock_irqsave().alloc(socket)
 }
 
 /// Lock the global socket table for a caller-provided critical section.
 pub fn socket_table_lock() -> crate::sync::spinlock::SpinlockIrqGuard<'static, SocketTable> {
     // SAFETY: static-mut access; the Spinlock serializes all users.
-    unsafe { SOCKET_TABLE.lock_irqsave() }
+    SOCKET_TABLE.lock_irqsave()
 }
 
 // W3 wake hooks — called by the protocol layers (tcp_rcv / udp_rcv /
 // tcp_v4_err / the TCP timer tick) AFTER releasing their table locks.
 // irqsave: the NetRx softirq invokes these at irq_exit (R34 discipline).
 
+/// Reserve a collection Vec OUTSIDE the table lock, run `collect` under
+/// it, and return the collected sockets.
+///
+/// The shared shape of the W3 wake hooks (all reached from the NetRx and
+/// timer softirqs at irq_exit): the collects never grow the Vec
+/// (push_no_grow), so no allocation happens under SOCKET_TABLE.
+/// `initial` is the first reservation — `None` means the whole table,
+/// read under the lock before the reservation. When `collect` reports
+/// matches left behind, the collect reruns with a reservation for the
+/// whole table (a slot added between the sizing read and the lock keeps
+/// its wake for the next event). A failed reservation ends the wake —
+/// the socket's next event (peer retransmit, the timer tick) re-drives
+/// it, which is the R34 "clean deferral" in place of an
+/// alloc_error_handler panic under the lock.
+fn collect_reserved(
+    initial: Option<usize>,
+    mut collect: impl FnMut(&SocketTable, &mut alloc::vec::Vec<alloc::sync::Arc<Socket>>) -> bool,
+) -> Option<alloc::vec::Vec<alloc::sync::Arc<Socket>>> {
+    // `sized`: the reservation already covers the whole table.
+    let mut sized = initial.is_none();
+    let mut cap = match initial {
+        Some(c) => c,
+        None => socket_table_lock().len(),
+    };
+    loop {
+        let mut v = alloc::vec::Vec::new();
+        if v.try_reserve_exact(cap).is_err() {
+            return None;
+        }
+        let overflowed = collect(&socket_table_lock(), &mut v);
+        if !overflowed || sized {
+            return Some(v);
+        }
+        cap = socket_table_lock().len();
+        sized = true;
+    }
+}
+
+/// One protocol slot is normally wrapped by ONE table slot (dup and fork
+/// share the File), so the per-slot hooks reserve a handful first.
+const WAKE_SLOT_RESERVE: usize = 8;
+
 /// Wake the wait queue of every VFS socket bound to TCP protocol slot `tcp_fd`.
 pub fn wake_tcp_socket(tcp_fd: i32) {
-    // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we hold the lock.
-    unsafe { SOCKET_TABLE.lock_irqsave().wake_tcp_matches(tcp_fd) }
+    // Collect under the table lock, wake OUTSIDE it (the WQ lock and
+    // epoll_notify_file's shard lock must not nest inside SocketTable's
+    // irqsave lock — the dbg-boot dlspin deadlock class).
+    let socks = match collect_reserved(Some(WAKE_SLOT_RESERVE), |table, out| {
+        table.collect_tcp_matches(tcp_fd, out)
+    }) {
+        Some(v) => v,
+        None => return,
+    };
+    for s in &socks {
+        s.wait_queue.wake_up_all();
+        // EPOLLET lost-edge fix: the rise must also re-arm
+        // edge-triggered epoll interests and wake epoll
+        // sleepers (reference: ep_poll_callback rides every
+        // sk wake). See the file_id field note.
+        let fid = s.file_id.load(core::sync::atomic::Ordering::Acquire);
+        if fid != 0 {
+            crate::fs::event_notify::epoll_notify_file(fid);
+        }
+    }
 }
 
 /// Wake the wait queue of every VFS socket bound to UDP protocol slot `udp_fd`.
 pub fn wake_udp_socket(udp_fd: i32) {
-    // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we hold the lock.
-    unsafe { SOCKET_TABLE.lock_irqsave().wake_udp_matches(udp_fd) }
+    // Collect under the table lock, wake OUTSIDE it (deadlock class
+    // above). net:udp_wake (r13 lat_udp strand hunt): matched = how
+    // many VFS sockets wrap this protocol slot; sleepers = the queue's
+    // lock-free waiters counter read just before the walk; woken =
+    // wake_up_all's own count of tasks it transitioned.
+    let socks = match collect_reserved(Some(WAKE_SLOT_RESERVE), |table, out| {
+        table.collect_udp_matches(udp_fd, out)
+    }) {
+        Some(v) => v,
+        None => return,
+    };
+    for (i, s) in socks.iter().enumerate() {
+        let sleepers = s.wait_queue.has_sleepers() as u32;
+        let woken = s.wait_queue.wake_up_all();
+        let fid = s.file_id.load(core::sync::atomic::Ordering::Acquire);
+        if fid != 0 {
+            crate::fs::event_notify::epoll_notify_file(fid);
+        }
+        crate::trace::trace_net_udp_wake(udp_fd, (i + 1) as u32, sleepers, woken as u32);
+    }
 }
 
 /// Wake every TCP socket's wait queue (timer-tick state transitions).
+/// Collect under the table lock, wake OUTSIDE it (see collect_tcp —
+/// the SocketTable → WQ → GRQ nesting deadlocked the dbg boots).
+///
+/// Reached from timer_softirq_handler every tick a TCP socket exists:
+/// the collection is reserved for the whole table before the lock, so
+/// the tick's wake allocates once, outside SOCKET_TABLE, and defers
+/// cleanly on failure instead of panicking under the lock.
 pub fn wake_all_tcp_sockets() {
-    // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we hold the lock.
-    unsafe { SOCKET_TABLE.lock_irqsave().wake_all_tcp() }
+    let socks = match collect_reserved(None, |table, out| {
+        table.collect_tcp(out);
+        false
+    }) {
+        Some(v) => v,
+        None => return,
+    };
+    for s in &socks {
+        s.wait_queue.wake_up_all();
+    }
 }
 
 /// Create socket and return file descriptor
@@ -2159,17 +2305,15 @@ fn unwind_socket_creation(file: &Arc<File>, sock_type: SocketType, proto_fd: i32
     }
     // SAFETY: the Option<*mut u8> in private_data came from Arc::into_raw
     // above; we are the sole owner (the File is about to drop, no ops ran).
-    let ptr = unsafe { *file.private_data.get() };
-    if let Some(ptr) = ptr {
-        unsafe { drop(Arc::from_raw(ptr as *const Socket)); }
-    }
+    // INV-NETARC-1: drop the slot's sole Arc reference.
+    crate::net::take_file_arc::<Socket>(file);
 }
 
 /// Get socket from file descriptor
 pub fn get_socket(fd: usize) -> Option<Arc<Socket>> {
     // SAFETY: SOCKET_TABLE is a global protected by Spinlock; we hold the lock.
     // irqsave: shared with the NetRx-softirq wake hooks (R34 discipline).
-    unsafe { SOCKET_TABLE.lock_irqsave().get(fd) }
+    SOCKET_TABLE.lock_irqsave().get(fd)
 }
 
 /// Create a process fd for an accepted TCP connection.
@@ -2289,10 +2433,8 @@ fn unwind_accepted(file: &Arc<File>, tcp_fd: i32) {
     if free_now {
         crate::net::tcp::tcp_socket_free(tcp_fd);
     }
-    let ptr = unsafe { *file.private_data.get() };
-    if let Some(ptr) = ptr {
-        unsafe { drop(Arc::from_raw(ptr as *const Socket)); }
-    }
+    // INV-NETARC-1: drop the slot's sole Arc reference.
+    crate::net::take_file_arc::<Socket>(file);
 }
 
 /// Get socket from file descriptor (via File private_data)
@@ -2323,12 +2465,7 @@ pub fn socket_of_arc(file: &Arc<File>) -> Option<Arc<Socket>> {
     // Arc::as_ptr(&socket). The Arc is owned by SOCKET_TABLE (one strong
     // count). We increment the strong count so the returned Arc is an independent
     // reference.
-    let ptr = unsafe { *file.private_data.get() }?;
-    let socket_ptr = ptr as *const Socket;
-    unsafe {
-        Arc::increment_strong_count(socket_ptr);
-        Some(Arc::from_raw(socket_ptr))
-    }
+    crate::net::file_arc::<Socket>(file)
 }
 
 /// Resolve a process fd to its TCP protocol-table index.
@@ -2376,12 +2513,11 @@ fn linger_drain_wait(tcp_fd: i32, secs: u32) {
     }
 
     let target = timer::get_jiffies() + timer::msecs_to_jiffies(secs as u64 * 1000);
-    let current = match crate::sched::current() {
-        Some(c) => c as *mut crate::process::task::Task,
-        None => return, // no task context: cannot sleep
+    let Some(current) = crate::sched::current() else {
+        return; // no task context: cannot sleep
     };
-    // SAFETY: current is the running task's pointer (we are it).
-    let pid = unsafe { (*current).pid() };
+    // current() is the safe handle to the running task (we are it).
+    let pid = current.pid();
     let timer_id = crate::timer::add_timer_wakeup(target, pid);
 
     loop {
@@ -2389,15 +2525,11 @@ fn linger_drain_wait(tcp_fd: i32, secs: u32) {
             crate::timer::del_timer(timer_id);
             return;
         }
-        // SAFETY: current is the running task's pointer (see above).
-        unsafe {
-            (*current).set_state(crate::process::task::TaskState::new(
-                crate::process::task::TaskState::INTERRUPTIBLE,
-            ));
-        }
+        current.set_state(crate::process::task::TaskState::new(
+            crate::process::task::TaskState::INTERRUPTIBLE,
+        ));
         if drained(tcp_fd) || timer::get_jiffies() >= target {
-            // SAFETY: see above.
-            unsafe { crate::sched::dequeue_task(&*current); }
+            crate::sched::dequeue_task(current);
             crate::timer::del_timer(timer_id);
             return;
         }

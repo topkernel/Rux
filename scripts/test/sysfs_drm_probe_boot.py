@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """sysfs_drm_probe_boot.py — boot the Rux x86_64 kernel with the DRM/KMS probe
 as init and report the verdict.
 
@@ -16,7 +19,7 @@ verified.
   timeout                       -> rc 3
 
 Usage:
-  ./sysfs_drm_probe_boot.py [--timeout 240] [--smp 1] [--mem 2G]
+  ./sysfs_drm_probe_boot.py [--timeout 240] [--smp 8] [--mem 2G]
 """
 import argparse
 import os
@@ -113,7 +116,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/sysfs_drm_probe console=ttyS0"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+           "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", args.mem, "-smp", str(args.smp),
            "-display", "none",
            "-device", "virtio-gpu-pci,id=gpu0,xres=720,yres=1280",

@@ -34,12 +34,14 @@
 //!   exempts SHARED VMAs (mm_ops.rs cow_exempt), so the frame IS the
 //!   shared object (reference: inode/page-index key; Rux's MAP_SHARED
 //!   pages are single cache frames aliased in every mapper).
+#![forbid(unsafe_code)]
 
+use crate::sync::edges::read_bytes_via_task;
 use crate::sync::spinlock::Spinlock;
 use core::sync::atomic::AtomicU32;
 use crate::process::Task;
 use crate::process::task::TaskState;
-use crate::syscall::errno::{EINVAL, EFAULT, EAGAIN, ENOSYS, ETIMEDOUT};
+use crate::errno::constants::{EINVAL, EFAULT, EAGAIN, ENOSYS, ETIMEDOUT};
 
 /// FUTEX opcodes
 pub const FUTEX_WAIT: i32 = 0;
@@ -79,6 +81,7 @@ static FXDV_CNT: [core::sync::atomic::AtomicUsize; FXDV_RINGSZ] =
 pub fn fxdv_latch_devmgr(pid: u32) {
     let prev = FXDV_PID.swap(pid, core::sync::atomic::Ordering::Relaxed);
     if prev != pid {
+        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
         crate::pr_warn!("FXDV latch devmgr pid={}", pid);
     }
 }
@@ -190,70 +193,8 @@ pub fn fuxw_push(cmd: u8, uaddr: u64, ret: i32) {
     if !crate::trace::EVENT_FUXSTUCK.armed() {
         return;
     }
-    // 80th (ohw126 AMS park): immediate per-word wake verdict line. The
-    // sc58 ring only covers ~6 s of wake traffic; on ohw126 the tid-852
-    // park's birth window (77-138 s) was overwritten long before the
-    // census dumped it, so the lost-wake-vs-never-sent verdict was
-    // unanswerable from the ring. When a fuxwatch slot is armed, every
-    // WAKE-class op whose uaddr EQUALS the watched word prints at once:
-    //   - wake ret>=1 while the parked waiter stays parked = kernel
-    //     wake drop;
-    //   - word write (FUXWATCH write log) with NO matching wake line =
-    //     userspace never signaled;
-    //   - neither = the producer never ran (graph stall, oh68 decode).
-    // The watched word is quiet by construction (it is a stall word), so
-    // the line volume is small; bounded anyway (the word may be a hot
-    // lock before the wedge window).
-    {
-        let w1 = FUXWATCH_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-        let w2 = FUXWATCH2_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-        // 81st: the latched sync-holder park word matches too (the word
-        // shifts per boot and even mid-park; the census latch tracks it,
-        // so the immediate verdict follows the live word). Same-VA
-        // foreign objects: the park word is a stack/heap VA mapped in
-        // many processes — only the park tgid's ops are the verdict.
-        let wp = FUXPARK_WORD.load(core::sync::atomic::Ordering::Relaxed);
-        let wp_tgid = FUXPARK_TGID.load(core::sync::atomic::Ordering::Relaxed);
-        let w1_tgid = FUXWATCH1_TGID.load(core::sync::atomic::Ordering::Relaxed);
-        let cur0 = crate::sched::current();
-        let cur0_tgid = match cur0 {
-            Some(t) => unsafe { (*t).tgid() as u32 },
-            None => 0,
-        };
-        let m1 = uaddr == w1 && (w1_tgid == 0 || cur0_tgid == w1_tgid);
-        let m2 = uaddr == w2;
-        let mp = uaddr == wp && (wp_tgid == 0 || cur0_tgid == wp_tgid);
-        if (m1 || m2 || mp) && uaddr != 0 {
-            static FWW_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            if FWW_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 256 {
-                let cur = crate::sched::current();
-                let (tid2, tgid2, comm) = match cur {
-                    Some(t) => unsafe {
-                        (
-                            (*t).pid(),
-                            (*t).tgid() as u32,
-                            core::str::from_utf8((*t).comm().as_slice()).unwrap_or(""),
-                        )
-                    },
-                    None => (0, 0, ""),
-                };
-                let comm = comm.trim_end_matches('\0');
-                crate::pr_warn!(
-                    "FUXWATCH-WAKE j={} tid={} tgid={} comm='{}' op={} uaddr={:#x} ret={}",
-                    crate::drivers::timer::get_jiffies(),
-                    tid2,
-                    tgid2,
-                    comm,
-                    cmd,
-                    uaddr,
-                    ret
-                );
-            }
-        }
-    }
     let (tid, tgid) = match crate::sched::current() {
-        Some(t) => unsafe { ((*t).pid(), (*t).tgid() as u32) },
+        Some(t) => { (t.pid(), t.tgid() as u32) },
         None => (0, 0),
     };
     let r = crate::arch::cpu_id() as usize % FUXW_NRINGS;
@@ -290,6 +231,7 @@ const FXRS_BUDGET: usize = 4000;
 pub fn fxrs_latch(tgid: u32) {
     let prev = FXRS_TGID.swap(tgid, core::sync::atomic::Ordering::Relaxed);
     if prev != tgid {
+        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
         crate::pr_warn!("FXRS latch render_service tgid={}", tgid);
     }
 }
@@ -307,9 +249,6 @@ static RWFRZ_WATCH_CNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 // sc186: 64 lines died on arena churn before the wedge window; 192 keeps
 // the same worst-case UART bound as one parkdump stack dump.
-// glib-mutex: rwfrzbudget=N raises the cap (the garepro repro drives
-// thousands of ops/min through the watched word; the default cap goes
-// dark long before a freeze could form). Default unchanged.
 static RWFRZ_WATCH_BUDGET: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(192);
 
@@ -409,12 +348,12 @@ fn resolve_futex_phys(uaddr: usize) -> usize {
 
     let walk = |u: usize| -> usize {
         // SAFETY: read-only AddressSpace accessor on the current task.
-        let root = match unsafe { (*task).address_space() } {
+        let root = match crate::sched::edges::task_shared(task).address_space() {
             Some(mm) => mm.root_ppn(),
             None => return 0,
         };
         // SAFETY: read-only page-table walk of the current address space.
-        match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, u as u64) } {
+        match crate::sync::edges::pt_walk(root, u as u64) {
             Some((ppn, bits)) => {
                 // Present + user leaf only (device-window leaves and kernel
                 // mappings are not futex words).
@@ -439,10 +378,10 @@ fn resolve_futex_phys(uaddr: usize) -> usize {
     // in the caller's own syscall context, so a sleeping fault (file I/O)
     // is legal here. Any fault outcome is fine: the re-walk decides
     // (a still-absent leaf just falls back to uaddr keying).
-    // SAFETY: AddressSpace accessor; handle_mm_fault operates on the
-    // current task's address space, same as the trap path.
-    unsafe {
-        if let Some(mm) = (*task).address_space() {
+    // AddressSpace accessor; handle_mm_fault operates on the current
+    // task's address space, same as the trap path (INV-SCE-2).
+    {
+        if let Some(mm) = crate::sched::edges::task_shared(task).address_space() {
             let page = uaddr & !0xfff;
             let _ = crate::arch::mm::handle_mm_fault(
                 &mm,
@@ -473,7 +412,7 @@ impl FutexKey {
             None => return false,
         };
         // SAFETY: read-only AddressSpace accessor on the current task.
-        let mm = match unsafe { (*task).address_space() } {
+        let mm = match crate::sched::edges::task_shared(task).address_space() {
             Some(m) => m,
             None => return false,
         };
@@ -498,36 +437,6 @@ impl FutexKey {
             let phys = if shared_vma { resolve_futex_phys(uaddr) } else { 0 };
             Self { uaddr, mm, flags, phys, object: shared_vma && phys != 0 }
         };
-        // FXK (r23 setpgid03 hunt): name every futex key construction —
-        // uaddr AND the resolved physical identity — so a lost cross-
-        // process wake (parent WAIT vs exec'd child WAKE on a MAP_SHARED
-        // page) shows which side resolved which frame. Gated behind
-        // rux:futextrace (retired dfx=futextrace) (console-cost discipline; see FXDV2 note).
-        if crate::trace::EVENT_FUTEX_MISS.armed() {
-            static FXK_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            let n = FXK_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if n < 400 {
-                let pid = crate::sched::current()
-                    .map(|t| t.pid())
-                    .unwrap_or(0);
-                let comm = crate::sched::current()
-                    .map(|t| unsafe {
-                        alloc::string::String::from((*t).comm_str())
-                    })
-                    .unwrap_or_else(|| alloc::string::String::from("?"));
-                crate::pr_warn!(
-                    "FXK #{} pid={}({}) uaddr={:#x} phys={:#x} shared={} object={}",
-                    n,
-                    pid,
-                    comm,
-                    uaddr,
-                    k.phys,
-                    k.flags & FLAGS_SHARED != 0,
-                    k.object
-                );
-            }
-        }
         k
     }
 
@@ -559,10 +468,11 @@ pub fn task_futex_mm_id(task: *const Task) -> usize {
     if task.is_null() {
         return 0;
     }
-    // SAFETY: caller guarantees a valid Task; address_space_arc() clones the
-    // Arc (bumping the refcount) and we drop it after taking the pointer.
-    unsafe {
-        match (*task).address_space_arc() {
+    // Caller guarantees a valid Task (INV-SCE-2); address_space_arc()
+    // clones the Arc (bumping the refcount) and we drop it after taking
+    // the pointer.
+    {
+        match crate::sched::edges::task_shared(task).address_space_arc() {
             Some(arc) => {
                 let id = alloc::sync::Arc::as_ptr(&arc) as usize;
                 drop(arc);
@@ -585,8 +495,8 @@ fn current_futex_mm_id() -> usize {
 /// DFX futex protocol tracer (feature `dfx-futex-trace`).
 #[cfg(feature = "dfx-futex-trace")]
 fn ftx_trace(tag: &[u8], uaddr: usize, a: u64, b: u64) {
-    use crate::dfx::taskdump::{taskdump_dec, taskdump_raw_line};
-    let pid = crate::sched::current().map(|t| unsafe { (*t).pid() as u64 }).unwrap_or(0);
+    use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
+    let pid = crate::sched::current().map(|t| crate::sched::edges::task_shared(t).pid() as u64).unwrap_or(0);
     taskdump_raw_line(b"FTX ");
     taskdump_raw_line(tag);
     taskdump_raw_line(b" pid=");
@@ -613,11 +523,8 @@ fn ftx_opname(op: i32) -> &'static [u8] {
     }
 }
 
-#[cfg(not(feature = "dfx-futex-trace"))]
-fn ftx_trace(_tag: &[u8], _uaddr: usize, _a: u64, _b: u64) {}
-
 /// Waiter information
-struct Waiter {
+pub(crate) struct Waiter {
     /// Futex key
     key: FutexKey,
     /// Waiting task
@@ -639,11 +546,6 @@ struct Waiter {
     next: Option<usize>,
 }
 
-// SAFETY: Waiter is only ever accessed while the per-slot Spinlock is held,
-// serialising all reads and writes.  The `task` raw pointer is only
-// dereferenced by the waker after validating it is non-null.
-unsafe impl Send for Waiter {}
-unsafe impl Sync for Waiter {}
 
 /// Waiter pool size - from config
 const WAITER_POOL_SIZE: usize = crate::config::FUTEX_WAITER_POOL_SIZE;
@@ -771,13 +673,13 @@ pub fn waiters_of_tgid(tgid: u32) -> alloc::vec::Vec<(u32, usize, bool)> {
                     Some(ref w) if !w.task.is_null() => {
                         // SAFETY: liveness verified via the pid hash before
                         // the tgid read; the derefs touch only pid fields.
-                        let t = unsafe { (*w.task).pid() };
+                        let t = crate::sched::edges::task_shared(w.task).pid();
                         let live = core::ptr::eq(
                             // SAFETY: diagnostic pid-hash lookup.
-                            unsafe { crate::sched::find_task_by_pid(t) },
+                            crate::sched::find_task_by_pid(t),
                             w.task,
                         );
-                        let hit = live && (unsafe { (*w.task).tgid() as u32 } == tgid);
+                        let hit = live && (crate::sched::edges::task_shared(w.task).tgid() as u32 == tgid);
                         (Some((hit, t, w.key.uaddr, w.woken)), w.next)
                     }
                     Some(ref w2) => (None, w2.next),
@@ -819,41 +721,29 @@ pub fn ffrt_chain_walk(
     // SAFETY: diagnostic reads of the parked task under the
     // for_each/try contract; the task is pinned by the caller's pid
     // lookup and parked in the futex this walk decodes.
-    let tk = unsafe { &*task };
+    let tk = crate::sched::edges::task_shared(task);
     let top = tk.kernel_stack_top_checked()?;
     #[cfg(feature = "x86_64")]
-    let usp = unsafe {
-        (*(top.wrapping_sub(crate::arch::x86_64::pt_regs::PT_REGS_SIZE)
-            as *const crate::arch::x86_64::pt_regs::PtRegs))
-        .rsp as u64
-    };
+    let usp = crate::sched::edges::pt_regs_at_top(top).rsp as u64;
     #[cfg(feature = "riscv64")]
-    let usp = unsafe {
-        (*(top.wrapping_sub(crate::arch::riscv64::pt_regs::PT_REGS_SIZE)
-            as *const crate::arch::riscv64::pt_regs::PtRegs))
-        .sp as u64
-    };
+    let usp = crate::sched::edges::pt_regs_at_top(top).sp as u64;
     #[cfg(feature = "aarch64")]
-    let usp = unsafe {
-        (*(top.wrapping_sub(crate::arch::aarch64::pt_regs::PT_REGS_SIZE)
-            as *const crate::arch::aarch64::pt_regs::PtRegs))
-        .sp as u64
-    };
+    let usp = crate::sched::edges::pt_regs_at_top(top).sp as u64;
     if usp == 0 {
         return None;
     }
-    let aspace = tk.address_space()?;
+    let aspace = tk.address_space_arc()?;
     let root = aspace.root_ppn();
     let mgr = aspace.vma_try_read()?;
     let rd = |va: u64| -> Option<u64> {
         // SAFETY: read-only page-table walk of the parked task's mm.
-        match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va) } {
+        match crate::sync::edges::pt_walk(root, va) {
             Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
                 let kv = crate::arch::mm::memory_layout::phys_to_virt(
                     crate::arch::mm::memory_layout::PhysAddr::new((ppn << 12) | (va & 0xfff)),
                 );
                 // SAFETY: linear-mapped RAM word.
-                Some(unsafe { core::ptr::read_volatile(kv.as_usize() as *const u64) })
+                Some(crate::sync::edges::read_volatile_u64(kv.as_usize()))
             }
             _ => None,
         }
@@ -983,52 +873,6 @@ pub fn ffrt_chain_walk(
                 }
                 if is_lock {
                     // sc57b: auto-arm a watch on the DETECTED lock's `l`
-                    // word (hop-0x8: the mutexPrivate state) once per
-                    // boot — ONLY for the registered samgr pid's walks:
-                    // ohc71 armed a random hot mutex from a foreign
-                    // process's ring and trapped the boot into a
-                    // fault+step crawl. 60th: prefer SLOT 1 (the manual
-                    // fuxwatch= param is absent on these boots and the
-                    // same-VA word across processes is a different
-                    // object every boot); fall back to slot 2. The old
-                    // census auto-arm (first stuck OS_FFRT park word =
-                    // a musl cv waiter node on the waiter's own stack)
-                    // cannot identify the owner and was stealing the
-                    // slot before this walk could arm the lock word —
-                    // it no longer fires.
-                    let samgr_pid =
-                        crate::ipc::binder::binder_sareg_samgr_pid();
-                    if samgr_pid != 0 && tk.tgid() as u32 == samgr_pid {
-                        let wl = nxt.wrapping_sub(0x8);
-                        let w1 = FUXWATCH_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-                        if (w1 & !0x3) != (wl & !0x3) {
-                            if FUXWATCH_ADDR
-                                .compare_exchange(
-                                    0,
-                                    wl,
-                                    core::sync::atomic::Ordering::Relaxed,
-                                    core::sync::atomic::Ordering::Relaxed,
-                                )
-                                .is_err()
-                            {
-                                FUXWATCH2_ADDR
-                                    .compare_exchange(
-                                        0,
-                                        wl,
-                                        core::sync::atomic::Ordering::Relaxed,
-                                        core::sync::atomic::Ordering::Relaxed,
-                                    )
-                                    .ok();
-                            }
-                            crate::pr_warn!(
-                                "FUXWATCH-LOCKHEAD l={:#x} head={:#x} tid={} pid={}",
-                                wl,
-                                nxt,
-                                tk.pid(),
-                                samgr_pid
-                            );
-                        }
-                    }
                     return Some((out, Some(nxt)));
                 }
                 cur = nxt;
@@ -1064,7 +908,7 @@ pub fn ffrt_chain_walk(
 /// frozen mm; dfx-gated by the caller. Returns None when nothing in
 /// the window shape-tests (plain cond/mutex parks).
 /// 77th: the most recent CONTENDED (l==2) mutexPrivate lock word seen
-/// by any ffrt_mutex_scan — the TXN-HANG print site auto-arms fuxwatch
+/// by any ffrt_mutex_scan
 /// slot 2 on it (the samgr load-wedge's live word, which shifts per
 /// boot: 0x7ff0004b5ec8 on ohw108-110 vs 0x7ff000499a48 on ohw112).
 pub static FRMTX_LIVE_WORD: core::sync::atomic::AtomicU64 =
@@ -1078,41 +922,29 @@ pub fn ffrt_mutex_scan(task: *mut crate::process::Task) -> Option<alloc::string:
     // SAFETY: diagnostic reads of the parked task under the
     // for_each/try contract; the task is pinned by the caller's pid
     // lookup and parked in the futex this scan decodes.
-    let tk = unsafe { &*task };
+    let tk = crate::sched::edges::task_shared(task);
     let top = tk.kernel_stack_top_checked()?;
     #[cfg(feature = "x86_64")]
-    let usp = unsafe {
-        (*(top.wrapping_sub(crate::arch::x86_64::pt_regs::PT_REGS_SIZE)
-            as *const crate::arch::x86_64::pt_regs::PtRegs))
-        .rsp as u64
-    };
+    let usp = crate::sched::edges::pt_regs_at_top(top).rsp as u64;
     #[cfg(feature = "riscv64")]
-    let usp = unsafe {
-        (*(top.wrapping_sub(crate::arch::riscv64::pt_regs::PT_REGS_SIZE)
-            as *const crate::arch::riscv64::pt_regs::PtRegs))
-        .sp as u64
-    };
+    let usp = crate::sched::edges::pt_regs_at_top(top).sp as u64;
     #[cfg(feature = "aarch64")]
-    let usp = unsafe {
-        (*(top.wrapping_sub(crate::arch::aarch64::pt_regs::PT_REGS_SIZE)
-            as *const crate::arch::aarch64::pt_regs::PtRegs))
-        .sp as u64
-    };
+    let usp = crate::sched::edges::pt_regs_at_top(top).sp as u64;
     if usp == 0 {
         return None;
     }
-    let aspace = tk.address_space()?;
+    let aspace = tk.address_space_arc()?;
     let root = aspace.root_ppn();
     let mgr = aspace.vma_try_read()?;
     let rd = |va: u64| -> Option<u64> {
         // SAFETY: read-only page-table walk of the parked task's mm.
-        match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va) } {
+        match crate::sync::edges::pt_walk(root, va) {
             Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
                 let kv = crate::arch::mm::memory_layout::phys_to_virt(
                     crate::arch::mm::memory_layout::PhysAddr::new((ppn << 12) | (va & 0xfff)),
                 );
                 // SAFETY: linear-mapped RAM word.
-                Some(unsafe { core::ptr::read_volatile(kv.as_usize() as *const u64) })
+                Some(crate::sync::edges::read_volatile_u64(kv.as_usize()))
             }
             _ => None,
         }
@@ -1181,10 +1013,8 @@ pub fn ffrt_mutex_scan(task: *mut crate::process::Task) -> Option<alloc::string:
             nhit += 1;
             let l = rd(b + 0x8).unwrap_or(0) & 0xffff_ffff;
             // 77th: publish the first CONTENDED (l==2) mutex's lock word
-            // for the TXN-HANG auto-arm (FUXWATCH2) — the wedge's live
-            // word shifts per boot (0x7ff0004b5ec8 on ohw108-110 vs
-            // 0x7ff000499a48 on ohw112), so a fixed cmdline address
-            // misses; the chain scan sees the real word every burst.
+            // — the wedge's live word shifts per boot, so the chain scan
+            // re-publishes the real word every burst.
             if l == 2 {
                 FRMTX_LIVE_WORD.store(b + 0x8, core::sync::atomic::Ordering::Relaxed);
             }
@@ -1215,68 +1045,8 @@ pub fn ffrt_mutex_scan(task: *mut crate::process::Task) -> Option<alloc::string:
     Some(out)
 }
 
-// sc57 (57th): kernel-side write watchpoint (the coordinator's TCG
-// hardware-watchpoint rig, in-kernel and KVM-fast). fuxwatch=0xADDR
-// names a userspace word whose address is deterministic per image
-// (the ffrt mutexPrivate `l` word of the wedge's contested lock has
-// been 0x7ff0004862b8+8 in every boot); the censusd kthread clears
-// the PTE W bit on every mm that maps it; the write-fault path logs
-// the write (tid, rip), restores W, single-steps the writer via TF
-// (the #DB hook re-clears W), so EVERY write to the word is logged
-// with zero gap. The last write before the freeze names the owner
-// that never unlocked. All zero-cost without the boot param.
-pub static FUXWATCH_ADDR: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-// sc57b: second watch slot — the chain walk auto-arms it on the first
-// NEW shape-detected lock head that differs from FUXWATCH_ADDR's lock
-// (the wedge's nested "B" mutex: the FFRT queue-internal lock).
-pub static FUXWATCH2_ADDR: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-static FUXWATCH2_HITS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-static FUXWATCH_DELAY_S: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-static FUXWATCH_HITS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-// step-marker SET: two CPUs can fault+step concurrently; a single
-// marker would lose one thread's #DB → SIGTRAP → thread killed.
-static FUXWATCH_STEP_TIDS: [core::sync::atomic::AtomicU32; 4] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 4];
-// huks-wedge lane (hw2): the stepped PAGE per marker. The #DB hook used
-// to re-protect slot 1's CURRENT page whatever page was stepped — after
-// a slot move that W-cleared the WRONG page (an armed-but-idle one) and
-// left the stepped page writable. The pair (tid, page) makes the
-// retirement land on the page the store actually executed on.
-static FUXWATCH_STEP_PAGES: [core::sync::atomic::AtomicU64; 4] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
-static FUXWATCH_MM_DONE: [core::sync::atomic::AtomicU64; 128] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 128];
-const FUXWATCH_BUDGET: usize = 4096;
-use core::sync::atomic::Ordering as Relaxed2;
-// 81st: when slot 1 was armed by the sync-holder park latch, its word is
-// a SINGLE process's object (foundation's main-stack condvar on ohw128:
-// 0x7fffffffc304) — but the VA is mapped in EVERY process (main-stack
-// page). Arming the page in all 67 mms both floods the exact-word log
-// with foreign same-VA writes and (ohw128) overflowed the 16-slot mm
-// done-set: mms armed-but-unrecorded took the un-watched fault path on
-// their own stack writes -> Permission denied -> SIGSEGV storm ->
-// sysrq-c cascade at 97 s. With this set, slot 1's page arms ONLY in
-// the latched tgid's mms; foreign same-VA words never fault at all.
-pub static FUXWATCH1_TGID: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-// huks-wedge lane (hw1): slot 2 gets its own tgid restriction. The
-// 81st restricted only slot 1 (FUXWATCH1_TGID) but arm_round applied
-// that restriction to the WHOLE round — with slot 1 tgid-latched, the
-// round never visited any other tgid's mms, so a slot-2 word armed by
-// the latch (huks on hw1w1) could never actually arm. Slot 2 is now
-// tgid-restricted the same way and arm_round visits a task when EITHER
-// slot's tgid matches.
-pub static FUXWATCH2_TGID: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-
 // 81st (ohw126 frontier): the sync-holder futex park latch. The 80th's
-// immediate per-word wake verdict (fuxw_push) only fires when a fuxwatch
-// slot holds the word, but the tid-852 class park word SHIFTS per boot
+// verdict needs the live word, but the tid-852 class park word SHIFTS per boot
 // (and even mid-park: ohw126 0x7ff082348a84 -> ...fb4 within one page)
 // so no fixed cmdline arm can target it. The TXN-HANG-BWR census is the
 // first kernel component that SEES the word (a thread parked in FUTEX
@@ -1295,24 +1065,10 @@ pub static FUXPARK_TGID: core::sync::atomic::AtomicU32 =
 pub static FUXPARK_J: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
-/// Census-side latch+arm for a sync-holder futex park word (see the
+/// Census-side latch for a sync-holder futex park word (see the
 /// FUXPARK statics). Called every audit burst; stores unconditionally so
-/// a mid-park word SHIFT is tracked (the immediate wake verdict follows
-/// the live word). Watch arming: slot 1 when free; a DIFFERENT page than
-/// slot 1 takes slot 2 (the PTE watch is per page — a same-page shift is
-/// already covered by slot 1's page plus the FW-PG page-mate log).
-/// rux:fuxstuck (retired dfx=fuxstuck)-gated by the caller.
-///
-/// huks-wedge lane (hw1): STICKY watch slots. The 81st re-targeted slot
-/// 1 on every latch, so with several stalled tgids the write watch kept
-/// re-arming the winner of the moment (hw1w1: huks 0x..64224 -> huks
-/// 0x..19224 -> foundation 0x..4e24 within 70 ms; huks's word lost its
-/// slot before any write could be logged). The verdict fields
-/// (FUXPARK_WORD/TID/TGID) still follow the newest row exactly as the
-/// 81st had them; only the SLOTS are now assigned to the first two
-/// DISTINCT stalled tgids and re-targeted only on a same-tgid page move
-/// (with the done-set re-opened so the moved page actually arms — the
-/// old code never reset it on the slot-1 move path).
+/// a mid-park word SHIFT is tracked (the verdict fields follow the
+/// newest row). rux:fuxstuck-gated by the caller.
 pub fn fuxpark_latch(word: u64, tid: u32, tgid: u32) {
     use core::sync::atomic::Ordering::Relaxed;
     if word == 0 || word < 0x1000 {
@@ -1324,517 +1080,6 @@ pub fn fuxpark_latch(word: u64, tid: u32, tgid: u32) {
     if prev == 0 {
         FUXPARK_J.store(crate::drivers::timer::get_jiffies() as u32, Relaxed);
     }
-    // ---- watch-slot assignment (sticky, per tgid) ----
-    let arm_print = |slot: u8, w: u64| {
-        let mut cw = crate::dfx::backtrace::ConsoleWriter::new();
-        use core::fmt::Write as _;
-        let _ = writeln!(
-            cw,
-            "FUXPARK-ARM s{} word={:#x} tid={} tgid={} (sync-holder park{})",
-            slot,
-            w,
-            tid,
-            tgid,
-            if slot == 1 { "" } else { ", sticky" }
-        );
-        crate::dfx::taskdump::ensure_defer_thread();
-    };
-    let reopen_done_set = || {
-        for d in FUXWATCH_MM_DONE.iter() {
-            d.store(0, Relaxed);
-        }
-    };
-    let s1 = FUXWATCH_ADDR.load(Relaxed);
-    let s1_t = FUXWATCH1_TGID.load(Relaxed);
-    if s1 == 0 {
-        if FUXWATCH_ADDR
-            .compare_exchange(0, word, Relaxed, Relaxed)
-            .is_ok()
-        {
-            FUXWATCH1_TGID.store(tgid, Relaxed);
-            // ConsoleWriter, not pr_warn — the censusd audit context
-            // drops printk (ohw128-134: this print never appeared
-            // while the arm provably happened).
-            arm_print(1, word);
-        }
-        return;
-    }
-    if s1_t == tgid {
-        // Same-tgid word (mid-park shift or a sibling word): follow only
-        // a PAGE move (a same-page shift is already covered by the RO
-        // page plus the FW-PG page-mate log).
-        if (s1 & !0xfff) != (word & !0xfff) {
-            // huks-wedge lane (hw2): retire the page being abandoned
-            // BEFORE reopening the done-set (the done-set entries are
-            // the armed-root ledger retire walks). hw4w1 flipped slot 1
-            // across four same-tgid words every 5 s census round; each
-            // flip left the old page W-cleared and the next legitimate
-            // store to it faulted SEGV_ACCERR (hw4 t=116.349, foundation
-            // tid 1470's musl release store on slot 2's abandoned page).
-            fuxwatch_retire_page(s1);
-            FUXWATCH_ADDR.store(word, Relaxed);
-            reopen_done_set();
-            arm_print(1, word);
-        }
-        return;
-    }
-    // Foreign tgid relative to slot 1: slot 2 is dedicated to the SECOND
-    // distinct stalled tgid and stays sticky afterwards.
-    let s2 = FUXWATCH2_ADDR.load(Relaxed);
-    let s2_t = FUXWATCH2_TGID.load(Relaxed);
-    if s2 == 0 {
-        if FUXWATCH2_ADDR
-            .compare_exchange(0, word, Relaxed, Relaxed)
-            .is_ok()
-        {
-            FUXWATCH2_TGID.store(tgid, Relaxed);
-            // neverword lane (nw1 conviction): the FIRST slot-2 latch
-            // reopened the done-set with slot 1's page still W-cleared
-            // in every mm the arm round had covered — those mms left
-            // the ledger with present-RO PTEs, and the fault hook
-            // (mm_armed now false) fell them to do_page_fault ->
-            // SEGV_ACCERR. nw1 t=6.56-6.71: slot1 armed samgr
-            // (0x3fbf13e6a8), the hilogd decode latched slot 2 on the
-            // SAME word ~55 ms later, samgr tid 361's musl arena CAS
-            // faulted on the abandoned page, the group died, init
-            // rebooted (panic) at 10.1 s. Retire slot 1's page (walks
-            // the ledger — MUST precede the reopen) so every armed mm
-            // gets W back before the ledger is cleared.
-            fuxwatch_retire_page(s1);
-            reopen_done_set();
-            arm_print(2, word);
-        }
-    } else if s2_t == tgid && (s2 & !0xfff) != (word & !0xfff) {
-        fuxwatch_retire_page(s2);
-        FUXWATCH2_ADDR.store(word, Relaxed);
-        reopen_done_set();
-        arm_print(2, word);
-    }
-}
-
-/// huks-wedge lane (hw2): retire a watched page — restore the W bit in
-/// every mm the arm round had cleared it in (the done-set). MUST run
-/// before the done-set is reopened (its entries are the ledger of armed
-/// roots). Without this, a slot re-target abandons the old page with W
-/// still cleared; `fuxwatch_page_matches` then answers false for it and
-/// the next legitimate userspace store falls through to do_page_fault →
-/// present-RO PTE → SEGV_ACCERR. hw1w1 t=68.057: distributeddata tid
-/// 1068's musl mutex RELEASE store (rip 0x3fbf11bd83) took exactly that
-/// fault 0.35 s after slot 1 moved off the word's page at t=67.704 —
-/// the mutex froze at 0x80000010 for the rest of the boot and the whole
-/// daemon wedged. Only PTEs that are present, user and W-CLEAR are
-/// touched, so genuine userspace read-only pages are never made
-/// writable: a PROT_READ mapping in an armed root keeps its bits.
-#[cfg(feature = "x86_64")]
-pub fn fuxwatch_retire_page(page: u64) {
-    if page == 0 {
-        return;
-    }
-    let va = page & !0xfff;
-    let mut touched = 0usize;
-    let g = crate::arch::mm::mm_ops::PTE_MODIFY_LOCK.lock();
-    for d in FUXWATCH_MM_DONE.iter() {
-        let root = d.load(core::sync::atomic::Ordering::Relaxed);
-        if root == 0 {
-            continue;
-        }
-        // SAFETY: read-only diagnostic walk of an armed root.
-        match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va) } {
-            // Present + user + W-clear = a page WE armed (the arm round
-            // wrote 0x1); restore RW.
-            Some((_, bits)) if bits & 0x1 != 0 && bits & 0x4 != 0 && bits & 0x2 == 0 => {
-                // SAFETY: same live root the arm round modified; one
-                // page, RW.
-                unsafe {
-                    crate::arch::mm::mm_ops::mprotect_pte_range(root, va, 1, 0x3);
-                }
-                touched += 1;
-            }
-            _ => {}
-        }
-    }
-    drop(g);
-    if touched > 0 {
-        crate::arch::x86_64::mm::asid::flush_tlb_all();
-        crate::pr_warn!("FUXWATCH-RETIRE page={:#x} restored W in {} mms", va, touched);
-    }
-}
-
-/// Non-x86 stub: the W-bit watch is x86_64-only (see fuxwatch_arm_round).
-#[cfg(not(feature = "x86_64"))]
-pub fn fuxwatch_retire_page(_page: u64) {}
-
-/// huks-wedge lane (hw2): full watch shutdown (budget trip). Retire
-/// BOTH slot pages and clear the slot addresses so the fault hook,
-/// the #DB hook and the arm rounds all stop matching. After this the
-/// instrument is inert and every page it ever touched is writable.
-pub fn fuxwatch_retire_all() {
-    let a = FUXWATCH_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-    let b = FUXWATCH2_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-    fuxwatch_retire_page(a);
-    fuxwatch_retire_page(b);
-    FUXWATCH_ADDR.store(0, core::sync::atomic::Ordering::Relaxed);
-    FUXWATCH2_ADDR.store(0, core::sync::atomic::Ordering::Relaxed);
-    for d in FUXWATCH_MM_DONE.iter() {
-        d.store(0, core::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// 62nd (ohw13 post-decode): owner-of-record latch for the watched
-/// lock's l word. Every successful 0->1 acquire write overwrites the
-/// latch; after a freeze no further 0->1 writes happen (only old=2
-/// pile-ins), so the latch ends up naming the tid whose acquire was
-/// the freeze's last one — the holder that never unlocked. The
-/// TXN-HANG-BWR audit reads this and force-prints that thread's row
-/// (FUX-OWNER) with a deep frame walk, regardless of the census
-/// filters that previously hid it (tid344-class rows had no stacked
-/// decode and no chain hit).
-pub static FUXWATCH_OWNER_TID: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-/// Jiffies of the latched acquire (the latch age, for the row).
-pub static FUXWATCH_OWNER_J: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-
-/// Parse fuxwatch=0xADDR[,DELAYSEC] (and sc58: fuxwatch2=0xADDR) once at
-/// boot (called from the dfx init path). Empty/absent leaves the watch
-/// off. fuxwatch2 pre-arms the second slot (the census/chain-walk
-/// auto-arm only fills it when free).
-pub fn fuxwatch_parse() {
-    // rwlock-livelock: rwfrzwatch=0xADDR pre-arms the RWFRZ-WATCH futex
-    // op tracer at boot (the census latches only minutes after a freeze
-    // forms — the holder's final unlock lands before that and was
-    // invisible). For a deterministic image (the ub2404 spawn-queue
-    // mutex address is stable across boots) this records the word's
-    // COMPLETE WAIT/WAKE lifecycle from t=0.
-    if let Some(v) = crate::cmdline::get_param("rwfrzwatch") {
-        if let Some(a) = v.trim_start_matches("0x").split(',').next() {
-            if let Ok(addr) = u64::from_str_radix(a, 16) {
-                if addr > 0x1000 {
-                    RWFRZ_WATCH[0].store(addr as usize, core::sync::atomic::Ordering::Relaxed);
-                    crate::pr_warn!("rwfrzwatch armed {:#x}", addr);
-                }
-            }
-        }
-    }
-    if let Some(v) = crate::cmdline::get_param("rwfrzbudget") {
-        if let Ok(b) = v.parse::<usize>() {
-            if b > 0 && b <= 200000 {
-                RWFRZ_WATCH_BUDGET.store(b, core::sync::atomic::Ordering::Relaxed);
-                crate::pr_warn!("rwfrzbudget {}", b);
-            }
-        }
-    }
-    let Some(v) = crate::cmdline::get_param("fuxwatch") else {
-        // fuxwatch2 is independent of slot 1
-        fuxwatch2_parse();
-        return;
-    };
-    let mut it = v.split(',');
-    let addr = it.next().and_then(|s| {
-        let t = s.trim_start_matches("0x");
-        u64::from_str_radix(t, 16).ok()
-    });
-    let delay = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    if let Some(a) = addr {
-        if a > 0x1000 {
-            FUXWATCH_ADDR.store(a, core::sync::atomic::Ordering::Relaxed);
-            FUXWATCH_DELAY_S.store(delay, core::sync::atomic::Ordering::Relaxed);
-            crate::pr_warn!("fuxwatch armed target={:#x} delay={}s", a, delay);
-            // sc58: the arm rounds run in the censusd kthread, which was
-            // only spawned lazily on the first DEFERRED print — ohc73/74
-            // never queued one before the wedge window, so the watch
-            // words never armed (0 FW lines with FUXWATCH2-AUTO armed).
-            // Spawn censusd now (parse runs in early-boot task context).
-            crate::dfx::taskdump::ensure_defer_thread();
-        }
-    }
-    fuxwatch2_parse();
-}
-
-fn fuxwatch2_parse() {
-    let Some(v) = crate::cmdline::get_param("fuxwatch2") else {
-        return;
-    };
-    let addr = v.split(',').next().and_then(|s| {
-        let t = s.trim_start_matches("0x");
-        u64::from_str_radix(t, 16).ok()
-    });
-    if let Some(a) = addr {
-        if a > 0x1000 {
-            FUXWATCH2_ADDR.store(a, core::sync::atomic::Ordering::Relaxed);
-            crate::pr_warn!("fuxwatch2 armed target={:#x}", a);
-            // sc58: censusd must exist for the arm rounds (see slot 1).
-            crate::dfx::taskdump::ensure_defer_thread();
-        }
-    }
-}
-
-/// Arm round (censusd kthread context): clear W on the watched word's
-/// page in every mm that maps it. Re-run cheaply; each mm armed once
-/// (the fault/#DB dance keeps W cleared afterwards).
-#[cfg(feature = "x86_64")]
-pub fn fuxwatch_arm_round() {
-    use core::sync::atomic::Ordering::Relaxed;
-    let addr = FUXWATCH_ADDR.load(Relaxed);
-    let addr2 = FUXWATCH2_ADDR.load(Relaxed);
-    if (addr == 0 || FUXWATCH_HITS.load(Relaxed) >= FUXWATCH_BUDGET)
-        && (addr2 == 0 || FUXWATCH2_HITS.load(Relaxed) >= FUXWATCH_BUDGET)
-    {
-        return;
-    }
-    if addr != 0
-        && crate::drivers::timer::get_jiffies() < FUXWATCH_DELAY_S.load(Relaxed) * 100
-    {
-        return;
-    }
-    crate::sched::for_each_task_try(|task| {
-        // SAFETY: diagnostic read under the for_each_task contract.
-        let tk = unsafe { &*task };
-        // 81st: a park-latched slot-1 word is watched in its OWN tgid
-        // only (see FUXWATCH1_TGID) — the same VA in every other mm is
-        // a different object. hw1 (huks-wedge): the restriction is now
-        // PER SLOT — slot 2 carries its own tgid (FUXWATCH2_TGID) and
-        // the round visits a task when EITHER slot's tgid matches; the
-        // 81st applied slot 1's restriction to the whole round, so a
-        // slot-2 word latched by the census could never arm.
-        let park_tgid1 = FUXWATCH1_TGID.load(Relaxed);
-        let park_tgid2 = FUXWATCH2_TGID.load(Relaxed);
-        let this_tgid = tk.tgid() as u32;
-        let ok1 = park_tgid1 == 0 || this_tgid == park_tgid1;
-        let ok2 = park_tgid2 == 0 || this_tgid == park_tgid2;
-        if !ok1 && !ok2 {
-            return;
-        }
-        let Some(aspace) = tk.address_space() else {
-            return;
-        };
-        let root = aspace.root_ppn();
-        if root == 0 {
-            return;
-        }
-        if FUXWATCH_MM_DONE
-            .iter()
-            .any(|d| d.load(Relaxed) == root)
-        {
-            return;
-        }
-        // page present and writable? (arm both watch words; a page
-        // already armed via done-set is skipped whole)
-        // SAFETY: read-only walk of the task's page tables.
-        let mut to_arm: [u64; 2] = [0; 2];
-        let mut narm = 0usize;
-        for (si, wa) in [&addr, &addr2].iter().enumerate() {
-            let wa: u64 = **wa;
-            if wa == 0 || to_arm.contains(&wa) {
-                continue;
-            }
-            if si == 0 && !ok1 {
-                continue;
-            }
-            if si == 1 && !ok2 {
-                continue;
-            }
-            let ok = unsafe {
-                crate::arch::mm::mm_ops::PageTableWalker::walk(root, wa)
-            }
-            .map(|(_, bits)| bits & 0x2 != 0)
-            .unwrap_or(false);
-            if ok {
-                to_arm[narm] = wa;
-                narm += 1;
-            }
-        }
-        if narm == 0 {
-            return;
-        }
-        // 81st (ohw128 SEGV storm): claim a done-slot BEFORE the
-        // mprotect — an armed-but-unrecorded mm (done-set overflow: 82
-        // mms armed into 16 slots) takes the UN-watched fault path on
-        // its own writes -> present-RO PTE -> Permission denied ->
-        // SIGSEGV. No free slot: skip the mm whole (never half-arm).
-        let mut slot_free = false;
-        for d in FUXWATCH_MM_DONE.iter() {
-            if d.load(Relaxed) == 0 {
-                slot_free = true;
-                break;
-            }
-        }
-        if !slot_free {
-            return;
-        }
-        let g = crate::arch::mm::mm_ops::PTE_MODIFY_LOCK.lock();
-        // SAFETY: root is a live user page-table root; R-only heap
-        // data pages.
-        for &wa in to_arm.iter().take(narm) {
-            unsafe {
-                crate::arch::mm::mm_ops::mprotect_pte_range(
-                    root,
-                    wa & !0xfff,
-                    1,
-                    0x1,
-                )
-            };
-        }
-        drop(g);
-        crate::arch::x86_64::mm::asid::flush_tlb_all();
-        for d in FUXWATCH_MM_DONE.iter() {
-            if d
-                .compare_exchange(0, root, Relaxed, Relaxed)
-                .is_ok()
-            {
-                break;
-            }
-        }
-        // HOTPATH-PRINT: one line per armed mm (dfx-gated by the param).
-        crate::pr_warn!(
-            "FUXWATCH-ARM tgid={} root={:#x} page={:#x}",
-            tk.tgid(),
-            root,
-            addr & !0xfff
-        );
-    });
-}
-
-#[cfg(not(feature = "x86_64"))]
-pub fn fuxwatch_arm_round() {}
-
-/// Fault-path predicates/helpers (called from the x86_64 fault hook).
-#[inline]
-pub fn fuxwatch_page_matches(fault_addr: u64) -> bool {
-    let a = FUXWATCH_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-    let b = FUXWATCH2_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-    (a != 0 && (fault_addr & !0xfff) == (a & !0xfff))
-        || (b != 0 && (fault_addr & !0xfff) == (b & !0xfff))
-}
-
-/// True only for mms WE armed (the done-set) — a fork-COW write fault
-/// on the same VA in an un-armed mm must take the normal COW path,
-/// never be granted W by the watchpoint.
-#[inline]
-pub fn fuxwatch_mm_armed(root_ppn: u64) -> bool {
-    root_ppn != 0
-        && FUXWATCH_MM_DONE
-            .iter()
-            .any(|d| d.load(core::sync::atomic::Ordering::Relaxed) == root_ppn)
-}
-
-#[inline]
-pub fn fuxwatch_over_budget() -> bool {
-    FUXWATCH_HITS.load(core::sync::atomic::Ordering::Relaxed) >= FUXWATCH_BUDGET
-}
-
-/// Log the write and arm the single-step marker; false = step must not
-/// be armed (budget). `exact` — the faulting address is the watched
-/// WORD itself (cr2 gives byte precision): only those log; same-page
-/// neighbours of other heap objects step silently (they must not reach
-/// do_page_fault, which would install W and kill the watch).
-pub fn fuxwatch_log_write(tid: u32, rip: u64, exact: bool, old_word: u32, fault_addr: u64) -> bool {
-    let w2 = FUXWATCH2_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-    let claim = |tid: u32| {
-        for (i, s) in FUXWATCH_STEP_TIDS.iter().enumerate() {
-            if s.load(core::sync::atomic::Ordering::Relaxed) == tid {
-                // already stepping: refresh the page so a same-tid
-                // second fault (signal-handler interleave) retires the
-                // page its store will land on
-                FUXWATCH_STEP_PAGES[i].store(fault_addr & !0xfff, core::sync::atomic::Ordering::Relaxed);
-                return;
-            }
-        }
-        for (i, s) in FUXWATCH_STEP_TIDS.iter().enumerate() {
-            if s
-                .compare_exchange(0, tid, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed)
-                .is_ok()
-            {
-                FUXWATCH_STEP_PAGES[i].store(fault_addr & !0xfff, core::sync::atomic::Ordering::Relaxed);
-                return;
-            }
-        }
-    };
-    if !exact {
-        claim(tid);
-        return true;
-    }
-    let which2 = w2 != 0 && (fault_addr & !0x3) == (w2 & !0x3);
-    let n = FUXWATCH_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if which2 {
-        // sc58: slot 2 keeps its own budget accounting (arm_round tests
-        // both counters; a shared counter let slot-2 writes retire BOTH
-        // slots early).
-        FUXWATCH2_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
-    if n >= FUXWATCH_BUDGET {
-        // huks-wedge lane (hw2): the budget used to only stop logging —
-        // the arm rounds stopped too, but the page stayed W-cleared, so
-        // the NEXT write fell through the (now-skipped) fault hook to
-        // do_page_fault → SEGV_ACCERR. Retire the whole watch once: both
-        // pages restored, slots cleared — the instrument goes inert
-        // instead of arming a trap nobody handles.
-        static RETIRED: core::sync::atomic::AtomicBool =
-            core::sync::atomic::AtomicBool::new(false);
-        if !RETIRED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-            crate::pr_warn!("FUXWATCH budget reached — retiring watch");
-            fuxwatch_retire_all();
-        }
-        return false;
-    }
-    // 70th: page-mate writes (the mutex cluster shares the watched page —
-    // slot1 armed on the first devmgr waiter word, whose page also carries
-    // the DevSvcManager mutex in every observed boot) get their own log
-    // arm: the stale-EBUSY founder's acquire (0 -> 0x10, uncontended, no
-    // syscall) is otherwise invisible. Budgeted separately.
-    let page1 = FUXWATCH_ADDR.load(core::sync::atomic::Ordering::Relaxed) & !0xFFF;
-    if !which2 && page1 != 0 && (fault_addr & !0xFFF) == page1 && fault_addr & !0x3 != FUXWATCH_ADDR.load(core::sync::atomic::Ordering::Relaxed) & !0x3 {
-        static PG_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        let p = PG_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if p < 900 {
-            crate::pr_warn!(
-                "FW-PG #{} tid={} addr={:#x} rip={:#x} old={:#x}",
-                p,
-                tid,
-                fault_addr,
-                rip,
-                old_word
-            );
-        }
-    }
-    // HOTPATH-PRINT: compact per-write line; the wedge window carries
-    // at most a few hundred. (w2 marker identifies second-watch words
-    // when both pages share rips.) 78th: tgid too — every FFRT process
-    // allocates a mutexPrivate at the SAME heap VA, so a slot-2 watch
-    // traces N processes' objects at once and tid alone cannot
-    // attribute a write (ohw115: param_watcher's counter and samgr's
-    // mutex shared 0x7ff000499a50).
-    let wtgid = crate::sched::current()
-        .map(|t| unsafe { (*t).tgid() as u32 })
-        .unwrap_or(0);
-    crate::pr_warn!("FW tid={} tgid={} rip={:#x} old={} n={} addr={:#x}{}", tid, wtgid, rip, old_word, n, fault_addr, if which2 { " w2" } else { "" });
-    // 62nd: latch the owner-of-record on every successful 0->1
-    // acquire-class write (the fast-path CAS or the xchg that wins
-    // from UNLOCK). old_word==0 with the word transitioning to a
-    // locked value = an acquire. After a freeze only old=2 pile-ins
-    // remain, so the latch holds the freeze acquirer.
-    // 78th: the slot-2 latch is samgr-tgid-gated — the chain armed the
-    // slot on SAMGR's mutex word, but the watch itself covers every mm
-    // mapping that VA, and foreign acquires (ohw115: param_watcher's
-    // old=0 counter write) corrupted the latch and the OH68 owner
-    // decode with it.
-    if old_word == 0 && (!which2 || {
-        let samgr = crate::ipc::binder::binder_sareg_samgr_pid();
-        samgr == 0 || wtgid == samgr
-    }) {
-        FUXWATCH_OWNER_TID.store(tid, core::sync::atomic::Ordering::Relaxed);
-        FUXWATCH_OWNER_J
-            .store(crate::drivers::timer::get_jiffies() as u32, core::sync::atomic::Ordering::Relaxed);
-        // oh68: latch the writer's ctx->task at the acquire instant (the
-        // only moment a coroutine holder is provably executing); exact =
-        // this IS the watched lock word's acquire, not a page-mate write.
-        if exact {
-            oh68_latch_owner_task(tid);
-        }
-    }
-    claim(tid);
-    true
 }
 
 /// 62nd: one-line wake history for a park word (the FUX-OWNER row's
@@ -1899,7 +1144,7 @@ pub fn fuxw_owner_park_state(tid: u32, uaddr: u64, now: u32) -> (u32, bool, usiz
             Some(ref w) if !w.task.is_null() => {
                 // SAFETY: liveness verified via the pid hash before the
                 // tid read; the derefs touch only pid fields.
-                let t = unsafe { (*w.task).pid() };
+                let t = crate::sched::edges::task_shared(w.task).pid();
                 if w.key.uaddr as u64 != uaddr {
                     continue;
                 }
@@ -1936,22 +1181,22 @@ pub fn fuxw_word_shape(task: *mut crate::process::Task, uaddr: u64) -> Option<al
     }
     // SAFETY: diagnostic reads of the parked task under the caller's
     // pid-lookup pin; stack-top check only.
-    let tk = unsafe { &*task };
+    let tk = crate::sched::edges::task_shared(task);
     if tk.kernel_stack_top_checked().is_none() {
         return None;
     }
-    let aspace = tk.address_space()?;
+    let aspace = tk.address_space_arc()?;
     let root = aspace.root_ppn();
     let mgr = aspace.vma_try_read()?;
     let rd = |va: u64| -> Option<u64> {
         // SAFETY: read-only page-table walk of the parked task's mm.
-        match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va) } {
+        match crate::sync::edges::pt_walk(root, va) {
             Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
                 let kv = crate::arch::mm::memory_layout::phys_to_virt(
                     crate::arch::mm::memory_layout::PhysAddr::new((ppn << 12) | (va & 0xfff)),
                 );
                 // SAFETY: linear-mapped RAM word.
-                Some(unsafe { core::ptr::read_volatile(kv.as_usize() as *const u64) })
+                Some(crate::sync::edges::read_volatile_u64(kv.as_usize()))
             }
             _ => None,
         }
@@ -2002,40 +1247,40 @@ pub fn deep_ufw(task: *mut crate::process::Task) -> Option<alloc::string::String
     }
     // SAFETY: diagnostic reads of the parked task under the caller's
     // pid-lookup pin; the derefs touch only the stack-top check.
-    let tk = unsafe { &*task };
+    let tk = crate::sched::edges::task_shared(task);
     let top = tk.kernel_stack_top_checked()?;
     #[cfg(feature = "x86_64")]
-    let (urbp, ursp) = unsafe {
-        let regs = (top.wrapping_sub(crate::arch::x86_64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::x86_64::pt_regs::PtRegs;
-        ((*regs).rbp as u64, (*regs).rsp as u64)
+    let (urbp, ursp) = {
+        // INV-SCE-9: the entry frame at the stack top.
+        let regs = crate::sched::edges::pt_regs_at_top(top);
+        (regs.rbp as u64, regs.rsp as u64)
     };
     #[cfg(feature = "riscv64")]
-    let (urbp, ursp) = unsafe {
-        let regs = (top.wrapping_sub(crate::arch::riscv64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::riscv64::pt_regs::PtRegs;
-        ((*regs).s0 as u64, (*regs).sp as u64)
+    let (urbp, ursp) = {
+        // INV-SCE-9: the entry frame at the stack top.
+        let regs = crate::sched::edges::pt_regs_at_top(top);
+        (regs.s0 as u64, regs.sp as u64)
     };
     #[cfg(feature = "aarch64")]
-    let (urbp, ursp) = unsafe {
-        let regs = (top.wrapping_sub(crate::arch::aarch64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::aarch64::pt_regs::PtRegs;
-        ((*regs).regs[29] as u64, (*regs).sp as u64)
+    let (urbp, ursp) = {
+        // INV-SCE-9: the entry frame at the stack top.
+        let regs = crate::sched::edges::pt_regs_at_top(top);
+        (regs.regs[29] as u64, regs.sp as u64)
     };
     if ursp == 0 {
         return None;
     }
-    let aspace = tk.address_space()?;
+    let aspace = tk.address_space_arc()?;
     let root = aspace.root_ppn();
     let rd = |va: u64| -> Option<u64> {
         // SAFETY: read-only page-table walk of the parked task's mm.
-        match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va) } {
+        match crate::sync::edges::pt_walk(root, va) {
             Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
                 let kv = crate::arch::mm::memory_layout::phys_to_virt(
                     crate::arch::mm::memory_layout::PhysAddr::new((ppn << 12) | (va & 0xfff)),
                 );
                 // SAFETY: linear-mapped RAM word.
-                Some(unsafe { core::ptr::read_volatile(kv.as_usize() as *const u64) })
+                Some(crate::sync::edges::read_volatile_u64(kv.as_usize()))
             }
             _ => None,
         }
@@ -2067,85 +1312,6 @@ pub fn deep_ufw(task: *mut crate::process::Task) -> Option<alloc::string::String
     Some(out)
 }
 
-/// Read the watched word's CURRENT value through the walker (fault
-/// context: the word still holds its pre-write value).
-pub fn fuxwatch_read_word(root_ppn: u64) -> u32 {
-    let addr = FUXWATCH_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-    if addr == 0 {
-        return 0xffff_ffff;
-    }
-    // SAFETY: read-only walk of the current mm.
-    match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root_ppn, addr) } {
-        Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
-            let kv = crate::arch::mm::memory_layout::phys_to_virt(
-                crate::arch::mm::memory_layout::PhysAddr::new((ppn << 12) | (addr & 0xfff)),
-            );
-            // SAFETY: linear-mapped RAM word.
-            unsafe { core::ptr::read_volatile(kv.as_usize() as *const u32) }
-        }
-        _ => 0xffff_ffff,
-    }
-}
-
-/// #DB hook: Some(page) when this trap is our single step (marker
-/// consumed) — the page the stepped store executed on. huks-wedge lane
-/// (hw2): the retirement must land on THAT page; re-protecting whichever
-/// page slot 1 currently points at (the old behavior) W-clears the wrong
-/// page after a slot move and leaves the stepped one writable.
-#[inline]
-pub fn fuxwatch_take_step(tid: u32) -> Option<u64> {
-    for (i, s) in FUXWATCH_STEP_TIDS.iter().enumerate() {
-        if s
-            .compare_exchange(tid, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed)
-            .is_ok()
-        {
-            let p = FUXWATCH_STEP_PAGES[i].swap(0, core::sync::atomic::Ordering::Relaxed);
-            return Some(p);
-        }
-    }
-    None
-}
-
-/// huks-wedge lane (hw2): is this page still watched (either slot)? The
-/// #DB retirement only re-protects pages the watch still owns; a page
-/// retired by a slot move must stay writable.
-#[inline]
-pub fn fuxwatch_page_watched(page: u64) -> bool {
-    if page == 0 {
-        return false;
-    }
-    let a = FUXWATCH_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-    let b = FUXWATCH2_ADDR.load(core::sync::atomic::Ordering::Relaxed);
-    (a != 0 && (a & !0xfff) == page) || (b != 0 && (b & !0xfff) == page)
-}
-
-/// huks-wedge lane (hw2): read the u32 at `addr` (cr2 precision) through
-/// the given root — the fault hook's `old_word` must describe the WORD
-/// THAT FAULTED, not slot 1's word (slot-2 writes logged with slot 1's
-/// old value before).
-pub fn fuxwatch_read_word_at(root_ppn: u64, addr: u64) -> u32 {
-    // SAFETY: read-only walk of the current mm.
-    match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root_ppn, addr) } {
-        Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
-            let kv = crate::arch::mm::memory_layout::phys_to_virt(
-                crate::arch::mm::memory_layout::PhysAddr::new((ppn << 12) | (addr & 0xfff)),
-            );
-            // SAFETY: linear-mapped RAM word.
-            unsafe { core::ptr::read_volatile(kv.as_usize() as *const u32) }
-        }
-        _ => 0xffff_ffff,
-    }
-}
-
-#[inline]
-pub fn fuxwatch_addr() -> u64 {
-    FUXWATCH_ADDR.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-#[inline]
-pub fn fuxwatch2_addr() -> u64 {
-    FUXWATCH2_ADDR.load(core::sync::atomic::Ordering::Relaxed)
-}
 
 /// sc57 (57th): one-shot region scan — a SUSPENDED FFRT coroutine's
 /// stack lives in an 8MB stack-pool region (same class as the worker
@@ -2156,13 +1322,13 @@ pub fn fuxwatch2_addr() -> u64 {
 /// 61st: single-word read through a task's page tables (walker-only,
 /// diagnostic). Shared by the region scan's M3 shape test.
 fn rd_word(root: u64, va: u64) -> Option<u64> {
-    match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va) } {
+    match crate::sync::edges::pt_walk(root, va) {
         Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
             let kv = crate::arch::mm::memory_layout::phys_to_virt(
                 crate::arch::mm::memory_layout::PhysAddr::new((ppn << 12) | (va & 0xfff)),
             );
             // SAFETY: linear-mapped RAM word.
-            Some(unsafe { core::ptr::read_volatile(kv.as_usize() as *const u64) })
+            Some(crate::sync::edges::read_volatile_u64(kv.as_usize()))
         }
         _ => None,
     }
@@ -2228,11 +1394,11 @@ pub fn ffrt_lock_region_scan(tgid: u32, lock: u64) -> alloc::string::String {
             return;
         }
         // SAFETY: diagnostic reads under the for_each_task contract.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         if tk.tgid() as u32 != tgid {
             return;
         }
-        let Some(aspace) = tk.address_space() else {
+        let Some(aspace) = tk.address_space_arc() else {
             return;
         };
         let Some(mgr) = aspace.vma_try_read() else {
@@ -2277,9 +1443,7 @@ pub fn ffrt_lock_region_scan(tgid: u32, lock: u64) -> alloc::string::String {
                 while va < chunk_top && hits < 12 {
                 // SAFETY: walker read of the frozen user region.
                 let Some(w) = (|| {
-                    match unsafe {
-                        crate::arch::mm::mm_ops::PageTableWalker::walk(root, va)
-                    } {
+                    match crate::sync::edges::pt_walk(root, va) {
                         Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
                             let kv = crate::arch::mm::memory_layout::phys_to_virt(
                                 crate::arch::mm::memory_layout::PhysAddr::new(
@@ -2287,9 +1451,7 @@ pub fn ffrt_lock_region_scan(tgid: u32, lock: u64) -> alloc::string::String {
                                 ),
                             );
                             // SAFETY: linear-mapped RAM word.
-                            Some(unsafe {
-                                core::ptr::read_volatile(kv.as_usize() as *const u64)
-                            })
+                            Some(crate::sync::edges::read_volatile_u64(kv.as_usize()))
                         }
                         _ => None,
                     }
@@ -2324,9 +1486,7 @@ pub fn ffrt_lock_region_scan(tgid: u32, lock: u64) -> alloc::string::String {
                     for k in -128i64..72 {
                         let fa = (va as i64 + 8 * k - 0x40) as u64;
                         let Some(x) = (|| {
-                            match unsafe {
-                                crate::arch::mm::mm_ops::PageTableWalker::walk(root, fa)
-                            } {
+                            match crate::sync::edges::pt_walk(root, fa) {
                                 Some((ppn2, bits2))
                                     if bits2 & 1 != 0 && bits2 & 0x4 != 0 && ppn2 != 0 =>
                                 {
@@ -2336,9 +1496,7 @@ pub fn ffrt_lock_region_scan(tgid: u32, lock: u64) -> alloc::string::String {
                                         ),
                                     );
                                     // SAFETY: linear-mapped RAM word.
-                                    Some(unsafe {
-                                        core::ptr::read_volatile(kv2.as_usize() as *const u64)
-                                    })
+                                    Some(crate::sync::edges::read_volatile_u64(kv2.as_usize()))
                                 }
                                 _ => None,
                             }
@@ -2485,20 +1643,20 @@ pub fn oh67_poll_decode(
     }
     // SAFETY: diagnostic reads of the audited task under the census
     // contract (the task is pinned by the caller's iteration).
-    let tk = unsafe { &*task };
-    let Some(aspace) = tk.address_space() else {
+    let tk = crate::sched::edges::task_shared(task);
+    let Some(aspace) = tk.address_space_arc() else {
         return alloc::string::String::new();
     };
     let root = aspace.root_ppn();
     let rd = |va: u64| -> Option<u64> {
         // SAFETY: read-only page-table walk of the task's mm.
-        match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va) } {
+        match crate::sync::edges::pt_walk(root, va) {
             Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
                 let kv = crate::arch::mm::memory_layout::phys_to_virt(
                     crate::arch::mm::memory_layout::PhysAddr::new((ppn << 12) | (va & 0xfff)),
                 );
                 // SAFETY: linear-mapped RAM word.
-                Some(unsafe { core::ptr::read_volatile(kv.as_usize() as *const u64) })
+                Some(crate::sync::edges::read_volatile_u64(kv.as_usize()))
             }
             _ => None,
         }
@@ -2556,17 +1714,17 @@ pub fn oh67_m2_decode() -> alloc::string::String {
     let mut done = false;
     crate::sched::for_each_task_try(|task| {
         // SAFETY: diagnostic read-only walk under the for_each contract.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         if done || tk.tgid() as u32 != tgid {
             return;
         }
-        let Some(aspace) = tk.address_space() else {
+        let Some(aspace) = tk.address_space_arc() else {
             return;
         };
         let root = aspace.root_ppn();
         let rd = |va: u64| -> Option<u64> {
             // SAFETY: read-only page-table walk of this task's mm.
-            match unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va) } {
+            match crate::sync::edges::pt_walk(root, va) {
                 Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
                     let kv = crate::arch::mm::memory_layout::phys_to_virt(
                         crate::arch::mm::memory_layout::PhysAddr::new(
@@ -2574,7 +1732,7 @@ pub fn oh67_m2_decode() -> alloc::string::String {
                         ),
                     );
                     // SAFETY: linear-mapped RAM word.
-                    Some(unsafe { core::ptr::read_volatile(kv.as_usize() as *const u64) })
+                    Some(crate::sync::edges::read_volatile_u64(kv.as_usize()))
                 }
                 _ => None,
             }
@@ -2734,7 +1892,7 @@ pub fn oh67_m2_decode() -> alloc::string::String {
 //   ctx->task STAYS set while a thread-mode task parks inside Execute()
 //   (ThreadWait under wn.cv); a COROUTINE task's ctx->task is cleared the
 //   moment it yields (ExecuteTask epilogue), so the holder coroutine is
-//   captured at the acquire WRITE itself (fuxwatch_log_write old==0 path)
+//   captured at the acquire WRITE itself
 //   — the only instant the writer provably executes the holder.
 //
 //   CoTask (432B): TaskBase{type@24 gid@32 status@48 createTime@96
@@ -2757,7 +1915,7 @@ static OH68_KEY: core::sync::atomic::AtomicU32 =
 pub static OH68_OWNER_CTX: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 /// ctx->task at the acquire write (the holder coroutine/thread task).
-pub static FUXWATCH_OWNER_TASK: core::sync::atomic::AtomicU64 =
+pub static OH68_OWNER_TASK: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static OH68_ROOT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
@@ -2831,38 +1989,6 @@ fn oh68_ctx_of(_root: u64, _fs: u64, _tid: u32) -> u64 {
 /// Called from the FW write path on an exact acquire-class write
 /// (old==0): the faulting thread is executing the lock acquirer at this
 /// instant. Reads its TLS chain and latches ctx->task (the holder) plus
-/// the ExecuteCtx (for the audit-side ThreadWait park-word check
-/// ctx+224). Bounded: cached key = 3 reads, cold = up to 64.
-pub fn oh68_latch_owner_task(tid: u32) {
-    use core::sync::atomic::Ordering::Relaxed;
-    let _ = tid;
-    if cfg!(not(target_arch = "x86_64")) {
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let Some(tsk) = crate::sched::current() else {
-            return;
-        };
-        // SAFETY: current-task accessor in the FW fault path (the same
-        // use the trap path itself makes right above this latch's
-        // caller).
-        let tk = unsafe { &*tsk };
-        let Some(aspace) = tk.address_space() else {
-            return;
-        };
-        let root = aspace.root_ppn();
-        let fs = oh68_fs_base(tk);
-        let ctx = oh68_ctx_of(root, fs, tid);
-        if ctx == 0 {
-            return;
-        }
-        OH68_OWNER_CTX.store(ctx, Relaxed);
-        if let Some(t) = rd_word(root, ctx + 16) {
-            FUXWATCH_OWNER_TASK.store(t, Relaxed);
-        }
-    }
-}
 
 /// oh68: audit-time decode. Walks EVERY samgr thread's TLS chain (worker
 /// sweep — a thread-mode holder keeps ctx->task set while parked inside
@@ -2907,11 +2033,11 @@ pub fn oh68_holder_decode_tgid(tgid: u32) -> alloc::string::String {
             return;
         }
         // SAFETY: diagnostic read under the for_each_task contract.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         if tk.tgid() as u32 != tgid {
             return;
         }
-        if let Some(aspace) = tk.address_space() {
+        if let Some(aspace) = tk.address_space_arc() {
             OH68_ROOT.store(aspace.root_ppn(), Relaxed);
         }
     });
@@ -2938,11 +2064,11 @@ pub fn oh68_holder_decode_tgid(tgid: u32) -> alloc::string::String {
                 return;
             }
             // SAFETY: diagnostic read under the for_each_task contract.
-            let tk = unsafe { &*task };
+            let tk = crate::sched::edges::task_shared(task);
             if tk.tgid() as u32 != tgid {
                 return;
             }
-            if let Some(aspace) = tk.address_space() {
+            if let Some(aspace) = tk.address_space_arc() {
                 if let Some(mgr) = aspace.vma_try_read() {
                     for vma in mgr.iter() {
                         if vma.flags().is_executable() && exec_vmas.len() < 48 {
@@ -2990,7 +2116,7 @@ pub fn oh68_holder_decode_tgid(tgid: u32) -> alloc::string::String {
             return;
         }
         // SAFETY: diagnostic read under the for_each_task contract.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         if tk.tgid() as u32 != tgid {
             return;
         }
@@ -3168,7 +2294,7 @@ pub fn oh68_holder_decode_tgid(tgid: u32) -> alloc::string::String {
     };
 
     // The latched acquire-time holder (coroutine case) — deep walk.
-    let otask = FUXWATCH_OWNER_TASK.load(Relaxed);
+    let otask = OH68_OWNER_TASK.load(Relaxed);
     let octx = OH68_OWNER_CTX.load(Relaxed);
     let parkw = if octx != 0 { octx + 224 } else { 0 };
     let _ = write!(out, " owner[task={:#x} ctx={:#x} parkw={:#x}]", otask, octx, parkw);
@@ -3187,11 +2313,11 @@ pub fn oh68_holder_decode_tgid(tgid: u32) -> alloc::string::String {
                                 return;
                             }
                             // SAFETY: diagnostic read under for_each.
-                            let tk = unsafe { &*task };
+                            let tk = crate::sched::edges::task_shared(task);
                             if tk.tgid() as u32 != tgid {
                                 return;
                             }
-                            if let Some(aspace) = tk.address_space() {
+                            if let Some(aspace) = tk.address_space_arc() {
                                 if let Some(mgr) = aspace.vma_try_read() {
                                     if let Some(v) = mgr.find(crate::mm::vma::VirtAddr::new(
                                         rip as usize,
@@ -3264,8 +2390,8 @@ pub fn oh68_holder_decode_tgid(tgid: u32) -> alloc::string::String {
     // the critical section) is invisible to everything above: it is
     // not in the mutex waiter ring (holders are not waiters), its
     // worker's ctx->task was cleared at the yield (the worker sweep
-    // only sees thread-mode or queued tasks), and the fuxwatch owner
-    // latch needs the watch armed BEFORE the acquire — the chain arms
+    // only sees thread-mode or queued tasks), and an acquire-time owner
+    // latch needs the write observed BEFORE the acquire — the chain arms
     // at the first stuck print, which is AFTER the founder acquired
     // (ohw115: holder acquired pre-81.5 s, watch armed 84 s). A CoTask
     // whose saved coroutine RIP sits inside libffrt's CoWait internals
@@ -3296,7 +2422,7 @@ pub fn oh68_holder_decode_tgid(tgid: u32) -> alloc::string::String {
             // waiters); fall back to the old fixed window.
             let mut anchor = OH68_SWEEP_TASK.load(Relaxed);
             if anchor == 0 {
-                anchor = FUXWATCH_OWNER_TASK.load(Relaxed);
+                anchor = OH68_OWNER_TASK.load(Relaxed);
             }
             if anchor == 0 {
                 // The parked word itself lives in the wedged process's
@@ -3633,7 +2759,7 @@ pub fn sqwalk_step_deep(tgid: u32, word: u64, deep: bool) {
         if !drained {
             return;
         }
-        let mut dw = crate::dfx::backtrace::ConsoleWriter::new();
+        let mut dw = crate::debug::backtrace::ConsoleWriter::new();
         use core::fmt::Write as _;
         let _ = writeln!(
             dw,
@@ -3702,11 +2828,11 @@ pub fn sqwalk_slice() {
     let mut regions: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     crate::sched::for_each_task_try(|task| {
         // SAFETY: diagnostic read under the for_each_task contract.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         if root != 0 || tk.tgid() as u32 != tgid {
             return;
         }
-        if let Some(aspace) = tk.address_space() {
+        if let Some(aspace) = tk.address_space_arc() {
             root = aspace.root_ppn();
             if let Some(mgr) = aspace.vma_try_read() {
                 for vma in mgr.iter() {
@@ -3772,7 +2898,7 @@ pub fn sqwalk_slice() {
         SQW_RN.store(regions.len() as u32, Relaxed);
         if SQW_TRUNC.load(Relaxed) != 0 {
             use core::fmt::Write as _;
-            let mut tw = crate::dfx::backtrace::ConsoleWriter::new();
+            let mut tw = crate::debug::backtrace::ConsoleWriter::new();
             let _ = writeln!(
                 tw,
                 "SQW-TRUNC tgid={} regions hit the 512 cap — tail VMAs dropped",
@@ -3802,7 +2928,7 @@ pub fn sqwalk_slice() {
     let rd32 = |va: u64| -> Option<u32> {
         rd(va & !7).map(|w| (w >> ((va & 4) * 8)) as u32)
     };
-    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+    let mut w = crate::debug::backtrace::ConsoleWriter::new();
 
     // ---- 83rd: RAW phase — after the shape pass completes, scan the
     // SAME window for the lock word VALUE (±0x400 owner neighborhood).
@@ -3844,7 +2970,7 @@ pub fn sqwalk_slice() {
                             let hit = rcur;
                             crate::sched::for_each_task_try(|t| {
                                 // SAFETY: diagnostic read, pt_regs only.
-                                let tk = unsafe { &*t };
+                                let tk = crate::sched::edges::task_shared(t);
                                 if tk.tgid() as u32 != tgid {
                                     return;
                                 }
@@ -3854,11 +2980,8 @@ pub fn sqwalk_slice() {
                                 };
                                 #[cfg(feature = "x86_64")]
                                 let rsp = {
-                                    let regs = (top.wrapping_sub(
-                                        crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-                                    ))
-                                        as *const crate::arch::x86_64::pt_regs::PtRegs;
-                                    unsafe { (*regs).rsp }
+                                    let regs = crate::sched::edges::pt_regs_at_top(top);
+                                    regs.rsp
                                 };
                                 #[cfg(not(feature = "x86_64"))]
                                 let rsp = 0u64;
@@ -3870,11 +2993,8 @@ pub fn sqwalk_slice() {
                                 {
                                     #[cfg(feature = "x86_64")]
                                     let (sys, a0) = {
-                                        let regs = (top.wrapping_sub(
-                                            crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-                                        ))
-                                            as *const crate::arch::x86_64::pt_regs::PtRegs;
-                                        (unsafe { (*regs).orig_rax }, unsafe { (*regs).rdi })
+                                        let regs = crate::sched::edges::pt_regs_at_top(top);
+                                        (regs.orig_rax, regs.rdi)
                                     };
                                     #[cfg(not(feature = "x86_64"))]
                                     let (sys, a0) = (0u64, 0u64);
@@ -4047,7 +3167,7 @@ pub fn sqwalk_slice() {
     // Decode one task: returns the printed line; `lockw` match appends
     // the READER marker with the saved-stack offsets that carry the
     // lock pointer (the critical-section evidence).
-    let print_task = |tp: u64, tag: &str, w: &mut crate::dfx::backtrace::ConsoleWriter| {
+    let print_task = |tp: u64, tag: &str, w: &mut crate::debug::backtrace::ConsoleWriter| {
         if !sqw_canon(tp) {
             return;
         }
@@ -4150,7 +3270,7 @@ pub fn sqwalk_slice() {
 
     // Queue summary: whenMap size + head entries, headTaskVec batch,
     // handler curTaskVec (dedup of task prints is by explicit lists).
-    let print_queue = |q: u64, w: &mut crate::dfx::backtrace::ConsoleWriter| {
+    let print_queue = |q: u64, w: &mut crate::debug::backtrace::ConsoleWriter| {
         let qname = label_of(q + 200);
         let wm_sz = rd(q + 96).unwrap_or(0);
         let _ = write!(
@@ -4398,11 +3518,11 @@ pub fn ffrt_mutex_heap_map(tgid: u32, known_lock: u64) -> alloc::string::String 
     let mut root: u64 = 0;
     crate::sched::for_each_task_try(|task| {
         // SAFETY: diagnostic read under the for_each_task contract.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         if tk.tgid() as u32 != tgid || sig != 0 {
             return;
         }
-        if let Some(aspace) = tk.address_space() {
+        if let Some(aspace) = tk.address_space_arc() {
             root = aspace.root_ppn();
             sig = rd_word(root, known_lock).unwrap_or(0);
         }
@@ -4433,11 +3553,11 @@ pub fn ffrt_mutex_heap_map(tgid: u32, known_lock: u64) -> alloc::string::String 
     let mut finished = true;
     crate::sched::for_each_task_try(|task| {
         // SAFETY: walker-only reads of the tgid's frozen mm.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         if tk.tgid() as u32 != tgid {
             return;
         }
-        let Some(aspace) = tk.address_space() else {
+        let Some(aspace) = tk.address_space_arc() else {
             return;
         };
         if aspace.root_ppn() != root {
@@ -4545,7 +3665,7 @@ pub fn ffrt_lock_holder_scan(tgid: u32, lock: u64) -> alloc::string::String {
     let hi = lock + 0x28;
     crate::sched::for_each_task_try(|task| {
         // SAFETY: diagnostic reads under the for_each_task contract.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         if tk.tgid() as u32 != tgid {
             return;
         }
@@ -4553,27 +3673,15 @@ pub fn ffrt_lock_holder_scan(tgid: u32, lock: u64) -> alloc::string::String {
             return;
         };
         #[cfg(feature = "x86_64")]
-        let usp = unsafe {
-            (*(top.wrapping_sub(crate::arch::x86_64::pt_regs::PT_REGS_SIZE)
-                as *const crate::arch::x86_64::pt_regs::PtRegs))
-            .rsp as u64
-        };
+        let usp = crate::sched::edges::pt_regs_at_top(top).rsp as u64;
         #[cfg(feature = "riscv64")]
-        let usp = unsafe {
-            (*(top.wrapping_sub(crate::arch::riscv64::pt_regs::PT_REGS_SIZE)
-                as *const crate::arch::riscv64::pt_regs::PtRegs))
-            .sp as u64
-        };
+        let usp = crate::sched::edges::pt_regs_at_top(top).sp as u64;
         #[cfg(feature = "aarch64")]
-        let usp = unsafe {
-            (*(top.wrapping_sub(crate::arch::aarch64::pt_regs::PT_REGS_SIZE)
-                as *const crate::arch::aarch64::pt_regs::PtRegs))
-            .sp as u64
-        };
+        let usp = crate::sched::edges::pt_regs_at_top(top).sp as u64;
         if usp == 0 {
             return;
         }
-        let Some(aspace) = tk.address_space() else {
+        let Some(aspace) = tk.address_space_arc() else {
             return;
         };
         let root = aspace.root_ppn();
@@ -4581,9 +3689,7 @@ pub fn ffrt_lock_holder_scan(tgid: u32, lock: u64) -> alloc::string::String {
             // SAFETY: walker read of the parked task's frozen user
             // stack page.
             let Some(w) = (|| {
-                match unsafe {
-                    crate::arch::mm::mm_ops::PageTableWalker::walk(root, usp + 8 * wi)
-                } {
+                match crate::sync::edges::pt_walk(root, usp + 8 * wi) {
                     Some((ppn, bits)) if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 => {
                         let kv = crate::arch::mm::memory_layout::phys_to_virt(
                             crate::arch::mm::memory_layout::PhysAddr::new(
@@ -4591,7 +3697,7 @@ pub fn ffrt_lock_holder_scan(tgid: u32, lock: u64) -> alloc::string::String {
                             ),
                         );
                         // SAFETY: linear-mapped RAM word.
-                        Some(unsafe { core::ptr::read_volatile(kv.as_usize() as *const u64) })
+                        Some(crate::sync::edges::read_volatile_u64(kv.as_usize()))
                     }
                     _ => None,
                 }
@@ -4633,7 +3739,7 @@ pub fn ffrt_lock_holder_scan(tgid: u32, lock: u64) -> alloc::string::String {
                             return;
                         }
                     }
-                    let Some(aspace2) = tk.address_space() else {
+                    let Some(aspace2) = tk.address_space_arc() else {
                         return;
                     };
                     let root2 = aspace2.root_ppn();
@@ -4644,9 +3750,7 @@ pub fn ffrt_lock_holder_scan(tgid: u32, lock: u64) -> alloc::string::String {
                     for k in 0..96u64 {
                         let fa = usp + 8 * k;
                         let Some(x) = (|| {
-                            match unsafe {
-                                crate::arch::mm::mm_ops::PageTableWalker::walk(root2, fa)
-                            } {
+                            match crate::sync::edges::pt_walk(root2, fa) {
                                 Some((ppn2, bits2))
                                     if bits2 & 1 != 0 && bits2 & 0x4 != 0 && ppn2 != 0 =>
                                 {
@@ -4656,9 +3760,7 @@ pub fn ffrt_lock_holder_scan(tgid: u32, lock: u64) -> alloc::string::String {
                                         ),
                                     );
                                     // SAFETY: linear-mapped RAM word.
-                                    Some(unsafe {
-                                        core::ptr::read_volatile(kv2.as_usize() as *const u64)
-                                    })
+                                    Some(crate::sync::edges::read_volatile_u64(kv2.as_usize()))
                                 }
                                 _ => None,
                             }
@@ -4698,7 +3800,7 @@ pub fn ffrt_lock_holder_scan(tgid: u32, lock: u64) -> alloc::string::String {
 ///     (scheduling/priority territory).
 /// Locking: phase A walks the bucket chains under the bucket + nested slot
 /// locks (waiter_of discipline) copying POD only; phase B reads task state
-/// under for_each_task (pid-hash per-bucket lock, slowtask contract) — the
+/// under for_each_task (pid-hash per-bucket lock) — the
 /// two phases never nest. Bounded: 8 lines per burst, 32 sampled waiters.
 /// Zero cost when rux:fuxstuck (retired dfx=fuxstuck) is off (one switch load).
 pub fn futex_stuck_census() {
@@ -4984,7 +4086,7 @@ pub fn futex_stuck_census() {
             if core::ptr::eq(s.task, task) {
                 // SAFETY: diagnostic reads under the for_each_task
                 // contract (task pinned in its pid-hash bucket).
-                let tk = unsafe { &*task };
+                let tk = crate::sched::edges::task_shared(task);
                 s.tgid = tk.tgid() as u32;
                 s.tid = tk.pid();
                 s.comm.copy_from_slice(tk.comm());
@@ -4992,12 +4094,7 @@ pub fn futex_stuck_census() {
                 if let Some(top) = tk.kernel_stack_top_checked() {
                     #[cfg(feature = "x86_64")]
                     {
-                        let regs = (top.wrapping_sub(
-                            crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-                        )) as *const crate::arch::x86_64::pt_regs::PtRegs;
-                        // SAFETY: entry-frame read of this task's pinned
-                        // kernel-stack pages.
-                        let r = unsafe { &*regs };
+                        let r = crate::sched::edges::pt_regs_at_top(top);
                         s.sys = r.orig_rax as u64;
                         s.epc = r.rip as u64;
                         // futex(uaddr, op, val, timeout, ...): rsi/rdx/r10.
@@ -5008,12 +4105,7 @@ pub fn futex_stuck_census() {
                     }
                     #[cfg(feature = "riscv64")]
                     {
-                        let regs = (top.wrapping_sub(
-                            crate::arch::riscv64::pt_regs::PT_REGS_SIZE,
-                        )) as *const crate::arch::riscv64::pt_regs::PtRegs;
-                        // SAFETY: entry-frame read of this task's pinned
-                        // kernel-stack pages.
-                        let r = unsafe { &*regs };
+                        let r = crate::sched::edges::pt_regs_at_top(top);
                         s.sys = r.a7 as u64;
                         s.epc = r.epc as u64;
                         s.fop = r.a1;
@@ -5023,12 +4115,7 @@ pub fn futex_stuck_census() {
                     }
                     #[cfg(feature = "aarch64")]
                     {
-                        let regs = (top.wrapping_sub(
-                            crate::arch::aarch64::pt_regs::PT_REGS_SIZE,
-                        )) as *const crate::arch::aarch64::pt_regs::PtRegs;
-                        // SAFETY: entry-frame read of this task's pinned
-                        // kernel-stack pages.
-                        let r = unsafe { &*regs };
+                        let r = crate::sched::edges::pt_regs_at_top(top);
                         s.sys = r.syscallno as u64;
                         s.epc = r.pc as u64;
                         s.fop = r.regs[1];
@@ -5043,7 +4130,7 @@ pub fn futex_stuck_census() {
                 // VMA lookups under a TRY read lock (softirq context —
                 // skip the decode this burst rather than spin IF=0
                 // against an mmap/munmap writer).
-                if let Some(aspace) = tk.address_space() {
+                if let Some(aspace) = tk.address_space_arc() {
                     if let Some(mgr) = aspace.vma_try_read() {
                         use crate::mm::vma::{VirtAddr, VmaType};
                         // (a) uaddr's mapping
@@ -5083,12 +4170,10 @@ pub fn futex_stuck_census() {
                         // change (lost-wake class).
                         if s.uvma_ok && s.uaddr <= u64::MAX as usize - 4 {
                             let root = aspace.root_ppn();
-                            if let Some((ppn, bits)) = unsafe {
-                                crate::arch::mm::mm_ops::PageTableWalker::walk(
+                            if let Some((ppn, bits)) = crate::sync::edges::pt_walk(
                                     root,
                                     s.uaddr as u64,
-                                )
-                            } {
+                                ) {
                                 if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 {
                                     let kv = crate::arch::mm::memory_layout::phys_to_virt(
                                         crate::arch::mm::memory_layout::PhysAddr::new(
@@ -5097,9 +4182,7 @@ pub fn futex_stuck_census() {
                                     );
                                     // SAFETY: linear-mapped RAM word; the
                                     // waiter parked on it this syscall.
-                                    let w32 = unsafe {
-                                        core::ptr::read_volatile(kv.as_usize() as *const u32)
-                                    };
+                                    let w32 = crate::sync::edges::read_volatile_u32(kv.as_usize());
                                     s.live = w32 as u64;
                                     s.live_ok = true;
                                 }
@@ -5124,9 +4207,7 @@ pub fn futex_stuck_census() {
                                 // waiter's page tables; the timespec was
                                 // copied in by futex_parse_timeout before
                                 // the park, so the page is resident.
-                                match unsafe {
-                                    crate::arch::mm::mm_ops::PageTableWalker::walk(root, va)
-                                } {
+                                match crate::sync::edges::pt_walk(root, va) {
                                     Some((ppn, bits))
                                         if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 =>
                                     {
@@ -5136,9 +4217,7 @@ pub fn futex_stuck_census() {
                                             ),
                                         );
                                         // SAFETY: linear-mapped RAM word.
-                                        words[wi] = unsafe {
-                                            core::ptr::read_volatile(kv.as_usize() as *const u64)
-                                        };
+                                        words[wi] = crate::sync::edges::read_volatile_u64(kv.as_usize());
                                     }
                                     _ => {
                                         ok = false;
@@ -5172,11 +4251,9 @@ pub fn futex_stuck_census() {
                                 }
                                 // SAFETY: root_ppn of the pinned task's
                                 // live mm; walk is read-only.
-                                if let Some((ppn, bits)) = unsafe {
-                                    crate::arch::mm::mm_ops::PageTableWalker::walk(
+                                if let Some((ppn, bits)) = crate::sync::edges::pt_walk(
                                         root, va,
-                                    )
-                                } {
+                                    ) {
                                     if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 {
                                         let kv = crate::arch::mm::memory_layout::phys_to_virt(
                                             crate::arch::mm::memory_layout::PhysAddr::new(
@@ -5184,9 +4261,7 @@ pub fn futex_stuck_census() {
                                             ),
                                         );
                                         // SAFETY: linear-mapped RAM word.
-                                        let w = unsafe {
-                                            core::ptr::read_volatile(kv.as_usize() as *const u64)
-                                        };
+                                        let w = crate::sync::edges::read_volatile_u64(kv.as_usize());
                                         if let Some(vma) =
                                             mgr.find(VirtAddr::new(w as usize))
                                         {
@@ -5259,9 +4334,7 @@ pub fn futex_stuck_census() {
                             let mut ok = true;
                             for wi in 0..8usize {
                                 let va = pw_base + 8 * (wi as u64);
-                                match unsafe {
-                                    crate::arch::mm::mm_ops::PageTableWalker::walk(root, va)
-                                } {
+                                match crate::sync::edges::pt_walk(root, va) {
                                     Some((ppn, bits))
                                         if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 =>
                                     {
@@ -5272,9 +4345,7 @@ pub fn futex_stuck_census() {
                                         );
                                         // SAFETY: linear-mapped RAM word on
                                         // the parked waiter's own page.
-                                        s.pw0[wi] = unsafe {
-                                            core::ptr::read_volatile(kv.as_usize() as *const u64)
-                                        };
+                                        s.pw0[wi] = crate::sync::edges::read_volatile_u64(kv.as_usize());
                                     }
                                     _ => {
                                         ok = false;
@@ -5289,9 +4360,7 @@ pub fn futex_stuck_census() {
                             let mut ok = true;
                             for wi in 0..6usize {
                                 let va = ub.wrapping_sub(0x28) + 8 * (wi as u64);
-                                match unsafe {
-                                    crate::arch::mm::mm_ops::PageTableWalker::walk(root, va)
-                                } {
+                                match crate::sync::edges::pt_walk(root, va) {
                                     Some((ppn, bits))
                                         if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 =>
                                     {
@@ -5302,9 +4371,7 @@ pub fn futex_stuck_census() {
                                         );
                                         // SAFETY: linear-mapped RAM word on
                                         // the parked waiter's own page.
-                                        s.pwu[wi] = unsafe {
-                                            core::ptr::read_volatile(kv.as_usize() as *const u64)
-                                        };
+                                        s.pwu[wi] = crate::sync::edges::read_volatile_u64(kv.as_usize());
                                     }
                                     _ => {
                                         ok = false;
@@ -5398,6 +4465,7 @@ pub fn futex_stuck_census() {
                                         i + 1 == p || i == p + 1 || i == p
                                     });
                                     if (r.anon_big || near_park) && arena_n < 24 {
+                                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                         crate::pr_warn!(
                                             "ARENA-VMAS pid={} {:x}-{:x} sz={:#x} park{}",
                                             s.tgid,
@@ -5409,6 +4477,7 @@ pub fn futex_stuck_census() {
                                         arena_n += 1;
                                     }
                                     if r.exec_fb && exec_n < 48 {
+                                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                         crate::pr_warn!(
                                             "ARENA-EXEC pid={} {:x}-{:x} off={:#x} fd={}",
                                             s.tgid,
@@ -5451,9 +4520,7 @@ pub fn futex_stuck_census() {
                             // SAFETY: read-only AddressSpace accessor on
                             // the pinned waiter.
                             let rd = |va: u64| -> Option<u64> {
-                                match unsafe {
-                                    crate::arch::mm::mm_ops::PageTableWalker::walk(root, va)
-                                } {
+                                match crate::sync::edges::pt_walk(root, va) {
                                     Some((ppn, bits))
                                         if bits & 1 != 0 && bits & 0x4 != 0 && ppn != 0 =>
                                     {
@@ -5463,9 +4530,7 @@ pub fn futex_stuck_census() {
                                             ),
                                         );
                                         // SAFETY: linear-mapped RAM word.
-                                        Some(unsafe {
-                                            core::ptr::read_volatile(kv.as_usize() as *const u64)
-                                        })
+                                        Some(crate::sync::edges::read_volatile_u64(kv.as_usize()))
                                     }
                                     _ => None,
                                 }
@@ -5617,7 +4682,7 @@ pub fn futex_stuck_census() {
     // a skipped bucket only under-counts that tgid's histogram this burst.
     crate::sched::for_each_task_try(|task| {
         // SAFETY: diagnostic reads under the for_each_task contract.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         let tgid = tk.tgid() as u32;
         if !stuck.iter().any(|s| s.tgid == tgid) {
             return;
@@ -5693,7 +4758,6 @@ pub fn futex_stuck_census() {
         rep_uret_n: usize,
         rep_u2v_ok: bool,
         rep_u2v_start: usize,
-        rep_u2v_end: usize,
         rep_u2v_off: usize,
         rep_u2v_cls: u8,
         // 85th: app-frame decodes + park-page structure signature.
@@ -5767,7 +4831,6 @@ pub fn futex_stuck_census() {
                         rep_uret_n: s.uret_n,
                         rep_u2v_ok: s.u2v_ok,
                         rep_u2v_start: s.u2v_start,
-                        rep_u2v_end: s.u2v_end,
                         rep_u2v_off: s.u2v_off,
                         rep_u2v_cls: s.u2v_cls,
                         rep_u3v_ok: s.u3v_ok,
@@ -5879,6 +4942,7 @@ pub fn futex_stuck_census() {
         } else {
             "live=?"
         };
+        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
         crate::pr_warn!(
             "FUX-STUCK{} tgid={} tid={} ({}) uaddr={:#x} mm={:#x} n={} park={}s..{}s anywoken={} sys={} epc={:#x} fop={:#x} fval={:#x} {}={:#x} fto={:#x}{} uvma={:#x}-{:#x} {}+{:#x}{} u2v={} uret={}tgidthr[run={} futex={} int={} unint={}]",
             if is_fresh { "-FRESH" } else { "" },
@@ -6074,6 +5138,7 @@ pub fn futex_stuck_census() {
                 for &wv in g.rep_chn_head_win.iter() {
                     let _ = write!(win_s, "{:#x} ", wv);
                 }
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "FUX-CHAIN-HEAD tid={} head={:#x} win:{}",
                     g.rep_tid,
@@ -6133,7 +5198,7 @@ pub fn futex_stuck_census() {
     //       around the OLDEST stuck parks' births (park_j-2s .. +5s) —
     //       closes the FXRS arming gap (FXRS starts watching a word only
     //       3+ s after it parked; the lost wake happens at birth);
-    //   (c) auto-arm fuxwatch slot 2 on the first stuck FFRT-worker park
+    //   (c) name the first stuck FFRT-worker park
     //       word in the registered samgr pid — that word IS the FFRT
     //       queue-internal mutex's musl lock word (fval=0x80000010 =
     //       held|waiters): its write trace decides "unlock happens but
@@ -6143,36 +5208,13 @@ pub fn futex_stuck_census() {
     //       the waiter's OWN stack — its write trace cannot identify
     //       the mutex owner, and arming it stole the slot (and the
     //      censusd arm rounds) from the chain-walk's LOCK-HEAD arm
-    //      (fuxwatch-LOCKHEAD), which is the owner-naming instrument.
+    //      LOCK-HEAD walk, which is the owner-naming instrument.
     {
         use core::fmt::Write as _;
         // (a) pool stats — O(1) counter (see FUX_POOL_USED).
         let pool_used = FUX_POOL_USED.load(Relaxed);
         let last_full = FUX_POOL_FULL_J.load(Relaxed);
-        // (c) DISABLED (60th): see the comment above — the stack-word
-        // auto-arm lost the slot race against the chain-walk's
-        // LOCK-HEAD arm; kept as a const-gated block for reference.
-        const CENSUS_STACK_WORD_ARM: bool = false;
         let samgr_pid = crate::ipc::binder::binder_sareg_samgr_pid();
-        if CENSUS_STACK_WORD_ARM && samgr_pid != 0 && FUXWATCH2_ADDR.load(Relaxed) == 0 {
-            for g in groups.iter() {
-                if g.tgid == samgr_pid && g.rep_comm[..7] == *b"OS_FFRT" {
-                    let w2 = g.uaddr as u64;
-                    if FUXWATCH2_ADDR
-                        .compare_exchange(0, w2, Relaxed, Relaxed)
-                        .is_ok()
-                    {
-                        crate::pr_warn!(
-                            "FUXWATCH2-AUTO word={:#x} tid={} park={}s",
-                            w2,
-                            g.rep_tid,
-                            g.max_age
-                        );
-                    }
-                    break;
-                }
-            }
-        }
         // (b cont.) pick the dump targets first (top-3 by max_age plus
         // any samgr FFRT group), then snapshot ONLY matching entries —
         // the ring is 64k entries; copying it whole every 5 s would be
@@ -6198,6 +5240,7 @@ pub fn futex_stuck_census() {
                 }
             }
             if picks.is_empty() || CTX_LINES.load(Relaxed) > 420 {
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "FUXW-SUM pool={}/{} last_full_j={} (no dump targets)",
                     pool_used,
@@ -6243,6 +5286,7 @@ pub fn futex_stuck_census() {
                     }
                 }
                 snap.sort_by_key(|e| e.j);
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "FUXW-SUM pool={}/{} last_full_j={} ring={} oldest={} newest={}",
                     pool_used,
@@ -6279,11 +5323,13 @@ pub fn futex_stuck_census() {
                         in_win.len(),
                         ever_word
                     );
+                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                     crate::pr_warn!("{}", hdr);
                     for e in in_win.iter().take(12) {
                         if CTX_LINES.fetch_add(1, Relaxed) > 420 {
                             break;
                         }
+                        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
                         crate::pr_warn!(
                             "FUXW j={} tid={} tgid={} op={} uaddr={:#x} ret={}",
                             e.j,
@@ -6334,7 +5380,7 @@ pub fn futex_stuck_census() {
             crate::sched::for_each_task_try(|task| {
                 // SAFETY: diagnostic reads under the for_each_task
                 // contract.
-                let tk = unsafe { &*task };
+                let tk = crate::sched::edges::task_shared(task);
                 // 60th: cap 24 -> 40 — samgr's libffrt/libipc mappings
                 // sort AFTER the first 24 file VMAs, and the wedge frame
                 // chain (TXN-HANG-BWR ffrt-chain uret addrs) lands in
@@ -6343,7 +5389,7 @@ pub fn futex_stuck_census() {
                 if tk.pid() != samgr_pid || maps_n >= 72 {
                     return;
                 }
-                if let Some(aspace) = tk.address_space() {
+                if let Some(aspace) = tk.address_space_arc() {
                     if let Some(mgr) = aspace.vma_try_read() {
                         use crate::mm::vma::VmaType;
                         for vma in mgr.iter() {
@@ -6385,7 +5431,7 @@ pub fn futex_stuck_census() {
                 crate::sched::for_each_task_try(|task| {
                     // SAFETY: diagnostic reads under the for_each_task
                     // contract.
-                    let tk = unsafe { &*task };
+                    let tk = crate::sched::edges::task_shared(task);
                     if tk.tgid() as u32 != samgr_pid {
                         return;
                     }
@@ -6495,6 +5541,7 @@ pub fn futex_stuck_census() {
                         }
                         let _ = write!(prev_s, " {:#x}", a);
                     }
+                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                     crate::pr_warn!(
                         "FUX-CHAIN tid={} node={:#x} task={:#x} wt={} hops:{} prev:{}",
                         g.rep_tid,
@@ -6509,6 +5556,7 @@ pub fn futex_stuck_census() {
                         for &wv in g.rep_chn_head_win.iter() {
                             let _ = write!(win_s, "{:#x} ", wv);
                         }
+                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                         crate::pr_warn!(
                             "FUX-CHAIN-HEAD tid={} head={:#x} win:{}",
                             g.rep_tid,
@@ -6519,6 +5567,7 @@ pub fn futex_stuck_census() {
                 }
             }
             if graph_lines > 0 {
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "FUX-GRAPH-SUM samgr_pid={} groups={} (burst {})",
                     samgr_pid,
@@ -6583,7 +5632,7 @@ fn pool_full_backoff() {
         None => return,
     };
     let target = crate::drivers::timer::get_jiffies() + 1;
-    let pid = unsafe { (*current).pid() };
+    let pid = crate::sched::edges::task_shared(current).pid();
     // arch-s5: typed one-shot guard — the scope-exit Drop cancels the
     // registration (the old explicit trailing del_timer).
     let Some(wake) = crate::timer::WakeArmed::arm_jiffy(target, pid) else {
@@ -6596,26 +5645,18 @@ fn pool_full_backoff() {
         // Mark INTERRUPTIBLE BEFORE the final re-check (state-first
         // lost-wakeup discipline, same as sys_nanosleep).
         // SAFETY: current is the running task's pointer.
-        unsafe {
-            (*current).set_state(TaskState::new(TaskState::INTERRUPTIBLE));
-        }
+        crate::sched::edges::task_shared(current).set_state(TaskState::new(TaskState::INTERRUPTIBLE));
         if crate::drivers::timer::get_jiffies() >= target {
             // SAFETY: current is the running task's pointer.
-            unsafe {
-                (*current).set_state(TaskState::new(TaskState::RUNNING));
-            }
+            crate::sched::edges::task_shared(current).set_state(TaskState::new(TaskState::RUNNING));
             // A racing wake may have enqueued us while still executing —
             // take ourselves back off (NEW-C2 discipline).
             // SAFETY: current is the running task's pointer.
-            unsafe {
-                crate::sched::dequeue_task(&*current);
-            }
+            crate::sched::dequeue_task(crate::sched::edges::task_shared(current));
             break;
         }
         // SAFETY: schedule() operates on the current task.
-        unsafe {
-            crate::sched::schedule();
-        }
+        crate::sched::schedule();
     }
     drop(wake);
 }
@@ -6756,17 +5797,16 @@ pub fn futex_wake_in_mm(uaddr: usize, mm: usize, flags: u32, nr_wake: i32, bitse
                     let tn = THEFT_N
                         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     if tn < 32 {
-                        // SAFETY: read-only comm/pid of a waiter still
-                        // linked in this bucket under our lock.
-                        unsafe {
-                            crate::pr_warn!(
-                                "FUTEX-WAKE-THEFT waker mm={:#x} consumed waiter mm={:#x} uaddr={:#x} waiter tid {}",
-                                mm,
-                                waiter_mm,
-                                uaddr,
-                                (*woken_task).pid(),
-                            );
-                        }
+                        // Read-only pid of a waiter still linked in this
+                        // bucket under our lock (INV-SCE-2).
+                        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
+                        crate::pr_warn!(
+                            "FUTEX-WAKE-THEFT waker mm={:#x} consumed waiter mm={:#x} uaddr={:#x} waiter tid {}",
+                            mm,
+                            waiter_mm,
+                            uaddr,
+                            crate::sched::edges::task_shared(woken_task).pid(),
+                        );
                     }
                 }
             }
@@ -6829,71 +5869,9 @@ pub fn futex_wake_in_mm(uaddr: usize, mm: usize, flags: u32, nr_wake: i32, bitse
         // and goes back to sleep — the later `woken = true` is a plain
         // store that schedules no one, and with no second FUTEX_WAKE the
         // waiter sleeps forever despite having been woken once.
-    // timer-gap lane: every WAKE's walk outcome (rt2xdbg=1, 128 lines) —
-    // uaddr, requested nr, matched/consumed ret, and the bucket chain
-    // length at walk time. The pi_min wedge: did the gow WAKE even SEE
-    // the parked waiters?
-    if crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1") {
-        static FWW: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        if FWW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 128 {
-            use crate::dfx::taskdump::putc_brief as putchar;
-            fn ph(mut v: u64) {
-                for _ in 0..16 {
-                    let n = (v >> 60) as u8;
-                    putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-                    v <<= 4;
-                }
-            }
-            let mut chain = 0u64;
-            let mut idx = head.head;
-            while let Some(i) = idx {
-                chain += 1;
-                if chain > 64 {
-                    break;
-                }
-                let s = WAITER_POOL[i].lock_irqsave();
-                idx = s.as_ref().map(|w| w.next).flatten();
-            }
-            for &b in b"FWW uaddr=0x" { putchar(b); }
-            ph(uaddr as u64);
-            for &b in b" nr=" { putchar(b); }
-            ph(nr_wake as u64);
-            for &b in b" ret=" { putchar(b); }
-            ph(ret as u64);
-            for &b in b" chain=" { putchar(b); }
-            ph(chain);
-            putchar(b'\n');
-        }
-    }
-
         let woken_n = wake_list.len();
-    // oh67: for the watched lock words, name WHO the wake consumed —
-    // a wake returning ret=1 that consumes a task which never proceeds
-    // names a stolen/stale waiter (the frozen-mutex wedge shape).
-    let oh67_watch = {
-        let a = FUXWATCH_ADDR.load(Relaxed2::Relaxed);
-        let b2 = FUXWATCH2_ADDR.load(Relaxed2::Relaxed);
-        uaddr as u64 == a || uaddr as u64 == b2
-    };
     for task in wake_list {
         if !task.is_null() {
-            if oh67_watch {
-                static WOKE_N: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if WOKE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-                    // SAFETY: the task is linked in this bucket under our
-                    // lock; cannot be freed while we hold it.
-                    let tk = unsafe { &*task };
-                    crate::pr_warn!(
-                        "FUXW-WOKE uaddr={:#x} woken tid={} tgid={} state={:#x}",
-                        uaddr,
-                        tk.pid(),
-                        tk.tgid(),
-                        tk.state().bits()
-                    );
-                }
-            }
             // R12-2 wake-under-bucket, now compile-checked: the proof
             // minted by the bucket guard is what the nested GRQ acquire
             // requires (INV-LOCK-5 forward; D-11).
@@ -6920,9 +5898,10 @@ pub fn futex_wake_in_mm(uaddr: usize, mm: usize, flags: u32, nr_wake: i32, bitse
             core::sync::atomic::AtomicU32::new(0);
         let n = MISS0_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if n < 240 {
-            let waker = crate::sched::current().map(|t| unsafe {
-                ((*t).pid(), (*t).tgid() as u32)
+            let waker = crate::sched::current().map(|t| {
+                (t.pid(), t.tgid() as u32)
             });
+            // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
             crate::pr_warn!("FUXW-MISS0 #{} uaddr={:#x} waker={:?}", n, uaddr, waker);
         } else {
             MISS0_DUP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -6951,7 +5930,7 @@ pub fn futex_wake_in_mm(uaddr: usize, mm: usize, flags: u32, nr_wake: i32, bitse
         if let Some(t) = crate::sched::current() {
             // SAFETY: sched::current() yields the current task for the
             // duration of this syscall.
-            waker_pid = unsafe { (*t).pid() };
+            waker_pid = crate::sched::edges::task_shared(t).pid();
         }
         for (bi, b) in HASH_HEADS.iter().enumerate() {
             let mut h = b.lock_irqsave();
@@ -6977,7 +5956,7 @@ pub fn futex_wake_in_mm(uaddr: usize, mm: usize, flags: u32, nr_wake: i32, bitse
                         if !task.is_null() {
                             // SAFETY: the task is linked in the bucket; it
                             // cannot be freed while we hold the lock.
-                            let c = unsafe { (*task).comm() };
+                            let c = crate::sched::edges::task_shared(task).comm();
                             wcomm.copy_from_slice(c);
                         }
                         let name = core::str::from_utf8(
@@ -6993,6 +5972,7 @@ pub fn futex_wake_in_mm(uaddr: usize, mm: usize, flags: u32, nr_wake: i32, bitse
                         // wake shows waiter-phys != waker-phys with the same
                         // uaddr: the phys-keyed bucket moved and the wake
                         // scanned the waker's bucket only.
+                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                         crate::pr_warn!(
                             "futex-wake-miss: uaddr={:#x} waker pid {} key(mm={:#x},shared={},phys={:#x}) found waiter pid-key mm={:#x} phys={:#x} bucket {} waiter-comm {}",
                             uaddr,
@@ -7034,6 +6014,13 @@ pub fn futex_wait(uaddr: usize, flags: u32, val: u32, bitset: u32) -> i64 {
 
 /// FUTEX_WAIT with an optional jiffies deadline (see do_futex).
 pub fn futex_wait_timeout(uaddr: usize, flags: u32, val: u32, bitset: u32, deadline: Option<u64>) -> i64 {
+    // The reference's __might_sleep at the park boundary: a futex wait
+    // parks the task — a nonzero preempt count here means the caller
+    // holds a raw-lock bracket ACROSS the park (sleep-in-atomic), which
+    // migrates the bracket's release to another cpu on wake (the
+    // count-split producer family). might_sleep_check is the reference
+    // might_sleep's hunting-phase twin.
+    crate::interrupt::preempt::might_sleep_check("futex-wait-park");
     if bitset == 0 {
         return -EINVAL as i64;
     }
@@ -7069,9 +6056,7 @@ pub fn futex_wait_timeout(uaddr: usize, flags: u32, val: u32, bitset: u32, deadl
         // Re-check value under lock (prevents lost wakeup).
         // SAFETY: get_user goes through the exception-table copy path; an
         // unmapped user address yields EFAULT instead of a kernel page fault.
-        let uval = match unsafe {
-            crate::arch::uaccess::get_user(uaddr_ptr as *const u32)
-        } {
+        let uval = match crate::sync::edges::word_read(uaddr_ptr as usize) {
             Some(v) => v,
             None => return -EFAULT as i64,
         };
@@ -7152,32 +6137,7 @@ pub fn futex_wait_timeout(uaddr: usize, flags: u32, val: u32, bitset: u32, deadl
         // futex_cleanup gates its 512-bucket scan on it. We still hold the
         // bucket lock; the flag is only read by this task's own exit path,
         // so a plain store suffices.
-        unsafe {
-            (*current)
-                .futex_wait_enqueued
-                .store(true, core::sync::atomic::Ordering::Release);
-        }
-
-        // oh67: name WHO parks on the watched lock words (the frozen-mutex
-        // wedge: a waiter parked on M2.l that tid343-class unlocks keep
-        // consuming without the web progressing).
-        {
-            let a = FUXWATCH_ADDR.load(Relaxed2::Relaxed);
-            let b2 = FUXWATCH2_ADDR.load(Relaxed2::Relaxed);
-            if uaddr as u64 == a || uaddr as u64 == b2 {
-                static PARK_N: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if PARK_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-                    crate::pr_warn!(
-                        "FUXW-PARK uaddr={:#x} tid={} tgid={} val={:#x}",
-                        uaddr,
-                        current.pid(),
-                        current.tgid(),
-                        val
-                    );
-                }
-            }
-        }
+        crate::sched::edges::task_shared(current).futex_wait_enqueued.store(true, core::sync::atomic::Ordering::Release);
 
         // C8 wake-ordering invariant (sleeper side): in order — (1) our
         // waiter entry (task pointer, the flag the waker polls) is linked
@@ -7201,34 +6161,11 @@ pub fn futex_wait_timeout(uaddr: usize, flags: u32, val: u32, bitset: u32, deadl
         // SAFETY: current is the current task, valid for the duration of this
         // function.  We hold the hash bucket lock so futex_wake will see the
         // state transition before checking is_sleeping().
-        unsafe {
-            // timer-gap lane: the park edge for cpu0-pinned FIFO tasks
-            // (rt2xdbg=1, 64 lines) — the pi_min wedge question is
-            // whether the waiter ever parks on the word the waker walks.
-            if crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1")
-                && (*current).cpus_allowed() == 1
-            {
-                static FWT: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if FWT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    fn ph(mut v: u64) {
-                        for _ in 0..16 {
-                            let n = (v >> 60) as u8;
-                            putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-                            v <<= 4;
-                        }
-                    }
-                    for &b in b"FWT-PARK pid=0x" { putchar(b); }
-                    ph((*current).pid() as u64);
-                    for &b in b" uaddr=0x" { putchar(b); }
-                    ph(uaddr as u64);
-                    for &b in b" val=0x" { putchar(b); }
-                    ph(uval as u64);
-                    putchar(b'\n');
-                }
-            }
-            (*current).set_state(TaskState::new(TaskState::INTERRUPTIBLE));
+        {
+            // INV-SCE-2: current is the parking task itself; the bucket
+            // lock holds the chain stable (see the comment above).
+            let current_t = crate::sched::edges::task_shared(current);
+            current_t.set_state(TaskState::new(TaskState::INTERRUPTIBLE));
         }
 
         // Release the hash bucket lock.  The Release semantics ensure that the
@@ -7300,7 +6237,7 @@ pub fn futex_wait_timeout(uaddr: usize, flags: u32, val: u32, bitset: u32, deadl
                 };
                 if !woken {
                     remove_waiter(live_bucket, waiter_idx);
-                    return -crate::syscall::errno::EINTR as i64;
+                    return -crate::errno::constants::EINTR as i64;
                 }
             }
         }
@@ -7338,11 +6275,7 @@ pub fn futex_wait_timeout(uaddr: usize, flags: u32, val: u32, bitset: u32, deadl
                     FUX_POOL_USED.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
                     // Residency flag (see Task::futex_wait_enqueued): the
                     // waker's unlink left the flag set for us to clear here.
-                    unsafe {
-                        (*current)
-                            .futex_wait_enqueued
-                            .store(false, core::sync::atomic::Ordering::Release);
-                    }
+                    crate::sched::edges::task_shared(current).futex_wait_enqueued.store(false, core::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -7402,10 +6335,7 @@ fn remove_waiter(bucket_idx: usize, target_idx: usize) {
                 // chain (see Task::futex_wait_enqueued).
                 if let Some(w) = slot.as_ref() {
                     if !w.task.is_null() {
-                        unsafe {
-                            (*w.task).futex_wait_enqueued
-                                .store(false, core::sync::atomic::Ordering::Release);
-                        }
+                        crate::sched::edges::task_shared(w.task).futex_wait_enqueued.store(false, core::sync::atomic::Ordering::Release);
                     }
                 }
                 n
@@ -7433,10 +6363,7 @@ fn remove_waiter(bucket_idx: usize, target_idx: usize) {
                     let n = target_slot.as_ref().and_then(|w| w.next);
                     if let Some(w) = target_slot.as_ref() {
                         if !w.task.is_null() {
-                            unsafe {
-                                (*w.task).futex_wait_enqueued
-                                    .store(false, core::sync::atomic::Ordering::Release);
-                            }
+                            crate::sched::edges::task_shared(w.task).futex_wait_enqueued.store(false, core::sync::atomic::Ordering::Release);
                         }
                     }
                     n
@@ -7462,6 +6389,7 @@ fn remove_waiter(bucket_idx: usize, target_idx: usize) {
             // Unreachable while the invariants hold (we held the bucket
             // the waiter itself says it is linked into): surface it
             // rather than silently leaking the slot, but do not spin.
+            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
             crate::pr_warn!(
                 "futex-remove-miss: slot {} bucket {} not in chain",
                 target_idx,
@@ -7491,7 +6419,7 @@ pub fn futex_cleanup(task: *mut Task) {
     // ~90us block under TCG).
     // SAFETY: do_exit calls this in the task's own context; no other CPU
     // stores the flag for this task concurrently.
-    if !unsafe { (*task).futex_wait_enqueued.load(core::sync::atomic::Ordering::Acquire) } {
+    if !crate::sched::edges::task_shared(task).futex_wait_enqueued.load(core::sync::atomic::Ordering::Acquire) {
         return;
     }
 
@@ -7551,9 +6479,7 @@ pub fn futex_cleanup(task: *mut Task) {
     // task — the flag is now false for good (this is the task's own exit
     // context; no new wait can start).
     // SAFETY: same context argument as the load above.
-    unsafe {
-        (*task).futex_wait_enqueued.store(false, core::sync::atomic::Ordering::Release);
-    }
+    crate::sched::edges::task_shared(task).futex_wait_enqueued.store(false, core::sync::atomic::Ordering::Release);
     Task::wake_up(task);
 }
 
@@ -7612,11 +6538,8 @@ pub fn futex_parse_timeout_ns(
     }
     let mut buf = [0u8; 16];
     // SAFETY: access_ok-validated user pointer; exception-table copy.
-    let uncopied = unsafe {
-        crate::arch::uaccess::copy_from_user(
-            buf.as_mut_ptr(), timeout_ptr as *const u8, 16,
-        )
-    };
+    let uncopied =
+        crate::sync::edges::copy_from_user_bytes(buf.as_mut_ptr(), timeout_ptr as usize, 16);
     if uncopied > 0 {
         return Err(EFAULT);
     }
@@ -7640,7 +6563,7 @@ pub fn futex_parse_timeout_ns(
         // realtime clock — rebase onto the monotonic timebase the wake
         // timers use. A deadline already in the past saturates to 0 and
         // expires on the next check (Linux returns ETIMEDOUT promptly).
-        let wall = crate::syscall::time::wall_epoch_offset_ns() as u128;
+        let wall = crate::timer::wall_epoch_offset_ns() as u128;
         let spec = spec_ns as u128;
         Ok(Some(spec.saturating_sub(wall) as u64))
     } else {
@@ -7714,7 +6637,7 @@ pub fn futex_requeue(
         let mut head1 = HASH_HEADS[futex_hash(&key1)].lock_irqsave();
         if is_cmp {
             // SAFETY: exception-table protected read; unmapped → EFAULT.
-            match unsafe { crate::arch::uaccess::get_user(uaddr as *const u32) } {
+            match crate::sync::edges::word_read(uaddr) {
                 Some(uval) if uval == cmpval => {}
                 Some(_) => return -EAGAIN as i64,
                 None => return -EFAULT as i64,
@@ -7763,7 +6686,7 @@ pub fn futex_requeue(
         // (reference futex_get_value_locked + EAGAIN at out_unlock).
         if is_cmp {
             // SAFETY: exception-table protected read; unmapped → EFAULT.
-            match unsafe { crate::arch::uaccess::get_user(uaddr as *const u32) } {
+            match crate::sync::edges::word_read(uaddr) {
                 Some(uval) if uval == cmpval => {}
                 Some(_) => return -EAGAIN as i64,
                 None => return -EFAULT as i64,
@@ -7845,7 +6768,7 @@ pub fn futex_requeue(
         // depth for the residency-fastpath residue.
         for task in &wake_list {
             if !task.is_null() {
-                let pid = unsafe { (**task).pid() };
+                let pid = crate::sched::edges::task_shared(*task).pid();
                 let fresh = crate::process::pid_hash::pid_hash_lookup(pid);
                 if fresh == *task {
                     Task::wake_up_in_futex_bucket(*task, &head1.proof());
@@ -7880,7 +6803,7 @@ pub fn futex_requeue(
         // always resident here, so the observable contract matches.
         if is_cmp {
             // SAFETY: exception-table protected read; unmapped → EFAULT.
-            match unsafe { crate::arch::uaccess::get_user(uaddr as *const u32) } {
+            match crate::sync::edges::word_read(uaddr) {
                 Some(uval) if uval == cmpval => {}
                 Some(_) => return -EAGAIN as i64,
                 None => return -EFAULT as i64,
@@ -8000,7 +6923,7 @@ pub fn futex_requeue(
         // the nested GRQ acquire — INV-LOCK-5 class crossing).
         for task in &wake_list {
             if !task.is_null() {
-                let pid = unsafe { (**task).pid() };
+                let pid = crate::sched::edges::task_shared(*task).pid();
                 let fresh = crate::process::pid_hash::pid_hash_lookup(pid);
                 if fresh == *task {
                     Task::wake_up_in_futex_bucket(*task, &guard_lo.proof());
@@ -8093,9 +7016,7 @@ pub fn futex_wake_op(
     {
         let _head2 = HASH_HEADS[bucket2].lock_irqsave();
         // SAFETY: exception-table protected access; EFAULT on bad pointer.
-        let old = match unsafe {
-            crate::arch::uaccess::get_user(uaddr2 as *const u32)
-        } {
+        let old = match crate::sync::edges::word_read(uaddr2) {
             Some(v) => v,
             None => return -EFAULT as i64,
         };
@@ -8117,9 +7038,7 @@ pub fn futex_wake_op(
             FUTEX_OP_CMP_GE => old_i >= cmparg,
             _ => unreachable!("cmp range checked in futex_wake_op_decode"),
         };
-        if unsafe {
-            !crate::arch::uaccess::put_user(uaddr2 as *mut u32, new)
-        } {
+        if !crate::sync::edges::word_write(uaddr2 as usize, new) {
             return -EFAULT as i64;
         }
     }
@@ -8141,15 +7060,14 @@ pub fn futex_wake_op(
 /// DFX: dump the live state of a futex word + its waiter chain.
 #[cfg(feature = "dfx-futex-trace")]
 pub fn dfx_dump_futex_state(uaddr: usize, parked_pid: u32) {
-    use crate::dfx::taskdump::{taskdump_dec, taskdump_raw_line};
-    use crate::dfx::taskdump::dump_syscall_ring_for;
+    use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
     let bucket = uaddr % HASH_SIZE;
     taskdump_raw_line(b"FTX-STATE u=");
     taskdump_dec(uaddr as u64);
     // The user word and its neighbours (16 words starting uaddr-16).
     for i in 0..4 {
         let a = uaddr + 16 * i;
-        match unsafe { crate::arch::uaccess::get_user(a as *const u32) } {
+        match crate::sync::edges::word_read(a) {
             Some(v) => {
                 taskdump_raw_line(b" +");
                 taskdump_dec(i as u64 * 4);
@@ -8167,7 +7085,7 @@ pub fn dfx_dump_futex_state(uaddr: usize, parked_pid: u32) {
     taskdump_dec(bucket as u64);
     taskdump_raw_line(b" chain:");
     let head = HASH_HEADS[bucket].lock_irqsave();
-    let mut idx = *head;
+    let mut idx = head.head;
     let mut n = 0;
     while let Some(i) = idx {
         let (t, ua, wk) = {
@@ -8181,7 +7099,7 @@ pub fn dfx_dump_futex_state(uaddr: usize, parked_pid: u32) {
         taskdump_dec(i as u64);
         if !t.is_null() {
             taskdump_raw_line(b" pid=");
-            taskdump_dec(unsafe { (*t).pid() as u64 });
+            taskdump_dec(crate::sched::edges::task_shared(t).pid() as u64);
         }
         taskdump_raw_line(b" u=");
         taskdump_dec(ua as u64);
@@ -8201,13 +7119,6 @@ pub fn dfx_dump_futex_state(uaddr: usize, parked_pid: u32) {
     }
     drop(head);
     taskdump_raw_line(b"\n");
-    // Also replay this task's recent syscalls (completed ones) from the
-    // forensic ring — the parked wait never records, so the tail shows
-    // exactly what led up to it. One-shot: the ring is global/boot-long.
-    static RING_DUMPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if !RING_DUMPED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        dump_syscall_ring_for(parked_pid);
-    }
 }
 
 /// do_futex - main dispatch function
@@ -8249,12 +7160,12 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
         {
             if let Some(t) = crate::sched::current() {
                 // SAFETY: read-only tgid of the current task.
-                let tgid = unsafe { (*t).tgid() as u32 };
+                let tgid = crate::sched::edges::task_shared(t).tgid() as u32;
                 // SAFETY: pid-hash lookup of the tgid leader; read-only
                 // comm read.
-                let lead = unsafe { crate::sched::find_task_by_pid(tgid) };
+                let lead = crate::sched::find_task_by_pid(tgid);
                 if !lead.is_null()
-                    && unsafe { (*lead).comm() }.starts_with(b"udisksd")
+                    && crate::sched::edges::task_shared(lead).comm().starts_with(b"udisksd")
                 {
                     let _ = RWFRZ_EXIT_WATCH_TGID.compare_exchange(
                         0,
@@ -8307,7 +7218,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
                 [const { core::sync::atomic::AtomicBool::new(false) }; CTDE_SLOTS];
             if let Some(t) = crate::sched::current() {
                 // SAFETY: read-only pid/tgid of the current task.
-                let (tid, tgid) = unsafe { ((*t).pid() as u32, (*t).tgid() as u32) };
+                let (tid, tgid) = { (t.pid() as u32, t.tgid() as u32) };
                 let now = crate::drivers::timer::get_jiffies() as u32;
                 let mut slot = usize::MAX;
                 let mut fire = false;
@@ -8337,6 +7248,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
                     }
                 }
                 if fire {
+                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                     crate::pr_warn!(
                         "CTD-EARLY tgid={} tid={} word=0x3fbf13e6a8 val={:#x} (held >=2s — full decode now)",
                         tgid,
@@ -8360,9 +7272,10 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
                 let c = RWFRZ_WATCH_CNT.fetch_add(1, Relaxed);
                 if c < RWFRZ_WATCH_BUDGET.load(core::sync::atomic::Ordering::Relaxed) {
                     let (tid, tgid) = match crate::sched::current() {
-                        Some(t) => unsafe { ((*t).pid(), (*t).tgid()) },
+                        Some(t) => { (t.pid(), t.tgid()) },
                         None => (0, 0),
                     };
+                    // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
                     crate::pr_warn!(
                         "RWFRZ-WATCH #{} tid={} tgid={} op={} uaddr={:#x} val={:#x} jif={}",
                         c,
@@ -8412,19 +7325,19 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
     {
         use core::sync::atomic::Ordering::Relaxed;
         let cur_tgid =
-            crate::sched::current().map(|t| unsafe { (*t).tgid() as u32 });
+            crate::sched::current().map(|t| crate::sched::edges::task_shared(t).tgid() as u32);
         // sc185: the SA-5100 parcel latch never fired in sc184 (zero FXDV
         // lines), so also latch by process name — the first futex from any
         // thread of "hdf_devmgr" latches its tgid. The parcel matcher stays
         // (earlier latch = earlier coverage), this is the backstop.
         if FXDV_PID.load(Relaxed) == 0 {
             if let Some(t) = crate::sched::current() {
-                let comm = unsafe { (*t).comm() };
+                let comm = crate::sched::edges::task_shared(t).comm();
                 let name = core::str::from_utf8(&comm[..])
                     .unwrap_or("")
                     .trim_end_matches('\0');
                 if name == "hdf_devmgr" {
-                    fxdv_latch_devmgr(unsafe { (*t).tgid() as u32 });
+                    fxdv_latch_devmgr(crate::sched::edges::task_shared(t).tgid() as u32);
                 }
             }
         }
@@ -8448,72 +7361,22 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
                     }
                 }
             }
-            // 70th (ohw84 decode): the frozen devmgr words carry states no
-            // clean musl path produces (a stale EBUSY fast-path marker with
-            // every task of the tgid parked as a waiter, and a no-owner
-            // 0x80000000 word), and uncontended lock/unlock never syscalls,
-            // so the writers are invisible to WAIT/WAKE tracing alone. At
-            // the FIRST waiter-bit WAIT from devmgr, arm the sc57 write
-            // watchpoint on that word's PAGE (the mutex cluster — the
-            // stub/svc/holder locks — shares one page in every observed
-            // boot) and on the second distinct word; fuxwatch then logs
-            // every write (tid, rip, old->new) from that moment on.
-            if is_rw_wait {
-                let s1 = FUXWATCH_ADDR.load(Relaxed);
-                if s1 == 0 {
-                    FUXWATCH_ADDR.store(uaddr as u64, Relaxed);
-                    crate::dfx::taskdump::ensure_defer_thread();
-                    crate::pr_warn!("FXDV-ARM slot1={:#x} jif={}", uaddr, crate::drivers::timer::get_jiffies());
-                } else if (s1 as usize) != uaddr && FUXWATCH2_ADDR.load(Relaxed) == 0 {
-                    FUXWATCH2_ADDR.store(uaddr as u64, Relaxed);
-                    crate::dfx::taskdump::ensure_defer_thread();
-                    crate::pr_warn!("FXDV-ARM slot2={:#x} jif={}", uaddr, crate::drivers::timer::get_jiffies());
-                }
-                // 70th (ohw86): birth-curve sampler — on every traced devmgr
-                // futex, sample slot1's word AND its +0x94 neighbor (the
-                // mutex cluster: sem at mutex-0x94 in every observed boot;
-                // ohw86 proved the frozen mutex took its last write BEFORE
-                // any wait armed the page watch) and print each CHANGE.
-                // The final 0->0x10 transition's timestamp brackets the
-                // founder to the second, before any watch can arm.
-                if let Some(t) = crate::sched::current() {
-                    let base = FUXWATCH_ADDR.load(Relaxed) as usize;
-                    if base != 0 {
-                        static LAST1: [core::sync::atomic::AtomicU32; 2] =
-                            [const { core::sync::atomic::AtomicU32::new(u32::MAX) }; 2];
-                        for (k, wa) in [base, base.wrapping_add(0x94)].iter().enumerate() {
-                            if let Some(w) = unsafe { read_u32_via_task(t, *wa) } {
-                                let prev = LAST1[k].load(Relaxed);
-                                if w != prev {
-                                    LAST1[k].store(w, Relaxed);
-                                    crate::pr_warn!(
-                                        "FXDV-CURVE word{:+#x} {:#x} -> {:#x} jif={} tid={}",
-                                        if k == 0 { 0 } else { 0x94 },
-                                        prev,
-                                        w,
-                                        crate::drivers::timer::get_jiffies(),
-                                        unsafe { (*t).pid() }
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
                 // FXDV-WORD: the word's live value at every traced wait —
                 // the formation curve (0x10 -> 0x80000010 -> stuck) with
                 // the waiter's own expected val beside it decides
                 // stale-marker vs racing-writer vs kernel stomp.
                 if let Some(t) = crate::sched::current() {
-                    if let Some(w) = unsafe { read_u32_via_task(t, uaddr) } {
+                    if let Some(w) = crate::sync::edges::read_u32_via_task(t, uaddr) {
                         let c = if addr_idx == usize::MAX {
                             0
                         } else {
                             FXDV_CNT[addr_idx].load(Relaxed)
                         };
                         if c < 8 || c % 32 == 0 {
+                            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                             crate::pr_warn!(
                                 "FXDV-WORD tid={} uaddr={:#x} word={:#x} want={:#x} jif={}",
-                                unsafe { (*t).pid() },
+                                crate::sched::edges::task_shared(t).pid(),
                                 uaddr,
                                 w,
                                 val,
@@ -8522,7 +7385,6 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
                         }
                     }
                 }
-            }
             let interesting = is_rw_wait
                 || (matches!(cmd, FUTEX_WAKE) && addr_idx != usize::MAX && val != 0);
             if interesting {
@@ -8536,6 +7398,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
                         FXDV_CNT[addr_idx].fetch_add(1, Relaxed)
                     };
                     if c < 12 || c % 16 == 0 {
+                        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
                         crate::pr_warn!(
                             "FXDV #{} tid={} op={} uaddr={:#x} val={:#x} jif={}",
                             n,
@@ -8585,6 +7448,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
             use core::sync::atomic::Ordering::Relaxed as R2;
             let n = FXDV2_N.fetch_add(1, R2);
             if n < 500 {
+                // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
                 crate::pr_warn!(
                     "FXDV2 #{} tgid={} tid={} op={} uaddr={:#x} val={:#x} jif={}",
                     n,
@@ -8607,8 +7471,8 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
 
     #[cfg(feature = "dfx-futex-trace")]
     {
-        let pid = crate::sched::current().map(|t| unsafe { (*t).pid() as u64 }).unwrap_or(0);
-        use crate::dfx::taskdump::{taskdump_dec, taskdump_raw_line};
+        let pid = crate::sched::current().map(|t| crate::sched::edges::task_shared(t).pid() as u64).unwrap_or(0);
+        use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
         taskdump_raw_line(b"FTX ENTER pid=");
         taskdump_dec(pid);
         taskdump_raw_line(b" op=");
@@ -8661,9 +7525,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
                 return -EINVAL as i64;
             }
             // uaddr2 must be a readable user word (get_futex_key faults).
-            if unsafe {
-                crate::arch::uaccess::get_user(uaddr2 as *const u32).is_none()
-            } {
+            if crate::sync::edges::word_read(uaddr2).is_none() {
                 return -EFAULT as i64;
             }
             futex_requeue(uaddr, flags, val as i32, nr_requeue, uaddr2, val3, cmd == FUTEX_CMP_REQUEUE)
@@ -8731,9 +7593,10 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
                 let c = RWFRZ_WATCH_CNT.fetch_add(1, Relaxed);
                 if c < RWFRZ_WATCH_BUDGET.load(core::sync::atomic::Ordering::Relaxed) {
                     let (tid, tgid) = match crate::sched::current() {
-                        Some(t) => unsafe { ((*t).pid(), (*t).tgid()) },
+                        Some(t) => { (t.pid(), t.tgid()) },
                         None => (0, 0),
                     };
+                    // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
                     crate::pr_warn!(
                         "RWFRZ-WATCH-RET #{} tid={} tgid={} op={} uaddr={:#x} val={:#x} ret={} jif={}",
                         c,
@@ -8768,7 +7631,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
     ) {
         fuxw_push(cmd as u8, uaddr as u64, ret as i32);
     }
-    // 76th (launcher lane, rux:txnhunt (retired dfx=txnhunt)): samgr FFRT wake audit. The
+    // 76th (launcher lane, txnhang-gated): samgr FFRT wake audit. The
     // accountmgr ready-flag gate (ohw106): accountmgr's four SA-listener
     // subscribes post two subscribe-time OnAddSystemAbility notify tasks
     // into samgr's FFRT workHandler queue ~30 ms apart — the FIRST runs
@@ -8778,7 +7641,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
     // this tap prints every WAKE-class op issued by a samgr thread
     // during the first 70 s so the missing PostTask's wake (and its ret
     // — whether a parked worker was actually found) is visible. Zero
-    // cost when rux:txnhunt (retired dfx=txnhunt) is off.
+    // cost when the gate is off.
     if matches!(
         cmd,
         FUTEX_WAKE | FUTEX_WAKE_BITSET | FUTEX_WAKE_OP | FUTEX_REQUEUE | FUTEX_CMP_REQUEUE
@@ -8786,7 +7649,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
         let sp = crate::ipc::binder::binder_sareg_samgr_pid();
         if sp != 0 {
             let mine = crate::sched::current()
-                .map(|t| unsafe { (*t).tgid() == sp })
+                .map(|t| crate::sched::edges::task_shared(t).tgid() == sp)
                 .unwrap_or(false);
             if mine
                 && crate::trace::EVENT_TXNHANG.armed()
@@ -8803,6 +7666,7 @@ pub fn do_futex(uaddr: usize, op: i32, val: u32, _timeout: u64, uaddr2: usize, _
                         .map(|c| core::str::from_utf8(c).unwrap_or(""))
                         .unwrap_or("")
                         .trim_end_matches('\0');
+                    // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
                     crate::pr_warn!(
                         "SAMWAKE tid={} comm='{}' cmd={} uaddr={:#x} val={} ret={}",
                         tid,
@@ -8862,7 +7726,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
             // free one) and take one unit of its 3-dump budget.
             use core::sync::atomic::Ordering::Relaxed;
             let cur_tgid = crate::sched::current()
-                .map(|t| unsafe { (*t).tgid() as u32 })
+                .map(|t| crate::sched::edges::task_shared(t).tgid() as u32)
                 .unwrap_or(0);
             let mut tslot = usize::MAX;
             for i in 0..8 {
@@ -8894,12 +7758,13 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                 && crate::trace::EVENT_PARKDUMP.armed()
             {
                 if let Some(t) = crate::sched::current() {
-                    let tk = unsafe { &*t };
+                    let tk = crate::sched::edges::task_shared(t);
                     let comm = tk.comm();
                     let name = core::str::from_utf8(&comm[..])
                         .unwrap_or("")
                         .trim_end_matches('\0');
                     crate::trace::trace_parkdump(0, tk.pid(), uaddr as u64, val as u64);
+                    // HOTPATH-PRINT: switch/cmdline-gated (off by default).
                     crate::pr_warn!(
                         "RWFRZ-PARK #{} tid {} comm='{}' uaddr={:#x} val={:#x} (writer parking on {} readers)",
                         n,
@@ -8926,7 +7791,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                         }
                     }
                     // SAFETY: t is the current task, in its own syscall.
-                    unsafe { rwfz_stack_frames(t, "park", 12, 64, false) };
+                    rwfz_stack_frames(t, "park", 12, 64, false);
                 }
             }
         }
@@ -8947,7 +7812,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
     if matches!(op & FUTEX_CMD_MASK, FUTEX_WAIT | FUTEX_WAIT_BITSET) {
         if uaddr >= 0x7ffffffd0000 && uaddr < 0x7ffffffff000 {
             if let Some(t) = crate::sched::current() {
-                let tk = unsafe { &*t };
+                let tk = crate::sched::edges::task_shared(t);
                 let comm = core::str::from_utf8(&tk.comm()[..])
                     .unwrap_or("")
                     .trim_end_matches('\0');
@@ -8969,6 +7834,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                         && crate::trace::EVENT_PARKDUMP.armed()
                     {
                         crate::trace::trace_parkdump(1, tk.pid(), uaddr as u64, val as u64);
+                        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
                         crate::pr_warn!(
                             "APP-PARK #{} tid {} comm='{}' uaddr={:#x} val={:#x} op={:#x}",
                             n,
@@ -8996,6 +7862,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                     let _ = write!(s2, " {}", v);
                                 }
                             }
+                            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                             crate::pr_warn!("{}", s2);
                         }
                         // sc138 (Session Q): the FILTERED init ring — the
@@ -9022,6 +7889,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                 if v != 0 {
                                     if shown % 128 == 0 {
                                         if !chunk.is_empty() {
+                                            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                             crate::pr_warn!("{}", chunk);
                                         }
                                         chunk = alloc::string::String::new();
@@ -9032,6 +7900,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                 }
                             }
                             if !chunk.is_empty() {
+                                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                 crate::pr_warn!("{}", chunk);
                             }
                             // newest 96 with a0
@@ -9045,6 +7914,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                     let _ = write!(s3, " {}@{:#x}", v, a0);
                                 }
                             }
+                            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                             crate::pr_warn!("{}", s3);
                             // sc143: the birth window (fork-exit onward),
                             // immune to loop churn.
@@ -9057,6 +7927,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                     let _ = write!(s4, " {}@{:#x}", v, a0);
                                 }
                             }
+                            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                             crate::pr_warn!("{}", s4);
                         }
                         // sc125 (Session P): the pre-park FAILING-syscall
@@ -9087,12 +7958,13 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                     );
                                 }
                             }
+                            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                             crate::pr_warn!("{}", s);
                         }
                         // SAFETY: t is the current task, in its own syscall.
-                        unsafe { rwfz_stack_frames(t, "apppark", 12, 96, false) };
+                        rwfz_stack_frames(t, "apppark", 12, 96, false);
                         // sc139: the call-site-validated caller chain.
-                        unsafe { apppark_rets(t) };
+                        apppark_rets(t);
                         // sc136 (Session Q): the park chain's caller frame
                         // (raw ustack slot[12] 0x7ff0816ff8a8 family) sits
                         // in a lib VMA never printed by the frames scan
@@ -9151,6 +8023,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                         vm.file_size() as usize,
                                         path
                                     );
+                                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                     crate::pr_warn!("{}", v);
                                 }
                             }
@@ -9255,6 +8128,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                         probe_file_path(&f),
                                         kind
                                     );
+                                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                     crate::pr_warn!("{}", v);
                                     shown += 1;
                                     if shown >= 16 {
@@ -9281,22 +8155,16 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                     Some(top) => {
                                         #[cfg(feature = "x86_64")]
                                         {
-                                            unsafe {
-                                                let regs = (top.wrapping_sub(
-                                                    crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-                                                ))
-                                                    as *const crate::arch::x86_64::pt_regs::PtRegs;
-                                                (*regs).rsp as usize
+                                            {
+                                                let regs = crate::sched::edges::pt_regs_at_top(top);
+                                                regs.rsp as usize
                                             }
                                         }
                                         #[cfg(feature = "riscv64")]
                                         {
-                                            unsafe {
-                                                let regs = (top.wrapping_sub(
-                                                    crate::arch::riscv64::pt_regs::PT_REGS_SIZE,
-                                                ))
-                                                    as *const crate::arch::riscv64::pt_regs::PtRegs;
-                                                (*regs).sp as usize
+                                            {
+                                                let regs = crate::sched::edges::pt_regs_at_top(top);
+                                                regs.sp as usize
                                             }
                                         }
                                         #[cfg(not(any(feature = "x86_64", feature = "riscv64")))]
@@ -9306,12 +8174,8 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                 };
                                 if rsp != 0 {
                                     let rd64 = |va: usize| -> Option<u64> {
-                                        let lo = unsafe {
-                                            read_u32_via_task(t, va)
-                                        }?;
-                                        let hi = unsafe {
-                                            read_u32_via_task(t, va + 4)
-                                        }?;
+                                        let lo = crate::sync::edges::read_u32_via_task(t, va)?;
+                                        let hi = crate::sync::edges::read_u32_via_task(t, va + 4)?;
                                         Some(lo as u64 | ((hi as u64) << 32))
                                     };
                                     if let Some(slot12) = rd64(rsp + 8 * 12) {
@@ -9332,7 +8196,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                             }
                                         }
                                         // VMA start bytes (ELF check)
-                                        if let Some(aspace2) = tk.address_space() {
+                                        if let Some(aspace2) = tk.address_space_arc() {
                                             let vmas2 = aspace2.vma_read();
                                             if let Some(vm) = vmas2.find(
                                                 crate::mm::page::VirtAddr::new(
@@ -9363,6 +8227,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                                 );
                                             }
                                         }
+                                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                         crate::pr_warn!("{}", v);
                                     }
                                 }
@@ -9373,6 +8238,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                             // strncpy stopped at the abstract NUL).
                             if n == 0 {
                                 for line in crate::net::unix::registry_snapshot() {
+                                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                     crate::pr_warn!("{}", line);
                                 }
                             }
@@ -9431,6 +8297,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                 let tid = crate::sched::current()
                     .map(|t| t.pid())
                     .unwrap_or(0);
+                // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
                 crate::pr_warn!(
                     "stkfutex: tid {} op={:#x} uaddr={:#x} val={:#x} comm='{}'",
                     tid,
@@ -9441,6 +8308,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                 );
                 let r = do_futex(uaddr, op, val, timeout, uaddr2, 0, val3);
                 rwfz_op_log(uaddr, op, val, r);
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!("stkfutex: tid {} -> {}", tid, r);
                 return r;
             }
@@ -9466,7 +8334,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
             )
         {
             let mine = crate::sched::current()
-                .map(|t| unsafe { (*t).tgid() == lt })
+                .map(|t| crate::sched::edges::task_shared(t).tgid() == lt)
                 .unwrap_or(false);
             if mine || word_hit {
                 let n = FXRS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -9535,7 +8403,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
         && crate::trace::EVENT_FUTEX_MISS.armed()
     {
         if let Some(t) = crate::sched::current() {
-            let tk = unsafe { &*t };
+            let tk = crate::sched::edges::task_shared(t);
             let comm = core::str::from_utf8(&tk.comm()[..])
                 .unwrap_or("")
                 .trim_end_matches('\0');
@@ -9545,13 +8413,11 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                 let n = FTW_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 if n < 240 {
                     let mut ts = [0u8; 16];
-                    let ts_ok = unsafe {
-                        crate::arch::uaccess::copy_from_user(
-                            ts.as_mut_ptr(),
-                            timeout as *const u8,
-                            ts.len(),
-                        ) == 0
-                    };
+                    let ts_ok = crate::sync::edges::copy_from_user_bytes(
+                        ts.as_mut_ptr(),
+                        timeout as usize,
+                        ts.len(),
+                    ) == 0;
                     let (sec, nsec) = if ts_ok {
                         (
                             u64::from(ts[0]) | (u64::from(ts[1]) << 8) | (u64::from(ts[2]) << 16)
@@ -9563,6 +8429,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                     } else {
                         (0, 0)
                     };
+                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                     crate::pr_warn!(
                         "FTWAIT #{} tid {} comm='{}' uaddr={:#x} val={:#x} op={:#x} ts={}{}.{:09}s",
                         n,
@@ -9592,6 +8459,7 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                 let _ = write!(s2, " {}", v);
                             }
                         }
+                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                         crate::pr_warn!("{}", s2);
                         let fcur = tk.last_fails_cur.load(Relaxed);
                         let mut s3 = alloc::string::String::new();
@@ -9604,10 +8472,12 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                 let _ = write!(s3, " nr{}=-{} a0={:#x}", v & 0xffff, v >> 16, a0);
                             }
                         }
+                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                         crate::pr_warn!("{}", s3);
                     }
                     let r = do_futex(uaddr, op, val, timeout, uaddr2, 0, val3);
                     rwfz_op_log(uaddr, op, val, r);
+                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                     crate::pr_warn!("FTWAIT #{} -> ret={}", n, r);
                     return r;
                 }
@@ -9722,14 +8592,15 @@ pub fn note_task_unlink(pid: u32, tgid: u32) {
     // page walk must not take pid-hash locks; PageTableWalker does not).
     let uaddr = RWFRZ_UADDR.load(core::sync::atomic::Ordering::Relaxed);
     if uaddr != 0 && tgid == RWFRZ_TGID.load(core::sync::atomic::Ordering::Relaxed) {
-        let t = unsafe { crate::sched::find_task_by_pid(pid) };
+        let t = crate::sched::find_task_by_pid(pid);
         if !t.is_null() {
-            let tk = unsafe { &*t };
+            let tk = crate::sched::edges::task_shared(t);
             let comm = tk.comm();
             let name = core::str::from_utf8(&comm[..])
                 .unwrap_or("")
                 .trim_end_matches('\0');
-            let word = unsafe { read_u32_via_task(t, uaddr) };
+            let word = crate::sync::edges::read_u32_via_task(t, uaddr);
+            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
             crate::pr_warn!(
                 "RWFRZ: EXIT-WORD tid {} comm='{}' word={:#x}",
                 pid,
@@ -9754,8 +8625,10 @@ fn exit_ring_dump_tgid(tgid: u32) {
     }
     drop(g);
     if s.is_empty() {
+        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
         crate::pr_warn!("RWFRZ: exit ring has NO exits for tgid {} — readers did not die by task unlink", tgid);
     } else {
+        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
         crate::pr_warn!("RWFRZ: exit ring for tgid {}:{}", tgid, s);
     }
 }
@@ -9800,10 +8673,11 @@ pub fn kill_dump_tgid(tgid: u32) {
     let mut hdr = alloc::string::String::new();
     let _ = write!(hdr, "KILLDUMP: tgid {} threads={}", tgid, threads.len());
     for &t in threads.iter() {
-        let tk = unsafe { &*t };
+        let tk = crate::sched::edges::task_shared(t);
         let comm = core::str::from_utf8(tk.comm()).unwrap_or("").trim_end_matches('\0');
         let _ = write!(hdr, " [{}:{}]", tk.pid(), comm);
     }
+    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
     crate::pr_warn!("{}", hdr);
     for &t in threads.iter() {
         // Park word: this task's live (unwoken) entry in the waiter pool.
@@ -9820,11 +8694,12 @@ pub fn kill_dump_tgid(tgid: u32) {
                 break;
             }
         }
-        let tk = unsafe { &*t };
+        let tk = crate::sched::edges::task_shared(t);
         let comm = core::str::from_utf8(tk.comm()).unwrap_or("").trim_end_matches('\0');
         match parked {
             Some((uaddr, bitset)) => {
-                let word = unsafe { read_u32_via_task(t, uaddr) };
+                let word = crate::sync::edges::read_u32_via_task(t, uaddr);
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "KILLDUMP: tid {} comm='{}' parked uaddr={:#x} bitset={:#x} word={:#x}",
                     tk.pid(),
@@ -9835,6 +8710,7 @@ pub fn kill_dump_tgid(tgid: u32) {
                 );
             }
             None => {
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "KILLDUMP: tid {} comm='{}' NOT on a futex (blocked in another syscall or runnable)",
                     tk.pid(),
@@ -9857,6 +8733,7 @@ pub fn kill_dump_tgid(tgid: u32) {
         // dump, frame walk) for such tasks; the header line already
         // counted them, so say why their lines are missing.
         let Some(_top) = tk.kernel_stack_top_checked() else {
+            // HOTPATH-PRINT: census/forensic emitter (1 Hz heartbeat- or wedge-gated caller; cold path).
             crate::pr_warn!(
                 "KILLDUMP: tid {} stack-freed (exited mid-census; entry-frame/wedge/frame-walk skipped)",
                 tk.pid()
@@ -9867,10 +8744,10 @@ pub fn kill_dump_tgid(tgid: u32) {
             let top = _top;
             #[cfg(feature = "x86_64")]
             {
-                let regs = (top.wrapping_sub(crate::arch::x86_64::pt_regs::PT_REGS_SIZE))
-                    as *const crate::arch::x86_64::pt_regs::PtRegs;
+                let regs = crate::sched::edges::pt_regs_at_top(top);
                 // SAFETY: diagnostic read of this task's entry frame.
-                let r = unsafe { &*regs };
+                let r = regs;
+                // HOTPATH-PRINT: census/forensic emitter (1 Hz heartbeat- or wedge-gated caller; cold path).
                 crate::pr_warn!(
                     "KILLDUMP: tid {} syscall nr={:#x} rdi={:#x} rsi={:#x} rdx={:#x} r10={:#x}",
                     tk.pid(),
@@ -9895,6 +8772,7 @@ pub fn kill_dump_tgid(tgid: u32) {
                     }
                 }
                 if !fdnote.is_empty() {
+                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                     crate::pr_warn!("KILLDUMP: tid {} {}", tk.pid(), fdnote);
                 }
                 // sc97 wedge forensics: the sc96 kills put the launcher
@@ -9905,10 +8783,10 @@ pub fn kill_dump_tgid(tgid: u32) {
                 // (iovec layout + payload head, path/fstype strings); and
                 // print the task run state so "parked" vs "runnable"
                 // (slow exit path) can be told apart.
-                unsafe { kill_dump_wedge(tk, t, r.orig_rax, [r.rdi, r.rsi, r.rdx]) };
+                kill_dump_wedge(tk, t, r.orig_rax, [r.rdi, r.rsi, r.rdx]);
             }
         }
-        unsafe { rwfz_stack_frames(t, "KILLDUMP", 10, 96, false) };
+        rwfz_stack_frames(t, "KILLDUMP", 10, 96, false);
     }
     // sc244: release the pins taken at collection (may free the last
     // references of the concurrently-dying threads — schedulable
@@ -9920,6 +8798,7 @@ pub fn kill_dump_tgid(tgid: u32) {
 
 /// sc97: type name for a File by fops identity (the kernel-image symbol
 /// at the ops address names any not listed here, offline via nm).
+#[cfg(feature = "x86_64")]
 fn kd_fd_type(file: &crate::fs::File) -> &'static str {
     let ops = match file.get_ops() {
         Some(o) => o as *const crate::fs::FileOps as *const (),
@@ -9951,8 +8830,10 @@ fn kd_fd_type(file: &crate::fs::File) -> &'static str {
 }
 
 /// sc97: deep dump of the wedged syscall's fd and user arguments.
-/// SAFETY: `t` is the live Task whose entry frame the args came from.
-unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
+/// `t` is the live Task whose entry frame the args came from (INV-SCE-2
+/// derivation; `tk` is its shared reference).
+#[cfg(feature = "x86_64")]
+fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
     use core::fmt::Write;
     // sc97 discriminator: RUNNING-state at SIGKILL time means the entry
     // frame's syscall may be STALE (task is executing userspace — e.g. a
@@ -9965,6 +8846,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
         }
         None => "n/a",
     };
+    // HOTPATH-PRINT: census/forensic emitter (1 Hz heartbeat- or wedge-gated caller; cold path).
     crate::pr_warn!(
         "KILLDUMP: tid {} state={:#x} on_cpu={} cfs_linked={} pick_state={} cpu={} utime={}t stime={}t",
         tk.pid(),
@@ -9994,6 +8876,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
             }
         };
         let us = if mhz > 0 { cycles / mhz } else { 0 };
+        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
         crate::pr_warn!(
             "KILLDUMP: demand-fault reads={} misses={} fillmisses={} cyc={} (~{}us avg={}us)",
             reads,
@@ -10010,6 +8893,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
                 let comm_str = core::str::from_utf8(comm)
                     .unwrap_or("")
                     .trim_end_matches('\0');
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "KILLDUMP: stime-page(FOCUS) comm='{}' rip_page={:#x} ticks={}",
                     comm_str,
@@ -10022,6 +8906,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
                 let comm_str = core::str::from_utf8(comm)
                     .unwrap_or("")
                     .trim_end_matches('\0');
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "KILLDUMP: stime-page comm='{}' rip_page={:#x} ticks={}",
                     comm_str,
@@ -10046,6 +8931,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
                 let _ = write!(line, " [{}:{}:{}]", fd, kd_fd_type(&f), f.path());
             }
         }
+        // HOTPATH-PRINT: census/forensic emitter (1 Hz heartbeat- or wedge-gated caller; cold path).
         crate::pr_warn!("{}", line);
     }
     // The syscall's primary fd (rdi for read/write/writev/ioctl-family).
@@ -10057,6 +8943,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
         {
             if let Some(f) = tk.try_fdtable().and_then(|fdt| fdt.get_file(fd as usize)) {
                 let ty = kd_fd_type(&f);
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "KILLDUMP: tid {} fd{} type={} flags={:#x}",
                     tk.pid(),
@@ -10068,9 +8955,10 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
                     "pipe" => {
                         if let Some(pipe) = crate::fs::pipe::pipe_of_file(&f) {
                             let (fill, cap, rc, wc) = pipe.diag_snapshot();
-                            let pipe_ptr = unsafe { *f.private_data.get() }
+                            let pipe_ptr = f.private_data_ptr()
                                 .map(|p| p as usize)
                                 .unwrap_or(0);
+                            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                             crate::pr_warn!(
                                 "KILLDUMP: tid {} pipe fill={}/{} rclosed={} wclosed={} ptr={:#x}",
                                 tk.pid(),
@@ -10088,7 +8976,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
                                 let holders_cell =
                                     core::cell::RefCell::new(alloc::string::String::new());
                                 crate::sched::for_each_task(|ht| {
-                                    let hk = unsafe { &*ht };
+                                    let hk = crate::sched::edges::task_shared(ht);
                                     if hk.pid() == 0 {
                                         return;
                                     }
@@ -10102,7 +8990,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
                                         {
                                             let hty = kd_fd_type(&hf);
                                             if hty == "pipe"
-                                                && unsafe { *hf.private_data.get() }
+                                                && hf.private_data_ptr()
                                                     == Some(pipe_ptr as *mut u8)
                                             {
                                                 let hcomm = core::str::from_utf8(hk.comm())
@@ -10125,6 +9013,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
                                     }
                                 });
                                 let holders = holders_cell.into_inner();
+                                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                 crate::pr_warn!(
                                     "KILLDUMP: tid {} pipe holders:{}",
                                     tk.pid(),
@@ -10138,6 +9027,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
                             let (qb, qt, cap, ql) = us.diag_snapshot();
                             let peer = us.dgram_peer.lock().clone();
                             let bound = us.bound_name.lock().clone();
+                            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                             crate::pr_warn!(
                                 "KILLDUMP: tid {} unix kind={:?} bound={:?} dgram_peer={:?} queued={}B truesize={} sndbuf={} qlen={}",
                                 tk.pid(),
@@ -10165,7 +9055,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
             // raw buffer for write.
             if nr == 20 {
                 let mut iovs = alloc::vec![0u8; 3 * 16];
-                let n = unsafe { read_bytes_via_task(t, args[1] as usize, &mut iovs) };
+                let n = crate::sync::edges::read_bytes_via_task(t, args[1] as usize, &mut iovs);
                 for i in 0..3 {
                     if n < (i + 1) * 16 {
                         break;
@@ -10173,7 +9063,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
                     let base = u64::from_le_bytes(iovs[i * 16..i * 16 + 8].try_into().unwrap());
                     let len = u64::from_le_bytes(iovs[i * 16 + 8..i * 16 + 16].try_into().unwrap());
                     let mut head = alloc::vec![0u8; 48];
-                    let hn = unsafe { read_bytes_via_task(t, base as usize, &mut head) };
+                    let hn = crate::sync::edges::read_bytes_via_task(t, base as usize, &mut head);
                     let mut txt = alloc::string::String::new();
                     for &b in &head[..hn] {
                         if b == 0 {
@@ -10185,6 +9075,7 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
                             txt.push('.');
                         }
                     }
+                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                     crate::pr_warn!(
                         "KILLDUMP: tid {} iov{} base={:#x} len={} head='{}'",
                         tk.pid(),
@@ -10198,14 +9089,16 @@ unsafe fn kill_dump_wedge(tk: &Task, t: *mut Task, nr: u64, args: [u64; 3]) {
         }
         2 => {
             // open(2): pathname at args[0]
-            let p = unsafe { read_cstr_via_task(t, args[0] as usize, 96) };
+            let p = crate::sync::futex::read_cstr_via_task(t, args[0] as usize, 96);
+            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
             crate::pr_warn!("KILLDUMP: tid {} open path='{}'", tk.pid(), p);
         }
         165 => {
             // mount(2): source/target/fstype at args[0..2]
-            let s = unsafe { read_cstr_via_task(t, args[0] as usize, 96) };
-            let tg = unsafe { read_cstr_via_task(t, args[1] as usize, 96) };
-            let ft = unsafe { read_cstr_via_task(t, args[2] as usize, 32) };
+            let s = crate::sync::futex::read_cstr_via_task(t, args[0] as usize, 96);
+            let tg = crate::sync::futex::read_cstr_via_task(t, args[1] as usize, 96);
+            let ft = crate::sync::futex::read_cstr_via_task(t, args[2] as usize, 32);
+            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
             crate::pr_warn!(
                 "KILLDUMP: tid {} mount src='{}' tgt='{}' fstype='{}'",
                 tk.pid(),
@@ -10241,6 +9134,7 @@ fn rwfz_op_log(uaddr: usize, op: i32, val: u32, result: i64) {
     let tid = crate::sched::current()
         .map(|t| t.pid() as u64)
         .unwrap_or(0);
+    // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above).
     crate::pr_warn!(
         "RWFRZ-OP #{} {} tid {} val={:#x} ret={}",
         n,
@@ -10251,88 +9145,20 @@ fn rwfz_op_log(uaddr: usize, op: i32, val: u32, result: i64) {
     );
 }
 
-/// Read up to `buf.len()` bytes in `task`'s user address space via its
-/// page tables, stopping at the first unmapped page (KILLDUMP sc97:
-/// iovec arrays, path strings, log payload heads of the wedged task).
-/// Returns how many bytes were actually read.
-/// SAFETY: `task` must be a live Task; read-only diagnostic walk.
-unsafe fn read_bytes_via_task(task: *const Task, va: usize, buf: &mut [u8]) -> usize {
-    let tk = unsafe { &*task };
-    let aspace = match tk.address_space() {
-        Some(a) => a,
-        None => return 0,
-    };
-    let root = aspace.root_ppn();
-    let mut done = 0usize;
-    while done < buf.len() {
-        let cur = va + done;
-        let (ppn, _) = match unsafe {
-            crate::arch::mm::mm_ops::PageTableWalker::walk(root, cur as u64)
-        } {
-            Some(p) => p,
-            None => break,
-        };
-        let pa = (ppn as usize) << 12;
-        let kv = crate::arch::mm::phys_to_virt(crate::arch::mm::PhysAddr::new(pa as u64))
-            .bits() as usize
-            + (cur & 0xfff);
-        let chunk = core::cmp::min(buf.len() - done, 0x1000 - (cur & 0xfff));
-        for i in 0..chunk {
-            buf[done + i] = unsafe { core::ptr::read_volatile((kv + i) as *const u8) };
-        }
-        done += chunk;
-    }
-    done
-}
-
-/// Printable snapshot of a NUL-terminated user string in `task`'s space.
-/// SAFETY: same contract as read_bytes_via_task.
-unsafe fn read_cstr_via_task(task: *const Task, va: usize, max: usize) -> alloc::string::String {
-    if va == 0 {
-        return alloc::string::String::from("(null)");
-    }
-    let mut raw = alloc::vec![0u8; max];
-    let n = unsafe { read_bytes_via_task(task, va, &mut raw) };
-    let end = raw[..n].iter().position(|&b| b == 0).unwrap_or(n);
-    let mut s = alloc::string::String::new();
-    for &b in &raw[..end] {
-        if (0x20..0x7f).contains(&b) {
-            s.push(b as char);
-        } else {
-            s.push('.');
-        }
-    }
-    s
-}
-
-/// Read one u32 in `task`'s user address space via its page tables
-/// (khungtaskd's get_user would read through the wrong mm).
-/// SAFETY: `task` must be a live Task; read-only diagnostic walk.
-unsafe fn read_u32_via_task(task: *const Task, va: usize) -> Option<u32> {
-    let tk = unsafe { &*task };
-    let aspace = tk.address_space()?;
-    let root = aspace.root_ppn();
-    let (ppn, _) =
-        unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va as u64)? };
-    let pa = (ppn as usize) << 12;
-    let kv = crate::arch::mm::phys_to_virt(crate::arch::mm::PhysAddr::new(pa as u64)).bits()
-        as usize
-        + (va & 0xfff);
-    Some(unsafe { core::ptr::read_volatile(kv as *const u32) })
-}
-
 /// 81st: read the parked word's CURRENT value through the parked
 /// task's page tables (shape test for the frozen-rwlock class).
-/// SAFETY: `task` must be live; read-only diagnostic walk.
-pub unsafe fn read_park_word_via_task(
-    task: *mut crate::process::Task,
-    word: u64,
-) -> Option<u32> {
+/// INV-SY-1 in crate::sync::edges owns the read; kept here as the
+/// pub face binder's diagnostic uses.
+pub fn read_park_word_via_task(task: *mut crate::process::Task, word: u64) -> Option<u32> {
     if task.is_null() || word < 0x1000 {
         return None;
     }
-    read_u32_via_task(task as *const Task, word as usize)
+    crate::sync::edges::read_u32_via_task(task as *const Task, word as usize)
 }
+
+// The cross-task user-memory diagnostic readers (read_bytes_via_task,
+// read_cstr_via_task, read_u32_via_task) moved into crate::sync::edges
+// (INV-SY-1).
 
 /// 81st: reader-identity scan for a FROZEN rwlock word. The 68th-era
 /// freeze dump needed waiters>=3 to adopt (our freezes carry 1-2 waiters:
@@ -10349,7 +9175,7 @@ pub fn rwfrz_reader_scan(tgid: u32, word: u64) {
     const FUTEX_SYSNO: u64 = 202;
     #[cfg(not(feature = "x86_64"))]
     const FUTEX_SYSNO: u64 = 0;
-    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+    let mut w = crate::debug::backtrace::ConsoleWriter::new();
     let mut hits = 0u32;
     let _ = writeln!(w, "RWFRZ-READERS tgid={} word={:#x}:", tgid, word);
     // ohw139 lesson: for_each_task runs the callback under the pid-hash
@@ -10363,7 +9189,7 @@ pub fn rwfrz_reader_scan(tgid: u32, word: u64) {
         }
         // SAFETY: pid-hash walk contract; reads confined to pt-regs and
         // the task's own user pages.
-        let tk = unsafe { &*t };
+        let tk = crate::sched::edges::task_shared(t);
         if tk.tgid() as u32 != tgid {
             return;
         }
@@ -10372,10 +9198,8 @@ pub fn rwfrz_reader_scan(tgid: u32, word: u64) {
         };
         #[cfg(feature = "x86_64")]
         let (sys, a0, rsp) = {
-            let regs = (top.wrapping_sub(
-                crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-            )) as *const crate::arch::x86_64::pt_regs::PtRegs;
-            unsafe { ((*regs).orig_rax, (*regs).rdi, (*regs).rsp) }
+            let regs = crate::sched::edges::pt_regs_at_top(top);
+            { (regs.orig_rax, regs.rdi, regs.rsp) }
         };
         #[cfg(not(feature = "x86_64"))]
         let (sys, a0, rsp) = (0u64, 0u64, 0u64);
@@ -10407,8 +9231,8 @@ pub fn rwfrz_reader_scan(tgid: u32, word: u64) {
             if va & 0xfff > 0xff8 {
                 continue; // page-cross split — skip
             }
-            let lo = unsafe { read_u32_via_task(t, va as usize) }.unwrap_or(0) as u64
-                | ((unsafe { read_u32_via_task(t, va as usize + 4) }.unwrap_or(0) as u64) << 32);
+            let lo = crate::sync::edges::read_u32_via_task(t, va as usize).unwrap_or(0) as u64
+                | ((crate::sync::edges::read_u32_via_task(t, va as usize + 4).unwrap_or(0) as u64) << 32);
             let near = lo >= word.saturating_sub(0x400)
                 && lo < word + 0x20
                 && (lo & 3) == (word & 3);
@@ -10442,7 +9266,7 @@ pub fn rwfrz_reader_scan(tgid: u32, word: u64) {
         );
         if sys == FUTEX_SYSNO && a0 != 0 {
             // what this reader is blocked on, plus its wait word's shape
-            let w0 = unsafe { read_u32_via_task(t, a0 as usize) }.unwrap_or(0);
+            let w0 = crate::sync::edges::read_u32_via_task(t, a0 as usize).unwrap_or(0);
             let _ = writeln!(w, "    parkword={:#x} val={:#x}", a0 as u64, w0);
         }
     });
@@ -10473,7 +9297,7 @@ pub fn rwfrz_reader_scan(tgid: u32, word: u64) {
     // entire hunt out of release builds. 64-bit page mask, plain literal.
     #[cfg(target_arch = "x86_64")]
     if word & 0xffff_ffff_f000 == 0x3fbf_13e000 {
-        let mut w2 = crate::dfx::backtrace::ConsoleWriter::new();
+        let mut w2 = crate::debug::backtrace::ConsoleWriter::new();
         let _ = writeln!(w2, "MHUNT-CANARY2 word={:#x}", word);
         let _ = writeln!(w2, "MHUNT tgid={} word={:#x}:", tgid, word);
         let mut rows = 0u32;
@@ -10487,7 +9311,7 @@ pub fn rwfrz_reader_scan(tgid: u32, word: u64) {
             }
             // SAFETY: pid-hash walk contract; reads confined to pt-regs
             // and the task's own user pages.
-            let tk = unsafe { &*t };
+            let tk = crate::sched::edges::task_shared(t);
             if tk.tgid() as u32 != tgid {
                 return;
             }
@@ -10500,10 +9324,8 @@ pub fn rwfrz_reader_scan(tgid: u32, word: u64) {
             // E0433 on `crate::arch::x86_64`. Same gating as the twin.
             #[cfg(feature = "x86_64")]
             let (sys, a0, rsp) = {
-                let regs = (top.wrapping_sub(
-                    crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-                )) as *const crate::arch::x86_64::pt_regs::PtRegs;
-                unsafe { ((*regs).orig_rax, (*regs).rdi, (*regs).rsp) }
+                let regs = crate::sched::edges::pt_regs_at_top(top);
+                { (regs.orig_rax, regs.rdi, regs.rsp) }
             };
             #[cfg(not(feature = "x86_64"))]
             let (sys, a0, rsp) = (0u64, 0u64, 0u64);
@@ -10525,8 +9347,8 @@ pub fn rwfrz_reader_scan(tgid: u32, word: u64) {
                 if va & 0xfff > 0xff8 {
                     continue; // page-cross split — skip
                 }
-                let lo = unsafe { read_u32_via_task(t, va as usize) }.unwrap_or(0) as u64
-                    | ((unsafe { read_u32_via_task(t, va as usize + 4) }.unwrap_or(0) as u64) << 32);
+                let lo = crate::sync::edges::read_u32_via_task(t, va as usize).unwrap_or(0) as u64
+                    | ((crate::sync::edges::read_u32_via_task(t, va as usize + 4).unwrap_or(0) as u64) << 32);
                 let cls = musl.map(|a| musl_off_class(a, lo)).unwrap_or(0);
                 if cls == 1 {
                     if nw < 3 {
@@ -10645,11 +9467,11 @@ pub fn musl_anchor(tgid: u32) -> Option<(u64, u64)> {
             return;
         }
         // SAFETY: diagnostic read under the for_each_task contract.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         if tk.tgid() as u32 != tgid {
             return;
         }
-        if let Some(aspace) = tk.address_space() {
+        if let Some(aspace) = tk.address_space_arc() {
             if let Some(mgr) = aspace.vma_try_read() {
                 for vma in mgr.iter() {
                     if !vma.flags().is_executable() {
@@ -10705,7 +9527,7 @@ pub fn malloc_holder_scan(tgid: u32, word: u64) {
     const FUTEX_SYSNO: u64 = 202;
     #[cfg(not(feature = "x86_64"))]
     const FUTEX_SYSNO: u64 = 0;
-    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+    let mut w = crate::debug::backtrace::ConsoleWriter::new();
     let _ = writeln!(w, "MHUNT tgid={} word={:#x}:", tgid, word);
     let mut rows = 0u32;
     let mut waiters = 0u32;
@@ -10718,7 +9540,7 @@ pub fn malloc_holder_scan(tgid: u32, word: u64) {
         }
         // SAFETY: pid-hash walk contract; reads confined to pt-regs and
         // the task's own user pages.
-        let tk = unsafe { &*t };
+        let tk = crate::sched::edges::task_shared(t);
         if tk.tgid() as u32 != tgid {
             return;
         }
@@ -10727,10 +9549,8 @@ pub fn malloc_holder_scan(tgid: u32, word: u64) {
         };
         #[cfg(feature = "x86_64")]
         let (sys, a0, rsp) = {
-            let regs = (top.wrapping_sub(
-                crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-            )) as *const crate::arch::x86_64::pt_regs::PtRegs;
-            unsafe { ((*regs).orig_rax, (*regs).rdi, (*regs).rsp) }
+            let regs = crate::sched::edges::pt_regs_at_top(top);
+            { (regs.orig_rax, regs.rdi, regs.rsp) }
         };
         #[cfg(not(feature = "x86_64"))]
         let (sys, a0, rsp) = (0u64, 0u64, 0u64);
@@ -10753,8 +9573,8 @@ pub fn malloc_holder_scan(tgid: u32, word: u64) {
             if va & 0xfff > 0xff8 {
                 continue; // page-cross split — skip
             }
-            let lo = unsafe { read_u32_via_task(t, va as usize) }.unwrap_or(0) as u64
-                | ((unsafe { read_u32_via_task(t, va as usize + 4) }.unwrap_or(0) as u64) << 32);
+            let lo = crate::sync::edges::read_u32_via_task(t, va as usize).unwrap_or(0) as u64
+                | ((crate::sync::edges::read_u32_via_task(t, va as usize + 4).unwrap_or(0) as u64) << 32);
             let cls = musl.map(|a| musl_off_class(a, lo)).unwrap_or(0);
             if cls == 1 {
                 if nw < 3 {
@@ -10913,7 +9733,7 @@ pub fn ctd_decode(tgid: u32, word: u64, tag: &str) {
     if !claimed {
         return;
     }
-    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+    let mut w = crate::debug::backtrace::ConsoleWriter::new();
     let _ = writeln!(
         w,
         "CTD-HEAD {} tgid={} word={:#x} jif={}",
@@ -10935,11 +9755,11 @@ pub fn ctd_decode(tgid: u32, word: u64, tag: &str) {
                 return;
             }
             // SAFETY: diagnostic read under the for_each_task contract.
-            let tk = unsafe { &*task };
+            let tk = crate::sched::edges::task_shared(task);
             if tk.tgid() as u32 != tgid {
                 return;
             }
-            if let Some(aspace) = tk.address_space() {
+            if let Some(aspace) = tk.address_space_arc() {
                 root = aspace.root_ppn();
             }
         });
@@ -10962,11 +9782,11 @@ pub fn ctd_decode(tgid: u32, word: u64, tag: &str) {
                 return;
             }
             // SAFETY: diagnostic read under the for_each_task contract.
-            let tk = unsafe { &*task };
+            let tk = crate::sched::edges::task_shared(task);
             if tk.tgid() as u32 != tgid {
                 return;
             }
-            if let Some(aspace) = tk.address_space() {
+            if let Some(aspace) = tk.address_space_arc() {
                 if let Some(mgr) = aspace.vma_try_read() {
                     for vma in mgr.iter() {
                         if vma.flags().is_executable()
@@ -11054,7 +9874,7 @@ pub fn ctd_decode(tgid: u32, word: u64, tag: &str) {
             }
             // SAFETY: diagnostic read under the for_each_task contract;
             // reads confined to pt-regs, TLS and the task's own pages.
-            let tk = unsafe { &*task };
+            let tk = crate::sched::edges::task_shared(task);
             if tk.tgid() as u32 != tgid {
                 return;
             }
@@ -11067,11 +9887,9 @@ pub fn ctd_decode(tgid: u32, word: u64, tag: &str) {
             let Some(top) = tk.kernel_stack_top_checked() else {
                 return;
             };
-            let regs = (top.wrapping_sub(
-                crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-            )) as *const crate::arch::x86_64::pt_regs::PtRegs;
+            let regs = crate::sched::edges::pt_regs_at_top(top);
             let (sys, a0, rip) =
-                unsafe { ((*regs).orig_rax, (*regs).rdi, (*regs).rip) };
+                { (regs.orig_rax, regs.rdi, regs.rip) };
             let ripoff = match word_off(rip) {
                 Some((m, o)) => alloc::format!("v{}+{:#x}", m, o),
                 None => alloc::string::String::from("?"),
@@ -11135,7 +9953,7 @@ pub fn ctd_decode(tgid: u32, word: u64, tag: &str) {
             }
         });
         let _ = writeln!(w, "CTD-THREADS n={}", nthreads);
-        let otask = FUXWATCH_OWNER_TASK.load(Relaxed);
+        let otask = OH68_OWNER_TASK.load(Relaxed);
         if otask > 0x1000 && (otask >> 47) == 0 {
             // the acquire-time latch (process-blind — validate it belongs
             // to THIS tgid by page-table reachability before anchoring)
@@ -11410,6 +10228,7 @@ pub fn ctd_decode(tgid: u32, word: u64, tag: &str) {
 /// (size in byte0>>1, chars at +1) or long form (size@+8, ptr@+16).
 /// Bounded 64 bytes; the label identifies the FFRT task (queue names,
 /// sq_collect lambdas, service entry labels).
+#[cfg(feature = "x86_64")]
 fn ctd_label(
     rd: &dyn Fn(u64) -> Option<u64>,
     va: u64,
@@ -11475,26 +10294,25 @@ fn probe_file_path(f: &crate::fs::file::File) -> alloc::string::String {
 /// Public shim for the exit-path forensics (process/exit.rs): walk the
 /// DYING thread's user stack — its frames are intact at do_exit time.
 /// SAFETY: caller guarantees `task` is the current, still-live task.
-pub unsafe fn apppark_rets_public(task: *const Task) {
-    unsafe { apppark_rets(task) }
+pub fn apppark_rets_public(task: *const Task) {
+    apppark_rets(task)
 }
 
 /// IMMEDIATELY BEFORE it decode as a call instruction — `E8 rel32`
 /// (v-5) or `FF D0-D7` call-reg (v-2) — the cheap x86-64 signature of
 /// a real return address. Slots surviving that check are the real
 /// frames. SAFETY: `task` live; diagnostic reads through its tables.
-unsafe fn apppark_rets(task: *const Task) {
-    let tk = unsafe { &*task };
+fn apppark_rets(task: *const Task) {
+    let tk = crate::sched::edges::task_shared(task);
     // Stack-freed guard (KILLDUMP census race class): nothing to walk
     // without a live stack.
     let Some(top) = tk.kernel_stack_top_checked() else {
         return;
     };
     #[cfg(feature = "x86_64")]
-    let rsp = unsafe {
-        let regs = (top.wrapping_sub(crate::arch::x86_64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::x86_64::pt_regs::PtRegs;
-        (*regs).rsp as usize
+    let rsp = {
+        let regs = crate::sched::edges::pt_regs_at_top(top);
+        regs.rsp as usize
     };
     #[cfg(not(feature = "x86_64"))]
     let rsp = 0usize;
@@ -11510,8 +10328,8 @@ unsafe fn apppark_rets(task: *const Task) {
         if va & 0xfff > 0xff8 {
             return None;
         }
-        let lo = unsafe { read_u32_via_task(task, va)? };
-        let hi = unsafe { read_u32_via_task(task, va + 4)? };
+        let lo = crate::sync::edges::read_u32_via_task(task, va)?;
+        let hi = crate::sync::edges::read_u32_via_task(task, va + 4)?;
         Some(lo as u64 | ((hi as u64) << 32))
     };
     use core::fmt::Write;
@@ -11559,6 +10377,7 @@ unsafe fn apppark_rets(task: *const Task) {
     if found == 0 {
         let _ = write!(out, " none");
     }
+    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
     crate::pr_warn!("{}", out);
 }
 
@@ -11588,7 +10407,7 @@ fn rwfz_emit_prio(s: &str, prio: bool) {
                     cut = sp;
                 }
             }
-            crate::dfx::taskdump::defer_emit_line(alloc::format!(
+            crate::debug::taskdump::defer_emit_line(alloc::format!(
                 "{}:{} {}",
                 tag,
                 part,
@@ -11600,23 +10419,19 @@ fn rwfz_emit_prio(s: &str, prio: bool) {
     }
 }
 
-fn rwfz_emit(s: &str) {
-    rwfz_emit_prio(s, false);
-}
-
 /// One user-stack frame line resolved to its covering VMA (Session F's
 /// byte-match symbolization method). sc90: `scan_slots` parametrizes the
 /// stack window (64 for per-task dumps; the recursion holder needs 256 —
 /// its 16-deep chain with OH frame sizes sits ~1-2 KiB above rsp).
 /// SAFETY: diagnostic walk of `task`'s tables; `task` live.
-unsafe fn rwfz_stack_frames(
+fn rwfz_stack_frames(
     task: *const Task,
     label: &str,
     max_frames: u64,
     scan_slots: u64,
     prio: bool,
 ) {
-    let tk = unsafe { &*task };
+    let tk = crate::sched::edges::task_shared(task);
     // Stack-freed guard (same class as the KILLDUMP census skip above):
     // rwfz_stack_frames runs on FOREIGN tasks that may have exited and
     // freed their kernel stack — a stackless top is KERNEL_STACK_SIZE and
@@ -11627,17 +10442,15 @@ unsafe fn rwfz_stack_frames(
     };
     #[cfg(feature = "x86_64")]
     let (rsp, rip) = {
-        let regs = (top.wrapping_sub(crate::arch::x86_64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::x86_64::pt_regs::PtRegs;
+        let regs = crate::sched::edges::pt_regs_at_top(top);
         // SAFETY: diagnostic read of this task's entry frame.
-        unsafe { ((*regs).rsp, (*regs).rip) }
+        { (regs.rsp, regs.rip) }
     };
     #[cfg(feature = "riscv64")]
     let (rsp, rip) = {
-        let regs = (top.wrapping_sub(crate::arch::riscv64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::riscv64::pt_regs::PtRegs;
+        let regs = crate::sched::edges::pt_regs_at_top(top);
         // SAFETY: same contract, riscv64.
-        unsafe { ((*regs).sp, (*regs).epc) }
+        { (regs.sp, regs.epc) }
     };
     #[cfg(not(any(feature = "x86_64", feature = "riscv64")))]
     let (rsp, rip) = (0u64, 0u64);
@@ -11672,8 +10485,8 @@ unsafe fn rwfz_stack_frames(
         if va & 0xfff > 0xff8 {
             return None;
         }
-        let lo = unsafe { read_u32_via_task(task, va as usize)? };
-        let hi = unsafe { read_u32_via_task(task, (va + 4) as usize)? };
+        let lo = crate::sync::edges::read_u32_via_task(task, va as usize)?;
+        let hi = crate::sync::edges::read_u32_via_task(task, (va + 4) as usize)?;
         Some(lo as u64 | ((hi as u64) << 32))
     };
     // The RIP itself first — the futex park site names the primitive
@@ -11862,14 +10675,14 @@ fn waiter_clusters(min: usize) -> alloc::vec::Vec<WordCluster> {
                 match slot.as_ref() {
                     Some(w) if !w.task.is_null() => {
                         let t = w.task;
-                        let pid = unsafe { (*t).pid() };
+                        let pid = crate::sched::edges::task_shared(t).pid();
                         let live = core::ptr::eq(
-                            unsafe { crate::sched::find_task_by_pid(pid) },
+                            crate::sched::find_task_by_pid(pid),
                             t,
                         );
                         if live {
                             (
-                                Some((w.key.uaddr, w.key.mm, unsafe { (*t).tgid() as u32 }, t)),
+                                Some((w.key.uaddr, w.key.mm, crate::sched::edges::task_shared(t).tgid() as u32, t)),
                                 w.next,
                             )
                         } else {
@@ -11920,8 +10733,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
     // settled phase. The entire body (adoption included — adopting a
     // word also fills a RWFRZ_WATCH slot, arming the per-op tracer)
     // now sits behind the existing futex-hunt switch (rux:futextrace (retired dfx=futextrace)).
-    // The only functional action inside is watch-slot bookkeeping; the
-    // explicit rwfrzwatch= cmdline pre-arm above stays available.
+    // The only functional action inside is watch-slot bookkeeping.
     if !crate::trace::EVENT_FUTEX_MISS.armed() {
         return;
     }
@@ -11935,13 +10747,14 @@ pub fn freeze_scan(now: u64, hz: u64) {
         let last = BEAT.load(core::sync::atomic::Ordering::Relaxed);
         if now.saturating_sub(last) >= 60 * hz {
             BEAT.store(now, core::sync::atomic::Ordering::Relaxed);
+            // HOTPATH-PRINT: switch/cmdline-gated (off by default).
             crate::pr_warn!("RWFRZ: scan alive at {}s", now / hz);
         }
     }
     // ---- adopt / refresh the watched word ----
     let mut adopted = false;
     for c in waiter_clusters(1) {
-        let v = match unsafe { read_u32_via_task(c.sample, c.uaddr) } {
+        let v = match crate::sync::edges::read_u32_via_task(c.sample, c.uaddr) {
             Some(v) => v,
             None => continue,
         };
@@ -11972,8 +10785,12 @@ pub fn freeze_scan(now: u64, hz: u64) {
                             // SAFETY: read-only pid/state of a task still
                             // linked in a futex bucket (waiter_clusters ran
                             // under the bucket lock when it sampled).
-                            unsafe { ((*c.sample).pid(), (*c.sample).state().bits()) }
+                            {
+                    let cs = crate::sched::edges::task_shared(c.sample);
+                    (cs.pid(), cs.state().bits())
+                }
                         };
+                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                         crate::pr_warn!(
                             "RWFRZ-HIGH uaddr={:#x} tgid {} waiters={} word={:#x} readers={} (was {}, d{:+}) wtid={} wstate={:#x}",
                             c.uaddr,
@@ -12002,35 +10819,38 @@ pub fn freeze_scan(now: u64, hz: u64) {
                             // SAFETY: read-only diagnostics of a task still
                             // linked in a futex bucket (sampled under the
                             // bucket lock by waiter_clusters).
-                            let tk = unsafe { &*c.sample };
+                            let tk = crate::sched::edges::task_shared(c.sample);
                             let cb = tk.comm();
                             let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
                             let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("?");
                             // The process name: the tgid leader's comm
                             // (thread comms like 'pool-spawner' name the
                             // GLib role, the leader names the daemon).
-                            let lead = unsafe { crate::sched::find_task_by_pid(c.tgid) };
+                            let lead = crate::sched::find_task_by_pid(c.tgid);
                             let leader_comm = if lead.is_null() {
                                 "?"
                             } else {
                                 // SAFETY: read-only comm of the tgid leader
                                 // found by pid-hash lookup.
-                                let lb = unsafe { (*lead).comm() };
+                                let lb = crate::sched::edges::task_shared(lead).comm();
                                 let ll = lb.iter().position(|&b| b == 0).unwrap_or(16);
                                 core::str::from_utf8(&lb[..ll]).unwrap_or("?")
                             };
                             let pr = tk.pt_regs();
                             if !pr.is_null() {
                                 #[cfg(feature = "x86_64")]
-                                let (urip, uop, uval) = unsafe {
-                                    ((*pr).rip, (*pr).rsi as i64, (*pr).rdx)
+                                let (urip, uop, uval) = match tk.pt_regs_ref() {
+                                    Some(r) => (r.rip, r.rsi as i64, r.rdx),
+                                    None => (0, 0, 0),
                                 };
                                 #[cfg(feature = "riscv64")]
-                                let (urip, uop, uval) = unsafe {
-                                    ((*pr).epc, (*pr).a1 as i64, (*pr).a2)
+                                let (urip, uop, uval) = match tk.pt_regs_ref() {
+                                    Some(r) => (r.epc, r.a1 as i64, r.a2),
+                                    None => (0, 0, 0),
                                 };
                                 #[cfg(not(any(feature = "riscv64", feature = "x86_64")))]
                                 let (urip, uop, uval) = (0u64, 0i64, 0u32);
+                                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                 crate::pr_warn!(
                                     "RWFRZ-WAITER tid={} comm='{}' tgid={} leader='{}' unrip={:#x} unrop={} unval={:#x}",
                                     sample_tid,
@@ -12071,7 +10891,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                                         break;
                                     }
                                     let va = base + idx * 4;
-                                    match unsafe { read_u32_via_task(c.sample, va) } {
+                                    match crate::sync::edges::read_u32_via_task(c.sample, va) {
                                         Some(wv) => {
                                             let _ = write!(
                                                 words,
@@ -12090,6 +10910,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                                     }
                                 }
                                 if !words.is_empty() {
+                                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                     crate::pr_warn!(
                                         "RWFRZ-MEM{} uaddr={:#x} tgid={}:{}",
                                         row,
@@ -12120,6 +10941,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                                 for w in RWFRZ_WATCH.iter() {
                                     if w.load(core::sync::atomic::Ordering::Relaxed) == 0 {
                                         w.store(c.uaddr, core::sync::atomic::Ordering::Relaxed);
+                                        // HOTPATH-PRINT: census/forensic emitter (1 Hz heartbeat- or wedge-gated caller; cold path).
                                         crate::pr_warn!(
                                             "RWFRZ-WATCH-LATCH uaddr={:#x} tgid {} (stable 60s, readers={})",
                                             c.uaddr,
@@ -12196,6 +11018,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                                 {
                                     exit_ring_dump_tgid(c.tgid);
                                     let n = rwfz_dump_tgid(c.tgid, 32, true);
+                                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                     crate::pr_warn!(
                                         "RWFRZ: GBC-FROZEN tgid {} uaddr={:#x} word={:#x} — dumped {} tasks",
                                         c.tgid,
@@ -12210,7 +11033,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                                     // (mutex vs cond vs rwlock path) when
                                     // symbolized against the image's libs.
                                     if !c.sample.is_null() {
-                                        unsafe { apppark_rets(c.sample) };
+                                        apppark_rets(c.sample);
                                     }
                                 }
                             }
@@ -12245,6 +11068,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                         if *hn < 8 {
                             *hn += 1;
                         }
+                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                         crate::pr_warn!(
                             "RWFRZ-HIGH uaddr={:#x} tgid {} waiters={} word={:#x} readers={} (first seen)",
                             c.uaddr,
@@ -12266,6 +11090,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                                 for w in RWFRZ_WATCH.iter() {
                                     if w.load(core::sync::atomic::Ordering::Relaxed) == 0 {
                                         w.store(c.uaddr, core::sync::atomic::Ordering::Relaxed);
+                                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                         crate::pr_warn!(
                                             "RWFRZ-WATCH-EARLY uaddr={:#x} tgid {} word={:#x}",
                                             c.uaddr,
@@ -12292,6 +11117,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                                 {
                                     exit_ring_dump_tgid(c.tgid);
                                     let n = rwfz_dump_tgid(c.tgid, 32, true);
+                                    // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                                     crate::pr_warn!(
                                         "RWFRZ: GBC-EARLY tgid {} uaddr={:#x} word={:#x} — dumped {} tasks",
                                         c.tgid,
@@ -12300,7 +11126,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                                         n
                                     );
                                     if !c.sample.is_null() {
-                                        unsafe { apppark_rets(c.sample) };
+                                        apppark_rets(c.sample);
                                     }
                                 }
                             }
@@ -12354,6 +11180,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
         RWFRZ_DUMPED.store(false, core::sync::atomic::Ordering::Relaxed);
         RWFRZ_OPLOG.store(0, core::sync::atomic::Ordering::Relaxed);
         adopted = true;
+        // HOTPATH-PRINT: census/forensic emitter (1 Hz heartbeat- or wedge-gated caller; cold path).
         crate::pr_warn!(
             "RWFRZ: watching uaddr={:#x} mm={:#x} tgid {} waiters={} word={:#x} readers={}",
             c.uaddr,
@@ -12398,6 +11225,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
         for &(off, t, n, u) in fam.iter() {
             if off != 0 && n >= 4 && !armed {
                 armed = true;
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "RWFRZ-OFFFAM offset={:#x} tgid={} words={} sample={:#x} (same-offset park family)",
                     off,
@@ -12423,7 +11251,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
         crate::sched::for_each_task(|t| {
             // SAFETY: callback runs under the pid-hash bucket lock (same
             // contract as sleep_snapshot); reads confined to pid fields.
-            let tk = unsafe { &*t };
+            let tk = crate::sched::edges::task_shared(t);
             let idx = {
                 let mut b = seen_cell.borrow_mut();
                 if tk.tgid() as u32 == census_tgid && b.0 < 64 {
@@ -12449,6 +11277,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
         for i in 0..*prev_n {
             let tid = prev[i];
             if tid != 0 && !seen[..k].contains(&tid) {
+                // HOTPATH-PRINT: census/forensic emitter (1 Hz heartbeat- or wedge-gated caller; cold path).
                 crate::pr_warn!(
                     "RWFRZ: TID-VANISHED tgid {} tid {} (reader-exit window; word={:#x})",
                     census_tgid,
@@ -12459,6 +11288,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
         }
         for s in seen[..k].iter() {
             if !prev[..*prev_n].contains(s) {
+                // HOTPATH-PRINT: census/forensic emitter (1 Hz heartbeat- or wedge-gated caller; cold path).
                 crate::pr_warn!("RWFRZ: TID-NEW tgid {} tid {}", census_tgid, s);
             }
         }
@@ -12473,7 +11303,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
     let mut word_now: Option<u32> = None;
     for c in waiter_clusters(1) {
         if c.uaddr == uaddr && c.mm == RWFRZ_MM.load(core::sync::atomic::Ordering::Relaxed) {
-            word_now = unsafe { read_u32_via_task(c.sample, c.uaddr) };
+            word_now = crate::sync::edges::read_u32_via_task(c.sample, c.uaddr);
             break;
         }
     }
@@ -12483,6 +11313,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
         if v != prev {
             RWFRZ_LASTVAL.store(v, core::sync::atomic::Ordering::Relaxed);
             RWFRZ_LASTVAL_AT.store(now, core::sync::atomic::Ordering::Relaxed);
+            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
             crate::pr_warn!(
                 "RWFRZ: word delta {:#x} -> {:#x} (readers {} -> {}) at {}s",
                 prev,
@@ -12504,6 +11335,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                     .find(|c| c.uaddr == uaddr && c.mm == mm)
                     .map(|c| c.n)
                     .unwrap_or(0);
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "RWFRZ: word stuck {:#x} readers={} kernel_waiters={} tgid {} age {}s",
                     v,
@@ -12534,14 +11366,15 @@ pub fn freeze_scan(now: u64, hz: u64) {
         for c in waiter_clusters(1) {
             if c.uaddr == uaddr && c.mm == mm {
                 nb = (
-                    unsafe { read_u32_via_task(c.sample, uaddr + 4) }.unwrap_or(0),
-                    unsafe { read_u32_via_task(c.sample, uaddr + 8) }.unwrap_or(0),
-                    unsafe { read_u32_via_task(c.sample, uaddr + 12) }.unwrap_or(0),
-                    unsafe { read_u32_via_task(c.sample, uaddr + 16) }.unwrap_or(0),
+                    crate::sync::edges::read_u32_via_task(c.sample, uaddr + 4).unwrap_or(0),
+                    crate::sync::edges::read_u32_via_task(c.sample, uaddr + 8).unwrap_or(0),
+                    crate::sync::edges::read_u32_via_task(c.sample, uaddr + 12).unwrap_or(0),
+                    crate::sync::edges::read_u32_via_task(c.sample, uaddr + 16).unwrap_or(0),
                 );
                 break;
             }
         }
+        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
         crate::pr_warn!(
             "RWFRZ: FROZEN tgid {} uaddr={:#x} word={:#x} readers={} waiters_bit={} nb+4={:#x} nb+8={:#x} nb+12={:#x} nb+16={:#x} age {}s — full tgid dump",
             tgid,
@@ -12558,6 +11391,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
         exit_ring_dump_tgid(tgid);
         // 71st: priority ring — this is THE founder-evidence dump.
         let n = rwfz_dump_tgid(tgid, 32, true);
+        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
         crate::pr_warn!("RWFRZ: tgid {} enumerated {} tasks", tgid, n);
         rwfz_neighbor_dump(tgid, uaddr);
         // sc82: the freeze correlates with OTHER processes showing the
@@ -12573,12 +11407,13 @@ pub fn freeze_scan(now: u64, hz: u64) {
             if c.tgid == tgid || c.n < 1 {
                 continue;
             }
-            let v = match unsafe { read_u32_via_task(c.sample, c.uaddr) } {
+            let v = match crate::sync::edges::read_u32_via_task(c.sample, c.uaddr) {
                 Some(v) => v,
                 None => continue,
             };
             let r = v & 0x7fffffff;
             if v & 0x80000000 != 0 && r >= 8 && r < 0x40000000 {
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!(
                     "RWFRZ: EXTRA-FROZEN tgid {} uaddr={:#x} word={:#x} readers={} waiters={} — same-shape dump",
                     c.tgid,
@@ -12589,6 +11424,7 @@ pub fn freeze_scan(now: u64, hz: u64) {
                 );
                 exit_ring_dump_tgid(c.tgid);
                 let en = rwfz_dump_tgid(c.tgid, 16, false);
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!("RWFRZ: EXTRA tgid {} enumerated {} tasks", c.tgid, en);
                 rwfz_neighbor_dump(c.tgid, c.uaddr);
                 extra += 1;
@@ -12616,7 +11452,7 @@ fn rwfz_neighbor_dump(tgid: u32, frozen_uaddr: usize) {
     crate::sched::for_each_task(|t| {
         // SAFETY: same contract as rwfz_dump_tgid (pid-hash walk, reads
         // confined to the pt-regs entry frame).
-        let tk = unsafe { &*t };
+        let tk = crate::sched::edges::task_shared(t);
         if tk.tgid() as u32 != tgid {
             return;
         }
@@ -12627,19 +11463,15 @@ fn rwfz_neighbor_dump(tgid: u32, frozen_uaddr: usize) {
         };
         #[cfg(feature = "x86_64")]
         let (sys, a0) = {
-            let regs = (top.wrapping_sub(
-                crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-            )) as *const crate::arch::x86_64::pt_regs::PtRegs;
+            let regs = crate::sched::edges::pt_regs_at_top(top);
             // SAFETY: diagnostic read of this task's entry frame.
-            unsafe { ((*regs).orig_rax, (*regs).rdi) }
+            { (regs.orig_rax, regs.rdi) }
         };
         #[cfg(feature = "riscv64")]
         let (sys, a0) = {
-            let regs = (top.wrapping_sub(
-                crate::arch::riscv64::pt_regs::PT_REGS_SIZE,
-            )) as *const crate::arch::riscv64::pt_regs::PtRegs;
+            let regs = crate::sched::edges::pt_regs_at_top(top);
             // SAFETY: same contract, riscv64.
-            unsafe { ((*regs).a7, (*regs).a0) }
+            { (regs.a7, regs.a0) }
         };
         #[cfg(not(any(feature = "x86_64", feature = "riscv64")))]
         let (sys, a0) = (0u64, 0u64);
@@ -12652,6 +11484,7 @@ fn rwfz_neighbor_dump(tgid: u32, frozen_uaddr: usize) {
             let name = core::str::from_utf8(&comm[..])
                 .unwrap_or("")
                 .trim_end_matches('\0');
+            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
             crate::pr_warn!(
                 "RWFRZ: NBR-PARK tgid {} tid {} comm='{}' parked on frozen-{:#x} (a0={:#x}) — recursion-holder candidate, deep stack",
                 tgid,
@@ -12666,10 +11499,11 @@ fn rwfz_neighbor_dump(tgid: u32, frozen_uaddr: usize) {
             // __state_ we see the writer bit. The frozen word itself is
             // 0x80000010-shaped, but this sibling lock's shape was never
             // captured (sc89/sc90 dumps only read the frozen word).
-            let w0 = unsafe { read_u32_via_task(t, a0 as usize) }.unwrap_or(0);
-            let wp4 = unsafe { read_u32_via_task(t, a0 as usize + 4) }.unwrap_or(0);
-            let wm4 = unsafe { read_u32_via_task(t, a0 as usize - 4) }.unwrap_or(0);
-            let wp8 = unsafe { read_u32_via_task(t, a0 as usize + 8) }.unwrap_or(0);
+            let w0 = crate::sync::edges::read_u32_via_task(t, a0 as usize).unwrap_or(0);
+            let wp4 = crate::sync::edges::read_u32_via_task(t, a0 as usize + 4).unwrap_or(0);
+            let wm4 = crate::sync::edges::read_u32_via_task(t, a0 as usize - 4).unwrap_or(0);
+            let wp8 = crate::sync::edges::read_u32_via_task(t, a0 as usize + 8).unwrap_or(0);
+            // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
             crate::pr_warn!(
                 "RWFRZ: NBR-WORD a0={:#x} word={:#x} +4={:#x} +8={:#x} -4={:#x}",
                 a0,
@@ -12690,22 +11524,18 @@ fn rwfz_neighbor_dump(tgid: u32, frozen_uaddr: usize) {
                 // `top` is the guarded value from the closure head
                 // (kernel_stack_top_checked) — never raw here.
                 #[cfg(feature = "x86_64")]
-                let regs = (top.wrapping_sub(
-                    crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-                )) as *const crate::arch::x86_64::pt_regs::PtRegs;
+                let regs = crate::sched::edges::pt_regs_at_top(top);
                 #[cfg(feature = "riscv64")]
-                let regs = (top.wrapping_sub(
-                    crate::arch::riscv64::pt_regs::PT_REGS_SIZE,
-                )) as *const crate::arch::riscv64::pt_regs::PtRegs;
+                let regs = crate::sched::edges::pt_regs_at_top(top);
                 // SAFETY: diagnostic read of this task's entry frame.
                 #[cfg(feature = "x86_64")]
                 {
-                    unsafe { (*regs).rsp }
+                    regs.rsp
                 }
                 // SAFETY: same contract, riscv64.
                 #[cfg(feature = "riscv64")]
                 {
-                    unsafe { (*regs).sp }
+                    regs.sp
                 }
                 #[cfg(not(any(feature = "x86_64", feature = "riscv64")))]
                 {
@@ -12715,10 +11545,10 @@ fn rwfz_neighbor_dump(tgid: u32, frozen_uaddr: usize) {
             let mut line = alloc::string::String::new();
             let mut n = 0u32;
             for i in 0..256u64 {
-                let Some(v) = (unsafe { read_u32_via_task(t, (sp + 8 * i) as usize) })
+                let Some(v) = (crate::sync::edges::read_u32_via_task(t, (sp + 8 * i) as usize))
                     .map(|lo| lo as u64)
                     .and_then(|lo| {
-                        (unsafe { read_u32_via_task(t, (sp + 8 * i + 4) as usize) })
+                        (crate::sync::edges::read_u32_via_task(t, (sp + 8 * i + 4) as usize))
                             .map(|hi| lo | ((hi as u64) << 32))
                     })
                 else {
@@ -12728,12 +11558,14 @@ fn rwfz_neighbor_dump(tgid: u32, frozen_uaddr: usize) {
                     let _ = write!(line, " {}:{}", i, v);
                     n += 1;
                     if n % 8 == 0 {
+                        // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                         crate::pr_warn!("RWFRZ: NBR-RAW{}", line);
                         line.clear();
                     }
                 }
             }
             if !line.is_empty() {
+                // HOTPATH-PRINT: hunt-era diagnostic on a rare adjudication path (wedge/freeze class).
                 crate::pr_warn!("RWFRZ: NBR-RAW{}", line);
             }
             // SAFETY: t is a live Task from the pid-hash walk.
@@ -12744,8 +11576,8 @@ fn rwfz_neighbor_dump(tgid: u32, frozen_uaddr: usize) {
             // splices long multi-line dumps mid-line (sc89 lost the
             // holder's chain between frame[2] and frame[17]); two
             // passes rarely lose the same line twice.
-            unsafe { rwfz_stack_frames(t, "nbr", 24, 256, false) };
-            unsafe { rwfz_stack_frames(t, "nbr2", 24, 256, false) };
+            rwfz_stack_frames(t, "nbr", 24, 256, false);
+            rwfz_stack_frames(t, "nbr2", 24, 256, false);
         }
     });
 }
@@ -12756,7 +11588,7 @@ pub(crate) fn rwfz_dump_tgid(tgid: u32, max_tasks: usize, prio: bool) -> usize {
     let count_cell: core::cell::Cell<usize> = core::cell::Cell::new(0);
     crate::sched::for_each_task(|t| {
         // SAFETY: same contract as sleep_snapshot.
-        let tk = unsafe { &*t };
+        let tk = crate::sched::edges::task_shared(t);
         if tk.tgid() as u32 != tgid || count_cell.get() >= max_tasks {
             return;
         }
@@ -12768,19 +11600,15 @@ pub(crate) fn rwfz_dump_tgid(tgid: u32, max_tasks: usize, prio: bool) -> usize {
         };
         #[cfg(feature = "x86_64")]
         let (rip, sys, a0) = {
-            let regs = (top.wrapping_sub(
-                crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-            )) as *const crate::arch::x86_64::pt_regs::PtRegs;
+            let regs = crate::sched::edges::pt_regs_at_top(top);
             // SAFETY: diagnostic read of this task's entry frame.
-            unsafe { ((*regs).rip, (*regs).orig_rax, (*regs).rdi) }
+            { (regs.rip, regs.orig_rax, regs.rdi) }
         };
         #[cfg(feature = "riscv64")]
         let (rip, sys, a0) = {
-            let regs = (top.wrapping_sub(
-                crate::arch::riscv64::pt_regs::PT_REGS_SIZE,
-            )) as *const crate::arch::riscv64::pt_regs::PtRegs;
+            let regs = crate::sched::edges::pt_regs_at_top(top);
             // SAFETY: same contract, riscv64.
-            unsafe { ((*regs).epc, (*regs).a7, (*regs).a0) }
+            { (regs.epc, regs.a7, regs.a0) }
         };
         #[cfg(not(any(feature = "x86_64", feature = "riscv64")))]
         let (rip, sys, a0) = (0u64, 0u64, 0u64);
@@ -12801,7 +11629,32 @@ pub(crate) fn rwfz_dump_tgid(tgid: u32, max_tasks: usize, prio: bool) -> usize {
             prio,
         );
         // SAFETY: t is a live Task from the pid-hash walk.
-        unsafe { rwfz_stack_frames(t, "task", 8, 64, prio) };
+        rwfz_stack_frames(t, "task", 8, 64, prio);
     });
     count_cell.get()
+}
+
+// Repatriated from the audited sync edges file (unsafe-home2): fully safe
+// diagnostic/read helpers (INV-SY-5 wedged-lock reads, the printable
+// user-string snapshot, INV-SY-7's lock-held cb-list rewire). Bodies
+// verbatim; they keep calling the floor's audited rawspin_ref /
+// read_bytes_via_task edges unchanged.
+
+/// Printable snapshot of a NUL-terminated user string in `task`'s space.
+pub fn read_cstr_via_task(task: *const Task, va: usize, max: usize) -> alloc::string::String {
+    if va == 0 {
+        return alloc::string::String::from("(null)");
+    }
+    let mut raw = alloc::vec![0u8; max];
+    let n = read_bytes_via_task(task, va, &mut raw);
+    let end = raw[..n].iter().position(|&b| b == 0).unwrap_or(n);
+    let mut s = alloc::string::String::new();
+    for &b in &raw[..end] {
+        if (0x20..0x7f).contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push('.');
+        }
+    }
+    s
 }

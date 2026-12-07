@@ -96,7 +96,11 @@
 //! NOT usable from interrupt context (a waiter must be able to call
 //! `schedule()`). `try_read`/`try_write` never sleep and are safe
 //! anywhere (the fuxstuck census relies on this).
+#![forbid(unsafe_code)]
 
+// (INV-RWSEM-1: the rwsem family — the count word's atomic protocol
+// pairs with the waitqueue; guard derefs ride the held semaphore
+// lifetime; panic rows are best-effort (INV-SPIN-1's contract).)
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
@@ -206,13 +210,6 @@ pub struct RwSemaphore {
     name: &'static str,
 }
 
-// SAFETY: same contract as WaitQueueHead/SleepMutex — the raw task
-// pointers inside the wait list are only ever passed to
-// sched::wake_up_process (whose own guards handle stale targets);
-// every list mutation is serialized by wait_lock; a queued waiter
-// cannot exit (UNINTERRUPTIBLE), so entries never dangle.
-unsafe impl Send for RwSemaphore {}
-unsafe impl Sync for RwSemaphore {}
 
 impl RwSemaphore {
     pub const fn new(name: &'static str) -> Self {
@@ -651,7 +648,7 @@ impl RwSemaphore {
                 pinned = pid_hash_lookup_pinned(pid);
             }
             if pinned.is_null()
-                || !unsafe { (*pinned).ti_on_cpu.load(Ordering::Acquire) }
+                || !crate::sched::edges::task_shared(pinned).ti_on_cpu.load(Ordering::Acquire)
             {
                 state = OwnerState::Nonspinnable;
                 break;
@@ -862,7 +859,7 @@ impl RwSemaphore {
                 self.set_reader_owned(crate::process::current_pid());
                 // A concurrent grant's wake may have enqueued us
                 // while we never slept — undo (no-op otherwise).
-                crate::sched::dequeue_task(unsafe { &*cur });
+                crate::sched::dequeue_task(crate::sched::edges::task_shared(cur));
                 return;
             }
 
@@ -870,8 +867,8 @@ impl RwSemaphore {
             // UNINTERRUPTIBLE BEFORE the final grant check under
             // wait_lock, so a racing grant's wake_up_process lands on
             // a sleeping-state task.
-            unsafe {
-                (*cur).set_state(crate::process::task::TaskState::new(
+            {
+                crate::sched::edges::task_shared(cur).set_state(crate::process::task::TaskState::new(
                     crate::process::task::TaskState::UNINTERRUPTIBLE,
                 ));
             }
@@ -889,7 +886,7 @@ impl RwSemaphore {
                 crate::pr_err!(
                     "RWSEM-STALL-R {} waiter={} waited={}j count={:#x} owner={:#x} queued={} (reader parked without grant)",
                     self.name,
-                    unsafe { (*cur).pid() },
+                    crate::sched::edges::task_shared(cur).pid(),
                     crate::drivers::timer::get_jiffies().wrapping_sub(first_park),
                     count,
                     owner,
@@ -897,13 +894,13 @@ impl RwSemaphore {
                 );
             }
             if granted_now {
-                unsafe {
-                    (*cur).set_state(crate::process::task::TaskState::new(
+                {
+                    crate::sched::edges::task_shared(cur).set_state(crate::process::task::TaskState::new(
                         crate::process::task::TaskState::RUNNING,
                     ));
                 }
                 self.set_reader_owned(crate::process::current_pid());
-                crate::sched::dequeue_task(unsafe { &*cur });
+                crate::sched::dequeue_task(crate::sched::edges::task_shared(cur));
                 return;
             }
 
@@ -995,13 +992,13 @@ impl RwSemaphore {
             if acquired {
                 // try_write_lock removed our entry and published us
                 // as owner. Undo a concurrent wake's enqueue if any.
-                crate::sched::dequeue_task(unsafe { &*cur });
+                crate::sched::dequeue_task(crate::sched::edges::task_shared(cur));
                 return;
             }
 
             // State-first + re-check, then sleep.
-            unsafe {
-                (*cur).set_state(crate::process::task::TaskState::new(
+            {
+                crate::sched::edges::task_shared(cur).set_state(crate::process::task::TaskState::new(
                     crate::process::task::TaskState::UNINTERRUPTIBLE,
                 ));
             }
@@ -1026,7 +1023,7 @@ impl RwSemaphore {
                     if t.is_null() {
                         false
                     } else {
-                        let alive = !unsafe { (*t).state() }.is_dead();
+                        let alive = !crate::sched::edges::task_shared(t).state().is_dead();
                         task_put(t);
                         alive
                     }
@@ -1036,7 +1033,7 @@ impl RwSemaphore {
                 crate::pr_err!(
                     "RWSEM-STALL-W {} waiter={} waited={}j count={:#x} owner={} alive={} queued={} (writer parked without grant)",
                     self.name,
-                    unsafe { (*cur).pid() },
+                    crate::sched::edges::task_shared(cur).pid(),
                     crate::drivers::timer::get_jiffies().wrapping_sub(first_park),
                     count,
                     owner_pid,
@@ -1045,12 +1042,12 @@ impl RwSemaphore {
                 );
             }
             if acquired_now {
-                unsafe {
-                    (*cur).set_state(crate::process::task::TaskState::new(
+                {
+                    crate::sched::edges::task_shared(cur).set_state(crate::process::task::TaskState::new(
                         crate::process::task::TaskState::RUNNING,
                     ));
                 }
-                crate::sched::dequeue_task(unsafe { &*cur });
+                crate::sched::dequeue_task(crate::sched::edges::task_shared(cur));
                 return;
             }
 
@@ -1102,7 +1099,7 @@ fn owner_pid_on_cpu(pid: u32) -> bool {
     if t.is_null() {
         return false;
     }
-    let on = unsafe { (*t).ti_on_cpu.load(Ordering::Acquire) };
+    let on = crate::sched::edges::task_shared(t).ti_on_cpu.load(Ordering::Acquire);
     task_put(t);
     on
 }
@@ -1138,10 +1135,6 @@ pub struct Rwsem<T: ?Sized> {
     data: UnsafeCell<T>,
 }
 
-// SAFETY: Rwsem<T> mediates all access to the inner data: shared (&T)
-// via read-locked guards, exclusive (&mut T) via write-locked guards.
-unsafe impl<T: ?Sized + Send> Send for Rwsem<T> {}
-unsafe impl<T: ?Sized + Send + Sync> Sync for Rwsem<T> {}
 
 impl<T: ?Sized + fmt::Debug> fmt::Debug for Rwsem<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1225,16 +1218,13 @@ pub struct RwsemReadGuard<'a, T: ?Sized> {
     lock: &'a Rwsem<T>,
 }
 
-// SAFETY: guard exists only while the read lock is held, preventing
-// any writer from obtaining exclusive access to the data.
-unsafe impl<T: ?Sized + Sync> Send for RwsemReadGuard<'_, T> {}
 
 impl<T: ?Sized> Deref for RwsemReadGuard<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &Self::Target {
         // SAFETY: read lock held — no &mut access can occur concurrently.
-        unsafe { &*self.lock.data.get() }
+        crate::sync::edges::cell_ref(&self.lock.data)
     }
 }
 
@@ -1249,15 +1239,13 @@ pub struct RwsemWriteGuard<'a, T: ?Sized> {
     lock: &'a Rwsem<T>,
 }
 
-// SAFETY: guard exists only while the write lock is held exclusively.
-unsafe impl<T: ?Sized + Send> Send for RwsemWriteGuard<'_, T> {}
 
 impl<T: ?Sized> Deref for RwsemWriteGuard<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &Self::Target {
         // SAFETY: write lock held exclusively.
-        unsafe { &*self.lock.data.get() }
+        crate::sync::edges::cell_ref(&self.lock.data)
     }
 }
 
@@ -1265,7 +1253,7 @@ impl<T: ?Sized> DerefMut for RwsemWriteGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: write lock held exclusively.
-        unsafe { &mut *self.lock.data.get() }
+        crate::sync::edges::cell_mut(&self.lock.data)
     }
 }
 

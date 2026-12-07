@@ -3,6 +3,7 @@
 //! Copyright (c) 2026 Fei Wang
 //!
 //! VirtIO block device driver
+#![forbid(unsafe_code)]
 
 use crate::sync::spinlock::{Spinlock, SpinlockIrqGuard};
 
@@ -72,24 +73,14 @@ pub struct VirtIOBlkDevice {
     pub disk: GenDisk,
     /// Capacity (sectors)
     capacity: u64,
-    /// Block size
-    block_size: u32,
     /// Initialization status
     initialized: Spinlock<bool>,
     /// VirtQueue (for I/O operations)
     virtqueue: Spinlock<Option<queue::VirtQueue>>,
     /// Queue size
     queue_size: u16,
-    /// IRQ number
-    irq: u32,
 }
 
-// SAFETY: VirtIOBlkDevice is only accessed from kernel context; internal Spinlocks
-// serialize all mutable access to shared fields.
-unsafe impl Send for VirtIOBlkDevice {}
-// SAFETY: All shared state is protected by Spinlocks (irqsafe where needed),
-// ensuring no data races across threads/CPUs.
-unsafe impl Sync for VirtIOBlkDevice {}
 
 impl VirtIOBlkDevice {
     /// Create new VirtIO block device
@@ -98,11 +89,9 @@ impl VirtIOBlkDevice {
             base_addr,
             disk: GenDisk::new("virtblk", 0, 1, 512, None as Option<&BlockDeviceOps>),
             capacity: 0,
-            block_size: 512,
             initialized: Spinlock::new(false),
             virtqueue: Spinlock::new(None),
             queue_size: 0,
-            irq: 1,  // Default IRQ 1 (first VirtIO device)
         }
     }
 
@@ -113,7 +102,6 @@ impl VirtIOBlkDevice {
         const VERSION_OFFSET: u64 = 0x004;
         const DEVICE_ID_OFFSET: u64 = 0x008;
         const STATUS_OFFSET: u64 = 0x070;
-        const GUEST_PAGE_SIZE_OFFSET: u64 = 0x028;
         const DEVICE_FEATURES_OFFSET: u64 = 0x010;
         const DRIVER_FEATURES_OFFSET: u64 = 0x020;
         const QUEUE_SEL_OFFSET: u64 = 0x030;
@@ -235,8 +223,6 @@ impl VirtIOBlkDevice {
                 self.queue_size,
                 0,  // queue_index: block device only uses queue 0
                 self.base_addr + 0x50,  // queue_notify
-                self.base_addr + 0x60,  // interrupt_status
-                self.base_addr + 0x64,  // interrupt_ack
                 queue::NotifyWidth::W32,
             ) {
                 Some(vq) => vq,
@@ -319,26 +305,23 @@ impl VirtIOBlkDevice {
         self.capacity
     }
 
-    /// Handle I/O request
-    ///
-    /// SAFETY: `req.device` points to a valid GenDisk whose `private_data` contains
-    /// a valid pointer to a VirtIOBlkDevice. Called only from the block layer
-    /// for registered devices.
-    unsafe extern "C" fn handle_request(req: &mut Request) {
-        // Get VirtIOBlkDevice pointer from private_data
-        let gd = &*req.device;
-        let device_ptr = match gd.private_data {
-            Some(ptr) => ptr as *const VirtIOBlkDevice,
+    /// Handle I/O request (registered as `request_fn`; INV-BLKDEV-2/3 —
+    /// the block layer calls this only for THIS device, whose
+    /// private_data is the init-time `&'static VirtIOBlkDevice`).
+    fn handle_request(req: &mut Request) {
+        let device = match req.device.private::<VirtIOBlkDevice>() {
+            Some(d) => d,
             None => {
                 req.error.store(-5, core::sync::atomic::Ordering::Release);
-                if let Some(end_io) = req.end_io {
-                    end_io(req, -5);  // EIO
-                }
                 return;
             }
         };
 
-        let device = &*device_ptr;
+        // A synchronous chain of this request may be abandoned while the
+        // request runs; the count tells afterwards (same rule as the PCI
+        // request function: the Request keeps a buffer the device may
+        // still DMA from or into).
+        let abandoned_before = MMIO_ABANDONED_SYNC.load(core::sync::atomic::Ordering::Relaxed);
 
         // Execute operation based on command type
         let result = match req.cmd_type {
@@ -356,23 +339,19 @@ impl VirtIOBlkDevice {
             }
         };
 
+        if MMIO_ABANDONED_SYNC.load(core::sync::atomic::Ordering::Relaxed) != abandoned_before {
+            req.mark_chain_in_flight();
+        }
+
         // R8-M2: record the device status on the Request itself —
         // submit_request returns 0 whenever a request_fn exists, so the
         // caller never saw these errors (blkdev_read copied a zero buffer
         // and returned success, which bio then cached as BH_Uptodate).
         match result {
-            Ok(()) => {
-                req.error.store(0, core::sync::atomic::Ordering::Release);
-                if let Some(end_io) = req.end_io {
-                    end_io(req, 0);  // Success
-                }
-            }
+            Ok(()) => req.error.store(0, core::sync::atomic::Ordering::Release),
             Err(err) => {
                 crate::pr_err!("virtio-blk: I/O error: {}", err);
                 req.error.store(err, core::sync::atomic::Ordering::Release);
-                if let Some(end_io) = req.end_io {
-                    end_io(req, err);
-                }
             }
         }
     }
@@ -540,7 +519,10 @@ impl VirtIOBlkDevice {
             if !late {
                 // R21-N2 unchanged: LEAK header/resp on a true timeout
                 // (the device may still DMA into them) — KPtr must NOT
-                // drop here.
+                // drop here. The data buffer is the Request's, two callers
+                // up: this count makes that Request keep it (the leak
+                // discipline applied to the data).
+                MMIO_ABANDONED_SYNC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 core::mem::forget(header);
                 core::mem::forget(resp);
                 return Err(-5); // EIO — header/resp deliberately leaked
@@ -715,7 +697,10 @@ impl VirtIOBlkDevice {
             if !late {
                 // R21-N2 unchanged: LEAK header/resp on a true timeout
                 // (the device may still DMA into them) — KPtr must NOT
-                // drop here.
+                // drop here. The data buffer is the Request's, two callers
+                // up: this count makes that Request keep it (the leak
+                // discipline applied to the data).
+                MMIO_ABANDONED_SYNC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 core::mem::forget(header);
                 core::mem::forget(resp);
                 return Err(-5); // EIO — header/resp deliberately leaked
@@ -733,13 +718,6 @@ impl VirtIOBlkDevice {
         }
     }
 }
-
-/// VirtIO block device operations
-static VIRTIO_BLK_OPS: BlockDeviceOps = BlockDeviceOps {
-    open: None,
-    release: None,
-    getgeo: None,
-};
 
 // Async I/O methods (added in a separate impl block)
 impl VirtIOBlkDevice {
@@ -1001,7 +979,10 @@ impl VirtIOBlkDevice {
         Ok(())
     }
 
-    /// Static wrapper for async read — matches `async_read_fn` signature on GenDisk.
+    /// Static wrapper for async read — the registered `async_read_fn`
+    /// (INV-BLKDEV-2/3: called only for THIS device, whose private_data
+    /// is the init-time `&'static VirtIOBlkDevice`; `buf` stays a valid
+    /// DMA target until the completion fires — the caller's contract).
     ///
     /// Resolves the owning device through GenDisk.private_data (set to the
     /// VirtIOBlkDevice address in `init()`). The previous body cast the
@@ -1009,38 +990,31 @@ impl VirtIOBlkDevice {
     /// field pointer miscast into its container; every standard boot uses
     /// virtio-blk-pci so the path was dead, but any MMIO-disk boot that
     /// reached it would have read device fields out of bounds.
-    /// SAFETY: `disk` must be the MMIO GenDisk whose private_data names
-    /// this device; `completion` must be a valid pointer to an IoCompletion.
-    unsafe fn async_read_fn(
-        disk: *const crate::drivers::blkdev::GenDisk,
+    fn async_read_fn(
+        disk: &crate::drivers::blkdev::GenDisk,
         sector: u64,
         buf: &mut [u8],
-        completion: *mut core::ffi::c_void,
+        completion: &crate::fs::io_completion::IoCompletion,
     ) -> i32 {
-        let device = &*((*disk).private_data.unwrap() as *const VirtIOBlkDevice);
-        let comp = &*(completion as *const crate::fs::io_completion::IoCompletion);
-        match device.submit_read_async(sector, buf, comp) {
+        let Some(device) = disk.private::<VirtIOBlkDevice>() else { return -5 };
+        match device.submit_read_async(sector, buf, completion) {
             Ok(()) => 0,
             Err(e) => e,
         }
     }
 
-    /// Static wrapper for async write — matches `async_write_fn` signature
-    /// on GenDisk. `buf` is the DMA source and must stay stable until the
-    /// completion fires (see `submit_write_async`).
-    ///
-    /// SAFETY: `disk` must be the MMIO GenDisk whose private_data names
-    /// this device; `buf` a stable DMA source; `completion` a valid
-    /// IoCompletion pointer that outlives the I/O.
-    unsafe fn async_write_fn(
-        disk: *const crate::drivers::blkdev::GenDisk,
+    /// Static wrapper for async write — the registered `async_write_fn`
+    /// (INV-BLKDEV-2/3). `buf` is the DMA source and must stay stable
+    /// until the completion fires (see `submit_write_async`) — the
+    /// caller's registration contract.
+    fn async_write_fn(
+        disk: &crate::drivers::blkdev::GenDisk,
         sector: u64,
         buf: &[u8],
-        completion: *mut core::ffi::c_void,
+        completion: &crate::fs::io_completion::IoCompletion,
     ) -> i32 {
-        let device = &*((*disk).private_data.unwrap() as *const VirtIOBlkDevice);
-        let comp = &*(completion as *const crate::fs::io_completion::IoCompletion);
-        match device.submit_write_async(sector, buf, comp) {
+        let Some(device) = disk.private::<VirtIOBlkDevice>() else { return -5 };
+        match device.submit_write_async(sector, buf, completion) {
             Ok(()) => 0,
             Err(e) => e,
         }
@@ -1048,56 +1022,34 @@ impl VirtIOBlkDevice {
 }
 
 /// Global VirtIO block device (MMIO)
-static mut VIRTIO_BLK: Option<VirtIOBlkDevice> = None;
+static VIRTIO_BLK: crate::safety::slot::OnceSlot<VirtIOBlkDevice> =
+    crate::safety::slot::OnceSlot::new();
 
 /// Maximum number of PCI virtio-blk disks (OH boots six: updater/system/
 /// vendor/sys_prod/chip_prod/userdata as vda..vdf; two spare letters).
-pub const MAX_PCI_BLK_DISKS: usize = 8;
-
-// ============================================================================
-// SUBMIT-2X: pooled io_bufs (per-CPU 64-byte free lists)
-//
-// Every virtio-blk chain allocates one 64-byte header+resp block (the
-// R17-C combined allocation) at submit and frees it at completion. At
-// depth-1 4 KiB direct-I/O rates that is two global-allocator lock
-// round trips per I/O (alloc on the submitting CPU, dealloc on the
-// completion CPU) plus the allocator's size-class search — measured as
-// a named residual on the dio-conc open list ("64 B io_buf alloc/free
-// per request"). The pool below keeps one free list per CPU behind an
-// uncontended IRQ-save spinlock (the walker frees in hardirq on the
-// COMPLETION CPU, so plain per-CPU data is not enough); overflow
-// drains to the heap, underflow refills from it.
-//
-// Lifetime shape is unchanged from the heap free this replaces: a
-// buffer enters the pool only after its chain's used-ring entry was
-// consumed by the walker (device done DMA-ing the response byte) or
-// after a submit error path that built no chain. The timeout/abandon
-// path keeps its deliberate leak (R21-N2) by simply not returning the
-// buffer. Buffers parked in the pool carry the intrusive next pointer
-// in their first 8 bytes; alloc re-initializes the header before any
-// chain sees it.
-// ============================================================================
-
-/// Size/align of the pooled io_buf (the R17-C header+resp block).
-const IO_BUF_LAYOUT: alloc::alloc::Layout = unsafe {
-    // SAFETY: 64 with align 16 is a valid layout (const-stable unwrap on
-    // an infallible constructor).
-    alloc::alloc::Layout::from_size_align_unchecked(64, 16)
+// The io_buf pool family moved to the subsystem's one audited unsafe
+// file (crate::drivers::edges) — mainline consolidation; these
+// re-exports keep the crate::drivers::virtio:: paths stable.
+pub(crate) use crate::drivers::edges::{
+    io_buf_alloc, io_buf_free, io_buf_init, io_buf_release,
+    begin_delivery, deliver_completion,
 };
+
+pub const MAX_PCI_BLK_DISKS: usize = 8;
 /// Per-CPU pool depth cap. Deep enough to ride out bursty windows
 /// (a 64-request read window submits 64 chains from one CPU) without
 // unbounded retention; excess frees go to the heap.
-const IO_BUF_POOL_CAP: usize = 256;
+pub(crate) const IO_BUF_POOL_CAP: usize = 256;
 
-struct IoBufFreelist {
+pub(crate) struct IoBufFreelist {
     /// Parked-buffer chain head, 0 = empty. Stored as usize (address);
     /// the intrusive next pointer lives in the first 8 bytes of each
     /// parked buffer.
-    head: usize,
-    count: usize,
+    pub(crate) head: usize,
+    pub(crate) count: usize,
 }
 
-static IO_BUF_POOLS: [Spinlock<IoBufFreelist>; crate::config::MAX_CPUS] =
+pub(crate) static IO_BUF_POOLS: [Spinlock<IoBufFreelist>; crate::config::MAX_CPUS] =
     [const {
         Spinlock::new(IoBufFreelist {
             head: 0,
@@ -1105,123 +1057,18 @@ static IO_BUF_POOLS: [Spinlock<IoBufFreelist>; crate::config::MAX_CPUS] =
         })
     }; crate::config::MAX_CPUS];
 
-/// Allocate one 64-byte io_buf: per-CPU pool first, heap on underflow.
-/// Returns null on heap OOM (callers already handle that shape).
-pub(crate) fn io_buf_alloc() -> *mut u8 {
-    let cpu = crate::arch::cpu_id() as usize;
-    if cpu < IO_BUF_POOLS.len() {
-        let mut pl = IO_BUF_POOLS[cpu].lock_irqsave();
-        if pl.head != 0 {
-            // SAFETY: parked buffers were allocated with IO_BUF_LAYOUT;
-            // the first 8 bytes hold the intrusive next pointer.
-            let p = pl.head as *mut u8;
-            pl.head = unsafe { *(p as *mut usize) };
-            pl.count -= 1;
-            return p;
-        }
-    }
-    // SAFETY: IO_BUF_LAYOUT is a non-zero-size valid layout.
-    unsafe { alloc::alloc::alloc(IO_BUF_LAYOUT) }
-}
-
-/// Return one 64-byte io_buf: per-CPU pool while under the cap, heap
-/// beyond it. `p` must have come from `io_buf_alloc` (or an identical
-/// 64/16 heap allocation) and must be dead from the device's point of
-/// view (see the lifetime note above).
-pub(crate) fn io_buf_free(p: *mut u8) {
-    let cpu = crate::arch::cpu_id() as usize;
-    if cpu < IO_BUF_POOLS.len() {
-        let mut pl = IO_BUF_POOLS[cpu].lock_irqsave();
-        if pl.count < IO_BUF_POOL_CAP {
-            // SAFETY: p is a live 64-byte, 16-aligned block; parking the
-            // next pointer in its first 8 bytes is safe because every
-            // consumer re-initializes the header before use.
-            unsafe { *(p as *mut usize) = pl.head };
-            pl.head = p as usize;
-            pl.count += 1;
-            return;
-        }
-    }
-    // SAFETY: p was allocated with IO_BUF_LAYOUT.
-    unsafe { alloc::alloc::dealloc(p, IO_BUF_LAYOUT) };
-}
-
-/// Split one pooled 64-byte io_buf into its typed halves and
-/// initialize them (INV-SAFECALL-1: header at offset 0, response at
-/// +48 — the R17-C combined block; THE one audited carve edge for the
-/// pool shape; `io_buf` must come from `io_buf_alloc`).
-pub(crate) fn io_buf_init(
-    io_buf: *mut u8,
-    type_: u32,
-    sector: u64,
-) -> (*mut queue::VirtIOBlkReqHeader, *mut queue::VirtIOBlkResp) {
-    // SAFETY: io_buf is non-null (callers check), 64 bytes, 16-aligned;
-    // +48 leaves 16 bytes for the response — both in bounds. The
-    // initializations follow immediately.
-    unsafe {
-        let header_ptr = io_buf as *mut queue::VirtIOBlkReqHeader;
-        let resp_ptr = io_buf.add(48) as *mut queue::VirtIOBlkResp;
-        *header_ptr = queue::VirtIOBlkReqHeader {
-            type_,
-            reserved: 0,
-            sector,
-        };
-        (*resp_ptr).status = 0xFF;
-        (header_ptr, resp_ptr)
-    }
-}
-
-/// Release a pending entry's io block: the per-CPU pool when the layout
-/// is the pooled R17-C shape, the heap otherwise (INV-SAFECALL-1: the
-/// ONE audited free edge for the pending-walker family; `ptr`/`layout`
-/// come from a PendingIo the walker just retired).
-pub(crate) fn io_buf_release(ptr: *mut u8, layout: alloc::alloc::Layout) {
-    if ptr.is_null() {
-        return; // tombstone shape: nothing was ever allocated
-    }
-    if layout.size() == IO_BUF_LAYOUT.size() && layout.align() == IO_BUF_LAYOUT.align() {
-        io_buf_free(ptr);
-    } else {
-        // SAFETY: dealloc with the exact layout the submitter allocated
-        // with (non-pool shape).
-        unsafe { alloc::alloc::dealloc(ptr, layout) };
-    }
-}
-
-/// Deliver a pending entry's completion (INV-SAFECALL-1: the ONE
-/// audited deref edge; the delivering-protocol count taken under the
-/// table lock keeps the IoCompletion (and its waiter's stack) alive
-/// across the call).
-/// Mark a pending's completion as under delivery (the walker-vs-abandon
-/// handshake; same audited-deref discipline as [`deliver_completion`]).
-pub(crate) fn begin_delivery(completion: *mut crate::fs::io_completion::IoCompletion) {
-    // SAFETY: the count protocol keeps the IoCompletion alive; callers
-    // hold the pending-table lock that serializes the handshake.
-    unsafe { (*completion).begin_delivery(); }
-}
-
-pub(crate) fn deliver_completion(
-    completion: *mut crate::fs::io_completion::IoCompletion,
-    status: i32,
-    token: usize,
-) {
-    // SAFETY: see doc — count protocol + retire order.
-    unsafe {
-        (*completion).complete_with_token(status, token);
-        (*completion).end_delivery();
-    }
-}
 
 /// PCI virtio-blk devices (one per slot; slot 0 is the boot disk when the
 /// boot probe found PCI disks). Each slot owns its complete I/O engine:
 /// device, vring, BLK lock, sync wait queue, expected-used counter, pending
 /// table and unked counter — the singletons the pre-1b kernel had, per disk.
-static mut PCI_BLK_DEVICES: [Option<crate::drivers::virtio::virtio_pci::VirtIOPCI>; MAX_PCI_BLK_DISKS] =
-    [const { None }; MAX_PCI_BLK_DISKS];
+static PCI_BLK_DEVICES: [crate::safety::slot::OnceSlot<crate::drivers::virtio::virtio_pci::VirtIOPCI>; MAX_PCI_BLK_DISKS] =
+    [const { crate::safety::slot::OnceSlot::new() }; MAX_PCI_BLK_DISKS];
 
-/// Configured VirtQueues, one per PCI virtio-blk slot.
-static mut PCI_BLK_QUEUES: [Option<queue::VirtQueue>; MAX_PCI_BLK_DISKS] =
-    [const { None }; MAX_PCI_BLK_DISKS];
+/// Configured VirtQueues, one per PCI virtio-blk slot (mutable access
+/// requires the slot's BLK lock — see `get_pci_device_queue_mut_at`).
+static PCI_BLK_QUEUES: [crate::safety::slot::OnceSlot<queue::VirtQueue>; MAX_PCI_BLK_DISKS] =
+    [const { crate::safety::slot::OnceSlot::new() }; MAX_PCI_BLK_DISKS];
 
 /// Per-slot BLK lock: serializes all I/O operations on ONE disk (submit +
 /// pending-store under the lock, completion collection under the same
@@ -1279,29 +1126,6 @@ static PCI_BLK_HOLDER_CTX: [core::sync::atomic::AtomicU32; MAX_PCI_BLK_DISKS] =
 static PCI_BLK_SPIN_PRINT_AT: [core::sync::atomic::AtomicU64; MAX_PCI_BLK_DISKS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_PCI_BLK_DISKS];
 
-/// Capture the caller's return address (the virtio acquire site) for
-/// holder forensics — same technique as spinlock.rs's
-/// caller_return_address().
-#[inline]
-fn pci_blk_acquire_site() -> usize {
-    let ra: usize;
-    #[cfg(feature = "riscv64")]
-    // SAFETY: pure register read, no memory access or side effects.
-    unsafe {
-        core::arch::asm!("mv {}, ra", out(reg) ra, options(nomem, nostack));
-    }
-    #[cfg(feature = "x86_64")]
-    // SAFETY: frame pointers are forced on, so [rbp+8] is this inlined
-    // helper's caller's return address.
-    unsafe {
-        core::arch::asm!("mov {}, qword ptr [rbp + 8]", out(reg) ra, options(nomem, nostack));
-    }
-    #[cfg(not(any(feature = "riscv64", feature = "x86_64")))]
-    {
-        ra = 0;
-    }
-    ra
-}
 
 /// Lock-free console byte (the holder may be wedged holding printk's
 /// lock — same discipline as RawSpinlock::deadlock_warn).
@@ -1309,7 +1133,7 @@ fn pci_blk_acquire_site() -> usize {
 fn wedge_put(b: u8) {
     // SAFETY: putchar_no_lock is a byte-wise polling UART write usable
     // from any context, including with interrupts disabled.
-    unsafe { crate::console::putchar_no_lock(b) }
+    crate::console::putchar_no_lock(b)
 }
 
 /// Lock-free hex printer (usize, no leading zeros beyond the top nibble
@@ -1428,6 +1252,8 @@ fn pci_blk_contended_forensics(slot: usize, waiter_site: usize) {
 /// `PCI_BLK_LOCKS[slot].lock_irqsave()` (irqsave + preempt disable).
 pub(crate) struct PciBlkGuard {
     slot: usize,
+    // Held for its Drop (unlocks and restores IRQ state); never read.
+    #[allow(dead_code)]
     inner: SpinlockIrqGuard<'static, ()>,
 }
 
@@ -1450,6 +1276,12 @@ impl PciBlkGuard {
         Self { slot, inner }
     }
 }
+
+// INV-SLOT-3 (OnceSlot::get_mut_locked): PCI_BLK_LOCKS[slot] governs
+// every mutation of PCI_BLK_QUEUES[slot]'s queue — submit paths, the
+// completion walker, and set_pci_device_queue's one-time publication
+// all run under (or before any) holder of this lock.
+impl crate::safety::slot::ExclusivityProof for PciBlkGuard {}
 
 impl Drop for PciBlkGuard {
     #[inline]
@@ -1474,7 +1306,7 @@ pub(crate) fn pci_blk_lock(slot: usize) -> PciBlkGuard {
     // with a print-at-first-contention version: 50 transient holds in
     // 3 min of dd/sync churn, all held_ms=0).
     const CONTEND_SPIN: u32 = 100_000_000;
-    let site = pci_blk_acquire_site();
+    let site = crate::drivers::edges::pci_blk_acquire_site_raw();
     let mut i = 0u32;
     while i < CONTEND_SPIN {
         if let Some(g) = PCI_BLK_LOCKS[slot].try_lock_irqsave() {
@@ -1506,7 +1338,7 @@ pub(crate) fn pci_blk_lock(slot: usize) -> PciBlkGuard {
 /// returns) — the restart loop / ksoftirqd / the next IRQ each get a
 /// fresh chance while task-context holders always win the race.
 pub(crate) fn pci_blk_lock_defer(slot: usize, tries: u32) -> Option<PciBlkGuard> {
-    let site = pci_blk_acquire_site();
+    let site = crate::drivers::edges::pci_blk_acquire_site_raw();
     let mut i = 0u32;
     while i < tries {
         if let Some(g) = PCI_BLK_LOCKS[slot].try_lock_irqsave() {
@@ -1587,7 +1419,7 @@ static VIRTIO_MMIO_EXPECTED_USED_IDX: core::sync::atomic::AtomicU16 = core::sync
 const MAX_PENDING_IO: usize = 16;
 
 /// Pending async I/O request for MMIO VirtIO.
-struct PendingIo {
+pub(crate) struct PendingIo {
     /// Completion token to signal when done. NULL = TOMBSTONE: the entry
     /// exists only to keep the chain's descriptor window reserved until
     /// the completion walker consumes the chain's used-ring entry. Used
@@ -1654,9 +1486,6 @@ struct PendingIo {
     n_descs: u16,
 }
 
-// SAFETY: PendingIo is stored in a Spinlock-protected table and only accessed
-// from IRQ/softirq context; raw pointers within are not shared across threads.
-unsafe impl Send for PendingIo {}
 
 /// Pending async I/O requests for MMIO VirtIO block device.
 /// Indexed by (expected_used_idx % MAX_PENDING_IO).
@@ -1837,6 +1666,11 @@ pub fn assert_no_virtio_lock(what: &str) {
 // same fire-and-forget read path the MMIO device already had.
 // ============================================================================
 
+/// Synchronous MMIO virtio-blk chains abandoned unfinished (the
+/// header/resp leak sites of VirtIOBlkDevice::read_block / write_block);
+/// read by the request function around each synchronous request.
+static MMIO_ABANDONED_SYNC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Pending async I/O slots for the PCI VirtIO block device.
 /// Must exceed the maximum in-flight chains (queue_size / 3 descriptors);
 /// QEMU's virtio-blk-pci default queue size is 128 → 41 chains max.
@@ -2016,7 +1850,7 @@ pub fn pci_pending_slot_reservable_len(
     // a redundant second acquisition inside that window (one of the 5
     // per-submit acquisitions the dio-conc open list named).
     // SAFETY: BLK lock held by the caller on this disk.
-    let table = unsafe { PCI_BLK_PENDING[disk].get_ref() };
+    let table = PCI_BLK_PENDING[disk].get_ref();
     if table[slot].is_some() {
         return false;
     }
@@ -2056,7 +1890,7 @@ pub fn pci_publish_sync_chain(disk: usize, queue_size: u32, ordinal: u16, head_d
     // SUBMIT-2X: BLK lock held by the caller serializes the table —
     // direct access, no second lock acquisition inside the window.
     // SAFETY: BLK lock held by the caller on this disk.
-    let table = unsafe { PCI_BLK_PENDING[disk].get_mut_unchecked() };
+    let table = PCI_BLK_PENDING[disk].get_mut_unchecked();
     debug_assert!(
         table[slot].is_none()
             || !table.iter().any(|e| match e {
@@ -2088,6 +1922,12 @@ pub fn pci_publish_sync_chain(disk: usize, queue_size: u32, ordinal: u16, head_d
     }
 }
 
+/// Synchronous chains abandoned unfinished per PCI virtio-blk disk —
+/// counted in pci_flag_sync_tombstone_timed_out, read by the request
+/// function around each synchronous request (see pci_virtio_handle_request).
+static PCI_BLK_ABANDONED_SYNC: [core::sync::atomic::AtomicU64; MAX_PCI_BLK_DISKS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_PCI_BLK_DISKS];
+
 /// Flag a synchronous chain's tombstone as timed out.
 ///
 /// Called by read_block_once / write_block_once / flush_block_once when
@@ -2100,10 +1940,14 @@ pub fn pci_flag_sync_tombstone_timed_out(disk: usize, ordinal: u16) {
     if disk >= MAX_PCI_BLK_DISKS {
         return;
     }
+    // The chain's data buffer belongs to the Request two callers up, and
+    // the chain still names it: the count lets that Request keep the
+    // buffer alive (the leak discipline below, applied to the data).
+    PCI_BLK_ABANDONED_SYNC[disk].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let slot = ordinal as usize % MAX_PENDING_IO_PCI;
     // SUBMIT-2X: caller holds the BLK lock (see pci_publish_sync_chain).
     // SAFETY: BLK lock held by the caller on this disk.
-    let table = unsafe { PCI_BLK_PENDING[disk].get_mut_unchecked() };
+    let table = PCI_BLK_PENDING[disk].get_mut_unchecked();
     if let Some(p) = table[slot].as_mut() {
         if p.completion.is_null() {
             p.timed_out = true;
@@ -2165,7 +2009,7 @@ pub fn abandon_pending_completion(
     for disk in 0..MAX_PCI_BLK_DISKS {
         let _blk = pci_blk_lock(disk);
         // SAFETY: BLK lock held on this disk; abandon only tombstones.
-        let table = unsafe { PCI_BLK_PENDING[disk].get_mut_unchecked() };
+        let table = PCI_BLK_PENDING[disk].get_mut_unchecked();
         for slot in table.iter_mut() {
             if let Some(p) = slot {
                 if p.completion == comp && !p.completion.is_null() {
@@ -2257,7 +2101,7 @@ pub fn abandon_pending_completion(
     // IoCompletion usually lives on its kernel stack: without this
     // handoff, a late complete() fired into the recycled stack page was
     // the wandering corruption behind ftest01's cross-file bad-verify.
-    if !unsafe { (*comp).wait_deliveries() } {
+    if !crate::drivers::edges::raw_ref(comp).wait_deliveries() {
         crate::pr_err!(
             "virtio: delivery handoff overran spin budget during abandon"
         );
@@ -2270,27 +2114,24 @@ pub fn abandon_pending_completion(
 /// `pci_submit_data_async_sg` for the scatter-gather form and the shared
 /// design notes.
 ///
-/// SAFETY: `disk` must be the PCI virtio-blk GenDisk (major 8); `data_ptr`
-/// must remain valid and, for writes, UNMODIFIED until the completion
-/// fires; `completion` must outlive the I/O.
-unsafe fn pci_submit_data_async(
-    disk: *const crate::drivers::blkdev::GenDisk,
+/// The DMA-stability contract (`data_ptr` valid until the completion
+/// fires, unmodified for writes) is the registered-fn contract documented
+/// at the blkdev edge (INV-BLKDEV-2) and on the segment form below.
+fn pci_submit_data_async(
+    disk: &crate::drivers::blkdev::GenDisk,
     sector: u64,
     data_ptr: *mut u8,
     data_len: usize,
     is_write: bool,
     completion: &crate::fs::io_completion::IoCompletion,
 ) -> Result<(), i32> {
-    // SAFETY: same contract, forwarded.
-    unsafe {
-        pci_submit_data_async_sg(
-            disk,
-            sector,
-            &[crate::drivers::blkdev::DmaSeg { ptr: data_ptr, len: data_len }],
-            is_write,
-            completion,
-        )
-    }
+    pci_submit_data_async_sg(
+        disk,
+        sector,
+        &[crate::drivers::blkdev::DmaSeg { ptr: data_ptr, len: data_len }],
+        is_write,
+        completion,
+    )
 }
 
 /// Submit an async SCATTER-GATHER data chain on the PCI VirtIO block
@@ -2315,11 +2156,11 @@ unsafe fn pci_submit_data_async(
 /// the pending so the window-overlap check and the descs_held budget see
 /// the chain's real footprint.
 ///
-/// SAFETY: `disk` must be the PCI virtio-blk GenDisk (major 8); every
-/// segment's `ptr` must remain valid and, for writes, UNMODIFIED until
-/// the completion fires; `completion` must outlive the I/O.
-unsafe fn pci_submit_data_async_sg(
-    disk: *const crate::drivers::blkdev::GenDisk,
+/// The segments' DMA-stability contract (valid until the completion
+/// fires, unmodified for writes) rides INV-BLKDEV-2 from the blkdev
+/// registration edge.
+fn pci_submit_data_async_sg(
+    disk: &crate::drivers::blkdev::GenDisk,
     sector: u64,
     segs: &[crate::drivers::blkdev::DmaSeg],
     is_write: bool,
@@ -2329,7 +2170,7 @@ unsafe fn pci_submit_data_async_sg(
 
     // Route to the disk's own slot: register_pci_gen_disk stashes the
     // slot index in GenDisk.private_data.
-    let slot = (*disk).private_data.map(|p| p as usize).unwrap_or(0);
+    let slot = disk.private_data.map(|p| p as usize).unwrap_or(0);
     if slot >= MAX_PCI_BLK_DISKS
         || !PCI_BLK_READY[slot].load(core::sync::atomic::Ordering::Acquire)
     {
@@ -2410,7 +2251,7 @@ unsafe fn pci_submit_data_async_sg(
             let _guard = pci_blk_lock(slot);
             let _nest = VirtioLockNest::new();
 
-            let virt_queue = match get_pci_device_queue_mut_at(slot) {
+            let virt_queue = match get_pci_device_queue_mut_at(slot, &_guard) {
                 Some(q) => q,
                 None => {
                     // io_buf is unreferenced; no chain was built for it.
@@ -2510,7 +2351,7 @@ unsafe fn pci_submit_data_async_sg(
                     // second table lock (was one of the 5 per-submit
                     // acquisitions).
                     // SAFETY: BLK lock held (the _guard above).
-                    let table = unsafe { PCI_BLK_PENDING[slot].get_mut_unchecked() };
+                    let table = PCI_BLK_PENDING[slot].get_mut_unchecked();
                     table[prev_expected as usize % MAX_PENDING_IO_PCI] = Some(PendingIo {
                         completion: completion as *const _ as *mut _,
                         resp_ptr: resp_ptr as *mut u8,
@@ -2568,19 +2409,16 @@ unsafe fn pci_submit_data_async_sg(
     Err(-5)
 }
 
-/// Static wrapper matching GenDisk's `async_read_fn` signature for the PCI disk.
-///
-/// SAFETY: `disk` is the registered PCI virtio-blk GenDisk; `completion` is a
-/// valid IoCompletion pointer that outlives the I/O.
-unsafe fn pci_async_read_fn(
-    disk: *const crate::drivers::blkdev::GenDisk,
+/// Static wrapper matching GenDisk's `async_read_fn` signature for the PCI
+/// disk (INV-BLKDEV-2: called only for the registered PCI GenDisk; `buf`
+/// stays a valid DMA target until the completion fires).
+fn pci_async_read_fn(
+    disk: &crate::drivers::blkdev::GenDisk,
     sector: u64,
     buf: &mut [u8],
-    completion: *mut core::ffi::c_void,
+    completion: &crate::fs::io_completion::IoCompletion,
 ) -> i32 {
-    let comp = &*(completion as *const crate::fs::io_completion::IoCompletion);
-    // SAFETY: buf stays valid until the completion fires (read contract).
-    match pci_submit_data_async(disk, sector, buf.as_mut_ptr(), buf.len(), false, comp) {
+    match pci_submit_data_async(disk, sector, buf.as_mut_ptr(), buf.len(), false, completion) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -2596,11 +2434,9 @@ unsafe fn pci_async_read_fn(
 /// completion fires. Callers that cannot promise that submit from a private
 /// copy (bio's WriteBatch does).
 ///
-/// SAFETY: `disk` must be the PCI virtio-blk GenDisk (major 8); `buf` must
-/// remain stable until the completion fires; `completion` must outlive the
-/// I/O.
-unsafe fn pci_submit_write_async(
-    disk: *const crate::drivers::blkdev::GenDisk,
+/// The write's DMA-source stability contract rides INV-BLKDEV-2.
+fn pci_submit_write_async(
+    disk: &crate::drivers::blkdev::GenDisk,
     sector: u64,
     buf: &[u8],
     completion: &crate::fs::io_completion::IoCompletion,
@@ -2609,19 +2445,15 @@ unsafe fn pci_submit_write_async(
 }
 
 /// Static wrapper matching GenDisk's `async_write_fn` signature for the PCI
-/// disk.
-///
-/// SAFETY: `disk` is the registered PCI virtio-blk GenDisk; `buf` is a
-/// stable DMA source; `completion` is a valid IoCompletion pointer that
-/// outlives the I/O.
-unsafe fn pci_async_write_fn(
-    disk: *const crate::drivers::blkdev::GenDisk,
+/// disk (INV-BLKDEV-2: called only for the registered PCI GenDisk; `buf`
+/// is a stable DMA source until the completion fires).
+fn pci_async_write_fn(
+    disk: &crate::drivers::blkdev::GenDisk,
     sector: u64,
     buf: &[u8],
-    completion: *mut core::ffi::c_void,
+    completion: &crate::fs::io_completion::IoCompletion,
 ) -> i32 {
-    let comp = &*(completion as *const crate::fs::io_completion::IoCompletion);
-    match pci_submit_write_async(disk, sector, buf, comp) {
+    match pci_submit_write_async(disk, sector, buf, completion) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -2629,41 +2461,31 @@ unsafe fn pci_async_write_fn(
 
 /// Static wrapper matching GenDisk's `async_read_sg_fn` signature: one
 /// fused multi-segment READ chain covering the segments' contiguous
-/// sector range.
-///
-/// SAFETY: `disk` is the registered PCI virtio-blk GenDisk; every segment
-/// stays a valid DMA target until the completion fires; `completion`
-/// outlives the I/O.
-unsafe fn pci_async_read_sg_fn(
-    disk: *const crate::drivers::blkdev::GenDisk,
+/// sector range (INV-BLKDEV-2: every segment stays a valid DMA target
+/// until the completion fires).
+fn pci_async_read_sg_fn(
+    disk: &crate::drivers::blkdev::GenDisk,
     sector: u64,
     segs: &[crate::drivers::blkdev::DmaSeg],
-    completion: *mut core::ffi::c_void,
+    completion: &crate::fs::io_completion::IoCompletion,
 ) -> i32 {
-    let comp = &*(completion as *const crate::fs::io_completion::IoCompletion);
-    // SAFETY: contract forwarded (see pci_submit_data_async_sg).
-    match unsafe { pci_submit_data_async_sg(disk, sector, segs, false, comp) } {
+    match pci_submit_data_async_sg(disk, sector, segs, false, completion) {
         Ok(()) => 0,
         Err(e) => e,
     }
 }
 
 /// Static wrapper matching GenDisk's `async_write_sg_fn` signature: one
-/// fused multi-segment WRITE chain; every segment is a DMA source that
-/// must stay valid and unmodified until the completion fires.
-///
-/// SAFETY: `disk` is the registered PCI virtio-blk GenDisk; segments stay
-/// stable DMA sources until the completion fires; `completion` outlives
-/// the I/O.
-unsafe fn pci_async_write_sg_fn(
-    disk: *const crate::drivers::blkdev::GenDisk,
+/// fused multi-segment WRITE chain (INV-BLKDEV-2: every segment is a DMA
+/// source that must stay valid and unmodified until the completion
+/// fires).
+fn pci_async_write_sg_fn(
+    disk: &crate::drivers::blkdev::GenDisk,
     sector: u64,
     segs: &[crate::drivers::blkdev::DmaSeg],
-    completion: *mut core::ffi::c_void,
+    completion: &crate::fs::io_completion::IoCompletion,
 ) -> i32 {
-    let comp = &*(completion as *const crate::fs::io_completion::IoCompletion);
-    // SAFETY: contract forwarded (see pci_submit_data_async_sg).
-    match unsafe { pci_submit_data_async_sg(disk, sector, segs, true, comp) } {
+    match pci_submit_data_async_sg(disk, sector, segs, true, completion) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -2895,105 +2717,6 @@ pub fn vw_snap_direct() {
     putchar(b'\n');
 }
 
-/// Timer-cadence lag watchdog: called once per jiffy from the Timer
-/// softirq (the context that keeps running when everything else wedges).
-/// When a ready disk's used ring runs ahead of the walker for >= 3s,
-/// print the full forensic snapshot (rate-limited to one per 10s).
-pub fn vw_lag_watchdog(now: u64) {
-    // Holder watchdog first: a BLK lock held > 5 s is a wedge in
-    // progress even when the rings look healthy (b125 shape — spinner
-    // on the lock, no lag anywhere).
-    pci_blk_holder_watchdog(now);
-    static FIRST_LAG: [core::sync::atomic::AtomicU64; MAX_PCI_BLK_DISKS] =
-        [const { core::sync::atomic::AtomicU64::new(0) }; MAX_PCI_BLK_DISKS];
-    static LAST_PRINT: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(0);
-    for disk in 0..MAX_PCI_BLK_DISKS {
-        if !PCI_BLK_READY[disk].load(core::sync::atomic::Ordering::Acquire) {
-            continue;
-        }
-        let (used_ring, queue_sz) = match get_pci_device_queue_at(disk) {
-            Some(q) => (q.used_ring_ptr(), q.queue_size),
-            None => continue,
-        };
-        if queue_sz == 0 {
-            continue;
-        }
-        // SAFETY: same idx read as the walker's fast path.
-        let used_idx =             queue::used_ring_idx(used_ring);
-        let last = PCI_BLK_PENDING_LAST[disk].load(core::sync::atomic::Ordering::Acquire);
-        // Device-side stall component: chains published to the avail ring
-        // that the device has NOT completed (avail_shadow - used). Combined
-        // with unkicked, separates "device working" from "LOST KICK"
-        // (quiet-submitted chains nobody ever notified).
-        let _ = &used_ring; // keep the ptr alive for both branches
-        let lag_used = used_idx != last;
-        // avail_shadow lives in the VirtQueue; get it via the queue helper.
-        let avail_shadow = get_pci_device_queue_at(disk)
-            .map(|q| q.avail_shadow_snapshot())
-            .unwrap_or(0);
-        let at_device = (avail_shadow.wrapping_sub(used_idx)) & 0xFFFF;
-        let unkicked_now = PCI_BLK_UNKICKED[disk]
-            .load(core::sync::atomic::Ordering::Acquire);
-        let stalled = lag_used || (at_device != 0 && unkicked_now != 0);
-        if !stalled {
-            FIRST_LAG[disk].store(0, core::sync::atomic::Ordering::Release);
-            continue;
-        }
-        let first = FIRST_LAG[disk].load(core::sync::atomic::Ordering::Acquire);
-        if first == 0 {
-            FIRST_LAG[disk].store(now, core::sync::atomic::Ordering::Release);
-            continue;
-        }
-        if now.saturating_sub(first) < 300 {
-            continue; // < 3s of lag: not yet a wedge
-        }
-        let last_print = LAST_PRINT.load(core::sync::atomic::Ordering::Acquire);
-        if now.saturating_sub(last_print) < 1000 {
-            continue; // rate limit 10s
-        }
-        LAST_PRINT.store(now, core::sync::atomic::Ordering::Release);
-        let expected = PCI_BLK_EXPECTED_USED_IDX[disk]
-            .load(core::sync::atomic::Ordering::Acquire);
-        let unkicked = PCI_BLK_UNKICKED[disk]
-            .load(core::sync::atomic::Ordering::Acquire);
-        crate::pr_err!(
-            "VW-WEDGE disk={} used={} last={} lag={} expected={} unkicked={} \
-             at_device={} avail_shadow={} \
-             irqs={} walks={} exits fp={} cu={} wm={} budget={} zero={} \
-             last_lag_exit={} softirq_pending=0x{:x}/0x{:x}",
-            disk,
-            used_idx,
-            last,
-            (used_idx.wrapping_sub(last)) & 0xFFFF,
-            expected,
-            unkicked,
-            at_device,
-            avail_shadow,
-            VW_IRQS[disk].load(core::sync::atomic::Ordering::Acquire),
-            VW_WALKS.load(core::sync::atomic::Ordering::Acquire),
-            VW_EXITS[0].load(core::sync::atomic::Ordering::Acquire),
-            VW_EXITS[1].load(core::sync::atomic::Ordering::Acquire),
-            VW_EXITS[2].load(core::sync::atomic::Ordering::Acquire),
-            VW_EXITS[3].load(core::sync::atomic::Ordering::Acquire),
-            VW_EXITS[4].load(core::sync::atomic::Ordering::Acquire),
-            VW_LAST_LAG_EXIT_AT.load(core::sync::atomic::Ordering::Acquire),
-            crate::interrupt::softirq::softirq_pending_raw(0),
-            crate::interrupt::softirq::softirq_pending_raw(1),
-        );
-        // One-shot full task dump at the FIRST wedge of the boot: names the
-        // stranded waiters' states (polling with a guard vs asleep on the
-        // sync queue), any preempt-marked incumbent, and ksoftirqd's
-        // runnability — the candidate engines of this wedge (lb66 installs
-        // mkdir/journal hang + make-test sgid_mode VW-WEDGE used=28).
-        static WEDGE_DUMPED: core::sync::atomic::AtomicBool =
-            core::sync::atomic::AtomicBool::new(false);
-        if !WEDGE_DUMPED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-            crate::dfx::taskdump::dump_all_tasks("vw-wedge");
-        }
-    }
-}
-
 /// Process completed PCI async reads: walk the used ring from the last
 /// processed index and fire the pending I/O matching each entry's chain.
 ///
@@ -3080,7 +2803,6 @@ pub fn pci_process_async_completions_slot(slot: usize) -> usize {
         let mut done: [Option<PendingIo>; CHUNK] = [const { None }; CHUNK];
         let mut collected = 0usize;
         let mut walked = 0usize; // entries consumed this pass (matched+skipped)
-        let mut unmatched = 0usize;
         let i_end;
         {
             // SOFTIRQ DEFERRAL (the kvm-r1 starvation observation): a
@@ -3142,7 +2864,7 @@ pub fn pci_process_async_completions_slot(slot: usize) -> usize {
                     // takes the same lock) — direct access, no second
                     // table-lock acquisition per completed chain.
                     // SAFETY: BLK lock held (the _guard above).
-                    let table = unsafe { PCI_BLK_PENDING[slot].get_mut_unchecked() };
+                    let table = PCI_BLK_PENDING[slot].get_mut_unchecked();
                     let positional_match = match table[ordinal_slot].as_ref() {
                         Some(p) => p.head_desc == entry_id,
                         None => false,
@@ -3177,9 +2899,7 @@ pub fn pci_process_async_completions_slot(slot: usize) -> usize {
                     // ftest01 "2048*25 bad verify" wandering corruption).
                     if let Some(p) = fired.as_ref() {
                         if !p.completion.is_null() {
-                            unsafe {
-                                (*p.completion).begin_delivery();
-                            }
+                            crate::drivers::edges::begin_delivery(p.completion);
                         }
                     }
                 }
@@ -3218,7 +2938,6 @@ pub fn pci_process_async_completions_slot(slot: usize) -> usize {
                         // it loudly. The entry is consumed (PENDING_LAST
                         // advances) so one bad entry cannot stall the whole
                         // queue; the log makes the accounting hole visible.
-                        unmatched += 1;
                         let n = VIRTIO_PCI_UNMATCHED_EVENTS
                             .fetch_add(1, core::sync::atomic::Ordering::AcqRel)
                             + 1;
@@ -3389,24 +3108,18 @@ static PCI_BLK_COUNT: core::sync::atomic::AtomicUsize =
 /// # Parameters
 /// - `base_addr`: MMIO base address (QEMU virt platform typically 0x10001000)
 pub fn init(base_addr: u64) -> Result<(), &'static str> {
-    // SAFETY: Called once during kernel init; VIRTIO_BLK is a global static
-    // that is not accessed concurrently at this point.
-    unsafe {
-        let mut device = VirtIOBlkDevice::new(base_addr);
+    let mut device = VirtIOBlkDevice::new(base_addr);
 
-        device.init()?;
+    device.init()?;
 
-        // Store device to static variable
-        VIRTIO_BLK = Some(device);
-
-        // Device is now in static storage, update private_data pointer
-        if let Some(ref mut dev) = VIRTIO_BLK {
-            let device_ptr = dev as *const VirtIOBlkDevice as *mut u8;
-            dev.disk.private_data = Some(device_ptr);
-        }
-
-        Ok(())
-    }
+    // Publish into the static slot; private_data receives the device's
+    // own final static address (INV-SLOT-1/2 — OnceSlot owns the
+    // publication protocol the hand-rolled static mut used to carry).
+    VIRTIO_BLK.publish_with_addr(|addr| {
+        device.disk.private_data = Some(addr as *mut u8);
+        device
+    });
+    Ok(())
 }
 
 /// Register PCI VirtIO device
@@ -3420,15 +3133,11 @@ pub fn register_pci_device(slot: usize, mut device: crate::drivers::virtio::virt
     // Stamp the slot into the device: every I/O path reaches its queue,
     // lock, wait queue and pending table THROUGH this number.
     device.blk_slot = slot;
-    // SAFETY: Called once during device probe before any I/O requests;
-    // SeqCst fence ensures write visibility before ready flag is set.
-    unsafe {
-        PCI_BLK_DEVICES[slot] = Some(device);
-        // Ensure device write is visible to all CPUs
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        // Set ready flag (must be set after writing device)
-        PCI_BLK_READY[slot].store(true, core::sync::atomic::Ordering::SeqCst);
-    }
+    // INV-SLOT-1/2: publish (Release) then the ready flag (SeqCst keeps
+    // the probe's original ordering guarantee for the READY readers).
+    PCI_BLK_DEVICES[slot].publish(device);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    PCI_BLK_READY[slot].store(true, core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Number of registered PCI virtio-blk disks (slots 0..n).
@@ -3451,13 +3160,9 @@ pub fn pci_blk_slot_ready(slot: usize) -> bool {
 ///
 /// Returns PCI VirtIO device first, or MMIO device if unavailable
 pub fn get_device() -> Option<&'static VirtIOBlkDevice> {
-    // SAFETY: VIRTIO_BLK is initialized before any caller; we return an immutable
-    // reference and the device's internal locks protect mutable state.
-    unsafe {
-        // If PCI device exists, use it for I/O
-        // Note: Currently PCI device uses separate I/O interface, returning MMIO device as fallback
-        VIRTIO_BLK.as_ref()
-    }
+    // If PCI device exists, use it for I/O
+    // Note: Currently PCI device uses separate I/O interface, returning MMIO device as fallback
+    VIRTIO_BLK.get()
 }
 
 /// Get the BOOT PCI virtio-blk device (slot 0). Legacy single-disk
@@ -3475,12 +3180,7 @@ pub fn get_pci_device_at(slot: usize) -> Option<&'static crate::drivers::virtio:
     if !PCI_BLK_READY[slot].load(core::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    // SAFETY: The ready flag guarantees the slot was written; returning an
-    // immutable reference while the device is initialized and not being
-    // mutated.
-    unsafe {
-        PCI_BLK_DEVICES[slot].as_ref()
-    }
+    PCI_BLK_DEVICES[slot].get()
 }
 
 /// Set a slot's configured VirtQueue.
@@ -3488,14 +3188,10 @@ pub fn set_pci_device_queue(slot: usize, queue: queue::VirtQueue) {
     if slot >= MAX_PCI_BLK_DISKS {
         return;
     }
-    // SAFETY: Called once during device init before any I/O; stores
-    // the configured VirtQueue into the slot's array cell.
-    unsafe {
-        PCI_BLK_QSIZE[slot].store(queue.queue_size, core::sync::atomic::Ordering::Release);
-        PCI_BLK_QUEUES[slot] = Some(queue);
-        // Initialize expected used.idx to 0 (new queue starts at 0)
-        PCI_BLK_EXPECTED_USED_IDX[slot].store(0, core::sync::atomic::Ordering::Release);
-    }
+    PCI_BLK_QSIZE[slot].store(queue.queue_size, core::sync::atomic::Ordering::Release);
+    PCI_BLK_QUEUES[slot].publish(queue);
+    // Initialize expected used.idx to 0 (new queue starts at 0)
+    PCI_BLK_EXPECTED_USED_IDX[slot].store(0, core::sync::atomic::Ordering::Release);
 }
 
 /// Per-slot negotiated virtqueue depth (GUP-DIO: the SG arms size their
@@ -3523,8 +3219,14 @@ pub fn pci_blk_sg_limits(slot: usize) -> (usize, usize) {
 
 /// Get a slot's VirtQueue (mutable reference).
 ///
-/// Caller must hold that slot's PCI_BLK_LOCKS[slot] for mutual exclusion.
-pub fn get_pci_device_queue_mut_at(slot: usize) -> Option<&'static mut queue::VirtQueue> {
+/// Exclusivity is PROVEN by the guard: `proof` must be a live
+/// `pci_blk_lock(slot)` guard (INV-SLOT-3 — PciBlkGuard's
+/// ExclusivityProof impl is the audited assertion that this lock
+/// governs all queue mutation).
+pub fn get_pci_device_queue_mut_at(
+    slot: usize,
+    proof: &PciBlkGuard,
+) -> Option<&'static mut queue::VirtQueue> {
     if slot >= MAX_PCI_BLK_DISKS {
         return None;
     }
@@ -3532,11 +3234,7 @@ pub fn get_pci_device_queue_mut_at(slot: usize) -> Option<&'static mut queue::Vi
     if !PCI_BLK_READY[slot].load(core::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    // SAFETY: The ready flag guarantees the slot's queue was initialized;
-    // exclusion comes from the slot's BLK lock (caller-held).
-    unsafe {
-        PCI_BLK_QUEUES[slot].as_mut()
-    }
+    PCI_BLK_QUEUES[slot].get_mut_locked(proof)
 }
 
 /// Get a slot's VirtQueue (read-only reference).
@@ -3548,10 +3246,7 @@ pub fn get_pci_device_queue_at(slot: usize) -> Option<&'static queue::VirtQueue>
     if !PCI_BLK_READY[slot].load(core::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    // SAFETY: The ready flag guarantees the slot's queue was initialized.
-    unsafe {
-        PCI_BLK_QUEUES[slot].as_ref()
-    }
+    PCI_BLK_QUEUES[slot].get()
 }
 
 /// Get a slot's expected used.idx (for waiting I/O completion).
@@ -3661,24 +3356,20 @@ pub fn register_pci_gen_disk(slot: usize) {
     pci_blk_slot_online(slot);
 }
 
-/// PCI VirtIO block device request handler
-///
-/// This function is called by block device layer to handle read/write requests.
-///
-/// SAFETY: `req.device` points to a valid GenDisk registered by register_pci_gen_disk.
-unsafe extern "C" fn pci_virtio_handle_request(req: &mut Request) {
+/// PCI VirtIO block device request handler — the registered
+/// `request_fn` for every PCI virtio-blk disk (INV-BLKDEV-2/3: called
+/// only for disks registered by register_pci_gen_disk, whose
+/// private_data is the slot index).
+fn pci_virtio_handle_request(req: &mut Request) {
     use crate::drivers::blkdev::ReqCmd;
 
     // Route to the OWNING disk: GenDisk.private_data carries the slot.
-    let slot = (*req.device).private_data.map(|p| p as usize).unwrap_or(0);
+    let slot = req.device.private_data.map(|p| p as usize).unwrap_or(0);
 
     // Check if device is ready (use SeqCst for strongest memory visibility)
     if slot >= MAX_PCI_BLK_DISKS || !PCI_BLK_READY[slot].load(core::sync::atomic::Ordering::SeqCst) {
         crate::pr_err!("virtio: PCI device not ready");
         req.error.store(-6, core::sync::atomic::Ordering::Release);
-        if let Some(end_io) = req.end_io {
-            end_io(req, -6);  // ENXIO
-        }
         return;
     }
 
@@ -3688,12 +3379,14 @@ unsafe extern "C" fn pci_virtio_handle_request(req: &mut Request) {
         None => {
             crate::pr_err!("virtio: No PCI device for request");
             req.error.store(-6, core::sync::atomic::Ordering::Release);
-            if let Some(end_io) = req.end_io {
-                end_io(req, -6);  // ENXIO
-            }
             return;
         }
     };
+
+    // A synchronous chain of this request may be abandoned while the
+    // request runs (the deadline of read_block_once / write_block_once,
+    // or the spin budget their wait runs on); the count tells afterwards.
+    let abandoned_before = PCI_BLK_ABANDONED_SYNC[slot].load(core::sync::atomic::Ordering::Relaxed);
 
     // Execute operation based on command type
     let result = match req.cmd_type {
@@ -3711,22 +3404,20 @@ unsafe extern "C" fn pci_virtio_handle_request(req: &mut Request) {
         }
     };
 
-    // Call completion callback
+    // The device may still hold a chain built from req.buffer — whether
+    // this request ended in an error or a later retry succeeded. The
+    // Request then keeps its buffer alive (2026-12-07: a chain abandoned
+    // at the spin budget wrote a freed and reused buffer over a test
+    // image's superblock, block bitmap and inode-table blocks).
+    if PCI_BLK_ABANDONED_SYNC[slot].load(core::sync::atomic::Ordering::Relaxed) != abandoned_before {
+        req.mark_chain_in_flight();
+    }
+
+    // Record the device status (R9-4: blkdev_read/write check it — the
+    // PCI path previously swallowed errors entirely).
     match result {
-        Ok(()) => {
-            req.error.store(0, core::sync::atomic::Ordering::Release);
-            if let Some(end_io) = req.end_io {
-                end_io(req, 0);
-            }
-        }
-        Err(err) => {
-            // R9-4: record the status — blkdev_read/write check it (the
-            // PCI path previously swallowed errors entirely).
-            req.error.store(err, core::sync::atomic::Ordering::Release);
-            if let Some(end_io) = req.end_io {
-                end_io(req, err);
-            }
-        }
+        Ok(()) => req.error.store(0, core::sync::atomic::Ordering::Release),
+        Err(err) => req.error.store(err, core::sync::atomic::Ordering::Release),
     }
 }
 
@@ -3791,7 +3482,7 @@ pub fn get_pci_gen_disk_at(slot: usize) -> Option<&'static GenDisk> {
         return None;
     }
     // SAFETY: get_disk returns a valid raw pointer to a registered GenDisk.
-    crate::drivers::blkdev::get_disk(8 + slot as u32).map(|ptr| unsafe { &*ptr })
+    crate::drivers::blkdev::get_disk(8 + slot as u32).map(|ptr| crate::drivers::edges::raw_ref(ptr))
 }
 
 /// Resolve a vdX disk NAME to its GenDisk ("vdb" -> slot 1). Returns None
@@ -3943,7 +3634,6 @@ pub fn block_bh_handler(_vec: usize) {
                     // is fired ONLY by the used-ring entry that names its
                     // own chain.
                     let queue_sz = queue.queue_size as usize;
-                    let mut unmatched = 0usize;
                     let mut i = last_processed;
                     while i != used_idx {
                         core::sync::atomic::fence(
@@ -4009,7 +3699,6 @@ pub fn block_bh_handler(_vec: usize) {
                                 // chain completed), never a silent
                                 // misfire: count it loudly and move on so
                                 // one bad entry cannot stall the queue.
-                                unmatched += 1;
                                 let n = VIRTIO_MMIO_UNMATCHED_EVENTS
                                     .fetch_add(
                                         1,
@@ -4159,11 +3848,6 @@ pub fn enable_device_interrupt(base_addr: u64) {
         base_addr as usize,
     ).ok();
 
-    // Also update IRQ number in device
-    // SAFETY: VIRTIO_BLK is initialized before interrupt setup; writing irq field.
-    unsafe {
-        if let Some(ref mut dev) = VIRTIO_BLK {
-            dev.irq = irq;
-        }
-    }
+    // (round-5: the device's `irq` field was written here once and
+    // never read anywhere — dead store on a dead field, both deleted.)
 }

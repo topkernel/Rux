@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """monostat_boot.py — CLOCK_MONOTONIC stability under KVM (timer-lane hunt).
 
 Builds the monostat probe (static musl), puts it on a small ext4 image,
@@ -17,7 +20,7 @@ Verdict lines:
   MONOSTAT RESULT: PASS ...     (from the in-guest probe)
 rc 0 = both PASS, 1 = FAIL, 3 = timeout/panic.
 
-Usage: monostat_boot.py [--accel kvm] [--smp 2] [--mem 1G]
+Usage: monostat_boot.py [--accel kvm] [--smp 8] [--mem 1G]
                         [--kernel PATH] [--pause 10] [--duration 60]
 """
 import argparse

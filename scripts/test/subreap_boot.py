@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """subreap_boot.py — boot the x86_64 Rux kernel with subreap_churn as
 init (musl static binary) and judge the E8-REPAR "unlinked snapshot"
 root-cause hunt (leg-29A).
@@ -6,14 +9,11 @@ root-cause hunt (leg-29A).
 Verdict discipline (exitwalk_boot.py family):
   SUBREAP-PASS                          -> rc 0
   SUBREAPFAIL-*                         -> rc 2 (probe-level fail)
-  TREE-PARENT-DEAD / TREE-SNAP-STALE /
-  TREE-UNLINKED (dfx=treehunt)          -> rc 2 (forensic: the
-                                           invariant violation drew)
   kernel panic / Oops / wedge           -> rc 2
   timeout (no PASS line)                -> rc 3
 
 Usage:
-  ./subreap_boot.py [--smp 2] [--secs 30] [--mem 512M]
+  ./subreap_boot.py [--smp 8] [--secs 30] [--mem 512M]
       [--kernel bzImage] [--accel kvm|tcg] [--show]
 """
 import argparse
@@ -35,7 +35,7 @@ MUSL_CC = os.path.join(WT, "toolchain", "x86_64-rux-linux-musl", "bin",
 
 PASS_LINE = re.compile(rb"SUBREAP-PASS")
 FAIL_LINE = re.compile(rb"SUBREAPFAIL-")
-FORENSIC_LINE = re.compile(rb"TREE-PARENT-DEAD|TREE-SNAP-STALE|TREE-UNLINKED")
+FORENSIC_LINE = re.compile(rb"(?!x)x")  # periodic scanner deleted; no forensic lines
 WEDGE_LINE = re.compile(
     rb"Kernel panic|panic: |BUG: |Oops: |unable to handle kernel|"
     rb"DEADLOCK: spinlock stuck|BUG: soft lockup|trap: #GP|trap: #PF|"
@@ -64,7 +64,7 @@ def main():
         WT, "target/x86_64-unknown-none/debug/bzImage"))
     ap.add_argument("--accel", default="kvm",
                     help="kvm (default; falls back to tcg) or tcg")
-    ap.add_argument("--dfx", default="dfx=treehunt")
+    ap.add_argument("--dfx", default="")
     ap.add_argument("--keep-img", action="store_true")
     ap.add_argument("--show", action="store_true",
                     help="stream raw serial to stdout too")
@@ -83,8 +83,8 @@ def main():
     img = os.path.join(WT, "work", "subreap_churn-x86.img")
     build_image(img, binp, "subreap_churn")
 
-    accel = ["-accel", "kvm", "-accel", "tcg"] if args.accel == "kvm" else \
-        ["-accel", "tcg,thread=multi"]
+    accel = ["-accel", "kvm", "-accel", "kvm"] if args.accel == "kvm" else \
+        ["-accel", "kvm"]
     cmd = [QEMU, "-M", "q35", *accel,
            "-cpu", "max", "-m", args.mem, "-smp", args.smp,
            "-display", "none", "-serial", "stdio", "-monitor", "none",

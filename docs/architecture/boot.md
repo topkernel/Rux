@@ -27,8 +27,9 @@ mount root → run init.
 
 - Entry: multiboot-loaded ELF → 64-bit stub sets stacks and calls
   `rust_main`; SMP via a trampoline (SIPI). The boot protocol work
-  (bzImage) lets the same image boot where a Linux-boot protocol
-  loader is expected.
+  (bzImage) lets the same image boot where a reference-boot-protocol
+  loader is expected. SMP bring-up handshake:
+  [x86-smp-bringup.md](x86-smp-bringup.md) (divergence D-35).
 - Early page tables: bootstrap PML4 with an identity low window for
   the boot stack; `mm::init()` builds the real higher-half kernel
   tables and switches CR3 — and the bootstrap identity link (PML4[0])

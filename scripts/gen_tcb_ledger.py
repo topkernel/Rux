@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """TCB ledger generator for the kernel effort.
 
 Counts unsafe usage per module across kernel/src, classifies every file into
@@ -59,7 +62,7 @@ RULES = [
     ("drivers/timer/", "framework"),
     ("drivers/pci/", "framework"),
     ("drivers/", "service"),
-    ("dfx/", "diagnostics"),
+    ("debug/", "diagnostics"),
     ("tests/", "test"),
     # root files tied to early boot / raw hardware
     ("console.rs", "framework"),

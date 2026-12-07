@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -376,6 +377,11 @@ pub struct FiredToken {
     /// covered it (TIMER_ARM_DEADLINE at delivery discriminates "armed
     /// coarse" from "armed right, fired late").
     pub deadline: u64,
+    /// The entry's pinned wake target, ownership MOVED into the token
+    /// (0 = none): the delivery path wakes it and drops the reference.
+    /// Never set together with a periodic re-arm (a periodic WAKE is
+    /// unrepresentable — see [`WheelEntry::pin`]).
+    pub pin: u64,
 }
 
 /// Delivery-context capability: proves the caller is the timer softirq
@@ -451,6 +457,14 @@ struct WheelEntry {
     /// periodic WAKE timer is unrepresentable: the wake arming paths
     /// pass no interval, so `None` is the only value they can produce.
     interval: Option<NonZeroU64>,
+    /// The pinned wake target (a `*mut Task` carrying one strong
+    /// reference; 0 = none). The reference's hrtimer_wakeup holds the
+    /// task_struct instead of looking a pid up at fire time — the
+    /// firing wheel must not panic because the sleeper exited and was
+    /// reaped before the deadline (WAKE-PID-MISS, OH 12-05). Owned by
+    /// the entry: the fire path consumes it (wake + task_put), the
+    /// delete path drops it (task_put).
+    pin: u64,
     /// Intrusive next link within `bucket`'s list (NIL = tail).
     next: u32,
     /// Which bucket list this entry is linked into (see the layout
@@ -675,6 +689,7 @@ impl TimerWheel {
         expires: u64,
         action: OneshotAction,
         id: u64,
+        pin: u64,
     ) -> bool {
         self.arm_entry(
             Expiry::Jiffy(Deadline::<JiffyClock> {
@@ -684,6 +699,7 @@ impl TimerWheel {
             action.action(),
             None,
             id,
+            pin,
         )
     }
 
@@ -706,6 +722,7 @@ impl TimerWheel {
             action.action(),
             Some(interval),
             id,
+            0,
         )
     }
 
@@ -720,6 +737,7 @@ impl TimerWheel {
         horizon: u64,
         action: OneshotAction,
         id: u64,
+        pin: u64,
     ) -> bool {
         self.arm_entry(
             Expiry::Hres {
@@ -732,6 +750,7 @@ impl TimerWheel {
             action.action(),
             None,
             id,
+            pin,
         )
     }
 
@@ -758,6 +777,7 @@ impl TimerWheel {
             action.action(),
             Some(interval),
             id,
+            0,
         )
     }
 
@@ -770,6 +790,7 @@ impl TimerWheel {
         action: Action,
         interval: Option<NonZeroU64>,
         id: u64,
+        pin: u64,
     ) -> bool {
         let route_abs = match expiry {
             Expiry::Jiffy(d) => d.abs(),
@@ -785,6 +806,7 @@ impl TimerWheel {
             expiry,
             action,
             interval,
+            pin,
             next: NIL,
             bucket: b,
         };
@@ -796,17 +818,19 @@ impl TimerWheel {
     /// entry was high-resolution (the caller recomputes HRES_NEXT),
     /// `None` for a jiffy entry, `None` from `find_by_id` miss wrapped
     /// as Option<Option<u64>> — see the facade for the bool mapping.
-    pub fn remove(&mut self, id: u64) -> RemoveOutcome {
+    pub fn remove(&mut self, id: u64) -> (RemoveOutcome, u64) {
         let idx = match self.find_by_id(id) {
             Some(i) => i,
-            None => return RemoveOutcome::NotFound,
+            None => return (RemoveOutcome::NotFound, 0),
         };
         let was_hres = self.slots[idx].and_then(|s| s.expiry.hres_abs());
+        let pin = self.slots[idx].map(|s| s.pin).unwrap_or(0);
         self.free(idx);
-        match was_hres {
+        let outcome = match was_hres {
             Some(t) => RemoveOutcome::RemovedHres(t),
             None => RemoveOutcome::RemovedJiffy,
-        }
+        };
+        (outcome, pin)
     }
 
     /// Is `id` currently armed?
@@ -1040,6 +1064,7 @@ impl TimerWheel {
                             action: slot.action,
                             late_ticks: 0,
                             deadline: 0,
+                            pin: slot.pin,
                         };
                         n += 1;
                     }
@@ -1056,6 +1081,7 @@ impl TimerWheel {
                             action: slot.action,
                             late_ticks,
                             deadline,
+                            pin: slot.pin,
                         };
                         n += 1;
                     }
@@ -1075,26 +1101,8 @@ impl TimerWheel {
         *self = TimerWheel::new();
     }
 
-    /// Borrow the shared UNIT-TEST wheel. The wheel is ~67 KB of fixed
-    /// storage BY DESIGN (the R37 no-alloc discipline) — the suite runs
-    /// `run_all_tests` on the 64 KB BOOT STACK, so a stack-constructed
-    /// test wheel overflows it and the slot writes scribble over
-    /// whatever sits below the stack (the first version of the shape
-    /// tests did exactly that: the corruption surfaced as the
-    /// scheduler-group KERNPANIC / GRQ-deadlock family — CPU-3 idle
-    /// illegal-instruction, WAKE-STRANDED, then sys_sched_yield wedged
-    /// on the GRQ). Tests use this static exactly like the kernel uses
-    /// its `static TIMER_TABLE`: fixed .bss storage, never the stack.
-    ///
-    /// SAFETY (inside): the unit-test suite is single-threaded (boot
-    /// CPU, timer IRQs disabled before run_all_tests) and the test
-    /// group is non-reentrant, so the exclusive borrow is sound.
-    #[cfg(feature = "unit-test")]
-    pub fn test_shared() -> &'static mut TimerWheel {
-        static mut TEST_WHEEL: TimerWheel = TimerWheel::new();
-        // SAFETY: see the doc comment — single-threaded suite.
-        unsafe { &mut *core::ptr::addr_of_mut!(TEST_WHEEL) }
-    }
+    // `test_shared` (the unit-test wheel's static-mut edge) lives in
+    // timer/unsafe.rs — this subsystem's one audited unsafe file.
 
     /// Routing probe: which bucket would `abs_jiffies` route to at
     /// cursor `current`. Pure function; mirrors route_for exactly.

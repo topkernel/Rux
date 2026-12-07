@@ -21,7 +21,9 @@
 //!   (prepare_to_wait → re-check → schedule → finish_wait)
 //! - poll: Linux semantics — listeners report only POLLIN (never
 //!   POLLHUP); a connected STREAM/SEQPACKET socket whose peer CLOSED
-//!   reports POLLHUP plus a readable POLLIN while data remains
+//!   reports POLLHUP plus a readable POLLIN while data remains; the peer
+//!   of a SOCK_DGRAM socket reports nothing when the other end closes or
+//!   shuts down (there is no EOF on a datagram socket)
 //!
 //! Locking model:
 //! - UNIX_TABLE guards the namespace (bind/connect/close).
@@ -41,6 +43,7 @@
 //!   non-exclusive poller; a drain wakes ONE parked sender per freed
 //!   record; close/shutdown wake everything (EOF broadcast).
 
+#![forbid(unsafe_code)]
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -302,6 +305,12 @@ pub struct UnixSocket {
     /// on close/shutdown (wake_all — reference unix_release_sock /
     /// unix_shutdown).
     pub peer_wait: WaitQueueHead,
+    /// A sender is waiting for room on THIS socket's receive queue: set
+    /// by a refused send or a POLLOUT poller registration on the peer,
+    /// and re-checked by every drain (unix_peer_write_space — the
+    /// reference's sock_wfree -> unix_write_space wake of the sender).
+    /// Unset, the drain pays one relaxed load.
+    pub(crate) write_space_wanted: AtomicBool,
     /// Stored socket options (shared shape with the AF_INET layer)
     pub options: Spinlock<SocketOptions>,
     /// Creator's credentials — reported to the peer by SO_PEERCRED /
@@ -318,8 +327,8 @@ pub struct UnixSocket {
     pub file_id: AtomicU64,
 }
 
-// SAFETY: all mutable state is behind Spinlocks.
-unsafe impl Sync for UnixSocket {}
+// Sync commitment moved to the audited net edges file
+// (net/unsafe.rs, 2026-11-27 consolidation), SAFETY note intact.
 
 impl UnixSocket {
     pub fn new(kind: UnixKind) -> Self {
@@ -357,6 +366,7 @@ impl UnixSocket {
             err: ErrLatch::new(),
             wait_queue: WaitQueueHead::new(),
             peer_wait: WaitQueueHead::new(),
+            write_space_wanted: AtomicBool::new(false),
             options: Spinlock::new(SocketOptions::new()),
             creds: Spinlock::new(current_unix_cred()),
             file_id: AtomicU64::new(0),
@@ -383,12 +393,6 @@ impl UnixSocket {
     /// 1.4k-sample sndtimeo_deadline line).
     pub fn sndtimeo_deadline(&self) -> Option<u64> {
         timeout_to_deadline(self.sndtimeo_us_m.load(Ordering::Relaxed))
-    }
-
-    /// Bytes currently queued for the receiver.
-    fn queued_bytes(&self) -> usize {
-        let q = self.recv_queue.lock();
-        q.segs.iter().map(|s| s.data.len()).sum()
     }
 
     /// sc97 KILLDUMP support: flow-control snapshot for the
@@ -545,8 +549,21 @@ impl UnixSocket {
                 }
                 match self.peer_arc() {
                     Some(peer) => {
-                        let cap = self.options.lock().sndbuf as usize;
-                        peer.queued_truesize() < cap
+                        // The reference's unix_writable() (af_unix.c):
+                        // state != TCP_LISTEN && (sk_wmem_alloc << 2) <=
+                        // sk_sndbuf — writable only while at most a quarter
+                        // of the send buffer is charged. With the stream
+                        // partial send in unix_send (a POLLOUT report is
+                        // always followed by a send(2) that copies > 0
+                        // bytes) the poll verdict and the send verdict
+                        // cannot disagree. The old test — peer queue
+                        // below sndbuf — reported POLLOUT while a segment
+                        // larger than the remaining room was refused as a
+                        // whole: dbus-daemon spun in epoll_wait → sendmsg
+                        // → EAGAIN on one CPU (x86 Ubuntu 2026-12-03).
+                        // sndbuf_m is the value the enqueue gate charges
+                        // against (the option's accounting value).
+                        !self.send_room_waiting()
                     }
                     // No peer link (listener/unconnected): send() would
                     // return ENOTCONN/EPIPE immediately — "ready".
@@ -557,6 +574,18 @@ impl UnixSocket {
             // target's queue is checked at send time; a dead target is an
             // immediate error).
             UnixKind::Dgram => true,
+        }
+    }
+
+    /// Is the peer's receive queue charged past the writable threshold
+    /// (the negation of unix_writable's test)? `cap` is sndbuf_m.
+    fn send_room_waiting(&self) -> bool {
+        match self.peer_arc() {
+            Some(peer) => {
+                let cap = self.sndbuf_m.load(Ordering::Relaxed) as usize;
+                peer.queued_truesize() << 2 > cap
+            }
+            None => false,
         }
     }
 
@@ -621,16 +650,13 @@ fn hilogtap_on() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let v = match crate::cmdline::get_cmdline() {
-                None => false,
-                Some(_) => crate::cmdline::get_param("hilogtap").as_deref() == Some("1"),
-            };
+            // Arming is the enable_debug_hilogtap config key (the
+            // hilogtap=1 boot flag is gone; user directive 2026-12-01).
+            let v = crate::config::DEBUG_HILOGTAP;
             HILOGTAP_ARMED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
-            crate::pr_warn!(
-                "hilogtap: {} (cmdline hilogtap param = {:?})",
-                if v { "armed" } else { "off" },
-                crate::cmdline::get_param("hilogtap")
-            );
+            if v {
+                crate::pr_warn!("hilogtap: armed (config enable_debug_hilogtap)");
+            }
             v
         }
     }
@@ -727,6 +753,13 @@ fn key_shown(s: &str) -> &str {
 /// bound socket is the CALLER's "no node" case (ECONNREFUSED).
 fn fs_reg_key(raw: &str) -> Result<String, i32> {
     const PATH_LIMIT: usize = 4096;
+    // An abstract name is its own registry key: the caller resolves it
+    // directly (unix_connect, unix_send).
+    debug_assert!(
+        !raw.starts_with('\0'),
+        "unix: abstract name {:?} must not reach the filesystem resolver",
+        raw
+    );
     if raw.len() > PATH_LIMIT {
         return Err(-36); // ENAMETOOLONG
     }
@@ -955,25 +988,42 @@ fn unix_wait_round(
     };
 
     // 123rd (final hop): name the socket whose queue the reader parks on.
+    //
+    // SCRIBBLE-HUNT FIX (2026-11-29): the old form DERIVED the owning
+    // socket with `queue - offset_of!(UnixSocket, wait_queue)` and then
+    // TOOK THE REAL recv_queue SPINLOCK through that derived pointer.
+    // That derivation is only valid for wait_queue parks — the send
+    // path parks on the TARGET's peer_wait (offset 0x208, not 0x1d0),
+    // so the derived "socket" pointed 0x38 bytes past the object start
+    // and the "lock" it acquired was `&RecvQueue.charge` (obj+0xf8).
+    // Captured live on the p5e board: the park diagnostic spun forever
+    // on the queued-bytes charge (DEADLOCK lock=<&charge> locked=0xf8 =
+    // 248 bytes pending — a nonzero charge reads as a held lock word,
+    // and the spinner's own raw guard makes it a non-preemptible
+    // monopolist), and on an empty queue the same code wrote held_word/0
+    // INTO the charge counter — a genuine wild store into a live kernel
+    // object (queue room accounting corrupted). Face a of the fsperf
+    // p5e wedge, root-caused to this block, not to the kernel's locking.
+    // The print now names the queue address and its lock-free waiter
+    // hint (WaitQueueHead::waiter_count_hint): no derived deref, no
+    // data-path lock from a diagnostic. The owning socket stays
+    // computable offline: sock = queue - 0x1d0 (wait_queue) or
+    // queue - 0x208 (peer_wait) at the current struct layout.
     if crate::trace::EVENT_SCHEDTRACE.armed() {
         static WQ_N: core::sync::atomic::AtomicU32 =
             core::sync::atomic::AtomicU32::new(0);
         let n = WQ_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if n < 24 || n % 200 == 0 {
-            let sock_of_queue = (queue as *const _ as usize)
-                .wrapping_sub(core::mem::offset_of!(UnixSocket, wait_queue));
-            let q = unsafe { &*(sock_of_queue as *const UnixSocket) };
             static LAST_J: core::sync::atomic::AtomicU64 =
                 core::sync::atomic::AtomicU64::new(0);
             let now = crate::drivers::timer::get_jiffies();
             let prev_j = LAST_J.swap(now, core::sync::atomic::Ordering::Relaxed);
             crate::pr_warn!(
-                "WQ-PARK #{} pid={} sock={:#x} segs={} kind={:?} jif={} dt={}",
+                "WQ-PARK #{} pid={} queue={:#x} waiters={} jif={} dt={}",
                 n,
                 crate::process::current_pid(),
-                sock_of_queue,
-                q.recv_queue.lock().segs.len(),
-                q.kind,
+                queue as *const _ as usize,
+                queue.waiter_count_hint(),
                 now,
                 now.wrapping_sub(prev_j)
             );
@@ -1192,11 +1242,12 @@ fn unix_recvmsg_user(
             // Record consumed: reference wakes the receive queue's
             // peer_wait ONCE per freed record (wq_has_sleeper-guarded).
             sock.peer_wait.wake_up_one();
+            unix_peer_write_space(sock);
             // Peer writability rose (EPOLLOUT edge — see unix_recv).
             if let Some(peer) = sock.peer_arc() {
                 let fid = peer.file_id.load(Ordering::Acquire);
                 if fid != 0 {
-                    crate::syscall::misc::epoll_notify_file(fid);
+                    crate::fs::event_notify::epoll_notify_file(fid);
                 }
             }
             Ok(UnixRecvResult {
@@ -1233,6 +1284,7 @@ fn unix_recvmsg_user(
                 // -> unix_write_space per consumed skb (nr_exclusive = 1) —
                 // ONE parked sender per freed segment off our peer_wait.
                 sock.peer_wait.wake_up_one();
+                unix_peer_write_space(sock);
                 // First-touch ancillary pickup (see unix_recv).
                 files.extend(seg.files.drain(..));
                 if cred.is_none() {
@@ -1274,7 +1326,7 @@ fn unix_recvmsg_user(
                     peer.wait_queue.wake_up_one();
                     let fid = peer.file_id.load(Ordering::Acquire);
                     if fid != 0 {
-                        crate::syscall::misc::epoll_notify_file(fid);
+                        crate::fs::event_notify::epoll_notify_file(fid);
                     }
                 }
             }
@@ -1321,7 +1373,7 @@ fn err_latch_watchdog(sock: &Arc<UnixSocket>) {
                 sock as *const _ as usize,
                 prev,
                 v,
-                crate::dfx::backtrace::caller_return_address() as usize
+                crate::debug::backtrace::caller_return_address() as usize
             );
         }
     }
@@ -1393,21 +1445,6 @@ pub fn unix_recvmsg_user_ctl(
 
 /// bind(): register this socket under a name.
 pub fn unix_bind(sock: &Arc<UnixSocket>, addr: &UnixAddr) -> Result<(), i32> {
-    // UNIXBIND trace (noble-desktop dbus hunt) — retired: an
-    // unconditional per-bind print of every /run/ socket name (15 lines
-    // per ub2404 boot, unbounded on a busy /run). Behind the existing OH
-    // hunt-print master gate (rux:ohhunt (retired dfx=ohhunt)) and budgeted.
-    if crate::dfx::switches::oh_hunt_prints_on()
-        && addr.key.len() > 1
-        && !addr.key.starts_with("\0")
-        && addr.key.contains("/run/")
-    {
-        static UNIXBIND_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if UNIXBIND_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-            crate::pr_warn!("UNIXBIND: {}", addr.key);
-        }
-    }
     if sock.bound_name.lock().is_some() || sock.reg_name.lock().is_some() {
         return Err(-22); // EINVAL — already bound
     }
@@ -1478,8 +1515,8 @@ fn create_socket_node(
     // O_WRONLY|O_CREAT|O_EXCL — the transient fd is closed immediately.
     match crate::fs::file_open(path, 0o1 | 0o100 | 0o200 | 0o1000, 0o777) {
         Ok(fd) => {
-            // SAFETY: fd is a valid open descriptor from file_open above.
-            let inode = unsafe {
+            // fd is a valid open descriptor from file_open above.
+            let inode = {
                 let file = match crate::fs::get_file_fd(fd) {
                     Some(f) => f,
                     None => {
@@ -1487,7 +1524,7 @@ fn create_socket_node(
                         return Err(-5); // EIO
                     }
                 };
-                match (*file.inode.get()).as_ref() {
+                match file.get_inode() {
                     Some(i) => i.clone(),
                     None => {
                         crate::fs::close_file_fd(fd);
@@ -1541,21 +1578,6 @@ pub fn unix_connect(
     addr: &UnixAddr,
     nonblock: bool,
 ) -> Result<(), i32> {
-    // UNIXCONNECT trace — retired: an unconditional per-connect print of
-    // every /run/ socket name (338 lines per ub2404 boot: journal,
-    // nscd, userdb). Behind the existing OH hunt-print master gate
-    // (rux:ohhunt (retired dfx=ohhunt)) and budgeted.
-    if crate::dfx::switches::oh_hunt_prints_on()
-        && addr.key.len() > 1
-        && !addr.key.starts_with(' ')
-        && addr.key.contains("/run/")
-    {
-        static UNIXCONNECT_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if UNIXCONNECT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-            crate::pr_warn!("UNIXCONNECT: {}", addr.key);
-        }
-    }
     if *sock.shut_wr.lock() {
         return Err(-32); // EPIPE
     }
@@ -1698,7 +1720,7 @@ pub fn unix_connect(
             // arrival.
             let fid = server.file_id.load(Ordering::Acquire);
             if fid != 0 {
-                crate::syscall::misc::epoll_notify_file(fid);
+                crate::fs::event_notify::epoll_notify_file(fid);
             }
             // rux:socksnap (retired dfx=socksnap) (launcher-chain hunt, b16): name every client
             // that reaches a Spawn-family listener. The OH appspawn
@@ -1761,6 +1783,30 @@ pub fn unix_connect(
             // connected DGRAM socket needs a reply address).
             if sock.bound_name.lock().is_none() {
                 autobind(sock);
+            }
+            // Reference unix_dgram_connect: a socket that already has a
+            // peer drops that link (unix_peer(sk) = other). When the new
+            // peer is a different one, unix_dgram_disconnected(sk,
+            // old_peer) discards what this socket had not read; the old
+            // peer is told (one ECONNRESET) only if it was connected back
+            // to this socket and is still open. A socketpair link gives
+            // way to the name.
+            let old_key = sock.dgram_peer.lock().clone();
+            let old_pair_peer = sock.peer.lock().take();
+            if old_key.is_some() || old_pair_peer.is_some() {
+                let same = old_key.as_deref() == Some(lookup_key.as_str())
+                    || old_pair_peer
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .is_some_and(|p| Arc::ptr_eq(&p, &target));
+                if !same {
+                    let old_peer = old_pair_peer
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .or_else(|| sock.dgram_peer_sock.lock().clone());
+                    dgram_disconnected(sock, old_peer.as_ref());
+                }
+                sock.has_peer_m.store(false, Ordering::Release);
             }
             // 110th: prime the resolved-Arc cache alongside the name.
             *sock.dgram_peer.lock() = Some(lookup_key);
@@ -1869,7 +1915,7 @@ impl ErrLatch {
                         self as *const _ as usize,
                         prev,
                         v,
-                        crate::dfx::backtrace::caller_return_address() as usize
+                        crate::debug::backtrace::caller_return_address() as usize
                     );
                 }
             }
@@ -1890,8 +1936,12 @@ pub fn err_data_offset() -> usize {
         + crate::sync::spinlock::Spinlock::<i32>::data_offset()
 }
 
+/// Per-segment heap cost added on top of the payload (the queued
+/// UnixSeg plus its allocator slack) — Linux charges skb->truesize for
+/// the same reason.
+const SEG_OVERHEAD: usize = core::mem::size_of::<UnixSeg>() + 512;
+
 fn seg_charge(len: usize) -> usize {
-    const SEG_OVERHEAD: usize = core::mem::size_of::<UnixSeg>() + 512;
     len + SEG_OVERHEAD
 }
 
@@ -1918,6 +1968,36 @@ fn target_has_room(target: &Arc<UnixSocket>, len: usize, cap: usize) -> bool {
     queued == 0 || queued + seg_charge(len) <= cap
 }
 
+/// The reference's write-space wake for the SENDER after a receive-side
+/// drain: consume_skb -> sock_wfree -> sk_write_space = unix_write_space
+/// wakes the sender's poll waiters (EPOLLOUT) once it is writable again
+/// (af_unix.c). Rux's drains woke the parked sender (peer_wait, one per
+/// freed record) but never the sender's poll/epoll waiters, so a sender
+/// that slept in poll(POLLOUT) on a full peer queue stayed asleep until
+/// an unrelated event on its own socket. The queue has no poll keys, so
+/// a wake per freed record would also disturb POLLIN-only waiters (the
+/// reference filters by key); instead the sender flags its wait
+/// (`write_space_wanted`, set by a refused send or a POLLOUT poller
+/// registration) and the drain wakes the peer's waiters only when that
+/// flag is set and the peer is writable now.
+fn unix_peer_write_space(sock: &Arc<UnixSocket>) {
+    if !sock.write_space_wanted.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(peer) = sock.peer_arc() else {
+        return;
+    };
+    if !peer.send_ready() {
+        return;
+    }
+    sock.write_space_wanted.store(false, Ordering::Release);
+    peer.wait_queue.wake_up_all();
+    let fid = peer.file_id.load(Ordering::Acquire);
+    if fid != 0 {
+        crate::fs::event_notify::epoll_notify_file(fid);
+    }
+}
+
 /// Send one message (segment). `dest` overrides the connected destination
 /// (DGRAM sendto). `files` is the SCM_RIGHTS payload (already resolved
 /// from the sender's fd table). `cred` is the SCM_CREDENTIALS triple
@@ -1928,6 +2008,79 @@ fn target_has_room(target: &Arc<UnixSocket>, len: usize, cap: usize) -> bool {
 /// this Vec with the ONE user copy of the payload (perf-ipc: the old
 /// `&[u8]` + `data.to_vec()` at the enqueue made every unix send a
 /// double copy — staged user→kernel, then kernel→segment).
+/// The errno for a send toward a peer that is gone. The reference answers
+/// by the sender's kind: unix_dgram_sendmsg reports ECONNREFUSED for a
+/// peer holding SOCK_DEAD, unix_stream_sendmsg EPIPE.
+fn peer_gone_send_errno(kind: UnixKind) -> i32 {
+    if matches!(kind, UnixKind::Dgram) {
+        -111 // ECONNREFUSED
+    } else {
+        -32 // EPIPE
+    }
+}
+
+/// Discard every datagram queued on this socket: the reference's
+/// skb_queue_purge(&sk->sk_receive_queue). The segments are released
+/// outside the queue lock (one may hold the last reference to a passed
+/// descriptor). Answers whether anything was queued.
+fn purge_recv_queue(sock: &Arc<UnixSocket>) -> bool {
+    let dropped = {
+        let mut q = sock.recv_queue.lock();
+        let dropped = core::mem::take(&mut q.segs);
+        q.charge = 0;
+        dropped
+    };
+    let had = !dropped.is_empty();
+    drop(dropped);
+    if had {
+        // The room this freed reaches the senders parked on our peer_wait
+        // (reference: wake_up_interruptible_all(&u->peer_wait)).
+        sock.peer_wait.wake_up_all();
+        unix_peer_write_space(sock);
+    }
+    had
+}
+
+/// The reference's unix_dgram_disconnected(sk, other): a connected
+/// datagram socket drops its link to `other`. The datagrams queued here
+/// and not read yet are lost. When there were any, a peer that is still
+/// open and was connected back to this socket is told so with one
+/// ECONNRESET (its next recv or poll reports it); a peer that was not
+/// connected back (a client of a named socket) is not told. The reference
+/// calls it from two places only: a connect() to a different peer, and a
+/// send that finds its peer gone.
+fn dgram_disconnected(sock: &Arc<UnixSocket>, other: Option<&Arc<UnixSocket>>) {
+    if !purge_recv_queue(sock) {
+        return;
+    }
+    if let Some(other) = other {
+        let open = !other.closed_m.load(Ordering::Acquire);
+        let mutual = other.peer_arc().is_some_and(|back| Arc::ptr_eq(&back, sock));
+        if open && mutual {
+            other.err.store(-104); // ECONNRESET
+            // sk_error_report: the peer's waiters re-check now.
+            other.wait_queue.wake_up_all();
+            let fid = other.file_id.load(Ordering::Acquire);
+            if fid != 0 {
+                crate::fs::event_notify::epoll_notify_file(fid);
+            }
+        }
+    }
+}
+
+/// A connected datagram socket sends and finds its peer gone (reference
+/// unix_dgram_sendmsg, SOCK_DEAD with unix_peer(sk) == other): the link is
+/// dropped, the socket's state goes back to closed, and
+/// unix_dgram_disconnected discards what this socket had not read. The
+/// answer is ECONNREFUSED; the next send without an address finds no peer
+/// and answers ENOTCONN.
+fn dgram_link_broken(sock: &Arc<UnixSocket>) -> i32 {
+    *sock.peer.lock() = None;
+    *sock.state.lock() = UnixState::Closed;
+    dgram_disconnected(sock, None);
+    -111 // ECONNREFUSED
+}
+
 pub fn unix_send(
     sock: &Arc<UnixSocket>,
     data: alloc::vec::Vec<u8>,
@@ -1946,6 +2099,9 @@ pub fn unix_send(
         return Err(-32); // EPIPE
     }
     let cap = sock.sndbuf_m.load(Ordering::Relaxed) as usize;
+    // Owned by the loop: a non-blocking stream send may hand over a
+    // prefix of it (see the enqueue gate).
+    let mut data = data;
 
     // sc102 spin detector: a sender whose rip parks in the writev wrapper
     // while stime runs away (183-190 ticks, utime ~0) is LOOPING here —
@@ -2004,11 +2160,23 @@ pub fn unix_send(
                     autobind(sock);
                 }
                 if let Some(a) = dest {
-                    // sendto resolves to the node's inode identity — a
-                    // symlink alias reaches the same DGRAM target.
-                    let key = match fs_reg_key(&a.key) {
-                        Ok(k) => k,
-                        Err(e) => return Err(e), // lookup errno (ENOENT, ...)
+                    // An explicit destination resolves the way connect(2)
+                    // does: a filesystem path to the node's inode identity
+                    // (a symlink alias reaches the same DGRAM target), an
+                    // ABSTRACT name (leading NUL) as the registry key
+                    // itself. Running the abstract key through the
+                    // filesystem resolver failed every send to an abstract
+                    // address with ENOENT, so a server's reply to the
+                    // autobound address of an unbound client never left
+                    // (reference unix_dgram_sendmsg → unix_find_other →
+                    // unix_find_socket_byname).
+                    let key = if a.key.starts_with('\0') {
+                        a.key.clone()
+                    } else {
+                        match fs_reg_key(&a.key) {
+                            Ok(k) => k,
+                            Err(e) => return Err(e), // lookup errno (ENOENT, ...)
+                        }
                     };
                     match lookup(&key) {
                         Some(t) => t,
@@ -2019,9 +2187,15 @@ pub fn unix_send(
                     // socketpair — no peer Weak can ever exist on a
                     // name-connected DGRAM socket, so the latch lets the
                     // fabric skip the peer lock pair per message.
-                    match sock.peer_arc() {
-                        Some(p) => p,
-                        None => return Err(-32), // EPIPE — peer closed
+                    let held = sock.peer.lock().clone();
+                    match held.as_ref().and_then(|w| w.upgrade()) {
+                        Some(p) if !p.closed_m.load(Ordering::Acquire) => p,
+                        // SOCK_DEAD: the peer closed, or is already freed.
+                        _ if held.is_some() => return Err(dgram_link_broken(sock)),
+                        // The link was dropped by that ECONNREFUSED:
+                        // `other = unix_peer_get(sk); if (!other)` with no
+                        // address answers ENOTCONN.
+                        _ => return Err(-107), // ENOTCONN
                     }
                 } else if let Some(cached) = sock.dgram_peer_sock.lock().clone() {
                     // 110th fast path: the connect()-resolved Arc, validated
@@ -2064,10 +2238,15 @@ pub fn unix_send(
 
         // 111st: closed_m fast gate (one-way latch stored before the
         // state=Closed/dead writes at unix_close; false proves not yet
-        // closed, true = the close began — EPIPE either way, the same
-        // concurrent-close race the reference exposes).
+        // closed, true = the close began; the error is immediate either
+        // way, the same concurrent-close race the reference exposes). The
+        // errno is the sender's kind: unix_dgram_sendmsg answers
+        // ECONNREFUSED for a peer that is gone (SOCK_DEAD),
+        // unix_stream_sendmsg EPIPE (the send half of the peer's
+        // SHUTDOWN_MASK). The socketpair datagram case was handled above,
+        // where the link is known.
         if target.closed_m.load(Ordering::Acquire) {
-            return Err(-32); // EPIPE
+            return Err(peer_gone_send_errno(sock.kind));
         }
         // RCV_SHUTDOWN parity (reference unix_dgram_sendmsg /
         // unix_stream_sendmsg: `other->sk_shutdown & RCV_SHUTDOWN ->
@@ -2622,7 +2801,41 @@ pub fn unix_send(
             // leg-34: the running RecvQueue::charge replaces the
             // O(depth) walk that used to run here on every send.
             let queued: usize = q.charge;
-            if queued == 0 || queued + seg_charge(data.len()) <= cap {
+            // SOCK_STREAM partial write (the reference's
+            // unix_stream_sendmsg queues data skb by skb and returns the
+            // bytes copied so far; EAGAIN only when NOTHING could be
+            // queued). The whole-segment gate below stays for
+            // SOCK_SEQPACKET and SOCK_DGRAM (record semantics). The old
+            // all-or-nothing gate refused a stream segment larger than
+            // the remaining room while poll(2) still reported POLLOUT:
+            // a non-blocking sender told "writable" got EAGAIN on every
+            // retry. dbus-daemon spun in epoll_wait → sendmsg → EAGAIN
+            // on one CPU and the system bus served nobody (x86 Ubuntu
+            // 2026-12-03). The caller re-sends from the returned count.
+            let mut payload = core::mem::take(&mut data);
+            // The prefix is a NON-BLOCKING sender's answer only. A
+            // blocking stream send never splits one request: the
+            // reference's unix_stream_sendmsg queues whole skbs (sized
+            // by the send buffer, not by the receiving queue's remaining
+            // room) and blocks for room — unix_wait_for_peer, then retry
+            // — until the whole request is queued, so one write(2) on a
+            // blocking socket returns its full length and stays one
+            // segment. Taking the prefix here returned short counts to
+            // blocking writers (the rs `--sock` "short write n=1072")
+            // and let a reader observe the tail as a record of its own.
+            if nonblock
+                && matches!(sock.kind, UnixKind::Stream)
+                && queued != 0
+                && queued + seg_charge(payload.len()) > cap
+            {
+                let avail = cap.saturating_sub(queued + SEG_OVERHEAD);
+                if avail > 0 && avail < payload.len() {
+                    // A right-sized Vec: the oversized original is freed
+                    // here instead of riding on the queue until read.
+                    payload = payload[..avail].to_vec();
+                }
+            }
+            if queued == 0 || queued + seg_charge(payload.len()) <= cap {
                 // leg-34: Arc clone of the bind-time cache (refcount
                 // bump), not a per-segment String allocation.
                 let src = sock.src_arc.lock().clone();
@@ -2662,11 +2875,11 @@ pub fn unix_send(
                 {
                     cred = Some(current_unix_cred());
                 }
-                let charge = seg_charge(data.len());
+                let charge = seg_charge(payload.len());
                 q.charge += charge;
-                let sent_len = data.len();
+                let sent_len = payload.len();
                 q.segs.push_back(UnixSeg {
-                    data,
+                    data: payload,
                     files,
                     cred,
                     src,
@@ -2686,12 +2899,17 @@ pub fn unix_send(
                 // arrival, not just empty→nonempty transitions).
                 let fid = target.file_id.load(Ordering::Acquire);
                 if fid != 0 {
-                    crate::syscall::misc::epoll_notify_file(fid);
+                    crate::fs::event_notify::epoll_notify_file(fid);
                 }
                 return Ok(sent_len);
             }
+            // Not sent this round: the payload stays with the retry.
+            data = payload;
         }
 
+        // Room refused: flag the wait so the peer's next drain re-checks
+        // writability and wakes a poller (unix_peer_write_space).
+        target.write_space_wanted.store(true, Ordering::Release);
         if nonblock {
             return Err(-11); // EAGAIN
         }
@@ -2914,6 +3132,7 @@ pub fn unix_recv(
                 // reference's per-skb write_space wake on the sender's
                 // sk_sleep; one pass reports the same readiness with fewer
                 // spurious reader wakes).
+                unix_peer_write_space(sock);
                 for _ in 0..whole {
                     sock.peer_wait.wake_up_one();
                 }
@@ -2930,7 +3149,7 @@ pub fn unix_recv(
                     }
                     let fid = peer.file_id.load(Ordering::Acquire);
                     if fid != 0 {
-                        crate::syscall::misc::epoll_notify_file(fid);
+                        crate::fs::event_notify::epoll_notify_file(fid);
                     }
                 }
                 return Ok(UnixRecvResult {
@@ -2965,11 +3184,12 @@ pub fn unix_recv(
                 // wake_up_interruptible_sync_poll (nr_exclusive = 1) — ONE
                 // parked sender per freed record, wq_has_sleeper-guarded.
                 sock.peer_wait.wake_up_one();
+                unix_peer_write_space(sock);
                 // Peer writability rose (see the STREAM branch above).
                 if let Some(peer) = sock.peer_arc() {
                     let fid = peer.file_id.load(Ordering::Acquire);
                     if fid != 0 {
-                        crate::syscall::misc::epoll_notify_file(fid);
+                        crate::fs::event_notify::epoll_notify_file(fid);
                     }
                 }
                 return Ok(UnixRecvResult {
@@ -3022,15 +3242,21 @@ pub fn unix_shutdown(sock: &Arc<UnixSocket>, how: i32) -> Result<(), i32> {
         // 111st: latch first (see the mirror docs on UnixSocket).
         sock.shut_wr_m.store(true, Ordering::Release);
         *sock.shut_wr.lock() = true;
-        // Tell the peer its recvs will EOF (after draining).
-        if let Some(peer) = sock.peer_arc() {
-            peer.eof_m.store(true, Ordering::Release);
-            *peer.eof.lock() = true;
-            peer.wait_queue.wake_up_all();
-            // EOF is a readability edge for the peer's watchers too.
-            let fid = peer.file_id.load(Ordering::Acquire);
-            if fid != 0 {
-                crate::syscall::misc::epoll_notify_file(fid);
+        // Tell the peer its recvs will EOF (after draining). Reference
+        // unix_shutdown: the peer's shutdown bits move only for
+        // SOCK_STREAM / SOCK_SEQPACKET. A datagram shutdown touches the
+        // calling socket alone; the peer keeps waiting for datagrams
+        // (its recv answers EAGAIN, its poll reports nothing).
+        if matches!(sock.kind, UnixKind::Stream | UnixKind::Seqpacket) {
+            if let Some(peer) = sock.peer_arc() {
+                peer.eof_m.store(true, Ordering::Release);
+                *peer.eof.lock() = true;
+                peer.wait_queue.wake_up_all();
+                // EOF is a readability edge for the peer's watchers too.
+                let fid = peer.file_id.load(Ordering::Acquire);
+                if fid != 0 {
+                    crate::fs::event_notify::epoll_notify_file(fid);
+                }
             }
         }
     }
@@ -3049,7 +3275,9 @@ pub fn unix_shutdown(sock: &Arc<UnixSocket>, how: i32) -> Result<(), i32> {
     Ok(())
 }
 
-/// close(): release the name, mark the peer's EOF, wake waiters.
+/// close(): release the name, tell the peer of a connection-mode socket
+/// (drain, then EOF), wake waiters. The peer of a datagram socket is not
+/// told.
 pub fn unix_close(sock: &Arc<UnixSocket>) {
     // 66th (rux:pctlmon (retired dfx=pctlmon)): last close of a param-service socket — either
     // init dropping an accepted client (unread queued requests die here,
@@ -3102,35 +3330,42 @@ pub fn unix_close(sock: &Arc<UnixSocket>) {
             // it to still exist.
         }
     }
-    // Peer gets drain-then-EOF semantics.
-    if let Some(peer) = sock.peer_arc() {
-        peer.eof_m.store(true, Ordering::Release);
-        *peer.eof.lock() = true;
-        // Reference unix_release_sock: when a SOCK_STREAM/SOCK_SEQPACKET
-        // socket closes with UNREAD data still in its receive queue, the
-        // surviving peer gets sk_err = ECONNRESET — its next recv (after
-        // draining what was already delivered to it) reports the reset,
-        // not a clean EOF. The closing side's own queued data is about to
-        // be discarded below.
-        if matches!(sock.kind, UnixKind::Stream | UnixKind::Seqpacket)
-            && !sock.recv_queue.lock().segs.is_empty()
-        {
-            peer.err.store(-104); // ECONNRESET
-        }
-        // skpair->sk_state_change(skpair) (sock_def_wakeup = wake_all on
-        // the PEER's sk_sleep): the peer's readers/acceptors/pollers see
-        // EOF/POLLHUP.
-        peer.wait_queue.wake_up_all();
-        // Senders parked on the PEER's peer_wait re-check and take EPIPE
-        // (the reference reaches them via the RCV_SHUTDOWN re-evaluation
-        // after their next wake; we wake them here so a blocked writev
-        // fails promptly instead of sleeping out its timeout).
-        peer.peer_wait.wake_up_all();
-        // Peer close raises the peer's POLLIN|POLLHUP readiness — an edge
-        // its EPOLLET watchers must see (Xorg detects dead clients this way).
-        let fid = peer.file_id.load(Ordering::Acquire);
-        if fid != 0 {
-            crate::syscall::misc::epoll_notify_file(fid);
+    // Reference unix_release_sock: only a SOCK_STREAM / SOCK_SEQPACKET
+    // socket tells its peer. A datagram socket has no connection for the
+    // peer to see the end of: its peer's recv keeps answering EAGAIN and
+    // its poll reports nothing. The peer learns of the close on its next
+    // send (ECONNREFUSED, see dgram_link_broken). Setting the peer's EOF
+    // here made the survivor's read return 0 and its poll report POLLIN
+    // on every call, for the rest of its life.
+    if matches!(sock.kind, UnixKind::Stream | UnixKind::Seqpacket) {
+        if let Some(peer) = sock.peer_arc() {
+            // Peer gets drain-then-EOF semantics.
+            peer.eof_m.store(true, Ordering::Release);
+            *peer.eof.lock() = true;
+            // Reference unix_release_sock: when a SOCK_STREAM/SOCK_SEQPACKET
+            // socket closes with UNREAD data still in its receive queue, the
+            // surviving peer gets sk_err = ECONNRESET — its next recv (after
+            // draining what was already delivered to it) reports the reset,
+            // not a clean EOF. The closing side's own queued data is about to
+            // be discarded below.
+            if !sock.recv_queue.lock().segs.is_empty() {
+                peer.err.store(-104); // ECONNRESET
+            }
+            // skpair->sk_state_change(skpair) (sock_def_wakeup = wake_all on
+            // the PEER's sk_sleep): the peer's readers/acceptors/pollers see
+            // EOF/POLLHUP.
+            peer.wait_queue.wake_up_all();
+            // Senders parked on the PEER's peer_wait re-check and take EPIPE
+            // (the reference reaches them via the RCV_SHUTDOWN re-evaluation
+            // after their next wake; we wake them here so a blocked writev
+            // fails promptly instead of sleeping out its timeout).
+            peer.peer_wait.wake_up_all();
+            // Peer close raises the peer's POLLIN|POLLHUP readiness — an edge
+            // its EPOLLET watchers must see (Xorg detects dead clients this way).
+            let fid = peer.file_id.load(Ordering::Acquire);
+            if fid != 0 {
+                crate::fs::event_notify::epoll_notify_file(fid);
+            }
         }
     }
     // Drop the pinned socket-node inode (its identity was our reg key).
@@ -3138,24 +3373,6 @@ pub fn unix_close(sock: &Arc<UnixSocket>) {
     // Pending children of a dying listener are dropped with their Arcs;
     // their clients see EPIPE on the next send (peer upgrade fails).
     sock.accept_queue.lock().clear();
-    // scmtap (gdm session-fifo hunt): fds still parked in OUR receive
-    // queue at close time are about to be released — the receiver died
-    // (or stopped reading) before the ancillary segment was touched.
-    if crate::dfx::scmtap::enabled() {
-        let q = sock.recv_queue.lock();
-        let mut nfds = 0usize;
-        let mut segs = 0usize;
-        for seg in q.segs.iter() {
-            if !seg.files.is_empty() {
-                segs += 1;
-                nfds += seg.files.len();
-            }
-        }
-        drop(q);
-        if nfds > 0 {
-            crate::dfx::scmtap::tap_orphan(nfds, segs);
-        }
-    }
     // unix_release_sock: wake_up_interruptible_all(&u->peer_wait) —
     // senders/connectors parked on OUR peer_wait re-check and take
     // EPIPE/ECONNREFUSED; our own waiters (readers/pollers — an
@@ -3172,16 +3389,9 @@ pub fn unix_close(sock: &Arc<UnixSocket>) {
 /// Contract: the caller must have identity-checked the File against
 /// UNIX_SOCKET_OPS first (unix_socket_from_fd / unix_file_of do).
 fn unix_of_file(file: &File) -> Option<Arc<UnixSocket>> {
-    // SAFETY: ops identity checked by the caller; private_data holds an
-    // Arc<UnixSocket> installed at socket creation (kept alive by the
-    // file). This is the one consolidated Arc revival.
-    unsafe {
-        let ptr = *file.private_data.get();
-        let ptr = ptr?;
-        let socket_ptr = ptr as *const UnixSocket;
-        Arc::increment_strong_count(socket_ptr);
-        Some(Arc::from_raw(socket_ptr))
-    }
+    // Ops identity checked by the caller; the shared net-family edge
+    // (INV-NETARC-1) does the Arc revival.
+    crate::net::file_arc::<UnixSocket>(file)
 }
 
 /// sc97 KILLDUMP support: identity-checked reconstruction for a File
@@ -3244,10 +3454,10 @@ fn unix_file_write(file: &File, buf: &[u8]) -> isize {
 pub fn unix_write_user(file: &File, src: *const u8, count: usize) -> isize {
     use crate::arch::uaccess::copy_from_user;
     // cctx probe (closegap lane): whole-op send sum for lat_unix.
-    let cc_t = crate::dfx::cctx::now();
-    crate::dfx::cctx::bump(&crate::dfx::cctx::UW_N);
+    let cc_t = crate::debug::cctx::now();
+    crate::debug::cctx::bump(&crate::debug::cctx::UW_N);
     let cc_out = |r: isize| -> isize {
-        crate::dfx::cctx::add(&crate::dfx::cctx::UW_NS, cc_t);
+        crate::debug::cctx::add(&crate::debug::cctx::UW_NS, cc_t);
         r
     };
     // SAFETY: ops identity verified by the dispatcher (is_unix_file) —
@@ -3268,16 +3478,17 @@ pub fn unix_write_user(file: &File, src: *const u8, count: usize) -> isize {
     if kbuf.try_reserve_exact(count).is_err() {
         return cc_out(-12); // ENOMEM
     }
-    // SAFETY: capacity is exactly count; copy_from_user fills it before
-    // set_len exposes the bytes. A partial copy is EFAULT with nothing
-    // sent — the exact contract the generic staged path had (its staged
-    // copy_in returned EFAULT on a first-chunk fault, no short send).
-    unsafe {
-        let uncopied = copy_from_user(kbuf.as_mut_ptr(), src, count);
+    // INV-NET-UACCESS-1 — capacity is exactly count; copy_from_user
+    // fills it before set_len exposes the bytes. A partial copy is
+    // EFAULT with nothing sent — the exact contract the generic staged
+    // path had (its staged copy_in returned EFAULT on a first-chunk
+    // fault, no short send). Audited edge.
+    {
+        let uncopied = crate::net::edges::copy_from_user_bytes(kbuf.as_mut_ptr(), src, count);
         if uncopied > 0 {
             return cc_out(-14); // EFAULT
         }
-        kbuf.set_len(count);
+        crate::net::edges::vec_set_len(&mut kbuf, count);
     }
     match unix_send(&socket, kbuf, Vec::new(), None, None, nonblock, deadline) {
         Ok(n) => cc_out(n as isize),
@@ -3324,11 +3535,16 @@ pub fn oh67_unix_ready(file: &File) -> Option<(String, usize, usize, bool, usize
     if !is_unix_file(file) {
         return None;
     }
-    // SAFETY: UNIX_SOCKET_OPS files carry an Arc<UnixSocket> in
-    // private_data, installed at creation.
-    let ptr = unsafe { *file.private_data.get() }?;
-    // SAFETY: ptr is a valid Arc<UnixSocket> set at file creation.
-    let sk = unsafe { &*(ptr as *const UnixSocket) };
+    // UNIX_SOCKET_OPS files carry an Arc<UnixSocket> in private_data,
+    // installed at creation; private() is the audited resolver.
+    let sk: &UnixSocket = file
+        .private_data_ptr()
+        .map(|p| {
+            // INV-NETARC-1 — UNIX_SOCKET_OPS files carry an
+            // Arc<UnixSocket> installed at creation (file-lifetime;
+            // read-only here; audited raw-ref edge).
+            crate::net::edges::raw_ref(p as *const UnixSocket)
+        })?;
     let name = sk
         .bound_name
         .lock()
@@ -3388,10 +3604,10 @@ const READ_BOUNCE: usize = 1024;
 pub fn unix_read_user(file: &File, dst: *mut u8, count: usize) -> isize {
     // cctx probe (closegap lane): whole-op recv sum for lat_unix (the
     // body has many return points — wrap instead of threading stamps).
-    let cc_t = crate::dfx::cctx::now();
-    crate::dfx::cctx::bump(&crate::dfx::cctx::UR_N);
+    let cc_t = crate::debug::cctx::now();
+    crate::debug::cctx::bump(&crate::debug::cctx::UR_N);
     let r = unix_read_user_inner(file, dst, count);
-    crate::dfx::cctx::add(&crate::dfx::cctx::UR_NS, cc_t);
+    crate::debug::cctx::add(&crate::debug::cctx::UR_NS, cc_t);
     r
 }
 
@@ -3429,15 +3645,9 @@ fn unix_read_user_inner(file: &File, dst: *mut u8, count: usize) -> isize {
                 if r.len == 0 {
                     return 0; // EOF
                 }
-                if crate::dfx::scmtap::enabled() && !r.files.is_empty() {
-                    crate::dfx::scmtap::tap_rx_drop("PLAINREAD", r.files.len());
-                }
-                // SAFETY: dst validated with access_ok(count) by the
-                // caller; r.len <= stage <= count.
-                if unsafe {
-                    crate::arch::uaccess::copy_to_user(dst, kbuf.as_ptr(), r.len)
-                } != 0
-                {
+                // dst was access_ok-validated by the caller;
+                // r.len <= stage <= count.
+                if crate::arch::uaccess_safe::copy_out(dst as usize, &kbuf[..r.len]) != 0 {
                     return -14; // EFAULT
                 }
                 r.len as isize
@@ -3448,7 +3658,7 @@ fn unix_read_user_inner(file: &File, dst: *mut u8, count: usize) -> isize {
 
     let mut bounce = [0u8; READ_BOUNCE];
     let mut total: usize = 0;
-    let mut user_ptr = dst;
+    let mut user_ptr = dst as usize;
     let mut remaining = count;
     loop {
         let chunk = remaining.min(READ_BOUNCE);
@@ -3472,31 +3682,22 @@ fn unix_read_user_inner(file: &File, dst: *mut u8, count: usize) -> isize {
                 if n == 0 {
                     break; // peer EOF
                 }
-                // scmtap: read(2) cannot report ancillary data — the
+                // read(2) cannot report ancillary data — the
                 // queued fds are released here (Linux closes them the
-                // same way). A fd-carrying segment touched by a plain
-                // read is the dbus "message refers to more unix fds
-                // than were sent" corruption shape, so make the loss
-                // visible when hunting (rux:scmtap (retired dfx=scmtap)).
-                if crate::dfx::scmtap::enabled() && !r.files.is_empty() {
-                    crate::dfx::scmtap::tap_rx_drop("PLAINREAD", r.files.len());
-                }
-                // SAFETY: user_ptr stays within the access_ok-validated
+                // same way).
+                // user_ptr stays within the access_ok-validated
                 // [dst, dst+count) window; only the n bytes unix_recv
                 // wrote are read out of the bounce.
-                if unsafe {
-                    crate::arch::uaccess::copy_to_user(user_ptr, bounce.as_ptr(), n)
-                } != 0
-                {
+                if crate::arch::uaccess_safe::copy_out(user_ptr, &bounce[..n]) != 0 {
                     // Partial fault: report what already landed (POSIX
                     // partial-read semantics), like the generic path.
                     return if total > 0 { total as isize } else { -14 };
                 }
                 total += n;
                 remaining -= n;
-                // SAFETY: bounded offset arithmetic — user_ptr + n stays
-                // within the count-wide window that began at dst.
-                user_ptr = unsafe { user_ptr.add(n) };
+                // Bounded offset arithmetic — stays within the
+                // count-wide window that began at dst.
+                user_ptr += n;
                 if !matches!(socket.kind, UnixKind::Stream) {
                     break; // one record per read(2)
                 }
@@ -3527,7 +3728,7 @@ fn unix_read_user_inner(file: &File, dst: *mut u8, count: usize) -> isize {
 ///   already landed (unix_wait_round reports EINTR only while total
 ///   is zero, matching the bounce path's first-call propagation).
 /// - Ancillary data is taken first-touch and discarded (read(2) cannot
-///   report cmsgs — same as the bounce path; scmtap notes the drop).
+///   report cmsgs — same as the bounce path).
 /// - A fault mid-copy returns the bytes that landed (POSIX partial
 ///   read); the unconsumed remainder of the torn segment stays queued.
 fn unix_recv_stream_user(
@@ -3538,7 +3739,7 @@ fn unix_recv_stream_user(
     deadline: Option<u64>,
 ) -> isize {
     use crate::arch::uaccess::copy_to_user;
-    let mut user_ptr = dst;
+    let mut user_ptr = dst as usize;
     let mut remaining = count;
     let mut total: usize = 0;
     let mut files: Vec<Arc<File>> = Vec::new();
@@ -3566,6 +3767,7 @@ fn unix_recv_stream_user(
             // unix_write_space per consumed skb (nr_exclusive = 1). ONE
             // parked sender per freed segment off our peer_wait.
             sock.peer_wait.wake_up_one();
+            unix_peer_write_space(sock);
             // First-touch ancillary pickup (mirror of the engine drain).
             if !anc_seen && (!seg.files.is_empty() || seg.cred.is_some()) {
                 anc_seen = true;
@@ -3576,11 +3778,10 @@ fn unix_recv_stream_user(
                 seg.cred = None;
             }
             let take = seg.data.len().min(remaining);
-            // SAFETY: user_ptr stays inside the access_ok-validated
-            // [dst, dst+count) window; exactly `take` bytes are read out
-            // of the popped (owned) segment.
-            let uncopied =
-                unsafe { copy_to_user(user_ptr, seg.data.as_ptr(), take) };
+            // user_ptr stays inside the access_ok-validated
+            // [dst, dst+count) window; exactly `take` bytes are read
+            // out of the popped (owned) segment.
+            let uncopied = crate::arch::uaccess_safe::copy_out(user_ptr, &seg.data[..take]);
             if uncopied > 0 {
                 let good = take - uncopied;
                 total += good;
@@ -3594,8 +3795,8 @@ fn unix_recv_stream_user(
             }
             total += take;
             remaining -= take;
-            // SAFETY: bounded offset arithmetic within the count window.
-            user_ptr = unsafe { user_ptr.add(take) };
+            // Bounded offset arithmetic within the count window.
+            user_ptr += take;
             if take < seg.data.len() {
                 // Buffer filled mid-segment: remainder stays queued (fds
                 // already taken — delivered, first-touch semantics).
@@ -3616,13 +3817,10 @@ fn unix_recv_stream_user(
                 peer.wait_queue.wake_up_one();
                 let fid = peer.file_id.load(Ordering::Acquire);
                 if fid != 0 {
-                    crate::syscall::misc::epoll_notify_file(fid);
+                    crate::fs::event_notify::epoll_notify_file(fid);
                 }
             }
             if !files.is_empty() {
-                if crate::dfx::scmtap::enabled() {
-                    crate::dfx::scmtap::tap_rx_drop("PLAINREAD", files.len());
-                }
                 let _ = cred;
             }
             if fault_tail.is_some() && total == 0 {
@@ -3683,23 +3881,17 @@ fn push_back_remainder(
 }
 
 fn unix_file_close(file: &File) -> i32 {
-    // SAFETY: private_data was installed from Arc::into_raw(Arc<UnixSocket>)
-    // and this is the final close of the description.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
-        None => return 0,
-    };
-    unsafe { *file.private_data.get() = None; }
-    // Reconstruct the leaked Arc so close-side effects run and the
-    // reference drops here.
-    // SAFETY: ptr came from Arc::into_raw in unix_socket_install.
-    let socket = unsafe { Arc::from_raw(ptr as *const UnixSocket) };
-    unix_close(&socket);
+    // INV-NETARC-1: recover the stored Arc, run close, drop the ref.
+    if let Some(socket) = crate::net::file_arc::<UnixSocket>(file) {
+        unix_close(&socket);
+        drop(socket);
+        crate::net::take_file_arc::<UnixSocket>(file);
+    }
     0
 }
 
 fn unix_file_poll(file: &File, events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     // SAFETY: ops identity was verified (see unix_file_read).
     let socket = match unix_of_file(file) {
         Some(s) => s,
@@ -3772,6 +3964,15 @@ pub fn unix_poll_wait(file: &File, task: *mut crate::process::task::Task) -> boo
             socket
                 .wait_queue
                 .add(crate::process::wait::WaitQueueEntry::new(task, false));
+            // A poller registered while this socket has no room to send
+            // is waiting for the peer's drain: flag the peer so its next
+            // drain re-checks writability and wakes us (the reference's
+            // unix_write_space path; see unix_peer_write_space).
+            if socket.send_room_waiting() {
+                if let Some(peer) = socket.peer_arc() {
+                    peer.write_space_wanted.store(true, Ordering::Release);
+                }
+            }
             true
         }
         None => false,
@@ -3890,12 +4091,9 @@ fn unix_socket_install(
 
 /// Release the raw Arc<UnixSocket> stashed in a failed File.
 fn unwind_unix_file(file: &Arc<File>) {
-    // SAFETY: the raw pointer came from Arc::into_raw above; we are the
-    // sole owner (no ops ran, the File is about to drop).
-    let ptr = unsafe { *file.private_data.get() };
-    if let Some(ptr) = ptr {
-        unsafe { drop(Arc::from_raw(ptr as *const UnixSocket)); }
-    }
+    // The slot holds the sole Arc reference (create failed before the
+    // fd was published): take and drop it (INV-NETARC-1).
+    crate::net::take_file_arc::<UnixSocket>(file);
 }
 
 /// socket(AF_UNIX, type, protocol) — entry from sys_socket_create.
@@ -3975,7 +4173,7 @@ pub fn unix_socket_from_fd(fd: usize) -> Option<Arc<UnixSocket>> {
     let fdtable = crate::sched::get_current_fdtable()?;
     let file = fdtable.get_file(fd)?;
     {
-        let ops = unsafe { *file.ops.get() };
+        let ops = file.get_ops();
         match ops {
             Some(ops) if core::ptr::eq(ops, &UNIX_SOCKET_OPS) => {}
             _ => return None,
@@ -4002,7 +4200,7 @@ pub fn unix_file_of(fd: usize) -> Option<(Arc<UnixSocket>, bool)> {
 /// callers. Same identity check, same (socket, nonblock) product.
 pub fn unix_file_of_file(file: &Arc<File>) -> Option<(Arc<UnixSocket>, bool)> {
     {
-        let ops = unsafe { *file.ops.get() };
+        let ops = file.get_ops();
         match ops {
             Some(ops) if core::ptr::eq(ops, &UNIX_SOCKET_OPS) => {}
             _ => return None,
@@ -4211,11 +4409,12 @@ pub fn unix_park_audit() {
     use core::fmt::Write as _;
     let mut out = alloc::string::String::new();
     crate::sched::for_each_task(|task| {
-        // SAFETY: callback runs under the pid-hash bucket lock (same
-        // contract as sleep_snapshot); reads confined to the task's own
-        // fields, its entry frame, its fdtable and the socket objects.
-        unsafe {
-            let tk = &*task;
+        // INV-PROC-BORROW-1 hatch row — callback runs under the
+        // pid-hash bucket lock (same contract as sleep_snapshot); reads
+        // confined to the task's own fields, its entry frame, its
+        // fdtable and the socket objects (audited borrow edge).
+        {
+            let tk = crate::process::edges::borrow_task_shared(task);
             if tk.pid() == 0 {
                 return;
             }
@@ -4228,24 +4427,10 @@ pub fn unix_park_audit() {
             if top == 0 {
                 return;
             }
-            #[cfg(feature = "x86_64")]
-            let (sys, a0) = {
-                let regs = (top.wrapping_sub(
-                    crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-                )) as *const crate::arch::x86_64::pt_regs::PtRegs;
-                // SAFETY: diagnostic read of this task's own entry frame.
-                ((*regs).orig_rax, (*regs).rdi)
-            };
-            #[cfg(feature = "riscv64")]
-            let (sys, a0) = {
-                let regs = (top.wrapping_sub(
-                    crate::arch::riscv64::pt_regs::PT_REGS_SIZE,
-                )) as *const crate::arch::riscv64::pt_regs::PtRegs;
-                // SAFETY: same contract, riscv64.
-                ((*regs).a7, (*regs).a0)
-            };
-            #[cfg(not(any(feature = "x86_64", feature = "riscv64")))]
-            let (sys, a0) = (0u64, 0u64);
+            // INV-NET-DIAG-1 — diagnostic read of the parked task's own
+            // entry frame (top from kernel_stack_top_checked, non-zero
+            // checked above; audited edge, per-arch arms inside).
+            let (sys, a0) = crate::net::edges::entry_sys_args(top);
             // x86_64: 45=recvfrom 47=recvmsg 44=sendto 20=writev.
             // riscv: 207=recvfrom 211=recvmsg 206=sendto 66=writev.
             #[cfg(feature = "x86_64")]

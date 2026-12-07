@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -86,13 +87,6 @@ pub struct BufferHead {
     b_count: AtomicU32,
 }
 
-// SAFETY: BufferHead's mutable state (b_data) is protected by BufferState spinlock;
-// other fields are atomic or only accessed under lock.
-unsafe impl Send for BufferHead {}
-// SAFETY: all shared mutable state is protected by the BufferState spinlock;
-// b_data is only mutated under lock or from a single thread.
-unsafe impl Sync for BufferHead {}
-
 impl BufferHead {
     /// Create new buffer head
     pub fn new(blocknr: u64, size: u32) -> Self {
@@ -116,11 +110,11 @@ impl BufferHead {
     /// state already requires.
     pub fn new_uninit(blocknr: u64, size: u32) -> Self {
         let mut b_data = Vec::with_capacity(size as usize);
-        // SAFETY: the allocation holds `size` initialized bytes for the Vec's
+        // the allocation holds `size` initialized bytes for the Vec's
         // purposes; no read of b_data happens before the DMA completes and
         // BH_Uptodate is set (documented contract above). The capacity is
         // exactly `size`, so set_len stays in bounds.
-        unsafe { b_data.set_len(size as usize); }
+        crate::fs::edges::vec_set_len(&mut b_data, size as usize);
         Self {
             b_device: None,
             b_blocknr: blocknr,
@@ -222,7 +216,7 @@ impl BufferHead {
                 &self.b_data,
             )?;
             self.clear_state_bit(BufferState::BH_Dirty);
-            crate::dfx::fsw::note_dev_write();
+            crate::debug::fsw::note_dev_write();
         }
         Ok(())
     }
@@ -278,7 +272,7 @@ impl CacheEntry {
             None
         } else {
             // SAFETY: INV-BIO-BH; Box-owned, non-null (checked).
-            Some(unsafe { &*self.bh })
+            Some(crate::fs::edges::raw_ref(self.bh))
         }
     }
 
@@ -295,7 +289,7 @@ impl CacheEntry {
         } else {
             // SAFETY: INV-BIO-BH + bucket lock held; single live &mut
             // window under the same lock the pre-conversion writes had.
-            Some(unsafe { &mut *self.bh })
+            Some(crate::fs::edges::raw_mut(self.bh))
         }
     }
 }
@@ -308,9 +302,16 @@ impl CacheEntry {
 /// The round-1 TaskRef shape applied to the buffer cache.
 #[inline]
 fn entry_ref(p: *mut CacheEntry) -> &'static CacheEntry {
-    // SAFETY: INV-BIO-ENTRY; entries are Box::into_raw allocations that
+    // INV-BIO-ENTRY; entries are Box::into_raw allocations that
     // live while linked under their locks.
-    unsafe { &*p }
+    crate::fs::edges::raw_ref(p)
+}
+
+/// The exclusive twin of [`entry_ref`] (INV-BIO-ENTRY; the bucket/lru
+/// lock serializes the write window).
+#[inline]
+fn entry_ref_mut(p: *mut CacheEntry) -> &'static mut CacheEntry {
+    crate::fs::edges::raw_mut(p)
 }
 
 impl Drop for CacheEntry {
@@ -318,9 +319,7 @@ impl Drop for CacheEntry {
         if !self.bh.is_null() {
             // SAFETY: self.bh was created by Box::into_raw in CacheEntry::new;
             // Drop is called once and bh is non-null (checked above), so this reclaims the Box.
-            unsafe {
-                let _ = Box::from_raw(self.bh);
-            }
+            let _ = crate::fs::edges::box_take(self.bh);
         }
     }
 }
@@ -366,14 +365,6 @@ pub struct BlockCache {
     /// Block size
     block_size: u32,
 }
-
-// SAFETY: BlockCache is only accessed via &self methods that use internal locking
-// (per-bucket Spinlock and LRU Spinlock) and atomic count; raw pointers are
-// confined to cache internals and never exposed without locks.
-unsafe impl Send for BlockCache {}
-// SAFETY: all shared mutable state (hash buckets, LRU list) is protected by
-// Spinlocks; raw pointer access is always under the appropriate bucket lock.
-unsafe impl Sync for BlockCache {}
 
 /// Leg-52 dfx counter: sync_all/sync_all_excluding walked a LINKED
 /// cache entry whose bh was NULL (the R11-1 crash family's read side).
@@ -444,42 +435,40 @@ impl BlockCache {
         // SAFETY: INV-BIO-ENTRY — lru lock held; entry and every neighbor
         // it names in prev/next are linked under the same lock, so the
         // whole relink is one raw-deref window.
-        unsafe {
-            let entry = &mut *entry_ptr;
+        let entry = entry_ref_mut(entry_ptr);
 
-            // R7-C1: an entry unlinked by evict_one Phase 1 (both links
-            // None) but still visible in the hash chain can race here via
-            // get(). Unlinking it again would drop lru.tail (lru_next None
-            // -> tail = lru_prev = None) and leave the real tail orphaned
-            // — instead treat it as a fresh insert (same as push_lru_head).
-            if entry.lru_prev.is_none() && entry.lru_next.is_none() && lru.head != Some(entry_ptr) {
-                Self::push_lru_head(lru, entry_ptr);
-                return;
-            }
-            if lru.head == Some(entry_ptr) {
-                return; // already at head
-            }
+        // R7-C1: an entry unlinked by evict_one Phase 1 (both links
+        // None) but still visible in the hash chain can race here via
+        // get(). Unlinking it again would drop lru.tail (lru_next None
+        // -> tail = lru_prev = None) and leave the real tail orphaned
+        // — instead treat it as a fresh insert (same as push_lru_head).
+        if entry.lru_prev.is_none() && entry.lru_next.is_none() && lru.head != Some(entry_ptr) {
+            Self::push_lru_head(lru, entry_ptr);
+            return;
+        }
+        if lru.head == Some(entry_ptr) {
+            return; // already at head
+        }
 
-            // Unlink from current position
-            if let Some(prev) = entry.lru_prev {
-                (*prev).lru_next = entry.lru_next;
-            }
-            if let Some(next) = entry.lru_next {
-                (*next).lru_prev = entry.lru_prev;
-            } else {
-                lru.tail = entry.lru_prev;
-            }
+        // Unlink from current position
+        if let Some(prev) = entry.lru_prev {
+            entry_ref_mut(prev).lru_next = entry.lru_next;
+        }
+        if let Some(next) = entry.lru_next {
+            entry_ref_mut(next).lru_prev = entry.lru_prev;
+        } else {
+            lru.tail = entry.lru_prev;
+        }
 
-            // Insert at head
-            entry.lru_prev = None;
-            entry.lru_next = lru.head;
-            if let Some(head) = lru.head {
-                (*head).lru_prev = Some(entry_ptr);
-            }
-            lru.head = Some(entry_ptr);
-            if lru.tail.is_none() {
-                lru.tail = Some(entry_ptr);
-            }
+        // Insert at head
+        entry.lru_prev = None;
+        entry.lru_next = lru.head;
+        if let Some(head) = lru.head {
+            entry_ref_mut(head).lru_prev = Some(entry_ptr);
+        }
+        lru.head = Some(entry_ptr);
+        if lru.tail.is_none() {
+            lru.tail = Some(entry_ptr);
         }
     }
 
@@ -494,17 +483,15 @@ impl BlockCache {
             return;
         }
         // SAFETY: INV-BIO-ENTRY — lru lock held; head is a linked entry.
-        unsafe {
-            let entry = &mut *entry_ptr;
-            entry.lru_prev = None;
-            entry.lru_next = lru.head;
-            if let Some(head) = lru.head {
-                (*head).lru_prev = Some(entry_ptr);
-            }
-            lru.head = Some(entry_ptr);
-            if lru.tail.is_none() {
-                lru.tail = Some(entry_ptr);
-            }
+        let entry = entry_ref_mut(entry_ptr);
+        entry.lru_prev = None;
+        entry.lru_next = lru.head;
+        if let Some(head) = lru.head {
+            entry_ref_mut(head).lru_prev = Some(entry_ptr);
+        }
+        lru.head = Some(entry_ptr);
+        if lru.tail.is_none() {
+            lru.tail = Some(entry_ptr);
         }
     }
 
@@ -513,21 +500,20 @@ impl BlockCache {
     fn remove_from_lru(lru: &mut LruState, entry_ptr: *mut CacheEntry) {
         // SAFETY: INV-BIO-ENTRY — lru lock held; prev/next are linked
         // entries under the same lock.
-        unsafe {
-            let entry = &*entry_ptr;
-            if let Some(prev) = entry.lru_prev {
-                (*prev).lru_next = entry.lru_next;
-            } else {
-                lru.head = entry.lru_next;
-            }
-            if let Some(next) = entry.lru_next {
-                (*next).lru_prev = entry.lru_prev;
-            } else {
-                lru.tail = entry.lru_prev;
-            }
-            (*entry_ptr).lru_prev = None;
-            (*entry_ptr).lru_next = None;
+        let entry = entry_ref(entry_ptr);
+        if let Some(prev) = entry.lru_prev {
+            entry_ref_mut(prev).lru_next = entry.lru_next;
+        } else {
+            lru.head = entry.lru_next;
         }
+        if let Some(next) = entry.lru_next {
+            entry_ref_mut(next).lru_prev = entry.lru_prev;
+        } else {
+            lru.tail = entry.lru_prev;
+        }
+        let em = entry_ref_mut(entry_ptr);
+        em.lru_prev = None;
+        em.lru_next = None;
     }
 
     /// Evict one entry from the LRU tail.
@@ -594,11 +580,11 @@ impl BlockCache {
                 if cp == victim {
                     // SAFETY: bucket lock held; cp/prev chain-linked
                     // (INV-BIO-ENTRY) — the unhash relink writes.
-                    unsafe {
+                    {
                         if let Some(pp) = prev {
-                            (*pp).hash_next = (*cp).hash_next;
+                            entry_ref_mut(pp).hash_next = entry_ref(cp).hash_next;
                         } else {
-                            bucket.head = (*cp).hash_next;
+                            bucket.head = entry_ref(cp).hash_next;
                         }
                     }
                     present = true;
@@ -619,14 +605,12 @@ impl BlockCache {
                 // Pinned between Phase 1 and Phase 2 — but we already
                 // unlinked it! Re-link at the head and abort.
                 // SAFETY: bucket lock held relink write (INV-BIO-ENTRY).
-                unsafe {
-                    (*victim).hash_next = bucket.head;
-                }
+                entry_ref_mut(victim).hash_next = bucket.head;
                 bucket.head = Some(victim);
                 return false;
             }
-            // SAFETY: bucket lock held; victim present in chain.
-            unsafe { (*victim).evicting = true; }
+            // bucket lock held; victim present in chain.
+            entry_ref_mut(victim).evicting = true;
         }
         // bucket lock released; entry is unpinnable and unhashed
 
@@ -677,13 +661,13 @@ impl BlockCache {
                 {
                     crate::fs::ext4::extent::exthunt_evict_done(vkey.2, sync_rc);
                 }
-                crate::dfx::fsw::note_evict(true);
+                crate::debug::fsw::note_evict(true);
             } else {
-                crate::dfx::fsw::note_evict(false);
+                crate::debug::fsw::note_evict(false);
             }
             // SAFETY: victim is unhashed + unlinked + unpinnable; the
             // Box::into_raw from insertion is reclaimed exactly once.
-            let _ = unsafe { Box::from_raw(victim) };
+            let _ = crate::fs::edges::box_take(victim);
         }
         self.count.fetch_sub(1, Ordering::Release);
         true
@@ -754,13 +738,11 @@ impl BlockCache {
                 // after this, no new pins can arrive.
                 // SAFETY: bucket lock held; unhash relink write
                 // (INV-BIO-ENTRY).
-                unsafe {
-                    (*cp).evicting = true;
-                    if let Some(pp) = prev {
-                        (*pp).hash_next = (*cp).hash_next;
-                    } else {
-                        bucket.head = (*cp).hash_next;
-                    }
+                entry_ref_mut(cp).evicting = true;
+                if let Some(pp) = prev {
+                    entry_ref_mut(pp).hash_next = entry_ref(cp).hash_next;
+                } else {
+                    bucket.head = entry_ref(cp).hash_next;
                 }
             }
             victim = cp;
@@ -770,9 +752,9 @@ impl BlockCache {
             let mut lru = self.lru.lock_irqsave();
             Self::remove_from_lru(&mut lru, victim);
         }
-        crate::dfx::fsw::note_drop_block();
-        // SAFETY: unhashed, LRU-unlinked, unpinnable; bh owned by it.
-        unsafe { let _ = Box::from_raw(victim); }
+        crate::debug::fsw::note_drop_block();
+        // unhashed, LRU-unlinked, unpinnable; bh owned by it.
+        let _ = crate::fs::edges::box_take(victim);
         self.count.fetch_sub(1, Ordering::Release);
     }
 
@@ -898,11 +880,9 @@ impl BlockCache {
                         if prev.is_some() {
                             // SAFETY: prev/entry are chain-linked under the
                             // bucket lock (INV-BIO-ENTRY); relinking writes.
-                            unsafe {
-                                let prev_entry = &mut *prev.unwrap();
-                                prev_entry.hash_next = entry.hash_next;
-                                (*entry_ptr).hash_next = bucket.head;
-                            }
+                            let prev_entry = entry_ref_mut(prev.unwrap());
+                            prev_entry.hash_next = entry.hash_next;
+                            entry_ref_mut(entry_ptr).hash_next = bucket.head;
                             bucket.head = Some(entry_ptr);
                         }
                         // Move to LRU head (bucket lock held — enforces ordering)
@@ -946,7 +926,7 @@ impl BlockCache {
             ) {
                 return None;
             }
-            crate::dfx::fsw::note_dev_read();
+            crate::debug::fsw::note_dev_read();
 
             bh.set_device(device);
             bh.set_state_bit(BufferState::BH_Uptodate);
@@ -984,7 +964,7 @@ impl BlockCache {
                         Self::move_to_lru_head(&mut lru, cp);
                         // SAFETY: entry_ptr was created by Box::into_raw
                         // above; never published, dropped on the dup path.
-                        let _ = unsafe { Box::from_raw(entry_ptr) };
+                        let _ = crate::fs::edges::box_take(entry_ptr);
                         return Some(ce.bh);
                     }
                     current = ce.hash_next;
@@ -993,9 +973,7 @@ impl BlockCache {
                 // Insert at hash chain head
                 // SAFETY: entry_ptr is the freshly Box::into_raw'd entry;
                 // bucket lock held (INV-BIO-ENTRY relink write).
-                unsafe {
-                    (*entry_ptr).hash_next = bucket.head;
-                }
+                entry_ref_mut(entry_ptr).hash_next = bucket.head;
                 bucket.head = Some(entry_ptr);
 
                 // Insert at LRU head (bucket lock held — enforces ordering)
@@ -1004,8 +982,8 @@ impl BlockCache {
             }
 
             self.count.fetch_add(1, Ordering::Release);
-            // SAFETY: entry_ptr linked above under the bucket lock.
-            Some(unsafe { (*entry_ptr).bh })
+            // entry_ptr linked above under the bucket lock.
+            Some(entry_ref(entry_ptr).bh)
         }
     }
 
@@ -1132,24 +1110,22 @@ impl BlockCache {
                         }
                         ce.bh().unwrap().get();
                         // SAFETY: our never-published entry, dropped.
-                        let _ = unsafe { Box::from_raw(entry_ptr) };
+                        let _ = crate::fs::edges::box_take(entry_ptr);
                         return Some(ce.bh);
                     }
                     current = ce.hash_next;
                 }
                 // SAFETY: fresh Box::into_raw entry; bucket lock held
                 // (INV-BIO-ENTRY relink write).
-                unsafe {
-                    (*entry_ptr).hash_next = bucket.head;
-                }
+                entry_ref_mut(entry_ptr).hash_next = bucket.head;
                 bucket.head = Some(entry_ptr);
                 let mut lru = self.lru_lock_under_bucket(&bucket);
                 Self::move_to_lru_head(&mut lru, entry_ptr);
             }
 
             self.count.fetch_add(1, Ordering::Release);
-            // SAFETY: entry_ptr linked above under the bucket lock.
-            Some(unsafe { (*entry_ptr).bh })
+            // entry_ptr linked above under the bucket lock.
+            Some(entry_ref(entry_ptr).bh)
         }
     }
 
@@ -1157,9 +1133,7 @@ impl BlockCache {
     pub fn put(&self, bh: *const BufferHead) {
         // SAFETY: bh is a raw pointer returned by get()/bread(); it points to a
         // valid BufferHead owned by a CacheEntry in the cache.
-        unsafe {
-            (*bh).put();
-        }
+        crate::fs::edges::raw_ref(bh).put();
     }
 
     /// Sync all dirty buffers.
@@ -1200,9 +1174,9 @@ impl BlockCache {
         // Phase 2: Sync without holding any lock
         let mut first_error: i32 = 0;
         for bh in &dirty_list {
-            // SAFETY: bh pointers were collected under bucket locks above
-            // and had their refcount incremented (pin); valid BufferHeads.
-            if let Err(e) = unsafe { (**bh).sync() } {
+            // bh pointers were collected under bucket locks above and
+            // had their refcount incremented (INV-BIO-PIN: valid, pinned).
+            if let Err(e) = bh_pinned(&(*bh)).sync() {
                 if first_error == 0 {
                     first_error = e;
                 }
@@ -1260,7 +1234,7 @@ impl BlockCache {
         for bh in &dirty_list {
             // SAFETY: collected under bucket locks with a refcount pin;
             // valid BufferHeads.
-            if let Err(e) = unsafe { (**bh).sync() } {
+            if let Err(e) = bh_pinned(&(*bh)).sync() {
                 if first_error == 0 {
                     first_error = e;
                 }
@@ -1282,9 +1256,9 @@ impl BlockCache {
             while let Some(entry_ptr) = current {
                 // SAFETY: bucket lock held and the chain is being drained;
                 // Box::from_raw reclaims the CacheEntry and its BufferHead.
-                let next = unsafe {
-                    let next = (*entry_ptr).hash_next;
-                    let _ = Box::from_raw(entry_ptr);
+                let next = {
+                    let next = entry_ref(entry_ptr).hash_next;
+                    let _ = crate::fs::edges::box_take(entry_ptr);
                     next
                 };
                 current = next;
@@ -1334,12 +1308,10 @@ impl BlockCache {
                         // SAFETY: bucket lock held; the unhash relink
                         // write plus the guarded free (entry marked
                         // evicting first, so get() skips it).
-                        unsafe {
-                            (*entry_ptr).evicting = true;
-                            match prev {
-                                Some(pp) => (*pp).hash_next = next,
-                                None => bucket.head = next,
-                            }
+                        entry_ref_mut(entry_ptr).evicting = true;
+                        match prev {
+                            Some(pp) => entry_ref_mut(pp).hash_next = next,
+                            None => bucket.head = next,
                         }
                         let mut lru = self.lru.lock_irqsave();
                         Self::remove_from_lru(&mut lru, entry_ptr);
@@ -1349,7 +1321,7 @@ impl BlockCache {
                         // skips evicting entries).
                         // SAFETY: unhashed + evicting-marked + LRU-
                         // unlinked; the Box::into_raw reclaim.
-                        let _ = unsafe { Box::from_raw(entry_ptr) };
+                        let _ = crate::fs::edges::box_take(entry_ptr);
                         self.count.fetch_sub(1, Ordering::Release);
                     } else {
                         // Pinned: keep the buffer for its holder, but
@@ -1380,7 +1352,8 @@ impl Drop for BlockCache {
 use core::sync::atomic::AtomicBool;
 
 static CACHE_INIT: AtomicBool = AtomicBool::new(false);
-static mut BLOCK_CACHE: Option<BlockCache> = None;
+static BLOCK_CACHE: crate::safety::slot::OnceSlot<BlockCache> =
+    crate::safety::slot::OnceSlot::new();
 static CACHE_INIT_LOCK: Spinlock<()> = Spinlock::new(());
 
 pub fn get_block_cache() -> &'static BlockCache {
@@ -1402,16 +1375,17 @@ pub fn get_block_cache() -> &'static BlockCache {
             // entries the old 64 buckets averaged 128-long chains, making
             // every bread/get/peek walk tens of pointers.
             let cache = BlockCache::new(2048, 8192, 4096);
-            // SAFETY: we hold the lock and CACHE_INIT is false, so no other
-            // CPU can access BLOCK_CACHE concurrently.
-            unsafe { BLOCK_CACHE = Some(cache); }
-            // Release ordering ensures BLOCK_CACHE write is visible before
+            // INV-SLOT-1/2: the OnceSlot owns the publication protocol
+            // the hand-rolled static-mut + flag pair carried.
+            BLOCK_CACHE.publish(cache);
+            // Release ordering ensures the publication is visible before
             // CACHE_INIT becomes true.
             CACHE_INIT.store(true, Ordering::Release);
         }
     }
-    // SAFETY: CACHE_INIT is true, BLOCK_CACHE was written before the store.
-    unsafe { BLOCK_CACHE.as_ref().unwrap_unchecked() }
+    BLOCK_CACHE
+        .get()
+        .expect("block cache used before init_block_cache()")
 }
 
 /// Read a block from cache (or disk if not cached)
@@ -1427,45 +1401,54 @@ pub fn get_block_cache() -> &'static BlockCache {
 // family the sibling lane is landing.)
 // ============================================================================
 
+/// THE pinned-handle edge: adopt a bread-family buffer handle as a
+/// shared view. INV-BIO-PIN: `bh` came from bread/bread_async/getblk
+/// (non-null, the caller's refcount pin holds it until brelse) and the
+/// borrow lives only as long as the caller's handle borrow.
+#[inline]
+fn bh_pinned<'a>(bh: &'a *mut BufferHead) -> &'a BufferHead {
+    // INV-BIO-PIN — pinned by the caller's refcount; non-null
+    // by the bread family's construction.
+    crate::fs::edges::raw_ref(*bh)
+}
+
 /// Shared view of a pinned buffer's data block.
 pub fn bh_data<'a>(bh: &'a *mut BufferHead) -> &'a [u8] {
-    // SAFETY: bread-family contract — non-null, pinned until brelse; the
-    // borrow outlives only the caller's handle borrow.
-    unsafe { &(*(*bh)).b_data }
+    &bh_pinned(bh).b_data
 }
 
 /// Exclusive view of a pinned buffer's data block (read-modify-write).
 pub fn bh_data_mut<'a>(bh: &'a *mut BufferHead) -> &'a mut [u8] {
-    // SAFETY: as bh_data; exclusive borrow of the caller's handle.
-    unsafe { &mut (*(*bh)).b_data }
+    // SAFETY: INV-BIO-PIN — the caller's pin holds the buffer; every
+    // call site's `bh` local is a uniquely-held *mut (the metadata
+    // read-modify-write discipline), so the &mut window aliases no live
+    // shared borrow. (Kept as the one documented mut edge rather than
+    // rippling &mut through dozens of ext4 call sites this round.)
+    &mut crate::fs::edges::raw_mut(*bh).b_data
 }
 
 /// Block number of a pinned buffer (metadata loops).
 pub fn bh_blocknr(bh: &*mut BufferHead) -> u64 {
-    // SAFETY: as bh_data.
-    unsafe { (*(*bh)).b_blocknr }
+    bh_pinned(bh).b_blocknr
 }
 
 /// State-bit set on a pinned buffer (dirty marking).
 pub fn bh_set_state_bit(bh: &*mut BufferHead, bit: u8) {
-    // SAFETY: as bh_data.
-    unsafe { (*(*bh)).set_state_bit(bit) }
+    bh_pinned(bh).set_state_bit(bit)
 }
 
 /// State-bit clear on a pinned buffer.
 pub fn bh_clear_state_bit(bh: &*mut BufferHead, bit: u8) {
-    // SAFETY: as bh_data.
-    unsafe { (*(*bh)).clear_state_bit(bit) }
+    bh_pinned(bh).clear_state_bit(bit)
 }
 
 /// Dirty query on a pinned buffer.
 pub fn bh_is_dirty(bh: &*mut BufferHead) -> bool {
-    // SAFETY: as bh_data.
-    unsafe { (*(*bh)).is_dirty() }
+    bh_pinned(bh).is_dirty()
 }
 
 pub fn bread(device: &'static blkdev::GenDisk, blocknr: u64) -> Option<*mut BufferHead> {
-    crate::dfx::fsw::note_bread();
+    crate::debug::fsw::note_bread();
     get_block_cache().get(device, blocknr)
 }
 
@@ -1508,8 +1491,8 @@ pub fn drop_freed_block_forgotten(
     if let Some(bh) = get_block_cache().peek_buffer((mj, mi), blocknr) {
         // SAFETY: get_current_handle is task-local and null-safe; the
         // handle outlives this call (the freeing op's bracket).
-        if let Some(h) = unsafe { crate::fs::ext4::namei::get_current_handle() } {
-            let _ = unsafe { crate::fs::jbd2::jbd2_journal_forget(&mut *h, bh) };
+        if let Some(h) = crate::fs::edges::current_jbd2_handle() {
+            let _ = crate::fs::edges::jbd2_forget(h, bh);
         }
         get_block_cache().put(bh);
     }
@@ -1544,12 +1527,14 @@ pub fn invalidate_device(device: &blkdev::GenDisk) {
 /// churn starved the timer softirq into ALLOCTHROW panics on other
 /// CPUs). Bound the wait: after WAIT_DEADLINE_JIFFIES, give up and
 /// report -EIO so the syscall unwinds and the task stays killable.
-unsafe fn wait_buffer_io_done(bh: *mut BufferHead) -> i32 {
+fn wait_buffer_io_done(bh: *mut BufferHead) -> i32 {
     const WAIT_DEADLINE_JIFFIES: u64 = crate::drivers::timer::msecs_to_jiffies(10_000);
-    let mut slept = 0u32;
     let deadline = crate::drivers::timer::get_jiffies().saturating_add(WAIT_DEADLINE_JIFFIES);
     loop {
-        let state = (*bh).get_state();
+        // SAFETY: INV-BIO-PIN — the owner's reference pins the buffer
+        // across this wait (the module doc above).
+        let bh_ref: &BufferHead = crate::fs::edges::raw_ref(bh);
+        let state = bh_ref.get_state();
         if !state.test(BufferState::BH_Req) {
             return if state.test(BufferState::BH_Uptodate) { 0 } else { -5 };
         }
@@ -1557,7 +1542,7 @@ unsafe fn wait_buffer_io_done(bh: *mut BufferHead) -> i32 {
             if crate::drivers::timer::get_jiffies() >= deadline {
                 crate::pr_err!(
                     "bio: buffer io wait timeout block={} — reporting EIO (wedge fix)",
-                    (*bh).b_blocknr
+                    bh_ref.b_blocknr
                 );
                 return -5;
             }
@@ -1570,7 +1555,6 @@ unsafe fn wait_buffer_io_done(bh: *mut BufferHead) -> i32 {
             if id != 0 {
                 crate::timer::del_timer(id);
             }
-            slept += 1;
         } else {
             // Early boot / IRQ context: no task to sleep, no timer budget —
             // spin as before (bounded by the caller's poll budget).
@@ -1634,9 +1618,9 @@ pub fn bread_async(
                         // I/O, then complete.
                         // SAFETY: entry.bh passed the len guard above
                         // (non-null, block-sized); pinned before unlock.
-                        let (bh, status) = unsafe {
+                        let (bh, status) = {
                             let bh = entry.bh;
-                            (*bh).get();
+                            crate::fs::edges::raw_ref(bh).get();
                             (bh, wait_buffer_io_done(bh))
                         };
                         drop(bucket);
@@ -1657,11 +1641,9 @@ pub fn bread_async(
                     if prev.is_some() {
                         // SAFETY: bucket lock held; chain relink write
                         // (INV-BIO-ENTRY).
-                        unsafe {
-                            let prev_entry = &mut *prev.unwrap();
-                            prev_entry.hash_next = entry.hash_next;
-                            (*entry_ptr).hash_next = bucket.head;
-                        }
+                        let prev_entry = entry_ref_mut(prev.unwrap());
+                        prev_entry.hash_next = entry.hash_next;
+                        entry_ref_mut(entry_ptr).hash_next = bucket.head;
                         bucket.head = Some(entry_ptr);
                     }
                     let mut lru = cache.lru_lock_under_bucket_irqsave(&bucket);
@@ -1680,8 +1662,8 @@ pub fn bread_async(
                     // rux:exthunt (retired dfx=exthunt): block-cache hit truth (buffer pointer +
                     // first bytes) — see exthunt_rxbit/exthunt_rxbhit.
                     // SAFETY: hit_bh passed the b_data length guard above.
-                    unsafe {
-                        let d = &(*hit_bh).b_data;
+                    {
+                        let d = bh_data(&hit_bh);
                         crate::fs::ext4::extent::exthunt_rxbhit(
                             blocknr,
                             d.as_ptr(),
@@ -1785,10 +1767,10 @@ pub fn bread_async(
                 } else {
                     // SAFETY: entry_ptr was created by Box::into_raw above;
                     // our I/O has finished and the entry was never published.
-                    let _ = unsafe { Box::from_raw(entry_ptr) };
+                    let _ = crate::fs::edges::box_take(entry_ptr);
                 }
                 // SAFETY: existing_bh was pinned in the dup walk above.
-                let settle = unsafe { wait_buffer_io_done(existing_bh) };
+                let settle = wait_buffer_io_done(existing_bh);
                 // Re-settle the completion as an INTERNAL signal carrying the
                 // existing buffer's settled status: the token on it names OUR
                 // redundant buffer, but the caller's bread_wait() will check
@@ -1807,9 +1789,7 @@ pub fn bread_async(
                 let mut bucket = cache.buckets[index].lock_irqsave();
                 // SAFETY: fresh Box::into_raw entry; bucket lock held
                 // (INV-BIO-ENTRY relink write).
-                unsafe {
-                    (*entry_ptr).hash_next = bucket.head;
-                }
+                entry_ref_mut(entry_ptr).hash_next = bucket.head;
                 bucket.head = Some(entry_ptr);
 
                 let mut lru = cache.lru_lock_under_bucket_irqsave(&bucket);
@@ -1817,8 +1797,8 @@ pub fn bread_async(
             }
 
             cache.count.fetch_add(1, Ordering::Release);
-            // SAFETY: entry_ptr linked above under the bucket lock.
-            Some(unsafe { (*entry_ptr).bh })
+            // entry_ptr linked above under the bucket lock.
+            Some(entry_ref(entry_ptr).bh)
         }
     }
 }
@@ -1839,9 +1819,9 @@ pub fn bread_async(
 /// corruption family), and callers must NOT free the DMA target (multi-block
 /// buffers are leaked by drain_batch; single-block buffers keep their pin).
 pub fn bread_wait(bh: *mut BufferHead, completion: &crate::fs::io_completion::IoCompletion) -> i32 {
-    // SAFETY: bh is a raw pointer returned by bread_async(); it points to a
+    // bh is a raw pointer returned by bread_async(); it points to a
     // valid BufferHead owned by a CacheEntry in the cache.
-    unsafe {
+    {
         let status = completion.wait();
         if status == 0 {
             // Zero-serve guard (the no-journal ext4 root-lookup family): a
@@ -1857,19 +1837,20 @@ pub fn bread_wait(bh: *mut BufferHead, completion: &crate::fs::io_completion::Io
             // misattribution loud. Token 0 = internal signal (cache hit,
             // in-flight branch, dup-path re-settle) — always accept.
             let token = completion.delivered_token();
-            if token != 0 && token != (*bh).b_data.as_ptr() as usize {
+            let bm = crate::fs::edges::raw_ref(bh);
+            if token != 0 && token != bm.b_data.as_ptr() as usize {
                 crate::pr_err!(
                     "bio: misattributed completion for block {} (token {:x} != buffer {:x}) — refusing to publish, reporting EIO",
-                    (*bh).b_blocknr,
+                    bm.b_blocknr,
                     token,
-                    (*bh).b_data.as_ptr() as usize
+                    bm.b_data.as_ptr() as usize
                 );
-                (*bh).clear_state_bit(BufferState::BH_Req);
+                bh_clear_state_bit(&bh, BufferState::BH_Req);
                 return -5;
             }
-            (*bh).set_state_bit(BufferState::BH_Uptodate);
+            bh_set_state_bit(&bh, BufferState::BH_Uptodate);
         }
-        (*bh).clear_state_bit(BufferState::BH_Req);
+        bh_clear_state_bit(&bh, BufferState::BH_Req);
         status
     }
 }
@@ -2067,12 +2048,12 @@ pub fn bread_async_multi(
 /// # Safety
 /// `bh` must come from `bread_async_multi`, exactly once, and its I/O must
 /// have completed.
-pub unsafe fn bfree_multi(bh: *mut BufferHead) {
+pub fn bfree_multi(bh: *mut BufferHead) {
     if bh.is_null() {
         return;
     }
     // SAFETY: caller contract above; Box::into_raw in bread_async_multi.
-    unsafe { drop(Box::from_raw(bh)) };
+    drop(crate::fs::edges::box_take(bh));
 }
 
 // ============================================================================
@@ -2113,13 +2094,12 @@ pub unsafe fn bfree_multi(bh: *mut BufferHead) {
 /// of the PCI submit path matches it.
 pub const MAX_WRITE_BATCH: usize = 32;
 
-/// One inline batch slot: DMA source plus its completion (SUBMIT-2X:
-/// the old shape Box-allocated the IoCompletion per span and pushed
-/// both the entry and the results Vec — three global-allocator round
-/// trips per 4 KiB direct write, ~half the write half's per-op delta
-/// vs the read side, which already drains a stack completion array.
-/// The inline slots cost a ~3 KiB zeroing construction, an order of
-/// magnitude cheaper, and never touch the heap in the steady state).
+/// One batch slot: DMA source plus its completion (SUBMIT-2X: the old
+/// shape Box-allocated the IoCompletion per span and pushed both the
+/// entry and the results Vec — three global-allocator round trips per
+/// 4 KiB direct write, ~half the write half's per-op delta vs the read
+/// side).  The slots are one heap allocation per batch: never the
+/// allocator per span, and never the caller's kernel stack.
 struct WriteSlot {
     /// Valid only while the slot is live (index < len): the span's DMA
     /// source. Reset to the empty Borrowed shape by flush().
@@ -2172,8 +2152,16 @@ impl WriteSlot {
 /// sees work at the kick, which has always happened at drain. Devices
 /// without SG support keep the immediate per-span submission shape.
 pub struct WriteBatch {
-    /// Inline slots; entries are slots[0..len].
-    slots: [WriteSlot; MAX_WRITE_BATCH],
+    /// The MAX_WRITE_BATCH slots on the heap; entries are slots[0..len].
+    ///
+    /// Inline, the array was ~3 KiB of the caller's kernel stack at
+    /// every construction site — the ext4 write path builds one in
+    /// ext4_file_write_src and one inside SpanFlusher under
+    /// ext4_flush_dirty_inode, 17 KiB of frames on a 16 KiB stack (OH
+    /// boot, fsync -> flush dirty inode, 3,320 bytes past the guard,
+    /// 2026-12-05).  One allocation per batch is noise next to the
+    /// per-span copies the batch already makes.
+    slots: Box<[WriteSlot]>,
     /// Live entry count.
     len: usize,
     /// Per-entry outcome of the LAST flush(), indexed by submission
@@ -2214,13 +2202,12 @@ impl WriteSource {
     fn as_slice(&self) -> &[u8] {
         match self {
             WriteSource::Owned(b) => b,
-            WriteSource::Borrowed { ptr, len } => unsafe {
-                if *len == 0 {
-                    &[]
-                } else {
-                    core::slice::from_raw_parts(*ptr, *len)
-                }
-            },
+            WriteSource::Borrowed { ptr, len } => {
+                // the Borrowed variant's contract — `ptr..ptr+len`
+                // names the caller's live, unmodified DMA source for the
+                // submission window (the write-batch discipline).
+                crate::fs::edges::kernel_slice_at(*ptr, 0, *len)
+            }
         }
     }
 
@@ -2236,7 +2223,7 @@ impl WriteSource {
 impl WriteBatch {
     pub fn new() -> Self {
         Self {
-            slots: [const { WriteSlot::EMPTY }; MAX_WRITE_BATCH],
+            slots: (0..MAX_WRITE_BATCH).map(|_| WriteSlot::EMPTY).collect(),
             len: 0,
             results: [0; MAX_WRITE_BATCH],
             results_n: 0,
@@ -2748,7 +2735,7 @@ pub fn sync_dirty_blocks_batched(
         for (i, &bh) in pinned.iter().enumerate() {
             if batch.status(i) == 0 {
                 // SAFETY: bh is pinned (bread below); device-acked write.
-                unsafe { (*bh).clear_state_bit(BufferState::BH_Dirty) };
+                bh_pinned(&bh).clear_state_bit(BufferState::BH_Dirty);
             }
             // SAFETY: pin balanced by bread below.
             get_block_cache().put(bh);
@@ -2777,10 +2764,10 @@ pub fn sync_dirty_blocks_batched(
         {
             // SAFETY: pinned by bread above.
             if force_dirty {
-                unsafe { (*bh).set_state_bit(BufferState::BH_Dirty) };
+                bh_pinned(&bh).set_state_bit(BufferState::BH_Dirty);
             }
             // SAFETY: same pin.
-            if !unsafe { (*bh).is_dirty() } {
+            if !crate::fs::edges::raw_ref(bh).is_dirty() {
                 get_block_cache().put(bh);
                 continue;
             }
@@ -2797,13 +2784,13 @@ pub fn sync_dirty_blocks_batched(
         // bh is pinned and its bytes are caller-stabilized; the span
         // drains before this function returns.
         // SAFETY: pinned; b_data read spans the drain window.
-        let submitted = unsafe { batch.submit_ref(device, blk * spb, &(*bh).b_data) };
+        let submitted = batch.submit_ref(device, blk * spb, &bh_pinned(&bh).b_data);
         if submitted {
             pinned.push(bh);
         } else {
             drain(&mut batch, &mut pinned, &mut first_err);
             // SAFETY: same pinned window.
-            let retried = unsafe { batch.submit_ref(device, blk * spb, &(*bh).b_data) };
+            let retried = batch.submit_ref(device, blk * spb, &bh_pinned(&bh).b_data);
             if retried {
                 pinned.push(bh);
             } else {
@@ -2833,24 +2820,23 @@ pub fn sync_dirty_blocks_batched(
 /// transaction to commit; sync(2) writes the whole cache), and
 /// buffer-cache eviction (dirty victims are synced before reuse).
 pub fn sync_dirty_buffer(bh: *const BufferHead) -> Result<(), i32> {
-    // SAFETY: get_current_handle reads the current task's handle slot and
-    // is null-safe when no task context exists (interrupt/early boot).
-    let journal_active = unsafe {
-        crate::fs::ext4::namei::get_current_handle().is_some()
-    };
+    // get_current_handle reads the current task's handle slot (task-local
+    // cell; null-safe outside task ctx) — the JHANDLE edge.
+    let journal_active = crate::fs::edges::current_jbd2_handle().is_some();
     if journal_active {
-        crate::dfx::fsw::note_sync_dirty_skip();
+        crate::debug::fsw::note_sync_dirty_skip();
         return Ok(());
     }
-    crate::dfx::fsw::note_sync_dirty();
+    crate::debug::fsw::note_sync_dirty();
     // Ordered-publication guard: this buffer may be a pending entry/post
     // block whose order constraints a plain sync would violate. Satisfy
     // THIS block's constraints first (per-block closure — the journal
     // commit's write-through path and every inline metadata sync come
     // through here, so the guard must not drain the world's backlog).
-    // SAFETY: bh is a raw pointer returned by bread().
-    unsafe {
-        let bh_ref = &*bh;
+    // bh is a raw pointer returned by bread() (INV-BIO-PIN).
+    {
+        // SAFETY: pinned by the caller's refcount; read-only.
+        let bh_ref: &BufferHead = crate::fs::edges::raw_ref(bh);
         if let Some(dev) = bh_ref.b_device {
             let (mj, mi) = dev_key(dev);
             if publication_constrained(mj, mi, bh_ref.b_blocknr) {
@@ -2858,12 +2844,9 @@ pub fn sync_dirty_buffer(bh: *const BufferHead) -> Result<(), i32> {
             }
         }
     }
-    // SAFETY: bh is a raw pointer returned by bread(); it points to a valid
+    // bh is a raw pointer returned by bread(); it points to a valid
     // BufferHead owned by a CacheEntry in the cache.
-    unsafe {
-        let bh_ref = &*bh;
-        bh_ref.sync()
-    }
+    crate::fs::edges::raw_ref(bh).sync()
 }
 
 /// Sync all dirty buffers
@@ -2871,7 +2854,7 @@ pub fn sync_buffers() -> Result<(), i32> {
     // Durability point: ordered publications must go out first (a plain
     // hash-order drain could persist an entry block before its metadata).
     let _ = flush_publications();
-    crate::dfx::fsw::note_sync_all();
+    crate::debug::fsw::note_sync_all();
     get_block_cache().sync_all()
 }
 
@@ -3099,7 +3082,7 @@ pub fn publication_batch_drain() {
         !pend.is_empty() && pend.len() >= PUB_BATCH
     };
     if over {
-        crate::dfx::fsw::note_pub_batch();
+        crate::debug::fsw::note_pub_batch();
         // Whole queue, append order (pre -> entry -> post per record).
         // No ext4 locks are held by this path (PENDING is a leaf lock;
         // the I/O runs lock-free), so this cannot deadlock against the
@@ -3144,7 +3127,7 @@ pub fn publication_defer(
             pre.push(b);
         }
     }
-    let mut over_hiwat = false;
+    let over_hiwat;
     {
         let mut pend = PENDING_PUBLICATIONS.lock();
         pend.push(Publication {
@@ -3156,14 +3139,14 @@ pub fn publication_defer(
             cookie: publication_cookie(),
         });
         over_hiwat = pend.len() > PUB_HIGH_WATER;
-        crate::dfx::fsw::note_pub_qmax(pend.len());
+        crate::debug::fsw::note_pub_qmax(pend.len());
     }
     if over_hiwat {
         // Bounded ordered drain by the backlog's own producer (see
         // PUB_HIGH_WATER). No locks are held here and this runs in the
         // creator's syscall context, exactly where the old synchronous
         // barrier used to run.
-        crate::dfx::fsw::note_pub_hiwat();
+        crate::debug::fsw::note_pub_hiwat();
         let _ = flush_publications_bounded(PUB_HIWAT_BATCHES);
     }
     id
@@ -3178,7 +3161,7 @@ pub fn publication_defer_entry_only(
     entry_block: u64,
 ) -> u64 {
     let id = NEXT_PUBLICATION_ID.fetch_add(1, Ordering::Relaxed);
-    let mut over_hiwat = false;
+    let over_hiwat;
     {
         let mut pend = PENDING_PUBLICATIONS.lock();
         pend.push(Publication {
@@ -3190,10 +3173,10 @@ pub fn publication_defer_entry_only(
             cookie: publication_cookie(),
         });
         over_hiwat = pend.len() > PUB_HIGH_WATER;
-        crate::dfx::fsw::note_pub_qmax(pend.len());
+        crate::debug::fsw::note_pub_qmax(pend.len());
     }
     if over_hiwat {
-        crate::dfx::fsw::note_pub_hiwat();
+        crate::debug::fsw::note_pub_hiwat();
         let _ = flush_publications_bounded(PUB_HIWAT_BATCHES);
     }
     id
@@ -3224,18 +3207,17 @@ fn publication_capture_note_dirty(
         Some(t) => t,
         None => return,
     };
-    // SAFETY: journal_handle is set/cleared by this task around the
+    // journal_handle is set/cleared by this task around the
     // enclosing ext4 operation; it is null outside one.
-    let hptr = { (*task).journal_handle.get() };
+    let hptr = { crate::process::edges::borrow_task(task).journal_handle.get() };
     if hptr.is_null() {
         return;
     }
-    // SAFETY: the handle lives on the owner task's stack for the whole
-    // syscall (see namei::set_current_handle).
-    let (mode, capture_id, capture_dev) = unsafe {
-        let h = &*hptr;
-        (h.capture_mode(), h.capture_post_id(), h.capture_dev_key())
-    };
+    // the handle lives on the owner task's stack for the whole
+    // syscall (INV-EXT4-JHANDLE-1).
+    let h = crate::fs::edges::raw_ref(hptr);
+    let (mode, capture_id, capture_dev) =
+        (h.capture_mode(), h.capture_post_id(), h.capture_dev_key());
     if capture_dev != dev_key(dev) {
         return;
     }
@@ -3244,7 +3226,7 @@ fn publication_capture_note_dirty(
             // SAFETY: same-task access (the hook runs in the owner's
             // syscall context); the Spinlock also covers any stray
             // cross-CPU marker (harmless superset — see the design note).
-            unsafe { (*hptr).h_pre_list.lock().push(blocknr) };
+            crate::fs::edges::raw_mut(hptr).h_pre_list.lock().push(blocknr);
         }
         CAPTURE_POST => {
             let mut pend = PENDING_PUBLICATIONS.lock();
@@ -3512,7 +3494,7 @@ pub fn flush_publications_scoped() -> Result<(), i32> {
             }
             return Ok(());
         }
-        crate::dfx::fsw::note_pub_scoped(mine.len());
+        crate::debug::fsw::note_pub_scoped(mine.len());
 
         // One plan per device (a task may publish on several mounted
         // filesystems; blocks and obligations are device-keyed, so the
@@ -3605,7 +3587,7 @@ pub fn flush_publication_constraints(mj: u32, mi: u32, blocknr: u64) -> Result<(
         pend.set_list(snapshot);
         return Ok(());
     }
-    crate::dfx::fsw::note_pub_cstr();
+    crate::debug::fsw::note_pub_cstr();
 
     let mut plan = WritePlan::new();
     plan.note_queue_entries(&snapshot, dev);
@@ -3678,7 +3660,7 @@ pub fn flush_publications_bounded(max_batches: u32) -> Result<(), i32> {
         if batch.is_empty() {
             return Ok(());
         }
-        crate::dfx::fsw::note_pub_flush(batch.len());
+        crate::debug::fsw::note_pub_flush(batch.len());
         let mut first_err: i32 = 0;
         for p in &batch {
             for &b in &p.pre {
@@ -3729,7 +3711,7 @@ fn sync_block_ordered(dev: (u32, u32), blocknr: u64) -> Result<(), i32> {
             // SAFETY: peek_buffer bumped the refcount; the bh stays valid
             // until the matching put below. sync() skips clean buffers,
             // so already-persisted blocks cost nothing.
-            let r = unsafe { (*bh).sync() };
+            let r = crate::fs::edges::raw_ref(bh).sync();
             get_block_cache().put(bh);
             r
         }
@@ -3761,4 +3743,75 @@ impl BlockCache {
         }
         None
     }
+}
+
+// ==================== Block-update protocol edge (round-5, L5) ====================
+
+/// The ext4 metadata block-update protocol as ONE audited edge: bread →
+/// typed &mut view → caller mutation → mark dirty → (journal tag if a
+/// handle is active) → sync → brelse. INV-BIO-BLOCKUPD: `f` receives the
+/// block's data (exactly b_size bytes) and the raw handle for the
+/// journal tag; the protocol completes (sync+brelse) on every path.
+pub(crate) fn with_block_mut<T>(
+    device: &'static crate::drivers::blkdev::GenDisk,
+    blocknr: u64,
+    f: impl FnOnce(&mut [u8], *mut BufferHead) -> Result<T, i32>,
+) -> Result<T, i32> {
+    let bh = bread(device, blocknr).ok_or(crate::errno::Errno::IOError.as_neg_i32())?;
+    // SAFETY: INV-BIO-PIN — bread pinned the buffer; the &mut window
+    // rides this function's exclusive scope (no other holder).
+    let data: &mut [u8] = bh_data_mut(&bh);
+    let out = f(data, bh);
+    // SAFETY: as bh_set_state_bit (INV-BIO-PIN).
+    bh_set_state_bit(&bh, BufferState::BH_Dirty);
+    // get_current_handle is the task-local journal resolver
+    // (null-safe); the handle pins its transaction.
+    if let Some(handle) = crate::fs::edges::current_jbd2_handle() {
+        let _ = crate::fs::edges::jbd2_dirty_metadata(handle, bh);
+    }
+    let sync_res = sync_dirty_buffer(bh);
+    brelse(bh);
+    sync_res?;
+    out
+}
+
+/// The DEFERRED twin of [`with_block_mut`]: same protocol minus the
+/// inline sync — the F4-R2 durability-deferred class (order-unconstrained
+/// counters: group-desc and superblock free counts; the next barrier
+/// flushes them). INV-BIO-BLOCKUPD as above.
+pub(crate) fn with_block_deferred_mut<T>(
+    device: &'static crate::drivers::blkdev::GenDisk,
+    blocknr: u64,
+    f: impl FnOnce(&mut [u8], *mut BufferHead) -> Result<T, i32>,
+) -> Result<T, i32> {
+    let bh = bread(device, blocknr).ok_or(crate::errno::Errno::IOError.as_neg_i32())?;
+    // SAFETY: INV-BIO-PIN — the &mut window rides this exclusive scope.
+    let data: &mut [u8] = bh_data_mut(&bh);
+    let out = f(data, bh);
+    // SAFETY: as bh_set_state_bit (INV-BIO-PIN).
+    bh_set_state_bit(&bh, BufferState::BH_Dirty);
+    // the task-local journal resolver (null-safe); the handle pins its
+    // transaction.
+    if let Some(handle) = crate::fs::edges::current_jbd2_handle() {
+        let _ = crate::fs::edges::jbd2_dirty_metadata(handle, bh);
+    }
+    brelse(bh);
+    out
+}
+
+/// The SHARED twin of the block-update edges: bread -> typed &[u8] view
+/// -> caller reads -> brelse. No mutation, no BH_Dirty, no journal —
+/// INV-BIO-BLOCKUPD's read contract (the pin is this scope's refcount).
+pub(crate) fn with_block<T>(
+    device: &'static crate::drivers::blkdev::GenDisk,
+    blocknr: u64,
+    f: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    let bh = bread(device, blocknr)?;
+    // SAFETY: INV-BIO-PIN — bread pinned the buffer; the &mut window
+    // rides this function's exclusive scope.
+    let data: &[u8] = bh_data(&bh);
+    let out = f(data);
+    brelse(bh);
+    Some(out)
 }

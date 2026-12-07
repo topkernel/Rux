@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 # loader_vma_boot.py — boot the x86_64 kernel with the dynamic musl
 # loader_vma probe as init (cfi_shadow_boot.py shape) and report the
 # verdict for the /proc/self/maps file-VMA parity fix.
@@ -64,7 +67,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/loader_vma console=ttyS0 dfx=syscalltrace"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+           "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", "2G", "-smp", "2",
            "-display", "none",
            "-serial", "file:" + serial,

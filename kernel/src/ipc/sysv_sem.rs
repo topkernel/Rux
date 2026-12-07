@@ -1,7 +1,12 @@
+//! MIT License
+//!
+//! Copyright (c) 2026 Fei Wang
+//!
 //! System V Semaphores
 //!
 //! Implements semget, semctl, semop, semtimedop following the Linux kernel design.
 
+#![forbid(unsafe_code)]
 use crate::arch::uaccess::{access_ok, copy_to_user, get_user, put_user};
 use crate::process::wait::WaitQueueHead;
 use crate::sync::spinlock::Spinlock;
@@ -31,6 +36,7 @@ const _: () = assert!(core::mem::offset_of!(IpcPermUapi, mode) == 20);
 /// struct seminfo — returned by IPC_INFO / SEM_INFO
 /// Must match Linux's include/uapi/linux/sem.h. Total: 40 bytes.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SemInfoUapi {
     pub semmap: i32,  // +0
     pub semmni: i32,  // +4
@@ -59,6 +65,7 @@ pub struct SemInfoUapi {
 /// (`sem_nsems (0) != PSEMS (10)` from IPC_STAT). The high words are
 /// pure padding on x86_64 (time_t is 64-bit), so they stay zero.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SemidDsUapi {
     pub sem_perm: IpcPermUapi,
     pub sem_otime: i64,
@@ -142,8 +149,6 @@ pub struct SemArray {
     sem_ctime: AtomicI64,
     /// PID of last semop.
     sem_padid: AtomicU32,
-    /// Lock for the entire semaphore set (protects sems vector existence).
-    lock: Spinlock<()>,
     /// Wait queue for processes blocked on semop.
     wq: crate::process::wait::WaitQueueHead,
 }
@@ -174,7 +179,6 @@ impl SemArray {
             sem_otime: AtomicI64::new(0),
             sem_ctime: AtomicI64::new(ipc_current_time()),
             sem_padid: AtomicU32::new(0),
-            lock: Spinlock::new(()),
             wq: crate::process::wait::WaitQueueHead::new(),
         }
     }
@@ -320,11 +324,8 @@ pub fn sys_semctl(args: [u64; 6]) -> i64 {
                     ds.sem_nsems = entry.inner.nsems() as u64;
                 }
             }
-            // SAFETY: buf_ptr was null-checked and access_ok-validated for size_of::<SemidDsUapi>() above;
-            // ds is a stack-local copy of the semaphore set metadata.
-            unsafe {
-                copy_to_user(buf_ptr as *mut u8, &ds as *const SemidDsUapi as *const u8, core::mem::size_of::<SemidDsUapi>());
-            }
+            // Typed copy through the safe uaccess capsule.
+            let _ = crate::arch::uaccess_safe::copy_out_t(buf_ptr as usize, &ds);
             0
         }
         IPC_SET => {
@@ -358,16 +359,7 @@ pub fn sys_semctl(args: [u64; 6]) -> i64 {
             // Copy the whole struct from user memory through the
             // exception-table path (review IPC M: uaccess 裸访改 copy_from_user).
             let mut ds = SemidDsUapi::zeroed();
-            // SAFETY: buf_ptr was access_ok-validated above; ds is a
-            // stack-local repr(C) struct of exactly that size.
-            if unsafe {
-                crate::arch::uaccess::copy_from_user(
-                    &mut ds as *mut SemidDsUapi as *mut u8,
-                    buf_ptr,
-                    core::mem::size_of::<SemidDsUapi>(),
-                )
-            } != 0
-            {
+            if crate::arch::uaccess_safe::copy_in_t(&mut ds, buf_ptr as usize) != 0 {
                 return -(errno::EFAULT as i64);
             }
             let mut slots = SEM_IDS.slots.lock();
@@ -470,7 +462,7 @@ pub fn sys_semctl(args: [u64; 6]) -> i64 {
                         let val = sems[i].value.load(Ordering::Relaxed);
                         // SAFETY: array_ptr was access_ok-validated for nsems*2 bytes above;
                         // put_user is the exception-table copy path (SUM=0 safe).
-                        if !unsafe { put_user(array_ptr.add(i), val as u16) } {
+                        if !crate::arch::uaccess_safe::write_user(array_ptr as usize + i * 2, val as u16) {
                             // Unwritable user page (PROT_NONE bad_addr):
                             // Linux fails the whole semctl with EFAULT
                             // (LTP semctl03 raw-syscall variant).
@@ -509,7 +501,7 @@ pub fn sys_semctl(args: [u64; 6]) -> i64 {
                     // SAFETY: array_ptr was access_ok-validated for nsems*2
                     // bytes above; get_user is the exception-table copy path
                     // (SUM=0 safe). LTP semctl03 raw-syscall EFAULT variant.
-                    match unsafe { get_user(array_ptr.add(i)) } {
+                    match crate::arch::uaccess_safe::read_user::<u16>(array_ptr as usize + i * 2) {
                         Some(v) => vals.push(v),
                         None => return -(errno::EFAULT as i64),
                     }
@@ -622,14 +614,8 @@ pub fn sys_semctl(args: [u64; 6]) -> i64 {
                 semvmx: 32767,
                 semaem: 16384,
             };
-            // SAFETY: buf_ptr was null-checked and access_ok-validated above.
-            unsafe {
-                copy_to_user(
-                    buf_ptr as *mut u8,
-                    &info as *const SemInfoUapi as *const u8,
-                    core::mem::size_of::<SemInfoUapi>(),
-                );
-            }
+            // Typed copy through the safe uaccess capsule.
+            let _ = crate::arch::uaccess_safe::copy_out_t(buf_ptr as usize, &info);
             // Return: highest used slot index (ipc_get_maxidx), -1 when
             // empty — LTP feeds it into SEM_STAT as a raw index.
             sem_max_idx() as i64
@@ -669,15 +655,8 @@ pub fn sys_semctl(args: [u64; 6]) -> i64 {
                     return -(errno::EINVAL as i64);
                 }
             }
-            // SAFETY: buf_ptr was null-checked and access_ok-validated above;
-            // ds is a stack-local repr(C) struct of exactly that size.
-            unsafe {
-                copy_to_user(
-                    buf_ptr as *mut u8,
-                    &ds as *const SemidDsUapi as *const u8,
-                    core::mem::size_of::<SemidDsUapi>(),
-                );
-            }
+            // Typed copy through the safe uaccess capsule.
+            let _ = crate::arch::uaccess_safe::copy_out_t(buf_ptr as usize, &ds);
             result_id as i64
         }
         20 => {
@@ -714,15 +693,8 @@ pub fn sys_semctl(args: [u64; 6]) -> i64 {
                     return -(errno::EINVAL as i64);
                 }
             }
-            // SAFETY: buf_ptr was null-checked and access_ok-validated above;
-            // ds is a stack-local repr(C) struct of exactly that size.
-            unsafe {
-                copy_to_user(
-                    buf_ptr as *mut u8,
-                    &ds as *const SemidDsUapi as *const u8,
-                    core::mem::size_of::<SemidDsUapi>(),
-                );
-            }
+            // Typed copy through the safe uaccess capsule.
+            let _ = crate::arch::uaccess_safe::copy_out_t(buf_ptr as usize, &ds);
             result_id as i64
         }
         19 => {
@@ -754,14 +726,8 @@ pub fn sys_semctl(args: [u64; 6]) -> i64 {
                 semvmx: 32767,
                 semaem: total_sems as i32,
             };
-            // SAFETY: buf_ptr was null-checked and access_ok-validated above.
-            unsafe {
-                copy_to_user(
-                    buf_ptr as *mut u8,
-                    &info as *const SemInfoUapi as *const u8,
-                    core::mem::size_of::<SemInfoUapi>(),
-                );
-            }
+            // Typed copy through the safe uaccess capsule.
+            let _ = crate::arch::uaccess_safe::copy_out_t(buf_ptr as usize, &info);
             // Return: highest used slot index, -1 when empty (see IPC_INFO).
             sem_max_idx() as i64
         }
@@ -820,8 +786,8 @@ fn sem_max_idx() -> i32 {
 /// sys_semtimedop — Semaphore operations with timeout (NR 192)
 pub fn sys_semtimedop(args: [u64; 6]) -> i64 {
     // cctx probe (closegap lane): prelude / per-try / block-park sums.
-    let cc_t0 = crate::dfx::cctx::now();
-    crate::dfx::cctx::bump(&crate::dfx::cctx::SM_N);
+    let cc_t0 = crate::debug::cctx::now();
+    crate::debug::cctx::bump(&crate::debug::cctx::SM_N);
     let semid = args[0] as i32;
     let sops_ptr = args[1] as *const SemBuf;
     let nsops = args[2] as usize;
@@ -852,11 +818,11 @@ pub fn sys_semtimedop(args: [u64; 6]) -> i64 {
         // read must be EFAULT — the old unwrap_or(0) turned an unmapped
         // timeout page into {0,0} and later surfaced as ETIMEDOUT
         // (LTP semop02 passes a bad timeout pointer and expects EFAULT).
-        let ts_sec = match unsafe { get_user(timeout_ptr as *const i64) } {
+        let ts_sec = match crate::arch::uaccess_safe::read_user::<i64>(timeout_ptr as usize) {
             Some(v) => v,
             None => return -(errno::EFAULT as i64),
         };
-        let ts_nsec = match unsafe { get_user((timeout_ptr as *const i64).add(1)) } {
+        let ts_nsec = match crate::arch::uaccess_safe::read_user::<i64>(timeout_ptr as usize + 8) {
             Some(v) => v,
             None => return -(errno::EFAULT as i64),
         };
@@ -894,23 +860,38 @@ pub fn sys_semtimedop(args: [u64; 6]) -> i64 {
         sops_big = alloc::vec![SemBuf { sem_num: 0, sem_op: 0, sem_flg: 0 }; nsops];
         sops_big.as_mut_ptr() as *mut u8
     };
-    // SAFETY: sops_ptr was access_ok-validated for nsops * size_of::<SemBuf>()
-    // above; exactly nsops entries are written.
-    unsafe {
-        if crate::arch::uaccess::copy_from_user(
-            sops_dst,
+    // sops_ptr was access_ok-validated for nsops * size_of::<SemBuf>()
+    // above; exactly nsops entries are written. The copy and the slice
+    // view are the two audited edges of the staging (dst is a
+    // pre-filled owned local; copy_in_t's failure path zero-fills, so
+    // the entries stay initialized).
+    let sops: &[SemBuf] = if nsops <= MAX_SOPS_FAST {
+        // INV-IPC-UACCESS-1 — dst is the owned stack array of at least
+        // nsops entries; the byte-length matches nsops *
+        // size_of::<SemBuf>() (audited edge, exception-table path).
+        if crate::ipc::edges::copy_from_user_bytes(
+            sops_small.as_mut_ptr() as *mut u8,
             sops_ptr as *const u8,
             nsops * core::mem::size_of::<SemBuf>(),
         ) != 0
         {
             return -(errno::EFAULT as i64);
         }
-    }
-    // SAFETY: sops_dst points at either the stack array or the heap Vec
-    // above, both alive for the rest of the function; exactly nsops
-    // valid SemBuf entries were written by the copy_from_user above.
-    let sops: &[SemBuf] = unsafe {
-        core::slice::from_raw_parts(sops_dst as *const SemBuf, nsops)
+        &sops_small[..nsops]
+    } else {
+        let mut big =
+            alloc::vec![SemBuf { sem_num: 0, sem_op: 0, sem_flg: 0 }; nsops];
+        // INV-IPC-UACCESS-1 — big is an owned Vec of exactly nsops
+        // entries (audited edge, exception-table path).
+        if crate::ipc::edges::copy_from_user_bytes(
+            big.as_mut_ptr() as *mut u8,
+            sops_ptr as *const u8,
+            nsops * core::mem::size_of::<SemBuf>(),
+        ) != 0
+        {
+            return -(errno::EFAULT as i64);
+        }
+        big.leak()
     };
 
     // Permission: write when any op alters a value (sem_op != 0), otherwise
@@ -949,7 +930,7 @@ pub fn sys_semtimedop(args: [u64; 6]) -> i64 {
             return -(errno::EFBIG as i64);
         }
     }
-    crate::dfx::cctx::add(&crate::dfx::cctx::SM_PRE_NS, cc_t0);
+    crate::debug::cctx::add(&crate::debug::cctx::SM_PRE_NS, cc_t0);
 
     semop_blocking_loop(idx, semid, &sops, deadline, sub_jiffy_timeout)
 }
@@ -958,6 +939,7 @@ pub fn sys_semtimedop(args: [u64; 6]) -> i64 {
 /// (tests/sysv_sem_block.rs): same validation as the syscall, sops
 /// built in the kernel (the unit-test boot task has no user mm to
 /// uaccess through). Exercises the exact production apply/block loop.
+#[cfg(feature = "debug-dlspin")]
 pub(crate) fn semop_kernel(semid: i32, sops: &[SemBuf]) -> i64 {
     if sops.is_empty() {
         return -(errno::EINVAL as i64);
@@ -1002,10 +984,10 @@ fn semop_blocking_loop(
     sub_jiffy_timeout: bool,
 ) -> i64 {
     'outer: loop {
-        let cc_t_try = crate::dfx::cctx::now();
-        crate::dfx::cctx::bump(&crate::dfx::cctx::SM_TRY_N);
+        let cc_t_try = crate::debug::cctx::now();
+        crate::debug::cctx::bump(&crate::debug::cctx::SM_TRY_N);
         let result = try_apply_semops(idx, &sops, semid);
-        crate::dfx::cctx::add(&crate::dfx::cctx::SM_TRY_NS, cc_t_try);
+        crate::debug::cctx::add(&crate::debug::cctx::SM_TRY_NS, cc_t_try);
         match result {
             Ok(()) => return 0,
             Err(e) => {
@@ -1038,8 +1020,8 @@ fn semop_blocking_loop(
                             // cctx: the park itself (registration →
                             // schedule() return), opened here and closed
                             // after the loop-bottom continue.
-                            let cc_t_blk = crate::dfx::cctx::now();
-                            crate::dfx::cctx::bump(&crate::dfx::cctx::SM_BLK_N);
+                            let cc_t_blk = crate::debug::cctx::now();
+                            crate::debug::cctx::bump(&crate::debug::cctx::SM_BLK_N);
                             // Check for signals
                             if crate::signal::signal_pending() {
                                 return -(errno::EINTR as i64);
@@ -1209,21 +1191,21 @@ fn semop_blocking_loop(
                             }
                             // Lost-park ring (rux:lostpark (retired dfx=lostpark)): park-enter
                             // snapshot — pid, preempt_count, state bits.
-                            if crate::dfx::lostpark::armed() {
-                                crate::dfx::lostpark::record(
+                            if crate::debug::lostpark::armed() {
+                                crate::debug::lostpark::record(
                                     1,
                                     (*current).pid() as u64,
-                                    (*current).preempt_count() as u32 as u64,
+                                    crate::interrupt::preempt::preempt_count() as u32 as u64,
                                     (*current).state().bits() as u64,
                                     crate::drivers::timer::get_jiffies(),
                                 );
                             }
                             crate::sched::schedule();
-                            if crate::dfx::lostpark::armed() {
-                                crate::dfx::lostpark::record(
+                            if crate::debug::lostpark::armed() {
+                                crate::debug::lostpark::record(
                                     2,
                                     (*current).pid() as u64,
-                                    (*current).preempt_count() as u32 as u64,
+                                    crate::interrupt::preempt::preempt_count() as u32 as u64,
                                     (*current).state().bits() as u64,
                                     crate::drivers::timer::get_jiffies(),
                                 );
@@ -1249,7 +1231,7 @@ fn semop_blocking_loop(
                                     entry.inner.wq.remove(current as *mut _);
                                 }
                             }
-                            crate::dfx::cctx::add(&crate::dfx::cctx::SM_BLK_NS, cc_t_blk);
+                            crate::debug::cctx::add(&crate::debug::cctx::SM_BLK_NS, cc_t_blk);
 
                             continue 'outer;
                         }
@@ -1450,7 +1432,7 @@ fn try_apply_semops(idx: usize, sops: &[SemBuf], semid: i32) -> Result<(), i32> 
         // Lost-park ring (rux:lostpark (retired dfx=lostpark)): the value transition of a
         // successful apply — a=sem0 value, b=sem1 value (2-sem probe
         // sets; more/less record what exists).
-        if crate::dfx::lostpark::armed() && sems.len() >= 1 {
+        if crate::debug::lostpark::armed() && sems.len() >= 1 {
             let v0 = sems[0].value.load(Ordering::Relaxed) as u64;
             let n0 = sems[0].ncnt.load(Ordering::Relaxed) as u64;
             let v1 = if sems.len() >= 2 {
@@ -1463,7 +1445,7 @@ fn try_apply_semops(idx: usize, sops: &[SemBuf], semid: i32) -> Result<(), i32> 
             } else {
                 0
             };
-            crate::dfx::lostpark::record(
+            crate::debug::lostpark::record(
                 3,
                 caller_pid as u64,
                 v0 | (n0 << 8),
@@ -1525,12 +1507,11 @@ pub fn sem_undo_exit(task: *mut crate::process::Task) {
 
     // Take the undo table (replaces with empty Vec)
     let entries: alloc::vec::Vec<super::util::SemUndoEntry>;
-    // SAFETY: task was null-checked above and is a valid pointer to the exiting
-    // task passed from do_exit; sem_undo lock is safe to acquire here.
-    unsafe {
-        let mut undo_table = (*task).sem_undo.lock();
-        entries = core::mem::take(&mut *undo_table);
-    }
+    // task was null-checked above and is a valid pointer to the exiting
+    // task passed from do_exit; sem_undo lock is safe to acquire here
+    // (audited borrow edge performs the read).
+    let mut undo_table = crate::process::edges::borrow_task(task).sem_undo.lock();
+    entries = core::mem::take(&mut *undo_table);
 
     // Reverse each adjustment
     for entry in entries {

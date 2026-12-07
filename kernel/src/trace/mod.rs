@@ -54,10 +54,65 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// The tracefs files (the filesystem side of the tracing subsystem).
+// The subsystem's ONE audited unsafe file (mainline minimal-first
+// consolidation, 2026-11-27): module named `edges` per the sibling
+// convention; the #[path] keeps the FILE name the gate requires.
+#[path = "unsafe.rs"]
+pub mod edges;
+
 pub mod files;
+
+/// The per-event filter expression engine (the tracefs
+/// `events/<group>/<event>/filter` grammar, Q1 of the alignment
+/// matrix): predicates over the declared fields, `&&`/`||`/parens/`!`,
+/// applied at `record` behind the armed-filter fast gate.
+pub mod filter;
+
+/// ACTIVE instrumentation (debug builds only — the `debug-active`
+/// feature; compiled OUT of release per the DEBUG-gate discipline):
+/// kprobes/kretprobes + the ftrace function/function_graph tracers,
+/// both driven through tracefs.
+#[cfg(feature = "debug-active")]
+pub mod kprobe;
+
+#[cfg(feature = "debug-active")]
+pub mod ftrace;
+
+#[cfg(feature = "debug-active")]
+mod kprobe_dyn;
+
+// The kprobe module's registry calls (kprobe_dyn is private to the
+// trace tree; these are the only names it exposes).
+#[cfg(feature = "debug-active")]
+pub(crate) use kprobe_dyn::{
+    create_event as dyn_create_event,
+    delete_event as dyn_delete_event,
+    event_by_id as dyn_event_by_id,
+    events as dyn_events,
+};
+
+/// The ftrace include-glob list (files.rs set_ftrace_filter body).
+#[cfg(feature = "debug-active")]
+pub fn ftrace_filter_globs_path() -> Vec<String> {
+    ftrace::filter_globs()
+}
+
+/// The ftrace notrace-glob list (files.rs set_ftrace_notrace body).
+#[cfg(feature = "debug-active")]
+pub fn ftrace_notrace_globs_path() -> Vec<String> {
+    ftrace::notrace_globs()
+}
+
+/// Initialize the ACTIVE instrumentation layer (debug builds):
+/// publishes the debugfs kprobes/{list,blacklist} files. Called from
+/// debug::init() after the tracefs files exist.
+#[cfg(feature = "debug-active")]
+pub fn active_init() {
+    kprobe::register_debugfs();
+}
 
 /// The number of argument slots carried by a trace record.
 ///
@@ -89,12 +144,16 @@ pub struct TraceEvent {
     pub enabled: AtomicBool,
     /// The argument renderer.
     pub fmt_args: ArgFormatter,
+    /// The per-event filter (the tracefs `filter` file): display text +
+    /// compiled program behind an irqsave cell — trace/filter.rs. The
+    /// eval cost lands only on this event's records while a filter is
+    /// installed (the trace::filter::FILTER_COUNT fast gate covers the
+    /// no-filter-anywhere case at one relaxed load).
+    pub filter: filter::EventFilter,
 }
 
-// SAFETY: the event table is read-only after boot except for the
-// per-event `enabled` flag, which is an atomic.
-unsafe impl Send for TraceEvent {}
-unsafe impl Sync for TraceEvent {}
+// Send/Sync commitments for TraceEvent live in unsafe.rs (the
+// subsystem's one audited unsafe file).
 
 impl TraceEvent {
     /// Is this event armed (its own switch)?
@@ -307,6 +366,7 @@ macro_rules! tracepoints {
             fields: $fields,
             enabled: AtomicBool::new(false),
             fmt_args: $fmt,
+            filter: filter::EventFilter::new(),
         };
 
         #[allow(unused_variables)]
@@ -376,6 +436,43 @@ tracepoints! {
     call (id: i64, ret: i64),
     render |args: &[u64; TRACE_ARGS]| { format!("NR {} = {}", args[0] as i64, args[1] as i64) };
 
+    /// rux:tmpfsop — tmpfs per-operation timing (the lat_fs tmpfs 10x
+    /// campaign). kind: 0=create 1=write_at 2=close 3=unlink. ns = the
+    /// operation's wall time in nanoseconds (read_time ticks x 100).
+    /// Armed only by trace_event=tmpfsop; zero cost otherwise.
+    EVENT_TMPOP / tmpop_fmt / trace_tmpop : "rux", "tmpfsop", 100,
+    print: "\"kind=%ld ino=%lu bytes=%lu ns=%lu\", REC->kind, REC->ino, REC->bytes, REC->ns",
+    fields: "\tfield:long kind;\toffset:8;\tsize:8;\tsigned:1;\n\
+             \tfield:unsigned long ino;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long bytes;\toffset:24;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long ns;\toffset:32;\tsize:8;\tsigned:0;\n",
+    call (kind: i64, ino: u64, bytes: u64, ns: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!(
+            "kind={} ino={} bytes={} ns={}",
+            args[0] as i64, args[1], args[2], args[3]
+        )
+    };
+
+    /// rux:openpath — open(2) path-stage timing (the lat_fs open(O_CREAT)
+    /// campaign: 67-145us per open convicted, stages unresolved). stage:
+    /// 0=resolve (user path copy + join), 1=lookup (path_walk done),
+    /// 2=create (fs create callback done), 3=install (fd installed).
+    /// ns = cumulative since open entry. Armed only via
+    /// trace_event=openpath; zero cost otherwise.
+    EVENT_OPENPATH / openpath_fmt / trace_openpath : "rux", "openpath", 101,
+    print: "\"stage=%ld creat=%lu ns=%lu\", REC->stage, REC->creat, REC->ns",
+    fields: "\tfield:long stage;\toffset:8;\tsize:8;\tsigned:1;\n\
+             \tfield:unsigned long creat;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long ns;\toffset:24;\tsize:8;\tsigned:0;\n",
+    call (stage: i64, creat: u64, ns: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!(
+            "stage={} creat={} ns={}",
+            args[0] as i64, args[1], args[2]
+        )
+    };
+
     /// sched:sched_switch — a context switch. the reference host's
     /// events/sched/sched_switch; the print fmt is the live file's blob
     /// verbatim (the __print_flags expression for prev_state).
@@ -395,6 +492,7 @@ tracepoints! {
             let end = bytes.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
             String::from_utf8_lossy(&bytes[..end]).into_owned()
         };
+
         let pc = comm_from_words(args[0], args[1]);
         let nc = comm_from_words(args[5], args[6]);
         format!(
@@ -1446,31 +1544,6 @@ tracepoints! {
         )
     };
 
-    /// rux:hilog_top — the top row of the hilogtap census dump (aggregate-
-    /// as-event: the OH log fabric runs at up to 10^6 msg/s, so the
-    /// unified-framework event carries the 30-60 s AGGREGATE, not the
-    /// per-message stream). pid/comm identify the top unix-dgram log
-    /// sender; n/ea are the cumulative delivered / EAGAIN counts.
-    EVENT_HILOG_TOP / hilog_top_fmt / trace_hilog_top :
-        "rux", "hilog_top", 52,
-    print: "\"pid=%d comm=%s delivered=%llu eagain=%llu\", REC->pid, REC->comm, REC->delivered, REC->eagain",
-    fields: "\tfield:int pid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:char comm[16];\toffset:16;\tsize:16;\tsigned:0;\n\
-             \tfield:unsigned long long delivered;\toffset:32;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long eagain;\toffset:40;\tsize:8;\tsigned:0;\n",
-    call (pid: i32, comm: &[u8; COMM_LEN], delivered: u64, eagain: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let comm = comm_from_words(args[1], args[2]);
-        let end = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
-        format!(
-            "pid={} comm={} delivered={} eagain={}",
-            args[0] as i32,
-            core::str::from_utf8(&comm[..end]).unwrap_or("?"),
-            args[3],
-            args[4]
-        )
-    };
-
     /// input:input_event — one input event crossed from a virtio input
     /// device (virtio-keyboard / virtio-tablet) into the kernel input
     /// core, i.e. it was drained off the virtqueue and is about to enter
@@ -1567,125 +1640,6 @@ tracepoints! {
             args[3] as u32,
             args[4] as i32,
             args[5] as u32,
-        )
-    };
-
-    /// rux:hilog_census — the hilog-flood census's ARM SWITCH and its
-    /// per-sender aggregate row in one event (obs-hygiene migration of
-    /// the bespoke `hilogcensus=1` cmdline token into the unified
-    /// framework; aggregate-as-event: the fabric runs up to 10^6 msg/s,
-    /// so the event carries the 30-60 s dump row, never a message).
-    /// Arming `rux:hilog_census` (trace_event= or set_event) runs the
-    /// counting hooks; each dumped top-sender row then records here.
-    /// The old `hilogcensus=1` token remains as a compatibility alias
-    /// that arms this event at boot.
-    EVENT_HILOG_CENSUS / hilog_census_fmt / trace_hilog_census :
-        "rux", "hilog_census", 57,
-    print: "\"pid=%d comm=%s delivered=%llu eagain=%llu err=%llu bytes=%llu relay=%llu miss=%llu\", REC->pid, REC->comm, REC->delivered, REC->eagain, REC->err, REC->bytes, REC->relay, REC->miss",
-    fields: "\tfield:int pid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:char comm[16];\toffset:16;\tsize:16;\tsigned:0;\n\
-             \tfield:unsigned long long delivered;\toffset:32;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long eagain;\toffset:40;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long err;\toffset:48;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long bytes;\toffset:56;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long relay;\toffset:64;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long long miss;\toffset:72;\tsize:8;\tsigned:0;\n",
-    call (pid: i32, comm: &[u8; COMM_LEN], delivered: u64, eagain: u64, err: u64,
-          bytes: u64, relay: u64, miss: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let comm = comm_from_words(args[1], args[2]);
-        let end = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
-        format!(
-            "pid={} comm={} delivered={} eagain={} err={} bytes={} relay={} miss={}",
-            args[0] as i32,
-            String::from_utf8_lossy(&comm[..end]),
-            args[3],
-            args[4],
-            args[5],
-            args[6],
-            args[7],
-            args[8],
-        )
-    };
-
-    /// rux:hilog_kmsg — one /dev/kmsg writer's census row: pid, comm,
-    /// cumulative write count and the LAST line-head sample (32 bytes —
-    /// the repeating-pattern evidence the serial HILOGTAP kmsg lines
-    /// carry; longer heads truncate at the fixed record capacity).
-    /// Same migration round as rux:hilog_census.
-    EVENT_HILOG_KMSG / hilog_kmsg_fmt / trace_hilog_kmsg :
-        "rux", "hilog_kmsg", 58,
-    print: "\"pid=%d comm=%s n=%llu head=%s\", REC->pid, REC->comm, REC->n, REC->head",
-    fields: "\tfield:int pid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:char comm[16];\toffset:16;\tsize:16;\tsigned:0;\n\
-             \tfield:unsigned long long n;\toffset:32;\tsize:8;\tsigned:0;\n\
-             \tfield:char head[32];\toffset:40;\tsize:32;\tsigned:0;\n",
-    call (pid: i32, comm: &[u8; COMM_LEN], n: u64, head: &[u8; 32]),
-    render |args: &[u64; TRACE_ARGS]| {
-        let comm = comm_from_words(args[1], args[2]);
-        let cend = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
-        let mut head = [0u8; 32];
-        for (i, word) in args[4..8].iter().enumerate() {
-            head[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
-        }
-        let hend = head.iter().position(|&b| b == 0).unwrap_or(32);
-        format!(
-            "pid={} comm={} n={} head={}",
-            args[0] as i32,
-            String::from_utf8_lossy(&comm[..cend]),
-            args[3],
-            String::from_utf8_lossy(&head[..hend]),
-        )
-    };
-
-    /// rux:spinwatch — the stuck-epoll spin detector's ARM SWITCH and
-    /// report marker in one event (obs-hygiene migration of the bespoke
-    /// `spinwatch=1` cmdline token). Records when a task crosses the
-    /// zero-event epoll_wait threshold (>80 per 200 ms): pid, comm,
-    /// epfd and the window count at the report. The per-fd interest
-    /// rows ride rux:spinwatch_fd on the same report.
-    EVENT_SPINWATCH / spinwatch_fmt / trace_spinwatch :
-        "rux", "spinwatch", 59,
-    print: "\"pid=%d comm=%s epfd=%d n=%u\", REC->pid, REC->comm, REC->epfd, REC->n",
-    fields: "\tfield:int pid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:char comm[16];\toffset:16;\tsize:16;\tsigned:0;\n\
-             \tfield:int epfd;\toffset:32;\tsize:4;\tsigned:1;\n\
-             \tfield:__u32 n;\toffset:36;\tsize:4;\tsigned:0;\n",
-    call (pid: i32, comm: &[u8; COMM_LEN], epfd: i32, n: u32),
-    render |args: &[u64; TRACE_ARGS]| {
-        let comm = comm_from_words(args[1], args[2]);
-        let end = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
-        format!(
-            "pid={} comm={} epfd={} n={}",
-            args[0] as i32,
-            String::from_utf8_lossy(&comm[..end]),
-            args[3] as i32,
-            args[4] as u32,
-        )
-    };
-
-    /// rux:spinwatch_fd — one fd row of a spinwatch interest-set dump:
-    /// the fd, the wanted event mask, the CURRENT poll verdict and the
-    /// file-ops table pointer (%pS — names the file class without a
-    /// print budget). The stuck-ready fd inside a spinner's wait set
-    /// shows itself in the ring, no serial parse needed.
-    EVENT_SPINWATCH_FD / spinwatch_fd_fmt / trace_spinwatch_fd :
-        "rux", "spinwatch_fd", 60,
-    print: "\"epfd=%d fd=%d want=%#x ready=%#x ops=%pS\", REC->epfd, REC->fd, REC->want, REC->ready, (void *)REC->ops",
-    fields: "\tfield:int epfd;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:int fd;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:__u32 want;\toffset:16;\tsize:4;\tsigned:0;\n\
-             \tfield:__u32 ready;\toffset:20;\tsize:4;\tsigned:0;\n\
-             \tfield:void *ops;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (epfd: i32, fd: i32, want: u32, ready: u32, ops: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        format!(
-            "epfd={} fd={} want={:#x} ready={:#x} ops={}",
-            args[0] as i32,
-            args[1] as i32,
-            args[2] as u32,
-            args[3] as u32,
-            ps_render(args[4])
         )
     };
 
@@ -1801,64 +1755,7 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:mmforensics — one mm-forensics hit row (dfx-migrate
-    /// migration of `rux:mmforensics (retired dfx=mmforensics)`; the event IS the family's gate —
-    /// the PTEI/PT_STAMP/PT_FREE rings, the double-teardown detector
-    /// and capture_frame all key off it). `kind` names the hit:
-    ///   0 FUT_REPEAT — a page-table root was torn down twice (the
-    ///                  double-own bug signature; a=root ppn,
-    ///                  b=prev pid<<32|now pid)
-    ///   1 PTEI       — a PTE install landed in the forensic ring
-    ///                  (a=root ppn, b=va, pid=recording task)
-    ///   2 PT_STAMP   — a table alloc/free stamp (a=ppn, b=site char)
-    ///   3 CAPTURE    — a suspect frame was captured (a=pfn,
-    ///                  b=first 8 bytes of the why-tag)
-    EVENT_MMFORENSICS / mmforensics_fmt / trace_mmforensics :
-        "rux", "mmforensics", 64,
-    print: "\"kind=%s root=%#lx b=%#lx pid=%d\", __print_symbolic(REC->kind, { 0, \"FUT_REPEAT\" }, { 1, \"PTEI\" }, { 2, \"PT_STAMP\" }, { 3, \"CAPTURE\" }), REC->root, REC->b, REC->pid",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:unsigned long root;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:32;\tsize:4;\tsigned:1;\n",
-    call (kind: u32, root: u64, b: u64, pid: u32),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] as u32 {
-            0 => "FUT_REPEAT",
-            1 => "PTEI",
-            2 => "PT_STAMP",
-            3 => "CAPTURE",
-            _ => "?",
-        };
-        format!("kind={} root={:#x} b={:#x} pid={}", kind, args[1], args[2], args[3] as i32)
-    };
 
-    /// rux:sysring — one row of the forensic SYSCALL_RING's replayed
-    /// views (dfx-migrate migration of `rux:sysring (retired dfx=sysring)`; the event IS the
-    /// family's gate — the ring record at syscall exit, the panic/NOVMA
-    /// replays and the childexit dump all key off it). The record
-    /// mirrors one ring entry: pid, nr, a0, a1, ret. The raw per-
-    /// syscall stream already lives in raw_syscalls:sys_enter/sys_exit;
-    /// this event carries the ring REPLAY rows (childexit sequence,
-    /// census tail) that the hunts grep off the serial.
-    EVENT_SYSRING / sysring_fmt / trace_sysring :
-        "rux", "sysring", 65,
-    print: "\"pid=%d nr=%u a0=%#lx a1=%#lx ret=%#lx\", REC->pid, REC->nr, REC->a0, REC->a1, REC->ret",
-    fields: "\tfield:pid_t pid;\toffset:8;\tsize:4;\tsigned:1;\n\
-             \tfield:__u32 nr;\toffset:12;\tsize:4;\tsigned:0;\n\
-             \tfield:unsigned long a0;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long a1;\toffset:24;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long ret;\toffset:32;\tsize:8;\tsigned:0;\n",
-    call (pid: u32, nr: u32, a0: u64, a1: u64, ret: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        format!(
-            "pid={} nr={} a0={:#x} a1={:#x} ret={:#x}",
-            args[0] as i32,
-            args[1] as u32,
-            args[2],
-            args[3],
-            args[4],
-        )
-    };
 
     /// rux:ohhunt — one OH graphics-hunt tap row (dfx-migrate migration
     /// of `rux:ohhunt (retired dfx=ohhunt)`; the event IS the family's gate — the drm ioctl
@@ -2009,30 +1906,6 @@ tracepoints! {
         )
     };
 
-    /// rux:schb — the soft-wedge heartbeat family (dfx-migrate round 5, retired
-    /// token `rux:schb (retired dfx=schb)`; the event IS the family's gate — the schbd
-    /// kthread start, the COW/reclaim pace counters, the proc-open ring
-    /// and the wedge census all key off it). Each heartbeat beat records
-    /// one row; pid=pidmax, a=flow, b=bw15. The SC-HB / SC-ANAT /
-    /// SC-WEDGE serial lines stay as echo of the same enable.
-    EVENT_SCHB / schb_fmt / trace_schb :
-        "rux", "schb", 71,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"BEAT\" }, { 1, \"CENSUS\" }, { 2, \"PROC_OPEN\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "BEAT",
-            1 => "CENSUS",
-            2 => "PROC_OPEN",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
     /// rux:parkdump — the futex park-dump family (retired token `rux:parkdump (retired dfx=parkdump)`; the
     /// event IS the gate — the RWFRZ writer-park dump and the APP-PARK
     /// child dump with their APPMAP/fd-table companions). One row per
@@ -2071,27 +1944,6 @@ tracepoints! {
     render |args: &[u64; TRACE_ARGS]| {
         let kind = match args[0] {
             0 => "SNAP",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
-    /// rux:ksprobe — the kernel-stack high-water probe (retired token `rux:ksprobe (retired dfx=ksprobe)`;
-    /// the event IS the gate — zero-at-alloc / scan-at-free over every
-    /// fresh kernel stack plus the SC-KREC stash; consumed by the
-    /// rux:schb anatomy lines, so boots that want the kHW column arm
-    /// both events). Gate-only this round: residue hits stay serial.
-    EVENT_KSPROBE / ksprobe_fmt / trace_ksprobe :
-        "rux", "ksprobe", 74,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"HIT\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "HIT",
             _ => "?",
         };
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
@@ -2245,23 +2097,6 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:ams46 — the StartUser(46) lifecycle arsenal (retired token `rux:ams46 (retired dfx=ams46)`;
-    /// the event IS the gate — enqueue/route/read/free/sweep/silence
-    /// traces plus the ~5 s node census). Gate-only: the census prints
-    /// are the observation.
-    EVENT_AMS46 / ams46_fmt / trace_ams46 :
-        "rux", "ams46", 83,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
     /// rux:vmap — the VMA-origin adjudication taps (retired token `rux:vmap (retired dfx=vmap)`; the
     /// event IS the gate — PROT_NONE mprotect and small anonymous
     /// PROT_NONE mmap traces). Gate-only.
@@ -2294,27 +2129,6 @@ tracepoints! {
         let kind = match args[0] {
             0 => "CENSUS",
             1 => "SPAWN",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
-    /// rux:slowtask — the slow-kernel-entry audit (retired token `rux:slowtask (retired dfx=slowtask)`; the
-    /// event IS the gate — the ~4 s rounds of unchanged-entry tasks
-    /// with their parked kernel-stack chains). One row per reported
-    /// task: pid, a=syscall nr, b=epc.
-    EVENT_SLOWTASK / slowtask_fmt / trace_slowtask :
-        "rux", "slowtask", 86,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"SLOWTASK\" }, { 1, \"SUMMARY\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "SLOWTASK",
-            1 => "SUMMARY",
             _ => "?",
         };
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
@@ -2353,22 +2167,6 @@ tracepoints! {
             0 => "WINDOW",
             _ => "?",
         };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
-    /// rux:scmtap — the SCM_RIGHTS relay tap (retired token `rux:scmtap (retired dfx=scmtap)`; the
-    /// event IS the gate — per sendmsg/recvmsg/drop fd-relay lines).
-    /// Gate-only.
-    EVENT_SCMTAP / scmtap_fmt / trace_scmtap :
-        "rux", "scmtap", 89,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
@@ -2446,22 +2244,6 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:r83scan — the periodic 2 MiB-slice heap fingerprint scan (retired token
-    /// `rux:r83scan (retired dfx=r83scan)`; the event IS the gate for the magic_scan sweep).
-    /// Gate-only: hit prints stay serial.
-    EVENT_R83SCAN / r83scan_fmt / trace_r83scan :
-        "rux", "r83scan", 94,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
     /// rux:leakhunt — the preempt-leak origin probe (retired token `rux:leakhunt (retired dfx=leakhunt)`;
     /// the event IS the engine gate — the outermost-acquire side
     /// table, the user-return checks and the PREEMPT-LEAK reports all
@@ -2479,47 +2261,11 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:acqdiv — the acquire-divergent live print (retired token `rux:acqdiv (retired dfx=acqdiv)`;
-    /// the event IS the gate for the ACQUIRE-DIVERGENT print inside
-    /// the leakorigin tap — it fires only when rux:leakhunt is armed
-    /// too; the retired boot token arms both). Gate-only.
-    EVENT_ACQDIV / acqdiv_fmt / trace_acqdiv :
-        "rux", "acqdiv", 96,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
     /// rux:metawatch — the buddy-meta shadow audit (retired token `rux:metawatch (retired dfx=metawatch)`;
     /// the event IS the gate — the 10 s shadow free-set cross-check).
     /// Gate-only: META-SMASH findings stay serial (multi-line).
     EVENT_METAWATCH / metawatch_fmt / trace_metawatch :
         "rux", "metawatch", 97,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
-    /// rux:scribble — the byte-level scribble hunter engine (retired token
-    /// `rux:scribble (retired dfx=scribble)`; the event IS the engine gate — the shadow
-    /// canary writes, the switch-out/timer verification and the CONS
-    /// report ring). The gdb-park companions (rux:scribblepark (retired dfx=scribblepark) /
-    /// -pid1 / -sweep) remain bespoke switches: parking a CPU for an
-    /// external debugger is an action, not observation.
-    EVENT_SCRIBBLE / scribble_fmt / trace_scribble :
-        "rux", "scribble", 98,
     print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
     fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
              \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
@@ -2551,42 +2297,6 @@ tracepoints! {
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
 
-    /// rux:epollscan — the epoll interest-scan trace (retired token `rux:epollscan (retired dfx=epollscan)`;
-    /// the event IS the gate for the per-epoll_wait scan lines; the
-    /// round-3 rux:epoll_* family carries the structured rows).
-    /// Gate-only.
-    EVENT_EPOLLSCAN / epollscan_fmt / trace_epollscan :
-        "rux", "epollscan", 100,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = args[0];
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
-
-    /// rux:treehunt — the process-tree invariant validator (retired token
-    /// `rux:treehunt (retired dfx=treehunt)`; the event IS the gate for the ~1 Hz walk). One
-    /// row per flagged task: pid, a=parent snapshot, b=leader
-    /// parent.
-    EVENT_TREEHUNT / treehunt_fmt / trace_treehunt :
-        "rux", "treehunt", 101,
-    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"IMPLAUSIBLE\" }), REC->kind, REC->pid, REC->a, REC->b",
-    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
-             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
-             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
-             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
-    call (kind: u32, pid: u32, a: u64, b: u64),
-    render |args: &[u64; TRACE_ARGS]| {
-        let kind = match args[0] {
-            0 => "IMPLAUSIBLE",
-            _ => "?",
-        };
-        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
-    };
 
     /// rux:tcptrace — the TCP per-segment forensics (retired token `rux:tcptrace (retired dfx=tcptrace)`;
     /// the event IS the gate for the seq/ack/len/flags lines).
@@ -2745,6 +2455,114 @@ tracepoints! {
         let kind = args[0];
         format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
     };
+
+    /// rux:hardlockup — the NMI hard-lockup detector (debug-alignment
+    /// GAP 1, nmi-watch lane; the event IS the detector's structured
+    /// observation — the human splat goes to the lockless console
+    /// because NMI context cannot printk). Emitted once per lockup
+    /// episode from NMI context (rate-limited by the episode latch):
+    /// kind=0 SPLAT, pid= the interrupted task, a= the frozen
+    /// serviced-tick count, b= the elapsed seconds.
+    EVENT_HARDLOCKUP / hardlockup_fmt / trace_hardlockup :
+        "rux", "hardlockup", 111,
+    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", REC->kind, REC->pid, REC->a, REC->b",
+    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
+             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
+             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
+    call (kind: u32, pid: u32, a: u64, b: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        let kind = args[0];
+        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
+    };
+
+    /// rux:chbracket — the silent-child-hang bracket (childhang lane;
+    /// the event IS the gate for the fatal-signal bracket dump). When a
+    /// bench-shaped task (comm prefix "lat_") receives SIGTERM/SIGKILL
+    /// from userspace, the delivery site dumps the victim's exact
+    /// position: task state, trap frame (user rip/rsp/orig_rax), and a
+    /// low-fd snapshot with per-pipe readable counts — the byte-level
+    /// state of the benchmp control pipes at kill time. Budget lives at
+    /// the call site (8/boot); the human splat is serial pr_warn
+    /// because the hang windows die with the boot.
+    EVENT_CHBRACKET / chbracket_fmt / trace_chbracket :
+        "rux", "chbracket", 112,
+    print: "\"kind=%s pid=%d a=%#lx b=%#lx\", __print_symbolic(REC->kind, { 0, \"BRACKET\" }), REC->kind, REC->pid, REC->a, REC->b",
+    fields: "\tfield:__u32 kind;\toffset:8;\tsize:4;\tsigned:0;\n\
+             \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;\n\
+             \tfield:unsigned long a;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long b;\toffset:24;\tsize:8;\tsigned:0;\n",
+    call (kind: u32, pid: u32, a: u64, b: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        let kind = match args[0] {
+            0 => "BRACKET",
+            _ => "?",
+        };
+        format!("kind={} pid={} a={:#x} b={:#x}", kind, args[1] as i32, args[2], args[3])
+    };
+
+    /// timer:timer_expire_entry — a timer fired and its action is about
+    /// to run. The reference kernel's include/trace/events/timer.h
+    /// TRACE_EVENT(timer_expire_entry), wrapped around the callback in
+    /// run_timer_base; Rux records it at the wheel's delivery point
+    /// (timer.rs deliver_fired), bracketing the same execution. Field
+    /// rows and print fmt follow the reference with one divergence,
+    /// noted: `function` carries the TYPED ACTION DISCRIMINANT (0 None,
+    /// 1 Wake, 2 Signal, 3 TimerFd — Rux's wheel arms data actions, not
+    /// fn pointers, see timer/wheel.rs), not a code pointer.
+    EVENT_TIMER_EXPIRE_ENTRY / timer_expire_entry_fmt / trace_timer_expire_entry :
+        "timer", "timer_expire_entry", 113,
+    print: "\"timer=%pL function=%pf now=%lu\", REC->timer, REC->function, REC->now",
+    fields: "\tfield:void *timer;\toffset:8;\tsize:8;\tsigned:0;\n\
+             \tfield:void *function;\toffset:16;\tsize:8;\tsigned:0;\n\
+             \tfield:unsigned long now;\toffset:24;\tsize:8;\tsigned:0;\n",
+    call (timer: u64, function: u64, now: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!(
+            "timer={:#x} function={} now={}",
+            args[0], args[1], args[2]
+        )
+    };
+
+    /// timer:timer_expire_exit — the fired timer's action finished.
+    /// Reference field set verbatim (timer + function, no `now`); the
+    /// same `function` divergence as timer_expire_entry's.
+    EVENT_TIMER_EXPIRE_EXIT / timer_expire_exit_fmt / trace_timer_expire_exit :
+        "timer", "timer_expire_exit", 114,
+    print: "\"timer=%pL function=%pf\", REC->timer, REC->function",
+    fields: "\tfield:void *timer;\toffset:8;\tsize:8;\tsigned:0;\n\
+             \tfield:void *function;\toffset:16;\tsize:8;\tsigned:0;\n",
+    call (timer: u64, function: u64),
+    render |args: &[u64; TRACE_ARGS]| {
+        format!("timer={:#x} function={}", args[0], args[1])
+    };
+
+    /// sched:sched_enqueue — a task was linked on a run queue (recorded
+    /// after the insert succeeded, run-queue lock held). `cpu` is the CPU
+    /// that did the insert: the waker for a wake-up, the task's own CPU
+    /// for a re-enqueue after a switch-out.
+    EVENT_SCHED_ENQUEUE / sched_enqueue_fmt / trace_sched_enqueue :
+        "sched", "sched_enqueue", 115,
+    print: "\"comm=%s pid=%d prio=%d cpu=%d\", REC->comm, REC->pid, REC->prio, REC->cpu",
+    fields: "\tfield:char comm[16];\toffset:8;\tsize:16;\tsigned:0;\n\
+             \tfield:pid_t pid;\toffset:24;\tsize:4;\tsigned:1;\n\
+             \tfield:int prio;\toffset:28;\tsize:4;\tsigned:1;\n\
+             \tfield:int cpu;\toffset:32;\tsize:4;\tsigned:1;\n",
+    call (comm: &[u8; COMM_LEN], pid: u32, prio: i32, cpu: i32),
+    render |args: &[u64; TRACE_ARGS]| { fmt_sched_enqdeq(args) };
+
+    /// sched:sched_dequeue — a task left a run queue: it was picked for a
+    /// CPU, or an explicit dequeue took it off. `cpu` is the CPU that took
+    /// it off, i.e. the CPU a picked task is about to run on.
+    EVENT_SCHED_DEQUEUE / sched_dequeue_fmt / trace_sched_dequeue :
+        "sched", "sched_dequeue", 116,
+    print: "\"comm=%s pid=%d prio=%d cpu=%d\", REC->comm, REC->pid, REC->prio, REC->cpu",
+    fields: "\tfield:char comm[16];\toffset:8;\tsize:16;\tsigned:0;\n\
+             \tfield:pid_t pid;\toffset:24;\tsize:4;\tsigned:1;\n\
+             \tfield:int prio;\toffset:28;\tsize:4;\tsigned:1;\n\
+             \tfield:int cpu;\toffset:32;\tsize:4;\tsigned:1;\n",
+    call (comm: &[u8; COMM_LEN], pid: u32, prio: i32, cpu: i32),
+    render |args: &[u64; TRACE_ARGS]| { fmt_sched_enqdeq(args) };
 }
 /// The trace_marker pseudo-event. NOT in EVENTS on purpose: a marker
 /// is not an enable-gated tracepoint (the reference records marker
@@ -2760,15 +2578,41 @@ pub static EVENT_TRACE_MARKER: TraceEvent = TraceEvent {
     print_fmt: "\"%s\", REC->buf",
     fields: "\tfield:char buf[];\toffset:8;\tsize:0;\tsigned:0;\n",
     enabled: AtomicBool::new(true),
-    fmt_args: fmt_trace_marker,
+    fmt_args: fmt_trace_marker,    filter: filter::EventFilter::new(),
 };
 
-/// Find an event by group and name.
+/// Arm/disarm an event by id (the perf tracepoint-bpf ENABLE/DISABLE
+/// coupling). Returns false for an unknown id.
+pub fn set_event_enabled_by_id(id: u32, on: bool) -> bool {
+    match EVENTS.iter().find(|e| e.id as u32 == id) {
+        Some(ev) => {
+            ev.enabled.store(on, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Find an event by group and name (static table first, then the
+/// dynamic kprobe-created events).
 pub fn find_event(group: &str, name: &str) -> Option<&'static TraceEvent> {
     EVENTS
         .iter()
         .find(|e| e.group == group && e.name == name)
         .copied()
+        .or_else(|| {
+            #[cfg(feature = "debug-active")]
+            {
+                kprobe_dyn::events()
+                    .iter()
+                    .find(|e| e.group == group && e.name == name)
+                    .copied()
+            }
+            #[cfg(not(feature = "debug-active"))]
+            {
+                None
+            }
+        })
 }
 
 // ============================================================================
@@ -2839,7 +2683,7 @@ fn event_pid_passes() -> bool {
         return true; // no filter armed — everything passes
     }
     let (tid, tgid) = match crate::sched::current() {
-        Some(cur) => unsafe { ((*cur).pid() as u32, (*cur).tgid() as u32) },
+        Some(cur) => (cur.pid() as u32, cur.tgid() as u32),
         None => return false, // no task context (early IRQ) — filtered
     };
     for slot in EVENT_PIDS.iter().take(n) {
@@ -2922,13 +2766,100 @@ pub fn option_enabled(option: &TraceOption) -> bool {
 // The per-CPU ring buffers
 // ============================================================================
 
-/// The capacity of one CPU's ring buffer, in records.
+/// The DEFAULT capacity of one CPU's ring buffer, in records.
 ///
-/// 1024 records x 128 bytes = 128 KiB per CPU (512 KiB at 4 CPUs):
-/// the .bss footprint stays far below the point the perf lane has
-/// measured as noticeable, and the buffer still holds thousands of
-/// events between reader visits.
+/// 1024 records x 128 bytes = 128 KiB per CPU. Runtime-adjustable via
+/// the tracefs `buffer_size_kb` knob (see `set_buffer_size_kb`); this
+/// is the size the rings are allocated with at boot. Divergence note
+/// (checked against the reference host's live tracefs, 2026-11-28): a
+/// 7.0 host defaults its per-CPU buffer to 1408 KiB; Rux keeps 128 KiB
+/// — 2 MiB total heap across MAX_CPUS live + snapshot rings — so the
+/// quiet-boot footprint the perf gate measures stays unchanged. The
+/// resize knob recovers the reference-scale window on demand.
 pub const RING_CAPACITY: usize = 1024;
+
+/// The minimum ring size in KiB (the reference's 2-page floor; live
+/// probe: `echo 1 > buffer_size_kb` reads back the page-rounded
+/// minimum, 7 on the compressed-buffer reference host).
+pub const RING_MIN_KB: usize = 8;
+
+/// The maximum ring size in KiB per buffer. The reference has no fixed
+/// maximum — a too-big write fails the allocation and keeps the old
+/// size (live probe: `echo 99999999 > buffer_size_kb` keeps the old
+/// value). Rux clamps explicitly instead of attempting the allocation:
+/// a silent no-op resize reads as a bug, a clamped read-back does not.
+pub const RING_MAX_KB: usize = 8192;
+
+/// The tracefs `events/header_page` body: the ring-buffer header format
+/// description the reference exposes for its binary page consumers
+/// (trace-cmd parses this file to learn the buffer layout). The
+/// reference's shape is four `field:` lines over its variable-length
+/// sub-buffer page (timestamp / commit / overwrite / data); Rux's ring
+/// is a per-CPU FIXED-SLOT ring, so the file describes the actual slot
+/// header — every line is generated from the `TraceRecord` layout
+/// (`core::mem::offset_of!` / `size_of`, so the description cannot
+/// drift from the struct), in the reference's exact line grammar:
+/// `\tfield: <type> <name>;\toffset:<o>;\tsize:<s>;\tsigned:<b>;\n`.
+///
+/// Delta vs the reference (honest, documented): no commit/overwrite
+/// split — Rux records are whole-slot writes under the ring's seqlock
+/// discipline (INV-TRACERING-2), so there is no partial-commit word to
+/// describe; `data` corresponds to the whole fixed 128-byte slot.
+pub fn header_page() -> String {
+    let mut out = String::with_capacity(512);
+    let mut line = |out: &mut String, ty: &str, name: &str, off: usize, size: usize, signed: bool| {
+        out.push_str("\tfield: ");
+        out.push_str(ty);
+        out.push(' ');
+        out.push_str(name);
+        out.push_str(";\toffset:");
+        push_usize(out, off);
+        out.push_str(";\tsize:");
+        push_usize(out, size);
+        out.push_str(";\tsigned:");
+        out.push_str(if signed { "1" } else { "0" });
+        out.push_str(";\n");
+    };
+    line(&mut out, "u64", "seq", core::mem::offset_of!(TraceRecord, seq), core::mem::size_of::<u64>(), false);
+    line(&mut out, "u64", "timestamp", core::mem::offset_of!(TraceRecord, ts_ns), core::mem::size_of::<u64>(), false);
+    line(&mut out, "u32", "pid", core::mem::offset_of!(TraceRecord, pid), core::mem::size_of::<u32>(), false);
+    line(&mut out, "u16", "cpu", core::mem::offset_of!(TraceRecord, cpu), core::mem::size_of::<u16>(), false);
+    line(&mut out, "u16", "event_id", core::mem::offset_of!(TraceRecord, event_id), core::mem::size_of::<u16>(), false);
+    line(&mut out, "char[5]", "flags", core::mem::offset_of!(TraceRecord, flags), 5, false);
+    line(&mut out, "char[16]", "comm", core::mem::offset_of!(TraceRecord, comm), 16, false);
+    line(&mut out, "u64[10]", "args", core::mem::offset_of!(TraceRecord, args), core::mem::size_of::<[u64; TRACE_ARGS]>(), false);
+    out
+}
+
+/// Decimal push helper for the header_page lines (no allocation).
+fn push_usize(out: &mut String, mut v: usize) {
+    let mut buf = [0u8; 20];
+    let mut n = 0;
+    if v == 0 {
+        buf[0] = b'0';
+        n = 1;
+    }
+    while v > 0 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in (0..n).rev() {
+        out.push(buf[i] as char);
+    }
+}
+
+/// One buffer's size in KiB -> capacity in records (TraceRecord is
+/// 128 bytes, so exactly 8 records per KiB; the arithmetic below
+/// asserts it).
+const fn kb_to_records(kb: usize) -> usize {
+    kb * 1024 / core::mem::size_of::<TraceRecord>()
+}
+
+/// One ring's current size in KiB.
+pub fn ring_capacity_kb(ring: &TraceRing) -> usize {
+    ring.capacity_kb()
+}
 
 /// One recorded event.
 #[derive(Clone, Copy)]
@@ -2964,9 +2895,45 @@ pub struct TraceRecord {
 }
 
 /// One CPU's ring buffer.
+///
+/// The slot storage is HEAP-allocated (init_buffers / resize) instead
+/// of the former static array, so the tracefs `buffer_size_kb` knob
+/// can resize it at runtime — the reference's ring_buffer_resize
+/// shape. Resize protocol (INV-TRACERING-2, contracts in unsafe.rs):
+///
+/// - a writer loads (gen, capacity, records) and RE-loads gen after
+///   the head hand-out; a gen change means a resize raced the push and
+///   the record is DROPPED (counted) — the same class of debug-facility
+///   trade save_snapshot documents, here guarding against writing
+///   through a stale pointer after the swap;
+/// - a resize allocates the new zeroed storage, retires the old
+///   pointer ONE DEEP (`retired`), and frees the PREVIOUSLY retired
+///   buffer: by the next resize (a manual tracefs action) no writer
+///   from the previous transition can still hold the old pointer.
+///   The reference frees the old buffer after a grace period
+///   (synchronize_rcu in ring_buffer_resize); the retire-one-deep
+///   scheme is Rux's lock-free grace.
+///
+/// Records are CLEARED on resize (head/count reset, fresh zeroed
+/// storage) — the reference preserves data on a same-size resize and
+/// drops it on re-allocation; the mission line (2026-11-28) accepts
+/// cleared contents.
 pub struct TraceRing {
-    /// The records.
-    pub records: [TraceRecord; RING_CAPACITY],
+    /// The record slots (`capacity` of them valid; the allocation is
+    /// exactly `capacity` records), null until init_buffers runs.
+    records: AtomicPtr<TraceRecord>,
+    /// The live capacity in records — the `buffer_size_kb` knob.
+    /// Zero until the buffers are allocated (records are dropped,
+    /// counted in dropped_events, in that window).
+    capacity: AtomicUsize,
+    /// The resize seqlock: even = stable, odd = a resize is between
+    /// its stores. Writers validate it around the head hand-out.
+    gen: AtomicU64,
+    /// The PREVIOUS transition's storage, freed at the next resize
+    /// (the one-deep retirement; see the struct doc). Null when none.
+    retired: AtomicPtr<TraceRecord>,
+    /// Its size in records (the dealloc needs the layout).
+    retired_len: AtomicUsize,
     /// The next slot to write.
     pub head: AtomicUsize,
     /// How many records are stored.
@@ -2984,33 +2951,27 @@ pub struct TraceRing {
     /// file's "read events" column).
     pub read_events: AtomicU64,
     /// Records dropped because the ring was full and the `overwrite`
-    /// option was off (the stats file's "dropped events" column).
+    /// option was off — or because a resize raced the record (the
+    /// stats file's "dropped events" column).
     pub dropped_events: AtomicU64,
 }
 
-// SAFETY: the ring's mutable state is behind atomics.
-unsafe impl Send for TraceRing {}
-unsafe impl Sync for TraceRing {}
+// Send/Sync commitments and the slot-protocol edges (slot/slot_mut)
+// for TraceRing live in unsafe.rs (the subsystem's one audited unsafe
+// file, INV-TRACERING-1/2).
 
 impl TraceRing {
     const fn new() -> Self {
         Self {
-            // ALL-ZERO record init: the flag bytes of unwritten slots
-            // are never read (only slots below `count` render, and push
-            // always writes the real flags), and a zero initializer is
-            // what keeps the ring arrays in .bss — a '.' initializer
-            // would put 512 KiB of stored bytes into the image PER
-            // ring set (the live one AND the snapshot spare).
-            records: [TraceRecord {
-                seq: 0,
-                ts_ns: 0,
-                pid: 0,
-                cpu: 0,
-                event_id: 0,
-                flags: [0; 5],
-                comm: [0; COMM_LEN],
-                args: [0; TRACE_ARGS],
-            }; RING_CAPACITY],
+            // Null storage until init_buffers() allocates: the rings
+            // carry NO stored-image bytes (the former .bss array is a
+            // heap allocation now), and the pre-init window drops
+            // records (counted) instead of needing .bss to record in.
+            records: AtomicPtr::new(core::ptr::null_mut()),
+            capacity: AtomicUsize::new(0),
+            gen: AtomicU64::new(0),
+            retired: AtomicPtr::new(core::ptr::null_mut()),
+            retired_len: AtomicUsize::new(0),
             head: AtomicUsize::new(0),
             count: AtomicUsize::new(0),
             seq: AtomicU64::new(0),
@@ -3020,34 +2981,63 @@ impl TraceRing {
         }
     }
 
+    /// The live capacity in records (0 before init_buffers).
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Acquire)
+    }
+
+    /// The live buffer size in KiB (the `buffer_size_kb` read-back).
+    fn capacity_kb(&self) -> usize {
+        self.capacity() * core::mem::size_of::<TraceRecord>() / 1024
+    }
+
     /// Append a record. With the `overwrite` option on (the reference
     /// default) the oldest record is overwritten when full; with it
     /// off, a full ring DROPS the new record and counts it in
     /// `dropped_events` — the reference's two ring policies.
+    ///
+    /// INV-TRACERING-2: the (records, capacity) pair is validated
+    /// against the resize seqlock (gen) around the head hand-out — a
+    /// resize that raced the push turns the record into a counted
+    /// drop instead of a write through a swapped-away buffer.
     fn push(&self, record: TraceRecord) {
         // Counted per CPU before the drop check: one attempted record,
         // stored or dropped, one increment (the reference's per-CPU
         // entries counter; summed at read time for the trace header).
         self.written.fetch_add(1, Ordering::Relaxed);
+        // The gen/capacity/records triple: all SeqCst so the load set
+        // sits in one total order with the resize's stores (the
+        // seqlock argument in INV-TRACERING-2). On x86_64 these are
+        // plain loads; the enabled-path cost is four cache-hot reads.
+        let gen1 = self.gen.load(Ordering::SeqCst);
+        let cap = self.capacity.load(Ordering::SeqCst);
+        let buf = self.records.load(Ordering::SeqCst);
+        if cap == 0 || buf.is_null() {
+            // Buffers not yet allocated (pre-init window): the
+            // record is dropped, counted like any other drop.
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if !OPT_OVERWRITE.set.load(Ordering::Relaxed)
-            && self.count.load(Ordering::Relaxed) >= RING_CAPACITY
+            && self.count.load(Ordering::Relaxed) >= cap
         {
             self.dropped_events.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let idx = self.head.fetch_add(1, Ordering::Relaxed) % RING_CAPACITY;
-        // SAFETY: the head counter hands out distinct slots to
-        // concurrent writers, so this slot is owned by this push; the
-        // record is written before the count is published. A reader
-        // may race with the write and observe a torn record — an
-        // acceptable debug-facility trade (the reference kernel excludes readers
-        // with per-CPU buffer locks; the cost is not warranted here).
-        unsafe {
-            let slot = &self.records[idx] as *const TraceRecord as *mut TraceRecord;
-            slot.write(record);
+        let idx = self.head.fetch_add(1, Ordering::Relaxed) % cap;
+        // The seqlock validate: a resize between gen1 and here moved
+        // the buffer under us — drop instead of racing the swap.
+        if self.gen.load(Ordering::SeqCst) != gen1 {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            return;
         }
+        // INV-TRACERING-1/2: the head hand-out owns this slot until
+        // the count publishes it, and the gen validation above proves
+        // `buf`/`cap` were the live pair (contract named at slot_mut).
+        *self.slot_mut(buf, idx) = record;
         let mut count = self.count.load(Ordering::Relaxed);
-        while count < RING_CAPACITY {
+        while count < cap {
             match self.count.compare_exchange(
                 count,
                 count + 1,
@@ -3059,16 +3049,130 @@ impl TraceRing {
             }
         }
     }
+
+    /// Resize to `new_cap` records, clearing the contents (the
+    /// reference's re-allocation shape; the mission line accepts
+    /// cleared contents). Returns false when the allocation failed —
+    /// the old buffer stays live (the reference's too-big-write
+    /// behavior: the size is unchanged).
+    fn resize(&self, new_cap: usize) -> bool {
+        let new_buf = edges::alloc_slots(new_cap);
+        if new_buf.is_null() {
+            return false;
+        }
+        let old_cap = self.capacity();
+        // Enter the transition (odd gen): every push that validates
+        // afterwards drops instead of racing the swap.
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        self.head.store(0, Ordering::Relaxed);
+        self.count.store(0, Ordering::Relaxed);
+        self.capacity.store(new_cap, Ordering::SeqCst);
+        let old = self.records.swap(new_buf, Ordering::SeqCst);
+        // Leave the transition (even gen): writers see a stable pair.
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        // Free the PREVIOUSLY retired buffer (its writers are two
+        // manual resizes gone — the one-deep grace, struct doc), then
+        // retire the old buffer for THIS transition.
+        let prev = self.retired.swap(old, Ordering::SeqCst);
+        let prev_len = self.retired_len.swap(old_cap, Ordering::SeqCst);
+        if !prev.is_null() {
+            edges::free_slots(prev, prev_len);
+        }
+        true
+    }
 }
 
 static RINGS: [TraceRing; crate::config::MAX_CPUS] =
     [const { TraceRing::new() }; crate::config::MAX_CPUS];
 
 /// The SNAPSHOT buffer set — the second ring array behind the tracefs
-/// `snapshot` file (the reference's max_buffer). Static like the live
-/// rings: .bss cost only, no stored-image bytes.
+/// `snapshot` file (the reference's max_buffer). Heap-allocated like
+/// the live rings (init_buffers), resized with them.
 static SNAPSHOT_RINGS: [TraceRing; crate::config::MAX_CPUS] =
     [const { TraceRing::new() }; crate::config::MAX_CPUS];
+
+/// Allocate the ring storages (live + snapshot sets) at the default
+/// size. Called from `files::register()` — before `trace_event=` can
+/// arm anything — in process context, where the allocator is up.
+///
+/// An allocation failure halves the size down to the minimum before
+/// giving up; a ring that cannot even hold the minimum stays at
+/// capacity 0 (records drop, counted, until a successful resize).
+pub fn init_buffers() {
+    let mut kb = RING_CAPACITY * core::mem::size_of::<TraceRecord>() / 1024;
+    loop {
+        let cap = kb_to_records(kb);
+        let mut all_ok = true;
+        for ring in RINGS.iter().chain(SNAPSHOT_RINGS.iter()) {
+            if ring.capacity() > 0 {
+                continue;
+            }
+            if !ring.resize(cap) {
+                all_ok = false;
+            }
+        }
+        if all_ok || kb <= RING_MIN_KB {
+            if !all_ok {
+                crate::pr_warn!(
+                    "[trace] ring allocation failed; rings stay disabled until a buffer_size_kb write\n"
+                );
+            }
+            break;
+        }
+        kb = (kb / 2).max(RING_MIN_KB);
+    }
+}
+
+/// The live buffer size in KiB (the `buffer_size_kb` read-back): the
+/// reference reports the global buffer's size — cpu0's ring here; the
+/// per_cpu/cpuN files report their own ring.
+pub fn buffer_size_kb() -> usize {
+    RINGS
+        .first()
+        .map(ring_capacity_kb)
+        .unwrap_or(0)
+}
+
+/// One CPU's ring size in KiB (the per_cpu/cpuN/buffer_size_kb
+/// read-back).
+pub fn ring_kb_cpu(cpu: usize) -> usize {
+    RINGS.get(cpu).map(ring_capacity_kb).unwrap_or(0)
+}
+
+/// Set the buffer size (KiB) for EVERY ring (live + snapshot sets) —
+/// the global `buffer_size_kb` write. Returns 0, or EINVAL below the
+/// floor (the reference rejects 0; its sub-minimum writes clamp up,
+/// and so does this — but a 0 write is a request to disable, which
+/// the reference refuses too), or ENOMEM when the allocation failed
+/// (rings keep their old size, the reference's too-big behavior).
+pub fn set_buffer_size_kb(kb: usize) -> i32 {
+    if kb == 0 {
+        return crate::errno::Errno::InvalidArgument.as_neg_i32();
+    }
+    let kb = kb.clamp(RING_MIN_KB, RING_MAX_KB);
+    let cap = kb_to_records(kb);
+    for ring in RINGS.iter().chain(SNAPSHOT_RINGS.iter()) {
+        if !ring.resize(cap) {
+            return crate::errno::Errno::OutOfMemory.as_neg_i32();
+        }
+    }
+    0
+}
+
+/// Set ONE CPU's buffer size (KiB) — the per_cpu/cpuN/buffer_size_kb
+/// write. The snapshot twin keeps the old size (a per-CPU resize is
+/// a targeted drill action; the swap pair's window difference is the
+/// documented per-CPU divergence). Same error contract as the global.
+pub fn set_buffer_size_kb_cpu(cpu: usize, kb: usize) -> i32 {
+    if kb == 0 || cpu >= RINGS.len() {
+        return crate::errno::Errno::InvalidArgument.as_neg_i32();
+    }
+    let kb = kb.clamp(RING_MIN_KB, RING_MAX_KB);
+    if !RINGS[cpu].resize(kb_to_records(kb)) {
+        return crate::errno::Errno::OutOfMemory.as_neg_i32();
+    }
+    0
+}
 
 /// The total number of records ever written (every CPU's attempted
 /// count summed at read time — the reference has no global counter
@@ -3084,7 +3188,7 @@ pub fn records_written() -> u64 {
 pub fn records_buffered() -> usize {
     RINGS
         .iter()
-        .map(|r| r.count.load(Ordering::Relaxed).min(RING_CAPACITY))
+        .map(|r| r.count.load(Ordering::Relaxed).min(r.capacity()))
         .sum()
 }
 
@@ -3123,12 +3227,35 @@ fn render_flags() -> [u8; 5] {
 /// off marshals its arguments and is dropped here — the reference's
 /// ring_buffer_lock_reserve behaves the same).
 pub fn record(event: &TraceEvent, args: [u64; TRACE_ARGS]) -> bool {
-    if !event.armed() || !TRACING_ON.load(Ordering::Relaxed) {
+    if !event.armed() {
+        return false;
+    }
+    // eBPF tracepoint programs fire independent of tracing_on (the
+    // reference's perf-attached progs don't consult the ring gate);
+    // one relaxed load per record — record only runs for armed events,
+    // already the slow path. The hook is allocation-free
+    // (bpf::tp::INV-BPF-NOALLOC-1) so allocator-internal events
+    // (kmem:kmalloc) cannot re-enter the allocator through it.
+    let pid = crate::sched::current().map(|t| t.pid() as u32).unwrap_or(0);
+    if crate::bpf::tp::TP_ANY.load(Ordering::Relaxed) {
+        crate::bpf::tp::tp_fire(event.id as u32, &args, pid);
+    }
+    if !TRACING_ON.load(Ordering::Relaxed) {
         return false;
     }
     // set_event_pid: one acquire load when a filter is armed; a single
     // relaxed zero-load when not (the common case).
     if !event_pid_passes() {
+        return false;
+    }
+    // Per-event filter expression (Q1): one relaxed load when no filter
+    // exists anywhere; the predicate tree walks only for this event's
+    // records while a filter is installed (trace/filter.rs carries the
+    // cost budget). Gating sits before the ring reserve — a filtered-out
+    // record pays no comm copy and no ring slot, the reference's
+    // filter_match_preds placement. common_pid resolves from the record
+    // header's pid (the args slots carry only the event's own fields).
+    if !filter::record_passes(event, &args, pid) {
         return false;
     }
     let cpu = crate::arch::cpu_id() as usize;
@@ -3140,13 +3267,8 @@ pub fn record(event: &TraceEvent, args: [u64; TRACE_ARGS]) -> bool {
     // swapper/N in the sched_switch arguments and <idle> in the
     // TASK-PID column — the renderer handles the column name.
     let mut comm = [0u8; COMM_LEN];
-    let mut pid = 0u32;
     if let Some(cur) = crate::sched::current() {
-        // SAFETY: cur is the running task.
-        unsafe {
-            comm = *(*cur).comm();
-            pid = (*cur).pid() as u32;
-        }
+        comm = *cur.comm();
     }
     let ring = &RINGS[cpu];
     // Per-CPU sequencing: this CPU's ring counter, not a global one —
@@ -3304,22 +3426,41 @@ pub fn save_snapshot() {
         return;
     }
     for (ring, spare) in RINGS.iter().zip(SNAPSHOT_RINGS.iter()) {
-        let count = ring.count.load(Ordering::Acquire).min(RING_CAPACITY);
+        let cap = ring.capacity();
+        let spare_cap = spare.capacity();
+        if cap == 0 || spare_cap == 0 {
+            // Unallocated ring (init_buffers failed) has no window.
+            continue;
+        }
+        let count = ring.count.load(Ordering::Acquire).min(cap);
         let head = ring.head.load(Ordering::Acquire);
-        // A plain element copy of the whole slot array: the saved
-        // head/count keep the same window semantics as the live ring.
+        // The copy: same-capacity rings take the plain whole-array
+        // element copy (the saved head/count keep the same window
+        // semantics as the live ring). A size-divergent pair (a
+        // per_cpu/buffer_size_kb resize) repacks the logical window
+        // from slot 0 — a snapshot's ring layout is private, only the
+        // record sequence matters.
         //
         // SAFETY: SAVING above excludes a concurrent save, so this
         // thread owns every spare slot — the same discipline
         // TraceRing::push relies on for its own slot writes.
-        unsafe {
-            for i in 0..RING_CAPACITY {
-                let dst = &spare.records[i] as *const TraceRecord as *mut TraceRecord;
-                dst.write(ring.records[i]);
+        let src = ring.buffer();
+        let dst = spare.buffer();
+        if spare_cap == cap {
+            for i in 0..cap {
+                *spare.slot_mut(dst, i) = *ring.slot(src, i);
             }
+            spare.head.store(head, Ordering::Release);
+            spare.count.store(count, Ordering::Release);
+        } else {
+            let start = (head + cap - count) % cap;
+            let n = count.min(spare_cap);
+            for i in 0..n {
+                *spare.slot_mut(dst, i) = *ring.slot(src, (start + i) % cap);
+            }
+            spare.head.store(n, Ordering::Release);
+            spare.count.store(n, Ordering::Release);
         }
-        spare.head.store(head, Ordering::Release);
-        spare.count.store(count, Ordering::Release);
         spare
             .read_events
             .store(ring.read_events.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3360,7 +3501,7 @@ pub fn render_snapshot() -> String {
     if option_enabled(&OPT_CONTEXT_INFO) {
         let buffered: usize = SNAPSHOT_RINGS
             .iter()
-            .map(|r| r.count.load(Ordering::Acquire).min(RING_CAPACITY))
+            .map(|r| r.count.load(Ordering::Acquire).min(r.capacity()))
             .sum();
         let written: u64 = SNAPSHOT_RINGS
             .iter()
@@ -3403,13 +3544,15 @@ pub fn cpu_stats(cpu: usize) -> String {
         return String::new();
     }
     let ring = &RINGS[cpu];
-    let count = ring.count.load(Ordering::Acquire).min(RING_CAPACITY);
+    let cap = ring.capacity();
+    let count = ring.count.load(Ordering::Acquire).min(cap);
     let head = ring.head.load(Ordering::Acquire);
     let overrun = head.saturating_sub(count);
     let record_bytes = core::mem::size_of::<TraceRecord>();
-    let start = (head + RING_CAPACITY - count) % RING_CAPACITY;
+    let start = (head + cap - count) % cap.max(1);
+    let buf = ring.buffer();
     let oldest = (0..count)
-        .map(|i| ring.records[(start + i) % RING_CAPACITY].ts_ns)
+        .map(|i| ring.slot(buf, (start + i) % cap).ts_ns)
         .min()
         .unwrap_or(0);
     let now = crate::drivers::timer::monotonic_ns_since_boot();
@@ -3429,11 +3572,13 @@ pub fn cpu_stats(cpu: usize) -> String {
 /// Copy one ring's live records out in ring order; returns how many
 /// were taken.
 fn collect_ring(ring: &TraceRing, out: &mut Vec<TraceRecord>) -> usize {
-    let count = ring.count.load(Ordering::Acquire).min(RING_CAPACITY);
+    let cap = ring.capacity();
+    let count = ring.count.load(Ordering::Acquire).min(cap);
     let head = ring.head.load(Ordering::Acquire);
-    let start = (head + RING_CAPACITY - count) % RING_CAPACITY;
+    let start = (head + cap - count) % cap.max(1);
+    let buf = ring.buffer();
     for i in 0..count {
-        out.push(ring.records[(start + i) % RING_CAPACITY]);
+        out.push(*ring.slot(buf, (start + i) % cap));
     }
     count
 }
@@ -3474,10 +3619,37 @@ fn render_record(record: &TraceRecord) -> String {
         Some(&EVENT_TRACE_MARKER)
     } else {
         EVENTS.iter().find(|e| e.id == record.event_id).copied()
-    };
+    }
+    .or_else(|| {
+        // Dynamic (kprobe-created) events + the ftrace pseudo-events
+        // (debug builds only).
+        #[cfg(feature = "debug-active")]
+        {
+            crate::trace::kprobe_dyn::event_by_id(record.event_id)
+                .or_else(|| crate::trace::ftrace::event_by_id(record.event_id))
+        }
+        #[cfg(not(feature = "debug-active"))]
+        {
+            None
+        }
+    });
     let Some(event) = event else {
         return String::new();
     };
+    // The ftrace function/function_graph tracers render their own line
+    // shapes (the reference's `func <- caller` / graph tree forms —
+    // NOT the `name: args` event shape).
+    #[cfg(feature = "debug-active")]
+    if crate::trace::ftrace::owns(record.event_id) {
+        return crate::trace::ftrace::render_record(record);
+    }
+    // The dynamic kprobe events render `(sym) name=val ...` off their
+    // probe spec (dyn_fmt is a placeholder — the spec lives on the
+    // probe entry).
+    #[cfg(feature = "debug-active")]
+    if record.event_id >= crate::trace::kprobe::DYN_ID_BASE {
+        return crate::trace::kprobe::render_record(event, &record.args);
+    }
     // The TASK-PID column: 16-wide right-aligned comm (the idle task
     // shows <idle>), '-', 7-wide left-aligned pid.
     let comm = if record.pid == 0 {
@@ -3535,7 +3707,7 @@ pub fn render_trace_cpu(cpu: usize) -> String {
     if cpu < RINGS.len() {
         if option_enabled(&OPT_CONTEXT_INFO) {
             let ring = &RINGS[cpu];
-            let count = ring.count.load(Ordering::Acquire).min(RING_CAPACITY);
+            let count = ring.count.load(Ordering::Acquire).min(ring.capacity());
             let written = ring.head.load(Ordering::Acquire);
             out.push_str("# tracer: nop\n");
             out.push_str("#\n");
@@ -3656,6 +3828,20 @@ fn fmt_sched_wakeup(args: &[u64; TRACE_ARGS]) -> String {
     )
 }
 
+/// sched_enqueue / sched_dequeue share one field set: comm (two slots),
+/// pid, prio, cpu.
+fn fmt_sched_enqdeq(args: &[u64; TRACE_ARGS]) -> String {
+    let comm = comm_from_words(args[0], args[1]);
+    let end = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
+    format!(
+        "comm={} pid={} prio={} cpu={}",
+        String::from_utf8_lossy(&comm[..end]),
+        args[2] as u32,
+        args[3] as i32,
+        args[4] as i32,
+    )
+}
+
 /// sched_process_fork: parent comm (two slots), parent pid, child comm
 /// (two slots), child pid.
 fn fmt_sched_process_fork(args: &[u64; TRACE_ARGS]) -> String {
@@ -3706,7 +3892,7 @@ fn fmt_trace_marker(args: &[u64; TRACE_ARGS]) -> String {
 pub fn ps_render(addr: u64) -> String {
     let sym_offset = option_enabled(&OPT_SYM_OFFSET);
     let sym_addr = option_enabled(&OPT_SYM_ADDR);
-    let mut out = match crate::dfx::ksyms::lookup(addr) {
+    let mut out = match crate::debug::ksyms::lookup(addr) {
         Some((name, sym, size)) => {
             if sym_offset {
                 if size > 0 {
@@ -3895,8 +4081,19 @@ fn free_flags_text(flags: u32) -> String {
 /// GlobalAlloc impl itself). The skip table names every frame the walk
 /// can legitimately pass through while still inside the allocator; the
 /// first frame resolving elsewhere is the allocating kernel function —
-/// the address the heap-leak hunt needs. Falls back to the first
-/// non-zero frame when nothing resolves (early boot, no table).
+/// the address the heap-leak hunt needs.
+///
+/// GAP-4 filter (dbg-gaps, 2026-11-28): a frame is a candidate ONLY
+/// when the symbol table resolves it (a real kernel-text symbol, with
+/// ksyms::lookup's zero-size contiguity bound so an assembly label or
+/// the table tail cannot "resolve" a junk value). A frame walk that
+/// yields nothing resolvable returns 0 — `call_site=0x0`, the honest
+/// no-origin answer (the former behavior fell back to the FIRST
+/// NON-ZERO frame, so junk walk values like 0x400 / 0x1000 / a direct-
+/// map heap pointer printed verbatim or wrapped onto
+/// __boot_page_tables_end on x86_64). The resolution happens once per
+/// DISTINCT frame through the verdict cache below; record-time cost on
+/// the armed path is two relaxed loads per frame.
 pub fn alloc_call_site(frames: &[u64]) -> u64 {
     // One pass, two candidates: the best origin is a frame in the
     // kernel's own rux:: namespace (trait impls render as "<rux::...")
@@ -3924,8 +4121,8 @@ pub fn alloc_call_site(frames: &[u64]) -> u64 {
         if f == 0 {
             break;
         }
-        let (is_plumb, is_rux) = plumbing_verdict(f);
-        if is_plumb {
+        let (skip, is_rux) = plumbing_verdict(f);
+        if skip {
             continue;
         }
         if is_rux {
@@ -3935,19 +4132,21 @@ pub fn alloc_call_site(frames: &[u64]) -> u64 {
             fallback = f;
         }
     }
-    if fallback != 0 {
-        return fallback;
-    }
-    frames.iter().copied().find(|&f| f != 0).unwrap_or(0)
+    fallback
 }
 
 /// Direct-mapped per-frame verdict cache for [`alloc_call_site`]:
-/// key = the frame address, value = (plumbing?, rux?). 512 slots alias
+/// key = the frame address, value = (skip?, rux?). 512 slots alias
 /// by address bits — an alias recompute is correct, just cold. The
 /// shim frames repeat on every allocation, so steady-state hit rate is
 /// near 100% and the per-event cost drops to two relaxed loads per
 /// frame. Invalid entries carry key 0 (frame addresses are never 0 —
 /// the walk's own terminator).
+///
+/// `skip` = the frame is allocator plumbing OR does not resolve to a
+/// kernel-text symbol (the GAP-4 filter: unresolved frames are never
+/// candidates — they used to leak through as call_site junk on
+/// x86_64). `rux` is only meaningful when `skip` is false.
 fn plumbing_verdict(f: u64) -> (bool, bool) {
     use core::sync::atomic::Ordering::Relaxed;
     const N: usize = 512;
@@ -3964,13 +4163,13 @@ fn plumbing_verdict(f: u64) -> (bool, bool) {
     }
     // Cold path (first sight of this frame): resolve + classify once.
     // SAFETY-free: ksyms::lookup is a plain sorted-table search.
-    let verdict = match crate::dfx::ksyms::lookup(f) {
-        Some((name, _, _)) => {
+    let verdict = match crate::debug::ksyms::lookup(f) {
+        Some((name, _, _)) if !name.is_empty() => {
             let is_rux = name.starts_with("rux::") || name.starts_with("<rux::");
-            let mut plumb = name.contains("mm::buddy_allocator")
+            let plumb = name.contains("mm::buddy_allocator")
                 || name.contains("mm::small_alloc")
-                || name.contains("dfx::memwatch")
-                || name.contains("dfx::backtrace")
+                || name.contains("debug::memwatch")
+                || name.contains("debug::backtrace")
                 || name.contains("__rust_alloc")
                 || name.contains("__rust_dealloc")
                 || name.contains("__rust_realloc")
@@ -3982,15 +4181,10 @@ fn plumbing_verdict(f: u64) -> (bool, bool) {
                 || name.contains("alloc::fmt")
                 || name.contains("alloc::collections")
                 || name.contains("alloc::sync");
-            // An unresolved name ("" — symbol table gap) is NOT
-            // plumbing; the caller treats it via the rux/fallback arms
-            // exactly as the pre-cache walk did.
-            if name.is_empty() {
-                plumb = false;
-            }
             (plumb, is_rux)
         }
-        None => (false, false),
+        // Unresolved or blank-named frames: not candidates (GAP-4).
+        _ => (true, false),
     };
     // Publish key LAST (readers treat a stale key as miss and
     // recompute; a key published before its values would be a
@@ -4009,4 +4203,17 @@ pub fn str_to_comm16(name: &str) -> [u8; COMM_LEN] {
     let n = name.len().min(COMM_LEN - 1);
     out[..n].copy_from_slice(&name.as_bytes()[..n]);
     out
+}
+
+// unsafe-home2 repatriation of the safe buffer() accessor from the
+// audited trace edges file (atomic load only; verbatim).
+
+impl TraceRing {
+    /// The live slot buffer, as a raw pointer (the caller passes it
+    /// back to slot/slot_mut; passing it explicitly keeps one coherent
+    /// buffer per read pass instead of re-loading the atomic per slot).
+    #[inline]
+    pub(super) fn buffer(&self) -> *mut TraceRecord {
+        self.records.load(Ordering::SeqCst)
+    }
 }

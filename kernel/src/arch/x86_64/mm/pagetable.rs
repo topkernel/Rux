@@ -23,6 +23,8 @@
 // this module must stay Safe Rust.
 #![forbid(unsafe_code)]
 
+use super::unsafe_edges::PtTable;
+
 /// Page table entry (also page-directory entries: non-leaf PTEs point down a level)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -122,7 +124,19 @@ impl PageTableEntry {
     /// forever on exactly this.  Kernel tables are unaffected: their
     /// leaves keep U=0, and the combined rule still denies user access
     /// one level below the link.
+    /// KERNEL page-table link: supervisor-only (P5 reference
+    /// _KERNPG_TABLE — no _PAGE_USER). The old unconditional US made
+    /// every kernel table user-accessible, which blocked CR4.SMAP
+    /// arming (P0-U5: the first kernel data access after the CR4
+    /// store faulted on these U=1 tables).
     pub const fn new_table(ppn: u64) -> Self {
+        PageTableEntry((ppn << 12) | Self::P | Self::RW)
+    }
+
+    /// USER mm page-table link (P5 reference _USER_PGTABLE): U must be
+    /// set at EVERY level of a user translation or user walks fault
+    /// (pagetable.rs's combined-rule note).
+    pub const fn new_table_user(ppn: u64) -> Self {
         PageTableEntry((ppn << 12) | Self::P | Self::RW | Self::US)
     }
 
@@ -196,4 +210,61 @@ impl Satp {
 /// Read the current CR3 as a Satp-shaped value
 pub fn get_satp() -> Satp {
     Satp(super::super::cpu::read_cr3())
+}
+
+// Repatriated from the arch unsafe floor (unsafe-home2): the safe accessors
+// of the PtTable edge type (INV-X8-PT-* carried; bodies verbatim). The
+// struct and the audited raw accessors (from_phys/get_raw/set) stay in
+// the floor; `ptr` is pub(crate) for this split-impl half.
+impl PtTable {
+
+            /// Handle for a frame the caller knows is a LIVE table by structure
+            /// (freshly allocated, or the Arc-pinned/PTE-locked walk targets of
+            /// the fork/COW paths, whose exclusion argument the callers own).
+            /// Still guarded: a frame failing `phys_valid` is corruption, named
+            /// `None` instead of walked (INV-XE-PT-1).
+            #[inline]
+            pub fn from_phys_live(phys: u64) -> Option<PtTable> {
+                Self::from_phys(phys)
+            }
+
+
+            #[inline]
+            pub fn as_phys_base(&self) -> u64 {
+                self.ptr as u64
+            }
+
+
+            /// Typed entry read (see [`Self::get_raw`]).
+            #[inline]
+            pub fn get(&self, idx: usize) -> PageTableEntry {
+                PageTableEntry::from_bits(self.get_raw(idx))
+            }
+
+
+            /// Write raw bits of entry `idx` (see [`Self::set`]).
+            #[inline]
+            pub fn set_raw(&self, idx: usize, bits: u64) {
+                self.set(idx, PageTableEntry::from_bits(bits));
+            }
+
+
+            /// True when every entry is raw-zero (the emptied-table scans).
+            pub fn all_zero(&self) -> bool {
+                for i in 0..512 {
+                    if self.get_raw(i) != 0 {
+                        return false;
+                    }
+                }
+                true
+            }
+
+
+            /// Clear every entry (fresh-table discipline; the caller owns the
+            /// frame exclusively — INV-XE-ZP in mmu_init).
+            pub fn zero_entries(&self) {
+                for i in 0..512 {
+                    self.set_raw(i, 0);
+                }
+            }
 }

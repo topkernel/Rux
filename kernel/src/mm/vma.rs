@@ -28,6 +28,23 @@
 //!   in the address space.
 //!
 //! - **INV-VMA-4**: Every VMA's `start` and `end` are `PAGE_SIZE`-aligned.
+//!
+//! - **INV-VMA-5**: A VMA record that carries `vm_ops` holds one reference
+//!   on the kernel object whose pages it maps. `open` runs exactly once for
+//!   every record that comes to exist — a fresh insert, every copy fork
+//!   adds into the child, every piece a split re-adds — and `close`
+//!   exactly once for every record that stops existing — `remove`,
+//!   `clear`, dropping the manager, and the neighbour records a merge
+//!   absorbs. The owner releases the backing only after the last `close`
+//!   (reference `vm_ops->open` / `->close`: `drm_gem_vm_open` /
+//!   `drm_gem_vm_close`). Two obligations follow for every path that
+//!   derives a record from an existing one: the derived record keeps
+//!   `vm_ops` and its private word — [`Vma::slice`] is the only way to
+//!   cut one (fork hands the whole record over) — and a record is never
+//!   cut by remove-then-re-add, which lets the reference count dip to
+//!   zero between the two steps: piece surgery goes through
+//!   [`VmaManager::replace`], where the pieces open before the old
+//!   record closes.
 
 pub use crate::mm::page::{VirtAddr, PAGE_SIZE};
 use alloc::collections::BTreeMap;
@@ -164,6 +181,26 @@ impl Default for VmaFlags {
     }
 }
 
+/// Per-VMA callbacks — the reference kernel's `vm_operations_struct`
+/// open/close pair. `open` runs for every VMA record that
+/// comes to exist and `close` for every record that stops existing
+/// (INV-VMA-5); a driver whose mapping shows a kernel-owned buffer uses
+/// the pair to hold one reference per record, so the buffer cannot be
+/// released while any mapping still shows it.
+pub struct VmaOps {
+    pub open: fn(&Vma),
+    pub close: fn(&Vma),
+}
+
+/// Same callback table (by identity) — the merge condition's vm_ops arm.
+fn same_vm_ops(a: Option<&'static VmaOps>, b: Option<&'static VmaOps>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => core::ptr::eq(x, y),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Vma {
     /// Start virtual address (inclusive)
@@ -190,6 +227,13 @@ pub struct Vma {
     /// Origin stamp — which kernel path created this record (see
     /// [`VmaOrigin`). Forensic-only; fits existing struct padding.
     origin: VmaOrigin,
+
+    /// Driver callbacks for this mapping (`vm_ops`), None for plain
+    /// mappings.
+    vm_ops: Option<&'static VmaOps>,
+
+    /// Driver private word (`vm_private_data`): what `vm_ops` acts on.
+    vm_private: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,7 +367,29 @@ impl Vma {
             file_fd: -1,
             file_size: 0,
             origin: VmaOrigin::default(),
+            vm_ops: None,
+            vm_private: 0,
         }
+    }
+
+    /// Set the driver callbacks (`vm_ops`) and the private word they act
+    /// on. Must precede the record's insertion: `VmaManager::add` runs
+    /// `open` on exactly the records it creates from this one.
+    pub fn set_vm_ops(&mut self, ops: &'static VmaOps, private: usize) {
+        self.vm_ops = Some(ops);
+        self.vm_private = private;
+    }
+
+    /// Driver callbacks of this mapping, if any.
+    #[inline]
+    pub fn vm_ops(&self) -> Option<&'static VmaOps> {
+        self.vm_ops
+    }
+
+    /// Driver private word (`vm_private_data`).
+    #[inline]
+    pub fn vm_private(&self) -> usize {
+        self.vm_private
     }
 
     /// Get start address
@@ -445,29 +511,36 @@ impl Vma {
             return None;
         }
 
-        let first = Vma {
-            start: self.start,
-            end: aligned_addr,
-            flags: self.flags,
-            offset: self.offset,
-            vma_type: self.vma_type,
-            file_fd: self.file_fd,
-            file_size: self.file_size,
-            origin: self.origin,
-        };
-
-        let second = Vma {
-            start: aligned_addr,
-            end: self.end,
-            flags: self.flags,
-            offset: self.offset + (aligned_addr.as_usize() - self.start.as_usize()),
-            vma_type: self.vma_type,
-            file_fd: self.file_fd,
-            file_size: self.file_size,
-            origin: self.origin,
-        };
+        let first = self.slice(self.start, aligned_addr);
+        let second = self.slice(aligned_addr, self.end);
 
         Some((first, second))
+    }
+
+    /// The piece of this mapping covering `[s, e)` as its own record.
+    ///
+    /// EVERY attribute is kept — type, flags, origin, file, `vm_ops` and
+    /// its private word — and the file offset advances by the piece's
+    /// distance from `start`. This is the only way to derive a record
+    /// from an existing one: a record rebuilt field by field
+    /// (`Vma::new` plus setters) silently drops `vm_ops`, and with it
+    /// the mapping's reference on the mapped object (INV-VMA-5). The
+    /// reference kernel copies the whole `vm_area_struct` in
+    /// `__split_vma` for the same reason.
+    pub fn slice(&self, s: VirtAddr, e: VirtAddr) -> Vma {
+        debug_assert!(s.as_usize() >= self.start.as_usize() && e.as_usize() <= self.end.as_usize());
+        Vma {
+            start: s,
+            end: e,
+            flags: self.flags,
+            offset: self.offset + (s.as_usize() - self.start.as_usize()),
+            vma_type: self.vma_type,
+            file_fd: self.file_fd,
+            file_size: self.file_size,
+            origin: self.origin,
+            vm_ops: self.vm_ops,
+            vm_private: self.vm_private,
+        }
     }
 
     /// Can merge with another VMA?
@@ -479,7 +552,7 @@ impl Vma {
     /// offset equality fragmented anonymous heaps (mmap chains after brk).
     /// For file-backed VMAs the offset must be continuous with the
     /// preceding mapping's extent (merging two mappings of DIFFERENT
-    //  files/offsets corrupted reads through the first fd — review MM-H1).
+    // files/offsets corrupted reads through the first fd — review MM-H1).
     pub fn can_merge(&self, other: &Vma) -> bool {
         if self.end.as_usize() != other.start.as_usize() {
             return false;
@@ -488,6 +561,8 @@ impl Vma {
             || self.vma_type != other.vma_type
             || self.file_fd != other.file_fd
             || self.file_size != other.file_size
+            || !same_vm_ops(self.vm_ops, other.vm_ops)
+            || self.vm_private != other.vm_private
         {
             return false;
         }
@@ -572,8 +647,8 @@ impl VmaManager {
     pub fn add(&mut self, vma: Vma) -> Result<(), VmaError> {
         // mmprof (cmdline mmprof=1): tree-add attempt counter (merges and
         // rejects visible from the delta against the other mmprof slots).
-        if crate::dfx::mmprof::on() {
-            crate::dfx::mmprof::bump(crate::dfx::mmprof::S_VMAADD, 1);
+        if crate::debug::mmprof::on() {
+            crate::debug::mmprof::bump(crate::debug::mmprof::S_VMAADD, 1);
         }
         let start = vma.start();
         let end = vma.end();
@@ -614,6 +689,12 @@ impl VmaManager {
             // 0x12000-0x13000).
             if prev_vma.can_merge(&vma) && !self.has_vma_starting_within(start, end) {
                 let prev_start = prev_vma.start();
+                // INV-VMA-5: the incoming VMA never becomes a record of
+                // its own (the predecessor's record grows over it), so it
+                // opens nothing; the successors absorbed below stop
+                // existing.
+                let hooked = vma.vm_ops().is_some();
+                let mut absorbed: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
 
                 // Chain-merge successors of the incoming VMA (Linux
                 // vma_merge merges prev + new + next in one pass).
@@ -625,6 +706,9 @@ impl VmaManager {
                         Some(nv) if nv.start() == cur_end && merged.can_merge(&nv) => {
                             merged.merge_at_end(nv.end());
                             self.vmas.remove(&nv.start());
+                            if hooked {
+                                absorbed.push(nv);
+                            }
                         }
                         _ => break,
                     }
@@ -635,6 +719,9 @@ impl VmaManager {
                     if prev.end().as_usize() > self.max_end.as_usize() {
                         self.max_end = prev.end();
                     }
+                }
+                for nv in &absorbed {
+                    vma_close_record(nv);
                 }
                 return Ok(());
             }
@@ -649,7 +736,8 @@ impl VmaManager {
 
         // Fresh insert; chain-merge adjacent successors into it.
         let mut merged = vma;
-        let mut swallowed = 0usize;
+        let hooked = merged.vm_ops().is_some();
+        let mut absorbed: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
         loop {
             let cur_end = merged.end();
             let next = self.vmas.range(cur_end..).next().map(|(_, nv)| *nv);
@@ -657,17 +745,34 @@ impl VmaManager {
                 Some(nv) if nv.start() == cur_end && merged.can_merge(&nv) => {
                     merged.merge_at_end(nv.end());
                     self.vmas.remove(&nv.start());
-                    swallowed += 1;
+                    if hooked {
+                        absorbed.push(nv);
+                    }
                 }
                 _ => break,
             }
         }
 
         let final_end = merged.end();
+        let vm_ops = merged.vm_ops();
         self.vmas.insert(start, merged);
 
         if final_end.as_usize() > self.max_end.as_usize() {
             self.max_end = final_end;
+        }
+        if hooked {
+            // INV-VMA-5: the new record exists from the insert on. Open it
+            // BEFORE closing the absorbed ones — they carry the same
+            // vm_ops and private word (can_merge), so the reference count
+            // never dips to zero across the merge.
+            if let Some(v) = self.vmas.get(&start) {
+                if let Some(ops) = vm_ops {
+                    (ops.open)(v);
+                }
+            }
+            for nv in &absorbed {
+                vma_close_record(nv);
+            }
         }
         Ok(())
     }
@@ -723,18 +828,58 @@ impl VmaManager {
     /// # Parameters
     /// - `start`: VMA start address
     pub fn remove(&mut self, start: VirtAddr) -> Result<(), VmaError> {
-        if let Some(removed) = self.vmas.remove(&start) {
-            // If removed VMA had maximum end address, need to recalculate
-            if removed.end() == self.max_end {
-                self.max_end = self.vmas.values()
-                    .map(|v| v.end())
-                    .max()
-                    .unwrap_or(VirtAddr::new(0));
+        let removed = self.take(start)?;
+        // INV-VMA-5: the record stops existing.
+        vma_close_record(&removed);
+        Ok(())
+    }
+
+    /// Replace the record starting at `old_start` by `pieces` as ONE step
+    /// for the `vm_ops` hooks (INV-VMA-5): the pieces open first and the
+    /// old record closes last, so the mapped object's reference count
+    /// never dips to zero the way remove-then-re-add lets it — a close
+    /// racing that dip releases the object under the pieces. `pieces` must
+    /// tile a sub-range of the old record, derived from it (`Vma::slice`);
+    /// an empty `pieces` is a `remove`.
+    pub fn replace(&mut self, old_start: VirtAddr, pieces: &[Vma]) -> Result<(), VmaError> {
+        let old = self.take(old_start)?;
+        // Validated before the first insert, so no add below can fail:
+        // the pieces lie inside the old range and do not overlap.
+        let mut prev_end = old.start().as_usize();
+        for p in pieces {
+            if p.start().as_usize() < prev_end || p.end().as_usize() > old.end().as_usize() {
+                self.put_back(old);
+                return Err(VmaError::Overlap);
             }
-            Ok(())
-        } else {
-            Err(VmaError::NotFound)
+            prev_end = p.end().as_usize();
         }
+        for p in pieces {
+            let _ = self.add(*p);
+        }
+        vma_close_record(&old);
+        Ok(())
+    }
+
+    /// Take the record starting at `start` out of the tree WITHOUT its
+    /// `close` hook — the caller closes it or puts it back.
+    fn take(&mut self, start: VirtAddr) -> Result<Vma, VmaError> {
+        let removed = self.vmas.remove(&start).ok_or(VmaError::NotFound)?;
+        // If removed VMA had maximum end address, need to recalculate
+        if removed.end() == self.max_end {
+            self.max_end = self.vmas.values()
+                .map(|v| v.end())
+                .max()
+                .unwrap_or(VirtAddr::new(0));
+        }
+        Ok(removed)
+    }
+
+    /// Put a taken record back unchanged (no hook).
+    fn put_back(&mut self, vma: Vma) {
+        if vma.end().as_usize() > self.max_end.as_usize() {
+            self.max_end = vma.end();
+        }
+        self.vmas.insert(vma.start(), vma);
     }
 
     /// Get iterator over all VMAs
@@ -806,6 +951,10 @@ impl VmaManager {
 
     /// Clear all VMAs
     pub fn clear(&mut self) {
+        // INV-VMA-5: every record stops existing.
+        for v in self.vmas.values() {
+            vma_close_record(v);
+        }
         self.vmas.clear();
         self.max_end = VirtAddr::new(0);
     }
@@ -913,6 +1062,24 @@ impl VmaManager {
     }
 }
 
+/// INV-VMA-5 bookkeeping: `v` stops existing — run its record's `close`.
+fn vma_close_record(v: &Vma) {
+    if let Some(ops) = v.vm_ops() {
+        (ops.close)(v);
+    }
+}
+
+impl Drop for VmaManager {
+    fn drop(&mut self) {
+        // INV-VMA-5: a manager released without clear() (exit_mmap swaps
+        // in an empty tree under the write lock) still closes every
+        // record it held.
+        for v in self.vmas.values() {
+            vma_close_record(v);
+        }
+    }
+}
+
 impl Default for VmaManager {
     fn default() -> Self {
         Self::new()
@@ -931,8 +1098,8 @@ pub enum VmaError {
     Invalid,
 }
 
-unsafe impl Send for VmaManager {}
-unsafe impl Sync for VmaManager {}
+// Send/Sync proofs live in mm::edges (same contracts the inline impls
+// documented).
 
 
 // ============================================================================

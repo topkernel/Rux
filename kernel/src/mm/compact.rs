@@ -13,6 +13,12 @@
 //! Reference: `refer/linux/mm/compaction.c`
 
 
+// (INV-MM-COMPACT-1: the compactor family — page migration walks
+// hold the zone lock + page pins; the descriptor writes ride the
+// migration's exclusive ownership window.)
+
+#![forbid(unsafe_code)]
+
 use super::page_desc::{
     Page, PageFlag, pfn_to_page, pfn_to_page_mut, page_to_pfn, copy_page_contents,
 };
@@ -79,11 +85,12 @@ pub fn migration_in_progress() -> bool {
 /// Scans the zone with two pointers (migrate UP, free DOWN), relocating
 /// movable anonymous pages to create contiguous free space.
 ///
-/// # Safety
-/// `zone` must be a valid pointer to an initialized zone.
-pub unsafe fn compact_zone(zone: *mut Zone, order: usize) -> CompactResult {
-    let start = (*zone).start_pfn();
-    let end = (*zone).end_pfn();
+/// Contract: `zone` is a valid pointer to an initialized zone (the
+/// compaction caller's zone-table reference).
+pub fn compact_zone(zone: *mut Zone, order: usize) -> CompactResult {
+    let zone_ref: &mut Zone = crate::syscall::edges::boxed_mut(zone);
+    let start = zone_ref.start_pfn();
+    let end = zone_ref.end_pfn();
 
     if start >= end {
         return CompactResult::Skipped;
@@ -119,9 +126,8 @@ pub unsafe fn compact_zone(zone: *mut Zone, order: usize) -> CompactResult {
 
 /// Core compaction loop: alternate between free and migrate scanners.
 ///
-/// # Safety
-/// `cc.zone` must be a valid pointer to an initialized zone.
-unsafe fn compact_zone_inner(cc: &mut CompactControl) -> CompactResult {
+/// Contract: cc.zone is a valid initialized-zone pointer (as above).
+fn compact_zone_inner(cc: &mut CompactControl) -> CompactResult {
     loop {
         // Termination: scanners met or exceeded scan limit
         if cc.migrate_pfn >= cc.free_pfn || cc.nr_scanned >= MAX_SCAN_PAGES {
@@ -154,7 +160,7 @@ unsafe fn compact_zone_inner(cc: &mut CompactControl) -> CompactResult {
         }
 
         // Phase 4: Check if we already have a suitable free block
-        if (*cc.zone).has_free_block(cc.order) {
+        if crate::syscall::edges::boxed_ref(cc.zone).has_free_block(cc.order) {
             return CompactResult::Success;
         }
     }
@@ -169,11 +175,10 @@ unsafe fn compact_zone_inner(cc: &mut CompactControl) -> CompactResult {
 /// First tries the buddy free list. If empty, walks downward from
 /// `free_pfn` looking for an unmapped, free page descriptor.
 ///
-/// # Safety
-/// `cc.zone` must be a valid pointer; `cc.free_pfn` and `cc.migrate_pfn`
-/// must be within the zone's PFN range.
-unsafe fn find_free_page(cc: &mut CompactControl) -> Option<usize> {
-    let zone = &*cc.zone;
+/// Contract: cc.zone is a valid zone pointer; the scanner PFNs stay
+/// within the zone's range by the loop bounds.
+fn find_free_page(cc: &mut CompactControl) -> Option<usize> {
+    let zone = crate::syscall::edges::boxed_ref(cc.zone);
 
     // Fast path: try buddy allocator
     if let Some(pfn) = zone.alloc_single_page() {
@@ -186,12 +191,11 @@ unsafe fn find_free_page(cc: &mut CompactControl) -> Option<usize> {
         cc.free_pfn -= 1;
         cc.nr_scanned += 1;
 
-        let page = pfn_to_page(cc.free_pfn);
-        if page.is_null() {
-            continue;
-        }
-
-        let p = &*page;
+        // INV-MM-2 chain arm (descriptor probe inside the zone range).
+        let p = match super::edges::page_ref_of(cc.free_pfn) {
+            Some(p) => p,
+            None => continue,
+        };
         if p.is_free() && !p.test_flag(PageFlag::Reserved) && !p.test_flag(PageFlag::OnFreelist) {
             return Some(cc.free_pfn);
         }
@@ -212,11 +216,10 @@ unsafe fn find_free_page(cc: &mut CompactControl) -> Option<usize> {
 /// - Not reserved, not locked
 /// - Not dirty (avoids writeback complexity)
 ///
-/// # Safety
-/// `cc.zone` must be a valid pointer; `cc.migrate_pfn` must be within
-/// the zone's PFN range.
-unsafe fn find_migrate_page(cc: &mut CompactControl) -> Option<usize> {
-    let zone = &*cc.zone;
+/// Contract: cc.zone is a valid zone pointer; the scanner stays in
+/// range by the loop bound.
+fn find_migrate_page(cc: &mut CompactControl) -> Option<usize> {
+    let zone = crate::syscall::edges::boxed_ref(cc.zone);
     let end = zone.end_pfn();
 
     while cc.migrate_pfn < cc.free_pfn && cc.migrate_pfn < end {
@@ -224,12 +227,11 @@ unsafe fn find_migrate_page(cc: &mut CompactControl) -> Option<usize> {
         cc.migrate_pfn += 1;
         cc.nr_scanned += 1;
 
-        let page = pfn_to_page(pfn);
-        if page.is_null() {
-            continue;
-        }
-
-        let p = &*page;
+        // INV-MM-2 chain arm.
+        let p = match super::edges::page_ref_of(pfn) {
+            Some(p) => p,
+            None => continue,
+        };
 
         // Skip free pages
         if p.is_free() && !p.test_flag(PageFlag::OnFreelist) { // R26-1: linked-free members are NOT stealable
@@ -297,15 +299,17 @@ unsafe fn find_migrate_page(cc: &mut CompactControl) -> Option<usize> {
 /// be exclusively owned (refcount == 1). The destination must be free.
 ///
 /// Returns true on success.
-unsafe fn migrate_page(src_pfn: usize, dst_pfn: usize) -> bool {
-    let src_page = pfn_to_page(src_pfn);
-    let dst_page = pfn_to_page_mut(dst_pfn);
-    if src_page.is_null() || dst_page.is_null() {
-        return false;
-    }
-
-    let src = &*src_page;
-    let dst = &*dst_page;
+/// Contract: both PFNs are valid descriptors; the source is
+/// exclusively owned (refcount == 1), the destination free.
+fn migrate_page(src_pfn: usize, dst_pfn: usize) -> bool {
+    let src = match super::edges::page_ref_of(src_pfn) {
+        Some(p) => p,
+        None => return false,
+    };
+    let dst = match super::edges::page_of(dst_pfn) {
+        Some(p) => p,
+        None => return false,
+    };
 
     // Step 1: Recover the virtual address. page.index stores the PAGE NUMBER
     // (address / PAGE_SIZE, see page_add_anon_rmap / the fault path), not the
@@ -320,13 +324,17 @@ unsafe fn migrate_page(src_pfn: usize, dst_pfn: usize) -> bool {
     // leaks (refcount 1, unlinked) — safer than a second owner.
     dst.set_refcount(1);
 
-    // Save original mapcount — transfer exactly to dst (matches Linux behavior)
+    // Save original mapcount — transfer exactly to dst (the reference
+    // kernel's behavior).
     let saved_mapcount = src.mapcount();
 
     // Save the PTE permission bits BEFORE unmapping: try_to_unmap zeroes the
     // PTE, so remap_page cannot recover the R/W/X/U flags afterwards, and a
     // walk of the cleared PTE returns None (which used to silently skip the
     // remap entirely — see review MM-C2).
+    // Only the leaf that maps the SOURCE page carries its permission bits:
+    // the same numeric address in another task is some other page, with
+    // protection of its own.
     // FD-1: the flag mask is the arch's pte_flag_bits (riscv64 keeps the
     // historical & 0x3FF; x86_64 also carries NX so a migrated NX mapping
     // does not widen back to executable; aarch64 carries the descriptor
@@ -340,8 +348,8 @@ unsafe fn migrate_page(src_pfn: usize, dst_pfn: usize) -> bool {
     // runs the schedulable teardown), walk them after. Cell::take: the
     // walker takes F: Fn.
     let flag_mm_pins = core::cell::Cell::new(Vec::<alloc::sync::Arc<crate::mm::mm_struct::MmStruct>>::new());
-    crate::sched::for_each_task(|task_ptr| unsafe {
-        if let Some(mm_arc) = (*task_ptr).address_space_arc() {
+    crate::sched::for_each_task(|task| {
+        if let Some(mm_arc) = task.address_space_arc() {
             let mut pins = flag_mm_pins.take();
             pins.push(mm_arc);
             flag_mm_pins.set(pins);
@@ -353,10 +361,12 @@ unsafe fn migrate_page(src_pfn: usize, dst_pfn: usize) -> bool {
         }
         // R25-2: the Arc pins the address space (see rmap.rs note) — this
         // loop had NO lock at all.
-        if let Some((_ppn, bits)) = crate::arch::mm::mm_ops::PageTableWalker::walk(
+        if let Some((ppn, bits)) = crate::arch::mm::mm_ops::PageTableWalker::walk(
             mm_arc.pgd(), old_vaddr as u64,
         ) {
-            saved_flags_cell.set(crate::arch::mm::mm_ops::pte_flag_bits(bits));
+            if ppn as usize == src_pfn {
+                saved_flags_cell.set(crate::arch::mm::mm_ops::pte_flag_bits(bits));
+            }
         }
     }
     let saved_pte_flags = saved_flags_cell.get();
@@ -380,7 +390,7 @@ unsafe fn migrate_page(src_pfn: usize, dst_pfn: usize) -> bool {
 ///
 /// # Safety
 /// Same contract as migrate_page; window is open (markers allowed in PTEs).
-unsafe fn migrate_page_window(
+fn migrate_page_window(
     src: &Page,
     dst: &Page,
     src_pfn: usize,
@@ -396,10 +406,11 @@ unsafe fn migrate_page_window(
     }
 
     // Step 3: Copy page contents
-    copy_page_contents(src_pfn, page_to_pfn(dst as *const Page));
+    super::edges::compact_copy_page(src_pfn, page_to_pfn(dst as *const Page));
 
-    // Step 4: Install new PTEs pointing to dst_pfn
-    remap_page(dst, old_vaddr, saved_pte_flags);
+    // Step 4: Install new PTEs pointing to dst_pfn (over the markers
+    // step 2 left, at every address the source page was mapped at)
+    remap_page(src, dst, old_vaddr, saved_pte_flags);
 
     // Step 5: Transfer mapcount from src to dst (exact copy, not per-PTE counting)
     dst.reset_mapcount();
@@ -457,26 +468,45 @@ unsafe fn migrate_page_window(
 // PTE remap
 // ============================================================================
 
-/// Install PTEs mapping `old_vaddr` to the new page (`dst`).
-///
-/// Walks all tasks' page tables looking for anonymous VMAs that contain
-/// `old_vaddr`, and updates the PTE's PPN to point to the new page.
-/// This is the reverse of `try_to_unmap()`.
+/// Rebuild, in every address space that held one, the PTEs
+/// `try_to_unmap_migration` turned into migration markers for the
+/// source page. This is the reverse of `try_to_unmap()`: the same
+/// candidate set (the source's index address plus its alternate
+/// reverse-mapping slots) times every address space, and a leaf is
+/// replaced ONLY when it currently holds the marker —
+/// `leaf_pte_install` checks that — because the marker sits in exactly
+/// the leaves that mapped the source frame. An earlier cut matched on
+/// "an anonymous VMA covers the address" alone and installed the
+/// migrated frame into every unrelated task whose anonymous VMA covered
+/// the same numeric address, over that task's own page (its frame then
+/// leaked, and its later unmap dropped a reference the task never took).
 ///
 /// # Safety
-/// `dst` must be a valid, initialized page descriptor. `old_vaddr` must
-/// be a virtual address that was previously mapped to the source page.
-unsafe fn remap_page(dst: &Page, old_vaddr: usize, saved_flags: u64) {
+/// `src` and `dst` must be valid, initialized page descriptors;
+/// `old_vaddr` is the source's index address; the migration window is
+/// open.
+fn remap_page(src: &Page, dst: &Page, old_vaddr: usize, saved_flags: u64) {
     let new_pfn = page_to_pfn(dst as *const Page);
     let new_ppn = new_pfn as u64;
+
+    // Candidate addresses: the index address plus every alternate
+    // mapping (a page mapped several times by MAP_FIXED lives at each).
+    let mut target_vaddrs: Vec<usize> = Vec::new();
+    target_vaddrs.push(old_vaddr);
+    src.rmap_alt_for_each(|_mm, vpn| {
+        let vaddr = vpn * (super::PAGE_SIZE as usize);
+        if !target_vaddrs.contains(&vaddr) {
+            target_vaddrs.push(vaddr);
+        }
+    });
 
     // mm-teardown vs spinlocks: collect the pinned mm Arcs under the
     // pid-hash bucket locks (an Arc dropped there could run the
     // schedulable mm teardown under the spinlock), then remap after.
     // Cell::take: the walker takes F: Fn.
     let mm_pins = core::cell::Cell::new(Vec::<alloc::sync::Arc<crate::mm::mm_struct::MmStruct>>::new());
-    crate::sched::for_each_task(|task_ptr| {
-        if let Some(mm_arc) = (*task_ptr).address_space_arc() {
+    crate::sched::for_each_task(|task| {
+        if let Some(mm_arc) = task.address_space_arc() {
             let mut pins = mm_pins.take();
             pins.push(mm_arc);
             mm_pins.set(pins);
@@ -492,40 +522,59 @@ unsafe fn remap_page(dst: &Page, old_vaddr: usize, saved_flags: u64) {
         // to prevent concurrent mmap/munmap from invalidating the page table
         // structure. Write lock needed because we modify PTEs (fixes F03-06).
         let vma_mgr = mm.vma_write();
-        let vma_matches = vma_mgr.iter().any(|vma| {
-            vma.vma_type() == super::vma::VmaType::Anonymous
-                && vma.contains(super::page::VirtAddr::new(old_vaddr))
-        });
 
-        if !vma_matches {
-            continue;
-        }
-        // vma_mgr still held — protects page table walk below
+        for target_vaddr in target_vaddrs.iter() {
+            let target_vaddr = *target_vaddr;
+            // Same VMA gate as the unmap walk (rmap.rs): anonymous VMAs,
+            // and file VMAs that host private COW copies.
+            let vma_matches = vma_mgr.iter().any(|vma| {
+                vma.contains(super::page::VirtAddr::new(target_vaddr))
+                    && matches!(
+                        vma.vma_type(),
+                        super::vma::VmaType::Anonymous | super::vma::VmaType::FileBacked
+                    )
+            });
 
-        // Do NOT gate this on PageTableWalker::walk: the PTE was just
-        // cleared by try_to_unmap, so a walk returns None and the remap
-        // would be silently skipped (review MM-C2). leaf_pte_install only
-        // requires the page-table LEVELS to exist; the leaf entry is
-        // rebuilt from the saved permission bits.
-        // FD-1: the install (lock, arch leaf encoding, unlock) is the
-        // arch's leaf_pte_install — the manual Sv39 descent that used to
-        // live here indexed the root with the wrong bits on the 4-level
-        // arches and never installed the new mapping (migration always
-        // aborted after freeing the source). TLB flush stays local here;
-        // rmap's try_to_unmap pass already broadcast the shootdown.
-        let root_ppn = mm.pgd();
-        if unsafe {
-            crate::arch::mm::mm_ops::leaf_pte_install(
+            if !vma_matches {
+                continue;
+            }
+            // vma_mgr still held — protects page table walk below
+
+            // Do NOT gate this on PageTableWalker::walk: the leaf holds
+            // the migration marker (not present), so a walk returns None
+            // and the remap would be silently skipped (review MM-C2).
+            // leaf_pte_install requires the page-table LEVELS to exist and
+            // the leaf to be the marker; the entry is rebuilt from the
+            // saved permission bits.
+            // FD-1: the install (lock, arch leaf encoding, unlock) is the
+            // arch's leaf_pte_install — the manual Sv39 descent that used to
+            // live here indexed the root with the wrong bits on the 4-level
+            // arches and never installed the new mapping (migration always
+            // aborted after freeing the source). TLB flush stays local here;
+            // rmap's try_to_unmap pass already broadcast the shootdown.
+            let root_ppn = mm.pgd();
+            // leaf_pte_install is a safe fn — the old wrapper was vestigial
+            // (same class as leaf_pte_replace).
+            if crate::arch::mm::mm_ops::leaf_pte_install(
                 mm,
                 root_ppn,
-                old_vaddr as u64,
+                target_vaddr as u64,
                 new_ppn,
                 saved_flags,
-            )
-        } {
-            // Flush TLB for this address
-            crate::mm::flush_tlb_page_local(old_vaddr as u64);
+            ) {
+                // Flush TLB for this address
+                crate::mm::flush_tlb_page_local(target_vaddr as u64);
+            }
         }
         // vma_mgr dropped here — lock released after PTE update
+    }
+
+    // The alternate mappings now show dst: their reverse-map slots
+    // follow, so a later unmap or reclaim of dst finds every mapping.
+    src.rmap_alt_for_each(|mm, vpn| {
+        dst.rmap_alt_add(mm, vpn);
+    });
+    if src.test_flag(PageFlag::RmapOverflow) {
+        dst.set_flag(PageFlag::RmapOverflow);
     }
 }

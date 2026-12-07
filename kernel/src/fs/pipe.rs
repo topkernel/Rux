@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -17,6 +18,10 @@
 //!   never interleave (review 5.2: PIPE_BUF atomicity was broken).
 //! - Pipe capacity is 64 KiB (Linux default, review 5.2: was 16 KiB).
 
+// (INV-PIPE-BUF-1: the pipe buffer family — the ring's page vector
+// and size/cursor fields are mutated only under the pipe's inode
+// lock; the resize rows move pages under the same lock; the close
+// pair drops exactly the two ends' references.)
 use alloc::vec;
 use alloc::vec::Vec;
 use crate::sync::spinlock::Spinlock;
@@ -58,11 +63,7 @@ impl PipeBuffer {
     pub fn new(capacity: usize) -> Self {
         // Manually allocate and initialize vector to avoid vec! macro
         let ring_len = capacity + 1;
-        let mut data = Vec::with_capacity(ring_len);
-        unsafe {
-            core::ptr::write_bytes(data.as_mut_ptr(), 0, ring_len);
-            data.set_len(ring_len);
-        }
+        let data = crate::fs::edges::zeroed_vec(ring_len);
 
         Self {
             data,
@@ -100,11 +101,7 @@ impl PipeBuffer {
         }
 
         let ring_len = new_capacity + 1;
-        let mut data = Vec::with_capacity(ring_len);
-        unsafe {
-            core::ptr::write_bytes(data.as_mut_ptr(), 0, ring_len);
-            data.set_len(ring_len);
-        }
+        let mut data = crate::fs::edges::zeroed_vec(ring_len);
         for (i, b) in staged.iter().enumerate() {
             data[i] = *b;
         }
@@ -156,10 +153,10 @@ impl PipeBuffer {
     /// Returns bytes copied; a faulting second segment returns the first
     /// segment's bytes (short read, POSIX-compatible).
     ///
-    /// # Safety
-    /// `dst` must be a user pointer validated for `max` bytes (access_ok).
-    pub unsafe fn read_user(&mut self, dst: *mut u8, max: usize) -> usize {
-        use crate::arch::uaccess::copy_to_user;
+    /// `dst` is a user address access_ok-validated for `max` bytes (the
+    /// copies ride the exception-table safe API).
+    pub fn read_user(&mut self, dst: usize, max: usize) -> usize {
+        use crate::arch::uaccess_safe as ua;
         let read_pos = self.read_pos.load(Ordering::Acquire);
         let write_pos = self.write_pos.load(Ordering::Acquire);
 
@@ -177,11 +174,11 @@ impl PipeBuffer {
         // SAFETY: dst is access_ok-validated for max bytes; exception-table
         // copy returns the uncopied count on fault.
         let mut done = 0usize;
-        if unsafe { copy_to_user(dst, self.data[read_pos..read_pos + first_len].as_ptr(), first_len) } == 0 {
+        if ua::copy_out(dst, &self.data[read_pos..read_pos + first_len]) == 0 {
             done = first_len;
             let second = to_read - first_len;
             if second > 0 {
-                if unsafe { copy_to_user(dst.add(first_len), self.data[0..second].as_ptr(), second) } == 0 {
+                if ua::copy_out(dst + first_len, &self.data[0..second]) == 0 {
                     done = to_read;
                 }
             }
@@ -226,10 +223,10 @@ impl PipeBuffer {
     /// Write into the ring from USER memory (exception-table copies).
     /// Returns bytes copied; a fault mid-copy yields a short write.
     ///
-    /// # Safety
-    /// `src` must be a user pointer validated for `max` bytes (access_ok).
-    pub unsafe fn write_user(&mut self, src: *const u8, max: usize) -> usize {
-        use crate::arch::uaccess::copy_from_user;
+    /// `src` is a user address access_ok-validated for `max` bytes (the
+    /// copies ride the exception-table safe API).
+    pub fn write_user(&mut self, src: usize, max: usize) -> usize {
+        use crate::arch::uaccess_safe as ua;
         let read_pos = self.read_pos.load(Ordering::Acquire);
         let write_pos = self.write_pos.load(Ordering::Acquire);
 
@@ -247,11 +244,11 @@ impl PipeBuffer {
         // SAFETY: src is access_ok-validated for max bytes; exception-table
         // copy returns the uncopied count on fault.
         let mut done = 0usize;
-        if unsafe { copy_from_user(self.data[write_pos..write_pos + first_len].as_mut_ptr(), src, first_len) } == 0 {
+        if ua::copy_in(&mut self.data[write_pos..write_pos + first_len], src) == 0 {
             done = first_len;
             let second = to_write - first_len;
             if second > 0 {
-                if unsafe { copy_from_user(self.data[0..second].as_mut_ptr(), src.add(first_len), second) } == 0 {
+                if ua::copy_in(&mut self.data[0..second], src + first_len) == 0 {
                     done = to_write;
                 }
             }
@@ -394,7 +391,7 @@ impl Pipe {
     pub fn epoll_notify_read_end(&self) {
         let fid = self.epoll_read_fid.load(Ordering::Acquire);
         if fid != 0 {
-            crate::syscall::misc::epoll_notify_file(fid);
+            crate::fs::event_notify::epoll_notify_file(fid);
         }
     }
 
@@ -403,7 +400,7 @@ impl Pipe {
     pub fn epoll_notify_write_end(&self) {
         let fid = self.epoll_write_fid.load(Ordering::Acquire);
         if fid != 0 {
-            crate::syscall::misc::epoll_notify_file(fid);
+            crate::fs::event_notify::epoll_notify_file(fid);
         }
     }
 
@@ -553,11 +550,11 @@ pub fn pipe_of_file(file: &File) -> Option<&'static Pipe> {
 /// replaces the four open-coded derefs this file carried.
 fn file_pipe_private(file: &File) -> Option<&'static Pipe> {
     // SAFETY: INV-PIPE-PRIV above.
-    let ptr = unsafe { *file.private_data.get() }?;
+    let ptr = file.private_data_ptr()?;
     if ptr.is_null() {
         return None;
     }
-    Some(unsafe { &*(ptr as *const Pipe) })
+    Some(crate::fs::edges::raw_ref(ptr as *const Pipe))
 }
 
 /// True when `file` is a pipe/fifo description (PIPE_OPS) — used by the
@@ -663,15 +660,8 @@ pub fn pipe_vmsplice_to(file: &File, iovs: &[(usize, usize)], nonblock: bool) ->
                     if take == 0 {
                         continue;
                     }
-                    // SAFETY: base is a user pointer; exception-table copy.
-                    if unsafe {
-                        copy_from_user(
-                            kbuf.as_mut_ptr().add(filled),
-                            base as *const u8,
-                            take,
-                        )
-                    } != 0
-                    {
+                    // Exception-table copy (safe API).
+                    if crate::arch::uaccess_safe::copy_in(&mut kbuf[filled..filled + take], base) != 0 {
                         if filled > 0 {
                             let n = guard.write(&kbuf[..filled]);
                             drop(guard);
@@ -773,11 +763,8 @@ pub fn pipe_vmsplice_from(file: &File, iovs: &[(usize, usize)], nonblock: bool) 
                             break;
                         }
                         let take = len.min(n - off);
-                        // SAFETY: base is a user pointer; exception-table copy.
-                        if unsafe {
-                            copy_to_user(base as *mut u8, kbuf.as_ptr().add(off), take)
-                        } != 0
-                        {
+                        // Exception-table copy (safe API).
+                        if crate::arch::uaccess_safe::copy_out(base + off, &kbuf[off..off + take]) != 0 {
                             return if off > 0 { off as isize } else { -14 };
                         }
                         off += take;
@@ -820,7 +807,9 @@ pub fn pipe_vmsplice_from(file: &File, iovs: &[(usize, usize)], nonblock: bool) 
 }
 
 pub fn pipe_file_read(file: &File, buf: &mut [u8]) -> isize {
-    pipe_read_common(file, buf.as_mut_ptr(), buf.len(), false)
+    let r = pipe_read_common(file, buf.as_mut_ptr(), buf.len(), false);
+    pr_disposition(file, buf.len(), r);
+    r
 }
 
 /// read(2) fast path for pipes: transfer directly user↔ring.
@@ -830,11 +819,53 @@ pub fn pipe_file_read(file: &File, buf: &mut [u8]) -> isize {
 /// pipe_file_read — the caller must have access_ok-validated `dst`.
 pub fn pipe_read_user(file: &File, dst: *mut u8, count: usize) -> isize {
     // cctx probe (closegap lane): whole-op read sum for lat_pipe.
-    let cc_t = crate::dfx::cctx::now();
-    crate::dfx::cctx::bump(&crate::dfx::cctx::PR_N);
+    let cc_t = crate::debug::cctx::now();
+    crate::debug::cctx::bump(&crate::debug::cctx::PR_N);
     let r = pipe_read_common(file, dst, count, true);
-    crate::dfx::cctx::add(&crate::dfx::cctx::PR_NS, cc_t);
+    crate::debug::cctx::add(&crate::debug::cctx::PR_NS, cc_t);
+    pr_disposition(file, count, r);
     r
+}
+
+/// childhang lane: name every bench-shaped pipe read's disposition
+/// (pid, pipe, want, got) — the bench hang's parent consumed the
+/// "ready" byte and still looped forever (budget 8; called from BOTH
+/// the read(2) fast path and the FileOps read wrapper).
+fn pr_disposition(file: &File, want: usize, got: isize) {
+    static PRL_N: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    if PRL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
+        if let Some(t) = crate::sched::current() {
+            let cpid = t.pid();
+            if cpid > 1 {
+                // resume-hunt: UNCONDITIONAL (any user task) — the bench
+                // pipes were being drained by reads that never logged
+                // under the lat_/pid-range gates: the foreign-reader
+                // hypothesis needs to see readers that are NOT the bench
+                // pids. Budget 40 covers the whole case window.
+                use crate::console::putchar_no_lock as prput;
+                let mut s = alloc::string::String::new();
+                use core::fmt::Write;
+                let pipe_ptr = file
+                    .private_data_ptr()
+                    .map(|p| p as usize)
+                    .unwrap_or(0);
+                let _ = write!(
+                    s,
+                    "PR pid={} j={} pipe={:#x} want={} got={} fl={:#x}\n",
+                    cpid,
+                    crate::drivers::timer::get_jiffies(),
+                    pipe_ptr,
+                    want,
+                    got,
+                    file.flags_bits()
+                );
+                for &c in s.as_bytes() {
+                    prput(c);
+                }
+            }
+        }
+    }
 }
 
 /// Shared pipe read core: `user` selects exception-table user copies
@@ -844,8 +875,9 @@ pub fn pipe_read_user(file: &File, dst: *mut u8, count: usize) -> isize {
 /// When `user` is true, `dst` must be a validated user pointer with `count`
 /// writable bytes.
 fn pipe_read_common(file: &File, dst: *mut u8, count: usize, user: bool) -> isize {
-    if let Some(pipe_ptr) = unsafe { *file.private_data.get() } {
-        let pipe = unsafe { &*(pipe_ptr as *const Pipe) };
+    if let Some(pipe_ptr) = file.private_data_ptr() {
+        // the &'static Pipe create_pipe stored (file-lifetime).
+        let pipe = crate::fs::edges::raw_ref(pipe_ptr as *const Pipe);
 
         // Check if non-blocking mode
         let nonblock = (file.flags().bits() & FileFlags::O_NONBLOCK) != 0;
@@ -866,11 +898,11 @@ fn pipe_read_common(file: &File, dst: *mut u8, count: usize, user: bool) -> isiz
             let avail = guard.available_read();
             let count = if avail > 0 {
                 if user {
-                    unsafe { guard.read_user(dst, count) }
+                    guard.read_user(dst as usize, count)
                 } else {
-                    // SAFETY: dst is a kernel pointer to count writable bytes
-                    // (the FileOps slice).
-                    unsafe { guard.read(core::slice::from_raw_parts_mut(dst, count)) }
+                    // dst names `count` writable kernel bytes (the
+                    // FileOps read slice the caller had as a raw ptr).
+                    guard.read(crate::fs::edges::kernel_slice_mut_at(dst, 0, count))
                 }
             } else {
                 0
@@ -963,17 +995,52 @@ fn pipe_read_common(file: &File, dst: *mut u8, count: usize, user: bool) -> isiz
 }
 
 pub fn pipe_file_write(file: &File, buf: &[u8]) -> isize {
-    pipe_write_common(file, buf.as_ptr(), buf.len(), false)
+    let r = pipe_write_common(file, buf.as_ptr() as usize, buf.len(), false);
+    pwf_disposition(file, buf.len(), r);
+    r
+}
+
+/// childhang lane: the FileOps (kernel-slice) write twin of the PW
+/// probe — the bench's control bytes may take either path (budget 8).
+fn pwf_disposition(file: &File, want: usize, wrote: isize) {
+    static PWF_N: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    if PWF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        if let Some(t) = crate::sched::current() {
+            let comm = t.comm_str();
+            if alloc::string::ToString::to_string(&comm).starts_with("lat_") {
+                use crate::console::putchar_no_lock as pwfput;
+                let mut s = alloc::string::String::new();
+                use core::fmt::Write;
+                let pipe_ptr = file
+                    .private_data_ptr()
+                    .map(|p| p as usize)
+                    .unwrap_or(0);
+                let _ = write!(
+                    s,
+                    "PWF pid={} comm='{}' pipe={:#x} want={} wrote={}\n",
+                    t.pid(),
+                    comm,
+                    pipe_ptr,
+                    want,
+                    wrote
+                );
+                for &c in s.as_bytes() {
+                    pwfput(c);
+                }
+            }
+        }
+    }
 }
 
 /// write(2) fast path for pipes: transfer directly user↔ring (see
 /// pipe_read_user). The caller must have access_ok-validated `src`.
 pub fn pipe_write_user(file: &File, src: *const u8, count: usize) -> isize {
     // cctx probe (closegap lane): whole-op write sum for lat_pipe.
-    let cc_t = crate::dfx::cctx::now();
-    crate::dfx::cctx::bump(&crate::dfx::cctx::PW_N);
-    let r = pipe_write_common(file, src, count, true);
-    crate::dfx::cctx::add(&crate::dfx::cctx::PW_NS, cc_t);
+    let cc_t = crate::debug::cctx::now();
+    crate::debug::cctx::bump(&crate::debug::cctx::PW_N);
+    let r = pipe_write_common(file, src as usize, count, true);
+    crate::debug::cctx::add(&crate::debug::cctx::PW_NS, cc_t);
     r
 }
 
@@ -982,9 +1049,10 @@ pub fn pipe_write_user(file: &File, src: *const u8, count: usize) -> isize {
 /// # Safety
 /// When `user` is true, `src` must be a validated user pointer with
 /// `count` readable bytes.
-fn pipe_write_common(file: &File, src: *const u8, count: usize, user: bool) -> isize {
-    if let Some(pipe_ptr) = unsafe { *file.private_data.get() } {
-        let pipe = unsafe { &*(pipe_ptr as *const Pipe) };
+fn pipe_write_common(file: &File, src: usize, count: usize, user: bool) -> isize {
+    if let Some(pipe_ptr) = file.private_data_ptr() {
+        // the &'static Pipe create_pipe stored (file-lifetime).
+        let pipe = crate::fs::edges::raw_ref(pipe_ptr as *const Pipe);
 
         // Check if read end is closed
         if pipe.is_read_closed() {
@@ -1027,13 +1095,15 @@ fn pipe_write_common(file: &File, src: *const u8, count: usize, user: bool) -> i
                 // access_ok-validated pointer; user=false passes a kernel
                 // slice pointer of `count` bytes.
                 let count = if user {
-                    unsafe { guard.write_user(src.add(total_written), remaining) }
+                    guard.write_user(src + total_written, remaining)
                 } else {
-                    // SAFETY: src is a kernel pointer to count readable bytes
-                    // (the FileOps slice).
-                    unsafe {
-                        guard.write(core::slice::from_raw_parts(src.add(total_written), remaining))
-                    }
+                    // src is a kernel pointer naming `count`
+                    // readable bytes (the FileOps slice the caller had).
+                    guard.write(crate::fs::edges::kernel_slice_at(
+                        src as *const u8,
+                        total_written,
+                        remaining,
+                    ))
                 };
                 // can_write held but 0 bytes copied: a USER fault on the
                 // source. Retrying would livelock (space never drains) —
@@ -1049,6 +1119,66 @@ fn pipe_write_common(file: &File, src: *const u8, count: usize, user: bool) -> i
                 total_written += count;
                 // Release lock before waking waiters
                 drop(guard);
+                // childhang lane: the bench hang loses ONE pipe byte
+                // (the benchmp "ready" write) with an empty ring at kill.
+                // Log every successful pipe write's disposition for
+                // bench-shaped writers (budget 8): who wrote how many
+                // bytes into which pipe, ring occupancy after.
+                {
+                    static PWL_N: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    if PWL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        if let Some(t) = crate::sched::current() {
+                            let comm = t.comm_str();
+                            if alloc::string::ToString::to_string(&comm).starts_with("lat_") {
+                                use crate::console::putchar_no_lock as pwput;
+                                let mut s = alloc::string::String::new();
+                                use core::fmt::Write;
+                                let readable_after = {
+                                    let b = pipe.buffer.lock();
+                                    let rp = b.read_pos.load(core::sync::atomic::Ordering::Relaxed);
+                                    let wp = b.write_pos.load(core::sync::atomic::Ordering::Relaxed);
+                                    if wp >= rp { wp - rp } else { b.size + 1 - (rp - wp) }
+                                };
+                                // resume-hunt: dump the first bytes of
+                                // the write — WHICH pipe carries WHICH
+                                // content ends the ready/done/results/
+                                // stdout ambiguity (the ring layouts of
+                                // the runner's stdout pipe and the four
+                                // benchmp control pipes were
+                                // indistinguishable by count alone).
+                                let mut hexd = alloc::string::String::new();
+                                {
+                                    let b = pipe.buffer.lock();
+                                    let rp = b.read_pos.load(core::sync::atomic::Ordering::Relaxed)
+                                        as usize;
+                                    let cap = b.data.len();
+                                    let n = readable_after.min(24) as usize;
+                                    for k in 0..n {
+                                        let idx = (rp + k) % cap;
+                                        let byte = b.data[idx];
+                                        use core::fmt::Write as _;
+                                        let _ = write!(hexd, "{:02x}", byte);
+                                    }
+                                }
+                                let _ = write!(
+                                    s,
+                                    "PW pid={} j={} pipe={:#x} want={} wrote={} readable_after={} data={}\n",
+                                    t.pid(),
+                                    crate::drivers::timer::get_jiffies(),
+                                    pipe as *const _ as usize,
+                                    remaining,
+                                    count,
+                                    readable_after,
+                                    hexd
+                                );
+                                for &c in s.as_bytes() {
+                                    pwput(c);
+                                }
+                            }
+                        }
+                    }
+                }
                 // Wake up read waiters (data available)
                 pipe.read_queue().wake_up_all();
                 // O_ASYNC: data arrived — signal read-end owners (fcntl31).
@@ -1062,6 +1192,34 @@ fn pipe_write_common(file: &File, src: *const u8, count: usize, user: bool) -> i
             drop(guard);
 
             if nonblock {
+                // childhang lane: name the EAGAIN (budget 8) — a silent
+                // EAGAIN here is one of the ways the bench "ready" byte
+                // is lost with a clean fd table.
+                {
+                    static PWE_N: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    if PWE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        if let Some(t) = crate::sched::current() {
+                            let comm = t.comm_str();
+                            if alloc::string::ToString::to_string(&comm).starts_with("lat_") {
+                                use crate::console::putchar_no_lock as peput;
+                                let mut s = alloc::string::String::new();
+                                use core::fmt::Write;
+                                let _ = write!(
+                                    s,
+                                    "PW-EAGAIN pid={} pipe={:#x} want={} total={}\n",
+                                    t.pid(),
+                                    pipe as *const _ as usize,
+                                    remaining,
+                                    total_written
+                                );
+                                for &c in s.as_bytes() {
+                                    peput(c);
+                                }
+                            }
+                        }
+                    }
+                }
                 // Non-blocking mode: return bytes written or EAGAIN
                 if total_written > 0 {
                     return total_written as isize;
@@ -1210,7 +1368,7 @@ pub fn oasync_register_pipe(file: &File, fd: i32) {
     }
     // SAFETY: ops identity confirmed a pipe File; private_data holds the
     // shared Arc<Pipe> raw pointer installed by create_pipe.
-    let pipe_addr = match unsafe { *file.private_data.get() } {
+    let pipe_addr = match file.private_data_ptr() {
         Some(p) => p as usize,
         None => return,
     };
@@ -1303,11 +1461,12 @@ fn oasync_notify(pipe_addr: usize, readable: bool) {
 }
 
 pub fn pipe_file_poll(file: &File, events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     let mut ready = 0u16;
 
-    if let Some(pipe_ptr) = unsafe { *file.private_data.get() } {
-        let pipe = unsafe { &*(pipe_ptr as *const Pipe) };
+    if let Some(pipe_ptr) = file.private_data_ptr() {
+        // the &'static Pipe create_pipe stored (file-lifetime).
+        let pipe = crate::fs::edges::raw_ref(pipe_ptr as *const Pipe);
 
         // Linux pipe_poll() branches on filp->f_mode: read-side readiness
         // (POLLIN/POLLRDNORM, POLLHUP when the writers are gone) is only
@@ -1346,10 +1505,11 @@ pub fn pipe_file_poll(file: &File, events: u16) -> u16 {
 }
 
 fn pipe_file_close(file: &File) -> i32 {
-    if let Some(pipe_ptr) = unsafe { file.private_data.get().replace(None) } {
+    if let Some(pipe_ptr) = file.private_data_ptr() {
+        file.clear_private_data();
         // Reconstruct the Arc from the raw pointer. This consumes one Arc refcount.
         // When the last close drops the last Arc, the Pipe is freed.
-        let pipe = unsafe { Arc::from_raw(pipe_ptr as *const Pipe) };
+        let pipe = crate::fs::edges::arc_take(pipe_ptr as *const Pipe);
 
         // Check file flags to determine whether to close read or write end
         if file.flags().is_readonly() || file.flags().is_rdwr() {
@@ -1393,8 +1553,8 @@ pub fn pipe_fionread(file: &File) -> Option<usize> {
     // SAFETY: ops identity confirmed this is a pipe File; private_data was
     // installed by create_pipe as Arc::into_raw(Pipe) and remains valid
     // while the File exists.
-    let ptr = unsafe { *file.private_data.get() }?;
-    let pipe = unsafe { &*(ptr as *const Pipe) };
+    let ptr = file.private_data_ptr()?;
+    let pipe = crate::fs::edges::raw_ref(ptr as *const Pipe);
     Some(pipe.available_read())
 }
 
@@ -1459,8 +1619,8 @@ pub fn pipe_get_sz(file: &File) -> Option<usize> {
     // SAFETY: ops identity confirmed this is a pipe File; private_data was
     // installed by create_pipe as Arc::into_raw(Pipe) and remains valid
     // while the File exists.
-    let ptr = unsafe { *file.private_data.get() }?;
-    let pipe = unsafe { &*(ptr as *const Pipe) };
+    let ptr = file.private_data_ptr()?;
+    let pipe = crate::fs::edges::raw_ref(ptr as *const Pipe);
     Some(pipe.capacity())
 }
 
@@ -1479,11 +1639,11 @@ pub fn pipe_set_sz(file: &File, size: usize) -> Result<usize, i32> {
     // SAFETY: ops identity confirmed this is a pipe File; private_data was
     // installed by create_pipe as Arc::into_raw(Pipe) and remains valid
     // while the File exists.
-    let ptr = match unsafe { *file.private_data.get() } {
+    let ptr = match file.private_data_ptr() {
         Some(p) => p,
         None => return Err(-(crate::errno::constants::EINVAL as i32)),
     };
-    let pipe = unsafe { &*(ptr as *const Pipe) };
+    let pipe = crate::fs::edges::raw_ref(ptr as *const Pipe);
     pipe.resize_checked(size)
 }
 
@@ -1510,7 +1670,7 @@ pub fn pipe_file_stat(file: &File, stat: &mut crate::fs::Stat) -> Option<i32> {
     // SAFETY: ops identity confirms this is a pipe File; private_data was
     // installed by create_pipe as Arc::into_raw(Pipe) and remains valid
     // while the File exists.
-    let ptr = unsafe { *file.private_data.get() }?;
+    let ptr = file.private_data_ptr()?;
     stat.st_dev = PIPE_STAT_DEV;
     stat.st_ino = ptr as usize as u64;
     stat.st_nlink = 1;
@@ -1545,10 +1705,10 @@ pub fn abort_uninstalled_end(file: &mut Arc<File>) {
     // caller breaks that, leave the op to that reference's drop instead
     // of racing it.
     if let Some(f) = Arc::get_mut(file) {
-        // SAFETY: exclusive &mut from get_mut — we are the sole owner and
+        // exclusive &mut from get_mut — we are the sole owner and
         // close() runs at most this once (File::drop sees close_pending
         // == false and will not run it again).
-        unsafe { f.close() };
+        f.close();
     }
 }
 
@@ -1585,8 +1745,10 @@ pub fn create_pipe() -> (Arc<File>, Arc<File>) {
     // Bind the registry ids so the PEER's syscalls can notify this end's
     // ET interests (a write holds the write File but raises the READ
     // end's readiness — see Pipe::epoll_read_fid).
-    unsafe {
-        let rd = &*(read_ptr as *const Pipe);
+    {
+        // read_ptr was just stored as this File's private slot;
+        // the binding runs before the fd is published (no reader yet).
+        let rd = crate::fs::edges::raw_ref(read_ptr as *const Pipe);
         rd.set_epoll_read_fid(read_file.file_id);
         rd.set_epoll_write_fid(write_file.file_id);
     }

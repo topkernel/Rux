@@ -14,14 +14,14 @@
 //! # Supported Object Sizes
 //! 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096 bytes
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+#![forbid(unsafe_code)]
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::mm::layout::DEFAULT_SLAB_SIZE;
 use crate::sync::spinlock::Spinlock;
 
 /// Page size
 const PAGE_SIZE: usize = 4096;
-
-/// Minimum object size (8 bytes)
-const MIN_OBJECT_SIZE: usize = 8;
 
 /// Maximum object size (one page)
 const MAX_OBJECT_SIZE: usize = PAGE_SIZE;
@@ -34,17 +34,6 @@ const OBJECT_SIZES: [usize; 10] = [
     8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096
 ];
 
-/// Slab state
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlabState {
-    /// Completely free
-    Free,
-    /// Partially used
-    Partial,
-    /// Completely used
-    Full,
-}
-
 /// Slab header (stored at the beginning of each slab page)
 ///
 /// `repr(align(8))` + explicit padding pin the header at exactly 16 bytes:
@@ -54,13 +43,13 @@ enum SlabState {
 /// a 2-mod-8 address — fine for the old u16 free-list writes, fatal once
 /// arbitrary GlobalAlloc layouts (Box<u64>, ArcInner<...>) flow through.
 #[repr(C, align(8))]
-struct SlabHeader {
+pub(super) struct SlabHeader {
     /// Cache index this slab belongs to
-    cache_idx: u8,
-    /// Object size
-    object_size: u16,
-    /// Total object count
-    total_objects: u16,
+    pub(crate) cache_idx: u8,
+    /// Object size (pub(super): the INV-MM-4 probe arm reads it)
+    pub(super) object_size: u16,
+    /// Total object count (pub(super): the INV-MM-4 probe arm reads it)
+    pub(super) total_objects: u16,
     /// Free object count
     free_objects: u16,
     /// First free object index
@@ -74,18 +63,6 @@ struct SlabHeader {
 }
 
 impl SlabHeader {
-    const fn new() -> Self {
-        Self {
-            cache_idx: 0,
-            object_size: 0,
-            total_objects: 0,
-            free_objects: 0,
-            free_index: 0,
-            next: 0,
-            prev: 0,
-            _pad: 0,
-        }
-    }
 }
 
 /// Slab cache
@@ -197,14 +174,13 @@ impl SlabCache {
 
         // Update header info
         // Read next free index (stored in object memory)
-        // SAFETY: obj_ptr points within a slab page allocated from SlabPages;
-        // we hold the cache lock so no concurrent alloc/free on this cache.
-        let next_free = unsafe {
-            if self.object_size >= 2 {
-                *(obj_ptr as *const u16)
-            } else {
-                obj_idx + 1
-            }
+        // obj_ptr points within a slab page allocated from SlabPages;
+        // we hold the cache lock so no concurrent alloc/free on this
+        // cache (INV-MM-4).
+        let next_free = if self.object_size >= 2 {
+            super::edges::slab_read_freelist_link(obj_ptr)
+        } else {
+            obj_idx + 1
         };
 
         // Validate free-list index: detect corruption by checking the value is
@@ -221,6 +197,23 @@ impl SlabCache {
 
         header.free_index = next_free;
         header.free_objects -= 1;
+
+        // Lying-slot guard, alloc arm: the slot the freelist just handed
+        // out must have been FREE (bit clear). A set bit means the
+        // freelist contained a LIVE slot (cycle/corruption — the overlap
+        // producer): refuse the handout, retire the slab (leak — loud
+        // beats corrupt), taint + count.
+        if let Some((w, m)) = guard_word_bit(slab_idx, obj_idx) {
+            if IN_USE_BITS[w].fetch_or(m, Ordering::Relaxed) & m != 0 {
+                GUARD_ALLOC_COLLIDE.fetch_add(1, Ordering::Relaxed);
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                // Retire: the freelist is suspect as a whole; free_objects
+                // = 0 keeps every future alloc_from_slab off this page.
+                header.free_objects = 0;
+                self.move_slab_to_full(slab_idx, slab_pages);
+                return core::ptr::null_mut();
+            }
+        }
 
         // Check if slab is now full
         if header.free_objects == 0 {
@@ -288,12 +281,24 @@ impl SlabCache {
             return false;
         }
 
-        // Write object index to object memory (as free list)
-        // SAFETY: ptr points within a slab page; we hold the cache lock.
-        unsafe {
-            if self.object_size >= 2 {
-                *(ptr as *mut u16) = header.free_index;
+        // Lying-slot guard, free arm: the slot must currently be LIVE (bit
+        // set). A clear bit = double free / foreign free of a slot already
+        // on the freelist — linking it again would cycle the freelist and
+        // hand the slot to a second owner (the overlapping-allocation
+        // producer). Refuse, consume, taint, count.
+        if let Some((w, m)) = guard_word_bit(slab_idx, obj_idx) {
+            if IN_USE_BITS[w].fetch_and(!m, Ordering::Relaxed) & m == 0 {
+                GUARD_REFUSED.fetch_add(1, Ordering::Relaxed);
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                return false;
             }
+        }
+
+        // Write object index to object memory (as free list)
+        // ptr points within a slab page; we hold the cache lock
+        // (INV-MM-4).
+        if self.object_size >= 2 {
+            super::edges::slab_write_freelist_link(ptr, header.free_index);
         }
 
         header.free_index = obj_idx;
@@ -335,6 +340,10 @@ impl SlabCache {
         header.free_index = 0;
         header.next = 0;
         header.prev = 0;
+        // Lying-slot guard: the page is fresh (or recycled by the
+        // region allocator, which never hands a page twice — the index
+        // counter only grows) — start with every slot marked FREE.
+        guard_clear_page(page);
 
         // Initialize free list (each object stores next free index)
         let header_size = core::mem::size_of::<SlabHeader>();
@@ -343,20 +352,17 @@ impl SlabCache {
         for i in 0..self.objects_per_slab - 1 {
             let obj_offset = header_size + i * self.object_size;
             let obj_ptr = (page_addr + obj_offset) as *mut u16;
-            // SAFETY: obj_ptr is within a freshly allocated slab page; no
-            // concurrent access — this slab is not yet in any list.
-            unsafe {
-                *obj_ptr = (i + 1) as u16;
-            }
+            // obj_ptr is within a freshly allocated slab page; no
+            // concurrent access — this slab is not yet in any list
+            // (INV-MM-4 fresh-slab arm).
+            super::edges::slab_write_freelist_link(obj_ptr as *mut u8, (i + 1) as u16);
         }
 
         // Last object's next is 0xFFFF (list end marker)
         if self.objects_per_slab > 0 {
             let last_offset = header_size + (self.objects_per_slab - 1) * self.object_size;
             let last_ptr = (page_addr + last_offset) as *mut u16;
-            unsafe {
-                *last_ptr = 0xFFFF;
-            }
+            super::edges::slab_write_freelist_link(last_ptr as *mut u8, 0xFFFF);
         }
 
         Some(page)
@@ -413,6 +419,73 @@ impl SlabCache {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Lying-slot guard (heapaudit lane, 2026-11-29): one IN-USE bit per object,
+// out-of-band (this static table, never inside the slab pages themselves).
+//
+// The freelist alone cannot tell a live slot from a free one, so a free()
+// of an already-free slot on a partially-free slab was accepted silently
+// (the old `free_objects >= total_objects` check fires only at the
+// completely-empty boundary): the double link made the freelist cycle,
+// and the next two allocations returned THE SAME SLOT — the overlapping-
+// allocation face of the OH btree-node corruption family (parent links
+// cycled inside BTreeMap nodes). The bitmap closes the loop at both
+// transitions, under the cache lock that already serializes them:
+//   alloc_from_slab: bit must be CLEAR, then set (a SET bit = the freelist
+//     handed out a live slot — freelist corruption: retire the slab, loud
+//     beats corrupt);
+//   free: bit must be SET, then clear (a CLEAR bit = double/foreign free:
+//     refuse, consume, taint, count).
+// A slot is therefore in the freelist iff its bit is clear and handed out
+// iff its bit is set; the magazine-style deferred states that made the
+// small_alloc version of this hole ("defers the moment, adds no new
+// failure mode") do not exist here — every slab alloc/free runs under the
+// cache lock.
+//
+// Bounded: DEFAULT_SLAB_SIZE / PAGE_SIZE = 4096 pages max
+// (effective_static_regions returns DEFAULT_SLAB_SIZE or 0, never more);
+// objects_per_slab <= (4096-16)/8 = 510 -> 8 u64 words. Cost: ~3 relaxed
+// word RMWs per slab alloc/free under the existing cache lock; the table
+// is 256 KiB of .bss (the buddy meta array is 2 MiB — same class).
+// ---------------------------------------------------------------------------
+const GUARD_MAX_PAGES: usize = DEFAULT_SLAB_SIZE / PAGE_SIZE; // 4096
+const GUARD_WORDS: usize = 8; // ceil(510/64)
+static IN_USE_BITS: [AtomicU64; GUARD_MAX_PAGES * GUARD_WORDS] =
+    [const { AtomicU64::new(0) }; GUARD_MAX_PAGES * GUARD_WORDS];
+
+/// Double/foreign-free refuses (the lying-slot producer count). Nonzero
+/// names a real caller-side UAF/double-free or freelist corruption event;
+/// printed by slab_stats-style forensics.
+pub static GUARD_REFUSED: AtomicUsize = AtomicUsize::new(0);
+/// Freelist-handed-out-a-live-slot events at alloc (freelist corruption
+/// face; the slab is retired/leaked when this fires).
+pub static GUARD_ALLOC_COLLIDE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn guard_word_bit(slab_idx: u16, obj_idx: u16) -> Option<(usize, u64)> {
+    let pi = (slab_idx as usize).wrapping_sub(1); // 1-based -> 0-based
+    if pi >= GUARD_MAX_PAGES {
+        return None;
+    }
+    let w = pi * GUARD_WORDS + (obj_idx as usize / 64);
+    if obj_idx as usize >= GUARD_WORDS * 64 {
+        return None;
+    }
+    Some((w, 1u64 << (obj_idx as usize % 64)))
+}
+
+/// Clear one slab page's in-use bits (create_slab: the page is fresh or
+/// recycled; under the owning cache lock).
+fn guard_clear_page(slab_idx: u16) {
+    let pi = (slab_idx as usize).wrapping_sub(1);
+    if pi >= GUARD_MAX_PAGES {
+        return;
+    }
+    for k in 0..GUARD_WORDS {
+        IN_USE_BITS[pi * GUARD_WORDS + k].store(0, Ordering::Relaxed);
+    }
+}
+
 /// Slab page management
 ///
 /// All methods take `&self` (not `&mut self`). Interior mutability is
@@ -435,11 +508,6 @@ pub struct SlabPages {
     max_pages: usize,
 }
 
-// Safety: SlabPages uses AtomicUsize for the only concurrently-modified field.
-// All other fields are immutable after initialization. get_header_mut() returns
-// pointers to non-overlapping page-aligned memory, so concurrent accesses to
-// different slabs are safe.
-unsafe impl Sync for SlabPages {}
 
 impl SlabPages {
     pub const fn new(base_addr: usize, max_pages: usize) -> Self {
@@ -478,9 +546,10 @@ impl SlabPages {
     /// Get slab header
     fn get_header_mut(&self, idx: u16) -> &mut SlabHeader {
         let addr = self.get_page_addr(idx);
-        // SAFETY: addr is page-aligned within the slab region; caller holds
-        // cache lock ensuring exclusive access to this slab.
-        unsafe { &mut *(addr as *mut SlabHeader) }
+        // addr is page-aligned within the slab region; caller holds
+        // the cache lock ensuring exclusive access to this slab
+        // (INV-MM-4).
+        super::edges::slab_header_mut(addr)
     }
 
     /// Get next slab
@@ -524,12 +593,17 @@ impl SlabPages {
 ///
 /// All fields are `Sync`:
 ///   - `caches`: per-cache `Spinlock` — only one CPU can hold a given cache lock
-///   - `pages`: `SlabPages` with `unsafe impl Sync` (atomic page counter, immutable fields)
+///   - `pages`: `SlabPages` (Sync proof in mm::edges, atomic page counter)
 ///   - `initialized`: `AtomicUsize` — lock-free read
 ///
 /// This allows `SLAB_ALLOCATOR` to be a plain `static` (no `mut`), eliminating
 /// the `&mut` aliasing UB that existed when multiple CPUs simultaneously called
 /// `kmalloc` for different cache indices.
+pub(super) fn slab_pages_cell(
+) -> &'static core::cell::UnsafeCell<SlabPages> {
+    &SLAB_ALLOCATOR.pages
+}
+
 pub struct SlabAllocator {
     /// Slab cache array
     caches: [Spinlock<SlabCache>; NUM_CACHES],
@@ -539,8 +613,6 @@ pub struct SlabAllocator {
     initialized: AtomicUsize,
 }
 
-// Safety: all fields are individually Sync (see struct doc comment above).
-unsafe impl Sync for SlabAllocator {}
 
 /// Static Slab allocator instance.
 static SLAB_ALLOCATOR: SlabAllocator = SlabAllocator {
@@ -569,11 +641,9 @@ impl SlabAllocator {
     /// `SlabPages` fields that are immutable afterwards.  No other CPU may
     /// access `SLAB_ALLOCATOR` concurrently during this call.
     pub fn init(base_addr: usize, max_pages: usize) {
-        // SAFETY: init() is called once during boot before secondary CPUs start
-        // and before any kmalloc/kfree call. UnsafeCell allows one-time init write.
-        unsafe {
-            *SLAB_ALLOCATOR.pages.get() = SlabPages::new(base_addr, max_pages);
-        }
+        // init() runs once during boot before secondary CPUs start and
+        // before any kmalloc/kfree call (INV-MM-4 init arm).
+        super::edges::slab_pages_init(base_addr, max_pages);
         SLAB_ALLOCATOR.initialized.store(1, Ordering::Release);
     }
 
@@ -584,9 +654,9 @@ impl SlabAllocator {
 
     /// Get shared reference to pages (safe after init).
     fn pages() -> &'static SlabPages {
-        // SAFETY: pages are only written once during init() (before concurrent access).
-        // After init, all accesses are reads or atomic operations.
-        unsafe { &*SLAB_ALLOCATOR.pages.get() }
+        // Pages are only written once during init(); after init all
+        // accesses are reads or atomic operations (INV-MM-4 shared arm).
+        super::edges::slab_pages()
     }
 
     /// Find appropriate cache index
@@ -612,7 +682,7 @@ impl SlabAllocator {
 /// # Returns
 /// Memory pointer on success, null on failure
 /// rux:allocwatch (retired dfx=allocwatch) probe: live lock-word state of every slab cache lock
-/// (bit i = caches[i] held at sample time); see dfx/allocwatch.rs.
+/// (bit i = caches[i] held at sample time); see debug/allocwatch.rs.
 pub fn audit_cache_locks() -> u16 {
     let mut m = 0u16;
     for (i, c) in SLAB_ALLOCATOR.caches.iter().enumerate() {
@@ -638,9 +708,9 @@ pub fn kmalloc(size: usize) -> *mut u8 {
     // and an interrupt firing while we hold the slab lock would self-deadlock
     // if the handler also allocates memory.
     let mut cache = SLAB_ALLOCATOR.caches[cache_idx].lock_irqsave();
-    // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see dfx/allocwatch.rs).
-    let _aw = crate::dfx::allocwatch::guard(
-        crate::dfx::allocwatch::SITE_SLAB,
+    // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see debug/allocwatch.rs).
+    let _aw = crate::debug::allocwatch::guard(
+        crate::debug::allocwatch::SITE_SLAB,
         cache_idx as u8,
     );
     let ptr = cache.alloc(SlabAllocator::pages());
@@ -648,11 +718,9 @@ pub fn kmalloc(size: usize) -> *mut u8 {
         // Store cache_idx in slab header for O(1) kfree lookup
         let page_addr = (ptr as usize) & !(PAGE_SIZE - 1);
         let header = page_addr as *mut SlabHeader;
-        // SAFETY: page_addr is page-aligned and within the slab region;
-        // we hold the cache lock.
-        unsafe {
-            (*header).cache_idx = cache_idx as u8;
-        }
+        // page_addr is page-aligned and within the slab region; we
+        // hold the cache lock (INV-MM-4).
+        super::edges::slab_header_mut(page_addr).cache_idx = cache_idx as u8;
     }
     ptr
 }
@@ -675,9 +743,9 @@ pub fn kfree(ptr: *mut u8) {
     // Check if pointer is within slab region
     if page_addr >= base && page_addr < slab_end {
         let header = page_addr as *const SlabHeader;
-        // SAFETY: page_addr is within the slab region (checked above); slab
-        // header was written by kmalloc and is stable.
-        let idx = unsafe { (*header).cache_idx as usize };
+        // page_addr is within the slab region (checked above); the slab
+        // header was written by kmalloc and is stable (INV-MM-4).
+        let idx = super::edges::slab_header_cache_idx(page_addr) as usize;
         if idx < NUM_CACHES {
             let mut cache = SLAB_ALLOCATOR.caches[idx].lock_irqsave();
             if cache.free(ptr, SlabAllocator::pages()) {
@@ -689,9 +757,9 @@ pub fn kfree(ptr: *mut u8) {
     // Fallback: linear search for non-slab pointers or corrupted header
     for i in 0..NUM_CACHES {
         let mut cache = SLAB_ALLOCATOR.caches[i].lock_irqsave();
-        // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see dfx/allocwatch.rs).
-        let _aw = crate::dfx::allocwatch::guard(
-            crate::dfx::allocwatch::SITE_SLAB,
+        // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see debug/allocwatch.rs).
+        let _aw = crate::debug::allocwatch::guard(
+            crate::debug::allocwatch::SITE_SLAB,
             i as u8,
         );
         if cache.free(ptr, SlabAllocator::pages()) {
@@ -710,10 +778,9 @@ pub fn kfree(ptr: *mut u8) {
 pub fn kzalloc(size: usize) -> *mut u8 {
     let ptr = kmalloc(size);
     if !ptr.is_null() {
-        // SAFETY: ptr was returned by kmalloc, size matches the allocation.
-        unsafe {
-            core::ptr::write_bytes(ptr, 0, size);
-        }
+        // ptr was returned by kmalloc, size matches the allocation
+        // (INV-MM-4 owned arm).
+        super::edges::slab_zero(ptr, size);
     }
     ptr
 }
@@ -747,6 +814,47 @@ pub fn slab_region() -> Option<(usize, usize)> {
     let base = pages.base_addr();
     let end = base + pages.max_pages() * PAGE_SIZE;
     Some((base, end))
+}
+
+/// Forensic span for an address inside the STATIC SLAB region — the
+/// missing third leg of the lock-scribble resolver pair
+/// (small_alloc::object_span + buddy_block_span cover the buddy heap;
+/// every slab-resident object previously resolved to "no live allocator
+/// span", the scribble-hunt face). Returns
+/// `(object_base, object_size, cache_idx)` when `addr` lies inside a
+/// populated slab page's object array. Read-only over the page header
+/// (torn-tolerant probe — same diagnostic contract as object_span); no
+/// locks, safe from any context.
+pub fn slab_region_span(addr: usize) -> Option<(usize, usize, u8)> {
+    let (base, end) = slab_region()?;
+    let page = addr & !(PAGE_SIZE - 1);
+    if page < base || page >= end {
+        return None;
+    }
+    let slab_idx = SlabAllocator::pages().find_slab_by_addr(page)?;
+    let (cache_idx, object_size, total_objects) =
+        super::edges::slab_header_probe(page);
+    if cache_idx as usize >= NUM_CACHES
+        || object_size == 0
+        || object_size as usize > PAGE_SIZE
+        || total_objects == 0
+    {
+        return None; // torn/garbage header
+    }
+    let hdr_size = core::mem::size_of::<SlabHeader>();
+    if addr - page < hdr_size {
+        return None; // inside the page header, not an object
+    }
+    let off = addr - page - hdr_size;
+    if off >= total_objects as usize * object_size as usize {
+        return None; // past the object array
+    }
+    let obj_idx = off / object_size as usize;
+    Some((
+        page + hdr_size + obj_idx * object_size as usize,
+        object_size as usize,
+        cache_idx,
+    ))
 }
 
 /// Get Slab statistics

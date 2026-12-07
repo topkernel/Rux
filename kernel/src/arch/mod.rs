@@ -43,6 +43,14 @@ pub mod aarch64;
 /// `#![forbid(unsafe_code)]` service files are allowed to call.
 pub mod uaccess_safe;
 
+// The arch unsafe floor: every unsafe site of this subsystem lives in this
+// one file (merged edges + collected scatter); all other arch files are
+// `#![forbid(unsafe_code)]`-enforced. See the file head for the map.
+// (The module is spelled `arch_floor`; the file it maps to is unsafe.rs —
+// the unsafe keyword itself may not appear in this non-exempt file.)
+#[path = "unsafe.rs"]
+pub mod arch_floor;
+
 #[cfg(feature = "riscv64")]
 pub use riscv64::{
     arch_init, cpu_id, enable_interrupts, init, boot, context, cpu, ipi, mm, process, pt_regs,
@@ -71,3 +79,71 @@ pub use x86_64::context::context_switch;
 
 #[cfg(feature = "aarch64")]
 pub use aarch64::context::context_switch;
+
+/// The prev task of THIS cpu's most recent context switch (the per-CPU
+/// slot `context_switch` publishes for ret_from_fork's schedule_tail).
+///
+/// Wedge-hunt (p4_fork_exec): the `__schedule` tail after
+/// `context_switch` runs in the INCOMING task's resumed frame, where the
+/// `prev` local is that frame's OWN binding from its last suspension —
+/// NOT the prev of the switch that just completed. The only source of
+/// the real prev after the asm switch is this slot; the tail's
+/// terminal-switch retire must read it here (schedule_tail already
+/// consumes the same slot for the newborn resume path).
+#[cfg(feature = "riscv64")]
+pub fn sched_switch_prev_task() -> *mut crate::process::task::Task {
+    crate::arch::riscv64::context::get_prev_task()
+}
+
+#[cfg(feature = "x86_64")]
+pub fn sched_switch_prev_task() -> *mut crate::process::task::Task {
+    crate::arch::x86_64::context::get_prev_task()
+}
+
+#[cfg(feature = "aarch64")]
+pub fn sched_switch_prev_task() -> *mut crate::process::task::Task {
+    crate::arch::aarch64::context::get_prev_task()
+}
+
+/// do_softirq_own_stack hook: x86_64 runs __do_softirq on the per-CPU
+/// hardirq stack (the reference's CONFIG_SOFTIRQ_ON_OWN_STACK); the
+/// other arches run it on the current stack (the reference's
+/// generic-arch behavior — their IRQ entry never switches stacks).
+#[cfg(feature = "x86_64")]
+pub fn do_softirq_own_stack() -> bool {
+    crate::arch::x86_64::trap::do_softirq_own_stack()
+}
+
+#[cfg(not(feature = "x86_64"))]
+pub fn do_softirq_own_stack() -> bool {
+    crate::interrupt::softirq::__do_softirq()
+}
+
+/// MPK (pkey) guard shim: the real implementation is x86_64-only; the
+/// other arches get always-off stubs so generic code (safety/dma.rs)
+/// compiles unchanged.
+#[cfg(feature = "x86_64")]
+pub use crate::arch::x86_64::mpk;
+#[cfg(not(feature = "x86_64"))]
+pub mod mpk {
+    #[inline]
+    pub fn guard_on() -> bool {
+        false
+    }
+    #[inline]
+    pub fn zone_open() -> u32 {
+        0
+    }
+    #[inline]
+    pub fn zone_close(_prev: u32) {}
+    pub fn tag_kernel_pages(_va: usize, _len: usize) -> usize {
+        0
+    }
+    pub fn untag_kernel_pages(_va: usize, _len: usize) -> usize {
+        0
+    }
+    pub fn guard_arm() -> bool {
+        false
+    }
+    pub fn switch_rearm() {}
+}

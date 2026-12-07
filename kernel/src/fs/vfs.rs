@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -217,12 +218,7 @@ pub fn get_vfs_root() -> Option<Arc<Dentry>> {
         // alive for the whole read. Building a temporary Arc from it and
         // forgetting the temporary leaves the leaked count untouched; the
         // clone handed out owns its own balanced increment.
-        unsafe {
-            let tmp = Arc::from_raw(p as *const Dentry);
-            let out = Arc::clone(&tmp);
-            core::mem::forget(tmp);
-            return Some(out);
-        }
+        return Some(crate::fs::edges::arc_clone_leak(p as *const Dentry));
     }
     VFS_STATE.lock().root_dentry.clone()
 }
@@ -400,16 +396,15 @@ fn apply_mnt_flags(
                 &crate::fs::ext4::EXT4_INODE_OPS as *const _,
             ) {
                 if let Some(p) = root_inode.private_data {
-                    // SAFETY: the fs instance lives for the mount;
+                    // the fs instance lives for the mount;
                     // read_only is a plain bool whose only writers
                     // are mount setup and this remount path.
-                    let forced_ro = unsafe {
-                        (*(p as *const crate::fs::ext4::Ext4FileSystem)).metadata_csum
-                    };
-                    unsafe {
-                        (*(p as *mut crate::fs::ext4::Ext4FileSystem)).read_only =
-                            new_flags.is_readonly() || forced_ro;
-                    }
+                    let forced_ro = crate::fs::edges::raw_ref(
+                        p as *const crate::fs::ext4::Ext4FileSystem,
+                    )
+                    .metadata_csum;
+                    crate::fs::edges::raw_mut(p as *mut crate::fs::ext4::Ext4FileSystem)
+                        .read_only = new_flags.is_readonly() || forced_ro;
                 }
             }
         }
@@ -530,7 +525,20 @@ pub fn vfs_remount(mountpoint: &str, new_flags: crate::fs::mount::MntFlags) -> R
             }
             Ok(())
         }
-        None => Err(errno::Errno::InvalidArgument.as_neg_i32()),
+        // The path sits on the root filesystem (no mount object covers
+        // it — the global root mount is inode-replacement and carries no
+        // VfsMountInternal to flag). Linux do_remount re-flags the
+        // mount COVERING the path (the parent filesystem here); this
+        // design has no flag object for it, so — exactly like
+        // vfs_remount_dentry's root case above — accept the remount
+        // with no flag change. Returning EINVAL here killed every
+        // namespace-sandbox setup that remounts a non-mountpoint
+        // read-only: systemd's ProtectSystem=strict re-flags "/", and
+        // StateDirectory preparation re-flags "/var/lib" — both EINVAL
+        // made accounts-daemon die 238/STATE_DIRECTORY, its dbus
+        // activation then timed out, and gdm3 exited 1 before ever
+        // spawning Xorg (ub2404, 2026-12-04).
+        None => Ok(()),
     }
 }
 
@@ -745,7 +753,7 @@ fn mount_is_busy(mnt_root: &Arc<Dentry>) -> bool {
         if busy.load(Ordering::Relaxed) {
             return;
         }
-        let task = unsafe { &*t };
+        let task =  &*t ;
         // Open descriptors: any file whose dentry sits in the subtree.
         if let Some(fdtable) = task.try_fdtable() {
             fdtable.for_each_file(|_fd, file| {
@@ -1164,6 +1172,18 @@ fn collect_subtree_mounts(
             if !visited.insert(mptr) {
                 continue;
             }
+            // Only the caller's own view: copy_tree() walks mnt_mounts,
+            // the parent→child links inside ONE namespace's tree, so a
+            // mount of another namespace is never reached from there.
+            // With the single dentry tree every namespace's mount sits in
+            // the same buckets (each systemd-executor's private
+            // `rbind / /run/systemd/mount-rootfs` used to re-clone every
+            // sibling executor's clones: 28 namespaces took the registry
+            // from ~11k to 106k mounts and exhausted the kernel heap).
+            // Out of view: not cloned, and not descended into either.
+            if !crate::process::ns::mount_in_current_view(mnt.owner_ns, mnt.seq) {
+                continue;
+            }
             // Never clone the just-attached bind onto itself.
             if Arc::ptr_eq(&mnt.root, fresh_root) {
                 continue;
@@ -1254,85 +1274,6 @@ pub fn vfs_bind_mount(
     let src = match path_lookup(source, 0) {
         Ok(p) => p,
         Err(e) => {
-            // b20: sources that demonstrably exist at runtime (SetBundleQuota
-            // opened /data/app/el2/0/base/com.ohos.systemui one minute before
-            // the child's bind of the same path failed ENOENT) — name the
-            // deepest prefix that DOES resolve so the break is one glance.
-            // b22: also print the prefix's INODE — baked-image inodes are
-            // known (debugfs), so a mismatch proves the runtime shadowed or
-            // recreated the dir rather than the lookup being broken.
-            if e == -2 {
-                // sc160: the launcher crash-retry loop re-runs the whole
-                // sandbox bind set on every respawn — 4153 of these in
-                // sc159, each a printk under the UART irqsave lock and
-                // part of the IRQ-OFF storm that trips foundation's
-                // XCollie. First 300 carry the diagnosis; the rest are
-                // repeats of the same paths.
-                // 110th: the walk + print now ride the ohhunt gate
-                // (~229 lines on every perf boot, each costing UART
-                // emit + hilogd drain; the prefix probe walk itself
-                // allocates and re-lookups paths).
-                if !crate::dfx::switches::oh_hunt_prints_on() {
-                    return Err(e);
-                }
-                static BINDWALK_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if BINDWALK_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 300 {
-                    return Err(e);
-                }
-                let mut ok_until = String::from("/");
-                let mut ok_ino: u64 = 0;
-                let mut comps: Vec<&str> =
-                    source.split('/').filter(|s| !s.is_empty()).collect();
-                while !comps.is_empty() {
-                    let probe = format!("/{}", comps.join("/"));
-                    if let Ok(p) = path_lookup(&probe, 0) {
-                        if let Some(i) = p.inode.as_ref() {
-                            ok_ino = i.ino;
-                        }
-                        ok_until = probe;
-                        break;
-                    }
-                    comps.pop();
-                }
-                crate::pr_debug!(
-                "bindwalk: '{}' ENOENT, resolves until '{}' ino={}",
-                    source,
-                    ok_until,
-                    ok_ino
-                );
-                // datatap (el2/100 hunt): dump the kernel's cached children
-                // of the deepest resolved dir — with the baked-image inos
-                // known from debugfs, a divergence here separates "guest
-                // mutated the tree" (runtime inodes) from "dcache went
-                // stale/wrong" (baked inos but lookup still misses).
-                if crate::trace::EVENT_DATATAP.armed()
-                    && source.starts_with("/data/")
-                {
-                    if let Ok(p) = path_lookup(&ok_until, 0) {
-                        if let Some(ref d) = p.dentry {
-                            let kids: Vec<String> = d
-                                .children
-                                .lock()
-                                .iter()
-                                .map(|(n, c)| {
-                                    if c.is_negative() {
-                                        format!("{n}=NEG")
-                                    } else {
-                                        let ino = c.get_inode().map(|i| i.ino).unwrap_or(0);
-                                        format!("{n}={ino}")
-                                    }
-                                })
-                                .collect();
-                            crate::pr_warn!(
-                                "apptap dcache '{}': [{}]",
-                                ok_until,
-                                kids.join(" ")
-                            );
-                        }
-                    }
-                }
-            }
             return Err(e);
         }
     };
@@ -1356,28 +1297,6 @@ pub fn vfs_bind_mount(
     } else {
         mnt_flags
     };
-    // sc31 hunt: what did the sandbox's own mounts actually capture? The
-    // '/'-bind at the sandbox's /mnt decides what /mnt/sandbox means for
-    // every pivoted process — print the resolved source dentry's GLOBAL
-    // path so the captured tree is unambiguous. Rate-limited alongside
-    // bindrec (sc37: per-spawn prints x retry storms flooded the UART).
-    // 110th: rides the ohhunt gate with the rest of the mount hunt
-    // family (build_path walks the dentry chain per line).
-    if sbx_want(target) && crate::dfx::switches::oh_hunt_prints_on() {
-        if let Some(ref sd) = src.dentry {
-            static SBXBIND_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            if SBXBIND_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
-                crate::pr_info!(
-                    "sbxbind '{}' -> '{}': src dentry global='{}' ino={:#x}",
-                    source,
-                    target,
-                    sd.build_path(),
-                    inode.ino
-                );
-            }
-        }
-    }
     let fresh_root = vfs_mount(target, inode.clone(), mnt_flags);
     #[cfg(feature = "x86_64")]
     let t2 = crate::arch::x86_64::cpu::read_counter();
@@ -1455,55 +1374,14 @@ pub fn vfs_bind_mount(
             // and the synchronous UART writes alone pushed every spawn
             // past appspawn's 3s child watchdog (exit -9 mid-prep,
             // forever). The clone list is visible in the first 200.
-            static BINDREC_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            if BINDREC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
-                // 97th (hp97): pr_warn, not pr_info — the hunt rigs run
-                // LOGLEVEL=4 and these sandbox-clone records (the face-C
-                // spawn-path evidence: which child cloned which mounts)
-                // were dropped before the ring. Rate-capped at 200/boot;
-                // sprobe=0 silences the sibling mtprobe but not this —
-                // bindrec rides every boot by design (appclone forensics).
-                // 110th: "by design" reversed — ~90 lines on every perf
-                // boot, each costing UART emit + hilogd drain; rides the
-                // ohhunt gate with the rest of the mount hunt family.
-                if crate::dfx::switches::oh_hunt_prints_on() {
-                    crate::pr_warn!(
-                        "bindrec: cloned '/{}' under '{}' (flags {:#x})",
-                        rel.join("/"),
-                        target,
-                        flags.bits()
-                    );
-                }
-            }
             bind_clone_attach(&fresh_root, &anc, &rel, &root, flags);
         }
         #[cfg(feature = "x86_64")]
         {
             let t4 = crate::arch::x86_64::cpu::read_counter();
+#[cfg(any(feature = "aarch64", feature = "riscv64"))]
             static MTPROBE_N: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
-            // sc108: the print itself was the launcher killer — UART TX
-            // is a busy THRE poll (115200 baud ≈ 87us/byte), so each
-            // ~150-byte line burns ~13ms of stime in the MOUNTING task's
-            // context; the post-exec launcher child mounts its sandbox
-            // and paid its whole 3s appspawn watchdog to this probe (the
-            // sc37 bindrec lesson, replayed). 110th: default flipped —
-            // arms only via rux:ohhunt (retired dfx=ohhunt) (or legacy sprobe=1).
-            if crate::dfx::switches::oh_hunt_prints_on()
-                && MTPROBE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400
-            {
-                crate::pr_debug!(
-                "mtprobe: bind '{}' -> '{}': lookup+attach={}cyc clone-scan={}cyc clone-attach={}cyc nmounts={} nclones={}",
-                    source,
-                    target,
-                    t2 - t0,
-                    t3 - t2,
-                    t4 - t3,
-                    n_mounts,
-                    nclones
-                );
-            }
         }
     }
     Ok(())
@@ -2655,9 +2533,9 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     if pathname.is_empty() {
         return Err(errno::Errno::NoSuchFileOrDirectory.as_neg_i32());
     }
-    crate::dfx::fsw::note_walk();
+    crate::debug::fsw::note_walk();
     // pathcost: walk prologue bracket (normalize + root fetch + split).
-    let pc_pre = crate::dfx::fsw::pc_now();
+    let pc_pre = crate::debug::fsw::pc_now();
 
     // Convert to absolute path and normalize. P1 chroot: absolute paths are
     // interpreted in the CURRENT TASK'S namespace (root prefix), and the
@@ -2748,44 +2626,6 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     // vs task-root (chroot) dentry pointers and the root's view of
     // "storage"/"mnt" — the divergence the errnos point at.
     if normalized.as_ref() == "/storage/media" || normalized.as_ref() == "/mnt/sandbox" {
-        static WALKPRB_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        // 110th: rides the ohhunt gate (the probe takes VFS_STATE +
-        // walks root children per hit).
-        if WALKPRB_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 6
-            && crate::dfx::switches::oh_hunt_prints_on()
-        {
-            let (vfs_root_ptr, vfs_root_has_storage, vfs_root_has_mnt) = {
-                let st = VFS_STATE.lock();
-                let r = st.root_dentry.clone();
-                match r {
-                    Some(r) => (
-                        Arc::as_ptr(&r) as usize,
-                        r.lookup_child("storage")
-                            .map(|c| c.vfsmount.lock().is_some())
-                            .unwrap_or(false),
-                        r.lookup_child("mnt")
-                            .map(|c| c.vfsmount.lock().is_some())
-                            .unwrap_or(false),
-                    ),
-                    None => (0, false, false),
-                }
-            };
-            let task_root_ptr = crate::sched::current()
-                .and_then(|t| t.fs_arc())
-                .and_then(|fs| fs.root_dentry())
-                .map(|d| Arc::as_ptr(&d) as usize)
-                .unwrap_or(0);
-            crate::pr_warn!(
-                "WALKPROBE '{}' vfsroot={:#x} taskroot={:#x} procroot='{}' vfsroot-storage-mount={} vfsroot-mnt-mount={}",
-                normalized,
-                vfs_root_ptr,
-                task_root_ptr,
-                get_process_root(),
-                vfs_root_has_storage,
-                vfs_root_has_mnt
-            );
-        }
     }
 
     // Get VFS root dentry
@@ -2868,13 +2708,13 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     // and the next iteration re-fetches through the mirror.
     let mut cur_inode_raw: *const crate::fs::inode::Inode = core::ptr::null();
 
-    crate::dfx::fsw::pc_add(&crate::dfx::fsw::WALK_PRE_NS, pc_pre);
-    let pc_loop = crate::dfx::fsw::pc_now();
+    crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_PRE_NS, pc_pre);
+    let pc_loop = crate::debug::fsw::pc_now();
 
     for (ci, component) in components.iter().enumerate() {
         // pathcost: one count per walked component (divisor for A-D).
         if pc_loop != 0 {
-            crate::dfx::fsw::WALK_COMP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            crate::debug::fsw::WALK_COMP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         // NAME_MAX check (review 5.5): components longer than 255 bytes can
         // never exist on any of our filesystems — fail with ENAMETOOLONG
@@ -2896,7 +2736,13 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // SAFETY: current_raw is protected by the claim (see the dentry
         // reader-bank protocol); it is non-null (set from a live Arc or
         // a memo-slot hit the same protocol validates).
-        let cur_d: &Dentry = unsafe { &*current_raw };
+        // (INV-VFS-WALK-1: the path-walk's raw-position family — every
+        // &Dentry/&Inode deref in this walk (current_raw, child_raw,
+        // ino_ptr, the memo-slot hits) holds a WalkClaim that blocks
+        // the retirement drain, or is refreshed from a live owned Arc;
+        // the *_arc_from_raw adopts ride INV-DENTRY-ADOPT-1. All walk
+        // rows in this file ride this contract.)
+        let cur_d: &Dentry = crate::fs::edges::raw_ref(current_raw);
 
         // ENOTDIR (Linux link_path_walk): `current` must be a directory to
         // walk INTO the next component — a regular file / FIFO / device in
@@ -2908,13 +2754,13 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // removes the per-component get_inode lock pair; (gap-fs lane)
         // the first fetch of a position goes through the lock-free inode
         // pointer mirror instead.
-        let pc_a = crate::dfx::fsw::pc_now();
+        let pc_a = crate::debug::fsw::pc_now();
         if cur_inode_raw.is_null() {
             cur_inode_raw = cur_d.inode_ptr_walk(cl);
         }
         if !cur_inode_raw.is_null() {
             // SAFETY: carried under the claim (see above).
-            let cur_inode = unsafe { &*cur_inode_raw };
+            let cur_inode = crate::fs::edges::raw_ref(cur_inode_raw);
             if !cur_inode.mode.is_directory() {
                 return Err(errno::Errno::NotADirectory.as_neg_i32());
             }
@@ -2922,7 +2768,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                 return Err(errno::Errno::PermissionDenied.as_neg_i32());
             }
         }
-        crate::dfx::fsw::pc_add(&crate::dfx::fsw::WALK_A_NS, pc_a);
+        crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_A_NS, pc_a);
 
         // Skip "." — current directory
         if *component == "." {
@@ -2970,7 +2816,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // = version check + per-slot seqlock pair + one name compare —
         // no lock pair, no Arc traffic; miss falls to the locked map
         // lookup and refills the memo for the next walk.
-        let pc_b = crate::dfx::fsw::pc_now();
+        let pc_b = crate::debug::fsw::pc_now();
         let mut found: Option<*const Dentry> = cur_d.lookup_child_walk(cl, component);
         // (21st successor) STALE negative memo normalization: the parent
         // mutated since the memo was inserted (its mut_gen moved past the
@@ -2987,25 +2833,25 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // as 87c51458; negstorm 8w+16w rc=0, 568,699 stale hits clean.)
         if let Some(p) = found {
             // SAFETY: p is protected by the claim (memo/map-held).
-            if (unsafe { &*p }).is_negative() && crate::dfx::fsw::negmemo_on() {
+            if (crate::fs::edges::raw_ref(p)).is_negative() && crate::debug::fsw::negmemo_on() {
                 // The stamp lives on the parent's INODE (shared across
                 // bind-mount aliases) — carried here in cur_inode_raw.
                 let parent_gen = if !cur_inode_raw.is_null() {
                     // SAFETY: carried under the claim (see above).
-                    unsafe { &*cur_inode_raw }.dir_mut_gen_load()
+                    crate::fs::edges::raw_ref(cur_inode_raw).dir_mut_gen_load()
                 } else {
                     match cur_d.get_inode_fast() {
                         Some(i) => i.dir_mut_gen_load(),
                         None => 0,
                     }
                 };
-                if (unsafe { &*p }).neg_gen_load() != parent_gen {
+                if (crate::fs::edges::raw_ref(p)).neg_gen_load() != parent_gen {
                     // STALE memo: the parent mutated since the memo was
                     // inserted (through this dentry OR any bind alias).
                     // Detach and re-resolve from the filesystem — the
                     // reference kernel drops negative dentries on every
                     // parent mutation; ours refreshes lazily here.
-                    crate::dfx::fsw::note_negstale();
+                    crate::debug::fsw::note_negstale();
                     cur_d.remove_child(component);
                     found = None;
                 }
@@ -3032,7 +2878,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // Non-procfs walks pay exactly one fs_id compare here.
         if let Some(p) = found {
             // SAFETY: p is protected by the claim (memo/map-held).
-            let child = unsafe { &*p };
+            let child = crate::fs::edges::raw_ref(p);
             if !child.is_negative() {
                 // SAFETY: raw mirror read under the walk claim (same
                 // contract as inode_ptr_walk's callers below); the claim
@@ -3040,7 +2886,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                 let ino_ptr = child.inode_ptr_walk(cl);
                 if !ino_ptr.is_null() {
                     // SAFETY: non-null and claim-protected (see above).
-                    let inode = unsafe { &*ino_ptr };
+                    let inode = crate::fs::edges::raw_ref(ino_ptr);
                     if inode.fs_id == crate::fs::inode::FS_ID_PROCFS
                         && inode.private_data.is_none()
                         && inode.ino < 10000
@@ -3059,18 +2905,18 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                 // Not in dentry cache — ask the filesystem to look it up.
                 // (gap-fs lane) this arm can sleep (fs lookup / iget):
                 // materialize the owned position Arc, drop the claim.
-                crate::dfx::fsw::pc_add(&crate::dfx::fsw::WALK_B_NS, pc_b);
+                crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_B_NS, pc_b);
                 cur_inode_raw = core::ptr::null();
                 current = Some(match current.take() {
                     Some(a) => a,
                     // SAFETY: current_raw is protected by the claim held
                     // by `claim` (still alive — dropped below, AFTER this
                     // strong-count increment).
-                    None => unsafe { crate::fs::dentry::dentry_arc_from_raw(current_raw) },
+                    None => crate::fs::dentry::dentry_arc_from_raw(current_raw),
                 });
                 drop(claim.take());
-                let pc_m = crate::dfx::fsw::pc_now();
-                crate::dfx::fsw::note_walk_miss();
+                let pc_m = crate::debug::fsw::pc_now();
+                crate::debug::fsw::note_walk_miss();
                 let cur_now = current.as_ref().unwrap();
                 let dir_inode = match cur_now.get_inode() {
                     Some(i) => i,
@@ -3125,12 +2971,12 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                                     // negmemo off this stays the pure re-scan
                                     // it always was.
                                     if e == errno::Errno::NoSuchFileOrDirectory {
-                                        crate::dfx::fsw::note_walk_miss_enoent();
+                                        crate::debug::fsw::note_walk_miss_enoent();
                                         // ext4-only gate: ops.lookup IS
                                         // ext4_lookup's fn pointer for ext4
                                         // directories (dynamic filesystems
                                         // never memo).
-                                        if crate::dfx::fsw::negmemo_on()
+                                        if crate::debug::fsw::negmemo_on()
                                             && ops.lookup == Some(crate::fs::ext4::ext4_lookup)
                                         {
                                             let pgen = dir_inode.dir_mut_gen_load();
@@ -3214,20 +3060,20 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                         }
                         current = Some(landed);
                     }
-                    crate::dfx::fsw::pc_add(&crate::dfx::fsw::WALK_MISSCOST_NS, pc_m);
+                    crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_MISSCOST_NS, pc_m);
                     continue;
                 }
             }
         };
 
         // ---- dcache hit ----
-        crate::dfx::fsw::pc_add(&crate::dfx::fsw::WALK_B_NS, pc_b);
+        crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_B_NS, pc_b);
         // SAFETY: child_raw came from lookup_child_walk under the claim
         // (memo slot or the child map — the claim pins its lifetime).
-        let c: &Dentry = unsafe { &*child_raw };
+        let c: &Dentry = crate::fs::edges::raw_ref(child_raw);
         // Negative dentry — file known not to exist
         if c.is_negative() {
-            crate::dfx::fsw::note_neghit();
+            crate::debug::fsw::note_neghit();
             if sbx_tracing {
                 sbx_trace(
                     "walk",
@@ -3279,13 +3125,13 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // lock pair + Arc churn on EVERY hit of EVERY walk).
         // (gap-fs lane) the cached inode is a raw pointer through
         // the mirror; only an identity change pays the Arc swap.
-        let pc_c = crate::dfx::fsw::pc_now();
+        let pc_c = crate::debug::fsw::pc_now();
         let mut inode_raw: *const crate::fs::inode::Inode = c.inode_ptr_walk(cl);
         let gen_now = crate::fs::inode::icache_regen();
         if c.get_inode_gen() != gen_now {
             if !inode_raw.is_null() {
                 // SAFETY: read under the claim.
-                let cached = unsafe { &*inode_raw };
+                let cached = crate::fs::edges::raw_ref(inode_raw);
                 if let Some(fresh) = crate::fs::inode::icache_lookup(cached.ino, cached.fs_id) {
                     if Arc::as_ptr(&fresh) as *const crate::fs::inode::Inode != inode_raw {
                         c.set_inode(alloc::sync::Arc::clone(&fresh));
@@ -3297,8 +3143,8 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
             // later change bumps the generation again.
             c.set_inode_gen(crate::fs::inode::icache_regen());
         }
-        crate::dfx::fsw::pc_add(&crate::dfx::fsw::WALK_C_NS, pc_c);
-        crate::dfx::fsw::note_walk_hit();
+        crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_C_NS, pc_c);
+        crate::debug::fsw::note_walk_hit();
 
         // Follow mount point at child, then follow symlink
         // (perf-path lane) has_mount() keeps the common no-mountpoint
@@ -3307,14 +3153,14 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         // (gap-fs lane) the no-hop advance is a RAW pointer move — no
         // Arc clone, no refcount traffic; the mount-hop arm materializes
         // (rare).
-        let pc_d = crate::dfx::fsw::pc_now();
+        let pc_d = crate::debug::fsw::pc_now();
         let hopped = c.has_mount();
         if hopped {
             crossed += 1;
         }
         if hopped {
             // SAFETY: child_raw protected by the claim (see above).
-            let child_arc = unsafe { crate::fs::dentry::dentry_arc_from_raw(child_raw) };
+            let child_arc = crate::fs::dentry::dentry_arc_from_raw(child_raw);
             let landed = follow_mount(child_arc);
             current_raw = Arc::as_ptr(&landed);
             current = Some(landed);
@@ -3331,7 +3177,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
                 "{}{}={} ",
                 component,
                 if hopped { "*" } else { "" },
-                unsafe { &*current_raw }.get_name()
+                crate::fs::edges::raw_ref(current_raw).get_name()
             ));
         }
         // If LOOKUP_NOFOLLOW and this is the last component, skip symlink resolution
@@ -3341,18 +3187,18 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
         let is_last = ci == components.len() - 1;
         let is_symlink = !hopped
             && !inode_raw.is_null()
-            && (unsafe { &*inode_raw }).mode.is_symlink();
+            && crate::fs::edges::raw_ref(inode_raw).mode.is_symlink();
         if is_last && (flags & LOOKUP_NOFOLLOW) != 0 {
             // Don't follow symlink on the final component
         } else if is_symlink {
             // SAFETY: inode_raw protected by the claim.
             let inode_arc =
-                unsafe { crate::fs::dentry::inode_arc_from_raw(inode_raw) };
+                crate::fs::dentry::inode_arc_from_raw(inode_raw);
             let d_arc = match current.take() {
                 Some(a) if Arc::as_ptr(&a) == current_raw => a,
                 // SAFETY: current_raw protected by the claim (still held —
                 // dropped below, after this increment).
-                _ => unsafe { crate::fs::dentry::dentry_arc_from_raw(current_raw) },
+                _ => crate::fs::dentry::dentry_arc_from_raw(current_raw),
             };
             cur_inode_raw = core::ptr::null();
             drop(claim.take());
@@ -3366,10 +3212,10 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
             // refreshes current_raw from the owned Arc.)
             let _ = pre_ptr;
         }
-        crate::dfx::fsw::pc_add(&crate::dfx::fsw::WALK_D_NS, pc_d);
+        crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_D_NS, pc_d);
     }
-    crate::dfx::fsw::pc_add(&crate::dfx::fsw::WALK_LOOP_NS, pc_loop);
-    let pc_tail = crate::dfx::fsw::pc_now();
+    crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_LOOP_NS, pc_loop);
+    let pc_tail = crate::debug::fsw::pc_now();
 
     // (gap-fs lane) An arm may have dropped the claim on the final
     // component (symlink follow); re-acquire for the tail reads.
@@ -3381,7 +3227,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     }
     let cl = claim.as_ref().unwrap();
     // SAFETY: protected by the claim (see the protocol).
-    let dentry_d: &Dentry = unsafe { &*current_raw };
+    let dentry_d: &Dentry = crate::fs::edges::raw_ref(current_raw);
 
     // Build VfsPath from final dentry — materialize BOTH owned Arcs
     // while the claim is held (the strong-count increments must not
@@ -3405,12 +3251,12 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
             return Err(errno::Errno::NoSuchFileOrDirectory.as_neg_i32());
         }
         // SAFETY: protected by the claim.
-        unsafe { crate::fs::dentry::inode_arc_from_raw(p) }
+        crate::fs::dentry::inode_arc_from_raw(p)
     };
     let dentry: Arc<Dentry> = match current.take() {
         Some(a) if Arc::as_ptr(&a) == current_raw => a,
         // SAFETY: protected by the claim.
-        _ => unsafe { crate::fs::dentry::dentry_arc_from_raw(current_raw) },
+        _ => crate::fs::dentry::dentry_arc_from_raw(current_raw),
     };
     drop(claim.take());
 
@@ -3423,7 +3269,7 @@ pub fn path_lookup(pathname: &str, flags: u32) -> Result<VfsPath, i32> {
     {
         return Err(errno::Errno::NotADirectory.as_neg_i32());
     }
-    crate::dfx::fsw::pc_add(&crate::dfx::fsw::WALK_TAIL_NS, pc_tail);
+    crate::debug::fsw::pc_add(&crate::debug::fsw::WALK_TAIL_NS, pc_tail);
 
     Ok(VfsPath {
         dentry: Some(dentry),
@@ -4012,7 +3858,20 @@ pub fn vfs_mkdir(pathname: &str, mode: u32) -> Result<(), i32> {
 
     // Call mkdir through inode_operations (INV-VFSOPS-1 dispatcher; the
     // unsupported errno below is the original fn-None branch — EROFS).
-    let inode_mode = InodeMode::new(InodeMode::S_IFDIR | (mode & 0o7777));
+    //
+    // Linux vfs_prepare_mode for a directory (vfs_mkdir: mask_perms
+    // S_IRWXUGO | S_ISVTX, type 0): mode_strip_sgid leaves a directory's
+    // mode alone, then mode_strip_umask ANDs out the calling task's umask
+    // (no Rux filesystem carries POSIX ACLs, so the strip is never
+    // deferred to the filesystem). File creation always took this step
+    // (prepare_create_mode); mkdir did not, so `mkdir(p, 0777)` under
+    // umask 022 came out 0777 — systemd's /run/user landed world-writable
+    // (ub2404).
+    let umask = match crate::sched::current() {
+        Some(task) => task.get_umask(),
+        None => 0o022,
+    };
+    let inode_mode = InodeMode::new(InodeMode::S_IFDIR | ((mode & 0o7777) & !umask));
     let new_inode = match ops.call_mkdir(
         parent_inode.as_ref(),
         name.as_bytes(),
@@ -4940,14 +4799,31 @@ pub fn vfs_chmod(pathname: &str, mode: u32) -> Result<(), i32> {
     let inode = vpath.inode.as_ref()
         .ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
 
-    // Permission check: root or owner
+    // Linux chmod_common → notify_change → setattr_prepare (fs/attr.c):
+    // "Make sure a caller can chmod" is inode_owner_or_capable()
+    // (fs/inode.c) — the caller's fsuid IS the inode owner, or the caller
+    // holds CAP_FOWNER. There is no uid-0 arm: root passes because it
+    // carries the capability.
+    //
+    // The old rule (euid == 0 || euid == owner) had no capability arm.
+    // A service running as a dedicated user with CAP_CHOWN + CAP_FOWNER —
+    // OH's ueventd (uid ueventd; caps DAC_OVERRIDE MKNOD CHOWN FOWNER
+    // SETGID) — creates a node it owns, chowns it to root (CAP_CHOWN,
+    // accepted by vfs_chown), is then no longer the owner, and every
+    // chmod on its nodes failed EPERM: 37 nodes per boot including
+    // /dev/dri/card0 and /dev/dri/renderD128 (ueventd.config: 0666 0
+    // 1003), which stayed owner-only so render_service could not open the
+    // GPU (black screen, 2026-12-02). The reference kernel runs the same
+    // ueventd with zero such warnings.
     let cred = if let Some(task) = crate::sched::current() {
         task.cred().clone()
     } else {
         crate::process::task::Cred::new_init()
     };
     let inode_uid = inode.uid.load(Ordering::Relaxed);
-    if cred.euid != 0 && cred.euid != inode_uid {
+    if cred.fsuid != inode_uid
+        && !crate::security::has_capability(&cred, crate::security::CAP_FOWNER)
+    {
         return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
     }
 
@@ -4955,15 +4831,15 @@ pub fn vfs_chmod(pathname: &str, mode: u32) -> Result<(), i32> {
     // (S_IALLUGO = 0o7777) are honored — type bits in the request are
     // ignored, not rejected (LTP chmod05 passes S_IFDIR|mode).
     let mode = mode & 0o7777;
-    // notify_change: an unprivileged caller that is not in the file's group
-    // loses S_ISGID on chmod (setgid dirs/ executables must not survive a
-    // downgrade by a non-owner). Root (CAP_FSETID) keeps it.
+    // notify_change "Also check the setgid bit!" — in_group_or_capable():
+    // a caller that is not in the file's group (fsgid or supplementary)
+    // and does not hold CAP_FSETID loses S_ISGID on chmod (setgid dirs /
+    // executables must not survive a downgrade by a non-member).
     let inode_gid = inode.gid.load(Ordering::Relaxed);
-    let mode = if mode & 0o2000 != 0
-        && cred.euid != 0
-        && cred.egid != inode_gid
-        && !cred.groups.contains(&inode_gid)
-    {
+    let in_group = cred.fsgid == inode_gid || cred.groups.contains(&inode_gid);
+    let keeps_sgid = in_group
+        || crate::security::has_capability(&cred, crate::security::CAP_FSETID);
+    let mode = if mode & 0o2000 != 0 && !keeps_sgid {
         mode & !0o2000
     } else {
         mode
@@ -5430,9 +5306,8 @@ pub fn file_open_tmpfile(dirpath: &str, flags: u32, mode: u32) -> Result<usize, 
     // close the descriptor and surface the error instead.
     if let Err(e) = vfs_unlink(&full) {
         // SAFETY: fd was just installed in the current task's table.
-        unsafe {
-            let _ = crate::fs::close_file_fd(fd);
-        }
+                    let _ = crate::fs::close_file_fd(fd);
+        
         return Err(e);
     }
     Ok(fd)
@@ -5441,6 +5316,20 @@ pub fn file_open_tmpfile(dirpath: &str, flags: u32, mode: u32) -> Result<usize, 
 pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
     // (unsafe-slim r3) the body runs without an unsafe context: every fs
     // callback goes through the INV-VFSOPS-1 dispatchers.
+    // rux:openpath stage timing (the lat_fs open(O_CREAT) campaign):
+    // cumulative ns since entry at each stage gate.
+    // The openpath stage traces are debug instrumentation (armed only
+    // via trace_event=openpath), but the arguments evaluate at the CALL
+    // SITE — each stage burned a read_time (lfence + the global
+    // TSC-ratchet cacheline lock) per open even with the event off, five
+    // clock reads per open(2) on the create hot path. Gate the whole
+    // family on one armed probe: no clock reads when unarmed.
+    let openpath_on = crate::trace::EVENT_OPENPATH.armed();
+    let op_t0 = if openpath_on {
+        crate::drivers::timer::read_time()
+    } else {
+        0
+    };
     {
         let o_creat = (flags & FileFlags::O_CREAT) != 0;
         let o_excl = (flags & FileFlags::O_EXCL) != 0;
@@ -5517,12 +5406,26 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
         // (Linux handle_truncate runs only when the open did NOT create
         // the file — a fresh O_CREAT inode starts empty and stays silent).
         let mut existed_before_trunc = false;
+        if openpath_on {
+            crate::trace::trace_openpath(
+                0,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
         let (inode, opened_dentry) = match path_lookup(filename, lookup_flags) {
             Ok(vpath) => {
                 if o_excl && o_creat {
                     return Err(errno::Errno::FileExists.as_neg_i32());
                 }
                 let inode = vpath.inode.ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
+                if openpath_on {
+                    crate::trace::trace_openpath(
+                        1,
+                        if o_creat { 1 } else { 0 },
+                        (crate::drivers::timer::read_time() - op_t0) / 10,
+                    );
+                }
                 // Deferred mount-ro gate (see the header comment): a
                 // write-intent open of an EXISTING file fails EROFS on a
                 // read-only mount ONLY for regular files (the LTP
@@ -5659,6 +5562,13 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
                     inherit_setgid_dir_gid(&parent_inode, &new_inode);
                     vfs_dir_epoch_bump();
                     parent_inode.dir_mut_gen_bump();
+                    if openpath_on {
+                        crate::trace::trace_openpath(
+                            2,
+                            1,
+                            (crate::drivers::timer::read_time() - op_t0) / 10,
+                        );
+                    }
                     new_inode
                 };
                 // Cache new dentry (replace stale/negative dentry)
@@ -5685,6 +5595,14 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             }
             Err(e) => return Err(e),
         };
+        if openpath_on {
+            crate::trace::trace_openpath(
+                4,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
+
 
         // Directory -> redirect to opendir
         if inode.mode.is_directory() {
@@ -5721,11 +5639,19 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             use crate::fs::permission::{inode_permission, MAY_READ, MAY_WRITE};
             let accmode = flags & FileFlags::O_ACCMODE;
             let mut mask = 0;
-            if accmode == FileFlags::O_RDONLY || accmode == FileFlags::O_RDWR {
-                mask |= MAY_READ;
-            }
-            if accmode == FileFlags::O_WRONLY || accmode == FileFlags::O_RDWR || o_trunc {
-                mask |= MAY_WRITE;
+            // build_open_flags (fs/open.c): an O_PATH request carries no
+            // access mode — the descriptor names the path, it neither reads
+            // nor writes. procfs's 0200 nodes (/proc/sysrq-trigger) are
+            // therefore openable O_PATH by anyone who may search the
+            // directory; systemd's ProtectKernelTunables table does exactly
+            // that before binding each node read-only.
+            if flags & FileFlags::O_PATH == 0 {
+                if accmode == FileFlags::O_RDONLY || accmode == FileFlags::O_RDWR {
+                    mask |= MAY_READ;
+                }
+                if accmode == FileFlags::O_WRONLY || accmode == FileFlags::O_RDWR || o_trunc {
+                    mask |= MAY_WRITE;
+                }
             }
             if mask != 0 && !inode_permission(&inode, mask) {
                 return Err(errno::Errno::PermissionDenied.as_neg_i32());
@@ -5748,7 +5674,7 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
         // before breaking the lease by force (LTP fcntl33). Write leases
         // conflict with ANY open; read leases with write-mode opens.
         // Directories never carry leases (set_lease rejects them).
-        if inode.mode.is_regular_file() {
+        if inode.mode.is_regular_file() && flags & FileFlags::O_PATH == 0 {
             let writer = flags & FileFlags::O_ACCMODE != FileFlags::O_RDONLY;
             crate::fs::locks::break_lease(&inode, writer)
             .map_err(|e| e.as_neg_i32())?;
@@ -5769,6 +5695,26 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             {
                 return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
             }
+        }
+
+        // do_dentry_open (fs/open.c): an O_PATH descriptor carries the
+        // path and nothing else — no ->open callback, no file ops, no
+        // lease break, and a FIFO is not opened for flow control. procfs's
+        // open callback refused every non-write open of the 0200 node
+        // /proc/sysrq-trigger, and systemd's ProtectKernelTunables= opens
+        // exactly that O_PATH to bind it read-only: each such service's
+        // sandbox child died with 226/NAMESPACE (accounts-daemon,
+        // systemd-timesyncd, systemd-resolved on Ubuntu 24.04).
+        if flags & FileFlags::O_PATH != 0 {
+            let file = Arc::new(File::new(FileFlags::new(flags)));
+            file.set_inode(Arc::clone(&inode));
+            if let Some(d) = opened_dentry.clone() {
+                file.set_dentry(d);
+            }
+            return match get_file_fd_install(Arc::clone(&file)) {
+                Some(fd) => Ok(fd),
+                None => Err(errno::Errno::TooManyOpenFiles.as_neg_i32()),
+            };
         }
 
         // FIFO (P1 mknod/mkfifo): named-pipe open semantics — a blocking
@@ -5802,6 +5748,13 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             file.set_dentry(d);
         }
 
+        if openpath_on {
+            crate::trace::trace_openpath(
+                5,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
         // Get FileOps from inode callback (INV-VFSOPS-1 dispatchers;
         // absent ops map to no-op, matching the original None branches).
         if let Some(ops) = inode.ops {
@@ -5830,6 +5783,13 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             trunc_modified = existed_before_trunc;
         }
 
+        if openpath_on {
+            crate::trace::trace_openpath(
+                6,
+                if (flags & FileFlags::O_CREAT) != 0 { 1 } else { 0 },
+                (crate::drivers::timer::read_time() - op_t0) / 10,
+            );
+        }
         match get_file_fd_install(Arc::clone(&file)) {
             Some(fd) => {
                 // inotify: successful open → IN_OPEN (parent watches get
@@ -5838,6 +5798,13 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
                 crate::fs::inotify::notify_file(&file, ino::IN_OPEN);
                 if trunc_modified {
                     crate::fs::inotify::notify_file(&file, ino::IN_MODIFY);
+                }
+                if openpath_on {
+                    crate::trace::trace_openpath(
+                        3,
+                        u64::from((flags & FileFlags::O_CREAT) != 0),
+                        (crate::drivers::timer::read_time() - op_t0) / 10,
+                    );
                 }
                 Ok(fd)
             }
@@ -5924,6 +5891,15 @@ pub fn file_read(fd: usize, buf: &mut [u8], count: usize) -> Result<usize, i32> 
     // (unsafe-slim r3) slice-typed dispatch (File::read_slice).
     match get_file_fd(fd) {
         Some(file) => {
+            // Mode-bit gate (reference fmode READ check): a descriptor
+            // opened write-only must not serve reads — read(2) answers
+            // EBADF (LTP read02 family; the kselftest divergence pin
+            // 2026-11-30 saw the read served).
+            if file.flags().bits() & crate::fs::file::FileFlags::O_ACCMODE
+                == crate::fs::file::FileFlags::O_WRONLY
+            {
+                return Err(errno::Errno::BadFileNumber.as_neg_i32());
+            }
             let read_count = count.min(buf.len());
             let result = file.read_slice(&mut buf[..read_count]);
             if result < 0 {
@@ -5951,6 +5927,14 @@ pub fn file_write(fd: usize, buf: &[u8], count: usize) -> Result<usize, i32> {
     // (unsafe-slim r3) slice-typed dispatch (File::write_slice).
     match get_file_fd(fd) {
         Some(file) => {
+            // Mode-bit gate (reference fmode WRITE check): a descriptor
+            // opened read-only must not serve writes — write(2) answers
+            // EBADF.
+            if file.flags().bits() & crate::fs::file::FileFlags::O_ACCMODE
+                == crate::fs::file::FileFlags::O_RDONLY
+            {
+                return Err(errno::Errno::BadFileNumber.as_neg_i32());
+            }
             let write_count = count.min(buf.len());
             let result = file.write_slice(&buf[..write_count]);
             if result < 0 {
@@ -6035,24 +6019,21 @@ pub fn stat_file_by_path_with_flags(path: &str, stat: &mut Stat, flags: u32) -> 
     let inode = vpath.inode.as_ref()
         .ok_or(errno::Errno::NoSuchFileOrDirectory.as_neg_i32())?;
 
-    if let Some(ops) = inode.ops.as_ref() {
-        // INV-VFSOPS-1 dispatcher; unsupported = EINVAL (the original
-        // fn-None fall-through result below).
-        let result = ops.call_getattr(
-            inode.as_ref(),
-            stat,
-            errno::Errno::InvalidArgument.as_neg_i32(),
-        );
-        if result == 0 {
-            // st_dev: the instance's anonymous device (Linux
-            // s_dev) — same stamp as vfs_stat.
-            stat.st_dev = crate::fs::inode::stat_dev_user(inode.fs_id);
-            return Ok(());
-        } else {
-            return Err(result);
-        }
+    // vfs_getattr_nosec(): a filesystem without a getattr operation
+    // gets the generic fill from the inode (generic_fillattr), it does
+    // not fail. The EINVAL here made every stat/statx of an inode whose
+    // ops leave getattr unset fail — /proc/<pid>/fd (PROCFS_DIR_OPS)
+    // answered EINVAL to `ls`/`stat`/`statx` while its readdir worked
+    // (x86 Ubuntu 24.04, 2026-12-03). Same path as vfs_stat (fstat).
+    let result = inode.op_getattr(stat);
+    if result == 0 {
+        // st_dev: the instance's anonymous device (Linux s_dev) —
+        // same stamp as vfs_stat.
+        stat.st_dev = crate::fs::inode::stat_dev_user(inode.fs_id);
+        Ok(())
+    } else {
+        Err(result)
     }
-    Err(errno::Errno::InvalidArgument.as_neg_i32())
 }
 
 /// fcntl command constants
@@ -6327,13 +6308,7 @@ pub fn file_fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i32> {
                     return Err(errno::Errno::BadAddress.as_neg_i32());
                 }
                 let mut fl = [0u8; 32];
-                if unsafe {
-                    crate::arch::uaccess::copy_from_user(
-                        fl.as_mut_ptr(),
-                        arg as *const u8,
-                        32,
-                    )
-                } > 0
+                if crate::arch::uaccess_safe::copy_in_t(&mut fl, arg) > 0
                 {
                     return Err(errno::Errno::BadAddress.as_neg_i32());
                 }
@@ -6401,13 +6376,7 @@ pub fn file_fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i32> {
                     }
                     out
                 };
-                if unsafe {
-                    crate::arch::uaccess::copy_to_user(
-                        arg as *mut u8,
-                        out.as_ptr(),
-                        32,
-                    )
-                } > 0
+                if crate::arch::uaccess_safe::copy_out(arg, &out[..32]) > 0
                 {
                     return Err(errno::Errno::BadAddress.as_neg_i32());
                 }
@@ -6427,13 +6396,7 @@ pub fn file_fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i32> {
                     return Err(errno::Errno::BadAddress.as_neg_i32());
                 }
                 let mut fl = [0u8; 32];
-                if unsafe {
-                    crate::arch::uaccess::copy_from_user(
-                        fl.as_mut_ptr(),
-                        arg as *const u8,
-                        32,
-                    )
-                } > 0
+                if crate::arch::uaccess_safe::copy_in_t(&mut fl, arg) > 0
                 {
                     return Err(errno::Errno::BadAddress.as_neg_i32());
                 }
@@ -6530,8 +6493,8 @@ pub fn file_fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i32> {
                         Some(gid) => {
                             let pgid = gid as u32;
                             let found = core::cell::Cell::new(false);
-                            crate::process::pid_hash::pid_hash_for_each_task(|task| unsafe {
-                                if (*task).pgid() == pgid {
+                            crate::process::pid_hash::pid_hash_for_each_task(|task| {
+                                if task.pgid() == pgid {
                                     found.set(true);
                                 }
                             });
@@ -6616,13 +6579,7 @@ pub fn file_fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i32> {
                     return Err(errno::Errno::BadAddress.as_neg_i32());
                 }
                 let mut buf = [0u8; 8];
-                if unsafe {
-                    crate::arch::uaccess::copy_from_user(
-                        buf.as_mut_ptr(),
-                        arg as *const u8,
-                        8,
-                    )
-                } > 0
+                if crate::arch::uaccess_safe::copy_in_t(&mut buf, arg) > 0
                 {
                     return Err(errno::Errno::BadAddress.as_neg_i32());
                 }
@@ -6664,8 +6621,8 @@ pub fn file_fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i32> {
                 let exists = match resolved {
                     Some(gid) if kind == 2 => {
                         let found = core::cell::Cell::new(false);
-                        crate::process::pid_hash::pid_hash_for_each_task(|task| unsafe {
-                            if (*task).pgid() == gid as u32 {
+                        crate::process::pid_hash::pid_hash_for_each_task(|task| {
+                            if task.pgid() == gid as u32 {
                                 found.set(true);
                             }
                         });
@@ -6713,13 +6670,7 @@ pub fn file_fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i32> {
                 let mut buf = [0u8; 8];
                 buf[0..4].copy_from_slice(&otype.to_le_bytes());
                 buf[4..8].copy_from_slice(&opid.to_le_bytes());
-                if unsafe {
-                    crate::arch::uaccess::copy_to_user(
-                        arg as *mut u8,
-                        buf.as_ptr(),
-                        8,
-                    )
-                } > 0
+                if crate::arch::uaccess_safe::copy_out(arg, &buf[..8]) > 0
                 {
                     return Err(errno::Errno::BadAddress.as_neg_i32());
                 }
@@ -7147,7 +7098,6 @@ pub fn file_getdents64(fd: usize, buf: &mut [u8], count: usize) -> Result<usize,
 /// In-memory file content (stored in File's private_data)
 struct MemFileContent {
     data: alloc::vec::Vec<u8>,
-    offset: usize,
     /// Dynamic-content hook (the procfs mount tables): regenerate
     /// `data` when the file is rewound — Linux seq_file semantics, where
     /// lseek(0) restarts the iterator and a re-read shows CURRENT state
@@ -7165,22 +7115,22 @@ struct MemFileContent {
 fn mem_file_content(file: &File) -> Option<&MemFileContent> {
     // SAFETY: INV-MEMFILE-1 — the pointer, when present, is a live
     // Box<MemFileContent> owned by this File; shared read here.
-    let ptr = unsafe { *file.private_data.get() }?;
-    Some(unsafe { &*(ptr as *const MemFileContent) })
+    let ptr = crate::fs::edges::file_privdata_cell_read(file)?;
+    Some(crate::fs::edges::raw_ref(ptr as *const MemFileContent))
 }
 
 fn mem_file_content_mut(file: &File) -> Option<&mut MemFileContent> {
     // SAFETY: INV-MEMFILE-1 — sole mutable reach; mem-file ops are the
     // only private_data users for this File.
-    let ptr = unsafe { *file.private_data.get() }?;
-    Some(unsafe { &mut *(ptr as *mut MemFileContent) })
+    let ptr = crate::fs::edges::file_privdata_cell_read(file)?;
+    Some(crate::fs::edges::raw_mut(ptr as *mut MemFileContent))
 }
 
 /// Take the owned Box back (close path — frees the content).
 fn mem_file_take_owned(file: &File) -> Option<alloc::boxed::Box<MemFileContent>> {
     // SAFETY: INV-MEMFILE-1 — take() hands the unique ownership to us.
-    let ptr = unsafe { &mut *file.private_data.get() }.take()?;
-    Some(unsafe { alloc::boxed::Box::from_raw(ptr as *mut MemFileContent) })
+    let ptr = crate::fs::edges::file_privdata_ptr_take(file)?;
+    Some(crate::fs::edges::box_take(ptr as *mut MemFileContent))
 }
 
 /// Read operation for memory files
@@ -7280,7 +7230,7 @@ fn mem_file_close(file: &File) -> i32 {
 /// graphical boot, ub-gfx 2026-11-17). Reference: Linux seq_file poll
 /// unconditionally returns DEFAULT_POLLMASK.
 fn mem_file_poll(_file: &File, events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     let mut r = 0u16;
     if events & POLLIN != 0 {
         r |= POLLIN | POLLRDNORM;
@@ -7353,11 +7303,9 @@ pub fn vfs_fallocate(fd: usize, mode: i32, offset: u64, len: u64) -> Result<(), 
         // SAFETY: private_data holds an Arc<TmpfsNode> placed by
         // tmpfs_make_inode; ManuallyDrop borrows the strong count
         // without claiming it.
-        let node = core::mem::ManuallyDrop::new(unsafe {
-            alloc::sync::Arc::from_raw(
-                inode.private_data.unwrap() as *const crate::fs::tmpfs::TmpfsNode,
-            )
-        });
+        let node = core::mem::ManuallyDrop::new(crate::fs::edges::arc_take(
+            inode.private_data.unwrap() as *const crate::fs::tmpfs::TmpfsNode,
+        ));
         if mode & PUNCH_HOLE != 0 {
             if mode & KEEP_SIZE == 0 {
                 // Linux: PUNCH_HOLE without KEEP_SIZE is EINVAL.
@@ -7435,26 +7383,26 @@ pub fn vfs_fallocate(fd: usize, mode: i32, offset: u64, len: u64) -> Result<(), 
     {
         let keep_size = mode & crate::fs::ext4::FALLOC_FL_KEEP_SIZE != 0;
         let fs_ptr2 = fs_ptr as *const crate::fs::ext4::Ext4FileSystem;
-        // SAFETY: fs_ptr2 is the ext4 instance from inode.private_data.
-        if let Ok(fresh) = unsafe { (*fs_ptr2).read_inode(inode.ino as u32) } {
+        // fs_ptr2 is the ext4 instance from inode.private_data.
+        let fs_ref2 = crate::fs::edges::raw_ref(fs_ptr2);
+        if let Ok(fresh) = fs_ref2.read_inode(inode.ino as u32) {
             if !keep_size {
                 let live = inode.size.load(core::sync::atomic::Ordering::Acquire);
                 if fresh.size > live {
                     inode.size.store(fresh.size, core::sync::atomic::Ordering::Release);
                 }
             }
-            // SAFETY: inode.sb is the Box<Ext4Inode> cached at open.
+            // inode.sb is the Box<Ext4Inode> cached at open.
             if let Some(ptr) = inode.sb {
-                unsafe {
-                    let cached = &mut *(ptr as *mut crate::fs::ext4::inode::Ext4Inode);
-                    cached.block = fresh.block;
-                    if !keep_size && fresh.size > cached.size {
-                        cached.size = fresh.size;
-                    }
-                    cached.blocks = fresh.blocks;
-                    cached.mtime = fresh.mtime;
-                    cached.ctime = fresh.ctime;
+                let cached =
+                    crate::fs::edges::raw_mut(ptr as *mut crate::fs::ext4::inode::Ext4Inode);
+                cached.block = fresh.block;
+                if !keep_size && fresh.size > cached.size {
+                    cached.size = fresh.size;
                 }
+                cached.blocks = fresh.blocks;
+                cached.mtime = fresh.mtime;
+                cached.ctime = fresh.ctime;
             }
         }
     }
@@ -7561,7 +7509,7 @@ pub(crate) static PROCFS_DIR_OPS: INodeOps = INodeOps {
 /// Readdir callback for synthetic procfs directories.
 /// Reads PID from inode.private_data, calls procfs::pid::list_fds().
 // SAFETY: private_data stores a valid PID value; list_fds is a safe fallible function
-unsafe fn procfs_dir_readdir(inode: &Inode) -> Option<alloc::vec::Vec<VfsDirEntry>> {
+fn procfs_dir_readdir(inode: &Inode) -> Option<alloc::vec::Vec<VfsDirEntry>> {
     let pid = inode.private_data? as u64;
     let fds = crate::fs::procfs::pid::list_fds(pid);
 
@@ -7580,20 +7528,18 @@ unsafe fn procfs_dir_readdir(inode: &Inode) -> Option<alloc::vec::Vec<VfsDirEntr
 ///
 /// Creates a File backed by a synthetic Inode with readdir support.
 pub fn open_procfs_dir(pid: u64, flags: u32) -> Result<usize, i32> {
-    // SAFETY: PROCFS_DIR_OPS is a static INodeOps with well-defined callbacks; fd install is safe
-    unsafe {
-        let mut inode = Inode::new(
-            pid,
-            InodeMode::new(InodeMode::S_IFDIR | 0o555),
-        );
-        inode.ops = Some(&PROCFS_DIR_OPS);
-        inode.private_data = Some(pid as *mut u8);
+    // PROCFS_DIR_OPS is a static INodeOps with well-defined callbacks.
+    let mut inode = Inode::new(
+        pid,
+        InodeMode::new(InodeMode::S_IFDIR | 0o555),
+    );
+    inode.ops = Some(&PROCFS_DIR_OPS);
+    inode.private_data = Some(pid as *mut u8);
 
-        let file = alloc::sync::Arc::new(File::new(FileFlags::new(flags)));
-        *file.inode.get() = Some(alloc::sync::Arc::new(inode));
+    let file = alloc::sync::Arc::new(File::new(FileFlags::new(flags)));
+    crate::fs::edges::file_inode_install(&file, alloc::sync::Arc::new(inode));
 
-        get_file_fd_install(file).ok_or(errno::Errno::TooManyOpenFiles.as_neg_i32())
-    }
+    get_file_fd_install(file).ok_or(errno::Errno::TooManyOpenFiles.as_neg_i32())
 }
 
 /// Open a memory-backed file with given content, return fd
@@ -7610,13 +7556,14 @@ pub fn open_mem_file_regen(
     flags: u32,
     regen: Option<fn() -> alloc::vec::Vec<u8>>,
 ) -> Result<usize, i32> {
-    // SAFETY: MEM_FILE_OPS is a static FileOps; Box::into_raw ownership is transferred to File
-    unsafe {
+    // MEM_FILE_OPS is a static FileOps; set_ops/set_private_data are the
+    // safe installers (pre-publication writes — the File's own INV);
+    // Box::into_raw is safe Rust (pointer cast only).
+    {
         let file = Arc::new(File::new(FileFlags::new(flags)));
         file.set_ops(&MEM_FILE_OPS);
         let content = alloc::boxed::Box::new(MemFileContent {
             data,
-            offset: 0,
             regen,
         });
         file.set_private_data(alloc::boxed::Box::into_raw(content) as *mut u8);

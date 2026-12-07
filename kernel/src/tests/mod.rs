@@ -190,11 +190,47 @@ pub mod fs_pins;
 #[cfg(feature = "unit-test")]
 pub mod mm_sched_pins;
 #[cfg(feature = "unit-test")]
+pub mod percpu_pins;
+#[cfg(feature = "unit-test")]
+pub mod wait_preempt;
+#[cfg(feature = "unit-test")]
 pub mod net_hdrs;
 #[cfg(feature = "unit-test")]
 pub mod net_pins;
 #[cfg(feature = "unit-test")]
 pub mod procfs;
+#[cfg(feature = "unit-test")]
+pub mod procfs_all;
+#[cfg(feature = "unit-test")]
+pub mod kprobe_all;
+#[cfg(feature = "unit-test")]
+pub mod kernel_misc;
+#[cfg(feature = "unit-test")]
+pub mod vfs_edges;
+#[cfg(all(feature = "unit-test", feature = "riscv64"))]
+pub mod syscall_dispatch_probe;
+#[cfg(all(feature = "unit-test", feature = "riscv64"))]
+pub mod dispatch_probe2;
+#[cfg(feature = "unit-test")]
+pub mod futex_mach_drives;
+#[cfg(all(feature = "unit-test", feature = "riscv64"))]
+pub mod dispatch_probe3;
+#[cfg(all(feature = "unit-test", feature = "riscv64"))]
+pub mod dispatch_probe4;
+#[cfg(all(feature = "unit-test", feature = "riscv64"))]
+pub mod dispatch_probe5;
+#[cfg(feature = "unit-test")]
+pub mod jbd2_parse_drives;
+#[cfg(feature = "unit-test")]
+pub mod vma_vmops;
+#[cfg(feature = "unit-test")]
+pub mod mm_compaction_remap;
+#[cfg(all(feature = "unit-test", target_arch = "x86_64"))]
+pub mod segv_forensics_lock;
+#[cfg(feature = "unit-test")]
+pub mod pipe_signal_edges;
+#[cfg(feature = "unit-test")]
+pub mod page_cache_sched;
 #[cfg(all(feature = "unit-test", feature = "x86_64"))]
 pub mod pt_regs;
 #[cfg(feature = "unit-test")]
@@ -207,6 +243,8 @@ pub mod dev_t;
 pub mod checksum;
 #[cfg(feature = "unit-test")]
 pub mod errno_test;
+#[cfg(feature = "unit-test")]
+pub mod bpf;
 #[cfg(feature = "unit-test")]
 pub mod config_test;
 #[cfg(feature = "unit-test")]
@@ -245,9 +283,21 @@ pub mod file_buffer;
 pub mod mount_flags;
 #[cfg(feature = "unit-test")]
 pub mod percpu;
+
+#[cfg(target_arch = "x86_64")]
+pub mod p2_own_stack_switch;
 pub mod lockkey;
 #[cfg(feature = "unit-test")]
 pub mod sync_locks;
+/// Spinlock-deadlock last-gasp synthetic test (debug-dlspin lane, D-31).
+/// The module under test is compile-out class (debug-dlspin feature) of
+/// the release-gate consolidation; the test build carries the feature
+/// (scripts/test/run.sh test feature set), so the suite count is
+/// unchanged. A bare unit-test build without the feature skips the
+/// module.
+#[cfg(feature = "unit-test")]
+#[cfg(feature = "debug-dlspin")]
+pub mod dlspin;
 
 // ===== Process management =====
 #[cfg(feature = "unit-test")]
@@ -255,6 +305,10 @@ pub mod scheduler;
 #[cfg(feature = "unit-test")]
 pub mod process_tree;
 pub mod reparent_safety;
+#[cfg(feature = "unit-test")]
+pub mod cgroup_membership;
+#[cfg(feature = "unit-test")]
+pub mod timerfd_clockids;
 #[cfg(feature = "unit-test")]
 pub mod fork;
 #[cfg(feature = "unit-test")]
@@ -279,6 +333,7 @@ pub mod futex_test;
 pub mod smp;
 #[cfg(feature = "unit-test")]
 pub mod smp_schedule;
+pub mod rcu;
 #[cfg(feature = "unit-test")]
 pub mod preemptive_scheduler;
 pub mod fair_timeline;
@@ -295,6 +350,8 @@ pub mod fstat;
 #[cfg(feature = "unit-test")]
 pub mod fcntl;
 #[cfg(feature = "unit-test")]
+pub mod tty_input;
+#[cfg(feature = "unit-test")]
 pub mod mkdir_unlink;
 #[cfg(feature = "unit-test")]
 pub mod link;
@@ -304,6 +361,8 @@ pub mod pipe2;
 pub mod ext4_allocator;
 #[cfg(feature = "unit-test")]
 pub mod ext4_file_write;
+#[cfg(feature = "unit-test")]
+pub mod ext4_group_desc;
 
 // ===== IPC =====
 #[cfg(feature = "unit-test")]
@@ -359,9 +418,39 @@ pub mod initrd;
 #[cfg(feature = "unit-test")]
 pub mod tmpfs_mknod;
 
+// ===== devfs (devtmpfs) regular files: append mode and in-place writes =====
+#[cfg(feature = "unit-test")]
+pub mod devfs_append;
+
+// ===== ext4 directory inode time stamp and checksum seal =====
+#[cfg(feature = "unit-test")]
+pub mod ext4_dir_times;
+#[cfg(feature = "unit-test")]
+pub mod ext4_extent_walk;
+
+// ===== unix datagram sendto to an abstract address =====
+#[cfg(feature = "unit-test")]
+pub mod unix_abstract_dgram;
+
+// ===== writev(2) gather append =====
+#[cfg(feature = "unit-test")]
+pub mod gather_append;
+
+// ===== stub device readiness =====
+#[cfg(feature = "unit-test")]
+pub mod stub_devices;
+
+// ===== a datagram socket's peer close is not EOF =====
+#[cfg(feature = "unit-test")]
+pub mod unix_dgram_peer_close;
+
 // ===== getdents64 listing cache (F4 route-4) =====
 #[cfg(feature = "unit-test")]
 pub mod getdents_cache;
+
+// ===== hmdfs: the local device's view of a lower directory =====
+#[cfg(feature = "unit-test")]
+pub mod hmdfs;
 
 // ===== System call interface =====
 #[cfg(feature = "unit-test")]
@@ -376,7 +465,13 @@ pub mod syscall_memory;
 #[cfg(feature = "unit-test")]
 pub mod syscall_time;
 #[cfg(feature = "unit-test")]
+pub mod time_units;
+#[cfg(feature = "unit-test")]
 pub mod timer_wheel;
+#[cfg(feature = "unit-test")]
+pub mod timer_wheel_drives;
+#[cfg(feature = "unit-test")]
+pub mod blkdev_request;
 #[cfg(feature = "unit-test")]
 pub mod syscall_network;
 #[cfg(feature = "unit-test")]
@@ -385,6 +480,8 @@ pub mod syscall_sched;
 pub mod syscall_signal;
 #[cfg(feature = "unit-test")]
 pub mod syscall_misc;
+#[cfg(feature = "unit-test")]
+pub mod trace_filter;
 
 /// Install a fresh fdtable (with the UART console as fd 0) on the current
 /// boot task so fd-allocating syscall tests exercise the real fd path.
@@ -440,6 +537,12 @@ pub fn run_all_tests() {
     test_group_start("errno");
     errno_test::test_errno();
 
+    test_group_start("bpf");
+    bpf::test_bpf();
+
+    test_group_start("trace-filter");
+    trace_filter::test_trace_filter();
+
     test_group_start("config");
     config_test::test_config();
 
@@ -449,8 +552,16 @@ pub fn run_all_tests() {
     test_group_start("tmpfs-mknod");
     tmpfs_mknod::test_tmpfs_mknod();
 
+    // devfs regular files: O_APPEND lands at the end, an in-place write
+    // keeps the size.
+    devfs_append::test_devfs_append();
+
     // getdents64 listing cache (F4 route-4): stability + invalidation.
     getdents_cache::test_getdents_cache();
+
+    // hmdfs view layout, option parsing, statfs and a bind of a view
+    // (tests/hmdfs.rs).
+    hmdfs::test_hmdfs();
 
     // procfile! shape floors + conversion pins (leg-35 wiring: the
     // bare #[cfg(test)] forms never join the unit-test feature build,
@@ -460,6 +571,17 @@ pub fn run_all_tests() {
     // per-arch key table + /proc/[pid]/status shape and order. Formerly
     // in-module cpuinfo_file_tests/status_file_tests blocks.
     procfs::test_procfs();
+
+    // Whole-procfs renderer sweep (kernel/src/tests/procfs_all.rs): one
+    // kernel-side generate() per /proc file + the /proc/net tables +
+    // sysrq/sysctl render paths — the renderers that previously sat at
+    // 0% because no suite or userspace test ever opened their files.
+    procfs_all::test_procfs_all();
+
+    // ACTIVE instrumentation self-test (dbg-active lane): the kprobe/
+    // kretprobe breakpoint-step-rearm engines against a dedicated
+    // target function — hit, arg capture, re-arm, kretprobe relay.
+    kprobe_all::test_kprobe_all();
 
     // tmpfs group (kernel/src/tests/tmpfs.rs): page store, truncate
     // tails, dir ops, and the mount-option page budget. Formerly an
@@ -478,6 +600,8 @@ pub fn run_all_tests() {
     // DmaBlock/MmioRegion/safety_cast.
     test_group_start("safety primitives");
     safety_primitives::test_safety_primitives();
+    safety_primitives::test_safety_primitives_r4();
+    safety_primitives::test_probe_read_kernel();
 
     test_group_start("path");
     path::test_path();
@@ -510,6 +634,11 @@ pub fn run_all_tests() {
     test_group_start("percpu");
     percpu::test_percpu();
 
+    #[cfg(target_arch = "x86_64")]
+    test_group_start("p2_own_stack_switch");
+    #[cfg(target_arch = "x86_64")]
+    p2_own_stack_switch::test_p2_own_stack_switch();
+
     // Typed lock keys (§3 GRQ typed-key slice): the CanNestInside
     // mechanics + the GRQ claim pattern.
     test_group_start("lockkey");
@@ -519,6 +648,12 @@ pub fn run_all_tests() {
     // (the try_write fix) + RwSpinlock two-phase write mechanics.
     test_group_start("sync_locks");
     sync_locks::test_sync_locks();
+
+    // Spinlock-deadlock last-gasp (debug-dlspin lane, D-31): the
+    // synthetic 2-CPU wedge — the bundle must fire and name both sides
+    // (the serial log is the full evidence).
+    #[cfg(feature = "debug-dlspin")]
+    dlspin::test_dlspin();
 
     test_group_start("page_allocator");
     page_allocator::test_page_allocator();
@@ -549,6 +684,11 @@ pub fn run_all_tests() {
 
     test_group_start("reparent_safety");
     reparent_safety::test_reparent_safety();
+    // cgroup v2 membership hooks on a synthetic task (attach / migrate /
+    // fork-inherit / exit-leave): kernel/src/tests/cgroup_membership.rs.
+    cgroup_membership::test_cgroup_membership();
+    // timerfd_create clockid set (kernel/src/tests/timerfd_clockids.rs).
+    timerfd_clockids::test_timerfd_clockids();
 
     test_group_start("fork");
     fork::test_fork();
@@ -583,6 +723,9 @@ pub fn run_all_tests() {
     test_group_start("smp_schedule");
     smp_schedule::test_smp_schedule();
 
+    test_group_start("rcu");
+    rcu::test_rcu();
+
     test_group_start("preemptive_scheduler");
     preemptive_scheduler::test_preemptive_scheduler();
 
@@ -607,6 +750,9 @@ pub fn run_all_tests() {
     test_group_start("fcntl");
     fcntl::test_fcntl();
 
+    test_group_start("tty_input");
+    tty_input::test_tty_input();
+
     test_group_start("mkdir_unlink");
     mkdir_unlink::test_mkdir_unlink();
 
@@ -618,6 +764,10 @@ pub fn run_all_tests() {
 
     test_group_start("ext4_allocator");
     ext4_allocator::test_ext4_allocator();
+
+    // The mount-time check of the group descriptors (tests/
+    // ext4_group_desc.rs), the reference's ext4_check_descriptors().
+    ext4_group_desc::test_ext4_group_descriptors();
 
     test_group_start("ext4_file_write");
     ext4_file_write::test_ext4_file_write();
@@ -643,11 +793,36 @@ pub fn run_all_tests() {
     // read-back/fsync-shape/stat/append/getdents/unlink + errno pins).
     fs_io::test_fs_io();
 
+    // VFS path-resolution edges (kernel/src/tests/vfs_edges.rs): dot
+    // components, trailing slashes, oversized names, op-vs-type errno
+    // rows — the resolution branches no caller walked.
+    vfs_edges::test_vfs_edges();
+
     // FS + MM/sched pins (kernel/src/tests/{fs_pins,mm_sched_pins}.rs):
     // stat/superblock/vt/rootfs/ext4 csum+indirect, slab classes, VMA,
     // page flags/refcount/mapcount, fair weights, cmdline parsers.
     fs_pins::test_fs_pins();
     mm_sched_pins::test_mm_sched_pins();
+
+    // Per-CPU access interface pins (kernel/src/tests/percpu_pins.rs):
+    // pin identity/nesting/count balance, irqsave restore, elem row
+    // indexing, the form-2 NEED_RESCHED word round-trip, and the
+    // lost-update proof (4 kthreads x 4000 non-atomic RMW through the
+    // pin; the sum is exact only if the pin excludes everything).
+    percpu_pins::test_percpu_pins();
+
+    // Wait-queue preemption (kernel/src/tests/wait_preempt.rs): a waiter
+    // preempted between prepare_to_wait and its condition check stays
+    // runnable — the reference deactivates prev only on a voluntary
+    // schedule(), and a waiter parked there has no wake pending.
+    wait_preempt::test_wait_preempt();
+
+    // Grace-period sequence-number predicates (kernel/src/tests/rcu.rs):
+    // the rcu_seq_completed_gp / rcu_seq_new_gp answers on the numbers
+    // the grace-period kthread writes, including "previous grace period
+    // completed -> next one started" for a cpu that noticed the
+    // completed value.
+    rcu::test_rcu_gp_seq_predicates();
 
     // Network pins (kernel/src/tests/net_pins.rs): skb core, header
     // sizes, UDP/TCP state machines, checksums, ARP, routes, IPv6,
@@ -689,6 +864,11 @@ pub fn run_all_tests() {
     test_group_start("virtio_queue");
     virtio_queue::test_virtio_queue();
 
+    // The synchronous block request's buffer outlives the request once a
+    // chain built from it was abandoned unfinished (kernel/src/tests/
+    // blkdev_request.rs): the device may still DMA from or into it.
+    blkdev_request::test_blkdev_request_buffer();
+
     test_group_start("framebuffer");
     framebuffer::test_framebuffer();
 
@@ -711,8 +891,16 @@ pub fn run_all_tests() {
     test_group_start("syscall_time");
     syscall_time::test_syscall_time();
 
+    // The nanosecond → tick conversions (tests/time_units.rs): the
+    // 64-bit product used to saturate at 1844.674 s.
+    time_units::test_time_unit_conversions();
+
     test_group_start("timer-wheel");
     timer_wheel::test_timer_wheel();
+
+    // Timer-wheel map drives (kernel/src/tests/timer_wheel_drives.rs):
+    // add/snapshot/delete/exactly-once over the wheel's own bookkeeping.
+    timer_wheel_drives::test_timer_wheel_drives();
 
     test_group_start("syscall_network");
     syscall_network::test_syscall_network();
@@ -738,13 +926,110 @@ pub fn run_all_tests() {
     test_group_start("syscall_misc");
     syscall_misc::test_syscall_misc();
 
+    // Dispatch sweep (kernel/src/tests/syscall_dispatch_probe.rs): the
+    // REAL entry (syscall_handler over a stack-built PtRegs) across
+    // identity/errno syscalls with invalid arguments + unknown numbers —
+    // the PtRegs decode, table lookup and ENOSYS fall-through no test
+    // ever walked.
+    #[cfg(feature = "riscv64")]
+    syscall_dispatch_probe::test_syscall_dispatch_probe();
+
+    // Pipe-buffer ring + signal pending-queue mechanics
+    // (kernel/src/tests/pipe_signal_edges.rs).
+    pipe_signal_edges::test_pipe_signal_edges();
+
+    // Page-cache residency lifecycle + CFS entity math
+    // (kernel/src/tests/page_cache_sched.rs).
+    page_cache_sched::test_page_cache_sched();
+
     // ===== VFS create-mode rules (creat09) =====
     test_group_start("sgid_mode");
     sgid_mode::test_sgid_mode();
 
+    // ===== Dark-file sweep (io_uring/module/trace/perf/debug/net-checksum/
+    // condvar/panic-policy) — kernel/src/tests/kernel_misc.rs.
+    kernel_misc::test_kernel_misc();
+
+    // Futex machinery drives (tests/futex_mach_drives.rs): the pure
+    // decode/timeout/error-arm surface of sync/futex.rs.
+    futex_mach_drives::test_futex_mach_drives();
+
+    // Dispatch sweep part 2 (tests/dispatch_probe2.rs): process/sched/misc
+    // wrapper validation arms through the real entry.
+    #[cfg(feature = "riscv64")]
+    dispatch_probe2::test_dispatch_probe2();
+
+    // jbd2 recovery parse drives (tests/jbd2_parse_drives.rs): the tag
+    // machinery and circular-block walk on synthetic journal blocks.
+    jbd2_parse_drives::test_jbd2_parse_drives();
+
+    // ext4 directory inode time stamp (tests/ext4_dir_times.rs): the
+    // slot verifies again after the stamp on a metadata_csum filesystem.
+    ext4_dir_times::test_ext4_dir_times();
+
+    // ext4 extent-tree walk below the root (tests/ext4_extent_walk.rs):
+    // a leaf's physical block is the answer, not the next node to read.
+    ext4_extent_walk::test_ext4_extent_walk();
+
+    // unix datagram sendto to an abstract address (tests/unix_abstract_dgram.rs):
+    // the reply path to an autobound sender.
+    unix_abstract_dgram::test_unix_abstract_dgram();
+
+    // writev(2) gather append (tests/gather_append.rs): the length
+    // commit that makes a gathered datagram visible to the send path.
+    gather_append::test_gather_append();
+    gather_append::test_gather_append_record();
+
+    // stub devices (tests/stub_devices.rs): /dev/bbox and the other
+    // node-only stubs report no poll readiness.
+    stub_devices::test_stub_devices();
+
+    // a datagram socket's peer close (tests/unix_dgram_peer_close.rs):
+    // no EOF on the surviving end, ECONNREFUSED for a send to the peer
+    // that is gone and ENOTCONN after it; a connect() to another peer
+    // discards what the socket had not read.
+    unix_dgram_peer_close::test_unix_dgram_peer_close();
+
+    // VMA vm_ops open/close accounting and the DRM GEM mapping-reference
+    // protocol built on it (tests/vma_vmops.rs, INV-VMA-5).
+    vma_vmops::test_vma_vmops();
+    vma_vmops::test_drm_gem_mapping_refs();
+    vma_vmops::test_drm_gem_mapping_survives_surgery();
+
+    // Compaction's remap step rebuilds a leaf only over the migration
+    // marker (tests/mm_compaction_remap.rs).
+    mm_compaction_remap::test_compaction_remap_marker_guard();
+
+    // The user SIGSEGV forensics releases the report lock on every exit
+    // (tests/segv_forensics_lock.rs).
+    #[cfg(target_arch = "x86_64")]
+    segv_forensics_lock::test_segv_forensics_lock_released();
+
+    // Dispatch sweep part 3 (tests/dispatch_probe3.rs): file.rs wrapper
+    // validation arms through the real entry.
+    #[cfg(feature = "riscv64")]
+    dispatch_probe3::test_dispatch_probe3();
+
+    // Dispatch sweep part 4 (tests/dispatch_probe4.rs): misc wait-family
+    // validation arms (poll/ppoll/pselect6, epoll, signalfd, eventfd,
+    // inotify, timerfd).
+    #[cfg(feature = "riscv64")]
+    dispatch_probe4::test_dispatch_probe4();
+
+    // Dispatch sweep part 5 (tests/dispatch_probe5.rs): socket-family +
+    // keyring validation arms.
+    #[cfg(feature = "riscv64")]
+    dispatch_probe5::test_dispatch_probe5();
+
     // ===== 13. Boundary (destructive, MUST be last) =====
     test_group_start("boundary");
     boundary::test_boundary();
+
+    // dlspin suite-end verdict (debug-dlspin lane, D-31): the synthetic
+    // deadlock launched at the sync_locks slot has been overlapping
+    // the suite; collect its outcome now.
+    #[cfg(feature = "debug-dlspin")]
+    dlspin::test_dlspin_verdict();
 
     // Print test summary
     print_test_summary();

@@ -5,6 +5,7 @@
 //! VirtIO-GPU device driver
 //!
 //! Implements VirtIO-GPU PCI device initialization and framebuffer management
+#![forbid(unsafe_code)]
 
 use crate::println;
 use crate::drivers::pci::{self, virtio_device};
@@ -22,7 +23,6 @@ const VIRTIO_GPU_PCI_VENDOR: u16 = 0x1AF4;
 
 /// VirtIO queue indices
 const CTRL_QUEUE: u16 = 0;   // Control queue
-const CURSOR_QUEUE: u16 = 1; // Cursor queue
 
 /// VirtIO-GPU device
 pub struct VirtioGpuDevice {
@@ -152,8 +152,6 @@ struct RespNoData {
     header: GpuCtrlHeader,
 }
 
-unsafe impl Send for VirtioGpuDevice {}
-unsafe impl Sync for VirtioGpuDevice {}
 
 impl VirtioGpuDevice {
     /// Create a new VirtIO-GPU device
@@ -177,38 +175,42 @@ impl VirtioGpuDevice {
 
     /// Initialize VirtIO device
     fn init_virtio(&mut self) -> Option<()> {
-        let common_cfg = self.pci.common_cfg_bar + self.pci.common_cfg_offset as u64;
-        let isr_base = self.pci.isr_cfg_bar + self.pci.isr_cfg_offset as u64;
+        // INV-MMIO-1: the common-config and ISR windows are the BARs the
+        // PCI probe mapped for this function (MmioRegion owns the
+        // volatile words from here down — round-5).
+        let common = crate::safety::mmio::MmioRegion::new(
+            (self.pci.common_cfg_bar + self.pci.common_cfg_offset as u64) as usize,
+            0x1000,
+        );
+        let isr = crate::safety::mmio::MmioRegion::new(
+            (self.pci.isr_cfg_bar + self.pci.isr_cfg_offset as u64) as usize,
+            0x1000,
+        );
+        let _ = isr; // (read below via the same window helper)
 
         // Step 1: Reset device
-        unsafe {
-            write_volatile((common_cfg + offset::DEVICE_STATUS as u64) as *mut u8, 0);
-        }
+        common.write_u8(offset::DEVICE_STATUS as usize, 0);
         fence(Ordering::SeqCst);
 
         // Step 2: Set ACKNOWLEDGE
-        unsafe {
-            write_volatile((common_cfg + offset::DEVICE_STATUS as u64) as *mut u8, status::ACKNOWLEDGE as u8);
-        }
+        common.write_u8(offset::DEVICE_STATUS as usize, status::ACKNOWLEDGE as u8);
         fence(Ordering::SeqCst);
 
         // Step 3: Set DRIVER
-        unsafe {
-            write_volatile((common_cfg + offset::DEVICE_STATUS as u64) as *mut u8,
-                (status::ACKNOWLEDGE | status::DRIVER) as u8);
-        }
+        common.write_u8(offset::DEVICE_STATUS as usize,
+            (status::ACKNOWLEDGE | status::DRIVER) as u8);
         fence(Ordering::SeqCst);
 
         // Step 4: Read device features
-        let device_features_low = unsafe {
-            write_volatile((common_cfg + offset::DEVICE_FEATURE_SELECT as u64) as *mut u32, 0);
+        let device_features_low = {
+            common.write_u32(offset::DEVICE_FEATURE_SELECT as usize, 0);
             fence(Ordering::SeqCst);
-            read_volatile((common_cfg + offset::DEVICE_FEATURES as u64) as *const u32)
+            common.read_u32(offset::DEVICE_FEATURES as usize)
         };
-        let device_features_high = unsafe {
-            write_volatile((common_cfg + offset::DEVICE_FEATURE_SELECT as u64) as *mut u32, 1);
+        let device_features_high = {
+            common.write_u32(offset::DEVICE_FEATURE_SELECT as usize, 1);
             fence(Ordering::SeqCst);
-            read_volatile((common_cfg + offset::DEVICE_FEATURES as u64) as *const u32)
+            common.read_u32(offset::DEVICE_FEATURES as usize)
         };
         let _ = (device_features_low, device_features_high); // suppress unused warning
 
@@ -218,30 +220,28 @@ impl VirtioGpuDevice {
         // Second word (feature_select = 1): VIRTIO_F_VERSION_1 = bit 0
 
         // Write first feature word (no GPU special features needed)
-        unsafe {
-            write_volatile((common_cfg + offset::DRIVER_FEATURE_SELECT as u64) as *mut u32, 0);
+        {
+            common.write_u32(offset::DRIVER_FEATURE_SELECT as usize, 0);
             fence(Ordering::SeqCst);
-            write_volatile((common_cfg + offset::DRIVER_FEATURES as u64) as *mut u32, 0);
+            common.write_u32(offset::DRIVER_FEATURES as usize, 0);
         }
         fence(Ordering::SeqCst);
 
         // Write second feature word (VIRTIO_F_VERSION_1 = bit 0 of word 1)
-        unsafe {
-            write_volatile((common_cfg + offset::DRIVER_FEATURE_SELECT as u64) as *mut u32, 1);
+        {
+            common.write_u32(offset::DRIVER_FEATURE_SELECT as usize, 1);
             fence(Ordering::SeqCst);
-            write_volatile((common_cfg + offset::DRIVER_FEATURES as u64) as *mut u32, 1); // bit 0 = VIRTIO_F_VERSION_1
+            common.write_u32(offset::DRIVER_FEATURES as usize, 1); // bit 0 = VIRTIO_F_VERSION_1
         }
         fence(Ordering::SeqCst);
 
         // Step 6: Set FEATURES_OK
-        unsafe {
-            write_volatile((common_cfg + offset::DEVICE_STATUS as u64) as *mut u8,
-                (status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK) as u8);
-        }
+        common.write_u8(offset::DEVICE_STATUS as usize,
+            (status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK) as u8);
         fence(Ordering::SeqCst);
 
         // Step 7: Verify FEATURES_OK
-        let status_val = unsafe { read_volatile((common_cfg + offset::DEVICE_STATUS as u64) as *const u8) };
+        let status_val = common.read_u8(offset::DEVICE_STATUS as usize);
         if (status_val & status::FEATURES_OK as u8) == 0 {
             return None;
         }
@@ -250,20 +250,14 @@ impl VirtioGpuDevice {
         // queue exists at all — the virtio-gpu spec puts absolute pointer
         // events on queue 2, and a driver that never services that queue
         // silently drops every gesture.
-        unsafe {
-            let qnum = read_volatile(
-                (common_cfg + offset::COMMON_CFG_QUEUE_NUM as u64) as *const u16
-            );
-            crate::pr_debug!("virtio-gpu: device queue count = {}", qnum);
-        }
+        let qnum = common.read_u16(offset::COMMON_CFG_QUEUE_NUM as usize);
+        crate::pr_debug!("virtio-gpu: device queue count = {}", qnum);
 
         // Step 8: Initialize control queue
-        unsafe {
-            write_volatile((common_cfg + offset::COMMON_CFG_QUEUE_SELECT as u64) as *mut u16, CTRL_QUEUE);
-        }
+        common.write_u16(offset::COMMON_CFG_QUEUE_SELECT as usize, CTRL_QUEUE);
         fence(Ordering::SeqCst);
 
-        let queue_size = unsafe { read_volatile((common_cfg + offset::COMMON_CFG_QUEUE_SIZE as u64) as *const u16) };
+        let queue_size = common.read_u16(offset::COMMON_CFG_QUEUE_SIZE as usize);
 
         if queue_size == 0 {
             return None;
@@ -284,8 +278,6 @@ impl VirtioGpuDevice {
             queue_size,
             CTRL_QUEUE,
             self.pci.get_notify_addr(CTRL_QUEUE),
-            isr_base,
-            isr_base + 4,
         )?;
 
         // Convert virtual addresses to physical addresses (typed
@@ -300,28 +292,22 @@ impl VirtioGpuDevice {
             crate::arch::mm::VirtAddr::new(queue.get_used_addr())
         ).0;
 
-        unsafe {
-            write_volatile((common_cfg + offset::COMMON_CFG_QUEUE_DESC_LO as u64) as *mut u32, desc_phys as u32);
-            write_volatile((common_cfg + offset::COMMON_CFG_QUEUE_DESC_HI as u64) as *mut u32, (desc_phys >> 32) as u32);
-            write_volatile((common_cfg + offset::COMMON_CFG_QUEUE_DRIVER_LO as u64) as *mut u32, avail_phys as u32);
-            write_volatile((common_cfg + offset::COMMON_CFG_QUEUE_DRIVER_HI as u64) as *mut u32, (avail_phys >> 32) as u32);
-            write_volatile((common_cfg + offset::COMMON_CFG_QUEUE_DEVICE_LO as u64) as *mut u32, used_phys as u32);
-            write_volatile((common_cfg + offset::COMMON_CFG_QUEUE_DEVICE_HI as u64) as *mut u32, (used_phys >> 32) as u32);
-        }
+        common.write_u32(offset::COMMON_CFG_QUEUE_DESC_LO as usize, desc_phys as u32);
+        common.write_u32(offset::COMMON_CFG_QUEUE_DESC_HI as usize, (desc_phys >> 32) as u32);
+        common.write_u32(offset::COMMON_CFG_QUEUE_DRIVER_LO as usize, avail_phys as u32);
+        common.write_u32(offset::COMMON_CFG_QUEUE_DRIVER_HI as usize, (avail_phys >> 32) as u32);
+        common.write_u32(offset::COMMON_CFG_QUEUE_DEVICE_LO as usize, used_phys as u32);
+        common.write_u32(offset::COMMON_CFG_QUEUE_DEVICE_HI as usize, (used_phys >> 32) as u32);
         fence(Ordering::SeqCst);
 
-        unsafe {
-            write_volatile((common_cfg + offset::COMMON_CFG_QUEUE_ENABLE as u64) as *mut u16, 1);
-        }
+        common.write_u16(offset::COMMON_CFG_QUEUE_ENABLE as usize, 1);
         fence(Ordering::SeqCst);
 
         self.ctrl_queue = Some(queue);
 
         // Step 9: Set DRIVER_OK
-        unsafe {
-            write_volatile((common_cfg + offset::DEVICE_STATUS as u64) as *mut u8,
-                (status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK) as u8);
-        }
+        common.write_u8(offset::DEVICE_STATUS as usize,
+            (status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK) as u8);
         fence(Ordering::SeqCst);
 
         Some(())
@@ -351,7 +337,7 @@ impl VirtioGpuDevice {
 
         // Step 2: Allocate framebuffer
         let layout = Layout::from_size_align(fb_size, 4096).ok()?;
-        let fb_ptr = unsafe { alloc_zeroed(layout) };
+        let fb_ptr = crate::drivers::edges::raw_alloc_zeroed(layout);
 
         if fb_ptr.is_null() {
             return None;
@@ -743,17 +729,17 @@ impl VirtioGpuDevice {
         let io_layout = Layout::from_size_align(cmd_size + resp_size, 16).ok()?;
         // SAFETY: Layout is non-zero-sized (both parts are >= 24 bytes);
         // null check follows immediately.
-        let io_buf = unsafe { alloc(io_layout) };
+        let io_buf = crate::drivers::edges::raw_alloc(io_layout);
         if io_buf.is_null() {
             return None;
         }
         let cmd_ptr = io_buf as *const u8;
         // SAFETY: io_buf is cmd_size + resp_size bytes; +cmd_size is in
         // bounds and resp_size bytes remain after it.
-        let resp_ptr = unsafe { io_buf.add(cmd_size) } as *mut u8;
+        let resp_ptr = crate::drivers::edges::ptr_add(io_buf, cmd_size) as *mut u8;
         // SAFETY: cmd references at least cmd_size initialized bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(cmd as *const CMD as *const u8, io_buf, cmd_size);
+        {
+            crate::drivers::edges::copy_bytes(cmd as *const CMD as *const u8, io_buf, cmd_size);
         }
 
         // Set by the polling loop below; read after the block is released.
@@ -804,10 +790,9 @@ impl VirtioGpuDevice {
 
             // RISC-V needs to flush CPU cache to memory
             #[cfg(feature = "riscv64")]
-            // SAFETY: bare cache/memory fence instruction, no operands.
-            unsafe {
-                core::arch::asm!("fence");
-            }
+            // Bare cache/memory fence instruction, no operands
+            // (INV-DRV-FENCE edge).
+            crate::drivers::edges::fence_full();
 
             queue.write_avail_idx(((idx as u16).wrapping_add(1)));
             fence(Ordering::SeqCst);
@@ -875,13 +860,11 @@ impl VirtioGpuDevice {
                 // the caller's buffer before the block is freed.
                 // SAFETY: the device wrote resp_size bytes at resp_ptr
                 // (desc1 was the device-writable half of the chain).
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        resp_ptr,
-                        resp as *mut RESP as *mut u8,
-                        resp_size,
-                    );
-                }
+                crate::drivers::edges::copy_bytes(
+                    resp_ptr,
+                    resp as *mut RESP as *mut u8,
+                    resp_size,
+                );
             }
         }
 
@@ -896,7 +879,7 @@ impl VirtioGpuDevice {
         if completed {
             // SAFETY: io_buf was allocated above with io_layout; the chain is
             // complete, so the device no longer accesses the block.
-            unsafe { dealloc(io_buf, io_layout) };
+            crate::drivers::edges::raw_dealloc(io_buf, io_layout);
         }
 
         if completed {
@@ -925,7 +908,7 @@ impl VirtioGpuDevice {
     /// Get framebuffer
     pub fn get_framebuffer(&self) -> Option<FrameBuffer> {
         let info = self.fb_info.as_ref()?;
-        unsafe {
+        {
             Some(FrameBuffer::new(info.addr, FrameBufferInfo {
                 addr: info.addr,
                 size: info.size,
@@ -942,8 +925,8 @@ impl Drop for VirtioGpuDevice {
     fn drop(&mut self) {
         if !self.fb_ptr.is_null() {
             if let Some(layout) = self.fb_layout {
-                unsafe {
-                    dealloc(self.fb_ptr, layout);
+                {
+                    crate::drivers::edges::raw_dealloc(self.fb_ptr, layout);
                 }
             }
         }

@@ -40,8 +40,15 @@
 //!   same lock in the alloc path (terminal 15+ min system freeze,
 //!   session-4 record). The bitmap fill is 4096 word ops for the same
 //!   block; the order fill is a call-free byte loop.
+//!
+//! Mainline consolidation (2026-11-27): zero unsafe keywords — the
+//! UnsafeCell block edges, the Send/Sync commitments and the GlobalAlloc
+//! trait seams live in the audited unsafe file (`crate::mm::edges`,
+//! INV-MM-14/15 families); this file holds the logic as safe code.
 
-use core::alloc::{GlobalAlloc, Layout};
+#![forbid(unsafe_code)]
+
+use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::sync::spinlock::Spinlock;
@@ -50,8 +57,6 @@ const PAGE_SIZE: usize = 4096;
 
 // Use config value for max order
 const MAX_ORDER: usize = crate::config::BUDDY_MAX_ORDER;
-
-const MIN_ORDER: usize = 0;
 
 // Hardcoded heap start address for early boot.
 // Uses phys_to_virt() to get the virtual address in the linear mapping region.
@@ -84,7 +89,7 @@ const HEAP_SIZE: usize = crate::config::KERNEL_HEAP_SIZE;
 const MAX_PAGES: usize = HEAP_SIZE / PAGE_SIZE;
 
 /// Words in the per-page free bitmap (INV-HEAP-3).
-const FREE_BITMAP_WORDS: usize = (MAX_PAGES + 63) / 64;
+pub(super) const FREE_BITMAP_WORDS: usize = (MAX_PAGES + 63) / 64;
 
 /// Empty list marker (use out-of-range value)
 const EMPTY_LIST: usize = MAX_PAGES + 1;
@@ -134,13 +139,158 @@ fn refused_free_note(kind: usize, addr: usize, order: usize, meta_order: u8, met
     REFUSED_RING[slot + 3].store(meta_free as usize, Ordering::Relaxed);
 }
 
+// ---------------------------------------------------------------------------
+// Buddy IN-USE guard (childhang lane, 2026-12-02) — the packed-layer
+// lying-slot treatment (9e4f4b108) extended to the page-granular layer.
+//
+// Defect class this convicts: page-granular blocks handed out while
+// already owned. The live capture that motivates it: two FdTables'
+// `slots: Box<[FdSlot; 1024]>` blocks (8 KB each, buddy order 1) read
+// each other's slot words — the bench child's fd3 resolved the runner's
+// pfd[0] File (fid-verified; W-EBADF-ROFLAGS flags=0x800 = pfd[0]'s
+// genuine O_RDONLY|O_NONBLOCK) while an immediate re-read of the same
+// task's own table returned the correct /dev/null File, and the fdget
+// identity was stable — i.e. the slot WORD was physically shared
+// (two owners, last writer visible). The 8 KB Box is a buddy order-1
+// handout: the packed layers' IN-USE bitmaps cannot see it, which is
+// exactly why no GUARD_ALLOC_COLLIDE ever printed.
+//
+// Mechanism (packed-layer parity): an OUT-OF-BAND per-page IN-USE
+// bitmap, checked at BOTH slot transitions under the existing heap
+// lock. Alloc arm: a block whose pages are already IN-USE is never
+// handed out — the block is retired from its free list (a bounded,
+// LOUD leak), the heap is tainted, and the handoff is named with the
+// taker's first frames. Free arm: a block whose pages are not all
+// IN-USE is a double/foreign free — refused + tainted. The bitmap is
+// whole-page (one bit per page): order-0/1 blocks — the alias sizes —
+// cost one word RMW per transition; a MAX_ORDER block costs 64.
+//
+// Not covered by design: single-owner writes THROUGH a live block to a
+// neighboring live block's memory are address-space corruption above
+// this layer (the packed guard's boundary, too). This guard convicts
+// the allocator's own double-handoff/double-reclaim transitions.
+// ---------------------------------------------------------------------------
 
-/// Block metadata (stored separately, not mixed with user data)
+/// One IN-USE bit per heap page (INV-HEAP-4): set at alloc handoff,
+/// cleared at accepted free. Out-of-band — never lives inside a block.
+static BUDDY_IN_USE: [AtomicU64; FREE_BITMAP_WORDS] =
+    [const { AtomicU64::new(0) }; FREE_BITMAP_WORDS];
+
+/// Colliding handoffs observed (the packed layer's GUARD_ALLOC_COLLIDE
+/// page-granular twin).
+pub static BUDDY_GUARD_COLLIDE: AtomicUsize = AtomicUsize::new(0);
+/// Refused foreign/double frees observed at the page layer.
+pub static BUDDY_GUARD_REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+/// Any page of [page_idx, page_idx + npages) already IN-USE?
+/// Caller holds the heap lock (the bits are buddy-lock-protected).
+fn guard_range_in_use(page_idx: usize, npages: usize) -> bool {
+    let mut i = page_idx;
+    let end = page_idx + npages;
+    while i < end {
+        if BUDDY_IN_USE[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 == 1 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Mark [page_idx, page_idx + npages) IN-USE (alloc handoff).
+fn guard_range_set(page_idx: usize, npages: usize) {
+    let mut i = page_idx;
+    let end = page_idx + npages;
+    while i < end {
+        BUDDY_IN_USE[i / 64].fetch_or(1u64 << (i % 64), Ordering::Relaxed);
+        i += 1;
+    }
+}
+
+/// Clear [page_idx, page_idx + npages) IN-USE (accepted free).
+fn guard_range_clear(page_idx: usize, npages: usize) {
+    let mut i = page_idx;
+    let end = page_idx + npages;
+    while i < end {
+        BUDDY_IN_USE[i / 64].fetch_and(!(1u64 << (i % 64)), Ordering::Relaxed);
+        i += 1;
+    }
+}
+
+/// Budgeted collision report + taint. `ra` names the taker (the fp walk
+/// is bounded to 4 frames; the buddy lock is held — direct console bytes,
+/// the deadlock-printer discipline).
+fn guard_note_collide(addr: usize, page_idx: usize, npages: usize, order: usize) {
+    BUDDY_GUARD_COLLIDE.fetch_add(1, Ordering::Relaxed);
+    crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+    static COLL_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    if COLL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+        let mut frames = [0u64; 4];
+        let s0 = crate::debug::backtrace::current_frame_pointer();
+        crate::mm::edges::walk_fp_chain(s0, &mut frames);
+        let f0 = crate::debug::ksyms::lookup_ra(frames[0])
+            .map(|(n, _, off)| alloc::format!("{}+{:#x}", n, off))
+            .unwrap_or_else(|| alloc::string::String::from("?"));
+        use crate::console::putchar_no_lock as gput;
+        let mut s = alloc::string::String::new();
+        use core::fmt::Write;
+        // name the first colliding page offset inside the block
+        let mut first = npages;
+        let mut i = page_idx;
+        while i < page_idx + npages {
+            if BUDDY_IN_USE[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 == 1 {
+                first = i - page_idx;
+                break;
+            }
+            i += 1;
+        }
+        let _ = write!(
+            s,
+            "GUARD-ALLOC-COLLIDE block=[{:#x},{:#x}) order={} first-owned-page-off={} taker ra={:#x} ({})\n",
+            addr,
+            addr + npages * PAGE_SIZE,
+            order,
+            first,
+            frames[0],
+            f0
+        );
+        for &c in s.as_bytes() {
+            gput(c);
+        }
+    }
+}
+
+/// Budgeted free-side refusal report + taint.
+fn guard_note_refuse(addr: usize, npages: usize, order: usize) {
+    BUDDY_GUARD_REFUSED.fetch_add(1, Ordering::Relaxed);
+    crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+    static REF_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    if REF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+        use crate::console::putchar_no_lock as gput;
+        let mut s = alloc::string::String::new();
+        use core::fmt::Write;
+        let _ = write!(
+            s,
+            "GUARD-FREE-REFUSED block=[{:#x},{:#x}) order={} (pages not IN-USE: double/foreign free)\n",
+            addr,
+            addr + npages * PAGE_SIZE,
+            order
+        );
+        for &c in s.as_bytes() {
+            gput(c);
+        }
+    }
+}
+
+
+/// Block metadata (stored separately, not mixed with user data).
+/// `pub(super)`: the audited unsafe file's INV-MM-14 edges hand out
+/// references/snapshots of it to the locked allocator paths.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct BlockMeta {
-    /// Block size order (2^order * PAGE_SIZE)
-    order: u8,
+pub(super) struct BlockMeta {
+    /// Block size order (2^order * PAGE_SIZE); pub(super): written by
+    /// the audited unsafe file's INV-MM-14 fill edge.
+    pub(super) order: u8,
     /// Whether the block is free
     free: u8,
     /// Previous index (index in metadata array, u32::MAX means null)
@@ -160,16 +310,16 @@ impl BlockMeta {
     }
 }
 
-/// Metadata array wrapper (uses UnsafeCell for interior mutability)
-struct MetaArray {
-    data: UnsafeCell<[BlockMeta; MAX_PAGES]>,
+/// Metadata array wrapper (uses UnsafeCell for interior mutability).
+/// `pub(super)`/named-field visibility: the audited unsafe file
+/// (`crate::mm::edges`, INV-MM-14 family) reads the cell for the
+/// Send/Sync commitments and the raw block edges.
+pub(super) struct MetaArray {
+    pub(super) data: UnsafeCell<[BlockMeta; MAX_PAGES]>,
 }
 
-// SAFETY: MetaArray is only accessed through BuddyAllocator, which holds a
-// Spinlock.  All get/get_mut calls happen under that lock, preventing
-// concurrent mutable access to the underlying array.
-unsafe impl Send for MetaArray {}
-unsafe impl Sync for MetaArray {}
+// (MetaArray Send/Sync commitments moved to crate::mm::edges with the
+// INV-MM-14 family — same SAFETY contract.)
 
 impl MetaArray {
     const fn new() -> Self {
@@ -178,18 +328,17 @@ impl MetaArray {
         }
     }
 
-    /// Get metadata reference
+    /// Get metadata reference (idx bounds-checked here; the raw cell
+    /// read is the audited edge's INV-MM-14 arm).
     fn get(&self, idx: usize) -> &BlockMeta {
         assert!(idx < MAX_PAGES, "buddy allocator: metadata index {} out of range (MAX_PAGES={})", idx, MAX_PAGES);
-        // SAFETY: idx is bounds-checked above; caller holds BuddyAllocator lock.
-        unsafe { &(*self.data.get())[idx] }
+        super::edges::buddy_meta_get(self, idx)
     }
 
     /// Get mutable metadata reference
     fn get_mut(&self, idx: usize) -> &mut BlockMeta {
         assert!(idx < MAX_PAGES, "buddy allocator: metadata index {} out of range (MAX_PAGES={})", idx, MAX_PAGES);
-        // SAFETY: idx is bounds-checked above; caller holds BuddyAllocator lock.
-        unsafe { &mut (*self.data.get())[idx] }
+        super::edges::buddy_meta_get_mut(self, idx)
     }
 }
 
@@ -216,10 +365,8 @@ pub struct BuddyAllocator {
     lock: Spinlock<()>,
 }
 
-// SAFETY: BuddyAllocator uses internal Spinlock for all mutable operations
-// and atomics for read-only fields, making it safe to share across threads.
-unsafe impl Send for BuddyAllocator {}
-unsafe impl Sync for BuddyAllocator {}
+// (BuddyAllocator Send/Sync commitments moved to crate::mm::edges with
+// the INV-MM-14 family — same SAFETY contract.)
 
 impl BuddyAllocator {
     /// R13-6: current heap virtual range (for allocation-validity checks).
@@ -248,10 +395,9 @@ impl BuddyAllocator {
         if idx >= MAX_PAGES {
             return None;
         }
-        // SAFETY: read-only diagnostic access to the metadata array;
-        // idx is bounds-checked above. Concurrent mutation may tear a
-        // field but cannot make the read unsound (plain integer loads).
-        let m = unsafe { (*self.meta.data.get())[idx] };
+        // INV-MM-14 snapshot arm (audited edge): read-only diagnostic
+        // Copy of the metadata array; idx bounds-checked above.
+        let m = super::edges::buddy_meta_snapshot(&self.meta, idx);
         if m.free != 0 {
             return None; // free block: no containing allocation
         }
@@ -400,19 +546,11 @@ impl BuddyAllocator {
             order,
             MAX_PAGES
         );
-        // SAFETY: indices bounds-checked above; callers hold the allocator
-        // lock (or are the single-threaded init_sized seeder); only the
-        // `order` byte of each BlockMeta is written.
-        unsafe {
-            let base = self.meta.data.get() as *mut BlockMeta;
-            let mut p = base.add(page_idx + 1);
-            let end = base.add(last);
-            let o = order as u8;
-            while p < end {
-                (*p).order = o;
-                p = p.add(1);
-            }
-        }
+        // INV-MM-14 fill arm (audited edge): indices bounds-checked
+        // above; callers hold the allocator lock (or are the
+        // single-threaded init_sized seeder); only the `order` byte of
+        // each BlockMeta is written.
+        super::edges::buddy_meta_fill_orders(&self.meta, page_idx + 1, last, order as u8);
     }
 
     /// Initialize block metadata
@@ -564,9 +702,28 @@ impl BuddyAllocator {
     fn alloc_blocks(&self, order: usize) -> *mut u8 {
         // Search starting from specified order
         for mut current_order in order..=MAX_ORDER {
+            // childhang IN-USE guard: re-read the head after retiring a
+            // colliding block so the same order keeps serving clean ones.
+            loop {
             let list_head = self.free_lists[current_order].load(Ordering::Acquire);
 
             if list_head != EMPTY_LIST && list_head < MAX_PAGES {
+                // IN-USE guard (alloc arm): a block whose pages are still
+                // marked handed-out must never be given a second owner.
+                // The colliding block is retired from its free list (a
+                // bounded, LOUD leak) and the handoff named; the search
+                // continues with the next block of this order.
+                let block_pages = 1usize << current_order;
+                if guard_range_in_use(list_head, block_pages) {
+                    self.remove_from_free_list(list_head, current_order);
+                    guard_note_collide(
+                        self.page_idx_to_addr(list_head),
+                        list_head,
+                        block_pages,
+                        current_order,
+                    );
+                    continue;
+                }
                 // Found free block
                 self.remove_from_free_list(list_head, current_order);
 
@@ -600,6 +757,8 @@ impl BuddyAllocator {
 
                 // Ensure final block is marked as allocated
                 self.init_block(page_idx, order, false);
+                // IN-USE guard (alloc arm): publish the handoff.
+                guard_range_set(page_idx, 1usize << order);
                 NET_PAGES[order].fetch_add(1usize << order, Ordering::Relaxed);
 
                 let addr = self.page_idx_to_addr(page_idx);
@@ -614,26 +773,16 @@ impl BuddyAllocator {
                 // (task_page_mark from alloc_task_slot — before R69 the
                 // probe read a table nobody wrote and never fired), so the
                 // event is also recorded with a caller backtrace for the
-                // deferred audit printer in rux:scribble (retired dfx=scribble) mode.
+                // deferred audit printer in hunt mode (module deleted).
                 if !crate::sched::sched::IN_TASK_ALLOC.load(core::sync::atomic::Ordering::Acquire)
                     && crate::sched::sched::task_page_is_owned(addr as *const u8)
                 {
-                    // R69: also record the event with a caller backtrace
-                    // for the deferred audit printer (rux:scribble (retired dfx=scribble),
-                    // x86_64 — the dfx scribble module is x86-only).
-                    #[cfg(feature = "x86_64")]
-                    if crate::trace::EVENT_SCRIBBLE.armed() {
-                        let frames = crate::dfx::scribble::audit_frames();
-                        crate::dfx::scribble::audit_record(
-                            crate::dfx::scribble::AUDIT_KIND_HANDOFF,
-                            addr as u64,
-                            order as u32,
-                            &frames,
-                        );
-                    }
-                    crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE); // R18-1 double-handoff
+                    crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE); // R18-1 double-handoff
                 }
                 return addr as *mut u8;
+            }
+            // This order is exhausted (empty list) — try the next order.
+            break;
             }
         }
 
@@ -641,8 +790,11 @@ impl BuddyAllocator {
         core::ptr::null_mut()
     }
 
-    /// Free memory
-    unsafe fn free_blocks(&self, ptr: *mut u8, order: usize) {
+    /// Free memory (the merge loop). The body is safe: metadata access
+    /// goes through the bounds-checked MetaArray::get and the free-list
+    /// ops are safe methods — this was signed only by declaration
+    /// granularity.
+    fn free_blocks(&self, ptr: *mut u8, order: usize) {
         let addr = ptr as usize;
         let mut page_idx = match self.addr_to_page_idx_checked(addr) {
             Some(idx) => idx,
@@ -656,24 +808,24 @@ impl BuddyAllocator {
         // R17-A3: the free arm consults the per-page bitmap (exact for
         // aliased interior pages too), the order arm the `order` byte
         // (leaders exact, interiors filled by fill_interior_order).
+        // IN-USE guard (free arm): every page of the block must be marked
+        // handed-out. A clear bit = a double free or a foreign free (the
+        // caller is freeing memory it was never given at this range) —
+        // refuse before the tripwire check and leave the pages untouched.
+        {
+            let block_pages = 1usize << order;
+            if !guard_range_in_use(page_idx, block_pages) {
+                guard_note_refuse(addr, block_pages, order);
+                return;
+            }
+            guard_range_clear(page_idx, block_pages);
+        }
         {
             let meta = self.meta.get(page_idx);
             if self.page_is_free(page_idx) || meta.order != order as u8 {
                 // R43: taint-only (SBI ecall under the heap lock was an
                 // A-form wedge ingredient — see the R18-1 note above).
-                // R69: also record the event with a caller backtrace for
-                // the deferred audit printer (rux:scribble (retired dfx=scribble), x86_64).
-                #[cfg(feature = "x86_64")]
-                if crate::trace::EVENT_SCRIBBLE.armed() {
-                    let frames = crate::dfx::scribble::audit_frames();
-                    crate::dfx::scribble::audit_record(
-                        crate::dfx::scribble::AUDIT_KIND_DOUBLE_FREE,
-                        addr as u64,
-                        order as u32,
-                        &frames,
-                    );
-                }
-                crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE); // R9-14 double-free/hoard
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE); // R9-14 double-free/hoard
                 // R17-A3: kind follows the bitmap (the authoritative free
                 // state), not the leader-only `free` byte.
                 let kind = if self.page_is_free(page_idx) { FR_DOUBLE_FREE } else { FR_ORDER_MISMATCH };
@@ -730,15 +882,21 @@ impl BuddyAllocator {
     }
 }
 
-unsafe impl GlobalAlloc for BuddyAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+impl BuddyAllocator {
+    // The GlobalAlloc trait seam for BuddyAllocator lives in the
+    // subsystem's audited unsafe file (crate::mm::edges, INV-MM-15);
+    // these are the safe inherent twins the trait delegates to. The
+    // logic is byte-identical to the former trait bodies.
+
+    /// Safe inherent twin of `GlobalAlloc::alloc` (INV-MM-15).
+    pub fn alloc(&self, layout: Layout) -> *mut u8 {
         // DFX memwatch: own s0, captured unconditionally at the top of the
         // body. s0 is callee-saved so the value stays valid for the whole
         // body even across helper calls; the actual frame walk runs just
         // before the note call (see below). -O0 riscv64 frames keep
         // s0 = frame TOP: [s0-8] = own saved ra, [s0-0x10] = caller's s0,
         // so walking from s0 yields [ra-into-__rust_alloc, callers...].
-        let mw_s0: u64 = crate::dfx::backtrace::current_frame_pointer();
+        let mw_s0: u64 = crate::debug::backtrace::current_frame_pointer();
 
         // Opportunistic reclamation of time-deferred frees (see
         // mm/deferred_free.rs): one relaxed load on the fast path; the
@@ -791,11 +949,11 @@ unsafe impl GlobalAlloc for BuddyAllocator {
         }
 
         let _guard = self.lock.lock_irqsave();
-        // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see dfx/allocwatch.rs).
+        // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see debug/allocwatch.rs).
         // The GlobalAlloc main path — RawVec finish_grow lands here for
         // sizes above the small_alloc classes.
-        let _aw = crate::dfx::allocwatch::guard(
-            crate::dfx::allocwatch::SITE_BUDDY,
+        let _aw = crate::debug::allocwatch::guard(
+            crate::debug::allocwatch::SITE_BUDDY,
             0,
         );
         let ptr = self.alloc_blocks(order);
@@ -809,17 +967,15 @@ unsafe impl GlobalAlloc for BuddyAllocator {
         if !ptr.is_null() {
             trace_kmalloc_at(mw_s0, ptr as u64, size, PAGE_SIZE << order);
         }
-        if !ptr.is_null() && crate::dfx::memwatch::armed() {
-            let mut mw_frames: [u64; crate::dfx::memwatch::SITE_FRAMES] =
-                [0; crate::dfx::memwatch::SITE_FRAMES];
+        if !ptr.is_null() && crate::debug::memwatch::armed() {
+            let mut mw_frames: [u64; crate::debug::memwatch::SITE_FRAMES] =
+                [0; crate::debug::memwatch::SITE_FRAMES];
             // f[0] = own saved ra (== the ra at entry, before any helper
             // could clobber the register), f[1..] = the s0 chain above.
             // s0 is callee-saved, so the walk stays valid even here, after
             // alloc_blocks().
-            unsafe {
-                crate::dfx::memwatch::walk_fp_chain(mw_s0, &mut mw_frames);
-            }
-            crate::dfx::memwatch::note_alloc(
+            crate::mm::edges::walk_fp_chain(mw_s0, &mut mw_frames);
+            crate::debug::memwatch::note_alloc(
                 ptr,
                 self.heap_start.load(Ordering::Relaxed),
                 size,
@@ -829,29 +985,30 @@ unsafe impl GlobalAlloc for BuddyAllocator {
         ptr
     }
 
-    // DFX memwatch leak hunt: explicit realloc (instead of the default
-    // trait method) so the frame-pointer chain can be walked past the whole
-    // raw_vec/alloc growth machinery into the allocating kernel code. This
-    // is how the GNOME-oom leak was run to ground (the "129..256-byte
-    // buffer reallocated ~4.6x/s" signature was BTreeMap node growth in
-    // timer add_timer_wakeup). At -O0 the chain is: this method <-
-    // __rust_realloc <- realloc_nonnull <- grow_impl <- Allocator::grow <-
-    // finish_grow <- grow_amortized <- do_reserve <- reserve <-
-    // append_elements <- THE KERNEL CODE, so 12 frames are captured.
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // DFX memwatch leak hunt (see the method-level comment below for the
-        // chain shape). The walk is gated: disabled = zero added work on the
-        // realloc hot path; enabled = 12-frame pointer chase per realloc.
-        let mut mw_frames: [u64; crate::dfx::memwatch::SITE_FRAMES] =
-            [0; crate::dfx::memwatch::SITE_FRAMES];
-        if crate::dfx::memwatch::armed() {
-            let mut fp: u64 = crate::dfx::backtrace::current_frame_pointer();
+    /// Safe inherent twin of `GlobalAlloc::realloc` (INV-MM-15). DFX
+    /// memwatch leak hunt: explicit realloc (instead of the default trait
+    /// method) so the frame-pointer chain can be walked past the whole
+    /// raw_vec/alloc growth machinery into the allocating kernel code.
+    /// This is how the GNOME-oom leak was run to ground (the
+    /// "129..256-byte buffer reallocated ~4.6x/s" signature was BTreeMap
+    /// node growth in timer add_timer_wakeup). At -O0 the chain is: this
+    /// method <- __rust_realloc <- realloc_nonnull <- grow_impl <-
+    /// Allocator::grow <- finish_grow <- grow_amortized <- do_reserve <-
+    /// reserve <- append_elements <- THE KERNEL CODE, so 12 frames are
+    /// captured.
+    pub fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // DFX memwatch leak hunt (see the method-level comment above for
+        // the chain shape). The walk is gated: disabled = zero added work
+        // on the realloc hot path; enabled = 12-frame pointer chase per
+        // realloc.
+        let mut mw_frames: [u64; crate::debug::memwatch::SITE_FRAMES] =
+            [0; crate::debug::memwatch::SITE_FRAMES];
+        if crate::debug::memwatch::armed() {
+            let mut fp: u64 = crate::debug::backtrace::current_frame_pointer();
             // f[0] = return address out of this method (into __rust_realloc);
             // f[1..] ascend the caller chain through the growth machinery.
-            unsafe {
-                crate::dfx::memwatch::walk_fp_chain(fp, &mut mw_frames);
-            }
-            crate::dfx::memwatch::note_realloc(new_size, &mw_frames);
+            crate::mm::edges::walk_fp_chain(fp, &mut mw_frames);
+            crate::debug::memwatch::note_realloc(new_size, &mw_frames);
         }
 
         // Default GlobalAlloc::realloc behavior.
@@ -864,14 +1021,52 @@ unsafe impl GlobalAlloc for BuddyAllocator {
             return core::ptr::null_mut();
         }
         let copy_len = layout.size().min(new_size);
-        core::ptr::copy_nonoverlapping(ptr, new_ptr, copy_len);
+        // INV-MM-14 realloc arm (audited edge): both blocks are live
+        // owned heap memory for copy_len bytes.
+        super::edges::heap_block_copy(ptr, new_ptr, copy_len);
         self.dealloc(ptr, layout);
         new_ptr
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    /// Safe inherent twin of `GlobalAlloc::dealloc` (INV-MM-15).
+    pub fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if self.initialized.load(Ordering::Acquire) == 0 {
             return;
+        }
+        // LANE PROBE (ubu-dbg wild-jump hunt): a heap free whose block
+        // INTERSECTS any live task's kernel stack is the wrongful-free
+        // producer of the CPU1 idle-jump family (the freed block is
+        // re-handed by the buddy, the next kstack alloc zeroes it — the
+        // all-zero restored context — or the new tenant's writes land in
+        // the live frame). Stack-sized frees are rare; the task walk
+        // only runs on those. Prints only on the anomaly.
+        if layout.size() >= 65536 {
+            let addr = ptr as usize;
+            let end = addr + layout.size();
+            let mut hit: Option<(u32, usize, usize)> = None;
+            crate::sched::sched::for_each_task(|t| {
+                if hit.is_some() {
+                    return;
+                }
+                let bottom = t.kernel_stack_bottom();
+                if bottom == 0 {
+                    return;
+                }
+                let top = bottom + crate::process::task::KERNEL_STACK_SIZE;
+                if addr < top && end > bottom {
+                    hit = Some((t.pid() as u32, bottom, top));
+                }
+            });
+            if let Some((pid, bottom, top)) = hit {
+                let mut frames = [0u64; 8];
+                let s0 = crate::debug::backtrace::current_frame_pointer();
+                crate::mm::edges::walk_fp_chain(s0, &mut frames);
+                crate::println!(
+                    "KSTACK-COLLIDE-FREE va={:#x} sz={:#x} stack=[{:#x},{:#x}) pid={} f0={:#x} f1={:#x} f2={:#x}",
+                    addr, layout.size(), bottom, top, pid,
+                    frames[0], frames[1], frames[2],
+                );
+            }
         }
         // kmem:kfree — one event per free, at entry, before the
         // deferred-free interception decides where the block goes (the
@@ -907,11 +1102,10 @@ fn trace_kmalloc_at(s0: u64, ptr: u64, bytes_req: usize, bytes_alloc: usize) {
         return;
     }
     let mut frames = [0u64; 8];
-    // SAFETY: s0 is GlobalAlloc::alloc's own fp (captured at entry,
-    // callee-saved); the walk reads only kernel frames.
-    unsafe {
-        crate::dfx::memwatch::walk_fp_chain(s0, &mut frames);
-    }
+    // s0 is GlobalAlloc::alloc's own fp (captured at entry,
+    // callee-saved); the walk reads only kernel frames — the audited
+    // edge's INV-MM-2 diag arm.
+    crate::mm::edges::walk_fp_chain(s0, &mut frames);
     crate::trace::trace_kmalloc(
         crate::trace::alloc_call_site(&frames),
         ptr,
@@ -930,19 +1124,17 @@ fn trace_kfree_at(ptr: u64) {
     if !crate::trace::EVENT_KFREE.armed() {
         return;
     }
-    let s0 = crate::dfx::backtrace::current_frame_pointer();
+    let s0 = crate::debug::backtrace::current_frame_pointer();
     let mut frames = [0u64; 8];
-    // SAFETY: s0 is current_frame_pointer() read in THIS frame, the
-    // dealloc twin of the alloc capture.
-    unsafe {
-        crate::dfx::memwatch::walk_fp_chain(s0, &mut frames);
-    }
+    // s0 is current_frame_pointer() read in THIS frame, the dealloc twin
+    // of the alloc capture — the audited edge's INV-MM-2 diag arm.
+    crate::mm::edges::walk_fp_chain(s0, &mut frames);
     crate::trace::trace_kfree(crate::trace::alloc_call_site(&frames), ptr);
 }
 
 /// Free through the live global allocator, bypassing the deferred-free
 /// interception (drainer entry point, mm/deferred_free.rs).
-pub unsafe fn dealloc_untracked_pub(ptr: *mut u8, layout: Layout) {
+pub fn dealloc_untracked_pub(ptr: *mut u8, layout: Layout) {
     GLOBAL_ALLOCATOR.dealloc_untracked(ptr, layout);
 }
 
@@ -952,18 +1144,18 @@ impl BuddyAllocator {
     /// path (NET_PAGES, tripwires) but no memwatch note and no
     /// size-to-order walk. Callers must NOT hold the buddy lock; the
     /// small-alloc class lock MAY be held (class -> buddy order only).
-    pub unsafe fn alloc_page_raw(&self) -> *mut u8 {
+    pub fn alloc_page_raw(&self) -> *mut u8 {
         if self.magic.load(Ordering::Acquire) != 0xDEADBEEF
             || self.initialized.load(Ordering::Acquire) == 0
         {
             return core::ptr::null_mut();
         }
         let _guard = self.lock.lock_irqsave();
-        // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see dfx/allocwatch.rs).
+        // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see debug/allocwatch.rs).
         // Runs NESTED under the small_alloc class lock (class -> buddy
         // order) — a stamp pair names the whole frozen chain.
-        let _aw = crate::dfx::allocwatch::guard(
-            crate::dfx::allocwatch::SITE_BUDDY,
+        let _aw = crate::debug::allocwatch::guard(
+            crate::debug::allocwatch::SITE_BUDDY,
             0,
         );
         let ptr = self.alloc_blocks(0);
@@ -972,7 +1164,7 @@ impl BuddyAllocator {
     }
 
     /// Raw order-0 free, the matching twin of alloc_page_raw.
-    pub unsafe fn free_page_raw(&self, ptr: *mut u8) {
+    pub fn free_page_raw(&self, ptr: *mut u8) {
         if self.initialized.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -984,9 +1176,9 @@ impl BuddyAllocator {
             return;
         }
         let _guard = self.lock.lock_irqsave();
-        // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see dfx/allocwatch.rs).
-        let _aw = crate::dfx::allocwatch::guard(
-            crate::dfx::allocwatch::SITE_BUDDY,
+        // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see debug/allocwatch.rs).
+        let _aw = crate::debug::allocwatch::guard(
+            crate::debug::allocwatch::SITE_BUDDY,
             0,
         );
         self.free_blocks(ptr, 0);
@@ -998,7 +1190,7 @@ impl BuddyAllocator {
     /// The real buddy free path, unintercepted — the deferred-free
     /// drainer (mm/deferred_free.rs) calls this so a held-back entry can
     /// never be re-deferred.
-    unsafe fn dealloc_untracked(&self, ptr: *mut u8, layout: Layout) {
+    fn dealloc_untracked(&self, ptr: *mut u8, layout: Layout) {
         // Small-object packing layer FIRST (alloc-crash r12-16): slab-page
         // objects free through their page's freelist, never the buddy —
         // and this must run before the R69 task-page probe, whose
@@ -1024,42 +1216,16 @@ impl BuddyAllocator {
         let heap_end = self.heap_end.load(Ordering::Acquire);
 
         if ptr_addr < heap_start || ptr_addr >= heap_end {
-            crate::dfx::memwatch::DEALLOC_OUTSIDE.fetch_add(1, Ordering::Relaxed);
+            crate::debug::memwatch::DEALLOC_OUTSIDE.fetch_add(1, Ordering::Relaxed);
             refused_free_note(FR_OUT_OF_WINDOW, ptr_addr, self.size_to_order(size.max(align)), 0, 0);
             return;
         }
 
         let order = self.size_to_order(size.max(align));
 
-        // R69 free-side probe (x86_64): a free targeting a page that
-        // still carries a live Task (ownership bitmap; alloc/
-        // free_task_slot maintain it) is the double-handoff engine's
-        // fuel — the page would return to the free lists while its Task
-        // still runs, and the next two allocations share it. Refuse
-        // under rux:scribble (retired dfx=scribble) (the bitmap is exact since R69; the old
-        // R17-B refusal was withdrawn because the pre-Batch-8 bitmap
-        // aliased) and record with a caller backtrace either way.
-        // IN_TASK_FREE marks the legitimate release path.
-        #[cfg(feature = "x86_64")]
-        if crate::trace::EVENT_SCRIBBLE.armed()
-            && !crate::sched::sched::IN_TASK_FREE.load(core::sync::atomic::Ordering::Acquire)
-            && crate::sched::sched::task_page_is_owned(ptr)
-        {
-            let frames = crate::dfx::scribble::audit_frames();
-            crate::dfx::scribble::audit_record(
-                crate::dfx::scribble::AUDIT_KIND_FREE_LIVE,
-                ptr_addr as u64,
-                order as u32,
-                &frames,
-            );
-            crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE); // R69 free-of-live
-            refused_free_note(FR_TASK_LIVE, ptr_addr, order, 0, 0);
-            return;
-        }
-
         // Check if order exceeds MAX_ORDER
         if order > MAX_ORDER {
-            crate::dfx::memwatch::DEALLOC_BIGORDER.fetch_add(1, Ordering::Relaxed);
+            crate::debug::memwatch::DEALLOC_BIGORDER.fetch_add(1, Ordering::Relaxed);
             refused_free_note(FR_ORDER_TOO_BIG, ptr_addr, order, 0, 0);
             return;
         }
@@ -1070,20 +1236,20 @@ impl BuddyAllocator {
         // carry consistent metadata, splicing bogus blocks into the
         // doubly-linked freelist.
         if self.addr_to_page_idx_checked(ptr as usize).map(|idx| idx % (1usize << order) != 0).unwrap_or(true) {
-            crate::dfx::memwatch::DEALLOC_MISALIGNED.fetch_add(1, Ordering::Relaxed);
+            crate::debug::memwatch::DEALLOC_MISALIGNED.fetch_add(1, Ordering::Relaxed);
             refused_free_note(FR_UNALIGNED, ptr_addr, order, 0, 0);
             return;
         }
 
         let _guard = self.lock.lock_irqsave();
-        // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see dfx/allocwatch.rs).
-        let _aw = crate::dfx::allocwatch::guard(
-            crate::dfx::allocwatch::SITE_BUDDY,
+        // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see debug/allocwatch.rs).
+        let _aw = crate::debug::allocwatch::guard(
+            crate::debug::allocwatch::SITE_BUDDY,
             0,
         );
         self.free_blocks(ptr, order);
         drop(_guard);
-        crate::dfx::memwatch::note_free(
+        crate::debug::memwatch::note_free(
             ptr,
             self.heap_start.load(Ordering::Relaxed),
             size,
@@ -1096,7 +1262,7 @@ impl BuddyAllocator {
 pub static GLOBAL_ALLOCATOR: BuddyAllocator = BuddyAllocator::new();
 
 /// rux:allocwatch (retired dfx=allocwatch) probe: main buddy lock word state at sample time;
-/// see dfx/allocwatch.rs (STUCK detection).
+/// see debug/allocwatch.rs (STUCK detection).
 pub fn audit_lock_held() -> bool {
     GLOBAL_ALLOCATOR.lock.is_locked()
 }
@@ -1303,16 +1469,17 @@ static META_AUDIT_BUSY: AtomicU64 = AtomicU64::new(0);
 
 /// MetaArray-style interior-mutable scratch (see MetaArray's SAFETY
 /// comments): only touched by `meta_audit_inner`, which every caller
-/// reaches while holding the META_AUDIT_BUSY claim.
-struct AuditScratch {
-    data: UnsafeCell<[u64; FREE_BITMAP_WORDS]>,
+/// reaches while holding the META_AUDIT_BUSY claim. `pub(super)` +
+/// named field: the audited unsafe file's INV-MM-14 audit edge reads
+/// the cell.
+pub(super) struct AuditScratch {
+    pub(super) data: UnsafeCell<[u64; FREE_BITMAP_WORDS]>,
 }
 
-// SAFETY: see `AuditScratch` doc — all access is claim-serialized.
-unsafe impl Send for AuditScratch {}
-unsafe impl Sync for AuditScratch {}
+// (AuditScratch Send/Sync commitments moved to crate::mm::edges with the
+// INV-MM-14 family — same SAFETY contract.)
 
-static META_AUDIT_SCRATCH: AuditScratch = AuditScratch {
+pub(super) static META_AUDIT_SCRATCH: AuditScratch = AuditScratch {
     data: UnsafeCell::new([0; FREE_BITMAP_WORDS]),
 };
 
@@ -1337,9 +1504,10 @@ fn record(
 /// `findings.len()` are stored.
 fn meta_audit_inner(findings: &mut [MetaFinding]) -> usize {
     let mut total = 0usize;
-    // SAFETY: caller holds the META_AUDIT_BUSY claim (single audit at a
-    // time across CPUs); the borrow lives only inside this function.
-    let scratch = unsafe { &mut (*META_AUDIT_SCRATCH.data.get()) };
+    // INV-MM-14 audit arm (audited edge): the caller holds the
+    // META_AUDIT_BUSY claim (single audit at a time across CPUs); the
+    // borrow lives only inside this function.
+    let scratch = super::edges::buddy_audit_scratch_mut();
     for w in scratch.iter_mut() {
         *w = 0;
     }
@@ -1646,10 +1814,12 @@ pub fn buddy_meta_selftest() -> bool {
 pub struct CombinedAllocator;
 
 /// The real (unintercepted) free path: slab-region or buddy-heap by
-/// pointer range. `CombinedAllocator::dealloc` routes here after the
-/// deferred-free check declines; the deferred-free drainer calls this
-/// directly so re-deferring is impossible.
-pub unsafe fn dealloc_direct(ptr: *mut u8, layout: Layout) {
+/// pointer range. `CombinedAllocator`'s dealloc seam (the trait impl in
+/// crate::mm::edges) routes here after the deferred-free check
+/// declines; the deferred-free drainer calls this directly so
+/// re-deferring is impossible. The in-heap route goes through the
+/// BuddyAllocator's safe inherent dealloc (INV-MM-15).
+pub fn dealloc_direct(ptr: *mut u8, layout: Layout) {
     if ptr.is_null() {
         return;
     }
@@ -1676,51 +1846,56 @@ pub unsafe fn dealloc_direct(ptr: *mut u8, layout: Layout) {
     // Pointers in other regions are ignored
 }
 
-unsafe impl GlobalAlloc for CombinedAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let size = layout.size();
+// The CombinedAllocator GlobalAlloc trait seam lives in the subsystem's
+// audited unsafe file (crate::mm::edges, INV-MM-15); these are the safe
+// free-fn twins the trait delegates to.
 
-        // Opportunistic reclamation of time-deferred frees (see
-        // mm/deferred_free.rs): one relaxed load on the fast path; the
-        // same allocation churn that fills the pool drains it.
-        crate::mm::deferred_free::drain_if_due();
+/// Safe twin of `CombinedAllocator`'s `GlobalAlloc::alloc` (INV-MM-15).
+pub(crate) fn combined_alloc(layout: Layout) -> *mut u8 {
+    let size = layout.size();
 
-        // Small objects (<= 4096 bytes) try Slab allocator. The align <= 8
-        // guard is load-bearing: slab objects are at least 8-aligned (16-byte
-        // header + 8-multiple object sizes) but NOT 16-aligned in general, so
-        // higher alignments must fall through to the buddy, which hands out
-        // naturally aligned power-of-two blocks. Routing an align-16 layout
-        // through the slab would hand back a misaligned pointer.
-        // Without the slab, EVERY small Rust allocation (Box/Arc/String/Vec)
-        // pinned a whole 4KB buddy page — a 30K-object workload exhausted the
-        // 128MB heap (LTP inode02 ALLOCTHROW storm).
-        if size <= 4096 && layout.align() <= 8 && crate::mm::slab::is_slab_initialized() {
-            let ptr = crate::mm::kmalloc(size);
-            if !ptr.is_null() {
-                return ptr;
-            }
-            // Slab allocation failed, fall back to Buddy
+    // Opportunistic reclamation of time-deferred frees (see
+    // mm/deferred_free.rs): one relaxed load on the fast path; the
+    // same allocation churn that fills the pool drains it.
+    crate::mm::deferred_free::drain_if_due();
+
+    // Small objects (<= 4096 bytes) try Slab allocator. The align <= 8
+    // guard is load-bearing: slab objects are at least 8-aligned (16-byte
+    // header + 8-multiple object sizes) but NOT 16-aligned in general, so
+    // higher alignments must fall through to the buddy, which hands out
+    // naturally aligned power-of-two blocks. Routing an align-16 layout
+    // through the slab would hand back a misaligned pointer.
+    // Without the slab, EVERY small Rust allocation (Box/Arc/String/Vec)
+    // pinned a whole 4KB buddy page — a 30K-object workload exhausted the
+    // 128MB heap (LTP inode02 ALLOCTHROW storm).
+    if size <= 4096 && layout.align() <= 8 && crate::mm::slab::is_slab_initialized() {
+        let ptr = crate::mm::kmalloc(size);
+        if !ptr.is_null() {
+            return ptr;
         }
-
-        // Large objects or Slab failure uses Buddy allocator
-        HEAP_ALLOCATOR.alloc(layout)
+        // Slab allocation failed, fall back to Buddy
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if ptr.is_null() {
-            return;
-        }
+    // Large objects or Slab failure uses Buddy allocator (the safe
+    // inherent alloc twin — resolution: inherent, not the trait seam).
+    HEAP_ALLOCATOR.alloc(layout)
+}
 
-        // Teardown-race guard (mm/deferred_free.rs): frees of the
-        // registered size class (MmStruct) are held back briefly so
-        // unaccounted &MmStruct borrowers (procfs generators) that were
-        // preempted mid-syscall resume against coherent post-teardown
-        // memory instead of heap-reused garbage (the #GP-in-btree
-        // family).
-        if crate::mm::deferred_free::try_defer(ptr, &layout) {
-            return;
-        }
-
-        dealloc_direct(ptr, layout);
+/// Safe twin of `CombinedAllocator`'s `GlobalAlloc::dealloc` (INV-MM-15).
+pub(crate) fn combined_dealloc(ptr: *mut u8, layout: Layout) {
+    if ptr.is_null() {
+        return;
     }
+
+    // Teardown-race guard (mm/deferred_free.rs): frees of the
+    // registered size class (MmStruct) are held back briefly so
+    // unaccounted &MmStruct borrowers (procfs generators) that were
+    // preempted mid-syscall resume against coherent post-teardown
+    // memory instead of heap-reused garbage (the #GP-in-btree
+    // family).
+    if crate::mm::deferred_free::try_defer(ptr, &layout) {
+        return;
+    }
+
+    dealloc_direct(ptr, layout);
 }

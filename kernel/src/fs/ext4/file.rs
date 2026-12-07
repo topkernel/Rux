@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -114,10 +115,10 @@ impl<'a> DioReadDst<'a> {
                 Some(src.len())
             }
             DioReadDst::User { va, .. } => {
-                // SAFETY: exception-table copy into the access_ok'd
+                // exception-table copy into the access_ok'd
                 // user window; uncopied tail truncates (short read).
                 let uncopied =
-                    unsafe { crate::arch::uaccess::copy_to_user((*va + off) as *mut u8, src.as_ptr(), src.len()) };
+                    crate::fs::edges::copy_to_user_bytes_at((*va + off) as *mut u8, 0, src);
                 if uncopied >= src.len() {
                     None
                 } else {
@@ -158,9 +159,9 @@ impl<'a> DioReadDst<'a> {
     fn first_ptr(&mut self, off: usize) -> *mut u8 {
         match self {
             DioReadDst::Staging(buf) => {
-                // SAFETY: off <= buf.len() (callers pass in-range dst
+                // off <= buf.len() (callers pass in-range dst
                 // offsets); the pointer is used within this borrow.
-                unsafe { (**buf).as_mut_ptr().add(off) }
+                (**buf)[off..].as_mut_ptr()
             }
             DioReadDst::User { pins, .. } => pins.first_ptr(off) as *mut u8,
         }
@@ -198,13 +199,34 @@ fn ext4_dio_read_batched(
     const MAX_MERGE_BLOCKS: u64 = 256;
     let sectors_per_block = (block_size / 512) as u64;
 
-    let mut completions: [IoCompletion; MAX_BATCH] = [const { IoCompletion::new() }; MAX_BATCH];
+    // The batch state is on the heap.  On the stack these ten arrays
+    // were a 10,520-byte frame — two thirds of a 16 KiB kernel stack
+    // before the callers are counted.  Every slot in use is assigned
+    // before it is read, so the drain state is allocated once per call
+    // and reused across drains.
+    let mut completions: alloc::vec::Vec<IoCompletion> =
+        (0..MAX_BATCH).map(|_| IoCompletion::new()).collect();
     // Per in-flight request: (dst offset in buf, file offset, bytes).
-    let mut req_dst = [0usize; MAX_BATCH];
-    let mut req_off = [0u64; MAX_BATCH];
-    let mut req_len = [0usize; MAX_BATCH];
+    let mut req_dst: alloc::vec::Vec<usize> = alloc::vec![0; MAX_BATCH];
+    let mut req_off: alloc::vec::Vec<u64> = alloc::vec![0; MAX_BATCH];
+    let mut req_len: alloc::vec::Vec<usize> = alloc::vec![0; MAX_BATCH];
     // Device-side start sector of each run (the fusion key).
-    let mut req_sector = [0u64; MAX_BATCH];
+    let mut req_sector: alloc::vec::Vec<u64> = alloc::vec![0; MAX_BATCH];
+    // Drain state (see the drain! macro below).
+    const MAX_SEGS: usize = crate::drivers::virtio::MAX_SG_SEGS_PER_CHAIN;
+    const GUP_SEG_CAP: usize = 128;
+    let empty_seg = crate::drivers::blkdev::DmaSeg {
+        ptr: core::ptr::null_mut(),
+        len: 0,
+    };
+    let mut chain_run: alloc::vec::Vec<usize> = alloc::vec![0; MAX_BATCH];
+    let mut chain_dst: alloc::vec::Vec<usize> = alloc::vec![0; MAX_BATCH];
+    let mut chain_len: alloc::vec::Vec<usize> = alloc::vec![0; MAX_BATCH];
+    let mut chain_armed: alloc::vec::Vec<bool> = alloc::vec![false; MAX_BATCH];
+    let mut segs: alloc::vec::Vec<crate::drivers::blkdev::DmaSeg> =
+        alloc::vec![empty_seg; MAX_SEGS];
+    let mut gup_segs: alloc::vec::Vec<crate::drivers::blkdev::DmaSeg> =
+        alloc::vec![empty_seg; GUP_SEG_CAP];
     let mut count = 0usize;
     let mut blocks_in_window: u64 = 0;
 
@@ -278,33 +300,18 @@ fn ext4_dio_read_batched(
     macro_rules! drain {
         () => {{
             if count > 0 {
-                const MAX_SEGS: usize =
-                    crate::drivers::virtio::MAX_SG_SEGS_PER_CHAIN;
-                // GUP packing cap: bounded stack segment array (2 KiB),
-                // clipped by the negotiated seg_max at drain time.
-                const GUP_SEG_CAP: usize = 128;
-                // Flat chain list: chain c covers [chain_dst[c],
-                // +chain_len[c]) of the request inside run chain_run[c];
-                // chain_armed[c] = false marks a range that could NOT be
-                // submitted (SG refused / pin hole / table full) — the
-                // settle phase re-serves it per-block instead of waiting.
-                let mut chain_run = [0usize; MAX_BATCH];
-                let mut chain_dst = [0usize; MAX_BATCH];
-                let mut chain_len = [0usize; MAX_BATCH];
-                let mut chain_armed = [false; MAX_BATCH];
+                // GUP packing cap: the segment array is clipped by the
+                // negotiated seg_max at drain time.
+                // Flat chain list (allocated once per call, above): chain
+                // c covers [chain_dst[c], +chain_len[c]) of the request
+                // inside run chain_run[c]; chain_armed[c] = false marks a
+                // range that could NOT be submitted (SG refused / pin hole
+                // / table full) — the settle phase re-serves it per-block
+                // instead of waiting.
                 let mut chains = 0usize;
                 let mut cut_at = usize::MAX;
 
-                let mut segs: [crate::drivers::blkdev::DmaSeg; MAX_SEGS] =
-                    [crate::drivers::blkdev::DmaSeg {
-                        ptr: core::ptr::null_mut(),
-                        len: 0,
-                    }; MAX_SEGS];
-                let mut gup_segs: [crate::drivers::blkdev::DmaSeg; GUP_SEG_CAP] =
-                    [crate::drivers::blkdev::DmaSeg {
-                        ptr: core::ptr::null_mut(),
-                        len: 0,
-                    }; GUP_SEG_CAP];
+                // segs / gup_segs: allocated once per call, above.
                 // GUP chain geometry from the negotiated ring depth.
                 let gup_slot = (*fs.device).private_data
                     .map(|p| p as usize)
@@ -395,9 +402,7 @@ fn ext4_dio_read_batched(
                                     }
                                     _ => unreachable!(),
                                 };
-                                let slice = unsafe {
-                                    core::slice::from_raw_parts_mut(base, req_len[r])
-                                };
+                                let slice = crate::fs::edges::kernel_slice_mut_at(base, 0, req_len[r]);
                                 let ok = crate::drivers::blkdev::blkdev_read_async(
                                     fs.device,
                                     req_sector[r],
@@ -554,15 +559,21 @@ fn ext4_dio_read_batched(
                     }
                     completions[c].reset();
                 }
-                count = 0;
-                blocks_in_window = 0;
                 if cut_at != usize::MAX && cut_at < total_read {
                     total_read = cut_at;
                 }
                 buf_offset = total_read;
-                current_offset = offset + total_read as u64;
             }
         }};
+    }
+    // A drain that the read loop continues after: restart the batch counters.
+    macro_rules! drain_mid {
+        () => {
+            drain!();
+            count = 0;
+            blocks_in_window = 0;
+            current_offset = offset + total_read as u64;
+        };
     }
 
     // Outer resume loop (GUP-DIO): the drain's descriptor-budget wave
@@ -586,7 +597,7 @@ fn ext4_dio_read_batched(
                     continue;
                 }
                 None => {
-                    drain!();
+                    drain_mid!();
                     return Some(total_read.min(buf_offset));
                 }
             }
@@ -606,7 +617,7 @@ fn ext4_dio_read_batched(
         ) {
             Ok(v) => v,
             Err(_) => {
-                drain!();
+                drain_mid!();
                 if total_read > 0 {
                     return Some(total_read);
                 }
@@ -640,7 +651,7 @@ fn ext4_dio_read_batched(
                     current_offset += n as u64;
                 }
                 None => {
-                    drain!();
+                    drain_mid!();
                     return Some(total_read);
                 }
             }
@@ -679,14 +690,14 @@ fn ext4_dio_read_batched(
                     continue;
                 }
                 None => {
-                    drain!();
+                    drain_mid!();
                     return Some(total_read.min(buf_offset));
                 }
             }
         }
 
         if count == MAX_BATCH || blocks_in_window + n > MAX_BLOCKS_PER_WINDOW {
-            drain!();
+            drain_mid!();
         }
 
         let span_bytes = n as usize * block_size;
@@ -834,22 +845,24 @@ impl ReadDst {
     /// semantics: a fault at the first byte is EFAULT, a fault mid-copy is
     /// a short read).
     ///
-    /// # Safety
-    /// `src` must hold `bytes` readable bytes; Kernel variant pointer must
-    /// have `len` writable bytes, User variant must be access_ok-validated.
-    unsafe fn put(&self, off: usize, src: *const u8, bytes: usize) -> Result<usize, i32> {
+    /// Caller obligations: `src`+`src_off` must hold `bytes` readable
+    /// bytes; Kernel variant pointer must have `len` writable bytes,
+    /// User variant must be access_ok-validated.
+    fn put(&self, off: usize, src: *const u8, src_off: usize, bytes: usize) -> Result<usize, i32> {
         match self {
             ReadDst::Kernel(dst, _) => {
-                // SAFETY: caller guarantees dst+off+bytes is in bounds.
-                unsafe { core::ptr::copy_nonoverlapping(src, dst.add(off), bytes) };
+                // caller guarantees dst+off+bytes is in bounds.
+                crate::fs::edges::kcopy(*dst, off, src, src_off, bytes);
                 Ok(bytes)
             }
             ReadDst::Discard(_) => Ok(bytes), // warm-up read: data lands in the page cache
             ReadDst::User(dst, _) => {
-                // SAFETY: exception-table copy; uncopied bytes truncate.
-                let uncopied = unsafe {
-                    crate::arch::uaccess::copy_to_user(dst.add(off), src, bytes)
-                };
+                // exception-table copy; uncopied bytes truncate.
+                let uncopied = crate::fs::edges::copy_to_user_bytes_at(
+                    *dst,
+                    off,
+                    crate::fs::edges::kernel_slice_at(src, src_off, bytes),
+                );
                 if uncopied >= bytes {
                     // Nothing delivered: the page is unmapped — report the
                     // fault instead of a silent 0-byte "EOF" (the r8
@@ -865,17 +878,16 @@ impl ReadDst {
     /// Zero-fill `bytes` at `off` (sparse holes). Returns bytes filled;
     /// `Err(EFAULT)` on an immediate full user fault.
     ///
-    /// # Safety
     /// Same destination validity as `put`.
-    unsafe fn put_zeroes(&self, off: usize, bytes: usize) -> Result<usize, i32> {
+    fn put_zeroes(&self, off: usize, bytes: usize) -> Result<usize, i32> {
         // The zero page: ext4 block_size-sized static is overkill — copy in
         // 4 KiB chunks from a small const zero block.
         static ZEROS: [u8; 4096] = [0u8; 4096];
         let mut done = 0usize;
         while done < bytes {
             let n = core::cmp::min(4096, bytes - done);
-            // SAFETY: same destination validity as put.
-            let c = unsafe { self.put(off + done, ZEROS.as_ptr(), n)? };
+            // same destination validity as put.
+            let c = self.put(off + done, ZEROS.as_ptr(), 0, n)?;
             if c < n {
                 break; // user fault: short read
             }
@@ -921,24 +933,25 @@ impl WriteSrc {
     /// a valid prefix of the bytes at `dst` plus zero-fill beyond, per
     /// the uaccess primitive's contract).
     ///
-    /// # Safety
-    /// `dst` must be a valid writable kernel destination for `n` bytes
-    /// (a page-cache frame span). Never call this with a spinlock held:
-    /// the User arm's fault path can sleep (mapped-but-not-resident user
-    /// pages are demand-filled by the trap handler).
-    unsafe fn copy_to_frame(&self, off: usize, dst: *mut u8, n: usize) -> usize {
+    /// Caller obligations: `dst`+`dst_off` must be a valid writable
+    /// kernel destination for `n` bytes (a page-cache frame span). Never
+    /// call this with a spinlock held: the User arm's fault path can
+    /// sleep (mapped-but-not-resident user pages are demand-filled by
+    /// the trap handler).
+    fn copy_to_frame(&self, off: usize, dst: *mut u8, dst_off: usize, n: usize) -> usize {
         match self {
-            // SAFETY: caller guarantees the kernel source pointer and
+            // caller guarantees the kernel source pointer and
             // destination validity.
             WriteSrc::Kernel(p, _) => {
-                unsafe { core::ptr::copy_nonoverlapping(p.add(off), dst, n) };
+                crate::fs::edges::kcopy(dst, dst_off, *p, off, n);
                 0
             }
-            // SAFETY: exception-table copy from user memory — any
+            // exception-table copy from user memory — any
             // address is sound to pass.
-            WriteSrc::User(p, _) => unsafe {
-                crate::arch::uaccess::copy_from_user(dst, p.add(off), n)
-            },
+            WriteSrc::User(p, _) => {
+                let d = crate::fs::edges::kernel_slice_mut_at(dst, dst_off, n);
+                crate::fs::edges::copy_from_user_bytes_at(d, *p, off)
+            }
         }
     }
 }
@@ -1001,8 +1014,8 @@ fn ext4_file_read_cached_dst(
         // attribution). The probe's copy bracket is skipped on the
         // user-fault early returns below — a diagnostic undercount on
         // the EFAULT path only, never on the benchmark's fast path.
-        let probe = crate::dfx::filerd::on();
-        let t_pin = if probe { crate::dfx::filerd::now() } else { 0 };
+        let probe = crate::debug::filerd::on();
+        let t_pin = if probe { crate::debug::filerd::now() } else { 0 };
         // oc-rc: claim the entry ONCE for the pin AND the unpin — the
         // second bank-claim + probe + strong-count pair the old
         // put_range re-paid per run was ~half the pin+unpin cost of a
@@ -1011,10 +1024,10 @@ fn ext4_file_read_cached_dst(
         let (run_len, entry) =
             cache.get_range_with_entry(fs_id, ino, page_index, &mut run[..want]);
         if probe {
-            crate::dfx::filerd::charge(&crate::dfx::filerd::PIN_CYCLES, t_pin);
+            crate::debug::filerd::charge(&crate::debug::filerd::PIN_CYCLES, t_pin);
         }
         if run_len > 0 {
-            let t_copy = if probe { crate::dfx::filerd::now() } else { 0 };
+            let t_copy = if probe { crate::debug::filerd::now() } else { 0 };
             // Copy the run in MERGED groups: physically-contiguous pinned
             // pages (direct-map neighbors, run[j].1 == run[j-1].1 + block)
             // are served by ONE dst.put — one copy_to_user (one AC bracket,
@@ -1032,23 +1045,23 @@ fn ext4_file_read_cached_dst(
                 // rux:exthunt (retired dfx=exthunt): frame-hit truth for the run's first page
                 // (a poisoned frame shows zeros here) — see exthunt_rd_hit.
                 if i == 0 {
-                    // SAFETY: page_data is a valid page-aligned pointer of
+                    // page_data is a valid page-aligned pointer of
                     // block_size bytes pinned by get_range_into.
-                    unsafe {
+                    {
                         let pd = run[0].1;
                         crate::fs::ext4::extent::exthunt_rd_hit(
                             ino,
                             page_index,
-                            *pd,
-                            *pd.add(1),
+                            crate::fs::edges::volatile_read(pd),
+                            crate::fs::edges::volatile_read_at(pd, 1),
                         );
                     }
                 }
-                // SAFETY: page_data pointers are valid page-aligned
+                // page_data pointers are valid page-aligned
                 // pointers of block_size bytes pinned by get_range_into;
                 // the copy length is bounded by the contiguous span and the
                 // remaining request bytes.
-                unsafe {
+                {
                     let avail = block_size_usize - in_page_off;
                     let mut span = avail;
                     let mut k = 1usize;
@@ -1060,7 +1073,7 @@ fn ext4_file_read_cached_dst(
                         k += 1;
                     }
                     let copy_len = core::cmp::min(remaining_now, span);
-                    let copied = match dst.put(buf_offset, run[i].1.add(in_page_off), copy_len) {
+                    let copied = match dst.put(buf_offset, run[i].1, in_page_off, copy_len) {
                         Ok(c) => c,
                         Err(e) => {
                             // Immediate full user fault: EFAULT when nothing
@@ -1091,9 +1104,9 @@ fn ext4_file_read_cached_dst(
                 }
             }
             if probe {
-                crate::dfx::filerd::charge(&crate::dfx::filerd::COPY_CYCLES, t_copy);
+                crate::debug::filerd::charge(&crate::debug::filerd::COPY_CYCLES, t_copy);
             }
-            let t_unpin = if probe { crate::dfx::filerd::now() } else { 0 };
+            let t_unpin = if probe { crate::debug::filerd::now() } else { 0 };
             // run_len > 0 implies get_range_with_entry pinned this run
             // inside `entry` — the Option is always Some on this path
             // (unwrap is the loud failure if that invariant breaks).
@@ -1104,14 +1117,14 @@ fn ext4_file_read_cached_dst(
                 &run[..run_len],
             );
             if probe {
-                crate::dfx::filerd::charge(&crate::dfx::filerd::UNPIN_CYCLES, t_unpin);
+                crate::debug::filerd::charge(&crate::debug::filerd::UNPIN_CYCLES, t_unpin);
             }
             continue;
         }
 
         // rux:filerd (retired dfx=filerd): this read call fell off the warm path.
         if probe {
-            crate::dfx::filerd::note_miss();
+            crate::debug::filerd::note_miss();
         }
 
         // Cache miss on the first page: batch-fill from here. The window
@@ -1201,9 +1214,9 @@ fn ext4_file_read_cached_dst(
                     );
                     let avail = block_size_usize - page_offset;
                     let copy_len = core::cmp::min(remaining, avail);
-                    // SAFETY: the audited ReadDst::put span — the raw
+                    // the audited ReadDst::put span — the raw
                     // window add + user/kernel copy ride its contract.
-                    match unsafe { dst.put(buf_offset, data.as_ptr().add(page_offset), copy_len) } {
+                    match dst.put(buf_offset, data.as_ptr(), page_offset, copy_len) {
                         Ok(copied) => {
                             total_read += copied;
                             buf_offset += copied;
@@ -1231,8 +1244,8 @@ fn ext4_file_read_cached_dst(
             );
             let avail = block_size_usize - page_offset;
             let zero_len = core::cmp::min(remaining, avail);
-            // SAFETY: dst validity documented on ReadDst::put_zeroes.
-            let copied = match unsafe { dst.put_zeroes(buf_offset, zero_len) } {
+            // dst validity documented on ReadDst::put_zeroes.
+            let copied = match dst.put_zeroes(buf_offset, zero_len) {
                 Ok(c) => c,
                 Err(e) => return if total_read == 0 { Err(e) } else { Ok(total_read) },
             };
@@ -1295,24 +1308,25 @@ fn fill_page_cache_batch(
 ) {
     const MAX_BATCH: usize = MAX_BATCH_DRAIN; // requests per sleep/wake cycle
 
-    // Stack-depth fix (leg-16 KSTACK-HW attribution, resize2fs chain):
-    // `core::array::from_fn` in the DEBUG build materialises the array
-    // through try_from_fn's NeverShortCircuit/erased wrapper layers —
-    // several full copies of the [IoCompletion; 128] batch alive at once,
-    // a measured ~80KB kernel-stack span (the deepest chain in the boot,
-    // the reason KERNEL_STACK_SIZE is 128KB, and ~358MB of heap at the
-    // launcher floor). The inline-const repeat constructs each element
-    // in place: no intermediate array copies. Same values, one codegen
-    // change; verified by the KSTACK-HW probe on the next roll.
-    let mut completions: [IoCompletion; MAX_BATCH] =
-        [const { IoCompletion::new() }; MAX_BATCH];
-    let mut bh_ptrs = [core::ptr::null_mut::<bio::BufferHead>(); MAX_BATCH];
+    // The batch arrays live on the HEAP.  On the stack they were 12 KiB
+    // (8 KiB of completions alone): with kernel stacks at the reference's
+    // 16 KiB THREAD_SIZE, `execve` → this read path overflowed by 232
+    // bytes (OH boot, 2026-12-05; the earlier from_fn → inline-const
+    // change only removed the debug-build copies, the array itself
+    // stayed on the stack).  One batch fill is 128 block requests against
+    // up to half a megabyte of page cache, so five small allocations per
+    // call are noise.  The completions are built element by element on
+    // the heap (no Clone, and no array temporary on the stack).
+    let mut completions: alloc::vec::Vec<IoCompletion> =
+        (0..MAX_BATCH).map(|_| IoCompletion::new()).collect();
+    let mut bh_ptrs: alloc::vec::Vec<*mut bio::BufferHead> =
+        alloc::vec![core::ptr::null_mut(); MAX_BATCH];
     // Per submitted request: first file page index, first physical block,
     // and block count (skipped/sparse pages must not shift insert indices —
     // review EXT4-H6 discipline).
-    let mut ra_idx: [u64; MAX_BATCH] = [0; MAX_BATCH];
-    let mut ra_blk: [u64; MAX_BATCH] = [0; MAX_BATCH];
-    let mut ra_len: [u32; MAX_BATCH] = [0; MAX_BATCH];
+    let mut ra_idx: alloc::vec::Vec<u64> = alloc::vec![0; MAX_BATCH];
+    let mut ra_blk: alloc::vec::Vec<u64> = alloc::vec![0; MAX_BATCH];
+    let mut ra_len: alloc::vec::Vec<u32> = alloc::vec![0; MAX_BATCH];
     let mut count = 0usize;
     let mut blocks_in_batch: u64 = 0;
 
@@ -1534,7 +1548,7 @@ fn drain_batch(
             // device EIO completed its chain — the DMA is done.
             // SAFETY: bfree_multi's contract — private (non-cached)
             // buffer, DMA quiesced (status != WAIT_TIMED_OUT above).
-            unsafe { bio::bfree_multi(bh_ptrs[i]) };
+             bio::bfree_multi(bh_ptrs[i]) ;
         }
     }
 }
@@ -1569,7 +1583,6 @@ pub(crate) enum DioWriteSrc<'a> {
     /// memory and never fault.
     User {
         pins: &'a crate::mm::gup::PinnedUserPages,
-        va: usize,
     },
 }
 
@@ -1590,11 +1603,9 @@ impl<'a> DioWriteSrc<'a> {
             DioWriteSrc::User { pins, .. } => {
                 let mut d = 0usize;
                 pins.for_each_piece(off, dst.len(), |p, l| {
-                    // SAFETY: the pin keeps the frame alive; the alias is
+                    // the pin keeps the frame alive; the alias is
                     // l readable bytes.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(p as *const u8, dst[d..].as_mut_ptr(), l)
-                    };
+                    crate::fs::edges::kcopy(dst[d..].as_mut_ptr(), 0, p as *const u8, 0, l);
                     d += l;
                     true
                 });
@@ -1612,8 +1623,8 @@ impl<'a> DioWriteSrc<'a> {
                 let (p, _) = pins
                     .next_piece(&mut o, off + 1)
                     .expect("GUP write byte_at crossed a pin hole");
-                // SAFETY: alias readability as in gather.
-                unsafe { *(p as *const u8) }
+                // alias readability as in gather.
+                crate::fs::edges::volatile_read(p as *const u8)
             }
         }
     }
@@ -2087,11 +2098,18 @@ fn ext4_file_write_src(
                                 let (seg_max, _w_budget) =
                                     crate::drivers::virtio::pci_blk_sg_limits(gup_slot);
                                 let pack_cap = seg_max.min(W_SEG_CAP);
-                                let mut segs: [crate::drivers::blkdev::DmaSeg; W_SEG_CAP] =
-                                    [crate::drivers::blkdev::DmaSeg {
+                                // Segment list on the heap (2 KiB as a stack
+                                // array, on top of this function's other
+                                // locals).
+                                let mut segs: alloc::vec::Vec<
+                                    crate::drivers::blkdev::DmaSeg,
+                                > = alloc::vec![
+                                    crate::drivers::blkdev::DmaSeg {
                                         ptr: core::ptr::null_mut(),
                                         len: 0,
-                                    }; W_SEG_CAP];
+                                    };
+                                    W_SEG_CAP
+                                ];
                                 let run_dst = buf_offset;
                                 let run_end = buf_offset + span_bytes;
                                 let mut o = run_dst;
@@ -2831,7 +2849,7 @@ pub fn allocate_indirect_block(
                 // SAFETY: bio::bread returns a valid BufferHead; b_data is a
                 // block-sized writable buffer. We zero it to initialize all
                 // second-level pointers.
-                unsafe {
+                {
                     let bh = bio::bread(fs.device, double_block)
                         .ok_or(errno::Errno::IOError.as_neg_i32())?;
 
@@ -2841,8 +2859,8 @@ pub fn allocate_indirect_block(
 
                     bio::bh_set_state_bit(&bh, crate::fs::bio::BufferState::BH_Dirty);
                     // Family b: journal registration (metadata zeroing).
-                    if let Some(handle) = crate::fs::ext4::namei::get_current_handle() {
-                        let _ = crate::fs::jbd2::jbd2_journal_dirty_metadata(&mut *handle, bh);
+                    if let Some(handle) = crate::fs::edges::current_jbd2_handle() {
+                        let _ = crate::fs::edges::jbd2_dirty_metadata(handle, bh);
                     }
                     let sync_res = bio::sync_dirty_buffer(bh);
                     bio::brelse(bh);
@@ -2869,7 +2887,7 @@ pub fn allocate_indirect_block(
                 // SAFETY: bio::bread returns a valid BufferHead; b_data is a
                 // block-sized writable buffer. We zero it to initialize block
                 // pointers.
-                unsafe {
+                {
                     let bh = bio::bread(fs.device, indirect_block)
                         .ok_or(errno::Errno::IOError.as_neg_i32())?;
 
@@ -2879,8 +2897,8 @@ pub fn allocate_indirect_block(
 
                     bio::bh_set_state_bit(&bh, crate::fs::bio::BufferState::BH_Dirty);
                     // Family b: journal registration (metadata zeroing).
-                    if let Some(handle) = crate::fs::ext4::namei::get_current_handle() {
-                        let _ = crate::fs::jbd2::jbd2_journal_dirty_metadata(&mut *handle, bh);
+                    if let Some(handle) = crate::fs::edges::current_jbd2_handle() {
+                        let _ = crate::fs::edges::jbd2_dirty_metadata(handle, bh);
                     }
                     let sync_res = bio::sync_dirty_buffer(bh);
                     bio::brelse(bh);
@@ -3566,23 +3584,23 @@ fn file_ext4(
     &crate::fs::ext4::Ext4FileSystem,
     &super::inode::Ext4Inode,
 )> {
-    // SAFETY: file.inode.get() points at the file's Option<Arc<Inode>>
+    // file.inode.get() points at the file's Option<Arc<Inode>>
     // slot, valid for the `file` borrow (INV-EXT4-FILERES above).
-    let inode = unsafe { &*file.inode.get() }.as_ref()?;
-    // SAFETY: private_data/sb are installed at open and never cleared
+    let inode = crate::fs::edges::cell_ref(&file.inode).as_ref()?;
+    // private_data/sb are installed at open and never cleared
     // while the inode lives (INV-EXT4-FILERES above).
-    let fs = unsafe {
-        &*(inode.private_data? as *const crate::fs::ext4::Ext4FileSystem)
-    };
-    let ext4_ino = unsafe { &*(inode.sb? as *const super::inode::Ext4Inode) };
+    let fs = crate::fs::edges::raw_ref(
+        inode.private_data? as *const crate::fs::ext4::Ext4FileSystem,
+    );
+    let ext4_ino = crate::fs::edges::raw_ref(inode.sb? as *const super::inode::Ext4Inode);
     Some((inode, fs, ext4_ino))
 }
 
 /// (INV-EXT4-FILERES) safe twin for the EBADF/EIO split: is the file's
 /// VFS inode slot empty at all?
 fn file_inode_missing(file: &File) -> bool {
-    // SAFETY: same slot contract as file_ext4 (INV-EXT4-FILERES above).
-    unsafe { &*file.inode.get() }.is_none()
+    // same slot contract as file_ext4 (INV-EXT4-FILERES above).
+    crate::fs::edges::cell_ref(&file.inode).is_none()
 }
 
 /// VFS read wrapper - calls ext4_file_read_cached with page cache and read-ahead
@@ -3658,9 +3676,7 @@ pub fn ext4_file_read_vfs(file: &File, buf: &mut [u8]) -> isize {
                     // serializes writers, and readers of atime tolerate
                     // torn u32 values (advisory field). stamp_atime_
                     // relatime is the audited write span.
-                    unsafe {
-                        stamp_atime_relatime(inode.sb.unwrap() as *mut super::inode::Ext4Inode);
-                    }
+                    stamp_atime_relatime(inode.sb.unwrap() as *mut super::inode::Ext4Inode);
                 }
                 read_bytes as isize
             }
@@ -3678,8 +3694,8 @@ pub fn ext4_file_read_user_vfs(file: &File, dst: *mut u8, count: usize) -> isize
     // rux:filerd (retired dfx=filerd): outer bracket for the whole fast path (the lock /
     // pin / copy / unpin / epilog phases are charged inside; the
     // residue vs their sum is resolution + ra_state + loop scaffolding).
-    let probe = crate::dfx::filerd::on();
-    let t_outer = if probe { crate::dfx::filerd::now() } else { 0 };
+    let probe = crate::debug::filerd::on();
+    let t_outer = if probe { crate::debug::filerd::now() } else { 0 };
     let Some((inode, fs, ext4_inode)) = file_ext4(file) else {
         if file_inode_missing(file) {
             return errno::Errno::BadFileNumber.as_neg_i32() as isize;
@@ -3687,11 +3703,11 @@ pub fn ext4_file_read_user_vfs(file: &File, dst: *mut u8, count: usize) -> isize
         return errno::Errno::IOError.as_neg_i32() as isize;
     };
     // Same pos-race serialization as ext4_file_read_vfs (LTP fork07).
-    let t_lock = if probe { crate::dfx::filerd::now() } else { 0 };
+    let t_lock = if probe { crate::debug::filerd::now() } else { 0 };
     let _pos_guard = file.io_lock.guard();
     let offset = file.get_pos() as u64;
     if probe {
-        crate::dfx::filerd::charge(&crate::dfx::filerd::LOCK_CYCLES, t_lock);
+        crate::debug::filerd::charge(&crate::debug::filerd::LOCK_CYCLES, t_lock);
     }
 
     let ra_state = get_or_create_ra_state(file, fs.block_size as u64);
@@ -3700,16 +3716,14 @@ pub fn ext4_file_read_user_vfs(file: &File, dst: *mut u8, count: usize) -> isize
         ReadDst::User(dst, count), ra_state,
     ) {
         Ok(read_bytes) => {
-            let t_ep = if probe { crate::dfx::filerd::now() } else { 0 };
+            let t_ep = if probe { crate::debug::filerd::now() } else { 0 };
             file.set_pos(offset + read_bytes as u64);
             if read_bytes > 0 {
                 // atime via the reference-default relatime gate
                 // (stamp_atime_relatime doc).
                 // INV-EXT4-ATIME: same contract as ext4_file_read_vfs
                 // (advisory field, io_lock serializes writers).
-                unsafe {
-                    stamp_atime_relatime(inode.sb.unwrap() as *mut super::inode::Ext4Inode);
-                }
+                stamp_atime_relatime(inode.sb.unwrap() as *mut super::inode::Ext4Inode);
                 // inotify IN_ACCESS, same as the staged read path below
                 // (line ~1240): this fast path bypasses File::read, so
                 // without an explicit notify every read(2) on an ext4
@@ -3721,16 +3735,16 @@ pub fn ext4_file_read_user_vfs(file: &File, dst: *mut u8, count: usize) -> isize
                 );
             }
             if probe {
-                crate::dfx::filerd::charge(&crate::dfx::filerd::EPILOG_CYCLES, t_ep);
-                crate::dfx::filerd::charge(&crate::dfx::filerd::OUTER_CYCLES, t_outer);
-                crate::dfx::filerd::OUTER_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                crate::debug::filerd::charge(&crate::debug::filerd::EPILOG_CYCLES, t_ep);
+                crate::debug::filerd::charge(&crate::debug::filerd::OUTER_CYCLES, t_outer);
+                crate::debug::filerd::OUTER_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
             read_bytes as isize
         }
         Err(e) => {
             if probe {
-                crate::dfx::filerd::charge(&crate::dfx::filerd::OUTER_CYCLES, t_outer);
-                crate::dfx::filerd::OUTER_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                crate::debug::filerd::charge(&crate::debug::filerd::OUTER_CYCLES, t_outer);
+                crate::debug::filerd::OUTER_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
             e as isize
         }
@@ -3822,12 +3836,10 @@ pub fn ext4_file_read_dio_user_vfs(file: &File, dst: *mut u8, count: usize) -> O
         // atime + IN_ACCESS: same discipline as ext4_file_read_user_vfs
         // (INV-EXT4-ATIME: the sb Box lives for the inode; io_lock
         // serializes; stamp_atime_relatime is the audited write span).
-        unsafe {
-            stamp_atime_relatime(
-                ext4_inode as *const super::inode::Ext4Inode
-                    as *mut super::inode::Ext4Inode,
-            );
-        }
+        stamp_atime_relatime(
+            ext4_inode as *const super::inode::Ext4Inode
+                as *mut super::inode::Ext4Inode,
+        );
         crate::fs::inotify::notify_file(file, crate::fs::inotify::inotify_events::IN_ACCESS);
     }
     Some(n as isize)
@@ -3870,16 +3882,16 @@ pub fn ext4_file_pread_dio_user_vfs(
         // syscall layer dispatches here INSTEAD of it, so mirror the
         // entry it replaces (none fired for the O_DIRECT arm).
         let atime = crate::drivers::rtc::wall_secs() as u32;
-        // SAFETY: audited advisory-field store (INV-EXT4-ATIME); the sb
+        // audited advisory-field store (INV-EXT4-ATIME); the sb
         // Box is exclusively ours while io_lock is held.
-        unsafe {
-            core::ptr::write_volatile(
-                &mut (*(ext4_inode as *const super::inode::Ext4Inode
-                    as *mut super::inode::Ext4Inode))
-                    .atime,
-                atime,
-            );
-        }
+        crate::fs::edges::volatile_write(
+            &mut crate::fs::edges::raw_mut(
+                ext4_inode as *const super::inode::Ext4Inode
+                    as *mut super::inode::Ext4Inode,
+            )
+            .atime,
+            atime,
+        );
     }
     Some(n as isize)
 }
@@ -3985,14 +3997,13 @@ pub fn ext4_file_write_vfs(file: &File, buf: &[u8]) -> isize {
     {
         // SAFETY: the audited ext4_buffered_write span (kernel-source
         // staging slice, page-cache copy discipline).
-        unsafe {
-            ext4_buffered_write(
+                    ext4_buffered_write(
                 fs,
                 inode,
                 offset,
                 WriteSrc::Kernel(buf.as_ptr(), buf.len()),
             )
-        }
+        
     } else {
         ext4_write_at_core(
             fs,
@@ -4047,8 +4058,10 @@ pub fn ext4_file_write_vfs(file: &File, buf: &[u8]) -> isize {
 /// restore), which raced concurrent plain writes on the same open file
 /// description — the write twin of the R71 read race.
 ///
-/// SAFETY: file.inode.get() fields written at open time, read-only after.
-pub unsafe fn ext4_file_write_at_vfs(file: &File, offset: u64, buf: *const u8, count: usize) -> isize {
+/// file.inode.get() fields are written at open time, read-only after;
+/// `buf` holds `count` readable bytes (the caller's raw-pointer write_at
+/// boundary — resolved through the KVIEW edge).
+pub fn ext4_file_write_at_vfs(file: &File, offset: u64, buf: *const u8, count: usize) -> isize {
     if file.flags().is_readonly() {
         return -9; // EBADF
     }
@@ -4058,9 +4071,9 @@ pub unsafe fn ext4_file_write_at_vfs(file: &File, offset: u64, buf: *const u8, c
         }
         return errno::Errno::IOError.as_neg_i32() as isize;
     };
-    // SAFETY: the fn's own contract — `buf` holds `count` readable bytes
+    // the fn's own contract — `buf` holds `count` readable bytes
     // (the caller's raw-pointer write_at boundary).
-    let data = core::slice::from_raw_parts(buf, count);
+    let data = crate::fs::edges::kernel_slice_at(buf, 0, count);
     // Same routing as write(2): plain buffered writes take the
     // delayed-allocation page-cache path (pwrite/mmap-writeback flushes
     // still come through ext4_write_at_core directly).
@@ -4069,15 +4082,13 @@ pub unsafe fn ext4_file_write_at_vfs(file: &File, offset: u64, buf: *const u8, c
             | crate::fs::file::FileFlags::O_DSYNC
             | crate::fs::file::FileFlags::O_DIRECT);
     if durability == 0 && inode.mode.is_regular_file() && !fs.read_only {
-        // SAFETY: unsafe fn body — the audited ext4_buffered_write span.
-        unsafe {
-            ext4_buffered_write(
+                    ext4_buffered_write(
                 fs,
                 inode,
                 offset,
                 WriteSrc::Kernel(data.as_ptr(), data.len()),
             )
-        }
+        
     } else {
         let written = ext4_write_at_core(
             fs,
@@ -4179,14 +4190,14 @@ pub fn ext4_file_write_user_vfs(file: &File, src: *const u8, count: usize) -> is
     let written = if durability == 0 && inode.mode.is_regular_file() && !fs.read_only {
         // SAFETY: the audited ext4_buffered_write span (user-source copy
         // contract: wsrc is access_ok-validated by the syscall layer).
-        unsafe { ext4_buffered_write(fs, inode, offset, wsrc) }
+         ext4_buffered_write(fs, inode, offset, wsrc) 
     } else {
         // Safety net (the syscall layer does not dispatch durable
         // writes here): stage the user bytes once and run the
         // write-through core, exactly like the staged path would.
         let mut staged = alloc::vec![0u8; wsrc.len()];
-        // SAFETY: staged is a valid kernel destination of wsrc.len().
-        let uncopied = unsafe { wsrc.copy_to_frame(0, staged.as_mut_ptr(), staged.len()) };
+        // staged is a valid kernel destination of wsrc.len().
+        let uncopied = wsrc.copy_to_frame(0, staged.as_mut_ptr(), 0, staged.len());
         if uncopied > 0 {
             let landed = staged.len() - uncopied;
             if landed == 0 {
@@ -4248,15 +4259,15 @@ pub fn ext4_file_pwrite_user_vfs(file: &File, offset: u64, src: *const u8, count
     let written = if durability == 0 && inode.mode.is_regular_file() && !fs.read_only {
         // SAFETY: the audited ext4_buffered_write span (user-source copy
         // contract: wsrc is access_ok-validated by the syscall layer).
-        unsafe { ext4_buffered_write(fs, inode, offset, WriteSrc::User(src, count)) }
+         ext4_buffered_write(fs, inode, offset, WriteSrc::User(src, count)) 
     } else {
         // Safety net (the syscall layer does not dispatch durable
         // pwrites here): stage once, run the write-through core —
         // exactly the staged path's shape.
         let mut staged = alloc::vec![0u8; count];
-        // SAFETY: staged is a valid kernel destination of count bytes.
+        // staged is a valid kernel destination of count bytes.
         let uncopied =
-            unsafe { WriteSrc::User(src, count).copy_to_frame(0, staged.as_mut_ptr(), count) };
+            WriteSrc::User(src, count).copy_to_frame(0, staged.as_mut_ptr(), 0, count);
         if uncopied > 0 {
             let landed = count - uncopied;
             if landed == 0 {
@@ -4330,24 +4341,22 @@ fn ext4_dio_write_gup_run(
         // Pin hole: request-granularity fallback (module doc above).
         return None;
     }
-    // SAFETY: fs/inode resolution mirrors ext4_file_write_user_vfs; the
-    // core owns locking; the pins outlive the call (dropped at scope
-    // end — after the core's drains device-acked every span).
-    let written = unsafe {
-        ext4_write_at_core_src(
-            fs,
-            ext4_ino,
-            inode,
-            offset,
-            true,
-            DioWriteSrc::User {
-                pins: &pins,
-                va: src as usize,
-            },
-            &[0],
-            true,
-        )
-    };
+    // fs/inode resolution mirrors ext4_file_write_user_vfs; the core
+    // owns locking; the pins outlive the call (dropped at scope end —
+    // after the core's drains device-acked every span). The core is a
+    // safe fn (unsafe-slim L4).
+    let written = ext4_write_at_core_src(
+        fs,
+        ext4_ino,
+        inode,
+        offset,
+        true,
+        DioWriteSrc::User {
+            pins: &pins,
+        },
+        &[0],
+        true,
+    );
     Some(written)
 }
 
@@ -4503,7 +4512,7 @@ pub fn ext4_kernel_write_at(
 ///   back to the write-through core for that page after bounded rounds;
 /// - crash class: identical to the reference — a write(2) that returned
 ///   without a following fsync/sync is not durable.
-unsafe fn ext4_buffered_write(
+fn ext4_buffered_write(
     fs: &crate::fs::ext4::Ext4FileSystem,
     inode: &crate::fs::inode::Inode,
     offset: u64,
@@ -4515,11 +4524,17 @@ unsafe fn ext4_buffered_write(
     if srclen == 0 {
         return 0;
     }
+    // The cached Ext4Inode box behind inode.sb (INV-EXT4-SBRES-1),
+    // resolved through the ext4 framework edge; the raw word is kept
+    // only for the audited advisory-store epilog below.
     let sb_ptr = match inode.sb {
         Some(p) => p as *mut super::inode::Ext4Inode,
         None => return errno::Errno::IOError.as_neg_i32() as isize,
     };
-    let sbi = &*sb_ptr;
+    // INV-EXT4-SBRES-1 — the sb box lives for the inode; this
+    // shared view is read-mostly (the epilog's advisory stores go
+    // through the audited helper below, under the big lock).
+    let sbi = crate::fs::edges::raw_ref(sb_ptr);
     let fs_id = fs as *const crate::fs::ext4::Ext4FileSystem as u64;
     let ino = inode.ino as u64;
     let cache = page_cache::get_page_cache();
@@ -4694,8 +4709,10 @@ unsafe fn ext4_buffered_write(
         let src_off = (first_full * ps - offset) as usize;
         match src {
             WriteSrc::Kernel(p, _) => {
-                // SAFETY: the caller's slice is valid for srclen bytes.
-                let buf = unsafe { core::slice::from_raw_parts(p, srclen) };
+                // the caller's kernel slice is valid for srclen
+                // bytes (ext4_kernel_write_at passes a real slice's
+                // start+length; the syscall layer never builds Kernel).
+                let buf = crate::fs::edges::kernel_slice_at(p, 0, srclen);
                 let consumed = cache.insert_dirty_batch(
                     fs_id,
                     ino,
@@ -4768,11 +4785,10 @@ unsafe fn ext4_buffered_write(
             // counted — no torn bytes beyond the returned count) and
             // ends the write.
             if let Some(frame) = cache.get(fs_id, ino, idx) {
-                // SAFETY: frame is a PAGE_SIZE pinned cache frame; the
+                // frame is a PAGE_SIZE pinned cache frame; the
                 // span [page_off, page_off+want) is inside it by
                 // construction (want <= PAGE_SIZE - page_off).
-                let uncopied =
-                    unsafe { src.copy_to_frame(buf_start, frame.add(page_off) as *mut u8, want) };
+                let uncopied = src.copy_to_frame(buf_start, frame as *mut u8, page_off, want);
                 if uncopied > 0 {
                     let landed = want - uncopied;
                     copied += landed;
@@ -4796,8 +4812,8 @@ unsafe fn ext4_buffered_write(
                 // Base content fully replaced: no read-modify-write.
                 match src {
                     WriteSrc::Kernel(p, _) => {
-                        // SAFETY: kernel source — slice the span.
-                        let s = unsafe { core::slice::from_raw_parts(p.add(buf_start), want) };
+                        // kernel source — slice the span.
+                        let s = crate::fs::edges::kernel_slice_at(p, buf_start, want);
                         if cache.insert_dirty(fs_id, ino, idx, s) {
                             copied += want;
                             served = true;
@@ -4853,10 +4869,8 @@ unsafe fn ext4_buffered_write(
             // base frame, then copy the covered span through a pin.
             if cache.insert_dirty(fs_id, ino, idx, &[]) {
                 if let Some(frame) = cache.get(fs_id, ino, idx) {
-                    // SAFETY: as above.
-                    let uncopied = unsafe {
-                        src.copy_to_frame(buf_start, frame.add(page_off) as *mut u8, want)
-                    };
+                    // as above.
+                    let uncopied = src.copy_to_frame(buf_start, frame as *mut u8, page_off, want);
                     if uncopied > 0 {
                         let landed = want - uncopied;
                         copied += landed;
@@ -4902,14 +4916,14 @@ unsafe fn ext4_buffered_write(
             // would have hit.
             let mut bounce;
             let src_slice: &[u8] = match src {
-                WriteSrc::Kernel(p, _) => unsafe {
-                    core::slice::from_raw_parts(p.add(buf_start), want)
-                },
+                WriteSrc::Kernel(p, _) => {
+                    crate::fs::edges::kernel_slice_at(p, buf_start, want)
+                }
                 WriteSrc::User(..) => {
                     bounce = alloc::vec![0u8; want];
-                    // SAFETY: bounce is a valid kernel destination.
+                    // bounce is a valid kernel destination.
                     let uncopied =
-                        unsafe { src.copy_to_frame(buf_start, bounce.as_mut_ptr(), want) };
+                        src.copy_to_frame(buf_start, bounce.as_mut_ptr(), 0, want);
                     if uncopied > 0 {
                         copied += want - uncopied;
                         user_fault = true;
@@ -4997,16 +5011,11 @@ unsafe fn ext4_buffered_write(
     {
         let _g = crate::fs::ext4::EXT4_BIG_LOCK.lock();
         let now = crate::drivers::rtc::wall_secs() as u32;
-        // SAFETY: sb_ptr is the inode's boxed copy, installed at open and
-        // never freed while the inode lives; advisory field, volatile
-        // store (same discipline as the atime update in the read path).
-        unsafe {
-            if pub_end > (*sb_ptr).size {
-                core::ptr::write_volatile(&mut (*sb_ptr).size, pub_end);
-            }
-            core::ptr::write_volatile(&mut (*sb_ptr).mtime, now);
-            core::ptr::write_volatile(&mut (*sb_ptr).ctime, now);
-        }
+        // Audited advisory-field store (INV-EXT4-ATIME discipline):
+        // the write-tail epilog. sb_ptr is the inode's boxed
+        // copy, installed at open and never freed while the inode
+        // lives (INV-EXT4-SBRES-1).
+        stamp_write_tail(sb_ptr, pub_end, now);
         // Exact-EOF watermark for the revival guard (create_vfs_inode_in):
         // data is already in the dirty frames, so a later icache eviction +
         // re-instantiation can recover the byte-exact size. CAS-max inside
@@ -5173,10 +5182,10 @@ fn refresh_cached_vfs_inode(
     };
     // Update cached copy in inode.sb
     if let Some(ptr) = vi.sb {
-        // SAFETY: sb is the Box<Ext4Inode> this VFS inode owns (leaked
+        // sb is the Box<Ext4Inode> this VFS inode owns (leaked
         // in create_vfs_inode_in); no concurrent fd path frees it while
         // the ext4 big lock is held (this runs under EXT4_BIG_LOCK).
-        let cached = unsafe { &mut *(ptr as *mut super::inode::Ext4Inode) };
+        let cached = crate::fs::edges::raw_mut(ptr as *mut super::inode::Ext4Inode);
         cached.block = ext4_inode.block;
         cached.size = size;
         cached.blocks = ext4_inode.blocks;
@@ -5205,13 +5214,13 @@ fn ext4_write_at_core(
     skip_pfns: &[u64],
     dio_fast: bool,
 ) -> isize {
-    unsafe { ext4_write_at_core_src(fs, ext4_ino, inode, offset, defer_unjournaled, DioWriteSrc::Staging(buf), skip_pfns, dio_fast) }
+    ext4_write_at_core_src(fs, ext4_ino, inode, offset, defer_unjournaled, DioWriteSrc::Staging(buf), skip_pfns, dio_fast)
 }
 
 /// The write core (source-parameterized GUP-DIO form): staging slice or
 /// pinned user frames; the journal/locking/write-through discipline is
 /// identical.
-unsafe fn ext4_write_at_core_src(
+fn ext4_write_at_core_src(
     fs: &crate::fs::ext4::Ext4FileSystem,
     ext4_ino: u32,
     inode: Option<&crate::fs::inode::Inode>,
@@ -5269,7 +5278,9 @@ unsafe fn ext4_write_at_core_src(
     // slot that later calls reused (the exact dead-frame deref M3 was
     // meant to remove, in the main write path).
     if let Some(h) = journal_handle.as_mut() {
-        super::namei::set_current_handle(h);
+        // h is the journal handle this core just created; the
+        // setter only stores it into the current task's cell.
+        crate::fs::jbd2::jbd2_handle_set(h as *mut _);
     }
 
     // Read ext4 inode from disk (write needs fresh on-disk data)
@@ -5277,7 +5288,8 @@ unsafe fn ext4_write_at_core_src(
         Ok(inode) => inode,
         Err(e) => {
             if journal_handle.is_some() {
-                super::namei::clear_current_handle();
+                // clears the same cell the setter above filled.
+                crate::fs::jbd2::jbd2_handle_clear();
                 if let Some(mut h) = journal_handle {
                     let _ = super::journal::ext4_journal_stop(&mut h);
                 }
@@ -5404,7 +5416,9 @@ unsafe fn ext4_write_at_core_src(
 
     // Stop journal transaction
     if journal_handle.is_some() {
-        super::namei::clear_current_handle();
+        // clears the current task's journal-handle cell (the
+        // setter's twin).
+        crate::fs::jbd2::jbd2_handle_clear();
         if let Some(mut h) = journal_handle {
             let _ = super::journal::ext4_journal_stop(&mut h);
         }
@@ -5470,14 +5484,17 @@ pub fn ext4_flush_dirty_inode(
     // on the plugged-span kernel showed the 128 MB fsync wall is the
     // per-run core (2048 runs x ~3 ms), not span submission.
     const CHUNK: usize = 64;
-    let mut chunk: [(u64, u64); CHUNK] = [(0, 0); CHUNK];
+    // Collected-run tables on the heap (2.5 KiB together as stack
+    // arrays, on a path that also carries the span flusher).
+    let mut chunk: alloc::vec::Vec<(u64, u64)> = alloc::vec![(0, 0); CHUNK];
     // Per-entry write outcomes for flush_done: an entry may only go clean
     // when its bytes verifiably reached the file (full write or a
     // legitimate discard). A FAILED write keeps the page dirty — for a
     // page whose mapping already unmapped (the flush is the only copy
     // left) clearing the bit would make the sole surviving frame
     // evictable and its data silently losable.
-    let mut done: [(u64, u64, bool); CHUNK] = [(0, 0, false); CHUNK];
+    let mut done: alloc::vec::Vec<(u64, u64, bool)> =
+        alloc::vec![(0, 0, false); CHUNK];
     // RUN-BATCHED FLUSH (flush-wall, 2026-11): contiguous dirty pages are
     // staged into this buffer and written through ONE ext4_write_at_core
     // per RUN (16x fewer journal brackets / read_inode / write_inode /
@@ -5517,18 +5534,16 @@ pub fn ext4_flush_dirty_inode(
             while j < n && chunk[j].0 == chunk[j - 1].0 + 1 {
                 j += 1;
             }
-            // SAFETY: fs_ptr is the inode's private_data fs pointer,
+            // fs_ptr is the inode's private_data fs pointer,
             // installed at mount/open and valid for the inode's life.
-            unsafe {
-                flush_run(
-                    &*fs_ptr,
-                    inode,
-                    &chunk[i..j],
-                    &mut stage,
-                    &mut done[i..j],
-                    &mut flusher,
-                )
-            };
+            flush_run(
+                crate::fs::edges::raw_ref(fs_ptr),
+                inode,
+                &chunk[i..j],
+                &mut stage,
+                &mut done[i..j],
+                &mut flusher,
+            );
             i = j;
         }
         cache.flush_done(fs_id, ino, &done[..n]);
@@ -5551,14 +5566,13 @@ pub fn ext4_flush_dirty_inode(
     // round trip per fsync (~30 us on the fio rig) is gone.
     {
         let _itb_guard = crate::fs::ext4::EXT4_BIG_LOCK.lock();
-        // SAFETY: fs_ptr was validated at function entry (installed at
+        // fs_ptr was validated at function entry (installed at
         // mount/open, valid for the inode's life).
-        let (tbl_blk, dev) = unsafe {
-            (
-                super::inode::inode_table_block_of(&*fs_ptr, inode.ino as u32),
-                (*fs_ptr).device,
-            )
-        };
+        let fs_ref = crate::fs::edges::raw_ref(fs_ptr);
+        let (tbl_blk, dev) = (
+            super::inode::inode_table_block_of(fs_ref, inode.ino as u32),
+            fs_ref.device,
+        );
         if let Some(tbl_blk) = tbl_blk {
             let (mj, mi) = { ((*dev).major, (*dev).first_minor) };
             // SAFETY: probe/pin of the fs's ITB cache block; the pin is
@@ -5642,18 +5656,17 @@ fn flush_run(
             pfn * ps,
         ))
         .0 as *const u8;
-        // SAFETY: pfn belongs to a page-cache entry pinned by
+        // pfn belongs to a page-cache entry pinned by
         // collect_dirty_range; the linear map covers the whole frame and
         // n_bytes <= PAGE_SIZE.
-        unsafe {
-            core::ptr::copy_nonoverlapping(kva, stage.as_mut_ptr().add(k * psu), n_bytes);
-            if n_bytes < psu {
-                core::ptr::write_bytes(
-                    stage.as_mut_ptr().add(k * psu + n_bytes),
-                    0,
-                    psu - n_bytes,
-                );
-            }
+        crate::fs::edges::kcopy(stage.as_mut_ptr(), k * psu, kva, 0, n_bytes);
+        if n_bytes < psu {
+            crate::fs::edges::fill_bytes_at(
+                stage.as_mut_ptr(),
+                k * psu + n_bytes,
+                0,
+                psu - n_bytes,
+            );
         }
     }
 
@@ -5975,7 +5988,7 @@ fn run_sync_spans(
     // Fresh extent view: write core's refresh_cached_vfs_inode published
     // the just-written mapping into the cached sb copy under the big lock.
     let sbi = match inode.sb {
-        Some(p) => unsafe { &*(p as *const super::inode::Ext4Inode) },
+        Some(p) => crate::fs::edges::raw_ref(p as *const super::inode::Ext4Inode),
         None => return,
     };
     let dev = fs.device;
@@ -6094,10 +6107,30 @@ fn run_sync_spans(
 ///
 /// SAFETY: `ino` is the cached Ext4Inode box owned by the VFS inode;
 /// callers hold the io_lock/big-lock serialization the direct store had.
-unsafe fn stamp_atime_relatime(ino: *mut super::inode::Ext4Inode) {
-    // SAFETY: caller pins the Box; the time fields are u32s read-only
+/// INV-EXT4-ATIME twin for the buffered-write epilog: publish the
+/// post-write size (monotonic max — delayed allocation may have already
+/// published a longer dirty tail) and mtime/ctime. Advisory fields;
+/// readers tolerate torn u32s; callers hold the big lock (the write
+/// path's own serialization).
+///
+/// `ino` is the cached Ext4Inode box owned by the VFS inode;
+/// valid until the inode's Drop (INV-EXT4-SBRES-1).
+fn stamp_write_tail(ino: *mut super::inode::Ext4Inode, pub_end: u64, now: u32) {
+    // caller pins the Box (INV-EXT4-SBRES-1); the fields below
+    // are advisory u32/u64 stores, volatile to keep the same
+    // torn-tolerant discipline the direct store had.
+    let i = crate::fs::edges::raw_mut(ino);
+    if pub_end > i.size {
+        crate::fs::edges::volatile_write(&mut i.size, pub_end);
+    }
+    crate::fs::edges::volatile_write(&mut i.mtime, now);
+    crate::fs::edges::volatile_write(&mut i.ctime, now);
+}
+
+fn stamp_atime_relatime(ino: *mut super::inode::Ext4Inode) {
+    // caller pins the Box; the time fields are u32s read-only
     // here and written once below.
-    let i = unsafe { &mut *ino };
+    let i = crate::fs::edges::raw_mut(ino);
     let now = {
         let cached = crate::drivers::rtc::cached_wall_secs();
         if cached != 0 {
@@ -6108,16 +6141,16 @@ unsafe fn stamp_atime_relatime(ino: *mut super::inode::Ext4Inode) {
     };
     let stale = now.wrapping_sub(i.atime) >= 86_400;
     if i.atime < i.mtime || i.atime < i.ctime || stale || i.atime == 0 {
-        // SAFETY: same advisory-field store the direct path performed.
-        unsafe { core::ptr::write_volatile(&mut i.atime, now) };
+        // same advisory-field store the direct path performed.
+        crate::fs::edges::volatile_write(&mut i.atime, now);
     }
 }
 
 fn get_or_create_ra_state<'a>(file: &File, block_size: u64) -> &'a mut ReadAheadState {
-    // SAFETY: file.ra is written only at File::new (None) and here
+    // file.ra is written only at File::new (None) and here
     // under io_lock by the description's reader; readers of the state
     // hold the same lock.
-    let opt = unsafe { &mut *file.ra.get() };
+    let opt = crate::fs::edges::cell_ref_mut(&file.ra);
     opt.get_or_insert_with(|| ReadAheadState::new(block_size))
 }
 
@@ -6175,11 +6208,11 @@ fn fault_tsc_now() -> u64 {
 
 /// Block size of `file`'s filesystem (attribution helper above).
 fn fs_block_size_of(file: &File) -> u64 {
-    unsafe {
-        if let Some(inode) = (&*file.inode.get()).as_ref() {
-            if let Some(ptr) = inode.private_data {
-                return (*(ptr as *const crate::fs::ext4::Ext4FileSystem)).block_size as u64;
-            }
+    if let Some(inode) = crate::fs::edges::cell_ref(&file.inode).as_ref() {
+        if let Some(ptr) = inode.private_data {
+            return crate::fs::edges::raw_ref(ptr as *const crate::fs::ext4::Ext4FileSystem)
+                .block_size
+                as u64;
         }
     }
     crate::mm::PAGE_SIZE as u64
@@ -6230,24 +6263,23 @@ fn ext4_file_read_at_vfs_inner(file: &File, offset: u64, buf: &mut [u8]) -> isiz
     };
     if atime_pending {
         let atime = crate::drivers::rtc::wall_secs() as u32;
-        // SAFETY: the cached Ext4Inode in inode.sb is a Box owned
+        // the cached Ext4Inode in inode.sb is a Box owned
         // by this VFS inode; advisory field, plain volatile write
         // (INV-EXT4-ATIME, same discipline as ext4_file_read_vfs).
-        unsafe {
-            core::ptr::write_volatile(
-                &mut (*(inode.sb.unwrap() as *mut super::inode::Ext4Inode)).atime,
-                atime,
-            );
-        }
+        crate::fs::edges::volatile_write(
+            &mut crate::fs::edges::raw_mut(inode.sb.unwrap() as *mut super::inode::Ext4Inode)
+                .atime,
+            atime,
+        );
     }
     ret
 }
 
 /// Default regular file lseek implementation
 fn reg_file_lseek(file: &File, offset: isize, whence: i32) -> isize {
-    // SAFETY: file.inode.get() returns a valid pointer set during file open;
+    // file.inode.get() returns a valid pointer set during file open;
     // the Option<Arc<Inode>> it points to remains valid for the file's lifetime.
-    let inode_opt = unsafe { &*file.inode.get() };
+    let inode_opt = crate::fs::edges::cell_ref(&file.inode);
     let inode = match inode_opt {
         Some(i) => i,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,

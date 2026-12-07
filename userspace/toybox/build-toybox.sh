@@ -1,4 +1,7 @@
 #!/bin/bash
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 # Rux OS - Toybox Build Script
 #
 # Cross-compile toybox using musl libc, generating statically linked RISC-V 64-bit binary
@@ -21,6 +24,7 @@ echo "MUSL_DIR: ${MUSL_DIR}"
 echo ""
 
 # Check cross-compiler toolchain
+echo "DBG-PATH=$PATH"
 if ! command -v riscv64-linux-gnu-gcc &> /dev/null; then
     echo "Error: riscv64-linux-gnu-gcc not found"
     echo "Please install RISC-V cross-compiler toolchain"
@@ -55,6 +59,29 @@ if [ ! -d "$TOYBOX_DIR" ]; then
 else
     echo "Toybox source already exists at $TOYBOX_DIR"
 fi
+
+# Rux-local sh fixes, carried as patches against the pristine tarball.
+# Applied idempotently (patch -N skips already-applied hunks) so a
+# pre-patched tree from an interrupted build re-runs clean.
+# - sh-stdio-restore.patch: restore the shell's own stdin/stdout before
+#   each next-line read. A pipeline left the interactive shell's fd 0 on
+#   the pipeline's read pipe (the undo lived in blk->urd for the NEXT
+#   statement), so the prompt read consumed the pipe residue as commands
+#   and hit EOF on finite producers (dmesg | grep x | head -3) - as PID 1
+#   (init=/bin/sh) that exit drove the kernel's init-exit power-off.
+for p in "$SCRIPT_DIR"/patches/*.patch; do
+    [ -e "$p" ] || continue
+    echo "Applying $(basename "$p")..."
+    patch -d "$TOYBOX_DIR" -p1 -N -r - < "$p" || {
+        rc=$?
+        if [ "$rc" -eq 1 ]; then
+            echo "  (already applied, skipping)"
+        else
+            echo "Error: patch $(basename "$p") failed (rc=$rc)"
+            exit 1
+        fi
+    }
+done
 
 # Build toybox
 cd "$TOYBOX_DIR"

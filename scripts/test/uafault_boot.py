@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 # uafault_boot.py — boot the kernel (x86_64 default) with the uafault
 # probe as init and report the verdict for the bad-user-pointer EFAULT
 # contract (x86_64 SMAP + dropped bootstrap identity map, commits
@@ -76,7 +79,7 @@ def build_image(cfg, path, probe, ldso_src):
 
 def qemu_cmd(cfg, img, serial):
     return [cfg["qemu"],
-            "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+            "-M", "q35", "-accel", "kvm", "-cpu", "max",
             "-m", cfg["mem"], "-smp", "2",
             "-display", "none",
             "-serial", "file:" + serial,

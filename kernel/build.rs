@@ -167,6 +167,17 @@ fn git_dir() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=../Kernel.toml");
     println!("cargo:rerun-if-changed=../build/.config");
+    // Config fragments (the scripts/kconfig/merge_config.sh analogy):
+    // build/Makefile SELECTS which fragment files merge on top of
+    // Kernel.toml (`DEBUG=1` -> kernel/configs/debug.toml,
+    // `DRILL=<name>` -> kernel/configs/drill-<name>.toml) by exporting
+    // RUX_CONFIG_FRAGMENTS. The env var only selects FILES — it never
+    // carries feature values (the reference kernel has no env-var
+    // feature channel either; a debug kernel is a different config
+    // file). config.rs must rebuild when the selection changes or the
+    // DEBUG_* constants go stale across a DEBUG=1 <-> release flip on
+    // an otherwise clean tree.
+    println!("cargo:rerun-if-env-changed=RUX_CONFIG_FRAGMENTS");
 
     // Set build time and rustc version
     let build_time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string();
@@ -210,6 +221,33 @@ fn main() {
     let base_content = fs::read_to_string("../Kernel.toml")
         .expect("Unable to read Kernel.toml");
     let mut config = parse_config(&base_content);
+
+    // Config fragments merge on top of Kernel.toml BEFORE the build/.config
+    // menuconfig overlay (the overlay still wins: it is the user's explicit
+    // per-build state). Comma-separated paths; "kernel/..." paths resolve
+    // against the workspace root, which is how build/Makefile names them.
+    if let Ok(frag_list) = env::var("RUX_CONFIG_FRAGMENTS") {
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        let workspace_root = manifest_dir
+            .parent()
+            .expect("kernel/ manifest dir has no parent")
+            .to_path_buf();
+        for frag in frag_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(frag);
+            let path = if p.is_absolute() { p } else { workspace_root.join(frag) };
+            println!("cargo:rerun-if-changed={}", path.display());
+            let frag_content = fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!(
+                    "config fragment '{}' unreadable: {} (make build DEBUG=1/DRILL=<name> \
+                     selects fragments under kernel/configs/)",
+                    frag, e
+                )
+            });
+            println!("cargo:warning=Merging config fragment {}", frag);
+            let frag_cfg = parse_config(&frag_content);
+            merge_config(&mut config, frag_cfg);
+        }
+    }
 
     if let Ok(overlay_content) = fs::read_to_string("../build/.config") {
         println!("cargo:warning=Overlaying build/.config on Kernel.toml");
@@ -307,6 +345,17 @@ fn main() {
     // Generate configuration code
     generate_config_code(&config);
 
+    // Render the EFFECTIVE configuration (Kernel.toml + fragments +
+    // build/.config overlay) as kconfig-style CONFIG_ lines. This is what
+    // /proc/config.gz serves: the running kernel knows its own config
+    // (the CONFIG_IKCONFIG_PROC property).
+    generate_config_gz_text(&config);
+    // Dynamic-debug site table (dfx/dyndbg.rs): every pr_debug! call
+    // site becomes a queryable site, the reference's dynamic_debug
+    // discipline. The table is generated from the source tree so the
+    // control file can list and arm sites BEFORE they ever fire.
+    emit_dyndbg_sites();
+
     // Apply the arch linker script(s) exactly once (see the comment on
     // emit_linker_scripts for why this must not live in .cargo/config.toml)
     emit_linker_scripts();
@@ -315,6 +364,147 @@ fn main() {
     compile_boot_asm();
 
     println!("cargo:warning=Rux configuration loaded successfully");
+}
+
+/// Render the effective configuration as kconfig-style `CONFIG_*` lines
+/// (the /proc/config.gz payload; CONFIG_IKCONFIG_PROC property — the
+/// running kernel knows its own config). Section paths join with `_`:
+/// `[features] enable_bpf = true` becomes `CONFIG_FEATURES_ENABLE_BPF=y`.
+fn render_config_lines(value: &toml::Value, prefix: &str, out: &mut String) {
+    let table = match value {
+        toml::Value::Table(t) => t,
+        _ => return,
+    };
+    for (key, val) in table {
+        let sym = format!("{}{}", prefix, key.to_uppercase().replace('-', "_"));
+        match val {
+            toml::Value::Table(_) => {
+                render_config_lines(val, &format!("{}_", sym), out);
+            }
+            toml::Value::Boolean(b) => {
+                out.push_str(&format!("CONFIG_{}={}\n", sym, if *b { "y" } else { "n" }));
+            }
+            toml::Value::Integer(i) => {
+                out.push_str(&format!("CONFIG_{}={}\n", sym, i));
+            }
+            toml::Value::String(s) => {
+                let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+                out.push_str(&format!("CONFIG_{}=\"{}\"\n", sym, escaped));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Write the rendered effective config next to configgz.rs (gitignored,
+/// same write-on-change discipline as config.rs) for /proc/config.gz to
+/// serve.
+fn generate_config_gz_text(config: &toml::Value) {
+    let mut body = String::from(
+        "#\n# Automatically generated by kernel/build.rs — the effective \
+         configuration of this\n# build (Kernel.toml + config fragments + \
+         build/.config overlay). DO NOT EDIT.\n#\n",
+    );
+    render_config_lines(config, "", &mut body);
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_file = manifest_dir
+        .join("src")
+        .join("fs")
+        .join("procfs")
+        .join("config_text_generated.rs");
+    let content = format!(
+        "// The effective kernel configuration of THIS build (generated by\n\
+         // build.rs from Kernel.toml + config fragments + build/.config;\n\
+         // kconfig-style CONFIG_ lines). Do not edit — rerun the build.\n\
+         // Served at /proc/config.gz (CONFIG_IKCONFIG_PROC analogy); the\n\
+         // file is include!'d by fs/procfs/configgz.rs — plain // comments\n\
+         // only (inner doc comments are illegal in an include! paste).\n\
+         \n\
+         /// The effective config text, newline-terminated lines.\n\
+         pub const EFFECTIVE_CONFIG_TEXT: &str = \"{}\";\n",
+        body.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n\\\n         ")
+    );
+    let existing = fs::read_to_string(&out_file).unwrap_or_default();
+    if existing != content {
+        fs::write(&out_file, content).expect("Failed to write config_text_generated.rs");
+    }
+}
+
+/// Scan the kernel source tree for `pr_debug!` call sites and emit the
+/// dynamic-debug site table (OUT_DIR/dyndbg_sites.rs): (file, line,
+/// format) rows, file relative to kernel/src — the same spelling the
+/// fire path normalizes file!() to. The reference's sites are compile
+/// time records discovered without registration (its linker sections);
+/// this table is the Rust-native equivalent, and it lets the control
+/// file list sites that have not fired yet.
+fn emit_dyndbg_sites() {
+    use std::path::Path;
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let src_dir = manifest_dir.join("src");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    println!("cargo:rerun-if-changed={}", src_dir.display());
+
+    let mut rows: Vec<(String, u32, String)> = Vec::new();
+    fn walk(dir: &Path, base: &Path, rows: &mut Vec<(String, u32, String)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, base, rows);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                // The macro definition files have no call sites.
+                if path.ends_with("printk.rs") || path.ends_with("dyndbg.rs") {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(base)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or_default()
+                    .replace('\\', "/");
+                let content = fs::read_to_string(&path).unwrap_or_default();
+                for (i, line) in content.lines().enumerate() {
+                    // The invocation token, not the macro name in a
+                    // definition (`macro_rules! pr_debug` has no `!`).
+                    if let Some(col) = line.find("pr_debug!(") {
+                        // First string literal within the tail of the
+                        // line: the format string. Sites whose literal
+                        // starts on a later line record "...". Listing
+                        // only — the fire path keys on (file, line).
+                        let tail = &line[col + "pr_debug!(".len()..];
+                        let fmt = tail
+                            .find('"')
+                            .and_then(|s| {
+                                let rest = &tail[s + 1..];
+                                rest.find('"').map(|e| rest[..e].to_string())
+                            })
+                            .unwrap_or_else(|| "...".to_string());
+                        rows.push((rel.clone(), (i + 1) as u32, fmt));
+                    }
+                }
+            }
+        }
+    }
+    walk(&src_dir, &src_dir, &mut rows);
+    rows.sort();
+
+    let mut out = String::new();
+    out.push_str("// GENERATED by kernel/build.rs emit_dyndbg_sites() — do not edit.\n");
+    out.push_str("// One row per pr_debug! call site: (file relative to kernel/src, line, format).\n");
+    out.push_str("pub static SITES: [Site; ");
+    out.push_str(&rows.len().to_string());
+    out.push_str("] = [\n");
+    for (file, line, fmt) in &rows {
+        let esc = fmt.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str(&format!(
+            "    Site {{ file: \"{}\", line: {}, flags: core::sync::atomic::AtomicU32::new(0), fmt: \"{}\" }},\n",
+            file, line, esc
+        ));
+    }
+    out.push_str("];\n");
+    fs::write(out_dir.join("dyndbg_sites.rs"), out).unwrap();
 }
 
 fn generate_config_code(config: &toml::Value) {
@@ -384,6 +574,33 @@ fn generate_config_code(config: &toml::Value) {
             .and_then(|s| s.get(key))
             .and_then(|v| v.as_bool())
             .unwrap_or(default)
+    };
+
+    // Debug feature domain (release-gate consolidation): values come from
+    // Kernel.toml plus the merged config fragments (kernel/configs/*.toml;
+    // `make build DEBUG=1` merges the debug profile, `DRILL=<name>` a drill
+    // fragment). There is deliberately NO env-var value override — the
+    // reference kernel arms features through config files only.
+
+    // Compile-out-class debug feature: effective = Kernel.toml/fragment
+    // value OR the Cargo feature actually enabled for this build (so the
+    // constant always matches what is compiled in). When the config value
+    // is true but the Cargo feature is absent, warn — that is a drift
+    // (the config claims a facility the build is not compiling in).
+    let debug_feat = |section: &str, key: &str, cargo_feature: &str| -> bool {
+        let toml_on = get_bool(section, key, false);
+        let cargo_env = format!("CARGO_FEATURE_{}", cargo_feature);
+        let cargo_on = env::var_os(&cargo_env).is_some();
+        if toml_on && !cargo_on {
+            println!(
+                "cargo:warning=[features] {} = true but the {} \
+                 Cargo feature is not enabled for this build — the \
+                 compile-out gate follows the Cargo feature (docs/development/\
+                 debug-alignment.md §3 debug feature domain)",
+                key, cargo_feature
+            );
+        }
+        toml_on || cargo_on
     };
 
     let get_str = |section: &str, key: &str, default: &str| -> String {
@@ -623,6 +840,129 @@ pub const ENABLE_VFS: bool = {};
 /// Enable pipe
 pub const ENABLE_PIPE: bool = {};
 
+/// Enable eBPF subsystem (reference CONFIG_BPF). When false the bpf(2)
+/// syscall returns ENOSYS; module code stays compiled in.
+pub const ENABLE_BPF: bool = {};
+
+// ============================================================
+// Debug Feature Domain (release-gate consolidation)
+// ============================================================
+// The effective value of every entry comes from Kernel.toml plus the
+// merged config fragments (kernel/configs/*.toml; `make build DEBUG=1`
+// merges the debug profile, `DRILL=<name>` a drill fragment). The
+// compile-out-class constants additionally OR in their Cargo feature
+// (CARGO_FEATURE_*), so these constants always describe what is actually
+// compiled in. Kernel.toml [features] carries the documented inventory and
+// its release defaults; build/Makefile DEBUG_FEAT is the DEBUG=1 arm list.
+// See docs/development/debug-alignment.md §3.
+/// dfx-lock-owner: RawSpinlock holder stamps for deadlock reports.
+pub const DEBUG_LOCK_OWNER: bool = {};
+
+/// dfx-taskdump-bt: symbolized per-task stack lines in taskdump.
+pub const DEBUG_TASKDUMP_BT: bool = {};
+
+/// dfx-futex-trace: one line per futex op (flood class; deliberately not
+/// in the DEBUG=1 arm list).
+pub const DEBUG_FUTEX_TRACE: bool = {};
+
+/// dfx-grq-wedge: synthetic GRQ wedge injector (cmdline grqwedge=1).
+pub const DEBUG_GRQ_WEDGE: bool = {};
+
+/// debug-trace-all: arm every trace event and start with tracing_on on.
+pub const DEBUG_TRACE_ALL: bool = {};
+
+/// debug-active: kprobes/kretprobes + ftrace tracers + bugdrill.
+pub const DEBUG_ACTIVE: bool = {};
+
+/// debug-dlspin: spinlock-deadlock last-gasp bundle.
+pub const DEBUG_DLSPIN: bool = {};
+
+/// Drill: synthetic spinlock deadlock driven through the dlspin
+/// detector (explicit DRILL=dlspin build only; needs the dlspin bundle
+/// compiled in).
+pub const DEBUG_DRILL_DLSPIN: bool = {};
+
+/// Deadlock escalation policy: the dlspin deadlock report panics (into
+/// pstore) instead of returning. Never armed by a profile.
+pub const DEBUG_DLSPIN_PANIC: bool = {};
+
+/// debug-bootsample: boot-window tick sampler (compiled but idle when
+/// DEBUG_BOOTSAMPLE_WINDOW_SECS is 0).
+pub const DEBUG_BOOTSAMPLE: bool = {};
+
+/// bootsample record window, seconds (0 = idle; a sampling build sets
+/// the window via this config value).
+pub const DEBUG_BOOTSAMPLE_WINDOW_SECS: usize = {};
+
+/// khungtaskd hung-task detector start (boot default).
+pub const DEBUG_HUNG_TASK: bool = {};
+
+/// softlockup detector start (boot default; the R57 CPU-liveness table
+/// feeding the scheduler runs regardless of this constant).
+pub const DEBUG_SOFTLOCKUP: bool = {};
+
+/// /proc/schedstat accounting boot default (the sysctl flips it at runtime).
+pub const DEBUG_SCHEDSTATS: bool = {};
+
+/// NMI-delivery smoke (x86_64): one self-sent NMI per CPU at late init.
+pub const DEBUG_NMI_SMOKE: bool = {};
+
+/// NMI receive-log diag (x86_64): per-CPU NMI log at the dump cadence.
+pub const DEBUG_NMI_DIAG: bool = {};
+
+/// Drill: synthetic IF=0 hard-lockup wedge (explicit DRILL=hardlockup
+/// build only).
+pub const DEBUG_DRILL_HARDLOCKUP: bool = {};
+
+/// Drill: tick-masked soft-lockup parity wedge (explicit
+/// DRILL=softlockup build only).
+pub const DEBUG_DRILL_SOFTLOCKUP: bool = {};
+
+// Merge-gate probes (always compiled, measured-zero exemption class;
+// each site costs one relaxed load as before — the verdict is now the
+// constant instead of a boot flag).
+
+/// syscost: syscall-cost census vehicle (Tier-1 perf-gate instrument).
+pub const DEBUG_SYSCOST: bool = {};
+
+/// fsw: fs hot-path counters (ext4/bio).
+pub const DEBUG_FSW: bool = {};
+
+/// filerd: cached-read cost anatomy probe — gates the /proc/filerd node
+/// (the ONE Rux-only procfs node; a release kernel exposes zero
+/// Rux-only proc nodes, the debug-alignment X2 verdict).
+pub const DEBUG_FILERD: bool = {};
+
+/// negmemo: negative-lookup-memo behavior probe.
+pub const DEBUG_NEGMEMO: bool = {};
+
+/// unixrd: AF_UNIX recvmsg/writev per-op phase anatomy.
+pub const DEBUG_UNIXRD: bool = {};
+
+/// cctx: context-switch/IPC latency brackets.
+pub const DEBUG_CCTX: bool = {};
+
+/// forkprof: fork/exec phase profiling.
+pub const DEBUG_FORKPROF: bool = {};
+
+/// forkprof timeline ring (implies the phase counters).
+pub const DEBUG_FORKPROF_TRACE: bool = {};
+
+/// mmprof: OH-launcher mmap/mprotect per-op profiling.
+pub const DEBUG_MMPROF: bool = {};
+
+/// hilogtap: AF_UNIX hilog-traffic tap.
+pub const DEBUG_HILOGTAP: bool = {};
+
+/// metawatch one-shot buddy-metadata tripwire injection.
+pub const DEBUG_METAWATCH_SELFTEST: bool = {};
+
+/// MPK evaluation probe (x86_64, BSP): capability + WRPKRU cost.
+pub const DEBUG_MPKPROBE: bool = {};
+
+/// Standing MPK guard (x86_64; no-op without the hardware bit).
+pub const DEBUG_MPKGUARD: bool = {};
+
 // ============================================================
 // Mount Configuration
 // ============================================================
@@ -731,13 +1071,11 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         get_usize("memory", "user_stack_size", 8) * 1024 * 1024,
         get_usize("memory", "user_stack_max_size", 8388608),
         get_usize("memory", "user_heap_max_size", 134217728),
-        // kernel_stack_size is per-arch (leg-17 re-land, fee7774f lesson):
-        // the base value (128KB) is what riscv64 and any unmeasured arch
-        // get — the riscv64 kernel nests deeper in kernel mode and an
-        // 80KB slot corrupted adjacent data under the LTP test kernel.
-        // x86_64 (where the 62.5KB max depth was measured, canary-clean)
-        // overrides to 80KB served by the cfg(x86_64)-only packed slab
-        // in process/task.rs.
+        // kernel_stack_size: the reference THREAD_SIZE (16 KiB) in EVERY
+        // build profile — the dev profile compiles optimized (Cargo.toml
+        // [profile.dev] opt-level 2), so its frames sit at the release
+        // class and the suite exercises the same stack the release kernel
+        // runs. x86_64 may override it (leg-17 re-land, fee7774f lesson).
         {
             let kstack_base = get_usize("memory", "kernel_stack_size", 131072);
             if target_platform == "x86_64" {
@@ -804,6 +1142,61 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
         get_bool("features", "enable_vm", true),
         get_bool("features", "enable_vfs", true),
         get_bool("features", "enable_pipe", true),
+        get_bool("features", "enable_bpf", true),
+        // Debug feature domain (release-gate consolidation). Effective
+        // value = Kernel.toml + merged fragments; compile-out-class
+        // entries additionally OR their Cargo feature so the constant
+        // always describes what is actually compiled in.
+        debug_feat("features", "enable_debug_lock_owner", "DFX_LOCK_OWNER"),
+        debug_feat("features", "enable_debug_taskdump_bt", "DFX_TASKDUMP_BT"),
+        debug_feat("features", "enable_debug_futex_trace", "DFX_FUTEX_TRACE"),
+        // NOTE: the GRQ-wedge key is a PLAIN bool on purpose, unlike the
+        // other compile-out entries. DEBUG=1 arms the DFX_GRQ_WEDGE
+        // Cargo feature (the wedge code compiles in) but must NOT arm
+        // the wedge itself — a synthetic machine-wedging drill fires
+        // only in an explicit DRILL=grq build (drill-grq.toml flips the
+        // key). The warning below flags a dead drill build (key true,
+        // feature absent = nothing compiled to arm).
+        {
+            let key_on = get_bool("features", "enable_debug_grq_wedge", false);
+            let feat_on = env::var_os("CARGO_FEATURE_DFX_GRQ_WEDGE").is_some();
+            if key_on && !feat_on {
+                println!(
+                    "cargo:warning=[features] enable_debug_grq_wedge = true but the \
+                     dfx-grq-wedge Cargo feature is not enabled for this build — \
+                     the drill code is compiled out and the key arms nothing \
+                     (build with DRILL=grq)"
+                );
+            }
+            key_on
+        },
+        debug_feat("features", "enable_debug_trace_all", "DEBUG_TRACE_ALL"),
+        debug_feat("features", "enable_debug_active", "DEBUG_ACTIVE"),
+        debug_feat("features", "enable_debug_dlspin", "DEBUG_DLSPIN"),
+        get_bool("features", "enable_debug_drill_dlspin", false),
+        get_bool("features", "enable_debug_dlspin_panic", false),
+        debug_feat("features", "enable_debug_bootsample", "DEBUG_BOOTSAMPLE"),
+        get_usize("features", "debug_bootsample_window_secs", 0),
+        get_bool("features", "enable_debug_hung_task", false),
+        get_bool("features", "enable_debug_softlockup", false),
+        get_bool("features", "enable_debug_schedstats", false),
+        get_bool("features", "enable_debug_nmi_smoke", false),
+        get_bool("features", "enable_debug_nmi_diag", false),
+        get_bool("features", "enable_debug_drill_hardlockup", false),
+        get_bool("features", "enable_debug_drill_softlockup", false),
+        get_bool("features", "enable_debug_syscost", false),
+        get_bool("features", "enable_debug_fsw", false),
+        get_bool("features", "enable_debug_filerd", false),
+        get_bool("features", "enable_debug_negmemo", false),
+        get_bool("features", "enable_debug_unixrd", false),
+        get_bool("features", "enable_debug_cctx", false),
+        get_bool("features", "enable_debug_forkprof", false),
+        get_bool("features", "enable_debug_forkprof_trace", false),
+        get_bool("features", "enable_debug_mmprof", false),
+        get_bool("features", "enable_debug_hilogtap", false),
+        get_bool("features", "enable_debug_metawatch_selftest", false),
+        get_bool("features", "enable_debug_mpkprobe", false),
+        get_bool("features", "enable_debug_mpkguard", false),
         // Mount
         get_str("mount", "ext4_mount_point", "/").as_str(),
         get_bool("mount", "auto_mount_ext4", true),
@@ -841,13 +1234,13 @@ pub const PRINTK_RING_BUFFER_SIZE: usize = {};
             .expect("Failed to write configuration file");
     }
 
-    // The symbol table (kernel/src/dfx/ksyms_generated.rs) is written by
+    // The symbol table (kernel/src/debug/ksyms_generated.rs) is written by
     // build/gen-ksyms.py after the link step. A placeholder is written
     // here when it is missing so that a plain `cargo build` — which has
     // no symbol pass — still compiles; the table is simply empty then
     // and the runtime symbolization stays disabled.
-    let ksyms_file = src_dir.join("dfx").join("ksyms_generated.rs");
-    let ksyms_bin = src_dir.join("dfx").join("ksyms.bin");
+    let ksyms_file = src_dir.join("debug").join("ksyms_generated.rs");
+    let ksyms_bin = src_dir.join("debug").join("ksyms.bin");
     if !ksyms_file.exists() || !ksyms_bin.exists() {
         fs::create_dir_all(ksyms_file.parent().unwrap()).expect("Failed to create dfx dir");
         if !ksyms_file.exists() {
@@ -1047,7 +1440,11 @@ fn compile_boot_asm() {
         if dtb_src.exists() {
             println!("cargo:rerun-if-changed={}", dtb_src.display());
         }
-        let dtb_asm = PathBuf::from(&manifest_dir).join("src/arch/aarch64/dtb_blob.S");
+        // Generated asm lives in OUT_DIR (never the source tree): the
+        // old in-tree dtb_blob.S embedded each build's absolute path,
+        // so every worktree's build rewrote a tracked file — the
+        // recurring merge-conflict and stray-diff generator.
+        let dtb_asm = out_dir.join("dtb_blob.S");
         fs::write(&dtb_asm, format!(
             ".section .rodata\n.balign 8\n.globl aarch64_virt_dtb\naarch64_virt_dtb:\n.incbin \"{}\"\n.globl aarch64_virt_dtb_end\naarch64_virt_dtb_end:\n",
             dtb_src.display())).expect("write dtb_blob.S");

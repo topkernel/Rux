@@ -7,9 +7,14 @@
 //! Split initialization:
 //! - `early_init()`: basic MMIO setup, enable FIFOs (before PLIC)
 //! - `init_irq()`: enable RX interrupt, register IRQ handler (after PLIC)
+//!
+//! Zero-unsafe (mainline minimal-first collection, 2026-11-27): the
+//! per-arch UART hardware byte edges live in kernel/src/unsafe.rs
+//! (INV-CONSOLE-UART-1); x86 port IO goes through the audited safe
+//! arch::cpu::{inb,outb} edges.
+#![forbid(unsafe_code)]
 
 use core::fmt;
-use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::sync::spinlock::{Spinlock, SpinlockGuard, SpinlockIrqGuard};
 
@@ -20,27 +25,39 @@ use crate::arch::mm::fixmap::uart_virt_addr;
 // UART 16550A Register Offsets
 // ============================================================================
 
+#[cfg(feature = "x86_64")]
 const UART_THR: usize = 0; // Transmit Holding Register (write)
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const UART_RBR: usize = 0; // Receive Buffer Register (read)
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const UART_IER: usize = 1; // Interrupt Enable Register
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const UART_IIR: usize = 2; // Interrupt Identification Register (read)
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const UART_FCR: usize = 2; // FIFO Control Register (write)
+#[cfg(feature = "x86_64")]
 const UART_LCR: usize = 3; // Line Control Register
+#[cfg(feature = "x86_64")]
 const UART_MCR: usize = 4; // Modem Control Register
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const UART_LSR: usize = 5; // Line Status Register
 
 // IER bits
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const IER_RX_ENABLE: u8 = 0x01; // Enable RX data interrupt
-const IER_TX_ENABLE: u8 = 0x02; // Enable TX holding register empty interrupt
 
 // FCR bits
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const FCR_ENABLE_FIFO: u8 = 0x01; // Enable FIFOs
+#[cfg(feature = "x86_64")]
 const FCR_CLEAR_RX: u8 = 0x02; // Clear receive FIFO
+#[cfg(feature = "x86_64")]
 const FCR_CLEAR_TX: u8 = 0x04; // Clear transmit FIFO
-const FCR_TRIGGER_8: u8 = 0x80; // Trigger at 8 bytes (half of 16-byte FIFO)
 
 // LSR bits
+#[cfg(any(feature = "riscv64", feature = "x86_64"))]
 const LSR_DR: u8 = 0x01; // Data Ready
+#[cfg(feature = "x86_64")]
 const LSR_THRE: u8 = 0x20; // THR Empty
 
 // ============================================================================
@@ -57,6 +74,7 @@ const LSR_THRE: u8 = 0x20; // THR Empty
 /// subsequent byte costs a single probe until THRE returns. Losing a byte
 /// beats wedging the box — Linux 8250 drivers bound their TX waits the
 /// same way.
+#[cfg(feature = "x86_64")]
 static TX_STALLED: AtomicBool = AtomicBool::new(false);
 
 /// Bytes dropped due to TX stalls (diagnostic; reported on recovery).
@@ -132,6 +150,7 @@ pub fn report_tx_stall_recovery() {
 }
 
 /// UART IRQ number on QEMU virt
+#[cfg(feature = "riscv64")]
 const UART_IRQ: u32 = 10;
 
 // ============================================================================
@@ -140,76 +159,14 @@ const UART_IRQ: u32 = 10;
 
 /// Ring buffer size (power of 2 for cheap modulo)
 const UART_RX_BUF_SIZE: usize = 1024;
-const UART_RX_BUF_MASK: usize = UART_RX_BUF_SIZE - 1;
 
-struct UartRxBuf {
-    data: core::cell::UnsafeCell<[u8; UART_RX_BUF_SIZE]>,
-    /// Consumer index (read path)
-    head: AtomicUsize,
-    /// Producer index (IRQ handler)
-    tail: AtomicUsize,
-}
-
-// SAFETY: SPSC pattern — single producer (IRQ), single consumer (task).
-// Atomic head/tail provide the synchronization barrier.
-unsafe impl Send for UartRxBuf {}
-unsafe impl Sync for UartRxBuf {}
-
-impl UartRxBuf {
-    const fn new() -> Self {
-        Self {
-            data: core::cell::UnsafeCell::new([0; UART_RX_BUF_SIZE]),
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-        }
-    }
-
-    /// Producer: write byte. Called from IRQ context only (single producer).
-    #[inline]
-    fn put(&self, c: u8) {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let next_tail = (tail + 1) & UART_RX_BUF_MASK;
-        // Check if full
-        if next_tail == self.head.load(Ordering::Acquire) {
-            return; // Drop byte — buffer full
-        }
-        // SAFETY: tail is within bounds (0..UART_RX_BUF_SIZE); self.data is a static
-        // UnsafeCell initialized with a fixed-size array; no concurrent mutation.
-        unsafe {
-            core::ptr::write_volatile(&mut (*self.data.get())[tail], c);
-        }
-        self.tail.store(next_tail, Ordering::Release);
-    }
-
-    /// Consumer: read byte. CAS loop — fork'd children sharing stdin are
-    /// MULTIPLE consumers; the old load/read/store could duplicate a byte
-    /// and skip the next (R27-1, the cold-boot first-byte loss family).
-    #[inline]
-    fn get(&self) -> Option<u8> {
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            if head == self.tail.load(Ordering::Acquire) {
-                return None; // Empty
-            }
-            // SAFETY: head is within bounds (0..UART_RX_BUF_SIZE); self.data is a static
-            // UnsafeCell initialized with a fixed-size array.
-            let c = unsafe { core::ptr::read_volatile(&(*self.data.get())[head]) };
-            let next = (head + 1) & UART_RX_BUF_MASK;
-            match self.head.compare_exchange_weak(
-                head,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(c),
-                Err(h) => head = h, // another consumer advanced — retry
-            }
-        }
-    }
-}
-
-/// Global UART RX ring buffer
-static UART_RX_BUF: UartRxBuf = UartRxBuf::new();
+/// Global UART RX ring buffer — the `safety::ring::SpscRing` primitive
+/// (INV-RING-*): IRQ producer, CAS consumer (fork'd children sharing
+/// stdin are MULTIPLE consumers — the R27-1 first-byte-loss family is
+/// owned by the primitive's get() CAS loop now, not by hand-rolled
+/// index arithmetic here).
+static UART_RX_BUF: crate::safety::ring::SpscRing<u8, UART_RX_BUF_SIZE> =
+    crate::safety::ring::SpscRing::new();
 
 /// Set once init_irq() has registered the RX IRQ handler. While clear,
 /// task-context code may poll RBR directly (early boot); once set, the
@@ -221,12 +178,14 @@ static UART_IRQ_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Rolling match position for the DFX "DUMP!" magic (RX IRQ context only).
-static mut DUMP_MAGIC_POS: usize = 0;
+/// Atomics instead of `static mut`: the RX IRQ is the only writer, but a
+/// plain atomic removes the shared-mutable-static hazard outright.
+static DUMP_MAGIC_POS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Rolling-match position for the "LEDGER!" accounting-census magic
-/// (the ledger trigger; retired cmdline token rux:ledger (retired dfx=ledger)). The RX handler only latches dfx::ledger::PENDING — the
+/// (the ledger trigger; retired cmdline token rux:ledger (retired dfx=ledger)). The RX handler only latches debug::ledger::PENDING — the
 /// census itself runs from the timer softirq (see ledger.rs).
-static mut LEDGER_MAGIC_POS: usize = 0;
+static LEDGER_MAGIC_POS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Rolling match position for the serial Ctrl-Alt-Del sequence (RX IRQ
 /// context only). The xterm/modifier encoding of Ctrl+Alt+Delete is
@@ -234,7 +193,7 @@ static mut LEDGER_MAGIC_POS: usize = 0;
 /// + Alt(2) — what a real terminal emulator sends for the combo. The
 /// sequence stays in the RX ring (a raw-mode reader just sees unknown
 /// escape bytes); only the CAD latch side effect fires.
-static mut CAD_SEQ_POS: usize = 0;
+static CAD_SEQ_POS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// Ctrl-Alt-Del over the serial console: ESC [ 3 ; 7 ~ (xterm CSI-u style
 /// modifier encoding — see CAD_SEQ_POS).
 const CAD_MAGIC: &[u8; 6] = b"\x1b[3;7~";
@@ -246,9 +205,6 @@ static UART_READ_WAITQ: crate::process::wait::WaitQueueHead =
 // ============================================================================
 // UART base address
 // ============================================================================
-
-#[cfg(feature = "aarch64")]
-const UART0_BASE: usize = 0x0900_0000;
 
 #[cfg(feature = "x86_64")]
 const COM1_BASE: u16 = 0x3f8;
@@ -276,44 +232,30 @@ impl Uart {
         // is staged for the persistent record. One relaxed load on the
         // disarmed path (the UART store dominates this function either
         // way).
-        crate::dfx::pstore::sink(c);
+        crate::debug::pstore::sink(c);
 
         #[cfg(feature = "aarch64")]
-        // SAFETY: uart_virt_addr() is the PL011 fixmap VA once the early
-        // map is installed (mmu_init::init → fixmap::init_uart_fixmap),
-        // the identity physical address before that (boot.S idmap still
-        // live) — both are valid MMIO data-register addresses.
-        unsafe {
-            let addr = uart_virt_addr();
-            asm!(
-                "str w1, [x0]",
-                in("x0") addr,
-                in("w1") c as u32,
-                options(nostack, nomem)
-            );
-        }
+        // INV-CONSOLE-UART-1 (the audited edge): uart_virt_addr() is the
+        // PL011 fixmap VA once the early map is installed (mmu_init::init
+        // → fixmap::init_uart_fixmap), the identity physical address
+        // before that (boot.S idmap still live) — both are valid MMIO
+        // data-register addresses.
+        crate::boot_edges::pl011_dr_store(uart_virt_addr(), c);
 
         #[cfg(feature = "riscv64")]
-        // SAFETY: get_uart_base() returns a valid MMIO address for the UART data register.
-        unsafe {
-            let addr = get_uart_base();
-            asm!(
-                "sb t1, 0(a0)",
-                in("a0") addr,
-                in("t1") c,
-                options(nostack, nomem)
-            );
-        }
+        // INV-CONSOLE-UART-1: get_uart_base() returns the mapped MMIO
+        // address of the UART data register; the edge stores the byte.
+        crate::boot_edges::uart_dr_store_riscv(get_uart_base(), c);
 
         #[cfg(feature = "x86_64")]
         {
             // syscost probe (default OFF — one load + branch per byte;
-            // armed by syscost=1): per-byte UART cost + IF=0 zone
+            // armed by enable_debug_syscost): per-byte UART cost + IF=0 zone
             // attribution. v3 gates the zone push/pop on the REAL flag
             // (EFLAGS): an IF=1 putc must not touch the zone stack (it
             // is preemptible and can migrate); an IF=0 putc cannot
             // migrate, so the push/pop pair is balanced by construction.
-            let probe = crate::dfx::syscost::on();
+            let probe = crate::debug::syscost::on();
             let t0 = if probe {
                 crate::arch::cpu::read_counter()
             } else {
@@ -321,7 +263,7 @@ impl Uart {
             };
             let if0 = probe && !crate::arch::cpu::get_interrupts_state();
             if if0 {
-                crate::dfx::syscost::zone_uart_push();
+                crate::debug::syscost::zone_uart_push();
             }
             let mut polls: u64 = 0;
             'putc: {
@@ -376,14 +318,14 @@ impl Uart {
                     core::hint::spin_loop();
                 }
                 // SAFETY: COM1 THR is the standard 8250 data port.
-                unsafe { write_reg(COM1_BASE, UART_THR, c) };
+                 write_reg(COM1_BASE, UART_THR, c) ;
             }
             if if0 {
-                crate::dfx::syscost::zone_uart_pop();
+                crate::debug::syscost::zone_uart_pop();
             }
             if probe {
                 let dt = crate::arch::cpu::read_counter().saturating_sub(t0);
-                crate::dfx::syscost::uart_putc_note(dt, polls, if0);
+                crate::debug::syscost::uart_putc_note(dt, polls, if0);
             }
         }
     }
@@ -405,17 +347,16 @@ impl Uart {
         }
         // pstore-lite must still see every byte (plain stores, no IO).
         for &b in bytes {
-            crate::dfx::pstore::sink(b);
+            crate::debug::pstore::sink(b);
         }
         #[cfg(feature = "riscv64")]
         {
             // MMIO stores under TCG: per-byte stays for now (the riscv
-            // fleet's console row is its own measurement).
-            unsafe {
-                let addr = get_uart_base();
-                for &b in bytes {
-                    asm!("sb t1, 0(a0)", in("a0") addr, in("t1") b, options(nostack, nomem));
-                }
+            // fleet's console row is its own measurement). INV-CONSOLE-
+            // UART-1 — the audited per-byte DR edge.
+            let addr = get_uart_base();
+            for &b in bytes {
+                crate::boot_edges::uart_dr_store_riscv(addr, b);
             }
         }
         #[cfg(feature = "aarch64")]
@@ -430,26 +371,20 @@ impl Uart {
             // RX and receive-timeout interrupts, so the console's own DR
             // writes never raise a serial IRQ, and printk-side
             // re-entrancy is covered by the per-CPU IN_PRINTK guard.
-            unsafe {
-                let addr = uart_virt_addr();
-                for &b in bytes {
-                    asm!(
-                        "str w1, [x0]",
-                        in("x0") addr,
-                        in("w1") b as u32,
-                        options(nostack, nomem)
-                    );
-                }
+            // INV-CONSOLE-UART-1 — the audited per-byte DR edge.
+            let addr = uart_virt_addr();
+            for &b in bytes {
+                crate::boot_edges::pl011_dr_store(addr, b);
             }
         }
         #[cfg(feature = "x86_64")]
         {
             const FIFO_BURST: usize = 16;
-            let probe = crate::dfx::syscost::on();
+            let probe = crate::debug::syscost::on();
             let t0 = if probe { crate::arch::cpu::read_counter() } else { 0 };
             let if0 = probe && !crate::arch::cpu::get_interrupts_state();
             if if0 {
-                crate::dfx::syscost::zone_uart_push();
+                crate::debug::syscost::zone_uart_push();
             }
             let mut polls: u64 = 0;
             let mut consumed: usize = 0;
@@ -490,32 +425,75 @@ impl Uart {
                     }
                     core::hint::spin_loop();
                 }
-                // SAFETY: COM1 THR is the standard 8250 data port; the
-                // string IO writes exactly chunk.len() bytes from chunk.
-                // DF is cleared per the ABI before `rep` (belt: `cld`).
-                unsafe {
-                    core::arch::asm!(
-                        "cld",
-                        "rep outsb",
-                        in("dx") COM1_BASE,
-                        in("rcx") chunk.len() as u64,
-                        in("rsi") chunk.as_ptr(),
-                        lateout("rcx") _,
-                        lateout("rsi") _,
-                        options(nostack)
-                    );
-                }
+                // INV-CONSOLE-UART-1 (the audited edge): COM1 THR is the
+                // standard 8250 data port; the string IO writes exactly
+                // chunk.len() bytes, DF cleared per the ABI before `rep`.
+                crate::boot_edges::com1_rep_outsb(COM1_BASE, chunk);
                 consumed += chunk.len();
             }
             if if0 {
-                crate::dfx::syscost::zone_uart_pop();
+                crate::debug::syscost::zone_uart_pop();
             }
             if probe {
                 let dt = crate::arch::cpu::read_counter().saturating_sub(t0);
-                crate::dfx::syscost::uart_putc_note(dt, polls, if0);
+                crate::debug::syscost::uart_putc_note(dt, polls, if0);
             }
         }
     }
+
+    /// Lossless variant of [`puts_batch`] for USER-facing console writes
+    /// (/dev/console, /dev/ttyS0 write(2)). The printk contract may drop
+    /// the rest of a batch when the chardev stalls (a wedged box beats a
+    /// lost diagnostic line), but USER DATA must never be silently
+    /// dropped — condev_write historically reported full success over
+    /// this drop path, and bulk user output (hiperf report, script
+    /// echoes) vanished under printk churn (TASK 87.7#2). Returns the
+    /// number of bytes actually emitted; on a stall it returns early so
+    /// the caller can retry with yields (bounded) and report a POSIX
+    /// partial write.
+    #[cfg(feature = "x86_64")]
+    pub fn puts_batch_user(&self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        // pstore-lite sees every byte we EMIT (same as puts_batch).
+        const FIFO_BURST: usize = 16;
+        let mut consumed: usize = 0;
+        for chunk in bytes.chunks(FIFO_BURST) {
+            let start = crate::arch::cpu::read_time();
+            while read_reg(COM1_BASE, UART_LSR) & LSR_THRE == 0 {
+                if crate::arch::cpu::read_time().saturating_sub(start)
+                    >= UART_THRE_WAIT_TICKS
+                {
+                    // Stalled: do NOT latch TX_STALLED (that discipline
+                    // belongs to printk), do NOT drop — hand the count
+                    // back to the caller.
+                    return consumed;
+                }
+                core::hint::spin_loop();
+            }
+            // INV-CONSOLE-UART-1 (the audited edge, shared with
+            // puts_batch): COM1 THR is the standard 8250 data port; the
+            // string IO writes exactly chunk.len() bytes, DF cleared per
+            // the ABI before `rep`. The raw asm lives in boot_edges —
+            // this module forbids unsafe.
+            crate::boot_edges::com1_rep_outsb(COM1_BASE, chunk);
+            consumed += chunk.len();
+            for &b in chunk {
+                crate::debug::pstore::sink(b);
+            }
+        }
+        consumed
+    }
+
+    /// Non-x86 user path: the MMIO/PL011 sinks are synchronous (no stall
+    /// state exists) — everything is emitted, report it.
+    #[cfg(not(feature = "x86_64"))]
+    pub fn puts_batch_user(&self, bytes: &[u8]) -> usize {
+        self.puts_batch(bytes);
+        bytes.len()
+    }
+
 }
 
 /// Global UART console (protected by spinlock, SMP safe)
@@ -538,7 +516,7 @@ pub fn early_init() {
     // the character timeout interrupt, so higher trigger levels
     // can lose short inputs.
     let base = get_uart_base();
-    unsafe {
+    
         // RESCUE any byte already sitting in RBR before the FIFO switch.
         //
         // Enabling the FIFOs (FCR bit 0, 0->1) FORCE-CLEARS the receiver:
@@ -559,7 +537,7 @@ pub fn early_init() {
             UART_RX_BUF.put(read_reg(base, UART_RBR));
         }
         write_reg(base, UART_FCR, FCR_ENABLE_FIFO);
-    }
+    
 }
 
 #[cfg(feature = "x86_64")]
@@ -568,7 +546,7 @@ pub fn early_init() {
     // baud), 8N1, enable+clear FIFOs, and raise DTR/RTS/OUT2 so the
     // serial link is live. Polling TX/RX only — no IRQ wiring here.
     // SAFETY: COM1 ports 0x3f8..0x3ff are the canonical 8250 range.
-    unsafe {
+    
         write_reg(COM1_BASE, UART_IER, 0x00); // mask interrupts for now
         write_reg(COM1_BASE, UART_LCR, 0x80); // DLAB on
         write_reg(COM1_BASE, 0x00, 0x01); // divisor low = 1 (115200)
@@ -576,7 +554,7 @@ pub fn early_init() {
         write_reg(COM1_BASE, UART_LCR, 0x03); // 8N1, DLAB off
         write_reg(COM1_BASE, UART_FCR, FCR_ENABLE_FIFO | FCR_CLEAR_RX | FCR_CLEAR_TX);
         write_reg(COM1_BASE, UART_MCR, 0x0b); // DTR | RTS | OUT2
-    }
+    
 }
 
 #[cfg(not(any(feature = "riscv64", feature = "x86_64")))]
@@ -595,7 +573,7 @@ pub fn init_irq() {
     let base = get_uart_base();
     // SAFETY: base is a valid UART MMIO base address; the register accesses
     // below are safe in this single-hart, IRQs-off boot context.
-    unsafe {
+    
         // Drain bytes that accumulated in the 16-byte RX FIFO between
         // early_init() and now (the RX IRQ was not armed yet, so nothing
         // else moved them) into the ring. Without this, input sent during
@@ -613,7 +591,7 @@ pub fn init_irq() {
 
         // Read LSR to clear any pending error flags (OE, PE, FE, BI).
         let _lsr = read_reg(base, UART_LSR);
-    }
+    
 
     // Complete any stale PLIC claims for UART IRQ on all harts.
     for hart in 0..crate::config::MAX_CPUS {
@@ -642,11 +620,22 @@ pub fn init_irq() {
 #[cfg(feature = "x86_64")]
 pub fn init_irq() {
     fn uart4_irq_line() {
+        // serial8250_default_handle_irq shape: read IIR first and return
+        // on "no interrupt pending" instead of polling LSR.DR, so a spurious
+        // or late line assertion costs one port read and never touches RBR.
+        // (Reading IIR does NOT clear the FIFO character-timeout
+        // indication, only an RBR read does, and it is not what fixed the
+        // console going deaf: that was two cpus racing the 8259 INTA, see
+        // the LINT0 comment in apic::init_secondary.)
+        let iir = read_reg(COM1_BASE, UART_IIR);
+        if iir & 0x01 != 0 {
+            return;
+        }
         let mut received = 0usize;
         while read_reg(COM1_BASE, UART_LSR) & LSR_DR != 0 {
             // SAFETY: COM1 RBR read consumes the byte; the handler owns
             // hardware RX (see UART_IRQ_ARMED).
-            let c = unsafe { read_reg(COM1_BASE, UART_RBR) };
+            let c =  read_reg(COM1_BASE, UART_RBR) ;
             UART_RX_BUF.put(c);
             tty_isig_record(c);
             // DUMP!/Ctrl-Alt-Del magic matchers (riscv64 twin parity —
@@ -658,12 +647,13 @@ pub fn init_irq() {
         }
         if received > 0 {
             UART_READ_WAITQ.wake_up_one();
+            wake_console_tty_readers();
         }
     }
 
     if crate::arch::trap::request_irq_line_named(4, "serial", uart4_irq_line) {
         // SAFETY: COM1 IER is the standard 8250 interrupt-enable port.
-        unsafe { write_reg(COM1_BASE, UART_IER, IER_RX_ENABLE) };
+         write_reg(COM1_BASE, UART_IER, IER_RX_ENABLE) ;
         UART_IRQ_ARMED.store(true, Ordering::Release);
     }
 }
@@ -676,36 +666,27 @@ pub fn init_irq() {}
 // ============================================================================
 
 #[cfg(feature = "riscv64")]
-unsafe fn write_reg(base: usize, offset: usize, val: u8) {
-    asm!(
-        "sb t1, 0(a0)",
-        in("a0") base + offset,
-        in("t1") val,
-        options(nostack, nomem)
-    );
+fn write_reg(base: usize, offset: usize, val: u8) {
+    // INV-MMIO-1: the ns16550a register file at the mapped UART base.
+    crate::safety::mmio::MmioRegion::new(base + offset, 1).write_u8(0, val);
 }
 
 #[cfg(feature = "riscv64")]
-unsafe fn read_reg(base: usize, offset: usize) -> u8 {
-    let val: u8;
-    asm!(
-        "lb t0, 0(a0)",
-        in("a0") base + offset,
-        out("t0") val,
-        options(nostack)
-    );
-    val
+fn read_reg(base: usize, offset: usize) -> u8 {
+    crate::safety::mmio::MmioRegion::new(base + offset, 1).read_u8(0)
 }
 
 #[cfg(feature = "x86_64")]
-unsafe fn write_reg(base: u16, offset: usize, val: u8) {
-    crate::arch::cpu::outb(base + offset as u16, val);
+fn write_reg(base: u16, offset: usize, val: u8) {
+    // `base + offset` is a valid 8250 register port; arch::cpu::outb is
+    // the audited safe port-IO edge (the asm lives in arch/x86_64/cpu.rs).
+    crate::arch::cpu::outb(base + offset as u16, val)
 }
 
 #[cfg(feature = "x86_64")]
 fn read_reg(base: u16, offset: usize) -> u8 {
-    // SAFETY: `base + offset` is a valid 8250 register port.
-    unsafe { crate::arch::cpu::inb(base + offset as u16) }
+    // Same audited safe port-IO edge (arch::cpu::inb).
+    crate::arch::cpu::inb(base + offset as u16)
 }
 
 // ============================================================================
@@ -724,62 +705,65 @@ fn read_reg(base: u16, offset: usize) -> u8 {
 ///   signal/cascade runs in task context via cad_deliver_pending() (the
 ///   ISIG rule: never walk the pid hash from the RX IRQ).
 fn uart_rx_debug_magic(c: u8) {
-    // SAFETY: RX-IRQ context only (single consumer), matching the riscv64
-    // original these matchers were factored out of.
-    unsafe {
-        // DFX taskdump magic trigger (dfx-migrate: the rux:taskdump
-        // event IS the gate; kind=SYSRQ fires when the magic lands).
-        if crate::trace::EVENT_TASKDUMP.armed() {
-            const MAGIC: &[u8; 5] = b"DUMP!";
-            DUMP_MAGIC_POS = if DUMP_MAGIC_POS < MAGIC.len() && c == MAGIC[DUMP_MAGIC_POS] {
-                DUMP_MAGIC_POS + 1
-            } else if c == MAGIC[0] {
-                1
-            } else {
-                0
-            };
-            if DUMP_MAGIC_POS == MAGIC.len() {
-                DUMP_MAGIC_POS = 0;
-                crate::drivers::virtio::vw_report("dump");
-                crate::dfx::taskdump::dump_all_tasks("uart-magic");
-                crate::ipc::binder::binder_dfx_dump();
-            }
-        }
-
-        // Accounting-ledger magic trigger (the ledger trigger; retired cmdline token rux:ledger (retired dfx=ledger)): latch only — the
-        // census is printk-heavy and runs from the timer softirq.
-        if crate::trace::EVENT_LEDGER.armed() {
-            const LMAGIC: &[u8; 7] = b"LEDGER!";
-            LEDGER_MAGIC_POS = if LEDGER_MAGIC_POS < LMAGIC.len()
-                && c == LMAGIC[LEDGER_MAGIC_POS]
-            {
-                LEDGER_MAGIC_POS + 1
-            } else if c == LMAGIC[0] {
-                1
-            } else {
-                0
-            };
-            if LEDGER_MAGIC_POS == LMAGIC.len() {
-                LEDGER_MAGIC_POS = 0;
-                crate::dfx::ledger::PENDING.store(true, core::sync::atomic::Ordering::Release);
-            }
-        }
-
-        CAD_SEQ_POS = if CAD_SEQ_POS < CAD_MAGIC.len() && c == CAD_MAGIC[CAD_SEQ_POS] {
-            CAD_SEQ_POS + 1
-        } else if c == CAD_MAGIC[0] {
+    // RX-IRQ context only (single writer per matcher); the rolling
+    // positions are plain atomics, so this whole function is safe code.
+    // DFX taskdump magic trigger (dfx-migrate: the rux:taskdump
+    // event IS the gate; kind=SYSRQ fires when the magic lands).
+    if crate::trace::EVENT_TASKDUMP.armed() {
+        const MAGIC: &[u8; 5] = b"DUMP!";
+        let pos = DUMP_MAGIC_POS.load(Ordering::Relaxed);
+        let next = if pos < MAGIC.len() && c == MAGIC[pos] {
+            pos + 1
+        } else if c == MAGIC[0] {
             1
         } else {
             0
         };
-        if CAD_SEQ_POS == CAD_MAGIC.len() {
-            CAD_SEQ_POS = 0;
-            crate::syscall::process::ctrl_alt_del_latch();
+        DUMP_MAGIC_POS.store(next, Ordering::Relaxed);
+        if next == MAGIC.len() {
+            DUMP_MAGIC_POS.store(0, Ordering::Relaxed);
+            crate::drivers::virtio::vw_report("dump");
+            crate::debug::taskdump::dump_all_tasks("uart-magic");
+            crate::ipc::binder::binder_dfx_dump();
         }
+    }
+
+    // Accounting-ledger magic trigger (the ledger trigger; retired cmdline token rux:ledger (retired dfx=ledger)): latch only — the
+    // census is printk-heavy and runs from the timer softirq.
+    if crate::trace::EVENT_LEDGER.armed() {
+        const LMAGIC: &[u8; 7] = b"LEDGER!";
+        let pos = LEDGER_MAGIC_POS.load(Ordering::Relaxed);
+        let next = if pos < LMAGIC.len() && c == LMAGIC[pos] {
+            pos + 1
+        } else if c == LMAGIC[0] {
+            1
+        } else {
+            0
+        };
+        LEDGER_MAGIC_POS.store(next, Ordering::Relaxed);
+        if next == LMAGIC.len() {
+            LEDGER_MAGIC_POS.store(0, Ordering::Relaxed);
+            crate::debug::ledger::PENDING.store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    let pos = CAD_SEQ_POS.load(Ordering::Relaxed);
+    let next = if pos < CAD_MAGIC.len() && c == CAD_MAGIC[pos] {
+        pos + 1
+    } else if c == CAD_MAGIC[0] {
+        1
+    } else {
+        0
+    };
+    CAD_SEQ_POS.store(next, Ordering::Relaxed);
+    if next == CAD_MAGIC.len() {
+        CAD_SEQ_POS.store(0, Ordering::Relaxed);
+        crate::process::reboot::ctrl_alt_del_latch();
     }
 }
 
 /// UART interrupt handler — drain hardware FIFO into ring buffer.
+#[cfg(feature = "riscv64")]
 fn uart_irq_handler(_irq: u32, _dev_id: usize) -> crate::interrupt::IrqReturn {
     #[cfg(feature = "riscv64")]
     {
@@ -788,7 +772,7 @@ fn uart_irq_handler(_irq: u32, _dev_id: usize) -> crate::interrupt::IrqReturn {
 
                 // SAFETY: base is a valid UART MMIO base address; reading IIR/LSR/RBR registers
                 // is safe in IRQ handler context.
-                unsafe {
+                
                     // Check IIR to confirm interrupt source
                     let iir = read_reg(base, UART_IIR);
                     // Bit 0 = 0 means interrupt pending
@@ -817,14 +801,30 @@ fn uart_irq_handler(_irq: u32, _dev_id: usize) -> crate::interrupt::IrqReturn {
                         // path — see uart_rx_debug_magic).
                         uart_rx_debug_magic(c);
                     }
-                }
+                
 
         if chars_received > 0 {
             UART_READ_WAITQ.wake_up_one();
+            wake_console_tty_readers();
         }
     }
 
     crate::interrupt::IrqReturn::Handled
+}
+
+/// RX IRQ half of the console tty wake: the reference's RX path ends in
+/// `tty_flip_buffer_push()` → flush_to_ldisc → n_tty_receive_buf, which
+/// wakes the tty's readers. Here the bytes land in UART_RX_BUF and the
+/// hand-over to the line discipline runs in the READER's context
+/// (`uart_rx_bridge_to_tty`: ISIG delivery may not run in the IRQ), so
+/// the IRQ wakes the console tty's readers itself — /dev/console,
+/// /dev/tty and /dev/ttyS0 readers wait on this queue. Without it a
+/// task blocked in read() on the serial tty was never woken by input:
+/// the bridge ran only at the next read()/poll() entry, so the first
+/// blocking read starved forever (serial getty / serial shell, x86
+/// Ubuntu 2026-12-03).
+fn wake_console_tty_readers() {
+    crate::fs::tty::console().read_waitq.wake_up_all();
 }
 
 /// Pending ISIG signal recorded by the RX IRQ (producer) and delivered in
@@ -840,7 +840,7 @@ static LAST_ISIG_JIFFY: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 /// IRQ-context half of the ^C path: record an ISIG character (INTR ^C /
 /// QUIT ^\ / SUSP ^Z) for task-context delivery. Never sends directly.
 fn tty_isig_record(c: u8) {
-    let lflag = crate::syscall::io::tty_get_lflag();
+    let lflag = crate::fs::tty::console().lflag();
     const L_ISIG: u32 = 0x0001;
     if lflag & L_ISIG == 0 {
         return;
@@ -888,7 +888,7 @@ fn tty_isig_deliver(signo: i32) {
     LAST_ISIG_JIFFY.store(now, core::sync::atomic::Ordering::Release);
 
     // Target the tty foreground process group; fall back to the caller's.
-    let mut pgid = crate::syscall::io::tty_get_fg_pgrp();
+    let mut pgid = crate::fs::tty::console().fg_pgrp.load(core::sync::atomic::Ordering::Acquire);
     if pgid == 0 {
         pgid = crate::process::current_pgid();
     }
@@ -995,18 +995,10 @@ pub fn uart_data_ready() -> bool {
 /// aarch64 PL011: FR (offset 0x18) bit 4 = RX FIFO empty
 #[cfg(feature = "aarch64")]
 pub fn uart_data_ready() -> bool {
-    // SAFETY: uart_virt_addr() is the fixmap VA (or the early identity
-    // address pre-init — see putc); reading FR is a pure MMIO flag read.
-    unsafe {
-        let fr: u32;
-        core::arch::asm!(
-            "ldr {fr}, [{addr}]",
-            fr = out(reg) fr,
-            addr = in(reg) uart_virt_addr() + 0x18,
-            options(nostack, readonly)
-        );
-        fr & (1 << 4) == 0
-    }
+    // INV-CONSOLE-UART-1 (the audited FR edge): uart_virt_addr() is the
+    // fixmap VA (or the early identity address pre-init — see putc);
+    // reading FR is a pure MMIO flag read.
+    crate::boot_edges::pl011_fr_read(uart_virt_addr() + 0x18) & (1 << 4) == 0
 }
 
 /// Read single character (non-blocking).
@@ -1021,9 +1013,7 @@ pub fn uart_data_ready() -> bool {
 pub fn uart_rx_bridge_to_tty() {
     // Bounded so a flood cannot hold the CPU forever in task context.
     for _ in 0..256 {
-        let head = UART_RX_BUF.head.load(Ordering::Relaxed);
-        let tail = UART_RX_BUF.tail.load(Ordering::Acquire);
-        if head == tail {
+        if UART_RX_BUF.depth_hint() == 0 {
             break;
         }
         match UART_RX_BUF.get() {
@@ -1037,9 +1027,7 @@ pub fn getchar() -> Option<u8> {
     #[cfg(feature = "riscv64")]
     {
         // Try ring buffer first (interrupt-driven path)
-        let head = UART_RX_BUF.head.load(Ordering::Relaxed);
-        let tail = UART_RX_BUF.tail.load(Ordering::Acquire);
-        if head != tail {
+        if UART_RX_BUF.depth_hint() > 0 {
             // R32-2: the emptiness check above is only a hint — another
             // consumer (fork'd child sharing stdin, the reason get() is a
             // CAS loop) can drain the byte between the check and the CAS.
@@ -1062,22 +1050,20 @@ pub fn getchar() -> Option<u8> {
             let uart_base = get_uart_base();
             // SAFETY: uart_base is a valid UART MMIO base address; polling
             // LSR/RBR is safe while no interrupt handler competes for RBR.
-            unsafe {
+            
                 let lsr = read_reg(uart_base, UART_LSR);
                 if lsr & LSR_DR != 0 {
                     let c = read_reg(uart_base, UART_RBR);
                     return process_input(c);
                 }
-            }
+            
         }
     }
 
     #[cfg(feature = "x86_64")]
     {
         // Ring first (IRQ-driven path), mirroring the riscv64 ordering.
-        let head = UART_RX_BUF.head.load(Ordering::Relaxed);
-        let tail = UART_RX_BUF.tail.load(Ordering::Acquire);
-        if head != tail {
+        if UART_RX_BUF.depth_hint() > 0 {
             if let Some(c) = UART_RX_BUF.get() {
                 return process_input(c);
             }
@@ -1090,7 +1076,7 @@ pub fn getchar() -> Option<u8> {
             if read_reg(COM1_BASE, UART_LSR) & LSR_DR != 0 {
                 // SAFETY: COM1 RBR read consumes the byte; no IRQ handler
                 // competes for RBR while the flag is clear.
-                let c = unsafe { read_reg(COM1_BASE, UART_RBR) };
+                let c =  read_reg(COM1_BASE, UART_RBR) ;
                 return process_input(c);
             }
         }
@@ -1099,9 +1085,7 @@ pub fn getchar() -> Option<u8> {
     #[cfg(feature = "aarch64")]
     {
         // Ring buffer first (interrupt-driven path)
-        let head = UART_RX_BUF.head.load(Ordering::Relaxed);
-        let tail = UART_RX_BUF.tail.load(Ordering::Acquire);
-        if head != tail {
+        if UART_RX_BUF.depth_hint() > 0 {
             if let Some(c) = UART_RX_BUF.get() {
                 return process_input(c);
             }
@@ -1111,9 +1095,9 @@ pub fn getchar() -> Option<u8> {
         // (same ownership rule as the twins: once armed, DR belongs to
         // the IRQ handler).
         if !UART_IRQ_ARMED.load(Ordering::Acquire) && pl011_rx_pending() {
-            // SAFETY: DR read consumes the byte; no handler competes for
-            // it while the armed flag is clear.
-            let c = unsafe { core::ptr::read_volatile(uart_virt_addr() as *const u32) as u8 };
+            // DR read consumes the byte; no handler competes for it
+            // while the armed flag is clear (INV-MMIO-1 shape).
+            let c = crate::safety::mmio::MmioRegion::new(uart_virt_addr(), 4).read_u32(0) as u8;
             return process_input(c);
         }
     }
@@ -1131,9 +1115,7 @@ pub fn read_waitq() -> &'static crate::process::wait::WaitQueueHead {
 #[cfg(feature = "riscv64")]
 pub fn uart_has_data() -> bool {
     // Check ring buffer
-    let head = UART_RX_BUF.head.load(Ordering::Relaxed);
-    let tail = UART_RX_BUF.tail.load(Ordering::Acquire);
-    if head != tail {
+    if UART_RX_BUF.depth_hint() > 0 {
         return true;
     }
     // Check hardware — only while the RX IRQ is not armed. Once armed, a
@@ -1145,19 +1127,17 @@ pub fn uart_has_data() -> bool {
     }
     let uart_base = get_uart_base();
     // SAFETY: uart_base is a valid UART MMIO base address; reading LSR is safe.
-    unsafe {
+    
         let lsr = read_reg(uart_base, UART_LSR);
         lsr & LSR_DR != 0
-    }
+    
 }
 
 #[cfg(feature = "x86_64")]
 pub fn uart_has_data() -> bool {
     // Ring first; LSR only while the RX IRQ is not armed (same ownership
     // rule as riscv64 — an armed DR=1 byte is about to move to the ring).
-    let head = UART_RX_BUF.head.load(Ordering::Relaxed);
-    let tail = UART_RX_BUF.tail.load(Ordering::Acquire);
-    if head != tail {
+    if UART_RX_BUF.depth_hint() > 0 {
         return true;
     }
     if UART_IRQ_ARMED.load(Ordering::Acquire) {
@@ -1174,8 +1154,9 @@ pub fn uart_has_data() -> bool {
 /// aarch64 PL011 helper: RX FIFO empty (FR bit 4)
 #[cfg(feature = "aarch64")]
 fn pl011_rx_pending() -> bool {
-    // SAFETY: FR is a pure flag register at the live PL011 base.
-    unsafe { core::ptr::read_volatile((uart_virt_addr() + 0x18) as *const u32) & (1 << 4) == 0 }
+    // FR is a pure flag register at the live PL011 base (the fixmap VA
+    // once installed, the identity address before — INV-MMIO-1 shape).
+    crate::safety::mmio::MmioRegion::new(uart_virt_addr() + 0x18, 4).read_u32(0) & (1 << 4) == 0
 }
 
 /// aarch64 PL011: interrupt-driven RX on GICv3 SPI 1 (INTID 33; the DTB
@@ -1187,27 +1168,31 @@ fn pl011_rx_pending() -> bool {
 pub fn init_irq() {
     fn pl011_irq_handler(_irq: u32, _dev_id: usize) -> crate::interrupt::IrqReturn {
         let mut received = 0usize;
-        // SAFETY: DR reads consume RX bytes the handler owns; ICR is the
-        // clear register (RX | receive-timeout).
-        unsafe {
+        // DR reads consume RX bytes the handler owns; ICR is the clear
+        // register (RX | receive-timeout) — all through the MMIO region
+        // edge (INV-MMIO-1/2/3).
+        {
+            let dr = crate::safety::mmio::MmioRegion::new(uart_virt_addr(), 4);
             while pl011_rx_pending() {
-                let c = core::ptr::read_volatile(uart_virt_addr() as *const u32) as u8;
+                let c = dr.read_u32(0) as u8;
                 UART_RX_BUF.put(c);
                 tty_isig_record(c);
                 uart_rx_debug_magic(c);
                 received += 1;
             }
-            core::ptr::write_volatile((uart_virt_addr() + 0x44) as *mut u32, (1 << 4) | (1 << 6));
+            crate::safety::mmio::MmioRegion::new(uart_virt_addr() + 0x44, 4)
+                .write_u32(0, (1 << 4) | (1 << 6));
         }
         if received > 0 {
             static FIRST_RX: core::sync::atomic::AtomicBool =
                 core::sync::atomic::AtomicBool::new(false);
             if !FIRST_RX.swap(true, core::sync::atomic::Ordering::Relaxed) {
                 use core::fmt::Write;
-                let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+                let mut w = crate::debug::backtrace::ConsoleWriter::new();
                 let _ = write!(w, "PL011: first RX irq, {} bytes\n", received);
             }
             UART_READ_WAITQ.wake_up_one();
+            wake_console_tty_readers();
         }
         crate::interrupt::IrqReturn::Handled
     }
@@ -1215,17 +1200,20 @@ pub fn init_irq() {
     // Drain bytes that reached the FIFO before the IRQ was armed (same
     // cold-boot first-command family as the twins' pre-arm drain: without
     // it, early input is capped by the 16-byte FIFO).
-    // SAFETY: single-CPU boot context with the GIC line still masked.
-    unsafe {
+    // Single-CPU boot context with the GIC line still masked; the DR
+    // drain and the IMSC arm go through the MMIO region edge.
+    {
+        let dr = crate::safety::mmio::MmioRegion::new(uart_virt_addr(), 4);
         while pl011_rx_pending() {
-            let c = core::ptr::read_volatile(uart_virt_addr() as *const u32) as u8;
+            let c = dr.read_u32(0) as u8;
             UART_RX_BUF.put(c);
         }
         // Arm RX (IMSC bit 4) AND the receive-timeout interrupt (bit 6):
         // the default FIFO threshold is 2 bytes, so a single typed char
         // raises only the 32-cycle RT interrupt — without RTIM the lone
         // keystroke never interrupts at all.
-        core::ptr::write_volatile((uart_virt_addr() + 0x38) as *mut u32, (1 << 4) | (1 << 6));
+        crate::safety::mmio::MmioRegion::new(uart_virt_addr() + 0x38, 4)
+            .write_u32(0, (1 << 4) | (1 << 6));
     }
     if crate::interrupt::request_irq(
         33, // SPI 1 → INTID 33
@@ -1243,7 +1231,7 @@ pub fn init_irq() {
     // chain hangs on this arm result.
     {
         use core::fmt::Write;
-        let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+        let mut w = crate::debug::backtrace::ConsoleWriter::new();
         let _ = write!(w, "PL011: RX irq {}\n",
             if UART_IRQ_ARMED.load(Ordering::Acquire) { "registered" } else { "FAILED" });
     }
@@ -1253,9 +1241,7 @@ pub fn init_irq() {
 /// (same ownership rule as the twins).
 #[cfg(feature = "aarch64")]
 pub fn uart_has_data() -> bool {
-    let head = UART_RX_BUF.head.load(Ordering::Relaxed);
-    let tail = UART_RX_BUF.tail.load(Ordering::Acquire);
-    if head != tail {
+    if UART_RX_BUF.depth_hint() > 0 {
         return true;
     }
     if UART_IRQ_ARMED.load(Ordering::Acquire) {
@@ -1266,10 +1252,10 @@ pub fn uart_has_data() -> bool {
 
 /// Process input character: handle ISIG, echo, and newline translation.
 fn process_input(c: u8) -> Option<u8> {
-    let echo_enabled = crate::syscall::io::tty_echo_enabled();
+    let echo_enabled = crate::fs::tty::console().echo_enabled();
 
     // ISIG processing (signal generation characters)
-    let lflag = crate::syscall::io::tty_get_lflag();
+    let lflag = crate::fs::tty::console().lflag();
     const L_ISIG: u32 = 0x0001;
     if lflag & L_ISIG != 0 {
         let signo = match c {

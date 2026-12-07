@@ -10,6 +10,7 @@
 //!   bits [16:19] HARDIRQ_MASK   — hard IRQ nesting count
 //!   bit  [20]    NMI_MASK       — NMI count
 //!   bit  [26]    PREEMPT_ACTIVE — actively preempting
+
 // NOTE (kernel TCB ledger): the forbid was pinned by the sweep, but
 // the R-SC-TLB merge added the IRQ-PAIR-SPLIT diagnostic with legitimate
 // SAFETY-commented raw derefs of just-pinned Task pointers; the deny is
@@ -108,11 +109,92 @@ pub static TICK_ENTRY_JIF: [core::sync::atomic::AtomicU64;
     [const { core::sync::atomic::AtomicU64::new(0) };
         crate::config::MAX_CPUS];
 
+/// One CPU's preempt_count word (64-byte row: two CPUs' hot guard ops
+/// must not share a cache line).
+#[cfg(not(feature = "x86_64"))]
+#[repr(C, align(64))]
+pub struct PreemptWord {
+    cnt: core::sync::atomic::AtomicI32,
+    _pad: [u64; 7],
+}
+
+/// The per-CPU preempt_count words. Writes are own-CPU-only by the
+/// reference construction (you can only be preempted when your word is
+/// 0, and hardirq/softirq nesting is strictly per-CPU); remote READS
+/// are legal diagnostics — go through [`cpu_preempt_count`].
+///
+/// x86_64 has no such array: the word is a field of the per-CPU area
+/// (`arch::x86_64::smp::PerCpu::preempt_count`) and every access from
+/// the running CPU is ONE `%gs:`-relative instruction. Indexing an array
+/// by a CPU number read in an earlier instruction is not atomic against
+/// preemption — an interrupt between the two instructions can resume the
+/// task on another CPU, and the second instruction then hits the OLD
+/// CPU's word (an `in_interrupt()` that contradicts the count printed on
+/// the same panic line; a repair that zeroes another CPU's live count).
+#[cfg(not(feature = "x86_64"))]
+pub static PREEMPT_WORDS: [PreemptWord; crate::config::MAX_CPUS] = [const {
+    PreemptWord {
+        cnt: core::sync::atomic::AtomicI32::new(0),
+        _pad: [0; 7],
+    }
+}; crate::config::MAX_CPUS];
+
+/// This CPU's word (None when the cpu id is out of range — the same
+/// survive-and-taint stance the per-CPU banks take).
+#[cfg(not(feature = "x86_64"))]
+#[inline]
+fn this_word() -> Option<&'static PreemptWord> {
+    let id = crate::arch::cpu_id() as usize;
+    if id < crate::config::MAX_CPUS {
+        Some(&PREEMPT_WORDS[id])
+    } else {
+        None
+    }
+}
+
+/// Remote diagnostic read of cpu `cpu`'s count (Relaxed; a concurrent
+/// own-CPU update may win — the value is a sample, not a barrier).
+/// Park hygiene (panic_policy::apply): the panicked cpu is dead and
+/// parked forever; the panic entered from whatever bookkeeping the
+/// panicking context held and will never unwind to restore it. Zero
+/// the word so the tick-side PREEMPT-LEAK watcher does not spam the
+/// serial once a second for the rest of the boot. Dead-cpu hygiene,
+/// not a heal: nothing reads this count for scheduling on a parked
+/// cpu (it never re-enters the scheduler).
+pub fn reset_this_cpu_count() {
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::x86_64::smp::preempt_count_store(0);
+    }
+    #[cfg(not(feature = "x86_64"))]
+    if let Some(w) = this_word() {
+        w.cnt.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn cpu_preempt_count(cpu: usize) -> i32 {
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::x86_64::smp::preempt_count_of(cpu)
+    }
+    #[cfg(not(feature = "x86_64"))]
+    if cpu < crate::config::MAX_CPUS {
+        PREEMPT_WORDS[cpu].cnt.load(core::sync::atomic::Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
 /// Read current task's preempt_count
 #[inline]
 pub fn preempt_count() -> i32 {
-    match crate::sched::current() {
-        Some(task) => task.preempt_count(),
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::x86_64::smp::preempt_count_read()
+    }
+    #[cfg(not(feature = "x86_64"))]
+    match this_word() {
+        Some(w) => w.cnt.load(core::sync::atomic::Ordering::Relaxed),
         None => 0,
     }
 }
@@ -151,7 +233,12 @@ pub fn in_task() -> bool {
 /// rate-capped splat naming the site, and schedule()'s own
 /// __schedule_bug-parity check refuses the switch (see schedule()).
 pub fn might_sleep_check(site: &'static str) {
-    if !in_interrupt() {
+    // The reference's __might_sleep shape: ANY nonzero preempt count at a
+    // sleep point is invalid — not just the irq/softirq bits. The
+    // preempt-only leaks (nested raw-lock brackets carried across a
+    // sleep) migrate the bracket's release to another cpu on wake: the
+    // count-split producer family.
+    if preempt_count() == 0 {
         return;
     }
     static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -186,78 +273,32 @@ pub fn preemptible() -> bool {
 // ============================================================================
 
 /// Add value to current task's preempt_count
-///
-/// #[track_caller] + the leakorigin hook (rux:leakhunt (retired dfx=leakhunt)): when val is
-/// PREEMPT_OFFSET, record the acquire site in the per-task shadow (last
-/// acquire wins). The disabled-path cost is one register compare plus
-/// one relaxed load. At a leak, the shadow names the most recent guard
-/// acquire — outer leaks (settled count 1) name the outer site, inner
-/// leaks (an inner scope abandoned between its acquire and drop) name
-/// the inner site; `cnt_after` in the report separates the two.
 #[inline]
 #[track_caller]
 pub fn preempt_count_add(val: i32) {
-    if let Some(task) = crate::sched::current() {
-        if (val == PREEMPT_OFFSET || val == HARDIRQ_OFFSET || val == SOFTIRQ_OFFSET)
-            && crate::trace::EVENT_LEAKHUNT.armed()
-        {
-            let c0 = task.preempt_count();
-            if val == PREEMPT_OFFSET {
-                crate::dfx::leakorigin::note_acquire(
-                    task,
-                    core::panic::Location::caller(),
-                    c0.wrapping_add(1),
-                );
-            } else if val == HARDIRQ_OFFSET {
-                // s14 hardirq shadow: with irq_enter #[track_caller],
-                // Location::caller() names the trap dispatch site.
-                crate::dfx::leakorigin::note_hardirq_acquire(
-                    task,
-                    core::panic::Location::caller(),
-                    c0.wrapping_add(HARDIRQ_OFFSET),
-                );
-            } else {
-                // phantom-bits softirq shadow: names the +0x100 booker
-                // (__do_softirq bracket or SeqLock::write).
-                crate::dfx::leakorigin::note_softirq_acquire(
-                    task,
-                    core::panic::Location::caller(),
-                    c0.wrapping_add(SOFTIRQ_OFFSET),
-                );
-            }
-        }
-        task.add_preempt_count(val);
+    // THE COUNT: one fetch-add on THIS cpu's word. No current() resolve
+    // — the release-side sub lands on the same word even if a switch
+    // changed task identity inside the bracket (the per-task add/drop
+    // split family is structurally impossible here).
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::x86_64::smp::preempt_count_add(val);
+    }
+    #[cfg(not(feature = "x86_64"))]
+    if let Some(w) = this_word() {
+        w.cnt.fetch_add(val, core::sync::atomic::Ordering::Release);
     }
 }
 
-/// Add with an explicit captured acquire-site location — used by
-/// #[track_caller] inline lock helpers (Spinlock::lock and friends) so
-/// the leakorigin shadow records the LOCK CALLER's file:line, not the
-/// helper's own line (preempt-hunt: the omis=1 phantom faces all
-/// recorded as spinlock.rs:292 / rwlock.rs:450, which name the helper
-/// for every caller and so could not distinguish producers).
+/// Add with an explicit captured acquire-site location — the parameter
+/// is kept for the lock helpers' signatures (the acquire-site shadow it
+/// fed was deleted with its module; the location is unused).
 #[inline]
 pub fn preempt_count_add_at(
     val: i32,
-    loc: &'static core::panic::Location<'static>,
+    _loc: &'static core::panic::Location<'static>,
 ) {
-    if let Some(task) = crate::sched::current() {
-        if (val == PREEMPT_OFFSET || val == HARDIRQ_OFFSET)
-            && crate::trace::EVENT_LEAKHUNT.armed()
-        {
-            let c0 = task.preempt_count();
-            if val == PREEMPT_OFFSET {
-                crate::dfx::leakorigin::note_acquire(task, loc, c0.wrapping_add(1));
-            } else {
-                crate::dfx::leakorigin::note_hardirq_acquire(
-                    task,
-                    loc,
-                    c0.wrapping_add(HARDIRQ_OFFSET),
-                );
-            }
-        }
-        task.add_preempt_count(val);
-    }
+    preempt_count_add(val);
 }
 
 /// Subtract value from current task's preempt_count
@@ -269,9 +310,7 @@ pub fn preempt_count_add_at(
 #[track_caller]
 pub fn preempt_count_sub(val: i32) {
     let loc = core::panic::Location::caller();
-    if let Some(task) = crate::sched::current() {
-        task.sub_preempt_count_at(val, loc);
-    }
+    preempt_count_sub2_at(val, loc, 0);
 }
 
 /// `preempt_count_sub` with an explicit captured drop-site location —
@@ -282,9 +321,7 @@ pub fn preempt_count_sub_at(
     val: i32,
     loc: &'static core::panic::Location<'static>,
 ) {
-    if let Some(task) = crate::sched::current() {
-        task.sub_preempt_count_at(val, loc);
-    }
+    preempt_count_sub2_at(val, loc, 0);
 }
 
 /// As `preempt_count_sub_at`, plus the guard's lock instance address for
@@ -295,8 +332,55 @@ pub fn preempt_count_sub2_at(
     loc: &'static core::panic::Location<'static>,
     site: usize,
 ) {
-    if let Some(task) = crate::sched::current() {
-        task.sub_preempt_count2_at(val, loc, site);
+    // x86_64: the count is one `%gs:`-addressed word in the per-CPU area
+    // (INV-ARCH-SMP-28). Read, refuse, then one `lock addl` of `-val`.
+    // From `val <= cur` on, the count is nonzero, so no preemption can
+    // move this task before the add — the pair lands on one CPU's word.
+    #[cfg(feature = "x86_64")]
+    {
+        let cur = crate::arch::x86_64::smp::preempt_count_read();
+        if val > cur {
+            let pid = crate::sched::get_current_pid();
+            crate::process::task::preempt_underflow_report(pid, cur, val, loc, site);
+            return;
+        }
+        crate::arch::x86_64::smp::preempt_count_add(-val);
+    }
+    #[cfg(not(feature = "x86_64"))]
+    {
+    let Some(w) = this_word() else {
+        return;
+    };
+    // Reference __preempt_count_sub(): a subtraction larger than the count
+    // is refused after a warning (DEBUG_LOCKS_WARN_ON) — the count is left
+    // as it is. It used to be clamped to 0 here, which hid the unpaired
+    // decrement. The report names the guard's drop site.
+    if let Err(prev) = w.cnt.fetch_update(
+        core::sync::atomic::Ordering::Release,
+        core::sync::atomic::Ordering::Relaxed,
+        |cur| if val > cur { None } else { Some(cur - val) },
+    ) {
+        let pid = crate::sched::get_current_pid();
+        crate::process::task::preempt_underflow_report(pid, prev, val, loc, site);
+    }
+    }
+}
+
+/// preempt_count_set(PREEMPT_ENABLED) for this CPU: zero the count word.
+/// The reference kernel resets the count in two places, and only there —
+/// schedule_debug() after "BUG: scheduling while atomic", and do_exit()
+/// after "exited with preempt_count" — and this is their counterpart.
+/// The count itself is never repaired anywhere else: a wrong count is a
+/// bug to fix at its producer.
+#[inline]
+pub fn preempt_count_repair() {
+    #[cfg(feature = "x86_64")]
+    {
+        crate::arch::x86_64::smp::preempt_count_store(0);
+    }
+    #[cfg(not(feature = "x86_64"))]
+    if let Some(w) = this_word() {
+        w.cnt.store(0, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -305,9 +389,40 @@ pub fn preempt_count_sub2_at(
 /// (double-executed guard drop during a double-run). Called only from
 /// the fault-path corruption self-heal, with a loud print alongside.
 #[inline]
-pub fn preempt_count_reset() {
-    if let Some(task) = crate::sched::current() {
-        task.ti_preempt_count_zero();
+/// USER-RETURN COUNT AUDIT (reference-shaped detection, no repair — the
+/// reference kernel has no count "repair" either: CONFIG_DEBUG_PREEMPT
+/// only BUGs on underflow, __might_sleep WARNs on invalid-context
+/// sleeps, and a count wrong at user return is a bug to fix at its
+/// PRODUCER, never a value to paper over; the project's own
+/// no-self-healing directive bans the repair variant this function
+/// carried before). User return is the one boundary where a nonzero
+/// preempt count on this CPU is provably illegal — every
+/// syscall/trap guard frame has unwound — so a residue names a lost
+/// decrement somewhere upstream. Rate-limited per cpu; the count is
+/// left untouched (the honest monopolist state the producer fix must
+/// address).
+pub fn check_user_return() {
+    let pc = preempt_count();
+    if pc == 0 {
+        return;
+    }
+    let cpu = crate::arch::cpu_id() as usize;
+    // Per-cpu rate limit: one report per cpu per 30 s.
+    static LAST: [core::sync::atomic::AtomicI64;
+        crate::config::MAX_CPUS] = [const { core::sync::atomic::AtomicI64::new(0) };
+        crate::config::MAX_CPUS];
+    let now = crate::drivers::timer::get_jiffies() as i64;
+    let last = LAST[cpu].load(core::sync::atomic::Ordering::Acquire);
+    if now.wrapping_sub(last) >= 30 * crate::drivers::timer::HZ as i64
+        && LAST[cpu]
+            .compare_exchange(last, now, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
+            .is_ok()
+    {
+        crate::pr_err!(
+            "UR-LEAK cpu={} stranded preempt_count={:#x} — lost decrement upstream, count left as-is",
+            cpu,
+            pc as u32 as u64,
+        );
     }
 }
 
@@ -319,11 +434,6 @@ pub fn preempt_count_reset() {
 ///
 /// Called at the beginning of hardware interrupt handling.
 /// IRQ entry path.
-///
-/// #[track_caller] (s14): under rux:leakhunt (retired dfx=leakhunt) the leakorigin hardirq
-/// shadow records `Location::caller()` — without this attribute every
-/// acquire would name this line; with it, the trap dispatch site
-/// (timer/soft/ext bracket) is recorded.
 ///
 /// 119th (epoll-pwait conviction): the bracket's release must act on
 /// the task that TOOK it. The +HARDIRQ_OFFSET base is charged to the
@@ -339,27 +449,22 @@ pub fn preempt_count_reset() {
 #[inline]
 #[track_caller]
 pub fn irq_enter() {
-    // 119th: book the task that takes the base (per-CPU depth stack).
+    // ct_irq_enter(): an interrupt that hits an extended-quiescent cpu
+    // puts it back under RCU's watch for the duration of its handlers
+    // (kernel/context_tracking.c).
+    crate::sync::rcu::ct_irq_enter();
+    // Depth bookkeeping: the schedule-entry count clamp consults "is a
+    // hardirq bracket in flight on this cpu" (the IRQ-class bits on the
+    // word are legal nesting while it is).
     let cpu = crate::arch::cpu_id() as usize;
     if cpu < crate::config::MAX_CPUS {
-        let cur = crate::sched::current()
-            .map(|t| t as *mut crate::process::task::Task as usize)
-            .unwrap_or(0);
-        let depth = IRQ_BOOK_DEPTH_CNT[cpu].fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        if depth < IRQ_BOOK_DEPTH {
-            IRQ_BOOKED[cpu][depth].store(cur, core::sync::atomic::Ordering::Release);
-        }
+        IRQ_BOOK_DEPTH_CNT[cpu].fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     }
     preempt_count_add(HARDIRQ_OFFSET);
-    // s14 IRQ-PAIR booking check (rux:leakhunt (retired dfx=leakhunt)): remember which task
-    // THIS cpu's bracket booked +HARDIRQ_OFFSET on; irq_exit verifies
-    // the paired sub lands on the same task. RISC-V S-mode hardirqs
-    // cannot nest on one cpu (SIE cleared for the handler), so the
-    // token is strictly outermost per bracket — no nesting bookkeeping.
-    // Bookings resolve through sched::current() == the tp register, so
-    // a split means tp changed between enter and exit: a switch ran
-    // inside the hardirq bracket (the only shape that can strand a
-    // 0x10000 bit on the enter task).
+    // s14 IRQ-PAIR capture — the per-CPU migration's verification probe:
+    // remember which task THIS cpu's bracket saw at enter; irq_exit
+    // compares. Post-migration the count cannot split (both sides hit
+    // the same CPU word), so this must stay SILENT.
     if crate::trace::EVENT_LEAKHUNT.armed() {
         if let Some(task) = crate::sched::current() {
             let cpu = crate::arch::cpu_id() as usize;
@@ -371,28 +476,77 @@ pub fn irq_enter() {
             }
         }
     }
-    crate::dfx::syscost::zone_hardirq_enter(); // syscost probe (no-op when off)
+    crate::debug::syscost::zone_hardirq_enter(); // syscost probe (no-op when off)
 }
-
-/// Per-CPU stack of the tasks that booked +HARDIRQ_OFFSET, one slot per
-/// nesting depth (119th). The depth stack (not a single token) is what
-/// makes an overwrite visible: with one token per CPU a second booking
-/// overwrote the first and the exit side could not see the split.
-const IRQ_BOOK_DEPTH: usize = 8;
-
-/// Booked-task stack (119th): [cpu][depth] holds the task pointer that
-/// took the +HARDIRQ_OFFSET base at that depth (0 = no task).
-static IRQ_BOOKED: [[core::sync::atomic::AtomicUsize; IRQ_BOOK_DEPTH];
-    crate::config::MAX_CPUS] =
-    [const {
-        [const {
-            core::sync::atomic::AtomicUsize::new(0)
-        }; IRQ_BOOK_DEPTH]
-    }; crate::config::MAX_CPUS];
 
 /// Current booking depth per CPU (119th).
 static IRQ_BOOK_DEPTH_CNT: [core::sync::atomic::AtomicUsize; crate::config::MAX_CPUS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; crate::config::MAX_CPUS];
+
+/// Per-CPU token of the task the in-flight outermost hardirq bracket
+/// saw at enter (s14 IRQ-PAIR probe; see irq_enter) — KEPT as the
+/// per-CPU migration's verification witness: post-migration the count
+/// cannot split, so the report below must stay silent.
+static IRQ_PAIR_TASK: [core::sync::atomic::AtomicUsize;
+    crate::config::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) };
+        crate::config::MAX_CPUS];
+
+/// s14 IRQ-PAIR split report: the bracket's enter/exit legs saw
+/// different tasks on this cpu. Post-migration this is a
+/// migration-correctness witness only — the count itself lives on the
+/// cpu word and cannot split. Direct console; budget 60 per boot.
+#[allow(unsafe_code)]
+fn irq_pair_report(cpu: usize, enter: usize, exit: usize) {
+    use crate::console::putchar_no_lock as putchar;
+    static BUDGET: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(60);
+    let b = BUDGET.load(core::sync::atomic::Ordering::Acquire);
+    if b == 0 {
+        return;
+    }
+    BUDGET
+        .compare_exchange(b, b - 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
+        .ok();
+    fn phex(mut v: u64) {
+        use crate::console::putchar_no_lock as putchar;
+        for sh in (0..16).rev() {
+            let n = ((v >> (sh * 4)) & 0xF) as u8;
+            putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
+        }
+    }
+    // SAFETY: diagnostic scalar reads of a stable Task field; both task
+    // pointers were current on this cpu moments before (pinned by
+    // execution).
+    let pid_e = crate::debug::forensics_edges::t_pid(enter as *const _);
+    let pid_x = crate::debug::forensics_edges::t_pid(exit as *const _);
+    let pc = preempt_count();
+    for &c in b"\nIRQ-PAIR-SPLIT cpu=" {
+        putchar(c);
+    }
+    phex(cpu as u64);
+    for &c in b" enter_pid=" {
+        putchar(c);
+    }
+    phex(pid_e as u64);
+    for &c in b" exit_pid=" {
+        putchar(c);
+    }
+    phex(pid_x as u64);
+    for &c in b" word=" {
+        putchar(c);
+    }
+    phex(pc as u32 as u64);
+    for &c in b" enter_tp=" {
+        putchar(c);
+    }
+    phex(enter as u64);
+    for &c in b" exit_tp=" {
+        putchar(c);
+    }
+    phex(exit as u64);
+    putchar(b'\n');
+}
 
 /// r-strand round 4 (lat_fs conviction, 2026-11-19): does THIS cpu have
 /// live (booked, not yet exited) hardirq brackets? The __schedule
@@ -409,13 +563,6 @@ pub fn hardirq_depth_live(cpu: usize) -> bool {
         && IRQ_BOOK_DEPTH_CNT[cpu].load(core::sync::atomic::Ordering::Acquire) != 0
 }
 
-/// Per-CPU token of the task the in-flight outermost hardirq bracket
-/// booked +HARDIRQ_OFFSET on (s14 IRQ-PAIR probe; see irq_enter).
-static IRQ_PAIR_TASK: [core::sync::atomic::AtomicUsize;
-    crate::config::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicUsize::new(0) };
-        crate::config::MAX_CPUS];
-
 /// Softirq starvation bound for the irq_exit deferral gate (phantom-bits):
 /// 20 ms of the timer timebase. See irq_exit.
 const SOFTIRQ_STARVE_TICKS: u64 =
@@ -427,9 +574,10 @@ const SOFTIRQ_STARVE_TICKS: u64 =
 /// IRQ exit path with softirq invocation.
 #[inline]
 pub fn irq_exit() {
-    // s14 IRQ-PAIR check BEFORE the sub: fire while both counts are
-    // still observable. Direct console, budgeted (60 lines/boot): a
-    // split is the stranded-0x10000 producer, not weather.
+    // s14 IRQ-PAIR probe (leakhunt-gated): a booked/exit task divergence
+    // means tp changed inside the bracket. Post-migration the count
+    // cannot split (both sides hit the same CPU word) — this line must
+    // stay SILENT; any firing is a migration-correctness finding.
     if crate::trace::EVENT_LEAKHUNT.armed() {
         let cpu = crate::arch::cpu_id() as usize;
         if cpu < crate::config::MAX_CPUS {
@@ -444,99 +592,17 @@ pub fn irq_exit() {
             }
         }
     }
-    // 119th (epoll-pwait conviction): release the base on the task that
-    // BOOKED it. The bracket can span a context switch (the tick
-    // handler switches inside it), so the release used to land on
-    // whatever task was current at exit — stranding the 0x10000 base
-    // on the interrupted task forever and underflowing the task the
-    // switch brought in. The per-CPU booked-task stack names the owner.
     let cpu = crate::arch::cpu_id() as usize;
-    let mut booked: usize = 0;
     if cpu < crate::config::MAX_CPUS {
         let depth = IRQ_BOOK_DEPTH_CNT[cpu].load(core::sync::atomic::Ordering::Acquire);
         if depth > 0 {
             IRQ_BOOK_DEPTH_CNT[cpu].store(depth - 1, core::sync::atomic::Ordering::Release);
-            let idx = depth - 1;
-            if idx < IRQ_BOOK_DEPTH {
-                booked = IRQ_BOOKED[cpu][idx].load(core::sync::atomic::Ordering::Acquire);
-                IRQ_BOOKED[cpu][idx].store(0, core::sync::atomic::Ordering::Release);
-            }
         }
     }
-    if booked != 0 {
-        let cur = crate::sched::current()
-            .map(|t| t as *mut crate::process::task::Task as usize)
-            .unwrap_or(0);
-        if cur == booked {
-            preempt_count_sub(HARDIRQ_OFFSET);
-        } else {
-            // The bracket spanned a switch: release on the BOOKED task.
-            // The task may have exited and been freed inside the
-            // bracket (it ran on another CPU) — the safe accessor
-            // keeps the write off a freed page; the count of a freed
-            // task is meaningless anyway.
-            let bpid = crate::process::task::Task::task_pid_of(booked as *mut crate::process::task::Task);
-            let released = crate::process::task::Task::release_hardirq_base_on(
-                booked as *mut crate::process::task::Task,
-                HARDIRQ_OFFSET,
-                core::panic::Location::caller(),
-            );
-            // 119th conviction print: the bracket spanned a switch — the
-            // release landed on a task that never took the base. This
-            // is the producer of the leaked 0x10000 face. Budgeted.
-            {
-                static SPLIT_N: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if SPLIT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-                    use crate::console::putchar_no_lock as putchar;
-                    const M: &[u8] = b"\nIRQ-BOOK-SPLIT cpu=";
-                    for &b in M {
-                        putchar(b);
-                    }
-                    fn pd(mut v: u64) {
-                        use crate::console::putchar_no_lock as p;
-                        let mut buf = [0u8; 20];
-                        let mut n = 0;
-                        while v > 0 {
-                            buf[n] = b'0' + (v % 10) as u8;
-                            v /= 10;
-                            n += 1;
-                        }
-                        if n == 0 {
-                            p(b'0');
-                        }
-                        while n > 0 {
-                            n -= 1;
-                            p(buf[n]);
-                        }
-                    }
-                    pd(cpu as u64);
-                    const M2: &[u8] = b" booked_pid=";
-                    for &b in M2 {
-                        putchar(b);
-                    }
-                    pd(bpid as u64);
-                    const M3: &[u8] = b" cur_pid=";
-                    for &b in M3 {
-                        putchar(b);
-                    }
-                    let cpid = crate::sched::get_current_pid();
-                    pd(cpid as u64);
-                    const M4: &[u8] = b" released=";
-                    for &b in M4 {
-                        putchar(b);
-                    }
-                    pd(released as u64);
-                    putchar(b'\n');
-                }
-            }
-        }
-    } else {
-        // No booking on the stack (early boot, or a bracket whose
-        // entry ran before the stack existed): release on the current
-        // task — the legacy behaviour.
-        preempt_count_sub(HARDIRQ_OFFSET);
-    }
+    // PER-CPU MIGRATION: the booking discipline retires. The bracket's
+    // -HARDIRQ_OFFSET lands on THIS cpu's word — the same word irq_enter
+    // booked — whatever task identity changes happened in between.
+    preempt_count_sub(HARDIRQ_OFFSET);
 
     // If we are no longer in hardirq context (outermost irq_exit),
     // check for and process pending softirqs.
@@ -609,7 +675,11 @@ pub fn irq_exit() {
             crate::interrupt::ksoftirqd::wakeup_ksoftirqd();
         }
     }
-    crate::dfx::syscost::zone_hardirq_exit(); // syscost probe (iret frame boundary; no-op when off)
+    crate::debug::syscost::zone_hardirq_exit(); // syscost probe (iret frame boundary; no-op when off)
+    // ct_irq_exit(): last, after the softirqs — the outermost exit of an
+    // interrupt that hit an extended-quiescent cpu restores the quiescent
+    // state (kernel/softirq.c irq_exit(): __irq_exit_rcu() then ct_irq_exit()).
+    crate::sync::rcu::ct_irq_exit();
 }
 
 // ============================================================================
@@ -652,202 +722,27 @@ pub fn irqentry_nmi_exit() {
     nmi_exit();
 }
 
-/// Tick-side orphan scan (phantom-bits, 2026-11-01): the interrupted
-/// task's preempt_count at tick ENTRY (TICK_ENTRY_PC — before this
-/// tick's own booking) names bits it carried INTO the tick. Two of
-/// those are always orphans — bookings whose release never executed:
-///   * the SOFTIRQ bit (0x100) while no softirq window is open on this
-///     CPU (a live __do_softirq bracket keeps in_progress set; a
-///     SeqLock::write section is irq-off, untickable) — the monopolist
-///     face of the lb60 dump;
-///   * ANY hardirq bit (the tick's own 0x10000 is not in the entry
-///     snapshot) — the stranded-0x10000 face.
-/// Prints (cpu, pid, pctick was -> pc now, sched-slot divergence) and
-/// asks the leakorigin shadow for the booking site (ssite/hsite: the
-/// producer's file:line). Per-CPU 50-jiffy spacing; the first firing
-/// after boot IS the producer's capture.
-///
-/// The one unsafe read (the sched slot's task pid) follows the
-/// irq_pair_report promotion discipline: a diagnostic scalar read of a
-/// pointer this CPU published moments before.
-#[allow(unsafe_code)]
-pub fn tick_orphan_scan(cpu_id: usize) {
-    if !crate::trace::EVENT_LEAKHUNT.armed() {
-        return;
-    }
-    if cpu_id >= crate::config::MAX_CPUS {
-        return;
-    }
-    let entry = TICK_ENTRY_PC[cpu_id].load(core::sync::atomic::Ordering::Relaxed) as i32;
-    let soft_orphan = (entry & SOFTIRQ_MASK) != 0
-        && !crate::interrupt::softirq::in_progress_cpu(cpu_id);
-    let hard_orphan = (entry & HARDIRQ_MASK) != 0;
-    if !soft_orphan && !hard_orphan {
-        return;
-    }
-    let Some(task) = crate::sched::current() else {
-        return;
-    };
-    static LAST: [core::sync::atomic::AtomicU64; crate::config::MAX_CPUS] =
-        [const { core::sync::atomic::AtomicU64::new(0) };
-            crate::config::MAX_CPUS];
-    let now = crate::drivers::timer::get_jiffies();
-    let last = LAST[cpu_id].load(core::sync::atomic::Ordering::Acquire);
-    if now.wrapping_sub(last) < 50 {
-        return;
-    }
-    if LAST[cpu_id]
-        .compare_exchange(last, now, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    use crate::console::putchar_no_lock as putchar;
-    fn ph(v: u64) {
-        use crate::console::putchar_no_lock as putchar;
-        for sh in (0..8).rev() {
-            let n = ((v >> (sh * 4)) & 0xF) as u8;
-            putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-        }
-    }
-    fn pd(mut v: u64) {
-        use crate::console::putchar_no_lock as putchar;
-        let mut buf = [0u8; 12];
-        let mut n = 0;
-        if v == 0 {
-            putchar(b'0');
-            return;
-        }
-        while v > 0 && n < buf.len() {
-            buf[n] = b'0' + (v % 10) as u8;
-            v /= 10;
-            n += 1;
-        }
-        for i in (0..n).rev() {
-            putchar(buf[i]);
-        }
-    }
-    let pc_now = task.preempt_count();
-    let pid = task.pid();
-    let slot_task = crate::sched::sched::cpu_state(cpu_id).current as usize;
-    let slot_pid = if slot_task >= 0x8000_0000_0000_0000 {
-        // SAFETY: diagnostic scalar read of the sched slot's task; it
-        // was this CPU's published pick.
-        unsafe { (*(slot_task as *mut crate::process::Task)).pid() }
-    } else {
-        0
-    };
-    for &c in b"\nBIT-ORPHAN cpu=" {
-        putchar(c);
-    }
-    pd(cpu_id as u64);
-    for &c in b" pid=" {
-        putchar(c);
-    }
-    pd(pid as u64);
-    for &c in b" pctick=0x" {
-        putchar(c);
-    }
-    ph(entry as u32 as u64);
-    for &c in b" pcnow=0x" {
-        putchar(c);
-    }
-    ph(pc_now as u32 as u64);
-    if soft_orphan {
-        for &c in b" soft=1" {
-            putchar(c);
-        }
-    }
-    if hard_orphan {
-        for &c in b" hard=1" {
-            putchar(c);
-        }
-    }
-    if slot_task != task as *mut _ as usize {
-        for &c in b" slotdiv=1 slotpid=" {
-            putchar(c);
-        }
-        pd(slot_pid as u64);
-    }
-    putchar(b'\n');
-    if soft_orphan {
-        crate::dfx::leakorigin::report_softirq_origin(
-            b"BIT-ORPHAN-SOFTIRQ",
-            task,
-        );
-    }
-    if hard_orphan {
-        crate::dfx::leakorigin::report_hardirq_origin(
-            b"BIT-ORPHAN-HARDIRQ",
-            task,
-        );
-    }
+
+// ============================================================================
+// The reference's preempt_disable() / preempt_enable() spellings
+// ============================================================================
+
+/// Disable preemption (the reference's `preempt_disable()`): one
+/// PREEMPT-offset add on THIS CPU's preempt count word (INV-ARCH-SMP-28
+/// on x86_64 — one `lock addl` on the `%gs:`-addressed word). The
+/// scoped form is `crate::percpu::pin()`; this bare spelling exists for
+/// the caller-owned bracket pairs (rcu_read_lock/unlock) that a scope
+/// guard cannot express.
+#[inline]
+#[track_caller]
+pub fn preempt_disable() {
+    preempt_count_add(PREEMPT_OFFSET);
 }
 
-/// s14 IRQ-PAIR split report: the outermost hardirq bracket booked
-/// +HARDIRQ_OFFSET on `enter` but irq_exit's -HARDIRQ_OFFSET resolves to
-/// `exit` — the tp register changed inside the bracket (a switch ran
-/// there). This is the booking-time producer of the stranded-0x10000
-/// face, measured where it happens (no trap-boundary sampling hole).
-/// Direct console; budget 60 per boot.
-///
-/// The one unsafe_code promotion in this module: both task pointers were
-/// current on this CPU moments before (pinned by execution), the fields
-/// read are plain integers, and the diagnostic runs with IRQs off —
-/// there is no safe expression for "read through this raw task pointer"
-/// without inventing a reference the type system cannot justify.
-#[allow(unsafe_code)]
-fn irq_pair_report(cpu: usize, enter: usize, exit: usize) {
-    use crate::console::putchar_no_lock as putchar;
-    static BUDGET: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(60);
-    let b = BUDGET.load(core::sync::atomic::Ordering::Acquire);
-    if b == 0 {
-        return;
-    }
-    BUDGET
-        .compare_exchange(b, b - 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
-        .ok();
-    fn phex(mut v: u64) {
-        use crate::console::putchar_no_lock as putchar;
-        for sh in (0..16).rev() {
-            let n = ((v >> (sh * 4)) & 0xF) as u8;
-            putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-        }
-    }
-    // SAFETY: diagnostic scalar reads of stable Task fields; both tasks
-    // were current on this cpu moments ago (pinned by execution).
-    let pid_e = unsafe { (*(enter as *mut crate::process::task::Task)).pid() };
-    let pid_x = unsafe { (*(exit as *mut crate::process::Task)).pid() };
-    let pc_e = unsafe { (*(enter as *mut crate::process::task::Task)).preempt_count() };
-    let pc_x = unsafe { (*(exit as *mut crate::process::task::Task)).preempt_count() };
-    for &c in b"\nIRQ-PAIR-SPLIT cpu=" {
-        putchar(c);
-    }
-    phex(cpu as u64);
-    for &c in b" enter_pid=" {
-        putchar(c);
-    }
-    phex(pid_e as u64);
-    for &c in b" pc=" {
-        putchar(c);
-    }
-    phex(pc_e as u32 as u64);
-    for &c in b" exit_pid=" {
-        putchar(c);
-    }
-    phex(pid_x as u64);
-    for &c in b" pc=" {
-        putchar(c);
-    }
-    phex(pc_x as u32 as u64);
-    for &c in b" enter_tp=" {
-        putchar(c);
-    }
-    phex(enter as u64);
-    for &c in b" exit_tp=" {
-        putchar(c);
-    }
-    phex(exit as u64);
-    putchar(b'\n');
+/// Re-enable preemption (the reference's `preempt_enable()`). The
+/// bracket's counterpart of [`preempt_disable`].
+#[inline]
+#[track_caller]
+pub fn preempt_enable() {
+    preempt_count_sub(PREEMPT_OFFSET);
 }

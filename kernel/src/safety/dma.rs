@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -47,6 +48,12 @@ pub struct DmaBlock {
     len: usize,
     layout: core::alloc::Layout,
     frontier: usize,
+    /// MPK phase 1: the byte-offset range whose pages carry pkey=1
+    /// (None = unguarded block). Accesses inside the range open the
+    /// key-1 zone (WRPKRU save/restore) around the volatile op —
+    /// everything else on the block is untouched. The range is set
+    /// ONCE at vring creation, before the queue goes live.
+    pkey_range: Option<(usize, usize)>,
 }
 
 impl DmaBlock {
@@ -58,12 +65,13 @@ impl DmaBlock {
         let layout = core::alloc::Layout::from_size_align(len, align).ok()?;
         // SAFETY: INV-DMA-1 — non-zero size layout; the raw block is
         // adopted exclusively by this DmaBlock; null-checked below.
-        let raw = unsafe { alloc::alloc::alloc(layout) };
+        let raw = super::edges::alloc_layout(layout);
         Some(DmaBlock {
             ptr: NonNull::new(raw)?,
             len,
             layout,
             frontier: 0,
+            pkey_range: None,
         })
     }
 
@@ -108,7 +116,7 @@ impl DmaBlock {
         // SAFETY: INV-DMA-2 — off+size bounds-checked above; off is
         // aligned; [off, end) is disjoint from all earlier carves
         // because the frontier only advances.
-        let base = unsafe { self.ptr.as_ptr().add(off) } as *mut T;
+        let base = super::edges::ptr_add_mut(self.ptr.as_ptr(), off) as *mut T;
         let ptr = NonNull::slice_from_raw_parts(NonNull::new(base)?, count);
         Some((DmaSlot { ptr, _tag: PhantomData }, off))
     }
@@ -132,7 +140,7 @@ impl DmaBlock {
         self.frontier = end;
         // SAFETY: INV-DMA-2 — bounds/alignment/disjointness proven
         // above (explicit align variant).
-        let base = unsafe { self.ptr.as_ptr().add(off) } as *mut T;
+        let base = super::edges::ptr_add_mut(self.ptr.as_ptr(), off) as *mut T;
         let ptr = NonNull::slice_from_raw_parts(NonNull::new(base)?, count);
         Some((DmaSlot { ptr, _tag: PhantomData }, off))
     }
@@ -176,10 +184,25 @@ impl DmaBlock {
             Some(e) if e <= self.len => {}
             _ => panic!("DMA read out of block: off={:#x} len={:#x}", off, self.len),
         }
+        // MPK phase 1: accesses into the pkey-tagged range open the
+        // zone (save/restore WRPKRU — IRQ-nesting-safe). Off-range
+        // (and guard-off) accesses pay one Option check.
+        if let Some((lo, hi)) = self.pkey_range {
+            if off >= lo && off < hi && crate::arch::mpk::guard_on() {
+                let prev = crate::arch::mpk::zone_open();
+                let v = self.read_volatile_at_inner::<T>(off);
+                crate::arch::mpk::zone_close(prev);
+                return v;
+            }
+        }
+        self.read_volatile_at_inner::<T>(off)
+    }
+
+    fn read_volatile_at_inner<T: Copy>(&self, off: usize) -> T {
         // SAFETY: INV-DMA-1/3 — live allocation, bounds-checked
         // offset, volatile because the device writes concurrently;
         // T is Copy so no partial-drop hazard.
-        unsafe { core::ptr::read_volatile(self.ptr.as_ptr().add(off) as *const T) }
+        super::edges::volatile_read_at(self.ptr.as_ptr() as *const T, off)
     }
 
     /// Bounds-checked volatile write (INV-DMA-3 mirror).
@@ -189,8 +212,60 @@ impl DmaBlock {
             Some(e) if e <= self.len => {}
             _ => panic!("DMA write out of block: off={:#x} len={:#x}", off, self.len),
         }
+        // MPK phase 1: as the read twin's zone window.
+        if let Some((lo, hi)) = self.pkey_range {
+            if off >= lo && off < hi && crate::arch::mpk::guard_on() {
+                let prev = crate::arch::mpk::zone_open();
+                self.write_volatile_at_inner::<T>(off, val);
+                crate::arch::mpk::zone_close(prev);
+                return;
+            }
+        }
+        self.write_volatile_at_inner::<T>(off, val)
+    }
+
+    fn write_volatile_at_inner<T: Copy>(&self, off: usize, val: T) {
         // SAFETY: as read_volatile_at, write direction.
-        unsafe { core::ptr::write_volatile(self.ptr.as_ptr().add(off) as *mut T, val) }
+        super::edges::volatile_write_at(self.ptr.as_ptr() as *mut T, off, val)
+    }
+
+    /// Declare the pkey-protected byte range (MPK phase 1) and tag its
+    /// pages. Call ONCE at creation time, before the block goes live;
+    /// `[lo, hi)` are offsets within the block. Returns the pages
+    /// tagged (0 = the guard is off — the range is not stored, the
+    /// block behaves unguarded).
+    pub fn set_pkey_range(&mut self, lo: usize, hi: usize) -> usize {
+        if !crate::arch::mpk::guard_on() {
+            return 0;
+        }
+        if lo >= hi || hi > self.len {
+            return 0;
+        }
+        let base = self.ptr.as_ptr() as usize;
+        let tagged = crate::arch::mpk::tag_kernel_pages(base + lo, hi - lo);
+        if tagged > 0 {
+            self.pkey_range = Some((lo, hi));
+        }
+        tagged
+    }
+
+    /// Clear the pkey tag on the block's pages and forget the range
+    /// (the pre-Drop companion: a freed tagged page would re-enter
+    /// the allocator STILL carrying pkey=1 — every later user of that
+    /// page faults. Call from the owning structure's teardown BEFORE
+    /// the block drops).
+    pub fn clear_pkey_range(&mut self) {
+        if let Some((lo, hi)) = self.pkey_range.take() {
+            let base = self.ptr.as_ptr() as usize;
+            crate::arch::mpk::untag_kernel_pages(base + lo, hi - lo);
+        }
+    }
+
+    /// The guarded range's first VA (the escape probe's target), or
+    /// None when unguarded.
+    pub fn pkey_target(&self) -> Option<*mut u64> {
+        self.pkey_range
+            .map(|(lo, _)| super::edges::ptr_add_mut(self.ptr.as_ptr(), lo) as *mut u64)
     }
 }
 
@@ -198,7 +273,7 @@ impl Drop for DmaBlock {
     fn drop(&mut self) {
         // SAFETY: INV-DMA-1 — dealloc with the exact layout stored at
         // construction (never mutated).
-        unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
+        super::edges::dealloc(self.ptr.as_ptr(), self.layout)
     }
 }
 
@@ -216,6 +291,7 @@ pub struct DmaSlot<T: ?Sized> {
 impl<T: ?Sized> DmaSlot<T> {
     /// Raw address (escape hatch for descriptor programming; the
     /// block-lifetime rule still applies).
+    /// (INV-DMA-2 hatch row: window-lifetime address, no ownership.)
     pub fn as_ptr(&self) -> *mut T {
         self.ptr.as_ptr()
     }
@@ -238,7 +314,7 @@ impl<T> DmaSlot<T> {
     {
         // SAFETY: INV-DMA-2 — live, disjoint, correctly-typed range;
         // volatile for device concurrency; T: Copy.
-        unsafe { core::ptr::read_volatile(self.ptr.as_ptr()) }
+        super::edges::volatile_read(self.ptr.as_ptr() as *const T)
     }
 
     /// Volatile write of the whole slot value (INV-DMA-3 mirror).
@@ -248,7 +324,7 @@ impl<T> DmaSlot<T> {
     {
         // SAFETY: as read_volatile; the slot's range is owned by this
         // slot (INV-DMA-2), volatility is for the device reader.
-        unsafe { core::ptr::write_volatile(self.ptr.as_ptr(), val) }
+        super::edges::volatile_write(self.ptr.as_ptr() as *mut T, val)
     }
 }
 
@@ -258,7 +334,7 @@ impl<T: ?Sized> Deref for DmaSlot<T> {
     fn deref(&self) -> &T {
         // SAFETY: INV-DMA-2 — the slot's range is live for the owning
         // block's lifetime and disjoint from every other slot.
-        unsafe { self.ptr.as_ref() }
+        super::edges::nonnull_ref(self.ptr)
     }
 }
 
@@ -266,6 +342,6 @@ impl<T: ?Sized> DerefMut for DmaSlot<T> {
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: INV-DMA-2 — &mut self proves this slot's exclusive
         // access within its disjoint range.
-        unsafe { self.ptr.as_mut() }
+        super::edges::nonnull_mut(self.ptr)
     }
 }

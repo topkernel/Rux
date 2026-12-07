@@ -109,6 +109,7 @@ fn tokens() -> [wheel::FiredToken; BUDGET] {
         action: Action::None,
         late_ticks: 0,
         deadline: 0,
+        pin: 0,
     }; BUDGET]
 }
 
@@ -133,7 +134,7 @@ pub fn test_timer_wheel() {
         let mut ok = true;
         for (i, (abs, name)) in cases.iter().enumerate() {
             let id = 10 + i as u64;
-            if !w.arm_oneshot_jiffy(*abs, OneshotAction::None, id) {
+            if !w.arm_oneshot_jiffy(*abs, OneshotAction::None, id, 0) {
                 test_fail("arm", name);
                 ok = false;
                 continue;
@@ -159,7 +160,7 @@ pub fn test_timer_wheel() {
         w.advance(Now::new(base, 0));
         let targets = [base + 1, base + 2, base + 63, base + 64, base + 65, base + 128];
         for (i, t) in targets.iter().enumerate() {
-            if !w.arm_oneshot_jiffy(*t, OneshotAction::None, 100 + i as u64) {
+            if !w.arm_oneshot_jiffy(*t, OneshotAction::None, 100 + i as u64, 0) {
                 test_fail("arm boundary", "t");
                 return;
             }
@@ -204,7 +205,7 @@ pub fn test_timer_wheel() {
         // span covers the deadline).
         let precise = start_t + (5 * tpj) / 2;
         let horizon = start_j + 2;
-        if !w.arm_oneshot_hres(precise, horizon, OneshotAction::Wake { pid: 7 }, 42) {
+        if !w.arm_oneshot_hres(precise, horizon, OneshotAction::Wake { pid: 7 }, 42, 0) {
             test_fail("arm hres", "pool");
             return;
         }
@@ -266,7 +267,7 @@ pub fn test_timer_wheel() {
         let mut out = tokens();
         // BUDGET + 10 one-shots all due at jiffy 5.
         for i in 0..(BUDGET + 10) as u64 {
-            if !w.arm_oneshot_jiffy(5, OneshotAction::None, 1000 + i) {
+            if !w.arm_oneshot_jiffy(5, OneshotAction::None, 1000 + i, 0) {
                 test_fail("arm storm", "pool");
                 return;
             }
@@ -302,7 +303,7 @@ pub fn test_timer_wheel() {
         // Entries at several intermediate jiffies + one far (L1) entry
         // whose bucket cascades during the jump.
         for (i, jf) in [11u64, 15, 40, 64, 73, 200].iter().enumerate() {
-            if !w.arm_oneshot_jiffy(*jf, OneshotAction::None, 2000 + i as u64) {
+            if !w.arm_oneshot_jiffy(*jf, OneshotAction::None, 2000 + i as u64, 0) {
                 test_fail("arm catchup", "pool");
                 return;
             }
@@ -323,7 +324,7 @@ pub fn test_timer_wheel() {
         let w = TimerWheel::test_shared();
         w.reset();
         w.advance(Now::new(100, 0));
-        if !w.arm_oneshot_jiffy(140, OneshotAction::Wake { pid: 3 }, 3000) {
+        if !w.arm_oneshot_jiffy(140, OneshotAction::Wake { pid: 3 }, 3000, 0) {
             test_fail("arm remove", "pool");
             return;
         }
@@ -331,23 +332,23 @@ pub fn test_timer_wheel() {
             test_fail("pending/state", "readback");
             return;
         }
-        match w.remove(3000) {
+        match w.remove(3000).0 {
             wheel::RemoveOutcome::RemovedJiffy => {}
             _ => {
                 test_fail("remove jiffy", "outcome");
                 return;
             }
         }
-        if w.contains(3000) || w.remove(3000) != wheel::RemoveOutcome::NotFound {
+        if w.contains(3000) || w.remove(3000).0 != wheel::RemoveOutcome::NotFound {
             test_fail("remove idempotence", "ghost");
             return;
         }
         // hres remove reports the class (HRES_NEXT recompute driver).
-        if !w.arm_oneshot_hres(9_999_999, 120, OneshotAction::None, 3001) {
+        if !w.arm_oneshot_hres(9_999_999, 120, OneshotAction::None, 3001, 0) {
             test_fail("arm hres remove", "pool");
             return;
         }
-        match w.remove(3001) {
+        match w.remove(3001).0 {
             wheel::RemoveOutcome::RemovedHres(t) if t == 9_999_999 => {}
             _ => {
                 test_fail("remove hres", "outcome");
@@ -364,7 +365,7 @@ pub fn test_timer_wheel() {
         w.reset();
         let mut out = tokens();
         let target = 300000u64; // > 262144 span
-        if !w.arm_oneshot_jiffy(target, OneshotAction::None, 4000) {
+        if !w.arm_oneshot_jiffy(target, OneshotAction::None, 4000, 0) {
             test_fail("arm far", "pool");
             return;
         }
@@ -402,7 +403,7 @@ pub fn test_timer_wheel() {
         w.reset();
         let mut armed = 0usize;
         for i in 0..wheel::MAX_TIMERS as u64 + 1 {
-            if w.arm_oneshot_jiffy(i + 1, OneshotAction::None, 5000 + i) {
+            if w.arm_oneshot_jiffy(i + 1, OneshotAction::None, 5000 + i, 0) {
                 armed += 1;
             }
         }

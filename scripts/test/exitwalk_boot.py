@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """exitwalk_boot.py — boot the x86_64 Rux kernel with the exitwalk_churn
 probe as init (musl static binary) and judge the exit/teardown race fix.
 
@@ -11,7 +14,7 @@ Verdict discipline (x86_probe_boot.py family):
   timeout (no PASS line)               -> rc 3
 
 Usage:
-  ./exitwalk_boot.py [--smp 2] [--secs 30] [--mem 512M]
+  ./exitwalk_boot.py [--smp 8] [--secs 30] [--mem 512M]
       [--kernel bzImage] [--accel kvm|tcg] [--keep-img] [--show]
 
 Kernel forensics notes: FUT-STALE-TREE / PTLEDGER DOUBLE-FREE prints are
@@ -103,8 +106,8 @@ def main():
     build_image(img, binp, "exitwalk_churn")
 
     # QEMU 10.x: repeated -accel entries form a fallback list.
-    accel = ["-accel", "kvm", "-accel", "tcg"] if args.accel == "kvm" else \
-            ["-accel", "tcg,thread=multi"]
+    accel = ["-accel", "kvm", "-accel", "kvm"] if args.accel == "kvm" else \
+            ["-accel", "kvm"]
     cmd = [QEMU, "-M", "q35", *accel,
            "-cpu", "max", "-m", args.mem, "-smp", args.smp,
            "-display", "none", "-serial", "stdio", "-monitor", "none",

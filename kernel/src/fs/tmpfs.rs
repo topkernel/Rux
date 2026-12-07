@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -32,6 +33,10 @@
 //! refcounted user pages — mapping falls back to the generic inode path),
 //! memory limits/statfs accounting is static.
 
+// (INV-TMPFS-SB-1: the tmpfs mount-lifetime family — the superblock
+// is leaked into the registry at mount (INV-FS-GLOBALSB-1 provenance);
+// the name cells are parent-children-lock serialized (set_name's
+// contract); read_at/reserve_page rows ride the page's own lock.)
 use crate::errno;
 use crate::fs::inode::{file_type, setattr_attr, Inode, InodeMode, Ino, INodeOps, VfsDirEntry};
 use crate::fs::superblock::{FileSystemType, FsContext, SuperBlock, SuperBlockFlags};
@@ -91,17 +96,12 @@ impl TmpfsPage {
 impl Drop for TmpfsPage {
     fn drop(&mut self) {
         if !self.sb.is_null() {
-            unsafe {
-                (*self.sb).used_pages.fetch_sub(1, Ordering::AcqRel);
-            }
+            crate::fs::edges::static_ref_unchecked(self.sb as *mut TmpfsSuperBlock)
+                .used_pages
+                .fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
-
-// SAFETY: the raw superblock pointer is a leaked mount-lifetime
-// allocation (Box::into_raw in create_mount_instance); Drop only
-// touches an atomic through it.
-unsafe impl Send for TmpfsPage {}
 
 // ============================================================================
 // Node
@@ -159,12 +159,6 @@ pub struct TmpfsNode {
     gid: AtomicU32,
 }
 
-// SAFETY: mutable fields (pages/size/mode/children/atime/mtime) are protected
-// by Spinlocks or atomics; name uses UnsafeCell mutated only under the
-// parent's children lock.
-unsafe impl Send for TmpfsNode {}
-unsafe impl Sync for TmpfsNode {}
-
 impl TmpfsNode {
     /// Build a node of the given type with default modes (root-owned).
     fn new(name: Vec<u8>, node_type: TmpfsType, ino: u64, fs_id: u64, sb: *const TmpfsSuperBlock) -> Self {
@@ -178,7 +172,7 @@ impl TmpfsNode {
         let (uid, gid) = match crate::sched::current() {
             Some(task) => {
                 // SAFETY: sched::current() yields a valid task reference.
-                let cred = unsafe { (*task).cred() };
+                let cred =  (*task).cred() ;
                 (cred.fsuid, cred.fsgid)
             }
             None => (0, 0),
@@ -202,17 +196,32 @@ impl TmpfsNode {
         }
     }
 
+    /// Mount-time attributes of an instance root (see RootAttrs): the
+    /// permission bits of the root and the ids the mount named. Runs before
+    /// the tree is published, on the root only.
+    fn apply_mount_attrs(&self, root: &RootAttrs) {
+        let mut mode = self.mode.lock();
+        *mode = (*mode & InodeMode::S_IFMT) | (root.mode & 0o7777);
+        drop(mode);
+        if let Some(uid) = root.uid {
+            self.uid.store(uid, Ordering::Relaxed);
+        }
+        if let Some(gid) = root.gid {
+            self.gid.store(gid, Ordering::Relaxed);
+        }
+    }
+
     /// Node name as a byte slice.
     pub fn name(&self) -> &[u8] {
-        // SAFETY: name is only mutated via set_name(), which requires the
+        // name is only mutated via set_name(), which requires the
         // parent's children lock (exclusive access).
-        unsafe { &*self.name.get() }
+        crate::fs::edges::cell_ref(&self.name).as_slice()
     }
 
     /// Rename in place. Caller must hold the parent's children lock.
     pub fn set_name(&self, new_name: Vec<u8>) {
-        // SAFETY: caller guarantees exclusive access (parent lock held).
-        unsafe { *self.name.get() = new_name; }
+        // caller guarantees exclusive access (parent lock held).
+        crate::fs::edges::cell_assign(&self.name, new_name);
     }
 
     pub fn is_dir(&self) -> bool {
@@ -294,17 +303,11 @@ impl TmpfsNode {
             // in it and never reach the node pages) — refusing it reads
             // stale NODE bytes (FXW FD-MISMATCH family).
             if let Some(frame) = cache.get_stale(self.fs_id, self.ino, page_idx as u64) {
-                // SAFETY: `frame` is the pinned cache page's kernel VA —
+                // `frame` is the pinned cache page's kernel VA —
                 // PAGE_SIZE readable bytes for the pin's lifetime;
                 // page_off + chunk <= PAGE_SIZE and done + chunk <=
                 // total by construction.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        frame.add(page_off),
-                        buf.as_mut_ptr().add(done),
-                        chunk,
-                    );
-                }
+                crate::fs::edges::page_copy_to_slice_at(frame, page_off, &mut buf[done..done + chunk]);
                 cache.put(self.fs_id, self.ino, page_idx as u64);
                 done += chunk;
                 continue;
@@ -339,6 +342,11 @@ impl TmpfsNode {
         if data.is_empty() {
             return 0;
         }
+        // rux:tmpfsop kind=1 (write_at): campaign timing point. The
+        // argument clock reads run at the call site even when the event
+        // is off — gate the whole family on one armed probe.
+        let wtrace = crate::trace::EVENT_TMPOP.armed();
+        let wt0 = if wtrace { crate::drivers::timer::read_time() } else { 0 };
 
         // r-tmpfs wedge fix (2026-11-19, lat_fs official-rig residual):
         // the page object is a 4 KiB KERNEL-HEAP Box. Allocating it
@@ -412,6 +420,14 @@ impl TmpfsNode {
             }
         }
 
+        if wtrace {
+            crate::trace::trace_tmpop(
+                1,
+                self.ino,
+                data.len() as u64,
+                (crate::drivers::timer::read_time() - wt0) / 10,
+            );
+        }
         // MAP_SHARED alias bridge (fsx-linux coherence): the node copy
         // above is the fd-read face, but SHARED mappers alias PAGE-CACHE
         // frames — push the same bytes into every live frame so both
@@ -618,8 +634,8 @@ impl TmpfsNode {
             // take data pages, and the root is always a directory.
             return true;
         }
-        unsafe {
-            let sb = &*self.sb;
+        {
+            let sb = crate::fs::edges::static_ref_unchecked(self.sb as *mut TmpfsSuperBlock);
             let limit = sb.page_limit_pages.load(Ordering::Acquire);
             if limit == 0 {
                 sb.used_pages.fetch_add(1, Ordering::AcqRel);
@@ -692,15 +708,15 @@ impl TmpfsSuperBlock {
     /// only the root needs stamping (children get the correct `sb` from
     /// `new_node`, which is only reachable through the final address).
     ///
-    /// # Safety (caller obligations)
-    /// `self_ptr` must point at this superblock's final storage and the
-    /// tree must not yet be published to other threads.
-    unsafe fn stamp_final_address(self_ptr: *mut TmpfsSuperBlock) {
-        // SAFETY: caller guarantees self_ptr is the final, valid address.
-        let root = Arc::as_ptr(&(*self_ptr).root_node) as *mut TmpfsNode;
-        // SAFETY: the tree is unpublished; the root node is uniquely
+    /// Caller obligations: `self_ptr` must point at this superblock's
+    /// final storage and the tree must not yet be published to other
+    /// threads (both edges below ride those same facts — INV-TMPFS-SB-1).
+    fn stamp_final_address(self_ptr: *mut TmpfsSuperBlock) {
+        let root =
+            Arc::as_ptr(&crate::fs::edges::raw_ref(self_ptr).root_node) as *mut TmpfsNode;
+        // the tree is unpublished; the root node is uniquely
         // reachable from this thread.
-        (*root).sb = self_ptr as *const TmpfsSuperBlock;
+        crate::fs::edges::raw_mut(root).sb = self_ptr as *const TmpfsSuperBlock;
     }
 
     fn alloc_ino(&self) -> u64 {
@@ -787,14 +803,79 @@ pub(crate) fn parse_size_pages(data: Option<&str>) -> u64 {
     0
 }
 
+/// Root attributes a mount hands its tmpfs / ramfs instance: the `mode=`,
+/// `uid=` and `gid=` options of the mount data.
+///
+/// The reference starts the tmpfs and ramfs root inode with exactly these
+/// (shmem_fill_super / ramfs_fill_super: mode `S_IFDIR | ctx->mode`, the
+/// ctx uid and gid). logind mounts a user's runtime directory as
+/// `tmpfs mode=0700,uid=<uid>,gid=<gid> /run/user/<uid>`, and pam_systemd
+/// refuses to export XDG_RUNTIME_DIR unless the directory is owned by that
+/// uid — with the options dropped every `systemd --user` failed with
+/// "$XDG_RUNTIME_DIR is not set" (ub2404, the gdm greeter chain).
+///
+/// `mode` carries permission bits only (the root keeps S_IFDIR); a `None`
+/// id is the mounting task's, which the node constructor already applied
+/// (the inode_init_owner rule).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RootAttrs {
+    pub mode: u32,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+impl RootAttrs {
+    /// The root without any of the three options: mode 0777, owned by the
+    /// mounting task.
+    pub const DEFAULT: Self = Self {
+        mode: 0o777,
+        uid: None,
+        gid: None,
+    };
+}
+
+/// Parse `mode=` (octal), `uid=` and `gid=` (decimal) out of the mount
+/// data. Option names are matched exactly, as in the reference. A
+/// malformed value for one of the three is EINVAL, as in the reference:
+/// ignoring it would hand out a wider root directory than the mount asked
+/// for. Every other option belongs to parse_size_pages or is not
+/// implemented, and stays ignored.
+pub(crate) fn parse_root_attrs(data: Option<&str>) -> Result<RootAttrs, i32> {
+    let mut attrs = RootAttrs::DEFAULT;
+    let data = match data {
+        Some(d) if !d.is_empty() => d,
+        _ => return Ok(attrs),
+    };
+    // The reference's match_octal / match_int consume the whole token.
+    let whole = |radix: u32, v: &str| -> Option<u32> {
+        if v.is_empty() || !v.bytes().all(|b| (b as char).is_digit(radix)) {
+            return None;
+        }
+        u32::from_str_radix(v, radix).ok()
+    };
+    for token in data.split(',') {
+        let (key, value) = match token.trim().split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        let value = value.trim();
+        let bad = errno::Errno::InvalidArgument.as_neg_i32();
+        match key {
+            "mode" => attrs.mode = whole(8, value).ok_or(bad)? & 0o7777,
+            // (uid_t)-1 is the invalid id (make_kuid rejects it).
+            "uid" => attrs.uid = Some(whole(10, value).filter(|&u| u != u32::MAX).ok_or(bad)?),
+            "gid" => attrs.gid = Some(whole(10, value).filter(|&g| g != u32::MAX).ok_or(bad)?),
+            _ => {}
+        }
+    }
+    Ok(attrs)
+}
+
 /// Wrapper so the raw-pointer registry is `Send` (access only under the
 /// Spinlock; pointers are leaked mount-lifetime allocations, never freed).
-struct TmpfsInstances {
+pub(super) struct TmpfsInstances {
     list: Vec<*const TmpfsSuperBlock>,
 }
-// SAFETY: the raw pointers are leaked superblocks (mount lifetime); they are
-// only copied out and dereferenced under the registry lock.
-unsafe impl Send for TmpfsInstances {}
 
 static TMPFS_INSTANCES: Spinlock<TmpfsInstances> =
     Spinlock::new(TmpfsInstances { list: Vec::new() });
@@ -803,17 +884,27 @@ static TMPFS_INSTANCES: Spinlock<TmpfsInstances> =
 /// Called by `mount::do_mount("tmpfs")`. `data` is the mount(2) options
 /// string ("size=32M,mode=700,..."); None = defaults (unlimited).
 pub fn create_mount_instance(data: Option<&str>) -> Arc<Inode> {
+    create_mount_instance_root(data, RootAttrs::DEFAULT)
+}
+
+/// `create_mount_instance` with root attributes for the instance root —
+/// the tmpfs and ramfs mounts pass what parse_root_attrs read from `data`;
+/// the instance-backed pseudo-filesystems (devpts, securityfs, configfs,
+/// mqueue) keep the default root (devpts' own `mode=`/`gid=` describe the
+/// pty nodes, not the root).
+pub fn create_mount_instance_root(data: Option<&str>, root: RootAttrs) -> Arc<Inode> {
     let instance = TMPFS_INSTANCE_COUNTER.fetch_add(1, Ordering::AcqRel);
     let sb = Box::new(TmpfsSuperBlock::new(instance, parse_size_pages(data)));
     let sb_ptr = Box::into_raw(sb) as *mut TmpfsSuperBlock; // leaked: mount lifetime
-    // Stamp the root's sb back-pointer with the FINAL (heap) address.
-    // SAFETY: sb_ptr is this superblock's final storage; the tree is not
+    // Stamp the root's sb back-pointer with the FINAL (heap) address:
+    // sb_ptr is this superblock's final storage; the tree is not
     // yet published (no dentry/inode references exist yet).
-    unsafe { TmpfsSuperBlock::stamp_final_address(sb_ptr); }
+    TmpfsSuperBlock::stamp_final_address(sb_ptr);
     TMPFS_INSTANCES.lock_irqsave().list.push(sb_ptr as *const TmpfsSuperBlock);
 
-    // SAFETY: sb_ptr is a leaked, valid superblock.
-    let root_node = unsafe { (*sb_ptr).root_node.clone() };
+    // sb_ptr is a leaked, valid superblock.
+    let root_node = crate::fs::edges::raw_ref(sb_ptr).root_node.clone();
+    root_node.apply_mount_attrs(&root);
     tmpfs_make_inode(&root_node)
 }
 
@@ -853,7 +944,7 @@ fn tmpfs_make_inode(node: &Arc<TmpfsNode>) -> Arc<Inode> {
 /// returned. Real instances (with their trees) come from
 /// `create_mount_instance()` via `mount::do_mount`.
 // SAFETY: FsContext is a valid reference from the registry mount path.
-unsafe extern "C" fn tmpfs_mount(_fc: &FsContext) -> Result<*mut SuperBlock, i32> {
+fn tmpfs_mount(_fc: &FsContext) -> Result<*mut SuperBlock, i32> {
     Ok(Box::into_raw(Box::new(SuperBlock::new(PAGE_SIZE, TMPFS_MAGIC))))
 }
 
@@ -883,9 +974,9 @@ pub fn ensure_registered() {
 /// Recover the node from a VFS inode's private_data.
 // SAFETY: private_data was installed by tmpfs_make_inode / tmpfs_iget as an
 // Arc::into_raw reference; it stays alive at least as long as the inode.
-unsafe fn node_of(inode: &Inode) -> Result<&'static TmpfsNode, i32> {
-    match inode.private_data {
-        Some(ptr) => Ok(&*(ptr as *const TmpfsNode)),
+fn node_of<'a>(inode: &'a Inode) -> Result<&'a TmpfsNode, i32> {
+    match crate::fs::edges::privdata_ref::<TmpfsNode>(inode) {
+        Some(node) => Ok(node),
         None => Err(errno::Errno::NoSuchFileOrDirectory.as_neg_i32()),
     }
 }
@@ -924,7 +1015,7 @@ fn tmpfs_subtree_contains(node: &TmpfsNode, candidate: &TmpfsNode) -> bool {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
+fn tmpfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     let node = node_of(dir)?;
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -936,7 +1027,9 @@ unsafe fn tmpfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
+fn tmpfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
+    // rux:tmpfsop kind=0: the lat_fs tmpfs-gap campaign's timing point.
+    let t0 = if crate::trace::EVENT_TMPOP.armed() { crate::drivers::timer::read_time() } else { 0 };
     let node = node_of(dir)?;
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -944,19 +1037,25 @@ unsafe fn tmpfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<
     if node.find_child(name).is_some() {
         return Err(errno::Errno::FileExists);
     }
-    let sb = node.sb as *const TmpfsSuperBlock;
-    // SAFETY: sb is a leaked mount-lifetime superblock.
-    let sb = unsafe { &*sb };
+    // sb is a leaked mount-lifetime superblock (INV-FS-GLOBALSB-1
+    // provenance; resolved through the framework edge).
+    let sb = crate::fs::edges::static_ref_unchecked(node.sb as *mut TmpfsSuperBlock);
 
     let file = sb.new_node(name.to_vec(), TmpfsType::RegularFile);
     // Honor the caller's permission bits (umask is applied by the VFS layer).
     *file.mode.lock() = InodeMode::S_IFREG | (mode.bits() & 0o7777);
     node.add_child(file.clone());
-    Ok(tmpfs_make_inode(&file))
+    let ino = file.ino;
+    let r = tmpfs_make_inode(&file);
+    if crate::trace::EVENT_TMPOP.armed() {
+        crate::trace::trace_tmpop(0, ino, 0, (crate::drivers::timer::read_time() - t0) / 10);
+    }
+    Ok(r)
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
+fn tmpfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
+    let t0 = if crate::trace::EVENT_TMPOP.armed() { crate::drivers::timer::read_time() } else { 0 };
     let node = node_of(dir)?;
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -964,18 +1063,21 @@ unsafe fn tmpfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<I
     if node.find_child(name).is_some() {
         return Err(errno::Errno::FileExists);
     }
-    let sb = node.sb as *const TmpfsSuperBlock;
-    // SAFETY: sb is a leaked mount-lifetime superblock.
-    let sb = unsafe { &*sb };
+    // sb is a leaked mount-lifetime superblock (INV-FS-GLOBALSB-1
+    // provenance; resolved through the framework edge).
+    let sb = crate::fs::edges::static_ref_unchecked(node.sb as *mut TmpfsSuperBlock);
 
     let d = sb.new_node(name.to_vec(), TmpfsType::Directory);
     *d.mode.lock() = InodeMode::S_IFDIR | (mode.bits() & 0o7777);
     node.add_child(d.clone());
-    Ok(tmpfs_make_inode(&d))
+    let ino = d.ino;
+    let r = tmpfs_make_inode(&d);
+    crate::trace::trace_tmpop(4, ino, 0, (crate::drivers::timer::read_time() - t0) / 10);
+    Ok(r)
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<Arc<Inode>, errno::Errno> {
+fn tmpfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<Arc<Inode>, errno::Errno> {
     let node = node_of(dir)?;
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -983,22 +1085,20 @@ unsafe fn tmpfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<Arc<I
     if node.find_child(name).is_some() {
         return Err(errno::Errno::FileExists);
     }
-    let sb = node.sb as *const TmpfsSuperBlock;
-    // SAFETY: sb is a leaked mount-lifetime superblock.
-    let sb = unsafe { &*sb };
+    // sb is a leaked mount-lifetime superblock (INV-FS-GLOBALSB-1
+    // provenance; resolved through the framework edge).
+    let sb = crate::fs::edges::static_ref_unchecked(node.sb as *mut TmpfsSuperBlock);
 
     let link = sb.new_node(name.to_vec(), TmpfsType::SymbolicLink);
-    // SAFETY: link is exclusively owned here (not yet in the tree).
-    unsafe {
-        let link_mut = Arc::as_ptr(&link) as *mut TmpfsNode;
-        (*link_mut).link_target = Some(target.to_vec());
-    }
+    // link is exclusively owned here (not yet in the tree).
+    crate::fs::edges::raw_mut(Arc::as_ptr(&link) as *mut TmpfsNode).link_target =
+        Some(target.to_vec());
     node.add_child(link.clone());
     Ok(tmpfs_make_inode(&link))
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_mknod(
+fn tmpfs_mknod(
     dir: &Inode,
     name: &[u8],
     mode: InodeMode,
@@ -1025,9 +1125,9 @@ unsafe fn tmpfs_mknod(
     }
     let ftype = if ftype == 0 { InodeMode::S_IFREG } else { ftype };
 
-    let sb = node.sb as *const TmpfsSuperBlock;
-    // SAFETY: sb is a leaked mount-lifetime superblock.
-    let sb = unsafe { &*sb };
+    // sb is a leaked mount-lifetime superblock (INV-FS-GLOBALSB-1
+    // provenance; resolved through the framework edge).
+    let sb = crate::fs::edges::static_ref_unchecked(node.sb as *mut TmpfsSuperBlock);
 
     // Device nodes are stored as RegularFile nodes whose MODE word carries
     // the type (the same representation the ATTR_MODE retype path uses for
@@ -1041,7 +1141,7 @@ unsafe fn tmpfs_mknod(
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_link(dir: &Inode, name: &[u8], target: &Inode) -> i32 {
+fn tmpfs_link(dir: &Inode, name: &[u8], target: &Inode) -> i32 {
     let dir_node = match node_of(dir) {
         Ok(n) => n,
         Err(e) => return e,
@@ -1073,10 +1173,10 @@ unsafe fn tmpfs_link(dir: &Inode, name: &[u8], target: &Inode) -> i32 {
     new_node.size.store(target_node.file_size(), Ordering::Release);
     *new_node.mode.lock() = *target_node.mode.lock();
     new_node.rdev.store(target_node.rdev.load(Ordering::Acquire), Ordering::Release);
-    // SAFETY: link_target is set before publication (add_child).
+    // link_target is set before publication (add_child).
     let new_link = {
-        let p = &mut new_node as *mut TmpfsNode;
-        unsafe { (*p).link_target = target_node.link_target.clone(); }
+        crate::fs::edges::raw_mut(&new_node as *const TmpfsNode as *mut TmpfsNode)
+            .link_target = target_node.link_target.clone();
         Arc::new(new_node)
     };
     dir_node.add_child(new_link);
@@ -1084,7 +1184,10 @@ unsafe fn tmpfs_link(dir: &Inode, name: &[u8], target: &Inode) -> i32 {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_unlink(dir: &Inode, name: &[u8]) -> i32 {
+fn tmpfs_unlink(dir: &Inode, name: &[u8]) -> i32 {
+    // rux:tmpfsop kind=3 (unlink): campaign timing point.
+    let utrace = crate::trace::EVENT_TMPOP.armed();
+    let ut0 = if utrace { crate::drivers::timer::read_time() } else { 0 };
     let node = match node_of(dir) {
         Ok(n) => n,
         Err(e) => return e,
@@ -1101,6 +1204,14 @@ unsafe fn tmpfs_unlink(dir: &Inode, name: &[u8]) -> i32 {
         None => return errno::Errno::NoSuchFileOrDirectory.as_neg_i32(),
     }
     if node.remove_child(name) {
+        if utrace {
+            crate::trace::trace_tmpop(
+                3,
+                0,
+                0,
+                (crate::drivers::timer::read_time() - ut0) / 10,
+            );
+        }
         0
     } else {
         errno::Errno::NoSuchFileOrDirectory.as_neg_i32()
@@ -1108,7 +1219,7 @@ unsafe fn tmpfs_unlink(dir: &Inode, name: &[u8]) -> i32 {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_rmdir(dir: &Inode, name: &[u8]) -> i32 {
+fn tmpfs_rmdir(dir: &Inode, name: &[u8]) -> i32 {
     let node = match node_of(dir) {
         Ok(n) => n,
         Err(e) => return e,
@@ -1135,7 +1246,7 @@ unsafe fn tmpfs_rmdir(dir: &Inode, name: &[u8]) -> i32 {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_rename(old_dir: &Inode, old_name: &[u8], new_dir: &Inode, new_name: &[u8]) -> i32 {
+fn tmpfs_rename(old_dir: &Inode, old_name: &[u8], new_dir: &Inode, new_name: &[u8]) -> i32 {
     let old_dir_node = match node_of(old_dir) {
         Ok(n) => n,
         Err(e) => return e,
@@ -1181,7 +1292,7 @@ unsafe fn tmpfs_rename(old_dir: &Inode, old_name: &[u8], new_dir: &Inode, new_na
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
+fn tmpfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
     let node = match node_of(inode) {
         Ok(n) => n,
         Err(e) => return e as isize,
@@ -1200,7 +1311,7 @@ unsafe fn tmpfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
+fn tmpfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     let node = match node_of(inode) {
         Ok(n) => n,
         Err(e) => return e,
@@ -1214,8 +1325,8 @@ unsafe fn tmpfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     } else {
         // Hard links share the ino; count referencing entries.
         let sb = node.sb as *const TmpfsSuperBlock;
-        // SAFETY: sb is a leaked mount-lifetime superblock.
-        unsafe { tmpfs_count_links(&(*sb).root_node, node.ino) }
+        // sb is a leaked mount-lifetime superblock.
+        tmpfs_count_links(&crate::fs::edges::raw_ref(sb).root_node, node.ino)
     };
     stat.st_uid = node.uid.load(Ordering::Relaxed) as u32;
     stat.st_gid = node.gid.load(Ordering::Relaxed) as u32;
@@ -1234,7 +1345,7 @@ unsafe fn tmpfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
+fn tmpfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
     let node = match node_of(inode) {
         Ok(n) => n,
         Err(e) => return e,
@@ -1304,7 +1415,7 @@ unsafe fn tmpfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
+fn tmpfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
     let node = node_of(inode).ok()?;
     if !node.is_dir() {
         return None;
@@ -1344,7 +1455,7 @@ unsafe fn tmpfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
+fn tmpfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
     let node = node_of(parent)?;
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -1357,7 +1468,7 @@ unsafe fn tmpfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>
 }
 
 // SAFETY: VFS callback contract — called when the inode's refcount hits 0.
-unsafe fn tmpfs_destroy_inode(inode: &mut Inode) {
+fn tmpfs_destroy_inode(inode: &mut Inode) {
     // Drop any MAP_SHARED page-cache aliases of this file (the frames
     // stay alive while user PTEs pin them; the ENTRIES must not survive
     // the inode — a recycled (fs_id, ino) pair would otherwise observe
@@ -1366,7 +1477,9 @@ unsafe fn tmpfs_destroy_inode(inode: &mut Inode) {
         .invalidate_inode(inode.fs_id, inode.ino as u64);
     if let Some(ptr) = inode.private_data.take() {
         // Reclaim the leaked Arc reference (idempotent via Option::take).
-        let _ = Arc::from_raw(ptr as *const TmpfsNode);
+        // SAFETY: private_data holds an Arc leaked by into_raw at inode
+        // creation (INV-FS-PRIVDATA-1); this Drop is the single reclaim.
+        let _ = crate::fs::edges::arc_take(ptr as *const TmpfsNode);
     }
 }
 
@@ -1378,45 +1491,47 @@ unsafe fn tmpfs_destroy_inode(inode: &mut Inode) {
 fn tmpfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
     // SAFETY: inode/private_data installed by tmpfs_make_inode; the File
     // holds an Arc<Inode> keeping the node reference alive.
-    unsafe {
-        let inode = match (&*file.inode.get()).as_ref() {
-            Some(i) => i,
-            None => return -9,
+    {
+
+    let inode = match crate::fs::edges::file_inode(file) {
+        Some(i) => i,
+        None => return -9,
         };
-        let node = match node_of(inode) {
-            Ok(n) => n,
-            Err(_) => return -9,
-        };
-        // Same pos-race serialization as reg_file_read: forked children
-        // sharing this open file description must not lose offset updates
-        // (LTP fork07 — see File::io_lock).
-        let _io_guard = file.io_lock.guard();
-        let offset = file.get_pos() as usize;
-        let n = node.read_at(offset, buf);
-        if n > 0 {
-            file.set_pos((offset + n) as u64);
-        }
-        // TEST-ONLY (gdmr24 dbtrace, removed before merge): udev db
-        // files under /run/udev/data read back with "G:\n" spliced
-        // before each tag line — sd-device parse aborts the tag
-        // (EINVAL), so card0 loses master-of-seat in enumeration.
-        // Trace db-shaped reads: first byte 'I'/'G'/'Q'/'S'/'E'/'V'
-        // followed by ':' narrows to db lines.
-        if n > 0
-            && buf.len() > 1
-            && matches!(buf[0], b'I' | b'G' | b'Q' | b'S' | b'E' | b'V')
-            && buf[1] == b':'
-            && crate::trace::EVENT_DBTRACE.armed()
-        {
-            let show = n.min(80);
-            crate::println!(
-                "DBR off={} n={} {:?}..",
-                offset,
-                n,
-                core::str::from_utf8(&buf[..show]).map(|s| s.replace('\n', "\\n")).unwrap_or_else(|_| "<bin>".into())
-            );
-        }
-        n as isize
+    let node = match node_of(inode) {
+        Ok(n) => n,
+        Err(_) => return -9,
+    };
+    // Same pos-race serialization as reg_file_read: forked children
+    // sharing this open file description must not lose offset updates
+    // (LTP fork07 — see File::io_lock).
+    let _io_guard = file.io_lock.guard();
+    let offset = file.get_pos() as usize;
+    let n = node.read_at(offset, buf);
+    if n > 0 {
+        file.set_pos((offset + n) as u64);
+    }
+    // TEST-ONLY (gdmr24 dbtrace, removed before merge): udev db
+    // files under /run/udev/data read back with "G:\n" spliced
+    // before each tag line — sd-device parse aborts the tag
+    // (EINVAL), so card0 loses master-of-seat in enumeration.
+    // Trace db-shaped reads: first byte 'I'/'G'/'Q'/'S'/'E'/'V'
+    // followed by ':' narrows to db lines.
+    if n > 0
+        && buf.len() > 1
+        && matches!(buf[0], b'I' | b'G' | b'Q' | b'S' | b'E' | b'V')
+        && buf[1] == b':'
+        && crate::trace::EVENT_DBTRACE.armed()
+    {
+        let show = n.min(80);
+        crate::println!(
+            "DBR off={} n={} {:?}..",
+            offset,
+            n,
+            core::str::from_utf8(&buf[..show]).map(|s| s.replace('\n', "\\n")).unwrap_or_else(|_| "<bin>".into())
+        );
+    }
+    n as isize
+
     }
 }
 
@@ -1429,63 +1544,62 @@ fn tmpfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
 /// written and the caller retries — the next call hits ENOSPC.
 fn tmpfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
     // SAFETY: see tmpfs_file_read.
-    unsafe {
-        let inode = match (&*file.inode.get()).as_ref() {
-            Some(i) => i,
-            None => return -9,
+    {
+
+    let inode = match crate::fs::edges::file_inode(file) {
+        Some(i) => i,
+        None => return -9,
         };
-        let node = match node_of(inode) {
-            Ok(n) => n,
-            Err(_) => return -9,
-        };
-        let _write_guard = file.io_lock.guard();
-        let offset = if file.flags_bits() & crate::fs::FileFlags::O_APPEND != 0 {
-            let end = node.file_size();
-            file.set_pos(end);
-            end as usize
-        } else {
-            file.get_pos() as usize
-        };
-        // TEST-ONLY (gdmr24 dbtrace, removed before merge): see the
-        // matching hook in tmpfs_file_read.
-        if !buf.is_empty()
-            && matches!(buf[0], b'I' | b'G' | b'Q' | b'S' | b'E' | b'V')
-            && buf.get(1) == Some(&b':')
-            && crate::trace::EVENT_DBTRACE.armed()
-        {
-            let show = buf.len().min(80);
-            crate::println!(
-                "DBW off={} len={} {:?}..",
-                offset,
-                buf.len(),
-                core::str::from_utf8(&buf[..show]).map(|s| s.replace('\n', "\\n")).unwrap_or_else(|_| "<bin>".into())
-            );
-        }
-        let written = node.write_at(offset, buf);
-        inode.size.store(node.file_size(), Ordering::Release);
-        if written == 0 && !buf.is_empty() {
-            // The mount's page budget (size=) is exhausted and this write
-            // could not store a single byte. (write_at only returns 0 for
-            // an empty buffer otherwise, handled above.)
-            return crate::errno::Errno::NoSpaceLeftOnDevice.as_neg_i32() as isize;
-        }
-        if written > 0 {
-            file.set_pos((offset + written) as u64);
-        }
-        written as isize
+    let node = match node_of(inode) {
+        Ok(n) => n,
+        Err(_) => return -9,
+    };
+    let _write_guard = file.io_lock.guard();
+    let offset = if file.flags_bits() & crate::fs::FileFlags::O_APPEND != 0 {
+        let end = node.file_size();
+        file.set_pos(end);
+        end as usize
+    } else {
+        file.get_pos() as usize
+    };
+    // TEST-ONLY (gdmr24 dbtrace, removed before merge): see the
+    // matching hook in tmpfs_file_read.
+    if !buf.is_empty()
+        && matches!(buf[0], b'I' | b'G' | b'Q' | b'S' | b'E' | b'V')
+        && buf.get(1) == Some(&b':')
+        && crate::trace::EVENT_DBTRACE.armed()
+    {
+        let show = buf.len().min(80);
+        crate::println!(
+            "DBW off={} len={} {:?}..",
+            offset,
+            buf.len(),
+            core::str::from_utf8(&buf[..show]).map(|s| s.replace('\n', "\\n")).unwrap_or_else(|_| "<bin>".into())
+        );
+    }
+    let written = node.write_at(offset, buf);
+    inode.size.store(node.file_size(), Ordering::Release);
+    if written == 0 && !buf.is_empty() {
+        // The mount's page budget (size=) is exhausted and this write
+        // could not store a single byte. (write_at only returns 0 for
+        // an empty buffer otherwise, handled above.)
+        return crate::errno::Errno::NoSpaceLeftOnDevice.as_neg_i32() as isize;
+    }
+    if written > 0 {
+        file.set_pos((offset + written) as u64);
+    }
+    written as isize
+
     }
 }
 
 fn tmpfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize {
-    // SAFETY: see tmpfs_file_read.
-    let file_size = unsafe {
-        match (&*file.inode.get()).as_ref() {
-            Some(inode) => match node_of(inode) {
-                Ok(node) => node.file_size() as isize,
-                Err(_) => return -9,
-            },
-            None => return -9,
-        }
+    let file_size = match crate::fs::edges::file_inode(file) {
+        Some(inode) => match node_of(inode) {
+            Ok(node) => node.file_size() as isize,
+            Err(_) => return -9,
+        },
+        None => return -9,
     };
     let current_pos = file.get_pos() as isize;
     let new_pos = match whence {
@@ -1534,29 +1648,31 @@ pub fn is_tmpfs_file(file: &crate::fs::File) -> bool {
 /// SAFETY: inode/private_data installed by tmpfs_make_inode; the File
 /// holds an Arc<Inode> keeping the node reference alive.
 fn tmpfs_file_read_at(file: &crate::fs::File, offset: u64, buf: &mut [u8]) -> isize {
-    unsafe {
-        let inode = match (&*file.inode.get()).as_ref() {
-            Some(i) => i,
-            None => return -9,
+    {
+
+    let inode = match crate::fs::edges::file_inode(file) {
+        Some(i) => i,
+        None => return -9,
         };
-        let node = match node_of(inode) {
-            Ok(n) => n,
-            Err(_) => return -9,
-        };
-        // Serialize with plain read/write for node-page consistency; the
-        // file position is never accessed. No IN_ACCESS here: this runs
-        // as ops.read_at behind File::read_at, whose native-op arm owns
-        // the notify — self-notifying double-fired the event (hidden by
-        // the inotify last-event merge except under an interleaving
-        // watcher event; review CR-3).
-        let _io_guard = file.io_lock.guard();
-        let n = node.read_at(offset as usize, buf);
-        n as isize
+    let node = match node_of(inode) {
+        Ok(n) => n,
+        Err(_) => return -9,
+    };
+    // Serialize with plain read/write for node-page consistency; the
+    // file position is never accessed. No IN_ACCESS here: this runs
+    // as ops.read_at behind File::read_at, whose native-op arm owns
+    // the notify — self-notifying double-fired the event (hidden by
+    // the inotify last-event merge except under an interleaving
+    // watcher event; review CR-3).
+    let _io_guard = file.io_lock.guard();
+    let n = node.read_at(offset as usize, buf);
+    n as isize
+
     }
 }
 
 // SAFETY: VFS callback contract — pointers are valid for the call.
-unsafe fn tmpfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
+fn tmpfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
     if inode.mode.is_directory() {
         Some(&crate::fs::file::DIR_FILE_OPS)
     } else if inode.mode.is_regular_file() {

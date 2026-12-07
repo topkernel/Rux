@@ -2,6 +2,7 @@
 //!
 //! Copyright (c) 2026 Fei Wang
 //!
+#![forbid(unsafe_code)]
 
 //! cgroup v2 — unified hierarchy core (simplified Linux cgroup v2)
 //!
@@ -44,11 +45,12 @@
 //! allocation alive), so raw `cgroup_ptr`s in tasks and leaked
 //! cgroupfs inodes can never dangle.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::process::task::Task;
 use crate::sync::spinlock::Spinlock;
@@ -162,6 +164,37 @@ pub struct CgroupNode {
     /// `ino_base + file kind`, so the stride below must exceed the number
     /// of control files.
     pub ino_base: u64,
+
+    // ---- cgroupfs inode attributes ----
+    /// chmod/chown result for this cgroup's directory. Kept on the node
+    /// because the node outlives the VFS inode: the reference cgroupfs
+    /// stores iattr on the kernfs_node, so a chown survives a re-lookup.
+    pub dir_iattr: CgroupIattr,
+    /// Owner the control files of this cgroup are created with (Linux
+    /// cgroup_kn_set_ugid: the creating task's fsuid/fsgid, root for the
+    /// root cgroup). Written once by mkdir, before the node is visible.
+    pub file_owner: (AtomicU32, AtomicU32),
+    /// chmod/chown results for the control files, indexed by file kind.
+    /// Empty until the first control-file setattr; the table is allocated
+    /// before the lock is taken.
+    pub file_iattr: Spinlock<Option<Box<[CgroupIattr]>>>,
+}
+
+/// chmod/chown result for one cgroupfs inode. `mode` 0 means "no chmod".
+pub struct CgroupIattr {
+    pub mode: AtomicU32,
+    pub uid: AtomicU32,
+    pub gid: AtomicU32,
+}
+
+impl CgroupIattr {
+    pub const fn new() -> Self {
+        Self {
+            mode: AtomicU32::new(0),
+            uid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
+        }
+    }
 }
 
 /// Inode-number stride between sibling cgroups (room for the control files).
@@ -173,6 +206,12 @@ static NEXT_INO_BASE: AtomicU64 = AtomicU64::new(1 + CGROUP_INO_STRIDE);
 /// Number of cgroups that currently carry a cpu quota (limits the tick-time
 /// period-rollover tree walk to "there is at least one limited cgroup").
 static CPU_LIMITED_NODES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of cgroups that currently carry a memory.max limit. At zero no
+/// charge can exceed a limit, so charge_bytes skips the per-level limit
+/// verification (which takes the controllers lock at every ancestor of
+/// the mmap caller's chain) — one atomic load instead.
+static MEMORY_LIMITED_NODES: AtomicU64 = AtomicU64::new(0);
 
 impl CgroupNode {
     /// Root node constructor.
@@ -192,6 +231,9 @@ impl CgroupNode {
             throttled_ns: AtomicU64::new(0),
             memory_usage_bytes: AtomicU64::new(0),
             ino_base: 1,
+            file_owner: (AtomicU32::new(0), AtomicU32::new(0)),
+            dir_iattr: CgroupIattr::new(),
+            file_iattr: Spinlock::new(None),
         }
     }
 
@@ -213,6 +255,9 @@ impl CgroupNode {
             throttled_ns: AtomicU64::new(0),
             memory_usage_bytes: AtomicU64::new(0),
             ino_base,
+            file_owner: (AtomicU32::new(0), AtomicU32::new(0)),
+            dir_iattr: CgroupIattr::new(),
+            file_iattr: Spinlock::new(None),
         }
     }
 
@@ -230,7 +275,7 @@ impl CgroupNode {
                     }
                     // SAFETY: parent Arc outlives `cur` (children keep
                     // parents alive; nodes are never freed).
-                    cur = unsafe { &*(Arc::as_ptr(p) as *const CgroupNode) };
+                    cur = p;
                 }
                 None => break,
             }
@@ -269,7 +314,7 @@ impl CgroupNode {
             match cur.parent.as_ref() {
                 Some(p) => {
                     // SAFETY: see path().
-                    cur = unsafe { &*(Arc::as_ptr(p) as *const CgroupNode) };
+                    cur = p;
                 }
                 None => return,
             }
@@ -304,16 +349,16 @@ impl CgroupNode {
         let mut count = self.tasks.lock_irqsave().len();
         for c in children {
             // SAFETY: Arc-derived references; nodes are never freed.
-            count += unsafe { &*Arc::as_ptr(&c) }.subtree_task_count();
+            count += crate::sched::edges::cgroup_node_ref(Arc::as_ptr(&c) as *mut _).unwrap().subtree_task_count();
         }
         count
     }
 }
 
-// SAFETY: all shared mutable state is behind irqsave Spinlocks or atomics.
-unsafe impl Send for CgroupNode {}
-// SAFETY: see above — no data race is possible across CPUs.
-unsafe impl Sync for CgroupNode {}
+// Send/Sync commitments moved to the subsystem's one audited unsafe
+// file (crate::sched::edges, unsafe.rs) — mainline consolidation; the
+// SAFETY argument (all shared mutable state behind irqsave Spinlocks
+// or atomics) is recorded with the impls there.
 
 // ============================================================================
 // Global root
@@ -400,9 +445,12 @@ pub fn cgroup_rmdir(parent: &Arc<CgroupNode>, name: &str) -> Result<(), i32> {
     }
 
     // A limited cgroup disappearing must not leave the tick-time walk
-    // counting a dead node.
+    // counting a dead node, nor the charge verification gated open.
     if node.controllers.lock_irqsave().cpu_quota_ns.load(Ordering::Acquire) != LIMIT_MAX {
         CPU_LIMITED_NODES.fetch_sub(1, Ordering::AcqRel);
+    }
+    if node.controllers.lock_irqsave().memory_max_bytes.load(Ordering::Acquire) != LIMIT_MAX {
+        MEMORY_LIMITED_NODES.fetch_sub(1, Ordering::AcqRel);
     }
 
     let removed = children.remove(name);
@@ -429,50 +477,60 @@ pub fn cgroup_lookup_child(parent: &Arc<CgroupNode>, name: &str) -> Option<Arc<C
 /// an `Arc<CgroupNode>` that is never freed (rmdir leaks the allocation),
 /// and it is never written through. NULL → implicit root / no limits.
 ///
-/// R90 containment: the sched_setscheduler04/proc_sched_rt01 panic family
-/// walked a Task whose cgroup_ptr was neither NULL nor a live node (a
-/// deterministic garbage value, e.g. 0x652aa009e52a45e1) — the task page
-/// was most likely freed while still linked into a scheduler structure.
-/// Validate the pointer against the kernel heap range before the walk:
-/// a dead pointer logs once (task identity + value) and reads as "no
-/// cgroup" instead of pfault-panicking the whole box (which took down
-/// the r9 and r10tail sweeps).
+/// The field is valid by construction, like the reference `task->cgroups`
+/// (css_set): every Task constructor writes NULL, the only store is
+/// attach_task, and the pointed-to node outlives the task. There is no
+/// range screen here — the former one compared the VIRTUAL pointer against
+/// the PHYSICAL heap window of `memory_layout::HEAP_START`, rejected every
+/// live node on every architecture, and made `None` the only answer: no
+/// exit ever dropped membership (cgroup.procs kept dead pids, so systemd's
+/// `KillMode=control-group` services waited out their 90 s stop timeout on
+/// every exit), children never inherited the cgroup, migration never left
+/// the old one, and the cpu/pids/memory controllers saw no task at all.
 #[inline]
 pub fn task_cgroup(task: *const Task) -> Option<&'static CgroupNode> {
-    let ptr = unsafe { (*task).cgroup_ptr() };
-    if ptr.is_null() {
-        return None;
+    // SAFETY (one adopt edge): callers pass a live task (fork/exit hook,
+    // find_task_by_pid result, the running task) — TaskBorrow's short-read
+    // contract.
+    let ptr = crate::sched::edges::task_borrow(task as *mut Task)?.cgroup_ptr();
+    // SAFETY: see contract above (cgroup_node_ref maps NULL to None).
+    crate::sched::edges::cgroup_node_ref(ptr)
+}
+
+/// Absolute hierarchy path of `node` in the unified hierarchy — the path
+/// field of a `/proc/[pid]/cgroup` line. "/" for the root.
+///
+/// Names are created through valid_cgroup_name (no '/', no "." or ".."),
+/// so joining the parent chain with '/' is unambiguous.
+pub fn cgroup_path(node: &CgroupNode) -> alloc::string::String {
+    let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    let mut cur = node;
+    while let Some(parent) = cur.parent.as_ref() {
+        parts.push(cur.name.as_str());
+        cur = parent;
     }
-    {
-        use crate::arch::mm::memory_layout::HEAP_START;
-        let addr = ptr as usize as u64;
-        let heap_end = HEAP_START + crate::config::KERNEL_HEAP_SIZE as u64;
-        let in_heap = addr >= HEAP_START && addr < heap_end;
-        // Small kernel allocations (Arc<CgroupNode> included) come from the
-        // slab-backed global allocator, whose pages live in their own region
-        // past the heap — those addresses are valid node pointers too.
-        let in_slab = crate::mm::slab::slab_region()
-            .map(|(base, end)| {
-                let addr = ptr as usize;
-                addr >= base && addr < end
-            })
-            .unwrap_or(false);
-        if !in_heap && !in_slab {
-            static REPORTED: core::sync::atomic::AtomicBool =
-                core::sync::atomic::AtomicBool::new(false);
-            if !REPORTED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-                let (pid, policy) = unsafe { ((*task).pid(), (*task).policy()) };
-                crate::pr_err!(
-                    "cgroup: DEAD cgroup_ptr={:#x} on task pid={} policy={:?} — \
-                     treating as root (freed-task walk, R90 containment)",
-                    addr, pid, policy
-                );
-            }
-            return None;
-        }
+    if parts.is_empty() {
+        return alloc::string::String::from("/");
     }
-    // SAFETY: see contract above.
-    Some(unsafe { &*ptr })
+    let mut path = alloc::string::String::with_capacity(
+        parts.iter().map(|p| p.len() + 1).sum::<usize>(),
+    );
+    for part in parts.iter().rev() {
+        path.push('/');
+        path.push_str(part);
+    }
+    path
+}
+
+/// The cgroup path a task reports in `/proc/[pid]/cgroup`: its own node's
+/// path, or "/" for an unattached task (kernel threads, and what they
+/// spawn before anything attaches it — the reference puts those in the
+/// root cgroup too).
+pub fn task_cgroup_path(task: *const Task) -> alloc::string::String {
+    match task_cgroup(task) {
+        Some(node) => cgroup_path(node),
+        None => alloc::string::String::from("/"),
+    }
 }
 
 /// Attach a task to a cgroup (sets cgroup_ptr and records the pid).
@@ -485,10 +543,11 @@ fn attach_task(node: &CgroupNode, task: *mut Task, pid: u32) {
         tasks.push(pid);
     }
     drop(tasks);
-    // SAFETY: exclusive access to the child's field; pointer stays valid
+    // SAFETY (one adopt edge): exclusive task handle from the caller
+    // (fork/exit hook or pinned lookup); the node pointer stays valid
     // forever (nodes are never freed), so no refcount is needed.
-    unsafe {
-        (*task).set_cgroup_ptr(node as *const CgroupNode as *mut CgroupNode);
+    if let Some(mut tk) = crate::sched::edges::task_borrow(task) {
+        tk.set_cgroup_ptr(node as *const CgroupNode as *mut CgroupNode);
     }
 }
 
@@ -507,9 +566,11 @@ fn detach_task(node: &CgroupNode, pid: u32) {
 /// cgroup limits too).
 pub fn attach_init_to_root(task: *mut Task) {
     if let Some(root) = cgroup_root() {
-        let pid = unsafe { (*task).pid() };
-        // SAFETY: root is a live Arc for the whole boot.
-        attach_task(unsafe { &*(Arc::as_ptr(&root) as *const CgroupNode) }, task, pid);
+        // SAFETY (one adopt edge): the boot init task handle (live).
+        let pid = crate::sched::edges::task_borrow(task)
+            .map(|t| t.pid())
+            .unwrap_or(1);
+        attach_task(&root, task, pid);
     }
 }
 
@@ -544,13 +605,17 @@ pub fn cgroup_on_fork(parent: *mut Task, child: *mut Task) -> Result<(), i32> {
         match cur.parent.as_ref() {
             Some(p) => {
                 // SAFETY: nodes are never freed.
-                cur = unsafe { &*(Arc::as_ptr(p) as *const CgroupNode) };
+                cur = p;
             }
             None => break,
         }
     }
 
-    let child_pid = unsafe { (*child).pid() };
+    // SAFETY (one adopt edge): the fork hook's just-built child (live,
+    // pre-enqueue — exclusive by construction).
+    let child_pid = crate::sched::edges::task_borrow(child)
+        .map(|t| t.pid())
+        .ok_or(crate::errno::Errno::TryAgain.as_neg_i32())?;
     attach_task(node, child, child_pid);
     Ok(())
 }
@@ -568,7 +633,10 @@ pub fn cgroup_attach_pid(node: &Arc<CgroupNode>, pid: u32) -> Result<(), i32> {
     // Ledger BEFORE moving (migration transfers the task's charge; the
     // new chain is charged without a limit check — Linux memcg migration
     // moves charges and cannot fail the cgroup.procs write here).
-    let charged = unsafe { (*task).cgroup_mem_charged() };
+    // SAFETY (one adopt edge): live task handle for this context.
+    let charged = crate::sched::edges::task_borrow(task)
+        .map(|t| t.cgroup_mem_charged())
+        .unwrap_or(0);
 
     let old = task_cgroup(task);
     if let Some(old_node) = old {
@@ -578,10 +646,10 @@ pub fn cgroup_attach_pid(node: &Arc<CgroupNode>, pid: u32) -> Result<(), i32> {
         }
     }
     // SAFETY: node is a live Arc for the duration of the write.
-    attach_task(unsafe { &*(Arc::as_ptr(node) as *const CgroupNode) }, task, pid);
+    attach_task(node, task, pid);
     if charged > 0 {
         // SAFETY: see above.
-        charge_bytes(unsafe { &*(Arc::as_ptr(node) as *const CgroupNode) }, charged);
+        charge_bytes(node, charged);
     }
     Ok(())
 }
@@ -597,14 +665,17 @@ pub fn cgroup_exit(task: *mut Task) {
         Some(n) => n,
         None => return,
     };
-    let pid = unsafe { (*task).pid() };
+    let pid = crate::sched::edges::task_shared(task).pid();
     detach_task(node, pid);
 
-    let charged = unsafe { (*task).cgroup_mem_charged() };
+    // SAFETY (one adopt edge): live task handle for this context.
+    let charged = crate::sched::edges::task_borrow(task)
+        .map(|t| t.cgroup_mem_charged())
+        .unwrap_or(0);
     if charged > 0 {
         uncharge_bytes(node, charged);
         // SAFETY: task is the exiting task; ledger reset is defensive.
-        unsafe { (*task).sub_cgroup_mem_charged(charged) };
+        crate::sched::edges::task_shared(task).sub_cgroup_mem_charged(charged);
     }
 }
 
@@ -670,13 +741,13 @@ fn cpu_period_rollover(now: u64) -> bool {
         };
         for c in children {
             // SAFETY: nodes are never freed.
-            walk(unsafe { &*(Arc::as_ptr(&c) as *const CgroupNode) }, now, unthrottled_any);
+            walk(&c, now, unthrottled_any);
         }
     }
 
     if let Some(root) = cgroup_root() {
         // SAFETY: nodes are never freed.
-        walk(unsafe { &*(Arc::as_ptr(&root) as *const CgroupNode) }, now, &mut unthrottled_any);
+        walk(&root, now, &mut unthrottled_any);
     }
     unthrottled_any
 }
@@ -708,7 +779,14 @@ pub fn cgroup_cpu_tick(current: *mut Task) -> bool {
 
 /// Pick-path check: is this task's cgroup chain currently cpu-throttled?
 /// Lock-free; called from fair/rt pick_next_cpu under the GRQ lock.
+///
+/// With no cgroup carrying a cpu quota nothing can be throttled: the walk
+/// is skipped on one atomic load (the same gate cgroup_cpu_tick uses), so
+/// the pick path pays nothing for the controller in the common case.
 pub fn task_cgroup_throttled(task: *const Task) -> bool {
+    if CPU_LIMITED_NODES.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     match task_cgroup(task) {
         Some(node) => node.chain_throttled(),
         None => false,
@@ -724,9 +802,19 @@ pub fn note_cpu_limit_changed(node: &Arc<CgroupNode>, was_limited: bool, now_lim
         CPU_LIMITED_NODES.fetch_add(1, Ordering::AcqRel);
         let now = crate::sched::fair::sched_clock();
         // SAFETY: nodes are never freed.
-        let n = unsafe { &*(Arc::as_ptr(node) as *const CgroupNode) };
+        let n = node;
         n.cpu_period_start_ns.store(now, Ordering::Release);
         n.cpu_usage_period_ns.store(0, Ordering::Release);
+    }
+}
+
+/// Account for a memory.max write (fs::cgroup): track the limited-node
+/// count that gates the limit verification in charge_bytes.
+pub fn note_memory_limit_changed(was_limited: bool, now_limited: bool) {
+    if was_limited && !now_limited {
+        MEMORY_LIMITED_NODES.fetch_sub(1, Ordering::AcqRel);
+    } else if !was_limited && now_limited {
+        MEMORY_LIMITED_NODES.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -742,7 +830,11 @@ fn charge_bytes(node: &CgroupNode, bytes: u64) -> bool {
     node.for_each_ancestor(|n| {
         n.memory_usage_bytes.fetch_add(bytes, Ordering::AcqRel);
     });
-    // ...then verify every level, rolling back on failure.
+    // ...then verify every level, rolling back on failure. With no cgroup
+    // limited anywhere no level can refuse, so the locked pass is skipped.
+    if MEMORY_LIMITED_NODES.load(Ordering::Acquire) == 0 {
+        return true;
+    }
     let mut over = false;
     node.for_each_ancestor(|n| {
         let controllers = n.controllers.lock_irqsave();
@@ -794,7 +886,7 @@ pub fn cgroup_memory_charge(bytes: usize) -> bool {
         Some(node) => {
             if charge_bytes(node, bytes) {
                 // SAFETY: current is this CPU's running task.
-                unsafe { (*current).add_cgroup_mem_charged(bytes) };
+                crate::sched::edges::task_shared(current).add_cgroup_mem_charged(bytes);
                 true
             } else {
                 false
@@ -815,7 +907,7 @@ pub fn cgroup_memory_uncharge(bytes: usize) {
         Some(node) => {
             uncharge_bytes(node, bytes as u64);
             // SAFETY: current is this CPU's running task.
-            unsafe { (*current).sub_cgroup_mem_charged(bytes as u64) };
+            crate::sched::edges::task_shared(current).sub_cgroup_mem_charged(bytes as u64);
         }
         None => {}
     }

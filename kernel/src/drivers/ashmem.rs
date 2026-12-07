@@ -30,6 +30,7 @@
 //! (get_page at map, put_page at unmap/exit), so pages survive until the
 //! last mapping is gone even if every fd was closed first. Linux hangs
 //! the same lifetime off the shmem backing file's vm_file refcount.
+#![forbid(unsafe_code)]
 
 use crate::arch::mm::map_user_page;
 use crate::arch::mm::memory_layout::{PhysAddr as MmPhysAddr, VirtAddr as MmVirtAddr};
@@ -57,7 +58,9 @@ pub const ASHMEM_IS_UNPINNED: i64 = 0;
 pub const ASHMEM_IS_PINNED: i64 = 1;
 
 /// struct ashmem_pin { u32 offset; u32 len; } (8 bytes on every ABI).
+/// All-POD wire fields — Copy for the typed uaccess capsule.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct AshmemPin {
     offset: u32,
     len: u32,
@@ -111,10 +114,6 @@ impl AshmemPages {
         Some(Self { pages })
     }
 
-    fn page_count(&self) -> usize {
-        self.pages.len()
-    }
-
     fn get_page(&self, idx: usize) -> Option<usize> {
         self.pages.get(idx).copied()
     }
@@ -130,8 +129,8 @@ impl Drop for AshmemPages {
             let freed_by_us = if page.is_null() {
                 true
             } else {
-                // SAFETY: descriptor exists for this in-RAM page.
-                unsafe { (*page).put_page() == 0 }
+                // Descriptor exists for this in-RAM page (INV-DRV-RAW).
+                crate::drivers::edges::raw_mut(page).put_page() == 0
             };
             if freed_by_us {
                 free_pages(*p, 0);
@@ -292,14 +291,15 @@ fn any_unpinned(unpinned: &[UnpinRange], pgstart: usize, pgend: usize) -> bool {
 // and is freed by ashmem_file_close (ops.close, exactly once per open
 // file description). Callers hold an Arc<File> from the fd table, so the
 // close op cannot have run yet.
-unsafe fn area_of(file: &crate::fs::file::File) -> Option<&'static AshmemArea> {
-    let cell = file.private_data.get();
-    (*cell).map(|p| &*(p as *const AshmemArea))
+fn area_of<'a>(file: &'a crate::fs::file::File) -> Option<&'a AshmemArea> {
+    // The area box is the description's private data (INV-FS-FILEPRIV-1,
+    // the framework edge); the Arc<File> callers hold pins it.
+    crate::fs::edges::file_privdata_ref::<AshmemArea>(file)
 }
 
 fn ashmem_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
-    // SAFETY: see area_of.
-    let area = match unsafe { area_of(file) } {
+    // (area_of: the INV-FS-FILEPRIV-1 framework edge — safe fn.)
+    let area = match area_of(file) {
         Some(a) => a,
         None => return -9, // EBADF
     };
@@ -327,11 +327,10 @@ fn ashmem_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
         };
         let src = crate::arch::mm::memory_layout::phys_to_virt(MmPhysAddr::new(phys as u64))
             .bits() as *const u8;
-        // SAFETY: src is the kernel linear map of a live pool page; the
-        // destination is the syscall-validated user buffer slice.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.add(in_pg), buf.as_mut_ptr().add(done), chunk);
-        }
+        // src is the kernel linear map of a live pool page; the
+        // destination is the syscall-validated user buffer slice (the
+        // audited INV-DRV-COPY edge with offsets).
+        crate::drivers::edges::copy_bytes_offset(src, in_pg, buf.as_mut_ptr(), done, chunk);
         done += chunk;
     }
     file.set_pos((pos + done) as u64);
@@ -339,8 +338,8 @@ fn ashmem_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
 }
 
 fn ashmem_file_lseek(file: &crate::fs::file::File, offset: isize, whence: i32) -> isize {
-    // SAFETY: see area_of.
-    let area = match unsafe { area_of(file) } {
+    // (area_of: the INV-FS-FILEPRIV-1 framework edge — safe fn.)
+    let area = match area_of(file) {
         Some(a) => a,
         None => return -9, // EBADF
     };
@@ -370,14 +369,10 @@ fn ashmem_file_close(file: &crate::fs::file::File) -> i32 {
     // Linux ashmem_release: mappings do NOT pin the area — it dies on
     // close. Mapped pages survive on their own refcounts (AshmemPages
     // drop only releases the pool's owner references).
-    // SAFETY: ops.close runs exactly once, on the final reference drop
-    // (close_fd / fdtable teardown / deferred close_pending).
-    unsafe {
-        let cell = file.private_data.get();
-        if let Some(p) = (*cell).take() {
-            drop(alloc::boxed::Box::from_raw(p as *mut AshmemArea));
-        }
-    }
+    // ops.close runs exactly once, on the final reference drop (close_fd
+    // / fdtable teardown / deferred close_pending); the Box reclaim
+    // rides the framework edge (INV-FS-FILEPRIV-1).
+    drop(crate::fs::edges::file_privdata_take::<AshmemArea>(file));
     0
 }
 
@@ -419,12 +414,12 @@ pub fn ashmem_file_ioctl(
     if !is_ashmem_file(file) {
         return None;
     }
-    Some(unsafe { ashmem_ioctl(file, request, arg) })
+    Some(ashmem_ioctl(file, request, arg))
 }
 
-/// SAFETY: `arg` is the raw syscall argument; every user-pointer use is
-/// validated through the uaccess helpers before dereference.
-unsafe fn ashmem_ioctl(file: &crate::fs::file::File, request: u32, arg: usize) -> i64 {
+/// `arg` is the raw syscall argument; every user-pointer use rides the
+/// exception-table uaccess paths (validated before dereference).
+fn ashmem_ioctl(file: &crate::fs::file::File, request: u32, arg: usize) -> i64 {
     use crate::arch::uaccess::{access_ok, copy_to_user, strncpy_from_user};
 
     const EINVAL: i64 = 22;
@@ -432,7 +427,7 @@ unsafe fn ashmem_ioctl(file: &crate::fs::file::File, request: u32, arg: usize) -
     const EPERM: i64 = 1;
     const EFAULT: i64 = 14;
 
-    // SAFETY: see area_of.
+    // (area_of: the INV-FS-FILEPRIV-1 framework edge — safe fn.)
     let area = match area_of(file) {
         Some(a) => a,
         None => return -EINVAL,
@@ -478,9 +473,9 @@ unsafe fn ashmem_ioctl(file: &crate::fs::file::File, request: u32, arg: usize) -
             } else {
                 (ASHMEM_NAME_DEF, ASHMEM_NAME_DEF.len())
             };
-            // SAFETY: arg validated above for ASHMEM_NAME_LEN bytes and
-            // len <= ASHMEM_NAME_LEN.
-            if copy_to_user(arg as *mut u8, bytes.as_ptr(), len) != 0 {
+            // arg validated above for ASHMEM_NAME_LEN bytes and
+            // len <= ASHMEM_NAME_LEN (typed capsule copy).
+            if crate::arch::uaccess_safe::copy_out(arg as usize, &bytes[..len]) != 0 {
                 return -EFAULT;
             }
             0
@@ -519,13 +514,8 @@ unsafe fn ashmem_ioctl(file: &crate::fs::file::File, request: u32, arg: usize) -
             if arg == 0 || !access_ok(arg, core::mem::size_of::<AshmemPin>()) {
                 return -EFAULT;
             }
-            // SAFETY: arg validated for the 8-byte struct.
-            if crate::arch::uaccess::copy_from_user(
-                &mut pin as *mut AshmemPin as *mut u8,
-                arg as *const u8,
-                core::mem::size_of::<AshmemPin>(),
-            ) != 0
-            {
+            // arg validated for the 8-byte struct (typed capsule copy).
+            if crate::arch::uaccess_safe::copy_in_t(&mut pin, arg) != 0 {
                 return -EFAULT;
             }
 
@@ -605,8 +595,8 @@ pub fn ashmem_mmap(
         return Err(-EINVAL);
     }
 
-    // SAFETY: see area_of.
-    let area = unsafe { area_of(file) }.ok_or(-EINVAL)?;
+    // (area_of: the INV-FS-FILEPRIV-1 framework edge — safe fn.)
+    let area = area_of(file).ok_or(-EINVAL)?;
 
     // Validation + pool creation under the area lock; the actual PTE work
     // happens outside it (snapshot the page list first, shmat discipline).
@@ -720,22 +710,19 @@ pub fn ashmem_mmap(
         // SAFETY: placement + i*PAGE_SIZE is page-aligned inside the range
         // being established; phys is a live pool page; root_ppn is the
         // caller's page-table root. Map + per-mapping reference under the
-        // PTE lock (shmat discipline).
-        unsafe {
+        // PTE lock (shmat discipline; the map walker is total-safe).
         #[cfg(feature = "x86_64")]
         let _pte_guard = crate::arch::mm::mm_ops::pte_lock_for(address_space).lock();
         #[cfg(not(feature = "x86_64"))]
         let _pte_guard = crate::arch::mm::mm_ops::pte_lock_for(address_space).lock_irqsave();
-            map_user_page(
-                root_ppn,
-                MmVirtAddr::new((placement + i * PAGE_SIZE) as u64),
-                MmPhysAddr::new(phys as u64),
-                pte_flags,
-            );
-            let page = crate::mm::pfn_to_page_mut(crate::mm::phys_to_pfn(phys));
-            if !page.is_null() {
-                (*page).get_page();
-            }
+        map_user_page(
+            root_ppn,
+            MmVirtAddr::new((placement + i * PAGE_SIZE) as u64),
+            MmPhysAddr::new(phys as u64),
+            pte_flags,
+        );
+        if let Some(page) = crate::mm::page_desc::page_desc(crate::mm::phys_to_pfn(phys)) {
+            page.get_page();
         }
     }
 
@@ -750,7 +737,8 @@ pub fn ashmem_mmap(
         }
     }
     address_space.add_rss(npages as u64);
-    // SAFETY: fresh user PTEs need a flush before first use on any hart.
-    unsafe { crate::arch::mm::asid::flush_tlb_all(); }
+    // Fresh user PTEs need a flush before first use on any hart
+    // (INV-DRV-TLB edge).
+    crate::drivers::edges::flush_tlb_all();
     Ok(placement)
 }

@@ -48,50 +48,35 @@ user_heap_max_size = 134217728
 enable_swap = true
 # Swap size (MB) — carved from end of block device
 swap_size_mb = 256
-# Kernel stack size (bytes) - 128KB base, 80KB on x86_64.
+# Kernel stack size (bytes): 16KB — the reference's THREAD_SIZE (order-2).
 #
-# ARCH-GATED since leg-17 (fee7774f lesson): the 80KB packed-slab slot
-# of leg-16 was measured safe on x86_64 OH loads only (max depth
-# 62,512B post-from_fn-trilogy, canary-clean) — the riscv64 TEST kernel
-# nests deeper in kernel mode, the ~15KB margin did not hold there
-# (make test: getpriority PRIO_PGRP read a corrupted nice=-120 → 140;
-# diagnostic revert restored 1096/1096). riscv64 (and any unmeasured
-# arch) therefore KEEPS the 128KB base: a power-of-two request is
-# already perfectly packed in one order-5 buddy block, and the packed
-# slab in process/task.rs is cfg(x86_64)-only. kernel_stack_size_x86_64
-# overrides the base for x86_64 builds (81920 = 80KB; served as three
-# slots per order-6 block, per-stack footprint 85.3KB).
+# STACK-SIZE ALIGNMENT (2026-12-04 user directive): the task kernel stack
+# is 16KB on every arch, like the reference.  A chain that overflows it is
+# a stack hog to locate and fix at the source, never a reason to grow the
+# stack; the guard page + the #DF overflow kill surface it (pid/comm and
+# the overflowed call chain per kill).
 #
-# History (why 128KB is the floor for unmeasured arches): the
-# open("/dev/ptmx") chain (sys_openat → file_open → devfs_open →
-# ptmx_open → alloc_pty → PtyPair::new → TtyDevice::new) moves the
-# ~12KB PtyPair through by-value construction frames and ran ~71KB deep
-# in the debug build — spilling frames ~2 pages PAST the stack bottom
-# into the adjacent buddy-heap page. The spill zeroed whatever object
-# lived there (reproduced deterministically with virtio-gpu: PID 1's
-# FsStruct.root Vec buffer sat one page below the stack; after the
-# zeroing every path lookup was prefixed with a garbage root byte
-# ("\0/dev/pts/0") and all /dev opens failed ENOENT — the "pty
-# create/destroy race"; other heap draws zeroed File/PtyPair objects
-# instead: stale TIOCGPTN index, ENXIO slave opens, wild-jump panics).
-# A GDB hardware-watchpoint on the victim page caught the writer: the
-# Spinlock<TtyInput>::new memcpy executing at sp 0x1CC0 BELOW the stack
-# bottom. 128KB restores ~57KB of headroom; the pty layer additionally
-# boxes its 8KB master_rx buffer (see fs/pty.rs) so pair construction
-# no longer shuffles 8KB through every frame.
-kernel_stack_size = 131072
-# x86_64 arch override (see above): 128KB — SAME floor as the base.
-# The interim 80KB packed-slab carve (3 slots per 256KB block) held for
-# OH boots but NOT for deep kernel recursion under LTP: the (reviewed,
-# depth-capped-at-40) recursive symlink resolution in fs/vfs.rs costs
-# ~2240 bytes of stack PER nested hop (measured on the nftw01 boot
-# panic, chunk@700, 2026-11-02: 4/4 deterministic "Kernel stack
-# overflow" with rsp 19KB past the 80KB bottom, ret-through-zeroed-slot
-# to rip=0). 40 hops ≈ 90KB of chain alone — over the 80KB stack before
-# the depth counter can return ELOOP. At 128KB the packed slab serves
-# two slots per 256KB order-6 block with ZERO tail waste (and the buddy
-# fallback is one perfectly-packed order-5 block, like riscv64).
-kernel_stack_size_x86_64 = 131072
+# History — the hogs earlier rounds masked by growing the stack (80KB on
+# x86_64, then 128KB everywhere) instead of fixing them:
+#  - open("/dev/ptmx") (sys_openat → file_open → devfs_open → ptmx_open →
+#    alloc_pty → PtyPair::new → TtyDevice::new): the ~12KB PtyPair moved
+#    by value through the construction frames, ~71KB deep in the debug
+#    build, spilling ~2 pages PAST the stack bottom into the adjacent
+#    buddy-heap page (PID 1's FsStruct.root buffer zeroed → every path
+#    lookup prefixed "\0/dev/pts/0", all /dev opens ENOENT; other heap
+#    draws zeroed File/PtyPair objects).  The pty layer now boxes its 8KB
+#    master_rx buffer (see fs/pty.rs).
+#  - the depth-capped (40) recursive symlink resolution in fs/vfs.rs:
+#    ~2240 bytes of stack per nested hop ≈ 90KB for a maximal chain
+#    (nftw01 boot panic, 2026-11-02, rsp 19KB past the 80KB bottom).
+#  - the OH DRM-phase deepest task chain: 132,320 bytes (KVM, 2026-12-04).
+#  - PID 1 (init) at the OH ueventd stage: ≥1032 bytes past the guard.
+kernel_stack_size = 16384
+# x86_64 arch override: the same THREAD_SIZE (16KB).
+kernel_stack_size_x86_64 = 16384
+# Every build profile runs this size: the dev profile compiles optimized
+# (Cargo.toml [profile.dev] opt-level 2, the reference builds everything
+# -O2), so its frames sit at the release class and it fits 16KB too.
 # Buddy allocator max order
 buddy_max_order = 20
 # Slab cache count
@@ -220,6 +205,172 @@ enable_vm = true
 # Filesystem features
 enable_vfs = true
 enable_pipe = true
+# eBPF subsystem (reference CONFIG_BPF default = y). When false the
+# bpf(2) syscall answers ENOSYS exactly like a kernel built without
+# CONFIG_BPF; the module code itself stays compiled in.
+enable_bpf = true
+# ---------------------------------------------------------------------------
+# Debug feature domain (release-gate consolidation — docs/development/
+# debug-alignment.md §3; user directives 2026-11-19, 2026-11-29 and
+# 2026-12-01: every debug facility defaults OFF in release builds, debug
+# arming lives in CONFIG — never in boot flags — and the only shipped
+# exemption is the measured-zero-impact class carrying its merge-gate
+# numbers).
+#
+# Profiles (the reference's "debug kernel is a different .config"):
+# - RELEASE (default): this file, everything below OFF. `make build`.
+# - DEBUG: `make build DEBUG=1` merges the fragment kernel/configs/
+#   debug.toml (the merge_config.sh analogy) over this file: the working
+#   debug set ON. Cargo-feature compile-out gates are additionally armed
+#   by build/Makefile DEBUG_FEAT in the same build.
+# - DRILL: `make build DRILL=<name>` merges kernel/configs/drill-<name>.toml
+#   on top: exactly one synthetic wedge armed by build. Drill keys stay
+#   OFF in the debug profile — a drill boot is ALWAYS an explicit build
+#   (reference discipline: self-test injectors are CONFIG options,
+#   default n).
+# Resolution order in kernel/build.rs: Kernel.toml -> fragments ->
+# build/.config menuconfig overlay. There is deliberately NO env-var
+# value override; the effective config of every build is visible at
+# runtime via /proc/config.gz.
+#
+# kernel/build.rs compiles each effective value into kernel/src/config.rs
+# as `DEBUG_<NAME>`. Two gate classes:
+# - compile-out: the matching Cargo feature (kernel/Cargo.toml) removes the
+#   code from release builds; build/Makefile DEBUG_FEAT arms the Cargo side
+#   under DEBUG=1. Release builds contain none of it (nm-verified).
+# - runtime-start: the facility is compiled in but the boot-time start/arm
+#   decision reads the config constant. Off = the cost does not exist.
+# ---------------------------------------------------------------------------
+# --- compile-out class ---
+# dfx-lock-owner: RawSpinlock holder stamps (owner cpu + acquirer
+# pid/site/jiffies) so deadlock reports name the HOLDER task.
+enable_debug_lock_owner = false
+# dfx-taskdump-bt: symbolized per-task stack lines in the taskdump family.
+enable_debug_taskdump_bt = false
+# dfx-futex-trace: one UART line per futex op. Flood class — deliberately
+# NOT in the DEBUG=1 arm list (it would contaminate every other
+# instrument's logs); enable it alone when hunting a futex-protocol bug.
+enable_debug_futex_trace = false
+# dfx-grq-wedge: synthetic GRQ wedge injector. DEBUG=1 compiles it in
+# but does NOT arm it — the wedge arms only in an explicit
+# `make build DRILL=grq` build (drill-grq.toml flips this key; the
+# Cargo feature compiles the code, the key arms it).
+enable_debug_grq_wedge = false
+# debug-trace-all: arm EVERY trace event and boot with tracing_on=1 (a
+# debug boot localizes with zero flags; release keeps the reference's
+# events-off default).
+enable_debug_trace_all = false
+# debug-active: the ACTIVE instrumentation layer — kprobes/kretprobes via
+# tracefs kprobe_events, the ftrace function/function_graph tracers, and
+# the bugdrill synthetic-bug target (/sys/kernel/debug/ruxdbg/bugdrill).
+enable_debug_active = false
+# debug-dlspin: the spinlock-deadlock last-gasp bundle (holder peek,
+# all-CPU stack twin, spinpanic escalation). DEBUG=1 compiles the bundle
+# in; the panic policy and the synthetic-deadlock drill arm only via the
+# explicit keys below — the profile never changes panic policy.
+enable_debug_dlspin = false
+# Drill: synthetic spinlock deadlock (drives the dlspin detector against
+# a deliberately wedged lock pair after SMP comes up; explicit
+# `make build DRILL=dlspin` build only).
+enable_debug_drill_dlspin = false
+# Deadlock escalation policy: the dlspin deadlock report panics (into
+# pstore) instead of returning. OFF everywhere by default — a panic
+# policy never arms silently.
+enable_debug_dlspin_panic = false
+# debug-bootsample: the boot-window tick sampler. DEBUG=1 compiles it
+# in; the record window is the debug_bootsample_window_secs VALUE below
+# (0 = compiled but idle — a debug boot never auto-writes
+# /data/perf.data; a sampling build sets the window explicitly).
+enable_debug_bootsample = false
+# bootsample record window, seconds (0 = idle). A sampling build =
+# DEBUG=1 + this window set (the perfsample=<seconds> boot flag is
+# gone; debug arming lives in the config domain).
+debug_bootsample_window_secs = 0
+# --- runtime-start class (boot defaults; the sysctl/cmdline can still
+# flip these at runtime where a knob exists) ---
+# khungtaskd: the D-state hung-task detector kernel thread.
+enable_debug_hung_task = false
+# softlockup detector: per-CPU timestamp check + report. (The R57 CPU-
+# liveness table feeding the scheduler's slot-capture steal is NOT part
+# of this gate — it runs unconditionally on every boot.)
+enable_debug_softlockup = false
+# /proc/schedstat accounting boot default (the /proc/sys/kernel/sched_schedstats
+# sysctl flips it at runtime; the constant is the boot default).
+enable_debug_schedstats = false
+# NMI-delivery smoke (x86_64): one self-sent NMI per CPU at late init,
+# DELIVERED/NOT-DELIVERED verdict printed. Debug profile arms it.
+enable_debug_nmi_smoke = false
+# NMI receive-log diag (x86_64): each CPU's unexpected/received NMI log
+# at the dump cadence. Debug profile arms it.
+enable_debug_nmi_diag = false
+# --- drills (synthetic wedges; reference CONFIG_TEST_* discipline:
+# default n, a drill boot is ALWAYS an explicit `make build
+# DRILL=<name>` build, never armed by the debug profile) ---
+# hardlockup: one CPU spins with IF=0 for 90s — the NMI watchdog must
+# splat it (the acceptance drill for the hard-lockup detector).
+enable_debug_drill_hardlockup = false
+# softlockup: one CPU masks its own LAPIC timer and spins IF=1 for 60s —
+# the peer softlockup check must name it (the parity drill; the NMI
+# detector reporting the same spinner is correct, not a double fire).
+enable_debug_drill_softlockup = false
+# --- merge-gate probes (always compiled, measured-zero exemption class
+# of the 2026-11-29 directive; each was boot-flag-gated at one relaxed
+# load per site — now config-keyed at the same cost. Their tracefs/
+# debugfs trigger-surface migration — the reference's lkdtm/fail_* shape
+# — is deferred to a later round; the config key selects arming for
+# now.) ---
+# syscost: syscall-cost census vehicle (per-op averages, dump cadence;
+# the Tier-1 perf-gate instrument).
+enable_debug_syscost = false
+# fsw: fs hot-path counters (ext4/bio; the pbench fs-gate counter
+# source).
+enable_debug_fsw = false
+# filerd: cached-read cost anatomy probe. The /proc/filerd node — the
+# ONE Rux-only procfs node — is registered only under this key (the
+# debug-alignment X2 verdict: a release kernel exposes zero Rux-only
+# proc nodes).
+enable_debug_filerd = false
+# negmemo: negative-lookup-memo behavior probe.
+enable_debug_negmemo = false
+# unixrd: AF_UNIX recvmsg/writev per-op phase anatomy (the 24 us writev
+# class guardianship).
+enable_debug_unixrd = false
+# cctx: context-switch/IPC latency brackets (lat_sem/lat_unix/lat_ctx
+# rows).
+enable_debug_cctx = false
+# forkprof: fork/exec phase profiling (perf-gate P4 rows);
+# enable_debug_forkprof_trace adds the per-event timeline ring.
+enable_debug_forkprof = false
+enable_debug_forkprof_trace = false
+# mmprof: OH-launcher mmap/mprotect per-op profiling.
+enable_debug_mmprof = false
+# hilogtap: AF_UNIX hilog-traffic tap (the hilogd storm evidence).
+enable_debug_hilogtap = false
+# metawatch-selftest: one-shot buddy-metadata tripwire injection at the
+# first tick (proves the detector flags a corrupt bit and restores).
+enable_debug_metawatch_selftest = false
+# MPK (x86_64): mpkprobe = capability/WRPKRU-cost evaluation probe;
+# mpkguard = the standing memory-protection-keys guard (fault-injection
+# prototype on tagged sections; no-op without the hardware bit).
+# Security-adjacent: the keys exist so a BUILD selects the behavior
+# (reference security hardening = CONFIG-class); no profile arms them.
+enable_debug_mpkprobe = false
+enable_debug_mpkguard = false
+# Roadmap rows (documented for inventory completeness; NOT implemented —
+# the matrix lists them MISSING P2/P3 and no constant exists yet): lockdep,
+# lock_stat, hard-lockup (NMI/PMU), KASAN/UBSAN/KCSAN, kdump, dyndbg site
+# table, slub_debug poison/red-zone, slab accounting rows.
+#
+# Always-compiled measured-zero exemption class (2026-11-29 directive's only
+# exemption; each is config/event-gated at one relaxed load per site and
+# carries its merge-gate band in §1.7 of the alignment doc): the trace
+# event sites themselves (109 events, armed() default false, tracing_on
+# default off), the merge-gate instruments (syscost, fsw, filerd, cctx,
+# unixrd, forkprof, mmprof, allocwatch, memwatch, ledger, mmforensics,
+# driftwatch, metawatch, lostpark, monowatch, wakewatch, sched_ev,
+# taskdump, switches injectors — the boot-flag-armed ones now carry
+# enable_debug_* keys above), kallsyms symbolization, oops/taint/pstore
+# (alignment surfaces, always on).
 
 [filesystem]
 # Pipe buffer size (bytes) - 16KB

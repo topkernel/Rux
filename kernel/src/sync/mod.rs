@@ -10,6 +10,12 @@
 //! - Futex (Fast Userspace Mutex)
 //! - Spinlock / RwSpinlock
 
+// The subsystem's ONE audited unsafe file (mainline minimal-first
+// consolidation, 2026-11-27): the former `edges` collection renamed to
+// `unsafe.rs` on disk (2026-11-25 edges->unsafe.rs ruling), module
+// named `edges` so every existing call site stays stable.
+#[path = "unsafe.rs"]
+pub mod edges;
 pub mod semaphore;
 pub mod condvar;
 pub mod futex;
@@ -33,6 +39,6 @@ pub use rwlock::{
     RwSpinlockBhReadGuard, RwSpinlockBhWriteGuard,
 };
 pub use rwsem::{RwSemaphore, Rwsem, RwsemReadGuard, RwsemWriteGuard};
-pub use rcu::{RcuHead, RcuCallback, rcu_read_lock, rcu_read_unlock, call_rcu, synchronize_rcu, synchronize_rcu_bounded};
+pub use rcu::{RcuHead, RcuCallback, rcu_read_lock, rcu_read_unlock, call_rcu, synchronize_rcu};
 pub use percpu::{CpuLocal, CpuLocalRef};
 pub use seqlock::{SeqLock, SeqLockWriteGuard, RawSeqLock};

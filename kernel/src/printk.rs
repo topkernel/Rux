@@ -7,6 +7,13 @@
 //! Provides leveled kernel logging (pr_emerg through pr_debug),
 //! a ring buffer for storing all messages, and a syslog(2) syscall
 //! for userspace `dmesg` to read/manage kernel logs.
+//!
+//! Zero-unsafe (mainline minimal-first collection, 2026-11-27): the
+//! ring's raw slot edges, the Sync declaration of its UnsafeCell
+//! holder and the global-logger install live in the root audited
+//! file `crate::boot_edges` (INV-PRINTK-RING-1 / INV-PRINTK-LOGGER-1).
+
+#![forbid(unsafe_code)]
 
 use core::cell::UnsafeCell;
 use core::fmt;
@@ -51,7 +58,7 @@ const RING_BUFFER_CAPACITY: usize = crate::config::PRINTK_RING_BUFFER_SIZE / REC
 
 /// A single log record in the ring buffer.
 #[repr(C)]
-struct LogRecord {
+pub(crate) struct LogRecord {
     /// Log level (0-7).
     level: u8,
     /// CPU ID that generated this message.
@@ -107,8 +114,10 @@ impl LogRecord {
 /// interleaves with it: the tear window is documented, bounded by
 /// `RING_BUFFER_CAPACITY` prints inside ONE preemption window, and
 /// memory-safe by construction (every reader clamps `text_len`).
-struct RecordsArray(UnsafeCell<[LogRecord; RING_BUFFER_CAPACITY]>);
-unsafe impl Sync for RecordsArray {}
+pub(crate) struct RecordsArray(pub(crate) UnsafeCell<[LogRecord; RING_BUFFER_CAPACITY]>);
+// Sync is declared in the root audited file (crate::boot_edges,
+// INV-PRINTK-RING-1 Sync arm — every access goes through the audited
+// slot edges).
 
 static RING_RECORDS: RecordsArray = RecordsArray(UnsafeCell::new([const {
     LogRecord::empty()
@@ -124,10 +133,9 @@ static RING_RECORDS: RecordsArray = RecordsArray(UnsafeCell::new([const {
 #[inline]
 fn ring_rec(seq: u64) -> &'static LogRecord {
     let idx = (seq % RING_BUFFER_CAPACITY as u64) as usize;
-    // SAFETY: RING_RECORDS is a fixed static array; idx is bounds-checked
-    // by the modulo. The aliasing discipline is the slot protocol above
-    // (this is the standard lock-free ring access shape).
-    unsafe { &(*RING_RECORDS.0.get())[idx] }
+    // INV-PRINTK-RING-1: bounds-reduced idx, slot-protocol discipline —
+    // the raw edge lives in the root audited file.
+    crate::boot_edges::ring_slot_get(&RING_RECORDS, idx)
 }
 
 /// Writable slot view for the lock-free writer (Rule 2). Same slot
@@ -137,9 +145,10 @@ fn ring_rec(seq: u64) -> &'static LogRecord {
 #[inline]
 fn ring_rec_mut(seq: u64) -> &'static mut LogRecord {
     let idx = (seq % RING_BUFFER_CAPACITY as u64) as usize;
-    // SAFETY: see `ring_rec` — the writer's slot-protocol ownership makes
-    // this the standard lock-free ring write access.
-    unsafe { &mut (*RING_RECORDS.0.get())[idx] }
+    // INV-PRINTK-RING-1 (writer arm): the writer owns this slot between
+    // the invalidate and publish stores — the raw edge lives in the root
+    // audited file.
+    crate::boot_edges::ring_slot_get_mut(&RING_RECORDS, idx)
 }
 
 /// Clamped text length for a record: never trust the raw u16 (a torn
@@ -267,7 +276,7 @@ pub fn printk(level: u8, args: fmt::Arguments) {
     // Perf: filter BEFORE formatting (same rationale as printk_ln below —
     // discarded messages must not pay the fmt pass).
     if level > CONSOLE_LOGLEVEL.load(Ordering::Relaxed) {
-        crate::dfx::syscost::note_printk_filtered(); // syscost probe
+        crate::debug::syscost::note_printk_filtered(); // syscost probe
         return;
     }
     printk_ring_always(level, args);
@@ -478,7 +487,7 @@ fn emit_to_console(text: &[u8]) {
     let uart = crate::console::Uart::new();
     uart.puts_batch(&buf[..n]);
     let emitted = n; // syscost probe
-    crate::dfx::syscost::note_printk_con(emitted); // syscost probe
+    crate::debug::syscost::note_printk_con(emitted); // syscost probe
     CONSOLE_EMIT_LOCK.store(false, Ordering::Release);
 }
 
@@ -606,29 +615,34 @@ fn printk_bytes(level: u8, text: &[u8]) {
     // context that holds nothing. Early boot (before PRINTK_INITIALIZED)
     // stays inline: there is no tick to drain yet and the box is
     // single-CPU.
-    if printk_should_defer_output() {
-        CONSOLE_EMIT_PENDING.store(true, Ordering::Release);
-        return;
-    }
+    // DEFERRED EMISSION DISABLED (oh-dbg lane, 2026-11-27): the deferral
+    // below broke the OpenHarmony boot storm. Bisect over
+    // 017bf556b..f1900270e convicted this deferral (first-bad
+    // 6d6ae3f2e); neutralizing ONLY this arm on the first-bad tree
+    // healed the boot (daemon-exit churn in the first 30 s: 69-120 -> 1;
+    // SAFWK "init finished" lines return at 2.5-4.5 s). Two structural
+    // costs, both load-bearing only under the OH storm:
+    //   1. The drain ceiling. Console lines from atomic contexts then
+    //      drain at 1 line/tick (+4/idle pass) ~100 lines/s, vs the
+    //      callers' own inline pace; the emit-lock skips + TX-stall
+    //      drops shed the rest. The OH boot stalls at the SAFWK SA-init
+    //      chain (no service completes OnStart; daemons exit 0 and
+    //      churn; bootanimation never spawns; screen stays black).
+    //   2. An IF=0 UART print on the tick path. service_deferred_kmsg_
+    //      wake() drains from scheduler_tick inside the timer IRQ, so a
+    //      pending line pays its bounded THRE wait at IF=0 every tick —
+    //      the "no new IRQ-OFF print classes" gate class, invisible on
+    //      quiet gates (pending stays clear) and hot under load.
+    // The rest of Rule 2 stays: the ring is still lock-free, the kmsg
+    // reader wake is still always-deferred (KMSG_WAKE_PENDING serviced
+    // by the tick — no print-path scheduler re-entry), and the drain
+    // machinery below remains for its cov-dump caller and any future
+    // rate-honest redesign; with the setter gone the drains no-op.
+    // printk_should_defer_output() (the Rule-2 switch, formerly
+    // preempt_count!=0 || IRQs-off || grq_held_here) is deleted with
+    // the arm; re-land it only behind a drain that keeps up with the
+    // storm and drains off the tick's IF=0 window.
     emit_to_console(text);
-}
-
-/// Should the console emit for THIS print be deferred to the tick/idle
-/// drain? (Rule 2 — see `printk_bytes`.)
-#[inline]
-fn printk_should_defer_output() -> bool {
-    // Before the ring is initialized there is no tick drain to rely on —
-    // early boot emits inline (single CPU, the historical behavior).
-    if !PRINTK_INITIALIZED.load(Ordering::Relaxed) {
-        return false;
-    }
-    // Any spinlock holder (RawSpinlock/Spinlock book PREEMPT_OFFSET on
-    // acquire), any interrupt context (hardirq/softirq/NMI bits), any
-    // explicit preempt-disable, or IRQs off — all pay the serial line
-    // later, from a context that holds nothing.
-    crate::interrupt::preempt::preempt_count() != 0
-        || !crate::arch::cpu::get_interrupts_state()
-        || crate::sched::sched::grq_held_here()
 }
 
 /// A console line is waiting to be emitted by the drain (set by printk
@@ -701,7 +715,7 @@ pub fn console_drain_pending(budget: usize) -> usize {
 // ==================== Ring Buffer Write ====================
 
 fn write_to_ring_buffer(level: u8, text: &[u8], timestamp: u64) {
-    crate::dfx::syscost::note_printk_ring(text.len()); // syscost probe
+    crate::debug::syscost::note_printk_ring(text.len()); // syscost probe
     let pid = crate::process::current_pid() as u32;
     // Real CPU id (review批次8: hard-coded 0 attributed every message to
     // CPU 0, hiding cross-CPU issues in the logs).
@@ -742,19 +756,26 @@ fn write_to_ring_buffer(level: u8, text: &[u8], timestamp: u64) {
     // Wake /dev/kmsg readers (Linux semantics: a blocking kmsg read
     // sleeps until the next record lands).
     //
-    // ALWAYS DEFERRED (Rule 2, grq-lock-1st): `WaitQueueHead::wake_up`
-    // holds the queue's list lock ACROSS `wake_up_process` ->
-    // `wake_up_enqueue_opt` -> `grq().lock_irqsave()` — a wake from the
-    // print path ENTERS THE SCHEDULER. From a GRQ holder it re-acquired
-    // the GRQ on the same cpu (the convicted wedge: holder spins forever
-    // on GRQ+0x0, IRQs dead); from any other locked context it is an
-    // unbounded walk under the caller's lock. The reference never wakes
-    // log readers from inside the printer (console_unlock's deferred
-    // wakeup, printk_deferred); Rux now does the same unconditionally:
-    // the print path only sets the pending flag, the tick services it
-    // from a context that holds nothing. Reader delivery latency is one
-    // tick (the pa11-accepted poll class).
-    KMSG_WAKE_PENDING.store(true, Ordering::Release);
+    // DEFERRED ONLY UNDER THE GRQ (back to the pre-Rule-2 shape, oh-dbg
+    // lane 2026-11-27): `WaitQueueHead::wake_up` holds the queue's list
+    // lock ACROSS `wake_up_process` -> `wake_up_enqueue_opt` ->
+    // `grq().lock_irqsave()` — a wake from the print path ENTERS THE
+    // SCHEDULER, and from a GRQ holder that is the convicted same-cpu
+    // re-acquire wedge. The unconditional Rule-2 deferral (tick
+    // services the pending flag) widened the reader lost-wake window to
+    // a full tick and moved every reader wake into the tick's hardirq.
+    // A/B on the OH boot: this unconditional form dies at the hdcd
+    // null-jump kernel panic on every boot (63.5-167 s across 8 boots,
+    // rip=0x28 kernel-mode jump); with the wake inline-when-GRQ-free
+    // the same rig ran 180 s with zero panics (fixC1) — the bisect +
+    // A/B convict this arm as the panic face. The GRQ stays protected
+    // (defer when held — the pre-Rule-2 pa11 discipline); every other
+    // caller wakes inline at syscall context.
+    if crate::sched::sched::grq_held_here() {
+        KMSG_WAKE_PENDING.store(true, Ordering::Release);
+    } else {
+        KMSG_READ_WQ.wake_up_all();
+    }
 
     // NOTE (klogd redesign): the persistent /var/log/kmsg copy is NO
     // LONGER taken here. The old per-record synchronous ext4 write ran
@@ -775,6 +796,36 @@ fn write_to_ring_buffer(level: u8, text: &[u8], timestamp: u64) {
 /// - args[0]: type - syslog action type (0-10)
 /// - args[1]: bufp - user buffer pointer (for read actions)
 /// - args[2]: len - buffer length (for read actions); reused as level for type 8
+// ============================================================================
+// kernel.dmesg_restrict (the reference's unprivileged-syslog knob)
+// ============================================================================
+
+/// The dmesg_restrict level (0/1, reference default 0): with 1, ALL
+/// syslog(2) actions, /proc/kmsg opens and /dev/kmsg reads require
+/// CAP_SYSLOG. Consumers: sys_syslog, proc_kmsg_open, kmsg_file_read.
+pub static DMESG_RESTRICT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Current level (sysctl read-back).
+pub fn dmesg_restrict() -> bool {
+    DMESG_RESTRICT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sysctl write side (the caller clamps to 0/1).
+pub fn set_dmesg_restrict(on: bool) {
+    DMESG_RESTRICT.store(on, core::sync::atomic::Ordering::Release);
+}
+
+/// The reference's syslog_action_restricted: with the knob on, every
+/// action is restricted; with it off, only READ_ALL(3) and
+/// SIZE_BUFFER(10) are open to unprivileged callers.
+fn syslog_action_restricted(action: i32) -> bool {
+    if dmesg_restrict() {
+        return true;
+    }
+    !matches!(action, 3 | 10)
+}
+
 pub fn sys_syslog(args: [u64; 6]) -> i64 {
     let action = args[0] as i32;
     let bufp = args[1] as *mut u8;
@@ -788,18 +839,23 @@ pub fn sys_syslog(args: [u64; 6]) -> i64 {
     // SIGSEGVd).
     let len_signed = args[2] as u32 as i32 as i64;
     if len_signed < 0 {
-        return -(crate::syscall::errno::EINVAL as i64);
+        return -(crate::errno::constants::EINVAL as i64);
     }
     let len = len_signed as usize;
 
-    // Permission check (Linux check_syslog_permissions): everything except
-    // the size queries (3/10 with dmesg_restrict=0 semantics) requires
-    // CAP_SYSLOG — otherwise any process could read kernel logs (kernel
-    // address leaks), wipe them, or silence the console.
-    if !matches!(action, 0 | 1 | 10) {
-        if !crate::security::capable(crate::security::CAP_SYSLOG) {
-            return -(crate::syscall::errno::EPERM as i64);
-        }
+    // Permission check (Linux check_syslog_permissions): with
+    // dmesg_restrict=1 EVERY action requires CAP_SYSLOG; with the
+    // default 0 the unrestricted set is {3 = READ_ALL, 10 =
+    // SIZE_BUFFER} and everything else (open, read, clear, console
+    // level) needs CAP_SYSLOG — otherwise any process could read
+    // kernel logs (kernel address leaks), wipe them, or silence the
+    // console. (The reference also lets an already-open /proc/kmsg
+    // reader past the per-read check; Rux's /proc/kmsg enforces the
+    // equivalent at open time — see proc_kmsg_open.)
+    if syslog_action_restricted(action)
+        && !crate::security::capable(crate::security::CAP_SYSLOG)
+    {
+        return -(crate::errno::constants::EPERM as i64);
     }
 
     match action {
@@ -837,7 +893,7 @@ pub fn sys_syslog(args: [u64; 6]) -> i64 {
         8 => {
             let new_level = args[2] as u32 as i32;
             if !(0..=loglevel::KERN_DEBUG as i32).contains(&new_level) {
-                return -(crate::syscall::errno::EINVAL as i64);
+                return -(crate::errno::constants::EINVAL as i64);
             }
             CONSOLE_LOGLEVEL.store(new_level as u8, Ordering::Relaxed);
             0
@@ -854,7 +910,7 @@ pub fn sys_syslog(args: [u64; 6]) -> i64 {
         // Return total buffer size
         10 => (RING_BUFFER_CAPACITY * RECORD_TEXT_SIZE) as i64,
 
-        _ => -(crate::syscall::errno::EINVAL as i64),
+        _ => -(crate::errno::constants::EINVAL as i64),
     }
 }
 
@@ -998,7 +1054,6 @@ fn format_record_header(buf: &mut [u8; MAX_HEADER_LEN], level: u8, pid: u32, cpu
     let mut digits = 0usize;
     if s == 0 {
         sec_buf[5] = b'0';
-        digits = 1;
     } else {
         while s > 0 && digits < 6 {
             sec_buf[5 - digits] = b'0' + (s % 10) as u8;
@@ -1087,13 +1142,13 @@ fn syslog_read_sequential(bufp: *mut u8, maxlen: usize) -> i64 {
     // successful empty read (LTP syslog11 calls read/read_all with
     // len=0 and expects >= 0).
     if bufp.is_null() {
-        return -(crate::syscall::errno::EINVAL as i64);
+        return -(crate::errno::constants::EINVAL as i64);
     }
     if maxlen == 0 {
         return 0;
     }
     if !crate::arch::uaccess::access_ok(bufp as usize, maxlen) {
-        return -(crate::syscall::errno::EFAULT as i64);
+        return -(crate::errno::constants::EFAULT as i64);
     }
     // Bound the transfer: maxlen is user-controlled and must never drive an
     // unbounded heap allocation (alloc failure panics the kernel). Callers
@@ -1149,11 +1204,9 @@ fn syslog_read_sequential(bufp: *mut u8, maxlen: usize) -> i64 {
     };
 
     if produced > 0 {
-        let uncopied = unsafe {
-            crate::arch::uaccess::copy_to_user(bufp, kbuf.as_ptr(), produced)
-        };
+        let uncopied = crate::arch::uaccess_safe::copy_out(bufp as usize, &kbuf[..produced]);
         if uncopied > 0 {
-            return -(crate::syscall::errno::EFAULT as i64);
+            return -(crate::errno::constants::EFAULT as i64);
         }
         // Advance read cursor only after a successful copy
         RING_BUFFER.lock_irqsave().read_seq = next_read_seq;
@@ -1167,13 +1220,13 @@ fn syslog_read_all(bufp: *mut u8, maxlen: usize, clear: bool) -> i64 {
     // Same as the sequential read: NULL buffer is EINVAL, zero length
     // is a successful empty read.
     if bufp.is_null() {
-        return -(crate::syscall::errno::EINVAL as i64);
+        return -(crate::errno::constants::EINVAL as i64);
     }
     if maxlen == 0 {
         return 0;
     }
     if !crate::arch::uaccess::access_ok(bufp as usize, maxlen) {
-        return -(crate::syscall::errno::EFAULT as i64);
+        return -(crate::errno::constants::EFAULT as i64);
     }
     // Bound the transfer and stage into a kernel buffer: writing directly to
     // user memory while holding the printk spinlock (irqs off) would
@@ -1239,11 +1292,9 @@ fn syslog_read_all(bufp: *mut u8, maxlen: usize, clear: bool) -> i64 {
     };
 
     if produced > 0 {
-        let uncopied = unsafe {
-            crate::arch::uaccess::copy_to_user(bufp, kbuf.as_ptr(), produced)
-        };
+        let uncopied = crate::arch::uaccess_safe::copy_out(bufp as usize, &kbuf[..produced]);
         if uncopied > 0 {
-            return -(crate::syscall::errno::EFAULT as i64);
+            return -(crate::errno::constants::EFAULT as i64);
         }
     }
 
@@ -1261,90 +1312,6 @@ fn syslog_clear() {
     rb.read_seq = 0;
 }
 
-/// Newest `n` records, oldest-first, syslog-style one line each.
-///
-/// rux:schb wedge census (tracepoint; retired cmdline token was rux:schb (retired dfx=schb)) (sc-series quiet-quiet hunt): quietcon diverts
-/// the userspace /dev/console stream into this ring, so the tail around
-/// a soft-wedge is the userspace last-known-good boundary. Records are
-/// COPIED out under the ring lock (bounded hold) and formatted after it
-/// drops — formatting ~hundreds of records under irqsave would block
-/// every other CPU's printk for the duration.
-pub fn ring_tail(n: usize) -> alloc::string::String {
-    struct TailRec {
-        level: u8,
-        timestamp: u64,
-        pid: u32,
-        cpu_id: u16,
-        text: [u8; RECORD_TEXT_SIZE],
-        text_len: u16,
-    }
-    let mut out = alloc::string::String::new();
-    let mut recs: alloc::vec::Vec<TailRec> = alloc::vec::Vec::new();
-    {
-        let rb = RING_BUFFER.lock_irqsave();
-        let next_seq_probe = RING_NEXT_SEQ.load(Ordering::Relaxed);
-    if next_seq_probe == 0 {
-            return out;
-        }
-        let ring_next = RING_NEXT_SEQ.load(Ordering::Relaxed);
-        let oldest_kept = ring_next.saturating_sub(RING_BUFFER_CAPACITY as u64);
-        let start = ring_next.saturating_sub(n as u64).max(oldest_kept);
-        let mut seq = start;
-        while seq < ring_next {
-            let idx = (seq % RING_BUFFER_CAPACITY as u64) as usize;
-            let record = ring_rec(idx as u64);
-            if record.pub_seq.load(Ordering::Acquire) == seq + 1 && record.text_len != 0 {
-                let mut text = [0u8; RECORD_TEXT_SIZE];
-                text[..record.text_len as usize]
-                    .copy_from_slice(&record.text[..rec_text_len(record)]);
-                recs.push(TailRec {
-                    level: record.level,
-                    timestamp: record.timestamp,
-                    pid: record.pid,
-                    cpu_id: record.cpu_id,
-                    text,
-                    text_len: record.text_len,
-                });
-            }
-            seq += 1;
-        }
-    }
-    let mut header_buf = [0u8; SYSLOG_HEADER_LEN];
-    for r in &recs {
-        let hlen = format_syslog_header(
-            &mut header_buf,
-            r.level,
-            r.timestamp,
-            r.pid,
-            r.cpu_id,
-        );
-        out.push_str(unsafe { core::str::from_utf8_unchecked(&header_buf[..hlen]) });
-        // Lossy-UTF8 substitute that stays in core: kernel and console
-        // records are overwhelmingly valid UTF-8; anything else prints
-        // with invalid bytes masked rather than dropped.
-        let raw = &r.text[..r.text_len as usize];
-        match core::str::from_utf8(raw) {
-            Ok(s) => out.push_str(s),
-            Err(_) => {
-                for &b in raw {
-                    out.push(if b.is_ascii_graphic() || b == b' ' {
-                        b as char
-                    } else {
-                        '.'
-                    });
-                }
-            }
-        }
-        if out.as_bytes().last() != Some(&b'\n') {
-            out.push('\n');
-        }
-    }
-    out
-}
-
-/// The newest printk records that fit in `dst`, oldest-first,
-/// syslog-formatted — the console tail of the pstore panic record.
-///
 /// Two properties `ring_tail` does not have, both for the panic context
 /// the pstore capture runs in:
 ///
@@ -1533,6 +1500,12 @@ pub static KMSG_FIRST_FLAGS: AtomicUsize = AtomicUsize::new(0);
 /// thread (`hilogd_kmsg`) read-EOF-looped at 100% CPU on one of two
 /// vCPUs for the whole OH boot.
 fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
+    // dmesg_restrict: the reference gates /dev/kmsg at open
+    // (check_syslog_permissions(READ_ALL, FROM_READER)); the devfs node
+    // here has no open hook, so the same policy check rides the read.
+    if dmesg_restrict() && !crate::security::capable(crate::security::CAP_SYSLOG) {
+        return -(crate::errno::constants::EPERM as isize);
+    }
     let nonblock = file.flags().bits() & crate::fs::file::FileFlags::O_NONBLOCK != 0;
     KMSG_FIRST_FLAGS
         .compare_exchange(0, file.flags().bits() as usize, Ordering::Relaxed, Ordering::Relaxed)
@@ -1547,13 +1520,13 @@ fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
                 drop(rb);
                 if nonblock {
                     KMSG_N_EAGAIN.fetch_add(1, Ordering::Relaxed);
-                    return -(crate::syscall::errno::EAGAIN) as isize;
+                    return -(crate::errno::constants::EAGAIN) as isize;
                 }
                 // Block until a record lands. prepare→re-check→schedule
                 // (lost-wake discipline, same as signalfd_read).
                 let current = match crate::sched::current() {
                     Some(t) => t,
-                    None => return -(crate::syscall::errno::EAGAIN) as isize,
+                    None => return -(crate::errno::constants::EAGAIN) as isize,
                 };
                 KMSG_READ_WQ.prepare_to_wait(current, false, true);
                 {
@@ -1562,9 +1535,10 @@ fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
                     drop(rb2);
                     if ready {
                         KMSG_READ_WQ.finish_wait(current);
-                        // SAFETY: current is the running task; undo a
-                        // racing wake enqueue (NEW-C2 discipline).
-                        unsafe { crate::sched::dequeue_task(&*current); }
+                        // Undo a racing wake enqueue (NEW-C2 discipline):
+                        // current is the running task reference handed to
+                        // prepare_to_wait.
+                        crate::sched::dequeue_task(current);
                         continue;
                     }
                 }
@@ -1601,7 +1575,7 @@ fn kmsg_file_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
 
             // Format into a local buffer
             let mut line_buf = [0u8; 300];
-            let mut lpos = 0;
+            let mut lpos;
 
             // Write "level,seq,timestamp_us,-;"
             let header = alloc::format!("{},{},{},-;", record.level, record.seq, timestamp_us);
@@ -1744,8 +1718,6 @@ fn kmsg_console_allows_echo() -> bool {
 /// `off` (ring only). The RING always records every line in all three
 /// modes, so hilog consumers lose nothing.
 fn kmsg_file_write(_file: &crate::fs::file::File, buf: &[u8]) -> isize {
-    // hilogcensus (cmdline hilogcensus=1): per-caller /dev/kmsg volume.
-    crate::dfx::hilogcensus::kmsg_write(buf);
     let text = core::str::from_utf8(buf).unwrap_or("<binary>");
     let (level, text) = match text.as_bytes() {
         [b'<', d, b'>', rest @ ..] if (b'0'..=b'7').contains(d) => {
@@ -1763,7 +1735,7 @@ fn kmsg_file_write(_file: &crate::fs::file::File, buf: &[u8]) -> isize {
 /// epoll treats that as permanently ready, so every kmsg waiter
 /// woke, read EOF, and re-armed in a tight loop.
 fn kmsg_file_poll(file: &crate::fs::file::File, events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     let mut ready = 0u16;
     if events & POLLIN != 0 {
         let rb = RING_BUFFER.lock_irqsave();
@@ -1799,7 +1771,7 @@ fn kmsg_file_lseek(file: &crate::fs::file::File, offset: isize, whence: i32) -> 
             file.set_pos(next_seq);
             next_seq as isize
         }
-        _ => -crate::syscall::errno::EINVAL as isize,
+        _ => -crate::errno::constants::EINVAL as isize,
     }
 }
 
@@ -1840,8 +1812,15 @@ static PROC_KMSG_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// /proc/kmsg open hook (called from procfs_open instead of snapshotting).
 pub fn proc_kmsg_open() -> i32 {
+    // The reference's check_syslog_permissions(SYSLOG_ACTION_OPEN,
+    // SYSLOG_FROM_PROC): the OPEN action is always in the restricted
+    // set, so /proc/kmsg opens require CAP_SYSLOG regardless of
+    // dmesg_restrict (reads after open bypass the per-read check).
+    if !crate::security::capable(crate::security::CAP_SYSLOG) {
+        return -crate::errno::constants::EPERM;
+    }
     if PROC_KMSG_OPEN.swap(true, Ordering::AcqRel) {
-        return -crate::syscall::errno::EBUSY;
+        return -crate::errno::constants::EBUSY;
     }
     0
 }
@@ -1930,7 +1909,7 @@ fn proc_kmsg_read(_file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
         if !kmsg_poll_sleep(10) {
             // No timer available (pool exhausted): fail soft rather
             // than hot-spin — the caller retries like EAGAIN.
-            return -(crate::syscall::errno::EAGAIN as isize);
+            return -(crate::errno::constants::EAGAIN as isize);
         }
     }
 }
@@ -1945,12 +1924,14 @@ fn kmsg_poll_sleep(ms: u64) -> bool {
     let target =
         crate::drivers::timer::get_jiffies() + crate::drivers::timer::msecs_to_jiffies(ms);
 
-    let current = match crate::sched::current() {
-        Some(c) => c as *mut Task,
+    // The running-task borrow is re-derived at each use window and never
+    // held across schedule() — the reborrow discipline that replaces the
+    // raw-pointer dodge (two live &mut Task aliases across schedule() were
+    // the unsound shape this used to paper over).
+    let pid = match crate::sched::current() {
+        Some(c) => c.pid(),
         None => return false,
     };
-    // SAFETY: current is the running task (we are it); pid() is a const read.
-    let pid = unsafe { (*current).pid() };
 
     let timer_id = crate::timer::add_timer_wakeup(target, pid);
     if timer_id == 0 {
@@ -1964,20 +1945,13 @@ fn kmsg_poll_sleep(ms: u64) -> bool {
         }
         // Mark INTERRUPTIBLE BEFORE the final re-check (state-first
         // lost-wakeup discipline, same as sys_nanosleep).
-        // SAFETY: current is the running task's pointer.
-        unsafe {
-            (*current).set_state(TaskState::new(TaskState::INTERRUPTIBLE));
-        }
+        crate::sched::current().map(|c| c.set_state(TaskState::new(TaskState::INTERRUPTIBLE)));
         if crate::drivers::timer::get_jiffies() >= target || crate::signal::signal_pending() {
-            // SAFETY: current is the running task's pointer.
-            unsafe {
-                (*current).set_state(TaskState::new(TaskState::RUNNING));
-            }
-            // A racing wake may have enqueued us while still executing —
-            // take ourselves back off (NEW-C2 discipline).
-            // SAFETY: current is the running task's pointer.
-            unsafe {
-                crate::sched::dequeue_task(&*current);
+            if let Some(c) = crate::sched::current() {
+                c.set_state(TaskState::new(TaskState::RUNNING));
+                // A racing wake may have enqueued us while still executing —
+                // take ourselves back off (NEW-C2 discipline).
+                crate::sched::dequeue_task(c);
             }
             crate::timer::del_timer(timer_id);
             return true;
@@ -1993,7 +1967,7 @@ fn kmsg_poll_sleep(ms: u64) -> bool {
 /// /proc/kmsg poll: POLLIN iff unconsumed records exist; always writable
 /// (matches kmsg_file_poll's shape; epoll waiters need the edge).
 fn proc_kmsg_poll(_file: &crate::fs::file::File, events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     let rb = RING_BUFFER.lock_irqsave();
     let readable = rb.read_seq < RING_NEXT_SEQ.load(Ordering::Relaxed);
     drop(rb);
@@ -2009,7 +1983,7 @@ fn proc_kmsg_poll(_file: &crate::fs::file::File, events: u16) -> u16 {
 
 /// /proc/kmsg lseek: the stream is unseekable (Linux no_llseek → ESPIPE).
 fn proc_kmsg_lseek(_file: &crate::fs::file::File, _offset: isize, _whence: i32) -> isize {
-    -(crate::syscall::errno::ESPIPE as isize)
+    -(crate::errno::constants::ESPIPE as isize)
 }
 
 /// FileOps for the /proc/kmsg stream (attached by procfs_get_file_ops
@@ -2080,12 +2054,25 @@ macro_rules! pr_info {
 }
 
 /// printk with KERN_DEBUG level (7) - debug-level messages
-/// Only compiled in with debug_assertions.
+///
+/// DYNAMIC DEBUG (debug-design.md §7 item 2): every call site is a
+/// dynamic-debug site (kernel/src/debug/dyndbg.rs) — listed in
+/// /sys/kernel/debug/dynamic_debug/control, disabled by default,
+/// printable at run time with a `+p` query (the reference's
+/// kernel/debug/dynamic_debug.c discipline). Release builds keep the
+/// no-op below: debug features are debug-build only.
 #[cfg(debug_assertions)]
 #[macro_export]
 macro_rules! pr_debug {
     ($($arg:tt)*) => ({
-        $crate::printk::printk_ln($crate::printk::loglevel::KERN_DEBUG, format_args!($($arg)*))
+        static __DYNDBG_IDX: core::sync::atomic::AtomicI32 =
+            core::sync::atomic::AtomicI32::new(-1);
+        $crate::debug::dyndbg::fire(
+            &__DYNDBG_IDX,
+            file!(),
+            line!(),
+            format_args!($($arg)*),
+        )
     });
 }
 
@@ -2136,10 +2123,9 @@ impl Log for PrintkLogger {
 /// Must be called once during early boot.
 pub fn init_logger() {
     static LOGGER: PrintkLogger = PrintkLogger;
-    // SAFETY: called once during early boot; LOGGER is a static with 'static lifetime.
-    unsafe {
-        log::set_logger(&LOGGER).ok();
-    }
+    // INV-PRINTK-LOGGER-1: single early-boot install — the raw edge
+    // lives in the root audited file.
+    crate::boot_edges::set_global_logger(&LOGGER);
     log::set_max_level(LevelFilter::Trace);
 }
 
@@ -2284,9 +2270,10 @@ mod persistent_log {
             Some(ptr) if !ptr.is_null() => ptr,
             _ => return None,
         };
-        // SAFETY: fs_ptr is a valid pointer returned by get_ext4_fs()
-        // when non-null.
-        let fs = unsafe { &*fs_ptr };
+        // fs_ptr is the mount's instance word (get_ext4_fs's non-null
+        // GLOBAL) — resolved through the framework edge (INV-FS-GLOBALSB-1
+        // provenance).
+        let fs = crate::fs::edges::static_ref_unchecked(fs_ptr as *mut crate::fs::ext4::Ext4FileSystem);
         let cached = FILE_INO.load(Ordering::Relaxed);
         if cached != 0 {
             // Still alive? A deleted file's inode read fails; reset and
@@ -2324,30 +2311,27 @@ mod persistent_log {
             if crate::process::kthread::kthread_should_stop() {
                 break;
             }
-            let current = match crate::sched::current() {
-                Some(t) => t as *mut crate::process::task::Task,
+            let my_pid = match crate::sched::current() {
+                Some(t) => t.pid(),
                 None => break,
             };
-            // SAFETY: current is this kthread's own task pointer.
-            let my_pid = unsafe { (*current).pid() };
             let target = crate::drivers::timer::get_jiffies() + interval_jiffies;
             let timer_id = crate::timer::add_timer_wakeup(target, my_pid);
             if timer_id != 0 {
-                // SAFETY: current is the running task's pointer.
-                unsafe {
-                    (*current).set_state(TaskState::new(TaskState::INTERRUPTIBLE));
-                }
+                // Re-derive the running-task borrow per window (never held
+                // across schedule() — the discipline that replaces the raw
+                // pointer this loop used to carry).
+                crate::sched::current().map(|t| t.set_state(TaskState::new(TaskState::INTERRUPTIBLE)));
                 // Re-check AFTER marking sleeping: the one-shot timer may
                 // have fired between arming and set_state — either its wake
                 // captured the INTERRUPTIBLE state, or the deadline is
                 // already visible.
                 if crate::drivers::timer::get_jiffies() >= target {
-                    // SAFETY: see above.
-                    unsafe {
-                        (*current).set_state(TaskState::new(TaskState::RUNNING));
+                    if let Some(t) = crate::sched::current() {
+                        t.set_state(TaskState::new(TaskState::RUNNING));
                         // NEW-C2: a racing wake may have enqueued us while we
                         // are still executing — take ourselves back off.
-                        crate::sched::dequeue_task(&*current);
+                        crate::sched::dequeue_task(t);
                     }
                     crate::timer::del_timer(timer_id);
                 } else {
@@ -2390,8 +2374,8 @@ mod persistent_log {
             Some(ptr) if !ptr.is_null() => ptr,
             _ => return,
         };
-        // SAFETY: same provenance as resolve_file.
-        let fs = unsafe { &*fs_ptr };
+        // Same provenance as resolve_file (INV-FS-GLOBALSB-1 edge).
+        let fs = crate::fs::edges::static_ref_unchecked(fs_ptr as *mut crate::fs::ext4::Ext4FileSystem);
 
         // Stage the delta: records with seq > LAST_SEQ, oldest-first,
         // at most MAX_RECORDS_PER_FLUSH of the newest ones.

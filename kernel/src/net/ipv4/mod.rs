@@ -4,6 +4,8 @@
 //!
 //! IPv4 Protocol
 
+
+#![forbid(unsafe_code)]
 pub mod route;
 pub mod checksum;
 mod defrag;
@@ -68,33 +70,17 @@ pub struct IpHdr {
 }
 
 impl IpHdr {
-    /// Create IP header from byte slice
-    pub fn from_bytes(data: &[u8]) -> Option<&'static Self> {
-        if data.len() < IPHDR_LEN {
-            return None;
-        }
-
-        // SAFETY: data has at least IPHDR_LEN bytes; lifetime is 'static because
-        // it aliases skb data which lives until the packet is freed.
-        unsafe {
-            Some(&*(data.as_ptr() as *const IpHdr))
-        }
+    /// Create IP header from byte slice (the honest borrow rides
+    /// INH-BUF-3 on the shared header-view edge — no invented
+    /// lifetimes; round-5 also fixed the old `&'static Self` lie).
+    pub fn from_bytes(data: &[u8]) -> Option<&Self> {
+        crate::net::buffer::hdr_view::<IpHdr>(data)
     }
 
     /// Calculate checksum
     pub fn compute_checksum(&self) -> u16 {
-        let mut header = [0u8; IPHDR_LEN];
-        // SAFETY: self is a valid IpHdr; copying IPHDR_LEN bytes is safe since
-        // IpHdr is repr(C) and at least IPHDR_LEN bytes in size.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                (self as *const IpHdr) as *const u8,
-                header.as_mut_ptr(),
-                IPHDR_LEN,
-            );
-        }
-
-        checksum::ip_checksum(&header)
+        let header = crate::safety::bytes::bytes_of(self);
+        checksum::ip_checksum(&header[..IPHDR_LEN])
     }
 
     /// Verify checksum over the first 20 header bytes. Only correct for
@@ -125,77 +111,23 @@ pub fn ip_push_header(
     tot_len: u16,
     ttl: u8,
 ) -> Result<(), ()> {
-    let ptr = skb.skb_push(IPHDR_LEN as u32).ok_or(())?;
-
-    // SAFETY: skb_push returned a valid, properly aligned pointer of at least
-    // IPHDR_LEN bytes; writing fields of repr(C) IpHdr is well-defined.
-    unsafe {
-        let ip_hdr = &mut *(ptr as *mut IpHdr);
-
+    skb.push_hdr::<IpHdr>(|ip_hdr| {
         ip_hdr.version_ihl = (4 << 4) | 5;
-
         ip_hdr.tos = 0;
-
         ip_hdr.tot_len = tot_len.to_be();
-
         ip_hdr.id = 0;
-
         ip_hdr.frag_off = 0;
-
         // P2 IP_TTL: the socket's per-connection TTL (0 = default).
         ip_hdr.ttl = if ttl == 0 { IP_DEFAULT_TTL } else { ttl };
-
         ip_hdr.protocol = protocol;
-
         ip_hdr.check = 0;
-
         ip_hdr.saddr = saddr.to_be();
-
         ip_hdr.daddr = daddr.to_be();
-
         ip_hdr.check = ip_hdr.compute_checksum().to_be();
-    }
+    })
+    .ok_or(())?;
 
     Ok(())
-}
-
-/// Parse IPv4 header
-///
-/// # Arguments
-/// - `skb`: SkBuff
-///
-/// # Returns
-/// IP header reference, or None if parsing fails
-pub fn ip_pull_header(skb: &mut SkBuff) -> Option<&'static IpHdr> {
-    // SAFETY: skb.data and skb.len describe a valid byte range in the skb buffer.
-    let data = unsafe { core::slice::from_raw_parts(skb.data, skb.len as usize) };
-
-    if data.len() < IPHDR_LEN {
-        return None;
-    }
-
-    let ip_hdr = IpHdr::from_bytes(data)?;
-
-    let version = ip_hdr.version_ihl >> 4;
-    if version != 4 {
-        return None;
-    }
-
-    let ihl = ip_hdr.version_ihl & 0x0F;
-    if ihl < 5 {
-        return None;
-    }
-
-    let header_len = (ihl as usize) * 4;
-
-    let tot_len = u16::from_be(ip_hdr.tot_len);
-    if tot_len < (header_len as u16) {
-        return None;
-    }
-
-    skb.skb_pull(header_len as u32);
-
-    Some(ip_hdr)
 }
 
 /// Send IPv4 packet (for upper layer protocols)
@@ -224,63 +156,66 @@ pub fn ipv4_send_src_ttl(
     protocol: u8,
     ttl: u8,
 ) -> Result<(), ()> {
-    let ip_ptr = skb.skb_push(IPHDR_LEN as u32).ok_or(())?;
-
-    // SAFETY: skb_push returned a valid, properly aligned pointer of at least
-    // IPHDR_LEN bytes; writing fields of repr(C) IpHdr is well-defined.
-    unsafe {
-        let ip_hdr = &mut *(ip_ptr as *mut IpHdr);
-
+    // R-NETTX-2 (2026-11-28, TCP-connect-hunt): tot_len counts the IP
+    // header TOO (RFC 791 §3.1), unlike the v6 payload_len this
+    // safe-edge rewrite was shaped after. The 5a9e1545d rewrite captured
+    // skb.len BEFORE the push_hdr (transport bytes only) — every IPv4
+    // packet declared 20 bytes short. The wire proof (netprobe SYN,
+    // filter-dump pcap): IP tot_len=40 over a 40-byte TCP header —
+    // tcpdump "bad hdr length 40 - too long, > 20", slirp dropped every
+    // SYN, no SYN-ACK ever. Compute the wire total from the transport
+    // length BEFORE the push (skb_push grows skb.len, but the closure
+    // cannot read it).
+    let transport_len = skb.len as usize;
+    let total_len = transport_len + IPHDR_LEN; // header included, per RFC 791
+    if total_len > u16::MAX as usize {
+        return Err(()); // Packet too large for IPv4
+    }
+    skb.push_hdr::<IpHdr>(|ip_hdr| {
         ip_hdr.version_ihl = 0x45;
-
         ip_hdr.tos = 0;
-
-        let total_len = skb.len as usize; // skb_push(IPHDR_LEN) already included it
-        if total_len > u16::MAX as usize {
-            return Err(()); // Packet too large for IPv4
-        }
         ip_hdr.tot_len = (total_len as u16).to_be();
-
         // W3: assign a datagram ID (required for fragment correlation; the
         // old code always sent 0, which collides on reassembly peers).
         ip_hdr.id = (IP_ID_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as u16).to_be();
-
         ip_hdr.frag_off = 0;
-
         // P2 IP_TTL: per-socket value (0 = system default).
         ip_hdr.ttl = if ttl == 0 { IP_DEFAULT_TTL } else { ttl };
-
         ip_hdr.protocol = protocol;
-
         let src = if src_ip == 0 {
             crate::net::arp::get_local_ip()
         } else {
             src_ip
         };
         ip_hdr.saddr = src.to_be();
-
         ip_hdr.daddr = dest_ip.to_be();
-
         ip_hdr.check = 0;
+        let hdr_bytes = crate::safety::bytes::bytes_of(ip_hdr);
+        ip_hdr.check = checksum::ip_checksum(&hdr_bytes[..IPHDR_LEN]).to_be();
+    })
+    .ok_or(())?;
 
-        // SAFETY: ip_hdr is a valid IpHdr pointer; reading size_of::<IpHdr>() bytes
-        // from its repr(C) layout is well-defined.
-        let hdr_bytes = unsafe {
-            core::slice::from_raw_parts(
-                (ip_hdr as *const IpHdr) as *const u8,
-                core::mem::size_of::<IpHdr>()
-            )
-        };
-        ip_hdr.check = checksum::ip_checksum(hdr_bytes).to_be();
-    }
-
-    // W3: TX fragmentation — an IP packet above the Ethernet MTU (loopback
-    // excepted: its MTU is effectively 64KB and loopback_send frames are
-    // never wire-bound) is split into MTU-sized fragments at 8-byte
-    // boundaries with MF/frag_off set. The old code handed the oversized
-    // packet to the driver, which dropped it (UDP >1472B sendto always
-    // failed with EIO).
-    if (dest_ip >> 24) != 127 && skb.len as usize > crate::config::ETH_MTU {
+    // R-NETTX-1 (2026-11-28, TCP-connect-hang hunt): the emit is the
+    // CONTRACT of this function — every upper-layer sender (TcpTxBatch::
+    // emit_all, BuiltUdp::emit, icmp, raw) hands the built skb here and
+    // treats Ok as "on the wire". The 5a9e1545d unsafe-slim rewrite
+    // dropped the tail that hands the packet to ip_output: the skb was
+    // built, checksummed, and silently freed. Every IPv4 transmit died
+    // at once — no TCP SYN ever left (both loopback and virtio-net
+    // connects hung in SYN_SENT forever: lat_tcp/lat_connect/bw_tcp
+    // TIMEOUT 2/2, netprobe connect(10.0.2.2:443) EINPROGRESS then
+    // select=0 soerr=0, zero tcp-in segments), no UDP datagram, no ICMP
+    // echo reply. Loopback UDP/TCP and netdev UDP share this one root —
+    // the resolve rc=0 in the GB logs was served from the image's
+    // /etc/hosts pin, which is why the dead TX went unnoticed there.
+    //
+    // W3: TX fragmentation — an IP packet above the Ethernet MTU
+    // (loopback excepted: its MTU is effectively 64KB and loopback_send
+    // frames are never wire-bound) is split into MTU-sized fragments at
+    // 8-byte boundaries with MF/frag_off set. The old pre-5a9e1545d code
+    // handed the oversized packet to the driver, which dropped it (UDP
+    // >1472B sendto always failed with EIO).
+    if (dest_ip >> 24) != 127 && skb.len as usize > crate::config::ETH_MTU as usize {
         return ip_fragment_output(skb);
     }
 
@@ -289,77 +224,64 @@ pub fn ipv4_send_src_ttl(
 
 /// W3: split a fully-built IP packet (header + payload in `skb`) into
 /// MTU-sized fragments and transmit each through the normal output path.
-/// Consumes and frees `skb`.
+/// Consumes and frees `skb`. Restored with the R-NETTX-1 emit fix in
+/// safe-edge form (data_all/hdr_mut; no raw slices): unlike the deleted
+/// pre-5a9e1545d version, the WHOLE original header (options included)
+/// is copied into every fragment — the old hdr_len clamp at 20 bytes
+/// corrupted fragments of options-bearing datagrams.
 fn ip_fragment_output(skb: SkBuff) -> Result<(), ()> {
-    const FRAG_HDR_MAX: usize = IPHDR_LEN;
-
-    // SAFETY: skb.data/skb.len describe the packet we just built.
-    let pkt = unsafe { core::slice::from_raw_parts(skb.data, skb.len as usize) };
+    // The clamped safe view of the whole datagram (header + payload).
+    let pkt = skb.data_all();
     if pkt.len() < IPHDR_LEN {
-        skb.free();
         return Err(());
     }
-    // SAFETY: length checked above; repr(C) IpHdr is exactly IPHDR_LEN.
-    let hdr = unsafe { &*(pkt.as_ptr() as *const IpHdr) };
-    let ihl = ((hdr.version_ihl & 0x0F) as usize) * 4;
-    if ihl < IPHDR_LEN || ihl > pkt.len() {
-        skb.free();
+    // The header parse validated IHL >= 5 upstream (push_hdr built a
+    // 0x45/option-less header here), but stay defensive: ihl bytes must
+    // lie inside the packet for the header copy below.
+    let ihl_bytes = ((pkt[0] & 0x0F) as usize) * 4;
+    if ihl_bytes < IPHDR_LEN || ihl_bytes > pkt.len() {
         return Err(());
     }
-    let hdr_len = if ihl > FRAG_HDR_MAX { FRAG_HDR_MAX } else { ihl };
-    let payload = &pkt[hdr_len..];
+    let (header, payload) = pkt.split_at(ihl_bytes);
 
     // Payload bytes per fragment, 8-byte aligned per RFC 791.
-    let frag_payload = (crate::config::ETH_MTU - hdr_len) & !7;
+    let frag_payload = (crate::config::ETH_MTU as usize - ihl_bytes) & !7;
     if frag_payload == 0 {
-        skb.free();
         return Err(());
     }
 
     // All fragments share the original datagram's ID.
-    let id = u16::from_be(hdr.id);
+    let id = u16::from_be_bytes([header[4], header[5]]);
 
     let mut off = 0usize;
     while off < payload.len() {
         let end = core::cmp::min(off + frag_payload, payload.len());
         let last = end == payload.len();
 
+        let flen = ihl_bytes + (end - off);
         let mut frag = match crate::net::buffer::alloc_skb(crate::config::ETH_MTU as u32) {
             Some(f) => f,
             None => {
                 // Mid-datagram allocation failure: the already-sent
                 // fragments will be discarded by the receiver on timeout.
-                skb.free();
                 return Err(());
             }
         };
-        let flen = hdr_len + (end - off);
-        // SAFETY: skb_put returned a valid pointer of flen bytes.
-        let ptr = match frag.skb_put(flen as u32) {
-            Some(p) => p,
-            None => {
-                frag.free();
-                skb.free();
-                return Err(());
-            }
-        };
-        // SAFETY: ptr has flen >= hdr_len + frag bytes valid.
-        unsafe {
-            core::ptr::copy_nonoverlapping(pkt.as_ptr(), ptr, hdr_len);
-            core::ptr::copy_nonoverlapping(
-                payload.as_ptr().add(off),
-                ptr.add(hdr_len),
-                end - off,
-            );
-            let fh = &mut *(ptr as *mut IpHdr);
+        if frag.skb_put_data(&header).is_err() || frag.skb_put_data(&payload[off..end]).is_err() {
+            frag.free();
+            return Err(());
+        }
+        // Patch the fragment's own header fields and re-checksum (the
+        // copied header still carries the original tot_len/frag_off/check).
+        if let Some(fh) = frag.hdr_mut::<IpHdr>() {
             fh.tot_len = (flen as u16).to_be();
             fh.id = id.to_be();
             let frag_bits = ((off / 8) as u16)
                 | if last { 0 } else { ip_frag_flags::MF };
             fh.frag_off = frag_bits.to_be();
             fh.check = 0;
-            let hdr_bytes = core::slice::from_raw_parts(ptr, hdr_len);
-            fh.check = checksum::ip_checksum(hdr_bytes).to_be();
+            let hdr_bytes = crate::safety::bytes::bytes_of(fh);
+            fh.check = checksum::ip_checksum(&hdr_bytes[..IPHDR_LEN]).to_be();
         }
 
         // Each fragment is its own Ethernet frame (ARP resolution per dest
@@ -369,17 +291,10 @@ fn ip_fragment_output(skb: SkBuff) -> Result<(), ()> {
         off = end;
     }
 
-    skb.free();
     Ok(())
 }
 
-/// Send IPv4 packet
-///
-/// # Arguments
-/// - `skb`: SkBuff (containing IP packet)
-///
-/// # Returns
-/// Ok(()) on success, Err(()) on failure
+
 pub fn ip_output(skb: SkBuff) -> Result<(), ()> {
     crate::net::ethernet::ethernet_send(skb)
 }
@@ -392,10 +307,13 @@ pub fn ip_output(skb: SkBuff) -> Result<(), ()> {
 /// # Returns
 /// Ok(()) on success, Err(()) on failure
 pub fn ip_rcv(skb: &mut SkBuff) -> Result<(), ()> {
-    // SAFETY: skb.data and skb.len describe a valid byte range in the skb buffer.
-    let data = unsafe { core::slice::from_raw_parts(skb.data, skb.len as usize) };
-
-    let ip_hdr = IpHdr::from_bytes(data).ok_or(())?;
+    // Copy the wire header out by value (round-5: the old raw slice
+    // stayed alive across the skb.len trim below — a borrow-tied view
+    // cannot express that, which is the point).
+    let ip_hdr: IpHdr = {
+        let data = skb.data_all();
+        *crate::net::buffer::hdr_view::<IpHdr>(data).ok_or(())?
+    };
 
     // net:pkt_drop (r13 hunt): every silent early-return below is a
     // candidate for the vanishing-datagram class — record the skb and
@@ -420,13 +338,16 @@ pub fn ip_rcv(skb: &mut SkBuff) -> Result<(), ()> {
         return Ok(());
     }
     let hdr_len = (ihl as usize) * 4;
-    if hdr_len > data.len() {
-        drop(3);
-        return Ok(());
-    }
-    if checksum::ip_checksum(&data[..hdr_len]) != 0 {
-        drop(4);
-        return Ok(());
+    {
+        let wire = skb.data_all();
+        if hdr_len > wire.len() {
+            drop(3);
+            return Ok(());
+        }
+        if checksum::ip_checksum(&wire[..hdr_len]) != 0 {
+            drop(4);
+            return Ok(());
+        }
     }
 
     // Trim skb to IP-reported length (matches the reference ip_rcv:
@@ -456,16 +377,14 @@ pub fn ip_rcv(skb: &mut SkBuff) -> Result<(), ()> {
     let mf = (frag_raw & ip_frag_flags::MF) != 0;
     let frag_off = ((frag_raw & ip_frag_flags::OFFSET_MASK) as usize) * 8;
     if mf || frag_off > 0 {
-        // SAFETY: skb.data holds ip_total_len valid bytes; the payload
-        // slice [hdr_len, ip_total_len) is in-bounds (checked above).
-        let payload = unsafe {
-            core::slice::from_raw_parts(skb.data.add(hdr_len), ip_total_len as usize - hdr_len)
-        };
-        defrag::ip_defrag(ip_hdr, payload, frag_off as u32, mf, src_ip, dest_ip);
+        // The payload slice [hdr_len, ip_total_len) is in-bounds
+        // (checked above) — the safe clamped view.
+        let payload = skb.data_slice_at(hdr_len as u32, ip_total_len - hdr_len as u32);
+        defrag::ip_defrag(&ip_hdr, payload, frag_off as u32, mf, src_ip, dest_ip);
         return Ok(());
     }
 
-    ip_dispatch(skb, ip_hdr, src_ip, dest_ip);
+    ip_dispatch(skb, &ip_hdr, src_ip, dest_ip);
 
     Ok(())
 }
@@ -481,19 +400,16 @@ pub fn ip_dispatch(skb: &mut SkBuff, ip_hdr: &IpHdr, src_ip: u32, dest_ip: u32) 
     if hdr_len as u32 > skb.len {
         return;
     }
-    // SAFETY: ihl >= 5 was validated by IpHdr::from_bytes above; skb.data + hdr_len
-    // is within the skb's valid data range.
-    unsafe {
-        skb.data = skb.data.add(hdr_len);
-        skb.len -= hdr_len as u32;
-    }
+    // Advance past the IP header (ihl >= 5 was validated at parse;
+    // skb_pull owns the pointer arithmetic).
+    skb.skb_pull(hdr_len as u32);
 
     match ip_hdr.protocol {
         6 => {
             let _ = crate::net::tcp::tcp_rcv(skb, src_ip, dest_ip);
         }
         17 => {
-            let _ = crate::net::udp::udp_rcv(skb, src_ip, dest_ip);
+            let _ = crate::net::udp::udp_rcv(skb, src_ip, dest_ip, ip_hdr.ttl);
         }
         1 => {
             let _ = crate::net::icmp::icmp_rcv(skb, src_ip, dest_ip);

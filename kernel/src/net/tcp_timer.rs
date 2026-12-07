@@ -13,6 +13,7 @@
 //! # Integration
 //! Call tcp_timer_tick() in clock interrupt handler to check and process expired timers
 
+#![forbid(unsafe_code)]
 use crate::drivers::timer::get_jiffies;
 use crate::net::tcp::{TcpSocket, TcpState, TcpSocketTable, TcpTxBatch, TCP_SOCKET_TABLE_SIZE, TCP_DEFAULT_MSS};
 
@@ -95,9 +96,15 @@ impl TcpTimerManager {
         // the CPU in `wfi` holding TCP_TABLE_LOCK while the other 3 CPUs
         // spin on it forever — the observed "holder never returns"
         // signature). The table is bounded by TCP_SOCKET_TABLE_SIZE, so a
-        // fixed stack array removes the allocation entirely.
-        let mut freeable = [0usize; crate::net::tcp::TCP_SOCKET_TABLE_SIZE];
-        let mut freeable_len = 0usize;
+        // fixed-size index set removes the allocation entirely.
+        //
+        // The set is a BITMAP, not an index array: `[0usize; 512]` was a
+        // 4 KiB frame, and this tick is inlined into timer_softirq_handler
+        // — the largest single frame on the timer softirq path, which runs
+        // on the interrupted task's kernel stack. 512 slots fit in 64
+        // bytes (TCP_SOCKET_TABLE_SIZE / 64 words); an index is < the
+        // table size by construction, so `idx / 64` is always in bounds.
+        let mut freeable = [0u64; (TCP_SOCKET_TABLE_SIZE + 63) / 64];
         for (idx, slot) in sockets.iter().enumerate() {
             if slot
                 .as_ref()
@@ -108,13 +115,17 @@ impl TcpTimerManager {
                 })
                 .unwrap_or(false)
             {
-                freeable[freeable_len] = idx;
-                freeable_len += 1;
+                freeable[idx / 64] |= 1u64 << (idx % 64);
             }
         }
         drop(sockets);
-        for idx in freeable.iter().take(freeable_len) {
-            table.free(*idx);
+        for (word, bits) in freeable.iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 {
+                let idx = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                table.free(idx);
+            }
         }
     }
 
@@ -312,19 +323,20 @@ impl TcpTimerManager {
 }
 
 /// Global TCP timer manager
-static mut TCP_TIMER_MANAGER: core::mem::MaybeUninit<TcpTimerManager> =
-    core::mem::MaybeUninit::uninit();
+static TCP_TIMER_MANAGER: crate::safety::slot::OnceSlot<TcpTimerManager> =
+    crate::safety::slot::OnceSlot::new();
 
 /// Initialize TCP timer manager
 pub fn init_tcp_timer_manager() {
-    unsafe {
-        TCP_TIMER_MANAGER.write(TcpTimerManager::new());
-    }
+    TCP_TIMER_MANAGER.publish(TcpTimerManager::new());
 }
 
-/// Get TCP timer manager
-pub fn get_tcp_timer_manager() -> &'static mut TcpTimerManager {
-    unsafe { TCP_TIMER_MANAGER.assume_init_mut() }
+/// Get TCP timer manager (round-5: the OnceSlot owns the publication
+/// protocol the MaybeUninit hand-rolled).
+pub fn get_tcp_timer_manager() -> &'static TcpTimerManager {
+    TCP_TIMER_MANAGER
+        .get()
+        .expect("TCP timer manager used before init_tcp_timer_manager()")
 }
 
 /// TCP timer tick - called from Timer softirq (bottom half)
@@ -387,7 +399,12 @@ pub fn tcp_timer_tick() {
     // and RX on the 4-CPU kernel).
     {
         let _g = crate::net::tcp::TCP_TABLE_LOCK.lock_irqsave();
-        manager.tick(table, &mut tx);
+        // The timer manager's own state mutates under the SAME table
+        // lock (round-5: the witness-proven exclusive view).
+        let manager_mut = TCP_TIMER_MANAGER
+            .get_mut_locked(&_g)
+            .expect("TCP timer manager used before init_tcp_timer_manager()");
+        manager_mut.tick(table, &mut tx);
     }
 
     // Emit outside the lock — no re-entry hazard: emitted packets go to

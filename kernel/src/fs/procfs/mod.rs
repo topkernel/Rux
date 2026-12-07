@@ -1,3 +1,4 @@
+
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -32,6 +33,9 @@
 //!     └── fd/      - File descriptors
 //! ```
 
+// (residue rows: the Send/Sync impls carry ProcFSNode's per-field
+// locking (children/override fields under their locks — same shape
+// as INV-FILE-SEND-1); procfs_kill_sb rides INV-SBTYPE-1.)
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::string::String;
@@ -203,6 +207,25 @@ pub enum PidFileKind {
     AttrPrev,
     /// /proc/[pid]/attr/keycreate — keyring-create label (writable).
     AttrKeycreate,
+    /// /proc/[pid]/stack — the parked kernel-stack backtrace (fs/proc/stack.c,
+    /// CONFIG_STACKTRACE; the debug-alignment matrix M42 fill).
+    Stack,
+    /// /proc/[pid]/wchan — the wait-channel symbol of the blocked-in
+    /// function (fs/proc/base.c proc_wchan; the M43 fill — also feeds
+    /// stat field 35).
+    Wchan,
+    /// /proc/[pid]/syscall — the syscall the task is parked in (the
+    /// reference's proc_pid_syscall: `nr arg0..arg5 sp pc` in hex for
+    /// an in-syscall task, `-1 sp pc` when not in one, `running` when
+    /// the task is on a CPU; the M44 fill).
+    Syscall,
+    /// /proc/[pid]/statm — the memory-status triple-plus page counts
+    /// (fs/proc/task_mmu.c task_statm: `size resident shared text lib
+    /// data dt 0 0`).
+    Statm,
+    /// /proc/[pid]/root — symlink to the task's root directory
+    /// (proc_root_link).
+    Root,
 }
 
 /// ProcFS node type
@@ -455,8 +478,12 @@ impl ProcFSNode {
                 PidFileKind::AttrSockcreate => pid::attr_get(pid, pid::ATTR_SOCKCREATE),
                 PidFileKind::AttrPrev => pid::attr_get(pid, pid::ATTR_PREV),
                 PidFileKind::AttrKeycreate => pid::attr_get(pid, pid::ATTR_KEYCREATE),
+                PidFileKind::Stack => pid::generate_stack(pid),
+                PidFileKind::Wchan => pid::generate_wchan(pid),
+                PidFileKind::Syscall => pid::generate_syscall(pid),
+                PidFileKind::Statm => pid::generate_statm(pid),
                 // Symlinks handled by get_link_target()
-                PidFileKind::Exe | PidFileKind::Cwd => Vec::new(),
+                PidFileKind::Exe | PidFileKind::Cwd | PidFileKind::Root => Vec::new(),
             };
             self.cached_size.store(content.len() as u64, Ordering::Relaxed);
             return content;
@@ -480,6 +507,7 @@ impl ProcFSNode {
             return match kind {
                 PidFileKind::Exe => pid::generate_exe_link(pid),
                 PidFileKind::Cwd => pid::generate_cwd_link(pid),
+                PidFileKind::Root => pid::generate_root_link(pid),
                 _ => Vec::new(),
             };
         }
@@ -556,13 +584,6 @@ impl ProcFSNode {
     }
 }
 
-// SAFETY: ProcFSNode's mutable fields (children, data) are protected by Spinlocks;
-// name is a &'static str and other fields are atomic or read-only after creation.
-unsafe impl Send for ProcFSNode {}
-// SAFETY: all shared mutable state is protected by internal Spinlocks;
-// no data races are possible across threads/CPUs.
-unsafe impl Sync for ProcFSNode {}
-
 /// ProcFS superblock
 pub struct ProcFSSuperBlock {
     /// Base superblock
@@ -624,8 +645,13 @@ self.create_dynamic_file("cgroups", || {
         self.create_dynamic_file("mountinfo", mounts::generate_mountinfo);
         self.create_dynamic_file("interrupts", interrupts::generate);
         // Cached-read cost anatomy (rux:filerd (retired dfx=filerd) probe; counters are inert
-        // unless the switch armed them).
-        self.create_dynamic_file("filerd", crate::dfx::filerd::generate);
+        // unless the switch armed them). X2 (debug-alignment EXTRA): the
+        // ONE Rux-only procfs node, registered only under its
+        // enable_debug_filerd config key — a release kernel exposes zero
+        // Rux-only proc nodes.
+        if crate::config::DEBUG_FILERD {
+            self.create_dynamic_file("filerd", crate::debug::filerd::generate);
+        }
         // Per-CPU time accounting + system counters (Linux layout).
         self.create_dynamic_file("stat", stat::generate);
         // The kernel symbol table (Linux layout).
@@ -639,6 +665,9 @@ self.create_dynamic_file("cgroups", || {
         // Memory statistics (Linux layout).
         self.create_dynamic_file("vmstat", vmstat::generate);
         self.create_dynamic_file("buddyinfo", vmstat::generate_buddyinfo);
+        // /proc/zoneinfo — per-zone watermarks/pages/stat rows from the
+        // buddy accounting (mm/vmstat.c zoneinfo_show_print shape).
+        self.create_dynamic_file("zoneinfo", vmstat::generate_zoneinfo);
         // /proc/slabinfo and /proc/vmallocinfo (launcher-errno lane):
         // standard Linux root-owned debug files — OH init chmods/chowns
         // both at boot and the chmod SUCCEEDS on the reference (the
@@ -880,6 +909,94 @@ self.create_dynamic_file("cgroups", || {
             sysctl::write_sched_schedstats,
             self.alloc_ino(),
         )));
+        // kptr_restrict — kernel-address visibility (kallsyms masking;
+        // the reference's default 0 = unrestricted).
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"kptr_restrict".to_vec(),
+            sysctl::generate_kptr_restrict,
+            sysctl::write_kptr_restrict,
+            self.alloc_ino(),
+        )));
+        // dmesg_restrict — unprivileged kernel-log read gate (default 0).
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"dmesg_restrict".to_vec(),
+            sysctl::generate_dmesg_restrict,
+            sysctl::write_dmesg_restrict,
+            self.alloc_ino(),
+        )));
+        // sysrq — the SysRq mask (default 1 = all enabled, the mainline
+        // default).
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"sysrq".to_vec(),
+            sysctl::generate_sysrq,
+            sysctl::write_sysrq,
+            self.alloc_ino(),
+        )));
+        // Watchdog / hung-task knobs (reference names; defaults preserve
+        // the pre-knob behavior: 120s hung task, softlockup at 10s).
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"hung_task_timeout_secs".to_vec(),
+            sysctl::generate_hung_task_timeout_secs,
+            sysctl::write_hung_task_timeout_secs,
+            self.alloc_ino(),
+        )));
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"hung_task_panic".to_vec(),
+            sysctl::generate_hung_task_panic,
+            sysctl::write_hung_task_panic,
+            self.alloc_ino(),
+        )));
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"hung_task_warnings".to_vec(),
+            sysctl::generate_hung_task_warnings,
+            sysctl::write_hung_task_warnings,
+            self.alloc_ino(),
+        )));
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"softlockup_panic".to_vec(),
+            sysctl::generate_softlockup_panic,
+            sysctl::write_softlockup_panic,
+            self.alloc_ino(),
+        )));
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"watchdog".to_vec(),
+            sysctl::generate_watchdog,
+            sysctl::write_watchdog,
+            self.alloc_ino(),
+        )));
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"watchdog_thresh".to_vec(),
+            sysctl::generate_watchdog_thresh,
+            sysctl::write_watchdog_thresh,
+            self.alloc_ino(),
+        )));
+        // nmi_watchdog — the NMI hard-lockup detector switch (x86_64;
+        // reference name/default. Reads 0 on arches without an NMI
+        // delivery path).
+        kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+            b"nmi_watchdog".to_vec(),
+            sysctl::generate_nmi_watchdog,
+            sysctl::write_nmi_watchdog,
+            self.alloc_ino(),
+        )));
+        // eBPF knobs — reference names, registered ONLY when eBPF is
+        // built in (enable_bpf): a kernel without CONFIG_BPF carries
+        // neither /proc/sys/kernel/bpf_stats_enabled nor
+        // /proc/sys/kernel/unprivileged_bpf_disabled, and neither do we.
+        if crate::config::ENABLE_BPF {
+            kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+                b"bpf_stats_enabled".to_vec(),
+                sysctl::generate_bpf_stats_enabled,
+                sysctl::write_bpf_stats_enabled,
+                self.alloc_ino(),
+            )));
+            kernel.add_child(Arc::new(ProcFSNode::new_sysctl_file(
+                b"unprivileged_bpf_disabled".to_vec(),
+                sysctl::generate_unprivileged_bpf_disabled,
+                sysctl::write_unprivileged_bpf_disabled,
+                self.alloc_ino(),
+            )));
+        }
         // Highest supported capability number (read by libcap-ng init()).
         kernel.add_child(Arc::new(ProcFSNode::new_dynamic_file(
             b"cap_last_cap".to_vec(),
@@ -1222,7 +1339,7 @@ static GLOBAL_PROC_MOUNT: core::sync::atomic::AtomicPtr<VfsMount> =
 /// ProcFS mount function
 // SAFETY: _fs_context is a valid FsContext reference from the VFS mount call;
 // ProcFSSuperBlock is a simple wrapper with no unsafe invariants.
-unsafe extern "C" fn procfs_mount(_fs_context: &crate::fs::superblock::FsContext<'_>) -> Result<*mut SuperBlock, i32> {
+fn procfs_mount(_fs_context: &crate::fs::superblock::FsContext<'_>) -> Result<*mut SuperBlock, i32> {
     let procfs_sb = alloc::boxed::Box::new(ProcFSSuperBlock::new());
     let procfs_sb_ptr = alloc::boxed::Box::into_raw(procfs_sb) as *mut SuperBlock;
     Ok(procfs_sb_ptr)
@@ -1231,20 +1348,16 @@ unsafe extern "C" fn procfs_mount(_fs_context: &crate::fs::superblock::FsContext
 /// ProcFS unmount function
 // SAFETY: sb is a valid SuperBlock pointer from a previous procfs_mount call;
 // Box::from_raw reclaims the ProcFSSuperBlock created during mount.
-unsafe extern "C" fn procfs_kill_sb(sb: *mut SuperBlock) {
+fn procfs_kill_sb(sb: *mut SuperBlock) {
     if !sb.is_null() {
-        let _ = alloc::boxed::Box::from_raw(sb as *mut ProcFSSuperBlock);
+        // SAFETY: the Box the mount callback stored (unmount path).
+        let _ = crate::fs::edges::box_take(sb as *mut ProcFSSuperBlock);
     }
 }
 
 /// Get ProcFS superblock
 pub fn get_procfs_sb() -> Option<&'static ProcFSSuperBlock> {
-    let ptr = GLOBAL_PROCFS_SB.load(Ordering::Acquire);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { &*ptr })
-    }
+    crate::fs::edges::static_ref(GLOBAL_PROCFS_SB.load(Ordering::Acquire))
 }
 
 /// Rewind-regeneration hook for the procfs MOUNT TABLES served through
@@ -1280,22 +1393,6 @@ pub fn mount_table_regen(path: &str) -> Option<fn() -> Vec<u8>> {
 /// Read file from /proc
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
     use crate::process::current_pid;
-    // 24.04 bring-up hunt probe (NOBLEDBG): "which /proc reads does pid 1
-    // make?" — printed ~1.1k lines on a ub2404 boot (every cgroup/
-    // self//mountinfo read systemd does), flooding the serial console.
-    // Retired: the probe lives behind the existing OH hunt-print master
-    // gate (rux:ohhunt (retired dfx=ohhunt)) and is budgeted, so an ordinary boot is silent
-    // while a hunt can still arm it.
-    if crate::dfx::switches::oh_hunt_prints_on()
-        && (path.contains("cgroup") || path.contains("self/") || path.contains("mountinfo"))
-        && current_pid() == 1
-    {
-        static NOBLEDBG_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if NOBLEDBG_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 256 {
-            crate::pr_warn!("NOBLEDBG free read_file({}) called", path);
-        }
-    }
 
     // (perf-syscall lane) prefix gate before the components Vec — this
     // runs on EVERY non-O_DIRECTORY openat (sys_openat's procfs
@@ -1333,6 +1430,9 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
                 "cgroup" => Some(pid::generate_cgroup(pid)),
                 "mounts" => Some(mounts::generate()),
                 "mountinfo" => Some(mounts::generate_mountinfo()),
+                "stack" => Some(pid::generate_stack(pid)),
+                "wchan" => Some(pid::generate_wchan(pid)),
+                "syscall" => Some(pid::generate_syscall(pid)),
                 _ => None,
             };
         }
@@ -1388,6 +1488,9 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
                 "comm" => Some(pid::generate_comm(pid)),
                 "cgroup" => Some(pid::generate_cgroup(pid)),
                 "mounts" => Some(mounts::generate()),
+                "stack" => Some(pid::generate_stack(pid)),
+                "wchan" => Some(pid::generate_wchan(pid)),
+                "syscall" => Some(pid::generate_syscall(pid)),
                 _ => None,
             };
         }
@@ -1457,11 +1560,10 @@ pub fn init_procfs() -> Result<(), i32> {
     let procfs_sb = alloc::boxed::Box::new(ProcFSSuperBlock::new());
     let procfs_sb_ptr = alloc::boxed::Box::into_raw(procfs_sb) as *mut ProcFSSuperBlock;
 
-    // 3. Initialize default files
-    // SAFETY: pointer is valid and within bounds; access was validated before this unsafe block was reached.
-    unsafe {
-        (*procfs_sb_ptr).init_default_files();
-    }
+    // 3. Initialize default files (the box is alive in hand; the raw
+    // word below is only its address).
+    let sb_ref = crate::fs::edges::static_ref_unchecked(procfs_sb_ptr);
+    sb_ref.init_default_files();
 
     // 4. Store global pointer
     GLOBAL_PROCFS_SB.store(procfs_sb_ptr, Ordering::Release);
@@ -1478,9 +1580,8 @@ pub fn mount_procfs() -> Result<(), i32> {
     };
 
     // Try to create /proc directory in RootFS (ignore error if already exists)
-    // SAFETY: pointer is valid and within bounds; access was validated before this unsafe block was reached.
-    unsafe {
-        let _ = (*rootfs_sb).create_dir("/proc", 0o755);
+    if let Some(sb) = crate::fs::rootfs::get_rootfs_sb_ref() {
+        let _ = sb.create_dir("/proc", 0o755);
     }
 
     // Create mount point
@@ -1507,7 +1608,7 @@ pub fn mount_procfs() -> Result<(), i32> {
 
 /// ProcFS inode lookup operation
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
+fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     // PID directory parent: looking up files inside /proc/[pid]/
     if dir.private_data.is_none() && pid::is_valid_pid(dir.ino) {
         let pid_val = dir.ino;
@@ -1528,6 +1629,11 @@ unsafe fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
             b"cgroup" => PidFileKind::Cgroup,
             b"mounts" => PidFileKind::Mounts,
             b"mountinfo" => PidFileKind::Mountinfo,
+            b"stack" => PidFileKind::Stack,
+            b"wchan" => PidFileKind::Wchan,
+            b"syscall" => PidFileKind::Syscall,
+            b"statm" => PidFileKind::Statm,
+            b"root" => PidFileKind::Root,
             _ => {
                 // /proc/[pid]/fd — the fd subdirectory (review 5.7: used to
                 // exist only behind a syscall-layer string special case, so
@@ -1614,8 +1720,7 @@ unsafe fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
         return Err(errno::Errno::NoSuchFileOrDirectory);
     }
 
-    let node_ptr = dir.private_data.ok_or(errno::Errno::NotADirectory)?;
-    let node = &*(node_ptr as *const ProcFSNode);
+    let node = crate::fs::edges::privdata_ref::<ProcFSNode>(dir).ok_or(errno::Errno::NotADirectory)?;
 
     if !node.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -1624,9 +1729,11 @@ unsafe fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     // Check for PID directory
     if pid::is_pid_dir(name) {
         if let Some(pid_val) = pid::parse_pid(name) {
-            // PID directories are dynamic - check if process exists
-            use crate::process::{current_pid, find_task_by_pid};
-            if current_pid() as u64 == pid_val || find_task_by_pid(pid_val as u32).is_some() {
+            // PID directories are dynamic: the name must be a live
+            // thread-group leader (proc_pid_lookup resolves PIDTYPE_TGID;
+            // a non-leader tid has no /proc/<tid> — its files are under
+            // /proc/[tgid]/task/<tid>).
+            if pid_val <= u32::MAX as u64 && pid::is_thread_group_leader(pid_val as u32) {
                 return Ok(pid_val);  // Use PID as inode number
             }
         }
@@ -1641,7 +1748,7 @@ unsafe fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 
 /// ProcFS getattr operation
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
+fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     // Distinct st_dev for procfs: fallback only — the central stat exits
     // overwrite this with the instance's anonymous device
     // (inode::stat_dev_user, Linux get_anon_bdev semantics), so procfs
@@ -1671,10 +1778,23 @@ unsafe fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     }
 
     // Synthetic fd-link symlink (/proc/[pid]/fd/N): stat as a symlink.
+    // The ns/attr/task offsets sit inside the fd-link numeric range
+    // (300..1324); they must not be taken for a descriptor link — the
+    // test used to shadow the task/attr-directory and ns-link branches
+    // below, so `stat /proc/<pid>/task` answered a symlink.
     if inode.private_data.is_none() {
         let pid_val = inode.ino / 10000;
         let rem = inode.ino % 10000;
-        if pid::is_valid_pid(pid_val) && rem >= FD_LINK_INO_OFF && rem < FD_LINK_INO_OFF + 1024 {
+        let other_special = rem == NS_DIR_INO_OFF
+            || (rem >= NS_LINK_INO_OFF && rem < NS_LINK_INO_OFF + 6)
+            || rem == ATTR_DIR_INO_OFF
+            || (rem >= ATTR_FILE_INO_OFF && rem < ATTR_FILE_INO_OFF + 6)
+            || rem == TASK_DIR_INO_OFF;
+        if !other_special
+            && pid::is_valid_pid(pid_val)
+            && rem >= FD_LINK_INO_OFF
+            && rem < FD_LINK_INO_OFF + 1024
+        {
             let target = pid::generate_fd_link(pid_val, (rem - FD_LINK_INO_OFF) as u32);
             stat.st_ino = inode.ino;
             stat.st_mode = InodeMode::S_IFLNK | 0o777;
@@ -1718,8 +1838,7 @@ unsafe fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
 
     // /proc/[pid]/attr label files: owned by the target task (see the
     // matching iget branch).
-    if let Some(node_ptr) = inode.private_data {
-        let node = &*(node_ptr as *const ProcFSNode);
+    if let Some(node) = crate::fs::edges::privdata_ref::<ProcFSNode>(inode) {
         if matches!(
             node.pid_file_kind,
             Some(
@@ -1737,9 +1856,8 @@ unsafe fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
                     crate::process::find_task_by_pid(pid as u32)
                 };
                 if let Some(t) = target {
-                    // SAFETY: task pointer is valid.
-                    let uid = unsafe { (*t).cred().uid };
-                    stat.st_uid = uid;
+                    // find_task_by_pid returns a typed reference.
+                    stat.st_uid = t.cred().uid;
                 }
             }
         }
@@ -1747,6 +1865,26 @@ unsafe fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
 
     // /proc/[pid]/task directory: plain synthetic directory.
     if inode.private_data.is_none() && is_task_dir(inode.ino) {
+        stat.st_ino = inode.ino;
+        stat.st_mode = InodeMode::S_IFDIR | 0o555;
+        stat.st_size = 0;
+        stat.st_nlink = 2;
+        stat.st_uid = 0;
+        stat.st_gid = 0;
+        stat.st_rdev = 0;
+        stat.st_blksize = 4096;
+        stat.st_blocks = 0;
+        stat.st_atime = 0;
+        stat.st_atime_nsec = 0;
+        stat.st_mtime = 0;
+        stat.st_mtime_nsec = 0;
+        stat.st_ctime = 0;
+        stat.st_ctime_nsec = 0;
+        return 0;
+    }
+
+    // /proc/[pid]/fdinfo directory: plain synthetic directory.
+    if inode.private_data.is_none() && is_fdinfo_dir(inode.ino) {
         stat.st_ino = inode.ino;
         stat.st_mode = InodeMode::S_IFDIR | 0o555;
         stat.st_size = 0;
@@ -1785,11 +1923,10 @@ unsafe fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
         return 0;
     }
 
-    let node_ptr = match inode.private_data {
-        Some(ptr) => ptr,
-        None => return errno::Errno::NoSuchFileOrDirectory.as_neg_i32(),
-    };
-    let node = &*(node_ptr as *const ProcFSNode);
+    let node = match crate::fs::edges::privdata_ref::<ProcFSNode>(inode) {
+            Some(v) => v,
+            None => return errno::Errno::NoSuchFileOrDirectory.as_neg_i32(),
+        };
 
     stat.st_ino = node.ino;
     stat.st_mode = if node.is_dir() {
@@ -1847,7 +1984,7 @@ unsafe fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
 
 /// ProcFS readlink operation
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn procfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
+fn procfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
     // Synthetic fd-link inodes carry no ProcFSNode; the (pid, fd) pair is
     // encoded in the ino (see procfs_iget). Review 5.7: /proc/self/fd/N
     // used to resolve only through the syscall-layer string shortcut.
@@ -1877,11 +2014,10 @@ unsafe fn procfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
         return errno::Errno::InvalidArgument.as_neg_i32() as isize;
     }
 
-    let node_ptr = match inode.private_data {
-        Some(ptr) => ptr,
-        None => return errno::Errno::InvalidArgument.as_neg_i32() as isize,
-    };
-    let node = &*(node_ptr as *const ProcFSNode);
+    let node = match crate::fs::edges::privdata_ref::<ProcFSNode>(inode) {
+            Some(v) => v,
+            None => return errno::Errno::InvalidArgument.as_neg_i32() as isize,
+        };
 
     if !node.is_symlink() {
         return errno::Errno::InvalidArgument.as_neg_i32() as isize;
@@ -1895,7 +2031,7 @@ unsafe fn procfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
 
 /// ProcFS iget: instantiate a VFS Inode from (parent_inode, name, child_ino).
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
+fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
     // PID directory parent: creating inode for files inside /proc/[pid]/
     if parent.private_data.is_none() && pid::is_valid_pid(parent.ino) {
         let pid_val = parent.ino;
@@ -1914,6 +2050,11 @@ unsafe fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode
             b"comm" => PidFileKind::Comm,
             b"cgroup" => PidFileKind::Cgroup,
             b"mountinfo" => PidFileKind::Mountinfo,
+            b"stack" => PidFileKind::Stack,
+            b"wchan" => PidFileKind::Wchan,
+            b"syscall" => PidFileKind::Syscall,
+            b"statm" => PidFileKind::Statm,
+            b"root" => PidFileKind::Root,
             _ => {
                 // /proc/[pid]/fd directory (review 5.7): a synthetic
                 // directory whose readdir lists the target's open fds —
@@ -1989,7 +2130,7 @@ unsafe fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode
             }
         };
 
-        let is_symlink = matches!(kind, PidFileKind::Exe | PidFileKind::Cwd);
+        let is_symlink = matches!(kind, PidFileKind::Exe | PidFileKind::Cwd | PidFileKind::Root);
         let mode = if is_symlink {
             InodeMode::new(InodeMode::S_IFLNK | 0o777)
         } else if kind == PidFileKind::OomScoreAdj {
@@ -2094,8 +2235,8 @@ unsafe fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode
             crate::process::find_task_by_pid((parent.ino / 10000) as u32)
         };
         if let Some(t) = target {
-            // SAFETY: find_task_by_pid/current_task return a valid task.
-            let uid = unsafe { (*t).cred().uid };
+            // find_task_by_pid returns a typed reference.
+            let uid = t.cred().uid;
             inode.uid.store(uid, core::sync::atomic::Ordering::Release);
         }
         return Ok(Arc::new(inode));
@@ -2135,8 +2276,7 @@ unsafe fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode
         return Ok(Arc::new(inode));
     }
 
-    let node_ptr = parent.private_data.ok_or(errno::Errno::NotADirectory)?;
-    let parent_node = &*(node_ptr as *const ProcFSNode);
+    let parent_node = crate::fs::edges::privdata_ref::<ProcFSNode>(parent).ok_or(errno::Errno::NotADirectory)?;
 
     // Check for PID directory
     if pid::is_pid_dir(name) {
@@ -2186,24 +2326,21 @@ pub struct ProcfsFileContent {
 
 /// ProcFS file read operation
 fn procfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
-    // SAFETY: pointer is valid and within bounds; access was validated before this unsafe block was reached.
-    unsafe {
-        let data_opt = &*file.private_data.get();
-        if let Some(content_ptr) = *data_opt {
-            let content = &*(content_ptr as *const ProcfsFileContent);
-            let offset = file.get_pos() as usize;
-            let available = content.data.len().saturating_sub(offset);
-            let to_read = buf.len().min(available);
-            if to_read > 0 {
-                buf[..to_read].copy_from_slice(&content.data[offset..offset + to_read]);
-                file.set_pos((offset + to_read) as u64);
-                to_read as isize
-            } else {
-                0
-            }
+    // The content box is this description's private data
+    // (INV-FS-FILEPRIV-1, the framework edge).
+    if let Some(content) = crate::fs::edges::file_privdata_ref::<ProcfsFileContent>(file) {
+        let offset = file.get_pos() as usize;
+        let available = content.data.len().saturating_sub(offset);
+        let to_read = buf.len().min(available);
+        if to_read > 0 {
+            buf[..to_read].copy_from_slice(&content.data[offset..offset + to_read]);
+            file.set_pos((offset + to_read) as u64);
+            to_read as isize
         } else {
-            -9  // EBADF
+            0
         }
+    } else {
+        -9 // EBADF
     }
 }
 
@@ -2211,18 +2348,16 @@ fn procfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
 /// /proc/[pid]/oom_score_adj. Everything else stays EINVAL — procfs has no
 /// other writable nodes.
 fn procfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
-    // SAFETY: inode is written once at open time; read-only access here.
-    let inode_opt = unsafe { (*file.inode.get()).clone() };
-    let inode = match inode_opt {
+    // The inode cell is write-once at open (File::get_inode discipline);
+    // the node rides inode.private_data (INV-FS-PRIVDATA-1).
+    let inode = match file.get_inode().cloned() {
         Some(i) => i,
         None => return -22, // EINVAL
     };
-    // procfs file inodes carry a ProcFSNode pointer in private_data.
-    let node_ptr = match inode.private_data {
-        Some(p) => p,
+    let node = match crate::fs::edges::privdata_ref::<ProcFSNode>(&inode) {
+        Some(n) => n,
         None => return -22,
     };
-    let node = unsafe { &*(node_ptr as *const ProcFSNode) };
 
     // /proc/[pid]/oom_score_adj: store the adjustment on the task (Linux
     // semantics: decimal i32 in [-1000, 1000]; out-of-range/undecodable is
@@ -2291,6 +2426,17 @@ fn procfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
 
     match node.sysctl_write {
         Some(write_fn) => {
+            // Whitespace-only payload: the guest shell's `echo N > file`
+            // stdio writes the value and the trailing "\n" as SEPARATE
+            // write() calls, so the second write arrives alone. Same rule
+            // as OomScoreAdj above and sysrq write_trigger: it is this
+            // guest's stdio behavior, not an intent to store a value —
+            // accept it as a no-op. (Drill repro: every `echo N >
+            // /proc/sys/...` returned EINVAL even though the value had
+            // already applied — echo surfaced the failed newline write.)
+            if buf.iter().all(|b| matches!(b, b' ' | b'\t' | b'\n')) {
+                return buf.len() as isize;
+            }
             let ret = write_fn(buf);
             if ret != 0 {
                 ret as isize
@@ -2304,11 +2450,11 @@ fn procfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
 
 /// ProcFS file lseek operation
 fn procfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize {
-    // SAFETY: pointer is valid and within bounds; access was validated before this unsafe block was reached.
-    unsafe {
-        let data_opt = &*file.private_data.get();
-        if let Some(content_ptr) = *data_opt {
-            let content = &mut *(content_ptr as *mut ProcfsFileContent);
+    // The content box is this description's private data
+    // (INV-FS-FILEPRIV-1, mut twin: lseek and read on one description
+    // are serialized the same way the pre-edge direct store was).
+    if let Some(content) = crate::fs::edges::file_privdata_ref_mut::<ProcfsFileContent>(file) {
+        {
             let file_size = content.data.len() as isize;
             let new_offset = match whence {
                 0 => offset,
@@ -2335,9 +2481,8 @@ fn procfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isiz
             // readers do not rewind-and-expect-change).
             if new_offset == 0 {
                 let mut kind = None;
-                if let Some(inode) = (*file.inode.get()).as_ref() {
-                    if let Some(node_ptr) = inode.private_data {
-                        let node = &*(node_ptr as *const ProcFSNode);
+                if let Some(inode) = file.get_inode() {
+                    if let Some(node) = crate::fs::edges::privdata_ref::<ProcFSNode>(inode) {
                         kind = node.pid_file_kind;
                     }
                 }
@@ -2351,24 +2496,18 @@ fn procfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isiz
             }
             file.set_pos(new_offset as u64);
             new_offset
-        } else {
-            -9
         }
+    } else {
+        -9
     }
 }
 
 /// ProcFS file close operation
 fn procfs_file_close(file: &crate::fs::File) -> i32 {
-    // SAFETY: pointer is valid and within bounds; access was validated before this unsafe block was reached.
-    unsafe {
-        let data_opt = &*file.private_data.get();
-        if let Some(content_ptr) = *data_opt {
-            // Null out pointer first to prevent use-after-free by concurrent readers
-            *file.private_data.get() = None;
-            let _ = alloc::boxed::Box::from_raw(content_ptr as *mut ProcfsFileContent);
-        }
-        0
-    }
+    // The take empties the cell first (no use-after-free window); the
+    // Box reclaim rides the framework edge (INV-FS-FILEPRIV-1).
+    drop(crate::fs::edges::file_privdata_take::<ProcfsFileContent>(file));
+    0
 }
 
 /// ProcFS setattr: ATTR_SIZE is a no-op (O_TRUNC on `echo x > file` must
@@ -2378,16 +2517,15 @@ fn procfs_file_close(file: &crate::fs::File) -> i32 {
 /// /proc/net/fib_trie at boot; the old EPERM was an ours-only error row
 /// in the why-slow boot error-stream diff). Content stays kernel-owned.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn procfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
+fn procfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
     use crate::fs::inode::setattr_attr;
     if attr == setattr_attr::ATTR_SIZE {
         return 0;
     }
-    let node_ptr = match inode.private_data {
-        Some(ptr) => ptr,
-        None => return errno::Errno::OperationNotPermitted.as_neg_i32(),
-    };
-    let node = &*(node_ptr as *const ProcFSNode);
+    let node = match crate::fs::edges::privdata_ref::<ProcFSNode>(inode) {
+            Some(v) => v,
+            None => return errno::Errno::OperationNotPermitted.as_neg_i32(),
+        };
     match attr {
         setattr_attr::ATTR_MODE => {
             node.mode_ovr.store((arg1 as u32) & 0o7777, Ordering::Relaxed);
@@ -2422,7 +2560,7 @@ unsafe fn procfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 
 /// EPERM for poll-less files, so without this op the monitor's kernel
 /// source never armed.
 fn procfs_file_poll(_file: &crate::fs::File, events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     let mut r = 0u16;
     if events & POLLIN != 0 {
         r |= POLLIN | POLLRDNORM;
@@ -2466,7 +2604,7 @@ pub static PROC_PIDDIR_OPS: crate::fs::FileOps = crate::fs::FileOps::builder()
 
 /// ProcFS get_file_ops: return ops based on inode type
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn procfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
+fn procfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
     if inode.mode.is_regular_file() {
         // /proc/kmsg is a BLOCKING STREAM, not a snapshot dynamic file:
         // hilogd.rd_kmsg read-EOF-looped at 60-92K/s on the snapshot
@@ -2474,9 +2612,7 @@ unsafe fn procfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file:
         // — the node is created with create_dynamic_file("kmsg",
         // printk::generate_kmsg); procfs_open applies the matching
         // special case (single-reader gate, no snapshot Box).
-        let node = inode
-            .private_data
-            .map(|p| &*(p as *const ProcFSNode));
+        let node = crate::fs::edges::privdata_ref::<ProcFSNode>(inode);
         if let Some(node) = node {
             if node.content_generator == Some(crate::printk::generate_kmsg) {
                 return Some(&crate::printk::PROC_KMSG_OPS);
@@ -2501,7 +2637,7 @@ unsafe fn procfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file:
 
 /// ProcFS open: pre-read content for regular files
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn procfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
+fn procfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
     if !inode.mode.is_regular_file() {
         // /proc/<pid> directories: attach the pinned pidfd identity at
         // open (instance-checked; a later pid reuse under the same pid
@@ -2518,11 +2654,10 @@ unsafe fn procfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
         }
         return 0;
     }
-    let node_ptr = match inode.private_data {
-        Some(ptr) => ptr,
-        None => return 0,
-    };
-    let node = &*(node_ptr as *const ProcFSNode);
+    let node = match crate::fs::edges::privdata_ref::<ProcFSNode>(inode) {
+            Some(v) => v,
+            None => return 0,
+        };
 
     // /proc/sysrq-trigger: a write-only node (mode 0200) — an
     // open for read is refused, as on the live host.
@@ -2558,7 +2693,7 @@ unsafe fn procfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
 
 /// Generate directory entries for a /proc/[pid]/ directory
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn generate_pid_dir_entries(pid: u64) -> alloc::vec::Vec<crate::fs::inode::VfsDirEntry> {
+fn generate_pid_dir_entries(pid: u64) -> alloc::vec::Vec<crate::fs::inode::VfsDirEntry> {
     use crate::fs::inode::file_type;
 
     let mut entries = alloc::vec::Vec::new();
@@ -2589,12 +2724,18 @@ unsafe fn generate_pid_dir_entries(pid: u64) -> alloc::vec::Vec<crate::fs::inode
         (b"cgroup", file_type::DT_REG),
         (b"exe", file_type::DT_LNK),
         (b"cwd", file_type::DT_LNK),
+        (b"root", file_type::DT_LNK),
+        (b"statm", file_type::DT_REG),
+        (b"smaps", file_type::DT_REG),
+        (b"syscall", file_type::DT_REG),
         (b"fd", file_type::DT_DIR),
         (b"fdinfo", file_type::DT_DIR),
         (b"ns", file_type::DT_DIR),
         (b"attr", file_type::DT_DIR),
         (b"oom_score", file_type::DT_REG),
         (b"oom_score_adj", file_type::DT_REG),
+        (b"stack", file_type::DT_REG),
+        (b"wchan", file_type::DT_REG),
     ];
 
     for (name, ft) in files.iter() {
@@ -2610,7 +2751,7 @@ unsafe fn generate_pid_dir_entries(pid: u64) -> alloc::vec::Vec<crate::fs::inode
 
 /// ProcFS readdir: list directory entries
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn procfs_readdir(inode: &Inode) -> Option<alloc::vec::Vec<crate::fs::inode::VfsDirEntry>> {
+fn procfs_readdir(inode: &Inode) -> Option<alloc::vec::Vec<crate::fs::inode::VfsDirEntry>> {
     use crate::fs::inode::file_type;
 
     // PID directory: private_data is None, inode.ino stores the PID
@@ -2628,8 +2769,7 @@ unsafe fn procfs_readdir(inode: &Inode) -> Option<alloc::vec::Vec<crate::fs::ino
         use crate::fs::inode::file_type;
         let pid_val = (inode.ino / 10000) as u32;
         let mut tids: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-        crate::process::pid_hash::pid_hash_for_each_task(|t| unsafe {
-            let t = &*t;
+        crate::process::pid_hash::pid_hash_for_each_task(|t| {
             if t.tgid() == pid_val {
                 tids.push(t.pid() as u64);
             }
@@ -2686,8 +2826,7 @@ unsafe fn procfs_readdir(inode: &Inode) -> Option<alloc::vec::Vec<crate::fs::ino
         return Some(entries);
     }
 
-    let node_ptr = inode.private_data?;
-    let node = &*(node_ptr as *const ProcFSNode);
+    let node = crate::fs::edges::privdata_ref::<ProcFSNode>(inode)?;
     if !node.is_dir() {
         return None;
     }
@@ -2706,22 +2845,30 @@ unsafe fn procfs_readdir(inode: &Inode) -> Option<alloc::vec::Vec<crate::fs::ino
         });
     }
 
-    // For procfs root (ino == 1), also list all active PID directories.
+    // For procfs root (ino == 1), also list the PID directories.
     if inode.ino == 1 {
-        use crate::process::pid_hash;
-        for pid in pid_hash::pid_hash_collect_all() {
-            // Linux-exact /proc root listing: pid 0 (the per-CPU idle
-            // tasks / swapper) NEVER appears — Linux keeps idle tasks out
-            // of the PID allocator, so no dirent is generated for them.
-            // Rux pre-creates MAX_CPUS idle Tasks and hash-inserts them
-            // all with pid 0 (sched::init), which used to surface one
-            // "0" entry per pre-created idle task here — four on every
-            // boot, regardless of the online CPU count. /proc/0 LOOKUP
-            // already refused them (pid::is_valid_pid); readdir now
-            // matches that.
-            if pid == 0 {
-                continue;
+        // Linux-exact /proc root listing: thread-group leaders only
+        // (proc_pid_readdir walks next_tgid; a process's threads live
+        // under /proc/[pid]/task). pid 0 (the per-CPU idle tasks /
+        // swapper) NEVER appears — Linux keeps idle tasks out of the PID
+        // allocator, so no dirent is generated for them. Rux pre-creates
+        // MAX_CPUS idle Tasks and hash-inserts them all with pid 0
+        // (sched::init), which used to surface one "0" entry per
+        // pre-created idle task here — four on every boot, regardless of
+        // the online CPU count. /proc/0 LOOKUP already refused them
+        // (pid::is_valid_pid); readdir now matches that.
+        //
+        // Raw tids are collected under the bucket locks and formatted
+        // after the walk (the same shape as the /proc/[pid]/task branch
+        // above: no allocation while holding the bucket spinlocks).
+        let mut tgids: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        crate::process::pid_hash::pid_hash_for_each_task(|t| {
+            if t.pid() != 0 && t.pid() == t.tgid() {
+                tgids.push(t.pid());
             }
+        });
+        tgids.sort_unstable();
+        for pid in tgids {
             entries.push(crate::fs::inode::VfsDirEntry {
                 ino: pid as u64,
                 name: alloc::format!("{}", pid).into_bytes(),
@@ -2764,7 +2911,7 @@ pub static PROCFS_INODE_OPS: INodeOps = INodeOps {
 
 /// Lookup inside the ns directory: "<kind>" → ns-link ino.
 /// SAFETY: VFS callback contract; private_data stores the PID.
-unsafe fn procfs_ns_dir_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
+fn procfs_ns_dir_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     let pid_val = match dir.private_data {
         Some(p) => p as usize as u64,
         None => return Err(errno::Errno::NotADirectory),
@@ -2778,7 +2925,7 @@ unsafe fn procfs_ns_dir_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::E
 /// Instantiate the ns-link inode: a symlink whose (pid, kind) pair is
 /// encoded in the ino (readlink/getattr dispatch on that range).
 /// SAFETY: VFS callback contract.
-unsafe fn procfs_ns_dir_iget(
+fn procfs_ns_dir_iget(
     _parent: &Inode,
     _name: &[u8],
     ino: Ino,
@@ -2793,7 +2940,7 @@ unsafe fn procfs_ns_dir_iget(
 
 /// Readdir of the ns directory: ".", ".." and the six kind links.
 /// SAFETY: VFS callback contract; private_data stores the PID.
-unsafe fn procfs_ns_dir_readdir(
+fn procfs_ns_dir_readdir(
     inode: &Inode,
 ) -> Option<alloc::vec::Vec<crate::fs::inode::VfsDirEntry>> {
     use crate::fs::inode::file_type;
@@ -2821,7 +2968,7 @@ unsafe fn procfs_ns_dir_readdir(
 
 /// Getattr of the ns directory itself.
 /// SAFETY: VFS callback contract.
-unsafe fn procfs_ns_dir_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
+fn procfs_ns_dir_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     stat.st_ino = inode.ino;
     stat.st_mode = InodeMode::S_IFDIR | 0o555;
     stat.st_size = 0;
@@ -2844,7 +2991,7 @@ unsafe fn procfs_ns_dir_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i3
 /// PATH — with lookup: None the walk failed ENOTDIR and every
 /// socket-owning OH service child died at its socket chmod.
 /// SAFETY: VFS callback contract; private_data stores the PID.
-pub unsafe fn procfs_fd_dir_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
+pub fn procfs_fd_dir_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     let pid_val = match dir.private_data {
         Some(p) => p as usize as u64,
         None => return Err(errno::Errno::NotADirectory),
@@ -2877,7 +3024,7 @@ pub unsafe fn procfs_fd_dir_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errn
 /// Instantiate the fd magic-link inode (symlink; readlink handled by
 /// procfs_readlink's FD_LINK branch).
 /// SAFETY: VFS callback contract.
-pub unsafe fn procfs_fd_dir_iget(
+pub fn procfs_fd_dir_iget(
     _parent: &Inode,
     _name: &[u8],
     ino: Ino,
@@ -2937,8 +3084,9 @@ fn generate_vmallocinfo() -> alloc::vec::Vec<u8> {
 fn partitions_generate() -> alloc::vec::Vec<u8> {
     let mut out = alloc::string::String::from("major minor  #blocks  name\n\n");
     if let Some(disk) = crate::drivers::virtio::get_pci_gen_disk() {
-        // SAFETY: get_pci_gen_disk returns a valid GenDisk pointer.
-        let cap = unsafe { (*disk).capacity.load(core::sync::atomic::Ordering::Acquire) };
+        // get_pci_gen_disk returns the registration-published GenDisk
+        // reference (its own safe accessor shape).
+        let cap = disk.capacity.load(core::sync::atomic::Ordering::Acquire);
         out.push_str(&alloc::format!(
             " 254     0 {:>10} vda\n",
             cap / 2 // sectors -> KiB blocks

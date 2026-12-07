@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """LTP chunked scan driver for the Rux kernel (x86_64, KVM).
 
 The x86_64 mirror of scan.py (riscv64 TCG): same RES|name|rc|tail protocol,

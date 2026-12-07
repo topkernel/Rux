@@ -1,3 +1,8 @@
+#![forbid(unsafe_code)]
+//! MIT License
+//!
+//! Copyright (c) 2026 Fei Wang
+//!
 //! pidfd — file descriptors that name a process (reference pidfd_open /
 //! pidfd_send_signal / pidfd_getfd semantics).
 //!
@@ -24,6 +29,10 @@
 //! do_exit (`exit_notify_all_waiters`) is the same observable behavior —
 //! spurious wakes are handled by the poll round's readiness re-check.
 
+// (INV-PIDFD-PIN-1: the pidfd family — leader pins ride
+// pid_hash_lookup_pinned + the thread-ring linkage (group_leader_ptr
+// of a pinned task is ring-pinned); Drop/free release exactly the
+// pins taken; the data Box rides the file-cell close discipline.)
 // Kernel layer policy (docs/architecture/kernel-layers.md):
 // this module must stay Safe Rust except for the documented task-pin
 // accessors, which follow the same SAFETY contracts as the wake paths.
@@ -60,22 +69,20 @@ pub struct PidFdData {
 /// when the pid is absent.
 fn pin_leader(pid: u32) -> Option<*mut Task> {
     // SAFETY: pid_hash_lookup_pinned returns a pinned, valid Task.
-    let t = unsafe { crate::process::pid_hash::pid_hash_lookup_pinned(pid) };
+    let t =  crate::process::pid_hash::pid_hash_lookup_pinned(pid) ;
     if t.is_null() {
         return None;
     }
-    // SAFETY: t is pinned for the duration of this function.
-    let leader = unsafe { (*t).group_leader_ptr() };
+    // t is pinned for the duration of this function.
+    let leader = crate::process::edges::borrow_task(t).group_leader_ptr();
     if (leader as *const Task) != (t as *const Task) && !leader.is_null() {
         // Pin the leader too; drop the intermediate pin.
-        // SAFETY: group_leader_ptr() of a pinned task is in the same
+        // group_leader_ptr() of a pinned task is in the same
         // thread ring (kept alive by the ring linkage discipline).
-        unsafe {
-            (*leader)
-                .task_refcnt
-                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-            Task::task_put(t);
-        }
+        crate::process::edges::borrow_task(leader)
+            .task_refcnt
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Task::task_put(t);
     }
     Some(leader)
 }
@@ -94,7 +101,7 @@ pub fn free_pidfd_data(data: *mut PidFdData) {
     }
     // SAFETY: the box was created by make_pidfd_data and is owned by the
     // caller (the file's private_data slot, single-owner).
-    let boxed = unsafe { alloc::boxed::Box::from_raw(data) };
+    let boxed = crate::fs::edges::box_take(data);
     Task::task_put(boxed.task);
 }
 
@@ -106,13 +113,18 @@ pub fn attach(file: &crate::fs::File, data: alloc::boxed::Box<PidFdData>) {
 }
 
 /// Resolve a file's pidfd identity, if it has one.
-///
-/// SAFETY: `data` returned here is valid while the file holds it.
-pub unsafe fn data_of(file: &crate::fs::File) -> Option<&'static PidFdData> {
-    let p = (*file.private_data.get())?;
-    // SAFETY: the pointer came from Box::into_raw(PidFdData) in attach()
-    // and stays owned by the file for its lifetime.
-    Some(&*(p as *const PidFdData))
+/// The FILEPRIV-1 edge twin: the pointer came from Box::into_raw
+/// (PidFdData) in attach() and stays owned by the file for its
+/// lifetime — the boxed-private-data lifetime claim the edge carries.
+pub fn data_of(file: &crate::fs::File) -> Option<&'static PidFdData> {
+    // INV-FS-FILEPRIV-1 (write-once cell, install at attach);
+    // the 'static lifetime claim per the Box::into_raw ownership above.
+    let p = crate::fs::edges::file_privdata_cell_read(file)?;
+    if p.is_null() {
+        return None;
+    }
+    // same INV + ownership claim.
+    Some(crate::fs::edges::raw_ref(p as *const PidFdData))
 }
 
 /// fdinfo helper (procfs): the pid a PIDFD_OPS file names, if `file`
@@ -131,7 +143,7 @@ pub fn fdinfo_pid_of(file: &crate::fs::File) -> Option<u32> {
     }
     // SAFETY: PIDFD_OPS files carry a PidFdData from attach(); the ops
     // check above proves the private_data slot is that box.
-    Some(unsafe { data_of(file)?.pid })
+    Some( data_of(file)?.pid )
 }
 
 /// Resolve a pidfd's process with pid-reuse protection.
@@ -141,25 +153,25 @@ pub fn fdinfo_pid_of(file: &crate::fs::File) -> Option<u32> {
 pub fn resolve_alive(data: &PidFdData) -> Option<&'static Task> {
     // SAFETY: lookup runs under RCU; equality with the pinned pointer
     // proves identity without dereferencing the result.
-    let now = unsafe { crate::process::pid_hash::pid_hash_lookup(data.pid) };
+    let now =  crate::process::pid_hash::pid_hash_lookup(data.pid) ;
     if now.is_null() || (now as *const Task) != (data.task as *const Task) {
         return None;
     }
-    // SAFETY: equal to the pinned leader pointer, which stays valid
+    // equal to the pinned leader pointer, which stays valid
     // until the pidfd's close drops the pin.
-    Some(unsafe { &*(data.task as *const Task) })
+    Some(crate::fs::edges::raw_ref(data.task as *const Task))
 }
 
 /// Has the pidfd's thread group exited? (ZOMBIE/DEAD leader, or the
 /// leader left the pid hash — reaped.)
 pub fn target_exited(data: &PidFdData) -> bool {
-    // SAFETY: the pinned leader's Task page is valid; state() is atomic.
-    let st = unsafe { (*data.task).state() };
+    // the pinned leader's Task page is valid; state() is atomic.
+    let st = crate::fs::edges::raw_ref(data.task).state();
     if st.is_dead() || st.contains(crate::process::task::TaskState::ZOMBIE) {
         return true;
     }
     // Reaped and hash-removed: exited by definition.
-    unsafe { crate::process::pid_hash::pid_hash_lookup(data.pid).is_null() }
+     crate::process::pid_hash::pid_hash_lookup(data.pid).is_null() 
 }
 
 // ---------------------------------------------------------------------------
@@ -169,18 +181,18 @@ pub fn target_exited(data: &PidFdData) -> bool {
 fn pidfd_poll(_file: &crate::fs::File, _events: u16) -> u16 {
     // SAFETY: identity-checked dispatcher contract (poll only installed
     // on PIDFD_OPS files, whose private_data came from attach()).
-    match unsafe { data_of(_file) } {
+    match  data_of(_file)  {
         Some(d) if target_exited(d) => EPOLLIN_U16,
         _ => 0,
     }
 }
 
 fn pidfd_close(file: &crate::fs::File) -> i32 {
-    // SAFETY: same contract as pidfd_poll.
-    if let Some(p) = unsafe { *file.private_data.get() } {
+    // same contract as pidfd_poll.
+    if let Some(p) = crate::fs::edges::file_privdata_cell_read(file) {
         free_pidfd_data(p as *mut PidFdData);
         // Null the slot so a racing second close cannot double-free.
-        unsafe { *file.private_data.get() = None };
+        crate::fs::edges::file_privdata_cell_clear(file);
     }
     0
 }

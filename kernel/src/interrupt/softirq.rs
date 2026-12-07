@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -74,17 +75,27 @@ pub type SoftirqHandler = fn(usize);
 
 /// Global softirq vector table.
 /// Write-once at init time (via `open_softirq`), read lock-free during dispatch.
-static mut SOFTIRQ_VEC: [Option<SoftirqHandler>; NR_SOFTIRQS] = [
-    None, None, None, None, None, None, None, None, None, None,
-];
+static SOFTIRQ_VEC: [crate::safety::slot::OnceSlot<SoftirqHandler>; NR_SOFTIRQS] =
+    [const { crate::safety::slot::OnceSlot::new() }; NR_SOFTIRQS];
 
 // ============================================================================
 // Per-CPU pending bitmask
 // ============================================================================
 
 /// Per-CPU softirq pending bitmask. Bit N is set when softirq N is pending.
-/// Each CPU only operates on its own element — no cross-CPU contention.
-static mut SOFTIRQ_PENDING: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+///
+/// Form-2 word (INV-PCPU-4): the whole machine touches this word — every
+/// device IRQ and the tick raise it, every irq-exit snapshots it — so it
+/// lives in the per-CPU area (`PerCpu.softirq_pending`, PC_SOFTIRQ_PENDING)
+/// and every this-CPU access is ONE `%gs:` instruction. The previous form
+/// read the CPU number and indexed the array with it in a second
+/// instruction; from preemptible task context (raise_softirq in a driver
+/// thread, ksoftirqd's drain loop) an interrupt between the two could move
+/// the task to another CPU and the raise would land on the OLD CPU's word —
+/// a pending bit no irq-exit on the raising CPU would ever see until that
+/// CPU raised something itself.
+static SOFTIRQ_PENDING: crate::percpu::CpuWord<{crate::percpu::WORD_SOFTIRQ_PENDING}> =
+    crate::percpu::CpuWord::new();
 
 // ==================== Wakewatch forensics (softirq-storm hunt) ====
 //
@@ -108,7 +119,7 @@ pub static WW_SOFTIRQ_RUNS: AtomicU64 = AtomicU64::new(0);
 
 /// Per-CPU flag: is __do_softirq currently executing on this CPU?
 /// Prevents recursive softirq invocation.
-static mut SOFTIRQ_IN_PROGRESS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static SOFTIRQ_IN_PROGRESS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 // ==================== Softirq window progress (phantom-bits) ====
 //
@@ -140,7 +151,7 @@ pub fn stuck_window(cpu: usize) -> Option<(u64, u64)> {
         return None;
     }
     // SAFETY: per-CPU arrays; bounded index above.
-    let inprog = unsafe { SOFTIRQ_IN_PROGRESS[cpu].load(Ordering::Acquire) };
+    let inprog =  SOFTIRQ_IN_PROGRESS[cpu].load(Ordering::Acquire) ;
     if inprog == 0 {
         return None;
     }
@@ -171,141 +182,21 @@ fn win_note(cpu: usize, open: bool, bit: usize, restart: usize, pending: u32) {
         0
     };
     // SAFETY: per-CPU arrays written only by current CPU; bounded index.
-    unsafe {
+    
         SOFTIRQ_WIN[cpu].store(v, Ordering::Release);
-    }
+    
 }
 
-// ==================== Carrier evidence (CARRIER-HEAL, 123rd) ====================
-//
-// HEAL-GATE (122nd) refused PREEMPT-HEAL for holders observed inside
-// RawSpinlock::lock's CONTENDED loop (per-CPU {task, jiffies} stamps
-// refreshed every 64K spins — sync::spinlock::ACQUIRE_EVIDENCE). Its
-// residual class (HEAL-GATE.md §4.4): counts whose acquire evidence had
-// gone STALE at adjudication — the holder left the contended loop and
-// carries its levels through work somewhere else. One such family is
-// structurally identifiable WITHOUT touching any fast path: holders
-// inside an __do_softirq window. The window books SOFTIRQ_OFFSET on the
-// entry task around handler dispatch, and the make-test VW-WEDGE
-// conviction proved what a heal landing mid-window does: the executor
-// becomes preemptible, the handler never finishes, its completions are
-// lost and the machine wedges (29 completions, both CPUs idle forever).
-// These slots are the carrier-side half: __do_softirq's OWN boundaries
-// (window entry, every vector dispatch, window exit) publish the same
-// 16-byte {task, jiffies} evidence shape as heal-gate — one store pair
-// per boundary, nothing on any lock fast path.
-//
-// Concurrency argument (all Relaxed): the only writers are the CPU's
-// own __do_softirq boundaries; the only reader is the tick IRQ on that
-// SAME CPU. The tick interrupts the window, so writer and reader never
-// run concurrently and per-word coherence is enough (same shape as
-// ACQUIRE_EVIDENCE and TICK_ENTRY_PC). Task identity is read from the
-// scheduler's published cpu_state(cpu).current — the exact word the
-// tick-side heal adjudicates against, so writer and reader are
-// symmetric by construction.
-
-/// Per-CPU carrier-evidence slot for the softirq window (see the block
-/// comment above). `task` doubles as the open flag: nonzero while a
-/// window is open on this CPU (0 = closed).
-pub struct CarrierEvidence {
-    /// cpu_state(cpu).current when the window opened / last dispatched
-    /// (0 = no open window). Written at the window's own boundaries,
-    /// read by this CPU's tick.
-    pub task: AtomicUsize,
-    /// Jiffies at the last boundary stamp (entry, dispatch, or exit).
-    /// Age is only meaningful together with `task`.
-    pub jiffies: AtomicU64,
-}
-
-/// Freshness bound for carrier evidence, in jiffies. Vector dispatches
-/// refresh the stamp (bounded by the 2 ms budget check before each
-/// vector), so 10 jiffies (100 ms at 100Hz) keeps the heal-gate margin
-/// doctrine — 20x UNDER the heal's own 200-tick (2s) bar — while a
-/// leaked/stranded count is delayed by at most this window past the
-/// last genuine softirq boundary. Windows whose current handler runs
-/// longer than the bound go stale mid-handler; that residual gap is
-/// covered by the exact window-open flag (`in_progress_cpu`) consulted
-/// alongside this slot by the adjudication, and named in
-/// run/CARRIER-HEAL.md.
-pub const CARRIER_EVIDENCE_FRESH_JIF: u64 = 10;
-
-/// The per-CPU carrier-evidence slots (see [`CarrierEvidence`]).
-pub static CARRIER_EVIDENCE: [CarrierEvidence; MAX_CPUS] = {
-    #[allow(clippy::declare_interior_mutable_const)]
-    const ZERO: CarrierEvidence = CarrierEvidence {
-        task: AtomicUsize::new(0),
-        jiffies: AtomicU64::new(0),
-    };
-    [ZERO; MAX_CPUS]
-};
-
-/// Publish carrier-side evidence from __do_softirq's boundaries (window
-/// entry and every vector dispatch). Costs one per-CPU slot read (the
-/// SAME cpu_state().current word the tick-side heal adjudicates against
-/// — writer and reader are symmetric by construction, no tp-vs-slot
-/// skew possible), one jiffies read and two relaxed local stores.
-#[inline]
-fn note_carrier_evidence() {
-    let cpu = crate::arch::smp::cpu_id() as usize;
-    if cpu >= CARRIER_EVIDENCE.len() {
-        return;
-    }
-    let t = crate::sched::sched::cpu_state(cpu).current as usize;
-    if t == 0 {
-        return;
-    }
-    let ev = &CARRIER_EVIDENCE[cpu];
-    ev.task.store(t, Ordering::Relaxed);
-    ev.jiffies
-        .store(crate::drivers::timer::get_jiffies(), Ordering::Relaxed);
-}
-
-/// Close the carrier-evidence window (called at __do_softirq exit,
-/// AFTER the SOFTIRQ_OFFSET sub so the slot never says closed while
-/// the count still carries the bit). The jiffies half records WHEN the
-/// window closed — a heal firing later can print its age.
-#[inline]
-fn clear_carrier_evidence() {
-    let cpu = crate::arch::smp::cpu_id() as usize;
-    if cpu >= CARRIER_EVIDENCE.len() {
-        return;
-    }
-    let ev = &CARRIER_EVIDENCE[cpu];
-    ev.task.store(0, Ordering::Relaxed);
-    ev.jiffies
-        .store(crate::drivers::timer::get_jiffies(), Ordering::Relaxed);
-}
-
-/// Does `task` (a Task pointer) have LIVE carrier-side evidence on
-/// `cpu` — i.e. was it observed inside an __do_softirq window on that
-/// CPU within [`CARRIER_EVIDENCE_FRESH_JIF`] jiffies of `now`? Called
-/// from the tick-side PREEMPT-HEAL adjudication: a `true` result means
-/// the incumbent is executing softirq work (or did so within the last
-/// 100 ms) and the heal must be refused. Callers should ALSO consult
-/// [`in_progress_cpu`] for the exact any-length window-open truth —
-/// this slot's freshness cannot vouch for the middle of a handler that
-/// runs longer than the bound.
-#[inline]
-pub fn carrier_evidence_fresh(cpu: usize, task: usize, now: u64) -> bool {
-    if cpu >= CARRIER_EVIDENCE.len() {
-        return false;
-    }
-    let ev = &CARRIER_EVIDENCE[cpu];
-    ev.task.load(Ordering::Relaxed) == task
-        && now.wrapping_sub(ev.jiffies.load(Ordering::Relaxed))
-            <= CARRIER_EVIDENCE_FRESH_JIF
-}
-
-/// Jiffies age of `cpu`'s last carrier-evidence boundary stamp (entry,
-/// dispatch or exit — whichever ran last). For the refusal row's
-/// audit trail only.
-#[inline]
-pub fn carrier_evidence_age(cpu: usize, now: u64) -> u64 {
-    if cpu >= CARRIER_EVIDENCE.len() {
-        return u64::MAX;
-    }
-    now.wrapping_sub(CARRIER_EVIDENCE[cpu].jiffies.load(Ordering::Relaxed))
-}
+// ==================== Carrier evidence (CARRIER-HEAL, 123rd) — DELETED ====================
+// The per-CPU carrier-evidence slots ({task, jiffies} stamped at
+// __do_softirq's own boundaries) and their readers served ONE consumer: the
+// tick-side PREEMPT-HEAL adjudication (its carrier-side refusal half). The
+// per-CPU migration deleted the adjudicator and the slots had zero readers
+// left (heal-residue sweep, dbg-fill 2026-12-01) — the family is gone,
+// including the per-boundary store pairs. The window bookkeeping itself
+// (SOFTIRQ_OFFSET booking, SOFTIRQ_IN_PROGRESS, the phantom-bits win_note
+// census) is untouched: it has live readers.
+// ====================
 
 // ============================================================================
 // Registration
@@ -318,9 +209,9 @@ pub fn carrier_evidence_age(cpu: usize, now: u64) -> u64 {
 pub fn open_softirq(nr: usize, handler: SoftirqHandler) {
     assert!(nr < NR_SOFTIRQS, "softirq: invalid vector number {}", nr);
     // SAFETY: per-CPU arrays accessed only by current CPU; cpu_id is correct
-    unsafe {
-        SOFTIRQ_VEC[nr] = Some(handler);
-    }
+    
+        SOFTIRQ_VEC[nr].publish(handler);
+    
 }
 
 // ============================================================================
@@ -333,12 +224,14 @@ pub fn open_softirq(nr: usize, handler: SoftirqHandler) {
 #[inline]
 pub fn raise_softirq_irqoff(nr: usize) {
     debug_assert!(nr < NR_SOFTIRQS);
+    // INV-PCPU-1 (form 2): one `lock or` against this CPU's word — the
+    // CPU number is never materialized for the raise, so no interrupt
+    // window can redirect the bit to another CPU's mask.
+    SOFTIRQ_PENDING.or(1u32 << nr);
+    // /proc/softirqs: count the raise on the CPU that raised it. STAT
+    // verdict: a stale-CPU sample only misattributes the counter; the
+    // site stays on the gate allowlist for that reason.
     let cpu = crate::arch::cpu_id() as usize;
-    // SAFETY: per-CPU arrays accessed only by current CPU; cpu_id is correct
-    unsafe {
-        SOFTIRQ_PENDING[cpu].fetch_or(1u32 << nr, Ordering::Release);
-    }
-    // /proc/softirqs: count the raise on the CPU that raised it.
     if cpu < crate::config::MAX_CPUS && nr < NR_SOFTIRQS {
         SOFTIRQ_RAISED[cpu][nr].fetch_add(1, Ordering::Relaxed);
     }
@@ -371,20 +264,47 @@ pub fn raise_softirq(nr: usize) {
 /// Returns `true` if there are still pending softirqs after exhausting
 /// the restart budget (caller should wake ksoftirqd).
 pub fn __do_softirq() -> bool {
+    // Enter softirq context in preempt_count FIRST — booked on the ENTRY
+    // task (119th HARDIRQ discipline, extended to the SOFTIRQ face):
+    // the window can span a context switch (a handler wakes a waiter
+    // and the coroutine resume lands the exit epilogue in another
+    // task's frame), and the old unconditional sub-on-current stranded
+    // +SOFTIRQ_OFFSET on the entry task forever (the Session-6
+    // count-migration leak: a lat_fs worker observed carrying
+    // preempt=0x...2 for 377 ticks, unpreemptible, un-sleepable — the
+    // lock-convoy strand root). The exit releases on the BOOKED task.
+    //
+    // The booking also fixes the entry CPU reads (INV-PCPU-1): from
+    // ksoftirqd the old form read the CPU number and indexed
+    // SOFTIRQ_IN_PROGRESS / SOFTIRQ_WIN with it in later instructions,
+    // preemptible in between — a tick in that window moved the task and
+    // the recursion guard, the window record and the t0 stamp hit the
+    // OLD CPU's rows (or, worse, let two CPUs run overlapping windows).
+    // With the count nonzero the task cannot leave this CPU, so every
+    // read below names one CPU for the whole window. The recursion
+    // check now runs AFTER the booking: a nested entry books, sees
+    // IN_PROGRESS set, and unbooks on the way out — same refusal,
+    // race-free.
+    let sirq_entry_task = crate::arch::cpu::get_thread_id() as usize;
+    crate::interrupt::preempt_count_add(
+        crate::interrupt::preempt::SOFTIRQ_OFFSET
+    );
+
     let cpu = crate::arch::cpu_id() as usize;
 
     // Prevent recursion
-    if unsafe { SOFTIRQ_IN_PROGRESS[cpu].load(Ordering::Acquire) } != 0 {
+    if  SOFTIRQ_IN_PROGRESS[cpu].load(Ordering::Acquire)  != 0 {
+        crate::interrupt::preempt_count_sub(
+            crate::interrupt::preempt::SOFTIRQ_OFFSET
+        );
         return false;
     }
-    // SAFETY: per-CPU arrays accessed only by current CPU; cpu_id is correct
-    unsafe { SOFTIRQ_IN_PROGRESS[cpu].store(1, Ordering::Release); }
+    // SAFETY: per-CPU arrays accessed only by current CPU; the preempt
+    // count is nonzero (booked above), so cpu_id cannot go stale.
+    SOFTIRQ_IN_PROGRESS[cpu].store(1, Ordering::Release);
     // phantom-bits: window-open progress record (cross-CPU readable).
     win_note(cpu, true, 0, 0, 0);
-    // SAFETY: per-CPU arrays accessed only by current CPU; cpu_id is correct
-    unsafe {
-        SOFTIRQ_WIN_T0[cpu].store(crate::drivers::timer::read_time(), Ordering::Release);
-    }
+    SOFTIRQ_WIN_T0[cpu].store(crate::drivers::timer::read_time(), Ordering::Release);
 
     // Session-6 discriminator (fleet s2): bracket the SOFTIRQ PROCESSING
     // window itself. The timer/soft/ext TRAP brackets are silent on v7
@@ -395,28 +315,9 @@ pub fn __do_softirq() -> bool {
     // entry task strands +SOFTIRQ_OFFSET). Same entry_tp/exit_tp shape
     // as IRQ-BRACKET-LEAK; first_pending names the vector class that ran.
     let tp_entry = crate::arch::cpu::get_thread_id() as usize;
-
-    // Enter softirq context in preempt_count — booked on the ENTRY
-    // task (119th HARDIRQ discipline, extended to the SOFTIRQ face):
-    // the window can span a context switch (a handler wakes a waiter
-    // and the coroutine resume lands the exit epilogue in another
-    // task's frame), and the old unconditional sub-on-current stranded
-    // +SOFTIRQ_OFFSET on the entry task forever (the Session-6
-    // count-migration leak: a lat_fs worker observed carrying
-    // preempt=0x...2 for 377 ticks, unpreemptible, un-sleepable — the
-    // lock-convoy strand root). The exit releases on the BOOKED task.
-    let sirq_entry_task = crate::arch::cpu::get_thread_id() as usize;
-    crate::interrupt::preempt_count_add(
-        crate::interrupt::preempt::SOFTIRQ_OFFSET
-    );
-    // CARRIER-HEAL (123rd): window-open stamp, AFTER the booking so the
-    // slot never vouches for a window whose count does not yet carry
-    // the bit (conservative direction: a tick in the entry sliver
-    // refuses a heal it could have taken one tick later).
-    note_carrier_evidence();
     // syscost probe: splits the open IF=0 segment only on the inline
     // irq-exit path (no-op when off).
-    crate::dfx::syscost::zone_softirq_enter();
+    crate::debug::syscost::zone_softirq_enter();
 
     let mut restart_count = 0;
     let budget_t0 = crate::drivers::timer::read_time();
@@ -424,10 +325,9 @@ pub fn __do_softirq() -> bool {
     let mut first_pending: u32 = 0;
 
     'outer: loop {
-        // Atomically snapshot and clear pending bits
-        let pending = unsafe {
-            SOFTIRQ_PENDING[cpu].swap(0, Ordering::AcqRel)
-        };
+        // Atomically snapshot and clear pending bits (form 2: one
+        // `xchg` against this CPU's word — INV-PCPU-1).
+        let pending = SOFTIRQ_PENDING.xchg(0);
 
         if pending == 0 {
             break;
@@ -461,29 +361,25 @@ pub fn __do_softirq() -> bool {
                 // Leave the vectors we did not reach pending (Linux
                 // leaves them in local_softirq_pending); the caller
                 // then wakes ksoftirqd to run them.
-                unsafe {
-                    SOFTIRQ_PENDING[cpu].fetch_or(remaining, Ordering::Release);
-                }
+                SOFTIRQ_PENDING.or(remaining);
                 break 'outer;
             }
             let bit = remaining.trailing_zeros() as usize;
             remaining &= !(1u32 << bit);
 
             // Dispatch to registered handler
-            let handler = unsafe { SOFTIRQ_VEC[bit] };
+            let handler = SOFTIRQ_VEC[bit].get();
             if let Some(h) = handler {
                 WW_VEC_RUN[bit].fetch_add(1, Ordering::Relaxed);
                 // phantom-bits: progress record — cross-CPU readers (the
                 // wake-strand census) name the vector a monopolized CPU
                 // is dispatching when the window wedges.
                 win_note(cpu, true, bit, restart_count, pending);
-                // CARRIER-HEAL (123rd): dispatch heartbeat — one store
-                // pair per vector dispatch keeps the window's evidence
-                // fresh while handlers keep running (a single handler
-                // longer than CARRIER_EVIDENCE_FRESH_JIF is covered by
-                // the in-progress flag the adjudication also consults).
-                note_carrier_evidence();
                 h(bit);
+                // kernel/softirq.c __do_softirq(): a finished handler
+                // ended every read-side section it held, which is a
+                // quiescent point of this cpu (rcu_softirq_qs()).
+                crate::sync::rcu::rcu_softirq_qs();
             }
         }
 
@@ -507,49 +403,45 @@ pub fn __do_softirq() -> bool {
         }
     }
 
-    // Leave softirq context — release on the BOOKED task (see the
-    // entry-site comment): same-cpu fast path is the plain sub; a
-    // window that spanned a switch releases through the remote helper
-    // (refcount-checked; a freed task's count is meaningless).
-    {
-        let sirq_exit_task = crate::arch::cpu::get_thread_id() as usize;
-        if sirq_exit_task == sirq_entry_task {
-            crate::interrupt::preempt_count_sub(
-                crate::interrupt::preempt::SOFTIRQ_OFFSET
-            );
-        } else {
-            let released = crate::process::task::Task::release_hardirq_base_on(
-                sirq_entry_task as *mut crate::process::task::Task,
-                crate::interrupt::preempt::SOFTIRQ_OFFSET,
-                core::panic::Location::caller(),
-            );
-            if !released {
-                // Entry task exited inside the window: the base dies
-                // with its page (the safe accessor skipped it). The
-                // CURRENT task never carried this bit — do not sub it.
-                static SEXIT_N: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if SEXIT_N.fetch_add(1, Ordering::Relaxed) < 12 {
-                    crate::pr_err!(
-                        "SOFTIRQ-EXIT-SPANNED released=0 entry_task={:#x}",
-                        sirq_entry_task
-                    );
-                }
-            }
-        }
-    }
-    // CARRIER-HEAL (123rd): window-closed stamp, AFTER the booking sub
-    // so the slot never says closed while the count still carries the
-    // bit. (Between this store pair and the flag clear below, the slot
-    // says closed a few instructions early — the epilogue there runs
-    // no handler code, and the conservative failure direction is a
-    // one-tick heal delay, not a mid-window heal.)
-    clear_carrier_evidence();
+    // Close the window bookkeeping while the count is STILL booked (the
+    // task cannot leave this CPU): the IN_PROGRESS clear and the
+    // pending re-check index this CPU's rows, and after the booking is
+    // released a tick could move the task — the old form cleared
+    // another CPU's guard and answered the caller about another CPU's
+    // pending bits when the exit epilogue landed after a switch.
+    SOFTIRQ_IN_PROGRESS[cpu].store(0, Ordering::Release);
     // phantom-bits: window closed.
     win_note(cpu, false, 0, 0, 0);
-    // SAFETY: per-CPU arrays accessed only by current CPU; cpu_id is correct
-    unsafe {
-        SOFTIRQ_WIN_T0[cpu].store(0, Ordering::Release);
+    // SAFETY: per-CPU arrays accessed only by current CPU; the preempt
+    // count is nonzero (booked), so cpu_id cannot go stale.
+    SOFTIRQ_WIN_T0[cpu].store(0, Ordering::Release);
+
+    // Whether there are still pending softirqs on THIS CPU (form 2:
+    // one `%gs:` load), sampled before the booking below is released.
+    let still_pending = SOFTIRQ_PENDING.load() != 0;
+
+    // Leave softirq context — PER-CPU MIGRATION: the booking discipline
+    // retired; the -SOFTIRQ_OFFSET lands on THIS cpu's word, the same
+    // word the entry booked (a switch inside the window can no longer
+    // strand the bit anywhere).
+    {
+        let sirq_exit_task = crate::arch::cpu::get_thread_id() as usize;
+        if sirq_exit_task != sirq_entry_task {
+            // Probe (was the remote-release trigger): the window spanned
+            // a switch. Migration-verification line — must be silent on
+            // healthy boots; the count itself no longer splits.
+            static SEXIT_N: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            if SEXIT_N.fetch_add(1, Ordering::Relaxed) < 12 {
+                crate::pr_warn!(
+                    "SOFTIRQ-EXIT-SPANNED probe entry_task={:#x}",
+                    sirq_entry_task
+                );
+            }
+        }
+        crate::interrupt::preempt_count_sub(
+            crate::interrupt::preempt::SOFTIRQ_OFFSET
+        );
     }
 
     // Session-6 discriminator exit side (see entry comment): print when
@@ -557,53 +449,61 @@ pub fn __do_softirq() -> bool {
     // this can print from deep inside the irq-exit/ksoftirqd paths.
     let tp_exit = crate::arch::cpu::get_thread_id() as usize;
     if tp_entry != tp_exit {
-        let a = tp_entry as *mut crate::process::task::Task;
-        let b = tp_exit as *mut crate::process::task::Task;
-        let (pa, pb) = unsafe {
-            ((*a).preempt_count(), (*b).preempt_count())
-        };
+        // Forensics edge (SOFTIRQ-BRACKET-LEAK): raw reads of tasks that
+        // may already be gone — the audited unsafe.rs carries the read
+        // (INV-IRQ-BRACKET-LEAK-1).
+        let (pid_a, pa, pid_b, pb) = super::edges::bracket_task_fields(tp_entry, tp_exit);
         use core::fmt::Write;
-        let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+        let mut w = crate::debug::backtrace::ConsoleWriter::new();
         let _ = write!(w,
             "SOFTIRQ-BRACKET-LEAK cpu={} entry_tp={:#x} (pid={} preempt={:#x}) exit_tp={:#x} (pid={} preempt={:#x}) first_pending={:#x}\n",
             cpu, tp_entry,
-            unsafe { (*a).pid() }, pa,
-            tp_exit, unsafe { (*b).pid() }, pb,
+            pid_a, pa,
+            tp_exit, pid_b, pb,
             first_pending);
     }
-    crate::dfx::syscost::zone_softirq_exit(); // syscost probe
-
-    // SAFETY: per-CPU arrays accessed only by current CPU; cpu_id is correct
-    unsafe { SOFTIRQ_IN_PROGRESS[cpu].store(0, Ordering::Release); }
+    crate::debug::syscost::zone_softirq_exit(); // syscost probe
 
     // Return whether there are still pending softirqs
-    // SAFETY: per-CPU arrays accessed only by current CPU; cpu_id is correct
-    unsafe { SOFTIRQ_PENDING[cpu].load(Ordering::Acquire) != 0 }
+    still_pending
 }
 
 /// Called from `irq_exit()` to process pending softirqs.
 ///
-/// If we're in hardirq context (on IRQ stack), runs inline.
-/// Otherwise, switches to per-CPU IRQ stack for consistent stack usage.
+/// Mirrors the reference's invoke_softirq() context split for x86_64
+/// (kernel/softirq.c + arch/x86 Kconfig selections):
+/// - HAVE_IRQ_EXIT_ON_IRQ_STACK arm: when the window already runs on the
+///   hardirq stack (in_irq() from a nested booking, or the P1 cond wrapper
+///   switched this CPU onto it — hardirq_stack_in_use()), run __do_softirq
+///   inline; the stack is near-empty at that stage.  Reaching do_softirq_own_stack
+///   from ON the stack would overwrite the outer switch's parked
+///   interrupted-RSP slot (its last qword) — the inline arm exists to keep
+///   that impossible.
+/// - HAVE_SOFTIRQ_ON_OWN_STACK arm: otherwise (task context: ksoftirqd-side,
+///   bh-enable paths, or an irq-exit whose entry ran in place on the empty
+///   task stack) switch to the per-CPU hardirq stack via do_softirq_own_stack().
 #[inline]
 pub fn invoke_softirq() {
-    let cpu = crate::arch::cpu_id() as usize;
-    let pending = unsafe {
-        SOFTIRQ_PENDING[cpu].load(Ordering::Acquire)
-    };
+    // Form 2 (INV-PCPU-1): one `%gs:` load — irq-exit runs in hardirq
+    // context, but the word access costs one instruction either way.
+    let pending = SOFTIRQ_PENDING.load();
 
     if pending == 0 {
         return;
     }
 
-    let overflow = if crate::interrupt::preempt::in_irq() {
-        // Already on IRQ stack (called from irq_exit) — run inline
-        __do_softirq()
-    } else {
-        // Not on IRQ stack (called from ksoftirqd or other context)
-        // Switch to per-CPU IRQ stack for consistent stack usage
-        do_softirq_own_stack()
-    };
+    // Run inline on the interrupted stack, like the reference's
+    // CONFIG_HAVE_IRQ_EXIT_ON_IRQ_STACK=n configuration (the state main
+    // ships since f8c4b5e66).  The own-stack switch is RESTORED and kept
+    // mechanically verified (kernel/src/tests/p2_own_stack_switch.rs,
+    // do_softirq_own_stack + hardirq_stack_in_use are live), but it is NOT
+    // wired back into this dispatch site: with the window on the hardirq
+    // stack, KVM OH boots reset-loop (29-33 reset cycles, deaths mid-print,
+    // hres-gate flapping x183/boot, zero on every control) — see the
+    // race notes in do_softirq_own_stack for the captured evidence (the
+    // GS-bracket desync is fixed; a second, timer/hres-correlated face
+    // remains open).
+    let overflow = __do_softirq();
 
     if overflow {
         wakeup_ksoftirqd();
@@ -612,40 +512,23 @@ pub fn invoke_softirq() {
 
 /// Raw per-CPU pending mask (VW forensic instrumentation).
 pub fn softirq_pending_raw(cpu: usize) -> u32 {
-    if cpu >= MAX_CPUS {
-        return 0;
-    }
-    // SAFETY: bounded read of a per-CPU static.
-    unsafe { SOFTIRQ_PENDING[cpu].load(Ordering::Acquire) }
+    // Remote read of the form-2 word (the reference's per_cpu()).
+    SOFTIRQ_PENDING.load_of(cpu)
 }
 
-/// Is a softirq processing window open on `cpu`? (phantom-bits orphan
-/// scan: a task observed with the SOFTIRQ bit set while NO window is
-/// open on its CPU carries a stranded booking — the 0x100 monopolist
-/// face. A SeqLock::write section is irq-off, so a tick can never land
-/// inside one; __do_softirq sets the flag before booking.)
-pub fn in_progress_cpu(cpu: usize) -> bool {
-    if cpu >= MAX_CPUS {
-        return false;
-    }
-    // SAFETY: per-CPU static read, bounded index.
-    unsafe { SOFTIRQ_IN_PROGRESS[cpu].load(Ordering::Acquire) != 0 }
-}
 
-/// Run `__do_softirq()` on the per-CPU interrupt stack.
+/// Run `__do_softirq()` on the per-CPU hardirq stack (x86_64) or on the
+/// current stack (other arches — arch/mod.rs hook).
 ///
-/// Process softirqs on a separate stack.
-///
-/// NOTE: The original inline-asm stack-switch implementation had a subtle
-/// `ra` clobber bug (`call` inside asm clobbers ra but the compiler didn't
-/// know).  Even with `out("ra")` added, different compiler optimization
-/// levels could still miscompile it.  For robustness, call __do_softirq
-/// directly (without stack switch).  The stack-switch optimisation can be
-/// re-introduced later using a proper separate assembly file.
+/// do_softirq_own_stack (irq_stack.h CONFIG_SOFTIRQ_ON_OWN_STACK port):
+/// the reference marks hardirq_stack_inuse, call_on_irqstack(__do_softirq),
+/// unmarks.  The 2026 removal note below described the OLD hand-rolled
+/// switch that was deleted over a ra-clobber bug; the rebuild routes
+/// through the audited call_on_stack primitive in the x86_64 arch floor
+/// (full caller-saved clobber list, INV-ARCH-TRAP-79), so the switch is
+/// back exactly as the reference defines it.
 fn do_softirq_own_stack() -> bool {
-    // SAFETY: __do_softirq is our own function that manages its own
-    // preempt_count and recursion guard.
-    unsafe { __do_softirq() }
+    crate::arch::do_softirq_own_stack()
 }
 
 // ============================================================================
@@ -656,10 +539,12 @@ fn do_softirq_own_stack() -> bool {
 /// Used by ksoftirqd to decide whether to sleep.
 #[inline]
 pub fn has_pending_softirqs() -> bool {
-    let cpu = crate::arch::cpu_id() as usize;
-    // SAFETY: SOFTIRQ_PENDING is a per-CPU array indexed by cpu_id; current CPU
-    // only accesses its own element, so no cross-CPU data race is possible.
-    unsafe { SOFTIRQ_PENDING[cpu].load(Ordering::Acquire) != 0 }
+    // Form 2 (INV-PCPU-1): one `%gs:` load. ksoftirqd calls this from
+    // preemptible task context — the old two-step form could read
+    // another CPU's mask after a tick moved the task, and the drain
+    // loop would exit with THIS CPU's softirqs still pending (the
+    // sleep-with-pending-bits shape).
+    SOFTIRQ_PENDING.load() != 0
 }
 
 // ============================================================================

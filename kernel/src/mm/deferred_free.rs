@@ -4,47 +4,47 @@
 //!
 //! Time-deferred heap frees for teardown-raced objects.
 //!
-//! Rationale (exitwalk probe, exit/teardown family): procfs walkers
-//! (generate_maps/smaps/status) take `task.address_space()` — an
-//! unaccounted `&MmStruct` borrow of a foreign task. Even with the
-//! teardown's vma_write walker-exclusion and the RCU grace-period wait,
-//! a reader preempted mid-syscall can resume AFTER the last Arc drop
-//! freed the MmStruct and the heap reused its memory: the reader then
-//! locks a garbage rwlock word and iterates a garbage tree pointer —
-//! the #GP-in-btree-navigate family (reference OH log pid 554,
-//! exitwalk pid 314/315: atomic_load inside the node comparison
-//! chasing a non-canonical child pointer).
+//! Rationale (exitwalk probe, exit/teardown family): some readers hold a
+//! `&Task` — or through it an `&MmStruct` — without taking a reference:
+//! the pid-hash scans and the diagnostic decoders that borrow a task
+//! found by pid. When the last reference drops while such a reader is
+//! mid-walk, the reader can resume AFTER the object was freed and the
+//! heap reused its memory: it then locks a garbage rwlock word and
+//! iterates a garbage tree pointer — the #GP-in-btree-navigate family
+//! (reference OH log pid 554, exitwalk pid 314/315: atomic_load inside
+//! the node comparison chasing a non-canonical child pointer).
 //!
 //! Mitigation: frees of allocations whose size matches a registered
 //! "deferred size" are held back for DEFER_MS before returning to the
 //! heap. By then the teardown has left the object in a coherent
 //! post-teardown state (empty VMA tree — late readers navigate a valid
 //! EMPTY BTreeMap, not freed memory) and any in-flight borrower of the
-//! old object has long finished. This is the same idea as Linux freeing
-//! mm_struct via call_rcu, but wall-clock based so kernel-preempted
-//! readers are covered too (our RCU counts preemption points as
-//! quiescent states, which a mid-syscall borrower is not).
+//! old object has long finished.
 //!
-//! The remaining window (a reader parked >DEFER_MS mid-syscall) is
-//! negligible; the proper fix — pinning the mm with address_space_arc()
-//! in the procfs generators — is a one-line-per-site change in fs/ that
-//! this lane does not touch.
+//! The readers that can outlive the task they read hold a reference
+//! instead: the procfs generators and the cross-task decoders pin the mm
+//! with `address_space_arc()` (the get_task_mm() shape), so the mm is
+//! freed at its last reference with no grace-period wait. This pool is
+//! the backstop for a raw borrow an audit misses — a delay, not a
+//! reference.
 //!
 //! Bounded: the pool is a fixed ring; on overflow the free is immediate
 //! (normal semantics). Reclamation is driven opportunistically from the
 //! alloc path (the same churn that fills the pool drains it), so an
 //! idle system never accumulates entries.
 
+#![forbid(unsafe_code)]
+
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Pool capacity — bounded memory exposure (entries are 32 bytes each).
-const POOL_CAP: usize = 16384;
+pub(super) const POOL_CAP: usize = 16384;
 /// How long a matched free is held back (ms of jiffies).
 const DEFER_MS: u64 = 1500;
 
 #[derive(Clone, Copy)]
-struct Entry {
+pub(super) struct Entry {
     ptr: usize,
     size: usize,
     align: usize,
@@ -70,7 +70,7 @@ static DEFER_SIZES: [AtomicUsize; 4] = [
 /// record — most deallocs pay one load now, and the pre-registration
 /// phase pays zero).
 static DEFER_N: AtomicUsize = AtomicUsize::new(0);
-static mut POOL: [Entry; POOL_CAP] = [Entry {
+pub(super) static mut POOL: [Entry; POOL_CAP] = [Entry {
     ptr: 0,
     size: 0,
     align: 0,
@@ -137,7 +137,8 @@ pub fn try_defer(ptr: *mut u8, layout: &Layout) -> bool {
     let now = crate::drivers::timer::get_jiffies();
     let deadline = now.saturating_add(DEFER_MS);
     let _g = POOL_LOCK.lock_irqsave();
-    let pool = unsafe { &mut *core::ptr::addr_of_mut!(POOL) };
+    // INV-MM-8: the lock is held.
+    let pool = super::edges::defer_pool_mut();
     let head = POOL_HEAD.load(Ordering::Relaxed);
     let drained = POOL_DRAINED.load(Ordering::Relaxed);
     let used = head.wrapping_sub(drained);
@@ -190,7 +191,8 @@ pub fn drain(now: u64) -> usize {
     let mut new_earliest = u64::MAX;
     {
         let _g = POOL_LOCK.lock_irqsave();
-        let pool = unsafe { &mut *core::ptr::addr_of_mut!(POOL) };
+        // INV-MM-8: the lock is held.
+        let pool = super::edges::defer_pool_mut();
         let mut drained = POOL_DRAINED.load(Ordering::Relaxed);
         let head = POOL_HEAD.load(Ordering::Relaxed);
         while drained < head && batch_n < batch.len() {
@@ -219,31 +221,41 @@ pub fn drain(now: u64) -> usize {
     for i in 0..batch_n {
         let (ptr, size, align) = batch[i];
         if let Ok(layout) = Layout::from_size_align(size, align) {
-            unsafe {
-                // Route by REGION like buddy_allocator::dealloc_direct: a
-                // registered size class (Arc<MmStruct>, Arc<FdTable>,
-                // Arc<SignalStruct>) is <= 4 KiB and 8-aligned, so the
-                // ORIGINAL allocation usually came from the STATIC slab
-                // region (CombinedAllocator prefers kmalloc for those
-                // layouts), not the buddy heap. The old unconditional
-                // dealloc_untracked_pub refused out-of-heap pointers
-                // (FR_OUT_OF_WINDOW / DEALLOC_OUTSIDE) and permanently
-                // LEAKED every slab-resident entry — the drain comment
-                // claimed "calls dealloc_direct" but the code never did.
-                // kfree never re-defers, so the no-re-defer contract holds.
-                let in_slab = crate::mm::slab::slab_region()
-                    .map(|(s, e)| ptr >= s && ptr < e)
-                    .unwrap_or(false);
-                if in_slab {
-                    crate::mm::kfree(ptr as *mut u8);
-                } else {
-                    crate::mm::buddy_allocator::dealloc_untracked_pub(
-                        ptr as *mut u8,
-                        layout,
-                    );
-                }
-            }
+            // Route by REGION like buddy_allocator::dealloc_direct: a
+            // registered size class (Arc<MmStruct>, Arc<FdTable>,
+            // Arc<SignalStruct>) is <= 4 KiB and 8-aligned, so the
+            // ORIGINAL allocation usually came from the STATIC slab
+            // region (CombinedAllocator prefers kmalloc for those
+            // layouts), not the buddy heap. The old unconditional
+            // dealloc_untracked_pub refused out-of-heap pointers
+            // (FR_OUT_OF_WINDOW / DEALLOC_OUTSIDE) and permanently
+            // LEAKED every slab-resident entry — the drain comment
+            // claimed "calls dealloc_direct" but the code never did.
+            // kfree never re-defers, so the no-re-defer contract holds
+            // (INV-MM-8 drain arm).
+            super::deferred_free::defer_dealloc(ptr, layout);
         }
     }
     batch_n
+}
+
+// Repatriated from the audited mm edges file (unsafe-home2): fully-safe
+// routing/addressing helpers over the pglist/slab/buddy safe primitives
+// (INV-MM-1 shared arms, INV-MM-8 drain arm, INV-MM-9 init arm carried
+// with the verbatim bodies).
+
+/// Route one drained entry's dealloc by region (INV-MM-8 drain arm:
+/// kfree for slab-resident pointers, the untracked buddy dealloc for
+/// heap pointers — never the intercepted GlobalAlloc path, so a drained
+/// entry cannot be re-deferred).
+#[inline]
+pub fn defer_dealloc(ptr: usize, layout: core::alloc::Layout) {
+    let in_slab = crate::mm::slab::slab_region()
+        .map(|(s, e)| ptr >= s && ptr < e)
+        .unwrap_or(false);
+    if in_slab {
+        crate::mm::kfree(ptr as *mut u8);
+    } else {
+        crate::mm::buddy_allocator::dealloc_untracked_pub(ptr as *mut u8, layout);
+    }
 }

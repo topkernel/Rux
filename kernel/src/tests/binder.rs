@@ -11,8 +11,10 @@
 //! at the end so Drop never hands the buddy allocator a bogus block.
 
 use crate::fs::dev_t::{DevNo, MISC_MAJOR};
+use alloc::vec;
 use alloc::vec::Vec;
 use crate::ipc::binder::{
+    test_support::{self, Queued},
     devno_ctx, ev_name, BufBlock, BinderAlloc, BinderCtx, DEV_BINDER, DEV_HWBINDER,
     DEV_VNDBINDER, EV_BWR, EV_DEAD_REPLY, EV_ERR_RECV, EV_PARK, EV_REAP, EV_REKICK,
     EV_REPLY_GONE, EV_REPLY_POP, EV_REPLY_PUSHED, EV_REPLY_RECV, EV_TC_RECV,
@@ -169,9 +171,139 @@ fn test_devno_ctx() {
     crate::test_assert_eq!(devno_ctx(&other), None, "non-binder device has no context");
 }
 
+/// The node work raised by translating a binder object goes on the
+/// SENDING thread's own list, unmarked, ahead of the completion that the
+/// same write queues afterwards (binder_translate_binder passes
+/// &thread->todo; binder_transaction runs the object fixups before
+/// binder_enqueue_thread_work(thread, tcomplete)). The sending thread's
+/// read therefore returns BR_ACQUIRE before BR_TRANSACTION_COMPLETE, in
+/// the same ioctl.
+///
+/// OH's binder loop handles one command per round and returns on the
+/// completion, which releases the reply parcel holding the last local
+/// reference of a service object handed out on demand. With the node
+/// work on the process list instead, another thread had to take it
+/// before that release; accountmgr's `*.IOsAccount` service object was
+/// destroyed first on every fast boot, and each later call on its handle
+/// failed with ERR_DEAD_OBJECT (32).
+fn test_node_work_on_sending_thread() {
+    let fix = test_support::fixture();
+    const PTR: u64 = 0x1111_0000;
+
+    let desc = fix.translate(fix.sender(), PTR, fix.other(0), true);
+    crate::test_assert!(desc != 0, "binder_translate_new_ref_desc");
+    // Unmarked, on the thread's own list: a thread that queued no
+    // completion yet has no work to return (the reference's deferred
+    // entry).
+    crate::test_assert_eq!(
+        fix.thread_todo(),
+        vec![Queued::Node(PTR)],
+        "binder_node_work_on_sending_thread"
+    );
+    crate::test_assert!(!fix.thread_has_work(), "binder_node_work_unmarked");
+    // Neither process list carries it.
+    crate::test_assert_eq!(test_support::proc_todo(fix.sender()), vec![], "binder_sender_proc_list_untouched");
+    crate::test_assert_eq!(test_support::proc_todo(fix.other(0)), vec![], "binder_target_proc_list_untouched");
+
+    // The completion queued afterwards lands behind the node work.
+    fix.complete();
+    crate::test_assert_eq!(
+        fix.thread_todo(),
+        vec![Queued::Node(PTR), Queued::Complete],
+        "binder_node_work_ahead_of_completion"
+    );
+    crate::test_assert!(fix.thread_has_work(), "binder_completion_marks_thread");
+    // The target holds one strong reference on the new handle.
+    crate::test_assert_eq!(test_support::ref_counts(fix.other(0), PTR), (1, 0), "binder_new_ref_is_strong");
+    crate::test_assert_eq!(fix.node_state(PTR), (false, false, 1), "binder_new_ref_pins_node");
+}
+
+/// The owner is told about a reference kind once (binder_inc_node_nilocked:
+/// `!node->has_strong_ref` / `!node->has_weak_ref`). A kind the read side
+/// already reported raises the counts and queues nothing; a kind not
+/// reported yet is queued even when the target already held a reference
+/// of the other kind.
+fn test_node_work_reported_once() {
+    let fix = test_support::fixture();
+    const PTR: u64 = 0x2222_0000;
+
+    fix.translate(fix.sender(), PTR, fix.other(0), true);
+    fix.complete();
+    fix.drain_thread();
+    // The read side derived the commands: both kinds are reported.
+    fix.mark_reported(PTR, true, true);
+
+    fix.translate(fix.sender(), PTR, fix.other(1), true);
+    fix.complete();
+    crate::test_assert_eq!(fix.thread_todo(), vec![Queued::Complete], "binder_reported_strong_not_requeued");
+    crate::test_assert_eq!(test_support::proc_todo(fix.sender()), vec![], "binder_reported_strong_proc_list_empty");
+    crate::test_assert_eq!(test_support::ref_counts(fix.other(1), PTR), (1, 0), "binder_second_target_ref");
+    crate::test_assert_eq!(fix.node_state(PTR), (true, true, 2), "binder_second_target_pins_node");
+    fix.drain_thread();
+
+    // Strong reference not reported yet, weak one reported: the target's
+    // weak reference turning strong is reported on the sending thread.
+    const PTR2: u64 = 0x2222_0010;
+    fix.translate(fix.sender(), PTR2, fix.other(0), false);
+    fix.complete();
+    crate::test_assert_eq!(fix.thread_todo(), vec![Queued::Node(PTR2), Queued::Complete], "binder_weak_ref_reported");
+    fix.drain_thread();
+    fix.mark_reported(PTR2, false, true);
+    fix.translate(fix.sender(), PTR2, fix.other(0), true);
+    fix.complete();
+    crate::test_assert_eq!(fix.thread_todo(), vec![Queued::Node(PTR2), Queued::Complete], "binder_weak_to_strong_reported");
+    crate::test_assert_eq!(test_support::ref_counts(fix.other(0), PTR2), (1, 1), "binder_weak_to_strong_counts");
+    fix.drain_thread();
+    fix.mark_reported(PTR2, true, true);
+    fix.translate(fix.sender(), PTR2, fix.other(0), true);
+    fix.complete();
+    crate::test_assert_eq!(fix.thread_todo(), vec![Queued::Complete], "binder_strong_to_strong_not_requeued");
+    crate::test_assert_eq!(test_support::ref_counts(fix.other(0), PTR2), (2, 1), "binder_strong_to_strong_counts");
+}
+
+/// A handle passed on to another process: the sender is not the owner,
+/// so its own list cannot carry the owner's node work. The node work goes
+/// on the owner's process list, for a kind not reported yet; a later pass
+/// of a reported kind queues nothing.
+fn test_node_work_for_passed_handle() {
+    let fix = test_support::fixture();
+    const PTR: u64 = 0x3333_0000;
+    let (target, second, third) = (fix.other(0), fix.other(1), fix.other(2));
+
+    // target holds a strong reference to the node; the owner's report of
+    // it was read (the list is empty), the kind is not marked yet.
+    let desc = fix.translate(fix.sender(), PTR, target, true);
+    fix.complete();
+    crate::test_assert_eq!(fix.thread_todo(), vec![Queued::Node(PTR), Queued::Complete], "binder_passed_handle_owner_report");
+    fix.drain_thread();
+
+    // target passes the handle on.
+    let second_desc = fix.pass_handle(target, desc, second, true);
+    crate::test_assert!(second_desc != 0, "binder_passed_handle_desc");
+    crate::test_assert_eq!(
+        test_support::proc_todo(fix.sender()),
+        vec![Queued::Node(PTR)],
+        "binder_passed_handle_on_owner_list"
+    );
+    crate::test_assert_eq!(fix.thread_todo(), vec![], "binder_passed_handle_not_on_sender_list");
+    crate::test_assert_eq!(test_support::ref_counts(second, PTR), (1, 0), "binder_passed_handle_ref");
+
+    // The owner read the report: another pass of the same kind to a
+    // fourth process queues nothing.
+    fix.mark_reported(PTR, true, true);
+    test_support::drain_proc_todo(fix.sender());
+    fix.pass_handle(second, second_desc, third, true);
+    crate::test_assert_eq!(test_support::proc_todo(fix.sender()), vec![], "binder_reported_pass_not_requeued");
+    crate::test_assert_eq!(fix.thread_todo(), vec![], "binder_reported_pass_not_on_sender_list");
+    crate::test_assert_eq!(test_support::ref_counts(third, PTR), (1, 0), "binder_reported_pass_ref");
+}
+
 pub fn test_binder() {
     crate::tests::test_group_start("binder");
     test_alloc_recycle();
     test_ev_names();
     test_devno_ctx();
+    test_node_work_on_sending_thread();
+    test_node_work_reported_once();
+    test_node_work_for_passed_handle();
 }

@@ -6,8 +6,76 @@
 //!
 //! Includes: poll, select, pselect6, epoll_create, epoll_create1, epoll_ctl, epoll_wait,
 //! epoll_pwait, eventfd, eventfd2, getrandom, read_input_event
+//!
+//! unsafe-slim L7: this service file is safe by construction — every
+//! genuinely-unsafe edge it needs (intrusive lists, unshared-box
+//! borrows/reclaims, park-unwind) lives in `super::edges` with an
+//! INV-SYSC contract, and user-memory copies go through
+//! `crate::arch::uaccess_safe`.
 
+
+use crate::list::ListHead;
+use crate::process::task::Task;
 use super::*;
+use super::edges;
+
+/// The registry trampoline for EpollFile (crate-plan step 2): performs
+/// the pinned EPOLLET re-arm + wake. Register side of the type-erased
+/// WakeFn — all epoll-instance detail stays here, on the service side.
+fn epoll_wake_trampoline(ep: *mut u8, file_id: u64) {
+    let ep = ep as *mut EpollFile;
+    // The binding existed under the shard lock when this trampoline was
+    // collected, and the pin below keeps the box alive through the pass
+    // (INV-SYSC-2; the registry's collect-inside/unlock-outside shape).
+    let epoll = edges::boxed_ref(ep as *mut EpollFile);
+    // F4: the pin is now acquired by the registry's collect loop UNDER
+    // the shard lock (the binding proves liveness there); this
+    // trampoline runs entirely inside the pin's protection.
+    {
+        let mut entries = epoll.entries.lock_irqsave();
+        let head = entries.init_once();
+        let mut cur = edges::list_first(head);
+        while cur != head {
+            let entry: &mut EpollEntry = edges::list_entry_mut(cur);
+            cur = edges::list_next(cur);
+            if entry.file_id == file_id && entry.events & epoll_events::EPOLLET != 0 {
+                entry.last_reported = 0;
+            }
+        }
+    }
+    epoll.wait_queue.wake_up_all();
+}
+
+fn ep_erased(ep: *mut EpollFile) -> *mut u8 { ep as *mut u8 }
+
+/// The registry's pin edge for EpollFile (F4): acquire runs UNDER the
+/// shard lock where the binding proves the box is alive; release runs
+/// after the trampoline's last touch. Plain fetch_add/sub on the
+/// instance's notify_pins — no box dereference beyond the counter.
+fn epoll_pin_edge(ep: *mut u8, release: bool) {
+    // INV-SYSC-2 edge: the acquire arm runs under the shard lock where
+    // the binding proves the box is alive; the release arm runs while
+    // the pin just taken is still held. boxed_ref is the audited
+    // borrow edge; only the counter word is touched.
+    let epoll = edges::boxed_ref(ep as *mut EpollFile);
+    let pins = &epoll.notify_pins;
+    if release {
+        pins.fetch_sub(1, core::sync::atomic::Ordering::Release);
+    } else {
+        pins.fetch_add(1, core::sync::atomic::Ordering::Acquire);
+    }
+}
+
+
+// The event-notification plumbing moved to the framework home
+// (fs/event_notify.rs, crate-plan step 2); historical paths re-export.
+pub use crate::fs::event_notify::{poll_events, epoll_events, EPollEvent};
+use crate::fs::event_notify::{
+    self, epoll_notify_file, epoll_wake_register, epoll_wake_unregister,
+    epoll_wake_unregister_all, signalfd_notify_task, signalfd_register,
+    signalfd_unregister, PinFn,
+};
+use crate::fs::event_notify::{EpollWakeNode, WakeFn};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// pollfd structure (struct pollfd)
@@ -19,68 +87,16 @@ pub struct PollFd {
     pub revents: u16,
 }
 
-/// poll event types
-pub mod poll_events {
-    pub const POLLIN: u16 = 0x0001;
-    pub const POLLPRI: u16 = 0x0002;
-    pub const POLLOUT: u16 = 0x0004;
-    pub const POLLERR: u16 = 0x0008;
-    pub const POLLHUP: u16 = 0x0010;
-    pub const POLLNVAL: u16 = 0x0020;
-    pub const POLLRDNORM: u16 = 0x0040;
-    pub const POLLRDBAND: u16 = 0x0080;
-    pub const POLLWRNORM: u16 = 0x0100;
-    pub const POLLWRBAND: u16 = 0x0200;
-    /// POLLRDHUP (Linux _POLLRDHUP; the epoll EPOLLRDHUP bit has the same
-    /// 0x2000 value). Maskable, like the other readiness bits.
-    pub const POLLRDHUP: u16 = 0x2000;
-}
-
-/// epoll_event structure
-// Linux uapi packs epoll_event ONLY on x86-64
-// (include/uapi/linux/eventpoll.h: EPOLL_PACKED under __x86_64__); every
-// other arch — riscv64 included — uses the natural C layout: events@0,
-// data@8, 16-byte records. glibc and musl mirror the uapi (verified:
-// Ubuntu 22.04 riscv64 glibc sizeof(epoll_event)=16, data@8; musl 1.2.5
-// applies __packed__ only under __x86_64__).
-//
-// R72: making the struct unconditionally packed fixed the x86_64 stride
-// (LTP epoll_wait01) but broke riscv64: the kernel wrote 12-byte records
-// with data@4 while both riscv64 libcs read 16-byte records with data@8,
-// so every `data` cookie came back as a mix of padding and neighboring
-// bytes — Xorg's InputThread dereferenced a mangled epoll cookie and
-// SIGSEGV'd at 0x4000b80 on every boot (deterministic, t=8s), which with
-// force-unblocked synchronous signals took the whole server down. Keep
-// each arch byte-identical to its uapi shape.
-#[cfg_attr(feature = "x86_64", repr(C, packed))]
-#[cfg_attr(not(feature = "x86_64"), repr(C))]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct EPollEvent {
-    pub events: u32,
-    pub data: u64,
-}
-
-/// epoll event types
-pub mod epoll_events {
-    pub const EPOLLIN: u32 = 0x00000001;
-    pub const EPOLLPRI: u32 = 0x00000002;
-    pub const EPOLLOUT: u32 = 0x00000004;
-    pub const EPOLLERR: u32 = 0x00000008;
-    pub const EPOLLHUP: u32 = 0x00000010;
-    pub const EPOLLRDHUP: u32 = 0x00002000;
-    pub const EPOLLONESHOT: u32 = 0x40000000;
-    pub const EPOLLET: u32 = 1 << 31;
-}
 
 /// epoll operation types
 pub mod epoll_ctl_ops {
+    use super::{epoll_wake_register, epoll_wake_unregister, ep_erased, epoll_wake_trampoline};
     pub const EPOLL_CTL_ADD: i32 = 1;
     pub const EPOLL_CTL_DEL: i32 = 2;
     pub const EPOLL_CTL_MOD: i32 = 3;
 }
 
 // Global epoll instance counter (simplified implementation)
-static EPOLL_INSTANCE_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 /// epoll_wait re-check interval (P1 busy-yield elimination): waiters sleep
 /// on the instance's wait queue and are re-woken at least every 10ms to
@@ -106,6 +122,9 @@ const EPOLL_RECHECK_JIFFIES: u64 = {
 /// fix). For that whole window every other thread touching that epoll's
 /// entries spins; that stall was the terminal wedge of the failing OH
 /// boots (CPU frozen at pc=0x103 spinning on an EpollFile.entries lock).
+#[repr(C)]
+// F3 twin: same container_of discipline as EpollWakeNode — `list` feeds
+// offset-based container_of, so the layout must be C-fixed.
 #[repr(C)]
 struct EpollEntry {
     list: crate::list::ListHead,
@@ -189,27 +208,6 @@ struct EpollFile {
 // Epoll wake registry (groundwork for fd-side callback wakeups)
 // ============================================================================
 
-/// Monitored-file identity → epoll instances watching it.
-///
-/// `epoll_ctl(ADD)` binds (file_id, *mut EpollFile); fd-side data-arrival
-/// points (unix socket enqueue, peer EOF, ...) call
-/// `epoll_notify_file(file.file_id)` to (a) re-arm edge-triggered
-/// registrations — resetting their readiness snapshot so the next
-/// epoll_wait reports the arrival — and (b) wake any blocked waiters.
-/// This is the load-bearing wake path for edge-triggered users: Xorg's
-/// client sockets are EPOLLET, and a snapshot-only model silently swallows
-/// an arrival that lands between a drain and the next wait (the write
-/// edge happened while the entry still said "already reported").
-/// Wrapper so the raw-pointer registry is `Send` (entries are only touched
-/// under the registry lock; epoll pointers are unregistered in the owning
-/// EpollFile's close op before the box is freed).
-struct EpollWakeRegistry {
-    bindings: alloc::vec::Vec<(u64, *mut EpollFile)>,
-}
-// SAFETY: pointers are only dereferenced under the lock and are removed
-// in the owning epoll's close op, which runs before the box is freed.
-unsafe impl Send for EpollWakeRegistry {}
-
 // ============================================================================
 // EPOLL_WAKE_REGISTRY sharding (leg-31, 8.10 lever L3)
 // ============================================================================
@@ -227,426 +225,6 @@ unsafe impl Send for EpollWakeRegistry {}
 // EPOLL_WAKE_TOTAL keeps the sc103 diagnostic meaningful (a whole-registry
 // size) without taking every shard lock to count.
 
-const EPOLL_WAKE_SHARDS: usize = 64;
-
-/// One (file_id → epoll instance) binding. `list` is the FIRST field so a
-/// node pointer doubles as its `ListHead` pointer (the container_of cast
-/// is then a no-op) — same trick as `RcuHead`.
-#[repr(C)]
-struct EpollWakeNode {
-    list: crate::list::ListHead,
-    file_id: u64,
-    ep: *mut EpollFile,
-}
-// SAFETY: same contract as EpollWakeRegistry: `ep` is only dereferenced
-// while the binding is linked (shard lock held or pinned per notify_pins),
-// and the node is unlinked before the epoll's close op frees the box.
-unsafe impl Send for EpollWakeNode {}
-
-/// ALLOCATION-FREE SHARD BODY (115th, allocator-under-shard-lock hunt):
-/// the shard is an intrusive list of `EpollWakeNode`s — linking and
-/// unlinking are two pointer writes, and the NODE is Box-allocated /
-/// freed OUTSIDE the shard's irqsave section. The previous
-/// `Vec<(u64, *mut EpollFile)>` body pushed (and on capacity growth,
-/// ALLOCATED) inside the lock: an allocation whose per-CPU magazine row
-/// was empty takes the small_alloc class lock and can walk pages / touch
-/// the buddy under it — sections measured at 300 ms of real KVM time
-/// under OH-boot churn (rux:allocwatch (retired dfx=allocwatch), lb268). For that whole window
-/// every producer mapping to the shard spins IRQs-off in
-/// epoll_notify_file's lock_irqsave, no CPU on the box reports a
-/// quiescent state, and the fdreap grace round prints
-/// RCU-GP-BOUND site=fdreap-close — the exact print that fires
-/// immediately before the OH boot deadlock wedge (DEADLOCK: spinlock
-/// stuck ... EPOLL_WAKE_SHARDED + soft lockups). The sentinel cannot
-/// self-reference in a const initializer, so it is lazily `init()`ed on
-/// first acquisition (`init_once`, under the shard lock).
-struct EpollWakeShard {
-    head: crate::list::ListHead,
-}
-// SAFETY: same contract as EpollWakeRegistry (now the per-shard type).
-unsafe impl Send for EpollWakeShard {}
-
-impl EpollWakeShard {
-    /// Return the sentinel pointer, self-linking it on first use. Must be
-    /// called with the shard lock held.
-    #[inline]
-    fn init_once(&mut self) -> *mut crate::list::ListHead {
-        if self.head.next.is_null() {
-            self.head.init();
-        }
-        &mut self.head as *mut crate::list::ListHead
-    }
-}
-
-static EPOLL_WAKE_SHARDED: [crate::sync::spinlock::Spinlock<EpollWakeShard>; EPOLL_WAKE_SHARDS] =
-    [const {
-        crate::sync::spinlock::Spinlock::new(EpollWakeShard {
-            head: crate::list::ListHead::new(),
-        })
-    }; EPOLL_WAKE_SHARDS];
-
-// Live bindings per shard (leg-36 notify fast path), index-matched to
-// EPOLL_WAKE_SHARDED. Moved ONLY inside the shard lock's critical
-// sections (register increments, unregister_* decrement), exactly like
-// WaitQueueHead::waiters: a 0 read with Acquire proves the shard has
-// no bindings, so epoll_notify_file — which runs on EVERY unix-socket
-// enqueue and EOF in the system — returns after one load instead of
-// taking the shard's irqsave lock and scanning it. Lost-notification
-// safety mirrors the waitqueue argument: a notify that reads 0 runs
-// before a concurrent epoll_ctl ADD's in-lock increment publishes, and
-// whether an entry being added right now catches an arrival happening
-// right now is already racy in the reference kernel (the watch begins
-// at ctl return). False positives (count > 0 while the shard is empty
-// between an unregister and the load) just take the lock and find
-// nothing, as before.
-static EPOLL_SHARD_N: [core::sync::atomic::AtomicUsize; EPOLL_WAKE_SHARDS] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; EPOLL_WAKE_SHARDS];
-
-static EPOLL_WAKE_TOTAL: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-#[inline]
-fn epoll_shard_index(file_id: u64) -> usize {
-    // file_id starts at 1 and increments; mask is even because
-    // EPOLL_WAKE_SHARDS is a power of two.
-    (file_id as usize) & (EPOLL_WAKE_SHARDS - 1)
-}
-
-#[inline]
-fn epoll_wake_shard(file_id: u64) -> &'static crate::sync::spinlock::Spinlock<EpollWakeShard> {
-    &EPOLL_WAKE_SHARDED[epoll_shard_index(file_id)]
-}
-
-/// Data arrived on (or readiness otherwise rose for) an open file
-/// description: wake every epoll instance watching it and re-arm their
-/// edge-triggered entries so the next epoll_wait reports the edge.
-///
-/// Lock order: registry → per-epoll `entries`. Every other site that
-/// touches both takes them one at a time (ctl drops `entries` before
-/// calling the registry helpers), so this nesting cannot deadlock.
-/// (3d5f24f11 note: the notify path itself no longer nests the two — it
-/// collects targets under the shard lock, releases it, then takes
-/// `entries` bare.)
-///
-/// Safe against stale pointers: each collected target is PINNED
-/// (`notify_pins`, taken under the shard lock where the binding proves
-/// liveness) and `epoll_file_close` drains the pin count to zero after
-/// `epoll_wake_unregister_all` and before `Box::from_raw` — a pointer
-/// collected here stays alive through the entries pass and the wake even
-/// if the owning epoll's last fd closes concurrently.
-pub fn epoll_notify_file(file_id: u64) {
-    // leg-36 lock-free empty-shard fast path: with no epoll bound in
-    // this file's shard (pbench pairs, pipe-only processes, most
-    // one-shot tools — and every producer before the first epoll_ctl
-    // on the box), one Acquire load replaces the shard irqsave
-    // lock/unlock pair and the scan below.
-    if EPOLL_SHARD_N[epoll_shard_index(file_id)]
-        .load(core::sync::atomic::Ordering::Acquire) == 0
-    {
-        // 120th input hunt: an empty shard for this file means NO epoll
-        // ever bound this file id — the exact datum for the opened-but-
-        // never-read face.
-        if crate::trace::EVENT_INPUTTRACE.armed()
-            && file_id != 0
-        {
-            static MISS_N: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            let mn = MISS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if mn < 24 {
-                crate::pr_warn!("IN-NOTIFY-MISS #{} fid={:#x} (no epoll bound)", mn, file_id);
-            }
-        }
-        return;
-    }
-    // sc103: every unix-socket enqueue runs this IRQ-save scan —
-    // sharded since leg-31 (L3), so the scan is O(bindings in THIS
-    // shard), not O(total registry); the leak symptom the original hunt
-    // chased (dead processes' epolls growing the registry) now shows up
-    // as the TOTAL counter. Name sizes BEFORE taking the lock (printk
-    // discipline). 110th: the census print rides rux:epolltrace (retired dfx=epolltrace) (~57
-    // lines per perf boot in the spawn window).
-    {
-        static EPN_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        let n = EPN_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n < 400
-            && (n < 40 || n % 10 == 0)
-            && crate::trace::EVENT_EPOLL_DELIVERY.armed()
-        {
-            crate::pr_warn!(
-                "epollnotify#{}: registry_total={} this_fid={:#x}",
-                n,
-                EPOLL_WAKE_TOTAL.load(core::sync::atomic::Ordering::Relaxed),
-                file_id
-            );
-        }
-    }
-    // DEADLOCK FIX (AB-BA, 2026-11-12): the old code held the shard
-    // lock while taking epoll.entries.lock and calling wake_up_all —
-    // while epoll_file_close holds entries and takes ALL shard locks
-    // (epoll_wake_unregister_all). Thread A (notify) held shard and
-    // wanted entries; thread B (close) held entries and wanted shard.
-    //
-    // Fix: collect the epoll pointers under the shard lock, RELEASE
-    // the shard lock, THEN touch entries and wake. Fixed-size stack
-    // arrays — NO allocation under the shard lock (allocating there
-    // AB-BAs with any close-path allocation that holds the allocator
-    // lock and wants a shard lock).
-    //
-    // USE-AFTER-FREE FIX (114th audit, 2026-11-12): releasing the shard
-    // lock before dereferencing the collected pointer opened a window —
-    // CPU A (notify) collects `ep` and drops the shard lock; CPU B
-    // (last-Arc close) runs epoll_wake_unregister_all (takes the same
-    // shard lock, removes the binding) and Box::from_raw FREES the
-    // instance; CPU A then locks `ep.entries` on freed (possibly
-    // reallocated) memory. The notify path holds no Arc — the R20-5
-    // last-reference discipline does not cover it — so the fix is a pin
-    // count: take a pin on each target INSIDE the shard critical section
-    // (the binding's presence proves the box is alive: the free runs
-    // strictly after the unregister sweep of this very shard), and
-    // epoll_file_close drains `notify_pins` to zero after unregister_all
-    // before freeing. Pin hold time is one entries pass + one wake (no
-    // allocation, no blocking on other locks than `entries`), so the
-    // close-side drain is bounded.
-    const MAX_TARGETS: usize = 32;
-    // Retry bound: the batch loop below re-scans the shard until every
-    // watcher of `file_id` has been processed (the old pre-shard code
-    // woke ALL of them; silently stopping at 32 would swallow the ET
-    // re-arm for watchers 33+ — a lost-edge wedge). 4 passes cover 128
-    // distinct instances on one description, far beyond any real load;
-    // beyond that, warn once and rely on the direct file-queue wakes.
-    const MAX_PASSES: usize = 4;
-    let mut done: [*mut EpollFile; MAX_TARGETS * MAX_PASSES] =
-        [core::ptr::null_mut(); MAX_TARGETS * MAX_PASSES];
-    let mut n_done = 0usize;
-    loop {
-        let mut targets: [*mut EpollFile; MAX_TARGETS] = [core::ptr::null_mut(); MAX_TARGETS];
-        let mut n_targets = 0usize;
-        {
-            let mut registry = epoll_wake_shard(file_id).lock_irqsave();
-            // Intrusive-list walk (115th): read-only pass, no allocation,
-            // no unlink — the scan cannot stall behind the allocator.
-            // SAFETY: every node reachable from the sentinel is linked
-            // under this shard lock, and nodes are only unlinked under it.
-            let head = registry.init_once();
-            let mut cur = unsafe { (*head).next };
-            while cur != head {
-                // SAFETY: cur is a linked node's `list` field (first
-                // field of EpollWakeNode — the cast IS the container_of).
-                let node = unsafe { &*(cur as *mut EpollWakeNode) };
-                cur = unsafe { (*cur).next };
-                if node.file_id != file_id {
-                    continue;
-                }
-                let ep = node.ep;
-                if done[..n_done].contains(&ep) {
-                    continue; // already woken in an earlier pass
-                }
-                if n_targets < MAX_TARGETS {
-                    // SAFETY: the binding exists under this shard lock, so
-                    // epoll_file_close has not freed the instance yet (its
-                    // free runs after unregister_all took this lock and
-                    // removed this binding). Touching the pin field is
-                    // therefore in-bounds live memory.
-                    unsafe {
-                        (*ep).notify_pins.fetch_add(1, core::sync::atomic::Ordering::Acquire);
-                    }
-                    targets[n_targets] = ep;
-                    n_targets += 1;
-                }
-            }
-        }
-        if n_targets == 0 {
-            break; // every watcher of this file_id has been processed
-        }
-        // SAFETY: each target is pinned (see the pin block above); the box
-        // cannot be freed until the matching fetch_sub drops the last pin.
-        for &ep in targets[..n_targets].iter() {
-            let epoll = unsafe { &*ep };
-            {
-                let mut entries = epoll.entries.lock();
-                // Intrusive-list walk (117th): read-modify pass, no
-                // allocation — the re-arm cannot stall behind the
-                // allocator while every other thread on this epoll spins.
-                let head = entries.init_once();
-                // SAFETY: every node reachable from the sentinel is linked
-                // under this entries lock, and nodes are only unlinked
-                // under it.
-                let mut cur = unsafe { (*head).next };
-                while cur != head {
-                    // SAFETY: cur is a linked EpollEntry's `list` field
-                    // (first field — the cast IS the container_of).
-                    let entry = unsafe { &mut *(cur as *mut EpollEntry) };
-                    cur = unsafe { (*cur).next };
-                    if entry.file_id == file_id && entry.events & epoll_events::EPOLLET != 0 {
-                        // New arrival = a fresh readiness edge, even if the
-                        // previous one was reported and never observed idle.
-                        entry.last_reported = 0;
-                    }
-                }
-            }
-            epoll.wait_queue.wake_up_all();
-            // Release the pin AFTER the last touch of the instance.
-            epoll.notify_pins.fetch_sub(1, core::sync::atomic::Ordering::Release);
-            if n_done < done.len() {
-                done[n_done] = ep;
-                n_done += 1;
-            }
-        }
-        if n_done >= done.len() {
-            static MANY_N: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            let n = MANY_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if n < 8 {
-                crate::pr_warn!(
-                    "epollnotify: {} watchers of fid={:#x} exceed the retry bound; excess rely on file-queue wakes",
-                    n_done,
-                    file_id
-                );
-            }
-            break;
-        }
-    }
-}
-
-/// Bind (file_id → epoll instance). Idempotent per pair.
-///
-/// ALLOCATION DISCIPLINE (115th): the node is Box-allocated BEFORE the
-/// shard lock is taken and (on the idempotent re-add path) freed AFTER it
-/// is released — nothing inside the irqsave section can touch the
-/// allocator. The previous Vec::push allocated on capacity growth under
-/// the lock; when the magazine row was empty that put the whole
-/// class-lock refill (page walk, buddy) inside an IRQ-off section.
-fn epoll_wake_register(file_id: u64, ep: *mut EpollFile) {
-    let shard = epoll_shard_index(file_id);
-    // SAFETY: node is uniquely owned here; linked only under the shard
-    // lock below (or freed on the idempotent path, still uniquely owned).
-    let node = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(EpollWakeNode {
-        list: crate::list::ListHead::new(),
-        file_id,
-        ep,
-    }));
-    let mut linked = false;
-    {
-        let mut registry = EPOLL_WAKE_SHARDED[shard].lock_irqsave();
-        let head = registry.init_once();
-        let mut exists = false;
-        // SAFETY: read-only walk of linked nodes under the shard lock.
-        let mut cur = unsafe { (*head).next };
-        while cur != head {
-            // SAFETY: cur is a linked EpollWakeNode's `list` (first field).
-            let n = unsafe { &*(cur as *mut EpollWakeNode) };
-            if n.file_id == file_id && n.ep == ep {
-                exists = true;
-                break;
-            }
-            cur = unsafe { (*cur).next };
-        }
-        if !exists {
-            // SAFETY: node's list is initialized (fresh) and unlinked;
-            // head is this shard's sentinel, held under the lock.
-            unsafe { (*node).list.add_tail(head); }
-            EPOLL_WAKE_TOTAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            // In-section publish (see EPOLL_SHARD_N): before the lock
-            // release, so a concurrent notify's fast-path load pairs with
-            // this increment.
-            EPOLL_SHARD_N[shard].fetch_add(1, core::sync::atomic::Ordering::Release);
-            linked = true;
-        }
-    }
-    if !linked {
-        // Idempotent re-add: reclaim the spare node OUTSIDE the lock.
-        // SAFETY: never linked; still uniquely owned.
-        unsafe { drop(alloc::boxed::Box::from_raw(node)); }
-    }
-}
-
-/// Drop every binding for `ep` (epoll instance teardown). An instance may
-/// watch many file_ids across shards, so sweep them all (cold path: runs
-/// once per epoll close).
-///
-/// Unlinked nodes are freed OUTSIDE the shard sections (batched): the free
-/// can hit the allocator's slow path, which must never run under one of
-/// these irqsave locks (see epoll_wake_register).
-fn epoll_wake_unregister_all(ep: *mut EpollFile) {
-    const BATCH: usize = 32;
-    let mut batch: [*mut EpollWakeNode; BATCH] = [core::ptr::null_mut(); BATCH];
-    for (shard, registry) in EPOLL_WAKE_SHARDED.iter().enumerate() {
-        loop {
-            let mut n_batch = 0usize;
-            let mut hit_end;
-            {
-                let mut registry = registry.lock_irqsave();
-                let head = registry.init_once();
-                // SAFETY: walk under the shard lock; unlinking captures
-                // `next` before `del`, and unlinked nodes are unreachable
-                // to every other CPU once `del` lands under this lock.
-                let mut cur = unsafe { (*head).next };
-                hit_end = true;
-                while cur != head {
-                    let next = unsafe { (*cur).next };
-                    // SAFETY: cur is a linked EpollWakeNode's `list`.
-                    let n = unsafe { &mut *(cur as *mut EpollWakeNode) };
-                    if n.ep == ep && n_batch < BATCH {
-                        // SAFETY: n.list is linked in this shard's list.
-                        unsafe { n.list.del(); }
-                        batch[n_batch] = cur as *mut EpollWakeNode;
-                        n_batch += 1;
-                        EPOLL_WAKE_TOTAL.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-                        EPOLL_SHARD_N[shard].fetch_sub(1, core::sync::atomic::Ordering::Release);
-                    } else if n.ep == ep && n_batch >= BATCH {
-                        // More matches than the batch holds: stop at the
-                        // sentinel and re-lock for another pass.
-                        hit_end = false;
-                        break;
-                    }
-                    cur = next;
-                }
-            }
-            // Free the unlinked nodes with NO shard lock held.
-            // SAFETY: each was unlinked under the shard lock above; nodes
-            // are reachable only through the shard lists.
-            for i in 0..n_batch {
-                unsafe { drop(alloc::boxed::Box::from_raw(batch[i])); }
-                batch[i] = core::ptr::null_mut();
-            }
-            if hit_end {
-                break; // this shard has no bindings left for `ep`
-            }
-        }
-    }
-}
-
-/// Drop bindings for (file_id, ep) (epoll_ctl DEL). At most one node
-/// matches (register dedups per pair).
-fn epoll_wake_unregister(file_id: u64, ep: *mut EpollFile) {
-    let shard = epoll_shard_index(file_id);
-    let mut dead: core::option::Option<*mut EpollWakeNode> = None;
-    {
-        let mut registry = EPOLL_WAKE_SHARDED[shard].lock_irqsave();
-        let head = registry.init_once();
-        // SAFETY: walk under the shard lock; the matching node is unlinked
-        // and freed after the lock is released.
-        let mut cur = unsafe { (*head).next };
-        while cur != head {
-            let next = unsafe { (*cur).next };
-            // SAFETY: cur is a linked EpollWakeNode's `list`.
-            let n = unsafe { &mut *(cur as *mut EpollWakeNode) };
-            if n.file_id == file_id && n.ep == ep {
-                // SAFETY: n.list is linked in this shard's list.
-                unsafe { n.list.del(); }
-                dead = Some(cur as *mut EpollWakeNode);
-                EPOLL_WAKE_TOTAL.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-                EPOLL_SHARD_N[shard].fetch_sub(1, core::sync::atomic::Ordering::Release);
-                break;
-            }
-            cur = next;
-        }
-    }
-    if let Some(n) = dead {
-        // SAFETY: unlinked above; reachable only through the shard list.
-        unsafe { drop(alloc::boxed::Box::from_raw(n)); }
-    }
-}
 
 /// rux:socksnap (retired dfx=socksnap) (b20 epoll wedge hunt): dump the epoll instances watching
 /// `file_id` — one line per instance with owner, completed-wait count, and
@@ -665,14 +243,14 @@ pub fn epoll_dump_for_file(file_id: u64) {
     let mut out: alloc::vec::Vec<(usize, u32, u64, alloc::vec::Vec<(i32, u32, u64, u32, u64)>)> =
         alloc::vec::Vec::new();
     {
-        let mut registry = epoll_wake_shard(file_id).lock_irqsave();
-        // SAFETY: read-only walk of linked nodes under the shard lock.
+        let mut registry = event_notify::epoll_wake_shard(file_id).lock_irqsave();
+        // Read-only walk of linked nodes under the shard lock
+        // (INV-SYSC-1 via edges::list_*).
         let head = registry.init_once();
-        let mut cur = unsafe { (*head).next };
+        let mut cur = edges::list_first(head);
         while cur != head {
-            // SAFETY: cur is a linked EpollWakeNode's `list` (first field).
-            let node = unsafe { &*(cur as *mut EpollWakeNode) };
-            cur = unsafe { (*cur).next };
+            let node: &EpollWakeNode = event_notify::list_entry_pub(cur);
+            cur = edges::list_next(cur);
             if node.file_id != file_id {
                 continue;
             }
@@ -681,25 +259,22 @@ pub fn epoll_dump_for_file(file_id: u64) {
             if out.iter().any(|(p, _, _, _)| *p == ep_usize) {
                 continue; // one line per instance, not per binding
             }
-            // SAFETY: `ep` is alive while we hold the registry lock (see
-            // epoll_interest_snapshot).
-            let epoll = unsafe { &*ep };
+            // `ep` is alive while we hold the registry lock (see
+            // epoll_interest_snapshot) — INV-SYSC-2.
+            let epoll = edges::boxed_ref(ep as *mut EpollFile);
             let owner = epoll.owner_pid;
             let waits = epoll.wait_count;
             let mut row: alloc::vec::Vec<(i32, u32, u64, u32, u64)> =
                 alloc::vec::Vec::with_capacity(24);
             {
-                let mut entries = epoll.entries.lock();
+                let mut entries = epoll.entries.lock_irqsave();
                 // Intrusive-list walk (117th): read-only pass, no
                 // allocation under the entries lock (row is pre-sized).
                 let head = entries.init_once();
-                // SAFETY: read-only walk of nodes linked under this lock.
-                let mut cur = unsafe { (*head).next };
+                let mut cur = edges::list_first(head);
                 while cur != head {
-                    // SAFETY: cur is a linked EpollEntry's `list` (first
-                    // field).
-                    let entry = unsafe { &*(cur as *mut EpollEntry) };
-                    cur = unsafe { (*cur).next };
+                    let entry: &EpollEntry = edges::list_entry(cur);
+                    cur = edges::list_next(cur);
                     if row.len() < 24 {
                         row.push((
                             entry.fd,
@@ -759,42 +334,60 @@ pub fn epoll_interest_snapshot() {
         // Sharded since leg-31: sweep the shards one lock at a time
         // (never nested — same release-before-next discipline as the
         // original single-lock pass). Diagnostic-only path (socksnap).
-        for shard in EPOLL_WAKE_SHARDED.iter() {
+        for shard in crate::fs::event_notify::EPOLL_WAKE_SHARDED.iter() {
             let mut registry = shard.lock_irqsave();
-            // SAFETY: read-only walk of linked nodes under the shard lock.
+            // Read-only walk of linked nodes under the shard lock
+            // (INV-SYSC-1 via edges::list_*).
             let head = registry.init_once();
-            let mut cur = unsafe { (*head).next };
+            let mut cur = edges::list_first(head);
             while cur != head {
-                // SAFETY: cur is a linked EpollWakeNode's `list`.
-                let node = unsafe { &*(cur as *mut EpollWakeNode) };
-                cur = unsafe { (*cur).next };
+                let node: &EpollWakeNode = event_notify::list_entry_pub(cur);
+                cur = edges::list_next(cur);
                 let ep = node.ep;
                 let ep_usize = ep as usize;
                 if out.iter().any(|(p, _, _, _)| *p == ep_usize) {
                     continue; // one line per instance, not per binding
                 }
-                // SAFETY: `ep` came from Box::into_raw in sys_epoll_create and
-                // its close op unregisters the binding before freeing, so it is
-                // alive while we hold the registry lock.
-                let epoll = unsafe { &*ep };
+                // `ep` came from Box::into_raw in sys_epoll_create and its
+                // close op unregisters the binding before freeing, so it is
+                // alive while we hold the registry lock (INV-SYSC-2).
+                //
+                // INV-SYSC-2 violation guard (khungtaskd panics, 2026-12-01:
+                // a NULL ep reached this deref on the x86 Ubuntu boot and
+                // killed the kernel from a DIAGNOSTIC context — boxed_ref's
+                // assert at unsafe.rs:138, the same face as the riscv boot's
+                // "binder BinderThread null entry" misread). A diagnostic
+                // must never fault: skip the node, name the violation (the
+                // registry must never hold a NULL ep — whoever linked it is
+                // the bug), budget-capped like every probe print.
+                if ep.is_null() {
+                    static NULL_EP_SEEN: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    let n = NULL_EP_SEEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if n < 8 {
+                        crate::pr_err!(
+                            "socksnap: NULL-ep wake node (INV-SYSC-2 violation) file_id={:#x} skipped — the registry linked an unowned binding",
+                            node.file_id,
+                        );
+                    }
+                    continue;
+                }
+                let epoll = edges::boxed_ref(ep as *mut EpollFile);
                 let owner = epoll.owner_pid;
                 let waits = epoll.wait_count;
                 let mut row: alloc::vec::Vec<(i32, u32, u64, u32, u64)> =
                     alloc::vec::Vec::with_capacity(24);
                 let mut total: usize = 0;
                 {
-                    let mut entries = epoll.entries.lock();
+                    let mut entries = epoll.entries.lock_irqsave();
                     // Intrusive-list walk (117th): read-only pass, no
                     // allocation under the entries lock (row is pre-sized;
                     // `total` counts every entry, past the 24-row cap).
                     let head = entries.init_once();
-                    // SAFETY: read-only walk of nodes linked under this lock.
-                    let mut cur = unsafe { (*head).next };
+                    let mut cur = edges::list_first(head);
                     while cur != head {
-                        // SAFETY: cur is a linked EpollEntry's `list`
-                        // (first field).
-                        let entry = unsafe { &*(cur as *mut EpollEntry) };
-                        cur = unsafe { (*cur).next };
+                        let entry: &EpollEntry = edges::list_entry(cur);
+                        cur = edges::list_next(cur);
                         total += 1;
                         if row.len() < 24 {
                             row.push((
@@ -842,16 +435,17 @@ fn epoll_file_close(file: &crate::fs::File) -> i32 {
     // epoll_ctl/epoll_wait can be dereferencing it — every path that
     // touches private_data holds an fd-table Arc clone. Previously the
     // Box (and its entries Vec) leaked on every epoll create+close.
-    // SAFETY: private_data is an UnsafeCell; we hold &File for the last
-    // reference, so no concurrent mutable access.
-    if let Some(ptr) = unsafe { *file.private_data.get() } {
+    // private_data is an UnsafeCell; we hold &File for the last
+    // reference, so no concurrent mutable access (INV-SYSC-2 /
+    // INV-PROC-NSFILE edges below).
+    if let Some(ptr) = file.private_data_ptr() {
         // P1: purge this instance's wake-registry bindings BEFORE freeing
         // so epoll_notify_file can never touch a dangling queue.
-        // SAFETY: ptr came from Box::into_raw in sys_epoll_create and is
-        // uniquely owned by this File.
-        unsafe {
-            let epoll = &mut *(ptr as *mut EpollFile);
-            epoll_wake_unregister_all(ptr as *mut EpollFile);
+        // ptr came from Box::into_raw in sys_epoll_create and is
+        // uniquely owned by this File (INV-SYSC-2 exclusive arm).
+        {
+            let epoll = edges::boxed_mut(ptr as *mut EpollFile);
+            epoll_wake_unregister_all(ptr as *mut u8);
             // UAF drain (114th audit): a concurrent epoll_notify_file may
             // have collected this pointer under a shard lock just before
             // the unregister sweep removed the binding, and may still be
@@ -881,23 +475,23 @@ fn epoll_file_close(file: &crate::fs::File) -> i32 {
                     let mut n_batch = 0usize;
                     let mut hit_end;
                     {
-                        let mut entries = epoll.entries.lock();
+                        let mut entries = epoll.entries.lock_irqsave();
                         let head = entries.init_once();
-                        // SAFETY: walk under the entries lock; `next` is
-                        // captured before the unlink, and an unlinked node
-                        // is unreachable to every other CPU once `del`
-                        // lands under this lock.
-                        let mut cur = unsafe { (*head).next };
+                        // Walk under the entries lock; `next` is captured
+                        // before the unlink, and an unlinked node is
+                        // unreachable to every other CPU once the unlink
+                        // lands under this lock (INV-SYSC-1).
+                        let mut cur = edges::list_first(head);
                         hit_end = true;
                         while cur != head {
-                            let next = unsafe { (*cur).next };
-                            // SAFETY: cur is a linked EpollEntry's `list`
-                            // (first field); the node was Box::into_raw'd
-                            // in sys_epoll_ctl and is reachable only
-                            // through this list.
-                            let node = unsafe { &mut *(cur as *mut EpollEntry) };
+                            let next = edges::list_next(cur);
+                            // cur is a linked EpollEntry's `list` (first
+                            // field); the node was Box::into_raw'd in
+                            // sys_epoll_ctl and is reachable only through
+                            // this list.
+                            let node: &mut EpollEntry = edges::list_entry_mut(cur);
                             if n_batch < CLOSE_BATCH {
-                                unsafe { node.list.del(); }
+                                list_unlink(&mut node.list);
                                 batch[n_batch] = node as *mut EpollEntry;
                                 n_batch += 1;
                             } else {
@@ -907,11 +501,11 @@ fn epoll_file_close(file: &crate::fs::File) -> i32 {
                             cur = next;
                         }
                     }
-                    // Free the batch with NO entries lock held.
-                    // SAFETY: each node was unlinked under the lock above;
-                    // interest nodes are never shared.
+                    // Free the batch with NO entries lock held. Each node
+                    // was unlinked under the lock above; interest nodes
+                    // are never shared (INV-SYSC-2 reclaim).
                     for i in 0..n_batch {
-                        unsafe { drop(alloc::boxed::Box::from_raw(batch[i])); }
+                        edges::boxed_drop(batch[i]);
                         batch[i] = core::ptr::null_mut();
                     }
                     if hit_end {
@@ -919,9 +513,9 @@ fn epoll_file_close(file: &crate::fs::File) -> i32 {
                     }
                 }
             }
-            let _ = alloc::boxed::Box::from_raw(ptr as *mut EpollFile);
         }
-        unsafe { *file.private_data.get() = None; }
+        edges::boxed_drop(ptr as *mut EpollFile);
+        file.clear_private_data();
     }
     0
 }
@@ -941,15 +535,13 @@ fn epoll_has_ready_events(epoll: &EpollFile) -> bool {
         Some(f) => f,
         None => return false,
     };
-    let mut entries = epoll.entries.lock();
+    let mut entries = epoll.entries.lock_irqsave();
     let head = entries.init_once();
-    // SAFETY: read-only walk of nodes linked under this lock.
-    let mut cur = unsafe { (*head).next };
+    // Read-only walk of nodes linked under this lock (INV-SYSC-1).
+    let mut cur = edges::list_first(head);
     while cur != head {
-        // SAFETY: cur is a linked EpollEntry's `list` (first field).
-        let entry = unsafe { &*(cur as *const EpollEntry) };
-        // SAFETY: read-only walk.
-        cur = unsafe { (*cur).next };
+        let entry: &EpollEntry = edges::list_entry(cur);
+        cur = edges::list_next(cur);
         if entry.events & EPOLLONESHOT != 0 && entry.oneshot_fired {
             continue;
         }
@@ -1021,11 +613,11 @@ fn epoll_file_poll(file: &crate::fs::file::File, events: u16) -> u16 {
     if events & POLLIN == 0 {
         return 0;
     }
-    // SAFETY: ops identity (EPOLL_OPS) was verified by the dispatch that
-    // selected this fn; private_data holds the EpollFile installed by
-    // sys_epoll_create. Read-only probe below.
-    let epoll = match unsafe { *file.private_data.get() } {
-        Some(p) => unsafe { &*(p as *const EpollFile) },
+    // Ops identity (EPOLL_OPS) was verified by the dispatch that selected
+    // this fn; private_data holds the EpollFile installed by
+    // sys_epoll_create (INV-PROC-NSFILE-1). Read-only probe below.
+    let epoll = match crate::process::edges::file_private_data_ref::<EpollFile>(file) {
+        Some(e) => e,
         None => return 0,
     };
     if epoll_has_ready_events(epoll) {
@@ -1044,6 +636,34 @@ pub(crate) static EPOLL_OPS: crate::fs::FileOps = crate::fs::FileOps::builder()
     .poll(epoll_file_poll)
     .build();
 
+/// /proc/<pid>/fdinfo/<epfd>: the interest set as (fd, events, data)
+/// rows — the reference's ep_show_fdinfo() content (fs/eventpoll.c),
+/// rendered by procfs as the `tfd:`/`events:`/`data:` triple per
+/// interest. `None` when `file` is not an epoll instance. Interests
+/// whose fd no longer resolves to the registered open file
+/// description are listed too: epoll_wait drops them at its next scan
+/// (the reference unlinks them at close(2) instead), and showing them
+/// here is how that state is told apart from a lost one.
+pub(crate) fn epoll_fdinfo_rows(
+    file: &crate::fs::File,
+) -> Option<alloc::vec::Vec<(i32, u32, u64)>> {
+    let ops = file.get_ops()? as *const crate::fs::FileOps as *const ();
+    if !core::ptr::eq(ops, &EPOLL_OPS as *const _ as *const ()) {
+        return None;
+    }
+    let epoll = edges::boxed_ref(file.private_data_ptr()? as *const EpollFile);
+    let mut rows: alloc::vec::Vec<(i32, u32, u64)> = alloc::vec::Vec::new();
+    let mut entries = epoll.entries.lock();
+    let head = entries.init_once();
+    let mut cur = edges::list_first(head);
+    while cur != head {
+        let entry: &EpollEntry = edges::list_entry(cur);
+        cur = edges::list_next(cur);
+        rows.push((entry.fd, entry.events, entry.data));
+    }
+    Some(rows)
+}
+
 /// D-6 shape-test accessors: expose the (otherwise private) converted
 /// ops tables to the unit-test group `fileops-caps`
 /// (kernel/src/tests/fileops_caps.rs) without widening the runtime API.
@@ -1056,22 +676,20 @@ pub(crate) static EPOLL_OPS: crate::fs::FileOps = crate::fs::FileOps::builder()
 /// called from the sleepsnap/TXN-HANG census contexts (bounded reads).
 pub fn oh67_fd_ready(file: &crate::fs::File) -> Option<alloc::string::String> {
     use core::sync::atomic::Ordering::Relaxed;
-    let ops = unsafe { *file.ops.get() }?;
+    let ops = file.get_ops()?;
     if core::ptr::eq(ops as *const _, &EVENTFD_OPS as *const _) {
-        let ptr = unsafe { *file.private_data.get() }?;
-        // SAFETY: dispatcher identity-checked against EVENTFD_OPS;
-        // private_data came from Box::into_raw in sys_eventfd2.
-        let efd = unsafe { &*(ptr as *const EventFd) };
+        // Dispatcher identity-checked against EVENTFD_OPS; private_data
+        // came from Box::into_raw in sys_eventfd2 (INV-PROC-NSFILE-1).
+        let efd = crate::process::edges::file_private_data_ref::<EventFd>(file)?;
         return Some(alloc::format!(
             "eventfd cnt={}",
             efd.counter.load(Relaxed)
         ));
     }
     if core::ptr::eq(ops as *const _, &TIMERFD_OPS as *const _) {
-        let ptr = unsafe { *file.private_data.get() }?;
-        // SAFETY: dispatcher identity-checked against TIMERFD_OPS;
-        // private_data came from Box::into_raw in sys_timerfd_create.
-        let tfd = unsafe { &*(ptr as *const TimerFd) };
+        // Dispatcher identity-checked against TIMERFD_OPS; private_data
+        // came from Box::into_raw in sys_timerfd_create.
+        let tfd = crate::process::edges::file_private_data_ref::<TimerFd>(file)?;
         return Some(alloc::format!(
             "timerfd exp={} interval_j={} tmr={}",
             tfd.expiration_count.load(Relaxed),
@@ -1162,7 +780,7 @@ pub fn sys_poll(args: SyscallArgs) -> i64 {
             // irqsave: current's rlimits lock is shared with IRQ context
             // (scheduler_tick -> Task::rlimit -> lock_irqsave); a plain
             // holder interrupted by the tick self-deadlocks the CPU.
-            .map(|t| unsafe { (*t).rlimits.lock_irqsave()[crate::process::task::rlimit_res::NOFILE].0 })
+            .map(|t| t.rlimits.lock_irqsave()[crate::process::task::rlimit_res::NOFILE].0)
             .unwrap_or(1024);
         if nfds as u64 > nofile {
             return -(errno::EINVAL as i64);
@@ -1213,19 +831,14 @@ pub fn sys_poll(args: SyscallArgs) -> i64 {
         // Check all file descriptors. The pollfd array is USER memory:
         // copy it in, compute revents, copy it back — all through the
         // exception-table paths (SUM=0 safe; raw derefs fault the kernel).
-        // SAFETY: fds_ptr validated with access_ok; nfds bounded to 1024.
+        // fds_ptr validated with access_ok; nfds bounded to 1024.
         // (buffer hoisted out of the loop — reused per round)
         {
             // fds_ptr validated with access_ok; copy_in is the
-            // exception-table copy path.
-            // SAFETY: one consolidated byte view over nfds initialized
-            // PollFd elements (fds_size == nfds * size_of::<PollFd>()).
-            let bytes = unsafe {
-                core::slice::from_raw_parts_mut(
-                    pollfds.as_mut_ptr() as *mut u8,
-                    fds_size,
-                )
-            };
+            // exception-table copy path. One consolidated byte view over
+            // nfds initialized PollFd elements (fds_size == nfds *
+            // size_of::<PollFd>()) — INV-CBYTES-1 slice arm.
+            let bytes = crate::safety::bytes::bytes_of_slice_mut(&mut pollfds[..]);
             let _ = crate::arch::uaccess_safe::copy_in(bytes, fds_ptr as usize);
 
             for i in 0..nfds {
@@ -1276,14 +889,9 @@ pub fn sys_poll(args: SyscallArgs) -> i64 {
             }
 
             // fds_ptr validated with access_ok(fds_size) above;
-            // copy_out is the exception-table copy path.
-            // SAFETY: byte view as above (read-only, for the copy).
-            let bytes = unsafe {
-                core::slice::from_raw_parts(
-                    pollfds.as_ptr() as *const u8,
-                    fds_size,
-                )
-            };
+            // copy_out is the exception-table copy path. Byte view as
+            // above (read-only, for the copy) — INV-CBYTES-1 slice arm.
+            let bytes = crate::safety::bytes::bytes_of_slice(&pollfds[..]);
             let _ = crate::arch::uaccess_safe::copy_out(fds_ptr as usize, bytes);
         }
 
@@ -1309,6 +917,8 @@ pub fn sys_poll(args: SyscallArgs) -> i64 {
                     l.push(b" rc=");
                     l.u64(ready_count as u64);
                     l.push(b" rdy=");
+
+
                     for i in 0..nfds {
                         let pfd = &pollfds[i];
                         if pfd.revents == 0 || pfd.fd < 0 {
@@ -1515,6 +1125,8 @@ pub fn sys_poll(args: SyscallArgs) -> i64 {
                     task,
                     deadline_ns,
                     &quick_ready,
+                    // poll/ppoll have no ep wake arm — per-fd queues only.
+                    None,
                 ) {
                     PollEventWait::Interrupted => return -(errno::EINTR as i64),
                     PollEventWait::Woken => continue,
@@ -1546,8 +1158,8 @@ fn poll_sleep_slice(deadline_ns: Option<u64>) {
             return;
         }
     };
-    // SAFETY: current is the running task's pointer.
-    let my_pid = unsafe { (*current).pid() };
+    // current is the running task's reference.
+    let my_pid = current.pid();
     let slice_ns: u64 = EPOLL_RECHECK_JIFFIES
         .saturating_mul(1_000_000_000 / crate::drivers::timer::HZ as u64);
     // Deadline precision (nanosleep discipline): when the remaining wait
@@ -1584,38 +1196,60 @@ fn poll_sleep_slice(deadline_ns: Option<u64>) {
         crate::sched::yield_cpu();
         return;
     }
-    // SAFETY: current is the running task's pointer.
-    unsafe {
-        (*current).set_state(TaskState::new(TaskState::INTERRUPTIBLE));
-    }
-    // Lost-wake discipline (khungtaskd pattern): the timer may have fired
-    // between arming and the state transition — either its wake captured
-    // the INTERRUPTIBLE state, or the deadline is already visible. With a
-    // deadline the check is the precise ns clock (the hres wake may be
-    // mid-tick); without one the slice never "expires" early.
-    let already_due = match deadline_ns {
+    // State transition, then the final checks (the reference's
+    // `if (likely(t.task)) schedule()` — kernel/time/hrtimer.c
+    // schedule_hrtimeout_range_clock). `set_state_mb` is
+    // `set_current_state` — the store + full barrier keeps the checks
+    // below behind the state store, so a waker that reads our state
+    // under the GRQ either sees INTERRUPTIBLE (and links us, token
+    // spent) or sees RUNNING only BEFORE the store — in which case the
+    // checks here see its consumed one-shot and refuse the sleep. The
+    // previous plain store had no barrier: a waker could read the stale
+    // RUNNING, drop the one-shot wake, and the sleeper then read
+    // timer_pending()==true (its read preceded the fire) and parked
+    // with no live waker — the lost-slice-timer strand that froze
+    // systemd-logind on the gdm startup burst (4/5 boots, USR1-rescue
+    // only). The check order matters as much as the barrier: the timer
+    // was armed BEFORE the store, so a fire between arm and store is
+    // caught by the pending check AFTER it (the reference arms after
+    // __set_current_state and re-checks via t.task; here the sleeper's
+    // state is a plain scheduler word, and a preempted sleeper between
+    // the store and schedule is dequeued by __schedule with the timer
+    // still armed — the same window the reference closes with the
+    // t->task handshake).
+    current.set_state_mb(TaskState::new(TaskState::INTERRUPTIBLE));
+    let mut abort = match deadline_ns {
         Some(dl) => crate::drivers::timer::monotonic_ns_since_boot() >= dl,
         None => false,
     };
-    if already_due {
-        // SAFETY: current is the running task's pointer; a racing wake may
-        // have enqueued us while still executing — take ourselves back off.
-        unsafe {
-            (*current).set_state(TaskState::new(TaskState::RUNNING));
-            crate::sched::dequeue_task(&*current);
-        }
-        crate::timer::del_timer(timer_id);
-    } else {
-        // Enable interrupts so the tick can reach us, then sleep. Syscall
-        // context runs with SIE=0; __schedule must see SIE=1 (same
-        // contract as wait_event! / sys_epoll_wait).
-        crate::arch::cpu::restore_irq(true);
-        crate::sched::schedule();
-        // Spurious wake before expiry: drop the timer so it cannot enqueue
-        // us again while running.
+    // Lost-wake discipline (the nanosleep/hrtimer_active re-check):
+    // timer_pending()==false now proves the one-shot already fired and
+    // its wake was consumed (it found us RUNNING at the store barrier)
+    // — do not schedule; undo and let the caller rescan (it re-arms the
+    // next slice).
+    if !abort && !crate::timer::timer_pending(timer_id) {
+        abort = true;
+    }
+    if abort {
+        // INTERRUPTIBLE and unlinked while still executing: a racing
+        // wake may have enqueued us — take ourselves back off
+        // (NEW-C2 discipline).
+        current.set_state(TaskState::new(TaskState::RUNNING));
+        crate::sched::dequeue_task(current);
         if crate::timer::timer_pending(timer_id) {
             crate::timer::del_timer(timer_id);
         }
+        return;
+    }
+    // Enable interrupts so the tick can reach us, then sleep. Syscall
+    // context runs with SIE=0; __schedule must see SIE=1 (same
+    // contract as wait_event! / sys_epoll_wait).
+    crate::arch::cpu::restore_irq(true);
+    crate::sched::schedule();
+    // Spurious wake before expiry: drop the timer so it cannot enqueue
+    // us again while running.
+    if crate::timer::timer_pending(timer_id) {
+        crate::timer::del_timer(timer_id);
     }
 }
 
@@ -1684,6 +1318,9 @@ fn poll_wait_impls(file: &crate::fs::File) -> Option<(PollWaitRegFn, PollWaitUnr
     if is(&TIMERFD_OPS) {
         return Some((timerfd_poll_wait, timerfd_poll_unwait));
     }
+    if is(&crate::fs::sysfs::SYSFS_FILE_OPS) {
+        return Some((sysfs_poll_wait, sysfs_poll_unwait));
+    }
     if is(&super::EVENTFD_OPS) {
         return Some((eventfd_poll_wait, eventfd_poll_unwait));
     }
@@ -1707,33 +1344,6 @@ fn poll_wait_impls(file: &crate::fs::File) -> Option<(PollWaitRegFn, PollWaitUnr
 }
 
 
-// Raw-console writers for the rux:epollscan (retired dfx=epollscan) trace (leg-9 epoll hunt):
-// pr_info is dropped whole at session loglevel=3, so the scan trace uses
-// the same putchar_no_lock path as sched/wakewatch's ww_msg and evdev's
-// INPTRC/INPPL lines.
-fn eps_msg(msg: &[u8]) {
-    for &b in msg {
-        crate::console::putchar_no_lock(b);
-    }
-}
-
-fn eps_u64(mut v: u64) {
-    let mut buf = [0u8; 20];
-    let mut n = 0;
-    if v == 0 {
-        buf[0] = b'0';
-        n = 1;
-    } else {
-        while v > 0 && n < buf.len() {
-            buf[n] = b'0' + (v % 10) as u8;
-            v /= 10;
-            n += 1;
-        }
-    }
-    for i in (0..n).rev() {
-        crate::console::putchar_no_lock(buf[i]);
-    }
-}
 
 /// Result of one event-driven wait round.
 enum PollEventWait {
@@ -1747,9 +1357,9 @@ enum PollEventWait {
 }
 
 /// One event-driven sleep round across `files` (every fd the caller is
-/// waiting on): register on each file's readiness queue, re-check
-/// `ready()` under the registration (lost-wake discipline), arm a timeout
-/// timer for the full remaining deadline, and sleep until woken.
+/// waiting on): register on each file's readiness queue (running), arm a
+/// timeout timer for the full remaining deadline, set the sleeping state
+/// and re-check `ready()` (lost-wake discipline), and sleep until woken.
 ///
 /// SAFETY contract: `task` is the current task; the caller keeps every
 /// Arc<File> in `files` alive for the duration (they are cloned from the
@@ -1763,52 +1373,53 @@ fn poll_event_wait_round(
     // timeouts fire between grid ticks, not at the next 10 ms jiffy.
     deadline: Option<u64>,
     ready: &dyn Fn() -> bool,
+    // The epoll instance's own wait queue (epoll_wait only). The data-
+    // arrival wake chain (epoll_notify_file → epoll_wake_trampoline →
+    // wake_up on this queue) targets the EP's queue — the same structure
+    // as the reference's ep_poll_callback → wake_up(&ep->wq). Without
+    // registering here, a P3 sleeper reachable only through the per-fd
+    // queues is invisible to that wake (the logind bus-freeze root
+    // cause: the trampoline's wake_up found waiters==0 and returned).
+    extra_queue: Option<&crate::process::wait::WaitQueueHead>,
 ) -> PollEventWait {
     use crate::process::task::TaskState;
     use crate::process::wait::WaitQueueEntry;
 
-    // 1. State transition BEFORE registering on the queues (the
-    //    prepare_to_wait discipline: a producer wake must never find the
-    //    task RUNNING with entries already on the queue — wake_up_process
-    //    would take the R46 refuse path and merely mark the entry woken;
-    //    with the state already INTERRUPTIBLE the wake enqueues us and the
-    //    re-check below catches the readiness). A wake racing with the
-    //    registration window enqueues us; step 3's ready() re-check then
-    //    returns without sleeping (dequeue_task undoes the racing enqueue).
-    // SAFETY: task is the current task.
-    unsafe {
-        (*task).set_state(TaskState::new(TaskState::INTERRUPTIBLE));
+    // 1. Register on every queue with the task still RUNNING. The
+    //    reference registers poll waiters in the running state
+    //    (fs/select.c __pollwait -> add_wait_queue; fs/eventpoll.c
+    //    ep_poll's __add_wait_queue_exclusive): registration takes locks
+    //    and allocates, and a preemption anywhere inside it must leave
+    //    the task runnable. The state transition is NOT made here — an
+    //    INTERRUPTIBLE task that gets preempted is dequeued as a sleeper
+    //    by __schedule, and until 2026-12-05 that could happen with the
+    //    registrations half done and no timeout timer armed (ubx146:
+    //    systemd-journald preempted inside this loop's `regs.push`, on
+    //    queue nowhere, its epoll timeout never armed).
+    if let Some(q) = extra_queue {
+        q.add(WaitQueueEntry::new(task, false));
     }
-
-    // 2. Resolve + register on every file's queues. Any file without a
-    //    wake path forces the caller back to the timed-slice fallback
-    //    (its readiness must still be re-checked periodically).
     let mut regs: alloc::vec::Vec<PollWaitUnregFn> = alloc::vec::Vec::new();
-    for f in files.iter() {
+    for (fi, f) in files.iter().enumerate() {
         match poll_wait_impls(f) {
             Some((reg, unreg)) => {
                 if !reg(f, task) {
+                    if let Some(q) = extra_queue {
+                        q.remove(task);
+                    }
                     for (i, r) in regs.iter().enumerate() {
                         r(&files[i], task);
-                    }
-                    // SAFETY: restore RUNNING before returning (we never
-                    // slept; a racing wake may have enqueued us — undo).
-                    unsafe {
-                        (*task).set_state(TaskState::new(TaskState::RUNNING));
-                        crate::sched::dequeue_task(&*task);
                     }
                     return PollEventWait::NotWired;
                 }
                 regs.push(unreg);
             }
             None => {
+                if let Some(q) = extra_queue {
+                    q.remove(task);
+                }
                 for (i, r) in regs.iter().enumerate() {
                     r(&files[i], task);
-                }
-                // SAFETY: see above.
-                unsafe {
-                    (*task).set_state(TaskState::new(TaskState::RUNNING));
-                    crate::sched::dequeue_task(&*task);
                 }
                 return PollEventWait::NotWired;
             }
@@ -1816,47 +1427,49 @@ fn poll_event_wait_round(
     }
 
     let unwait_all = |task: *mut crate::process::task::Task| {
+        if let Some(q) = extra_queue {
+            q.remove(task);
+        }
         for (i, r) in regs.iter().enumerate() {
             r(&files[i], task);
         }
     };
 
-    // 3. Re-check readiness AFTER registering (lost-wake discipline): an
-    //    event that landed between the caller's readiness scan and the
-    //    queue registration is caught here.
+    // 2. Readiness / signal checks, still RUNNING: an event that landed
+    //    between the caller's readiness scan and the registration is
+    //    caught here. A wake that raced the registration found the task
+    //    RUNNING and was refused with its queue token returned
+    //    (WaitQueueHead::wake_up), so nothing is left half-consumed.
     if ready() {
         unwait_all(task);
-        // SAFETY: current is the running task's pointer; a racing wake may
-        // have enqueued us while still executing — take ourselves back off
-        // (NEW-C2 discipline).
-        unsafe {
-            (*task).set_state(TaskState::new(TaskState::RUNNING));
-            crate::sched::dequeue_task(&*task);
-        }
         return PollEventWait::Woken;
     }
 
     if crate::signal::signal_pending() {
         unwait_all(task);
-        // SAFETY: see above.
-        unsafe {
-            (*task).set_state(TaskState::new(TaskState::RUNNING));
-            crate::sched::dequeue_task(&*task);
-        }
         return PollEventWait::Interrupted;
     }
 
-    // 4. Arm the timeout timer for the FULL remaining wait (no re-check
+    // 3. Arm the timeout timer for the FULL remaining wait (no re-check
     //    slice: fd-side events are the wake source now). HIGH-RESOLUTION:
     //    the precise ns deadline rides the time CSR (between grid ticks);
-    //    the jiffy value is the wheel bookkeeping/fallback.
+    //    the jiffy value is the wheel bookkeeping/fallback. An infinite
+    //    deadline arms NO timer — the reference's ep_poll with timeout -1
+    //    sleeps on ep->wq until a wake or signal, full stop.
+    //
+    //    The timer is armed BEFORE the state transition (the reference
+    //    arms after `__set_current_state`; here the sleeper's state is a
+    //    plain scheduler word, and a task preempted between the state
+    //    store and the arm would be parked as a sleeper with no timer).
+    //    A timer that fires in between finds the task RUNNING — a refused
+    //    wake, a no-op — and step 4's pending check then skips the sleep.
     let timer_id = deadline
         .map(|dl| {
             let id = crate::timer::add_timer_wakeup_hres(
                 jiffies_covering_deadline(dl),
                 deadline_ns_to_hres_ticks(dl),
-                // SAFETY: task is the current task; pid() is a read.
-                unsafe { (*task).pid() },
+                // task is the current task; pid() is a read.
+                crate::process::task::task_pid_of(task),
             );
             // We are on the CPU that is about to sleep: re-arm the local
             // timer so the precise deadline is not delayed to the next
@@ -1867,17 +1480,51 @@ fn poll_event_wait_round(
         .unwrap_or(0);
     if deadline.is_some() && timer_id == 0 {
         // Timer pool exhausted: a timed wait would sleep forever — fall
-        // back to the slice path for this round.
+        // back to the slice path for this round. The task never left the
+        // running state, so there is nothing to unwind but the entries.
         unwait_all(task);
-        // SAFETY: see above.
-        unsafe {
-            (*task).set_state(TaskState::new(TaskState::RUNNING));
-        }
         return PollEventWait::NotWired;
     }
 
+    // 4. State transition, then the final checks (the reference's
+    //    prepare_to_wait / ep_poll shape: set the state, re-check the
+    //    condition, sleep). `set_state_mb` is `set_current_state` — the
+    //    full barrier keeps the checks below behind the state store.
+    {
+        let t = crate::process::edges::borrow_task(task);
+        t.set_state_mb(TaskState::new(TaskState::INTERRUPTIBLE));
+    }
+    let mut interrupted = false;
+    let mut abort = ready();
+    if !abort && crate::signal::signal_pending() {
+        abort = true;
+        interrupted = true;
+    }
+    // The reference's `if (likely(t.task)) schedule()`
+    // (kernel/time/hrtimer.c schedule_hrtimeout_range_clock): the fired
+    // timer is not slept on. Rux's timer names the task by pid (no
+    // t->task handshake), so the equivalent is the wheel's pending query.
+    if !abort && timer_id != 0 && !crate::timer::timer_pending(timer_id) {
+        abort = true;
+    }
+    if abort {
+        // The task was INTERRUPTIBLE and unlinked while still executing:
+        // a wake that raced this window may have enqueued it — take
+        // ourselves back off (NEW-C2 discipline), then unwind.
+        task_park_unwind(task);
+        if timer_id != 0 && crate::timer::timer_pending(timer_id) {
+            crate::timer::del_timer(timer_id);
+        }
+        unwait_all(task);
+        return if interrupted {
+            PollEventWait::Interrupted
+        } else {
+            PollEventWait::Woken
+        };
+    }
+
     // 5. Sleep. Syscall context runs with SIE=0; __schedule must see
-    //    SIE=1 (same contract as wait_event! / sys_epoll_wait).
+    // SIE=1 (same contract as wait_event! / sys_epoll_wait).
     crate::arch::cpu::restore_irq(true);
     crate::sched::schedule();
 
@@ -1888,15 +1535,20 @@ fn poll_event_wait_round(
         crate::timer::del_timer(timer_id);
     }
     unwait_all(task);
-    // SAFETY: task is the current task.
-    unsafe {
-        if (*task).state().is_sleeping() {
-            (*task).set_state(TaskState::new(TaskState::RUNNING));
+    // task is the current task (INV-PROC-BORROW-1).
+    {
+        let t = crate::process::edges::borrow_task(task);
+        if t.state().is_sleeping() {
+            t.set_state(TaskState::new(TaskState::RUNNING));
         }
     }
     if crate::signal::signal_pending() {
         return PollEventWait::Interrupted;
     }
+    // No readiness and no signal: the caller's loop re-rounds (same shape
+    // as the reference's ep_poll — harvest, re-register, sleep again). A
+    // dropped wake surfaces as a permanent freeze here BY DESIGN: no
+    // re-park watchdog (no-watchdog policy 2026-12-04).
     PollEventWait::Woken
 }
 
@@ -1920,10 +1572,10 @@ impl WaitScopedMask {
     /// and epoll_pwait's scoped mask).
     fn install(new_mask: u64) -> Option<Self> {
         let current = crate::sched::current()?;
-        // SAFETY: current is the running task; sigmask is a plain u64
-        // field written only by the task itself (syscall context).
-        let saved = unsafe { (*current).sigmask };
-        unsafe { (*current).sigmask = new_mask & !((1u64 << 8) | (1u64 << 18)); }
+        // current is the running task; sigmask is a plain u64 field
+        // written only by the task itself (syscall context).
+        let saved = current.sigmask;
+        current.sigmask = new_mask & !((1u64 << 8) | (1u64 << 18));
         Some(WaitScopedMask { saved, live: true })
     }
 
@@ -1935,11 +1587,9 @@ impl WaitScopedMask {
         if self.live {
             self.live = false;
             if let Some(current) = crate::sched::current() {
-                // SAFETY: see install().
-                unsafe {
-                    (*current).sigmask_restore = self.saved;
-                    (*current).sigmask_restore_valid = true;
-                }
+                // See install().
+                current.sigmask_restore = self.saved;
+                current.sigmask_restore_valid = true;
             }
         }
     }
@@ -1950,8 +1600,8 @@ impl Drop for WaitScopedMask {
         if self.live {
             self.live = false;
             if let Some(current) = crate::sched::current() {
-                // SAFETY: see install().
-                unsafe { (*current).sigmask = self.saved; }
+                // See install().
+                current.sigmask = self.saved;
             }
         }
     }
@@ -1970,11 +1620,14 @@ impl Drop for WaitScopedMask {
 /// # Returns
 /// Returns number of ready file descriptors on success, 0 on timeout, negative error code on failure
 pub fn sys_ppoll(args: SyscallArgs) -> i64 {
-    // Reference SYSCALL_DEFINE5(ppoll) rejects a wrong sigsetsize before
-    // anything else; glibc/musl always pass 8 on x86_64.
-    if args[4] as usize != 8 {
-        return -(errno::EINVAL as i64);
-    }
+    // NOTE: sigsetsize (args[4]) is NOT checked up front. Reference
+    // SYSCALL_DEFINE5(ppoll) validates it ONLY inside `if (sigmask)` —
+    // with a NULL mask the argument is ignored entirely. glibc's
+    // poll() wrapper calls ppoll(fds, nfds, ts, NULL, 0) on every GLib
+    // main-loop iteration, so an unconditional check turned every
+    // poll(2) into EINVAL (Ubuntu 22.04 GNOME flood: gnome-session /
+    // gnome-shell "poll(2) failed due to: Invalid argument", session
+    // never progressed).
     // ppoll has same pollfd checking logic as poll, but reads timeout from timespec
     let timeout_ptr = args[2] as *const u64;
 
@@ -2010,6 +1663,16 @@ pub fn sys_ppoll(args: SyscallArgs) -> i64 {
                 // Invalid timespec: match Linux poll_select_set_timeout().
                 return -(errno::EINVAL as i64);
             }
+            if (tv_sec as i64) < 0 {
+                // timespec64_valid() requires tv_sec >= 0: the reference
+                // rejects a negative tv_sec with EINVAL before waiting.
+                // Read as u64 a negative tv_sec is a huge value that used
+                // to saturate past i32::MAX and become timeout_ms = -1 —
+                // ppoll({-1,0}) slept forever instead of failing (the
+                // sibling sys_pselect6 parser already rejects tv_sec < 0
+                // the same way).
+                return -(errno::EINVAL as i64);
+            }
             if tv_sec == 0 && tv_nsec == 0 {
                 0  // Immediate return
             } else {
@@ -2036,6 +1699,11 @@ pub fn sys_ppoll(args: SyscallArgs) -> i64 {
     // EINTR because recalc_sigpending runs after the swap).
     let sigmask_ptr = args[3] as *const u64;
     if !sigmask_ptr.is_null() {
+        // The conditional sigsetsize validation lives here (reference
+        // shape — see the NOTE at the function head).
+        if args[4] as usize != 8 {
+            return -(errno::EINVAL as i64);
+        }
         if !crate::arch::uaccess::access_ok(sigmask_ptr as usize, 8) {
             return -(errno::EFAULT as i64);
         }
@@ -2485,10 +2153,9 @@ pub fn sys_epoll_create(args: SyscallArgs) -> i64 {
     let epoll_fd = match fdtable.alloc_fd() {
         Some(fd) => fd,
         None => {
-            // SAFETY: epoll_ptr was created via Box::into_raw above; reclaim to free.
-            unsafe {
-                let _ = alloc::boxed::Box::from_raw(epoll_ptr as *mut EpollFile);
-            }
+            // epoll_ptr was created via Box::into_raw above; reclaim to
+            // free (INV-SYSC-2: never linked/registered on this path).
+            edges::boxed_drop(epoll_ptr as *mut EpollFile);
             return -(errno::EMFILE as i64);
         }
     };
@@ -2499,10 +2166,9 @@ pub fn sys_epoll_create(args: SyscallArgs) -> i64 {
             epoll_fd as i64
         }
         Err(()) => {
-            // SAFETY: epoll_ptr was created via Box::into_raw above; reclaim to free.
-            unsafe {
-                let _ = alloc::boxed::Box::from_raw(epoll_ptr as *mut EpollFile);
-            }
+            // epoll_ptr was created via Box::into_raw above; reclaim to
+            // free (INV-SYSC-2: install failed, nothing else saw it).
+            edges::boxed_drop(epoll_ptr as *mut EpollFile);
             -(errno::ENOMEM as i64)
         }
     }
@@ -2546,13 +2212,14 @@ fn epoll_watches_epoll(
     if depth >= 6 {
         return false;
     }
-    // SAFETY: caller verified root/needle via ops identity (Box::into_raw
+    // Caller verified root/needle via ops identity (Box::into_raw
     // EpollFile pointers, alive while their Files exist — the fdtable Arc
-    // pins every member we resolve below for the duration of the walk).
-    let root_ref = unsafe { &*root };
+    // pins every member we resolve below for the duration of the walk;
+    // INV-SYSC-2).
+    let root_ref = edges::boxed_ref(root);
     // Cold path (nested-epoll ADD only, LTP epoll_ctl04/05 — never in OH
     // boots): collect the member list under the entries lock into a
-    // BOUNDED stack array, release, then walk — the fdtable lookups and
+    // BOUNDED buffer, release, then walk — the fdtable lookups and
     // the recursion stay OUT of the lock, and nothing inside the lock
     // section touches the allocator (the old Vec collect allocated under
     // the lock; a wedge there freezes every other thread on this epoll).
@@ -2561,20 +2228,24 @@ fn epoll_watches_epoll(
     // ADD is refused with ELOOP instead of letting a possibly-cyclic
     // membership through unexamined.
     const MAX_NEST_MEMBERS: usize = 256;
-    let mut members: [(i32, u64); MAX_NEST_MEMBERS] = [(0, 0); MAX_NEST_MEMBERS];
+    // The buffer is allocated here, BEFORE the lock is taken; the lock
+    // section below only pushes into the existing capacity.  As a stack
+    // array it was 4 KiB per recursion level — 24 KiB over the six-level
+    // walk, more than a 16 KiB kernel stack.
+    let mut members: alloc::vec::Vec<(i32, u64)> =
+        alloc::vec::Vec::with_capacity(MAX_NEST_MEMBERS);
     let mut n_members = 0usize;
     let mut overflow = false;
     {
         let mut entries = root_ref.entries.lock();
         let head = entries.init_once();
-        // SAFETY: read-only walk of nodes linked under this lock.
-        let mut cur = unsafe { (*head).next };
+        // Read-only walk of nodes linked under this lock (INV-SYSC-1).
+        let mut cur = edges::list_first(head);
         while cur != head {
-            // SAFETY: cur is a linked EpollEntry's `list` (first field).
-            let e = unsafe { &*(cur as *mut EpollEntry) };
-            cur = unsafe { (*cur).next };
+            let e: &EpollEntry = edges::list_entry(cur);
+            cur = edges::list_next(cur);
             if n_members < MAX_NEST_MEMBERS {
-                members[n_members] = (e.fd, e.file_id);
+                members.push((e.fd, e.file_id));
                 n_members += 1;
             } else {
                 overflow = true;
@@ -2591,8 +2262,8 @@ fn epoll_watches_epoll(
                 && f.get_ops()
                     .is_some_and(|o| core::ptr::eq(o, &EPOLL_OPS as *const _))
             {
-                // SAFETY: ops identity confirmed an epoll File.
-                if let Some(p) = unsafe { *f.private_data.get() } {
+                // Ops identity confirmed an epoll File.
+                if let Some(p) = f.private_data_ptr() {
                     let ptr = p as *mut EpollFile;
                     if ptr == needle || epoll_watches_epoll(ptr, needle, fdtable, depth + 1) {
                         return true;
@@ -2613,28 +2284,32 @@ fn epoll_chain_depth(
     if depth >= 6 {
         return 1;
     }
-    // SAFETY: same ops-identity discipline as epoll_watches_epoll.
-    let root_ref = unsafe { &*root };
+    // Same ops-identity discipline as epoll_watches_epoll (INV-SYSC-2).
+    let root_ref = edges::boxed_ref(root);
     // Cold path — same bounded collect-then-walk shape as
     // epoll_watches_epoll (no allocation under the entries lock). Overflow
     // answers the nesting bound (6) — the conservative side: the ADD is
     // refused with EINVAL instead of under-counting a possibly-deep
     // chain.
     const MAX_NEST_MEMBERS: usize = 256;
-    let mut members: [(i32, u64); MAX_NEST_MEMBERS] = [(0, 0); MAX_NEST_MEMBERS];
+    // The buffer is allocated here, BEFORE the lock is taken; the lock
+    // section below only pushes into the existing capacity.  As a stack
+    // array it was 4 KiB per recursion level — 24 KiB over the six-level
+    // walk, more than a 16 KiB kernel stack.
+    let mut members: alloc::vec::Vec<(i32, u64)> =
+        alloc::vec::Vec::with_capacity(MAX_NEST_MEMBERS);
     let mut n_members = 0usize;
     let mut overflow = false;
     {
         let mut entries = root_ref.entries.lock();
         let head = entries.init_once();
-        // SAFETY: read-only walk of nodes linked under this lock.
-        let mut cur = unsafe { (*head).next };
+        // Read-only walk of nodes linked under this lock (INV-SYSC-1).
+        let mut cur = edges::list_first(head);
         while cur != head {
-            // SAFETY: cur is a linked EpollEntry's `list` (first field).
-            let e = unsafe { &*(cur as *mut EpollEntry) };
-            cur = unsafe { (*cur).next };
+            let e: &EpollEntry = edges::list_entry(cur);
+            cur = edges::list_next(cur);
             if n_members < MAX_NEST_MEMBERS {
-                members[n_members] = (e.fd, e.file_id);
+                members.push((e.fd, e.file_id));
                 n_members += 1;
             } else {
                 overflow = true;
@@ -2652,8 +2327,8 @@ fn epoll_chain_depth(
                 && f.get_ops()
                     .is_some_and(|o| core::ptr::eq(o, &EPOLL_OPS as *const _))
             {
-                // SAFETY: ops identity confirmed an epoll File.
-                if let Some(p) = unsafe { *f.private_data.get() } {
+                // Ops identity confirmed an epoll File.
+                if let Some(p) = f.private_data_ptr() {
                     let d = 1 + epoll_chain_depth(p as *mut EpollFile, fdtable, depth + 1);
                     best = best.max(d);
                 }
@@ -2674,59 +2349,6 @@ fn epoll_chain_depth(
 /// # Returns
 /// Returns 0 on success, negative error code on failure
 pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
-    // uevent hunt (serial-getty chain): every epoll registration of a
-    // KOBJECT_UEVENT netlink socket — did udevd arm the socket-activation
-    // monitor fd at all, and as which fd number? Budgeted.
-    //
-    // RETIRED (probe-retire): unconditional (3 lines per ub2404 boot);
-    // behind the existing OH hunt-print master gate (rux:ohhunt (retired dfx=ohhunt)) like the
-    // rest of the uevent-hunt family.
-    if crate::dfx::switches::oh_hunt_prints_on() {
-        static UEC_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if UEC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
-            if let Some(ft) = crate::sched::get_current_fdtable() {
-                if let Some(f) = ft.get_file(args[2] as usize) {
-                    if let Some((nl, _)) = crate::net::netlink::netlink_file_of_file(&f) {
-                        if nl.protocol == crate::net::netlink::NETLINK_KOBJECT_UEVENT {
-                            // events mask (ADD/MOD only — DEL passes none)
-                            let mut evs = 0u32;
-                            if (args[1] as i32) == 1 || (args[1] as i32) == 3 {
-                                let p = args[3] as *const u8;
-                                if !p.is_null()
-                                    && crate::arch::uaccess::access_ok(p as usize, 12)
-                                {
-                                    let mut b = [0u8; 12];
-                                    if unsafe {
-                                        crate::arch::uaccess::copy_from_user(
-                                            b.as_mut_ptr(),
-                                            p,
-                                            12,
-                                        )
-                                    } == 0
-                                    {
-                                        evs = u32::from_le_bytes(
-                                            b[0..4].try_into().unwrap(),
-                                        );
-                                    }
-                                }
-                            }
-                            crate::pr_info!(
-                                "UEEPCTL[{}] pid={} op={} fd={} sock={:#x} qlen={} events={:#x}",
-                                UEC_N.load(core::sync::atomic::Ordering::Relaxed),
-                                crate::process::current_pid(),
-                                args[1] as i32,
-                                args[2] as i32,
-                                alloc::sync::Arc::as_ptr(&nl) as usize,
-                                nl.recv_queue_len(),
-                                evs
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
     // 120th input hunt: evdev-backed fds entering/leaving an epoll — the
     // datum that says whether the input framework's reader is armed.
     {
@@ -2789,13 +2411,16 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
         return -(errno::EINVAL as i64);
     }
 
-    // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent mutable access.
-    let epoll_ptr = match unsafe { *ep_file.private_data.get() } {
+    // private_data read through the safe accessor; the ops identity
+    // check above proved the type (INV-PROC-NSFILE-1 discipline).
+    let epoll_ptr = match ep_file.private_data_ptr() {
         Some(ptr) => ptr as *mut EpollFile,
         None => return -(errno::EBADF as i64),
     };
-    // SAFETY: epoll_ptr came from Box::into_raw in sys_epoll_create; valid and unique.
-    let epoll = unsafe { &mut *epoll_ptr };
+    // epoll_ptr came from Box::into_raw in sys_epoll_create; valid and
+    // unique (INV-SYSC-2 exclusive arm; every mutable touch of the
+    // entries list below holds `entries`).
+    let epoll = edges::boxed_mut(epoll_ptr);
 
     match op {
         EPOLL_CTL_ADD => {
@@ -2829,9 +2454,10 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
                 .get_ops()
                 .is_some_and(|o| core::ptr::eq(o, &EPOLL_OPS as *const _));
             if !is_epoll {
-                // SAFETY: inode written once at open; read-only access.
-                let is_dir = unsafe { &*file.inode.get() }
-                    .as_ref()
+                // Inode written once at open; read-only access
+                // (File::get_inode's write-once cell discipline).
+                let is_dir = file
+                    .get_inode()
                     .is_some_and(|i| i.mode.is_directory());
                 let has_poll = file.get_ops().is_some_and(|o| o.poll.is_some());
                 if is_dir || !has_poll {
@@ -2843,9 +2469,9 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
             // LTP epoll_ctl04) and an ADD that would create a cycle of
             // epoll instances fails with ELOOP (LTP epoll_ctl05).
             if is_epoll {
-                // SAFETY: ops identity confirmed an epoll File;
-                // private_data holds the Box::into_raw EpollFile.
-                let target_ptr = match unsafe { *file.private_data.get() } {
+                // Ops identity confirmed an epoll File; private_data
+                // holds the Box::into_raw EpollFile.
+                let target_ptr = match file.private_data_ptr() {
                     Some(p) => p as *mut EpollFile,
                     None => return -(errno::EBADF as i64),
                 };
@@ -2894,34 +2520,31 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
                 Exists,
             }
             let reg = {
-                let mut entries = epoll.entries.lock();
+                let mut entries = epoll.entries.lock_irqsave();
                 let head = entries.init_once();
-                // SAFETY: nodes are linked and unlinked only under this
-                // entries lock.
-                let mut cur = unsafe { (*head).next };
+                // Nodes are linked and unlinked only under this entries
+                // lock (INV-SYSC-1 via edges::list_*).
+                let mut cur = edges::list_first(head);
                 let mut existing: *mut EpollEntry = core::ptr::null_mut();
                 while cur != head {
-                    // SAFETY: cur is a linked EpollEntry's `list` field
-                    // (first field — the cast IS the container_of).
-                    let e = unsafe { &mut *(cur as *mut EpollEntry) };
+                    let e: &mut EpollEntry = edges::list_entry_mut(cur);
                     if e.fd == fd {
                         existing = e;
                         break;
                     }
-                    cur = unsafe { (*cur).next };
+                    cur = edges::list_next(cur);
                 }
                 if existing.is_null() {
-                    // The link itself is two pointer writes under the lock.
-                    // SAFETY: node's list is initialized (fresh) and
-                    // unlinked; head is this epoll's sentinel, held under
-                    // the lock.
-                    unsafe { (*node).list.add_tail(head); }
+                    // The link itself is two pointer writes under the lock
+                    // (node's list is initialized (fresh) and unlinked;
+                    // head is this epoll's sentinel — INV-SYSC-1).
+                    edges::list_link_tail(&mut edges::boxed_mut(node).list, head);
                     linked = true;
                     Reg::Add(file_id)
                 } else {
-                    // SAFETY: existing was derived from a linked node
-                    // under this lock.
-                    let existing = unsafe { &mut *existing };
+                    // existing was derived from a linked node under this
+                    // lock (INV-SYSC-1 exclusive arm).
+                    let existing = edges::boxed_mut(existing);
                     if existing.file_id == file_id {
                         Reg::Exists
                     } else {
@@ -2963,10 +2586,10 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
             };
             // EEXIST and Rebind both leave the fresh node unlinked: reclaim
             // it OUTSIDE the lock (the free can hit the allocator's slow
-            // path, which must never run under the entries lock).
-            // SAFETY: never linked; still uniquely owned.
+            // path, which must never run under the entries lock). Never
+            // linked; still uniquely owned (INV-SYSC-2).
             if !linked {
-                unsafe { drop(alloc::boxed::Box::from_raw(node)); }
+                edges::boxed_drop(node);
             }
             if matches!(reg, Reg::Exists) {
                 return -(errno::EEXIST as i64);
@@ -2974,10 +2597,10 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
             // Registry helpers are called WITHOUT holding `entries` — the
             // lock order is always registry → entries (see epoll_notify_file).
             match reg {
-                Reg::Add(id) => epoll_wake_register(id, epoll_ptr),
+                Reg::Add(id) => epoll_wake_register(id, ep_erased(epoll_ptr), epoll_wake_trampoline, epoll_pin_edge),
                 Reg::Rebind(old, new) => {
-                    epoll_wake_unregister(old, epoll_ptr);
-                    epoll_wake_register(new, epoll_ptr);
+                    epoll_wake_unregister(old, ep_erased(epoll_ptr));
+                    epoll_wake_register(new, ep_erased(epoll_ptr), epoll_wake_trampoline, epoll_pin_edge);
                 }
                 Reg::Exists => unreachable!(),
             }
@@ -3000,19 +2623,18 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
             let mut dead: core::option::Option<*mut EpollEntry> = None;
             let mut removed_id: u64 = 0;
             {
-                let mut entries = epoll.entries.lock();
+                let mut entries = epoll.entries.lock_irqsave();
                 let head = entries.init_once();
-                // SAFETY: nodes are linked and unlinked only under this
-                // entries lock.
-                let mut cur = unsafe { (*head).next };
+                // Nodes are linked and unlinked only under this entries
+                // lock (INV-SYSC-1).
+                let mut cur = edges::list_first(head);
                 while cur != head {
-                    let next = unsafe { (*cur).next };
-                    // SAFETY: cur is a linked EpollEntry's `list` (first
-                    // field).
-                    let e = unsafe { &mut *(cur as *mut EpollEntry) };
+                    let next = edges::list_next(cur);
+                    let e: &mut EpollEntry = edges::list_entry_mut(cur);
                     if e.fd == fd {
-                        // SAFETY: e.list is linked in this epoll's list.
-                        unsafe { e.list.del(); }
+                        // e.list is linked in this epoll's list
+                        // (INV-SYSC-1 unlink arm).
+                        list_unlink(&mut e.list);
                         removed_id = e.file_id;
                         dead = Some(e as *mut EpollEntry);
                         break;
@@ -3023,32 +2645,7 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
             if let Some(node) = dead {
                 // 79th (ohw124): init's paramservice child fd 21 lost its
                 // epoll interest between two snapshots with no purge print
-                // — attribute EVERY interest removal (pid, fd, file_id,
-                // whether the fd still resolves to the same description:
-                // a DEL of a still-live registered fd is the dark-child
-                // signature; a foreign-process DEL names the diverging
-                // caller directly). rux:pid1spin (retired dfx=pid1spin)-gated.
-                if crate::trace::EVENT_PID1SPIN.armed() {
-                    static DEL_N: core::sync::atomic::AtomicUsize =
-                        core::sync::atomic::AtomicUsize::new(0);
-                    let n = DEL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if n < 300 {
-                        let live = crate::sched::get_current_fdtable()
-                            .and_then(|ft| ft.get_file(fd as usize))
-                            .map(|f| f.file_id)
-                            .unwrap_or(0);
-                        crate::pr_warn!(
-                            "EPDEL #{} pid={} epfd={} fd={} fid={:#x} fd_now={:#x}",
-                            n,
-                            crate::process::current_pid(),
-                            epfd,
-                            fd,
-                            removed_id,
-                            live
-                        );
-                    }
-                }
-                epoll_wake_unregister(removed_id, epoll_ptr);
+                epoll_wake_unregister(removed_id, ep_erased(epoll_ptr));
                 // rux:epoll_ctl_remove — the interest is gone.
                 if crate::trace::EVENT_EPOLL_CTL_REMOVE.armed() {
                     crate::trace::trace_epoll_ctl_remove(
@@ -3058,11 +2655,10 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
                     );
                 }
                 // Free the unlinked node with NO entries lock held (117th
-                // allocation discipline).
-                // SAFETY: unlinked above under the lock; nodes are
-                // reachable only through the epoll's entries list, and
-                // interest nodes are never shared.
-                unsafe { drop(alloc::boxed::Box::from_raw(node)); }
+                // allocation discipline). Unlinked above under the lock;
+                // nodes are reachable only through the epoll's entries
+                // list, and interest nodes are never shared (INV-SYSC-2).
+                edges::boxed_drop(node);
             } else {
                 return -(errno::ENOENT as i64);
             }
@@ -3075,16 +2671,14 @@ pub fn sys_epoll_ctl(args: SyscallArgs) -> i64 {
             // Intrusive-list walk (117th): mutate in place, no allocation.
             let mut found = false;
             {
-                let mut entries = epoll.entries.lock();
+                let mut entries = epoll.entries.lock_irqsave();
                 let head = entries.init_once();
-                // SAFETY: nodes are linked and unlinked only under this
-                // entries lock.
-                let mut cur = unsafe { (*head).next };
+                // Nodes are linked and unlinked only under this entries
+                // lock (INV-SYSC-1).
+                let mut cur = edges::list_first(head);
                 while cur != head {
-                    // SAFETY: cur is a linked EpollEntry's `list` (first
-                    // field).
-                    let entry = unsafe { &mut *(cur as *mut EpollEntry) };
-                    cur = unsafe { (*cur).next };
+                    let entry: &mut EpollEntry = edges::list_entry_mut(cur);
+                    cur = edges::list_next(cur);
                     if entry.fd == fd {
                         entry.events = event.events;
                         entry.data = event.data;
@@ -3155,7 +2749,7 @@ pub fn param_stall_dump() {
             st.pop, st.fault, st.trunc, st.empty
         );
     }
-    let task = unsafe { crate::sched::find_task_by_pid(1) };
+    let task = crate::sched::find_task_by_pid(1);
     if task.is_null() {
         return;
     }
@@ -3171,8 +2765,7 @@ pub fn param_stall_dump() {
     {
         let mut launcher_tgid: u32 = 0;
         let mut appspawn_tgid: u32 = 0;
-        crate::sched::for_each_task_try(|task| {
-            let tk = unsafe { &*task };
+        crate::sched::for_each_task_try(|tk| {
             let cb: &[u8; 16] = tk.comm();
             let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
             let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("");
@@ -3197,8 +2790,7 @@ pub fn param_stall_dump() {
         // it is dead or its reader is starved, every app's logger jams.
         {
             let mut hilog_tgid: u32 = 0;
-            crate::sched::for_each_task_try(|task| {
-                let tk = unsafe { &*task };
+            crate::sched::for_each_task_try(|tk| {
                 let cb: &[u8; 16] = tk.comm();
                 let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
                 let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("");
@@ -3219,8 +2811,7 @@ pub fn param_stall_dump() {
         // (segs/bytes on both ends) read directly.
         for (label, needle) in [("hilogd", "hilog"), ("launcher", "auncher")] {
             let mut tgid: u32 = 0;
-            crate::sched::for_each_task_try(|task| {
-                let tk = unsafe { &*task };
+            crate::sched::for_each_task_try(|tk| {
                 let cb: &[u8; 16] = tk.comm();
                 let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
                 let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("");
@@ -3242,7 +2833,7 @@ pub fn param_stall_dump() {
                 continue;
             }
             // SAFETY: read-only diagnostic fd walk of the found leader.
-            let tk = unsafe { &*leader };
+            let tk = crate::process::edges::borrow_task(leader);
             // Collect rows under the walk (diag takes recv_queue inside
             // the fdtable walk's callback context; printing there also
             // nests console locks) — print AFTER, from a plain Vec.
@@ -3274,11 +2865,8 @@ pub fn param_stall_dump() {
             }
         }
     }
-    // …and the last 48 syscalls of pid 1 — the userspace loop's actual
-    // behavior at the stall (needs rux:sysforensic (retired dfx=sysforensic) to be recording).
-    crate::dfx::taskdump::dump_syscall_ring_for(1);
     // SAFETY: read-only diagnostic walk of pid 1's fdtable.
-    let tk = unsafe { &*task };
+    let tk = crate::process::edges::borrow_task(task);
     let fdtable = match tk.try_fdtable_mut() {
         Some(f) => f,
         None => return,
@@ -3290,9 +2878,12 @@ pub fn param_stall_dump() {
     let mut unix_rows: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     fdtable.for_each_file(|fd, f| {
         n_total += 1;
-        let ops = f.get_ops().map(|o| o as *const _ as usize).unwrap_or(0);
-        if core::ptr::eq(f.get_ops().unwrap(), &EPOLL_OPS as *const _) {
-            n_epoll += 1;
+        let ops_ptr = f.get_ops();
+        let ops = ops_ptr.map(|o| o as *const _ as usize).unwrap_or(0);
+        if let Some(o) = ops_ptr {
+            if core::ptr::eq(o, &EPOLL_OPS as *const _) {
+                n_epoll += 1;
+            }
         }
         // Unix sockets: queue depth + peer liveness (diag contract —
         // read-only, own locks).
@@ -3332,41 +2923,6 @@ pub fn param_stall_dump() {
         .collect();
     crate::pr_warn!("PARAM-STALL trace-tail begin");
     // 119th conviction: the verification print the first capture lacked —
-    // dump the WW_WATCH slot table itself (slot, task ptr, pid/comm, and
-    // the per-task mini-ring fill index) so an empty PARAM-INIT-WW ring is
-    // PROVABLY "watched but zero events" vs "never watched" (the 118th's
-    // watch-add was guarded by current().is_none() which never fires in
-    // tick context — see trap.rs WW-P1-WATCH-ADD).
-    if crate::trace::EVENT_SCHEDTRACE.armed() {
-        let mut p1_watched = false;
-        for (i, w) in crate::sched::sched::WW_WATCH.iter().enumerate() {
-            let t = w.load(core::sync::atomic::Ordering::Relaxed);
-            if t == 0 {
-                continue;
-            }
-            // SAFETY: read-only pid/comm read of a watched task; the slot
-            // was pinned by ww_watch_add and tasks on the watch list are
-            // never freed past a note_task_freed barrier (sched.rs).
-            let (pid, comm) = unsafe { ((*(t as *mut crate::process::task::Task)).pid(), (*(t as *mut crate::process::task::Task)).comm()) };
-            let cl = comm.iter().position(|&b| b == 0).unwrap_or(16);
-            let comm_str = core::str::from_utf8(&comm[..cl]).unwrap_or("?");
-            let n0 = crate::sched::sched::ww_tail_fill(i);
-            if pid == 1 {
-                p1_watched = true;
-            }
-            crate::pr_warn!(
-                "WW-WATCH-SLOT #{} task={:#x} pid={} ({}) ring_events={}",
-                i,
-                t,
-                pid,
-                comm_str,
-                n0
-            );
-        }
-        if !p1_watched {
-            crate::pr_warn!("WW-WATCH-SLOT pid 1 NOT on the watch list (watch-add failed?)");
-        }
-    }
     crate::pr_warn!("{}", tail);
     crate::pr_warn!("PARAM-STALL trace-tail end");
     // 118th: pid 1's own threads' parked syscalls (the LASTSYS latch is
@@ -3378,7 +2934,7 @@ pub fn param_stall_dump() {
         crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
             let t = t as *const crate::process::task::Task
                 as *mut crate::process::task::Task;
-            let tk = unsafe { &*t };
+            let tk = crate::process::edges::borrow_task(t);
             if tk.tgid() != 1 {
                 return;
             }
@@ -3398,19 +2954,6 @@ pub fn param_stall_dump() {
                 a0,
                 a1
             );
-            // 118th: dump this thread's wakewatch mini-ring — for pid 1's
-            // main thread this names which scheduler stage last touched
-            // it (W wake-ok / L link / P pick-unlink / K publish /
-            // A affirm) while it sits in the never-returning pwait.
-            let mut wws = alloc::string::String::new();
-            crate::sched::sched::ww_append_dump(
-                &mut wws,
-                t,
-                crate::drivers::timer::get_jiffies(),
-            );
-            if !wws.is_empty() {
-                crate::pr_warn!("PARAM-INIT-WW{}", wws);
-            }
         });
     }
     param_sender_dump();
@@ -3426,12 +2969,12 @@ pub fn param_stall_dump() {
 pub fn param_sender_dump() {
     use crate::process::task::{SchedPolicy, Task, TaskState};
     // init's unix socket identities (Arc raw pointers), one fdtable pass.
-    let init_task = unsafe { crate::sched::find_task_by_pid(1) };
+    let init_task = crate::sched::find_task_by_pid(1);
     if init_task.is_null() {
         return;
     }
     let mut init_socks: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-    if let Some(ft) = unsafe { &*init_task }.try_fdtable() {
+    if let Some(ft) = crate::process::edges::borrow_task(init_task).try_fdtable() {
         ft.for_each_file(|_fd, f| {
             if let Some(s) = crate::net::unix::unix_of_file_diag(f) {
                 init_socks.push(alloc::sync::Arc::into_raw(s) as usize);
@@ -3443,13 +2986,12 @@ pub fn param_sender_dump() {
         "PARAM-SENDERS init_socks={} — tasks connected to init + param/beget comms:",
         init_socks.len()
     );
-    // SAFETY: read-only diagnostic iteration (pid_hash try contract).
-    unsafe {
-        crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
+    // Read-only diagnostic iteration (pid_hash try contract).
+    crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
             if rows >= 40 {
                 return;
             }
-            let tk = &*t;
+            let tk = t;
             let pid = tk.pid();
             if pid == 0 {
                 return;
@@ -3501,7 +3043,7 @@ pub fn param_sender_dump() {
                 pid,
                 comm_s,
                 tk.state().bits(),
-                tk.preempt_count(),
+                crate::interrupt::preempt::cpu_preempt_count(tk.ti_cpu() as usize),
                 tk.pick_state(),
                 tk.running_on_cpu.load(core::sync::atomic::Ordering::Acquire),
                 tk.on_cpu(),
@@ -3514,20 +3056,19 @@ pub fn param_sender_dump() {
                 nr,
                 a0
             );
-        });
-    }
+    });
     crate::pr_warn!("PARAM-SENDERS end rows={}", rows);
 }
 
 pub fn pid1_epoll_interest_dump(pid: crate::process::task::Pid) {
     // SAFETY: diagnostic lookup of the target task (find_task_by_pid
     // contract); read-only walks of its fdtable below.
-    let task = unsafe { crate::sched::find_task_by_pid(pid) };
+    let task = crate::sched::find_task_by_pid(pid);
     if task.is_null() {
         return;
     }
     // SAFETY: task is a live task pointer from the scheduler registry.
-    let tk = unsafe { &*task };
+    let tk = crate::process::edges::borrow_task(task);
     let fdtable = match tk.try_fdtable_mut() {
         Some(f) => f,
         None => return,
@@ -3546,26 +3087,27 @@ pub fn pid1_epoll_interest_dump(pid: crate::process::task::Pid) {
         return;
     }
     for (epfd, ep_file) in epfds.iter() {
-        // SAFETY: ops identity confirmed an epoll File; private_data
-        // holds the Box::into_raw EpollFile.
-        let epoll_ptr = match unsafe { *ep_file.private_data.get() } {
+        // Ops identity confirmed an epoll File; private_data holds the
+        // Box::into_raw EpollFile (INV-PROC-NSFILE-1).
+        let _epoll_ptr = match ep_file.private_data_ptr() {
             Some(p) => p as *mut EpollFile,
             None => continue,
         };
-        // SAFETY: epoll_ptr came from Box::into_raw in sys_epoll_create;
-        // valid while the fdtable holds this Arc (cloned above).
-        let epoll = unsafe { &*epoll_ptr };
-        let mut entries = epoll.entries.lock();
+        // epoll_ptr came from Box::into_raw in sys_epoll_create; valid
+        // while the fdtable holds this Arc (cloned above) (INV-SYSC-2).
+        let epoll = edges::boxed_ref(_epoll_ptr);
+        let mut entries = epoll.entries.lock_irqsave();
         // Intrusive-list walk (117th): count first for the header, then
         // the per-entry rows (diagnostic path, rux:pid1spin (retired dfx=pid1spin)-gated).
         let head = entries.init_once();
-        // SAFETY: read-only counting walk of nodes linked under this lock.
+        // Read-only counting walk of nodes linked under this lock
+        // (INV-SYSC-1).
         let mut total: usize = 0;
         {
-            let mut cur = unsafe { (*head).next };
+            let mut cur = edges::list_first(head);
             while cur != head {
                 total += 1;
-                cur = unsafe { (*cur).next };
+                cur = edges::list_next(cur);
             }
         }
         crate::pr_warn!(
@@ -3577,13 +3119,20 @@ pub fn pid1_epoll_interest_dump(pid: crate::process::task::Pid) {
         );
         // fd numbers covered by an interest (for the fdtable diff below).
         let mut watched_fds: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-        // SAFETY: read-only walk of linked EpollEntry nodes; nodes are
-        // unlinked only under this same lock (the loop body only reads).
-        let mut cur = unsafe { (*head).next };
+        // R37 snapshot rows: formatted under the entries lock, printed
+        // after the drop — never pr_warn while holding the eventpoll
+        // entries spinlock (the stall dumper holding it for the whole
+        // 20-line UART walk was a deadlock party with sys_epoll_wait's
+        // wait-queue critical section: jfix boot, the upower stage).
+        let mut pid1_epoll_rows: alloc::vec::Vec<alloc::string::String> =
+            alloc::vec::Vec::new();
+        // Read-only walk of linked EpollEntry nodes; nodes are unlinked
+        // only under this same lock (the loop body only reads) —
+        // INV-SYSC-1.
+        let mut cur = edges::list_first(head);
         while cur != head {
-            // SAFETY: cur is a linked EpollEntry's `list` (first field).
-            let entry = unsafe { &*(cur as *mut EpollEntry) };
-            cur = unsafe { (*cur).next };
+            let entry: &EpollEntry = edges::list_entry(cur);
+            cur = edges::list_next(cur);
             watched_fds.push(entry.fd as usize);
             let target = fdtable.get_file(entry.fd as usize);
             let (fid_ok, unix_line, ops_id, ops_tag) = match &target {
@@ -3636,7 +3185,10 @@ pub fn pid1_epoll_interest_dump(pid: crate::process::task::Pid) {
                 }
                 None => (false, alloc::string::String::new(), 0, ""),
             };
-            crate::pr_warn!(
+            // R37 snapshot discipline: format the row under the lock
+            // (the data reads need it), print AFTER the drop — the UART
+            // walk must never run under the eventpoll entries spinlock.
+            pid1_epoll_rows.push(alloc::format!(
                 "PID1EPOLL  fd={} mask={:#x} et={} oneshot={} reports={} file_id_match={} ops={:#x}{}{}{}{}",
                 entry.fd,
                 entry.events,
@@ -3652,8 +3204,8 @@ pub fn pid1_epoll_interest_dump(pid: crate::process::task::Pid) {
                 // class) vs the client sockets, the datum that identifies
                 // which registered fd never saw a connection arrive.
                 {
-                    let t1 = unsafe { crate::sched::find_task_by_pid(1) };
-                    let tk1 = if t1.is_null() { None } else { Some(unsafe { &*t1 }) };
+                    let t1 = crate::sched::find_task_by_pid(1);
+                    let tk1 = if t1.is_null() { None } else { Some(crate::process::edges::borrow_task(t1)) };
                     let p = tk1
                         .and_then(|tk| {
                             tk.try_fdtable().and_then(|fdt| {
@@ -3663,9 +3215,12 @@ pub fn pid1_epoll_interest_dump(pid: crate::process::task::Pid) {
                         .unwrap_or_default();
                     p
                 }
-            );
+            ));
         }
         drop(entries);
+        for row in pid1_epoll_rows.iter() {
+            crate::pr_warn!("{}", row);
+        }
         // 69th addendum (the ohw82 second face): a paramservice child
         // that is IN the fdtable but has NO epoll interest is invisible
         // to the dump above — yet its queue is where client sends land
@@ -3728,102 +3283,6 @@ pub fn sys_epoll_wait(args: SyscallArgs) -> i64 {
     ret
 }
 
-/// spinwatch: dump this epoll's interest set with each fd's CURRENT
-/// poll verdict — the stuck-ready fd inside a spinner's wait set shows
-/// itself. Rate-limited by dfx::spinwatch::record() (armed by the
-/// unified-framework event rux:spinwatch; the per-fd rows record into
-/// rux:spinwatch_fd when that event is armed too). The old
-/// `spinwatch=1` cmdline token survives as a boot alias for both.
-fn spinwatch_dump_interest(epoll: &EpollFile, epfd: i32) {
-    use alloc::format;
-    let pid = crate::process::current_pid();
-    let (comm, comm16) = match crate::sched::current() {
-        // SAFETY: read-only comm access on the current task.
-        Some(t) => {
-            let c = unsafe { (*t).comm() };
-            let end = c.iter().position(|&b| b == 0).unwrap_or(16);
-            (
-                alloc::string::String::from_utf8_lossy(&c[..end]).into_owned(),
-                *c,
-            )
-        }
-        None => return,
-    };
-    let fdtable = match crate::sched::get_current_fdtable() {
-        Some(f) => f,
-        None => return,
-    };
-    crate::pr_warn!(
-        "SPINWATCH pid={} {} epfd={} interest set (fd, want, now-ready, ops):",
-        pid,
-        comm,
-        epfd
-    );
-    // obs-hygiene migration: the report marker rides the unified
-    // framework (rux:spinwatch — the event IS the arm switch, so a
-    // report by construction means it is on; n is the window count
-    // captured by record() right before it returned true).
-    crate::trace::trace_spinwatch(
-        pid as i32,
-        &comm16,
-        epfd,
-        crate::dfx::spinwatch::last_report_n(),
-    );
-    let mut entries = epoll.entries.lock();
-    let head = entries.init_once();
-    // SAFETY: read-only walk of nodes linked under this lock (same shape
-    // as the wait path's P3 wiring walk).
-    let mut cur = unsafe { (*head).next };
-    let mut shown = 0;
-    while cur != head {
-        // SAFETY: cur is a linked EpollEntry's `list` (first field — the
-        // cast IS the container_of).
-        let entry = unsafe { &*(cur as *const EpollEntry) };
-        // SAFETY: read-only walk.
-        cur = unsafe { (*cur).next };
-        let Some(f) = fdtable.get_file(entry.fd as usize) else {
-            continue;
-        };
-        let want = entry.events;
-        // Current readiness verdict (POLLIN|POLLOUT capability probe —
-        // the same dispatch the scan uses; at once-per-5s per task the
-        // cost is fine).
-        let mask = {
-            use epoll_events::{EPOLLIN, EPOLLOUT};
-            use poll_events::{POLLIN, POLLOUT};
-            let mut m = 0u16;
-            if want & EPOLLIN != 0 {
-                m |= POLLIN;
-            }
-            if want & EPOLLOUT != 0 {
-                m |= POLLOUT;
-            }
-            if m == 0 {
-                m = POLLIN | POLLOUT;
-            }
-            f.poll_dispatch(m)
-        };
-        let ops = f.get_ops().map(|o| o as *const _ as usize).unwrap_or(0);
-        crate::pr_warn!(
-            "SPINWATCH   fd={} want={:#06x} ready={:#06x} ops={:#x}",
-            entry.fd,
-            want,
-            mask,
-            ops
-        );
-        // obs-hygiene migration: one rux:spinwatch_fd record per fd row
-        // (armed() check inside — rows vanish, not cost, when only
-        // rux:spinwatch is armed).
-        crate::trace::trace_spinwatch_fd(epfd, entry.fd, want, mask as u32, ops as u64);
-        shown += 1;
-        if shown >= 64 {
-            crate::pr_warn!("SPINWATCH   (interest set truncated at 64)");
-            break;
-        }
-    }
-    drop(entries);
-}
-
 fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
     use epoll_events::*;
     use poll_events::*;
@@ -3863,13 +3322,16 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
         return -(errno::EINVAL as i64);
     }
 
-    // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent mutable access.
-    let epoll_ptr = match unsafe { *ep_file.private_data.get() } {
+    // private_data read through the safe accessor; the ops identity
+    // check above proved the type (INV-PROC-NSFILE-1 discipline).
+    let epoll_ptr = match ep_file.private_data_ptr() {
         Some(ptr) => ptr as *mut EpollFile,
         None => return -(errno::EBADF as i64),
     };
-    // SAFETY: epoll_ptr came from Box::into_raw in sys_epoll_create; valid and unique.
-    let epoll = unsafe { &mut *epoll_ptr };
+    // epoll_ptr came from Box::into_raw in sys_epoll_create; valid and
+    // unique (INV-SYSC-2 exclusive arm; every mutable touch of the
+    // entries list below holds `entries`).
+    let epoll = edges::boxed_mut(epoll_ptr);
 
     // High-resolution expiry gate (see poll_deadline_ns); jiffies only
     // schedule the intermediate re-check sleeps.
@@ -3901,36 +3363,22 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
         // by the next round, so removal stays correct, just deferred.
         let mut dead_nodes: alloc::vec::Vec<*mut EpollEntry> =
             alloc::vec::Vec::with_capacity(128);
-        // 119th (epoll-pwait conviction): the per-round readiness probe
-        // for init's main thread (pid 1). Stack buffers — no allocation
-        // under the entries lock.
-        //
-        // RETIRED (probe-retire): the probe was armed for pid 1 on EVERY
-        // boot and printed a summary every 500 rounds — an unbounded
-        // flood (22 lines in the first 90 s of an ub2404 boot, growing
-        // forever). It now lives behind the existing epoll delivery
-        // trace switch (rux:epolltrace (retired dfx=epolltrace)), which is the switch whose doc
-        // names exactly this hunt ("permanently ready fds that spin
-        // epoll_pwait/ppoll callers").
-        const PROBE_CAP: usize = 48;
-        let mut probe_fds: [i32; PROBE_CAP] = [0; PROBE_CAP];
-        let mut probe_rev: [u16; PROBE_CAP] = [0; PROBE_CAP];
-        let probe_n = core::sync::atomic::AtomicUsize::new(0);
-        let probe_armed = crate::process::current_pid() == 1
-            && crate::trace::EVENT_EPOLL_DELIVERY.armed();
         // P3 wiring set (see the event-driven wait block below): hoisted
         // so the per-round build never allocates under the entries lock.
         // EPOLL_WIRE_CAP bounds it — an interest set larger than the cap
         // falls back to the 10ms re-check slice instead of growing the
         // Vec inside the lock.
         const EPOLL_WIRE_CAP: usize = 512;
+        // (file, poll mask, EPOLLET snapshot, report mask = interest set
+        // | EPOLLERR | EPOLLHUP — the scan's delivery condition).
         let mut watched: alloc::vec::Vec<(
             alloc::sync::Arc<crate::fs::File>,
             u16,
             core::option::Option<u32>,
+            u32,
         )> = alloc::vec::Vec::with_capacity(EPOLL_WIRE_CAP);
         loop {
-        let mut entries = epoll.entries.lock();
+        let mut entries = epoll.entries.lock_irqsave();
         ready_events.clear();
         trace_fds.clear();
         dead_nodes.clear();
@@ -3945,16 +3393,14 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
         let mut nent: usize = 0;
         // Intrusive-list walk (117th): `next` is captured before the body
         // so the dead-interest arm can unlink in place. Nodes are linked
-        // and unlinked only under this entries lock.
-        // SAFETY: every node reachable from the sentinel is linked under
-        // this lock.
+        // and unlinked only under this entries lock — every node
+        // reachable from the sentinel is linked under this lock
+        // (INV-SYSC-1 via edges::list_*).
         let head = entries.init_once();
-        let mut cur = unsafe { (*head).next };
+        let mut cur = edges::list_first(head);
         while cur != head {
-            let next = unsafe { (*cur).next };
-            // SAFETY: cur is a linked EpollEntry's `list` field (first
-            // field — the cast IS the container_of).
-            let entry = unsafe { &mut *(cur as *mut EpollEntry) };
+            let next = edges::list_next(cur);
+            let entry: &mut EpollEntry = edges::list_entry_mut(cur);
             cur = next;
             nent += 1;
             // Linux epoll_wait never consumes readiness it does not deliver:
@@ -4062,9 +3508,9 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     // dead_nodes cap the entry stays linked and is
                     // re-detected next round.
                     if dead_nodes.len() < dead_nodes.capacity() {
-                        // SAFETY: entry.list is linked in this epoll's
-                        // list (walked under this lock).
-                        unsafe { entry.list.del(); }
+                        // entry.list is linked in this epoll's list
+                        // (walked under this lock) — INV-SYSC-1 unlink.
+                        list_unlink(&mut entry.list);
                         dead_nodes.push(entry as *mut EpollEntry);
                     }
                     continue;
@@ -4097,14 +3543,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             // "a ready fd the scan failed to report" (a mapping bug)
             // from "nothing is ready" (the event was consumed by the
             // sibling waiter before this scan).
-            if probe_armed {
-                let n = probe_n.load(core::sync::atomic::Ordering::Relaxed);
-                if n < PROBE_CAP {
-                    probe_fds[n] = entry.fd;
-                    probe_rev[n] = revents;
-                    probe_n.store(n + 1, core::sync::atomic::Ordering::Relaxed);
-                }
-            }
 
             if revents != 0 {
                 let mut ep_events: u32 = 0;
@@ -4113,6 +3551,23 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 if revents & POLLRDHUP != 0 { ep_events |= EPOLLRDHUP; }
                 if revents & POLLERR != 0 { ep_events |= EPOLLERR; }
                 if revents & POLLHUP != 0 { ep_events |= EPOLLHUP; }
+
+                // Linux always reports EPOLLERR/EPOLLHUP even when the
+                // registration did not subscribe to them — they are not
+                // maskable. Only the I/O readiness bits honor entry.events.
+                let report_mask = entry.events | EPOLLERR | EPOLLHUP;
+                // The reference's ep_item_poll() masks the file's poll
+                // verdict with the registered interest set and the ready
+                // list walk skips a zero result (fs/eventpoll.c:
+                // "revents = ep_item_poll(epi, &pt, 1); if (!revents)
+                // continue;"). Readiness outside the interest set is not
+                // an event. The old code pushed it as an events == 0
+                // record: epoll_wait returned at once with an event no
+                // caller can act on, and a caller that ignores zero
+                // events spun at full speed.
+                if ep_events & report_mask == 0 {
+                    continue;
+                }
 
                 // EPOLLET (P2): edge-triggered registrations only report
                 // on a readiness TRANSITION. The readiness snapshot is
@@ -4133,10 +3588,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     entry.oneshot_fired = true;
                 }
 
-                // Linux always reports EPOLLERR/EPOLLHUP even when the
-                // registration did not subscribe to them — they are not
-                // maskable. Only the I/O readiness bits honor entry.events.
-                let report_mask = entry.events | EPOLLERR | EPOLLHUP;
                 if crate::trace::EVENT_EPOLL_DELIVERY.armed() || crate::trace::EVENT_EPOLL_DELIVERY.armed() {
                     trace_fds.push((
                         entry.fd,
@@ -4157,37 +3608,15 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             }
         }
         drop(entries);
-        // 119th (epoll-pwait conviction): the per-round readiness
-        // summary for init's main thread. Printed AFTER the entries lock
-        // is dropped (printk may allocate) and only for pid 1.
-        if probe_armed {
-            let n = probe_n.load(core::sync::atomic::Ordering::Relaxed).min(PROBE_CAP);
-            use core::sync::atomic::{AtomicU32, Ordering as Rel};
-            static PROBE_ROUNDS: AtomicU32 = AtomicU32::new(0);
-            let r = PROBE_ROUNDS.fetch_add(1, Rel::Relaxed);
-            if r < 20 || r % 500 == 0 {
-                let mut s = alloc::format!("EPPROBE round={} nfd={} ready=[", r, n);
-                let mut nonzero = 0usize;
-                for i in 0..n {
-                    if probe_rev[i] != 0 {
-                        nonzero += 1;
-                        s.push_str(&alloc::format!("{}:{:#x} ", probe_fds[i], probe_rev[i]));
-                    }
-                }
-                s.push_str(&alloc::format!("] nonzero={} events={}", nonzero, ready_events.len()));
-                crate::pr_warn!("{}", s);
-            }
-            probe_n.store(0, Rel::Relaxed);
-        }
         // Free the dead-interest nodes the scan unlinked — OUTSIDE the
         // entries lock (117th allocation discipline: a free can hit the
         // allocator's slow path, which must never run under the lock).
-        // SAFETY: each node was unlinked under the entries lock above;
-        // nodes are reachable only through the epoll's entries list, and
-        // interest nodes are never shared.
+        // Each node was unlinked under the entries lock above; nodes are
+        // reachable only through the epoll's entries list, and interest
+        // nodes are never shared (INV-SYSC-2 reclaim).
         if !dead_nodes.is_empty() {
             for node in dead_nodes.drain(..) {
-                unsafe { drop(alloc::boxed::Box::from_raw(node)); }
+                edges::boxed_drop(node);
             }
         }
 
@@ -4203,36 +3632,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             );
         }
 
-        // rux:epollscan (retired dfx=epollscan) (leg-9 epoll hunt): one raw-console line per scan —
-        // the r13ep2 boot had 14 events drained into the device queue yet
-        // every epoll_wait returned idle, so the missing datum is whether
-        // the scan ran at all, how many interests it saw, and what it
-        // collected. Rate-limited: first 400 then 1-in-100.
-        if crate::trace::EVENT_EPOLLSCAN.armed() {
-            use core::sync::atomic::{AtomicU64, Ordering};
-            static SC_N: AtomicU64 = AtomicU64::new(0);
-            let n = SC_N.fetch_add(1, Ordering::Relaxed);
-            if n < 400 || n % 100 == 0 {
-                eps_msg(b"EPSCAN[");
-                eps_u64(n);
-                eps_msg(b"] pid=");
-                if let Some(cur) = crate::sched::current() {
-                    // SAFETY: read-only pid/comm access on the current task.
-                    let (pid, comm) = unsafe { ((*cur).pid(), (*cur).comm()) };
-                    eps_u64(pid as u64);
-                    eps_msg(b" ");
-                    for &c in comm.iter() {
-                        if c == 0 { break; }
-                        crate::console::putchar_no_lock(c);
-                    }
-                }
-                eps_msg(b" nent=");
-                eps_u64(nent as u64);
-                eps_msg(b" ready=");
-                eps_u64(ready_events.len() as u64);
-                eps_msg(b"\n");
-            }
-        }
 
         if !ready_events.is_empty() {
             // rux:epoll_delivery — one record per delivered interest (the
@@ -4258,9 +3657,9 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 let n = N.fetch_add(1, Ordering::Relaxed);
                 if n < 400 || n % 2000 == 0 {
                     if let Some(cur) = crate::sched::current() {
-                        // SAFETY: read-only comm/pid access on the current task.
-                        let (pid, comm) =
-                            unsafe { ((*cur).pid(), (*cur).comm()) };
+                        // Read-only comm/pid access on the current task
+                        // (reference; vestigial wrapper removed).
+                        let (pid, comm) = (cur.pid(), cur.comm());
                         let comm_str = core::str::from_utf8(comm)
                             .unwrap_or("?\u{0}")
                             .trim_end_matches('\u{0}');
@@ -4279,23 +3678,13 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 }
             }
             let count = ready_events.len().min(maxevents as usize);
-            // spinwatch: a fast EVENT-carrying return round (a permanently
-            // ready fd spins the waiter just as hard as a broken timeout).
-            if crate::dfx::spinwatch::record() {
-                spinwatch_dump_interest(epoll, epfd);
-            }
             // events_ptr validated with access_ok; copy_out is the
             // exception-table copy path (SUM=0 safe). A fault (e.g. a
             // read-only page) must fail with EFAULT, not silently succeed
             // (LTP epoll_wait03 case 2).
-            // SAFETY: one consolidated byte view over `count`
-            // initialized EPollEvent elements.
-            let bytes = unsafe {
-                core::slice::from_raw_parts(
-                    ready_events.as_ptr() as *const u8,
-                    count * core::mem::size_of::<EPollEvent>(),
-                )
-            };
+            // One consolidated byte view over `count` initialized
+            // EPollEvent elements (INV-CBYTES-1 slice arm).
+            let bytes = crate::safety::bytes::bytes_of_slice(&ready_events[..count]);
             let uncopied = crate::arch::uaccess_safe::copy_out(events_ptr as usize, bytes);
             if uncopied > 0 {
                 return -(errno::EFAULT as i64);
@@ -4314,9 +3703,6 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 .map(|dl| crate::drivers::timer::monotonic_ns_since_boot() >= dl)
                 .unwrap_or(true);
             if expired {
-                if crate::dfx::spinwatch::record() {
-                    spinwatch_dump_interest(epoll, epfd);
-                }
                 return 0;
             }
         }
@@ -4332,9 +3718,9 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 let n = N.fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n % 2000 == 0 {
                     if let Some(cur) = crate::sched::current() {
-                        // SAFETY: read-only pid/comm/pending access on the
-                        // current task.
-                        let (pid, comm) = unsafe { ((*cur).pid(), (*cur).comm()) };
+                        // Read-only pid/comm/pending access on the current
+                        // task (reference; vestigial wrapper removed).
+                        let (pid, comm) = (cur.pid(), cur.comm());
                         let comm_str = core::str::from_utf8(comm)
                             .unwrap_or("?")
                             .trim_end_matches('\u{0}');
@@ -4343,7 +3729,7 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                             n,
                             pid,
                             comm_str,
-                            (*cur).pending.get_all()
+                            cur.pending.get_all()
                         );
                     }
                 }
@@ -4367,19 +3753,24 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             watched.clear();
             let mut wired = true;
             {
-                let mut entries = epoll.entries.lock();
+                let mut entries = epoll.entries.lock_irqsave();
                 // Intrusive-list walk (117th): read-only pass, no
                 // allocation under the entries lock.
                 let head = entries.init_once();
-                // SAFETY: read-only walk of nodes linked under this lock.
-                let mut cur = unsafe { (*head).next };
+                // Read-only walk of nodes linked under this lock
+                // (INV-SYSC-1).
+                let mut cur = edges::list_first(head);
                 while cur != head {
-                    // SAFETY: cur is a linked EpollEntry's `list` (first
-                    // field).
-                    let entry = unsafe { &*(cur as *mut EpollEntry) };
-                    cur = unsafe { (*cur).next };
+                    let entry: &EpollEntry = edges::list_entry(cur);
+                    cur = edges::list_next(cur);
                     match fdtable.get_file(entry.fd as usize) {
                         Some(f) if f.file_id == entry.file_id => {
+                            // A consumed EPOLLONESHOT delivers nothing until
+                            // re-armed (the scan skips it) — it must not
+                            // wake the waiter either.
+                            if entry.events & EPOLLONESHOT != 0 && entry.oneshot_fired {
+                                continue;
+                            }
                             let mut poll_mask: u16 = 0;
                             if entry.events & EPOLLIN != 0 { poll_mask |= POLLIN; }
                             if entry.events & EPOLLOUT != 0 { poll_mask |= POLLOUT; }
@@ -4388,6 +3779,7 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                             } else {
                                 None
                             };
+                            let report_mask = entry.events | EPOLLERR | EPOLLHUP;
                             if watched.len() >= EPOLL_WIRE_CAP {
                                 // Slice fallback (same contract as a dead
                                 // interest below): never grow under the
@@ -4395,7 +3787,7 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                                 wired = false;
                                 break;
                             }
-                            watched.push((f, poll_mask, et_last));
+                            watched.push((f, poll_mask, et_last, report_mask));
                         }
                         // Dead interest: the slice path (and the next scan's
                         // dead-fd purge) handles it.
@@ -4411,15 +3803,23 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     Some(t) => t,
                     None => return 0, // no task context: cannot block
                 };
+                // WAKE-HUNT (logind epoll wedge): the task is about to park
+                // on the P3 queue-registration path with these fds watched —
+                // print the interest so a wedge names its exact fd set.
+                // Budgeted diagnostic; removed with the hunt.
                 // Quick readiness re-check inside the wait round. Mirrors
-                // the scan's ET logic: an edge-triggered entry whose current
-                // readiness equals its last-reported snapshot contributes
-                // nothing (sleeping is correct — the scan would skip it).
+                // the scan's delivery condition exactly: readiness outside
+                // the interest set (report mask) is not an event, and an
+                // edge-triggered entry whose current readiness equals its
+                // last-reported snapshot contributes nothing. A re-check
+                // looser than the scan returned Woken with nothing to
+                // deliver, and the caller looped scan → re-check → scan
+                // without ever sleeping.
                 let quick_ready = || -> bool {
-                    for (f, mask, et_last) in watched.iter() {
+                    for (f, mask, et_last, report_mask) in watched.iter() {
                         // Central dispatch (D-6): capability fn or the
                         // always-ready fallback (same epoll mapping as
-                        // the old mask-echo — see the scan above).
+                        // the scan above).
                         let revents = f.poll_dispatch(*mask);
                         if revents == 0 {
                             continue;
@@ -4429,6 +3829,9 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                         if revents & (POLLOUT | POLLWRNORM) != 0 { ep_events |= EPOLLOUT; }
                         if revents & POLLERR != 0 { ep_events |= EPOLLERR; }
                         if revents & POLLHUP != 0 { ep_events |= EPOLLHUP; }
+                        if ep_events & *report_mask == 0 {
+                            continue; // readiness outside the interest set
+                        }
                         if let Some(last) = et_last {
                             if ep_events == *last {
                                 continue; // same ET edge — already reported
@@ -4439,11 +3842,15 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                     false
                 };
                 match poll_event_wait_round(
-                    &watched.iter().map(|(f, _, _)| alloc::sync::Arc::clone(f))
+                    &watched.iter().map(|(f, _, _, _)| alloc::sync::Arc::clone(f))
                         .collect::<alloc::vec::Vec<_>>(),
                     current,
                     deadline_ns,
                     &quick_ready,
+                    // The trampoline (epoll_notify_file's wake arm) wakes
+                    // THIS queue — the sleeper must be on it (see the
+                    // extra_queue doc on poll_event_wait_round).
+                    Some(&epoll.wait_queue),
                 ) {
                     PollEventWait::Interrupted => return -(errno::EINTR as i64),
                     PollEventWait::Woken => {
@@ -4473,16 +3880,13 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
             Some(t) => t,
             None => return 0, // no task context: cannot block
         };
-        epoll.wait_queue.prepare_to_wait(current, false, true);
-        // Re-check for signals after prepare_to_wait (lost-wake discipline —
-        // a signal landing between the check above and the state transition
-        // must not be slept through).
-        if crate::signal::signal_pending() {
-            epoll.wait_queue.finish_wait(current);
-            // SAFETY: current is the running task's pointer; undo a
-            // concurrent wake enqueue (NEW-C2 discipline).
-            unsafe { crate::sched::dequeue_task(&*current); }
-            return -(errno::EINTR as i64);
+        // Same ordering as poll_event_wait_round: register on the ep's
+        // queue in the running state, arm the slice timer, THEN set the
+        // sleeping state and re-check (the reference's set_current_state ->
+        // condition -> schedule tail).
+        {
+            let task_ptr: *mut crate::process::task::Task = current;
+            epoll.wait_queue.add(crate::process::wait::WaitQueueEntry::new(task_ptr, false));
         }
         // One slice = min(remaining timeout, 10ms re-check interval) —
         // and when the remaining wait fits inside one slice, the wake is
@@ -4491,8 +3895,8 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
         // epoll_wait02 precision budget, median 9998us for a 1000us).
         let slice_ns: u64 = EPOLL_RECHECK_JIFFIES
             .saturating_mul(1_000_000_000 / crate::drivers::timer::HZ as u64);
-        // SAFETY: current is the running task's pointer.
-        let my_pid = unsafe { (*current).pid() };
+        // current is the running task's reference.
+        let my_pid = current.pid();
         let remaining_ns = deadline_ns
             .map(|dl| dl.saturating_sub(crate::drivers::timer::monotonic_ns_since_boot()));
         let timer_id = match (deadline_ns, remaining_ns) {
@@ -4510,6 +3914,10 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 my_pid,
             ),
         };
+        // WAKE-HUNT (logind epoll wedge): the P1 slice sleep — which task
+        // parked with a re-check timer, and whether the arm succeeded.
+        // Filtered to the hunt's processes; budgeted diagnostic; removed
+        // with the hunt.
         if timer_id == 0 {
             // Timer pool exhausted: degrade to a single yield rather than
             // sleep forever (nothing else is guaranteed to wake us).
@@ -4520,8 +3928,9 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 let n = N.fetch_add(1, Ordering::Relaxed);
                 if n < 100 || n % 5000 == 0 {
                     if let Some(cur) = crate::sched::current() {
-                        // SAFETY: read-only pid/comm access on the current task.
-                        let (pid, comm) = unsafe { ((*cur).pid(), (*cur).comm()) };
+                        // Read-only pid/comm access on the current task
+                        // (reference; vestigial wrapper removed).
+                        let (pid, comm) = (cur.pid(), cur.comm());
                         let comm_str = core::str::from_utf8(comm)
                             .unwrap_or("?")
                             .trim_end_matches('\u{0}');
@@ -4535,9 +3944,27 @@ fn sys_epoll_wait_inner(args: SyscallArgs) -> i64 {
                 }
             }
             epoll.wait_queue.finish_wait(current);
-            // SAFETY: current is the running task's pointer.
-            unsafe { crate::sched::dequeue_task(&*current); }
+            // current is the running task's reference.
+            crate::sched::dequeue_task(current);
             crate::sched::yield_cpu();
+            continue;
+        }
+        // State transition, then the final checks (the reference's
+        // `if (likely(t.task)) schedule()`: a slice timer that already
+        // fired is not slept on).
+        current.set_state_mb(crate::process::task::TaskState::new(
+            crate::process::task::TaskState::INTERRUPTIBLE,
+        ));
+        let interrupted = crate::signal::signal_pending();
+        if interrupted || !crate::timer::timer_pending(timer_id) {
+            // INTERRUPTIBLE and unlinked while still executing: a racing
+            // wake may have enqueued us — undo (NEW-C2 discipline).
+            epoll.wait_queue.finish_wait(current);
+            crate::sched::dequeue_task(current);
+            crate::timer::del_timer(timer_id);
+            if interrupted {
+                return -(errno::EINTR as i64);
+            }
             continue;
         }
         // Enable interrupts before schedule(): syscall context runs with
@@ -4604,14 +4031,15 @@ pub fn sys_epoll_pwait(args: SyscallArgs) -> i64 {
     // SIGKILL/SIGSTOP are unblockable (same rule as rt_sigprocmask).
     let new_mask = new_mask & !((1u64 << 8) | (1u64 << 18));
     let current = match crate::sched::current() {
-        Some(c) => c as *const _ as *mut crate::process::task::Task,
+        Some(c) => c,
         None => return -(errno::EPERM as i64),
     };
-    // SAFETY: current is the running task; sigmask is a plain u64 field.
-    let saved_mask = unsafe { (*current).sigmask };
-    unsafe { (*current).sigmask = new_mask; }
+    // current is the running task's reference; sigmask is a plain u64
+    // field written only by the task itself.
+    let saved_mask = current.sigmask;
+    current.sigmask = new_mask;
     let ret = sys_epoll_wait([args[0], args[1], args[2], args[3], 0, 0]);
-    unsafe { (*current).sigmask = saved_mask; }
+    current.sigmask = saved_mask;
     ret
 }
 
@@ -4655,15 +4083,15 @@ impl EventFd {
             self.wait_queue.prepare_to_wait(current, false, true);
             if ready() {
                 self.wait_queue.finish_wait(current);
-                // NEW-C2: undo a concurrent wake enqueue before looping.
-                // SAFETY: current is the running task's pointer.
-                unsafe { crate::sched::dequeue_task(&*current); }
+                // NEW-C2: undo a concurrent wake enqueue before looping
+                // (current is the running task's reference).
+                crate::sched::dequeue_task(current);
                 return Ok(());
             }
             if crate::signal::signal_pending() {
                 self.wait_queue.finish_wait(current);
-                // SAFETY: current is the running task's pointer.
-                unsafe { crate::sched::dequeue_task(&*current); }
+                // Same reference discipline as above.
+                crate::sched::dequeue_task(current);
                 return Err(errno::EINTR);
             }
             crate::arch::cpu::restore_irq(true);
@@ -4680,13 +4108,13 @@ fn eventfd_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
     if buf.len() < 8 {
         return -errno::EINVAL as isize;
     }
-    // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent mutable access.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    // Ops identity was checked by the dispatcher; private_data
+    // holds the Box::into_raw EventFd from the create path
+    // (INV-PROC-NSFILE-1).
+    let efd = match crate::process::edges::file_private_data_ref::<EventFd>(file) {
+        Some(v) => v,
         None => return -errno::EBADF as isize,
     };
-    // SAFETY: ptr came from Box::into_raw in sys_eventfd2; valid and properly aligned.
-    let efd = unsafe { &*(ptr as *const EventFd) };
 
     // Blocking semantics (review批次1: previously returned EAGAIN even for
     // blocking fds, busy-looping every poll/read caller).
@@ -4747,13 +4175,13 @@ fn eventfd_write(file: &crate::fs::File, buf: &[u8]) -> isize {
         return -errno::EINVAL as isize;
     }
 
-    // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent mutable access.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    // Ops identity was checked by the dispatcher; private_data
+    // holds the Box::into_raw EventFd from the create path
+    // (INV-PROC-NSFILE-1).
+    let efd = match crate::process::edges::file_private_data_ref::<EventFd>(file) {
+        Some(v) => v,
         None => return -errno::EBADF as isize,
     };
-    // SAFETY: ptr came from Box::into_raw in sys_eventfd2; valid and properly aligned.
-    let efd = unsafe { &*(ptr as *const EventFd) };
 
     loop {
         let cur = efd.counter.load(core::sync::atomic::Ordering::Relaxed);
@@ -4809,12 +4237,10 @@ fn eventfd_poll(file: &crate::fs::File, events: u16) -> u16 {
     let mut ready = 0u16;
 
     // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent mutable access.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let efd = match crate::process::edges::file_private_data_ref::<EventFd>(file) {
+        Some(v) => v,
         None => return POLLERR,
     };
-    // SAFETY: ptr came from Box::into_raw in sys_eventfd2; valid and properly aligned.
-    let efd = unsafe { &*(ptr as *const EventFd) };
 
     let counter = efd.counter.load(core::sync::atomic::Ordering::Relaxed);
 
@@ -4835,12 +4261,11 @@ fn eventfd_close(file: &crate::fs::File) -> i32 {
     // last Arc reference, so no read/write/poll can be using it.
     // SAFETY: private_data is an UnsafeCell; we hold &File for the last
     // reference.
-    if let Some(ptr) = unsafe { *file.private_data.get() } {
-        // SAFETY: ptr came from Box::into_raw in sys_eventfd2.
-        unsafe {
-            let _ = alloc::boxed::Box::from_raw(ptr as *mut EventFd);
-        }
-        unsafe { *file.private_data.get() = None; }
+    if let Some(efd) = crate::process::edges::file_private_data_take_boxed::<EventFd>(file) {
+        // Reclaimed: the constructor's Box::into_raw, consumed exactly
+        // once on this last-reference close (INV-PROC-NSFILE-2); the box
+        // drops at the end of this scope.
+        let _ = efd;
     }
     0
 }
@@ -4857,7 +4282,11 @@ pub(crate) static EVENTFD_OPS: crate::fs::FileOps = crate::fs::FileOps::builder(
 
 /// timerfd backend: timer + expiration counter
 struct TimerFd {
-    /// Clock ID (CLOCK_REALTIME=0, CLOCK_MONOTONIC=1)
+    /// Clock ID as passed to timerfd_create: CLOCK_REALTIME=0,
+    /// CLOCK_MONOTONIC=1, CLOCK_BOOTTIME=7 and the ALARM variants
+    /// CLOCK_REALTIME_ALARM=8 / CLOCK_BOOTTIME_ALARM=9. With no suspend
+    /// support BOOTTIME tracks MONOTONIC, and an ALARM clock is its base
+    /// clock — only the REALTIME-derived ids need the wallclock shift.
     clockid: i32,
     /// Kernel timer ID (0 = disarmed)
     kernel_timer_id: u64,
@@ -4891,12 +4320,10 @@ fn timerfd_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
         return -errno::EINVAL as isize;
     }
     // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent mutable access.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let tfd = match crate::process::edges::file_private_data_ref::<TimerFd>(file) {
+        Some(v) => v,
         None => return -errno::EBADF as isize,
     };
-    // SAFETY: ptr came from Box::into_raw in sys_timerfd_create; valid and properly aligned.
-    let tfd = unsafe { &*(ptr as *const TimerFd) };
 
     // Blocking read (review批次1: previously EAGAIN — busy loop for every
     // blocking timerfd consumer). Block until an expiration is pending.
@@ -4912,14 +4339,14 @@ fn timerfd_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
             tfd.wait_queue.prepare_to_wait(current, false, true);
             if tfd.expiration_count.load(core::sync::atomic::Ordering::Acquire) > 0 {
                 tfd.wait_queue.finish_wait(current);
-                // SAFETY: current is the running task's pointer.
-                unsafe { crate::sched::dequeue_task(&*current); }
+                // current is the running task's reference.
+                crate::sched::dequeue_task(current);
                 break;
             }
             if crate::signal::signal_pending() {
                 tfd.wait_queue.finish_wait(current);
-                // SAFETY: current is the running task's pointer.
-                unsafe { crate::sched::dequeue_task(&*current); }
+                // Same reference discipline.
+                crate::sched::dequeue_task(current);
                 return -(errno::EINTR) as isize;
             }
             crate::arch::cpu::restore_irq(true);
@@ -4944,12 +4371,10 @@ fn timerfd_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
 
 fn timerfd_close(file: &crate::fs::File) -> i32 {
     // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent mutable access.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let tfd = match crate::process::edges::file_private_data_ref::<TimerFd>(file) {
+        Some(v) => v,
         None => return 0,
     };
-    // SAFETY: ptr came from Box::into_raw in sys_timerfd_create; valid and properly aligned.
-    let tfd = unsafe { &*(ptr as *const TimerFd) };
 
     // Disarm kernel timer
     if tfd.kernel_timer_id != 0 {
@@ -4967,12 +4392,10 @@ fn timerfd_close(file: &crate::fs::File) -> i32 {
     // worse.
     // SAFETY: private_data is an UnsafeCell; we hold &File for the last
     // reference, so no timerfd_read/settime/gettime can be using it.
-    if let Some(ptr) = unsafe { *file.private_data.get() } {
-        // SAFETY: ptr came from Box::into_raw in sys_timerfd_create.
-        unsafe {
-            let _ = alloc::boxed::Box::from_raw(ptr as *mut TimerFd);
-        }
-        unsafe { *file.private_data.get() = None; }
+    if let Some(tfd) = crate::process::edges::file_private_data_take_boxed::<TimerFd>(file) {
+        // Reclaimed exactly once on this last-reference close
+        // (INV-PROC-NSFILE-2); the box drops at the end of this scope.
+        let _ = tfd;
     }
     0
 }
@@ -4982,12 +4405,10 @@ fn timerfd_poll(file: &crate::fs::File, events: u16) -> u16 {
     let mut ready = 0u16;
 
     // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent mutable access.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let tfd = match crate::process::edges::file_private_data_ref::<TimerFd>(file) {
+        Some(v) => v,
         None => return POLLERR,
     };
-    // SAFETY: ptr came from Box::into_raw in sys_timerfd_create; valid and properly aligned.
-    let tfd = unsafe { &*(ptr as *const TimerFd) };
 
     let count = tfd.expiration_count.load(core::sync::atomic::Ordering::Acquire);
 
@@ -5071,18 +4492,49 @@ pub(crate) static TIMERFD_OPS: crate::fs::FileOps = crate::fs::FileOps::builder(
 // Poll-wait registration: timerfd / signalfd (P3: event-driven poll)
 // ============================================================================
 
+/// Register `task` on the sysfs attribute's wait queue (kernfs poll
+/// parity): the reference's kernfs attributes are pollable and
+/// systemd-logind's console watch (/sys/class/tty/tty0/active) rides
+/// them. Without this entry, every poll()/epoll_wait() that watches a
+/// sysfs fd took the NotWired path: the round unwound ALL its queue
+/// registrations and fell back to the 10 ms re-check slice — no waker
+/// but the slice timer. A slice timer whose wake is consumed (the
+/// timer-delivery hole) then parks the watcher forever with zero
+/// registrations: the systemd-logind freeze on ub2404 (a lost slice
+/// wake left logind parked with ep.wq and every fd queue empty, all
+/// dbus on the desktop timing out behind it).
+fn sysfs_poll_wait(file: &crate::fs::File, task: *mut crate::process::task::Task) -> bool {
+    // SAFETY: the dispatcher identity-checked the File against SYSFS_FILE_OPS;
+    // private_data was installed by sysfs_open as Box::into_raw and stays
+    // valid while the File exists.
+    let content = match crate::process::edges::file_private_data_ref::<crate::fs::sysfs::SysfsFileContent>(file) {
+        Some(v) => v,
+        None => return false,
+    };
+    content
+        .wait_queue
+        .add(crate::process::wait::WaitQueueEntry::new(task, false));
+    true
+}
+
+/// Remove a registration added by sysfs_poll_wait.
+fn sysfs_poll_unwait(file: &crate::fs::File, task: *mut crate::process::task::Task) {
+    // SAFETY: same contract as sysfs_poll_wait.
+    if let Some(content) = crate::process::edges::file_private_data_ref::<crate::fs::sysfs::SysfsFileContent>(file) {
+        content.wait_queue.remove(task);
+    }
+}
+
 /// Register `task` on the timerfd's wait queue; timerfd_expire_notify
 /// wakes it when the timer fires.
 fn timerfd_poll_wait(file: &crate::fs::File, task: *mut crate::process::task::Task) -> bool {
     // SAFETY: the dispatcher identity-checked the File against TIMERFD_OPS;
     // private_data was installed by sys_timerfd_create as Box::into_raw and
     // stays valid while the File exists.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let tfd = match crate::process::edges::file_private_data_ref::<TimerFd>(file) {
+        Some(v) => v,
         None => return false,
     };
-    // SAFETY: ptr came from Box::into_raw(TimerFd).
-    let tfd = unsafe { &*(ptr as *const TimerFd) };
     tfd.wait_queue
         .add(crate::process::wait::WaitQueueEntry::new(task, false));
     true
@@ -5091,8 +4543,7 @@ fn timerfd_poll_wait(file: &crate::fs::File, task: *mut crate::process::task::Ta
 /// Remove a registration added by timerfd_poll_wait.
 fn timerfd_poll_unwait(file: &crate::fs::File, task: *mut crate::process::task::Task) {
     // SAFETY: same contract as timerfd_poll_wait.
-    if let Some(ptr) = unsafe { *file.private_data.get() } {
-        let tfd = unsafe { &*(ptr as *const TimerFd) };
+    if let Some(tfd) = crate::process::edges::file_private_data_ref::<TimerFd>(file) {
         tfd.wait_queue.remove(task);
     }
 }
@@ -5109,12 +4560,10 @@ fn eventfd_poll_wait(file: &crate::fs::File, task: *mut crate::process::task::Ta
     // SAFETY: the dispatcher identity-checked the File against EVENTFD_OPS;
     // private_data was installed by sys_eventfd2 as Box::into_raw and stays
     // valid while the File exists.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let efd = match crate::process::edges::file_private_data_ref::<EventFd>(file) {
+        Some(v) => v,
         None => return false,
     };
-    // SAFETY: ptr came from Box::into_raw(EventFd).
-    let efd = unsafe { &*(ptr as *const EventFd) };
     efd.wait_queue
         .add(crate::process::wait::WaitQueueEntry::new(task, false));
     true
@@ -5123,8 +4572,7 @@ fn eventfd_poll_wait(file: &crate::fs::File, task: *mut crate::process::task::Ta
 /// Remove a registration added by eventfd_poll_wait.
 fn eventfd_poll_unwait(file: &crate::fs::File, task: *mut crate::process::task::Task) {
     // SAFETY: same contract as eventfd_poll_wait.
-    if let Some(ptr) = unsafe { *file.private_data.get() } {
-        let efd = unsafe { &*(ptr as *const EventFd) };
+    if let Some(efd) = crate::process::edges::file_private_data_ref::<EventFd>(file) {
         efd.wait_queue.remove(task);
     }
 }
@@ -5135,12 +4583,10 @@ fn signalfd_poll_wait(file: &crate::fs::File, task: *mut crate::process::task::T
     // SAFETY: the dispatcher identity-checked the File against SIGNALFD_OPS;
     // private_data was installed by sys_signalfd4_impl as Box::into_raw and
     // stays valid while the File exists.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let sfd = match crate::process::edges::file_private_data_ref::<SignalFd>(file) {
+        Some(v) => v,
         None => return false,
     };
-    // SAFETY: ptr came from Box::into_raw(SignalFd).
-    let sfd = unsafe { &*(ptr as *const SignalFd) };
     sfd.wait_queue
         .add(crate::process::wait::WaitQueueEntry::new(task, false));
     true
@@ -5149,8 +4595,7 @@ fn signalfd_poll_wait(file: &crate::fs::File, task: *mut crate::process::task::T
 /// Remove a registration added by signalfd_poll_wait.
 fn signalfd_poll_unwait(file: &crate::fs::File, task: *mut crate::process::task::Task) {
     // SAFETY: same contract as signalfd_poll_wait.
-    if let Some(ptr) = unsafe { *file.private_data.get() } {
-        let sfd = unsafe { &*(ptr as *const SignalFd) };
+    if let Some(sfd) = crate::process::edges::file_private_data_ref::<SignalFd>(file) {
         sfd.wait_queue.remove(task);
     }
 }
@@ -5180,70 +4625,6 @@ struct SignalFd {
     wait_queue: crate::process::wait::WaitQueueHead,
 }
 
-/// Owning-task → signalfd wait queue registry for signal-arrival wakeups.
-/// Task pointers are compared for identity only (never dereferenced), so a
-/// recycled task address causes at worst a spurious wake (readers re-check
-/// readiness); entries are removed in the fd's close op.
-///
-/// Wrapper so the raw-pointer registry is `Send` (access under the lock).
-struct SignalfdWakeRegistry {
-    bindings: alloc::vec::Vec<
-        (*mut crate::process::task::Task, *const crate::process::wait::WaitQueueHead),
-    >,
-}
-// SAFETY: task pointers are only compared for identity; queue pointers are
-// unregistered in the owning fd's close op before the box is freed.
-unsafe impl Send for SignalfdWakeRegistry {}
-
-static SIGNALFD_WAKE_REGISTRY: crate::sync::spinlock::Spinlock<SignalfdWakeRegistry> =
-    crate::sync::spinlock::Spinlock::new(SignalfdWakeRegistry {
-        bindings: alloc::vec::Vec::new(),
-    });
-
-/// Wake every signalfd whose reading task is `task` (send_signal hook).
-/// Called from `signal::send_signal_locked_info` after the signal is added
-/// to the target's pending set, so a blocked `read(sfd)` returns promptly
-/// instead of waiting out the poll interval.
-pub fn signalfd_notify_task(task: *mut crate::process::task::Task) {
-    let registry = SIGNALFD_WAKE_REGISTRY.lock_irqsave();
-    // SFDDBG (launcher bring-up): did the wake reach a pid-1-owned fd?
-    // Zero bindings means the fd was never registered (or was closed).
-    // Serial-cleanliness: opt-in via rux:sfddbg (retired dfx=sfddbg).
-    if unsafe { (*task).pid() == 1 }
-        && crate::trace::EVENT_SFDDBG.armed()
-    {
-        static NT_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if NT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
-            crate::pr_info!(
-                "SFDDBG: notify pid1 registry_len={}",
-                registry.bindings.len()
-            );
-        }
-    }
-    for (owner, wq) in registry.bindings.iter() {
-        if *owner == task {
-            // SAFETY: wq points into a boxed SignalFd alive until its close
-            // op unregisters it (close runs only on the last Arc ref).
-            unsafe { (**wq).wake_up_all(); }
-        }
-    }
-}
-
-fn signalfd_register(
-    task: *mut crate::process::task::Task,
-    wq: *const crate::process::wait::WaitQueueHead,
-) {
-    let mut registry = SIGNALFD_WAKE_REGISTRY.lock_irqsave();
-    if !registry.bindings.iter().any(|(t, q)| *t == task && *q == wq) {
-        registry.bindings.push((task, wq));
-    }
-}
-
-fn signalfd_unregister(wq: *const crate::process::wait::WaitQueueHead) {
-    let mut registry = SIGNALFD_WAKE_REGISTRY.lock_irqsave();
-    registry.bindings.retain(|(_, q)| *q != wq);
-}
 
 /// signalfd read: consume the lowest-numbered pending signal in the fd's
 /// mask and return it as a 128-byte `struct signalfd_siginfo`.
@@ -5258,13 +4639,10 @@ fn signalfd_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
     }
     // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent
     // mutable access.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let sfd = match crate::process::edges::file_private_data_ref::<SignalFd>(file) {
+        Some(v) => v,
         None => return -errno::EBADF as isize,
     };
-    // SAFETY: ptr came from Box::into_raw in sys_signalfd4_impl; valid and
-    // uniquely owned by this File.
-    let sfd = unsafe { &*(ptr as *const SignalFd) };
 
     let current = match crate::sched::current() {
         Some(t) => t,
@@ -5273,8 +4651,8 @@ fn signalfd_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
 
     loop {
         let mask = *sfd.mask.lock();
-        // SAFETY: current is the running task's pointer.
-        let pending = unsafe { (*current).pending.get_all() };
+        // current is the running task's reference.
+        let pending = current.pending.get_all();
         let ready = pending & mask;
         if ready != 0 {
             let sig = ready.trailing_zeros() as i32 + 1;
@@ -5287,7 +4665,7 @@ fn signalfd_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
             // arms in this file already honour the switch whose own doc
             // says "ordinary boots must keep a clean serial". Now gated
             // by rux:sfddbg (retired dfx=sfddbg) like its siblings.
-            if (*current).pid() == 1
+            if current.pid() == 1
                 && crate::trace::EVENT_SFDDBG.armed()
             {
                 static RD_N: core::sync::atomic::AtomicUsize =
@@ -5298,8 +4676,7 @@ fn signalfd_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
             }
             // Consume (sigtimedwait semantics): clear the bitmap bit and
             // take the queued info when present.
-            // SAFETY: current is the running task's pointer.
-            let info = unsafe { (*current).pending.remove_one(sig) }
+            let info = current.pending.remove_one(sig)
                 .unwrap_or_else(|| crate::signal::SigInfo::new(
                     sig, crate::signal::si_code::SI_USER, 0, 0));
 
@@ -5323,18 +4700,17 @@ fn signalfd_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
         // Block until a signal arrives (prepare → re-check → schedule).
         sfd.wait_queue.prepare_to_wait(current, false, true);
         let mask2 = *sfd.mask.lock();
-        // SAFETY: current is the running task's pointer.
-        if unsafe { (*current).pending.get_all() } & mask2 != 0 {
+        // current is the running task's reference.
+        if current.pending.get_all() & mask2 != 0 {
             sfd.wait_queue.finish_wait(current);
-            // SAFETY: current is the running task's pointer; undo a
-            // concurrent wake enqueue (NEW-C2 discipline).
-            unsafe { crate::sched::dequeue_task(&*current); }
+            // Undo a concurrent wake enqueue (NEW-C2 discipline).
+            crate::sched::dequeue_task(current);
             continue;
         }
         if crate::signal::signal_pending() {
             sfd.wait_queue.finish_wait(current);
-            // SAFETY: see above.
-            unsafe { crate::sched::dequeue_task(&*current); }
+            // Same reference discipline as above.
+            crate::sched::dequeue_task(current);
             return -(errno::EINTR) as isize;
         }
         crate::arch::cpu::restore_irq(true);
@@ -5352,19 +4728,17 @@ fn signalfd_poll(file: &crate::fs::File, events: u16) -> u16 {
 
     // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent
     // mutable access.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let sfd = match crate::process::edges::file_private_data_ref::<SignalFd>(file) {
+        Some(v) => v,
         None => return POLLERR,
     };
-    // SAFETY: ptr came from Box::into_raw in sys_signalfd4_impl.
-    let sfd = unsafe { &*(ptr as *const SignalFd) };
 
     let current = match crate::sched::current() {
         Some(t) => t,
         None => return 0,
     };
-    // SAFETY: current is the running task's pointer.
-    let pending = unsafe { (*current).pending.get_all() };
+    // current is the running task's reference.
+    let pending = current.pending.get_all();
     let mut ready = 0u16;
     if events & POLLIN != 0 && pending & *sfd.mask.lock() != 0 {
         ready |= POLLIN | POLLRDNORM;
@@ -5378,14 +4752,11 @@ fn signalfd_close(file: &crate::fs::File) -> i32 {
     // the queue address).
     // SAFETY: private_data is an UnsafeCell; we hold &File for the last
     // reference.
-    if let Some(ptr) = unsafe { *file.private_data.get() } {
-        // SAFETY: ptr came from Box::into_raw in sys_signalfd4_impl.
-        unsafe {
-            let sfd = &*(ptr as *const SignalFd);
-            signalfd_unregister(&sfd.wait_queue as *const _);
-            let _ = alloc::boxed::Box::from_raw(ptr as *mut SignalFd);
-        }
-        unsafe { *file.private_data.get() = None; }
+    if let Some(sfd) = crate::process::edges::file_private_data_take_boxed::<SignalFd>(file) {
+        // Reclaimed exactly once on this last-reference close
+        // (INV-PROC-NSFILE-2): purge the registry entry keyed on the
+        // queue address BEFORE the box drops at the end of this scope.
+        signalfd_unregister(&sfd.wait_queue as *const _);
     }
     0
 }
@@ -5423,9 +4794,9 @@ pub fn sys_signalfd4_impl(args: SyscallArgs) -> i64 {
     if !crate::arch::uaccess::access_ok(mask_ptr as usize, 8) {
         return -(errno::EFAULT as i64);
     }
-    // SAFETY: mask_ptr validated with access_ok; get_user is the
+    // mask_ptr validated with access_ok; read_user is the
     // exception-table copy path (SUM=0 safe).
-    let mut mask = match unsafe { crate::arch::uaccess::get_user(mask_ptr) } {
+    let mut mask = match crate::arch::uaccess_safe::read_user::<u64>(mask_ptr as usize) {
         Some(v) => v,
         None => return -(errno::EFAULT as i64),
     };
@@ -5450,12 +4821,10 @@ pub fn sys_signalfd4_impl(args: SyscallArgs) -> i64 {
         }
         // SAFETY: private_data is an UnsafeCell; we hold &File so no
         // concurrent mutable access.
-        let ptr = match unsafe { *file.private_data.get() } {
-            Some(p) => p,
-            None => return -(errno::EBADF as i64),
-        };
-        // SAFETY: ptr came from Box::into_raw in the create path.
-        let sfd = unsafe { &*(ptr as *const SignalFd) };
+        let sfd = match crate::process::edges::file_private_data_ref::<SignalFd>(&file) {
+        Some(v) => v,
+        None => return -(errno::EBADF as i64),
+    };
         *sfd.mask.lock() = mask;
         // Readiness may have changed (mask widened): wake blocked readers
         // so they re-check.
@@ -5488,20 +4857,23 @@ pub fn sys_signalfd4_impl(args: SyscallArgs) -> i64 {
     file.set_ops(&SIGNALFD_OPS);
     file.set_private_data(sfd_ptr);
 
-    // SAFETY: sfd_ptr came from Box::into_raw above; queue address stable
-    // for the box's lifetime.
-    unsafe {
-        signalfd_register(current, &(*(sfd_ptr as *const SignalFd)).wait_queue as *const _);
-    }
+    // sfd_ptr came from Box::into_raw above; queue address stable for
+    // the box's lifetime (INV-SYSC-2 unshared-box arm — the File is not
+    // yet shared: no fd installed).
+    signalfd_register(
+        current,
+        &edges::boxed_ref(sfd_ptr as *const SignalFd).wait_queue as *const _,
+    );
 
     let new_fd = match fdtable.alloc_fd() {
         Some(f) => f,
         None => {
-            // SAFETY: sfd_ptr was created via Box::into_raw above; reclaim.
-            unsafe {
-                signalfd_unregister(&(*(sfd_ptr as *const SignalFd)).wait_queue as *const _);
-                let _ = alloc::boxed::Box::from_raw(sfd_ptr as *mut SignalFd);
-            }
+            // sfd_ptr was created via Box::into_raw above; reclaim
+            // (INV-SYSC-2: no fd was installed, nothing else saw it).
+            signalfd_unregister(
+                &edges::boxed_ref(sfd_ptr as *const SignalFd).wait_queue as *const _,
+            );
+            edges::boxed_drop(sfd_ptr as *mut SignalFd);
             return -(errno::EMFILE as i64);
         }
     };
@@ -5517,11 +4889,13 @@ pub fn sys_signalfd4_impl(args: SyscallArgs) -> i64 {
             new_fd as i64
         }
         Err(_) => {
-            // SAFETY: sfd_ptr was created via Box::into_raw above; reclaim.
-            unsafe {
-                signalfd_unregister(&(*(sfd_ptr as *const SignalFd)).wait_queue as *const _);
-                let _ = alloc::boxed::Box::from_raw(sfd_ptr as *mut SignalFd);
-            }
+            // sfd_ptr was created via Box::into_raw above; reclaim
+            // (INV-SYSC-2: the failed install dropped the File, the
+            // registry entry is purged before the box drops).
+            signalfd_unregister(
+                &edges::boxed_ref(sfd_ptr as *const SignalFd).wait_queue as *const _,
+            );
+            edges::boxed_drop(sfd_ptr as *mut SignalFd);
             -(errno::ENOMEM as i64)
         }
     }
@@ -5574,9 +4948,9 @@ pub fn sys_eventfd2(args: SyscallArgs) -> i64 {
     let fd = match fdtable.alloc_fd() {
         Some(fd) => fd,
         None => {
-            // Reclaim EventFd
-            // SAFETY: efd_ptr was created via Box::into_raw above; reclaim to free.
-            unsafe { let _ = alloc::boxed::Box::from_raw(efd_ptr as *mut EventFd); }
+            // Reclaim EventFd: efd_ptr was created via Box::into_raw
+            // above; reclaim to free (INV-SYSC-2 — no fd installed).
+            edges::boxed_drop(efd_ptr as *mut EventFd);
             return -(errno::EMFILE as i64);
         }
     };
@@ -5594,8 +4968,9 @@ pub fn sys_eventfd2(args: SyscallArgs) -> i64 {
             fd as i64
         }
         Err(_) => {
-            // SAFETY: efd_ptr was created via Box::into_raw above; reclaim to free.
-            unsafe { let _ = alloc::boxed::Box::from_raw(efd_ptr as *mut EventFd); }
+            // efd_ptr was created via Box::into_raw above; reclaim to
+            // free (INV-SYSC-2 — install failed).
+            edges::boxed_drop(efd_ptr as *mut EventFd);
             -(errno::EMFILE as i64)
         }
     }
@@ -5629,7 +5004,7 @@ pub fn sys_inotify_add_watch(args: SyscallArgs) -> i64 {
 
     // Read the path from user space (CWD-relative allowed — Linux resolves
     // it against the caller's working directory).
-    let mut buf = [0u8; 4096];
+    let mut buf = crate::syscall::file::path_buf();
     let path = match read_inotify_path(pathname_ptr, &mut buf) {
         Ok(p) => p,
         Err(e) => return e,
@@ -5657,7 +5032,7 @@ pub fn sys_inotify_rm_watch(args: SyscallArgs) -> i64 {
 
 /// NUL-terminated user-path reader for inotify_add_watch. Returns the
 /// (absolute) path or the negative errno as i64.
-fn read_inotify_path(ptr: *const u8, buf: &mut [u8; 4096]) -> Result<alloc::string::String, i64> {
+fn read_inotify_path(ptr: *const u8, buf: &mut [u8]) -> Result<alloc::string::String, i64> {
     use crate::arch::uaccess::{access_ok, strncpy_from_user};
 
     if ptr.is_null() {
@@ -5676,7 +5051,7 @@ fn read_inotify_path(ptr: *const u8, buf: &mut [u8; 4096]) -> Result<alloc::stri
     } else {
         // Relative: resolve against the CWD.
         let cwd = if let Some(current) = crate::sched::current() {
-            let cwd_bytes = unsafe { (*current).get_cwd() };
+            let cwd_bytes = current.get_cwd();
             core::str::from_utf8(&cwd_bytes)
                 .map(alloc::string::String::from)
                 .unwrap_or_else(|_| alloc::string::String::from("/"))
@@ -5695,7 +5070,8 @@ fn read_inotify_path(ptr: *const u8, buf: &mut [u8; 4096]) -> Result<alloc::stri
 /// sys_timerfd_create - Create timer file descriptor
 ///
 /// # Arguments
-/// - args[0]: clockid - clock ID (CLOCK_REALTIME=0, CLOCK_MONOTONIC=1)
+/// - args[0]: clockid - clock ID (CLOCK_REALTIME=0, CLOCK_MONOTONIC=1,
+///   CLOCK_BOOTTIME=7, CLOCK_REALTIME_ALARM=8, CLOCK_BOOTTIME_ALARM=9)
 /// - args[1]: flags - TFD_CLOEXEC, TFD_NONBLOCK
 pub fn sys_timerfd_create(args: SyscallArgs) -> i64 {
     // lb-lane hunt (syscost census): nr=281 (timerfd_create) ran 111k
@@ -5763,16 +5139,41 @@ fn sys_timerfd_create_inner(args: SyscallArgs) -> i64 {
     let clockid = args[0] as i32;
     let flags = args[1] as i32;
 
-    // Only CLOCK_REALTIME and CLOCK_MONOTONIC supported
-    if clockid != 0 && clockid != 1 {
-        return -(errno::EINVAL as i64);
-    }
-
-    // Validate flags
+    // Validate flags (TFD_CLOEXEC, TFD_NONBLOCK are the whole set —
+    // reference TFD_CREATE_FLAGS).
     const TFD_CLOEXEC: i32 = 0x80000;
     const TFD_NONBLOCK: i32 = 0x800;
     if flags & !(TFD_CLOEXEC | TFD_NONBLOCK) != 0 {
         return -(errno::EINVAL as i64);
+    }
+
+    // The reference's accepted clockids: MONOTONIC, REALTIME, BOOTTIME and
+    // the two ALARM variants. sd-event opens its per-clock timerfd with
+    // the caller's clock id as is — systemd-timesyncd arms its save-time
+    // event on CLOCK_BOOTTIME, which used to fail here with EINVAL and
+    // kill the daemon ("Failed to add save time event: Invalid argument").
+    const CLOCK_REALTIME: i32 = 0;
+    const CLOCK_MONOTONIC: i32 = 1;
+    const CLOCK_REALTIME_ALARM: i32 = 8;
+    const CLOCK_BOOTTIME: i32 = 7;
+    const CLOCK_BOOTTIME_ALARM: i32 = 9;
+    if !matches!(
+        clockid,
+        CLOCK_REALTIME
+            | CLOCK_MONOTONIC
+            | CLOCK_REALTIME_ALARM
+            | CLOCK_BOOTTIME
+            | CLOCK_BOOTTIME_ALARM
+    ) {
+        return -(errno::EINVAL as i64);
+    }
+
+    // The ALARM clockids wake the system from suspend: CAP_WAKE_ALARM
+    // (reference timerfd_create: EPERM without it).
+    if (clockid == CLOCK_REALTIME_ALARM || clockid == CLOCK_BOOTTIME_ALARM)
+        && !crate::security::capable(crate::security::CAP_WAKE_ALARM)
+    {
+        return -(errno::EPERM as i64);
     }
 
     let fdtable = match crate::sched::get_current_fdtable() {
@@ -5800,17 +5201,17 @@ fn sys_timerfd_create_inner(args: SyscallArgs) -> i64 {
     // and every later epoll_wait suppressed the readable fd. Reproduced
     // by test/tfd_et_probe: FFRT's DelayedWorker pattern, 59/60
     // after-gap expiries lost; Linux reports 300/300).
-    // SAFETY: tfd_ptr is the Box::into_raw TimerFd created above; the
-    // File is not yet shared (no fd installed), so no concurrent access.
-    unsafe {
-        (*(tfd_ptr as *mut TimerFd)).file_id = file.file_id;
-    }
+    // tfd_ptr is the Box::into_raw TimerFd created above; the File is
+    // not yet shared (no fd installed), so no concurrent access
+    // (INV-SYSC-2 exclusive arm).
+    edges::boxed_mut(tfd_ptr as *mut TimerFd).file_id = file.file_id;
 
     let fd = match fdtable.alloc_fd() {
         Some(fd) => fd,
         None => {
-            // SAFETY: tfd_ptr was created via Box::into_raw above; reclaim to free.
-            unsafe { let _ = alloc::boxed::Box::from_raw(tfd_ptr as *mut TimerFd); }
+            // tfd_ptr was created via Box::into_raw above; reclaim to
+            // free (INV-SYSC-2 — no fd installed).
+            edges::boxed_drop(tfd_ptr as *mut TimerFd);
             return -(errno::EMFILE as i64);
         }
     };
@@ -5826,8 +5227,9 @@ fn sys_timerfd_create_inner(args: SyscallArgs) -> i64 {
             fd as i64
         }
         Err(_) => {
-            // SAFETY: tfd_ptr was created via Box::into_raw above; reclaim to free.
-            unsafe { let _ = alloc::boxed::Box::from_raw(tfd_ptr as *mut TimerFd); }
+            // tfd_ptr was created via Box::into_raw above; reclaim to
+            // free (INV-SYSC-2 — install failed).
+            edges::boxed_drop(tfd_ptr as *mut TimerFd);
             -(errno::EMFILE as i64)
         }
     }
@@ -5888,13 +5290,13 @@ pub fn sys_timerfd_settime(args: SyscallArgs) -> i64 {
         return -(errno::EINVAL as i64);
     }
 
-    // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent mutable access.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    // Ops identity verified above; private_data holds the Box::into_raw
+    // TimerFd from sys_timerfd_create (INV-PROC-NSFILE-1 mutable arm —
+    // settime is the only mutator and the File's Arc pins the box).
+    let tfd = match crate::process::edges::file_private_data_mut::<TimerFd>(&file) {
+        Some(t) => t,
         None => return -(errno::EBADF as i64),
     };
-    // SAFETY: ptr came from Box::into_raw in sys_timerfd_create; valid and unique.
-    let tfd = unsafe { &mut *(ptr as *mut TimerFd) };
 
     // Read struct itimerspec { struct timespec it_interval, struct timespec it_value }
     //
@@ -5986,8 +5388,10 @@ pub fn sys_timerfd_settime(args: SyscallArgs) -> i64 {
         let abs_ns = (val_sec.max(0) as u64)
             .saturating_mul(1_000_000_000)
             .saturating_add(val_nsec.max(0) as u64);
-        let abs_mono_ns = if tfd.clockid == 0 {
-            // CLOCK_REALTIME: shift into the monotonic domain.
+        // REALTIME-derived clocks (CLOCK_REALTIME and CLOCK_REALTIME_ALARM)
+        // carry wallclock values: shift into the monotonic domain. The
+        // MONOTONIC/BOOTTIME family is already boot-relative.
+        let abs_mono_ns = if tfd.clockid == 0 || tfd.clockid == 8 {
             abs_ns.saturating_sub(crate::syscall::time::wall_epoch_offset_ns())
         } else {
             abs_ns
@@ -6058,9 +5462,11 @@ pub fn timerfd_expire_notify(tfd_addr: u64) {
     if tfd_addr == 0 {
         return;
     }
-    // SAFETY: see contract above.
-    unsafe {
-        let tfd = &*(tfd_addr as *const TimerFd);
+    // Reachability per the contract above (INV-SYSC-2 softirq-pinned
+    // address arm: the armed timer action detaches before the close
+    // frees the box, bounding this to one in-flight pass).
+    {
+        let tfd = edges::boxed_ref(tfd_addr as *const TimerFd);
         tfd.expiration_count.fetch_add(1, core::sync::atomic::Ordering::Release);
         tfd.wait_queue.wake_up_all();
         // EPOLLET lost-edge fix (2026-11-06): the wait_queue wake above
@@ -6113,12 +5519,10 @@ pub fn sys_timerfd_gettime(args: SyscallArgs) -> i64 {
     }
 
     // SAFETY: private_data is an UnsafeCell; we hold &File so no concurrent mutable access.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let tfd = match crate::process::edges::file_private_data_ref::<TimerFd>(&file) {
+        Some(v) => v,
         None => return -(errno::EBADF as i64),
     };
-    // SAFETY: ptr came from Box::into_raw in sys_timerfd_create; valid and properly aligned.
-    let tfd = unsafe { &*(ptr as *const TimerFd) };
 
     if !timerfd_write_olds(tfd, curr_value) {
         return -(errno::EFAULT as i64);
@@ -6171,15 +5575,14 @@ pub fn sys_getrandom(args: SyscallArgs) -> i64 {
     while filled < buflen {
         let (block, used) = rng.next_bytes();
         let chunk = (buflen - filled).min(64 - used);
-        // SAFETY: buf_ptr validated with access_ok(buflen); copy_to_user
-        // is exception-table fault-safe and returns uncopied count.
-        let uncopied = unsafe {
-            crate::arch::uaccess::copy_to_user(
-                buf_ptr.add(filled),
-                block.as_ptr().add(used),
-                chunk,
-            )
-        };
+        // buf_ptr validated with access_ok(buflen); copy_out is the
+        // exception-table fault-safe path and returns the uncopied
+        // count.
+        let uncopied = crate::arch::uaccess_safe::UserSlice::new(
+            (buf_ptr as usize) + filled,
+            chunk,
+        )
+        .copy_out(&block[used..used + chunk]);
         if uncopied != 0 {
             return if filled > 0 {
                 filled as i64
@@ -6396,7 +5799,7 @@ pub fn epoll_purge_closed_fd(fd: usize, dying_file_id: u64) {
     // BOTH fd and dying_file_id restores that invariant: the entry
     // dies only when the description it watches dies.
     let fdtable = match crate::sched::current() {
-        Some(t) => unsafe { (*t).try_fdtable() },
+        Some(t) => t.try_fdtable(),
         None => return,
     };
     let fdtable = match fdtable {
@@ -6412,10 +5815,10 @@ pub fn epoll_purge_closed_fd(fd: usize, dying_file_id: u64) {
     fdtable.for_each_file(|_fdnum, file| {
         if let Some(ops) = file.get_ops() {
             if core::ptr::eq(ops as *const _, &EPOLL_OPS as *const _) {
-                // SAFETY: read-only snapshot of the raw pointer; the
-                // instance stays alive while this File is in the fd table
-                // (its close op only runs on the last Arc reference).
-                if let Some(p) = unsafe { *file.private_data.get() } {
+                // Read-only snapshot of the raw pointer; the instance
+                // stays alive while this File is in the fd table (its
+                // close op only runs on the last Arc reference).
+                if let Some(p) = file.private_data_ptr() {
                     epoll_ptrs.push(p as *mut EpollFile);
                 }
             }
@@ -6426,29 +5829,28 @@ pub fn epoll_purge_closed_fd(fd: usize, dying_file_id: u64) {
     }
 
     for ep in epoll_ptrs {
-        // SAFETY: the instance is alive (its owning File holds an Arc in
-        // the fd table we just scanned; the box is freed only in its close
-        // op, which cannot run while that Arc exists).
-        let epoll = unsafe { &*ep };
+        // The instance is alive (its owning File holds an Arc in the fd
+        // table we just scanned; the box is freed only in its close op,
+        // which cannot run while that Arc exists) — INV-SYSC-2.
+        let epoll = edges::boxed_ref(ep as *mut EpollFile);
         // At most ONE entry can match (fd, dying_file_id): entries are
         // unique per fd number (ADD dedups) and file_id is never reused —
         // so a node pointer + its id replace the old removed_ids Vec.
         let mut dead: core::option::Option<*mut EpollEntry> = None;
         let mut removed_id: u64 = 0;
         {
-            let mut entries = epoll.entries.lock();
+            let mut entries = epoll.entries.lock_irqsave();
             // Intrusive-list walk (117th): unlink the matching dead
             // interest under the lock (two pointer writes — the old
             // Vec::retain compacted the whole set); the node free runs
             // OUTSIDE the lock.
             let head = entries.init_once();
-            // SAFETY: nodes are linked and unlinked only under this lock.
-            let mut cur = unsafe { (*head).next };
+            // Nodes are linked and unlinked only under this lock
+            // (INV-SYSC-1).
+            let mut cur = edges::list_first(head);
             while cur != head {
-                let next = unsafe { (*cur).next };
-                // SAFETY: cur is a linked EpollEntry's `list` (first
-                // field).
-                let e = unsafe { &mut *(cur as *mut EpollEntry) };
+                let next = edges::list_next(cur);
+                let e: &mut EpollEntry = edges::list_entry_mut(cur);
                 cur = next;
                 // 79th: remove ONLY the dying description's entries. A
                 // same-numbered entry for a DIFFERENT description (the
@@ -6465,8 +5867,8 @@ pub fn epoll_purge_closed_fd(fd: usize, dying_file_id: u64) {
                     .get_file(fd)
                     .map_or(false, |f| f.file_id == e.file_id);
                 if !live {
-                    // SAFETY: e.list is linked in this epoll's list.
-                    unsafe { e.list.del(); }
+                    // e.list is linked in this epoll's list (INV-SYSC-1).
+                    list_unlink(&mut e.list);
                     removed_id = e.file_id;
                     dead = Some(e as *mut EpollEntry);
                 }
@@ -6477,9 +5879,10 @@ pub fn epoll_purge_closed_fd(fd: usize, dying_file_id: u64) {
             // Free the unlinked node with NO entries lock held (117th
             // allocation discipline — the free can hit the allocator's
             // slow path, which must never run under the lock).
-            // SAFETY: unlinked above under the lock; interest nodes are
-            // reachable only through the epoll's entries list.
-            unsafe { drop(alloc::boxed::Box::from_raw(node)); }
+            // Unlinked above under the lock; interest nodes are
+            // reachable only through the epoll's entries list
+            // (INV-SYSC-2 reclaim).
+            edges::boxed_drop(node);
             // Registry lock only after the entries lock is released (the
             // documented nesting rule — registry helpers never nest
             // entries).
@@ -6500,7 +5903,7 @@ pub fn epoll_purge_closed_fd(fd: usize, dying_file_id: u64) {
                     );
                 }
             }
-            epoll_wake_unregister(removed_id, ep);
+            epoll_wake_unregister(removed_id, ep_erased(ep));
         }
     }
 }
@@ -6552,10 +5955,11 @@ pub fn timerfd_wheel_audit() {
             A[idx].store(t.tfd_addr, core::sync::atomic::Ordering::Relaxed);
             E[idx].store(t.expires, core::sync::atomic::Ordering::Relaxed);
         }
-        // SAFETY: tfd_addr is pinned by the timer's armed action (the
-        // disarming paths — settime/cancel — detach it first); read-only
-        // diagnostic access to the count atom and the wait queue.
-        let tfd = unsafe { &*(t.tfd_addr as *const TimerFd) };
+        // tfd_addr is pinned by the timer's armed action (the disarming
+        // paths — settime/cancel — detach it first); read-only diagnostic
+        // access to the count atom and the wait queue (INV-SYSC-2
+        // softirq-pinned address arm).
+        let tfd = edges::boxed_ref(t.tfd_addr as *const TimerFd);
         let cnt = tfd.expiration_count.load(core::sync::atomic::Ordering::Acquire);
         let (wq_total, wq_woken) = tfd.wait_queue.vw_queue_census();
         let overdue_ms = if t.expires > now {
@@ -6598,4 +6002,36 @@ pub fn timerfd_wheel_audit() {
             rest = tail;
         }
     }
+}
+
+// Repatriated from the audited syscall edges file (unsafe-home2): the
+// lock-held list unlink (INV-SYSC-1 unlink arm), the racing-wake park
+// unwind (INV-SYSC-3) and the Sv39 mprotect leaf rewrite (INV-SYSC-8,
+// riscv64 arm) verified fully safe. Bodies verbatim.
+
+/// Unlink a linked node (INV-SYSC-1 unlink arm: caller holds the list's
+/// lock; the node is currently linked and its neighbors are live).
+#[inline]
+pub fn list_unlink(node: &mut ListHead) {
+    // INV-SYSC-1 via INV-LIST-RAW-1 (list.rs's safe API): lock-held
+    // unlink of a linked node.
+    node.del()
+}
+
+
+// ---------------------------------------------------------------------------
+// INV-SYSC-3: current-task park/unwind
+// ---------------------------------------------------------------------------
+
+/// Undo a racing wake enqueue: set the task RUNNING and dequeue it if a
+/// concurrent wake had re-queued us while we were still executing
+/// (INV-SYSC-3: `task` is this CPU's current task — either parked by
+/// this thread and re-taken, or never parked).
+#[inline]
+pub fn task_park_unwind(task: *mut Task) {
+    let t = crate::process::edges::borrow_task(task);
+    t.set_state(crate::process::task::TaskState::new(
+        crate::process::task::TaskState::RUNNING,
+    ));
+    crate::sched::dequeue_task(t);
 }

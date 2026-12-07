@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -7,6 +8,7 @@
 //! When `__do_softirq()` exceeds its iteration budget, it wakes ksoftirqd
 //! to drain remaining softirqs at normal scheduling priority.
 
+#![forbid(unsafe_code)]
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::config::MAX_CPUS;
 
@@ -14,9 +16,10 @@ use crate::config::MAX_CPUS;
 // Per-CPU ksoftirqd state
 // ============================================================================
 
-/// Per-CPU ksoftirqd task pointers. Set once during init; read-only thereafter.
-static mut KSOFTIRQD_TASK: [*mut crate::process::task::Task; MAX_CPUS] =
-    [core::ptr::null_mut(); MAX_CPUS];
+/// Per-CPU ksoftirqd task addresses (set once during init; read-only
+/// thereafter — the OnceSlot owns the publication protocol).
+static KSOFTIRQD_TASK: [crate::safety::slot::OnceSlot<usize>; MAX_CPUS] =
+    [const { crate::safety::slot::OnceSlot::new() }; MAX_CPUS];
 
 /// Per-CPU wake flag. Set by `wakeup_ksoftirqd()`, checked by ksoftirqd loop.
 static KSOFTIRQD_WAKE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
@@ -65,28 +68,17 @@ extern "C" fn ksoftirqd_fn(arg: *mut core::ffi::c_void) -> i32 {
         // and the wakeup would be lost — softirqs would then sit pending
         // until the next unrelated interrupt (Linux run_ksoftirqd pattern).
         if let Some(current) = crate::sched::current() {
-            // SAFETY: current is a valid task pointer from sched::current(); setting state
-            // before schedule() is safe in this kthread context.
-            unsafe {
-                (*current).set_state(
-                    crate::process::task::TaskState::new(
-                        crate::process::task::TaskState::INTERRUPTIBLE
-                    )
-                );
-            }
+            current.set_state(crate::process::task::TaskState::new(
+                crate::process::task::TaskState::INTERRUPTIBLE,
+            ));
         }
 
         if crate::interrupt::softirq::has_pending_softirqs() {
             // Race with wakeup — clear state and drain instead of sleeping
             if let Some(current) = crate::sched::current() {
-                // SAFETY: same current task as above.
-                unsafe {
-                    (*current).set_state(
-                        crate::process::task::TaskState::new(
-                            crate::process::task::TaskState::RUNNING
-                        )
-                    );
-                }
+                current.set_state(crate::process::task::TaskState::new(
+                    crate::process::task::TaskState::RUNNING,
+                ));
                 // R33 (NEW-C2 discipline): the racing wakeup_ksoftirqd saw
                 // us INTERRUPTIBLE and may have set RUNNING + enqueued us
                 // while we are in fact still executing on this CPU. Without
@@ -115,23 +107,31 @@ extern "C" fn ksoftirqd_fn(arg: *mut core::ffi::c_void) -> i32 {
 /// Called by `raise_softirq()` (from process context) or `invoke_softirq()`
 /// (on overflow). Idempotent — multiple calls before ksoftirqd runs
 /// are collapsed by the AtomicBool flag.
+///
+/// INV-PCPU-1 (form 1): the raise that preceded this call armed THIS
+/// CPU's `SOFTIRQ_PENDING` word, so the wake must target the SAME CPU's
+/// ksoftirqd — the old two-step form read the CPU number and indexed
+/// `KSOFTIRQD_WAKE`/`KSOFTIRQD_TASK` with it in later instructions,
+/// preemptible in between (raise_softirq comes from task context): a
+/// tick in the window moved the task, the wake flag landed on the OLD
+/// CPU and the ksoftirqd woken was the OLD CPU's — the pending bits
+/// stayed armed on the raising CPU with nobody draining them until its
+/// next unrelated raise. The pin holds the identity from the read to
+/// the flag swap; the actual wake runs after the pin drops (it takes
+/// scheduler locks — no sleeping, but no reason to widen the window).
 pub fn wakeup_ksoftirqd() {
-    let cpu = crate::arch::cpu_id() as usize;
-    if cpu >= MAX_CPUS {
-        return;
-    }
-
-    // Avoid redundant wakeups
-    if KSOFTIRQD_WAKE[cpu].swap(true, Ordering::AcqRel) {
-        return; // already flagged
-    }
-
-    // SAFETY: KSOFTIRQD_TASK[cpu] was set during init; null check guards wake_up.
-    unsafe {
-        let task_ptr = KSOFTIRQD_TASK[cpu];
-        if !task_ptr.is_null() {
-            crate::process::task::Task::wake_up(task_ptr);
+    let wake_addr = {
+        let p = crate::percpu::pin();
+        let cpu = p.cpu();
+        // Avoid redundant wakeups
+        if p.elem(&KSOFTIRQD_WAKE).swap(true, Ordering::AcqRel) {
+            None // already flagged
+        } else {
+            p.elem(&KSOFTIRQD_TASK).get().map(|&addr| addr)
         }
+    };
+    if let Some(addr) = wake_addr {
+        crate::process::task::Task::wake_up(addr as *mut crate::process::task::Task);
     }
 }
 
@@ -191,12 +191,7 @@ pub fn init() {
         );
 
         if let Some(t) = task {
-            let t_ptr = t as *mut _;
-            // SAFETY: single-threaded BSP boot context; KSOFTIRQD_TASK[cpu]
-            // has no other accessor until this loop publishes it.
-            unsafe {
-                KSOFTIRQD_TASK[cpu] = t_ptr;
-            }
+            KSOFTIRQD_TASK[cpu].publish(t as *mut _ as usize);
         } else {
             crate::pr_err!("ksoftirqd: failed to create thread for cpu {}", cpu);
         }

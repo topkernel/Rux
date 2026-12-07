@@ -4,6 +4,7 @@
 //!
 //! TCP Protocol
 
+#![forbid(unsafe_code)]
 use crate::net::buffer::SkBuff;
 use crate::net::ipv4::{route, checksum};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -203,9 +204,7 @@ impl TcpHdr {
             return None;
         }
 
-        // SAFETY: data has at least TCP_MIN_HLEN bytes; unaligned read of
-        // a Copy POD header, no reference formed.
-        unsafe { Some(core::ptr::read_unaligned(data.as_ptr() as *const TcpHdr)) }
+        crate::safety::bytes::from_bytes::<TcpHdr>(data)
     }
 
     /// Get data offset (in 32-bit words)
@@ -905,6 +904,12 @@ pub struct TcpCongestion {
     pub dup_ack_count: u32,
     /// Recovery point sequence number
     pub recover_seq: TcpSeq,
+    /// bigalloc-lane recovery fix: fast-recovery retransmit cursor — the
+    /// seq of the next unacked segment to re-send on a dup-ACK or partial
+    /// ACK (NewReno). 0 = inactive. The cursor strictly advances through
+    /// the retransmit queue, so each segment is re-sent at most once per
+    /// recovery episode: one-in-one-out, no amplification.
+    pub recovery_cursor: TcpSeq,
 }
 
 impl TcpCongestion {
@@ -915,6 +920,7 @@ impl TcpCongestion {
             state: TcpCongState::SlowStart,
             dup_ack_count: 0,
             recover_seq: 0,
+            recovery_cursor: 0,
         }
     }
 
@@ -937,6 +943,7 @@ impl TcpCongestion {
             TcpCongState::FastRecovery => {
                 // Fast recovery: received ACK for new data, end fast recovery
                 self.state = TcpCongState::CongestionAvoidance;
+                self.recovery_cursor = 0;
             }
         }
     }
@@ -971,6 +978,7 @@ impl TcpCongestion {
         self.cwnd = mss as u32; // Reset to 1 MSS
         self.state = TcpCongState::SlowStart;
         self.dup_ack_count = 0;
+        self.recovery_cursor = 0;
     }
 
     /// Reset (new connection)
@@ -980,6 +988,7 @@ impl TcpCongestion {
         self.state = TcpCongState::SlowStart;
         self.dup_ack_count = 0;
         self.recover_seq = 0;
+        self.recovery_cursor = 0;
     }
 
     /// Sequence number comparison: a before b
@@ -1133,6 +1142,13 @@ pub struct TcpSocket {
     // === Buffers ===
     /// Send buffer (data waiting to be sent)
     pub send_buffer: alloc::collections::VecDeque<u8>,
+    /// SO_SNDBUF mirror (bytes): the send buffer's high-water bound. The
+    /// send path accepts a prefix up to this cap and reports EAGAIN when
+    /// full (blocking writers park in socket_wait_round until ACKs drain
+    /// space). Mirrored from SocketOptions.sndbuf at setsockopt time —
+    /// see tcp_set_sndbuf. Atomic so the wait-round predicate (no lock
+    /// taken) reads the same bound the sender enforced.
+    pub sndbuf_m: AtomicU32,
     /// Receive buffer (received but unread data)
     pub recv_buffer: alloc::collections::VecDeque<u8>,
     /// Retransmit queue (sent but unacknowledged)
@@ -1222,6 +1238,7 @@ impl TcpSocket {
             rcv_wnd: TCP_MAX_WINDOW,
 
             send_buffer: alloc::collections::VecDeque::new(),
+            sndbuf_m: AtomicU32::new(Self::TCP_SNDBUF_DEFAULT as u32),
             recv_buffer: alloc::collections::VecDeque::new(),
             retrans_queue: alloc::collections::VecDeque::new(),
             fin_pending: false,
@@ -2283,12 +2300,24 @@ impl TcpSocket {
     // ========== Reliable transmission methods ==========
 
     /// R32-N4: maximum bytes accepted into the send buffer per send() call.
-    /// The buffer has no backpressure (the syscall layer cannot block), and
-    /// `access_ok` alone admits user lengths up to 256GB — one huge
-    /// sendto/write exhausted the 32MB kernel heap (VecDeque byte pushes
-    /// until OOM panic). Accepting a prefix is POSIX-legal for stream
-    /// sockets: the caller sees a partial write and retries the remainder.
+    /// A huge sendto/write must not translate into one gigantic queue
+    /// append; accepting a prefix is POSIX-legal for stream sockets: the
+    /// caller sees a partial write and retries the remainder.
     pub const TCP_SEND_MAX_CHUNK: usize = 256 * 1024;
+
+    /// bigalloc fix (bw_tcp): default SO_SNDBUF — the send buffer's
+    /// high-water bound. The old send path had NO bound: write() accepted
+    /// 64KB per call unconditionally (never a short write below
+    /// TCP_SEND_MAX_CHUNK), so a sender that outran the wire (lmbench
+    /// bw_tcp's `while (write(...) == m)` server loop) queued at CPU speed
+    /// while the peer window throttled only the DRAIN — send_buffer grew
+    /// to 256MB, the next VecDeque doubling requested 512MB from the
+    /// 128MB kernel heap, and the bigalloc FAILED signature killed the
+    /// transfer. The bound is Linux's net.core.wmem_default (212992);
+    /// SO_SNDBUF mirrors over it (tcp_set_sndbuf). Full-buffer sends map
+    /// to EAGAIN: blocking writers park in socket_wait_round (wake: every
+    /// inbound ACK on the slot) until ACKs drain space below the cap.
+    pub const TCP_SNDBUF_DEFAULT: usize = 212992;
 
     /// Reliable send data
     ///
@@ -2311,8 +2340,20 @@ impl TcpSocket {
             return Ok(0);
         }
 
-        // R32-N4: cap the accepted prefix (partial write semantics).
+        // bigalloc fix: bound the accept by the SO_SNDBUF free space. The
+        // old per-call chunk cap (R32-N4) alone let the queue grow without
+        // bound at 64KB-per-write rate (bw_tcp signature: send_buffer at
+        // 256MB asked the heap for 512MB and died). When the buffer is at
+        // its high-water mark, decline the whole call — the syscall layer
+        // maps this to EAGAIN and blocking writers park in
+        // socket_wait_round (Send) until ACKs drain space.
+        let sndbuf = self.sndbuf_m.load(Ordering::Relaxed) as usize;
+        let free = sndbuf.saturating_sub(self.send_buffer.len());
         let accept = core::cmp::min(data.len(), Self::TCP_SEND_MAX_CHUNK);
+        let accept = core::cmp::min(accept, free);
+        if accept == 0 {
+            return Err(()); // buffer at SO_SNDBUF: caller reports EAGAIN
+        }
 
         // R35: reserve the buffer growth BEFORE the bytes go in — the old
         // per-byte push_back (and a bare extend) reallocated under
@@ -2577,6 +2618,21 @@ impl TcpSocket {
                 self.timers.stop_retransmit();
             }
 
+            // bigalloc-lane recovery fix: NewReno partial-ACK retransmit.
+            // A partial ACK during FastRecovery means the cumulative ACK
+            // landed in the middle of the lost window: re-send the next
+            // unacked segment NOW (per-ACK rescue cadence). Without this
+            // the remaining hole(s) waited for the RTO — one segment per
+            // second (the bw_tcp sampler's 1460-bytes-per-second decay).
+            // The retransmit timer stays armed for the re-sent segment
+            // (step 5 above), so nothing is lost if this copy is.
+            if self.congestion.state == TcpCongState::FastRecovery
+                && !self.retrans_queue.is_empty()
+            {
+                self.congestion.recovery_cursor = self.snd_una;
+                self.recovery_resend_front(tx);
+            }
+
             // W3: the window may have reopened — flush what was stalled in
             // the send buffer and disarm the zero-window probe.
             if self.snd_wnd > 0 {
@@ -2608,6 +2664,15 @@ impl TcpSocket {
             if self.congestion.dup_ack_count == 3 {
                 self.congestion.recover_seq = self.snd_nxt;
                 self.fast_retransmit(tx);
+            } else if self.congestion.state == TcpCongState::FastRecovery {
+                // bigalloc-lane recovery fix: NewReno recovery retransmit.
+                // Each further dup-ACK re-sends the NEXT unacked segment
+                // (cursor strictly advances through the retransmit queue,
+                // one segment at most once per episode) — the peer's OOO
+                // dup-ACKs then drain the lost window at ACK cadence.
+                // Without this, dup-ACKs only inflated cwnd while the
+                // remaining holes were recovered one segment per RTO.
+                self.recovery_resend_next(tx);
             }
         }
         true
@@ -2688,6 +2753,59 @@ impl TcpSocket {
             seg.retries += 1;
             (seg.seq, seg.data.clone())
         };
+        // bigalloc-lane recovery fix: arm the recovery retransmit cursor
+        // one past the hole this retransmit covers — the next dup-ACK
+        // walks to the following unacked segment.
+        self.congestion.recovery_cursor = seg_seq.wrapping_add(seg_data.len() as u32);
+        let _ = self.tx_segment(tx, seg_seq, &seg_data);
+    }
+
+    /// bigalloc-lane recovery fix: re-send ONE unacked segment per call,
+    /// walking the retransmit queue with congestion.recovery_cursor
+    /// (NewReno recovery retransmit). Bounds: the cursor strictly
+    /// advances, so every segment is re-sent at most once per recovery
+    /// episode — the old "re-emit on every duplicate" amplification stays
+    /// fixed, while multi-hole windows recover at ACK cadence instead of
+    /// one segment per RTO.
+    fn recovery_resend_next(&mut self, tx: &mut TcpTxBatch) {
+        let front_seq = match self.retrans_queue.front() {
+            Some(seg) => seg.seq,
+            None => return,
+        };
+        let cursor = self.congestion.recovery_cursor;
+        if cursor != 0 && self.seq_before(front_seq, cursor) {
+            // Front was already re-sent this episode and is still unacked
+            // (in flight or lost again). Do NOT re-send — the next
+            // dup-ACK/partial-ACK/RTO handles it; re-emitting on every
+            // duplicate is the amplification review finding 3 removed.
+            return;
+        }
+        // Cursor unset (legacy entry), ACKs jumped past it, or the front
+        // is exactly the next segment to re-send: re-send the front.
+        let (seg_seq, seg_data) = {
+            let Some(seg) = self.retrans_queue.front_mut() else {
+                return;
+            };
+            seg.retries += 1;
+            (seg.seq, seg.data.clone())
+        };
+        self.congestion.recovery_cursor = seg_seq.wrapping_add(seg_data.len() as u32);
+        let _ = self.tx_segment(tx, seg_seq, &seg_data);
+    }
+
+    /// bigalloc-lane recovery fix: partial-ACK companion of
+    /// recovery_resend_next — re-send the CURRENT front (the next unacked
+    /// segment after the cumulative ACK advanced). Called once per
+    /// partial ACK during FastRecovery.
+    fn recovery_resend_front(&mut self, tx: &mut TcpTxBatch) {
+        let (seg_seq, seg_data) = {
+            let Some(seg) = self.retrans_queue.front_mut() else {
+                return;
+            };
+            seg.retries += 1;
+            (seg.seq, seg.data.clone())
+        };
+        self.congestion.recovery_cursor = seg_seq.wrapping_add(seg_data.len() as u32);
         let _ = self.tx_segment(tx, seg_seq, &seg_data);
     }
 
@@ -2832,6 +2950,56 @@ impl TcpSocket {
             } else {
                 return;
             }
+
+            // bigalloc-lane recovery fix: re-send the WHOLE unacked queue,
+            // not just the front. After an RTO the congestion window has
+            // collapsed to 1 MSS while the whole window may sit unacked,
+            // and usable_window = min(cwnd, snd_wnd) - in_flight == 0
+            // blocks every NEW transmission — so with the old front-only
+            // resend, a multi-segment loss recovered ONE segment per RTO
+            // (the bw_tcp sampler's 1460-bytes-per-second crawl: the
+            // 128-KB window took over a minute to drain, and the benchmp
+            // calibration never finished). Everything in the queue is
+            // unacked by construction; re-sending it is bounded by the
+            // receive window (<= snd_wnd/MSS + FIN/probe entries, capped
+            // at 64 descriptors). Duplicates are TCP-legal — the peer
+            // trims them — and the cumulative ACK that follows collapses
+            // in-flight in one round.
+            //
+            // The tick batch is sized for 2*n+4 descriptors; a window-full
+            // rescue needs ~46+2. One bounded FALLIBLE raise (try_reserve —
+            // R35 discipline: OOM here is a clean deferral to the next
+            // RTO/ACK, never a panic under the lock), paid only on
+            // retransmit ticks that actually have a queue.
+            if self.retrans_queue.len() > 2 {
+                let _ = tx.reserve(64, 48 * TCP_DEFAULT_MSS as usize);
+            }
+            let mut rescue = 0usize;
+            for seg in self.retrans_queue.iter_mut().skip(1) {
+                if rescue >= 63 || seg.retries >= TCP_MAX_RETRIES {
+                    break;
+                }
+                if !tx_record_endpoints(
+                    ep_v6,
+                    ep_lip,
+                    ep_rip,
+                    ep_lip6,
+                    ep_rip6,
+                    ep_lport,
+                    ep_rport,
+                    tx,
+                    seg.seq,
+                    ep_rcv_nxt,
+                    if seg.data.is_empty() { 0x0011 } else { 0x0018 }, // R23-4 FIN vs PSH
+                    ep_rcv_wnd,
+                    &seg.data,
+                ) {
+                    break; // batch full — the rest defer to the next RTO/ACK
+                }
+                // Increment retransmit count
+                seg.retries += 1;
+                rescue += 1;
+            }
         }
 
         if should_close {
@@ -2896,10 +3064,6 @@ impl TcpSocket {
 pub struct TcpConnectionManager {
     /// Listening sockets
     listen_sockets: alloc::vec::Vec<TcpSocket>,
-    /// Established connections
-    established_connections: alloc::vec::Vec<TcpSocket>,
-    /// Pending connection queue (for accept)
-    pending_connections: alloc::vec::Vec<TcpSocket>,
 }
 
 /// W3: which protocol slots a dispatched segment affected — tcp_rcv wakes
@@ -2917,8 +3081,6 @@ impl TcpConnectionManager {
     pub fn new() -> Self {
         Self {
             listen_sockets: alloc::vec::Vec::new(),
-            established_connections: alloc::vec::Vec::new(),
-            pending_connections: alloc::vec::Vec::new(),
         }
     }
 
@@ -2962,10 +3124,9 @@ impl TcpConnectionManager {
         // gb1: the on-wire header (options included) — checksum-verified
         // upstream and handed to handle_packet for option parsing; the
         // by-value copy above is only good for its scalar fields.
-        // SAFETY: tcp_parse_packet validated header_len <= skb.len.
-        let wire_hdr: &'static [u8] = unsafe {
-            core::slice::from_raw_parts(skb.data, tcp_hdr.header_len())
-        };
+        // tcp_parse_packet validated header_len <= skb.len; the
+        // clamped safe view replaces the invented-'static slice.
+        let wire_hdr: &[u8] = skb.data_slice(tcp_hdr.header_len() as u32);
 
         let src_port = TcpPort::from_be(tcp_hdr.source);
         let dest_port = TcpPort::from_be(tcp_hdr.dest);
@@ -3133,10 +3294,9 @@ impl TcpConnectionManager {
             None => return Ok(None),
         };
         // gb1: wire header for option parsing (see handle_tcp_packet).
-        // SAFETY: tcp_parse_packet validated header_len <= skb.len.
-        let wire_hdr: &'static [u8] = unsafe {
-            core::slice::from_raw_parts(skb.data, tcp_hdr.header_len())
-        };
+        // tcp_parse_packet validated header_len <= skb.len; the
+        // clamped safe view replaces the invented-'static slice.
+        let wire_hdr: &[u8] = skb.data_slice(tcp_hdr.header_len() as u32);
 
         let src_port = TcpPort::from_be(tcp_hdr.source);
         let dest_port = TcpPort::from_be(tcp_hdr.dest);
@@ -3244,7 +3404,8 @@ impl TcpConnectionManager {
 const MAX_BACKLOG_PER_LISTEN: usize = 64;
 
 /// Global TCP connection manager
-static mut TCP_CONNECTION_MANAGER: core::mem::MaybeUninit<TcpConnectionManager> = core::mem::MaybeUninit::<TcpConnectionManager>::uninit();
+static TCP_CONNECTION_MANAGER: crate::safety::slot::OnceSlot<TcpConnectionManager> =
+    crate::safety::slot::OnceSlot::new();
 
 /// Guards against double-init and use-before-init.
 static TCP_MANAGER_INITIALIZED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -3255,19 +3416,25 @@ pub fn init_tcp_manager() {
     if TCP_MANAGER_INITIALIZED.swap(true, core::sync::atomic::Ordering::AcqRel) {
         return;
     }
-    // SAFETY: First and only write thanks to the AtomicBool guard above.
-    unsafe {
-        TCP_CONNECTION_MANAGER.write(TcpConnectionManager::new());
-    }
+    TCP_CONNECTION_MANAGER.publish(TcpConnectionManager::new());
 }
 
 /// Get TCP connection manager
-pub fn get_tcp_manager() -> &'static mut TcpConnectionManager {
-    if !TCP_MANAGER_INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
-        panic!("TCP connection manager used before init_tcp_manager()");
-    }
-    // SAFETY: init_tcp_manager() has completed (verified by the AtomicBool above).
-    unsafe { TCP_CONNECTION_MANAGER.assume_init_mut() }
+pub fn get_tcp_manager() -> &'static TcpConnectionManager {
+    TCP_CONNECTION_MANAGER
+        .get()
+        .expect("TCP connection manager used before init_tcp_manager()")
+}
+
+/// Mutable manager access — PROVEN exclusive by a live TCP_TABLE_LOCK
+/// guard (INV-SLOT-3; every mutation of the manager's Vecs runs under
+/// this lock, which the handler entries take before calling in).
+pub fn get_tcp_manager_locked(
+    _proof: &crate::sync::spinlock::SpinlockIrqGuard<'static, ()>,
+) -> &'static mut TcpConnectionManager {
+    TCP_CONNECTION_MANAGER
+        .get_mut_locked(_proof)
+        .expect("TCP connection manager used before init_tcp_manager()")
 }
 
 /// Global TCP socket table
@@ -3496,9 +3663,9 @@ pub fn get_tcp_socket_table() -> &'static mut TcpSocketTable {
 /// The one consolidated &mut TCP_SOCKET_TABLE reference formation (see
 /// get_tcp_socket_table / tcp_socket_table_ref for the contracts).
 fn tcp_socket_table_mut() -> &'static mut TcpSocketTable {
-    // SAFETY: caller-serialized (TCP_TABLE_LOCK or the documented
-    // single-threaded init paths).
-    unsafe { &mut TCP_SOCKET_TABLE }
+    // INV-NET-STATIC-1 — caller-serialized (TCP_TABLE_LOCK or the
+    // documented single-threaded init paths); audited table edge.
+    crate::net::edges::static_table_mut(core::ptr::addr_of_mut!(TCP_SOCKET_TABLE))
 }
 
 /// Get TCP socket
@@ -3587,9 +3754,10 @@ pub fn tcp_bind(fd: i32, port: TcpPort) -> i32 {
 /// holds TCP_TABLE_LOCK or the softirq/syscall serialization it
 /// documents).
 fn tcp_socket_table_ref() -> &'static TcpSocketTable {
-    // SAFETY: read-only view of the global table; caller-serialized
-    // against mutation (same contract as get_tcp_socket_table).
-    unsafe { &TCP_SOCKET_TABLE }
+    // INV-NET-STATIC-1 — read-only view of the global table;
+    // caller-serialized against mutation (same contract as
+    // get_tcp_socket_table); audited table edge.
+    crate::net::edges::static_table_ref(core::ptr::addr_of!(TCP_SOCKET_TABLE))
 }
 
 /// R32-N9 helper: another live (non-CLOSE) socket already bound to `port`?
@@ -3874,8 +4042,15 @@ pub fn tcp_send_ready(fd: i32) -> bool {
         Some(ts) => match ts.state {
             TcpState::TCP_SYN_SENT | TcpState::TCP_SYN_RECV => false, // handshake pending
             TcpState::TCP_ESTABLISHED => {
-                let in_flight = ts.snd_nxt.wrapping_sub(ts.snd_una);
-                core::cmp::min(ts.snd_wnd as u32, ts.congestion.cwnd) > in_flight
+                // bigalloc fix: writable == the SO_SNDBUF high-water bound
+                // has free space — the reference's sk_stream_writable
+                // (wmem_queued < sndbuf). The old window-room predicate
+                // never matched what send_reliable now enforces (accept
+                // until the buffer cap, EAGAIN when full): a blocked
+                // writer would recheck against a different condition than
+                // the one that parked it and spin between wait rounds.
+                ts.send_buffer.len()
+                    < ts.sndbuf_m.load(Ordering::Relaxed) as usize
             }
             _ => true, // terminal: send() errors out immediately
         },
@@ -4082,6 +4257,17 @@ pub fn tcp_set_ttl(fd: i32, ttl: u8) {
     }
 }
 
+/// bigalloc fix: mirror SO_SNDBUF into the protocol slot — the send path's
+/// high-water bound (bytes). The doubled Linux value comes from
+/// setsockopt; the default is TCP_SNDBUF_DEFAULT (net.core.wmem_default).
+pub fn tcp_set_sndbuf(fd: i32, bytes: u32) {
+    let _g = TCP_TABLE_LOCK.lock_irqsave();
+    // SAFETY: TCP_SOCKET_TABLE is a global; protected by TCP_TABLE_LOCK.
+    if let Some(s) = tcp_socket_get(fd) {
+        s.sndbuf_m.store(bytes, Ordering::Relaxed);
+    }
+}
+
 /// Calculate TCP checksum
 ///
 /// # Arguments
@@ -4190,58 +4376,39 @@ pub fn tcp_build_packet(
     let opt_len = opts.wire_len(is_syn);
     let hdr_len = TCP_MIN_HLEN + opt_len;
 
-    // Allocate space for TCP header
-    let ptr = skb.skb_push(hdr_len as u32).ok_or(())?;
+    // Options sit AFTER the fixed header on the wire — push them first,
+    // then the 20-byte header lands in front (the shared build edges).
+    let mut opt_buf = [0u8; 24];
+    if opt_len > 0 {
+        let _ = opts.encode(&mut opt_buf[..opt_len], is_syn);
+        skb.push_bytes(&opt_buf[..opt_len]).ok_or(())?;
+    }
 
-    // SAFETY: skb_push returned a valid, properly aligned pointer of at least
-    // hdr_len bytes; writing fields of repr(C) TcpHdr is well-defined.
-    unsafe {
-        let tcp_hdr = &mut *(ptr as *mut TcpHdr);
-
-        // Source port
+    skb.push_hdr::<TcpHdr>(|tcp_hdr| {
         tcp_hdr.source = source.to_be();
-
-        // Destination port
         tcp_hdr.dest = dest.to_be();
-
-        // Sequence number
         tcp_hdr.seq = seq.to_be();
-
-        // Acknowledgment number
         tcp_hdr.ack_seq = ack_seq.to_be();
-
         // Data offset (20 bytes = 5 32-bit words, plus options)
         tcp_hdr.set_dof(5 + (opt_len / 4) as u8);
-
-        // Window size
         tcp_hdr.set_window(window);
-
-        // Flags
         tcp_hdr.flags = (flags & 0xFF) as u8;
-
         // Checksum (set to 0 first, calculate later)
         tcp_hdr.check = 0;
-
-        // Urgent pointer
         tcp_hdr.urg_ptr = 0;
+    })
+    .ok_or(())?;
 
-        // P2: serialize the option bytes after the fixed header.
-        if opt_len > 0 {
-            let opt_bytes = core::slice::from_raw_parts_mut(ptr.add(TCP_MIN_HLEN), opt_len);
-            let _ = opts.encode(opt_bytes, is_syn);
-        }
-
-        // Compute TCP checksum (RFC 793). The field is big-endian on the
-        // wire — store the network-order value (review NEW: missing .to_be()
-        // byte-swapped every outbound segment's checksum). gb1: sum the
-        // header straight from the buffer (options already serialized, the
-        // check field still zero) — see tcp_checksum for the wire-bytes
-        // contract.
-        let data_ptr = ptr.add(hdr_len);
-        let data_len = (skb.len as usize).saturating_sub(hdr_len);
-        let data_slice = core::slice::from_raw_parts(data_ptr as *const u8, data_len);
-        let wire_hdr = core::slice::from_raw_parts(ptr as *const u8, hdr_len as usize);
-        tcp_hdr.check = tcp_checksum(src_ip, dest_ip, wire_hdr, data_slice).to_be();
+    // Compute TCP checksum (RFC 793) over the wire bytes: header
+    // (options already serialized, check field still zero) + data —
+    // the borrow-tied view of the whole built segment. The field is
+    // big-endian on the wire (review NEW: missing .to_be() byte-swapped
+    // every outbound segment's checksum).
+    let whole = skb.data_all();
+    let (wire_hdr, data_slice) = whole.split_at(hdr_len as usize);
+    let check = tcp_checksum(src_ip, dest_ip, wire_hdr, data_slice).to_be();
+    if let Some(tcp_hdr) = skb.hdr_mut::<TcpHdr>() {
+        tcp_hdr.check = check;
     }
 
     Ok(())
@@ -4267,13 +4434,14 @@ pub fn tcp_build_packet6(
     let opt_len = opts.wire_len(is_syn);
     let hdr_len = TCP_MIN_HLEN + opt_len;
 
-    let ptr = skb.skb_push(hdr_len as u32).ok_or(())?;
+    // Options first, then the fixed header in front (shared edges).
+    let mut opt_buf = [0u8; 24];
+    if opt_len > 0 {
+        let _ = opts.encode(&mut opt_buf[..opt_len], is_syn);
+        skb.push_bytes(&opt_buf[..opt_len]).ok_or(())?;
+    }
 
-    // SAFETY: skb_push returned a valid, properly aligned pointer of at least
-    // hdr_len bytes; writing fields of repr(C) TcpHdr is well-defined.
-    unsafe {
-        let tcp_hdr = &mut *(ptr as *mut TcpHdr);
-
+    skb.push_hdr::<TcpHdr>(|tcp_hdr| {
         tcp_hdr.source = source.to_be();
         tcp_hdr.dest = dest.to_be();
         tcp_hdr.seq = seq.to_be();
@@ -4283,24 +4451,22 @@ pub fn tcp_build_packet6(
         tcp_hdr.flags = (flags & 0xFF) as u8;
         tcp_hdr.check = 0;
         tcp_hdr.urg_ptr = 0;
+    })
+    .ok_or(())?;
 
-        if opt_len > 0 {
-            let opt_bytes = core::slice::from_raw_parts_mut(ptr.add(TCP_MIN_HLEN), opt_len);
-            let _ = opts.encode(opt_bytes, is_syn);
-        }
-
-        let data_len = (skb.len as usize).saturating_sub(hdr_len);
-        let mut csum = crate::net::ipv6::transport_checksum6(
-            src_ip6,
-            dest_ip6,
-            crate::net::ipv6::next_header::TCP,
-            // The checksum covers header + data with the field zeroed; the
-            // header is fully built above except check (already 0).
-            core::slice::from_raw_parts(ptr as *const u8, hdr_len + data_len),
-        );
-        if csum == 0 {
-            csum = 0xFFFF;
-        }
+    // The checksum covers header + data with the field zeroed (the
+    // borrow-tied view of the whole built segment).
+    let whole = skb.data_all();
+    let mut csum = crate::net::ipv6::transport_checksum6(
+        src_ip6,
+        dest_ip6,
+        crate::net::ipv6::next_header::TCP,
+        whole,
+    );
+    if csum == 0 {
+        csum = 0xFFFF;
+    }
+    if let Some(tcp_hdr) = skb.hdr_mut::<TcpHdr>() {
         tcp_hdr.check = csum.to_be();
     }
 
@@ -4316,15 +4482,14 @@ pub fn tcp_build_packet6(
 /// TCP header reference, or None if parsing fails
 ///
 /// Helper: get TCP payload as slice with checked arithmetic to avoid underflow.
-fn tcp_payload_slice(skb: &SkBuff, header_len: usize) -> Option<&'static [u8]> {
+fn tcp_payload_slice(skb: &SkBuff, header_len: usize) -> Option<&[u8]> {
     let payload_len = (skb.len as usize).checked_sub(header_len)?;
-    // SAFETY: header_len is validated by tcp_parse_packet; payload_len is now >= 0.
-    unsafe { Some(core::slice::from_raw_parts(skb.data.add(header_len), payload_len)) }
+    // The clamped safe view (header_len validated by tcp_parse_packet).
+    Some(skb.data_slice_at(header_len as u32, payload_len as u32))
 }
 
 pub fn tcp_parse_packet(skb: &SkBuff) -> Option<TcpHdr> {
-    // SAFETY: skb.data and skb.len describe a valid byte range in the skb buffer.
-    let data = unsafe { core::slice::from_raw_parts(skb.data, skb.len as usize) };
+    let data = skb.data_all();
 
     if data.len() < TCP_MIN_HLEN {
         return None;
@@ -4385,7 +4550,7 @@ pub fn tcp_parse_mss(opts: &[u8]) -> Option<u16> {
 /// from memory following a `TcpHdr` (see tcp_parse_mss's note: the
 /// header travels by value since the finding-8 fix, so the bytes after
 /// the copy are NOT the packet's options).
-fn tcp_option_slice(skb: &SkBuff, header_len: usize) -> &'static [u8] {
+fn tcp_option_slice(skb: &SkBuff, header_len: usize) -> &[u8] {
     if header_len <= TCP_MIN_HLEN || header_len > TCP_MAX_HLEN {
         return &[];
     }
@@ -4393,15 +4558,9 @@ fn tcp_option_slice(skb: &SkBuff, header_len: usize) -> &'static [u8] {
     if hlen <= TCP_MIN_HLEN {
         return &[];
     }
-    // SAFETY: skb.data and skb.len describe a valid byte range in the
-    // skb buffer; tcp_parse_packet validated header_len against the
-    // packet length before the caller stored it in the header's dof.
-    unsafe {
-        core::slice::from_raw_parts(
-            skb.data.add(TCP_MIN_HLEN),
-            hlen - TCP_MIN_HLEN,
-        )
-    }
+    // tcp_parse_packet validated header_len against the packet length
+    // before the caller stored it in the header's dof; clamped view.
+    skb.data_slice_at(TCP_MIN_HLEN as u32, (hlen - TCP_MIN_HLEN) as u32)
 }
 
 /// P2: parse the window-scale option (kind 3, len 3) from a SYN.
@@ -4489,7 +4648,6 @@ pub static TCP_RX_CSUM_ERRORS: AtomicU32 = AtomicU32::new(0);
 /// ethernet_send → virtio xmit (a 10M+50M-iteration completion spin,
 /// seconds per packet under tcg) inline under TCP_TABLE_LOCK.
 pub fn tcp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32) -> Result<(), ()> {
-    let manager = get_tcp_manager();
 
     // W3: verify the TCP checksum BEFORE any state-machine processing —
     // UDP already validated, TCP accepted bit-flipped segments as valid
@@ -4503,11 +4661,8 @@ pub fn tcp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32) -> Result<(), ()> {
         let payload = tcp_payload_slice(skb, tcp_hdr.header_len()).unwrap_or(&[]);
         // gb1: verify against the WIRE header bytes — tcp_parse_packet
         // returns a by-value copy, and checksumming the copy read option
-        // bytes from the stack (see tcp_checksum). skb.data points at the
-        // TCP header; tcp_parse_packet validated header_len <= skb.len.
-        let wire_hdr = unsafe {
-            core::slice::from_raw_parts(skb.data, tcp_hdr.header_len())
-        };
+        // bytes from the stack (see tcp_checksum). The clamped safe view.
+        let wire_hdr = skb.data_slice(tcp_hdr.header_len() as u32);
         if tcp_checksum(src_ip.to_be(), dest_ip.to_be(), wire_hdr, payload) != 0 {
             TCP_RX_CSUM_ERRORS.fetch_add(1, Ordering::Relaxed);
             return Ok(()); // silently drop (counted)
@@ -4530,9 +4685,37 @@ pub fn tcp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32) -> Result<(), ()> {
         // R21-N1: RX path mutates the shared table (states, buffers, slot
         // frees) — serialized against syscalls and the timer tick.
         let _table_g = TCP_TABLE_LOCK.lock_irqsave();
+        let manager = get_tcp_manager_locked(&_table_g);
 
+        // R-NETTX-4 (2026-11-28, lat_connect EMFILE hunt): a slot this
+        // segment drove to TCP_CLOSE with NO fd pin is released HERE —
+        // synchronously, under the table lock we already hold — instead of
+        // waiting for the next 10 ms timer-tick sweep. The tick sweep stays
+        // as the backstop, but connect-churn workloads (lmbench
+        // lat_connect: 500+ loopback connects inside one tick window)
+        // exhaust the fixed table within a single tick otherwise: every
+        // accepted-and-closed child parks in LAST_ACK → CLOSE and holds its
+        // slot until the sweep, so socket() hit EMFILE with 509 eligible
+        // corpses on the books. Safety: user_refs == 0 means no VFS socket
+        // wraps the slot (accept's pin, R21-N4), so nobody can observe the
+        // freed index; parent_fd/orphaned keep fresh pre-connect slots and
+        // pinned sockets untouched (same predicate as the tick sweep).
+        let mut dead_slot: Option<usize> = None;
         match manager.handle_tcp_packet(skb, src_ip, dest_ip, &mut tx) {
-            Ok(w) => wake = w,
+            Ok(w) => {
+                wake = w;
+                if let Some(wv) = wake {
+                    let fd = wv.socket as usize;
+                    if let Some(sk) = tcp_socket_get(wv.socket) {
+                        if sk.state == TcpState::TCP_CLOSE
+                            && sk.user_refs.load(Ordering::Acquire) == 0
+                            && (sk.parent_fd.is_some() || sk.orphaned)
+                        {
+                            dead_slot = Some(fd);
+                        }
+                    }
+                }
+            }
             Err(()) => {
                 // No matching connection found — send RST (RFC 793 §3.9).
                 // R35: recorded into `tx` and emitted after the lock drops.
@@ -4540,6 +4723,9 @@ pub fn tcp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32) -> Result<(), ()> {
                     let _ = tcp_send_reset(src_ip, dest_ip, &tcp_hdr, &mut tx);
                 }
             }
+        }
+        if let Some(fd) = dead_slot {
+            tcp_socket_table_mut().free(fd);
         }
     }
 
@@ -4646,7 +4832,6 @@ pub fn tcp_rcv6(
     src6: &crate::net::ipv6::Ipv6Addr,
     dest6: &crate::net::ipv6::Ipv6Addr,
 ) -> Result<(), ()> {
-    let manager = get_tcp_manager();
 
     let tcp_hdr = match tcp_parse_packet(skb) {
         Some(h) => h,
@@ -4657,11 +4842,8 @@ pub fn tcp_rcv6(
         // over header+data INCLUDING the stored checksum) sums to zero.
         let payload = tcp_payload_slice(skb, tcp_hdr.header_len()).unwrap_or(&[]);
         let total = tcp_hdr.header_len() + payload.len();
-        // SAFETY: tcp_parse_packet validated header_len <= skb.len; the
-        // payload slice bounds the rest.
-        let seg = unsafe {
-            core::slice::from_raw_parts(skb.data as *const u8, total)
-        };
+        // Clamped safe view of the whole segment.
+        let seg = skb.data_slice(total as u32);
         if crate::net::ipv6::transport_checksum6(
             src6,
             dest6,
@@ -4680,13 +4862,33 @@ pub fn tcp_rcv6(
 
     {
         let _table_g = TCP_TABLE_LOCK.lock_irqsave();
-        match manager.handle_tcp_packet6(skb, src6, dest6, &mut tx) {
-            Ok(w) => wake = w,
+        // R-NETTX-4: synchronous fd-less CLOSE-corpse release, same
+        // rationale and predicate as tcp_rcv (the v6 churn hits the same
+        // fixed-table exhaustion).
+        let mut dead_slot: Option<usize> = None;
+        match get_tcp_manager_locked(&_table_g).handle_tcp_packet6(skb, src6, dest6, &mut tx) {
+            Ok(w) => {
+                wake = w;
+                if let Some(wv) = wake {
+                    let fd = wv.socket as usize;
+                    if let Some(sk) = tcp_socket_get(wv.socket) {
+                        if sk.state == TcpState::TCP_CLOSE
+                            && sk.user_refs.load(Ordering::Acquire) == 0
+                            && (sk.parent_fd.is_some() || sk.orphaned)
+                        {
+                            dead_slot = Some(fd);
+                        }
+                    }
+                }
+            }
             Err(()) => {
                 if !tcp_hdr.rst() && !crate::net::ipv6::is_multicast(dest6) {
                     let _ = tcp_send_reset6(src6, dest6, &tcp_hdr, &mut tx);
                 }
             }
+        }
+        if let Some(fd) = dead_slot {
+            tcp_socket_table_mut().free(fd);
         }
     }
 

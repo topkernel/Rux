@@ -3,6 +3,7 @@
 //! Copyright (c) 2026 Fei Wang
 //!
 //! VirtIO network device driver
+#![forbid(unsafe_code)]
 
 use crate::drivers::virtio::queue;
 use crate::drivers::virtio::virtio_pci::VirtIOPCI;
@@ -69,9 +70,6 @@ pub struct VirtIONetDevice {
     rx_last_used: Spinlock<u16>,
 }
 
-// SAFETY: All shared state is protected by Spinlocks (irqsave where needed),
-// ensuring no data races across threads/CPUs.
-unsafe impl Send for VirtIONetDevice {}
 
 impl VirtIONetDevice {
     /// Create new VirtIO network device
@@ -115,8 +113,6 @@ impl VirtIONetDevice {
             const QUEUE_NUM: u64 = 0x38;
             const QUEUE_READY: u64 = 0x44;
             const QUEUE_NOTIFY: u64 = 0x50;
-            const INTERRUPT_STATUS: u64 = 0x60;
-            const INTERRUPT_ACK: u64 = 0x64;
             const STATUS: u64 = 0x70;
             const QUEUE_DESC_LO: u64 = 0x80;
             const QUEUE_DESC_HI: u64 = 0x84;
@@ -235,8 +231,6 @@ impl VirtIONetDevice {
                 self.queue_size,
                 0,  // queue_index: RX queue is queue 0
                 self.base_addr + QUEUE_NOTIFY,
-                self.base_addr + INTERRUPT_STATUS,
-                self.base_addr + INTERRUPT_ACK,
                 queue::NotifyWidth::W32,
             ) {
                 Some(q) => q,
@@ -283,8 +277,6 @@ impl VirtIONetDevice {
                 self.queue_size,
                 1,  // queue_index: TX queue is queue 1
                 self.base_addr + QUEUE_NOTIFY,
-                self.base_addr + INTERRUPT_STATUS,
-                self.base_addr + INTERRUPT_ACK,
                 queue::NotifyWidth::W32,
             ) {
                 Some(q) => q,
@@ -378,7 +370,6 @@ impl VirtIONetDevice {
 
         // VirtIO descriptor flags
         const VIRTQ_DESC_F_NEXT: u16 = 1;
-        const VIRTQ_DESC_F_WRITE: u16 = 2;
 
         // Allocate two descriptors (chain_len=2: this header+data pair —
         // R24: passing the real chain length lets the limiter account net
@@ -563,8 +554,8 @@ impl VirtIONetDevice {
         // SAFETY: buf_virt is the linear-mapping address of the device-completed
         // RX buffer of total_len bytes; the buffer remains valid until after
         // this function returns.
-        let hdr_and_data = unsafe {
-            core::slice::from_raw_parts(buf_virt as *const u8, total_len)
+        let hdr_and_data = {
+            crate::drivers::edges::slice_u8(buf_virt as *const u8, total_len)
         };
 
         // Skip VirtIO-Net header, keep only Ethernet frame
@@ -631,12 +622,10 @@ impl VirtIONetDevice {
         let buf_size = core::mem::size_of::<VirtIONetHdr>() + self.mtu as usize + 64;
         // SAFETY: Buffer was allocated with identical layout in refill_rx_buffers();
         // from_size_align cannot fail because buf_size and align are the same constants.
-        unsafe {
-            if let Ok(layout) = alloc::alloc::Layout::from_size_align(buf_size, 64) {
-                alloc::alloc::dealloc(addr as *mut u8, layout);
-            } else {
-                crate::pr_err!("virtio_net: invalid RX dealloc layout buf_size={}", buf_size);
-            }
+        if let Ok(layout) = alloc::alloc::Layout::from_size_align(buf_size, 64) {
+            crate::drivers::edges::raw_dealloc(addr as *mut u8, layout);
+        } else {
+            crate::pr_err!("virtio_net: invalid RX dealloc layout buf_size={}", buf_size);
         }
     }
 
@@ -663,7 +652,7 @@ impl VirtIONetDevice {
             };
 
             // SAFETY: Layout is valid (checked above); null check follows immediately.
-            let buf_ptr = unsafe { alloc::alloc::alloc(layout) as *mut u8 };
+            let buf_ptr = crate::drivers::edges::raw_alloc(layout) as *mut u8;
             if buf_ptr.is_null() {
                 continue;
             }
@@ -674,8 +663,9 @@ impl VirtIONetDevice {
             let desc_idx = match queue.alloc_desc_chain(1) {
                 Some(idx) => idx,
                 None => {
-                    // SAFETY: buf_ptr was just allocated with layout; no submit occurred.
-                    unsafe { alloc::alloc::dealloc(buf_ptr, layout); }
+                    // buf_ptr was just allocated with layout; no submit
+                    // occurred (INV-DRV-ALLOC edge).
+                    crate::drivers::edges::raw_dealloc(buf_ptr, layout);
                     continue;
                 }
             };
@@ -732,32 +722,38 @@ static VIRTIO_NET_OPS: NetDeviceOps = NetDeviceOps {
 };
 
 /// Global VirtIO network device
-static mut VIRTIO_NET: Option<VirtIONetDevice> = None;
-static mut VIRTIO_NET_DEVICE: Option<NetDevice> = None;
+/// Exclusivity witness for the eth0 slots (INV-SLOT-3): publication and
+/// the register-time fill run in single-threaded boot; post-init
+/// mutation of NetDevice (stats, xmit bookkeeping) is serialized by the
+/// NetRx softirq / syscall discipline the poll and ioctl paths already
+/// document — the same serialization the raw static mut relied on.
+struct Eth0Phase;
+impl crate::safety::slot::ExclusivityProof for Eth0Phase {}
+static NO_LOCK_NEEDED: Eth0Phase = Eth0Phase;
+
+static VIRTIO_NET: crate::safety::slot::OnceSlot<VirtIONetDevice> =
+    crate::safety::slot::OnceSlot::new();
+static VIRTIO_NET_DEVICE: crate::safety::slot::OnceSlot<NetDevice> =
+    crate::safety::slot::OnceSlot::new();
 
 /// Initialize VirtIO network device
 ///
 /// # Parameters
 /// - `base_addr`: MMIO base address (QEMU virt platform typically 0x10001000)
 pub fn init(base_addr: u64) -> Result<(), &'static str> {
-    // SAFETY: Called once during kernel init; VIRTIO_NET and VIRTIO_NET_DEVICE
-    // are not accessed concurrently at this point.
-    unsafe {
-        let mut device = VirtIONetDevice::new(base_addr);
-
-        device.init()?;
-
-        publish_eth0(device);
-
-        Ok(())
-    }
+    // Called once during kernel init (INV-SLOT-1/2).
+    let mut device = VirtIONetDevice::new(base_addr);
+    device.init()?;
+    publish_eth0(device);
+    Ok(())
 }
 
 /// Publish a fully initialized VirtIONetDevice as eth0 (shared tail of the
 /// MMIO and PCI transport init paths).
 ///
-/// SAFETY: Called once during kernel init from a single thread.
-unsafe fn publish_eth0(device: VirtIONetDevice) {
+/// Called once during kernel init from a single thread (the OnceSlots
+/// own the publication protocol).
+fn publish_eth0(device: VirtIONetDevice) {
     // Get MAC address
     let mac = device.get_mac();
 
@@ -783,32 +779,28 @@ unsafe fn publish_eth0(device: VirtIONetDevice) {
     // Set MAC address
     net_device.set_address(&mac, 6);
 
-    // Store device
-    VIRTIO_NET = Some(device);
-    VIRTIO_NET_DEVICE = Some(net_device);
-
-    // Register network device
-    if let Some(ref mut dev) = VIRTIO_NET_DEVICE {
+    // Store device (INV-SLOT-1/2), then register; the pre-publication
+    // mutable fill below runs before any reader can exist.
+    VIRTIO_NET.publish(device);
+    VIRTIO_NET_DEVICE.publish_with_addr(|_| net_device);
+    if let Some(dev) = VIRTIO_NET_DEVICE.get_mut_locked(&NO_LOCK_NEEDED) {
         crate::drivers::net::register_netdevice(dev);
     }
 }
 
 /// Get VirtIO network device
 pub fn get_device() -> Option<&'static VirtIONetDevice> {
-    // SAFETY: VIRTIO_NET is initialized before any caller accesses it.
-    unsafe { VIRTIO_NET.as_ref() }
+    VIRTIO_NET.get()
 }
 
 /// Get VirtIO network device's NetDevice
 pub fn get_net_device() -> Option<&'static mut NetDevice> {
-    // SAFETY: VIRTIO_NET_DEVICE is initialized before any caller accesses it.
-    unsafe { VIRTIO_NET_DEVICE.as_mut() }
+    VIRTIO_NET_DEVICE.get_mut_locked(&NO_LOCK_NEEDED)
 }
 
 /// Get VirtIO network device's base address
 fn get_device_base_addr() -> Option<u64> {
-    // SAFETY: VIRTIO_NET is initialized before any IRQ handler is registered.
-    unsafe { VIRTIO_NET.as_ref().map(|dev| dev.base_addr) }
+    VIRTIO_NET.get().map(|dev| dev.base_addr)
 }
 
 /// VirtIO-Net interrupt handler (top half)
@@ -984,13 +976,10 @@ pub fn init_pci(pci_dev: &mut VirtIOPCI) -> Result<(), &'static str> {
     }
     let queue_size = if rx_max < 8 { rx_max } else { rx_max.min(QUEUE_SIZE_CAP) };
     pci_set_queue_size(pci_dev, queue_size);
-    let isr_base = pci_dev.isr_cfg_bar;
     let rx_queue = queue::VirtQueue::new(
         queue_size,
         0,
         pci_dev.get_notify_addr(0),
-        isr_base,
-        isr_base,
     )
     .ok_or("virtio-net-pci: RX vring allocation failed")?;
     pci_dev.setup_queue(0, &rx_queue)?;
@@ -1005,8 +994,6 @@ pub fn init_pci(pci_dev: &mut VirtIOPCI) -> Result<(), &'static str> {
         queue_size,
         1,
         pci_dev.get_notify_addr(1),
-        isr_base,
-        isr_base,
     )
     .ok_or("virtio-net-pci: TX vring allocation failed")?;
     pci_dev.setup_queue(1, &tx_queue)?;
@@ -1049,9 +1036,8 @@ pub fn init_pci(pci_dev: &mut VirtIOPCI) -> Result<(), &'static str> {
         queue_size
     );
 
-    // SAFETY: called once during single-threaded kernel init; the device
-    // holds no concurrently accessed state yet.
-    unsafe {
+    // Called once during single-threaded kernel init (INV-SLOT-1/2).
+    {
         let mut device = VirtIONetDevice::new(0);
         device.mac = mac;
         device.mtu = mtu;

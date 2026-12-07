@@ -29,25 +29,8 @@ const fn tai_offset_ns() -> u64 {
     37 * 1_000_000_000
 }
 
-/// Read the monotonic clock as (seconds, nanoseconds) from the CLINT.
-fn monotonic_time() -> (u64, u64) {
-    let cycles = crate::arch::cpu::read_time();
-    let freq_hz: u64 = crate::config::TIMER_CLOCK_FREQ_HZ; // 10 MHz
-    (cycles / freq_hz, (cycles % freq_hz) * 1_000_000_000 / freq_hz)
-}
-
-/// Current CLOCK_REALTIME (monotonic + wall epoch offset) as (secs, nanos).
-/// FIX8: shared by the adjtimex GET path (tx.time) and ADJ_SETOFFSET.
-/// Also shared with the POSIX-mq absolute-timeout conversion
-/// (kernel/src/ipc/posix_mq.rs), whose timeout is an ABSOLUTE
-/// CLOCK_REALTIME deadline interpreted against the same base
-/// clock_gettime serves.
-pub(crate) fn realtime_secs_nanos() -> (i64, u64) {
-    let (s, ns) = monotonic_time();
-    let total_ns = (s as u128 * 1_000_000_000u128 + ns as u128)
-        + wall_epoch_offset_ns() as u128;
-    ((total_ns / 1_000_000_000u128) as i64, (total_ns % 1_000_000_000u128) as u64)
-}
+pub use crate::timer::monotonic_time;
+use crate::timer::{ns_to_ticks, ns_to_ticks_ceil};
 
 #[repr(C)]
 struct TimespecForGettime {
@@ -261,13 +244,11 @@ pub fn sys_nanosleep(args: SyscallArgs) -> i64 {
 
     // Check if req_ptr is in valid user space
     if !crate::arch::uaccess::access_ok(req_ptr as usize, core::mem::size_of::<Timespec>()) {
-        nsfault("nanosleep access_ok(req)", req_ptr as usize);
         return -(errno::EFAULT as i64);
     }
 
     // Check rem_ptr if provided
     if !rem_ptr.is_null() && !crate::arch::uaccess::access_ok(rem_ptr as usize, core::mem::size_of::<Timespec>()) {
-        nsfault("nanosleep access_ok(rem)", rem_ptr as usize);
         return -(errno::EFAULT as i64);
     }
 
@@ -276,7 +257,6 @@ pub fn sys_nanosleep(args: SyscallArgs) -> i64 {
     {
         let uncopied = crate::arch::uaccess_safe::copy_in_t(&mut req, req_ptr as usize);
         if uncopied != 0 {
-            nsfault("nanosleep copy_from_user(req)", req_ptr as usize);
             return -(errno::EFAULT as i64);
         }
     }
@@ -346,10 +326,9 @@ fn nanosleep_impl(req: &Timespec, rem_ptr: *mut Timespec) -> i64 {
         let add = (timer_slack_ns - rem) % timer_slack_ns;
         (ns + add) as i64
     };
-    let freq_hz = crate::config::TIMER_CLOCK_FREQ_HZ;
     let now0 = timer::read_time();
-    let ns_to_ticks = ((total_nanos as u64).saturating_mul(freq_hz) / 1_000_000_000).saturating_add(1);
-    let hres_deadline = now0.saturating_add(ns_to_ticks);
+    let sleep_ticks = ns_to_ticks(total_nanos as u64).saturating_add(1);
+    let hres_deadline = now0.saturating_add(sleep_ticks);
 
     // Jiffy bookkeeping note (arch-s5): the first wheel version still
     // computed a first-check jiffy here and passed it to the arm; the
@@ -365,7 +344,6 @@ fn nanosleep_impl(req: &Timespec, rem_ptr: *mut Timespec) -> i64 {
     let current = match crate::sched::current() {
         Some(c) => c,
         None => {
-            nsfault("sched::current()=None", 0);
             return -(errno::EFAULT as i64);
         }
     };
@@ -554,21 +532,6 @@ fn nanosleep_impl(req: &Timespec, rem_ptr: *mut Timespec) -> i64 {
     }
 }
 
-/// NSFAULT (sleep-EFAULT hunt): python's time.sleep intermittently (and
-/// sometimes deterministically) surfaces EFAULT; name the refusing branch
-/// and the user pointer so the console distinguishes access_ok from the
-/// copy path from the current()-None path. Rate-limited.
-fn nsfault(site: &str, ptr: usize) {
-    static NS_N: core::sync::atomic::AtomicUsize =
-        core::sync::atomic::AtomicUsize::new(0);
-    if NS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 20 {
-        crate::pr_info!(
-            "NSFAULT: pid={} site={} ptr={:#x}",
-            crate::process::current_pid(),
-            site, ptr
-        );
-    }
-}
 
 /// sys_clock_settime - Set time of specified clock
 ///
@@ -1089,14 +1052,12 @@ pub fn sys_clock_nanosleep(args: SyscallArgs) -> i64 {
 
     // Check if rqtp is in valid user space
     if !crate::arch::uaccess::access_ok(rqtp as usize, core::mem::size_of::<Timespec>()) {
-        nsfault("access_ok(rqtp)", rqtp as usize);
         return fail(errno::EFAULT);
     }
 
     // Check rmtp if provided (only meaningful without TIMER_ABSTIME, but
     // validate whatever the caller passed)
     if !rmtp.is_null() && !crate::arch::uaccess::access_ok(rmtp as usize, core::mem::size_of::<Timespec>()) {
-        nsfault("access_ok(rmtp)", rmtp as usize);
         return fail(errno::EFAULT);
     }
 
@@ -1107,7 +1068,6 @@ pub fn sys_clock_nanosleep(args: SyscallArgs) -> i64 {
     {
         let uncopied = crate::arch::uaccess_safe::copy_in_t(&mut req, rqtp as usize);
         if uncopied != 0 {
-            nsfault("copy_from_user(rqtp)", rqtp as usize);
             return fail(errno::EFAULT);
         }
     }
@@ -1468,10 +1428,7 @@ pub fn sys_timer_settime(args: SyscallArgs) -> i64 {
     let deadline_ticks: u64 = if target_mono_ns <= 0 {
         0
     } else {
-        ((target_mono_ns as u64)
-            .saturating_mul(freq_hz)
-            .div_ceil(1_000_000_000))
-        .saturating_add(1)
+        ns_to_ticks_ceil(target_mono_ns as u64).saturating_add(1)
     };
     timer.wall_deadline_ticks.store(deadline_ticks, core::sync::atomic::Ordering::Release);
 
@@ -2161,28 +2118,5 @@ pub fn sys_sched_rr_get_interval_time64(args: SyscallArgs) -> i64 {
 /// RTC / legacy readers).
 /// REALTIME = monotonic + this offset. Armed once at boot from the
 /// goldfish RTC (drivers/rtc::rtc_init_wall_clock) and re-derived by
-/// settimeofday / clock_settime(CLOCK_REALTIME).
-static WALL_EPOCH_OFFSET_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Current wall-clock epoch offset (seconds, floored).
-pub fn wall_epoch_offset_secs() -> u64 {
-    wall_epoch_offset_ns() / 1_000_000_000
-}
-
-/// Current wall-clock epoch offset (nanoseconds).
-pub fn wall_epoch_offset_ns() -> u64 {
-    WALL_EPOCH_OFFSET_NS.load(core::sync::atomic::Ordering::Acquire)
-}
-
-/// Set the wall-clock epoch offset, seconds variant (RTC boot path).
-pub fn set_wall_epoch_offset_secs(secs: u64) {
-    set_wall_epoch_offset_ns(secs.saturating_mul(1_000_000_000));
-}
-
-/// Set the wall-clock epoch offset (settimeofday / clock_settime path).
-pub fn set_wall_epoch_offset_ns(ns: u64) {
-    WALL_EPOCH_OFFSET_NS.store(ns, core::sync::atomic::Ordering::Release);
-    // P2 vDSO: refresh the shared data page immediately so REALTIME
-    // readers do not wait for the next timer tick.
-    crate::mm::vdso::vdso_data_tick();
-}
+// (The wall-clock epoch-offset family moved to timer.rs — crate-flip step 3: the RTC/vDSO plumbing is framework-shaped; syscall/time re-exports for the clock_settime paths.)
+pub use crate::timer::{wall_epoch_offset_ns, wall_epoch_offset_secs, set_wall_epoch_offset_secs, set_wall_epoch_offset_ns, realtime_secs_nanos};

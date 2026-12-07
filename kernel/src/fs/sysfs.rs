@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -180,11 +181,6 @@ pub struct KObject {
     /// attribute files
     pub attributes: Spinlock<BTreeMap<String, Arc<Attribute>>>,
 }
-
-// SAFETY: all mutable state (children/attributes/parent) sits behind
-// Spinlocks; closures are required to be Send + Sync at construction.
-unsafe impl Send for KObject {}
-unsafe impl Sync for KObject {}
 
 impl KObject {
     /// Create a root object (ino 1).
@@ -1519,11 +1515,11 @@ fn build_tree() -> Arc<KObject> {
     // record deep: the next capture overwrites the region and the
     // boot after that sees the new record. No record, no file (the
     // reference's directory is empty after a clean boot).
-    if crate::dfx::pstore::has_record() {
+    if crate::debug::pstore::has_record() {
         attr_ro(
             &pstore_fs,
-            crate::dfx::pstore::record_name(),
-            crate::dfx::pstore::read_record,
+            crate::debug::pstore::record_name(),
+            crate::debug::pstore::read_record,
         );
     }
 
@@ -1938,7 +1934,7 @@ static GLOBAL_SYSFS_MOUNT: core::sync::atomic::AtomicPtr<VfsMount> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 // SAFETY: FsContext is a valid VFS mount callback argument.
-unsafe extern "C" fn sysfs_mount_cb(
+fn sysfs_mount_cb(
     _fs_context: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<*mut SuperBlock, i32> {
     let root = sysfs_root().ok_or(errno::Errno::InvalidArgument.as_neg_i32())?;
@@ -1950,20 +1946,16 @@ unsafe extern "C" fn sysfs_mount_cb(
 }
 
 // SAFETY: sb came from sysfs_mount_cb's Box::into_raw.
-unsafe extern "C" fn sysfs_kill_sb(sb: *mut SuperBlock) {
+fn sysfs_kill_sb(sb: *mut SuperBlock) {
     if !sb.is_null() {
-        drop(Box::from_raw(sb as *mut SysfsSuperBlock));
+        // SAFETY: the Box the mount callback stored (unmount path).
+        drop(crate::fs::edges::box_take(sb as *mut SysfsSuperBlock));
     }
 }
 
 /// Get the sysfs superblock (if initialized).
 pub fn get_sysfs_sb() -> Option<&'static SysfsSuperBlock> {
-    let ptr = GLOBAL_SYSFS_SB.load(Ordering::Acquire);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { &*ptr })
-    }
+    crate::fs::edges::static_ref(GLOBAL_SYSFS_SB.load(Ordering::Acquire))
 }
 
 /// Initialize sysfs: register the filesystem type and build the KObject
@@ -1997,11 +1989,8 @@ pub fn init_sysfs() -> Result<(), i32> {
 /// rootfs and record a VfsMount.
 pub fn mount_sysfs() -> Result<(), i32> {
     // Create /sys directory in rootfs (ignore error if it exists).
-    if let Some(rootfs_sb) = crate::fs::rootfs::get_rootfs_sb() {
-        // SAFETY: pointer comes from the global rootfs instance.
-        unsafe {
-            let _ = (*rootfs_sb).create_dir("/sys", 0o755);
-        }
+    if let Some(rootfs_sb) = crate::fs::rootfs::get_rootfs_sb_ref() {
+        let _ = rootfs_sb.create_dir("/sys", 0o755);
     }
 
     if get_sysfs_sb().is_none() {
@@ -2077,10 +2066,8 @@ pub struct SysfsEntryData {
 
 /// Recover the entry data from an inode.
 /// SAFETY: private_data must have come from sysfs_iget/create_root_inode.
-unsafe fn entry_of(inode: &Inode) -> Option<&'static SysfsEntryData> {
-    inode
-        .private_data
-        .map(|p| &*(p as *const SysfsEntryData))
+fn entry_of<'a>(inode: &'a Inode) -> Option<&'a SysfsEntryData> {
+    crate::fs::edges::privdata_ref::<SysfsEntryData>(inode)
 }
 
 /// Resolve a child of `dir` to (kobj, attr, link) for lookup/iget.
@@ -2116,7 +2103,7 @@ fn resolve_child(
 
 /// sysfs lookup: child kobject ino, attribute ino, or ENOENT.
 /// SAFETY: VFS callback contract.
-unsafe fn sysfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
+fn sysfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     let entry = entry_of(dir).ok_or(errno::Errno::NotADirectory)?;
     match resolve_child(entry, name) {
         Some((kobj, _, _)) => Ok(kobj.ino),
@@ -2126,7 +2113,7 @@ unsafe fn sysfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 
 /// sysfs iget: instantiate the VFS Inode for a resolved child.
 /// SAFETY: VFS callback contract.
-unsafe fn sysfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
+fn sysfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
     let parent_entry = entry_of(parent).ok_or(errno::Errno::NotADirectory)?;
     let (kobj, attr, link) = resolve_child(parent_entry, name)
         .ok_or(errno::Errno::NoSuchFileOrDirectory)?;
@@ -2157,7 +2144,7 @@ unsafe fn sysfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>
 
 /// sysfs getattr.
 /// SAFETY: VFS callback contract.
-unsafe fn sysfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
+fn sysfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     let entry = match entry_of(inode) {
         Some(e) => e,
         None => return errno::Errno::NoSuchFileOrDirectory.as_neg_i32(),
@@ -2204,7 +2191,7 @@ unsafe fn sysfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
 /// (the why-slow error-stream diff: those rows were ours-only). The
 /// tree CONTENT stays kernel-owned; only the metadata words move.
 /// SAFETY: VFS callback contract.
-unsafe fn sysfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
+fn sysfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
     use crate::fs::inode::setattr_attr;
     if attr == setattr_attr::ATTR_SIZE {
         return 0;
@@ -2244,7 +2231,7 @@ unsafe fn sysfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
 
 /// sysfs readlink.
 /// SAFETY: VFS callback contract.
-unsafe fn sysfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
+fn sysfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
     let entry = match entry_of(inode) {
         Some(e) => e,
         None => return errno::Errno::InvalidArgument.as_neg_i32() as isize,
@@ -2260,7 +2247,7 @@ unsafe fn sysfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
 
 /// sysfs readdir: children (dirs + links) then attributes.
 /// SAFETY: VFS callback contract.
-unsafe fn sysfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
+fn sysfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
     let entry = entry_of(inode)?;
     if entry.kobj.kind != NodeKind::Directory {
         return None;
@@ -2296,7 +2283,7 @@ unsafe fn sysfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
 /// sysfs open: snapshot the attribute content into file-private storage
 /// (same discipline as procfs — read side never re-enters the tree).
 /// SAFETY: VFS callback contract.
-unsafe fn sysfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
+fn sysfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
     if !inode.mode.is_regular_file() {
         return 0;
     }
@@ -2313,14 +2300,17 @@ unsafe fn sysfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
         None => Vec::new(),
     };
     attr.cached_size.store(content.len() as u64, Ordering::Relaxed);
-    let snapshot = Box::new(SysfsFileContent { data: content });
+    let snapshot = Box::new(SysfsFileContent {
+        data: content,
+        wait_queue: crate::process::wait::WaitQueueHead::new(),
+    });
     file.set_private_data(Box::into_raw(snapshot) as *mut u8);
     0
 }
 
 /// sysfs get_file_ops.
 /// SAFETY: VFS callback contract.
-unsafe fn sysfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
+fn sysfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
     if inode.mode.is_regular_file() {
         Some(&SYSFS_FILE_OPS)
     } else if inode.mode.is_directory() {
@@ -2332,9 +2322,11 @@ unsafe fn sysfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::
 
 /// sysfs destroy_inode: reclaim the leaked Box<SysfsEntryData>.
 /// SAFETY: VFS callback contract; Drop-time hook.
-unsafe fn sysfs_destroy_inode(inode: &mut Inode) {
+fn sysfs_destroy_inode(inode: &mut Inode) {
     if let Some(ptr) = inode.private_data.take() {
-        drop(Box::from_raw(ptr as *mut SysfsEntryData));
+        // SAFETY: the Box was leaked by into_raw at inode creation
+        // (INV-FS-PRIVDATA-1); this Drop is the single reclaim.
+        drop(crate::fs::edges::box_take(ptr as *mut SysfsEntryData));
     }
 }
 
@@ -2345,7 +2337,7 @@ unsafe fn sysfs_destroy_inode(inode: &mut Inode) {
 /// /sys/fs/cgroup/{systemd,unified,...} subdirs after mounting cgroup2.
 /// The reference kernel handles this by having cgroupfs own that subtree;
 /// we route sysfs mkdir through the tmpfs layer.
-unsafe fn sysfs_mkdir(
+fn sysfs_mkdir(
     _parent: &Inode,
     name: &[u8],
     mode: crate::fs::inode::InodeMode,
@@ -2395,17 +2387,24 @@ pub static SYSFS_INODE_OPS: INodeOps = INodeOps {
 pub struct SysfsFileContent {
     /// generated content
     pub data: Vec<u8>,
+    /// Poll waiters (kernfs kn->poll.wait parity): sysfs attributes are
+    /// pollable on the reference — sd-event watches /sys/class/tty/tty0/active
+    /// and an epoll_ctl ADD on this file class must not force the watcher's
+    /// whole epoll_wait onto the 10 ms re-check slice (the NotWired path),
+    /// which is what froze systemd-logind: a lost slice timer left it parked
+    /// with every queue registration unwound. The queue never fires today
+    /// (kernfs_notify is not implemented) — the reference's resting state is
+    /// the same: a static attribute reports no readiness.
+    pub wait_queue: crate::process::wait::WaitQueueHead,
 }
 
 /// read: serve from the open-time snapshot at the file position.
 fn sysfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
     // SAFETY: private_data was installed by sysfs_open under this File.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let content = match crate::fs::edges::file_privdata_ref::<SysfsFileContent>(file) {
+        Some(c) => c,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
-    // SAFETY: pointer provenance is Box::into_raw in sysfs_open.
-    let content = unsafe { &*(ptr as *const SysfsFileContent) };
     let offset = file.get_pos() as usize;
     let available = content.data.len().saturating_sub(offset);
     let to_read = buf.len().min(available);
@@ -2421,12 +2420,12 @@ fn sysfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
 /// write: dispatch to the attribute store handler.
 fn sysfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
     // SAFETY: inode pointer set at open; read-only access here.
-    let inode = match unsafe { (*file.inode.get()).clone() } {
+    let inode = match crate::fs::edges::file_inode_arc(file) {
         Some(i) => i,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
     // SAFETY: inode provenance is the sysfs iget path.
-    let entry = match unsafe { entry_of(&inode) } {
+    let entry = match  entry_of(&inode)  {
         Some(e) => e,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
@@ -2450,12 +2449,10 @@ fn sysfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
 /// lseek within the snapshot.
 fn sysfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize {
     // SAFETY: see sysfs_file_read.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    let content = match crate::fs::edges::file_privdata_ref::<SysfsFileContent>(file) {
+        Some(c) => c,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
-    // SAFETY: pointer provenance is Box::into_raw in sysfs_open.
-    let content = unsafe { &*(ptr as *const SysfsFileContent) };
     let file_size = content.data.len() as isize;
     let new_offset = match whence {
         0 => offset,
@@ -2472,12 +2469,9 @@ fn sysfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize
 
 /// close: free the content snapshot.
 fn sysfs_file_close(file: &crate::fs::File) -> i32 {
-    // SAFETY: see sysfs_file_read; null-out first to close the race window.
-    let ptr = unsafe { (*file.private_data.get()).take() };
-    if let Some(ptr) = ptr {
-        // SAFETY: provenance is Box::into_raw in sysfs_open.
-        drop(unsafe { Box::from_raw(ptr as *mut SysfsFileContent) });
-    }
+    // The take empties the cell first (no UAF window); the Box reclaim
+    // rides the framework edge (INV-FS-FILEPRIV-1).
+    drop(crate::fs::edges::file_privdata_take::<SysfsFileContent>(file));
     0
 }
 

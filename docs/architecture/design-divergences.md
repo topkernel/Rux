@@ -1268,3 +1268,588 @@ accounting added with the R1 accounting fix).
 **Numbering note.** This entry was first landed as "D-21", colliding with
 the poll-before-sleep entry above; renumbered to D-29 on 2026-11-20 (the
 register's IDs are unique and are never reused).
+
+---
+
+## D-30: eBPF hash maps — one spinlock per map, storage allocate-once (bpf v1)
+
+**Design.** BPF_MAP_TYPE_HASH uses open addressing with linear probing +
+tombstones under a single per-map Spinlock; all key/value bytes are
+allocated once at MAP_CREATE and never move or are freed (map objects
+live for the kernel lifetime; the fd-table caps bound the population at
+64 maps / 64 progs). The reference htab is a per-bucket-locked, RCU-
+freed hash with per-CPU value stashs. bpf_map_lookup_elem hands the
+running program a raw pointer into the stable blob — value-pointer
+validity rests on allocate-once storage, not on a held lock or RCU
+read-side critical section.
+
+**Advantage.** The whole v1 bpf module (maps + verifier + interpreter +
+tracepoint fire) is a fraction of the reference's bpf/*.c line count,
+every op is allocation-free at runtime (INV-BPF-NOALLOC-1 — a hard
+requirement here because the fire path runs inside
+allocator-internal tracepoints), and the storage-stability invariant
+gives lookup-pointer semantics the reference gets from RCU without any
+grace-period machinery. The single lock's contention window is bounded
+by the fixed registry caps, far below any measurable ceiling.
+
+**Compatibility.** External face is the reference bpf(2) ABI verbatim:
+errno contracts (EEXIST/ENOENT/E2BIG per op), map create shapes,
+union bpf_attr decode with the tail-zero rule — pinned by the guest
+loader test (test/bpfloader.c, BPFLOAD-PASS on x86_64+KVM) and the
+in-kernel matrix (kernel/src/tests/bpf.rs). Concurrent update vs
+in-program read may tear across value_size — the same guarantee the
+reference's RCU lookups give.
+
+**Known cost.** Serialized map ops per map; no map reclamation until
+the registry gets refcounted frees (Phase 2+; RCU or epoch reclamation
+lands with it). Guard: the bpf errno/behavior matrix in the unit suite
+plus the guest loader; perf effect confined to bpf users (no kernel
+hot path touches the locks except the tracepoint fire of an attached
+program).
+
+---
+
+## D-31: Spinlock-deadlock detection at the WAIT side (spin-count last gasp, not an acquire-time lock graph)
+
+**Design.** The reference kernel detects locking deadlocks with lockdep
+(CONFIG_PROVE_LOCKING): every acquire updates a held-locks graph and a
+graph cycle at acquire time is the deadlock verdict — which is why it
+must instrument every lock operation and still ships disabled in
+distro kernels for the overhead. Rux keeps detection on the WAIT side:
+`RawSpinlock::lock`'s pre-existing TTAS spin loop counts iterations,
+and crossing `DEADLOCK_WARN_ITERS` (100M, ~1-2 s of spinning on real
+silicon) triggers, from the spinning CPU itself, a once-per-lock
+LAST-GASP BUNDLE (`kernel/src/debug/dlspin.rs`, called from
+`deadlock_warn`'s cold tail): the waiter's call site and the holder's
+identity resolved through `ksyms::lookup` INLINE (no allocation —
+`format_symbol` returns a String, the heap may BE the wedged
+subsystem), a CROSS-CPU PEEK at the holder CPU's current task
+(comm/pid/state/remote preempt sample + a bounded kernel-stack scan,
+symbolized, nearest-saved-sp selection) driven purely from the
+observer's memory reads, a lockless all-CPU stack twin of sysrq-'l',
+pstore sink staging, and a `spinpanic=1` escalation into a
+pstore-carrying panic (the reference's softlockup_panic shape).
+Siblings: D-21 covers the synchronous-I/O wait side; the stock warn's
+dfx-lock-owner forensics, LOCK-OBJ heap-span dump, x86 REMOTE-BT IPI
+and trace-gated taskdump stay as landed. The dlspin bundle is the
+spinning-CPU entry of the same detection family — the one that fires
+when the waiter cannot sleep and the holder's own tick is dead.
+
+**Advantage.**
+- Detection works DISARMED and works where lockdep is blind: the
+  trigger is the spinning CPU's own instruction stream, so it fires
+  with IRQs disabled on the waiter (lockdep's timer-based triggers
+  cannot run there), and the cross-CPU peek observes a holder frozen
+  with IF=0 whose own tick — and with it every same-CPU watchdog,
+  softlockup heartbeat and the REMOTE-BT IPI servicing — is dead. The
+  peek needs no cooperation from the frozen CPU: it reads the holder
+  task's saved kernel stack from memory (through the audited
+  `debug::forensics_edges` raw-read family; this file itself stays
+  safe code and the unsafe gate stays green).
+- Zero default-build cost, structurally: the lock/unlock/try_lock hot
+  paths are untouched (the bundle hangs off the existing 100M-boundary
+  cold call, which only executes on a wedged lock); no feature is
+  required for holder attribution because the owner-in-word lock word
+  (grq-source-fix) names the holder CPU on every build — the bundle's
+  peek then names the holder TASK, which the stock warn only prints
+  under `dfx-lock-owner`.
+- Lock-free and allocation-free by construction: the bundle may be
+  staring at a wedged printk, heap or pid-hash lock, so it takes no
+  locks, allocates nothing, and writes through the raw UART path —
+  the same discipline as the trap printer.
+
+**Compatibility evidence.** No external interface changes (a debug
+facility); the synthetic 2-CPU deadlock — holder kthread frozen
+holding a lock irqsave on one CPU, waiter spinning on another — is
+pinned in `make test` as the `spinlock deadlock last-gasp` +
+`dlspin verdict` groups (launch mid-suite, verdict at suite end), and
+the `spindeadlock=1` boot proof resolves with the log naming BOTH
+sides symbolized while the boot continues afterwards (the holder
+releases once the bundle completed).
+
+**Known cost.** The warn threshold is a spin COUNT, not wall time, so
+under single-thread TCG the production 100M iterations measured ~160 s
+standalone and 450+ s under full-suite serial load; unit-test builds
+therefore scale the threshold to 10M (identical warn/bundle mechanism,
+10x faster ktest) while production keeps 100M — the full-threshold
+mechanism is proven by the spindeadlock=1 boot proofs on both arches.
+False negatives remain for a wedge whose waiter never spins (sleeping
+locks, held once then abandoned with IRQs off elsewhere); stale frames
+can mix into the stack scan (it filters words falling inside known
+SIZED text symbols — no frame-pointer walk of a remote task is
+possible); below 3 started CPUs the ktest skips (the suite must keep
+scheduling to report the verdict).
+
+**Status:** landed on the dlspin-merge lane (2026-11-29), ported from
+the debug-dlspin branch (2026-11-10) onto the post-grq-source-fix /
+post per-CPU-preempt main.
+
+**Guard.** The dlspin ktest group + verdict in `make test`; the
+`spindeadlock=1` boot proof on x86_64 KVM; Tier-1 perf gate on the
+default build (the hot paths are untouched — no boot-path work, no
+new instruments on any measured path).
+## D-31: perf_event array pins — map-lock grace period instead of RCU (bpf Phase 2 Part A)
+
+**Design.** BPF_MAP_TYPE_PERF_EVENT_ARRAY stores per-CPU slots of
+PINNED perf_event pointers. The pin (`perf::pin_event_from_fd`) makes
+fd close DEFER the event teardown (`close_pending`; the last unpin
+performs it) — the port's stand-in for the reference's
+`bpf_event_entry` refcount. The reference frees an overwritten entry
+through `kfree_rcu` / `perf_event_put` under an RCU grace period
+because its output path reads the slot locklessly; this port runs the
+entire output INSIDE the owning map's spinlock
+(`BpfMap::with_perf_event`) — the lock IS the grace period, so an
+overwriting update cannot free an event an in-flight output is still
+using.
+
+**Advantage.** No RCU machinery on the fire path: one lock acquire per
+output (the Phase-1 helper model already took a map lock per helper
+call, so the cost profile is unchanged — one extra spinlock section of
+ring bytes copy + head publish under irqsave, the same section the
+tick sampler's `emit_record` already takes). The pin/defer lifecycle
+is two atomic loads on the fd-close path's fast arm and two stores on
+the deferred arm. No new unsafe on the bpf side: the raw event deref
+lives in perf's audited unsafe.rs under INV-PERF-EVENTREF-2, and every
+bpf-side edge stays a safe wrapper (INV-BPF-MEMACCESS-1's file
+discipline preserved).
+
+**Compatibility.** External face is the reference ABI: map create
+(key_size=4/value_size=4, max_entries ≤ cpus), update-by-fd errno
+contract, `bpf_perf_event_output` (helper id 23) with
+BPF_F_CURRENT_CPU, and the ring record shape —
+PERF_RECORD_SAMPLE + u32 raw_size + payload padded to 8, read through
+the standard perf_event_mmap_page protocol. Pinned by
+BPFPERF-PASS on x86_64+KVM (438 samples verified against the
+kmem:kmalloc ctx payload across two per-CPU rings; LOST counter
+published after a drain) and the in-kernel matrix (contracts, verifier
+scoping, exact 137-drop accounting).
+
+**Known cost.** Outputs serialize per map (they already did per
+map-lock in Phase 1's helper model); a close_pending/unpin race
+observed in the wrong order leaks the pinned event to reboot (bounded
+by the map registry cap — the D-BPF-2 lifetime model; the safe
+direction, never a premature free). Guard: the unit suite's pin
+lifecycle + drop-exact tests and the guest loader.
+
+## D-32: kprobe bpf programs on static probe sites — the dispatch interface the trampoline will feed (bpf Phase 2 Part B)
+
+**Design.** BPF_PROG_TYPE_KPROBE attaches through a dispatch
+interface (`bpf::kprobe`): a named site table (`declare_site` /
+`site_by_name`), tp-style attachment slots (one Arc'd prog per site,
+same INV-BPF-SLOTARC-1 discipline as the tracepoint slots), and fire
+entry points the probe producers call. The instruction-level kprobe
+machinery (int3 patching, full register files) is the dbg-active
+lane's deliverable and is not on origin/main — this port ships one
+STATIC probe site (`rux:uname`, declared at the uname(2) handler)
+whose fire hands the C-ABI integer arguments + the site pc into the
+pt_regs-shaped ctx blob; every other register word reads 0.
+
+**Advantage.** The verifier/interpreter gained NOTHING but a ctx-size
+table entry and an entry-state flag — the kprobe program type rides
+the exact engine Phase 1 proved, so a program verifies once and runs
+on tracepoint and kprobe fires alike. The fire path keeps the Phase-1
+cost model: one relaxed KP_ANY load per probe-site call when nothing
+is attached, allocation-free blob composition + run when attached
+(INV-BPF-NOALLOC-1 / per-CPU recursion guard preserved, separate
+guard from the tracepoint side so a nested tp/kprobe fire pair is a
+legal different-program nest on the frame-local interpreter stack).
+
+**Compatibility.** The ctx layout is the ARCH's struct pt_regs image
+verbatim (x86_64 168B with rdi/rsi/rdx/rcx/r8/r9 at their pt_regs
+offsets; riscv64 288B with a0..a7 @ 0x50; aarch64 320B with x0 @ 0) —
+programs written against the reference's PT_REGS_PARM1..6 macros read
+the right words. Attach is the reference shape modulo one documented
+constant: perf_event_open(attr.type = the kprobe flavor,
+attr.config1 = user pointer to the NUL-terminated site name — the
+reference's kprobe_func union field at offset 56) + SET_BPF +
+ENABLE. Unknown site → ENOENT (the reference's kprobe registration
+contract). Pinned by KPROBELOAD-PASS on x86_64+KVM: 50 uname(2)
+calls, counter delta exactly 50, last captured arg0 a loader buffer;
+plus the in-kernel matrix (layout pins, ctx-extent scoping, parity
+capture exact, ret-probe blob contract).
+
+**Known cost.** Static sites see args + pc only until the trampoline
+lands (fail-visible zeros for the rest of the register file, never
+garbage); sites are compile-time declared, not dynamic symbols.
+Integration point (documented in bpf/kprobe.rs): when the kprobe lane
+lands, its registration calls declare_site per dynamic probe and its
+trampoline fires through this module — attach, verify, interpreter
+and slots are already its consumers.
+
+## D-33: kprobes on breakpoint-step-rearm — in-place single-step instead of out-of-line displaced instructions (dbg-active lane)
+
+**Design.** The reference's kprobes patch int3 over the probed instruction and
+execute the displaced instruction OUT-OF-LINE in a per-probe single-step
+buffer — a copy that requires an x86 length decoder and a relocation
+classifier, because the copied instruction must run at a different address.
+Rux patches the same breakpoint (length-matched: c.ebreak for 2-byte
+compressed riscv prologues, ebreak/int3 otherwise) through a fixmap text-poke
+alias, and STEPS THE ORIGINAL INSTRUCTION IN PLACE: the hit handler records
+the event (arguments straight out of PtRegs), restores the original bytes,
+rewinds the pc, sets TF (x86) — or simulates the prologue-class instruction
+inside the trap (riscv, which has no supervisor single-step) — and the step
+trap re-arms the breakpoint. riscv retprobes additionally step forward to the
+prologue's `sd ra` and intercept the SAVE (an entry-time ra-register rewrite
+would be overwritten by the prologue's own store — found live by the
+in-kernel suite); x86 retprobes rewrite the caller return slot at [regs.sp],
+which nothing else touches.
+
+**Advantage.** No length decoder, no relocation classifier, no per-probe
+trampoline page, and the stepped instruction executes at its true address
+(RIP-relative first instructions are probed correctly). Disarmed cost at
+call sites is exactly zero: no probe means no patched byte — the only
+permanent code is the dispatch call at the top of the kernel-mode
+int3/#DB/ebreak handlers. Install cost ~10-20us (fixmap map/alias/unmap +
+kallsyms resolve); a probed call costs ~14.2us under KVM (two trap
+round-trips; KVM intercepts int3/#DB as VM exits — the dominant term,
+measured BENCH_ARMED 14224 ns/call over 5000 calls vs the unprobed loop
+floor ~1.4 ns/call; bare-metal projection ~2-4us), the price of a
+no-mcount Rust kernel running an instruction-level tracer.
+
+**Compatibility.** The user-visible contract is the reference's:
+`kprobe_events` accepts the documented grammar (p:/r:/-:, SYMBOL+0xHEX
+offsets, `[NAME=]%REG|argN|$retval|$stackN[:type]` with the arch's own
+register spellings), events appear in available_events + the events tree
+(enable/id/format/filter) and record into the SAME ring/format as the
+static tracepoints; kprobes/{list,blacklist} under debugfs. Pinned by the
+in-kernel suite (parser forms, lifecycle, hit + arg capture + re-arm,
+kretprobe relay, green on x86_64+KVM and riscv64 TCG) and the guest drill
+DRILL-B: kretprobe on dbg_bug_driver + kprobe on dbg_bug_copy localized
+the planted length corruption (driver saw 0x40, callee saw 0x4000) with
+zero kernel changes.
+
+**Known cost.** A fault INSIDE the stepped prologue instruction runs the
+fault handler with TF inherited — the premature re-arm leaves the probe
+byte un-re-armed for that address (repaired by the next dispatch sweep);
+prologue instructions fault only on kernel-stack exhaustion, which is fatal
+anyway. Probe slots are retired, never reused (bounded 128; stale traps
+step through transparently). Two text pokes per traced call (restore +
+re-arm) — serialized under an irqsave POKE_LOCK via a fixmap alias, no
+global TLB flush (noflush map + INVLPG; the alias VA is only dereferenced
+by the poking CPU). Guard: the in-kernel kprobe_active suite group + the
+debug-profile bench (`bench N` on /sys/kernel/debug/ruxdbg/bugdrill).
+
+## D-34: ftrace function tracer by batch breakpoint patching at tracer-enable (no mcount)
+
+**Design.** The reference instruments every function at compile time
+(`-pg`/mcount sites, patched NOP at boot, filtered at runtime). Rux has no
+mcount: `current_tracer = function` patches the breakpoint over the FILTERED
+symbol set at tracer-enable time (set_ftrace_filter globs resolve against
+the kallsyms-backed table), and each hit records `func <- caller` (the
+caller read off the return address — the same value mcount sees) into the
+standard ring as a pseudo-event. function_graph rides the same
+breakpoint-step-rearm engine plus the kretprobe instance stack: entry pushes
+(timestamp, depth) and rewrites the return; the return computes the duration
+and emits the closing record.
+
+**Advantage.** The full ftrace surface (available_filter_functions,
+set_ftrace_filter/set_ftrace_notrace globs, current_tracer =
+function/function_graph, the graph tree output) with no compiler flag and
+no per-call-site NOP real estate; the filter is enforced by WHERE breakpoints
+are planted, so an unfiltered system pays nothing at boot. Leaf functions
+render as `func() {` + `} dur` pairs (documented divergence — the ring
+cannot rewrite the already-emitted entry line the way the reference's
+in-place duration patch does).
+
+**Compatibility.** current_tracer accepts nop/function/function_graph
+(EINVAL otherwise, `nop\n` when the layer is compiled out); the trace file
+renders the reference's shapes (standard columns with `func <- caller`;
+` CPU) DURATION | func() {` / `} dur us` graph lines; the function_graph
+header legend). Pinned by the in-kernel suite (filter + record + nop
+cleanup; graph entry/exit pairs with nonzero duration, green on x86_64
+and riscv64).
+
+**Known cost.** Patching is O(filtered symbols) at tracer-enable (a
+batch of text pokes, milliseconds); per-hit cost is the D-33 breakpoint
+cost (~14us KVM) — an order of magnitude over the reference's ~static-call
+price, the honest no-mcount trade. Per-task graph/kretprobe instances are
+bounded 6 deep; deeper nesting degrades to entry-only capture with the
+return address untouched. Guard: the in-kernel kprobe_active suite group.
+
+## D-35: Cross-NMI hard-lockup watchdog — ICR delivery-mode-NMI IPIs instead of PMU-counter PMIs (nmi-watch lane, debug-alignment GAP 1)
+
+**Design.** The reference arms a per-CPU perf counter at watchdog_thresh/2;
+its overflow raises a PMI delivered as NMI through LVT PERFCNT, and the
+NMI handler on the SAME CPU compares serviced-interrupt progress across
+consecutive samples (kernel/watchdog.c + kernel/events/watchdog.c). Rux
+has no PMU wiring (crate::perf is software-tick based; guest PMU emulation
+is hypervisor-flag dependent), so the NMI source is the LAPIC ICR
+delivery-mode-NMI IPI (apic::send_nmi, delivery mode 100b, vector 2 —
+KVM delivers it to the guest IDT NMI gate; smoke-tested first:
+`NMI-SMOKE: DELIVERED` on both the self-IPI and the cross-CPU path,
+run/nmi-smoke.log). The watchdog is therefore CROSS-CPU: every CPU hosts
+a pinned nmiwd/N sender (the reference watchdog/N shape) that wakes every
+watchdog_thresh/2 and NMIs every other started CPU; each CPU's vector-2
+handler (stub_nmi, trap.S) snapshots its serviced-tick count, and two
+consecutive NMIs with a frozen count equal the reference's
+is_hardlockup predicate.
+
+**Advantage.** The one property the tree lacked is now real: a
+non-maskable interrupt is the ONLY in-guest witness of a CPU spinning
+with IRQs off — the OH boot wedge class where the REMOTE-BT IRQ_WORK
+IPI always ended TIMEOUT with zero evidence. The splat prints the
+interrupted context's FULL register set + symbolized kernel chain from
+NMI context, rate-limited once per episode, with the interrupted task
+named — the exact evidence REMOTE-BT could never produce. Measured
+acceptance drill (x86_64 KVM q35 SMP2, hardlockup=1): soft lockup at
+10 s with REMOTE-BT TIMEOUT, then `BUG: hard lockup - CPU#1 stuck for
+15s!` with EFLAGS 0x46 (IF=0), RIP inside
+rux::debug::hardlockup::drill_hog_fn, full GPR rows and the
+interrupted-context chain; exactly one splat across the 90 s wedge; the
+wedge released and the boot continued clean.
+
+**Compatibility evidence.** /proc/sys/kernel/nmi_watchdog carries the
+reference name/semantics (0/1, default on = the reference default;
+coupled to watchdog + watchdog_thresh live). Delivery smoke + IF=0
+drill + masked-timer negative control (softlockupdrill=1: occasional
+re-armed ticks count as servicing progress — the detector correctly
+stays silent) on KVM; triple-arch builds green (the module is x86_64
+only); no new panic/OOM classes across the drill boots.
+
+**Known cost (honest gap).** No local NMI source exists, so coverage
+is "as long as one CPU keeps servicing its timers": a machine whose
+EVERY CPU wedges simultaneously, or a single-CPU machine, has no NMI
+sender left — the reference's local PMU would still fire there. The
+sender sleeps at most 1.8 s (census-safe) with a per-target rate gate
+of one NMI per target per watchdog_thresh/2: at the default 10 s
+threshold that is 0.2 NMIs/s per target — negligible against the
+perf-gate IRQ/IPI bands, and each handler body is ~a dozen relaxed
+atomic accesses. Guard: nmi_diag=1 census (per-pass NMI receive/streak
+counters), the rux:hardlockup tracepoint, and the two drills
+(hardlockup=1, softlockupdrill=1) as standing boot-time proofs.
+
+## D-36: No architectural NMI on riscv64/aarch64 — the hard-lockup gap is documented, not faked (nmi-watch lane)
+
+**Design.** riscv64 (SBI/PLIC machine) and aarch64 (GICv3) have no
+architectural NMI class Rux could arm: there is no delivery mode that
+ignores the interrupt-enable state, and no PMU-overflow-as-NMI wiring
+exists on this tree for either port. The NMI hard-lockup detector is
+therefore compiled ONLY for x86_64 (#[cfg(feature = "x86_64")]);
+/proc/sys/kernel/nmi_watchdog reads 0 on those arches and writes are
+accepted but inert. The soft-lockup and hung-task detectors remain the
+watchdogs there — unchanged from before this lane.
+
+**Advantage.** Honesty over theater: the obvious "cheap" substitutes
+(a per-CPU timer at thresh/2 that checks the same timestamps, or an SMI
+class shim) are NOT non-maskable — on the exact wedge class they exist
+to catch (IF=0 spins) they never fire, so they would ship a detector
+that is silent precisely when it matters, dressed up with a reference
+shaped name. The divergence is stated instead: on riscv64/aarch64 an
+IF=0 wedge is still invisible to every in-guest observer (REMOTE-BT
+timeout is then the evidence, as it has been).
+
+**Compatibility evidence.** No user-visible interface changed on those
+arches (nmi_watchdog reads 0; watchdog/watchdog_thresh/hung_task_*
+keep their existing behavior); PLATFORM=aarch64 make build rc=0 and
+the riscv64 default build + suite are part of this lane's gates.
+
+**Known cost.** The hard-lockup detection gap on riscv64/aarch64
+remains open until an NMI-class source exists (RISC-V: the RNMI
+extension is not implemented in QEMU virt; aarch64: no nIRQ/FIQ
+non-maskable wiring). Revisit when the platforms grow one; the
+detector's capture side (full PtRegs from an interrupt frame) is
+arch-generic-ready via the same REMOTE-BT extension.
+
+---
+
+## D-37: SMP trampoline consume-ack (callin at the trampoline itself)
+
+**Design.** The AP bring-up's shared scratch (TRAMP_CPU/TRAMP_STACK/
+TRAMP_GSBASE/TRAMP_ENTRY at phys 0x8000, poked per AP by the BSP) is
+guarded by a consume receipt: the trampoline stores `TRAMP_ACK = cpu`
+after loading all four words and before jumping, and the BSP clears the
+receipt, then polls `TRAMP_ACK == cpu` before advancing to the next
+bring-up iteration (`x86-smp-bringup.md`). The reference's discipline —
+poke, boot, wait for the AP's callin bit, only then proceed (timeout
+marks the CPU failed) — is the same handshake; the divergence is WHERE
+the check-in happens: ours is a u32 stored by the trampoline itself at
+the earliest possible point (all loads already executed), the
+reference's callin bit is set later, from C after per-CPU init. With a
+stalled vCPU mid-trampoline under host load, the reference's timeout
+path can advance the BSP while the AP is still reading the scratch (a
+torn poke = identity from one iteration, stack from another); ours
+cannot — the scratch has exactly one producer at a time and consumers
+that finish before the next producer starts (INV-ARCH-SMP-TRAMP-ACK).
+
+**Advantage / evidence.** The torn handoff was reproduced and is now
+the motivating scene: an AP believing cpu=5 executed permanently on
+boot-stack slot 3 (oh5 panic: idle oops at rip=0 with the stack window
+carrying torn pointers — high half `0x01ffffff` over kernel-pointer
+`0xffffffff` — and raw instruction bytes; CPUs 2/3/5 resident in slots
+0/1/3). Post-fix entry forensics (`smp: ap_entry cpu=N bootslot=N`,
+one line per AP) shows 7/7 consistent; verification boots under load
+tracked in the OH campaign.
+
+**Compatibility.** No external interface touched. The data block grows
+one u32 (0x0E78, previously unused; TRAMP_SIZE 0x0F00 unchanged); the
+blob layout is private to this kernel's BSP/AP pair. Dual-arch DEBUG
+builds green (x86_64 + riscv64; the .S and smp.rs are x86-only, the
+arch-floor read twin sits beside tramp_write).
+
+**Known cost.** The BSP's per-iteration path gains one bounded
+ack-poll (sentinel 0; loop starts at cpu 1) — the same budget class as
+the existing `started` poll it precedes. A ghost duplicate start (two
+APs consuming the same iteration's words after the ack was satisfied)
+remains print-only (`AP-REENTRY`), recorded in the bring-up doc's
+divergence list — never observed.
+
+**Guard.** The per-AP entry forensics line is the standing gate: any
+future boot with `bootslot != cpu` (or `bootslot=-`) at ap_entry is a
+regression of this invariant, independent of whether a panic follows.
+
+
+## D-38: Single-source CPU current-task identity on x86_64 (the arch identity slot retired)
+
+**Motivation.** The P0 silent-child-hang family (resume-hunt conviction,
+origin/main 96dbf9936): the CPU current-task identity lived in TWO
+storages on x86_64 — the arch slot `PER_CPU[cpu].current_task` (read by
+`get_thread_id()`/`current()` and therefore by every userspace identity
+derivation: fdtable, pid, ppid, exec charging) and the sched-layer slot
+`PerCpuState.current` (read by the scheduler's bookkeeping, the heal
+scans, and the pick/switch machinery). The heal/repair writers updated
+only the sched slot; every identity consumer read the arch slot; the two
+desynced and the CPU executed the idle loop under a dead worker's
+identity (`arch_pid=309 sched_pid=0 rsp0_pid=0` — the CURRENT-LIE
+capture shape) while the scheduler believed the worker still ran: the
+repick fast path skipped the context switch forever, the linked worker
+was never resumed, the bench parent waited forever. resume-hunt paired
+all writers (`publish_cpu_identity` writes both slots) — 0/10 boots
+post-fix — but the STRUCTURE stayed: two storages, two writer families,
+one pairing discipline that any future unpaired writer silently breaks.
+riscv64/aarch64 never had the dual slot: their identity is the tp
+register (single hardware source, written by the switch asm).
+
+**Divergence.** Single-source: the sched-layer slot
+(`PerCpuState.current`, the `sched::edges::PER_CPU` static under
+INV-SCE-10) is THE identity on x86_64. The arch slot storage is RETIRED
+(the `PerCpu.current_task` field becomes reserved padding at offset
+0x18 — the layout is asm-pinned: trap.S hardcodes `PC_MAGIC_HI = 0x34`,
+`PC_TSS_RSP0 = 0x08`, `PC_SYSCALL_SCRATCH = 0x10`, and none of the
+asm-visible offsets shift). Every former arch-slot reader is re-pointed
+to the single storage through the same accessor names
+(`arch::x86_64::smp::current_task_ptr{,_of}()` /
+`arch::x86_64::cpu::get_thread_id{,_of}()` keep their signatures — their
+bodies become derived reads of `cpu_state(cpu).current`). Every former
+arch-slot setter is DELETED
+(`arch::smp::set_current_task_ptr{,_at}()` /
+`arch::x86_64::cpu::set_thread_id()` on x86_64 — the riscv64/aarch64
+twins are the tp-register writes and stay). The invariant replaces the
+dual-writer pairing discipline: there is no second storage left to pair.
+
+**Consumer map (the audit this change is built on).** Readers of the
+arch slot, classified:
+
+- Identity derivations (re-pointed, call sites unchanged):
+  `sched::edges::current_task_mut()` -> `sched::current()` ->
+  `process::{current_task,current_pid,current_pgid}`,
+  `sched::{get_current_pid,get_current_ppid}`,
+  `arch::current_task_pt_regs` (fork/exec frame derivation), the
+  softirq tick diagnostics, the sched-internal identity reads
+  (`__schedule` prev derivation, wakewatch, taskdump). All flow through
+  the re-pointed accessors.
+- Cross-CPU diagnostics (re-pointed): `wakewatch` per-CPU identity,
+  the childhang CHBRACKET census (`signal.rs`), the resume-hunt
+  CURRENT-LIE probe (`syscall/dispatch.rs` — its arch-slot leg and
+  sched-slot leg merge into one; the probe survives as the
+  slot-vs-rsp0-stack-owner check, which is still a REAL check: rsp0
+  names the stack the switch path installed, written only by
+  `x86_update_rsp0`).
+- Trap-entry mechanics (re-pointed): the SCRIBBLE2-GUARD
+  foreign-frame check in `trap_handler` (frame-inside-current-task's-
+  stack validation) and the scribble forensics SLOTS dump.
+- True asm-mechanical consumers: NONE. The `__switch_to` asm restores
+  registers from `next->thread` through the register argument
+  (rdi/rsi -> rbx/r12) and never reads the per-CPU identity slot;
+  `x86_update_rsp0` reads `task->kernel_stack` directly. TSS.rsp0 is a
+  per-task STACK pointer, not an identity slot — its chain (the
+  OH-hunter forensics territory) is untouched, semantics identical.
+- The R55/R65/R56d tp-vs-slot guards in `__schedule`: structurally
+  DEGENERATE on x86_64 after this change (the "hardware truth" read
+  and the slot are the same storage; the mismatch branch is
+  unreachable) — kept and LIVE only for the tp-register arches
+  (riscv64/aarch64), where tp is a genuinely independent source; the
+  x86_64 build compiles them out.
+
+Writers of the arch slot, classified:
+
+- `__schedule` pick publish (sched.rs:4879/4888): the sched-slot write
+  IS the identity publish; the paired arch write is deleted.
+- `x86_switch_publish` (mid-switch): the arch store deleted; the
+  affirm gate, resume-arm, SCRIBBLE2 guard and diagnostics unchanged.
+- `x86_switch_abort`: the arch repair store deleted;
+  `republish_current_after_abort` (GRQ-held) is THE repair of the
+  single slot.
+- `publish_cpu_identity` (the five heal writers — idle_heal_own_slot,
+  R56d, R56c, steal, abort-repub tags): now writes the single slot +
+  writer tags; heals take effect on identity consumers immediately
+  (before this, an identity consumer could keep reading the stale arch
+  slot until the next switch).
+- Boot paths: `sched::init` BSP publish (pcpu.current = idle_ptr),
+  `sched::init_secondary`, and the AP bring-up publish (arch side,
+  before the first AP tick can fire) — all write the sched slot;
+  order fixed so the slot write precedes the first identity read.
+
+**Invariant (replaces the resume-hunt pairing invariant).**
+INV-SCE-11 (rewritten in sched/unsafe.rs): x86_64 CPU identity has ONE
+storage — `PerCpuState.current`. Sanctioned writers: the `__schedule`
+pick (GRQ-held), `republish_current_after_abort`, the heal writers via
+`publish_cpu_identity`, and the boot/bring-up idle publishes. The
+`arch::x86_64::smp::current_task_ptr*` accessors are derived reads of
+that storage. The desync class is unrepresentable: there is no second
+storage whose writer could be forgotten. Timing is unchanged from the
+resume-hunt shape: identity flips at pick time (the pick publish wrote
+both slots at pick time on mainline already), the switch window runs
+IRQs-off under the GRQ, cross-CPU slot scans accept mid-flight values
+(INV-SCE-10 read side).
+
+**Advantage / evidence.** The resume-hunt instruments re-run on the
+convicting workload (lat_syscall write on the lmbench image, the
+sink-write/fork family that produced 4/6 CURRENT-LIE boots pre-fix):
+CURRENT-LIE structurally cannot fire on the arch-vs-sched legs (one
+storage), and the wedge boots report 0 CURRENT-LIE / 0 hangs /
+0 W-EBADF-ROFLAGS (the fd-face of the same desync) across the N-boot
+campaign — numbers in docs/architecture/safety-and-performance.md
+(the dual-slot class closure entry) and this lane's run/ logs.
+
+**Compatibility.** No external interface touched. The internal
+`get_thread_id()` family keeps its signatures (interface parity with
+the riscv64::cpu module is preserved). One extra pointer-load indirection
+is possible in the accessor (PER_CPU GS-read replaced by the sched
+PER_CPU static read); both are one relaxed load from pinned .bss — no
+measurable delta expected on the syscost/pbench tiers, which this
+change gates on.
+
+**Known cost.** The trap-entry SCRIBBLE2-GUARD now reads the sched
+slot (same cost class: one load from pinned .bss). The retired slot's
+8 bytes stay as padding (asm layout pinned). The R55/R65/R56d
+tp-truth guards are compile-time dead on x86_64 — their protective
+role against a lying slot transfers to the CURRENT-LIE slot-vs-rsp0
+probe (independent storage, different writer), which remains armed.
+
+**Guard.** The CURRENT-LIE probe (syscall entry, budget-gated) is the
+standing gate: any firing on a quiet or wedge boot after this change
+is a REAL divergence between the sched slot and the rsp0 stack owner
+(the switch chain itself), not a bookkeeping artifact — it blocks the
+merge until explained.
+
+**Update 2026-12-06 (0a4edb48d, 62fd124da): the single storage moved
+into the per-CPU area.** The single-storage rule above is unchanged;
+its location is not. Reading the sched-layer static took two
+instructions (`mov %gs:0` for the CPU number, then the indexed load),
+and in preemptible context the task could move to another CPU between
+them and read the old CPU's `current` (evidence and numbers: the
+per-CPU access atomicity round in docs/architecture/safety-and-performance.md).
+The slot (`PerCpuState { current, idle, stop }`) now lives in the
+per-CPU area the GS base points at (`PerCpu::sched`, +0x48) and the
+executing CPU reads its `current` with one `mov %gs:0x48` — the
+reference's `this_cpu_read_stable(pcpu_hot.current_task)` shape. The
+former arch-slot bytes at +0x18 hold the preempt count (the reference
+keeps it in the same per-CPU structure), reached with one
+`%gs:`-relative instruction as well (INV-ARCH-SMP-27/28). Other CPUs
+and the bring-up path index the same storage by CPU number
+(`arch::x86_64::smp::per_cpu_slot(cpu)`); the accessor names and the
+writer list of the invariant are unchanged. With this, D-38 no longer
+describes a divergence from the reference in shape — only in naming:
+the reference keeps separate per-CPU variables, Rux keeps one slot
+struct — and the "Compatibility" paragraph's extra indirection is gone
+(the read is one load again).

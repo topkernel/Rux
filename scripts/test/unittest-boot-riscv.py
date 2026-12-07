@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """Run the in-kernel unit-test boot and watch for pass/fail/timeout."""
 import os, subprocess, sys, time, select
 

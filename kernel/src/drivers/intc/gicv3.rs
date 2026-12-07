@@ -24,6 +24,7 @@
 //!
 //! All GIC regions are low MMIO below RAM base and are accessed through
 //! the kernel-half MMIO alias (`mmio_alias`) — never raw phys VAs.
+#![forbid(unsafe_code)]
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -104,7 +105,6 @@ mod gicd_ctlr_bits {
     // redistributor (GICR_ISPENDINGR0 bit 27 latched) without ever
     // reaching the CPU interface. Group-1 forwarding is bit 1.
     pub const ENABLE_G1: u32 = 1 << 1;    // Group-1 (NS) forwarding
-    pub const ENABLE_G0: u32 = 1 << 0;    // Group-0 forwarding (unused)
 }
 
 // ==================== GICR register offsets ====================
@@ -114,7 +114,6 @@ mod gicd_ctlr_bits {
 
 mod gicr {
     // RD_base
-    pub const CTLR: usize = 0x0000;       // RWP = bit 3
     pub const TYPER: usize = 0x0008;      // 64-bit: aff [63:32], Last bit 4
     pub const WAKER: usize = 0x0014;      // ProcessorSleep bit1 ChildrenAsleep bit2
 
@@ -126,7 +125,6 @@ mod gicr {
 }
 
 mod gicr_ctlr_bits {
-    pub const RWP: u32 = 1 << 3;
 }
 
 mod gicr_waker_bits {
@@ -153,25 +151,31 @@ fn default_priority_for(intid: u32) -> u32 {
 }
 
 // ==================== MMIO accessors ====================
+//
+// Round-5: the raw volatile words route through safety::mmio::MmioRegion
+// (INV-MMIO-1: the GIC distributor/redistributor register files are
+// mapped at the fixed aliases this module computes — see the module
+// doc; every access below is a single word inside that mapping).
 
+/// Access one u32 register by alias address (INV-MMIO-1/2/3).
 #[inline]
-unsafe fn reg_read32(addr: usize) -> u32 {
-    unsafe { core::ptr::read_volatile(addr as *const u32) }
+fn reg_read32(addr: usize) -> u32 {
+    crate::safety::mmio::MmioRegion::new(addr, 4).read_u32(0)
 }
 
 #[inline]
-unsafe fn reg_write32(addr: usize, v: u32) {
-    unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+fn reg_write32(addr: usize, v: u32) {
+    crate::safety::mmio::MmioRegion::new(addr, 4).write_u32(0, v)
 }
 
 #[inline]
-unsafe fn reg_read64(addr: usize) -> u64 {
-    unsafe { core::ptr::read_volatile(addr as *const u64) }
+fn reg_read64(addr: usize) -> u64 {
+    crate::safety::mmio::MmioRegion::new(addr, 8).read_u64(0)
 }
 
 #[inline]
-unsafe fn reg_write64(addr: usize, v: u64) {
-    unsafe { core::ptr::write_volatile(addr as *mut u64, v) }
+fn reg_write64(addr: usize, v: u64) {
+    crate::safety::mmio::MmioRegion::new(addr, 8).write_u64(0, v)
 }
 
 /// Wait for a RWP-style busy bit to clear (bounded; the emulated GIC
@@ -179,57 +183,13 @@ unsafe fn reg_write64(addr: usize, v: u64) {
 fn wait_not_set(addr: usize, bit: u32) {
     for _ in 0..1_000_000 {
         // SAFETY: diagnostic poll of a GIC register previously written.
-        if unsafe { reg_read32(addr) } & bit == 0 {
+        if  reg_read32(addr)  & bit == 0 {
             return;
         }
         core::hint::spin_loop();
     }
 }
 
-// ==================== ICC_* system registers ====================
-
-/// Read ICC_IAR1_EL1 — acknowledge the highest-priority pending
-/// Group-1 interrupt (priority drop). Returns the INTID.
-#[inline]
-pub fn iar1_read() -> u32 {
-    let v: u64;
-    // SAFETY: ICC_IAR1_EL1 read is the GIC acknowledge; side effect is
-    // the priority drop for the returned INTID.
-    unsafe { asm!("mrs {}, icc_iar1_el1", out(reg) v, options(nomem, nostack)) };
-    v as u32 & 0xFF_FFFF
-}
-
-/// Write ICC_EOIR1_EL1 — end of interrupt (priority drop completion +
-/// deactivation; ICC_CTLR_EL1.EOImode stays 0 = single-write EOI).
-#[inline]
-pub fn eoir1_write(intid: u32) {
-    // SAFETY: EOIR1 write deactivates the previously acknowledged INTID.
-    unsafe {
-        asm!("msr icc_eoir1_el1, {}",
-             in(reg) intid as u64, options(nomem, nostack))
-    };
-}
-
-/// Generate an SGI (ICC_SGI1R_EL1) to the target list.
-///
-/// GICv3 field layout (unlike the GICv2 GICD_SGIR encoding this driver
-/// originally used): INTID [27:24], TargetList [15:0], Aff1 [23:16],
-/// IRM [40], Aff2 [39:32], Aff3 [55:48]. QEMU virt keeps every cpu in
-/// one cluster (Aff1/2/3 = 0), so a TargetList bit for Aff0 selects the
-/// cpu. The old (1<<aff0)<<8 | intid encoding put the target bit at
-/// [15:8]+n and the INTID at [3:0]; the emulated GIC decoded a
-/// TargetList of 0x100 (no cpu has Aff0=8) and silently dropped the SGI
-/// — the IPI facility never fired.
-#[inline]
-pub fn send_sgi(target_aff0: u8, intid: u32) {
-    let sgi = (((intid as u64) & 0xF) << 24) | (1u64 << (target_aff0 & 0xF));
-    // SAFETY: SGI1R write raises the SGI on the target core(s).
-    unsafe {
-        asm!("dsb st",
-             "msr icc_sgi1r_el1, {}",
-             in(reg) sgi, options(nomem, nostack))
-    };
-}
 
 // ==================== Distributor ====================
 
@@ -242,12 +202,12 @@ static DIST_INTID_LIMIT: AtomicU32 = AtomicU32::new(0);
 const DOMAIN_SIZE: u32 = crate::config::PLIC_MAX_INTERRUPTS as u32;
 
 fn dist_init() {
-    let typer = unsafe { reg_read32(GICD_BASE + gicd::TYPER) };
+    let typer =  reg_read32(GICD_BASE + gicd::TYPER) ;
     let lines = ((typer & 0x1F) as u32 + 1) * 32;
     DIST_INTID_LIMIT.store(lines, Ordering::Release);
 
     // 1. Disable the distributor while reconfiguring.
-    unsafe { reg_write32(GICD_BASE + gicd::CTLR, 0) };
+     reg_write32(GICD_BASE + gicd::CTLR, 0) ;
     wait_not_set(GICD_BASE + gicd::CTLR, gicd_ctlr_bits::RWP);
 
     // 2. Configure every SPI: priority + routing per INTID, then
@@ -273,28 +233,28 @@ fn dist_init() {
         // offset word_id itself. The original +4*word_id spread wrote
         // each word 4x too far out (INTID 32's priorities landed in
         // INTID 128's slots), leaving every SPI at its reset priority.
-        unsafe { reg_write32(GICD_BASE + gicd::IPRIORITYR + word_id as usize, word) };
+         reg_write32(GICD_BASE + gicd::IPRIORITYR + word_id as usize, word) ;
     }
     for intid in 32..limit {
-        unsafe {
+        
             reg_write64(
                 GICD_BASE + gicd::IROUTER + 8 * (intid as usize - 32),
                 boot_mpidr,
             );
-        }
+        
     }
     for n in 1..(limit as usize + 31) / 32 {
-        unsafe {
+        
             reg_write32(GICD_BASE + gicd::IGROUPR + 4 * n, 0xFFFF_FFFF);
             reg_write32(GICD_BASE + gicd::ICENABLER + 4 * n, 0xFFFF_FFFF);
-        }
+        
     }
 
     // 3. Enable: Group-1 forwarding (bit 1 — see gicd_ctlr_bits; ARE is
     //    RAO/WI on this machine and needs no write).
-    unsafe {
+    
         reg_write32(GICD_BASE + gicd::CTLR, gicd_ctlr_bits::ENABLE_G1)
-    };
+    ;
     wait_not_set(GICD_BASE + gicd::CTLR, gicd_ctlr_bits::RWP);
 }
 
@@ -306,7 +266,7 @@ static RD_BASE_PER_CPU: [AtomicU64; crate::config::MAX_CPUS] =
 
 /// Locate this CPU's RD_base frame by matching GICR_TYPER.AffinityValue
 /// against MPIDR. Frames walk 2*64KB apart until the Last marker.
-fn find_my_rd_base() -> Option<usize> {
+pub(crate) fn find_my_rd_base() -> Option<usize> {
     let cpu = crate::arch::cpu_id() as usize;
     if cpu < crate::config::MAX_CPUS {
         let cached = RD_BASE_PER_CPU[cpu].load(Ordering::Acquire);
@@ -323,7 +283,7 @@ fn find_my_rd_base() -> Option<usize> {
 
     let mut frame = GICR_FRAMES;
     for _ in 0..GICR_MAX_FRAMES {
-        let typer = unsafe { reg_read64(frame + gicr::TYPER) };
+        let typer =  reg_read64(frame + gicr::TYPER) ;
         let aff = (typer >> 32) as u64 & 0xFFFF_FFFF;
         if aff == my_aff {
             if cpu < crate::config::MAX_CPUS {
@@ -343,14 +303,14 @@ fn find_my_rd_base() -> Option<usize> {
 /// Configure this CPU's redistributor SGI/PPI bank: all INTID 0-31
 /// Group 1, priorities set, everything but the IPI SGI + timer PPI
 /// left disabled (enabled on demand by enable_ppi / request_irq).
-fn redist_configure_local(rd: usize) {
+pub(crate) fn redist_configure_local(rd: usize) {
     // Wake the frame if it slept (PSCI-off CPUs can re-enter sleep;
     // QEMU clears ProcessorSleep itself, the poll is for real HW).
     let waker = rd + gicr::WAKER;
-    if unsafe { reg_read32(waker) } & gicr_waker_bits::PROCESSOR_SLEEP != 0 {
-        unsafe { reg_write32(waker, 0) };
+    if  reg_read32(waker)  & gicr_waker_bits::PROCESSOR_SLEEP != 0 {
+         reg_write32(waker, 0) ;
         for _ in 0..1_000_000 {
-            if unsafe { reg_read32(waker) } & gicr_waker_bits::CHILDREN_ASLEEP == 0 {
+            if  reg_read32(waker)  & gicr_waker_bits::CHILDREN_ASLEEP == 0 {
                 break;
             }
             core::hint::spin_loop();
@@ -359,7 +319,7 @@ fn redist_configure_local(rd: usize) {
 
     // Group 1 for the whole SGI/PPI bank; keep SGIs + timer PPI enabled.
     // (IPRIORITYR packs four INTIDs per word — accumulate, see dist_init.)
-    unsafe {
+    
         reg_write32(rd + gicr::SGI_IGROUPR0, 0xFFFF_FFFF);
         reg_write32(rd + gicr::SGI_ICENABLER0, 0xFFFF_FFFF);
         for word_id in (0..32u32).step_by(4) {
@@ -375,35 +335,9 @@ fn redist_configure_local(rd: usize) {
         }
         enable0 |= 1 << TIMER_PPI_INTID; // arch timer
         reg_write32(rd + gicr::SGI_ISENABLER0, enable0);
-    }
+    
 }
 
-/// Enable the CPU interface system registers (ICC_*): SRE, PMR, group-1
-/// enable. Called per CPU from the boot path (trap::enable_external_interrupt
-/// / secondary_cpu_entry). Idempotent.
-pub fn enable_cpu_interface() {
-    // SAFETY: ICC_* system-register programming below is the standard
-    // GICv3 CPU-interface enable sequence for Group 1 at EL1.
-    unsafe {
-        // 1. System-register access (QEMU fixes SRE=1; set defensively).
-        let sre: u64;
-        asm!("mrs {}, icc_sre_el1", out(reg) sre, options(nomem, nostack));
-        if sre & 1 == 0 {
-            asm!("msr icc_sre_el1, {}", in(reg) 1u64, options(nomem, nostack));
-            asm!("isb", options(nomem, nostack));
-        }
-
-        // 2. Per-CPU redistributor: locate + configure SGI/PPI bank.
-        if let Some(rd) = find_my_rd_base() {
-            redist_configure_local(rd);
-        }
-
-        // 3. Unmask priorities and forward Group 1 to EL1.
-        asm!("msr icc_pmr_el1, {}", in(reg) 0xFFu64, options(nomem, nostack));
-        asm!("msr icc_igrpen1_el1, {}", in(reg) 1u64, options(nomem, nostack));
-        asm!("isb", options(nomem, nostack));
-    }
-}
 
 /// Enable a per-CPU interrupt (PPI/SGI INTID < 32) on THIS cpu's
 /// redistributor frame. Idempotent.
@@ -413,7 +347,7 @@ pub fn enable_ppi(intid: u32) {
     }
     if let Some(rd) = find_my_rd_base() {
         // SAFETY: set-alias write to this CPU's own frame.
-        unsafe { reg_write32(rd + gicr::SGI_ISENABLER0, 1 << intid) };
+         reg_write32(rd + gicr::SGI_ISENABLER0, 1 << intid) ;
     }
 }
 
@@ -424,16 +358,16 @@ fn gic_mask(data: &IrqData) {
     if intid < 32 {
         if let Some(rd) = find_my_rd_base() {
             // SAFETY: clear-alias write, own frame.
-            unsafe { reg_write32(rd + gicr::SGI_ICENABLER0, 1 << intid) };
+             reg_write32(rd + gicr::SGI_ICENABLER0, 1 << intid) ;
         }
     } else {
         // SAFETY: clear-alias write to the distributor.
-        unsafe {
+        
             reg_write32(
                 GICD_BASE + gicd::ICENABLER + 4 * (intid / 32) as usize,
                 1 << (intid % 32),
             )
-        };
+        ;
     }
 }
 
@@ -443,12 +377,12 @@ fn gic_unmask(data: &IrqData) {
         enable_ppi(intid);
     } else {
         // SAFETY: set-alias write to the distributor.
-        unsafe {
+        
             reg_write32(
                 GICD_BASE + gicd::ISENABLER + 4 * (intid / 32) as usize,
                 1 << (intid % 32),
             )
-        };
+        ;
     }
 }
 
@@ -544,4 +478,20 @@ pub fn init() {
     );
     crate::print_status("intc", "IRQ domain + chip registered", true);
 
+}
+
+pub fn iar1_read() -> u32 {
+    crate::drivers::edges::gicv3_iar1_read()
+}
+
+pub fn eoir1_write(intid: u32) {
+    crate::drivers::edges::gicv3_eoir1_write(intid)
+}
+
+pub fn send_sgi(target_aff0: u8, intid: u32) {
+    crate::drivers::edges::gicv3_send_sgi(target_aff0, intid)
+}
+
+pub fn enable_cpu_interface() {
+    crate::drivers::edges::gicv3_enable_cpu_interface()
 }

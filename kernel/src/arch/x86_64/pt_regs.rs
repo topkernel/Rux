@@ -78,6 +78,19 @@ pub const PT_REGS_SIZE: usize = 0xa8;
 // Static assertion: ensure PtRegs size is correct
 const _: () = assert!(core::mem::size_of::<PtRegs>() == PT_REGS_SIZE);
 
+/// Segment selectors a user frame carries (__USER_CS / __USER_DS in the GDT
+/// this port sets up).
+pub const USER_CS: u64 = 0x33;
+pub const USER_SS: u64 = 0x2b;
+
+/// Trap flag in rflags (the reference's X86_EFLAGS_TF): set for
+/// PTRACE_SINGLESTEP, the next instruction traps with #DB.
+pub const EFLAGS_TF: u64 = 1 << 8;
+
+/// Direction flag in rflags (the reference's X86_EFLAGS_DF): cleared when a
+/// tracer writes the register set, so string instructions still go forward.
+pub const EFLAGS_DF: u64 = 1 << 10;
+
 impl PtRegs {
     /// Create new empty PtRegs
     pub const fn new() -> Self {
@@ -104,8 +117,8 @@ impl PtRegs {
     /// Mark this frame as returning to user mode (CPL 3 segments).
     #[inline]
     pub fn mark_user_frame(&mut self) {
-        self.cs = 0x33; // __USER_CS
-        self.ss = 0x2b; // __USER_DS
+        self.cs = USER_CS;
+        self.ss = USER_SS;
     }
 
     /// Mark this frame as a kernel-mode frame (CPL 0 segments).
@@ -294,8 +307,14 @@ pub fn in_task() -> bool {
 // ==================== Offset constants (for assembly use) ====================
 
 /// Field offsets in PtRegs
+///
+/// pub(crate): the x86 suite's pt_regs pins (kernel/src/tests/pt_regs.rs)
+/// read these constants; the module went private in the Oct 7 arch
+/// convergence (f20b9aea8) and the Nov 19 test port (ee2c94a87) then
+/// broke the x86 test build (E0603) — the merge gates run the riscv
+/// suite, so x86 stayed silently red until this lane's gate run.
 #[allow(dead_code)]
-mod offsets {
+pub(crate) mod offsets {
     use super::*;
 
     pub const R15: usize = core::mem::offset_of!(PtRegs, r15);

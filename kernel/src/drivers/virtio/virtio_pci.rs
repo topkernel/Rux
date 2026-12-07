@@ -6,6 +6,7 @@
 //!
 //! Implements VirtIO device PCI transport (Modern VirtIO 1.0+)
 
+#![forbid(unsafe_code)]
 use crate::drivers::pci::{PCIConfig, vendor, virtio_device, BARType, PCIBAR};
 use crate::drivers::virtio::queue;
 use crate::drivers::virtio::offset;
@@ -30,29 +31,6 @@ pub enum VirtIOCapType {
     IsrCfg = 3,        // VIRTIO_PCI_CAP_ISR_CFG
     DeviceCfg = 4,       // VIRTIO_PCI_CAP_DEVICE_CFG
     PciCfg = 5,        // VIRTIO_PCI_CAP_PCI_CFG
-}
-
-/// VirtIO PCI Capability structure
-#[repr(C)]
-#[derive(Debug)]
-struct VirtioPCICap {
-    cap_vndr: u8,   // Generic PCI field: PCI_CAP_ID_VNDR
-    cap_next: u8,    // Generic PCI field: next ptr
-    cap_len: u8,     // Generic PCI field: capability length
-    cfg_type: u8,    // Identifies the structure (VirtIOCapType)
-    bar: u8,         // Where to find it
-    id: u8,          // Multiple capabilities of same type
-    padding: [u8; 2], // Pad to full dword
-    offset: u32,     // Offset within bar (little-endian)
-    length: u32,     // Length of structure in bytes (little-endian)
-}
-
-/// VirtIO PCI Notify Capability structure (extended)
-#[repr(C)]
-#[derive(Debug)]
-struct VirtioPCINotifyCap {
-    cap: VirtioPCICap,
-    notify_off_multiplier: u32,  // Queue notification offset multiplier
 }
 
 /// PCI Capability list pointer
@@ -336,8 +314,6 @@ impl VirtIOPCI {
         // would fight the firmware (and the old window overlaps the kernel
         // heap at phys 0x40000000). Keep the firmware values: BAR_ASSIGN_BASE
         // is only used for size probing fallback.
-        #[cfg(feature = "x86_64")]
-        const PCI_MMIO_BASE: u64 = 0xfd000000;
 
         // Use global static variable to track MMIO offset, avoiding address conflicts between devices
         use core::sync::atomic::{AtomicU64, Ordering};
@@ -968,9 +944,7 @@ impl VirtIOPCI {
         // Allocate three descriptors
         let virt_queue_opt: Option<queue::VirtQueue> = queue::VirtQueue::new(8u16,
             0,  // queue_index
-            self.notify_cfg_bar + offset::QUEUE_NOTIFY as u64,
-            self.common_cfg_bar + offset::INTERRUPT_STATUS as u64,
-            self.common_cfg_bar + offset::INTERRUPT_ACK as u64);
+            self.notify_cfg_bar + offset::QUEUE_NOTIFY as u64);
         let mut virt_queue = match virt_queue_opt {
             None => return Err("Failed to create VirtQueue"),
             Some(q) => q,
@@ -1105,9 +1079,7 @@ impl VirtIOPCI {
 
         let virt_queue_opt: Option<queue::VirtQueue> = queue::VirtQueue::new(8u16,
             0,
-            self.notify_cfg_bar + offset::QUEUE_NOTIFY as u64,
-            self.common_cfg_bar + offset::INTERRUPT_STATUS as u64,
-            self.common_cfg_bar + offset::INTERRUPT_ACK as u64);
+            self.notify_cfg_bar + offset::QUEUE_NOTIFY as u64);
         let mut virt_queue = match virt_queue_opt {
             None => return Err("Failed to create VirtQueue"),
             Some(q) => q,
@@ -1324,7 +1296,7 @@ fn read_block_once(
         let _nest = crate::drivers::virtio::VirtioLockNest::new();
 
         // Get configured VirtQueue (mutable reference)
-        let virt_queue = match crate::drivers::virtio::get_pci_device_queue_mut_at(slot) {
+        let virt_queue = match crate::drivers::virtio::get_pci_device_queue_mut_at(slot, &_guard) {
             Some(q) => q,
             None => {
                 // SAFETY: io_buf was allocated above and no chain was
@@ -1488,10 +1460,21 @@ fn read_block_once(
         // freed memory on the ROOT FS path. Late-drain the used-ring
         // index (R8-M2 discipline); a true timeout leaks the 64B block
         // instead of freeing in-flight DMA targets.
+        // The late drain waits for THIS chain's response byte. It used to
+        // take "used index != its expected value" for completed-late; an
+        // index still BEHIND the expected one satisfies that too, the
+        // normal state after a timeout with an earlier chain outstanding.
+        // The io_buf then went back to the pool while this chain still
+        // named it. Each retry of the request shared that io_buf, and so
+        // did the requests after it: the header's sector was rewritten
+        // while the stale chains waited at the device, and each wrote its
+        // request's data to the sector named at that moment (2026-12-07:
+        // with a test image's writes throttled, one buffer's content
+        // landed on five blocks at once — superblock, group descriptors,
+        // block bitmap and two more).
         let mut late = false;
         for _ in 0..2_000_000u64 {
-            let idx = queue::used_ring_idx(used_ring_ptr);
-            if idx != prev_expected {
+            if queue::resp_done(resp_ptr as *const u8) {
                 late = true;
                 break;
             }
@@ -1597,7 +1580,7 @@ fn write_block_once(
         let _nest = crate::drivers::virtio::VirtioLockNest::new();
 
         // Get configured VirtQueue (mutable reference)
-        let virt_queue = match crate::drivers::virtio::get_pci_device_queue_mut_at(slot) {
+        let virt_queue = match crate::drivers::virtio::get_pci_device_queue_mut_at(slot, &_guard) {
             Some(q) => q,
             None => break 'blk Err("No configured VirtQueue found"),
         };
@@ -1735,10 +1718,21 @@ fn write_block_once(
         // freed memory on the ROOT FS path. Late-drain the used-ring
         // index (R8-M2 discipline); a true timeout leaks the 64B block
         // instead of freeing in-flight DMA targets.
+        // The late drain waits for THIS chain's response byte. It used to
+        // take "used index != its expected value" for completed-late; an
+        // index still BEHIND the expected one satisfies that too, the
+        // normal state after a timeout with an earlier chain outstanding.
+        // The io_buf then went back to the pool while this chain still
+        // named it. Each retry of the request shared that io_buf, and so
+        // did the requests after it: the header's sector was rewritten
+        // while the stale chains waited at the device, and each wrote its
+        // request's data to the sector named at that moment (2026-12-07:
+        // with a test image's writes throttled, one buffer's content
+        // landed on five blocks at once — superblock, group descriptors,
+        // block bitmap and two more).
         let mut late = false;
         for _ in 0..2_000_000u64 {
-            let idx = queue::used_ring_idx(used_ring_ptr);
-            if idx != prev_expected {
+            if queue::resp_done(resp_ptr as *const u8) {
                 late = true;
                 break;
             }
@@ -1831,7 +1825,7 @@ fn flush_block_once(slot: usize) -> Result<usize, &'static str> {
         let _guard = crate::drivers::virtio::pci_blk_lock(slot);
         let _nest = crate::drivers::virtio::VirtioLockNest::new();
 
-        let virt_queue = match crate::drivers::virtio::get_pci_device_queue_mut_at(slot) {
+        let virt_queue = match crate::drivers::virtio::get_pci_device_queue_mut_at(slot, &_guard) {
             Some(q) => q,
             None => break 'blk Err("No configured VirtQueue found"),
         };
@@ -1935,10 +1929,21 @@ fn flush_block_once(slot: usize) -> Result<usize, &'static str> {
         // Same R21-N2 discipline as the RW paths: descriptors still
         // submitted, late-drain bounded; a true timeout leaks the 64B
         // block instead of freeing in-flight DMA targets.
+        // The late drain waits for THIS chain's response byte. It used to
+        // take "used index != its expected value" for completed-late; an
+        // index still BEHIND the expected one satisfies that too, the
+        // normal state after a timeout with an earlier chain outstanding.
+        // The io_buf then went back to the pool while this chain still
+        // named it. Each retry of the request shared that io_buf, and so
+        // did the requests after it: the header's sector was rewritten
+        // while the stale chains waited at the device, and each wrote its
+        // request's data to the sector named at that moment (2026-12-07:
+        // with a test image's writes throttled, one buffer's content
+        // landed on five blocks at once — superblock, group descriptors,
+        // block bitmap and two more).
         let mut late = false;
         for _ in 0..2_000_000u64 {
-            let idx = queue::used_ring_idx(used_ring_ptr);
-            if idx != prev_expected {
+            if queue::resp_done(resp_ptr as *const u8) {
                 late = true;
                 break;
             }

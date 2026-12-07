@@ -14,6 +14,7 @@
 //! - release_task: Reap zombie child resources (incl. exited group members)
 //! - do_wait / do_wait_nonblock / do_waitid: wait for child state change
 
+#![forbid(unsafe_code)]
 use crate::errno;
 use crate::process::task::{Pid, Task, TaskState};
 
@@ -45,27 +46,35 @@ const ROBUST_LIST_HEAD_SIZE: usize = 24;
 /// 24-byte layout.
 ///
 /// Contract: `task` is the exiting task (valid; its mm still lives).
-fn exit_robust_list(task: *mut Task) {
+fn exit_robust_list(t: &Task) {
     use crate::arch::uaccess_safe as ua;
 
-    // SAFETY: the caller (do_exit) passes the running task about to
-    // exit; the mm is dropped strictly after this runs.
-    let t = unsafe { &mut *task };
+    // The caller (do_exit) passes the running task about to exit; the
+    // mm is dropped strictly after this runs.
     let head = t.robust_list_head() as usize;
     if head == 0 || t.robust_list_len() != ROBUST_LIST_HEAD_SIZE {
         return; // not registered / legacy len — nothing to do
     }
-    #[cfg(feature = "dfx-futex-trace")]
-    {
-        use crate::dfx::taskdump::{taskdump_dec, taskdump_raw_line};
-        taskdump_raw_line(b"FTX ROBUST-EXIT pid=");
-        taskdump_dec(t.pid() as u64);
-        taskdump_raw_line(b" head=");
-        taskdump_dec(head as u64);
-        taskdump_raw_line(b"\n");
+    // childhang lane: every nonzero exit walk — paired with the
+    // SET-ROBUST print to catch heads nobody registered (budget 8).
+    static ERL_N: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    if ERL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        use crate::console::putchar_no_lock as erput;
+        let mut s = alloc::string::String::new();
+        use core::fmt::Write;
+        let _ = write!(
+            s,
+            "EXIT-ROBUST pid={} head={:#x}\n",
+            t.pid(),
+            head
+        );
+        for &c in s.as_bytes() {
+            erput(c);
+        }
     }
     let my_tid = t.pid();
-    let mm_id = crate::sync::futex::task_futex_mm_id(task);
+    let mm_id = crate::sync::futex::task_futex_mm_id(t);
 
     // futex_offset (signed long) at head+8: uaddr = entry + futex_offset.
     let futex_offset: i64 = match ua::read_user::<i64>(head + 8) {
@@ -168,24 +177,14 @@ fn exit_robust_list(task: *mut Task) {
 /// it, so the joiner's wait key matches).
 ///
 /// Contract: `task` is the exiting task; its mm still lives.
-fn exit_clear_child_tid(task: *mut Task) {
-    // SAFETY: the caller (do_exit) passes the exiting task; the mm is
-    // dropped strictly after this runs.
-    let t = unsafe { &mut *task };
+fn exit_clear_child_tid(t: &mut Task) {
+    // The caller (do_exit) passes the exiting task; the mm is dropped
+    // strictly after this runs.
     let tid_ptr = t.clear_child_tid();
     if tid_ptr.is_null() {
         return;
     }
-    let mm_id = crate::sync::futex::task_futex_mm_id(task);
-    #[cfg(feature = "dfx-futex-trace")]
-    {
-        use crate::dfx::taskdump::{taskdump_dec, taskdump_raw_line};
-        taskdump_raw_line(b"FTX CLEARTID-EXIT pid=");
-        taskdump_dec(t.pid() as u64);
-        taskdump_raw_line(b" u=");
-        taskdump_dec(tid_ptr as usize as u64);
-        taskdump_raw_line(b"\n");
-    }
+    let mm_id = crate::sync::futex::task_futex_mm_id(t);
 
     // Write 0 to the tid pointer in user memory (the typed
     // exception-table copy path).
@@ -212,168 +211,18 @@ fn exit_clear_child_tid(task: *mut Task) {
 
 /// Force SIGKILL every OTHER live member of the caller's thread group.
 /// Idempotent; the caller then waits via wait_for_thread_group_death.
-pub fn kill_other_threads(current: *mut Task) {
+pub fn kill_other_threads(current: &Task) {
     // Collect member pids under the ring lock; deliver outside it.
     let mut victims: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
     // current is a valid, running task; its ring is well-formed (the
     // walker's contract — it takes the ring lock itself).
-    // SAFETY: one consolidated deref of the caller's running task.
-    let cur = unsafe { &mut *current };
+    let cur = current;
     cur.for_each_group_member(|m| {
             let m_raw = m as *const Task as *mut Task;
-            if m_raw != current {
+            if m_raw as *const Task != current as *const Task {
                 let st = m.state();
                 if !st.is_dead() {
                     victims.push(m.pid());
-                }
-            }
-            // nanosleep-loss conviction (wwcensus-gated): every member's
-            // terminal anatomy at exit-group time — last pick phase,
-            // ownership qword, linkage, timed-sleep shadow, pending
-            // signals, and the saved kernel resume address (names the
-            // park site).
-            if crate::trace::EVENT_WWCENSUS.armed() && m_raw != current {
-                use crate::dfx::taskdump::putc_brief as putchar;
-                fn pd(mut v: u64) {
-                    use crate::dfx::taskdump::putc_brief as p;
-                    let mut buf = [0u8; 20];
-                    let mut n = 0;
-                    if v == 0 { p(b'0'); return; }
-                    while v > 0 && n < buf.len() {
-                        buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1;
-                    }
-                    for k in (0..n).rev() { p(buf[k]); }
-                }
-                static XG_N: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if XG_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
-                    // SAFETY: diagnostic volatile read of a linked ring
-                    // member's field (bounded, read-only).
-                    let q = unsafe {
-                        core::ptr::read_volatile(
-                            core::ptr::addr_of!(m.ti_on_cpu) as *const u64,
-                        )
-                    };
-                    let (ph, ph_ago) =
-                        crate::sched::sched::pick_trace_peek(m_raw).unwrap_or((0, 0));
-                    let tid = m
-                        .timed_sleep_timer_id
-                        .load(core::sync::atomic::Ordering::Relaxed);
-                    let kind = m
-                        .timed_sleep_kind
-                        .load(core::sync::atomic::Ordering::Relaxed);
-                    let tdl = m
-                        .timed_sleep_deadline
-                        .load(core::sync::atomic::Ordering::Relaxed);
-                    let nowt = crate::drivers::timer::read_time();
-                    let linked = match m.policy() {
-                        crate::process::task::SchedPolicy::Fifo
-                        | crate::process::task::SchedPolicy::Rr => false,
-                        _ => m.sched_entity().timeline_key().is_some(),
-                    };
-                    #[cfg(feature = "x86_64")]
-                    let ra = m.thread.callee.ret_addr as u64;
-                    #[cfg(not(feature = "x86_64"))]
-                    let ra = m.thread.ra as u64;
-                    for &b in b"\nXGM pid=" { putchar(b); }
-                    pd(m.pid() as u64);
-                    for &b in b" ph=" { putchar(b); }
-                    pd(ph as u64);
-                    for &b in b"/" { putchar(b); }
-                    pd(ph_ago);
-                    for &b in b" q=0x" { putchar(b); }
-                    pd(q);
-                    for &b in b" pk=" { putchar(b); }
-                    pd(m.pick_state() as u64);
-                    for &b in b" lnk=" { putchar(b); }
-                    pd(linked as u64);
-                    for &b in b" st=0x" { putchar(b); }
-                    pd(m.state().bits() as u64);
-                    for &b in b" ts=" { putchar(b); }
-                    pd(kind as u64);
-                    for &b in b"/tid=" { putchar(b); }
-                    pd(tid);
-                    for &b in b"/dl-" { putchar(b); }
-                    if tdl > nowt {
-                        pd((tdl - nowt) / 10000);
-                    } else {
-                        putchar(b'-');
-                        pd((nowt - tdl) / 10000);
-                    }
-                    for &b in b"ms pend=0x" { putchar(b); }
-                    pd(m.pending.get_all());
-                    for &b in b" ra=0x" { putchar(b); }
-                    pd(ra);
-                    // per-pid LAST fire (collision-free FWT table)
-                    for k in 0..32 {
-                        if crate::timer::FWT_PID[k].load(
-                            core::sync::atomic::Ordering::Relaxed,
-                        ) == m.pid()
-                        {
-                            for &b in b" fw(ok" { putchar(b); }
-                            pd(crate::timer::FWT_OK[k].load(
-                                core::sync::atomic::Ordering::Relaxed,
-                            ) as u64);
-                            for &b in b",rq" { putchar(b); }
-                            pd(crate::timer::FWT_ONRQ[k].load(
-                                core::sync::atomic::Ordering::Relaxed,
-                            ) as u64);
-                            for &b in b",key" { putchar(b); }
-                            pd(crate::timer::FWT_KEY[k].load(
-                                core::sync::atomic::Ordering::Relaxed,
-                            ) as u64);
-                            for &b in b",st" { putchar(b); }
-                            pd(crate::timer::FWT_ST[k].load(
-                                core::sync::atomic::Ordering::Relaxed,
-                            ) as u64);
-                            for &b in b")j-ago=" { putchar(b); }
-                            pd(crate::drivers::timer::get_jiffies().saturating_sub(
-                                crate::timer::FWT_JIF[k].load(
-                                    core::sync::atomic::Ordering::Relaxed,
-                                ),
-                            ));
-                            break;
-                        }
-                    }
-                    if tid != 0 {
-                        for &b in b" del=" { putchar(b); }
-                        match crate::timer::del_lookup(tid) {
-                            Some((line, ago)) => {
-                                for &b in b"L" { putchar(b); }
-                                pd(line);
-                                for &b in b"/" { putchar(b); }
-                                pd(ago);
-                            }
-                            None => {
-                                for &b in b"none" { putchar(b); }
-                            }
-                        }
-                        for &b in b" tp=" { putchar(b); }
-                        pd(crate::timer::timer_pending(tid) as u64);
-                        // fire-side: did this entry ever fire?
-                        {
-                            let d = tid as usize & 0x3FFF;
-                            if crate::timer::FWHOW_ID[d].load(
-                                core::sync::atomic::Ordering::Relaxed,
-                            ) == tid
-                            {
-                                for &b in b" FIRED ok=" { putchar(b); }
-                                pd(crate::timer::FWHOW_OK[d].load(
-                                    core::sync::atomic::Ordering::Relaxed,
-                                ) as u64);
-                                for &b in b"/" { putchar(b); }
-                                pd(crate::drivers::timer::get_jiffies().saturating_sub(
-                                    crate::timer::FWHOW_JIF[d].load(
-                                        core::sync::atomic::Ordering::Relaxed,
-                                    ),
-                                ));
-                                for &b in b"j-ago" { putchar(b); }
-                            } else {
-                                for &b in b" NOFIRE" { putchar(b); }
-                            }
-                        }
-                    }
-                    putchar(b'\n');
                 }
             }
         });
@@ -392,23 +241,17 @@ pub fn kill_other_threads(current: *mut Task) {
     if !victims.is_empty()
         && crate::trace::EVENT_SIGTRACE.armed()
     {
-        // SAFETY: current is a valid, running task.
-        let ccomm = unsafe { (*current).comm_str() };
+        let ccomm = current.comm_str();
         let mut vnames: alloc::vec::Vec<alloc::string::String> =
             alloc::vec::Vec::new();
         for v in victims.iter().take(20) {
-            let t = unsafe { crate::sched::find_task_by_pid(*v) };
-            if !t.is_null() {
-                unsafe {
-                    vnames.push(alloc::string::String::from(
-                        (*t).comm_str(),
-                    ));
-                }
+            if let Some(t) = crate::process::find_task_by_pid(*v) {
+                vnames.push(alloc::string::String::from(t.comm_str()));
             }
         }
         crate::pr_debug!(
                             "KOT-KILL: pid={} comm='{}' kills {} group members: {:?}",
-            unsafe { (*current).pid() },
+            current.pid(),
             ccomm,
             victims.len(),
             vnames
@@ -437,7 +280,7 @@ pub fn kill_other_threads(current: *mut Task) {
 /// exiting leader CANNOT unwind, and the shared-mm-dependent teardown
 /// below it requires the drain, so the wait parks regardless of its
 /// own pending signals (the pre-existing contract).
-pub fn wait_for_thread_group_death(current: *mut Task, killable: bool) -> bool {
+pub fn wait_for_thread_group_death(current: &Task, killable: bool) -> bool {
     crate::arch::cpu::restore_irq(true);
     // timer-gap lane (pi_stress -g 2 shutdown wedge): the wait must PARK,
     // not spin. A RUNNING leader's schedule() requeues and re-picks it
@@ -461,22 +304,18 @@ pub fn wait_for_thread_group_death(current: *mut Task, killable: bool) -> bool {
     // fdtable switch); the already-SIGKILLed members keep dying on
     // their own, and the abandoning thread returns to userspace where
     // its SIGKILL is delivered and it exits normally.
-    // SAFETY: current stays valid (it is the running task).
-    while unsafe { (*current).nr_threads() } > 1 {
+    // current stays valid (it is the running task).
+    while current.nr_threads() > 1 {
         if killable && crate::signal::fatal_signal_pending() {
             return false;
         }
-        unsafe {
-            (*current).set_state(crate::process::task::TaskState::new(
-                crate::process::task::TaskState::INTERRUPTIBLE,
-            ));
-        }
+        current.set_state(crate::process::task::TaskState::new(
+            crate::process::task::TaskState::INTERRUPTIBLE,
+        ));
         crate::sched::schedule();
-        unsafe {
-            (*current).set_state(crate::process::task::TaskState::new(
-                crate::process::task::TaskState::RUNNING,
-            ));
-        }
+        current.set_state(crate::process::task::TaskState::new(
+            crate::process::task::TaskState::RUNNING,
+        ));
     }
     true
 }
@@ -489,13 +328,11 @@ pub fn wait_for_thread_group_death(current: *mut Task, killable: bool) -> bool {
 /// Returns false when the drain was aborted by the exec'ing task's
 /// own fatal signal (the caller unwinds the exec with EINTR — see
 /// wait_for_thread_group_death).
-pub fn de_thread(current: *mut Task) -> bool {
-    // SAFETY: caller (execve path) passes the running task.
-    unsafe {
-        if (*current).nr_threads() > 1 {
-            kill_other_threads(current);
-            return wait_for_thread_group_death(current, true);
-        }
+pub fn de_thread(current: &Task) -> bool {
+    // Caller (execve path) passes the running task.
+    if current.nr_threads() > 1 {
+        kill_other_threads(current);
+        return wait_for_thread_group_death(current, true);
     }
     true
 }
@@ -509,9 +346,9 @@ pub fn de_thread(current: *mut Task) -> bool {
 ///
 /// R87 (oh-launch round 10, the scribbler producer): returns FALSE —
 /// freeing NOTHING — when the bounded wait's deadline adjudication could
-/// not confirm with positive knowledge that no owner remains (a slot or
-/// a SWITCHING_OUT marker of any age still names the member; see
-/// member_release_stale_ownership). The caller must then RE-PARK the
+/// not confirm that no owner remains (a slot or a SWITCHING_OUT marker
+/// of any age still names the member; see member_switch_out_owned). The
+/// caller must then RE-PARK the
 /// member on the leader's dead_threads list for the next sweep. The old
 /// shape had exactly two failure modes, both fatal somewhere: spin
 /// forever (r16type/r20type — one CPU lost per wedged member), or
@@ -526,10 +363,18 @@ pub fn de_thread(current: *mut Task) -> bool {
 /// Contract: `member` is a DEAD task parked on a leader's dead_threads
 /// list (callers guarantee the DEAD state — see sweep_dead_threads /
 /// release_task).
-fn free_dead_member(member: *mut Task) -> bool {
-    // SAFETY: the caller parked `member` DEAD on the dead list; nothing
-    // else can reach it while we hold the list's discipline.
-    let m = unsafe { &mut *member };
+/// Round-B extension: the member's storage-free obligation enters as a
+/// CLAIM (minted at the take-out under the dead-list lock — the
+/// exactly-once take). Exits: `None` = burned (the free ran; the claim
+/// was consumed), `Some(claim)` = re-park (the R87/R86 adjudication
+/// deferred; the caller pushes `claim.into_parked()` back on the list).
+fn free_dead_member(claim: crate::sched::reapdrain::ReapClaim) -> Option<crate::sched::reapdrain::ReapClaim> {
+    // The caller parked `member` DEAD on the dead list; nothing else can
+    // reach it while we hold the list's discipline (INV-PROC-BORROW-1's
+    // dead-list arm). The claim owns the free — this body is its burn
+    // (or its deferral, handed back).
+    let member = claim.as_ptr();
+    let m = crate::process::edges::borrow_task_mut(member);
     // The member's final context switch-out may still be in flight —
     // on_cpu is cleared exactly when __switch_to has saved its context
     // (see release_task R9 for the full rationale).
@@ -541,13 +386,13 @@ fn free_dead_member(member: *mut Task) -> bool {
     // R86 (GNOME no-light wedge): the wait is now BOUNDED. A legitimate
     // final switch-out clears on_cpu in micro-to-milliseconds even under
     // TCG storms; 300 jiffies (3 s) is ~1000x that margin. Past the
-    // deadline the ownership is adjudicated against scheduler truth
-    // (member_release_stale_ownership): a DEAD, unlinked member named by
-    // no CPU slot and no in-flight switch-out is in the R85 lost-release
-    // terminal state — nothing will ever clear on_cpu, and the old
-    // forever-spin here cost this CPU for the rest of the boot (r16type/
-    // r20type: both SMP2 CPUs lost mid shell-init, screen dark 2700 s,
-    // PREEMPT-HEAL 255/466 firings, kernel otherwise healthy).
+    // deadline the ownership is checked against the scheduler state
+    // (member_switch_out_owned): a slot or SWITCHING_OUT marker still
+    // naming the member defers the free to the next sweep; a mark named
+    // by neither has no owner left and is a BUG
+    // (bug_member_orphan_ownership). The old forever-spin here cost this
+    // CPU for the rest of the boot (r16type/r20type: both SMP2 CPUs lost
+    // mid shell-init, screen dark 2700 s).
     //
     // R87: the adjudication is now POSITIVE-KNOWLEDGE and ONE-SHOT. The
     // heal fires only on the pure lost-release face (named by no slot
@@ -603,34 +448,36 @@ fn free_dead_member(member: *mut Task) -> bool {
         {
             if spins == 0 {
                 let cur_pid = crate::sched::current().map(|c| c.pid()).unwrap_or(0);
-                crate::dfx::taskdump::taskdump_raw_line(b"FDM-WAIT sweeper=");
-                crate::dfx::taskdump::taskdump_dec(cur_pid as u64);
-                crate::dfx::taskdump::taskdump_raw_line(b" member=");
-                crate::dfx::taskdump::taskdump_dec(m.pid() as u64);
-                crate::dfx::taskdump::taskdump_raw_line(b" state=0x");
+                crate::debug::taskdump::taskdump_raw_line(b"FDM-WAIT sweeper=");
+                crate::debug::taskdump::taskdump_dec(cur_pid as u64);
+                crate::debug::taskdump::taskdump_raw_line(b" member=");
+                crate::debug::taskdump::taskdump_dec(m.pid() as u64);
+                crate::debug::taskdump::taskdump_raw_line(b" state=0x");
                 let st = m.state().bits() as u64;
                 let mut sh: i32 = 32;
                 while sh > 0 {
                     sh -= 4;
                     let nb = ((st >> sh) & 0xF) as u8;
-                    crate::dfx::taskdump::taskdump_raw_line(&[(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 })]);
+                    crate::debug::taskdump::taskdump_raw_line(&[(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 })]);
                 }
-                crate::dfx::taskdump::taskdump_raw_line(b"\n");
+                crate::debug::taskdump::taskdump_raw_line(b"\n");
             }
             if crate::drivers::timer::get_jiffies()
                 .wrapping_sub(armed_at)
                 >= FDM_STALE_RELEASE_JIFFIES
             {
-                // R86/R87: past the deadline — ONE adjudication per call.
-                // A true heal (pure lost-release, marks released) makes
-                // on_cpu false and exits the loop; anything else is a
-                // live or ambiguous owner — DEFER to the next sweep,
-                // never free what a live owner claims.
-                if !crate::sched::sched::member_release_stale_ownership(member) {
+                // Past the deadline — one check per interval, under the
+                // GRQ. Either a CPU still names the member (its switch-out
+                // or the incoming context's post-switch tail is in flight:
+                // defer the free to the next sweep), or nothing does while
+                // the ownership mark is still set: the release store was
+                // lost and nothing will ever clear it. That is a BUG; the
+                // mark used to be released here (FDM-STALE-RELEASE).
+                if crate::sched::sched::member_switch_out_owned(member) {
                     deferred = true;
                     break;
                 }
-                armed_at = crate::drivers::timer::get_jiffies();
+                crate::sched::sched::bug_member_orphan_ownership(member);
             }
             spins = spins.wrapping_add(1);
             if spins % FDM_SPIN_BATCH == 0 {
@@ -650,42 +497,25 @@ fn free_dead_member(member: *mut Task) -> bool {
             let claim = m
                 .running_on_cpu
                 .load(core::sync::atomic::Ordering::Acquire);
-            crate::dfx::taskdump::taskdump_raw_line(b"FDM-DEFER #");
-            crate::dfx::taskdump::taskdump_dec((n + 1) as u64);
-            crate::dfx::taskdump::taskdump_raw_line(b" member=");
-            crate::dfx::taskdump::taskdump_dec(m.pid() as u64);
-            crate::dfx::taskdump::taskdump_raw_line(b" claim=");
-            crate::dfx::taskdump::taskdump_dec(claim as u64);
-            crate::dfx::taskdump::taskdump_raw_line(b" (owner live/ambiguous; free deferred to next sweep)\n");
+            crate::debug::taskdump::taskdump_raw_line(b"FDM-DEFER #");
+            crate::debug::taskdump::taskdump_dec((n + 1) as u64);
+            crate::debug::taskdump::taskdump_raw_line(b" member=");
+            crate::debug::taskdump::taskdump_dec(m.pid() as u64);
+            crate::debug::taskdump::taskdump_raw_line(b" claim=");
+            crate::debug::taskdump::taskdump_dec(claim as u64);
+            crate::debug::taskdump::taskdump_raw_line(b" (owner live/ambiguous; free deferred to next sweep)\n");
         }
-        return false;
+        return Some(claim);
     }
-    // BOUNDED (lb125 decode): monopolist windows stalled this wait for
-    // tens of seconds, freezing the exit — and every parent behind it.
-    crate::sync::rcu::synchronize_rcu_bounded_pollfirst(1500, "thread-stack-free");
-
-    m.free_kernel_stack();
-
-    // Heap PtRegs from the legacy fork path (unused by the live path).
-    let pt_regs_ptr = m.fork_pt_regs();
-    if !pt_regs_ptr.is_null() {
-        use alloc::alloc::{dealloc, Layout};
-        let layout = Layout::from_size_align(
-            core::mem::size_of::<crate::arch::pt_regs::PtRegs>(), 16
-        ).unwrap();
-        // SAFETY: the pointer came from the fork path's alloc with this
-        // exact layout; freed exactly once (slot ownership).
-        unsafe { dealloc(pt_regs_ptr as *mut u8, layout) };
-    }
-
-    // Drop remaining Arc references (mm/fdtable were dropped at exit).
-    m.set_address_space(None);
-    m.set_fdtable(None);
-    m.signal = None;
-    m.set_fs(None);
-
-    crate::process::task::Task::task_put(member);
-    true
+    // The frame is abandoned, so the storage free is the grace period's
+    // (put_task_struct_rcu_user()): delayed_put_task_struct frees the
+    // stack and the Task once no pid-hash reader can still name this
+    // member. Nothing on the exit path waits for a grace period.
+    put_task_struct_rcu_user(member);
+    // The burn: the obligation is consumed (the callback owns the free;
+    // the claim dies here — no re-park path holds it).
+    core::mem::forget(claim);
+    None
 }
 
 /// Opportunistic sweep of a leader's dead-members list: free everyone
@@ -714,9 +544,11 @@ fn free_dead_member(member: *mut Task) -> bool {
 /// completed (on_cpu==false — the window between `set_state(DEAD)` and
 /// __switch_to's clear).
 pub fn sweep_dead_threads(leader: *mut Task) {
+    // Leader is a valid task (INV-PROC-BORROW-1: the caller's ring/tree
+    // discipline keeps the slot alive through this sweep).
+    let leader_ref = crate::process::edges::borrow_task(leader);
     let pending: alloc::vec::Vec<*mut Task> = {
-        // SAFETY: leader is a valid task; dead_threads is lock-guarded.
-        let mut dl = unsafe { (*leader).dead_threads.lock() };
+        let mut dl = leader_ref.dead_threads.lock();
         let old = core::mem::replace(&mut *dl, alloc::vec::Vec::new());
         let mut still_running: alloc::vec::Vec<*mut Task> =
             alloc::vec::Vec::with_capacity(old.len());
@@ -727,13 +559,12 @@ pub fn sweep_dead_threads(leader: *mut Task) {
             // R11: terminal_switch_done is REQUIRED — the terminal loop's
             // pre-schedule ownership release makes {DEAD, !on_cpu} true
             // while the member still runs its own schedule chain.
-            let dead_and_off_cpu = unsafe {
-                (*m).state().is_dead()
-                    && !(*m).on_cpu()
-                    && (*m)
-                        .terminal_switch_done
-                        .load(core::sync::atomic::Ordering::Acquire)
-            };
+            let m_ref = crate::process::edges::borrow_task(m);
+            let dead_and_off_cpu = m_ref.state().is_dead()
+                && !m_ref.on_cpu()
+                && m_ref
+                    .terminal_switch_done
+                    .load(core::sync::atomic::Ordering::Acquire);
             if dead_and_off_cpu {
                 reclaimable.push(m);
             } else {
@@ -747,15 +578,22 @@ pub fn sweep_dead_threads(leader: *mut Task) {
     };
     for m in pending {
         // SAFETY: m came from the leader's dead list (DEAD, hash-removed,
-        // final switch-out completed).
-        let freed = free_dead_member(m);
+        // final switch-out completed). The take-out above (under the
+        // list lock) is the mint point — the exactly-once free is typed
+        // from here to the burn.
+        let freed = match crate::sched::reapdrain::ReapClaim::mint(m) {
+            Some(c) => free_dead_member(c).is_none(),
+            None => false,
+        };
         if !freed {
             // R87: heal-fail defers the free — re-park for the next
-            // sweep. Lifetime: this sweep's only caller is a member's own
-            // do_exit BEFORE its terminal DEAD store, so the leader's
-            // group-death wait is still blocked on us and the leader
-            // cannot have been reaped or freed mid-sweep.
-            let mut dl = unsafe { (*leader).dead_threads.lock() };
+            // sweep (the channel boundary: the obligation returns to
+            // the lock-typed list). Lifetime: this sweep's only caller
+            // is a member's own do_exit BEFORE its terminal DEAD store,
+            // so the leader's group-death wait is still blocked on us
+            // and the leader cannot have been reaped or freed
+            // mid-sweep.
+            let mut dl = leader_ref.dead_threads.lock();
             dl.push(m);
         }
         // Perf gate (2026-10-20): the sweep frees stacks, PtRegs and Arc
@@ -773,18 +611,17 @@ pub fn sweep_dead_threads(leader: *mut Task) {
     // touch the leader again (the caller itself does not touch it after
     // its terminal schedule). The lock- guarded len==1 check makes the
     // "last" decision exactly-once even with concurrent exiters.
-    if unsafe {
-        (*leader)
-            .release_deferred
-            .load(core::sync::atomic::Ordering::Acquire)
-    } {
+    if leader_ref
+        .release_deferred
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
         if let Some(cur) = crate::sched::current() {
-            let cur = cur as *mut Task;
+            let cur = cur;
             // SAFETY: leader is a valid task (its storage free is
             // exactly what this finisher arbitrates); cur is the
             // running task.
-            let last = unsafe {
-                let mut dl = (*leader).dead_threads.lock();
+            let last = {
+                let mut dl = leader_ref.dead_threads.lock();
                 let last = dl.len() == 1 && dl[0] == cur;
                 if last {
                     dl.clear();
@@ -799,15 +636,20 @@ pub fn sweep_dead_threads(leader: *mut Task) {
                     crate::pr_warn!(
                         "RELEASE-FINISH #{} leader={} freed by last member {}",
                         n,
-                        unsafe { (*leader).pid() },
-                        unsafe { (*cur).pid() }
+                        leader_ref.pid(),
+                        cur.pid()
                     );
                 }
                 // SAFETY: the leader is dead, tree/pid-hash detached,
                 // its dead_threads list empty, and no other member can
                 // reach it (the caller was the last and is about to
-                // leave it forever).
-                unsafe { release_task_storage(leader) };
+                // leave it forever). The len==1 take under the list
+                // lock above is the mint point — the population-
+                // selected handoff is lock-arbitrated exactly-once, so
+                // the post-take obligation is linear like every other.
+                if let Some(c) = crate::sched::reapdrain::ReapClaim::mint(leader) {
+                    release_task_storage(c);
+                }
             }
         }
     }
@@ -826,22 +668,25 @@ const RELEASE_DRAIN_JIFFIES: u64 = 300;
 /// Release task resources when being reaped by parent
 ///
 /// This function is called by do_wait() when reaping a zombie child.
-/// It frees all resources associated with the task:
+/// It finishes the reap semantics (pid hash, process tree, rusage fold,
+/// PID) and hands the storage to the tick drainer:
 /// - Kernel stack
 /// - Address space (Arc reference)
 /// - File descriptor table (Arc reference)
 /// - Signal struct (Arc reference)
 /// - Filesystem info (Arc reference)
-/// - PID
+///
+/// The storage free is `call_rcu()` (put_task_struct_rcu_user()): once
+/// the drainer has seen the final context switch complete it queues the
+/// task, and delayed_put_task_struct frees it after the grace period.
+/// No reader can hold a stale reference past that point.
 ///
 /// # Safety
 /// Caller must ensure task is in ZOMBIE state and not currently running
 // Contract: caller guarantees task is a zombie and no CPU is running it.
-// The RCU grace period in synchronize_rcu() ensures no readers hold stale
-// references.
 pub(crate) fn release_task(task: *mut Task) {
     // SAFETY: zombie per the contract above; the reaper owns the release.
-    let t = unsafe { &mut *task };
+    let t = crate::process::edges::borrow_task_mut(task);
     // A reaped leader first drains its dead-members list — every exited
     // group member is fully released before the leader's own storage
     // goes away (their group_leader pointers name `task`).
@@ -889,10 +734,11 @@ pub(crate) fn release_task(task: *mut Task) {
                     // deadline instead.
                     // R11: terminal_switch_done required for the same
                     // reason as the sweep's predicate.
-                    unsafe {
-                        if (**m).state().is_dead()
-                            && !(**m).on_cpu()
-                            && (**m)
+                    {
+                        let m_ref = crate::process::edges::borrow_task(*m);
+                        if m_ref.state().is_dead()
+                            && !m_ref.on_cpu()
+                            && m_ref
                                 .terminal_switch_done
                                 .load(core::sync::atomic::Ordering::Acquire)
                         {
@@ -908,15 +754,21 @@ pub(crate) fn release_task(task: *mut Task) {
                 let mut deferred_any = false;
                 for m in reclaim {
                     // SAFETY: m was parked DEAD with its final switch-out
-                    // complete; the list no longer references it.
-                    if free_dead_member(m) {
+                    // complete; the list no longer references it (the
+                    // retain above was the take-out — the mint point).
+                    let freed = match crate::sched::reapdrain::ReapClaim::mint(m) {
+                        Some(c) => free_dead_member(c).is_none(),
+                        None => false,
+                    };
+                    if freed {
                         continue;
                     }
                     // R87: heal-fail defers the free — re-park on this
                     // leader (alive in the reaper's own context) so a
                     // later sweep retries once the switch-out truly
-                    // completes. `empty && !deferred_any` keeps the reap
-                    // from completing while a deferral is parked.
+                    // completes (the channel boundary). `empty &&
+                    // !deferred_any` keeps the reap from completing
+                    // while a deferral is parked.
                     deferred_any = true;
                     let mut dl = t.dead_threads.lock();
                     dl.push(m);
@@ -950,19 +802,17 @@ pub(crate) fn release_task(task: *mut Task) {
                         t.pid(),
                         crate::process::current_pid()
                     );
-                    // SAFETY: read-only diagnostics of parked member tasks.
+                    // Read-only diagnostics of parked member tasks.
                     if let Some(dl) = t.dead_threads.try_lock() {
                         for m in dl.iter().take(6) {
-                            // SAFETY: read-only diagnostic field reads.
-                            unsafe {
-                                line.push_str(&alloc::format!(
-                                    " [{}:{} st={:#x} on_cpu={}]",
-                                    (**m).pid(),
-                                    (**m).tgid(),
-                                    (**m).state().bits(),
-                                    (**m).on_cpu() as u8
-                                ));
-                            }
+                            let m_ref = crate::process::edges::borrow_task(*m);
+                            line.push_str(&alloc::format!(
+                                " [{}:{} st={:#x} on_cpu={}]",
+                                m_ref.pid(),
+                                m_ref.tgid(),
+                                m_ref.state().bits(),
+                                m_ref.on_cpu() as u8
+                            ));
                         }
                     }
                     crate::pr_warn!("{}", line);
@@ -1008,73 +858,49 @@ pub(crate) fn release_task(task: *mut Task) {
     // E8-REPAR: screen the parent pointer first — do_wait claimed the
     // child under the tree lock (parent forced None), so a Some here is
     // either the normal pre-claim path or a stale pointer planted by
-    // older corruption; never dereference an implausible one.
+    // older corruption.
+    // NO-HEAL (2026-12-04): the screen stays as the DETECTOR; the old
+    // code silently SKIPPED the detach for an implausible pointer —
+    // hiding the corruption while the child's stale parent link survived
+    // into the free. A live claimed child's parent pointer is
+    // tree-lock-maintained; implausible means the discipline is broken.
     let parent_ptr = t.parent_ptr();
     if let Some(parent) = parent_ptr {
-        if Task::is_plausible_task_ptr(parent) {
-            // SAFETY: screened plausible above; remove_child takes the
-            // tree lock itself.
-            unsafe { (*parent).remove_child(task) };
+        if !Task::is_plausible_task_ptr(parent) {
+            crate::pr_err!(
+                "BUG: release of pid {} names implausible parent 0x{:x} (tree-lock discipline broken)",
+                t.pid(),
+                parent as usize
+            );
+            crate::bug!();
         }
+        // Screened plausible above; remove_child takes the tree
+        // lock itself.
+        crate::process::edges::borrow_task(parent as *mut Task)
+            .remove_child(task);
     }
 
-    // Leg-29A release-time heal: every child still linked on this dying
-    // task's children list at release was missed by every earlier
-    // reparent (the PF_EXITING-dest race's residue, or any future hole).
-    // Its Task page is about to be poisoned and reused — move the
-    // survivors to init NOW or their parent pointers dangle into freed
-    // memory forever (the TREE-PARENT-DEAD / sc304 chain class). Should
-    // stay empty on a fixed kernel; a TREE-RELEASE-HEAL line is the
-    // always-on detector that a hole reopened.
+    // Every child of this task was reparented when the task died (the
+    // reference's exit_notify → forget_original_parent does it for every
+    // thread, so release_task finds the list empty by construction and
+    // has no check here). A child still linked here would keep a parent
+    // pointer into the storage that is about to be freed. This used to
+    // move such children to init and report (TREE-RELEASE-HEAL). A child
+    // found here is a hole in the reparent path: report it, then BUG.
     {
         let mut stranded: alloc::vec::Vec<*mut Task> = alloc::vec::Vec::new();
         t.collect_children_pinned(&mut stranded);
         if !stranded.is_empty() {
-            let init = crate::sched::find_task_by_pid(1);
-            if !init.is_null() {
-                static HEAL_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if HEAL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-                    crate::pr_info!(
-                        "TREE-RELEASE-HEAL: pid {} released with {} children still linked; moved to init",
-                        t.pid(),
-                        stranded.len()
-                    );
-                }
-                for child in stranded {
-                    let ok = t.move_child(child, init);
-                    if !ok {
-                        Task::task_put(child);
-                        continue;
-                    }
-                    // A healed ZOMBIE child must be signalled so init
-                    // reaps it (same contract as the reparent mover:
-                    // full child_exit siginfo, child's exit_signal).
-                    // SAFETY: `child` is pinned (collect_children_pinned)
-                    // and still linked; read-only field reads.
-                    let c = unsafe { &*child };
-                    if c.state()
-                        == crate::process::task::TaskState::new(
-                            crate::process::task::TaskState::ZOMBIE,
-                        )
-                    {
-                        let mut info = crate::signal::SigInfo::child_exit(
-                            c.pid(),
-                            c.cred().uid,
-                            c.exit_code(),
-                            c.core_dumped(),
-                        );
-                        let orphan_sig = c.get_exit_signal();
-                        if orphan_sig != 0 {
-                            if orphan_sig != crate::signal::Signal::SIGCHLD as u8 {
-                                info.si_signo = orphan_sig as i32;
-                            }
-                            let _ = crate::signal::send_signal_with_info(1, info);
-                        }
-                    }
-                    Task::task_put(child);
-                }
+            crate::pr_err!(
+                "BUG: pid {} released with {} children still linked",
+                t.pid(),
+                stranded.len()
+            );
+            for child in &stranded {
+                let c = crate::process::edges::borrow_task(*child);
+                crate::pr_err!("BUG:   still-linked child pid {} state={:#x}", c.pid(), c.state().bits());
             }
+            crate::bug!();
         }
     }
 
@@ -1089,31 +915,54 @@ pub(crate) fn release_task(task: *mut Task) {
         // but the reaper — init and its param service — lives.
         return;
     }
-    release_task_storage(task);
+    // P4 async-reap: the storage free (switch markers + RCU grace +
+    // stack/Arc/Task free) belongs to the tick drainer now — the
+    // reaper NEVER waits. Measured base: every reap burned the full
+    // 3 s RTS deadline (the terminal marker never lands for the
+    // single-threaded shape), so 1000 reaps = 3000 s and P4 could
+    // never finish. Over cap (wedged drainer) the old bounded
+    // synchronous path stands as the fallback.
+    if !crate::sched::reapdrain::defer_reap_storage(task) {
+        // Over-cap fallback: the obligation the drainer could not take
+        // is minted here and burned synchronously (the cold path's
+        // exactly-once, typed the same way).
+        if let Some(c) = crate::sched::reapdrain::ReapClaim::mint(task) {
+            release_task_storage(c);
+        }
+    }
 }
 
-/// The storage half of release_task: everything that actually returns
-/// memory (RCU grace for pid_hash readers, on_cpu wait, kernel stack,
-/// fork PtRegs, Arc references, Task slot). Runs in the reaper's
-/// context on the normal path, and in the LAST dying member's context
-/// for a deferred-release leader (see sweep_dead_threads's finisher).
+/// The storage half of release_task for the fallback paths (the
+/// drainer's over-cap fallback and the deferred-release leader's
+/// finisher): waits for the final context switch, then queues the
+/// storage free (put_task_struct_rcu_user()). Runs in the reaper's
+/// context, or in the LAST dying member's context (see
+/// sweep_dead_threads's finisher).
 ///
 /// # Safety
 /// Caller must ensure `task` is a dead/zombie task no longer reachable
 /// through the pid hash or the process tree, that no other task still
 /// references it (the deferred path's dead_threads list must be empty),
 /// and that no CPU is running it.
-fn release_task_storage(task: *mut Task) {
+/// RTS-DEFER amendment (2026-11-21): when the owner's terminal switch
+/// has not completed at the wait deadline, this call returns EARLY with
+/// NOTHING freed — the storage release is handed to the reaper's own
+/// dead-threads drain (re-run on every reap) / the leader's sweep, and
+/// the safety contract above is re-established by the drain's own
+/// predicate before any retry touches the page.
+/// Round-B extension: the storage-free obligation enters as a CLAIM.
+/// Callers mint at their lock-arbitrated take: the reaper's over-cap
+/// fallback (release_task's tail), and the deferred-leader finisher
+/// (sweep_dead_threads's tail — its len==1 take is exactly-once under
+/// the dead-list lock). Exits: the full free (burn — the claim is
+/// consumed), or the RTS-DEFER early return (the obligation re-parks
+/// on the reaper's dead_threads via the channel boundary — the raw
+/// pointer the early-return pushes IS the un-minted claim).
+fn release_task_storage(claim: crate::sched::reapdrain::ReapClaim) {
+    let task = claim.as_ptr();
     // SAFETY: unreachable through the pid hash / process tree (the
     // release contract); this call owns the storage.
-    let t = unsafe { &mut *task };
-    // Wait for any RCU readers that may still be traversing this task's
-    // pid_hash_links node to finish before we free the task memory.
-    // BOUNDED (lb125 decode): pid_hash read sections are preempt-disable
-    // and microseconds long; an unbounded wait here parked init's reaping
-    // behind monopolist windows. 1.5 s is ~1000x any real reader.
-    crate::sync::rcu::synchronize_rcu_bounded_pollfirst(1500, "release-task");
-
+    let t = crate::process::edges::borrow_task_mut(task);
     // R9 (NEW2 engine #2): do_exit sets ZOMBIE BEFORE its final schedule(),
     // so a reaping parent could scan the early ZOMBIE and free this task's
     // kernel stack and Task while it is STILL EXECUTING its exit tail on
@@ -1151,7 +1000,6 @@ fn release_task_storage(task: *mut Task) {
     crate::arch::cpu::restore_irq(true);
     const RTS_SWITCH_WAIT_JIFFIES: u64 = 300;
     let rts_armed_at = crate::drivers::timer::get_jiffies();
-    let mut stack_free_ok = true;
     while t.on_cpu()
         || crate::sched::sched::switching_out_names(task)
         || !t
@@ -1162,51 +1010,146 @@ fn release_task_storage(task: *mut Task) {
             .wrapping_sub(rts_armed_at)
             >= RTS_SWITCH_WAIT_JIFFIES
         {
-            stack_free_ok = false;
-            // Raw-uart bounded report (cold path): one 16K stack leaked
-            // per wedged switch; the alternative is a spinning reaper or
-            // pages freed under a running owner.
-            static RTS_LEAK_SEEN: core::sync::atomic::AtomicU32 =
+            // RTS-DEFER (the sys_wait4+892 NULL children-walk root cause,
+            // 2026-11-21): the OLD deadline path withheld only the STACK
+            // and then CONTINUED freeing the Task struct — but the owner
+            // is still executing its terminal deschedule loop on that
+            // page (re-arming terminal_switch_done=false, releasing pick
+            // ownership, re-asserting DEAD). task_put → free_task_slot's
+            // gate passes (no per-CPU current names it, no SWITCHING_OUT
+            // marker — the real switch has not even STARTED), the page
+            // goes back to the allocator mid-fork-storm, and the next
+            // fork's place_task window (Task::new's NULL ListHeads, init
+            // three instructions later) is exactly the NULL children.next
+            // the child-scan walk dereferences. The dying task keeps
+            // writing the freed page (the free-while-executing shape the
+            // FDM lane convicted years ago).
+            // FIX (source-first protocol, leak-don't-dangle — the same
+            // discipline free_dead_member already applies to members):
+            // the deadline path DEFERS THE WHOLE STORAGE FREE. The Task
+            // page (and its stack) stays untouched; the release is
+            // retried by the reaper's own dead-threads drain (release_task
+            // drains on every reap) once the terminal switch truly
+            // completes. One page held per wedged switch, never a page
+            // freed under its running owner.
+            static RTS_DEFER_SEEN: core::sync::atomic::AtomicU32 =
                 core::sync::atomic::AtomicU32::new(0);
-            let n = RTS_LEAK_SEEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let n = RTS_DEFER_SEEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             if n < 64 {
-                crate::dfx::taskdump::taskdump_raw_line(b"RTS-STACK-LEAK (stack withheld) pid=");
-                crate::dfx::taskdump::taskdump_dec(t.pid() as u64);
-                crate::dfx::taskdump::taskdump_raw_line(b"\n");
+                crate::debug::taskdump::taskdump_raw_line(
+                    b"RTS-DEFER (storage free deferred; owner still switching) pid=",
+                );
+                crate::debug::taskdump::taskdump_dec(t.pid() as u64);
+                crate::debug::taskdump::taskdump_raw_line(b" on_cpu=");
+                crate::debug::taskdump::taskdump_dec(t.on_cpu() as u64);
+                crate::debug::taskdump::taskdump_raw_line(b" swout=");
+                crate::debug::taskdump::taskdump_dec(
+                    crate::sched::sched::switching_out_names(task) as u64,
+                );
+                crate::debug::taskdump::taskdump_raw_line(b" tsd=");
+                crate::debug::taskdump::taskdump_dec(
+                    t.terminal_switch_done.load(core::sync::atomic::Ordering::Acquire) as u64,
+                );
+                crate::debug::taskdump::taskdump_raw_line(b" pac=");
+                crate::debug::taskdump::taskdump_dec(
+                    t.terminal_pacing.load(core::sync::atomic::Ordering::Acquire) as u64,
+                );
+                crate::debug::taskdump::taskdump_raw_line(b" st=");
+                crate::debug::taskdump::taskdump_dec(t.state().bits() as u64);
+                crate::debug::taskdump::taskdump_raw_line(b" slot=");
+                let mut slot_pid = u32::MAX;
+                for c in 0..crate::config::MAX_CPUS {
+                    let cur = crate::sched::sched::cpu_state(c).current;
+                    if cur == task {
+                        slot_pid = c as u32;
+                        break;
+                    }
+                }
+                crate::debug::taskdump::taskdump_dec(slot_pid as u64);
+                crate::debug::taskdump::taskdump_raw_line(b"\n");
             }
-            break;
+            // Hand the retry the reaper's ownership: re-park the task on
+            // the reaping task's dead_threads list. The drain ladder
+            // (release_task's drain, run on every reap; sweep_dead_
+            // threads on the leader side) re-runs release_task_storage
+            // when the terminal flag settles. The reaper's own reference
+            // (the one this call was about to drop via the final
+            // task_put) is transferred to the list — the count is
+            // unchanged and the page outlives the owner's switch.
+            if let Some(reaper) = crate::sched::current() {
+                let rp = reaper as *mut Task as *mut Task;
+                if rp != task {
+                    crate::process::edges::borrow_task_mut(rp)
+                        .dead_threads
+                        .lock()
+                        .push(claim.into_parked());
+                }
+            }
+            return;
         }
         core::hint::spin_loop();
     }
 
-    // Free kernel stack
-    if stack_free_ok {
-        t.free_kernel_stack();
-    }
+    // The final switch is done: the grace period owns the free from here.
+    put_task_struct_rcu_user(task);
+    // The burn: the obligation is consumed (the callback owns the free;
+    // the claim dies with it).
+    core::mem::forget(claim);
+}
 
-    // Free heap-allocated PtRegs from fork.
-    // copy_thread() allocates PtRegs on the heap for the child's first
-    // context switch; clear_fork_child() keeps the pointer so we can free it here.
-    let pt_regs_ptr = t.fork_pt_regs();
-    if !pt_regs_ptr.is_null() {
-        use alloc::alloc::{dealloc, Layout};
-        let layout = Layout::from_size_align(
-            core::mem::size_of::<crate::arch::pt_regs::PtRegs>(), 16
-        ).unwrap();
-        // SAFETY: the pointer came from the fork path's alloc with this
-        // exact layout; freed exactly once (storage ownership).
-        unsafe { dealloc(pt_regs_ptr as *mut u8, layout) };
-    }
+/// put_task_struct_rcu_user(): queue the storage free of a task that is
+/// off every CPU and unreachable (pid hash and process tree detached).
+/// The reference's release_task ends the same way — it never waits for
+/// a grace period.
+pub(crate) fn put_task_struct_rcu_user(task: *mut Task) {
+    crate::sync::call_rcu(crate::process::edges::task_rcu_head(task), delayed_put_task_struct);
+}
 
-    // Clear Arc references (this will decrement reference counts)
+/// delayed_put_task_struct(): the RCU callback. It runs in the RCU
+/// softirq on the cpu that queued it, one grace period later, when no
+/// reader that opened a section before the hash removal can still name
+/// the task. It frees the kernel stack and the task storage, then
+/// re-runs the parent's wake arm (boot-118: a parent parked in wait4 on
+/// this child is notified again in case its park raced the exit's own
+/// notify).
+fn delayed_put_task_struct(head: *mut crate::sync::RcuHead) {
+    let task = crate::sync::edges::rcu_container_of::<Task>(head, core::mem::offset_of!(Task, rcu));
+    let (parent_pid, child_pid) = free_task_storage(task);
+    notify_parent_if_any(parent_pid, child_pid);
+}
+
+/// Everything that returns memory for one task: the kernel stack, the
+/// fork PtRegs, the remaining Arc references (dropped at exit already —
+/// no-ops here) and the Task slot through task_put (R12-5: an
+/// outstanding lookup pin delays the slot free to its own put). Returns
+/// the parent's and the child's pid, read before the page can leave our
+/// hands.
+fn free_task_storage(task: *mut Task) -> (u32, u32) {
+    let t = crate::process::edges::borrow_task_mut(task);
+    let parent_pid = t
+        .parent_ptr()
+        .map(|p| crate::process::edges::borrow_task(p as *mut Task).pid())
+        .unwrap_or(0);
+    let child_pid = t.pid();
+    t.free_kernel_stack();
+    crate::process::edges::free_fork_pt_regs(t);
     t.set_address_space(None);
     t.set_fdtable(None);
     t.signal = None;
     t.set_fs(None);
-
-    // Free Task struct back to kernel heap — via task_put (R12-5): any
-    // outstanding lookup pins delay the actual free to their own put.
     crate::process::task::Task::task_put(task);
+    (parent_pid, child_pid)
+}
+
+/// The parent wake arm: a parent parked in wait4 on this child must
+/// observe the completion even when the free ran outside the reaper's
+/// own context. The deferred-notify machinery is the proven channel
+/// (processed on the next schedule tail / repick on the parent's CPU;
+/// single-slot overwrite fires predecessors inline).
+fn notify_parent_if_any(parent_pid: u32, child_pid: u32) {
+    if parent_pid != 0 && parent_pid != child_pid {
+        crate::sched::sched::defer_exit_notify(parent_pid, child_pid);
+    }
 }
 
 /// Process exit
@@ -1222,8 +1165,8 @@ fn release_task_storage(task: *mut Task) {
 ///   members and wait for the group to drain, then the classic ZOMBIE flow
 ///   (parent wait4 reaps via release_task).
 pub fn do_exit(exit_code: i32) -> ! {
-    let current = match crate::sched::current() {
-        Some(c) => c as *mut Task,
+    let cur: &mut Task = match crate::sched::current() {
+        Some(c) => c,
         None => {
             loop {
                 // SAFETY: `wfi` is a plain hint instruction with no side effects.
@@ -1231,6 +1174,36 @@ pub fn do_exit(exit_code: i32) -> ! {
             }
         }
     };
+    // resume-hunt: bench task exit marker. The kill-time inference
+    // "SIGTERM kills the frozen child" was never positively verified —
+    // this line (bench pids only, budget 8) names every bench-pid
+    // exit so the campaign can separate "child died at kill" from
+    // "child orphaned, boot powered down around its corpse".
+    {
+        static BX_N: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        let bpid = crate::process::current_pid();
+        if (306..320).contains(&bpid)
+            && BX_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
+        {
+            use crate::console::putchar_no_lock as bxput;
+            let mut s = alloc::string::String::new();
+            use core::fmt::Write;
+            let _ = write!(
+                s,
+                "BENCH-EXIT pid={} j={} code={} arm={:#x} ppid_view={} parent_ptr=0x{:x}\n",
+                bpid,
+                crate::drivers::timer::get_jiffies(),
+                exit_code,
+                cur.resume_arm_word(),
+                cur.ppid(),
+                cur.parent_task_ptr() as usize
+            );
+            for &c in s.as_bytes() {
+                bxput(c);
+            }
+        }
+    }
 
     // Leg-52 item 0 (fleet s19/s24-r30, stress-lane A/B verdict):
     // release the direct-reclaim gate if THIS task dies while still
@@ -1242,7 +1215,7 @@ pub fn do_exit(exit_code: i32) -> ! {
     // a gate already released or held by another task is untouched.
     // SAFETY: current is the raw pointer to the calling task, valid
     // because we are it and do_exit never returns.
-    let dying_pid = unsafe { (*current).pid() };
+    let dying_pid = cur.pid();
     crate::mm::page_alloc::reclaim_gate_exit_release(dying_pid);
 
     // ub-gfx (greeter-chain forensics): name the death of every gdm
@@ -1255,7 +1228,7 @@ pub fn do_exit(exit_code: i32) -> ! {
         if n < 120 {
             // SAFETY: current is valid (we are it); comm() reads the
             // task's own fixed comm buffer.
-            let comm = unsafe { (*current).comm() };
+            let comm = cur.comm();
             let name: &[u8] = &comm[..comm.iter().position(|&b| b == 0).unwrap_or(comm.len())];
             let interesting = name.starts_with(b"gdm")
                 || name.starts_with(b"Xorg")
@@ -1286,13 +1259,13 @@ pub fn do_exit(exit_code: i32) -> ! {
     // the R127 screen in wait.rs evicts. Gated by the hunt's tracepoint
     // (input:evdev_wake armed via trace_event=); raw-console, budgeted.
     {
-        let regs = unsafe { (*current).wq_regs.load(core::sync::atomic::Ordering::Relaxed) };
+        let regs = cur.wq_regs.load(core::sync::atomic::Ordering::Relaxed);
         if regs != 0 && crate::trace::EVENT_EVDEV_WAKE.armed() {
             use core::sync::atomic::{AtomicU32, Ordering as Rel};
             static WQL_N: AtomicU32 = AtomicU32::new(0);
             let n = WQL_N.fetch_add(1, Rel::Relaxed);
             if n < 64 {
-                let comm = unsafe { (*current).comm_str() };
+                let comm = cur.comm_str();
                 let line: alloc::string::String =
                     alloc::format!("WQLEAK[{}] pid={} regs={} comm='{}'\n", n, dying_pid, regs, comm);
                 // Raw UART, one write per line: readable at any loglevel.
@@ -1300,14 +1273,14 @@ pub fn do_exit(exit_code: i32) -> ! {
                 // line stages and flushes atomically instead of per-byte
                 // uart_putc_raw, which the OH kmsg flood spliced mid-line
                 // on SMP8.
-                crate::dfx::taskdump::taskdump_raw_line(line.as_bytes());
+                crate::debug::taskdump::taskdump_raw_line(line.as_bytes());
             }
         }
     }
 
     // perf EXIT sideband (hiperf process tracking; no-op unless a perf
     // event is armed).
-    crate::perf::hook_exit(unsafe { (*current).tgid() }, dying_pid);
+    crate::perf::hook_exit(cur.tgid(), dying_pid);
 
     // huks-wedge lane (hw2): death-while-holding decode. The wedge's
     // recurring shape ends with a lock-holder thread that VANISHES from
@@ -1326,10 +1299,9 @@ pub fn do_exit(exit_code: i32) -> ! {
     //                              "clean exit that skipped the unlock"
     //                              face, incl. post-SEGV handler unwind
     //                              (see the segv_age field).
-    // Fires for: the fuxwatch acquire-latched owner, threads of the
-    // park-latched tgid, threads of a tgid with a standing frozen word,
-    // and any thread with a delivered-SIGSEGV history. FuxStuck-gated,
-    // 96/boot.
+    // Fires for: threads of the park-latched tgid, threads of a tgid
+    // with a standing frozen word, and any thread with a delivered-
+    // SIGSEGV history. FuxStuck-gated, 96/boot.
     {
         use core::sync::atomic::Ordering::Relaxed as Relaxed2;
         static HWEXIT_N: core::sync::atomic::AtomicUsize =
@@ -1337,16 +1309,15 @@ pub fn do_exit(exit_code: i32) -> ! {
         if crate::trace::EVENT_FUXSTUCK.armed()
             && HWEXIT_N.fetch_add(1, Relaxed2) < 96
         {
-            let owner_tid = crate::sync::futex::FUXWATCH_OWNER_TID.load(Relaxed2);
             let park_tgid = crate::sync::futex::FUXPARK_TGID.load(Relaxed2);
-            let my_tgid = unsafe { (*current).tgid() } as u32;
+            let my_tgid = cur.tgid() as u32;
             let is_leader = dying_pid == my_tgid;
             let frozen = crate::sync::futex::rwfrz_tgid_frozen(my_tgid);
             #[cfg(feature = "x86_64")]
             let segv = crate::arch::x86_64::trap::segv_hist_age(dying_pid);
             #[cfg(not(feature = "x86_64"))]
             let segv: Option<(u64, u64)> = None;
-            // Edge B (114th): the txnhunt LIVE OWING arm — a thread (or
+            // Edge B (114th): the LIVE OWING arm — a thread (or
             // any thread of a tgid) the audit last saw owing a sync
             // binder reply. The frozen-word arm below is blind for the
             // first 60 s of a wedge; this arm catches the silent
@@ -1354,21 +1325,20 @@ pub fn do_exit(exit_code: i32) -> ! {
             // lock-free (see binder::txn_owing_of).
             let (owing_n, owing_txn, owing_stid) =
                 crate::ipc::binder::txn_owing_of(my_tgid, dying_pid);
-            let hit = (owner_tid != 0 && dying_pid == owner_tid)
-                || (park_tgid != 0 && my_tgid == park_tgid)
+            let hit = (park_tgid != 0 && my_tgid == park_tgid)
                 || (!is_leader && frozen)
                 || segv.is_some()
                 || owing_n > 0;
             if hit {
-                let comm_b = unsafe { (*current).comm() };
+                let comm_b = cur.comm();
                 let comm = core::str::from_utf8(comm_b.as_slice())
                     .unwrap_or("")
                     .trim_end_matches('\0');
-                let lastsys = unsafe { (*current).last_syscall_nr.load(Relaxed2) };
-                let pending = unsafe { (*current).pending.signal.load(Relaxed2) };
+                let lastsys = cur.last_syscall_nr.load(Relaxed2);
+                let pending = cur.pending.signal.load(Relaxed2);
                 // Group-exit state: distinguishes exit_group/fatal-group
                 // (do_exit_group publishes it) from a single thread exit.
-                let (group_exiting, _group_code) = unsafe { (*current).signal_arc() }
+                let (group_exiting, _group_code) = cur.signal_arc()
                     .map(|ss| {
                         (
                             ss.group_exiting.load(Relaxed2),
@@ -1388,14 +1358,15 @@ pub fn do_exit(exit_code: i32) -> ! {
                 // Sender forensics for signal deaths (kill/tgkill carry
                 // si_pid; kernel-originated faults print si_code).
                 let (sender, sicode) = if exit_code < 0 {
-                    unsafe { (*current).pending.peek_info(-exit_code) }
+                    cur.pending
+                        .peek_info(-exit_code)
                         .map(|si| (si.si_pid, si.si_code))
                         .unwrap_or((0, 0))
                 } else {
                     (0, 0)
                 };
                 crate::pr_warn!(
-                    "HW-EXIT-OF-HOLDER tid={} comm='{}' tgid={} code={:#x} cause={} sig={} sender={} sicode={:#x} leader={} grpexit={} lastsys={} pend={:#x} segv_age_j={} segv_cr2lo={:#x} ownerlatch={} parklatch={} owing_n={} owing_txn={} owing_stid={}",
+                    "HW-EXIT-OF-HOLDER tid={} comm='{}' tgid={} code={:#x} cause={} sig={} sender={} sicode={:#x} leader={} grpexit={} lastsys={} pend={:#x} segv_age_j={} segv_cr2lo={:#x} parklatch={} owing_n={} owing_txn={} owing_stid={}",
                     dying_pid,
                     comm,
                     my_tgid,
@@ -1410,7 +1381,6 @@ pub fn do_exit(exit_code: i32) -> ! {
                     pending,
                     segv.map(|s| s.0).unwrap_or(0),
                     segv.map(|s| s.1).unwrap_or(0),
-                    owner_tid,
                     park_tgid,
                     owing_n,
                     owing_txn,
@@ -1438,7 +1408,7 @@ pub fn do_exit(exit_code: i32) -> ! {
     // return address (pt_regs at do_exit: the instruction after the
     // exit/exit_group syscall site in libc, or the interruption point
     // of a killed thread), the last-syscall latch with args, the parent
-    // (pid+comm) that will or will not reap, and the txnhunt owing
+    // (pid+comm) that will or will not reap, and the owing
     // snapshot. FuxStuck-gated like the holder block above.
     {
         use core::sync::atomic::Ordering::Relaxed as Rel;
@@ -1481,12 +1451,12 @@ pub fn do_exit(exit_code: i32) -> ! {
             // SAFETY: current is the running (exiting) task; the leader
             // pointer is fixed up by group_leader_ptr() and stays valid
             // until the group is reaped — later than this point.
-            let my_comm = unsafe { (*current).comm() };
-            let leader = unsafe { (*current).group_leader_ptr() };
+            let my_comm = cur.comm();
+            let leader = cur.group_leader_ptr();
             let leader_comm: &[u8; 16] = if leader.is_null() {
                 my_comm
             } else {
-                unsafe { (*leader).comm() }
+                crate::process::edges::borrow_task(leader).comm()
             };
             let my_named = comm_matches(my_comm);
             if my_named || comm_matches(leader_comm) {
@@ -1498,9 +1468,10 @@ pub fn do_exit(exit_code: i32) -> ! {
                 // named threads) always prints; a match via the LEADER
                 // comm alone prints only for non-benign deaths (signal,
                 // group exit, leader death, nonzero code).
-                let my_tgid_early = unsafe { (*current).tgid() } as u32;
+                let my_tgid_early = cur.tgid() as u32;
                 let is_leader_early = dying_pid == my_tgid_early;
-                let grp_early = unsafe { (*current).signal_arc() }
+                let grp_early = cur
+                    .signal_arc()
                     .map(|ss| ss.group_exiting.load(Rel))
                     .unwrap_or(false);
                 let benign_churn =
@@ -1514,17 +1485,18 @@ pub fn do_exit(exit_code: i32) -> ! {
                     let leader_name = core::str::from_utf8(leader_comm)
                         .unwrap_or("")
                         .trim_end_matches('\0');
-                    let my_tgid = unsafe { (*current).tgid() } as u32;
+                    let my_tgid = cur.tgid() as u32;
                     let is_leader = dying_pid == my_tgid;
                     // Parent at death time (pid + comm for the reaping
                     // question). None/implausible = racing reaper or an
                     // already-freed parent pointer.
-                    let (ppid, pcomm) = match unsafe { (*current).parent_ptr() } {
-                        Some(pp) if Task::is_plausible_task_ptr(pp) => unsafe {
+                    let (ppid, pcomm) = match cur.parent_ptr() {
+                        Some(pp) if Task::is_plausible_task_ptr(pp) => {
+                            let pp_ref = crate::process::edges::borrow_task(pp as *mut Task);
                             (
-                                (*pp).pid(),
+                                pp_ref.pid(),
                                 alloc::string::String::from(
-                                    core::str::from_utf8((*pp).comm())
+                                    core::str::from_utf8(pp_ref.comm())
                                         .unwrap_or("")
                                         .trim_end_matches('\0'),
                                 ),
@@ -1532,10 +1504,10 @@ pub fn do_exit(exit_code: i32) -> ! {
                         },
                         _ => (0, alloc::string::String::from("?")),
                     };
-                    let lastsys = unsafe { (*current).last_syscall_nr.load(Rel) } as i64;
-                    let la0 = unsafe { (*current).last_syscall_a0.load(Rel) };
-                    let la1 = unsafe { (*current).last_syscall_a1.load(Rel) };
-                    let (group_exiting, _group_code) = unsafe { (*current).signal_arc() }
+                    let lastsys = cur.last_syscall_nr.load(Rel) as i64;
+                    let la0 = cur.last_syscall_a0.load(Rel);
+                    let la1 = cur.last_syscall_a1.load(Rel);
+                    let (group_exiting, _group_code) = cur.signal_arc()
                         .map(|ss| {
                             (ss.group_exiting.load(Rel), ss.group_exit_code.load(Rel))
                         })
@@ -1552,7 +1524,8 @@ pub fn do_exit(exit_code: i32) -> ! {
                     // Sender forensics for signal deaths (kill/tgkill
                     // carry si_pid; kernel-forced kills print si_code).
                     let (sender, sicode) = if exit_code < 0 {
-                        unsafe { (*current).pending.peek_info(-exit_code) }
+                        cur.pending
+                            .peek_info(-exit_code)
                             .map(|si| (si.si_pid, si.si_code))
                             .unwrap_or((0, 0))
                     } else {
@@ -1560,24 +1533,9 @@ pub fn do_exit(exit_code: i32) -> ! {
                     };
                     // The exit caller's user return address (see the
                     // RWFRZ-THREADEXIT precedent above for the cfg split).
-                    let exrip = {
-                        let pr = unsafe { (*current).pt_regs() };
-                        if pr.is_null() {
-                            0u64
-                        } else {
-                            #[cfg(feature = "x86_64")]
-                            {
-                                unsafe { (*pr).rip }
-                            }
-                            #[cfg(feature = "riscv64")]
-                            {
-                                unsafe { (*pr).epc }
-                            }
-                            #[cfg(not(any(feature = "riscv64", feature = "x86_64")))]
-                            {
-                                0u64
-                            }
-                        }
+                    let exrip = match cur.pt_regs_ref() {
+                        Some(pr) => crate::process::task::pt_user_pc(pr),
+                        None => 0u64,
                     };
                     let (owing_n, owing_txn, owing_stid) =
                         crate::ipc::binder::txn_owing_of(my_tgid, dying_pid);
@@ -1626,13 +1584,13 @@ pub fn do_exit(exit_code: i32) -> ! {
     // an FFRT/binder worker that exits while holding a userspace
     // ffrt::mutex leaves every later locker parked forever with no
     // kernel-visible holder (the mutex has no owner field in the
-    // image's libffrt). rux:txnhunt (retired dfx=txnhunt) prints every NON-LEADER exit in
+    // image's libffrt). The txnhang-gated audit prints every NON-LEADER exit in
     // the registered samgr pid, bounded to 64/boot.
     {
         use core::sync::atomic::Ordering::Relaxed;
         static THEXIT_N: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
-        let tgid = unsafe { (*current).tgid() };
+        let tgid = cur.tgid();
         let is_leader = dying_pid == tgid;
         if !is_leader
             && crate::trace::EVENT_TXNHANG.armed()
@@ -1640,10 +1598,10 @@ pub fn do_exit(exit_code: i32) -> ! {
             && tgid == crate::ipc::binder::binder_sareg_samgr_pid()
             && THEXIT_N.fetch_add(1, Relaxed) < 64
         {
-            let comm = core::str::from_utf8(unsafe { (*current).comm() })
+            let comm = core::str::from_utf8(cur.comm())
                 .unwrap_or("")
                 .trim_end_matches('\0');
-            // HOTPATH-PRINT: rux:txnhunt (retired dfx=txnhunt)-gated samgr thread exit line.
+            // HOTPATH-PRINT: txnhang-gated samgr thread exit line.
             crate::pr_warn!(
                 "SAMGR-THREADEXIT tid={} comm='{}' code={}",
                 dying_pid,
@@ -1673,29 +1631,14 @@ pub fn do_exit(exit_code: i32) -> ! {
                 && tgid == watch_tgid
                 && UDEXIT_N.fetch_add(1, Relaxed) < 128
             {
-                let comm_b = unsafe { (*current).comm() };
+                let comm_b = cur.comm();
                 let comm = core::str::from_utf8(comm_b.as_slice())
                     .unwrap_or("")
                     .trim_end_matches('\0');
-                let lastsys = unsafe { (*current).last_syscall_nr.load(Relaxed) };
-                let urip = {
-                    let pr = unsafe { (*current).pt_regs() };
-                    if pr.is_null() {
-                        0u64
-                    } else {
-                        #[cfg(feature = "x86_64")]
-                        {
-                            unsafe { (*pr).rip }
-                        }
-                        #[cfg(feature = "riscv64")]
-                        {
-                            unsafe { (*pr).epc }
-                        }
-                        #[cfg(not(any(feature = "riscv64", feature = "x86_64")))]
-                        {
-                            0u64
-                        }
-                    }
+                let lastsys = cur.last_syscall_nr.load(Relaxed);
+                let urip = match cur.pt_regs_ref() {
+                    Some(pr) => crate::process::task::pt_user_pc(pr),
+                    None => 0u64,
                 };
                 // HOTPATH-PRINT: thread exits of the watched tgid.
                 crate::pr_warn!(
@@ -1716,7 +1659,7 @@ pub fn do_exit(exit_code: i32) -> ! {
                     // SAFETY: current is the calling task; read-only walk
                     // of its own user stack (the frames are intact at
                     // do_exit time).
-                    unsafe { crate::sync::futex::apppark_rets_public(current) };
+                    crate::process::edges::apppark_rets(cur);
                 }
             }
         }
@@ -1733,10 +1676,10 @@ pub fn do_exit(exit_code: i32) -> ! {
         use core::sync::atomic::Ordering::Relaxed;
         static NOSPWN_N: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
-        let is_leader = unsafe { (*current).pid() == (*current).tgid() };
-        let execd = unsafe { (*current).did_exec.load(Relaxed) };
+        let is_leader = cur.pid() == cur.tgid();
+        let execd = cur.did_exec.load(Relaxed);
         if is_leader && !execd && NOSPWN_N.fetch_add(1, Relaxed) < 8 {
-            let comm = core::str::from_utf8(unsafe { (*current).comm() })
+            let comm = core::str::from_utf8(cur.comm())
                 .unwrap_or("")
                 .trim_end_matches('\0');
             let mut line = alloc::string::String::from("NOSPAWN-EXIT pid=");
@@ -1747,24 +1690,24 @@ pub fn do_exit(exit_code: i32) -> ! {
                 dying_pid, comm, exit_code
             );
             for i in 0..crate::process::task::BIRTH_CALLS_LEN {
-                let nr = unsafe { (*current).birth_calls[i].load(Relaxed) };
+                let nr = cur.birth_calls[i].load(Relaxed);
                 if nr == 0 {
                     break; // ring not filled past here
                 }
-                let a0 = unsafe { (*current).birth_a0[i].load(Relaxed) };
+                let a0 = cur.birth_a0[i].load(Relaxed);
                 let _ = write!(line, " {}:{:#x}", nr & 0xffff, a0);
             }
             crate::pr_debug!("{}", line);
         }
     }
 
-    // forkprof (cmdline forkprof=1): leader-arm phase timings. The probe
+    // forkprof (enable_debug_forkprof): leader-arm phase timings. The probe
     // rig's children are single-threaded, so the leader arm is the exit
     // cost lmbench attributes to fork+exit.
-    let fp = crate::dfx::forkprof::on() && dying_pid == unsafe { (*current).tgid() };
-    let fp_t0 = if fp { crate::dfx::forkprof::now() } else { 0 };
+    let fp = crate::debug::forkprof::on() && dying_pid == cur.tgid();
+    let fp_t0 = if fp { crate::debug::forkprof::now() } else { 0 };
     if fp {
-        crate::dfx::forkprof::trace(crate::dfx::forkprof::T_EXIT_ENTRY, dying_pid);
+        crate::debug::forkprof::trace(crate::debug::forkprof::T_EXIT_ENTRY, dying_pid);
     }
 
     // The sched:sched_process_exit tracepoint, recorded at do_exit entry
@@ -1772,18 +1715,17 @@ pub fn do_exit(exit_code: i32) -> ! {
     // thread group to its last live thread — nr_threads has not been
     // decremented yet, so 1 means this is it. Gated behind armed().
     if crate::trace::EVENT_SCHED_PROCESS_EXIT.armed() {
-        // SAFETY: current is the exiting task, pinned by being the
-        // running context.
-        unsafe {
-            let words = crate::trace::comm_to_words(&*(*current).comm());
+        // cur is the exiting task, pinned by being the running context.
+        {
+            let words = crate::trace::comm_to_words(cur.comm());
             crate::trace::record(
                 &crate::trace::EVENT_SCHED_PROCESS_EXIT,
                 [
                     words[0],
                     words[1],
-                    (*current).pid() as u64,
-                    (*current).prio() as u64,
-                    ((*current).nr_threads() <= 1) as u64,
+                    cur.pid() as u64,
+                    cur.prio() as u64,
+                    (cur.nr_threads() <= 1) as u64,
                     0,
                     0,
                     0,
@@ -1798,7 +1740,7 @@ pub fn do_exit(exit_code: i32) -> ! {
     // since we are the currently executing task and will never return
     // from this function. One consolidated reference.
     // SAFETY: we are `current`; do_exit never returns.
-    let cur = unsafe { &mut *current };
+
     {
         // sc129 (Session P): the OH app children's FFRT worker threads are
         // CREATED (clone CLONE_THREAD succeeds, census pid logged) and then
@@ -1869,9 +1811,11 @@ pub fn do_exit(exit_code: i32) -> ! {
                     .trim_end_matches('\0');
                 // SAFETY: the leader is a live ring member (group not
                 // yet torn down at this point of do_exit).
-                let lc = core::str::from_utf8(unsafe { &*cur.group_leader_ptr() }.comm())
-                    .unwrap_or("")
-                    .trim_end_matches('\0');
+                let lc = core::str::from_utf8(
+                    crate::process::edges::borrow_task(cur.group_leader_ptr()).comm(),
+                )
+                .unwrap_or("")
+                .trim_end_matches('\0');
                 crate::pr_warn!(
                     "thead-exit: tid {} comm='{}' leader='{}' code={} calls:{} fails:{}",
                     cur.pid(),
@@ -1894,13 +1838,13 @@ pub fn do_exit(exit_code: i32) -> ! {
         );
         let current_pid = cur.pid();
         let leader = cur.group_leader_ptr();
-        let is_leader = leader == current;
+        let is_leader = leader as *const Task == cur as *const Task;
         let parent_pid = if is_leader {
             cur.ppid()
         } else {
-            // Threads share the leader's real parent.
-            // SAFETY: leader resolved from the ring above; still live.
-            unsafe { (*leader).ppid() }
+            // Threads share the leader's real parent; the leader was
+            // resolved from the ring above and is still live.
+            crate::process::edges::borrow_task(leader).ppid()
         };
 
         // ===== Journal handle unwind =====
@@ -1915,15 +1859,14 @@ pub fn do_exit(exit_code: i32) -> ! {
         // stack and can never reach ext4_journal_stop itself. The
         // registered dirty buffers stay in the transaction for the next
         // stopper to commit; nothing else in the handle needs release.
-        // SAFETY: the current-task handle owns this journalling slot;
-        // the calls document their per-task exclusivity.
-        unsafe {
-            if let Some(handle_ptr) = crate::fs::ext4::namei::get_current_handle() {
-                let txn = (*handle_ptr).h_transaction.clone();
-                if let Some(txn) = txn {
+        // The current-task handle owns this journalling slot; the
+        // edges document their per-task exclusivity (INV-PROC-JOURNAL-1).
+        {
+            if let Some(handle) = crate::process::edges::journal_handle(cur) {
+                if let Some(txn) = handle.h_transaction.clone() {
                     txn.t_updates.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
                 }
-                crate::fs::ext4::namei::clear_current_handle();
+                crate::process::exit::clear_journal_handle(cur);
             }
         }
 
@@ -1990,9 +1933,9 @@ pub fn do_exit(exit_code: i32) -> ! {
         // default-action path (handle_default_signal -> do_exit_group)
         // and the direct trap paths (SIGSEGV/SIGILL/... -> do_exit).
         if exit_code < 0 && crate::process::coredump::signal_makes_core(-exit_code) {
-            // SAFETY: current is the exiting task (do_coredump's
-            // contract; it never runs twice for one task).
-            unsafe { crate::process::coredump::do_coredump(current, -exit_code) };
+            // cur is the exiting task (do_coredump's contract; it never
+            // runs twice for one task).
+            crate::process::coredump::do_coredump(cur, -exit_code);
         }
 
         crate::pr_debug!("exit: pid={}, tgid={}, exit_code={}, ppid={} ({})",
@@ -2035,17 +1978,6 @@ pub fn do_exit(exit_code: i32) -> ! {
             );
         }
 
-        #[cfg(feature = "dfx-futex-trace")]
-        {
-            use crate::dfx::taskdump::{taskdump_dec, taskdump_raw_line};
-            taskdump_raw_line(b"FTX EXIT pid=");
-            taskdump_dec(current_pid as u64);
-            taskdump_raw_line(b" code=");
-            taskdump_dec(exit_code as i64 as u64);
-            taskdump_raw_line(b" threads=");
-            taskdump_dec(cur.nr_threads() as u64);
-            taskdump_raw_line(b"\n");
-        }
 
         // Set exit code
         cur.set_exit_code(exit_code);
@@ -2081,12 +2013,11 @@ pub fn do_exit(exit_code: i32) -> ! {
                 // (LTP getrusage03's pre_wait assertion). The fold lives
                 // in release_task; exit only captures exit_maxrss_kb.
             } else {
-                // SAFETY: the leader is alive (we are its member; the
-                // ring decrement happens below).
-                unsafe {
-                    (*leader).utime_ticks.fetch_add(u, Relaxed);
-                    (*leader).stime_ticks.fetch_add(s, Relaxed);
-                }
+                // The leader is alive (we are its member; the ring
+                // decrement happens below).
+                let leader_ref = crate::process::edges::borrow_task(leader);
+                leader_ref.utime_ticks.fetch_add(u, Relaxed);
+                leader_ref.stime_ticks.fetch_add(s, Relaxed);
             }
         }
 
@@ -2100,15 +2031,15 @@ pub fn do_exit(exit_code: i32) -> ! {
         // Both write into user memory and futex-wake with THIS task's mm
         // as the key identity; once set_address_space(None) runs the key
         // is unobtainable and the user words unreachable.
-        exit_robust_list(current);
-        exit_clear_child_tid(current);
+        exit_robust_list(cur);
+        exit_clear_child_tid(cur);
 
         // ===== cgroup v2 (U1b): leave the cgroup + settle memory =====
         // Drops cgroup membership (pids.current / cgroup.procs) and
         // uncharges the task's mmap(2) memory ledger — see
         // sched::cgroup::cgroup_exit for why the ledger, not total_vm,
         // is the uncharge unit.
-        crate::sched::cgroup::cgroup_exit(current);
+        crate::sched::cgroup::cgroup_exit(cur);
 
         // ===== exit_mm: drop THIS task's mm reference =====
         // Linux exit_mm discipline:
@@ -2130,19 +2061,9 @@ pub fn do_exit(exit_code: i32) -> ! {
         //   inside MmStruct::drop — exactly once per mm, which subsumes
         //   the old strong_count==1 pre-check here (LTP shmat01 family).
         if cur.address_space_arc().is_some() {
-            // SAFETY: reads the boot-time root table constant.
-            let kernel_ppn = unsafe { crate::arch::mm::mmu_init::root_page_table_ppn() };
-            let current_ppn = crate::arch::mm::read_satp() as u64 & 0xF_FFFF_FFFF_FFFF;
-            if current_ppn != kernel_ppn {
-                // SAFETY: switching to the kernel root page table; the
-                // kernel linear mapping is present in every address space's
-                // kernel portion and in ROOT_PAGE_TABLE itself.
-                unsafe {
-                    crate::mm::switch_address_space(kernel_ppn, 0);
-                }
-            }
+            crate::process::edges::switch_to_kernel_root_on_exit();
         }
-        let fp_t_mmdrop = if fp { crate::dfx::forkprof::now() } else { 0 };
+        let fp_t_mmdrop = if fp { crate::debug::forkprof::now() } else { 0 };
         cur.set_address_space(None);
         cur.clear_active_mm();
         // (fork-frag lane) exit is the other natural table-churn point:
@@ -2151,26 +2072,44 @@ pub fn do_exit(exit_code: i32) -> ! {
         // without the protocol).
         crate::arch::mm::pt_pending_drain();
         if fp {
-            crate::dfx::forkprof::add(crate::dfx::forkprof::P_EX_MMDROP, fp_t_mmdrop);
-            crate::dfx::forkprof::trace(crate::dfx::forkprof::T_MMDROP_DONE, dying_pid);
+            crate::debug::forkprof::add(crate::debug::forkprof::P_EX_MMDROP, fp_t_mmdrop);
+            crate::debug::forkprof::trace(crate::debug::forkprof::T_MMDROP_DONE, dying_pid);
         }
 
         // Wake vfork parent (if any) — child has dropped the shared address
         // space, so the parent can safely resume.  This must happen before
         // ZOMBIE state so that the parent sees the child is still valid.
-        crate::process::task::vfork_wake_parent(current);
+        crate::process::task::vfork_wake_parent(cur);
 
         // ===== exit_files: Release file descriptor table reference =====
         cur.set_fdtable(None);
 
+        // ===== exit_fs / exit_task_namespaces =====
+        // The fs_struct and the mount-namespace reference are released
+        // here, in the exiting task's own context (reference do_exit():
+        // exit_fs() and exit_task_namespaces() both run before
+        // exit_notify()). The last Arc<MountNamespace> reference may run
+        // MountNamespace::drop, which unmounts the namespace's mounts
+        // under the VFS state lock — process-context work. Until now
+        // neither reference was dropped on this path (only the non-leader
+        // arm below dropped fs), so both reached the storage free:
+        // delayed_put_task_struct runs in the RCU softirq, and its
+        // drop_task_in_place unmounted a namespace in interrupt context on
+        // top of whatever the interrupted task held. OH boot, 2026-12-05:
+        // CPU 1 spun in Arc::drop_slow on a namespace lock inside
+        // RCU_SOFTIRQ with systemui interrupted underneath, and the other
+        // three CPUs queued on VFS_STATE.
+        cur.set_fs(None);
+        cur.ns_mount = None;
+
         // ===== Clean up futex waiters =====
-        crate::sync::futex::futex_cleanup(current);
+        crate::sync::futex::futex_cleanup(cur);
         // PI futexes: release held locks (owner-died handoff to the top
         // waiter) and leave every PI wait queue.
-        crate::sync::futex_pi::futex_pi_exit_cleanup(current);
+        crate::sync::futex_pi::futex_pi_exit_cleanup(cur);
 
         // ===== Clean up POSIX MQ fd entries =====
-        crate::ipc::posix_mq::mq_fds_cleanup(current);
+        crate::ipc::posix_mq::mq_fds_cleanup(cur);
 
         // ===== Disarm interval timers (ITIMER_REAL/VIRTUAL/PROF) =====
         for i in 0..3 {
@@ -2191,7 +2130,7 @@ pub fn do_exit(exit_code: i32) -> ! {
         }
 
         // ===== Reverse SEM_UNDO adjustments =====
-        crate::ipc::sysv_sem::sem_undo_exit(current);
+        crate::ipc::sysv_sem::sem_undo_exit(cur);
 
         // ===== Orphan reparenting (review PROC-P03) =====
         // Children of a dying task must be re-attached (a surviving
@@ -2200,13 +2139,11 @@ pub fn do_exit(exit_code: i32) -> ! {
         // freed (ppid()/for_each_child UAF) and orphaned ZOMBIEs are
         // never reaped — the PID space leaks monotonically.
         // Applies to threads too: a thread may have fork()ed children.
-        // SAFETY: process-tree mutations take PROCESS_TREE_LOCK inside.
-        let fp_t_rep = if fp { crate::dfx::forkprof::now() } else { 0 };
-        unsafe {
-            reparent_children_to_init(current);
-        }
+        // Process-tree mutations take PROCESS_TREE_LOCK inside.
+        let fp_t_rep = if fp { crate::debug::forkprof::now() } else { 0 };
+        reparent_children_to_init(cur);
         if fp {
-            crate::dfx::forkprof::add(crate::dfx::forkprof::P_EX_REPARENT, fp_t_rep);
+            crate::debug::forkprof::add(crate::debug::forkprof::P_EX_REPARENT, fp_t_rep);
         }
 
         // ===== Thread-group split =====
@@ -2215,7 +2152,7 @@ pub fn do_exit(exit_code: i32) -> ! {
             // Our mm Arc reference is already dropped above; other members
             // keep the address space alive.
             cur.signal = None; // shared with the leader; drop our ref
-            cur.set_fs(None); // CLONE_FS-shared; drop our ref
+            // (fs and the mount namespace were released above, on the common path.)
 
             // Park on the leader's dead list BEFORE leaving the ring.
             // Ordering matters: nr_threads hits 1 in thread_group_leave,
@@ -2231,30 +2168,52 @@ pub fn do_exit(exit_code: i32) -> ! {
             // release_task waits for ring members to be DEAD first).
             if !leader.is_null() {
                 // SAFETY: the leader is alive; the list is lock-guarded.
-                unsafe { (*leader).dead_threads.lock().push(current) };
+                crate::process::edges::borrow_task(leader).dead_threads.lock().push(cur as *mut Task);
+            } else {
+                // ORPHAN-THREAD ADOPTION (K1, 2026-11-30 stress round):
+                // leader is null (already released — we are the orphaned
+                // last member). The old code parked NOWHERE: no list ever
+                // carried this Task, sweep_dead_threads had no trigger,
+                // and the Task stayed parked with (a) its kernel_stack
+                // unfreed (128KB leaked per orphan) and (b) its
+                // running_on_cpu claim UNCLEARED — the orphan-watch then
+                // reported LIVECLAIM on the structurally-live claim,
+                // PHANTOM-RELINK re-linked the dead task onto a runqueue,
+                // and its resume clobbered the freshly-allocated idle
+                // stack (the K1 idle-jump panic, 16-way monkey 8/16).
+                // Adopt onto init's dead_threads: init lives to shutdown,
+                // and every later thread exit opportunistically sweeps
+                // init's list (the same adoption symmetry as
+                // reparent_children_to_init above).
+                // crate::process::find_task_by_pid returns Option<&'static
+                // mut Task> (safe aliasing through the slot table; pid 1
+                // lives until shutdown — same contract as
+                // reparent_children_to_init).
+                if let Some(init_ref) = crate::process::find_task_by_pid(1) {
+                    init_ref.dead_threads.lock().push(cur as *mut Task);
+                }
+                // init absent (early boot): leak as before — nothing
+                // below frees it either way.
             }
 
             // Leave the ring (decrements the leader's nr_threads) — AFTER
             // the mm drop and the dead-list park.
-            let leader = Task::thread_group_leave(current);
+            let leader = Task::thread_group_leave(cur);
 
             // r16 (mechanism B, re-landed on the RELEASE-DEFER drain): the
-            // sweep below can SLEEP — free_dead_member ->
-            // synchronize_rcu_bounded_pollfirst/_sleepy arms a PID-keyed
-            // one-shot timer wake for every 1-jiffy poll round (and the
-            // deferred-release finisher at the sweep's tail parks the same
-            // way). Freeing our pid BEFORE the sweep made each such wake
+            // sweep below can SLEEP — free_dead_member's wait for a dead
+            // member's final switch-out yields with schedule() (and the
+            // deferred-release finisher at the sweep's tail waits the same
+            // way). Freeing our pid BEFORE the sweep made a timed wake
             // unresolvable: the expiry hit a freed (possibly reused) pid,
             // WAKE-PID-MISS dropped the token, and the waiter parked past
             // its own deadline — the bound is only re-checked on wake, so
             // the "bounded" wait became a permanent mid-exit sleep (the GB
             // worker wedges; the OH SIGKILL storms reproduce the class).
-            // The hash remove + free now run AFTER the sweep: the tid
-            // lingers only across the sweep, the task never returns to
-            // userspace, and a tgkill/gettid racing this window observes a
-            // PF_EXITING task — the reference's own pre-reap shape.
-            // rcu.rs keeps an independent guard (RCU-SLEEPY-PID-FREE) for
-            // any future pid-then-sleep order.
+            // The hash remove + free run AFTER the sweep: the tid lingers
+            // only across the sweep, the task never returns to userspace,
+            // and a tgkill/gettid racing this window observes a PF_EXITING
+            // task — the reference's own pre-reap shape.
 
             // Opportunistically reclaim older dead members (frees stacks of
             // previously-joined threads; `current` is skipped — on_cpu).
@@ -2298,11 +2257,11 @@ pub fn do_exit(exit_code: i32) -> ! {
         // exit_group), kill them and wait for the drain before tearing
         // down the shared-mm-dependent state any further.
         if cur.nr_threads() > 1 {
-            kill_other_threads(current);
+            kill_other_threads(cur);
             // NOT killable: an exiting leader cannot unwind, and the
             // shared-mm teardown below requires the drain (see the
             // wait_for_thread_group_death doc).
-            wait_for_thread_group_death(current, false);
+            wait_for_thread_group_death(cur, false);
         }
 
         // ===== pid-namespace init exit: tear the namespace down =====
@@ -2324,7 +2283,7 @@ pub fn do_exit(exit_code: i32) -> ! {
             // until this is root-caused.
             // SAFETY: current is the raw pointer to the calling task,
             // valid because we are it.
-            let ccomm = unsafe { alloc::string::String::from(cur.comm_str()) };
+            let ccomm = alloc::string::String::from(cur.comm_str());
             let ns_addr = dying_ns
                 .as_ref()
                 .map(|d| alloc::sync::Arc::as_ref(d) as *const _ as usize)
@@ -2382,14 +2341,14 @@ pub fn do_exit(exit_code: i32) -> ! {
         // reboot(2) cascade (never returns) unless one is already in
         // flight — that caller is waiting for exactly this exit.
         if current_pid == 1 {
-            crate::syscall::process::init_exited_fallback_cascade();
+            crate::process::reboot::init_exited_fallback_cascade();
         }
 
         // R9-3: close the preempt window between ZOMBIE and the deferred
         // notify — a timer IRQ landing here would schedule() us out with
         // state != RUNNING, and lines below (the notify arm) would never
         // run: the parent's only wake source lost.
-        let fp_t_notify = if fp { crate::dfx::forkprof::now() } else { 0 };
+        let fp_t_notify = if fp { crate::debug::forkprof::now() } else { 0 };
         crate::interrupt::preempt::preempt_count_add(1);
         // Set process state to Zombie
         cur.set_state(TaskState::new(TaskState::ZOMBIE));
@@ -2432,33 +2391,19 @@ pub fn do_exit(exit_code: i32) -> ! {
         // not it differs from the captured pid — same pid is the
         // identity case).
         let notify_parent: u32 = match cur.parent_ptr() {
-            Some(pp) if Task::is_plausible_task_ptr(pp) => unsafe { (*pp).pid() },
+            Some(pp) if Task::is_plausible_task_ptr(pp) => {
+                crate::process::edges::borrow_task(pp as *mut Task).pid()
+            }
             _ => 0,
         };
         if notify_parent != 0 {
             crate::sched::defer_exit_notify(notify_parent, current_pid);
         }
         crate::interrupt::preempt::preempt_count_sub(1);
-        // 125th waitid leg: reaper forensics — record + print every
-        // leader ZOMBIE (exit time, decoded status, parent, SPAWN age,
-        // last-syscall latch) so the REAP4/REAPW arms can time the reap
-        // and ZLINGER can catch the never-reaped case. rux:schedtrace (retired dfx=schedtrace)-
-        // gated (dfx/reaper.rs). Non-leaders never reach ZOMBIE (the
-        // deferred-release tail above), so this fires per process.
-        if crate::dfx::reaper::on() {
-            crate::dfx::reaper::on_zombie(
-                current_pid,
-                exit_code,
-                notify_parent,
-                cur.comm(),
-                cur.last_syscall_nr.load(core::sync::atomic::Ordering::Relaxed),
-                cur.last_syscall_a0.load(core::sync::atomic::Ordering::Relaxed),
-            );
-        }
         if fp {
-            crate::dfx::forkprof::add(crate::dfx::forkprof::P_EX_NOTIFY, fp_t_notify);
-            crate::dfx::forkprof::add(crate::dfx::forkprof::P_EX_TOTAL, fp_t0);
-            crate::dfx::forkprof::trace(crate::dfx::forkprof::T_NOTIFY_DONE, dying_pid);
+            crate::debug::forkprof::add(crate::debug::forkprof::P_EX_NOTIFY, fp_t_notify);
+            crate::debug::forkprof::add(crate::debug::forkprof::P_EX_TOTAL, fp_t0);
+            crate::debug::forkprof::trace(crate::debug::forkprof::T_NOTIFY_DONE, dying_pid);
         }
 
         // ===== do_task_dead: Final schedule, never returns =====
@@ -2483,8 +2428,8 @@ pub fn do_exit(exit_code: i32) -> ! {
 /// - fatal default signal actions (Linux do_group_exit semantics: a fatal
 ///   signal in ANY thread kills the process)
 pub fn do_exit_group(exit_code: i32) -> ! {
-    let current = match crate::sched::current() {
-        Some(c) => c as *mut Task,
+    let cur = match crate::sched::current() {
+        Some(c) => c,
         None => do_exit(exit_code),
     };
     // gdm bring-up r9-r14: every daemon storm-death funnels through here
@@ -2503,11 +2448,11 @@ pub fn do_exit_group(exit_code: i32) -> ! {
     // hunt) so the exit path stays off the console.
     {
         // SAFETY: current is the raw pointer to the calling task.
-        let ccomm = unsafe { (*current).comm_str() };
-        let pend = unsafe { (*current).pending.signal.load(core::sync::atomic::Ordering::Relaxed) };
+        let ccomm = cur.comm_str();
+        let pend = cur.pending.signal.load(core::sync::atomic::Ordering::Relaxed);
         crate::pr_debug!(
             "EXITGRP: pid={} comm='{}' code={} pending=0x{:x}",
-            unsafe { (*current).pid() },
+            cur.pid(),
             ccomm,
             exit_code,
             pend
@@ -2520,14 +2465,14 @@ pub fn do_exit_group(exit_code: i32) -> ! {
     // signal 9" (reference signal_group_exit; LTP mq_notify03 exit(0)
     // from the mq callback thread).
     // SAFETY: current is the running task (matched above), non-null.
-    let signal_arc = unsafe { (*current).signal_arc() };
+    let signal_arc = cur.signal_arc();
     if let Some(ss) = signal_arc {
         ss.group_exit_code
             .store(exit_code, core::sync::atomic::Ordering::Release);
         ss.group_exiting
             .store(true, core::sync::atomic::Ordering::Release);
     }
-    kill_other_threads(current);
+    kill_other_threads(cur);
     do_exit(exit_code)
 }
 
@@ -2540,10 +2485,9 @@ pub fn do_exit_group(exit_code: i32) -> ! {
 /// transitions to ZOMBIE and under the process-tree lock, so no child can
 /// observe a dangling parent.
 ///
-/// # Safety
 /// `dying` is the currently running task; child pointers come from its
 /// children list and are protected by PROCESS_TREE_LOCK.
-unsafe fn reparent_children_to_init(dying: *mut Task) {
+fn reparent_children_to_init(dying: &Task) {
     use crate::process::task::TaskState;
 
     // init task (PID 1); falls back to no-op when absent (early boot).
@@ -2563,6 +2507,7 @@ unsafe fn reparent_children_to_init(dying: *mut Task) {
     // final8 kernel panic walked a parent pointer that had been written
     // into exactly such a freed dest.
     let mut dest_pin: *mut Task = core::ptr::null_mut();
+    let dying_p = dying as *const Task as *mut Task;
     // A dying THREAD's children go to a surviving member of its own
     // thread group first (Linux find_new_reaper): the group's remaining
     // threads keep group-wide wait visibility, so wait4/waitid callers
@@ -2570,9 +2515,9 @@ unsafe fn reparent_children_to_init(dying: *mut Task) {
     // survives do we fall through to the subreaper/init walk.
     {
         let _lock = crate::process::task::PROCESS_TREE_LOCK.lock();
-        let mut member = (*dying).next_thread_ptr();
+        let mut member = dying.next_thread_ptr();
         let mut guard = 0u32;
-        while (member as *const Task) != (dying as *const Task)
+        while (member as *const Task) != (dying_p as *const Task)
             && !member.is_null()
             && guard < 65536
         {
@@ -2585,11 +2530,11 @@ unsafe fn reparent_children_to_init(dying: *mut Task) {
             // moved here that its already-run reparent would never move
             // again. The freed-then-reaped dest left every moved child
             // (and its thread-group members) naming freed memory — the
-            // TREE-PARENT-DEAD draws of rux:treehunt (retired dfx=treehunt) +
-            // test/subreap_churn.c, and the ancestor sc304's subreaper
-            // walk faulted into.
-            let st = (*member).state();
-            let member_exiting = (*member).ti_flags()
+            // TREE-PARENT-DEAD draws of test/subreap_churn.c, and the
+            // ancestor sc304's subreaper walk faulted into.
+            let m_ref = crate::process::edges::borrow_task(member);
+            let st = m_ref.state();
+            let member_exiting = m_ref.ti_flags()
                 & crate::process::task::task_flags::TaskFlags::PF_EXITING.bits()
                 != 0;
             if !member_exiting
@@ -2600,14 +2545,14 @@ unsafe fn reparent_children_to_init(dying: *mut Task) {
                 // ring (thread_group_leave takes this lock) and a pinned
                 // member cannot be freed after leaving, so this fetch_add
                 // can never land in freed memory.
-                (*member)
+                m_ref
                     .task_refcnt
                     .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                 dest = member;
                 dest_pin = member;
                 break;
             }
-            member = (*member).next_thread_ptr();
+            member = m_ref.next_thread_ptr();
             guard += 1;
         }
     }
@@ -2619,15 +2564,15 @@ unsafe fn reparent_children_to_init(dying: *mut Task) {
         // LEADER's parent field instead (the maintained one; a zombie
         // leader's memory stays until reaped, and a leader cannot be
         // released while any member — us — is still alive).
-        let leader = (*dying).group_leader_ptr();
+        let leader = dying.group_leader_ptr();
         let chain_root = if leader.is_null()
             || leader as *const Task == dying as *const Task
         {
-            dying
+            dying_p
         } else {
-            leader as *mut Task
+            leader
         };
-        let mut p = (*chain_root).parent_ptr();
+        let mut p = crate::process::edges::borrow_task(chain_root).parent_ptr();
         let mut hops = 0;
         // The whole walk under the tree lock: every release_task of a
         // chain member has to pass remove_child under this lock first,
@@ -2640,50 +2585,65 @@ unsafe fn reparent_children_to_init(dying: *mut Task) {
             // The final8 panic died on `(*pp).signal` of a freed
             // ancestor at exit.rs:954; a stale hop now bails to init
             // instead of faulting.
+            //
+            // NO-HEAL (2026-12-04): the plausibility screen stays as the
+            // DETECTOR, but the silent bail-to-init is gone. The walk
+            // runs under PROCESS_TREE_LOCK from the LEADER's maintained
+            // parent field, and every chain release must pass
+            // remove_child under this lock first — no hop can be freed
+            // or stale by the locking discipline. A stale hop is a
+            // discipline violation (the final8 panic class); reparenting
+            // the orphans to init on the side hides it.
             if !Task::is_plausible_task_ptr(pp) {
+                crate::pr_err!(
+                    "BUG: subreaper walk hop 0x{:x} implausible after {} hops (parent chain discipline broken)",
+                    pp as usize,
+                    hops
+                );
+                crate::bug!();
+            }
+            if pp == dying_p || pp == init || hops > 64 {
                 break;
             }
-            if pp == dying as *const Task as *mut Task || pp == init || hops > 64 {
-                break;
-            }
-            let is_reaper = (*pp)
+            let is_reaper = crate::process::edges::borrow_task(pp)
                 .signal
                 .as_ref()
-                .and_then(|s| {
-                    // E8-REPAR follow-up (sc304 Oops): a recycled
-                    // ancestor's Task passed is_plausible_task_ptr but
-                    // its `signal` Arc slot held a USER-range garbage
-                    // pointer — AtomicBool::load faulted at
-                    // 0x7ff08b80f820 under this lock and the Oops-killed
-                    // task wedged the boot holding PROCESS_TREE_LOCK.
-                    // Validate the SignalStruct pointer's RANGE (same
-                    // linear-map window as the task check; SignalStruct
-                    // is heap-allocated inside it) before the atomic
-                    // load; garbage => treat the hop as non-reaper and
-                    // stop the walk here (dest stays init).
+                .map(|s| {
+                    // E8-REPAR follow-up (sc304 Oops) — NO-HEAL
+                    // (2026-12-04): the range check stays as the
+                    // DETECTOR; the old code treated a USER-range garbage
+                    // SignalStruct pointer as "non-reaper" and stopped
+                    // the walk (dest stays init), hiding tree/page
+                    // corruption. Under the tree lock a live hop's
+                    // signal slot cannot be garbage: panic.
                     const MAP_BASE: usize = crate::arch::mm::memory_layout::PAGE_OFFSET;
                     const MAP_SPAN: usize = 0x10_0000_0000; // 64 GiB
                     let raw = alloc::sync::Arc::as_ptr(s) as usize;
                     if raw < MAP_BASE || raw >= MAP_BASE + MAP_SPAN {
-                        return None;
+                        crate::pr_err!(
+                            "BUG: subreaper walk hop pid-level corruption: signal struct 0x{:x} out of kernel range",
+                            raw
+                        );
+                        crate::bug!();
                     }
-                    Some(s.is_child_subreaper.load(core::sync::atomic::Ordering::Acquire))
+                    s.is_child_subreaper.load(core::sync::atomic::Ordering::Acquire)
                 })
                 .unwrap_or(false);
-            let pp_exiting = (*pp).ti_flags()
+            let pp_exiting = crate::process::edges::borrow_task(pp)
+                .ti_flags()
                 & crate::process::task::task_flags::TaskFlags::PF_EXITING.bits()
                 != 0;
             if is_reaper && !pp_exiting {
                 dest = pp;
                 // Pin the subreaper dest under the same lock hold (same
                 // argument as the member pin above).
-                (*pp)
+                crate::process::edges::borrow_task(pp)
                     .task_refcnt
                     .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                 dest_pin = pp;
                 break;
             }
-            p = (*pp).parent_ptr();
+            p = crate::process::edges::borrow_task(pp).parent_ptr();
             hops += 1;
         }
     }
@@ -2704,14 +2664,14 @@ unsafe fn reparent_children_to_init(dying: *mut Task) {
     // loop links it — writing through freed sibling pointers and
     // planting freed nodes into dest's children list.
     let mut moved: alloc::vec::Vec<*mut Task> = alloc::vec::Vec::new();
-    (*dying).collect_children_pinned(&mut moved);
+    dying.collect_children_pinned(&mut moved);
 
     for child in moved {
         // E8-REPAR: atomic validate+unlink+relink. move_child skips a
         // child that a concurrent reaper already unlinked (claimed or
         // released) — after a false return the child may be freed memory
         // we must not touch beyond our own task_put.
-        let ok = (*dying).move_child(child, dest);
+        let ok = dying.move_child(child, dest);
         if !ok {
             Task::task_put(child);
             continue;
@@ -2720,7 +2680,7 @@ unsafe fn reparent_children_to_init(dying: *mut Task) {
         // PR_SET_PDEATHSIG: the old parent just died — deliver the signal
         // the child asked for (Linux: it fires on reparenting, before the
         // child could observe the orphaning).
-        let pdeath = (*child).pdeath_signal;
+        let pdeath = crate::process::edges::borrow_task(child).pdeath_signal;
         if pdeath != 0 {
             // OH bring-up forensics: the *_host services all die of a
             // kernel-origin SIGHUP; this print names pdeathsig as the
@@ -2730,29 +2690,36 @@ unsafe fn reparent_children_to_init(dying: *mut Task) {
             if PDEATH_TRACE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 100 {
                 crate::pr_info!(
                     "pdeath: pid {} tgid {} gets sig {} (parent pid {} tgid {} dying)",
-                    (*child).pid(), (*child).tgid(), pdeath,
-                    (*dying).pid(), (*dying).tgid()
+                    crate::process::edges::borrow_task(child).pid(),
+                    crate::process::edges::borrow_task(child).tgid(),
+                    pdeath,
+                    dying.pid(),
+                    dying.tgid()
                 );
             }
-            let _ = crate::signal::send_signal((*child).pid(), pdeath as i32);
+            let _ = crate::signal::send_signal(
+                crate::process::edges::borrow_task(child).pid(),
+                pdeath as i32,
+            );
         }
 
         // If the orphan is already a zombie, the new parent must be
         // notified so it reaps it — otherwise it would sit unreapable
         // forever.
-        if (*child).state() == TaskState::new(TaskState::ZOMBIE) {
-            let dest_pid = (*dest).pid();
+        let child_ref = crate::process::edges::borrow_task(child);
+        if child_ref.state() == TaskState::new(TaskState::ZOMBIE) {
+            let dest_pid = crate::process::edges::borrow_task(dest).pid();
             // Full do_notify_parent siginfo: the new parent's SA_SIGINFO
             // handlers decode the orphan zombie's outcome from
             // si_code/si_status.
             let mut info = crate::signal::SigInfo::child_exit(
-                (*child).pid(),
-                (*child).cred().uid,
-                (*child).exit_code(),
-                (*child).core_dumped(),
+                child_ref.pid(),
+                child_ref.cred().uid,
+                child_ref.exit_code(),
+                child_ref.core_dumped(),
             );
             // do_notify_parent delivers the child's clone exit_signal.
-            let orphan_sig = (*child).get_exit_signal();
+            let orphan_sig = child_ref.get_exit_signal();
             if orphan_sig != 0 {
                 if orphan_sig != crate::signal::Signal::SIGCHLD as u8 {
                     info.si_signo = orphan_sig as i32;
@@ -2766,11 +2733,9 @@ unsafe fn reparent_children_to_init(dying: *mut Task) {
             // re-checks its children and the orphaned zombie leaks.
             // Group-wide: any member of dest's group may hold the
             // blocking wait (Linux wait_chldexit is group-shared).
-            let dest_pinned = crate::process::pid_hash::pid_hash_lookup_pinned(dest_pid);
-            if !dest_pinned.is_null() {
-                // SAFETY: dest_pinned is pinned (refcount held).
-                wake_group_chldexit(dest_pinned);
-                crate::process::task::Task::task_put(dest_pinned);
+            if let Some(dest_handle) = crate::process::task_ref::TaskRef::lookup(dest_pid) {
+                // The handle owns the pin for the wake.
+                wake_group_chldexit(&dest_handle);
             }
         }
         // Drop the collector's pin now that the move completed.
@@ -2805,18 +2770,21 @@ const ERESTARTSYS: i32 = -512;
 /// each member's queue. The tree lock serializes ring joins/leaves, so
 /// every member we touch is still linked (and hence not yet freed).
 ///
-/// # Safety
-/// `task` is a valid, pinned Task.
-pub(crate) unsafe fn wake_group_chldexit(task: *mut Task) {
+/// `task` is a valid, pinned Task (the ring walk stays sound under the
+/// tree lock — every member is still linked, hence not yet freed).
+pub(crate) fn wake_group_chldexit(task: &Task) {
     use crate::process::task::PROCESS_TREE_LOCK;
 
     let _lock = PROCESS_TREE_LOCK.lock();
-    let start = task;
-    let mut member = task;
+    let start = task as *const Task;
+    let mut member = task as *const Task;
     let mut guard = 0u32;
     loop {
-        let _ = (*member).wait_chldexit.wake_up_all();
-        member = (*member).next_thread_ptr();
+        let _ = crate::process::edges::borrow_task(member as *mut Task)
+            .wait_chldexit
+            .wake_up_all();
+        member = crate::process::edges::borrow_task(member as *mut Task)
+            .next_thread_ptr() as *const Task;
         if member == start || member.is_null() {
             break;
         }
@@ -2824,286 +2792,6 @@ pub(crate) unsafe fn wake_group_chldexit(task: *mut Task) {
         if guard > 65536 {
             break;
         }
-    }
-}
-
-// ============================================================================
-// wait4-park census (99th, §87.8 wait4/SIGCHLD wakeup-loss hunt)
-// ============================================================================
-
-/// Per-arch wait-class entry syscall numbers (NATIVE numbering, same
-/// decode contract as the r41v17 TIMEDSLEEP ticktrap's NS_SYS).
-#[cfg(feature = "x86_64")]
-const WAIT_SYS: [u64; 2] = [61, 247]; // wait4, waitid
-#[cfg(feature = "riscv64")]
-const WAIT_SYS: [u64; 2] = [260, 95]; // wait4, waitid
-#[cfg(feature = "aarch64")]
-const WAIT_SYS: [u64; 2] = [260, 95]; // wait4, waitid
-
-/// Park-age tracking ring: (pid, first-seen-parked jiffy, last-reported
-/// jiffy). A row lives while its pid is observed parked under a wait
-/// syscall; one absent beat clears it (normal wait4 parks are
-/// milliseconds and never survive two 1 Hz beats).
-struct WlRow {
-    pid: core::sync::atomic::AtomicU32,
-    since: core::sync::atomic::AtomicU32,
-    reported: core::sync::atomic::AtomicU32,
-}
-const WL_RING: usize = 8;
-static WL_SEEN: [WlRow; WL_RING] = [const {
-    WlRow {
-        pid: core::sync::atomic::AtomicU32::new(0),
-        since: core::sync::atomic::AtomicU32::new(0),
-        reported: core::sync::atomic::AtomicU32::new(0),
-    }
-}; WL_RING];
-
-/// Read a parked task's kernel-entry syscall frame (nr + first arg),
-/// mirroring the TIMEDSLEEP ghost hunt's entry_sys contract. Returns
-/// (0, 0) when the stack is not mapped/sane.
-/// SAFETY: `p` is a live task pinned by the caller's pid-hash walk.
-unsafe fn wl_entry_syscall(p: *mut Task) -> (u64, u64) {
-    let tk = &*p;
-    let top = match tk.kernel_stack_top_checked() {
-        Some(t) => t,
-        None => return (0, 0),
-    };
-    #[cfg(feature = "x86_64")]
-    {
-        let regs = (top.wrapping_sub(
-            crate::arch::x86_64::pt_regs::PT_REGS_SIZE,
-        )) as *const crate::arch::x86_64::pt_regs::PtRegs;
-        ((*regs).orig_rax as u64, (*regs).rdi as u64)
-    }
-    #[cfg(feature = "riscv64")]
-    {
-        let regs = (top.wrapping_sub(
-            crate::arch::riscv64::pt_regs::PT_REGS_SIZE,
-        )) as *const crate::arch::riscv64::pt_regs::PtRegs;
-        ((*regs).a7 as u64, (*regs).a0 as u64)
-    }
-    #[cfg(feature = "aarch64")]
-    {
-        let regs = (top.wrapping_sub(
-            crate::arch::aarch64::pt_regs::PT_REGS_SIZE,
-        )) as *const crate::arch::aarch64::pt_regs::PtRegs;
-        ((*regs).regs[8] as u64, (*regs).regs[0] as u64)
-    }
-}
-
-/// wait4-park census — the §87.8 verdict instrument. Anomaly-gated,
-/// self-rated to 1 Hz, pid-deduped 30 s, max 2 lines/beat: zero serial
-/// on healthy boots (a normal fork+wait park is milliseconds and never
-/// survives two beats).
-///
-/// A task INTERRUPTIBLE-parked under a wait4/waitid entry frame for
-/// >= 2 s gets ONE verdict line naming every hop of the child-exit wake
-/// chain, so a capture decodes the loss site in a single read:
-///
-///   ch=[pid:st ...] nz=N ns=M  children census (ZOMBIE=0x20 bit). A
-///                             parked waiter WITH nz>0 = the condition
-///                             is true and the wake never landed.
-///   q=(entries,woken)         the waiter's wait_chldexit queue; an
-///                             entry whose woken flag is set while the
-///                             task sleeps = the one-shot token was
-///                             consumed without a running task (the
-///                             W1/sc100 sticky-token family).
-///   pend=0x.. blk=0x..        pending/blocked signal masks (bit 16 =
-///                             SIGCHLD; pend set + still parked = the
-///                             signal wake was eaten or never came).
-///   slots=cN:parent/child     nonempty DEFERRED_EXIT_NOTIFY slots; one
-///                             naming this waiter = the child's exit
-///                             notify was stored and never delivered.
-pub fn wait4_park_audit() {
-    use core::sync::atomic::Ordering as O;
-    use crate::process::task::TaskState;
-
-    // 1 Hz self-gate (one relaxed load per tick when quiet).
-    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    let now = crate::drivers::timer::get_jiffies();
-    let last = LAST.load(O::Relaxed);
-    if now.wrapping_sub(last) < 100 {
-        return;
-    }
-    if LAST
-        .compare_exchange(last, now, O::AcqRel, O::Acquire)
-        .is_err()
-    {
-        return;
-    }
-
-    // Pass 1: find wait-class sleepers, refresh the age ring.
-    // (pid, ptr, age_jiffies, since_row_index)
-    let mut waiters: [(u32, *mut Task, u64); 2] = [(0, core::ptr::null_mut(), 0); 2];
-    let mut nwait = 0usize;
-    let mut observed = [false; WL_RING];
-    crate::sched::for_each_task_try(|t| {
-        if nwait == 2 {
-            return;
-        }
-        // Diagnostic reads of a task pinned by the try-walk (typed).
-        let (sleeping, pid) = (t.state().is_sleeping(), t.pid());
-        if !sleeping || pid == 0 {
-            return;
-        }
-        let t = t as *const Task as *mut Task;
-        let (nr, _a0) = unsafe { wl_entry_syscall(t) };
-        if !WAIT_SYS.contains(&nr) {
-            return;
-        }
-        // Track park age in the ring.
-        let mut row = WL_RING;
-        for (i, r) in WL_SEEN.iter().enumerate() {
-            if r.pid.load(O::Acquire) == pid {
-                row = i;
-                observed[i] = true;
-                break;
-            }
-        }
-        if row == WL_RING {
-            for (i, r) in WL_SEEN.iter().enumerate() {
-                if r.pid.load(O::Acquire) == 0 {
-                    r.pid.store(pid, O::Release);
-                    r.since.store(now as u32, O::Release);
-                    r.reported.store(0, O::Release);
-                    row = i;
-                    observed[i] = true;
-                    break;
-                }
-            }
-        }
-        if row == WL_RING {
-            return; // ring full of other parked waiters
-        }
-        let since = WL_SEEN[row].since.load(O::Acquire) as u64;
-        let age = now.saturating_sub(since);
-        if age >= 200 {
-            waiters[nwait] = (pid, t, age);
-            nwait += 1;
-        }
-    });
-    // Clear rows whose pid was not observed parked this beat.
-    for (i, r) in WL_SEEN.iter().enumerate() {
-        if !observed[i] && r.pid.load(O::Acquire) != 0 {
-            r.pid.store(0, O::Release);
-            r.since.store(0, O::Release);
-        }
-    }
-    if nwait == 0 {
-        return;
-    }
-
-    // Pass 2 (under the process-tree try-lock so parent links are
-    // stable): classify every task whose parent is one of the waiters,
-    // and collect the waiter-side verdict fields. Skips the beat when
-    // the tree lock is contended (the next 1 Hz beat retries).
-    let tree = match crate::process::task::PROCESS_TREE_LOCK.try_lock() {
-        Some(g) => g,
-        None => return,
-    };
-    // per-waiter accumulators
-    let mut nz = [0u32; 2];
-    let mut nch = [0u32; 2];
-    let mut shown: [alloc::vec::Vec<(u32, u32)>; 2] =
-        [alloc::vec::Vec::new(), alloc::vec::Vec::new()];
-    let mut qz = [(0usize, 0usize); 2];
-    let mut found = [false; 2];
-    let mut pend = [0u64; 2];
-    let mut blk = [0u64; 2];
-    let mut st_bits = [0u32; 2];
-    let mut nr_arg = [0u64; 2];
-    crate::sched::for_each_task_try(|t| {
-        // Reads under the tree lock (release_task's tree detach also
-        // holds it), each task pinned by the try-walk. wl_entry_syscall
-        // still takes the raw pointer.
-        let t = t as *const Task as *mut Task;
-        unsafe {
-            for w in 0..nwait {
-                if (*t).pid() == waiters[w].0 {
-                    found[w] = true;
-                    st_bits[w] = (*t).state().bits();
-                    let (nr, a0) = wl_entry_syscall(t);
-                    nr_arg[w] = (a0 << 32) | nr;
-                    pend[w] = (*t).pending.get_all();
-                    blk[w] = (*t).sigmask;
-                    if let Some((total, woken)) = (*t).wait_chldexit.vw_queue_census_try() {
-                        qz[w] = (total, woken);
-                    }
-                    continue;
-                }
-                if let Some(pp) = (*t).parent_ptr() {
-                    if Task::is_plausible_task_ptr(pp) && (*pp).pid() == waiters[w].0 {
-                        nch[w] += 1;
-                        let st = (*t).state().bits();
-                        if st & TaskState::ZOMBIE != 0 {
-                            nz[w] += 1;
-                        }
-                        if shown[w].len() < 6 {
-                            shown[w].push(((*t).pid(), st));
-                        }
-                    }
-                }
-            }
-        }
-    });
-    drop(tree);
-
-    // Print the verdict: only when the anomaly is real — a reapable
-    // zombie under a parked waiter (the loss, any age) or a long park
-    // (>= 10 s; the child-never-exited face). 30 s re-report dedup,
-    // 2-line budget.
-    for w in 0..nwait {
-        if !found[w] {
-            continue;
-        }
-        let idx = WL_SEEN.iter().position(|r| r.pid.load(O::Acquire) == waiters[w].0);
-        let rep = idx.map(|i| WL_SEEN[i].reported.load(O::Acquire) as u64).unwrap_or(0);
-        let anomaly = nz[w] > 0 || waiters[w].2 >= 1000;
-        if !anomaly || (rep != 0 && now.saturating_sub(rep) < 3000) {
-            continue;
-        }
-        if let Some(i) = idx {
-            WL_SEEN[i].reported.store(now as u32, O::Release);
-        }
-        let mut slots = [0i64; crate::config::MAX_CPUS];
-        crate::sched::deferred_exit_notify_slots(&mut slots);
-        let mut line: alloc::string::String = alloc::format!(
-            "WAIT4-PARK pid={} age_s={} sys={} a0={:#x} st={:#x} ch=[",
-            waiters[w].0,
-            waiters[w].2 / 100,
-            nr_arg[w] & 0xFFFF_FFFF,
-            nr_arg[w] >> 32,
-            st_bits[w],
-        );
-        for (k, (cp, cst)) in shown[w].iter().enumerate() {
-            if k > 0 {
-                line.push(' ');
-            }
-            use core::fmt::Write;
-            let _ = write!(line, "{}:{:#x}", cp, cst);
-        }
-        use core::fmt::Write;
-        let _ = write!(
-            line,
-            "] nch={} nz={} q=({},{}) pend={:#x} blk={:#x} slots=",
-            nch[w], nz[w], qz[w].0, qz[w].1, pend[w], blk[w]
-        );
-        let mut any_slot = false;
-        for (c, s) in slots.iter().enumerate() {
-            if *s != 0 {
-                if any_slot {
-                    line.push(' ');
-                }
-                any_slot = true;
-                let parent = ((*s as u64) >> 32) as u32;
-                let child = (*s as u64 & 0xFFFF_FFFF) as u32;
-                let _ = write!(line, "c{}:{}/{}", c, parent, child);
-            }
-        }
-        if !any_slot {
-            line.push('-');
-        }
-        crate::pr_warn!("{}", line);
     }
 }
 
@@ -3145,17 +2833,16 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
     // pid argument (pid_nr of the wait_opts pid; -1 = any child).
     if crate::trace::EVENT_SCHED_PROCESS_WAIT.armed() {
         if let Some(cur) = crate::sched::current() {
-            // SAFETY: current is the calling task, pinned by being the
-            // running context.
-            unsafe {
-                let words = crate::trace::comm_to_words(&*(*cur).comm());
+            // cur is the calling task, pinned by being the running context.
+            {
+                let words = crate::trace::comm_to_words(cur.comm());
                 crate::trace::record(
                     &crate::trace::EVENT_SCHED_PROCESS_WAIT,
                     [
                         words[0],
                         words[1],
                         pid as u64,
-                        (*cur).prio() as u64,
+                        cur.prio() as u64,
                         0,
                         0,
                         0,
@@ -3175,7 +2862,7 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
         Some(c) => c,
         None => return Err(errno::Errno::NoChild.as_neg_i32()),
     };
-    let current: *mut Task = cur;
+    let current = cur as *mut Task;
 
     let current_pid = cur.pid();
 
@@ -3202,7 +2889,7 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
             cur.for_each_group_child(|child_ptr| {
                 // SAFETY: the walker hands out children linked under the
                 // tree lock (valid for the closure body).
-                let child = unsafe { &*child_ptr };
+                let child = crate::process::edges::borrow_task(child_ptr);
 
                 if !wait_pid_matches(child, pid, caller_pgid) {
                     return;
@@ -3244,7 +2931,7 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
             if let Some(child_ptr) = zombie_child {
                 // SAFETY: claimed under the tree lock (claim_child_locked)
                 // — this caller owns the reap.
-                let child = unsafe { &*child_ptr };
+                let child = crate::process::edges::borrow_task(child_ptr);
                 let child_pid = child.pid();
                 let raw_exit = child.exit_code();
 
@@ -3273,11 +2960,11 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
                 // Release task resources (kernel stack, Arc refs, PID)
                 // Note: remove_child is done inside release_task()
                 let fp_t_reap =
-                    if crate::dfx::forkprof::on() { crate::dfx::forkprof::now() } else { 0 };
+                    if crate::debug::forkprof::on() { crate::debug::forkprof::now() } else { 0 };
                 release_task(child_ptr);
                 if fp_t_reap != 0 {
-                    crate::dfx::forkprof::add(crate::dfx::forkprof::P_WT_REAP, fp_t_reap);
-                    crate::dfx::forkprof::trace(crate::dfx::forkprof::T_REAP_DONE, child_pid);
+                    crate::debug::forkprof::add(crate::debug::forkprof::P_WT_REAP, fp_t_reap);
+                    crate::debug::forkprof::trace(crate::debug::forkprof::T_REAP_DONE, child_pid);
                 }
 
                 return Ok(child_pid);
@@ -3286,7 +2973,7 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
             // If found stopped child (WUNTRACED), report it
             if let Some(child_ptr) = stopped_child {
                 // SAFETY: selected under the tree lock; still linked.
-                let child = unsafe { &*child_ptr };
+                let child = crate::process::edges::borrow_task(child_ptr);
                 let child_pid = child.pid();
                 let stop_sig = child.stop_signal();
 
@@ -3336,7 +3023,7 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
                     // SAFETY: `t` was found by the pid-hash walk under the
                     // same scan discipline (a tracee of ours, pinned by
                     // the hash's RCU section).
-                    let ts = unsafe { &*t };
+                    let ts = crate::process::edges::borrow_task(t);
                     let child_pid = ts.pid();
                     let stop_sig = ts.stop_signal();
                     let status: i32 = (((stop_sig as u32) << 8) | 0x7F) as i32;
@@ -3374,7 +3061,7 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
                             return;
                         }
                         // SAFETY: tree-locked child from the walker.
-                        let c = unsafe { &*child_ptr };
+                        let c = crate::process::edges::borrow_task(child_ptr);
                         if !wait_pid_matches(c, pid, caller_pgid) {
                             return;
                         }
@@ -3437,14 +3124,14 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
                 // forkprof: this schedule() returns only after the child
                 // ran + exited + woke us — it IS the fork->exit handoff.
                 let fp_t_ws =
-                    if crate::dfx::forkprof::on() { crate::dfx::forkprof::now() } else { 0 };
+                    if crate::debug::forkprof::on() { crate::debug::forkprof::now() } else { 0 };
                 if fp_t_ws != 0 {
-                    crate::dfx::forkprof::trace(crate::dfx::forkprof::T_SCHED_SLEEP, current_pid);
+                    crate::debug::forkprof::trace(crate::debug::forkprof::T_SCHED_SLEEP, current_pid);
                 }
                 crate::sched::schedule();
                 if fp_t_ws != 0 {
-                    crate::dfx::forkprof::add(crate::dfx::forkprof::P_WT_SCHED, fp_t_ws);
-                    crate::dfx::forkprof::trace(crate::dfx::forkprof::T_SCHED_WAKE, current_pid);
+                    crate::debug::forkprof::add(crate::debug::forkprof::P_WT_SCHED, fp_t_ws);
+                    crate::debug::forkprof::trace(crate::debug::forkprof::T_SCHED_WAKE, current_pid);
                 }
 
                 // After wakeup: state is RUNNING (set by wake_up_process).
@@ -3478,7 +3165,6 @@ pub fn do_wait_nonblock(pid: i32, status_ptr: *mut i32, options: i32) -> Result<
         Some(c) => c,
         None => return Err(errno::Errno::NoChild.as_neg_i32()),
     };
-    let current: *mut Task = cur;
 
     let current_pid = cur.pid();
 
@@ -3521,7 +3207,7 @@ pub fn do_wait_nonblock(pid: i32, status_ptr: *mut i32, options: i32) -> Result<
         // waitpid(WNOHANG) for children the main thread spawned.)
         cur.for_each_group_child(|child_ptr| {
             // SAFETY: selected/claimed under the tree lock; still linked.
-            let child = unsafe { &*child_ptr };
+            let child = crate::process::edges::borrow_task(child_ptr);
 
             if !wait_pid_matches(child, pid, caller_pgid) {
                 return;
@@ -3554,7 +3240,7 @@ pub fn do_wait_nonblock(pid: i32, status_ptr: *mut i32, options: i32) -> Result<
 
         if let Some(child_ptr) = zombie_ptr {
             // SAFETY: selected/claimed under the tree lock; still linked.
-            let child = unsafe { &*child_ptr };
+            let child = crate::process::edges::borrow_task(child_ptr);
             let child_pid = child.pid();
             // W4SPIN (69th, rux:pid1spin (retired dfx=pid1spin)): init's SIGCHLD handler loops
             // `while (waitpid(-1, &st, WNOHANG) > 0);` — a positive return
@@ -3583,12 +3269,12 @@ pub fn do_wait_nonblock(pid: i32, status_ptr: *mut i32, options: i32) -> Result<
                         child.tgid(),
                         calls
                     );
-                    // SAFETY: read-only census walk of the caller's own
-                    // group children under the tree lock (the walk in
-                    // this function just ran under the same lock).
-                    unsafe {
+                    // Read-only census walk of the caller's own group
+                    // children under the tree lock (the walk in this
+                    // function just ran under the same lock).
+                    {
                         cur.for_each_group_child(|cp| {
-                            let c = &*cp;
+                            let c = crate::process::edges::borrow_task(cp);
                             let st = c.state().bits();
                             if line.len() < 700 {
                                 line.push_str(&alloc::format!(
@@ -3636,7 +3322,7 @@ pub fn do_wait_nonblock(pid: i32, status_ptr: *mut i32, options: i32) -> Result<
 
         if let Some(child_ptr) = stopped_ptr {
             // SAFETY: selected/claimed under the tree lock; still linked.
-            let child = unsafe { &*child_ptr };
+            let child = crate::process::edges::borrow_task(child_ptr);
             let child_pid = child.pid();
             let stop_sig = child.stop_signal();
             let status: i32 = (((stop_sig as u32) << 8) | 0x7F) as i32;
@@ -3664,8 +3350,6 @@ const WEXITED: i32     = 0x00000004;
 const WCONTINUED: i32  = 0x00000008;
 const WNOWAIT: i32     = 0x01000000;
 
-/// waitid idtype
-const P_ALL: i32  = 0;
 const P_PID: i32  = 1;
 const P_PGID: i32 = 2;
 
@@ -3736,7 +3420,7 @@ pub fn do_waitid(
         Some(c) => c,
         None => return Err(errno::Errno::NoChild.as_neg_i32()),
     };
-    let current: *mut Task = cur;
+    let current = cur as *mut Task;
 
     if cur.pid() == 0 {
         return Err(errno::Errno::NoChild.as_neg_i32());
@@ -3752,7 +3436,7 @@ pub fn do_waitid(
             // process may waitid for any member's child.
             cur.for_each_group_child(|child_ptr| {
                 // SAFETY: the walker hands out tree-locked children.
-                let child = unsafe { &*child_ptr };
+                let child = crate::process::edges::borrow_task(child_ptr);
 
                 // idtype filter
                 if idtype == P_PID && child.pid() != id as u32 {
@@ -3833,7 +3517,7 @@ pub fn do_waitid(
             if let Some(child_ptr) = result_child {
                 // SAFETY: selected (and zombie cases claimed) under the
                 // tree lock; this caller owns the report.
-                let child = unsafe { &*child_ptr };
+                let child = crate::process::edges::borrow_task(child_ptr);
                 let child_pid = child.pid();
                 let child_uid = child.cred().uid;
 
@@ -3901,7 +3585,7 @@ pub fn do_waitid(
                     let mut found_zombie = false;
                     cur.for_each_group_child(|child_ptr| {
                         // SAFETY: tree-locked child from the walker.
-                        let c = unsafe { &*child_ptr };
+                        let c = crate::process::edges::borrow_task(child_ptr);
                         if idtype == P_PID && c.pid() != id as u32 {
                             return;
                         }
@@ -3941,4 +3625,19 @@ pub fn do_waitid(
                 return Err(errno::Errno::NoChild.as_neg_i32());
             }
         }
+}
+
+// Repatriated from the audited process edges file (unsafe-home2): the
+// trap-frame user-PC reader (INV-PROC-PTRD-1), the wake/notify pid deref,
+// the PROCESS_TREE_LOCK-serialized list wrappers (INV-PROC-LIST-1) and
+// the journal-handle clear arm (INV-PROC-JOURNAL-1) are all fully safe
+// over the verified borrow_task edge primitives. Bodies verbatim.
+
+/// Clear the running task's journal-handle slot (the exit unwind's
+/// second half).
+///
+/// INV-PROC-JOURNAL-1 (clear arm): same per-task exclusivity; after
+/// this call no jbd2 code can reach the handle through the task.
+pub fn clear_journal_handle(t: &Task) {
+    t.journal_handle.set(core::ptr::null_mut());
 }

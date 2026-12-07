@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """Build a Linux-protocol bzImage from the linked x86_64 kernel ELF.
 
 bzImage = setup part (header data block, N sectors) + vmlinux.bin

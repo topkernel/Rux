@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 # faultaround_boot.py — boot the x86_64 kernel with the faultaround probe
 # as init (loader_vma_boot.py shape) and report the verdict for the
 # mm-side fault-around change (session 14).
@@ -61,7 +64,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/faultaround console=ttyS0"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+           "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", "2G", "-smp", "2",
            "-display", "none",
            "-serial", "file:" + serial,

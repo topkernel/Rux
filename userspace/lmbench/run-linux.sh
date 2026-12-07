@@ -1,4 +1,7 @@
 #!/bin/bash
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 # run-linux.sh — the reference column: the SAME static lmbench binaries
 # executed natively on the host (the reference kernel), one case at a
 # time, on the same CPU as the Rux guest boots. Mirrors the guest

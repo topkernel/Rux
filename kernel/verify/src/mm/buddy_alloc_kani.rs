@@ -121,10 +121,19 @@ impl BuddyAllocator {
 }
 
 /// INV-BUDDY-K1: size_to_order always returns <= MAX_ORDER
+///
+/// Domain: sizes whose page-round-up cannot overflow — `size + PAGE_SIZE - 1`
+/// wraps only for size > usize::MAX - PAGE_SIZE + 1 (16 EiB-scale), which no
+/// caller can reach: heap sizes are physical-memory-bounded and layout sizes
+/// are <= isize::MAX by the GlobalAlloc contract. Birth defect (latent since
+/// fa84eaeb5, invisible until the sweep got past the errno grinder): the
+/// unbounded `kani::any()` domain included the wrap edge and CBMC reported
+/// "attempt to add with overflow" instead of the ordering property.
 #[kani::proof]
 fn verify_size_to_order_bounds() {
     let size: usize = kani::any();
     kani::assume(size > 0);  // meaningful sizes only
+    kani::assume(size <= usize::MAX - PAGE_SIZE);  // `size + PAGE_SIZE - 1` is left-associated: the intermediate sum must not wrap
     let order = heap_size_to_order(size);
     assert!(order <= MAX_ORDER);
 }
@@ -140,6 +149,8 @@ fn verify_buddy_involution() {
 }
 
 /// INV-BUDDY-K3: Two allocations of same order never overlap
+// Unwind bound: BuddyAllocator::new(64) fills meta with a 64-trip loop (the longest in the harness); alloc scans <= 11 orders, split <= 10 steps. 70 = 64 + order scans + headroom.
+#[kani::unwind(70)]
 #[kani::proof]
 fn verify_buddy_no_overlap() {
     let capacity = 64usize;  // small to keep CBMC tractable
@@ -160,6 +171,8 @@ fn verify_buddy_no_overlap() {
 }
 
 /// INV-BUDDY-K4: Alloc then free conserves total free pages
+// Unwind bound: new(64) 64-trip loop; the free-page census walks <= 11 orders x <= 64-entry chains; merge loop <= 11 steps. 70 covers the 64-trip maximum with headroom.
+#[kani::unwind(70)]
 #[kani::proof]
 fn verify_alloc_free_conserves() {
     let capacity = 64usize;

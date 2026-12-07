@@ -112,16 +112,31 @@ long64:
 	/* AP boot stack (higher-half VA, mapped by the kernel upper half). */
 	movq	0x0E58(%r15), %rsp
 
-	/* GS base = &PER_CPU[cpu] (BSP-written value); user shadow = 0. */
+	/* GS base = &PER_CPU[cpu] (BSP-written value) in BOTH GS MSRs: the
+	 * SWAPGS shadow must carry the kernel base too, so the user→kernel
+	 * entry SWAPGS (trap.S) lands GS on the per-CPU area instead of the
+	 * zero shadow (a zero shadow made mispaired/unpaired swapgs run the
+	 * kernel with GS = 0 — the NULL page as the per-CPU area; see
+	 * smp.rs load_per_cpu_base, par-forensics 2026-12-05). */
 	movq	0x0E60(%r15), %rax
 	movl	$0xC0000101, %ecx	/* IA32_GS_BASE */
 	movq	%rax, %rdx
 	shrq	$32, %rdx		/* edx = base[63:32]; eax = base[31:0] */
 	wrmsr
-	xorl	%eax, %eax
-	xorl	%edx, %edx
 	movl	$0xC0000102, %ecx	/* IA32_KERNEL_GS_BASE */
 	wrmsr
+
+	/* Consume-ack (torn-handoff fix): publish the cpu value this AP
+	 * loaded BEFORE jumping — the BSP polls TRAMP_ACK==cpu and does not
+	 * advance to the next bring-up iteration (i.e. does not overwrite
+	 * the shared scratch) until every handoff word above has been
+	 * consumed. All four words (cpu/stack/gsbase/entry) are loaded by
+	 * the time this store executes, so a vCPU stalled mid-sequence
+	 * under host load reads a consistent set; the previous torn
+	 * combination (stack from iteration N, identity from iteration M)
+	 * seated an idle on a foreign boot stack permanently. */
+	movl	0x0E54(%r15), %eax
+	movl	%eax, 0x0E78(%r15)
 
 	/* Jump into the kernel's higher half (ap_entry64 in smp.rs). */
 	jmp	*0x0E68(%r15)

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """fire.py — headless ignition driver for the riscv64 GNOME Ubuntu image.
 
 Rebuild of the lost fire6.py driver (same contract, adapted from the

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -25,6 +26,10 @@
 //! Lock order: WATCH_REGISTRY -> InotifyInstance.inner (never nested the
 //! other way; add/rm_watch take them sequentially).
 
+// (INV-INOTIFY-PRIV-1: the inotify fd family — private_data holds the
+// Box'd instance/watch state installed at inotify_init; the notify
+// rows read the watch under the group's lock; close is the single
+// reclaim (INV-FS-FILEPRIV-1 cell discipline).)
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -409,14 +414,13 @@ pub fn notify_file(file: &File, mask: u32) {
     if WATCH_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    // SAFETY: inode and dentry are written once at open time and never
-    // mutated afterwards; read-only access.
-    let inode = unsafe { (*file.inode.get()).clone() };
-    let dentry = unsafe { (*file.dentry.get()).clone() };
-    let inode = match inode {
+    // inode and dentry are written once at open time and never mutated
+    // afterwards (the FILEINODE/FILEPRIV write-once cells).
+    let inode = match crate::fs::edges::file_inode_arc(file) {
         Some(i) => i,
         None => return,
     };
+    let dentry = crate::fs::edges::file_dentry_arc(file);
     let mut mask = mask;
     if inode.mode.is_directory() {
         mask |= IN_ISDIR;
@@ -502,11 +506,7 @@ fn instance_of(file: &File) -> Option<Arc<InotifyInstance>> {    let ops = file.
     // SAFETY: private_data was installed by inotify_init1 as
     // Arc::into_raw and stays valid while the File exists; the recovered
     // Arc reference is cloned and re-forgotten, never dropped.
-    let ptr = unsafe { *file.private_data.get() }?;
-    let arc = unsafe { Arc::from_raw(ptr as *const InotifyInstance) };
-    let cloned = Arc::clone(&arc);
-    core::mem::forget(arc);
-    Some(cloned)
+    crate::fs::edges::file_privdata_arc_clone::<InotifyInstance>(file)
 }
 
 /// inotify_add_watch: register (or update) a watch for `path`.
@@ -745,7 +745,7 @@ fn inotify_read(file: &File, buf: &mut [u8]) -> isize {
 }
 
 fn inotify_poll(file: &File, _events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     let instance = match instance_of(file) {
         Some(i) => i,
         None => return 0,
@@ -761,9 +761,9 @@ fn inotify_poll(file: &File, _events: u16) -> u16 {
 fn inotify_close(file: &File) -> i32 {
     // SAFETY: private_data.take() hands us the Arc::into_raw'd reference
     // exactly once (close runs once, at last reference).
-    let ptr = unsafe { file.private_data.get().replace(None) };
+    let ptr = crate::fs::edges::file_privdata_ptr_take(file);
     if let Some(ptr) = ptr {
-        let instance = unsafe { Arc::from_raw(ptr as *const InotifyInstance) };
+        let instance = crate::fs::edges::arc_take(ptr as *const InotifyInstance);
         // Watches die with the fd: drop every registry entry of this
         // instance (retain matches on Arc identity — no inner lock
         // needed, so no registry -> inner nesting here).

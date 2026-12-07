@@ -1,0 +1,11 @@
+# Drill build: the soft-lockup parity wedge (kernel/configs/
+# drill-softlockup.toml). Selected by `make build DRILL=softlockup`.
+#
+# One CPU masks its own LAPIC timer and spins IF=1 for 60 s (debug/
+# hardlockup.rs softdrill_hog_fn); the peer softlockup check must name
+# it and the REMOTE-BT capture must succeed. The NMI detector reporting
+# the same spinner is correct parity behavior, not a double fire. A
+# drill boot is ALWAYS an explicit build.
+
+[features]
+enable_debug_drill_softlockup = true

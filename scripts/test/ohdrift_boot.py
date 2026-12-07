@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """ohdrift_boot.py — boot the OH x86_64 image on the Rux kernel and watch
 the freelist drift accumulate (freelist-drift lane).
 
@@ -11,7 +14,7 @@ userdata-tok) but:
     compact trace is printed at the end.
 
 Usage:
-  ./ohdrift_boot.py [--secs 1500] [--smp 2] [--accel kvm,thread=multi]
+  ./ohdrift_boot.py [--secs 1500] [--smp 8] [--accel kvm,thread=multi]
       [--kernel bzImage] [--magic-every 120] [--log PATH] [--tag NAME]
 """
 import argparse

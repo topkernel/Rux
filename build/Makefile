@@ -52,17 +52,50 @@ PLATFORM := $(shell $(BUILD_DIR)/current-platform.sh)
 # of every standard build.
 comma := ,
 LOCKOWNER_FEAT := $(if $(LOCKOWNER),$(comma)dfx-lock-owner,)
+# DEBUG=1 — the debug build profile (2026-11-28 drill lane): ONE flag that
+# turns on every debug facility the tree offers as a compile-time feature,
+# for the "boot the debug build and localize a live problem with zero new
+# code" workflow. The release default stays OFF (the 2026-11-19 directive:
+# only measured-zero code ships in every build). The profile is:
+#
+#   dfx-lock-owner   RawSpinlock holder stamps (owner cpu + acquirer
+#                    pid/site/jiffies): the deadlock_warn path and the
+#                    GRQ crime-scene dump name the HOLDER task, not just
+#                    the lock word.
+#   dfx-taskdump-bt  per-task symbolized stack backtrace lines in the
+#                    taskdump family (sysrq-t, hung-task, watchdog).
+#   dfx-grq-wedge    the synthetic GRQ wedge injector: one cpu spins in
+#                    schedule()'s critical section so the holder-naming
+#                    rig can be PROVED to name holder + waiters.
+#                    DEBUG=1 compiles it in but does NOT arm it — the
+#                    drill arms only in an explicit `make build
+#                    DRILL=grq` build (the config-fragment mechanism).
+#   debug-trace-all  arm EVERY trace event and boot with tracing_on on
+#                    (user directive 2026-11-28: a debug boot localizes
+#                    with zero flags). Release keeps the reference's
+#                    events-off default.
+#   debug-active     the ACTIVE instrumentation layer (dbg-active lane
+#                    2026-11-29): kprobes/kretprobes via tracefs
+#                    kprobe_events + the ftrace function/function_graph
+#                    tracers + the bugdrill synthetic-bug target.
+DEBUG_FEAT := $(if $(DEBUG),$(comma)dfx-lock-owner$(comma)dfx-taskdump-bt$(comma)dfx-grq-wedge$(comma)debug-trace-all$(comma)debug-list$(comma)debug-active$(comma)debug-dlspin$(comma)debug-bootsample$(comma)dfx-aa64-uaccess-selftest,)
 ifeq ($(PLATFORM),x86_64)
 CARGO_TARGET := x86_64-unknown-none
-CARGO_FEATURE_FLAGS := --no-default-features --features x86_64$(LOCKOWNER_FEAT)
+CARGO_FEATURE_FLAGS := --no-default-features --features x86_64$(LOCKOWNER_FEAT)$(DEBUG_FEAT)$(DRILL_FEAT)
 KERNEL_BIN := $(PROJECT_ROOT)/target/$(CARGO_TARGET)/debug/rux
 else ifeq ($(PLATFORM),aarch64)
 CARGO_TARGET := aarch64-unknown-none
-CARGO_FEATURE_FLAGS := --no-default-features --features aarch64$(LOCKOWNER_FEAT)
+CARGO_FEATURE_FLAGS := --no-default-features --features aarch64$(LOCKOWNER_FEAT)$(DEBUG_FEAT)$(DRILL_FEAT)
 KERNEL_BIN := $(PROJECT_ROOT)/target/$(CARGO_TARGET)/debug/rux
 else ifeq ($(PLATFORM),riscv64)
 CARGO_TARGET := riscv64gc-unknown-none-elf
-CARGO_FEATURE_FLAGS := $(if $(LOCKOWNER),dfx-lock-owner,)
+# riscv64 keeps default features (no --no-default-features base arch),
+# so a non-empty feature list needs its own --features flag AND must
+# not carry DEBUG_FEAT's leading comma (the x86_64/aarch64 lines hide
+# it behind their base arch feature — riscv64+DEBUG=1 used to die on
+# "unexpected argument ',dfx-lock-owner,...'").
+RISCV_DEBUG_FEAT := $(DEBUG_FEAT:$(comma)%=%)$(DRILL_FEAT)
+CARGO_FEATURE_FLAGS := $(if $(LOCKOWNER),--features dfx-lock-owner,)$(if $(RISCV_DEBUG_FEAT),--features $(RISCV_DEBUG_FEAT),)
 KERNEL_BIN := $(PROJECT_ROOT)/target/$(CARGO_TARGET)/debug/rux
 else
 $(error Unsupported platform '$(PLATFORM)' — run `make menuconfig`)
@@ -71,9 +104,9 @@ endif
 # Build kernel (per active configuration)
 build:
 	@echo "Building Rux kernel (platform=$(PLATFORM))..."
-	@cd $(PROJECT_ROOT) && cargo build --target $(CARGO_TARGET) $(CARGO_FEATURE_FLAGS)
-	@cd $(PROJECT_ROOT) && python3 build/gen-ksyms.py $(KERNEL_BIN) $(CARGO_TARGET) kernel/src/dfx/ksyms_generated.rs
-	@cd $(PROJECT_ROOT) && cargo build --target $(CARGO_TARGET) $(CARGO_FEATURE_FLAGS)
+	@cd $(PROJECT_ROOT) && $(RUX_CONFIG_FRAGMENTS_ENV) cargo build --target $(CARGO_TARGET) $(CARGO_FEATURE_FLAGS)
+	@cd $(PROJECT_ROOT) && python3 build/gen-ksyms.py $(KERNEL_BIN) $(CARGO_TARGET) kernel/src/debug/ksyms_generated.rs
+	@cd $(PROJECT_ROOT) && $(RUX_CONFIG_FRAGMENTS_ENV) cargo build --target $(CARGO_TARGET) $(CARGO_FEATURE_FLAGS)
 ifeq ($(PLATFORM),x86_64)
 	@cd $(PROJECT_ROOT) && python3 build/mkbzimage.py $(KERNEL_BIN) $(PROJECT_ROOT)/target/$(CARGO_TARGET)/debug/bzImage
 endif
@@ -89,7 +122,7 @@ endif
 build-release:
 	@echo "Building Rux kernel (Release, platform=$(PLATFORM))..."
 	@cd $(PROJECT_ROOT) && cargo build --target $(CARGO_TARGET) $(CARGO_FEATURE_FLAGS) --release
-	@cd $(PROJECT_ROOT) && python3 build/gen-ksyms.py $(PROJECT_ROOT)/target/$(CARGO_TARGET)/release/rux $(CARGO_TARGET) kernel/src/dfx/ksyms_generated.rs
+	@cd $(PROJECT_ROOT) && python3 build/gen-ksyms.py $(PROJECT_ROOT)/target/$(CARGO_TARGET)/release/rux $(CARGO_TARGET) kernel/src/debug/ksyms_generated.rs
 	@cd $(PROJECT_ROOT) && cargo build --target $(CARGO_TARGET) $(CARGO_FEATURE_FLAGS) --release
 ifeq ($(PLATFORM),x86_64)
 	@cd $(PROJECT_ROOT) && python3 build/mkbzimage.py $(PROJECT_ROOT)/target/$(CARGO_TARGET)/release/rux $(PROJECT_ROOT)/target/$(CARGO_TARGET)/release/bzImage

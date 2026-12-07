@@ -91,15 +91,37 @@ pub fn generate() -> Vec<u8> {
                 } else {
                     "oneshot"
                 };
-                out.push_str(&format!(" #{}: <{:016x}>, {}, S:01\n", i, timer.id, name));
+                out.push_str(&format!(
+                    " #{}: <{:016x}>, {}, S:01, pid: {}\n",
+                    i,
+                    timer.id,
+                    name,
+                    if timer.wake_pid != 0 {
+                        timer.wake_pid
+                    } else {
+                        timer.pid
+                    }
+                ));
 
                 // The expiry, in nanoseconds. A jiffy-only timer has
                 // no high-resolution deadline; it is reported at the
-                // jiffy grid (KERNEL_HZ = 100).
+                // jiffy grid it expires on — `jiffy_to_time` maps jiffy
+                // N onto the same timebase origin as the `now at` line
+                // (the plain `N * (1s / HZ)` product used here ignored
+                // the grid origin, which on x86_64 is set at LAPIC
+                // calibration ~150 ms into the boot: every jiffy timer
+                // then read as "expired 150 ms ago", a display artifact
+                // that was taken for a stalled wheel).
+                // Wide intermediate, clamped to u64: a far-future expiry (a
+                // relative timerfd of centuries gives `expires` beyond
+                // u64::MAX / 1e9) overflowed the jiffy product here — a
+                // debug-build panic on a plain `cat /proc/timer_list`
+                // (x86 Ubuntu 24.04, 2026-12-03).
                 let expires_ns = if timer.expires_time != 0 {
-                    timer.expires_time * TICKS_TO_NS
+                    (timer.expires_time as u128 * TICKS_TO_NS as u128).min(u64::MAX as u128) as u64
                 } else {
-                    timer.expires * 1_000_000_000 / crate::config::KERNEL_HZ as u64
+                    let t = crate::drivers::timer::jiffy_to_time(timer.expires);
+                    (t as u128 * TICKS_TO_NS as u128).min(u64::MAX as u128) as u64
                 };
                 let in_ns = expires_ns.saturating_sub(now_ns);
                 out.push_str(&format!(

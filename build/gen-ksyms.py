@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """Generate the kernel symbol table used for runtime symbolization.
 
 The kernel is built with Rust's v0 mangling, so the raw ELF symbol
@@ -33,8 +36,28 @@ def tool_prefix(target: str) -> str:
     return ""
 
 
-def read_text_symbols(nm: str, elf: str):
-    """(addr, size, mangled name) for every text symbol, sorted by addr."""
+def text_floor(target: str) -> int:
+    """Lowest address that is a RUNTIME kernel-text symbol on this target.
+
+    The x86_64 ELF links the 16-bit boot block at low LMAs (the
+    0x100000 region: _start, boot_gdt, ...) and nm classifies those as
+    text. The RUNNING kernel never maps that block (the MMU window is
+    the 0xffffffff80000000 image), so those rows made /proc/kallsyms
+    print phantom symbols and the ftrace function-tracer enable PANIC
+    (text_read dereferenced 0x10000c raw — found live on the dbg-matrix2
+    audit boot, 2026-12-02). Everything at or above the image base is
+    the runtime window. riscv64 shares the same image base (no boot
+    block exists there, the floor is a no-op). aarch64 has no such
+    block today (its _start sits at the runtime base); add a floor here
+    if one ever appears.
+    """
+    if target in ("x86_64-unknown-none", "riscv64gc-unknown-none-elf"):
+        return 0xFFFFFFFF80000000
+    return 0
+
+
+def read_text_symbols(nm: str, elf: str, floor: int):
+    """(addr, size, mangled name) for every runtime text symbol, sorted by addr."""
     out = subprocess.run(
         [nm, "-n", "--defined-only", "-S", elf],
         check=True, capture_output=True, text=True,
@@ -59,6 +82,8 @@ def read_text_symbols(nm: str, elf: str):
             addr = int(addr_s, 16)
             size = int(size_s, 16)
         except ValueError:
+            continue
+        if addr < floor:
             continue
         syms.append((addr, size, name, typ))
 
@@ -101,7 +126,7 @@ def main() -> int:
     addr2line = prefix + "addr2line"
 
     try:
-        syms = read_text_symbols(nm, elf)
+        syms = read_text_symbols(nm, elf, text_floor(target))
     except (OSError, subprocess.CalledProcessError) as exc:
         print("gen-ksyms: nm failed: %s" % exc, file=sys.stderr)
         return 1
@@ -161,6 +186,11 @@ def main() -> int:
         "/// The target triple this table was generated for.",
         'pub const TARGET: &str = "%s";' % target,
         "",
+        "/// (The .text build stamp lives in ksyms_stamp.bin — a 16-byte",
+        "/// data blob, NOT a compiled constant: constants referenced by",
+        "/// code become immediates in .text, so a changed stamp would",
+        "/// change the text it stamps. Data-only keeps the two-pass",
+        "/// build's text byte-identical.)",
         "/// (name offset into ksyms.bin, address, size, ELF type) per symbol,",
         "/// sorted by address.",
         "pub static INDEX: &[(u32, u64, u64, u8)] = &[",
@@ -172,6 +202,16 @@ def main() -> int:
     content = "\n".join(lines)
 
     blob_path = out_path.replace("ksyms_generated.rs", "ksyms.bin")
+
+    # NOTE (dbg-active lane, 2026-11-29): a .text byte-hash build stamp
+    # was tried here and REMOVED — the incremental-compile codegen is
+    # not byte-stable across the two passes (measured: two consecutive
+    # gen runs on unchanged sources produce different .text hashes), so
+    # any generation-time byte comparison would reject every legitimate
+    # two-pass build. Probe safety instead rests on the two-pass
+    # discipline itself: the table must be (re)generated for the exact
+    # binary that runs it (make build / the lane's build-active.sh).
+    # `make build` does this; hand-driven cargo builds do not.
 
     # Write only on a change: an unchanged file keeps its mtime, so cargo
     # does not rebuild forever.

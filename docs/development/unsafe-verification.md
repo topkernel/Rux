@@ -19,1385 +19,37 @@ census id is accounted for here.
 
 ## Totals
 
-- unsafe regions: **5841**
-- with artifact (non-GAP): **46** (0.8%)
-- GAP: **5795**
-- by kind: block=4986, unsafe-extern=31, unsafe-fn=671, unsafe-impl=153
-- by category (regions carry 0..n tags): ptr-ops=1534, volatile=311, asm=279, addr-arith=140, raw-construct=113, no-preempt=44, ffi=40, layout-meta=22, static-mut=5, transmute=3
+- unsafe regions: **2498**
+- with artifact (non-GAP): **2392** (95.8%)
+- GAP: **106**
+- by kind: block=2217, unsafe-extern=7, unsafe-fn=118, unsafe-impl=156
+- by category (regions carry 0..n tags): ptr-ops=642, asm=273, volatile=165, raw-construct=58, addr-arith=35, no-preempt=14, ffi=11, static-mut=5, layout-meta=5, transmute=4
 
 ## Per-subsystem
 
 | subsystem | regions | non-GAP | GAP |
 |-----------|---------|---------|-----|
-| fs | 1071 | 0 | 1071 |
-| arch | 970 | 7 | 963 |
-| syscall | 635 | 0 | 635 |
-| sync | 450 | 0 | 450 |
-| ipc | 394 | 0 | 394 |
-| sched | 391 | 0 | 391 |
-| process | 361 | 0 | 361 |
-| drivers | 360 | 22 | 338 |
-| net | 260 | 0 | 260 |
-| mm | 241 | 4 | 237 |
-| dfx | 225 | 0 | 225 |
-| <top> | 184 | 0 | 184 |
-| tests | 105 | 0 | 105 |
-| interrupt | 52 | 0 | 52 |
-| perf | 46 | 0 | 46 |
-| io_uring | 43 | 0 | 43 |
-| safety | 32 | 13 | 19 |
-| trace | 8 | 0 | 8 |
-| security | 7 | 0 | 7 |
-| module | 4 | 0 | 4 |
-| timer | 2 | 0 | 2 |
-
-## fs
-
-### kernel/src/fs/bio.rs (63)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 91 | <module> | unsafe-impl | - | GAP | `c98c9884493a` |
-| 94 | <module> | unsafe-impl | - | GAP | `d1f54a1122fb` |
-| 123 | new_uninit | block | - | GAP | `dce7b8ffc267` |
-| 281 | bh | block | - | GAP | `04e8a59f329b` |
-| 298 | bh_mut | block | - | GAP | `9ebf3ffefe8f` |
-| 313 | entry_ref | block | - | GAP | `6979259a16b6` |
-| 321 | drop | block | - | GAP | `520ae344d674` |
-| 373 | <module> | unsafe-impl | - | GAP | `4576c0c697d1` |
-| 376 | <module> | unsafe-impl | - | GAP | `bd819d11005c` |
-| 447 | move_to_lru_head | block | - | GAP | `a9c248f7221e` |
-| 497 | push_lru_head | block | - | GAP | `4c8a45141a21` |
-| 516 | remove_from_lru | block | - | GAP | `55ae19ae98d0` |
-| 597 | evict_one | block | - | GAP | `8ca3e1cb16f5` |
-| 622 | evict_one | block | - | GAP | `5ac4410995dc` |
-| 629 | evict_one | block | - | GAP | `8c629a8fe13d` |
-| 686 | evict_one | block | - | GAP | `9035c5fcf4d0` |
-| 757 | drop_block | block | - | GAP | `5e5149a64c00` |
-| 775 | drop_block | block | - | GAP | `32dc9d97e9a4` |
-| 837 | get | block | - | GAP | `c6070c324701` |
-| 870 | get | block | - | GAP | `b22e9ce31bc2` |
-| 901 | get | block | - | GAP | `fc14b0fa091f` |
-| 987 | get | block | - | GAP | `031fd28feb87` |
-| 996 | get | block | - | GAP | `195d35263829` |
-| 1008 | get | block | - | GAP | `5c20ec2001fb` |
-| 1135 | get_zero_impl | block | - | GAP | `7bd829829e78` |
-| 1142 | get_zero_impl | block | - | GAP | `c25c9a74733f` |
-| 1152 | get_zero_impl | block | - | GAP | `47c87ac2330d` |
-| 1160 | put | block | - | GAP | `374826ff3d79` |
-| 1205 | sync_all | block | - | GAP | `7a0c98d9b17b` |
-| 1263 | sync_all_excluding | block | - | GAP | `3c78b69a5f74` |
-| 1285 | invalidate | block | - | GAP | `4dcc27236474` |
-| 1337 | invalidate_device | block | - | GAP | `cc5a4071f2fc` |
-| 1352 | invalidate_device | block | - | GAP | `6174cbdfa2c7` |
-| 1407 | get_block_cache | block | - | GAP | `dbba5e8686c6` |
-| 1414 | get_block_cache | block | - | GAP | `db8a01e604e6` |
-| 1464 | drop_freed_block_forgotten | block | - | GAP | `e58afb694afc` |
-| 1465 | drop_freed_block_forgotten | block | - | GAP | `facca480fb38` |
-| 1500 | <module> | unsafe-fn | - | GAP | `653939127f4a` |
-| 1590 | bread_async | block | - | GAP | `9f6fc9f31e6a` |
-| 1613 | bread_async | block | - | GAP | `0434a07c72a1` |
-| 1636 | bread_async | block | - | GAP | `45dfa36b994e` |
-| 1741 | bread_async | block | - | GAP | `509a92e5db0e` |
-| 1744 | bread_async | block | - | GAP | `1bbadbb825c4` |
-| 1763 | bread_async | block | - | GAP | `1c3367e7905d` |
-| 1774 | bread_async | block | - | GAP | `cae6d5be8683` |
-| 1797 | bread_wait | block | - | GAP | `a5307a2a1146` |
-| 2023 | <module> | unsafe-fn | - | GAP | `55efafd805b4` |
-| 2028 | bfree_multi | block | - | GAP | `8d77a9bc1698` |
-| 2170 | as_slice | block | raw-construct | GAP | `451336279aba` |
-| 2704 | drain | block | - | GAP | `96e707c9e748` |
-| 2733 | sync_dirty_blocks_batched | block | - | GAP | `c600de644202` |
-| 2736 | sync_dirty_blocks_batched | block | - | GAP | `471da2f6aedd` |
-| 2745 | sync_dirty_blocks_batched | block | - | GAP | `17b92167985c` |
-| 2754 | sync_dirty_blocks_batched | block | - | GAP | `0b56cb6fdf8f` |
-| 2760 | sync_dirty_blocks_batched | block | - | GAP | `107bb77d0dee` |
-| 2765 | sync_dirty_blocks_batched | block | - | GAP | `83bcf9db16c5` |
-| 2793 | sync_dirty_buffer | block | - | GAP | `94587b791411` |
-| 2807 | sync_dirty_buffer | block | - | GAP | `e45c65120a13` |
-| 2818 | sync_dirty_buffer | block | - | GAP | `6c6d8cdf05e6` |
-| 3184 | publication_capture_note_dirty | block | - | GAP | `918ac0acfb00` |
-| 3190 | publication_capture_note_dirty | block | - | GAP | `37917621ddc6` |
-| 3202 | publication_capture_note_dirty | block | - | GAP | `66dfe3955130` |
-| 3687 | sync_block_ordered | block | - | GAP | `6744b923f4be` |
-
-### kernel/src/fs/buffer.rs (8)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 37 | new | block | ptr-ops | GAP | `0f22f2e6f8e9` |
-| 51 | from_bytes | block | - | GAP | `cc6bd7b2bb6b` |
-| 303 | new | block | ptr-ops | GAP | `5725a2ec783a` |
-| 314 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `a6d2337253bc` |
-| 349 | new_chunk | block | ptr-ops | GAP | `0f042b44058e` |
-| 386 | read | block | raw-construct,ptr-ops | GAP | `12a3ccfad258` |
-| 422 | write | block | - | GAP | `3cad80b4b3b5` |
-| 460 | resize | block | ptr-ops | GAP | `e965fc3cd4da` |
-
-### kernel/src/fs/cgroup.rs (27)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 426 | apply_content | block | ptr-ops | GAP | `998baa54b0f7` |
-| 431 | apply_content | block | ptr-ops | GAP | `efff1cc02b73` |
-| 435 | apply_content | block | ptr-ops | GAP | `07f9765a7cbc` |
-| 492 | <module> | unsafe-extern | ffi | GAP | `4760d3033c60` |
-| 500 | <module> | unsafe-extern | ffi | GAP | `47ff9fe575dc` |
-| 563 | mount_cgroupfs | block | - | GAP | `04f26cd225c3` |
-| 588 | mount_cgroupfs | block | - | GAP | `a8350dff1c31` |
-| 634 | make_dir_inode | block | ptr-ops | GAP | `079d6a363a23` |
-| 648 | make_file_inode | block | ptr-ops | GAP | `fd86972cf795` |
-| 682 | <module> | unsafe-fn | ptr-ops | GAP | `db799f613ccf` |
-| 694 | <module> | unsafe-fn | ptr-ops | GAP | `beb2d2a2a3f6` |
-| 705 | cgroupfs_lookup | block | ptr-ops | GAP | `5f249cbabcb1` |
-| 713 | <module> | unsafe-fn | - | GAP | `4b5adf6ab21c` |
-| 729 | <module> | unsafe-fn | - | GAP | `3704cf78c2ed` |
-| 747 | <module> | unsafe-fn | ptr-ops | GAP | `d7d729a7070c` |
-| 778 | cgroupfs_readdir | block | ptr-ops | GAP | `283b4659239c` |
-| 791 | <module> | unsafe-fn | ptr-ops | GAP | `a95a04ab5440` |
-| 805 | cgroupfs_iget | block | ptr-ops | GAP | `bf2e3737e690` |
-| 816 | <module> | unsafe-fn | - | GAP | `a98e553ce624` |
-| 857 | <module> | unsafe-fn | - | GAP | `7bd160921572` |
-| 895 | <module> | unsafe-fn | ptr-ops | GAP | `c9c8277489e9` |
-| 913 | <module> | unsafe-fn | - | GAP | `1490b8d12071` |
-| 959 | cgroupfs_file_read | block | ptr-ops | GAP | `8390c5015e34` |
-| 980 | cgroupfs_file_write | block | - | GAP | `b65d77014f64` |
-| 986 | cgroupfs_file_write | block | - | GAP | `ee2894077706` |
-| 1000 | cgroupfs_file_lseek | block | ptr-ops | GAP | `5832141e07b4` |
-| 1024 | cgroupfs_file_close | block | ptr-ops | GAP | `a11900ff65aa` |
-
-### kernel/src/fs/char_dev.rs (13)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 36 | <module> | unsafe-fn | - | GAP | `608a13c757e5` |
-| 44 | <module> | unsafe-fn | - | GAP | `21c05d5efb3a` |
-| 52 | <module> | unsafe-fn | - | GAP | `8badda8bf933` |
-| 108 | <module> | unsafe-fn | raw-construct | GAP | `1dd284718438` |
-| 172 | char_dev_file_stat | block | - | GAP | `6162c629091d` |
-| 173 | char_dev_file_stat | block | ptr-ops | GAP | `fda905e86d41` |
-| 199 | uart_file_read | block | - | GAP | `08f5664cd347` |
-| 200 | uart_file_read | block | ptr-ops | GAP | `2c1d63f5ff20` |
-| 201 | uart_file_read | block | - | GAP | `4677287dbf7e` |
-| 208 | uart_file_write | block | - | GAP | `ebbb76b08fb8` |
-| 209 | uart_file_write | block | ptr-ops | GAP | `9d1511bda8f0` |
-| 210 | uart_file_write | block | - | GAP | `2c50242f2eb9` |
-| 220 | char_dev_stat | block | ptr-ops | GAP | `fb969424a188` |
-
-### kernel/src/fs/debugfs.rs (21)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 85 | <module> | unsafe-impl | - | GAP | `16d407bf9a71` |
-| 86 | <module> | unsafe-impl | - | GAP | `1c8f75269c25` |
-| 228 | <module> | unsafe-extern | ptr-ops,ffi | GAP | `6b375fa84c61` |
-| 240 | <module> | unsafe-extern | ffi | GAP | `6c5cfb639683` |
-| 337 | <module> | unsafe-fn | ptr-ops | GAP | `d3d18c8c6c28` |
-| 352 | <module> | unsafe-fn | - | GAP | `168a7177d0c7` |
-| 362 | <module> | unsafe-fn | ptr-ops | GAP | `176404bbfe15` |
-| 383 | <module> | unsafe-fn | - | GAP | `268e9c137d5d` |
-| 416 | <module> | unsafe-fn | - | GAP | `77005183b2d2` |
-| 425 | <module> | unsafe-fn | - | GAP | `6b176843c8c9` |
-| 450 | <module> | unsafe-fn | ptr-ops | GAP | `190b6f27e212` |
-| 469 | <module> | unsafe-fn | - | GAP | `9f5e2bb17f41` |
-| 481 | <module> | unsafe-fn | ptr-ops | GAP | `e2bb90e1ecf2` |
-| 524 | debugfs_file_read | block | - | GAP | `452164c4fb09` |
-| 529 | debugfs_file_read | block | ptr-ops | GAP | `a6fcdf5617cc` |
-| 545 | debugfs_file_write | block | - | GAP | `66702f0878e5` |
-| 550 | debugfs_file_write | block | - | GAP | `df9fb4100480` |
-| 570 | debugfs_file_lseek | block | - | GAP | `1f154440c301` |
-| 575 | debugfs_file_lseek | block | ptr-ops | GAP | `2e62501ade83` |
-| 593 | debugfs_file_close | block | - | GAP | `3df462841172` |
-| 596 | debugfs_file_close | block | ptr-ops | GAP | `9c186b75a478` |
-
-### kernel/src/fs/dentry.rs (22)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 100 | <module> | unsafe-impl | - | GAP | `01aa41ab92f0` |
-| 101 | <module> | unsafe-impl | - | GAP | `d4550704388d` |
-| 318 | <module> | unsafe-fn | - | GAP | `6d434e4bea5d` |
-| 327 | <module> | unsafe-fn | - | GAP | `c8c9bcfdcd2c` |
-| 388 | <module> | unsafe-impl | - | GAP | `193794309029` |
-| 389 | <module> | unsafe-impl | - | GAP | `a8d09a321c0f` |
-| 447 | memo_slot_read | block | - | GAP | `23d932677a9d` |
-| 543 | <module> | unsafe-impl | - | GAP | `2558b5382fc3` |
-| 544 | <module> | unsafe-impl | - | GAP | `d7a13e669cf8` |
-| 706 | get_inode_fast | block | - | GAP | `af91fae767ba` |
-| 899 | lookup_child_walk | block | - | GAP | `11d42e3b9ee8` |
-| 926 | lookup_child_fast | block | - | GAP | `b1b95b75e231` |
-| 950 | refill_memo_locked | block | - | GAP | `4498518718c4` |
-| 960 | refill_memo_locked | block | - | GAP | `131491018bfb` |
-| 977 | refill_memo_locked | block | - | GAP | `cab02c53d3fb` |
-| 983 | refill_memo_locked | block | - | GAP | `a24edd1886e0` |
-| 992 | refill_memo_locked | block | - | GAP | `6bf26422be73` |
-| 1031 | big_memo_ensure_locked | block | - | GAP | `5dd9381d6ad2` |
-| 1046 | big_memo_ensure_locked | block | - | GAP | `087f1741174a` |
-| 1047 | big_memo_ensure_locked | block | - | GAP | `64a1ba0e9700` |
-| 1391 | <module> | unsafe-impl | - | GAP | `7cc0d976091e` |
-| 1392 | <module> | unsafe-impl | - | GAP | `1c5753666534` |
-
-### kernel/src/fs/devfs/mod.rs (30)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 316 | condev_write | block | - | GAP | `e541efc64e8e` |
-| 1251 | <module> | unsafe-fn | ptr-ops | GAP | `52b6bca3cace` |
-| 1273 | <module> | unsafe-fn | ptr-ops | GAP | `be50065cebf8` |
-| 1331 | <module> | unsafe-fn | ptr-ops | GAP | `9975636fd5b5` |
-| 1405 | <module> | unsafe-fn | ptr-ops | GAP | `65480be21eff` |
-| 1483 | <module> | unsafe-fn | ptr-ops | GAP | `97859f0d7ff5` |
-| 1520 | <module> | unsafe-fn | ptr-ops | GAP | `c98ed1335dea` |
-| 1558 | <module> | unsafe-fn | ptr-ops | GAP | `807bf828433a` |
-| 1601 | <module> | unsafe-fn | ptr-ops | GAP | `5a46f73666a7` |
-| 1639 | <module> | unsafe-fn | ptr-ops | GAP | `53a7ad820786` |
-| 1674 | <module> | unsafe-fn | ptr-ops | GAP | `3ce3b2187fd9` |
-| 1711 | <module> | unsafe-fn | ptr-ops | GAP | `0b8bb5295458` |
-| 1733 | <module> | unsafe-fn | ptr-ops | GAP | `9ac06a3a0ddd` |
-| 1757 | devfs_link | block | ptr-ops | GAP | `379151f732c4` |
-| 1790 | <module> | unsafe-fn | ptr-ops | GAP | `07ee8bd6a2bd` |
-| 1898 | shared_grow_locked | block | ptr-ops | GAP | `99398a2a44d6` |
-| 1923 | shared_grow_locked | block | ptr-ops | GAP | `b0de7a416f0c` |
-| 1961 | devfs_reg_current_size | block | ptr-ops | GAP | `ec1cbc091336` |
-| 1984 | shared_fault_file_page | block | ptr-ops | GAP | `7b4217cd64af` |
-| 2000 | shared_fault_file_page | block | - | GAP | `6a6c16685ab8` |
-| 2043 | shared_entry_of | block | ptr-ops | GAP | `a77d4ae0ed1e` |
-| 2079 | shared_read_off | block | ptr-ops | GAP | `a0eaab4f104b` |
-| 2119 | shared_write_off | block | ptr-ops | GAP | `6a0176afdf6d` |
-| 2137 | devfs_file_read | block | ptr-ops | GAP | `9e7905000c59` |
-| 2168 | devfs_file_write | block | ptr-ops | GAP | `6233bf4506e2` |
-| 2207 | devfs_file_lseek | block | ptr-ops | GAP | `44348af70931` |
-| 2238 | devfs_file_read_at | block | ptr-ops | GAP | `1115f2f9ba3e` |
-| 2279 | <module> | unsafe-fn | ptr-ops | GAP | `b76fe1b1fe0c` |
-| 2312 | <module> | unsafe-fn | ptr-ops | GAP | `b6c9adfa4ac8` |
-| 2363 | <module> | unsafe-fn | ptr-ops | GAP | `2d1d0af44289` |
-
-### kernel/src/fs/elf.rs (13)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 348 | <module> | unsafe-fn | ptr-ops | GAP | `fda90c8eee9d` |
-| 422 | <module> | unsafe-fn | - | GAP | `9f5eafb3c0cb` |
-| 433 | <module> | unsafe-fn | ptr-ops | GAP | `8cd108f59adb` |
-| 497 | validate | block | - | GAP | `38540f550ed6` |
-| 518 | get_entry | block | - | GAP | `7489753987e8` |
-| 525 | get_program_headers | block | - | GAP | `557e8edb45a4` |
-| 527 | get_program_headers | block | - | GAP | `4a702e00e111` |
-| 539 | <module> | unsafe-fn | raw-construct | GAP | `ca5aa992c547` |
-| 627 | <module> | unsafe-fn | ptr-ops | GAP | `ce6fe85441d0` |
-| 660 | get_interpreter | block | - | GAP | `d5069eee97ff` |
-| 664 | get_interpreter | block | - | GAP | `c028e81ac3e5` |
-| 673 | get_interpreter | block | - | GAP | `765d4aaa4cf7` |
-| 680 | get_interpreter | block | raw-construct | GAP | `6dbf93b8693f` |
-
-### kernel/src/fs/ext4/allocator.rs (11)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 380 | read_block_bitmap | block | - | GAP | `4c2c9927bbc3` |
-| 406 | write_block_bitmap | block | ptr-ops | GAP | `2bd68407d5ab` |
-| 445 | update_group_desc_free_blocks | block | volatile,ptr-ops | GAP | `40acda980bb3` |
-| 492 | update_superblock_free_blocks | block | volatile,ptr-ops | GAP | `b5f5b7167379` |
-| 586 | set_bitmap_csum_in_gd | block | ptr-ops | GAP | `0a67dbb7ed1c` |
-| 915 | read_inode_bitmap | block | - | GAP | `c159cdb20fab` |
-| 932 | write_inode_bitmap | block | ptr-ops | GAP | `0985cb34dfe6` |
-| 994 | update_group_desc_free_inodes | block | volatile,ptr-ops | GAP | `45a88bca4936` |
-| 1067 | refresh_bg_itable_unused | block | - | GAP | `365e908c6d40` |
-| 1109 | refresh_bg_itable_unused | block | volatile,ptr-ops | GAP | `7923b2185e8a` |
-| 1144 | update_superblock_free_inodes | block | volatile,ptr-ops | GAP | `82a65baa61bc` |
-
-### kernel/src/fs/ext4/dir.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 36 | <module> | unsafe-fn | ptr-ops | GAP | `3b7413886eef` |
-| 153 | next | block | - | GAP | `f9a763be93ec` |
-
-### kernel/src/fs/ext4/extent.rs (46)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 100 | i_block_bytes | block | raw-construct,ptr-ops | GAP | `8afa18bb6258` |
-| 107 | i_block_bytes_mut | block | ptr-ops | GAP | `e41755bfaa99` |
-| 334 | find_run_in_external_extent | block | - | GAP | `c828aae4fcc8` |
-| 337 | find_run_in_external_extent | block | - | GAP | `38b72934f8aa` |
-| 410 | ext4_ext_get_block_ex_inner | block | - | GAP | `9c059a8188f6` |
-| 1148 | find_block_in_external_extent_ex | block | ptr-ops | GAP | `763eb27e071b` |
-| 1243 | find_block_in_external_extent | block | - | GAP | `ce68155a6239` |
-| 1398 | node_header | block | ptr-ops | GAP | `1012dbad0d6d` |
-| 1407 | node_header_mut | block | ptr-ops | GAP | `0f9075c68faa` |
-| 1417 | node_extents | block | raw-construct,ptr-ops | GAP | `5c5fcc26b370` |
-| 1432 | node_extents_mut | block | ptr-ops | GAP | `6d90dd65eac7` |
-| 1447 | node_indices | block | raw-construct,ptr-ops | GAP | `9efdae3d2d8d` |
-| 1462 | node_indices_mut | block | ptr-ops | GAP | `200d665f5c2c` |
-| 1486 | alloc_meta_block | block | - | GAP | `d85883b9e3f0` |
-| 1507 | read_node | block | - | GAP | `00634e3e1dbe` |
-| 1547 | write_node | block | ptr-ops | GAP | `94cb999681a7` |
-| 1560 | write_node | block | ptr-ops | GAP | `eaa710f6d519` |
-| 1640 | append_node | block | - | GAP | `c75642682f59` |
-| 1651 | append_node | block | - | GAP | `0342174bdf4c` |
-| 1656 | append_node | block | - | GAP | `08b534937884` |
-| 1666 | append_node | block | - | GAP | `de4e06a30913` |
-| 1685 | append_node | block | - | GAP | `c28577984f6c` |
-| 1716 | ext4_ext_append | block | raw-construct,ptr-ops | GAP | `882c11458592` |
-| 1743 | ext4_ext_append | block | - | GAP | `3131ff442d07` |
-| 1784 | ext4_ext_append | block | ptr-ops | GAP | `cd97b70d3068` |
-| 1806 | ext4_ext_gather | block | - | GAP | `d85fa4e973c6` |
-| 2019 | find_covering_leaf_blk | block | - | GAP | `a54f2ccfd71a` |
-| 2036 | find_covering_leaf_blk | block | - | GAP | `79e60d792da8` |
-| 2046 | find_covering_leaf_blk | block | - | GAP | `ce5419a2d794` |
-| 2190 | ext4_ext_convert_unwritten | block | - | GAP | `4277eab02bb5` |
-| 2208 | ext4_ext_convert_unwritten | block | ptr-ops | GAP | `1008bbe9f458` |
-| 2232 | ext4_ext_convert_unwritten | block | - | GAP | `b29ec81f070c` |
-| 2240 | ext4_ext_convert_unwritten | block | - | GAP | `f56b181acde9` |
-| 2262 | ext4_ext_convert_unwritten | block | ptr-ops | GAP | `4f511b8356e4` |
-| 2268 | ext4_ext_convert_unwritten | block | - | GAP | `11bbc26c436a` |
-| 2318 | ext4_ext_materialize_block | block | - | GAP | `93d05862033e` |
-| 2326 | ext4_ext_materialize_block | block | - | GAP | `3dbf1f479011` |
-| 2364 | ext4_ext_materialize_block | block | ptr-ops | GAP | `2d29c0d10932` |
-| 2368 | ext4_ext_materialize_block | block | - | GAP | `d98e80d899c9` |
-| 2373 | ext4_ext_materialize_block | block | ptr-ops | GAP | `5059d8e31e2e` |
-| 2458 | ext4_ext_insert_written | block | - | GAP | `287a3390a444` |
-| 2466 | ext4_ext_insert_written | block | - | GAP | `d87872f0ff01` |
-| 2489 | ext4_ext_insert_written | block | ptr-ops | GAP | `eb6b3595f66f` |
-| 2491 | ext4_ext_insert_written | block | - | GAP | `bc5f4d682eb5` |
-| 2509 | ext4_ext_insert_written | block | ptr-ops | GAP | `69c4161fd60b` |
-| 2511 | ext4_ext_insert_written | block | - | GAP | `787d18d19ec1` |
-
-### kernel/src/fs/ext4/file.rs (104)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 120 | put | block | ptr-ops | GAP | `1189db627190` |
-| 163 | first_ptr | block | - | GAP | `7f3708cd8651` |
-| 248 | serve_one_block | block | - | GAP | `0ca648b55329` |
-| 309 | ext4_dio_read_batched | block | - | GAP | `15fb45b70c50` |
-| 398 | ext4_dio_read_batched | block | - | GAP | `cc2517d974ad` |
-| 775 | ext4_file_read_perblock | block | ptr-ops | GAP | `56c7679226f6` |
-| 840 | <module> | unsafe-fn | ptr-ops | GAP | `49b25565deb6` |
-| 844 | put | block | ptr-ops | GAP | `981ecf6144ec` |
-| 850 | put | block | ptr-ops | GAP | `0481a11393bf` |
-| 870 | <module> | unsafe-fn | - | GAP | `c0129f4740eb` |
-| 878 | put_zeroes | block | - | GAP | `a068d9fda991` |
-| 929 | <module> | unsafe-fn | ptr-ops | GAP | `8784506ff853` |
-| 934 | copy_to_frame | block | ptr-ops | GAP | `dd508ad6c8fc` |
-| 939 | copy_to_frame | block | ptr-ops | GAP | `dc95a3942a62` |
-| 1037 | ext4_file_read_cached_dst | block | - | GAP | `4dd3eb869cc8` |
-| 1051 | ext4_file_read_cached_dst | block | - | GAP | `5ceef7bfd9f2` |
-| 1193 | ext4_file_read_cached_dst | block | - | GAP | `b9b0b12232ea` |
-| 1237 | ext4_file_read_cached_dst | block | - | GAP | `89b6b7b35b83` |
-| 1441 | fill_page_cache_batch | block | - | GAP | `de1333084366` |
-| 1493 | drain_batch | block | - | GAP | `4fb947d46797` |
-| 1596 | gather | block | ptr-ops | GAP | `e62f0ab9dd0f` |
-| 1617 | byte_at | block | ptr-ops | GAP | `56b871375bc5` |
-| 1916 | ext4_file_write_src | block | - | GAP | `91215f639602` |
-| 2085 | ext4_file_write_src | block | - | GAP | `13d4fbec31e3` |
-| 2192 | ext4_file_write_src | block | - | GAP | `4d093c6f91d7` |
-| 2246 | ext4_file_write_src | block | - | GAP | `2d9799b85a3e` |
-| 2272 | ext4_file_write_src | block | - | GAP | `34bd9cc080ae` |
-| 2306 | ext4_file_write_src | block | ptr-ops | GAP | `e1187bb0896b` |
-| 2516 | allocate_blocks_for_file | block | - | GAP | `49c453e10939` |
-| 2586 | preallocate_unwritten_extents | block | ptr-ops | GAP | `b946cecb975f` |
-| 2645 | allocate_blocks_with_extents | block | - | GAP | `41db892de91c` |
-| 2662 | allocate_blocks_with_extents | block | ptr-ops | GAP | `f36dc3a7a3a6` |
-| 2740 | allocate_blocks_unwritten_dio | block | ptr-ops | GAP | `3ce3fd389c37` |
-| 2800 | allocate_indirect_block | block | - | GAP | `be2e02de25c0` |
-| 2837 | allocate_indirect_block | block | - | GAP | `9c09bc80c115` |
-| 2875 | allocate_indirect_block | block | - | GAP | `08817bd353ad` |
-| 3307 | ext4_sync_file_inner | block | - | GAP | `772dce4d0991` |
-| 3367 | ext4_sync_file_inner | block | - | GAP | `2f279d51ac2a` |
-| 3398 | ext4_sync_file_inner | block | - | GAP | `15d016ec09fc` |
-| 3402 | ext4_sync_file_inner | block | - | GAP | `f4f5fd13d15c` |
-| 3433 | ext4_sync_file_inner | block | - | GAP | `8f634ac4200d` |
-| 3485 | ext4_sync_file_inner | block | ptr-ops | GAP | `29e206728e4f` |
-| 3563 | ext4_file_read_vfs | block | ptr-ops | GAP | `916e0ddb9a8b` |
-| 3646 | ext4_file_read_vfs | block | ptr-ops | GAP | `b899fb6dc1b9` |
-| 3665 | ext4_file_read_user_vfs | block | ptr-ops | GAP | `1fe5ec4b9681` |
-| 3706 | ext4_file_read_user_vfs | block | ptr-ops | GAP | `7b1a217d965c` |
-| 3777 | ext4_dio_read_gup_core | block | - | GAP | `57ac9b964b1f` |
-| 3790 | ext4_file_read_dio_user_vfs | block | ptr-ops | GAP | `c2ffad066ca4` |
-| 3844 | ext4_file_pread_dio_user_vfs | block | volatile,ptr-ops | GAP | `9fe1c8fb9a04` |
-| 3899 | ext4_fault_populate_cache | block | ptr-ops | GAP | `1770e1ba7e1e` |
-| 3934 | ext4_file_write_vfs | block | ptr-ops | GAP | `a2e18c915bcb` |
-| 4073 | <module> | unsafe-fn | raw-construct,ptr-ops | GAP | `e42ef2892b34` |
-| 4095 | ext4_file_write_at_vfs | block | - | GAP | `e8290719707d` |
-| 4153 | ext4_file_write_user_vfs | block | ptr-ops | GAP | `2084b9ac4585` |
-| 4266 | ext4_file_pwrite_user_vfs | block | ptr-ops | GAP | `4c69181b1131` |
-| 4354 | ext4_dio_write_gup_run | block | - | GAP | `e38b9010e54b` |
-| 4369 | ext4_dio_write_gup_run | block | - | GAP | `318616fc9997` |
-| 4391 | ext4_file_write_dio_user_vfs | block | ptr-ops | GAP | `3457ccdf87dd` |
-| 4470 | ext4_file_pwrite_dio_user_vfs | block | ptr-ops | GAP | `e83a96b24e02` |
-| 4509 | ext4_kernel_write_at | block | - | GAP | `0aa53d320d30` |
-| 4551 | <module> | unsafe-fn | volatile,raw-construct,ptr-ops | GAP | `358a14bc26bb` |
-| 4743 | ext4_buffered_write | block | raw-construct | GAP | `9f1c168827f5` |
-| 4820 | ext4_buffered_write | block | ptr-ops | GAP | `653981889280` |
-| 4845 | ext4_buffered_write | block | raw-construct | GAP | `e9d404cbb086` |
-| 4902 | ext4_buffered_write | block | ptr-ops | GAP | `d634aff83401` |
-| 4950 | ext4_buffered_write | block | raw-construct | GAP | `a119fd2bccda` |
-| 4957 | ext4_buffered_write | block | ptr-ops | GAP | `e9fd0f5987b3` |
-| 4967 | ext4_buffered_write | block | - | GAP | `b4b5b72e65ae` |
-| 5049 | ext4_buffered_write | block | volatile | GAP | `514155ce2f5e` |
-| 5225 | refresh_cached_vfs_inode | block | ptr-ops | GAP | `48eb3792f7e9` |
-| 5244 | <module> | unsafe-fn | - | GAP | `84a89ec55864` |
-| 5254 | ext4_write_at_core | block | - | GAP | `a4ba72c734e9` |
-| 5260 | <module> | unsafe-fn | ptr-ops | GAP | `f0c8da1b2d6c` |
-| 5568 | ext4_flush_dirty_inode | block | - | GAP | `91fa9a709b7b` |
-| 5602 | ext4_flush_dirty_inode | block | - | GAP | `7170517dbd4d` |
-| 5610 | ext4_flush_dirty_inode | block | - | GAP | `ef5ce72085d8` |
-| 5613 | ext4_flush_dirty_inode | block | - | GAP | `7e7d7642e927` |
-| 5695 | flush_run | block | ptr-ops | GAP | `de22a96cf328` |
-| 5715 | flush_run | block | - | GAP | `4c907f3400b7` |
-| 5750 | flush_run | block | addr-arith | GAP | `4ab8034ac4b0` |
-| 5756 | flush_run | block | addr-arith | GAP | `260bc22d38df` |
-| 5902 | submit_span | block | - | GAP | `4e56aa87cc2b` |
-| 5909 | submit_span | block | - | GAP | `4c88b66dbfc1` |
-| 5947 | drain | block | - | GAP | `b585e99896ac` |
-| 5966 | drain | block | - | GAP | `d6acc644632e` |
-| 5974 | drain | block | - | GAP | `10ffebcc1213` |
-| 6027 | run_sync_spans | block | ptr-ops | GAP | `ed69ac223562` |
-| 6033 | run_sync_spans | block | - | GAP | `604c27d52afa` |
-| 6056 | run_sync_spans | block | - | GAP | `bb82495e8534` |
-| 6091 | run_sync_spans | block | - | GAP | `b31e22e6d746` |
-| 6100 | run_sync_spans | block | - | GAP | `b6c88fb6e36e` |
-| 6103 | run_sync_spans | block | - | GAP | `99c76887b632` |
-| 6109 | run_sync_spans | block | - | GAP | `370e68446f0e` |
-| 6111 | run_sync_spans | block | - | GAP | `3f52f69c246b` |
-| 6113 | run_sync_spans | block | - | GAP | `c0bbd23f0af5` |
-| 6148 | <module> | unsafe-fn | volatile | GAP | `1006cf7c5d07` |
-| 6151 | stamp_atime_relatime | block | - | GAP | `13a521f8450c` |
-| 6163 | stamp_atime_relatime | block | volatile | GAP | `4373ce04ccac` |
-| 6167 | <module> | unsafe-fn | - | GAP | `c405fd820aa2` |
-| 6171 | get_or_create_ra_state | block | - | GAP | `a9ffa5a1ba20` |
-| 6229 | fs_block_size_of | block | ptr-ops | GAP | `858026086661` |
-| 6240 | ext4_file_read_at_vfs_inner | block | volatile,ptr-ops | GAP | `f9b972e78f07` |
-| 6298 | ext4_file_read_at_vfs_inner | block | volatile,ptr-ops | GAP | `f9f1f52e948a` |
-| 6313 | reg_file_lseek | block | - | GAP | `cdb5de559fd5` |
-
-### kernel/src/fs/ext4/htree.rs (9)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 372 | dx_find_entry | block | - | GAP | `c169dc74c418` |
-| 447 | dx_find_entry | block | - | GAP | `b4fc4cc1ddf7` |
-| 466 | dx_find_entry | block | - | GAP | `19363640da4d` |
-| 508 | dx_find_entry | block | - | GAP | `8670b7717806` |
-| 518 | dx_find_entry | block | - | GAP | `bcd65ea5c5bc` |
-| 521 | dx_find_entry | block | - | GAP | `7640131e2412` |
-| 558 | dx_find_entry | block | - | GAP | `0c1fc58ebb4b` |
-| 577 | dx_find_entry | block | - | GAP | `c3e147060b82` |
-| 586 | dx_find_entry | block | - | GAP | `683b9dd3d378` |
-
-### kernel/src/fs/ext4/indirect.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 167 | read_indirect_block | block | - | GAP | `b944768f08c5` |
-| 246 | write_indirect_block | block | - | GAP | `b3af395e4819` |
-| 313 | <module> | unsafe-fn | raw-construct,ptr-ops | GAP | `fed1b059b8d2` |
-| 320 | <module> | unsafe-fn | ptr-ops | GAP | `17210ec9e1a6` |
-
-### kernel/src/fs/ext4/inode.rs (15)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 76 | default | block | - | GAP | `a4551d7a4549` |
-| 339 | read_data | block | ptr-ops | GAP | `8a2f4cb8fceb` |
-| 425 | read_inode | block | - | GAP | `765ebb693a1a` |
-| 444 | read_inode | block | ptr-ops | GAP | `bcc36959012a` |
-| 552 | write_inode | block | - | GAP | `247251618f82` |
-| 577 | write_inode | block | ptr-ops | GAP | `0b4e0c95eb93` |
-| 603 | write_inode | block | raw-construct,ptr-ops | GAP | `bf0cd267f8ba` |
-| 626 | write_inode | block | - | GAP | `d9685235d458` |
-| 630 | write_inode | block | - | GAP | `ac19cc21cf38` |
-| 683 | sync_inode_table_block | block | - | GAP | `ffd8ba5b6ea3` |
-| 804 | write_inode_disk | block | - | GAP | `8ad4684038ee` |
-| 823 | write_inode_disk | block | raw-construct,ptr-ops | GAP | `ac7f10b984e4` |
-| 845 | write_inode_disk | block | - | GAP | `a508fbdf2bdd` |
-| 849 | write_inode_disk | block | - | GAP | `275d03271ec6` |
-| 928 | persist_ioc_flags | block | ptr-ops | GAP | `07a1661b58cb` |
-
-### kernel/src/fs/ext4/journal.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 74 | init_journal | block | - | GAP | `496e6734028c` |
-| 87 | init_journal | block | ptr-ops | GAP | `401f21cbfcda` |
-| 131 | init_journal | block | raw-construct,ptr-ops | GAP | `5f05f142d3f9` |
-
-### kernel/src/fs/ext4/mod.rs (58)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 180 | <module> | unsafe-impl | - | GAP | `924766933387` |
-| 183 | <module> | unsafe-impl | - | GAP | `8f1bf1ebbe14` |
-| 271 | init | block | ptr-ops | GAP | `e399792a1796` |
-| 476 | init | block | ptr-ops | GAP | `4ec7bf791f71` |
-| 587 | read_inode | block | - | GAP | `6926e9f5fbbd` |
-| 627 | read_inode | block | ptr-ops | GAP | `5c4401ad9a49` |
-| 702 | lookup | block | - | GAP | `2c38761ed7a3` |
-| 799 | list_dir | block | - | GAP | `28ea45ecf134` |
-| 903 | read_symlink_target | block | raw-construct,ptr-ops | GAP | `9bbbf99c995c` |
-| 919 | read_symlink_target | block | - | GAP | `1c541de8ed6f` |
-| 1045 | <module> | unsafe-extern | ffi | GAP | `580e4dea4439` |
-| 1066 | <module> | unsafe-extern | ptr-ops,ffi | GAP | `f2f0f38848ef` |
-| 1104 | read_file_internal | block | - | GAP | `b9a998e25693` |
-| 1113 | read_file_internal | block | - | GAP | `d598c517ef68` |
-| 1243 | read_symlink_target | block | raw-construct,ptr-ops | GAP | `f3eb3b4a18f6` |
-| 1333 | ext4_instance_from_id | block | - | GAP | `820c82d3e638` |
-| 1399 | sync_inode_tables | block | - | GAP | `39be63096fbd` |
-| 1457 | sync_flushed_data | block | - | GAP | `36d31e8b0fe6` |
-| 1462 | sync_flushed_data | block | - | GAP | `809729e098dc` |
-| 1548 | resolve_path | block | - | GAP | `4f240f034540` |
-| 1650 | ext4_shutdown_sync | block | - | GAP | `72e6b23c664c` |
-| 1681 | create_root_inode | block | - | GAP | `e5f1c7e90faf` |
-| 1708 | unmount_ext4 | block | - | GAP | `697ceea31f4a` |
-| 1738 | read_file_from_mounted | block | - | GAP | `6041bec95dd3` |
-| 1780 | create_file | block | ptr-ops | GAP | `464f3e695593` |
-| 1892 | ext4_fallocate_on | block | ptr-ops | GAP | `b6d376865f92` |
-| 2437 | add_dir_entry | block | - | GAP | `8d70cec88194` |
-| 2550 | append_dir_block | block | - | GAP | `74c9162772ab` |
-| 2608 | <module> | unsafe-fn | ptr-ops | GAP | `8d9d1b482288` |
-| 2626 | <module> | unsafe-fn | ptr-ops | GAP | `7581e62df0bb` |
-| 2680 | <module> | unsafe-fn | raw-construct,ptr-ops | GAP | `1a1dbbf22401` |
-| 2725 | <module> | unsafe-fn | ptr-ops | GAP | `48de9eb0a73d` |
-| 2883 | ext4_setattr | block | ptr-ops | GAP | `df42470cc2f0` |
-| 3040 | ext4_setattr | block | ptr-ops | GAP | `e9940785efd7` |
-| 3183 | <module> | unsafe-fn | ptr-ops | GAP | `646556a89916` |
-| 3192 | ext4_destroy_inode | block | - | GAP | `6b520807788d` |
-| 3262 | <module> | unsafe-fn | ptr-ops | GAP | `81c657cdc7d5` |
-| 3281 | <module> | unsafe-fn | - | GAP | `80f65b597af2` |
-| 3290 | <module> | unsafe-fn | ptr-ops | GAP | `10d79480588f` |
-| 3312 | <module> | unsafe-fn | - | GAP | `faeb94a0422f` |
-| 3319 | <module> | unsafe-fn | ptr-ops | GAP | `5c7e3413ed48` |
-| 3350 | <module> | unsafe-fn | - | GAP | `08213bfa154f` |
-| 3376 | <module> | unsafe-fn | ptr-ops | GAP | `f02875b9ba0b` |
-| 3394 | <module> | unsafe-fn | ptr-ops | GAP | `1d03b512f57b` |
-| 3411 | <module> | unsafe-fn | ptr-ops | GAP | `73312f8b6109` |
-| 3428 | <module> | unsafe-fn | ptr-ops | GAP | `fac0536f6d21` |
-| 3469 | <module> | unsafe-fn | - | GAP | `c084e4171f84` |
-| 3492 | <module> | unsafe-fn | - | GAP | `27d8460378af` |
-| 3510 | get_ext4_fs_from_inode | block | ptr-ops | GAP | `b399eb4f0726` |
-| 3534 | <module> | unsafe-fn | - | GAP | `b87b128e1041` |
-| 3546 | <module> | unsafe-fn | ptr-ops | GAP | `68bf2905394e` |
-| 3623 | <module> | unsafe-fn | ptr-ops | GAP | `fb0b04a99c37` |
-| 3675 | ext4_readdir_fill | block | - | GAP | `2c966a96a06e` |
-| 3832 | create_vfs_inode_in | block | ptr-ops | GAP | `f7936d7091b1` |
-| 3887 | sb_uuid_of | block | ptr-ops | GAP | `ec6424be09d1` |
-| 3989 | mount_loop_instance | block | - | GAP | `a2e82d521af0` |
-| 4041 | mount_loop_instance | block | - | GAP | `1cde1c33ed8d` |
-| 4053 | mount_loop_instance | block | - | GAP | `2e714732d06c` |
-
-### kernel/src/fs/ext4/namei.rs (61)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 35 | <module> | unsafe-fn | - | GAP | `67079ef3c1f3` |
-| 42 | <module> | unsafe-fn | - | GAP | `8f2ca5513372` |
-| 49 | <module> | unsafe-fn | - | GAP | `925aa9e1778d` |
-| 81 | read_block_to_vec | block | - | GAP | `f6b737c127eb` |
-| 111 | write_block_from_vec | block | ptr-ops | GAP | `632f4ac8c661` |
-| 199 | ext4_new_inode | block | - | GAP | `c73d77c7e05d` |
-| 251 | ext4_new_inode | block | - | GAP | `fbfa0cfad9b2` |
-| 281 | ext4_new_inode | block | ptr-ops | GAP | `5e0ebe640b1e` |
-| 339 | mark_inode_used | block | - | GAP | `20cc12e1963d` |
-| 411 | update_superblock_free_inodes | block | ptr-ops | GAP | `25cd46d8924f` |
-| 426 | update_superblock_free_inodes | block | volatile,ptr-ops | GAP | `05bb8640de74` |
-| 486 | write_group_descriptor | block | - | GAP | `61e4c9c32c50` |
-| 540 | write_group_descriptor | block | - | GAP | `46e65e2b8ab4` |
-| 668 | ext4_add_entry_locked | block | - | GAP | `3d98fddba347` |
-| 699 | ext4_add_entry_locked | block | - | GAP | `39ae8188adea` |
-| 727 | ext4_add_entry_locked | block | - | GAP | `8466daf273e6` |
-| 1111 | <module> | unsafe-fn | - | GAP | `a0eb5bcdf84a` |
-| 1113 | defer_entry_publication | block | - | GAP | `4af2a3c3562b` |
-| 1121 | defer_entry_publication | block | - | GAP | `6380e5c39f21` |
-| 1131 | <module> | unsafe-fn | - | GAP | `407f552858cc` |
-| 1138 | write_entry_block_ordered | block | - | GAP | `60c416a0f473` |
-| 1143 | write_entry_block_ordered | block | - | GAP | `ebbf4cc94bad` |
-| 1330 | ext4_mkdir_no_journal | block | - | GAP | `85e29418c29b` |
-| 1343 | ext4_mkdir_no_journal | block | ptr-ops | GAP | `1eae2b2199f4` |
-| 1421 | ext4_mkdir_inner | block | - | GAP | `751b7c455391` |
-| 1429 | ext4_mkdir_inner | block | - | GAP | `bc5a943ac092` |
-| 1487 | ext4_create | block | - | GAP | `b99c662cfd9b` |
-| 1492 | ext4_create | block | - | GAP | `64cbcd9223a0` |
-| 1559 | ext4_mknod | block | - | GAP | `34d5140c8a5d` |
-| 1563 | ext4_mknod | block | - | GAP | `a8129c5aed69` |
-| 1633 | ext4_symlink | block | - | GAP | `a766ea5ab5d7` |
-| 1638 | ext4_symlink | block | - | GAP | `abf32a09ef46` |
-| 1664 | ext4_symlink_inner | block | ptr-ops | GAP | `0c5665367f14` |
-| 1679 | ext4_symlink_inner | block | - | GAP | `8e1019eb2810` |
-| 1729 | ext4_link | block | - | GAP | `6591f498e2ea` |
-| 1734 | ext4_link | block | - | GAP | `40f908694acf` |
-| 1830 | ext4_reap_unlinked | block | - | GAP | `df8bbd3787e5` |
-| 1852 | ext4_reap_unlinked | block | - | GAP | `0244b832c3ca` |
-| 1905 | ext4_delete_entry_locked | block | - | GAP | `46938024fbe3` |
-| 1936 | ext4_delete_entry_locked | block | - | GAP | `c58d3b9cbd6c` |
-| 1993 | find_dir_entry | block | - | GAP | `b024f716a305` |
-| 2052 | is_descendant_of | block | - | GAP | `e290c923d942` |
-| 2131 | ext4_unlink | block | - | GAP | `9e60bac50bf5` |
-| 2134 | ext4_unlink | block | - | GAP | `139979267cce` |
-| 2219 | new | block | - | GAP | `1ee007e5cdc6` |
-| 2223 | new | block | - | GAP | `65216f5c2227` |
-| 2239 | disarm | block | - | GAP | `b6d5ae41b2fb` |
-| 2284 | ext4_rmdir | block | - | GAP | `3606915c023d` |
-| 2287 | ext4_rmdir | block | - | GAP | `695f22dccae5` |
-| 2394 | is_dir_empty | block | - | GAP | `a34acf903e09` |
-| 2492 | free_inode | block | - | GAP | `90ad20e69ee1` |
-| 2505 | free_inode | block | - | GAP | `3c75b50cf3c3` |
-| 2565 | free_indirect_block | block | - | GAP | `58f0c8affb15` |
-| 2570 | free_indirect_block | block | raw-construct,ptr-ops | GAP | `9c6276ba7e01` |
-| 2606 | revoke_freed_block | block | - | GAP | `dc7595a07d40` |
-| 2608 | revoke_freed_block | block | - | GAP | `32e5444d003d` |
-| 2688 | free_inode_blocks | block | ptr-ops | GAP | `b80237133e0f` |
-| 2768 | ext4_rename | block | - | GAP | `194dd9f6c32f` |
-| 2776 | ext4_rename | block | - | GAP | `0440e94f0075` |
-| 2984 | update_dotdot | block | - | GAP | `2e03588bf15d` |
-| 3010 | update_dotdot | block | - | GAP | `d99b04c46939` |
-
-### kernel/src/fs/ext4/superblock.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 203 | default | block | - | GAP | `ba47845d1119` |
-| 288 | default | block | - | GAP | `74679adc8872` |
-
-### kernel/src/fs/fifo.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 224 | fifo_file_close | block | - | GAP | `c16a530a9f0f` |
-| 246 | fifo_file_close | block | ptr-ops | GAP | `afee244bf043` |
-
-### kernel/src/fs/file.rs (51)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 275 | <module> | unsafe-fn | ptr-ops | GAP | `66bb0126a93c` |
-| 283 | file_arc_try_clone | block | - | GAP | `323cb94de337` |
-| 288 | file_arc_try_clone | block | - | GAP | `c414cf04cf01` |
-| 296 | file_arc_try_clone | block | - | GAP | `b13844426f26` |
-| 313 | verify_arc_inner_layout | block | ptr-ops | GAP | `905f005ea68d` |
-| 319 | verify_arc_inner_layout | block | - | GAP | `6c0a60ce23fb` |
-| 324 | verify_arc_inner_layout | block | - | GAP | `e60ba9db3fa0` |
-| 326 | verify_arc_inner_layout | block | - | GAP | `130c79b9074e` |
-| 434 | <module> | unsafe-impl | - | GAP | `1fc9dbc9cdc6` |
-| 435 | <module> | unsafe-impl | - | GAP | `427f24da7526` |
-| 489 | set_inode | block | - | GAP | `df5195573aab` |
-| 494 | set_dentry | block | - | GAP | `643d92d00089` |
-| 505 | get_dentry | block | - | GAP | `706f1a60c246` |
-| 510 | set_ops | block | - | GAP | `c36a03a325a2` |
-| 517 | get_ops | block | - | GAP | `947c3df11d58` |
-| 528 | get_inode | block | - | GAP | `45dab313a8c1` |
-| 533 | set_private_data | block | - | GAP | `a82e040d5926` |
-| 609 | <module> | unsafe-fn | - | GAP | `496039611d49` |
-| 637 | <module> | unsafe-fn | raw-construct | GAP | `fa897747c2d2` |
-| 664 | <module> | unsafe-fn | - | GAP | `e3142916da1c` |
-| 686 | <module> | unsafe-fn | - | GAP | `050bf1aad27a` |
-| 766 | positional_capable | block | - | GAP | `48168399e7a8` |
-| 779 | <module> | unsafe-fn | raw-construct,ptr-ops | GAP | `d07143d6a305` |
-| 873 | read_slice | block | - | GAP | `77729ff5a2b3` |
-| 880 | write_slice | block | - | GAP | `6181ec072acb` |
-| 886 | read_at_slice | block | - | GAP | `59136f13c693` |
-| 892 | write_at_slice | block | - | GAP | `cb1fa465149e` |
-| 896 | <module> | unsafe-fn | - | GAP | `1b76e7740c93` |
-| 922 | path | block | - | GAP | `9ecd2a411198` |
-| 927 | path | block | - | GAP | `1b35d1dfa4d4` |
-| 976 | drop | block | - | GAP | `24bb60857398` |
-| 1092 | fork_from | block | - | GAP | `04c91c0a0db6` |
-| 1269 | get_file_borrow | block | ptr-ops | GAP | `0cc63e88bc02` |
-| 1297 | get_file | block | - | GAP | `709336094bfc` |
-| 1329 | for_each_file | block | - | GAP | `cb9a6e6137c4` |
-| 1387 | close_fd | block | - | GAP | `a501c49b5018` |
-| 1432 | close_fd_report | block | - | GAP | `1671e32ab5a4` |
-| 1519 | dup2_fd | block | - | GAP | `31c0ebdbffc5` |
-| 1520 | dup2_fd | block | - | GAP | `9f8e9d1ce095` |
-| 1531 | dup2_fd | block | - | GAP | `09c7a9ccbc53` |
-| 1612 | drop | block | - | GAP | `4c4d111a2dd6` |
-| 1648 | alloc_staging_buf | block | - | GAP | `b2373c6a08c9` |
-| 1665 | gather_append_user | block | ptr-ops | GAP | `aa91c887c5ae` |
-| 1709 | get_file_fd_fast | block | transmute | GAP | `50eb0b294d28` |
-| 1719 | get_file_fd_fast | block | transmute | GAP | `c4c8dd4a6d8e` |
-| 1732 | get_file_fd_safe | block | - | GAP | `73bb38aefd4d` |
-| 1735 | <module> | unsafe-fn | - | GAP | `6056d4258759` |
-| 1776 | <module> | unsafe-fn | - | GAP | `3c5361111803` |
-| 1785 | reg_file_read | block | - | GAP | `b4ee55e4ffc0` |
-| 1833 | reg_file_write | block | - | GAP | `7fc0ae16e0e0` |
-| 1904 | reg_file_lseek | block | - | GAP | `99d36632c34c` |
-
-### kernel/src/fs/fs_struct.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 254 | <module> | unsafe-impl | - | GAP | `63b71574a38e` |
-| 255 | <module> | unsafe-impl | - | GAP | `72bd00959049` |
-
-### kernel/src/fs/fsctx.rs (14)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 405 | fsctx_close | block | - | GAP | `912c32381f84` |
-| 406 | fsctx_close | block | ptr-ops | GAP | `e0d676b9a6d6` |
-| 407 | fsctx_close | block | - | GAP | `ad0aa988bf5f` |
-| 424 | fsctx_of | block | - | GAP | `16cdb2a265db` |
-| 425 | fsctx_of | block | ptr-ops | GAP | `c65a89106994` |
-| 437 | fsctx_of_mut | block | - | GAP | `9ae2785c2758` |
-| 438 | fsctx_of_mut | block | ptr-ops | GAP | `8fc0b9dc21ac` |
-| 449 | mountfd_close | block | - | GAP | `da4ec5491b54` |
-| 450 | mountfd_close | block | ptr-ops | GAP | `c09e8b1f3591` |
-| 451 | mountfd_close | block | - | GAP | `75f28ce22fdf` |
-| 467 | mountfd_of | block | - | GAP | `ddcf1d5380af` |
-| 468 | mountfd_of | block | ptr-ops | GAP | `89255b45c7ed` |
-| 484 | treepath_dentry | block | - | GAP | `f2c4be1379a0` |
-| 515 | make_detached_mount | block | ptr-ops | GAP | `0e3d1e64b300` |
-
-### kernel/src/fs/inode.rs (40)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 177 | <module> | unsafe-fn | - | GAP | `ea76e04e7ef5` |
-| 180 | <module> | unsafe-fn | - | GAP | `78d7c90ce50b` |
-| 184 | <module> | unsafe-fn | - | GAP | `1d1f74348801` |
-| 187 | <module> | unsafe-fn | - | GAP | `579cdf893050` |
-| 191 | <module> | unsafe-fn | - | GAP | `95691017fc3e` |
-| 194 | <module> | unsafe-fn | - | GAP | `418546b003d2` |
-| 197 | <module> | unsafe-fn | - | GAP | `40ea3b4c870a` |
-| 200 | <module> | unsafe-fn | - | GAP | `140ae63bbc5e` |
-| 204 | <module> | unsafe-fn | - | GAP | `8539e40f5d07` |
-| 210 | <module> | unsafe-fn | - | GAP | `47f4f5d9c66d` |
-| 216 | <module> | unsafe-fn | - | GAP | `8708f0c3d7a1` |
-| 220 | <module> | unsafe-fn | - | GAP | `278a68cdb210` |
-| 249 | <module> | unsafe-fn | - | GAP | `f0c72d21e47d` |
-| 266 | <module> | unsafe-fn | - | GAP | `b9e9c6c4486d` |
-| 272 | <module> | unsafe-fn | - | GAP | `21f07bc6f018` |
-| 278 | <module> | unsafe-fn | - | GAP | `98c27f977928` |
-| 283 | <module> | unsafe-fn | - | GAP | `bc6b2b04f3f5` |
-| 290 | <module> | unsafe-fn | - | GAP | `9cb757693394` |
-| 296 | <module> | unsafe-fn | - | GAP | `6db4591098e1` |
-| 366 | stat_dev_for_fs | block | - | GAP | `e2296e2a9df5` |
-| 375 | stat_dev_for_fs | block | - | GAP | `da807561a5b7` |
-| 383 | stat_dev_for_fs | block | - | GAP | `920475b97136` |
-| 495 | <module> | unsafe-impl | - | GAP | `6fda30be7d77` |
-| 496 | <module> | unsafe-impl | - | GAP | `34de76095a3f` |
-| 509 | drop | block | - | GAP | `08f8a59605fa` |
-| 548 | update_cached_mode | block | volatile | GAP | `d02433ed6357` |
-| 727 | op_lookup | block | - | GAP | `55c8fd6a7958` |
-| 738 | op_create | block | - | GAP | `6467b9b21587` |
-| 749 | op_mkdir | block | - | GAP | `039195bafc3f` |
-| 760 | op_unlink | block | - | GAP | `4c393f2e1a68` |
-| 771 | op_rmdir | block | - | GAP | `a315013d25e1` |
-| 782 | op_link | block | - | GAP | `bb0cdbcf2011` |
-| 793 | op_symlink | block | - | GAP | `c3b719ee0984` |
-| 804 | op_rename | block | - | GAP | `55f2f31bbf4e` |
-| 815 | op_readlink | block | - | GAP | `f4021785d2f6` |
-| 826 | op_getattr | block | - | GAP | `d5b70fc4e46f` |
-| 841 | op_setattr | block | - | GAP | `704b5101df8a` |
-| 852 | op_permission | block | - | GAP | `7d70cdf72caa` |
-| 981 | <module> | unsafe-impl | - | GAP | `1d93b0802ab4` |
-| 982 | <module> | unsafe-impl | - | GAP | `553b75220cb9` |
-
-### kernel/src/fs/inotify.rs (7)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 414 | notify_file | block | - | GAP | `77122d4ece66` |
-| 415 | notify_file | block | - | GAP | `4fbc81d910eb` |
-| 471 | inotify_init1 | block | - | GAP | `7b8001beb755` |
-| 506 | instance_of | block | - | GAP | `894441e25997` |
-| 507 | instance_of | block | ptr-ops | GAP | `d9915e276d30` |
-| 765 | inotify_close | block | - | GAP | `73e43cd4a0ea` |
-| 767 | inotify_close | block | ptr-ops | GAP | `0ba30dd76315` |
-
-### kernel/src/fs/jbd2/commit.rs (14)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 298 | jbd2_journal_commit_transaction | block | - | GAP | `686dbdbede0a` |
-| 322 | jbd2_journal_commit_transaction | block | - | GAP | `3bf723159a0c` |
-| 337 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | GAP | `ef69f6e5b944` |
-| 374 | jbd2_journal_commit_transaction | block | - | GAP | `70ff9d685607` |
-| 389 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | GAP | `90675e50ad62` |
-| 412 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | GAP | `ceb9a9990568` |
-| 426 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | GAP | `f71f2eb1b0b1` |
-| 440 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | GAP | `8a6190dc4fa8` |
-| 454 | jbd2_journal_commit_transaction | block | ptr-ops | GAP | `c10e2f7fa3af` |
-| 506 | jbd2_journal_commit_transaction | block | - | GAP | `df3868b138fb` |
-| 524 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | GAP | `596596927fac` |
-| 529 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | GAP | `21e033c3c783` |
-| 648 | write_journal_superblock | block | - | GAP | `3490092dd595` |
-| 657 | write_journal_superblock | block | raw-construct,ptr-ops | GAP | `3a835b61388d` |
-
-### kernel/src/fs/jbd2/journal.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 170 | add | block | ptr-ops | GAP | `dc9dd252234f` |
-| 185 | add_tail | block | ptr-ops | GAP | `f305a933a5f5` |
-| 199 | remove | block | - | GAP | `5b7cf4b23ff2` |
-
-### kernel/src/fs/jbd2/recovery.rs (25)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 71 | jbd2_journal_recover | block | - | GAP | `ce65490d4470` |
-| 79 | jbd2_journal_recover | block | ptr-ops | GAP | `5e69c278d9fe` |
-| 122 | jbd2_journal_recover | block | - | GAP | `2c1dd80cdbdb` |
-| 131 | jbd2_journal_recover | block | ptr-ops | GAP | `5ab858bfc5a3` |
-| 143 | jbd2_journal_recover | block | raw-construct | GAP | `f8a7736f428d` |
-| 164 | jbd2_journal_recover | block | raw-construct | GAP | `9be412498609` |
-| 183 | jbd2_journal_recover | block | raw-construct | GAP | `8856890889f2` |
-| 219 | jbd2_journal_recover | block | - | GAP | `c8cf782dc3f5` |
-| 227 | jbd2_journal_recover | block | ptr-ops | GAP | `8629337b786c` |
-| 240 | jbd2_journal_recover | block | raw-construct | GAP | `96554a5f2f35` |
-| 251 | jbd2_journal_recover | block | - | GAP | `c545fff2a806` |
-| 272 | jbd2_journal_recover | block | raw-construct | GAP | `e44cdbf1a88e` |
-| 304 | write_clean_sb | block | - | GAP | `4932574ceb4d` |
-| 311 | write_clean_sb | block | raw-construct,ptr-ops | GAP | `0daef79cc17d` |
-| 342 | count_tags | block | - | GAP | `d080f201f000` |
-| 355 | <module> | unsafe-fn | ptr-ops | GAP | `bc296d75c80c` |
-| 372 | <module> | unsafe-fn | ptr-ops | GAP | `4af2b3e01a98` |
-| 397 | <module> | unsafe-fn | - | GAP | `f17460ab49f5` |
-| 417 | <module> | unsafe-fn | ptr-ops | GAP | `909dc8614551` |
-| 435 | <module> | unsafe-fn | ptr-ops | GAP | `876fa2e99aff` |
-| 493 | replay_data | block | - | GAP | `048fa0089059` |
-| 496 | replay_data | block | raw-construct | GAP | `a916bbc7ec5d` |
-| 510 | replay_data | block | - | GAP | `0e5ca5bcab52` |
-| 512 | replay_data | block | - | GAP | `2890e147a1fa` |
-| 515 | replay_data | block | ptr-ops | GAP | `c966c3159004` |
-
-### kernel/src/fs/jbd2/revoke.rs (7)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 263 | jbd2_journal_write_revoke_records | block | - | GAP | `3988121899e2` |
-| 272 | jbd2_journal_write_revoke_records | block | raw-construct,ptr-ops | GAP | `62f3eaf41cf4` |
-| 353 | scan_revoke_block | block | ptr-ops | GAP | `8d16063af152` |
-| 362 | scan_revoke_block | block | ptr-ops | GAP | `01247987bd2c` |
-| 366 | scan_revoke_block | block | ptr-ops | GAP | `2d4c5f61e532` |
-| 412 | jbd2_journal_has_revoke_feature | block | - | GAP | `3429ea0f2492` |
-| 453 | scan_revoke_records | block | raw-construct,ptr-ops | GAP | `218db534cf25` |
-
-### kernel/src/fs/jbd2/transaction.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 403 | jbd2_journal_get_write_access | block | - | GAP | `9ff5cd44e13a` |
-| 436 | jbd2_journal_get_create_access | block | - | GAP | `26c6f9ee571c` |
-| 464 | jbd2_journal_dirty_metadata | block | - | GAP | `28968bb3a778` |
-| 486 | jbd2_journal_forget | block | - | GAP | `949328cd281c` |
-
-### kernel/src/fs/locks.rs (5)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 195 | file_lock_key | block | - | GAP | `db7530601598` |
-| 813 | posix_release_for_file | block | - | GAP | `19a0b010fbe1` |
-| 919 | inode_open_unregister | block | - | GAP | `ed8a0d74de1f` |
-| 1007 | set_lease | block | - | GAP | `08aae5333b89` |
-| 1109 | get_lease | block | - | GAP | `d58dc40e031d` |
-
-### kernel/src/fs/memfd.rs (7)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 149 | <module> | unsafe-fn | - | GAP | `0a567d128228` |
-| 200 | inode_seals | block | ptr-ops | GAP | `4370ab9aee93` |
-| 211 | <module> | unsafe-fn | ptr-ops | GAP | `726295e785e7` |
-| 319 | memfd_create | block | - | GAP | `41e82a678879` |
-| 338 | memfd_file_write | block | - | GAP | `c7d55d2115d1` |
-| 374 | file_memfd_inode | block | - | GAP | `935efe1c47fd` |
-| 442 | add_seals | block | ptr-ops | GAP | `950d2acfe7fb` |
-
-### kernel/src/fs/mod.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 67 | read_file_from_rootfs | block | - | GAP | `bcb43159578d` |
-| 74 | read_file_from_rootfs | block | - | GAP | `71d38f28f9b3` |
-
-### kernel/src/fs/mount.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 152 | <module> | unsafe-impl | - | GAP | `abaff2dbb600` |
-| 153 | <module> | unsafe-impl | - | GAP | `835836ae2d0f` |
-| 515 | do_mount | block | - | GAP | `292426b651ad` |
-
-### kernel/src/fs/page_cache.rs (30)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 314 | pcache_dirty_histogram | block | - | GAP | `58b7ae710544` |
-| 539 | claim_entry_arc | block | - | GAP | `70e77b084873` |
-| 661 | probe_slot_ptr | block | - | GAP | `345604b76e26` |
-| 685 | table_find | block | - | GAP | `af90a1139ef6` |
-| 743 | table_publish | block | - | GAP | `b0e6bade0b32` |
-| 745 | table_publish | block | - | GAP | `f6af77916ca3` |
-| 754 | table_publish | block | - | GAP | `ee859c55d9eb` |
-| 757 | table_publish | block | - | GAP | `6a3dc4df2161` |
-| 758 | table_publish | block | - | GAP | `f4af2f04c14c` |
-| 787 | remove_entry | block | - | GAP | `36ceaa1b0b1d` |
-| 1624 | writeback_update_range_pinned | block | ptr-ops | GAP | `acc7dd363da1` |
-| 1705 | writeback_update_range_impl | block | ptr-ops | GAP | `0732b18318bb` |
-| 1961 | flush_all_dirty | block | - | GAP | `73e39e094130` |
-| 2315 | insert_dirty_user | block | ptr-ops,addr-arith | GAP | `f1e361b25b59` |
-| 2390 | insert_dirty_user | block | ptr-ops,addr-arith | GAP | `c81d9254c561` |
-| 2602 | insert_ext | block | ptr-ops,addr-arith | GAP | `3d6876473d03` |
-| 2645 | insert_ext | block | ptr-ops,addr-arith | GAP | `a40da06ef147` |
-| 2900 | insert_batch_ext | block | ptr-ops | GAP | `744cfcaaa6b5` |
-| 2919 | insert_batch_ext | block | ptr-ops | GAP | `279d7fc35753` |
-| 3090 | insert_batch_ext | block | ptr-ops | GAP | `992b959ebdfc` |
-| 3177 | insert_batch_ext | block | ptr-ops | GAP | `1354f9277926` |
-| 3295 | collect_wb_work | block | - | GAP | `33b5776ece72` |
-| 3701 | evict_one_locked | block | - | GAP | `5bdd4fba9c69` |
-| 3756 | evict_one_locked | block | - | GAP | `47347cd42b19` |
-| 3831 | evict_one_locked | block | - | GAP | `86a82b0c3704` |
-| 3864 | evict_one_locked | block | - | GAP | `17cd2a339f3c` |
-| 4007 | shared_file_fault_page | block | - | GAP | `cf38985bb136` |
-| 4027 | shared_file_fault_page | block | ptr-ops,addr-arith | GAP | `0a0bc6d2023f` |
-| 4037 | shared_file_fault_page | block | - | GAP | `bb8639d7d86e` |
-| 4043 | shared_file_fault_page | block | raw-construct | GAP | `227d08e9ec35` |
-
-### kernel/src/fs/permission.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 108 | inode_permission | block | - | GAP | `fc4c1e5445ec` |
-
-### kernel/src/fs/pidfd.rs (13)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 63 | pin_leader | block | - | GAP | `a10d45bb8e8c` |
-| 68 | pin_leader | block | - | GAP | `7861a44047f4` |
-| 73 | pin_leader | block | - | GAP | `42ae2b43d5f7` |
-| 97 | free_pidfd_data | block | - | GAP | `31efabaf1724` |
-| 111 | <module> | unsafe-fn | ptr-ops | GAP | `a92472f3647f` |
-| 134 | fdinfo_pid_of | block | - | GAP | `c470a43d059f` |
-| 144 | resolve_alive | block | - | GAP | `5780e83e2168` |
-| 150 | resolve_alive | block | ptr-ops | GAP | `fee30c157ea6` |
-| 157 | target_exited | block | - | GAP | `6e08994aa214` |
-| 162 | target_exited | block | - | GAP | `4bb9beee765f` |
-| 172 | pidfd_poll | block | - | GAP | `327246b4b5b7` |
-| 180 | pidfd_close | block | - | GAP | `bfdce94f3119` |
-| 183 | pidfd_close | block | - | GAP | `751bc4108341` |
-
-### kernel/src/fs/pipe.rs (35)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 62 | new | block | ptr-ops | GAP | `b88d94ddca25` |
-| 104 | resize | block | ptr-ops | GAP | `a44a6b59aecc` |
-| 161 | <module> | unsafe-fn | ptr-ops | GAP | `ea8d5abf9df9` |
-| 180 | read_user | block | ptr-ops | GAP | `ba0f83119e51` |
-| 184 | read_user | block | ptr-ops | GAP | `8f9b069066d9` |
-| 231 | <module> | unsafe-fn | ptr-ops | GAP | `94e449a7b8a1` |
-| 250 | write_user | block | ptr-ops | GAP | `0c1ba7903213` |
-| 254 | write_user | block | ptr-ops | GAP | `005274aaa94f` |
-| 556 | file_pipe_private | block | - | GAP | `57675ceade36` |
-| 560 | file_pipe_private | block | ptr-ops | GAP | `6ee1b9d0b199` |
-| 667 | pipe_vmsplice_to | block | ptr-ops | GAP | `08e9e2fd23f6` |
-| 777 | pipe_vmsplice_from | block | ptr-ops | GAP | `906e14be2ff1` |
-| 847 | pipe_read_common | block | - | GAP | `1007cb9dcc99` |
-| 848 | pipe_read_common | block | ptr-ops | GAP | `518fe3d33a4b` |
-| 869 | pipe_read_common | block | - | GAP | `46b67f08338f` |
-| 873 | pipe_read_common | block | - | GAP | `10f7b87255a2` |
-| 986 | pipe_write_common | block | - | GAP | `13d707fc8cd9` |
-| 987 | pipe_write_common | block | ptr-ops | GAP | `0467988e5e5a` |
-| 1030 | pipe_write_common | block | - | GAP | `d80e48b1d73a` |
-| 1034 | pipe_write_common | block | raw-construct | GAP | `565c76754382` |
-| 1213 | oasync_register_pipe | block | - | GAP | `4c08ac8d3039` |
-| 1274 | oasync_signal_owner | block | - | GAP | `1a0aa736fb5c` |
-| 1309 | pipe_file_poll | block | - | GAP | `f984859946f8` |
-| 1310 | pipe_file_poll | block | ptr-ops | GAP | `a2fde86e6c99` |
-| 1349 | pipe_file_close | block | - | GAP | `464551c5a11a` |
-| 1352 | pipe_file_close | block | ptr-ops | GAP | `81df77823a5b` |
-| 1396 | pipe_fionread | block | - | GAP | `03e108c2c7fd` |
-| 1397 | pipe_fionread | block | ptr-ops | GAP | `80a1d858e3ca` |
-| 1462 | pipe_get_sz | block | - | GAP | `a661588c07b3` |
-| 1463 | pipe_get_sz | block | ptr-ops | GAP | `0d8500f0c712` |
-| 1482 | pipe_set_sz | block | - | GAP | `29bb9b9b2636` |
-| 1486 | pipe_set_sz | block | ptr-ops | GAP | `1d6ba303b1bd` |
-| 1513 | pipe_file_stat | block | - | GAP | `1144f2c65687` |
-| 1551 | abort_uninstalled_end | block | - | GAP | `c404b82414dc` |
-| 1588 | create_pipe | block | ptr-ops | GAP | `35bd7b9c0374` |
-
-### kernel/src/fs/procfs/mod.rs (31)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 561 | <module> | unsafe-impl | - | GAP | `26d5772c1d83` |
-| 564 | <module> | unsafe-impl | - | GAP | `43c7ee0c1830` |
-| 1225 | <module> | unsafe-extern | ptr-ops,ffi | GAP | `940951aa8dfb` |
-| 1234 | <module> | unsafe-extern | ptr-ops,ffi | GAP | `593de8f42fc8` |
-| 1246 | get_procfs_sb | block | - | GAP | `9c158e703642` |
-| 1462 | init_procfs | block | - | GAP | `692fdc0a9342` |
-| 1482 | mount_procfs | block | - | GAP | `eb7e6a57a71c` |
-| 1510 | <module> | unsafe-fn | ptr-ops | GAP | `c68ee1817bc4` |
-| 1644 | <module> | unsafe-fn | ptr-ops | GAP | `64bbb8c1615f` |
-| 1741 | procfs_getattr | block | - | GAP | `1554bf2dd603` |
-| 1850 | <module> | unsafe-fn | ptr-ops | GAP | `e6b36bae6a29` |
-| 1898 | <module> | unsafe-fn | ptr-ops | GAP | `e075afbe1a57` |
-| 2098 | procfs_iget | block | - | GAP | `ce335e3d3834` |
-| 2190 | procfs_file_read | block | ptr-ops | GAP | `dc6b5160bae0` |
-| 2215 | procfs_file_write | block | - | GAP | `dfa37d84ed53` |
-| 2225 | procfs_file_write | block | ptr-ops | GAP | `f336636b3702` |
-| 2308 | procfs_file_lseek | block | ptr-ops | GAP | `426daa181aee` |
-| 2363 | procfs_file_close | block | ptr-ops | GAP | `d5363241b2df` |
-| 2381 | <module> | unsafe-fn | ptr-ops | GAP | `3e81ca595e4a` |
-| 2469 | <module> | unsafe-fn | ptr-ops | GAP | `db7226fb2337` |
-| 2504 | <module> | unsafe-fn | ptr-ops | GAP | `cf9a906e25a4` |
-| 2561 | <module> | unsafe-fn | - | GAP | `80972c55a3e4` |
-| 2613 | <module> | unsafe-fn | ptr-ops | GAP | `3b93ebf2fec0` |
-| 2631 | procfs_readdir | block | - | GAP | `79530d61ea5a` |
-| 2767 | <module> | unsafe-fn | - | GAP | `0d49735393f8` |
-| 2781 | <module> | unsafe-fn | - | GAP | `63cb320290c8` |
-| 2796 | <module> | unsafe-fn | - | GAP | `1ee896bad03c` |
-| 2824 | <module> | unsafe-fn | - | GAP | `fe4245a45e55` |
-| 2847 | <module> | unsafe-fn | - | GAP | `41b0a9a1e001` |
-| 2880 | <module> | unsafe-fn | - | GAP | `c18ef7be2166` |
-| 2941 | partitions_generate | block | - | GAP | `2655545a1cc4` |
-
-### kernel/src/fs/procfs/pid.rs (14)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 152 | get | block | - | GAP | `8a8c2de10cd5` |
-| 317 | generate_status | block | - | GAP | `6fa59b9d419a` |
-| 482 | read_target_user_mm | block | - | GAP | `abf91f562a91` |
-| 490 | read_target_user_mm | block | raw-construct | GAP | `1466a9f124b9` |
-| 622 | generate_stat | block | - | GAP | `0668fe6ff2ba` |
-| 843 | generate_smaps | block | - | GAP | `33b0f0f2d5ee` |
-| 1000 | generate_maps | block | - | GAP | `e13f4fecaf9a` |
-| 1019 | generate_maps | block | - | GAP | `b12752ea05b2` |
-| 1024 | generate_maps | block | - | GAP | `4cbf4f7708cd` |
-| 1126 | get_fd_path | block | - | GAP | `72bab4fd534d` |
-| 1135 | get_fd_path | block | - | GAP | `62227fbd92bb` |
-| 1205 | generate_oom_score | block | - | GAP | `5c7fffd7cd65` |
-| 1218 | generate_oom_score | block | - | GAP | `f027141d9d39` |
-| 1240 | generate_oom_score_adj | block | - | GAP | `40c994cd15d1` |
-
-### kernel/src/fs/procfs/self_proc.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 36 | get_thread_self_link | block | - | GAP | `88faa275147e` |
-
-### kernel/src/fs/procfs/stat.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 163 | procs_blocked | block | - | GAP | `c39593be6931` |
-
-### kernel/src/fs/procfs/sysrq.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 132 | signal_all_except_init | block | - | GAP | `9e5606448548` |
-| 157 | dump_all_cpu_stacks | block | - | GAP | `08532a4984a6` |
-| 201 | print_task_stack_words | block | volatile | GAP | `4df81cd464bf` |
-| 220 | dump_blocked_tasks | block | - | GAP | `c40846865843` |
-
-### kernel/src/fs/procfs/vmstat.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 48 | nr_free_pages | block | - | GAP | `e62c9fc06356` |
-| 151 | generate_buddyinfo | block | - | GAP | `f87350a7cf4c` |
-
-### kernel/src/fs/pty.rs (11)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 207 | pty_output | block | ptr-ops | GAP | `1d93085e4660` |
-| 362 | pair_of | block | ptr-ops | GAP | `a226634569dd` |
-| 366 | pair_of | block | - | GAP | `cd03fc4b2cfe` |
-| 485 | ptmx_close | block | - | GAP | `29d82c209307` |
-| 487 | ptmx_close | block | ptr-ops | GAP | `aaabf9403876` |
-| 650 | pty_slave_close | block | - | GAP | `2a82b199ded5` |
-| 652 | pty_slave_close | block | ptr-ops | GAP | `816082aa4f66` |
-| 703 | pty_ioctl | block | ptr-ops | GAP | `ed83f8cfb8b7` |
-| 840 | pty_ioctl | block | ptr-ops | GAP | `e98377ff85ca` |
-| 932 | pty_ioctl | block | - | GAP | `30ff0466c722` |
-| 933 | pty_ioctl | block | ptr-ops | GAP | `bcad485c4814` |
-
-### kernel/src/fs/rootfs.rs (34)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 72 | <module> | unsafe-impl | - | GAP | `4e75d887470b` |
-| 75 | <module> | unsafe-impl | - | GAP | `cf205e01e29d` |
-| 192 | rootfs_count_links | block | - | GAP | `d84996fb9330` |
-| 302 | <module> | unsafe-impl | - | GAP | `c7b3d61cd49e` |
-| 305 | <module> | unsafe-impl | - | GAP | `3d9c662ecb68` |
-| 333 | name | block | - | GAP | `1b82997b924f` |
-| 396 | set_name | block | - | GAP | `daf6ad4d8dc1` |
-| 1239 | <module> | unsafe-extern | ptr-ops,ffi | GAP | `f8e20f3c7860` |
-| 1284 | init_rootfs | block | - | GAP | `aa267ad798ce` |
-| 1290 | init_rootfs | block | - | GAP | `3d8f186893e3` |
-| 1306 | get_root_node | block | - | GAP | `b7faa5e19a40` |
-| 1321 | create_root_inode | block | - | GAP | `822185ad2712` |
-| 1341 | <module> | unsafe-fn | ptr-ops | GAP | `68c680acc0d1` |
-| 1359 | <module> | unsafe-fn | ptr-ops | GAP | `21164b4f711a` |
-| 1399 | <module> | unsafe-fn | ptr-ops | GAP | `3e6dce83e1f2` |
-| 1428 | rootfs_unlink | block | - | GAP | `8d596d474012` |
-| 1443 | <module> | unsafe-fn | ptr-ops | GAP | `14a87ca37d49` |
-| 1476 | rootfs_rmdir | block | - | GAP | `7a6df13ba4f3` |
-| 1491 | <module> | unsafe-fn | ptr-ops | GAP | `a86377e4c781` |
-| 1530 | <module> | unsafe-fn | ptr-ops | GAP | `66fcaaab238c` |
-| 1567 | <module> | unsafe-fn | ptr-ops | GAP | `57f1f0a8c2f5` |
-| 1615 | rootfs_link | block | - | GAP | `ed55ff28acec` |
-| 1628 | <module> | unsafe-fn | ptr-ops | GAP | `5767457cc8f3` |
-| 1682 | rootfs_rename | block | - | GAP | `392a6ca1aa31` |
-| 1693 | <module> | unsafe-fn | ptr-ops | GAP | `58ff450e094d` |
-| 1717 | <module> | unsafe-fn | ptr-ops | GAP | `af8d16fc194e` |
-| 1762 | <module> | unsafe-fn | ptr-ops | GAP | `fb437aa1a903` |
-| 1798 | rootfs_file_read | block | ptr-ops | GAP | `48d177b677cd` |
-| 1826 | rootfs_file_write | block | ptr-ops | GAP | `8fe8ab9e8700` |
-| 1852 | rootfs_file_lseek | block | ptr-ops | GAP | `d7d91c40f9d3` |
-| 1891 | <module> | unsafe-fn | - | GAP | `0efa7dfce46b` |
-| 1903 | <module> | unsafe-fn | ptr-ops | GAP | `49c4a0ddfd88` |
-| 1934 | <module> | unsafe-fn | ptr-ops | GAP | `eb6de46a0186` |
-| 1971 | <module> | unsafe-fn | ptr-ops | GAP | `9e73f8aba8c3` |
-
-### kernel/src/fs/selinuxfs.rs (9)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 136 | <module> | unsafe-fn | - | GAP | `1e2616325f68` |
-| 171 | <module> | unsafe-fn | - | GAP | `e94e1aa565be` |
-| 181 | <module> | unsafe-fn | - | GAP | `0034dad192ca` |
-| 202 | <module> | unsafe-fn | - | GAP | `c08108f899fa` |
-| 214 | <module> | unsafe-fn | - | GAP | `8b79e513fb6d` |
-| 249 | selinuxfs_read | block | - | GAP | `56c678c3a206` |
-| 252 | selinuxfs_read | block | - | GAP | `52e8b7487bad` |
-| 284 | selinuxfs_read_at | block | - | GAP | `5a6fc100924a` |
-| 286 | selinuxfs_read_at | block | - | GAP | `304dc976c248` |
-
-### kernel/src/fs/stat.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 279 | copy_stat_to_user | block | ptr-ops | GAP | `078d19d9bd87` |
-| 289 | copy_stat_to_user | block | ptr-ops | GAP | `0fd4b4568c32` |
-
-### kernel/src/fs/superblock.rs (10)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 81 | <module> | unsafe-impl | - | GAP | `834302f5d970` |
-| 82 | <module> | unsafe-impl | - | GAP | `ee60285dff7c` |
-| 156 | <module> | unsafe-extern | ffi | GAP | `07b611167679` |
-| 158 | <module> | unsafe-extern | ffi | GAP | `0fd3403377bd` |
-| 181 | <module> | unsafe-fn | - | GAP | `a83ad7c6e4f0` |
-| 200 | <module> | unsafe-fn | - | GAP | `3b735b3e23b4` |
-| 212 | <module> | unsafe-impl | - | GAP | `66036efd6e40` |
-| 213 | <module> | unsafe-impl | - | GAP | `ed234620f9f1` |
-| 287 | <module> | unsafe-fn | - | GAP | `b843ba849c10` |
-| 307 | <module> | unsafe-fn | - | GAP | `463f8607fa12` |
-
-### kernel/src/fs/sysfs.rs (25)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 186 | <module> | unsafe-impl | - | GAP | `3203ea4367e2` |
-| 187 | <module> | unsafe-impl | - | GAP | `6f9232bf0265` |
-| 1941 | <module> | unsafe-extern | ptr-ops,ffi | GAP | `2b9dc25723bf` |
-| 1953 | <module> | unsafe-extern | ptr-ops,ffi | GAP | `e076d95ea7a7` |
-| 1965 | get_sysfs_sb | block | - | GAP | `2ee6020e3af6` |
-| 2002 | mount_sysfs | block | - | GAP | `7bf7a6696334` |
-| 2080 | <module> | unsafe-fn | ptr-ops | GAP | `92ae33e6d439` |
-| 2119 | <module> | unsafe-fn | - | GAP | `7648b09c617b` |
-| 2129 | <module> | unsafe-fn | ptr-ops | GAP | `6ae4a8766cea` |
-| 2160 | <module> | unsafe-fn | - | GAP | `b26e3a672b96` |
-| 2207 | <module> | unsafe-fn | - | GAP | `c2134d81ef8f` |
-| 2247 | <module> | unsafe-fn | ptr-ops | GAP | `f9b2b6c547ba` |
-| 2263 | <module> | unsafe-fn | - | GAP | `a12bdd20985c` |
-| 2299 | <module> | unsafe-fn | ptr-ops | GAP | `4d009aa79553` |
-| 2323 | <module> | unsafe-fn | - | GAP | `36c878e55abf` |
-| 2335 | <module> | unsafe-fn | ptr-ops | GAP | `77f0a3e757c6` |
-| 2348 | <module> | unsafe-fn | - | GAP | `6c73789e9d08` |
-| 2403 | sysfs_file_read | block | - | GAP | `cdbe1550085d` |
-| 2408 | sysfs_file_read | block | ptr-ops | GAP | `fdd59f5ee968` |
-| 2424 | sysfs_file_write | block | - | GAP | `ae6d15508ad6` |
-| 2429 | sysfs_file_write | block | - | GAP | `bb9b0d88b9de` |
-| 2453 | sysfs_file_lseek | block | - | GAP | `9d9af9f64b3b` |
-| 2458 | sysfs_file_lseek | block | ptr-ops | GAP | `6fc8832e62a1` |
-| 2476 | sysfs_file_close | block | - | GAP | `9def54f51e49` |
-| 2479 | sysfs_file_close | block | ptr-ops | GAP | `e2e299bb48cb` |
-
-### kernel/src/fs/tmpfs.rs (42)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 94 | drop | block | - | GAP | `6bda2e865346` |
-| 104 | <module> | unsafe-impl | - | GAP | `08c699533436` |
-| 165 | <module> | unsafe-impl | - | GAP | `ecc938c46691` |
-| 166 | <module> | unsafe-impl | - | GAP | `54c32c383339` |
-| 181 | new | block | - | GAP | `36daeebf2b90` |
-| 209 | name | block | - | GAP | `481ba85610d3` |
-| 215 | set_name | block | - | GAP | `316d69c4b8a8` |
-| 301 | read_at | block | ptr-ops | GAP | `c7b3c06e933d` |
-| 621 | reserve_page | block | - | GAP | `c0de0bd9f7b7` |
-| 698 | <module> | unsafe-fn | ptr-ops | GAP | `b26590b6d41e` |
-| 797 | <module> | unsafe-impl | - | GAP | `ee5cc461fa00` |
-| 812 | create_mount_instance | block | - | GAP | `a872bd6e45eb` |
-| 816 | create_mount_instance | block | - | GAP | `4823865b82af` |
-| 856 | <module> | unsafe-extern | ffi | GAP | `74b4bce3821a` |
-| 886 | <module> | unsafe-fn | ptr-ops | GAP | `056671dd199e` |
-| 927 | <module> | unsafe-fn | - | GAP | `4ca5842f525c` |
-| 939 | <module> | unsafe-fn | ptr-ops | GAP | `d4a01684b2e0` |
-| 949 | tmpfs_create | block | - | GAP | `e4ec3a3f7025` |
-| 959 | <module> | unsafe-fn | ptr-ops | GAP | `a0361c6b949c` |
-| 969 | tmpfs_mkdir | block | - | GAP | `62b097836f97` |
-| 978 | <module> | unsafe-fn | ptr-ops | GAP | `f7c7c4c3f0b9` |
-| 988 | tmpfs_symlink | block | - | GAP | `0abd6a58b45e` |
-| 992 | tmpfs_symlink | block | ptr-ops | GAP | `797c7be712ae` |
-| 1001 | <module> | unsafe-fn | ptr-ops | GAP | `1fa0177d178c` |
-| 1030 | tmpfs_mknod | block | - | GAP | `8e52ad6f1f4e` |
-| 1044 | <module> | unsafe-fn | ptr-ops | GAP | `6c713bea0c5f` |
-| 1079 | tmpfs_link | block | - | GAP | `c148301b0fb9` |
-| 1087 | <module> | unsafe-fn | - | GAP | `13b8eff0dbc7` |
-| 1111 | <module> | unsafe-fn | - | GAP | `ab68517cf5d9` |
-| 1138 | <module> | unsafe-fn | - | GAP | `4147df2ab449` |
-| 1184 | <module> | unsafe-fn | ptr-ops | GAP | `c988879810d4` |
-| 1203 | <module> | unsafe-fn | ptr-ops | GAP | `ba3c84eb285f` |
-| 1218 | tmpfs_getattr | block | - | GAP | `66722c3cad8d` |
-| 1237 | <module> | unsafe-fn | - | GAP | `6e26ab890193` |
-| 1307 | <module> | unsafe-fn | - | GAP | `03d34b3c6fe1` |
-| 1347 | <module> | unsafe-fn | - | GAP | `cbd75accb87e` |
-| 1360 | <module> | unsafe-fn | ptr-ops | GAP | `92c3a348a283` |
-| 1381 | tmpfs_file_read | block | - | GAP | `d756534ef5b8` |
-| 1432 | tmpfs_file_write | block | - | GAP | `162c6ae24eb4` |
-| 1481 | tmpfs_file_lseek | block | - | GAP | `a665f5a6a75a` |
-| 1537 | tmpfs_file_read_at | block | - | GAP | `67c2b8cb3c32` |
-| 1559 | <module> | unsafe-fn | - | GAP | `32e5144a956f` |
-
-### kernel/src/fs/tracefs.rs (21)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 216 | <module> | unsafe-extern | ptr-ops,ffi | GAP | `1304c3f9b483` |
-| 229 | <module> | unsafe-extern | ffi | GAP | `999ec92d66bb` |
-| 335 | <module> | unsafe-fn | ptr-ops | GAP | `5365116536e9` |
-| 352 | <module> | unsafe-fn | - | GAP | `bd571448bb6d` |
-| 362 | <module> | unsafe-fn | ptr-ops | GAP | `0ff3006d4d41` |
-| 392 | <module> | unsafe-fn | - | GAP | `8edf668599d6` |
-| 443 | <module> | unsafe-fn | - | GAP | `9bf00715aa2b` |
-| 491 | <module> | unsafe-fn | - | GAP | `5080810a93b5` |
-| 518 | <module> | unsafe-fn | ptr-ops | GAP | `f3ed0b022592` |
-| 548 | <module> | unsafe-fn | - | GAP | `6792388ffff8` |
-| 560 | <module> | unsafe-fn | ptr-ops | GAP | `b3f49850d096` |
-| 610 | tracefs_file_read | block | - | GAP | `18de0823edab` |
-| 615 | tracefs_file_read | block | ptr-ops | GAP | `166efa73a7f7` |
-| 621 | tracefs_file_read | block | - | GAP | `a9544b1b13bb` |
-| 624 | tracefs_file_read | block | - | GAP | `06ccb78c1142` |
-| 645 | tracefs_file_write | block | - | GAP | `41c767c0f767` |
-| 650 | tracefs_file_write | block | - | GAP | `56b172ebd29d` |
-| 670 | tracefs_file_lseek | block | - | GAP | `b98c24e43cec` |
-| 675 | tracefs_file_lseek | block | ptr-ops | GAP | `d9f0b791d50c` |
-| 693 | tracefs_file_close | block | - | GAP | `6e1775fa499e` |
-| 696 | tracefs_file_close | block | ptr-ops | GAP | `683751f25797` |
-
-### kernel/src/fs/tty.rs (8)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 173 | termios_to_kernel_bytes | block | ptr-ops | GAP | `c1711bea87de` |
-| 187 | termios_from_kernel_bytes | block | ptr-ops | GAP | `cb23db7b3a1b` |
-| 209 | termios_to_user_bytes | block | ptr-ops | GAP | `c7072fa7987e` |
-| 223 | termios_from_user_bytes | block | ptr-ops | GAP | `2d725e19b09c` |
-| 245 | termios_to_termio_bytes | block | ptr-ops | GAP | `92b101558ee0` |
-| 261 | termios_from_termio_bytes | block | ptr-ops | GAP | `05de3dba5915` |
-| 457 | <module> | unsafe-impl | - | GAP | `28df79b9ba44` |
-| 458 | <module> | unsafe-impl | - | GAP | `27a7df84e51d` |
-
-### kernel/src/fs/vfs.rs (67)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 220 | get_vfs_root | block | ptr-ops | GAP | `453035a9a6ae` |
-| 406 | apply_mnt_flags | block | ptr-ops | GAP | `520cea2d8055` |
-| 409 | apply_mnt_flags | block | ptr-ops | GAP | `3cbbdc2c0a41` |
-| 748 | mount_is_busy | block | - | GAP | `a36554e7d44c` |
-| 1551 | bind_clone_attach | block | - | GAP | `14ae06569ae3` |
-| 1645 | bind_clone_attach | block | - | GAP | `8bb124fa3676` |
-| 2889 | path_lookup | block | - | GAP | `15c2ee38b87e` |
-| 2907 | path_lookup | block | - | GAP | `b5cb4a259fb9` |
-| 2980 | path_lookup | block | - | GAP | `e07bd7f75304` |
-| 2985 | path_lookup | block | - | GAP | `a60670a70194` |
-| 2992 | path_lookup | block | - | GAP | `7e9e68bccea9` |
-| 3025 | path_lookup | block | - | GAP | `b95637c6016e` |
-| 3033 | path_lookup | block | - | GAP | `a7d0f644eaf7` |
-| 3059 | path_lookup | block | - | GAP | `bc95b8d4d57d` |
-| 3090 | path_lookup | block | - | GAP | `14e5df21bd94` |
-| 3213 | path_lookup | block | - | GAP | `9a4b8d8a7cb6` |
-| 3274 | path_lookup | block | - | GAP | `15636ed6ffda` |
-| 3303 | path_lookup | block | - | GAP | `c811e7ae7660` |
-| 3320 | path_lookup | block | - | GAP | `86be2d1eff0c` |
-| 3330 | path_lookup | block | - | GAP | `516a8f8ffff8` |
-| 3336 | path_lookup | block | - | GAP | `1b211bd288b4` |
-| 3341 | path_lookup | block | - | GAP | `d648a9679e3b` |
-| 3370 | path_lookup | block | - | GAP | `31f95fdab29f` |
-| 3394 | path_lookup | block | - | GAP | `68f0f7b247be` |
-| 3399 | path_lookup | block | - | GAP | `d98bf6952bd0` |
-| 3663 | follow_symlink_hinted | block | - | GAP | `7efd89f30169` |
-| 3997 | vfs_mkdir | block | - | GAP | `93a51b208703` |
-| 4121 | vfs_mknod | block | - | GAP | `db7d69e4f8af` |
-| 4179 | vfs_symlink | block | - | GAP | `402d886fe7b1` |
-| 4320 | vfs_rmdir | block | - | GAP | `9a4d66e62d40` |
-| 4434 | vfs_unlink | block | - | GAP | `0949812c8304` |
-| 4562 | vfs_link | block | - | GAP | `a5d7c8d763b0` |
-| 4828 | is_ancestor_of | block | - | GAP | `9431257cc64a` |
-| 5224 | vfs_stat | block | - | GAP | `292bb6c26d71` |
-| 5413 | file_open_tmpfile | block | - | GAP | `39b19aa303d7` |
-| 5423 | file_open | block | - | GAP | `605248ab66af` |
-| 5683 | file_open | block | - | GAP | `c63aaf3adffe` |
-| 5839 | open_file_arc_nofd | block | - | GAP | `f32f08f4194c` |
-| 5855 | <module> | unsafe-fn | - | GAP | `204edbcbd4dc` |
-| 5891 | file_close | block | - | GAP | `55125b33a3ed` |
-| 5912 | file_read | block | - | GAP | `268f0eb76fa0` |
-| 5947 | file_write | block | - | GAP | `bb244fad8b53` |
-| 5974 | file_stat | block | - | GAP | `e6bf394118f7` |
-| 6042 | stat_file_by_path_with_flags | block | - | GAP | `99972b4d3427` |
-| 6209 | file_fcntl | block | ptr-ops | GAP | `26681d666d13` |
-| 6331 | file_fcntl | block | ptr-ops | GAP | `e9f73d3ddea4` |
-| 6405 | file_fcntl | block | ptr-ops | GAP | `58dc243c4eab` |
-| 6431 | file_fcntl | block | ptr-ops | GAP | `ac399443a201` |
-| 6534 | file_fcntl | block | - | GAP | `bae843e87e9c` |
-| 6620 | file_fcntl | block | ptr-ops | GAP | `f98c09aeb832` |
-| 6668 | file_fcntl | block | - | GAP | `9f1f8e71311c` |
-| 6717 | file_fcntl | block | ptr-ops | GAP | `3c07bfea4588` |
-| 6894 | file_opendir | block | ptr-ops | GAP | `ea9e1244649c` |
-| 6976 | file_getdents64 | block | ptr-ops | GAP | `2438a28f522f` |
-| 7023 | file_getdents64 | block | - | GAP | `82122cc4edea` |
-| 7064 | file_getdents64 | block | - | GAP | `80ea42178250` |
-| 7163 | mem_file_read | block | ptr-ops | GAP | `5e36056871b8` |
-| 7192 | mem_file_stat | block | - | GAP | `aae7d9eb29a4` |
-| 7194 | mem_file_stat | block | ptr-ops | GAP | `7d7262b0db5c` |
-| 7216 | mem_file_lseek | block | ptr-ops | GAP | `4db1b8bc1672` |
-| 7253 | mem_file_close | block | ptr-ops | GAP | `21d8541e970c` |
-| 7347 | vfs_fallocate | block | ptr-ops | GAP | `cdc641b3cf76` |
-| 7430 | vfs_fallocate | block | - | GAP | `6fb1e3a49dba` |
-| 7439 | vfs_fallocate | block | ptr-ops | GAP | `c5d448110466` |
-| 7555 | <module> | unsafe-fn | - | GAP | `8f913d26ae55` |
-| 7575 | open_procfs_dir | block | ptr-ops | GAP | `36ab29503a36` |
-| 7605 | open_mem_file_regen | block | ptr-ops | GAP | `468c0249e4d8` |
-
-### kernel/src/fs/vt.rs (12)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 185 | vtdev_close | block | - | GAP | `13ab217cbc01` |
-| 189 | vtdev_close | block | ptr-ops | GAP | `a4b34058664d` |
-| 191 | vtdev_close | block | - | GAP | `503e83ac8a66` |
-| 220 | vt_file_ioctl | block | ptr-ops | GAP | `f704c1c8c4e7` |
-| 253 | vt_file_ioctl | block | ptr-ops | GAP | `d322ec6b70c0` |
-| 272 | vt_file_ioctl | block | ptr-ops | GAP | `2e8b969a40a2` |
-| 283 | vt_file_ioctl | block | ptr-ops | GAP | `fc45b8ee7c7d` |
-| 319 | vt_file_ioctl | block | ptr-ops | GAP | `90ff88e8319b` |
-| 376 | vt_file_ioctl | block | ptr-ops | GAP | `1c72d7ca22fb` |
-| 387 | vt_file_ioctl | block | ptr-ops | GAP | `5885e3cb2774` |
-| 404 | vt_file_ioctl | block | ptr-ops | GAP | `cbad432a0493` |
-| 414 | vt_file_ioctl | block | ptr-ops | GAP | `c009420d5b5c` |
+| arch | 773 | 773 | 0 |
+| fs | 630 | 535 | 95 |
+| dfx | 128 | 128 | 0 |
+| drivers | 115 | 111 | 4 |
+| sched | 111 | 107 | 4 |
+| sync | 106 | 106 | 0 |
+| tests | 105 | 105 | 0 |
+| mm | 100 | 100 | 0 |
+| process | 80 | 77 | 3 |
+| ipc | 67 | 67 | 0 |
+| <top> | 64 | 64 | 0 |
+| net | 53 | 53 | 0 |
+| safety | 51 | 51 | 0 |
+| perf | 40 | 40 | 0 |
+| syscall | 21 | 21 | 0 |
+| io_uring | 19 | 19 | 0 |
+| interrupt | 16 | 16 | 0 |
+| security | 7 | 7 | 0 |
+| trace | 6 | 6 | 0 |
+| module | 4 | 4 | 0 |
+| timer | 2 | 2 | 0 |
 
 ## arch
 
@@ -1405,5512 +57,2719 @@ census id is accounted for here.
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 29 | get_dtb_pointer | block | - | GAP | `b3ce257c19ec` |
+| 29 | get_dtb_pointer | block | - | INV:F12 | `b3ce257c19ec` |
 
 ### kernel/src/arch/aarch64/context.rs (6)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 332 | <module> | unsafe-fn | asm | GAP | `6d10bd2a4eb3` |
-| 335 | __switch_mm_linear | block | asm | GAP | `7d0a21a55d57` |
-| 352 | <module> | unsafe-fn | asm | GAP | `ce0bc75f3e4e` |
-| 364 | switch_mm | block | asm | GAP | `72d91de43cb3` |
-| 398 | __switch_to | unsafe-fn | ptr-ops | GAP | `58e8be688877` |
-| 437 | <module> | unsafe-extern | ffi | GAP | `4f6425f5495f` |
+| 332 | <module> | unsafe-fn | asm | INV:F19 | `6d10bd2a4eb3` |
+| 335 | __switch_mm_linear | block | asm | INV:F19 | `7d0a21a55d57` |
+| 352 | <module> | unsafe-fn | asm | INV:F19 | `ce0bc75f3e4e` |
+| 364 | switch_mm | block | asm | INV:F19 | `72d91de43cb3` |
+| 401 | __switch_to | unsafe-fn | ptr-ops | INV:F19 | `8c3d1aa7be8d` |
+| 440 | <module> | unsafe-extern | ffi | INV:F19 | `40cf098ece0c` |
 
 ### kernel/src/arch/aarch64/cpu.rs (14)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 33 | get_thread_id | block | asm | GAP | `f7508ad9b972` |
-| 44 | set_thread_id | block | asm | GAP | `abff8eecc374` |
-| 55 | get_counter_freq | block | asm | GAP | `eb085b3b257b` |
-| 66 | read_counter | block | asm | GAP | `065921d214e8` |
-| 86 | enable_irq | block | asm | GAP | `421969bfa0d3` |
-| 98 | disable_irq | block | asm | GAP | `79ab3ed7a35c` |
-| 109 | wfi | block | asm | GAP | `24209f676a66` |
-| 118 | wfe | block | asm | GAP | `738317771812` |
-| 127 | sev | block | asm | GAP | `281829d3fcb6` |
-| 136 | isb | block | asm | GAP | `8180816ceba1` |
-| 145 | dsb | block | asm | GAP | `b113f24781d9` |
-| 154 | dmb | block | asm | GAP | `43fe5a0fb485` |
-| 164 | local_flush_tlb_all | block | asm | GAP | `17b0bda171d8` |
-| 179 | get_interrupts_state | block | asm | GAP | `fc8c76c20e5c` |
+| 33 | get_thread_id | block | asm | INV:F5 | `f7508ad9b972` |
+| 44 | set_thread_id | block | asm | INV:F5 | `abff8eecc374` |
+| 55 | get_counter_freq | block | asm | INV:F5 | `eb085b3b257b` |
+| 66 | read_counter | block | asm | INV:F5 | `065921d214e8` |
+| 86 | enable_irq | block | asm | INV:F5 | `421969bfa0d3` |
+| 98 | disable_irq | block | asm | INV:F5 | `79ab3ed7a35c` |
+| 109 | wfi | block | asm | INV:F5 | `24209f676a66` |
+| 118 | wfe | block | asm | INV:F5 | `738317771812` |
+| 127 | sev | block | asm | INV:F5 | `281829d3fcb6` |
+| 136 | isb | block | asm | INV:F5 | `8180816ceba1` |
+| 145 | dsb | block | asm | INV:F5 | `b113f24781d9` |
+| 154 | dmb | block | asm | INV:F5 | `43fe5a0fb485` |
+| 164 | local_flush_tlb_all | block | asm | INV:F5 | `17b0bda171d8` |
+| 179 | get_interrupts_state | block | asm | INV:F5 | `fc8c76c20e5c` |
 
 ### kernel/src/arch/aarch64/ipi.rs (8)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 74 | request_ipi | block | - | GAP | `29783c5abafa` |
-| 156 | handle_software_ipi | block | - | GAP | `28b3c654165f` |
-| 208 | csd_init | block | - | GAP | `aee30698e274` |
-| 245 | smp_call_function | block | ptr-ops | GAP | `d674bea86c0f` |
-| 282 | csd_flush_queue | block | - | GAP | `0c8baa395a4d` |
-| 294 | csd_flush_queue | block | ptr-ops | GAP | `7524137f3c8a` |
-| 297 | csd_flush_queue | block | ptr-ops | GAP | `eeb64fc1c958` |
-| 328 | ipi_stop_handler | block | asm | GAP | `712f545e73d1` |
+| 74 | request_ipi | block | - | INV:F19 | `29783c5abafa` |
+| 156 | handle_software_ipi | block | - | INV:F19 | `28b3c654165f` |
+| 208 | csd_init | block | - | INV:F19 | `aee30698e274` |
+| 245 | smp_call_function | block | ptr-ops | INV:F19 | `d674bea86c0f` |
+| 282 | csd_flush_queue | block | - | INV:F19 | `0c8baa395a4d` |
+| 294 | csd_flush_queue | block | ptr-ops | INV:F19 | `7524137f3c8a` |
+| 297 | csd_flush_queue | block | ptr-ops | INV:F19 | `eeb64fc1c958` |
+| 328 | ipi_stop_handler | block | asm | INV:F19 | `712f545e73d1` |
 
 ### kernel/src/arch/aarch64/mm/asid.rs (7)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 122 | flush_tlb_all | block | asm | GAP | `6a8662c027a3` |
-| 136 | flush_tlb_asid | block | asm | GAP | `566721d359ae` |
-| 155 | flush_tlb_page | block | asm | GAP | `a010425f5bbd` |
-| 183 | flush_tlb_range | block | asm | GAP | `d3ee5055ea11` |
-| 201 | flush_tlb_range | block | asm | GAP | `796396240218` |
-| 211 | flush_tlb_kernel | block | asm | GAP | `3b5c0ecdc984` |
-| 254 | write_satp | block | asm | GAP | `fc38c7b373b9` |
+| 122 | flush_tlb_all | block | asm | INV:F19 | `6a8662c027a3` |
+| 136 | flush_tlb_asid | block | asm | INV:F19 | `566721d359ae` |
+| 155 | flush_tlb_page | block | asm | INV:F19 | `a010425f5bbd` |
+| 183 | flush_tlb_range | block | asm | INV:F19 | `d3ee5055ea11` |
+| 201 | flush_tlb_range | block | asm | INV:F19 | `796396240218` |
+| 211 | flush_tlb_kernel | block | asm | INV:F19 | `3b5c0ecdc984` |
+| 254 | write_satp | block | asm | INV:F19 | `fc38c7b373b9` |
 
 ### kernel/src/arch/aarch64/mm/exception.rs (8)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 43 | fixup_exception | block | ptr-ops | GAP | `1760fcecc99d` |
-| 61 | exception_table_empty | block | ptr-ops | GAP | `9b55dd27a41d` |
-| 68 | exception_table_count | block | ptr-ops | GAP | `301f77cd5232` |
-| 85 | send_signal | block | ptr-ops | GAP | `9ce8a057c9a0` |
-| 131 | do_page_fault | block | - | GAP | `c56e8e994a38` |
-| 205 | do_page_fault | block | - | GAP | `80e3cbc16864` |
-| 235 | do_page_fault | block | - | GAP | `8313da432cc2` |
-| 269 | do_page_fault | block | - | GAP | `315001bfeed1` |
+| 43 | fixup_exception | block | ptr-ops | INV:F19 | `1760fcecc99d` |
+| 61 | exception_table_empty | block | ptr-ops | INV:F19 | `9b55dd27a41d` |
+| 68 | exception_table_count | block | ptr-ops | INV:F19 | `301f77cd5232` |
+| 85 | send_signal | block | ptr-ops | INV:F19 | `9ce8a057c9a0` |
+| 131 | do_page_fault | block | - | INV:F19 | `c56e8e994a38` |
+| 205 | do_page_fault | block | - | INV:F19 | `80e3cbc16864` |
+| 235 | do_page_fault | block | - | INV:F19 | `8313da432cc2` |
+| 269 | do_page_fault | block | - | INV:F19 | `315001bfeed1` |
 
 ### kernel/src/arch/aarch64/mm/fixmap.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 80 | init_uart_fixmap | block | - | GAP | `5522017a4009` |
+| 80 | init_uart_fixmap | block | - | INV:F19 | `5522017a4009` |
 
 ### kernel/src/arch/aarch64/mm/memory_layout.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 429 | phys_to_virt | block | - | GAP | `101d9decc629` |
-| 440 | virt_to_phys | block | - | GAP | `ccf59a874b5d` |
+| 429 | phys_to_virt | block | - | INV:INV-BOOT-SETUP-1 | `101d9decc629` |
+| 440 | virt_to_phys | block | - | INV:INV-BOOT-SETUP-1 | `ccf59a874b5d` |
 
-### kernel/src/arch/aarch64/mm/mm_ops.rs (76)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 69 | <module> | unsafe-fn | - | GAP | `d106e10110bd` |
-| 72 | walk | block | - | GAP | `cfbd5e834834` |
-| 98 | <module> | unsafe-fn | - | GAP | `cacb3bdeeaae` |
-| 100 | walk_level | block | - | GAP | `4c2e344964da` |
-| 128 | <module> | unsafe-fn | - | GAP | `43cbbe35c623` |
-| 137 | <module> | unsafe-fn | - | GAP | `95fc279d7845` |
-| 146 | <module> | unsafe-fn | - | GAP | `9753e9c8ef1b` |
-| 154 | <module> | unsafe-fn | - | GAP | `abd038da6d25` |
-| 189 | map_single_page | block | ptr-ops,addr-arith | GAP | `e5b1c979bd75` |
-| 197 | map_single_page | block | addr-arith | GAP | `deaefdff9279` |
-| 209 | map_single_page | block | ptr-ops,addr-arith | GAP | `a372e803033d` |
-| 278 | set_brk | block | - | GAP | `4a1121227c56` |
-| 291 | set_brk | block | - | GAP | `c8fa13c384be` |
-| 297 | set_brk | block | addr-arith | GAP | `8a3b66579323` |
-| 331 | set_brk | block | ptr-ops | GAP | `0bc138b87b45` |
-| 746 | unmap_pages | block | - | GAP | `5359611f8bf2` |
-| 773 | unmap_pages | block | - | GAP | `0c91f4e79985` |
-| 786 | unmap_pages | block | ptr-ops | GAP | `5db11c9e6c1a` |
-| 805 | unmap_pages | block | - | GAP | `5fd9434ab435` |
-| 817 | unmap_pages | block | - | GAP | `98b481180f1a` |
-| 833 | <module> | unsafe-fn | ptr-ops | GAP | `dfd64353a7a1` |
-| 836 | unmap_one_user_leaf_locked | block | - | GAP | `346ce6e9dc71` |
-| 850 | unmap_one_user_leaf_locked | block | - | GAP | `b1ed4264fde0` |
-| 859 | unmap_one_user_leaf_locked | block | ptr-ops | GAP | `d5b4a5361526` |
-| 871 | unmap_one_user_leaf_locked | block | - | GAP | `93b0d6a2fd02` |
-| 885 | <module> | unsafe-fn | - | GAP | `7d9ac0c6a3e4` |
-| 887 | clear_pte | block | - | GAP | `69d772ceb00e` |
-| 946 | fork | block | - | GAP | `50423031de91` |
-| 954 | fork | block | - | GAP | `cc5569517e9a` |
-| 1094 | <module> | unsafe-fn | - | GAP | `1a0cbc23babc` |
-| 1101 | map_user_page | block | - | GAP | `cd5a7b2931df` |
-| 1105 | map_user_page | block | - | GAP | `b846c1e08871` |
-| 1115 | <module> | unsafe-fn | - | GAP | `f95774126616` |
-| 1123 | map_user_page_noflush | block | - | GAP | `03dc5d3c7e6c` |
-| 1168 | <module> | unsafe-fn | - | GAP | `f4efaaca6f1e` |
-| 1192 | map_user_region | block | - | GAP | `bcf86773f8ea` |
-| 1198 | map_user_region | block | - | GAP | `0d0ed3d2c825` |
-| 1225 | create_user_address_space | block | - | GAP | `772152a7c24b` |
-| 1308 | <module> | unsafe-fn | - | GAP | `af87cf56db25` |
-| 1319 | leaf_pte_replace | block | - | GAP | `539d0630a82f` |
-| 1356 | <module> | unsafe-fn | addr-arith | GAP | `8dd9bd06ed02` |
-| 1365 | leaf_pte_install | block | addr-arith | GAP | `67d4c3fc238f` |
-| 1398 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `0033edd15853` |
-| 1437 | alloc_and_map_user_memory | block | ptr-ops,addr-arith | GAP | `e08a2727b2d5` |
-| 1454 | alloc_and_map_user_memory | block | - | GAP | `2db282cd3d72` |
-| 1458 | alloc_and_map_user_memory | block | - | GAP | `ded4c00b2ca7` |
-| 1467 | alloc_and_map_user_memory | block | - | GAP | `0252f80a75ac` |
-| 1505 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `76b14e3b656e` |
-| 1537 | alloc_and_map_to_user_table | block | ptr-ops,addr-arith | GAP | `696699129487` |
-| 1543 | alloc_and_map_to_user_table | block | addr-arith | GAP | `1abf4a495616` |
-| 1592 | release_cache_mapping_pin | block | - | GAP | `09751e606b7e` |
-| 1615 | <module> | unsafe-fn | ptr-ops | GAP | `1280e7865b13` |
-| 1725 | copy_page_table_cow | block | ptr-ops | GAP | `1ebe3eeb9753` |
-| 1774 | copy_page_table_cow | block | - | GAP | `114aa4fc1bee` |
-| 1785 | <module> | unsafe-fn | - | GAP | `59df29622cab` |
-| 1800 | cow_share_block | block | - | GAP | `a80faed1e3dd` |
-| 1832 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `69811f83231d` |
-| 1862 | handle_cow_fault | block | addr-arith | GAP | `d6600cbac5e8` |
-| 1875 | handle_cow_fault | block | - | GAP | `ba41e902a0fb` |
-| 1897 | handle_cow_fault | block | - | GAP | `c99647b14416` |
-| 1902 | handle_cow_fault | block | addr-arith | GAP | `c9b70335dc98` |
-| 1922 | handle_cow_fault | block | ptr-ops,addr-arith | GAP | `a9a2f4ee0eb1` |
-| 1942 | handle_cow_fault | block | addr-arith | GAP | `63766e68c436` |
-| 1954 | handle_cow_fault | block | - | GAP | `e0873edb0047` |
-| 1972 | handle_cow_fault | block | ptr-ops,addr-arith | GAP | `526c731b0283` |
-| 1996 | <module> | unsafe-fn | - | GAP | `9c72fa382ce4` |
-| 1998 | write_user_leaf | block | - | GAP | `0974576a2aaf` |
-| 2011 | <module> | unsafe-fn | - | GAP | `86920c97501b` |
-| 2013 | is_cow_page | block | - | GAP | `4e216a4c207a` |
-| 2024 | <module> | unsafe-fn | - | GAP | `d7cfc2d52112` |
-| 2029 | check_pte_permissions | block | - | GAP | `5bd13b3f755c` |
-| 2073 | <module> | unsafe-fn | - | GAP | `574cc24447f3` |
-| 2093 | mprotect_pte_range | block | - | GAP | `592874d09674` |
-| 2098 | mprotect_pte_range | block | - | GAP | `c9bdf4ce1b5f` |
-| 2140 | mprotect_pte_range | block | - | GAP | `2f901c14f555` |
-| 2142 | mprotect_pte_range | block | - | GAP | `581ddad6c465` |
-
-### kernel/src/arch/aarch64/mm/mmu_init.rs (41)
+### kernel/src/arch/aarch64/mm/mm_ops.rs (14)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 56 | <module> | unsafe-fn | asm,ptr-ops | GAP | `b5aec26f38b7` |
-| 57 | adopt_boot_ttbr1 | block | asm,ptr-ops | GAP | `35f97380551e` |
-| 77 | <module> | unsafe-fn | - | GAP | `8da3562f12c3` |
-| 85 | <module> | unsafe-fn | - | GAP | `d68b7ca94acf` |
-| 94 | <module> | unsafe-fn | - | GAP | `9fbb5ca12a72` |
-| 173 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `98c5ebc67491` |
-| 177 | alloc_page_table | block | - | GAP | `ba22e34bbd28` |
-| 217 | alloc_page_table | block | ptr-ops,addr-arith | GAP | `fc5df9542c4d` |
-| 236 | <module> | unsafe-fn | addr-arith | GAP | `91aa8c245166` |
-| 247 | <module> | unsafe-fn | addr-arith | GAP | `482cbfb1cd98` |
-| 271 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `d9b10f04afe3` |
-| 275 | get_page_table_virt | block | - | GAP | `0bb3e50c1450` |
-| 309 | <module> | unsafe-fn | - | GAP | `5eefa9ceeb0c` |
-| 407 | <module> | unsafe-fn | addr-arith | GAP | `aaf4744f6d12` |
-| 430 | release_user_leaf_mm | block | - | GAP | `b3672839b4ac` |
-| 447 | <module> | unsafe-fn | - | GAP | `503bd4d91071` |
-| 448 | set_user_leaf_flags | block | - | GAP | `78c223c09fc4` |
-| 463 | <module> | unsafe-fn | - | GAP | `bc22768ee99b` |
-| 464 | user_l3_table_for | block | - | GAP | `4744222f75ec` |
-| 633 | <module> | unsafe-fn | - | GAP | `ecc722496a98` |
-| 634 | kernel_table_for | block | - | GAP | `aef01ef172e4` |
-| 662 | <module> | unsafe-fn | - | GAP | `b935b2f563ee` |
-| 663 | map_kernel_page_noflush | block | - | GAP | `ccad6563d868` |
-| 681 | <module> | unsafe-fn | - | GAP | `ca5b5fa60795` |
-| 682 | map_kernel_page | block | - | GAP | `c3d9a3ebd8e5` |
-| 693 | <module> | unsafe-fn | - | GAP | `3d798bf10f94` |
-| 694 | map_kernel_region | block | - | GAP | `757caacbfc5c` |
-| 711 | <module> | unsafe-fn | - | GAP | `627b4a3afa26` |
-| 712 | map_pmd_huge_page | block | - | GAP | `35930c7d9d7a` |
-| 729 | <module> | unsafe-fn | - | GAP | `8e5a65d465cc` |
-| 730 | map_pud_huge_page | block | - | GAP | `16241960aa89` |
-| 752 | <module> | unsafe-fn | - | GAP | `fd9a9d614756` |
-| 753 | map_device_page | block | - | GAP | `bca0877b107e` |
-| 781 | init | block | - | GAP | `9cb2585da596` |
-| 830 | teardown_early_identity_map | block | asm,ptr-ops | GAP | `c713530ae5e9` |
-| 876 | setup_linear_mapping | block | - | GAP | `681d981a48cc` |
-| 910 | setup_device_mappings | block | asm | GAP | `e7f43c53472c` |
-| 943 | setup_device_mappings | block | asm | GAP | `d08c0b7c05ee` |
-| 974 | <module> | unsafe-fn | - | GAP | `1c9c6c2158a6` |
-| 975 | map_identity | block | - | GAP | `f6282392bee1` |
-| 988 | <module> | unsafe-fn | - | GAP | `5e330c172a7a` |
+| 190 | map_single_page | block | ptr-ops | INV:F19 | `c4d4efe8a692` |
+| 271 | set_brk | block | - | INV:F19 | `4a04ea5d370b` |
+| 284 | set_brk | block | - | INV:F19 | `8d2d7646c413` |
+| 324 | set_brk | block | ptr-ops | INV:F19 | `6011cc7fc5a3` |
+| 739 | unmap_pages | block | - | INV:F19 | `17d7b9065288` |
+| 766 | unmap_pages | block | - | INV:F19 | `a92840832773` |
+| 779 | unmap_pages | block | ptr-ops | INV:F19 | `4677f4e6875d` |
+| 798 | unmap_pages | block | - | INV:F19 | `d53d5a4360fe` |
+| 810 | unmap_pages | block | - | INV:F19 | `5203241af72b` |
+| 930 | fork | block | - | INV:INV-FRAME-1 | `8d15944ea7bf` |
+| 938 | fork | block | - | INV:INV-FRAME-1 | `591cf15a8654` |
+| 1427 | alloc_and_map_user_memory | block | ptr-ops,addr-arith | INV:INV-AE-ZP | `39e9ab50a22f` |
+| 1520 | alloc_and_map_to_user_table | block | ptr-ops,addr-arith | INV:INV-AE-ZP | `e2c1ab749360` |
+| 2070 | mprotect_pte_range | block | - | INV:INV-COW-4 | `917a6b912def` |
 
-### kernel/src/arch/aarch64/mm/page_fault.rs (20)
+### kernel/src/arch/aarch64/mm/mmu_init.rs (16)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 181 | try_expand_stack | block | ptr-ops | GAP | `ca0b6c0d40b6` |
-| 212 | try_expand_stack | block | - | GAP | `53dff27fdb3d` |
-| 221 | try_expand_stack | block | addr-arith | GAP | `22d2b461f117` |
-| 237 | try_expand_stack | block | ptr-ops | GAP | `849fdac7b2a4` |
-| 315 | protnone_represent | block | - | GAP | `6099612ce5c5` |
-| 345 | protnone_represent | block | - | GAP | `3e7b588905c5` |
-| 348 | protnone_represent | block | - | GAP | `7c0e648377dd` |
-| 350 | protnone_represent | block | - | GAP | `817149819210` |
-| 379 | handle_mm_fault | block | - | GAP | `6bf6f7b1b659` |
-| 400 | handle_mm_fault | block | - | GAP | `f6e42d089b7c` |
-| 408 | handle_mm_fault | block | - | GAP | `f4af287a4c2e` |
-| 416 | handle_mm_fault | block | - | GAP | `baab6cf4d0ce` |
-| 426 | handle_mm_fault | block | - | GAP | `7c7e2df91719` |
-| 470 | handle_mm_fault | block | - | GAP | `094a6e9f248d` |
-| 516 | handle_mm_fault | block | ptr-ops | GAP | `c4325b220e4e` |
-| 546 | handle_mm_fault | block | - | GAP | `6c256f80b0d1` |
-| 590 | handle_mm_fault | block | - | GAP | `680a5062227b` |
-| 599 | handle_mm_fault | block | addr-arith | GAP | `26726e79f9a8` |
-| 615 | handle_mm_fault | block | ptr-ops | GAP | `980d284c339e` |
-| 683 | get_user_phys | block | - | GAP | `e73a66479354` |
+| 65 | adopt_boot_ttbr1 | block | ptr-ops | INV:F20 | `62159fb10960` |
+| 72 | adopt_boot_ttbr1 | block | asm | INV:F20 | `3e19af9fb5d7` |
+| 90 | root_page_table_ppn | block | - | INV:F20 | `ea2d2c30e17d` |
+| 192 | alloc_page_table | block | - | INV:F20 | `f3975f3339a8` |
+| 215 | alloc_page_table | block | - | INV:F20 | `a3b40de9a104` |
+| 233 | alloc_page_table | block | ptr-ops,addr-arith | INV:F20 | `a7c687dfabb6` |
+| 769 | init | block | - | INV:F20 | `c8196c35398b` |
+| 825 | teardown_early_identity_map | block | ptr-ops | INV:F20 | `209b127b6a97` |
+| 835 | teardown_early_identity_map | block | asm | INV:F20 | `cf70f6f149e4` |
+| 845 | teardown_early_identity_map | block | asm | INV:F20 | `84e4077b0272` |
+| 859 | teardown_early_identity_map | block | asm | INV:F20 | `684513d75c07` |
+| 873 | setup_linear_mapping | block | - | INV:F20 | `693c6ee410a5` |
+| 940 | setup_device_mappings | block | asm | INV:F20 | `651da2519f28` |
+| 971 | <module> | unsafe-fn | - | INV:F20 | `37da98235b1d` |
+| 972 | map_identity | block | - | INV:F20 | `e91738b94890` |
+| 985 | <module> | unsafe-fn | - | INV:F20 | `4dcfec1d2d5a` |
+
+### kernel/src/arch/aarch64/mm/page_fault.rs (17)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 181 | try_expand_stack | block | ptr-ops | INV:F20 | `ca0b6c0d40b6` |
+| 212 | try_expand_stack | block | - | INV:F20 | `53dff27fdb3d` |
+| 221 | try_expand_stack | block | addr-arith | INV:F20 | `22d2b461f117` |
+| 312 | protnone_represent | block | - | INV:INV-COW-1 | `997b1e94d00c` |
+| 375 | handle_mm_fault | block | - | INV:INV-COW-1 | `70674f715e77` |
+| 396 | handle_mm_fault | block | - | INV:INV-COW-1 | `4fd171a26d69` |
+| 404 | handle_mm_fault | block | - | INV:INV-COW-1 | `6d985f07be18` |
+| 412 | handle_mm_fault | block | - | INV:INV-COW-1 | `7bb56031889b` |
+| 422 | handle_mm_fault | block | - | INV:INV-COW-1 | `e367e059f464` |
+| 466 | handle_mm_fault | block | - | INV:INV-COW-1 | `8693604a2221` |
+| 516 | handle_mm_fault | block | ptr-ops | INV:INV-AE-ZP | `c758efd2de74` |
+| 525 | handle_mm_fault | block | ptr-ops | INV:INV-AE-ZP | `e7000dd690c6` |
+| 544 | handle_mm_fault | block | - | INV:INV-AE-ZP | `a5332a155221` |
+| 553 | handle_mm_fault | block | ptr-ops | INV:INV-AE-ZP | `1183478ef8a5` |
+| 591 | handle_mm_fault | block | - | INV:INV-AE-ZP | `6ca94cdc0c21` |
+| 600 | handle_mm_fault | block | addr-arith | INV:INV-AE-ZP | `80f50e843932` |
+| 682 | get_user_phys | block | - | INV:F20 | `5dd627d0d709` |
 
 ### kernel/src/arch/aarch64/mm/pagetable.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 545 | get_satp | block | asm | GAP | `ea3cf4624d8c` |
+| 545 | get_satp | block | asm | INV:F20 | `ea3cf4624d8c` |
 
-### kernel/src/arch/aarch64/process.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 45 | <module> | unsafe-fn | ptr-ops,ffi | GAP | `c29c2d7c4025` |
-| 92 | flush_thread | block | - | GAP | `6a93c195f749` |
-| 109 | flush_thread | block | asm | GAP | `461841f466e7` |
-| 127 | task_pt_regs | block | - | GAP | `910c5a0e65ad` |
-
-### kernel/src/arch/aarch64/smp.rs (14)
+### kernel/src/arch/aarch64/mm/unsafe_edges.rs (6)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 85 | cpu_id | block | asm,ptr-ops | GAP | `6278a38834d7` |
-| 133 | read_mpidr | block | asm | GAP | `6c80f4711483` |
-| 190 | psci_call | block | asm | GAP | `d38a2168afe9` |
-| 205 | psci_call | block | asm | GAP | `11051838e9fc` |
-| 225 | <module> | unsafe-fn | raw-construct,ptr-ops,addr-arith | GAP | `6a183e8e328d` |
-| 236 | detect_psci_from_dtb | block | - | GAP | `53f90157df41` |
-| 245 | detect_psci_from_dtb | block | raw-construct | GAP | `7f2854823100` |
-| 406 | start_secondaries | block | asm | GAP | `f4bed6016919` |
-| 423 | start_secondaries | block | - | GAP | `45c8f0817b23` |
-| 437 | start_secondaries | block | - | GAP | `b8af5623b354` |
-| 459 | start_secondaries | block | asm | GAP | `17bbf9d65fa0` |
-| 601 | init_per_cpu_intr_stacks | block | static-mut,ffi | GAP | `4505a7999811` |
-| 616 | get_per_cpu_intr_stack_top | block | - | GAP | `f61b2b5b160d` |
-| 622 | get_per_cpu_intr_stack_top | block | - | GAP | `63de409ec4d8` |
+| 43 | <module> | unsafe-fn | ptr-ops,addr-arith | INV:INV-AE-PT-4 | `269ccf5b75d3` |
+| 47 | get_page_table_virt | block | - | INV:INV-AE-PT-4 | `7c04c64a198b` |
+| 83 | from_phys | block | - | INV:INV-AE-PT-1 | `d094a6486440` |
+| 105 | get_raw | block | - | INV:INV-AE-PT-3 | `1deaca067203` |
+| 120 | set | block | - | INV:INV-AE-PT-3 | `386c180159e8` |
+| 156 | copy_page | block | ptr-ops | INV:INV-AE-COPY-1 | `2cf3422f4224` |
 
-### kernel/src/arch/aarch64/thread.rs (4)
+### kernel/src/arch/aarch64/process.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 163 | <module> | unsafe-fn | asm | GAP | `6e9d31301ba9` |
-| 164 | fpu_save | block | asm | GAP | `c47f40c0a9b4` |
-| 201 | <module> | unsafe-fn | asm | GAP | `c2bf91656e15` |
-| 202 | fpu_restore | block | asm | GAP | `75013d2bbc85` |
+| 74 | flush_thread | block | asm | INV:F19 | `be190a843cfe` |
+| 92 | task_pt_regs | block | - | INV:F19 | `97a0839fc937` |
+
+### kernel/src/arch/aarch64/smp.rs (12)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 85 | cpu_id | block | asm | INV:F19 | `239bd769f243` |
+| 99 | cpu_id | block | - | INV:F19 | `d000a8420627` |
+| 138 | read_mpidr | block | asm | INV:F19 | `792bb01a0c04` |
+| 195 | psci_call | block | asm | INV:F19 | `7b33e048fac3` |
+| 210 | psci_call | block | asm | INV:F19 | `bf9b3fafd8f0` |
+| 402 | start_secondaries | block | asm | INV:INV-FDT-1 | `d56ff293d2dd` |
+| 419 | start_secondaries | block | - | INV:INV-FDT-1 | `6b60bdb3c2b4` |
+| 433 | start_secondaries | block | - | INV:INV-FDT-1 | `b58e8f567599` |
+| 455 | start_secondaries | block | asm | INV:INV-FDT-1 | `c78d89dcea24` |
+| 597 | init_per_cpu_intr_stacks | block | static-mut,ffi | INV:F19 | `2a77e6229e62` |
+| 612 | get_per_cpu_intr_stack_top | block | - | INV:F19 | `949a064bce1f` |
+| 618 | get_per_cpu_intr_stack_top | block | - | INV:F19 | `793ab62a57dc` |
+
+### kernel/src/arch/aarch64/thread.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 167 | fpu_save | block | asm | INV:F19 | `360ce80127e1` |
+| 206 | fpu_restore | block | asm | INV:F19 | `bd5520912819` |
 
 ### kernel/src/arch/aarch64/trap.rs (12)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 154 | current_task_pt_regs | block | ptr-ops | GAP | `d12f3f93f296` |
-| 176 | pt_regs_rip_for_cpu | block | - | GAP | `40241b84e75c` |
-| 188 | aarch64_trap_dump | block | asm | GAP | `7cee4b142459` |
-| 232 | aarch64_trap_handler | block | - | GAP | `f42f819cad8b` |
-| 250 | aarch64_trap_handler | block | - | GAP | `494b6439be78` |
-| 256 | aarch64_trap_handler | block | volatile,ptr-ops | GAP | `34dd8c80185c` |
-| 527 | handle_timer_interrupt | block | - | GAP | `82c0fde28e3c` |
-| 592 | sig_has_handler | block | - | GAP | `6e51cabdf55a` |
-| 680 | aarch64_bad_user_frame | block | asm | GAP | `66795a59e2ef` |
-| 854 | aarch64_vector_table | block | asm | GAP | `fe92f30a15d1` |
-| 884 | enable_timer_interrupt | block | asm | GAP | `89e2be0e7f3f` |
-| 896 | disable_timer_interrupt | block | asm | GAP | `4f5efd0e5ed9` |
+| 154 | current_task_pt_regs | block | ptr-ops | INV:F19 | `d12f3f93f296` |
+| 176 | pt_regs_rip_for_cpu | block | - | INV:F19 | `40241b84e75c` |
+| 188 | aarch64_trap_dump | block | asm | INV:F19 | `7cee4b142459` |
+| 232 | aarch64_trap_handler | block | - | INV:F19 | `f42f819cad8b` |
+| 250 | aarch64_trap_handler | block | - | INV:F19 | `494b6439be78` |
+| 256 | aarch64_trap_handler | block | volatile,ptr-ops | INV:F19 | `34dd8c80185c` |
+| 527 | handle_timer_interrupt | block | - | INV:F19 | `82c0fde28e3c` |
+| 592 | sig_has_handler | block | - | INV:F19 | `6e51cabdf55a` |
+| 680 | aarch64_bad_user_frame | block | asm | INV:F19 | `66795a59e2ef` |
+| 854 | aarch64_vector_table | block | asm | INV:F19 | `fe92f30a15d1` |
+| 884 | enable_timer_interrupt | block | asm | INV:F19 | `89e2be0e7f3f` |
+| 896 | disable_timer_interrupt | block | asm | INV:F19 | `4f5efd0e5ed9` |
 
 ### kernel/src/arch/aarch64/uaccess.rs (24)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 185 | __aa64_futex_cmpxchg_u32 | unsafe-fn | - | GAP | `b9cf3a56acb1` |
-| 191 | futex_cmpxchg_u32_user | block | - | GAP | `e224dddf7664` |
-| 215 | <module> | unsafe-fn | ptr-ops | GAP | `e5d346e522fa` |
-| 224 | copy_to_user | block | - | GAP | `af20e3cf7dff` |
-| 236 | <module> | unsafe-fn | ptr-ops | GAP | `0a33433b3f41` |
-| 249 | copy_from_user | block | - | GAP | `acd39ad8cc2b` |
-| 255 | copy_from_user | block | ptr-ops | GAP | `0e2c5e89c292` |
-| 265 | <module> | unsafe-fn | - | GAP | `d4eecd3208b8` |
-| 273 | clear_user | block | - | GAP | `89935578fb52` |
-| 281 | <module> | unsafe-fn | ptr-ops | GAP | `610bfc7270d8` |
-| 287 | put_user | block | ptr-ops | GAP | `03accb3b25c4` |
-| 296 | <module> | unsafe-fn | ptr-ops | GAP | `4cd6d3dc60ac` |
-| 304 | get_user | block | ptr-ops | GAP | `615a0740d095` |
-| 307 | get_user | block | - | GAP | `b6a9d21815d1` |
-| 347 | strncpy_from_user | block | - | GAP | `6b56c9db2de9` |
-| 366 | <module> | unsafe-fn | - | GAP | `748102317d0b` |
-| 378 | strnlen_user | block | - | GAP | `ec49cc0cd100` |
-| 410 | emit | block | - | GAP | `73ff6f92b084` |
-| 460 | selftest | block | ptr-ops | GAP | `3a08b9cf7f53` |
-| 472 | selftest | block | ptr-ops | GAP | `a7d774235192` |
-| 481 | selftest | block | - | GAP | `6654dd2d0dbc` |
-| 497 | selftest | block | ptr-ops | GAP | `f5d187077bdd` |
-| 502 | selftest | block | ptr-ops | GAP | `273e97766e32` |
-| 505 | selftest | block | ptr-ops | GAP | `90a93977471c` |
+| 188 | __aa64_futex_cmpxchg_u32 | unsafe-fn | - | INV:F19 | `f0ed8e5e3171` |
+| 194 | futex_cmpxchg_u32_user | block | - | INV:F19 | `417af3e568af` |
+| 218 | <module> | unsafe-fn | ptr-ops | INV:F19 | `d5d7ff6ca946` |
+| 227 | copy_to_user | block | - | INV:F19 | `fc5aaf3bf886` |
+| 239 | <module> | unsafe-fn | ptr-ops | INV:F19 | `dddfe8ac2e4d` |
+| 252 | copy_from_user | block | - | INV:F19 | `7c3f5898980d` |
+| 258 | copy_from_user | block | ptr-ops | INV:F19 | `12e4d9fe3c41` |
+| 268 | <module> | unsafe-fn | - | INV:F19 | `e00599276be0` |
+| 276 | clear_user | block | - | INV:F19 | `8f91877ab71b` |
+| 284 | <module> | unsafe-fn | ptr-ops | INV:F19 | `214eefa56773` |
+| 290 | put_user | block | ptr-ops | INV:F19 | `63b0dc2df67d` |
+| 299 | <module> | unsafe-fn | ptr-ops | INV:F19 | `62716af6af84` |
+| 307 | get_user | block | ptr-ops | INV:F19 | `332d89a062f4` |
+| 310 | get_user | block | - | INV:F19 | `9b9d59d07ef1` |
+| 350 | strncpy_from_user | block | - | INV:F19 | `d83c776c257d` |
+| 369 | <module> | unsafe-fn | - | INV:F19 | `eb1298eafa42` |
+| 381 | strnlen_user | block | - | INV:F19 | `a32163a4799f` |
+| 413 | emit | block | - | INV:F19 | `719fdf224890` |
+| 463 | selftest | block | ptr-ops | INV:F19 | `5d25d63ea648` |
+| 475 | selftest | block | ptr-ops | INV:F19 | `796a95873aad` |
+| 484 | selftest | block | - | INV:F19 | `8c34731fb9a4` |
+| 500 | selftest | block | ptr-ops | INV:F19 | `0349073d8c97` |
+| 505 | selftest | block | ptr-ops | INV:F19 | `1657a29cb540` |
+| 508 | selftest | block | ptr-ops | INV:F19 | `1dc21646da3a` |
 
 ### kernel/src/arch/riscv64/boot.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 31 | get_dtb_pointer | block | - | GAP | `8305db2770ce` |
+| 31 | get_dtb_pointer | block | - | INV:F12 | `8305db2770ce` |
 
-### kernel/src/arch/riscv64/context.rs (8)
+### kernel/src/arch/riscv64/context.rs (14)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 56 | current_task | block | asm,ptr-ops | GAP | `a905ca051d02` |
-| 398 | rux_switchin_bad_ra | block | - | GAP | `8c8a83e3463e` |
-| 450 | <module> | unsafe-fn | asm | GAP | `9e7a238e3718` |
-| 468 | <module> | unsafe-fn | asm | GAP | `d78deda07bfe` |
-| 498 | get_current_satp | block | asm | GAP | `e003e7db2677` |
-| 531 | __switch_to | unsafe-fn | ptr-ops | GAP | `c6b7fd082ba1` |
-| 619 | context_switch | block | - | GAP | `0672f8dffdd6` |
-| 646 | <module> | unsafe-extern | ffi | GAP | `a69a08a66b73` |
+| 56 | current_task | block | asm,ptr-ops | INV:F19 | `a905ca051d02` |
+| 398 | rux_switchin_bad_ra | block | - | INV:F19 | `8c8a83e3463e` |
+| 450 | <module> | unsafe-fn | asm | INV:F19 | `9e7a238e3718` |
+| 468 | <module> | unsafe-fn | asm | INV:F19 | `d78deda07bfe` |
+| 498 | get_current_satp | block | asm | INV:F19 | `e003e7db2677` |
+| 534 | __switch_to | unsafe-fn | - | INV:F19 | `9c52f0efcf2f` |
+| 554 | context_switch_body | block | - | INV:F19 | `a48434662f68` |
+| 561 | context_switch_body | block | - | INV:F19 | `180c6568e99e` |
+| 565 | context_switch_body | block | - | INV:F19 | `e438f50879c2` |
+| 588 | context_switch_body | block | - | INV:F19 | `f32da2eb9fee` |
+| 603 | context_switch_body | block | - | INV:F19 | `4c6d677cc580` |
+| 626 | context_switch_body | block | - | INV:F19 | `af7b024bf067` |
+| 637 | context_switch_body | block | - | INV:F19 | `2c8bfb026fe5` |
+| 664 | <module> | unsafe-extern | ffi | INV:F19 | `778968716b40` |
 
 ### kernel/src/arch/riscv64/cpu.rs (12)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 36 | get_thread_id | block | asm | GAP | `7d3c4b35e836` |
-| 46 | set_thread_id | block | asm | GAP | `71f4f9653a25` |
-| 73 | read_counter | block | asm | GAP | `f937e0a2c21e` |
-| 86 | enable_irq | block | asm | GAP | `ae825a33535a` |
-| 99 | disable_irq | block | asm | GAP | `106539867da3` |
-| 110 | wfi | block | asm | GAP | `63c0fca7bb02` |
-| 121 | read_time | block | asm | GAP | `f0f5acdf3a69` |
-| 131 | isb | block | asm | GAP | `e86fd1daba95` |
-| 140 | dsb | block | asm | GAP | `6e59a56c0a31` |
-| 149 | dmb | block | asm | GAP | `c4c4a5cc51a7` |
-| 159 | get_interrupts_state | block | asm | GAP | `a2289e929399` |
-| 171 | save_and_disable_irq | block | asm | GAP | `b10e1d30ee60` |
+| 36 | get_thread_id | block | asm | INV:F5 | `7d3c4b35e836` |
+| 46 | set_thread_id | block | asm | INV:F5 | `71f4f9653a25` |
+| 73 | read_counter | block | asm | INV:F5 | `f937e0a2c21e` |
+| 86 | enable_irq | block | asm | INV:F5 | `ae825a33535a` |
+| 99 | disable_irq | block | asm | INV:F5 | `106539867da3` |
+| 110 | wfi | block | asm | INV:F5 | `63c0fca7bb02` |
+| 121 | read_time | block | asm | INV:F5 | `f0f5acdf3a69` |
+| 131 | isb | block | asm | INV:F5 | `e86fd1daba95` |
+| 140 | dsb | block | asm | INV:F5 | `6e59a56c0a31` |
+| 149 | dmb | block | asm | INV:F5 | `c4c4a5cc51a7` |
+| 159 | get_interrupts_state | block | asm | INV:F5 | `a2289e929399` |
+| 171 | save_and_disable_irq | block | asm | INV:F5 | `b10e1d30ee60` |
 
 ### kernel/src/arch/riscv64/ipi.rs (14)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 72 | request_ipi | block | - | GAP | `294914bfeb69` |
-| 159 | handle_software_ipi | block | - | GAP | `d110b2bcc7d9` |
-| 217 | csd_init | block | - | GAP | `cd58b76dfdf0` |
-| 253 | smp_call_function | block | ptr-ops | GAP | `08b0411c1e3e` |
-| 266 | smp_call_function | block | ptr-ops | GAP | `ee25b58a73ab` |
-| 311 | csd_flush_queue | block | - | GAP | `7e37496c8831` |
-| 324 | csd_flush_queue | block | ptr-ops | GAP | `5c98405c11ce` |
-| 330 | csd_flush_queue | block | ptr-ops | GAP | `0d456c5f66a0` |
-| 366 | ipi_stop_handler | block | asm | GAP | `6a12278f376f` |
-| 382 | ipi_tlb_flush_handler | block | asm | GAP | `1680b9eb494d` |
-| 407 | ipi_irq_handler | block | asm | GAP | `0506321d87c3` |
-| 441 | handle_ipi | block | asm | GAP | `aff016d67f58` |
-| 473 | init | block | asm | GAP | `d9265d393fac` |
-| 506 | per_hart_enable_ssoftware | block | asm | GAP | `589996735ed8` |
+| 72 | request_ipi | block | - | INV:F19 | `294914bfeb69` |
+| 159 | handle_software_ipi | block | - | INV:F19 | `d110b2bcc7d9` |
+| 217 | csd_init | block | - | INV:F19 | `cd58b76dfdf0` |
+| 253 | smp_call_function | block | ptr-ops | INV:F19 | `08b0411c1e3e` |
+| 266 | smp_call_function | block | ptr-ops | INV:F19 | `ee25b58a73ab` |
+| 311 | csd_flush_queue | block | - | INV:F19 | `7e37496c8831` |
+| 324 | csd_flush_queue | block | ptr-ops | INV:F19 | `5c98405c11ce` |
+| 330 | csd_flush_queue | block | ptr-ops | INV:F19 | `0d456c5f66a0` |
+| 366 | ipi_stop_handler | block | asm | INV:F19 | `6a12278f376f` |
+| 382 | ipi_tlb_flush_handler | block | asm | INV:F19 | `1680b9eb494d` |
+| 407 | ipi_irq_handler | block | asm | INV:F19 | `0506321d87c3` |
+| 441 | handle_ipi | block | asm | INV:F19 | `aff016d67f58` |
+| 473 | init | block | asm | INV:F19 | `d9265d393fac` |
+| 506 | per_hart_enable_ssoftware | block | asm | INV:F19 | `589996735ed8` |
 
 ### kernel/src/arch/riscv64/mm/asid.rs (5)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 109 | flush_tlb_all | block | asm | GAP | `7aa15528da82` |
-| 123 | flush_tlb_asid | block | asm | GAP | `5138f615ccaa` |
-| 139 | flush_tlb_page | block | asm | GAP | `f701f22dcf54` |
-| 205 | read_satp | block | asm | GAP | `8fba5d318e6c` |
-| 223 | write_satp | block | asm | GAP | `571799068e58` |
+| 109 | flush_tlb_all | block | asm | INV:F19 | `7aa15528da82` |
+| 123 | flush_tlb_asid | block | asm | INV:F19 | `5138f615ccaa` |
+| 139 | flush_tlb_page | block | asm | INV:F19 | `f701f22dcf54` |
+| 205 | read_satp | block | asm | INV:F19 | `8fba5d318e6c` |
+| 223 | write_satp | block | asm | INV:F19 | `571799068e58` |
 
 ### kernel/src/arch/riscv64/mm/exception.rs (19)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 80 | fixup_exception | block | ptr-ops | GAP | `d3fa35e339f1` |
-| 102 | exception_table_empty | block | ptr-ops | GAP | `afc0cf3edbad` |
-| 112 | exception_table_count | block | ptr-ops | GAP | `93d0be373ae9` |
-| 204 | do_page_fault | block | - | GAP | `2dba46670d32` |
-| 320 | do_page_fault | block | - | GAP | `9be80c568577` |
-| 391 | do_page_fault | block | asm | GAP | `039d08ebf9f2` |
-| 433 | do_page_fault | block | - | GAP | `9bf1036ff405` |
-| 467 | do_page_fault | block | asm | GAP | `8b93acecd7df` |
-| 469 | do_page_fault | block | - | GAP | `0966b7e299ac` |
-| 482 | do_page_fault | block | - | GAP | `9b20362c68c7` |
-| 491 | do_page_fault | block | ptr-ops | GAP | `d036ca10e769` |
-| 497 | do_page_fault | block | - | GAP | `93f0b947fd07` |
-| 503 | do_page_fault | block | - | GAP | `6ee8a673f543` |
-| 504 | do_page_fault | block | - | GAP | `c8455904857b` |
-| 607 | do_page_fault | block | - | GAP | `899f2fb6c1db` |
-| 616 | do_page_fault | block | volatile,ptr-ops | GAP | `b041360e176b` |
-| 631 | do_page_fault | block | - | GAP | `05446ce470da` |
-| 636 | do_page_fault | block | volatile,ptr-ops | GAP | `1bded308fdf6` |
-| 648 | do_page_fault | block | - | GAP | `59fb874d0138` |
+| 80 | fixup_exception | block | ptr-ops | INV:F19 | `d3fa35e339f1` |
+| 102 | exception_table_empty | block | ptr-ops | INV:F19 | `afc0cf3edbad` |
+| 112 | exception_table_count | block | ptr-ops | INV:F19 | `93d0be373ae9` |
+| 204 | do_page_fault | block | - | INV:F19 | `2dba46670d32` |
+| 320 | do_page_fault | block | - | INV:F19 | `9be80c568577` |
+| 391 | do_page_fault | block | asm | INV:F19 | `039d08ebf9f2` |
+| 433 | do_page_fault | block | - | INV:F19 | `9bf1036ff405` |
+| 467 | do_page_fault | block | asm | INV:F19 | `8b93acecd7df` |
+| 469 | do_page_fault | block | - | INV:F19 | `0966b7e299ac` |
+| 482 | do_page_fault | block | - | INV:F19 | `9b20362c68c7` |
+| 491 | do_page_fault | block | ptr-ops | INV:F19 | `d036ca10e769` |
+| 497 | do_page_fault | block | - | INV:F19 | `93f0b947fd07` |
+| 503 | do_page_fault | block | - | INV:F19 | `6ee8a673f543` |
+| 504 | do_page_fault | block | - | INV:F19 | `c8455904857b` |
+| 607 | do_page_fault | block | - | INV:F19 | `899f2fb6c1db` |
+| 616 | do_page_fault | block | volatile,ptr-ops | INV:F19 | `b041360e176b` |
+| 631 | do_page_fault | block | - | INV:F19 | `05446ce470da` |
+| 636 | do_page_fault | block | volatile,ptr-ops | INV:F19 | `1bded308fdf6` |
+| 648 | do_page_fault | block | - | INV:F19 | `59fb874d0138` |
 
-### kernel/src/arch/riscv64/mm/fixmap.rs (4)
+### kernel/src/arch/riscv64/mm/fixmap.rs (3)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 109 | <module> | unsafe-fn | asm,addr-arith | GAP | `6f1c41617630` |
-| 134 | <module> | unsafe-fn | asm | GAP | `3d20dff264b6` |
-| 197 | init_uart_fixmap | block | - | GAP | `269ee0c5403f` |
-| 240 | <module> | unsafe-fn | addr-arith | GAP | `85df50fc2e53` |
+| 123 | set_fixmap | block | asm | INV:F19 | `e5791353d365` |
+| 165 | clear_fixmap | block | asm | INV:F19 | `55997fad3fcf` |
+| 203 | init_uart_fixmap | block | - | INV:F19 | `c2f340d976c5` |
 
 ### kernel/src/arch/riscv64/mm/memory_layout.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 541 | phys_to_virt | block | - | GAP | `b5097de75257` |
-| 556 | virt_to_phys | block | - | GAP | `7663f69ff755` |
+| 541 | phys_to_virt | block | - | INV:INV-BOOT-SETUP-1 | `b5097de75257` |
+| 556 | virt_to_phys | block | - | INV:INV-BOOT-SETUP-1 | `7663f69ff755` |
 
-### kernel/src/arch/riscv64/mm/mm_ops.rs (46)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 53 | <module> | unsafe-fn | asm | GAP | `798a922b26d4` |
-| 60 | <module> | unsafe-fn | asm | GAP | `bd2a65c1f2de` |
-| 67 | <module> | unsafe-fn | asm | GAP | `736fa3f1bd85` |
-| 72 | <module> | unsafe-fn | asm | GAP | `cfdb54ded26b` |
-| 105 | map_single_page | block | ptr-ops,addr-arith | GAP | `43405b7db6de` |
-| 113 | map_single_page | block | addr-arith | GAP | `dc43694c9ad7` |
-| 125 | map_single_page | block | ptr-ops,addr-arith | GAP | `1c7f00af2215` |
-| 194 | set_brk | block | - | GAP | `dfbd7e189d3b` |
-| 210 | set_brk | block | - | GAP | `93dfd94b9367` |
-| 216 | set_brk | block | addr-arith | GAP | `63c8e8a58f70` |
-| 250 | set_brk | block | ptr-ops | GAP | `ba45a40d13d9` |
-| 794 | unmap_pages | block | - | GAP | `153900974bf6` |
-| 811 | unmap_pages | block | - | GAP | `ae32e634d21e` |
-| 843 | unmap_pages | block | - | GAP | `8b24d145c45a` |
-| 854 | unmap_pages | block | ptr-ops | GAP | `a2979fe9f794` |
-| 865 | unmap_pages | block | - | GAP | `3f988a07117e` |
-| 883 | unmap_pages | block | - | GAP | `505d86d0fe0a` |
-| 896 | unmap_pages | block | asm | GAP | `2ca8954d826f` |
-| 923 | <module> | unsafe-fn | ptr-ops | GAP | `a624876bf4d1` |
-| 947 | unmap_one_user_leaf_locked | block | ptr-ops | GAP | `be1353fb71b7` |
-| 956 | unmap_one_user_leaf_locked | block | - | GAP | `59b57829e2e2` |
-| 970 | unmap_one_user_leaf_locked | block | - | GAP | `f86283da6761` |
-| 976 | <module> | unsafe-fn | - | GAP | `4fcc4f369d01` |
-| 1021 | <module> | unsafe-fn | asm | GAP | `4c9639cdb690` |
-| 1128 | fork | block | - | GAP | `9dada5e69a45` |
-| 1136 | fork | block | - | GAP | `ab91c6122535` |
-| 1261 | <module> | unsafe-fn | addr-arith | GAP | `4bc142fa02d8` |
-| 1412 | create_user_address_space | block | - | GAP | `0c26e5448c46` |
-| 1443 | <module> | unsafe-fn | ptr-ops | GAP | `3ad10cb87cce` |
-| 1540 | <module> | unsafe-fn | - | GAP | `ae67c4d9a4d5` |
-| 1623 | <module> | unsafe-fn | - | GAP | `b1aa57a20130` |
-| 1634 | leaf_pte_replace | block | - | GAP | `5894fd206051` |
-| 1669 | <module> | unsafe-fn | addr-arith | GAP | `3825323d71d9` |
-| 1678 | leaf_pte_install | block | addr-arith | GAP | `859a76e41f65` |
-| 1699 | <module> | unsafe-fn | - | GAP | `a759821c52ce` |
-| 1744 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `a29e0069b5f3` |
-| 1802 | alloc_and_map_user_memory | block | - | GAP | `89c1bbb2b0be` |
-| 1808 | alloc_and_map_user_memory | block | - | GAP | `08b5ff24e25d` |
-| 1818 | alloc_and_map_user_memory | block | - | GAP | `06c274dfb07a` |
-| 1853 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `d914961b64f8` |
-| 1908 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `023add484709` |
-| 2061 | release_cache_mapping_pin | block | - | GAP | `13cb3ba7102e` |
-| 2077 | <module> | unsafe-fn | asm,ptr-ops | GAP | `91a01ede86a1` |
-| 2374 | <module> | unsafe-fn | asm,ptr-ops,addr-arith | GAP | `f2f645f6f1ee` |
-| 2620 | <module> | unsafe-fn | addr-arith | GAP | `818bcbfea1fd` |
-| 2662 | <module> | unsafe-fn | addr-arith | GAP | `557d1b5999f5` |
-
-### kernel/src/arch/riscv64/mm/mmu_init.rs (43)
+### kernel/src/arch/riscv64/mm/mm_ops.rs (26)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 47 | <module> | unsafe-fn | - | GAP | `b3b4069a8795` |
-| 141 | <module> | unsafe-fn | asm,ptr-ops,addr-arith | GAP | `e4671c178acd` |
-| 231 | alloc_page_table | block | - | GAP | `0e23b7a66f11` |
-| 263 | alloc_page_table | block | asm | GAP | `bb72d7293dcf` |
-| 282 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `8c09b86e993b` |
-| 288 | get_page_table_virt | block | - | GAP | `a2040cc4cee4` |
-| 305 | <module> | unsafe-fn | addr-arith | GAP | `2663581823c5` |
-| 329 | <module> | unsafe-fn | - | GAP | `74d26537cb11` |
-| 379 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `cedeb4866a0c` |
-| 622 | take | block | - | GAP | `2fb1f1428c92` |
-| 720 | task_pid_alive | block | - | GAP | `7dffbb48c7db` |
-| 932 | owner_maps_pfn | block | addr-arith | GAP | `86b48e81cfb5` |
-| 970 | textfree_owner_maps | block | - | GAP | `5bd0d3c3cb27` |
-| 971 | textfree_owner_maps | block | - | GAP | `39d5114797ef` |
-| 975 | textfree_owner_maps | block | - | GAP | `0bcc5594ccc8` |
-| 996 | <module> | unsafe-fn | addr-arith | GAP | `fd7e0f618de6` |
-| 1060 | release_user_leaf | block | - | GAP | `003fb408a921` |
-| 1169 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `e8bfbbee0cb8` |
-| 1527 | <module> | unsafe-fn | asm,addr-arith | GAP | `1e031605773e` |
-| 1546 | map_page_noflush | block | asm | GAP | `73a7559350f0` |
-| 1683 | <module> | unsafe-fn | asm | GAP | `e44a527f0575` |
-| 1693 | <module> | unsafe-fn | asm | GAP | `413c9e380620` |
-| 1712 | <module> | unsafe-fn | asm | GAP | `e4452c10b35b` |
-| 1764 | <module> | unsafe-fn | asm,ptr-ops | GAP | `97be8335f582` |
-| 1827 | <module> | unsafe-fn | asm | GAP | `6dd9c840ce1f` |
-| 1848 | <module> | unsafe-fn | asm | GAP | `feb77170aaec` |
-| 1882 | <module> | unsafe-fn | asm | GAP | `ece18c673f52` |
-| 1910 | map_device_page | block | - | GAP | `1390a138587a` |
-| 1914 | map_device_page | block | asm | GAP | `51beb305e1b9` |
-| 1938 | <module> | unsafe-extern | asm,ptr-ops,static-mut,ffi | GAP | `4c1ff9ebf47b` |
-| 2023 | init | block | addr-arith | GAP | `a5db89aa32d8` |
-| 2134 | setup_device_mappings | block | - | GAP | `bb09a7f9439d` |
-| 2201 | setup_linear_mapping | block | asm | GAP | `6b24aed94ae0` |
-| 2243 | enable | block | - | GAP | `5a1c188334bb` |
-| 2255 | map_identity | block | - | GAP | `e3ec3cd4a017` |
-| 2262 | get_kernel_page_table_ppn | block | - | GAP | `e38cfe73c54a` |
-| 2291 | forensics_scan_trees | block | - | GAP | `8dbaf7f33c11` |
-| 2341 | forensics_scan_trees | block | - | GAP | `5215719aabc9` |
-| 2348 | forensics_scan_trees | block | - | GAP | `08d5e8261948` |
-| 2366 | forensics_scan_trees | block | - | GAP | `672777ca7ec1` |
-| 2373 | forensics_scan_trees | block | - | GAP | `a2ae0290fc1b` |
-| 2391 | forensics_scan_trees | block | - | GAP | `b752e62ab23f` |
-| 2398 | forensics_scan_trees | block | - | GAP | `ebc98492f2e4` |
+| 58 | enable | block | asm | INV:F19 | `983de3240994` |
+| 68 | disable | block | asm | INV:F19 | `9aa609a1aa34` |
+| 77 | flush_tlb | block | asm | INV:F19 | `5e2c1a2af026` |
+| 83 | flush_tlb_addr_page | block | asm | INV:F19 | `aefecd917072` |
+| 115 | map_single_page | block | ptr-ops,addr-arith | INV:F19 | `a258a7fd6154` |
+| 123 | map_single_page | block | addr-arith | INV:F19 | `cc462bc59e7d` |
+| 135 | map_single_page | block | ptr-ops,addr-arith | INV:F19 | `4269a24cb078` |
+| 204 | set_brk | block | - | INV:F19 | `22689fa7adfe` |
+| 220 | set_brk | block | - | INV:F19 | `5318e227bb94` |
+| 261 | set_brk | block | ptr-ops | INV:INV-COW-5 | `9d5b628f9463` |
+| 805 | unmap_pages | block | - | INV:F20 | `2f0825ac386b` |
+| 822 | unmap_pages | block | - | INV:F20 | `2127f0c1db16` |
+| 854 | unmap_pages | block | - | INV:F20 | `c07be60e3cf4` |
+| 896 | unmap_pages | block | asm | INV:F20 | `2ca8954d826f` |
+| 1066 | set_range_permissions | block | asm | INV:F20 | `4ea7704c7fbe` |
+| 1140 | fork | block | - | INV:F20 | `70469d4ae448` |
+| 1421 | create_user_address_space | block | - | INV:F20 | `da68cd453124` |
+| 1787 | alloc_and_map_user_memory | block | ptr-ops | INV:INV-RE-ZP | `56608f8f6527` |
+| 1806 | alloc_and_map_user_memory | block | - | INV:INV-RE-ZP | `d223b8ae9359` |
+| 1812 | alloc_and_map_user_memory | block | - | INV:INV-RE-ZP | `2044ba71ba20` |
+| 1822 | alloc_and_map_user_memory | block | - | INV:INV-RE-ZP | `b24c1a0b5275` |
+| 1888 | alloc_and_map_to_kernel_table | block | ptr-ops | INV:INV-RE-ZP | `c98fb516d2ab` |
+| 1980 | alloc_and_map_to_user_table | block | ptr-ops | INV:INV-RE-ZP | `38cf4a8453dd` |
+| 2332 | copy_page_table_cow | block | asm | INV:F20 | `ee016329a4be` |
+| 2502 | handle_cow_fault | block | asm | INV:INV-LOCK-7 | `4d98a3fdd1ed` |
+| 2553 | handle_cow_fault | block | asm | INV:INV-LOCK-7 | `1033bc322460` |
 
-### kernel/src/arch/riscv64/mm/page_fault.rs (38)
+### kernel/src/arch/riscv64/mm/mmu_init.rs (48)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 155 | try_expand_stack | block | ptr-ops | GAP | `e86d5eb39055` |
-| 200 | try_expand_stack | block | - | GAP | `791434ed5345` |
-| 217 | try_expand_stack | block | asm,addr-arith | GAP | `8ebd2db88b59` |
-| 247 | try_expand_stack | block | ptr-ops | GAP | `16170c38404c` |
-| 300 | filemap_pin_cache_page | block | - | GAP | `a5db6677a5b2` |
-| 327 | filemap_pin_cache_page | block | - | GAP | `ade69d372a0f` |
-| 390 | handle_mm_fault | block | - | GAP | `d9e51be0cde3` |
-| 444 | handle_mm_fault | block | - | GAP | `bc3a3102ec50` |
-| 452 | handle_mm_fault | block | - | GAP | `02229b424c61` |
-| 463 | handle_mm_fault | block | asm | GAP | `9435895f36a5` |
-| 536 | handle_mm_fault | block | - | GAP | `530c6a02b4bd` |
-| 610 | handle_mm_fault | block | asm | GAP | `f9c4c7d59196` |
-| 694 | handle_mm_fault | block | - | GAP | `431af6bbb0f5` |
-| 774 | handle_mm_fault | block | ptr-ops | GAP | `55e574c068cd` |
-| 825 | handle_mm_fault | block | - | GAP | `beca6a484d9e` |
-| 914 | handle_mm_fault | block | - | GAP | `e6195206b5e4` |
-| 941 | handle_mm_fault | block | asm,addr-arith | GAP | `f293d311fcb0` |
-| 977 | handle_mm_fault | block | ptr-ops | GAP | `909c2d869ab0` |
-| 998 | handle_mm_fault | block | - | GAP | `e3d6bd80d9c8` |
-| 1030 | handle_mm_fault | block | - | GAP | `a99c25b62c75` |
-| 1034 | handle_mm_fault | block | - | GAP | `61cd617c7954` |
-| 1044 | handle_mm_fault | block | - | GAP | `d5a8f5e5af99` |
-| 1068 | handle_mm_fault | block | - | GAP | `0b94b74c2d95` |
-| 1072 | handle_mm_fault | block | - | GAP | `e4ae34a0675d` |
-| 1195 | anon_faultaround_forward | block | - | GAP | `d507650fb981` |
-| 1205 | anon_faultaround_forward | block | ptr-ops | GAP | `2771960763c9` |
-| 1210 | anon_faultaround_forward | block | - | GAP | `da29607a5c72` |
-| 1218 | anon_faultaround_forward | block | - | GAP | `047952a78b9c` |
-| 1226 | anon_faultaround_forward | block | asm | GAP | `4b74051dcc71` |
-| 1243 | anon_faultaround_forward | block | ptr-ops | GAP | `558947620c66` |
-| 1249 | anon_faultaround_forward | block | - | GAP | `3cd97085cd0b` |
-| 1253 | anon_faultaround_forward | block | - | GAP | `bedddda9e381` |
-| 1278 | get_user_phys | block | - | GAP | `0c0e38583174` |
-| 1334 | write_pte_raw | block | - | GAP | `8b29ada61717` |
-| 1355 | read_pte_raw | block | - | GAP | `43b15312451a` |
-| 1492 | handle_swap_fault | block | - | GAP | `7fd627109d9c` |
-| 1503 | handle_swap_fault | block | asm,addr-arith | GAP | `e38b3318edfe` |
-| 1528 | handle_swap_fault | block | ptr-ops | GAP | `70a81c005990` |
+| 51 | root_page_table_ppn | block | - | INV:F20 | `f711c125335c` |
+| 151 | alloc_page_table | block | - | INV:F20 | `8b2da1e9c15b` |
+| 154 | alloc_page_table | block | - | INV:F20 | `3d3609d1eff1` |
+| 156 | alloc_page_table | block | ptr-ops | INV:F20 | `443230b353e8` |
+| 162 | alloc_page_table | block | - | INV:F20 | `4e8ead866f34` |
+| 164 | alloc_page_table | block | ptr-ops | INV:F20 | `e5bf28f9d314` |
+| 181 | alloc_page_table | block | ptr-ops,addr-arith | INV:F20 | `b4ba76dbaf7e` |
+| 190 | alloc_page_table | block | addr-arith | INV:F20 | `3b883f2bac2e` |
+| 268 | alloc_page_table | block | asm | INV:F20 | `b50ef1ddfdaf` |
+| 273 | alloc_page_table | block | - | INV:F20 | `55dcdd0ad1a1` |
+| 282 | alloc_page_table | block | ptr-ops,addr-arith | INV:F20 | `e42f4a7a4fa1` |
+| 339 | stamp_kernel_tree_boot | block | - | INV:F20 | `e34fee849cf0` |
+| 381 | free_page_table | block | - | INV:F20 | `eeba33e75fb2` |
+| 611 | take | block | - | INV:F20 | `8ded10e33281` |
+| 709 | task_pid_alive | block | - | INV:F20 | `f4c15bc52df3` |
+| 965 | textfree_owner_maps | block | - | INV:F19 | `1fd0eb91cb8c` |
+| 966 | textfree_owner_maps | block | - | INV:F19 | `14c2b628260a` |
+| 970 | textfree_owner_maps | block | - | INV:F19 | `e517e44422a7` |
+| 1024 | release_user_leaf | block | addr-arith | INV:F19 | `a38d5d15681d` |
+| 1547 | map_page_noflush | block | asm | INV:F19 | `6c60af4c5105` |
+| 1552 | map_page_noflush | block | - | INV:F19 | `5f2e5ab9848d` |
+| 1697 | map_page | block | asm | INV:F19 | `01e4afe61e9f` |
+| 1718 | map_region | block | asm | INV:F19 | `d9b85cc0af2b` |
+| 1738 | map_pmd_huge_page | block | asm | INV:F19 | `19544275ea3e` |
+| 1784 | map_kernel_page_noflush | block | asm | INV:F19 | `ea8bccfcfc4e` |
+| 1808 | map_kernel_page_noflush | block | asm | INV:F19 | `709ac4a2a76d` |
+| 1829 | map_kernel_page_noflush | block | asm | INV:F19 | `d204c0cc84e4` |
+| 1855 | map_kernel_page | block | asm | INV:F19 | `4f2fb499dc5a` |
+| 1895 | map_kernel_region | block | asm | INV:F19 | `2d0684144881` |
+| 1929 | map_kernel_region_huge | block | asm | INV:F19 | `fafe2e1bdb92` |
+| 1938 | map_device_page | block | - | INV:F19 | `8d9967d75c20` |
+| 1942 | map_device_page | block | asm | INV:F19 | `58c49eeac503` |
+| 1970 | <module> | unsafe-extern | asm,ptr-ops,static-mut,ffi | INV:F20 | `ac00ead76831` |
+| 2060 | init | block | - | INV:F20 | `9eaa902fbedc` |
+| 2121 | init | block | - | INV:F20 | `c105d47b23b8` |
+| 2237 | setup_linear_mapping | block | - | INV:F20 | `6d99f9c05839` |
+| 2272 | setup_linear_mapping | block | asm | INV:F20 | `f897b3b81422` |
+| 2278 | enable | block | - | INV:F20 | `568786f84971` |
+| 2282 | enable | block | - | INV:F20 | `955edd6f5b92` |
+| 2292 | map_identity | block | - | INV:F20 | `1a0f77e85bd4` |
+| 2299 | get_kernel_page_table_ppn | block | - | INV:F20 | `18608f6d1655` |
+| 2328 | forensics_scan_trees | block | - | INV:F20 | `5cfaf8f60aa4` |
+| 2378 | forensics_scan_trees | block | - | INV:F20 | `0634a17e06b1` |
+| 2385 | forensics_scan_trees | block | - | INV:F20 | `528e790b9b80` |
+| 2403 | forensics_scan_trees | block | - | INV:F20 | `f6e10dc3cdfc` |
+| 2410 | forensics_scan_trees | block | - | INV:F20 | `a12977ae828d` |
+| 2428 | forensics_scan_trees | block | - | INV:F20 | `e8f24188cd1e` |
+| 2435 | forensics_scan_trees | block | - | INV:F20 | `38fdc17ddfbf` |
+
+### kernel/src/arch/riscv64/mm/page_fault.rs (19)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 156 | try_expand_stack | block | ptr-ops | INV:F20 | `b662b4782157` |
+| 230 | try_expand_stack | block | asm | INV:F19 | `29459f2442ac` |
+| 301 | filemap_pin_cache_page | block | - | INV:F20 | `fbafb041fde7` |
+| 328 | filemap_pin_cache_page | block | - | INV:F20 | `fab6fc7b939a` |
+| 464 | handle_mm_fault | block | asm | INV:F20 | `3786ae0d39d9` |
+| 537 | handle_mm_fault | block | - | INV:F20 | `ad8b804a005a` |
+| 611 | handle_mm_fault | block | asm | INV:F20 | `5ac6caebb3bd` |
+| 695 | handle_mm_fault | block | - | INV:F20 | `dcb84a011316` |
+| 781 | handle_mm_fault | block | ptr-ops | INV:INV-RE-ZP | `0f36185f1ef7` |
+| 786 | handle_mm_fault | block | ptr-ops | INV:INV-RE-ZP | `f6e29bac599a` |
+| 832 | handle_mm_fault | block | - | INV:INV-RE-ZP | `3b8ac79c33bc` |
+| 843 | handle_mm_fault | block | ptr-ops | INV:INV-RE-ZP | `83d8e4116295` |
+| 860 | handle_mm_fault | block | ptr-ops | INV:INV-RE-ZP | `fa35673b49f3` |
+| 971 | handle_mm_fault | block | asm | INV:INV-RE-ZP | `f021f207eeed` |
+| 1214 | anon_faultaround_forward | block | ptr-ops | INV:INV-FRAME-1 | `311fba5483a9` |
+| 1227 | anon_faultaround_forward | block | - | INV:INV-FRAME-1 | `5c046a37a049` |
+| 1235 | anon_faultaround_forward | block | asm | INV:F19 | `6ab46a58418b` |
+| 1349 | write_pte_raw | block | - | INV:INV-FRAME-1 | `2feb5ed0506a` |
+| 1517 | handle_swap_fault | block | asm,addr-arith | INV:F20 | `bbe35defc01f` |
 
 ### kernel/src/arch/riscv64/mm/pagetable.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 289 | get_satp | block | asm | GAP | `e0d0c4d1d844` |
+| 289 | get_satp | block | asm | INV:F20 | `e0d0c4d1d844` |
+
+### kernel/src/arch/riscv64/mm/unsafe_edges.rs (8)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 45 | <module> | unsafe-fn | ptr-ops,addr-arith | INV:INV-RE-PT-4 | `1da88b98495a` |
+| 51 | get_page_table_virt | block | - | INV:INV-RE-PT-4 | `4adb46207d48` |
+| 99 | from_phys | block | - | INV:INV-RE-PT-1 | `1b6ebbb59dd9` |
+| 121 | get_raw | block | - | INV:INV-RE-PT-3 | `bfb864480a25` |
+| 136 | set | block | - | INV:INV-RE-PT-3 | `3c5273749811` |
+| 171 | static_root | block | - | INV:INV-RE-PT-1 | `e4737b2e6d3a` |
+| 175 | static_root | block | - | INV:INV-RE-PT-1 | `25e8613da838` |
+| 191 | copy_page | block | ptr-ops | INV:INV-RE-COPY-1 | `983f431bfe07` |
 
 ### kernel/src/arch/riscv64/mod.rs (4)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 42 | init | block | asm | GAP | `b69ceb15129c` |
-| 62 | init | block | asm | GAP | `01727464a16f` |
-| 83 | enable_interrupts | block | asm | GAP | `adad98269c0b` |
-| 109 | cpu_id | block | asm,ptr-ops | GAP | `11c180805443` |
+| 43 | init | block | asm | INV:F5 | `f68d5ce0b55c` |
+| 63 | init | block | asm | INV:F5 | `c3c5afe8102b` |
+| 84 | enable_interrupts | block | asm | INV:F5 | `c2ab26c1e39d` |
+| 112 | cpu_id | block | asm,ptr-ops | INV:F5 | `f21dbff3d826` |
 
-### kernel/src/arch/riscv64/process.rs (5)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 93 | <module> | unsafe-fn | ptr-ops,ffi | GAP | `22ad1bd58c4b` |
-| 183 | flush_thread | block | asm | GAP | `e46fc3fd73c5` |
-| 237 | task_pt_regs | block | - | GAP | `b01a649c9237` |
-| 303 | <module> | unsafe-fn | ptr-ops | GAP | `117b442135b9` |
-| 324 | <module> | unsafe-fn | ptr-ops | GAP | `abc412efcd96` |
-
-### kernel/src/arch/riscv64/smp.rs (7)
+### kernel/src/arch/riscv64/process.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 70 | cpu_id | block | asm,ptr-ops | GAP | `62947d2f827e` |
-| 157 | start_secondaries | block | asm | GAP | `019ab3784b9b` |
-| 165 | start_secondaries | block | - | GAP | `21b6756be3a3` |
-| 258 | secondary_cpu_entry | block | asm | GAP | `707a79af46de` |
-| 360 | init_per_cpu_intr_stacks | block | static-mut,ffi | GAP | `ab5057832203` |
-| 378 | get_per_cpu_intr_stack_top | block | - | GAP | `ef6996d16c00` |
-| 385 | get_per_cpu_intr_stack_top | block | - | GAP | `7ae88122bd8c` |
+| 116 | flush_thread | block | asm | INV:F5 | `4e990226a6da` |
+| 149 | task_pt_regs | block | - | INV:F5 | `4529db3656a8` |
 
-### kernel/src/arch/riscv64/thread.rs (10)
+### kernel/src/arch/riscv64/smp.rs (8)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 132 | <module> | unsafe-fn | asm | GAP | `6680cd7b8356` |
-| 155 | <module> | unsafe-fn | asm | GAP | `474c32416550` |
-| 177 | <module> | unsafe-fn | asm | GAP | `66208ca12402` |
-| 222 | <module> | unsafe-fn | asm | GAP | `afa8c97a45eb` |
-| 252 | <module> | unsafe-fn | asm | GAP | `e9990a249611` |
-| 274 | <module> | unsafe-fn | asm | GAP | `068d7ebf76c1` |
-| 298 | <module> | unsafe-fn | - | GAP | `66bd2494b66a` |
-| 322 | <module> | unsafe-fn | asm | GAP | `c18d75293bbe` |
-| 379 | <module> | unsafe-fn | asm | GAP | `ca4093c17bf6` |
-| 460 | <module> | unsafe-fn | asm | GAP | `a632df681621` |
+| 71 | cpu_id | block | asm | INV:F19 | `da188e236df2` |
+| 88 | cpu_id | block | - | INV:F19 | `cc3b902569df` |
+| 161 | start_secondaries | block | asm | INV:F19 | `57436973a0f7` |
+| 169 | start_secondaries | block | - | INV:F19 | `d3a5eae90cfc` |
+| 262 | secondary_cpu_entry | block | asm | INV:F19 | `06460fa7cf27` |
+| 364 | init_per_cpu_intr_stacks | block | static-mut,ffi | INV:F19 | `68360efd9c19` |
+| 382 | get_per_cpu_intr_stack_top | block | - | INV:F19 | `322c0fcc8795` |
+| 389 | get_per_cpu_intr_stack_top | block | - | INV:F19 | `749e4c38034c` |
 
-### kernel/src/arch/riscv64/trap.rs (57)
+### kernel/src/arch/riscv64/thread.rs (22)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 50 | current_task_pt_regs | block | ptr-ops | GAP | `b33557082dfa` |
-| 104 | pt_regs_rip_for_cpu | block | - | GAP | `7113d0b3d286` |
-| 111 | init | block | asm,ptr-ops,ffi | GAP | `9e3d82860d80` |
-| 143 | enable_timer_interrupt | block | asm | GAP | `099a2d279215` |
-| 157 | enable_timer_interrupt | block | asm | GAP | `25b8165eb0e6` |
-| 167 | disable_timer_interrupt | block | - | GAP | `297b573f92ed` |
-| 182 | enable_external_interrupt | block | asm | GAP | `3465e22bee17` |
-| 200 | trap_handler | block | volatile,ptr-ops,no-preempt,ffi | GAP | `7156fc15d40b` |
-| 232 | trap_handler | block | - | GAP | `cf061e298470` |
-| 333 | trap_handler | block | no-preempt | GAP | `09083d34e744` |
-| 337 | trap_handler | block | ptr-ops | GAP | `7dd8d6e4b546` |
-| 342 | trap_handler | block | ptr-ops | GAP | `1f49525b6db4` |
-| 355 | trap_handler | block | - | GAP | `c472b551bf10` |
-| 356 | trap_handler | block | - | GAP | `5dfb9c42218c` |
-| 383 | trap_handler | block | no-preempt | GAP | `964c58dfc77a` |
-| 391 | trap_handler | block | - | GAP | `55443bf38967` |
-| 392 | trap_handler | block | - | GAP | `1ec5d5f8e24d` |
-| 413 | trap_handler | block | no-preempt | GAP | `ee19645dd2db` |
-| 421 | trap_handler | block | - | GAP | `49558774e839` |
-| 422 | trap_handler | block | - | GAP | `dac655a7468e` |
-| 527 | trap_handler | block | - | GAP | `b560f627f823` |
-| 658 | handle_timer_interrupt | block | - | GAP | `cf55f5648be9` |
-| 704 | handle_software_interrupt | block | asm | GAP | `ee11725e9461` |
-| 746 | handle_syscall | block | asm | GAP | `846904b46811` |
-| 779 | handle_syscall | block | ptr-ops | GAP | `25ccd0eb02c2` |
-| 831 | handle_illegal_instruction | block | ptr-ops | GAP | `245cd3272e8f` |
-| 867 | handle_illegal_instruction | block | ptr-ops | GAP | `4e891336f4a4` |
-| 911 | handle_illegal_instruction | block | - | GAP | `d70f9eb3efa0` |
-| 949 | handle_illegal_instruction | block | ptr-ops | GAP | `fc3b9cbd12aa` |
-| 962 | handle_illegal_instruction | block | - | GAP | `f5673a28be7b` |
-| 987 | handle_illegal_instruction | block | - | GAP | `023528fc747e` |
-| 1039 | sigill_mapping_forensics | block | - | GAP | `d9bd8889dbd5` |
-| 1114 | sigill_mapping_forensics | block | volatile,ptr-ops,addr-arith | GAP | `e70ce6469a00` |
-| 1127 | sigill_mapping_forensics | block | volatile,ptr-ops,addr-arith | GAP | `948e546cc3de` |
-| 1166 | sigill_mapping_forensics | block | volatile,ptr-ops | GAP | `8ee6c1728d5f` |
-| 1234 | handle_breakpoint | block | - | GAP | `c6c1701eb26c` |
-| 1271 | handle_breakpoint | block | - | GAP | `25f572f5e6b9` |
-| 1309 | sigsegv_has_handler | block | - | GAP | `89e8b22f1bd7` |
-| 1329 | sigbus_has_handler | block | - | GAP | `2d9a9624aa06` |
-| 1341 | riscv_bad_user_frame | block | - | GAP | `03a0e0615b16` |
-| 1342 | riscv_bad_user_frame | block | - | GAP | `f6927ea2d1d7` |
-| 1367 | riscv_bad_user_frame | block | asm | GAP | `b285b9e37ce6` |
-| 1465 | handle_page_fault | block | - | GAP | `8479875fb1f2` |
-| 1499 | handle_page_fault | block | - | GAP | `59a12a9b481b` |
-| 1508 | handle_page_fault | block | - | GAP | `d8f0d2363fb0` |
-| 1513 | handle_page_fault | block | - | GAP | `23e29b2c72d3` |
-| 1617 | handle_page_fault | block | - | GAP | `e14f39cb8453` |
-| 1712 | handle_page_fault | block | asm | GAP | `d9b018dbed91` |
-| 1715 | handle_page_fault | block | volatile,ptr-ops,no-preempt | GAP | `8121525a9d52` |
-| 1756 | handle_page_fault | block | - | GAP | `e080a848c580` |
-| 1765 | handle_page_fault | block | volatile,ptr-ops | GAP | `69bdfac35ebb` |
-| 1793 | handle_page_fault | block | ptr-ops | GAP | `89782b8eae5b` |
-| 1796 | handle_page_fault | block | no-preempt | GAP | `261dadf3a070` |
-| 1829 | handle_page_fault | block | volatile | GAP | `2548595eaf52` |
-| 1835 | handle_page_fault | block | volatile,ptr-ops | GAP | `98996d290cd5` |
-| 1836 | handle_page_fault | block | volatile,ptr-ops | GAP | `57d9f7d2c869` |
-| 1859 | handle_page_fault | block | volatile,ptr-ops | GAP | `c39a5d01e9be` |
+| 138 | save_fpu | block | asm | INV:F5 | `140a6c75d118` |
+| 150 | save_fpu | block | asm | INV:F5 | `568b00f7aef6` |
+| 169 | restore_fpu | block | asm | INV:F5 | `ca0968fafb72` |
+| 189 | fpu_save_for_switch | block | asm | INV:F5 | `779b65080205` |
+| 208 | fpu_save_for_switch | block | asm | INV:F5 | `451723b1b2ae` |
+| 233 | <module> | unsafe-fn | asm | INV:F5 | `7fabc4fa7269` |
+| 260 | <module> | unsafe-fn | asm | INV:F5 | `970278f23652` |
+| 279 | <module> | unsafe-fn | asm | INV:F5 | `4eb61ac23a64` |
+| 300 | <module> | unsafe-fn | - | INV:F5 | `2ed3bef694cd` |
+| 328 | __fstate_save | block | asm | INV:F5 | `f2e73228c3c7` |
+| 331 | __fstate_save | block | asm | INV:F5 | `6f1d1d614080` |
+| 372 | __fstate_save | block | asm | INV:F5 | `3abf67e26f85` |
+| 376 | __fstate_save | block | asm | INV:F5 | `906e25264869` |
+| 390 | __fstate_restore | block | asm | INV:F5 | `7c2ceadbf77a` |
+| 394 | __fstate_restore | block | asm | INV:F5 | `4a6bb842b6c5` |
+| 397 | __fstate_restore | block | asm | INV:F5 | `ff426e3ab1f6` |
+| 438 | __fstate_restore | block | asm | INV:F5 | `0400487fd412` |
+| 477 | fpu_init | block | asm | INV:F5 | `77b1d975a87b` |
+| 479 | fpu_init | block | asm | INV:F5 | `4e23f4b9e806` |
+| 480 | fpu_init | block | asm | INV:F5 | `f2139fc23a3c` |
+| 489 | fpu_init | block | asm | INV:F5 | `365905d0203d` |
+| 529 | fpu_init | block | asm | INV:F5 | `d3fffd022c55` |
 
-### kernel/src/arch/riscv64/uaccess.rs (11)
+### kernel/src/arch/riscv64/trap.rs (54)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 114 | __clear_user | unsafe-fn | ptr-ops | GAP | `92e320c207d8` |
-| 147 | <module> | unsafe-fn | - | GAP | `e3068752e4a8` |
-| 251 | <module> | unsafe-fn | ptr-ops | GAP | `42e3c592c21b` |
-| 292 | <module> | unsafe-fn | - | GAP | `698b8ca34b10` |
-| 330 | <module> | unsafe-fn | ptr-ops | GAP | `3ca785760b88` |
-| 361 | <module> | unsafe-fn | ptr-ops | GAP | `f9a1712147b9` |
-| 437 | strncpy_from_user | block | - | GAP | `0fd432edf922` |
-| 444 | strncpy_from_user | block | ptr-ops | GAP | `4ec9979fff9e` |
-| 470 | <module> | unsafe-fn | ptr-ops | GAP | `31eec4a880a3` |
-| 498 | <module> | unsafe-fn | - | GAP | `56a5795f236d` |
-| 504 | futex_cmpxchg_u32_user | block | - | GAP | `e9572a11829a` |
+| 51 | current_task_pt_regs | block | ptr-ops | INV:F19 | `4f2fb3196ddf` |
+| 105 | pt_regs_rip_for_cpu | block | - | INV:F19 | `5b837f53c42b` |
+| 112 | init | block | asm,ptr-ops,ffi | INV:F19 | `d2697afcdbca` |
+| 144 | enable_timer_interrupt | block | asm | INV:F19 | `c73292ecd366` |
+| 158 | enable_timer_interrupt | block | asm | INV:F19 | `6a2953de1dc3` |
+| 168 | disable_timer_interrupt | block | - | INV:F19 | `1f18b84e370f` |
+| 183 | enable_external_interrupt | block | asm | INV:F19 | `25c7d91d7f02` |
+| 232 | trap_handler | block | - | INV:F19 | `7b02536f5a22` |
+| 267 | trap_handler | block | - | INV:F19 | `613488ec85a6` |
+| 274 | trap_handler | block | volatile,ptr-ops | INV:F19 | `bf9df498a455` |
+| 370 | trap_handler | block | no-preempt | INV:F19 | `73cb07f989c9` |
+| 374 | trap_handler | block | ptr-ops | INV:F19 | `a2c7ad2e55b5` |
+| 379 | trap_handler | block | ptr-ops | INV:F19 | `828a30e22366` |
+| 392 | trap_handler | block | - | INV:F19 | `35917f6903d6` |
+| 393 | trap_handler | block | - | INV:F19 | `f31a8e957d35` |
+| 420 | trap_handler | block | no-preempt | INV:F19 | `ac8c79d8c0db` |
+| 428 | trap_handler | block | - | INV:F19 | `9a3e496175a3` |
+| 429 | trap_handler | block | - | INV:F19 | `85a3aadd076e` |
+| 450 | trap_handler | block | no-preempt | INV:F19 | `4e5d27774717` |
+| 458 | trap_handler | block | - | INV:F19 | `260ee04bade7` |
+| 459 | trap_handler | block | - | INV:F19 | `1c3ecd0c410e` |
+| 503 | trap_handler | block | volatile,ptr-ops | INV:F19 | `db76bfb04d48` |
+| 505 | trap_handler | block | volatile,ptr-ops | INV:F19 | `3e814e2c63f3` |
+| 699 | handle_timer_interrupt | block | - | INV:F19 | `96dedbfabf19` |
+| 745 | handle_software_interrupt | block | asm | INV:F19 | `ad40d3bdc8a1` |
+| 787 | handle_syscall | block | asm | INV:F19 | `3fc5fd202c34` |
+| 820 | handle_syscall | block | ptr-ops | INV:F19 | `89a5a58af91a` |
+| 872 | handle_illegal_instruction | block | ptr-ops | INV:F19 | `4592abd4a411` |
+| 908 | handle_illegal_instruction | block | ptr-ops | INV:F19 | `5a2fce9b104e` |
+| 952 | handle_illegal_instruction | block | - | INV:F19 | `cc03b0095d71` |
+| 990 | handle_illegal_instruction | block | ptr-ops | INV:F19 | `3bf73ca2d436` |
+| 1003 | handle_illegal_instruction | block | - | INV:F19 | `2db2dd4ee26b` |
+| 1028 | handle_illegal_instruction | block | - | INV:F19 | `d89ad04bf893` |
+| 1160 | sigill_mapping_forensics | block | volatile,ptr-ops,addr-arith | INV:F19 | `a7b2dfe0808a` |
+| 1173 | sigill_mapping_forensics | block | volatile,ptr-ops,addr-arith | INV:F19 | `612ed05cbcc7` |
+| 1215 | sigill_mapping_forensics | block | volatile,ptr-ops | INV:F19 | `0e1d7d3a2cf6` |
+| 1286 | handle_breakpoint | block | - | INV:F19 | `6ff21bf71a34` |
+| 1323 | handle_breakpoint | block | - | INV:F19 | `8b31ee7bd680` |
+| 1362 | sigsegv_has_handler | block | - | INV:F19 | `20c877e34d95` |
+| 1382 | sigbus_has_handler | block | - | INV:F19 | `b9c608b770a6` |
+| 1394 | riscv_bad_user_frame | block | - | INV:F19 | `e9c6257a4208` |
+| 1421 | riscv_bad_user_frame | block | asm | INV:F19 | `5043aefaad91` |
+| 1558 | handle_page_fault | block | - | INV:F19 | `a568b3c522f3` |
+| 1567 | handle_page_fault | block | - | INV:F19 | `6a09ba1ffe78` |
+| 1572 | handle_page_fault | block | - | INV:F19 | `3d67e79c6628` |
+| 1800 | handle_page_fault | block | asm | INV:F19 | `947c1870b970` |
+| 1832 | handle_page_fault | block | - | INV:F19 | `4c32dceefb55` |
+| 1841 | handle_page_fault | block | volatile,ptr-ops | INV:F19 | `0c122a759f20` |
+| 1866 | handle_page_fault | block | ptr-ops | INV:F19 | `ac89de705515` |
+| 1869 | handle_page_fault | block | no-preempt | INV:F19 | `c21eb21091ef` |
+| 1902 | handle_page_fault | block | volatile | INV:F19 | `78a348e996b3` |
+| 1908 | handle_page_fault | block | volatile,ptr-ops | INV:F19 | `e989e9bdb53f` |
+| 1909 | handle_page_fault | block | volatile,ptr-ops | INV:F19 | `36f471a82761` |
+| 1932 | handle_page_fault | block | volatile,ptr-ops | INV:F19 | `45015f04422f` |
+
+### kernel/src/arch/riscv64/uaccess.rs (12)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 118 | __clear_user | unsafe-fn | ptr-ops | INV:F19 | `47d695ab45fd` |
+| 132 | copy_to_user | block | - | INV:F19 | `633670f8d518` |
+| 144 | copy_to_user | block | - | INV:F19 | `29e14fa24228` |
+| 257 | <module> | unsafe-fn | ptr-ops | INV:F19 | `034463360d76` |
+| 298 | <module> | unsafe-fn | - | INV:F19 | `a24655e4ce25` |
+| 336 | <module> | unsafe-fn | ptr-ops | INV:F19 | `342552673c86` |
+| 367 | <module> | unsafe-fn | ptr-ops | INV:F19 | `6d0cf0231c94` |
+| 443 | strncpy_from_user | block | - | INV:F19 | `8e7258fa4798` |
+| 450 | strncpy_from_user | block | ptr-ops | INV:F19 | `4c9de6cfe361` |
+| 476 | <module> | unsafe-fn | ptr-ops | INV:F19 | `e63d2d90dbcc` |
+| 504 | <module> | unsafe-fn | - | INV:F19 | `de035a1302d1` |
+| 510 | futex_cmpxchg_u32_user | block | - | INV:F19 | `9661727dbf49` |
+
+### kernel/src/arch/riscv64/unsafe_edges.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 53 | <module> | unsafe-fn | - | INV:INV-RE-FRAME-1 | `340bcd395929` |
+| 57 | from_trap | block | - | INV:INV-RE-FRAME-1 | `b3b02519a433` |
 
 ### kernel/src/arch/riscv64/vext.rs (8)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 106 | prime_hart_has_v | block | - | GAP | `1c8e63a4aafc` |
-| 119 | vlen_fits | block | asm | GAP | `44420abaffa6` |
-| 129 | <module> | unsafe-fn | asm | GAP | `c098e1841cde` |
-| 151 | <module> | unsafe-fn | asm | GAP | `76c4518ab5bf` |
-| 158 | vstate_first_use_init | block | asm | GAP | `fdbb4d362161` |
-| 166 | vstate_first_use_init | block | - | GAP | `f6da9d4e33f7` |
-| 218 | <module> | unsafe-fn | asm | GAP | `5367436f537c` |
-| 302 | <module> | unsafe-fn | asm | GAP | `a21e1d0ff0f4` |
+| 110 | prime_hart_has_v | block | - | INV:F5 | `3bc04e71cdcb` |
+| 123 | vlen_fits | block | asm | INV:F5 | `d83495a19a43` |
+| 135 | vs_disable | block | asm | INV:F5 | `e50b71a7abc6` |
+| 168 | vstate_first_use_init | block | asm | INV:F19 | `25fdbdc85b67` |
+| 176 | vstate_first_use_init | block | - | INV:F19 | `c46f343f94a1` |
+| 180 | vstate_first_use_init | block | asm | INV:F19 | `fa7788afa771` |
+| 238 | vstate_save | block | asm | INV:F19 | `fe4568953cc3` |
+| 328 | vstate_restore | block | asm | INV:F19 | `1c8b906f22fa` |
 
 ### kernel/src/arch/uaccess_safe.rs (16)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 35 | copy_out | block | ptr-ops | INV:INV-UACCESS-1 | `0dbfe572e27e` |
-| 49 | copy_in | block | ptr-ops | INV:INV-UACCESS-1 | `239b40c4d955` |
-| 61 | read_user | block | ptr-ops | INV:INV-UACCESS-1 | `64663ceb3909` |
-| 71 | write_user | block | ptr-ops | INV:INV-UACCESS-1 | `d384df1245c5` |
-| 81 | clear_user | block | ptr-ops | INV:INV-UACCESS-1 | `069905c564d6` |
-| 91 | strnlen_user | block | ptr-ops | INV:INV-UACCESS-1 | `6a1b94881124` |
-| 101 | futex_cmpxchg_u32 | block | ptr-ops | INV:INV-UACCESS-1 | `ccd4e001aeba` |
-| 118 | copy_in_t | block | ptr-ops | GAP | `e435efc3e1dc` |
-| 134 | copy_out_t | block | ptr-ops | GAP | `ff79802307bf` |
-| 189 | read | block | ptr-ops | GAP | `677eb7b38f50` |
-| 197 | write | block | ptr-ops | GAP | `04a85482ecd5` |
-| 270 | copy_in | block | ptr-ops | GAP | `b6c442081f8b` |
-| 281 | copy_out | block | ptr-ops | GAP | `6a96b8848dfb` |
-| 288 | clear | block | ptr-ops | GAP | `1c93cfed70d8` |
-| 301 | read_at | block | ptr-ops | GAP | `8f21d8f95536` |
-| 314 | write_at | block | ptr-ops | GAP | `5243113219a2` |
+| 39 | copy_out | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `ecec1a3d4984` |
+| 53 | copy_in | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `9b8ddd50d321` |
+| 65 | read_user | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `d5678d38b9ed` |
+| 75 | write_user | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `6ff48813162a` |
+| 85 | clear_user | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `58c1fb249f27` |
+| 95 | strnlen_user | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `e13bb16f8ffe` |
+| 105 | futex_cmpxchg_u32 | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `19ac2db642f3` |
+| 122 | copy_in_t | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `e663417d971f` |
+| 138 | copy_out_t | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `dd9836b5c384` |
+| 193 | read | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `9c07b4bb4e45` |
+| 201 | write | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `61c461dc3ee6` |
+| 274 | copy_in | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `8a97a9c557f3` |
+| 285 | copy_out | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `508b8fc53685` |
+| 292 | clear | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `81664be21d00` |
+| 305 | read_at | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `607e9ac88a3d` |
+| 318 | write_at | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `9558706b6c26` |
 
-### kernel/src/arch/x86_64/boot.rs (5)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 76 | get_boot_magic | block | volatile | GAP | `08d6b0321921` |
-| 97 | early_boot_init | block | volatile,ptr-ops | GAP | `31e8174666e3` |
-| 106 | early_boot_init | block | volatile,ptr-ops | GAP | `907348efa182` |
-| 199 | boot_memory_regions | block | volatile | GAP | `6bc25471c33c` |
-| 209 | boot_cmdline | block | - | GAP | `37b5d6aeb519` |
-
-### kernel/src/arch/x86_64/context.rs (19)
+### kernel/src/arch/x86_64/boot.rs (21)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 68 | <module> | unsafe-fn | - | GAP | `3a026e29713c` |
-| 71 | switch_mm | block | - | GAP | `6f3c56c7768b` |
-| 240 | <module> | unsafe-extern | ffi | GAP | `c0ff78d04aa2` |
-| 247 | x86_switch_publish | block | - | GAP | `e3460bcf9a0b` |
-| 280 | x86_switch_publish | block | - | GAP | `6a8880e46d6a` |
-| 281 | x86_switch_publish | block | - | GAP | `bab9c46268df` |
-| 288 | x86_switch_publish | block | - | GAP | `99fb90fb6735` |
-| 294 | x86_switch_publish | block | - | GAP | `816f86433f5e` |
-| 314 | x86_switch_publish | block | - | GAP | `8020c024368f` |
-| 371 | x86_switch_publish | block | - | GAP | `d7542cf512ef` |
-| 497 | <module> | unsafe-extern | ffi | GAP | `dc70e04e5c10` |
-| 503 | x86_update_rsp0 | block | - | GAP | `3ea0ad4ebf8a` |
-| 528 | x86_update_rsp0 | block | - | GAP | `0a725f3cf130` |
-| 645 | <module> | unsafe-fn | asm,ptr-ops | GAP | `1d8904e92e98` |
-| 792 | context_switch | block | asm | GAP | `6f2695f04597` |
-| 813 | context_switch | block | - | GAP | `b49e2ee9ed59` |
-| 817 | context_switch | block | - | GAP | `0bb6e99b1424` |
-| 849 | context_switch | block | - | GAP | `e81891e0c0be` |
-| 871 | <module> | unsafe-extern | ffi | GAP | `4b41fa215699` |
+| 76 | get_boot_magic | block | volatile | INV:F12 | `08d6b0321921` |
+| 97 | early_boot_init | block | volatile,ptr-ops | INV:F12 | `31e8174666e3` |
+| 110 | early_boot_init | block | - | INV:F19 | `5163b64242f5` |
+| 123 | early_boot_init | block | volatile,ptr-ops | INV:F19 | `88f371c09c46` |
+| 129 | early_boot_init | block | volatile,ptr-ops | INV:F19 | `870c1713be01` |
+| 130 | early_boot_init | block | volatile,ptr-ops | INV:F19 | `f5b2eeaddfc4` |
+| 131 | early_boot_init | block | volatile,ptr-ops | INV:F19 | `6a6bb999c1d4` |
+| 133 | early_boot_init | block | - | INV:F19 | `6417f5e60e9d` |
+| 143 | early_boot_init | block | - | INV:F19 | `b728d06aa194` |
+| 148 | early_boot_init | block | volatile,ptr-ops | INV:F19 | `9b5717e84ce8` |
+| 153 | early_boot_init | block | volatile | INV:F19 | `bb955f4f5d45` |
+| 158 | early_boot_init | block | - | INV:F19 | `836d6a54998f` |
+| 171 | early_boot_init | block | ptr-ops | INV:F19 | `a8c6e50ee760` |
+| 176 | early_boot_init | block | - | INV:F19 | `ec15b2d37317` |
+| 187 | early_boot_init | block | - | INV:F19 | `9433621fa786` |
+| 192 | early_boot_init | block | - | INV:F19 | `bb334effae8a` |
+| 194 | early_boot_init | block | - | INV:F19 | `31e7359980c5` |
+| 202 | early_boot_init | block | volatile | INV:F19 | `6fa498fa247c` |
+| 207 | early_boot_init | block | - | INV:F19 | `37890a318586` |
+| 218 | boot_memory_regions | block | volatile | INV:F19 | `34c7b15fe8ff` |
+| 228 | boot_cmdline | block | - | INV:F19 | `e0bccb504daa` |
 
-### kernel/src/arch/x86_64/cpu.rs (51)
+### kernel/src/arch/x86_64/context.rs (18)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 10 | <module> | unsafe-fn | asm | GAP | `b3331d011505` |
-| 12 | inb | block | asm | GAP | `7a56cdb1efee` |
-| 20 | <module> | unsafe-fn | asm | GAP | `76c4f40824e6` |
-| 21 | outb | block | asm | GAP | `54b1060f8061` |
-| 28 | <module> | unsafe-fn | asm | GAP | `eb68fe935406` |
-| 30 | inw | block | asm | GAP | `acd630ce675b` |
-| 38 | <module> | unsafe-fn | asm | GAP | `1bd56712de08` |
-| 39 | outw | block | asm | GAP | `d295e22f4aa0` |
-| 46 | <module> | unsafe-fn | asm | GAP | `79a43c9bc80d` |
-| 48 | inl | block | asm | GAP | `52d09754214b` |
-| 56 | <module> | unsafe-fn | asm | GAP | `d6744ea76685` |
-| 57 | outl | block | asm | GAP | `9d5252bec472` |
-| 66 | io_wait | block | - | GAP | `748afc8421e0` |
-| 78 | read_cr2 | block | asm | GAP | `015da349ca90` |
-| 87 | read_cr0 | block | asm | GAP | `ffcace432620` |
-| 95 | <module> | unsafe-fn | asm | GAP | `d9484bd4e642` |
-| 97 | write_cr0 | block | asm | GAP | `2403d1ea0e06` |
-| 113 | <module> | unsafe-fn | asm | GAP | `32ce8f331f94` |
-| 115 | clts | block | asm | GAP | `8b6d3638ec56` |
-| 120 | <module> | unsafe-fn | - | GAP | `c2c1397dade3` |
-| 122 | stts | block | - | GAP | `147d0b1f27ac` |
-| 140 | enable_write_protect | block | - | GAP | `76d6b97d93fa` |
-| 149 | read_cr3 | block | asm | GAP | `fa7007f1a4c9` |
-| 158 | <module> | unsafe-fn | asm | GAP | `9fd52144b571` |
-| 159 | write_cr3 | block | asm | GAP | `b5fbc961cedd` |
-| 167 | <module> | unsafe-fn | asm | GAP | `e3d7a1ff12b9` |
-| 169 | rdmsr | block | asm | GAP | `b29d1a4d1611` |
-| 180 | <module> | unsafe-fn | asm | GAP | `b3c926974516` |
-| 183 | wrmsr | block | asm | GAP | `4a4c1bb05792` |
-| 197 | <module> | unsafe-fn | asm | GAP | `11ee1fb18604` |
-| 198 | invlpg | block | asm | GAP | `4b3a9537e318` |
-| 206 | read_cr4 | block | asm | GAP | `fc4f20dfbe6c` |
-| 216 | <module> | unsafe-fn | asm | GAP | `601a57b16b56` |
-| 217 | write_cr4 | block | asm | GAP | `81ed072cb045` |
-| 234 | <module> | unsafe-fn | asm,ptr-ops | GAP | `24697b6bb907` |
-| 238 | invpcid | block | asm,ptr-ops | GAP | `366282ed66a4` |
-| 293 | read_counter | block | asm | GAP | `ae936e334420` |
-| 346 | enable_fsgsbase | block | - | GAP | `206c8f5dedcc` |
-| 384 | enable_smep | block | - | GAP | `d47c6396ef88` |
-| 397 | <module> | unsafe-fn | asm | GAP | `865210470f14` |
-| 398 | wrfsbase | block | asm | GAP | `db3ef7e063ab` |
-| 408 | <module> | unsafe-fn | asm | GAP | `874ffe1e4cb4` |
-| 409 | wrgsbase | block | asm | GAP | `2c3f3855fd9e` |
-| 466 | cpuid | block | asm | GAP | `915347e1534f` |
-| 492 | enable_irq | block | asm | GAP | `ebbd1f8b070a` |
-| 504 | disable_irq | block | asm | GAP | `2a6f6f52a50d` |
-| 512 | wfi | block | asm | GAP | `885faf2b9348` |
-| 537 | isb | block | asm | GAP | `0baa0a680f93` |
-| 553 | dsb | block | asm | GAP | `8086cb518b13` |
-| 560 | dmb | block | asm | GAP | `cecebf0b3af2` |
-| 568 | get_interrupts_state | block | asm | GAP | `f6b3a2736fec` |
+| 71 | <module> | unsafe-fn | - | INV:INV-CS-5 | `c20a59cf77fa` |
+| 74 | switch_mm | block | - | INV:INV-CS-5 | `15650f3375e1` |
+| 249 | x86_switch_publish | block | - | INV:INV-CS-5 | `a23dbdd42825` |
+| 250 | x86_switch_publish | block | - | INV:INV-CS-5 | `d73ee699df9a` |
+| 435 | x86_update_rsp0 | block | - | INV:F19 | `b2f2ca85f82b` |
+| 558 | <module> | unsafe-fn | - | INV:F19 | `853e6abc0f3e` |
+| 591 | context_switch_body | block | - | INV:F5 | `b3b3f7805381` |
+| 609 | context_switch_body | block | - | INV:F5 | `9c1985822574` |
+| 666 | context_switch_body | block | - | INV:F5 | `24b614ce3825` |
+| 695 | context_switch_body | block | - | INV:F5 | `68f5485108fd` |
+| 728 | context_switch_body | block | - | INV:F5 | `76a7a0967498` |
+| 736 | context_switch_body | block | asm | INV:F5 | `e211a9038abf` |
+| 749 | context_switch_body | block | - | INV:F5 | `891570f4d556` |
+| 753 | context_switch_body | block | - | INV:F5 | `1cb97f5737a5` |
+| 766 | context_switch_body | block | - | INV:F5 | `ed93d88c66ea` |
+| 861 | x86_switch_abort | block | - | INV:F5 | `cb391e1e3357` |
+| 881 | x86_switch_abort | block | - | INV:F5 | `a5f082f13c63` |
+| 894 | x86_switch_abort | block | - | INV:F5 | `95548cc20414` |
+
+### kernel/src/arch/x86_64/cpu.rs (42)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 24 | inb | block | asm | INV:INV-XE-PIO-1 | `4f940f3f7890` |
+| 33 | outb | block | asm | INV:INV-XE-PIO-1 | `96073ffcf460` |
+| 42 | inw | block | asm | INV:INV-XE-PIO-1 | `a33de1ae2ef9` |
+| 51 | outw | block | asm | INV:INV-XE-PIO-1 | `31017a7ab975` |
+| 60 | inl | block | asm | INV:INV-XE-PIO-1 | `0834bb9c6415` |
+| 69 | outl | block | asm | INV:INV-XE-PIO-1 | `31155453a3d3` |
+| 78 | io_wait | block | - | INV:INV-XE-PIO-1 | `6d57036c75f7` |
+| 90 | read_cr2 | block | asm | INV:INV-XE-PIO-1 | `285c26965059` |
+| 99 | read_cr0 | block | asm | INV:INV-XE-PIO-1 | `5eecc0e56de8` |
+| 110 | <module> | unsafe-fn | asm | INV:INV-XE-PIO-1 | `26e28a7f68fa` |
+| 112 | write_cr0 | block | asm | INV:INV-XE-PIO-1 | `9b93beb25285` |
+| 131 | clts | block | asm | INV:INV-XE-PIO-1 | `0c1e87b19ad6` |
+| 139 | stts | block | - | INV:INV-XE-PIO-1 | `09ae945c1d0f` |
+| 157 | enable_write_protect | block | - | INV:INV-XE-PIO-1 | `b17de76b77ed` |
+| 166 | read_cr3 | block | asm | INV:INV-XE-PIO-1 | `567f73042fea` |
+| 175 | <module> | unsafe-fn | asm | INV:INV-XE-PIO-1 | `863ccb8881aa` |
+| 176 | write_cr3 | block | asm | INV:INV-XE-PIO-1 | `ad7f95b050c9` |
+| 184 | <module> | unsafe-fn | asm | INV:INV-XE-PIO-1 | `398bf142ce85` |
+| 186 | rdmsr | block | asm | INV:INV-XE-PIO-1 | `08ad7f9cdd9c` |
+| 197 | <module> | unsafe-fn | asm | INV:INV-XE-PIO-1 | `89d1b33beac9` |
+| 200 | wrmsr | block | asm | INV:INV-XE-PIO-1 | `e97585f3fe39` |
+| 214 | invlpg | block | asm | INV:INV-XE-PIO-1 | `504e52047b18` |
+| 222 | read_cr4 | block | asm | INV:INV-XE-PIO-1 | `f88d9d17011a` |
+| 232 | <module> | unsafe-fn | asm | INV:INV-XE-PIO-1 | `4e8cb10d9f61` |
+| 233 | write_cr4 | block | asm | INV:INV-XE-PIO-1 | `cbbed22f6b26` |
+| 250 | <module> | unsafe-fn | asm,ptr-ops | INV:INV-XE-PIO-1 | `9af601aa87ab` |
+| 254 | invpcid | block | asm,ptr-ops | INV:INV-XE-PIO-1 | `7275980fe53b` |
+| 309 | read_counter | block | asm | INV:F19 | `0695e006fee1` |
+| 362 | enable_fsgsbase | block | - | INV:F19 | `39a4f65f854a` |
+| 400 | enable_smep | block | - | INV:F19 | `fb29a1da524c` |
+| 413 | <module> | unsafe-fn | asm | INV:F19 | `6c53794b3f48` |
+| 414 | wrfsbase | block | asm | INV:F19 | `c7057fb639c0` |
+| 424 | <module> | unsafe-fn | asm | INV:F19 | `f2dfcb0778fe` |
+| 425 | wrgsbase | block | asm | INV:F19 | `2b2a5780fce7` |
+| 482 | cpuid | block | asm | INV:F19 | `3fa12b3ac8fb` |
+| 508 | enable_irq | block | asm | INV:F19 | `486500701b40` |
+| 520 | disable_irq | block | asm | INV:F19 | `a549b68cecd7` |
+| 528 | wfi | block | asm | INV:F19 | `e0bd92e4cae4` |
+| 553 | isb | block | asm | INV:F19 | `68cdc1cc3adc` |
+| 569 | dsb | block | asm | INV:F19 | `f2aa818cb722` |
+| 576 | dmb | block | asm | INV:F19 | `6be93efbca49` |
+| 584 | get_interrupts_state | block | asm | INV:F19 | `b607895d9bec` |
 
 ### kernel/src/arch/x86_64/ipi.rs (15)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 256 | handle_ipi_vector | block | - | GAP | `c269df5fff02` |
-| 265 | handle_ipi_vector | block | - | GAP | `75a5b282690c` |
-| 420 | remote_bt_self | block | ptr-ops | GAP | `37abcffd1847` |
-| 487 | remote_backtrace | block | - | GAP | `b61edbd67f2b` |
-| 494 | remote_backtrace | block | - | GAP | `ea724ab241da` |
-| 495 | remote_backtrace | block | - | GAP | `d5dbbbe66799` |
-| 574 | csd_init | block | - | GAP | `524450e644c9` |
-| 643 | csd_fire | block | ptr-ops | GAP | `25333d55c31b` |
-| 656 | csd_fire | block | ptr-ops | GAP | `1a4391e82276` |
-| 701 | smp_call_function_timeout | block | ptr-ops | GAP | `0bfdf5d4ead6` |
-| 708 | smp_call_function_timeout | block | - | GAP | `4e0b6bc7e7c4` |
-| 717 | smp_call_function_timeout | block | - | GAP | `88b98380d604` |
-| 734 | csd_flush_queue | block | - | GAP | `bd20f583a476` |
-| 747 | csd_flush_queue | block | ptr-ops | GAP | `9e3db4a3ce5b` |
-| 757 | csd_flush_queue | block | ptr-ops | GAP | `328a98eb8258` |
+| 256 | handle_ipi_vector | block | - | INV:F19 | `c269df5fff02` |
+| 265 | handle_ipi_vector | block | - | INV:F19 | `75a5b282690c` |
+| 420 | remote_bt_self | block | ptr-ops | INV:F19 | `37abcffd1847` |
+| 487 | remote_backtrace | block | - | INV:F19 | `b61edbd67f2b` |
+| 494 | remote_backtrace | block | - | INV:F19 | `ea724ab241da` |
+| 495 | remote_backtrace | block | - | INV:F19 | `d5dbbbe66799` |
+| 574 | csd_init | block | - | INV:F19 | `524450e644c9` |
+| 643 | csd_fire | block | ptr-ops | INV:F19 | `25333d55c31b` |
+| 656 | csd_fire | block | ptr-ops | INV:F19 | `1a4391e82276` |
+| 701 | smp_call_function_timeout | block | ptr-ops | INV:F19 | `0bfdf5d4ead6` |
+| 708 | smp_call_function_timeout | block | - | INV:F19 | `4e0b6bc7e7c4` |
+| 717 | smp_call_function_timeout | block | - | INV:F19 | `88b98380d604` |
+| 734 | csd_flush_queue | block | - | INV:F19 | `bd20f583a476` |
+| 747 | csd_flush_queue | block | ptr-ops | INV:F19 | `9e3db4a3ce5b` |
+| 757 | csd_flush_queue | block | ptr-ops | INV:F19 | `328a98eb8258` |
 
-### kernel/src/arch/x86_64/mm/asid.rs (11)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 96 | enable_pcid | block | - | GAP | `708182cb9519` |
-| 183 | ipi_flush_all | block | - | GAP | `d48d1a051e3d` |
-| 213 | flush_tlb_all | block | - | GAP | `69c2e009a98c` |
-| 219 | flush_tlb_all | block | - | GAP | `d56b52e846f4` |
-| 240 | flush_tlb_page | block | - | GAP | `359da68a9f30` |
-| 248 | flush_tlb_page_asid | block | - | GAP | `e91202279ed7` |
-| 267 | flush_tlb_kernel | block | - | GAP | `200cca1c1277` |
-| 316 | <module> | unsafe-fn | - | GAP | `de00cdf6aaf7` |
-| 319 | switch_root | block | - | GAP | `3c29e3a9cb55` |
-| 323 | switch_root | block | - | GAP | `90a3feea44e6` |
-| 333 | <module> | unsafe-fn | - | GAP | `c4a628eb20b5` |
-
-### kernel/src/arch/x86_64/mm/exception.rs (8)
+### kernel/src/arch/x86_64/mm/asid.rs (10)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 38 | fixup_exception | block | ptr-ops | GAP | `1904658f24ce` |
-| 162 | do_page_fault | block | - | GAP | `cbb3f6adf725` |
-| 300 | do_page_fault | block | - | GAP | `801729bf39d3` |
-| 438 | do_page_fault | block | ptr-ops | GAP | `8633c57b87c1` |
-| 483 | do_page_fault | block | volatile,ptr-ops | GAP | `f772d05fc57a` |
-| 496 | do_page_fault | block | - | GAP | `b12a3b25b019` |
-| 565 | do_page_fault | block | ptr-ops | GAP | `e075fc67b7b8` |
-| 609 | do_page_fault | block | - | GAP | `996d27781e22` |
+| 96 | enable_pcid | block | - | INV:F19 | `708182cb9519` |
+| 183 | ipi_flush_all | block | - | INV:F19 | `d48d1a051e3d` |
+| 213 | flush_tlb_all | block | - | INV:F19 | `69c2e009a98c` |
+| 219 | flush_tlb_all | block | - | INV:F19 | `d56b52e846f4` |
+| 240 | flush_tlb_page | block | - | INV:F19 | `359da68a9f30` |
+| 248 | flush_tlb_page_asid | block | - | INV:F19 | `e91202279ed7` |
+| 267 | flush_tlb_kernel | block | - | INV:F19 | `200cca1c1277` |
+| 336 | switch_root | block | - | INV:F19 | `8230c17eb1b9` |
+| 340 | switch_root | block | - | INV:F19 | `cdbd1ffe47d1` |
+| 350 | <module> | unsafe-fn | - | INV:F19 | `f9ad9ce87417` |
 
-### kernel/src/arch/x86_64/mm/fixmap.rs (4)
+### kernel/src/arch/x86_64/mm/exception.rs (6)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 54 | <module> | unsafe-fn | - | GAP | `f03e9d4922e6` |
-| 60 | <module> | unsafe-fn | - | GAP | `e0edb66edc71` |
-| 73 | clear_fixmap | block | - | GAP | `30cd939175d4` |
-| 120 | <module> | unsafe-fn | - | GAP | `2764812499ad` |
+| 38 | fixup_exception | block | ptr-ops | INV:F19 | `1904658f24ce` |
+| 311 | do_page_fault | block | - | INV:F20 | `96b4ac4159fb` |
+| 449 | do_page_fault | block | ptr-ops | INV:F20 | `32fe384703b5` |
+| 494 | do_page_fault | block | volatile,ptr-ops | INV:F20 | `ad7a25cbeead` |
+| 577 | do_page_fault | block | ptr-ops | INV:F20 | `a988d77d97ec` |
+| 621 | do_page_fault | block | - | INV:F20 | `edca30a2796e` |
 
 ### kernel/src/arch/x86_64/mm/memory_layout.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 426 | phys_to_virt | block | asm | GAP | `111844743d89` |
+| 426 | phys_to_virt | block | asm | INV:INV-BOOT-SETUP-1 | `111844743d89` |
 
-### kernel/src/arch/x86_64/mm/mm_ops.rs (83)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 52 | <module> | unsafe-fn | - | GAP | `cf71e2397fec` |
-| 71 | <module> | unsafe-fn | - | GAP | `03a88cc02b50` |
-| 79 | <module> | unsafe-fn | - | GAP | `4b57d1c01d5d` |
-| 84 | <module> | unsafe-fn | - | GAP | `b63e288dfa86` |
-| 118 | map_single_page | block | ptr-ops,addr-arith | GAP | `c89797b9fcaf` |
-| 126 | map_single_page | block | addr-arith | GAP | `30eeaeb8fa73` |
-| 145 | map_single_page | block | ptr-ops,addr-arith | GAP | `a943ee542f26` |
-| 214 | set_brk | block | - | GAP | `d55afd8504d6` |
-| 230 | set_brk | block | - | GAP | `0f90871247ee` |
-| 236 | set_brk | block | addr-arith | GAP | `38e91b4ac606` |
-| 271 | set_brk | block | ptr-ops | GAP | `049cd69000d9` |
-| 1076 | range_is_pte_empty | block | - | GAP | `419ac226fe92` |
-| 1089 | range_is_pte_empty | block | - | GAP | `33cb4c044b17` |
-| 1110 | range_is_pte_empty | block | addr-arith | GAP | `a233d69311a8` |
-| 1111 | range_is_pte_empty | block | - | GAP | `0aceafb63cf7` |
-| 1132 | range_is_pte_empty | block | addr-arith | GAP | `ca37d377f480` |
-| 1143 | range_is_pte_empty | block | - | GAP | `d0ea579c66e2` |
-| 1162 | range_is_pte_empty | block | addr-arith | GAP | `8380b32bab96` |
-| 1170 | range_is_pte_empty | block | - | GAP | `b414295e18e7` |
-| 1188 | range_is_pte_empty | block | - | GAP | `1866b0fc5db0` |
-| 1196 | range_is_pte_empty | block | addr-arith | GAP | `ad601d24177f` |
-| 1253 | unmap_pages | block | - | GAP | `c1c45060f474` |
-| 1287 | unmap_pages | block | - | GAP | `9749faf21c87` |
-| 1314 | unmap_pages | block | addr-arith | GAP | `d65ab57f713c` |
-| 1315 | unmap_pages | block | - | GAP | `a1a8ef125d2c` |
-| 1343 | unmap_pages | block | addr-arith | GAP | `fc556028d00a` |
-| 1344 | unmap_pages | block | - | GAP | `449bea1c5530` |
-| 1371 | unmap_pages | block | addr-arith | GAP | `2feba371bcf3` |
-| 1378 | unmap_pages | block | - | GAP | `a5ccb8823e16` |
-| 1396 | unmap_pages | block | - | GAP | `90f92978299a` |
-| 1414 | unmap_pages | block | - | GAP | `af3d44258597` |
-| 1437 | unmap_pages | block | ptr-ops | GAP | `54149e77b712` |
-| 1444 | unmap_pages | block | - | GAP | `5865d3fa6e9a` |
-| 1447 | unmap_pages | block | - | GAP | `6aacf22bb0a3` |
-| 1452 | unmap_pages | block | - | GAP | `41c90e4c3bc1` |
-| 1482 | unmap_pages | block | - | GAP | `56dffcf7a22e` |
-| 1483 | unmap_pages | block | - | GAP | `895fe69ccb53` |
-| 1493 | unmap_pages | block | - | GAP | `28ec06b9a5b4` |
-| 1519 | unmap_pages | block | - | GAP | `a39191a6ab93` |
-| 1525 | unmap_pages | block | addr-arith | GAP | `6607ca394eca` |
-| 1577 | <module> | unsafe-fn | - | GAP | `a36d12bf6d66` |
-| 1585 | unmap_clear_leaf | block | - | GAP | `fbbd523da124` |
-| 1596 | unmap_pages_slow | block | - | GAP | `94e07e50f5e0` |
-| 1610 | unmap_pages_slow | block | - | GAP | `3a15e0889d3d` |
-| 1626 | unmap_pages_slow | block | - | GAP | `f035d38d8105` |
-| 1637 | unmap_pages_slow | block | ptr-ops | GAP | `27d797bc70c0` |
-| 1644 | unmap_pages_slow | block | - | GAP | `318e3c347683` |
-| 1645 | unmap_pages_slow | block | - | GAP | `910236c63d98` |
-| 1649 | unmap_pages_slow | block | - | GAP | `46f353394927` |
-| 1671 | unmap_pages_slow | block | - | GAP | `8ddd4e16aa6b` |
-| 1694 | <module> | unsafe-fn | ptr-ops | GAP | `d2d3a9a49bd7` |
-| 1721 | unmap_one_user_leaf_locked | block | ptr-ops | GAP | `d3dafe7857fe` |
-| 1728 | unmap_one_user_leaf_locked | block | - | GAP | `d9fd2975ad57` |
-| 1730 | unmap_one_user_leaf_locked | block | - | GAP | `092d31c071bd` |
-| 1735 | unmap_one_user_leaf_locked | block | - | GAP | `a238258a24a8` |
-| 1758 | unmap_one_user_leaf_locked | block | - | GAP | `b7c4ab5ac41f` |
-| 1764 | <module> | unsafe-fn | - | GAP | `2dae7eaacce6` |
-| 1771 | clear_pte | block | - | GAP | `08d9f83cac6d` |
-| 1817 | <module> | unsafe-fn | - | GAP | `e407752f09b8` |
-| 1837 | set_range_permissions | block | - | GAP | `21f569687aaa` |
-| 1979 | fork | block | - | GAP | `a6d23902717b` |
-| 1989 | fork | block | - | GAP | `4dea84756450` |
-| 2115 | <module> | unsafe-fn | addr-arith | GAP | `3554c72c22e8` |
-| 2238 | create_user_address_space | block | - | GAP | `810aa6a56d2b` |
-| 2271 | <module> | unsafe-fn | ptr-ops | GAP | `4206d236fe37` |
-| 2309 | <module> | unsafe-fn | - | GAP | `d00208478f9d` |
-| 2390 | <module> | unsafe-fn | - | GAP | `18d19cfb65b7` |
-| 2401 | leaf_pte_replace | block | - | GAP | `3897a269a6f6` |
-| 2450 | <module> | unsafe-fn | addr-arith | GAP | `7597a9eb9363` |
-| 2459 | leaf_pte_install | block | addr-arith | GAP | `b6abc9d97c24` |
-| 2494 | <module> | unsafe-fn | - | GAP | `4c262910dce9` |
-| 2534 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `fbf32cf212ab` |
-| 2596 | alloc_and_map_user_memory | block | - | GAP | `5e6e3978d3da` |
-| 2602 | alloc_and_map_user_memory | block | - | GAP | `1006e1d70073` |
-| 2614 | alloc_and_map_user_memory | block | - | GAP | `5cb94955edcc` |
-| 2649 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `b60f5d2465ee` |
-| 2714 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `37624fa4fd28` |
-| 2837 | release_cache_mapping_pin | block | - | GAP | `3b9d3c211e4e` |
-| 2858 | <module> | unsafe-fn | ptr-ops | GAP | `8b72cccb3eab` |
-| 3267 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `40543e6e9555` |
-| 3479 | <module> | unsafe-fn | - | GAP | `df2facd09480` |
-| 3520 | <module> | unsafe-fn | - | GAP | `8310c0c64c2e` |
-| 3612 | <module> | unsafe-fn | addr-arith | GAP | `ae39c642f885` |
-
-### kernel/src/arch/x86_64/mm/mmu_init.rs (42)
+### kernel/src/arch/x86_64/mm/mm_ops.rs (4)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 67 | root_static_phys | block | ptr-ops | GAP | `e122d3dc147f` |
-| 88 | <module> | unsafe-fn | - | GAP | `e904eab37d27` |
-| 180 | <module> | unsafe-fn | asm,ptr-ops,addr-arith | GAP | `ad67855eba59` |
-| 287 | alloc_page_table | block | - | GAP | `6048f2167602` |
-| 319 | alloc_page_table | block | asm | GAP | `b43cf087ee31` |
-| 338 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `b9cc88fc35d6` |
-| 356 | <module> | unsafe-fn | addr-arith | GAP | `5e3f00718e9d` |
-| 362 | <module> | unsafe-fn | addr-arith | GAP | `de38aae39d73` |
-| 422 | <module> | unsafe-fn | - | GAP | `994dee7f263b` |
-| 459 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `fdbfefec8880` |
-| 548 | <module> | unsafe-fn | - | GAP | `ce5eb45bb246` |
-| 608 | pt_pending_drain | block | - | GAP | `f5d2bf85471b` |
-| 825 | take | block | - | GAP | `b44c3d0f7eb3` |
-| 919 | task_pid_alive | block | - | GAP | `1d7ad1acf940` |
-| 1101 | <module> | unsafe-fn | addr-arith | GAP | `164ed173387e` |
-| 1672 | valid_table_link_ppn | block | - | GAP | `3f2f39950ec6` |
-| 1703 | <module> | unsafe-fn | raw-construct,ptr-ops,addr-arith | GAP | `dc53f931d217` |
-| 1948 | map_page_noflush | block | raw-construct | GAP | `cbdb799f16df` |
-| 1989 | <module> | unsafe-fn | - | GAP | `1300e0abfec5` |
-| 2012 | <module> | unsafe-fn | - | GAP | `1c0cab2724a9` |
-| 2059 | <module> | unsafe-fn | - | GAP | `ec2cebf30a3a` |
-| 2094 | <module> | unsafe-fn | - | GAP | `948ec12aeabe` |
-| 2105 | <module> | unsafe-fn | - | GAP | `d79f780758c0` |
-| 2114 | <module> | unsafe-fn | - | GAP | `1dc4e2b7063e` |
-| 2138 | <module> | unsafe-fn | - | GAP | `dceac9517ca3` |
-| 2174 | init | block | - | GAP | `01df55fb6371` |
-| 2281 | drop_bootstrap_identity | block | - | GAP | `eb5e50e2ed3b` |
-| 2294 | setup_linear_mapping | block | ptr-ops | GAP | `5c7e21559503` |
-| 2402 | ioremap_device_window | block | - | GAP | `5bfe99352f9d` |
-| 2580 | ioremap_bar_kernel | block | - | GAP | `b92bcda29db7` |
-| 2613 | setup_device_mappings | block | - | GAP | `966fef9f25d0` |
-| 2666 | enable | block | - | GAP | `ea0837b81eca` |
-| 2677 | map_identity | block | - | GAP | `79b5a20842a3` |
-| 2729 | forensics_scan_trees | block | - | GAP | `de721368b92e` |
-| 2781 | forensics_scan_trees | block | - | GAP | `28ba3227d6ed` |
-| 2788 | forensics_scan_trees | block | - | GAP | `e8d83db819b4` |
-| 2800 | forensics_scan_trees | block | - | GAP | `1dea1de364f4` |
-| 2807 | forensics_scan_trees | block | - | GAP | `0bc9f0394642` |
-| 2825 | forensics_scan_trees | block | - | GAP | `fb42e0f118cb` |
-| 2832 | forensics_scan_trees | block | - | GAP | `465d321ba86a` |
-| 2850 | forensics_scan_trees | block | - | GAP | `a27ffb760ef0` |
-| 2857 | forensics_scan_trees | block | - | GAP | `5b98adb31cd0` |
+| 1396 | unmap_pages | block | - | INV:F19 | `ed8a552a96ab` |
+| 1466 | unmap_pages | block | - | INV:F19 | `a43af8f0ab68` |
+| 1945 | fork | block | - | INV:F19 | `4b9d96dd67ee` |
+| 2202 | create_user_address_space | block | - | INV:F19 | `a2060f195f42` |
 
-### kernel/src/arch/x86_64/mm/page_fault.rs (52)
+### kernel/src/arch/x86_64/mm/mmu_init.rs (22)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 154 | try_expand_stack | block | ptr-ops | GAP | `257de778c327` |
-| 195 | try_expand_stack | block | - | GAP | `eae1ec9f59c1` |
-| 212 | try_expand_stack | block | addr-arith | GAP | `d85f4d688818` |
-| 235 | try_expand_stack | block | ptr-ops | GAP | `a7125a726e3e` |
-| 314 | <module> | unsafe-fn | ptr-ops | GAP | `05b3af24b552` |
-| 360 | filemap_pin_cache_page | block | - | GAP | `2dd829b69618` |
-| 387 | filemap_pin_cache_page | block | - | GAP | `ea9cae30ba85` |
-| 403 | <module> | unsafe-fn | - | GAP | `6510d17c8ae0` |
-| 410 | filemap_bookkeep_mapped_cache_page | block | - | GAP | `70b3c7c739d8` |
-| 527 | handle_mm_fault | block | - | GAP | `89fa539ff6eb` |
-| 561 | handle_mm_fault | block | - | GAP | `172978655036` |
-| 573 | handle_mm_fault | block | - | GAP | `b1e323e2adf8` |
-| 631 | handle_mm_fault | block | - | GAP | `cba97b1d5ab5` |
-| 717 | handle_mm_fault | block | - | GAP | `1254a716f263` |
-| 825 | handle_mm_fault | block | - | GAP | `f3d0cddf4e2f` |
-| 834 | handle_mm_fault | block | - | GAP | `e1132b85075c` |
-| 868 | handle_mm_fault | block | ptr-ops | GAP | `ac16fe54ac88` |
-| 944 | handle_mm_fault | block | - | GAP | `de1bb93f8d5b` |
-| 1016 | handle_mm_fault | block | - | GAP | `a67608167ea1` |
-| 1025 | handle_mm_fault | block | - | GAP | `67a0df248777` |
-| 1153 | handle_mm_fault | block | - | GAP | `a9042a136943` |
-| 1165 | handle_mm_fault | block | - | GAP | `5132ef1c83cb` |
-| 1181 | handle_mm_fault | block | - | GAP | `92acaf208934` |
-| 1195 | handle_mm_fault | block | addr-arith | GAP | `4b534e7189c9` |
-| 1232 | handle_mm_fault | block | addr-arith | GAP | `4b842a7efabb` |
-| 1258 | handle_mm_fault | block | - | GAP | `e507f1b2c413` |
-| 1368 | handle_mm_fault | block | - | GAP | `519f7344c8f5` |
-| 1382 | handle_mm_fault | block | - | GAP | `45cf0f3c1838` |
-| 1411 | handle_mm_fault | block | - | GAP | `9c33d239baaa` |
-| 1513 | handle_mm_fault | block | - | GAP | `5acba166c373` |
-| 1582 | handle_mm_fault | block | - | GAP | `6446a3b420e7` |
-| 1601 | handle_mm_fault | block | - | GAP | `25eeeccc20e7` |
-| 1620 | handle_mm_fault | block | - | GAP | `e4ca07438841` |
-| 1630 | handle_mm_fault | block | ptr-ops | GAP | `609023d64996` |
-| 1695 | handle_mm_fault | block | - | GAP | `22a9e4eb61c2` |
-| 1717 | handle_mm_fault | block | ptr-ops,addr-arith | GAP | `7ad0b2fa48af` |
-| 1771 | handle_mm_fault | block | - | GAP | `983bc23e155e` |
-| 1781 | handle_mm_fault | block | - | GAP | `31d3bcabff1c` |
-| 1799 | handle_mm_fault | block | ptr-ops | GAP | `fcc7e1f0d0af` |
-| 1842 | handle_mm_fault | block | ptr-ops | GAP | `a7e367894c49` |
-| 1958 | handle_mm_fault | block | - | GAP | `d69c3121d7ca` |
-| 1974 | handle_mm_fault | block | addr-arith | GAP | `8ddeabc85c75` |
-| 1994 | handle_mm_fault | block | ptr-ops | GAP | `df4a2d557474` |
-| 2071 | get_user_phys | block | - | GAP | `7bc3a7c799b1` |
-| 2107 | write_pte_raw | block | - | GAP | `3d331661ea34` |
-| 2163 | <module> | unsafe-fn | - | GAP | `2820ecdd3728` |
-| 2168 | l1_table_for | block | - | GAP | `b44e617bafc2` |
-| 2198 | read_pte_raw | block | - | GAP | `f64bcf9f5a2c` |
-| 2344 | handle_swap_fault | block | - | GAP | `c638b642ae99` |
-| 2358 | handle_swap_fault | block | addr-arith | GAP | `6ea9883cb8c2` |
-| 2376 | handle_swap_fault | block | ptr-ops | GAP | `6327ec2b3915` |
-| 2407 | _root_table_ref | block | - | GAP | `e1be42e59dfd` |
+| 68 | root_static_phys | block | ptr-ops | INV:F20 | `40dbfd4a722b` |
+| 190 | zero_owned_pages | block | ptr-ops | INV:F20 | `ca074bcab796` |
+| 201 | alloc_page_table | block | - | INV:F20 | `e22245de05fc` |
+| 204 | alloc_page_table | block | - | INV:F20 | `e45655feec2e` |
+| 208 | alloc_page_table | block | ptr-ops | INV:F20 | `7fa7eb1d44a4` |
+| 235 | alloc_page_table | block | addr-arith | INV:F20 | `c70dfcd52f77` |
+| 336 | alloc_page_table | block | asm | INV:F20 | `896cacd59df9` |
+| 343 | alloc_page_table | block | - | INV:F20 | `983b60b65c9b` |
+| 475 | free_page_table | block | - | INV:F20 | `617f8cf25a99` |
+| 834 | take | block | - | INV:F20 | `a1a5bd003e3e` |
+| 928 | task_pid_alive | block | - | INV:F20 | `4042b5a99452` |
+| 1685 | valid_table_link_ppn | block | - | INV:F20 | `fafdd5124dbe` |
+| 1970 | map_page_noflush | block | raw-construct | INV:F20 | `ebf821782ca6` |
+| 2283 | init | block | - | INV:F20 | `da49486efc63` |
+| 2290 | init | block | - | INV:F20 | `61823f5f7d2d` |
+| 2316 | drop_bootstrap_identity | block | - | INV:F20 | `0104b856fcdb` |
+| 2329 | setup_linear_mapping | block | - | INV:F20 | `75b247f5f72a` |
+| 2381 | setup_linear_mapping | block | - | INV:F20 | `73e285c2371a` |
+| 2612 | ioremap_bar_kernel | block | - | INV:F20 | `959100f29ae6` |
+| 2701 | enable | block | - | INV:F19 | `fd09df31469a` |
+| 2712 | map_identity | block | - | INV:F19 | `dff0f664d56a` |
+| 2764 | forensics_scan_trees | block | - | INV:F19 | `8c59425999ed` |
+
+### kernel/src/arch/x86_64/mm/page_fault.rs (28)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 162 | try_expand_stack | block | ptr-ops | INV:INV-XE-ZP | `e88ff8a2b8ef` |
+| 166 | try_expand_stack | block | ptr-ops | INV:INV-XE-ZP | `6bb59b767b14` |
+| 217 | try_expand_stack | block | addr-arith | INV:INV-XE-ZP | `9b5cbb8e046e` |
+| 324 | fill_file_page | block | ptr-ops | INV:INV-XE-ZP | `ce879dd4d216` |
+| 332 | fill_file_page | block | - | INV:INV-XE-ZP | `ea32c2567c13` |
+| 340 | fill_file_page | block | ptr-ops | INV:INV-XE-ZP | `ca76e3562f22` |
+| 364 | filemap_pin_cache_page | block | - | INV:INV-XE-ZP | `940493c5a4ea` |
+| 391 | filemap_pin_cache_page | block | - | INV:INV-XE-ZP | `5d885feb0281` |
+| 580 | handle_mm_fault | block | - | INV:F20 | `b453fe5a6f09` |
+| 638 | handle_mm_fault | block | - | INV:F20 | `992b81b767e0` |
+| 724 | handle_mm_fault | block | - | INV:F20 | `4a3567a427e9` |
+| 841 | handle_mm_fault | block | - | INV:F20 | `f4bf0c7b03fa` |
+| 948 | handle_mm_fault | block | - | INV:INV-VMA-4 | `feabca4ea451` |
+| 1228 | handle_mm_fault | block | addr-arith | INV:INV-LOCK-7 | `e2533bde5fff` |
+| 1375 | handle_mm_fault | block | - | INV:F20 | `8f2b47b2066e` |
+| 1404 | handle_mm_fault | block | - | INV:F20 | `85a1700fbedc` |
+| 1506 | handle_mm_fault | block | - | INV:INV-VMA-4 | `8c481a2125d9` |
+| 1594 | handle_mm_fault | block | - | INV:INV-LOCK-7 | `d8593b838a71` |
+| 1613 | handle_mm_fault | block | - | INV:INV-LOCK-7 | `df2c5f828d14` |
+| 1707 | handle_mm_fault | block | ptr-ops,addr-arith | INV:INV-FRAME-1 | `4850b45b8639` |
+| 1771 | handle_mm_fault | block | - | INV:INV-LOCK-7 | `91ae2b5e1376` |
+| 1833 | handle_mm_fault | block | ptr-ops | INV:INV-XE-ZP | `bb9d15d6ebf3` |
+| 1857 | handle_mm_fault | block | ptr-ops | INV:INV-XE-ZP | `9b56b5e8e7e8` |
+| 1884 | handle_mm_fault | block | - | INV:INV-XE-ZP | `bc79d87e29b4` |
+| 1904 | handle_mm_fault | block | ptr-ops | INV:INV-XE-ZP | `e6226fe24de7` |
+| 1922 | handle_mm_fault | block | ptr-ops | INV:INV-XE-ZP | `eb9559621dde` |
+| 2348 | handle_swap_fault | block | addr-arith | INV:F20 | `62d564d136f3` |
+| 2393 | _root_table_ref | block | - | INV:INV-FRAME-1 | `5d6f41d4f182` |
+
+### kernel/src/arch/x86_64/mm/unsafe_edges.rs (6)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 45 | <module> | unsafe-fn | ptr-ops,addr-arith | INV:INV-XE-PT-4 | `74069e593c81` |
+| 95 | from_phys | block | - | INV:INV-XE-PT-1 | `3ce69bd67f80` |
+| 123 | get_raw | block | - | INV:INV-XE-PT-3 | `0991eee38bf1` |
+| 142 | set | block | - | INV:INV-XE-PT-3 | `4868ad4d45e0` |
+| 181 | static_root | block | - | INV:INV-XE-PT-1 | `708374405119` |
+| 199 | copy_page | block | ptr-ops | INV:INV-XE-COPY-1 | `5d33e9ddba63` |
 
 ### kernel/src/arch/x86_64/mod.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 53 | enable_interrupts | block | asm | GAP | `57cb4c895302` |
+| 55 | enable_interrupts | block | asm | INV:F5 | `d8d0dc7c616f` |
+
+### kernel/src/arch/x86_64/mpk.rs (9)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 66 | rdpkru | block | asm | INV:F5 | `2debe9006046` |
+| 84 | wrpkru | block | asm | INV:F5 | `3ce90a99f697` |
+| 105 | enable_pke | block | - | INV:F5 | `bea37050db4c` |
+| 147 | probe | block | asm | INV:F5 | `9720ba89718a` |
+| 220 | probe | block | - | INV:F5 | `b8454abd6089` |
+| 221 | probe | block | volatile | INV:F5 | `e65fda5a3754` |
+| 232 | probe | block | - | INV:F5 | `d5b82cc90a2b` |
+| 309 | guard_arm | block | - | INV:F5 | `025da60c9768` |
+| 447 | probe_guard_escape | block | - | INV:F5 | `983fe9780b13` |
 
 ### kernel/src/arch/x86_64/process.rs (7)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 56 | flush_thread | block | - | GAP | `2d767aaeebaf` |
-| 122 | sys_arch_prctl | block | - | GAP | `fa53e8bd344c` |
-| 134 | sys_arch_prctl | block | - | GAP | `167ad649169f` |
-| 136 | sys_arch_prctl | block | ptr-ops | GAP | `f87dcb8d0d1d` |
-| 143 | sys_arch_prctl | block | - | GAP | `4e3f04fdb528` |
-| 159 | sys_arch_prctl | block | - | GAP | `2987ff6dedb6` |
-| 161 | sys_arch_prctl | block | ptr-ops | GAP | `ec6622b991c5` |
+| 75 | flush_thread | block | - | INV:F5 | `8c42812e8f9e` |
+| 126 | sys_arch_prctl | block | - | INV:F5 | `e4c1af2a8e85` |
+| 138 | sys_arch_prctl | block | - | INV:F5 | `5169208f3165` |
+| 140 | sys_arch_prctl | block | ptr-ops | INV:F5 | `13b9b3f9ecb7` |
+| 147 | sys_arch_prctl | block | - | INV:F5 | `9017df1557c3` |
+| 163 | sys_arch_prctl | block | - | INV:F5 | `2d5784203bb5` |
+| 165 | sys_arch_prctl | block | ptr-ops | INV:F5 | `02227656afad` |
 
 ### kernel/src/arch/x86_64/smp.rs (7)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 148 | load_per_cpu_base | block | - | GAP | `1c3501b646ef` |
-| 211 | gs_cpu_id | block | asm | GAP | `1e3b69913510` |
-| 318 | tramp_write | block | volatile,ptr-ops | GAP | `f03a59b14f56` |
-| 341 | setup_trampoline | block | raw-construct,ptr-ops | GAP | `c0aabfd14926` |
-| 378 | setup_trampoline | block | volatile,ptr-ops,addr-arith | GAP | `4c93880abd50` |
-| 578 | ap_entry64 | block | - | GAP | `fd4e99cfcf6c` |
-| 586 | ap_entry64 | block | - | GAP | `db6078eebdcc` |
-
-### kernel/src/arch/x86_64/thread.rs (10)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 117 | <module> | unsafe-fn | asm | GAP | `e7226947e138` |
-| 126 | fpu_save_for_switch | block | asm | GAP | `86dd81c38a97` |
-| 141 | fpu_save_for_switch | block | asm | GAP | `c223b6ec7600` |
-| 151 | fpu_save_for_switch | block | asm | GAP | `1d37c81c7355` |
-| 178 | <module> | unsafe-fn | asm | GAP | `444f564b1838` |
-| 183 | restore_fpu | block | asm | GAP | `1623576d11b2` |
-| 232 | restore_fpu | block | asm | GAP | `894b915b4adc` |
-| 280 | <module> | unsafe-fn | asm | GAP | `7c1c5cf637ca` |
-| 283 | fpu_init | block | asm | GAP | `cb9f9964d24f` |
-| 374 | fpu_init | block | asm | GAP | `adbf5f9eefb5` |
-
-### kernel/src/arch/x86_64/trap.rs (76)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 57 | <module> | unsafe-extern | ffi | GAP | `743c95b831d2` |
-| 60 | ret_from_fork | block | - | GAP | `cf13d034e205` |
-| 76 | <module> | unsafe-extern | ffi | GAP | `e29cfd112c41` |
-| 79 | ret_from_fork_kernel | block | - | GAP | `78377d69532a` |
-| 267 | write_u64 | block | ptr-ops | GAP | `9f187fdb3438` |
-| 274 | read_u64 | block | ptr-ops | GAP | `84f8e1fb23b1` |
-| 327 | set_tss_rsp0 | block | - | GAP | `397573858238` |
-| 343 | init_cpu_state | block | - | GAP | `7a2d4d922f49` |
-| 382 | init | block | ffi | GAP | `2f6a7172b75b` |
-| 507 | init_secondary | block | - | GAP | `75bbc547918d` |
-| 532 | init_syscall | block | - | GAP | `945bc3a6298b` |
-| 561 | init_8259 | block | - | GAP | `e531fde3faab` |
-| 589 | pic_send_eoi | block | - | GAP | `aa86833b2f90` |
-| 602 | pic_claim | block | - | GAP | `d40a7ae11bb7` |
-| 623 | unmask_irq_line | block | - | GAP | `67e6e9b0038d` |
-| 638 | mask_irq_line | block | - | GAP | `d532493baa3f` |
-| 751 | run_line_action | block | transmute | GAP | `c11924579946` |
-| 811 | spawn_intx_irq_thread | block | raw-construct | GAP | `35e54ab01f8e` |
-| 900 | enable_timer_interrupt | block | asm | GAP | `8f4c07cc82ea` |
-| 953 | pt_regs_rip_for_cpu | block | - | GAP | `4010884611a6` |
-| 961 | current_task_pt_regs | block | ptr-ops | GAP | `7545abc55f61` |
-| 987 | x86_bad_frame_exit | block | - | GAP | `dd8522a32b81` |
-| 1005 | frame_in_task_stack | block | - | GAP | `7ac555dee709` |
-| 1048 | scribble_foreign_entry | block | volatile,ptr-ops | GAP | `676c29ff83fe` |
-| 1147 | trap_handler | block | - | GAP | `891763142108` |
-| 1149 | trap_handler | block | - | GAP | `db97303a4ac7` |
-| 1154 | trap_handler | block | asm | GAP | `7ce2afcd5244` |
-| 1174 | trap_handler | block | - | GAP | `b3868bb0f0c7` |
-| 1185 | trap_handler | block | asm | GAP | `919eea926585` |
-| 1192 | trap_handler | block | no-preempt | GAP | `0c6d83bbe415` |
-| 1314 | trap_handler | block | no-preempt | GAP | `6fd1d37edef1` |
-| 1328 | trap_handler | block | - | GAP | `93f1a8117504` |
-| 1406 | trap_handler | block | - | GAP | `292f7c1d50ae` |
-| 1523 | trap_handler | block | - | GAP | `39b66d356ae7` |
-| 1760 | handle_timer_tick | block | ptr-ops,no-preempt | GAP | `b29cd2d9c0e1` |
-| 1875 | handle_timer_tick | block | volatile | GAP | `7b8876df32d9` |
-| 1914 | handle_timer_tick | block | - | GAP | `c53019fb6925` |
-| 2180 | handle_illegal_instruction | block | - | GAP | `52f0a5138ad5` |
-| 2196 | handle_illegal_instruction | block | - | GAP | `4ab5b13a7080` |
-| 2208 | handle_illegal_instruction | block | volatile,ptr-ops | GAP | `ec39a1cc0f89` |
-| 2360 | handle_device_not_available | block | - | GAP | `8411d083801e` |
-| 2371 | handle_device_not_available | block | - | GAP | `85b352322354` |
-| 2391 | handle_debug | block | - | GAP | `63a37405d622` |
-| 2395 | handle_debug | block | - | GAP | `54f0faa42fd8` |
-| 2416 | handle_debug | block | - | GAP | `bf14b717e36f` |
-| 2495 | handle_breakpoint | block | - | GAP | `ee454e9ec5d8` |
-| 2517 | handle_breakpoint | block | - | GAP | `16a50f52c140` |
-| 2620 | gp_regmem_dump | block | - | GAP | `af7431c3af24` |
-| 2629 | gp_regmem_dump | block | - | GAP | `6aa4d9a09310` |
-| 2642 | gp_regmem_dump | block | - | GAP | `3f123af3d0df` |
-| 2658 | gp_regmem_dump | block | - | GAP | `995f3680a843` |
-| 2664 | gp_regmem_dump | block | volatile,ptr-ops | GAP | `6bd96280a51b` |
-| 2706 | gp_mmhistory_dump | block | - | GAP | `ca57ecad1243` |
-| 2707 | gp_mmhistory_dump | block | - | GAP | `a07db0f26c4e` |
-| 2711 | gp_mmhistory_dump | block | - | GAP | `801ec97bac80` |
-| 2712 | gp_mmhistory_dump | block | - | GAP | `b6d897cdd5fa` |
-| 2748 | gp_mmhistory_dump | block | - | GAP | `81830bb32562` |
-| 2871 | user_segv_forensics | block | asm | GAP | `f51486f27ee6` |
-| 2879 | user_segv_forensics | block | - | GAP | `fd820f390072` |
-| 3027 | dump_mm_ops | block | - | GAP | `db53fee46f93` |
-| 3031 | dump_mm_ops | block | - | GAP | `8e40118bab1f` |
-| 3032 | dump_mm_ops | block | - | GAP | `92afa3c6fad2` |
-| 3049 | dump_mm_ops | block | - | GAP | `675099d2c37a` |
-| 3069 | user_segv_forensics | block | - | GAP | `f8bb04c2f830` |
-| 3283 | user_segv_forensics | block | - | GAP | `38e723776369` |
-| 3308 | fore_read_u64 | block | - | GAP | `1e121799a259` |
-| 3315 | fore_read_u64 | block | volatile,ptr-ops | GAP | `2d2bc72de18b` |
-| 3516 | handle_page_fault | block | - | GAP | `d0d849068521` |
-| 3530 | handle_page_fault | block | - | GAP | `be9cdb178325` |
-| 3540 | handle_page_fault | block | - | GAP | `635d111fcade` |
-| 3567 | handle_page_fault | block | - | GAP | `c062c853b0a4` |
-| 3839 | handle_page_fault | block | asm | GAP | `8a07db4d9c55` |
-| 3891 | handle_page_fault | block | - | GAP | `bc5b5e36ccec` |
-| 3903 | handle_page_fault | block | volatile,ptr-ops | GAP | `a35fc4c17dc3` |
-| 3922 | handle_page_fault | block | volatile,ptr-ops | GAP | `10119f51d687` |
-| 4081 | x86_double_fault_dump | block | asm | GAP | `0bd2dfc2d4a0` |
-
-### kernel/src/arch/x86_64/uaccess.rs (24)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 197 | __x64_futex_cmpxchg_u32 | unsafe-fn | - | GAP | `15cce70d047a` |
-| 203 | futex_cmpxchg_u32_user | block | - | GAP | `4b0e9054cf80` |
-| 230 | <module> | unsafe-fn | ptr-ops | GAP | `bb597b9a43f7` |
-| 236 | copy_to_user | block | - | GAP | `17362b337456` |
-| 241 | copy_to_user | block | - | GAP | `3c4b6ff4c9d1` |
-| 243 | copy_to_user | block | - | GAP | `6b7db5f829a6` |
-| 259 | <module> | unsafe-fn | ptr-ops | GAP | `4023d655ed33` |
-| 267 | copy_from_user | block | - | GAP | `1734c2946db5` |
-| 284 | <module> | unsafe-fn | - | GAP | `b5aa82023b5f` |
-| 289 | clear_user | block | - | GAP | `338793571ed4` |
-| 294 | clear_user | block | - | GAP | `2ec14c7f0dcb` |
-| 296 | clear_user | block | - | GAP | `b2af0958a6df` |
-| 309 | <module> | unsafe-fn | - | GAP | `d3b4f530c043` |
-| 340 | fault_in_write | block | - | GAP | `59541d54b924` |
-| 375 | fault_in_write | block | - | GAP | `f6d082a148ae` |
-| 410 | <module> | unsafe-fn | ptr-ops | GAP | `1531904c122f` |
-| 421 | get_user | block | ptr-ops | GAP | `7f4bb41620b9` |
-| 427 | get_user | block | - | GAP | `a796f27b1cee` |
-| 442 | <module> | unsafe-fn | ptr-ops | GAP | `77489b2ae445` |
-| 452 | put_user | block | ptr-ops | GAP | `db0a31c3272e` |
-| 516 | strncpy_from_user | block | - | GAP | `5f769a491abb` |
-| 523 | strncpy_from_user | block | ptr-ops | GAP | `b5eb5e60cd15` |
-| 549 | <module> | unsafe-fn | - | GAP | `afef618005a7` |
-| 560 | strnlen_user | block | - | GAP | `95183f71527f` |
-
-## syscall
-
-### kernel/src/syscall/file.rs (91)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 533 | sys_openat_impl | block | - | GAP | `5a77b3582c61` |
-| 918 | sys_fstatat | block | - | GAP | `ae88e733a295` |
-| 1666 | sys_readlinkat | block | - | GAP | `c8d591cf1406` |
-| 1677 | sys_readlinkat | block | - | GAP | `817aa4fb0155` |
-| 1910 | sys_lseek | block | - | GAP | `f0dec304fb13` |
-| 1980 | sys_chdir | block | - | GAP | `b181d7d76bda` |
-| 2004 | sys_fchdir | block | - | GAP | `121b16a80d97` |
-| 2023 | sys_fchdir | block | - | GAP | `f10e28bc6f1f` |
-| 2043 | sys_fchdir | block | - | GAP | `11c46b7dc62c` |
-| 2066 | sys_getcwd | block | - | GAP | `c1bd80f17088` |
-| 2105 | sys_getcwd | block | - | GAP | `160b86d71393` |
-| 2107 | sys_getcwd | block | - | GAP | `d1e5c64ebbcc` |
-| 2136 | sys_getcwd | block | ptr-ops | GAP | `ad9f2d710893` |
-| 2268 | sys_sysfs | block | ptr-ops | GAP | `68170c66edbe` |
-| 2370 | sys_mount_inner | block | - | GAP | `4a79eca155c1` |
-| 2505 | sys_mount_inner | block | - | GAP | `48f9b2dea880` |
-| 2900 | sys_umount | block | - | GAP | `f536371d4bbb` |
-| 2962 | sys_umount | block | - | GAP | `893ef8389277` |
-| 3215 | sys_futimesat | block | ptr-ops | GAP | `776e91e02205` |
-| 3258 | sys_futimesat | block | - | GAP | `a54675f51f33` |
-| 3320 | sys_utime | block | ptr-ops | GAP | `66a6128ad5e8` |
-| 3362 | parse_user_timeval | block | ptr-ops | GAP | `b322b195b5f9` |
-| 3523 | resolve_user_path | block | - | GAP | `38e2af00fb52` |
-| 3541 | resolve_user_path | block | - | GAP | `33f51d7d99ba` |
-| 3667 | sys_fchownat | block | ptr-ops | GAP | `d0814f024d65` |
-| 3793 | fill_rootfs_statfs | block | - | GAP | `a363fb842c61` |
-| 3848 | fill_statfs_for_inode | block | ptr-ops | GAP | `a8d23901c073` |
-| 4103 | sys_statfs | block | ptr-ops | GAP | `6bed698a53e1` |
-| 4138 | sys_fstatfs | block | - | GAP | `170b41d0e470` |
-| 4159 | sys_fstatfs | block | ptr-ops | GAP | `5889f7d651a0` |
-| 4236 | sys_statx | block | ptr-ops | GAP | `651bfccc5e30` |
-| 4260 | sys_statx | block | - | GAP | `af1dc69eabed` |
-| 4365 | sys_statx | block | ptr-ops | GAP | `d4943f5a69f4` |
-| 4424 | sys_openat2 | block | ptr-ops | GAP | `163f781e935c` |
-| 4440 | sys_openat2 | block | ptr-ops | GAP | `37f10e0c0699` |
-| 4514 | sys_openat2 | block | ptr-ops | GAP | `b463c6673c02` |
-| 4526 | sys_openat2 | block | - | GAP | `88b52a70e28d` |
-| 4784 | sys_mknodat | block | - | GAP | `1ae2dc2522a7` |
-| 4798 | sys_mknodat | block | - | GAP | `1542a4e49fc6` |
-| 4827 | mkfifo_at | block | - | GAP | `6bbe6e3b408c` |
-| 4831 | mkfifo_at | block | - | GAP | `9a6cd23c223f` |
-| 4846 | mkfifo_at | block | - | GAP | `27a22a9aa37f` |
-| 4852 | mkfifo_at | block | - | GAP | `7385f988527a` |
-| 4873 | mknod_device | block | - | GAP | `21e61a77e3b6` |
-| 4966 | fchmod_file_core | block | - | GAP | `9075af9e055d` |
-| 5076 | do_fsync | block | - | GAP | `f6089ad77d2e` |
-| 5133 | do_fsync | block | ptr-ops | GAP | `42ee0cae08bd` |
-| 5148 | do_fsync | block | - | GAP | `8123092ed390` |
-| 5218 | xattr_inode_by_fd | block | - | GAP | `869837303d68` |
-| 5262 | xattr_read_value | block | ptr-ops | GAP | `b049b205346f` |
-| 5308 | do_getxattr | block | ptr-ops | GAP | `52045f8dee6a` |
-| 5341 | do_listxattr | block | ptr-ops | GAP | `4fb337cfbf49` |
-| 5537 | xattrat_read_args | block | ptr-ops | GAP | `90c08e31cdda` |
-| 5600 | sys_getxattrat | block | ptr-ops | GAP | `a44b9feed1aa` |
-| 5639 | sys_listxattrat | block | ptr-ops | GAP | `debb8acc1ad9` |
-| 5736 | sys_chroot | block | - | GAP | `817b30677bfc` |
-| 5773 | fchown_file_core | block | - | GAP | `c0d419663ea9` |
-| 5890 | sys_sync_file_range | block | - | GAP | `b0ffd733435a` |
-| 5906 | sys_sync_file_range | block | - | GAP | `0c08a2aec0c6` |
-| 6112 | sys_name_to_handle_at | block | ptr-ops | GAP | `25ce3783d6c2` |
-| 6137 | sys_name_to_handle_at | block | - | GAP | `fdcdf5603107` |
-| 6154 | sys_name_to_handle_at | block | ptr-ops | GAP | `a395e032615b` |
-| 6169 | sys_name_to_handle_at | block | ptr-ops | GAP | `23fc331cf3bc` |
-| 6186 | sys_name_to_handle_at | block | ptr-ops | GAP | `937beb6eef46` |
-| 6214 | sys_name_to_handle_at | block | ptr-ops | GAP | `12c297ee606a` |
-| 6295 | sys_open_by_handle_at | block | - | GAP | `1e7242774bc5` |
-| 6300 | sys_open_by_handle_at | block | ptr-ops | GAP | `7487d8d3355e` |
-| 6314 | sys_open_by_handle_at | block | ptr-ops | GAP | `f80202a22e6b` |
-| 6329 | sys_open_by_handle_at | block | ptr-ops | GAP | `8d61ae7c68d1` |
-| 6339 | sys_open_by_handle_at | block | - | GAP | `1eea4273020e` |
-| 6376 | sys_open_by_handle_at | block | - | GAP | `1e0544237d96` |
-| 6385 | sys_open_by_handle_at | block | - | GAP | `eba5fa3374d8` |
-| 6418 | sys_copy_file_range | block | ptr-ops | GAP | `7f70199bcbee` |
-| 6434 | sys_copy_file_range | block | ptr-ops | GAP | `be9ce75323ae` |
-| 6446 | sys_copy_file_range | block | ptr-ops | GAP | `793d504756ae` |
-| 6574 | sys_copy_file_range | block | ptr-ops | GAP | `a7688a88e99c` |
-| 6582 | sys_copy_file_range | block | ptr-ops | GAP | `fd30beba2e2c` |
-| 6655 | sys_preadv2 | block | - | GAP | `bf350ffa526e` |
-| 6665 | sys_preadv2 | block | - | GAP | `c9076a4f6cb4` |
-| 6699 | sys_pwritev2 | block | - | GAP | `8860f1e45c97` |
-| 6726 | sys_pwritev2 | block | - | GAP | `22b4e1a9bab2` |
-| 6736 | sys_pwritev2 | block | - | GAP | `56b05ca62b60` |
-| 6799 | sys_open_tree | block | - | GAP | `d5768f137596` |
-| 6832 | sys_open_tree | block | - | GAP | `7525a8415db1` |
-| 7053 | sys_move_mount | block | - | GAP | `aa87700d44b6` |
-| 7207 | sys_fsopen | block | ptr-ops | GAP | `a4e75f4fc166` |
-| 7552 | sys_fspick | block | - | GAP | `2baa3625e1bc` |
-| 7597 | sys_fspick | block | ptr-ops | GAP | `595d35a79545` |
-| 7660 | sys_epoll_pwait2 | block | ptr-ops | GAP | `a41c71812964` |
-| 7811 | sys_mount_setattr | block | ptr-ops | GAP | `f6dff74f34cc` |
-| 7859 | sys_mount_setattr | block | - | GAP | `6668ca3a743b` |
-
-### kernel/src/syscall/memory.rs (30)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 785 | sys_mmap_inner | block | - | GAP | `e59b18f43c10` |
-| 944 | sys_mmap_inner | block | - | GAP | `9bbf9e6a88ba` |
-| 1016 | sys_mmap_inner | block | - | GAP | `6761425b8262` |
-| 1114 | sys_mmap_inner | block | - | GAP | `fb8e8610ec22` |
-| 1185 | sys_mmap_inner | block | - | GAP | `ac6869b450b4` |
-| 1212 | sys_mmap_inner | block | - | GAP | `d1db1ed57edb` |
-| 1238 | sys_mmap_inner | block | - | GAP | `5cac7997fd5d` |
-| 1327 | sys_mmap_inner | block | ptr-ops | GAP | `0cb4ad1df7c0` |
-| 1390 | sys_mmap_inner | block | - | GAP | `1007e28bb0a0` |
-| 2051 | sys_mprotect_inner | block | - | GAP | `04fa1ebf02ca` |
-| 2071 | sys_mprotect_inner | block | - | GAP | `38155cd66af1` |
-| 2086 | sys_mprotect_inner | block | addr-arith | GAP | `69674474b725` |
-| 2174 | sys_mprotect_inner | block | - | GAP | `0a7552963634` |
-| 2503 | sys_msync | block | - | GAP | `a97eae342665` |
-| 2517 | sys_msync | block | - | GAP | `316c5ac0006b` |
-| 2525 | sys_msync | block | ptr-ops,addr-arith | GAP | `ae69cae5b62b` |
-| 2594 | sys_msync | block | - | GAP | `7c6a4a8c1d61` |
-| 2641 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `3b4bc5ca8b92` |
-| 2696 | copy_old_to_new_pages | block | - | GAP | `73220619976d` |
-| 2825 | sys_mremap | block | - | GAP | `1cb6a8513c2c` |
-| 3042 | sys_mremap_inner | block | - | GAP | `83736c8ee86c` |
-| 3157 | sys_mremap_inner | block | - | GAP | `10387e9ebdd6` |
-| 3549 | sys_mincore | block | - | GAP | `90068266e7e5` |
-| 3565 | sys_mincore | block | - | GAP | `47e69f93768e` |
-| 3597 | sys_mincore | block | - | GAP | `951c6232bca2` |
-| 3800 | mlock_impl | block | - | GAP | `c36c65ea2ce3` |
-| 3817 | mlock_impl | block | - | GAP | `1aa6b62b5422` |
-| 4132 | sys_get_mempolicy | block | - | GAP | `acb1fd45fb8c` |
-| 4144 | sys_get_mempolicy | block | - | GAP | `184dfd6e06c6` |
-| 4249 | sys_fadvise64 | block | ptr-ops | GAP | `dcde663ee49d` |
-
-### kernel/src/syscall/misc.rs (248)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 211 | <module> | unsafe-impl | - | GAP | `e2adfdc4c0e6` |
-| 244 | <module> | unsafe-impl | - | GAP | `61dea4b8c822` |
-| 267 | <module> | unsafe-impl | - | GAP | `d8d73b6aeb4e` |
-| 431 | epoll_notify_file | block | - | GAP | `0392d4823267` |
-| 435 | epoll_notify_file | block | ptr-ops | GAP | `0647f4a018b4` |
-| 436 | epoll_notify_file | block | - | GAP | `e80b9b2a3de5` |
-| 450 | epoll_notify_file | block | - | GAP | `fbd397c7b755` |
-| 464 | epoll_notify_file | block | - | GAP | `68478b399875` |
-| 474 | epoll_notify_file | block | - | GAP | `1e33bc3c8171` |
-| 478 | epoll_notify_file | block | ptr-ops | GAP | `86b5ae36b845` |
-| 479 | epoll_notify_file | block | - | GAP | `aee3a3f37829` |
-| 534 | epoll_wake_register | block | - | GAP | `ee9c7bfc885a` |
-| 537 | epoll_wake_register | block | ptr-ops | GAP | `c843a17c71f3` |
-| 542 | epoll_wake_register | block | - | GAP | `ca216975b73a` |
-| 547 | epoll_wake_register | block | - | GAP | `bcba348f8580` |
-| 559 | epoll_wake_register | block | - | GAP | `a8ed7625ca4f` |
-| 583 | epoll_wake_unregister_all | block | - | GAP | `eb91865e5d21` |
-| 586 | epoll_wake_unregister_all | block | - | GAP | `defbe69c381c` |
-| 588 | epoll_wake_unregister_all | block | ptr-ops | GAP | `d006769756ff` |
-| 591 | epoll_wake_unregister_all | block | - | GAP | `f05531544c9c` |
-| 609 | epoll_wake_unregister_all | block | - | GAP | `e0033ae3983b` |
-| 629 | epoll_wake_unregister | block | - | GAP | `5275f010aa3c` |
-| 631 | epoll_wake_unregister | block | - | GAP | `d15cb629fcd7` |
-| 633 | epoll_wake_unregister | block | ptr-ops | GAP | `8fb4f5c8aa15` |
-| 636 | epoll_wake_unregister | block | - | GAP | `c918419cb8bd` |
-| 647 | epoll_wake_unregister | block | - | GAP | `03e0f72f6fbe` |
-| 671 | epoll_dump_for_file | block | - | GAP | `31bc477ea6ee` |
-| 674 | epoll_dump_for_file | block | ptr-ops | GAP | `1737d456e336` |
-| 675 | epoll_dump_for_file | block | - | GAP | `32d442db9779` |
-| 686 | epoll_dump_for_file | block | - | GAP | `c8fee415cf04` |
-| 697 | epoll_dump_for_file | block | - | GAP | `ce9221337346` |
-| 701 | epoll_dump_for_file | block | ptr-ops | GAP | `761f363e24ef` |
-| 702 | epoll_dump_for_file | block | - | GAP | `e5042be2217b` |
-| 766 | epoll_interest_snapshot | block | - | GAP | `541972c6b567` |
-| 769 | epoll_interest_snapshot | block | ptr-ops | GAP | `f3ac8aeb1aa1` |
-| 770 | epoll_interest_snapshot | block | - | GAP | `df99c6832ba9` |
-| 779 | epoll_interest_snapshot | block | - | GAP | `02855d06d13f` |
-| 792 | epoll_interest_snapshot | block | - | GAP | `73e1bc4dcc5d` |
-| 796 | epoll_interest_snapshot | block | ptr-ops | GAP | `16349a4dedc1` |
-| 797 | epoll_interest_snapshot | block | - | GAP | `81968797dc74` |
-| 847 | epoll_file_close | block | - | GAP | `fc94e210acda` |
-| 852 | epoll_file_close | block | ptr-ops | GAP | `b4cc44461d12` |
-| 890 | epoll_file_close | block | - | GAP | `a07d4da5db31` |
-| 893 | epoll_file_close | block | - | GAP | `d8f80fe16595` |
-| 898 | epoll_file_close | block | ptr-ops | GAP | `2f9b6fa4f110` |
-| 900 | epoll_file_close | block | - | GAP | `e65b2fed6340` |
-| 914 | epoll_file_close | block | - | GAP | `088fb06109e1` |
-| 924 | epoll_file_close | block | - | GAP | `40e8cd76bdae` |
-| 947 | epoll_has_ready_events | block | - | GAP | `ebc419df4622` |
-| 950 | epoll_has_ready_events | block | ptr-ops | GAP | `8db8cd6e6c31` |
-| 952 | epoll_has_ready_events | block | - | GAP | `a834e08c41bb` |
-| 1027 | epoll_file_poll | block | - | GAP | `2d69afb4c878` |
-| 1028 | epoll_file_poll | block | ptr-ops | GAP | `6b33fd11ad28` |
-| 1059 | oh67_fd_ready | block | - | GAP | `43cd6858d30e` |
-| 1061 | oh67_fd_ready | block | - | GAP | `f7071a32eb25` |
-| 1064 | oh67_fd_ready | block | ptr-ops | GAP | `4563351c462b` |
-| 1071 | oh67_fd_ready | block | - | GAP | `f6e0cce690af` |
-| 1074 | oh67_fd_ready | block | ptr-ops | GAP | `57906d3b621c` |
-| 1165 | sys_poll | block | - | GAP | `26c2ad6d821d` |
-| 1218 | sys_poll | block | ptr-ops | GAP | `332d7658e575` |
-| 1540 | poll_sleep_slice | block | - | GAP | `235ea3f5fe0a` |
-| 1578 | poll_sleep_slice | block | - | GAP | `fe316178ec64` |
-| 1593 | poll_sleep_slice | block | - | GAP | `d6f66d2675d0` |
-| 1769 | poll_event_wait_round | block | - | GAP | `9b849f965908` |
-| 1786 | poll_event_wait_round | block | - | GAP | `a7571a34e19c` |
-| 1799 | poll_event_wait_round | block | - | GAP | `15a1be490d67` |
-| 1822 | poll_event_wait_round | block | - | GAP | `93ec362a197f` |
-| 1832 | poll_event_wait_round | block | - | GAP | `e9317348a50d` |
-| 1849 | poll_event_wait_round | block | - | GAP | `7991b008d5cd` |
-| 1863 | poll_event_wait_round | block | - | GAP | `ccd2051935ef` |
-| 1882 | poll_event_wait_round | block | - | GAP | `0ca456e45803` |
-| 1915 | install | block | - | GAP | `e330609f7b4c` |
-| 1916 | install | block | - | GAP | `2386ea51a5b9` |
-| 1929 | defer_restore | block | - | GAP | `26dc8e9c5992` |
-| 1944 | drop | block | - | GAP | `6a87f5cff6fd` |
-| 1988 | sys_ppoll | block | - | GAP | `3ba5c8db178d` |
-| 2030 | sys_ppoll | block | - | GAP | `3f2cd56f8880` |
-| 2081 | sys_pselect6 | block | - | GAP | `a45a37980c65` |
-| 2085 | sys_pselect6 | block | - | GAP | `ad5af35cbaab` |
-| 2096 | sys_pselect6 | block | - | GAP | `ed2e82129942` |
-| 2118 | sys_pselect6 | block | - | GAP | `43bfe4d9946d` |
-| 2179 | sys_select | block | ptr-ops | GAP | `c538d4fd2a9e` |
-| 2250 | pselect6_common | block | ptr-ops | GAP | `b03e67412015` |
-| 2266 | pselect6_common | block | ptr-ops | GAP | `6d0977f71a8e` |
-| 2280 | pselect6_common | block | ptr-ops | GAP | `a9d1c7a80450` |
-| 2371 | pselect6_common | block | ptr-ops | GAP | `79bc5460e7d3` |
-| 2401 | pselect6_common | block | ptr-ops | GAP | `2fd8cf293f84` |
-| 2434 | pselect6_common | block | ptr-ops | GAP | `fc91d2918503` |
-| 2508 | sys_epoll_create | block | ptr-ops | GAP | `335d348ff3db` |
-| 2522 | sys_epoll_create | block | ptr-ops | GAP | `dd36c1d47e5e` |
-| 2571 | epoll_watches_epoll | block | - | GAP | `8e7c6b00b832` |
-| 2590 | epoll_watches_epoll | block | - | GAP | `e8f2c9022c0e` |
-| 2593 | epoll_watches_epoll | block | ptr-ops | GAP | `c90fb24bcf86` |
-| 2594 | epoll_watches_epoll | block | - | GAP | `cb9c3b55550b` |
-| 2614 | epoll_watches_epoll | block | - | GAP | `2ab5952101bf` |
-| 2636 | epoll_chain_depth | block | - | GAP | `a029628a4941` |
-| 2650 | epoll_chain_depth | block | - | GAP | `adf5f0956c0f` |
-| 2653 | epoll_chain_depth | block | ptr-ops | GAP | `c11b39d90dac` |
-| 2654 | epoll_chain_depth | block | - | GAP | `ea7a177a5bfa` |
-| 2675 | epoll_chain_depth | block | - | GAP | `7819b5a26c42` |
-| 2719 | sys_epoll_ctl | block | ptr-ops | GAP | `d6723527b030` |
-| 2812 | sys_epoll_ctl | block | - | GAP | `064f369273e5` |
-| 2817 | sys_epoll_ctl | block | - | GAP | `7536e3d89040` |
-| 2852 | sys_epoll_ctl | block | - | GAP | `b9eb51f9bf0f` |
-| 2867 | sys_epoll_ctl | block | - | GAP | `daa483f59424` |
-| 2888 | sys_epoll_ctl | block | ptr-ops | GAP | `922fc54b7b31` |
-| 2926 | sys_epoll_ctl | block | - | GAP | `c5403e22cc9e` |
-| 2931 | sys_epoll_ctl | block | ptr-ops | GAP | `1befb3f58dd8` |
-| 2936 | sys_epoll_ctl | block | - | GAP | `84ee69c9304d` |
-| 2943 | sys_epoll_ctl | block | - | GAP | `81190ae15d21` |
-| 2949 | sys_epoll_ctl | block | - | GAP | `39d3801f63f0` |
-| 2994 | sys_epoll_ctl | block | - | GAP | `13c5cb27a1c8` |
-| 3032 | sys_epoll_ctl | block | - | GAP | `cb3d0fec3769` |
-| 3034 | sys_epoll_ctl | block | - | GAP | `dda267ddc94e` |
-| 3037 | sys_epoll_ctl | block | ptr-ops | GAP | `1e5fe4e4be4d` |
-| 3040 | sys_epoll_ctl | block | - | GAP | `56d90ccca067` |
-| 3090 | sys_epoll_ctl | block | - | GAP | `d6938bdaf3fe` |
-| 3099 | sys_epoll_ctl | block | ptr-ops | GAP | `d22ccc8327a7` |
-| 3113 | sys_epoll_ctl | block | - | GAP | `5eb2763044ec` |
-| 3117 | sys_epoll_ctl | block | ptr-ops | GAP | `e056cd377ab5` |
-| 3118 | sys_epoll_ctl | block | - | GAP | `26ff372ebdbf` |
-| 3189 | param_stall_dump | block | - | GAP | `28ba2e0e75bc` |
-| 3206 | param_stall_dump | block | - | GAP | `b4defc119ed6` |
-| 3232 | param_stall_dump | block | - | GAP | `60418f415e54` |
-| 3254 | param_stall_dump | block | - | GAP | `f3b1aab3d6b1` |
-| 3276 | param_stall_dump | block | - | GAP | `532d25eb414d` |
-| 3312 | param_stall_dump | block | - | GAP | `bb02fae98f1f` |
-| 3381 | param_stall_dump | block | ptr-ops | GAP | `9b54563316aa` |
-| 3412 | param_stall_dump | block | - | GAP | `b35e22d55c5d` |
-| 3460 | param_sender_dump | block | - | GAP | `8e62fbb3fe29` |
-| 3465 | param_sender_dump | block | - | GAP | `7b82825e5cda` |
-| 3478 | param_sender_dump | block | ptr-ops,no-preempt | GAP | `0c05eb02e69b` |
-| 3556 | pid1_epoll_interest_dump | block | - | GAP | `49fce829a61d` |
-| 3561 | pid1_epoll_interest_dump | block | - | GAP | `06751d337a10` |
-| 3582 | pid1_epoll_interest_dump | block | - | GAP | `ad7fe1de4fd9` |
-| 3588 | pid1_epoll_interest_dump | block | - | GAP | `eaf37044e849` |
-| 3596 | pid1_epoll_interest_dump | block | - | GAP | `ec775e287786` |
-| 3599 | pid1_epoll_interest_dump | block | - | GAP | `ebc33527b769` |
-| 3613 | pid1_epoll_interest_dump | block | - | GAP | `dc25e69644f0` |
-| 3616 | pid1_epoll_interest_dump | block | ptr-ops | GAP | `b6ada0cfd44d` |
-| 3617 | pid1_epoll_interest_dump | block | - | GAP | `998b39792dcb` |
-| 3686 | pid1_epoll_interest_dump | block | - | GAP | `c2092e5fe319` |
-| 3687 | pid1_epoll_interest_dump | block | - | GAP | `cc779a1e7347` |
-| 3774 | spinwatch_dump_interest | block | - | GAP | `b1a6156100e8` |
-| 3807 | spinwatch_dump_interest | block | - | GAP | `8f82b69af9f6` |
-| 3812 | spinwatch_dump_interest | block | ptr-ops | GAP | `9c3b99752e5d` |
-| 3814 | spinwatch_dump_interest | block | - | GAP | `bb2da94e7854` |
-| 3898 | sys_epoll_wait_inner | block | - | GAP | `e87676b4397b` |
-| 3903 | sys_epoll_wait_inner | block | - | GAP | `13817e13cd2d` |
-| 3983 | sys_epoll_wait_inner | block | - | GAP | `a8492bfa3636` |
-| 3985 | sys_epoll_wait_inner | block | - | GAP | `f5d410539030` |
-| 3988 | sys_epoll_wait_inner | block | ptr-ops | GAP | `ed70a28b02ee` |
-| 4098 | sys_epoll_wait_inner | block | - | GAP | `53575dc9cb4f` |
-| 4221 | sys_epoll_wait_inner | block | - | GAP | `e885d9e24e73` |
-| 4252 | sys_epoll_wait_inner | block | - | GAP | `62ff6c70371c` |
-| 4294 | sys_epoll_wait_inner | block | - | GAP | `6598de84ddc2` |
-| 4322 | sys_epoll_wait_inner | block | ptr-ops | GAP | `ffcf659b669b` |
-| 4366 | sys_epoll_wait_inner | block | - | GAP | `f79890742d72` |
-| 4404 | sys_epoll_wait_inner | block | - | GAP | `c16278a4766d` |
-| 4408 | sys_epoll_wait_inner | block | ptr-ops | GAP | `af11fc68629a` |
-| 4409 | sys_epoll_wait_inner | block | - | GAP | `14bee80269ef` |
-| 4513 | sys_epoll_wait_inner | block | - | GAP | `b511eac54027` |
-| 4524 | sys_epoll_wait_inner | block | - | GAP | `f0a3945a8788` |
-| 4553 | sys_epoll_wait_inner | block | - | GAP | `8a2a4b9fe25a` |
-| 4568 | sys_epoll_wait_inner | block | - | GAP | `01bdee811617` |
-| 4629 | sys_epoll_pwait | block | - | GAP | `fd25b2444a2e` |
-| 4640 | sys_epoll_pwait | block | - | GAP | `7c9f161f4c5d` |
-| 4641 | sys_epoll_pwait | block | - | GAP | `671793d4f29b` |
-| 4643 | sys_epoll_pwait | block | - | GAP | `00e33efd4904` |
-| 4689 | block_until | block | - | GAP | `37fc2a953484` |
-| 4695 | block_until | block | - | GAP | `b4a035fd2569` |
-| 4713 | eventfd_read | block | - | GAP | `beb43ba8cfb4` |
-| 4718 | eventfd_read | block | ptr-ops | GAP | `43c1a6f122e6` |
-| 4780 | eventfd_write | block | - | GAP | `11fb96bd5c43` |
-| 4785 | eventfd_write | block | ptr-ops | GAP | `9773bdb66811` |
-| 4841 | eventfd_poll | block | - | GAP | `c0caaa0fcb86` |
-| 4846 | eventfd_poll | block | ptr-ops | GAP | `b6100cf67f80` |
-| 4867 | eventfd_close | block | - | GAP | `c55d2c798e42` |
-| 4869 | eventfd_close | block | ptr-ops | GAP | `ed6d082b615e` |
-| 4872 | eventfd_close | block | - | GAP | `3b85ecaff10c` |
-| 4923 | timerfd_read | block | - | GAP | `12c62e15066b` |
-| 4928 | timerfd_read | block | ptr-ops | GAP | `1949fa0d90df` |
-| 4945 | timerfd_read | block | - | GAP | `675c60006826` |
-| 4951 | timerfd_read | block | - | GAP | `04ca51ecaaa4` |
-| 4976 | timerfd_close | block | - | GAP | `bd5c0058f2b1` |
-| 4981 | timerfd_close | block | ptr-ops | GAP | `2a90f809fe21` |
-| 4999 | timerfd_close | block | - | GAP | `e0ee2a4ab86c` |
-| 5001 | timerfd_close | block | ptr-ops | GAP | `14a457ff93b2` |
-| 5004 | timerfd_close | block | - | GAP | `cfb3e3312815` |
-| 5014 | timerfd_poll | block | - | GAP | `b18dce7b04b0` |
-| 5019 | timerfd_poll | block | ptr-ops | GAP | `68d8e9a97db6` |
-| 5060 | timerfd_put_olds | block | ptr-ops | GAP | `f773930197b1` |
-| 5111 | timerfd_poll_wait | block | - | GAP | `695d044d6de2` |
-| 5116 | timerfd_poll_wait | block | ptr-ops | GAP | `79c9709ca9dd` |
-| 5125 | timerfd_poll_unwait | block | - | GAP | `51df8eca4e6e` |
-| 5126 | timerfd_poll_unwait | block | ptr-ops | GAP | `79073113bc74` |
-| 5143 | eventfd_poll_wait | block | - | GAP | `baeaf61a4eea` |
-| 5148 | eventfd_poll_wait | block | ptr-ops | GAP | `f6beaceab7ff` |
-| 5157 | eventfd_poll_unwait | block | - | GAP | `6d355275f998` |
-| 5158 | eventfd_poll_unwait | block | ptr-ops | GAP | `4e575ceeb958` |
-| 5169 | signalfd_poll_wait | block | - | GAP | `2c11212dcee9` |
-| 5174 | signalfd_poll_wait | block | ptr-ops | GAP | `58f906773455` |
-| 5183 | signalfd_poll_unwait | block | - | GAP | `18c7194c8bde` |
-| 5184 | signalfd_poll_unwait | block | ptr-ops | GAP | `e1daa14fbe0d` |
-| 5227 | <module> | unsafe-impl | - | GAP | `311ff144aae1` |
-| 5243 | signalfd_notify_task | block | - | GAP | `aa4508e43c53` |
-| 5259 | signalfd_notify_task | block | - | GAP | `fd134f558c4a` |
-| 5292 | signalfd_read | block | - | GAP | `a58900121303` |
-| 5298 | signalfd_read | block | ptr-ops | GAP | `5f153f8b6939` |
-| 5308 | signalfd_read | block | - | GAP | `80833ba9ca59` |
-| 5333 | signalfd_read | block | - | GAP | `99816261f69d` |
-| 5358 | signalfd_read | block | - | GAP | `e4f7b5cb288c` |
-| 5362 | signalfd_read | block | - | GAP | `8f192025e119` |
-| 5368 | signalfd_read | block | - | GAP | `5c0fafd59ea8` |
-| 5386 | signalfd_poll | block | - | GAP | `346ca3375bff` |
-| 5391 | signalfd_poll | block | ptr-ops | GAP | `d04309086bab` |
-| 5398 | signalfd_poll | block | - | GAP | `61efbbdbce72` |
-| 5412 | signalfd_close | block | - | GAP | `8f0e46c66c7b` |
-| 5414 | signalfd_close | block | ptr-ops | GAP | `50c4958b51a2` |
-| 5419 | signalfd_close | block | - | GAP | `600fc728a8b5` |
-| 5459 | sys_signalfd4_impl | block | - | GAP | `d0e0544ad7bd` |
-| 5484 | sys_signalfd4_impl | block | - | GAP | `e7210c641bf0` |
-| 5489 | sys_signalfd4_impl | block | ptr-ops | GAP | `9dbc8d168172` |
-| 5524 | sys_signalfd4_impl | block | ptr-ops | GAP | `e1124ebb9449` |
-| 5532 | sys_signalfd4_impl | block | ptr-ops | GAP | `97edddaf32cc` |
-| 5552 | sys_signalfd4_impl | block | ptr-ops | GAP | `8b4c6f21ee8a` |
-| 5610 | sys_eventfd2 | block | ptr-ops | GAP | `274f300c2aa9` |
-| 5629 | sys_eventfd2 | block | ptr-ops | GAP | `7dc00effaffb` |
-| 5710 | read_inotify_path | block | - | GAP | `2338d12fee20` |
-| 5836 | sys_timerfd_create_inner | block | ptr-ops | GAP | `8d2e50cd1213` |
-| 5844 | sys_timerfd_create_inner | block | ptr-ops | GAP | `da6d579fd452` |
-| 5861 | sys_timerfd_create_inner | block | ptr-ops | GAP | `c5238fa127f1` |
-| 5923 | sys_timerfd_settime | block | - | GAP | `71eb207ff0d5` |
-| 5928 | sys_timerfd_settime | block | ptr-ops | GAP | `bef1c81c0a73` |
-| 5936 | sys_timerfd_settime | block | ptr-ops | GAP | `b693a58e0d99` |
-| 6093 | timerfd_expire_notify | block | ptr-ops | GAP | `ee938120c487` |
-| 6147 | sys_timerfd_gettime | block | - | GAP | `64c5c0453740` |
-| 6152 | sys_timerfd_gettime | block | ptr-ops | GAP | `57dbb4269b8a` |
-| 6207 | sys_getrandom | block | ptr-ops | GAP | `c52e0551b098` |
-| 6430 | epoll_purge_closed_fd | block | - | GAP | `ff846430b21e` |
-| 6449 | epoll_purge_closed_fd | block | - | GAP | `b27c3843e9a9` |
-| 6463 | epoll_purge_closed_fd | block | - | GAP | `9d99ec3469a5` |
-| 6477 | epoll_purge_closed_fd | block | - | GAP | `d90398aa3e0a` |
-| 6479 | epoll_purge_closed_fd | block | - | GAP | `0eefc74d9e0a` |
-| 6482 | epoll_purge_closed_fd | block | ptr-ops | GAP | `9194d5339d5a` |
-| 6500 | epoll_purge_closed_fd | block | - | GAP | `9021348ce8a7` |
-| 6513 | epoll_purge_closed_fd | block | - | GAP | `7b6a7139d2da` |
-| 6589 | timerfd_wheel_audit | block | ptr-ops | GAP | `39d15485e755` |
-
-### kernel/src/syscall/network.rs (94)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 623 | <module> | unsafe-fn | ptr-ops | GAP | `f993e7ad8227` |
-| 794 | <module> | unsafe-fn | ptr-ops | GAP | `509a2859fd88` |
-| 914 | sys_accept_common | block | - | GAP | `025816483ce1` |
-| 1021 | sys_accept_common | block | - | GAP | `bc3d52d9421e` |
-| 1368 | sys_sendto | block | ptr-ops | GAP | `cc2e834e369d` |
-| 1419 | sys_sendto | block | ptr-ops | GAP | `790381074868` |
-| 1453 | sys_sendto | block | ptr-ops | GAP | `4090340cfa59` |
-| 1524 | sys_sendto | block | ptr-ops | GAP | `d4457fdcc66b` |
-| 1620 | sys_getsockname | block | - | GAP | `1eaaa0ef0945` |
-| 1647 | sys_getsockname | block | - | GAP | `78c11b649541` |
-| 1670 | sys_getsockname | block | - | GAP | `4d5a12e58fd6` |
-| 1702 | sys_getsockname | block | - | GAP | `834fdb695bfc` |
-| 1752 | sys_getsockname | block | - | GAP | `92c2216ca410` |
-| 1798 | sys_getpeername | block | - | GAP | `1e41911e364f` |
-| 1829 | sys_getpeername | block | - | GAP | `5b1310f0dd93` |
-| 1952 | sys_setsockopt | block | ptr-ops | GAP | `956178448455` |
-| 1969 | sys_setsockopt | block | ptr-ops | GAP | `fb2d52b46bf3` |
-| 2034 | sys_setsockopt | block | ptr-ops | GAP | `9aad4353e546` |
-| 2103 | sys_setsockopt | block | ptr-ops | GAP | `a7dfe9bc3453` |
-| 2168 | sys_setsockopt | block | ptr-ops | GAP | `dd473f6a9b27` |
-| 2271 | sys_setsockopt | block | ptr-ops | GAP | `2c04c6e21a76` |
-| 2363 | sys_setsockopt | block | ptr-ops | GAP | `6571df5db1e4` |
-| 2397 | sys_setsockopt | block | ptr-ops | GAP | `d52157bfd590` |
-| 2518 | sys_getsockopt | block | - | GAP | `f1ad7cc05313` |
-| 2559 | sys_getsockopt | block | ptr-ops | GAP | `82a74c8ad955` |
-| 2626 | sys_getsockopt | block | - | GAP | `6fa6bd11c1ba` |
-| 2634 | sys_getsockopt | block | ptr-ops | GAP | `3e7ee5d6595a` |
-| 2653 | sys_getsockopt | block | ptr-ops | GAP | `d1eebafe7e70` |
-| 2672 | sys_getsockopt | block | - | GAP | `3744ce0fe3b6` |
-| 2692 | sys_getsockopt | block | - | GAP | `8d6990660980` |
-| 2720 | sys_getsockopt | block | - | GAP | `6be330b020a7` |
-| 2734 | sys_getsockopt | unsafe-fn | ptr-ops | GAP | `8e3cf7c2a383` |
-| 2747 | sys_getsockopt | block | ptr-ops | GAP | `13a61c1ba6fb` |
-| 3051 | sys_sendmsg | block | ptr-ops | GAP | `2c0950dea635` |
-| 3055 | sys_sendmsg | block | ptr-ops | GAP | `07d580da6de2` |
-| 3058 | sys_sendmsg | block | - | GAP | `e0652663c90e` |
-| 3059 | sys_sendmsg | block | - | GAP | `64965e3e33bc` |
-| 3080 | sys_sendmsg | block | - | GAP | `aefe2b494e5a` |
-| 3081 | sys_sendmsg | block | - | GAP | `b1793ae5f617` |
-| 3107 | sys_sendmsg | block | ptr-ops | GAP | `ce8da0f346be` |
-| 3172 | sys_sendmsg | block | ptr-ops | GAP | `faf9d8c85033` |
-| 3368 | sys_recvmsg | block | ptr-ops | GAP | `e3846a64655c` |
-| 3376 | sys_recvmsg | block | ptr-ops | GAP | `192e53a240a3` |
-| 3392 | sys_recvmsg | block | ptr-ops | GAP | `c4096e27c485` |
-| 3393 | sys_recvmsg | block | - | GAP | `d17cc8e39c8b` |
-| 3394 | sys_recvmsg | block | - | GAP | `bf9765777cd8` |
-| 3428 | sys_recvmsg | block | - | GAP | `9c241e0ece09` |
-| 3429 | sys_recvmsg | block | - | GAP | `8b59c9895f65` |
-| 3495 | sys_recvmsg | block | ptr-ops | GAP | `0abfc73c2bbd` |
-| 3559 | sys_recvmsg | block | - | GAP | `2f9e3a084875` |
-| 3583 | sys_recvmsg | block | - | GAP | `16b3d88fa8bb` |
-| 3606 | sys_recvmsg | block | ptr-ops | GAP | `f4f080b34476` |
-| 3672 | sys_recvmsg | block | ptr-ops | GAP | `dcf3ce2aad64` |
-| 3701 | sys_recvmsg | block | - | GAP | `7a73b8cc6ffe` |
-| 3719 | sys_recvmsg | block | - | GAP | `4f3487589169` |
-| 3752 | sys_recvmsg | block | ptr-ops | GAP | `5259345b523e` |
-| 3770 | sys_recvmsg | block | - | GAP | `f7551c07b5ff` |
-| 3781 | sys_recvmsg | block | - | GAP | `9dd2ff11f617` |
-| 3854 | sys_recvmsg | block | ptr-ops | GAP | `6819d75e4164` |
-| 3884 | sys_recvmsg | block | - | GAP | `0d631ee3e5b1` |
-| 3891 | sys_recvmsg | block | - | GAP | `a718f2728fcd` |
-| 3903 | sys_recvmsg | block | ptr-ops | GAP | `062bf57385fa` |
-| 3984 | sys_socketpair | block | ptr-ops | GAP | `33b9369c85e1` |
-| 4034 | sys_sendmmsg | block | - | GAP | `eb6c17554768` |
-| 4050 | sys_sendmmsg | block | ptr-ops | GAP | `bd157a3df04c` |
-| 4072 | sys_sendmmsg | block | - | GAP | `efccc6c11224` |
-| 4076 | sys_sendmmsg | block | ptr-ops | GAP | `ee434269294d` |
-| 4080 | sys_sendmmsg | block | - | GAP | `a83fce3e1bcd` |
-| 4081 | sys_sendmmsg | block | - | GAP | `9fb1ab3d1826` |
-| 4106 | sys_sendmmsg | block | - | GAP | `596dd7f2d953` |
-| 4107 | sys_sendmmsg | block | - | GAP | `715ca202a27b` |
-| 4130 | sys_sendmmsg | block | ptr-ops | GAP | `9562b01741ec` |
-| 4209 | sys_sendmmsg | block | ptr-ops | GAP | `f13cdd8a1d42` |
-| 4255 | sys_recvmmsg | block | - | GAP | `247443aa0158` |
-| 4271 | sys_recvmmsg | block | ptr-ops | GAP | `125d71b228f9` |
-| 4294 | sys_recvmmsg | block | ptr-ops | GAP | `0f24882e4d67` |
-| 4317 | sys_recvmmsg | block | - | GAP | `f5fbeef0b27f` |
-| 4319 | sys_recvmmsg | block | - | GAP | `8fcd37f6d2f9` |
-| 4320 | sys_recvmmsg | block | - | GAP | `fcd5b8415cff` |
-| 4347 | sys_recvmmsg | block | - | GAP | `d1f61adccc97` |
-| 4348 | sys_recvmmsg | block | - | GAP | `ba5a0cf34ae8` |
-| 4397 | sys_recvmmsg | block | ptr-ops | GAP | `f99d0e0cfd49` |
-| 4415 | sys_recvmmsg | block | ptr-ops | GAP | `c8f0efb9db32` |
-| 4571 | sys_recvfrom | block | - | GAP | `2407b6c07d12` |
-| 4588 | sys_recvfrom | block | ptr-ops | GAP | `bac536f6d0cd` |
-| 4605 | sys_recvfrom | block | - | GAP | `0972ab399047` |
-| 4676 | sys_recvfrom | block | ptr-ops | GAP | `50837f9fd9f6` |
-| 4696 | sys_recvfrom | block | - | GAP | `f3fa2ef76bf0` |
-| 4725 | sys_recvfrom | block | ptr-ops | GAP | `9427679ec053` |
-| 4739 | sys_recvfrom | block | - | GAP | `17f05e770ac4` |
-| 4749 | sys_recvfrom | block | - | GAP | `32e3b0bd0618` |
-| 4828 | sys_recvfrom | block | ptr-ops | GAP | `b4fb859c7625` |
-| 4858 | sys_recvfrom | block | - | GAP | `52651bcbfe08` |
-| 4864 | sys_recvfrom | block | ptr-ops | GAP | `f817f00d150d` |
-
-### kernel/src/syscall/process.rs (161)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 149 | sys_clone | block | - | GAP | `44d947c3a061` |
-| 161 | sys_clone | block | ptr-ops | GAP | `23ec31bfc8cf` |
-| 162 | sys_clone | block | ptr-ops | GAP | `56054337e605` |
-| 177 | sys_clone | block | - | GAP | `10f551fac503` |
-| 277 | sys_clone | block | - | GAP | `1e644420aaac` |
-| 327 | sys_clone | block | - | GAP | `139a5a3af825` |
-| 446 | sys_clone | block | - | GAP | `ece232bbffa0` |
-| 469 | sys_clone | block | - | GAP | `210732c88c07` |
-| 650 | resolve_exec_file | block | - | GAP | `9cce1f3cb0f0` |
-| 847 | do_execve | block | - | GAP | `54d8851fd62a` |
-| 981 | do_execve | block | - | GAP | `3f2769975bdc` |
-| 1099 | do_execve | block | - | GAP | `302d972c912b` |
-| 1206 | do_execve | block | - | GAP | `3da6fb1f6845` |
-| 1223 | do_execve | block | - | GAP | `599634f2b3b5` |
-| 1261 | do_execve | block | - | GAP | `1adb49c11e26` |
-| 1301 | do_execve | block | - | GAP | `f43d4d86fd62` |
-| 1413 | sys_execve | block | - | GAP | `e2dda82e96eb` |
-| 1495 | sys_exit_group | block | - | GAP | `d95eb936bf54` |
-| 1618 | sys_wait4 | block | ptr-ops | GAP | `eb347807c7d2` |
-| 1697 | sys_wait4 | block | ptr-ops | GAP | `0a9ed73b3601` |
-| 1800 | sys_waitid | block | - | GAP | `c6afc044739d` |
-| 1908 | sys_getpid | block | - | GAP | `126a2cc8e4c7` |
-| 1943 | sys_getppid | block | - | GAP | `b5628fdd2490` |
-| 2078 | sys_kill | block | - | GAP | `a458760ebbc0` |
-| 2118 | sys_set_tid_address | block | - | GAP | `33b75aa13b45` |
-| 2150 | sys_set_robust_list | block | - | GAP | `247fa0196bb6` |
-| 2237 | sys_uname | block | ptr-ops | GAP | `e740833bc318` |
-| 2296 | sys_setuid | block | - | GAP | `f8aaa892e38b` |
-| 2342 | sys_setgid | block | - | GAP | `069ae6b0e7fc` |
-| 2375 | sys_setreuid | block | - | GAP | `06ed476ca35b` |
-| 2446 | sys_setregid | block | - | GAP | `51ed4235fb37` |
-| 2499 | sys_setresuid | block | - | GAP | `768e2a8c044d` |
-| 2586 | sys_getresuid | block | - | GAP | `2ce14f14ddcb` |
-| 2588 | sys_getresuid | block | - | GAP | `ee71f4987eeb` |
-| 2627 | sys_setresgid | block | - | GAP | `6ec2b650851f` |
-| 2693 | sys_getresgid | block | - | GAP | `68847430d7ac` |
-| 2695 | sys_getresgid | block | - | GAP | `b1e170c4ee75` |
-| 2754 | sys_getgroups | block | ptr-ops | GAP | `05a0528f4cad` |
-| 2789 | sys_setgroups | block | - | GAP | `d191f52608a5` |
-| 2808 | sys_setgroups | block | ptr-ops | GAP | `283906ddb062` |
-| 2842 | sys_setpgid | block | - | GAP | `af2fba5d5450` |
-| 2867 | sys_setpgid | block | - | GAP | `cb732b22039e` |
-| 2876 | sys_setpgid | block | - | GAP | `00cf9561b284` |
-| 2891 | sys_setpgid | block | - | GAP | `010464d317c2` |
-| 2896 | sys_setpgid | block | - | GAP | `110c03c523ba` |
-| 2928 | sys_getpgid | block | - | GAP | `13886099be31` |
-| 2934 | sys_getpgid | block | - | GAP | `e62ea6c3dfd4` |
-| 2939 | sys_getpgid | block | - | GAP | `0ca52132ead8` |
-| 2953 | sys_setsid | block | - | GAP | `777a3b2b6d21` |
-| 2979 | sys_getsid | block | - | GAP | `991b17e24ff5` |
-| 2985 | sys_getsid | block | - | GAP | `8031e0978937` |
-| 2990 | sys_getsid | block | - | GAP | `7c87e87a0708` |
-| 3044 | sys_prlimit64 | block | ptr-ops | GAP | `62f85fb02a14` |
-| 3093 | sys_prlimit64 | block | ptr-ops | GAP | `8aac52d0fa2a` |
-| 3148 | sys_prctl | block | - | GAP | `77cbb4c525be` |
-| 3163 | sys_prctl | block | - | GAP | `7d152fec43b4` |
-| 3173 | sys_prctl | block | - | GAP | `814a79b915b4` |
-| 3182 | sys_prctl | block | - | GAP | `ec75c458c30b` |
-| 3194 | sys_prctl | block | - | GAP | `d87cdbd9dfbd` |
-| 3218 | sys_prctl | block | ptr-ops | GAP | `dcad22d220a8` |
-| 3230 | sys_prctl | block | - | GAP | `dba4a3be2c3e` |
-| 3246 | sys_prctl | block | ptr-ops | GAP | `23d151358cec` |
-| 3273 | sys_prctl | block | - | GAP | `784d9ad1741b` |
-| 3289 | sys_prctl | block | - | GAP | `46cd57f40b74` |
-| 3300 | sys_prctl | block | - | GAP | `66f5db3119f9` |
-| 3320 | sys_prctl | block | - | GAP | `eb6e86d6577f` |
-| 3330 | sys_prctl | block | - | GAP | `fbb5b28ad19b` |
-| 3335 | sys_prctl | block | - | GAP | `1c4cc7e4d5bf` |
-| 3346 | sys_prctl | block | - | GAP | `5db73d875c82` |
-| 3355 | sys_prctl | block | - | GAP | `00daf94df03a` |
-| 3369 | sys_prctl | block | - | GAP | `c7db831498d8` |
-| 3377 | sys_prctl | block | - | GAP | `491f56770f95` |
-| 3400 | sys_prctl | block | - | GAP | `91dff5e0ee0a` |
-| 3434 | sys_prctl | block | - | GAP | `788a36c9e24d` |
-| 3444 | sys_prctl | block | - | GAP | `10e57c6e1074` |
-| 3451 | sys_prctl | block | - | GAP | `6394aca8c8af` |
-| 3459 | sys_prctl | block | - | GAP | `1d243bbdc27a` |
-| 3471 | sys_prctl | block | - | GAP | `66ca089f342f` |
-| 3536 | sys_tgkill | block | - | GAP | `887ecc94f408` |
-| 3541 | sys_tgkill | block | - | GAP | `64df0a0511ed` |
-| 3593 | sys_rt_sigqueueinfo | block | - | GAP | `438067c772ec` |
-| 3598 | sys_rt_sigqueueinfo | block | - | GAP | `ad36c596c6e3` |
-| 3610 | sys_rt_sigqueueinfo | block | ptr-ops | GAP | `e7b805b6d0b3` |
-| 3633 | sys_rt_sigqueueinfo | block | ptr-ops | GAP | `293308e95826` |
-| 3647 | sys_rt_sigqueueinfo | block | - | GAP | `aaa21dcf9867` |
-| 3692 | sys_rt_tgsigqueueinfo | block | ptr-ops | GAP | `e3a8ff27d63f` |
-| 3703 | sys_rt_tgsigqueueinfo | block | - | GAP | `de53c2429b7d` |
-| 3708 | sys_rt_tgsigqueueinfo | block | - | GAP | `174ff49ee4b3` |
-| 3730 | sys_rt_tgsigqueueinfo | block | - | GAP | `48233d9ab525` |
-| 3778 | sys_rt_sigtimedwait | block | - | GAP | `4e2cb20d15bc` |
-| 3794 | sys_rt_sigtimedwait | block | ptr-ops | GAP | `09e99b154528` |
-| 3831 | sys_rt_sigtimedwait | block | - | GAP | `0481b5237086` |
-| 3836 | sys_rt_sigtimedwait | block | - | GAP | `841ac84b2a31` |
-| 3841 | sys_rt_sigtimedwait | block | ptr-ops | GAP | `848895558b69` |
-| 3863 | sys_rt_sigtimedwait | block | - | GAP | `af2640553bd6` |
-| 3909 | sys_rt_sigtimedwait | block | - | GAP | `15068a6f975d` |
-| 3944 | sys_getcpu | block | ptr-ops | GAP | `0bb811beaa24` |
-| 3961 | sys_getcpu | block | ptr-ops | GAP | `545759f9f05c` |
-| 4072 | sys_setfsuid | block | - | GAP | `e48ff4ce6313` |
-| 4122 | sys_setfsgid | block | - | GAP | `ad36b3f9bcab` |
-| 4159 | sys_times | block | - | GAP | `c61b3a286941` |
-| 4172 | sys_times | block | ptr-ops | GAP | `6a1b31662790` |
-| 4202 | sys_sysinfo | block | ptr-ops | GAP | `274673010d90` |
-| 4351 | sys_kcmp | block | - | GAP | `c338b1cf0597` |
-| 4361 | sys_kcmp | block | - | GAP | `ef098460e65a` |
-| 4535 | process_vm_rw | block | ptr-ops | GAP | `6c83e0402926` |
-| 4578 | process_vm_rw | block | - | GAP | `1e3c3907970c` |
-| 4584 | process_vm_rw | block | - | GAP | `6888f5b59220` |
-| 4605 | process_vm_rw_locked | block | - | GAP | `8a7daf42bc57` |
-| 4631 | process_vm_rw_locked | block | - | GAP | `7aa1e137b4ed` |
-| 4638 | process_vm_rw_locked | block | ptr-ops | GAP | `2eb3dbcf5b34` |
-| 4665 | process_vm_rw_locked | block | ptr-ops | GAP | `07847ddde7a5` |
-| 4831 | sys_seccomp | block | ptr-ops | GAP | `412fc68d42f7` |
-| 4836 | sys_seccomp | block | ptr-ops | GAP | `07a1675a28ff` |
-| 4852 | sys_seccomp | block | ptr-ops | GAP | `3cd41c944e9b` |
-| 4890 | sys_seccomp | block | ptr-ops | GAP | `b2c111259672` |
-| 4911 | sys_seccomp | block | ptr-ops | GAP | `fcd82acccf5f` |
-| 5210 | sys_capget | block | ptr-ops | GAP | `fc1252251747` |
-| 5241 | sys_capget | block | ptr-ops | GAP | `1ed8b53f812e` |
-| 5267 | sys_capget | block | - | GAP | `ba3a5150adb6` |
-| 5272 | sys_capget | block | - | GAP | `e60f63636faf` |
-| 5293 | sys_capget | block | ptr-ops | GAP | `76f5bf76f7d1` |
-| 5328 | sys_capset | block | ptr-ops | GAP | `fbaf9f997207` |
-| 5348 | sys_capset | block | ptr-ops | GAP | `9cb136843dd4` |
-| 5362 | sys_capset | block | ptr-ops | GAP | `542fa02af398` |
-| 5381 | sys_capset | block | - | GAP | `3145a6581576` |
-| 5381 | sys_capset | block | - | GAP | `96e50af572f8` |
-| 5398 | sys_capset | block | - | GAP | `0cd1dde1ec6f` |
-| 5420 | sys_capset | block | - | GAP | `be907fb7712c` |
-| 5443 | sys_personality | block | - | GAP | `d090fa6103bf` |
-| 5445 | sys_personality | block | - | GAP | `b541caf90703` |
-| 5762 | sys_getrlimit | block | - | GAP | `e811faa1998a` |
-| 5802 | sys_setrlimit | block | - | GAP | `7976f6081f53` |
-| 5808 | sys_setrlimit | block | - | GAP | `331c82039bbb` |
-| 5885 | sys_getrusage | block | - | GAP | `01876fa19051` |
-| 5916 | sys_getrusage | block | - | GAP | `b9384d2c93ec` |
-| 5923 | sys_getrusage | block | - | GAP | `f333fe4ab58b` |
-| 5930 | sys_getrusage | block | ptr-ops | GAP | `e2ee4640110d` |
-| 5974 | sys_sethostname | block | ptr-ops | GAP | `7f4525a55be0` |
-| 6013 | sys_setdomainname | block | ptr-ops | GAP | `582fff024a32` |
-| 6234 | panic_reboot | block | asm | GAP | `0b388a3dfe54` |
-| 6381 | shutdown_cascade | block | - | GAP | `c12c2d04325d` |
-| 6420 | sbi_legacy_shutdown | block | asm | GAP | `d57585f7aedd` |
-| 6447 | sleep_one_tick | block | - | GAP | `649bfc9e2829` |
-| 6451 | sleep_one_tick | block | - | GAP | `38b56cd09457` |
-| 6500 | sys_unshare | block | - | GAP | `34c60df8245e` |
-| 6725 | sys_quotactl | block | ptr-ops | GAP | `424f14a99406` |
-| 6737 | sys_quotactl | block | - | GAP | `76de38755ee1` |
-| 6793 | sys_riscv_hwprobe | block | - | GAP | `fc3d68bd3969` |
-| 6843 | sys_riscv_flush_icache | block | - | GAP | `ce0d0507f015` |
-| 6847 | sys_riscv_flush_icache | block | - | GAP | `338ae4e28e00` |
-| 6911 | sys_pidfd_send_signal | block | - | GAP | `bca15b0ae0bd` |
-| 6935 | sys_pidfd_send_signal | block | - | GAP | `5c4a66377b04` |
-| 6945 | sys_pidfd_send_signal | block | ptr-ops | GAP | `80ec02b7cc9d` |
-| 6960 | sys_pidfd_send_signal | block | ptr-ops | GAP | `83e3e31c58a3` |
-| 7026 | sys_clone3 | block | ptr-ops | GAP | `cf4f1d238764` |
-| 7075 | sys_clone3 | block | - | GAP | `c40813c72533` |
-| 7139 | sys_clone3 | block | - | GAP | `9db4b7e2c9dc` |
-| 7177 | sys_close_range | block | - | GAP | `bb5c781cee8b` |
-| 7310 | sys_pidfd_getfd | block | - | GAP | `e766324fb0dd` |
-| 7323 | sys_pidfd_getfd | block | - | GAP | `1ff931e681a4` |
-
-### kernel/src/syscall/sched.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 616 | sys_sched_getattr | block | raw-construct,ptr-ops | GAP | `30b07b730520` |
-| 693 | sys_sched_setattr | block | ptr-ops | GAP | `97fb581f1381` |
-
-### kernel/src/syscall/signal.rs (9)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 268 | sys_rt_sigaction | block | raw-construct | GAP | `5b7fbea4c73a` |
-| 350 | sys_rt_sigreturn | block | - | GAP | `65d74bb81040` |
-| 477 | sys_sigpending | block | - | GAP | `47f096e2458e` |
-| 518 | sys_sigaltstack | block | ptr-ops | GAP | `fcce1c1d4b54` |
-| 612 | sys_rt_sigsuspend | block | - | GAP | `8eb809455f8d` |
-| 625 | sys_rt_sigsuspend | block | - | GAP | `d71caf3b58e8` |
-| 691 | sys_pause | block | - | GAP | `b7a08ad94314` |
-| 746 | sys_tkill | block | - | GAP | `a785ff172aef` |
-| 754 | sys_tkill | block | - | GAP | `22a58ae57e92` |
-
-## sync
-
-### kernel/src/sync/futex.rs (254)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 220 | fuxw_push | block | - | GAP | `7c14e050da02` |
-| 232 | fuxw_push | block | - | GAP | `03e7b2120e94` |
-| 256 | fuxw_push | block | - | GAP | `d15f4ecc40f3` |
-| 412 | resolve_futex_phys | block | - | GAP | `616c3806623b` |
-| 417 | resolve_futex_phys | block | - | GAP | `14b5b9bf1d75` |
-| 444 | resolve_futex_phys | block | - | GAP | `b58018bd2f42` |
-| 476 | vma_is_shared | block | - | GAP | `2af988529631` |
-| 515 | new_user | block | - | GAP | `d0c9590b3ebf` |
-| 564 | task_futex_mm_id | block | - | GAP | `f177ea7c7e1f` |
-| 589 | ftx_trace | block | - | GAP | `560f8dd0ad27` |
-| 645 | <module> | unsafe-impl | - | GAP | `2c47284457a1` |
-| 646 | <module> | unsafe-impl | - | GAP | `f4674f9e3e68` |
-| 774 | waiters_of_tgid | block | - | GAP | `21aeb70c3ab5` |
-| 777 | waiters_of_tgid | block | - | GAP | `8b1692a816e9` |
-| 780 | waiters_of_tgid | block | - | GAP | `39333f96035e` |
-| 822 | ffrt_chain_walk | block | - | GAP | `88a967e60a2b` |
-| 825 | ffrt_chain_walk | block | ptr-ops | GAP | `16a577c6ae4d` |
-| 831 | ffrt_chain_walk | block | ptr-ops | GAP | `25a05150919b` |
-| 837 | ffrt_chain_walk | block | ptr-ops | GAP | `da7db602cc62` |
-| 850 | ffrt_chain_walk | block | - | GAP | `b6d42b7300fd` |
-| 856 | ffrt_chain_walk | block | volatile,ptr-ops | GAP | `83cc0a5ebea7` |
-| 1081 | ffrt_mutex_scan | block | - | GAP | `1caffc9bd718` |
-| 1084 | ffrt_mutex_scan | block | ptr-ops | GAP | `fedddee47793` |
-| 1090 | ffrt_mutex_scan | block | ptr-ops | GAP | `5eb06452a041` |
-| 1096 | ffrt_mutex_scan | block | ptr-ops | GAP | `8e94891a2251` |
-| 1109 | ffrt_mutex_scan | block | - | GAP | `1912f7b681d5` |
-| 1115 | ffrt_mutex_scan | block | volatile,ptr-ops | GAP | `a150ad505d92` |
-| 1442 | fuxwatch_retire_page | block | - | GAP | `0039ac42c240` |
-| 1448 | fuxwatch_retire_page | block | - | GAP | `90078b701928` |
-| 1592 | fuxwatch_arm_round | block | - | GAP | `e0007e72cd3f` |
-| 1637 | fuxwatch_arm_round | block | - | GAP | `59c76e1dd48b` |
-| 1669 | fuxwatch_arm_round | block | - | GAP | `844211245c71` |
-| 1809 | fuxwatch_log_write | block | - | GAP | `67afa57baed3` |
-| 1902 | fuxw_owner_park_state | block | - | GAP | `e605f927be10` |
-| 1939 | fuxw_word_shape | block | - | GAP | `a3331327a319` |
-| 1948 | fuxw_word_shape | block | - | GAP | `9d6b8ba13569` |
-| 1954 | fuxw_word_shape | block | volatile,ptr-ops | GAP | `7a53b63dc430` |
-| 2005 | deep_ufw | block | - | GAP | `c977cbe0660c` |
-| 2008 | deep_ufw | block | ptr-ops | GAP | `1584b97f030e` |
-| 2014 | deep_ufw | block | ptr-ops | GAP | `77d285465188` |
-| 2020 | deep_ufw | block | ptr-ops | GAP | `0552ac0acf38` |
-| 2032 | deep_ufw | block | - | GAP | `9587fe93df29` |
-| 2038 | deep_ufw | block | volatile,ptr-ops | GAP | `27a0a89db3b0` |
-| 2078 | fuxwatch_read_word | block | - | GAP | `30997cedbd5f` |
-| 2084 | fuxwatch_read_word | block | volatile,ptr-ops | GAP | `2798009fe685` |
-| 2128 | fuxwatch_read_word_at | block | - | GAP | `2a16bb895734` |
-| 2134 | fuxwatch_read_word_at | block | volatile,ptr-ops | GAP | `e295b5b578a4` |
-| 2159 | rd_word | block | - | GAP | `4d858640d0e6` |
-| 2165 | rd_word | block | volatile,ptr-ops | GAP | `cb95bacf7b35` |
-| 2231 | ffrt_lock_region_scan | block | - | GAP | `6fb67f55f596` |
-| 2280 | ffrt_lock_region_scan | block | - | GAP | `9620da583488` |
-| 2290 | ffrt_lock_region_scan | block | volatile,ptr-ops | GAP | `c8ed3f9d7d11` |
-| 2327 | ffrt_lock_region_scan | block | - | GAP | `2f052e2adf7f` |
-| 2339 | ffrt_lock_region_scan | block | volatile,ptr-ops | GAP | `fafe17c3d79d` |
-| 2488 | oh67_poll_decode | block | - | GAP | `829ce46d8ad0` |
-| 2495 | oh67_poll_decode | block | - | GAP | `2f07df08dc18` |
-| 2501 | oh67_poll_decode | block | volatile,ptr-ops | GAP | `2e7d2a41119d` |
-| 2559 | oh67_m2_decode | block | - | GAP | `eb1fe60d9fc9` |
-| 2569 | oh67_m2_decode | block | - | GAP | `606d26e8dfad` |
-| 2577 | oh67_m2_decode | block | volatile,ptr-ops | GAP | `f5811ca44f65` |
-| 2850 | oh68_latch_owner_task | block | - | GAP | `5d957dc5e48e` |
-| 2910 | oh68_holder_decode_tgid | block | - | GAP | `c478a20af589` |
-| 2941 | oh68_holder_decode_tgid | block | - | GAP | `06f0589db121` |
-| 2993 | oh68_holder_decode_tgid | block | - | GAP | `4183a8b2ac36` |
-| 3190 | oh68_holder_decode_tgid | block | - | GAP | `15c467e45e66` |
-| 3705 | sqwalk_slice | block | - | GAP | `f91d0ee361c1` |
-| 3847 | sqwalk_slice | block | - | GAP | `e37fd256e2b3` |
-| 3861 | sqwalk_slice | block | - | GAP | `c52ad5d7691a` |
-| 3877 | sqwalk_slice | block | - | GAP | `dc20c1b598a3` |
-| 3877 | sqwalk_slice | block | - | GAP | `9a4fe9714f3a` |
-| 4401 | ffrt_mutex_heap_map | block | - | GAP | `5f217a94d259` |
-| 4436 | ffrt_mutex_heap_map | block | - | GAP | `9651dd1ee3cb` |
-| 4548 | ffrt_lock_holder_scan | block | - | GAP | `e0eff1eefc46` |
-| 4556 | ffrt_lock_holder_scan | block | ptr-ops | GAP | `0dfab000dc3d` |
-| 4562 | ffrt_lock_holder_scan | block | ptr-ops | GAP | `5d11f9733eb1` |
-| 4568 | ffrt_lock_holder_scan | block | ptr-ops | GAP | `7459939a0760` |
-| 4584 | ffrt_lock_holder_scan | block | - | GAP | `007e40b1d325` |
-| 4594 | ffrt_lock_holder_scan | block | volatile,ptr-ops | GAP | `12f166afe781` |
-| 4647 | ffrt_lock_holder_scan | block | - | GAP | `4d21a1955cf1` |
-| 4659 | ffrt_lock_holder_scan | block | volatile,ptr-ops | GAP | `16a7d3aaab50` |
-| 4987 | futex_stuck_census | block | - | GAP | `0fbde4c383a8` |
-| 5000 | futex_stuck_census | block | - | GAP | `a5bbfe404643` |
-| 5016 | futex_stuck_census | block | - | GAP | `2aef458432ff` |
-| 5031 | futex_stuck_census | block | - | GAP | `c26a4b39815a` |
-| 5086 | futex_stuck_census | block | - | GAP | `1077f9b2b54f` |
-| 5100 | futex_stuck_census | block | volatile,ptr-ops | GAP | `bd83a1ea898d` |
-| 5127 | futex_stuck_census | block | - | GAP | `29d32050cea6` |
-| 5139 | futex_stuck_census | block | volatile,ptr-ops | GAP | `0f4eeebbc463` |
-| 5175 | futex_stuck_census | block | - | GAP | `fba2863d003c` |
-| 5187 | futex_stuck_census | block | volatile,ptr-ops | GAP | `a807d8c7f61e` |
-| 5262 | futex_stuck_census | block | - | GAP | `9c24b784439f` |
-| 5275 | futex_stuck_census | block | volatile,ptr-ops | GAP | `cbdb9c1552ba` |
-| 5292 | futex_stuck_census | block | - | GAP | `ff49907a0554` |
-| 5305 | futex_stuck_census | block | volatile,ptr-ops | GAP | `426da4e016d4` |
-| 5454 | futex_stuck_census | block | - | GAP | `e21138a04168` |
-| 5466 | futex_stuck_census | block | volatile,ptr-ops | GAP | `37d72966fdfd` |
-| 5620 | futex_stuck_census | block | - | GAP | `7c2bd349cf0b` |
-| 6337 | futex_stuck_census | block | - | GAP | `c02c8149081b` |
-| 6388 | futex_stuck_census | block | - | GAP | `cc56f536591b` |
-| 6586 | pool_full_backoff | block | - | GAP | `b1afacc827e7` |
-| 6599 | pool_full_backoff | block | - | GAP | `74ce7e9ab7eb` |
-| 6604 | pool_full_backoff | block | - | GAP | `4d1f2ccf8f94` |
-| 6610 | pool_full_backoff | block | - | GAP | `f4854e00a1d5` |
-| 6616 | pool_full_backoff | block | - | GAP | `a47191e51a8a` |
-| 6761 | futex_wake_in_mm | block | - | GAP | `e8780b10ec55` |
-| 6887 | futex_wake_in_mm | block | - | GAP | `b22fdf49d473` |
-| 6923 | futex_wake_in_mm | block | - | GAP | `d823ce04f61f` |
-| 6954 | futex_wake_in_mm | block | - | GAP | `0df48abb5baf` |
-| 6980 | futex_wake_in_mm | block | - | GAP | `5db0c30e4b8a` |
-| 7072 | futex_wait_timeout | block | ptr-ops | GAP | `58b06c62003f` |
-| 7155 | futex_wait_timeout | block | - | GAP | `322a90045342` |
-| 7204 | futex_wait_timeout | block | - | GAP | `343cd8bbb052` |
-| 7341 | futex_wait_timeout | block | - | GAP | `a32020678bdf` |
-| 7405 | remove_waiter | block | - | GAP | `9f001452168d` |
-| 7436 | remove_waiter | block | - | GAP | `c1d20382f9c1` |
-| 7494 | futex_cleanup | block | - | GAP | `41298d951c82` |
-| 7554 | futex_cleanup | block | - | GAP | `442a82d70b05` |
-| 7615 | futex_parse_timeout_ns | block | ptr-ops | GAP | `5ccb2601d3ba` |
-| 7717 | futex_requeue | block | ptr-ops | GAP | `96491f4aa6d2` |
-| 7766 | futex_requeue | block | ptr-ops | GAP | `17201419f1f0` |
-| 7848 | futex_requeue | block | - | GAP | `4a3e3a88dfea` |
-| 7883 | futex_requeue | block | ptr-ops | GAP | `ffbe6d85a02a` |
-| 8003 | futex_requeue | block | - | GAP | `445339b6542f` |
-| 8096 | futex_wake_op | block | ptr-ops | GAP | `e8dc8723234c` |
-| 8120 | futex_wake_op | block | ptr-ops | GAP | `c56c09ad650d` |
-| 8152 | dfx_dump_futex_state | block | ptr-ops | GAP | `d0c6f301aadb` |
-| 8184 | dfx_dump_futex_state | block | - | GAP | `95beb01e89cc` |
-| 8252 | do_futex | block | - | GAP | `26c3bd3f5a95` |
-| 8255 | do_futex | block | - | GAP | `85f3141710df` |
-| 8257 | do_futex | block | - | GAP | `9308e546e887` |
-| 8310 | do_futex | block | - | GAP | `cd1fea96cdc3` |
-| 8363 | do_futex | block | - | GAP | `e50886b0c9ec` |
-| 8415 | do_futex | block | - | GAP | `cd3065b2c37c` |
-| 8422 | do_futex | block | - | GAP | `f76035f8d6fd` |
-| 8427 | do_futex | block | - | GAP | `2f74fa902b1f` |
-| 8485 | do_futex | block | - | GAP | `f96033ec93b3` |
-| 8495 | do_futex | block | - | GAP | `d8decb87bd4f` |
-| 8507 | do_futex | block | - | GAP | `059a6ddb3056` |
-| 8516 | do_futex | block | - | GAP | `054cb619923b` |
-| 8610 | do_futex | block | - | GAP | `6a416341ee30` |
-| 8664 | do_futex | block | ptr-ops | GAP | `027d194cad91` |
-| 8734 | do_futex | block | - | GAP | `42dbb8a5cb5c` |
-| 8789 | do_futex | block | - | GAP | `1316711473c1` |
-| 8865 | sys_futex_handler | block | - | GAP | `8ad0603a5129` |
-| 8897 | sys_futex_handler | block | - | GAP | `3a223f733f4e` |
-| 8929 | sys_futex_handler | block | - | GAP | `2c3a2710eb83` |
-| 8950 | sys_futex_handler | block | - | GAP | `e8a97b20d540` |
-| 9093 | sys_futex_handler | block | - | GAP | `a03386a903f1` |
-| 9095 | sys_futex_handler | block | - | GAP | `a6357f8ecf75` |
-| 9284 | sys_futex_handler | block | ptr-ops | GAP | `7804eb29d963` |
-| 9294 | sys_futex_handler | block | ptr-ops | GAP | `50b8d813221c` |
-| 9309 | sys_futex_handler | block | - | GAP | `b667d6859ba8` |
-| 9312 | sys_futex_handler | block | - | GAP | `83767d1d7a4c` |
-| 9469 | sys_futex_handler | block | - | GAP | `ef096bbf3353` |
-| 9538 | sys_futex_handler | block | - | GAP | `59f3b88e9b81` |
-| 9548 | sys_futex_handler | block | ptr-ops | GAP | `185569d0f985` |
-| 9725 | note_task_unlink | block | - | GAP | `dbcc3909efb0` |
-| 9727 | note_task_unlink | block | - | GAP | `e08b868314cb` |
-| 9732 | note_task_unlink | block | - | GAP | `9d181af27333` |
-| 9803 | kill_dump_tgid | block | - | GAP | `bc49c2d0f6b5` |
-| 9823 | kill_dump_tgid | block | - | GAP | `007d58259b3d` |
-| 9827 | kill_dump_tgid | block | - | GAP | `ae74f16cc83c` |
-| 9873 | kill_dump_tgid | block | - | GAP | `da75e02a7bca` |
-| 9908 | kill_dump_tgid | block | - | GAP | `62b620d8948c` |
-| 9911 | kill_dump_tgid | block | - | GAP | `2ea98707c455` |
-| 9955 | <module> | unsafe-fn | ptr-ops | GAP | `ecb8fd9fdcd1` |
-| 10071 | kill_dump_wedge | block | - | GAP | `290e36d541bb` |
-| 10091 | kill_dump_wedge | block | - | GAP | `a0293a33ed50` |
-| 10105 | kill_dump_wedge | block | - | GAP | `0572879e1cd4` |
-| 10168 | kill_dump_wedge | block | ptr-ops | GAP | `e137efa9988d` |
-| 10176 | kill_dump_wedge | block | ptr-ops | GAP | `2a9f57ced545` |
-| 10201 | kill_dump_wedge | block | - | GAP | `f9c94ca500b4` |
-| 10206 | kill_dump_wedge | block | - | GAP | `dba98d1aead0` |
-| 10207 | kill_dump_wedge | block | - | GAP | `b2da854e5659` |
-| 10208 | kill_dump_wedge | block | - | GAP | `bd0e6ad09e75` |
-| 10259 | <module> | unsafe-fn | volatile,ptr-ops,addr-arith | GAP | `e82cc176b686` |
-| 10260 | read_bytes_via_task | block | - | GAP | `d6e2a91e71ca` |
-| 10269 | read_bytes_via_task | block | - | GAP | `71f06a9b233b` |
-| 10281 | read_bytes_via_task | block | volatile,ptr-ops | GAP | `1b00f77368c6` |
-| 10290 | <module> | unsafe-fn | ptr-ops | GAP | `c4d2ddb0678d` |
-| 10295 | read_cstr_via_task | block | ptr-ops | GAP | `b38b51a1a1c0` |
-| 10311 | <module> | unsafe-fn | volatile,ptr-ops,addr-arith | GAP | `70a9a274ca1e` |
-| 10312 | read_u32_via_task | block | - | GAP | `82277a04d0d8` |
-| 10316 | read_u32_via_task | block | - | GAP | `3a4c270f316a` |
-| 10321 | read_u32_via_task | block | volatile,ptr-ops | GAP | `5012bc6db5cf` |
-| 10327 | <module> | unsafe-fn | ptr-ops | GAP | `747c572b5d79` |
-| 10366 | rwfrz_reader_scan | block | - | GAP | `42529c14c2ec` |
-| 10378 | rwfrz_reader_scan | block | - | GAP | `890d50ba1f07` |
-| 10410 | rwfrz_reader_scan | block | - | GAP | `c89d320ff007` |
-| 10411 | rwfrz_reader_scan | block | - | GAP | `3911383b1e0d` |
-| 10445 | rwfrz_reader_scan | block | - | GAP | `8a2d7751ff5f` |
-| 10490 | rwfrz_reader_scan | block | - | GAP | `2f82f23b6ed5` |
-| 10506 | rwfrz_reader_scan | block | - | GAP | `4a9ee9b3eb3f` |
-| 10528 | rwfrz_reader_scan | block | - | GAP | `c89d26931ac4` |
-| 10529 | rwfrz_reader_scan | block | - | GAP | `cf4c855c6551` |
-| 10648 | musl_anchor | block | - | GAP | `8b30a105e0c8` |
-| 10721 | malloc_holder_scan | block | - | GAP | `991310c24711` |
-| 10733 | malloc_holder_scan | block | - | GAP | `763d2b4637bb` |
-| 10756 | malloc_holder_scan | block | - | GAP | `4d57ea1698f5` |
-| 10757 | malloc_holder_scan | block | - | GAP | `fdd9747e1d59` |
-| 10938 | ctd_decode | block | - | GAP | `0294c8eeab75` |
-| 10965 | ctd_decode | block | - | GAP | `737bd8e67d09` |
-| 11057 | ctd_decode | block | - | GAP | `b10168f681b0` |
-| 11074 | ctd_decode | block | - | GAP | `1d2c3419686e` |
-| 11478 | <module> | unsafe-fn | - | GAP | `c96a3e60eab1` |
-| 11479 | apppark_rets_public | block | - | GAP | `2fdf17969334` |
-| 11486 | <module> | unsafe-fn | ptr-ops | GAP | `25d2713c10fe` |
-| 11487 | apppark_rets | block | - | GAP | `ea949a03e0d3` |
-| 11494 | apppark_rets | block | ptr-ops | GAP | `c92f3c64392b` |
-| 11513 | apppark_rets | block | - | GAP | `398901d36079` |
-| 11514 | apppark_rets | block | - | GAP | `f6da28028ecd` |
-| 11612 | <module> | unsafe-fn | ptr-ops | GAP | `16a0232ee45c` |
-| 11619 | rwfz_stack_frames | block | - | GAP | `f698d72c90c6` |
-| 11633 | rwfz_stack_frames | block | - | GAP | `aaabdde5a0c0` |
-| 11640 | rwfz_stack_frames | block | - | GAP | `fa7e09451010` |
-| 11675 | rwfz_stack_frames | block | - | GAP | `6532934bffae` |
-| 11676 | rwfz_stack_frames | block | - | GAP | `8566709a12e9` |
-| 11865 | waiter_clusters | block | - | GAP | `f05617aff08c` |
-| 11867 | waiter_clusters | block | - | GAP | `5301913be702` |
-| 11872 | waiter_clusters | block | - | GAP | `eeae361ba33d` |
-| 11944 | freeze_scan | block | - | GAP | `4e2dc0ac8d94` |
-| 11975 | freeze_scan | block | - | GAP | `96f314ecd9d2` |
-| 12005 | freeze_scan | block | - | GAP | `642ce298d986` |
-| 12012 | freeze_scan | block | - | GAP | `7b963dae1b85` |
-| 12018 | freeze_scan | block | - | GAP | `ca156c526043` |
-| 12025 | freeze_scan | block | - | GAP | `727eb2fe12c9` |
-| 12029 | freeze_scan | block | - | GAP | `31c844fcb7d7` |
-| 12074 | freeze_scan | block | - | GAP | `7b4e5102fc34` |
-| 12213 | freeze_scan | block | - | GAP | `aaf36c8e47ac` |
-| 12303 | freeze_scan | block | - | GAP | `443e53d7a5b7` |
-| 12426 | freeze_scan | block | - | GAP | `fd9d2d1d1224` |
-| 12476 | freeze_scan | block | - | GAP | `1329064a650b` |
-| 12537 | freeze_scan | block | - | GAP | `5142216e0f1b` |
-| 12538 | freeze_scan | block | - | GAP | `461f3c489d2f` |
-| 12539 | freeze_scan | block | - | GAP | `a76c98c431e3` |
-| 12540 | freeze_scan | block | - | GAP | `2f16d9f9ad3a` |
-| 12576 | freeze_scan | block | - | GAP | `1c8d7d51173b` |
-| 12619 | rwfz_neighbor_dump | block | - | GAP | `1f0b7b9d97ce` |
-| 12634 | rwfz_neighbor_dump | block | - | GAP | `c86ea2c93eea` |
-| 12642 | rwfz_neighbor_dump | block | - | GAP | `f0d578238220` |
-| 12669 | rwfz_neighbor_dump | block | - | GAP | `95b2cbed760c` |
-| 12670 | rwfz_neighbor_dump | block | - | GAP | `4266649bbfdc` |
-| 12671 | rwfz_neighbor_dump | block | - | GAP | `3148d97caa70` |
-| 12672 | rwfz_neighbor_dump | block | - | GAP | `85f9fdffe898` |
-| 12703 | rwfz_neighbor_dump | block | - | GAP | `f1cd6f1497e4` |
-| 12708 | rwfz_neighbor_dump | block | - | GAP | `0f493c8036c2` |
-| 12718 | rwfz_neighbor_dump | block | - | GAP | `3f99ecd14844` |
-| 12721 | rwfz_neighbor_dump | block | - | GAP | `25e1a4b75e73` |
-| 12747 | rwfz_neighbor_dump | block | - | GAP | `6972b5408a19` |
-| 12748 | rwfz_neighbor_dump | block | - | GAP | `734030982cf0` |
-| 12759 | rwfz_dump_tgid | block | - | GAP | `022ef7eb7e0f` |
-| 12775 | rwfz_dump_tgid | block | - | GAP | `c83e4107b77b` |
-| 12783 | rwfz_dump_tgid | block | - | GAP | `27a0021535a6` |
-| 12804 | rwfz_dump_tgid | block | - | GAP | `afdc7dc70df4` |
-
-### kernel/src/sync/futex_pi.rs (52)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 119 | <module> | unsafe-fn | - | GAP | `40cd3abb0a56` |
-| 179 | <module> | unsafe-impl | - | GAP | `ce2e6632f17d` |
-| 180 | <module> | unsafe-impl | - | GAP | `b7635f5c0333` |
-| 230 | <module> | unsafe-fn | ptr-ops | GAP | `40961da2358f` |
-| 237 | <module> | unsafe-fn | ptr-ops | GAP | `f904242ed79f` |
-| 256 | pi_waiter_alloc | block | - | GAP | `441dfb5a8426` |
-| 336 | <module> | unsafe-fn | - | GAP | `e7d63a10491a` |
-| 386 | <module> | unsafe-fn | - | GAP | `b3fb2bf48f56` |
-| 457 | <module> | unsafe-fn | - | GAP | `f6584534136b` |
-| 496 | <module> | unsafe-fn | - | GAP | `fa6a7e00f599` |
-| 530 | pi_adjust_owner_boost | block | - | GAP | `60f55a7c904f` |
-| 605 | <module> | unsafe-fn | - | GAP | `d7fef540cec1` |
-| 643 | <module> | unsafe-fn | - | GAP | `936194931e7a` |
-| 701 | <module> | unsafe-fn | - | GAP | `28a23d4be00f` |
-| 765 | <module> | unsafe-fn | ptr-ops | GAP | `a15d6243b698` |
-| 811 | <module> | unsafe-fn | - | GAP | `4204b11e64a2` |
-| 813 | handed_fixup | unsafe-fn | - | GAP | `3f7c1f58cdc9` |
-| 867 | futex_lock_pi | block | - | GAP | `03d5e061ed15` |
-| 870 | futex_lock_pi | block | - | GAP | `7ed219c79733` |
-| 881 | futex_lock_pi | block | - | GAP | `7958fdfbd698` |
-| 899 | futex_lock_pi | block | - | GAP | `fc36826ce283` |
-| 909 | futex_lock_pi | block | - | GAP | `4883c9da5831` |
-| 920 | futex_lock_pi | block | - | GAP | `8f1d8bceeab5` |
-| 936 | futex_lock_pi | block | - | GAP | `d87e2ce66318` |
-| 961 | futex_lock_pi | block | - | GAP | `5c39ce14316a` |
-| 1000 | futex_lock_pi | block | - | GAP | `99d0a649edd6` |
-| 1022 | futex_lock_pi | block | - | GAP | `9e4c29452540` |
-| 1040 | futex_lock_pi | block | - | GAP | `aba3eca11e7e` |
-| 1054 | futex_lock_pi | block | - | GAP | `cb28f39c01b2` |
-| 1072 | futex_trylock_pi | block | - | GAP | `80d23e67cd45` |
-| 1074 | futex_trylock_pi | block | - | GAP | `820f46a3acff` |
-| 1083 | futex_trylock_pi | block | - | GAP | `be18e24fcefd` |
-| 1102 | futex_unlock_pi | block | - | GAP | `af6ae16d314d` |
-| 1104 | futex_unlock_pi | block | - | GAP | `7f21b7d2a6ac` |
-| 1121 | futex_unlock_pi | block | - | GAP | `1fdae08f1f37` |
-| 1127 | futex_unlock_pi | block | - | GAP | `84140b4e441b` |
-| 1148 | futex_unlock_pi | block | - | GAP | `917607b86b4b` |
-| 1164 | futex_unlock_pi | block | - | GAP | `21eb73ad16e6` |
-| 1166 | futex_unlock_pi | block | - | GAP | `dcbc4930ed96` |
-| 1171 | futex_unlock_pi | block | - | GAP | `6e356f6c0a42` |
-| 1180 | futex_unlock_pi | block | - | GAP | `6892e46885c0` |
-| 1200 | futex_unlock_pi | block | - | GAP | `1c903f028bf1` |
-| 1220 | <module> | unsafe-fn | - | GAP | `9c415b37c881` |
-| 1245 | <module> | unsafe-fn | - | GAP | `a3f83361b730` |
-| 1277 | rt_waiter_enter | block | - | GAP | `8676ff378f96` |
-| 1316 | rt_waiter_leave | block | - | GAP | `5e2fc075033e` |
-| 1325 | rt_waiter_leave | block | - | GAP | `f081f693398d` |
-| 1339 | rt_release_handoff | block | - | GAP | `e24256cdd71d` |
-| 1397 | futex_pi_exit_cleanup | block | - | GAP | `0d41cbac5792` |
-| 1407 | futex_pi_exit_cleanup | block | - | GAP | `5939dc5ac44f` |
-| 1412 | futex_pi_exit_cleanup | block | - | GAP | `17c01ec9f4a7` |
-| 1429 | futex_pi_exit_cleanup | block | - | GAP | `5141dffe0691` |
-
-### kernel/src/sync/lockkey.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 132 | <module> | unsafe-impl | - | GAP | `ea23d00f7ead` |
-| 244 | <module> | unsafe-impl | - | GAP | `2cd6304dbf95` |
-| 334 | drop | block | - | GAP | `1e3c1e7f195a` |
-
-### kernel/src/sync/mutex.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 84 | locked_owner_alive_wait | block | - | GAP | `21cacfa8ea97` |
-| 319 | optimistic_probe | block | - | GAP | `e84bbeffe5dc` |
-| 840 | release | block | ptr-ops | GAP | `ef93d6f0ec34` |
-| 922 | release_if_owner | block | ptr-ops | GAP | `bbd1ac7c4da8` |
-
-### kernel/src/sync/percpu.rs (12)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 104 | <module> | unsafe-impl | - | GAP | `3bf4bf26379d` |
-| 140 | with | block | - | GAP | `4cdc21584520` |
-| 141 | with | block | - | GAP | `406bf76bd69c` |
-| 147 | with | block | - | GAP | `a2417aafcb87` |
-| 158 | with | block | - | GAP | `2c3a23876492` |
-| 160 | with | block | - | GAP | `3e618e025faa` |
-| 210 | with_preempt | block | - | GAP | `9e00eb5362be` |
-| 211 | with_preempt | block | - | GAP | `460167a72b03` |
-| 217 | with_preempt | block | - | GAP | `329e68ea4ad7` |
-| 224 | with_preempt | block | - | GAP | `cd02f5bf361c` |
-| 226 | with_preempt | block | - | GAP | `fecea37af2e6` |
-| 282 | drop | block | - | GAP | `b4207277890d` |
-
-### kernel/src/sync/rcu.rs (10)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 111 | <module> | unsafe-fn | - | GAP | `9271ebfe14e8` |
-| 472 | wait_qs_sleepy | block | - | GAP | `0f521622c2cf` |
-| 501 | wait_qs_sleepy | block | volatile | GAP | `6b9088ef041b` |
-| 587 | wait_qs_sleepy | block | - | GAP | `6179fefb1a6e` |
-| 640 | wait_qs_sleepy | block | - | GAP | `5b7d66472be2` |
-| 655 | wait_qs_sleepy | block | - | GAP | `f124c8f9b36f` |
-| 668 | wait_qs_sleepy | block | - | GAP | `4196df9360f6` |
-| 786 | rcu_softirq_handler | block | - | GAP | `94f0ba306239` |
-| 803 | rcu_softirq_handler | block | ptr-ops | GAP | `ce4c3977ca34` |
-| 828 | init | block | - | GAP | `ffed4cd1a025` |
-
-### kernel/src/sync/rwlock.rs (18)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 209 | <module> | unsafe-impl | - | GAP | `ccab5da584b6` |
-| 210 | <module> | unsafe-impl | - | GAP | `998c1a5bb54b` |
-| 338 | <module> | unsafe-fn | - | GAP | `ad96f29ef748` |
-| 351 | <module> | unsafe-impl | - | GAP | `7310651de842` |
-| 358 | deref | block | - | GAP | `217b9224ea17` |
-| 378 | <module> | unsafe-impl | - | GAP | `d720f02f6b23` |
-| 385 | deref | block | - | GAP | `ab46a63775e9` |
-| 393 | deref_mut | block | - | GAP | `34ddd7473963` |
-| 414 | <module> | unsafe-impl | - | GAP | `8d8a06752c4c` |
-| 421 | deref | block | - | GAP | `9d0325c14714` |
-| 443 | <module> | unsafe-impl | - | GAP | `8bb6da5091ff` |
-| 450 | deref | block | - | GAP | `dbf48cec5008` |
-| 458 | deref_mut | block | - | GAP | `7fe35fc839e1` |
-| 479 | <module> | unsafe-impl | - | GAP | `ac4697aba99a` |
-| 486 | deref | block | - | GAP | `c0b14a58a494` |
-| 506 | <module> | unsafe-impl | - | GAP | `1f251ed7a585` |
-| 513 | deref | block | - | GAP | `23a86a52c036` |
-| 521 | deref_mut | block | - | GAP | `16cfcc7a80ce` |
-
-### kernel/src/sync/rwsem.rs (22)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 214 | <module> | unsafe-impl | - | GAP | `fe4ded0dde94` |
-| 215 | <module> | unsafe-impl | - | GAP | `d3fa7f61bf60` |
-| 654 | spin_on_owner | block | - | GAP | `f72c1c4a4f94` |
-| 865 | down_read_slowpath | block | - | GAP | `53c620b60829` |
-| 873 | down_read_slowpath | block | - | GAP | `5805ec7bb4e5` |
-| 892 | down_read_slowpath | block | - | GAP | `84c7bdd6345f` |
-| 900 | down_read_slowpath | block | - | GAP | `6cb13e7fe26e` |
-| 906 | down_read_slowpath | block | - | GAP | `fc04f4623d0c` |
-| 998 | down_write_slowpath | block | - | GAP | `6128a2591430` |
-| 1003 | down_write_slowpath | block | - | GAP | `1b76bb808ca9` |
-| 1029 | down_write_slowpath | block | - | GAP | `72a4c3f745a8` |
-| 1039 | down_write_slowpath | block | - | GAP | `85c8951f9b6b` |
-| 1048 | down_write_slowpath | block | - | GAP | `e235a7eb3948` |
-| 1053 | down_write_slowpath | block | - | GAP | `3c03f58b51f2` |
-| 1105 | owner_pid_on_cpu | block | - | GAP | `e7502d47d037` |
-| 1143 | <module> | unsafe-impl | - | GAP | `59e93aac943e` |
-| 1144 | <module> | unsafe-impl | - | GAP | `e857f496b1d3` |
-| 1230 | <module> | unsafe-impl | - | GAP | `22ceb8566b4b` |
-| 1237 | deref | block | - | GAP | `73ae2b808d25` |
-| 1253 | <module> | unsafe-impl | - | GAP | `890cadf3d5da` |
-| 1260 | deref | block | - | GAP | `ec323be557f4` |
-| 1268 | deref_mut | block | - | GAP | `b6fe1050774b` |
-
-### kernel/src/sync/seqlock.rs (7)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 118 | <module> | unsafe-impl | - | GAP | `533be3bec9a8` |
-| 119 | <module> | unsafe-impl | - | GAP | `85d13b88d141` |
-| 184 | <module> | unsafe-fn | - | GAP | `c25547d31710` |
-| 204 | read_inner | block | volatile | GAP | `b146d0999911` |
-| 228 | <module> | unsafe-impl | - | GAP | `a8db3417a452` |
-| 234 | deref | block | - | GAP | `86b07acf0926` |
-| 241 | deref_mut | block | - | GAP | `688d83a7ce3c` |
-
-### kernel/src/sync/spinlock.rs (68)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 175 | caller_return_address | block | asm | GAP | `1f031e0f2e3e` |
-| 181 | caller_return_address | block | asm | GAP | `0daf773d8013` |
-| 482 | deadlock_warn | block | - | GAP | `105ea35a616f` |
-| 486 | deadlock_warn | block | - | GAP | `c34c8b611189` |
-| 491 | deadlock_warn | block | - | GAP | `e15cf21fb041` |
-| 499 | deadlock_warn | block | - | GAP | `ae4b8ca7262c` |
-| 505 | deadlock_warn | block | - | GAP | `fd72616a6be6` |
-| 512 | deadlock_warn | block | - | GAP | `e0357cea4efb` |
-| 524 | deadlock_warn | block | - | GAP | `2dcbccc28dd2` |
-| 526 | deadlock_warn | block | - | GAP | `82d95087efd6` |
-| 532 | deadlock_warn | block | - | GAP | `2209ee6af7c1` |
-| 553 | deadlock_warn | block | - | GAP | `52cfcb26ef2b` |
-| 556 | deadlock_warn | block | - | GAP | `c23d954a962d` |
-| 561 | deadlock_warn | block | - | GAP | `9a0a004f8c8d` |
-| 567 | deadlock_warn | block | - | GAP | `7b497293477b` |
-| 576 | deadlock_warn | block | - | GAP | `cb0bdfec7bb2` |
-| 579 | deadlock_warn | block | - | GAP | `52240e62cd93` |
-| 582 | deadlock_warn | block | - | GAP | `6b75bc808ab0` |
-| 586 | deadlock_warn | block | - | GAP | `e4b62164aa89` |
-| 587 | deadlock_warn | block | - | GAP | `41d333cffe9a` |
-| 594 | deadlock_warn | block | - | GAP | `b36ffe81b927` |
-| 599 | deadlock_warn | block | - | GAP | `6d3cc7c1b9a7` |
-| 601 | deadlock_warn | block | - | GAP | `f096c54a2911` |
-| 605 | deadlock_warn | block | - | GAP | `5e072084fb72` |
-| 616 | deadlock_warn | block | - | GAP | `90e1d50eebf9` |
-| 624 | deadlock_warn | block | - | GAP | `22970a865e5e` |
-| 629 | deadlock_warn | block | - | GAP | `b1dc223129ce` |
-| 634 | deadlock_warn | block | - | GAP | `d740c48689e9` |
-| 639 | deadlock_warn | block | - | GAP | `28d3be385c3f` |
-| 644 | deadlock_warn | block | - | GAP | `c01ee22d48d6` |
-| 656 | deadlock_warn | block | - | GAP | `b947b34b7e54` |
-| 661 | deadlock_warn | block | - | GAP | `e262228d2e24` |
-| 666 | deadlock_warn | block | - | GAP | `4f309a2a3246` |
-| 672 | deadlock_warn | block | ptr-ops | GAP | `c8c5d8e9027d` |
-| 675 | deadlock_warn | block | - | GAP | `c666d7678a0f` |
-| 678 | deadlock_warn | block | - | GAP | `9dad5641794a` |
-| 689 | deadlock_warn | block | - | GAP | `f82b95a5832c` |
-| 694 | deadlock_warn | block | - | GAP | `c4a630101884` |
-| 699 | deadlock_warn | block | - | GAP | `c1dc8a6fc27a` |
-| 704 | deadlock_warn | block | - | GAP | `21bb00027619` |
-| 710 | deadlock_warn | block | ptr-ops | GAP | `e283d3349dd1` |
-| 713 | deadlock_warn | block | - | GAP | `8bc7ab9373e9` |
-| 716 | deadlock_warn | block | - | GAP | `513a1fd9f794` |
-| 742 | deadlock_warn | block | - | GAP | `4de6afd360ee` |
-| 750 | deadlock_warn | block | - | GAP | `b2aec1ada619` |
-| 755 | deadlock_warn | block | - | GAP | `21d8f61fdb7d` |
-| 758 | deadlock_warn | block | - | GAP | `59a44307b638` |
-| 764 | deadlock_warn | block | - | GAP | `b76236aafa21` |
-| 769 | deadlock_warn | block | - | GAP | `124e625ea33a` |
-| 774 | deadlock_warn | block | - | GAP | `b1d54283984d` |
-| 777 | deadlock_warn | block | - | GAP | `c00c0fbfa34d` |
-| 797 | puthex | block | - | GAP | `6e88fc4cb0af` |
-| 815 | putdec | block | - | GAP | `969304bb8535` |
-| 889 | <module> | unsafe-fn | - | GAP | `adbff85c56d0` |
-| 915 | <module> | unsafe-impl | - | GAP | `f0f0d8e6f264` |
-| 916 | <module> | unsafe-impl | - | GAP | `909e1d150124` |
-| 1028 | <module> | unsafe-fn | - | GAP | `4367a0e76d85` |
-| 1037 | <module> | unsafe-fn | - | GAP | `8b35a21237fe` |
-| 1046 | <module> | unsafe-fn | - | GAP | `1e9bd612bb90` |
-| 1057 | <module> | unsafe-impl | - | GAP | `89a039d12f57` |
-| 1064 | deref | block | - | GAP | `7a24f0bf53b6` |
-| 1072 | deref_mut | block | - | GAP | `65b977127a0f` |
-| 1104 | <module> | unsafe-impl | - | GAP | `03c1eeb9b9c0` |
-| 1111 | deref | block | - | GAP | `60c4878e221e` |
-| 1119 | deref_mut | block | - | GAP | `27c3fc824a31` |
-| 1171 | <module> | unsafe-impl | - | GAP | `260dff2b2ba7` |
-| 1178 | deref | block | - | GAP | `77252e205b7f` |
-| 1186 | deref_mut | block | - | GAP | `65c5a1989e34` |
-
-## ipc
-
-### kernel/src/ipc/access_token.rs (7)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 182 | access_token_ioctl | block | - | GAP | `5fa5699600c9` |
-| 207 | access_token_ioctl | block | ptr-ops | GAP | `b296f6181b9a` |
-| 218 | access_token_ioctl | block | ptr-ops | GAP | `766aa9916d9b` |
-| 226 | access_token_ioctl | block | - | GAP | `9272244f09af` |
-| 243 | access_token_ioctl | block | ptr-ops | GAP | `1a6e5c7032a3` |
-| 268 | access_token_ioctl | block | ptr-ops | GAP | `0dc1d3fd1321` |
-| 284 | access_token_ioctl | block | ptr-ops | GAP | `7abb972fbb34` |
-
-### kernel/src/ipc/binder.rs (322)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 420 | <module> | unsafe-fn | - | GAP | `b8f6abec0e3c` |
-| 723 | <module> | unsafe-fn | - | GAP | `b871d2094c4f` |
-| 747 | sweep_stale_async | block | - | GAP | `afec0a9a4f8b` |
-| 786 | sweep_stale_async | block | - | GAP | `c60a30f4a325` |
-| 839 | <module> | unsafe-fn | - | GAP | `4b558966854a` |
-| 858 | sweep_silent_txns | block | - | GAP | `c22f8f44e7e6` |
-| 887 | sweep_silent_txns | block | - | GAP | `ef0386d8df1d` |
-| 890 | sweep_silent_txns | block | - | GAP | `4148bff27153` |
-| 893 | sweep_silent_txns | block | - | GAP | `fad6fe94966c` |
-| 905 | sweep_silent_txns | block | - | GAP | `daffc4443570` |
-| 913 | sweep_silent_txns | block | - | GAP | `3ada3cab9ad7` |
-| 920 | sweep_silent_txns | block | - | GAP | `6fdd518c1343` |
-| 933 | sweep_silent_txns | block | - | GAP | `cd4773bc48b6` |
-| 935 | sweep_silent_txns | block | - | GAP | `7a439842cc35` |
-| 940 | sweep_silent_txns | block | - | GAP | `9c9d87137d1e` |
-| 944 | sweep_silent_txns | block | - | GAP | `2d968fa8fab5` |
-| 1210 | is_inst | block | - | GAP | `2b32abc91ebc` |
-| 1214 | is_inst | block | - | GAP | `44b4430b9282` |
-| 1237 | is_acct | block | - | GAP | `5b1592144ff6` |
-| 1241 | is_acct | block | - | GAP | `f5c7d7fa16bf` |
-| 1410 | <module> | unsafe-fn | - | GAP | `6c8635bef6a5` |
-| 1617 | <module> | unsafe-fn | - | GAP | `1ce297033881` |
-| 1621 | <module> | unsafe-fn | - | GAP | `b53ea114310a` |
-| 1653 | holds_async_slot | block | - | GAP | `dcdd5ddb3b0c` |
-| 1656 | <module> | unsafe-fn | - | GAP | `472141512d3d` |
-| 1881 | <module> | unsafe-fn | - | GAP | `09fd4ba7dc9e` |
-| 1886 | <module> | unsafe-fn | - | GAP | `1efcfd6fd22c` |
-| 1942 | <module> | unsafe-fn | - | GAP | `c0355d444bfb` |
-| 1959 | drop | block | - | GAP | `f0423db79283` |
-| 2042 | wait_for_context_manager | block | - | GAP | `0f7014ca74f1` |
-| 2053 | wait_for_context_manager | block | - | GAP | `bd5ff5ab5102` |
-| 2075 | <module> | unsafe-impl | - | GAP | `c018813ea8cf` |
-| 2076 | <module> | unsafe-impl | - | GAP | `a18b919784d7` |
-| 2077 | <module> | unsafe-impl | - | GAP | `0c5332e4f25b` |
-| 2078 | <module> | unsafe-impl | - | GAP | `f6604255c169` |
-| 2079 | <module> | unsafe-impl | - | GAP | `1624709cddc9` |
-| 2080 | <module> | unsafe-impl | - | GAP | `ff3ceb62dcad` |
-| 2081 | <module> | unsafe-impl | - | GAP | `bfab83264569` |
-| 2082 | <module> | unsafe-impl | - | GAP | `50928431ad93` |
-| 2083 | <module> | unsafe-impl | - | GAP | `66316fc4ff49` |
-| 2084 | <module> | unsafe-impl | - | GAP | `35434eb5003a` |
-| 2231 | world_section_report | block | ptr-ops | GAP | `4615c439d6c1` |
-| 2311 | <module> | unsafe-fn | ptr-ops | GAP | `a01ccb96d64d` |
-| 2449 | <module> | unsafe-fn | - | GAP | `2bb70a5e7a80` |
-| 2499 | <module> | unsafe-fn | - | GAP | `223ebf29be26` |
-| 2550 | wake_proc_one | block | - | GAP | `7e6e7bf9debd` |
-| 2658 | <module> | unsafe-fn | - | GAP | `9d0f542b3350` |
-| 2707 | node_external_refs | block | - | GAP | `7f84de1b6703` |
-| 2731 | <module> | unsafe-fn | ptr-ops | GAP | `bc856b504264` |
-| 2748 | binder_open | block | - | GAP | `fbdefc6567d8` |
-| 2795 | binder_flush | block | - | GAP | `96b4e9c2250c` |
-| 2796 | binder_flush | block | ptr-ops | GAP | `4fdfa229dd64` |
-| 2802 | binder_flush | block | - | GAP | `fc72e1d99977` |
-| 2821 | binder_close | block | - | GAP | `7a8742e9aabb` |
-| 2826 | binder_close | block | - | GAP | `3e0312d59970` |
-| 2827 | binder_close | block | - | GAP | `71cb5e80bb27` |
-| 2840 | binder_close | block | - | GAP | `0e231be1a6ad` |
-| 3059 | <module> | unsafe-fn | - | GAP | `fc014e90276e` |
-| 3076 | <module> | unsafe-fn | - | GAP | `df720751a400` |
-| 3138 | <module> | unsafe-fn | - | GAP | `c732025350ae` |
-| 3280 | <module> | unsafe-fn | - | GAP | `6fbf028b555b` |
-| 3344 | <module> | unsafe-fn | - | GAP | `879fb46c3140` |
-| 3417 | binder_task_died | block | - | GAP | `96bd091e9e2c` |
-| 3494 | binder_mmap_handler | block | - | GAP | `b69551e1e24f` |
-| 3506 | binder_mmap_handler | block | - | GAP | `c4a1bbbe741d` |
-| 3522 | binder_mmap_handler | block | ptr-ops | GAP | `f465d7f9c388` |
-| 3671 | binder_mmap_handler | block | - | GAP | `e3fb6393a1dd` |
-| 3679 | binder_mmap_handler | block | ptr-ops | GAP | `1f98feaee048` |
-| 3694 | binder_mmap_handler | block | - | GAP | `e4ecce3b6ff1` |
-| 3702 | binder_mmap_handler | block | - | GAP | `9795daa37d03` |
-| 3735 | binder_mmap_handler | block | - | GAP | `e449b124423a` |
-| 3784 | binder_mmap_owner_of | block | - | GAP | `8c78905a7282` |
-| 3830 | binder_on_tgid_exit | block | - | GAP | `dbd7cb52d61d` |
-| 3844 | binder_on_tgid_exit | block | - | GAP | `f172d00972f6` |
-| 3867 | binder_on_tgid_exit | block | - | GAP | `1194488d2ff1` |
-| 3962 | binder_poll | block | - | GAP | `b92ce1fefcce` |
-| 3968 | binder_poll | block | - | GAP | `322acc7184ea` |
-| 4019 | binder_poll_wait | block | - | GAP | `c6584e71ede0` |
-| 4024 | binder_poll_wait | block | - | GAP | `9d4f963158b4` |
-| 4027 | binder_poll_wait | block | - | GAP | `de99c3a4d0c4` |
-| 4058 | binder_poll_unwait | block | - | GAP | `bedaf42d3bf1` |
-| 4062 | binder_poll_unwait | block | - | GAP | `ba2749f4d869` |
-| 4065 | binder_poll_unwait | block | - | GAP | `babc04ccad99` |
-| 4106 | <module> | unsafe-fn | - | GAP | `607fa5379c3d` |
-| 4183 | <module> | unsafe-fn | volatile,ptr-ops,addr-arith | GAP | `52242d66014b` |
-| 4185 | holder_forensics | block | - | GAP | `bfb17a0e876e` |
-| 4189 | holder_forensics | block | - | GAP | `513154f5e727` |
-| 4219 | holder_forensics | block | - | GAP | `cf6d2324fce3` |
-| 4229 | holder_forensics | block | - | GAP | `68b05d3f7155` |
-| 4267 | holder_forensics | block | - | GAP | `cc9791efca83` |
-| 4279 | holder_forensics | block | volatile,ptr-ops | GAP | `a006b5477101` |
-| 4294 | holder_forensics | block | - | GAP | `6b3492325ec9` |
-| 4309 | holder_forensics | block | volatile,ptr-ops | GAP | `effe43a21214` |
-| 4325 | holder_forensics | block | - | GAP | `4e42aeb77f9e` |
-| 4327 | holder_forensics | block | - | GAP | `407834850eeb` |
-| 4339 | holder_forensics | block | - | GAP | `07cc91ff3496` |
-| 4347 | holder_forensics | block | - | GAP | `26fece751c43` |
-| 4495 | dump_latched_maps_taskctx | block | - | GAP | `45d245f170f5` |
-| 4499 | dump_latched_maps_taskctx | block | - | GAP | `bb2f8bd35adc` |
-| 4665 | sleep_snapshot | block | volatile,ptr-ops,addr-arith | GAP | `be1e64986452` |
-| 4688 | sleep_snapshot | block | - | GAP | `929ecfc557b3` |
-| 4698 | sleep_snapshot | block | - | GAP | `e62d65c66050` |
-| 4771 | sleep_snapshot | block | - | GAP | `bd5b52fd6653` |
-| 5013 | sleep_snapshot | block | - | GAP | `76c836e31f5e` |
-| 5025 | sleep_snapshot | block | volatile,ptr-ops | GAP | `75a0e7d71cb9` |
-| 5168 | sleep_snapshot | block | volatile,ptr-ops | GAP | `bd6b4a56f995` |
-| 5429 | txn_hang_audit | block | - | GAP | `355254a00a23` |
-| 5448 | txn_hang_audit | block | - | GAP | `906edf94bf17` |
-| 5449 | txn_hang_audit | block | - | GAP | `5e840ab71bc1` |
-| 5530 | txn_hang_audit | block | - | GAP | `91734c77ca5a` |
-| 5550 | txn_hang_audit | block | - | GAP | `0cbcdd40b491` |
-| 5558 | txn_hang_audit | block | - | GAP | `8939c83a6026` |
-| 5566 | txn_hang_audit | block | - | GAP | `0838b80f3604` |
-| 5570 | txn_hang_audit | block | - | GAP | `67bde3492bc7` |
-| 5586 | txn_hang_audit | block | - | GAP | `9b8c537f144c` |
-| 5599 | txn_hang_audit | block | - | GAP | `6c403383f5b7` |
-| 5633 | txn_hang_audit | block | - | GAP | `38785f4b23e7` |
-| 5648 | txn_hang_audit | block | - | GAP | `8d82eca464fd` |
-| 5658 | txn_hang_audit | block | - | GAP | `403bbe3f909f` |
-| 5668 | txn_hang_audit | block | - | GAP | `9aa990da81d9` |
-| 5755 | txn_hang_audit | block | volatile | GAP | `ba2130f1000e` |
-| 5791 | txn_hang_audit | block | - | GAP | `a6917ce4d76a` |
-| 5819 | txn_hang_audit | block | - | GAP | `8434ac61d355` |
-| 5827 | txn_hang_audit | block | - | GAP | `b1509450065c` |
-| 5833 | txn_hang_audit | block | - | GAP | `7bd43a67f063` |
-| 5844 | txn_hang_audit | block | - | GAP | `8985646af5c7` |
-| 5852 | txn_hang_audit | block | - | GAP | `2af34934c5f9` |
-| 5860 | txn_hang_audit | block | - | GAP | `8d64a77851ce` |
-| 5873 | txn_hang_audit | block | - | GAP | `28b2b4e370be` |
-| 5908 | txn_hang_audit | block | - | GAP | `9cf0697e1cd9` |
-| 6124 | txn_hang_audit | block | - | GAP | `5d6e4825b091` |
-| 6171 | txn_hang_audit | block | volatile | GAP | `91e1388cca4e` |
-| 6208 | txn_hang_audit | block | volatile,ptr-ops | GAP | `01db3c3516cf` |
-| 6254 | txn_hang_audit | block | - | GAP | `181cb099e420` |
-| 6260 | txn_hang_audit | block | - | GAP | `f2c0e9f0a35d` |
-| 6271 | txn_hang_audit | block | - | GAP | `0658f78fef74` |
-| 6279 | txn_hang_audit | block | - | GAP | `3296deea9213` |
-| 6287 | txn_hang_audit | block | - | GAP | `49c070317e94` |
-| 6443 | bwr_park_audit | block | - | GAP | `883950da0eb2` |
-| 6474 | bwr_park_audit | block | - | GAP | `c2ce3de2d445` |
-| 6490 | bwr_park_audit | block | - | GAP | `f6421ccae7e6` |
-| 6527 | bwr_park_audit | block | - | GAP | `0fa122df141a` |
-| 6540 | bwr_park_audit | block | - | GAP | `d9d70db08bd5` |
-| 6547 | bwr_park_audit | block | - | GAP | `2f19c7f787a4` |
-| 6553 | bwr_park_audit | block | - | GAP | `ef433d7bde5c` |
-| 6559 | bwr_park_audit | block | - | GAP | `2933dc276709` |
-| 6588 | bwr_park_audit | block | - | GAP | `6578786dd835` |
-| 6595 | bwr_park_audit | block | - | GAP | `f4b1910e1508` |
-| 7069 | bwr_park_audit | block | - | GAP | `19d561d9774a` |
-| 7087 | bwr_park_audit | block | - | GAP | `f92f77eb647d` |
-| 7146 | bwr_park_audit | block | - | GAP | `4de17707b25b` |
-| 7225 | ams46_audit | block | - | GAP | `0b5a8db0e822` |
-| 7270 | ams46_audit | block | - | GAP | `7c11550ed0e5` |
-| 7276 | ams46_audit | block | - | GAP | `fa85465ef94e` |
-| 7288 | ams46_audit | block | - | GAP | `21106bb4e57b` |
-| 7297 | ams46_audit | block | - | GAP | `40dfb1b7585c` |
-| 7306 | ams46_audit | block | - | GAP | `988a455cc52a` |
-| 7410 | pool_census_audit | block | - | GAP | `bb807a0d9ed0` |
-| 7549 | <module> | unsafe-fn | - | GAP | `7489b8afecaa` |
-| 7594 | outstanding_from_tid | block | - | GAP | `3af3ec0f2fe1` |
-| 7629 | <module> | unsafe-fn | - | GAP | `4c490909ae41` |
-| 7675 | <module> | unsafe-fn | - | GAP | `3f014bfb60c1` |
-| 7690 | <module> | unsafe-fn | - | GAP | `9107b997037e` |
-| 7737 | <module> | unsafe-fn | volatile,ptr-ops,addr-arith | GAP | `fea9601c08a1` |
-| 7773 | user_task_park_stack_w | block | - | GAP | `96a3befb4103` |
-| 7782 | user_task_park_stack_w | block | - | GAP | `630f10a38f7d` |
-| 7845 | thread_census_of | block | - | GAP | `6a7737ea81e4` |
-| 7849 | thread_census_of | block | - | GAP | `4d1373db2c9d` |
-| 7884 | schb_beat | block | - | GAP | `3a79d1debfe7` |
-| 7920 | schb_waiter_census | block | - | GAP | `f5dcf11f9de7` |
-| 8016 | stall_report | block | - | GAP | `db5f32503f40` |
-| 8059 | stall_report | block | - | GAP | `ebc157abb3a1` |
-| 8061 | stall_report | block | - | GAP | `e62ae30ff7df` |
-| 8292 | stall_report | block | - | GAP | `75e26ed73348` |
-| 8315 | stall_report | block | - | GAP | `679f41ffb8ae` |
-| 8338 | stall_report | block | - | GAP | `2d29f2e0081e` |
-| 8342 | stall_report | block | - | GAP | `242eba2aa96d` |
-| 8393 | stall_report | block | - | GAP | `6799200c6d7e` |
-| 8415 | stall_report | block | - | GAP | `462464aff22f` |
-| 8469 | set_context_mgr | block | - | GAP | `4d6f19cd845b` |
-| 8494 | binder_ioctl | block | - | GAP | `1d615043fec2` |
-| 8507 | binder_ioctl | block | - | GAP | `8c9bb80d14b1` |
-| 8517 | binder_ioctl | block | - | GAP | `f75cf0c9f58a` |
-| 8531 | binder_ioctl | block | ptr-ops | GAP | `77a29e914c68` |
-| 8535 | binder_ioctl | block | - | GAP | `c5ee3605ce11` |
-| 8551 | binder_ioctl | block | ptr-ops | GAP | `035c767e4c92` |
-| 8552 | binder_ioctl | block | ptr-ops | GAP | `d5e3fbe6868f` |
-| 8553 | binder_ioctl | block | ptr-ops | GAP | `8f96c69b0c2c` |
-| 8554 | binder_ioctl | block | ptr-ops | GAP | `322751819f70` |
-| 8573 | binder_ioctl | block | ptr-ops | GAP | `7babcbd4cb78` |
-| 8633 | binder_ioctl | block | - | GAP | `ef3f35d5a5f0` |
-| 8688 | binder_ioctl | block | ptr-ops | GAP | `7b244b7c582d` |
-| 8703 | binder_ioctl | block | - | GAP | `0aa985e412a8` |
-| 8719 | binder_ioctl | block | ptr-ops | GAP | `44098f438952` |
-| 8750 | binder_ioctl_write_read | block | ptr-ops | GAP | `055e291be1ce` |
-| 8773 | binder_ioctl_write_read | block | - | GAP | `45370f6f1219` |
-| 8787 | binder_ioctl_write_read | block | - | GAP | `a4da3cee7e7e` |
-| 8804 | binder_ioctl_write_read | block | - | GAP | `74c52b9ea091` |
-| 8838 | binder_ioctl_write_read | block | ptr-ops | GAP | `2a267d9ad4f7` |
-| 8886 | binder_ioctl_write_read | block | - | GAP | `2c68791d525e` |
-| 8941 | binder_ioctl_write_read | block | - | GAP | `cd1f0613f4fc` |
-| 8950 | binder_ioctl_write_read | block | ptr-ops | GAP | `4c6ab4543a35` |
-| 8970 | binder_ioctl_write_read | block | - | GAP | `e763fdc8a19e` |
-| 8984 | binder_ioctl_write_read | block | ptr-ops | GAP | `b6743a5814d1` |
-| 9007 | clear_live_bwr | block | - | GAP | `f5a33f447de0` |
-| 9024 | get_user_at | block | ptr-ops | GAP | `4d39bb00c07b` |
-| 9088 | bc_corruption_snapshot | block | - | GAP | `72bc3af7be29` |
-| 9136 | bc_corruption_snapshot | block | - | GAP | `cdae7ace0672` |
-| 9165 | bc_corruption_snapshot | block | - | GAP | `15aed42429f3` |
-| 9179 | bc_corruption_snapshot | block | - | GAP | `85e6a8fbad9f` |
-| 9201 | bc_corruption_snapshot | block | raw-construct | GAP | `40b31fd64560` |
-| 9238 | binder_thread_write | block | - | GAP | `61d5a2f0a10a` |
-| 9340 | binder_thread_write | block | ptr-ops | GAP | `68d4354b7cbd` |
-| 9380 | binder_thread_write | block | ptr-ops | GAP | `39cf7f358b94` |
-| 9481 | binder_thread_write | block | - | GAP | `86983fced1d8` |
-| 9506 | binder_thread_write | block | - | GAP | `2c064918b9c7` |
-| 9531 | binder_thread_write | block | - | GAP | `632733b0201c` |
-| 9654 | binder_thread_write | block | - | GAP | `445639b490a0` |
-| 9797 | binder_thread_write | block | - | GAP | `670178523bbb` |
-| 9859 | binder_thread_write | block | - | GAP | `81763556a8ef` |
-| 9866 | binder_thread_write | block | - | GAP | `19edd7c3def6` |
-| 9873 | binder_thread_write | block | - | GAP | `2c8ac6e9ec89` |
-| 9900 | binder_thread_write | block | - | GAP | `74965cb402ae` |
-| 10056 | binder_thread_write | block | - | GAP | `988377e7ecb6` |
-| 10192 | binder_transaction | block | ptr-ops | GAP | `21c959c5e355` |
-| 10211 | binder_transaction | block | - | GAP | `a03c06fcfe2b` |
-| 10297 | binder_transaction | block | - | GAP | `22883fde32ad` |
-| 10313 | binder_transaction | block | - | GAP | `9ecdfab3baf7` |
-| 10343 | binder_transaction | block | - | GAP | `6b210c40aef4` |
-| 10368 | binder_transaction | block | - | GAP | `6f47ad4cd6ec` |
-| 10583 | binder_transaction | block | - | GAP | `01da94433719` |
-| 10628 | binder_transaction | block | - | GAP | `678bd3012f3c` |
-| 10642 | binder_transaction | block | - | GAP | `aba1e3732fcc` |
-| 10659 | binder_transaction | block | - | GAP | `6a718257c5f8` |
-| 10721 | binder_transaction | block | - | GAP | `da80af7c1300` |
-| 10754 | binder_transaction | block | - | GAP | `760d429deb2a` |
-| 10814 | binder_transaction | block | - | GAP | `d8ef70a78212` |
-| 10836 | binder_transaction | block | - | GAP | `37a72cb2ae39` |
-| 10854 | binder_transaction | block | - | GAP | `2adcbaade15b` |
-| 10905 | binder_transaction | block | - | GAP | `aceae71fdec0` |
-| 10930 | binder_transaction | block | - | GAP | `ececa3ef855a` |
-| 10944 | binder_transaction | block | ptr-ops | GAP | `f14b689b8920` |
-| 11002 | binder_transaction | block | volatile,ptr-ops | GAP | `0decfb754b8c` |
-| 11024 | binder_transaction | block | volatile,ptr-ops | GAP | `16ed95664465` |
-| 11039 | binder_transaction | block | volatile,ptr-ops | GAP | `77f4e374135f` |
-| 11050 | binder_transaction | block | volatile,ptr-ops | GAP | `04cec4f68a55` |
-| 11063 | binder_transaction | block | volatile,ptr-ops | GAP | `fc74f30effca` |
-| 11070 | binder_transaction | block | volatile,ptr-ops | GAP | `d6831cd175f0` |
-| 11078 | binder_transaction | block | - | GAP | `a4cd04e1dc5d` |
-| 11081 | binder_transaction | block | ptr-ops | GAP | `5fe9ffcc5ade` |
-| 11094 | binder_transaction | block | volatile,ptr-ops | GAP | `9b62c01d20f4` |
-| 11099 | binder_transaction | block | - | GAP | `8eed32f535bb` |
-| 11111 | binder_transaction | block | volatile,ptr-ops | GAP | `76dd8a5b5075` |
-| 11118 | binder_transaction | block | volatile,ptr-ops | GAP | `21f5b8491f94` |
-| 11129 | binder_transaction | block | - | GAP | `847d21745168` |
-| 11142 | binder_transaction | block | ptr-ops | GAP | `376a13be61fd` |
-| 11145 | binder_transaction | block | volatile | GAP | `539a3ea45c37` |
-| 11153 | binder_transaction | block | volatile | GAP | `ba6f129fcb0a` |
-| 11159 | binder_transaction | block | ptr-ops | GAP | `b68121b6f84e` |
-| 11293 | binder_transaction | block | ptr-ops | GAP | `57f8352d3481` |
-| 11315 | binder_transaction | block | ptr-ops | GAP | `b67697367972` |
-| 11373 | binder_transaction | block | ptr-ops | GAP | `ed89ef8bae3f` |
-| 11395 | binder_transaction | block | ptr-ops | GAP | `efbbf20388aa` |
-| 11465 | binder_transaction | block | ptr-ops | GAP | `6117e1d2e23f` |
-| 11545 | binder_transaction | block | ptr-ops | GAP | `682daeadbebb` |
-| 11619 | binder_transaction | block | ptr-ops | GAP | `7209f8b89433` |
-| 11657 | binder_transaction | block | ptr-ops | GAP | `a676ebd5bc5f` |
-| 11684 | binder_transaction | block | - | GAP | `d07302952d48` |
-| 11733 | binder_transaction | block | ptr-ops | GAP | `b053a899b16b` |
-| 11795 | sltx_app_child | block | - | GAP | `6c531ebc8654` |
-| 11799 | sltx_app_child | block | - | GAP | `a8e37c16b3c6` |
-| 11808 | binder_transaction | block | - | GAP | `f0dcccc5e6a9` |
-| 11827 | binder_transaction | block | ptr-ops | GAP | `5ac43de6ac30` |
-| 11898 | binder_transaction | block | ptr-ops | GAP | `06374204196c` |
-| 11928 | binder_transaction | block | ptr-ops | GAP | `a3ae10432864` |
-| 11971 | binder_transaction | block | ptr-ops | GAP | `73f83c677a92` |
-| 12054 | binder_transaction | block | - | GAP | `a858506d6658` |
-| 12197 | binder_transaction | block | - | GAP | `c1db602a054c` |
-| 12247 | binder_transaction | block | - | GAP | `535826ceb6b2` |
-| 12295 | binder_transaction | block | - | GAP | `27fc2ee2c90b` |
-| 12323 | binder_transaction | block | - | GAP | `cf6c7f49e4c8` |
-| 12342 | binder_transaction | block | - | GAP | `096dfded895f` |
-| 12382 | binder_transaction | block | - | GAP | `64feaad4ee53` |
-| 12401 | binder_transaction | block | - | GAP | `cc297adac9d0` |
-| 12532 | binder_transaction | block | - | GAP | `e8b5618f64cd` |
-| 12551 | binder_transaction | block | - | GAP | `4d3e8408a10e` |
-| 12689 | binder_transaction | block | - | GAP | `00cb6e823ac8` |
-| 12728 | fail_txn_after_fixups | block | - | GAP | `44eec0e889b9` |
-| 12741 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `f23325549c86` |
-| 12799 | unpin_after_failure | block | - | GAP | `3a84861229a9` |
-| 12810 | release_block | block | - | GAP | `98215fa5b942` |
-| 12836 | translate_fd_into | block | - | GAP | `8a18f84408b0` |
-| 12853 | translate_fd_into | block | - | GAP | `7150aab0107c` |
-| 12867 | close_installed_fds | block | - | GAP | `b25726cede56` |
-| 12884 | translate_object | block | - | GAP | `c55c9775bb15` |
-| 12895 | translate_object | block | - | GAP | `d02e4de7458b` |
-| 12990 | <module> | unsafe-fn | - | GAP | `992835f470c2` |
-| 13043 | <module> | unsafe-fn | - | GAP | `de610c59ffa8` |
-| 13055 | <module> | unsafe-fn | - | GAP | `72efdfd4f4f4` |
-| 13181 | binder_thread_read | block | - | GAP | `5d67a29ee69f` |
-| 13211 | binder_thread_read | block | - | GAP | `946005f7fe6d` |
-| 13253 | binder_thread_read | block | - | GAP | `b0c2ce253c9e` |
-| 13315 | binder_thread_read | block | - | GAP | `643c92e532a6` |
-| 13327 | binder_thread_read | block | - | GAP | `cbda4b055578` |
-| 13361 | binder_thread_read | block | raw-construct,ptr-ops | GAP | `b1542968c26a` |
-| 13619 | binder_thread_read | block | ptr-ops | GAP | `67514441d42e` |
-| 13755 | binder_thread_read | block | - | GAP | `6a7a0c92d9ab` |
-| 13757 | binder_thread_read | block | - | GAP | `d7539bd42346` |
-| 13759 | binder_thread_read | block | - | GAP | `8a4a7338edd8` |
-| 13791 | binder_thread_read | block | - | GAP | `3233bfcf79dd` |
-| 13928 | binder_thread_read | block | - | GAP | `f3c1f7af492c` |
-| 13935 | binder_thread_read | block | - | GAP | `c181caef30db` |
-| 13941 | binder_thread_read | block | - | GAP | `e0c7e6eabe36` |
-| 13964 | binder_thread_read | block | - | GAP | `450ea52d0e20` |
-| 13975 | binder_thread_read | block | - | GAP | `a8d30519392c` |
-| 13980 | binder_thread_read | block | - | GAP | `117217723392` |
-| 13984 | binder_thread_read | block | - | GAP | `4957aa5954e1` |
-| 14022 | binder_thread_read | block | - | GAP | `87a034e9fcbb` |
-| 14146 | binder_thread_read | block | - | GAP | `d6017316b848` |
-| 14183 | binder_thread_read | block | - | GAP | `36218f31e459` |
-| 14217 | binder_thread_read | block | ptr-ops | GAP | `a54eff76edf1` |
-| 14247 | binder_dfx_dump | block | - | GAP | `48d063464619` |
-
-### kernel/src/ipc/keys.rs (9)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 272 | current_cred | block | - | GAP | `daff175ca732` |
-| 281 | set_session_slot | block | - | GAP | `00ca79314fc0` |
-| 288 | set_thread_slot | block | - | GAP | `fe9f4f8b4e2e` |
-| 295 | set_process_slot | block | - | GAP | `9afa5c24ff32` |
-| 304 | exec_clear_thread_keyring | block | - | GAP | `793048e6af51` |
-| 553 | read_payload | block | ptr-ops | GAP | `bb7544277531` |
-| 566 | copy_out_sized | block | ptr-ops | GAP | `11464dcb5659` |
-| 1250 | sys_keyctl | block | - | GAP | `8dc2991d7987` |
-| 1424 | sys_keyctl | block | ptr-ops | GAP | `8bf8305b181c` |
-
-### kernel/src/ipc/posix_mq.rs (13)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 256 | mq_parse_name | block | ptr-ops | GAP | `e072637e5efd` |
-| 316 | sys_mq_open | block | ptr-ops | GAP | `d6c486ef1be1` |
-| 327 | sys_mq_open | block | - | GAP | `fbaa86b2174a` |
-| 482 | parse_mq_timeout | block | ptr-ops | GAP | `ab9ca81f5a25` |
-| 560 | sys_mq_timedsend | block | ptr-ops | GAP | `3b930dcb227a` |
-| 797 | sys_mq_timedreceive | block | ptr-ops | GAP | `19ef1fdc1c53` |
-| 803 | sys_mq_timedreceive | block | - | GAP | `4d0179c4f659` |
-| 934 | sys_mq_notify | block | ptr-ops | GAP | `0e4a952a1e76` |
-| 942 | sys_mq_notify | block | - | GAP | `4a785fbe3a00` |
-| 1087 | sys_mq_getsetattr | block | ptr-ops | GAP | `66dd29bd6101` |
-| 1098 | sys_mq_getsetattr | block | - | GAP | `1067e023572b` |
-| 1117 | sys_mq_getsetattr | block | ptr-ops | GAP | `7ad31bc5b037` |
-| 1235 | mq_fds_cleanup | block | - | GAP | `c6b4d2d88c92` |
-
-### kernel/src/ipc/sysv_msg.rs (15)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 339 | sys_msgctl | block | ptr-ops | GAP | `ca817c11aa69` |
-| 393 | sys_msgctl | block | ptr-ops | GAP | `33ce3507657c` |
-| 442 | sys_msgctl | block | ptr-ops | GAP | `b8549220f802` |
-| 482 | sys_msgctl | block | ptr-ops | GAP | `c2084ad0549e` |
-| 551 | sys_msgctl | block | ptr-ops | GAP | `cfc4a6937c4a` |
-| 615 | sys_msgctl | block | ptr-ops | GAP | `85adf5ea8632` |
-| 653 | sys_msgsnd | block | ptr-ops | GAP | `b2bb26a078b8` |
-| 662 | sys_msgsnd | block | - | GAP | `83b5c1184e6e` |
-| 670 | sys_msgsnd | block | ptr-ops | GAP | `761251b761f2` |
-| 786 | sys_msgsnd | block | - | GAP | `e1fc8387de41` |
-| 909 | sys_msgrcv | block | ptr-ops | GAP | `a3f4ca736240` |
-| 916 | sys_msgrcv | block | ptr-ops | GAP | `ab39a2852ad4` |
-| 947 | sys_msgrcv | block | ptr-ops | GAP | `37d1dfb94ead` |
-| 957 | sys_msgrcv | block | ptr-ops | GAP | `1d23d43ce55e` |
-| 1027 | sys_msgrcv | block | - | GAP | `f2658c4143c8` |
-
-### kernel/src/ipc/sysv_sem.rs (13)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 325 | sys_semctl | block | ptr-ops | GAP | `0446a5046365` |
-| 363 | sys_semctl | block | ptr-ops | GAP | `547561a941ef` |
-| 473 | sys_semctl | block | - | GAP | `cbccc1fabb15` |
-| 512 | sys_semctl | block | - | GAP | `59181afb2ea7` |
-| 626 | sys_semctl | block | ptr-ops | GAP | `ea0512aa96a1` |
-| 674 | sys_semctl | block | ptr-ops | GAP | `01581b234b0a` |
-| 719 | sys_semctl | block | ptr-ops | GAP | `84a551e166f6` |
-| 758 | sys_semctl | block | ptr-ops | GAP | `75b339128602` |
-| 855 | sys_semtimedop | block | ptr-ops | GAP | `2420e14eaeb6` |
-| 859 | sys_semtimedop | block | ptr-ops | GAP | `ceb2b886e186` |
-| 899 | sys_semtimedop | block | ptr-ops | GAP | `950004e9e9b3` |
-| 912 | sys_semtimedop | block | raw-construct,ptr-ops | GAP | `3fe8f6fae4d5` |
-| 1530 | sem_undo_exit | block | - | GAP | `e25d35f38122` |
-
-### kernel/src/ipc/sysv_shm.rs (15)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 92 | drop | block | - | GAP | `0dd76fc4d0e6` |
-| 432 | sys_shmctl | block | ptr-ops | GAP | `a8531e44522f` |
-| 485 | sys_shmctl | block | ptr-ops | GAP | `304e9a1b890c` |
-| 513 | sys_shmctl | block | - | GAP | `ea179d2fd85c` |
-| 516 | sys_shmctl | block | ptr-ops | GAP | `205ef82a3174` |
-| 517 | sys_shmctl | block | ptr-ops | GAP | `17627ceeff8e` |
-| 518 | sys_shmctl | block | ptr-ops | GAP | `457dbb0ccb36` |
-| 519 | sys_shmctl | block | ptr-ops | GAP | `d60433da7d6c` |
-| 520 | sys_shmctl | block | ptr-ops | GAP | `f9e4be7e18c4` |
-| 615 | sys_shmctl | block | ptr-ops | GAP | `c973f21c3327` |
-| 633 | sys_shmctl | block | - | GAP | `4271403d1009` |
-| 635 | sys_shmctl | block | ptr-ops | GAP | `96cfa911da5f` |
-| 649 | sys_shmctl | block | ptr-ops | GAP | `f870099fd66d` |
-| 705 | sys_shmctl | block | ptr-ops | GAP | `1309054147f7` |
-| 1056 | sys_shmat | block | - | GAP | `f75bae32c37c` |
-
-## sched
-
-### kernel/src/sched/cgroup.rs (24)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 233 | path | block | ptr-ops | GAP | `5d9e4db103d7` |
-| 272 | for_each_ancestor | block | ptr-ops | GAP | `143ff6b41bd8` |
-| 307 | subtree_task_count | block | - | GAP | `c20e70937c18` |
-| 314 | <module> | unsafe-impl | - | GAP | `51b5083c3c46` |
-| 316 | <module> | unsafe-impl | - | GAP | `33bccb345f52` |
-| 442 | task_cgroup | block | - | GAP | `c92b121c35d1` |
-| 464 | task_cgroup | block | - | GAP | `170d4c88a383` |
-| 475 | task_cgroup | block | - | GAP | `539f54f1ea60` |
-| 490 | attach_task | block | ptr-ops | GAP | `a1740616d2b2` |
-| 510 | attach_init_to_root | block | - | GAP | `49a16787faa8` |
-| 512 | attach_init_to_root | block | ptr-ops | GAP | `b2860a88984b` |
-| 547 | cgroup_on_fork | block | ptr-ops | GAP | `e401df0d2a55` |
-| 553 | cgroup_on_fork | block | - | GAP | `2038ca36856c` |
-| 571 | cgroup_attach_pid | block | - | GAP | `5b0d1a21ebc5` |
-| 581 | cgroup_attach_pid | block | ptr-ops | GAP | `8a34089de094` |
-| 584 | cgroup_attach_pid | block | ptr-ops | GAP | `f623c0941e69` |
-| 600 | cgroup_exit | block | - | GAP | `0f0a0f602d1d` |
-| 603 | cgroup_exit | block | - | GAP | `d6e33ad54282` |
-| 607 | cgroup_exit | block | - | GAP | `a479c4f90ea3` |
-| 673 | walk | block | ptr-ops | GAP | `b1f24b343821` |
-| 679 | cpu_period_rollover | block | ptr-ops | GAP | `4f607a251789` |
-| 727 | note_cpu_limit_changed | block | ptr-ops | GAP | `ff197a2f31e8` |
-| 797 | cgroup_memory_charge | block | - | GAP | `d778547f7a5e` |
-| 818 | cgroup_memory_uncharge | block | - | GAP | `8d32ecbf7c14` |
-
-### kernel/src/sched/deadline.rs (8)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 112 | enqueue | block | - | GAP | `8a72e71a3500` |
-| 119 | enqueue | block | - | GAP | `734ee55e67f1` |
-| 167 | dequeue | block | - | GAP | `b59cc66003b1` |
-| 242 | pick_next | block | - | GAP | `d788ed9746e8` |
-| 298 | pick_next_cpu | block | - | GAP | `5d78ca492e5e` |
-| 318 | pick_next_cpu | block | - | GAP | `85b6d8a5a34b` |
-| 348 | <module> | unsafe-impl | - | GAP | `76409ce74687` |
-| 349 | <module> | unsafe-impl | - | GAP | `32e8756bd35e` |
-
-### kernel/src/sched/fair.rs (127)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 545 | timeline_key | block | - | GAP | `3dfba6c58ade` |
-| 552 | set_timeline_key | block | - | GAP | `f22b7f6d060f` |
-| 697 | rb_nil | block | - | GAP | `d6deeb8f9651` |
-| 707 | node_of_task | block | ptr-ops | GAP | `bb38c31bb6fa` |
-| 715 | task_of_node | block | ptr-ops | GAP | `004af06f25f2` |
-| 720 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `8f0d39ba5f43` |
-| 724 | node_key | block | ptr-ops | GAP | `bf12fa10f37d` |
-| 725 | node_key | block | - | GAP | `0b3b6a7b90c4` |
-| 771 | <module> | unsafe-fn | - | GAP | `139498abc599` |
-| 775 | subtree_min | block | - | GAP | `674b8c047e85` |
-| 785 | <module> | unsafe-fn | - | GAP | `ad6e02c5eea1` |
-| 790 | next | block | - | GAP | `d5468b3997b9` |
-| 792 | next | block | - | GAP | `75c35f5e4930` |
-| 795 | next | block | - | GAP | `3b2c2c481af4` |
-| 796 | next | block | - | GAP | `1d3b5a5ccf7b` |
-| 798 | next | block | - | GAP | `61e9572d2cab` |
-| 806 | <module> | unsafe-fn | - | GAP | `7c36d16cc9ff` |
-| 810 | rotate_left | block | - | GAP | `a88027da25fe` |
-| 811 | rotate_left | block | - | GAP | `19eac3bb1257` |
-| 812 | rotate_left | block | - | GAP | `4b3460742ed2` |
-| 813 | rotate_left | block | - | GAP | `f5e36e2d13f5` |
-| 815 | rotate_left | block | - | GAP | `8c005bbd4a1f` |
-| 816 | rotate_left | block | - | GAP | `f7c6b6557703` |
-| 819 | rotate_left | block | - | GAP | `6102c644c742` |
-| 820 | rotate_left | block | - | GAP | `ae6928372bf2` |
-| 822 | rotate_left | block | - | GAP | `5c6b47337a98` |
-| 824 | rotate_left | block | - | GAP | `2e21c8d308d4` |
-| 825 | rotate_left | block | - | GAP | `653735fd717b` |
-| 828 | <module> | unsafe-fn | - | GAP | `b4c02811e607` |
-| 831 | rotate_right | block | - | GAP | `2db1fddf16bc` |
-| 832 | rotate_right | block | - | GAP | `b5bd1e696dc1` |
-| 833 | rotate_right | block | - | GAP | `362718bb8088` |
-| 834 | rotate_right | block | - | GAP | `37b0b2aab14a` |
-| 836 | rotate_right | block | - | GAP | `ae2913dd97e6` |
-| 837 | rotate_right | block | - | GAP | `721215a66f04` |
-| 840 | rotate_right | block | - | GAP | `9947b4e9f527` |
-| 841 | rotate_right | block | - | GAP | `2c6c4c4f6823` |
-| 843 | rotate_right | block | - | GAP | `9a23cbb29f14` |
-| 845 | rotate_right | block | - | GAP | `8dd7e1d85c34` |
-| 846 | rotate_right | block | - | GAP | `fb7926b0911f` |
-| 853 | <module> | unsafe-fn | - | GAP | `1dccc5c8ffa2` |
-| 859 | insert | block | - | GAP | `952c9a6f3234` |
-| 866 | insert | block | - | GAP | `2afebc03693e` |
-| 867 | insert | block | - | GAP | `90a2c5188948` |
-| 869 | insert | block | - | GAP | `f8976e95bed3` |
-| 879 | insert | block | - | GAP | `3bd05c97883a` |
-| 880 | insert | block | - | GAP | `0fa270c4ec08` |
-| 882 | insert | block | - | GAP | `8ec29fd1210b` |
-| 885 | insert | block | - | GAP | `ec587639b8d1` |
-| 886 | insert | block | - | GAP | `c8f70e01d7fc` |
-| 887 | insert | block | - | GAP | `874829a9cbef` |
-| 889 | insert | block | - | GAP | `34099f05cedd` |
-| 891 | insert | block | - | GAP | `259543f5e5d8` |
-| 892 | insert | block | - | GAP | `1bd9f7a2df90` |
-| 899 | <module> | unsafe-fn | - | GAP | `eadf82a8875c` |
-| 904 | insert_fixup | block | - | GAP | `e6362bd3cbee` |
-| 950 | <module> | unsafe-fn | - | GAP | `e8d4da5bdf18` |
-| 952 | erase | block | - | GAP | `bac3a3da58ad` |
-| 955 | erase | block | - | GAP | `b634a0fc0c32` |
-| 970 | erase | block | - | GAP | `477dfe76ccfb` |
-| 1073 | <module> | unsafe-fn | - | GAP | `7dcaa8373339` |
-| 1078 | erase_fixup | unsafe-fn | - | GAP | `f4f4a1c26e43` |
-| 1080 | kid | block | - | GAP | `7236fa22972d` |
-| 1087 | erase_fixup | block | - | GAP | `412fa81313d6` |
-| 1367 | leftmost_entry | block | - | GAP | `d87ba86570b9` |
-| 1398 | avg_vruntime | block | - | GAP | `78f6f48ef404` |
-| 1426 | capture_sleep_vlag | block | - | GAP | `adfffdd22703` |
-| 1439 | capture_sleep_vlag | block | - | GAP | `74603aba3769` |
-| 1470 | timeline_insert | block | - | GAP | `642f1ea8ec08` |
-| 1483 | timeline_insert | block | - | GAP | `8bb73c4496cf` |
-| 1492 | timeline_insert | block | - | GAP | `8f3a02cd19d0` |
-| 1517 | timeline_insert | block | - | GAP | `769ff357fd88` |
-| 1538 | timeline_remove | block | - | GAP | `6a7510856111` |
-| 1550 | timeline_remove | block | - | GAP | `a115b20eaf12` |
-| 1562 | timeline_remove | block | - | GAP | `4f3e29ddbea7` |
-| 1571 | timeline_remove | block | - | GAP | `0f7c83ba07a5` |
-| 1573 | timeline_remove | block | - | GAP | `902cc9603586` |
-| 1745 | vr_canary | block | - | GAP | `3ced3216cf08` |
-| 1776 | vr_canary | block | - | GAP | `b18a3d05e8c0` |
-| 1860 | leftmost_vruntime | block | - | GAP | `9d07d26de1ab` |
-| 1880 | ww_tie_mass | block | - | GAP | `fdc0d1da8df5` |
-| 1887 | ww_tie_mass | block | - | GAP | `b6d9a06b78f2` |
-| 1906 | update_min_vruntime | block | - | GAP | `1f081c926344` |
-| 1962 | enqueue_inner | block | - | GAP | `ebc149d3c122` |
-| 2010 | enqueue_inner | block | - | GAP | `efa3d7e88540` |
-| 2081 | dequeue | block | - | GAP | `4f4f3bb82e13` |
-| 2157 | is_linked | block | - | GAP | `f80ae9ad4936` |
-| 2208 | timeline_head_diag | block | volatile,ptr-ops | GAP | `2b0056eb3588` |
-| 2214 | timeline_head_diag | block | - | GAP | `68095e8efd8d` |
-| 2215 | timeline_head_diag | block | - | GAP | `ec5492b6fcdb` |
-| 2222 | timeline_head_diag | block | - | GAP | `3cc4bbebad3e` |
-| 2255 | strand_wall_probe | block | - | GAP | `1aea61c5b159` |
-| 2270 | strand_wall_probe | block | - | GAP | `9dfab6cc06a8` |
-| 2286 | strand_wall_probe | block | - | GAP | `fb258932bebf` |
-| 2297 | strand_wall_probe | block | - | GAP | `0d8dd2da2111` |
-| 2307 | strand_wall_probe | block | - | GAP | `9f0f03107823` |
-| 2322 | strand_wall_probe | block | - | GAP | `d873eb61ac49` |
-| 2345 | strand_wall_probe | block | - | GAP | `b14b7387e9b0` |
-| 2360 | strand_wall_probe | block | - | GAP | `571ec4de9a69` |
-| 2428 | stale_claim_healed | block | - | GAP | `8d0c23bde531` |
-| 2464 | stale_claim_healed | block | - | GAP | `5ea7be4ba445` |
-| 2516 | stale_oncpu_healed | block | - | GAP | `3e4c070731fa` |
-| 2527 | stale_oncpu_healed | block | - | GAP | `472c655a4440` |
-| 2608 | claim_inject_scan | block | - | GAP | `8c03a67565aa` |
-| 2616 | claim_inject_scan | block | - | GAP | `097b1072b794` |
-| 2642 | oncpu_inject_scan | block | - | GAP | `416486386c70` |
-| 2650 | oncpu_inject_scan | block | - | GAP | `2a0d040d0403` |
-| 2715 | claim_sweep | block | - | GAP | `c75cbe7ec91c` |
-| 2719 | claim_sweep | block | volatile,ptr-ops | GAP | `1b5bbf897454` |
-| 2840 | pick_next | block | - | GAP | `5a926ad6758e` |
-| 2920 | pick_next_cpu | block | - | GAP | `f3363d2a6311` |
-| 2924 | pick_next_cpu | block | - | GAP | `148c720ceb76` |
-| 2995 | pick_next_cpu | block | volatile,ptr-ops | GAP | `b2fe482ad566` |
-| 3028 | pick_next_cpu | block | volatile,ptr-ops | GAP | `7ceaa8d05d29` |
-| 3091 | pick_next_cpu | block | volatile,ptr-ops | GAP | `9f6f365f57e8` |
-| 3171 | pick_next_cpu | block | volatile,ptr-ops | GAP | `63a939c8ee87` |
-| 3251 | pick_next_cpu | block | - | GAP | `432d30ba222c` |
-| 3276 | pick_next_cpu | block | - | GAP | `25e32f61df06` |
-| 3373 | pick_next_cpu | block | - | GAP | `84ae22ecb823` |
-| 3510 | pick_next_cpu | block | - | GAP | `c6a10e134e15` |
-| 3645 | update_curr | block | - | GAP | `c6cf3349c9ac` |
-| 3776 | clear | block | - | GAP | `445fd8300aaf` |
-| 3781 | clear | block | - | GAP | `e80040dc7abd` |
-| 3790 | clear | block | - | GAP | `0ff77ca14eef` |
-| 3815 | <module> | unsafe-impl | - | GAP | `ffa7e3139c0e` |
-| 3816 | <module> | unsafe-impl | - | GAP | `982a4be87407` |
-| 3911 | select_task_rq | block | - | GAP | `f35959fa01b0` |
-
-### kernel/src/sched/rt.rs (20)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 125 | highest_linked_user_prio | block | - | GAP | `44b673b67f80` |
-| 130 | highest_linked_user_prio | block | ptr-ops,layout-meta | GAP | `acc4d9ddd064` |
-| 134 | highest_linked_user_prio | block | - | GAP | `49d743ec81d9` |
-| 137 | highest_linked_user_prio | block | - | GAP | `b8cb6ad7ce7a` |
-| 161 | walk_prio | block | - | GAP | `efbc26e44837` |
-| 166 | walk_prio | block | ptr-ops,layout-meta | GAP | `e7e06032bb6e` |
-| 171 | walk_prio | block | - | GAP | `ce2df2c4d08e` |
-| 244 | enqueue | block | ptr-ops | GAP | `05133121fc4f` |
-| 310 | dequeue | block | - | GAP | `c8473b2fab51` |
-| 371 | is_linked | block | ptr-ops | GAP | `7f1c70a9fa09` |
-| 397 | force_unlink | block | - | GAP | `d2a707417a22` |
-| 464 | pick_next | block | ptr-ops,layout-meta | GAP | `80d88fe17ebd` |
-| 487 | peek_next | block | ptr-ops,layout-meta | GAP | `96c1baf86b32` |
-| 550 | pick_next_cpu | block | ptr-ops,layout-meta | GAP | `a68894d75c93` |
-| 568 | pick_next_cpu | block | - | GAP | `6c93d37c945e` |
-| 594 | pick_next_cpu | block | - | GAP | `8590a9128266` |
-| 624 | pick_next_cpu | block | - | GAP | `731ff3f421b9` |
-| 666 | <module> | unsafe-impl | - | GAP | `916f395cb5d6` |
-| 667 | <module> | unsafe-impl | - | GAP | `120cf45d8881` |
-| 815 | get_rr_interval | block | - | GAP | `e5073ce3dd0e` |
-
-### kernel/src/sched/sched.rs (201)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 92 | <module> | unsafe-impl | - | GAP | `e6dd4f64b434` |
-| 331 | arm_dl_replenish_timer | block | - | GAP | `8243eae28f91` |
-| 356 | <module> | unsafe-fn | - | GAP | `e9f8f355ff5b` |
-| 434 | rt_wedge_dump_tick | block | - | GAP | `1fd6ba7d9f46` |
-| 528 | rt_bandwidth_tick | block | - | GAP | `a924d01a1782` |
-| 591 | unlock_irqretain | block | - | GAP | `021aa64f9bff` |
-| 601 | deref | block | - | GAP | `899a144ca085` |
-| 608 | deref_mut | block | - | GAP | `760c47e8bfcf` |
-| 625 | drop | block | - | GAP | `4e8cba0754cf` |
-| 640 | deref | block | - | GAP | `02a7cbf87694` |
-| 647 | deref_mut | block | - | GAP | `e607c930184c` |
-| 654 | drop | block | - | GAP | `f11f92731e0b` |
-| 847 | grq_current_fp | block | asm | GAP | `88ea5cd80b42` |
-| 852 | grq_current_fp | block | asm | GAP | `854b7e927029` |
-| 857 | grq_current_fp | block | asm | GAP | `55caccc4c1bd` |
-| 948 | grq_dump_holder | block | - | GAP | `ee587959e155` |
-| 979 | grq_dump_holder | block | - | GAP | `68d9ac3f3ecc` |
-| 988 | grq_dump_holder | block | - | GAP | `edc68a701054` |
-| 1017 | grq_dump_holder | block | ptr-ops | GAP | `532c9923194a` |
-| 1041 | grq_dump_holder | block | - | GAP | `7e0f17f80ee1` |
-| 1043 | grq_dump_holder | block | - | GAP | `c5da4732c25a` |
-| 1051 | grq_dump_holder | block | volatile,ptr-ops | GAP | `df1e7f1bbc4e` |
-| 1131 | grq_held_here | block | - | GAP | `5b98788d60d2` |
-| 1135 | <module> | unsafe-fn | - | GAP | `8b1aa57accd1` |
-| 1168 | grq_init | block | - | GAP | `6b709069a278` |
-| 1179 | grq | block | - | GAP | `1a4618bb50da` |
-| 1291 | kernel_task_ptr_range_ok | block | - | GAP | `40e06bc5f35e` |
-| 1360 | try_grq_lock | block | - | GAP | `2b7599c44790` |
-| 1645 | member_release_stale_ownership | block | - | GAP | `758d5899a0c7` |
-| 1870 | pick_gen_publish | block | - | GAP | `d2289c819837` |
-| 2007 | build_sigchld_info | block | - | GAP | `50e11e29cffc` |
-| 2076 | process_deferred_exit_pid | block | - | GAP | `ad8b7dee017e` |
-| 2111 | process_deferred_exit_notify_cpu | block | - | GAP | `a61a9f228524` |
-| 2162 | need_resched | block | - | GAP | `afc96d20d717` |
-| 2248 | set_need_resched | block | - | GAP | `2a11baca69d3` |
-| 2259 | clear_need_resched | block | - | GAP | `37010fe11aa7` |
-| 2277 | resched_cpu | block | - | GAP | `afdfd46997cd` |
-| 2407 | preempt_check_wake | block | - | GAP | `8fbe6c11d7cd` |
-| 2496 | sched_hist_refuse | block | - | GAP | `13a6b09cdf39` |
-| 2514 | sched_hist_link | block | - | GAP | `65892423f59b` |
-| 2527 | sched_hist_pick | block | - | GAP | `5d573a72cdfb` |
-| 2554 | ww_sched_snapshot | block | no-preempt | GAP | `f7b5cfa3a7c4` |
-| 2578 | idle_task_ptr | block | - | GAP | `cc0a1ab1fbe2` |
-| 2592 | ww_cfs_geometry | block | - | GAP | `5c539c836708` |
-| 2609 | ww_cfs_tie_mass | block | - | GAP | `bfb23be64a95` |
-| 2634 | ww_stalled_cpu_state | block | no-preempt | GAP | `7da97d2437dd` |
-| 2649 | this_cpu | block | - | GAP | `616e54918d45` |
-| 2662 | this_cpu_mut | block | - | GAP | `3fb7a71b544f` |
-| 2672 | cpu_state | block | - | GAP | `c5de2ca3c6b8` |
-| 2679 | cpu_state_mut | block | - | GAP | `13cd4469750a` |
-| 2721 | init_per_cpu_rq | block | - | GAP | `5af1113499b5` |
-| 2733 | init_secondary | block | ptr-ops | GAP | `f67d067c9303` |
-| 2766 | clear_trap_scratch | block | asm | GAP | `9843a041ed5b` |
-| 2797 | init | block | - | GAP | `5473ae1ef7bc` |
-| 2936 | alloc_task_slot | block | ptr-ops | GAP | `6544b87ee36d` |
-| 2946 | alloc_task_slot | block | ptr-ops | GAP | `a44e862a9676` |
-| 2953 | alloc_task_slot | block | - | GAP | `844dab6851a9` |
-| 3068 | free_task_slot | block | - | GAP | `fb9ded699d5d` |
-| 3095 | free_task_slot | block | - | GAP | `e8b62ae2f5e1` |
-| 3137 | free_task_slot | block | - | GAP | `57a2b780c815` |
-| 3194 | free_task_slot | block | - | GAP | `a17df7ac286a` |
-| 3231 | free_task_slot | block | - | GAP | `b8cd47b8539e` |
-| 3259 | free_task_slot | block | - | GAP | `8732c933acf2` |
-| 3278 | free_task_slot | block | - | GAP | `5414d149b9aa` |
-| 3284 | free_task_slot | block | - | GAP | `6b552f0f7a9b` |
-| 3306 | free_task_slot | block | - | GAP | `f4b7e89875b5` |
-| 3342 | free_task_slot | block | - | GAP | `cb137867687b` |
-| 3349 | free_task_slot | block | volatile,ptr-ops | GAP | `2cd78d442e1d` |
-| 3447 | preempt_check_wake_sync | block | - | GAP | `524c1378241f` |
-| 3608 | schedule | block | - | GAP | `bceb3f95058a` |
-| 3666 | terminal_release_grq_if_held | block | - | GAP | `52cbf0f749d7` |
-| 3694 | terminal_release_grq_if_held | block | - | GAP | `9e2a209c5df0` |
-| 3697 | terminal_release_grq_if_held | block | - | GAP | `abc690316fd6` |
-| 3759 | schedule_dead_never_returns | block | no-preempt | GAP | `fff0ad64adaf` |
-| 3856 | schedule_dead_never_returns | block | - | GAP | `15b6346eb2f9` |
-| 3857 | schedule_dead_never_returns | block | no-preempt | GAP | `1f088d1e84b2` |
-| 3858 | schedule_dead_never_returns | block | - | GAP | `7743cda48005` |
-| 3871 | schedule_dead_never_returns | block | - | GAP | `502072ef31f8` |
-| 3889 | schedule_dead_never_returns | block | - | GAP | `44c332909c39` |
-| 3918 | <module> | unsafe-fn | ptr-ops,no-preempt | GAP | `adf7d8a32c97` |
-| 3954 | __schedule | block | - | GAP | `3330ce891bb4` |
-| 4129 | __schedule | block | - | GAP | `a623dc21af69` |
-| 4132 | __schedule | block | - | GAP | `70315cc2da56` |
-| 4143 | __schedule | block | - | GAP | `2580894bc679` |
-| 4144 | __schedule | block | - | GAP | `e86726511652` |
-| 4150 | __schedule | block | - | GAP | `cc22c1914e79` |
-| 4151 | __schedule | block | - | GAP | `ffb6775e74a0` |
-| 4157 | __schedule | block | - | GAP | `c578aeb18b71` |
-| 4166 | __schedule | block | - | GAP | `7579b7f9c199` |
-| 4167 | __schedule | block | - | GAP | `b9c58afe1fb5` |
-| 4863 | __schedule | block | - | GAP | `2fbc8b1baa3b` |
-| 4919 | __schedule | block | - | GAP | `ff8fc233b8e1` |
-| 4977 | <module> | unsafe-fn | - | GAP | `19c296320844` |
-| 5352 | <module> | unsafe-fn | no-preempt | GAP | `8e017b62de86` |
-| 5552 | <module> | unsafe-fn | - | GAP | `42d733df8bb4` |
-| 5632 | <module> | unsafe-fn | - | GAP | `4512091d590c` |
-| 5651 | <module> | unsafe-fn | - | GAP | `db9fc85d8b21` |
-| 5970 | enqueue_task | block | - | GAP | `1e925fab4b09` |
-| 6038 | steer_task_cpu | block | - | GAP | `12879532b19a` |
-| 6229 | ww_record | block | - | GAP | `51b86a5502bd` |
-| 6406 | w2_refusal_census | block | - | GAP | `6c121883ae55` |
-| 6465 | wake_up_enqueue_opt | block | volatile,ptr-ops,no-preempt | GAP | `52eb6c417ec1` |
-| 6682 | wake_up_enqueue_opt | block | volatile,ptr-ops | GAP | `3ce7e8d46b48` |
-| 6687 | wake_up_enqueue_opt | block | - | GAP | `35afa6ed55f6` |
-| 6691 | wake_up_enqueue_opt | block | - | GAP | `203ed0d65dae` |
-| 6795 | wake_up_enqueue_opt | block | volatile,ptr-ops | GAP | `c6e15b9ae409` |
-| 6796 | wake_up_enqueue_opt | block | volatile,ptr-ops | GAP | `feea0ec5d212` |
-| 6799 | wake_up_enqueue_opt | block | volatile,ptr-ops | GAP | `5ed51441e788` |
-| 6802 | wake_up_enqueue_opt | block | volatile,ptr-ops | GAP | `e702213e9b0d` |
-| 6874 | wake_up_enqueue_opt | block | volatile | GAP | `3538beb357a4` |
-| 7619 | monopolist_census | block | - | GAP | `2cf8ec3282b9` |
-| 7636 | monopolist_census | block | - | GAP | `1b0bfccf1a86` |
-| 7653 | monopolist_census | block | - | GAP | `f75f10591024` |
-| 7687 | monopolist_census | block | volatile,ptr-ops | GAP | `988f4728a81e` |
-| 7849 | runq_strand_census | block | ptr-ops | GAP | `ed151253e50e` |
-| 8047 | runq_strand_census | block | - | GAP | `c3f6e10b848a` |
-| 8123 | ffrt_wait_census | block | - | GAP | `e8d119daa6ca` |
-| 8277 | grq_diag_cpu_currents | block | - | GAP | `9a49d088b1b5` |
-| 8301 | check_cfs_preempt | block | - | GAP | `c180c4833465` |
-| 8342 | <module> | unsafe-fn | - | GAP | `bc390e83b900` |
-| 8426 | check_rt_preempt | block | - | GAP | `a083b7c349ac` |
-| 8450 | <module> | unsafe-fn | - | GAP | `393f4ead6c50` |
-| 8474 | check_dl_preempt | block | - | GAP | `3789362f38c8` |
-| 8558 | change_task_policy | block | - | GAP | `633408917978` |
-| 8571 | change_task_policy | block | - | GAP | `c5473b6bab35` |
-| 8585 | change_task_policy | block | - | GAP | `420a3b5a9008` |
-| 8588 | change_task_policy | block | - | GAP | `4b07f7e307ad` |
-| 8591 | change_task_policy | block | - | GAP | `6f46576951e2` |
-| 8620 | change_task_policy | block | - | GAP | `c3b320f0d23b` |
-| 8621 | change_task_policy | block | - | GAP | `cb8d90f4ab18` |
-| 8653 | change_task_policy | block | - | GAP | `3df0de572e4a` |
-| 8666 | change_task_policy | block | - | GAP | `80a4a2e7c71a` |
-| 8670 | change_task_policy | block | - | GAP | `7c8390d2631e` |
-| 8672 | change_task_policy | block | - | GAP | `db0b250c09ee` |
-| 8672 | change_task_policy | block | - | GAP | `d0f6298a5171` |
-| 8676 | change_task_policy | block | - | GAP | `de7398a044b5` |
-| 8676 | change_task_policy | block | - | GAP | `ca87aae89768` |
-| 8832 | scheduler_tick | block | volatile,ptr-ops | GAP | `e69a093df469` |
-| 8852 | scheduler_tick | block | no-preempt | GAP | `e4f39ad1b553` |
-| 8893 | scheduler_tick | block | - | GAP | `3ca4be05e566` |
-| 8978 | scheduler_tick | block | - | GAP | `e236ec58314e` |
-| 8981 | scheduler_tick | block | - | GAP | `2057d4ef153f` |
-| 8984 | scheduler_tick | block | - | GAP | `c8b3add0c3a6` |
-| 9029 | scheduler_tick | block | - | GAP | `26ff634d0a1d` |
-| 9056 | scheduler_tick | block | - | GAP | `d6f259d95e7a` |
-| 9204 | scheduler_tick | block | - | GAP | `63da130b5898` |
-| 9274 | scheduler_tick | block | - | GAP | `3bed7ac58e98` |
-| 9322 | scheduler_tick | block | - | GAP | `a9801e0dc33b` |
-| 9342 | scheduler_tick | block | - | GAP | `2e453e128f16` |
-| 9347 | scheduler_tick | block | - | GAP | `ea6683b30b08` |
-| 9352 | scheduler_tick | block | - | GAP | `5727e90a1188` |
-| 9428 | scheduler_tick | block | - | GAP | `74e8cfc47e50` |
-| 9456 | scheduler_tick | block | - | GAP | `d5a1880f5f3f` |
-| 9742 | scheduler_tick | block | - | GAP | `ca050949809d` |
-| 9760 | scheduler_tick | block | - | GAP | `0df562bb14e4` |
-| 9796 | scheduler_tick | block | - | GAP | `3debc7155e3a` |
-| 9845 | scheduler_tick | block | - | GAP | `2a7df98fa281` |
-| 9855 | scheduler_tick | block | - | GAP | `7a44e17c0029` |
-| 9860 | scheduler_tick | block | - | GAP | `0ba8df3b3c4b` |
-| 9950 | scheduler_tick | block | volatile,ptr-ops | GAP | `0c8af5c73c6e` |
-| 9985 | scheduler_tick | block | - | GAP | `94ed63f48d20` |
-| 9999 | scheduler_tick | block | - | GAP | `b6373947cff2` |
-| 10048 | scheduler_tick | block | volatile,ptr-ops | GAP | `f9b91e4535bd` |
-| 10116 | scheduler_tick | block | - | GAP | `fa7979bef128` |
-| 10147 | scheduler_tick | block | - | GAP | `d1ca678e283f` |
-| 10217 | scheduler_tick | block | - | GAP | `5af0604d446c` |
-| 10346 | <module> | unsafe-fn | ptr-ops,no-preempt | GAP | `9391e40454e0` |
-| 10505 | schedule_tail | block | - | GAP | `935a38221309` |
-| 10548 | grq_cfs_adjust | block | ptr-ops | GAP | `e20c0ccccd2d` |
-| 10643 | current | block | - | GAP | `a27b5facac1d` |
-| 10653 | get_current_pid | block | - | GAP | `94564d1bc395` |
-| 10663 | get_current_ppid | block | - | GAP | `1bced8242d9a` |
-| 10756 | orphan_watch_confirm | block | - | GAP | `cba8ec3222d9` |
-| 10885 | orphan_watch_confirm | block | - | GAP | `4c49a65a782a` |
-| 11016 | <module> | unsafe-fn | - | GAP | `27dbdfc57136` |
-| 11048 | r56_print_msg | block | - | GAP | `ca40b285cc69` |
-| 11080 | r56_print_pid | block | - | GAP | `5d26d3bc6492` |
-| 11132 | harvest_print_parked | block | volatile,ptr-ops | GAP | `afbcb1fe2276` |
-| 11229 | task_is_dying | block | - | GAP | `27b36ad12f70` |
-| 11267 | harvest_relink | block | - | GAP | `f2ae7efa74e7` |
-| 11514 | republish_current_after_abort | block | - | GAP | `edbea0f2a9ac` |
-| 11584 | abort_next_release_orphans | block | volatile,ptr-ops | GAP | `a960ba295b73` |
-| 11702 | <module> | unsafe-fn | ptr-ops,no-preempt | GAP | `cf985b591c4a` |
-| 11739 | harvest_orphan_tasks | block | - | GAP | `35ffaca7f2ac` |
-| 11759 | harvest_orphan_tasks | block | - | GAP | `7fbc1eb68a45` |
-| 11763 | harvest_orphan_tasks | block | - | GAP | `8b93e55f191f` |
-| 11812 | harvest_orphan_tasks | block | no-preempt | GAP | `bb8d8c926076` |
-| 11920 | lp_idle_lie_report | block | no-preempt | GAP | `cce06488c68f` |
-| 12021 | idle_heal_own_slot | block | - | GAP | `25c6c3bd6a84` |
-| 12025 | idle_heal_own_slot | block | - | GAP | `e796a9623477` |
-| 12029 | idle_heal_own_slot | block | - | GAP | `9514ed4867d4` |
-| 12194 | relink_unlinked_running_phantoms | block | volatile,ptr-ops,no-preempt | GAP | `3bc80beee718` |
-| 12390 | idle_guard_sp | block | asm | GAP | `8d614b9ce495` |
-| 12397 | idle_guard_sp | block | asm | GAP | `e516d50954cc` |
-| 12404 | idle_guard_sp | block | asm | GAP | `5e1816a98f6d` |
-| 12480 | cpu_idle_loop | block | - | GAP | `26e50f784d2d` |
-| 12507 | cpu_idle_loop | block | - | GAP | `2481ba2652e2` |
-| 12515 | cpu_idle_loop | block | - | GAP | `4302328a2ed4` |
-| 12556 | cpu_idle_loop | block | - | GAP | `2a481abf40c6` |
-| 12564 | cpu_idle_loop | block | - | GAP | `ff1e00dcc874` |
-| 12710 | cpu_idle_loop | block | - | GAP | `cdc54c9aa858` |
-
-### kernel/src/sched/sched_ev.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 73 | <module> | unsafe-impl | - | GAP | `8dd21cf71c11` |
-| 113 | sched_ev | block | - | GAP | `55d27da8a959` |
-| 177 | sched_ev_drain | block | - | GAP | `4e5f989129bb` |
-
-### kernel/src/sched/wakewatch.rs (8)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 156 | note_wake | block | - | GAP | `0e419238ee94` |
-| 197 | check_picked | block | - | GAP | `c20725c578a1` |
-| 237 | check_picked | block | - | GAP | `07a9fc4dd7f6` |
-| 285 | check_picked | block | - | GAP | `4fcfea83faca` |
-| 293 | check_picked | block | - | GAP | `515e7ec075fd` |
-| 310 | check_picked | block | no-preempt | GAP | `22a541d335f7` |
-| 350 | check_picked | block | no-preempt | GAP | `ab91ab6f5c19` |
-| 634 | stallwatch_tick | block | - | GAP | `ab73367a43a0` |
-
-## process
-
-### kernel/src/process/coredump.rs (28)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 134 | <module> | unsafe-fn | raw-construct,ptr-ops | GAP | `a84500c120fa` |
-| 143 | build_prstatus | block | - | GAP | `6400727bcddf` |
-| 156 | build_prstatus | block | - | GAP | `506e90afb7c0` |
-| 159 | build_prstatus | block | raw-construct,ptr-ops | GAP | `36fa93f0b6d5` |
-| 185 | <module> | unsafe-fn | - | GAP | `83743592d8d0` |
-| 195 | build_prpsinfo | block | - | GAP | `908604623ed2` |
-| 206 | build_prpsinfo | block | - | GAP | `9ff606d203d8` |
-| 214 | build_prpsinfo | block | - | GAP | `09a1a02a907c` |
-| 233 | <module> | unsafe-fn | - | GAP | `a20fcec0bb73` |
-| 241 | expand_core_pattern | block | - | GAP | `b3af2a3f58f6` |
-| 247 | expand_core_pattern | block | - | GAP | `33ced3382dae` |
-| 266 | expand_core_pattern | block | - | GAP | `3d252e05ab35` |
-| 306 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `ebe747d256e2` |
-| 322 | dump_read | block | - | GAP | `dad7ba141e27` |
-| 333 | dump_read | block | ptr-ops | GAP | `fb54629137b6` |
-| 347 | <module> | unsafe-fn | raw-construct,ptr-ops | GAP | `17850acfcb38` |
-| 354 | do_coredump | block | - | GAP | `531d1bb7f6b4` |
-| 367 | do_coredump | block | - | GAP | `64a1546c2a31` |
-| 405 | do_coredump | block | - | GAP | `98d0a80f2dbe` |
-| 427 | do_coredump | block | - | GAP | `76fef5850d27` |
-| 459 | do_coredump | block | - | GAP | `ee1a871a4a34` |
-| 464 | do_coredump | block | - | GAP | `c6040372ba8e` |
-| 484 | do_coredump | block | - | GAP | `eaa45a06ad8f` |
-| 513 | do_coredump | block | raw-construct,ptr-ops | GAP | `cfaa835fd857` |
-| 554 | do_coredump | block | - | GAP | `42a466cf8b51` |
-| 567 | do_coredump | block | - | GAP | `4c4b6b0d0a91` |
-| 569 | do_coredump | block | - | GAP | `f5ef75c47f88` |
-| 580 | do_coredump | block | - | GAP | `e0225c86a6c6` |
-
-### kernel/src/process/exec.rs (52)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 51 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `17af01f8de9b` |
-| 69 | copy_user_image | block | ptr-ops | GAP | `e35e1386dded` |
-| 131 | do_execve_elf | block | - | GAP | `42d70627714e` |
-| 135 | do_execve_elf | block | - | GAP | `f6c1945c6bf3` |
-| 150 | do_execve_elf | block | - | GAP | `139806ddd004` |
-| 159 | do_execve_elf | block | - | GAP | `9f1f0c1ad32e` |
-| 163 | do_execve_elf | block | - | GAP | `21f93a9803db` |
-| 179 | do_execve_elf | block | - | GAP | `7299f01c91f8` |
-| 201 | do_execve_elf | block | - | GAP | `7ed8b2fb01f7` |
-| 313 | drop | block | - | GAP | `a081a7ada55c` |
-| 349 | do_execve_elf | block | - | GAP | `18f2c8cdb86a` |
-| 369 | do_execve_elf | block | - | GAP | `69cafaf2af9c` |
-| 400 | do_execve_elf | block | - | GAP | `1a7db24ed2b3` |
-| 411 | do_execve_elf | block | volatile,ptr-ops | GAP | `3693cf7b3754` |
-| 429 | do_execve_elf | block | - | GAP | `b8b9fbad5bf3` |
-| 440 | do_execve_elf | block | volatile,ptr-ops | GAP | `59b84d9d037b` |
-| 451 | do_execve_elf | block | - | GAP | `7892942aca3e` |
-| 481 | do_execve_elf | block | addr-arith | GAP | `92e9d892a00c` |
-| 497 | do_execve_elf | block | - | GAP | `bc8a05a54471` |
-| 522 | do_execve_elf | block | - | GAP | `10641182bdfd` |
-| 562 | do_execve_elf | block | - | GAP | `87d346e6c51a` |
-| 611 | do_execve_elf | block | - | GAP | `55af7f58cf03` |
-| 646 | do_execve_elf | block | - | GAP | `670672db17d2` |
-| 688 | do_execve_elf | block | - | GAP | `dd8a1898b35c` |
-| 711 | do_execve_elf | block | - | GAP | `10bb08a5831a` |
-| 718 | do_execve_elf | block | - | GAP | `3409c3a7c585` |
-| 738 | do_execve_elf | block | - | GAP | `15f7bc4f244d` |
-| 746 | do_execve_elf | block | - | GAP | `535aa5f738a8` |
-| 756 | do_execve_elf | block | - | GAP | `f4bd44cdde01` |
-| 784 | do_execve_elf | block | - | GAP | `57e5324da620` |
-| 798 | do_execve_elf | block | - | GAP | `738c8663e09b` |
-| 802 | do_execve_elf | block | volatile,ptr-ops | GAP | `61d2783d8336` |
-| 817 | do_execve_elf | block | - | GAP | `b7c29eac23a0` |
-| 836 | do_execve_elf | block | - | GAP | `d22bbdf7355d` |
-| 875 | do_execve_elf | block | - | GAP | `4fb02f98eea0` |
-| 920 | do_execve_elf | block | - | GAP | `668b45b2b3dc` |
-| 1041 | do_execve_elf | block | - | GAP | `d44c9d4652b6` |
-| 1122 | do_execve_elf | block | - | GAP | `a996f6b65267` |
-| 1199 | do_execve_elf | block | - | GAP | `bf51e2755548` |
-| 1205 | do_execve_elf | block | volatile,ptr-ops,addr-arith | GAP | `c54c75901cb8` |
-| 1235 | do_execve_elf | block | - | GAP | `8d0371ed0e8a` |
-| 1262 | do_execve_elf | block | - | GAP | `b7b169989609` |
-| 1356 | do_execve_elf | block | - | GAP | `acbafa8e4ae8` |
-| 1425 | do_execve_elf | block | - | GAP | `a0104f8f8e9d` |
-| 1445 | do_execve_elf | block | - | GAP | `4a86da4f36d9` |
-| 1451 | do_execve_elf | block | - | GAP | `17a86068999f` |
-| 1481 | do_execve_elf | block | - | GAP | `a6727f1009f5` |
-| 1573 | do_execve_elf | block | - | GAP | `e6de6d7d9d7c` |
-| 1606 | do_execve_elf | block | - | GAP | `e814c7bda886` |
-| 1652 | do_execve_elf | block | - | GAP | `b822322abd6d` |
-| 1714 | do_execve_elf | block | - | GAP | `2b4272279a76` |
-| 1737 | do_execve_elf | block | - | GAP | `f2d29c8edf59` |
-
-### kernel/src/process/exit.rs (96)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 46 | <module> | unsafe-fn | ptr-ops | GAP | `adfc49a4bbd4` |
-| 80 | exit_robust_list | unsafe-fn | ptr-ops | GAP | `349b34437d49` |
-| 107 | exit_robust_list | unsafe-fn | ptr-ops | GAP | `240a1b34c8a6` |
-| 125 | exit_robust_list | unsafe-fn | ptr-ops | GAP | `95b05bc45f6e` |
-| 141 | exit_robust_list | block | ptr-ops | GAP | `524e36ed925c` |
-| 164 | <module> | unsafe-fn | ptr-ops | GAP | `31193ee894e4` |
-| 213 | kill_other_threads | block | volatile,ptr-ops | GAP | `e7d0b70ec78b` |
-| 384 | kill_other_threads | block | - | GAP | `d5efde33225a` |
-| 388 | kill_other_threads | block | - | GAP | `a8d4624310eb` |
-| 390 | kill_other_threads | block | - | GAP | `acf37209ff25` |
-| 399 | kill_other_threads | block | - | GAP | `a7176694f382` |
-| 453 | wait_for_thread_group_death | block | - | GAP | `5ea1654097d1` |
-| 457 | wait_for_thread_group_death | block | - | GAP | `002295a2973f` |
-| 463 | wait_for_thread_group_death | block | - | GAP | `7482dc4fc01a` |
-| 482 | de_thread | block | - | GAP | `08ec02c58f54` |
-| 517 | <module> | unsafe-fn | ptr-ops | GAP | `c7415a5d13ac` |
-| 702 | sweep_dead_threads | block | - | GAP | `f9c9d0e035b1` |
-| 713 | sweep_dead_threads | block | - | GAP | `8acd243fff72` |
-| 734 | sweep_dead_threads | block | - | GAP | `558a964f8c57` |
-| 741 | sweep_dead_threads | block | - | GAP | `573aeda23972` |
-| 759 | sweep_dead_threads | block | - | GAP | `e00476d537ab` |
-| 769 | sweep_dead_threads | block | - | GAP | `9f0f1dd0e983` |
-| 785 | sweep_dead_threads | block | - | GAP | `1a72a6822026` |
-| 786 | sweep_dead_threads | block | - | GAP | `568c48c57a7d` |
-| 793 | sweep_dead_threads | block | - | GAP | `ca6965cc8507` |
-| 824 | <module> | unsafe-fn | - | GAP | `efb2dc57c8fe` |
-| 872 | release_task | block | - | GAP | `ff3dbe4a9b75` |
-| 892 | release_task | block | - | GAP | `ff95fae730e3` |
-| 937 | release_task | block | - | GAP | `4cccf21f3917` |
-| 1081 | <module> | unsafe-fn | ptr-ops | GAP | `5b6d139d2a65` |
-| 1215 | do_exit | block | - | GAP | `ee6f93f40dd5` |
-| 1228 | do_exit | block | - | GAP | `e2fbe52788d9` |
-| 1259 | do_exit | block | - | GAP | `c26e022531e0` |
-| 1265 | do_exit | block | - | GAP | `13dd43835e83` |
-| 1280 | do_exit | block | - | GAP | `e92e40f24831` |
-| 1312 | do_exit | block | - | GAP | `047c8de9e457` |
-| 1333 | do_exit | block | - | GAP | `fc926d47de19` |
-| 1337 | do_exit | block | - | GAP | `5873e617989f` |
-| 1338 | do_exit | block | - | GAP | `9147569d9cca` |
-| 1341 | do_exit | block | - | GAP | `cd64806d61fc` |
-| 1361 | do_exit | block | - | GAP | `4d578fa69c57` |
-| 1454 | do_exit | block | - | GAP | `56cfb92eb87f` |
-| 1455 | do_exit | block | - | GAP | `ac9c96868305` |
-| 1459 | do_exit | block | - | GAP | `ac7ef5476f63` |
-| 1471 | do_exit | block | - | GAP | `f1a520152ffe` |
-| 1473 | do_exit | block | - | GAP | `93f64f34fafd` |
-| 1487 | do_exit | block | - | GAP | `efdccece9de6` |
-| 1492 | do_exit | block | - | GAP | `e52e1b3309d2` |
-| 1493 | do_exit | block | - | GAP | `41e291222ca8` |
-| 1505 | do_exit | block | - | GAP | `919346ed8794` |
-| 1506 | do_exit | block | - | GAP | `b874e32adacc` |
-| 1507 | do_exit | block | - | GAP | `26a3022524d3` |
-| 1508 | do_exit | block | - | GAP | `f24b95247ae0` |
-| 1525 | do_exit | block | - | GAP | `a883ba8f9a16` |
-| 1534 | do_exit | block | - | GAP | `974b4aff2e97` |
-| 1540 | do_exit | block | - | GAP | `594fb3382387` |
-| 1544 | do_exit | block | - | GAP | `fc7f3bc90ae7` |
-| 1605 | do_exit | block | - | GAP | `56c842ec6b02` |
-| 1613 | do_exit | block | - | GAP | `7f93115265e7` |
-| 1646 | do_exit | block | - | GAP | `35842f3e174e` |
-| 1650 | do_exit | block | - | GAP | `2a73b523359d` |
-| 1652 | do_exit | block | - | GAP | `9ba999b152fb` |
-| 1658 | do_exit | block | - | GAP | `cc725fccf237` |
-| 1662 | do_exit | block | - | GAP | `65c2c0cd8b14` |
-| 1689 | do_exit | block | - | GAP | `371bdde04a49` |
-| 1706 | do_exit | block | - | GAP | `cd082ab07334` |
-| 1707 | do_exit | block | - | GAP | `a824b7346d98` |
-| 1709 | do_exit | block | - | GAP | `357916ed42b2` |
-| 1720 | do_exit | block | - | GAP | `0ed2f8831729` |
-| 1724 | do_exit | block | - | GAP | `a24cc398d761` |
-| 1734 | do_exit | block | - | GAP | `021e904ae381` |
-| 1747 | do_exit | block | - | GAP | `19d3e6b7b7c2` |
-| 1769 | do_exit | block | ptr-ops | GAP | `278804c72296` |
-| 1916 | do_exit | block | ptr-ops | GAP | `fe17ab000214` |
-| 2095 | do_exit | block | - | GAP | `6abf3786eaed` |
-| 2160 | do_exit | block | - | GAP | `58d14f4be52a` |
-| 2281 | do_exit | block | - | GAP | `77be4b58971b` |
-| 2288 | do_exit | block | - | GAP | `723fa6b390b5` |
-| 2389 | do_exit | block | - | GAP | `6588dfe48014` |
-| 2460 | do_exit_group | block | - | GAP | `3a9e78c1cc2e` |
-| 2461 | do_exit_group | block | - | GAP | `035607facaf5` |
-| 2464 | do_exit_group | block | - | GAP | `c8c9cdefab7d` |
-| 2477 | do_exit_group | block | - | GAP | `ecb0940f603d` |
-| 2500 | <module> | unsafe-fn | ptr-ops | GAP | `aedfc409b612` |
-| 2764 | <module> | unsafe-fn | - | GAP | `1636dfd4c2c5` |
-| 2819 | <module> | unsafe-fn | ptr-ops | GAP | `796b549760fd` |
-| 2904 | wait4_park_audit | block | - | GAP | `b81c148197aa` |
-| 2974 | wait4_park_audit | block | - | GAP | `e1eaa73f8b58` |
-| 3104 | do_wait | block | - | GAP | `6f188aa37bad` |
-| 3127 | do_wait | block | ptr-ops | GAP | `ec431ca7e804` |
-| 3273 | do_wait | block | ptr-ops | GAP | `e8bf8468135f` |
-| 3345 | do_wait | block | - | GAP | `a017b05d988a` |
-| 3430 | do_wait_nonblock | block | ptr-ops | GAP | `d78c91c5586b` |
-| 3540 | do_wait_nonblock | block | - | GAP | `31341691b5cf` |
-| 3645 | <module> | unsafe-fn | ptr-ops | GAP | `c5c654f292c5` |
-| 3693 | do_waitid | block | ptr-ops | GAP | `464f24480b12` |
-
-### kernel/src/process/fork.rs (12)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 108 | copy_thread | block | asm,ptr-ops,ffi | GAP | `ab4ee9f52d96` |
-| 129 | copy_thread | block | ptr-ops | GAP | `c8cd0176113d` |
-| 207 | copy_thread | block | - | GAP | `34dfbda90902` |
-| 227 | copy_thread | block | asm | GAP | `7d0ecbe3edc9` |
-| 388 | do_clone | block | - | GAP | `b74b7d25a118` |
-| 403 | do_clone | block | volatile,ptr-ops,addr-arith | GAP | `b7806d9d81a8` |
-| 670 | do_clone | unsafe-fn | volatile,ptr-ops,addr-arith | GAP | `cb726944f45e` |
-| 780 | do_clone | block | - | GAP | `54567c8beec5` |
-| 800 | do_clone | block | - | GAP | `0ff7626854ff` |
-| 811 | do_clone | block | - | GAP | `92953a439010` |
-| 832 | do_clone | block | - | GAP | `7b0e52c3a527` |
-| 1157 | do_clone | block | - | GAP | `a4605b9f36d2` |
-
-### kernel/src/process/kthread.rs (6)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 67 | kernel_thread_create | block | - | GAP | `a29d80846e92` |
-| 94 | kernel_thread_create | block | ptr-ops | GAP | `6a3e71ddc2b7` |
-| 105 | kernel_thread_create | block | - | GAP | `4a60e69ca93f` |
-| 197 | kernel_thread_create | block | - | GAP | `08f0560b6ab9` |
-| 224 | kthread_enqueue | block | - | GAP | `2bad7aa73ba1` |
-| 234 | kthread_enqueue | block | - | GAP | `fc0dab8f5208` |
-
-### kernel/src/process/mod.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 80 | set_user_tls | block | - | GAP | `7823d9ad99d9` |
-| 110 | current_pgid | block | - | GAP | `c287c31b9285` |
-| 131 | find_task_by_pid | block | - | GAP | `a921afe777c8` |
-
-### kernel/src/process/ns.rs (11)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 434 | resolve_local_pid_to_global | block | - | GAP | `ab684987de96` |
-| 454 | translate_sender_pid_ns | block | - | GAP | `4c79fe8df80b` |
-| 713 | <module> | unsafe-fn | - | GAP | `e3b3936bb2ed` |
-| 845 | unshare_namespaces | block | - | GAP | `d743411a5881` |
-| 899 | <module> | unsafe-fn | - | GAP | `1d77198933ad` |
-| 904 | <module> | unsafe-fn | - | GAP | `c176a730a717` |
-| 1104 | open_ns_file | block | - | GAP | `05c90297fbcb` |
-| 1128 | build_ns_file | block | ptr-ops | GAP | `0d364712121d` |
-| 1155 | ns_file_read | block | ptr-ops | GAP | `65ceb7d3be1b` |
-| 1177 | ns_file_close | block | ptr-ops | GAP | `af77b0701dfd` |
-| 1247 | setns | block | - | GAP | `d9a9814de7c6` |
-
-### kernel/src/process/pid_hash.rs (8)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 115 | pid_hash_insert | block | - | GAP | `2fc6e6c7d4b6` |
-| 121 | pid_hash_insert | block | - | GAP | `f28e5bf2f1cc` |
-| 140 | pid_hash_remove | block | ptr-ops | GAP | `f6505bae7fa6` |
-| 177 | pid_hash_lookup_pinned | block | - | GAP | `090ae4e7096a` |
-| 189 | pid_hash_lookup | block | - | GAP | `7eac1be7ca05` |
-| 222 | pid_hash_for_each_task | block | - | GAP | `8eca93837ae2` |
-| 252 | pid_hash_for_each_task_try | block | - | GAP | `b0d6dd4b9d01` |
-| 284 | pid_hash_collect_all | block | - | GAP | `7b72cbdd54ea` |
-
-### kernel/src/process/ptrace.rs (54)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 88 | ptrace_may_access | block | - | GAP | `a11248463279` |
-| 130 | <module> | unsafe-fn | - | GAP | `6c81819b41bf` |
-| 140 | translate | block | - | GAP | `d6206c213689` |
-| 160 | read_target_word | block | volatile,ptr-ops,addr-arith | GAP | `849a069a9d38` |
-| 185 | read_target_word | block | volatile,ptr-ops,addr-arith | GAP | `df2019ac6eb1` |
-| 208 | write_target_word | block | volatile,ptr-ops,addr-arith | GAP | `1e6e8bb513b1` |
-| 234 | write_target_word | block | volatile,ptr-ops,addr-arith | GAP | `5beffd74f7ea` |
-| 274 | process_vm_copy | block | - | GAP | `56a45dcef322` |
-| 301 | process_vm_copy | block | - | GAP | `8180b7e34a11` |
-| 317 | process_vm_copy | block | - | GAP | `d9e9f6097958` |
-| 326 | process_vm_copy | block | ptr-ops | GAP | `6b7da235c519` |
-| 334 | process_vm_copy | block | - | GAP | `4dd2205f96c7` |
-| 357 | flush_icache_range | block | asm | GAP | `3d935ac24e79` |
-| 373 | flush_icache_range | block | asm | GAP | `edaf2a0ccfa8` |
-| 392 | <module> | unsafe-fn | ptr-ops | GAP | `406fa534e9c2` |
-| 393 | read_gregset | block | - | GAP | `f3b1120a682b` |
-| 401 | read_gregset | block | ptr-ops | GAP | `1f102582ef6b` |
-| 412 | <module> | unsafe-fn | ptr-ops | GAP | `e15baf03aee9` |
-| 413 | write_gregset | block | - | GAP | `06f00c93a247` |
-| 419 | write_gregset | block | ptr-ops | GAP | `ac3e0d2fc749` |
-| 437 | <module> | unsafe-fn | - | GAP | `7d5249983ff9` |
-| 441 | ptrace_stop | block | - | GAP | `3a852b9e232b` |
-| 484 | sys_ptrace | block | - | GAP | `bb472904a15d` |
-| 494 | sys_ptrace | block | - | GAP | `2c0149b813ba` |
-| 499 | sys_ptrace | block | - | GAP | `14683f371102` |
-| 499 | sys_ptrace | block | - | GAP | `3e05792a5f8d` |
-| 504 | sys_ptrace | block | - | GAP | `67730ef6555a` |
-| 510 | sys_ptrace | block | - | GAP | `5b8ba96bbc99` |
-| 516 | sys_ptrace | block | - | GAP | `26e6d1501cb6` |
-| 531 | dispatch_request | block | - | GAP | `bd303e1f71aa` |
-| 538 | dispatch_request | block | - | GAP | `20963fa1785a` |
-| 542 | dispatch_request | block | - | GAP | `925f8c445e55` |
-| 547 | dispatch_request | block | - | GAP | `2f8185e88483` |
-| 551 | dispatch_request | block | - | GAP | `42cc8ce63cb2` |
-| 557 | dispatch_request | block | - | GAP | `aef504b58e7a` |
-| 567 | dispatch_request | block | - | GAP | `aa047970e116` |
-| 570 | dispatch_request | block | - | GAP | `49ca642ed852` |
-| 589 | dispatch_request | block | - | GAP | `d727729772f2` |
-| 593 | dispatch_request | block | - | GAP | `245ec8dd83b4` |
-| 597 | dispatch_request | block | - | GAP | `608a8b52a369` |
-| 603 | dispatch_request | block | - | GAP | `3f65d573f961` |
-| 628 | dispatch_request | block | - | GAP | `2aa371bbddc0` |
-| 642 | dispatch_request | block | ptr-ops | GAP | `a7d712bad16f` |
-| 669 | dispatch_request | block | volatile,ptr-ops | GAP | `6133be82d1a0` |
-| 691 | dispatch_request | block | volatile,ptr-ops | GAP | `f8c627701ba8` |
-| 711 | dispatch_request | block | - | GAP | `746af80c12d6` |
-| 720 | dispatch_request | block | ptr-ops | GAP | `b5de864287c0` |
-| 738 | dispatch_request | block | ptr-ops | GAP | `996bcceb986b` |
-| 774 | dispatch_request | block | ptr-ops | GAP | `6c0b0dff8dec` |
-| 788 | dispatch_request | block | ptr-ops | GAP | `ee4b45d3cd08` |
-| 806 | dispatch_request | block | - | GAP | `df500335ef88` |
-| 810 | dispatch_request | block | ptr-ops | GAP | `5e804e4b02e9` |
-| 831 | dispatch_request | block | ptr-ops | GAP | `a810af45440d` |
-| 850 | dispatch_request | block | - | GAP | `2a999582afeb` |
-
-### kernel/src/process/task.rs (67)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 70 | pop | block | ptr-ops | GAP | `057bb4314ea1` |
-| 102 | push | block | - | GAP | `e149293bfc1f` |
-| 111 | push | block | ptr-ops | GAP | `8ae436c48c6b` |
-| 122 | <module> | unsafe-impl | - | GAP | `4f3125b3beb1` |
-| 175 | <module> | unsafe-impl | - | GAP | `b4a75c5dd82a` |
-| 200 | kstack_slab_alloc | block | - | GAP | `2846f924d74b` |
-| 208 | kstack_slab_alloc | block | - | GAP | `1c9d3347b562` |
-| 268 | kstack_slab_free | block | - | GAP | `1ff3507c43e4` |
-| 321 | plain_kstack_alloc | block | - | GAP | `dd893da53a61` |
-| 387 | stack_cache_alloc | block | volatile,ptr-ops | GAP | `090b7125ee43` |
-| 425 | stack_cache_alloc | block | ptr-ops | GAP | `836899b7cc72` |
-| 429 | stack_cache_alloc | block | volatile,ptr-ops | GAP | `539f7ea29521` |
-| 481 | stack_cache_free | block | volatile,ptr-ops | GAP | `ef110ca24f5b` |
-| 503 | stack_cache_free | block | - | GAP | `c938a87e7057` |
-| 518 | stack_cache_free | block | volatile,ptr-ops | GAP | `68d4906d62f9` |
-| 2057 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `81f504a1d3d5` |
-| 2710 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `2626ca7462ab` |
-| 3534 | sleep | block | - | GAP | `1caaa8a44589` |
-| 3606 | is_plausible_task_ptr | block | volatile,ptr-ops | GAP | `7b3a3fd739e4` |
-| 3609 | is_plausible_task_ptr | block | volatile,ptr-ops | GAP | `d7e18f2da011` |
-| 3688 | wake_up_impl | block | - | GAP | `b3cee37bd591` |
-| 3692 | wake_up_impl | block | - | GAP | `9d35d2a116b6` |
-| 3697 | wake_up_impl | block | - | GAP | `b40d68677947` |
-| 3718 | wake_up_impl | block | - | GAP | `149076f37bcd` |
-| 3722 | wake_up_impl | block | - | GAP | `36447f877791` |
-| 3736 | wake_up_impl | block | no-preempt | GAP | `531b94f56937` |
-| 3987 | wake_up_impl | block | - | GAP | `e12feb5a3a15` |
-| 3987 | wake_up_impl | block | - | GAP | `5abc22f73d63` |
-| 4159 | wake_up_impl | block | - | GAP | `b3234bc20c4a` |
-| 4159 | wake_up_impl | block | - | GAP | `f45bd95f2068` |
-| 4381 | ppid | block | - | GAP | `22bf5df18588` |
-| 4492 | <module> | unsafe-fn | ptr-ops | GAP | `179e88f50a51` |
-| 4514 | <module> | unsafe-fn | ptr-ops | GAP | `f74db39b2a46` |
-| 4559 | <module> | unsafe-fn | ptr-ops | GAP | `b31561df433a` |
-| 4691 | active_mm | block | - | GAP | `39ae0f0c3de3` |
-| 4727 | <module> | unsafe-fn | - | GAP | `d98c0b097fa3` |
-| 5003 | task_pid_of | block | - | GAP | `47f7da82fbe9` |
-| 5021 | release_hardirq_base_on | block | - | GAP | `30df73fafb2a` |
-| 5300 | refresh_default_affinity_to_online | block | - | GAP | `51dafebbe206` |
-| 5321 | task_put | block | - | GAP | `0d7ca63a4d8f` |
-| 5347 | try_pin | block | - | GAP | `af9b6795b6ff` |
-| 5401 | publish_pick_ownership | block | - | GAP | `c9907fd51133` |
-| 5420 | release_pick_ownership | block | - | GAP | `c60bc12a3874` |
-| 5519 | ownership_pickable | block | volatile,ptr-ops | GAP | `41c1eee0c42a` |
-| 5566 | alloc_kernel_stack | block | - | GAP | `2cda8f259572` |
-| 5590 | free_kernel_stack | block | - | GAP | `fc55046d43ea` |
-| 5631 | free_kernel_stack | block | volatile,ptr-ops | GAP | `487d0be60024` |
-| 5672 | free_kernel_stack | block | volatile,ptr-ops | GAP | `bde0fbf3463c` |
-| 5805 | free_kernel_stack | block | ptr-ops | GAP | `0c9db6b905d3` |
-| 6281 | first_child | block | ptr-ops,layout-meta | GAP | `2a88aeff6521` |
-| 6307 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `b277f766efab` |
-| 6346 | <module> | unsafe-fn | ptr-ops | GAP | `6ecd523b73ba` |
-| 6356 | add_child | block | - | GAP | `f10d2396ca6e` |
-| 6361 | add_child | block | - | GAP | `5c9345069d29` |
-| 6363 | add_child | block | - | GAP | `f446805a640a` |
-| 6368 | add_child | block | - | GAP | `3d473816382b` |
-| 6370 | add_child | block | - | GAP | `1111db000367` |
-| 6397 | <module> | unsafe-fn | - | GAP | `ca43a30da568` |
-| 6433 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `922d8b636053` |
-| 6467 | <module> | unsafe-fn | ptr-ops | GAP | `1187d51ce3ab` |
-| 6531 | <module> | unsafe-fn | - | GAP | `da6f6aba2822` |
-| 6555 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `b880d1d8199e` |
-| 6584 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `3bc2ecbd5657` |
-| 6623 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `e6052ff1492d` |
-| 6645 | <module> | unsafe-fn | ptr-ops | GAP | `fc94a7033f52` |
-| 6823 | seccomp_kill | block | - | GAP | `8cf9874ed1ec` |
-| 6833 | seccomp_kill | block | ptr-ops | GAP | `9a6a586d17f9` |
-
-### kernel/src/process/task_ref.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 68 | deref | block | - | GAP | `10c2af6141e4` |
-| 78 | deref_mut | block | - | GAP | `0d68488fe6f2` |
-| 122 | deref | block | - | GAP | `7728048e17df` |
-| 130 | deref_mut | block | - | GAP | `58dc3d47bfdb` |
-
-### kernel/src/process/wait.rs (20)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 66 | new | block | - | GAP | `8539374f8cd9` |
-| 151 | <module> | unsafe-impl | - | GAP | `56a73a1f065e` |
-| 152 | <module> | unsafe-impl | - | GAP | `03f01a7d7981` |
-| 168 | <module> | unsafe-fn | - | GAP | `199abf9e656a` |
-| 212 | add | block | - | GAP | `a9914a10a60a` |
-| 247 | remove_count | block | - | GAP | `7dc53c174772` |
-| 264 | remove_count | block | - | GAP | `b4337bcde1f5` |
-| 375 | wake_up | block | volatile,ptr-ops | GAP | `2c564e05f1b2` |
-| 411 | wake_up | block | - | GAP | `f0f8a7abb604` |
-| 412 | wake_up | block | no-preempt | GAP | `11ddee141470` |
-| 413 | wake_up | block | - | GAP | `78f390c6dc80` |
-| 455 | wake_up | block | - | GAP | `db5b036bbc84` |
-| 502 | wake_up | block | - | GAP | `97de4a59d81a` |
-| 533 | debug_entries | block | - | GAP | `6b04bbe447c1` |
-| 574 | wake_up_one_hiprio | block | volatile,ptr-ops | GAP | `ad637fd884b0` |
-| 584 | wake_up_one_hiprio | block | - | GAP | `d045eaafc3ad` |
-| 627 | debug_entries_ptr | block | - | GAP | `2a9fef1d1457` |
-| 682 | prepare_to_wait | block | - | GAP | `c96deb88583a` |
-| 687 | prepare_to_wait | block | - | GAP | `1f598e401c58` |
-| 721 | finish_wait | block | - | GAP | `71b541dec270` |
-
-## drivers
-
-### kernel/src/drivers/access_tokenid.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 74 | tokenid_file_ioctl | block | - | GAP | `905e3f4e6519` |
-| 79 | <module> | unsafe-fn | ptr-ops | GAP | `d174e3559f80` |
-
-### kernel/src/drivers/ashmem.rs (11)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 134 | drop | block | - | GAP | `24ec84b818a4` |
-| 295 | <module> | unsafe-fn | ptr-ops | GAP | `ffe06edb1b9f` |
-| 302 | ashmem_file_read | block | - | GAP | `d63cb406a6fd` |
-| 332 | ashmem_file_read | block | ptr-ops | GAP | `88bae3fbefe4` |
-| 343 | ashmem_file_lseek | block | - | GAP | `4bfe471cc6d7` |
-| 375 | ashmem_file_close | block | ptr-ops | GAP | `ce8556d8af77` |
-| 422 | ashmem_file_ioctl | block | - | GAP | `c41937a9ad62` |
-| 427 | <module> | unsafe-fn | ptr-ops | GAP | `26a5f2f40d7c` |
-| 609 | ashmem_mmap | block | - | GAP | `2d7eb811f9a1` |
-| 724 | ashmem_mmap | block | - | GAP | `6f1e0b50722a` |
-| 754 | ashmem_mmap | block | - | GAP | `119df530f9a9` |
-
-### kernel/src/drivers/blkdev/mod.rs (24)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 22 | <module> | unsafe-fn | - | GAP | `e135dbb65aab` |
-| 24 | <module> | unsafe-fn | - | GAP | `a05851387609` |
-| 26 | <module> | unsafe-fn | - | GAP | `ce1f95e02d91` |
-| 74 | <module> | unsafe-extern | ffi | GAP | `9ddda9fb2944` |
-| 76 | <module> | unsafe-fn | - | GAP | `f311932243d1` |
-| 80 | <module> | unsafe-fn | - | GAP | `2ba9f92f82a1` |
-| 85 | <module> | unsafe-fn | - | GAP | `0228e8aeae2b` |
-| 88 | <module> | unsafe-fn | - | GAP | `78bb57072054` |
-| 91 | <module> | unsafe-impl | - | GAP | `91ab5472ddf4` |
-| 92 | <module> | unsafe-impl | - | GAP | `916f40dd0b79` |
-| 136 | set_request_fn | unsafe-extern | ptr-ops,ffi | GAP | `bdff1fc600c1` |
-| 141 | set_async_read_fn | unsafe-fn | ptr-ops | GAP | `42913b5af189` |
-| 146 | set_async_write_fn | unsafe-fn | ptr-ops | GAP | `b0723b47f535` |
-| 151 | set_async_read_sg_fn | unsafe-fn | ptr-ops | GAP | `0bb8d50bb104` |
-| 156 | set_async_write_sg_fn | unsafe-fn | ptr-ops | GAP | `ad838c60b0dd` |
-| 181 | <module> | unsafe-fn | - | GAP | `6853339fbda4` |
-| 209 | <module> | unsafe-impl | - | GAP | `1e180caea2b9` |
-| 210 | <module> | unsafe-impl | - | GAP | `4a4bb8eb04c8` |
-| 253 | get_disk | block | ptr-ops | GAP | `65e3a36d8130` |
-| 266 | submit_request | block | - | GAP | `20b1b51dfdf0` |
-| 323 | blkdev_read_async | block | ptr-ops | GAP | `fd32654fde78` |
-| 396 | blkdev_write_async | block | ptr-ops | GAP | `9ad7ab831edb` |
-| 456 | blkdev_read_async_sg | block | ptr-ops | GAP | `73f3d4abe3dc` |
-| 509 | blkdev_write_async_sg | block | ptr-ops | GAP | `22e2184d6056` |
-
-### kernel/src/drivers/drm/mod.rs (33)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 574 | <module> | unsafe-impl | - | GAP | `9aa996fb8c9d` |
-| 575 | <module> | unsafe-impl | - | GAP | `8199683a5be0` |
-| 587 | drop | block | - | GAP | `c8daf0c758b7` |
-| 684 | prime_close | block | ptr-ops | GAP | `a26a6f85a660` |
-| 783 | prime_file_gem | block | ptr-ops | GAP | `23a76c79e8ff` |
-| 808 | copy_in | block | ptr-ops | GAP | `6215dc07218d` |
-| 827 | copy_out | block | ptr-ops | GAP | `d7a4ca60cb80` |
-| 1073 | rdu32_or | block | ptr-ops | GAP | `6e4d7f0cdb92` |
-| 1110 | drm_version | block | ptr-ops | GAP | `0151ddc680b1` |
-| 1119 | drm_version | block | ptr-ops | GAP | `9097bce39a49` |
-| 1128 | drm_version | block | ptr-ops | GAP | `3e19c56a56e0` |
-| 1189 | get_resources | block | ptr-ops | GAP | `56c97ad836e2` |
-| 1201 | get_resources | block | ptr-ops | GAP | `cfe7380375ef` |
-| 1213 | get_resources | block | ptr-ops | GAP | `96273f0c8246` |
-| 1244 | get_crtc | block | ptr-ops | GAP | `c2ed28f0393c` |
-| 1310 | get_connector | block | ptr-ops | GAP | `a6f6e32dc498` |
-| 1323 | get_connector | block | ptr-ops | GAP | `23a4cf04d7ff` |
-| 1363 | get_plane_resources | block | ptr-ops | GAP | `22376ec002cd` |
-| 1404 | get_plane | block | ptr-ops | GAP | `4db124ca1a43` |
-| 1470 | obj_get_properties | block | ptr-ops | GAP | `a9dcfac843dd` |
-| 1477 | obj_get_properties | block | ptr-ops | GAP | `bedcfd601add` |
-| 1527 | get_property | block | ptr-ops | GAP | `f974e31c1dcb` |
-| 1549 | get_property | block | ptr-ops | GAP | `73fb0c7399b7` |
-| 1612 | create_prop_blob | block | ptr-ops | GAP | `3ace16fa0d00` |
-| 1657 | get_prop_blob | block | ptr-ops | GAP | `df0c4b1aa1da` |
-| 1690 | create_dumb | block | - | GAP | `618c37fbbc58` |
-| 1881 | prime_fd_to_handle | block | volatile,ptr-ops | GAP | `42911917646f` |
-| 2088 | present_fb | block | volatile,ptr-ops | GAP | `da68e43281f2` |
-| 2256 | mode_atomic | block | ptr-ops | GAP | `3f3e80953170` |
-| 2282 | mode_atomic | block | ptr-ops | GAP | `860f03c6c167` |
-| 2398 | sleep_until_ns | block | - | GAP | `7b2750eb7767` |
-| 2414 | sleep_until_ns | block | - | GAP | `92302c61a2bd` |
-| 2419 | sleep_until_ns | block | - | GAP | `056cda0c63b0` |
-
-### kernel/src/drivers/gpu/fb_simple.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 60 | create_framebuffer | block | - | GAP | `490f065dc60c` |
-
-### kernel/src/drivers/gpu/fbdev.rs (5)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 49 | kfbflush_fn | block | - | GAP | `d55d0fcc2ff5` |
-| 55 | kfbflush_fn | block | - | GAP | `3271e3ef5258` |
-| 60 | kfbflush_fn | block | - | GAP | `a466956259cb` |
-| 442 | fbdev_ioctl | block | ptr-ops | GAP | `091957aea761` |
-| 458 | fbdev_ioctl | block | ptr-ops | GAP | `b505e8b7f9d6` |
-
-### kernel/src/drivers/gpu/framebuffer.rs (5)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 52 | <module> | unsafe-impl | - | GAP | `5a900bb0705b` |
-| 53 | <module> | unsafe-impl | - | GAP | `4911701dfd17` |
-| 60 | <module> | unsafe-fn | ptr-ops | GAP | `8cf05c0b2ed4` |
-| 93 | put_pixel | block | volatile,ptr-ops | GAP | `8b91bf480780` |
-| 107 | get_pixel | block | volatile,ptr-ops | GAP | `2d752c1e8cbc` |
-
-### kernel/src/drivers/gpu/mod.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 75 | flush_framebuffer | block | - | GAP | `e56408a352ba` |
-| 94 | with_gpu_device | block | - | GAP | `cb77452efe88` |
-
-### kernel/src/drivers/gpu/virtio_gpu.rs (26)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 155 | <module> | unsafe-impl | - | GAP | `ccb4823a5471` |
-| 156 | <module> | unsafe-impl | - | GAP | `f95235795a77` |
-| 184 | init_virtio | block | volatile,ptr-ops | GAP | `d3a8bf9b4d69` |
-| 190 | init_virtio | block | volatile,ptr-ops | GAP | `5a1066ffea3d` |
-| 196 | init_virtio | block | volatile,ptr-ops | GAP | `f976363737ef` |
-| 203 | init_virtio | block | volatile,ptr-ops | GAP | `2b2e7abd5c32` |
-| 208 | init_virtio | block | volatile,ptr-ops | GAP | `f4280445c0ea` |
-| 221 | init_virtio | block | volatile,ptr-ops | GAP | `a6ba74af4c57` |
-| 229 | init_virtio | block | volatile,ptr-ops | GAP | `297deaf11c80` |
-| 237 | init_virtio | block | volatile,ptr-ops | GAP | `3113d6d2311e` |
-| 244 | init_virtio | block | volatile,ptr-ops | GAP | `b35156bdc26b` |
-| 253 | init_virtio | block | volatile,ptr-ops | GAP | `4cbe77b896ca` |
-| 261 | init_virtio | block | volatile,ptr-ops | GAP | `61ab037e8cc2` |
-| 266 | init_virtio | block | volatile,ptr-ops | GAP | `9da8f07364c6` |
-| 303 | init_virtio | block | volatile,ptr-ops | GAP | `e8720711f4b0` |
-| 313 | init_virtio | block | volatile,ptr-ops | GAP | `a79041409f48` |
-| 321 | init_virtio | block | volatile,ptr-ops | GAP | `80eeda89edaf` |
-| 354 | init_framebuffer | block | - | GAP | `d227de243a8a` |
-| 746 | send_command | block | - | GAP | `2f9acaada523` |
-| 753 | send_command | block | ptr-ops | GAP | `92e16d084db6` |
-| 755 | send_command | block | ptr-ops | GAP | `9e0f643ad3d9` |
-| 808 | send_command | block | asm | GAP | `da1c26878505` |
-| 878 | send_command | block | ptr-ops | GAP | `c1c611e76c7d` |
-| 899 | send_command | block | - | GAP | `961ec0466386` |
-| 928 | get_framebuffer | block | - | GAP | `10ce77ef68f6` |
-| 945 | drop | block | - | GAP | `80c03e364bb1` |
-
-### kernel/src/drivers/input/evdev.rs (30)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 514 | evdev_keyboard | block | - | INV:INV-SREF-1 | `8fc1321f6214` |
-| 518 | evdev_pointer | block | - | INV:INV-SREF-1 | `c7e774dc4d54` |
-| 522 | evdev_touchscreen | block | - | INV:INV-SREF-1 | `5b1ef30bea49` |
-| 527 | evdev_keyboard_mut | block | - | INV:INV-SREF-1 | `36e8c313d658` |
-| 531 | evdev_pointer_mut | block | - | INV:INV-SREF-1 | `a00884991c91` |
-| 535 | evdev_touchscreen_mut | block | - | INV:INV-SREF-1 | `ae5307c38986` |
-| 599 | <module> | unsafe-fn | ptr-ops | GAP | `161a2e5c1119` |
-| 637 | sleep_ms_interruptible | block | - | GAP | `a1bab42648ea` |
-| 659 | sleep_ms_interruptible | block | - | GAP | `1dedadced814` |
-| 665 | sleep_ms_interruptible | block | - | GAP | `31e9ee416e1f` |
-| 671 | sleep_ms_interruptible | block | - | GAP | `1353209d7235` |
-| 689 | <module> | unsafe-fn | ptr-ops | GAP | `cd0a022a7e13` |
-| 717 | evdev_file_read | block | - | GAP | `a2b07a7db74a` |
-| 795 | evdev_file_read | block | ptr-ops | GAP | `06fba696efa6` |
-| 870 | evdev_file_close | block | ptr-ops | GAP | `8f7b28af5d2f` |
-| 904 | evdev_file_poll | block | - | GAP | `ec01cf0449f7` |
-| 958 | evdev_poll_wait | block | - | GAP | `91e65c2d9af5` |
-| 972 | evdev_poll_wait | block | - | GAP | `bae167b17826` |
-| 999 | evdev_poll_unwait | block | - | GAP | `5bc58ba5bc07` |
-| 1017 | evdev_poll_unwait | block | - | GAP | `1c7d62c4924f` |
-| 1059 | evdev_file_write | block | - | GAP | `bb0a3abe2d8d` |
-| 1129 | evdev_file_ioctl | block | - | GAP | `a02fdfd298b8` |
-| 1150 | evdev_file_ioctl | block | - | GAP | `8d55fd85367d` |
-| 1167 | copy_out | block | ptr-ops | GAP | `9f81ab325509` |
-| 1437 | init_evdev | block | - | GAP | `ef1d77845d04` |
-| 1461 | init_evdev | block | - | GAP | `e5ce430b49ae` |
-| 1517 | init_evdev | block | - | GAP | `5ee73949b4e2` |
-| 1522 | init_evdev | block | - | GAP | `0563c25cedb3` |
-| 1537 | init_evdev | block | - | GAP | `deed709fc05a` |
-| 1875 | current_pid_tgid | block | - | GAP | `295b715770f0` |
-
-### kernel/src/drivers/input/mod.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 173 | virtio_input_irq_handler | block | volatile,ptr-ops | GAP | `5934af0a48dd` |
-| 181 | virtio_input_irq_handler | block | - | GAP | `0e714094fec2` |
-| 196 | input_intx_service | block | - | GAP | `28c406b97d84` |
-| 247 | init_virtio_input | block | - | GAP | `16e6bc85afde` |
-
-### kernel/src/drivers/input/virtio_input.rs (5)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 113 | <module> | unsafe-impl | - | GAP | `3decc3e88fa9` |
-| 114 | <module> | unsafe-impl | - | GAP | `5b48dea86940` |
-| 191 | init_virtio | block | - | INV:INV-MMIO-2 | `d25183514f4e` |
-| 388 | read_event | block | volatile | INV:INV-DMA-3 | `aec2ef78f73f` |
-| 542 | drop | block | ptr-ops | GAP | `7551c41964ed` |
-
-### kernel/src/drivers/intc/apic.rs (29)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 139 | reg_read | block | - | GAP | `538026adb462` |
-| 149 | reg_read | block | volatile,ptr-ops | GAP | `32d8431bd7b8` |
-| 158 | reg_write | block | - | GAP | `ba5ac813b931` |
-| 164 | reg_write | block | volatile,ptr-ops | GAP | `b6f4e8d4cb2c` |
-| 309 | kvm_pv_send_ipi | unsafe-fn | asm | GAP | `faacc2ed2d52` |
-| 339 | kvm_pv_send_ipi | block | - | GAP | `24c6468bedbd` |
-| 365 | send_icr | block | - | GAP | `fe3db95a25cd` |
-| 566 | tick_arm_ra | block | asm | GAP | `6f52db98c34c` |
-| 801 | calibration_window | block | - | GAP | `8fa65ea73acd` |
-| 930 | checksum_ok | block | volatile,ptr-ops | GAP | `1f634ca17999` |
-| 941 | read_phys_u32 | block | volatile,ptr-ops | GAP | `0774d5d708f9` |
-| 950 | read_phys_u64 | block | volatile,ptr-ops | GAP | `628c8eacc813` |
-| 994 | ensure_phys_mapped | block | - | GAP | `e5893fd7a8ec` |
-| 1029 | find_rsdp | block | volatile,ptr-ops | GAP | `f68c3ed6e972` |
-| 1034 | find_rsdp | block | volatile,ptr-ops | GAP | `96f4bbbe7190` |
-| 1036 | find_rsdp | block | volatile,ptr-ops | GAP | `816c2d5ad1e6` |
-| 1060 | find_table | block | ptr-ops | GAP | `73955616a24c` |
-| 1064 | find_table | block | volatile | GAP | `f038b7b86120` |
-| 1080 | find_table | block | volatile | GAP | `b21f08fd7299` |
-| 1113 | find_table | block | volatile,ptr-ops | GAP | `9bec18b6a4b0` |
-| 1161 | parse_madt | block | ptr-ops | GAP | `5c4feb60ed88` |
-| 1175 | parse_madt | block | volatile,ptr-ops | GAP | `50555f6a9f4a` |
-| 1189 | parse_madt | block | volatile,ptr-ops | GAP | `cf9c5f798d32` |
-| 1206 | parse_madt | block | volatile,ptr-ops | GAP | `017783424bd8` |
-| 1244 | this_lapic_id_raw | block | - | GAP | `986bd4503644` |
-| 1286 | init_x2apic_or_mmio | block | - | GAP | `efadacc19fe7` |
-| 1300 | init_x2apic_or_mmio | block | - | GAP | `f779a51b0c8c` |
-| 1304 | init_x2apic_or_mmio | block | - | GAP | `6f1b7e86f5fc` |
-| 1369 | init_secondary | block | - | GAP | `7b75decf709e` |
-
-### kernel/src/drivers/intc/clint.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 102 | read_time | block | asm | GAP | `3f3aa68ff8d5` |
-| 125 | set_timecmp | block | - | GAP | `def15a67cc1b` |
-
-### kernel/src/drivers/intc/gicv3.rs (28)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 158 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `a0f3161f5aba` |
-| 159 | reg_read32 | block | volatile,ptr-ops | GAP | `7a86c20023dc` |
-| 163 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `365ab8d6a6d7` |
-| 164 | reg_write32 | block | volatile,ptr-ops | GAP | `19397558329b` |
-| 168 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `171cc9eb7bb2` |
-| 169 | reg_read64 | block | volatile,ptr-ops | GAP | `4813aed88406` |
-| 173 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `c66f14049929` |
-| 174 | reg_write64 | block | volatile,ptr-ops | GAP | `2f968c594eae` |
-| 182 | wait_not_set | block | - | GAP | `94904be75240` |
-| 198 | iar1_read | block | asm | GAP | `46f7afbdfc1c` |
-| 207 | eoir1_write | block | asm | GAP | `a3bd6dadd98a` |
-| 227 | send_sgi | block | asm | GAP | `e6e7898b99bd` |
-| 245 | dist_init | block | - | GAP | `34f1630246eb` |
-| 250 | dist_init | block | - | GAP | `d4dc4d87cdaf` |
-| 276 | dist_init | block | - | GAP | `c15fa13650b7` |
-| 279 | dist_init | block | - | GAP | `acc2d1522d0d` |
-| 287 | dist_init | block | - | GAP | `0b181f5395fe` |
-| 295 | dist_init | block | - | GAP | `af6b70e54c80` |
-| 326 | find_my_rd_base | block | - | GAP | `53efea06c81b` |
-| 350 | redist_configure_local | block | - | GAP | `90820fc56ab3` |
-| 351 | redist_configure_local | block | - | GAP | `582933bed3cf` |
-| 353 | redist_configure_local | block | - | GAP | `13362222d4a3` |
-| 362 | redist_configure_local | block | - | GAP | `8c685d3bd856` |
-| 387 | enable_cpu_interface | block | asm | GAP | `18dea1d24df4` |
-| 416 | enable_ppi | block | - | GAP | `903b65fcacdf` |
-| 427 | gic_mask | block | - | GAP | `2ec45d68de73` |
-| 431 | gic_mask | block | - | GAP | `36511dab1ed8` |
-| 446 | gic_unmask | block | - | GAP | `1a628a2d4eb7` |
-
-### kernel/src/drivers/intc/plic.rs (12)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 92 | init | block | asm | GAP | `61b3802318cb` |
-| 105 | set_priority | block | asm | GAP | `ddfc90c4032c` |
-| 114 | set_threshold | block | asm | GAP | `7889d7cc40d5` |
-| 135 | enable_interrupt | block | asm | GAP | `6ae734dc2e12` |
-| 150 | disable_interrupt | block | asm | GAP | `ae5e0147ba67` |
-| 162 | claim | block | asm | GAP | `f65a1a64d8e3` |
-| 173 | complete | block | asm | GAP | `acb3a6d12df3` |
-| 191 | read_pending_word | block | asm | GAP | `1847aebe537d` |
-| 208 | trigger_ipi | block | asm | GAP | `d018e7f07ecf` |
-| 391 | vw_plic_dump | block | asm | GAP | `5b71da2ff624` |
-| 396 | vw_plic_dump | block | asm | GAP | `80b92d8cd884` |
-| 423 | read_threshold | block | asm | GAP | `c116a0202e64` |
-
-### kernel/src/drivers/loop_dev.rs (33)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 140 | init_loops | block | - | GAP | `ad9576bef34d` |
-| 186 | loop_disk | block | - | GAP | `b8534eaa3d49` |
-| 198 | loop_get_free | block | - | GAP | `a2a1b14cf539` |
-| 214 | loop_set_fd | block | - | GAP | `90f099e56e50` |
-| 244 | loop_set_fd_named | block | - | GAP | `f41dec314f87` |
-| 258 | loop_clr_fd | block | - | GAP | `75966cf4b48c` |
-| 295 | loop_size_bytes | block | - | GAP | `f72283180315` |
-| 311 | loop_is_bound | block | - | GAP | `88ff7838450b` |
-| 332 | loop_io_claim_held_by_current | block | - | GAP | `4b1e47085bbd` |
-| 342 | file_size_bytes | block | - | GAP | `86646e18acee` |
-| 355 | <module> | unsafe-extern | ffi | GAP | `25205d9f23e0` |
-| 356 | loop_request_fn | block | - | GAP | `be10d0ce8b5b` |
-| 362 | loop_request_fn | block | - | GAP | `ce4a97b3434d` |
-| 415 | <module> | unsafe-fn | - | GAP | `a148d991f500` |
-| 478 | loop_devno_of | block | ptr-ops | GAP | `8ab013e6d8c9` |
-| 517 | loop_file_read | block | ptr-ops | GAP | `da1c3bf99c05` |
-| 561 | loop_file_write | block | ptr-ops | GAP | `7b526f2450d3` |
-| 661 | loop_status_of | block | - | GAP | `7205e33bb4bc` |
-| 668 | loop_status_of | block | - | GAP | `62db2ae76ab8` |
-| 681 | loop_change_fd | block | - | GAP | `6beff96bf2ea` |
-| 701 | loop_set_capacity | block | - | GAP | `270b88509658` |
-| 725 | loop_file_ioctl | block | ptr-ops | GAP | `9221a4d54af3` |
-| 811 | loop_file_ioctl | block | ptr-ops | GAP | `8b23b505be31` |
-| 859 | loop_file_ioctl | block | ptr-ops | GAP | `1aff8d051183` |
-| 886 | loop_file_ioctl | block | ptr-ops | GAP | `32972a01d669` |
-| 899 | loop_file_ioctl | block | ptr-ops | GAP | `15e9777b1bd0` |
-| 921 | loop_file_ioctl | block | ptr-ops | GAP | `0160e9305e54` |
-| 958 | loop_file_ioctl | block | ptr-ops | GAP | `184f0624e420` |
-| 973 | loop_file_ioctl | block | ptr-ops | GAP | `054a1c6bc05c` |
-| 988 | loop_file_ioctl | block | ptr-ops | GAP | `028284cab318` |
-| 1055 | loop_offset_of | block | - | GAP | `342077cbd655` |
-| 1064 | loop_sizelimit_of | block | - | GAP | `62904c1f4443` |
-| 1072 | set_loop_geometry | block | - | GAP | `e349ef280e2a` |
-
-### kernel/src/drivers/net/loopback.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 69 | loopback_xmit | block | volatile,ptr-ops | GAP | `f0001ba75ff0` |
-| 123 | loopback_init | block | ptr-ops | GAP | `4ca2a327d32c` |
-| 163 | get_loopback_device | block | - | GAP | `5c6a4fff43a5` |
-
-### kernel/src/drivers/net/space.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 106 | <module> | unsafe-impl | - | GAP | `a878d02e4540` |
-
-### kernel/src/drivers/net/virtio_net.rs (11)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 74 | <module> | unsafe-impl | - | GAP | `cabe3f9d046d` |
-| 566 | poll | block | raw-construct,ptr-ops | GAP | `cdc9f2f1551a` |
-| 634 | dealloc_rx_buffer | block | ptr-ops | GAP | `5c401e81c649` |
-| 666 | refill_rx_buffers | block | ptr-ops | GAP | `cce1f530299d` |
-| 678 | refill_rx_buffers | block | - | GAP | `f569f7b80895` |
-| 745 | init | block | - | INV:INV-MMIO-2 | `7b913db30f14` |
-| 760 | <module> | unsafe-fn | ptr-ops | GAP | `96e14163a6a6` |
-| 799 | get_device | block | - | GAP | `cbcf3c756e91` |
-| 805 | get_net_device | block | - | GAP | `3ee562e113fb` |
-| 811 | get_device_base_addr | block | - | GAP | `ed01359789e9` |
-| 1054 | init_pci | block | - | INV:INV-MMIO-2 | `bb38846cefe6` |
-
-### kernel/src/drivers/pci/mod.rs (5)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 141 | read_config_dword | block | volatile,ptr-ops | GAP | `d88a5b4d6612` |
-| 149 | write_config_dword | block | volatile,ptr-ops | GAP | `1f8a81f1b70e` |
-| 157 | read_config_word | block | volatile,ptr-ops | GAP | `1fd40d5ea36c` |
-| 165 | write_config_word | block | volatile,ptr-ops | GAP | `d3b53df883f9` |
-| 173 | read_config_byte | block | volatile,ptr-ops | GAP | `21b4d695c6c7` |
-
-### kernel/src/drivers/rtc.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 63 | read_reg | block | volatile,ptr-ops | GAP | `ed0de4fe0c0f` |
-
-### kernel/src/drivers/timer/aarch64.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 155 | set_timer | block | asm | GAP | `cf40213800dd` |
-
-### kernel/src/drivers/timer/hpet.rs (17)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 251 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `3a84813e553c` |
-| 252 | r32 | block | volatile,ptr-ops | GAP | `1169003505ae` |
-| 259 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `66eca4e14f4f` |
-| 260 | w32 | block | volatile,ptr-ops | GAP | `1e7ed7804a15` |
-| 285 | read_counter | block | - | GAP | `d42c35f66458` |
-| 286 | read_counter | block | - | GAP | `092bb7078b9a` |
-| 287 | read_counter | block | - | GAP | `9fb1de5694f2` |
-| 412 | init | block | - | GAP | `401b2e0c2226` |
-| 432 | init | block | - | GAP | `50f7628c27c6` |
-| 436 | init | block | - | GAP | `edf4ced7ab5a` |
-| 452 | init | block | - | GAP | `7eea7e9998ff` |
-| 453 | init | block | - | GAP | `46792c746640` |
-| 461 | init | block | - | GAP | `9fc59267c686` |
-| 466 | init | block | - | GAP | `37f601cf775b` |
-| 475 | init | block | - | GAP | `b14fe8a10501` |
-| 561 | <module> | unsafe-fn | - | GAP | `44353547bb64` |
-| 562 | read_counter_raw | block | - | GAP | `14b075dfe65c` |
-
-### kernel/src/drivers/timer/riscv64.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 167 | set_timer_stimecmp | block | asm | GAP | `479a33946831` |
-
-### kernel/src/drivers/timer/x86_64.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 451 | init | block | - | GAP | `c2b1c873d3f8` |
-
-### kernel/src/drivers/virtio/mod.rs (46)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 89 | <module> | unsafe-impl | - | GAP | `7b96ef873504` |
-| 92 | <module> | unsafe-impl | - | GAP | `e9d573f88b0b` |
-| 327 | <module> | unsafe-extern | ptr-ops,ffi | GAP | `4ae78158ca94` |
-| 1014 | <module> | unsafe-fn | ptr-ops | GAP | `60f4799b010d` |
-| 1035 | <module> | unsafe-fn | ptr-ops | GAP | `b18dad33714c` |
-| 1082 | <module> | block | - | GAP | `a9b000b54255` |
-| 1118 | io_buf_alloc | block | ptr-ops | GAP | `ecc7b9d52b29` |
-| 1124 | io_buf_alloc | block | - | GAP | `7b6be1be37b5` |
-| 1139 | io_buf_free | block | ptr-ops | GAP | `d8fdbec2f2c8` |
-| 1146 | io_buf_free | block | - | GAP | `f39d1446e5eb` |
-| 1161 | io_buf_init | block | ptr-ops | INV:INV-SAFECALL-1 | `a7634cbb180c` |
-| 1187 | io_buf_release | block | - | INV:INV-SAFECALL-1 | `cbb2dea89813` |
-| 1200 | begin_delivery | block | - | INV:INV-SAFECALL-1 | `4f022d819bf0` |
-| 1209 | deliver_completion | block | - | INV:INV-SAFECALL-1 | `bec6747bfa27` |
-| 1290 | pci_blk_acquire_site | block | asm | GAP | `6e69d6cc775f` |
-| 1296 | pci_blk_acquire_site | block | asm | GAP | `fe04e125292b` |
-| 1312 | wedge_put | block | - | GAP | `aef5d367a4f0` |
-| 1659 | <module> | unsafe-impl | - | GAP | `7ece9d742962` |
-| 2019 | pci_pending_slot_reservable_len | block | - | GAP | `5fc4b7ebd80b` |
-| 2059 | pci_publish_sync_chain | block | - | GAP | `13a8724473e7` |
-| 2106 | pci_flag_sync_tombstone_timed_out | block | - | GAP | `3a2219edff51` |
-| 2168 | abandon_pending_completion | block | - | GAP | `d6546bf7525c` |
-| 2260 | abandon_pending_completion | block | - | GAP | `b0d92b729602` |
-| 2276 | <module> | unsafe-fn | - | GAP | `43b800081b49` |
-| 2285 | pci_submit_data_async | block | - | GAP | `9e3152500e8e` |
-| 2321 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `fa96ff4c818e` |
-| 2513 | pci_submit_data_async_sg | block | - | GAP | `3176f590d963` |
-| 2575 | <module> | unsafe-fn | ptr-ops | GAP | `f9fdadcdb662` |
-| 2602 | <module> | unsafe-fn | ptr-ops | GAP | `588294fe8226` |
-| 2617 | <module> | unsafe-fn | ptr-ops | GAP | `2bff9b52888c` |
-| 2637 | <module> | unsafe-fn | ptr-ops | GAP | `4879c778f826` |
-| 2645 | pci_async_read_sg_fn | block | - | GAP | `aa595ba4636c` |
-| 2658 | <module> | unsafe-fn | ptr-ops | GAP | `92685d9194ab` |
-| 2666 | pci_async_write_sg_fn | block | - | GAP | `c0538f1ef883` |
-| 3145 | pci_process_async_completions_slot | block | - | GAP | `35b597a36257` |
-| 3180 | pci_process_async_completions_slot | block | - | GAP | `489fb8ebf832` |
-| 3394 | init | block | ptr-ops | INV:INV-MMIO-2 | `d3477bb33005` |
-| 3425 | register_pci_device | block | - | INV:INV-MMIO-2 | `a511b8c74890` |
-| 3456 | get_device | block | - | INV:INV-SREF-1 | `bbd22acd4ff2` |
-| 3481 | get_pci_device_at | block | - | GAP | `f9f819ce3d50` |
-| 3493 | set_pci_device_queue | block | - | GAP | `d8c0ce430889` |
-| 3537 | get_pci_device_queue_mut_at | block | - | GAP | `41d303be1cd5` |
-| 3552 | get_pci_device_queue_at | block | - | GAP | `aaab591502eb` |
-| 3669 | <module> | unsafe-extern | ffi | GAP | `298a2f38753e` |
-| 3794 | get_pci_gen_disk_at | block | - | GAP | `eb712b3af0b9` |
-| 4164 | enable_device_interrupt | block | - | GAP | `803310fb9d91` |
-
-### kernel/src/drivers/virtio/probe.rs (5)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 94 | virtio_probe_devices | block | volatile,ptr-ops | GAP | `1243d08bf4fb` |
-| 102 | virtio_probe_devices | block | volatile,ptr-ops | GAP | `46209d525514` |
-| 428 | init_pci_block_devices | block | volatile,ptr-ops | GAP | `33e3296442c4` |
-| 433 | init_pci_block_devices | block | volatile,ptr-ops | GAP | `a2804df3a25e` |
-| 707 | pci_rescan_block_hotplug | block | volatile,ptr-ops | GAP | `8bf707533159` |
-
-### kernel/src/drivers/virtio/queue.rs (12)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 144 | <module> | unsafe-impl | - | GAP | `a4ea6ae6fa18` |
-| 145 | <module> | unsafe-impl | - | GAP | `16a3424a6e97` |
-| 163 | used_ring_idx | block | volatile,ptr-ops | INV:INV-DMA-3 | `9566bd6c378f` |
-| 176 | used_ring_elem_id | block | volatile,ptr-ops | INV:INV-DMA-3 | `2b3511bcc5c7` |
-| 198 | resp_status_byte | block | volatile | INV:INV-DMA-3 | `850c3bcf2153` |
-| 384 | notify | block | asm | GAP | `dac52d79e68f` |
-| 400 | notify | block | asm | GAP | `fec1539fab50` |
-| 406 | notify | block | volatile,ptr-ops | GAP | `c3ee4ccdb8b5` |
-| 430 | notify | block | asm | GAP | `17856eff27b5` |
-| 437 | notify | block | asm | GAP | `420dd35ab796` |
-| 1422 | desc_mut | block | - | INV:INV-DMA-2 | `9e93179b2a12` |
-| 1435 | avail_header_mut | block | - | INV:INV-DMA-2 | `68f965adc864` |
-
-### kernel/src/drivers/watchdog.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 100 | watchdog_file_ioctl | block | - | GAP | `973a49e343e9` |
-| 109 | <module> | unsafe-fn | ptr-ops | GAP | `9252ea8296bf` |
-| 121 | <module> | unsafe-fn | ptr-ops | GAP | `d1e398358302` |
-| 130 | <module> | unsafe-fn | ptr-ops | GAP | `ef3e6d5371a3` |
-
-## net
-
-### kernel/src/net/arp.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 105 | from_bytes | block | ptr-ops | GAP | `0a5785b17c6e` |
-| 520 | arp_build_request | block | ptr-ops | GAP | `55364b12c94e` |
-| 558 | arp_build_reply | block | ptr-ops | GAP | `a2452841925b` |
-| 587 | arp_rcv | block | raw-construct | GAP | `8ec76ccbbb8b` |
-
-### kernel/src/net/buffer.rs (12)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 127 | <module> | unsafe-impl | - | GAP | `37c890d31f65` |
-| 128 | <module> | unsafe-impl | - | GAP | `798c10d031c1` |
-| 175 | alloc | block | - | GAP | `b4b1e46d7e15` |
-| 181 | alloc | block | - | GAP | `0265f837d17f` |
-| 184 | alloc | block | - | GAP | `9b733b17a80e` |
-| 224 | release | block | - | GAP | `3bf35e82ad87` |
-| 256 | skb_put | block | - | GAP | `8766a0a97d68` |
-| 279 | skb_push | block | - | GAP | `1fcddf4957f5` |
-| 301 | skb_pull | block | - | GAP | `5d21972c8bc6` |
-| 327 | skb_reserve | block | - | GAP | `be59769b2eac` |
-| 348 | skb_put_data | block | ptr-ops | GAP | `b0f9cd79a320` |
-| 435 | skb_copy_bits | block | ptr-ops | GAP | `63c3d307f81d` |
-
-### kernel/src/net/ethernet.rs (6)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 54 | from_bytes | block | ptr-ops | GAP | `f79188b79973` |
-| 108 | eth_push_header | block | ptr-ops | GAP | `7642889fcde6` |
-| 130 | eth_pull_header | block | raw-construct | GAP | `c5a5e731cb18` |
-| 271 | ethernet_send | block | - | GAP | `fc50db6a7795` |
-| 291 | ethernet_send | block | raw-construct | GAP | `95b883d6ac6a` |
-| 366 | ethernet_send_ipv6 | block | ptr-ops | GAP | `c272e5aec95e` |
-
-### kernel/src/net/icmp.rs (12)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 55 | from_bytes | block | ptr-ops | GAP | `f38a6e07664f` |
-| 102 | icmp_rcv | block | raw-construct | GAP | `b4ab7db70698` |
-| 138 | icmp_rcv | block | ptr-ops | GAP | `50e6e0a02d1e` |
-| 205 | icmp_echo_reply | block | raw-construct,ptr-ops | GAP | `246bc5d7bbfb` |
-| 226 | icmp_echo_reply | block | ptr-ops | GAP | `6abc5fd5294c` |
-| 246 | icmp_send_dest_unreach | block | raw-construct | GAP | `0cae4279dce9` |
-| 263 | icmp_send_dest_unreach | block | raw-construct,ptr-ops | GAP | `1a87a9c1f9e0` |
-| 288 | icmp_send_dest_unreach | block | ptr-ops | GAP | `f3548c5eee7d` |
-| 300 | icmp_send_dest_unreach | block | ptr-ops | GAP | `1d04fec08108` |
-| 329 | icmp_send_port_unreach | block | ptr-ops | GAP | `2a1181787543` |
-| 349 | icmp_send_port_unreach | block | raw-construct,ptr-ops | GAP | `8cf3f520fc80` |
-| 402 | icmp_send_port_unreach | block | ptr-ops | GAP | `30005a6dfb6a` |
-
-### kernel/src/net/ipv4/defrag.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 170 | ip_defrag | block | ptr-ops | GAP | `9a766cec3696` |
-| 223 | ip_defrag | block | ptr-ops | GAP | `f3a5be026471` |
-| 253 | dispatch_reassembled | block | raw-construct | GAP | `f1fbd9fd05e1` |
-
-### kernel/src/net/ipv4/mod.rs (12)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 79 | from_bytes | block | ptr-ops | GAP | `d63434bd2be9` |
-| 89 | compute_checksum | block | ptr-ops | GAP | `2358b85b06f2` |
-| 132 | ip_push_header | block | ptr-ops | GAP | `640b561ec8eb` |
-| 171 | ip_pull_header | block | raw-construct | GAP | `291309af1b38` |
-| 231 | ipv4_send_src_ttl | block | raw-construct,ptr-ops | GAP | `b258feec940b` |
-| 268 | ipv4_send_src_ttl | block | raw-construct,ptr-ops | GAP | `49a43ba805f0` |
-| 297 | ip_fragment_output | block | raw-construct | GAP | `d3713a114578` |
-| 303 | ip_fragment_output | block | ptr-ops | GAP | `f29dd87765d2` |
-| 347 | ip_fragment_output | block | raw-construct,ptr-ops | GAP | `c2d049aab072` |
-| 396 | ip_rcv | block | raw-construct | GAP | `4a8d58d0be8c` |
-| 461 | ip_rcv | block | raw-construct | GAP | `69598f32f402` |
-| 486 | ip_dispatch | block | - | GAP | `d4530d9ea667` |
-
-### kernel/src/net/ipv4/route.rs (5)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 192 | route_lookup | block | - | GAP | `d5bcc5061d37` |
-| 227 | route_add | block | - | GAP | `1f878e70e27c` |
-| 241 | route_remove | block | - | GAP | `a0a93d496c52` |
-| 248 | route_clear | block | - | GAP | `9b8c387afc2b` |
-| 255 | route_dump | block | - | GAP | `b709a3bcc5f7` |
-
-### kernel/src/net/ipv6/icmpv6.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 84 | icmpv6_send | block | raw-construct,ptr-ops | GAP | `1994dfe8e769` |
-| 105 | icmpv6_rcv | block | raw-construct | GAP | `def363ba1d1a` |
-| 107 | icmpv6_rcv | block | ptr-ops | GAP | `2987db6f3e93` |
-
-### kernel/src/net/ipv6/mod.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 391 | from_bytes | block | ptr-ops | GAP | `5a450cff93a1` |
-| 435 | ipv6_push_header | block | ptr-ops | GAP | `282c4d0a5b2d` |
-| 456 | ipv6_rcv | block | raw-construct | GAP | `ebd3c7a0d03d` |
-
-### kernel/src/net/netlink.rs (26)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 515 | <module> | unsafe-impl | - | GAP | `eb396fff1d48` |
-| 1289 | <module> | unsafe-fn | ptr-ops | GAP | `8188f60f25ce` |
-| 1298 | netlink_file_read | block | - | GAP | `11e7e2d7094d` |
-| 1312 | netlink_file_write | block | - | GAP | `f5f4e0311e38` |
-| 1324 | netlink_file_close | block | - | GAP | `f515b81029e6` |
-| 1328 | netlink_file_close | block | - | GAP | `bec60cd3bcfd` |
-| 1330 | netlink_file_close | block | ptr-ops | GAP | `f878df4ddc56` |
-| 1338 | netlink_file_poll | block | - | GAP | `92b9b0c07489` |
-| 1400 | unwind_netlink_file | block | - | GAP | `1a8826ef1f98` |
-| 1402 | unwind_netlink_file | block | ptr-ops | GAP | `9decdc566bbe` |
-| 1449 | netlink_socket_from_fd | block | - | GAP | `e82e5e445cb1` |
-| 1456 | netlink_socket_from_fd | block | - | GAP | `a7fb4657a381` |
-| 1470 | netlink_file_of_file | block | - | GAP | `d911da144109` |
-| 1478 | netlink_file_of_file | block | - | GAP | `0f7d7baba8ef` |
-| 1503 | <module> | unsafe-fn | - | GAP | `c698e639575f` |
-| 1510 | <module> | unsafe-fn | - | GAP | `cbeb87763d25` |
-| 1521 | <module> | unsafe-fn | ptr-ops | GAP | `a898cca297a6` |
-| 1681 | net_if_ioctl | block | ptr-ops | GAP | `8574e2ceb44e` |
-| 1708 | net_if_ioctl | block | ptr-ops | GAP | `daa1ab5ec464` |
-| 1754 | net_if_ioctl | block | ptr-ops | GAP | `ab08d65b0920` |
-| 1756 | net_if_ioctl | block | ptr-ops | GAP | `e06295a83837` |
-| 1763 | net_if_ioctl | block | ptr-ops | GAP | `59e5815affdf` |
-| 1792 | net_if_ioctl | block | ptr-ops | GAP | `3045810c3293` |
-| 1796 | net_if_ioctl | block | ptr-ops | GAP | `31bc5aa58c7a` |
-| 1808 | net_if_ioctl | block | ptr-ops | GAP | `a892c2d8b400` |
-| 1830 | net_if_ioctl | block | ptr-ops | GAP | `04ade6b61fea` |
-
-### kernel/src/net/raw.rs (16)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 115 | <module> | unsafe-impl | - | GAP | `7381115d08fc` |
-| 234 | icmp_input | block | raw-construct | GAP | `98925ad3bbad` |
-| 256 | packet_input | block | raw-construct | GAP | `e92aa3738fe3` |
-| 448 | <module> | unsafe-fn | ptr-ops | GAP | `457f623f7f20` |
-| 457 | raw_file_read | block | - | GAP | `0a1813bceaae` |
-| 471 | raw_file_write | block | - | GAP | `4d52a00ace1f` |
-| 491 | raw_file_close | block | - | GAP | `44e20d0ee48f` |
-| 495 | raw_file_close | block | - | GAP | `cad7be9b4227` |
-| 497 | raw_file_close | block | ptr-ops | GAP | `05db39a2ace5` |
-| 505 | raw_file_poll | block | - | GAP | `f5501c87b6d2` |
-| 563 | unwind_raw_file | block | - | GAP | `8e4050ffe4be` |
-| 565 | unwind_raw_file | block | ptr-ops | GAP | `9a1c95d9d8f2` |
-| 643 | raw_socket_of_file | block | - | GAP | `f594b26bf751` |
-| 650 | raw_socket_of_file | block | - | GAP | `e0415d753c1b` |
-| 677 | <module> | unsafe-fn | ptr-ops | GAP | `3d47a44deb66` |
-| 707 | <module> | unsafe-fn | ptr-ops | GAP | `7bf90fbfd3c8` |
-
-### kernel/src/net/socket.rs (39)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 153 | from_bytes | block | ptr-ops | GAP | `bf346ee17354` |
-| 193 | from_bytes | block | ptr-ops | GAP | `f72e2c8a83b6` |
-| 304 | <module> | unsafe-impl | - | GAP | `4d28a2c12529` |
-| 1264 | socket_wait_round | block | - | GAP | `a40607abcdfe` |
-| 1405 | inet_socket_type | block | - | GAP | `996a34d1c957` |
-| 1407 | inet_socket_type | block | ptr-ops | GAP | `7900de0f9e54` |
-| 1417 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `b8fea42dc2b9` |
-| 1418 | checked_socket_ptr | block | - | GAP | `12fd308a97d3` |
-| 1443 | checked_socket_ptr | block | volatile,ptr-ops | GAP | `8f15153c53e4` |
-| 1444 | checked_socket_ptr | block | volatile,ptr-ops | GAP | `08d9c3be39c7` |
-| 1465 | checked_socket_ptr | block | - | GAP | `c21005b2565b` |
-| 1492 | socket_read | block | - | GAP | `eb8f6efb94a4` |
-| 1497 | socket_read | block | ptr-ops | GAP | `262c6f154297` |
-| 1599 | socket_write | block | - | GAP | `7b0027c5375d` |
-| 1604 | socket_write | block | ptr-ops | GAP | `91028f670b99` |
-| 1619 | socket_close | block | - | GAP | `fcc565dbe223` |
-| 1629 | socket_close | block | - | GAP | `989273eb8772` |
-| 1630 | socket_close | block | ptr-ops | GAP | `b1a0307992a0` |
-| 1647 | socket_close | block | - | GAP | `77e319e22d55` |
-| 1661 | socket_file_poll | block | - | GAP | `3784921444d3` |
-| 1666 | socket_file_poll | block | ptr-ops | GAP | `d843290e8299` |
-| 1855 | socket_of_file | block | - | GAP | `4b65964265ac` |
-| 1856 | socket_of_file | block | ptr-ops | GAP | `e841979d7744` |
-| 1997 | wake_tcp_socket | block | - | GAP | `2969f19db3b5` |
-| 2003 | wake_udp_socket | block | - | GAP | `947da7830e10` |
-| 2009 | wake_all_tcp_sockets | block | - | GAP | `e7f159867ad9` |
-| 2124 | sys_socket_create | block | - | GAP | `4142858ab728` |
-| 2143 | unwind_socket_creation | block | - | GAP | `86ea4297282d` |
-| 2145 | unwind_socket_creation | block | ptr-ops | GAP | `2665dd1ad5ad` |
-| 2153 | get_socket | block | - | GAP | `fe56f307502b` |
-| 2245 | socket_create_accepted | block | - | GAP | `2c4260363f5b` |
-| 2275 | unwind_accepted | block | - | GAP | `0af3b554d4c1` |
-| 2277 | unwind_accepted | block | ptr-ops | GAP | `dcdc84ad0261` |
-| 2298 | socket_of_arc | block | - | GAP | `8f8e788bbf12` |
-| 2309 | socket_of_arc | block | - | GAP | `39e58dd093a0` |
-| 2311 | socket_of_arc | block | - | GAP | `a49bf2f56c7c` |
-| 2367 | linger_drain_wait | block | - | GAP | `0aeac489cac1` |
-| 2376 | linger_drain_wait | block | - | GAP | `6e6f1bd60118` |
-| 2383 | linger_drain_wait | block | - | GAP | `34c29f732313` |
-
-### kernel/src/net/tcp.rs (45)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 208 | from_bytes | block | ptr-ops | GAP | `537a72a396c7` |
-| 2966 | handle_tcp_packet | block | raw-construct | GAP | `3db8c5bf37e9` |
-| 3008 | handle_tcp_packet | block | - | GAP | `176d681681b8` |
-| 3135 | handle_tcp_packet6 | block | raw-construct | GAP | `91b50b3d5fef` |
-| 3147 | handle_tcp_packet6 | block | - | GAP | `a2e3d679361a` |
-| 3257 | init_tcp_manager | block | - | GAP | `0879eb6c230e` |
-| 3268 | get_tcp_manager | block | - | GAP | `11f13f416dce` |
-| 3458 | tcp_socket_alloc | block | - | GAP | `f965a48a9317` |
-| 3474 | tcp_socket_free | block | - | GAP | `fa63b9f4f4fd` |
-| 3495 | get_tcp_socket_table | block | - | GAP | `7c0990270336` |
-| 3507 | tcp_socket_get | block | - | GAP | `bc472153c9cc` |
-| 3520 | tcp_connect_snapshot | block | - | GAP | `cd1e1a924b0c` |
-| 3535 | tcp_bind | block | - | GAP | `b9d3c0f857b7` |
-| 3587 | tcp_find_port_conflict | block | - | GAP | `34b731f12702` |
-| 3613 | tcp_listen | block | - | GAP | `f1a50d30870d` |
-| 3628 | tcp_listen | block | - | GAP | `14b7afbdaf8b` |
-| 3654 | alloc_ephemeral_port_checked | block | - | GAP | `150b58a9d01e` |
-| 3696 | tcp_connect | block | - | GAP | `6bf05a734e96` |
-| 3743 | tcp_connect6 | block | - | GAP | `7d75d0576310` |
-| 3798 | tcp_accept | block | - | GAP | `00c095f86bc6` |
-| 3841 | tcp_readable | block | - | GAP | `592abebac715` |
-| 3866 | tcp_send_ready | block | - | GAP | `5b19744fd986` |
-| 3886 | tcp_accept_pending | block | - | GAP | `fc5bfb1323ea` |
-| 3893 | tcp_listen_has_pending_child | block | - | GAP | `d22462e9e3c5` |
-| 3897 | <module> | unsafe-fn | - | GAP | `23e60e0f040a` |
-| 3899 | tcp_listen_has_pending_child_locked | block | - | GAP | `ecf0a30bf9da` |
-| 3919 | tcp_local_port | block | - | GAP | `636ff5eeae48` |
-| 3926 | tcp_remote_endpoint | block | - | GAP | `102040399f27` |
-| 3939 | tcp_remote_endpoint6 | block | - | GAP | `8320189fd80d` |
-| 3952 | tcp_local_endpoint6 | block | - | GAP | `ee2f3e1a8c04` |
-| 3964 | tcp_is_v6 | block | - | GAP | `f00ff7d92948` |
-| 3977 | tcp_set_v6_local | block | - | GAP | `389950e44f2b` |
-| 4021 | tcp_dump | block | - | GAP | `d0b970da76ba` |
-| 4048 | tcp_take_pending_error | block | - | GAP | `f7173983b1d3` |
-| 4060 | tcp_set_reuseaddr | block | - | GAP | `d466dae0653e` |
-| 4074 | tcp_set_keepalive | block | - | GAP | `f93d5a2246dd` |
-| 4093 | tcp_set_ttl | block | - | GAP | `30e4560313dd` |
-| 4213 | tcp_build_packet | block | raw-construct,ptr-ops | GAP | `b164338ccc9d` |
-| 4289 | tcp_build_packet6 | block | raw-construct,ptr-ops | GAP | `29d9a45cee80` |
-| 4337 | tcp_payload_slice | block | raw-construct | GAP | `dc140c6abbbc` |
-| 4342 | tcp_parse_packet | block | raw-construct | GAP | `16b75fdfe8f0` |
-| 4414 | tcp_option_slice | block | raw-construct | GAP | `4e0f3337adfa` |
-| 4523 | tcp_rcv | block | raw-construct | GAP | `d907174e258f` |
-| 4677 | tcp_rcv6 | block | raw-construct,ptr-ops | GAP | `7121c57b9226` |
-| 4743 | tcp_v4_err | block | - | GAP | `b04c7722c8b9` |
-
-### kernel/src/net/tcp_timer.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 320 | init_tcp_timer_manager | block | - | GAP | `018055452c0a` |
-| 327 | get_tcp_timer_manager | block | - | GAP | `1c7a18606a43` |
-
-### kernel/src/net/udp.rs (37)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 42 | from_bytes | block | ptr-ops | GAP | `efbbdf35dfa8` |
-| 288 | udp_socket_alloc | block | - | GAP | `dc227c891dab` |
-| 304 | udp_socket_free | block | - | GAP | `30209a7290e6` |
-| 319 | udp_socket_get | block | - | GAP | `895da422d5bb` |
-| 340 | udp_bind | block | - | GAP | `569446fb85cd` |
-| 389 | udp_alloc_ephemeral_port | block | - | GAP | `3cfa35786cb2` |
-| 417 | udp_local_port | block | - | GAP | `bf2d43f76b97` |
-| 424 | udp_take_pending_error | block | - | GAP | `63ce068adb6c` |
-| 439 | udp_connect | block | - | GAP | `e2f17528f450` |
-| 517 | udp_send | block | - | GAP | `96fcf6980806` |
-| 586 | udp_sendto | block | - | GAP | `da4af34e356f` |
-| 612 | udp_bind6 | block | - | GAP | `7be93769a19b` |
-| 650 | udp_connect6 | block | - | GAP | `1337307479b0` |
-| 676 | udp_sendto6 | block | - | GAP | `4f705dc078f1` |
-| 755 | udp_build_locked6 | block | raw-construct,ptr-ops | GAP | `7f4a51711fef` |
-| 786 | udp_recvfrom_ext | block | - | GAP | `7d635d3fb5dc` |
-| 847 | udp_rcv6 | block | raw-construct | GAP | `86309222f731` |
-| 854 | udp_rcv6 | block | raw-construct,ptr-ops | GAP | `3f36710b76f8` |
-| 870 | udp_rcv6 | block | - | GAP | `570c33d33916` |
-| 989 | udp_build_locked | block | raw-construct,ptr-ops | GAP | `a9cc692b325c` |
-| 1011 | udp_set_broadcast | block | - | GAP | `bf4c28f4debc` |
-| 1023 | udp_set_ttl | block | - | GAP | `66c9768ba5e2` |
-| 1046 | udp_add_membership | block | - | GAP | `c7575560d137` |
-| 1071 | udp_drop_membership | block | - | GAP | `93728132a820` |
-| 1139 | udp_recv | block | - | GAP | `42c8a7c1c727` |
-| 1175 | udp_recvfrom | block | - | GAP | `ebb6da61e743` |
-| 1204 | udp_poll_readable | block | - | GAP | `ff0c747dda60` |
-| 1217 | udp_next_dgram_len | block | - | GAP | `2581c13bafab` |
-| 1231 | udp_has_error | block | - | GAP | `af0807a87cff` |
-| 1257 | udp_dump | block | - | GAP | `75d024978f20` |
-| 1357 | udp_build_packet | block | ptr-ops | GAP | `e8dffa5e3a85` |
-| 1388 | udp_parse_packet | block | raw-construct | GAP | `758278b28e26` |
-| 1461 | udp_rcv | block | raw-construct | GAP | `4e004b896df2` |
-| 1503 | udp_rcv | block | raw-construct | GAP | `5bcc18251fa8` |
-| 1537 | udp_rcv | block | - | GAP | `c20eed680d78` |
-| 1595 | udp_rcv | block | raw-construct | GAP | `136ca767672e` |
-| 1622 | udp_v4_err | block | - | GAP | `141c09879de7` |
-
-### kernel/src/net/unix.rs (35)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 322 | <module> | unsafe-impl | - | GAP | `2148c63c6805` |
-| 897 | <module> | unsafe-fn | ptr-ops | GAP | `0c504ca8c234` |
-| 964 | unix_wait_round | block | ptr-ops | GAP | `e6e584f311ed` |
-| 1116 | write | block | ptr-ops | GAP | `d5ebf533c91b` |
-| 1482 | create_socket_node | block | - | GAP | `704038cd904a` |
-| 1508 | create_socket_node | block | - | GAP | `faf42b1761f4` |
-| 3174 | <module> | unsafe-fn | ptr-ops | GAP | `eb5e31162bbd` |
-| 3190 | unix_of_file_diag | block | - | GAP | `f6e8149365e1` |
-| 3200 | unix_file_read | block | - | GAP | `8658f2b54345` |
-| 3214 | unix_file_write | block | - | GAP | `df52d1f21955` |
-| 3251 | unix_write_user | block | - | GAP | `fae4e249cde5` |
-| 3269 | unix_write_user | block | ptr-ops | GAP | `f8b691987338` |
-| 3289 | unix_write_slice_owned | block | - | GAP | `667085d23544` |
-| 3323 | oh67_unix_ready | block | - | GAP | `42e7ac755a9b` |
-| 3325 | oh67_unix_ready | block | ptr-ops | GAP | `59c62e687e0d` |
-| 3395 | unix_read_user_inner | block | - | GAP | `388002ab2368` |
-| 3431 | unix_read_user_inner | block | ptr-ops | GAP | `b7a32adf315b` |
-| 3481 | unix_read_user_inner | block | ptr-ops | GAP | `131c5dac3ea6` |
-| 3493 | unix_read_user_inner | block | - | GAP | `4f0a28dce180` |
-| 3577 | unix_recv_stream_user | block | ptr-ops | GAP | `10b12129de7b` |
-| 3592 | unix_recv_stream_user | block | - | GAP | `fed5cd33dcb2` |
-| 3682 | unix_file_close | block | - | GAP | `b19f71e4d2fd` |
-| 3686 | unix_file_close | block | - | GAP | `a6faf18c8b2e` |
-| 3690 | unix_file_close | block | ptr-ops | GAP | `c0f628f310e4` |
-| 3698 | unix_file_poll | block | - | GAP | `d655b04c8766` |
-| 3764 | unix_poll_wait | block | - | GAP | `868936a625f5` |
-| 3778 | unix_poll_unwait | block | - | GAP | `771ba3b74885` |
-| 3889 | unwind_unix_file | block | - | GAP | `70065b4ee929` |
-| 3891 | unwind_unix_file | block | ptr-ops | GAP | `18ce5c70638e` |
-| 3953 | unix_socketpair | block | - | GAP | `9eb2a193ef58` |
-| 3972 | unix_socket_from_fd | block | - | GAP | `d0e83370cbe3` |
-| 3980 | unix_socket_from_fd | block | - | GAP | `cf59f59c24fa` |
-| 3999 | unix_file_of_file | block | - | GAP | `c9d801a393f9` |
-| 4007 | unix_file_of_file | block | - | GAP | `1f5bef6c6352` |
-| 4211 | unix_park_audit | block | ptr-ops | GAP | `ca036b74e485` |
-
-## mm
-
-### kernel/src/mm/buddy_allocator.rs (28)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 171 | <module> | unsafe-impl | - | GAP | `e3852ddce358` |
-| 172 | <module> | unsafe-impl | - | GAP | `0b4f426290a1` |
-| 185 | get | block | - | GAP | `8251aca7f194` |
-| 192 | get_mut | block | - | GAP | `f7152978803b` |
-| 221 | <module> | unsafe-impl | - | GAP | `1adf52d3e5f5` |
-| 222 | <module> | unsafe-impl | - | GAP | `cdf3c93455ea` |
-| 254 | buddy_block_span | block | - | GAP | `dc3de42b7b06` |
-| 406 | fill_interior_order | block | ptr-ops | GAP | `6e43ed0707d0` |
-| 645 | <module> | unsafe-fn | - | GAP | `8bf2b8d75e24` |
-| 733 | <module> | unsafe-impl | ptr-ops | GAP | `ad7dd13bfc07` |
-| 734 | <module> | unsafe-fn | - | GAP | `58089baa12b7` |
-| 819 | alloc | block | - | GAP | `0d87dd725c02` |
-| 841 | <module> | unsafe-fn | ptr-ops | GAP | `d888cd56b57b` |
-| 851 | realloc | block | - | GAP | `2760a46ab06a` |
-| 872 | <module> | unsafe-fn | - | GAP | `eb87cf1bf109` |
-| 912 | trace_kmalloc_at | block | - | GAP | `637ff522e45e` |
-| 937 | trace_kfree_at | block | - | GAP | `0da79164b069` |
-| 945 | <module> | unsafe-fn | - | GAP | `e185caeef384` |
-| 955 | <module> | unsafe-fn | - | GAP | `7b4ef0644369` |
-| 975 | <module> | unsafe-fn | - | GAP | `6c0c56c0dbb7` |
-| 1001 | <module> | unsafe-fn | - | GAP | `0e4d8647a580` |
-| 1312 | <module> | unsafe-impl | - | GAP | `64b94a56f7fb` |
-| 1313 | <module> | unsafe-impl | - | GAP | `d319dc04e3b3` |
-| 1342 | meta_audit_inner | block | - | GAP | `a32cee5dfd01` |
-| 1652 | <module> | unsafe-fn | - | GAP | `b06f5baf71d8` |
-| 1679 | <module> | unsafe-impl | - | GAP | `413d60abd5a0` |
-| 1680 | <module> | unsafe-fn | - | GAP | `5de2e818436a` |
-| 1709 | <module> | unsafe-fn | - | GAP | `99f37f7836ea` |
-
-### kernel/src/mm/compact.rs (9)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 84 | <module> | unsafe-fn | - | GAP | `7bc16fbea4ce` |
-| 124 | <module> | unsafe-fn | addr-arith | GAP | `945153dbca30` |
-| 175 | <module> | unsafe-fn | addr-arith | GAP | `f32b50a41a9e` |
-| 218 | <module> | unsafe-fn | addr-arith | GAP | `074a213b9e5f` |
-| 300 | <module> | unsafe-fn | - | GAP | `b997634176a1` |
-| 343 | migrate_page | block | - | GAP | `475a05d64f3d` |
-| 383 | <module> | unsafe-fn | ptr-ops | GAP | `ca268388ca5e` |
-| 469 | <module> | unsafe-fn | ptr-ops | GAP | `8389f73fe5bf` |
-| 517 | remap_page | block | - | GAP | `2942de0d34f3` |
-
-### kernel/src/mm/deferred_free.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 140 | try_defer | block | - | GAP | `b9d7ae35d09c` |
-| 193 | drain | block | - | GAP | `1c8986e1fcfd` |
-| 222 | drain | block | ptr-ops | GAP | `ce8426843e9b` |
-
-### kernel/src/mm/gup.rs (10)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 217 | copy_into_pinned | block | ptr-ops | GAP | `5748890f4710` |
-| 232 | copy_from_pinned | block | ptr-ops | GAP | `5519cfa4398e` |
-| 257 | unpin | block | - | GAP | `e4e853a2e3b1` |
-| 315 | pin_user_pages | block | - | GAP | `7e1dc4a6d3d2` |
-| 328 | pin_user_pages | block | - | GAP | `3aa4610514e2` |
-| 334 | pin_user_pages | block | - | GAP | `7a49ee753e7e` |
-| 388 | pin_one_faulted | block | - | GAP | `db44a1c4d407` |
-| 418 | pin_one_faulted | block | - | GAP | `523b258882ef` |
-| 420 | pin_one_faulted | block | - | GAP | `e84f90cb1248` |
-| 426 | pin_one_faulted | block | - | GAP | `1abc96137dc9` |
-
-### kernel/src/mm/kswapd.rs (7)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 75 | kswapd_fn | block | - | GAP | `c6c8f30796bc` |
-| 126 | kswapd_fn | block | - | GAP | `0aa083ee2723` |
-| 163 | kswapd_fn | block | - | GAP | `2e84a5044887` |
-| 176 | kswapd_fn | block | - | GAP | `39ae2b830fd5` |
-| 204 | kswapd_fn | block | - | GAP | `7d83920c6fc5` |
-| 225 | zone_below_high_watermark | block | - | GAP | `357cb9627af4` |
-| 260 | wakeup_kswapd | block | - | GAP | `5a848172155b` |
-
-### kernel/src/mm/layout.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 301 | kernel_layout_init | block | - | GAP | `790c1e485cca` |
-| 316 | kernel_layout | block | - | GAP | `3dd990fc3503` |
-
-### kernel/src/mm/lru.rs (26)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 38 | <module> | unsafe-fn | - | GAP | `eb33b288134e` |
-| 98 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `902def155832` |
-| 138 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `dd685bad5d91` |
-| 181 | lru_add_page | block | - | GAP | `7bbdcf379ef7` |
-| 190 | lru_add_page | block | - | GAP | `8b31e48aebae` |
-| 201 | lru_del_page | block | - | GAP | `1be5b22e224b` |
-| 219 | lru_del_page | block | - | GAP | `c8628fc34e21` |
-| 232 | lru_move_to_tail | block | - | GAP | `3962bb748d06` |
-| 240 | lru_move_to_tail | block | - | GAP | `86d5c180e9e3` |
-| 260 | lru_move_to_head | block | - | GAP | `e2bf04f47a83` |
-| 267 | lru_move_to_head | block | - | GAP | `aa8e34068273` |
-| 344 | lru_page_total | block | - | GAP | `a200f1bc278f` |
-| 372 | page_add_anon_lru | block | - | GAP | `5067245c31eb` |
-| 378 | page_add_anon_lru | block | - | GAP | `b2d01628bb9d` |
-| 396 | page_add_file_lru_batch | block | - | GAP | `cfb20a1146b7` |
-| 408 | page_add_file_lru_batch | block | - | GAP | `800352cdd588` |
-| 435 | page_add_file_lru_young | block | - | GAP | `6cf6aceee4aa` |
-| 441 | page_add_file_lru_young | block | - | GAP | `ae6c22e65fcb` |
-| 455 | page_add_file_lru_young_batch | block | - | GAP | `f3dd6ec56166` |
-| 467 | page_add_file_lru_young_batch | block | - | GAP | `0fb92df69a02` |
-| 504 | lru_demote_active_file_oldest | block | - | GAP | `d5cb9fca3a7d` |
-| 516 | lru_demote_active_file_oldest | block | - | GAP | `d8058d9d2604` |
-| 525 | lru_demote_active_file_oldest | block | - | GAP | `04be4ff3c4d2` |
-| 551 | lru_tail | block | - | GAP | `ac76aa99375b` |
-| 571 | lru_collect_cold | block | - | GAP | `d579837284f3` |
-| 582 | lru_collect_cold | block | - | GAP | `b07710e3a334` |
-
-### kernel/src/mm/memblock.rs (14)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 539 | memblock_init | block | - | GAP | `3f78241eae16` |
-| 548 | memblock_add | block | - | GAP | `b8174bca04b0` |
-| 556 | memblock_reserve | block | - | GAP | `4f7faa377c33` |
-| 564 | memblock_reserve_nomap | block | - | GAP | `b88abcca7be4` |
-| 572 | memblock_get_available_region | block | - | GAP | `02fe73f2d3ea` |
-| 580 | memblock_total_memory | block | - | GAP | `ca03f2e8cec8` |
-| 586 | memblock_available_memory | block | - | GAP | `adafb407d223` |
-| 592 | memblock_is_reserved | block | - | GAP | `25c95fa6952d` |
-| 601 | memblock_for_each_free_range | block | - | GAP | `7705eace9566` |
-| 607 | memblock_find_in_range | block | - | GAP | `2f447b916254` |
-| 613 | memblock_dump | block | - | GAP | `6d3e73d553db` |
-| 625 | memblock | block | - | GAP | `789e361494cf` |
-| 636 | memblock_mut | block | - | GAP | `cde9811a58c7` |
-| 644 | memblock_phys_alloc | block | - | GAP | `66e7a724f1d9` |
-
-### kernel/src/mm/mm_struct.rs (8)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 381 | <module> | unsafe-fn | - | GAP | `4ec7550f68f1` |
-| 470 | <module> | unsafe-fn | - | GAP | `f1e49b27b0db` |
-| 480 | <module> | unsafe-fn | - | GAP | `e6d0755c5338` |
-| 485 | <module> | unsafe-fn | - | GAP | `b22a4bf9fee8` |
-| 490 | <module> | unsafe-fn | - | GAP | `a7efea7c5647` |
-| 1304 | <module> | unsafe-impl | - | GAP | `8709c9822f6c` |
-| 1305 | <module> | unsafe-impl | - | GAP | `fb53d9e8a24d` |
-| 1466 | drop | block | - | GAP | `7f2432c6eb5c` |
-
-### kernel/src/mm/mod.rs (7)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 121 | <module> | unsafe-fn | addr-arith | GAP | `27e3787f7109` |
-| 130 | alloc_and_map_user_table | block | addr-arith | GAP | `72141b09cbc8` |
-| 135 | alloc_and_map_user_table | block | addr-arith | GAP | `94e1311a6e81` |
-| 144 | <module> | unsafe-fn | addr-arith | GAP | `e84ea9ceb342` |
-| 153 | alloc_and_map_user_memory | block | addr-arith | GAP | `9ce79743ef84` |
-| 158 | alloc_and_map_user_memory | block | addr-arith | GAP | `35294ffffdfe` |
-| 175 | <module> | unsafe-fn | - | GAP | `05eab2388c76` |
-
-### kernel/src/mm/oom_kill.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 160 | select_bad_process | block | - | GAP | `f28bb13f3727` |
-| 493 | fault_oom_kill_or_retry | block | - | GAP | `c0400a9641ce` |
-| 537 | kernel_fault_oom_kill | block | - | GAP | `587da749b353` |
-| 567 | sysrq_oom_kill | block | - | GAP | `648b4968d275` |
-
-### kernel/src/mm/page_alloc.rs (23)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 239 | reclaim_gate_census | block | - | GAP | `68c1cc37b40f` |
-| 247 | reclaim_gate_census | block | - | GAP | `f9dbbd4cdfca` |
-| 341 | alloc_pages | block | - | GAP | `22899ca72999` |
-| 389 | alloc_pages_inner | block | - | GAP | `69bfff17485a` |
-| 623 | alloc_pages_inner | block | - | GAP | `9124253609f6` |
-| 628 | alloc_pages_inner | block | addr-arith | GAP | `47ebd0337aa3` |
-| 759 | oom_forensic_dump | block | - | GAP | `8bf819833f5b` |
-| 827 | oom_forensic_dump | block | - | GAP | `473c16d60439` |
-| 895 | oom_forensic_dump | block | - | GAP | `8a750b28ead4` |
-| 928 | oom_forensic_dump | block | - | GAP | `542929e2cd8b` |
-| 965 | alloc_page_batch | block | - | GAP | `ee8cc5dd26cc` |
-| 1008 | get_zeroed_page | block | ptr-ops | GAP | `8410e602df1c` |
-| 1162 | free_pages | block | - | GAP | `1b4738d45880` |
-| 1172 | free_pages | block | - | GAP | `7a583c17507a` |
-| 1202 | free_pages | block | - | GAP | `27c090b9d973` |
-| 1254 | free_pages | block | asm | GAP | `a086c9ea1440` |
-| 1379 | free_pages | block | - | GAP | `4c3aa8be84c2` |
-| 1494 | init_zone_system | block | - | GAP | `4c75513ffaad` |
-| 1627 | <module> | unsafe-fn | - | GAP | `76a5bbd52806` |
-| 1636 | <module> | unsafe-fn | - | GAP | `761c64661566` |
-| 1645 | <module> | unsafe-fn | - | GAP | `baf777bf49a7` |
-| 1654 | <module> | unsafe-fn | - | GAP | `decd4c58f412` |
-| 1663 | <module> | unsafe-fn | - | GAP | `1fbc62e84646` |
-
-### kernel/src/mm/page_desc.rs (8)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 885 | <module> | unsafe-fn | ptr-ops,addr-arith | GAP | `ec0cdd8be6f6` |
-| 1050 | mark_non_ram_pages | block | - | GAP | `c8a100f2bfa5` |
-| 1097 | init_mem_map | block | - | GAP | `f9997d86a967` |
-| 1119 | init_mem_map | block | - | GAP | `624c6107b7ee` |
-| 1288 | page_desc_stats | block | - | GAP | `475720bda04d` |
-| 1325 | <module> | unsafe-fn | addr-arith | GAP | `a5b62be832a9` |
-| 1334 | <module> | unsafe-fn | static-mut,addr-arith | GAP | `8913e8641d67` |
-| 1357 | page_desc | block | - | GAP | `41db5142e8ce` |
-
-### kernel/src/mm/pcp.rs (10)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 75 | <module> | unsafe-impl | - | GAP | `3455162d9615` |
-| 103 | with_row | block | - | GAP | `ab3b103127ec` |
-| 104 | with_row | block | - | GAP | `45c345ce5c1f` |
-| 243 | free_order0 | block | addr-arith | GAP | `1198d4b940f3` |
-| 405 | cached_pages_total | block | - | GAP | `ab615b07264b` |
-| 406 | cached_pages_total | block | - | GAP | `92ebe3a006c7` |
-| 416 | cached_pages_per_cpu | block | - | GAP | `8e47eacece34` |
-| 417 | cached_pages_per_cpu | block | - | GAP | `c20298bcac03` |
-| 434 | forensics_scan_rows | block | - | GAP | `c23cd33a87b5` |
-| 435 | forensics_scan_rows | block | - | GAP | `a6ae29156bd9` |
-
-### kernel/src/mm/pglist.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 246 | <module> | unsafe-fn | - | GAP | `4993ac67d608` |
-| 263 | node_data | block | - | GAP | `66d48669f293` |
-| 276 | node_data_mut | block | - | GAP | `c48d4facc055` |
-| 292 | <module> | unsafe-fn | static-mut | GAP | `ad0d55ab44e0` |
-
-### kernel/src/mm/rmap.rs (7)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 82 | get_vma | block | - | GAP | `ce0526e5361f` |
-| 101 | page_add_anon_rmap | block | - | GAP | `a0ed489c05c3` |
-| 129 | page_add_file_rmap | block | ptr-ops | GAP | `8b254ab67e79` |
-| 151 | page_remove_rmap | block | - | GAP | `a9cb4935323b` |
-| 350 | try_to_unmap_inner | block | - | GAP | `fa85ea42bfe5` |
-| 417 | try_to_unmap_inner | block | - | GAP | `91e9f880699f` |
-| 437 | try_to_unmap_inner | block | - | GAP | `fecba8da3775` |
-
-### kernel/src/mm/slab.rs (12)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 202 | alloc_from_slab | block | ptr-ops | GAP | `f48d5598a6fe` |
-| 293 | free | block | ptr-ops | GAP | `ae0db92605fc` |
-| 348 | create_slab | block | - | GAP | `7d0944e9fb31` |
-| 357 | create_slab | block | - | GAP | `3c15b17a5b8c` |
-| 442 | <module> | unsafe-impl | - | GAP | `f12afe3624c7` |
-| 483 | get_header_mut | block | ptr-ops | GAP | `565e9499b66f` |
-| 543 | <module> | unsafe-impl | - | GAP | `fd875e5c49a6` |
-| 574 | init | block | - | GAP | `d9cad6ccdbe6` |
-| 589 | pages | block | - | GAP | `79342dc08b9b` |
-| 653 | kmalloc | block | - | GAP | `80f1f7d825f5` |
-| 680 | kfree | block | - | GAP | `1075787eccdb` |
-| 714 | kzalloc | block | ptr-ops | GAP | `f8e1560f8829` |
-
-### kernel/src/mm/small_alloc.rs (13)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 78 | hdr_of | block | ptr-ops | GAP | `53884b17f3bf` |
-| 161 | object_span | block | ptr-ops | GAP | `0016d2253f5d` |
-| 486 | alloc_locked | block | volatile,ptr-ops | GAP | `281ad10f4891` |
-| 503 | alloc_locked | block | - | GAP | `ca8913bcd829` |
-| 522 | alloc_locked | block | volatile,ptr-ops | GAP | `b29b678aa386` |
-| 528 | alloc_locked | block | volatile,ptr-ops | GAP | `97b412119d51` |
-| 740 | flush_batch | block | volatile,ptr-ops | GAP | `a3ceb1de42d5` |
-| 803 | flush_batch | block | ptr-ops | GAP | `6d76e7057776` |
-| 909 | census_peek | block | volatile,ptr-ops | GAP | `b6e8784fc69f` |
-| 1011 | census_peek3 | block | volatile,ptr-ops | GAP | `c17998775d4d` |
-| 1012 | census_peek3 | block | volatile,ptr-ops | GAP | `cce0d8d31e3b` |
-| 1013 | census_peek3 | block | volatile,ptr-ops | GAP | `dc4d38da850e` |
-| 1020 | census_peek3 | block | volatile,ptr-ops | GAP | `4b293d09e97e` |
-
-### kernel/src/mm/swap.rs (5)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 151 | swap_dev | block | - | INV:INV-SREF-1 | `72bb0388811c` |
-| 163 | swap_page_slice_mut | block | ptr-ops,addr-arith | INV:INV-SAFECALL-1 | `5f8b002a0b2e` |
-| 173 | swap_page_slice | block | raw-construct,ptr-ops,addr-arith | INV:INV-SAFECALL-1 | `8f68caf02334` |
-| 322 | swap_activate | block | ptr-ops | GAP | `6bf4017e6c0d` |
-| 565 | get_swap_disk | block | ptr-ops | INV:INV-BLKDEV-1 | `019b97a64429` |
-
-### kernel/src/mm/vdso.rs (19)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 81 | <module> | unsafe-fn | ptr-ops | GAP | `a8799ee7dd99` |
-| 82 | vdso_seq | block | ptr-ops | GAP | `133b391868db` |
-| 97 | vdso_data_tick | block | volatile,ptr-ops | GAP | `273f6b4d3607` |
-| 198 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `96f4e5084be2` |
-| 199 | rd | block | volatile,ptr-ops | GAP | `13a19faa7713` |
-| 206 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `26d4ec41124e` |
-| 207 | wr | block | volatile,ptr-ops | GAP | `ae73bfebde34` |
-| 225 | read_tsc_ordered | block | asm | GAP | `2afbfb777a0a` |
-| 261 | <module> | unsafe-fn | - | GAP | `433737630d36` |
-| 262 | seq_try_begin | block | - | GAP | `2b19303dab63` |
-| 273 | <module> | unsafe-fn | - | GAP | `dd54912cf5f6` |
-| 274 | seq_end | block | - | GAP | `dda21cc53ee0` |
-| 282 | publish_tsc_anchor | block | - | GAP | `48c9f934f8c9` |
-| 304 | tsc_anchor_step_forward | block | - | GAP | `4da3e2546f15` |
-| 321 | tsc_anchor_step_back | block | - | GAP | `58f16226af5c` |
-| 339 | tsc_anchor_peek | block | - | GAP | `cee6514467f5` |
-| 380 | tsc_track_now_nominal | block | - | GAP | `c1c5a89cc382` |
-| 422 | vdso_data_tick | block | - | GAP | `6d749ad66d2e` |
-| 1463 | vdso_init | block | - | GAP | `458af135d39b` |
-
-### kernel/src/mm/vma.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 934 | <module> | unsafe-impl | - | GAP | `1e2f541ded8a` |
-| 935 | <module> | unsafe-impl | - | GAP | `6c3162a3450b` |
-
-### kernel/src/mm/vmemmap.rs (6)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 56 | pfn_to_vmemmap | block | - | GAP | `db59c000beec` |
-| 68 | vmemmap_to_pfn | block | - | GAP | `d52d87a663a3` |
-| 165 | init_vmemmap | block | ptr-ops | GAP | `15ddfbd0c3ea` |
-| 180 | init_vmemmap | block | - | GAP | `575edc428e2f` |
-| 191 | init_vmemmap | block | - | GAP | `0afe51233abd` |
-| 214 | vmemmap_stats | block | - | GAP | `f92beccd3da8` |
-
-### kernel/src/mm/vmscan.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 472 | shrink_node | block | - | GAP | `444207622d17` |
-
-### kernel/src/mm/zone.rs (13)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 416 | alloc_pages_order0_batch | block | - | GAP | `c55708540569` |
-| 438 | alloc_pages_order0_batch | block | - | GAP | `3183b66dafe2` |
-| 482 | alloc_pages_order0_batch | block | - | GAP | `b527fe9a0c98` |
-| 655 | alloc_from_order | block | - | GAP | `cd5ed29c1209` |
-| 743 | free_pages | block | - | GAP | `8cf1a80ee532` |
-| 895 | is_buddy_free | block | - | GAP | `62e2ca693f2e` |
-| 918 | add_to_free_list | block | - | GAP | `a98dc55a2685` |
-| 970 | remove_from_free_list | block | - | GAP | `efa223106007` |
-| 988 | remove_from_free_list | block | - | GAP | `6ab6b09add15` |
-| 996 | remove_from_free_list | block | - | GAP | `65c2eef14450` |
-| 999 | remove_from_free_list | block | - | GAP | `536c3bdc0cf1` |
-| 1011 | remove_from_free_list | block | - | GAP | `e3587d750a66` |
-| 1062 | forensic_free_report | block | - | GAP | `b80e5e73b3bd` |
+| 148 | load_per_cpu_base | block | - | INV:F19 | `1c3501b646ef` |
+| 211 | gs_cpu_id | block | asm | INV:F19 | `1e3b69913510` |
+| 318 | tramp_write | block | volatile,ptr-ops | INV:F19 | `f03a59b14f56` |
+| 343 | setup_trampoline | block | raw-construct,ptr-ops | INV:F19 | `616b27a31386` |
+| 379 | setup_trampoline | block | volatile,ptr-ops,addr-arith | INV:F19 | `8ff6f9271bf2` |
+| 579 | ap_entry64 | block | - | INV:F19 | `9efd5228714d` |
+| 587 | ap_entry64 | block | - | INV:F19 | `0adfbbccc3e5` |
+
+### kernel/src/arch/x86_64/thread.rs (16)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 129 | fpu_save_for_switch | block | asm | INV:F19 | `1a5accc6cc5d` |
+| 144 | fpu_save_for_switch | block | asm | INV:F19 | `9045b9a0b952` |
+| 154 | fpu_save_for_switch | block | asm | INV:F19 | `63ed2d393c41` |
+| 181 | <module> | unsafe-fn | asm | INV:F19 | `5133688f1498` |
+| 186 | restore_fpu | block | asm | INV:F19 | `c0ca8f2cf864` |
+| 192 | restore_fpu | block | asm | INV:F19 | `b7b5c94a2806` |
+| 203 | restore_fpu | block | asm | INV:F19 | `0b14da2dac85` |
+| 214 | restore_fpu | block | asm | INV:F19 | `0bee01c6dbf1` |
+| 243 | restore_fpu | block | asm | INV:F19 | `3ea0613cba64` |
+| 295 | fpu_init | block | asm | INV:F19 | `ca445dce2c11` |
+| 315 | fpu_init | block | asm | INV:F19 | `7b13fbbf62b0` |
+| 328 | fpu_init | block | asm | INV:F19 | `18acb142da04` |
+| 336 | fpu_init | block | asm | INV:F19 | `22ce13495678` |
+| 369 | fpu_init | block | asm | INV:F19 | `4f4851f06c94` |
+| 397 | fpu_init | block | asm | INV:F19 | `4ae41a8081f3` |
+| 428 | fpu_init | block | asm | INV:F19 | `df7f9f4f593e` |
+
+### kernel/src/arch/x86_64/trap.rs (86)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 58 | <module> | unsafe-extern | ffi | INV:F19 | `0676964bcb49` |
+| 61 | ret_from_fork | block | - | INV:F19 | `0bc65d1a4f92` |
+| 77 | <module> | unsafe-extern | ffi | INV:F19 | `f9b5b7e31762` |
+| 80 | ret_from_fork_kernel | block | - | INV:F19 | `9c2bb8561001` |
+| 268 | write_u64 | block | ptr-ops | INV:F19 | `c5cd2e67d07b` |
+| 275 | read_u64 | block | ptr-ops | INV:F19 | `16abf51452cd` |
+| 328 | set_tss_rsp0 | block | - | INV:F19 | `0f69535a02a8` |
+| 347 | init_cpu_state | block | - | INV:F19 | `b3fc6464c4c7` |
+| 474 | init | block | - | INV:F19 | `8be5a31c0c35` |
+| 475 | init | block | - | INV:F19 | `217e9b3e2f46` |
+| 499 | init | block | - | INV:F19 | `99c2e2a505ba` |
+| 511 | init_secondary | block | - | INV:F19 | `4f4074d3adfc` |
+| 538 | init_syscall | block | - | INV:F19 | `67098c9c9f85` |
+| 570 | init_8259 | block | - | INV:F19 | `d35576024a16` |
+| 598 | pic_send_eoi | block | - | INV:F19 | `7ee07b0b7ac3` |
+| 611 | pic_claim | block | - | INV:F19 | `433f1f5b5e09` |
+| 632 | unmask_irq_line | block | - | INV:F19 | `bcc8c42b2e95` |
+| 647 | mask_irq_line | block | - | INV:F19 | `8ff7d7d71735` |
+| 760 | run_line_action | block | transmute | INV:F19 | `2800addc45e4` |
+| 820 | spawn_intx_irq_thread | block | raw-construct | INV:F19 | `782ef457a7f8` |
+| 909 | enable_timer_interrupt | block | asm | INV:F19 | `3985d93460d3` |
+| 962 | pt_regs_rip_for_cpu | block | - | INV:F19 | `14bd6554dec5` |
+| 970 | current_task_pt_regs | block | ptr-ops | INV:F19 | `072cb04fb219` |
+| 996 | x86_bad_frame_exit | block | - | INV:F19 | `b8d2b761db3b` |
+| 1014 | frame_in_task_stack | block | - | INV:F19 | `4eb832a05a8e` |
+| 1060 | scribble_foreign_entry | block | - | INV:F19 | `9d91933886cf` |
+| 1078 | scribble_foreign_entry | block | - | INV:F19 | `b658a1544ef9` |
+| 1087 | scribble_foreign_entry | block | volatile,ptr-ops | INV:F19 | `901e6522b4e2` |
+| 1096 | scribble_foreign_entry | block | volatile,ptr-ops | INV:F19 | `3525de90e8dd` |
+| 1166 | trap_handler | block | - | INV:F19 | `3c93b435099c` |
+| 1168 | trap_handler | block | - | INV:F19 | `9dcfe5390d40` |
+| 1173 | trap_handler | block | asm | INV:F19 | `0ea330abc6d6` |
+| 1193 | trap_handler | block | - | INV:F19 | `b0e0cb10aa8c` |
+| 1204 | trap_handler | block | asm | INV:F19 | `d4331646a472` |
+| 1212 | trap_handler | block | - | INV:INV-XE-FRAME-1 | `03558ba46e85` |
+| 1339 | trap_handler | block | no-preempt | INV:INV-XE-FRAME-1 | `cb966942045a` |
+| 1353 | trap_handler | block | - | INV:INV-XE-FRAME-1 | `d0cb87356955` |
+| 1435 | trap_handler | block | - | INV:INV-XE-FRAME-1 | `a1ba626c232c` |
+| 1905 | handle_timer_tick | block | volatile | INV:F19 | `e1d2d8124283` |
+| 2210 | handle_illegal_instruction | block | - | INV:F19 | `17a7a4b792b1` |
+| 2226 | handle_illegal_instruction | block | - | INV:F19 | `9373143409fe` |
+| 2238 | handle_illegal_instruction | block | volatile,ptr-ops | INV:F19 | `9ee718cbb5b9` |
+| 2403 | handle_device_not_available | block | - | INV:F19 | `7b4109ee782b` |
+| 2416 | handle_device_not_available | block | - | INV:F19 | `2c8b5c884ca6` |
+| 2436 | handle_debug | block | - | INV:F19 | `b9d7527cd047` |
+| 2440 | handle_debug | block | - | INV:F19 | `eae2e94f8839` |
+| 2461 | handle_debug | block | - | INV:F19 | `6cb0b93aab66` |
+| 2540 | handle_breakpoint | block | - | INV:F19 | `43bda515d6da` |
+| 2562 | handle_breakpoint | block | - | INV:F19 | `9285f866c69a` |
+| 2667 | gp_regmem_dump | block | - | INV:F19 | `d24474983a4c` |
+| 2676 | gp_regmem_dump | block | - | INV:F19 | `519aa5b6b353` |
+| 2689 | gp_regmem_dump | block | - | INV:F19 | `39da85d0b430` |
+| 2705 | gp_regmem_dump | block | - | INV:F19 | `5fe0752ed950` |
+| 2711 | gp_regmem_dump | block | volatile,ptr-ops | INV:F19 | `375cd251c9d4` |
+| 2754 | gp_mmhistory_dump | block | - | INV:F19 | `22809792909e` |
+| 2755 | gp_mmhistory_dump | block | - | INV:F19 | `ae3f5481d164` |
+| 2759 | gp_mmhistory_dump | block | - | INV:F19 | `52e814fe4ec3` |
+| 2760 | gp_mmhistory_dump | block | - | INV:F19 | `19a85c759a03` |
+| 2796 | gp_mmhistory_dump | block | - | INV:F19 | `f559e617b064` |
+| 2921 | user_segv_forensics | block | asm | INV:F19 | `dc6dafdb53ee` |
+| 2929 | user_segv_forensics | block | - | INV:F19 | `e6cbbeeca86d` |
+| 3085 | dump_mm_ops | block | - | INV:F19 | `6d531cff7378` |
+| 3089 | dump_mm_ops | block | - | INV:F19 | `5c3369cf27cf` |
+| 3090 | dump_mm_ops | block | - | INV:F19 | `d299707dc1f8` |
+| 3107 | dump_mm_ops | block | - | INV:F19 | `f6b5bd6f9d1c` |
+| 3129 | user_segv_forensics | block | - | INV:F19 | `e34cac0ab462` |
+| 3354 | user_segv_forensics | block | - | INV:F19 | `fb37467db224` |
+| 3382 | fore_read_u64 | block | - | INV:F19 | `4eb88d8fa0c8` |
+| 3389 | fore_read_u64 | block | volatile,ptr-ops | INV:F19 | `f9b0aeb413d9` |
+| 3603 | handle_page_fault | block | - | INV:F19 | `c8e5e48809b5` |
+| 3617 | handle_page_fault | block | - | INV:F19 | `0a806226b15b` |
+| 3627 | handle_page_fault | block | - | INV:F19 | `e83e4ae92d9b` |
+| 3656 | handle_page_fault | block | - | INV:F19 | `fd92ef8dd97b` |
+| 3957 | handle_page_fault | block | asm | INV:F19 | `7e2a2a405fb6` |
+| 4009 | handle_page_fault | block | - | INV:F19 | `94d38852cf9e` |
+| 4021 | handle_page_fault | block | volatile,ptr-ops | INV:F19 | `6cd9ee2104e7` |
+| 4040 | handle_page_fault | block | volatile,ptr-ops | INV:F19 | `dfe3be762b4f` |
+| 4107 | kp_read64 | block | volatile,ptr-ops | INV:F19 | `b1806dc1e33e` |
+| 4111 | kp_read32 | block | volatile,ptr-ops | INV:F19 | `a867259bf2f6` |
+| 4137 | handle_page_fault | block | ptr-ops | INV:F19 | `eaeecde58ae9` |
+| 4138 | handle_page_fault | block | ptr-ops | INV:F19 | `b1d33e500195` |
+| 4139 | handle_page_fault | block | ptr-ops | INV:F19 | `a64d63522ce6` |
+| 4140 | handle_page_fault | block | ptr-ops | INV:F19 | `0526800e64a8` |
+| 4141 | handle_page_fault | block | ptr-ops | INV:F19 | `2e4606baced7` |
+| 4155 | handle_page_fault | block | ptr-ops | INV:F19 | `8459bfae1975` |
+| 4279 | x86_double_fault_dump | block | asm | INV:F19 | `ab068406c5f6` |
+
+### kernel/src/arch/x86_64/uaccess.rs (19)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 200 | __x64_futex_cmpxchg_u32 | unsafe-fn | - | INV:F19 | `d35fa0b453ad` |
+| 206 | futex_cmpxchg_u32_user | block | - | INV:F19 | `012a12e8e8e2` |
+| 233 | <module> | unsafe-fn | ptr-ops | INV:F19 | `d7ae1e2040ea` |
+| 239 | copy_to_user | block | - | INV:F19 | `62d5eff63a14` |
+| 246 | copy_to_user | block | - | INV:F19 | `8a6c09a3c649` |
+| 262 | <module> | unsafe-fn | ptr-ops | INV:F19 | `f40f4d2e03a8` |
+| 270 | copy_from_user | block | - | INV:F19 | `05f8c399f481` |
+| 287 | <module> | unsafe-fn | - | INV:F19 | `fe53383f0af6` |
+| 292 | clear_user | block | - | INV:F19 | `7c40d0ec6585` |
+| 299 | clear_user | block | - | INV:F19 | `066a5fc89047` |
+| 409 | <module> | unsafe-fn | ptr-ops | INV:F19 | `22e570a9b147` |
+| 420 | get_user | block | ptr-ops | INV:F19 | `9d6294558389` |
+| 426 | get_user | block | - | INV:F19 | `462450f807d6` |
+| 441 | <module> | unsafe-fn | ptr-ops | INV:F19 | `3a926a25c494` |
+| 451 | put_user | block | ptr-ops | INV:F19 | `11b486488ccd` |
+| 515 | strncpy_from_user | block | - | INV:F19 | `4da4f326c62a` |
+| 522 | strncpy_from_user | block | ptr-ops | INV:F19 | `4c32f0f00fc9` |
+| 548 | <module> | unsafe-fn | - | INV:F19 | `067d1af04866` |
+| 559 | strnlen_user | block | - | INV:F19 | `f5e49ed21440` |
+
+### kernel/src/arch/x86_64/unsafe_edges.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 53 | <module> | unsafe-fn | - | INV:INV-XE-FRAME-1 | `53151eba8eae` |
+| 57 | from_trap | block | - | INV:INV-XE-FRAME-1 | `15e34e9b6aab` |
+
+## fs
+
+### kernel/src/fs/bio.rs (59)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 91 | <module> | unsafe-impl | - | INV:INV-BLKDEV-1 | `c98c9884493a` |
+| 94 | <module> | unsafe-impl | - | INV:INV-BLKDEV-1 | `d1f54a1122fb` |
+| 123 | new_uninit | block | - | INV:INV-BLKDEV-1 | `dce7b8ffc267` |
+| 281 | bh | block | - | INV:F11 | `04e8a59f329b` |
+| 298 | bh_mut | block | - | INV:F11 | `9ebf3ffefe8f` |
+| 313 | entry_ref | block | - | INV:F11 | `6979259a16b6` |
+| 321 | drop | block | - | INV:F11 | `520ae344d674` |
+| 373 | <module> | unsafe-impl | - | INV:F11 | `4576c0c697d1` |
+| 376 | <module> | unsafe-impl | - | INV:F11 | `bd819d11005c` |
+| 447 | move_to_lru_head | block | - | INV:F11 | `a9c248f7221e` |
+| 497 | push_lru_head | block | - | INV:F11 | `4c8a45141a21` |
+| 516 | remove_from_lru | block | - | INV:F11 | `55ae19ae98d0` |
+| 597 | evict_one | block | - | INV:F11 | `8ca3e1cb16f5` |
+| 622 | evict_one | block | - | INV:F11 | `5ac4410995dc` |
+| 629 | evict_one | block | - | INV:F11 | `8c629a8fe13d` |
+| 686 | evict_one | block | - | INV:F11 | `9035c5fcf4d0` |
+| 757 | drop_block | block | - | INV:F11 | `5e5149a64c00` |
+| 775 | drop_block | block | - | INV:F11 | `32dc9d97e9a4` |
+| 901 | get | block | - | INV:F11 | `fc14b0fa091f` |
+| 987 | get | block | - | INV:F11 | `031fd28feb87` |
+| 996 | get | block | - | INV:F11 | `195d35263829` |
+| 1008 | get | block | - | INV:F11 | `5c20ec2001fb` |
+| 1135 | get_zero_impl | block | - | INV:F11 | `7bd829829e78` |
+| 1142 | get_zero_impl | block | - | INV:F11 | `c25c9a74733f` |
+| 1152 | get_zero_impl | block | - | INV:F11 | `47c87ac2330d` |
+| 1160 | put | block | - | INV:F11 | `374826ff3d79` |
+| 1285 | invalidate | block | - | INV:F11 | `4dcc27236474` |
+| 1337 | invalidate_device | block | - | INV:F11 | `cc5a4071f2fc` |
+| 1352 | invalidate_device | block | - | INV:F11 | `6174cbdfa2c7` |
+| 1440 | bh_pinned | block | - | INV:INV-SLOT-1 | `dca8cc722fdd` |
+| 1455 | bh_data_mut | block | - | INV:INV-SLOT-1 | `5fac505476b7` |
+| 1522 | drop_freed_block_forgotten | block | - | INV:INV-SLOT-1 | `0e229f5d51ed` |
+| 1523 | drop_freed_block_forgotten | block | - | INV:INV-SLOT-1 | `c2fa9b679149` |
+| 1565 | wait_buffer_io_done | block | - | INV:INV-SLOT-1 | `985dfb1648be` |
+| 1651 | bread_async | block | - | INV:F11 | `493da43eccb7` |
+| 1674 | bread_async | block | - | INV:F11 | `43d2909bef54` |
+| 1697 | bread_async | block | - | INV:INV-LOCK-6 | `ea2842d98593` |
+| 1802 | bread_async | block | - | INV:INV-LOCK-6 | `635965b09413` |
+| 1824 | bread_async | block | - | INV:INV-LOCK-6 | `39ca96852478` |
+| 1835 | bread_async | block | - | INV:INV-LOCK-6 | `08cefdd25aff` |
+| 1858 | bread_wait | block | - | INV:INV-LOCK-6 | `c7b7b497c0b3` |
+| 2089 | bfree_multi | block | - | INV:F11 | `767bc3aa3a20` |
+| 2235 | as_slice | block | raw-construct | INV:F11 | `6f8a2aa69657` |
+| 2802 | sync_dirty_blocks_batched | block | - | INV:F11 | `78fad85acc41` |
+| 2857 | sync_dirty_buffer | block | - | INV:F11 | `b2d21ec740bb` |
+| 2873 | sync_dirty_buffer | block | - | INV:F11 | `c99ce09c9599` |
+| 2883 | sync_dirty_buffer | block | - | INV:F11 | `ddd9726f361e` |
+| 3255 | publication_capture_note_dirty | block | - | INV:F11 | `e3c2be809b3d` |
+| 3267 | publication_capture_note_dirty | block | - | INV:F11 | `3f5712883513` |
+| 3752 | sync_block_ordered | block | - | INV:F11 | `07205edf7377` |
+| 3801 | with_block_mut | block | - | INV:F11 | `697d772d180a` |
+| 3804 | with_block_mut | block | - | INV:F11 | `96601bf5945b` |
+| 3807 | with_block_mut | block | - | INV:F11 | `f564bda4511a` |
+| 3809 | with_block_mut | block | - | INV:F11 | `e6da66fe6c49` |
+| 3828 | with_block_deferred_mut | block | - | INV:F11 | `6e49cbc0ab94` |
+| 3831 | with_block_deferred_mut | block | - | INV:F11 | `e46d3370ed1b` |
+| 3833 | with_block_deferred_mut | block | - | INV:F11 | `f0ebe9f1ca2b` |
+| 3835 | with_block_deferred_mut | block | - | INV:F11 | `22d2a14868f7` |
+| 3852 | with_block | block | - | INV:F11 | `21fb3848521e` |
+
+### kernel/src/fs/buffer.rs (7)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 40 | new | block | ptr-ops | INV:INV-BUFCHUNK-1 | `3ff6c2c50588` |
+| 54 | from_bytes | block | - | INV:INV-BUFCHUNK-1 | `932c1f2c99a2` |
+| 306 | new | block | ptr-ops | INV:INV-BUFCHUNK-1 | `a0e9ca56b535` |
+| 354 | new_chunk | block | ptr-ops | GAP | `9c41d00494e0` |
+| 391 | read | block | raw-construct,ptr-ops | GAP | `21a165560cd5` |
+| 427 | write | block | - | GAP | `b88716778efd` |
+| 466 | resize | block | ptr-ops | GAP | `0d1b27dcf541` |
+
+### kernel/src/fs/cgroup.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 506 | cgroup2_kill_sb | block | - | INV:INV-SBTYPE-1 | `cb8d30e2f5a0` |
+
+### kernel/src/fs/char_dev.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 178 | char_dev_file_stat | block | ptr-ops | INV:INV-CHARDEV-PRIV-1 | `4b25ede3509d` |
+| 206 | uart_file_read | block | ptr-ops | INV:INV-CHARDEV-PRIV-1 | `6ec289914c35` |
+| 216 | uart_file_write | block | ptr-ops | INV:INV-CHARDEV-PRIV-1 | `c4337015e96d` |
+
+### kernel/src/fs/debugfs.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 85 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `16d407bf9a71` |
+| 86 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `1c8f75269c25` |
+| 485 | debugfs_destroy_inode | block | ptr-ops | INV:INV-FS-PRIVDATA-1 | `193f20d35347` |
+
+### kernel/src/fs/dentry.rs (22)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 100 | <module> | unsafe-impl | - | INV:INV-DENTRY-SEND-1 | `01aa41ab92f0` |
+| 101 | <module> | unsafe-impl | - | INV:INV-DENTRY-SEND-1 | `d4550704388d` |
+| 322 | <module> | unsafe-fn | - | INV:INV-DENTRY-MEMO-1 | `95b5c4bdc63b` |
+| 331 | <module> | unsafe-fn | - | INV:INV-DENTRY-MEMO-1 | `75d3fbc5eb4c` |
+| 392 | <module> | unsafe-impl | - | INV:INV-DENTRY-SEND-1 | `b1f52cc0707f` |
+| 393 | <module> | unsafe-impl | - | INV:INV-DENTRY-SEND-1 | `4478faea9718` |
+| 455 | memo_slot_read | block | - | INV:INV-DENTRY-MEMO-1 | `efcdfe6717cb` |
+| 555 | <module> | unsafe-impl | - | INV:INV-DENTRY-MEMO-1 | `1db7c0f4e6cd` |
+| 556 | <module> | unsafe-impl | - | INV:INV-DENTRY-MEMO-1 | `3393d25aff6c` |
+| 718 | get_inode_fast | block | - | INV:INV-DENTRY-MEMO-1 | `40c047f0904d` |
+| 911 | lookup_child_walk | block | - | INV:INV-DENTRY-ADOPT-1 | `d6052e32143f` |
+| 938 | lookup_child_fast | block | - | INV:INV-DENTRY-ADOPT-1 | `2cf7afead5b9` |
+| 962 | refill_memo_locked | block | - | INV:INV-DENTRY-MEMO-1 | `5fb46e299488` |
+| 972 | refill_memo_locked | block | - | INV:INV-DENTRY-MEMO-1 | `d9b651c3b6f2` |
+| 989 | refill_memo_locked | block | - | INV:INV-DENTRY-MEMO-1 | `c1336f3c8efe` |
+| 995 | refill_memo_locked | block | - | INV:INV-DENTRY-MEMO-1 | `997c774b0372` |
+| 1004 | refill_memo_locked | block | - | INV:INV-DENTRY-MEMO-1 | `46df11e663ca` |
+| 1043 | big_memo_ensure_locked | block | - | INV:INV-DENTRY-MEMO-1 | `2dd047f80db0` |
+| 1058 | big_memo_ensure_locked | block | - | INV:INV-DENTRY-MEMO-1 | `2a37a82b406a` |
+| 1059 | big_memo_ensure_locked | block | - | INV:INV-DENTRY-MEMO-1 | `b43ca18cb0f5` |
+| 1403 | <module> | unsafe-impl | - | INV:INV-DENTRY-MEMO-1 | `90dabfb680a1` |
+| 1404 | <module> | unsafe-impl | - | INV:INV-DENTRY-MEMO-1 | `1d6b1c3c26a7` |
+
+### kernel/src/fs/devfs/mod.rs (8)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 1559 | devfs_destroy_inode | block | ptr-ops | INV:INV-DEVFS-SHARED-1 | `61f68fd3adb9` |
+| 1749 | devfs_link | block | ptr-ops | INV:INV-DEVFS-SHARED-1 | `bfcdb1143679` |
+| 1888 | shared_grow_locked | block | ptr-ops | INV:INV-DEVFS-SHARED-1 | `c5d7440480f9` |
+| 1913 | shared_grow_locked | block | ptr-ops | INV:INV-DEVFS-SHARED-1 | `eb5cfe2ddd06` |
+| 1970 | shared_fault_file_page | block | - | GAP | `e73195f3ace5` |
+| 1982 | shared_fault_file_page | block | - | INV:INV-DEVFS-SHARED-1 | `93674c563d3d` |
+| 2061 | shared_read_off | block | ptr-ops | INV:INV-FS-PRIVDATA-1 | `13e35e9b899a` |
+| 2101 | shared_write_off | block | ptr-ops | INV:INV-FS-PRIVDATA-1 | `10abe361f408` |
+
+### kernel/src/fs/elf.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 638 | load_segment | block | ptr-ops | INV:INV-CBYTES-2 | `32b843792a2a` |
+
+### kernel/src/fs/event_notify.rs (11)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 80 | list_first | block | - | INV:INV-SYSC-1 | `cf8bab5883f8` |
+| 86 | list_next | block | - | INV:INV-SYSC-1 | `632c216ce657` |
+| 94 | list_link_tail | block | - | INV:INV-SYSC-1 | `80d09d5f39cf` |
+| 101 | list_unlink | block | - | INV:INV-SYSC-1 | `4b6137125552` |
+| 107 | boxed_mut | block | - | INV:INV-SYSC-2 | `abc2cba74eea` |
+| 114 | boxed_drop | block | - | INV:INV-SYSC-2 | `c7eeb44a22a5` |
+| 121 | list_entry_mut | block | ptr-ops | INV:INV-SYSC-1 | `a109ddbfcbff` |
+| 133 | list_entry | block | ptr-ops | INV:INV-SYSC-1 | `c9031bc3c926` |
+| 155 | boxed_ref | block | - | INV:INV-SYSC-2 | `bc5b8f1749f7` |
+| 634 | <module> | unsafe-impl | - | INV:INV-SYSC-2 | `2a64da003001` |
+| 635 | <module> | unsafe-impl | - | INV:INV-SYSC-2 | `4bb8d331808a` |
+
+### kernel/src/fs/ext4/allocator.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 383 | read_block_bitmap | block | - | INV:INV-EXT4-ALLOC-1 | `b4e0bb27df33` |
+| 858 | read_inode_bitmap | block | - | INV:INV-EXT4-ALLOC-1 | `feac21e6ec6f` |
+| 969 | refresh_bg_itable_unused | block | - | INV:INV-EXT4-ALLOC-1 | `e53b54b8744a` |
+
+### kernel/src/fs/ext4/dir.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 153 | next | block | - | INV:INV-EXT4-HTREE-1 | `f9a763be93ec` |
+
+### kernel/src/fs/ext4/extent.rs (43)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 100 | i_block_bytes | block | raw-construct,ptr-ops | INV:INV-EXT-VIEW | `8afa18bb6258` |
+| 107 | i_block_bytes_mut | block | ptr-ops | INV:INV-EXT-VIEW | `e41755bfaa99` |
+| 340 | find_run_in_external_extent | block | - | INV:INV-EXT-VIEW | `1f6565d4f4ef` |
+| 343 | find_run_in_external_extent | block | - | INV:INV-EXT-VIEW | `371dfb9f7bd7` |
+| 416 | ext4_ext_get_block_ex_inner | block | - | INV:INV-EXT-VIEW | `4576ded3fc44` |
+| 1393 | node_header | block | ptr-ops | INV:INV-EXT-VIEW | `d5f5cc7ddee8` |
+| 1402 | node_header_mut | block | ptr-ops | INV:INV-EXT4-IBLOCK-HDR | `d9c2db8898d5` |
+| 1414 | iblock_header | block | ptr-ops | INV:INV-EXT4-IBLOCK-HDR | `b024d46ecd92` |
+| 1420 | iblock_header_mut | block | ptr-ops | INV:INV-EXT4-IBLOCK-HDR | `9f54e40ca133` |
+| 1446 | node_extents | block | raw-construct,ptr-ops | INV:INV-EXT4-IBLOCK-HDR | `6ebb2c709129` |
+| 1461 | node_extents_mut | block | ptr-ops | INV:INV-EXT4-IBLOCK-HDR | `ba59232d6772` |
+| 1476 | node_indices | block | raw-construct,ptr-ops | INV:INV-EXT4-IBLOCK-HDR | `e6358f24bc60` |
+| 1491 | node_indices_mut | block | ptr-ops | INV:INV-EXT4-IBLOCK-HDR | `53d35d4de8d9` |
+| 1530 | read_node | block | - | INV:INV-EXT4-IBLOCK-HDR | `345bafb70517` |
+| 1646 | append_node | block | - | INV:INV-EXT4-IBLOCK-HDR | `427a09a88a20` |
+| 1657 | append_node | block | - | INV:INV-EXT4-IBLOCK-HDR | `823ddd6dfd30` |
+| 1662 | append_node | block | - | INV:INV-EXT4-IBLOCK-HDR | `0b0653067700` |
+| 1672 | append_node | block | - | INV:INV-EXT4-IBLOCK-HDR | `4ef4ca6d9827` |
+| 1691 | append_node | block | - | GAP | `5c5b9e4a8a7d` |
+| 1722 | ext4_ext_append | block | raw-construct,ptr-ops | GAP | `ece9c70580c7` |
+| 1749 | ext4_ext_append | block | - | GAP | `8ad882207dfa` |
+| 1790 | ext4_ext_append | block | ptr-ops | GAP | `932488219f99` |
+| 1812 | ext4_ext_gather | block | - | GAP | `aca65b6585c2` |
+| 2025 | find_covering_leaf_blk | block | - | GAP | `e0bcdd581965` |
+| 2042 | find_covering_leaf_blk | block | - | GAP | `98ff80b2e684` |
+| 2052 | find_covering_leaf_blk | block | - | GAP | `43e0bfb45ff7` |
+| 2196 | ext4_ext_convert_unwritten | block | - | GAP | `1a6e0b26237c` |
+| 2214 | ext4_ext_convert_unwritten | block | ptr-ops | GAP | `ba3a5e77a438` |
+| 2238 | ext4_ext_convert_unwritten | block | - | GAP | `379fe374677f` |
+| 2246 | ext4_ext_convert_unwritten | block | - | GAP | `e623390331e5` |
+| 2268 | ext4_ext_convert_unwritten | block | ptr-ops | GAP | `462ca61ffd2c` |
+| 2274 | ext4_ext_convert_unwritten | block | - | GAP | `6ba0d07e7506` |
+| 2324 | ext4_ext_materialize_block | block | - | GAP | `8efee282c536` |
+| 2332 | ext4_ext_materialize_block | block | - | GAP | `41192b0a2d1b` |
+| 2370 | ext4_ext_materialize_block | block | ptr-ops | GAP | `17811bca7456` |
+| 2374 | ext4_ext_materialize_block | block | - | GAP | `fbfe0b5d6c72` |
+| 2379 | ext4_ext_materialize_block | block | ptr-ops | GAP | `2c6ee38bb307` |
+| 2464 | ext4_ext_insert_written | block | - | GAP | `9b12c44c5304` |
+| 2472 | ext4_ext_insert_written | block | - | GAP | `02141c0ff015` |
+| 2495 | ext4_ext_insert_written | block | ptr-ops | GAP | `73845bbd5905` |
+| 2497 | ext4_ext_insert_written | block | - | GAP | `4fb81f1dffea` |
+| 2515 | ext4_ext_insert_written | block | ptr-ops | GAP | `ad8ff78733db` |
+| 2517 | ext4_ext_insert_written | block | - | GAP | `a48b6b3b683f` |
+
+### kernel/src/fs/ext4/file.rs (60)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 120 | put | block | ptr-ops | GAP | `1189db627190` |
+| 163 | first_ptr | block | - | GAP | `7f3708cd8651` |
+| 398 | ext4_dio_read_batched | block | - | INV:INV-BIO-BHREF | `cc2517d974ad` |
+| 840 | <module> | unsafe-fn | ptr-ops | INV:INV-BIO-BHREF | `49b25565deb6` |
+| 844 | put | block | ptr-ops | INV:INV-BIO-BHREF | `981ecf6144ec` |
+| 850 | put | block | ptr-ops | INV:INV-BIO-BHREF | `0481a11393bf` |
+| 870 | <module> | unsafe-fn | - | INV:INV-BIO-BHREF | `c0129f4740eb` |
+| 878 | put_zeroes | block | - | INV:INV-BIO-BHREF | `a068d9fda991` |
+| 929 | <module> | unsafe-fn | ptr-ops | INV:INV-BIO-BHREF | `8784506ff853` |
+| 934 | copy_to_frame | block | ptr-ops | INV:INV-BIO-BHREF | `dd508ad6c8fc` |
+| 939 | copy_to_frame | block | ptr-ops | INV:INV-BIO-BHREF | `dc95a3942a62` |
+| 1037 | ext4_file_read_cached_dst | block | - | INV:INV-BIO-BHREF | `4dd3eb869cc8` |
+| 1051 | ext4_file_read_cached_dst | block | - | INV:INV-BIO-BHREF | `5ceef7bfd9f2` |
+| 1206 | ext4_file_read_cached_dst | block | - | GAP | `5967456fb794` |
+| 1235 | ext4_file_read_cached_dst | block | - | GAP | `96bc6edd6106` |
+| 1537 | drain_batch | block | - | INV:INV-BIO-BHREF | `543a7dbbe11d` |
+| 1595 | gather | block | ptr-ops | INV:INV-BIO-BHREF | `4565fc807727` |
+| 1616 | byte_at | block | ptr-ops | INV:INV-BIO-BHREF | `9ec1d553ef92` |
+| 2834 | allocate_indirect_block | block | - | INV:INV-EXT4-IBLOCK-HDR | `753d98bca680` |
+| 2872 | allocate_indirect_block | block | - | INV:INV-EXT4-IBLOCK-HDR | `2108ce38fe49` |
+| 3571 | file_ext4 | block | - | INV:INV-EXT4-FILERES | `d32f0e6e05fa` |
+| 3574 | file_ext4 | block | ptr-ops | INV:INV-EXT4-FILERES | `a6940e5da068` |
+| 3577 | file_ext4 | block | ptr-ops | INV:INV-EXT4-FILERES | `d59cf4da9ac2` |
+| 3585 | file_inode_missing | block | - | INV:INV-EXT4-FILERES | `a231b7e76ee9` |
+| 3661 | ext4_file_read_vfs | block | ptr-ops | INV:INV-EXT4-ATIME | `095093abb513` |
+| 3710 | ext4_file_read_user_vfs | block | ptr-ops | INV:INV-EXT4-ATIME | `04de0f5038d3` |
+| 3825 | ext4_file_read_dio_user_vfs | block | ptr-ops | INV:INV-EXT4-ATIME | `2870838bc37b` |
+| 3875 | ext4_file_pread_dio_user_vfs | block | volatile,ptr-ops | INV:INV-EXT4-ATIME | `3f68d4fef2f4` |
+| 3988 | ext4_file_write_vfs | block | - | INV:INV-EXT4-ATIME | `a96f42b858d5` |
+| 4051 | <module> | unsafe-fn | raw-construct | INV:INV-EXT4-ATIME | `4db957994ccf` |
+| 4073 | ext4_file_write_at_vfs | block | - | INV:INV-EXT4-ATIME | `48c3f2fbe3b9` |
+| 4182 | ext4_file_write_user_vfs | block | - | GAP | `b81554e3d810` |
+| 4189 | ext4_file_write_user_vfs | block | ptr-ops | GAP | `2f514ba42753` |
+| 4251 | ext4_file_pwrite_user_vfs | block | - | GAP | `4762e46a1f0d` |
+| 4259 | ext4_file_pwrite_user_vfs | block | ptr-ops | GAP | `277489f9ddbe` |
+| 4527 | ext4_buffered_write | block | - | INV:INV-EXT4-SBRES-1 | `775e6248db28` |
+| 4705 | ext4_buffered_write | block | raw-construct | INV:INV-EXT4-SBRES-1 | `b7a3633b97b1` |
+| 4782 | ext4_buffered_write | block | ptr-ops | INV:INV-EXT4-SBRES-1 | `f29e97580f51` |
+| 4807 | ext4_buffered_write | block | raw-construct | INV:INV-EXT4-SBRES-1 | `51af5cad9689` |
+| 4864 | ext4_buffered_write | block | ptr-ops | GAP | `9479e7d8332f` |
+| 4912 | ext4_buffered_write | block | raw-construct | GAP | `ca712e632620` |
+| 4919 | ext4_buffered_write | block | ptr-ops | GAP | `11e33edad961` |
+| 5011 | ext4_buffered_write | block | - | INV:INV-EXT4-SBRES-1 | `8bad1953b848` |
+| 5181 | refresh_cached_vfs_inode | block | ptr-ops | INV:INV-EXT4-SBRES-1 | `7fc645655474` |
+| 5276 | ext4_write_at_core_src | block | - | INV:INV-EXT4-SBRES-1 | `9186b597b10d` |
+| 5285 | ext4_write_at_core_src | block | - | INV:INV-EXT4-SBRES-1 | `8984d211fd20` |
+| 5414 | ext4_write_at_core_src | block | - | GAP | `ff8cfaeafcc8` |
+| 5529 | ext4_flush_dirty_inode | block | - | GAP | `eff4953d59c1` |
+| 5563 | ext4_flush_dirty_inode | block | - | GAP | `5e85280d1840` |
+| 5655 | flush_run | block | ptr-ops | GAP | `ed719c0af90d` |
+| 5985 | run_sync_spans | block | ptr-ops | INV:INV-LOCK-8 | `f1adf41b5981` |
+| 6112 | <module> | unsafe-fn | volatile | INV:INV-EXT4-SBRES-1 | `e8254e37fc65` |
+| 6116 | stamp_write_tail | block | volatile | INV:INV-EXT4-SBRES-1 | `d0ca444105f5` |
+| 6125 | <module> | unsafe-fn | volatile | INV:INV-EXT4-SBRES-1 | `0bc54d27c17c` |
+| 6128 | stamp_atime_relatime | block | - | INV:INV-EXT4-SBRES-1 | `dc99fe7bfa3c` |
+| 6140 | stamp_atime_relatime | block | volatile | INV:INV-EXT4-SBRES-1 | `2e4a1e5b0dac` |
+| 6148 | get_or_create_ra_state | block | - | INV:INV-EXT4-SBRES-1 | `b1e5ce0e5552` |
+| 6206 | fs_block_size_of | block | ptr-ops | INV:INV-EXT4-SBRES-1 | `3436e9da57a9` |
+| 6264 | ext4_file_read_at_vfs_inner | block | volatile,ptr-ops | INV:INV-EXT4-SBRES-1 | `a276a0ca312b` |
+| 6278 | reg_file_lseek | block | - | INV:INV-EXT4-SBRES-1 | `291f8fcfc027` |
+
+### kernel/src/fs/ext4/htree.rs (8)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 380 | dx_find_entry | block | - | INV:INV-EXT4-HTREE-1 | `72307aa51098` |
+| 455 | dx_find_entry | block | - | INV:INV-EXT4-HTREE-1 | `dc5e66a6f467` |
+| 474 | dx_find_entry | block | - | INV:INV-EXT4-HTREE-1 | `ccca0279aaf8` |
+| 516 | dx_find_entry | block | - | INV:INV-EXT4-HTREE-1 | `22faf14cfd8a` |
+| 526 | dx_find_entry | block | - | INV:INV-EXT4-HTREE-1 | `32a2161a1445` |
+| 566 | dx_find_entry | block | - | INV:INV-EXT4-HTREE-1 | `e5dd31093231` |
+| 585 | dx_find_entry | block | - | INV:INV-EXT4-HTREE-1 | `2bb335b8276e` |
+| 594 | dx_find_entry | block | - | INV:INV-EXT4-HTREE-1 | `4912875cad51` |
+
+### kernel/src/fs/ext4/indirect.rs (4)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 170 | read_indirect_block | block | - | INV:INV-EXT4-IND-1 | `3d6c40a0d9a7` |
+| 249 | write_indirect_block | block | - | INV:INV-EXT4-IND-1 | `7c67256a5495` |
+| 316 | <module> | unsafe-fn | raw-construct,ptr-ops | INV:INV-EXT4-IND-1 | `2a838014a76e` |
+| 323 | <module> | unsafe-fn | ptr-ops | INV:INV-EXT4-IND-1 | `35b1f23bf980` |
+
+### kernel/src/fs/ext4/inode.rs (8)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 80 | default | block | - | INV:INV-EXT4-INODEIO-1 | `6d8ed76ac9e3` |
+| 448 | read_inode | block | ptr-ops | INV:INV-EXT4-INODEIO-1 | `cfc748360bd5` |
+| 581 | write_inode | block | ptr-ops | INV:INV-EXT4-INODEIO-1 | `7d2f1e602abe` |
+| 607 | write_inode | block | raw-construct,ptr-ops | INV:INV-EXT4-INODEIO-1 | `e7607b88a520` |
+| 634 | write_inode | block | - | INV:INV-EXT4-INODEIO-1 | `5b0f63d097e0` |
+| 827 | write_inode_disk | block | raw-construct,ptr-ops | INV:INV-EXT4-INODEIO-1 | `7806bf76b476` |
+| 853 | write_inode_disk | block | - | INV:INV-EXT4-INODEIO-1 | `35d5d6d9c9df` |
+| 932 | persist_ioc_flags | block | ptr-ops | INV:INV-EXT4-INODEIO-1 | `dc80c5a9fd07` |
+
+### kernel/src/fs/ext4/journal.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 77 | init_journal | block | - | INV:INV-JBD2-INIT-1 | `9caa872a25be` |
+| 90 | init_journal | block | ptr-ops | INV:INV-JBD2-INIT-1 | `56c368624865` |
+| 134 | init_journal | block | raw-construct,ptr-ops | INV:INV-JBD2-INIT-1 | `10c82feeeb29` |
+
+### kernel/src/fs/ext4/mod.rs (14)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 197 | <module> | unsafe-impl | - | INV:INV-EXT4-SBRES-1 | `0474f8830a75` |
+| 200 | <module> | unsafe-impl | - | INV:INV-EXT4-SBRES-1 | `3a560a1bbbfa` |
+| 1080 | ext4_kill_sb | block | ptr-ops | INV:INV-SBTYPE-1 | `e8fdec8b9a6d` |
+| 1125 | read_file_internal | block | - | INV:INV-EXT4-SBRES-1 | `df36262260e3` |
+| 1343 | ext4_instance_from_id | block | - | INV:INV-EXT4-GLOBALFS | `9784b96b81ea` |
+| 1703 | unmount_ext4 | block | - | INV:INV-EXT4-SBRES-1 | `9fb8cfa959ed` |
+| 3150 | ext4_destroy_inode | block | ptr-ops | INV:INV-EXT4-SBRES-1 | `127ce5279cc1` |
+| 3476 | mounted_ext4_fs | block | - | INV:INV-EXT4-SBRES-1 | `09018e550a8a` |
+| 3485 | get_ext4_fs_from_inode | block | ptr-ops | INV:INV-EXT4-SBRES-1 | `e9109fed9825` |
+| 3516 | sb_inode_of | block | ptr-ops | INV:INV-EXT4-SBRES-1 | `f2b845d10b25` |
+| 3526 | sb_inode_of_mut | block | ptr-ops | INV:INV-EXT4-SBRES-1 | `0a65ed513f9a` |
+| 3832 | create_vfs_inode_in | block | ptr-ops | INV:INV-EXT4-SBRES-1 | `f7936d7091b1` |
+| 3992 | mount_loop_instance | block | - | INV:INV-EXT4-SBRES-1 | `a0ca9a94f7c5` |
+| 4056 | mount_loop_instance | block | - | INV:INV-EXT4-SBRES-1 | `2e10d8341043` |
+
+### kernel/src/fs/ext4/namei.rs (40)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 40 | <module> | unsafe-fn | - | INV:INV-BIO-BH | `2fb366a13942` |
+| 47 | <module> | unsafe-fn | - | INV:INV-BIO-BH | `da66268ec6e0` |
+| 54 | <module> | unsafe-fn | - | INV:INV-BIO-BH | `3a8fc06f6b2f` |
+| 116 | write_block_from_vec | block | ptr-ops | INV:INV-BIO-BH | `e33bf57199bc` |
+| 285 | ext4_new_inode | block | - | INV:INV-BIO-BH | `0c32c8875064` |
+| 419 | update_superblock_free_inodes | block | ptr-ops | INV:INV-EXT4-SBINFO-1 | `92b36963e606` |
+| 434 | update_superblock_free_inodes | block | volatile,ptr-ops | INV:INV-EXT4-SBINFO-1 | `c78f2cc10b36` |
+| 705 | ext4_add_entry_locked | block | - | INV:INV-BIO-BH | `6cc3d74f9c86` |
+| 733 | ext4_add_entry_locked | block | - | INV:INV-BIO-BH | `4b5a4301a892` |
+| 1117 | <module> | unsafe-fn | - | INV:INV-BIO-BH | `f2862a5e06b6` |
+| 1119 | defer_entry_publication | block | - | INV:INV-EXT4-JHANDLE-1 | `b28fd514bc94` |
+| 1127 | defer_entry_publication | block | - | INV:INV-EXT4-JHANDLE-1 | `d6e6cb6d0d8d` |
+| 1137 | <module> | unsafe-fn | - | INV:INV-BIO-BH | `ac709bcd4cad` |
+| 1144 | write_entry_block_ordered | block | - | INV:INV-BIO-BH | `d261ec34dfb0` |
+| 1428 | ext4_mkdir_inner | block | - | INV:INV-BIO-BH | `3c876087fcba` |
+| 1436 | ext4_mkdir_inner | block | - | INV:INV-BIO-BH | `754a864e1389` |
+| 1494 | ext4_create | block | - | INV:INV-BIO-BH | `90fd8ef00422` |
+| 1499 | ext4_create | block | - | INV:INV-BIO-BH | `0f0c4fde936d` |
+| 1566 | ext4_mknod | block | - | INV:INV-BIO-BH | `df669f5c02df` |
+| 1570 | ext4_mknod | block | - | INV:INV-BIO-BH | `f87bc3a86b0d` |
+| 1640 | ext4_symlink | block | - | INV:INV-BIO-BH | `c401c714f2e4` |
+| 1645 | ext4_symlink | block | - | INV:INV-BIO-BH | `0d7893a79353` |
+| 1671 | ext4_symlink_inner | block | ptr-ops | INV:INV-BIO-BH | `27f76f86d169` |
+| 1735 | ext4_link | block | - | INV:INV-BIO-BH | `665b5293fbb8` |
+| 1740 | ext4_link | block | - | INV:INV-BIO-BH | `22044fc7e2f6` |
+| 1836 | ext4_reap_unlinked | block | - | INV:INV-BIO-BH | `bf40beadab39` |
+| 1858 | ext4_reap_unlinked | block | - | INV:INV-BIO-BH | `06842de56156` |
+| 2136 | ext4_unlink | block | - | INV:INV-BIO-BH | `982905e74c18` |
+| 2139 | ext4_unlink | block | - | INV:INV-BIO-BH | `399884cd928f` |
+| 2224 | new | block | - | INV:INV-BIO-BH | `7673cc350475` |
+| 2228 | new | block | - | INV:INV-BIO-BH | `49c33b38729d` |
+| 2244 | disarm | block | - | INV:INV-BIO-BH | `15c6533526d0` |
+| 2289 | ext4_rmdir | block | - | INV:INV-BIO-BH | `6d4f914cb6c6` |
+| 2292 | ext4_rmdir | block | - | INV:INV-BIO-BH | `10b4a11228da` |
+| 2573 | free_indirect_block | block | raw-construct,ptr-ops | INV:INV-BIO-BH | `feae64b5f805` |
+| 2609 | revoke_freed_block | block | - | INV:INV-BIO-BH | `c3c76b52c323` |
+| 2611 | revoke_freed_block | block | - | INV:INV-BIO-BH | `80a422d7cc02` |
+| 2691 | free_inode_blocks | block | ptr-ops | INV:INV-BIO-BH | `c069d37e6e53` |
+| 2771 | ext4_rename | block | - | INV:INV-BIO-BH | `8446999a70f2` |
+| 2779 | ext4_rename | block | - | INV:INV-BIO-BH | `d38d2c42508f` |
+
+### kernel/src/fs/ext4/superblock.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 203 | default | block | - | INV:INV-CBYTES-1 | `ba47845d1119` |
+| 288 | default | block | - | INV:INV-CBYTES-1 | `74679adc8872` |
+
+### kernel/src/fs/file.rs (54)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 279 | <module> | unsafe-fn | ptr-ops | INV:INV-FILE-CELL-1 | `f32d90945ab4` |
+| 287 | file_arc_try_clone | block | - | INV:INV-FILE-ARC-1 | `fc8baee3b0e7` |
+| 292 | file_arc_try_clone | block | - | INV:INV-FILE-ARC-1 | `9a6954f6c733` |
+| 300 | file_arc_try_clone | block | - | INV:INV-FILE-ARC-1 | `157dafbd92ab` |
+| 319 | verify_arc_inner_layout | block | ptr-ops | INV:INV-FILE-ARC-1 | `854b0e9fa584` |
+| 325 | verify_arc_inner_layout | block | - | INV:INV-FILE-ARC-1 | `cdf0169cb504` |
+| 330 | verify_arc_inner_layout | block | - | INV:INV-FILE-ARC-1 | `7639dd237b2e` |
+| 332 | verify_arc_inner_layout | block | - | INV:INV-FILE-ARC-1 | `2758c26f47ea` |
+| 444 | <module> | unsafe-impl | - | INV:INV-FILE-SEND-1 | `dfd5554af954` |
+| 445 | <module> | unsafe-impl | - | INV:INV-FILE-SEND-1 | `557ddd6060b1` |
+| 506 | set_inode | block | - | INV:INV-FILE-CELL-1 | `f8bf4c3cc4b9` |
+| 511 | set_dentry | block | - | INV:INV-FILE-CELL-1 | `f72728ef71f3` |
+| 522 | get_dentry | block | - | INV:INV-FILE-CELL-1 | `04e99b6fbccb` |
+| 527 | set_ops | block | - | INV:INV-FILE-CELL-1 | `b49b9fa20722` |
+| 534 | get_ops | block | - | INV:INV-FILE-CELL-1 | `55bbd5902d42` |
+| 545 | get_inode | block | - | INV:INV-FILE-CELL-1 | `1428962a4d30` |
+| 550 | set_private_data | block | - | INV:INV-FILE-CELL-1 | `60c4d54d9b04` |
+| 564 | private_data_ptr | block | - | INV:INV-FILE-CELL-1 | `2ee7b0597ab2` |
+| 578 | clear_private_data | block | - | INV:INV-FILE-CELL-1 | `ae774cdd00fc` |
+| 587 | take_private_data | block | - | INV:INV-FILE-CELL-1 | `36898ced4134` |
+| 663 | <module> | unsafe-fn | - | INV:INV-FILE-CELL-1 | `828c7eda524a` |
+| 691 | <module> | unsafe-fn | raw-construct | INV:INV-FILE-CELL-1 | `0d66d4e104f6` |
+| 718 | <module> | unsafe-fn | - | INV:INV-FILE-CELL-1 | `12a9833837c9` |
+| 740 | <module> | unsafe-fn | - | INV:INV-FILE-CELL-1 | `37c6603bc9e3` |
+| 820 | positional_capable | block | - | INV:INV-FILE-CELL-1 | `8ee59903165b` |
+| 833 | <module> | unsafe-fn | raw-construct,ptr-ops | INV:INV-FILE-CELL-1 | `ad9579ea14bb` |
+| 927 | read_slice | block | - | INV:INV-FILE-CELL-1 | `1ba60003e243` |
+| 934 | write_slice | block | - | INV:INV-FILE-CELL-1 | `525e0fa359ab` |
+| 940 | read_at_slice | block | - | INV:INV-FILE-CELL-1 | `ab1b7c43e821` |
+| 946 | write_at_slice | block | - | INV:INV-FILE-CELL-1 | `c81d49ecdb13` |
+| 955 | lseek_op | block | - | INV:INV-FILE-CELL-1 | `8ad6aa7a18ef` |
+| 959 | <module> | unsafe-fn | - | INV:INV-FILE-CELL-1 | `cb4482765e42` |
+| 985 | path | block | - | INV:INV-FILE-CELL-1 | `301e30bbcb7a` |
+| 990 | path | block | - | INV:INV-FILE-CELL-1 | `1261d73eb6aa` |
+| 1039 | drop | block | - | INV:INV-FILE-CELL-1 | `3cc4faff88b9` |
+| 1155 | fork_from | block | - | INV:INV-FILE-CELL-1 | `688f128def78` |
+| 1332 | get_file_borrow | block | ptr-ops | INV:INV-FILE-CELL-1 | `7a8c335ba278` |
+| 1360 | get_file | block | - | INV:INV-FILE-CELL-1 | `ff21d2036ed4` |
+| 1392 | for_each_file | block | - | INV:INV-FILE-CELL-1 | `114f9e1160fa` |
+| 1450 | close_fd | block | - | INV:INV-FILE-CELL-1 | `cac3cea5f2df` |
+| 1495 | close_fd_report | block | - | INV:INV-FILE-CELL-1 | `b6223e8f6929` |
+| 1582 | dup2_fd | block | - | INV:INV-FILE-CELL-1 | `13279314629d` |
+| 1583 | dup2_fd | block | - | INV:INV-FILE-CELL-1 | `124a37b5902a` |
+| 1594 | dup2_fd | block | - | INV:INV-FILE-CELL-1 | `56ed99df6463` |
+| 1675 | drop | block | - | INV:INV-FILE-CELL-1 | `9e6517856c36` |
+| 1711 | alloc_staging_buf | block | - | INV:INV-FILE-CELL-1 | `52bbb6db37ff` |
+| 1728 | gather_append_user | block | ptr-ops | INV:INV-FILE-CELL-1 | `287d74c1c3bf` |
+| 1772 | get_file_fd_fast | block | transmute | INV:INV-FILE-CELL-1 | `f23a646205df` |
+| 1782 | get_file_fd_fast | block | transmute | INV:INV-FILE-CELL-1 | `59af9816d61e` |
+| 1795 | get_file_fd_safe | block | - | INV:INV-FILE-CELL-1 | `5a956e52db0f` |
+| 1841 | <module> | unsafe-fn | - | INV:INV-FILE-CELL-1 | `4d9cd4849cf0` |
+| 1850 | reg_file_read | block | - | INV:INV-FILE-CELL-1 | `39de19a9bc0d` |
+| 1898 | reg_file_write | block | - | INV:INV-FILE-CELL-1 | `dac308efcb95` |
+| 1969 | reg_file_lseek | block | - | INV:INV-FILE-CELL-1 | `94891b701b7c` |
+
+### kernel/src/fs/fs_struct.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 254 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `63b71574a38e` |
+| 255 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `72bd00959049` |
+
+### kernel/src/fs/fsctx.rs (14)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 409 | fsctx_close | block | - | INV:INV-FSCTX-1 | `0f2f64d04839` |
+| 410 | fsctx_close | block | ptr-ops | INV:INV-FSCTX-1 | `cae2097ac9c5` |
+| 411 | fsctx_close | block | - | INV:INV-FSCTX-1 | `9a5dec3c6874` |
+| 428 | fsctx_of | block | - | INV:INV-FSCTX-1 | `1c8bc34f1224` |
+| 429 | fsctx_of | block | ptr-ops | INV:INV-FSCTX-1 | `02cb70f7f81f` |
+| 441 | fsctx_of_mut | block | - | INV:INV-FSCTX-1 | `d396c4f4003a` |
+| 442 | fsctx_of_mut | block | ptr-ops | INV:INV-FSCTX-1 | `14a402d07a9b` |
+| 453 | mountfd_close | block | - | INV:INV-FSCTX-1 | `904a20a080ee` |
+| 454 | mountfd_close | block | ptr-ops | INV:INV-FSCTX-1 | `b67ed6c13688` |
+| 455 | mountfd_close | block | - | INV:INV-FSCTX-1 | `46c43a70fbc9` |
+| 471 | mountfd_of | block | - | INV:INV-FSCTX-1 | `53588495adbf` |
+| 472 | mountfd_of | block | ptr-ops | INV:INV-FSCTX-1 | `a06ab066fcb4` |
+| 488 | treepath_dentry | block | - | INV:INV-FSCTX-1 | `d61653ff203a` |
+| 519 | make_detached_mount | block | ptr-ops | INV:INV-FSCTX-1 | `564b92791912` |
+
+### kernel/src/fs/inode.rs (8)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 610 | stat_dev_for_fs | block | - | INV:INV-INODE-STATDEV-1 | `055d65db2005` |
+| 619 | stat_dev_for_fs | block | - | INV:INV-INODE-STATDEV-1 | `4dd089dde372` |
+| 627 | stat_dev_for_fs | block | - | INV:INV-INODE-STATDEV-1 | `179caacef470` |
+| 739 | <module> | unsafe-impl | - | INV:INV-INODE-STATDEV-1 | `a1cad23e6ce6` |
+| 740 | <module> | unsafe-impl | - | INV:INV-INODE-STATDEV-1 | `60a7a788f445` |
+| 792 | update_cached_mode | block | volatile | INV:INV-INODE-STATDEV-1 | `b5397babde81` |
+| 1225 | <module> | unsafe-impl | - | INV:INV-INODE-STATDEV-1 | `7fc8083cd2e5` |
+| 1226 | <module> | unsafe-impl | - | INV:INV-INODE-STATDEV-1 | `307115aa7d23` |
+
+### kernel/src/fs/inotify.rs (5)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 422 | notify_file | block | - | GAP | `0d687582f56f` |
+| 508 | instance_of | block | - | GAP | `ad35a7a499ea` |
+| 509 | instance_of | block | ptr-ops | GAP | `d6940aa3a2a8` |
+| 767 | inotify_close | block | - | GAP | `4529f8420039` |
+| 769 | inotify_close | block | ptr-ops | GAP | `b9229e7e8ae7` |
+
+### kernel/src/fs/jbd2/commit.rs (14)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 300 | jbd2_journal_commit_transaction | block | - | INV:INV-JBD2-BH-1 | `9d95bf647da9` |
+| 324 | jbd2_journal_commit_transaction | block | - | INV:INV-JBD2-BH-1 | `1ba732968d1d` |
+| 339 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `b47fb1d71d36` |
+| 376 | jbd2_journal_commit_transaction | block | - | INV:INV-JBD2-BH-1 | `16e629452063` |
+| 391 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `01bb720526c4` |
+| 414 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `f627334f9cce` |
+| 428 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `01c76308f283` |
+| 442 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `c0e17d81ad46` |
+| 456 | jbd2_journal_commit_transaction | block | ptr-ops | INV:INV-JBD2-BH-1 | `93d89556d1f1` |
+| 508 | jbd2_journal_commit_transaction | block | - | INV:INV-JBD2-BH-1 | `46e80d2431e6` |
+| 526 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `2237deae84b9` |
+| 531 | jbd2_journal_commit_transaction | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `f0d6ac6b145e` |
+| 650 | write_journal_superblock | block | - | INV:INV-JBD2-BH-1 | `4b16cbcd57e3` |
+| 659 | write_journal_superblock | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `100fd7d51c58` |
+
+### kernel/src/fs/jbd2/journal.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 170 | add | block | ptr-ops | INV:INV-JBD2-BH-1 | `dc9dd252234f` |
+| 185 | add_tail | block | ptr-ops | INV:INV-JBD2-BH-1 | `f305a933a5f5` |
+| 199 | remove | block | - | INV:INV-JBD2-BH-1 | `5b7cf4b23ff2` |
+
+### kernel/src/fs/jbd2/recovery.rs (25)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 77 | jbd2_journal_recover | block | - | INV:INV-JBD2-BH-1 | `74a1dccc869d` |
+| 85 | jbd2_journal_recover | block | ptr-ops | INV:INV-JBD2-BH-1 | `c1262f046ed9` |
+| 128 | jbd2_journal_recover | block | - | INV:INV-JBD2-BH-1 | `7f0ae30887b6` |
+| 137 | jbd2_journal_recover | block | ptr-ops | INV:INV-JBD2-BH-1 | `02d1a4b06be1` |
+| 149 | jbd2_journal_recover | block | raw-construct | INV:INV-JBD2-BH-1 | `df8d866280b8` |
+| 170 | jbd2_journal_recover | block | raw-construct | INV:INV-JBD2-BH-1 | `4e409079dfac` |
+| 189 | jbd2_journal_recover | block | raw-construct | INV:INV-JBD2-BH-1 | `970672562baa` |
+| 225 | jbd2_journal_recover | block | - | INV:INV-JBD2-BH-1 | `ec532a08aeb5` |
+| 233 | jbd2_journal_recover | block | ptr-ops | INV:INV-JBD2-BH-1 | `e4a9d3621e32` |
+| 246 | jbd2_journal_recover | block | raw-construct | INV:INV-JBD2-BH-1 | `0d9ac70e8baf` |
+| 257 | jbd2_journal_recover | block | - | INV:INV-JBD2-BH-1 | `58efac9d8fad` |
+| 278 | jbd2_journal_recover | block | raw-construct | INV:INV-JBD2-BH-1 | `42fdf91c186d` |
+| 310 | write_clean_sb | block | - | INV:INV-JBD2-BH-1 | `5b694ce41685` |
+| 317 | write_clean_sb | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `1ae8e9655a69` |
+| 348 | count_tags | block | - | INV:INV-JBD2-BH-1 | `1a6295bd05ed` |
+| 361 | <module> | unsafe-fn | ptr-ops | INV:INV-JBD2-BH-1 | `2664182f7ca5` |
+| 378 | <module> | unsafe-fn | ptr-ops | INV:INV-JBD2-BH-1 | `df3ca4d69b8f` |
+| 403 | <module> | unsafe-fn | - | INV:INV-JBD2-BH-1 | `978c369c1a24` |
+| 423 | <module> | unsafe-fn | ptr-ops | INV:INV-JBD2-BH-1 | `22fd69eb2e1e` |
+| 441 | <module> | unsafe-fn | ptr-ops | INV:INV-JBD2-BH-1 | `4390bfaf9743` |
+| 499 | replay_data | block | - | INV:INV-JBD2-BH-1 | `0f6aea1f7a16` |
+| 502 | replay_data | block | raw-construct | INV:INV-JBD2-BH-1 | `d082e7c6d321` |
+| 516 | replay_data | block | - | INV:INV-JBD2-BH-1 | `50def45808be` |
+| 518 | replay_data | block | - | INV:INV-JBD2-BH-1 | `1549861e64b9` |
+| 521 | replay_data | block | ptr-ops | INV:INV-JBD2-BH-1 | `2054a10aefab` |
+
+### kernel/src/fs/jbd2/revoke.rs (7)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 265 | jbd2_journal_write_revoke_records | block | - | INV:INV-JBD2-BH-1 | `f3e8e6e3fdfe` |
+| 274 | jbd2_journal_write_revoke_records | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `5d87c66daa01` |
+| 355 | scan_revoke_block | block | ptr-ops | INV:INV-JBD2-BH-1 | `3a85cae7d3e9` |
+| 364 | scan_revoke_block | block | ptr-ops | INV:INV-JBD2-BH-1 | `f8c20744cdf1` |
+| 368 | scan_revoke_block | block | ptr-ops | INV:INV-JBD2-BH-1 | `61d30e93f9d9` |
+| 414 | jbd2_journal_has_revoke_feature | block | - | INV:INV-JBD2-BH-1 | `949edeea03ce` |
+| 455 | scan_revoke_records | block | raw-construct,ptr-ops | INV:INV-JBD2-BH-1 | `5e09be000219` |
+
+### kernel/src/fs/jbd2/transaction.rs (4)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 403 | jbd2_journal_get_write_access | block | - | INV:INV-JBD2-BH-1 | `9ff5cd44e13a` |
+| 436 | jbd2_journal_get_create_access | block | - | INV:INV-JBD2-BH-1 | `26c6f9ee571c` |
+| 464 | jbd2_journal_dirty_metadata | block | - | INV:INV-JBD2-BH-1 | `28968bb3a778` |
+| 486 | jbd2_journal_forget | block | - | INV:INV-JBD2-BH-1 | `949328cd281c` |
+
+### kernel/src/fs/memfd.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 213 | memfd_destroy_inode | block | ptr-ops | INV:INV-FS-PRIVDATA-1 | `3964a697a1a8` |
+
+### kernel/src/fs/mod.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 69 | read_file_from_rootfs | block | - | GAP | `318752271784` |
+| 76 | read_file_from_rootfs | block | - | GAP | `f76c72810cfb` |
+
+### kernel/src/fs/mount.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 152 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `abaff2dbb600` |
+| 153 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `835836ae2d0f` |
+
+### kernel/src/fs/page_cache.rs (24)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 314 | pcache_dirty_histogram | block | - | INV:F13 | `58b7ae710544` |
+| 539 | claim_entry_arc | block | - | INV:INV-PC-CLAIM | `70e77b084873` |
+| 584 | fill_from | block | ptr-ops | GAP | `c6e16bacf8f7` |
+| 598 | copy_frame_from | block | ptr-ops | GAP | `9a585406d9de` |
+| 637 | copy_into_page | block | ptr-ops,addr-arith | GAP | `2d9fe39ef040` |
+| 650 | copy_user_into_page | block | ptr-ops,addr-arith | GAP | `b6ed26004da0` |
+| 760 | probe_slot_ptr | block | - | GAP | `9adb5b4e36c8` |
+| 784 | table_find | block | - | GAP | `45d6c354018a` |
+| 842 | table_publish | block | - | GAP | `6d2a8c53c3e0` |
+| 844 | table_publish | block | - | GAP | `bae4307aaf39` |
+| 853 | table_publish | block | - | GAP | `c08d4c29898f` |
+| 856 | table_publish | block | - | GAP | `4b5d1d4a710a` |
+| 857 | table_publish | block | - | GAP | `b1255368ee2d` |
+| 886 | remove_entry | block | - | GAP | `421e90f290ce` |
+| 2047 | flush_all_dirty | block | - | GAP | `df1eb77d36e9` |
+| 3287 | collect_wb_work | block | - | GAP | `0d06b36b4228` |
+| 3693 | evict_one_locked | block | - | GAP | `b87e7444351e` |
+| 3748 | evict_one_locked | block | - | GAP | `484ec709cc9c` |
+| 3823 | evict_one_locked | block | - | GAP | `4530be7b95b4` |
+| 3856 | evict_one_locked | block | - | GAP | `4d6265aad472` |
+| 3999 | shared_file_fault_page | block | - | GAP | `3cf095947940` |
+| 4019 | shared_file_fault_page | block | ptr-ops,addr-arith | GAP | `2b8638524675` |
+| 4029 | shared_file_fault_page | block | - | GAP | `d63d1cf4586f` |
+| 4035 | shared_file_fault_page | block | raw-construct | GAP | `1a932561a259` |
+
+### kernel/src/fs/permission.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 108 | inode_permission | block | - | INV:INV-KTASK-1 | `fc4c1e5445ec` |
+
+### kernel/src/fs/pidfd.rs (14)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 71 | pin_leader | block | - | INV:INV-PIDFD-PIN-1 | `e6e7218915fe` |
+| 76 | pin_leader | block | - | INV:INV-PIDFD-PIN-1 | `3ae9c284f047` |
+| 81 | pin_leader | block | - | INV:INV-PIDFD-PIN-1 | `696a2a9c8f7a` |
+| 105 | free_pidfd_data | block | - | INV:INV-PIDFD-PIN-1 | `a02b25586c01` |
+| 123 | data_of | block | - | GAP | `a946ce44c988` |
+| 128 | data_of | block | ptr-ops | GAP | `919c222e40f1` |
+| 147 | fdinfo_pid_of | block | - | GAP | `cdf29cef9787` |
+| 157 | resolve_alive | block | - | GAP | `36dffc511b2e` |
+| 163 | resolve_alive | block | ptr-ops | GAP | `a2e27c7c36e9` |
+| 170 | target_exited | block | - | GAP | `b0389b8f4677` |
+| 175 | target_exited | block | - | GAP | `21000d014fac` |
+| 185 | pidfd_poll | block | - | GAP | `5985ee70664f` |
+| 193 | pidfd_close | block | - | GAP | `01925da03920` |
+| 196 | pidfd_close | block | - | GAP | `26a4dd6286a9` |
+
+### kernel/src/fs/pipe.rs (14)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 66 | new | block | ptr-ops | INV:INV-PIPE-BUF-1 | `8a16e2220760` |
+| 108 | resize | block | ptr-ops | INV:INV-PIPE-BUF-1 | `7a70351b3ce9` |
+| 564 | file_pipe_private | block | ptr-ops | INV:INV-PIPE-BUF-1 | `a714aba87d17` |
+| 843 | pipe_read_common | block | ptr-ops | INV:INV-PIPE-BUF-1 | `aa887064b959` |
+| 870 | pipe_read_common | block | - | INV:INV-PIPE-BUF-1 | `3b62a1c33b5c` |
+| 985 | pipe_write_common | block | ptr-ops | INV:INV-PIPE-BUF-1 | `089b0700a00f` |
+| 1032 | pipe_write_common | block | raw-construct,ptr-ops | INV:INV-PIPE-BUF-1 | `1b687563354a` |
+| 1309 | pipe_file_poll | block | ptr-ops | INV:INV-PIPE-BUF-1 | `cdf78ac184a8` |
+| 1352 | pipe_file_close | block | ptr-ops | INV:INV-PIPE-BUF-1 | `81df77823a5b` |
+| 1397 | pipe_fionread | block | ptr-ops | INV:INV-PIPE-BUF-1 | `80a1d858e3ca` |
+| 1463 | pipe_get_sz | block | ptr-ops | INV:INV-PIPE-BUF-1 | `0d8500f0c712` |
+| 1486 | pipe_set_sz | block | ptr-ops | INV:INV-PIPE-BUF-1 | `1d6ba303b1bd` |
+| 1551 | abort_uninstalled_end | block | - | INV:INV-PIPE-BUF-1 | `c404b82414dc` |
+| 1591 | create_pipe | block | ptr-ops | INV:INV-PIPE-BUF-1 | `506c9bff93b6` |
+
+### kernel/src/fs/procfs/mod.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 564 | <module> | unsafe-impl | - | INV:INV-PROCFS-SEND-1 | `267a2eb5e14a` |
+| 567 | <module> | unsafe-impl | - | INV:INV-PROCFS-SEND-1 | `5c4290311f3e` |
+| 1240 | procfs_kill_sb | block | ptr-ops | INV:INV-SBTYPE-1 | `33a6021833d4` |
+
+### kernel/src/fs/procfs/pid.rs (14)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 156 | get | block | - | INV:INV-PROC-PIN-1 | `9e9ea9a84460` |
+| 321 | generate_status | block | - | INV:INV-PROC-PIN-1 | `636b035bf975` |
+| 486 | read_target_user_mm | block | - | INV:INV-PROC-PIN-1 | `556a180ee350` |
+| 494 | read_target_user_mm | block | raw-construct | INV:INV-PROC-PIN-1 | `3bf31874c664` |
+| 626 | generate_stat | block | - | INV:INV-PROC-PIN-1 | `0ae2c9b630bd` |
+| 847 | generate_smaps | block | - | INV:INV-PROC-PIN-1 | `ed58e4fb6b20` |
+| 1004 | generate_maps | block | - | INV:INV-PROC-PIN-1 | `f60b86304315` |
+| 1023 | generate_maps | block | - | INV:INV-PROC-PIN-1 | `14a79db0f975` |
+| 1028 | generate_maps | block | - | INV:INV-PROC-PIN-1 | `4c31ce97657b` |
+| 1130 | get_fd_path | block | - | INV:INV-PROC-PIN-1 | `2cdcc40ff2b0` |
+| 1139 | get_fd_path | block | - | INV:INV-PROC-PIN-1 | `7896c0a512d1` |
+| 1209 | generate_oom_score | block | - | INV:INV-PROC-PIN-1 | `c8bfe923da13` |
+| 1222 | generate_oom_score | block | - | INV:INV-PROC-PIN-1 | `01571923c943` |
+| 1244 | generate_oom_score_adj | block | - | INV:INV-PROC-PIN-1 | `344e6eaea734` |
+
+### kernel/src/fs/procfs/self_proc.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 36 | get_thread_self_link | block | - | INV:INV-KTASK-1 | `88faa275147e` |
+
+### kernel/src/fs/procfs/stat.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 163 | procs_blocked | block | - | INV:INV-KTASK-1 | `c39593be6931` |
+
+### kernel/src/fs/procfs/sysrq.rs (4)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 135 | signal_all_except_init | block | - | INV:INV-SYSRQ-1 | `098cc21331b8` |
+| 160 | dump_all_cpu_stacks | block | - | INV:INV-SYSRQ-1 | `2e7934717310` |
+| 204 | print_task_stack_words | block | volatile | INV:INV-SYSRQ-1 | `f23c0e6f8e42` |
+| 223 | dump_blocked_tasks | block | - | INV:INV-SYSRQ-1 | `621de486f74a` |
+
+### kernel/src/fs/procfs/vmstat.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 48 | nr_free_pages | block | - | INV:INV-STATIC-CELL-1 | `e62c9fc06356` |
+| 151 | generate_buddyinfo | block | - | INV:INV-STATIC-CELL-1 | `f87350a7cf4c` |
+
+### kernel/src/fs/pty.rs (7)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 207 | pty_output | block | ptr-ops | INV:INV-VT-PRIV-1 | `1d93085e4660` |
+| 374 | pair_arc | block | - | INV:INV-NETARC-1 | `843f7cce278f` |
+| 388 | take_pair_arc | block | - | INV:INV-NETARC-1 | `fab477f219b5` |
+| 718 | copy_out | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `14261e57ccc3` |
+| 725 | copy_in | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `b9031ec5dc0f` |
+| 965 | pty_ioctl | block | - | INV:INV-FS-FILEPRIV-1 | `e5d9ab77c89e` |
+| 966 | pty_ioctl | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `155df10fe773` |
+
+### kernel/src/fs/rootfs.rs (8)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 72 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `4e75d887470b` |
+| 75 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `cf205e01e29d` |
+| 308 | <module> | unsafe-impl | - | INV:INV-FS-GLOBALSB-1 | `304f2029e9bf` |
+| 311 | <module> | unsafe-impl | - | INV:INV-FS-GLOBALSB-1 | `c2314620ba22` |
+| 339 | name | block | - | INV:INV-FS-GLOBALSB-1 | `47d754c7e258` |
+| 402 | set_name | block | - | INV:INV-FS-GLOBALSB-1 | `9b68fd404e2b` |
+| 1290 | init_rootfs | block | - | INV:INV-FS-GLOBALSB-1 | `970ac14c1bc9` |
+| 1910 | rootfs_destroy_inode | block | ptr-ops | INV:INV-FS-PRIVDATA-1 | `aa94dcb290bf` |
+
+### kernel/src/fs/stat.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 279 | copy_stat_to_user | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `078d19d9bd87` |
+| 289 | copy_stat_to_user | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `0fd4b4568c32` |
+
+### kernel/src/fs/superblock.rs (4)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 84 | <module> | unsafe-impl | - | INV:INV-SBTYPE-1 | `ee67d0ea8f84` |
+| 85 | <module> | unsafe-impl | - | INV:INV-SBTYPE-1 | `4c27faec543a` |
+| 219 | <module> | unsafe-impl | - | INV:INV-SBTYPE-1 | `89a73dfdc608` |
+| 220 | <module> | unsafe-impl | - | INV:INV-SBTYPE-1 | `f0d45dde0878` |
+
+### kernel/src/fs/sysfs.rs (6)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 186 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `3203ea4367e2` |
+| 187 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `6f9232bf0265` |
+| 1956 | sysfs_kill_sb | block | ptr-ops | INV:INV-SBTYPE-1 | `de849946b899` |
+| 2330 | sysfs_destroy_inode | block | ptr-ops | INV:INV-FS-PRIVDATA-1 | `6f104c97e5a3` |
+| 2415 | sysfs_file_write | block | - | INV:INV-FS-PRIVDATA-1 | `16326ffc63ae` |
+| 2420 | sysfs_file_write | block | - | INV:INV-FS-PRIVDATA-1 | `ac8f6892d9ee` |
+
+### kernel/src/fs/tmpfs.rs (17)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 98 | drop | block | - | INV:INV-TMPFS-SB-1 | `7b64feaa6a47` |
+| 108 | <module> | unsafe-impl | - | INV:INV-TMPFS-SB-1 | `db30928ace57` |
+| 169 | <module> | unsafe-impl | - | INV:INV-TMPFS-SB-1 | `0de4c6fa9fa3` |
+| 170 | <module> | unsafe-impl | - | INV:INV-TMPFS-SB-1 | `fc97e479dc32` |
+| 185 | new | block | - | INV:INV-TMPFS-SB-1 | `a3721b42e5fe` |
+| 213 | name | block | - | INV:INV-TMPFS-SB-1 | `8af4e2581b16` |
+| 219 | set_name | block | - | INV:INV-TMPFS-SB-1 | `28f3762f8421` |
+| 305 | read_at | block | ptr-ops | INV:INV-TMPFS-SB-1 | `7b8e6646ef8f` |
+| 625 | reserve_page | block | - | INV:INV-TMPFS-SB-1 | `24a6bde70ed5` |
+| 702 | <module> | unsafe-fn | ptr-ops | INV:INV-TMPFS-SB-1 | `9eb302eec2b7` |
+| 801 | <module> | unsafe-impl | - | INV:INV-TMPFS-SB-1 | `d729076cf7b0` |
+| 816 | create_mount_instance | block | - | INV:INV-TMPFS-SB-1 | `770c8a13332f` |
+| 820 | create_mount_instance | block | - | INV:INV-TMPFS-SB-1 | `1d8f46fa0ccb` |
+| 996 | tmpfs_symlink | block | ptr-ops | INV:INV-TMPFS-SB-1 | `71d6cdaaa819` |
+| 1083 | tmpfs_link | block | - | INV:INV-TMPFS-SB-1 | `3accc9c0d797` |
+| 1222 | tmpfs_getattr | block | - | INV:INV-TMPFS-SB-1 | `2ead7fcbb1e6` |
+| 1375 | tmpfs_destroy_inode | block | ptr-ops | INV:INV-TMPFS-SB-1 | `7633ad4114b2` |
+
+### kernel/src/fs/tracefs.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 562 | tracefs_destroy_inode | block | ptr-ops | INV:INV-FS-PRIVDATA-1 | `c87ddb39fdc7` |
+
+### kernel/src/fs/tty.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 447 | <module> | unsafe-impl | - | GAP | `be842aab7358` |
+| 448 | <module> | unsafe-impl | - | GAP | `e0efb5d50450` |
+
+### kernel/src/fs/unsafe_edges.rs (19)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 39 | privdata_ref | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `bedad79093c0` |
+| 55 | file_privdata_ref | block | - | INV:INV-FS-FILEPRIV-1 | `d88525dea5d6` |
+| 57 | file_privdata_ref | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `81b4ce1129f9` |
+| 68 | file_privdata_take | block | - | INV:INV-FS-FILEPRIV-1 | `c20799b0a875` |
+| 73 | file_privdata_take | block | ptr-ops | INV:INV-FS-GLOBALSB-1 | `9e1d2b7825ab` |
+| 89 | static_ref | block | - | INV:INV-FS-GLOBALSB-1 | `c38f18ba1a3d` |
+| 98 | static_ref_unchecked | block | - | INV:INV-FS-FILEPRIV-1 | `33548ff29326` |
+| 108 | file_privdata_arc_ref | block | - | INV:INV-FS-FILEPRIV-1 | `4bbb3fadc44d` |
+| 113 | file_privdata_arc_ref | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `f58ff6bdac10` |
+| 123 | file_privdata_arc_take | block | - | INV:INV-FS-FILEPRIV-1 | `e086e6489278` |
+| 126 | file_privdata_arc_take | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `906e4c910780` |
+| 140 | file_privdata_ref_mut | block | - | INV:INV-FS-FILEPRIV-1 | `ad682a9944f3` |
+| 146 | file_privdata_ref_mut | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `8c33c70402a7` |
+| 160 | file_inode | block | - | INV:INV-FS-FILEINODE-2 | `2f778ee1a02b` |
+| 169 | file_inode_install | block | - | INV:INV-FS-FILEPRIV-2 | `6134c8e14ade` |
+| 181 | file_privdata_take_arc | block | - | INV:INV-FS-FILEPRIV-2 | `6875254873ab` |
+| 187 | file_privdata_take_arc | block | ptr-ops | INV:INV-FS-FILEPRIV-2 | `32449e182bac` |
+| 199 | privdata_ref_leaked | block | ptr-ops | INV:INV-FS-FILEINODE-1 | `c4be5413218d` |
+| 207 | file_inode_arc | block | - | INV:INV-FS-FILEINODE-1 | `28ae253aacb1` |
+
+### kernel/src/fs/vfs.rs (32)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 220 | get_vfs_root | block | ptr-ops | INV:INV-VFS-WALK-1 | `453035a9a6ae` |
+| 406 | apply_mnt_flags | block | ptr-ops | INV:INV-VFS-WALK-1 | `520cea2d8055` |
+| 409 | apply_mnt_flags | block | ptr-ops | INV:INV-VFS-WALK-1 | `3cbbdc2c0a41` |
+| 748 | mount_is_busy | block | - | INV:INV-VFS-WALK-1 | `a36554e7d44c` |
+| 2905 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `36fb22787de2` |
+| 2923 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `86724275d7e1` |
+| 2996 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `c7ab2f9369c8` |
+| 3001 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `40caee173aeb` |
+| 3008 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `d14782c333da` |
+| 3041 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `aa187b79d6e1` |
+| 3049 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `599ae65b8c5f` |
+| 3075 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `11b6921c3da0` |
+| 3233 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `48814990cde6` |
+| 3294 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `e539376ac1a7` |
+| 3323 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `b1b6cdba994e` |
+| 3340 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `7bfaa1a50526` |
+| 3350 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `5c2200de3357` |
+| 3356 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `2c30923f9bc9` |
+| 3361 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `06d4a9790a7f` |
+| 3390 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `c2fd91e67f9d` |
+| 3414 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `78c8536a89f1` |
+| 3419 | path_lookup | block | - | INV:INV-VFS-WALK-1 | `435585c8123f` |
+| 5439 | file_open_tmpfile | block | - | INV:INV-VFS-WALK-1 | `48684ea59860` |
+| 7144 | mem_file_content | block | - | GAP | `931263e67016` |
+| 7145 | mem_file_content | block | ptr-ops | GAP | `b16a3b7b9677` |
+| 7151 | mem_file_content_mut | block | - | GAP | `92537d4b80ec` |
+| 7152 | mem_file_content_mut | block | ptr-ops | GAP | `82811a97d40d` |
+| 7158 | mem_file_take_owned | block | - | GAP | `2acd58384272` |
+| 7159 | mem_file_take_owned | block | ptr-ops | GAP | `45e2d39a99b7` |
+| 7332 | vfs_fallocate | block | ptr-ops | GAP | `77981281e85d` |
+| 7415 | vfs_fallocate | block | - | GAP | `be3407d98ebd` |
+| 7424 | vfs_fallocate | block | ptr-ops | GAP | `4dd9ccb0f76a` |
+
+### kernel/src/fs/vt.rs (12)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 193 | vtdev_close | block | - | INV:INV-VT-PRIV-1 | `f4aa7a1c1905` |
+| 197 | vtdev_close | block | ptr-ops | INV:INV-VT-PRIV-1 | `7d3da78ba638` |
+| 199 | vtdev_close | block | - | INV:INV-VT-PRIV-1 | `32352fc5011c` |
+| 228 | vt_file_ioctl | block | ptr-ops | INV:INV-VT-PRIV-1 | `120537b9ee14` |
+| 261 | vt_file_ioctl | block | ptr-ops | INV:INV-VT-PRIV-1 | `d3e3a7b89649` |
+| 280 | vt_file_ioctl | block | ptr-ops | INV:INV-VT-PRIV-1 | `2d8fc8f9a48f` |
+| 291 | vt_file_ioctl | block | ptr-ops | INV:INV-VT-PRIV-1 | `ec88294d112b` |
+| 327 | vt_file_ioctl | block | ptr-ops | INV:INV-VT-PRIV-1 | `bd5207f12654` |
+| 384 | vt_file_ioctl | block | ptr-ops | INV:INV-VT-PRIV-1 | `067c3282ed8b` |
+| 395 | vt_file_ioctl | block | ptr-ops | INV:INV-VT-PRIV-1 | `a3b89bda95ae` |
+| 412 | vt_file_ioctl | block | ptr-ops | INV:INV-VT-PRIV-1 | `5535df04cc72` |
+| 422 | vt_file_ioctl | block | ptr-ops | INV:INV-VT-PRIV-1 | `3ce8c03066b0` |
 
 ## dfx
-
-### kernel/src/dfx/allocwatch.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 328 | tick_check | block | ptr-ops,no-preempt | GAP | `2cc40e28d4fe` |
-| 437 | tick_check | block | volatile | GAP | `e51766f92575` |
 
 ### kernel/src/dfx/backtrace.rs (12)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 106 | current_frame_pointer | block | asm | GAP | `15168fd46e7d` |
-| 111 | current_frame_pointer | block | asm | GAP | `2291785f53b0` |
-| 116 | current_frame_pointer | block | asm | GAP | `5031b6a93d23` |
-| 132 | caller_return_address | block | asm | GAP | `c18ed1be44b8` |
-| 138 | caller_return_address | block | asm | GAP | `16c661788578` |
-| 143 | caller_return_address | block | asm | GAP | `f0fa0ee24f0e` |
-| 161 | unwind_frame | block | ptr-ops | GAP | `663dfdca3363` |
-| 282 | save_regs | block | asm | GAP | `e91f177c0ae3` |
-| 328 | save_regs | block | asm | GAP | `b85f0dcbabdd` |
-| 375 | save_regs | block | asm | GAP | `630133073a4e` |
-| 427 | dump_csrs | block | asm | GAP | `cf2ff2f5a608` |
-| 458 | dump_csrs | block | asm | GAP | `72acf0a4c823` |
+| 106 | current_frame_pointer | block | asm | INV:F2 | `15168fd46e7d` |
+| 111 | current_frame_pointer | block | asm | INV:F2 | `2291785f53b0` |
+| 116 | current_frame_pointer | block | asm | INV:F2 | `5031b6a93d23` |
+| 132 | caller_return_address | block | asm | INV:F2 | `c18ed1be44b8` |
+| 138 | caller_return_address | block | asm | INV:F2 | `16c661788578` |
+| 143 | caller_return_address | block | asm | INV:F2 | `f0fa0ee24f0e` |
+| 161 | unwind_frame | block | ptr-ops | INV:F2 | `663dfdca3363` |
+| 282 | save_regs | block | asm | INV:F2 | `e91f177c0ae3` |
+| 328 | save_regs | block | asm | INV:F2 | `b85f0dcbabdd` |
+| 375 | save_regs | block | asm | INV:F2 | `630133073a4e` |
+| 427 | dump_csrs | block | asm | INV:F2 | `cf2ff2f5a608` |
+| 458 | dump_csrs | block | asm | INV:F2 | `72acf0a4c823` |
 
-### kernel/src/dfx/bug.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 46 | warn | block | raw-construct | GAP | `13ba365af0b3` |
-
-### kernel/src/dfx/hexdump.rs (3)
+### kernel/src/dfx/forensics_edges.rs (8)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 16 | hex_byte | block | raw-construct | GAP | `521678c141d7` |
-| 36 | <module> | unsafe-fn | raw-construct,ptr-ops | GAP | `30cf97c2d9d8` |
-| 85 | hex_dump_to_console | block | raw-construct | GAP | `b02a1be770dc` |
+| 53 | adopt_task | block | - | INV:INV-FOR-1 | `a6377feb5891` |
+| 60 | t_pid | block | - | INV:INV-FOR-1 | `b4769c9a1282` |
+| 67 | t_comm | block | - | INV:INV-FOR-1 | `902aa587de1b` |
+| 73 | t_preempt_count | block | no-preempt | INV:INV-FOR-1 | `8038df2f2c2b` |
+| 89 | raw_qword | block | volatile,ptr-ops | INV:INV-FOR-2 | `9cee82c595fe` |
+| 100 | raw_u32 | block | volatile,ptr-ops | INV:INV-FOR-2 | `884c6c215aa6` |
+| 112 | location | block | ptr-ops | INV:INV-FOR-3 | `a22c28a3f0f4` |
+| 120 | location_ref | block | - | INV:INV-FOR-3 | `64f58474bda3` |
 
-### kernel/src/dfx/hilogcensus.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 248 | unix_send_pre | block | - | GAP | `584e2260486b` |
-| 351 | kmsg_write | block | - | GAP | `1015393417c3` |
-
-### kernel/src/dfx/hung_task.rs (10)
+### kernel/src/dfx/hung_task.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 86 | khungtaskd_fn | block | - | GAP | `3775cc5262f1` |
-| 92 | khungtaskd_fn | block | - | GAP | `b351e9679ec9` |
-| 100 | khungtaskd_fn | block | - | GAP | `204ead782182` |
-| 156 | check_tasks | block | ptr-ops | GAP | `7ac7f47c3794` |
-| 195 | report_hung_task | block | - | GAP | `3af05e4aa102` |
-| 221 | report_hung_task | block | - | GAP | `92eb26082bdb` |
-| 245 | report_hung_task | block | - | GAP | `61a190f3a608` |
-| 248 | report_hung_task | block | - | GAP | `ddf2d480882b` |
-| 291 | report_hung_task | block | volatile | GAP | `1bc10488efa1` |
-| 305 | report_hung_task | block | raw-construct | GAP | `68639f27f03e` |
+| 221 | report_hung_task | block | ptr-ops | INV:F18 | `aea7aab5e2de` |
 
-### kernel/src/dfx/leakorigin.rs (25)
+### kernel/src/dfx/leakorigin.rs (17)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 188 | note_acquire | block | volatile,ptr-ops | GAP | `309d573ca35c` |
-| 233 | note_acquire | block | - | GAP | `8958cdcaedab` |
-| 234 | note_acquire | block | - | GAP | `e3f0bf3cc937` |
-| 280 | note_acquire | block | - | GAP | `754443e02409` |
-| 288 | note_acquire | block | - | GAP | `ca0c838e6f35` |
-| 346 | report_acquire_divergent | block | ptr-ops,no-preempt | GAP | `b360515ce86d` |
-| 496 | note_release | block | - | GAP | `27c788a4936b` |
-| 551 | note_release | block | ptr-ops,no-preempt | GAP | `f7dd9a821231` |
-| 662 | note_softirq_acquire | block | volatile,ptr-ops | GAP | `fcdd7dfa6f67` |
-| 731 | report_hardirq_origin | block | - | GAP | `99089e2e6c56` |
-| 733 | report_hardirq_origin | block | - | GAP | `ec00781091e2` |
-| 802 | report_softirq_origin | block | - | GAP | `2ebd07854496` |
-| 806 | report_softirq_origin | block | no-preempt | GAP | `755d61e44179` |
-| 812 | report_softirq_origin | block | - | GAP | `348b0b4103ef` |
-| 857 | check_user_return | block | no-preempt | GAP | `1fabf4d14559` |
-| 918 | report_parked_site | block | no-preempt | GAP | `18de8b906062` |
-| 934 | report_parked_site | block | no-preempt | GAP | `864237047745` |
-| 943 | report_incumbent_site | block | no-preempt | GAP | `30d9ba28d382` |
-| 999 | report_outermost | block | - | GAP | `cda9d8bb1256` |
-| 1003 | report_outermost | block | - | GAP | `43e6b1070da0` |
-| 1089 | emit | block | - | GAP | `0d8bd2d1951c` |
-| 1097 | emit | block | - | GAP | `c9265f946d51` |
-| 1116 | emit | block | - | GAP | `7576b0573e10` |
-| 1136 | emit | block | - | GAP | `a8207ea9ce21` |
-| 1165 | emit | block | - | GAP | `901b61b2983a` |
+| 192 | note_acquire | block | volatile,ptr-ops | INV:F1 | `2aaca19a612a` |
+| 237 | note_acquire | block | - | INV:F1 | `b44859cd4a9c` |
+| 238 | note_acquire | block | - | INV:F1 | `66f7aca7b256` |
+| 284 | note_acquire | block | - | INV:F1 | `1d3b381215ab` |
+| 292 | note_acquire | block | - | INV:F1 | `d26802b0a445` |
+| 350 | report_acquire_divergent | block | ptr-ops,no-preempt | INV:F1 | `9bc12d887f74` |
+| 555 | note_release | block | ptr-ops,no-preempt | INV:F1 | `e21d3212d8e5` |
+| 666 | note_softirq_acquire | block | volatile,ptr-ops | INV:F1 | `044d6a0a7265` |
+| 735 | report_hardirq_origin | block | - | INV:F1 | `b03a0f072518` |
+| 806 | report_softirq_origin | block | - | INV:F1 | `baf9b3d46680` |
+| 810 | report_softirq_origin | block | no-preempt | INV:F1 | `630ea2f09a4f` |
+| 861 | check_user_return | block | no-preempt | INV:F1 | `252ae956bff3` |
+| 922 | report_parked_site | block | no-preempt | INV:F1 | `42d3411634c7` |
+| 938 | report_parked_site | block | no-preempt | INV:F1 | `79e827009f38` |
+| 947 | report_incumbent_site | block | no-preempt | INV:F1 | `ad5cdf7ab420` |
+| 1003 | report_outermost | block | - | INV:F1 | `2d3984f015e9` |
+| 1093 | emit | block | - | INV:F1 | `078a7ca52e60` |
 
 ### kernel/src/dfx/ledger.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 286 | dump | block | - | GAP | `fc06ace59d18` |
-| 321 | dump | block | - | GAP | `94868d4bcf34` |
+| 286 | dump | block | - | INV:F18 | `fc06ace59d18` |
+| 321 | dump | block | - | INV:F18 | `94868d4bcf34` |
 
 ### kernel/src/dfx/memwatch.rs (7)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 183 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `a2935caa2305` |
-| 215 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `ed91295095d6` |
-| 236 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `2a73c3604866` |
-| 705 | note_page_alloc | block | - | GAP | `94ee9c57daf4` |
-| 727 | note_page_free | block | - | GAP | `f2e55ac8eae3` |
-| 734 | note_page_free | block | - | GAP | `d877c2813990` |
-| 782 | kroot_pollution | block | - | GAP | `0df051e5ea1c` |
+| 183 | <module> | unsafe-fn | volatile,ptr-ops | INV:F3 | `a2935caa2305` |
+| 215 | <module> | unsafe-fn | volatile,ptr-ops | INV:F3 | `ed91295095d6` |
+| 236 | <module> | unsafe-fn | volatile,ptr-ops | INV:F3 | `2a73c3604866` |
+| 705 | note_page_alloc | block | - | INV:F3 | `94ee9c57daf4` |
+| 727 | note_page_free | block | - | INV:F3 | `f2e55ac8eae3` |
+| 734 | note_page_free | block | - | INV:F3 | `d877c2813990` |
+| 782 | kroot_pollution | block | - | INV:F3 | `0df051e5ea1c` |
 
 ### kernel/src/dfx/mmforensics.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 98 | note_ref | block | - | GAP | `24d76ba7f0ba` |
-| 329 | capture_frame | block | - | GAP | `6cd52914818d` |
+| 102 | note_ref | block | - | INV:F18 | `7bbb2543f666` |
+| 333 | capture_frame | block | - | INV:F18 | `a8439fc0eeb0` |
 
-### kernel/src/dfx/mmprof.rs (3)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 176 | bump_comm | block | - | GAP | `afeef71b9146` |
-| 277 | mmprof_dump_fn | block | - | GAP | `cd7888054258` |
-| 282 | mmprof_dump_fn | block | - | GAP | `04a102746908` |
-
-### kernel/src/dfx/mod.rs (3)
+### kernel/src/dfx/mod.rs (5)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 269 | register_debugfs_knobs | block | volatile | GAP | `4bbb3fb9c6ee` |
-| 280 | register_debugfs_knobs | block | asm | GAP | `3485406a19f0` |
-| 286 | register_debugfs_knobs | block | asm | GAP | `5297b5f9cf35` |
+| 274 | register_debugfs_knobs | block | volatile | INV:F10 | `ac018c8e05f0` |
+| 285 | register_debugfs_knobs | block | asm | INV:F10 | `cba692f8ea9b` |
+| 291 | register_debugfs_knobs | block | asm | INV:F10 | `a3f349b9ce4d` |
+| 384 | walk_read | block | - | INV:F10 | `2d31f580a951` |
+| 386 | walk_read | block | volatile,ptr-ops | INV:F10 | `59a024fc1988` |
 
-### kernel/src/dfx/oops.rs (4)
+### kernel/src/dfx/oops.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 116 | oops | block | - | GAP | `81252723c667` |
-| 195 | oops | block | - | GAP | `48f1e8feddfd` |
-| 201 | oops | block | raw-construct | GAP | `82dd0ff34748` |
-| 245 | oops | block | - | GAP | `1dd22b07dd6f` |
+| 116 | oops | block | - | INV:F18 | `81252723c667` |
 
 ### kernel/src/dfx/pathstash.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 76 | stash_file | block | - | GAP | `850415c8d77a` |
-| 106 | lookup_file | block | - | GAP | `b62c94f01438` |
+| 80 | stash_file | block | - | INV:F18 | `f918daf3770c` |
+| 110 | lookup_file | block | - | INV:F18 | `9bd87aa886d6` |
 
 ### kernel/src/dfx/pstore.rs (5)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 175 | early_scan | block | ptr-ops | GAP | `ab7b9d31eac4` |
-| 188 | early_scan | block | volatile,ptr-ops | GAP | `843380aba017` |
-| 227 | read_record | block | ptr-ops | GAP | `0522136544e0` |
-| 229 | read_record | block | raw-construct | GAP | `c58189780761` |
-| 300 | write_record | block | volatile,ptr-ops | GAP | `a2974e2902d0` |
+| 175 | early_scan | block | ptr-ops | INV:F4 | `ab7b9d31eac4` |
+| 188 | early_scan | block | volatile,ptr-ops | INV:F4 | `843380aba017` |
+| 227 | read_record | block | ptr-ops | INV:F4 | `0522136544e0` |
+| 229 | read_record | block | raw-construct | INV:F4 | `c58189780761` |
+| 300 | write_record | block | volatile,ptr-ops | INV:F4 | `a2974e2902d0` |
 
-### kernel/src/dfx/r83hunt.rs (21)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 108 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `bf8f96b7659c` |
-| 112 | <module> | unsafe-fn | volatile,ptr-ops | GAP | `c5f3541d1092` |
-| 140 | report | block | - | GAP | `6fc632ba9a01` |
-| 142 | report | block | - | GAP | `025d29a73d90` |
-| 151 | report | block | - | GAP | `8fdd412123ec` |
-| 179 | report | block | - | GAP | `dd9dc540ef35` |
-| 197 | text_range | block | ptr-ops | GAP | `ffb8e4a7462d` |
-| 215 | <module> | unsafe-fn | - | GAP | `0c825f891203` |
-| 284 | audit_tick | block | - | GAP | `87eb0998303d` |
-| 309 | watch_snap | block | - | GAP | `3f768e65902e` |
-| 338 | waitwatch_report | block | - | GAP | `f708b30823ef` |
-| 371 | waitwatch_report | block | - | GAP | `b19327dd4623` |
-| 378 | waitwatch_report | block | - | GAP | `5a80f7e7c34d` |
-| 416 | sched_tick_audit | block | - | GAP | `f267dda124e1` |
-| 439 | sched_tick_audit | block | - | GAP | `5a6e3f1911a0` |
-| 499 | magic_scan | block | volatile,ptr-ops | GAP | `43a1e1f483f9` |
-| 540 | magic_report | block | volatile,ptr-ops | GAP | `84d42f01eca4` |
-| 583 | r84_ksp_trap | block | ptr-ops | GAP | `1b92916875b2` |
-| 620 | word_in_cmdline | block | raw-construct,ptr-ops | GAP | `e3865175c666` |
-| 632 | stack_foreign_scan | block | - | GAP | `48aa9adff5a3` |
-| 647 | stack_foreign_scan | block | volatile,ptr-ops | GAP | `1b32714547de` |
-
-### kernel/src/dfx/reaper.rs (1)
+### kernel/src/dfx/r83hunt.rs (17)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 374 | zombie_scan | block | - | GAP | `b6f4675ee34d` |
-
-### kernel/src/dfx/sbi_debug.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 15 | sbi_putc | block | asm | GAP | `1fb78c9c10bb` |
-
-### kernel/src/dfx/schb.rs (6)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 322 | schbd_fn | block | - | GAP | `09f82e76db51` |
-| 327 | schbd_fn | block | - | GAP | `dcfe006c4f56` |
-| 332 | schbd_fn | block | - | GAP | `34dea007298d` |
-| 364 | schbd_fn | block | - | GAP | `b8f4b0264e45` |
-| 560 | wedge_census | block | - | GAP | `b4ffd2e255cb` |
-| 582 | wedge_census | block | - | GAP | `bbb909468fe2` |
+| 149 | report | block | - | INV:INV-FOR-2 | `f08635404cae` |
+| 151 | report | block | - | INV:INV-FOR-2 | `6aa593ae7569` |
+| 160 | report | block | - | INV:INV-FOR-2 | `b418dc1f38fa` |
+| 188 | report | block | - | INV:INV-FOR-2 | `2a7901a5dba2` |
+| 206 | text_range | block | ptr-ops | INV:INV-FOR-2 | `7e956842c3cc` |
+| 224 | <module> | unsafe-fn | - | INV:INV-FOR-2 | `f28015f9bb8b` |
+| 293 | audit_tick | block | - | INV:INV-FOR-2 | `7dc7238c7304` |
+| 318 | watch_snap | block | - | INV:INV-FOR-2 | `dfb8d28bc822` |
+| 347 | waitwatch_report | block | - | INV:INV-FOR-2 | `6276266a6a1e` |
+| 380 | waitwatch_report | block | - | INV:INV-FOR-2 | `c9f97af3ec82` |
+| 387 | waitwatch_report | block | - | INV:INV-FOR-2 | `c14fcf0555d8` |
+| 448 | sched_tick_audit | block | - | INV:F1 | `b6bcfd2b4f3d` |
+| 508 | magic_scan | block | volatile,ptr-ops | INV:F1 | `5bb49e82d60a` |
+| 549 | magic_report | block | volatile,ptr-ops | INV:F1 | `5c06418d7135` |
+| 629 | word_in_cmdline | block | raw-construct,ptr-ops | INV:F1 | `8c717db2ea8b` |
+| 641 | stack_foreign_scan | block | - | INV:F1 | `6574c25cdae4` |
+| 656 | stack_foreign_scan | block | volatile,ptr-ops | INV:F1 | `76cf572950e9` |
 
 ### kernel/src/dfx/scribble.rs (31)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 228 | audit_frames | block | volatile,ptr-ops | GAP | `b2c278550e87` |
-| 394 | task_plausible | block | - | GAP | `79d8bdd8ebfc` |
-| 441 | double_seed | block | - | GAP | `96d7dfc3eddb` |
-| 570 | putc | block | - | GAP | `36d59b7412e8` |
-| 576 | putc | block | - | GAP | `27fb75159d28` |
-| 626 | dump_qwords | block | volatile,ptr-ops | GAP | `cafbf383d7ff` |
-| 664 | rd | block | volatile,ptr-ops | GAP | `d6c4bbfb78e2` |
-| 747 | register | block | - | GAP | `82f9e55d12bc` |
-| 752 | register | block | - | GAP | `07957cdf8421` |
-| 838 | quiesce | block | - | GAP | `2d391f2f4f94` |
-| 844 | quiesce | block | volatile,ptr-ops | GAP | `a877c441bea5` |
-| 887 | verify | block | - | GAP | `d333c613702d` |
-| 900 | verify | block | - | GAP | `596a77e308cb` |
-| 925 | verify | block | - | GAP | `35710be669e5` |
-| 931 | verify | block | - | GAP | `1052f6b5af5d` |
-| 937 | verify | block | volatile,ptr-ops | GAP | `cf7f8aed5cfb` |
-| 981 | verify | block | volatile,ptr-ops | GAP | `3f9079706a47` |
-| 992 | verify | block | volatile,ptr-ops | GAP | `d66a1bdb865b` |
-| 1062 | verify | block | - | GAP | `3df9f40d6785` |
-| 1063 | verify | block | - | GAP | `04a7e5ab1926` |
-| 1069 | verify | block | - | GAP | `584c241e1727` |
-| 1073 | verify | block | volatile,ptr-ops | GAP | `6d58705fba15` |
-| 1135 | verify_gs | block | asm | GAP | `843c383ee5a4` |
-| 1189 | verify_consistency | block | - | GAP | `9d1d64131f08` |
-| 1252 | verify_consistency | block | - | GAP | `e4931916e224` |
-| 1269 | verify_consistency | block | - | GAP | `f750e7b860aa` |
-| 1326 | slot_divergence | block | - | GAP | `fbc3f3e46eb7` |
-| 1448 | <module> | unsafe-impl | - | GAP | `a7adaf5b3997` |
-| 1514 | crash_report | block | - | GAP | `96b88d798d12` |
-| 1587 | report | block | - | GAP | `db35e965656d` |
-| 1628 | report | block | - | GAP | `5d5ccae0369c` |
+| 228 | audit_frames | block | volatile,ptr-ops | INV:F1 | `b2c278550e87` |
+| 394 | task_plausible | block | - | INV:F1 | `79d8bdd8ebfc` |
+| 441 | double_seed | block | - | INV:F1 | `96d7dfc3eddb` |
+| 570 | putc | block | - | INV:F1 | `36d59b7412e8` |
+| 576 | putc | block | - | INV:F1 | `27fb75159d28` |
+| 626 | dump_qwords | block | volatile,ptr-ops | INV:F1 | `cafbf383d7ff` |
+| 664 | rd | block | volatile,ptr-ops | INV:F1 | `d6c4bbfb78e2` |
+| 747 | register | block | - | INV:F1 | `82f9e55d12bc` |
+| 752 | register | block | - | INV:F1 | `07957cdf8421` |
+| 838 | quiesce | block | - | INV:F1 | `2d391f2f4f94` |
+| 844 | quiesce | block | volatile,ptr-ops | INV:F1 | `a877c441bea5` |
+| 887 | verify | block | - | INV:F1 | `d333c613702d` |
+| 900 | verify | block | - | INV:F1 | `596a77e308cb` |
+| 925 | verify | block | - | INV:F1 | `35710be669e5` |
+| 931 | verify | block | - | INV:F1 | `1052f6b5af5d` |
+| 937 | verify | block | volatile,ptr-ops | INV:F1 | `cf7f8aed5cfb` |
+| 981 | verify | block | volatile,ptr-ops | INV:F1 | `3f9079706a47` |
+| 992 | verify | block | volatile,ptr-ops | INV:F1 | `d66a1bdb865b` |
+| 1062 | verify | block | - | INV:F1 | `3df9f40d6785` |
+| 1063 | verify | block | - | INV:F1 | `04a7e5ab1926` |
+| 1069 | verify | block | - | INV:F1 | `584c241e1727` |
+| 1073 | verify | block | volatile,ptr-ops | INV:F1 | `6d58705fba15` |
+| 1135 | verify_gs | block | asm | INV:F1 | `843c383ee5a4` |
+| 1189 | verify_consistency | block | - | INV:F1 | `9d1d64131f08` |
+| 1252 | verify_consistency | block | - | INV:F1 | `e4931916e224` |
+| 1269 | verify_consistency | block | - | INV:F1 | `f750e7b860aa` |
+| 1326 | slot_divergence | block | - | INV:F1 | `fbc3f3e46eb7` |
+| 1448 | <module> | unsafe-impl | - | INV:F1 | `a7adaf5b3997` |
+| 1514 | crash_report | block | - | INV:F1 | `96b88d798d12` |
+| 1587 | report | block | - | INV:F1 | `db35e965656d` |
+| 1628 | report | block | - | INV:F1 | `5d5ccae0369c` |
 
-### kernel/src/dfx/slowtask.rs (12)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 109 | tick | block | - | GAP | `8318831b9d00` |
-| 115 | <module> | unsafe-fn | ptr-ops,no-preempt | GAP | `78f5d05e691a` |
-| 146 | audit | block | - | GAP | `0d6747c23a10` |
-| 214 | audit | block | - | GAP | `10733148050b` |
-| 223 | audit | block | - | GAP | `71b5d7ab8e7e` |
-| 232 | audit | block | - | GAP | `2a4eadc2d0dd` |
-| 261 | audit | block | - | GAP | `0145d9ebebfe` |
-| 291 | audit | block | - | GAP | `28fbe3e13393` |
-| 369 | audit | block | - | GAP | `7b60b966d275` |
-| 404 | print_parked_chain | block | - | GAP | `6d4cf0a882aa` |
-| 410 | print_parked_chain | block | - | GAP | `a92811b91cfb` |
-| 446 | print_parked_chain | block | volatile | GAP | `8babb81ea471` |
-
-### kernel/src/dfx/softlockup.rs (5)
+### kernel/src/dfx/slowtask.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 173 | check | block | - | GAP | `1f5294be423e` |
-| 174 | check | block | - | GAP | `b827f470cc80` |
-| 207 | check | block | - | GAP | `64d80910a8be` |
-| 211 | check | block | - | GAP | `83596af3088d` |
-| 212 | check | block | no-preempt | GAP | `af015286ef85` |
+| 117 | tick | block | - | INV:F18 | `a5a6cc19a007` |
 
-### kernel/src/dfx/syscost.rs (20)
+### kernel/src/dfx/taskdump.rs (5)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 709 | open_cli_segment | block | ptr-ops | GAP | `1c5fa1c86c22` |
-| 820 | pr_slot | block | - | GAP | `a563a09b193d` |
-| 965 | recv_describe | block | ptr-ops | GAP | `dff9c6a39ad0` |
-| 966 | recv_describe | block | - | GAP | `5871c8471fd7` |
-| 990 | recv_census | block | - | GAP | `217be23101aa` |
-| 1046 | recv_census | block | ptr-ops | GAP | `0532c8250293` |
-| 1087 | note_read_fail | block | - | GAP | `61d089bec4eb` |
-| 1121 | note_read_fail | block | ptr-ops | GAP | `9058164f2bd5` |
-| 1124 | note_read_fail | block | - | GAP | `2c8d0f2b32ab` |
-| 1216 | note_errno | block | - | GAP | `e3e3e2dfd591` |
-| 1262 | note_read_data | block | - | GAP | `00bc84b9151e` |
-| 1305 | note_read_data | block | ptr-ops | GAP | `67d9b49eb170` |
-| 1308 | note_read_data | block | - | GAP | `0c542f91e712` |
-| 1369 | note_read_eof | block | - | GAP | `10adddd34b12` |
-| 1395 | note_read_eof | block | - | GAP | `52ea6d0d85a1` |
-| 1423 | note_read_eagain | block | - | GAP | `7e991df07c12` |
-| 1438 | note_read_eagain | block | - | GAP | `33bd94ea1c12` |
-| 1500 | flood_account | block | - | GAP | `53011d54541f` |
-| 1564 | exit | block | - | GAP | `2e13b5c48051` |
-| 1979 | dump | block | ptr-ops | GAP | `6d94ea2955ae` |
-
-### kernel/src/dfx/taskdump.rs (33)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 259 | dfx_task_read_u32 | block | volatile,ptr-ops,addr-arith | GAP | `370589220bc2` |
-| 305 | dfx_dump_user_stack | block | volatile,ptr-ops,addr-arith | GAP | `b7a4f6871da4` |
-| 316 | dfx_dump_user_stack | block | volatile,ptr-ops,addr-arith | GAP | `1a4b28baedb9` |
-| 353 | dfx_dump_user_stack | block | - | GAP | `c077d8b30c42` |
-| 367 | dfx_dump_user_stack | block | volatile,ptr-ops | GAP | `d2fe6958c7fb` |
-| 407 | <module> | unsafe-fn | - | GAP | `46dbf87ba47d` |
-| 411 | bt_frame | block | - | GAP | `41dc754188c8` |
-| 413 | bt_frame | block | - | GAP | `723974350c28` |
-| 415 | bt_frame | block | - | GAP | `3aad79e4e7af` |
-| 494 | dump_all_tasks | block | - | GAP | `2283d9974ff9` |
-| 538 | dump_all_tasks | block | no-preempt | GAP | `f27d0fcc1a06` |
-| 558 | dump_all_tasks | block | - | GAP | `f2c4ddce0c58` |
-| 560 | dump_all_tasks | block | - | GAP | `27db057a96af` |
-| 571 | dump_all_tasks | block | - | GAP | `14b07085c437` |
-| 589 | dump_all_tasks | block | volatile | GAP | `8e346030071c` |
-| 619 | dump_all_tasks | block | volatile,ptr-ops,no-preempt | GAP | `2420626b5d71` |
-| 749 | dump_all_tasks | block | - | GAP | `5717442d3970` |
-| 825 | dump_all_tasks | block | volatile | GAP | `2b0b89c4399e` |
-| 973 | frozen_ipi_probe | block | asm | GAP | `7572a477b11d` |
-| 994 | frozen_ipi_probe | block | - | GAP | `d781c2ee0fca` |
-| 1006 | frozen_ipi_probe | block | volatile,ptr-ops | GAP | `bf9f221aedd6` |
-| 1092 | dump_frozen_cpu_truth | block | - | GAP | `ec17d0af32ad` |
-| 1094 | dump_frozen_cpu_truth | block | - | GAP | `3cb59b23f94f` |
-| 1096 | dump_frozen_cpu_truth | block | no-preempt | GAP | `cceaa3be5bce` |
-| 1106 | dump_frozen_cpu_truth | block | volatile | GAP | `dc5f78385e4f` |
-| 1264 | parked_kstack_syms | block | volatile | GAP | `918148aff57c` |
-| 1605 | defer_emit_fn | block | - | GAP | `ad3cde72ea05` |
-| 1609 | defer_emit_fn | block | - | GAP | `aa515464ee23` |
-| 1693 | pid1spin_audit | block | - | GAP | `6290a6ef3b35` |
-| 1698 | pid1spin_audit | block | - | GAP | `c52eb66ab6a3` |
-| 1718 | pid1spin_audit | block | - | GAP | `fe28acbc5542` |
-| 1726 | pid1spin_audit | block | - | GAP | `5fb815c32b53` |
-| 1734 | pid1spin_audit | block | - | GAP | `89e85520b943` |
+| 461 | dump_all_tasks | block | - | INV:F18 | `932afd77c76a` |
+| 508 | dump_all_tasks | block | - | INV:F18 | `f542e5f7bac8` |
+| 960 | frozen_ipi_probe | block | asm | INV:F18 | `79f2098bdfff` |
+| 982 | frozen_ipi_probe | block | - | INV:F18 | `5fc8f6551cef` |
+| 1082 | dump_frozen_cpu_truth | block | - | INV:F18 | `1e17a7fb99c2` |
 
 ### kernel/src/dfx/treehunt.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 74 | tick | block | volatile,ptr-ops | GAP | `217f7c141f6e` |
-| 108 | tick | block | volatile,ptr-ops | GAP | `453614fc64f0` |
+| 78 | tick | block | volatile,ptr-ops | INV:F1 | `f3e9fa2cc1fe` |
+| 112 | tick | block | volatile,ptr-ops | INV:F1 | `ef6b774e2993` |
 
 ### kernel/src/dfx/wildwatch.rs (10)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 112 | arm | block | - | GAP | `1e32baf10e70` |
-| 170 | arm | block | volatile | GAP | `8d99de843cea` |
-| 188 | enable_write_protect | block | - | GAP | `c7c25df28b67` |
-| 206 | fill_canary | block | volatile | GAP | `16c102f472cd` |
-| 233 | verify | block | volatile | GAP | `8f3ddccef796` |
-| 259 | verify | block | volatile | GAP | `6367f0359794` |
-| 307 | table_virt | block | - | GAP | `433e07bca94a` |
-| 313 | table_virt | block | - | GAP | `b7e5240aea9a` |
-| 320 | resolve_phys | block | addr-arith | GAP | `a96134d4a3c6` |
-| 358 | <module> | unsafe-fn | addr-arith | GAP | `b4db798453ee` |
+| 112 | arm | block | - | INV:F1 | `1e32baf10e70` |
+| 170 | arm | block | volatile | INV:F1 | `8d99de843cea` |
+| 188 | enable_write_protect | block | - | INV:F1 | `c7c25df28b67` |
+| 206 | fill_canary | block | volatile | INV:F1 | `16c102f472cd` |
+| 233 | verify | block | volatile | INV:F1 | `8f3ddccef796` |
+| 259 | verify | block | volatile | INV:F1 | `6367f0359794` |
+| 307 | table_virt | block | - | INV:F1 | `433e07bca94a` |
+| 313 | table_virt | block | - | INV:F1 | `b7e5240aea9a` |
+| 320 | resolve_phys | block | addr-arith | INV:F1 | `a96134d4a3c6` |
+| 358 | <module> | unsafe-fn | addr-arith | INV:F1 | `b4db798453ee` |
 
-## <top>
+## drivers
 
-### kernel/src/cmdline.rs (32)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 79 | <module> | unsafe-fn | ptr-ops | GAP | `7a2291e893dd` |
-| 125 | parse_bootargs | block | - | GAP | `ba605fdde05c` |
-| 126 | parse_bootargs | block | - | GAP | `8871ee3c9f7a` |
-| 127 | parse_bootargs | block | - | GAP | `37b95c8c20e5` |
-| 128 | parse_bootargs | block | - | GAP | `09470070b314` |
-| 234 | <module> | unsafe-fn | ptr-ops | GAP | `1de68105755b` |
-| 267 | parse_memory_regions | block | - | GAP | `306140614e8f` |
-| 268 | parse_memory_regions | block | - | GAP | `8e1b044ae876` |
-| 269 | parse_memory_regions | block | - | GAP | `b68c3a30d9d4` |
-| 270 | parse_memory_regions | block | - | GAP | `4e228fe9d9b8` |
-| 402 | <module> | unsafe-fn | ptr-ops | GAP | `b825d30c8ea4` |
-| 407 | parse_cpu_isa_has_v | unsafe-fn | - | GAP | `0c0a3457fc2a` |
-| 415 | parse_cpu_isa_has_v | block | - | GAP | `8d5437fc11b6` |
-| 418 | parse_cpu_isa_has_v | block | - | GAP | `d172d68a3a62` |
-| 419 | parse_cpu_isa_has_v | block | - | GAP | `33c8c9e001f9` |
-| 420 | parse_cpu_isa_has_v | block | - | GAP | `58aa1d123639` |
-| 428 | parse_cpu_isa_has_v | block | - | GAP | `f8c1109f2698` |
-| 434 | parse_cpu_isa_has_v | block | - | GAP | `c9e86ce080d8` |
-| 435 | parse_cpu_isa_has_v | block | - | GAP | `273576804f8e` |
-| 439 | parse_cpu_isa_has_v | block | - | GAP | `0c51070b371e` |
-| 450 | parse_cpu_isa_has_v | block | - | GAP | `5369b6912df2` |
-| 451 | parse_cpu_isa_has_v | block | - | GAP | `e482401277cd` |
-| 458 | parse_cpu_isa_has_v | block | - | GAP | `38c7361eea71` |
-| 471 | parse_cpu_isa_has_v | block | - | GAP | `15b35264989c` |
-| 471 | parse_cpu_isa_has_v | block | - | GAP | `e86d39c7ccd8` |
-| 474 | parse_cpu_isa_has_v | block | - | GAP | `cf75b2bdfd57` |
-| 479 | parse_cpu_isa_has_v | block | - | GAP | `af03833db57f` |
-| 502 | <module> | unsafe-fn | - | GAP | `5b38f237a616` |
-| 512 | <module> | unsafe-fn | - | GAP | `815fab38a9bf` |
-| 523 | <module> | unsafe-fn | ptr-ops | GAP | `f94219c5896d` |
-| 651 | init | block | - | GAP | `81f23fd64474` |
-| 735 | get_cmdline | block | raw-construct | GAP | `821c9541afd9` |
-
-### kernel/src/console.rs (29)
+### kernel/src/drivers/ashmem.rs (3)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 155 | <module> | unsafe-impl | - | GAP | `fbaf440a08eb` |
-| 156 | <module> | unsafe-impl | - | GAP | `659acd69f42d` |
-| 178 | put | block | volatile | GAP | `6a2b1e3e704b` |
-| 196 | get | block | volatile | GAP | `a46029862493` |
-| 286 | putc | block | asm | GAP | `0798b685997e` |
-| 298 | putc | block | asm | GAP | `9466e6b901fe` |
-| 379 | putc | block | - | GAP | `bc0f88f351be` |
-| 414 | puts_batch | block | asm | GAP | `35eb399b5726` |
-| 433 | puts_batch | block | asm | GAP | `6290a2a0b94b` |
-| 496 | puts_batch | block | asm | GAP | `2cfcb6bdebf7` |
-| 541 | early_init | block | - | GAP | `e673ba28b298` |
-| 571 | early_init | block | - | GAP | `8e37093eb32c` |
-| 598 | init_irq | block | - | GAP | `3cf283bb91a0` |
-| 649 | uart4_irq_line | block | - | GAP | `bc18e895c2d1` |
-| 666 | init_irq | block | - | GAP | `18b979e2be23` |
-| 679 | <module> | unsafe-fn | asm | GAP | `c3a6669565ec` |
-| 689 | <module> | unsafe-fn | asm | GAP | `41019b061eea` |
-| 701 | <module> | unsafe-fn | - | GAP | `200df9734abf` |
-| 708 | read_reg | block | - | GAP | `33b0122f4993` |
-| 729 | uart_rx_debug_magic | block | - | GAP | `8439ed3681cb` |
-| 791 | uart_irq_handler | block | - | GAP | `64183fe17ba0` |
-| 1000 | uart_data_ready | block | asm | GAP | `e47fe2430c21` |
-| 1065 | getchar | block | - | GAP | `690115e12856` |
-| 1093 | getchar | block | - | GAP | `43c48705a6f4` |
-| 1116 | getchar | block | volatile,ptr-ops | GAP | `9af44ec71c2d` |
-| 1148 | uart_has_data | block | - | GAP | `4bffe1f9fd08` |
-| 1178 | pl011_rx_pending | block | volatile,ptr-ops | GAP | `17aeb40b6cec` |
-| 1192 | pl011_irq_handler | block | volatile,ptr-ops | GAP | `339088942459` |
-| 1219 | init_irq | block | volatile,ptr-ops | GAP | `4addb2858a45` |
+| 136 | drop | block | - | INV:INV-PAGEDESC-1 | `876758602c83` |
+| 335 | ashmem_file_read | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `15b71f3429a2` |
+| 745 | ashmem_mmap | block | - | INV:INV-FS-FILEPRIV-1 | `0928a4107a67` |
 
-### kernel/src/cov.rs (1)
+### kernel/src/drivers/blkdev/mod.rs (6)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 77 | capture_profile | block | - | GAP | `9ec0f2614cfb` |
+| 99 | <module> | unsafe-impl | - | INV:INV-BLKDEV-2 | `de46ad7c4e8f` |
+| 100 | <module> | unsafe-impl | - | INV:INV-BLKDEV-2 | `e9d73113b690` |
+| 154 | private | block | ptr-ops | INV:INV-BLKDEV-3 | `375e31543847` |
+| 242 | <module> | unsafe-impl | - | INV:INV-BLKDEV-1 | `bc7061885da9` |
+| 243 | <module> | unsafe-impl | - | INV:INV-BLKDEV-1 | `98318ea768a4` |
+| 286 | get_disk | block | ptr-ops | INV:INV-BLKDEV-1 | `f61d4fb5633c` |
 
-### kernel/src/init.rs (7)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 36 | init_task_storage_addr | block | - | GAP | `9797c931014d` |
-| 188 | create_and_start_init_process | block | - | GAP | `5273da69150a` |
-| 302 | load_and_setup_elf | block | - | GAP | `f98b6e9a5479` |
-| 379 | load_and_setup_elf | block | - | GAP | `4f61a30133d8` |
-| 392 | load_and_setup_elf | block | - | GAP | `9bfcd3259cc2` |
-| 420 | load_and_setup_elf | block | - | GAP | `a03a8777a330` |
-| 428 | load_and_setup_elf | block | ffi | GAP | `92625e6084ba` |
-
-### kernel/src/initrd.rs (2)
+### kernel/src/drivers/drm/mod.rs (9)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 102 | load | block | raw-construct,ptr-ops | GAP | `f7211708faa1` |
-| 116 | load | block | - | GAP | `e2d422e51b3f` |
+| 574 | <module> | unsafe-impl | - | INV:F9 | `9aa996fb8c9d` |
+| 575 | <module> | unsafe-impl | - | INV:F9 | `8199683a5be0` |
+| 587 | drop | block | - | INV:F9 | `c8daf0c758b7` |
+| 687 | prime_close | block | ptr-ops | INV:F9 | `9ca69eec4779` |
+| 784 | prime_file_gem | block | ptr-ops | INV:F9 | `1acb0574f19e` |
+| 826 | u32_slice_as_bytes | block | raw-construct,ptr-ops | INV:F9 | `8c2a5aae54cb` |
+| 1637 | create_dumb | block | - | INV:F9 | `7af129b274fc` |
+| 1828 | prime_fd_to_handle | block | volatile,ptr-ops | INV:F9 | `b1d2e1253468` |
+| 2035 | present_fb | block | volatile,ptr-ops | INV:F9 | `4b5f08bae1a1` |
 
-### kernel/src/list.rs (7)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 66 | <module> | unsafe-fn | - | GAP | `1be1693f4508` |
-| 85 | <module> | unsafe-fn | - | GAP | `8517d15f0a23` |
-| 101 | <module> | unsafe-fn | ptr-ops | GAP | `e0e263294fdf` |
-| 133 | <module> | unsafe-fn | ptr-ops | GAP | `34f4a469a979` |
-| 149 | <module> | unsafe-fn | - | GAP | `0b2f34b26a3c` |
-| 187 | <module> | unsafe-fn | - | GAP | `237336f34049` |
-| 211 | offset | block | - | GAP | `a60c8658c944` |
-
-### kernel/src/main.rs (15)
+### kernel/src/drivers/gpu/framebuffer.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 220 | alloc_error_handler | block | volatile,ptr-ops | GAP | `c5f6e4b9ca49` |
-| 284 | format_hex | block | raw-construct | GAP | `a837f8e8e480` |
-| 312 | rust_main_tail | block | - | GAP | `02e4e4cd87bf` |
-| 315 | rust_main_tail | block | - | GAP | `2d520e32482d` |
-| 461 | rust_main_tail | block | - | GAP | `fb2c40bde1ca` |
-| 468 | rust_main_tail | block | - | GAP | `4947905b578e` |
-| 1399 | x86_boot_memory_regions | block | - | GAP | `76c3989ba03b` |
-| 1408 | x86_boot_memory_regions | block | - | GAP | `1f4dba133cec` |
-| 1519 | rust_main | block | - | GAP | `8315bf224d33` |
-| 1540 | rust_main | block | - | GAP | `459548dc1df1` |
-| 1546 | rust_main | block | - | GAP | `383f98510fbb` |
-| 1572 | rust_main | block | - | GAP | `9659f6261fe7` |
-| 1589 | rust_main | block | volatile,ptr-ops | GAP | `7ebdf436957c` |
-| 1592 | rust_main | block | volatile,ptr-ops | GAP | `49404090abdd` |
-| 1774 | rust_main | block | asm | GAP | `03e21fbc1bfe` |
+| 54 | <module> | unsafe-impl | - | INV:INV-MMIO-1 | `a29f975f8084` |
+| 55 | <module> | unsafe-impl | - | INV:INV-MMIO-1 | `e63d51db7b74` |
 
-### kernel/src/printk.rs (17)
+### kernel/src/drivers/gpu/mod.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 111 | <module> | unsafe-impl | - | GAP | `7d9e01d58276` |
-| 130 | ring_rec | block | - | GAP | `49d3b72c6b32` |
-| 142 | ring_rec_mut | block | - | GAP | `7065f11b4033` |
-| 1152 | syslog_read_sequential | block | ptr-ops | GAP | `7878467efe17` |
-| 1242 | syslog_read_all | block | ptr-ops | GAP | `74412fec2ff6` |
-| 1321 | ring_tail | block | raw-construct | GAP | `f342d1a953da` |
-| 1567 | kmsg_file_read | block | - | GAP | `729f23c704a2` |
-| 1953 | kmsg_poll_sleep | block | - | GAP | `e6b4a9f961e4` |
-| 1968 | kmsg_poll_sleep | block | - | GAP | `95bf5c9aa473` |
-| 1973 | kmsg_poll_sleep | block | - | GAP | `ec96823fae80` |
-| 1979 | kmsg_poll_sleep | block | - | GAP | `72fc7576556d` |
-| 2140 | init_logger | block | - | GAP | `80b2d3721829` |
-| 2289 | resolve_file | block | - | GAP | `e83e7e0834a2` |
-| 2332 | klogd_fn | block | - | GAP | `d8c359c34652` |
-| 2337 | klogd_fn | block | - | GAP | `7fca45fd2670` |
-| 2346 | klogd_fn | block | - | GAP | `e159647051d0` |
-| 2394 | flush_once | block | - | GAP | `289016ab498e` |
+| 75 | flush_framebuffer | block | - | INV:INV-SLOT-1 | `e56408a352ba` |
+| 94 | with_gpu_device | block | - | INV:INV-SLOT-1 | `cb77452efe88` |
 
-### kernel/src/sbi.rs (2)
+### kernel/src/drivers/gpu/virtio_gpu.rs (10)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 62 | sbi_system_reset | block | asm | GAP | `cf8d6c7c915d` |
-| 98 | send_ipi | block | asm | GAP | `e7cf147a1188` |
+| 155 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `ccb4823a5471` |
+| 156 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `f95235795a77` |
+| 344 | init_framebuffer | block | - | INV:INV-MMIO-1 | `8810a6e08016` |
+| 736 | send_command | block | - | INV:F7 | `c50309618a15` |
+| 743 | send_command | block | ptr-ops | INV:F7 | `bfacf40e6290` |
+| 745 | send_command | block | ptr-ops | INV:INV-SENDSYNC-1 | `4e100c4036fa` |
+| 798 | send_command | block | asm | INV:INV-DMA-2 | `064095227c0d` |
+| 868 | send_command | block | ptr-ops | INV:INV-DMA-3 | `da59ccc52045` |
+| 889 | send_command | block | - | INV:INV-DMA-3 | `929c648bed69` |
+| 935 | drop | block | - | INV:INV-DMA-3 | `5ca9b19f1f21` |
 
-### kernel/src/signal.rs (56)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 151 | <module> | unsafe-extern | ffi | GAP | `0f0f13e6c203` |
-| 249 | <module> | unsafe-impl | - | GAP | `a42daf8bc2f5` |
-| 250 | <module> | unsafe-impl | - | GAP | `38e9362b554a` |
-| 972 | set_fpsimd | block | ptr-ops | GAP | `09dc5a3195f7` |
-| 996 | get_fpsimd | block | ptr-ops | GAP | `a86eb8a37047` |
-| 1007 | get_fpsimd | block | ptr-ops | GAP | `348aabcd4967` |
-| 1359 | do_signal | block | - | GAP | `3e7ec0d6175f` |
-| 1429 | do_signal | block | - | GAP | `7b6753ef4f13` |
-| 1435 | do_signal | block | - | GAP | `39b9dc4f881e` |
-| 1650 | <module> | unsafe-fn | ptr-ops | GAP | `0dbddc16bb69` |
-| 1693 | restart_syscall_no_handler | block | ptr-ops | GAP | `23b97f7b1a21` |
-| 1766 | <module> | unsafe-fn | - | GAP | `a577f257dd75` |
-| 1776 | setup_frame | block | - | GAP | `25d606bd8563` |
-| 1781 | setup_frame | block | - | GAP | `8fd94bda7b8b` |
-| 1786 | setup_frame | block | - | GAP | `b9ae18cc915e` |
-| 1803 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `e7b24956e38e` |
-| 2006 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `be6bdbf4bf40` |
-| 2214 | <module> | unsafe-fn | - | GAP | `02b20570a7d4` |
-| 2222 | restore_sigcontext | block | - | GAP | `be5a5b120d43` |
-| 2227 | restore_sigcontext | block | - | GAP | `6650bd27a2ee` |
-| 2235 | restore_sigcontext | block | - | GAP | `1f4ea803165a` |
-| 2248 | <module> | unsafe-fn | ptr-ops | GAP | `397e1ab1bc87` |
-| 2262 | restore_sigcontext_aarch64 | block | - | GAP | `d0c1556bb056` |
-| 2263 | restore_sigcontext_aarch64 | block | ptr-ops | GAP | `13f2605dbfbf` |
-| 2361 | <module> | unsafe-fn | ptr-ops | GAP | `01cc56131bab` |
-| 2376 | restore_sigcontext_riscv64 | block | - | GAP | `80794dbf6a52` |
-| 2377 | restore_sigcontext_riscv64 | block | ptr-ops | GAP | `66ba4b679b97` |
-| 2472 | <module> | unsafe-fn | ptr-ops,layout-meta | GAP | `110b6c485283` |
-| 2730 | <module> | unsafe-fn | ptr-ops | GAP | `dd773774bd5b` |
-| 2741 | restore_sigcontext_x86_64 | block | - | GAP | `d3201c71eead` |
-| 2742 | restore_sigcontext_x86_64 | block | ptr-ops | GAP | `0ad8d5f1292d` |
-| 2825 | handle_default_signal | block | ptr-ops | GAP | `11a5221d4f71` |
-| 2871 | handle_default_signal | block | ptr-ops | GAP | `6365ac1ddf6f` |
-| 2964 | send_signal_from_user | block | - | GAP | `f9ae1d493e12` |
-| 3004 | abort_reason_dump | block | - | GAP | `d0efdfc134e2` |
-| 3028 | abort_reason_dump | block | - | GAP | `ffa175441913` |
-| 3061 | abort_reason_dump | block | - | GAP | `2e20e8d2a6cd` |
-| 3082 | abort_reason_dump | block | ptr-ops | GAP | `2d88b1850971` |
-| 3137 | send_signal_from_user_tkill | block | - | GAP | `1e593ae6d5c2` |
-| 3182 | send_signal_from_user_tkill | block | - | GAP | `22ae52d8a534` |
-| 3192 | send_signal_from_user_tkill | block | - | GAP | `ea3b831a37e3` |
-| 3235 | force_unblock_current | block | - | GAP | `4c1e1335a30b` |
-| 3284 | send_signal_g | block | - | GAP | `924bb6bd3574` |
-| 3312 | send_signal_g | block | - | GAP | `8e3183889372` |
-| 3331 | <module> | unsafe-fn | - | GAP | `f8d2cdf37805` |
-| 3355 | <module> | unsafe-fn | - | GAP | `ea393972bf0f` |
-| 3468 | send_signal_locked_info | block | - | GAP | `7556ad731d12` |
-| 3761 | send_signal_with_info | block | - | GAP | `5e3d0bd07c90` |
-| 3794 | send_signal_with_info_g | block | - | GAP | `65575e23f54c` |
-| 3813 | send_signal_to_pgid | block | - | GAP | `5ef7dddaf1dc` |
-| 3841 | <module> | unsafe-fn | - | GAP | `7d25ed0a3bfa` |
-| 3854 | park_stopped_task | block | - | GAP | `bb118957a95b` |
-| 3902 | check_and_deliver_signals | block | - | GAP | `70f5a772e8b4` |
-| 3966 | fatal_signal_pending | block | - | GAP | `d63979c434ce` |
-| 3995 | signal_pending | block | - | GAP | `3cc212d5ed43` |
-| 4044 | signal_wake_up_state | block | - | GAP | `b156ada19b3a` |
-
-### kernel/src/timer.rs (16)
+### kernel/src/drivers/input/evdev.rs (6)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 112 | new | block | - | GAP | `fdfe789bbd7c` |
-| 129 | refresh_id | block | - | GAP | `725d4ace40d9` |
-| 142 | drop | block | - | GAP | `f9e5963e23a1` |
-| 690 | timer_softirq_handler | block | ptr-ops | GAP | `8096a038ccb9` |
-| 727 | timer_softirq_handler | block | - | GAP | `def452456f7b` |
-| 751 | timer_softirq_handler | block | volatile,ptr-ops | GAP | `136856235a48` |
-| 766 | timer_softirq_handler | block | - | GAP | `9d99c5e41f6a` |
-| 792 | timer_softirq_handler | block | - | GAP | `418e8212187a` |
-| 952 | timer_softirq_handler | block | ptr-ops | GAP | `e6fbd3913ff9` |
-| 1038 | expire_hres_inline | block | ptr-ops | GAP | `c3128f0a1923` |
-| 1072 | run_wheel_sweep | block | - | GAP | `70424a7a907c` |
-| 1095 | run_wheel_sweep | block | - | GAP | `feffd7ce43bf` |
-| 1244 | deliver_fired | block | no-preempt | GAP | `13376f86424c` |
-| 1377 | deliver_fired | block | - | GAP | `db9f6a6a929a` |
-| 1398 | deliver_fired | block | - | GAP | `e38d6ca2e297` |
-| 1783 | ww_heartbeat | block | volatile,ptr-ops | GAP | `89ad388b1e9d` |
+| 591 | device_of_file | block | ptr-ops | INV:INV-SREF-1 | `5cc3bbccd741` |
+| 671 | node_of_file | block | ptr-ops | INV:INV-SREF-1 | `6e74b52dceef` |
+| 845 | evdev_file_close | block | ptr-ops | INV:INV-CHARDEV-PRIV-1 | `235d3412a83d` |
+| 861 | evdev_file_close | block | ptr-ops | INV:INV-CHARDEV-PRIV-1 | `5b58552d4585` |
+| 947 | evdev_poll_wait | block | - | INV:INV-KTASK-1 | `df1c1f7fcad8` |
+| 992 | evdev_poll_unwait | block | - | INV:INV-KTASK-1 | `984f71a920f4` |
+
+### kernel/src/drivers/input/mod.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 242 | init_virtio_input | block | - | INV:INV-MMIO-1 | `5a335e598ae7` |
+
+### kernel/src/drivers/input/virtio_input.rs (5)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 113 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `3decc3e88fa9` |
+| 114 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `5b48dea86940` |
+| 191 | init_virtio | block | - | INV:INV-MMIO-2 | `d25183514f4e` |
+| 388 | read_event | block | volatile | INV:INV-DMA-3 | `aec2ef78f73f` |
+| 542 | drop | block | ptr-ops | INV:INV-MMIO-1 | `7551c41964ed` |
+
+### kernel/src/drivers/intc/apic.rs (14)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 139 | reg_read | block | - | INV:F5 | `538026adb462` |
+| 149 | reg_read | block | volatile,ptr-ops | INV:F5 | `32d8431bd7b8` |
+| 158 | reg_write | block | - | INV:F5 | `ba5ac813b931` |
+| 164 | reg_write | block | volatile,ptr-ops | INV:F5 | `b6f4e8d4cb2c` |
+| 311 | kvm_pv_send_ipi | unsafe-fn | asm | GAP | `20aeba742eeb` |
+| 341 | kvm_pv_send_ipi | block | - | GAP | `a854d1f2b579` |
+| 367 | send_icr | block | - | GAP | `15535c843f51` |
+| 568 | tick_arm_ra | block | asm | GAP | `b398e9fd437e` |
+| 1019 | ensure_phys_mapped | block | - | INV:INV-MMIO-1 | `33820070f2be` |
+| 1297 | this_lapic_id_raw | block | - | INV:INV-MMIO-1 | `35e10cfdfb8b` |
+| 1339 | init_x2apic_or_mmio | block | - | INV:INV-MMIO-1 | `c24a42553b21` |
+| 1353 | init_x2apic_or_mmio | block | - | INV:INV-MMIO-1 | `24edfbae4184` |
+| 1357 | init_x2apic_or_mmio | block | - | INV:INV-MMIO-1 | `6b41af0f6161` |
+| 1422 | init_secondary | block | - | INV:INV-MMIO-1 | `b3a111bc9c2a` |
+
+### kernel/src/drivers/intc/clint.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 102 | read_time | block | asm | INV:F5 | `3f3aa68ff8d5` |
+| 125 | set_timecmp | block | - | INV:F5 | `def15a67cc1b` |
+
+### kernel/src/drivers/intc/gicv3.rs (4)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 204 | iar1_read | block | asm | INV:INV-MMIO-1 | `93755d6e5490` |
+| 213 | eoir1_write | block | asm | INV:INV-MMIO-1 | `448aced3a72b` |
+| 233 | send_sgi | block | asm | INV:INV-MMIO-1 | `f185f5665f1e` |
+| 397 | enable_cpu_interface | block | asm | INV:INV-MMIO-1 | `4be7b2d725c6` |
+
+### kernel/src/drivers/loop_dev.rs (4)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 481 | loop_devno_of | block | ptr-ops | INV:INV-BLKDEV-2 | `0c0f76e6b19f` |
+| 515 | loop_file_read | block | ptr-ops | INV:INV-BLKDEV-2 | `94570756bf03` |
+| 559 | loop_file_write | block | ptr-ops | INV:INV-BLKDEV-2 | `40ca8127344d` |
+| 723 | loop_file_ioctl | block | ptr-ops | INV:INV-CHARDEV-PRIV-1 | `eae02b89620f` |
+
+### kernel/src/drivers/net/space.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 106 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `b67ca19bcc16` |
+| 111 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `e219d7d25c88` |
+
+### kernel/src/drivers/net/virtio_net.rs (5)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 74 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `cabe3f9d046d` |
+| 566 | poll | block | raw-construct,ptr-ops | INV:INV-KPTR-3 | `cdc9f2f1551a` |
+| 634 | dealloc_rx_buffer | block | ptr-ops | INV:INV-KPTR-3 | `5c401e81c649` |
+| 666 | refill_rx_buffers | block | ptr-ops | INV:INV-KPTR-3 | `cce1f530299d` |
+| 678 | refill_rx_buffers | block | - | INV:INV-KPTR-3 | `f569f7b80895` |
+
+### kernel/src/drivers/rtc.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 63 | read_reg | block | volatile,ptr-ops | INV:INV-MMIO-1 | `ed0de4fe0c0f` |
+
+### kernel/src/drivers/timer/aarch64.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 155 | set_timer | block | asm | INV:F5 | `cf40213800dd` |
+
+### kernel/src/drivers/timer/riscv64.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 167 | set_timer_stimecmp | block | asm | INV:F5 | `479a33946831` |
+
+### kernel/src/drivers/timer/x86_64.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 451 | init | block | - | INV:F5 | `c2b1c873d3f8` |
+
+### kernel/src/drivers/virtio/mod.rs (24)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 87 | <module> | unsafe-impl | - | INV:F7 | `540ed6a77ac0` |
+| 90 | <module> | unsafe-impl | - | INV:F7 | `545dbafa5e2e` |
+| 1059 | <module> | block | - | INV:INV-BLKDEV-2 | `8849aec9b952` |
+| 1095 | io_buf_alloc | block | ptr-ops | INV:INV-BLKDEV-2 | `4f07bae168bb` |
+| 1101 | io_buf_alloc | block | - | INV:INV-BLKDEV-2 | `a7d659d3f40b` |
+| 1116 | io_buf_free | block | ptr-ops | INV:INV-BLKDEV-2 | `1aeb39a8aa55` |
+| 1123 | io_buf_free | block | - | INV:INV-BLKDEV-2 | `6af93a36aaa3` |
+| 1138 | io_buf_init | block | ptr-ops | INV:INV-SAFECALL-1 | `db991fdf9cd9` |
+| 1164 | io_buf_release | block | - | INV:INV-SAFECALL-1 | `d0b48e59d499` |
+| 1177 | begin_delivery | block | - | INV:INV-SAFECALL-1 | `c384fc22426e` |
+| 1186 | deliver_completion | block | - | INV:INV-SAFECALL-1 | `3bcf28da2a3f` |
+| 1268 | pci_blk_acquire_site | block | asm | INV:INV-SAFECALL-1 | `320275229445` |
+| 1274 | pci_blk_acquire_site | block | asm | INV:INV-SAFECALL-1 | `3b11c212ca51` |
+| 1290 | wedge_put | block | - | INV:INV-SAFECALL-1 | `9904b1438d70` |
+| 1643 | <module> | unsafe-impl | - | INV:INV-SLOT-3 | `8bea30df5a3b` |
+| 2003 | pci_pending_slot_reservable_len | block | - | INV:F7 | `c86d43710186` |
+| 2043 | pci_publish_sync_chain | block | - | INV:F7 | `b178027cd4fc` |
+| 2090 | pci_flag_sync_tombstone_timed_out | block | - | INV:F7 | `517aa16a2c87` |
+| 2152 | abandon_pending_completion | block | - | INV:F7 | `e4471d444beb` |
+| 2244 | abandon_pending_completion | block | - | INV:F7 | `312b559bc67c` |
+| 2494 | pci_submit_data_async_sg | block | - | INV:INV-BLKDEV-2 | `5f99a1eaec6a` |
+| 3107 | pci_process_async_completions_slot | block | - | INV:F7 | `ebd3cc1dcf68` |
+| 3142 | pci_process_async_completions_slot | block | - | INV:F7 | `e36f33575429` |
+| 3714 | get_pci_gen_disk_at | block | - | INV:INV-BLKDEV-2 | `19c15859c8af` |
+
+### kernel/src/drivers/virtio/queue.rs (12)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 144 | <module> | unsafe-impl | - | INV:INV-DMA-1 | `a4ea6ae6fa18` |
+| 145 | <module> | unsafe-impl | - | INV:INV-SAFECALL-1 | `16a3424a6e97` |
+| 163 | used_ring_idx | block | volatile,ptr-ops | INV:INV-DMA-3 | `9566bd6c378f` |
+| 176 | used_ring_elem_id | block | volatile,ptr-ops | INV:INV-DMA-3 | `2b3511bcc5c7` |
+| 198 | resp_status_byte | block | volatile | INV:INV-DMA-3 | `850c3bcf2153` |
+| 405 | notify | block | asm | INV:INV-DMA-3 | `80e82be09615` |
+| 421 | notify | block | asm | INV:INV-DMA-3 | `3b7d7e6addf9` |
+| 427 | notify | block | volatile,ptr-ops | INV:INV-DMA-3 | `1ccc089fd8e5` |
+| 451 | notify | block | asm | INV:INV-DMA-3 | `0f6e1fa9ee7e` |
+| 458 | notify | block | asm | INV:INV-DMA-3 | `4e4bb59ac24c` |
+| 1443 | desc_mut | block | - | INV:INV-DMA-2 | `221a74cc17f8` |
+| 1456 | avail_header_mut | block | - | INV:INV-DMA-2 | `4b1e607d0789` |
+
+## sched
+
+### kernel/src/sched/cgroup.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 314 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `51b5083c3c46` |
+| 316 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `33bccb345f52` |
+
+### kernel/src/sched/edges.rs (83)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 53 | idle_task_ptr | block | - | INV:INV-SCE-4 | `c83c88e2d6ea` |
+| 62 | idle_task_storage_base | block | - | INV:INV-SCE-4 | `a50ea5c53c87` |
+| 92 | task_mut | block | - | INV:INV-SCE-1 | `9afb2cd9dec1` |
+| 108 | task_shared | block | - | INV:INV-SCE-2 | `2ad3bb3da641` |
+| 151 | grq_stage | block | - | INV:INV-SCE-3 | `fa3b76f68ad4` |
+| 169 | grq_ref | block | - | INV:INV-SCE-3 | `22078b8a52a4` |
+| 182 | grq_mut | block | - | INV:INV-SCE-3 | `ec40cba843be` |
+| 194 | task_poison_pair_volatile | block | volatile,ptr-ops | INV:INV-TL-2 | `53337919fcf7` |
+| 215 | task_pid_volatile | block | volatile,ptr-ops | INV:INV-SCE-2 | `716941c1718c` |
+| 232 | task_ownership_qword | block | volatile,ptr-ops | INV:INV-SCE-2 | `34e0aee0808e` |
+| 253 | current_trap_ip | block | - | INV:INV-SCE-11 | `e61015c78016` |
+| 270 | current_task_mut | block | - | INV:INV-SCE-11 | `c474a3d3d5fb` |
+| 293 | arch_context_switch | block | - | INV:INV-SCE-5 | `bfacedd15cc8` |
+| 303 | task_borrow | block | - | INV:INV-SCE-2 | `d4fdf087843c` |
+| 318 | cgroup_node_ref | block | - | INV:INV-SCE-9 | `e9e785e2a26d` |
+| 333 | pt_regs_at_top | block | ptr-ops | INV:INV-SCE-9 | `66e170d06e0d` |
+| 350 | list_next | block | - | INV:INV-SCE-7 | `d3360bc41dc5` |
+| 359 | task_of_rt_list | block | ptr-ops | INV:INV-SCE-7 | `0c91a49f4c3e` |
+| 368 | rt_list_add | block | - | INV:INV-SCE-7 | `44f540d4d6c5` |
+| 376 | rt_list_add_tail | block | - | INV:INV-SCE-7 | `b66a69428379` |
+| 384 | rt_list_del | block | - | INV:INV-SCE-7 | `89f215d2fce9` |
+| 394 | rt_list_linked | block | ptr-ops | INV:INV-SCE-7 | `fb4031236b3b` |
+| 490 | linked_at | block | - | INV:INV-SCE-6 | `e4e9ec7e9942` |
+| 501 | detach_at | block | - | INV:INV-SCE-6 | `57726a425c44` |
+| 534 | rb_nil | block | - | INV:INV-SCE-6 | `43caafc90b28` |
+| 544 | node_of_task | block | ptr-ops | INV:INV-SCE-6 | `9b669a4be7f2` |
+| 552 | task_of_node | block | ptr-ops | INV:INV-SCE-6 | `dc3cee3a450e` |
+| 561 | node_key | block | ptr-ops | INV:INV-SCE-6 | `efc5c492fc46` |
+| 562 | node_key | block | - | INV:INV-SCE-6 | `cb79002f0c06` |
+| 612 | subtree_min | block | - | INV:INV-SCE-6 | `84a96516a0e8` |
+| 627 | next | block | - | INV:INV-SCE-6 | `f757fcd3a72e` |
+| 629 | next | block | - | INV:INV-SCE-6 | `9984a2250039` |
+| 632 | next | block | - | INV:INV-SCE-6 | `c9fc59a93daa` |
+| 633 | next | block | - | INV:INV-SCE-6 | `01e061563911` |
+| 635 | next | block | - | INV:INV-SCE-6 | `8ececdee041c` |
+| 647 | rotate_left | block | - | INV:INV-SCE-6 | `82c2ace21f0d` |
+| 648 | rotate_left | block | - | INV:INV-SCE-6 | `7554b6c70ba1` |
+| 649 | rotate_left | block | - | INV:INV-SCE-6 | `401b2eefc768` |
+| 650 | rotate_left | block | - | INV:INV-SCE-6 | `fd8970e57b51` |
+| 652 | rotate_left | block | - | INV:INV-SCE-6 | `0c6cd1a92f1c` |
+| 653 | rotate_left | block | - | INV:INV-SCE-6 | `ff5e94d3441a` |
+| 656 | rotate_left | block | - | INV:INV-SCE-6 | `37cb4f19cd34` |
+| 657 | rotate_left | block | - | INV:INV-SCE-6 | `65ef7112fb14` |
+| 659 | rotate_left | block | - | INV:INV-SCE-6 | `149d6e28bea1` |
+| 661 | rotate_left | block | - | INV:INV-SCE-6 | `00dd42ab53d7` |
+| 662 | rotate_left | block | - | INV:INV-SCE-6 | `895d9fdba34b` |
+| 668 | rotate_right | block | - | INV:INV-SCE-6 | `3d46047def04` |
+| 669 | rotate_right | block | - | INV:INV-SCE-6 | `5ffd9655bacc` |
+| 670 | rotate_right | block | - | INV:INV-SCE-6 | `0b4ef04031a1` |
+| 671 | rotate_right | block | - | INV:INV-SCE-6 | `9c9d8b2c5b94` |
+| 673 | rotate_right | block | - | INV:INV-SCE-6 | `2b089cb8773a` |
+| 674 | rotate_right | block | - | INV:INV-SCE-6 | `8e5826bf7b73` |
+| 677 | rotate_right | block | - | INV:INV-SCE-6 | `799da19ff939` |
+| 678 | rotate_right | block | - | INV:INV-SCE-6 | `31e0d7dd04ae` |
+| 680 | rotate_right | block | - | INV:INV-SCE-6 | `f4228001dae5` |
+| 682 | rotate_right | block | - | INV:INV-SCE-6 | `482e8323ddfd` |
+| 683 | rotate_right | block | - | INV:INV-SCE-6 | `052e6b469e4a` |
+| 696 | insert | block | - | INV:INV-SCE-6 | `4764fd3ae5b8` |
+| 703 | insert | block | - | INV:INV-SCE-6 | `d443a598f7c2` |
+| 704 | insert | block | - | INV:INV-SCE-6 | `3fcb506d8e3a` |
+| 706 | insert | block | - | INV:INV-SCE-6 | `80acceda5dfe` |
+| 716 | insert | block | - | INV:INV-SCE-6 | `b59646c9f0bc` |
+| 717 | insert | block | - | INV:INV-SCE-6 | `0c98cd60e6ae` |
+| 719 | insert | block | - | INV:INV-SCE-6 | `093c92961bce` |
+| 722 | insert | block | - | INV:INV-SCE-6 | `47d19b64d553` |
+| 723 | insert | block | - | INV:INV-SCE-6 | `733cf220359b` |
+| 724 | insert | block | - | INV:INV-SCE-6 | `a12e360a1b47` |
+| 726 | insert | block | - | INV:INV-SCE-6 | `76db0dff0b3a` |
+| 728 | insert | block | - | INV:INV-SCE-6 | `4a86727fe09e` |
+| 729 | insert | block | - | INV:INV-SCE-6 | `0c6c3571309b` |
+| 741 | insert_fixup | block | - | INV:INV-SCE-6 | `19ca400c23ab` |
+| 789 | erase | block | - | INV:INV-SCE-6 | `53847968e854` |
+| 792 | erase | block | - | INV:INV-SCE-6 | `ce0e414b4117` |
+| 807 | erase | block | - | INV:INV-SCE-1 | `87653ffb0b8f` |
+| 917 | kid | block | - | INV:INV-SCE-1 | `45043397e3fb` |
+| 924 | erase_fixup | block | - | INV:INV-SCE-1 | `9215db60508a` |
+| 1031 | grq_ptr_shared | block | - | INV:INV-SCE-3 | `bdfc279870f1` |
+| 1039 | grq_ptr_mut | block | ptr-ops | INV:INV-SCE-3 | `e05ca48eb50e` |
+| 1059 | per_cpu_shared | block | - | INV:INV-SCE-10 | `eab8b8269849` |
+| 1069 | per_cpu_mut | block | - | INV:INV-SCE-10 | `9ef5c3476852` |
+| 1086 | secondary_idle_publish | block | - | INV:INV-SCE-4 | `52c0cfa3a0d7` |
+| 1093 | secondary_idle_table_base | block | - | INV:INV-SCE-4 | `95988dda1a9c` |
+| 1099 | secondary_idle_task | block | - | INV:INV-SCE-4 | `51ae407563d7` |
+
+### kernel/src/sched/fair.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 3231 | <module> | unsafe-impl | - | INV:INV-SCE-6 | `2a410d9d924c` |
+| 3232 | <module> | unsafe-impl | - | INV:INV-SCE-6 | `21af558e2b05` |
+
+### kernel/src/sched/reapdrain.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 114 | <module> | unsafe-impl | - | INV:INV-TL-1 | `bc5fcaf2857e` |
+| 147 | task | block | - | INV:INV-SCE-2 | `613f1c542f50` |
+
+### kernel/src/sched/rt.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 649 | <module> | unsafe-impl | - | INV:INV-SCE-1 | `828a6d4903f6` |
+| 650 | <module> | unsafe-impl | - | INV:INV-SCE-1 | `0030893faa67` |
+
+### kernel/src/sched/sched.rs (15)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 92 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `e6dd4f64b434` |
+| 870 | grq_current_fp | block | asm | INV:INV-SCE-3 | `6b03a27aa0d1` |
+| 875 | grq_current_fp | block | asm | INV:INV-SCE-3 | `1252ff9dd71b` |
+| 880 | grq_current_fp | block | asm | INV:INV-SCE-3 | `67198bf76c96` |
+| 2794 | clear_trap_scratch | block | asm | INV:INV-SCE-10 | `fe384533c354` |
+| 2827 | init | block | - | INV:INV-SCE-4 | `26fb9240ce7c` |
+| 2982 | alloc_task_slot | block | ptr-ops | INV:INV-TL-1 | `542b2668ed38` |
+| 2992 | alloc_task_slot | block | ptr-ops | INV:INV-TL-1 | `53dde0caafe3` |
+| 2999 | alloc_task_slot | block | - | INV:INV-TL-1 | `4f083827414f` |
+| 3411 | free_task_slot | block | - | INV:INV-TL-2 | `e8b25c5aac18` |
+| 3424 | free_task_slot | block | volatile,ptr-ops | INV:INV-TL-2 | `498f9909193f` |
+| 10041 | scheduler_tick | block | volatile,ptr-ops | GAP | `af7100dee78c` |
+| 12479 | idle_guard_sp | block | asm | GAP | `e4eeb78ecd8d` |
+| 12486 | idle_guard_sp | block | asm | GAP | `1e9878a2d0e0` |
+| 12493 | idle_guard_sp | block | asm | GAP | `18f3852029a9` |
+
+### kernel/src/sched/side_edges.rs (5)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 19 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `554f094f895c` |
+| 21 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `97eb38a1a9b4` |
+| 39 | evring_slot_mut | block | - | INV:INV-SCHED-EVRING-1 | `d69da70f77a6` |
+| 54 | evring_slot_ref | block | - | INV:INV-SCHED-EVRING-1 | `af1821333b3f` |
+| 60 | <module> | unsafe-impl | - | INV:INV-SCHED-EVRING-1 | `780af0b958e7` |
+
+## sync
+
+### kernel/src/sync/edges.rs (11)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 49 | read_bytes_via_task | block | - | INV:INV-SY-1 | `c79328b60e86` |
+| 63 | read_bytes_via_task | block | volatile,ptr-ops | INV:INV-SY-1 | `4c578fcad135` |
+| 96 | read_u32_via_task | block | - | INV:INV-SY-1 | `d701c1527edc` |
+| 102 | read_u32_via_task | block | volatile,ptr-ops | INV:INV-SY-1 | `817621c6ceb5` |
+| 115 | word_read | block | ptr-ops | INV:INV-SY-3 | `844def2b9e45` |
+| 125 | word_cas | block | ptr-ops | INV:INV-SY-3 | `045b291641a7` |
+| 135 | pt_walk | block | - | INV:INV-SY-1 | `f907cd9932e3` |
+| 145 | read_volatile_u64 | block | volatile,ptr-ops | INV:INV-SY-1 | `1669803819c6` |
+| 152 | read_volatile_u32 | block | volatile,ptr-ops | INV:INV-SY-1 | `3485ca29d839` |
+| 161 | copy_from_user_bytes | block | ptr-ops | INV:INV-SY-3 | `bece1bbf3315` |
+| 168 | word_write | block | ptr-ops | INV:INV-SY-3 | `8473a937c0a6` |
+
+### kernel/src/sync/futex.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 650 | <module> | unsafe-impl | - | INV:INV-SCE-2 | `99d70416781b` |
+| 651 | <module> | unsafe-impl | - | INV:INV-SCE-2 | `78d463ab537d` |
+
+### kernel/src/sync/futex_pi.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 184 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `8227750a892e` |
+| 185 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `c0fe2ea3ac83` |
+
+### kernel/src/sync/lockkey.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 132 | <module> | unsafe-impl | - | INV:INV-LOCK-6 | `ea23d00f7ead` |
+| 244 | <module> | unsafe-impl | - | INV:INV-LOCK-6 | `2cd6304dbf95` |
+| 334 | drop | block | - | INV:INV-LOCK-6 | `1e3c1e7f195a` |
+
+### kernel/src/sync/mutex.rs (4)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 84 | locked_owner_alive_wait | block | - | INV:INV-LOCK-6 | `21cacfa8ea97` |
+| 319 | optimistic_probe | block | - | INV:INV-LOCK-6 | `e84bbeffe5dc` |
+| 840 | release | block | ptr-ops | INV:INV-LOCK-6 | `ef93d6f0ec34` |
+| 922 | release_if_owner | block | ptr-ops | INV:INV-LOCK-6 | `bbd1ac7c4da8` |
+
+### kernel/src/sync/percpu.rs (12)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 111 | <module> | unsafe-impl | - | INV:INV-PERCPU-1 | `2276f607632a` |
+| 147 | with | block | - | INV:INV-PERCPU-1 | `fc77f03a26da` |
+| 148 | with | block | - | INV:INV-PERCPU-1 | `6503e3e853cd` |
+| 154 | with | block | - | INV:INV-PERCPU-1 | `b8e97c1b12ce` |
+| 165 | with | block | - | INV:INV-PERCPU-1 | `2f37e160a7c2` |
+| 167 | with | block | - | INV:INV-PERCPU-1 | `7c2f162201bc` |
+| 217 | with_preempt | block | - | INV:INV-PERCPU-1 | `167b31958e62` |
+| 218 | with_preempt | block | - | INV:INV-PERCPU-1 | `e3526e4eaeeb` |
+| 224 | with_preempt | block | - | INV:INV-PERCPU-1 | `9aab928de290` |
+| 231 | with_preempt | block | - | INV:INV-PERCPU-1 | `a538830d65c4` |
+| 233 | with_preempt | block | - | INV:INV-PERCPU-1 | `eed493e29388` |
+| 289 | drop | block | - | INV:INV-PERCPU-1 | `e864e5fd9306` |
+
+### kernel/src/sync/rcu.rs (10)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 137 | call_rcu | block | - | INV:INV-RCU-1 | `d9cdd6f4f1dc` |
+| 548 | wait_qs_sleepy | block | - | INV:INV-LOCK-6 | `1449b1fa4151` |
+| 577 | wait_qs_sleepy | block | volatile | INV:INV-LOCK-6 | `c9c1ddbba812` |
+| 663 | wait_qs_sleepy | block | - | INV:INV-LOCK-6 | `3a0ef05ff195` |
+| 716 | wait_qs_sleepy | block | - | INV:INV-LOCK-6 | `28d089edc5a2` |
+| 731 | wait_qs_sleepy | block | - | INV:INV-LOCK-6 | `d8553f63155c` |
+| 744 | wait_qs_sleepy | block | - | INV:INV-LOCK-6 | `e8106b2c4e17` |
+| 869 | rcu_softirq_handler | block | - | INV:INV-LOCK-6 | `90baa724ebc1` |
+| 886 | rcu_softirq_handler | block | ptr-ops | INV:INV-LOCK-6 | `d9b6e1cf5e62` |
+| 911 | init | block | - | INV:INV-LOCK-6 | `116b73151b4f` |
+
+### kernel/src/sync/rwlock.rs (18)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 214 | <module> | unsafe-impl | - | INV:INV-RWLOCK-1 | `1007f16f5c91` |
+| 215 | <module> | unsafe-impl | - | INV:INV-RWLOCK-1 | `e82123a1ae51` |
+| 343 | <module> | unsafe-fn | - | INV:INV-RWLOCK-1 | `40e14b985a46` |
+| 356 | <module> | unsafe-impl | - | INV:INV-RWLOCK-1 | `c1d63c52f16a` |
+| 363 | deref | block | - | INV:INV-RWLOCK-1 | `ae6043dff648` |
+| 383 | <module> | unsafe-impl | - | INV:INV-RWLOCK-1 | `327f22a4b2cc` |
+| 390 | deref | block | - | INV:INV-RWLOCK-1 | `92f62f194f84` |
+| 398 | deref_mut | block | - | INV:INV-RWLOCK-1 | `0212df7e1fda` |
+| 419 | <module> | unsafe-impl | - | INV:INV-RWLOCK-1 | `0fc17fa174ec` |
+| 426 | deref | block | - | INV:INV-RWLOCK-1 | `c50777e69d02` |
+| 448 | <module> | unsafe-impl | - | INV:INV-RWLOCK-1 | `bdccc7f8d495` |
+| 455 | deref | block | - | INV:INV-RWLOCK-1 | `fde2e171cee7` |
+| 463 | deref_mut | block | - | INV:INV-RWLOCK-1 | `65b789f0b08c` |
+| 484 | <module> | unsafe-impl | - | INV:INV-RWLOCK-1 | `de1087398d15` |
+| 491 | deref | block | - | INV:INV-RWLOCK-1 | `11963e7629c2` |
+| 511 | <module> | unsafe-impl | - | INV:INV-RWLOCK-1 | `02d7c62ab412` |
+| 518 | deref | block | - | INV:INV-RWLOCK-1 | `e5bb45916c50` |
+| 526 | deref_mut | block | - | INV:INV-RWLOCK-1 | `0d93a117aa19` |
+
+### kernel/src/sync/rwsem.rs (9)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 217 | <module> | unsafe-impl | - | INV:INV-RWSEM-1 | `209d6857dcea` |
+| 218 | <module> | unsafe-impl | - | INV:INV-RWSEM-1 | `5913e9a2384a` |
+| 1146 | <module> | unsafe-impl | - | INV:INV-RWSEM-1 | `09df186d6537` |
+| 1147 | <module> | unsafe-impl | - | INV:INV-RWSEM-1 | `5effc54990bd` |
+| 1233 | <module> | unsafe-impl | - | INV:INV-RWSEM-1 | `1428036cc098` |
+| 1240 | deref | block | - | INV:INV-RWSEM-1 | `24dae62ab727` |
+| 1256 | <module> | unsafe-impl | - | INV:INV-RWSEM-1 | `c2f0862db1e6` |
+| 1263 | deref | block | - | INV:INV-RWSEM-1 | `f3d53e1f41f5` |
+| 1271 | deref_mut | block | - | INV:INV-RWSEM-1 | `26e945733bad` |
+
+### kernel/src/sync/seqlock.rs (7)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 121 | <module> | unsafe-impl | - | INV:INV-SEQLOCK-1 | `1b3798cd0d1e` |
+| 122 | <module> | unsafe-impl | - | INV:INV-SEQLOCK-1 | `040a8c8694fe` |
+| 187 | <module> | unsafe-fn | - | INV:INV-SEQLOCK-1 | `f9bfdec3acfa` |
+| 207 | read_inner | block | volatile | INV:INV-SEQLOCK-1 | `f5fbb7ecdd6b` |
+| 231 | <module> | unsafe-impl | - | INV:INV-SEQLOCK-1 | `7eb6ab7b48ad` |
+| 237 | deref | block | - | INV:INV-SEQLOCK-1 | `37a5e331c537` |
+| 244 | deref_mut | block | - | INV:INV-SEQLOCK-1 | `28119afdac32` |
+
+### kernel/src/sync/spinlock.rs (28)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 180 | caller_return_address | block | asm | INV:INV-SPIN-1 | `065a9de58ec6` |
+| 186 | caller_return_address | block | asm | INV:INV-SPIN-1 | `114fdf566690` |
+| 531 | deadlock_warn | block | - | INV:INV-SPIN-1 | `3950734f6785` |
+| 561 | deadlock_warn | block | - | INV:INV-SPIN-1 | `2ab7cf3f7494` |
+| 581 | deadlock_warn | block | - | INV:INV-SPIN-1 | `46e880ceec8c` |
+| 584 | deadlock_warn | block | - | INV:INV-SPIN-1 | `348dc66369aa` |
+| 591 | deadlock_warn | block | - | INV:INV-SPIN-1 | `d1e27a904e2f` |
+| 606 | deadlock_warn | block | - | INV:INV-SPIN-1 | `6f09ea00c705` |
+| 621 | deadlock_warn | block | - | INV:INV-SPIN-1 | `c5b1e151ac02` |
+| 677 | deadlock_warn | block | ptr-ops | INV:INV-SPIN-1 | `fd93c34525ac` |
+| 715 | deadlock_warn | block | ptr-ops | INV:INV-SPIN-1 | `ee0bdb816763` |
+| 802 | puthex | block | - | INV:INV-SPIN-1 | `369c3747a9e9` |
+| 820 | putdec | block | - | INV:INV-SPIN-1 | `3bb74b9b87d8` |
+| 894 | <module> | unsafe-fn | - | INV:INV-SPIN-1 | `353182ac420e` |
+| 920 | <module> | unsafe-impl | - | INV:INV-SPIN-1 | `55ceee7e6e79` |
+| 921 | <module> | unsafe-impl | - | INV:INV-SPIN-1 | `9a695640a9dc` |
+| 1033 | <module> | unsafe-fn | - | INV:INV-SPIN-1 | `e7dde7c67a20` |
+| 1042 | <module> | unsafe-fn | - | INV:INV-SPIN-1 | `3ec209d61e8a` |
+| 1051 | <module> | unsafe-fn | - | INV:INV-SPIN-1 | `9af0130404d3` |
+| 1062 | <module> | unsafe-impl | - | INV:INV-SPIN-1 | `d4cf7d079ca5` |
+| 1069 | deref | block | - | INV:INV-SPIN-1 | `778ebaa48e92` |
+| 1077 | deref_mut | block | - | INV:INV-SPIN-1 | `0b4ad6509cd5` |
+| 1115 | <module> | unsafe-impl | - | INV:INV-SPIN-1 | `3cb90c1ff95a` |
+| 1122 | deref | block | - | INV:INV-SPIN-1 | `be49b43777e8` |
+| 1130 | deref_mut | block | - | INV:INV-SPIN-1 | `4ebb1198144f` |
+| 1182 | <module> | unsafe-impl | - | INV:INV-SPIN-1 | `724a73f380f5` |
+| 1189 | deref | block | - | INV:INV-SPIN-1 | `57268568ffce` |
+| 1197 | deref_mut | block | - | INV:INV-SPIN-1 | `7e8f0d01063e` |
 
 ## tests
 
@@ -6918,435 +2777,814 @@ census id is accounted for here.
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 43 | walk_keys | block | ptr-ops,layout-meta | GAP | `93d60140780a` |
-| 51 | walk_keys | block | - | GAP | `84e2e70d4039` |
-| 62 | audit | unsafe-fn | - | GAP | `0dc9f0dd8a75` |
-| 67 | bh | block | - | GAP | `e4a121fd006e` |
-| 70 | bh | block | - | GAP | `6e8b83fae407` |
-| 80 | bh | block | - | GAP | `a4b78a026275` |
-| 81 | bh | block | - | GAP | `59d759568c32` |
-| 88 | audit | block | - | GAP | `9129ad62fb9b` |
-| 107 | test_fair_timeline | block | - | GAP | `667df7be7fdb` |
-| 113 | test_fair_timeline | block | - | GAP | `538016b1fa1b` |
-| 146 | test_fair_timeline | block | - | GAP | `0c1b308d8edf` |
-| 157 | test_fair_timeline | block | - | GAP | `51a16a88fadd` |
-| 162 | test_fair_timeline | block | - | GAP | `23c74f077bc0` |
-| 204 | test_fair_timeline | block | - | GAP | `0dfe524cab11` |
-| 213 | test_fair_timeline | block | ptr-ops,layout-meta | GAP | `b9bdcb677a5b` |
-| 225 | test_fair_timeline | block | - | GAP | `a746f838e5ba` |
-| 230 | test_fair_timeline | block | ptr-ops,layout-meta | GAP | `0f3e6c511c33` |
-| 253 | test_fair_timeline | block | - | GAP | `10057a7d20e7` |
-| 290 | test_fair_timeline | block | - | GAP | `2f1ff000e46f` |
-| 315 | test_fair_timeline | block | - | GAP | `7bf03f679745` |
-| 320 | test_fair_timeline | block | - | GAP | `c4271778d2da` |
+| 47 | walk_keys | block | ptr-ops,layout-meta | INV:INV-TESTHARNESS-1 | `af25785e5d2e` |
+| 55 | walk_keys | block | - | INV:INV-TESTHARNESS-1 | `0dc38ba947c3` |
+| 66 | audit | unsafe-fn | - | INV:INV-TESTHARNESS-1 | `5cebcb36bf58` |
+| 71 | bh | block | - | INV:INV-TESTHARNESS-1 | `85773ee79a82` |
+| 74 | bh | block | - | INV:INV-TESTHARNESS-1 | `9c9ddad594e1` |
+| 84 | bh | block | - | INV:INV-TESTHARNESS-1 | `d0bc8f0d5550` |
+| 85 | bh | block | - | INV:INV-TESTHARNESS-1 | `fa62baa3a6c2` |
+| 92 | audit | block | - | INV:INV-TESTHARNESS-1 | `1e772e2bde01` |
+| 111 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `ecf51cbd8cc7` |
+| 117 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `a2c10896b937` |
+| 150 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `74d2f0e3f715` |
+| 161 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `b78585f34153` |
+| 166 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `8db9179e8031` |
+| 208 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `16ff204f89a2` |
+| 217 | test_fair_timeline | block | ptr-ops,layout-meta | INV:INV-TESTHARNESS-1 | `7b3daeb18cfc` |
+| 229 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `b3769f59a73b` |
+| 234 | test_fair_timeline | block | ptr-ops,layout-meta | INV:INV-TESTHARNESS-1 | `b78a41975a62` |
+| 257 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `c0556737bdf8` |
+| 294 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `ca8880871bbd` |
+| 319 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `5ef0eb2f5c1c` |
+| 324 | test_fair_timeline | block | - | INV:INV-TESTHARNESS-1 | `a9cd7bc690a7` |
 
 ### kernel/src/tests/fdtable.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 43 | test_fdtable | block | - | GAP | `76754ff85f8d` |
-| 57 | test_fdtable | block | - | GAP | `200b69884485` |
+| 43 | test_fdtable | block | - | INV:INV-TESTHARNESS-1 | `76754ff85f8d` |
+| 57 | test_fdtable | block | - | INV:INV-TESTHARNESS-1 | `200b69884485` |
 
 ### kernel/src/tests/file_open.rs (6)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 29 | test_file_open | block | - | GAP | `3715df32f4a1` |
-| 71 | test_file_open | block | - | GAP | `cbb2e64105e2` |
-| 85 | test_file_open | block | - | GAP | `491f8329f8a6` |
-| 97 | test_file_open | block | - | GAP | `b73447e3a0a6` |
-| 118 | test_file_open | block | - | GAP | `dea4b7a64fa7` |
-| 144 | test_file_open | block | - | GAP | `11b2be3f1ce3` |
+| 29 | test_file_open | block | - | INV:INV-TESTHARNESS-1 | `3715df32f4a1` |
+| 71 | test_file_open | block | - | INV:INV-TESTHARNESS-1 | `cbb2e64105e2` |
+| 85 | test_file_open | block | - | INV:INV-TESTHARNESS-1 | `491f8329f8a6` |
+| 97 | test_file_open | block | - | INV:INV-TESTHARNESS-1 | `b73447e3a0a6` |
+| 118 | test_file_open | block | - | INV:INV-TESTHARNESS-1 | `dea4b7a64fa7` |
+| 144 | test_file_open | block | - | INV:INV-TESTHARNESS-1 | `11b2be3f1ce3` |
 
 ### kernel/src/tests/framebuffer.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 27 | put_pixel | block | volatile,ptr-ops | GAP | `ec08a7c630b1` |
+| 27 | put_pixel | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `ec08a7c630b1` |
 
 ### kernel/src/tests/ipc_sysv.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 70 | test_ipc_perm_uapi_layout | block | - | GAP | `8adc9aafa627` |
+| 70 | test_ipc_perm_uapi_layout | block | - | INV:INV-TESTHARNESS-1 | `8adc9aafa627` |
 
 ### kernel/src/tests/listhead.rs (7)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 26 | test_listhead | block | ptr-ops | GAP | `1c9b291cdc56` |
-| 40 | test_listhead | block | ptr-ops | GAP | `901e174d203d` |
-| 48 | test_listhead | block | ptr-ops | GAP | `dbe8c85101d2` |
-| 60 | test_listhead | block | - | GAP | `edd5b61f65c6` |
-| 64 | test_listhead | block | ptr-ops | GAP | `9ecdb927f997` |
-| 76 | test_listhead | block | - | GAP | `be4a237f78de` |
-| 92 | test_listhead | block | - | GAP | `5e2a0aa9bf53` |
+| 26 | test_listhead | block | ptr-ops | INV:INV-TESTHARNESS-1 | `1c9b291cdc56` |
+| 40 | test_listhead | block | ptr-ops | INV:INV-TESTHARNESS-1 | `901e174d203d` |
+| 48 | test_listhead | block | ptr-ops | INV:INV-TESTHARNESS-1 | `dbe8c85101d2` |
+| 60 | test_listhead | block | - | INV:INV-TESTHARNESS-1 | `edd5b61f65c6` |
+| 64 | test_listhead | block | ptr-ops | INV:INV-TESTHARNESS-1 | `9ecdb927f997` |
+| 76 | test_listhead | block | - | INV:INV-TESTHARNESS-1 | `be4a237f78de` |
+| 92 | test_listhead | block | - | INV:INV-TESTHARNESS-1 | `5e2a0aa9bf53` |
 
 ### kernel/src/tests/loop_flags.rs (6)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 79 | test_loop_flags | block | - | GAP | `ff74a9fb3a7d` |
-| 81 | test_loop_flags | block | - | GAP | `6d60018cbdc7` |
-| 91 | test_loop_flags | block | - | GAP | `31ad16172637` |
-| 93 | test_loop_flags | block | - | GAP | `6195fcb03330` |
-| 107 | test_loop_flags | block | - | GAP | `28a708e4fb03` |
-| 109 | test_loop_flags | block | - | GAP | `f41914584909` |
+| 83 | test_loop_flags | block | - | INV:INV-TESTHARNESS-1 | `026caa56a490` |
+| 85 | test_loop_flags | block | - | INV:INV-TESTHARNESS-1 | `a3324cbf2a43` |
+| 95 | test_loop_flags | block | - | INV:INV-TESTHARNESS-1 | `cdfc6be72c84` |
+| 97 | test_loop_flags | block | - | INV:INV-TESTHARNESS-1 | `562cca85bbb7` |
+| 111 | test_loop_flags | block | - | INV:INV-TESTHARNESS-1 | `b7ae15f070dc` |
+| 113 | test_loop_flags | block | - | INV:INV-TESTHARNESS-1 | `e03eb824bf91` |
 
 ### kernel/src/tests/mkdir_unlink.rs (6)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 39 | test_mkdir | block | - | GAP | `50f7655522f7` |
-| 41 | test_mkdir | block | - | GAP | `c0d8224d47eb` |
-| 95 | test_rmdir | block | - | GAP | `c20584d48b87` |
-| 97 | test_rmdir | block | - | GAP | `98693563d5c8` |
-| 163 | test_unlink | block | - | GAP | `8971a83c7789` |
-| 165 | test_unlink | block | - | GAP | `faa3b2f6a714` |
+| 39 | test_mkdir | block | - | INV:INV-TESTHARNESS-1 | `50f7655522f7` |
+| 41 | test_mkdir | block | - | INV:INV-TESTHARNESS-1 | `c0d8224d47eb` |
+| 95 | test_rmdir | block | - | INV:INV-TESTHARNESS-1 | `c20584d48b87` |
+| 97 | test_rmdir | block | - | INV:INV-TESTHARNESS-1 | `98693563d5c8` |
+| 163 | test_unlink | block | - | INV:INV-TESTHARNESS-1 | `8971a83c7789` |
+| 165 | test_unlink | block | - | INV:INV-TESTHARNESS-1 | `faa3b2f6a714` |
 
 ### kernel/src/tests/mod.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 402 | setup_boot_task_fdtable | block | - | GAP | `c25695ff9966` |
+| 402 | setup_boot_task_fdtable | block | - | INV:INV-TESTHARNESS-1 | `c25695ff9966` |
 
 ### kernel/src/tests/net_pins.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 59 | test_net_pins | block | ptr-ops | GAP | `2bf1d1271dec` |
-| 166 | test_net_pins | block | - | GAP | `0a4e76b160d1` |
+| 59 | test_net_pins | block | ptr-ops | INV:INV-TESTHARNESS-1 | `2bf1d1271dec` |
+| 166 | test_net_pins | block | - | INV:INV-TESTHARNESS-1 | `0a4e76b160d1` |
 
 ### kernel/src/tests/network.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 111 | test_skb_push_pull | block | ptr-ops | GAP | `cfce9e7aeebe` |
+| 111 | test_skb_push_pull | block | ptr-ops | INV:INV-TESTHARNESS-1 | `cfce9e7aeebe` |
 
 ### kernel/src/tests/pipe2.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 14 | pipe_of | block | - | GAP | `c8d4e2992db1` |
-| 16 | pipe_of | block | ptr-ops | GAP | `5197725c92ab` |
+| 14 | pipe_of | block | - | INV:INV-TESTHARNESS-1 | `c8d4e2992db1` |
+| 16 | pipe_of | block | ptr-ops | INV:INV-TESTHARNESS-1 | `5197725c92ab` |
 
 ### kernel/src/tests/preemptive_scheduler.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 37 | test_preemptive_scheduler | block | ptr-ops | GAP | `03fcf1d34154` |
+| 37 | test_preemptive_scheduler | block | ptr-ops | INV:INV-TESTHARNESS-1 | `03fcf1d34154` |
 
 ### kernel/src/tests/process_tree.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 38 | test_process_tree | block | - | GAP | `01634cf24014` |
+| 38 | test_process_tree | block | - | INV:INV-TESTHARNESS-1 | `01634cf24014` |
 
 ### kernel/src/tests/reparent_safety.rs (5)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 53 | test_plausible_task_ptr | block | volatile,ptr-ops | GAP | `7ca13fbc9dfa` |
-| 90 | test_move_child | block | ptr-ops | GAP | `135de507adeb` |
-| 156 | test_move_child | block | - | GAP | `07cd21c6789b` |
-| 182 | test_claim_child | block | - | GAP | `58577e638173` |
-| 384 | test_megapage_demotion | block | - | GAP | `0de3e64963a3` |
+| 53 | test_plausible_task_ptr | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `7ca13fbc9dfa` |
+| 90 | test_move_child | block | ptr-ops | INV:INV-TESTHARNESS-1 | `135de507adeb` |
+| 156 | test_move_child | block | - | INV:INV-TESTHARNESS-1 | `07cd21c6789b` |
+| 182 | test_claim_child | block | - | INV:INV-TESTHARNESS-1 | `58577e638173` |
+| 384 | test_megapage_demotion | block | - | INV:INV-TESTHARNESS-1 | `0de3e64963a3` |
 
 ### kernel/src/tests/safety_primitives.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 53 | test_safety_primitives | block | - | GAP | `bc4b9ec58446` |
+| 53 | test_safety_primitives | block | - | INV:INV-KPTR-4 | `bc4b9ec58446` |
 
 ### kernel/src/tests/scheduler.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 50 | test_scheduler | block | - | GAP | `6129a9005500` |
-| 58 | test_scheduler | block | - | GAP | `51fd2f996967` |
+| 50 | test_scheduler | block | - | INV:INV-TESTHARNESS-1 | `6129a9005500` |
+| 58 | test_scheduler | block | - | INV:INV-TESTHARNESS-1 | `51fd2f996967` |
 
 ### kernel/src/tests/signal.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 54 | test_signal | unsafe-extern | ffi | GAP | `640d5429f129` |
+| 54 | test_signal | unsafe-extern | ffi | INV:INV-TESTHARNESS-1 | `640d5429f129` |
 
 ### kernel/src/tests/small_alloc.rs (9)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 62 | test_small_alloc | block | volatile,ptr-ops | GAP | `1f8c8d913625` |
-| 80 | test_small_alloc | block | volatile,ptr-ops | GAP | `6c621e727c68` |
-| 110 | test_small_alloc | block | volatile,ptr-ops | GAP | `157268bf1c0a` |
-| 133 | test_small_alloc | block | volatile,ptr-ops | GAP | `58318bba352d` |
-| 161 | test_small_alloc | block | volatile,ptr-ops | GAP | `ba9e6ebb59ba` |
-| 186 | test_small_alloc | block | volatile,ptr-ops | GAP | `94a639cfd05c` |
-| 194 | test_small_alloc | block | volatile,ptr-ops | GAP | `08dbe0bdadc9` |
-| 230 | test_small_alloc | block | volatile,ptr-ops | GAP | `08dd2fe3238b` |
-| 286 | test_small_alloc | block | volatile,ptr-ops | GAP | `caa4e48c7f55` |
+| 62 | test_small_alloc | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `1f8c8d913625` |
+| 80 | test_small_alloc | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `6c621e727c68` |
+| 110 | test_small_alloc | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `157268bf1c0a` |
+| 133 | test_small_alloc | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `58318bba352d` |
+| 161 | test_small_alloc | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `ba9e6ebb59ba` |
+| 186 | test_small_alloc | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `94a639cfd05c` |
+| 194 | test_small_alloc | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `08dbe0bdadc9` |
+| 230 | test_small_alloc | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `08dd2fe3238b` |
+| 286 | test_small_alloc | block | volatile,ptr-ops | INV:INV-TESTHARNESS-1 | `caa4e48c7f55` |
 
 ### kernel/src/tests/syscall_file.rs (3)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 129 | test_sys_read_write | block | - | GAP | `8aef099ec2fe` |
-| 173 | test_sys_read_write | block | - | GAP | `b8a5f5031cba` |
-| 266 | test_sys_lseek | block | - | GAP | `58baa776c257` |
+| 129 | test_sys_read_write | block | - | INV:INV-TESTHARNESS-1 | `8aef099ec2fe` |
+| 173 | test_sys_read_write | block | - | INV:INV-TESTHARNESS-1 | `b8a5f5031cba` |
+| 266 | test_sys_lseek | block | - | INV:INV-TESTHARNESS-1 | `58baa776c257` |
 
 ### kernel/src/tests/syscall_io.rs (4)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 100 | test_sys_read_write | block | - | GAP | `e0786218c85d` |
-| 176 | test_sys_read_write | block | - | GAP | `534492e3dd4f` |
-| 480 | test_sys_dup | block | - | GAP | `d263c6eb1135` |
-| 519 | test_sys_dup | block | - | GAP | `f6b74f40d032` |
+| 100 | test_sys_read_write | block | - | INV:INV-TESTHARNESS-1 | `e0786218c85d` |
+| 176 | test_sys_read_write | block | - | INV:INV-TESTHARNESS-1 | `534492e3dd4f` |
+| 480 | test_sys_dup | block | - | INV:INV-TESTHARNESS-1 | `d263c6eb1135` |
+| 519 | test_sys_dup | block | - | INV:INV-TESTHARNESS-1 | `f6b74f40d032` |
 
 ### kernel/src/tests/syscall_memory.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 150 | test_sys_mmap | block | ptr-ops | GAP | `ca0db476d33f` |
+| 150 | test_sys_mmap | block | ptr-ops | INV:INV-TESTHARNESS-1 | `ca0db476d33f` |
 
 ### kernel/src/tests/syscall_process.rs (6)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 490 | test_seccomp_nnp | block | - | GAP | `01235e0bf465` |
-| 530 | test_seccomp_nnp | block | - | GAP | `4849e91ec2d2` |
-| 531 | test_seccomp_nnp | block | - | GAP | `aa164e776420` |
-| 536 | test_seccomp_nnp | block | - | GAP | `6374c210bfc5` |
-| 542 | test_seccomp_nnp | block | - | GAP | `6bac5d01a93e` |
-| 550 | test_seccomp_nnp | block | - | GAP | `c138c871a107` |
+| 490 | test_seccomp_nnp | block | - | INV:INV-TESTHARNESS-1 | `01235e0bf465` |
+| 530 | test_seccomp_nnp | block | - | INV:INV-TESTHARNESS-1 | `4849e91ec2d2` |
+| 531 | test_seccomp_nnp | block | - | INV:INV-TESTHARNESS-1 | `aa164e776420` |
+| 536 | test_seccomp_nnp | block | - | INV:INV-TESTHARNESS-1 | `6374c210bfc5` |
+| 542 | test_seccomp_nnp | block | - | INV:INV-TESTHARNESS-1 | `6bac5d01a93e` |
+| 550 | test_seccomp_nnp | block | - | INV:INV-TESTHARNESS-1 | `c138c871a107` |
 
 ### kernel/src/tests/syscall_time.rs (9)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 98 | test_sys_gettimeofday | block | ptr-ops | GAP | `2de3c0a61e09` |
-| 116 | test_sys_gettimeofday | block | ptr-ops | GAP | `68d505d74ae3` |
-| 169 | test_sys_clock_gettime | block | ptr-ops | GAP | `28ed5dc0daba` |
-| 187 | test_sys_clock_gettime | block | ptr-ops | GAP | `b130773b0312` |
-| 212 | test_sys_clock_gettime | block | ptr-ops | GAP | `be421491c747` |
-| 235 | test_sys_nanosleep | block | ptr-ops | GAP | `6434877e53b8` |
-| 259 | test_sys_nanosleep | block | ptr-ops | GAP | `d3f7c534bf86` |
-| 289 | test_sys_clock_getres | block | ptr-ops | GAP | `d520e4ae4888` |
-| 290 | test_sys_clock_getres | block | ptr-ops | GAP | `bdd4f78fc6ba` |
+| 98 | test_sys_gettimeofday | block | ptr-ops | INV:INV-TESTHARNESS-1 | `2de3c0a61e09` |
+| 116 | test_sys_gettimeofday | block | ptr-ops | INV:INV-TESTHARNESS-1 | `68d505d74ae3` |
+| 169 | test_sys_clock_gettime | block | ptr-ops | INV:INV-TESTHARNESS-1 | `28ed5dc0daba` |
+| 187 | test_sys_clock_gettime | block | ptr-ops | INV:INV-TESTHARNESS-1 | `b130773b0312` |
+| 212 | test_sys_clock_gettime | block | ptr-ops | INV:INV-TESTHARNESS-1 | `be421491c747` |
+| 235 | test_sys_nanosleep | block | ptr-ops | INV:INV-TESTHARNESS-1 | `6434877e53b8` |
+| 259 | test_sys_nanosleep | block | ptr-ops | INV:INV-TESTHARNESS-1 | `d3f7c534bf86` |
+| 289 | test_sys_clock_getres | block | ptr-ops | INV:INV-TESTHARNESS-1 | `d520e4ae4888` |
+| 290 | test_sys_clock_getres | block | ptr-ops | INV:INV-TESTHARNESS-1 | `bdd4f78fc6ba` |
 
 ### kernel/src/tests/tmpfs_mknod.rs (2)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 141 | test_tmpfs_mknod | block | - | GAP | `addd3f1855e8` |
-| 166 | test_tmpfs_mknod | block | - | GAP | `90d3f6f11526` |
+| 141 | test_tmpfs_mknod | block | - | INV:INV-TESTHARNESS-1 | `addd3f1855e8` |
+| 166 | test_tmpfs_mknod | block | - | INV:INV-TESTHARNESS-1 | `90d3f6f11526` |
 
 ### kernel/src/tests/virtio_net.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 73 | test_loopback_send | block | ptr-ops | GAP | `ea2133a14547` |
+| 73 | test_loopback_send | block | ptr-ops | INV:INV-TESTHARNESS-1 | `ea2133a14547` |
 
 ### kernel/src/tests/wait4.rs (3)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 56 | test_wait4_no_child | block | ptr-ops | GAP | `fb9c85803dff` |
-| 66 | test_wait4_wnohang_no_child | block | ptr-ops | GAP | `2c4f27fc545a` |
-| 81 | test_wait4_wnohang_after_fork | block | ptr-ops | GAP | `2973f32af239` |
+| 56 | test_wait4_no_child | block | ptr-ops | INV:INV-TESTHARNESS-1 | `fb9c85803dff` |
+| 66 | test_wait4_wnohang_no_child | block | ptr-ops | INV:INV-TESTHARNESS-1 | `2c4f27fc545a` |
+| 81 | test_wait4_wnohang_after_fork | block | ptr-ops | INV:INV-TESTHARNESS-1 | `2973f32af239` |
 
-## interrupt
+## mm
 
-### kernel/src/interrupt/domain.rs (1)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 85 | irq_domain_create_linear | block | - | GAP | `595d12c9bf9b` |
-
-### kernel/src/interrupt/irqdesc.rs (11)
+### kernel/src/mm/buddy_allocator.rs (23)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 500 | handle_fasteoi_irq | block | ptr-ops | GAP | `beaed0bfcd8a` |
-| 604 | irq_thread_fn | block | ptr-ops | GAP | `7778faadae20` |
-| 605 | irq_thread_fn | block | - | GAP | `b06578aedb9e` |
-| 609 | irq_thread_fn | block | - | GAP | `6652b45942a6` |
-| 628 | irq_thread_wake | block | ptr-ops | GAP | `1af4dd138df5` |
-| 669 | irq_thread_spawn | block | raw-construct | GAP | `23a55099e276` |
-| 738 | request_nmi | block | - | GAP | `f325cfe6f7e4` |
-| 741 | request_nmi | block | - | GAP | `cf440e11c1ca` |
-| 744 | request_nmi | block | - | GAP | `f5995fd3315b` |
-| 757 | free_nmi | block | - | GAP | `cd2906fa0030` |
-| 773 | handle_fasteoi_nmi | block | - | GAP | `3f98980fe8ca` |
+| 171 | <module> | unsafe-impl | - | INV:INV-HEAP-3 | `e3852ddce358` |
+| 172 | <module> | unsafe-impl | - | INV:INV-HEAP-3 | `0b4f426290a1` |
+| 185 | get | block | - | INV:INV-HEAP-3 | `8251aca7f194` |
+| 192 | get_mut | block | - | INV:INV-HEAP-3 | `f7152978803b` |
+| 221 | <module> | unsafe-impl | - | INV:INV-HEAP-3 | `1adf52d3e5f5` |
+| 222 | <module> | unsafe-impl | - | INV:INV-HEAP-3 | `cdf3c93455ea` |
+| 254 | buddy_block_span | block | - | INV:INV-HEAP-3 | `dc3de42b7b06` |
+| 406 | fill_interior_order | block | ptr-ops | INV:INV-HEAP-3 | `6e43ed0707d0` |
+| 736 | <module> | unsafe-impl | ptr-ops | INV:INV-HEAP-3 | `0421b3d5739a` |
+| 737 | <module> | unsafe-fn | - | INV:INV-HEAP-3 | `68e2498702fa` |
+| 822 | alloc | block | - | INV:INV-SMALLALLOC-1 | `9366718bc12c` |
+| 844 | <module> | unsafe-fn | ptr-ops | INV:INV-SMALLALLOC-1 | `9b144ad070e0` |
+| 854 | realloc | block | - | INV:INV-SMALLALLOC-1 | `658551feeec3` |
+| 875 | <module> | unsafe-fn | - | INV:INV-SMALLALLOC-1 | `ea248ba4dc84` |
+| 915 | trace_kmalloc_at | block | - | INV:INV-SMALLALLOC-1 | `3e53ee80d971` |
+| 940 | trace_kfree_at | block | - | INV:INV-SMALLALLOC-1 | `c0911b6ece20` |
+| 1315 | <module> | unsafe-impl | - | INV:INV-HEAP-3 | `44ba1b9b3274` |
+| 1316 | <module> | unsafe-impl | - | INV:INV-HEAP-3 | `301367c75601` |
+| 1345 | meta_audit_inner | block | - | INV:INV-HEAP-3 | `eeb256bd2220` |
+| 1655 | <module> | unsafe-fn | - | INV:INV-HEAP-3 | `0b070ca5fc36` |
+| 1682 | <module> | unsafe-impl | - | INV:INV-HEAP-3 | `83018ee10f34` |
+| 1683 | <module> | unsafe-fn | - | INV:INV-HEAP-3 | `c697e7116541` |
+| 1712 | <module> | unsafe-fn | - | INV:INV-HEAP-3 | `65e0ec16ef78` |
 
-### kernel/src/interrupt/irqthread.rs (2)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 147 | thread_loop | block | - | GAP | `2106f16a3613` |
-| 151 | thread_loop | block | - | GAP | `d7308f5f915b` |
-
-### kernel/src/interrupt/ksoftirqd.rs (4)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 70 | ksoftirqd_fn | block | - | GAP | `d81fb07a9238` |
-| 83 | ksoftirqd_fn | block | - | GAP | `22c698f6ee3f` |
-| 130 | wakeup_ksoftirqd | block | - | GAP | `74c251d88c92` |
-| 197 | init | block | - | GAP | `f120fafaba20` |
-
-### kernel/src/interrupt/preempt.rs (5)
+### kernel/src/mm/edges.rs (47)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 736 | tick_orphan_scan | block | ptr-ops | GAP | `f33c21930d6a` |
-| 820 | irq_pair_report | block | ptr-ops | GAP | `99983ab5185f` |
-| 821 | irq_pair_report | block | ptr-ops | GAP | `1509e2081157` |
-| 822 | irq_pair_report | block | ptr-ops,no-preempt | GAP | `e768ef739913` |
-| 823 | irq_pair_report | block | ptr-ops,no-preempt | GAP | `87e22c3887fb` |
+| 40 | first_node_mut | block | - | INV:INV-MM-1 | `1be557c9e0db` |
+| 61 | page_of | block | - | INV:INV-MM-2 | `413a1d0a235b` |
+| 74 | page_ref_of | block | - | INV:INV-MM-2 | `d67719c68613` |
+| 92 | memblock_ref | block | - | INV:INV-MM-3 | `91c346b4a68e` |
+| 101 | memblock_mut | block | - | INV:INV-MM-2 | `785cc95c444c` |
+| 111 | walk_fp_chain | block | - | INV:INV-MM-2 | `8b1aec44a764` |
+| 127 | slab_read_freelist_link | block | ptr-ops | INV:INV-MM-4 | `815c3d06f0d4` |
+| 135 | slab_write_freelist_link | block | ptr-ops | INV:INV-MM-4 | `57834e312fe1` |
+| 144 | slab_header_mut | block | ptr-ops | INV:INV-MM-4 | `a226d562aaa6` |
+| 152 | slab_header_cache_idx | block | ptr-ops | INV:INV-MM-4 | `5cf595ad7126` |
+| 161 | slab_pages_init | block | - | INV:INV-MM-4 | `a4a96c2d4a96` |
+| 171 | slab_pages | block | - | INV:INV-MM-4 | `b19ec242b4c3` |
+| 179 | slab_zero | block | ptr-ops | INV:INV-MM-4 | `06969c74677b` |
+| 187 | <module> | unsafe-impl | - | INV:INV-MM-4 | `0f4b9e81afc9` |
+| 191 | <module> | unsafe-impl | - | INV:INV-MM-5 | `573c06eb097f` |
+| 203 | <module> | unsafe-impl | - | INV:INV-MM-5 | `4f12cb0de840` |
+| 215 | pcp_row_exclusive | block | - | INV:INV-MM-5 | `264615c13ac8` |
+| 216 | pcp_row_exclusive | block | - | INV:INV-MM-5 | `e8debffc7bf6` |
+| 224 | pcp_row_count_peek | block | - | INV:INV-MM-5 | `65b1b5ddfb42` |
+| 225 | pcp_row_count_peek | block | - | INV:INV-MM-5 | `d31dd1516b0d` |
+| 234 | pcp_row_ref_peek | block | - | INV:INV-MM-5 | `da4f73106127` |
+| 235 | pcp_row_ref_peek | block | - | INV:INV-MM-5 | `4c85cec895ec` |
+| 246 | copy_kva | block | ptr-ops | INV:INV-MM-6 | `21b06a26f228` |
+| 255 | copy_kva_from | block | ptr-ops | INV:INV-MM-6 | `f975b9fc76dc` |
+| 270 | swap_dev_static | block | - | INV:INV-MM-7 | `73750c932fd6` |
+| 279 | swap_dev_static_mut | block | - | INV:INV-MM-7 | `f39b790d2cd5` |
+| 289 | page_slice_mut | block | ptr-ops,addr-arith | INV:INV-MM-7 | `f0e1ea7134b9` |
+| 296 | page_slice | block | raw-construct,ptr-ops,addr-arith | INV:INV-MM-7 | `d2bc5e6d23f7` |
+| 311 | defer_pool_mut | block | - | INV:INV-MM-8 | `c7d7c0c1efe9` |
+| 341 | vmemmap_stats_read | block | - | INV:INV-MM-9 | `83675eeff014` |
+| 350 | vmemmap_stats_write | block | - | INV:INV-MM-9 | `3cf5596851e2` |
+| 360 | vmemmap_zero_region | block | ptr-ops | INV:INV-MM-9 | `922fd9ca0a22` |
+| 385 | switch_address_space | block | - | INV:INV-MM-10 | `8587a3eb6ee6` |
+| 400 | <module> | unsafe-impl | - | INV:INV-MM-10 | `813106de8a5e` |
+| 401 | <module> | unsafe-impl | - | INV:INV-MM-2 | `eca08a161b50` |
+| 410 | compact_copy_page | block | - | INV:INV-MM-2 | `6cbf3684009c` |
+| 423 | kernel_layout_write | block | - | INV:INV-MM-11 | `193671dcef57` |
+| 431 | kernel_layout_ref | block | - | INV:INV-MM-11 | `ea0573eb453a` |
+| 446 | node_data_init | block | - | INV:INV-MM-12 | `a64f36659b10` |
+| 451 | <module> | unsafe-impl | - | INV:INV-MM-12 | `0b46b6542f6c` |
+| 452 | <module> | unsafe-impl | - | INV:INV-MM-2 | `3170e407a7ee` |
+| 463 | x86_caller_return_address | block | asm | INV:INV-MM-2 | `6a37c74635b3` |
+| 481 | sa_hdr_mut | block | ptr-ops | INV:INV-MM-13 | `f6135ba51f76` |
+| 491 | sa_hdr_ref | block | ptr-ops | INV:INV-MM-13 | `e2bf725d1bf5` |
+| 499 | sa_read_u16 | block | volatile,ptr-ops | INV:INV-MM-13 | `022d49a46178` |
+| 507 | sa_write_u16 | block | volatile,ptr-ops | INV:INV-MM-13 | `8fe39c55206c` |
+| 514 | sa_read_u64 | block | volatile,ptr-ops | INV:INV-MM-13 | `30f8bb862aa2` |
 
-### kernel/src/interrupt/softirq.rs (21)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 143 | stuck_window | block | - | GAP | `14423398ac33` |
-| 174 | win_note | block | - | GAP | `f5f2c9db9155` |
-| 321 | open_softirq | block | - | GAP | `a53c5a5d15d8` |
-| 338 | raise_softirq_irqoff | block | - | GAP | `b96332e1661a` |
-| 377 | __do_softirq | block | - | GAP | `8dcdde0f3451` |
-| 381 | __do_softirq | block | - | GAP | `56b8cea8e71c` |
-| 385 | __do_softirq | block | - | GAP | `01a1a9a7feab` |
-| 428 | __do_softirq | block | - | GAP | `3359591e41ba` |
-| 464 | __do_softirq | block | - | GAP | `ff20f4c8a1c5` |
-| 473 | __do_softirq | block | - | GAP | `9eea93581ccd` |
-| 551 | __do_softirq | block | - | GAP | `a85ca883def9` |
-| 562 | __do_softirq | block | no-preempt | GAP | `d8d0c9b51126` |
-| 570 | __do_softirq | block | - | GAP | `e1c6ef9c813d` |
-| 571 | __do_softirq | block | - | GAP | `21780b28f546` |
-| 577 | __do_softirq | block | - | GAP | `a7fe90403419` |
-| 581 | __do_softirq | block | - | GAP | `c879fbd267bf` |
-| 591 | invoke_softirq | block | - | GAP | `f730aa4619f8` |
-| 619 | softirq_pending_raw | block | - | GAP | `e26d3e4d0f35` |
-| 632 | in_progress_cpu | block | - | GAP | `87ca0677a781` |
-| 648 | do_softirq_own_stack | block | - | GAP | `14d920cfed5d` |
-| 662 | has_pending_softirqs | block | - | GAP | `c149e8a781a9` |
-
-### kernel/src/interrupt/tasklet.rs (8)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 135 | tasklet_schedule | block | ptr-ops | GAP | `6ca905adeb33` |
-| 158 | tasklet_hi_schedule | block | ptr-ops | GAP | `455509921157` |
-| 185 | tasklet_kill | block | - | GAP | `9e6c82c2c022` |
-| 218 | tasklet_action | block | - | GAP | `f5b284fb5bd1` |
-| 235 | tasklet_action | block | ptr-ops,layout-meta | GAP | `b85303188cf7` |
-| 295 | tasklet_hi_action | block | - | GAP | `eaa7da1481ee` |
-| 307 | tasklet_hi_action | block | ptr-ops,layout-meta | GAP | `2ed30c184348` |
-| 355 | init | block | - | GAP | `bdb7f6a70ca5` |
-
-## perf
-
-### kernel/src/perf/mod.rs (46)
-
-| line | fn | kind | categories | artifact | id |
-|------|----|------|------------|----------|----|
-| 313 | refresh_wanted_bits | block | ptr-ops | GAP | `0f9cdcd34ce9` |
-| 430 | ring_covers | block | ptr-ops | GAP | `dee99e10f5de` |
-| 481 | register | block | - | GAP | `81e360c51a13` |
-| 503 | unregister | block | ptr-ops | GAP | `a678efca83e6` |
-| 685 | ring_slice | block | - | GAP | `5c84d96dec4f` |
-| 701 | ring_put | block | ptr-ops | GAP | `d938d7e3fd62` |
-| 716 | ring_read_user_tail | block | volatile,ptr-ops | GAP | `30f6d2badfda` |
-| 727 | ring_publish_head | block | volatile,ptr-ops | GAP | `e51300b12108` |
-| 748 | ring_audit | block | - | GAP | `63a3780d33b1` |
-| 852 | user_callchain | block | ptr-ops | GAP | `8a2b262bb74d` |
-| 858 | user_callchain | block | ptr-ops | GAP | `ab24a1df042e` |
-| 902 | kernel_callchain | block | volatile,ptr-ops | GAP | `b83944d118a7` |
-| 951 | softirq_tick | block | ptr-ops | GAP | `65378b285aea` |
-| 1014 | softirq_tick | block | - | GAP | `003bb8f4d09e` |
-| 1137 | hook_comm | block | ptr-ops | GAP | `5c5a1e70f074` |
-| 1186 | hook_mmap2 | block | ptr-ops | GAP | `fb7b7748d7ea` |
-| 1213 | hook_fork | block | ptr-ops | GAP | `1a1a64b40027` |
-| 1238 | hook_exit | block | ptr-ops | GAP | `abad53b11401` |
-| 1256 | read_value | block | - | GAP | `637571d67123` |
-| 1260 | read_value | block | - | GAP | `11e8b78af1b5` |
-| 1265 | read_value | block | - | GAP | `f1d87f785a74` |
-| 1278 | read_value | block | - | GAP | `051f5f8a9de2` |
-| 1282 | read_value | block | - | GAP | `6ae5374d4480` |
-| 1287 | read_value | block | - | GAP | `345509a43cdf` |
-| 1363 | event_of | block | - | GAP | `55f8ca2e5fc1` |
-| 1365 | event_of | block | ptr-ops | GAP | `15c50babcdfc` |
-| 1369 | perf_close | block | - | GAP | `e479ee212248` |
-| 1371 | perf_close | block | ptr-ops | GAP | `8105a83140f2` |
-| 1395 | perf_close | block | - | GAP | `108b921a4447` |
-| 1422 | perf_close | block | ptr-ops | GAP | `f98708b337f1` |
-| 1425 | perf_close | block | - | GAP | `ca812e8a01df` |
-| 1524 | perf_mmap_handler | block | - | GAP | `143fe5783577` |
-| 1537 | perf_mmap_handler | block | ptr-ops | GAP | `0152bd7d5d09` |
-| 1651 | perf_mmap_handler | block | - | GAP | `53ea02872400` |
-| 1665 | perf_mmap_handler | block | - | GAP | `032bd161ff64` |
-| 1678 | perf_mmap_handler | block | volatile,ptr-ops | GAP | `d51d76395660` |
-| 1776 | perf_ioctl | block | ptr-ops | GAP | `4192f6283599` |
-| 1789 | perf_ioctl | block | ptr-ops | GAP | `42b6ba202b76` |
-| 1845 | sys_perf_event_open | block | ptr-ops | GAP | `e5170dcf9266` |
-| 1857 | sys_perf_event_open | block | ptr-ops | GAP | `b8416bb2b320` |
-| 1980 | sys_perf_event_open | block | - | GAP | `89dbc190a689` |
-| 1989 | sys_perf_event_open | block | - | GAP | `7cc402383c0d` |
-| 2079 | sys_perf_event_open | block | - | GAP | `74cf5c506109` |
-| 2085 | sys_perf_event_open | block | - | GAP | `204b845be929` |
-| 2098 | sys_perf_event_open | block | - | GAP | `db300777e7e6` |
-| 2103 | sys_perf_event_open | block | - | GAP | `f7371cf5593f` |
-
-## io_uring
-
-### kernel/src/io_uring/mod.rs (43)
+### kernel/src/mm/page_desc.rs (8)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 218 | unref | block | ptr-ops | GAP | `523085018aed` |
-| 236 | drop | block | - | GAP | `3334bf7f7e2d` |
-| 287 | alloc_ring_region | block | ptr-ops,addr-arith | GAP | `77e3ca609776` |
-| 294 | alloc_ring_region | block | ptr-ops | GAP | `650a906bbaa4` |
-| 316 | free_ring_region | block | - | GAP | `96a9e78c36e5` |
-| 362 | io_uring_create | block | volatile,ptr-ops | GAP | `9983585a2f21` |
-| 373 | io_uring_create | block | volatile,ptr-ops | GAP | `d1b93d557bfa` |
-| 455 | pin_ring | block | ptr-ops | GAP | `9a52ea4c01a4` |
-| 458 | pin_ring | block | - | GAP | `fbeac7f750ce` |
-| 467 | io_uring_close | block | - | GAP | `023bce21018b` |
-| 471 | io_uring_close | block | - | GAP | `a1f00c57e5ff` |
-| 472 | io_uring_close | block | ptr-ops | GAP | `2d59cc977364` |
-| 508 | io_uring_mmap_handler | block | - | GAP | `da31109505c2` |
-| 511 | io_uring_mmap_handler | block | ptr-ops | GAP | `530ac189fc62` |
-| 580 | io_uring_mmap_handler | block | - | GAP | `58bd1b4c1c74` |
-| 617 | submit_sqes | block | volatile,ptr-ops | GAP | `5c0275aae2eb` |
-| 620 | submit_sqes | block | volatile,ptr-ops | GAP | `f853417bb6f6` |
-| 630 | submit_sqes | block | ptr-ops | GAP | `4f1aff4a3a3c` |
-| 631 | submit_sqes | block | volatile | GAP | `05db9770f66c` |
-| 642 | submit_sqes | block | ptr-ops | GAP | `32fe637ced18` |
-| 643 | submit_sqes | block | volatile | GAP | `9e9f8f1a41d6` |
-| 659 | submit_sqes | block | volatile,ptr-ops | GAP | `9eb5f33e7c72` |
-| 746 | do_read | block | ptr-ops | GAP | `c199b23ea74f` |
-| 823 | do_write | block | ptr-ops | GAP | `990c2ed4b0e7` |
-| 870 | io_uring_op_close | block | - | GAP | `8f3d36b2e351` |
-| 887 | io_uring_post_cqe | block | volatile,ptr-ops | GAP | `dd20e61c3353` |
-| 890 | io_uring_post_cqe | block | volatile,ptr-ops | GAP | `2dbca7889da2` |
-| 897 | io_uring_post_cqe | block | volatile,ptr-ops | GAP | `e8d77ef74ac8` |
-| 908 | io_uring_post_cqe | block | ptr-ops | GAP | `4d49a168cd18` |
-| 909 | io_uring_post_cqe | block | volatile | GAP | `d4d958fb6a88` |
-| 915 | io_uring_post_cqe | block | volatile,ptr-ops | GAP | `781b57e9b849` |
-| 950 | wait_for_cqes | block | volatile,ptr-ops | GAP | `f8e602de19dc` |
-| 953 | wait_for_cqes | block | volatile,ptr-ops | GAP | `4e5276d01d9b` |
-| 989 | sys_io_uring_setup | block | - | GAP | `a3d9b0275627` |
-| 1015 | sys_io_uring_setup | block | ptr-ops | GAP | `419c97d505d3` |
-| 1023 | sys_io_uring_setup | block | ptr-ops | GAP | `04d8910c6a3b` |
-| 1029 | sys_io_uring_setup | block | - | GAP | `629c76e16640` |
-| 1064 | sys_io_uring_enter | block | - | GAP | `e7aab81a3b6f` |
-| 1070 | sys_io_uring_enter | block | - | GAP | `c21e5f7c9b12` |
-| 1095 | sys_io_uring_enter | block | volatile,ptr-ops | GAP | `95988a7fed14` |
-| 1098 | sys_io_uring_enter | block | volatile,ptr-ops | GAP | `34e50db5f56c` |
-| 1131 | sys_io_uring_register | block | - | GAP | `937465136466` |
-| 1137 | sys_io_uring_register | block | - | GAP | `a22e0dad187e` |
+| 889 | <module> | unsafe-fn | ptr-ops,addr-arith | INV:INV-PAGEDESC-1 | `b352c7e1095a` |
+| 1054 | mark_non_ram_pages | block | - | INV:INV-PAGEDESC-1 | `e143094fa567` |
+| 1101 | init_mem_map | block | - | INV:INV-PAGEDESC-1 | `f849f019eb1e` |
+| 1123 | init_mem_map | block | - | INV:INV-PAGEDESC-1 | `c5b12604afc7` |
+| 1292 | page_desc_stats | block | - | INV:INV-PAGEDESC-1 | `e1413b740f0e` |
+| 1329 | <module> | unsafe-fn | addr-arith | INV:INV-PAGEDESC-1 | `3a7a05169897` |
+| 1338 | <module> | unsafe-fn | static-mut,addr-arith | INV:INV-PAGEDESC-1 | `980a90e906ae` |
+| 1361 | page_desc | block | - | INV:INV-PAGEDESC-1 | `c948758f1ff1` |
+
+### kernel/src/mm/pglist.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 262 | node_data | block | - | INV:INV-MM-12 | `6033f44d1099` |
+| 275 | node_data_mut | block | - | INV:INV-MM-12 | `fbf9206c1763` |
+| 291 | <module> | unsafe-fn | static-mut | INV:INV-MM-12 | `468397f5f14d` |
+
+### kernel/src/mm/vdso.rs (19)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 108 | <module> | unsafe-fn | ptr-ops | INV:INV-VDSO-DATA-1 | `d8787335d7b7` |
+| 109 | vdso_seq | block | ptr-ops | INV:INV-VDSO-DATA-1 | `3b20fe7bef49` |
+| 124 | vdso_data_tick | block | volatile,ptr-ops | INV:INV-VDSO-DATA-1 | `e7837bd4ec2b` |
+| 225 | <module> | unsafe-fn | volatile,ptr-ops | INV:INV-VDSO-DATA-1 | `699a20ed6730` |
+| 226 | rd | block | volatile,ptr-ops | INV:INV-VDSO-DATA-1 | `c690857f01bb` |
+| 233 | <module> | unsafe-fn | volatile,ptr-ops | INV:INV-VDSO-DATA-1 | `ac940a3b0d7f` |
+| 234 | wr | block | volatile,ptr-ops | INV:INV-VDSO-DATA-1 | `6abef5c2b707` |
+| 252 | read_tsc_ordered | block | asm | INV:INV-VDSO-DATA-1 | `6a97d5ac7639` |
+| 288 | <module> | unsafe-fn | - | INV:INV-VDSO-DATA-1 | `c49dcb812729` |
+| 289 | seq_try_begin | block | - | INV:INV-VDSO-DATA-1 | `f271ceb19826` |
+| 300 | <module> | unsafe-fn | - | INV:INV-VDSO-DATA-1 | `c523531611c5` |
+| 301 | seq_end | block | - | INV:INV-VDSO-DATA-1 | `c5cb01f9becb` |
+| 309 | publish_tsc_anchor | block | - | INV:INV-VDSO-DATA-1 | `e8f1b060f629` |
+| 331 | tsc_anchor_step_forward | block | - | INV:INV-MM-4 | `0dfb828d6212` |
+| 348 | tsc_anchor_step_back | block | - | INV:INV-MM-4 | `31358211ef20` |
+| 366 | tsc_anchor_peek | block | - | INV:INV-MM-4 | `fe810f9f731c` |
+| 407 | tsc_track_now_nominal | block | - | INV:INV-MM-4 | `faa76668229f` |
+| 449 | vdso_data_tick | block | - | INV:INV-MM-4 | `d972e9554f3e` |
+| 1490 | vdso_init | block | - | INV:INV-MM-4 | `26992aac7262` |
+
+## process
+
+### kernel/src/process/mod.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 82 | set_user_tls | block | - | GAP | `f58c14ff6fd8` |
+| 112 | current_pgid | block | - | GAP | `960935ebc3fe` |
+| 133 | find_task_by_pid | block | - | GAP | `4e7c258628b9` |
+
+### kernel/src/process/ptrace.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 368 | sys_ptrace | block | ptr-ops | INV:INV-PROC-BORROW-1 | `933975afa1e8` |
+
+### kernel/src/process/task_ref.rs (5)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 78 | <module> | unsafe-fn | - | INV:INV-TASKREF-1 | `b4a45dfecc65` |
+| 91 | deref | block | - | INV:INV-TASKREF-1 | `66f9b55e364b` |
+| 101 | deref_mut | block | - | INV:INV-TASKREF-1 | `d205ba0b4367` |
+| 158 | deref | block | - | INV:INV-TASKREF-1 | `4a7d2d54e167` |
+| 166 | deref_mut | block | - | INV:INV-TASKREF-1 | `8ebb43e27f18` |
+
+### kernel/src/process/unsafe_edges.rs (71)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 55 | borrow_task | block | - | INV:INV-PROC-BORROW-1 | `2beaa1051168` |
+| 72 | borrow_task_mut | block | - | INV:INV-PROC-BORROW-1 | `7e183034b210` |
+| 107 | place_task | block | - | INV:INV-PROC-PLACE-2 | `36403cdf6b01` |
+| 148 | dump_read_page | block | - | INV:INV-PROC-COREDUMP-1 | `8e8d1c42bc8b` |
+| 159 | dump_read_page | block | ptr-ops | INV:INV-PROC-COREDUMP-1 | `ba65a672fa36` |
+| 174 | file_private_data_ref | block | - | INV:INV-PROC-NSFILE-1 | `1147a3c17197` |
+| 175 | file_private_data_ref | block | ptr-ops | INV:INV-PROC-NSFILE-1 | `86fb980532dc` |
+| 189 | file_private_data_take_boxed | block | - | INV:INV-PROC-NSFILE-2 | `a94702b4b993` |
+| 190 | file_private_data_take_boxed | block | ptr-ops | INV:INV-PROC-NSFILE-2 | `3774c99e046d` |
+| 205 | file_private_data_mut | block | - | INV:INV-PROC-NSFILE-1 | `385f00f307fe` |
+| 206 | file_private_data_mut | block | ptr-ops | INV:INV-PROC-NSFILE-1 | `ddee7370ee00` |
+| 220 | read_volatile_u64 | block | volatile | INV:INV-PROC-DIAG-1 | `41a8a08b0b04` |
+| 260 | journal_handle | block | - | INV:INV-PROC-JOURNAL-1 | `3c7f08d81c6d` |
+| 293 | free_fork_pt_regs | block | ptr-ops | INV:INV-PROC-PTREGS-FREE-1 | `1d94bb694ccf` |
+| 307 | switch_to_kernel_root_on_exit | block | - | INV:INV-PROC-ROOTSWITCH-1 | `3062450165aa` |
+| 312 | switch_to_kernel_root_on_exit | block | - | INV:INV-PROC-ROOTSWITCH-1 | `10d8ef2c67ca` |
+| 326 | apppark_rets | block | - | INV:INV-PROC-APPPARK-1 | `98a3e7c1abfd` |
+| 342 | freelist_next | block | ptr-ops | INV:INV-PROC-KSTACK-1 | `eb2fd87de2a4` |
+| 352 | freelist_link | block | ptr-ops | INV:INV-PROC-KSTACK-1 | `0ded137a1bf7` |
+| 365 | heap_alloc | block | - | INV:INV-PROC-KSTACK-2 | `d02eb769553f` |
+| 375 | heap_dealloc | block | - | INV:INV-PROC-KSTACK-2 | `6e87c1081799` |
+| 385 | slot_ptr | block | - | INV:INV-PROC-KSTACK-3 | `0d0e795c349d` |
+| 396 | zero_bytes | block | ptr-ops | INV:INV-PROC-KSTACK-3 | `ff4401390877` |
+| 406 | write_volatile_u64 | block | volatile | INV:INV-PROC-DIAG-1 | `ef68ded79fde` |
+| 414 | <module> | unsafe-impl | - | INV:INV-PROC-DIAG-1 | `2828b414db40` |
+| 418 | <module> | unsafe-impl | - | INV:INV-PROC-DIAG-1 | `6e8f4d9333ce` |
+| 427 | read_volatile_u32 | block | volatile | INV:INV-PROC-DIAG-1 | `3c4ccb2eadfd` |
+| 442 | borrow_active_mm | block | - | INV:INV-PROC-ACTIVEMM-1 | `f1b293baa4e9` |
+| 461 | list_add_tail | block | - | INV:INV-PROC-LIST-1 | `1762475263ac` |
+| 471 | list_del | block | - | INV:INV-PROC-LIST-1 | `48184db70775` |
+| 485 | list_for_each | block | - | INV:INV-PROC-LIST-1 | `4ed158931f22` |
+| 505 | store_pick_qword | block | ptr-ops | INV:INV-PROC-PICKQWORD-1 | `822b6eba798f` |
+| 518 | paint_bytes | block | ptr-ops | INV:INV-PROC-KSTACK-3 | `6b064e1e0d4f` |
+| 538 | frame_mut | block | - | INV:INV-PROC-FRAME-1 | `7437025be7de` |
+| 550 | frame_ref | block | - | INV:INV-PROC-FRAME-1 | `d1beac49d19f` |
+| 576 | exec_copy_user_image | block | - | INV:INV-PROC-EXEC-COPY-1 | `6c8bb22e03b1` |
+| 587 | exec_copy_user_image | block | ptr-ops | INV:INV-PROC-EXEC-COPY-1 | `67d89785af7d` |
+| 608 | exec_phdr_at | block | - | INV:INV-PROC-EXEC-ELF-1 | `e8cffbc0099e` |
+| 618 | exec_ehdr_from | block | - | INV:INV-PROC-EXEC-ELF-1 | `90f9b4ccb70d` |
+| 630 | exec_map_user_range | block | - | INV:INV-PROC-EXEC-MAP-1 | `b995def5afac` |
+| 649 | exec_map_user_region_static | block | - | INV:INV-PROC-EXEC-VDSO-1 | `929fc69fb04b` |
+| 660 | exec_probe_read_u64 | block | - | INV:INV-PROC-EXEC-PROBE-1 | `3f544658a0fc` |
+| 665 | exec_probe_read_u64 | block | volatile,ptr-ops | INV:INV-PROC-EXEC-PROBE-1 | `a803f084862e` |
+| 679 | exec_free_user_page_trees | block | - | INV:INV-PROC-EXEC-FREETREE-1 | `f39d729d3457` |
+| 697 | exec_write_sigtramp | block | volatile,ptr-ops | INV:INV-PROC-EXEC-TRAMP-1 | `25d807f5ab9b` |
+| 711 | exec_mm_new_user | block | - | INV:INV-PROC-EXEC-MMNEW-1 | `7bf24c370af4` |
+| 724 | exec_switch_address_space | block | - | INV:INV-PROC-EXEC-SWITCH-1 | `c940b94f6b0c` |
+| 759 | exec_set_leaf_flags_range | block | - | INV:INV-LOCK-7 | `831485264349` |
+| 806 | exec_set_leaf_flags_range | block | - | INV:INV-LOCK-7 | `6a30b6029d54` |
+| 865 | exec_set_leaf_flags_range | block | - | INV:INV-LOCK-7 | `9723e8f16564` |
+| 885 | fork_save_parent_fpu | block | - | INV:INV-PROC-FORK-FPU-1 | `cf4c67d02243` |
+| 896 | fork_save_parent_vstate | block | - | INV:INV-PROC-FORK-FPU-1 | `2e9278a615ed` |
+| 907 | fork_save_parent_fpu | block | - | INV:INV-PROC-FORK-FPU-1 | `39e6cfb8b8c0` |
+| 916 | fork_fpu_save_for_switch | block | - | INV:INV-PROC-FORK-FPU-1 | `a6250429c1af` |
+| 927 | fork_pt_walk | block | - | INV:INV-PROC-FORK-WALK-1 | `208dd9fdb7da` |
+| 940 | fork_handle_cow_fault | block | - | INV:INV-PROC-FORK-COW-1 | `684f00c51d3f` |
+| 960 | fork_write_child_tid | block | volatile,ptr-ops | INV:INV-PROC-FORK-TIDWRITE-1 | `09e94e53b793` |
+| 973 | read_user_tp_register | block | asm | INV:INV-PROC-DIAG-1 | `4cee5568a23f` |
+| 993 | page_refcount | block | - | INV:INV-PROC-DIAG-1 | `0350894860da` |
+| 1003 | <module> | unsafe-impl | - | INV:INV-PROC-DIAG-1 | `78d5c319d12b` |
+| 1005 | <module> | unsafe-impl | - | INV:INV-PROC-DIAG-1 | `12b9c3709dc9` |
+| 1024 | pid_hash_unlink_store | block | - | INV:INV-PROC-PIDHASH-1 | `12d1c383cdb4` |
+| 1044 | ptrace_translate | block | - | INV:INV-PROC-PTRACE-WALK-1 | `d2366331527d` |
+| 1055 | ptrace_read_word | block | volatile,ptr-ops | INV:INV-PROC-PTRACE-MEM-1 | `6c09c427c25c` |
+| 1066 | ptrace_write_word | block | volatile,ptr-ops | INV:INV-PROC-PTRACE-MEM-1 | `ac6d68bb3f5a` |
+| 1079 | ptrace_copy_chunk | block | ptr-ops | INV:INV-PROC-PTRACE-MEM-1 | `53e23106a0b4` |
+| 1097 | ptrace_flush_icache | block | asm | INV:INV-PROC-PTRACE-ICOH-1 | `2a7dda623929` |
+| 1113 | ptrace_flush_icache | block | asm | INV:INV-PROC-PTRACE-ICOH-1 | `78380edea3f7` |
+| 1138 | ptrace_read_gregset | block | ptr-ops | INV:INV-PROC-PTRACE-GREG-1 | `ee1148570389` |
+| 1156 | ptrace_write_gregset | block | ptr-ops | INV:INV-PROC-PTRACE-GREG-1 | `29b8b715f524` |
+| 1171 | zeroed_siginfo | block | - | INV:INV-PROC-DIAG-1 | `176d2c1dccb8` |
+
+## ipc
+
+### kernel/src/ipc/binder.rs (56)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 460 | block_window | block | - | INV:INV-BINDER-BLOCKVIEW | `52da7be1fcf0` |
+| 470 | data_u32 | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `0e24c85797c9` |
+| 480 | write_data_u32 | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `e11e16f12831` |
+| 497 | data_obj | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `b2fb9afc3f36` |
+| 510 | write_data_obj | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `e25062e5b571` |
+| 527 | data_obj_mut | block | ptr-ops | INV:INV-BINDER-BLOCKVIEW | `668344c2b9eb` |
+| 538 | offsets_entry | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `eef4264f4e7f` |
+| 553 | extra_write_bytes | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `5c57ae8e3b0b` |
+| 568 | extra_window | block | - | INV:INV-BINDER-BLOCKVIEW | `ae1d31fe431a` |
+| 650 | pod_bytes | block | raw-construct,ptr-ops | INV:INV-BINDER-STAGE-POD | `473977ff0b3a` |
+| 662 | u32_at | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `64a18d93516c` |
+| 672 | set_u32 | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `e7771c555e52` |
+| 684 | write_u64_at | block | volatile,ptr-ops | INV:INV-BINDER-BLOCKVIEW | `4864c2560710` |
+| 764 | st | block | - | INV:INV-BINDER-HELD | `d22b44068926` |
+| 2261 | st | block | - | INV:INV-BINDER-HELD | `3c182e19d6e7` |
+| 2323 | im | block | - | INV:INV-BINDER-HELD | `75852233fe9e` |
+| 2453 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `485ad1fc20bb` |
+| 2454 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `01d6cadf32d4` |
+| 2455 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `c71901fcc7d6` |
+| 2456 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `fdc59b24d99c` |
+| 2457 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `287b8a41bf3f` |
+| 2458 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `25203be5983d` |
+| 2459 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `68ff703e5f31` |
+| 2460 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `49d8cad64f6c` |
+| 2461 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `5799759f7959` |
+| 2462 | <module> | unsafe-impl | - | INV:INV-FRAME-1 | `88a97810b508` |
+| 2621 | world_section_report | block | ptr-ops | INV:INV-BINDER-WORLDSEC | `f19b4fcd3cf3` |
+| 2723 | pm | block | ptr-ops | INV:INV-BINDER-HELD | `692531d75f02` |
+| 3136 | proc_of_file | block | ptr-ops | INV:INV-BINDER-PRIV | `1cd207a53e49` |
+| 3140 | proc_of_file | block | - | INV:INV-BINDER-PRIV | `8daab8f1bd04` |
+| 3149 | proc_ref | block | ptr-ops | INV:INV-BINDER-PRIV | `cee3fcceada2` |
+| 3150 | proc_ref | block | - | INV:INV-BINDER-PRIV | `9cb3f1d1f11f` |
+| 3239 | binder_close | block | - | INV:INV-BINDER-PRIV | `282b2535a751` |
+| 3243 | binder_close | block | - | INV:INV-BINDER-PRIV | `bb958a012cc9` |
+| 3244 | binder_close | block | - | INV:INV-BINDER-PRIV | `345e64ed1eb0` |
+| 3938 | binder_mmap_handler | block | ptr-ops | INV:INV-BINDER-HELD | `afe0028e165a` |
+| 4087 | binder_mmap_handler | block | - | INV:INV-BINDER-HELD | `21376096784b` |
+| 4104 | binder_mmap_handler | block | - | INV:INV-FRAME-1 | `f5f6fb6161a1` |
+| 4430 | binder_poll_wait | block | - | INV:INV-BINDER-HELD | `974ce843ca38` |
+| 4470 | binder_poll_unwait | block | - | INV:INV-KTASK-1 | `6330ddc899de` |
+| 4617 | entry_frame | block | - | INV:INV-SAFECALL-1 | `5ecd467f140c` |
+| 4624 | entry_frame | block | - | INV:INV-SAFECALL-1 | `0b90c99f4ec0` |
+| 4631 | entry_frame | block | - | INV:INV-SAFECALL-1 | `4dc840d30963` |
+| 4649 | entry_frame_sp | block | - | INV:INV-SAFECALL-1 | `2b6c3eb33daf` |
+| 4656 | entry_frame_sp | block | - | INV:INV-SAFECALL-1 | `622e031557cf` |
+| 4663 | entry_frame_sp | block | - | INV:INV-SAFECALL-1 | `a3c7df5a6f14` |
+| 4675 | probe_leaf | block | - | INV:INV-SAFECALL-1 | `761b742f2070` |
+| 4691 | probe_u32 | block | volatile,ptr-ops | INV:INV-SAFECALL-1 | `7a50104ab085` |
+| 4704 | probe_u64 | block | volatile,ptr-ops | INV:INV-SAFECALL-1 | `001c4ce585aa` |
+| 4720 | entry_frame_futex_x86 | block | - | INV:INV-SAFECALL-1 | `affbdbbbdadc` |
+| 4737 | stack_word | block | volatile,ptr-ops | INV:INV-SAFECALL-1 | `3f67e4f21922` |
+| 6218 | txn_hang_audit | block | - | INV:INV-BINDER-DIAG-COMM | `dd4b8a17a0c7` |
+| 6891 | bwr_park_audit | block | - | INV:INV-BINDER-ENTRYFRAME | `949e937468eb` |
+| 8064 | user_task_park_stack_w | block | - | INV:INV-BINDER-HELD | `a20bf887b77c` |
+| 9461 | bc_corruption_snapshot | block | raw-construct | INV:INV-BINDER-PROBE | `afec4f690353` |
+| 13076 | get | block | - | INV:INV-BINDER-PINTASK | `9e76f199ab6f` |
+
+### kernel/src/ipc/keys.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 1421 | sys_keyctl | block | ptr-ops | INV:INV-UACCESS-SAFE-1 | `bfae3af3cc5c` |
+
+### kernel/src/ipc/posix_mq.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 1210 | mq_fds_cleanup | block | - | INV:INV-KTASK-1 | `e503b71d162b` |
+
+### kernel/src/ipc/sysv_msg.rs (4)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 752 | sys_msgsnd | block | - | INV:INV-SYSV-UAPI-2 | `0ddc0e1b769e` |
+| 875 | sys_msgrcv | block | ptr-ops | INV:INV-SYSV-UAPI-2 | `397b22664996` |
+| 882 | sys_msgrcv | block | ptr-ops | INV:INV-SYSV-UAPI-2 | `36551e266ec0` |
+| 985 | sys_msgrcv | block | - | INV:INV-SYSV-UAPI-2 | `54937b7646ca` |
+
+### kernel/src/ipc/sysv_sem.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 873 | sys_semtimedop | block | ptr-ops | INV:INV-SYSV-UAPI-2 | `4de8fabbd10f` |
+| 888 | sys_semtimedop | block | ptr-ops | INV:INV-SYSV-UAPI-2 | `6857d945fb75` |
+| 1515 | sem_undo_exit | block | - | INV:INV-SYSV-UAPI-2 | `f7a295a8d542` |
+
+### kernel/src/ipc/sysv_shm.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 99 | drop | block | - | INV:INV-SYSV-UAPI-2 | `2a6833798be7` |
+| 1037 | sys_shmat | block | - | INV:INV-SYSV-UAPI-2 | `94ccd5ae0d70` |
+
+## <top>
+
+### kernel/src/boot_edges.rs (11)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 26 | image_end_va | block | - | INV:INV-BOOT-SYM-1 | `cb0e190ffe6c` |
+| 35 | set_va_pa_offset | block | - | INV:INV-BOOT-SETUP-1 | `282dfca48eac` |
+| 49 | zeropage_initrd_hint | block | volatile,ptr-ops | INV:INV-BOOT-ZEROPAGE-1 | `20569c847531` |
+| 50 | zeropage_initrd_hint | block | volatile,ptr-ops | INV:INV-BOOT-ZEROPAGE-1 | `5d63c3051dfd` |
+| 80 | regions_from_arch_boot | block | - | INV:INV-BOOT-REGIONS-1 | `711b79fe900c` |
+| 90 | regions_from_arch_boot | block | - | INV:INV-BOOT-REGIONS-1 | `023ec86bfeb7` |
+| 103 | panic_hex | block | raw-construct | INV:INV-BOOT-PANICBUF-1 | `585d9a9c4fcd` |
+| 125 | rawframes_line | block | volatile,ptr-ops | INV:INV-BOOT-RAWFRAMES-1 | `c17c4ef06603` |
+| 171 | x86_panic_reset | block | asm | INV:INV-SYSC-4 | `2c1ec67bfcb6` |
+| 202 | x86_reboot_pulse | block | - | INV:INV-SYSC-4 | `277248b062e2` |
+| 215 | sbi_shutdown_ecall | block | asm | INV:INV-SYSC-4 | `f5c61d6c4e1d` |
+
+### kernel/src/cmdline.rs (5)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 87 | fdt_u8 | block | - | INV:INV-FDT-1 | `a3b13050e04a` |
+| 96 | fdt_add | block | - | INV:INV-FDT-1 | `eb3427228d3b` |
+| 103 | fdt_u32 | block | ptr-ops | INV:INV-FDT-1 | `3ca06198a012` |
+| 254 | parse_memory_regions | block | - | INV:INV-FDT-1 | `072d12760f3e` |
+| 723 | get_cmdline | block | raw-construct | INV:INV-FDT-1 | `4b4dca768f8d` |
+
+### kernel/src/console.rs (8)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 226 | putc | block | asm | INV:F14 | `18dfc212f7cd` |
+| 238 | putc | block | asm | INV:F14 | `5487b050e09a` |
+| 354 | puts_batch | block | asm | INV:F14 | `35d6cd515c44` |
+| 373 | puts_batch | block | asm | INV:F14 | `18129d414139` |
+| 436 | puts_batch | block | asm | INV:F14 | `b895ccab4e45` |
+| 633 | write_reg | block | - | INV:INV-MMIO-1 | `3893094c43f8` |
+| 639 | read_reg | block | - | INV:INV-MMIO-1 | `0365181130ff` |
+| 933 | uart_data_ready | block | asm | INV:F14 | `b6ebbce546dc` |
+
+### kernel/src/cov.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 77 | capture_profile | block | - | INV:INV-COV-1 | `9ec0f2614cfb` |
+
+### kernel/src/init.rs (6)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 36 | init_task_storage_addr | block | - | INV:F12 | `9797c931014d` |
+| 188 | create_and_start_init_process | block | - | INV:F12 | `5273da69150a` |
+| 379 | load_and_setup_elf | block | - | INV:F12 | `4f61a30133d8` |
+| 395 | load_and_setup_elf | block | - | INV:F12 | `3f2ef49433bf` |
+| 420 | load_and_setup_elf | block | - | INV:F12 | `a03a8777a330` |
+| 428 | load_and_setup_elf | block | ffi | INV:F12 | `92625e6084ba` |
+
+### kernel/src/initrd.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 102 | load | block | raw-construct,ptr-ops | INV:INV-FDT-1 | `f7211708faa1` |
+
+### kernel/src/lib.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 1772 | rust_main_impl | block | asm | INV:INV-BOOT-ZEROPAGE-1 | `2a0cc5ffe1e4` |
+
+### kernel/src/list.rs (7)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 73 | <module> | unsafe-fn | - | INV:INV-LIST-1 | `0953597665ba` |
+| 92 | <module> | unsafe-fn | - | INV:INV-LIST-1 | `d018f0b94a39` |
+| 108 | <module> | unsafe-fn | ptr-ops | INV:INV-LIST-1 | `c48b7421a0d8` |
+| 140 | <module> | unsafe-fn | ptr-ops | INV:INV-LIST-1 | `f0501376a1be` |
+| 156 | <module> | unsafe-fn | - | INV:INV-LIST-1 | `e21862b2c335` |
+| 194 | <module> | unsafe-fn | - | INV:INV-LIST-1 | `9f331e6c8d28` |
+| 218 | offset | block | - | INV:INV-LIST-1 | `e4c86270ea95` |
+
+### kernel/src/printk.rs (4)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 111 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `7d9e01d58276` |
+| 130 | ring_rec | block | - | INV:INV-STATIC-CELL-1 | `49d3b72c6b32` |
+| 142 | ring_rec_mut | block | - | INV:INV-STATIC-CELL-1 | `7065f11b4033` |
+| 2134 | init_logger | block | - | INV:INV-FS-GLOBALSB-1 | `0f71f7e1f40d` |
+
+### kernel/src/sbi.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 62 | sbi_system_reset | block | asm | INV:F16 | `cf8d6c7c915d` |
+| 98 | send_ipi | block | asm | INV:F16 | `e7cf147a1188` |
+
+### kernel/src/signal.rs (15)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 152 | <module> | unsafe-extern | ffi | INV:INV-TASKREF-1 | `77543acc7a19` |
+| 250 | <module> | unsafe-impl | - | INV:INV-TASKREF-1 | `bb61c3274310` |
+| 251 | <module> | unsafe-impl | - | INV:INV-TASKREF-1 | `319c85df582f` |
+| 1346 | do_signal | block | - | INV:INV-TASKREF-1 | `a2fb3416789f` |
+| 1468 | do_signal | block | - | INV:INV-TASKREF-1 | `805706d02651` |
+| 1634 | restart_syscall_no_handler | block | - | INV:INV-TASKREF-1 | `6fd35f232873` |
+| 2222 | restore_sigcontext_aarch64 | block | - | INV:INV-PROC-FRAME-1 | `bb36993612a3` |
+| 2333 | restore_sigcontext_riscv64 | block | - | INV:INV-PROC-FRAME-1 | `0668989f79c4` |
+| 2691 | restore_sigcontext_x86_64 | block | - | INV:INV-PROC-FRAME-1 | `b1a077509734` |
+| 2800 | handle_default_signal | block | ptr-ops | INV:INV-TASKREF-1 | `9c474d1343a3` |
+| 2844 | handle_default_signal | block | ptr-ops | INV:INV-TASKREF-1 | `8bce7348cc09` |
+| 2990 | abort_reason_dump | block | - | INV:INV-TASKREF-1 | `16d218de9cdc` |
+| 3023 | abort_reason_dump | block | - | INV:INV-TASKREF-1 | `a68e17280390` |
+| 3761 | park_stopped_task | block | - | INV:INV-TASKREF-1 | `9d63af90ad84` |
+| 3963 | signal_wake_up_state | block | - | INV:INV-TASKREF-1 | `6abdda5e89b3` |
+
+### kernel/src/timer.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 1362 | deliver_fired | block | - | INV:INV-KTASK-1 | `efe216e05a3d` |
+| 1387 | deliver_fired | block | - | INV:INV-KTASK-1 | `b8157e830131` |
+| 1778 | ww_heartbeat | block | volatile,ptr-ops | INV:INV-KTASK-1 | `488897077299` |
+
+## net
+
+### kernel/src/net/buffer.rs (24)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 131 | <module> | unsafe-impl | - | INV:INV-SKB-1 | `c199dd65972c` |
+| 132 | <module> | unsafe-impl | - | INV:INV-SKB-1 | `ef14f3555220` |
+| 179 | alloc | block | - | INV:INV-SKB-1 | `47dc809c9b7d` |
+| 185 | alloc | block | - | INV:INV-SKB-1 | `3d88d9635152` |
+| 188 | alloc | block | - | INV:INV-SKB-1 | `a262901af321` |
+| 228 | release | block | - | INV:INV-SKB-1 | `fdaaa6aef7e5` |
+| 260 | skb_put | block | - | INV:INV-SKB-1 | `d8651b37d9b7` |
+| 283 | skb_push | block | - | INV:INV-SKB-1 | `7768320c41d1` |
+| 305 | skb_pull | block | - | INV:INV-SKB-1 | `5b298bcc1f41` |
+| 331 | skb_reserve | block | - | INV:INV-SKB-1 | `467be5061495` |
+| 352 | skb_put_data | block | ptr-ops | INV:INV-SKB-1 | `e254d67bc4fd` |
+| 427 | data_slice | block | raw-construct | INV:INV-SKB-1 | `c88695a2e05c` |
+| 439 | data_slice_at | block | raw-construct | INV:INV-SKB-1 | `4a63bdeb2d4f` |
+| 439 | data_slice_at | block | raw-construct | INV:INV-SKB-1 | `33e683c6236f` |
+| 452 | hdr | block | ptr-ops | INV:INV-SKB-1 | `b0c403c44ca7` |
+| 464 | hdr_mut | block | ptr-ops | INV:INV-SKB-1 | `207a0af997a9` |
+| 479 | hdr_and_tail | block | raw-construct,ptr-ops | INV:INV-SKB-1 | `b68f3312bd13` |
+| 501 | push_hdr | block | - | INV:INV-SKB-1 | `fc711e3b8a81` |
+| 513 | put_hdr | block | - | INV:INV-SKB-1 | `3ab5e2c2abf8` |
+| 524 | push_bytes | block | ptr-ops | INV:INV-SKB-1 | `decc6bf84076` |
+| 534 | push_hdr_val | block | ptr-ops | INV:INV-SKB-1 | `37aaadcff015` |
+| 564 | skb_copy_bits | block | ptr-ops | INV:INV-SKB-1 | `cb41001f2c27` |
+| 616 | hdr_view | block | ptr-ops | INV:INV-SKB-1 | `480b739ccfb0` |
+| 626 | hdr_view_mut | block | ptr-ops | INV:INV-SKB-1 | `53d041b24aee` |
+
+### kernel/src/net/ipv4/route.rs (5)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 192 | route_lookup | block | - | INV:INV-SENDSYNC-1 | `d5bcc5061d37` |
+| 227 | route_add | block | - | INV:INV-SENDSYNC-1 | `1f878e70e27c` |
+| 241 | route_remove | block | - | INV:INV-SENDSYNC-1 | `a0a93d496c52` |
+| 248 | route_clear | block | - | INV:INV-SENDSYNC-1 | `9b8c387afc2b` |
+| 255 | route_dump | block | - | INV:INV-SENDSYNC-1 | `b709a3bcc5f7` |
+
+### kernel/src/net/ipv6/mod.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 391 | from_bytes | block | ptr-ops | INV:INV-SENDSYNC-1 | `5a450cff93a1` |
+| 435 | ipv6_push_header | block | ptr-ops | INV:INV-SENDSYNC-1 | `282c4d0a5b2d` |
+
+### kernel/src/net/mod.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 51 | file_arc | block | - | INV:INV-NETARC-1 | `a28c7f700314` |
+| 64 | take_file_arc | block | - | INV:INV-NETARC-1 | `6efd8fa6f417` |
+
+### kernel/src/net/netlink.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 515 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `eb396fff1d48` |
+
+### kernel/src/net/raw.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 115 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `7381115d08fc` |
+
+### kernel/src/net/socket.rs (5)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 298 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `f1f73f496b2e` |
+| 1438 | checked_socket_ptr | block | volatile,ptr-ops | INV:INV-SENDSYNC-1 | `04398b981b32` |
+| 1439 | checked_socket_ptr | block | volatile,ptr-ops | INV:INV-SENDSYNC-1 | `18191190540e` |
+| 1496 | socket_borrow | block | ptr-ops | INV:INV-SENDSYNC-1 | `2bcb0c9a889f` |
+| 1632 | socket_close | block | ptr-ops | INV:INV-NETARC-1 | `f8d0aa39eb73` |
+
+### kernel/src/net/tcp.rs (2)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 3504 | tcp_socket_table_mut | block | - | INV:INV-SLOT-3 | `95363a269569` |
+| 3595 | tcp_socket_table_ref | block | - | INV:INV-SKB-1 | `079294f662c3` |
+
+### kernel/src/net/udp.rs (6)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 42 | from_bytes | block | ptr-ops | INV:INV-SENDSYNC-1 | `efbbdf35dfa8` |
+| 315 | udp_socket_get | block | - | INV:INV-SENDSYNC-1 | `a460c2a8a672` |
+| 325 | udp_socket_read | block | - | INV:INV-SENDSYNC-1 | `bbe9bd3cf980` |
+| 335 | udp_table_mut | block | - | INV:INV-SENDSYNC-1 | `ece64b0dbdc9` |
+| 340 | udp_table_ref | block | - | INV:INV-SENDSYNC-1 | `d5b271f93721` |
+| 1499 | udp_rcv | block | raw-construct | INV:INV-SENDSYNC-1 | `50103f045ed3` |
+
+### kernel/src/net/unix.rs (5)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 322 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `2148c63c6805` |
+| 965 | unix_wait_round | block | ptr-ops | INV:INV-SENDSYNC-1 | `84209e430f36` |
+| 3268 | unix_write_user | block | ptr-ops | INV:INV-NETARC-1 | `0abb6c86c8c2` |
+| 3327 | oh67_unix_ready | block | ptr-ops | INV:INV-NETARC-1 | `83750d4e6f27` |
+| 4198 | unix_park_audit | block | ptr-ops | INV:INV-SENDSYNC-1 | `f719f9b45dc2` |
 
 ## safety
+
+### kernel/src/safety/bytes.rs (7)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 43 | bytes_of | block | raw-construct,ptr-ops | INV:INV-CBYTES-1 | `e9ebe794b07b` |
+| 52 | bytes_of_mut | block | ptr-ops | INV:INV-CBYTES-1 | `5db301ab0d64` |
+| 65 | from_bytes | block | ptr-ops | INV:INV-CBYTES-2 | `ee1f13fde206` |
+| 76 | read_at | block | ptr-ops | INV:INV-CBYTES-2 | `10ab0a12da22` |
+| 88 | write_at | block | ptr-ops | INV:INV-CBYTES-2 | `03820be49519` |
+| 103 | bytes_of_slice | block | raw-construct,ptr-ops | INV:INV-CBYTES-1 | `cde3760bd577` |
+| 113 | bytes_of_slice_mut | block | ptr-ops | INV:INV-CBYTES-1 | `b92fddeb81f6` |
 
 ### kernel/src/safety/call.rs (1)
 
@@ -7354,33 +3592,40 @@ census id is accounted for here.
 |------|----|------|------------|----------|----|
 | 109 | safety_cast | block | - | INV:INV-SAFECAST-1 | `c9630bcedbda` |
 
-### kernel/src/safety/dma.rs (10)
+### kernel/src/safety/dma.rs (11)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 61 | new | block | - | INV:INV-DMA-1 | `c42f1426d8fc` |
-| 111 | carve_array | block | ptr-ops | GAP | `6f057209725f` |
-| 135 | carve_array_aligned | block | ptr-ops | GAP | `4cdba45b59e5` |
-| 182 | read_volatile_at | block | volatile,ptr-ops | GAP | `9eb9b5f818fe` |
-| 193 | write_volatile_at | block | volatile,ptr-ops | GAP | `a962016216a8` |
-| 201 | drop | block | - | GAP | `60ac02e498ca` |
-| 241 | read_volatile | block | volatile | GAP | `de1100521e66` |
-| 251 | write_volatile | block | volatile | GAP | `fcee3c7825f9` |
-| 261 | deref | block | - | GAP | `bec96ca1d959` |
-| 269 | deref_mut | block | - | GAP | `b4a7ba1c5133` |
+| 67 | new | block | - | INV:INV-DMA-1 | `6561c2c99b10` |
+| 118 | carve_array | block | ptr-ops | INV:INV-DMA-2 | `17df65bf21e5` |
+| 142 | carve_array_aligned | block | ptr-ops | INV:INV-DMA-2 | `89f073f60525` |
+| 204 | read_volatile_at_inner | block | volatile,ptr-ops | INV:INV-DMA-3 | `8d115d3dd3a8` |
+| 228 | write_volatile_at_inner | block | volatile,ptr-ops | INV:INV-DMA-3 | `5a65b3608b79` |
+| 267 | pkey_target | block | ptr-ops | INV:INV-DMA-3 | `2d4fd87367e1` |
+| 275 | drop | block | - | INV:INV-DMA-1 | `4db522cfac83` |
+| 316 | read_volatile | block | volatile | INV:INV-DMA-3 | `bda8fa1a6f17` |
+| 326 | write_volatile | block | volatile | INV:INV-DMA-2 | `dcccdb5addb3` |
+| 336 | deref | block | - | INV:INV-DMA-2 | `8b552e279ee2` |
+| 344 | deref_mut | block | - | INV:INV-DMA-2 | `75e490d31677` |
+
+### kernel/src/safety/frame.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 73 | read_u64 | block | volatile,ptr-ops | INV:INV-WINDOW-3 | `6f6b5de8ba55` |
 
 ### kernel/src/safety/mmio.rs (8)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 69 | read_u8 | block | volatile | GAP | `ea4995f06791` |
-| 77 | read_u16 | block | volatile | GAP | `d0de44c2de3f` |
-| 88 | read_u32 | block | volatile | GAP | `6a9f2a61ee05` |
-| 96 | read_u64 | block | volatile | GAP | `4559055d9466` |
-| 105 | write_u8 | block | volatile | GAP | `e258ce79d370` |
-| 113 | write_u16 | block | volatile | GAP | `9d3261e2105d` |
-| 121 | write_u32 | block | volatile | GAP | `0e83f52511df` |
-| 129 | write_u64 | block | volatile | GAP | `f747d0d8b738` |
+| 85 | read_u8 | block | volatile | INV:INV-MMIO-2 | `dcd9a439ae40` |
+| 93 | read_u16 | block | volatile | INV:INV-MMIO-2 | `b49a939242c1` |
+| 104 | read_u32 | block | volatile | INV:INV-MMIO-2 | `4d0636462a74` |
+| 112 | read_u64 | block | volatile | INV:INV-MMIO-1 | `08a4e1f973fa` |
+| 149 | write_u8 | block | volatile | INV:INV-MMIO-2 | `97af807c22a0` |
+| 157 | write_u16 | block | volatile | INV:INV-MMIO-2 | `6d3fb1514483` |
+| 165 | write_u32 | block | volatile | INV:INV-MMIO-2 | `85bd95411e68` |
+| 173 | write_u64 | block | volatile | INV:INV-MMIO-1 | `1fb79d6dc81d` |
 
 ### kernel/src/safety/ptr.rs (13)
 
@@ -7396,24 +3641,163 @@ census id is accounted for here.
 | 162 | drop | block | ptr-ops | INV:INV-KPTR-3 | `fb5867cbcd6b` |
 | 175 | <module> | unsafe-impl | - | INV:INV-KPTR-2 | `39a29532fbbc` |
 | 176 | <module> | unsafe-impl | - | INV:INV-KPTR-2 | `bcbb91e2da7a` |
-| 209 | from_static | block | raw-construct | GAP | `12adffd5e523` |
+| 209 | from_static | block | raw-construct | INV:INV-SREF-1 | `12adffd5e523` |
 | 220 | <module> | unsafe-fn | ptr-ops | INV:INV-KPTR-2 | `276685cee5f2` |
-| 229 | get | block | - | GAP | `bcbc4136a6b9` |
+| 229 | get | block | - | INV:INV-SREF-1 | `bcbc4136a6b9` |
 
-## trace
-
-### kernel/src/trace/mod.rs (8)
+### kernel/src/safety/ring.rs (5)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 96 | <module> | unsafe-impl | - | GAP | `d67977f74c18` |
-| 97 | <module> | unsafe-impl | - | GAP | `e78ed1628925` |
-| 2842 | event_pid_passes | block | - | GAP | `b97ff1a19580` |
-| 2992 | <module> | unsafe-impl | - | GAP | `7de26b402a67` |
-| 2993 | <module> | unsafe-impl | - | GAP | `14e0042efec9` |
-| 3045 | push | block | ptr-ops | GAP | `ed9b65e18f95` |
-| 3146 | record | block | - | GAP | `45f50f3773d2` |
-| 3315 | save_snapshot | block | ptr-ops | GAP | `c7fb5d3f6f58` |
+| 53 | <module> | unsafe-impl | - | INV:INV-RING-1 | `6d2bdbf5929a` |
+| 54 | <module> | unsafe-impl | - | INV:INV-RING-1 | `448bfc145b8b` |
+| 90 | put | block | - | INV:INV-RING-1 | `3e9ad91942c9` |
+| 111 | get | block | ptr-ops | INV:INV-RING-3 | `6de4708f56a1` |
+| 112 | get | block | volatile,ptr-ops | INV:INV-RING-3 | `3e84c149c350` |
+
+### kernel/src/safety/slot.rs (5)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 48 | <module> | unsafe-impl | - | INV:INV-SLOT-1 | `2f5a1b70f46e` |
+| 49 | <module> | unsafe-impl | - | INV:INV-SLOT-1 | `40b495dbacb8` |
+| 78 | publish_with_addr | block | - | INV:INV-SLOT-1 | `5dfa44f2d375` |
+| 93 | get | block | - | INV:INV-SLOT-1 | `1c7ff60ddb6a` |
+| 108 | get_mut_locked | block | - | INV:INV-SLOT-1 | `96c388aa730b` |
+
+## perf
+
+### kernel/src/perf/mod.rs (40)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 317 | refresh_wanted_bits | block | ptr-ops | INV:INV-PERF-EV-1 | `86144efb5995` |
+| 434 | ring_covers | block | ptr-ops | INV:INV-PERF-EV-1 | `3ec7c7158127` |
+| 485 | register | block | - | INV:INV-PERF-EV-1 | `616525818e21` |
+| 507 | unregister | block | ptr-ops | INV:INV-PERF-EV-1 | `82df3f594020` |
+| 689 | ring_slice | block | - | INV:INV-PERF-EV-1 | `b44e7240ed1f` |
+| 705 | ring_put | block | ptr-ops | INV:INV-PERF-EV-1 | `6182b2517a94` |
+| 720 | ring_read_user_tail | block | volatile,ptr-ops | INV:INV-PERF-EV-1 | `56ba5ee7d132` |
+| 731 | ring_publish_head | block | volatile,ptr-ops | INV:INV-PERF-EV-1 | `4de3a60b3ce4` |
+| 752 | ring_audit | block | - | INV:INV-PERF-EV-1 | `16c33caa7419` |
+| 902 | kernel_callchain | block | volatile,ptr-ops | INV:INV-PERF-EV-1 | `b83944d118a7` |
+| 951 | softirq_tick | block | ptr-ops | INV:INV-PERF-EV-1 | `65378b285aea` |
+| 1014 | softirq_tick | block | - | INV:INV-PERF-EV-1 | `003bb8f4d09e` |
+| 1137 | hook_comm | block | ptr-ops | INV:INV-PERF-EV-1 | `5c5a1e70f074` |
+| 1186 | hook_mmap2 | block | ptr-ops | INV:INV-PERF-EV-1 | `fb7b7748d7ea` |
+| 1213 | hook_fork | block | ptr-ops | INV:INV-PERF-EV-1 | `1a1a64b40027` |
+| 1238 | hook_exit | block | ptr-ops | INV:INV-PERF-EV-1 | `abad53b11401` |
+| 1260 | read_value | block | - | INV:INV-PERF-EV-1 | `11e8b78af1b5` |
+| 1280 | read_value | block | - | INV:INV-PERF-EV-1 | `dad09758d69d` |
+| 1360 | event_of | block | - | INV:INV-PERF-EV-1 | `5d42d6c751dd` |
+| 1362 | event_of | block | ptr-ops | INV:INV-PERF-EV-1 | `66ef62da3828` |
+| 1366 | perf_close | block | - | INV:INV-PERF-EV-1 | `0ff5a2751224` |
+| 1368 | perf_close | block | ptr-ops | INV:INV-PERF-EV-1 | `4cee4deba4f9` |
+| 1392 | perf_close | block | - | INV:INV-PERF-EV-1 | `cf25b7c139ea` |
+| 1419 | perf_close | block | ptr-ops | INV:INV-PERF-EV-1 | `befee9ae9fb8` |
+| 1422 | perf_close | block | - | INV:INV-PERF-EV-1 | `7ca0d635536e` |
+| 1521 | perf_mmap_handler | block | - | INV:INV-PERF-EV-1 | `a19b03add9d8` |
+| 1534 | perf_mmap_handler | block | ptr-ops | INV:INV-PERF-EV-1 | `07aca065af0c` |
+| 1648 | perf_mmap_handler | block | - | INV:INV-PERF-EV-1 | `1bb7c8ae2be4` |
+| 1662 | perf_mmap_handler | block | - | INV:INV-PERF-EV-1 | `711bac511ab5` |
+| 1675 | perf_mmap_handler | block | volatile,ptr-ops | INV:INV-PERF-EV-1 | `60696b89bed3` |
+| 1773 | perf_ioctl | block | ptr-ops | INV:INV-PERF-EV-1 | `abd0023653e1` |
+| 1786 | perf_ioctl | block | ptr-ops | INV:INV-PERF-EV-1 | `724cbc59666d` |
+| 1842 | sys_perf_event_open | block | ptr-ops | INV:INV-PERF-EV-1 | `12a5f1c87bb4` |
+| 1854 | sys_perf_event_open | block | ptr-ops | INV:INV-PERF-EV-1 | `d542adcd2837` |
+| 1977 | sys_perf_event_open | block | - | INV:INV-PERF-EV-1 | `a7bfc7776f80` |
+| 1994 | sys_perf_event_open | block | - | INV:INV-PERF-EV-1 | `e67578e32d6c` |
+| 2079 | sys_perf_event_open | block | - | INV:INV-PERF-EV-1 | `74cf5c506109` |
+| 2085 | sys_perf_event_open | block | - | INV:INV-PERF-EV-1 | `204b845be929` |
+| 2098 | sys_perf_event_open | block | - | INV:INV-PERF-EV-1 | `db300777e7e6` |
+| 2103 | sys_perf_event_open | block | - | INV:INV-PERF-EV-1 | `f7371cf5593f` |
+
+## syscall
+
+### kernel/src/syscall/edges.rs (21)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 59 | list_first | block | - | INV:INV-SYSC-1 | `0e1571e4fab5` |
+| 68 | list_next | block | - | INV:INV-SYSC-1 | `f49b54e02c57` |
+| 80 | list_entry | block | ptr-ops | INV:INV-SYSC-1 | `2bb0379f2488` |
+| 92 | list_entry_mut | block | ptr-ops | INV:INV-SYSC-1 | `533b6bc2c4dd` |
+| 103 | list_link_tail | block | - | INV:INV-SYSC-1 | `1f325ab448d9` |
+| 111 | list_unlink | block | - | INV:INV-SYSC-1 | `77a52e19abb7` |
+| 123 | <module> | unsafe-impl | - | INV:INV-SYSC-1 | `92df503eb9b7` |
+| 149 | boxed_ref | block | - | INV:INV-SYSC-2 | `f23c7871c7f8` |
+| 161 | boxed_mut | block | - | INV:INV-SYSC-2 | `d5ac7291073f` |
+| 173 | boxed_drop | block | - | INV:INV-SYSC-2 | `47e9983d2262` |
+| 222 | pidfd_data_of | block | - | INV:INV-SYSC-5 | `c25ecafcdc2d` |
+| 242 | file_inode_set_pre_publish | block | - | INV:INV-SYSC-7 | `ae145750b199` |
+| 270 | arch_map_page | block | - | INV:INV-SYSC-8 | `1ceb10463953` |
+| 290 | unmap_user_leaf_locked | block | - | INV:INV-SYSC-8 | `66e43baab900` |
+| 316 | copy_page_linear | block | ptr-ops | INV:INV-SYSC-8 | `67cd79c3c08b` |
+| 339 | page_desc_of | block | - | INV:INV-SYSC-8 | `2fd50422e5c1` |
+| 455 | pt_walk_writable_phys | block | ptr-ops | INV:INV-SYSC-8 | `c5b10999c2cc` |
+| 462 | pt_walk_writable_phys | block | - | INV:INV-SYSC-8 | `05da3f266a14` |
+| 482 | pt_walk_writable_phys | block | ptr-ops | INV:INV-SYSC-8 | `8b8991593be0` |
+| 509 | file_write_page | block | ptr-ops | INV:INV-SYSC-8 | `f9047ce4cd64` |
+| 528 | arch_map_user_page | block | - | INV:INV-SYSC-8 | `c60d1b097b57` |
+
+## io_uring
+
+### kernel/src/io_uring/mod.rs (19)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 218 | unref | block | ptr-ops | INV:INV-IOURING-REGION-1 | `523085018aed` |
+| 236 | drop | block | - | INV:INV-IOURING-REGION-1 | `3334bf7f7e2d` |
+| 287 | alloc_ring_region | block | ptr-ops,addr-arith | INV:INV-IOURING-REGION-1 | `77e3ca609776` |
+| 294 | alloc_ring_region | block | ptr-ops | INV:INV-IOURING-REGION-1 | `650a906bbaa4` |
+| 316 | free_ring_region | block | - | INV:INV-IOURING-REGION-1 | `96a9e78c36e5` |
+| 459 | pin_ring | block | - | INV:INV-IOURING-RING-1 | `f6e8e80872d9` |
+| 475 | io_uring_close | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `068ff7327abc` |
+| 514 | io_uring_mmap_handler | block | ptr-ops | INV:INV-FS-FILEPRIV-1 | `f171eaed5f0f` |
+| 583 | io_uring_mmap_handler | block | - | INV:INV-FS-FILEPRIV-1 | `30b893e074d7` |
+| 894 | sqe_at | block | volatile,ptr-ops | INV:INV-IOURING-RING-1 | `3269e217adfa` |
+| 902 | cqe_write | block | volatile,ptr-ops | INV:INV-IOURING-RING-1 | `435543bbd378` |
+| 1024 | sys_io_uring_setup | block | ptr-ops | INV:INV-IOURING-RING-1 | `650f21c3b87d` |
+| 1032 | sys_io_uring_setup | block | ptr-ops | INV:INV-IOURING-RING-1 | `720415bd1c6f` |
+| 1073 | sys_io_uring_enter | block | - | INV:INV-IOURING-RING-1 | `42b9da28afd0` |
+| 1079 | sys_io_uring_enter | block | - | INV:INV-IOURING-RING-1 | `3fd09b4f3ef7` |
+| 1104 | sys_io_uring_enter | block | volatile,ptr-ops | INV:INV-IOURING-RING-1 | `7c37b17652b2` |
+| 1107 | sys_io_uring_enter | block | volatile,ptr-ops | INV:INV-IOURING-RING-1 | `5c0f465a62bf` |
+| 1140 | sys_io_uring_register | block | - | INV:INV-IOURING-RING-1 | `754e3c8e4281` |
+| 1146 | sys_io_uring_register | block | - | INV:INV-IOURING-RING-1 | `215fc6899e61` |
+
+## interrupt
+
+### kernel/src/interrupt/irqdesc.rs (1)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 776 | handle_fasteoi_nmi | block | transmute | INV:F19 | `ba379cc191ef` |
+
+### kernel/src/interrupt/softirq.rs (3)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 563 | __do_softirq | block | no-preempt | INV:INV-KTASK-1 | `b066da552489` |
+| 571 | __do_softirq | block | - | INV:INV-KTASK-1 | `85a923cb4a39` |
+| 572 | __do_softirq | block | - | INV:INV-KTASK-1 | `4a340b7215a0` |
+
+### kernel/src/interrupt/tasklet.rs (12)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 138 | tasklet_schedule | block | ptr-ops | INV:INV-TASKLET-1 | `199cb8a9abe9` |
+| 161 | tasklet_hi_schedule | block | ptr-ops | INV:INV-TASKLET-1 | `2a588d1d5faf` |
+| 188 | tasklet_kill | block | - | INV:INV-TASKLET-1 | `984093fa67ee` |
+| 210 | <module> | unsafe-fn | - | INV:INV-TASKLET-1 | `410d703ef818` |
+| 214 | splice_all | block | - | INV:INV-TASKLET-1 | `4e87c2fd34de` |
+| 230 | <module> | unsafe-fn | ptr-ops,layout-meta | INV:INV-TASKLET-1 | `5726775b3ac7` |
+| 235 | drain_tasklet_list | block | ptr-ops,layout-meta | INV:INV-TASKLET-1 | `2e7fda1ab3fe` |
+| 292 | tasklet_action | block | - | INV:INV-TASKLET-1 | `d80b690270dc` |
+| 297 | tasklet_action | block | - | INV:INV-TASKLET-1 | `d19583b4555b` |
+| 309 | tasklet_hi_action | block | - | INV:INV-TASKLET-1 | `0e161b714e09` |
+| 313 | tasklet_hi_action | block | - | INV:INV-TASKLET-1 | `8537859f7d67` |
+| 327 | init | block | - | INV:INV-TASKLET-1 | `032865502fcb` |
 
 ## security
 
@@ -7421,23 +3805,36 @@ census id is accounted for here.
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 33 | call | block | - | GAP | `1c2b2e900fe7` |
-| 45 | call | block | - | GAP | `5b0b1fc918ad` |
+| 33 | call | block | - | INV:INV-STATIC-CELL-1 | `1c2b2e900fe7` |
+| 45 | call | block | - | INV:INV-STATIC-CELL-1 | `5b0b1fc918ad` |
 
 ### kernel/src/security/lsm.rs (4)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 116 | register_lsm | block | - | GAP | `d1bfa3942a3b` |
-| 146 | chain_is_capability_only | block | - | GAP | `9ae42a35b245` |
-| 154 | security_hook_call | block | - | GAP | `c6cf5be8265c` |
-| 194 | lsm_count | block | - | GAP | `1e87468c6322` |
+| 116 | register_lsm | block | - | INV:INV-STATIC-CELL-1 | `d1bfa3942a3b` |
+| 146 | chain_is_capability_only | block | - | INV:INV-STATIC-CELL-1 | `9ae42a35b245` |
+| 154 | security_hook_call | block | - | INV:INV-STATIC-CELL-1 | `c6cf5be8265c` |
+| 194 | lsm_count | block | - | INV:INV-STATIC-CELL-1 | `1e87468c6322` |
 
 ### kernel/src/security/mod.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 93 | security_init | block | - | GAP | `9cca858d50da` |
+| 93 | security_init | block | - | INV:INV-STATIC-CELL-1 | `9cca858d50da` |
+
+## trace
+
+### kernel/src/trace/mod.rs (6)
+
+| line | fn | kind | categories | artifact | id |
+|------|----|------|------------|----------|----|
+| 96 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `d67977f74c18` |
+| 97 | <module> | unsafe-impl | - | INV:INV-SENDSYNC-1 | `e78ed1628925` |
+| 2993 | <module> | unsafe-impl | - | INV:INV-TRACERING-1 | `783b79edb487` |
+| 2994 | <module> | unsafe-impl | - | INV:INV-TRACERING-1 | `d07ead523b93` |
+| 3004 | slot | block | - | INV:INV-TRACERING-1 | `b6cd85071784` |
+| 3015 | slot_mut | block | - | INV:INV-TRACERING-1 | `ce551e850567` |
 
 ## module
 
@@ -7445,10 +3842,10 @@ census id is accounted for here.
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 367 | sys_init_module_impl | block | ptr-ops | GAP | `52943d9a2124` |
-| 404 | sys_finit_module_impl | block | - | GAP | `b4bc10a3f4ca` |
-| 417 | sys_finit_module_impl | block | - | GAP | `86c8618086f5` |
-| 450 | sys_delete_module_impl | block | ptr-ops | GAP | `57f2aefee6f0` |
+| 367 | sys_init_module_impl | block | ptr-ops | INV:INV-STATIC-CELL-1 | `52943d9a2124` |
+| 404 | sys_finit_module_impl | block | - | INV:INV-STATIC-CELL-1 | `b4bc10a3f4ca` |
+| 417 | sys_finit_module_impl | block | - | INV:INV-STATIC-CELL-1 | `86c8618086f5` |
+| 450 | sys_delete_module_impl | block | ptr-ops | INV:INV-STATIC-CELL-1 | `57f2aefee6f0` |
 
 ## timer
 
@@ -7456,10 +3853,10 @@ census id is accounted for here.
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 204 | can_stop_full_tick | block | - | GAP | `1b66af609995` |
+| 208 | can_stop_full_tick | block | - | INV:INV-KTASK-1 | `f60564a41229` |
 
 ### kernel/src/timer/wheel.rs (1)
 
 | line | fn | kind | categories | artifact | id |
 |------|----|------|------------|----------|----|
-| 1096 | test_shared | block | - | GAP | `c993112e1141` |
+| 1096 | test_shared | block | - | INV:INV-SCHED-EVRING-1 | `c993112e1141` |

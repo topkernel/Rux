@@ -26,14 +26,16 @@
 //! primary plane), mirroring how QEMU virtio-gpu presents itself. The
 //! plane exposes the rockchip-style "NAME"/"PLANE_MASK" enum/bitmask
 //! properties the OH composer matches planes with.
+#![forbid(unsafe_code)]
 
 use alloc::alloc::{alloc_zeroed, dealloc, Layout};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::mm::vma::{Vma, VmaOps};
 use crate::sync::spinlock::Spinlock;
 
 // ============================================================================
@@ -567,12 +569,24 @@ pub struct GemObject {
     /// first scanout.
     virtio_res: AtomicU32,
 
+    /// Mapping references (INV-VMA-5): one per VMA record whose pages
+    /// are this object's (drm_gem_vm_open/close). The backing is
+    /// kernel-heap memory shown to user space by physical address, so it
+    /// may be released only at zero.
+    vma_refs: AtomicU32,
+    /// A GEM_CLOSE was issued on the handle while mappings or prime fds
+    /// still referenced the object: the entry is kept for them alone
+    /// and retires (vma_refs == 0, table the only Arc holder).
+    handle_closed: AtomicBool,
+    /// Jiffies at which the mapping count last fell to zero while
+    /// `handle_closed` was set (0 = not idle). Retirement waits a grace
+    /// interval from here: VMA surgery (mprotect split, mremap, a
+    /// MAP_FIXED re-map) takes a record out of the tree and re-adds its
+    /// pieces, and a surgeon preempted between the two must not find its
+    /// object released.
+    idle_since: AtomicU64,
 }
 
-// SAFETY: the object's mutable state is a single AtomicU32; kva/phys are
-// stable for the object's lifetime.
-unsafe impl Send for GemObject {}
-unsafe impl Sync for GemObject {}
 
 impl Drop for GemObject {
     fn drop(&mut self) {
@@ -584,7 +598,7 @@ impl Drop for GemObject {
         }
         // SAFETY: kva was allocated with exactly this layout in
         // create_dumb and never reallocated.
-        unsafe { dealloc(self.kva, self.layout) };
+        crate::drivers::edges::raw_dealloc(self.kva, self.layout);
     }
 }
 
@@ -606,6 +620,9 @@ struct DrmState {
     /// virtio resource currently bound to scanout 0 (0 = the boot fbdev
     /// resource owned by the fbdev driver).
     scanout_res: u32,
+    /// Closed handles kept alive for their mappings, waiting for
+    /// `gem_retire_pending` (see GemObject::handle_closed).
+    retire_pending: BTreeSet<u32>,
 }
 
 static DRM_STATE: Spinlock<DrmState> = Spinlock::new(DrmState {
@@ -613,6 +630,7 @@ static DRM_STATE: Spinlock<DrmState> = Spinlock::new(DrmState {
     fbs: BTreeMap::new(),
     blobs: BTreeMap::new(),
     scanout_res: 0,
+    retire_pending: BTreeSet::new(),
 });
 
 static NEXT_GEM_ID: AtomicU32 = AtomicU32::new(1000);
@@ -679,14 +697,16 @@ fn prime_write(_file: &crate::fs::file::File, _buf: &[u8]) -> isize {
 
 /// Close: drop the Arc<GemObject> the export stashed in private_data.
 fn prime_close(file: &crate::fs::file::File) -> i32 {
-    // SAFETY: private_data was installed by prime_handle_to_fd as
+    // private_data was installed by prime_handle_to_fd as
     // Box<Arc<GemObject>>; reconstruct and drop it once here.
-    unsafe {
-        let cell = file.private_data.get();
-        if let Some(ptr) = *cell {
-            *cell = None;
-            drop(alloc::boxed::Box::from_raw(ptr as *mut Arc<GemObject>));
-        }
+    if let Some(ptr) = file.private_data_ptr() {
+        file.clear_private_data();
+        // The Box<Arc<GemObject>> the export stored (sole ref); the
+        // reclaim crosses the audited INV-DRV-BOX edge.
+        drop(crate::drivers::edges::box_take(ptr as *mut Arc<GemObject>));
+        // This fd may have been the last holder besides the table of a
+        // handle closed while mapped (INV-VMA-5): re-evaluate.
+        gem_retire_pending();
     }
     0
 }
@@ -778,15 +798,138 @@ pub fn drm_file_stat(file: &crate::fs::file::File, stat: &mut crate::fs::Stat) -
 }
 
 /// GEM object backing a prime fd.
-// SAFETY: private_data holds a Box<Arc<GemObject>> installed at export.
 fn prime_file_gem(file: &crate::fs::file::File) -> Option<Arc<GemObject>> {
-    unsafe {
-        let cell = file.private_data.get();
-        match *cell {
-            Some(ptr) => Some((*(ptr as *const Arc<GemObject>)).clone()),
-            None => None,
+    // private_data holds a Box<Arc<GemObject>> installed at export (the
+    // one audited deref is the clone).
+    let ptr = file.private_data_ptr()?;
+    // Box<Arc<GemObject>> stored by the export path (INV-DRV-RAW edge).
+    Some(crate::drivers::edges::raw_ref(ptr as *const Arc<GemObject>).clone())
+}
+
+// --- mapping references (INV-VMA-5) ------------------------------------------
+//
+// drm_gem_vm_open / drm_gem_vm_close: every VMA record that shows a GEM
+// holds one reference on it. The backing is a kernel-heap block mapped
+// into user space by physical address (gem_mmap_resolve), so the object
+// must outlive every mapping: before these hooks a GEM_CLOSE freed the
+// block while other processes still had it mapped, and their writes
+// landed in whatever the allocator had reused it for (the wild-write
+// family: ASCII bytes in pointer-bearing statics and in Task structs,
+// firing once the display stack ran — 4 panics in 5 OH boots).
+
+/// Grace interval before a closed handle with no mapping left is
+/// released. VMA surgery (mprotect split, mremap, MAP_FIXED re-map)
+/// removes a record and re-adds its pieces; a surgeon preempted between
+/// the two steps reads zero references in between.
+pub const RETIRE_GRACE_JIFFIES: u64 = crate::config::KERNEL_HZ as u64 / 10;
+
+fn gem_vm_open(vma: &Vma) {
+    gem_vma_ref(vma.vm_private() as u32);
+}
+
+fn gem_vm_close(vma: &Vma) {
+    gem_vma_unref(vma.vm_private() as u32);
+}
+
+/// `vm_ops` of every DRM GEM mapping; `vm_private` is the GEM id.
+pub static GEM_VM_OPS: VmaOps = VmaOps {
+    open: gem_vm_open,
+    close: gem_vm_close,
+};
+
+/// One more VMA record shows GEM `id`.
+fn gem_vma_ref(id: u32) {
+    let st = DRM_STATE.lock_irqsave();
+    match st.gems.get(&id) {
+        Some(gem) => {
+            gem.vma_refs.fetch_add(1, Ordering::AcqRel);
+            gem.idle_since.store(0, Ordering::Release);
+        }
+        None => {
+            static MISSED: AtomicU32 = AtomicU32::new(0);
+            if MISSED.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::pr_err!(
+                    "drm: VMA shows GEM {} but no such entry — its backing is already released",
+                    id
+                );
+            }
         }
     }
+}
+
+/// One VMA record showing GEM `id` went away. May run in any context
+/// (the manager's drop at exit_mmap, munmap, split surgery): it only
+/// accounts; the release itself is gem_retire_pending's.
+fn gem_vma_unref(id: u32) {
+    let mut st = DRM_STATE.lock_irqsave();
+    let Some(gem) = st.gems.get(&id) else {
+        static MISSED: AtomicU32 = AtomicU32::new(0);
+        if MISSED.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::pr_err!("drm: VMA stopped showing GEM {} but no such entry", id);
+        }
+        return;
+    };
+    if gem.vma_refs.load(Ordering::Acquire) == 0 {
+        static UNDERFLOW: AtomicU32 = AtomicU32::new(0);
+        if UNDERFLOW.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::pr_err!("drm: GEM {} mapping reference underflow", id);
+        }
+        return;
+    }
+    if gem.vma_refs.fetch_sub(1, Ordering::AcqRel) == 1
+        && gem.handle_closed.load(Ordering::Acquire)
+    {
+        gem.idle_since
+            .store(crate::drivers::timer::get_jiffies(), Ordering::Release);
+        st.retire_pending.insert(id);
+        RETIRE_HAS_PENDING.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Release closed handles whose mappings are all gone (for the grace
+/// interval) and that no prime fd or framebuffer holds. Process context
+/// only: GemObject::drop talks to the device and frees heap.
+///
+/// Callers on non-DRM paths (munmap) pay one relaxed load while nothing
+/// is pending.
+static RETIRE_HAS_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn gem_retire_pending() {
+    if !RETIRE_HAS_PENDING.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut retired: Vec<Arc<GemObject>> = Vec::new();
+    {
+        let mut st = DRM_STATE.lock_irqsave();
+        if st.retire_pending.is_empty() {
+            RETIRE_HAS_PENDING.store(false, Ordering::Relaxed);
+            return;
+        }
+        let now = crate::drivers::timer::get_jiffies();
+        let candidates: Vec<u32> = st.retire_pending.iter().copied().collect();
+        for id in candidates {
+            let ready = match st.gems.get(&id) {
+                Some(gem) => {
+                    let idle = gem.idle_since.load(Ordering::Acquire);
+                    gem.vma_refs.load(Ordering::Acquire) == 0
+                        && idle != 0
+                        && now.saturating_sub(idle) >= RETIRE_GRACE_JIFFIES
+                        && Arc::strong_count(gem) == 1
+                }
+                None => false,
+            };
+            if ready {
+                st.retire_pending.remove(&id);
+                if let Some(gem) = st.gems.remove(&id) {
+                    retired.push(gem);
+                }
+            }
+        }
+        if st.retire_pending.is_empty() {
+            RETIRE_HAS_PENDING.store(false, Ordering::Relaxed);
+        }
+    }
+    drop(retired);
 }
 
 // ============================================================================
@@ -804,11 +947,7 @@ fn copy_in<const N: usize>(arg: usize, size: usize) -> Option<[u8; N]> {
     if !crate::arch::uaccess::access_ok(arg, n) {
         return None;
     }
-    // SAFETY: buf is a local; arg validated by access_ok.
-    if unsafe {
-        crate::arch::uaccess::copy_from_user(buf.as_mut_ptr(), arg as *const u8, n)
-    } != 0
-    {
+    if crate::arch::uaccess_safe::copy_in(&mut buf[..n], arg) != 0 {
         return None;
     }
     Some(buf)
@@ -823,8 +962,18 @@ fn copy_out<const N: usize>(arg: usize, buf: &[u8; N], size: usize) -> bool {
     if !crate::arch::uaccess::access_ok(arg, n) {
         return false;
     }
-    // SAFETY: buf is initialized for n bytes; arg validated.
-    unsafe { crate::arch::uaccess::copy_to_user(arg as *mut u8, buf.as_ptr(), n) == 0 }
+    crate::arch::uaccess_safe::copy_out(arg, &buf[..n]) == 0
+}
+
+/// Byte-image view of a u32 id array for the copy_out path (the u32
+/// arrays are plain ids; the byte relabeling is layout-only).
+mod bytemod {
+    pub fn u32_slice_as_bytes(v: &[u32]) -> &[u8] {
+        // [u32] and its byte image have identical size/align
+        // requirements; the relabel crosses the audited INV-DRV-SLICE
+        // edge and borrows v's own lifetime.
+        crate::drivers::edges::slice_u8(v.as_ptr() as *const u8, v.len() * 4)
+    }
 }
 
 fn rdu32(b: &[u8], off: usize) -> u32 {
@@ -846,6 +995,10 @@ fn wru64(b: &mut [u8], off: usize, v: u64) {
 
 /// Handle a DRM ioctl on a /dev/dri node.
 pub fn drm_ioctl(request: u32, arg: usize) -> i64 {
+    // A handle closed while mapped outlives its mappings only until the
+    // next re-evaluation (INV-VMA-5): retire what the grace interval has
+    // released.
+    gem_retire_pending();
     let ret = drm_ioctl_inner(request, arg);
     trace_seq(request, ret);
     trace_ioctl(request, ret);
@@ -876,12 +1029,6 @@ static SEQ_SEEN_REQS: [AtomicU32; 16] = [
 static SEQ_SEEN_N: AtomicU32 = AtomicU32::new(0);
 
 fn trace_seq(request: u32, ret: i64) {
-    // 110th: rides the ohhunt gate — the full-sequence handshake trace
-    // printed the first 128 drm ioctls (~123 lines pre-launcher) of
-    // every perf boot.
-    if !crate::dfx::switches::oh_hunt_prints_on() {
-        return;
-    }
     let pid = crate::process::current_pid();
     let n = SEQ_N.fetch_add(1, Ordering::Relaxed);
     if n < 128 {
@@ -921,13 +1068,6 @@ const T_VBLANK: usize = 6; // WAIT_VBLANK
 const T_UNHANDLED: usize = 7; // ENOTTY answers
 
 fn trace_ioctl(request: u32, ret: i64) {
-    // 110th: the whole census (VERSION probes, first-ioctl lines, the
-    // every-100th atomic/dumb milestones — ~130 lines per perf boot in
-    // the render window) rides the ohhunt gate like the other drm hunt
-    // taps; the counters only feed these prints.
-    if !crate::dfx::switches::oh_hunt_prints_on() {
-        return;
-    }
     let (slot, name) = match request {
         DRM_IOCTL_VERSION => {
             // VERSION is every DRM client's first ioctl — an effective
@@ -1070,9 +1210,9 @@ fn virtgpu_getparam(arg: usize) -> i64 {
 
 /// Read a lone u32 ioctl argument (RMFB, GEM_CLOSE, DESTROY_DUMB...).
 fn rdu32_or(arg: usize) -> u32 {
-    match crate::arch::uaccess::access_ok(arg, 4).then(|| unsafe {
-        crate::arch::uaccess::get_user(arg as *const u32)
-    }) {
+    match crate::arch::uaccess::access_ok(arg, 4)
+        .then(|| crate::arch::uaccess_safe::read_user::<u32>(arg))
+    {
         Some(Some(v)) => v,
         _ => 0,
     }
@@ -1107,7 +1247,7 @@ fn drm_version(arg: usize) -> i64 {
             return -14;
         }
         // SAFETY: name_ptr validated.
-        if unsafe { crate::arch::uaccess::copy_to_user(name_ptr as *mut u8, name.as_ptr(), n) } != 0 {
+        if crate::arch::uaccess_safe::copy_out(name_ptr, &name[..n]) != 0 {
             return -14;
         }
     }
@@ -1116,7 +1256,7 @@ fn drm_version(arg: usize) -> i64 {
         if !crate::arch::uaccess::access_ok(date_ptr, n) {
             return -14;
         }
-        if unsafe { crate::arch::uaccess::copy_to_user(date_ptr as *mut u8, date.as_ptr(), n) } != 0 {
+        if crate::arch::uaccess_safe::copy_out(date_ptr, &date[..n]) != 0 {
             return -14;
         }
     }
@@ -1125,7 +1265,7 @@ fn drm_version(arg: usize) -> i64 {
         if !crate::arch::uaccess::access_ok(desc_ptr, n) {
             return -14;
         }
-        if unsafe { crate::arch::uaccess::copy_to_user(desc_ptr as *mut u8, desc.as_ptr(), n) } != 0 {
+        if crate::arch::uaccess_safe::copy_out(desc_ptr, &desc[..n]) != 0 {
             return -14;
         }
     }
@@ -1185,11 +1325,10 @@ fn get_resources(arg: usize) -> i64 {
         if !crate::arch::uaccess::access_ok(crtc_ptr, n * 4) {
             return -14;
         }
-        // SAFETY: ptr validated.
-        if unsafe {
-            crate::arch::uaccess::copy_to_user(crtc_ptr as *mut u8, crtcs.as_ptr() as *const u8, n * 4)
-        } != 0
-        {
+        if crate::arch::uaccess_safe::copy_out(
+            crtc_ptr,
+            crate::safety::bytes::bytes_of(&crtcs)[..n * 4].as_ref(),
+        ) != 0 {
             return -14;
         }
     }
@@ -1198,10 +1337,8 @@ fn get_resources(arg: usize) -> i64 {
         if !crate::arch::uaccess::access_ok(conn_ptr, n * 4) {
             return -14;
         }
-        if unsafe {
-            crate::arch::uaccess::copy_to_user(conn_ptr as *mut u8, connectors.as_ptr() as *const u8, n * 4)
-        } != 0
-        {
+        let conn_bytes: &[u8] = bytemod::u32_slice_as_bytes(&connectors[..n]);
+        if crate::arch::uaccess_safe::copy_out(conn_ptr, conn_bytes) != 0 {
             return -14;
         }
     }
@@ -1210,10 +1347,8 @@ fn get_resources(arg: usize) -> i64 {
         if !crate::arch::uaccess::access_ok(enc_ptr, n * 4) {
             return -14;
         }
-        if unsafe {
-            crate::arch::uaccess::copy_to_user(enc_ptr as *mut u8, encoders.as_ptr() as *const u8, n * 4)
-        } != 0
-        {
+        let enc_bytes: &[u8] = bytemod::u32_slice_as_bytes(&encoders[..n]);
+        if crate::arch::uaccess_safe::copy_out(enc_ptr, enc_bytes) != 0 {
             return -14;
         }
     }
@@ -1240,14 +1375,7 @@ fn get_crtc(arg: usize) -> i64 {
     wru32(&mut b, 16, 0); // fb_id
     wru32(&mut b, 28, 0); // gamma_size
     wru32(&mut b, 32, 1); // mode_valid
-    // SAFETY: mode is a plain struct; the destination range is inside b.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            &mode as *const DrmModeInfo as *const u8,
-            b.as_mut_ptr().add(36),
-            core::mem::size_of::<DrmModeInfo>(),
-        );
-    }
+    let _ = crate::safety::bytes::write_at(&mut b, 36, mode);
     if !copy_out(arg, &b, 104) {
         return -14;
     }
@@ -1307,10 +1435,8 @@ fn get_connector(arg: usize) -> i64 {
             return -14;
         }
         // SAFETY: ptr validated.
-        if unsafe {
-            crate::arch::uaccess::copy_to_user(enc_ptr as *mut u8, encoders.as_ptr() as *const u8, n * 4)
-        } != 0
-        {
+        let enc_bytes: &[u8] = bytemod::u32_slice_as_bytes(&encoders[..n]);
+        if crate::arch::uaccess_safe::copy_out(enc_ptr, enc_bytes) != 0 {
             return -14;
         }
     }
@@ -1320,15 +1446,10 @@ fn get_connector(arg: usize) -> i64 {
         if !crate::arch::uaccess::access_ok(modes_ptr, n * MODEINFO_SZ) {
             return -14;
         }
-        if unsafe {
-            crate::arch::uaccess::copy_to_user(
-                modes_ptr as *mut u8,
-                &mode as *const DrmModeInfo as *const u8,
-                n * MODEINFO_SZ,
-            )
-        } != 0
-        {
-            return -14;
+        for i in 0..n {
+            if crate::arch::uaccess_safe::copy_out_t(modes_ptr + i * MODEINFO_SZ, &mode) != 0 {
+                return -14;
+            }
         }
     }
 
@@ -1359,11 +1480,7 @@ fn get_plane_resources(arg: usize) -> i64 {
         if !crate::arch::uaccess::access_ok(ptr, 4) {
             return -14;
         }
-        // SAFETY: ptr validated.
-        if unsafe {
-            crate::arch::uaccess::copy_to_user(ptr as *mut u8, planes.as_ptr() as *const u8, 4)
-        } != 0
-        {
+        if crate::arch::uaccess_safe::copy_out(ptr, bytemod::u32_slice_as_bytes(&planes[..1])) != 0 {
             return -14;
         }
     }
@@ -1401,14 +1518,7 @@ fn get_plane(arg: usize) -> i64 {
             return -14;
         }
         // SAFETY: ptr validated.
-        if unsafe {
-            crate::arch::uaccess::copy_to_user(
-                ptr as *mut u8,
-                PLANE_FORMATS.as_ptr() as *const u8,
-                PLANE_FORMATS.len() * 4,
-            )
-        } != 0
-        {
+        if crate::arch::uaccess_safe::copy_out(ptr, bytemod::u32_slice_as_bytes(PLANE_FORMATS.as_slice())) != 0 {
             return -14;
         }
     }
@@ -1466,18 +1576,10 @@ fn obj_get_properties(arg: usize) -> i64 {
         }
         for i in 0..n {
             let pid = props[i].prop_id.to_ne_bytes();
-            // SAFETY: pointers validated above.
-            if unsafe {
-                crate::arch::uaccess::copy_to_user((props_ptr as *mut u8).add(i * 4), pid.as_ptr(), 4)
-            } != 0
-            {
+            if !crate::arch::uaccess_safe::write_user(props_ptr + i * 4, props[i].prop_id) {
                 return -14;
             }
-            let val = props[i].value.to_ne_bytes();
-            if unsafe {
-                crate::arch::uaccess::copy_to_user((values_ptr as *mut u8).add(i * 8), val.as_ptr(), 8)
-            } != 0
-            {
+            if !crate::arch::uaccess_safe::write_user(values_ptr + i * 8, props[i].value) {
                 return -14;
             }
         }
@@ -1523,15 +1625,7 @@ fn get_property(arg: usize) -> i64 {
             return -14;
         }
         for (i, v) in vals.iter().enumerate() {
-            // SAFETY: pointer validated above.
-            if unsafe {
-                crate::arch::uaccess::copy_to_user(
-                    (values_ptr as *mut u8).add(i * 8),
-                    v.to_ne_bytes().as_ptr(),
-                    8,
-                )
-            } != 0
-            {
+            if !crate::arch::uaccess_safe::write_user(values_ptr + i * 8, *v) {
                 return -14;
             }
         }
@@ -1545,11 +1639,7 @@ fn get_property(arg: usize) -> i64 {
             rec[..8].copy_from_slice(&ev.to_ne_bytes());
             let en = ename.len().min(31);
             rec[8..8 + en].copy_from_slice(&ename.as_bytes()[..en]);
-            // SAFETY: pointer validated above.
-            if unsafe {
-                crate::arch::uaccess::copy_to_user((enums_ptr as *mut u8).add(i * 40), rec.as_ptr(), 40)
-            } != 0
-            {
+            if crate::arch::uaccess_safe::copy_out(enums_ptr + i * 40, &rec) != 0 {
                 return -14;
             }
         }
@@ -1609,7 +1699,7 @@ fn create_prop_blob(arg: usize) -> i64 {
             return -14;
         }
         // SAFETY: data validated; buf is len bytes.
-        if unsafe { crate::arch::uaccess::copy_from_user(buf.as_mut_ptr(), data as *const u8, len) } != 0 {
+        if crate::arch::uaccess_safe::copy_in(&mut buf[..len], data) != 0 {
             return -14;
         }
     }
@@ -1653,10 +1743,7 @@ fn get_prop_blob(arg: usize) -> i64 {
                 drop(st);
                 return -14;
             }
-            // SAFETY: data_ptr validated.
-            let ret = unsafe {
-                crate::arch::uaccess::copy_to_user(data_ptr as *mut u8, v.as_ptr(), v.len())
-            };
+            let ret = crate::arch::uaccess_safe::copy_out(data_ptr, v.as_slice());
             drop(st);
             if ret != 0 {
                 return -14;
@@ -1672,24 +1759,19 @@ fn get_prop_blob(arg: usize) -> i64 {
 
 // --- GEM / dumb buffers ------------------------------------------------------------
 
-fn create_dumb(arg: usize) -> i64 {
-    let Some(mut b) = copy_in::<32>(arg, 32) else { return -14 };
-    let height = rdu32(&b, 0);
-    let width = rdu32(&b, 4);
-    let bpp = rdu32(&b, 8);
-    if width == 0 || height == 0 || (bpp != 32 && bpp != 16 && bpp != 24) {
-        return -22;
-    }
-    let pitch = width * (bpp / 8);
-    let size = (pitch as u64 * height as u64) as usize;
+/// Allocate a GEM object of `size` bytes: a page-aligned kernel-heap
+/// block (linear-mapped, so `phys` is what virtio ATTACH_BACKING and the
+/// user mapping both address) entered in the handle table. The table
+/// holds one reference; the caller gets another.
+pub fn gem_create(size: usize) -> Result<Arc<GemObject>, i64> {
     let layout = match Layout::from_size_align(size, 4096) {
         Ok(l) => l,
-        Err(_) => return -22,
+        Err(_) => return Err(-22), // EINVAL
     };
-    // SAFETY: layout has non-zero size; null-checked below.
-    let kva = unsafe { alloc_zeroed(layout) };
+    // Layout has non-zero size; null-checked below (INV-DRV-ALLOC).
+    let kva = crate::drivers::edges::raw_alloc_zeroed(layout);
     if kva.is_null() {
-        return -12; // ENOMEM
+        return Err(-12); // ENOMEM
     }
     let phys = crate::arch::mm::virt_to_phys(crate::arch::mm::VirtAddr::new(kva as u64)).0;
     let id = NEXT_GEM_ID.fetch_add(1, Ordering::Relaxed);
@@ -1700,12 +1782,32 @@ fn create_dumb(arg: usize) -> i64 {
         size,
         layout,
         virtio_res: AtomicU32::new(0),
+        vma_refs: AtomicU32::new(0),
+        handle_closed: AtomicBool::new(false),
+        idle_since: AtomicU64::new(0),
     });
     let mut st = DRM_STATE.lock_irqsave();
-    st.gems.insert(id, gem);
+    st.gems.insert(id, gem.clone());
     drop(st);
+    Ok(gem)
+}
 
-    wru32(&mut b, 16, id); // handle
+fn create_dumb(arg: usize) -> i64 {
+    let Some(mut b) = copy_in::<32>(arg, 32) else { return -14 };
+    let height = rdu32(&b, 0);
+    let width = rdu32(&b, 4);
+    let bpp = rdu32(&b, 8);
+    if width == 0 || height == 0 || (bpp != 32 && bpp != 16 && bpp != 24) {
+        return -22;
+    }
+    let pitch = width * (bpp / 8);
+    let size = (pitch as u64 * height as u64) as usize;
+    let gem = match gem_create(size) {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+
+    wru32(&mut b, 16, gem.id); // handle
     wru32(&mut b, 20, pitch);
     wru64(&mut b, 24, size as u64);
     if !copy_out(arg, &b, 32) {
@@ -1714,7 +1816,7 @@ fn create_dumb(arg: usize) -> i64 {
     0
 }
 
-fn gem_close(handle: u32) -> i64 {
+pub(crate) fn gem_close(handle: u32) -> i64 {
     if handle == 0 {
         return -22;
     }
@@ -1722,42 +1824,60 @@ fn gem_close(handle: u32) -> i64 {
     // handle namespace: an exporter's GEM_CLOSE only removes ITS file's
     // handle and the object lives while any other file's handle (or the
     // prime import) keeps a reference. This kernel's table is global, so
-    // the faithful proxy is reference-count-shaped: when another holder
-    // still has a clone (RS's cached EGLImage resolves through this
-    // entry), keep the entry — removing it unconditionally left the
+    // the faithful proxy is reference-count-shaped: the entry stays while
+    // another holder still has a clone (RS's cached EGLImage resolves
+    // through this entry) — removing it unconditionally left the
     // compositor's next MAP_DUMB of handle 1003 with a dead key and
     // Mesa's llvmpipe assert-aborted render_service on every first
-    // composition (oh-svc lane, boot oh-glm5). The entry goes away when
-    // the caller's close is the last reference.
-    enum CloseOutcome {
-        Removed(Arc<GemObject>),
-        SharedKeep,
-        NotFound,
-    }
-    let outcome = {
+    // composition (oh-svc lane, boot oh-glm5).
+    //
+    // Mappings count as holders too (INV-VMA-5): the backing is kernel
+    // heap shown to user space by physical address, and a close that
+    // freed it while another process still had the buffer mapped handed
+    // that process write access to whatever the allocator reused the
+    // block for (the wild-write family: ASCII bytes in pointer-bearing
+    // statics and Task structs, once the display stack ran).
+    //
+    // The release itself is never done HERE. With no mapping left the
+    // entry only becomes a retire candidate: VMA surgery on another
+    // thread (mprotect split, a partial munmap) takes a record out and
+    // puts its pieces back, so "zero mappings" read at close time can be
+    // a transient. gem_retire_pending releases the entry once no mapping
+    // has shown it for the grace interval AND no other holder is left.
+    {
         let mut st = DRM_STATE.lock_irqsave();
-        match st.gems.get(&handle) {
-            Some(gem) if Arc::strong_count(gem) > 1 => CloseOutcome::SharedKeep,
-            Some(_) => CloseOutcome::Removed(st.gems.remove(&handle).unwrap()),
-            None => CloseOutcome::NotFound,
+        let Some(gem) = st.gems.get(&handle) else {
+            return -22;
+        };
+        gem.handle_closed.store(true, Ordering::Release);
+        if gem.vma_refs.load(Ordering::Acquire) == 0 {
+            gem.idle_since
+                .store(crate::drivers::timer::get_jiffies(), Ordering::Release);
         }
-    };
-    match outcome {
-        // Drop OUTSIDE the state lock: GemObject::drop runs virtio
-        // RESOURCE_UNREF, which polls the device for milliseconds.
-        CloseOutcome::Removed(gem) => {
-            drop(gem);
-            0
-        }
-        // The caller's handle close SUCCEEDED — the object merely stays
-        // for its other holders. The reference's per-file handle tables
-        // make a close never fail because another file shares the
-        // OBJECT; reporting -EINVAL here made Mesa's GEM_CLOSE on
-        // shared buffers look failed (errno-shape divergence; the
-        // shared-keep behavior itself is the oh-glm5 fix above).
-        CloseOutcome::SharedKeep => 0,
-        CloseOutcome::NotFound => -22,
+        st.retire_pending.insert(handle);
+        RETIRE_HAS_PENDING.store(true, Ordering::Relaxed);
     }
+    // The caller's handle close SUCCEEDED — the object merely stays for
+    // its mappings and other holders. The reference's per-file handle
+    // tables make a close never fail because another file shares the
+    // OBJECT; reporting -EINVAL here made Mesa's GEM_CLOSE on shared
+    // buffers look failed (errno-shape divergence; the shared-keep
+    // behavior itself is the oh-glm5 fix above).
+    0
+}
+
+/// Table view of GEM `id`, for the tests and for diagnostics: its mapping
+/// references, whether the handle was closed, and how many owners hold
+/// the object (the table's reference included). `None` once released.
+pub fn gem_debug_state(id: u32) -> Option<(u32, bool, usize)> {
+    let st = DRM_STATE.lock_irqsave();
+    st.gems.get(&id).map(|gem| {
+        (
+            gem.vma_refs.load(Ordering::Acquire),
+            gem.handle_closed.load(Ordering::Acquire),
+            Arc::strong_count(gem),
+        )
+    })
 }
 
 fn map_dumb(arg: usize) -> i64 {
@@ -1878,11 +1998,11 @@ fn prime_fd_to_handle(arg: usize, size: usize) -> i64 {
             // 720p/3072-pitch sample geometry only fits full-size frame GEMs —
             // an imported smaller buffer made the unclamped reads walk past the
             // allocation).
-            unsafe {
+            {
                 let base = gem.kva as *const u32;
                 let words = gem.size / 4;
                 for i in 0..words {
-                    let v = base.add(i).read_volatile();
+                    let v = crate::drivers::edges::volatile_read_u32_at(base, i);
                     if v != 0 {
                         nz += 1;
                         if v == 0xff00_0000 {
@@ -1893,7 +2013,7 @@ fn prime_fd_to_handle(arg: usize, size: usize) -> i64 {
                 let row_words = 983040 / 1280; // pitch/4 for these buffers
                 let s = |off: usize| -> u32 {
                     if off < words {
-                        base.add(off).read_volatile()
+                        crate::drivers::edges::volatile_read_u32_at(base, off)
                     } else {
                         0
                     }
@@ -2014,18 +2134,6 @@ fn add_fb_common(arg: usize, size: usize, handle: u32, width: u32, height: u32, 
     // 110th: rides the ohhunt gate (~60 lines per perf boot).
     static FB_TRACE_N: AtomicU32 = AtomicU32::new(0);
     let fn_ = FB_TRACE_N.fetch_add(1, Ordering::Relaxed);
-    if fn_ < 60 && crate::dfx::switches::oh_hunt_prints_on() {
-        crate::pr_warn!(
-            "drm: addfb#{} fb={} gem={} {}x{} pitch={} fourcc={:#x}",
-            fn_,
-            fb_id,
-            handle,
-            width,
-            height,
-            pitch,
-            fourcc
-        );
-    }
 
     let mut out = [0u8; 104];
     wru32(&mut out, 0, fb_id);
@@ -2074,67 +2182,6 @@ fn present_fb(fb_id: u32) -> i64 {
     // shows up there even when the background is opaque black.
     static FLIP_TRACE_N: AtomicU32 = AtomicU32::new(0);
     let ft = FLIP_TRACE_N.fetch_add(1, Ordering::Relaxed);
-    // 110th: rides the ohhunt gate — the probe itself (1M+ volatile
-    // reads ~ a few ms) ran on the composer's flip path of every perf
-    // boot, print on top (~55 lines).
-    if (ft < 40 || ft % 10 == 0) && crate::dfx::switches::oh_hunt_prints_on() {
-        let mut nz: usize = 0;
-        let mut paint: usize = 0;
-        let mut samples = [0u32; 4];
-        // SAFETY: gem.kva..gem.kva+size is the object's own backing store;
-        // word-aligned reads stay inside the allocation (sample offsets are
-        // clamped to words — the fixed 720-wide sample geometry only fits
-        // full-size frame GEMs).
-        unsafe {
-            let base = gem.kva as *const u32;
-            let words = gem.size / 4;
-            for i in 0..words {
-                let v = base.add(i).read_volatile();
-                if v != 0 {
-                    nz += 1;
-                }
-            }
-            let row_words = (pitch / 4) as usize;
-            let vis_words = width as usize;
-            for row in 0..height as usize {
-                let rowp = base.add(row * row_words);
-                for col in (0..vis_words).step_by(2) {
-                    let v = rowp.add(col).read_volatile();
-                    if v != 0 && v != 0xff00_0000 {
-                        paint += 1;
-                    }
-                }
-            }
-            let mid_row = (height as usize / 2) * row_words;
-            let last_row = (height as usize - 1).saturating_mul(row_words);
-            let s = |off: usize| -> u32 {
-                if off < words {
-                    base.add(off).read_volatile()
-                } else {
-                    0
-                }
-            };
-            samples[0] = s(720 / 4);
-            samples[1] = s(row_words + 720 / 4);
-            samples[2] = s(mid_row + (width as usize / 2));
-            samples[3] = s(last_row + 720 / 4);
-        }
-        crate::pr_warn!(
-            "drm: flip#{} fb={} gem={} {}x{} pitch={} vfmt={} nz={}/{} paint={} ctr={:08x} cmid={:08x}",
-            ft,
-            fb_id,
-            gem.id,
-            width,
-            height,
-            pitch,
-            vfmt,
-            nz,
-            gem.size / 4,
-            paint,
-            samples[0],
-            samples[2]
-        );
-    }
 
     // (The scanout-binding oracle that used to live here painted a banded
     // checkerboard into the flipped GEM through kva before the host
@@ -2252,20 +2299,17 @@ fn mode_atomic(arg: usize) -> i64 {
     let mut objs = [0u32; MAX_OBJS];
     let mut counts = [0u32; MAX_OBJS];
     let mut total = 0usize;
-    // SAFETY: pointers validated above.
-    unsafe {
-        for i in 0..count_objs {
-            let mut tmp = [0u8; 4];
-            if crate::arch::uaccess::copy_from_user(tmp.as_mut_ptr(), (objs_ptr as *const u8).add(i * 4), 4) != 0 {
-                return -14;
-            }
-            objs[i] = u32::from_ne_bytes(tmp);
-            if crate::arch::uaccess::copy_from_user(tmp.as_mut_ptr(), (counts_ptr as *const u8).add(i * 4), 4) != 0 {
-                return -14;
-            }
-            counts[i] = u32::from_ne_bytes(tmp);
-            total += counts[i] as usize;
-        }
+    // Pointers validated above; the safe scalar reader.
+    for i in 0..count_objs {
+        let Some(o) = crate::arch::uaccess_safe::read_user::<u32>(objs_ptr + i * 4) else {
+            return -14;
+        };
+        let Some(c) = crate::arch::uaccess_safe::read_user::<u32>(counts_ptr + i * 4) else {
+            return -14;
+        };
+        objs[i] = o;
+        counts[i] = c;
+        total += c as usize;
     }
     if total > MAX_PROPS {
         return -7;
@@ -2278,20 +2322,16 @@ fn mode_atomic(arg: usize) -> i64 {
     }
     let mut props = [0u32; MAX_PROPS];
     let mut values = [0u64; MAX_PROPS];
-    // SAFETY: pointers validated above.
-    unsafe {
-        for i in 0..total {
-            let mut tmp4 = [0u8; 4];
-            if crate::arch::uaccess::copy_from_user(tmp4.as_mut_ptr(), (props_ptr as *const u8).add(i * 4), 4) != 0 {
-                return -14;
-            }
-            props[i] = u32::from_ne_bytes(tmp4);
-            let mut tmp8 = [0u8; 8];
-            if crate::arch::uaccess::copy_from_user(tmp8.as_mut_ptr(), (values_ptr as *const u8).add(i * 8), 8) != 0 {
-                return -14;
-            }
-            values[i] = u64::from_ne_bytes(tmp8);
-        }
+    // Pointers validated above; the safe scalar reader.
+    for i in 0..total {
+        let Some(p) = crate::arch::uaccess_safe::read_user::<u32>(props_ptr + i * 4) else {
+            return -14;
+        };
+        props[i] = p;
+        let Some(v) = crate::arch::uaccess_safe::read_user::<u64>(values_ptr + i * 8) else {
+            return -14;
+        };
+        values[i] = v;
     }
 
     // Walk the flattened arrays tracking the object each property
@@ -2304,8 +2344,9 @@ fn mode_atomic(arg: usize) -> i64 {
     // binding would show up. First 60 commits in full, then 1-in-25.
     static ATOM_TRACE_N: AtomicU32 = AtomicU32::new(0);
     let at = ATOM_TRACE_N.fetch_add(1, Ordering::Relaxed);
-    // 110th: rides the ohhunt gate (~65 lines per perf boot).
-    let trace_on = (at < 60 || at % 25 == 0) && crate::dfx::switches::oh_hunt_prints_on();
+    // 110th (probe-retire): the ohhunt-gated bring-up trace was deleted
+    // with the OH hunt-print family; the property walk remains.
+    let trace_on = false;
     let mut trace = if trace_on {
         alloc::string::String::with_capacity(128)
     } else {
@@ -2391,11 +2432,11 @@ fn sleep_until_ns(deadline_ns: u64) -> bool {
         return true;
     }
     let current = match crate::sched::current() {
-        Some(t) => t as *mut crate::process::task::Task,
+        Some(t) => t,
         None => return true,
     };
-    // SAFETY: current is this task's own pointer (kfbflush discipline).
-    let my_pid = unsafe { (*current).pid() };
+    // current() is this task's own safe handle (kfbflush discipline).
+    let my_pid = current.pid();
     const NS_PER_JIFFY: u64 = 1_000_000_000 / (crate::config::KERNEL_HZ as u64);
 
     loop {
@@ -2410,16 +2451,10 @@ fn sleep_until_ns(deadline_ns: u64) -> bool {
             crate::drivers::timer::get_jiffies() + remaining / NS_PER_JIFFY + 1;
         let timer_id = crate::timer::add_timer_wakeup(target, my_pid);
         if timer_id != 0 {
-            // SAFETY: current is this task's own pointer.
-            unsafe {
-                (*current).set_state(TaskState::new(TaskState::INTERRUPTIBLE));
-            }
+            current.set_state(TaskState::new(TaskState::INTERRUPTIBLE));
             if crate::drivers::timer::get_jiffies() >= target {
-                // SAFETY: current is this task's own pointer.
-                unsafe {
-                    (*current).set_state(TaskState::new(TaskState::RUNNING));
-                    crate::sched::dequeue_task(&*current);
-                }
+                current.set_state(TaskState::new(TaskState::RUNNING));
+                crate::sched::dequeue_task(current);
                 crate::timer::del_timer(timer_id);
             } else {
                 crate::arch::cpu::restore_irq(true);
@@ -2484,23 +2519,33 @@ fn wait_vblank(arg: usize) -> i64 {
 // mmap resolution (called from the mmap syscall path)
 // ============================================================================
 
-/// Resolve an mmap on a DRM file into a (phys, len) pair the syscall
-/// path can map. `offset` is 0 for prime fds (their private GEM) or the
-/// fake offset from MAP_DUMB for /dev/dri nodes.
+/// Resolve an mmap on a DRM file into a (phys, len, gem id) triple the
+/// syscall path maps. `offset` is 0 for prime fds (their private GEM) or
+/// the fake offset from MAP_DUMB for /dev/dri nodes. The id is what the
+/// mapping's VMA carries as `vm_private` (GEM_VM_OPS): the caller must
+/// stamp it on the VMA before the record's `open` so the object outlives
+/// the mapping (INV-VMA-5).
 pub fn gem_mmap_resolve(
     file: &crate::fs::file::File,
     offset: u64,
     len: usize,
-) -> Option<(u64, usize)> {
+) -> Option<(u64, usize, u32)> {
     // Bring-up trace (compose-content): who maps which GEM — RS's
     // llvmpipe must map the SAME objects the composer flips.
-    // 110th: rides the ohhunt gate (~25 lines per perf boot).
+    // 110th (probe-retire): the ohhunt-gated bring-up trace was deleted
+    // with the OH hunt-print family.
     static MMAP_TRACE_N: AtomicU32 = AtomicU32::new(0);
     let mt = MMAP_TRACE_N.fetch_add(1, Ordering::Relaxed);
-    let trace = mt < 30 && crate::dfx::switches::oh_hunt_prints_on();
+    let trace = false;
     if is_prime_file(file) {
         let gem = prime_file_gem(file)?;
-        let n = len.min(gem.size);
+        // dma_buf_mmap: the mapping must lie inside the buffer. The
+        // offset was added to the physical base unchecked — any offset
+        // mapped arbitrary guest memory into the caller.
+        if offset >= gem.size as u64 {
+            return None;
+        }
+        let n = len.min(gem.size - offset as usize);
         if trace {
             crate::pr_warn!(
                 "drm: prime mmap#{} pid={} gem={} off={:#x} len={} -> phys={:#x}",
@@ -2512,7 +2557,7 @@ pub fn gem_mmap_resolve(
                 gem.phys
             );
         }
-        return Some((gem.phys + offset, n));
+        return Some((gem.phys + offset, n, gem.id));
     }
     if is_drm_file(file) {
         let handle = (offset >> 12) as u32;
@@ -2532,7 +2577,7 @@ pub fn gem_mmap_resolve(
                 gem.phys
             );
         }
-        return Some((gem.phys + off, n));
+        return Some((gem.phys + off, n, gem.id));
     }
     None
 }

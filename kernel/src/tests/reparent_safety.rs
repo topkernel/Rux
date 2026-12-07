@@ -38,7 +38,7 @@ pub fn test_plausible_task_ptr() {
     }
 
     // A live, freshly built Task must pass.
-    let mut t = Box::new(Task::new(4242, SchedPolicy::Normal));
+    let mut t = Task::new_boxed(4242, SchedPolicy::Normal);
     t.children.init();
     t.sibling.init();
     if Task::is_plausible_task_ptr(&*t as *const Task) {
@@ -74,9 +74,9 @@ pub fn test_plausible_task_ptr() {
 pub fn test_move_child() {
     test_group_start("move_child");
 
-    let mut dying_b = Box::new(Task::new(100, SchedPolicy::Normal));
-    let mut dest_b = Box::new(Task::new(1, SchedPolicy::Normal));
-    let mut child_b = Box::new(Task::new(101, SchedPolicy::Normal));
+    let mut dying_b = Task::new_boxed(100, SchedPolicy::Normal);
+    let mut dest_b = Task::new_boxed(1, SchedPolicy::Normal);
+    let mut child_b = Task::new_boxed(101, SchedPolicy::Normal);
     dying_b.children.init();
     dying_b.sibling.init();
     dest_b.children.init();
@@ -166,9 +166,9 @@ pub fn test_move_child() {
 pub fn test_claim_child() {
     test_group_start("claim_child_locked");
 
-    let mut parent_b = Box::new(Task::new(200, SchedPolicy::Normal));
-    let mut z1_b = Box::new(Task::new(201, SchedPolicy::Normal));
-    let mut z2_b = Box::new(Task::new(202, SchedPolicy::Normal));
+    let mut parent_b = Task::new_boxed(200, SchedPolicy::Normal);
+    let mut z1_b = Task::new_boxed(201, SchedPolicy::Normal);
+    let mut z2_b = Task::new_boxed(202, SchedPolicy::Normal);
     parent_b.children.init();
     parent_b.sibling.init();
     z1_b.children.init();

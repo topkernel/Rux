@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -212,10 +213,24 @@ static GLOBAL_SB: AtomicPtr<TraceFsSuperBlock> = AtomicPtr::new(core::ptr::null_
 
 /// Mount callback used by the filesystem registry (userspace
 /// `mount("tracefs", ...)`).
+///
+/// (vfs-alias lane) Single-instance filesystem: every mount of the type
+/// reuses the boot instance's superblock (the reference reuses the
+/// active tracefs sb across mounts; a fresh sb per mount would mint a
+/// second identity for a filesystem whose tree and inodes are global).
 /// SAFETY: FsContext is a valid VFS mount callback argument.
-unsafe extern "C" fn tracefs_mount_cb(
+fn tracefs_mount_cb(
     _fs_context: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<*mut SuperBlock, i32> {
+    let existing = GLOBAL_SB.load(Ordering::Acquire);
+    if !existing.is_null() {
+        // SAFETY: stored by init_tracefs from a Box with boot lifetime
+        // (never freed — kill_sb is a no-op for this never-unmounted
+        // singleton), and remains valid while the type is registered.
+        // Same base-pointer convention as the cold path below (sb is
+        // the first field; both paths hand the registry the Box base).
+        return Ok(existing as *mut SuperBlock);
+    }
     let root = tracefs_root().ok_or(errno::Errno::InvalidArgument.as_neg_i32())?;
     let sb = Box::new(TraceFsSuperBlock {
         sb: SuperBlock::new(4096, TRACEFS_MAGIC),
@@ -226,7 +241,7 @@ unsafe extern "C" fn tracefs_mount_cb(
 
 /// Superblock teardown.
 /// SAFETY: VFS callback contract.
-unsafe extern "C" fn tracefs_kill_sb(_sb: *mut SuperBlock) {}
+fn tracefs_kill_sb(_sb: *mut SuperBlock) {}
 
 /// The tracefs filesystem type.
 pub static TRACEFS_FS_TYPE: FileSystemType = FileSystemType::new(
@@ -287,27 +302,88 @@ pub fn mount_at(mountpoint: &str) -> Result<(), i32> {
 }
 
 /// Root inode for the mounted tracefs instance.
+///
+/// (vfs-alias lane) SINGLE-SUPERBLOCK semantics, matching the reference:
+/// Linux tracefs is a single-instance filesystem — every mount of the
+/// type (boot /sys/kernel/tracing, the /sys/kernel/debug/tracing alias,
+/// a userspace `mount -t tracefs`) shares ONE superblock, ONE dentry
+/// tree and ONE inode set. Rux builds per-mount DENTRY trees (each
+/// mount gets its own root dentry), so the inodes the trees wrap are
+/// the shared identity — this function hands out the SAME root inode
+/// Arc for every mount. Before this, each mount instantiated its own
+/// root (and, via tracefs_iget, its own per-file inodes): a chmod
+/// through one path stored its override on THAT tree's inode object
+/// while the alias tree still showed the stale mode (measured: chmod
+/// 0600 via /sys/kernel/tracing then stat via /sys/kernel/debug/
+/// tracing answered 0640), and the two trees' objects collided in the
+/// (ino, fs_id)-keyed icache, whose convergence pass then swapped live
+/// dentry inodes across trees at runtime.
 pub fn create_root_inode() -> Arc<Inode> {
     let root = match tracefs_root() {
         Some(r) => r,
         None => {
+            // Not initialized (mount before init_tracefs): a bare root,
+            // NOT registered in the singleton table — the mount that
+            // follows init_tracefs must get THE shared object.
             let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
             inode.fs_id = FS_ID_TRACEFS;
             inode.ops = Some(&TRACEFS_INODE_OPS);
             return Arc::new(inode);
         }
     };
-    let entry = Box::new(TraceFsEntryData {
-        node: root,
-        mode_ovr: core::sync::atomic::AtomicU32::new(0),
-        uid: core::sync::atomic::AtomicU32::new(0),
-        gid: core::sync::atomic::AtomicU32::new(0),
-    });
-    let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
-    inode.fs_id = FS_ID_TRACEFS;
-    inode.ops = Some(&TRACEFS_INODE_OPS);
-    inode.private_data = Some(Box::into_raw(entry) as *mut u8);
-    Arc::new(inode)
+    inode_singleton(1, || {
+        let entry = Box::new(TraceFsEntryData {
+            node: root,
+            mode_ovr: core::sync::atomic::AtomicU32::new(0),
+            uid: core::sync::atomic::AtomicU32::new(0),
+            gid: core::sync::atomic::AtomicU32::new(0),
+        });
+        let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
+        inode.fs_id = FS_ID_TRACEFS;
+        inode.ops = Some(&TRACEFS_INODE_OPS);
+        inode.private_data = Some(Box::into_raw(entry) as *mut u8);
+        inode
+    })
+}
+
+/// (vfs-alias lane) The per-instance inode singleton table: (ino ->
+/// Arc<Inode>), ONE Inode object per tracefs node for ALL mounts.
+///
+/// This table — not the global icache — is the identity source: the
+/// global icache is (ino, fs_id)-keyed with fixed capacity, its
+/// hash-collision replace path drops entries that dentries still
+/// reference, so an icache miss does NOT prove another tree holds no
+/// object for the node (it provably does until every dentry copy dies).
+/// A per-entry lookup + insert under one spinlock gives every mount's
+/// dentries the same object from the first touch: setattr overrides
+/// (chmod/chown via any alias path) are immediately visible through
+/// every other path, and the walk's icache convergence pass finds the
+/// same pointer (no cross-tree swap, no dual-object window). Entries
+/// live for the boot (the node tree itself is static; ~600 inodes on
+/// the fullest tracefs boots), the same lifetime model as the
+/// ext4/rootfs inode caches.
+static INODE_TABLE: Spinlock<BTreeMap<u64, Arc<Inode>>> = Spinlock::new(BTreeMap::new());
+
+/// Get or create the singleton Inode for `ino`. `build` runs only when
+/// no object exists; a racing builder adopts the winner's object and
+/// drops its own (Inode::drop runs the destroy_inode hook, reclaiming
+/// the fresh private_data Box — INV-FS-PRIVDATA-1's idempotent take).
+fn inode_singleton<F: FnOnce() -> Inode>(ino: u64, build: F) -> Arc<Inode> {
+    {
+        let table = INODE_TABLE.lock();
+        if let Some(existing) = table.get(&ino) {
+            return existing.clone();
+        }
+    }
+    let fresh = Arc::new(build());
+    let mut table = INODE_TABLE.lock();
+    if let Some(existing) = table.get(&ino) {
+        // A racer inserted between our check and this lock: adopt its
+        // object; ours is dropped here (destroy_inode reclaims it).
+        return existing.clone();
+    }
+    table.insert(ino, fresh.clone());
+    fresh
 }
 
 // ============================================================================
@@ -332,10 +408,8 @@ pub struct TraceFsEntryData {
 
 /// Recover the entry data from an inode.
 /// SAFETY: private_data must have come from tracefs_iget/create_root_inode.
-unsafe fn entry_of(inode: &Inode) -> Option<&'static TraceFsEntryData> {
-    inode
-        .private_data
-        .map(|p| &*(p as *const TraceFsEntryData))
+fn entry_of<'a>(inode: &'a Inode) -> Option<&'a TraceFsEntryData> {
+    crate::fs::edges::privdata_ref::<TraceFsEntryData>(inode)
 }
 
 /// Resolve a child of `dir`.
@@ -349,7 +423,7 @@ fn resolve_child(dir: &DebugFsNode, name: &[u8]) -> Option<Arc<DebugFsNode>> {
 
 /// tracefs lookup: child inode number.
 /// SAFETY: VFS callback contract.
-unsafe fn tracefs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
+fn tracefs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     let entry = entry_of(dir).ok_or(errno::Errno::NotADirectory)?;
     match resolve_child(&entry.node, name) {
         Some(child) => Ok(child.ino),
@@ -358,38 +432,46 @@ unsafe fn tracefs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> 
 }
 
 /// tracefs iget: instantiate the VFS Inode for a resolved child.
+///
+/// (vfs-alias lane) Singleton discipline: the node's inode lives ONCE
+/// in INODE_TABLE for all mounts of the instance (see create_root_inode
+/// for the alias-split failure this closes). The table key is the
+/// NODE's ino — authoritative; tracefs_lookup handed the walk
+/// child.ino, so the caller `ino` agrees by construction, but the node
+/// value keeps the key stable against any caller drift.
 /// SAFETY: VFS callback contract.
-unsafe fn tracefs_iget(
+fn tracefs_iget(
     parent: &Inode,
     name: &[u8],
-    ino: Ino,
+    _ino: Ino,
 ) -> Result<Arc<Inode>, errno::Errno> {
     let parent_entry = entry_of(parent).ok_or(errno::Errno::NotADirectory)?;
     let node = resolve_child(&parent_entry.node, name)
         .ok_or(errno::Errno::NoSuchFileOrDirectory)?;
 
-    let mode = if node.is_dir {
-        InodeMode::new(InodeMode::S_IFDIR | 0o755)
-    } else {
-        InodeMode::new(InodeMode::S_IFREG | node.mode)
-    };
-
-    let entry = Box::new(TraceFsEntryData {
-        node,
-        mode_ovr: core::sync::atomic::AtomicU32::new(0),
-        uid: core::sync::atomic::AtomicU32::new(0),
-        gid: core::sync::atomic::AtomicU32::new(0),
-    });
-    let mut inode = Inode::new(ino, mode);
-    inode.fs_id = FS_ID_TRACEFS;
-    inode.ops = Some(&TRACEFS_INODE_OPS);
-    inode.private_data = Some(Box::into_raw(entry) as *mut u8);
-    Ok(Arc::new(inode))
+    Ok(inode_singleton(node.ino, || {
+        let mode = if node.is_dir {
+            InodeMode::new(InodeMode::S_IFDIR | 0o755)
+        } else {
+            InodeMode::new(InodeMode::S_IFREG | node.mode)
+        };
+        let entry = Box::new(TraceFsEntryData {
+            node: node.clone(),
+            mode_ovr: core::sync::atomic::AtomicU32::new(0),
+            uid: core::sync::atomic::AtomicU32::new(0),
+            gid: core::sync::atomic::AtomicU32::new(0),
+        });
+        let mut inode = Inode::new(node.ino, mode);
+        inode.fs_id = FS_ID_TRACEFS;
+        inode.ops = Some(&TRACEFS_INODE_OPS);
+        inode.private_data = Some(Box::into_raw(entry) as *mut u8);
+        inode
+    }))
 }
 
 /// tracefs getattr.
 /// SAFETY: VFS callback contract.
-unsafe fn tracefs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
+fn tracefs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     use core::sync::atomic::Ordering::Relaxed;
     let entry = match entry_of(inode) {
         Some(e) => e,
@@ -440,7 +522,7 @@ unsafe fn tracefs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
 /// was the top ours-only error family in the why-slow/launcher-errno
 /// boot error-stream diff (~494 rows). File CONTENT stays kernel-owned.
 /// SAFETY: VFS callback contract.
-unsafe fn tracefs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
+fn tracefs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
     use crate::fs::inode::setattr_attr;
     if attr == setattr_attr::ATTR_SIZE {
         return 0;
@@ -488,7 +570,7 @@ unsafe fn tracefs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32
 
 /// tracefs readdir: the child entries of a directory.
 /// SAFETY: VFS callback contract.
-unsafe fn tracefs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
+fn tracefs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
     let entry = entry_of(inode)?;
     if !entry.node.is_dir {
         return None;
@@ -515,7 +597,7 @@ unsafe fn tracefs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
 /// STREAMING nodes (trace_pipe) skip the snapshot — their reads drain
 /// fresh content per call instead.
 /// SAFETY: VFS callback contract.
-unsafe fn tracefs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
+fn tracefs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
     if !inode.mode.is_regular_file() {
         return 0;
     }
@@ -545,7 +627,7 @@ unsafe fn tracefs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
 
 /// tracefs get_file_ops.
 /// SAFETY: VFS callback contract.
-unsafe fn tracefs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
+fn tracefs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
     if inode.mode.is_regular_file() {
         Some(&TRACEFS_FILE_OPS)
     } else if inode.mode.is_directory() {
@@ -557,9 +639,11 @@ unsafe fn tracefs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file
 
 /// tracefs destroy_inode: reclaim the leaked Box<TraceFsEntryData>.
 /// SAFETY: VFS callback contract; Drop-time hook.
-unsafe fn tracefs_destroy_inode(inode: &mut Inode) {
+fn tracefs_destroy_inode(inode: &mut Inode) {
     if let Some(ptr) = inode.private_data.take() {
-        drop(Box::from_raw(ptr as *mut TraceFsEntryData));
+        // SAFETY: the Box was leaked by into_raw at inode creation
+        // (INV-FS-PRIVDATA-1); this Drop is the single reclaim.
+        drop(crate::fs::edges::box_take(ptr as *mut TraceFsEntryData));
     }
 }
 
@@ -606,22 +690,22 @@ pub struct TraceFsFileContent {
 /// returns 0 ("nothing new now"), which poll loops treat as
 /// EAGAIN-equivalent.
 fn tracefs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
-    // SAFETY: private_data was installed by tracefs_open under this File.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    // The snapshot box is this description's private data
+    // (INV-FS-FILEPRIV-1, the mut twin: streaming refill mutates it,
+    // serialized by the description's own read sequence).
+    let content = match crate::fs::edges::file_privdata_ref_mut::<TraceFsFileContent>(file) {
+        Some(c) => c,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
-    // SAFETY: pointer provenance is Box::into_raw in tracefs_open.
-    let content = unsafe { &mut *(ptr as *mut TraceFsFileContent) };
     let offset = file.get_pos() as usize;
     if content.streaming && offset >= content.data.len() {
         // Refill: drain the generator into the live batch. The inode
         // lookup mirrors tracefs_file_write; a missing entry leaves the
         // batch empty (reads report 0).
-        let inode = unsafe { (*file.inode.get()).clone() };
+        let inode = file.get_inode().cloned();
         let fresh = inode
             .as_ref()
-            .and_then(|i| unsafe { entry_of(i) })
+            .and_then(|i| entry_of(i))
             .and_then(|e| e.node.show.as_ref().map(|show| show()))
             .unwrap_or_default();
         content.data = fresh;
@@ -641,13 +725,13 @@ fn tracefs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
 
 /// write: dispatch to the file's store handler.
 fn tracefs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
-    // SAFETY: inode pointer set at open; read-only access here.
-    let inode = match unsafe { (*file.inode.get()).clone() } {
+    // The inode cell is write-once at open (File::get_inode).
+    let inode = match file.get_inode().cloned() {
         Some(i) => i,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
     // SAFETY: inode provenance is the tracefs iget path.
-    let entry = match unsafe { entry_of(&inode) } {
+    let entry = match entry_of(&inode) {
         Some(e) => e,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
@@ -666,13 +750,11 @@ fn tracefs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
 
 /// lseek within the snapshot.
 fn tracefs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize {
-    // SAFETY: see tracefs_file_read.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    // See the read op above (INV-FS-FILEPRIV-1).
+    let content = match crate::fs::edges::file_privdata_ref::<TraceFsFileContent>(file) {
+        Some(c) => c,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
-    // SAFETY: pointer provenance is Box::into_raw in tracefs_open.
-    let content = unsafe { &*(ptr as *const TraceFsFileContent) };
     let file_size = content.data.len() as isize;
     let new_offset = match whence {
         0 => offset,
@@ -689,12 +771,9 @@ fn tracefs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isi
 
 /// close: free the content snapshot.
 fn tracefs_file_close(file: &crate::fs::File) -> i32 {
-    // SAFETY: see tracefs_file_read; null-out first to close the race window.
-    let ptr = unsafe { (*file.private_data.get()).take() };
-    if let Some(ptr) = ptr {
-        // SAFETY: provenance is Box::into_raw in tracefs_open.
-        drop(unsafe { Box::from_raw(ptr as *mut TraceFsFileContent) });
-    }
+    // The take empties the cell first (no UAF window); the Box reclaim
+    // rides the framework edge (INV-FS-FILEPRIV-1).
+    drop(crate::fs::edges::file_privdata_take::<TraceFsFileContent>(file));
     0
 }
 

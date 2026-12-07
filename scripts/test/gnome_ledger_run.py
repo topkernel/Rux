@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """gnome-ledger-run.py — udesk/GNOME acceptance boot with the accounting
 ledger armed (oom-accounting lane).
 

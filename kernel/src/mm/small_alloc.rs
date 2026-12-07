@@ -1,3 +1,7 @@
+//! MIT License
+//!
+//! Copyright (c) 2026 Fei Wang
+//!
 //! Small-object packing layer over the kernel heap buddy (SLUB-style).
 //!
 //! alloc-crash r12-16 root cause: the kernel heap's minimum block is one
@@ -42,6 +46,13 @@
 //! Lock order: class lock -> buddy lock (page create/reclaim). The
 //! reverse nesting never occurs (the buddy knows nothing of classes).
 
+// (INV-SMALLALLOC-1: the small allocator family — the magazine
+// discipline's raw spans (class pages, freelist links inside free
+// blocks) are owned by the class lock; the arena base words are
+// installed once at init.)
+
+#![forbid(unsafe_code)]
+
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::sync::spinlock::Spinlock;
 
@@ -59,9 +70,65 @@ const STATE_FULL: u8 = 2; // no free objects (or being reclaimed), unlinked
 
 const HDR_MAGIC: u16 = 0x5142;
 
+// ---------------------------------------------------------------------------
+// Lying-slot guard (heapaudit lane, 2026-11-29): one IN-USE bit per small
+// object, out-of-band. The page freelist could not tell a live slot from a
+// free one, so a double free of a valid slot on a partially-free page was
+// accepted silently (documented: "corrupt the page freelist exactly as
+// they did before ... the magazine only defers the moment") — the double
+// link cycles the freelist and two allocations get THE SAME SLOT (the
+// overlapping-allocation face of the OH btree-node corruption family).
+// The bit closes both transitions under the class lock that already
+// serializes them:
+//   alloc_locked: bit must be CLEAR, then set (set = freelist handed out
+//     a live slot -> retire the page like the corrupt-freelist arm);
+//   flush_batch: bit must be SET, then clear (clear = double/foreign free
+//     -> refuse, consume, taint, count).
+// Magazine fast paths NEVER touch the bits (the deferred free keeps the
+// bit set until its flush — which is exactly what makes the deferred
+// double free refuse at flush time). Bounded: pages are capped at
+// GUARD_MAX_PAGES (64 MiB of slab pages — the OH boot's live small-object
+// set is ~21 MiB); a heap page index beyond the cap degrades to the
+// old behavior, counted by GUARD_SKIPPED. 1 MiB of .bss.
+// ---------------------------------------------------------------------------
+const GUARD_MAX_PAGES: usize = 16384;
+const GUARD_WORDS: usize = 8; // ceil(510/64)
+static IN_USE_BITS: [AtomicU64; GUARD_MAX_PAGES * GUARD_WORDS] =
+    [const { AtomicU64::new(0) }; GUARD_MAX_PAGES * GUARD_WORDS];
+/// Double/foreign-free refuses (the lying-slot producer count).
+pub static GUARD_REFUSED: AtomicUsize = AtomicUsize::new(0);
+/// Freelist-handed-out-a-live-slot events at alloc (page retired).
+pub static GUARD_ALLOC_COLLIDE: AtomicUsize = AtomicUsize::new(0);
+/// Ops on pages beyond the guard cap (guard inactive for them).
+pub static GUARD_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// (word, mask) for (heap page index, object slot index); None when the
+/// page lies beyond the guard table.
+#[inline]
+fn guard_word_bit(pi: usize, obj_idx: usize) -> Option<(usize, u64)> {
+    if pi >= GUARD_MAX_PAGES || obj_idx >= GUARD_WORDS * 64 {
+        return None;
+    }
+    Some((pi * GUARD_WORDS + obj_idx / 64, 1u64 << (obj_idx % 64)))
+}
+
+/// Clear one page's in-use bits (page create, under the class lock; the
+/// page may be recycled from a previous slab life).
+#[inline]
+fn guard_clear_page(pi: usize) {
+    if pi >= GUARD_MAX_PAGES {
+        return;
+    }
+    let mut k = 0;
+    while k < GUARD_WORDS {
+        IN_USE_BITS[pi * GUARD_WORDS + k].store(0, Ordering::Relaxed);
+        k += 1;
+    }
+}
+
 /// In-page header (16 bytes) at the start of every slab page.
 #[repr(C)]
-struct PageHdr {
+pub(super) struct PageHdr {
     magic: u16,
     cls: u8,
     state: u8,
@@ -73,9 +140,9 @@ struct PageHdr {
 
 #[inline]
 fn hdr_of(page: usize) -> &'static mut PageHdr {
-    // SAFETY: callers hold the class lock (or are initializing a page
-    // that no other CPU can reach yet — still under the class lock).
-    unsafe { &mut *(page as *mut PageHdr) }
+    // Callers hold the class lock (or are initializing a page no other
+    // CPU can reach yet — still under the class lock) — INV-MM-13.
+    super::edges::sa_hdr_mut(page)
 }
 
 /// Class index for a layout already known to fit (size,align <= 1024).
@@ -158,7 +225,7 @@ pub fn object_span(addr: usize) -> Option<(usize, usize)> {
     // page lies inside the kernel heap direct map (bitmap bit set) so
     // the mapping is valid. Fields are plain u8/u16 loads — worst case
     // a torn value, filtered by the magic check below.
-    let hdr = unsafe { &*(page as *const PageHdr) };
+    let hdr = super::edges::sa_hdr_ref(page);
     if hdr.magic != HDR_MAGIC {
         return None;
     }
@@ -288,16 +355,80 @@ struct Magazine {
 static MAGAZINES: crate::sync::percpu::CpuLocal<[Magazine; 8], { crate::config::MAX_CPUS }> =
     crate::sync::percpu::CpuLocal::new([Magazine { buf: [0; MAG_DEPTH], len: 0 }; 8]);
 
-/// r8final forensics: times a magazine row was found with len >
-/// MAG_DEPTH (transient two-CPU entry via a cpu_id()/ti_cpu divergence,
-/// or a wild write into the row) and healed by the bounded drain. Zero
-/// on a healthy boot; every nonzero value names a real divergence event
-/// for the scheduler/wild-write hunt lanes. Printed by census_line().
-static MAG_ALIAS_EVENTS: AtomicUsize = AtomicUsize::new(0);
+/// A per-CPU magazine row found with len past MAG_DEPTH: another CPU
+/// ran this row's fast path at the same time, or a wild write hit the
+/// row. The row's entries are unknown from that point on — the
+/// reference kernel panics on a corrupted per-CPU freelist instead of
+/// draining it. Reports the class and the length, then BUGs.
+fn bug_magazine_depth(ci: usize, len: usize) -> ! {
+    use core::fmt::Write;
+    let mut w = crate::debug::backtrace::ConsoleWriter::new();
+    let _ = write!(
+        w,
+        "BUG: small_alloc magazine past its depth: class={} len={} depth={}\n",
+        ci, len, MAG_DEPTH
+    );
+    crate::bug!()
+}
 
 /// Allocate a small object. Returns null when the layout does not fit
 /// this layer OR the backing page could not be created — the caller
 /// falls through to the buddy either way.
+// slub_debug (reference boot-param shape, kernel/mm/slub.c
+// slab_debug): freed small objects are filled with the POISON_FREE
+// byte and every handout verifies the fill — a nonzero read at handout
+// names a write-after-free with the object address and the observed
+// word. Runtime-gated by the `slub_debug` boot parameter (not a
+// compile feature), exactly like the reference.
+static SLUB_ON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub(crate) const POISON_FREE: u8 = 0x6b;
+
+#[inline]
+pub(crate) fn slub_on() -> bool {
+    match SLUB_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = crate::cmdline::get_param("slub_debug").is_some();
+            SLUB_ON.store(if on { 1 } else { 2 }, core::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
+fn poison_fill(addr: usize, len: usize) {
+    if slub_on() {
+        super::edges::sa_fill(addr, len, POISON_FREE);
+    }
+}
+
+#[inline]
+fn poison_check(addr: usize, len: usize) {
+    if !slub_on() {
+        return;
+    }
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let w = super::edges::sa_read_u32(addr + i);
+        if w != u32::from_ne_bytes([POISON_FREE; 4]) {
+            static BAD_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let n = BAD_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                crate::pr_err!(
+                    "slub_debug: write-after-free obj={:#x}+{:#x} word={:#x} (expected fill) — the freed block was written before reuse",
+                    addr,
+                    i,
+                    w
+                );
+            }
+            return;
+        }
+        i += 4;
+    }
+}
+
 pub fn alloc(size: usize, align: usize) -> *mut u8 {
     if size == 0 || size > SMALL_MAX || align > SMALL_MAX {
         return core::ptr::null_mut();
@@ -321,8 +452,8 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
     if crate::interrupt::preempt::in_interrupt() {
         let cache = &CACHES[ci];
         let _g = cache.lock.lock_irqsave();
-        let _aw = crate::dfx::allocwatch::guard(
-            crate::dfx::allocwatch::SITE_SMALL_ALLOC,
+        let _aw = crate::debug::allocwatch::guard(
+            crate::debug::allocwatch::SITE_SMALL_ALLOC,
             ci as u8,
         );
         let p = alloc_locked(ci, heap_start);
@@ -341,27 +472,20 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
     // irq-off window: ~46M cli/sti pairs per boot on the fast paths
     // alone, a top deferred-PMI (`enable_irq+0x1d`) sample producer.
     //
-    // r8final guard (2026-10-25): runs/gnome-r8final died at t=515s in
-    // "index out of bounds: the len is 16 but the index is 16" here and
-    // in the free() snapshot loop. len > MAG_DEPTH means the row was
-    // entered by two CPUs at once (a transient cpu_id()/ti_cpu divergence
-    // — the R55/R74 scheduler hunt family; every in-tree steer is
-    // gated but residual windows remain), and the racing
-    // check-then-increment pushes both ran with len == 15, leaving len
-    // == 17 with no out-of-bounds write at push time. A pop at 17 would
-    // read buf[16], one past the row. Survive it: skip the fast path
-    // (the locked body still serves), and let free()'s bounded drain
-    // heal the row. Counted + tainted there, once per heal.
     if let Some(ptr) = MAGAZINES
         .with_preempt(|mut row| {
             let mag = &mut row[ci];
-            (mag.len > 0 && mag.len <= MAG_DEPTH).then(|| {
+            if mag.len > MAG_DEPTH {
+                bug_magazine_depth(ci, mag.len);
+            }
+            (mag.len > 0).then(|| {
                 mag.len -= 1;
                 mag.buf[mag.len]
             })
         })
         .flatten()
     {
+        poison_check(ptr as usize, CLASSES[ci]);
         return ptr as *mut u8;
     }
 
@@ -375,11 +499,11 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
     let mut first: *mut u8 = core::ptr::null_mut();
     let _g = cache.lock.lock_irqsave();
     // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (frozen-holder naming; the
-    // holder's own tick is dead at IF=0 — see dfx/allocwatch.rs) + the
+    // holder's own tick is dead at IF=0 — see debug/allocwatch.rs) + the
     // section-duration meter (lb268: one bounded section held 300 ms of
     // real KVM execution — name the cost class).
-    let _aw = crate::dfx::allocwatch::guard(
-        crate::dfx::allocwatch::SITE_SMALL_ALLOC,
+    let _aw = crate::debug::allocwatch::guard(
+        crate::debug::allocwatch::SITE_SMALL_ALLOC,
         ci as u8,
     );
     let _t0 = crate::arch::cpu::read_time();
@@ -412,7 +536,7 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
     drop(_aw);
     drop(_g);
     cache.lock_holds.fetch_add(1, Ordering::Relaxed);
-    if crate::dfx::allocwatch::armed() {
+    if crate::debug::allocwatch::armed() {
         let d = crate::arch::cpu::read_time().wrapping_sub(_t0);
         let prev = cache.slow_max_cyc.load(Ordering::Relaxed);
         if d > prev {
@@ -453,7 +577,7 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
     while cur != 0 {
         walked += 1;
         if walked > 8192 {
-            crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE);
+            crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
             cache.walk_cycles.fetch_add(1, Ordering::Relaxed);
             break;
         }
@@ -482,8 +606,29 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
             cur = next;
             continue;
         }
+        // Lying-slot guard, alloc arm: the slot must have been FREE (bit
+        // clear). A set bit = the freelist handed out a LIVE slot (cycle —
+        // the overlap producer): retire the page like the corrupt arm.
+        let pi_cur = cur as usize;
+        if let Some((w, m)) = guard_word_bit(pi_cur, obj) {
+            if IN_USE_BITS[w].fetch_or(m, Ordering::Relaxed) & m != 0 {
+                GUARD_ALLOC_COLLIDE.fetch_add(1, Ordering::Relaxed);
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                hdr.state = STATE_FULL;
+                let next = hdr.next_page;
+                if prev == 0 {
+                    cache.head.store(next as usize, Ordering::Relaxed);
+                } else {
+                    hdr_of(heap_start + prev as usize * PAGE_SIZE).next_page = next;
+                }
+                cur = next;
+                continue;
+            }
+        } else {
+            GUARD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
         let ptr = page_addr + fo + obj * s;
-        let next_free = unsafe { core::ptr::read_volatile(ptr as *const u16) } as usize;
+        let next_free = super::edges::sa_read_u16(ptr) as usize;
         hdr.free_head = if next_free >= objs_per_page as usize { 0xFFFF } else { next_free as u16 };
         hdr.free_count -= 1;
         if hdr.free_count == 0 {
@@ -500,12 +645,14 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
     }
 
     // 2. Create a fresh page from the buddy (raw — no GlobalAlloc recursion).
-    let page = unsafe { crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.alloc_page_raw() } as usize;
+    let page = crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.alloc_page_raw() as usize;
     if page == 0 {
         return core::ptr::null_mut();
     }
     bmp_set(page, heap_start);
     let pi = ((page - heap_start) / PAGE_SIZE) as u32;
+    // Lying-slot guard: fresh page — every slot starts FREE.
+    guard_clear_page(pi as usize);
     let hdr = hdr_of(page);
     hdr.magic = HDR_MAGIC;
     hdr.cls = ci as u8;
@@ -519,13 +666,19 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
     let mut i = 0usize;
     while i < objs_per_page as usize {
         let val: u16 = if i + 1 >= objs_per_page as usize { 0xFFFF } else { (i + 1) as u16 };
-        unsafe { core::ptr::write_volatile((page + fo + i * s) as *mut u16, val) };
+        super::edges::sa_write_u16(page + fo + i * s, val);
         i += 1;
     }
     // Serve object 0.
     let ptr = page + fo;
+    // Lying-slot guard, alloc arm (object 0 of the fresh page).
+    if let Some((w, m)) = guard_word_bit(pi as usize, 0) {
+        IN_USE_BITS[w].fetch_or(m, Ordering::Relaxed);
+    } else {
+        GUARD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
     let hdr = hdr_of(page);
-    let next_free = unsafe { core::ptr::read_volatile(ptr as *const u16) } as usize;
+    let next_free = super::edges::sa_read_u16(ptr) as usize;
     hdr.free_head = if next_free >= objs_per_page as usize { 0xFFFF } else { next_free as u16 };
     hdr.free_count -= 1;
     if hdr.free_count == 0 {
@@ -533,6 +686,7 @@ fn alloc_locked(ci: usize, heap_start: usize) -> *mut u8 {
         cache.head.store(hdr.next_page as usize, Ordering::Relaxed);
     }
     cache.obj_allocs.fetch_add(1, Ordering::Relaxed);
+    poison_check(ptr as usize, s);
     ptr as *mut u8
 }
 
@@ -559,9 +713,13 @@ pub fn free(addr: usize) -> bool {
     let ci_guess = peek.cls as usize;
     if ci_guess >= CLASSES.len() {
         // Header garbage (transient or corrupt): consume, taint.
-        crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE);
+        crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
         return true;
     }
+    // slub_debug: fill the freed object with POISON_FREE before it
+    // parks in a magazine or freelist — the handout-time check then
+    // names any write that touched the dead object.
+    poison_fill(addr, CLASSES[ci_guess]);
 
     // Interrupt context never touches a row (106th restructure — see
     // alloc()'s routing comment): the screen-then-push below runs in a
@@ -614,47 +772,17 @@ pub fn free(addr: usize) -> bool {
             // window (the guard ends with the closure — no row pointer
             // survives it), then flush the snapshot and push addr
             // after — the batch flush below empties the row, so the
-            // push always has room.
-            //
-            // r8final guard (2026-10-25): the drain is bounded on BOTH
-            // sides. A row raced to len == MAG_DEPTH+1 (two pushes that
-            // both saw len == 15 — see the alloc() fast-path comment)
-            // would otherwise read buf[MAG_DEPTH] here and panic the
-            // kernel; a wild-written len (any value) would read past
-            // the row outright. Indices >= MAG_DEPTH are fictitious
-            // entries that were never written by any push (a push
-            // would have panicked at its own store first) — dropping
-            // them is always safe, and flush_batch re-validates every
-            // surviving entry against the page header anyway. The heal
-            // is counted and tainted so the divergence is named, not
-            // silently absorbed.
-            if mag.len > 2 * MAG_DEPTH {
-                // A racing double-entry adds single increments past the
-                // cap; anything beyond 2x the depth is a scribble, not a
-                // race product. Draining it one decrement at a time under
-                // IF=0 would stall the CPU for billions of iterations —
-                // drop the row wholesale instead. Up to MAG_DEPTH pending
-                // frees leak (bounded); every surviving entry the row ever
-                // hands out is page-header-validated at flush time.
-                mag.len = 0;
-                MAG_ALIAS_EVENTS.fetch_add(1, Ordering::Relaxed);
-                crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE);
+            // push always has room. A length past the depth is a
+            // corrupted row, not a full one.
+            if mag.len > MAG_DEPTH {
+                bug_magazine_depth(ci_guess, mag.len);
             }
             let mut snap: [usize; MAG_DEPTH] = [0; MAG_DEPTH];
             let mut n = 0usize;
-            let mut dropped = 0usize;
-            while mag.len > 0 && n < MAG_DEPTH {
+            while mag.len > 0 {
                 mag.len -= 1;
-                if mag.len < MAG_DEPTH {
-                    snap[n] = mag.buf[mag.len];
-                    n += 1;
-                } else {
-                    dropped += 1;
-                }
-            }
-            if dropped > 0 {
-                MAG_ALIAS_EVENTS.fetch_add(1, Ordering::Relaxed);
-                crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE);
+                snap[n] = mag.buf[mag.len];
+                n += 1;
             }
             Step::SnapFlush { snap, n }
         })
@@ -710,9 +838,9 @@ fn flush_batch(entries: &[usize], ci: usize, heap_start: usize) {
     let mut ret: [usize; MAG_DEPTH + 1] = [0; MAG_DEPTH + 1]; // pages to buddy-free after unlock
     let mut nret = 0usize;
     let _g = cache.lock.lock_irqsave();
-    // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see dfx/allocwatch.rs).
-    let _aw = crate::dfx::allocwatch::guard(
-        crate::dfx::allocwatch::SITE_SMALL_ALLOC,
+    // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see debug/allocwatch.rs).
+    let _aw = crate::debug::allocwatch::guard(
+        crate::debug::allocwatch::SITE_SMALL_ALLOC,
         ci as u8,
     );
     for &addr in entries {
@@ -720,7 +848,7 @@ fn flush_batch(entries: &[usize], ci: usize, heap_start: usize) {
         let hdr = hdr_of(page);
         if hdr.magic != HDR_MAGIC || hdr.cls as usize != ci {
             // Reclaimed/re-created under us — no valid object can exist.
-            crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE);
+            crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
             continue;
         }
         let off = addr - page - fo;
@@ -728,16 +856,33 @@ fn flush_batch(entries: &[usize], ci: usize, heap_start: usize) {
             // Foreign/misaligned pointer into a live slab page: consume
             // it — the buddy free would destroy the page's 500-odd
             // neighbours.
-            crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE);
+            crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
             continue;
         }
         if hdr.free_count as usize >= objs_per_page {
             // Double free — refuse, but consume it (do not also
             // buddy-free).
-            crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE);
+            crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
             continue;
         }
-        unsafe { core::ptr::write_volatile(addr as *mut u16, hdr.free_head) };
+        // Lying-slot guard, free arm: the slot must currently be LIVE
+        // (bit set — a magazine-resident deferred free keeps its bit set
+        // until this flush). A clear bit = double/foreign free of a slot
+        // already on the freelist: linking it again would cycle the
+        // freelist and hand the slot to a second owner. Refuse, consume,
+        // taint, count.
+        let pi_f = ((page - heap_start) / PAGE_SIZE) as usize;
+        let obj_f = off / s;
+        if let Some((w, m)) = guard_word_bit(pi_f, obj_f) {
+            if IN_USE_BITS[w].fetch_and(!m, Ordering::Relaxed) & m == 0 {
+                GUARD_REFUSED.fetch_add(1, Ordering::Relaxed);
+                crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
+                continue;
+            }
+        } else {
+            GUARD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        super::edges::sa_write_u16(addr, hdr.free_head);
         hdr.free_head = (off / s) as u16;
         hdr.free_count += 1;
         cache.obj_frees.fetch_add(1, Ordering::Relaxed);
@@ -758,7 +903,7 @@ fn flush_batch(entries: &[usize], ci: usize, heap_start: usize) {
             while cur != 0 {
                 steps += 1;
                 if steps > 8192 {
-                    crate::dfx::taint::add_taint(crate::dfx::taint::TaintFlags::BAD_PAGE);
+                    crate::debug::taint::add_taint(crate::debug::taint::TaintFlags::BAD_PAGE);
                     cache.walk_cycles.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
@@ -800,9 +945,7 @@ fn flush_batch(entries: &[usize], ci: usize, heap_start: usize) {
     cache.lock_holds.fetch_add(1, Ordering::Relaxed);
     let mut i = 0usize;
     while i < nret {
-        unsafe {
-            crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.free_page_raw(ret[i] as *mut u8)
-        };
+        crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.free_page_raw(ret[i] as *mut u8);
         i += 1;
     }
 }
@@ -850,7 +993,7 @@ pub fn audit_section_peek() -> [(u64, u64); 8] {
 
 /// rux:allocwatch (retired dfx=allocwatch) probe: live lock-word state of every class lock
 /// (bit i = CACHES[i] held at sample time). A sample is not a snapshot;
-/// the caller filters transients (see dfx/allocwatch.rs STUCK detection
+/// the caller filters transients (see debug/allocwatch.rs STUCK detection
 /// — a bit set at every tick for >1 s with no matching holder stamp is
 /// a stuck/corrupt lock word, the wild-write producer's freeze face).
 pub fn audit_class_locks() -> u8 {
@@ -864,7 +1007,7 @@ pub fn audit_class_locks() -> u8 {
 }
 
 pub fn census_peek(ci: usize, per_page: usize) {
-    use crate::dfx::taskdump::{taskdump_dec, taskdump_raw_line};
+    use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
     if ci >= CLASSES.len() {
         return;
     }
@@ -886,9 +1029,9 @@ pub fn census_peek(ci: usize, per_page: usize) {
     let mut nvals = 0usize;
     let mut seen_total: u64 = 0;
     let _g = cache.lock.lock_irqsave();
-    // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see dfx/allocwatch.rs).
-    let _aw = crate::dfx::allocwatch::guard(
-        crate::dfx::allocwatch::SITE_SMALL_ALLOC,
+    // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see debug/allocwatch.rs).
+    let _aw = crate::debug::allocwatch::guard(
+        crate::debug::allocwatch::SITE_SMALL_ALLOC,
         ci as u8,
     );
     let mut page = cache.head.load(Ordering::Relaxed) as u32;
@@ -906,7 +1049,7 @@ pub fn census_peek(ci: usize, per_page: usize) {
         while i < objs && i < per_page.max(16) {
             // SAFETY: live slab page of this class; slot in bounds.
             let p = page_addr + fo + i * s;
-            let a0 = unsafe { core::ptr::read_volatile(p as *const u64) };
+            let a0 = super::edges::sa_read_u64(p);
             if a0 != 0 {
                 let mut k = 0usize;
                 while k < nvals {
@@ -961,7 +1104,7 @@ pub fn census_peek(ci: usize, per_page: usize) {
 ///               c256 record family from the sc238 census)
 ///   userva/kheap/small-first : first-qword range buckets
 pub fn census_peek3(ci: usize) {
-    use crate::dfx::taskdump::{taskdump_dec, taskdump_raw_line};
+    use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
     if ci >= CLASSES.len() {
         return;
     }
@@ -991,9 +1134,9 @@ pub fn census_peek3(ci: usize) {
     let (mut n_uv, mut n_kh, mut n_sm, mut n_ot) = (0u64, 0u64, 0u64, 0u64);
     let mut total: u64 = 0;
     let _g = cache.lock.lock_irqsave();
-    // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see dfx/allocwatch.rs).
-    let _aw = crate::dfx::allocwatch::guard(
-        crate::dfx::allocwatch::SITE_SMALL_ALLOC,
+    // rux:allocwatch (retired dfx=allocwatch): cross-CPU holder stamp (see debug/allocwatch.rs).
+    let _aw = crate::debug::allocwatch::guard(
+        crate::debug::allocwatch::SITE_SMALL_ALLOC,
         ci as u8,
     );
     let mut page = cache.head.load(Ordering::Relaxed) as u32;
@@ -1008,16 +1151,16 @@ pub fn census_peek3(ci: usize) {
         while i < objs {
             // SAFETY: live slab page of this class; slot in bounds.
             let p = page_addr + fo + i * s;
-            let a0 = unsafe { core::ptr::read_volatile(p as *const u64) };
-            let a1 = unsafe { core::ptr::read_volatile((p + 8) as *const u64) };
-            let a2 = unsafe { core::ptr::read_volatile((p + 16) as *const u64) };
+            let a0 = super::edges::sa_read_u64(p);
+            let a1 = super::edges::sa_read_u64(p + 8);
+            let a2 = super::edges::sa_read_u64(p + 16);
             if a0 == 0 && a1 == 0 && a2 == 0 {
                 i += 1;
                 continue;
             }
             total += 1;
             // BTree node length: u16 at +10 (parent 8B, parent_idx u16).
-            let blen = unsafe { core::ptr::read_volatile((p + 10) as *const u16) } as u64;
+            let blen = super::edges::sa_read_u16(p + 10) as u64;
             if a0 <= 4096 && a1 <= 4096 && a2 != 0 && a2 < (1 << 24) {
                 n_arc += 1;
             } else if (a0 == 0 || is_kheap(a0)) && (1..=11).contains(&blen) && is_userva(a2) {
@@ -1062,14 +1205,8 @@ pub fn census_peek3(ci: usize) {
 
 /// One-line census for the ALLOCTHROW dump (raw UART, allocation-free).
 pub fn census_line() {
-    use crate::dfx::taskdump::{taskdump_dec, taskdump_raw_line};
+    use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
     taskdump_raw_line(b"SMALLALLOC cls objs-alloc objs-free pages-made pages-reclaimed\n");
-    let alias = MAG_ALIAS_EVENTS.load(Ordering::Relaxed);
-    if alias > 0 {
-        taskdump_raw_line(b" mag-alias-heals=");
-        taskdump_dec(alias as u64);
-        taskdump_raw_line(b"\n");
-    }
     for ci in 0..8 {
         let c = &CACHES[ci];
         let a = c.obj_allocs.load(Ordering::Relaxed);

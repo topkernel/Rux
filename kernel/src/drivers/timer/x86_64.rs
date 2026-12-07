@@ -24,6 +24,7 @@
 //! (that ran 4x fast on the riscv64 twin before review批次7): the tick
 //! handler derives jiffies from the timebase (`floor(elapsed/period)`),
 //! which is idempotent under concurrent tick handlers on any CPU.
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
@@ -44,12 +45,12 @@ pub const HZ: u64 = crate::config::KERNEL_HZ as u64;
 const TIME_SLICE_TICKS: u64 = CLOCK_FREQ / HZ;
 
 /// PIT I/O ports (channel 0 data, mode/command register)
-const PIT_CH0_DATA: u16 = 0x40;
-const PIT_MODE_CMD: u16 = 0x43;
+pub(crate) const PIT_CH0_DATA: u16 = 0x40;
+pub(crate) const PIT_MODE_CMD: u16 = 0x43;
 
 /// Mode/command byte: channel 0, lobyte/hibyte access, mode 3 (square wave),
 /// binary count.
-const PIT_CH0_MODE3_BIN: u8 = 0x36;
+pub(crate) const PIT_CH0_MODE3_BIN: u8 = 0x36;
 
 /// Fractional shift used by the TSC -> nominal-domain mapping (pub for
 /// hpet::calibrate_tsc — keep in sync with the promotion math).
@@ -79,7 +80,8 @@ pub const TSC_MULSHIFT: u32 = 32;
 /// - TSC_ACTIVE: the page anchor is published (promote ran);
 /// - TSC_FROM_HPET: the anchor was HPET-calibrated (gates the 1 Hz
 ///   resync);
-/// - TSC_LAST: the kernel-side monotonic ratchet (see read_time).
+/// - TSC_LAST_CPU: the kernel-side per-CPU monotonic ratchet (see
+///   read_time / RatchetSlot).
 static TSC_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 /// True when the active TSC timekeeper was calibrated against the HPET
@@ -90,22 +92,47 @@ static TSC_ACTIVE: AtomicU64 = AtomicU64::new(0);
 /// clock with no exits; a 1 Hz resync against the HPET bounds drift).
 static TSC_FROM_HPET: AtomicU64 = AtomicU64::new(0);
 
-/// Monotonic ratchet: the largest value ever returned by read_time().
-/// Plain unsynchronized max-store — a lost race only leaves the ratchet
-/// one store behind, never lets it decrease.
+/// Per-CPU monotonic ratchet: the largest value read_time() has returned
+/// ON THIS CPU (128-byte stride — one cacheline per CPU; a shared global
+/// line made every clock read on every CPU a locked fetch_max on the
+/// same cache line, the profile's top self-sample under a create loop).
 ///
-/// On the unified track this NEVER engages on a healthy boot (the page
-/// base only moves forward; the vCPU TSC never goes backward): it is
-/// anomaly insurance for the >25 s rebase pull-back and any future
-/// writer bug — the syscall clock freezes briefly instead of stepping
-/// back. NOTE the vDSO track has no ratchet (userspace cannot see
-/// TSC_LAST); that is exactly what makes the two tracks bit-identical,
-/// and why the base must never move backward outside the rebase path.
-static TSC_LAST: AtomicU64 = AtomicU64::new(0);
+/// Same-CPU forward-only is the contract every measured consumer needs
+/// (cyclictest per-thread deltas, LTP clock_gettime04's adjacent-pair
+/// bit-identity — same task, same CPU) and the one the reference's fast
+/// timekeeper gives (per-CPU data behind a seqlock, no per-read global
+/// atomic). Cross-CPU ordering rests on the vCPU TSC being synchronized
+/// (see TSC_FROM_HPET: "KVM's TSC is invariant and vCPU-synchronized");
+/// the reference accepts the same best-effort skew. The plain
+/// load-compare-store is race-safe on the owning CPU: a nested (IRQ)
+/// read can only lose one store — the next read's compare re-freezes
+/// upward — never a decrease of what the caller sees.
+#[repr(C, align(8))]
+struct RatchetSlot {
+    v: AtomicU64,
+    _pad: [u8; 120],
+}
+impl RatchetSlot {
+    const fn new() -> Self {
+        RatchetSlot { v: AtomicU64::new(0), _pad: [0; 120] }
+    }
+}
+static TSC_LAST_CPU: [RatchetSlot; crate::config::MAX_CPUS] =
+    [const { RatchetSlot::new() }; crate::config::MAX_CPUS];
 
-/// Lane instrumentation (vdso-clock): times read_time() fell off the TSC
-/// track to the HPET fallback while the track was active.
-static HPET_FALLBACK: AtomicU64 = AtomicU64::new(0);
+/// This CPU's ratchet slot (the owning CPU's plain load-compare-store;
+/// the doc on RatchetSlot covers the race argument).
+#[inline]
+fn ratchet_tick(c: usize, v: u64) -> u64 {
+    let slot = &TSC_LAST_CPU[c % crate::config::MAX_CPUS];
+    let prev = slot.v.load(Ordering::Relaxed);
+    if v > prev {
+        slot.v.store(v, Ordering::Relaxed);
+        v
+    } else {
+        prev
+    }
+}
 
 /// Consecutive track-read failures in read_time() (reset on success;
 /// ≥ TRACK_FAIL_ESCAPE trips the HPET escape hatch).
@@ -155,6 +182,17 @@ pub fn jiffy_floor_of_time(t: u64) -> u64 {
     t.saturating_sub(base) / TIME_SLICE_TICKS
 }
 
+/// The inverse of `jiffy_floor_of_time`: the timebase value at which
+/// jiffy `j` begins (`base + j * period`). /proc/timer_list converts
+/// jiffy-domain expiries to nanoseconds through it, so a jiffy timer and
+/// the `now at` line sit on the same origin.
+#[inline]
+pub fn jiffy_to_time(j: u64) -> u64 {
+    JIFFIES_BASE
+        .load(Ordering::Acquire)
+        .saturating_add(j.saturating_mul(TIME_SLICE_TICKS))
+}
+
 /// Coarse time in nanoseconds since boot, snapped to the nominal tick
 /// grid (same contract as the riscv64 twin).
 #[inline]
@@ -193,12 +231,19 @@ pub fn monotonic_ns_since_boot() -> u64 {
 /// VISIBLE-CLOCK DISCIPLINE (vdso-clock hunt, 2026-11-18): the syscall
 /// clock and the vDSO track are ONE clock. Two structural violations of
 /// that were the release-profile CLOCK_MONOTONIC poison:
-///  1. the TSC_LAST ratchet was a load-then-conditional-store — two
-///     racing readers could ratchet it DOWN, after which the visible
-///     syscall clock stepped backward by the skew between their reads
-///     (measured 25 µs; served to cyclictest as (uint64)(-25µs) ≈
-///     1.8e19, which its double average prints as Avg≈1e15 with a
-///     NEGATIVE Max). Now an atomic fetch_max: it never decreases.
+///  1. the ratchet was a load-then-conditional-store — two racing
+///     readers could ratchet it DOWN, after which the visible syscall
+///     clock stepped backward by the skew between their reads (measured
+///     25 µs; served to cyclictest as (uint64)(-25µs) ≈ 1.8e19, which
+///     its double average prints as Avg≈1e15 with a NEGATIVE Max).
+///     Fixed with an atomic fetch_max, and later reworked into the
+///     per-CPU ratchet (RatchetSlot) when the profile showed the single
+///     global line as the top create-loop self-sample — every clock
+///     read on every CPU took a locked RMW on one cacheline. The
+///     per-CPU form keeps every guarantee the measured consumers need
+///     (same-CPU forward-only; cross-CPU ordering rests on the
+///     synchronized vCPU TSC, exactly like the reference's fast
+///     timekeeper, which has no per-read global atomic at all).
 ///  2. when the track read failed (128 seq retries exhausted — a
 ///     reader descheduled mid-retry under a publication storm), the
 ///     fallback returned a RAW HPET value tens of µs off the track the
@@ -216,22 +261,22 @@ pub fn read_time() -> u64 {
         if let Some(mut v) =
             crate::mm::vdso::x86_track::tsc_track_now_nominal()
         {
-            // Monotonic ratchet (TSC_LAST doc): never engages on a
-            // healthy unified track; freezes the clock through the
-            // rebase pull-back instead of stepping back.
+            // Monotonic ratchet (RatchetSlot doc): per-CPU, never
+            // engages on a healthy unified track; freezes THIS CPU's
+            // clock through a pull-back instead of stepping back.
             TRACK_FAIL.store(0, Ordering::Relaxed);
-            let prev = TSC_LAST.fetch_max(v, Ordering::Relaxed);
-            if v < prev {
-                v = prev;
-            }
-            return v;
+            return ratchet_tick(
+                crate::arch::cpu_id() as usize,
+                v,
+            );
         }
         // Track busy/invalid: freeze the visible clock at the ratchet
         // rather than mixing in a second clocksource (see the doc
         // above). The freeze is bounded by the writer's section (µs)
         // and the track only moves forward, so nothing strands.
         let n = TRACK_FAIL.fetch_add(1, Ordering::Relaxed);
-        let last = TSC_LAST.load(Ordering::Relaxed);
+        let c = crate::arch::cpu_id() as usize;
+        let last = TSC_LAST_CPU[c % crate::config::MAX_CPUS].v.load(Ordering::Relaxed);
         if n < TRACK_FAIL_ESCAPE && last != 0 {
             return last;
         }
@@ -257,11 +302,7 @@ pub fn read_time() -> u64 {
             }
         }
         let hpet = crate::drivers::timer::hpet::read_time_nominal();
-        let prev = TSC_LAST.fetch_max(hpet, Ordering::Relaxed);
-        if hpet < prev {
-            return prev;
-        }
-        return hpet;
+        return ratchet_tick(c, hpet);
     }
     if crate::drivers::timer::hpet::ready() {
         crate::drivers::timer::hpet::read_time_nominal()
@@ -330,8 +371,8 @@ pub fn resync_tsc_against_hpet() {
     } else if tsc_nom - hpet_nom > 250_000_000 {
         // >25 s lead: either a vCPU TSC-offset jump (skew) or a smashed
         // mapping. Pull the anchor base back into sync and print the
-        // raw pair for offline skew-vs-smash triage. The TSC_LAST
-        // ratchet freezes the syscall track through the pull; the vDSO
+        // raw pair for offline skew-vs-smash triage. The per-CPU
+        // ratchet freezes each CPU's syscall track through the pull; the vDSO
         // track steps back (a broken-by-definition state — but better
         // than a clock 25 s off, and loud in the log).
         let lead = tsc_nom - hpet_nom;
@@ -446,15 +487,10 @@ pub fn lapic_time_calibrated(_lapic_freq: u64, tsc_freq: u64) {
 /// not arm (IRQ0 fallback); idempotent.
 pub fn init() {
     let divisor = (PIT_INPUT_FREQ / HZ) as u16;
-    // SAFETY: ports 0x40/0x43 are the fixed 8254 channel-0 data and
-    // mode/command registers; this is the standard programming sequence.
-    unsafe {
-        outb(PIT_MODE_CMD, PIT_CH0_MODE3_BIN);
-        io_wait();
-        outb(PIT_CH0_DATA, (divisor & 0xff) as u8);
-        io_wait();
-        outb(PIT_CH0_DATA, (divisor >> 8) as u8);
-    }
+    // Ports 0x40/0x43 are the fixed 8254 channel-0 data and
+    // mode/command registers; the programming sequence crosses the
+    // audited INV-DRV-PIT edge.
+    pit_program_ch0(divisor);
 }
 
 /// Arm the LAPIC timer in one-shot mode at the absolute nominal-domain
@@ -634,4 +670,24 @@ pub fn timer_interrupt_handler() -> u64 {
         );
     }
     advanced
+}
+
+// Repatriated from the audited drivers edges file (unsafe-home2): the
+// 8254 channel-0 programming sequence is fully safe over the arch outb
+// edge (INV-DRV-CSR note carried). Verbatim body.
+
+/// The 8254 PIT channel-0 programming sequence (ports 0x40/0x43 are
+/// the fixed data and mode/command registers).
+#[cfg(feature = "x86_64")]
+pub fn pit_program_ch0(divisor: u16) {
+    use crate::arch::cpu::io_wait;
+    use crate::drivers::timer::x86_64::{PIT_CH0_DATA, PIT_CH0_MODE3_BIN, PIT_MODE_CMD};
+    // INV-DRV-CSR note — the standard 8254 channel-0 square-wave
+    // programming sequence. arch::cpu::outb/io_wait carry their own
+    // internal unsafe (arch lane); this whole sequence is safe code.
+    crate::arch::cpu::outb(PIT_MODE_CMD, PIT_CH0_MODE3_BIN);
+    io_wait();
+    crate::arch::cpu::outb(PIT_CH0_DATA, (divisor & 0xff) as u8);
+    io_wait();
+    crate::arch::cpu::outb(PIT_CH0_DATA, (divisor >> 8) as u8);
 }

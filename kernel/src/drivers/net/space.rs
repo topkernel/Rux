@@ -3,6 +3,7 @@
 //! Copyright (c) 2026 Fei Wang
 //!
 //! Network device base class
+#![forbid(unsafe_code)]
 
 use crate::net::buffer::SkBuff;
 use crate::sync::spinlock::Spinlock;
@@ -103,7 +104,6 @@ pub struct NetDevice {
     pub rx_queue_len: u32,
 }
 
-unsafe impl Send for NetDevice {}
 
 /// Device status flags
 pub mod dev_flags {

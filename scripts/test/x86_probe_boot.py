@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """x86_probe_boot.py — boot the x86_64 Rux kernel with a test probe as
 init on a tiny private ext4 image (mkfs.ext4 -d — no root needed), stream
 the serial log, report a verdict.
@@ -12,7 +15,7 @@ The x86_64 mirror of vma_storm_boot.py: same verdict discipline.
   timeout                    -> rc 3
 
 Usage:
-  ./x86_probe_boot.py writestorm|gwp_churn [--smp 2] [--secs 30]
+  ./x86_probe_boot.py writestorm|gwp_churn [--smp 8] [--secs 30]
       [--mem 512M] [--kernel bzImage] [--keep-img] [--show]
 """
 import argparse
@@ -72,7 +75,7 @@ def main():
     img = os.path.join(WT, "work", args.probe + "-x86.img")
     build_image(img, binp, args.probe)
 
-    cmd = [QEMU, "-M", "q35", "-accel", "tcg,thread=multi",
+    cmd = [QEMU, "-M", "q35", "-accel", "kvm",
            "-cpu", "max", "-m", args.mem, "-smp", args.smp,
            "-display", "none", "-serial", "stdio", "-monitor", "none",
            "-no-reboot", "-snapshot",

@@ -1102,3 +1102,329 @@ the open gap — the fire-late/hrtimer-re-arm attribution is queued (rt-r4).
   pbench adjudication), run/ab-seqw1m_buf-{base,fix2,fix3}.txt,
   run/pbench-ab.log, run/probe-instrumentation.patch (the removable
   TSC probe).
+
+## T. The audited-collection boundary: unsafe collapses to 0.27% under a compiler-enforced fence (docs lane, 2026-11-27, evidence-backed)
+
+**The design**: the whole kernel's unsafe operations live in 18 audited
+per-subsystem `unsafe.rs` files plus `tests/` (the root collection was
+repatriated in the 2026-11-28 round, below); every other file — 401 of
+them — carries `#![forbid(unsafe_code)]`, and the machine gate
+(`scripts/gate_unsafe_mainline.py`) enforces the partition repo-wide.
+This is a property a C kernel cannot state, let alone enforce: in C
+the "no new unsafe here" rule is a review convention; here it is a
+compile error plus a gate script that returns rc=0 on the landed
+tree.
+
+**Measured evidence**:
+- unsafe keyword 1,022 lines / 375,622 kernel source lines =
+  **0.27%** — the pre-campaign reference point is 6,396 ledgered
+  unsafe regions (docs/development/unsafe-5000-plan.md); the union
+  measure then read 14.0% of the tree (50,630 lines), so the
+  declared-unsafe share fell ~50x while the kernel grew.
+- SAFETY-comment coverage 65.5%; every surviving unsafe block names
+  its INV contract inline; the safe API above the collections is
+  unchanged (typed primitives keep their INV contracts — §2.0 of
+  safety-and-performance.md).
+- Gate: `scripts/gate_unsafe_mainline.py` rc=0 on the landed tree;
+  triple-arch build rc=0 (x86_64, riscv64, aarch64).
+- Six fixes banked with the same line (reboot S5 power-off, leak
+  triple fix, trap call-chain capture at 25.9% kernel-frame samples,
+  apic.rs repair, LAYOUT-8 heap window, 1000 Hz sampling carrier) —
+  see safety-and-performance.md's unsafe-consolidation round.
+- **2026-11-28 round (per-statement narrowing)**: every unsafe region
+  narrowed to per-statement granularity, guided by compiler E0133
+  errors — a statement stays inside `unsafe` only if the compiler
+  requires it, so every region is a compiler-verified necessity (zero
+  behavior change; block boundaries have no codegen effect); 73 safe
+  functions repatriated from `arch/unsafe.rs` to their home subsystem
+  files (arch floor: 2,181 unsafe lines of its 25,343). Dual-series
+  meter on `kernel/src` 397,552 physical lines (tests/ excluded):
+  block series 1,329 blocks / 3,661 lines (0.92%), `unsafe fn`/
+  `unsafe impl` series 165 items / 275 lines (0.07%), total **3,936
+  lines = 0.99%** (origin/main 11cc4e2bb; arc: 22,881 lines = 5.76%
+  post-collection on 2026-11-27). Gates: triple-arch build rc=0,
+  in-kernel suite 1,597/1,597, unsafe gate rc=0.
+
+**2026-11-29 round (dbg-active: kprobes/ftrace on breakpoint-step-rearm)**:
+the debug build's ACTIVE instrumentation layer — kprobes/kretprobes +
+ftrace function/function_graph against arbitrary kernel functions, driven
+through the reference's tracefs interfaces, landed as Rust-native
+engineering, not a C-to-Rust translation: the stepping mechanism itself
+diverges (D-33) — the original instruction executes IN PLACE via
+TF-rewind (x86) or a bounded prologue simulator (riscv), eliminating the
+reference's length decoder + relocation classifier entirely; the retprobe
+return-path interception targets the arch's actual save site (the x86
+return SLOT vs the riscv saved-ra SLOT found by a bounded prologue scan) —
+per-arch truths the C implementation papers over with one mechanism.
+Measured in the same boot (x86_64+KVM, DEBUG=1 profile): disarmed cost at
+call sites 0 (text pristine, no patched byte), probed call 14.2us under
+KVM (int3/#DB VM-exit interception the dominant term), probe install
+~10-20us; the drill (DRILL-B) localizes a planted length corruption with
+zero kernel changes in one boot (18.5s wall: boot + attach + trigger +
+evidence, driver saw 0x40 / callee saw 0x4000 in one trace). The layer
+compiles OUT of release (feature debug-active; release nm has zero kprobe
+symbols; release boot green 12.2MB image). Gates: dual-arch builds rc=0,
+aarch64 build rc=0, make test 1891/1891 (private rootfs),
+gate_unsafe_mainline rc=0 (new unsafe confined to trace/unsafe.rs poke +
+stack edges with INV notes; the riscv instruction simulator is 100% safe
+Rust — decode/emulate/refuse over typed register accessors).
+
+## U. The lock-free NMI observer: forbid(unsafe_code) splat code, assembly-only entry, and a cross-CPU NMI source (nmi-watch lane, 2026-12-01, evidence-backed)
+
+**The design**: the NMI hard-lockup detector (debug-alignment GAP 1) is
+an original composition around three Rust-native constraints the
+reference's C implementation cannot express:
+
+1. **NMI-context safety by construction**: the entire detector —
+   handler, streak logic, splat printer, stack walker — lives in
+   debug/hardlockup.rs under `#![forbid(unsafe_code)]`; it reads
+   memory only through the audited forensics edges (INV-FOR-2/3) and
+   prints through the lock-free console family. The raw-pointer entry
+   is ONE thunk in the arch floor (INV-ARCH-TRAP-77). A C kernel
+   cannot state "this NMI handler performs no unchecked memory access"
+   — here the compiler enforces it, and the machine gate
+   (gate_unsafe_mainline) enforces the boundary's placement.
+2. **Nesting without the cookie trick**: the vector-2 stub runs its
+   handler on the INTERRUPTED stack (no IST), so nested NMIs push
+   below the outer frames and the reference's asm_exc_nmi
+   first_nmi/iret-cookie state machine is simply not needed — the
+   reentrancy hazard it solves (IST-top frame clobber) is a
+   stack-topology fact the entry design sidesteps rather than
+   papers over.
+3. **The cross-NMI source**: with no PMU, the watchdog's NMI source is
+   the ICR delivery-mode-NMI IPI and per-CPU pinned sender threads
+   (nmiwd/N) — the coverage consequence (no machine-wide-wedge
+   witness) is stated as a cost, not hidden (D-35).
+
+**Measured evidence** (x86_64 KVM q35 SMP2, this lane's boots):
+- Delivery smoke (nmi_smoke=1): `NMI-SMOKE: DELIVERED` on cpu=0
+  (self-IPI NMI) and cpu=1 (cross-CPU sender NMI), nmi_recv=1 each,
+  clean boot — run/nmi-smoke.log.
+- Acceptance drill (hardlockup=1): soft lockup at 10 s with
+  `REMOTE-BT[softlockup]: cpu=1 TIMEOUT` (the motivating gap, live),
+  then `BUG: hard lockup - CPU#1 stuck for 15s! (2 samples, ticks=18
+  frozen)` — EFLAGS 0x46 (IF=0), RIP
+  `rux::debug::hardlockup::drill_hog_fn+0x249/0x322`, 15 full GPR
+  cells, interrupted-context chain — exactly ONE splat across the 90 s
+  wedge (rate limit holds under a 5 s NMI cadence), wedge release and
+  clean boot continuation — run/nmi-drill.log.
+- Soft-lockup parity (softlockupdrill=1): REMOTE-BT SUCCEEDS (vs the
+  IF=0 TIMEOUT) and now prints the captured FULL PtRegs of the stuck
+  CPU + symbolized chain naming the spin site
+  (rux::debug::hardlockup::softdrill_hog_fn) — run/nmi-softdrill.log;
+  the hard-lockup detector correctly silent (occasional re-armed ticks
+  = servicing progress, the reference predicate split).
+- Overhead: one NMI per CPU per watchdog_thresh/2 (0.2/s per target at
+  the default 10 s), ~a dozen relaxed atomic accesses per handler;
+  sender sleep census-shaped (1.8 s cap) so the wakewatch strand
+  baseline does not move.
+- Gates: triple-arch build rc=0 (x86_64 debug+default, riscv64
+  default, aarch64); make test green on the private rootfs;
+  gate_unsafe_mainline rc=0 (the two new unsafe items are the floor
+  thunk + the REMOTE-BT PtRegs slots, INV-ARCH-TRAP-77 /
+  INV-ARCH-IPI-25).
+
+## V. Every panic self-names its reliable call chain in-boot: one validated walk, per-arch saved-pair layouts pinned against disassembly, and return-address boundary semantics (panic-chain lane, 2026-12-01, evidence-backed)
+
+**The design**: the reference bar for a die path — print the pc, walk
+the stack RELIABLY (each frame validated: kernel-text range + symbol
+resolution, unreliable frames marked "?" and the walk stops) — as ONE
+implementation consumed by every splat path, with the two semantics a
+C unwinder gets wrong-by-default expressed in the type system and the
+symbol table:
+
+1. **Per-arch saved-pair layouts pinned against the compiled
+   prologues, not memory**: riscv64's frame pointer tops a frame whose
+   saved pair sits BELOW it (`sd ra,N-8(sp); sd s0,N-16(sp)`) while
+   x86_64/aarch64 keep it AT/above (`[fp]`=caller fp, `[fp+8]`=ra).
+   The old arch-generic [fp]/[fp+8] body ran the x86 shape on riscv —
+   reading two words of the CALLER'S frame — which is exactly the
+   "second slot is a .rodata data word" bug class: a spilled
+   format-string pointer passed the plausibility gate and the walk
+   chased data (every riscv panic scene had zero caller information
+   and went to gdb). The fix lives in the one audited edge
+   (forensics_edges::unwind_frame_raw) with the disassembled-prologue
+   derivation in its doc comment.
+2. **Return addresses are not pcs** (ksyms::lookup_ra): a ra at a
+   function boundary — the tail-region `call` shape panic/warn glue
+   produces constantly — belongs to the PREDECESSOR, not to the
+   neighbor symbol owning the next address (shape 1: ra ==
+   next-symbol start with a contiguous sized predecessor), and a ra
+   past a sized function's end is the floor function's, not a gap
+   (shape 2: the old pc-semantic lookup returned None there, and the
+   validated walk marked the frame "?" and STOPPED — x86 traces died
+   after one glue frame). Plain lookup keeps execution-pc semantics.
+3. **Validated mark-and-stop walk** (backtrace::walk_frames_validated):
+   fp non-zero, 8-aligned, readable kernel memory
+   (memwatch::kernel_va_readable — the bounded image+linear-map
+   predicate), strictly ascending; ra must be kernel text AND
+   resolve in the ksyms table; the first unreliable frame is recorded
+   (prints "?") and the walk stops. One engine, called from the panic
+   handler, oops, both KERNPANIC pfault paths (allocation-free raw
+   sink, from the INTERRUPTED frame's fp), WARN/BUG, softlockup's
+   interrupted-context chain, REMOTE-BT's IPI-side capture and the
+   alloc-throw rawframes line — no per-path divergent walkers left.
+4. **A chain printer must not be able to panic**: the raw hex helper's
+   first draft tripped `v >> 64` on a zero value and panicked INSIDE
+   the drill — bounded shifts, `?` on unresolved, no allocation, no
+   fmt machinery on the raw paths.
+5. **The report is on the wire when the line is written**:
+   ConsoleWriter flushes per line (the old 128-byte staging + Drop
+   flush lost the entire tail of a report when the machine wedged
+   mid-print — observed live: report died mid-message, the CSR dump,
+   register dump and the whole named Call Trace never reached the
+   serial line), and the panic handler stops the other CPUs BEFORE
+   the first report byte (the "send first, print second" reorder was
+   defeated by the deferred flushing — bytes actually hit the UART
+   mid-IPI and interleave-garbled against concurrent boot prints).
+
+**Measured evidence** (the acceptance bar: on ONE boot per arch, three
+synthetic panics each print the COMPLETE named chain in-boot, zero
+gdb — debug/panicdrill.rs shapes, driver scripts/test/panicchain_boot.py):
+- x86_64 KVM: deep (dbg_pd_a→b→c→d→panic) — trace names all four drill
+  frames + drill_thread + fork glue (run/panicchain-x86_64-deep.log);
+  epoll/khungtaskd shape — kthread→snapshot→interest named
+  (run/panicchain-x86_64-epoll.log); free_pages-reject shape — the
+  reject line's own allocation-free chain AND the panic trace both name
+  release_page_frame←put_driver (run/panicchain-x86_64-put.log).
+- riscv64 TCG: the same three shapes, complete named chains
+  (run/panicchain-riscv64-{deep,epoll,put}.log) — the arch whose panic
+  scenes previously had zero caller information ("the test that has
+  never passed").
+- dlspin ABBA proof re-run green (run/dlspin-proof-riscv64.log:
+  DEADLOCK warn, holder/waiter chains named, last-gasp complete);
+  grqwedge drill green on x86 KVM DEBUG=1 (run/grqwedge-drill-x86.log:
+  DEADLOCK + GRQ-CRIME-SCENE + holder naming).
+- Gates: triple-arch build rc=0; make test green (private rootfs);
+  gate_unsafe_mainline rc=0 (the walk's only unsafe stays in the
+  audited debug edges, INV-FOR-2 layout notes updated).
+
+## W. One storage per CPU identity: the type system removes the dual-slot writer surface (dualslot-elim lane, 2026-12-02, evidence-backed)
+
+**Engineering, not translation.** Linux keeps a per-CPU `current_task`
+slot in two places by history (the arch per-CPU variable AND the
+scheduler's bookkeeping view must be kept in sync by discipline —
+`update_process_times`/heal paths that forgot the pairing were real
+upstream bug classes). Rux had the same dual structure on x86_64 (the
+arch slot `PER_CPU[cpu].current_task` + the sched slot
+`PerCpuState.current`); the P0 silent-child-hang family (resume-hunt
+conviction, origin/main 96dbf9936) was exactly an unpaired heal writer.
+Instead of hardening the pairing discipline, this change DELETED the
+second storage: the identity has one owner (the scheduler's per-CPU
+slot on x86_64, the tp register on riscv64/aarch64), the raw setters
+are removed from the API surface (`arch::smp::set_current_task_ptr{,_at}`
+/ `arch::x86_64::cpu::set_thread_id` deleted), and the arch accessors
+became derived reads. A future writer CANNOT re-create the desync
+class — there is no second slot to write. The retired storage's 8
+bytes stay as layout padding because the PerCpu layout is asm-pinned
+(trap.S hardcodes PC_MAGIC_HI=0x34/PC_TSS_RSP0=0x08/PC_SYSCALL_SCRATCH
+=0x10); the compile-time offset assert now pins the padding.
+
+**Mechanism.** (1) identity derivation (`sched::current()` /
+`get_current_pid`/`get_current_ppid`/`current_task_pt_regs` — the
+fdtable/pid/exec-charging paths) reads the ONE slot through unchanged
+accessor signatures, so the re-pointing is invisible to call sites;
+(2) the sanctioned writers are the scheduler's own (pick publish under
+the GRQ, the abort republish, the heal writers, the boot/bring-up idle
+publishes), each documented in the rewritten INV-SCE-11 contract in
+sched/unsafe.rs; (3) the independent truth that REMAINS (the rsp0
+stack-owner ledger, written only by the switch chain's
+x86_update_rsp0) backs the CURRENT-LIE syscall-entry probe, upgraded
+with a torn-read guard (re-read the slot; discard samples that
+straddled a context switch — the preempted-probe false-positive class
+measured live: 9 firings in 8 mainline baseline boots, 0 artifact
+firings after the guard).
+
+**Measured evidence** (wedge workload = lat_syscall write on the
+lmbench image, the sink-write/fork family that convicted the P0):
+same-rig A/B on the campaign classifier —
+- baseline 96dbf9936, N=8: CURRENT-LIE 5/8 boots (9 firings: the
+  torn-probe artifact class + the real pick-published-never-switched
+  transient), KERNPANIC 1/8 (pfault), ROFLAGS 1/8, LMBENCH-TIMEOUT
+  0/8 (run/camp-base/).
+- dualslot-elim, N=12: CURRENT-LIE 1/12 (one real slot-vs-rsp0
+  transient, healed in-boot; zero arch-vs-sched desyncs — the pair is
+  one storage now), KERNPANIC 0/12, hangs 0/12, RESUME-DELIVERY-LOST
+  0, PENDING-RESUME-STUCK 0, stuck ti_resume_arm words 0, BENCHWATCH
+  exec-charging healthy (dexec ~0.97 s/s for the running worker)
+  (run/camp-mine/).
+- The four debug-acceptance drills re-run green on the final tree
+  (they consume identity paths): hardlockup (NMI splat names the
+  IF=0 hog), softlockup (BUG soft lockup + REMOTE-BT), grq
+  (GRQ-CRIME-SCENE + holder naming), dlspin ABBA (DEADLOCK names
+  holder=1 task=309(dlspin-holder)) — run/drill-*.log.
+- Gates: triple-arch build rc=0; make test 1910/1910 (private rootfs);
+  gate_unsafe_mainline rc=0; perf gate tiers 1+2 vs the pb1 anchor
+  (numbers in the D-38 safety-ledger entry and run/perf-gate.log).
+
+**Cost.** The identity read swaps one GS-relative atomic load for one
+direct load of a pinned-.bss field (same cost class; the Tier-1/2
+gate measures the whole path). The trap-entry SCRIBBLE2-GUARD reads
+the same storage. No new locks; the heal writers keep their GRQ
+discipline.
+
+## X. The CPU pin: ownership bounds the preemption-disabled window (percpu-audit lane, 2026-12-06, evidence-backed)
+
+**Engineering, not translation.** The reference's `local_lock` /
+`get_cpu()`..`put_cpu()` is a PAIR the caller must bracket by hand:
+`put_cpu()` can be forgotten on an early return, `preempt_disable()`
+can leak a count across a sleep, and nothing in C connects the CPU
+number to the section that made it valid — the compiler cannot stop
+`smp_processor_id()` from being captured before `preempt_disable()`
+and used after it (the two-step bug class that resumed a preempted
+task on another CPU 67.7% of the time and then indexed the OLD CPU's
+array). Rux's `kernel/src/percpu/` makes the bracket a TYPE:
+`percpu::pin()` disables preemption and reads the CPU number AFTER
+that; the guard is `!Send` (the pinned identity cannot cross threads)
+and `#[must_use]`; `CpuPin::elem(&ARR)` hands out THIS CPU's array
+element tied to the guard's lifetime — a borrowed element cannot
+escape the window it is valid in, because the borrow cannot outlive
+the guard. An early return drops the guard and restores the count:
+the leak shape that needed review in C is unrepresentable here. The
+second form (`CpuWord<OFF>` tokens) is the reference's
+`this_cpu_read/write/or/and/xchg` on a per-CPU word, but the offset
+is the TYPE parameter and the storage offset is `offset_of!`-asserted
+in the same file that declares the field — a layout drift is a
+compile error, not a boot-time mystery.
+
+**Mechanism.** INV-PCPU-1..4 (docs/architecture/percpu.md): the pin
+holds preemption from before the CPU-number read until the Drop
+(INV-PCPU-2); nesting is harmless; a pin never spans a sleep
+(INV-PCPU-3) or a context switch (the `__schedule` entry pin drops at
+the GRQ acquire — a bracket dropped on another CPU's count word is
+the stranded-bit family). The form-2 words (NEED_RESCHED +0x60,
+SOFTIRQ_PENDING +0x64, RCU_DYNTICKS +0x68) sit beside the preempt
+count (+0x18) and the scheduler slot (+0x48); remote access is
+`load_of`/`store_of` (`per_cpu(pcp, cpu)`). The conversions are
+aggregated — one interface, converted call sites, no per-site locks:
+sched (`__schedule`'s `prev` resolution, the pick publish,
+defer_exit_notify, grq_held_here, terminal_release), softirq (raise /
+drain entry/exit booking / ksoftirqd wake), tasklet schedule edges,
+RCU dynticks + idle transitions, x86 IPI self-exclusion reads, nohz
+idle/self tests, raw spinlock's held-word CAS (the disable IS the
+RT-plan R1 section bracket), and exec's mm shootdown-mask record.
+
+**Measured evidence.**
+- The bug the pin closes, measured on the OLD shape: an interrupt
+  between the two instructions resumed the task on another CPU in
+  37592 of 55520 switch-ins (67.7%, one traced boot); the
+  current/preempt-count half of the class panicked every Ubuntu boot
+  within 7-50 s before INV-ARCH-SMP-27/28 (the ledger's per-CPU round).
+- The lost-update proof (kernel/src/tests/percpu_pins.rs): four
+  kthreads x 4000 NON-atomic read-modify-writes each on their pinned
+  bank row — the sum is exact only if the pin excludes every other
+  task on the row for the whole RMW; green in the suite.
+- The gate (scripts/percpu_gate.py): 63 detected two-step sites, all
+  covered by 118 context-verdict allowlist rows; `--baseline` proves
+  the allowlist only shrinks.
+- Gate numbers for this round (builds, suites, boots, pbench A/B vs
+  origin/main 59d14090d): in the safety-and-performance ledger's
+  per-CPU round entry (same change).
+
+**Cost.** The pin adds two preempt-count ops (x86_64: one
+`lock addl %gs:0x18` + one `lock subl`) and one `%gs:0` load per
+pin on the converted paths; the form-2 words replace the two-step
+array access with one instruction (a net instruction-count WIN on
+NEED_RESCHED/SOFTIRQ_PENDING/RCU_DYNTICKS sites). The pbench A/B in
+the ledger entry measures the whole effect; scheduling and allocator
+rows must stay in the ±20% band.

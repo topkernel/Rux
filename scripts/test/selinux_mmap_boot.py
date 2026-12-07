@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 # selinux_mmap_boot.py — boot the x86_64 kernel with the selinux_mmap
 # probe as init (cfi_shadow_boot.py shape) and report the verdict.
 #
@@ -62,7 +65,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/selinux_mmap console=ttyS0"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+           "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", "2G", "-smp", "2",
            "-display", "none",
            "-serial", "file:" + serial,

@@ -56,80 +56,25 @@
 .extern asm_schedule
 
 // ============================================================================
-// Per-CPU interrupt stack helper
+// Per-CPU interrupt stack: REMOVED (stack-align lane, 2026-12-03)
 // ============================================================================
-
-// GET_PER_CPU_INTR_STACK - Get current CPU's interrupt stack top
 //
-// Usage: GET_PER_CPU_INTR_STACK dest_reg
-//
-// Clobbers: t0, t1, t2
-//
-// Implementation:
-//   1. Check tp value to determine CPU ID source
-//   2. If tp < TASK_STRUCT_THRESHOLD: tp = hart_id (early boot)
-//   3. Otherwise: read cpu_id from task_struct.ti_cpu at offset 0x18
-//   4. Calculate stack address: base + cpu_id * INTR_STACK_SIZE + INTR_STACK_SIZE
-.macro GET_PER_CPU_INTR_STACK dest
-    // Check if tp is a small value (early boot phase)
-    li t0, TASK_STRUCT_THRESHOLD
-    bltu tp, t0, .Learly_boot_stack\@
-
-    // Validate tp is a plausible kernel virtual address (SV39).
-    // Valid kernel pointers have bits [63:47] all set (upper half).
-    // A corrupted tp (e.g., 0x8000000000000000) would cause a
-    // recursive page fault when dereferenced below.
-    srli t1, tp, 47
-    li t0, 0x1FFFF
-    bne t1, t0, .Learly_boot_stack\@
-
-    // Normal operation: tp points to task_struct
-    // Get CPU ID from task_struct.ti_cpu (offset 0x18)
-    // IMPORTANT: Must use lw (4-byte load), NOT ld!
-    // ti_cpu is AtomicI32 (4 bytes) at offset 0x18, followed by
-    // cpus_allowed (AtomicU32) at offset 0x1c. Using ld would load both
-    // fields, corrupting the CPU ID with the affinity mask when it is
-    // nonzero, producing a wrong interrupt stack address.
-    li t0, TASK_STRUCT_THRESHOLD
-    lw t1, {task_ti_cpu}(tp)
-    // Defensive: clamp invalid ti_cpu (negative or >= MAX_CPUS) to CPU 0.
-    // ti_cpu is i32 sign-extended by lw; -1 becomes 0xFFFFFFFF which
-    // causes index-out-of-bounds if used unclamped.
-    // {max_cpus} is injected from config (R86): the literal `4` here
-    // survived the MAX_CPUS 4->8 bump, so every hart 4..7 took CPU 0's
-    // interrupt stack (concurrent hardirqs on one 16 KiB stack) — the
-    // smp8 corruption producer. Derived constants cannot drift.
-    li   t0, {max_cpus}
-    bltu t1, t0, .Lcalc_stack\@
-    li   t1, 0            // Invalid → fall back to CPU 0
-    j .Lcalc_stack\@
-
-.Learly_boot_stack\@:
-    // Early boot / corrupted tp: tp = hart_id directly
-    // When tp is corrupted (e.g., 0x8000000000000000), clamp to 0
-    // as a safe fallback — uses CPU 0's interrupt stack.
-    li t0, {max_cpus}
-    bgeu tp, t0, .Lfallback_stack\@
-    mv t1, tp
-    j .Lcalc_stack\@
-
-.Lfallback_stack\@:
-    // Corrupted tp — fallback to CPU 0's stack
-    li t1, 0
-
-.Lcalc_stack\@:
-    // Calculate per-CPU interrupt stack top
-    // stack_top = __per_cpu_intr_stacks_base + cpu_id * INTR_STACK_SIZE + INTR_STACK_SIZE
-    la t0, __per_cpu_intr_stacks_base
-    ld t0, 0(t0)           // t0 = base address of stacks array
-
-    // t1 = cpu_id, calculate offset: cpu_id * INTR_STACK_SIZE
-    li t2, INTR_STACK_SIZE
-    mul t1, t1, t2          // t1 = cpu_id * INTR_STACK_SIZE
-
-    add t0, t0, t1          // t0 = base + offset
-    add \dest, t0, t2       // dest = stack_top = base + offset + size
-.endm
+// The self-invented per-CPU 16 KiB interrupt stacks
+// (GET_PER_CPU_INTR_STACK / __per_cpu_intr_stacks_base) are gone: the
+// reference kernel's riscv64 has NO separate interrupt stack — IRQs run on
+// the interrupted task's kernel stack, frames nesting downward. The Rux
+// riscv64 mainline entry paths already do exactly that (.Lfrom_kernel /
+// .Lfrom_user nest on the task kernel stack). The macro's only consumers
+// were two degenerate paths, both now handled without a switch:
+//   - .Lfrom_user_early (dead-defensive early-boot path): routes to
+//     .Lbadsp_park (no kernel stack exists to recover onto at that
+//     stage; pushing at the user sp would store-fault forever).
+//   - .Luse_trap_stack_user (trap on a task without a kernel stack — the
+//     pathological bringup/dead-task routing window): routes to
+//     .Lbadsp_park, the file's own no-recovery-context response, instead
+//     of silently continuing on a dedicated stack.
+// Freed: 16 KiB x MAX_CPUS of .bss (PER_CPU_INTR_STACKS) and the
+// __per_cpu_intr_stacks_base indirection.
 
 // PtRegs offset constants (consistent with pt_regs.rs)
 .set PT_EPC,      0x00
@@ -331,25 +276,19 @@ trap_entry:
     // the silent-hart-wedge shape. Repair to a fresh frame at the task's
     // own stack top BEFORE any push; the wild-sp context then dies at its
     // next stack touch with a clean, attributable frame. Clobbers
-    // t0/t1/a0-a3 on the repair path only (interrupted values for those
+    // t0/t1 on the repair path only (interrupted values for those
     // registers are lost — the context is already garbage). The PT_SP
     // recorded below then names the REPAIRED sp, so the unwind cannot
     // re-enter the wild pointer.
     bltz sp, 120f
     li   t0, TASK_STRUCT_THRESHOLD
     bltu tp, t0, 120f            // early boot (tp = hartid): no repair
-    mv   a4, sp                  // stash the wild sp for the report
     li   t0, {task_kstack_bottom}
     add  t0, tp, t0
     ld   t0, 0(t0)
     beqz t0, 120f
     li   t1, {kernel_stack_size}
     add  sp, t0, t1              // sp = kernel stack top (push below)
-    li   a0, 5
-    mv   a1, a4
-    mv   a2, tp
-    csrr a3, sepc
-    call r84_ksp_trap
 120:
     // Allocate PtRegs on the current stack and save ALL registers first.
     addi sp, sp, -PT_SIZE
@@ -399,6 +338,17 @@ trap_entry:
     sd t2, PT_BADADDR(sp)
     sd t3, PT_CAUSE(sp)
 
+    // Set sscratch to 0, so that if a nested exception occurs, the
+    // exception vector knows it came from the kernel (the reference's
+    // handle_exception does this right after saving the context, for
+    // every origin). The entry swap left the interrupted task pointer in
+    // sscratch; keeping it for the handler's duration made a context
+    // switch inside the handler (the irq-exit kernel preemption) hand the
+    // incoming task a poisoned sscratch — its next kernel trap took
+    // .Lfrom_user with tp = the OLD task, and the frame's PT_TP made the
+    // wrong identity permanent.
+    csrw sscratch, zero
+
     j .Lcall_handler
 
 // ============================================================================
@@ -422,69 +372,16 @@ trap_entry:
 // ============================================================================
 //
 // There is no user mode before the scheduler starts, and sscratch is
-// initialized by then, so this path cannot be reached in practice. Kept as a
-// safety net with the original (temp-clobbering) behavior.
+// initialized by then, so this path cannot be reached in practice. With the
+// per-CPU interrupt stack removed (reference-riscv64 parity) there is no
+// kernel stack to recover onto here: sp is a USER sp, and pushing the frame
+// at it would store-fault (SUM=0) and re-enter this dispatcher forever — a
+// silent wedge. Park the hart loudly (the .Lbadsp_park response the bad-sp
+// path and .Luse_trap_stack_user use) instead of running on a stack the
+// task does not own.
 //
 .Lfrom_user_early:
-    // In early boot phase, only CPU 0 is running
-    // Save user sp
-    mv t1, sp
-
-    // Get per-CPU interrupt stack (will use CPU 0 during early boot)
-    GET_PER_CPU_INTR_STACK sp
-
-    // Allocate PtRegs space
-    addi sp, sp, -PT_SIZE
-
-    // Save user sp
-    sd t1, PT_SP(sp)
-
-    // Save user tp (hart_id)
-    sd tp, PT_TP(sp)
-
-    // Save general purpose registers
-    sd x1,  PT_RA(sp)
-    sd x3,  PT_GP(sp)
-    // tp already saved
-    sd x5,  PT_T0(sp)
-    sd x6,  PT_T1(sp)
-    sd x7,  PT_T2(sp)
-    sd x8,  PT_S0(sp)
-    sd x9,  PT_S1(sp)
-    sd x10, PT_A0(sp)
-    sd x11, PT_A1(sp)
-    sd x12, PT_A2(sp)
-    sd x13, PT_A3(sp)
-    sd x14, PT_A4(sp)
-    sd x15, PT_A5(sp)
-    sd x16, PT_A6(sp)
-    sd x17, PT_A7(sp)
-    sd x18, PT_S2(sp)
-    sd x19, PT_S3(sp)
-    sd x20, PT_S4(sp)
-    sd x21, PT_S5(sp)
-    sd x22, PT_S6(sp)
-    sd x23, PT_S7(sp)
-    sd x24, PT_S8(sp)
-    sd x25, PT_S9(sp)
-    sd x26, PT_S10(sp)
-    sd x27, PT_S11(sp)
-    sd x28, PT_T3(sp)
-    sd x29, PT_T4(sp)
-    sd x30, PT_T5(sp)
-    sd x31, PT_T6(sp)
-
-    // NOW read CSR (after all registers are saved)
-    csrr t0, sstatus
-    csrr t1, sepc
-    csrr t2, stval
-    csrr t3, scause
-    sd t0, PT_STATUS(sp)
-    sd t1, PT_EPC(sp)
-    sd t2, PT_BADADDR(sp)
-    sd t3, PT_CAUSE(sp)
-
-    j .Lcall_handler
+    j .Lbadsp_park
 
 // ============================================================================
 // Enter trap from user space (normal mode)
@@ -547,17 +444,12 @@ trap_entry:
     // wild context dies at its next stack touch instead. t0/t1 clobber:
     // acceptable on this death path (user t1/t2 lose their stash).
     bltz sp, 110f
-    li   a0, 6
-    mv   a1, sp
-    mv   a2, tp
-    csrr a3, sepc
     li   t0, {task_kstack_bottom}
     add  t0, tp, t0
     ld   t0, 0(t0)
     beqz t0, 110f               // no stack record: keep old behavior
     li   t1, {kernel_stack_size}
     add  sp, t0, t1
-    call r84_ksp_trap
 110:
 
 .Lfrom_user_frame:
@@ -626,11 +518,14 @@ trap_entry:
 .Luse_trap_stack_user:
     // ti_kernel_sp == 0: no task kernel stack. Only tasks that never execute
     // user code (idle tasks during bringup) can reach a "user-mode" trap in
-    // this state — fork/exec always allocate a kernel stack — so the t0-t2
-    // values clobbered by GET_PER_CPU_INTR_STACK (before they can be saved)
-    // are never observable.
-    GET_PER_CPU_INTR_STACK sp
-    j .Lfrom_user_frame
+    // this state — fork/exec always allocate a kernel stack — so reaching
+    // this path is the broken-machine routing window, not a recoverable
+    // state. The dedicated per-CPU interrupt stack this path used to switch
+    // to is removed (reference-riscv64 parity: IRQs run on the interrupted
+    // stack); with no kernel stack to recover onto, park the hart loudly
+    // (the same .Lbadsp_park response the bad-sp path uses) instead of
+    // silently continuing on a stack the task does not own.
+    j .Lbadsp_park
 
 // Kernel-origin trap that arrived through the sscratch=tp window (see the
 // ROUTING FIX comment above). tp already holds the task pointer (correct
@@ -740,13 +635,7 @@ trap_exit:
     // the live sp is garbage: anchor ksp at the task's OWN kernel-stack
     // top instead (the next trap frames fresh at top-PT_SIZE) and let the
     // wild-sp context die at its next stack touch instead of smearing.
-    // R84b report stays: one-shot per site, names the interrupted sepc.
     bltz t0, 100f
-    li   a0, 1
-    mv   a1, t0
-    mv   a2, tp
-    csrr a3, sepc
-    call r84_ksp_trap
     li   t1, {task_kstack_bottom}
     add  t1, tp, t1
     ld   t0, 0(t1)
@@ -792,18 +681,26 @@ trap_exit:
     // for 31 enqueued tasks) while the parent's sleep(15) expiry, the
     // semctl(SETVAL 0) reaper and the console taskdump all starved.
     //
-    // The load width is load-bearing history: ti_preempt_count is an i32
-    // at offset 4, and the old `ld` (8 bytes) straddled into
+    // The load width was load-bearing history: ti_preempt_count was an
+    // i32 at offset 4, and the old `ld` (8 bytes) straddled into
     // ti_kernel_sp's low half — the or'd-in stack address bits made the
     // bnez almost always taken, silently disabling user preemption
     // machine-wide (the kernel is otherwise cooperative-only: __schedule
     // is reached solely from blocking paths). The KERNEL-path twin at
-    // .Lcheck_resched_kernel deliberately keeps the wide load: switching
-    // a task out of a kernel-mode trap exit is CONFIG_PREEMPT territory
-    // and previously crashed boot (pid 1 SIGSEGV at a kernel epc in user
-    // mode); kernel preemption stays opt-in via explicit schedule()s.
-    lw t0, {task_ti_preempt}(tp)
-    bnez t0, .Lrestore_and_exit
+    // .Lcheck_resched_kernel deliberately kept the same wide load:
+    // switching a task out of a kernel-mode trap exit is CONFIG_PREEMPT
+    // territory and previously crashed boot (pid 1 SIGSEGV at a kernel
+    // epc in user mode); kernel preemption stays opt-in via explicit
+    // schedule()s.
+    //
+    // PER-CPU MIGRATION (p23-percpupreempt): the count no longer lives
+    // in the task — it is THIS cpu's word (interrupt/preempt.rs
+    // PREEMPT_WORDS, the reference x86 pcpu_hot.preempt_count shape).
+    // The gate reads it through asm_preemptible (the x86
+    // x86_preemptible precedent); reached only when need_resched is
+    // already set, so the call is resched-pending-path only.
+    call asm_preemptible
+    beqz a0, .Lrestore_and_exit
 
     // Need resched - call schedule()
     // After schedule() returns (when this task is scheduled back in),
@@ -844,13 +741,8 @@ trap_exit:
     // R85 (ksp reload gate): never load a user-half ksp into sp — the
     // reload would point this hart at an unmapped frame and fault-
     // cascade. Anchor at the task's own stack top (residue frame; the
-    // r74d epc==0 gate catches zeroed frames). R84b report first.
+    // r74d epc==0 gate catches zeroed frames).
     bltz t0, 101f
-    li   a0, 3
-    mv   a1, t0
-    mv   a2, tp
-    csrr a3, sepc
-    call r84_ksp_trap
     li   t1, {task_kstack_bottom}
     add  t1, tp, t1
     ld   t0, 0(t1)
@@ -985,11 +877,13 @@ trap_exit:
     call asm_need_resched
     beqz a0, .Lrestore_kernel_csrs
 
-    // Check preempt_count — only preempt if not in IRQ/softirq context
-    // NOTE: deliberately still `ld` (straddles ti_kernel_sp — see the
-    // user-path note above); kernel-mode trap-exit preemption stays
-    // disabled (CONFIG_PREEMPT territory; it crashed boot historically).
-    ld t0, {task_ti_preempt}(tp)
+    // Kernel-mode trap-exit preemption stays disabled (CONFIG_PREEMPT
+    // territory; it crashed boot historically — pid 1 SIGSEGV at a
+    // kernel epc in user mode). The pre-migration gate refused by
+    // accident (the deliberate wide `ld` straddled ti_kernel_sp — see
+    // the user-path note); the per-CPU word is exact, so the refusal is
+    // now explicit.
+    li t0, 1
     bnez t0, .Lrestore_kernel_csrs
 
     // About to schedule(): save the pt_regs pointer so the post-schedule
@@ -997,13 +891,8 @@ trap_exit:
     addi t0, sp, PT_SIZE
     // R85 (ksp store gate): kernel-path twin of the .Lreturn_user gate —
     // a user-half value here means a wild sp; anchor at the task's own
-    // stack top. R84b report first (one-shot).
+    // stack top.
     bltz t0, 102f
-    li   a0, 2
-    mv   a1, t0
-    mv   a2, tp
-    csrr a3, sepc
-    call r84_ksp_trap
     li   t1, {task_kstack_bottom}
     add  t1, tp, t1
     ld   t0, 0(t1)
@@ -1034,14 +923,10 @@ trap_exit:
     // Reload sp from ti_kernel_sp (schedule() may have context-switched
     // to a different task and back, so sp changed).
     ld t0, {task_ti_kernel_sp}(tp)
-    // R85 (ksp reload gate): kernel-path twin of site 3 — never load a
-    // user-half ksp into sp; anchor at the task's own stack top.
+    // R85 (ksp reload gate): kernel-path twin of the user-path gate —
+    // never load a user-half ksp into sp; anchor at the task's own
+    // stack top.
     bltz t0, 103f
-    li   a0, 4
-    mv   a1, t0
-    mv   a2, tp
-    csrr a3, sepc
-    call r84_ksp_trap
     li   t1, {task_kstack_bottom}
     add  t1, tp, t1
     ld   t0, 0(t1)
@@ -1214,11 +1099,3 @@ ret_from_fork_kernel_asm:
 ret_from_fork:
     j ret_from_fork_user_asm
 
-// ============================================================================
-// Per-CPU interrupt stack pointer (defined in smp.rs)
-// ============================================================================
-.section .data
-.align 8
-.global __per_cpu_intr_stacks_base
-__per_cpu_intr_stacks_base:
-    .8byte 0  // Will be initialized by Rust code

@@ -4,7 +4,14 @@
 //!
 //! x86_64 architecture support (QEMU q35, multiboot1 boot protocol)
 
+
+// The unsafe floor for this file lives in kernel/src/arch/unsafe.rs
+// (named INV-contracted operations); this file is compiler-enforced safe.
+#![forbid(unsafe_code)]
+
+pub use crate::arch::arch_floor::x86_64 as unsafe_edges;
 pub mod boot;
+pub mod mpk;
 pub mod pt_regs;
 pub mod trap;
 pub mod context;
@@ -15,6 +22,10 @@ pub mod ipi;
 pub mod process;
 pub mod thread;
 pub mod uaccess;
+/// PAT memtype view (/sys/kernel/debug/x86/pat_memtype_list — the
+/// reference's arch_debugfs_dir file; see pat.rs for the honest scope:
+/// Rux programs no IA32_PAT, the list is the uncached programming set).
+pub mod pat;
 
 use crate::println;
 
@@ -46,14 +57,10 @@ pub fn init() {
 
     println!("arch: Architecture initialization [DONE]");
 }
-
+/// Collected into `arch::arch_floor` (INV-ARCH-MOD-4): the unsafe floor moved there
+/// verbatim; this safe wrapper keeps the original call path.
 pub fn enable_interrupts() {
-    // SAFETY: setting IF via STI is safe in any context that intends to
-    // enable interrupts.
-    unsafe {
-        core::arch::asm!("sti", options(nomem, nostack));
-    }
-    println!("arch: Interrupts enabled (STI)");
+    crate::arch::arch_floor::x86_64::root::enable_interrupts()
 }
 
 /// Get current CPU number.

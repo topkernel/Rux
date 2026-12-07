@@ -5,6 +5,7 @@
 //! RISC-V Timer driver
 //!
 //! Uses SBI calls or sstc extension to set timer
+#![forbid(unsafe_code)]
 
 use riscv::register::time;
 use crate::sbi;
@@ -75,6 +76,17 @@ pub fn jiffy_floor_of_time(t: u64) -> u64 {
         return 0;
     }
     t.saturating_sub(base) / TIME_SLICE_TICKS
+}
+
+/// The inverse of `jiffy_floor_of_time`: the timebase value at which
+/// jiffy `j` begins (`base + j * period`). /proc/timer_list converts
+/// jiffy-domain expiries to nanoseconds through it, so a jiffy timer and
+/// the `now at` line sit on the same origin.
+#[inline]
+pub fn jiffy_to_time(j: u64) -> u64 {
+    JIFFIES_BASE
+        .load(Ordering::Acquire)
+        .saturating_add(j.saturating_mul(TIME_SLICE_TICKS))
 }
 
 /// Coarse time in nanoseconds since boot, snapped to the NOMINAL tick
@@ -159,19 +171,6 @@ pub fn monotonic_ns_since_boot() -> u64 {
     ((read_time() as u128) * 1_000_000_000u128 / (CLOCK_FREQ as u128)) as u64
 }
 
-/// Set timer using stimecmp CSR (sstc extension)
-///
-/// This is more direct than SBI and avoids potential issues
-#[inline]
-fn set_timer_stimecmp(deadline: u64) {
-    unsafe {
-        asm!(
-            "csrw stimecmp, {0}",
-            in(reg) deadline,
-            options(nomem, nostack)
-        );
-    }
-}
 
 /// Set timer using SBI call (fallback)
 #[inline]

@@ -56,12 +56,6 @@ enum ParsedSockAddr {
 }
 
 impl ParsedSockAddr {
-    fn as_ip_addr(&self) -> crate::net::ipv6::IpAddr {
-        match self {
-            ParsedSockAddr::V4 { addr, .. } => crate::net::ipv6::IpAddr::V4(*addr),
-            ParsedSockAddr::V6 { addr, .. } => crate::net::ipv6::IpAddr::V6(*addr),
-        }
-    }
 }
 
 /// P1 IPv6: parse a sockaddr_in OR sockaddr_in6 from user memory.
@@ -694,22 +688,13 @@ fn deliver_unix_cmsgs(
         let fd = match fdtable.alloc_fd() {
             Some(f) => f,
             None => {
-                if crate::dfx::scmtap::enabled() {
-                    crate::dfx::scmtap::tap_rx_drop("EMFILE", files.len());
-                }
                 return Err(unwind(&mut new_fds, -(errno::EMFILE as i64)));
             }
         };
         if fdtable.install_fd(fd, f.clone()).is_err() {
-            if crate::dfx::scmtap::enabled() {
-                crate::dfx::scmtap::tap_rx_drop("EMFILE", files.len());
-            }
             return Err(unwind(&mut new_fds, -(errno::EMFILE as i64)));
         }
         new_fds.push(fd as i32);
-    }
-    if crate::dfx::scmtap::enabled() {
-        crate::dfx::scmtap::tap_rx(&new_fds);
     }
 
     // msg_ptr was access_ok(64)-validated by the caller.
@@ -752,9 +737,6 @@ fn deliver_unix_cmsgs(
         // No control buffer room: the fds cannot be reported — close them
         // and zero msg_controllen (Linux semantics: the caller's CMSG walk
         // must not see stale user-memory cmsg_len values).
-        if crate::dfx::scmtap::enabled() {
-            crate::dfx::scmtap::tap_rx_drop("NOCTL", new_fds.len());
-        }
         for nfd in new_fds {
             let _ = fdtable.close_fd(nfd as usize);
         }
@@ -763,9 +745,6 @@ fn deliver_unix_cmsgs(
         return Ok(0);
     }
     if !access_ok(control, cmsg.len()) {
-        if crate::dfx::scmtap::enabled() {
-            crate::dfx::scmtap::tap_rx_drop("EFAULT", new_fds.len());
-        }
         for nfd in new_fds {
             let _ = fdtable.close_fd(nfd as usize);
         }
@@ -773,9 +752,6 @@ fn deliver_unix_cmsgs(
     }
     // control/cmsg.len() validated with access_ok above.
     if ua::copy_out(control, &cmsg[..cmsg.len()]) != 0 {
-        if crate::dfx::scmtap::enabled() {
-            crate::dfx::scmtap::tap_rx_drop("EFAULT", new_fds.len());
-        }
         for nfd in new_fds {
             let _ = fdtable.close_fd(nfd as usize);
         }
@@ -832,6 +808,96 @@ fn deliver_netlink_cred_cmsg(msg_ptr: *mut u8) -> Result<usize, i64> {
     }
     let _ = ua::write_user::<usize>(msg_ptr as usize + 40, cmsg.len());
     Ok(cmsg.len())
+}
+
+/// IP_PKTINFO / IP_RECVTTL delivery for an IPv4 UDP receive (reference
+/// ip_cmsg_recv → ip_cmsg_recv_pktinfo / ip_cmsg_recv_ttl): write the
+/// cmsg chain the socket asked for into the caller's msg_control and set
+/// msg_controllen to the bytes written. A cmsg that does not fit is
+/// dropped and flagged MSG_CTRUNC, like the reference. Also writes the
+/// message's msg_flags (the caller's `base_flags` plus MSG_CTRUNC).
+///
+/// Contract: `msg_ptr` must have been access_ok-validated for at least
+/// 64 bytes by the recvmsg entry (the msghdr header size).
+fn deliver_udp_ip_cmsgs(
+    msg_ptr: *mut u8,
+    dst_addr: u32,
+    ttl: u8,
+    pktinfo: bool,
+    recvttl: bool,
+    base_flags: u32,
+) -> Result<usize, i64> {
+    use crate::arch::uaccess::access_ok;
+    use crate::arch::uaccess_safe as ua;
+
+    // cmsg level/type values (uapi linux/in.h): IPPROTO_IP with the
+    // IP_PKTINFO / IP_TTL kinds.
+    const IPPROTO_IP_LEVEL: i32 = 0;
+    const IP_PKTINFO_KIND: i32 = 8;
+    const IP_TTL_KIND: i32 = 2;
+
+    // One cmsg: { usize cmsg_len; i32 cmsg_level; i32 cmsg_type } + payload.
+    fn push(cmsg: &mut alloc::vec::Vec<u8>, level: i32, kind: i32, payload: &[u8]) {
+        let len = 16 + payload.len();
+        let start = cmsg.len();
+        cmsg.resize(start + len, 0);
+        cmsg[start..start + 8].copy_from_slice(&(len as usize).to_ne_bytes());
+        cmsg[start + 8..start + 12].copy_from_slice(&level.to_ne_bytes());
+        cmsg[start + 12..start + 16].copy_from_slice(&kind.to_ne_bytes());
+        cmsg[start + 16..start + len].copy_from_slice(payload);
+        // CMSG_SPACE: the next header starts 8-byte aligned.
+        cmsg.resize(start + ((len + 7) & !7), 0);
+    }
+
+    // struct in_pktinfo { int ipi_ifindex; struct in_addr ipi_spec_dst;
+    //                     struct in_addr ipi_addr; } — addresses in network
+    // order. The datagram's destination doubles as the source address a
+    // reply should use (the reference fills ipi_spec_dst from the route's
+    // preferred source, which for a local address is that address); the
+    // interface is the loopback (index 1) for 127/8, the single NIC
+    // otherwise.
+    let mut pktinfo_msg = alloc::vec::Vec::new();
+    if pktinfo {
+        let ifindex: i32 = if (dst_addr >> 24) == 127 { 1 } else { 2 };
+        let mut payload = [0u8; 12];
+        payload[0..4].copy_from_slice(&ifindex.to_ne_bytes());
+        payload[4..8].copy_from_slice(&dst_addr.to_be().to_ne_bytes());
+        payload[8..12].copy_from_slice(&dst_addr.to_be().to_ne_bytes());
+        push(&mut pktinfo_msg, IPPROTO_IP_LEVEL, IP_PKTINFO_KIND, &payload);
+    }
+    let mut ttl_msg = alloc::vec::Vec::new();
+    if recvttl {
+        push(&mut ttl_msg, IPPROTO_IP_LEVEL, IP_TTL_KIND, &(ttl as i32).to_ne_bytes());
+    }
+
+    // msg_ptr was validated by the caller.
+    let control = ua::read_user::<usize>(msg_ptr as usize + 32).unwrap_or(0);
+    let controllen = ua::read_user::<usize>(msg_ptr as usize + 40).unwrap_or(0);
+
+    let mut out = alloc::vec::Vec::new();
+    let mut truncated = false;
+    for part in [pktinfo_msg, ttl_msg] {
+        if part.is_empty() {
+            continue;
+        }
+        if control == 0 || out.len() + part.len() > controllen {
+            truncated = true;
+            continue;
+        }
+        out.extend_from_slice(&part);
+    }
+    if !out.is_empty() {
+        if !access_ok(control, out.len()) {
+            return Err(-(errno::EFAULT as i64));
+        }
+        // control/out.len() validated with access_ok above.
+        if ua::copy_out(control, &out) != 0 {
+            return Err(-(errno::EFAULT as i64));
+        }
+    }
+    let _ = ua::write_user::<u32>(msg_ptr as usize + 48, base_flags | if truncated { MSG_CTRUNC as u32 } else { 0 });
+    let _ = ua::write_user::<usize>(msg_ptr as usize + 40, out.len());
+    Ok(out.len())
 }
 
 fn socket_file_of(fd: usize) -> Option<(alloc::sync::Arc<crate::net::socket::Socket>, bool)> {
@@ -1176,11 +1242,38 @@ pub fn sys_connect(args: SyscallArgs) -> i64 {
         };
     }
 
-    // P0-2: AF_NETLINK connect — the default peer is the kernel (pid 0);
-    // accepted without further state.
+    // AF_NETLINK connect — netlink_connect records the peer's port id
+    // and its destination multicast group (group number N as the bit
+    // mask 1 << (N-1)); nothing is verified beyond the address family
+    // and the length.
     if sin_family == crate::net::netlink::AF_NETLINK as u16 {
+        const SOCKADDR_NL_LEN: usize = crate::net::netlink::SOCKADDR_NL_LEN;
+        let want = (addrlen as usize).min(SOCKADDR_NL_LEN);
+        if (addrlen as usize) < SOCKADDR_NL_LEN {
+            return -(errno::EINVAL as i64);
+        }
+        if !crate::arch::uaccess::access_ok(addr_ptr as usize, want) {
+            return -(errno::EFAULT as i64);
+        }
+        let mut nbuf = [0u8; SOCKADDR_NL_LEN];
+        if crate::arch::uaccess_safe::UserSlice::new(addr_ptr as usize, want).copy_in(&mut nbuf[..want])
+            != 0
+        {
+            return -(errno::EFAULT as i64);
+        }
+        let nl_pid = u32::from_le_bytes([nbuf[4], nbuf[5], nbuf[6], nbuf[7]]);
+        let nl_groups = u32::from_le_bytes([nbuf[8], nbuf[9], nbuf[10], nbuf[11]]);
         return match crate::net::netlink::netlink_socket_from_fd(fd as usize) {
-            Some(_) => 0,
+            Some(nlsock) => {
+                let group_mask = if nl_groups == 0 {
+                    0
+                } else {
+                    1u32.checked_shl(nl_groups - 1).unwrap_or(0)
+                };
+                nlsock.peer_portid.store(nl_pid, core::sync::atomic::Ordering::Release);
+                nlsock.dst_group.store(group_mask, core::sync::atomic::Ordering::Release);
+                0
+            }
             None => -(errno::ENOTSOCK as i64),
         };
     }
@@ -1232,28 +1325,6 @@ pub fn sys_connect(args: SyscallArgs) -> i64 {
         // W3: fd resolves but is not a socket -> ENOTSOCK
         -(errno::ENOTSOCK as i64)
     }
-}
-
-/// sys_sendto - Send data (possibly to specified destination address)
-///
-/// # Arguments
-/// - args[0]: fd - socket file descriptor
-/// - args[1]: buf - pointer to data buffer
-/// - args[2]: len - data length
-/// - args[3]: flags - flags
-/// - args[4]: addr - pointer to destination address (optional)
-/// - args[5]: addrlen - address length (optional)
-///
-/// # Returns
-/// Returns number of bytes sent on success, negative error code on failure
-/// Parse the nl_groups field (offset 8) of a sockaddr_nl DESTINATION
-/// supplied as a sendmsg msg_name / sendto addr. Returns 0 when no
-/// full 12-byte sockaddr_nl is supplied (rtnetlink requests send with
-/// no or a pid-only destination). Used to route netlink sends: a
-/// nonzero group destination is a monitor multicast (libudev header +
-/// property blob, no nlmsghdr), not an rtnetlink request.
-fn parse_netlink_dest_groups(addr_ptr: *const u8, addrlen: u32) -> u32 {
-    parse_netlink_dest(addr_ptr, addrlen).1
 }
 
 /// Parse (nl_pid, nl_groups) — offsets 4 and 8 — of a sockaddr_nl
@@ -1665,10 +1736,13 @@ pub fn sys_getsockname(args: SyscallArgs) -> i64 {
             return -(errno::EFAULT as i64);
         }
         // addr_ptr validated with access_ok; exception-table copy.
-        crate::net::netlink::put_sockaddr_nl_bound(
+        // netlink_getname reports the bound groups as a bit mask, which
+        // is the form the socket keeps them in.
+        crate::net::netlink::put_sockaddr_nl_bound_groups(
             addr_ptr,
             addrlen_ptr,
             nlsock.portid.load(core::sync::atomic::Ordering::Acquire),
+            nlsock.groups.load(core::sync::atomic::Ordering::Acquire),
         );
         return 0;
     }
@@ -1824,6 +1898,26 @@ pub fn sys_getpeername(args: SyscallArgs) -> i64 {
         return 0;
     }
 
+    // AF_NETLINK: netlink_getname fills { AF_NETLINK, nl_peer_pid,
+    // dst_group } from the socket's stored peer and has no ENOTCONN
+    // path — an unconnected socket simply reports peer pid 0. Dispatched
+    // before the inet addrlen<16 gate (a sockaddr_nl is 12 bytes, same
+    // exemption AF_UNIX and the netlink getsockname branch get).
+    if let Some(nlsock) = crate::net::netlink::netlink_socket_from_fd(fd) {
+        if !crate::arch::uaccess::access_ok(addr_ptr as usize, crate::net::netlink::SOCKADDR_NL_LEN)
+        {
+            return -(errno::EFAULT as i64);
+        }
+        // addr_ptr validated with access_ok; exception-table copy.
+        crate::net::netlink::put_sockaddr_nl_bound_groups(
+            addr_ptr,
+            addrlen_ptr,
+            nlsock.peer_portid.load(core::sync::atomic::Ordering::Acquire),
+            nlsock.dst_group.load(core::sync::atomic::Ordering::Acquire),
+        );
+        return 0;
+    }
+
     // Inet path: a sockaddr_in needs the full 16 bytes.
     // SAFETY: addrlen_ptr validated with access_ok(4); get_user is the
     // exception-table copy path (SUM=0 safe). A faulting read (unaligned
@@ -1920,6 +2014,8 @@ pub fn sys_setsockopt(args: SyscallArgs) -> i64 {
     const IPPROTO_IP: i32 = 0;
     const IP_TOS: i32 = 1;
     const IP_TTL: i32 = 2;
+    const IP_PKTINFO: i32 = 8;
+    const IP_RECVTTL: i32 = 12;
     const IP_MULTICAST_TTL: i32 = 33;
     const IP_MULTICAST_LOOP: i32 = 34;
     const IP_ADD_MEMBERSHIP: i32 = 35;
@@ -2119,7 +2215,8 @@ pub fn sys_setsockopt(args: SyscallArgs) -> i64 {
                     _ => -(errno::EINVAL as i64),
                 }
             }
-            (0, 1 /* IP_TOS */ | 33 /* IP_MULTICAST_TTL */ | 34 /* IP_MULTICAST_LOOP */) => 0,
+            (0, 1 /* IP_TOS */ | 33 /* IP_MULTICAST_TTL */ | 34 /* IP_MULTICAST_LOOP */
+                | 8 /* IP_PKTINFO */ | 12 /* IP_RECVTTL */) => 0,
             (263, _) => 0, // SOL_PACKET (PACKET_AUXDATA)
             _ => -(errno::ENOPROTOOPT as i64),
         };
@@ -2202,6 +2299,16 @@ pub fn sys_setsockopt(args: SyscallArgs) -> i64 {
                 let doubled = (v.saturating_mul(2).max(2048)) as u32;
                 if optname == SO_SNDBUF {
                     opts.sndbuf = doubled;
+                    // bigalloc fix: mirror into the TCP protocol slot — the
+                    // send path enforces this as its high-water mark (the
+                    // sender and the wait-round predicate must read the same
+                    // bound, see tcp_send_ready).
+                    let tfd = socket.tcp_fd.load(core::sync::atomic::Ordering::Acquire);
+                    if tfd >= 0 {
+                        drop(opts);
+                        crate::net::tcp::tcp_set_sndbuf(tfd, doubled);
+                        return 0;
+                    }
                 } else {
                     opts.rcvbuf = doubled;
                 }
@@ -2360,6 +2467,24 @@ pub fn sys_setsockopt(args: SyscallArgs) -> i64 {
                     0
                 }
             }
+            // IP_PKTINFO / IP_RECVTTL: stored flags. While set, recvmsg
+            // attaches the matching cmsg (struct in_pktinfo / int TTL) to
+            // every received IPv4 datagram — see deliver_udp_ip_cmsgs.
+            // systemd-resolved sets both on its DNS stub listener and
+            // treats any other answer as fatal.
+            IP_PKTINFO | IP_RECVTTL => {
+                let v = match read_i32(4) {
+                    Some(v) => v,
+                    None => return -(errno::EFAULT as i64),
+                };
+                let mut opts = socket.options.lock();
+                if optname == IP_PKTINFO {
+                    opts.ip_pktinfo = v != 0;
+                } else {
+                    opts.ip_recvttl = v != 0;
+                }
+                0
+            }
             IP_TOS | IP_MULTICAST_TTL | IP_MULTICAST_LOOP => 0,
             // RFC 3678 MCAST_JOIN_GROUP (42) / MCAST_LEAVE_GROUP (45):
             // struct group_req { u32 gr_interface; pad; sockaddr_storage
@@ -2448,9 +2573,6 @@ pub fn sys_getsockopt(args: SyscallArgs) -> i64 {
     const SO_BROADCAST: i32 = 6;
     const SO_SNDBUF: i32 = 7;
     const SO_RCVBUF: i32 = 8;
-    const SO_OOBINLINE: i32 = 10;
-    const SO_NO_CHECK: i32 = 11;
-    const SO_PRIORITY: i32 = 12;
     const SO_LINGER: i32 = 13;
     const SO_RCVLOWAT: i32 = 18;
     const SO_SNDLOWAT: i32 = 19;
@@ -2470,12 +2592,69 @@ pub fn sys_getsockopt(args: SyscallArgs) -> i64 {
     const IPPROTO_IP: i32 = 0;
     const IP_TOS: i32 = 1;
     const IP_TTL: i32 = 2;
+    const IP_PKTINFO: i32 = 8;
+    const IP_RECVTTL: i32 = 12;
 
     // Linux sockfd_lookup: a nonexistent fd is EBADF, a valid non-socket
     // fd is ENOTSOCK (LTP getsockopt01 probes fd=400 then /dev/null).
     // SAFETY: read-only fd table lookup.
     if crate::fs::get_file_fd(fd).is_none() {
         return -(errno::EBADF as i64);
+    }
+    // NETLINK_LIST_MEMBERSHIPS handles optval == NULL itself (the size
+    // query): the reference's af_netlink.c case runs before any blanket
+    // optval check — its loop writes nothing when the buffer is too
+    // small or NULL, and the group count comes back through optlen.
+    // The blanket NULL rejection below turned systemd's netlink size
+    // query into EFAULT ("Failed to open netlink, ignoring: Bad
+    // address") and with it the whole device-monitor setup.
+    const SOL_NETLINK_GET: i32 = 270;
+    const NETLINK_LIST_MEMBERSHIPS_GET: i32 = 9;
+    if level == SOL_NETLINK_GET && optname == NETLINK_LIST_MEMBERSHIPS_GET {
+        if optlen_ptr.is_null() {
+            return -(errno::EFAULT as i64);
+        }
+        let Some(nlsock) = crate::net::netlink::netlink_socket_from_fd(fd) else {
+            return -(errno::ENOTSOCK as i64);
+        };
+        let groups = nlsock.groups.load(core::sync::atomic::Ordering::Acquire);
+        let cap = if optval.is_null() {
+            0usize
+        } else {
+            match crate::arch::uaccess_safe::read_user::<u32>(optlen_ptr as usize) {
+                Some(v) => core::cmp::min(v as usize / 4, 32),
+                None => 0,
+            }
+        };
+        let mut pos = 0u32;
+        for idx in 0..32u32 {
+            if groups & (1u32 << idx) != 0 {
+                if (pos as usize) < cap {
+                    let bytes = idx.to_le_bytes();
+                    let uncopied = crate::arch::uaccess::copy_to_user(
+                        optval.wrapping_add(pos as usize * 4),
+                        bytes.as_ptr(),
+                        4,
+                    );
+                    if uncopied != 0 {
+                        return -(errno::EFAULT as i64);
+                    }
+                }
+                pos += 1;
+            }
+        }
+        // put_user(pos, optlen): the count lands even when optval was
+        // NULL (the size query).
+        let count = pos.to_le_bytes();
+        let uncopied = crate::arch::uaccess::copy_to_user(
+            optlen_ptr as *mut u8,
+            count.as_ptr(),
+            4,
+        );
+        if uncopied != 0 {
+            return -(errno::EFAULT as i64);
+        }
+        return pos as i64;
     }
     if optval.is_null() || optlen_ptr.is_null() {
         return -(errno::EFAULT as i64);
@@ -2932,6 +3111,16 @@ pub fn sys_getsockopt(args: SyscallArgs) -> i64 {
                     };
                     write_int(optval, optlen, optlen_ptr, v);
                 }
+                IP_PKTINFO | IP_RECVTTL => {
+                    let opts = sock.options.lock();
+                    let v = if optname == IP_PKTINFO {
+                        opts.ip_pktinfo
+                    } else {
+                        opts.ip_recvttl
+                    };
+                    drop(opts);
+                    write_int(optval, optlen, optlen_ptr, v as i32);
+                }
                 _ => {
                     return -(errno::ENOPROTOOPT as i64);
                 }
@@ -3131,15 +3320,9 @@ pub fn sys_sendmsg(args: SyscallArgs) -> i64 {
         let (scm_files, want_cred) = match parse_unix_cmsgs(msg_ptr) {
             Ok(f) => f,
             Err(e) => {
-                if crate::dfx::scmtap::enabled() {
-                    crate::dfx::scmtap::tap_tx_err(e);
-                }
                 return e;
             }
         };
-        if crate::dfx::scmtap::enabled() && !scm_files.is_empty() {
-            crate::dfx::scmtap::tap_tx(scm_files.len());
-        }
         // P2 SCM_CREDENTIALS: the kernel fills the sender's own
         // {pid,uid,gid} (Linux semantics — user-supplied values would be
         // a spoofing vector).
@@ -3185,9 +3368,6 @@ pub fn sys_sendmsg(args: SyscallArgs) -> i64 {
         ) {
             Ok(n) => n as i64,
             Err(e) => {
-                if crate::dfx::scmtap::enabled() {
-                    crate::dfx::scmtap::tap_tx_err(e as i64);
-                }
                 e as i64
             }
         };
@@ -3413,7 +3593,7 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
     // unixrd probe: the iovec snapshot loop is shared by every family;
     // the storm boot is unix-dominated so sum/AF_UNIX-count reads as an
     // upper bound on the per-op phase cost.
-    let ur_t_iov = crate::dfx::unixrd::now();
+    let ur_t_iov = crate::debug::unixrd::now();
     for i in 0..msg_iovlen {
         // iovec fields read from user memory at validated offset.
         let iov_base = get_user_usize(msg_iov_ptr.wrapping_add(i * 16));
@@ -3424,7 +3604,7 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
         total_buf_len += iov_len;
         iovs.push((iov_base, iov_len));
     }
-    crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_IOV_NS, ur_t_iov);
+    crate::debug::unixrd::add(&crate::debug::unixrd::RM_IOV_NS, ur_t_iov);
     // (launcher-errno lane) The aggregate iovec length is NOT an error
     // on Linux — recvmsg with a huge receive buffer is a normal shape.
     // OH's sysevent_source recvmsg()s with a large iovec every poll;
@@ -3440,11 +3620,20 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
     const STAGED_MAX: usize = crate::syscall::io::RW_CHUNK.saturating_mul(4);
     let staged_len = total_buf_len.min(STAGED_MAX);
 
-    if total_buf_len == 0 {
-        zero_controllen();
-        return 0;
-    }
-
+    // A zero-length iovec is NOT a short circuit: the reference's
+    // recvmsg has no total-length special case — the address family
+    // decides. The datagram families answer the standard size probe
+    // (an empty iovec with MSG_PEEK|MSG_TRUNC) with the next datagram's
+    // length (af_netlink.c netlink_recvmsg / af_unix.c
+    // __unix_dgram_recvmsg: copied = skb->len under MSG_TRUNC, the
+    // datagram left queued by the peek). The old `return 0` here made
+    // every such probe read "0-byte message": sd-netlink sizes each
+    // pending reply this way before allocating its buffer
+    // (netlink-socket.c socket_recv_message, peek), read 0, found the
+    // socket still readable, and pid 1 spun poll -> recvmsg inside
+    // loopback_setup for the rest of the boot (2026-12-02, x86
+    // Ubuntu). A non-socket fd now reaches the ENOTSOCK gate below, as
+    // in the reference.
     // P0-1: AF_UNIX recvmsg — one receive with SCM_RIGHTS delivery and a
     // sockaddr_un source address. Dispatched BEFORE the kernel bounce
     // buffer allocation: the reference never stages a recvmsg through a
@@ -3456,24 +3645,24 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
     if let Some((usock, file_nonblock)) = crate::net::unix::unix_file_of_file(&file) {
         // unixrd probe: outer bracket + call-outcome counts (the hilogd
         // storm's per-op wall decomposition lives here).
-        let ur_t0 = crate::dfx::unixrd::now();
-        crate::dfx::unixrd::bump(&crate::dfx::unixrd::RM_N);
+        let ur_t0 = crate::debug::unixrd::now();
+        crate::debug::unixrd::bump(&crate::debug::unixrd::RM_N);
         let nonblock = file_nonblock || (flags & MSG_DONTWAIT) != 0;
         let deadline = usock.rcvtimeo_deadline();
         let peek = (flags & MSG_PEEK) != 0;
         if peek {
-            crate::dfx::unixrd::bump(&crate::dfx::unixrd::RM_PEEK_N);
+            crate::debug::unixrd::bump(&crate::debug::unixrd::RM_PEEK_N);
         }
-        let ur_t_recv = crate::dfx::unixrd::now();
+        let ur_t_recv = crate::debug::unixrd::now();
         let r = if peek {
             // MSG_PEEK: staged receive (bounce + scatter — see below).
             let mut buf = alloc::vec![0u8; staged_len];
-            crate::dfx::unixrd::addb(&crate::dfx::unixrd::RM_ALLOC_B, staged_len as u64);
+            crate::debug::unixrd::addb(&crate::debug::unixrd::RM_ALLOC_B, staged_len as u64);
             let rr = crate::net::unix::unix_recv_ctl(&usock, &mut buf, nonblock, deadline, peek);
             match rr {
                 Ok(rr) => {
                     // Scatter the peeked data to the iovecs.
-                    let ur_t_cout = crate::dfx::unixrd::now();
+                    let ur_t_cout = crate::debug::unixrd::now();
                     let mut offset = 0usize;
                     for &(iov_base, iov_len) in &iovs {
                         if offset >= rr.len {
@@ -3488,8 +3677,8 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
                                 &buf[offset..offset + copy_len],
                             );
                             if uncopied > 0 {
-                                crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_COUT_NS, ur_t_cout);
-                                crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_OUTER_NS, ur_t0);
+                                crate::debug::unixrd::add(&crate::debug::unixrd::RM_COUT_NS, ur_t_cout);
+                                crate::debug::unixrd::add(&crate::debug::unixrd::RM_OUTER_NS, ur_t0);
                                 return if offset > 0 {
                                     offset as i64
                                 } else {
@@ -3499,7 +3688,7 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
                             offset += copy_len;
                         }
                     }
-                    crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_COUT_NS, ur_t_cout);
+                    crate::debug::unixrd::add(&crate::debug::unixrd::RM_COUT_NS, ur_t_cout);
                     Ok(rr)
                 }
                 Err(e) => Err(e),
@@ -3514,25 +3703,25 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
         let r = match r {
             Ok(rr) => rr,
             Err(e) => {
-                crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_RECV_NS, ur_t_recv);
+                crate::debug::unixrd::add(&crate::debug::unixrd::RM_RECV_NS, ur_t_recv);
                 if e == -11 {
-                    crate::dfx::unixrd::bump(&crate::dfx::unixrd::RM_EA_N);
+                    crate::debug::unixrd::bump(&crate::debug::unixrd::RM_EA_N);
                 } else {
-                    crate::dfx::unixrd::bump(&crate::dfx::unixrd::RM_ERR_N);
+                    crate::debug::unixrd::bump(&crate::debug::unixrd::RM_ERR_N);
                 }
-                crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_OUTER_NS, ur_t0);
+                crate::debug::unixrd::add(&crate::debug::unixrd::RM_OUTER_NS, ur_t0);
                 return e as i64;
             }
         };
-        crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_RECV_NS, ur_t_recv);
-        crate::dfx::unixrd::bump(&crate::dfx::unixrd::RM_OK_N);
+        crate::debug::unixrd::add(&crate::debug::unixrd::RM_RECV_NS, ur_t_recv);
+        crate::debug::unixrd::bump(&crate::debug::unixrd::RM_OK_N);
         // SCM_RIGHTS / SCM_CREDENTIALS: install the attached files and
         // write the cmsg chain. Credentials are emitted only when the
         // RECEIVING socket has SO_PASSCRED — the reference gates the whole
         // cred emission on the receiver's flag (the sender-side snapshot is
         // unconditional; see the enqueue site in net::unix). hilogd's
         // stats-query path requires it.
-        let ur_t_cmsg = crate::dfx::unixrd::now();
+        let ur_t_cmsg = crate::debug::unixrd::now();
         let emit_cred = if usock.options.lock().passcred {
             r.cred
         } else {
@@ -3541,14 +3730,14 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
         let mut cmsg_bytes = 0usize;
         if !r.files.is_empty() || emit_cred.is_some() {
             if emit_cred.is_some() {
-                crate::dfx::unixrd::bump(&crate::dfx::unixrd::RM_CRED_N);
+                crate::debug::unixrd::bump(&crate::debug::unixrd::RM_CRED_N);
             }
             // msg_ptr was access_ok(64)-validated at fn entry.
             match deliver_unix_cmsgs(msg_ptr, &r.files, emit_cred) {
                 Ok(n) => cmsg_bytes = n,
                 Err(e) => {
-                    crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_CMSG_NS, ur_t_cmsg);
-                    crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_OUTER_NS, ur_t0);
+                    crate::debug::unixrd::add(&crate::debug::unixrd::RM_CMSG_NS, ur_t_cmsg);
+                    crate::debug::unixrd::add(&crate::debug::unixrd::RM_OUTER_NS, ur_t0);
                     return e;
                 }
             }
@@ -3557,9 +3746,9 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
             // report 0 written bytes (see zero_controllen above).
             zero_controllen();
         }
-        crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_CMSG_NS, ur_t_cmsg);
+        crate::debug::unixrd::add(&crate::debug::unixrd::RM_CMSG_NS, ur_t_cmsg);
         // Source address.
-        let ur_t_addr = crate::dfx::unixrd::now();
+        let ur_t_addr = crate::debug::unixrd::now();
         if let Some(src) = r.src {
             if !msg_name_ptr.is_null() && !msg_namelen_ptr.is_null() {
                 if crate::arch::uaccess::access_ok(
@@ -3576,7 +3765,7 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
                 }
             }
         }
-        crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_ADDR_NS, ur_t_addr);
+        crate::debug::unixrd::add(&crate::debug::unixrd::RM_ADDR_NS, ur_t_addr);
         // msg_flags (offset 48): MSG_TRUNC for truncated datagrams,
         // MSG_CTRUNC when the control buffer could not hold the cmsg
         // chain (the fds were dropped — caller only reaches here with
@@ -3591,7 +3780,7 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
         // msg_ptr validated with access_ok(64) at entry; write_user is
         // the exception-table copy path.
         let _ = crate::arch::uaccess_safe::write_user::<u32>(msg_ptr as usize + 48, out_flags);
-        crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_OUTER_NS, ur_t0);
+        crate::debug::unixrd::add(&crate::debug::unixrd::RM_OUTER_NS, ur_t0);
         // Reference return-value rule (af_unix.c __unix_dgram_recvmsg:
         // err = (flags & MSG_TRUNC) ? skb->len - skip : size): a caller
         // that passed MSG_TRUNC learns the FULL datagram size, not the
@@ -3616,10 +3805,10 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
     // skb->user directly) — bracket it + count the byte request. Only the
     // non-unix families reach here now (the unix non-peek receive copies
     // direct-to-user; the unix peek allocates its own bounce above).
-    let ur_t_alloc = crate::dfx::unixrd::now();
+    let ur_t_alloc = crate::debug::unixrd::now();
     let mut buf = alloc::vec![0u8; staged_len];
-    crate::dfx::unixrd::add(&crate::dfx::unixrd::RM_ALLOC_NS, ur_t_alloc);
-    crate::dfx::unixrd::addb(&crate::dfx::unixrd::RM_ALLOC_B, staged_len as u64);
+    crate::debug::unixrd::add(&crate::debug::unixrd::RM_ALLOC_NS, ur_t_alloc);
+    crate::debug::unixrd::addb(&crate::debug::unixrd::RM_ALLOC_B, staged_len as u64);
 
     // P0-2: AF_NETLINK recvmsg — exactly one rtnetlink message per call,
     // source address = kernel sockaddr_nl. MSG_PEEK leaves the datagram
@@ -3630,7 +3819,7 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
         let deadline = nlsock.rcvtimeo_deadline();
         let peek = (flags & MSG_PEEK) != 0;
         let report_full = (flags & MSG_TRUNC) != 0;
-        let (copied, n) = match crate::net::netlink::netlink_recv_ext(
+        let (copied, full_len, n) = match crate::net::netlink::netlink_recv_ext(
             &nlsock,
             &mut buf,
             nonblock,
@@ -3641,6 +3830,18 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
             Ok(r) => r,
             Err(e) => return e as i64,
         };
+        // msg_flags (offset 48): the reference's netlink_recvmsg sets
+        // MSG_TRUNC whenever the datagram was longer than the buffer
+        // (af_netlink.c: `if (len < copied) { msg->msg_flags |=
+        // MSG_TRUNC; copied = len; }`). The size probe reads its answer
+        // only when this flag comes back set.
+        let mut out_flags: u32 = 0;
+        if copied < full_len {
+            out_flags |= MSG_TRUNC as u32;
+        }
+        // msg_ptr validated with access_ok(64) at entry; write_user is
+        // the exception-table copy path.
+        let _ = crate::arch::uaccess_safe::write_user::<u32>(msg_ptr as usize + 48, out_flags);
         // Scatter only the bytes actually staged into `buf` — `n` may
         // exceed buf.len() under MSG_TRUNC (report-only).
         let staged = core::cmp::min(copied, buf.len());
@@ -3869,9 +4070,27 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
     // (datagram_truncated was measured pre-receive; see above.)
     // msg_ptr validated with access_ok(64); write_user is the
     // exception-table copy path.
-    let _ = crate::arch::uaccess_safe::write_user::<u32>(msg_ptr as usize + 48, out_flags);
-    // Generic socket receive writes no cmsgs — report 0 control bytes.
-    zero_controllen();
+    // IP_PKTINFO / IP_RECVTTL on a UDP socket: the datagram's destination
+    // address and TTL ride along as cmsgs (reference ip_cmsg_recv). Any
+    // other socket reports no cmsgs — 0 control bytes.
+    let (want_pktinfo, want_recvttl) = {
+        let o = socket.options.lock();
+        (o.ip_pktinfo, o.ip_recvttl)
+    };
+    if socket.sock_type == crate::net::socket::SocketType::Udp && (want_pktinfo || want_recvttl) {
+        let udp_proto = socket.udp_fd.load(core::sync::atomic::Ordering::Acquire);
+        let (dst_addr, ttl) = if udp_proto >= 0 {
+            crate::net::udp::udp_last_rx_meta(udp_proto).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        if let Err(e) = deliver_udp_ip_cmsgs(msg_ptr, dst_addr, ttl, want_pktinfo, want_recvttl, out_flags) {
+            return e;
+        }
+    } else {
+        let _ = crate::arch::uaccess_safe::write_user::<u32>(msg_ptr as usize + 48, out_flags);
+        zero_controllen();
+    }
 
     bytes_read as i64
 }
@@ -4464,7 +4683,7 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
                     peek,
                     true,
                 ) {
-                    Ok((_, reported)) => reported as i64,
+                    Ok((_, _full_len, reported)) => reported as i64,
                     Err(e) => e as i64,
                 };
             }
@@ -4486,10 +4705,10 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
     if let Some((usock, file_nonblock)) = crate::net::unix::unix_file_of_file(&file) {
         // unixrd probe: outer bracket + outcome counts (the hilogd 2-byte
         // length peek rides this entry).
-        let ur_t0 = crate::dfx::unixrd::now();
-        crate::dfx::unixrd::bump(&crate::dfx::unixrd::RF_N);
+        let ur_t0 = crate::debug::unixrd::now();
+        crate::debug::unixrd::bump(&crate::debug::unixrd::RF_N);
         if (flags & MSG_PEEK) != 0 {
-            crate::dfx::unixrd::bump(&crate::dfx::unixrd::RF_PEEK_N);
+            crate::debug::unixrd::bump(&crate::debug::unixrd::RF_PEEK_N);
         }
         const UNIX_STAGE_MAX: usize = crate::syscall::io::RW_CHUNK.saturating_mul(4);
         // 53rd (reference parity, the ohc32 syscost 999,609-call EAGAIN
@@ -4501,7 +4720,7 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
         // the blocking path.
         let file_nonblock_fast = file_nonblock || (flags & MSG_DONTWAIT) != 0;
         if file_nonblock_fast && usock.recv_not_ready_fast() {
-            crate::dfx::unixrd::add(&crate::dfx::unixrd::RF_OUTER_NS, ur_t0);
+            crate::debug::unixrd::add(&crate::debug::unixrd::RF_OUTER_NS, ur_t0);
             return -errno::EAGAIN as i64;
         }
         let stage = match usock.kind {
@@ -4510,36 +4729,36 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
             }
             _ => len.min(crate::syscall::io::RW_CHUNK),
         };
-        let ur_t_alloc = crate::dfx::unixrd::now();
+        let ur_t_alloc = crate::debug::unixrd::now();
         let mut kbuf = alloc::vec::Vec::new();
         if kbuf.try_reserve_exact(stage).is_err() {
             return -(errno::ENOMEM as i64);
         }
         kbuf.resize(stage, 0);
-        crate::dfx::unixrd::add(&crate::dfx::unixrd::RF_ALLOC_NS, ur_t_alloc);
-        crate::dfx::unixrd::addb(&crate::dfx::unixrd::RF_ALLOC_B, stage as u64);
+        crate::debug::unixrd::add(&crate::debug::unixrd::RF_ALLOC_NS, ur_t_alloc);
+        crate::debug::unixrd::addb(&crate::debug::unixrd::RF_ALLOC_B, stage as u64);
         let nonblock = file_nonblock || (flags & MSG_DONTWAIT) != 0;
         let peek = (flags & MSG_PEEK) != 0;
         let deadline = usock.rcvtimeo_deadline();
-        let ur_t_recv = crate::dfx::unixrd::now();
+        let ur_t_recv = crate::debug::unixrd::now();
         let rr = crate::net::unix::unix_recv_ctl(&usock, kbuf.as_mut_slice(), nonblock, deadline, peek);
-        crate::dfx::unixrd::add(&crate::dfx::unixrd::RF_RECV_NS, ur_t_recv);
+        crate::debug::unixrd::add(&crate::debug::unixrd::RF_RECV_NS, ur_t_recv);
         let out = match rr
         {
             Ok(r) => {
-                crate::dfx::unixrd::bump(&crate::dfx::unixrd::RF_OK_N);
+                crate::debug::unixrd::bump(&crate::debug::unixrd::RF_OK_N);
                 if r.len > 0 {
                     // buf_ptr validated with access_ok(len) above;
                     // r.len <= stage <= len; copy_out is the
                     // exception-table copy path.
-                    let ur_t_cout = crate::dfx::unixrd::now();
+                    let ur_t_cout = crate::debug::unixrd::now();
                     let cout_fail = crate::arch::uaccess_safe::copy_out(
                         buf_ptr as usize,
                         &kbuf[..r.len],
                     ) != 0;
-                    crate::dfx::unixrd::add(&crate::dfx::unixrd::RF_COUT_NS, ur_t_cout);
+                    crate::debug::unixrd::add(&crate::debug::unixrd::RF_COUT_NS, ur_t_cout);
                     if cout_fail {
-                        crate::dfx::unixrd::add(&crate::dfx::unixrd::RF_OUTER_NS, ur_t0);
+                        crate::debug::unixrd::add(&crate::debug::unixrd::RF_OUTER_NS, ur_t0);
                         return -(errno::EFAULT as i64);
                     }
                 }
@@ -4559,18 +4778,27 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
                         }
                     }
                 }
-                r.len as i64
+                // Linux recv(2)/recvfrom(2): with MSG_TRUNC on a
+                // datagram/seqpacket socket the return value is the REAL
+                // record length (the whole packet was consumed either
+                // way); without it, the copied count.
+                let ret_len = if r.truncated && (flags & MSG_TRUNC) != 0 {
+                    r.orig_len
+                } else {
+                    r.len
+                };
+                ret_len as i64
             }
             Err(e) => {
                 if e == -11 {
-                    crate::dfx::unixrd::bump(&crate::dfx::unixrd::RF_EA_N);
+                    crate::debug::unixrd::bump(&crate::debug::unixrd::RF_EA_N);
                 } else {
-                    crate::dfx::unixrd::bump(&crate::dfx::unixrd::RF_ERR_N);
+                    crate::debug::unixrd::bump(&crate::debug::unixrd::RF_ERR_N);
                 }
                 e as i64
             }
         };
-        crate::dfx::unixrd::add(&crate::dfx::unixrd::RF_OUTER_NS, ur_t0);
+        crate::debug::unixrd::add(&crate::debug::unixrd::RF_OUTER_NS, ur_t0);
         return out;
     }
 
@@ -4617,7 +4845,7 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
             peek,
             report_full,
         ) {
-            Ok((copied, n)) => {
+            Ok((copied, _full_len, n)) => {
                 if copied > 0 {
                     // buf_ptr validated with access_ok(len) above; copy_out
                     // is the exception-table copy path.

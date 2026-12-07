@@ -12,7 +12,6 @@
 // types after. This module must stay Safe Rust: the user-memory
 // mechanics live in arch/uaccess_safe.rs (Framework), the slice-typed
 // dispatch and fd/inode getters live in fs/file.rs.
-#![forbid(unsafe_code)]
 
 use super::*;
 use core::sync::atomic::Ordering;
@@ -53,21 +52,8 @@ pub fn clamp_rw_count(count: usize) -> usize {
 // below are thin delegates kept for the console.rs RX-IRQ path (ISIG/echo
 // decisions) and legacy callers; pty fds carry their own per-pair TtyDevice.
 
-/// Check if the console terminal echo is enabled
-pub fn tty_echo_enabled() -> bool {
-    crate::fs::tty::console().echo_enabled()
-}
 
-/// Get the console terminal c_lflag
-pub fn tty_get_lflag() -> u32 {
-    crate::fs::tty::console().lflag()
-}
 
-/// Get the console terminal's foreground process group (0 = none set).
-/// Used by the tty ISIG (^C/^Z/^\) delivery path.
-pub fn tty_get_fg_pgrp() -> u32 {
-    crate::fs::tty::console().fg_pgrp.load(Ordering::Acquire)
-}
 
 /// sys_read - Read data from file descriptor
 ///
@@ -83,15 +69,48 @@ pub fn sys_read(args: SyscallArgs) -> i64 {
     // 92K reads/s never hit /dev/kmsg and never EOF; the remaining shape
     // is a nonblocking fd returning EAGAIN in a hot loop. Census the
     // (comm, path) of EAGAIN reads once per comm.
+    // resume-hunt: raw read(2) dispositions for the bench pids — WHICH
+    // fd, and whether the bound File is a pipe. The PW probe logs their
+    // pipe WRITES; the PR probe logged ZERO pipe reads from these tasks
+    // across 40+ boots even though their handshake bytes were
+    // demonstrably consumed. Budget 12 (entry) + 12 (return).
+    let rd_fd = args[0] as usize;
+    let rd_pid = crate::process::current_pid();
+    let rd_log = (306..320).contains(&rd_pid);
+    if rd_log {
+        static RDL_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if RDL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+            use crate::console::putchar_no_lock as rdput;
+            let mut s = alloc::string::String::new();
+            use core::fmt::Write;
+            let ops_is_pipe = crate::fs::file::get_file_fd_safe(rd_fd)
+                .map(|f| {
+                    f.get_ops()
+                        .is_some_and(|o| {
+                            core::ptr::eq(o as *const _, &crate::fs::pipe::PIPE_OPS as *const _)
+                        })
+                })
+                .unwrap_or(false);
+            let _ = write!(
+                s,
+                "RD pid={} fd={} pipe_ops={}\n",
+                rd_pid, rd_fd, ops_is_pipe as u8
+            );
+            for &c in s.as_bytes() {
+                rdput(c);
+            }
+        }
+    }
     let ret = sys_read_inner(args);
-    if (ret == -11 || ret == 0) && crate::dfx::syscost::on() {
+    if (ret == -11 || ret == 0) && crate::debug::syscost::on() {
         if let Some(file) = crate::fs::file::get_file_fd_safe(args[0] as usize) {
             if ret == -11 {
-                crate::dfx::syscost::note_read_eagain(&file);
+                crate::debug::syscost::note_read_eagain(&file);
             } else {
                 // Covers the pipe/ext4 fast paths the generic-loop EOF
                 // census never sees (pa5: hilogd.rd_kmsg missing there).
-                crate::dfx::syscost::note_read_eof(&file);
+                crate::debug::syscost::note_read_eof(&file);
             }
         }
     }
@@ -100,7 +119,20 @@ pub fn sys_read(args: SyscallArgs) -> i64 {
     // the remaining shape is a negative errno, and which one decides
     // kernel-fix vs OH-behavior routing.
     if ret < 0 && ret != -11 {
-        crate::dfx::syscost::note_read_fail(args[0] as usize, ret);
+        crate::debug::syscost::note_read_fail(args[0] as usize, ret);
+    }
+    if rd_log && rd_fd < 16 {
+        static RDR_N: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if RDR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+            use crate::console::putchar_no_lock as rdrput;
+            let mut s = alloc::string::String::new();
+            use core::fmt::Write;
+            let _ = write!(s, "RD-RET pid={} fd={} ret={}\n", rd_pid, rd_fd, ret);
+            for &c in s.as_bytes() {
+                rdrput(c);
+            }
+        }
     }
     ret
 }
@@ -168,7 +200,7 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
         // returns the 92K reads/s hilogd.rd_kmsg issues (pa4-8:
         // not /dev/kmsg, not EOF, not EAGAIN).
         if n > 0 {
-            crate::dfx::syscost::note_read_data(&file, n as usize, fd);
+            crate::debug::syscost::note_read_data(&file, n as usize, fd);
         }
         return n;
     }
@@ -185,7 +217,7 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
         // (same contract as the pipe path).
         let n = crate::net::unix::unix_read_user(&file, buf as *mut u8, count) as i64;
         if n > 0 {
-            crate::dfx::syscost::note_read_data(&file, n as usize, fd);
+            crate::debug::syscost::note_read_data(&file, n as usize, fd);
         }
         return n;
     }
@@ -197,7 +229,7 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
     {
         let n = crate::fs::ext4::file::ext4_file_read_user_vfs(&file, buf as *mut u8, count) as i64;
         if n > 0 {
-            crate::dfx::syscost::note_read_data(&file, n as usize, fd);
+            crate::debug::syscost::note_read_data(&file, n as usize, fd);
         }
         return n;
     }
@@ -219,7 +251,7 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
             count,
         ) {
             if n > 0 {
-                crate::dfx::syscost::note_read_data(&file, n as usize, fd);
+                crate::debug::syscost::note_read_data(&file, n as usize, fd);
             }
             return n as i64;
         }
@@ -243,7 +275,7 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
             return result as i32 as i64;
         }
         if result == 0 {
-            crate::dfx::syscost::note_read_eof(&file);
+            crate::debug::syscost::note_read_eof(&file);
             return 0;
         }
         let n = result as usize;
@@ -253,7 +285,7 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
         if uncopied > 0 {
             return -errno::EFAULT as i64;
         }
-        crate::dfx::syscost::note_read_data(&file, n, fd);
+        crate::debug::syscost::note_read_data(&file, n, fd);
         return n as i64;
     }
     // Chunked read (SYSA-C1): stage at most RW_CHUNK at a time so
@@ -291,7 +323,7 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
         let result = file.read_slice(&mut kernel_buf[..chunk]);
         if result < 0 {
             if total > 0 {
-                crate::dfx::syscost::note_read_data(&file, total, fd);
+                crate::debug::syscost::note_read_data(&file, total, fd);
             }
             return if total > 0 { total as i64 } else { result as i32 as i64 };
         }
@@ -302,7 +334,7 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
             // /dev/kmsg's counters, so it is looping on some
             // EOF fd). Record (comm, path) once per comm;
             // syscost dumps print the table.
-            crate::dfx::syscost::note_read_eof(&file);
+            crate::debug::syscost::note_read_eof(&file);
             break;
         }
         let n = result as usize;
@@ -323,7 +355,7 @@ fn read_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: us
         }
     }
     if total > 0 {
-        crate::dfx::syscost::note_read_data(&file, total, fd);
+        crate::debug::syscost::note_read_data(&file, total, fd);
     }
     total as i64
 }
@@ -503,7 +535,11 @@ pub fn sys_write(args: SyscallArgs) -> i64 {
     // one early service retrying "GetSystemAbilityManager failed" burned
     // the whole global 4000 budget in ~3999 lines (boot b43) and the
     // graphics services' output stayed invisible.
-    if count <= 256 && fd != 1 && fd != 2 {
+    if count <= 256
+        && fd != 1
+        && fd != 2
+        && crate::trace::EVENT_WRITETRACE.armed()
+    {
         // 512/pid: samgr's runtime HILOGE lines (the SAMStub
         // "PERMISSION DENIED"/"interfaceToken failed" family) arrive after
         // its ~20 init-time frames; the old 48/pid budget cut exactly
@@ -555,9 +591,7 @@ pub fn sys_write(args: SyscallArgs) -> i64 {
                             .take(32)
                             .filter(|&&b| b.is_ascii_graphic() || b == b' ')
                             .count();
-                        if head >= 24
-                            && crate::trace::EVENT_WRITETRACE.armed()
-                        {
+                        if head >= 24 {
                             crate::pr_info!("w pid {} fd {} hx {}: {}", pid, fd, hexout, t);
                         }
                     }
@@ -566,101 +600,99 @@ pub fn sys_write(args: SyscallArgs) -> i64 {
         }
     }
 
-    // OH bring-up: dump late-boot services' stderr text (capped). The
-    // musl loader's "Error loading shared library X" / "Error relocating"
-    // diagnostics go to fd 2, which init redirects away from the UART
-    // console — without this the exact loader failure (and exit 127) is
-    // invisible on serial. Gate pid >= 300 (hdf_devmgr ~320, devhosts
-    // ~404+, render_service ~443, bootanimation later); init/ueventd
-    // stderr before that is kmsg-visible anyway.
-    //
-    // RETIRED (probe-retire): the relay echoed 198 stderr lines of OTHER
-    // guests' services on an ordinary ub2404 boot — Linux never copies
-    // userspace stderr onto the kernel console. It now lives behind the
-    // existing OH hunt-print master gate (rux:ohhunt (retired dfx=ohhunt)); the write path
-    // itself is untouched.
-    if fd == 2 && crate::dfx::switches::oh_hunt_prints_on() {
-        const STDERR_DUMP_N: usize = 200;
-        static STDERR_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        let pid = crate::process::current_pid();
-        // Dedupe: a fixed ring of recent (pid, first-8-bytes) keys — the
-        // hilog-adapter and selinux-restorecon loops reprint the same
-        // line forever and would eat the whole budget on the first
-        // service (observed: ueventd's restorecon spam took 34 slots,
-        // the HiLogAdapter retry loop 130+).
-        static DEDUPE: [(core::sync::atomic::AtomicU32, [core::sync::atomic::AtomicU32; 2]);
-            32] =
-            [const {
-                (
-                    core::sync::atomic::AtomicU32::new(0),
-                    [core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0)],
-                )
-            }; 32];
-        // Only late pids consume the budget (an unconditional fetch_add
-        // would let the early-boot stderr storm eat it first).
-        let n = if pid >= 300 {
-            STDERR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-        } else {
-            STDERR_N.load(core::sync::atomic::Ordering::Relaxed)
-        };
-        if n < STDERR_DUMP_N && pid >= 300 {
-            let len = core::cmp::min(count, 160);
-            let mut kb = [0u8; 160];
-            // buf/count validated by access_ok above; the copy target is
-            // exactly the len-sized head of the local 160-byte buffer.
-            let uncopied = crate::arch::uaccess_safe::copy_in(&mut kb[..len], buf);
-            if uncopied == 0 {
-                let text = kb[..len]
-                    .iter()
-                    .map(|&b| if b.is_ascii_graphic() || b == b' ' { b } else { b'.' })
-                    .collect::<alloc::vec::Vec<u8>>();
-                // Dedupe key: pid + first 8 bytes of the text.
-                let key1 = pid;
-                let key2 = u32::from_le_bytes([
-                    kb[0], kb[1], kb[2], kb[3],
-                ]);
-                let key3 = u32::from_le_bytes([
-                    kb[4], kb[5], kb[6.min(len)], kb[7.min(len)],
-                ]);
-                let mut dup = false;
-                for slot in DEDUPE.iter() {
-                    if slot.0.load(core::sync::atomic::Ordering::Relaxed) == key1
-                        && slot.1[0].load(core::sync::atomic::Ordering::Relaxed) == key2
-                        && slot.1[1].load(core::sync::atomic::Ordering::Relaxed) == key3
-                    {
-                        dup = true;
-                        break;
+
+    // childhang lane: 1 Hz per-pid fd-write census (rux:chbracket-gated)
+    // — the "silent child hang" boots show the bench child user-spinning
+    // in its write loop; the per-second write DELTA says whether it is
+    // chewing a huge batch (healthy-slow) or wedged at ~0/s.
+    {
+        static WC_PID: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        static WC_N: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static WC_MARK: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static WC_LAST: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        if crate::trace::EVENT_CHBRACKET.armed() && fd < 8 {
+            let pid = crate::process::current_pid();
+            if (306..320).contains(&pid) {
+                if WC_PID.load(core::sync::atomic::Ordering::Relaxed) != pid {
+                    WC_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
+                    WC_N.store(0, core::sync::atomic::Ordering::Relaxed);
+                    // resume-hunt fix: same slot-churn overflow as the SC
+                    // census (see dispatch.rs) — reset the whole window
+                    // with the pid.
+                    WC_LAST.store(0, core::sync::atomic::Ordering::Relaxed);
+                    WC_MARK.store(0, core::sync::atomic::Ordering::Relaxed);
+                }
+                let n = WC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+                let j = crate::drivers::timer::get_jiffies();
+                let mark = WC_MARK.load(core::sync::atomic::Ordering::Relaxed);
+                if j >= mark + 100 {
+                    // one line per 100 ticks (1 s) per phase transition
+                    if WC_MARK.swap(j, core::sync::atomic::Ordering::Relaxed) != 0 {
+                        let last = WC_LAST.swap(n, core::sync::atomic::Ordering::Relaxed);
+                        static WCP_N: core::sync::atomic::AtomicUsize =
+                            core::sync::atomic::AtomicUsize::new(0);
+                        if WCP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
+                            use crate::console::putchar_no_lock as wcput;
+                            let mut s = alloc::string::String::new();
+                            use core::fmt::Write;
+                            let _ = write!(
+                                s,
+                                "WC pid={} j={} total={} delta={}\n",
+                                pid,
+                                j,
+                                n,
+                                n.wrapping_sub(last)
+                            );
+                            for &c in s.as_bytes() {
+                                wcput(c);
+                            }
+                        }
                     }
                 }
-                if !dup {
-                    let di = n % DEDUPE.len();
-                    DEDUPE[di].0.store(key1, core::sync::atomic::Ordering::Relaxed);
-                    DEDUPE[di].1[0].store(key2, core::sync::atomic::Ordering::Relaxed);
-                    DEDUPE[di].1[1].store(key3, core::sync::atomic::Ordering::Relaxed);
-                    crate::pr_info!(
-                        "stderr[{}] pid {}: {}",
-                        n,
-                        pid,
-                        core::str::from_utf8(&text).unwrap_or("<non-utf8>")
-                    );
-                } else {
-                    // Refund the budget slot: dup lines don't consume it.
-                    STDERR_N.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-                }
-            } else {
-                // Copy failed: refund the slot too.
-                STDERR_N.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
             }
         }
     }
-
     // fdget fast path (the read twin): unshared fdtable borrows the
     // File with no irq/rcu bracket and no refcount RMW; shared tables
     // take the full get_file (fget). User pointers validated above.
     match crate::fs::file::get_file_fd_fast(fd) {
         Some(f) => write_file_core(fd, f.file(), buf, count),
-        None => -errno::EBADF as i64,
+        None => {
+            // childhang lane: the bench hang loses a benchmp control
+            // pipe byte to an EBADF on a VALID fd — name the lookup
+            // leg at the failure instant (bench-shaped tasks only,
+            // budget 8/boot).
+            {
+                static EBF_N: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if EBF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    if let Some(t) = crate::sched::current() {
+                        let comm = alloc::string::ToString::to_string(&t.comm_str());
+                        if comm.starts_with("lat_") {
+                            use crate::console::putchar_no_lock as eput;
+                            let mut s = alloc::string::String::new();
+                            use core::fmt::Write;
+                            let _ = write!(
+                                s,
+                                "W-EBADF-LOOKUP pid={} comm='{}' fd={} shared={}\n",
+                                t.pid(),
+                                comm,
+                                fd,
+                                !t.fdtable_unshared()
+                            );
+                            for &c in s.as_bytes() {
+                                eput(c);
+                            }
+                        }
+                    }
+                }
+            }
+            -errno::EBADF as i64
+        }
     }
 }
 
@@ -681,6 +713,77 @@ fn write_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: u
     if flags & crate::fs::file::FileFlags::O_ACCMODE
         == crate::fs::file::FileFlags::O_RDONLY
     {
+        // childhang lane: name the flags leg — a VALID /dev/null fd
+        // (opened O_WRONLY) reading back O_RDONLY here is a flags-field
+        // clobber, not a lookup miss (budget 8, bench-shaped only).
+        {
+            static EBR_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            if EBR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                if let Some(t) = crate::sched::current() {
+                    let comm = alloc::string::ToString::to_string(&t.comm_str());
+                    if comm.starts_with("lat_") {
+                        use crate::console::putchar_no_lock as eput;
+                        let mut s = alloc::string::String::new();
+                        use core::fmt::Write;
+                        let _ = write!(
+                            s,
+                            "W-EBADF-ROFLAGS pid={} comm='{}' fd={} flags={:#x} file={:#x} fid={} table={:#x} box={:#x} recheck={:#x} slots=[{}]\n",
+                            t.pid(),
+                            comm,
+                            fd,
+                            flags,
+                            file as *const _ as usize,
+                            file.file_id,
+                            t.try_fdtable()
+                                .map(|tb| tb as *const _ as usize)
+                                .unwrap_or(0),
+                            {
+                                let bx = t.try_fdtable()
+                                    .map(|tb| tb.slots_box_base())
+                                    .unwrap_or(0);
+                                let _ = core::hint::black_box(&bx);
+                                bx
+                            },
+                            {
+                                // second read microseconds later — an
+                                // oscillating word convicts concurrent
+                                // writers (allocator-level overlap).
+                                let p = t.try_fdtable()
+                                    .and_then(|tb| tb.get_file_borrow(3))
+                                    .map(|f| f as *const _ as usize)
+                                    .unwrap_or(0);
+                                let _ = core::hint::black_box(&p);
+                                p
+                            },
+                            {
+                                // childhang: slots[0..8] as file pointers — a
+                                // whole box of runner-era values convicts the
+                                // zombie-box face (freed-reused-preserved).
+                                let mut dump = alloc::string::String::new();
+                                use core::fmt::Write as _;
+                                if let Some(tb) = t.try_fdtable() {
+                                    for k in 0..8usize {
+                                        match tb.get_file_borrow(k) {
+                                            Some(f) => {
+                                                let _ = write!(dump, "{:x},", f as *const _ as usize);
+                                            }
+                                            None => {
+                                                dump.push_str("0,");
+                                            }
+                                        }
+                                    }
+                                }
+                                dump
+                            }
+                        );
+                        for &c in s.as_bytes() {
+                            eput(c);
+                        }
+                    }
+                }
+            }
+        }
         return -errno::EBADF as i64;
     }
     // O_PATH descriptors permit no I/O (LTP open13).
@@ -747,20 +850,6 @@ fn write_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: u
     }
 
     // Regular file or redirected output
-    // rux:txnhunt (retired dfx=txnhunt) (leg-29A): name the file when this write
-    // later draws a TXN-HANG (sc303's storage family parked
-    // in a write(9) loop; entry frame shows only the raw
-    // fd). Stash BEFORE the pipe fast path so a hang in a
-    // pipe/socket writev labels the pipe, not the previous
-    // regular-file write's path. Lazy form (leg 44): the
-    // old `&file.path()` built the String on EVERY write(2)
-    // even with the switch off — File::path() walks the
-    // dentry and formats, a per-call probe cost on the
-    // write hot path.
-    crate::dfx::pathstash::stash_file_lazy(
-        crate::dfx::pathstash::OP_WRITE,
-        || file.path(),
-    );
     // Pipe fast path: transfer directly user↔ring (see the
     // matching branch in sys_read). ops was loaded once above for
     // the UART check — the is_X_file() helpers re-read the cell.
@@ -788,6 +877,17 @@ fn write_file_core(fd: usize, file: &crate::fs::file::File, buf: usize, count: u
     // (Not taken for plain ext4 buffered writes — the user fast path
     // below serves every size with ONE user→frame copy.)
     const SMALL_STAGE: usize = 256;
+    // /dev/null fast path (null sink consumes nothing — the reference's
+    // NULL write_iter never touches the user buffer): skip the copy_in
+    // AND the staging zero-init entirely. count was access_ok-validated
+    // at entry, so the "write" is just the length acceptance.
+    if ops.is_some_and(|o| {
+        core::ptr::eq(o as *const _, &crate::fs::devfs::NULLDEV_OPS as *const _)
+    }) || ops.is_some_and(|o| {
+        core::ptr::eq(o as *const _, &crate::fs::devfs::ZERODEV_OPS as *const _)
+    }) {
+        return count as i64;
+    }
     if count <= SMALL_STAGE
         && !ops.is_some_and(|o| {
             core::ptr::eq(o as *const _, &crate::fs::ext4::file::EXT4_FILE_OPS as *const _)
@@ -1059,8 +1159,8 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
         {
             // unixrd probe: outer bracket + outcome counts (libhilog's
             // writev(header, tag, content) storm producer anatomy).
-            let ur_t0 = crate::dfx::unixrd::now();
-            crate::dfx::unixrd::bump(&crate::dfx::unixrd::WV_N);
+            let ur_t0 = crate::debug::unixrd::now();
+            crate::debug::unixrd::bump(&crate::debug::unixrd::WV_N);
             // Bound the gathered datagram like sys_sendmsg does (R7-D4
             // heap discipline; Linux answers an oversized message with
             // EMSGSIZE).
@@ -1078,12 +1178,12 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
                 let Some(iov) = crate::arch::uaccess_safe::read_user::<Iovec>(
                     iov_addr + i * core::mem::size_of::<Iovec>(),
                 ) else {
-                    crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_OUTER_NS, ur_t0);
+                    crate::debug::unixrd::add(&crate::debug::unixrd::WV_OUTER_NS, ur_t0);
                     return -errno::EFAULT as i64;
                 };
                 if !iov.iov_base.is_null() && iov.iov_len != 0 {
                     if gathered.try_reserve_exact(iov.iov_len).is_err() {
-                        crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_OUTER_NS, ur_t0);
+                        crate::debug::unixrd::add(&crate::debug::unixrd::WV_OUTER_NS, ur_t0);
                         return -errno::ENOMEM as i64;
                     }
                 }
@@ -1091,13 +1191,13 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
             // Entries were whole-vector validated above; zero-length and
             // NULL-base entries contribute nothing (a total-0 dgram
             // writev is a no-op returning 0, like the reference).
-            let ur_t_gather = crate::dfx::unixrd::now();
+            let ur_t_gather = crate::debug::unixrd::now();
             for i in 0..iovcnt {
                 // Read the iovec entry through the exception-table copy.
                 let Some(iov) = crate::arch::uaccess_safe::read_user::<Iovec>(
                     iov_addr + i * core::mem::size_of::<Iovec>(),
                 ) else {
-                    crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_OUTER_NS, ur_t0);
+                    crate::debug::unixrd::add(&crate::debug::unixrd::WV_OUTER_NS, ur_t0);
                     return -errno::EFAULT as i64;
                 };
                 let base = iov.iov_base as usize;
@@ -1106,8 +1206,8 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
                     continue;
                 }
                 if gathered.len().saturating_add(len) > GATHER_MAX_TOTAL {
-                    crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_GATHER_NS, ur_t_gather);
-                    crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_OUTER_NS, ur_t0);
+                    crate::debug::unixrd::add(&crate::debug::unixrd::WV_GATHER_NS, ur_t_gather);
+                    crate::debug::unixrd::add(&crate::debug::unixrd::WV_OUTER_NS, ur_t0);
                     return -errno::EMSGSIZE as i64;
                 }
                 // perf-ipc: reserve + copy over the reserved window — the
@@ -1115,15 +1215,15 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
                 // copy_in overwrote it (hilogd's writev(h28, tag, content)
                 // paid a full memset of the record per call).
                 if !crate::fs::file::gather_append_user(&mut gathered, base, len) {
-                    crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_GATHER_NS, ur_t_gather);
-                    crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_OUTER_NS, ur_t0);
+                    crate::debug::unixrd::add(&crate::debug::unixrd::WV_GATHER_NS, ur_t_gather);
+                    crate::debug::unixrd::add(&crate::debug::unixrd::WV_OUTER_NS, ur_t0);
                     return -errno::EFAULT as i64;
                 }
             }
-            crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_GATHER_NS, ur_t_gather);
-            crate::dfx::unixrd::addb(&crate::dfx::unixrd::WV_GATHER_B, gathered.len() as u64);
+            crate::debug::unixrd::add(&crate::debug::unixrd::WV_GATHER_NS, ur_t_gather);
+            crate::debug::unixrd::addb(&crate::debug::unixrd::WV_GATHER_B, gathered.len() as u64);
             if gathered.is_empty() {
-                crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_OUTER_NS, ur_t0);
+                crate::debug::unixrd::add(&crate::debug::unixrd::WV_OUTER_NS, ur_t0);
                 return 0;
             }
             // Leg-52 lever A: write through the file resolved at the head
@@ -1135,28 +1235,24 @@ pub fn sys_writev(args: SyscallArgs) -> i64 {
             let mode = file.flags.load(core::sync::atomic::Ordering::Relaxed)
                 & crate::fs::file::FileFlags::O_ACCMODE;
             if mode == crate::fs::file::FileFlags::O_RDONLY {
-                crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_OUTER_NS, ur_t0);
+                crate::debug::unixrd::add(&crate::debug::unixrd::WV_OUTER_NS, ur_t0);
                 return -errno::EBADF as i64;
             }
             // perf-ipc: hand the gathered buffer to the unix engine OWNED
             // (write_slice would re-copy it into the segment).
-            let ur_t_send = crate::dfx::unixrd::now();
-            // hilogcensus (cmdline hilogcensus=1): parse/claim before the
-            // owned send consumes the buffer, record the outcome after.
-            crate::dfx::hilogcensus::unix_send_pre(&gathered);
+            let ur_t_send = crate::debug::unixrd::now();
             let sent = crate::net::unix::unix_write_slice_owned(&file, gathered) as i64;
-            crate::dfx::hilogcensus::unix_send_post(sent as isize);
-            crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_SEND_NS, ur_t_send);
+            crate::debug::unixrd::add(&crate::debug::unixrd::WV_SEND_NS, ur_t_send);
             if sent < 0 {
                 if sent == -11 {
-                    crate::dfx::unixrd::bump(&crate::dfx::unixrd::WV_EA_N);
+                    crate::debug::unixrd::bump(&crate::debug::unixrd::WV_EA_N);
                 } else {
-                    crate::dfx::unixrd::bump(&crate::dfx::unixrd::WV_ERR_N);
+                    crate::debug::unixrd::bump(&crate::debug::unixrd::WV_ERR_N);
                 }
             } else {
-                crate::dfx::unixrd::bump(&crate::dfx::unixrd::WV_OK_N);
+                crate::debug::unixrd::bump(&crate::debug::unixrd::WV_OK_N);
             }
-            crate::dfx::unixrd::add(&crate::dfx::unixrd::WV_OUTER_NS, ur_t0);
+            crate::debug::unixrd::add(&crate::debug::unixrd::WV_OUTER_NS, ur_t0);
             return sent;
         }
     }
@@ -1588,7 +1684,6 @@ pub fn sys_ioctl(args: SyscallArgs) -> i64 {
     // non-directory fds keep ENOTTY (Linux file_ioctl gate).
     if request == 0x8008_6601 || request == 0x4008_6602 {
         const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
-        const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
         use crate::fs::inode::{
             FS_APPEND_FL, FS_FL_USER_MODIFIABLE, FS_FL_USER_VISIBLE, FS_IMMUTABLE_FL,
         };

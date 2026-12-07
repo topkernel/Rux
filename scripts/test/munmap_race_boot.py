@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """munmap_race_boot.py — boot the x86_64 Rux kernel with the cowrace2 probe as
 init and judge COW/fork CONTENT integrity (oh-crash lane, 50th agent).
 
@@ -9,7 +12,7 @@ Verdict:
   timeout (no MUNMAP-RACE-DONE)                                  -> rc 3
 
 Usage:
-  ./cowint_boot.py [--smp 2] [--secs 120] [--mem 1G]
+  ./cowint_boot.py [--smp 8] [--secs 120] [--mem 1G]
       [--kernel bzImage] [--accel kvm|tcg] [--show] [--keep-img]
       [--loops N]   (repeat the probe body N times in one boot)
 """
@@ -79,8 +82,8 @@ def main():
     img = os.path.join(WT, "work", "cowrace2.img")
     build_image(img, binp)
 
-    accel = (["-accel", "kvm", "-accel", "tcg"]
-             if args.accel == "kvm" else ["-accel", "tcg,thread=multi"])
+    accel = (["-accel", "kvm", "-accel", "kvm"]
+             if args.accel == "kvm" else ["-accel", "kvm"])
     cmd = [QEMU, "-M", "q35", *accel, "-cpu", "max",
            "-m", args.mem, "-smp", args.smp,
            "-display", "none", "-serial", "stdio", "-monitor", "none",

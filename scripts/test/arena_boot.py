@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 # arena_boot.py — boot the x86_64 kernel with the FFRT-arena probe as
 # init and report the verdict (arena-mmap lane, TASK 110.7 item 2).
 #
@@ -39,7 +42,7 @@ def build_image(cfg):
 
 
 def qemu_cmd(args, img, serial):
-    accel = ("kvm" if args.accel == "kvm" else "tcg,thread=multi")
+    accel = ("kvm" if args.accel == "kvm" else "kvm")
     return ["qemu-system-x86_64",
             "-M", "q35", "-accel", accel, "-cpu", "max",
             "-m", "8G", "-smp", "8",
@@ -57,7 +60,7 @@ def main():
     ap.add_argument("--kernel",
                     default=os.path.join(
                         WT, "target/x86_64-unknown-none/debug/bzImage"))
-    ap.add_argument("--accel", default="kvm", choices=["kvm", "tcg"])
+    ap.add_argument("--accel", default="kvm", choices=["kvm", "kvm"])
     ap.add_argument("--timeout", type=int, default=150)
     ap.add_argument("--log", default=os.path.join(WT, "run",
                                                   "arena-rux-serial.log"))

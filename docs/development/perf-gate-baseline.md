@@ -81,7 +81,25 @@ main lands, do not cherry-pick rows.
 | metric | baseline | band |
 |---|---|---|
 | TERM-DESCHED census | 8 | 6–10 |
-| WAKE-REFUSED census | 32 | 28–36 |
+| WAKE-REFUSED census | 228 (2026-12-02 re-anchor; see below) | 128–328 |
+
+> **WAKE-REFUSED re-anchor (2026-12-02, cov-campaign gate runs)**: the
+> counter is boot-progress-coupled on the OH quiet boot. A/B across
+> the F4 park fixes landing the same morning: the pre-fix bzImage
+> parked OH init at its first ext4 create (the F4 race) — the boot
+> stalled early and the census read **3**; the post-fix bzImage ran
+> init through the full service storm (refusals on pids up to 884,
+> init deep in /data/service creation) and read **228**. Same anatomy
+> as the 2026-11-19 note: every row target state=0x0 linked=true
+> curr_on=false — a second wake racing a queued-but-unpicked task
+> (benign double-wake; the reference refuses those identically via
+> the state gate). Band 128–328 is deliberately wide: the counter
+> conflates boot progress with wake health until wakewatch splits
+> redundant from lost. Everything else in both runs was in band
+> (TERM-DESCHED 8 exact, panics 0, OOM 0, WAKE-STRANDED 3 organic,
+> no grid class). Known instrument gap (both runs): pa-boot emits no
+> tick dumps, so the gate's tick-rate row cannot rate on this shape —
+> the tick/rig reconciliation belongs to the perf lane.
 | WAKE-STRANDED | 23–31 organic, 1–2 s family (pa109dbg/pa112tok/pa113tok), max 32–107 s; seed-vehicle reads 0–65 organic, max 297 s (pa-116 series, 2026-11-04) with the same no-grid verdict | no 1001ms-grid class |
 | tick rate per CPU | 99.74–99.98 /s (pre-2026-11-01 semantics); 104–124+/s class on the current arc (hooks fire beyond jiffies — pa116 series reads 104–107/s) | ≥99.5 sustained (quiet window; one-CPU marginal misses under heavy foreign-QEMU load are the documented flake class) |
 | kernel panics / new OOM classes | 0 | 0 |
@@ -437,6 +455,57 @@ ms family) remains a TCG-class finding for its owning lane, but on KVM
 the whole p4 family sits at sub-millisecond — re-adjudicate the open
 regression against a KVM p4 anchor before spending more on it.
 Board log: run/116pb1-boot.log, serial work/pbench-116pb1-serial.log.
+
+## Release/LTO same-rig A/B: the consolidation-layout family win (perf-opt lane, 2026-11-27, main a6d1cdc2a vs archive f1900270e)
+
+PROFILE CLASS: both kernels are RELEASE+LTO — this board's rows are
+only comparable within that class; the debug-KVM Tier-2 anchor above
+is untouched and a cross-class comparison is meaningless (the standing
+rule).
+
+Rig: pbench_boot.py, q35 KVM -cpu max smp2 2G, serial discipline,
+ABAB interleaved (r1/r2) + one reversed-order main-first round (r3;
+base-side r3 excluded as a TSC-clock escape flake). Probe:
+pbench_fullshort (stock probe with the exec loop 1000→40; the stock
+loop wedges at child ~14 identically on BOTH kernels — pre-existing at
+f1900270e, WEDGE-NOTES.txt). Sources: 3 main boards (r1-r3, image
+results) + 2 base boards; deltas from board medians
+(perf-opt/run/ab/DELTA-FINAL.txt).
+
+Cross-round reproduced improvement rows (base med → main med):
+
+| row | base | main | delta |
+|-----|------|------|-------|
+| p5a_pipe | 0.276 µs | 0.180 µs | **−34.7%** (base r2 noise component noted) |
+| p5c_stream_write | 0.331 µs | 0.220 µs | **−33.5%** |
+| p5b_dgram_send | 0.266 µs | 0.210 µs | **−20.9%** |
+| p5c3_stream_wrecv | 0.290 µs | 0.230 µs | **−20.8%** |
+| p5e_stream_send | 0.276 µs | 0.220 µs | **−20.1%** |
+| p5c2_stream_send | 0.286 µs | 0.230 µs | **−19.4%** |
+| p6_unlink | 11.030 µs | 9.317 µs | **−15.5%** |
+| p5b_dgram_recv_peek | 0.536 µs | 0.471 µs | **−12.1%** |
+| p6_stat | 0.356 µs | 0.281 µs | **−21.1%** (half-noise component noted) |
+| p6_getdents | 33.888 µs | 32.150 µs | −5.1% (boundary value) |
+
+Attribution: base..main carries ONLY consolidation commits in
+process/ipc/net/sched/sync/timer/mm/fs — the family win is the
+code-move second order (layout/inline), no single wrapper to name.
+Disassembly proof: base carried 11 surviving non-inlined
+PtTable::from_phys wrapper call sites on the page-fault path; main
+inlines them to ZERO, and no surviving wrapper call sites remain on
+the syscall-entry chain (trap→dispatch→table_lookup) or the per-CPU
+GS family (CpuLocal::with edges inlined by LTO).
+
+Cost side (recorded, rows NOT re-banked): p6_write_fsync +13.6% is a
+REPRODUCED regression that follows the kernel across the reversed
+round (med +6..14%, min parity 5223/5176 → 5421/5138/5756) — min
+parity says wait-latency distribution shift, NOT wrapper-call cost
+(disassembly: zero surviving consolidation-wrapper call sites on the
+commit/flush path); the debug-class Tier-2 anchor's p6_write_fsync row
+keeps its banked value until the hunt lands. p2_ctxsw +2.0% is below
+threshold, recorded flat. Cross-checks: the mm lane's claimed p3b_cow
++12.9% is REFUTED on this same rig (0.0% delta); no sync-path row
+regressed.
 
 ## Tier-1 volume re-bank on the tok-r4fix vehicle + vehicle protection (2026-11-14, gate-infra lane, main@f5416e8a4)
 

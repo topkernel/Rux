@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """parse-capture.py — extract the Geekbench result JSON from the capture
 server log and print the score table (overall + per-workload, grouped by
 category, single-core and multi-core).

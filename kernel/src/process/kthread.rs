@@ -7,6 +7,7 @@
 //! Provides `kernel_thread()` and simplified `kthread` API for creating
 //! kernel-mode threads. Used by ksoftirqd and other kernel services.
 
+#![forbid(unsafe_code)]
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use crate::sync::spinlock::Spinlock;
@@ -22,8 +23,6 @@ use crate::sched;
 struct KthreadInfo {
     /// Whether kthread_stop() has been called
     should_stop: AtomicBool,
-    /// Return value from the thread function
-    result: AtomicI32,
     /// Thread name (shown as "Name:"/comm in /proc like Linux kthreads)
     name: &'static str,
 }
@@ -54,17 +53,28 @@ static KTHREAD_MAP: Spinlock<BTreeMap<u32, KthreadInfo>> = Spinlock::new(BTreeMa
 /// Reference to the new Task, or None on failure.
 ///
 /// # Safety
-/// Must be called from process context (after scheduler init).
+/// Must be called from process context (after scheduler init). Checked
+/// through the reference's might_sleep discipline (a nonzero preempt
+/// count splats `MIGHT-SLEEP-ATOMIC site=kthread_create`).
 pub fn kernel_thread_create(
     fn_ptr: extern "C" fn(*mut core::ffi::c_void) -> i32,
     arg: *mut core::ffi::c_void,
     name: &'static str,
 ) -> Option<&'static mut Task> {
+    // The reference's kthread_create is process-context only (GFP_KERNEL
+    // allocations and wait_for_completion under might_sleep; only
+    // kthreadd ever runs the creation). Rux builds the task inline, on the
+    // CALLER's stack, so the same rule is enforced the same way: a
+    // nonzero preempt count here is the atomic-context spawn the
+    // reference forbids. 2026-12-02: a lazy censusd spawn from the
+    // periodic task dump, reached in idle context, built the task on an
+    // idle stack (the idle-jump family).
+    crate::interrupt::preempt::might_sleep_check("kthread_create");
     // 1. Allocate a task slot (includes kernel stack allocation)
     let task_ptr = sched::alloc_task_slot()?;
-    // SAFETY: alloc_task_slot returns a valid, properly aligned pointer to a
-    // zeroed Task struct with an associated kernel stack.
-    let task = unsafe { &mut *task_ptr };
+    // alloc_task_slot returns a valid, properly aligned slot with an
+    // associated kernel stack (INV-PROC-BORROW-1's pre-enqueue arm).
+    let task = crate::process::edges::borrow_task_mut(task_ptr);
 
     // 2. Mark as kernel thread
     task.set_ti_flag(task::task_flags::TaskFlags::PF_KTHREAD.bits());
@@ -91,20 +101,16 @@ pub fn kernel_thread_create(
     // an otherwise identical binary with this length patched
     // 0x6e40 -> 0xa8 went 6/6 corrupt to 6/6 clean). Cast to *mut u8 so
     // the count reads as bytes.
-    unsafe {
-        core::ptr::write_bytes(
-            pt_regs_ptr as *mut u8, 0u8,
-            core::mem::size_of::<crate::arch::pt_regs::PtRegs>(),
-        );
-    }
+    crate::process::edges::zero_bytes(
+        pt_regs_ptr as *mut u8,
+        core::mem::size_of::<crate::arch::pt_regs::PtRegs>(),
+    );
 
     // 4b. Mark the frame supervisor-mode so the return path stays in
     //     kernel mode (kernel threads never enter user mode)
-    // SAFETY: pt_regs_ptr was just zeroed above and points to valid memory
-    // on the kernel stack.
-    unsafe {
-        (*pt_regs_ptr).mark_kernel_frame();
-    }
+    // pt_regs_ptr was just zeroed above and points to valid memory on
+    // the kernel stack (INV-PROC-FRAME-1's write arm).
+    crate::process::edges::frame_mut(pt_regs_ptr).mark_kernel_frame();
 
     // 5. Set up thread context for ret_from_fork_kernel_asm
     //    - thread.ra = entry point
@@ -186,7 +192,6 @@ pub fn kernel_thread_create(
         let mut map = KTHREAD_MAP.lock();
         map.insert(pid, KthreadInfo {
             should_stop: AtomicBool::new(false),
-            result: AtomicI32::new(0),
             name: name,
         });
     }
@@ -194,7 +199,7 @@ pub fn kernel_thread_create(
     // SAFETY: task_ptr still points to the valid Task allocated above;
     // the task is NOT enqueued — callers finish setup (e.g. bind), then
     // make it runnable via kthread_enqueue.
-    Some(unsafe { &mut *task_ptr })
+    Some(crate::process::edges::borrow_task_mut(task_ptr))
 }
 
 /// Enqueue a kthread created by [`kernel_thread_create`].
@@ -218,12 +223,12 @@ pub fn kthread_enqueue(task: &'static mut Task) -> Option<&'static mut Task> {
             let mut map = KTHREAD_MAP.lock();
             map.remove(&pid);
         }
-        // SAFETY: task_ptr was returned by alloc_task_slot and never
-        // enqueued; unwind mirrors the fork.rs failure paths (hash first,
-        // then the stack — R7-B3/R33-pre discipline).
-        unsafe {
+        // task_ptr was returned by alloc_task_slot and never enqueued;
+        // unwind mirrors the fork.rs failure paths (hash first, then the
+        // stack — R7-B3/R33-pre discipline).
+        {
             crate::process::pid_hash::pid_hash_remove(pid);
-            (*task_ptr).free_kernel_stack();
+            crate::process::edges::borrow_task_mut(task_ptr).free_kernel_stack();
             crate::process::pid::free_pid(pid);
             crate::sched::free_task_slot(task_ptr);
         }
@@ -231,7 +236,7 @@ pub fn kthread_enqueue(task: &'static mut Task) -> Option<&'static mut Task> {
     }
     // SAFETY: task_ptr still points to the valid Task; the enqueue consumed
     // the mutable borrow but the allocation persists.
-    Some(unsafe { &mut *task_ptr })
+    Some(crate::process::edges::borrow_task_mut(task_ptr))
 }
 
 /// Create a kernel thread and enqueue it (the historical single-call form).

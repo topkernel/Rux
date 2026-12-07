@@ -4,6 +4,7 @@
 //!
 //! UDP Protocol
 
+#![forbid(unsafe_code)]
 use crate::net::buffer::SkBuff;
 use crate::net::ipv4::{route, checksum};
 use crate::config::UDP_SOCKET_TABLE_SIZE;
@@ -38,10 +39,9 @@ impl UdpHdr {
             return None;
         }
 
-        // SAFETY: data has at least UDP_HLEN bytes and is aligned to UdpHdr layout.
-        unsafe {
-            Some(&*(data.as_ptr() as *const UdpHdr))
-        }
+        // INH-BUF-3 — data has at least UDP_HLEN bytes and is aligned
+        // to UdpHdr layout (audited raw-ref edge).
+        Some(crate::net::edges::raw_ref(data.as_ptr() as *const UdpHdr))
     }
 
     /// Get source port
@@ -73,6 +73,11 @@ pub struct UdpPacket {
     pub src_port: u16,
     /// P1 IPv6: source address for v6 datagrams (unspecified for v4)
     pub src_addr6: crate::net::ipv6::Ipv6Addr,
+    /// Destination address of the datagram (host order, v4 only) — the
+    /// IP_PKTINFO cmsg's ipi_addr (0 for v6 datagrams: no v4 cmsg applies)
+    pub dst_addr: u32,
+    /// TTL of the received IPv4 header — the IP_RECVTTL cmsg's value
+    pub ttl: u8,
 }
 
 /// UDP Socket structure
@@ -113,6 +118,12 @@ pub struct UdpSocket {
     pub recv_buffer: alloc::collections::VecDeque<UdpPacket>,
     /// R24 (MED-9): queued payload bytes — pairs with UDP_RCVBUF_BUDGET.
     pub recv_bytes: usize,
+    /// Destination address and TTL of the datagram the LAST receive
+    /// (recvfrom/recvmsg, peek included) delivered — recvmsg reads them
+    /// after the receive to build the IP_PKTINFO / IP_RECVTTL cmsgs the
+    /// socket asked for. Host order; 0/0 for a v6 datagram.
+    pub last_rx_dst: u32,
+    pub last_rx_ttl: u8,
 }
 
 impl UdpSocket {
@@ -136,6 +147,8 @@ impl UdpSocket {
             memberships: alloc::vec::Vec::new(),
             recv_buffer: alloc::collections::VecDeque::new(),
             recv_bytes: 0,
+            last_rx_dst: 0,
+            last_rx_ttl: 0,
         }
     }
 
@@ -311,18 +324,20 @@ pub fn udp_socket_free(fd: i32) {
 /// # Returns
 /// Socket reference
 pub fn udp_socket_get(fd: i32) -> Option<&'static mut UdpSocket> {
-    // SAFETY: UDP_SOCKET_TABLE is a global; caller ensures no concurrent access.
-    unsafe {
-        UDP_SOCKET_TABLE.get_mut(fd as usize)
-    }
+    // INV-NET-STATIC-1 — UDP_SOCKET_TABLE is a global; caller ensures
+    // no concurrent access (audited table edge).
+    crate::net::edges::static_table_mut(core::ptr::addr_of_mut!(UDP_SOCKET_TABLE))
+        .get_mut(fd as usize)
 }
 
 /// Read-only view of the UDP protocol-table slot (the same liveness
 /// contract as udp_socket_get: global table, caller-serialized).
 pub fn udp_socket_read(fd: i32) -> Option<&'static UdpSocket> {
-    // SAFETY: read-only access to the global table; caller ensures no
-    // concurrent mutation (same contract as udp_socket_get).
-    unsafe { UDP_SOCKET_TABLE.get(fd as usize) }
+    // INV-NET-STATIC-1 — read-only access to the global table; caller
+    // ensures no concurrent mutation (same contract as udp_socket_get;
+    // audited table edge).
+    crate::net::edges::static_table_ref(core::ptr::addr_of!(UDP_SOCKET_TABLE))
+        .get(fd as usize)
 }
 
 /// Whole-table views for the scans (bind-conflict walk, udp_rcv
@@ -330,14 +345,16 @@ pub fn udp_socket_read(fd: i32) -> Option<&'static UdpSocket> {
 /// table writers (UDP_TABLE_LOCK or the softirq/syscall discipline the
 /// scan sites already document).
 pub fn udp_table_mut() -> &'static mut UdpSocketTable {
-    // SAFETY: no re-entrancy inside (pure reference formation); the
-    // caller holds the documented serialization.
-    unsafe { &mut UDP_SOCKET_TABLE }
+    // INV-NET-STATIC-1 — no re-entrancy inside (pure reference
+    // formation); the caller holds the documented serialization
+    // (audited table edge).
+    crate::net::edges::static_table_mut(core::ptr::addr_of_mut!(UDP_SOCKET_TABLE))
 }
 
 pub fn udp_table_ref() -> &'static UdpSocketTable {
-    // SAFETY: read-only view; caller-serialized against mutation.
-    unsafe { &UDP_SOCKET_TABLE }
+    // INV-NET-STATIC-1 — read-only view; caller-serialized against
+    // mutation (audited table edge).
+    crate::net::edges::static_table_ref(core::ptr::addr_of!(UDP_SOCKET_TABLE))
 }
 
 /// Bind socket to local address and port
@@ -809,6 +826,7 @@ pub fn udp_recvfrom_ext(
     // (reference udp_recvmsg MSG_PEEK — even a truncated peek leaves the
     // datagram queued). The v6 source address reporting mirrors the
     // consuming arm through the same head borrow.
+    let is_v6 = socket.is_v6;
     let dequeued;
     let head = if peek {
         socket.peek_packet()
@@ -816,20 +834,29 @@ pub fn udp_recvfrom_ext(
         dequeued = socket.dequeue_packet();
         dequeued.as_ref()
     };
-    match head {
-        Some(packet) => {
-            let copy_len = packet.data.len().min(buf.len());
-            buf[..copy_len].copy_from_slice(&packet.data[..copy_len]);
-            // v6 sockets report the datagram's v6 source; a v4 datagram
-            // (cannot normally match a v6 slot) falls back to its u32.
-            let src = if socket.is_v6
-                && packet.src_addr6 != crate::net::ipv6::IPV6_ADDR_UNSPECIFIED
-            {
-                crate::net::ipv6::IpAddr::V6(packet.src_addr6)
-            } else {
-                crate::net::ipv6::IpAddr::V4(packet.src_addr)
-            };
-            Ok((copy_len as isize, src, packet.src_port))
+    // Copy out under the head borrow; the slot is written after it ends.
+    let taken = head.map(|packet| {
+        let copy_len = packet.data.len().min(buf.len());
+        buf[..copy_len].copy_from_slice(&packet.data[..copy_len]);
+        // v6 sockets report the datagram's v6 source; a v4 datagram
+        // (cannot normally match a v6 slot) falls back to its u32.
+        let src = if is_v6
+            && packet.src_addr6 != crate::net::ipv6::IPV6_ADDR_UNSPECIFIED
+        {
+            crate::net::ipv6::IpAddr::V6(packet.src_addr6)
+        } else {
+            crate::net::ipv6::IpAddr::V4(packet.src_addr)
+        };
+        (copy_len, src, packet.src_port, packet.dst_addr, packet.ttl)
+    });
+    match taken {
+        Some((copy_len, src, src_port, dst_addr, ttl)) => {
+            // Keep the delivery's destination address and TTL for the
+            // recvmsg cmsg pass (IP_PKTINFO / IP_RECVTTL) that follows
+            // this receive.
+            socket.last_rx_dst = dst_addr;
+            socket.last_rx_ttl = ttl;
+            Ok((copy_len as isize, src, src_port))
         }
         None => {
             if socket.pending_error != 0 {
@@ -839,6 +866,16 @@ pub fn udp_recvfrom_ext(
             }
         }
     }
+}
+
+/// Destination address (host order) and TTL of the datagram the last
+/// receive on `fd` delivered — the values recvmsg reports through the
+/// IP_PKTINFO / IP_RECVTTL cmsgs. None for a descriptor with no UDP slot.
+pub fn udp_last_rx_meta(fd: i32) -> Option<(u32, u8)> {
+    let _g = UDP_TABLE_LOCK.lock_irqsave();
+    // SAFETY: UDP_SOCKET_TABLE is a global accessed under UDP_TABLE_LOCK.
+    let socket = udp_socket_get(fd)?;
+    Some((socket.last_rx_dst, socket.last_rx_ttl))
 }
 
 /// Receive and process an IPv6 UDP packet (called from ipv6_rcv with the
@@ -900,6 +937,8 @@ pub fn udp_rcv6(
                             src_addr: 0,
                             src_port: src_port,
                             src_addr6: *src6,
+                            dst_addr: 0,
+                            ttl: 0,
                         };
                         let queued = socket.enqueue_packet(packet);
                         trace_fd = if queued { i as i32 } else { -2 };
@@ -1436,10 +1475,12 @@ pub fn udp_csum_accepts(computed: u16, stated: u16) -> bool {
 /// - `skb`: SkBuff (containing UDP packet)
 /// - `src_ip`: Source IP address (host order)
 /// - `dest_ip`: Destination IP address (host order)
+/// - `ttl`: TTL of the received IPv4 header (kept with the datagram for
+///   the IP_RECVTTL cmsg)
 ///
 /// # Returns
 /// Ok(()) on success, Err(()) on failure
-pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32) -> Result<(), ()> {
+pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32, ttl: u8) -> Result<(), ()> {
     // Parse UDP header
     let udp_hdr = match udp_parse_packet(skb) {
         Some(h) => h,
@@ -1494,12 +1535,11 @@ pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32) -> Result<(), ()> {
     // Get UDP data (after header)
     let data_len = (udp_hdr.len() as usize).saturating_sub(UDP_HLEN);
     let data = if data_len > 0 {
-        // SAFETY: skb.data + UDP_HLEN is within the skb's valid data range
-        // since udp_parse_packet validated the length.
-        unsafe {
-            let data_ptr = skb.data.add(UDP_HLEN);
-            core::slice::from_raw_parts(data_ptr, data_len)
-        }
+        // INV-NET-PTRARITH-1 — skb.data + UDP_HLEN is within the skb's
+        // valid data range since udp_parse_packet validated the length
+        // (audited pointer-arithmetic + slice edges).
+        let data_ptr = crate::net::edges::ptr_advance(skb.data, UDP_HLEN);
+        crate::net::edges::slice_view(data_ptr, data_len)
     } else {
         &[]
     };
@@ -1554,6 +1594,8 @@ pub fn udp_rcv(skb: &SkBuff, src_ip: u32, dest_ip: u32) -> Result<(), ()> {
                             src_addr: src_ip,
                             src_port: src_port,
                             src_addr6: crate::net::ipv6::IPV6_ADDR_UNSPECIFIED,
+                            dst_addr: dest_ip,
+                            ttl,
                         };
                         let queued = socket.enqueue_packet(packet);
                         trace_fd = if queued { i as i32 } else { -2 };

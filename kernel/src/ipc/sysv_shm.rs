@@ -1,7 +1,12 @@
+//! MIT License
+//!
+//! Copyright (c) 2026 Fei Wang
+//!
 //! System V Shared Memory
 //!
 //! Implements shmget, shmctl, shmat, shmdt following the Linux kernel design.
 
+#![forbid(unsafe_code)]
 use crate::arch::uaccess::{access_ok, clear_user, copy_to_user, put_user};
 use crate::arch::mm::map_user_page;
 use crate::arch::mm::memory_layout::{VirtAddr as MmVirtAddr, PhysAddr as MmPhysAddr};
@@ -24,7 +29,10 @@ const _: () = assert!(core::mem::offset_of!(IpcPermUapi, mode) == 20);
 
 /// struct shmid64_ds — returned by IPC_STAT, IPC_SET
 /// Must match asm-generic/shmbuf.h for RV64. Total: 112 bytes.
+/// All-POD u64/i64/u32 fields (uapi wire shape) — Copy for the typed
+/// uaccess capsule.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ShmidDsUapi {
     pub shm_perm: IpcPermUapi,
     pub shm_segsz: u64,
@@ -88,8 +96,9 @@ impl Drop for ShmPages {
             let freed_by_us = if page.is_null() {
                 true
             } else {
-                // SAFETY: descriptor exists for this in-RAM page.
-                unsafe { (*page).put_page() == 0 }
+                // descriptor exists for this in-RAM page (audited
+                // raw-ref edge performs the access).
+                crate::ipc::edges::raw_ref(page).put_page() == 0
             };
             if freed_by_us {
                 free_pages(*p, 0);
@@ -427,15 +436,10 @@ pub fn sys_shmctl(args: [u64; 6]) -> i64 {
                     ds.shm_nattch = entry.inner.nattch.load(Ordering::Relaxed) as u64;
                 }
             }
-            // SAFETY: buf_ptr was null-checked and access_ok-validated for size_of::<ShmidDsUapi>() above;
-            // ds is a stack-local copy of the shared memory segment metadata.
-            unsafe {
-                copy_to_user(
-                    buf_ptr as *mut u8,
-                    &ds as *const ShmidDsUapi as *const u8,
-                    core::mem::size_of::<ShmidDsUapi>(),
-                );
-            }
+            // Typed copy through the safe uaccess capsule (the user
+            // side was access_ok-validated above; the kernel side is
+            // proven by &ds).
+            let _ = crate::arch::uaccess_safe::copy_out_t(buf_ptr as usize, &ds);
             0
         }
         IPC_SET => {
@@ -480,16 +484,7 @@ pub fn sys_shmctl(args: [u64; 6]) -> i64 {
                 __unused4: 0,
                 __unused5: 0,
             };
-            // SAFETY: buf_ptr was access_ok-validated above; ds is a
-            // stack-local repr(C) struct of exactly that size.
-            if unsafe {
-                crate::arch::uaccess::copy_from_user(
-                    &mut ds as *mut ShmidDsUapi as *mut u8,
-                    buf_ptr,
-                    core::mem::size_of::<ShmidDsUapi>(),
-                )
-            } != 0
-            {
+            if crate::arch::uaccess_safe::copy_in_t(&mut ds, buf_ptr as usize) != 0 {
                 return -(errno::EFAULT as i64);
             }
             let mut slots = SHM_IDS.slots.lock();
@@ -510,14 +505,14 @@ pub fn sys_shmctl(args: [u64; 6]) -> i64 {
             }
             // SAFETY: buf_ptr was null-checked and access_ok-validated for 48 bytes above;
             // clear_user/put_user are the exception-table copy paths (SUM=0 safe).
-            unsafe { clear_user(buf_ptr, 48) };
+            let _ = crate::arch::uaccess_safe::clear_user(buf_ptr as usize, 48);
             // Live limits — the same values /proc/sys/kernel/{shmmax,
             // shmmni,shmall} reports (shmctl03 asserts the equality).
-            let _ = unsafe { put_user(buf_ptr as *mut u64, shm_ctlmax()) };
-            let _ = unsafe { put_user(buf_ptr.add(8) as *mut u64, 1u64) };
-            let _ = unsafe { put_user(buf_ptr.add(16) as *mut u64, shm_ctlni()) };
-            let _ = unsafe { put_user(buf_ptr.add(24) as *mut u64, 4096u64) };
-    let _ = unsafe { put_user(buf_ptr.add(32) as *mut u64, shm_ctlall()) };
+            let _ = crate::arch::uaccess_safe::write_user(buf_ptr as usize, shm_ctlmax() as u64);
+            let _ = crate::arch::uaccess_safe::write_user(buf_ptr as usize + 8, 1u64);
+            let _ = crate::arch::uaccess_safe::write_user(buf_ptr as usize + 16, shm_ctlni() as u64);
+            let _ = crate::arch::uaccess_safe::write_user(buf_ptr as usize + 24, 4096u64);
+    let _ = crate::arch::uaccess_safe::write_user(buf_ptr as usize + 32, shm_ctlall() as u64);
     // Return: highest used slot index (reference shmctl_ipc_info returns
     // ipc_get_maxidx, clamped to >= 0 when the table is empty). The old
     // count() return could undershoot maxidx after an RMID left holes,
@@ -610,15 +605,10 @@ pub fn sys_shmctl(args: [u64; 6]) -> i64 {
                     return -(errno::EINVAL as i64);
                 }
             }
-            // SAFETY: buf_ptr was null-checked and access_ok-validated for size_of::<ShmidDsUapi>() above;
-            // ds is a stack-local copy of the shared memory segment metadata.
-            unsafe {
-                copy_to_user(
-                    buf_ptr as *mut u8,
-                    &ds as *const ShmidDsUapi as *const u8,
-                    core::mem::size_of::<ShmidDsUapi>(),
-                );
-            }
+            // Typed copy through the safe uaccess capsule (the user
+            // side was access_ok-validated above; the kernel side is
+            // proven by &ds).
+            let _ = crate::arch::uaccess_safe::copy_out_t(buf_ptr as usize, &ds);
             result_id as i64
         }
         14 => {
@@ -630,9 +620,9 @@ pub fn sys_shmctl(args: [u64; 6]) -> i64 {
             }
             // SAFETY: buf_ptr was null-checked and access_ok-validated for 64 bytes above;
             // clear_user/put_user are the exception-table copy paths (SUM=0 safe).
-            unsafe { clear_user(buf_ptr, 64) };
+            let _ = crate::arch::uaccess_safe::clear_user(buf_ptr as usize, 64);
             // used_ids (offset 0)
-            let _ = unsafe { put_user(buf_ptr as *mut u64, SHM_IDS.count() as u64) };
+            let _ = crate::arch::uaccess_safe::write_user(buf_ptr as usize, SHM_IDS.count() as u64);
             // shm_tot (offset 8) — total shared memory pages
             let mut total_pages: u64 = 0;
             {
@@ -646,7 +636,7 @@ pub fn sys_shmctl(args: [u64; 6]) -> i64 {
                     }
                 }
             }
-            let _ = unsafe { put_user(buf_ptr.add(8) as *mut u64, total_pages) };
+            let _ = crate::arch::uaccess_safe::write_user(buf_ptr as usize + 8, total_pages);
             // shm_rss (offset 16), shm_swp (offset 24) — no swap support, 0
             // swap_attempts (offset 32), swap_successes (offset 40) — 0
             // shm_tot is already written; remaining fields stay 0
@@ -700,15 +690,8 @@ pub fn sys_shmctl(args: [u64; 6]) -> i64 {
                 }
             }
             // SAFETY: buf_ptr was null-checked and access_ok-validated for
-            // size_of::<ShmidDsUapi>() above; ds is a stack-local copy of the
-            // segment metadata.
-            unsafe {
-                copy_to_user(
-                    buf_ptr as *mut u8,
-                    &ds as *const ShmidDsUapi as *const u8,
-                    core::mem::size_of::<ShmidDsUapi>(),
-                );
-            }
+            // Typed copy through the safe uaccess capsule.
+            let _ = crate::arch::uaccess_safe::copy_out_t(buf_ptr as usize, &ds);
             result_id as i64
         }
         _ => -(errno::EINVAL as i64),
@@ -1050,33 +1033,16 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
             }
             return -(errno::ENOMEM as i64);
         }
-        // SAFETY: attach_addr + i*PAGE_SIZE is page-aligned and within the
-        // newly allocated VMA range; phys is a valid page from get_zeroed_page;
-        // root_ppn is the current process's page table root.
-        unsafe {
-            // R7-A5: map+refcount under the PTE lock (same discipline as
-            // the demand-fault paths).
-            crate::arch::mm::mm_ops::MM_CTX.store(1, core::sync::atomic::Ordering::Relaxed);
-        #[cfg(feature = "x86_64")]
-        let _pte_guard = crate::arch::mm::mm_ops::PTE_MODIFY_LOCK.lock();
-        #[cfg(not(feature = "x86_64"))]
-        let _pte_guard = crate::arch::mm::mm_ops::PTE_MODIFY_LOCK.lock_irqsave();
-            map_user_page(
-                root_ppn,
-                MmVirtAddr::new((attach_addr + i * PAGE_SIZE) as u64),
-                MmPhysAddr::new(phys as u64),
-                pte_flags,
-            );
-            // The new PTE references the segment page: take a
-            // per-attachment reference so shmdt/exit's put_page cannot free
-            // a page the segment still owns (review 2R.6). Segments free
-            // their pages only when every attachment is gone.
-            let page = crate::mm::pfn_to_page_mut(crate::mm::phys_to_pfn(phys));
-            if !page.is_null() {
-                (*page).get_page();
-            }
-            drop(_pte_guard);
-        }
+        // INV-SHM-ATTACH-1 — attach_addr + i*PAGE_SIZE is page-aligned
+        // and within the newly allocated VMA range; phys is a valid page
+        // from get_zeroed_page; root_ppn is the current process's page
+        // table root (audited edge performs lock+map+refcount).
+        crate::ipc::edges::shm_map_page_take_ref(
+            root_ppn,
+            (attach_addr + i * PAGE_SIZE) as u64,
+            phys as u64,
+            pte_flags,
+        );
     }
 
     // Flush TLB after modifying page table entries for the mapping.

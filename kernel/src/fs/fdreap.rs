@@ -1,3 +1,7 @@
+//! MIT License
+//!
+//! Copyright (c) 2026 Fei Wang
+//!
 //! Post-grace reclamation of fd-table slot occupants — the deferred
 //! `file_free_rcu` shape for the lock-free slot array.
 //!
@@ -48,6 +52,7 @@
 //! drop (in the closer's context for the common case, i.e. before
 //! close(2) returns), memory after an asynchronous grace.
 
+#![forbid(unsafe_code)]
 use crate::fs::file::File;
 use alloc::sync::Arc;
 use alloc::sync::Weak;

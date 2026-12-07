@@ -43,13 +43,20 @@
 //! - COW/PCACHE (mm_ops::cow_flags) = 1<<61 / 1<<62
 //! - NX = UXN (1<<54) — clear-mask users in generic code clear execute-never
 
+
+// The unsafe floor for this file lives in kernel/src/arch/unsafe.rs
+// (named INV-contracted operations); this file is compiler-enforced safe.
+#![forbid(unsafe_code)]
+
+use super::unsafe_edges::PtTable;
+
 use super::memory_layout::{PAGE_SIZE, PAGE_OFFSET_MASK};
 
 // ==================== Page Table Entry ====================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct PageTableEntry(u64);
+pub struct PageTableEntry(pub(crate) u64);
 
 impl PageTableEntry {
     // ---- hardware bits ----
@@ -428,7 +435,7 @@ impl Default for PageTableEntry {
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
 pub struct PageTable {
-    entries: [PageTableEntry; 512],
+    pub(crate) entries: [PageTableEntry; 512],
 }
 
 impl PageTable {
@@ -533,22 +540,58 @@ impl Satp {
         self.mode() == Self::MODE_LONG
     }
 }
-
 /// Get the current composed "satp" (TTBR0_EL1 root + ASID). The ASID is
-/// read from TTBR0_EL1[63:48] (the TCR_EL1.A1=0 tag source), the root
-/// from TTBR0_EL1[47:1] — not CONTEXTIDR_EL1, which is a trace/debug
-/// register and does not drive TLB tags.
+///
+/// Collected into `arch::arch_floor` (INV-ARCH-PAGETABLE-1): the unsafe floor moved there
+/// verbatim; this safe wrapper keeps the original call path.
 pub fn get_satp() -> Satp {
-    let ttbr0: u64;
-    // SAFETY: reading TTBR0_EL1 is a pure system-register read, always
-    // accessible at EL1.
-    unsafe {
-        core::arch::asm!(
-            "mrs {t}, ttbr0_el1",
-            t = out(reg) ttbr0,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    let asid = ((ttbr0 >> 48) & 0xFFFF) as u16;
-    Satp::long((ttbr0 & 0x0000_FFFF_FFFF_F000) >> 12, asid)
+    crate::arch::arch_floor::aarch64::mm::pagetable::get_satp()
+}
+
+// Repatriated from the arch unsafe floor (unsafe-home2): the safe accessors
+// of the PtTable edge type (INV-AA-PT-* carried; bodies verbatim). The
+// struct and the audited raw accessors (from_phys/get_raw/set) stay in
+// the floor; `ptr` is pub(crate) for this split-impl half.
+impl PtTable {
+
+            /// Handle for a frame the caller knows is a LIVE table by structure
+            /// (freshly allocated, or the PTE-locked walk targets of the
+            /// fork/COW paths, whose exclusion argument the callers own).
+            #[inline]
+            pub fn from_phys_live(phys: u64) -> Option<PtTable> {
+                Self::from_phys(phys)
+            }
+
+
+            #[inline]
+            pub fn as_phys_base(&self) -> u64 {
+                self.ptr as u64
+            }
+
+
+            /// Typed entry read (see [`Self::get_raw`]).
+            #[inline]
+            pub fn get(&self, idx: usize) -> PageTableEntry {
+                PageTableEntry::from_bits(self.get_raw(idx))
+            }
+
+
+            /// True when every entry is raw-zero (the emptied-table scans).
+            pub fn all_zero(&self) -> bool {
+                for i in 0..512 {
+                    if self.get_raw(i) != 0 {
+                        return false;
+                    }
+                }
+                true
+            }
+
+
+            /// Clear every entry (fresh-table discipline; the caller owns the
+            /// frame exclusively).
+            pub fn zero_entries(&self) {
+                for i in 0..512 {
+                    self.set(i, PageTableEntry::new());
+                }
+            }
 }

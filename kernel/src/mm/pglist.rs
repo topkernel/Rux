@@ -6,6 +6,12 @@
 //!
 //! This module implements the pglist_data structure which represents
 //! a NUMA node's memory. On UMA systems, there is a single node.
+//!
+//! Mainline consolidation (2026-11-27): zero unsafe keywords — the raw
+//! NODE_DATA slot reads are the audited edge's INV-MM-12 arms
+//! (crate::mm::edges::pglist_node_data / pglist_node_data_mut).
+
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 
@@ -62,8 +68,6 @@ pub struct PglistData {
     /// Node present pages (excluding holes)
     node_present_pages: AtomicUsize,
 
-    /// Total reserved pages
-    total_reserved_pages: AtomicUsize,
 
     /// Initialized flag
     initialized: AtomicBool,
@@ -95,7 +99,6 @@ impl PglistData {
             node_start_pfn: AtomicUsize::new(0),
             node_spanned_pages: AtomicUsize::new(0),
             node_present_pages: AtomicUsize::new(0),
-            total_reserved_pages: AtomicUsize::new(0),
             initialized: AtomicBool::new(false),
             lru_heads: {
                 const INIT: AtomicUsize = AtomicUsize::new(0);
@@ -234,46 +237,36 @@ pub struct NodeStats {
 
 /// Global node array (static storage)
 /// For UMA systems, we only have node 0
-static mut NODE_DATA: [Option<PglistData>; MAX_NUMNODES] = [None];
+pub(super) static mut NODE_DATA: [Option<PglistData>; MAX_NUMNODES] = [None];
+
 
 /// Node count
 static NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Initialize node data
 ///
-/// # Safety
-/// Must be called only during early boot, before other CPUs are online
-pub unsafe fn init_node_data() {
-    // SAFETY: called only during early boot (single-threaded), before any other
-    // access to NODE_DATA.
-    NODE_DATA[0] = Some(PglistData::new(0));
+/// Early boot only, before other CPUs are online (INV-MM-12 init arm
+/// via the edge).
+pub fn init_node_data() {
+    super::edges::node_data_init();
     NODE_COUNT.store(1, Ordering::Release);
 }
 
 /// Get node by ID
 ///
-/// # Safety
-/// Returns reference to static data
+/// INV-MM-12 read arm via the audited edge (`crate::mm::edges::
+/// pglist_node_data`): NODE_DATA is initialized by `init_node_data()`
+/// before any call here.
 pub fn node_data(node_id: usize) -> Option<&'static PglistData> {
-    if node_id >= MAX_NUMNODES {
-        return None;
-    }
-    // SAFETY: node_id is bounds-checked above; NODE_DATA is initialized by
-    // init_node_data() before any call here.
-    unsafe { NODE_DATA[node_id].as_ref() }
+    super::edges::pglist_node_data(node_id)
 }
 
 /// Get mutable node by ID
 ///
-/// # Safety
-/// Must be called during initialization only
+/// INV-MM-12 mut arm via the audited edge; the caller must ensure the
+/// INV-MM-1 exclusivity (init window or the node's `lru_lock` held).
 pub fn node_data_mut(node_id: usize) -> Option<&'static mut PglistData> {
-    if node_id >= MAX_NUMNODES {
-        return None;
-    }
-    // SAFETY: node_id is bounds-checked above; caller must ensure exclusive
-    // access (called only during init or with appropriate locking).
-    unsafe { NODE_DATA[node_id].as_mut() }
+    super::edges::pglist_node_data_mut(node_id)
 }
 
 /// Get first (and only, on UMA) node
@@ -283,13 +276,11 @@ pub fn first_online_node() -> Option<&'static PglistData> {
 
 /// Get first mutable node.
 ///
-/// # Safety
-/// Caller must ensure exclusive access to the node.  On a single-node UMA
-/// system this means no other thread may hold a mutable or shared reference
-/// to the same `PglistData` simultaneously.  Typically this is safe only
-/// during early boot or when the caller holds a lock that prevents
-/// concurrent page allocation / reclaim on the same node.
-pub unsafe fn first_online_node_mut() -> Option<&'static mut PglistData> {
+/// The INV-MM-1 exclusivity contract is unchanged (the caller must
+/// ensure no other thread holds a reference to the same `PglistData` —
+/// early boot, or the node's `lru_lock` held); the raw slot read is the
+/// audited edge's INV-MM-12 mut arm, so this wrapper is plain safe code.
+pub fn first_online_node_mut() -> Option<&'static mut PglistData> {
     node_data_mut(0)
 }
 
@@ -378,4 +369,28 @@ pub fn print_zoneinfo() {
             }
         }
     }
+}
+
+// Repatriated from the audited mm edges file (unsafe-home2): fully-safe
+// routing/addressing helpers over the pglist/slab/buddy safe primitives
+// (INV-MM-1 shared arms, INV-MM-8 drain arm, INV-MM-9 init arm carried
+// with the verbatim bodies).
+
+/// The first (and only, on UMA) online node, mutably
+/// (INV-MM-1: caller holds the node's `lru_lock` or is in the
+/// boot/single-CPU window — no other thread may hold a reference to
+/// the same `PglistData` simultaneously).
+#[inline]
+pub fn first_node_mut() -> Option<&'static mut PglistData> {
+    // INV-MM-1 exclusivity discipline unchanged; the raw NODE_DATA read
+    // now lives in pglist_node_data_mut above.
+    super::pglist::first_online_node_mut()
+}
+
+
+/// The first (and only, on UMA) online node, shared (INV-MM-1 shared
+/// arm: read-only statistics/census walks).
+#[inline]
+pub fn first_node() -> Option<&'static PglistData> {
+    super::pglist::first_online_node()
 }

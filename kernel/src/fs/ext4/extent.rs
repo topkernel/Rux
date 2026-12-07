@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -97,14 +98,14 @@ impl Ext4ExtentIdx {
 pub fn i_block_bytes(i_block: &[u32; 15]) -> &[u8] {
     // SAFETY: [u32; 15] and [u8; 60] are the same size and alignment
     // (4-byte aligned >= u8); the slice covers exactly the array.
-    unsafe { core::slice::from_raw_parts(i_block.as_ptr() as *const u8, 60) }
+    crate::fs::edges::struct_bytes(i_block)
 }
 
 /// Mutable twin of [`i_block_bytes`].
 #[inline]
 pub fn i_block_bytes_mut(i_block: &mut [u32; 15]) -> &mut [u8] {
     // SAFETY: as above; exclusive borrow.
-    unsafe { core::slice::from_raw_parts_mut(i_block.as_mut_ptr() as *mut u8, 60) }
+    crate::fs::edges::struct_bytes_mut(i_block)
 }
 
 /// Mutable twin of [`get_extent_header`] (INV-EXT-VIEW: the single
@@ -336,11 +337,10 @@ fn find_run_in_external_extent(
     if depth > 5 {
         return Err(errno::Errno::IOError.as_neg_i32());
     }
-    // SAFETY: bh is pinned by bread; b_data is a block-sized slice.
-    let bh = unsafe {
-        bio::bread(fs.device, block_num).ok_or(errno::Errno::IOError.as_neg_i32())?
-    };
-    let data = unsafe { &(*bh).b_data };
+    // bh is pinned by bread; b_data is a block-sized slice.
+    let bh =         bio::bread(fs.device, block_num).ok_or(errno::Errno::IOError.as_neg_i32())?
+    ;
+    let data = crate::fs::edges::bh_data(bh);
     {
         let header = node_header(data);
         if header.eh_magic != EXT4_EXT_MAGIC || header.eh_entries > header.eh_max {
@@ -413,7 +413,7 @@ fn ext4_ext_get_block_ex_inner(
             return Ok((0, false));
         }
         // SAFETY: child is a valid extent-tree block (walker discipline).
-        return unsafe { find_block_in_external_extent_ex(fs, child, logical_block, 0) };
+        return  find_block_in_external_extent_ex(fs, child, logical_block, 0) ;
     }
 
     let max_entries = (60 - core::mem::size_of::<Ext4ExtentHeader>())
@@ -434,116 +434,6 @@ fn ext4_ext_get_block_ex_inner(
         }
     }
     Ok((0, false))
-}
-
-/// Write-time conversion for unwritten extents: mark the single logical
-/// block WRITTEN, splitting its extent into up to three entries
-/// (unwritten prefix / one written block / unwritten suffix) inside the
-/// root node. Returns the physical block (which the caller must then
-/// materialize — zero it — before any read-modify-write).
-///
-/// Returns `Ok(None)` when the logical block has no extent (hole) and
-/// `Err(IOError)` for deep trees or when the split would overflow the
-/// four root inline entries.
-fn materialize_block_inline(
-    i_block: &mut [u32; 15],
-    logical_block: u64,
-) -> Result<Option<u64>, i32> {
-    // Copy out the scalars first — the mutable rewrite below reborrows
-    // i_block, which the live &Ext4ExtentHeader borrow would conflict with.
-    let (magic, mut n_entries, eh_max, depth): (u16, u16, u16, u16) = {
-        let header = get_extent_header(i_block);
-        (header.eh_magic, header.eh_entries, header.eh_max, header.eh_depth)
-    };
-    if magic != EXT4_EXT_MAGIC || depth != 0 {
-        return Err(errno::Errno::IOError.as_neg_i32());
-    }
-    let max_entries = (60 - core::mem::size_of::<Ext4ExtentHeader>())
-        / core::mem::size_of::<Ext4Extent>();
-    if n_entries as usize > max_entries {
-        return Err(errno::Errno::IOError.as_neg_i32());
-    }
-
-    // Find the covering entry index.
-    let mut hit: Option<usize> = None;
-    {
-        // INV-EXT-VIEW: count validated above.
-        let entries = node_extents(i_block_bytes(i_block), n_entries as usize);
-        for (i, ext) in entries.iter().enumerate() {
-            let start = ext.ee_block as u64;
-            let end = start + ext.length() as u64;
-            if logical_block >= start && logical_block < end {
-                if !ext.is_unwritten() {
-                    // Already written — nothing to convert.
-                    return Ok(Some(ext.start_block() + (logical_block - start)));
-                }
-                hit = Some(i);
-                break;
-            }
-        }
-    }
-    let Some(idx) = hit else {
-        return Ok(None); // hole
-    };
-
-    // Work on a mutable entry view for the split (INV-EXT-VIEW: idx was
-    // found within the validated entry count).
-    let (ee_block, ee_len, phys) = {
-        let entries = node_extents_mut(i_block_bytes_mut(i_block), n_entries as usize);
-        let e = &entries[idx];
-        (e.ee_block, e.length(), e.start_block())
-    };
-
-    let prefix = (logical_block - ee_block as u64) as u16; // blocks before
-    let suffix = ee_len - prefix - 1; // blocks after
-    let needed_extra = (prefix > 0) as u16 + (suffix > 0) as u16;
-    if n_entries + needed_extra > eh_max.min(max_entries as u16) {
-        return Err(errno::Errno::IOError.as_neg_i32());
-    }
-
-    // Rebuild the entry list with the split pieces (single memmove-sized
-    // shift; root arrays are at most 4 entries; INV-EXT-VIEW).
-    {
-        let entries = node_extents_mut(i_block_bytes_mut(i_block), max_entries);
-        // Shift the tail right by needed_extra slots.
-        let tail_len = n_entries as usize - idx - 1;
-        for i in (idx + 1..idx + 1 + tail_len).rev() {
-            entries[i + needed_extra as usize] = entries[i];
-        }
-        let mut slot = idx;
-        if prefix > 0 {
-            entries[slot] = Ext4Extent {
-                ee_block,
-                ee_len: prefix | EXT4_EXT_UNWRITTEN,
-                ee_start_hi: (phys >> 32) as u16,
-                ee_start_lo: phys as u32,
-            };
-            slot += 1;
-        }
-        entries[slot] = Ext4Extent {
-            ee_block: (ee_block as u64 + prefix as u64) as u32,
-            ee_len: 1, // written
-            ee_start_hi: ((phys + prefix as u64) >> 32) as u16,
-            ee_start_lo: (phys + prefix as u64) as u32,
-        };
-        slot += 1;
-        if suffix > 0 {
-            entries[slot] = Ext4Extent {
-                ee_block: (ee_block as u64 + prefix as u64 + 1) as u32,
-                ee_len: suffix | EXT4_EXT_UNWRITTEN,
-                ee_start_hi: ((phys + prefix as u64 + 1) >> 32) as u16,
-                ee_start_lo: (phys + prefix as u64 + 1) as u32,
-            };
-        }
-        // Update the entry count (INV-EXT-VIEW).
-        {
-            let hdr = node_header_mut(i_block_bytes_mut(i_block));
-            hdr.eh_entries = n_entries + needed_extra;
-            n_entries = hdr.eh_entries;
-        }
-    }
-
-    Ok(Some(phys + prefix as u64))
 }
 
 /// Insert a WRITTEN extent entry covering [ee_block, ee_block+len) at
@@ -659,7 +549,7 @@ pub fn ext4_ext_get_block(
         return Err(errno::Errno::IOError.as_neg_i32());
     }
 
-    let r = find_block_in_extent_tree(fs, i_block, logical_block, 0);
+    let r = find_block_in_extent_tree(fs, i_block, logical_block);
     // rux:exthunt (retired dfx=exthunt): a read-side miss on a DEEP tree (depth >= 1) — the
     // reader is about to serve a hole for a file that grew past its
     // root. Print the root view so a stale cached root (old depth /
@@ -738,8 +628,6 @@ pub fn exthunt_read_hole(ino: u32, i_block: &[u32; 15], logical_block: u64) {
 // ring) so boot-time I/O cannot eat the caps before the probe file's
 // story is captured. OFF by default, like every exthunt probe.
 
-const HUNT_CAP_WR: usize = 500;
-const HUNT_CAP_RD: usize = 500;
 const HUNT_WATCH: usize = 8;
 // leg-11: raised so a full 5-file zzprobe4 pass (every chunk's data
 // block + read prints incl. the O_DIRECT phase) fits before the caps.
@@ -1079,7 +967,6 @@ fn find_block_in_extent_tree(
     fs: &crate::fs::ext4::Ext4FileSystem,
     data: &[u32; 15],
     logical_block: u64,
-    depth: u32,
 ) -> Result<u64, i32> {
     // INV-EXT-VIEW: i_block is 60 bytes (header 12 + entries).
     let header = node_header(i_block_bytes(data));
@@ -1133,7 +1020,7 @@ fn find_block_in_extent_tree(
             return Ok(0);
         }
 
-        find_block_in_external_extent(fs, child_block, logical_block, depth + 1)
+        find_block_in_external_extent(fs, child_block, logical_block)
     }
 }
 
@@ -1151,11 +1038,10 @@ fn find_block_in_external_extent_ex(
     }
     // SAFETY: bio::bread returns a valid buffer_head; casts below stay
     // within the block-sized b_data.
-    unsafe {
-        let bh = bio::bread(fs.device, block_num)
-            .ok_or(errno::Errno::IOError.as_neg_i32())?;
-        let data = &(*bh).b_data;
-        let header = &*(data.as_ptr() as *const Ext4ExtentHeader);
+    // The read edge owns brelse on EVERY path; the recursion nests one
+    // buffer per level (each bread pins independently, as before).
+    bio::with_block(fs.device, block_num, |data| -> Result<(u64, bool), i32> {
+        let header = node_header(data);
         if header.eh_magic != EXT4_EXT_MAGIC
             || header.eh_entries > header.eh_max
         {
@@ -1187,16 +1073,14 @@ fn find_block_in_external_extent_ex(
                     );
                 }
             }
-            bio::brelse(bh);
             return Err(errno::Errno::IOError.as_neg_i32());
         }
         let max_slots = (fs.block_size as usize - core::mem::size_of::<Ext4ExtentHeader>())
             / core::mem::size_of::<Ext4Extent>();
         if header.eh_max as usize > max_slots {
-            bio::brelse(bh);
             return Err(errno::Errno::IOError.as_neg_i32());
         }
-        let result = if header.eh_depth == 0 {
+        if header.eh_depth == 0 {
             let entries = node_extents(data, header.eh_entries as usize);
             // Binary search (entries sorted by ee_block): O(log n) per
             // lookup instead of the linear scan (wrfsync lane).
@@ -1223,98 +1107,119 @@ fn find_block_in_external_extent_ex(
             } else {
                 find_block_in_external_extent_ex(fs, child_block, logical_block, depth + 1)
             }
-        };
-        bio::brelse(bh);
-        result
+        }
+    })
+    .unwrap_or_else(|| Err(errno::Errno::IOError.as_neg_i32()))
+}
+
+/// What one extent-tree node holds for a logical block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtentNodeStep {
+    /// Nothing at or below this node covers it: a leaf with no matching
+    /// extent, or an index whose first entry starts above it.
+    Hole,
+    /// A leaf node: the physical block that maps to it.
+    Mapped(u64),
+    /// An index node: the child block that holds the next node.
+    Child(u64),
+}
+
+/// ext4 extent trees are at most 5 levels deep (EXT4_MAX_EXTENT_DEPTH).
+const MAX_EXTENT_DEPTH: u32 = 5;
+
+/// Read one extent-tree node (`data`: one block) and say what it holds
+/// for `logical_block`. Both count fields come from disk and may be
+/// forged on a corrupted image: eh_entries is bounded by eh_max, and
+/// eh_max by the block's entry capacity ((block_size - 12) / 12 slots).
+pub(crate) fn extent_node_step(
+    data: &[u8],
+    logical_block: u64,
+    block_size: usize,
+) -> Result<ExtentNodeStep, i32> {
+    let header = node_header(data);
+
+    if header.eh_magic != EXT4_EXT_MAGIC {
+        return Err(errno::Errno::IOError.as_neg_i32());
+    }
+
+    let max_slots = (block_size - core::mem::size_of::<Ext4ExtentHeader>())
+        / core::mem::size_of::<Ext4Extent>();
+    if header.eh_entries > header.eh_max || header.eh_max as usize > max_slots {
+        return Err(errno::Errno::IOError.as_neg_i32());
+    }
+
+    if header.eh_depth == 0 {
+        // Leaf node: the extent covering the logical block is the answer.
+        // The step loses the unwritten flag; callers that need it use
+        // find_block_in_external_extent_ex.
+        for ext in node_extents(data, header.eh_entries as usize) {
+            let start = ext.ee_block as u64;
+            let end = start + ext.length() as u64;
+
+            if logical_block >= start && logical_block < end {
+                let offset = logical_block - start;
+                return Ok(ExtentNodeStep::Mapped(ext.start_block() + offset));
+            }
+        }
+
+        Ok(ExtentNodeStep::Hole)
+    } else {
+        // Index node: the last entry starting at or below the logical
+        // block names the child that holds the answer.
+        let mut child_block = 0u64;
+        for idx in node_indices(data, header.eh_entries as usize) {
+            if logical_block >= idx.ei_block as u64 {
+                child_block = idx.leaf_block();
+            } else {
+                break;
+            }
+        }
+
+        if child_block == 0 {
+            Ok(ExtentNodeStep::Hole)
+        } else {
+            Ok(ExtentNodeStep::Child(child_block))
+        }
     }
 }
 
-/// Read extent from external block and find logical block
+/// Walk the extent-tree nodes below the root, starting at `block`: an
+/// index node names the node to read next and a leaf node answers (the
+/// physical block, or 0 for a hole). `read` returns the node stored at a
+/// block number, None for a block that cannot be read or parsed. A walk
+/// deeper than MAX_EXTENT_DEPTH levels is on-disk corruption or a block
+/// cycle: EIO.
+pub(crate) fn walk_extent_blocks(
+    block: u64,
+    read: impl Fn(u64) -> Option<ExtentNodeStep>,
+) -> Result<u64, i32> {
+    let mut current = block;
+    for _ in 0..MAX_EXTENT_DEPTH {
+        match read(current) {
+            Some(ExtentNodeStep::Mapped(phys)) => return Ok(phys),
+            Some(ExtentNodeStep::Hole) => return Ok(0),
+            Some(ExtentNodeStep::Child(child)) => current = child,
+            None => return Err(errno::Errno::IOError.as_neg_i32()),
+        }
+    }
+    Err(errno::Errno::IOError.as_neg_i32())
+}
+
+/// Read extent from external block and find logical block. The walk
+/// reads one node at a time: with_block pins the block for the step and
+/// releases it before the child is read.
 fn find_block_in_external_extent(
     fs: &crate::fs::ext4::Ext4FileSystem,
     block_num: u64,
     logical_block: u64,
-    depth: u32,
 ) -> Result<u64, i32> {
-    // ext4 extent trees are at most 5 levels deep (EXT4_MAX_EXTENT_DEPTH);
-    // a deeper tree means on-disk corruption or a block cycle.
-    if depth > 5 {
-        return Err(errno::Errno::IOError.as_neg_i32());
-    }
-
-    // SAFETY: bio::bread returns a valid buffer_head whose b_data is a properly
-    // aligned block-sized byte slice; the subsequent casts to Ext4ExtentHeader,
-    // Ext4Extent, and Ext4ExtentIdx are within this buffer and eh_entries is
-    // validated against the on-disk header.
-    unsafe {
-        let bh = bio::bread(fs.device, block_num)
-            .ok_or(errno::Errno::IOError.as_neg_i32())?;
-
-        let data = &(*bh).b_data;
-        let header = node_header(data);
-
-        if header.eh_magic != EXT4_EXT_MAGIC {
-            bio::brelse(bh);
-            return Err(errno::Errno::IOError.as_neg_i32());
-        }
-
-        // Validate eh_entries against eh_max, and eh_max itself against the
-        // actual buffer capacity ((block_size - 12) / 12 slots): both fields
-        // come from disk and may be forged on a corrupted image.
-        let max_slots = (fs.block_size as usize - core::mem::size_of::<Ext4ExtentHeader>())
-            / core::mem::size_of::<Ext4Extent>();
-        if header.eh_entries > header.eh_max
-            || header.eh_max as usize > max_slots
-        {
-            bio::brelse(bh);
-            return Err(errno::Errno::IOError.as_neg_i32());
-        }
-
-        if header.eh_depth == 0 {
-            // Leaf node
-            let entries = node_extents(data, header.eh_entries as usize);
-
-            for ext in entries {
-                let start = ext.ee_block as u64;
-                let end = start + ext.length() as u64;
-
-                if logical_block >= start && logical_block < end {
-                    let offset = logical_block - start;
-                    let unwritten = ext.is_unwritten();
-                    bio::brelse(bh);
-                    // Ok(phys) loses the unwritten flag; callers that need
-                    // it use find_block_external_ex below.
-                    let _ = unwritten;
-                    return Ok(ext.start_block() + offset);
-                }
-            }
-
-            bio::brelse(bh);
-            Ok(0)
-        } else {
-            // Internal node: recursive search
-            let indices = node_indices(data, header.eh_entries as usize);
-
-            // Binary search for appropriate index
-            let mut child_block = 0;
-            for idx in indices {
-                if logical_block >= idx.ei_block as u64 {
-                    child_block = idx.leaf_block();
-                } else {
-                    break;
-                }
-            }
-
-            bio::brelse(bh);
-
-            if child_block == 0 {
-                return Ok(0);
-            }
-
-            // Recursive search
-            find_block_in_external_extent(fs, child_block, logical_block, depth + 1)
-        }
-    }
+    let block_size = fs.block_size as usize;
+    walk_extent_blocks(block_num, |block| {
+        bio::with_block(fs.device, block, |data| {
+            extent_node_step(data, logical_block, block_size)
+        })
+        .and_then(|step| step.ok())
+    })
 }
 
 // ============================================================================
@@ -1400,8 +1305,8 @@ fn node_header(data: &[u8]) -> &Ext4ExtentHeader {
         data.len() >= core::mem::size_of::<Ext4ExtentHeader>(),
         "extent node buffer smaller than its header"
     );
-    // SAFETY: repr(C) on-disk layout; size asserted above.
-    unsafe { &*(data.as_ptr() as *const Ext4ExtentHeader) }
+    // repr(C) on-disk layout; size asserted above.
+    crate::fs::edges::raw_ref(data.as_ptr() as *const Ext4ExtentHeader)
 }
 
 fn node_header_mut(data: &mut [u8]) -> &mut Ext4ExtentHeader {
@@ -1409,8 +1314,8 @@ fn node_header_mut(data: &mut [u8]) -> &mut Ext4ExtentHeader {
         data.len() >= core::mem::size_of::<Ext4ExtentHeader>(),
         "extent node buffer smaller than its header"
     );
-    // SAFETY: repr(C) on-disk layout; size asserted above.
-    unsafe { &mut *(data.as_mut_ptr() as *mut Ext4ExtentHeader) }
+    // repr(C) on-disk layout; size asserted above.
+    crate::fs::edges::raw_mut(data.as_mut_ptr() as *mut Ext4ExtentHeader)
 }
 
 /// INV-EXT4-IBLOCK-HDR (unsafe-slim r3c): typed header views of an
@@ -1422,13 +1327,13 @@ fn node_header_mut(data: &mut [u8]) -> &mut Ext4ExtentHeader {
 pub fn iblock_header(i_block: &[u32; 15]) -> &Ext4ExtentHeader {
     // SAFETY: INV-EXT4-IBLOCK-HDR above (size and alignment hold by
     // layout; the byte view of a [u32; 15] is its own representation).
-    unsafe { &*(core::ptr::from_ref(i_block) as *const Ext4ExtentHeader) }
+    crate::fs::edges::raw_ref(core::ptr::from_ref(i_block) as *const Ext4ExtentHeader)
 }
 
 /// Exclusive twin of [`iblock_header`].
 pub fn iblock_header_mut(i_block: &mut [u32; 15]) -> &mut Ext4ExtentHeader {
     // SAFETY: INV-EXT4-IBLOCK-HDR above.
-    unsafe { &mut *(core::ptr::from_mut(i_block) as *mut Ext4ExtentHeader) }
+    crate::fs::edges::raw_mut(core::ptr::from_mut(i_block) as *mut Ext4ExtentHeader)
 }
 
 /// Exclusive view of extent entry `index` following the header in an
@@ -1440,15 +1345,11 @@ pub fn iblock_extent_mut(i_block: &mut [u32; 15], index: usize) -> Option<&mut E
     if off + core::mem::size_of::<Ext4Extent>() > core::mem::size_of::<u32>() * 15 {
         return None;
     }
-    // SAFETY: bounds checked above; repr(C) layout; the array's u32
-    // alignment implies Ext4Extent's u32 alignment.
-    unsafe {
-        Some(&mut *(
-            core::ptr::from_mut(i_block)
-                .cast::<u8>()
-                .add(off) as *mut Ext4Extent
-        ))
-    }
+    // Bounds checked above; the u32-array's alignment covers
+    // Ext4Extent's (the shared header-view edge).
+    crate::net::buffer::hdr_view_mut::<Ext4Extent>(
+        crate::safety::bytes::bytes_of_mut(i_block)[off..].as_mut(),
+    )
 }
 
 fn node_extents(data: &[u8], count: usize) -> &[Ext4Extent] {
@@ -1457,13 +1358,12 @@ fn node_extents(data: &[u8], count: usize) -> &[Ext4Extent] {
     if count == 0 || data.len() < need {
         return &[];
     }
-    // SAFETY: repr(C) layout; bounds checked above.
-    unsafe {
-        core::slice::from_raw_parts(
-            data.as_ptr().add(core::mem::size_of::<Ext4ExtentHeader>()) as *const Ext4Extent,
-            count,
-        )
-    }
+    // repr(C) layout; bounds checked above.
+    crate::fs::edges::slice_cast_at::<Ext4Extent>(
+        data,
+        core::mem::size_of::<Ext4ExtentHeader>(),
+        count,
+    )
 }
 
 fn node_extents_mut(data: &mut [u8], count: usize) -> &mut [Ext4Extent] {
@@ -1472,13 +1372,12 @@ fn node_extents_mut(data: &mut [u8], count: usize) -> &mut [Ext4Extent] {
     if count == 0 || data.len() < need {
         return &mut [];
     }
-    // SAFETY: repr(C) layout; bounds checked above.
-    unsafe {
-        core::slice::from_raw_parts_mut(
-            data.as_mut_ptr().add(core::mem::size_of::<Ext4ExtentHeader>()) as *mut Ext4Extent,
-            count,
-        )
-    }
+    // repr(C) layout; bounds checked above.
+    crate::fs::edges::slice_cast_at_mut::<Ext4Extent>(
+        data,
+        core::mem::size_of::<Ext4ExtentHeader>(),
+        count,
+    )
 }
 
 fn node_indices(data: &[u8], count: usize) -> &[Ext4ExtentIdx] {
@@ -1487,13 +1386,12 @@ fn node_indices(data: &[u8], count: usize) -> &[Ext4ExtentIdx] {
     if count == 0 || data.len() < need {
         return &[];
     }
-    // SAFETY: repr(C) layout; bounds checked above.
-    unsafe {
-        core::slice::from_raw_parts(
-            data.as_ptr().add(core::mem::size_of::<Ext4ExtentHeader>()) as *const Ext4ExtentIdx,
-            count,
-        )
-    }
+    // repr(C) layout; bounds checked above.
+    crate::fs::edges::slice_cast_at::<Ext4ExtentIdx>(
+        data,
+        core::mem::size_of::<Ext4ExtentHeader>(),
+        count,
+    )
 }
 
 fn node_indices_mut(data: &mut [u8], count: usize) -> &mut [Ext4ExtentIdx] {
@@ -1502,13 +1400,12 @@ fn node_indices_mut(data: &mut [u8], count: usize) -> &mut [Ext4ExtentIdx] {
     if count == 0 || data.len() < need {
         return &mut [];
     }
-    // SAFETY: repr(C) layout; bounds checked above.
-    unsafe {
-        core::slice::from_raw_parts_mut(
-            data.as_mut_ptr().add(core::mem::size_of::<Ext4ExtentHeader>()) as *mut Ext4ExtentIdx,
-            count,
-        )
-    }
+    // repr(C) layout; bounds checked above.
+    crate::fs::edges::slice_cast_at_mut::<Ext4ExtentIdx>(
+        data,
+        core::mem::size_of::<Ext4ExtentHeader>(),
+        count,
+    )
 }
 
 /// Allocate one metadata (index/leaf) block, zero it, and account the
@@ -1526,17 +1423,11 @@ fn alloc_meta_block(
     };
     let blk = allocator.alloc_block(goal)?;
     *meta_sectors += (fs.block_size / 512) as u64;
-    // SAFETY: fs.device is valid; blk is freshly allocated.
-    unsafe {
-        let bh = bio::bread(fs.device, blk).ok_or(errno::Errno::IOError.as_neg_i32())?;
-        for byte in (*bh).b_data.iter_mut() {
-            *byte = 0;
-        }
-        (*bh).set_state_bit(crate::fs::bio::BufferState::BH_Dirty);
-        let sync_res = bio::sync_dirty_buffer(bh);
-        bio::brelse(bh);
-        sync_res?;
-    }
+    // Zero the fresh metadata block (the sync edge owns the protocol).
+    bio::with_block_mut(fs.device, blk, |data, _| {
+        data.fill(0);
+        Ok(())
+    })?;
     Ok(blk)
 }
 
@@ -1546,9 +1437,9 @@ fn read_node(
     fs: &crate::fs::ext4::Ext4FileSystem,
     blk: u64,
 ) -> Result<alloc::vec::Vec<u8>, i32> {
-    // SAFETY: bh pinned by bread; b_data is a block-sized slice.
+    // bh pinned by bread; b_data is a block-sized slice.
     let bh = bio::bread(fs.device, blk).ok_or(errno::Errno::IOError.as_neg_i32())?;
-    let data = unsafe { (*bh).b_data.to_vec() };
+    let data = crate::fs::edges::bh_data(bh).clone();
     bio::brelse(bh);
     Ok(data)
 }
@@ -1586,32 +1477,15 @@ fn write_node(
     if fs.metadata_csum && data.len() >= 4 {
         let mut sealed = alloc::vec::Vec::from(data);
         crate::fs::ext4::csum::extent_block_csum_set(csum_seed, &mut sealed);
-        let bh = bio::bread(fs.device, blk).ok_or(errno::Errno::IOError.as_neg_i32())?;
-        // SAFETY: bh pinned by bread; whole-block copy into b_data.
-        unsafe {
-            (*bh).b_data.copy_from_slice(&sealed);
-            (*bh).set_state_bit(crate::fs::bio::BufferState::BH_Dirty);
-            if let Some(handle) = crate::fs::ext4::namei::get_current_handle() {
-                let _ = crate::fs::jbd2::jbd2_journal_dirty_metadata(&mut *handle, bh);
-            }
-        }
-        let sync_res = bio::sync_dirty_buffer(bh);
-        bio::brelse(bh);
-        return sync_res;
+        return bio::with_block_mut(fs.device, blk, |data, _| {
+            data.copy_from_slice(&sealed);
+            Ok(())
+        });
     }
-    let bh = bio::bread(fs.device, blk).ok_or(errno::Errno::IOError.as_neg_i32())?;
-    // SAFETY: bh pinned by bread; whole-block copy + dirty mark.
-    unsafe {
-        (*bh).b_data.copy_from_slice(data);
-        (*bh).set_state_bit(crate::fs::bio::BufferState::BH_Dirty);
-        // Family b: journal registration (see the sealed branch above).
-        if let Some(handle) = crate::fs::ext4::namei::get_current_handle() {
-            let _ = crate::fs::jbd2::jbd2_journal_dirty_metadata(&mut *handle, bh);
-        }
-    }
-    let sync_res = bio::sync_dirty_buffer(bh);
-    bio::brelse(bh);
-    sync_res
+    bio::with_block_mut(fs.device, blk, |block_data, _| {
+        block_data.copy_from_slice(data);
+        Ok(())
+    })
 }
 
 /// Initialize an empty node header in `data` (already zeroed).
@@ -1681,7 +1555,7 @@ fn append_node(
         let ext_cap = external_node_cap(fs);
         init_node_header(&mut nd, 0, ext_cap as u16);
         // SAFETY: fresh block-size buffer with ext_cap entries fitting.
-        unsafe { node_extents_mut(&mut nd, ext_cap)[0] = e.to_disk() };
+         node_extents_mut(&mut nd, ext_cap)[0] = e.to_disk() ;
         node_header_mut(&mut nd).eh_entries = 1;
         // SAFETY: blk was just allocated (valid fs block).
         write_node(fs, blk, &nd, csum_seed)?;
@@ -1692,12 +1566,10 @@ fn append_node(
             return Err(errno::Errno::IOError.as_neg_i32());
         }
         // SAFETY: index entries fit per the buffer contract.
-        let (last_child, _last_ei) = unsafe {
-            let idxs = node_indices(data, cap);
-            (idxs[n - 1].leaf_block(), idxs[n - 1].ei_block)
-        };
+        let idxs = node_indices(data, cap);
+        let (last_child, _last_ei) = (idxs[n - 1].leaf_block(), idxs[n - 1].ei_block);
         // SAFETY: last_child is a valid fs block read from the index node.
-        let mut child = unsafe { read_node(fs, last_child)? };
+        let mut child =  read_node(fs, last_child)? ;
         match append_node(fs, &mut child, external_node_cap(fs), depth - 1, e, meta_sectors, csum_seed)? {
             None => {
                 // SAFETY: last_child valid.
@@ -1707,13 +1579,12 @@ fn append_node(
             Some(split) => {
                 if n < cap {
                     // SAFETY: slot n < cap within contract.
-                    unsafe {
-                        let slot = &mut node_indices_mut(data, cap)[n];
+                                            let slot = &mut node_indices_mut(data, cap)[n];
                         slot.ei_block = split.ei_block;
                         slot.ei_leaf_lo = split.child as u32;
                         slot.ei_leaf_hi = (split.child >> 32) as u16;
                         slot.ei_unused = 0;
-                    }
+                    
                     node_header_mut(data).eh_entries = (n + 1) as u16;
                     Ok(None)
                 } else {
@@ -1726,13 +1597,12 @@ fn append_node(
                     let ext_cap = external_node_cap(fs);
                     init_node_header(&mut nd, depth, ext_cap as u16);
                     // SAFETY: fresh block-size buffer, ext_cap entries fit.
-                    unsafe {
-                        let slot = &mut node_indices_mut(&mut nd, ext_cap)[0];
+                                            let slot = &mut node_indices_mut(&mut nd, ext_cap)[0];
                         slot.ei_block = split.ei_block;
                         slot.ei_leaf_lo = split.child as u32;
                         slot.ei_leaf_hi = (split.child >> 32) as u16;
                         slot.ei_unused = 0;
-                    }
+                    
                     node_header_mut(&mut nd).eh_entries = 1;
                     // SAFETY: blk just allocated.
                     write_node(fs, blk, &nd, csum_seed)?;
@@ -1757,9 +1627,7 @@ pub fn ext4_ext_append(
 ) -> Result<(), i32> {
     // Work on a byte image of the 60-byte root.
     let mut root = alloc::vec![0u8; 60];
-    root.copy_from_slice(unsafe {
-        core::slice::from_raw_parts(i_block.as_ptr() as *const u8, 60)
-    });
+    root.copy_from_slice(crate::fs::edges::struct_bytes(i_block));
     let depth = node_header(&root).eh_depth;
     if node_header(&root).eh_magic != EXT4_EXT_MAGIC {
         init_node_header(&mut root, 0, ROOT_NODE_CAP as u16);
@@ -1784,8 +1652,7 @@ pub fn ext4_ext_append(
             let new_depth = old_depth + 1;
             init_node_header(&mut root, new_depth, old_cap);
             // SAFETY: root 60B holds 4 index entries per contract.
-            unsafe {
-                let first_ei = if old_depth == 0 {
+                            let first_ei = if old_depth == 0 {
                     // Downgraded leaf: first index key = first extent's ee_block.
                     let n = node_header(&down_data).eh_entries as usize;
                     if n == 0 { e.ee_block } else { node_extents(&down_data, external_node_cap(fs))[0].ee_block }
@@ -1803,7 +1670,7 @@ pub fn ext4_ext_append(
                 slot2.ei_leaf_lo = split.child as u32;
                 slot2.ei_leaf_hi = (split.child >> 32) as u16;
                 slot2.ei_unused = 0;
-            }
+            
             node_header_mut(&mut root).eh_entries = 2;
             // rux:exthunt (retired dfx=exthunt): the tree just grew one level — the event the
             // ftest04/zzprobe4 all-zeros family correlates with.
@@ -1823,15 +1690,8 @@ pub fn ext4_ext_append(
         }
     }
 
-    // Copy the root image back into i_block.
-    // SAFETY: same-size copy (60 bytes) into the inode field.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            root.as_ptr(),
-            i_block.as_mut_ptr() as *mut u8,
-            60,
-        );
-    }
+    // Copy the root image back into i_block: same-size copy (60 bytes).
+    crate::fs::edges::kcopy(i_block.as_mut_ptr() as *mut u8, 0, root.as_ptr(), 0, 60);
     Ok(())
 }
 
@@ -1847,9 +1707,8 @@ pub fn ext4_ext_gather(
         return Ok(out);
     }
     // SAFETY: root node access bounded by ROOT_NODE_CAP (60 bytes).
-    unsafe {
-        gather_node(fs, root, ROOT_NODE_CAP, h.eh_depth, &mut out)?;
-    }
+            gather_node(fs, root, ROOT_NODE_CAP, h.eh_depth, &mut out)?;
+    
     Ok(out)
 }
 
@@ -2060,7 +1919,7 @@ fn find_covering_leaf_blk(
         return Ok(0);
     }
     // SAFETY: root holds up to ROOT_NODE_CAP index entries.
-    let idxs = unsafe { node_indices(root, n) };
+    let idxs =  node_indices(root, n) ;
     let mut child = 0u64;
     for idx in idxs {
         if logical_block >= idx.ei_block as u64 {
@@ -2077,7 +1936,7 @@ fn find_covering_leaf_blk(
     let mut depth = h.eh_depth;
     while depth > 1 {
         // SAFETY: child is a valid fs block read from an index node.
-        let data = unsafe { read_node(fs, child)? };
+        let data =  read_node(fs, child)? ;
         let ch = node_header(&data);
         if ch.eh_magic != EXT4_EXT_MAGIC || ch.eh_depth != depth - 1 {
             return Err(errno::Errno::IOError.as_neg_i32());
@@ -2087,7 +1946,7 @@ fn find_covering_leaf_blk(
             return Err(errno::Errno::IOError.as_neg_i32());
         }
         // SAFETY: cn bounded by capacity.
-        let cidxs = unsafe { node_indices(&data, cn) };
+        let cidxs =  node_indices(&data, cn) ;
         let mut next = cidxs[0].leaf_block();
         for idx in cidxs {
             if logical_block >= idx.ei_block as u64 {
@@ -2231,7 +2090,7 @@ pub fn ext4_ext_convert_unwritten(
             return Err(errno::Errno::IOError.as_neg_i32());
         }
         // SAFETY: n bounded by ROOT_NODE_CAP (root 60-byte contract).
-        let entries: &[Ext4Extent] = unsafe { node_extents(root, n) };
+        let entries: &[Ext4Extent] =  node_extents(root, n) ;
         let Some(spliced) =
             splice_converted(entries.iter().map(|e| RawExtent::from_disk(e)), start, len)
         else {
@@ -2248,12 +2107,10 @@ pub fn ext4_ext_convert_unwritten(
         let mut node = root.to_vec();
         let h = node_header_mut(&mut node);
         h.eh_entries = spliced.len() as u16;
-        // SAFETY: spliced.len() <= ROOT_NODE_CAP fits the 60-byte root.
-        unsafe {
-            node_extents_mut(&mut node, ROOT_NODE_CAP)[..spliced.len()]
-                .copy_from_slice(&spliced.iter().map(|e| e.to_disk()).collect::<alloc::vec::Vec<_>>());
-            core::ptr::copy_nonoverlapping(node.as_ptr(), i_block.as_mut_ptr() as *mut u8, 60);
-        }
+        // spliced.len() <= ROOT_NODE_CAP fits the 60-byte root.
+        node_extents_mut(&mut node, ROOT_NODE_CAP)[..spliced.len()]
+            .copy_from_slice(&spliced.iter().map(|e| e.to_disk()).collect::<alloc::vec::Vec<_>>());
+        crate::fs::edges::kcopy(i_block.as_mut_ptr() as *mut u8, 0, node.as_ptr(), 0, 60);
         return Ok(());
     }
     // Depth >= 1: LEAF-LOCAL splices. The write's range usually covers a
@@ -2273,7 +2130,7 @@ pub fn ext4_ext_convert_unwritten(
             break;
         }
         // SAFETY: leaf_blk from the tree index walk.
-        let mut node = unsafe { read_node(fs, leaf_blk)? };
+        let mut node =  read_node(fs, leaf_blk)? ;
         let cap = external_node_cap(fs);
         let lh = node_header(&node);
         let n = lh.eh_entries as usize;
@@ -2281,7 +2138,7 @@ pub fn ext4_ext_convert_unwritten(
             return Err(errno::Errno::IOError.as_neg_i32());
         }
         // SAFETY: n bounded by cap.
-        let entries: &[Ext4Extent] = unsafe { node_extents(&node, n) };
+        let entries: &[Ext4Extent] =  node_extents(&node, n) ;
         let leaf_end = entries
             .last()
             .map(|e| RawExtent::from_disk(e).end())
@@ -2303,13 +2160,12 @@ pub fn ext4_ext_convert_unwritten(
                 let h = node_header_mut(&mut node);
                 h.eh_entries = spliced.len() as u16;
                 // SAFETY: spliced.len() <= cap fits the node buffer.
-                unsafe {
-                    let disk: alloc::vec::Vec<_> =
+                                    let disk: alloc::vec::Vec<_> =
                         spliced.iter().map(|e| e.to_disk()).collect();
                     node_extents_mut(&mut node, cap)[..spliced.len()].copy_from_slice(&disk);
-                }
+                
                 // SAFETY: leaf_blk from the tree walk.
-                unsafe { write_node(fs, leaf_blk, &node, csum_seed)? };
+                 write_node(fs, leaf_blk, &node, csum_seed)? ;
                 lb = leaf_end;
             }
         }
@@ -2359,7 +2215,7 @@ pub fn ext4_ext_materialize_block(
             return Ok(None); // hole (left of the first leaf's key)
         }
         // SAFETY: blk comes from the tree index walk.
-        (unsafe { read_node(fs, blk)? }, Some(blk), external_node_cap(fs))
+        ( read_node(fs, blk)? , Some(blk), external_node_cap(fs))
     };
     let lh = node_header(&node);
     let n = lh.eh_entries as usize;
@@ -2367,7 +2223,7 @@ pub fn ext4_ext_materialize_block(
         return Err(errno::Errno::IOError.as_neg_i32());
     }
     // SAFETY: n bounded by cap per the node contract.
-    let entries = unsafe { node_extents(&node, n) }.to_vec();
+    let entries =  node_extents(&node, n) .to_vec();
     let mut hit: Option<usize> = None;
     for (i, e) in entries.iter().enumerate() {
         let start = e.ee_block as u64;
@@ -2405,18 +2261,16 @@ pub fn ext4_ext_materialize_block(
         let h = node_header_mut(&mut node);
         h.eh_entries = new_entries.len() as u16;
         // SAFETY: new_entries.len() <= cap fits the node buffer.
-        unsafe { node_extents_mut(&mut node, cap)[..new_entries.len()].copy_from_slice(&new_entries) };
+         node_extents_mut(&mut node, cap)[..new_entries.len()].copy_from_slice(&new_entries) ;
         match node_blk {
             Some(blk) => {
                 // SAFETY: blk from the tree walk.
-                unsafe { write_node(fs, blk, &node, csum_seed)? };
+                 write_node(fs, blk, &node, csum_seed)? ;
             }
             None => {
                 // Root: copy the 60-byte image back.
-                // SAFETY: same-size copy into i_block.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(node.as_ptr(), i_block.as_mut_ptr() as *mut u8, 60);
-                }
+                // same-size copy into i_block.
+                crate::fs::edges::kcopy(i_block.as_mut_ptr() as *mut u8, 0, node.as_ptr(), 0, 60);
             }
         }
         Ok(Some(raw.phys + prefix as u64))
@@ -2499,7 +2353,7 @@ pub fn ext4_ext_insert_written(
         return insert_written_inline(i_block, ee_block, phys, len);
     }
     // SAFETY: leaf_blk from the tree walk.
-    let mut leaf = unsafe { read_node(fs, leaf_blk)? };
+    let mut leaf =  read_node(fs, leaf_blk)? ;
     let cap = external_node_cap(fs);
     let lh = node_header(&leaf);
     let n = lh.eh_entries as usize;
@@ -2507,7 +2361,7 @@ pub fn ext4_ext_insert_written(
         return Err(errno::Errno::IOError.as_neg_i32());
     }
     // SAFETY: n bounded by cap.
-    let entries = unsafe { node_extents(&leaf, n) }.to_vec();
+    let entries =  node_extents(&leaf, n) .to_vec();
     // Merge with the last entry when contiguous. Guard like append_node
     // (review EXT4-MERGE): (a) the unwritten states must MATCH — merging a
     // written insert into a trailing UNWRITTEN extent cleared bit 15 of
@@ -2530,9 +2384,9 @@ pub fn ext4_ext_insert_written(
             let h = node_header_mut(&mut leaf);
             h.eh_entries = ne.len() as u16;
             // SAFETY: ne.len() <= cap.
-            unsafe { node_extents_mut(&mut leaf, cap)[..ne.len()].copy_from_slice(&ne) };
+             node_extents_mut(&mut leaf, cap)[..ne.len()].copy_from_slice(&ne) ;
             // SAFETY: leaf_blk valid.
-            unsafe { write_node(fs, leaf_blk, &leaf, csum_seed)? };
+             write_node(fs, leaf_blk, &leaf, csum_seed)? ;
             return Ok(());
         }
     }
@@ -2550,9 +2404,9 @@ pub fn ext4_ext_insert_written(
         let h = node_header_mut(&mut leaf);
         h.eh_entries = new_entries.len() as u16;
         // SAFETY: new_entries.len() <= cap.
-        unsafe { node_extents_mut(&mut leaf, cap)[..new_entries.len()].copy_from_slice(&new_entries) };
+         node_extents_mut(&mut leaf, cap)[..new_entries.len()].copy_from_slice(&new_entries) ;
         // SAFETY: leaf_blk valid.
-        unsafe { write_node(fs, leaf_blk, &leaf, csum_seed)? };
+         write_node(fs, leaf_blk, &leaf, csum_seed)? ;
         Ok(())
     } else {
         // Leaf full: whole-tree rebuild with the entry inserted sorted.

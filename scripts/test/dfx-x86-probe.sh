@@ -7,7 +7,7 @@
 # mkfs -d over a staging dir holding the static probe; the host gcc
 # targets the amd64 guest directly).
 #
-# -m: unified rig 2026-11-14 (KVM SMP8 8G). The old -m 2G floor note still
+# -m: unified rig 2026-11-14 (KVM SMP8 8G). The old -m 8G floor note still
 # holds as a MINIMUM: the x86 layout's kernel heap starts at the 1 GiB mark
 # (see test/pstore-x86-smoke.sh for the ALLOCTHROW-at-1G failure mode).
 #

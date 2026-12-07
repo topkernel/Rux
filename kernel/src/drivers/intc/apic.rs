@@ -27,10 +27,11 @@
 //! against PIT channel 2 (the speaker-counter one-shot window), which
 //! also yields the TSC frequency for the timekeeping driver
 //! (`drivers::timer`).
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use crate::arch::cpu::{inb, outb, rdmsr, wrmsr};
+use crate::arch::cpu::{inb, outb};
 
 // ---------------------------------------------------------------------------
 // Register map
@@ -94,7 +95,7 @@ const LVT_EXTINT: u32 = 0x7 << 8;
 // ---------------------------------------------------------------------------
 
 /// x2APIC active (per-machine: all CPUs switch together).
-static X2APIC: AtomicBool = AtomicBool::new(false);
+pub(crate) static X2APIC: AtomicBool = AtomicBool::new(false);
 /// Driver initialized on this CPU (guards MSR writes that would #GP
 /// before x2APIC is enabled).
 static READY: AtomicBool = AtomicBool::new(false);
@@ -127,43 +128,6 @@ fn ONESHOT_LVT_LIVE_INVALIDATE() {
 /// Calibrated TSC frequency (Hz).
 pub static TSC_FREQ: AtomicU64 = AtomicU64::new(0);
 
-// ---------------------------------------------------------------------------
-// Register access
-// ---------------------------------------------------------------------------
-
-/// Read a LAPIC register in whichever mode is active.
-#[inline]
-fn reg_read(reg_xapic: u32, msr_x2apic: u32) -> u32 {
-    if X2APIC.load(Ordering::Acquire) {
-        // SAFETY: x2APIC MSR read; READY gates first use.
-        unsafe { rdmsr(msr_x2apic) as u32 }
-    } else {
-        // Linux fixmap discipline: the LAPIC window is accessed through the
-        // kernel-half device alias (shared into every mm), never through a
-        // low identity VA — trap-context EOIs run under user CR3s too.
-        let va = crate::arch::mm::memory_layout::device_alias(
-            crate::arch::mm::memory_layout::LAPIC_BASE as u64,
-        ) as usize + reg_xapic as usize;
-        // SAFETY: MMIO read of the local APIC window (kernel-half alias,
-        // mapped once at setup_device_mappings time).
-        unsafe { core::ptr::read_volatile(va as *const u32) }
-    }
-}
-
-/// Write a LAPIC register in whichever mode is active.
-#[inline]
-fn reg_write(reg_xapic: u32, msr_x2apic: u32, value: u32) {
-    if X2APIC.load(Ordering::Acquire) {
-        // SAFETY: x2APIC MSR write; READY gates first use.
-        unsafe { wrmsr(msr_x2apic, value as u64) };
-    } else {
-        let va = crate::arch::mm::memory_layout::device_alias(
-            crate::arch::mm::memory_layout::LAPIC_BASE as u64,
-        ) as usize + reg_xapic as usize;
-        // SAFETY: MMIO write to the local APIC window (kernel-half alias).
-        unsafe { core::ptr::write_volatile(va as *mut u32, value) };
-    }
-}
 
 /// Acknowledge the highest-priority in-service interrupt on this CPU's
 /// local APIC.  No-op until the driver is initialized (an EOI MSR write
@@ -202,10 +166,28 @@ pub fn lapic_id(cpu: usize) -> u32 {
 // ---------------------------------------------------------------------------
 
 // ICR delivery commands (fixed physical mode, assert level, edge).
-const ICR_FIXED: u32 = 0x0000;
 const ICR_INIT: u32 = 0x0500;
 const ICR_STARTUP: u32 = 0x0600;
 const ICR_LEVEL_ASSERT: u32 = 1 << 14;
+/// Delivery mode 100b (SDM Vol 3 10.6.1, ICR bits 10:8): NMI. The
+/// target takes it through its IDT NMI vector (2) regardless of IF —
+/// the interrupt class the cross-NMI hard-lockup watchdog
+/// (debug/hardlockup.rs) exists for: it must interrupt a CPU spinning
+/// with IRQs off, which no FIXED IPI (and no REMOTE-BT IRQ_WORK) can.
+/// The vector field carries NMI_VECTOR (2); implementations that
+/// ignore the vector field for NMI delivery still land on vector 2.
+pub const ICR_NMI: u32 = 0x0400;
+/// The architectural NMI vector (IDT entry 2).
+pub const NMI_VECTOR: u8 = 0x02;
+
+/// Send an NMI (delivery mode 100b) to the CPU whose LAPIC id is
+/// `dest`. Physical destination mode, same ICR discipline as
+/// `send_ipi` (x2APIC MSR write or MMICR write after delivery-status
+/// clears). NOTE: the KVM PV-IPI hypercall has no NMI delivery mode —
+/// this path always takes the raw ICR write.
+pub fn send_nmi(dest: u32) {
+    send_icr(dest, ICR_NMI | NMI_VECTOR as u32);
+}
 
 /// Send a fixed-mode IPI with `vector` to the CPU whose LAPIC id is
 /// `dest`.  Physical destination mode.
@@ -302,41 +284,10 @@ fn kvm_pv_send_ipi(dest: u32, vector: u8) -> bool {
     if !KVM_PV_IPI.load(Ordering::Acquire) {
         return false;
     }
-    // SAFETY: pure register protocol with the hypervisor (no memory
-    // operands). The bitmap is a single-bit cluster with min=dest, so
-    // bitmap_low=1, bitmap_high=0 (arch/x86/kernel/kvm.c
-    // __send_ipi_mask, one-cpu cluster shape).
-    unsafe fn hc(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, vmmcall: bool) -> i64 {
-        let ret: i64;
-        // The KVM ABI passes arg1 in RBX, which LLVM reserves — shuttle
-        // it through any free GPR with an explicit push/mov/pop bracket
-        // (stack-neutral; that is why nostack is not claimed).
-        if vmmcall {
-            core::arch::asm!(
-                "push rbx",
-                "mov rbx, {b}",
-                "vmmcall",
-                "pop rbx",
-                b = in(reg) a1,
-                in("rax") nr, in("rcx") a2, in("rdx") a3, in("rsi") a4,
-                lateout("rax") ret,
-            );
-        } else {
-            core::arch::asm!(
-                "push rbx",
-                "mov rbx, {b}",
-                "vmcall",
-                "pop rbx",
-                b = in(reg) a1,
-                in("rax") nr, in("rcx") a2, in("rdx") a3, in("rsi") a4,
-                lateout("rax") ret,
-            );
-        }
-        ret
-    }
+
     let vmmcall = KVM_HC_VMMCALL.load(Ordering::Acquire);
     // SAFETY: register-only protocol, see hc.
-    let ret = unsafe { hc(KVM_HC_SEND_IPI, 1, 0, dest as u64, vector as u64, vmmcall) };
+    let ret = hc(KVM_HC_SEND_IPI, 1, 0, dest as u64, vector as u64, vmmcall);
     ret == 0
 }
 
@@ -362,7 +313,7 @@ fn send_icr(dest: u32, cmd: u32) {
         // posted; back-to-back MSR writes serialize sufficiently.
         let icr = ((dest as u64) << 32) | cmd as u64;
         // SAFETY: x2APIC ICR write.
-        unsafe { wrmsr(X2APIC_ICR, icr) };
+        crate::drivers::edges::msr_write(X2APIC_ICR, icr);
     } else {
         // Wait for Delivery Status (bit 12) to clear.
         while reg_read(XAPIC_ICR_LO, X2APIC_ICR) & (1 << 12) != 0 {
@@ -557,26 +508,6 @@ pub static TICK_ARM_RING: [[TickArmEvent; TICK_ARM_RING_SLOTS]; crate::config::M
 pub static TICK_ARM_IDX: [AtomicU64; crate::config::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::config::MAX_CPUS];
 
-#[inline(always)]
-fn tick_arm_ra() -> u64 {
-    #[cfg(feature = "x86_64")]
-    {
-        let ra: u64;
-        // SAFETY: pure register-relative read, no side effects.
-        unsafe {
-            core::arch::asm!(
-                "mov {}, qword ptr [rbp + 8]",
-                out(reg) ra,
-                options(nomem, nostack, preserves_flags)
-            );
-        }
-        ra
-    }
-    #[cfg(not(feature = "x86_64"))]
-    {
-        0
-    }
-}
 
 /// Record one timer event: refresh the scalar last-* fields the TICKTRAP
 /// line reads AND append to the freeze ring (single SEQ bump per event).
@@ -649,10 +580,10 @@ pub static TIMER_ARM_COUNTS: [AtomicU32; crate::config::MAX_CPUS] =
 pub static TIMER_ARM_TB: [AtomicU64; crate::config::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::config::MAX_CPUS];
 
-/// rt-r4 (cycdbg fire-late discriminator): the deadline this CPU's LAPIC
-/// was last armed at (0 = never armed). Read at a late fire to separate
-/// "one-shot armed at a LATER deadline" (kernel coarse arm) from "armed
-/// at the deadline, KVM delivered late" (host term).
+/// The deadline this CPU's LAPIC was last armed at (0 = never armed).
+/// Read by the tick-trap diagnostics to separate "one-shot armed at a
+/// LATER deadline" (kernel coarse arm) from "armed at the deadline,
+/// KVM delivered late" (host term).
 pub fn last_arm_deadline(cpu: usize) -> u64 {
     if cpu >= crate::config::MAX_CPUS {
         return 0;
@@ -797,8 +728,10 @@ const CAL_MS: u64 = 50;
 /// Run one PIT channel-2 one-shot window and return the elapsed TSC and
 /// LAPIC-timer counts inside it.
 fn calibration_window() -> (u64, u64) {
-    // SAFETY: fixed 8254 ports; IF is off during early bring-up.
-    unsafe {
+    // Fixed 8254 ports; IF is off during early bring-up (the port-IO
+    // primitives are safe fns — INV-XE-PIO-1; the protocol ORDER is the
+    // reference's i8254 dance).
+    {
         // Gate off + speaker off, then re-program for a clean reload.
         let p61 = inb(PIT_CH2_GATE_PORT);
         outb(PIT_CH2_GATE_PORT, p61 & !0x03);
@@ -922,32 +855,37 @@ struct SdtHeader {
     _creator_rev: u32,
 }
 
-/// Validate the checksum over the first `len` bytes at `vaddr`.
+/// Validate the checksum over the first `len` bytes at `vaddr`
+/// (INV-MMIO-1: the linear-map table windows this module established).
 fn checksum_ok(vaddr: usize, len: usize) -> bool {
+    let region = crate::safety::mmio::MmioRegion::new(vaddr, len);
     let mut sum: u8 = 0;
     for i in 0..len {
-        // SAFETY: caller passes a mapped, readable table region.
-        sum = sum.wrapping_add(unsafe { core::ptr::read_volatile((vaddr + i) as *const u8) });
+        sum = sum.wrapping_add(region.read_u8(i));
     }
     sum == 0
 }
 
-/// Volatile 32-bit read from a linear-mapped physical address.
-fn read_phys_u32(phys: usize) -> u32 {
+/// Volatile 16-bit read from a linear-mapped physical address.
+///
+/// For 2-byte-aligned firmware fields (the EBDA segment word at 0x40E):
+/// a u32 read there would trip INV-MMIO natural alignment — f2913fd03's
+/// detector-as-assertion exposed exactly that latent violation (debug
+/// x86_64 boots panicked in find_rsdp before this split).
+fn read_phys_u16(phys: usize) -> u16 {
     let va = crate::arch::mm::memory_layout::phys_to_virt(
         crate::arch::mm::memory_layout::PhysAddr::new(phys as u64),
     );
-    // SAFETY: linear-mapped RAM window.
-    unsafe { core::ptr::read_volatile(va.as_usize() as *const u32) }
+    crate::safety::mmio::MmioRegion::new(va.as_usize(), 2).read_u16(0)
 }
 
-/// Volatile 64-bit read from a linear-mapped physical address.
-fn read_phys_u64(phys: usize) -> u64 {
+/// Byte-composed 64-bit read for PACKED firmware-table fields at
+/// non-8-aligned physical addresses (XSDT entries at table+36).
+fn read_phys_packed_u64(phys: usize) -> u64 {
     let va = crate::arch::mm::memory_layout::phys_to_virt(
         crate::arch::mm::memory_layout::PhysAddr::new(phys as u64),
     );
-    // SAFETY: linear-mapped RAM window.
-    unsafe { core::ptr::read_volatile(va.as_usize() as *const u64) }
+    crate::safety::mmio::MmioRegion::new(va.as_usize(), 8).read_packed_u64(0)
 }
 
 /// Map the ACPI table scan windows into the linear map.  The firmware
@@ -989,32 +927,44 @@ fn ensure_phys_mapped(phys: usize, len: usize) {
         | crate::arch::mm::pagetable::PageTableEntry::ACCESSED
         | crate::arch::mm::pagetable::PageTableEntry::DIRTY;
     let page_offset = crate::arch::mm::memory_layout::PAGE_OFFSET as u64;
-    // SAFETY: kernel-only linear-map VAs for firmware table regions;
-    // the regions are reserved (never handed to the page allocator).
-    unsafe {
-        crate::arch::mm::mmu_init::map_kernel_region(
-            page_offset + start as u64,
-            start as u64,
-            (end - start) as u64,
-            flags,
-        );
-    }
+    // Kernel-only linear-map VAs for reserved firmware-table regions
+    // cross the audited INV-DRV-MAP edge.
+    crate::drivers::edges::map_reserved_region(
+        page_offset + start as u64,
+        start as u64,
+        (end - start) as u64,
+        flags,
+    );
     LAST_MAPPED_START.store(start as u64, Ordering::Release);
     LAST_MAPPED_END.store(end as u64, Ordering::Release);
 }
 
 /// Map a page around `phys` and read the u32 at `phys` (safe for ACPI
-/// header fields before the table length is known).
+/// header fields before the table length is known). PACKED: ACPI table
+/// bases are not guaranteed naturally aligned — QEMU's legacy blob
+/// points rev-0 RSDPs at an RSDT on an odd address (observed
+/// 0x7ffe23bd: +4 lands 1-mod-4 and trips INV-MMIO in debug builds).
 fn read_table_u32(phys: usize) -> u32 {
     ensure_phys_mapped(phys & !0xFFF, 8);
-    read_phys_u32(phys)
+    read_phys_packed_u32(phys)
+}
+
+/// Byte-composed 32-bit read for PACKED firmware-table fields at
+/// non-naturally-aligned physical addresses (see MmioRegion::read_packed_u32).
+fn read_phys_packed_u32(phys: usize) -> u32 {
+    let va = crate::arch::mm::memory_layout::phys_to_virt(
+        crate::arch::mm::memory_layout::PhysAddr::new(phys as u64),
+    );
+    crate::safety::mmio::MmioRegion::new(va.as_usize(), 4).read_packed_u32(0)
 }
 
 /// Find the RSDP in the EBDA / legacy BIOS ROM area.  Returns its
 /// physical address.
 fn find_rsdp() -> Option<usize> {
-    // EBDA base is a real-mode segment at 0x40E.
-    let ebda_seg = read_phys_u32(0x40E) & 0xFFFF;
+    // EBDA base is a real-mode segment word (u16) at 0x40E — read it with
+    // the width it has (2-byte aligned); a u32 read at 0x40E violates
+    // INV-MMIO natural alignment and panics debug builds (f2913fd03).
+    let ebda_seg = read_phys_u16(0x40E) as usize;
     let candidates: [usize; 2] = [(ebda_seg as usize) << 4, 0xE_0000];
     let sizes: [usize; 2] = [1024, 0x2_0000];
 
@@ -1025,15 +975,19 @@ fn find_rsdp() -> Option<usize> {
                 crate::arch::mm::memory_layout::PhysAddr::new(a as u64),
             )
             .as_usize();
-            // SAFETY: mapped candidate region.
-            let sig = unsafe { core::ptr::read_volatile(va as *const [u8; 8]) };
+            // Mapped candidate region (INV-MMIO-1).
+            let region = crate::safety::mmio::MmioRegion::new(va, 36);
+            let mut sig = [0u8; 8];
+            for (i, b) in sig.iter_mut().enumerate() {
+                *b = region.read_u8(i);
+            }
             if &sig == b"RSD PTR " {
                 let len = {
                     // Revision 0 (ACPI 1.0) checksums only the first 20
                     // bytes; later revisions use the Length field.
-                    let rev = unsafe { core::ptr::read_volatile((va + 15) as *const u8) };
+                    let rev = region.read_u8(15);
                     if rev >= 2 {
-                        let l = unsafe { core::ptr::read_volatile((va + 20) as *const u32) };
+                        let l = region.read_u32(20);
                         (l as usize).min(64)
                     } else {
                         20
@@ -1056,12 +1010,13 @@ fn find_table(rsdp_phys: usize, want: &[u8; 4]) -> Option<usize> {
         crate::arch::mm::memory_layout::PhysAddr::new(rsdp_phys as u64),
     )
     .as_usize();
-    // SAFETY: validated RSDP.
-    let rsdp = unsafe { &*(rsdp_va as *const Rsdp) };
+    // Validated RSDP (INV-MMIO-1 window over the checked structure).
+    let rsdp_region = crate::safety::mmio::MmioRegion::new(rsdp_va, core::mem::size_of::<Rsdp>());
+    let rsdp_rev = rsdp_region.read_u8(15);
 
-    let (entries_phys, entry_size, count): (usize, usize, usize) = if rsdp.revision >= 2 {
-        // SAFETY: packed field read.
-        let xsdt = unsafe { core::ptr::read_volatile(&raw const rsdp.xsdt_addr) } as usize;
+    let (entries_phys, entry_size, count): (usize, usize, usize) = if rsdp_rev >= 2 {
+        // Packed field read through the region.
+        let xsdt = rsdp_region.read_u64(24) as usize;
         if xsdt == 0 {
             return None;
         }
@@ -1077,7 +1032,7 @@ fn find_table(rsdp_phys: usize, want: &[u8; 4]) -> Option<usize> {
         (xsdt + core::mem::size_of::<SdtHeader>(), 8, (hdr_len - 36) / 8)
     } else {
         // SAFETY: packed field read.
-        let rsdt = unsafe { core::ptr::read_volatile(&raw const rsdp.rsdt_addr) } as usize;
+        let rsdt = rsdp_region.read_u32(16) as usize;
         if rsdt == 0 {
             return None;
         }
@@ -1095,9 +1050,14 @@ fn find_table(rsdp_phys: usize, want: &[u8; 4]) -> Option<usize> {
 
     for i in 0..count {
         let tbl = if entry_size == 8 {
-            read_phys_u64(entries_phys + i * 8) as usize
+            // XSDT entries start at +36 (SdtHeader): 4-mod-8 — packed
+            // field, byte-composed read (a natural u64 here would trip
+            // INV-MMIO on every 8-aligned XSDT).
+            read_phys_packed_u64(entries_phys + i * 8) as usize
         } else {
-            read_phys_u32(entries_phys + i * 4) as usize
+            // RSDT entries — packed (table bases not aligned, see
+            // read_table_u32).
+            read_phys_packed_u32(entries_phys + i * 4) as usize
         };
         if tbl == 0 {
             continue;
@@ -1109,8 +1069,12 @@ fn find_table(rsdp_phys: usize, want: &[u8; 4]) -> Option<usize> {
             crate::arch::mm::memory_layout::PhysAddr::new(tbl as u64),
         )
         .as_usize();
-        // SAFETY: header-sized mapped read.
-        let sig = unsafe { core::ptr::read_volatile(tbl_va as *const [u8; 4]) };
+        // Header-sized mapped read (INV-MMIO-1).
+        let region = crate::safety::mmio::MmioRegion::new(tbl_va, 4);
+        let mut sig = [0u8; 4];
+        for (i, b) in sig.iter_mut().enumerate() {
+            *b = region.read_u8(i);
+        }
         if &sig == want {
             let len = read_table_u32(tbl + 4) as usize;
             ensure_phys_mapped(tbl, len.max(64));
@@ -1132,12 +1096,15 @@ pub fn find_hpet_base() -> Option<usize> {
     // ACPI HPET table: 36-byte header, 8-byte event timer block ID,
     // then a Generic Address Structure whose u64 address sits at
     // offset 48 (space id at 44; 0 = system memory).
-    let space = read_phys_u32(tbl + 44) as u8;
+    // HPET GAS fields at table+44/48/52 — packed reads (unaligned table
+    // bases; the u64 address is read as two u32 halves because the
+    // field itself sits at 4-mod-8 when the table base is odd).
+    let space = read_phys_packed_u32(tbl + 44) as u8;
     if space != 0 {
         return None;
     }
-    let lo = read_phys_u32(tbl + 48) as usize;
-    let hi = read_phys_u32(tbl + 52) as usize;
+    let lo = read_phys_packed_u32(tbl + 48) as usize;
+    let hi = read_phys_packed_u32(tbl + 52) as usize;
     let addr = lo | (hi << 32);
     if addr == 0 {
         None
@@ -1157,9 +1124,13 @@ fn parse_madt(madt_phys: usize) -> usize {
     if !checksum_ok(va, hdr_len) {
         return 0;
     }
-    // SAFETY: mapped MADT.
-    let hdr = unsafe { &*(va as *const SdtHeader) };
-    if &hdr.signature != b"APIC" {
+    // Mapped MADT (INV-MMIO-1 window over the checksummed table).
+    let madt = crate::safety::mmio::MmioRegion::new(va, hdr_len);
+    let mut apic_sig = [0u8; 4];
+    for (i, b) in apic_sig.iter_mut().enumerate() {
+        *b = madt.read_u8(i);
+    }
+    if &apic_sig != b"APIC" {
         return 0;
     }
 
@@ -1171,13 +1142,8 @@ fn parse_madt(madt_phys: usize) -> usize {
     let mut off = body;
     let end = va + hdr_len;
     while off + 2 <= end && n < crate::config::MAX_CPUS {
-        // SAFETY: entry header read inside the validated table.
-        let (etype, elen) = unsafe {
-            (
-                core::ptr::read_volatile(off as *const u8),
-                core::ptr::read_volatile((off + 1) as *const u8),
-            )
-        };
+        // Entry header read inside the validated table.
+        let (etype, elen) = (madt.read_u8(off - va), madt.read_u8(off + 1 - va));
         if elen < 2 || off + elen as usize > end {
             break;
         }
@@ -1185,13 +1151,13 @@ fn parse_madt(madt_phys: usize) -> usize {
             0 => {
                 // Processor Local APIC: [u8 acpi_id][u8 apic_id][u32 flags]
                 if elen >= 8 {
-                    // SAFETY: fixed offsets inside the entry.
-                    let (apic_id, flags) = unsafe {
-                        (
-                            core::ptr::read_volatile((off + 3) as *const u8) as u32,
-                            core::ptr::read_volatile((off + 4) as *const u32),
-                        )
-                    };
+                    let (apic_id, flags) = (
+                        madt.read_u8(off + 3 - va) as u32,
+                        // Packed field: entry offsets walk variable-length
+                        // predecessors (10-byte ISOs et al.), so off+4 is
+                        // not naturally aligned — byte-composed read.
+                        madt.read_packed_u32(off + 4 - va),
+                    );
                     // bit 0 = enabled (ACPI < 5.1); bit 1 = online-capable.
                     if flags & 0x3 != 0 {
                         ids[n] = apic_id;
@@ -1202,13 +1168,11 @@ fn parse_madt(madt_phys: usize) -> usize {
             9 => {
                 // Local x2APIC: [u16 rsvd][u32 uid][u32 flags][u32 acpi_id]
                 if elen >= 16 {
-                    // SAFETY: fixed offsets inside the entry.
-                    let (uid, flags) = unsafe {
-                        (
-                            core::ptr::read_volatile((off + 4) as *const u32),
-                            core::ptr::read_volatile((off + 8) as *const u32),
-                        )
-                    };
+                    let (uid, flags) = (
+                        // Packed fields — see the type-0 arm.
+                        madt.read_packed_u32(off + 4 - va),
+                        madt.read_packed_u32(off + 8 - va),
+                    );
                     if flags & 0x3 != 0 {
                         ids[n] = uid;
                         n += 1;
@@ -1241,7 +1205,7 @@ fn parse_madt(madt_phys: usize) -> usize {
 fn this_lapic_id_raw() -> u32 {
     if X2APIC.load(Ordering::Acquire) {
         // SAFETY: x2APIC enabled by init_x2apic_or_mmio before this runs.
-        unsafe { rdmsr(X2APIC_ID) as u32 }
+        crate::drivers::edges::msr_read(X2APIC_ID) as u32
     } else {
         reg_read(XAPIC_ID, X2APIC_ID) >> 24
     }
@@ -1282,14 +1246,15 @@ fn init_x2apic_or_mmio() -> bool {
     let has_x2 = crate::arch::cpu::cpuid(1, 0).2 & (1 << 21) != 0
         && crate::cmdline::get_param("apic").as_deref() != Some("xapic");
 
-    // SAFETY: IA32_APIC_BASE programming of this CPU.
-    unsafe {
-        let base = rdmsr(MSR_IA32_APIC_BASE);
+    // IA32_APIC_BASE programming of this CPU crosses the audited
+    // INV-DRV-MSR edge (msr_read/msr_write).
+    {
+        let base = crate::drivers::edges::msr_read(MSR_IA32_APIC_BASE);
         let mut new = base | APIC_BASE_ENABLE;
         if has_x2 {
             new |= APIC_BASE_X2APIC;
         }
-        wrmsr(MSR_IA32_APIC_BASE, new);
+        crate::drivers::edges::msr_write(MSR_IA32_APIC_BASE, new);
     }
 
     if has_x2 {
@@ -1297,13 +1262,13 @@ fn init_x2apic_or_mmio() -> bool {
         // to it: any functioning APIC reads SVR nonzero (reset 0xFF);
         // an unbacked range reads 0.
         // SAFETY: x2APIC MSR read gated on the EXTD write above.
-        let svr = unsafe { rdmsr(X2APIC_SVR) };
+        let svr = crate::drivers::edges::msr_read(X2APIC_SVR);
         if svr == 0 {
             // Fall back to MMIO xAPIC: clear EXTD, keep global enable.
-            // SAFETY: IA32_APIC_BASE programming of this CPU.
-            unsafe {
-                let base = rdmsr(MSR_IA32_APIC_BASE);
-                wrmsr(MSR_IA32_APIC_BASE, base & !APIC_BASE_X2APIC | APIC_BASE_ENABLE);
+            // IA32_APIC_BASE programming of this CPU (INV-DRV-MSR edge).
+            {
+                let base = crate::drivers::edges::msr_read(MSR_IA32_APIC_BASE);
+                crate::drivers::edges::msr_write(MSR_IA32_APIC_BASE, base & !APIC_BASE_X2APIC | APIC_BASE_ENABLE);
             }
             return false;
         }
@@ -1365,19 +1330,47 @@ pub fn init() {
 /// BSP chose, program the LVTs, and arm the timer (the CPU still runs
 /// with IF clear until the caller enables interrupts).
 pub fn init_secondary() {
-    // SAFETY: IA32_APIC_BASE programming of this CPU.
-    unsafe {
-        let base = rdmsr(MSR_IA32_APIC_BASE)
+    // IA32_APIC_BASE programming of this CPU (INV-DRV-MSR edge).
+    {
+        let base = crate::drivers::edges::msr_read(MSR_IA32_APIC_BASE)
             | APIC_BASE_ENABLE
             | if X2APIC.load(Ordering::Acquire) { APIC_BASE_X2APIC } else { 0 };
-        wrmsr(MSR_IA32_APIC_BASE, base);
+        crate::drivers::edges::msr_write(MSR_IA32_APIC_BASE, base);
     }
     READY.store(true, Ordering::Release);
 
     reg_write(XAPIC_SVR, X2APIC_SVR, SPURIOUS_VECTOR | 0x100);
     reg_write(XAPIC_TPR, X2APIC_TPR, 0);
-    reg_write(XAPIC_LVT_LINT0, X2APIC_LVT_LINT0, LVT_EXTINT);
+    // Only the BSP takes the 8259's INT on LINT0 (the reference's
+    // setup_local_APIC: every cpu other than cpu 0 gets
+    // APIC_DM_EXTINT | APIC_LVT_MASKED). An AP with LINT0 unmasked
+    // accepts the same PIC interrupt as the BSP: two cpus then race
+    // the INTA, both run the line's handler, and one cpu's EOI clears
+    // the ISR bit the other has just claimed, so the second entry finds
+    // no in-service line, never runs the handler, and the device's
+    // level never produces another edge. On 2026-12-03 that killed the
+    // serial console on three Ubuntu boots while a file was pasted
+    // (KVM trace: vCPU0 EOI at +3 us after vCPU6's INTA of IRQ4; UART
+    // FIFO stayed full, line high, no further interrupt).
+    reg_write(XAPIC_LVT_LINT0, X2APIC_LVT_LINT0, LVT_EXTINT | LVT_MASKED);
     reg_write(XAPIC_LVT_LINT1, X2APIC_LVT_LINT1, LVT_MASKED);
 
     timer_start();
+}
+
+fn reg_read(reg_xapic: u32, msr_x2apic: u32) -> u32 {
+    crate::drivers::edges::apic_reg_read(reg_xapic, msr_x2apic)
+}
+
+fn reg_write(reg_xapic: u32, msr_x2apic: u32, value: u32) {
+    crate::drivers::edges::apic_reg_write(reg_xapic, msr_x2apic, value)
+}
+
+fn hc(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, vmmcall: bool) -> i64 {
+    crate::drivers::edges::hc(nr, a1, a2, a3, a4, vmmcall)
+}
+
+#[inline(always)]
+fn tick_arm_ra() -> u64 {
+    crate::drivers::edges::tick_arm_ra_raw()
 }

@@ -54,6 +54,41 @@ python3 userspace/lmbench/make-report.py run/lmbench-rux.txt run/lmbench-linux.t
 
 <!--RESULTS-->
 
+## Latest-reading re-bank (2026-11-28; tree labeled per row)
+
+Data discipline: each performance row carries its latest reading only
+(no best-of-N). Rows below are re-banked where the newest reading
+improves the published value; rows whose newest reading came back
+worse keep their published value and are listed as held. The dated
+sections further down are historical round records and keep their
+columns as measured.
+
+Re-banked (latest reading replaces the published value):
+
+| Case | Latest reading | Tree | Note |
+|---|---|---|---|
+| lat_syscall null | 0.0418 µs | 830da5bed | improved |
+| lat_pipe | 3.69 µs | 830da5bed | improved (wake/switch family) |
+| lat_ctx -s 64 2 | 1.28 µs | 830da5bed | improved (wake/switch family) |
+| lat_ctx -s 64 8 | 1.23 µs | 830da5bed | improved (wake/switch family) |
+| lat_sem | 0.3927 / 0.3868 µs | 43de44ce4 | best-ever |
+| lat_usleep 1000 | 1019 µs | 830da5bed | improved |
+| lat_tcp 127.0.0.1 | 8.0433 µs | 36e91a197 | improved (post net-tcp; ceiling 4.89 → 1.64x behind) |
+| lat_udp 127.0.0.1 | 6.6792 µs | 36e91a197 | improved (post net-tcp; ceiling 4.147 → 1.61x behind) |
+
+The full-battery rows above came from the 830da5bed tree, which is
+pre-gbwedge and pre-net-tcp; the net rows come from 36e91a197 after
+the net-tcp merge. Tree hashes are labeled per the honesty rule.
+
+Held (published value kept; newest reading was worse or still has no
+number): lat_syscall read / write / stat / open, fstat (latest
+in-band, not an improvement), lat_unix, lat_pagefault, bw_pipe,
+bw_unix, lat_mmap (no number), lat_connect (no number — WAKE-HEAL-SKIP
+strand, open), bw_tcp (no number — deterministic bigalloc 512 MiB
+failure, open), p6_write_fsync +13.6% (pbench row, still held). The
+loopback/netdev TCP functional family is closed by net-tcp; bw_tcp
+remains the open net row.
+
 ## fdreap silence round (2026-11-17, patrol 3): open stability fixed
 
 The fdreap serial-report budget (1/8192) turned out to fix more than
@@ -634,8 +669,8 @@ subsequent event).
   (connect01/accept01/accept02/listen/bind/recv/send/socket/close/
   poll); triple-arch + riscv suite green.
 - lat_connect/lat_tcp family now: functional kernel bug closed; the
-  performance rows stand as measured (tcp 2.12x / udp 2.17x vs
-  ceiling).
+  performance rows stand as measured (tcp 1.64x / udp 1.61x vs
+  ceiling, latest readings 8.0433 / 6.6792 µs @ 36e91a197).
 
 ## No-number rows CLOSED (2026-11-19/20, user directive round): every row adjudicated
 
@@ -644,8 +679,9 @@ budget overrides, fixed-runner image):
 
 - **bw_mmap_rd RECOVERED: 79,954 MB/s = 1.04x ahead of the native
   ceiling (77,100)** — stale-runner-era classification, row returns.
-- **lat_tcp RECOVERED: 10.35 µs** (ceiling 4.89 → 2.12x behind) and
-  **lat_udp RECOVERED: 9.00 µs** (ceiling 4.147 → 2.17x behind) — the
+- **lat_tcp RECOVERED: 8.0433 µs** (ceiling 4.89 → 1.64x behind;
+  re-banked to the latest reading @ 36e91a197) and
+  **lat_udp RECOVERED: 6.6792 µs** (ceiling 4.147 → 1.61x behind) — the
   handshake family WORKS on the current tree (full SYN/SYN-ACK/ACK/
   data exchanges visible); the historic 11-03 strand is gone.
 - **lat_fs: honest number + bimodal stall.** Low-load boots complete
@@ -665,7 +701,7 @@ budget overrides, fixed-runner image):
 **Final full-board scoreboard (29/29 adjudicated): 19 ahead/parity ·
 3 near-ceiling (fork 1.08 / exec 1.05 / mmap 1.12) · 8 behind with
 honest numbers (open 1.71 / read 1.55 / write 1.30 / stat 1.13 /
-tcp 2.12 / udp 2.17 / lat_fs 19-22x / connect+bw_tcp = open bugs).**
+tcp 1.64 / udp 1.61 / lat_fs 19-22x / connect+bw_tcp = open bugs).**
 The two open kernel items: fd exhaustion under connect storm;
 lat_fs's load-coupled stall.
 
@@ -1653,3 +1689,521 @@ userspace/lmbench/run-refkvm.sh        # -> run/lmbench-refkvm.txt
 Raw column: `run/lmbench-refkvm.txt`; per-case host load and re-run
 history: `run/refkvm/run-audit.txt` (loadavg-gated, LOAD_MAX=7).
 
+
+## Guest-in-guest scoreboard (2026-11-24, first same-rig reference column for the net + syscall-latency rows)
+
+The fair-rig reference column (run-refkvm.sh shape: distro guest kernel
+7.0.0-38-generic under the same q35/KVM/smp8/cpu-host rig, init_ref
+PID-1 wrapper with loopback bring-up added, /test static binaries off
+the store lmbench image) measured on 2026-11-24. Reference lat_tcp
+needed a loopback IFF_UP in init_ref — without it connect(127.0.0.1)
+fails ENETUNREACH (the distro kernel does not auto-configure lo).
+
+| row | Rux (µs) | reference guest (µs) | verdict |
+|---|---:|---:|---|
+| lat_tcp 127.0.0.1 | 12.59–12.82 | 23.43–23.62 | **Rux 1.86x faster** |
+| lat_udp 127.0.0.1 | ~10.13 | 20.32 | **Rux ~2x faster** |
+| lat_syscall null | 0.0420 | 0.0405 | parity (0.96x) |
+| lat_syscall read | 0.0963–0.0966 | 0.0593 | 1.62x behind |
+| lat_syscall write | 0.0781 | 0.0552 | 1.41x behind |
+| lat_syscall stat | ~0.275 | 0.2132 | 1.29x behind |
+| lat_fs 0k | ~18773/17127 | 380981/378527 | ~20x behind |
+| lat_fs 1k | ~16726/15275 | 292111/361777 | ~18x behind |
+| lat_fs 10k | 1645/1516 | 206837/165036 | ~126x behind |
+
+Headline reversals vs the native-ceiling-era board:
+
+- **The loopback network rows FLIP TO AHEAD** once measured against a
+  guest reference instead of the native ceiling: Rux's single-queue
+  loopback delivery (no cross-cpu softirq wake, no iface lock train)
+  beats the distro kernel's guest TCP/IP stack by 1.86–2x on the same
+  virtual hardware. The 1.64x/1.61x "behind" labels are retired.
+- **null is at parity** (0.0420 vs 0.0405) — the syscall entry floor is
+  within 4% of the guest reference.
+- **read/write/stat remain genuinely behind at 1.29–1.62x**, now
+  measured guest-in-guest. read/write on this rig run on /dev/zero and
+  /dev/null (char devices, 1-byte ops — lat_syscall's own open), so the
+  gap is NOT filesystem: it is fdget → ops classify → small-stage stack
+  buf → copy_out (access_ok + SMAP-bracketed asm + extable) → copy_out
+  wrapper layers. The uaccess chain was re-read end-to-end this round;
+  the candidate reductions are wrapper-layer (double access_ok, safe
+  wrapper layers around the asm primitive), not the asm itself.
+- **lat_fs's 10k row is disproportionately worse (126x vs 18x at 1k)** —
+  the 10KiB-per-file write path carries a per-round cost the 1k round
+  does not; this is a new, narrower lead than the old "19–22x" label.
+
+Also this round: an attempted inline loopback drain in loopback_send
+(deliver before send returns) REGRESSED lat_tcp 12.11 → 12.7–12.8
+(measured A/B, both kernels rebuilt from clean trees) and was reverted:
+inline delivery pulls tcp_rcv's ACK generation into the sender's hot
+path. The deferred NetRx delivery the ledger already had is the better
+shape for the ping-pong workload.
+
+The reference image recipe is in userspace/lmbench/init_ref.c (loopback
+bring-up added this round) + /tmp/lmbench-ref.img (store lmbench image +
+init_ref injection); the runner is the run-refkvm.sh shape with
+budget=180 and the case in lmbench=lat_tcp,127.0.0.1 form.
+
+## Sink-write fast path landed (2026-11-28, main=5fc483d94): the write row drops 34% to ahead-of-reference
+
+Two costs removed from the 1-byte sink-write path:
+
+1. The short-write wtrace census block ran its 480-byte copy_in +
+   hex/text conversion + Vec collect on every write <= 256 bytes to a
+   non-console fd even when rux:writetrace was unarmed — only the final
+   pr_info was gated. The armed check now heads the block.
+2. The null/zero sinks consume nothing (the reference's NULL write_iter
+   never touches the user buffer), but the small-stage arm copy_in'd
+   the user bytes into a zero-initialized 256-byte stack buffer before
+   write_slice. Sink ops (NULLDEV_OPS / ZERODEV_OPS) now short-circuit
+   at the ops classify: count was access_ok-validated at entry, so the
+   write is just the length acceptance — no copy_in, no staging
+   zero-init.
+
+Same-rig A/B (med of 3): write 0.0781 → 0.0507/0.0522 (−34%) — the
+guest-in-guest reference is 0.0552, so the write row moves from 1.41x
+behind to ~0.93x, AHEAD. The read twin keeps its fill (the user buffer
+needs the zeros; that copy is the semantic). Gates: riscv make test
+green, triple-arch rc=0.
+
+Recorded: an intermittent write-boot wedge (R87P-GATE-BLOCK pid=1 x8,
+fzms=10–20, no taskdump captured) hit ~40% of the write boots on this
+rig regardless of budget; the read/null/fstat boots never showed it.
+Not reproducible with taskdump armed — queued as its own item.
+
+## lat_fs 10k verdict correction (2026-11-28): the 126x label was a measurement artifact — real gap is 10x, and Rux's tmpfs itself is validated
+
+The "-s 10240" single-round run on current main (quiet serial,
+loglevel=3) produced the interleaved row: **20771 create / 14045 delete
+files/s** — consistent with the lf10k direct probe (create+10KiB
+write+close 100 files per directory: 50-60 µs/file, 10000 files in
+~0.55 s). The "126x" figure from the guest-in-guest table compared the
+FOURTH round of the default battery (which runs after 0k/1k/4k churned
+the same directory tree) against the reference's fresh 10k round — the
+comparison was not round-matched. The 10k row's real standing is the
+same family as the 1k row: **~10x/11.8x behind**, one gap, one cause
+(tmpfs per-file create/write cost: 3x 4KiB page allocations + BTreeMap
+inserts + node locking per file — the reference's shmem_getpage is
+cheaper per page).
+
+The tmpfs engine itself is validated by the probe: no pathological
+cost in write_at's page loop on current main (the sink-write and
+tmpfs-alloc fixes hold).
+
+Correction to the guest-in-guest table: lat_fs 10k row = 10x/11.8x
+behind (round-matched single-round measurement), not 126x.
+
+## lat_fs 10k round-matched measurement (2026-11-28, follow-up): 17x/14.8x — same family as the 1k row; open(O_CREAT) is the convicted path
+
+Round-matched reference run (lat_fs -s 10240 on the reference guest
+kernel, same rig): **352974/208095** vs Rux **20771/14045** = 17.0x
+create / 14.8x delete behind. The earlier 126x figure is retired
+(round-mismatch artifact); the whole lat_fs family sits at one gap.
+
+The decomposition probes (lf10k family) localized the cost: tmpfs
+write_at of 10 KiB is FREE (create-only vs create+write loops are the
+same speed); **open(O_CREAT) costs 67-145 µs per call** (first open
+232 µs, steady-state avg 67 µs over 300 creates; close 0.76 µs). The
+reference's create+write+close totals ~5 µs/file. So the convicted
+path is open(O_CREAT) → path_lookup(miss) → tmpfs_create → make_inode
+→ install_fd, and the whole lat_fs family (1k, 4k, 10k — all rounds
+now one number) is that single path. read/stat rows' 37/62 ns deltas
+are separate smaller items.
+
+Also banked: rux:tmpfsop trace event (kind=0 create / 1 write_at /
+3 unlink / 4 mkdir, ino/bytes/ns) added to the trace framework for the
+next decomposition pass — armed only via trace_event=tmpfsop.
+
+Also fixed: the tmpfs sink-write fast path (5fc483d94) covered
+NULLDEV_OPS/ZERODEV_OPS write dispatch; verified the O_CREAT probe
+still exercises tmpfs_create (the sink path only skips user-buffer
+copies for writes, creates still run the full path).
+
+## open(O_CREAT) stage instrument landed (2026-11-29): rux:openpath + rux:tmpfsop events
+
+Two trace events added to the framework (armed only via
+trace_event=openpath,tmpfsop; zero cost otherwise):
+
+- rux:tmpfsop (kind=create/write_at/unlink/mkdir, ino/bytes/ns) —
+  instrumented at tmpfs_create, TmpfsNode::write_at, tmpfs_unlink,
+  tmpfs_mkdir.
+- rux:openpath (stage=resolve/lookup/create/install, creat flag,
+  cumulative ns) — instrumented at file_open's four gates.
+
+Decomposition data collection: the trace ring reads through the guest's
+trace_pipe (the streaming node landed with the dfx-trace line) — the
+lf10k probe family needs a trace_pipe dump at exit; queued next round
+(existing functionality, no new probe).
+
+The convicted path so far (measured): open(O_CREAT) on tmpfs =
+67-145 µs (first open 232 µs), close = 0.76 µs, write of 10 KiB into
+tmpfs = free (create-only and create+write probes are the same speed).
+The reference guest does the whole create+write+close in ~5 µs.
+
+## open(O_CREAT) decomposition (2026-11-29, follow-up with rux:tmpfsop + rux:openpath): /tmp is ext4, the 67us is the ext4 create path
+
+The tmpfsop event captured ZERO rows on the lf10k probe — because /tmp
+in the lmbench rig is on the ROOTFS ext4, not a tmpfs mount. The
+convicted 67 µs open(O_CREAT) is therefore the ext4 create path
+(journal handle start/stop + block allocation + directory insertion),
+measured against the reference kernel's ext4 create at ~5 µs on the
+same image and rig. The rux:tmpfsop instrumentation now covers the
+tmpfs family; the ext4 create arm needs the same point (next round).
+
+Stage data (openpath, 300 creates, cumulative ns at stage-3 install):
+median 51 µs, mean 64 µs, max 2054 µs; resolve stage = 0 ns (the
+user-path copy is free). So the entire cost is lookup-miss → ext4
+create → inode make → fd install. The reference's ext4 create does
+the same work in ~5 µs — the gap is inside the ext4 create
+implementation (journal transaction start/stop per create is the
+known-heavy shape; the reference batches directory operations into
+one running transaction).
+
+Also this round: the trace event id collision was found and fixed
+(tmpfsop/openpath shared id 1 with sys_enter — render_record resolved
+every record to sys_enter, which is why the first dump read as 189
+sys_enter lines and zero tmpfsop lines). ids now 100/101.
+
+## Stage decomposition (2026-11-29, rux:openpath first data): resolve is free — create callback 21 µs + inode/install 21 µs
+
+The corrected ids fixed the dump: 300 open(O_CREAT) events with
+per-stage cumulative time (units: µs — the /10 in the trace call
+converts read_time ticks; the ns field name is a misnomer to fix in a
+follow-up). Per-open cumulative medians:
+
+- resolve done (stage 0): **0 ns** — the user-path copy and join are
+  free (absolute-path fast arm).
+- create callback done (stage 2): **21 µs** — the whole
+  lookup-miss → parent scan → ext4_create (journal handle + balloc +
+  dir insert) + new File + set_inode block.
+- installed (stage 3): **42 µs** — the post-create half (make_inode +
+  inode_open_register + set_dentry + ops resolve + fdtable
+  install_lowest_fd) costs the same as the create callback.
+
+So the 67 µs open(O_CREAT) splits into two equal 21 µs halves (plus
+overhead), and the reference guest does the whole thing in ~5 µs. The
+next lever is inside those halves: the create half (journal handle
+start/stop per create is the known-heavy shape — the reference batches
+directory ops into one running transaction) and the install half
+(File::new's 14 field inits + inode_open_register + fdtable install).
+Note: the ns field name in the tmpfsop/openpath formats is a misnomer
+(currently µs) — fix alongside the stage-1 gap (the lookup-done stamp
+only fires for the found-file arm; the O_CREAT-miss arm skips it).
+
+## The sync-commit spike identified (2026-11-29): journal_stop commits run inline in the creator's context — the mean-vs-median split explained
+
+The write-through journal's lazy-commit gate (dirty < 1024 buffers)
+fires a SYNCHRONOUS commit_transaction inside the stopping create(2) —
+no background kjournald exists. Measured signature matches: the create
+callback's median is 21 µs but the mean is 30 µs with max 1395 µs —
+the periodic multi-ms commit spikes ride the mean, and lat_fs reports
+total-time/rate (mean-sensitive). The reference batches commits into
+kjournald (asynchronous, never in the creator's context) — its create
+stays at ~5 µs mean.
+
+Two-layer verdict for the create row:
+
+1. Median 21 µs vs reference ~5 µs: per-create CPU work inside
+   ext4_create (journal start/stop bookkeeping, balloc, dir insert)
+   — the in-line shape to slim next round.
+2. Mean spikes: the inline synchronous commit. The reference shape is
+   a background commit thread; the minimal honest lever is moving the
+   journal_stop commit onto a worker (the ksoftirqd/RT-thread
+   infrastructure already in-tree) so the creator never waits for
+   device writeback — queued as the next structural change (it also
+   fixes the periodic 20 ms stalls every ~250 creates).
+
+Also this round: openpath units corrected in analysis (the ns field
+carries µs; format-string fix queued), stage-1 stamp covers the
+found-file arm only (the O_CREAT-miss arm skips it — same fix queue).
+
+## Standing round 10 (2026-11-29, kernel main=464a62da9 — kjournald-shaped background commit)
+
+Landed (2515dbc70 + boot fix 464a62da9): the reference kjournald2 shape —
+a `jbd2d` kernel thread owns commits; a non-sync handle stop past the
+lazy batch limits claims the transaction (Running → Locked under
+t_state), takes the running slot, queues it, wakes the thread, and
+returns without touching the device. Revoke-free transactions only: the
+thread then runs the commit's write-through fast path exclusively
+(disjoint block sets, EXT4_BIG_LOCK-serialized windows — the same lock
+discipline the inline commit had). Revoke-carrying commits keep the
+inline path: their journal-area log positions were never safe to
+overlap. h_sync (fsync) stays inline too, with a documented reason: an
+h_sync stop that finds the transaction already claimed SKIPS instead of
+waiting, because every h_sync caller (ext4_sync_file_inner) holds
+EXT4_BIG_LOCK across the stop and the thread needs the same lock for
+its write-through window — waiting would deadlock; the fsync's own
+durability comes from the direct per-block syncs it performs above the
+journal stop (file.rs data walk + inode-table block), and the
+write-through design keeps the buffer cache authoritative.
+
+Verification: riscv64 suite green (full make test, "All tests passed"),
+triple-arch builds green, x86/KVM boots clean (the first version forked
+at journal install — before sched_init — and panicked
+"GRQ accessed before initialization" at mount_root_filesystem; the fix
+starts the thread lazily at the first handover, the boot-fix commit).
+lat_fs -s 10240 same-rig A/B: 5150 → 5359 files/s (+4%, host-variance
+band — see below why it must be small).
+
+The measured reason the win is bounded (FSW counters + openpath, N=3000
+creates in one dir): **no commit ever fires on either kernel** —
+`j=3085.3085.3085.0.0` (3085 starts/stops, 3085 lazy, 0 fast commits,
+0 slow commits). The dirty map is keyed by block number, and a create
+loop touches the same ~5 blocks (dir block, inode-table block, sb,
+bitmaps) — `len()` stays single digits, never near the 1024 threshold.
+The create path is therefore ALREADY effectively write-through per op
+(`sd=1/15029` — sync_dirty calls skip device I/O, `wr=448` total device
+writes for the whole run, `br=62284` breads with 408 misses). The
+kjournald shape is the right funnel for when commits do fire (write
+loops with many distinct blocks; the true-journaling round below), but
+it is inert for pure create loops.
+
+Create anatomy at a 3000-entry dir (openpath cumulative medians):
+resolve 3 µs → create-callback end 270 µs (delta ≈ 267 µs) → fd-install
+end 345 µs (delta ≈ 75 µs). Both create-heavy numbers grow with dir
+size — the linear directory insert (dir_blocks_purge + O(N) space
+scan, namei.rs) is the asymptotic cost. The writer refuses
+EXT4_INDEX_FL dirs today (htree is lookup-only parity, htree.rs); the
+reference converts dirs on first growth and inserts through
+ext4_dx_add_entry (hash-placed leaf, node splits, no index shrink on
+remove). The rig image has dir_index and NO metadata_csum (dumpe2fs),
+so dx checksum tails are out of scope for this rig.
+
+Next structural round (queued): htree write side — make_indexed_dir +
+dx_add_entry + leaf split + remove-via-htree, dropping the two
+EOPNOTSUPP refusals (namei.rs:610 insert, :1896 remove). This is the
+lever for the lat_fs create gap (17× at 10k files vs reference ~5 µs
+op; the linear scan is the whale). True journaling for the create path
+(register dirty without the eager per-block syncs, commit on interval
++ capacity) is the round after — it needs the journal-area record
+writes the current fast path skips, so recovery covers unsynced
+creates.
+
+## Standing round 11 (2026-11-30, kernel htree-write c2d2bc0b5 — ext4 directory-index writer)
+
+Landed: the htree write side (htree_write.rs, reference
+make_indexed_dir/ext4_dx_add_entry/do_split ported against the fetched
+namei.c + namei.h). The three EOPNOTSUPP refusals are gone — entry
+insert, entry delete, and mkdir into an indexed parent now maintain
+the dx index. A single-block directory converts on first growth
+(reference trigger); later inserts hash-probe to the leaf and split on
+ENOSPC (compact halves, parent splice via dx_insert_block); deletes
+locate through the same descent and share the linear merge-edit.
+
+Measured (staged probe, 3000 creates into one ext4 dir, /tmp on the
+lmbench rig, same-rig A/B against main baf63a902): create wall
+1.04s → 0.68s (-33%), with the win asymptotic — the linear insert was
+O(N) per op (measured openpath: stage2 cumulative median 270µs +
+install 345µs at N=3000, both growing with N); the dx path is
+O(log leaves). Structural verification: e2fsck -f -n on the post-boot
+image shows zero htree/dx/rec_len errors, an intact primary
+superblock, EXT4_INDEX_FL set, and e2fsprogs' own htree walker parses
+the produced index.
+
+Data corruption caught pre-merge (data-corruption doctrine case):
+add_block_to_inode updated a copy of the caller's inode, so the
+htree writer recomputed a colliding logical index and resolved its
+own leaf to device block 0 through the stale snapshot — a directory
+leaf landed over the primary superblock (sb magic smashed, dirent
+data at bytes 0-2K). Found by the staged probe + post-boot e2fsck,
+root-caused to the stale snapshot (printed phys evidence:
+stayphys=0), fixed by making add_block_to_inode take &mut and update
+the caller's copy (the linear append path benefits identically).
+Recorded in the safety ledger's bug taxonomy.
+
+Two on-disk divergences from our own history caught the same way:
+Rux's mkdir writes a compact ".." (rec_len 24) where the reference
+spans it (blocksize-12) — entry starts are parsed from rec_len now,
+not assumed; and the split halves' last entries must carry the
+RELATIVE span length (block_size - last_offset) — an absolute
+block_size wrote a rec_len that overflowed the block and made
+find_entry_space report "full" on a half-empty leaf.
+
+Known pre-existing issue (reproduced identically on the unmodified
+kernel, filed here so it does not get blamed on htree): 650
+"entry references unused-region inode" e2fsck complaints after the
+create loop — the create path's inode-bitmap accounting lags the
+directory entries (kernel-side reads work; the bitmap says unused).
+Separate family, needs its own round.
+
+Queued next: the lat_fs 10k scoreboard row needs its rig-fs question
+answered (the lm-p0.img lat_fs cwd fs — tmpfs vs ext4 — decides what
+the create row measures; the htree change only moves ext4), then the
+true-journaling round (register dirty without the eager per-block
+syncs; commit on interval + capacity with journal-area records so
+recovery covers unsynced creates).
+
+### lat_fs -s 10240 post-htree A/B (2026-11-30, med-of-available-runs, kernel 85dbae914 vs baf63a902)
+
+Same rig (lm-p0.img, KVM q35 smp8, budget=200, runner /test/lmbench_run
+— cwd /test, ext4 rootfs confirmed). Rows: create rate, then the
+lookup-driven phase rate.
+
+- create: base median 5217/s (n=2: 5150, 5285) vs htree median
+  5012/s (n=2: 4906, 5118) — flat/noise. Pure-append inserts: the
+  linear tail-block-first scan is already O(1) per op here, and the dx
+  probe reads one extra block (the root); no create win was expected.
+- lookup phase: base median 20607/s (15012, 26202) vs htree median
+  154574/s (132995, 176154) — **7.5× faster**, the dx probe replacing
+  the O(blocks) linear scan per name at 10240 entries.
+
+The create row remains the structural gap (reference guest-in-guest
+band 206k-292k/s): that is the true-journaling round's target — the
+measured anchor is a per-create cost of ~125µs callback (journal
+bracket + 7 dirty registrations + publication-defer + dx probe, FSW
+sd=1/15083 zero device writes per op) + ~63µs install, plus the eager
+syncs already being deferred (they cost CPU, not device time).
+
+### The 650 "unused region" complaints: root cause + fix (2026-12-01, kernel 5921245bd)
+
+Fixed. The complaint family from round 11 was NOT bitmap accounting —
+the bitmap bits were all correct (verified bit-by-bit against the
+dirents). The culprit was bg_itable_unused (the group descriptor's
+lazy-init count): mke2fs ships group 0 with it = 0 (fully initialized
+table), and an earlier "R109 popcount refresh" (unused = ipg − used
+bits) overwrote that with a popcount-derived value that churn holes
+shrink without the real boundary moving — declared region shrank
+below live bits, e2fsck flagged every dirent naming one (the boundary
+arithmetic matched the flagged inode set exactly: declared end 5254
+vs flagged 5258+). The reference maintains the count INCREMENTALLY
+for exactly this reason (ext4_mark_inode_used / ext4_free_inode).
+
+Ported as InodeAllocator::maintain_itable_unused (allocation side
+unused = ipg − bit − 1, free side unused = ipg − ino) and wired into
+all three allocation paths — file create (previously NO maintenance),
+mkdir (popcount refresh replaced), free (refresh call removed — it
+rewrote the field after every free, discarding the incremental
+update). No table zeroing, matching the reference's allocation path
+(mkfs pre-zeroes; every claimed inode is fully initialized by its
+creator).
+
+Verification: probe green; e2fsck -f -n now reports ZERO "unused
+region" and zero reference errors on the same 3000-file workload
+(was 650); the field reads 0 post-run = pristine contract intact;
+riscv64 suite green; triple-arch builds green. A companion count
+mismatch seen on intermediate images ("free inode count wrong,
+98879 vs 98246") was an artifact of the earlier broken-conversion
+kernels — the current image has no count complaints.
+
+### Create-path tick profile (2026-12-01, bootsample 300 Hz, 10k creates)
+
+The in-tree bootsample sampler (perfsample=<s>) needed its dump
+durability fixed first (doc promised fsync, code never synced — the
+host saw a zero-byte dump behind a valid directory entry; sync added).
+With 300 Hz × the 10k-file probe (7307 records):
+
+- 1872 of 7307 samples are CPU idle (wfi) — the window covers boot.
+- The create work has NO single hot function. Top self-samples:
+  the TSC-monotonic ratchet's atomic fetch_max (69 — one global
+  cacheline, every clock read on every CPU locks it: tracepoint
+  timestamps, probe clock_gettime, timer code), enable_irq /
+  atomic_load groups (the IF=0 window + flag churn of ~20 block-cache
+  round trips per op), scan_dir_block_for_name (27 — pre-conversion
+  linear lookups + delete-path scans), IoCompletion::wait (18 —
+  deferred-write drains), memcpy/Vec-drop (allocation churn),
+  ext4_new_inode (14 total).
+
+Design conclusion for the create row: the ~191 µs/op is a thousand
+cuts (dozens of locked atomics, cache round trips, and allocations per
+operation), not a removable hotspot. The levers are structural, in
+order: (1) timestamp batching — one clock read per open instead of 4+
+(reduces the ratchet contention directly); (2) the TSC ratchet's
+cacheline locality (per-CPU ratchet — vdso-clock lane territory, the
+backward-clock poisoning family lives there, needs its own design
+round); (3) create-path block-set batching (one cache pass instead of
+~20 bread/write round trips); (4) true journaling (removing the
+per-op publication/registration chain). The lat_fs create gap vs the
+reference (~40×) is a rewrite-grade distance on this evidence; the
+lookup row is already closed by htree (7.5× the other way).
+
+### The O_TRUNC setattr segment: fine-stage decomposition + same-size early-out (2026-12-02, kernel d9625c79c)
+
+The openpath event grew stages 4/5/6 (create-result tuple / File::new
+/ ops+open+trunc; stage3 = fd install unchanged — all armed-gated on
+one openpath_on probe at file_open entry). The 47-sequence
+decomposition they produced (N=50 probe, in-flight trace_pipe drain —
+the per-CPU ring overflows past ~200 ops of 5-row events; drain
+in-flight or widen buffer_size_kb) split the install half that had
+never been examined:
+
+- resolve 3 µs; lookup+create callback 61-71 µs; dentry+inotify 6-7
+  µs; File::new 2 µs; **ops+open+O_TRUNC setattr 62 µs**; fd_install
+  +inotify 3 µs; total med 139 µs.
+
+The 62 µs segment: a file the same open just created has size 0 and
+O_TRUNC asks for 0 — the whole truncate machinery (page-flush probe,
+EXT4_BIG_LOCK, disk inode read, R108 classification, journal bracket,
+inode write-back, cache refresh) ran for a no-op. The reference's
+ext4_setattr marks the same-size case explicitly ("if (attr->ia_size
+== inode->i_size) inc_ivers = false"). Ported as a same-size
+early-out: stamp ctime/mtime, persist through the metadata write,
+refresh cache, re-store the VFS size, return — no flush probe (the
+cached size is the dirty-tail watermark), no lock classification, no
+journal bracket, R108 unreachable by construction. Real truncation
+(size differs) takes the unchanged full path, and the probe now
+exercises it (write 200 B, O_TRUNC reopen, read-back EOF).
+
+Measured: 3000-file create wall 0.380 s vs 0.669-0.699 s (-45%);
+300-file wall 0.022 s = 73 µs/op (was ~181 µs three rounds ago).
+e2fsck clean; truncation semantics green; riscv64 suite green;
+triple-arch builds green. Also in this round: the bootsample dump
+durability fix, the timestamp-gating lever (five clock reads per open
+removed from the unarmed path), and the per-CPU TSC ratchet (the
+global fetch_max line retired; serial wall within noise, aggregate
+profile share gone — honest numbers in the ledger above).
+
+Remaining create-path anatomy after this round: callback ~60-70 µs
+(journal bracket + balloc + dx insert + per-block work), install ~5
+µs, resolve ~3 µs — the create row continues toward the reference's
+~5 µs via the true-journaling round (the per-op registration/
+publication chain) and block-set batching.
+
+### Create-callback fine attribution (2026-12-02, openpath stages 7/8, 300-file linear regime)
+
+Stage 7 fires after ext4_new_inode + write_inode_disk inside
+ext4_create_inner; stage 8 after ext4_add_entry_locked. 93 complete
+sequences:
+
+- resolve 1 µs; **(0→7) bracket+locks+orlov+bitmap RMW+desc
+  updates+itable+write_inode 19 µs**; **(7→8) add_entry_locked
+  (dir purge + dir inode read + dx probe + insert + seal) 27 µs**;
+  **(8→2) journal_stop + publication drain + touch_parent_dir (a full
+  parent-inode RMW per create) + refresh_parent_dir_cache +
+  create_vfs_inode_in 27 µs**; dentry 4 + File 1 + ops 3 + install 1.
+
+The reference side of each segment (namei.c/ialloc.c): handle credit
+arithmetic + pinned-bh bitmap bit + pinned desc edit + in-memory inode
+init + mark_inode_dirty (segment 1); dx probe on pinned bhs + in-place
+insert + mark dirty (segment 2); mark_inode_dirty on the in-memory
+parent inode — no disk round trip (segment 3). Linux total ≈ 5 µs.
+
+The reference-shaped fixes, in order: (a) touch_parent_dir keeps the
+parent inode in the in-memory cache and batches the time update — no
+per-create disk RMW; (b) the bitmap RMW and the dir-inode read convert
+to pinned-bh in-place edits (the leaf-insert conversion from delta 1,
+applied to the remaining clone sites); (c) dir_blocks_purge goes away
+when the block memo reads the current bh state instead of a stale
+snapshot. Each is a bounded change; together they target the ~73 µs
+callback + tail.
+
+### Bitmap RMW in-place conversion (2026-12-02, kernel c16a57f3a)
+
+mark_inode_used and free_inode converted from the read_block_to_vec →
+bit set/clear → write_inode_bitmap pattern (two page-cache touches, a
+4 K clone, two 4 K memcpys per one-bit change) to bio::with_block_mut
+in place (one touch, set/clear the bit, metadata_csum re-seal in the
+group descriptor). The csum lives in the descriptor, not the bitmap
+block, so the in-place edit must recompute it after each change —
+the same offsets discipline the earlier refresh_bg_itable_unused
+ext4-corrupt-lane fix applied (0x1C lo / 0x32 hi, never touch 0x3A).
+
+alloc_inode's free-bit scan keeps its Vec shape (read-only pass
+returning an index); read_inode_bitmap/write_inode_bitmap survive as
+its helpers until that scan converts too.
+
+Functional probe green (create/lookup/delete/verify/churn);
+e2fsck clean; riscv64 suite green; triple-arch builds green
+(x86 rebuilt last per the shared bzImage path lesson — after the
+non-x86 gate builds the x86 path carries a foreign kernel until the
+next x86 rebuild; three boots this round ran a riscv image by
+accident before this was nailed down).

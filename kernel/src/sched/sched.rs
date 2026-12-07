@@ -24,6 +24,11 @@
 //!
 //! Raw pointers are used to avoid borrow checker limitations, which is common
 //! practice in OS kernel development.
+#![forbid(unsafe_code)]
+
+// unsafe-home2 repatriation imports: the returned boot helpers address
+// the floor's GRQ/idle-storage statics (pub(crate) since the move).
+use crate::sched::edges::{GRQ_READY, IDLE_TASK_STORAGES, __secondary_idle_tasks};
 
 use crate::errno;
 use crate::process::task::{Task, TaskState, SchedPolicy, Pid, PICK_LIVE, PICK_PICKED};
@@ -82,14 +87,15 @@ pub struct GlobalRunQueue {
     /// Total runnable task count (read atomically for idle checks)
     pub nr_running: core::sync::atomic::AtomicUsize,
     /// Bitmap of idle CPUs: bit N = 1 means CPU N is idle
-    idle_cpus: core::sync::atomic::AtomicU32,
+    pub idle_cpus: core::sync::atomic::AtomicU32,
 }
 
 /// Rotating scan start for find_idle_cpu (review batch 8 — idle spreading).
 static LAST_IDLE_HINT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-unsafe impl Sync for GlobalRunQueue {}
+// Send/Sync commitment moved to the subsystem's one audited unsafe
+// file (crate::sched::edges, unsafe.rs) — mainline consolidation.
 
 impl GlobalRunQueue {
     /// Create a new GlobalRunQueue (NOT const — BTreeMap::new() is not const).
@@ -327,9 +333,10 @@ fn dl_ns_to_jiffies(delta_ns: u64) -> u64 {
 /// The single BTreeMap insert here is the same order of allocation the
 /// class-queue inserts already perform under this lock.
 fn arm_dl_replenish_timer(task: *mut Task) {
-    // SAFETY: callers pass a validated, poison-checked Task pointer.
-    unsafe {
-        let dl = (*task).dl_entity();
+    // INV-SCE-2: callers pass a validated, poison-checked Task pointer.
+    {
+        let task = crate::sched::edges::task_shared(task);
+        let dl = task.dl_entity();
         // Already armed and still pending (timer ids are one-shot)?
         let cur = dl.replenish_timer.load(core::sync::atomic::Ordering::Acquire);
         if cur != 0 && crate::timer::timer_pending(cur) {
@@ -339,7 +346,7 @@ fn arm_dl_replenish_timer(task: *mut Task) {
         let deadline = dl.deadline.load(core::sync::atomic::Ordering::Acquire);
         let delta_ns = deadline.saturating_sub(now);
         let expires = crate::drivers::timer::get_jiffies() + dl_ns_to_jiffies(delta_ns);
-        let id = crate::timer::add_timer_wakeup(expires, (*task).pid());
+        let id = crate::timer::add_timer_wakeup(expires, task.pid());
         if id != 0 {
             dl.replenish_timer.store(id, core::sync::atomic::Ordering::Release);
         }
@@ -353,21 +360,21 @@ fn arm_dl_replenish_timer(task: *mut Task) {
 /// the runnable set (INTERRUPTIBLE, so the upcoming __schedule treats it as
 /// a blocker instead of demanding a requeue link), and arm the replenish
 /// timer for its deadline. Idempotent.
-unsafe fn dl_throttle(task: *mut Task) {
-    let dl = (*task).dl_entity();
+fn dl_throttle(task: &mut Task) {
+    let dl = task.dl_entity();
     if dl.dl_throttled.load(core::sync::atomic::Ordering::Acquire) {
         // A second exhaustion report for an already-throttled task can only
         // be a straggler tick — but its timer may have fired and failed to
         // re-arm, so refresh it.
-        arm_dl_replenish_timer(task);
+        arm_dl_replenish_timer(core::ptr::from_mut(task));
         return;
     }
     dl.dl_throttled.store(true, core::sync::atomic::Ordering::Release);
     // Only RUNNING tasks are on a CPU; anything else is already blocking.
-    if (*task).state() == TaskState::new(TaskState::RUNNING) {
-        (*task).set_state(TaskState::new(TaskState::INTERRUPTIBLE));
+    if task.state() == TaskState::new(TaskState::RUNNING) {
+        task.set_state(TaskState::new(TaskState::INTERRUPTIBLE));
     }
-    arm_dl_replenish_timer(task);
+    arm_dl_replenish_timer(core::ptr::from_mut(task));
 }
 
 // ==================== RT bandwidth throttling (batch 8 MED) ====================
@@ -401,97 +408,6 @@ fn rt_throttled(cpu: usize) -> bool {
     cpu < MAX_CPUS && RT_THROTTLED[cpu].load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// timer-gap lane: periodic pinned-RT wedge-state dump (rt2xdbg=1,
-/// cpu-0's tick only, every 32 jiffies): the slot, idle bit,
-/// need_resched, the global/class counters, the RT bitmap words, and the
-/// per-prio linked pids with their ownership bits — decides between
-/// "linked but never walked", "unlinked while runnable", and
-/// "counter desync" in one read.
-fn rt_wedge_dump_tick(cpu: usize) {
-    if cpu != 0 || crate::cmdline::get_param("rt2xdbg").as_deref() != Some("1") {
-        return;
-    }
-    use crate::dfx::taskdump::putc_brief as putchar;
-    fn ph(mut v: u64) {
-        for _ in 0..16 {
-            let n = (v >> 60) as u8;
-            putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-            v <<= 4;
-        }
-    }
-    static LASTJ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    let now = crate::drivers::timer::get_jiffies();
-    let last = LASTJ.load(core::sync::atomic::Ordering::Acquire);
-    if now.wrapping_sub(last) < 32
-        && LASTJ
-            .compare_exchange(last, now, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
-            .is_err()
-    {
-        return;
-    }
-    // SAFETY: read-only diagnostics under the GRQ lock; all task
-    // pointers come from the RT lists (linked tasks cannot be freed).
-    unsafe {
-        let g = grq().lock_irqsave();
-        let slot = cpu_state(0).current;
-        let slot_pid = if slot.is_null() { u32::MAX } else { (*slot).pid() };
-        let idle_bit = (grq().idle_cpus.load(core::sync::atomic::Ordering::Acquire) & 1) != 0;
-        let nr = g.nr_running.load(core::sync::atomic::Ordering::Acquire);
-        let rt_nr = g.rt_rq.nr_running();
-        let w0 = g.rt_rq.bitmap_word(0);
-        let w1 = g.rt_rq.bitmap_word(1);
-        for &b in b"WEDGE jif=" { putchar(b); }
-        ph(now);
-        for &b in b" slot_pid=" { putchar(b); }
-        ph(slot_pid as u64);
-        for &b in b" idlebit=" { putchar(b); }
-        ph(idle_bit as u64);
-        for &b in b" nrsched=" { putchar(b); }
-        ph(need_resched() as u64);
-        for &b in b" nr=" { putchar(b); }
-        ph(nr as u64);
-        for &b in b" rt_nr=" { putchar(b); }
-        ph(rt_nr as u64);
-        for &b in b" bm0=" { putchar(b); }
-        ph(w0);
-        for &b in b" bm1=" { putchar(b); }
-        ph(w1);
-        putchar(b'\n');
-        // Walk every set prio's list (max 6 tasks printed).
-        let mut printed = 0;
-        for word_idx in 0..2usize {
-            let word = if word_idx == 0 { w0 } else { w1 };
-            let mut remaining = word;
-            while remaining != 0 && printed < 6 {
-                let bit = remaining.trailing_zeros() as usize;
-                remaining &= remaining - 1;
-                let prio = 99 - (word_idx * 64 + bit);
-                g.rt_rq.walk_prio(prio as usize, &mut |t: *mut Task| {
-                    if printed >= 6 || t.is_null() {
-                        return;
-                    }
-                    printed += 1;
-                    for &b in b"  RTQ pid=0x" { putchar(b); }
-                    ph((*t).pid() as u64);
-                    for &b in b" p=" { putchar(b); }
-                    ph(prio as u64);
-                    for &b in b" mask=" { putchar(b); }
-                    ph((*t).cpus_allowed() as u64);
-                    for &b in b" st=0x" { putchar(b); }
-                    ph((*t).state().bits() as u64);
-                    for &b in b" oncpu=" { putchar(b); }
-                    ph((*t).on_cpu() as u64);
-                    for &b in b" claim=" { putchar(b); }
-                    ph((*t).running_on_cpu.load(core::sync::atomic::Ordering::Relaxed) as u64);
-                    for &b in b" pk=" { putchar(b); }
-                    ph((*t).pick_state() as u64);
-                    putchar(b'\n');
-                });
-            }
-        }
-    }
-}
-
 /// Per-tick RT bandwidth accounting. Called from scheduler_tick with the
 /// ticking CPU's current task (no locks — plain atomics).
 fn rt_bandwidth_tick(cpu: usize, current: *mut Task) {
@@ -510,37 +426,19 @@ fn rt_bandwidth_tick(cpu: usize, current: *mut Task) {
         RT_PERIOD_START[cpu].store(now, core::sync::atomic::Ordering::Release);
         RT_TIME_USED[cpu].store(0, core::sync::atomic::Ordering::Release);
         if RT_THROTTLED[cpu].swap(false, core::sync::atomic::Ordering::AcqRel) {
-            // timer-gap lane: throttle LIFT (rt2xdbg=1, cpu-0, 32 lines)
-            if cpu == 0 && crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1") {
-                static TLN: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if TLN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    for &b in b"RT-THROTTLE-LIFT cpu=0\n" { putchar(b); }
-                }
-            }
             set_need_resched();
         }
         return;
     }
 
     // SAFETY: current is this CPU's current task, paused inside the tick.
-    unsafe {
-        let policy = (*current).policy();
+    {
+        let policy = crate::sched::edges::task_shared(current).policy();
         if matches!(policy, SchedPolicy::Fifo | SchedPolicy::Rr) {
             let used = RT_TIME_USED[cpu].fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
             if used >= RT_RUNTIME_JIFFIES
                 && !RT_THROTTLED[cpu].swap(true, core::sync::atomic::Ordering::AcqRel)
             {
-                // timer-gap lane: throttle SET (rt2xdbg=1, cpu-0, 32 lines)
-                if cpu == 0 && crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1") {
-                    static TSN: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0);
-                    if TSN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
-                        use crate::dfx::taskdump::putc_brief as putchar;
-                        for &b in b"RT-THROTTLE-SET cpu=0\n" { putchar(b); }
-                    }
-                }
                 set_need_resched();
             }
         }
@@ -588,7 +486,7 @@ impl<'a> GrqGuard<'a> {
         // ahead of the word (the orphaned-word producer).
         grq_site_mark_at(cpu, 0);
         // SAFETY: we hold the GRQ lock via this guard, so the unlock is valid.
-        unsafe { (*self.grq).lock.unlock() };
+        crate::sched::edges::grq_ptr_mut(self.grq).lock.unlock();
         core::mem::forget(self);
         flags
     }
@@ -598,14 +496,14 @@ impl core::ops::Deref for GrqGuard<'_> {
     type Target = GlobalRunQueue;
     fn deref(&self) -> &Self::Target {
         // SAFETY: we hold the GRQ lock via this guard, so shared access is valid.
-        unsafe { &*self.grq }
+        crate::sched::edges::grq_ptr_shared(self.grq)
     }
 }
 
 impl core::ops::DerefMut for GrqGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: we hold the GRQ lock via this guard, so exclusive access is guaranteed.
-        unsafe { &mut *self.grq }
+        crate::sched::edges::grq_ptr_mut(self.grq)
     }
 }
 
@@ -622,7 +520,7 @@ impl Drop for GrqGuard<'_> {
         // grq-source-fix: site-clear + the single word store below —
         // no separate tracker step (see lock_irqsave_site).
         grq_site_mark_at(cpu, 0);
-        unsafe { (*self.grq).lock.unlock() };
+        crate::sched::edges::grq_ptr_mut(self.grq).lock.unlock();
         crate::arch::cpu::restore_irq(self.flags);
     }
 }
@@ -637,21 +535,21 @@ impl core::ops::Deref for GrqPlainGuard<'_> {
     type Target = GlobalRunQueue;
     fn deref(&self) -> &Self::Target {
         // SAFETY: we hold the GRQ lock via this guard, so shared access is valid.
-        unsafe { &*self.grq }
+        crate::sched::edges::grq_ptr_shared(self.grq)
     }
 }
 
 impl core::ops::DerefMut for GrqPlainGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: we hold the GRQ lock via this guard, so exclusive access is guaranteed.
-        unsafe { &mut *self.grq }
+        crate::sched::edges::grq_ptr_mut(self.grq)
     }
 }
 
 impl Drop for GrqPlainGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: we hold the GRQ lock via this guard; Drop runs exactly once.
-        unsafe { (*self.grq).lock.unlock() };
+        crate::sched::edges::grq_ptr_mut(self.grq).lock.unlock();
         crate::interrupt::preempt::preempt_count_sub(
             crate::interrupt::preempt::PREEMPT_OFFSET,
         );
@@ -671,7 +569,7 @@ pub struct PerCpuState {
 }
 
 impl PerCpuState {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             current: core::ptr::null_mut(),
             idle: core::ptr::null_mut(),
@@ -682,11 +580,11 @@ impl PerCpuState {
 
 // ==================== Static Instances ====================
 
-/// Global run queue — MaybeUninit because GlobalRunQueue::new() is not const.
-static mut GRQ: core::mem::MaybeUninit<GlobalRunQueue> = core::mem::MaybeUninit::uninit();
-
-/// Whether GRQ has been initialized
-static GRQ_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+// GRQ and GRQ_READY moved into the framework edges module (unsafe-slim
+// L1): the MaybeUninit boot-provenance accesses live in
+// sched::edges under INV-SCE-3; this file reads them through
+// edges::grq_ref()/edges::grq_mut() and initializes through the
+// claim/stage/publish protocol.
 
 /// gw1 (oh-launch round 6) introduced GRQ_HELD — a per-CPU positive-
 /// knowledge bool written at acquire/release — so the death path could
@@ -704,75 +602,6 @@ static GRQ_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// crime-scene dump's holder/waiter roles, and the terminal release's
 /// ownership proof. The unreachable-state detector lives in
 /// `RawSpinlock::holder_cpu` (debug_assert, hot-path rules).
-
-/// A diagnostic report CAPTURED under the GRQ and EMITTED after the lock
-/// is released (grq-lock-1st).
-///
-/// printk is not lock-free: its ring-buffer write ends in
-/// `KMSG_READ_WQ.wake_up_all()`, whose waitqueue lock is held across
-/// `wake_up_process` -> `wake_up_enqueue_opt` -> `grq().lock_irqsave()`.
-/// A report issued while the GRQ is held therefore re-acquires the GRQ
-/// on the same cpu — the non-reentrant spinlock then spins forever with
-/// IRQs off (the "IRQs-dead GRQ holder" wedge) — and against another cpu
-/// it is the textbook ABAA (this cpu: GRQ -> WQ; the other: WQ -> GRQ).
-/// The capture-then-emit shape keeps every field's value exact (they are
-/// read under the lock) while moving the report itself out of the
-/// critical section.
-#[derive(Clone, Copy)]
-pub struct GrqPendingReport {
-    /// Which report this is (see the `GRQ_RPT_*` constants).
-    pub kind: u8,
-    pub a: u64,
-    pub b: u64,
-    pub c: u64,
-    pub d: u64,
-    pub e: u64,
-    pub comm: [u8; 16],
-}
-
-/// Report kinds for [`GrqPendingReport`].
-pub const GRQ_RPT_COUNTER_RESYNC: u8 = 1;
-pub const GRQ_RPT_SHOUT_RETIRED: u8 = 2;
-pub const GRQ_RPT_STRAND_ID: u8 = 3;
-pub const GRQ_RPT_STRAND_ID_NOTRACE: u8 = 4;
-
-/// Emit reports captured under the GRQ. Call AFTER the guard is dropped.
-pub fn emit_grq_reports(reports: &[GrqPendingReport]) {
-    for r in reports {
-        let cl = r.comm.iter().position(|&b| b == 0).unwrap_or(16);
-        let comm = core::str::from_utf8(&r.comm[..cl]).unwrap_or("?");
-        match r.kind {
-            GRQ_RPT_COUNTER_RESYNC => {
-                crate::pr_warn!("STRAND-COUNTER-RESYNC cfs was={} now={}", r.a, r.b);
-            }
-            GRQ_RPT_SHOUT_RETIRED => {
-                crate::pr_warn!("SWOUT-STALE-RETIRED cpu={} pid={}", r.a, r.b);
-            }
-            GRQ_RPT_STRAND_ID => {
-                crate::pr_warn!(
-                    "STRAND-ID pid={} comm={} st={:#x} qword={:#x} pk={} linked=true ago={}",
-                    r.a,
-                    comm,
-                    r.b,
-                    r.c,
-                    r.d,
-                    r.e,
-                );
-            }
-            GRQ_RPT_STRAND_ID_NOTRACE => {
-                crate::pr_warn!(
-                    "STRAND-ID pid={} comm={} st={:#x} qword={:#x} pk={} linked=true trace=none",
-                    r.a,
-                    comm,
-                    r.b,
-                    r.c,
-                    r.d,
-                );
-            }
-            _ => {}
-        }
-    }
-}
 
 // ==================== GRQ SITE STAMP — the holder-naming rig (grq-lock-1st) =
 //
@@ -838,28 +667,6 @@ pub static GRQ_SITE_FP: [core::sync::atomic::AtomicU64; MAX_CPUS] =
 pub static GRQ_ACQ_JIF: [core::sync::atomic::AtomicU64; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
 
-/// Read the current frame pointer (rbp on x86_64, s0 on riscv64).
-#[inline(always)]
-fn grq_current_fp() -> u64 {
-    let fp: u64;
-    #[cfg(feature = "x86_64")]
-    // SAFETY: reading the frame-pointer register is side-effect free.
-    unsafe {
-        core::arch::asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags));
-    }
-    #[cfg(feature = "riscv64")]
-    // SAFETY: reading the frame-pointer register is side-effect free.
-    unsafe {
-        core::arch::asm!("mv {}, s0", out(reg) fp, options(nomem, nostack, preserves_flags));
-    }
-    #[cfg(feature = "aarch64")]
-    // SAFETY: reading the frame-pointer register is side-effect free.
-    unsafe {
-        core::arch::asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags));
-    }
-    fp
-}
-
 /// Stamp the site on `cpu` (one relaxed store — the hot-path shape).
 #[inline(always)]
 fn grq_site_mark_at(cpu: usize, site: u32) {
@@ -875,7 +682,7 @@ fn grq_site_mark_at(cpu: usize, site: u32) {
 fn grq_site_mark_fp_at(cpu: usize, site: u32) {
     if cpu < MAX_CPUS {
         GRQ_SITE[cpu].store(site, core::sync::atomic::Ordering::Relaxed);
-        GRQ_SITE_FP[cpu].store(grq_current_fp(), core::sync::atomic::Ordering::Relaxed);
+        GRQ_SITE_FP[cpu].store(crate::sched::edges::grq_current_fp(), core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -927,6 +734,26 @@ pub fn grq_site_name(site: u32) -> &'static str {
 /// the raw serial port (`uart_putc_raw`) — printk may be the very thing
 /// that is wedged.
 pub fn grq_dump_holder(why: &str) {
+    // Once per 30 s: the deadlock watchdog calls this every tick, and a
+    // full crime scene every tick floods the UART hard enough to drop
+    // the very evidence this dump produces - including the holder's NMI
+    // backtrace ("UART TX stalled, dropped N bytes" was in every wedge).
+    static LAST_DUMP_JIF: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    let now0 = crate::drivers::timer::get_jiffies();
+    let prev0 = LAST_DUMP_JIF.load(core::sync::atomic::Ordering::Acquire);
+    if now0.wrapping_sub(prev0) < 30 * crate::config::KERNEL_HZ as u64
+        || LAST_DUMP_JIF
+            .compare_exchange(
+                prev0,
+                now0,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+    {
+        return;
+    }
     // Nothing to report unless some cpu is inside (or trying to enter) a
     // GRQ section — the dump is called from generic deadlock paths.
     let mut any = false;
@@ -943,9 +770,9 @@ pub fn grq_dump_holder(why: &str) {
     // grq-source-fix: the holder is DERIVED from the lock word (the
     // single authority — owner-in-word). Before sched init there is no
     // word to read; the site stamps alone still name the participants.
-    let holder = if GRQ_READY.load(core::sync::atomic::Ordering::Acquire) {
+    let holder = if crate::sched::sched::grq_is_ready() {
         // SAFETY: GRQ_READY checked; read-only lock word access.
-        unsafe { grq() }.lock.holder_cpu()
+        grq().lock.holder_cpu()
     } else {
         None
     };
@@ -968,6 +795,15 @@ pub fn grq_dump_holder(why: &str) {
         }
     }
     grq_raw_puts(b"\n");
+    // Reference RCU-stall discipline (trigger_single_cpu_backtrace):
+    // give the holder an NMI so IT prints its own interrupted context -
+    // a maskable IPI cannot reach a holder spinning with IF=0, and the
+    // old residue scrape was exactly why wedged holders stayed unnamed.
+    // Once per 30 s: the deadlock watchdog re-calls this dump per tick.
+    #[cfg(feature = "x86_64")]
+    if let Some(h) = holder {
+        crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(h);
+    }
     for cpu in 0..MAX_CPUS {
         let site = GRQ_SITE[cpu].load(core::sync::atomic::Ordering::Relaxed);
         if site == 0 {
@@ -976,7 +812,7 @@ pub fn grq_dump_holder(why: &str) {
         let holds = holder == Some(cpu);
         let acq = GRQ_ACQ_JIF[cpu].load(core::sync::atomic::Ordering::Relaxed);
         let age = now.wrapping_sub(acq);
-        let cur = unsafe { crate::sched::sched::cpu_state(cpu).current };
+        let cur = crate::sched::sched::cpu_state(cpu).current;
         grq_raw_puts(b"GRQ-HOLDER cpu=");
         grq_raw_putdec(cpu as u64);
         grq_raw_puts(b" role=");
@@ -985,7 +821,7 @@ pub fn grq_dump_holder(why: &str) {
         if cur.is_null() {
             grq_raw_puts(b"none");
         } else {
-            grq_raw_putdec(unsafe { (*cur).pid() } as u64);
+            grq_raw_putdec(crate::sched::edges::task_shared(cur).pid() as u64);
         }
         grq_raw_puts(b" site=");
         grq_raw_puts(grq_site_name(site).as_bytes());
@@ -1014,7 +850,10 @@ pub fn grq_dump_holder(why: &str) {
             // two frame-word reads are the standard unwind operation on a
             // live kernel stack.
             let (ret, next) =
-                unsafe { (*((fp + 8) as *const u64), *(fp as *const u64)) };
+                { (
+                crate::sync::edges::read_volatile_u64((fp + 8) as usize),
+                crate::sync::edges::read_volatile_u64(fp as usize),
+            ) };
             if ret == 0 {
                 break;
             }
@@ -1038,9 +877,9 @@ pub fn grq_dump_holder(why: &str) {
             // (an IRQ-interrupted frame's pt_regs + the interrupted
             // return addresses), symbolizable offline. The holder is
             // wedged, so the reads are consistent.
-            let cur = unsafe { crate::sched::sched::cpu_state(cpu).current };
+            let cur = crate::sched::sched::cpu_state(cpu).current;
             if !cur.is_null() {
-                let top = unsafe { (*cur).kernel_stack_top() };
+                let top = crate::sched::edges::task_shared(cur).kernel_stack_top();
                 if top != 0 {
                     grq_raw_puts(b" top-raw:\n");
                     let mut off = 168 + 16 * 8; // below the pt_regs anchor
@@ -1048,9 +887,7 @@ pub fn grq_dump_holder(why: &str) {
                         off -= 8;
                         // SAFETY: the holder's own kernel stack, in-bounds
                         // by construction (top - off within the 16K stack).
-                        let v = unsafe {
-                            core::ptr::read_volatile((top - off) as *const u64)
-                        };
+                        let v = crate::sync::edges::read_volatile_u64(top - off);
                         grq_raw_puts(b"GRQ-BT   @-");
                         grq_raw_putdec(off as u64);
                         grq_raw_puts(b" 0x");
@@ -1123,25 +960,29 @@ pub fn grq_wedge_inject() -> bool {
 /// deferred wake.
 #[inline]
 pub fn grq_held_here() -> bool {
-    if !GRQ_READY.load(core::sync::atomic::Ordering::Acquire) {
+    if !crate::sched::sched::grq_is_ready() {
         return false;
     }
-    let cpu = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): callers run in arbitrary task context
+    // (printk paths, recursion checks). A stale CPU number here answers
+    // "the GRQ is held" about the WRONG CPU — a false no sends the
+    // caller into a self-deadlocking re-acquire. The pin holds the
+    // identity across the word read.
+    let p = crate::percpu::pin();
+    let cpu = p.cpu();
+    drop(p);
     // SAFETY: GRQ_READY checked; read-only lock word access.
-    unsafe { grq() }.lock.held_by(cpu)
+    grq().lock.held_by(cpu)
 }
 
 /// Initialize the global run queue (called once during boot).
-unsafe fn grq_init() {
-    // SAFETY: called exactly once during boot on the primary CPU before any
-    // concurrent access; GRQ_READY flag serializes initialization.
-    if GRQ_READY.compare_exchange(
-        false, true,
-        core::sync::atomic::Ordering::AcqRel,
-        core::sync::atomic::Ordering::Acquire,
-    ).is_err() {
+fn grq_init() {
+    // INV-SCE-3 (edges): the claim CAS takes the single-initializer
+    // role; the staged value publishes with the Release every
+    // edges::grq_ref()/grq_mut() reader gates on.
+    if crate::sched::sched::grq_claim_init() {
         // Another CPU is initializing; spin until done
-        while !GRQ_READY.load(core::sync::atomic::Ordering::Acquire) {
+        while !crate::sched::sched::grq_is_ready() {
             core::hint::spin_loop();
         }
         return;
@@ -1162,21 +1003,30 @@ unsafe fn grq_init() {
     // T+15-19min, byte-identical every boot). Nothing is enqueued yet
     // (GRQ_READY gates all enqueue paths), so re-self-linking the heads
     // at their final address here is safe and complete.
-    GRQ = core::mem::MaybeUninit::new(GlobalRunQueue::new());
-    // SAFETY: written immediately above on the sole initialization path;
-    // re-initializing the embedded ListHead array is plain memory writes.
-    unsafe {
-        GRQ.assume_init_mut().rt_rq.init();
-    }
+    crate::sched::edges::grq_stage(GlobalRunQueue::new());
+    // RT-HEADS FIX tail (see above): re-self-link the 100 priority
+    // heads at their final address. Still on the claim-winning path
+    // (INV-SCE-3 writer side, pre-publish).
+    crate::sched::edges::grq_mut().rt_rq.init();
+    crate::sched::sched::grq_publish_init();
 }
 
 /// Get a shared reference to GRQ.
-fn grq() -> &'static GlobalRunQueue {
-    if !GRQ_READY.load(core::sync::atomic::Ordering::Acquire) {
+/// Panic-halt path: release the GRQ lock word unconditionally (the
+/// panic may have fired inside the pick walk's GRQ hold — the halt
+/// policy would otherwise park the cpu with the lock word stuck, and
+/// every other cpu spinning to acquire it would burn forever). The
+/// other cpus are parked or will park; the lock word's only job after
+/// this point is to let stranded spinners finish their schedule().
+pub fn grq_force_unlock() {
+    crate::sched::edges::grq_ref().lock.force_unlock_terminal();
+}
+
+pub fn grq() -> &'static GlobalRunQueue {
+    if !crate::sched::sched::grq_is_ready() {
         panic!("GRQ accessed before initialization");
     }
-    // SAFETY: GRQ_READY is checked above; if true, GRQ was fully initialized by grq_init().
-    unsafe { GRQ.assume_init_ref() }
+    crate::sched::edges::grq_ref()
 }
 
 /// b50 #GP guard (x86-scribble family): 48-bit canonical-address check
@@ -1286,11 +1136,7 @@ pub fn kernel_task_ptr_range_ok(p: *const u8) -> bool {
     if a >= init_lo && a < init_lo + core::mem::size_of::<crate::process::task::Task>() {
         return true;
     }
-    // SAFETY: only the static's address is read, never its (possibly
-    // uninitialized) contents.
-    let idle_lo = unsafe {
-        core::ptr::addr_of!(IDLE_TASK_STORAGES) as usize
-    };
+    let idle_lo = crate::sched::sched::idle_task_storage_base();
     let idle_span = core::mem::size_of::<crate::process::task::Task>() * MAX_CPUS;
     a >= idle_lo && a < idle_lo + idle_span
 }
@@ -1311,7 +1157,7 @@ pub fn report_poisoned_rq_entry(cpu: usize, raw: usize) {
     {
         return;
     }
-    use crate::dfx::taskdump::putc_brief as putchar;
+    use crate::debug::taskdump::putc_brief as putchar;
     fn ph(mut v: u64) {
         let mut buf = [0u8; 16];
         let mut n = 0;
@@ -1353,15 +1199,18 @@ pub fn report_poisoned_rq_entry(cpu: usize, raw: usize) {
 /// Scribble hunter (rux:scribble (retired dfx=scribble)): trylock the GRQ for the diagnostic
 /// consistency scan. None when uninitialized or currently held.
 pub fn try_grq_lock() -> Option<GrqGuard<'static>> {
-    if !GRQ_READY.load(core::sync::atomic::Ordering::Acquire) {
+    if !crate::sched::sched::grq_is_ready() {
         return None;
     }
     // SAFETY: guarded by GRQ_READY above.
-    unsafe { GRQ.assume_init_ref() }.try_lock_irqsave()
+    crate::sched::edges::grq_ref().try_lock_irqsave()
 }
 
 /// Per-CPU state array (indexed by cpu_id)
-static mut PER_CPU: [PerCpuState; MAX_CPUS] = [const { PerCpuState::new() }; MAX_CPUS];
+// PER_CPU moved into crate::sched::edges (INV-SCE-10): the per-CPU
+// scheduler slots, indexed by the hardware cpu id, written by this
+// cpu (init) and read cross-cpu under the GRQ / RCU disciplines the
+// accessors document.
 
 /// Per-CPU RQ initialization flags
 static RQ_INITIALIZED: [core::sync::atomic::AtomicBool; MAX_CPUS] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CPUS];
@@ -1389,7 +1238,7 @@ static RQ_INITIALIZED: [core::sync::atomic::AtomicBool; MAX_CPUS] = [const { cor
 // from an orphaned one. Written only from __schedule on the local CPU
 // (set under the GRQ lock, cleared on the same hardware CPU after the
 // coroutine switch), so the waker's under-lock read is race-free.
-static SWITCHING_OUT: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+pub(crate) static SWITCHING_OUT: [core::sync::atomic::AtomicU64; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
 
 // grq-hold-slim Cut 2 (class-chain short-circuit): one word answers
@@ -1444,6 +1293,19 @@ static SWITCHING_OUT_JIF: [core::sync::atomic::AtomicU64; MAX_CPUS] =
 /// generous by three orders of magnitude).
 const SWITCHING_OUT_STALE_JIF: u64 = 50;
 
+/// resume-hunt: raw birth stamp of CPU c's SWITCHING_OUT marker (for
+/// the kill-time CHBRACKET ownership truth). None when the marker is
+/// clear.
+pub fn switching_out_jif_of(c: usize) -> Option<u64> {
+    if c < MAX_CPUS {
+        let v = SWITCHING_OUT_JIF[c].load(core::sync::atomic::Ordering::Acquire);
+        if v != 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// R63: whether `task` is the prev of a context switch in flight on any
 /// CPU. Called with the GRQ lock held (same discipline as the R49
 /// current-slot scan).
@@ -1473,59 +1335,36 @@ pub fn task_is_mid_switch_out(task: *mut Task) -> bool {
     })
 }
 
-/// R85 (tail-phase PICK-SKIP wedge): does any CPU still OWN `task`?
+/// Does any CPU still own `task`?
 ///
-/// Called from the class pick screens (fair.rs decision legs) with the GRQ
-/// held, where it is the AUTHORITATIVE ownership adjudication. A task is
-/// live-owned iff some CPU's current slot names it, or some CPU is
-/// switching it out right now:
+/// Called from the class pick screen (fair.rs) with the GRQ held, where
+/// it is the authoritative ownership test. A task is owned iff some
+/// CPU's current slot names it, or some CPU is switching it out right
+/// now:
 ///
 /// - A running task's slot names it from its pick until its next
 ///   __schedule, and a completed pick publishes the ownership marks AND
-///   the slot inside one continuous GRQ hold — a marked pick can never be
-///   observed slotless under the lock.
-/// - A mid-switch-out task is named by SWITCHING_OUT[cpu], published under
-///   the GRQ BEFORE the lock is dropped and cleared only AFTER
-///   __switch_to's release store has landed (same CPU, program order).
+///   the slot inside one continuous GRQ hold.
+/// - A task being switched out is named by SWITCHING_OUT[cpu], published
+///   under the GRQ before the lock is dropped and cleared by the incoming
+///   context after __switch_to's release store has landed.
 ///
-/// A task that still shows ownership marks ({on_cpu=1, claim=X} or a
-/// foreign claim) but is named by NO slot and NO in-flight switch is not
-/// executing anywhere, no picker is resuming it, and no code path will
-/// ever release its marks — the tail-phase PICK-SKIP wedge shape (pid 1
-/// linked, {oncpu=1, claim=1, pk=1}, every CPU's pick skipping it with
-/// why=1 forever while the box idles). The advisory pick_state word alone
-/// cannot make this call: LIVE legitimately persists after switch-outs
-/// and a scribble can leave it set forever (the R80 lesson) — the slots
-/// and SWITCHING_OUT are scheduler-truth, written only under the GRQ.
+/// A marked task named by neither is executing nowhere, no picker is
+/// resuming it, and no code path will release its marks: the pick screen
+/// reports it as a BUG. The advisory pick_state word alone cannot make
+/// this call (LIVE persists after a switch-out); the slots and
+/// SWITCHING_OUT are scheduler state, written under the GRQ.
 pub fn pick_owner_live(task: *mut Task) -> bool {
     if task.is_null() {
         return false;
     }
-    // r-strand (lat_fs conviction, 2026-11-19): an idle-marked cpu runs
-    // only its idle task — its slot cannot legitimately name a real
-    // task. The idle-loop entry heal rewrites the slot BEFORE
-    // mark_idle, so a name surviving on an idle-marked cpu is the
-    // STALE-slot face: the strand capture (PICK-SKIP-ALL why=1
-    // oncpu=1 claim=1 slot=2 swout=0) held a linked task refused by
-    // every pick for the whole window while the naming cpu sat
-    // halted-idle. Discount idle-marked names so the why=1
-    // stale-mark heal (stale_mark_confirm + release_pick_ownership)
-    // can fire; SWITCHING_OUT stays authoritative — a cpu switching
-    // TO idle keeps its mark until the release store lands.
+    // An idle-marked CPU runs only its idle task (the idle loop sets the
+    // bit with its slot naming the idle task, and a pick clears it in the
+    // same hold that publishes the slot): a real task named by such a
+    // slot is not owned by it.
     let idle_mask = grq().idle_cpus.load(core::sync::atomic::Ordering::Acquire);
-    let now = crate::drivers::timer::get_jiffies();
     (0..MAX_CPUS).any(|c| {
-        // Same aging discipline as task_is_mid_switch_out: only a YOUNG
-        // switch-out mark names a live owner; an aged mark is the
-        // lost-retire face and must let the stale-mark heal fire.
-        let sw = {
-            let m = SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire)
-                == task as u64;
-            let born = SWITCHING_OUT_JIF[c].load(core::sync::atomic::Ordering::Acquire);
-            m && born != 0
-                && now.wrapping_sub(born) < SWITCHING_OUT_STALE_JIF
-        };
-        if sw {
+        if SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire) == task as u64 {
             return true;
         }
         if c < 32 && idle_mask & (1u32 << c) != 0 {
@@ -1565,118 +1404,66 @@ pub fn switching_out_mask(task: *mut Task) -> u32 {
     m
 }
 
-/// R86 (exit-side lost-release adjudication): the exit-path twin of the
-/// R85 pick-side heal. free_dead_member's `while member.on_cpu()` wait
-/// assumes the member's final __switch_to release store will land —
-/// true for every legitimate in-flight switch-out (the member is named
-/// by its CPU's slot until the pick completes, and by SWITCHING_OUT
-/// until the release store has landed, both published under the GRQ).
-/// But a DEAD, unlinked member showing {on_cpu=1, claim=X} while named
-/// by NO slot and NO in-flight switch is the R85 lost-release terminal
-/// microstate striking the EXIT path: no picker ever scans it again
-/// (it is not linked), so the pick-side heal cannot reach it, and the
-/// reaper spins here forever — one CPU lost per wedged sweep, and the
-/// GNOME no-light class when it lands during shell init (r16type/r20type:
-/// both SMP2 CPUs spinning in this loop behind lost releases, shell
-/// wakeups WAKE-STRANDED, screen dark for the whole 2700 s run while
-/// the kernel stayed panic-free).
+/// Does any CPU still own `member`? The exit path's wait for a dead
+/// member's final switch-out (free_dead_member) asks this under the GRQ
+/// once its deadline has passed.
 ///
-/// Adjudicate under the GRQ (the same discipline as the pick-side heal:
-/// the slot flip and SWITCHING_OUT publish share one GRQ hold, so a
-/// GRQ-held reader can never observe the publish half-done and free a
-/// task whose switch-out is still writing its saved context). When no
-/// owner is found, release the marks with the exact store the switch
-/// protocol would have made — idempotent if the real release ever
-/// lands — and report loudly (first 8 per boot).
+/// A CPU owns the member iff its SWITCHING_OUT mark names it (any age: the
+/// mark brackets the whole set of references to the member's kernel
+/// stack, from before the slot flip until the incoming context's
+/// post-switch tail) or its current slot names it and the CPU is not
+/// idle-marked (an idle-marked CPU runs only its idle task).
 ///
-/// R87 (oh-launch round 10, the scribbler producer): the adjudication is
-/// EXIT-STRICT — stricter than pick_owner_live in exactly one dimension:
-/// a SWITCHING_OUT marker naming the member counts as a LIVE in-flight
-/// switch REGARDLESS OF AGE. The mark's window is not just the register
-/// swap: between the mark's publish (under the GRQ, before the slot
-/// flip) and the asm release store, the switching CPU still executes the
-/// whole publish chain — x86_switch_publish, the rsp0 install, every
-/// armed diagnostic — ON THE MEMBER'S OWN KERNEL STACK, with IRQs off.
-/// Under a monopolist window, a KVM host deschedule, or a long armed-boot
-/// ring dump, that window can exceed any fixed age bar; the 50-jiffy
-/// discount then read a still-live switch as stale, this heal
-/// force-cleared the ownership qword, the FDM wait exited, and
-/// free_kernel_stack freed pages the switching CPU was still executing
-/// on — the producer behind the string-byte execution hijacks
-/// (rip='s.boot.s', rsp='os.requi'), the 0xb9 page-table face, and the
-/// R83 ti_kernel_sp family. The pick side keeps its age discount (a
-/// wrong call there relinks a task); the exit side may not (a wrong call
-/// here frees a live stack). An aged mark is AMBIGUOUS and ambiguity
-/// defers: free_dead_member re-parks the member for the next sweep
-/// instead of proceeding.
-pub fn member_release_stale_ownership(member: *mut Task) -> bool {
+/// The ownership mark of a dead, unlinked member named by neither has no
+/// owner left: the switch-out release store was lost, and nothing will
+/// ever clear it. That state is reported by bug_member_orphan_ownership().
+pub fn member_switch_out_owned(member: *mut Task) -> bool {
     if member.is_null() {
         return false;
     }
-    let guard = grq().lock_irqsave();
-    // Exit-strict liveness (R87): any SWITCHING_OUT marker (ANY age) or
-    // any non-idle-discounted current slot names a live owner. The idle
-    // discount keeps pick_owner_live's sound half: an idle-marked cpu
-    // runs only its idle task (its idle bit is cleared under the same
-    // GRQ hold as every real-task pick), so a member's name surviving in
-    // an idle-marked slot is the lost-slot-flip face — and the idle task
-    // never touches the member's kernel stack.
+    let _guard = grq().lock_irqsave();
     let idle_mask = grq().idle_cpus.load(core::sync::atomic::Ordering::Acquire);
-    let mut live = false;
-    for c in 0..MAX_CPUS {
+    (0..MAX_CPUS).any(|c| {
         if SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire) == member as u64 {
-            live = true; // in-flight switch-out, any age (R87)
-            break;
+            return true;
         }
         if c < 32 && idle_mask & (1u32 << c) != 0 {
-            continue;
+            return false;
         }
-        if cpu_state(c).current == member {
-            live = true;
-            break;
-        }
-    }
-    if live {
-        return false; // guard drops here — owned or ambiguous, keep waiting
-    }
-    // SAFETY: the member is DEAD and unlinked (the caller's dead-list
-    // invariant); no picker can touch it, and the GRQ hold above excludes
-    // every in-flight switch-out, so the qword write races nothing.
-    let (pid, claim, pk, st, tcpu, slot, swout, n) = unsafe {
-        let pid = (*member).pid();
-        let claim = (*member).running_on_cpu.load(core::sync::atomic::Ordering::Acquire);
-        let pk = (*member).ti_pick_state.load(core::sync::atomic::Ordering::Acquire);
-        let st = (*member).state().bits();
-        let tcpu = (*member).ti_cpu() as u32;
-        let slot = owner_slot_mask(member);
-        let swout = switching_out_mask(member);
-        (*member).release_pick_ownership();
-        static FDM_STALE_SEEN: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        let n = FDM_STALE_SEEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        (pid, claim, pk, st, tcpu, slot, swout, n)
+        cpu_state(c).current == member
+    })
+}
+
+/// BUG report for a dead member that still carries its ownership mark
+/// while no CPU names it (the exit-path twin of the pick screen's
+/// check): pid, claim, pick state, task state, the slots and the
+/// SWITCHING_OUT marks. The exit path used to release the mark here
+/// (FDM-STALE-RELEASE) and free the member.
+pub fn bug_member_orphan_ownership(member: *mut Task) -> ! {
+    let (pid, claim, pk, st, tcpu, slot, swout) = {
+        let _guard = grq().lock_irqsave();
+        // INV-SCE-2: the caller's dead-list claim pins the member.
+        let m = crate::sched::edges::task_shared(member);
+        (
+            m.pid(),
+            m.running_on_cpu.load(core::sync::atomic::Ordering::Acquire),
+            m.ti_pick_state.load(core::sync::atomic::Ordering::Acquire),
+            m.state().bits(),
+            m.ti_cpu() as u32,
+            owner_slot_mask(member),
+            switching_out_mask(member),
+        )
     };
-    // PROBE-LOCK DISCIPLINE (grq-lock-1st): report AFTER the guard drop.
-    // printk's ring-buffer write ends in `KMSG_READ_WQ.wake_up_all()`, whose
-    // waitqueue lock is held across `wake_up_process` -> the GRQ acquire.
-    // A printk issued under the GRQ therefore re-acquires the GRQ on this
-    // cpu (self-deadlock with IRQs off) or forms the GRQ->WQ / WQ->GRQ
-    // ABAA with another cpu. Every field the report needs was captured
-    // above, so release-then-report cannot change the outcome.
-    drop(guard);
-    if n < 8 {
-        crate::pr_warn!(
-            "FDM-STALE-RELEASE pid={} claim={} pk={} st={:#x} tcpu={} slot={:#x} swout={:#x}",
-            pid,
-            claim,
-            pk,
-            st,
-            tcpu,
-            slot,
-            swout
-        );
-    }
-    true
+    r56_print_pid(b"\nBUG: dead member keeps its ownership mark, no owner pid=", pid, b" claim=");
+    r56_print_pid(b"", claim as u32, b" pk=");
+    r56_print_pid(b"", pk, b" state=0x");
+    r56_print_hex(st as u64);
+    r56_print_pid(b" ti_cpu=", tcpu, b" slots=0x");
+    r56_print_hex(slot as u64);
+    r56_print_pid(b" switching_out=0x", 0, b"");
+    r56_print_hex(swout as u64);
+    r56_print_msg(b"\n");
+    crate::bug!()
 }
 
 /// R87 (stack-free tail window, oh-launch round 10): does any CPU's
@@ -1713,20 +1500,107 @@ pub fn switching_out_names(task: *mut Task) -> bool {
     false
 }
 
-/// R85: pick-side time confirmation for a stale-ownership adjudication.
-/// Wraps the harvester's orphan watch (same table, same exec-frozen
-/// refresh discipline — R81): a mid-switch-out transient or a briefly
-/// descheduled picker advances its exec clock and re-records, never
-/// maturing; a shape whose exec clock stays frozen for `threshold`
-/// jiffies is by definition stale. The owner-based pick_owner_live
-/// check already excludes every legitimate owner, so this is defense in
-/// depth against an out-of-tree divergence window.
-pub fn stale_mark_confirm(task: *mut Task, pid: u32, threshold: u64) -> bool {
-    orphan_watch_confirm(task, pid, crate::drivers::timer::get_jiffies(), threshold)
-}
+/// Wall-time bars cannot adjudicate a switch-out window (R87: "that
+/// window can exceed any fixed age bar" — a monopolist stretch, a KVM
+/// host deschedule, or a long ring dump can hold a switch open past any
+/// constant). The only wall-time quantity that means "the switching CPU
+/// is gone and its window will never close on its own" is its timer-IRQ
+/// liveness (R57 probe, the steal's own gate): a CPU still servicing
+/// ticks may unstall at any microsecond and complete the switch — the
+/// release store it then makes is the protocol's own heal, and no
+/// heal-side store may pre-empt it.
+///
+/// Geekbench MC capture (gbwedge lane, 2026-11-28; the bench-main
+/// rux-serial-CRASH{1,2,3} family): a vCPU stalled mid-switch-out past
+/// the 50-jiffy mark (the marker aged) while a futex wake had already
+/// linked the mid-switch task (the legitimate whitelist). The 1 Hz
+/// phantom sweep then retired the aged marker and cleared the qword
+/// {on_cpu=1, claim=X} of the STILL-MID-SWITCH task; the next pick
+/// resumed it on another CPU while the stalled switcher was still
+/// executing its switch-out on the SAME kernel stack — the string-byte
+/// execution hijacks (rip=0x6600000066, rsp into " error=0x7579"
+/// message text), the torn frames (SpinlockIrqGuard<[(u64,u64);16]>
+/// drop faulting on a smashed guard), the per-task preempt_count
+/// chaos (PICK-PC-ZERO was=0x1/0x3, soft-lockup pc=0x20001), and the
+/// leaked GRQ section whose holder stamps schedule:class-op while its
+/// stack shows poll/syscall frames. R87 fixed exactly this shape for
+/// the EXIT side (free_dead_member) and kept the pick side's age
+/// discount on the theory that "a wrong call there relinks a task" —
+/// the capture proves a wrong pick-side release relinks a task whose
+/// stack is still live, which is the double-run, not a mere relink.
+///
+/// Therefore: every heal that releases the ownership qword of a task it
+/// did not see switch (the pick screens, the phantom sweep, the R80
+/// LIVE-on-linked leg) must first pass this gate.
+///
+/// The discriminator is SOUND by the IRQ discipline of the window: the
+/// marker is born under the GRQ (IRQs off), the GRQ is dropped with
+/// unlock_irqretain (IRQs stay off through context_switch), and the
+/// incoming tail clears the marker BEFORE its irq re-enable — so a
+/// genuinely open window implies the switching cpu has serviced NO
+/// timer tick since the marker's birth: `frozen_ms >= age_ms`. When
+/// the cpu HAS ticked since the birth (frozen_ms << age), the window
+/// provably closed — the marker is a lost retire and the release must
+/// proceed (the d023bc051 strand recovery is preserved: a live cpu
+/// that leaked its marker does not strand the task). A cpu frozen past
+/// [`PICK_RELEASE_DEAD_MS`] is treated as gone (the window will never
+/// close on its own; 30 s bounds the recovery of a genuinely lost
+/// switch instead of the old forever).
+///
+/// The qword CLAIM half stays GATED on flat cpu liveness (30 s): a
+/// markerless {on_cpu=1, claim=X, slotless} shape released on a ticking
+/// cpu is the one release whose "provably a corpse" proof is weakest —
+/// the claim's own producer (a lost release whose slot was rewritten by
+/// an idle-heal/abort repair while the task identity remained live) has
+/// no on-CPU discriminator, and the A/B boots split on exactly this
+/// half: the flat-gated build completed Geekbench (the gate deferring
+/// {pid=310/311/312, claim=2/3/1, no marker} up to 30 s without
+/// harm), the claim-ungated build wedged once in the same family with
+/// ZERO marker-gate fires. Recovery is bounded by the same 30 s bar
+/// (the W3 forever-strand face is still closed: a markerless claim on
+/// a dead cpu heals immediately, and on a live one after the bar).
+pub const PICK_RELEASE_DEAD_MS: u64 = 30_000;
 
-/// Per-CPU reschedule flags
-static mut NEED_RESCHED: [core::sync::atomic::AtomicBool; MAX_CPUS] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CPUS];
+
+// resume-hunt (fork-child resume-loss, 2026-12-02): the pending-resume
+// watchdog above CANNOT see the surviving face. Its slot is per-CPU and
+// is cleared at the __schedule incoming tail / schedule_tail / abort of
+// whichever task resumes next on that CPU — an unrelated later switch
+// erases the evidence of one specific child's undelivered resume
+// (prodhunt2: PENDING-RESUME-STUCK never fired in any hang boot). The
+// per-task execution-truth word (Task::ti_resume_arm) survives that
+// churn: ARMED at the affirm site (x86_switch_publish), DISARMED only at
+// the task's own first instructions (schedule_tail / the resumed
+// __schedule tail / x86_switch_abort). A task still armed seconds later
+// = the switch chain committed to its resume and the delivery never
+// happened — the loss window is isolated between those two probes.
+//
+// This watchdog walks the pid hash at the same 1 Hz cadence and reports
+// any task whose arm word has been set for > 2 s ACROSS TWO consecutive
+// sweeps (the two-sighting rule rides out a starved vCPU whose
+// ret_from_fork is merely late to disarm — KVM preemption can delay a
+// live delivery past one sweep; two sightings 1 s apart cannot be a
+// live path). Report-only — the crime scene is left intact for the
+// kill-time CHBRACKET dump. Budget 4 lines/boot.
+
+/// Per-CPU reschedule flags.
+///
+/// Form-2 word (INV-PCPU-4): the whole machine touches this flag — wake
+/// paths set it from task context, every preempt-enable and irq-enable
+/// path tests it, the tick sets it from hardirq, resched_cpu writes a
+/// REMOTE CPU's word before the resched IPI — so it lives in the per-CPU
+/// area (`PerCpu.need_resched`, PC_NEED_RESCHED) and every this-CPU
+/// access is ONE `%gs:` instruction. The previous form read the CPU
+/// number and indexed the array with it in a second instruction; from
+/// preemptible task context an interrupt between the two could move the
+/// task (the global run queue resumes it elsewhere two times out of
+/// three) and the test or the set would hit the OLD CPU's flag — a
+/// resched request lost on the CPU that asked, or a spurious preemption
+/// against a flag another CPU set for its own task. Remote readers
+/// (resched_cpu, the heartbeat, the wakewatch rows) go through
+/// `load_of`/`store_of` — the reference's `per_cpu(pcp, cpu)`.
+static NEED_RESCHED: crate::percpu::CpuWord<{crate::percpu::WORD_NEED_RESCHED}> =
+    crate::percpu::CpuWord::new();
 
 /// Per-CPU polling-idle flags (closegap lane): set while the idle loop
 /// is inside its pre-halt poll window. `resched_cpu` reads this and
@@ -1809,11 +1683,6 @@ pub const SLOT_W_R56D: u32 = 2;
 pub const SLOT_W_R56C: u32 = 3;
 pub const SLOT_W_STEAL: u32 = 4;
 pub const SLOT_W_ABORT_REPUB: u32 = 5;
-/// r24 (kill10 wedge): idle-loop own-slot heal — the executing idle task
-/// found its own slot naming a real task (the lying-busy-slot shape that
-/// parks wake victims forever on x86_64, where the pid-hash harvester is
-/// gated off).
-pub const SLOT_W_IDLE_HEAL: u32 = 6;
 pub static SLOT_WRITER: [core::sync::atomic::AtomicU32; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CPUS];
 pub static SLOT_WRITER_TASK: [core::sync::atomic::AtomicU64; MAX_CPUS] =
@@ -1867,7 +1736,7 @@ fn pick_gen_publish(cpu: usize, task: *mut Task) {
     let g = PICK_GEN[cpu].fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
     PICK_GEN_TASK[cpu].store(task as u64, core::sync::atomic::Ordering::Relaxed);
     PICK_GEN_PID[cpu].store(
-        if task.is_null() { 0 } else { unsafe { (*task).pid() } },
+        if task.is_null() { 0 } else { crate::sched::edges::task_shared(task).pid() },
         core::sync::atomic::Ordering::Relaxed,
     );
     PICK_GEN_JIF[cpu].store(
@@ -1879,40 +1748,12 @@ fn pick_gen_publish(cpu: usize, task: *mut Task) {
 }
 
 #[inline]
-fn pick_gen_retire(cpu: usize) {
+pub(crate) fn pick_gen_retire(cpu: usize) {
     if cpu >= MAX_CPUS {
         return;
     }
     let g = PICK_GEN[cpu].load(core::sync::atomic::Ordering::Relaxed);
     PICK_GEN_DONE[cpu].store(g, core::sync::atomic::Ordering::Relaxed);
-}
-
-/// r11: is `cpu`'s current pick generation a LOSING switch — published,
-/// unretired, its slot still naming the published task, past the in-flight
-/// floor (2 jiffies; a healthy pick→switch-in retires within the same
-/// jiffy)? `task` must be what the slot names (the caller verified
-/// cpu_state(cpu).current == task). tag-1 writer required: the heal-side
-/// slot rewrites publish+retire in one breath, so an unretired generation
-/// under any other writer tag means the ledger was superseded, not lost.
-#[inline]
-fn pick_gen_is_lost(cpu: usize, task: *mut Task, now_jiffies: u64) -> bool {
-    if cpu >= MAX_CPUS {
-        return false;
-    }
-    let tag = SLOT_WRITER[cpu].load(core::sync::atomic::Ordering::Relaxed);
-    if tag != SLOT_W_SCHED_PICK {
-        return false;
-    }
-    if PICK_GEN_TASK[cpu].load(core::sync::atomic::Ordering::Relaxed) != task as u64 {
-        return false;
-    }
-    let gen = PICK_GEN[cpu].load(core::sync::atomic::Ordering::Relaxed);
-    let done = PICK_GEN_DONE[cpu].load(core::sync::atomic::Ordering::Relaxed);
-    if done >= gen {
-        return false;
-    }
-    let published = PICK_GEN_JIF[cpu].load(core::sync::atomic::Ordering::Relaxed);
-    now_jiffies.wrapping_sub(published) >= 2
 }
 
 /// r11: heal-side slot rewrite (R56c/R56d/steal/abort-repub/idle-heal/
@@ -1963,19 +1804,26 @@ fn unpack_notify(v: i64) -> (u32, u32) {
 /// exit status (SA_SIGINFO handlers — toybox timeout, glib, systemd —
 /// decode the outcome from si_code/si_status).
 pub fn defer_exit_notify(parent_pid: u32, child_pid: u32) {
-    let cpu = arch::cpu_id() as usize;
-    if cpu < MAX_CPUS {
-        // R11-4: single-slot overwrite lost notifications when two tasks
-        // exited on the same CPU before a context switch (echo + cat in a
-        // pipeline) — the parent's SIGCHLD vanished and mrsh's wait hung.
-        // Fire any pending predecessor INLINE (we are in syscall context,
-        // post-preempt-enable; send_signal + wake are safe here) before
-        // taking the slot.
+    // INV-PCPU-1 (form 1): the slot is this CPU's mailbox into
+    // __schedule's post-switch delivery — a notify written onto another
+    // CPU's slot is a SIGCHLD the parent never sees (the R11-4 mrsh
+    // wait-hang family lived here). The old form read the CPU number and
+    // swapped the slot in a later instruction, preemptible in between
+    // (do_exit runs with interrupts enabled): a tick in the window moved
+    // the exiting task and the notify landed on the OLD CPU's slot,
+    // where that CPU's next switch delivered it to whatever parent had
+    // parked there. The pin holds the identity across the swap only;
+    // the delivery of a displaced predecessor runs after the pin drops
+    // (send_signal takes locks — INV-PCPU-3 keeps it out of the window).
+    let old = {
+        let p = crate::percpu::pin();
         let new = pack_notify(parent_pid, child_pid);
-        let old = DEFERRED_EXIT_NOTIFY[cpu].swap(new, core::sync::atomic::Ordering::Relaxed);
-        if old != 0 && old != new {
-            process_deferred_exit_pid(old);
-        }
+        let old = p.elem(&DEFERRED_EXIT_NOTIFY).swap(new, core::sync::atomic::Ordering::Relaxed);
+        drop(p);
+        old
+    };
+    if old != 0 && old != pack_notify(parent_pid, child_pid) {
+        process_deferred_exit_pid(old);
     }
 }
 
@@ -2003,15 +1851,16 @@ fn build_sigchld_info(child_pid: u32) -> Option<(crate::signal::SigInfo, u8)> {
     if child.is_null() {
         return None;
     }
-    // SAFETY: child is pinned (refcount held); only read-only field access.
-    let (info, exit_sig) = unsafe {
+    // Child is pinned (refcount held); INV-SCE-2 reads.
+    let (info, exit_sig) = {
+        let child = crate::sched::edges::task_shared(child);
         let i = crate::signal::SigInfo::child_exit(
-            (*child).pid(),
-            (*child).cred().uid,
-            (*child).exit_code(),
-            (*child).core_dumped(),
+            child.pid(),
+            child.cred().uid,
+            child.exit_code(),
+            child.core_dumped(),
         );
-        (i, (*child).get_exit_signal())
+        (i, child.get_exit_signal())
     };
     crate::process::task::Task::task_put(child);
     Some((info, exit_sig))
@@ -2024,8 +1873,8 @@ fn process_deferred_exit_pid(packed: i64) {
     use crate::signal::Signal;
     // forkprof (cmdline forkprof=1): the notify+wake cost that runs in
     // the switcher's context after the exiting task is off-CPU.
-    let fp = crate::dfx::forkprof::on();
-    let fp_t0 = if fp { crate::dfx::forkprof::now() } else { 0 };
+    let fp = crate::debug::forkprof::on();
+    let fp_t0 = if fp { crate::debug::forkprof::now() } else { 0 };
     let (parent_pid, child_pid) = unpack_notify(packed);
     // EXITNOTIFY (dbus-activation hunt): activation stalls were traced to
     // the parent never learning its spawned child exited. Log each
@@ -2036,6 +1885,7 @@ fn process_deferred_exit_pid(packed: i64) {
         static EN_N: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
         if EN_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 150 {
+        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above); polled-UART cost bounded by the budget.
             crate::pr_info!(
                 "EXITNOTIFY: child={} parent={}",
                 child_pid, parent_pid
@@ -2073,12 +1923,12 @@ fn process_deferred_exit_pid(packed: i64) {
         // Group-wide wake: Linux's wait_chldexit queue is shared by the
         // whole thread group — a sibling blocked in wait4/waitid (e.g.
         // glib's gmain worker) must also observe the child exit.
-        unsafe { crate::process::exit::wake_group_chldexit(parent) };
+        crate::process::exit::wake_group_chldexit(crate::process::edges::borrow_task(parent));
         crate::process::task::Task::task_put(parent);
     }
     if fp {
-        crate::dfx::forkprof::add(crate::dfx::forkprof::P_SCHED_NOTIFY, fp_t0);
-        crate::dfx::forkprof::trace(crate::dfx::forkprof::T_SNDNOTIFY_DONE, child_pid);
+        crate::debug::forkprof::add(crate::debug::forkprof::P_SCHED_NOTIFY, fp_t0);
+        crate::debug::forkprof::trace(crate::debug::forkprof::T_SNDNOTIFY_DONE, child_pid);
     }
 }
 
@@ -2092,7 +1942,7 @@ fn process_deferred_exit_pid(packed: i64) {
 /// CPU after the switch.
 // (delivery helper lives above as process_deferred_exit_pid(packed))
 
-fn process_deferred_exit_notify_cpu(cpu: usize) {
+pub(crate) fn process_deferred_exit_notify_cpu(cpu: usize) {
     if cpu >= MAX_CPUS {
         return;
     }
@@ -2108,7 +1958,7 @@ fn process_deferred_exit_notify_cpu(cpu: usize) {
     if !parent.is_null() {
         // SAFETY: parent was obtained from pid_hash_lookup and is a valid Task
         // pointer (PID hash table entries are not freed until release_task).
-        unsafe {
+        {
             // Migrate a SLEEPING parent to the current CPU before waking it:
             // wake_up → select_task_rq reads ti_cpu, so steering it here
             // lets this CPU's idle task pick it up immediately.
@@ -2134,7 +1984,7 @@ fn process_deferred_exit_notify_cpu(cpu: usize) {
             // steer_task_cpu). The is_sleeping() filter stays unlocked
             // (cheap pre-filter); the on_cpu re-check moved under the
             // GRQ lock inside steer_task_cpu.
-            if (*parent).state().is_sleeping() {
+            if crate::sched::edges::task_shared(parent).state().is_sleeping() {
                 steer_task_cpu(parent, cpu as i32);
             }
         }
@@ -2145,27 +1995,23 @@ fn process_deferred_exit_notify_cpu(cpu: usize) {
 }
 
 /// Per-CPU idle task storage
-static mut IDLE_TASK_STORAGES: [core::mem::MaybeUninit<Task>; MAX_CPUS] = [const { core::mem::MaybeUninit::uninit() }; MAX_CPUS];
+// IDLE_TASK_STORAGES moved into sched::edges (INV-SCE-4).
 
 /// Per-CPU idle task pointers, accessed by boot.S to set tp on secondary CPUs.
 /// Written once by sched::init() on the boot CPU, read by secondary_start in
 /// assembly before any C code runs.  0 means not yet initialized.
-#[no_mangle]
-static mut __secondary_idle_tasks: [usize; MAX_CPUS] = [0; MAX_CPUS];
+// __secondary_idle_tasks moved into crate::sched::edges (INV-SCE-4
+// companion): published once by the BSP init loop, consumed read-only
+// by boot.S on secondary bring-up.
 
 // ==================== Reschedule Flags ====================
 
 #[inline]
 pub fn need_resched() -> bool {
-    // SAFETY: cpu_id is bounds-checked against MAX_CPUS before array access;
-    // NEED_RESCHED elements are AtomicBool, safe for concurrent reads.
-    unsafe {
-        let cpu_id = crate::arch::cpu_id() as u64 as usize;
-        if cpu_id >= MAX_CPUS {
-            return false;
-        }
-        NEED_RESCHED[cpu_id].load(core::sync::atomic::Ordering::Acquire)
-    }
+    // Form 2 (INV-PCPU-1): one `%gs:` load — the CPU number is never
+    // materialized, so no interrupt window can move the task between
+    // "read the number" and "read the flag" (the two-step family).
+    NEED_RESCHED.load() != 0
 }
 
 /// Voluntary preemption point (launcher perf gate round 3, 2026-10-20).
@@ -2182,14 +2028,14 @@ pub fn need_resched() -> bool {
 /// straddling the call.
 pub fn cond_resched() {
     if need_resched() && crate::interrupt::preempt::preemptible() {
-        schedule();
+        // preempt_schedule_common() -> __schedule(SM_PREEMPT): a preemption
+        // point, not a blocking one.
+        schedule_preempt();
     }
 }
 
-#[no_mangle]
-pub extern "C" fn asm_need_resched() -> i64 {
-    if need_resched() { 1 } else { 0 }
-}
+// asm_need_resched moved to crate::sched::edges (unsafe.rs) — mainline
+// consolidation: asm-crossing symbols are framework edges.
 
 /// bool sched_can_stop_tick(struct rq *rq) — reference kernel/sched/
 /// core.c, decision tree preserved in order (DL → RR → FIFO → CFS):
@@ -2202,7 +2048,7 @@ pub extern "C" fn asm_need_resched() -> i64 {
 /// boot guard keeps pre-grq_init ticks periodic (grq() panics before
 /// grq_init).
 pub fn sched_can_stop_tick() -> bool {
-    if !GRQ_READY.load(core::sync::atomic::Ordering::Acquire) {
+    if !crate::sched::sched::grq_is_ready() {
         return false;
     }
     let g = grq();
@@ -2243,25 +2089,16 @@ pub fn sched_can_stop_tick() -> bool {
 
 #[inline]
 pub fn set_need_resched() {
-    // SAFETY: cpu_id is bounds-checked against MAX_CPUS; only the current CPU
-    // writes its own NEED_RESCHED entry (AtomicBool).
-    unsafe {
-        let cpu_id = crate::arch::cpu_id() as u64 as usize;
-        if cpu_id < MAX_CPUS {
-            NEED_RESCHED[cpu_id].store(true, core::sync::atomic::Ordering::Release);
-        }
-    }
+    // Form 2 (INV-PCPU-1): one `%gs:` store against this CPU's word.
+    NEED_RESCHED.store(1);
 }
 
 #[inline]
 fn clear_need_resched() {
-    // SAFETY: cpu_id is bounds-checked; only the current CPU clears its own flag.
-    unsafe {
-        let cpu_id = crate::arch::cpu_id() as u64 as usize;
-        if cpu_id < MAX_CPUS {
-            NEED_RESCHED[cpu_id].store(false, core::sync::atomic::Ordering::Release);
-        }
-    }
+    // Form 2 (INV-PCPU-1): one `%gs:` store against this CPU's word —
+    // called from the pick path under the GRQ (IRQs off), where the old
+    // two-step was stable but needlessly slow.
+    NEED_RESCHED.store(0);
 }
 
 pub fn resched_curr() {
@@ -2270,14 +2107,36 @@ pub fn resched_curr() {
 
 /// Send reschedule IPI to target CPU
 pub fn resched_cpu(cpu: usize) {
+    // Offline target: nothing to schedule and the SBI IPI to a
+    // nonexistent hart fails (INVALID_PARAM). The nohz-full kick loops
+    // iterate 0..MAX_CPUS, so a 2-CPU boot drew this six times per
+    // kick (F4 window: send_ipi to hart 4/5/6/7 failed). The reference
+    // resched_cpu is likewise a no-op for !cpu_online.
+    if !cpu_online(cpu) {
+        return;
+    }
     // cctx probe: the IPI send itself (APIC write cost, waker-side).
-    let cc_t = crate::dfx::cctx::now();
-    crate::dfx::cctx::bump(&crate::dfx::cctx::IPI_N);
+    let cc_t = crate::debug::cctx::now();
+    crate::debug::cctx::bump(&crate::debug::cctx::IPI_N);
     // SAFETY: cpu is bounds-checked against MAX_CPUS; NEED_RESCHED[cpu] is AtomicBool.
-    unsafe {
+    {
         if cpu < MAX_CPUS {
-            NEED_RESCHED[cpu].store(true, core::sync::atomic::Ordering::Release);
-            let this_cpu = crate::arch::cpu_id() as usize;
+            // Remote store (the reference's per_cpu(pcp, cpu) = 1): the
+            // TARGET CPU's word — this CPU has no business writing its own
+            // flag here.
+            NEED_RESCHED.store_of(cpu, 1);
+            // INV-PCPU-1 (form 1): `this` decides whether the IPI can be
+            // skipped (this == target means the tick on THIS cpu will
+            // observe the flag without one). A stale number here skips a
+            // resched IPI the migrated-from target genuinely needed —
+            // a lost wake. The pin holds the identity across the test;
+            // the IPI send itself runs outside it (APIC MMIO write).
+            let this_cpu = {
+                let p = crate::percpu::pin();
+                let c = p.cpu();
+                drop(p);
+                c
+            };
             // closegap: skip the IPI when the target is in its polling-idle
             // window — it observes NEED_RESCHED/nr_running itself within
             // tens of ns (the IPI + halt-exit costs ~2-5 us of KVM exit
@@ -2296,47 +2155,9 @@ pub fn resched_cpu(cpu: usize) {
                     crate::arch::ipi::send_reschedule_ipi(cpu);
                 }
             }
-            // RT-2X item-7 hunt: name every poke decision for the wedge
-            // boot (cmdline rt2xdbg=1; cpu-0-targeted only, 200-line
-            // budget — self-pokes flood the log): target, sender,
-            // polling flag, and the target's current task (pid/policy).
-            if cpu == 0
-                && crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1")
-            {
-                static RSP: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if RSP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    fn ph(mut v: u64) {
-                        for _ in 0..16 {
-                            let n = (v >> 60) as u8;
-                            putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-                            v <<= 4;
-                        }
-                    }
-                    let cur = cpu_state(cpu).current;
-                    let (cpid, cpolicy) = if cur.is_null() {
-                        (0xDEADu64, 9u64)
-                    } else {
-                        ((*cur).pid() as u64, (*cur).policy() as u64)
-                    };
-                    let poll = POLLING_IDLE[cpu].load(core::sync::atomic::Ordering::Acquire);
-                    for &b in b"RESCHED-CPU tgt=" { putchar(b); }
-                    ph(cpu as u64);
-                    for &b in b" from=" { putchar(b); }
-                    ph(this_cpu as u64);
-                    for &b in b" cur=0x" { putchar(b); }
-                    ph(cpid);
-                    for &b in b" pol=" { putchar(b); }
-                    ph(cpolicy);
-                    for &b in b" polling=" { putchar(b); }
-                    ph(poll as u64);
-                    putchar(b'\n');
-                }
-            }
         }
     }
-    crate::dfx::cctx::add(&crate::dfx::cctx::IPI_NS, cc_t);
+    crate::debug::cctx::add(&crate::debug::cctx::IPI_NS, cc_t);
 }
 
 /// Claim an idle CPU (within `affinity`) for a wake dispatch (perf-ipc):
@@ -2404,13 +2225,13 @@ pub fn preempt_check_wake(task: *mut Task) {
     }
     // SAFETY: task is validated non-null by the caller (Task::wake_up);
     // the check fns only read per-CPU current slots and task fields.
-    unsafe {
-        let allowed = (*task).cpus_allowed();
+    {
+        let allowed = crate::sched::edges::task_shared(task).cpus_allowed();
         // R3 (rt-r3): the wake ladder steered ti_cpu to select_task_rq's
         // placement BEFORE the enqueue, so ti_cpu names the rq the wakee
         // was enqueued on — the reference's check_preempt_curr target.
-        let prefer = (*task).ti_cpu();
-        match (*task).policy() {
+        let prefer = crate::sched::edges::task_shared(task).ti_cpu();
+        match crate::sched::edges::task_shared(task).policy() {
             SchedPolicy::Fifo | SchedPolicy::Rr => check_rt_preempt(task, allowed, prefer),
             SchedPolicy::Deadline => check_dl_preempt(task, allowed, prefer),
             _ => {
@@ -2433,7 +2254,7 @@ pub fn preempt_check_wake(task: *mut Task) {
                 // exists for). exec_start holds the last PICK clock; at
                 // wake, sched_clock − exec_start ≈ last run + sleep, and
                 // the last run is µs-to-ms against a 6 ms threshold.
-                let se = (*task).sched_entity();
+                let se = crate::sched::edges::task_shared(task).sched_entity();
                 let exec_start = se.exec_start.load(core::sync::atomic::Ordering::Acquire);
                 let waited = crate::sched::fair::sched_clock().saturating_sub(exec_start);
                 // RT-plan R3 (docs/development/rt-kernel-plan.md): the D-14
@@ -2493,7 +2314,7 @@ pub fn sched_hist_ring(task: &Task, kind: u64, why: u64, aux: u64) {
 pub fn sched_hist_refuse(task: *mut Task, skip_reason: u32, cpu: usize) {
     // SAFETY: caller (pick_next_cpu) holds the GRQ and the pointer came
     // from the timeline; only this task's diagnostic fields are touched.
-    let t = unsafe { &*task };
+    let t = crate::sched::edges::task_shared(task);
     t.pick_visit_n.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if let Some(w) = t.pick_refuse_why.get((skip_reason as usize).saturating_sub(1)) {
         w.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2511,7 +2332,7 @@ pub fn sched_hist_refuse(task: *mut Task, skip_reason: u32, cpu: usize) {
 /// heal re-insert — GRQ held at every caller).
 pub fn sched_hist_link(task: *mut Task) {
     // SAFETY: callers hold the GRQ; diagnostic fields only.
-    let t = unsafe { &*task };
+    let t = crate::sched::edges::task_shared(task);
     t.wake_n.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     t.wake_last_jif
         .store(crate::drivers::timer::get_jiffies(), core::sync::atomic::Ordering::Relaxed);
@@ -2524,7 +2345,7 @@ pub fn sched_hist_link(task: *mut Task) {
 /// close the link→pick wait window.
 pub fn sched_hist_pick(task: *mut Task, cpu: usize) {
     // SAFETY: callers hold the GRQ; diagnostic fields only.
-    let t = unsafe { &*task };
+    let t = crate::sched::edges::task_shared(task);
     t.pick_n.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     t.pick_last_jif
         .store(crate::drivers::timer::get_jiffies(), core::sync::atomic::Ordering::Relaxed);
@@ -2551,15 +2372,18 @@ pub fn ww_sched_snapshot() -> [u64; 10] {
         // SAFETY: bounded NEED_RESCHED read; cpu_state(c) slots are
         // init-time valid pointers (may race a concurrent switch — the
         // values are diagnostic only).
-        unsafe {
+        {
             if c < 2 {
-                out[3] |= (NEED_RESCHED[c].load(core::sync::atomic::Ordering::Acquire) as u64) << c;
+                out[3] |= (NEED_RESCHED.load_of(c) as u64) << c;
                 let cur = cpu_state(c).current;
                 let base = 4 + c * 3;
                 if !cur.is_null() {
-                    out[base] = (*cur).pid() as u64;
-                    out[base + 1] = (*cur).state().bits() as u64;
-                    out[base + 2] = (*cur).preempt_count() as u64;
+                    let cur_t = crate::sched::edges::task_shared(cur);
+                    out[base] = cur_t.pid() as u64;
+                    out[base + 1] = cur_t.state().bits() as u64;
+                    // PER-CPU MIGRATION: the count is cpu c's word.
+                    out[base + 2] =
+                        crate::interrupt::preempt::cpu_preempt_count(c) as u64;
                 } else {
                     out[base] = u64::MAX;
                 }
@@ -2575,7 +2399,7 @@ pub fn idle_task_ptr(cpu: usize) -> usize {
     if cpu < MAX_CPUS {
         // SAFETY: written once by init() before secondaries start; read
         // only by the matching CPU's bring-up.
-        unsafe { __secondary_idle_tasks[cpu] }
+        crate::sched::edges::secondary_idle_task(cpu)
     } else {
         0
     }
@@ -2589,8 +2413,8 @@ pub fn ww_cfs_geometry(task: *mut Task) -> (u64, u64, u64) {
     let g = grq();
     // SAFETY: scalar sched-entity read of the task being picked (GRQ
     // held); queue walk of the leftmost key only.
-    unsafe {
-        let vr = (*task).sched_entity().get_vruntime();
+    {
+        let vr = crate::sched::edges::task_shared(task).sched_entity().get_vruntime();
         let minv = g.cfs_rq.get_min_vruntime();
         let leftv = g
             .cfs_rq
@@ -2606,7 +2430,7 @@ pub fn ww_cfs_geometry(task: *mut Task) -> (u64, u64, u64) {
 /// held by the caller.
 pub fn ww_cfs_tie_mass(task: *mut Task) -> u64 {
     // SAFETY: scalar sched-entity read of the task being picked (GRQ held).
-    let vr = unsafe { (*task).sched_entity().get_vruntime() };
+    let vr = crate::sched::edges::task_shared(task).sched_entity().get_vruntime();
     ww_cfs_tie_mass_vr(vr)
 }
 
@@ -2615,68 +2439,41 @@ pub fn ww_cfs_tie_mass_vr(vr: u64) -> u64 {
     grq().cfs_rq.ww_tie_mass(vr)
 }
 
-/// Wakewatch: diagnostic state of a possibly-stalled CPU for the
-/// TIMER-SOFTIRQ-STALL report — its current task's pid and preempt_count
-/// plus the RIP of its most recent trap frame. Values race live
-/// execution (the target CPU keeps running); they name the context the
-/// stall recoverer found, nothing more.
-pub fn ww_stalled_cpu_state(cpu: usize) -> (u64, u64, u64) {
-    if cpu >= MAX_CPUS {
-        return (0, 0, 0);
-    }
-    let cur = cpu_state(cpu).current;
-    if cur.is_null() {
-        return (0, 0, crate::arch::trap::pt_regs_rip_for_cpu(cpu));
-    }
-    // SAFETY: init-time valid slot pointer; reads of stable Task fields
-    // (pid, preempt_count) are diagnostic-only and tolerate a concurrent
-    // switch (worst case a torn-but-bounded value).
-    unsafe {
-        (
-            (*cur).pid() as u64,
-            (*cur).preempt_count() as u64,
-            crate::arch::trap::pt_regs_rip_for_cpu(cpu),
-        )
-    }
-}
-
 // ==================== Per-CPU Accessors ====================
 
 /// Get per-CPU state for the current CPU.
+///
+/// INV-PCPU-1 context contract: callers must already be non-preemptible
+/// (hardirq — scheduler_tick — or GRQ-held). Preemptible callers use
+/// `crate::percpu::pin()` + `cpu_state(pin.cpu())` instead: the two-step
+/// read here is only sound where the task cannot be moved between the
+/// CPU-number read and the slot access.
 #[inline]
 fn this_cpu() -> &'static PerCpuState {
     // SAFETY: cpu_id is bounds-checked against MAX_CPUS; each CPU only reads its own slot.
-    unsafe {
+    {
         let id = crate::arch::cpu_id() as u64 as usize;
         if id >= MAX_CPUS {
             panic!("this_cpu: cpu_id {} >= MAX_CPUS {}", id, MAX_CPUS);
         }
-        &PER_CPU[id]
+        crate::sched::edges::per_cpu_shared(id)
     }
 }
 
-/// Get per-CPU state for the current CPU (mutable).
-#[inline]
-fn this_cpu_mut() -> &'static mut PerCpuState {
-    // SAFETY: cpu_id is clamped to [0, MAX_CPUS-1]; only the current CPU mutates its own slot.
-    unsafe {
-        let cpu_id = crate::arch::cpu_id() as u64 as usize;
-        &mut PER_CPU[cpu_id.min(MAX_CPUS - 1)]
-    }
-}
+
 
 /// Get per-CPU state for a specific CPU.
 #[inline]
 pub fn cpu_state(cpu_id: usize) -> &'static PerCpuState {
     // SAFETY: cpu_id is clamped to [0, MAX_CPUS-1]; PER_CPU is a static array.
-    unsafe { &PER_CPU[cpu_id.min(MAX_CPUS - 1)] }
+    crate::sched::edges::per_cpu_shared(cpu_id)
 }
 
 /// Get per-CPU state for a specific CPU (mutable).
 #[inline]
 fn cpu_state_mut(cpu_id: usize) -> &'static mut PerCpuState {
     // SAFETY: cpu_id is clamped to [0, MAX_CPUS-1]; caller must ensure no aliasing.
-    unsafe { &mut PER_CPU[cpu_id.min(MAX_CPUS - 1)] }
+    crate::sched::edges::per_cpu_mut(cpu_id)
 }
 
 /// Check if a CPU is online (has been assigned an idle task).
@@ -2717,8 +2514,7 @@ pub fn init_per_cpu_rq(cpu_id: usize) {
     }
 
     // Initialize the global RQ once
-    // SAFETY: grq_init() is idempotent (checks GRQ_READY); called during boot.
-    unsafe { grq_init(); }
+    grq_init(); // idempotent (edges::grq_claim_init gates the work)
 
     RQ_INITIALIZED[cpu_id].store(true, core::sync::atomic::Ordering::Release);
 }
@@ -2730,56 +2526,64 @@ pub fn init_secondary(cpu_id: usize) {
 
     // tp was already set to the idle task pointer by boot.S (loaded from
     // __secondary_idle_tasks).  Just register with the per-CPU state.
-    unsafe {
-        let idle_ptr = IDLE_TASK_STORAGES[cpu_id].as_ptr() as *mut Task;
+    {
+        let idle_ptr = crate::sched::edges::idle_task_ptr(cpu_id);
 
-        // Verify the current-task pointer matches the pre-created idle task
+        // Verify the current-task pointer matches the pre-created idle task.
+        // D-38 ordering: publish the idle identity into the sched slot
+        // FIRST on x86_64 — get_thread_id() derives from this very slot
+        // there, so the assert below is only meaningful after the
+        // publish (and passes trivially; the real x86_64 boot-order
+        // check is the AP bring-up publish in smp ap_entry64). On
+        // riscv64 tp comes from boot.S and the assert checks it.
         let current_tp = crate::arch::cpu::get_thread_id() as usize;
-        #[cfg(not(feature = "aarch64"))]
-        debug_assert_eq!(current_tp, idle_ptr as usize,
-            "init_secondary: current-task ptr mismatch! tp={:#x}, expected={:#x}", current_tp, idle_ptr as usize);
         // aarch64 secondary bring-up parks the cpu INDEX in TPIDR_EL1
         // (boot.S secondary_start has no __secondary_idle_tasks
         // protocol); the idle task pointer is installed HERE — the
         // moment the per-task protocol begins. Until this port's IRQ
         // bring-up, secondaries never got past their masked-wfi park,
-        // so the riscv64-shaped assert above never fired here.
+        // so the riscv64-shaped assert below never fired here.
         #[cfg(feature = "aarch64")]
         if current_tp != idle_ptr as usize {
             crate::arch::cpu::set_thread_id(idle_ptr as u64);
         }
 
-        clear_trap_scratch();
-
         let pcpu = cpu_state_mut(cpu_id);
         pcpu.idle = idle_ptr;
         pcpu.current = idle_ptr;
+
+        #[cfg(not(feature = "aarch64"))]
+        debug_assert_eq!(
+            crate::arch::cpu::get_thread_id() as usize,
+            idle_ptr as usize,
+            "init_secondary: current-task ptr mismatch! tp={:#x}, expected={:#x}",
+            current_tp,
+            idle_ptr as usize
+        );
+
+        crate::sched::edges::clear_trap_scratch();
     }
 }
 
-/// Clear the trap-entry scratch register (riscv64 `sscratch`; no-op
-/// elsewhere — x86_64 keeps per-CPU state in memory, not a scratch reg).
-#[inline]
-fn clear_trap_scratch() {
-    #[cfg(feature = "riscv64")]
-    // SAFETY: writing 0 to sscratch is the standard usermode-entry setup.
-    unsafe {
-        core::arch::asm!("csrw sscratch, zero");
-    }
-}
+// clear_trap_scratch moved to crate::sched::edges (unsafe.rs) —
+// mainline consolidation; the F-REG-3 contract lives with it.
 
 pub fn init() {
     let boot_cpu = crate::arch::cpu_id() as u64 as usize;
 
-    // grq-lock-1st: arm the wedge injection when the diagnostic build is
-    // asked for it (`grqwedge=1`). The injection itself is compile-time
-    // gated; the arming is a one-shot cmdline read at init.
+    // grq-lock-1st: arm the wedge injection when the drill build asks
+    // for it. The injection is compile-time gated (dfx-grq-wedge Cargo
+    // feature); the arming is the enable_debug_grq_wedge config key —
+    // flipped only by kernel/configs/drill-grq.toml (an explicit
+    // DRILL=grq build; the grqwedge= boot flag is gone, user directive
+    // 2026-12-01). DEBUG=1 compiles the code but does NOT arm it.
     #[cfg(feature = "dfx-grq-wedge")]
-    if crate::cmdline::get_param("grqwedge").as_deref() == Some("1") {
+    if crate::config::DEBUG_GRQ_WEDGE {
         grq_wedge_arm();
     }
 
     if boot_cpu >= MAX_CPUS {
+        // HOTPATH-PRINT: boot-time one-shot (init error path, fires before the scheduler runs).
         println!("sched: init: invalid cpu_id {}", boot_cpu);
         return;
     }
@@ -2791,28 +2595,42 @@ pub fn init() {
     for cpu in 0..MAX_CPUS {
         init_per_cpu_rq(cpu);
 
-        // SAFETY: cpu is bounds-checked (loop 0..MAX_CPUS);
-        // IDLE_TASK_STORAGES[cpu] is a per-CPU MaybeUninit<Task>
-        // only written once during init.
-        unsafe {
-            let idle_ptr = IDLE_TASK_STORAGES[cpu].as_mut_ptr();
+        // SAFETY: INV-SCE-4 writer side — the BSP init loop writes each
+        // cpu's idle slot exactly once, before any secondary schedules;
+        // __secondary_idle_tasks is consumed read-only by boot.S after
+        // this loop publishes it.
+        {
+            // SAFETY: INV-SCE-4 writer side — the BSP init loop writes each
+            // cpu's idle slot exactly once, before any secondary schedules;
+            // __secondary_idle_tasks is consumed read-only by boot.S after
+            // this loop publishes it. Raw derefs cross the audited
+            // task_mut edge (INV-SCE-1).
+            let idle_ptr = crate::sched::edges::idle_task_ptr(cpu);
             Task::new_idle_at(idle_ptr);
 
             crate::process::pid_hash::pid_hash_insert(idle_ptr);
 
-            if let Some(stack_top) = (*idle_ptr).alloc_kernel_stack() {
-                (*idle_ptr).thread_mut().sp = stack_top as u64;
+            if let Some(stack_top) = crate::sched::edges::task_mut(idle_ptr).alloc_kernel_stack() {
+                crate::sched::edges::task_mut(idle_ptr).thread_mut().sp = stack_top as u64;
             } else {
-                println!("sched: failed to allocate kernel stack for idle task cpu {}", cpu);
+                // HOTPATH-PRINT: boot-time one-shot (init allocation failure).
+            println!("sched: failed to allocate kernel stack for idle task cpu {}", cpu);
             }
 
-            (*idle_ptr).set_ti_cpu(cpu as i32);
+            crate::sched::edges::task_mut(idle_ptr).set_ti_cpu(cpu as i32);
 
             // Store pointer for assembly secondary_start
-            __secondary_idle_tasks[cpu] = idle_ptr as usize;
+            crate::sched::edges::secondary_idle_publish(cpu, idle_ptr as usize);
 
             if cpu == boot_cpu {
-                clear_trap_scratch();
+                crate::sched::edges::clear_trap_scratch();
+                // D-38: on x86_64 there is no arch identity slot to set —
+                // the pcpu.current store below IS the identity publish
+                // (and nothing can read identity before it: this is the
+                // BSP's first idle publish). On riscv64/aarch64 this
+                // write installs the idle pointer into the hardware tp
+                // register (the single identity source there).
+                #[cfg(not(feature = "x86_64"))]
                 crate::arch::cpu::set_thread_id(idle_ptr as u64);
 
                 let pcpu = cpu_state_mut(cpu);
@@ -2875,7 +2693,7 @@ fn task_page_mark(ptr: *mut u8) {
     }
 }
 #[inline]
-fn task_page_unmark(ptr: *mut u8) {
+pub(crate) fn task_page_unmark(ptr: *mut u8) {
     if let Some((w, bit)) = task_page_bit(ptr) {
         TASK_PAGE_OWNED[w].fetch_and(!bit, core::sync::atomic::Ordering::AcqRel);
     }
@@ -2885,22 +2703,13 @@ fn task_page_unmark(ptr: *mut u8) {
 pub static IN_TASK_ALLOC: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// stress-port r3 parkwalk census (rux:leakhunt (retired dfx=leakhunt) only): [0] walks run,
-/// [1] task observations, [2] parked-with-nonzero-count observations.
-/// The hunt2 postmortem needs this: a 100 s strand produced ZERO
-/// PARKED-LEAK lines, and the counters distinguish "walk blind" from
-/// "victim parked clean, the phantom arose at resume".
-/// nanosleep-loss: parks refused because the sleeper's one-shot wheel
-/// entry was already consumed (the lost-wake rescue counter).
-pub static NSLPARK_RESCUED: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+// (NSLPARK_RESCUED counter deleted 2026-12-04: the park-decision rescue
+// it counted is now the NSLPARK-DEAD-TIMER panic — the counter had no
+// reader after the rescue path became an invariant violation.)
 
-pub static PARKWALK_CENSUS: [core::sync::atomic::AtomicU64; 3] =
-    [
-        core::sync::atomic::AtomicU64::new(0),
-        core::sync::atomic::AtomicU64::new(0),
-        core::sync::atomic::AtomicU64::new(0),
-    ];
+// (parkwalk census deleted: the r3 parkwalk walker died with the
+// leakhunt module (§2.0 delete list) and the counters had zero
+// readers — heal-residue sweep, dbg-fill 2026-12-01.)
 
 /// Set while free_task_slot is releasing a Task page, so the heap's
 /// free-side probe (R69) does not flag the legitimate ownership release.
@@ -2929,11 +2738,26 @@ pub fn task_page_is_owned(ptr: *const u8) -> bool {
     }
 }
 
+/// Slot take (INV-TL-1): the ownership-take half of the task-page
+/// lifecycle. Pairing audit — the page becomes a Task only through
+/// this sequence, all inside one function with no yield point:
+/// alloc (raw bytes, uninitialized) -> pid take (its failure deallocs
+/// the SAME layout back — pre-init, no observer can hold the pointer)
+/// -> new_task_at in-place init (its failure routes through
+/// free_task_slot so the page leaves POISONED, never raw — the R48
+/// note below) -> pid_hash_insert (the first publish; before it, no
+/// other CPU can name this page). IN_TASK_ALLOC is a diagnostic flag
+/// for the buddy's free-side audit, NOT an ownership tracker (no
+/// second authority — the poison words themselves are the only
+/// freed-state truth).
 pub fn alloc_task_slot() -> Option<*mut Task> {
     let layout = core::alloc::Layout::new::<Task>();
     IN_TASK_ALLOC.store(true, core::sync::atomic::Ordering::Release);
-    // SAFETY: Layout is non-zero (Task is sized); null check follows immediately.
-    let task_ptr = unsafe { alloc::alloc::alloc(layout) } as *mut Task;
+    // SAFETY (INV-TL-1): Layout is non-zero (Task is sized); the raw
+    // allocator has no safe wrapper that preserves the Task slot's
+    // raw-pointer identity (Round-B typed-handle conversion pending);
+    // null check follows immediately.
+    let task_ptr = crate::sched::edges::raw_alloc(layout) as *mut Task;
     IN_TASK_ALLOC.store(false, core::sync::atomic::Ordering::Release);
     if task_ptr.is_null() {
         return None;
@@ -2943,14 +2767,14 @@ pub fn alloc_task_slot() -> Option<*mut Task> {
         Some(p) => p,
         None => {
             // SAFETY: task_ptr was allocated above with the same Layout; not yet initialized.
-            unsafe { alloc::alloc::dealloc(task_ptr as *mut u8, core::alloc::Layout::new::<Task>()); }
+            crate::sched::edges::raw_dealloc(task_ptr as *mut u8, core::alloc::Layout::new::<Task>());
             return None;
         }
     };
 
     // SAFETY: task_ptr was freshly allocated with Layout::new::<Task>() and is non-null;
     // new_task_at initializes it in-place before use.
-    unsafe {
+    {
         if !Task::new_task_at(task_ptr, pid, SchedPolicy::Normal) {
             // R10-9: stack allocation failed — discard the slot cleanly.
             crate::process::pid::free_pid(pid);
@@ -2987,10 +2811,28 @@ pub fn alloc_task_slot() -> Option<*mut Task> {
 /// R12-4: recently-freed Task slots (pid at free time) for post-mortems.
 pub static FREED_TASK_RING: [core::sync::atomic::AtomicU32; 64] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 64];
-static FREED_RING_HEAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(crate) static FREED_RING_HEAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// R12-4: poison marker written into a freed Task's state/pid words.
 pub const TASK_POISON: u32 = 0xDEAD_BEEF;
 
+/// Slot release (INV-TL-2): the terminal-release half of the
+/// lifecycle — the family the sc191 v2 fix and the R63
+/// terminal_switch_done protocol hang off. The single-atomic-window
+/// discipline: between the last observer's release (the callers'
+/// task_put / terminal_switch_done handshake proves no CPU still
+/// runs or can still reach the task) and the dealloc below there is
+/// ONE window with ONE writer (this CPU); the steps inside it are
+/// strictly ordered — wakewatch stamp invalidation (phantom-strand
+/// guard), drop_in_place (field destructors; the Arc fields were
+/// already released to None by the exit paths), the R12-4 ring
+/// record, the R47 positional poison of state+pid (the ONLY
+/// freed-state authority — R15-6/R33/R41/R47 guards read it), the
+/// R83 header paint, task_page_unmark, and the dealloc. NO second
+/// tracker: IN_TASK_FREE is the buddy audit's diagnostic flag, not
+/// ownership. No safe shape exists for this sequence: it writes
+/// through a pointer that is logically dead (the poison/paint) —
+/// by definition outside the language's model — and runs the
+/// destructor for the last reference the type system cannot see.
 pub fn free_task_slot(task_ptr: *mut Task) {
     if task_ptr.is_null() {
         return;
@@ -3042,9 +2884,9 @@ pub fn free_task_slot(task_ptr: *mut Task) {
             }
             if !printed {
                 printed = true;
-                use crate::dfx::taskdump::putc_brief as putchar;
+                use crate::debug::taskdump::putc_brief as putchar;
                 fn pdec_fts(mut v: u64) {
-                    use crate::dfx::taskdump::putc_brief as p;
+                    use crate::debug::taskdump::putc_brief as p;
                     let mut buf = [0u8; 20];
                     let mut n = 0;
                     if v == 0 {
@@ -3065,7 +2907,7 @@ pub fn free_task_slot(task_ptr: *mut Task) {
                 for &b in M {
                     putchar(b);
                 }
-                pdec_fts(unsafe { (*task_ptr).pid() } as u64);
+                pdec_fts(crate::sched::edges::task_shared(task_ptr).pid() as u64);
                 const M2: &[u8] = b" cpu=";
                 for &b in M2 {
                     putchar(b);
@@ -3087,12 +2929,12 @@ pub fn free_task_slot(task_ptr: *mut Task) {
                 // stale slot. One page per such CPU; the alternative is
                 // every later dereference of the recycled page
                 // (phantom counts, wrong-task wakes, freed-mm walks).
-                use crate::dfx::taskdump::putc_brief as putchar;
+                use crate::debug::taskdump::putc_brief as putchar;
                 const M: &[u8] = b"\nFTS-SLOT-LEAK (page withheld) pid=";
                 for &b in M {
                     putchar(b);
                 }
-                let mut v = unsafe { (*task_ptr).pid() } as u64;
+                let mut v = crate::sched::edges::task_shared(task_ptr).pid() as u64;
                 {
                     let mut buf = [0u8; 10];
                     let mut n = 0;
@@ -3134,18 +2976,18 @@ pub fn free_task_slot(task_ptr: *mut Task) {
     {
         // SAFETY: pre-poison header reads; the caller owns the final
         // reference.
-        unsafe {
-            let oncpu = (*task_ptr).on_cpu();
-            let claim = (*task_ptr)
+        {
+            let tp = crate::sched::edges::task_shared(task_ptr);
+            let oncpu = tp.on_cpu(); let claim = tp
                 .running_on_cpu
                 .load(core::sync::atomic::Ordering::Acquire);
-            if (oncpu || claim != -1) && (*task_ptr).pid() != 0 {
+            if (oncpu || claim != -1) && tp.pid() != 0 {
                 static FREEC_N: core::sync::atomic::AtomicU32 =
                     core::sync::atomic::AtomicU32::new(0);
                 if FREEC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-                    use crate::dfx::taskdump::putc_brief as putchar;
+                    use crate::debug::taskdump::putc_brief as putchar;
                     fn pdec3(mut v: u64) {
-                        use crate::dfx::taskdump::putc_brief as p;
+                        use crate::debug::taskdump::putc_brief as p;
                         let mut buf = [0u8; 20];
                         let mut n = 0;
                         if v == 0 {
@@ -3165,7 +3007,7 @@ pub fn free_task_slot(task_ptr: *mut Task) {
                     for &b in M {
                         putchar(b);
                     }
-                    pdec3((*task_ptr).pid() as u64);
+                    pdec3(tp.pid() as u64);
                     const M2: &[u8] = b" oncpu=";
                     for &b in M2 {
                         putchar(b);
@@ -3191,15 +3033,15 @@ pub fn free_task_slot(task_ptr: *mut Task) {
         // SAFETY: task_ptr is non-null and still a valid Task — the
         // caller's last task_put guarantees this call owns the final
         // reference, so no concurrent reader can be freeing it too.
-        unsafe {
-            let words = crate::trace::comm_to_words(&*(*task_ptr).comm());
+        {
+            let words = crate::trace::comm_to_words(crate::sched::edges::task_shared(task_ptr).comm());
             crate::trace::record(
                 &crate::trace::EVENT_SCHED_PROCESS_FREE,
                 [
                     words[0],
                     words[1],
-                    (*task_ptr).pid() as u64,
-                    (*task_ptr).prio() as u64,
+                    crate::sched::edges::task_shared(task_ptr).pid() as u64,
+                    crate::sched::edges::task_shared(task_ptr).prio() as u64,
                     0,
                     0,
                     0,
@@ -3211,107 +3053,38 @@ pub fn free_task_slot(task_ptr: *mut Task) {
         }
     }
 
-        // FREED-WHILE-LINKED UNLINK (oh-display b61-b66 family): a Task
-        // page returned to the heap while still linked on a class queue
-        // gets recycled (new Tasks, BTreeMap nodes, kernel stacks), and
-        // every later walk of that queue dereferences the recycled page —
-        // the "POISONED rq entry" / pick-path KERNPANIC family at
-        // T+15-19min. The old check only REPORTED and only under
-        // rux:scribble (retired dfx=scribble); unlink for real, unconditionally, while the page
-        // is still valid so del()/BTreeMap-removal write to the real
-        // neighbors. RT uses force_unlink (does not trust the possibly
-        // stale on_rq flag); CFS/DL dequeue scan by pointer and are
-        // flag-independent already. grq.nr_running is paired per actual
-        // removal.
+        // FREED-WHILE-LINKED screen (oh-display b61-b66 family) — NO-HEAL
+        // (2026-12-04): a Task page returned to the heap while still
+        // linked on a class queue gets recycled, and every later walk of
+        // that queue dereferences the recycled page (the "POISONED rq
+        // entry" / pick-path KERNPANIC family). The old code silently
+        // unlinked the task here (RT force_unlink, CFS/DL scan-by-
+        // pointer) and logged an event — healing the queue and letting
+        // the exit-path bug that left it linked survive. A task on a
+        // class queue cannot reach its free: its own __schedule dequeues
+        // it before the terminal switch, and no wake can re-link a dead
+        // target (the R33/R46 guards) — the reference frees task_structs
+        // only after the final schedule for the same reason. unlinked > 0
+        // is a design mismatch: panic with the queue evidence, fix the
+        // exit path.
         {
             let mut guard = grq().lock_irqsave();
-            let mut unlinked = 0usize;
-            // SAFETY: task_ptr is non-null and still a valid Task (poison
-            // and dealloc happen below); the GRQ lock is held.
-            unsafe {
-                if guard.rt_rq.force_unlink(task_ptr) {
-                    unlinked += 1;
-                }
-                if guard.cfs_rq.is_linked(task_ptr)
-                    && guard.cfs_rq.dequeue(task_ptr)
-                {
-                    unlinked += 1;
-                }
-                if guard.dl_rq.is_linked(task_ptr)
-                    && guard.dl_rq.dequeue(task_ptr)
-                {
-                    unlinked += 1;
-                }
-            }
-            for _ in 0..unlinked {
-                guard.nr_running.fetch_update(
-                    core::sync::atomic::Ordering::SeqCst,
-                    core::sync::atomic::Ordering::SeqCst,
-                    |v| v.checked_sub(1),
+            let rt_linked = guard.rt_rq.is_linked(task_ptr);
+            let cfs_linked = guard.cfs_rq.is_linked(task_ptr);
+            let dl_linked = guard.dl_rq.is_linked(task_ptr);
+            if rt_linked || cfs_linked || dl_linked {
+                // Rule 1 exception: this is the end of the line — a loud
+                // direct print is fine under the GRQ (the machine stops
+                // right after).
+                crate::pr_err!(
+                    "FREED-WHILE-LINKED: task pid={} 0x{:x} is being freed while linked rt={} cfs={} dl={} (exit path skipped its own dequeue — fix the producer)",
+                    crate::sched::edges::task_shared(task_ptr).pid(),
+                    task_ptr as usize,
+                    rt_linked as u8,
+                    cfs_linked as u8,
+                    dl_linked as u8,
                 );
-            }
-            if unlinked > 0 {
-                // Rule 1 (grq-lock-1st): event ring, not the console
-                // (pid = the dying task's last pid, a = the task page,
-                // b = how many class queues it was unlinked from).
-                crate::sched::sched_ev::sched_ev(
-                    crate::sched::sched_ev::EV_FREED_WHILE_LINKED,
-                    unsafe { (*task_ptr).pid() },
-                    task_ptr as usize as u64,
-                    unlinked as u64,
-                );
-            }
-        }
-        // Scribble hunter (rux:scribble (retired dfx=scribble)): stop tracking before the page
-        // is dropped/deallocated (it may be recycled immediately).
-        #[cfg(feature = "x86_64")]
-        crate::dfx::scribble::unregister(task_ptr);
-        // Scribble hunter: freed-while-linked UAF check — a Task page
-        // returned to the heap while still linked in its class tree
-        // gets recycled as BTreeMap nodes / new Tasks, and subsequent
-        // tree ops write node pointers into the recycled page (the
-        // Task-pointer-fragment scribble family). Loud if it happens.
-        #[cfg(feature = "x86_64")]
-        if crate::trace::EVENT_SCRIBBLE.armed() {
-            if let Some(grq_guard) = try_grq_lock() {
-                use core::sync::atomic::Ordering as O;
-                let policy = unsafe { (*task_ptr).policy() };
-                let linked = match policy {
-                    SchedPolicy::Fifo | SchedPolicy::Rr => grq_guard.rt_rq.is_linked(task_ptr),
-                    SchedPolicy::Deadline => grq_guard.dl_rq.is_linked(task_ptr),
-                    _ => grq_guard.cfs_rq.is_linked(task_ptr),
-                };
-                let flagged = unsafe { (*task_ptr).pid() } == TASK_POISON;
-                if linked || flagged {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    const MSG: &[u8] = b"\nFREED-WHILE-LINKED task=0x";
-                    for &b in MSG {
-                        putchar(b);
-                    }
-                    let mut v = task_ptr as usize;
-                    for _ in 0..16 {
-                        let n = (v >> 60) as u8;
-                        putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-                        v <<= 4;
-                    }
-                    const M2: &[u8] = b" linked=0x";
-                    for &b in M2 {
-                        putchar(b);
-                    }
-                    putchar(b'0' + linked as u8);
-                    const M3: &[u8] = b" poison=0x";
-                    for &b in M3 {
-                        putchar(b);
-                    }
-                    let p = unsafe { (*task_ptr).pid() } as usize;
-                    for sh in (0..8u32).rev() {
-                        let n = ((p >> (sh * 4)) & 0xF) as u8;
-                        putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-                    }
-                    putchar(b'\n');
-                }
-                drop(grq_guard);
-                let _ = O::Relaxed;
+                crate::bug!();
             }
         }
         // Heap-v3 leak fix: run the Task field destructors BEFORE returning
@@ -3337,78 +3110,26 @@ pub fn free_task_slot(task_ptr: *mut Task) {
         // Wakewatch: invalidate the wake stamp keyed by this address
         // BEFORE the page is recycled — a new Task at the same address
         // must not inherit the old occupant's stamp (phantom-strand
-        // guard, see wakewatch::note_task_freed).
-        crate::sched::wakewatch::note_task_freed(task_ptr);
-        unsafe {
-            core::ptr::drop_in_place(task_ptr);
-        }
+        // SAFETY (INV-TL-2): drop_in_place runs the field destructors
+        // for the page's last type-system-invisible reference; the
+        // call-site audit (the comment block above) proves every path
+        // here operates on a FULLY initialized task (new_task_at's only
+        // failure return precedes any Drop-bearing field).
+        crate::sched::edges::drop_task_in_place(task_ptr);
         // R12-4: poison + record before the free — the next "zeroed/garbage
         // linked child" or wild-pointer wake then shows this exact marker
         // instead of anonymous zeros, proving (or ruling out) the
         // freed-while-referenced family at first sight.
-        unsafe {
-            let slot = task_ptr as *mut u8;
-            let h = FREED_RING_HEAD.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 64;
-            FREED_TASK_RING[h].store((*task_ptr).pid(), core::sync::atomic::Ordering::Relaxed);
-            // R47: poison state and pid at their COMPILE-TIME offsets
-            // (task_offsets::TASK_STATE/TASK_PID; currently 0x50/0x54). The
-            // previous hardcoded `slot.add(0x48)` u64 write predated the
-            // journal_handle/ti_on_cpu/task_refcnt insertion before `state`
-            // (the same +8 drift trap.rs R20 fixed for its own walk) and
-            // landed entirely inside ti_a2 — so every poison reader
-            // (Task::wake_up R15-6, enqueue_task_locked R15-6,
-            // ensure_linked_locked R41, trap.rs panic walk) checked fields
-            // that were never poisoned. Freed Task pages were
-            // indistinguishable from live ones, and the stale wakes those
-            // guards exist to drop proceeded to set_state(RUNNING == 0)
-            // into freed-then-reused pages — the positional 4-byte zero at
-            // the state word behind the phantom-RUNNING / recurrence-at-
-            // same-address signature (rounds 39-47 form-B). Two separate
-            // u32 writes (not one u64) so a future field inserted between
-            // state and pid cannot silently miss pid again.
-            core::ptr::write_volatile(
-                slot.add(crate::process::task::TASK_STATE) as *mut u32,
-                TASK_POISON,
-            );
-            core::ptr::write_volatile(
-                slot.add(crate::process::task::TASK_PID) as *mut u32,
-                TASK_POISON,
-            );
-            // R83 (R74 producer hunt): paint the whole freed header (0x100
-            // bytes) with a fixed pattern AFTER the field destructors and
-            // BEFORE the state/pid poison below is (re)written above. Any
-            // later reader of this page that still reaches it through a
-            // stale Task pointer sees the paint instead of stale task
-            // data — turning the "recycled page vs wild write" question
-            // into a one-bit answer at the R74/R83 detection sites.
-            {
-                let mut off = 0usize;
-                while off < 0x100 {
-                    core::ptr::write_volatile(
-                        slot.add(off) as *mut u64,
-                        crate::dfx::r83hunt::R83_FREED_PAINT,
-                    );
-                    off += 8;
-                }
-                // Keep the R47/R12-4 poison words authoritative over the
-                // paint (guards read state/pid to refuse stale wakes).
-                core::ptr::write_volatile(
-                    slot.add(crate::process::task::TASK_STATE) as *mut u32,
-                    TASK_POISON,
-                );
-                core::ptr::write_volatile(
-                    slot.add(crate::process::task::TASK_PID) as *mut u32,
-                    TASK_POISON,
-                );
-            }
-            // R69: release the ownership bit and tell the heap's free-side
-            // audit that THIS free is the legitimate one (anything else
-            // freeing a live Task page is the double-handoff engine).
-            task_page_unmark(slot);
-            IN_TASK_FREE.store(true, core::sync::atomic::Ordering::Release);
-            alloc::alloc::dealloc(slot, core::alloc::Layout::new::<Task>());
-            IN_TASK_FREE.store(false, core::sync::atomic::Ordering::Release);
-        }
+        // SAFETY (INV-TL-2, the poison window): every write below goes
+        // through a pointer the type system already considers dead —
+        // that is the POINT of the poison discipline (the R47/R12-4
+        // guards read these words to refuse stale wakes). Volatile
+        // stores at the compile-time offsets; the paint loop bounds
+        // itself to 0x100 bytes; the dealloc closes the window.
+        // The R12-4 ring record, the R47 poison, the R83 paint, the
+        // ownership-bit release and the dealloc moved verbatim into the
+        // subsystem's one audited unsafe file (INV-TL-2):
+        crate::sched::edges::poison_and_dealloc_task(task_ptr);
 }
 
 // ==================== Core Scheduling ====================
@@ -3442,27 +3163,28 @@ pub fn preempt_check_wake_sync(task: *mut Task) {
     if task.is_null() {
         return;
     }
-    // SAFETY: task is validated non-null by the caller (Task::wake_up);
-    // reads of this CPU's current slot and both tasks' entities.
-    unsafe {
-        let allowed = (*task).cpus_allowed();
+    // Task is validated non-null by the caller (Task::wake_up); reads
+    // of this CPU's current slot and both tasks' entities (INV-SCE-2).
+    {
+        let task = crate::sched::edges::task_shared(task);
+        let allowed = task.cpus_allowed();
         let this_cpu = crate::arch::cpu_id() as usize;
         if this_cpu >= MAX_CPUS || (allowed & (1u32 << this_cpu)) == 0 {
             // Wakee may not run here — fall back to the plain policy
             // (better a correct wake than a strict stack).
-            preempt_check_wake(task);
+            preempt_check_wake(core::ptr::from_ref(task) as *mut Task);
             return;
         }
-        match (*task).policy() {
+        match task.policy() {
             SchedPolicy::Fifo | SchedPolicy::Rr => {
                 let running = cpu_state(this_cpu).current;
                 if !running.is_null() && running != cpu_state(this_cpu).idle {
-                    let r_policy = (*running).policy();
+                    let r_policy = crate::sched::edges::task_shared(running).policy();
                     if r_policy == SchedPolicy::Normal
                         || r_policy == SchedPolicy::Batch
                         || r_policy == SchedPolicy::Idle
                         || ((r_policy == SchedPolicy::Fifo || r_policy == SchedPolicy::Rr)
-                            && (*task).rt_priority() > (*running).rt_priority())
+                            && task.rt_priority() > crate::sched::edges::task_shared(running).rt_priority())
                     {
                         resched_cpu(this_cpu);
                     }
@@ -3471,12 +3193,12 @@ pub fn preempt_check_wake_sync(task: *mut Task) {
             SchedPolicy::Deadline => {
                 let running = cpu_state(this_cpu).current;
                 if !running.is_null() && running != cpu_state(this_cpu).idle {
-                    let r_policy = (*running).policy();
+                    let r_policy = crate::sched::edges::task_shared(running).policy();
                     let task_dl =
-                        (*task).dl_entity().deadline.load(core::sync::atomic::Ordering::Acquire);
+                        task.dl_entity().deadline.load(core::sync::atomic::Ordering::Acquire);
                     if r_policy != SchedPolicy::Deadline
                         || task_dl
-                            < (*running)
+                            < crate::sched::edges::task_shared(running)
                                 .dl_entity()
                                 .deadline
                                 .load(core::sync::atomic::Ordering::Acquire)
@@ -3490,7 +3212,7 @@ pub fn preempt_check_wake_sync(task: *mut Task) {
                 if running.is_null() || running == cpu_state(this_cpu).idle {
                     return;
                 }
-                let r_policy = (*running).policy();
+                let r_policy = crate::sched::edges::task_shared(running).policy();
                 if r_policy != SchedPolicy::Normal
                     && r_policy != SchedPolicy::Batch
                     && r_policy != SchedPolicy::Idle
@@ -3498,13 +3220,13 @@ pub fn preempt_check_wake_sync(task: *mut Task) {
                     // RT/DL incumbent: CFS wakee does not preempt.
                     return;
                 }
-                if (*task).policy() == SchedPolicy::Idle {
+                if crate::sched::edges::task_shared(task).policy() == SchedPolicy::Idle {
                     return;
                 }
                 // Same comparison as check_cfs_preempt (vruntime +
                 // SCHED_MIN_GRANULARITY_NS), incumbent = the waker.
-                let se_vruntime = (*task).sched_entity().get_vruntime();
-                let curr_vruntime = (*running).sched_entity().get_vruntime();
+                let se_vruntime = crate::sched::edges::task_shared(task).sched_entity().get_vruntime();
+                let curr_vruntime = crate::sched::edges::task_shared(running).sched_entity().get_vruntime();
                 if se_vruntime < curr_vruntime {
                     let delta = curr_vruntime - se_vruntime;
                     if delta > crate::sched::fair::SCHED_MIN_GRANULARITY_NS {
@@ -3516,39 +3238,87 @@ pub fn preempt_check_wake_sync(task: *mut Task) {
     }
 }
 
+/// The voluntary blocking entry (the reference's schedule():
+/// `__schedule(SM_NONE)`): the caller is about to give up the CPU, and
+/// if it wrote a sleeping state beforehand it is deactivated here.
 #[inline(never)]
 #[track_caller]
 pub fn schedule() {
-    // __schedule_bug parity (the reference's kernel/sched/core.c
-    // discipline): schedule() from interrupt context is forbidden — in
-    // the reference it splats __schedule_bug(prev) and every sleeping
-    // primitive BUGs first via might_sleep(), so the invariant
-    // "SOFTIRQ/HARDIRQ_OFFSET exists only inside its own bracket and a
-    // switch can never carry it to another task" holds structurally.
-    // This tree lacked the check: a softirq-context sleeper's schedule
-    // proceeded silently, the bracket's add/sub pair straddled two
-    // task contexts, and the migrated +SOFTIRQ_OFFSET stranded on a
-    // worker forever (the lat_fs strand family, 2026-11-19 conviction:
-    // PREEMPT-HEAL-REFUSED pc=0x2 with 377 fresh observations). The
-    // switch is REFUSED here (the count cannot migrate); the sleeping
-    // primitive's wait fails/spins and the offender is named.
+    schedule_mode(false)
+}
+
+/// The preemption entry (the reference's preempt_schedule() and
+/// preempt_schedule_irq(): `__schedule(SM_PREEMPT)`): the caller is not
+/// going to sleep, it is only yielding the CPU to a better task. A task
+/// that wrote its sleeping state but has not yet reached its own
+/// schedule() stays runnable — see the deactivate decision in
+/// __schedule().
+#[inline(never)]
+#[track_caller]
+pub fn schedule_preempt() {
+    schedule_mode(true)
+}
+
+#[inline(never)]
+fn schedule_mode(preempt: bool) {
+    // NO-HEAL (2026-12-04): schedule() from interrupt context. The old
+    // code printed (budgeted) and REFUSED the switch — leaving the
+    // caller's sleep primitive to fail or spin in interrupt context, a
+    // band-aid over the caller's invariant violation. The reference's
+    // answer (__schedule_bug) reports and CONTINUES, but that shape is
+    // unrepresentable here: the reference's preempt count is PER-TASK
+    // and travels with the context switch, while Rux's count is PER-CPU
+    // — a switch from a context holding SOFTIRQ/HARDIRQ_OFFSET would
+    // strand the bracket on the worker forever (the lat_fs strand
+    // family, 2026-11-19 conviction: PREEMPT-HEAL-REFUSED pc=0x2 with
+    // 377 fresh observations). With continue and refuse both unusable,
+    // the violation stops the machine at its cause.
     if crate::interrupt::preempt::in_interrupt() {
-        static ATOMIC_N: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        let n = ATOMIC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n < 24 {
-            let loc = core::panic::Location::caller();
-            crate::pr_err!(
-                "SCHEDULE-ATOMIC (reference __schedule_bug parity) caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
-                loc.file(),
-                loc.line(),
-                crate::process::current_pid(),
-                crate::interrupt::preempt::preempt_count(),
-                crate::interrupt::preempt::in_softirq(),
-                crate::interrupt::preempt::in_irq(),
-            );
+        let loc = core::panic::Location::caller();
+        panic!(
+            "SCHEDULE-ATOMIC: schedule() from interrupt context, caller={}:{} pid={} pc={:#x} in_softirq={} in_irq={}",
+            loc.file(),
+            loc.line(),
+            crate::process::current_pid(),
+            crate::interrupt::preempt::preempt_count(),
+            crate::interrupt::preempt::in_softirq(),
+            crate::interrupt::preempt::in_irq(),
+        );
+    }
+    // PER-CPU MIGRATION — the schedule-entry count clamp (the reference's
+    // __schedule_bug boundary, kernel/sched/core.c schedule_debug:
+    // in_atomic_preempt_off() -> __schedule_bug + preempt_count_set
+    // clamp). At a legitimate blocking-path schedule() entry THIS cpu's
+    // word must carry NO preemption-disable base — every guard frame of
+    // this task has unwound. A nonzero base here is the residue of the
+    // still-open cross-context producer family (sc69-sc73): refusing the
+    // park (the pre-migration per-task answer) turns the sleeper into an
+    // unpreemptible monopolist under the cpu word — no switch, no RCU QS
+    // report, the fd-reaper's grace period never closes (measured on the
+    // p23b pbench board: cpu0 strand -> REAP-GP-NUDGE storm, p5 wedge).
+    // The reference's answer is REPORT + CLAMP + PROCEED, so mirror it:
+    // name the residue (budget + leakhunt acquire-site dump), drop the
+    // base bits, and let the switch happen — a real lock holder's later
+    // drop underflow-clamps and REPORTS at its own site, and the residue
+    // is captured for the producer hunt.
+    {
+        let base = crate::interrupt::preempt::preempt_count()
+            & crate::interrupt::preempt::PREEMPT_MASK;
+        if base != 0 {
+            static HOLDOUT_N: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            if HOLDOUT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
+                let loc = core::panic::Location::caller();
+                crate::pr_err!(
+                    "SCHEDULE-HOLDOUT caller={}:{} pid={} base={:#x} (clamped)",
+                    loc.file(),
+                    loc.line(),
+                    crate::process::current_pid(),
+                    base
+                );
+            }
+            crate::interrupt::preempt::preempt_count_repair();
         }
-        return;
     }
     // SP-5 r5 frozen-tick trap: schedule() entered with IF=0. The tail's
     // per-caller restore_irq(flags) then returns with IF STILL 0, and the
@@ -3568,9 +3338,7 @@ pub fn schedule() {
                 loc.file(),
                 loc.line(),
                 crate::process::current_pid(),
-                crate::sched::current()
-                    .map(|t| t.preempt_count())
-                    .unwrap_or(0)
+                crate::interrupt::preempt::preempt_count()
             );
         }
     }
@@ -3605,18 +3373,14 @@ pub fn schedule() {
     }
     // SAFETY: __schedule() manipulates raw task pointers and calls context_switch;
     // must be called from kernel context with valid current task pointer.
-    unsafe {
-        __schedule();
-    }
+    __schedule(preempt);
     if let Some(cur) = current() {
         cur.clear_ti_flag(IN_SCHED);
     }
 }
 
-#[no_mangle]
-pub extern "C" fn asm_schedule() {
-    schedule();
-}
+// asm_schedule moved to crate::sched::edges (unsafe.rs) — mainline
+// consolidation: asm-crossing symbols are framework edges.
 
 /// Terminal deschedule for a DEAD task — do_exit's "final schedule, never
 /// returns". sc186/sc189 (session R eighth leg): a racing wake/heal can
@@ -3656,14 +3420,24 @@ pub extern "C" fn asm_schedule() {
 /// oops policy (before every arm), and the KERNPANIC re-entry park
 /// arms (x86_64 + riscv64 twins).
 pub fn terminal_release_grq_if_held() {
-    let cpu = crate::arch::cpu_id() as usize;
-    if !GRQ_READY.load(core::sync::atomic::Ordering::Acquire) {
+    // INV-PCPU-1 (form 1): a stale CPU number here reads the lock word
+    // as "held by ANOTHER cpu" and skips the release — the gw1/gw2
+    // wedge shape (CPUs piling behind a word the dying CPU owned). The
+    // pin holds the identity across the word read; the path is cold
+    // (death/park arms).
+    let cpu = {
+        let p = crate::percpu::pin();
+        let c = p.cpu();
+        drop(p);
+        c
+    };
+    if !crate::sched::sched::grq_is_ready() {
         return;
     }
     // SAFETY: GRQ_READY checked. held_by reads the word read-only; only
     // this cpu's own acquire/release writes this cpu's ownership into
     // it, so a `true` here is stable until our own release below.
-    if !unsafe { grq() }.lock.held_by(cpu) {
+    if !grq().lock.held_by(cpu) {
         return;
     }
     static GRQFORCE_N: core::sync::atomic::AtomicU32 =
@@ -3691,10 +3465,10 @@ pub fn terminal_release_grq_if_held() {
     //
     // SAFETY: grq() returns the initialized GRQ (GRQ_READY checked
     // above); the word names THIS cpu as the holder (held_by).
-    unsafe { grq().lock.force_unlock_terminal() };
+    grq().lock.force_unlock_terminal();
     if n < 8 {
         let pid = crate::sched::current()
-            .map(|t| unsafe { (*t).pid() })
+            .map(|t| crate::sched::edges::task_shared(t).pid())
             .unwrap_or(0);
         grq_raw_puts(b"TERM-GRQ-FORCE pid=");
         grq_raw_putdec(pid as u64);
@@ -3748,15 +3522,23 @@ fn grq_raw_puthex(v: u64) {
 pub fn schedule_dead_never_returns() {
     use crate::process::task::task_flags::TaskFlags;
     const IN_SCHED: u32 = TaskFlags::TIF_IN_SCHED.bits();
-    static TERM_RETRY_N: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0);
+    // boot-63 residue: the pacing flag — positive knowledge that this
+    // task still executes here. Cleared only at the real switch-out
+    // retire sites (beside terminal_switch_done); the reap drainer's
+    // sustained arm waits on it instead of a timing bet.
+    if let Some(cur0) = current() {
+        cur0.terminal_pacing.store(true, core::sync::atomic::Ordering::Release);
+    }
     static TERM_ENGAGE_N: core::sync::atomic::AtomicU32 =
         core::sync::atomic::AtomicU32::new(0);
     let mut rounds = 0u32;
     loop {
         if let Some(cur) = current() {
             // SAFETY: cur is the running task (this very context).
-            unsafe {
+            {
+            // INV-SCE-2: cur is the dying task this CPU is parking.
+            let cur_t = crate::sched::edges::task_shared(cur);
+
                 // sc192 (v3): print ENGAGEMENT (once, budgeted) so the
                 // next strand can distinguish "helper never ran" from
                 // "helper ran silently with pc==0" — sc191/sc192 both
@@ -3769,18 +3551,19 @@ pub fn schedule_dead_never_returns() {
                 {
                     let n = TERM_ENGAGE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     if n < 8 {
+        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above); polled-UART cost bounded by the budget.
                         crate::pr_warn!(
                             "TERM-DESCHED engaged pid={} pc={:#x}",
-                            (*cur).pid(),
-                            (*cur).preempt_count()
+                            crate::sched::edges::task_shared(cur).pid(),
+                            crate::interrupt::preempt::preempt_count()
                         );
                     }
                 }
                 // A racing wake/heal may have re-linked us or rewritten
                 // our state: re-assert DEAD and unlink before every
                 // attempt so the picker can never hand the CPU back.
-                if !(*cur).state().is_dead() {
-                    (*cur).set_state(TaskState::new(TaskState::DEAD));
+                if !cur_t.state().is_dead() {
+                    cur_t.set_state(TaskState::new(TaskState::DEAD));
                 }
                 dequeue_task(&*cur);
                 cur.clear_ti_flag(IN_SCHED);
@@ -3802,26 +3585,25 @@ pub fn schedule_dead_never_returns() {
                 // final switch-out (the retire site, in the incoming
                 // context) sets it again — the free side waits on it, so
                 // the window closes for every retry of this loop.
-                (*cur).terminal_switch_done.store(
+                cur_t.terminal_switch_done.store(
                     false,
                     core::sync::atomic::Ordering::Release,
                 );
-                (*cur).release_pick_ownership();
-                let pc = (*cur).preempt_count();
+                cur_t.release_pick_ownership();
+                let pc = crate::interrupt::preempt::preempt_count();
                 if pc != 0 {
-                    // Leaked bits protect nothing on a task that will
-                    // never run again. Name them once per boot for the
-                    // count-producer hunt (F1 lane), then clear.
-                    let n = TERM_RETRY_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if n < 4 {
-                        crate::pr_warn!(
-                            "TERM-DESCHED pid={} leaked preempt_count={:#x} cleared for final switch (round {})",
-                            (*cur).pid(),
-                            pc,
-                            rounds
-                        );
-                    }
-                    crate::interrupt::preempt::preempt_count_reset();
+                    // Reference do_exit(): "note: %s[%d] exited with
+                    // preempt_count %d", then preempt_count_set(
+                    // PREEMPT_ENABLED) — leaked bits protect nothing on a
+                    // task that will never run again. The count's producer
+                    // is the bug; this names it on every exit.
+                    crate::pr_warn!(
+                        "note: {}[{}] exited with preempt_count {:#x}",
+                        crate::sched::edges::task_shared(cur).comm_str(),
+                        crate::sched::edges::task_shared(cur).pid(),
+                        pc
+                    );
+                    crate::interrupt::preempt::preempt_count_repair();
                 }
                 // gw1 (oh-launch round 6): the count clear above is only
                 // half the terminal cleanup — see terminal_release_grq_
@@ -3831,6 +3613,41 @@ pub fn schedule_dead_never_returns() {
         }
         schedule();
         rounds += 1;
+        // wedge-hunt diagnostic: name the first-retry refusal shape —
+        // whose slot does this CPU's current name now, and what does
+        // the runqueue hold? Budget: the first 8 dying tasks to retry.
+        if rounds == 1 {
+            static RETRY_N: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            let rn = RETRY_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if rn < 8 {
+                if let Some(cur) = current() {
+                    let self_ptr = cur as *mut Task;
+                    let self_pid = crate::sched::edges::task_shared(self_ptr).pid();
+                    let slot_pid = {
+                        let c = crate::arch::cpu_id() as usize;
+                        let s = cpu_state(c).current;
+                        if s.is_null() {
+                            -1i64
+                        } else {
+                            crate::sched::edges::task_shared(s).pid() as i64
+                        }
+                    };
+                    let nr = {
+                        let g = grq();
+                        let n = g.nr_running.load(core::sync::atomic::Ordering::Relaxed);
+                        let idle_bits = g.idle_cpus.load(core::sync::atomic::Ordering::Acquire);
+                        drop(g);
+                        (n, idle_bits)
+                    };
+                    let st = crate::sched::edges::task_shared(self_ptr).state().bits();
+                    crate::pr_warn!(
+                        "TERM-RETRY pid={} self_st={:#x} slot_pid={} nr={} idle_bits={:#x}",
+                        self_pid, st, slot_pid, nr.0, nr.1
+                    );
+                }
+            }
+        }
         // schedule() returning means it refused/repicked us once more;
         // loop and re-assert. sc192 (v3): the old "park in wfi like the
         // pre-v1 code did" fallback after 8 rounds is a PERMANENT CPU
@@ -3853,11 +3670,9 @@ pub fn schedule_dead_never_returns() {
             // or a pick that keeps resolving us. Budget: log2 rounds.
             if rounds.is_power_of_two() && rounds <= 4096 {
                 if let Some(cur) = current() {
-                    let st = unsafe { (*cur).state() };
-                    let pc = unsafe { (*cur).preempt_count() };
-                    let claim = unsafe {
-                        (*cur).running_on_cpu.load(core::sync::atomic::Ordering::Acquire)
-                    };
+                    let st = crate::sched::edges::task_shared(cur).state();
+                    let pc = crate::interrupt::preempt::preempt_count();
+                    let claim = crate::sched::edges::task_shared(cur).running_on_cpu.load(core::sync::atomic::Ordering::Acquire);
                     // R13 (the liveness stall discriminator): is the pacing
                     // DEAD task still LINKED in its class tree? linked=true
                     // on a DEAD+dequeued task means a RE-LINKER exists (a
@@ -3868,8 +3683,9 @@ pub fn schedule_dead_never_returns() {
                     // under the GRQ at power-of-two rounds, cold path.
                     let linked = {
                         let g = grq().lock_irqsave();
-                        let l = unsafe {
-                            match (*cur).policy() {
+                        let l = {
+                            let cur_t = crate::sched::edges::task_shared(cur);
+                            match cur_t.policy() {
                                 crate::process::task::SchedPolicy::Fifo
                                 | crate::process::task::SchedPolicy::Rr => {
                                     g.rt_rq.is_linked(cur)
@@ -3884,9 +3700,10 @@ pub fn schedule_dead_never_returns() {
                         drop(g);
                         (l, nrr)
                     };
+        // HOTPATH-PRINT: hunt-era diagnostic on a cold/rare path (wedge adjudication); rate-bounded by its trigger condition.
                     crate::pr_warn!(
                         "TERM-DESCHED stuck pid={} rounds={} state={:#x} pc={:#x} claim={} linked={} nr_running={} rip_paced",
-                        unsafe { (*cur).pid() },
+                        crate::sched::edges::task_shared(cur).pid(),
                         rounds,
                         st.bits(),
                         pc,
@@ -3915,18 +3732,36 @@ fn swapper_comm(cpu: usize) -> [u8; 16] {
     out
 }
 
-unsafe fn __schedule() {
+fn __schedule(preempt: bool) {
+    // INV-PCPU-1 (form 1): pin the CPU identity across the switch
+    // decision. The slot read below used to be the two-step family's
+    // worst member: read the CPU number, then — several statements
+    // (rcu_note_context_switch among them) later — index the per-CPU
+    // scheduler slot with it. In preemptible task context an interrupt
+    // between the two could park the task on another CPU (the global
+    // run queue resumes it there two times out of three) and `prev`
+    // became THAT CPU's running task: a task scheduling as another
+    // task, its sleep state written onto the other task, two tasks on
+    // one kernel stack. The pin disables preemption from before the
+    // number is read until the GRQ's irqsave lock below holds IRQs
+    // off — from there the identity is stable WITHOUT the pin, so the
+    // guard is dropped immediately after the acquire and NEVER spans
+    // the context switch (a preempt-count bracket dropped on another
+    // CPU than it was taken on is the stranded-bit family this file's
+    // booking discipline exists to avoid).
+    let sched_pin = crate::percpu::pin();
+    let cpu_id = sched_pin.cpu();
     // cctx probe (closegap lane): phase NS sums for the whole schedule
     // body. t0 at entry; the phases add below bracket guards, GRQ wait,
     // accounting, prev dequeue/requeue, pick, publish. Off = zero cost
     // (now() short-circuits to 0, add() to a no-op).
-    let cc_t0 = crate::dfx::cctx::now();
-    crate::dfx::cctx::bump(&crate::dfx::cctx::SCH_N);
+    let cc_t0 = crate::debug::cctx::now();
+    crate::debug::cctx::bump(&crate::debug::cctx::SCH_N);
     // runq-strand lane: per-CPU schedule-entry count — the monopolist
     // census reads its per-burst delta (frozen = a CPU that stopped
-    // scheduling; the strand producer's signature).
+    // scheduling; the strand producer's signature). STAT verdict: with
+    // the pin alive the identity is exact anyway.
     {
-        let cpu_id = crate::arch::cpu_id() as u64 as usize;
         if cpu_id < MAX_CPUS {
             SCHED_CALLS[cpu_id].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
@@ -3935,392 +3770,89 @@ unsafe fn __schedule() {
 
     // Context switch is an RCU quiescent state.
     crate::sync::rcu::rcu_note_context_switch();
-
-    let cpu_id = crate::arch::cpu_id() as u64 as usize;
-    // PER_CPU scribble heal (b81 GDB capture): the wild-write engine that
-    // hit hpet::BASE (b77) also zeroes/corrupts PER_CPU slots — cpu1 ran
-    // with current=nil and idle=<random heap task>, so every "nothing
-    // runnable" pick context-switched into an arbitrary task's stale
-    // context (the b66 resume-family symptom, now from a different
-    // producer) and the machine crawled on one vCPU. The idle tasks are
-    // STATIC (IDLE_TASK_STORAGES, written once by init) and current is
-    // mirrored in the arch tp register: both slots are therefore
-    // RE-DERIVABLE, and two compares per schedule are cheap. Heal
-    // unconditionally; report the first hit per CPU.
-    if cpu_id < MAX_CPUS {
-        let static_idle = {
-            // SAFETY: IDLE_TASK_STORAGES was fully initialized by
-            // sched::init before any CPU schedules; read-only access.
-            unsafe {
-                IDLE_TASK_STORAGES[cpu_id].as_mut_ptr()
-            }
-        };
-        let pcpu = cpu_state_mut(cpu_id);
-        if pcpu.idle != static_idle {
-            static PCDATA_HIT: [core::sync::atomic::AtomicBool; MAX_CPUS] =
-                [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CPUS];
-            if !PCDATA_HIT[cpu_id].swap(true, core::sync::atomic::Ordering::AcqRel) {
-                r56_print_pid(
-                    b"PERCPU-SCRIBBLE-HEALED cpu=",
-                    cpu_id as u32,
-                    b" idle_slot=",
-                );
-                r56_print_pid(b"", pcpu.idle as usize as u32, b"\n");
-            }
-            pcpu.idle = static_idle;
-        }
-        if pcpu.current.is_null() {
-            let tp0 = crate::arch::cpu::get_thread_id() as *mut Task;
-            if !tp0.is_null() {
-                pcpu.current = tp0;
-            }
-        }
-    }
-    let mut prev = this_cpu().current;
-
-    // R65 hunt (garbage-prev guard): the slot-resolved prev is dereferenced
-    // below (pid, state, policy) and handed to the switch path, which
-    // saves callee registers THROUGH it. A slot holding a non-Task pointer
-    // (the x86-scribble3 cascade: publish with garbage next -> current slot
-    // poisoned -> next __schedule runs on the poison) must be healed here,
-    // before any dereference: fall back to the hardware truth (tp, the
-    // arch per-CPU current_task) and resync the slot.
-    #[cfg(feature = "x86_64")]
-    if crate::trace::EVENT_SCRIBBLE.armed()
-        && !crate::dfx::scribble::task_plausible(prev)
-    {
-        let tp0: *mut Task = crate::arch::cpu::get_thread_id() as *mut Task;
-        crate::dfx::scribble::bad_switch_arg(0, prev as u64, tp0 as u64);
-        if crate::dfx::scribble::task_plausible(tp0) {
-            this_cpu_mut().current = tp0;
-            prev = tp0;
-        } else {
-            // No sane task identity left on this CPU — freeze for gdb
-            // instead of switching through garbage.
-            crate::dfx::scribble::scribble_switch_park(prev as u64, 0);
-        }
-    }
-
-    // R55 (multi-mode form-B): the slot-resolved prev must be the task the
-    // hardware is actually executing (tp). A mismatch means ti_cpu was
-    // steered mid-execution (every in-tree steer is gated, but out-of-tree
-    // writes and residual windows remain — the multi-thread gate caught
-    // pid 323 frozen at trap_exit with RUNNING+on_cpu+unlinked and the
-    // slot still naming it). Healing here is one compare on the happy
-    // path; on mismatch we find tp's true home slot, resync ti_cpu, and
-    // proceed with the TRUE prev — so its dequeue/requeue bookkeeping
-    // lands on the task that is actually leaving the CPU (the misdirect
-    // shape that produced every phantom capture).
+    // Reference __schedule(): prev = rq->curr. The per-CPU slot and the
+    // hardware current (tp; on x86_64 the same storage) name one task
+    // here: the slot is written by this CPU's own __schedule under the
+    // GRQ and tp moves in the context switch that follows, and the idle
+    // pointer is written once by init. A divergence used to be resynced
+    // here (R55/R56d/R85, the per-CPU scribble heal); it is a BUG.
+    crate::bug_on!(cpu_id >= MAX_CPUS);
+    let pcpu = cpu_state_mut(cpu_id);
+    crate::bug_on!(pcpu.idle != crate::sched::edges::idle_task_ptr(cpu_id));
+    let prev = pcpu.current;
+    crate::bug_on!(prev.is_null());
     let tp: *mut Task = crate::arch::cpu::get_thread_id() as *mut Task;
     if !tp.is_null() && tp != prev {
-        // Scribble hunter tripwire: name the divergence the moment the
-        // scheduler sees it (slot task vs the task the hardware runs).
-        #[cfg(feature = "x86_64")]
-        if crate::trace::EVENT_SCRIBBLE.armed() {
-            crate::dfx::scribble::slot_divergence(cpu_id, tp, prev);
+        // BUG line: both identities, which slots name the hardware one, and
+        // which of the two kernel stacks is executing (the live sp).
+        let msg = |m: &[u8]| r56_print_msg(m);
+        let dec = |v: u32| r56_print_pid(b"", v, b"");
+        let hx = |v: u64| r56_print_hex(v);
+        let range_ok = |t: *mut Task| kernel_task_ptr_range_ok(t as *const u8);
+        let tp_pid = if range_ok(tp) { crate::sched::edges::task_shared(tp).pid() } else { TASK_POISON };
+        let prev_t = crate::sched::edges::task_shared(prev);
+        msg(b"\nBUG: __schedule: current slot and tp differ cpu=");
+        dec(cpu_id as u32);
+        msg(b" sp=0x");
+        hx(crate::sched::edges::idle_guard_sp() as u64);
+        msg(b"\n  slot: task=0x");
+        hx(prev as usize as u64);
+        msg(b" pid=");
+        dec(prev_t.pid());
+        msg(b" stack=0x");
+        hx(prev_t.get_kernel_stack().map_or(0, |p| p as usize as u64));
+        msg(b"..0x");
+        hx(prev_t.get_kernel_stack().map_or(0, |p| p as usize as u64 - crate::config::KERNEL_STACK_SIZE as u64));
+        msg(b" saved_sp=0x");
+        hx(prev_t.thread().sp as u64);
+        msg(b" state=0x");
+        hx(prev_t.state().bits() as u64);
+        msg(b" qword=0x");
+        hx(crate::sched::edges::task_ownership_qword(prev));
+        msg(b" linked=");
+        dec(grq_diag_cfs_linked(prev).map_or(2, |l| l as u32));
+        msg(b"\n  tp: task=0x");
+        hx(tp as usize as u64);
+        msg(b" pid=");
+        dec(tp_pid);
+        if range_ok(tp) {
+            let t = crate::sched::edges::task_shared(tp);
+            msg(b" ti_cpu=");
+            dec(t.ti_cpu() as u32);
+            msg(b" stack=0x");
+            hx(t.get_kernel_stack().map_or(0, |p| p as usize as u64));
+            msg(b"..0x");
+            hx(t.get_kernel_stack().map_or(0, |p| p as usize as u64 - crate::config::KERNEL_STACK_SIZE as u64));
+            msg(b" saved_sp=0x");
+            hx(t.thread().sp as u64);
+            msg(b" state=0x");
+            hx(t.state().bits() as u64);
         }
-        // Locate the slot that still accounts tp (it was scheduled SOMEWHERE).
-        let home = {
-            let mut found = usize::MAX;
-            for c in 0..crate::config::MAX_CPUS {
-                if cpu_state(c).current == tp as *const Task as *mut Task {
-                    found = c;
-                    break;
-                }
-            }
-            found
-        };
-        if home != usize::MAX {
-            // Resync the poisoned identity: tp executes HERE. R85: stamp
-            // the HOME slot's index, NOT cpu_id — cpu_id was derived from
-            // the very ti_cpu we are healing (clamped to 0 when stale), so
-            // stamping it back entrenches the divergence and books this
-            // hart's schedules on another CPU's PER_CPU slot forever (two
-            // harts fighting over slot 0: the tail-phase heal-storm shape).
-            // The slot that names tp is the last pick's booking — the
-            // physical hart tp executes on. When ti_cpu was already right,
-            // home == cpu_id and this is a no-op.
-            if home != cpu_id {
-                // Rate-limited (a divergence fight can pass here hot).
-                static LAST_RESYNC: core::sync::atomic::AtomicU64 =
-                    core::sync::atomic::AtomicU64::new(0);
-                let now = crate::drivers::timer::get_jiffies();
-                let last = LAST_RESYNC.load(core::sync::atomic::Ordering::Acquire);
-                if now.wrapping_sub(last) >= 2
-                    && LAST_RESYNC
-                        .compare_exchange(last, now, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
-                        .is_ok()
-                {
-                    r56_print_pid(
-                        b"R55-RESYNC-STALE tcpu_was=",
-                        (*tp).ti_cpu() as u32,
-                        b" home=",
-                    );
-                    r56_print_pid(b"", home as u32, b"\n");
-                }
-            }
-            // The sched:sched_migrate_task tracepoint for the heal path —
-            // the stamp is about to move an existing task to its home CPU
-            // (the reference records every set_task_cpu move).
-            if crate::trace::EVENT_SCHED_MIGRATE_TASK.armed() {
-                crate::trace::trace_sched_migrate_task(
-                    &*(*tp).comm(),
-                    (*tp).pid() as u32,
-                    (*tp).prio(),
-                    (*tp).ti_cpu(),
-                    home as i32,
-                );
-            }
-            (*tp).set_ti_cpu(home as i32);
-            prev = tp;
-        } else if (tp as usize) >= 0x80000000
-            && (*tp).pid() == 0
-            && !prev.is_null()
-            && (*prev).pid() != 0
-        {
-            // R56d (slot-capture self-heal): tp is the idle task but this
-            // CPU's slot names a REAL task — the pick that published the
-            // slot never reached its context switch, and control fell back
-            // into the idle loop. Every pass of that loop re-enters
-            // __schedule here, resolves prev from the LYING slot, requeues
-            // the orphan and re-picks it via the next == prev fast path
-            // (which never restores its context) — a permanent busy wedge
-            // in which the orphan is linked only inside GRQ-locked windows
-            // and therefore invisible to every other CPU's pick. The slot
-            // is this CPU's own (nobody else writes it under the GRQ except
-            // the lying-slot heal, which stores this same idle task), so
-            // resyncing it here is safe: prev becomes the idle task, the
-            // idle loop marks itself idle, and the orphan — now slotless —
-            // is harvestable through wake_up_enqueue's phantom path.
-            this_cpu_mut().current = tp;
-            prev = tp;
-            slot_tag_write(cpu_id, SLOT_W_R56D, tp);
-            // r11: the lying name's generation (if any was in flight) is
-            // superseded by this resync.
-            pick_gen_supersede(cpu_id, tp);
-            const MSG: &[u8] = b"R56-SLOT-SELF-HEALED\n";
-            for &b in MSG {
-                crate::dfx::taskdump::putc_brief(b);
+        let mut idle_of = -1i32;
+        for c in 0..MAX_CPUS {
+            if crate::sched::edges::idle_task_ptr(c) == tp {
+                idle_of = c as i32;
             }
         }
-        // home == MAX otherwise: tp has no slot at all.
-        //
-        // R85 (tail-phase PICK-SKIP wedge, the producer): a REAL, running
-        // tp-task with no slot must be BOOKED as prev — the code below
-        // would otherwise book the slot's task, switching out the WRONG
-        // context while the physically-executing task keeps its on_cpu
-        // mark, gets requeued by no one, and is skipped by every future
-        // pick (the pid-1 tail wedge: linked ∧ {on_cpu=1, claim=X,
-        // pk=1} forever, box idle). Linux parity: the current task is
-        // what the hardware executes — its enqueue/dequeue bookkeeping
-        // belongs to IT, and the slot is only a mirror that can lie (the
-        // clamped-cpu_id divergence books PER_CPU[0] from a foreign
-        // hart; heals and steals rewrite slots under us). Booking tp
-        // makes the switch save/release the RIGHT context even when the
-        // slot identity is poisoned; the misbooked slot heals through
-        // the existing R56c/R56d/R85 machinery. The exit path's genuine
-        // case (tp == the dying task mid-do_exit) has PF_EXITING set
-        // and keeps the old behavior.
-        //
-        // R74 tripwire: name the shape (it is the orphan producer)
-        // rate-limited.
-        if home == usize::MAX && (tp as usize) >= 0x8000_0000_0000_0000 {
-            use crate::process::task::task_flags::TaskFlags;
-            let exiting = unsafe {
-                (*tp).ti_flags() & TaskFlags::PF_EXITING.bits() != 0
-            };
-            let running = unsafe { (*tp).state().is_running() };
-            if !exiting && running {
-                // R76: name the writer that last touched this CPU's slot
-                // (tags: 1=pick 2=R56d 3=R56c 4=steal 5=abort-republish)
-                // plus tp's own ownership word — the R74 family needs a
-                // producer, not another symptom line.
-                r56_print_pid(
-                    b"R74-SLOTLESS-TP cpu=",
-                    cpu_id as u32,
-                    b" tp_pid=",
-                );
-                r56_print_pid(b"", unsafe { (*tp).pid() }, b" slot_pid=");
-                r56_print_pid(b"", unsafe { (*prev).pid() }, b" slotw=");
-                r56_print_pid(
-                    b"",
-                    SLOT_WRITER[cpu_id].load(core::sync::atomic::Ordering::Relaxed),
-                    b" tp_oncpu=",
-                );
-                let tpclaim = unsafe { (*tp).running_on_cpu.load(core::sync::atomic::Ordering::Acquire) };
-                r56_print_pid(b"", unsafe { (*tp).on_cpu() as u32 }, b" tp_claim=");
-                if (tpclaim as i64) < 0 {
-                    r56_print_pid(b"", (-tpclaim) as u32, b" tp_pk=");
-                } else {
-                    r56_print_pid(b"", tpclaim as u32, b" tp_pk=");
-                }
-                r56_print_pid(b"", unsafe { (*tp).pick_state() }, b" ksp=0x");
-                // R87 note: print the halves with a ':' separator. The old
-                // separator-less concatenation of the two decimal prints
-                // ("4294967254" + "31981568") reads as one number whose
-                // natural 9/9-digit split decodes to hi32=0x19999995 —
-                // the "ksp smear" ghost family (R83/R84 hunted a
-                // corruption that never existed; every captured value,
-                // re-split at the correct 10/8 digits, is a legal kernel
-                // stack address).
-                r56_print_pid(b"", unsafe { ((*tp).ti_kernel_sp() >> 32) as u32 }, b":");
-                r56_print_pid(b"", unsafe { ((*tp).ti_kernel_sp() & 0xFFFF_FFFF) as u32 }, b"\n");
-                // R83: byte-level header dump of the victim — the scribble
-                // shape (extent + alignment) names the writer's store.
-                crate::dfx::r83hunt::dump_victim(b"R74", tp);
-                // R85: book the physical truth — unconditional within this
-                // block (tp != prev by the enclosing guard, tp is running,
-                // canonical, and not exiting). The slot's task may be
-                // legitimately running on ANOTHER hart; booking it here as
-                // prev is exactly the double-book that strands tp. The
-                // preempt-count guard below still refuses mid-critical-
-                // section switches for tp.
-                (*tp).set_ti_cpu(cpu_id as i32);
-                prev = tp;
+        msg(b"\n  tp is idle task of cpu ");
+        dec(idle_of as u32);
+        msg(b"; slots naming tp:");
+        for c in 0..MAX_CPUS {
+            if cpu_state(c).current == tp {
+                msg(b" cpu=");
+                dec(c as u32);
             }
         }
+        msg(b"; idle mask=0x");
+        hx(grq().idle_cpus.load(core::sync::atomic::Ordering::Acquire) as u64);
+        msg(b"\n");
+        crate::bug!();
     }
 
-    if prev.is_null() {
-        return;
-    }
-
-    let prev_pid = (*prev).pid();
-
-    // Preempt discipline enforcement: a task holding preempt-disable state
-    // (spinlock guards add PREEMPT_OFFSET) must never be switched out —
-    // parking it mid-critical-section strands every lock it holds (the
-    // jchurn wedge: an O_CREAT holder slept in the virtio used-ring wait
-    // with VFS_MUTATION_LOCK + EXT4_BIG_LOCK held, and the CPUs spinning
-    // on the mutation lock with preemption disabled could never
-    // reschedule it back). Refuse the switch: restore RUNNING, unwind any
-    // enqueue a racing wake may have done while we were in prepare_to_wait,
-    // and return to the caller, whose wait loop re-checks its condition —
-    // it degenerates into a poll loop, which is the correct behavior for a
-    // lock holder. Terminal states (ZOMBIE/DEAD) are exempt: the exit
-    // path's final schedule() must always switch away.
-    //
-    // LOST-PARK FIX (fix-lostpark lane, 2026-11-01): the refusal used to
-    // trigger on ANY nonzero count — including counts whose ONLY set bits
-    // are the interrupt classes (HARDIRQ/SOFTIRQ/NMI offsets). Those bits
-    // are phantom on a task attempting a VOLUNTARY sleep: no hardirq,
-    // softirq or NMI handler can legally call schedule(), so a sleeper
-    // presenting them carries a leaked bracket (the x86 tick path's
-    // entry/exit imbalance producers; the same class WAKE-HEAL and
-    // PARKED-HEAL already zero on woken/parked targets). Refusing the
-    // park anyway turned the phantom into a permanent unpreemptible
-    // kernel poll loop: with kernel-preemption off, nothing evicts the
-    // spinner, and because the spinner never completes another wait-queue
-    // event, its peer's one-shot wake tokens (returned by W1 when the
-    // wake hit the spinner's RUNNING phase of the oscillation) are never
-    // re-issued — the lmbench lat_sem / ping-pong SMP wedge (satisfiable
-    // parked waiter + peer spinning with both "idle" counters frozen;
-    // repro: run/lostpark-notes.md). The reference kernel treats this
-    // shape as a BUG print ("scheduling while atomic") and SLEEPS THE
-    // TASK ANYWAY — an IRQ-class bit must never prevent a voluntary park.
-    // Adjudicate: on a voluntary sleep (INTERRUPTIBLE/UNINTERRUPTIBLE/
-    // STOPPED — states only the task's own wait path writes), with the
-    // spinlock nest (PREEMPT_MASK) and PREEMPT_ACTIVE both clean, zero
-    // the phantom interrupt bits and allow the park. Every other shape
-    // keeps the original refusal exactly as-is (lock holders, involuntary
-    // switches, terminal states).
-    //
-    // NOTE (kernel-preemption round 2): the schedule() recursion guard is
-    // TIF_IN_SCHED, a ti_flags bit — NOT a preempt_count bit — so this
-    // check needs no masking. (Round 1 used a PREEMPT_ACTIVE count bit;
-    // leaked count bits here would make sleepers unswitchable — see the
-    // sc65/sc66 one-activation monopolies.)
-    {
-        let prev_state = (*prev).state();
-        if !prev_state.is_dead() && (*prev).preempt_count() != 0 {
-            // Adjudicate under a brief IRQ-off window so a tick landing
-            // between the read and the zero cannot erase an in-flight
-            // balanced bracket (its un-paired sub would underflow the
-            // count negative — a new phantom of the opposite sign).
-            let flags = crate::arch::cpu::save_and_disable_irq();
-            let pc = (*prev).preempt_count();
-            let irq_class = pc
-                & (crate::interrupt::preempt::HARDIRQ_MASK
-                    | crate::interrupt::preempt::SOFTIRQ_MASK
-                    | crate::interrupt::preempt::NMI_MASK);
-            let holdout = pc & !irq_class;
-            let voluntary_sleep = prev_state.is_sleeping()
-                || prev_state.contains(TaskState::STOPPED);
-            // r-strand round 4: a LIVE hardirq bracket on this cpu makes
-            // the IRQ-class bits LEGAL nesting, not phantoms — the
-            // exemption below would zero a real bracket's count, its
-            // paired irq_exit sub then underflow-clamps or re-leaks on
-            // the parked sleeper (the 1k-round livelock's marks-drift
-            // producer). The reference never parks inside an interrupt:
-            // its IRQ nesting count is per-CPU and irq_exit runs it to
-            // zero before any sleeping context resumes. Refuse the park
-            // while the bracket is live; the interrupted wait loop
-            // retries its schedule once the bracket exits (the count is
-            // then clean and the phantom branch below applies).
-            let live_bracket = crate::interrupt::preempt::hardirq_depth_live(cpu_id);
-            if !voluntary_sleep || holdout != 0 || live_bracket {
-                // r10 (lmbench strand handoff): a VOLUNTARY sleeper with
-                // a real preempt-class holdout is the definitive leak
-                // moment — its wait loop now degenerates into an
-                // unpreemptible poll, its slot keeps naming it (curr_on)
-                // and every later wake is refused (why=c). Name the
-                // outermost acquire site of that holdout directly
-                // (rux:leakhunt (retired dfx=leakhunt)-gated; IRQs are off but the report is
-                // direct-console, GRQ NOT held here — printk would also
-                // work, keep it raw for the IRQ-off window).
-                if voluntary_sleep && holdout != 0 {
-                    crate::dfx::leakorigin::report_outermost(
-                        b"PARK-REFUSED-ORIGIN",
-                        prev,
-                    );
-                }
-                crate::arch::cpu::restore_irq(flags);
-                (*prev).set_state(TaskState::new(TaskState::RUNNING));
-                crate::sched::dequeue_if_enqueued(&*prev);
-                return;
-            }
-            // Phantom interrupt bits on a voluntary sleeper: same
-            // medicine WAKE-HEAL administers (full zero — the holdout is
-            // clean, so the whole count IS the phantom).
-            (*prev).ti_preempt_count_zero();
-            crate::arch::cpu::restore_irq(flags);
-            static LPP_N: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            if crate::trace::EVENT_LOSTPARK.armed() && LPP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120
-            {
-                use crate::dfx::taskdump::putc_brief as putchar;
-                fn pdec3(mut v: u64) {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    let mut buf = [0u8; 20];
-                    let mut n = 0;
-                    if v == 0 {
-                        putchar(b'0');
-                        return;
-                    }
-                    while v > 0 {
-                        buf[n] = b'0' + (v % 10) as u8;
-                        v /= 10;
-                        n += 1;
-                    }
-                    while n > 0 {
-                        n -= 1;
-                        putchar(buf[n]);
-                    }
-                }
-                const M: &[u8] = b"\nLP-PARK-IRQBITS-ZEROED pid=";
-                for &b in M {
-                    putchar(b);
-                }
-                pdec3((*prev).pid() as u64);
-                const M2: &[u8] = b" was_pc=0x";
-                for &b in M2 {
-                    putchar(b);
-                }
-                pdec3(pc as u32 as u64);
-                putchar(b'\n');
-            }
-        }
-    }
+    // One INV-SCE-2 derivation serves every read below; the raw `prev`
+    // stays the identity currency (comparisons, helpers).
+    let prev_t = crate::sched::edges::task_shared(prev);
+    let prev_pid = prev_t.pid();
 
     // Fast path: if current task is idle and no tasks are runnable,
     // skip the GRQ lock entirely.  This avoids idle CPUs spinning on
@@ -4329,32 +3861,6 @@ unsafe fn __schedule() {
     if prev_pid == 0 {
         let nr = GlobalRunQueue::grq_nr_running();
         if nr == 0 {
-            // RT-2X item-7 hunt: the pinned-RT wedge shape — cpu0 idle
-            // forever with runnable RT tasks — convicts this branch when
-            // the counter desyncs from actual class linkage. Tripwire
-            // (cmdline rt2xdbg=1, 32-line budget): names the gap live.
-            if crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1") {
-                let grq = grq();
-                let rt_nr = grq.rt_rq.nr_running() as u64;
-                let rr_nr = grq.rt_rq.rr_nr_running.load(core::sync::atomic::Ordering::Relaxed) as u64;
-                let cfs_linked = {
-                    // count() requires the lock; approximate via the
-                    // timeline's own atomic size if exposed — otherwise
-                    // report -1 (the RT rows alone decide the wedge).
-                    u64::MAX
-                };
-                if rt_nr != 0 || rr_nr != 0 {
-                    // Rule 1 (grq-lock-1st): event ring, not the
-                    // console (pid = cpu, a packs rt|rr counts, b = the
-                    // CFS linked bitmap witness).
-                    crate::sched::sched_ev::sched_ev(
-                        crate::sched::sched_ev::EV_NR_RUNNING_DESYNC,
-                        crate::arch::cpu_id() as u32,
-                        ((rt_nr as u64) << 32) | rr_nr as u64,
-                        cfs_linked,
-                    );
-                }
-            }
             return;
         }
     }
@@ -4388,14 +3894,14 @@ unsafe fn __schedule() {
     // delta is precisely the acquire-wait residue, so the owner's
     // charge remains complete and min_vruntime still refreshes
     // in-lock exactly as before.
-    let prev_policy_pre = (*prev).policy();
+    let prev_policy_pre = prev_t.policy();
     if prev_policy_pre == SchedPolicy::Normal
         || prev_policy_pre == SchedPolicy::Batch
         || prev_policy_pre == SchedPolicy::Idle
     {
         let irq_state = crate::arch::cpu::save_and_disable_irq();
         let now = crate::sched::fair::sched_clock();
-        let se = (*prev).sched_entity();
+        let se = prev_t.sched_entity();
         let delta = se.update_exec_runtime(now);
         if delta > 0 {
             se.update_vruntime(delta);
@@ -4404,11 +3910,16 @@ unsafe fn __schedule() {
     }
 
     // Lock the global RQ
-    let cc_t1 = crate::dfx::cctx::now();
-    crate::dfx::cctx::add(&crate::dfx::cctx::SCH_PRE_NS, cc_t0);
+    let cc_t1 = crate::debug::cctx::now();
+    crate::debug::cctx::add(&crate::debug::cctx::SCH_PRE_NS, cc_t0);
     sched_cs_stamp(cpu_id, 1);
     let mut grq_guard = grq().lock_irqsave_site(grq_site(GRQ_CALLER_SCHED, GRQ_STEP_TRY));
     sched_cs_stamp(cpu_id, 2);
+    // The GRQ is now held with IRQs off: this CPU cannot be left, so
+    // `cpu_id` stays valid for the whole switch decision without the
+    // pin — release it HERE, never let it span the context switch
+    // (see the entry comment).
+    drop(sched_pin);
     // grq-lock-1st (dfx-grq-wedge): the reproducible-wedge injection. The
     // cpu takes the GRQ and spins INSIDE the critical section — the
     // exact shape of the OH wedge (a holder that never releases, IRQs
@@ -4425,12 +3936,12 @@ unsafe fn __schedule() {
             core::hint::spin_loop();
         }
     }
-    let cc_t2 = crate::dfx::cctx::now();
-    crate::dfx::cctx::add(&crate::dfx::cctx::SCH_LOCKWAIT_NS, cc_t1);
+    let cc_t2 = crate::debug::cctx::now();
+    crate::debug::cctx::add(&crate::debug::cctx::SCH_LOCKWAIT_NS, cc_t1);
     // grq-10ns: the EXACT GRQ critical section — one bracket from
     // acquisition to the unlock below (the acct/deq/pick/pub phase rows
     // remain, this row answers "how long is the lock held").
-    let cc_hold = crate::dfx::cctx::now();
+    let cc_hold = crate::debug::cctx::now();
 
     // Update runtime accounting for current task based on its scheduling class.
     // CFS: update vruntime; DL: consume runtime budget.
@@ -4456,8 +3967,8 @@ unsafe fn __schedule() {
     // enqueue_inner refreshes min_vruntime itself, so acting on the
     // pre-rescue value here is at most a redundant refresh, never a
     // missed one.
-    let prev_running = (*prev).state() == TaskState::new(TaskState::RUNNING);
-    let prev_policy = (*prev).policy();
+    let prev_running = prev_t.state() == TaskState::new(TaskState::RUNNING);
+    let prev_policy = prev_t.policy();
     if prev_policy == SchedPolicy::Normal
         || prev_policy == SchedPolicy::Batch
         || prev_policy == SchedPolicy::Idle
@@ -4476,80 +3987,98 @@ unsafe fn __schedule() {
         // Update DL runtime accounting; on exhaustion THROTTLE prev so the
         // requeue below is refused cleanly (prev goes out like a sleeper;
         // the replenish timer re-enqueues it at the deadline — batch 8 CBS).
-        let dl = (*prev).dl_entity();
+        let dl = prev_t.dl_entity();
         let now = crate::sched::fair::sched_clock();
         let exec_start = dl.exec_start.load(core::sync::atomic::Ordering::Acquire);
         if exec_start != 0 && now > exec_start {
             let delta = now - exec_start;
             if !dl.consume_runtime(delta) {
-                dl_throttle(prev);
+                dl_throttle(crate::sched::edges::task_mut(prev));
             }
         }
         dl.exec_start.store(now, core::sync::atomic::Ordering::Release);
     }
 
     // Deactivate prev: dequeue from the correct class-specific runqueue.
-    let cc_acct = crate::dfx::cctx::now();
-    crate::dfx::cctx::add(&crate::dfx::cctx::SCH_ACCT_NS, cc_t2);
-    let mut prev_running = (*prev).state() == TaskState::new(TaskState::RUNNING);
-    // nanosleep-loss fix (reference shape): a timed sleeper parks ONLY
-    // with a live waker — hrtimer_nanosleep's
-    //     set_current_state(TASK_INTERRUPTIBLE);
-    //     if (likely(t.task)) ret = schedule();
-    // where the callback (or its cancellation) clears t.task BEFORE the
-    // sleeper can schedule on it; a consumed sleeper never sleeps. Here
-    // the equivalent adjudication runs at the park decision itself, under
-    // this GRQ hold (the same lock the wake path's state gate and enqueue
-    // serialize on): a task carrying a timed-sleep shadow whose wheel
-    // entry is GONE (fired — its wake was delivered into the RUNNING
-    // phase of the park protocol and consumed as the designed-benign
-    // redundant class, or otherwise spent) must NOT park — it has no
-    // waker left. Flip it back to RUNNING so the requeue branch below
-    // keeps it runnable; its wait loop re-checks the condition (now
-    // past-deadline) and re-arms through the guard's belt-and-braces
-    // path. Lock order note: this introduces GRQ -> TIMER_TABLE
-    // (timer_pending's lock); no path holds TIMER_TABLE and takes GRQ
-    // (delivery happens after the table lock is released — R12-3), so
-    // the order is safe.
+    let cc_acct = crate::debug::cctx::now();
+    crate::debug::cctx::add(&crate::debug::cctx::SCH_ACCT_NS, cc_t2);
+    //
+    // Reference __schedule():
+    //
+    //     prev_state = READ_ONCE(prev->__state);
+    //     if (!(sched_mode & SM_MASK_PREEMPT) && prev_state)
+    //             deactivate_task(rq, prev, DEQUEUE_SLEEP | DEQUEUE_NOCLOCK);
+    //
+    // Only a voluntary schedule() deactivates prev. A preemption never
+    // does, whatever its state says: a waiter writes its sleeping state
+    // and queues its wait entry (prepare_to_wait) BEFORE it evaluates its
+    // condition, and it must stay runnable across that stretch.
+    // Deactivating it there parks a task that no wake is coming for —
+    // the condition setter found it running and skipped the wake (or the
+    // task set the flag itself, as rcu_gp_cleanup() does for the
+    // grace-period kthread), and its queued entry is only woken by a
+    // LATER request, which the already-set flag answers with "already
+    // requested". That is the parked-forever rcu_sched: no grace period
+    // starts again, so every exiting task leaks its Task (the heap
+    // exhaustion, 2026-12-06).
+    //
+    // Only the plain sleeping states are kept runnable. A stopped,
+    // traced, zombie or dead prev keeps the deactivating arm: a preemption
+    // that lands between such a state write and the task's own schedule()
+    // must not turn the stop or the exit back into a runnable task.
+    let prev_state = prev_t.state();
+    let prev_running = if preempt {
+        prev_state.bits() & !(TaskState::INTERRUPTIBLE | TaskState::UNINTERRUPTIBLE) == 0
+    } else {
+        prev_state == TaskState::new(TaskState::RUNNING)
+    };
+    // Timed-sleep park adjudication: a task carrying a timed-sleep
+    // shadow whose wheel entry is GONE while its state is still SLEEPING
+    // is about to park with NO live waker — the timer fired and its wake
+    // never reached this task (the delivery hole the nanosleep-loss
+    // family captured).
+    //
+    // NO-HEAL (2026-12-04): the old code flipped the task back to
+    // RUNNING here (NSLPARK_RESCUED) so the wait loop re-armed — healing
+    // the symptom while the timer-delivery hole stayed open. The
+    // reference never reaches this shape: hrtimer_nanosleep checks
+    // t.task BEFORE schedule() (a consumed sleeper never parks), and its
+    // timer wake transitions the state under pi_lock, so __schedule's
+    // prev_running check already covers the race window. Panic and fix
+    // the delivery hole.
+    //
+    // (A non-sleeping prev with a stale shadow — the terminal deschedule
+    // path re-entering schedule() with records from the dying task's
+    // earlier timed sleeps — is NOT a violation: clear the record, the
+    // same bookkeeping the dying task's own path owes. Only a genuinely
+    // SLEEPING prev with a dead wake timer is the delivery hole.)
     if !prev_running && prev_pid != 0 {
-        let kind = (*prev)
+        let kind = prev_t
             .timed_sleep_kind
             .load(core::sync::atomic::Ordering::Relaxed);
         if kind != crate::timer::TSLEEP_NONE {
-            let id = (*prev)
+            let id = prev_t
                 .timed_sleep_timer_id
                 .load(core::sync::atomic::Ordering::Relaxed);
             // grq-lock-1st: checkpoint before the TIMER_TABLE lock (the
             // one nested lock the schedule path takes under the GRQ).
             grq_site_mark_fp_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_NESTED_LOCK));
             if id != 0 && !crate::timer::timer_pending(id) {
-                // R13 (oh-launch round 13, the pid-312 strand): the rescue
-                // may flip ONLY a task that actually went to sleep
-                // voluntarily — a SLEEPING prev. The terminal deschedule
-                // path (schedule_dead_never_returns) calls schedule() with
-                // STALE timer ids/kinds left over from the dying task's
-                // earlier timed sleeps, and the unconditional
-                // set_state(RUNNING) here kept flipping the parked-dying
-                // task DEAD -> RUNNING on EVERY retry round (fr11:
-                // TERM-DESCHED stuck pid=312 rounds=N state=0x1 pacing
-                // 13+ seconds under the abort storm; every relink screen
-                // then legitimately treats it as a live RUNNING task —
-                // the harvest, the phantom sweep, the picks). A DEAD or
-                // otherwise non-sleeping prev is never "rescued" from a
-                // sleep it is not in; clear the stale id so the dead leg
-                // does not re-evaluate every round.
-                if (*prev).state().is_sleeping() {
-                    // SAFETY: prev is this CPU's current task.
-                    (*prev).set_state(TaskState::new(TaskState::RUNNING));
-                    prev_running = true;
-                    NSLPARK_RESCUED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if prev_t.state().is_sleeping() {
+                    panic!(
+                        "NSLPARK-DEAD-TIMER: sleeping pid={} parks with a consumed wake timer id={} kind={} (timer wake was lost — fix the delivery hole, do not rescue the park)",
+                        prev_pid,
+                        id,
+                        kind
+                    );
                 } else {
                     // SAFETY: prev is this CPU's current task; clearing its
-                    // own stale sleep-timer record.
-                    (*prev)
+                    // own stale sleep-timer record (a dying task that is
+                    // not in a sleep at all).
+                    prev_t
                         .timed_sleep_timer_id
                         .store(0, core::sync::atomic::Ordering::Relaxed);
-                    (*prev)
+                    prev_t
                         .timed_sleep_kind
                         .store(crate::timer::TSLEEP_NONE, core::sync::atomic::Ordering::Relaxed);
                 }
@@ -4557,13 +4086,11 @@ unsafe fn __schedule() {
         }
     }
     if !prev_running && prev_pid != 0 {
-        pick_trace(prev, 10);
         match prev_policy {
             SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
         // grq-lock-1st: checkpoint before the prev dequeue (class op).
         grq_site_mark_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_CLASS_OP));
                 if grq_guard.cfs_rq.dequeue(prev) {
-                    ww_record(prev, WW_EV_UNLINK_SCHED);
                 } else {
                     // 64th (update_entity_lag parity): prev was PICKED
                     // (unlinked) and now sleeps — the reference captures
@@ -4597,7 +4124,7 @@ unsafe fn __schedule() {
         // is the one GRQ operation that can ALLOCATE — the deadline queue
         // is still a BTreeMap).
         grq_site_mark_fp_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_CLASS_OP));
-        requeue_prev_locked(&mut *grq_guard, prev);
+        requeue_prev_locked(&mut *grq_guard, crate::sched::edges::task_mut(prev));
         // timer-gap lane (pinned-RT slot-corruption fix, the pi_stress
         // -g 2 wedge): prev is leaving THIS cpu and its affinity no
         // longer includes it — the sched_setaffinity self-migration
@@ -4621,22 +4148,11 @@ unsafe fn __schedule() {
         // against every allowed cpu's incumbent (resched_cpu is
         // lock-free — the established under-GRQ IPI shape of
         // enqueue_task's check_rt_preempt).
-        let prev_mask = (*prev).cpus_allowed();
+        let prev_mask = prev_t.cpus_allowed();
         if prev_mask & (1u32 << cpu_id) == 0 {
-            // Rule 1 (grq-lock-1st): the opt-in rt2xdbg census — event
-            // ring, not the console (a = the affinity mask driving the
-            // migration dispatch).
-            if crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1") {
-                crate::sched::sched_ev::sched_ev(
-                    crate::sched::sched_ev::EV_RQD_MIGRATE,
-                    prev_pid,
-                    prev_mask as u64,
-                    0,
-                );
-            }
             match crate::sched::claim_idle_cpu_for(prev_mask) {
                 Some(idle_cpu) => resched_cpu(idle_cpu),
-                None => match (*prev).policy() {
+                None => match prev_t.policy() {
                     SchedPolicy::Fifo | SchedPolicy::Rr => {
                         // No placement yet for a migrating prev (its old
                         // cpu is excluded from the mask) — affinity scan.
@@ -4650,8 +4166,8 @@ unsafe fn __schedule() {
             }
         }
     }
-    let cc_t3 = crate::dfx::cctx::now();
-    crate::dfx::cctx::add(&crate::dfx::cctx::SCH_DEQREQ_NS, cc_acct);
+    let cc_t3 = crate::debug::cctx::now();
+    crate::debug::cctx::add(&crate::debug::cctx::SCH_DEQREQ_NS, cc_acct);
 
     // Pick next task (R8-1b: prev is passed so the switching CPU may
     // re-pick itself through the next == prev fast path).
@@ -4659,11 +4175,20 @@ unsafe fn __schedule() {
     // class trees; a corrupt tree can wedge the walk).
     grq_site_mark_fp_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_PICK));
     let next = pick_next_task(&mut *grq_guard, cpu_id, prev);
-    let cc_t4 = crate::dfx::cctx::now();
-    crate::dfx::cctx::add(&crate::dfx::cctx::SCH_PICK_NS, cc_t3);
+    let cc_t4 = crate::debug::cctx::now();
+    crate::debug::cctx::add(&crate::debug::cctx::SCH_PICK_NS, cc_t3);
 
     // Capture next_pid while we still hold references (before unlock)
-    let next_pid = if !next.is_null() { (*next).pid() } else { 0 };
+    let next_pid = if !next.is_null() {
+        crate::sched::edges::task_shared(next).pid()
+    } else {
+        0
+    };
+    // The sched:sched_dequeue tracepoint: the pick took `next` off a run
+    // queue. A same-task repick and the idle task were never queued.
+    if !next.is_null() && next_pid != 0 && next != prev {
+        trace_dequeue(next);
+    }
 
     // R63 + stress-port r8: publish the switch-out ownership BEFORE the
     // per-CPU slot flips to next. The marker makes every mid-switch
@@ -4697,12 +4222,20 @@ unsafe fn __schedule() {
     // Update per-CPU current under lock
         // grq-lock-1st: the holder-naming rig's checkpoint (publish).
         grq_site_mark_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_PUBLISH));
-    this_cpu_mut().current = next;
+    // D-38: THIS store is the identity publish on every arch. On x86_64
+    // the identity IS this sched slot (single-sourced; every
+    // current()-derivation — fdtable, pid, exec charging — reads it
+    // through the derived accessors). On riscv64/aarch64 the hardware
+    // tp register moves at the switch; the slot is the bookkeeping view
+    // of the same truth. The resume-hunt pairing write (the arch slot)
+    // is gone with the retired storage.
+    // INV-PCPU-1: `cpu_id` is the pinned/GRQ-stable identity of THIS cpu
+    // (see __schedule's entry pin); the slot write below is the publish
+    // of the pick onto this CPU's own row.
+    crate::sched::edges::per_cpu_mut(cpu_id).current = next;
     if switching {
-        crate::sched::sched::ww_record(next, WW_EV_PICK_PUB);
     }
     if !next.is_null() {
-        pick_trace(next, if switching { 3 } else { 4 });
     }
     slot_tag_write(cpu_id, SLOT_W_SCHED_PICK, next);
     // r11: open this CPU's pick generation — retired when the picked
@@ -4722,30 +4255,41 @@ unsafe fn __schedule() {
     if crate::sched::stats::enabled() {
         let now = crate::sched::fair::sched_clock();
         let same = next == prev;
-        if !prev.is_null() && (*prev).pid() != 0 {
+        if !prev.is_null() && prev_t.pid() != 0 {
             if same {
                 // Repick: close a wait window a wake may have opened,
                 // keep the exec stamp.
-                let ws = (*prev).schedstat_wait_start.swap(0, core::sync::atomic::Ordering::Relaxed);
+                let ws = prev_t.schedstat_wait_start.swap(0, core::sync::atomic::Ordering::Relaxed);
                 if ws != 0 && now > ws {
-                    (*prev).schedstat_wait_ns.fetch_add(now - ws, core::sync::atomic::Ordering::Relaxed);
+                    prev_t.schedstat_wait_ns.fetch_add(now - ws, core::sync::atomic::Ordering::Relaxed);
                 }
             } else {
                 // PUT: accumulate prev's on-cpu time since its pick.
-                let stamp = (*prev).schedstat_exec_start.swap(0, core::sync::atomic::Ordering::Relaxed);
+                let stamp = prev_t.schedstat_exec_start.swap(0, core::sync::atomic::Ordering::Relaxed);
                 if stamp != 0 && now > stamp {
-                    (*prev).schedstat_runtime_ns.fetch_add(now - stamp, core::sync::atomic::Ordering::Relaxed);
+                    prev_t.schedstat_runtime_ns.fetch_add(now - stamp, core::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
-        if !same && !next.is_null() && (*next).pid() != 0 {
-            // PICK: a new timeslice, and the wait window closes.
-            (*next).schedstat_timeslices.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let ws = (*next).schedstat_wait_start.swap(0, core::sync::atomic::Ordering::Relaxed);
-            if ws != 0 && now > ws {
-                (*next).schedstat_wait_ns.fetch_add(now - ws, core::sync::atomic::Ordering::Relaxed);
+        if !same && !next.is_null() {
+            let next_t = crate::sched::edges::task_shared(next);
+            if next_t.pid() != 0 {
+                // PICK: a new timeslice, and the wait window closes.
+                next_t
+                    .schedstat_timeslices
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let ws = next_t
+                    .schedstat_wait_start
+                    .swap(0, core::sync::atomic::Ordering::Relaxed);
+                if ws != 0 && now > ws {
+                    next_t
+                        .schedstat_wait_ns
+                        .fetch_add(now - ws, core::sync::atomic::Ordering::Relaxed);
+                }
+                next_t
+                    .schedstat_exec_start
+                    .store(now, core::sync::atomic::Ordering::Relaxed);
             }
-            (*next).schedstat_exec_start.store(now, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -4757,9 +4301,9 @@ unsafe fn __schedule() {
     // Release lock but keep IRQs disabled for context_switch
     let flags = grq_guard.unlock_irqretain();
     sched_cs_stamp(cpu_id, 3);
-    crate::dfx::cctx::add(&crate::dfx::cctx::SCH_PUB_NS, cc_t4);
+    crate::debug::cctx::add(&crate::debug::cctx::SCH_PUB_NS, cc_t4);
     // grq-10ns: close the exact GRQ-hold bracket (see the acquire site).
-    crate::dfx::cctx::add(&crate::dfx::cctx::SCH_HOLD_NS, cc_hold);
+    crate::debug::cctx::add(&crate::debug::cctx::SCH_HOLD_NS, cc_hold);
 
     // grq-hold-slim Cut 1: the picked task's own entity bookkeeping,
     // relocated from pick_next_task's CFS arm (out of the GRQ hold).
@@ -4771,9 +4315,13 @@ unsafe fn __schedule() {
     // own slice recomputation already tolerates (sched_slice is not a
     // GRQ invariant — it is a per-activation advisory value).
     if !next.is_null() && next_pid != 0 {
-        let np = (*next).policy();
+        // IRQs-off switch window (INV-SCE-1 (b)): the picked task is
+        // unpickable to every other CPU until it runs; its slice stamp
+        // is exclusive here.
+        let next_t = crate::sched::edges::task_mut(next);
+        let np = next_t.policy();
         if np == SchedPolicy::Normal || np == SchedPolicy::Batch || np == SchedPolicy::Idle {
-            let se = (*next).sched_entity();
+            let se = next_t.sched_entity();
             // R20-6: reset the execution clock at pick. Nothing else
             // resets exec_start, so after a sleep it still holds the
             // timestamp of the task's PREVIOUS run — the first
@@ -4790,7 +4338,7 @@ unsafe fn __schedule() {
             );
             let slice_ns = grq().cfs_rq.sched_slice(se);
             let slice_ms = crate::sched::fair::sched_slice_to_ms(slice_ns);
-            (*next).set_time_slice(slice_ms.max(1) as u32);
+            next_t.set_time_slice(slice_ms.max(1) as u32);
         }
     }
 
@@ -4851,48 +4399,48 @@ unsafe fn __schedule() {
     // SAFETY: Runnable tasks cannot be freed while still on a CPU or runqueue.
     // IRQs remain disabled on this CPU, preventing concurrent scheduling.
     if !next.is_null() {
-        crate::dfx::cctx::bump(&crate::dfx::cctx::CTX_N);
+        crate::debug::cctx::bump(&crate::debug::cctx::CTX_N);
+        let next_t = crate::sched::edges::task_shared(next);
         // The sched:sched_switch tracepoint (recorded in
         // __schedule just before the switch). One `armed()` check when
         // off; the prev/next fields are marshalled only when on. IRQs
         // are off here, so the record path must not (and does not)
         // take locks.
         if crate::trace::EVENT_SCHED_SWITCH.armed() {
-            // SAFETY: prev is the running task and next was just
-            // picked; both are pinned by the IRQs-off window.
-            unsafe {
-                // The idle task's comm is empty; the convention names it
-                // swapper/N in the trace arguments.
-                let prev_comm = if (*prev).pid() == 0 {
-                    swapper_comm(cpu_id)
-                } else {
-                    *(*prev).comm()
-                };
-                let next_comm = if (*next).pid() == 0 {
-                    swapper_comm(cpu_id)
-                } else {
-                    *(*next).comm()
-                };
-                let prev_words = crate::trace::comm_to_words(&prev_comm);
-                let next_words = crate::trace::comm_to_words(&next_comm);
-                crate::trace::record(
-                    &crate::trace::EVENT_SCHED_SWITCH,
-                    [
-                        prev_words[0],
-                        prev_words[1],
-                        (*prev).pid() as u64,
-                        (*prev).prio() as u64,
-                        (*prev).state().bits() as u64,
-                        next_words[0],
-                        next_words[1],
-                        (*next).pid() as u64,
-                        (*next).prio() as u64,
-                        0,
-                    ],
-                );
-            }
+            // The idle task's comm is empty; the convention names it
+            // swapper/N in the trace arguments.
+            let prev_comm = if prev_t.pid() == 0 {
+                swapper_comm(cpu_id)
+            } else {
+                *prev_t.comm()
+            };
+            let next_comm = if next_t.pid() == 0 {
+                swapper_comm(cpu_id)
+            } else {
+                *next_t.comm()
+            };
+            let prev_words = crate::trace::comm_to_words(&prev_comm);
+            let next_words = crate::trace::comm_to_words(&next_comm);
+            crate::trace::record(
+                &crate::trace::EVENT_SCHED_SWITCH,
+                [
+                    prev_words[0],
+                    prev_words[1],
+                    prev_t.pid() as u64,
+                    prev_t.prio() as u64,
+                    prev_t.state().bits() as u64,
+                    next_words[0],
+                    next_words[1],
+                    next_t.pid() as u64,
+                    next_t.prio() as u64,
+                    0,
+                ],
+            );
         }
-        context_switch(&mut *prev, &mut *next);
+        context_switch(
+            crate::sched::edges::task_mut(prev),
+            crate::sched::edges::task_mut(next),
+        );
     }
 
     // R63: the switch completed on this hardware CPU — prev's context is
@@ -4911,16 +4459,40 @@ unsafe fn __schedule() {
     // "switch-out complete" from "released, switch not yet started" —
     // the freed-under-its-own-schedule-chain producer (rip=0x1 /
     // rip=heap / #GP-on-ret at exit-storm time).
+    //
+    // WEDGE FIX (p4_fork_exec, 2026-11-27): the `prev` read below is the
+    // RESUMED frame's own binding — this code runs in the INCOMING
+    // task's context after the asm switch, so the `prev`/`switching`
+    // locals are that frame's values from ITS last suspension, not this
+    // switch's. The dying task this switch retired therefore kept
+    // terminal_switch_done=false + terminal_pacing=true FOREVER (the
+    // marker never lands for any exit switched out to a non-newborn
+    // task — the fork/exec storm shape): the reap drainer's switch stage
+    // never passed (the pacing gate blocks the sustained arm for a flag
+    // no retire site will ever clear), PENDING saturated at the cap,
+    // every reap fell back to the synchronous 300-jiffy RTS wait (the
+    // ~3 s per exec measured loop), and each RTS-DEFER parked the task
+    // on the reaper's dead_threads — a list a live reaper never drains.
+    // The real prev of THIS switch is the per-CPU slot the arch
+    // context_switch published for ret_from_fork; read it here. The
+    // newborn resume path (schedule_tail) consumes the same slot and
+    // already carried the correct prev — the two retire sites are
+    // mutually exclusive per switch (a resume is either ret_from_fork or
+    // a resumed __schedule tail, never both) and the stores are
+    // idempotent.
     if switching {
         SWITCHING_OUT[crate::arch::cpu_id() as usize].store(0, core::sync::atomic::Ordering::Release);
-        if !prev.is_null()
-            && crate::sched::current().map(|c| c as *mut Task) != Some(prev)
+        let real_prev = crate::arch::sched_switch_prev_task();
+        if !real_prev.is_null()
+            && crate::sched::current().map(|c| c as *mut Task) != Some(real_prev)
         {
-            unsafe {
-                (*prev)
-                    .terminal_switch_done
-                    .store(true, core::sync::atomic::Ordering::Release);
-            }
+            let pt = crate::sched::edges::task_shared(real_prev);
+            pt.terminal_switch_done
+                .store(true, core::sync::atomic::Ordering::Release);
+            // The pacing flag retires with the switch: the tail that
+            // set it has truly stopped executing (boot-63's fix).
+            pt.terminal_pacing
+                .store(false, core::sync::atomic::Ordering::Release);
         }
     }
     // r11: the pick generation materialized — the picked context is
@@ -4974,7 +4546,7 @@ unsafe fn __schedule() {
 ///
 /// Checks in strict priority order: stop → DL → RT → CFS → idle.
 /// Respects CPU affinity (cpus_allowed).
-unsafe fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Task) -> *mut Task {
+fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Task) -> *mut Task {
     let pcpu = cpu_state(cpu_id);
 
     // 1. Stop task (per-CPU, highest priority)
@@ -5015,7 +4587,7 @@ unsafe fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Tas
             // by every interrupt that woke the park). Drop it like a
             // poisoned entry; the terminal deschedule loop keeps
             // re-asserting DEAD+dequeue, so the next round picks idle.
-            if (*task).pid() == 0 || (*task).state().is_dead() {
+            if crate::sched::edges::task_shared(task).pid() == 0 || crate::sched::edges::task_shared(task).state().is_dead() {
                 report_poisoned_rq_entry(cpu_id, task as usize);
                 grq.nr_running.fetch_update(
                     core::sync::atomic::Ordering::SeqCst,
@@ -5023,7 +4595,7 @@ unsafe fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Tas
                     |v| v.checked_sub(1),
                 );
             } else {
-                mark_picked_on_cpu(task, task == prev);
+                mark_picked_on_cpu(crate::sched::edges::task_mut(task), task == prev);
                 // R32-DL1: reset the CBS execution clock at pick (mirror of the
                 // CFS R20-6 fix). exec_start otherwise still holds the
                 // timestamp of the task's PREVIOUS switch-out (or 0 before its
@@ -5031,10 +4603,10 @@ unsafe fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Tas
                 // after a wake billed the entire sleep duration (or the whole
                 // uptime) into the runtime budget and throttled the task
                 // instantly.
-                (*task).dl_entity().exec_start.store(
-                    crate::sched::fair::sched_clock(),
-                    core::sync::atomic::Ordering::Release,
-                );
+                crate::sched::edges::task_shared(task)
+                    .dl_entity()
+                    .exec_start
+                    .store(crate::sched::fair::sched_clock(), core::sync::atomic::Ordering::Release);
                 // R7-B5: pick removes the task from the queue — pair the count.
                 grq.nr_running.fetch_update(
                     core::sync::atomic::Ordering::SeqCst,
@@ -5050,31 +4622,11 @@ unsafe fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Tas
     //    Skipped while the RT bandwidth is throttled ON THIS CPU (the
     //    70th's per-cpu rt_rq parity; a throttled cpu falls through to
     //    CFS while other cpus may still pick RT).
-    // timer-gap lane: the pinned-RT wedge's prime silent skip — a cpu
-    // whose RT class stays throttled picks idle forever while linked RT
-    // tasks wait. Name the skip live (rt2xdbg=1, cpu-0-targeted, 32-line
-    // budget): the accounting triple (used/period_start/now jiffies)
-    // decides between "throttle never lifts" and "lifts but re-arms".
     // grq-hold-slim Cut 2: the class bit gates the whole arm (mask
     // load above); rt_throttled is now evaluated ONCE per RT-nonempty
     // pick instead of twice.
     if class_mask & CLASS_RT_BIT != 0 {
         let rt_is_throttled = rt_throttled(cpu_id);
-        if rt_is_throttled {
-        // Rule 1 (grq-lock-1st): the opt-in rt2xdbg census — event
-        // ring, not the console (a packs used|period_start, b packs
-        // now|rt_nr).
-        if cpu_id == 0 && crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1") {
-            crate::sched::sched_ev::sched_ev(
-                crate::sched::sched_ev::EV_RT_THROTTLED,
-                cpu_id as u32,
-                (RT_TIME_USED[cpu_id].load(core::sync::atomic::Ordering::Relaxed) << 32)
-                    | RT_PERIOD_START[cpu_id].load(core::sync::atomic::Ordering::Relaxed),
-                (crate::drivers::timer::get_jiffies() << 32)
-                    | grq.rt_rq.nr_running() as u64,
-            );
-        }
-    }
         if !rt_is_throttled {
         // timer-gap lane (self-migration handoff retry): the walk names
         // an affinity-allowed task it refused only because its owner is
@@ -5094,27 +4646,12 @@ unsafe fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Tas
         if skip_owner < MAX_CPUS
             && SWITCHING_OUT[skip_owner].load(core::sync::atomic::Ordering::Acquire) != 0
         {
-            if crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1") {
-                static SOR: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if SOR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    for &b in b"SOR-REARM-RISK-RETRY owner=" { putchar(b); }
-                    let mut v = skip_owner as u64;
-                    for _ in 0..4 {
-                        let n = (v >> 28) as u8;
-                        putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-                        v <<= 4;
-                    }
-                    putchar(b'\n');
-                }
-            }
             set_need_resched();
         }
         if let Some(task) = rt_picked {
             // PID-0 GATE — see the Deadline block above. Also the
             // DEAD-PICK GATE (sc193, v4) — see the Deadline block above.
-            if (*task).pid() == 0 || (*task).state().is_dead() {
+            if crate::sched::edges::task_shared(task).pid() == 0 || crate::sched::edges::task_shared(task).state().is_dead() {
                 report_poisoned_rq_entry(cpu_id, task as usize);
                 grq.nr_running.fetch_update(
                     core::sync::atomic::Ordering::SeqCst,
@@ -5122,7 +4659,7 @@ unsafe fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Tas
                     |v| v.checked_sub(1),
                 );
             } else {
-                mark_picked_on_cpu(task, task == prev);
+                mark_picked_on_cpu(crate::sched::edges::task_mut(task), task == prev);
                 grq.nr_running.fetch_update(
                     core::sync::atomic::Ordering::SeqCst,
                     core::sync::atomic::Ordering::SeqCst,
@@ -5147,7 +4684,7 @@ unsafe fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Tas
             // the CFS queue is where the re-linked launcher IPC thread
             // (tgid 5033) was re-picked from, parking cpu1 in wfi+5 for
             // 13+ min.
-            if (*task).pid() == 0 || (*task).state().is_dead() {
+            if crate::sched::edges::task_shared(task).pid() == 0 || crate::sched::edges::task_shared(task).state().is_dead() {
                 report_poisoned_rq_entry(cpu_id, task as usize);
                 grq.nr_running.fetch_update(
                     core::sync::atomic::Ordering::SeqCst,
@@ -5155,7 +4692,7 @@ unsafe fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Tas
                     |v| v.checked_sub(1),
                 );
             } else {
-                mark_picked_on_cpu(task, task == prev);
+                mark_picked_on_cpu(crate::sched::edges::task_mut(task), task == prev);
                 // grq-10ns: single locked-RMW form (one xadd) instead of
                 // the fetch_update CAS loop — every writer of this
                 // counter holds the GRQ, so a wrap (old == 0) is
@@ -5195,202 +4732,35 @@ unsafe fn pick_next_task(grq: &mut GlobalRunQueue, cpu_id: usize, prev: *mut Tas
     pcpu.idle
 }
 
-// ==================== nanosleep-loss pick-phase tracer (hunt) ================
-//
-// Per-task milestone stamps across the pick→switch handoff, so a frozen
-// task's last recorded phase names exactly where its pick died. Phases:
-// 1 walk-unlinked   (fair.rs walk allowed-branch, post-unlink)
-// 2 mark_picked     (publish done)
-// 3 slot-published  (__schedule current=next)
-// 4 repick-return   (__schedule next==prev fast path)
-// 5 wrapper-enter   (context_switch entry)
-// 6 affirm-ok       (try_affirm_pick Ok)
-// 7 affirm-fail     (try_affirm_pick Err)
-// 8 early-abort     (wrapper revoked-pick check)
-// 9 asm-abort       (x86_switch_abort)
-// a post-switch     (context_switch returned / new context)
-// Side table keyed by task pointer (validated); 32 slots.
-
-pub static PT_TASK: [core::sync::atomic::AtomicUsize; 32] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; 32];
-pub static PT_CODE: [core::sync::atomic::AtomicU32; 32] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 32];
-pub static PT_JIF: [core::sync::atomic::AtomicU64; 32] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 32];
-
-#[inline]
-pub fn pick_trace(task: *mut Task, code: u32) {
-    let t = task as usize;
-    if t == 0 {
-        return;
-    }
-    for s in 0..32 {
-        let cur = PT_TASK[s].load(core::sync::atomic::Ordering::Relaxed);
-        if cur == t {
-            PT_CODE[s].store(code, core::sync::atomic::Ordering::Relaxed);
-            PT_JIF[s].store(
-                crate::drivers::timer::get_jiffies(),
-                core::sync::atomic::Ordering::Relaxed,
-            );
-            return;
-        }
-    }
-    // claim a free slot (racy claim is fine — worst case a lost stamp)
-    for s in 0..32 {
-        if PT_TASK[s]
-            .compare_exchange(
-                0,
-                t,
-                core::sync::atomic::Ordering::Relaxed,
-                core::sync::atomic::Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            PT_CODE[s].store(code, core::sync::atomic::Ordering::Relaxed);
-            PT_JIF[s].store(
-                crate::drivers::timer::get_jiffies(),
-                core::sync::atomic::Ordering::Relaxed,
-            );
-            return;
-        }
-    }
-}
-
-/// Reader-side: the task's last recorded phase (code, jiffies-ago).
-pub fn pick_trace_peek(task: *mut Task) -> Option<(u32, u64)> {
-    let t = task as usize;
-    for s in 0..32 {
-        if PT_TASK[s].load(core::sync::atomic::Ordering::Relaxed) == t {
-            return Some((
-                PT_CODE[s].load(core::sync::atomic::Ordering::Relaxed),
-                crate::drivers::timer::get_jiffies().saturating_sub(
-                    PT_JIF[s].load(core::sync::atomic::Ordering::Relaxed),
-                ),
-            ));
-        }
-    }
-    None
-}
-
-// ==================== pick→switch handoff ledger (wake-fastrepro) ====================
-//
-// ORPHAN-MARK hunt: exactly ONE site publishes the ownership qword
-// (mark_picked_on_cpu) and exactly TWO terminations consume a pick (the
-// switch-in affirm CAS and the switch-in abort). A pick whose
-// publication has neither termination is a SWITCHLESS PICK — the R56
-// slot-capture orphan at its creation moment. This side table (no Task
-// layout change) records the last publish per task and is cleared by
-// both terminations; the stale-claim heal reads it: an intact entry at
-// heal time names the publisher CPU, the published pick-state and the
-// publish's age — the creation interleaving on one line.
-
-pub static PSLEDGER_TASK: [core::sync::atomic::AtomicUsize; 1024] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; 1024];
-pub static PSLEDGER_CPU: [core::sync::atomic::AtomicU32; 1024] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 1024];
-pub static PSLEDGER_JIF: [core::sync::atomic::AtomicU64; 1024] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
-pub static PSLEDGER_PK: [core::sync::atomic::AtomicU32; 1024] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 1024];
-
-#[inline]
-fn psl_slot(task: *mut Task) -> usize {
-    ((task as usize) >> 4) & 1023
-}
-
-/// Record a pick publication (GRQ held; single writer per task).
-/// rux:leakhunt (retired dfx=leakhunt)-gated: the unconditional cost is one relaxed load.
-pub fn psledger_note_publish(task: *mut Task, cpu: usize, pk: u32) {
-    if !crate::trace::EVENT_LEAKHUNT.armed() {
-        return;
-    }
-    let s = psl_slot(task);
-    PSLEDGER_TASK[s].store(task as usize, core::sync::atomic::Ordering::Release);
-    PSLEDGER_CPU[s].store(cpu as u32, core::sync::atomic::Ordering::Release);
-    PSLEDGER_PK[s].store(pk, core::sync::atomic::Ordering::Release);
-    PSLEDGER_JIF[s]
-        .store(crate::drivers::timer::get_jiffies(), core::sync::atomic::Ordering::Release);
-}
-
-/// Consume the ledger at a pick termination (affirm or abort). Returns
-/// the consumed entry for the caller's reporting.
-pub fn psledger_consume(task: *mut Task) -> bool {
-    if !crate::trace::EVENT_LEAKHUNT.armed() {
-        return false;
-    }
-    let s = psl_slot(task);
-    PSLEDGER_TASK[s]
-        .compare_exchange(
-            task as usize,
-            0,
-            core::sync::atomic::Ordering::AcqRel,
-            core::sync::atomic::Ordering::Acquire,
-        )
-        .is_ok()
-}
-
-/// Read the ledger without consuming (heal-side diagnostic).
-pub fn psledger_peek(task: *mut Task) -> Option<(u32, u32, u64)> {
-    let s = psl_slot(task);
-    if PSLEDGER_TASK[s].load(core::sync::atomic::Ordering::Acquire) == task as usize {
-        Some((
-            PSLEDGER_CPU[s].load(core::sync::atomic::Ordering::Acquire),
-            PSLEDGER_PK[s].load(core::sync::atomic::Ordering::Acquire),
-            PSLEDGER_JIF[s].load(core::sync::atomic::Ordering::Acquire),
-        ))
-    } else {
-        None
-    }
-}
-
 /// Mark a picked task on-CPU (R8-1b). Called under the GRQ lock; __switch_to
 /// clears it after the task's outgoing context is saved. Other CPUs' picks
 /// skip on-CPU tasks, so a RUNNING-but-unsaved task can never be picked
 /// twice — the NEW2 root cause. The idle task is never marked (it is not
 /// on the class queues; clearing a never-set flag is a harmless no-op).
 #[inline]
-unsafe fn mark_picked_on_cpu(task: *mut Task, is_repick: bool) {
-    if !task.is_null() {
+fn mark_picked_on_cpu(task: &mut Task, is_repick: bool) {
+    // The raw identity of the picked task, for the helper APIs still on
+    // pointer currency (rings, ledgers) — INV-SCE-1 supplies the
+    // reference; the pointer is its address, not a second derivation.
+    let task_ptr = core::ptr::from_mut(task);
+    {
         // Wakewatch ring (118th): the PICK unlink edge — the pick removes
         // the task from its class queue HERE; if the switch-in is later
         // abandoned (revoked / no affirm), this event plus the missing A
         // names the strand. Single site covers the DL/RT/CFS pick arms.
-        ww_record(task, WW_EV_UNLINK_PICK);
         // Wakewatch forensics: consume the wake stamp and classify the
         // wake→pick latency (direct-console prints follow the R34
         // discipline — we hold the GRQ lock here).
-        crate::sched::wakewatch::check_picked(task, crate::arch::cpu_id() as usize);
         // 63rd: persistent per-task history (strand-wall hunt) — the
         // pick_n counter vs a frozen exec clock is the
         // picked-but-never-executes signature.
         if sched_hist_armed() {
-            sched_hist_pick(task, crate::arch::cpu_id() as usize);
+            sched_hist_pick(task_ptr, crate::arch::cpu_id() as usize);
         }
         // Scribble hunter (R65 double-run seed tripwire): we hold the GRQ
         // lock here, so the ownership picture is stable. A task that is
         // STILL another CPU's published current (sched slot) or still
         // carries another CPU's running_on_cpu claim is being resumed
-        // while it executes — the pick only got here because the on_cpu
-        // byte read false, i.e. the ownership word {ti_on_cpu, claim} was
-        // reset outside the publish protocol (x86-scribble3: the word
-        // held a kernel-static pointer; a single 8-byte store yields
-        // {false, -1}). Name the seed the moment the scheduler first
-        // sees it, with the pre-mark state.
-        #[cfg(feature = "x86_64")]
-        if crate::trace::EVENT_SCRIBBLE.armed() {
-            let me = crate::arch::cpu_id() as usize;
-            let mut owner_slot: i32 = -1;
-            for c in 0..crate::config::MAX_CPUS {
-                if c != me && cpu_state(c).current == task {
-                    owner_slot = c as i32;
-                    break;
-                }
-            }
-            let claim = (*task).running_on_cpu.load(core::sync::atomic::Ordering::Acquire);
-            if owner_slot >= 0 || (claim != -1 && claim as usize != me) {
-                crate::dfx::scribble::double_seed(task, me as u64, owner_slot, claim);
-            }
-        }
         // R74 (riscv64 double-run seed tripwire, always on): same check as
         // the x86 scribble hunter's double_seed, SBI-direct and
         // unconditional — the r74g capture ended with TWO harts both
@@ -5403,36 +4773,28 @@ unsafe fn mark_picked_on_cpu(task: *mut Task, is_repick: bool) {
             let me = crate::arch::cpu_id() as usize;
             let mut owner_slot: i32 = -1;
             for c in 0..crate::config::MAX_CPUS {
-                if c != me && cpu_state(c).current == task {
+                if c != me && cpu_state(c).current == task_ptr {
                     owner_slot = c as i32;
                     break;
                 }
             }
-            let claim = (*task).running_on_cpu.load(core::sync::atomic::Ordering::Acquire);
-            let pick_st = (*task).pick_state();
+            let claim = task.running_on_cpu.load(core::sync::atomic::Ordering::Acquire);
+            let pick_st = task.pick_state();
             let tp = crate::arch::cpu::get_thread_id() as usize;
-            let tp_is_task = tp == task as usize;
+            let tp_is_task = tp == task_ptr as usize;
             // NOTE: pick_st==LIVE alone is NOT a seed signal — it persists
             // after a legitimate switch-out (the release store does not
             // reset it). Only a foreign slot or a foreign claim convicts.
             if owner_slot >= 0 || (claim != -1 && claim as usize != me) {
                 r56_print_pid(
                     b"R74-DOUBLE-SEED cpu=", me as u32, b" pid=");
-                r56_print_pid(b"", (*task).pid(), b" owner_slot=");
+                r56_print_pid(b"", task.pid(), b" owner_slot=");
                 r56_print_pid(b"", owner_slot as u32, b" claim=");
                 r56_print_pid(b"", claim as u32, b" pick_st=");
                 r56_print_pid(b"", pick_st, b" tp_is_task=");
                 r56_print_pid(b"", tp_is_task as u32, b"\n");
             }
         }
-        // Scribble hunter: record the pick (rux:scribble (retired dfx=scribble)).
-        #[cfg(feature = "x86_64")]
-        crate::dfx::scribble::ring_log(
-            crate::arch::cpu_id() as usize,
-            1,
-            task as u64,
-            0,
-        );
         // R56-heal: publish the FULL ownership qword {on_cpu = true,
         // claim = this cpu} — not just the on_cpu byte — plus the pick
         // state. A fresh pick publishes PICKED: the switch-in must affirm
@@ -5452,8 +4814,8 @@ unsafe fn mark_picked_on_cpu(task: *mut Task, is_repick: bool) {
         // correction is reported: seeing it means a caller computed
         // is_repick=false for a task this CPU owns — a bug worth naming.
         let me = crate::arch::cpu_id() as usize;
-        let owned_here = (me < MAX_CPUS && cpu_state(me).current == task)
-            || (*task).running_on_cpu.load(core::sync::atomic::Ordering::Acquire) == me as i32;
+        let owned_here = (me < MAX_CPUS && cpu_state(me).current == task_ptr)
+            || task.running_on_cpu.load(core::sync::atomic::Ordering::Acquire) == me as i32;
         let live = is_repick || owned_here;
         if owned_here && !is_repick {
             // First-hit-only: an in-tree impossibility — if a caller ever
@@ -5463,178 +4825,113 @@ unsafe fn mark_picked_on_cpu(task: *mut Task, is_repick: bool) {
                 core::sync::atomic::AtomicBool::new(false);
             if !PICK_LIVE_FORCED_SEEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
                 r56_print_pid(b"PICK-LIVE-FORCED cpu=", me as u32, b" pid=");
-                r56_print_pid(b"", (*task).pid(), b"\n");
+                r56_print_pid(b"", task.pid(), b"\n");
             }
         }
-        // leg-26 (PICK-PC-ZERO): a task being picked FRESH (not live on
-        // this CPU) provably executes nowhere at this instant — the
-        // ownership screens just passed — so by the same invariant the
-        // parkwalk trusts (guards exist only on the executing task;
-        // preemption requires count 0; __schedule refuses to sleep a
-        // nonzero-count task) it holds NO legal preempt_count bits.
-        // Any residue is phantom (the parked-pc=1 pile, the Signature-A
-        // spawn phantoms, the leaked-pc incumbents that strand every
-        // wake behind an un-preemptible monopoly until the 200-tick
-        // heal). Zero it AT the pick — the one race-free point — so a
-        // resurrected phantom runs preemptible from its first
-        // instruction instead of monopolizing for up to 2 s first.
-        // A legitimately-open guard across a park cannot exist (the
-        // invariant above); if one ever does, its drop underflow-clamps
-        // and REPORTS rather than poisoning. Rate-gated one line per 2 j.
-        if !live {
-            let pc = (*task).preempt_count();
-            let base = pc & !crate::interrupt::preempt::HARDIRQ_MASK;
-            let nest_extra = (pc & crate::interrupt::preempt::HARDIRQ_MASK)
-                .saturating_sub(crate::interrupt::preempt::HARDIRQ_OFFSET);
-            if base != 0 || nest_extra > 0 || (pc & crate::interrupt::preempt::NMI_MASK) != 0 {
-                (*task).ti_preempt_count_zero();
-                static PICKZERO_LAST: core::sync::atomic::AtomicU64 =
-                    core::sync::atomic::AtomicU64::new(0);
-                let now = crate::drivers::timer::get_jiffies();
-                let last = PICKZERO_LAST.load(core::sync::atomic::Ordering::Relaxed);
-                if now.wrapping_sub(last) >= 20
-                    && PICKZERO_LAST
-                        .compare_exchange(
-                            last,
-                            now,
-                            core::sync::atomic::Ordering::AcqRel,
-                            core::sync::atomic::Ordering::Acquire,
-                        )
-                        .is_ok()
-                {
-                    r56_print_pid(
-                        b"PICK-PC-ZERO pid=",
-                        (*task).pid(),
-                        b" was=0x",
-                    );
-                    r56_print_pid(b"", pc as u32, b"\n");
-                }
-            }
-        }
-        (*task).publish_pick_ownership(crate::arch::cpu_id() as i32, live);
-        // pick→switch ledger: record the publication; the switch-in
-        // affirm/abort consume it. An intact record at a later stale
-        // heal = switchless pick.
-        psledger_note_publish(
-            task,
-            crate::arch::cpu_id() as usize,
-            if live { crate::process::task::PICK_LIVE } else { crate::process::task::PICK_PICKED },
-        );
-        pick_trace(task, 2);
+        // PER-CPU MIGRATION: the leg-26 PICK-PC-ZERO remediation retired
+        // with the per-task field — a fresh-picked task no longer carries
+        // a count at all (the count is this cpu's word; whatever it
+        // holds belongs to the executing context, never to the pick).
+        task.publish_pick_ownership(crate::arch::cpu_id() as i32, live);
     }
 }
 
-/// R41 (stale on_rq defense, shared): after a REFUSED enqueue_task_locked,
-/// find out whether the refusal hid a stale on_rq=true on an UNLINKED task
-/// and heal it. Returns true when the task is linked when this returns —
-/// either it verifiably already was (legitimate refusal: RR tick rotation,
-/// a racing wake, change_task_policy's re-enqueue — a forced insert there
-/// would double-link), or the heal cleared the stale flag and re-inserted
-/// through the normal path.
+/// After a REFUSED `enqueue_task_locked`, find out whether the refusal
+/// hid a task that is on no queue at all. Returns true when the task is
+/// linked on its class queue — the legitimate refusal: the target wrote
+/// its sleep state before its own __schedule dropped its link (RR tick
+/// rotation, a racing wake, change_task_policy's re-enqueue; a forced
+/// insert there would double-link). Returns false when nothing is to be
+/// done: a freed or dead task, or a throttled deadline task (legitimately
+/// unlinked until its budget window expires; the replenish timer is the
+/// wake that re-links it).
 ///
-/// The R41 audit found every on_rq write point in the tree link/unlink-
-/// paired under the GRQ lock (fair.rs enqueue/dequeue/pick*, rt.rs
-/// enqueue/dequeue, deadline.rs enqueue/dequeue/pick*), so no CURRENT-code
-/// path manufactures a stale on_rq=true — it can only arrive from a pre-R39
-/// legacy state, an out-of-scheduler memory-corruption engine (this
-/// kernel's documented smash families), or a future regression. This
-/// defense makes both wedge morphologies unconstructible regardless of
-/// provenance: the B-form (prev preempted while phantom-flagged → RUNNING,
-/// unlinked, never picked; round-41 capture: pid 359/360 of
-/// `echo PP | cat`, 4 CPUs wfi-idle, stacks frozen in
-/// schedule → __schedule → context_switch) via requeue_prev_locked, and
-/// the A-form twin (wake of a phantom-flagged sleeper refused → the
-/// wait-queue's one-shot wake token silently consumed) via
-/// wake_up_enqueue. The tripwire print turns every incident into a loud,
-/// self-healing event that pins the manufacturer for the follow-up hunt.
+/// A task flagged on_rq that sits on no class queue cannot be produced
+/// by any enqueue/dequeue pair in the tree (all of them write the flag
+/// under the GRQ lock, paired with the link). It is a BUG.
 ///
 /// Called with the GRQ lock held, only on the refused path.
-unsafe fn ensure_linked_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool {
+fn ensure_linked_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
+    // Pointer identity for the queue-internal linkage queries (the class
+    // rqueues match on the embedded node's address).
+    let task_ptr = core::ptr::from_mut(task);
     // Re-run the guards that legitimately refuse (freed-page poison,
-    // exiting task) BEFORE any field read below — a freed page cannot be
-    // healed, and the policy/entity reads must not touch it.
-    if (*task).pid() == TASK_POISON || (*task).state().is_dead() {
+    // exiting task) BEFORE any field read below — a freed page cannot
+    // be examined, and the policy/entity reads must not touch it.
+    if task.pid() == TASK_POISON || task.state().is_dead() {
         return false;
     }
 
     // Batch 8 (CBS): a throttled DL task is LEGITIMATELY unlinked — its
-    // budget window has not expired. Do not "heal" it (the forced re-insert
-    // below would re-open the 100%-CPU hole CBS closes); the replenish
-    // timer is the guaranteed wake that re-links it.
-    if (*task).policy() == SchedPolicy::Deadline
-        && (*task).dl_entity().dl_throttled.load(core::sync::atomic::Ordering::Acquire)
+    // budget window has not expired. The replenish timer is the guaranteed
+    // wake that re-links it.
+    if task.policy() == SchedPolicy::Deadline
+        && task.dl_entity().dl_throttled.load(core::sync::atomic::Ordering::Acquire)
     {
-        arm_dl_replenish_timer(task);
+        arm_dl_replenish_timer(task_ptr);
         return false;
     }
 
-    // Check ACTUAL linkage — never trust the flag that just lied.
-    let policy = (*task).policy();
+    // Check ACTUAL linkage — never trust the flag that just refused.
+    let policy = task.policy();
     let linked = match policy {
-        SchedPolicy::Fifo | SchedPolicy::Rr => grq.rt_rq.is_linked(task),
-        SchedPolicy::Deadline => grq.dl_rq.is_linked(task),
+        SchedPolicy::Fifo | SchedPolicy::Rr => grq.rt_rq.is_linked(task_ptr),
+        SchedPolicy::Deadline => grq.dl_rq.is_linked(task_ptr),
         SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-            grq.cfs_rq.is_linked(task)
+            grq.cfs_rq.is_linked(task_ptr)
         }
     };
     if linked {
         return true; // legitimate refusal: already queued exactly once
     }
 
-    // Stale on_rq=true on an unlinked task — the wedge precursor. Report
-    // (SBI direct write: we hold the GRQ lock — R34 discipline), clear the
-    // stale flag, and re-insert through the normal path.
-    {
-        const MSG: &[u8] = b"R41-STALE-ONRQ healed pid=0x";
-        for &b in MSG {
-            crate::dfx::taskdump::putc_brief(b);
-        }
-        let v = (*task).pid() as u64;
-        let mut sh = 64;
-        while sh > 0 {
-            sh -= 4;
-            let nb = ((v >> sh) & 0xF) as u8;
-            crate::dfx::taskdump::putc_brief(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-        }
-        crate::dfx::taskdump::putc_brief(b'\n');
-    }
-    match policy {
-        SchedPolicy::Fifo | SchedPolicy::Rr => {
-            (*task).rt_entity().set_on_rq(false);
-        }
+    // on_rq says queued, the class queue does not hold the task.
+    let on_rq = match policy {
+        SchedPolicy::Fifo | SchedPolicy::Rr => task.rt_entity().is_on_rq(),
         SchedPolicy::Deadline => {
-            (*task).dl_entity().on_rq.store(
-                false,
-                core::sync::atomic::Ordering::Release,
-            );
+            task.dl_entity().on_rq.load(core::sync::atomic::Ordering::Acquire)
         }
         SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-            (*task).sched_entity().set_on_rq(false);
+            task.sched_entity().is_on_rq()
         }
-    }
-    // With the flag cleared the class insert is admitted, and its success
-    // pairs set_state(RUNNING) + grq.nr_running with the actual linkage
-    // (R7-B5 discipline).
-    enqueue_task_locked(grq, task)
+    };
+    r56_print_pid(b"BUG: on_rq flag set, task on no queue pid=", task.pid(), b" state=");
+    r56_print_pid(b"", task.state().bits(), b" policy=");
+    r56_print_pid(b"", policy as u32, b" on_rq=");
+    r56_print_pid(b"", on_rq as u32, b"\n");
+    crate::bug!()
 }
 
 /// R41 (B-form phantom — prev re-enqueue): requeue `prev` for its upcoming
 /// switch-out. `prev` is this CPU's current with state==RUNNING; once the
 /// context_switch below stores its context it is on NO cpu, so it MUST be
-/// linked on a class queue when this returns. A plain enqueue_task_locked
-/// call trusted the class on_rq guard — a stale-true flag dropped prev
-/// permanently (RUNNING-but-unlinked, never picked again). On refusal the
-/// shared ensure_linked_locked verifies actual linkage and heals only the
-/// genuine divergence, so legitimately-linked prevs (RR rotation, racing
-/// wake, policy-change re-enqueue) are never double-linked.
+/// linked on a class queue when this returns.
+///
+/// NO-HEAL (2026-12-04): on refusal this used to "verify actual linkage
+/// and heal only the genuine divergence" (the stale on_rq re-insert).
+/// The verify side is now an invariant check: `ensure_linked_locked`
+/// returns true only when prev is genuinely linked (the legitimate
+/// refusal — RR rotation, racing wake, policy-change re-enqueue), arms
+/// the replenish timer for a throttled-DL prev, and PANICS on a stale
+/// on_rq flag (an enqueue/dequeue pairing bug — prev would leave this
+/// section RUNNING-but-unlinked and never be picked again, which the
+/// reference cannot produce). No repair, no relink.
 ///
 /// Called with the GRQ lock held.
-unsafe fn requeue_prev_locked(grq: &mut GlobalRunQueue, prev: *mut Task) {
+fn requeue_prev_locked(grq: &mut GlobalRunQueue, prev: &mut Task) {
     if enqueue_task_locked(grq, prev) {
         return; // normal path: fresh insert linked prev (state already RUNNING)
     }
-    // Refused — verify and heal (no-op skip when prev is already linked).
-    ensure_linked_locked(grq, prev);
+    // Refused — verify actual linkage; a stale flag panics inside.
+    //
+    // prev is RUNNING under this GRQ hold, so the poison and dead arms
+    // (contradicted by a live RUNNING state) and the CBS-throttle arm
+    // (dl_throttle flips RUNNING -> INTERRUPTIBLE before it marks) are
+    // all unrepresentable here: the only legitimate refusal is "already
+    // linked", which returns true. A false return is a guard divergence
+    // — prev would leave __schedule RUNNING and unlinked (the B-form
+    // phantom).
+    crate::bug_on!(!ensure_linked_locked(grq, prev));
 }
 
 /// Enqueue a task into the global RQ (called with GRQ lock held).
@@ -5647,12 +4944,89 @@ unsafe fn requeue_prev_locked(grq: &mut GlobalRunQueue, prev: *mut Task) {
 /// task's state is left untouched (SLEEPING stays wakeable; a prev that was
 /// already RUNNING stays RUNNING — it is on_cpu, so the divergence is the
 /// pre-existing stale-on_rq form, not manufactured here).
-#[track_caller]
-unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool {
-    let ENQ_CALLER: &'static core::panic::Location<'static> = core::panic::Location::caller();
-    if task.is_null() {
-        return false;
+/// Last `enqueue_task_locked` refusal reason, per CPU (diagnostic only — read
+/// by the wake path's lost-wake panic so the assertion names the guard that
+/// fired instead of leaving the reader to re-derive it). Written on every
+/// `false` return of the enqueue funnel; GRQ-serialized by the caller.
+pub static ENQ_REFUSAL: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+
+/// What `wake_up_enqueue_opt` saw UNDER the GRQ hold, returned with its
+/// result (the second tuple element):
+/// bit [`WAKE_V_SLEEPING`] = the target was sleeping/stopped when the
+/// locked re-read was made (so a `false` return is a real refused wake);
+/// 0 = it was not (the reference's ttwu state-mismatch drop — the
+/// caller's unlocked filter raced the target's own wake/run/re-park).
+/// The wake path's lost-wake assertion must read THIS, not a fresh
+/// unlocked state load: between the locked drop and the caller's re-read
+/// the target is free to run and park again (ubx151: rcu_sched found
+/// RUNNING under the lock, INTERRUPTIBLE by the caller's unlocked read,
+/// enq_refusal=0 — the enqueue funnel refused nothing).
+///
+/// It travels in the return value, not through a per-CPU slot: the slot
+/// was written by every funnel call on the CPU, and a task-context wake
+/// runs with interrupts enabled once the funnel has dropped the GRQ —
+/// an interrupt's own wake between that irq restore and the caller's
+/// read replaced a benign `false` (target already RUNNING) with the
+/// interrupt's SLEEPING verdict, and the caller's W2 assertion panicked
+/// on it (OH boot, 2026-12-05: "W2-ENQ-REFUSED-SLEEPING ... state=0x0
+/// on_rq=true" — a RUNNING, queued target is the state-mismatch drop,
+/// not a refused wake).
+///
+/// verdict bit: the target was sleeping/stopped at the locked read.
+pub const WAKE_V_SLEEPING: u64 = 1;
+/// verdict bit: at the locked read the target carried on_cpu AND a CPU
+/// slot named it — the "frozen switch" shape (a pick published the slot
+/// and never completed the switch-out). Read under the same hold as the
+/// sleeping bit, so the two describe one instant.
+pub const WAKE_V_SLOT_BACKED: u64 = 2;
+
+/// Encode a refusal: (site << 32) | (payload & 0xffffffff).
+#[inline]
+fn enq_refuse(site: u32, payload: u32) -> bool {
+    ENQ_REFUSAL[crate::arch::cpu_id() as usize].store(
+        ((site as u64) << 32) | payload as u64,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    false
+}
+
+/// The sched:sched_enqueue tracepoint: `task` was just linked on a run
+/// queue by this CPU. Recorded under the GRQ; the record path takes no lock.
+#[inline]
+fn trace_enqueue(task: &Task) {
+    if crate::trace::EVENT_SCHED_ENQUEUE.armed() {
+        crate::trace::trace_sched_enqueue(
+            task.comm(),
+            task.pid(),
+            task.prio(),
+            crate::arch::cpu_id() as i32,
+        );
     }
+}
+
+/// The sched:sched_dequeue tracepoint: `task` just left a run queue. The
+/// idle task is never queued, so a pick that returns it records nothing.
+#[inline]
+fn trace_dequeue(task: *mut Task) {
+    if crate::trace::EVENT_SCHED_DEQUEUE.armed() {
+        let t = crate::sched::edges::task_shared(task);
+        if t.pid() != 0 {
+            crate::trace::trace_sched_dequeue(
+                t.comm(),
+                t.pid(),
+                t.prio(),
+                crate::arch::cpu_id() as i32,
+            );
+        }
+    }
+}
+
+#[track_caller]
+fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: &mut Task) -> bool {
+    let ENQ_CALLER: &'static core::panic::Location<'static> = core::panic::Location::caller();
+    // Pointer identity for the class enqueues / helpers on raw currency.
+    let task_ptr = core::ptr::from_mut(task);
 
     // R15-6 (S-R resurrection guard): refuse to enqueue a FREED Task.
     // free_task_slot poisons state/pid with 0xDEADBEEF, but the poison
@@ -5672,7 +5046,7 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
         // the stale hardcoded +0x48 that landed in ti_a2); a real PID can
         // never equal 0xDEADBEEF, so the pid check alone is an unambiguous
         // freed-page detector.
-        let pid = (*task).pid();
+        let pid = task.pid();
         if pid == TASK_POISON {
             // Rule 1 (grq-lock-1st): NO print under the GRQ — the event
             // ring carries the evidence; the tick drain prints it.
@@ -5682,7 +5056,7 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
                 0,
                 0,
             );
-            return false;
+            return enq_refuse(1, 0);
         }
     }
 
@@ -5698,17 +5072,17 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
     // legitimately enqueues an exiting task. (0xDEADBEEF poison also trips
     // is_dead() — bit 0x20 set — as a second line behind the pid check.)
     {
-        let st = (*task).state();
+        let st = task.state();
         if st.is_dead() {
             // Rule 1: event ring, not the console (was console::putchar
             // under GRQ).
             crate::sched::sched_ev::sched_ev(
                 crate::sched::sched_ev::EV_ENQ_DEAD,
-                (*task).pid(),
+                task.pid(),
                 st.bits() as u64,
                 0,
             );
-            return false;
+            return enq_refuse(2, st.bits());
         }
     }
 
@@ -5731,7 +5105,7 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
     //     still wakeable) instead of a phantom RUNNING that nothing will
     //     ever schedule — and leaves a fresh TASK_NEW task TASK_NEW (R52),
     //     so the creating fork/kthread can detect the refusal and unwind.
-    let policy = (*task).policy();
+    let policy = task.policy();
 
     // R7-B5: count only actual insertions. The class enqueues all carry a
     // double-enqueue guard (on_rq); incrementing nr_running unconditionally
@@ -5739,15 +5113,7 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
     // wake — the idle fast path in __schedule then never triggered again.
     let inserted = match policy {
         SchedPolicy::Fifo | SchedPolicy::Rr => {
-            // Scribble hunter: record the class insert (rux:scribble (retired dfx=scribble)).
-            #[cfg(feature = "x86_64")]
-            crate::dfx::scribble::ring_log(
-                crate::arch::cpu_id() as usize,
-                3,
-                task as u64,
-                1,
-            );
-            grq.rt_rq.enqueue(task, false)
+            grq.rt_rq.enqueue(task_ptr, false)
         }
         SchedPolicy::Deadline => {
             // Batch 8 (CBS): a throttled task whose deadline has not yet
@@ -5756,10 +5122,10 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
             // the defeated-CBS bug). Refuse; the replenish timer owns the
             // re-link. State stays SLEEPING — honest and still wakeable.
             let now = crate::sched::fair::sched_clock();
-            let dl = (*task).dl_entity();
+            let dl = task.dl_entity();
             let deadline = dl.deadline.load(core::sync::atomic::Ordering::Acquire);
             if dl.dl_throttled.load(core::sync::atomic::Ordering::Acquire) && now < deadline {
-                arm_dl_replenish_timer(task);
+                arm_dl_replenish_timer(task_ptr);
                 // R82 (silent-refusal attribution, the sc252/sc253
                 // wake-leak hunt): this branch is the ONLY wake refusal
                 // for a sleeping task that records nothing anywhere. If
@@ -5772,11 +5138,11 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
                 // b == 0 with a live deadline is the LOST-timer shape).
                 crate::sched::sched_ev::sched_ev(
                     crate::sched::sched_ev::EV_DL_ENQ_DEFERRED,
-                    (*task).pid(),
+                    task.pid(),
                     (deadline.saturating_sub(now)) / 1_000_000,
                     dl.replenish_timer.load(core::sync::atomic::Ordering::Acquire) as u64,
                 );
-                return false;
+                return enq_refuse(3, 0);
             }
             // Drop any stale timer so a late wake cannot double-enqueue.
             let stale = dl.replenish_timer.swap(0, core::sync::atomic::Ordering::AcqRel);
@@ -5792,32 +5158,33 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
                 dl.update_deadline(now);
                 dl.replenish_runtime();
             }
-            grq.dl_rq.enqueue(task)
+            grq.dl_rq.enqueue(task_ptr)
         }
         SchedPolicy::Normal | SchedPolicy::Batch => {
-            // Scribble hunter: record the class insert (rux:scribble (retired dfx=scribble)).
-            #[cfg(feature = "x86_64")]
-            crate::dfx::scribble::ring_log(
-                crate::arch::cpu_id() as usize,
-                3,
-                task as u64,
-                0,
-            );
-            grq.cfs_rq.enqueue(task)
+            grq.cfs_rq.enqueue(task_ptr)
         }
         SchedPolicy::Idle => {
             // SCHED_IDLE uses CFS with low weight
-            let se = (*task).sched_entity_mut();
+            let se = task.sched_entity_mut();
             se.load = crate::sched::fair::LoadWeight::new(crate::sched::fair::WEIGHT_IDLEPRIO);
-            grq.cfs_rq.enqueue(task)
+            grq.cfs_rq.enqueue(task_ptr)
         }
     };
 
+    if !inserted {
+        // The class enqueue refused (on_rq double-enqueue guard, a poisoned
+        // timeline descent, or the idle/rt class guards): payload = se.on_rq
+        // + the timeline-key presence, the two class-level refusal inputs.
+        let onrq = task.sched_entity().on_rq.load(core::sync::atomic::Ordering::Relaxed) as u32;
+        let key = task.sched_entity().timeline_key().is_some() as u32;
+        return enq_refuse(4 + policy as u32, (onrq << 1) | key);
+    }
     if inserted {
         // Linked (or verifiably already linked) — now make the state match
         // the queue membership (R39 ordering, see above).
-        (*task).set_state(TaskState::new(TaskState::RUNNING));
+        task.set_state(TaskState::new(TaskState::RUNNING));
         grq.nr_running.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        trace_enqueue(task);
         // sched_update_tick_dependency (add_nr_running tail, sched.h):
         // every load increase re-evaluates the tick dependency — the
         // 0->1 transition kicks the stopped CPUs so they restart their
@@ -5833,8 +5200,8 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
         // (0 = born with the marks: recycle residue; >0 = mid-life
         // contamination). Direct console (GRQ held), budgeted.
         {
-            let oncpu = (*task).on_cpu();
-            let claim = (*task)
+            let oncpu = task.on_cpu();
+            let claim = crate::sched::edges::task_shared(task)
                 .running_on_cpu
                 .load(core::sync::atomic::Ordering::Acquire);
             // Skip the legitimate windows: (a) __schedule re-linking a
@@ -5845,10 +5212,10 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
             // current (slot-backed, the pick_owner_live discipline). A
             // link whose marks are backed by NEITHER is the orphan-mark
             // creation shape.
-            let mid_swout = task_is_mid_switch_out(task);
+            let mid_swout = task_is_mid_switch_out(task_ptr);
             let slot_backed = claim >= 0
                 && (claim as usize) < MAX_CPUS
-                && cpu_state(claim as usize).current == task;
+                && cpu_state(claim as usize).current == task_ptr;
             // (ENQ-CLAIMED-SLOTBK print DELETED: it fired on EVERY
             // tick-preempt requeue of a CPU-bound task — the perf-sample
             // capture of the lmbench strand (2026-11-15) shows it is the
@@ -5857,13 +5224,13 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
             // the measured CPU was pure disturbance. The nohz round's
             // `rq_load() <= 1` slice guard already keeps the solo case
             // out of this path entirely.)
-            if (oncpu || claim != -1) && !mid_swout && !slot_backed && (*task).pid() != 0 {
+            if (oncpu || claim != -1) && !mid_swout && !slot_backed && task.pid() != 0 {
                 static ENQC_N: core::sync::atomic::AtomicU32 =
                     core::sync::atomic::AtomicU32::new(0);
                 if ENQC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-                    use crate::dfx::taskdump::putc_brief as putchar;
+                    use crate::debug::taskdump::putc_brief as putchar;
                     fn pdec2(mut v: u64) {
-                        use crate::dfx::taskdump::putc_brief as p;
+                        use crate::debug::taskdump::putc_brief as p;
                         let mut buf = [0u8; 20];
                         let mut n = 0;
                         if v == 0 {
@@ -5883,7 +5250,7 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
                     for &b in M {
                         putchar(b);
                     }
-                    pdec2((*task).pid() as u64);
+                    pdec2(task.pid() as u64);
                     const M2: &[u8] = b" oncpu=";
                     for &b in M2 {
                         putchar(b);
@@ -5898,14 +5265,14 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
                     for &b in M4 {
                         putchar(b);
                     }
-                    pdec2((*task).pick_state() as u64);
+                    pdec2(task.pick_state() as u64);
                     const M5: &[u8] = b" ticks=";
                     for &b in M5 {
                         putchar(b);
                     }
                     pdec2(
-                        (*task).utime_ticks.load(core::sync::atomic::Ordering::Relaxed)
-                            + (*task)
+                        task.utime_ticks.load(core::sync::atomic::Ordering::Relaxed)
+                            + crate::sched::edges::task_shared(task)
                                 .stime_ticks
                                 .load(core::sync::atomic::Ordering::Relaxed),
                     );
@@ -5913,7 +5280,7 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
                     for &b in M6 {
                         putchar(b);
                     }
-                    pdec2((*task).state().bits() as u64);
+                    pdec2(task.state().bits() as u64);
                     putchar(b'\n');
                 }
             }
@@ -5921,19 +5288,17 @@ unsafe fn enqueue_task_locked(grq: &mut GlobalRunQueue, task: *mut Task) -> bool
         // Wakewatch ring (118th): the LINK edge — pairs with W so the dump
         // distinguishes "wake verdict ok but never linked" from
         // "linked then unlinked before running".
-        ww_record(task, WW_EV_LINK);
         // Wakewatch forensics: stamp every successful link (wake, fork,
         // heal re-insert) so the pick side can measure wake→run latency.
-        crate::sched::wakewatch::note_wake(task);
         // 63rd: persistent per-task history (strand-wall hunt).
         if sched_hist_armed() {
-            sched_hist_link(task);
+            sched_hist_link(task_ptr);
         }
         // Per-task schedstat (T7): open the wait window — the pick edge
         // in __schedule closes it into schedstat_wait_ns. GRQ is held
         // here and there, so the stamp needs no lock of its own.
-        if crate::sched::stats::enabled() && (*task).pid() != 0 {
-            (*task)
+        if crate::sched::stats::enabled() && task.pid() != 0 {
+            crate::sched::edges::task_shared(task)
                 .schedstat_wait_start
                 .store(crate::sched::fair::sched_clock(), core::sync::atomic::Ordering::Relaxed);
         }
@@ -5967,9 +5332,7 @@ pub fn enqueue_task(task: &'static mut Task) -> bool {
     // Lock GRQ and enqueue
     let mut grq_guard = grq().lock_irqsave_site(grq_site(GRQ_CALLER_ENQUEUE, GRQ_STEP_TRY));
     // SAFETY: GRQ lock is held via grq_guard; enqueue_task_locked expects the lock to be held.
-    let inserted = unsafe {
-        enqueue_task_locked(&mut *grq_guard, task_ptr)
-    };
+    let inserted = enqueue_task_locked(&mut *grq_guard, crate::sched::edges::task_mut(task_ptr));
 
     // Check for cross-CPU preemption (RT/DL direct; CFS via wakeup granularity)
     if inserted {
@@ -6035,21 +5398,21 @@ pub fn steer_task_cpu(task: *mut Task, target: i32) {
     // SAFETY: task is non-null and validated by the caller; holding the
     // GRQ lock excludes concurrent picks, so on_cpu==false here means no
     // CPU owns the task in the mark_picked_on_cpu → __switch_to window.
-    unsafe {
-        if !(*task).on_cpu() {
+    {
+        if !crate::sched::edges::task_shared(task).on_cpu() {
             // The sched:sched_migrate_task tracepoint — the reference
             // records it in set_task_cpu, just before the stamp moves.
             // Marshals only behind armed().
             if crate::trace::EVENT_SCHED_MIGRATE_TASK.armed() {
                 crate::trace::trace_sched_migrate_task(
-                    &*(*task).comm(),
-                    (*task).pid() as u32,
-                    (*task).prio(),
-                    (*task).ti_cpu(),
+                    &*crate::sched::edges::task_shared(task).comm(),
+                    crate::sched::edges::task_shared(task).pid() as u32,
+                    crate::sched::edges::task_shared(task).prio(),
+                    crate::sched::edges::task_shared(task).ti_cpu(),
                     target,
                 );
             }
-            (*task).set_ti_cpu(target);
+            crate::sched::edges::task_shared(task).set_ti_cpu(target);
         }
     }
 }
@@ -6073,363 +5436,14 @@ pub fn steer_task_cpu(task: *mut Task, target: i32) {
 ///     set_state(RUNNING)).
 /// Returns true if the task was transitioned and enqueued.
 pub fn wake_up_enqueue(task: *mut Task) -> bool {
-    wake_up_enqueue_opt(task, None)
+    wake_up_enqueue_opt(task, None).0
 }
 
-/// Wakewatch ring (rux:schedtrace (retired dfx=schedtrace)): the last WW_RING scheduler
-/// lifecycle events system-wide, each stamped with jiffies. The
-/// binder-stall WAKE-RUN-LEAK census prints a victim's tail of the
-/// ring, so a "kick claimed success yet the task never ran" capture
-/// names WHICH stage (wake-ok / link / unlink-pick / unlink-sched /
-/// unlink-deq / pick-publish / affirm) last touched the task and WHEN —
-/// the offline answer to "who unlinked a never-running task". Silent
-/// (one index swap + two relaxed stores) unless schedtrace is armed;
-/// every event is recorded from GRQ-held context, so the ring's
-/// ordering is the lock's ordering.
-pub const WW_RING: usize = 1024;
-pub const WW_EV_WAKE_OK: u32 = 1;
-pub const WW_EV_LINK: u32 = 2;
-pub const WW_EV_UNLINK_PICK: u32 = 3;
-pub const WW_EV_UNLINK_SCHED: u32 = 4;
-pub const WW_EV_UNLINK_DEQ: u32 = 5;
-pub const WW_EV_UNLINK_POISON: u32 = 6;
-pub const WW_EV_PICK_PUB: u32 = 7;
-pub const WW_EV_WAKE_REFUSED: u32 = 8;
-pub const WW_EV_AFFIRM: u32 = 9;
-static WW_TASK: [core::sync::atomic::AtomicUsize; WW_RING] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; WW_RING];
-static WW_DATA: [core::sync::atomic::AtomicU64; WW_RING] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; WW_RING];
-/// Caller attribution per ring slot (118th unlink-without-run hunt): the
-/// SOURCE LINE of the event site, captured via #[track_caller] on
-/// `ww_record` (the debug build outlines it, so an asm ra capture lands
-/// inside ww_record itself — Location::caller() is exact regardless of
-/// inlining). All event sites live in sched.rs except WW_EV_AFFIRM
-/// (task.rs); the dump token reads `P@12j:L2990` = "unlinked at pick 12
-/// jiffies ago at sched.rs:2990".
-static WW_RA: [core::sync::atomic::AtomicUsize; WW_RING] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; WW_RING];
-static WW_IX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// 118th: PER-WATCHED-TASK mini-rings. The global 1024-slot ring rolls in
-/// SECONDS once 64 tasks are watched (timer-class watchers emit
-/// wake/park/pick/affirm pairs at jiffy rates), so a victim's stranding
-/// event is overwritten before the next binder census reads it — the
-/// boot-3 capture showed only single-jiffy probe bursts (many victims × 5
-/// events in one instant) and never the quiet stranding unlinks. Each
-/// watch slot now carries its own 8-event tail: written under the same
-/// GRQ hold as the global ring, immune to other tasks' churn.
-const WW_TAIL: usize = 8;
-static WW_TAIL_IX: [core::sync::atomic::AtomicUsize; 64] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; 64];
-static WW_TAIL_DATA: [core::sync::atomic::AtomicU64; 64 * WW_TAIL] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 64 * WW_TAIL];
-static WW_TAIL_LINE: [core::sync::atomic::AtomicUsize; 64 * WW_TAIL] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; 64 * WW_TAIL];
-/// Census-populated watch list: once the binder-stall scan flags a
-/// WAKE-RUN-LEAK victim, its Task pointer lands here and ww_record
-/// retains its events — otherwise the system's timer churn (VSync
-/// 10 ms wait/wake pairs alone) rolls a 1024-entry global ring in
-/// seconds and the victim's unlink event is gone before the next
-/// census reads it.
-pub static WW_WATCH: [core::sync::atomic::AtomicUsize; 64] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; 64];
-
-/// Census side: add a victim to the watch list (idempotent).
-pub fn ww_watch_add(task: *mut Task) {    if task.is_null() {
-        return;
-    }
-    let t = task as usize;
-    for w in WW_WATCH.iter() {
-        let cur = w.load(core::sync::atomic::Ordering::Relaxed);
-        if cur == t {
-            return;
-        }
-        if cur == 0
-            && w.compare_exchange(
-                0,
-                t,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            return;
-        }
-    }
-}
-
-/// 119th conviction: raw fill count of watch slot `ix`'s per-task mini-ring
-/// (the monotonic event counter, saturating at u64 — the dump prints it so
-/// "watched but zero events" is provable). 0 = the slot recorded nothing.
-pub fn ww_tail_fill(ix: usize) -> u64 {
-    if ix >= WW_TAIL_IX.len() {
-        return 0;
-    }
-    WW_TAIL_IX[ix].load(core::sync::atomic::Ordering::Relaxed) as u64
-}
-
-/// Capture the calling event site's source line (wakewatch caller
-/// attribution, 118th unlink-without-run hunt) — thin wrapper so each
-/// event token in the dump names its exact origin line.
-#[inline]
-#[track_caller]
-pub fn ww_record(task: *mut Task, code: u32) {
-    if !crate::trace::EVENT_SCHEDTRACE.armed() {
-        return;
-    }
-    // Watch-list filter: a 64-way cached-atomic scan per event is
-    // nothing next to the GRQ the caller already holds.
-    let t = task as usize;
-    let mut watch_ix: Option<usize> = None;
-    for (i, w) in WW_WATCH.iter().enumerate() {
-        let cur = w.load(core::sync::atomic::Ordering::Relaxed);
-        if cur == t {
-            watch_ix = Some(i);
-            break;
-        }
-    }
-    let watch_ix = match watch_ix {
-        Some(i) => i,
-        None => return,
-    };
-    let loc = core::panic::Location::caller();
-    let j = crate::drivers::timer::get_jiffies();
-    // Global ring (context; rolls fast under churn).
-    let ix = WW_IX.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % WW_RING;
-    WW_TASK[ix].store(t, core::sync::atomic::Ordering::Relaxed);
-    WW_DATA[ix].store(
-        ((code as u64) << 56) | (j & 0x00FF_FFFF_FFFF_FFFF),
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    WW_RA[ix].store(loc.line() as usize, core::sync::atomic::Ordering::Relaxed);
-    // Per-task mini-ring (the capture that survives churn): the recording
-    // context holds the GRQ, and each task's tail index advances only from
-    // its own events, so the 8 newest events for THIS task are always
-    // complete regardless of other watchers' volume.
-    let tix = WW_TAIL_IX[watch_ix].fetch_add(1, core::sync::atomic::Ordering::Relaxed) % WW_TAIL;
-    WW_TAIL_DATA[watch_ix * WW_TAIL + tix].store(
-        ((code as u64) << 56) | (j & 0x00FF_FFFF_FFFF_FFFF),
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    WW_TAIL_LINE[watch_ix * WW_TAIL + tix].store(loc.line() as usize, core::sync::atomic::Ordering::Relaxed);
-    // 118th pipeline bisect: a watched task's WAKE_OK must be observable
-    // in the serial stream (rate-limited) — if the re-kicks of stranded
-    // victims never produce a WWTICK line, the funnel's W record never
-    // ran for them and their kicks' true-return came from a different
-    // leg. Direct console (GRQ held).
-    if code == WW_EV_WAKE_OK {
-        static WWT_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        if WWT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-            use crate::dfx::taskdump::putc_brief as putchar;
-            const M: &[u8] = b"\nWWTICK pid=";
-            for &b in M {
-                putchar(b);
-            }
-            let v = unsafe { (*task).pid() } as u64;
-            let mut sh = 64;
-            while sh > 0 {
-                sh -= 4;
-                let nb = ((v >> sh) & 0xF) as u8;
-                putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-            }
-            const M2: &[u8] = b" jif=";
-            for &b in M2 {
-                putchar(b);
-            }
-            let mut v = j;
-            let mut buf = [0u8; 20];
-            let mut n = 0;
-            while v > 0 {
-                buf[n] = b'0' + (v % 10) as u8;
-                v /= 10;
-                n += 1;
-            }
-            if n == 0 {
-                putchar(b'0');
-            }
-            while n > 0 {
-                n -= 1;
-                putchar(buf[n]);
-            }
-            putchar(b'\n');
-        }
-    }
-}
-
-/// Append `task`'s last few ring events (oldest first) to `out` as one
-/// line of `code@jiffies-ago` tokens. Codes: W=wake_ok L=link
-/// P=unlink_pick S=unlink_sched D=unlink_deq X=unlink_poison
-/// K=pick_publish R=wake_refused A=affirm. Reader-side only; called
-/// from the binder-stall census (no GRQ held — the ring is atomics).
-pub fn ww_append_dump<W: core::fmt::Write>(out: &mut W, task: *mut Task, now: u64) {
-    if !crate::trace::EVENT_SCHEDTRACE.armed() {
-        return;
-    }
-    const TAGS: [(u32, char); 9] = [
-        (WW_EV_WAKE_OK, 'W'),
-        (WW_EV_LINK, 'L'),
-        (WW_EV_UNLINK_PICK, 'P'),
-        (WW_EV_UNLINK_SCHED, 'S'),
-        (WW_EV_UNLINK_DEQ, 'D'),
-        (WW_EV_UNLINK_POISON, 'X'),
-        (WW_EV_PICK_PUB, 'K'),
-        (WW_EV_WAKE_REFUSED, 'R'),
-        (WW_EV_AFFIRM, 'A'),
-    ];
-    // 118th: read the PER-TASK mini-ring (survives global churn — see
-    // WW_TAIL_DATA). Fall back to the global ring walk when the task is
-    // not in the watch list (should not happen: census adds before dump).
-    let t = task as usize;
-    let mut watch_ix: Option<usize> = None;
-    for (i, w) in WW_WATCH.iter().enumerate() {
-        if w.load(core::sync::atomic::Ordering::Relaxed) == t {
-            watch_ix = Some(i);
-            break;
-        }
-    }
-    if let Some(wi) = watch_ix {
-        let n0 = WW_TAIL_IX[wi].load(core::sync::atomic::Ordering::Relaxed);
-        let filled = WW_TAIL.min(n0);
-        let _ = write!(out, "binder-stall:  ww=[");
-        let mut printed = 0usize;
-        for k in 0..filled {
-            // oldest-first: the mini-ring wraps mod 8; slot order for the
-            // `filled` valid entries is (n0 - filled + k) % 8.
-            let slot = (n0.wrapping_sub(filled) + k) % WW_TAIL;
-            let d = WW_TAIL_DATA[wi * WW_TAIL + slot].load(core::sync::atomic::Ordering::Relaxed);
-            let line = WW_TAIL_LINE[wi * WW_TAIL + slot].load(core::sync::atomic::Ordering::Relaxed);
-            let code = (d >> 56) as u32;
-            let jif = d & 0x00FF_FFFF_FFFF_FFFF;
-            let tag = TAGS
-                .iter()
-                .find(|(c, _)| *c == code)
-                .map(|(_, t)| *t)
-                .unwrap_or('?');
-            if printed != 0 {
-                let _ = write!(out, " ");
-            }
-            let _ = write!(out, "{}@{}j:L{}", tag, now.saturating_sub(jif), line);
-            printed += 1;
-        }
-        let _ = writeln!(out, "]");
-        return;
-    }
-    // Global-ring fallback (task not on the watch list).
-    let ix0 = WW_IX.load(core::sync::atomic::Ordering::Relaxed);
-    // Collect the NEWEST events for this task by walking the ring back.
-    let mut events: [(char, u64, usize); 8] = [('-', 0, 0); 8];
-    let mut n = 0usize;
-    for k in 0..WW_RING.min(ix0) {
-        let slot = (ix0.wrapping_sub(1 + k)) % WW_RING;
-        if WW_TASK[slot].load(core::sync::atomic::Ordering::Relaxed) != task as usize {
-            continue;
-        }
-        let d = WW_DATA[slot].load(core::sync::atomic::Ordering::Relaxed);
-        let code = (d >> 56) as u32;
-        let jif = d & 0x00FF_FFFF_FFFF_FFFF;
-        let ra = WW_RA[slot].load(core::sync::atomic::Ordering::Relaxed);
-        let tag = TAGS
-            .iter()
-            .find(|(c, _)| *c == code)
-            .map(|(_, t)| *t)
-            .unwrap_or('?');
-        events[n] = (tag, now.saturating_sub(jif), ra);
-        n += 1;
-        if n == 8 {
-            break;
-        }
-    }
-    // events[0..n) is newest-first; print oldest-first for readability.
-    // 118th: each token carries the event site's source line (WW_RA,
-    // via #[track_caller]) — `S@3j:L2990` reads "unlinked-by-schedule
-    // 3 jiffies ago at sched.rs:2990" (A tokens are task.rs lines).
-    let _ = write!(out, "binder-stall:  ww=[");
-    for i in (0..n).rev() {
-        let (t, ago, line) = events[i];
-        if i != n - 1 {
-            let _ = write!(out, " ");
-        }
-        let _ = write!(out, "{}@{}j:L{}", t, ago, line);
-    }
-    let _ = writeln!(out, "]");
-}
-
-/// r24 (kill10 wedge hunt): discriminator census for the W2
-/// WAKE-REFUSED-SLEEPING report — captured under the GRQ lock so the
-/// line tells "linked but starved" from "orphaned live pick mark" from
-/// "lying busy slot". Probe-lock discipline: this helper ONLY reads and
-/// formats; the caller prints after the guard is dropped.
-pub struct W2RefusalCensus {
-    pub linked: bool,
-    pub on_rq: bool,
-    pub busy_slot: i32,
-    pub idle_slot: i32,
-    pub exec_ns: u64,
-    pub jiffies: u64,
-    pub quantum_ms: u32,
-}
-
-impl core::fmt::Display for W2RefusalCensus {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "linked={} on_rq={} busy_slot={} idle_slot={} exec_ns={} jif={} q_ms={}",
-            self.linked,
-            self.on_rq,
-            self.busy_slot,
-            self.idle_slot,
-            self.exec_ns,
-            self.jiffies,
-            self.quantum_ms
-        )
-    }
-}
-
-/// Snapshot the refusing guard's view of `task` (used by task.rs's W2
-/// report). Takes the GRQ lock briefly, mirroring wake_up_enqueue_opt's
-/// own acquisition (same context, same IRQ discipline).
-pub fn w2_refusal_census(task: *mut Task) -> W2RefusalCensus {
-    let mut out = W2RefusalCensus {
-        linked: false,
-        on_rq: false,
-        busy_slot: -1,
-        idle_slot: -1,
-        exec_ns: 0,
-        jiffies: crate::drivers::timer::get_jiffies(),
-        quantum_ms: 0,
-    };
-    if task.is_null() {
-        return out;
-    }
-    let grq_guard = grq().lock_irqsave();
-    unsafe {
-        out.linked = match (*task).policy() {
-            SchedPolicy::Fifo | SchedPolicy::Rr => grq_guard.rt_rq.is_linked(task),
-            SchedPolicy::Deadline => grq_guard.dl_rq.is_linked(task),
-            SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-                grq_guard.cfs_rq.is_linked(task)
-            }
-        };
-        let se = (*task).sched_entity();
-        out.on_rq = se.on_rq.load(core::sync::atomic::Ordering::Acquire);
-        out.exec_ns = se
-            .sum_exec_runtime
-            .load(core::sync::atomic::Ordering::Acquire);
-        out.quantum_ms = (*task).get_time_slice();
-        let idle_mask = grq().idle_cpus.load(core::sync::atomic::Ordering::Acquire);
-        for c in 0..MAX_CPUS {
-            if cpu_state(c).current == task {
-                if idle_mask & (1u32 << c) != 0 {
-                    out.idle_slot = c as i32;
-                } else {
-                    out.busy_slot = c as i32;
-                }
-            }
-        }
-    }
-    out
-}
+// (w2_refusal_census / W2RefusalCensus deleted with the W2 census
+// 2026-12-04: a refused sleeping-target wake now panics inside
+// wake_up_enqueue_opt at the cause; there is no caller-side report to
+// feed.)
 
 /// INV-LOCK-5 load-bearing twin: wake while a futex bucket lock is
 /// held (futex_wake's R12-2 section). The proof is required by
@@ -6440,19 +5454,22 @@ pub fn wake_up_enqueue_nested<'a>(
     task: *mut Task,
     proof: &crate::sync::lockkey::NestProof<'a, crate::sync::lockkey::FutexBucketKey>,
 ) -> bool {
-    wake_up_enqueue_opt(task, Some(proof))
+    wake_up_enqueue_opt(task, Some(proof)).0
 }
 
 /// Shared body of the wake-up enqueue entry points. `nested` selects
 /// the proof-checked GRQ acquire (one predictable branch; the proof
 /// itself is zero-sized). Public for `Task::wake_up_impl`'s call sites
-/// (task.rs).
+/// (task.rs). Returns `(woken, verdict)`: `verdict` is what the locked
+/// re-read saw ([`WAKE_V_SLEEPING`] | [`WAKE_V_SLOT_BACKED`]).
 pub fn wake_up_enqueue_opt(
     task: *mut Task,
     nested: Option<&crate::sync::lockkey::NestProof<'_, crate::sync::lockkey::FutexBucketKey>>,
-) -> bool {
+) -> (bool, u64) {
+    // Nothing under the lock has said "sleeping" yet.
+    let mut verdict: u64 = 0;
     if task.is_null() {
-        return false;
+        return (false, verdict);
     }
     let mut grq_guard = match nested {
         Some(proof) => grq().lock_irqsave_nested_site(proof, grq_site(GRQ_CALLER_WAKE, GRQ_STEP_TRY)),
@@ -6462,8 +5479,34 @@ pub fn wake_up_enqueue_opt(
     // poison check plus an unlocked wakeable-state filter, or a pinned
     // pid-hash lookup); the GRQ lock is held across the state transition so
     // the re-check and the enqueue are one atomic step.
-    unsafe {
-        let st = (*task).state();
+    {
+        // INV-SCE-2: task is non-null and validated by the caller (see the
+        // comment above); the GRQ hold makes the re-check and the enqueue
+        // one atomic step. task_t keeps the raw `task` usable for the
+        // queue/ledger helpers on pointer currency.
+        let task_t = crate::sched::edges::task_shared(task);
+        let st = task_t.state();
+        let st_sleeping = st.is_sleeping() || st.contains(TaskState::STOPPED);
+        verdict = st_sleeping as u64;
+        if st_sleeping && task_t.on_cpu() {
+            // Under this hold no pick is in flight (a pick publishes the
+            // slot and the pick mark in one hold), so a sleeping target
+            // that carries on_cpu and is named by a slot is the frozen-
+            // switch shape. Record it HERE, under the lock: the caller
+            // must not re-derive it from unlocked reads (ubx156 — a
+            // shell finishing its own do_exit was read as "mid-pick"
+            // microseconds after the locked decision).
+            let mut backed = false;
+            for c in 0..MAX_CPUS {
+                if cpu_state(c).current == task {
+                    backed = true;
+                    break;
+                }
+            }
+            if backed {
+                verdict |= WAKE_V_SLOT_BACKED;
+            }
+        }
         // PID-0 tasks (per-CPU idles, the boot init's idle) are RUNNING by
         // design and are owned by their own cpu's idle loop — no wake path
         // ever legitimately targets one. The idle task of an OFFLINE cpu
@@ -6472,713 +5515,166 @@ pub fn wake_up_enqueue_opt(
         // onto the CFS timeline (unit-test capture:
         // "R46-RUNNING-PHANTOM healed pid=0x0 ... cpu=3" on a 2-cpu boot)
         // only for the pick-side PID-0 gates to drop it again. Refuse.
-        if (*task).pid() == 0 {
-            return false;
+        if crate::sched::edges::task_shared(task).pid() == 0 {
+            return (false, verdict);
+        }
+        // Reference try_to_wake_up discipline (the ttwu-exit race guard):
+        // the mid-exit window where the exiting task's state still reads
+        // RUNNING (the terminal-desched retry family) must never be
+        // healed-and-linked — its park state belongs to its own exit
+        // path, and its next pick would resume a Task whose kernel stack
+        // the deferred-free path may already have handed back — the K1
+        // container. Captured live (16-way monkey, serial-8): R46 healed
+        // pid=302 right after two ORPHAN-WATCH-LIVECLAIM sightings, the
+        // pick crossed into the CPU-1 idle stack region (heal record
+        // thread.sp 0x...fee0 vs death sp 0x...fdb0), PID 0 died at
+        // epc=0x68. The relink sweep already screens PF_EXITING; this
+        // closes the wake-path twin.
+        //
+        // SLEEPING exiting targets keep the normal wake path: the
+        // reference wakes PF_EXITING sleepers the same way (exit_aio's
+        // wait_for_completion, msleep inside do_exit) — a parked stack
+        // whose exit path is still driving it is not the K1 risk shape
+        // (that needs the task switched away). The blanket refusal
+        // wedged the init-exit powerdown cascade (round-17 hunt): PID 1
+        // runs the cascade inside do_exit, its ext4 sync's completion
+        // wakes AND the io-completion 10s deadline-timer wakes were all
+        // refused here, and the sync slept forever holding
+        // EXT4-BIGLOCK (waiter 302 stranded; every init-exit boot with
+        // dirty page cache hung at "reboot: syncing filesystems").
+        let exiting = crate::sched::edges::task_shared(task).ti_flags()
+            & crate::process::task::task_flags::TaskFlags::PF_EXITING.bits()
+            != 0;
+        if exiting && !(st.is_sleeping() || st.contains(TaskState::STOPPED)) {
+            return (false, verdict);
         }
         if !(st.is_sleeping() || st.contains(TaskState::STOPPED)) {
-            // RUNNING (woken elsewhere / never slept), ZOMBIE, or DEAD —
-            // the wake is stale or redundant; drop it. (Freed-page poison
-            // keeps bit0 set so it passes is_sleeping(); it is caught one
-            // step later by the pid poison check — and the dead-guard —
-            // inside enqueue_task_locked.)
-            //
-            // R46 (B-form phantom — the refused-wake mirror of R41): RUNNING
-            // is legitimate ONLY while the task is on a CPU (on_cpu, set at
-            // pick, cleared by __switch_to once the outgoing context is
-            // saved) or linked on a class queue. __schedule's discipline
-            // makes every context switch-out leave prev either
-            // (RUNNING ∧ linked) or (¬RUNNING ∧ unlinked), and every RUNNING
-            // write in the tree is paired with an insert or with
-            // on-CPU-ness — so RUNNING ∧ !on_cpu ∧ unlinked is NOT
-            // producible by any interleaving of the scheduler itself. It
-            // arrives from outside (a zero/write into the state word by the
-            // documented Task-struct smash families — note RUNNING == 0 —
-            // or a future regression), and because every upstream wake
-            // filter refuses a RUNNING target, nothing would ever schedule
-            // the task again: no queue holds it, no wake reaches it
-            // (round-46 capture: pid 335, state=RUNNING, on_rq=0, 4 CPUs
-            // wfi-idle, stack frozen in trap_exit -> asm_need_resched ->
-            // schedule -> __schedule -> context_switch). Verify ACTUAL
-            // linkage (never trust the flag), report, and fall through to
-            // the insert below, which links it; a co-existing stale
-            // on_rq=true is healed by the R41 branch this falls into, so
-            // both mirror phantoms now heal at the same point.
-            //
-            // R49 (on_cpu clear-protocol gap — the orphaned pick mark): a
-            // pick mark is OWNED by the PER_CPU slot it was booked into
-            // (__schedule writes current = next under this same GRQ lock,
-            // before releasing it), so under the lock "is on a CPU" is
-            // decidable by scanning the current slots — no CPU can be
-            // mid-pick while we hold the lock, and every completed pick
-            // has already published current == picked. A RUNNING task that
-            // is unlinked AND owned by no CPU's current slot carries an
-            // ORPHANED mark: the mark's CPU fast-path-returned or resolved
-            // prev from a diverged PER_CPU slot (the R49 steer TOCTOU
-            // cascade), so no __switch_to will ever run with it as prev
-            // and clear the mark — while the class picks (fair/rt/dl)
-            // REFUSE on_cpu-marked tasks and every wake route refused it
-            // (round-49 capture: pid 344/345/356, RUNNING, on_cpu=1,
-            // linked=0, on_rq=0, all CPUs wfi). The on_cpu read is
-            // therefore no longer part of the phantom predicate; the
-            // current-slot scan is authoritative. An orphaned mark must be
-            // cleared BEFORE the re-link below, or the freshly linked task
-            // remains unpickable (the pick skip treats a queued on_cpu
-            // task as "context not saved yet").
-            let linked = match (*task).policy() {
+            // Reference try_to_wake_up(): a target that is not sleeping
+            // in a matching state is not woken — ttwu_state_match()
+            // fails and the call returns 0. That covers ZOMBIE, DEAD
+            // and exiting tasks.
+            if st != TaskState::new(TaskState::RUNNING) || exiting {
+                return (false, verdict);
+            }
+            // RUNNING: the task is waiting for a pick (linked on its
+            // class queue) or executing on a CPU (that CPU's current
+            // slot names it from its pick until its next __schedule,
+            // both under this lock). A task that is neither is reached
+            // by no pick and by no wake. The reference kernel cannot
+            // produce the state; finding one is a BUG, not a relink.
+            let linked = match crate::sched::edges::task_shared(task).policy() {
                 SchedPolicy::Fifo | SchedPolicy::Rr => grq_guard.rt_rq.is_linked(task),
                 SchedPolicy::Deadline => grq_guard.dl_rq.is_linked(task),
                 SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
                     grq_guard.cfs_rq.is_linked(task)
                 }
             };
-            // R56c (slot-capture orphan): a slot that names this task while
-            // its CPU is IDLE-MARKED is lying. In-tree the combination is
-            // grq-lock-1st: checkpoint before the current-slot scan (the
-            // R56c lying-slot heal).
-            grq_site_mark_at(
-                crate::arch::cpu_id() as usize,
-                grq_site(GRQ_CALLER_WAKE, GRQ_STEP_CLASS_OP),
-            );
-            // unconstructible: a pick publishes current=next and clears its
-            // idle bit BEFORE releasing this lock, and mark_idle runs only
-            // from the idle loop with the slot naming the idle task
-            // (current.pid == 0), so no interleaving of the scheduler itself
-            // can leave a real task named in an idle-marked slot. Reaching
-            // this state means the pick that published the slot never
-            // reached its context switch (the orphaned-mark capture family).
-            // Heal the lying slots (rewrite them to the idle task — a wedged
-            // CPU resolving prev from its slot would otherwise re-queue and
-            // re-pick the orphan forever without ever running it) and treat
-            // the task as unowned. A BUSY slot that names the task keeps
-            // refusing the wake exactly as before: it is either genuinely
-            // running it or mid-switch-to-it, and the idle-loop harvester's
-            // time-confirmed steal (harvest_relink) owns that shape.
-            let mut curr_on = false;
+            let idle_mask = grq()
+                .idle_cpus
+                .load(core::sync::atomic::Ordering::Acquire);
+            let mut on_cpu = false;
             for c in 0..MAX_CPUS {
                 if cpu_state(c).current == task {
-                    let slot_idle = grq()
-                        .idle_cpus
-                        .load(core::sync::atomic::Ordering::Acquire)
-                        & (1u32 << c)
-                        != 0;
-                    if !slot_idle {
-                        curr_on = true;
-                    } else {
-                        let idle_task = cpu_state(c).idle;
-                        if !idle_task.is_null() && idle_task != task {
-                            cpu_state_mut(c).current = idle_task;
-                            slot_tag_write(c, SLOT_W_R56C, idle_task);
-                            // r11: the healed-away pick never reached its
-                            // switch — supersede its generation.
-                            pick_gen_supersede(c, idle_task);
-                        }
-                    }
+                    // A slot naming the task on an idle-marked CPU is
+                    // the same impossible state one step removed: a
+                    // pick publishes the slot and clears the idle bit
+                    // in one GRQ hold, and only the idle loop sets the
+                    // bit, with its slot naming the idle task.
+                    crate::bug_on!(idle_mask & (1u32 << c) != 0);
+                    on_cpu = true;
                 }
             }
-            // 119th (epoll-pwait conviction — WAKE side): the
-            // contradiction-keyed guard, NARROWED by measurement.
-            //
-            // MEASURED FACT (119th, boot 3/4/5 PARAM-INIT + PARAM-SENDER
-            // dumps): `pk == PICK_LIVE` is NOT a contradiction — it is the
-            // NORMAL value for every task that has ever run (the pick
-            // publishes LIVE at the switch-in affirm and nothing resets
-            // it on the way out; all 20+ sampled tasks — sleeping OS_IPC
-            // workers included — carry pk=1). A woken-but-not-yet-picked
-            // task therefore always shows {pk=1, on_cpu=0, claim=-1} and
-            // is still PICKABLE (ownership_pickable: !oncpu && claim==-1
-            // → true), so clearing that mark would be a wake-path state
-            // write on EVERY wake with no strand to remove — the r74a
-            // double-run recipe for nothing.
-            //
-            // The shape that IS a strand: a RUNNING task with a LIVE
-            // mark that NO run queue holds (linked == false) and no CPU
-            // owns (no slot names it, no SWITCHING_OUT mark, claim==-1,
-            // on_cpu==0). Such a task is on no timeline → no pick can
-            // ever take it → its wake is refused forever. Under this GRQ
-            // hold no pick can be in flight (a pick publishes the mark
-            // and the slot in ONE hold), so the combination cannot be a
-            // transient. Clear the stale mark so the pick-skip protocol
-            // cannot veto it, and let the insert below link it.
+            if linked || on_cpu {
+                return (false, verdict);
+            }
+            let tk = crate::sched::edges::task_shared(task);
+            let q = crate::sched::edges::task_ownership_qword(task);
+            r56_print_pid(b"BUG: RUNNING task on no queue and no CPU pid=", tk.pid(), b" comm=");
             {
-                let pk = (*task).pick_state();
-                let claim = (*task).running_on_cpu.load(core::sync::atomic::Ordering::Relaxed);
-                let mid_sw = task_is_mid_switch_out(task);
-                if !linked
-                    && pk == crate::process::task::PICK_LIVE
-                    && !curr_on
-                    && !mid_sw
-                    && claim == -1
-                    && !(*task).on_cpu()
-                {
-                    (*task).release_pick_ownership();
-                    (*task).ti_pick_state.store(
-                        crate::process::task::PICK_PICKED,
-                        core::sync::atomic::Ordering::Release,
-                    );
-                    // Rule 1 (grq-lock-1st): event ring, not the console.
-                    crate::sched::sched_ev::sched_ev(
-                        crate::sched::sched_ev::EV_R119_STALE_LIVE,
-                        (*task).pid(),
-                        0,
-                        0,
-                    );
+                let cb = tk.comm();
+                let cl = cb.iter().position(|&b| b == 0).unwrap_or(16).min(16);
+                for &b in &cb[..cl] {
+                    crate::debug::taskdump::putc_brief(b);
                 }
             }
-            // Not RUNNING-and-unowned: ZOMBIE/DEAD/TASK_NEW, already linked,
-            // or some (live) CPU's current — refuse exactly as before.
-            if st != TaskState::new(TaskState::RUNNING) || linked || curr_on {
-                // sc99: this refusal was silent, and the binder-stall
-                // WAKE-RUN-LEAK family shows tasks parked in exactly the
-                // refused shapes for minutes while REKICKs keep arriving —
-                // name the refusing guard so the next capture says which
-                // condition ate the wake (curr_on = a lying busy slot).
-                // PROBE-LOCK DISCIPLINE (the C-line ABAA conviction): this
-                // branch runs under the GRQ irqsave lock, and printk ->
-                // write_to_ring_buffer -> KMSG_READ_WQ.wake_up_all() ->
-                // wake_up_process -> wake_up_enqueue re-takes the GRQ: a
-                // same-CPU self-deadlock (IRQs off) whenever a kmsg reader
-                // is parked, a cross-CPU GRQ<->waitqueue ABAA otherwise.
-                // Capture every print field into locals here, drop the
-                // guard at the branch tail, then printk. Same line formats
-                // as before (the W3 census greps stay stable).
-                static W3_N: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                // Budget guard (brkseq repro, leg-20): a refusal of a
-                // RUNNING task that a non-idle slot legitimately names
-                // (a wake racing the task's own execution — the brkseq
-                // death window produced 4+ per SIGSEGV child) is the
-                // BENIGN form of curr_on; printed unconditionally it ate
-                // the whole 32-line budget in 8 deaths and blinded the
-                // census for the shapes it exists for. The pathological
-                // RUNNING+curr_on twin is exactly what the frozen-exec
-                // conviction below distinguishes, so defer this shape's
-                // plain refusal to the W3-FROZEN-EXEC-SLOT line and
-                // spend the budget on everything else (sleeping-state
-                // refusals, dead/zombie targets, linked-but-starved).
-                let w3_benign_running =
-                    st == TaskState::new(TaskState::RUNNING) && curr_on;
-                let mut w3_print_refused = false;
-                // Serial-cleanliness: the W3 refusal census joins the
-                // wwcensus family — ordinary boots stay clean.
-                if !w3_benign_running
-                    && crate::trace::EVENT_WWCENSUS.armed()
-                    && crate::drivers::timer::get_jiffies() > 300
-                {
-                    w3_print_refused =
-                        W3_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400;
-                }
-                let w3_pid = (*task).pid();
-                let w3_st_bits = st.bits();
-                let w3_on_cpu = (*task).on_cpu();
-                let w3_pk = (*task).pick_state();
-                let w3_cpu = (*task).ti_cpu();
-                // nanosleep-loss lane (hunt instrument, printed after the
-                // guard drop below): the linked-true refusal is the freeze's
-                // visible face — capture the ownership qword, the stored
-                // timeline key, on_rq, and the timeline's head rows so one
-                // boot adjudicates "node in tree but skipped" (vr position
-                // + wall) against "stale key, node unreachable" (the walk
-                // never lists the pid).
-                let w3_qword = unsafe {
-                    core::ptr::read_volatile(
-                        core::ptr::addr_of!((*task).ti_on_cpu) as *const u64,
-                    )
-                };
-                let w3_onrq = unsafe {
-                    (*task).sched_entity().on_rq.load(core::sync::atomic::Ordering::Relaxed)
-                };
-                let (w3_key_vr, w3_key_id) =
-                    match unsafe { (*task).sched_entity().timeline_key() } {
-                        Some(k) => (k.vruntime, k.task_id),
-                        None => (u64::MAX, u64::MAX),
-                    };
-                let w3_cfs_nr = grq_guard.cfs_rq.nr_running();
-                let mut w3_tree: [(u32, u64, bool, i32); 6] = [(0, 0, false, 0); 6];
-                let w3_tree_total =
-                    grq_guard.cfs_rq.timeline_head_diag(&mut w3_tree);
-                // nanosleep-loss lane: the victim's preempt_count and saved
-                // kernel context (switch-out retaddr + first stack words)
-                // — names the loop a spin-shaped freeze sits in.
-                let w3_pc = (*task).preempt_count();
-                #[cfg(feature = "x86_64")]
-                let (w3_ra, w3_sp, w3_w) = {
-                    let sp = (*task).thread.sp as *const u64;
-                    let mut ws = [0u64; 24];
-                    if sp as usize > 0x1000 {
-                        for k in 0..24 {
-                            ws[k] = core::ptr::read_volatile(sp.add(k));
-                        }
-                    }
-                    ((*task).thread.callee.ret_addr as u64, sp as u64, ws)
-                };
-                #[cfg(not(feature = "x86_64"))]
-                let (w3_ra, w3_sp, w3_w) = {
-                    let sp = (*task).thread.sp as *const u64;
-                    let mut ws = [0u64; 24];
-                    if sp as usize > 0x1000 {
-                        for k in 0..24 {
-                            ws[k] = core::ptr::read_volatile(sp.add(k));
-                        }
-                    }
-                    ((*task).thread.ra as u64, sp as u64, ws)
-                };
-                // Frozen-slot capture (filled by the W3S block below; read
-                // out after the guard drop).
-                let mut w3_fz_ready = false;
-                let mut w3_fz_naming = MAX_CPUS;
-                let mut w3_fz_exec: u64 = 0;
-                let mut w3_fz_djif: u64 = 0;
-                let mut w3_fz_retaddr: u64 = 0;
-                let mut w3_fz_sp: u64 = 0;
-                let mut w3_fz_w: [u64; 4] = [0; 4];
-                // sc184 (session R, lane 1 wake-loss): the perf-audit census
-                // splits the residual WAKE-RUN-LEAK family into "lying busy
-                // slots" (curr_on refusal) and "linked but starved". A lying
-                // busy slot is convicted by PROGRESS: a CPU genuinely
-                // executing the named task advances its sum_exec_runtime; a
-                // slot that keeps naming a task whose exec clock is FROZEN
-                // (and which stays RUNNING+unlinked across repeated kicks)
-                // is stale bookkeeping nobody will ever clear. Record
-                // (task, sum_exec_runtime, jiffies) per refusal and print
-                // the frozen-clock signature when it matures. The saved
-                // switch retaddr + first stack words discriminate the
-                // legitimate userspace-spinner shape offline.
-                if curr_on && !linked && st == TaskState::new(TaskState::RUNNING) {
-                    const W3S: usize = 8;
-                    static W3_TASK: [core::sync::atomic::AtomicUsize; W3S] =
-                        [const { core::sync::atomic::AtomicUsize::new(0) }; W3S];
-                    static W3_EXEC: [core::sync::atomic::AtomicU64; W3S] =
-                        [const { core::sync::atomic::AtomicU64::new(0) }; W3S];
-                    static W3_JIF: [core::sync::atomic::AtomicU64; W3S] =
-                        [const { core::sync::atomic::AtomicU64::new(0) }; W3S];
-                    let jif = crate::drivers::timer::get_jiffies();
-                    let exec = (*task)
-                        .sched_entity()
-                        .sum_exec_runtime
-                        .load(core::sync::atomic::Ordering::Relaxed);
-                    let key = task as usize;
-                    for s in 0..W3S {
-                        let prev = W3_TASK[s].load(core::sync::atomic::Ordering::Relaxed);
-                        if prev == key {
-                            let prev_exec =
-                                W3_EXEC[s].load(core::sync::atomic::Ordering::Relaxed);
-                            let prev_jif =
-                                W3_JIF[s].load(core::sync::atomic::Ordering::Relaxed);
-                            W3_EXEC[s].store(exec, core::sync::atomic::Ordering::Relaxed);
-                            W3_JIF[s].store(jif, core::sync::atomic::Ordering::Relaxed);
-                            if exec == prev_exec && jif > prev_jif + (crate::config::KERNEL_HZ as u64) * 2 {
-                                let mut naming = MAX_CPUS;
-                                for c in 0..MAX_CPUS {
-                                    if cpu_state(c).current == task {
-                                        naming = c;
-                                        break;
-                                    }
-                                }
-                                let sp = (*task).thread.sp;
-                                // Capture (task fields + stack words) while
-                                // the GRQ still pins the task; print after
-                                // the guard drop.
-                                w3_fz_naming = naming;
-                                w3_fz_exec = exec;
-                                w3_fz_djif = jif - prev_jif;
-                                #[cfg(feature = "x86_64")]
-                                {
-                                    w3_fz_retaddr =
-                                        (*task).thread.callee.ret_addr as u64;
-                                }
-                                #[cfg(not(feature = "x86_64"))]
-                                {
-                                    w3_fz_retaddr = (*task).thread.ra as u64;
-                                }
-                                w3_fz_sp = sp as u64;
-                                w3_fz_w[0] =
-                                    unsafe { core::ptr::read_volatile(sp as *const u64) };
-                                w3_fz_w[1] = unsafe {
-                                    core::ptr::read_volatile((sp as *const u64).add(1))
-                                };
-                                w3_fz_w[2] = unsafe {
-                                    core::ptr::read_volatile((sp as *const u64).add(2))
-                                };
-                                w3_fz_w[3] = unsafe {
-                                    core::ptr::read_volatile((sp as *const u64).add(3))
-                                };
-                                w3_fz_ready = true;
-                            }
-                            break;
-                        }
-                        if prev == 0
-                            && W3_TASK[s]
-                                .compare_exchange(
-                                    0,
-                                    key,
-                                    core::sync::atomic::Ordering::Relaxed,
-                                    core::sync::atomic::Ordering::Relaxed,
-                                )
-                                .is_ok()
-                        {
-                            W3_EXEC[s].store(exec, core::sync::atomic::Ordering::Relaxed);
-                            W3_JIF[s].store(jif, core::sync::atomic::Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                }
-                // Drop the GRQ BEFORE printk (PROBE-LOCK DISCIPLINE above):
-                // the refusal decision is complete and every field was
-                // captured under the lock, so release-then-print cannot
-                // change the outcome; the printk wake path may then take
-                // the GRQ freely.
-                drop(grq_guard);
-                if w3_print_refused {
-                    crate::pr_warn!(
-                        "W3-RUNWAKE-REFUSED pid={} state={:#x} linked={} curr_on={} on_cpu={} pk={} cpu={}",
-                        w3_pid,
-                        w3_st_bits,
-                        linked,
-                        curr_on,
-                        w3_on_cpu,
-                        w3_pk,
-                        w3_cpu
-                    );
-                    // nanosleep-loss lane: the same refusal with the
-                    // linkage/ownership anatomy (see the capture above).
-                    crate::pr_warn!(
-                        "W3-ANATOMY pid={} qword={:#x} on_rq={} key={:#x}/{} cfs_nr={} tree_total={} head={:?} stashovf={} skipall={}",
-                        w3_pid,
-                        w3_qword,
-                        w3_onrq,
-                        w3_key_vr,
-                        w3_key_id,
-                        w3_cfs_nr,
-                        w3_tree_total,
-                        w3_tree,
-                        crate::sched::fair::pick_giveups().0,
-                        crate::sched::fair::pick_giveups().1
-                    );
-                    crate::pr_warn!(
-                        "W3-CTX pid={} preempt={:#x} ra={:#x} sp={:#x} pt={:?} sw={:?}",
-                        w3_pid,
-                        w3_pc,
-                        w3_ra,
-                        w3_sp,
-                        pick_trace_peek(task),
-                        w3_w
-                    );
-                    {
-                        // user trap frame at stack_top-168: dump the frame
-                        // words (userspace rip/cs/rfl/rsp/ss live there)
-                        let mut uf = [0u64; 21];
-                        let okf = (*task).get_kernel_stack().map_or(false, |top| {
-                            let base = (top as usize).saturating_sub(168) as *const u64;
-                            // SAFETY: diagnostic read of the task's own
-                            // kernel-stack entry frame region.
-                            unsafe {
-                                for k in 0..21 {
-                                    uf[k] = core::ptr::read_volatile(base.add(k));
-                                }
-                            }
-                            true
-                        });
-                        crate::pr_warn!(
-                            "W3-USER pid={} frame_ok={} uf={:?}",
-                            w3_pid,
-                            okf,
-                            uf
-                        );
-                        let k = (*task).timed_sleep_kind.load(core::sync::atomic::Ordering::Relaxed);
-                        let d = (*task).timed_sleep_deadline.load(core::sync::atomic::Ordering::Relaxed);
-                        let n = crate::drivers::timer::read_time();
-                        crate::pr_warn!(
-                            "W3-TSL pid={} kind={} deadline={} now={} delta_ms={} dur_ms={} timer_id={} sigpend={:#x} sigmask={:#x}",
-                            w3_pid,
-                            k,
-                            d,
-                            n,
-                            d.saturating_sub(n) * 1000 / crate::config::TIMER_CLOCK_FREQ_HZ as u64,
-                            (*task).timed_sleep_dur_ms.load(core::sync::atomic::Ordering::Relaxed),
-                            (*task).timed_sleep_timer_id.load(core::sync::atomic::Ordering::Relaxed),
-                            (*task).pending.get_all(),
-                            (*task).sigmask,
-                        );
-                    }
-                    // nanosleep-loss lane: enroll the refusing pid in the
-                    // WW watch on first sight, and on every later refusal
-                    // dump its lifecycle ring (W/L/P/S/D/K/R/A tokens) —
-                    // the pick/abort livelock vs the wake/link loop vs the
-                    // silent park, told apart in one line.
-                    {
-                        static W3_WATCHED: [core::sync::atomic::AtomicU32; 8] =
-                            [const {
-                                core::sync::atomic::AtomicU32::new(0)
-                            }; 8];
-                        let mut enrolled = false;
-                        for s in W3_WATCHED.iter() {
-                            if s.load(core::sync::atomic::Ordering::Relaxed) == w3_pid {
-                                enrolled = true;
-                                break;
-                            }
-                        }
-                        if !enrolled {
-                            for s in W3_WATCHED.iter() {
-                                if s
-                                    .compare_exchange(
-                                        0,
-                                        w3_pid,
-                                        core::sync::atomic::Ordering::AcqRel,
-                                        core::sync::atomic::Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                                {
-                                    ww_watch_add(task);
-                                    break;
-                                }
-                            }
-                        } else {
-                            let mut buf = alloc::string::String::new();
-                            use core::fmt::Write;
-                            let _ = write!(
-                                &mut buf,
-                                "W3-WWDUMP pid={} ",
-                                w3_pid
-                            );
-                            ww_append_dump(
-                                &mut buf,
-                                task,
-                                crate::drivers::timer::get_jiffies(),
-                            );
-                            crate::pr_warn!("{}", buf);
-                        }
-                    }
-                }
-                if w3_fz_ready {
-                    crate::pr_warn!(
-                        "W3-FROZEN-EXEC-SLOT pid={} naming_cpu={} exec={:#x} frozen for {}jif pk={} on_cpu={} retaddr={:#x}",
-                        w3_pid,
-                        w3_fz_naming,
-                        w3_fz_exec,
-                        w3_fz_djif,
-                        w3_pk,
-                        w3_on_cpu,
-                        w3_fz_retaddr,
-                    );
-                    crate::pr_warn!(
-                        "W3-FROZEN-EXEC-STK pid={} sp={:#x} w={:#x} {:#x} {:#x} {:#x}",
-                        w3_pid,
-                        w3_fz_sp,
-                        w3_fz_w[0],
-                        w3_fz_w[1],
-                        w3_fz_w[2],
-                        w3_fz_w[3],
-                    );
-                    // timer-gap lane: name the naming cpu's LIVE position —
-                    // the frozen slot alone cannot distinguish "vCPU dead
-                    // mid-switch" from "vCPU alive elsewhere with a stale
-                    // name". One remote bt per boot, gated to SMP2+ boots
-                    // (the reporter would deadlock self-IPI'ing its own
-                    // cpu on a UP box).
-                    #[cfg(feature = "x86_64")]
-                    {
-                        static W3BT: core::sync::atomic::AtomicU32 =
-                            core::sync::atomic::AtomicU32::new(0);
-                        let me = crate::arch::cpu_id() as usize;
-                        // timer-gap: bt the naming cpu AND the sibling
-                        //(SMP2 diagnostic — the g2 wedge needs both sides;
-                        //rt2xdbg=1-gated: it fires remote IPIs).
-                        if crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1") {
-                            for tgt in [w3_fz_naming, w3_fz_naming ^ 1] {
-                                if tgt != me
-                                    && tgt < crate::config::MAX_CPUS
-                                    && W3BT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2
-                                {
-                                    let _ = crate::arch::ipi::remote_backtrace(
-                                        tgt,
-                                        "w3-frozen-exec",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                return false;
-            }
-            // R63: RUNNING ∧ unlinked ∧ owned by no current slot still has
-            // TWO producers. (a) A CPU is INSIDE context_switch with this
-            // task as prev right now (its current slot already shows next,
-            // but its callee-saved/fpu context is not saved until the
-            // switch publish). (b) A genuinely orphaned mark (the R49
-            // capture family). Only (b) may be cleared; for (a) the mark
-            // is the ONLY thing holding every class pick's skip, and the
-            // outgoing publish clears it itself once the context is fully
-            // saved. Either way we fall through to the enqueue below —
-            // linking the task is always safe (the pick skip sequences
-            // the actual resume); the difference is solely whether the
-            // mark survives until the publish.
-            let mid_switch_out = task_is_mid_switch_out(task);
-            if !mid_switch_out && (*task).on_cpu() {
-                // R74 (false-orphan double-run): the pick-state machine is
-                // AUTHORITATIVE while on_cpu is set — on_cpu/claim are
-                // published together at pick time (publish_pick_ownership)
-                // and released together by the switch-out, so {on_cpu=1,
-                // claim=X} means CPU X's pick is still in flight (or the
-                // task is LIVE on X). The slot scan above protects only the
-                // window where X's slot still names the task; once any
-                // heal/abort rewrote that slot, this branch was the last
-                // line of defense — and it cleared the mark anyway,
-                // producing linked+{on_cpu=0, claim=X}: the pick-side
-                // stale-claim reset then handed the LIVE task to a second
-                // CPU (r74a capture: R49-ONCPU-ORPHAN healed pid=344 with
-                // claim=0, STALE-CLAIM-RESET by_cpu=3, instant double-run
-                // KERNPANIC). Mirror harvest_relink's discipline: LIVE is
-                // executing somewhere — refuse; PICKED must be revoked so
-                // a starved-but-live picker aborts at its affirm CAS; only
-                // then may the orphaned mark be cleared.
-                let ps = (*task).pick_state();
-                if ps == crate::process::task::PICK_LIVE {
-                    // R80 (LIVE-phantom heal, the v1-r1 Xorg capture): we
-                    // are holding the GRQ with the task RUNNING ∧ unlinked ∧
-                    // owned by no slot (the curr_on scan above — lying idle
-                    // slots were already rewritten — and no SWITCHING_OUT
-                    // names it). A LIVE pick-state is published together
-                    // with the publisher's slot naming the task (fresh
-                    // PICKED + slot at pick; LIVE either by the switch-in
-                    // affirm or by the repick/forced-LIVE publish — all
-                    // under this lock, all with slot == task). A hart
-                    // executing the task keeps its slot naming it until its
-                    // next __schedule, and that __schedule either releases
-                    // the ownership qword (full switch-out) or leaves the
-                    // mid-switch-out mark. NONE of those legs can present
-                    // LIVE ∧ unlinked ∧ slotless ∧ !SWITCHING_OUT — the
-                    // state is impossible in-tree, and the v1-r1 capture
-                    // held it for 30 minutes with every picker, waker and
-                    // harvester refusing on the LIVE word alone. Time-confirm
-                    // through the orphan watch (fed by the harvester's
-                    // retries): a LIVE mark that persists >=50 jiffies in this shape
-                    // is stale, and clearing it un-strands the task. The
-                    // m25 double-run lesson is respected — the r74a capture
-                    // cleared a mark whose claimer's slot STILL advanced only
-                    // because the R49 heal ran without the pick-state
-                    // adjudication; here the slot scan, the SWITCHING_OUT
-                    // check and the time confirmation all run under one GRQ
-                    // hold, and a hart that is genuinely resuming the task
-                    // keeps its slot naming it for the whole affirm window.
-                    if !orphan_watch_confirm(
-                        task,
-                        (*task).pid(),
-                        crate::drivers::timer::get_jiffies(),
-                        50,
-                    ) {
-                        return false;
-                    }
-                    // (Threshold 50 jiffies = 500 ms, two orders above
-                    // every legitimate in-flight window. R81: conviction
-                    // is the frozen exec clock, so the threshold matures
-                    // at ANY observer cadence — the old [50,60]-jiffy
-                    // window could never open for 15-s-apart rekicks.)
-                    // Rule 1 (grq-lock-1st): event ring, not the console.
-                    crate::sched::sched_ev::sched_ev(
-                        crate::sched::sched_ev::EV_R80_LIVE_PHANTOM,
-                        (*task).pid(),
-                        0,
-                        0,
-                    );
-                    // Fall through to the release + insert below.
-                } else if ps == crate::process::task::PICK_PICKED
-                    && !(*task).revoke_pending_pick()
-                {
-                    // The picker affirmed LIVE under us (it is resuming
-                    // the task right now) — not healable.
-                    return false;
-                }
-                // Rule 1 (grq-lock-1st): event ring, not the console
-                // (a = the stale ownership qword being cleared).
-                crate::sched::sched_ev::sched_ev(
-                    crate::sched::sched_ev::EV_R49_ONCPU_ORPHAN,
-                    (*task).pid(),
-                    core::ptr::read_volatile(
-                        core::ptr::addr_of!((*task).ti_on_cpu) as *const u64,
-                    ),
-                    0,
-                );
-                // No CPU owns this mark (curr_on == false under the lock AND
-                // no in-flight switch names it): clearing it cannot break the
-                // NEW2 pick-skip protocol.
-                // R74: release the FULL ownership qword ({on_cpu=false,
-                // claim=-1}), not the byte alone — a byte-only clear leaves
-                // {false, foreign-claim}, the protocol-impossible linked
-                // state the pick-side stale-claim reset was invented for;
-                // with a live claimer that reset double-ran the task (r74a).
-                (*task).release_pick_ownership();
-            }
-            // Rule 1 (grq-lock-1st): the R46 heal record — event ring,
-            // not the console. a = the stale ownership qword, b = the
-            // parked kernel sp (the producer-hunt anchor; the historical
-            // in-line stack-words dump is gone with the print).
-            crate::sched::sched_ev::sched_ev(
-                crate::sched::sched_ev::EV_R46_RUNNING_PHANTOM,
-                (*task).pid(),
-                core::ptr::read_volatile(
-                    core::ptr::addr_of!((*task).ti_on_cpu) as *const u64,
-                ),
-                (*task).thread().sp as u64,
+            r56_print_pid(
+                b" qword=",
+                (q & 0xFFFF_FFFF) as u32,
+                b":",
             );
-            // Fall through: enqueue_task_locked links the task (its
-            // set_state(RUNNING) is a no-op re-write; nr_running pairs with
-            // the new linkage per R7-B5).
+            r56_print_pid(b"", (q >> 32) as u32, b" pk=");
+            r56_print_pid(b"", tk.pick_state(), b" mid_switch_out=");
+            r56_print_pid(b"", task_is_mid_switch_out(task) as u32, b"\n");
+            // Producer-hunt payload (all under this GRQ hold): the
+            // pick-to-switch handoff ledger verdict (an intact publish
+            // with no affirm/abort names a SWITCHLESS pick and its
+            // publishing cpu), the per-task pick phase, and the slot
+            // table with its writer tags and SWITCHING_OUT marks. The
+            // shape every publish/termination protocol here claims
+            // unrepresentable needs its creation interleaving on the
+            // report, not another bare impossible-state line.
+            for c in 0..MAX_CPUS {
+                let cur = cpu_state(c).current as usize;
+                let sw = SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire) as usize;
+                if cur == task as usize || sw == task as usize {
+                    r56_print_pid(b" cpu=", c as u32, b" names the task: slotw=");
+                    r56_print_pid(
+                        b"",
+                        SLOT_WRITER[c].load(core::sync::atomic::Ordering::Relaxed),
+                        b" swo=",
+                    );
+                    r56_print_pid(b"", (sw != 0) as u32, b"\n");
+                }
+            }
+            crate::bug!();
         }
-        // R39: propagate the insert result. A refused insert (only possible
-        // via a guard divergence for a sleeping/STOPPED target) leaves the
-        // task SLEEPING — honest and still wakeable — and now also REPORTED
-        // to the caller as a failed wake instead of a silent success that
-        // consumed the waker's one-shot token while linking nothing.
-        //
-        // R41 (A-form twin): "still wakeable" is only true if a LATER wake
-        // can succeed — but the refusing guard was the task's own stuck
-        // on_rq=true, which nothing else clears for an unlinked task, so
-        // without the heal below every future wake would also be refused
-        // (the sleeper wedges permanently while the waker's token was
-        // consumed). On refusal, verify actual linkage and heal the stale
-        // flag — the same defense requeue_prev_locked applies to prev.
+        // R39: propagate the insert result. A refused insert for a
+        // sleeping/STOPPED target is either the R42 window below, the
+        // CBS-throttle defer, or an invariant violation (panic).
         //
         // R42 (lost wakeup in the sleeper's link-drop window): a `true`
-        // from ensure_linked_locked means the task is LINKED — but this
-        // function's contract is "transitioned AND enqueued", and there is
+        // from ensure_linked_locked means the target is LINKED. There is
         // a fully legitimate, frequently raced producer of exactly this
         // refusal: the target is between its prepare_to_wait/set_state
         // (SLEEPING written under the WAITQUEUE/futex-bucket lock, NOT the
         // GRQ lock) and its own schedule() — still linked on its class
         // queue (the link is dropped only by its __schedule, under this
-        // same GRQ lock). The waker's one-shot token (wait-queue entry
-        // marked woken, futex waiter unlinked from the chain, semaphore/
-        // pipe token consumed) is spent BEFORE Task::wake_up returns, and
-        // wait-queue/futex wakers ignore the result — so leaving the state
-        // SLEEPING here lets the sleeper's __schedule dequeue it with no
-        // future wake available: a permanent SMP hang (the silent form-A
-        // residual in every gate since R39; the R41 tripwire never fires
-        // because the task is genuinely linked — this is NOT the stale
-        // flag the heal below targets). Flip the state, exactly as the
+        // same GRQ lock). Flip the state to RUNNING, exactly as the
         // pre-R39 unconditional set_state did for this window: the
         // sleeper's schedule() then sees prev_running, stays linked, and
         // its wait loop re-checks the condition the waker just made true
-        // (a spurious wake simply loops back to sleep). For the heal
-        // branch ensure_linked_locked's re-insert already set RUNNING;
-        // for the poison/dead refusal it returned false and we pass that
-        // through untouched.
+        // (a spurious wake simply loops back to sleep).
+        //
+        // REFERENCE VERDICT (no-heal audit 2026-12-04): this flip is
+        // ttwu_runnable() parity, not a self-heal. The reference's
+        // try_to_wake_up takes the __task_rq_lock, finds
+        // task_on_rq_queued(p) (the same race window — the sleeper wrote
+        // its state but has not dequeued yet), calls ttwu_do_wakeup()
+        // (WRITE_ONCE(p->__state, TASK_RUNNING)) and returns success
+        // WITHOUT enqueueing — wake_up_enqueue_opt's refused-insert +
+        // set-RUNNING arm is the same transition. Kept as-is.
+        //
+        // The stale-on_rq relink heal that used to sit in this position
+        // (R41) is gone: ensure_linked_locked panics on a stale flag
+        // since the no-heal conversion (enqueue/dequeue pairing bug —
+        // surface it, never relink through it).
         //
         // The sched:sched_waking tracepoint — the reference records it in
         // try_to_wake_up right after the state match passes, before the
         // enqueue attempt. This is the matching point in the funnel:
         // every target that still reaches the enqueue below (a genuinely
-        // sleeping/STOPPED task, or a healed phantom the R46 family just
-        // re-armed) is "about to be woken"; the refused stale shapes
-        // returned above, exactly like the reference's state-mismatch
-        // goto-out before the tracepoint. GRQ is held here; record()
+        // sleeping/STOPPED task) is "about to be woken"; the refused
+        // stale shapes returned above, exactly like the reference's
+        // state-mismatch goto-out before the tracepoint. GRQ is held
+        // here; record()
         // takes no locks (the sched_switch site relies on the same
         // contract under IRQs-off).
         if crate::trace::EVENT_SCHED_WAKING.armed() {
             crate::trace::trace_sched_waking(
-                (*task).comm(),
-                (*task).pid(),
-                (*task).prio(),
-                (*task).ti_cpu(),
+                crate::sched::edges::task_shared(task).comm(),
+                crate::sched::edges::task_shared(task).pid(),
+                crate::sched::edges::task_shared(task).prio(),
+                crate::sched::edges::task_shared(task).ti_cpu(),
             );
         }
         //
@@ -7212,292 +5708,65 @@ pub fn wake_up_enqueue_opt(
         // finally landed (woken=1) or was silently dropped there
         // (woken=0) — the bit that separates a refused-diagnostic wake
         // (concomitant) from a genuinely lost one.
-        let mut lp_observed = false;
-        {
-            let pc = (*task).preempt_count();
-            if pc != 0 {
-                let exiting = (*task).ti_flags()
-                    & crate::process::task::task_flags::TaskFlags::PF_EXITING
-                        .bits()
-                    != 0;
-                let mut mid_switch = task_is_mid_switch_out(task);
-                // Stale-marker confirmation (glib-mutex rewrite,
-                // 2026-11-14): a real context switch-out is microseconds
-                // and the marker is cleared on the same CPU right after
-                // the coroutine switch. A marker whose AGE (from
-                // SWITCHING_OUT_JIF, stamped at marker-set time under the
-                // GRQ) exceeds SWITCHING_OUT_STALE_JIF is a wedged
-                // leftover of an aborted/lost switch — no CPU is saving
-                // this context, the task is parked, and treating the
-                // marker as live would poison every future wake-heal of
-                // this task. Time-confirm by AGE, then ignore.
-                //
-                // The ORIGINAL form compared SIGHTING-to-SIGHTING
-                // distance per task (the WM table): a wake only sees the
-                // marker when it lands inside the microseconds-wide
-                // switch window, so for fast-cycling tasks (futex/yield
-                // workers — the garepro class) sightings are naturally
-                // hundreds of jiffies apart and every FRESH marker was
-                // declared stale. That disabled the mid-switch guard
-                // exactly for the tasks that park/wake hardest, letting
-                // the heal zero a task's LIVE in-flight guard count
-                // (captured: garepro26 +252.1 s, pid=328, WAKE-HEAL
-                // zeroing the GRQ guard booked at sched.rs:2994 on cpu5,
-                // then the guard's own release underflowing 5 ms later).
-                if mid_switch {
-                    let jif = crate::drivers::timer::get_jiffies();
-                    let mut stale = false;
-                    for c in 0..MAX_CPUS {
-                        if SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire)
-                            == task as u64
-                        {
-                            let set_jif =
-                                SWITCHING_OUT_JIF[c].load(core::sync::atomic::Ordering::Acquire);
-                            if jif.wrapping_sub(set_jif) >= SWITCHING_OUT_STALE_JIF {
-                                stale = true;
-                            }
-                            break;
-                        }
-                    }
-                    if stale {
-                        mid_switch = false;
-                    }
-                }
-                let mut curr_on = false;
-                if !mid_switch {
-                    for c in 0..MAX_CPUS {
-                        if cpu_state(c).current == task {
-                            curr_on = true;
-                            break;
-                        }
-                    }
-                }
-                if !exiting && !mid_switch && !curr_on {
-                    (*task).ti_preempt_count_zero();
-                    static WH_N: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0);
-                    if WH_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 300 {
-                        // R34 discipline: GRQ is held — direct console,
-                        // no printk/UART lock under GRQ.
-                        use crate::dfx::taskdump::putc_brief as putchar;
-                        fn ph(v: u64) {
-                            use crate::dfx::taskdump::putc_brief as putchar;
-                            for sh in (0..16).rev() {
-                                let n = ((v >> (sh * 4)) & 0xF) as u8;
-                                putchar(if n < 10 {
-                                    b'0' + n
-                                } else {
-                                    b'a' + n - 10
-                                });
-                            }
-                        }
-                        const M: &[u8] = b"\nWAKE-HEAL pid=";
-                        for &b in M {
-                            putchar(b);
-                        }
-                        ph((*task).pid() as u64);
-                        const M2: &[u8] = b" was=";
-                        for &b in M2 {
-                            putchar(b);
-                        }
-                        ph(pc as u32 as u64);
-                        putchar(b'\n');
-                        // preempt-hunt (2026-11-01): name the acquire
-                        // site whose 1->0 release never ran — the
-                        // outermost-acquire tap. This is the producer's
-                        // home site, printed at the moment the phantom
-                        // count is adjudicated (still the direct-console
-                        // discipline: GRQ held).
-                        crate::dfx::leakorigin::report_outermost(
-                            b"WAKE-HEAL-ORIGIN",
-                            task,
-                        );
-                        // wake-fastrepro (leak hunt): the ORIGIN tap is
-                        // collision-churned on OH boots (2048 slots vs
-                        // thousands of tasks — both control boots printed
-                        // WAKE-HEAL with zero ORIGIN lines). The victim's
-                        // own last_calls syscall ring (rux:sysforensic (retired dfx=sysforensic),
-                        // 96 deep, per-task) survives churn by
-                        // construction: dump its tail here so the pc=1
-                        // face names the syscall path it rides in.
-                        {
-                            use crate::dfx::taskdump::putc_brief as putchar2;
-                            fn pd2(mut v: u64) {
-                                use crate::dfx::taskdump::putc_brief as p;
-                                let mut buf = [0u8; 12];
-                                let mut n = 0;
-                                if v == 0 {
-                                    p(b'0');
-                                    return;
-                                }
-                                while v > 0 && n < buf.len() {
-                                    buf[n] = b'0' + (v % 10) as u8;
-                                    v /= 10;
-                                    n += 1;
-                                }
-                                for i in (0..n).rev() {
-                                    p(buf[i]);
-                                }
-                            }
-                            const M: &[u8] = b"\nWAKE-HEAL-CALLS pid=";
-                            for &b in M {
-                                putchar2(b);
-                            }
-                            pd2((*task).pid() as u64);
-                            const M2: &[u8] = b" last12=";
-                            for &b in M2 {
-                                putchar2(b);
-                            }
-                            let cur = (*task)
-                                .last_calls_cur
-                                .load(core::sync::atomic::Ordering::Relaxed);
-                            for k in 0..12usize {
-                                let idx = (cur + crate::process::task::LAST_CALLS_LEN
-                                    - 1
-                                    - k)
-                                    % crate::process::task::LAST_CALLS_LEN;
-                                let nr = (*task).last_calls[idx]
-                                    .load(core::sync::atomic::Ordering::Relaxed);
-                                if k > 0 {
-                                    putchar2(b',');
-                                }
-                                pd2(nr as u64);
-                            }
-                            putchar2(b'\n');
-                        }
-                    }
-                } else {
-                    // Skip-reason census (budgeted): names which guard
-                    // ate the heal — without this the zero-fire state is
-                    // indistinguishable between "never reached" and
-                    // "predicate always skips" (the lb17 capture: 21
-                    // PARKED-LEAK, 0 WAKE-HEAL). 110th: rides rux:schb (retired dfx=schb) —
-                    // ~56 direct-console lines rode the pre-launcher
-                    // window of every perf boot.
-                    static WHS_N: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0);
-                    if WHS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60
-                        && crate::trace::EVENT_SCHB.armed()
-                    {
-                        use crate::dfx::taskdump::putc_brief as putchar;
-                        fn pdec(mut v: u64) {
-                            use crate::dfx::taskdump::putc_brief as putchar;
-                            let mut buf = [0u8; 20];
-                            let mut n = 0;
-                            if v == 0 {
-                                putchar(b'0');
-                                return;
-                            }
-                            while v > 0 {
-                                buf[n] = b'0' + (v % 10) as u8;
-                                v /= 10;
-                                n += 1;
-                            }
-                            while n > 0 {
-                                n -= 1;
-                                putchar(buf[n]);
-                            }
-                        }
-                        const M: &[u8] = b"\nWAKE-HEAL-SKIP pid=";
-                        for &b in M {
-                            putchar(b);
-                        }
-                        pdec((*task).pid() as u64);
-                        const R1: &[u8] = b" why=";
-                        for &b in R1 {
-                            putchar(b);
-                        }
-                        if exiting {
-                            putchar(b'e');
-                        }
-                        if mid_switch {
-                            putchar(b's');
-                        }
-                        if curr_on {
-                            putchar(b'c');
-                        }
-                        putchar(b'\n');
-                        // r10 (lmbench lat_udp/bw_tcp strand handoff): the
-                        // why=c refusal is exactly the shape the heal's
-                        // origin report exists for — a task still carrying
-                        // a nonzero count whose release never ran — but
-                        // the heal branch above (which prints ORIGIN) is
-                        // SKIPPED for curr_on victims, so the producer was
-                        // invisible precisely on the permanent-strand
-                        // family. Report the outermost acquire site here
-                        // too (rux:leakhunt (retired dfx=leakhunt)-gated, own 200-line budget,
-                        // still direct-console: GRQ held).
-                        if curr_on {
-                            crate::dfx::leakorigin::report_outermost(
-                                b"WAKE-SKIP-ORIGIN",
-                                task,
-                            );
-                        }
-                        // Lost-park census tail (rux:lostpark (retired dfx=lostpark)): when the
-                        // refusal is curr_on, name the lying slot's CPU +
-                        // writer tag and the victim's full ownership word —
-                        // the wedged-park signature (a satisfiable sleeper
-                        // no wake can reach). r10: the rq_load()==0 gate is
-                        // dropped — the lmbench lat_udp/bw_tcp strand keeps
-                        // its peer looping (rq_load>0) while the UDP server
-                        // is refused forever, so the empty-queue-only form
-                        // never fired on exactly the family it hunts.
-                        if curr_on
-                            && crate::trace::EVENT_LOSTPARK.armed()
-                        {
-                            // Rule 1 (grq-lock-1st): the lying-slot census
-                            // tail — event ring, not the console. a packs
-                            // (naming_cpu << 32) | slot_writer_tag, b is the
-                            // victim's ownership qword; the drain prints it.
-                            lp_observed = true;
-                            let mut a: u64 = 0xffff_ffff;
-                            for c in 0..MAX_CPUS {
-                                if cpu_state(c).current == task {
-                                    a = ((c as u64) << 32)
-                                        | SLOT_WRITER[c]
-                                            .load(core::sync::atomic::Ordering::Relaxed)
-                                            as u64;
-                                    break;
-                                }
-                            }
-                            crate::sched::sched_ev::sched_ev(
-                                crate::sched::sched_ev::EV_LP_WAKE_SKIP_EMPTY,
-                                (*task).pid(),
-                                a,
-                                core::ptr::read_volatile(
-                                    core::ptr::addr_of!((*task).ti_on_cpu) as *const u64,
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        // The result feeds the sched:sched_wakeup tracepoint below, so
-        // route the two true-arms through one binding first (the else
-        // arm keeps its inline refusal print).
-        let woken = if enqueue_task_locked(&mut *grq_guard, task) {
-            pick_trace(task, 11);
+        // route the two true-arms through one binding first; the third
+        // arm is either the CBS-throttle defer (delivered-by-timer) or
+        // an invariant violation (panic).
+        let woken = if enqueue_task_locked(&mut *grq_guard, crate::sched::edges::task_mut(task)) {
             true
-        } else if ensure_linked_locked(&mut *grq_guard, task) {
-            (*task).set_state(TaskState::new(TaskState::RUNNING));
-            pick_trace(task, 11);
+        } else if ensure_linked_locked(&mut *grq_guard, crate::sched::edges::task_mut(task)) {
+            crate::sched::edges::task_shared(task).set_state(TaskState::new(TaskState::RUNNING));
             true
         } else {
-            // W2 twin: both the insert and the heal refused (sc78: the
-            // reply-delivery lost-wake hunt). Rule 1 (grq-lock-1st): the
-            // event ring carries it; the tick drain prints it.
-            crate::sched::sched_ev::sched_ev(
-                crate::sched::sched_ev::EV_W2_ENQ_HEAL_REFUSED,
-                (*task).pid(),
-                0,
-                0,
-            );
-            false
+            // NO-HEAL (2026-12-04): the insert was refused and the task
+            // is on no class queue. Two sub-cases:
+            //
+            // (1) A CBS-throttled DL target inside its throttle window:
+            // legitimately unlinked until its budget window expires; the
+            // replenish timer (armed, idempotent, re-checked by both
+            // refusing arms above) is the DESIGNED wake that re-links
+            // it. The reference reports this wake as DELIVERED (ttwu
+            // transitions the state via ttwu_do_wakeup after
+            // enqueue_task_dl's throttled early-return and returns
+            // success; the bandwidth timer owns the re-link). Rux keeps
+            // the state SLEEPING here — flipping to RUNNING would break
+            // the timer's own re-link wake (a RUNNING∧unlinked target
+            // is the R46 phantom) — but the wake ownership has
+            // transferred to the timer, so the funnel reports delivered.
+            //
+            // (2) Anything else: an invariant violation. Every guard
+            // that can refuse a sleeping/STOPPED target has already
+            // been screened under this same GRQ hold (poison and dead
+            // by the R15-6/R33 guards, the double-insert window by the
+            // R42 arm above, the stale on_rq flag by
+            // ensure_linked_locked's own panic). A refusal with none of
+            // those causes is a guard-divergence bug. The old code
+            // recorded EV_W2_ENQ_HEAL_REFUSED and returned false — the
+            // waker's one-shot token consumed while nothing was woken
+            // (the sc78 reply-delivery wedge shape). Panic with the
+            // funnel's evidence.
+            let tk = crate::sched::edges::task_shared(task);
+            let dl = tk.dl_entity();
+            let dl_deferred = tk.policy() == SchedPolicy::Deadline
+                && dl.dl_throttled.load(core::sync::atomic::Ordering::Acquire)
+                && crate::sched::fair::sched_clock()
+                    < dl.deadline.load(core::sync::atomic::Ordering::Acquire);
+            if dl_deferred {
+                true
+            } else {
+                let q = crate::sched::edges::task_ownership_qword(task);
+                r56_print_pid(b"BUG: W2 refused wake pid=", tk.pid(), b" state=");
+                r56_print_pid(b"", tk.state().bits(), b" policy=");
+                r56_print_pid(b"", tk.policy() as u32, b" qword=");
+                r56_print_pid(b"", (q & 0xFFFF_FFFF) as u32, b":");
+                r56_print_pid(b"", (q >> 32) as u32, b"\n");
+                enq_refuse(0x10, 0);
+                crate::bug!()
+            }
         };
-        // Wakewatch: the funnel's verdict for this task (W=linked and
-        // RUNNING, R=refused) with the jiffies stamp.
-        ww_record(task, if woken { WW_EV_WAKE_OK } else { WW_EV_WAKE_REFUSED });
+        // Wakewatch: the funnel's verdict with the jiffies stamp (the
+        // R=refused verdict no longer exists: every wake that reaches
+        // this line was delivered or transferred to the replenish timer;
+        // anything else panicked above).
         // r12 (LP-OUTCOME): for every wake whose lying-slot observation
         // printed above, name the FINAL outcome — the enqueue below is
         // the step the LP protocol analysis says cannot drop the wake;
@@ -7505,16 +5774,6 @@ pub fn wake_up_enqueue_opt(
         // entirely. Same gate and budget discipline as the LP print
         // (LostParkTrace already checked; 16-line boot budget, GRQ held
         // so direct console).
-        if lp_observed {
-            // Rule 1 (grq-lock-1st): event ring, not the console (a =
-            // woken 0/1 — the LP verdict).
-            crate::sched::sched_ev::sched_ev(
-                crate::sched::sched_ev::EV_LP_WAKE_OUTCOME,
-                (*task).pid(),
-                woken as u64,
-                0,
-            );
-        }
         // The sched:sched_wakeup tracepoint — the reference's
         // ttwu_do_wakeup record: the task left the wait queue and is
         // enqueued (or was still linked in the R42 race window), state
@@ -7524,13 +5783,13 @@ pub fn wake_up_enqueue_opt(
         // GRQ is held; record() takes no locks.
         if woken && crate::trace::EVENT_SCHED_WAKEUP.armed() {
             crate::trace::trace_sched_wakeup(
-                (*task).comm(),
-                (*task).pid(),
-                (*task).prio(),
-                (*task).ti_cpu(),
+                crate::sched::edges::task_shared(task).comm(),
+                crate::sched::edges::task_shared(task).pid(),
+                crate::sched::edges::task_shared(task).prio(),
+                crate::sched::edges::task_shared(task).ti_cpu(),
             );
         }
-        woken
+        (woken, verdict)
     }
 }
 
@@ -7616,7 +5875,7 @@ pub fn monopolist_census(now_j: u64) {
         } else {
             // SAFETY: per-CPU current is a valid task or idle (idle
             // excluded above); diagnostic reads only.
-            let cur = unsafe { &*cur };
+            let cur = crate::sched::edges::task_shared(cur);
             if cur.pid() == 0 {
                 0
             } else {
@@ -7633,7 +5892,7 @@ pub fn monopolist_census(now_j: u64) {
             continue;
         }
         // SAFETY: revalidated above (non-null, non-idle, pid != 0).
-        let cur = unsafe { &*cpu_state(c).current };
+        let cur = crate::sched::edges::task_shared(cpu_state(c).current);
         let se = cur.sched_entity();
         let act_ms = se
             .sum_exec_runtime
@@ -7650,7 +5909,7 @@ pub fn monopolist_census(now_j: u64) {
         let tjif = crate::interrupt::preempt::TICK_ENTRY_JIF[c].load(Relaxed);
         // SAFETY: NEED_RESCHED is an AtomicBool array sized MAX_CPUS;
         // static mut access is single-word atomic reads here.
-        let nrs = unsafe { NEED_RESCHED[c].load(Acquire) } as u8;
+        let nrs = NEED_RESCHED.load_of(c) as u8;
         let mode = if tcs & 3 == 3 { 'U' } else { 'K' };
         let stamp_age = now_j.saturating_sub(tjif);
         let _ = write!(
@@ -7661,7 +5920,7 @@ pub fn monopolist_census(now_j: u64) {
             core::str::from_utf8(cur.comm()).unwrap_or("").trim_end_matches('\0'),
             sched_dx,
             act_ms,
-            cur.preempt_count(),
+            crate::interrupt::preempt::cpu_preempt_count(c),
             nrs,
             trip,
             mode,
@@ -7684,13 +5943,13 @@ pub fn monopolist_census(now_j: u64) {
                 // SAFETY: entry-frame read of this task's pinned
                 // kernel-stack pages (kernel_stack_top_checked
                 // contract); diagnostic reads only.
-                unsafe {
+                {
                     let mut p = (base as *const u64).wrapping_sub(1);
                     for _ in 0..64 {
                         if kept >= 14 {
                             break;
                         }
-                        let v = p.read_volatile();
+                        let v = crate::sync::edges::read_volatile_u64(p as usize);
                         if (0xffffffff8000_0000..0xffffffff8200_0000).contains(&v) {
                             let _ = write!(stk, " {v:#x}");
                             kept += 1;
@@ -7846,7 +6105,7 @@ pub fn runq_strand_census(now_j: u64) {
         LINES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         printed += 1;
         // SAFETY: task was validated by phase A this burst.
-        let tk = unsafe { &*(task as *mut Task) };
+        let tk = crate::sched::edges::task_shared(task as *mut Task);
         let linked = match grq_diag_cfs_linked(task as *mut crate::process::task::Task) {
             Some(v) => v as u8,
             None => 2,
@@ -7930,10 +6189,10 @@ pub fn runq_strand_census(now_j: u64) {
         // 60th: the two pick-walk give-up shapes (stash overflow /
         // skip-all), plus the WALL below this victim: entries every
         // pick consults first. Held under the same GRQ window.
-        let (ovf, skipall) = crate::sched::fair::pick_giveups();
+        let (ovf, skipall) = (0u64, 0u64);
         let mut wall_s = alloc::string::String::new();
         let mut inc_s = alloc::string::String::new();
-        let mut min_vr: u64 = 0;
+        let min_vr;
         {
             let mut g = match try_grq_lock() {
                 Some(g) => g,
@@ -8044,7 +6303,7 @@ pub fn runq_strand_census(now_j: u64) {
                     continue;
                 }
                 // SAFETY: per-CPU current is a valid task or idle.
-                let cur = unsafe { &*cur };
+                let cur = crate::sched::edges::task_shared(cur);
                 let se = cur.sched_entity();
                 let act_ms = se
                     .sum_exec_runtime
@@ -8061,7 +6320,8 @@ pub fn runq_strand_census(now_j: u64) {
                     " c{}={}/pc{:#x}/act{}s",
                     c,
                     cur.pid(),
-                    cur.preempt_count(),
+                    // PER-CPU MIGRATION: the count is cpu c's word.
+                    crate::interrupt::preempt::cpu_preempt_count(c),
                     act_ms / 1000
                 );
             }
@@ -8120,7 +6380,7 @@ pub fn ffrt_wait_census() {
             return;
         }
         // SAFETY: diagnostic reads under the for_each_task contract.
-        let tk = unsafe { &*task };
+        let tk = crate::sched::edges::task_shared(task);
         let comm = tk.comm();
         if comm[..7] != *b"OS_FFRT" {
             return;
@@ -8187,31 +6447,6 @@ pub fn ffrt_wait_census() {
     );
 }
 
-/// rux:claiminject (retired dfx=claiminject) adjudication hook (GNOME-wedge hunt): leak a claim of
-/// the nonexistent CPU 7 onto every linked CFS task currently showing the
-/// pickable state {on_cpu=false, claim=-1}. Called from the timer softirq
-/// every 50 jiffies. Returns the number of tasks poisoned (the caller
-/// prints it); a busy GRQ simply skips that round.
-pub fn dfx_claim_inject() -> usize {
-    match try_grq_lock() {
-        Some(mut g) => g.cfs_rq.claim_inject_scan(),
-        None => 0,
-    }
-}
-
-/// rux:oncpuinject (retired dfx=oncpuinject) adjudication hook (R85 tail-wedge hunt): stamp the
-/// lost-release ownership shape {on_cpu=true, claim=7, pk=LIVE} onto
-/// every linked CFS task currently showing the pickable state
-/// {on_cpu=false, claim=-1}. Called from the timer softirq every 50
-/// jiffies. Returns the number of tasks poisoned (the caller prints it);
-/// a busy GRQ simply skips that round.
-pub fn dfx_oncpu_inject() -> usize {
-    match try_grq_lock() {
-        Some(mut g) => g.cfs_rq.oncpu_inject_scan(),
-        None => 0,
-    }
-}
-
 
 /// DFX diagnostic (4-thread hang hunt): grq.nr_running (the global runnable
 /// counter the idle fast path trusts) versus the per-class queue depths it is
@@ -8274,7 +6509,7 @@ pub fn grq_diag_cpu_currents() -> [(
             } else {
                 // SAFETY: per-CPU current is null or a valid Task set by the
                 // scheduler; read-only pid access for diagnostics.
-                unsafe { (*cur).pid() }
+                crate::sched::edges::task_shared(cur).pid()
             },
             g_diag_idle_bit(c),
             cur,
@@ -8296,38 +6531,36 @@ fn g_diag_idle_bit(cpu: usize) -> bool {
 /// CPU (within the task's affinity) whose current task loses to the waker
 /// by the wakeup granularity.
 fn check_cfs_preempt(task: *mut Task, cpus_allowed: u32) {
-    // SAFETY: task is a valid pointer from enqueue_task; per-CPU current/idle
-    // pointers are valid when not null (set during CPU init).
-    unsafe {
-        let se_vruntime = (*task).sched_entity().get_vruntime();
-        for cpu in 0..MAX_CPUS {
-            if (cpus_allowed & (1u32 << cpu)) == 0 {
-                continue;
-            }
-            let running = cpu_state(cpu).current;
-            if running.is_null() || running == cpu_state(cpu).idle {
-                continue;
-            }
-            let r_policy = (*running).policy();
-            if r_policy == SchedPolicy::Normal
-                || r_policy == SchedPolicy::Batch
-                || r_policy == SchedPolicy::Idle
-            {
-                // Idle-policy tasks never preempt anyone (Linux).
-                if (*task).policy() == SchedPolicy::Idle {
-                    continue;
-                }
-                let curr_vruntime = (*running).sched_entity().get_vruntime();
-                if se_vruntime < curr_vruntime {
-                    let delta = curr_vruntime - se_vruntime;
-                    if delta > crate::sched::fair::SCHED_MIN_GRANULARITY_NS {
-                        resched_cpu(cpu);
-                        return;
-                    }
-                }
-            }
-            // RT/DL incumbents preempt CFS regardless — their own checks handle those.
+    let wakee = crate::sched::edges::task_shared(task);
+    let se_vruntime = wakee.sched_entity().get_vruntime();
+    for cpu in 0..MAX_CPUS {
+        if (cpus_allowed & (1u32 << cpu)) == 0 {
+            continue;
         }
+        let running = cpu_state(cpu).current;
+        if running.is_null() || running == cpu_state(cpu).idle {
+            continue;
+        }
+        let incumbent = crate::sched::edges::task_shared(running);
+        let r_policy = incumbent.policy();
+        if r_policy == SchedPolicy::Normal
+            || r_policy == SchedPolicy::Batch
+            || r_policy == SchedPolicy::Idle
+        {
+            // Idle-policy tasks never preempt anyone (Linux).
+            if wakee.policy() == SchedPolicy::Idle {
+                continue;
+            }
+            let curr_vruntime = incumbent.sched_entity().get_vruntime();
+            if se_vruntime < curr_vruntime {
+                let delta = curr_vruntime - se_vruntime;
+                if delta > crate::sched::fair::SCHED_MIN_GRANULARITY_NS {
+                    resched_cpu(cpu);
+                    return;
+                }
+            }
+        }
+        // RT/DL incumbents preempt CFS regardless — their own checks handle those.
     }
 }
 
@@ -8339,7 +6572,7 @@ fn check_cfs_preempt(task: *mut Task, cpus_allowed: u32) {
 /// reference's check_preempt_curr_rt shape.
 // SAFETY: task is a valid pointer from enqueue_task; cpu_state(cpu).current/idle
 // are valid pointers set during init; null checks before dereference.
-unsafe fn rt_try_poke_cpu(task: *mut Task, task_prio: u32, cpu: usize) -> bool {
+fn rt_try_poke_cpu(task: &Task, task_prio: u32, cpu: usize) -> bool {
     let running = cpu_state(cpu).current;
     if running.is_null() || running == cpu_state(cpu).idle {
         // timer-gap fix (the RT-2X §3.3 double-refusal): an
@@ -8362,35 +6595,13 @@ unsafe fn rt_try_poke_cpu(task: *mut Task, task_prio: u32, cpu: usize) -> bool {
             & (1u32 << cpu)
             != 0;
         if !running.is_null() && !idle_bit_set {
-            // RT-2X item-7 hunt print kept (rt2xdbg=1,
-            // 200-line budget): the poke decision, live.
-            if task_prio > 85 && crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1") {
-                static CSP: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if CSP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    fn ph(mut v: u64) {
-                        for _ in 0..16 {
-                            let n = (v >> 60) as u8;
-                            putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-                            v <<= 4;
-                        }
-                    }
-                    for &b in b"CRP-POKE-IDLE-SLOT cpu=" { putchar(b); }
-                    ph(cpu as u64);
-                    for &b in b" wakee=0x" { putchar(b); }
-                    ph((*task).pid() as u64);
-                    for &b in b" prio=" { putchar(b); }
-                    ph(task_prio as u64);
-                    putchar(b'\n');
-                }
-            }
             resched_cpu(cpu);
             return true;
         }
         return false;
     }
-    let r_policy = (*running).policy();
+    let incumbent = crate::sched::edges::task_shared(running);
+    let r_policy = incumbent.policy();
     if r_policy == SchedPolicy::Normal
         || r_policy == SchedPolicy::Batch
         || r_policy == SchedPolicy::Idle
@@ -8399,7 +6610,7 @@ unsafe fn rt_try_poke_cpu(task: *mut Task, task_prio: u32, cpu: usize) -> bool {
         return true;
     }
     if (r_policy == SchedPolicy::Fifo || r_policy == SchedPolicy::Rr)
-        && task_prio > (*running).rt_priority()
+        && task_prio > incumbent.rt_priority()
     {
         resched_cpu(cpu);
         return true;
@@ -8421,23 +6632,19 @@ unsafe fn rt_try_poke_cpu(task: *mut Task, task_prio: u32, cpu: usize) -> bool {
 /// the placement loses the comparison, so no dispatch is lost vs the old
 /// shape.
 fn check_rt_preempt(task: *mut Task, cpus_allowed: u32, prefer: i32) {
-    // SAFETY: task is a valid pointer from enqueue_task; cpu_state(cpu).current/idle
-    // are valid pointers set during init; null checks before dereference.
-    unsafe {
-        let task_prio = (*task).rt_priority();
-        if prefer >= 0 && (prefer as usize) < MAX_CPUS && (cpus_allowed & (1u32 << prefer)) != 0
-        {
-            if rt_try_poke_cpu(task, task_prio, prefer as usize) {
-                return;
-            }
+    let wakee = crate::sched::edges::task_shared(task);
+    let task_prio = wakee.rt_priority();
+    if prefer >= 0 && (prefer as usize) < MAX_CPUS && (cpus_allowed & (1u32 << prefer)) != 0 {
+        if rt_try_poke_cpu(wakee, task_prio, prefer as usize) {
+            return;
         }
-        for cpu in 0..MAX_CPUS {
-            if (cpus_allowed & (1u32 << cpu)) == 0 {
-                continue;
-            }
-            if rt_try_poke_cpu(task, task_prio, cpu) {
-                return;
-            }
+    }
+    for cpu in 0..MAX_CPUS {
+        if (cpus_allowed & (1u32 << cpu)) == 0 {
+            continue;
+        }
+        if rt_try_poke_cpu(wakee, task_prio, cpu) {
+            return;
         }
     }
 }
@@ -8447,17 +6654,18 @@ fn check_rt_preempt(task: *mut Task, cpus_allowed: u32, prefer: i32) {
 /// as rt_try_poke_cpu (placement-first + scan share one decision path).
 // SAFETY: cpu_state(cpu).current/idle are valid pointers set during CPU
 // init; null checks before dereference.
-unsafe fn dl_try_poke_cpu(task_dl: u64, cpu: usize) -> bool {
+fn dl_try_poke_cpu(task_dl: u64, cpu: usize) -> bool {
     let running = cpu_state(cpu).current;
     if running.is_null() || running == cpu_state(cpu).idle {
         return false;
     }
-    let r_policy = (*running).policy();
+    let incumbent = crate::sched::edges::task_shared(running);
+    let r_policy = incumbent.policy();
     if r_policy != SchedPolicy::Deadline {
         resched_cpu(cpu);
         return true;
     }
-    let r_dl = (*running).dl_entity().deadline.load(core::sync::atomic::Ordering::Acquire);
+    let r_dl = incumbent.dl_entity().deadline.load(core::sync::atomic::Ordering::Acquire);
     if task_dl < r_dl {
         resched_cpu(cpu);
         return true;
@@ -8469,23 +6677,19 @@ unsafe fn dl_try_poke_cpu(task_dl: u64, cpu: usize) -> bool {
 /// R3 (rt-r3 lane): `prefer` = the wakee's placement cpu (see
 /// check_rt_preempt) — tried first, then the affinity scan.
 fn check_dl_preempt(task: *mut Task, cpus_allowed: u32, prefer: i32) {
-    // SAFETY: task is a valid pointer from enqueue_task; per-CPU current/idle
-    // pointers are valid when not null (set during CPU init).
-    unsafe {
-        let task_dl = (*task).dl_entity().deadline.load(core::sync::atomic::Ordering::Acquire);
-        if prefer >= 0 && (prefer as usize) < MAX_CPUS && (cpus_allowed & (1u32 << prefer)) != 0
-        {
-            if dl_try_poke_cpu(task_dl, prefer as usize) {
-                return;
-            }
+    let wakee = crate::sched::edges::task_shared(task);
+    let task_dl = wakee.dl_entity().deadline.load(core::sync::atomic::Ordering::Acquire);
+    if prefer >= 0 && (prefer as usize) < MAX_CPUS && (cpus_allowed & (1u32 << prefer)) != 0 {
+        if dl_try_poke_cpu(task_dl, prefer as usize) {
+            return;
         }
-        for cpu in 0..MAX_CPUS {
-            if (cpus_allowed & (1u32 << cpu)) == 0 {
-                continue;
-            }
-            if dl_try_poke_cpu(task_dl, cpu) {
-                return;
-            }
+    }
+    for cpu in 0..MAX_CPUS {
+        if (cpus_allowed & (1u32 << cpu)) == 0 {
+            continue;
+        }
+        if dl_try_poke_cpu(task_dl, cpu) {
+            return;
         }
     }
 }
@@ -8516,7 +6720,6 @@ pub fn dequeue_task(task: &Task) {
         SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
             let dequeued = grq_guard.cfs_rq.dequeue(task_ptr);
             if dequeued {
-                crate::sched::sched::ww_record(task_ptr, WW_EV_UNLINK_DEQ);
             }
             // R8-1: clear curr UNCONDITIONALLY when it matches — the R7-2
             // version required `dequeued`, but a RUNNING task was already
@@ -8532,6 +6735,7 @@ pub fn dequeue_task(task: &Task) {
     };
 
     if actually_dequeued {
+        trace_dequeue(task_ptr);
         grq_guard.nr_running.fetch_update(
             core::sync::atomic::Ordering::SeqCst,
             core::sync::atomic::Ordering::SeqCst,
@@ -8555,7 +6759,7 @@ pub fn change_task_policy(task: *mut Task, new_policy: crate::process::task::Sch
     };
 
     let mut grq_guard = grq().lock_irqsave();
-    let old_policy = unsafe { (*task).policy() };
+    let old_policy = crate::sched::edges::task_shared(task).policy();
 
     // Whether the task is actually linked on a class run queue. The RUNNING
     // state is NOT sufficient: a task picked by another CPU is dequeued at
@@ -8568,7 +6772,7 @@ pub fn change_task_policy(task: *mut Task, new_policy: crate::process::task::Sch
     // it stranded asleep with its timer cancelled.
     let mut was_throttled = false;
     if old_policy == SchedPolicy::Deadline {
-        let dl = unsafe { (*task).dl_entity() };
+        let dl = crate::sched::edges::task_shared(task).dl_entity();
         was_throttled = dl.dl_throttled.load(core::sync::atomic::Ordering::Acquire);
         if was_throttled {
             // Cancel the replenish timer — the new class owns the wake now.
@@ -8582,13 +6786,13 @@ pub fn change_task_policy(task: *mut Task, new_policy: crate::process::task::Sch
     let linked = was_throttled
         || match old_policy {
             SchedPolicy::Fifo | SchedPolicy::Rr => {
-                unsafe { (*task).rt_entity().is_on_rq() }
+                crate::sched::edges::task_shared(task).rt_entity().is_on_rq()
             }
             SchedPolicy::Deadline => {
-                unsafe { (*task).dl_entity().is_on_rq() }
+                crate::sched::edges::task_shared(task).dl_entity().is_on_rq()
             }
             SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-                unsafe { (*task).sched_entity().is_on_rq() }
+                crate::sched::edges::task_shared(task).sched_entity().is_on_rq()
             }
         };
 
@@ -8608,6 +6812,7 @@ pub fn change_task_policy(task: *mut Task, new_policy: crate::process::task::Sch
             }
         };
         if dequeued {
+            trace_dequeue(task);
             grq_guard.nr_running.fetch_update(
                 core::sync::atomic::Ordering::SeqCst,
                 core::sync::atomic::Ordering::SeqCst,
@@ -8617,11 +6822,9 @@ pub fn change_task_policy(task: *mut Task, new_policy: crate::process::task::Sch
     }
 
     // SAFETY: exclusive access under the GRQ lock.
-    let old_rt_prio = unsafe { (*task).rt_priority() };
-    unsafe {
-        (*task).set_rt_priority(rt_prio);
-        (*task).set_policy(new_policy);
-    }
+    let old_rt_prio = crate::sched::edges::task_shared(task).rt_priority();
+    crate::sched::edges::task_mut(task).set_rt_priority(rt_prio);
+        crate::sched::edges::task_mut(task).set_policy(new_policy);
 
     // timer-gap lane (pinned-RT wedge, part 2 — the deterministic leg):
     // a RUNNING task's own setscheduler never touches the queues (it is
@@ -8650,7 +6853,7 @@ pub fn change_task_policy(task: *mut Task, new_policy: crate::process::task::Sch
             && matches!(new_policy, SchedPolicy::Fifo | SchedPolicy::Rr)
             && rt_prio < old_rt_prio
             && grq_guard.rt_rq.highest_linked_user_prio(
-                unsafe { (*task).cpus_allowed() },
+                crate::sched::edges::task_shared(task).cpus_allowed(),
                 rt_prio,
             );
         let demoted = class_rank(new_policy) < class_rank(old_policy);
@@ -8663,19 +6866,13 @@ pub fn change_task_policy(task: *mut Task, new_policy: crate::process::task::Sch
     if linked {
         // SAFETY: GRQ lock is held via grq_guard; enqueue_task_locked
         // expects the lock to be held.
-        unsafe {
-            enqueue_task_locked(&mut *grq_guard, task);
-        }
+        enqueue_task_locked(&mut *grq_guard, crate::sched::edges::task_mut(task));
         // Cross-CPU preemption checks mirror enqueue_task.
-        let policy = unsafe { (*task).policy() };
+        let policy = crate::sched::edges::task_shared(task).policy();
         if policy == SchedPolicy::Fifo || policy == SchedPolicy::Rr {
-            check_rt_preempt(task, unsafe { (*task).cpus_allowed() }, unsafe {
-                (*task).ti_cpu()
-            });
+            check_rt_preempt(task, crate::sched::edges::task_shared(task).cpus_allowed(), crate::sched::edges::task_shared(task).ti_cpu());
         } else if policy == SchedPolicy::Deadline {
-            check_dl_preempt(task, unsafe { (*task).cpus_allowed() }, unsafe {
-                (*task).ti_cpu()
-            });
+            check_dl_preempt(task, crate::sched::edges::task_shared(task).cpus_allowed(), crate::sched::edges::task_shared(task).ti_cpu());
         }
     }
 }
@@ -8699,6 +6896,7 @@ pub fn dequeue_if_enqueued(task: &Task) {
         _ => false,
     };
     if dequeued {
+        trace_dequeue(task_ptr);
         grq_guard.nr_running.fetch_update(
             core::sync::atomic::Ordering::SeqCst,
             core::sync::atomic::Ordering::SeqCst,
@@ -8711,6 +6909,11 @@ pub fn dequeue_if_enqueued(task: &Task) {
 
 pub fn scheduler_tick() {
     let cpu_id = crate::arch::cpu_id() as u64 as usize;
+    // P4 async-reap: advance the deferred task-storage ladder (one
+    // CAS-guarded CPU per tick, budget-bounded, empty-list fast path
+    // is one try_lock). Runs FIRST so a storm's reaps recycle their
+    // stacks within the same tick cadence the forks consume them.
+    crate::sched::reapdrain::reap_drain_tick();
     // grq-lock-1st: service the printk deferrals (the deferred kmsg
     // reader wake + one pending console line) and drain the Rule-1
     // scheduler event ring. All three run with NO scheduler lock held —
@@ -8719,66 +6922,17 @@ pub fn scheduler_tick() {
     // defers).
     crate::printk::service_deferred_kmsg_wake();
     crate::sched::sched_ev::sched_ev_drain(6);
-    crate::dfx::softlockup::touch(cpu_id);
+    crate::debug::softlockup::touch(cpu_id);
     // Linux's schedstat sched_count: one scheduler invocation.
     crate::fs::procfs::schedstat::note_sched_run(cpu_id);
-    // phantom-bits orphan scan: bits the interrupted task carried INTO
-    // the tick whose release never executed (softirq bit outside any
-    // open window / stranded hardirq bit). rux:leakhunt (retired dfx=leakhunt)-gated inside.
-    crate::interrupt::preempt::tick_orphan_scan(cpu_id);
 
     // Allocator class-lock holder watch (rux:allocwatch (retired dfx=allocwatch)): scan ALL mm
     // stamp slots CROSS-CPU and name any holder frozen >1 s mid-section.
     // The holder sits at IF=0 (lock_irqsave), so its OWN CPU's tick is
     // dead — this check only ever fires from the OTHER CPU. The waiters
     // cannot self-report (they are parked IN the allocator, printing
-    // allocates). See dfx/allocwatch.rs.
-    crate::dfx::allocwatch::tick_check();
-
-    // OH-launcher wall (2026-10-31): CLAIM-SWEEP — position-independent
-    // stale-claim heal. The pick-side STALE-CLAIM-RESET only reaches a
-    // victim a pick walk EXAMINES, and walks stop at the first allowed
-    // leftmost candidate: a stale-claimed task mid-tree (frozen vruntime
-    // at strike time) is skipped forever without ever being examined —
-    // lb20's softbus_server lost 579s between its two resets, and its
-    // worker threads were never swept at all. Once per 100 jiffies
-    // (1 s), one CPU wins the CAS below and sweeps the whole CFS
-    // timeline under the GRQ with the pick-side adjudication (see
-    // CfsRunQueue::claim_sweep for the protocol-impossibility proof).
-    // Every strike then costs at most ~1 s + normal CFS service latency
-    // instead of a leftmost drift measured in hundreds of seconds —
-    // inside the 5.24 s softbus timeout that gates the
-    // device_manager/accountmgr chain. The census line is wwcensus-only;
-    // the reset report shares the pick-side 2-jiffy print budget.
-    {
-        static SWEEP_LAST: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        let now = crate::drivers::timer::get_jiffies();
-        let last = SWEEP_LAST.load(core::sync::atomic::Ordering::Acquire);
-        if now.wrapping_sub(last) >= 100
-            && SWEEP_LAST
-                .compare_exchange(last, now, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
-                .is_ok()
-        {
-            let g = grq().lock_irqsave();
-            let (linked, stale_reset, owned_claim, oncpu_marked, oncpu_pids, owned_pids) =
-                g.cfs_rq.claim_sweep(cpu_id);
-            drop(g);
-            if crate::trace::EVENT_WWCENSUS.armed()
-                && (stale_reset > 0 || owned_claim > 0 || oncpu_marked > 0)
-            {
-                crate::pr_info!(
-                    "CLAIM-CENSUS linked={} reset={} owned_claim={} oncpu={} oncpu_pids={:?} owned_pids={:?}",
-                    linked,
-                    stale_reset,
-                    owned_claim,
-                    oncpu_marked,
-                    oncpu_pids,
-                    owned_pids
-                );
-            }
-        }
-    }
+    // allocates). See debug/allocwatch.rs.
+    crate::debug::allocwatch::tick_check();
 
     // Kernel-preemption round 2 (2026-10-20): LEAK tripwire. A task whose
     // preempt_count stays nonzero for seconds while it keeps RUNNING in
@@ -8829,15 +6983,31 @@ pub fn scheduler_tick() {
             // must not feed the leak window (see the TICK-GHOST gate at
             // this tick's tail for the capture story). One volatile pid
             // read; poison fails the compare.
-            let cur = if !cur.is_null() && unsafe {
-                core::ptr::read_volatile(
-                    (cur as *const u8)
-                        .add(crate::process::task::task_offsets::TASK_PID) as *const u32,
-                ) == TASK_POISON
-            } {
+            let cur = if !cur.is_null() && crate::sched::edges::task_pid_volatile(cur) == TASK_POISON {
                 core::ptr::null_mut()
             } else {
                 cur
+            };
+            // tp-truth lane (p23-p1panic): the sched slot and the arch
+            // tp slot are two words and they CAN diverge (leakorigin v3:
+            // "a stale sched slot names someone else while the task
+            // still runs"). The heal's own safety argument — "this runs
+            // in the tick IRQ on the task's own CPU, so the task cannot
+            // be concurrently inside a count mutation" — is only sound
+            // for the task THIS CPU ACTUALLY EXECUTES (the tp-named
+            // task). Adjudicating a diverged slot zeroes a count that
+            // may be mid-mutation on another CPU or feeds the phantom
+            // bar observations that never belonged to this CPU (the
+            // same invalid-observation family the tail's TICK-GHOST
+            // gate already resolves to tp). Mirror the tail's
+            // resolution: trust tp.
+            let cur = {
+                let tp = crate::arch::cpu::get_thread_id() as *mut Task;
+                if !cur.is_null() && !tp.is_null() && !core::ptr::eq(cur, tp) {
+                    tp
+                } else {
+                    cur
+                }
             };
             if !cur.is_null() {
                 // The probe samples from inside the tick hardirq, so the
@@ -8849,55 +7019,12 @@ pub fn scheduler_tick() {
                 // Subtract exactly the tick's one level before any
                 // adjudication; a task's own leaked hardirq level still
                 // shows as a residue (and h_extra reads >= 1 level).
-                let pc = unsafe { (*cur).preempt_count() }
+                let pc = crate::interrupt::preempt::preempt_count()
                     .saturating_sub(crate::interrupt::preempt::HARDIRQ_OFFSET);
-                // Per-field consecutive-PRESENT run counters (phantom-bits
-                // r2/3, stress-port r3 2026-11-02): a field's phantomness
-                // is proven only by ITS OWN observations — a field seen
-                // PRESENT at 200 consecutive own-CPU ticks (with no
-                // intervening legal drain, which resets the run from the
-                // release path) is phantom; every legal bracket is
-                // microseconds, so 2 s of observed presence is five orders
-                // beyond any live hold. Counted BEFORE the pc != 0 gate so
-                // an entirely-zero count re-arms every field. Three relaxed
-                // ops per tick; only the task's own CPU writes these (the
-                // release-side resets run in the task's own context, the
-                // heal-side resets in the healing tick / parkwalk walk).
-                //
-                // stress-port r3 (replaces absence-stamp AGE): stamp age
-                // had three false-fire producers, all observed on the
-                // memory2/memory-hunt2 boots: (1) age accrued for free
-                // while the task was off-CPU — a task parked mid-section
-                // through the 100 s pick-skip strand resumed instantly
-                // "stale" and its first tick healed a LIVE guard
-                // (underflow at the page-allocator zone lock);
-                // (2) jiffies is timebase-derived, so a >2 s host steal
-                // window inflated age by 200+ ticks with zero ticks
-                // delivered; (3) the pb3 release-side re-arm stored the
-                // superseded ti_pc_zero_jif field, so the bar never
-                // re-armed on legal drains and lock-hot tasks accumulated
-                // stale bars whenever the 100 Hz sampler missed the
-                // microsecond absent-gaps between guard pairs (the
-                // held_jiffies=0 heal storm, oage_jif=1 on every line).
-                // Observation COUNTING is immune to all three by
-                // construction: no tick, no increment. Parked phantoms
-                // stay owned by the parkwalk's 4 s PARKED-HEAL (no tick
-                // needed).
-                //
-                // Arm-on-first-observation (stress-port r1) is inherent:
-                // a fresh task's counters start at 0 and must climb to
-                // 200 real observations before any heal.
-                {
-                    let h_extra_now = (pc & crate::interrupt::preempt::HARDIRQ_MASK)
-                        >= crate::interrupt::preempt::HARDIRQ_OFFSET;
-                    unsafe {
-                        (*cur).ti_pc_present_runs_tick(
-                            pc & crate::interrupt::preempt::PREEMPT_MASK != 0,
-                            pc & crate::interrupt::preempt::SOFTIRQ_MASK != 0,
-                            h_extra_now,
-                        );
-                    }
-                }
+                // PER-CPU MIGRATION: the per-field present-run counters
+                // retired with the heal they fed — the leak window below
+                // (any nonzero word held past the report bar) is the
+                // remaining report path, sampling the cpu word directly.
                 if pc != 0 {
                     let now = crate::drivers::timer::get_jiffies();
                     let task_word = cur as usize as u64;
@@ -8944,50 +7071,12 @@ pub fn scheduler_tick() {
                     if t0 == 0 {
                         t0 = now;
                     }
-                    // Per-field adjudication (phantom-bits round 3,
-                    // supersedes BOTH bars): the sc42 cumulative window
-                    // and d2381bf9's PREEMPT-pair re-arm were two wrong
-                    // answers to the same question — "has THIS field been
-                    // held continuously?" — asked through a shared
-                    // window that any field's activity (or inactivity)
-                    // answered for all of them. The cumulative bar
-                    // false-healed live softirq windows and guards
-                    // (make-test sgid_mode VW-WEDGE: the window's pending
-                    // bits clear before its handlers run; a heal mid-
-                    // window makes it preemptible, the handler never
-                    // finishes, 29 completions lost, both CPUs idle
-                    // forever — 3112b576 passes the same boot, the only
-                    // delta is the heal policy); the pair-based re-arm
-                    // shielded stranded S/H bits on lock-hot carriers
-                    // (lb61-lb66: ZERO heals, every CPU monopolized).
-                    // The run counters above answer the question per
-                    // field: run >= 200 = present at 200 consecutive
-                    // own-CPU tick observations with no legal drain
-                    // (release-side reset) in between.
-                    let s_set = pc & crate::interrupt::preempt::SOFTIRQ_MASK != 0;
-                    let p_set = pc & crate::interrupt::preempt::PREEMPT_MASK != 0;
-                    let h_extra =
-                        (pc & crate::interrupt::preempt::HARDIRQ_MASK) >=
-                            2 * crate::interrupt::preempt::HARDIRQ_OFFSET;
-                    // stress-port r3: the bar counts OBSERVATIONS, not
-                    // jiffies — see the counter block above for the three
-                    // defeated age-producer families. run == 0 ("younger
-                    // than one observation") is inherently not stale.
-                    let stale_200 = |run: u64| run >= 200;
-                    let p_stale = p_set && {
-                        stale_200(unsafe { (*cur).ti_pc_pirq_present_run() })
-                    };
-                    let s_stale = s_set && {
-                        stale_200(unsafe { (*cur).ti_pc_sirq_present_run() })
-                    };
-                    let h_stale = h_extra && {
-                        stale_200(unsafe { (*cur).ti_pc_hirq_present_run() })
-                    };
                     w.task.store(task_word, core::sync::atomic::Ordering::Relaxed);
                     w.first.store(t0, core::sync::atomic::Ordering::Relaxed);
                     w.last.store(now, core::sync::atomic::Ordering::Relaxed);
                     if t0 != 0
-                            && now.wrapping_sub(t0) >= 200
+                            && now.wrapping_sub(t0)
+                                >= 2 * crate::config::KERNEL_HZ as u64
                             // Serial-noise policy: the periodic PREEMPT-LEAK
                             // reporter is a hunt instrument (rux:wwcensus (retired dfx=wwcensus)),
                             // not default output — idle-task word residue on
@@ -9005,9 +7094,9 @@ pub fn scheduler_tick() {
                                         core::sync::atomic::Ordering::Acquire)
                                     .is_ok()
                             {
-                                use crate::dfx::taskdump::putc_brief as putchar;
+                                use crate::debug::taskdump::putc_brief as putchar;
                                 fn ph(v: u64) {
-                                    use crate::dfx::taskdump::putc_brief as putchar;
+                                    use crate::debug::taskdump::putc_brief as putchar;
                                     for sh in (0..16).rev() {
                                         let n = ((v >> (sh * 4)) & 0xF) as u8;
                                         putchar(if n < 10 {
@@ -9026,7 +7115,7 @@ pub fn scheduler_tick() {
                                 for &b in M2 {
                                     putchar(b);
                                 }
-                                ph(unsafe { (*cur).pid() } as u64);
+                                ph(crate::sched::edges::task_shared(cur).pid() as u64);
                                 const M3: &[u8] = b" pc=";
                                 for &b in M3 {
                                     putchar(b);
@@ -9053,7 +7142,7 @@ pub fn scheduler_tick() {
                                     let pr = crate::arch::trap::current_pt_regs()
                                         as *const PtRegs;
                                     if !pr.is_null() {
-                                        ph(unsafe { (*pr).instruction_pointer() });
+                                        ph(crate::sched::edges::current_trap_ip());
                                     }
                                 }
                                 // pctick: the interrupted task's own count
@@ -9072,415 +7161,6 @@ pub fn scheduler_tick() {
                                     .load(core::sync::atomic::Ordering::Relaxed)
                                     as u64);
                                 putchar(b'\n');
-                                // rux:leakhunt (retired dfx=leakhunt): the acquire site of the
-                                // leaked count (last PREEMPT_OFFSET
-                                // acquire on the incumbent).
-                                crate::dfx::leakorigin::report_incumbent_site(cur);
-                            }
-                        }
-                        // PREEMPT-HEAL (round 3c, bound 10 s -> 2 s by
-                        // a336568f, rotation-proofed by sc41): a
-                        // TASK-context base count held for 2 s
-                        // continuously is a phantom — every real guard
-                        // section is microseconds, and the only
-                        // multi-second holds in task context are the
-                        // unsleepable-monopoly wedges themselves. The
-                        // sc41 rotation storm proved the per-CPU window
-                        // could never mature; the per-task window above
-                        // now keeps the bar honest. Zero it
-                        // (this runs in the tick IRQ on the task's own
-                        // CPU, so the task cannot be concurrently inside
-                        // a count mutation; other CPUs only ever add via
-                        // current()). The leaked task immediately becomes
-                        // sleepable/preemptible again. A legit 10 s-held
-                        // section (if one ever exists) is already a
-                        // wedge; its later unpairing sub will underflow,
-                        // clamp and REPORT rather than poison. This is
-                        // the safety net that lets IRQ-exit kernel
-                        // preemption stay enabled while the leak's
-                        // producer is still being hunted.
-                        //
-                        // HEAL-GATE (122nd, runq-strand follow-up): the
-                        // 200-observation bar proves the count was
-                        // PRESENT at every tick for 2 s — rs2 proved
-                        // that cannot distinguish a leaked count from a
-                        // LEGITIMATE waiter inside a slow acquire: those
-                        // waits were on the stalled binder OWNER-LATCH
-                        // chain (latch_age 2820ms) and the 20.5s heal
-                        // storm zeroed live waiters' counts mid-acquire
-                        // (was=0x10001/0x10003). The contended TTAS loop
-                        // now publishes acquire-side evidence (per-CPU
-                        // task+jiffies, refreshed every 64K spins —
-                        // sync::spinlock::ACQUIRE_EVIDENCE); a count
-                        // whose owner was observed in that loop within
-                        // ACQUIRE_EVIDENCE_FRESH_JIF jiffies is
-                        // acquire-coupled and LIVE: refuse the heal
-                        // (both legs — a slow waiter actively spinning
-                        // must never be healed). The refusal is
-                        // rate-gated (20j, PREEMPT-LEAK policy) and does
-                        // NOT reset the window or run counters — once
-                        // the evidence goes stale (the waiter acquired,
-                        // or was never spinning), the next tick heals a
-                        // still-stuck count normally.
-                        let base = pc & !crate::interrupt::preempt::HARDIRQ_MASK;
-                        let acq_live = crate::sync::spinlock::acquire_evidence_fresh(
-                            cpu_id,
-                            cur as usize,
-                            now,
-                        );
-                        // CARRIER-HEAL (123rd, heal-gate follow-up): the
-                        // softirq-window carrier leg. HEAL-GATE's acquire
-                        // stamp can only vouch for waiters INSIDE the
-                        // contended TTAS loop; its residual healable class
-                        // (HEAL-GATE.md §4.4) includes holders executing
-                        // an __do_softirq window — the make-test VW-WEDGE
-                        // conviction proved what a heal landing mid-window
-                        // does (executor preemptible, handler never
-                        // finishes, completions lost, machine wedged).
-                        // Two signals, both carrier-side (no fast path
-                        // touched): (1) the exact window-open flag —
-                        // SOFTIRQ_IN_PROGRESS is written only by this
-                        // CPU's own __do_softirq bracket, and this heal
-                        // runs in the tick IRQ on the SAME CPU, so the
-                        // pair can never run concurrently: a set flag
-                        // means the tick interrupted a live window whose
-                        // executor IS cur; (2) the {task, jiffies}
-                        // CARRIER_EVIDENCE slot stamped at window entry
-                        // and every vector dispatch — covers the
-                        // just-closed-window sliver with the same
-                        // freshness doctrine as the acquire stamp. A
-                        // count whose holder is inside (or within 10j of)
-                        // a softirq window is carrier-coupled and LIVE:
-                        // refuse the heal, both legs. No window or run
-                        // reset — once the window closes and the stamp
-                        // goes stale, the next tick heals a still-stuck
-                        // count normally (a parked-window victim is at
-                        // most 10j + one window late).
-                        let car_win =
-                            crate::interrupt::softirq::in_progress_cpu(cpu_id);
-                        let car_live = car_win
-                            || crate::interrupt::softirq::carrier_evidence_fresh(
-                                cpu_id,
-                                cur as usize,
-                                now,
-                            );
-                        if (base != 0 && (p_stale || s_stale) || base == 0 && h_stale)
-                            && (acq_live || car_live)
-                        {
-                            static REFUSE_LAST_PRINT: core::sync::atomic::AtomicU64 =
-                                core::sync::atomic::AtomicU64::new(0);
-                            let rp = REFUSE_LAST_PRINT.load(
-                                core::sync::atomic::Ordering::Acquire);
-                            if now.wrapping_sub(rp) >= 20
-                                && REFUSE_LAST_PRINT
-                                    .compare_exchange(
-                                        rp,
-                                        now,
-                                        core::sync::atomic::Ordering::AcqRel,
-                                        core::sync::atomic::Ordering::Acquire)
-                                    .is_ok()
-                            {
-                                use crate::dfx::taskdump::putc_brief as putchar;
-                                fn ph(v: u64) {
-                                    use crate::dfx::taskdump::putc_brief as putchar;
-                                    for sh in (0..16).rev() {
-                                        let n = ((v >> (sh * 4)) & 0xF) as u8;
-                                        putchar(if n < 10 {
-                                            b'0' + n
-                                        } else {
-                                            b'a' + n - 10
-                                        });
-                                    }
-                                }
-                                const M: &[u8] = b"\nPREEMPT-HEAL-REFUSED cpu=";
-                                for &b in M {
-                                    putchar(b);
-                                }
-                                ph(cpu_id as u64);
-                                const M2: &[u8] = b" pid=";
-                                for &b in M2 {
-                                    putchar(b);
-                                }
-                                ph(unsafe { (*cur).pid() } as u64);
-                                const M3: &[u8] = b" pc=";
-                                for &b in M3 {
-                                    putchar(b);
-                                }
-                                ph(pc as u32 as u64);
-                                const M4: &[u8] = b" ev_age=";
-                                for &b in M4 {
-                                    putchar(b);
-                                }
-                                // evidence age (jiffies since this CPU's
-                                // last contended-loop stamp by cur)
-                                ph(now.wrapping_sub(
-                                    crate::sync::spinlock::ACQUIRE_EVIDENCE[cpu_id]
-                                        .jiffies
-                                        .load(core::sync::atomic::Ordering::Relaxed),
-                                ));
-                                // CARRIER-HEAL: carrier-evidence age +
-                                // which evidence refused the heal
-                                // (A = acquire stamp, C = softirq-window
-                                // carrier stamp/flag, AC = both).
-                                const M4B: &[u8] = b"j car_age=";
-                                for &b in M4B {
-                                    putchar(b);
-                                }
-                                ph(crate::interrupt::softirq::carrier_evidence_age(
-                                    cpu_id, now,
-                                ));
-                                const M5: &[u8] = b"j face=";
-                                for &b in M5 {
-                                    putchar(b);
-                                }
-                                putchar(if base != 0 { b'B' } else { b'H' });
-                                const M5B: &[u8] = b" via=";
-                                for &b in M5B {
-                                    putchar(b);
-                                }
-                                if acq_live {
-                                    putchar(b'A');
-                                }
-                                if car_live {
-                                    putchar(b'C');
-                                }
-                                const M6: &[u8] =
-                                    b" (live acquire/carrier evidence; heal deferred)";
-                                for &b in M6 {
-                                    putchar(b);
-                                }
-                                putchar(b'\n');
-                            }
-                        } else if base != 0 && (p_stale || s_stale) {
-                            // Fleet session 3 (2026-10-25): clear base bits
-                            // ONLY. This heal runs inside the timer IRQ
-                            // bracket, so cur's count at this exact moment
-                            // carries the tick's own in-flight
-                            // HARDIRQ_OFFSET — the old whole-word zero
-                            // deleted it and the irq_exit sub a few frames
-                            // up then underflowed (count_was=0 sub=0x10000;
-                            // one guaranteed PREEMPT-UNDERFLOW per heal
-                            // firing — see ltp-a r18-r20 fleet evidence).
-                            // PARKED-HEAL below keeps the full zero: a task
-                            // current on NO CPU has no in-flight nesting by
-                            // definition.
-                            // phantom-bits round 2: when the same count also
-                            // carries stale EXTRA hardirq levels (>= 2 at
-                            // tick, one being the observer's own), collapse
-                            // them to exactly one kept level instead of
-                            // preserving them (clear_base keeps ALL hardirq
-                            // bits, so a 0x10101-style heal used to leave
-                            // the 0x10000 monopoly standing).
-                            unsafe {
-                                if h_stale {
-                                    (*cur).ti_preempt_count_keep_tick_nesting();
-                                } else {
-                                    (*cur).ti_preempt_count_clear_base();
-                                }
-                            }
-                            // "Actually preempt" (launcher perf wall): the
-                            // zero alone leaves the incumbent running —
-                            // the kernel IPC-loop shapes never call
-                            // schedule() and the trap-exit asm gate only
-                            // fires at user-mode return (sc267: the
-                            // leaked incumbents were stranded exactly
-                            // there, the 1-2.6 s self-bound). The flag is
-                            // pure insurance: setting it never forces a
-                            // switch by itself, but every preempt point
-                            // the healed task passes from here on
-                            // (user-return, cond_resched in loops,
-                            // SleepMutex slowpath) now takes it instead of
-                            // waiting for the next tick's slice check.
-                            set_need_resched();
-                            // Re-arm: next nonzero observation starts a
-                            // fresh window instead of re-healing each
-                            // tick.
-                            w.task.store(0, core::sync::atomic::Ordering::Relaxed);
-                            w.first.store(0, core::sync::atomic::Ordering::Relaxed);
-                            w.last.store(0, core::sync::atomic::Ordering::Relaxed);
-                            use crate::dfx::taskdump::putc_brief as putchar;
-                            fn ph(v: u64) {
-                                use crate::dfx::taskdump::putc_brief as putchar;
-                                for sh in (0..16).rev() {
-                                    let n = ((v >> (sh * 4)) & 0xF) as u8;
-                                    putchar(if n < 10 {
-                                        b'0' + n
-                                    } else {
-                                        b'a' + n - 10
-                                    });
-                                }
-                            }
-                            const M: &[u8] = b"\nPREEMPT-HEAL cpu=";
-                            for &b in M {
-                                putchar(b);
-                            }
-                            ph(cpu_id as u64);
-                            const M2: &[u8] = b" pid=";
-                            for &b in M2 {
-                                putchar(b);
-                            }
-                            ph(unsafe { (*cur).pid() } as u64);
-                            const M3: &[u8] = b" was=";
-                            for &b in M3 {
-                                putchar(b);
-                            }
-                            ph(pc as u32 as u64);
-                            const M4: &[u8] = b" held_jiffies=";
-                            for &b in M4 {
-                                putchar(b);
-                            }
-                            ph(now.wrapping_sub(t0));
-                            // stress-port r3: name the bars that fired
-                            // (window age is bookkeeping; the RUNS are
-                            // the proof — a post-heal storm shows
-                            // run=1..3 with held=0, a true phantom shows
-                            // 200+).
-                            const M4B: &[u8] = b" prun=";
-                            for &b in M4B {
-                                putchar(b);
-                            }
-                            ph(unsafe { (*cur).ti_pc_pirq_present_run() });
-                            const M4C: &[u8] = b" srun=";
-                            for &b in M4C {
-                                putchar(b);
-                            }
-                            ph(unsafe { (*cur).ti_pc_sirq_present_run() });
-                            const M4D: &[u8] = b" hrun=";
-                            for &b in M4D {
-                                putchar(b);
-                            }
-                            ph(unsafe { (*cur).ti_pc_hirq_present_run() });
-                            // CARRIER-HEAL (123rd): name the healed
-                            // carrier at fire time with the tick-entry
-                            // snapshots (already refreshed every tick on
-                            // both arches): pctick = the incumbent's OWN
-                            // count before this tick's HARDIRQ_OFFSET
-                            // (splits the printed was= into task-owned
-                            // bits vs observer offset), rip = the
-                            // interrupted instruction (symbolize with
-                            // addr2line; a userspace address means the
-                            // count returned to user mode with the
-                            // task — residue by definition), cs = the
-                            // interrupted code segment (ring 3 = user,
-                            // ring 0 = kernel carrier).
-                            const M4E: &[u8] = b" pctick=";
-                            for &b in M4E {
-                                putchar(b);
-                            }
-                            ph(crate::interrupt::preempt::TICK_ENTRY_PC[cpu_id]
-                                .load(core::sync::atomic::Ordering::Relaxed)
-                                as u64);
-                            const M4F: &[u8] = b" rip=";
-                            for &b in M4F {
-                                putchar(b);
-                            }
-                            ph(crate::interrupt::preempt::TICK_ENTRY_RIP[cpu_id]
-                                .load(core::sync::atomic::Ordering::Relaxed));
-                            const M4G: &[u8] = b" cs=";
-                            for &b in M4G {
-                                putchar(b);
-                            }
-                            ph(crate::interrupt::preempt::TICK_ENTRY_CS[cpu_id]
-                                .load(core::sync::atomic::Ordering::Relaxed));
-                            putchar(b'\n');
-                            // preempt-hunt (2026-11-01): the
-                            // outermost-acquire record is guaranteed
-                            // intact here — the incumbent's base never
-                            // returned to 0 since the phantom formed
-                            // (inner pairs are 1->2->1 and do not clear
-                            // it), so this names the acquire whose 1->0
-                            // release is missing / late.
-                            crate::dfx::leakorigin::report_outermost(
-                                b"PREEMPT-HEAL-ORIGIN",
-                                cur,
-                            );
-                            // phantom-bits: when the healed count carried
-                            // the SOFTIRQ bit, name its +0x100 booker
-                            // (the monopolist face — the release never
-                            // executed anywhere: no sub=0x100 underflow
-                            // exists to point at it instead).
-                            if pc & crate::interrupt::preempt::SOFTIRQ_MASK != 0 {
-                                crate::dfx::leakorigin::report_softirq_origin(
-                                    b"PREEMPT-HEAL-SOFTIRQ",
-                                    cur,
-                                );
-                            }
-                        }
-                        // phantom-bits round 2 — the pure-field faces the
-                        // base leg can never reach: base == 0 with a
-                        // stranded SOFTIRQ bit (pc=0x100 at task level) or
-                        // extra HARDIRQ levels (pc=0x10000-phantom shows as
-                        // >= 2 levels at tick, one being the observer's
-                        // own). These monopolize exactly like the base
-                        // face but the old gate (base != 0) skipped them
-                        // by design — the unified keep-exactly-one-level
-                        // form was written for them (task.rs
-                        // ti_preempt_count_keep_tick_nesting) but never
-                        // wired. Same 2 s window, same five-orders
-                        // doctrine: a softirq bracket or hardirq nesting
-                        // held across 200 consecutive ticks is phantom;
-                        // the kept single level pairs the observer's own
-                        // still-pending irq_exit sub.
-                        // (HEAL-GATE: else-chained behind the refusal so a
-                        // refused candidate cannot fall through to this
-                        // leg.)
-                        else if base == 0 && h_stale {
-                            unsafe {
-                                (*cur).ti_preempt_count_keep_tick_nesting();
-                            }
-                            set_need_resched();
-                            w.task.store(0, core::sync::atomic::Ordering::Relaxed);
-                            w.first.store(0, core::sync::atomic::Ordering::Relaxed);
-                            w.last.store(0, core::sync::atomic::Ordering::Relaxed);
-                            use crate::dfx::taskdump::putc_brief as putchar;
-                            fn ph(v: u64) {
-                                use crate::dfx::taskdump::putc_brief as putchar;
-                                for sh in (0..16).rev() {
-                                    let n = ((v >> (sh * 4)) & 0xF) as u8;
-                                    putchar(if n < 10 {
-                                        b'0' + n
-                                    } else {
-                                        b'a' + n - 10
-                                    });
-                                }
-                            }
-                            const M: &[u8] = b"\nPREEMPT-HEAL-FIELD cpu=";
-                            for &b in M {
-                                putchar(b);
-                            }
-                            ph(cpu_id as u64);
-                            const M2: &[u8] = b" pid=";
-                            for &b in M2 {
-                                putchar(b);
-                            }
-                            ph(unsafe { (*cur).pid() } as u64);
-                            const M3: &[u8] = b" was=";
-                            for &b in M3 {
-                                putchar(b);
-                            }
-                            ph(pc as u32 as u64);
-                            const M4: &[u8] = b" held_jiffies=";
-                            for &b in M4 {
-                                putchar(b);
-                            }
-                            ph(now.wrapping_sub(t0));
-                            const M5: &[u8] = b" face=";
-                            for &b in M5 {
-                                putchar(b);
-                            }
-                            putchar(if h_stale { b'H' } else { b'S' });
-                            putchar(b'\n');
-                            if s_stale {
-                                crate::dfx::leakorigin::report_softirq_origin(
-                                    b"PREEMPT-HEAL-SOFTIRQ",
-                                    cur,
-                                );
-                            }
-                            if h_stale {
-                                crate::dfx::leakorigin::report_hardirq_origin(
-                                    b"PREEMPT-HEAL-HARDIRQ",
-                                    cur,
-                                );
                             }
                         }
                     }
@@ -9488,549 +7168,41 @@ pub fn scheduler_tick() {
             }
     }
 
-    // Kernel-preemption hunt round 3 (2026-10-21, sc69+): sc69 falsified
-    // the "hook causes the leak" hypothesis — the leak reproduces with
-    // the IRQ-exit hook compiled out, so the producer is pre-existing.
-    // The static audit of every preempt_count add/sub site finds no
-    // unpaired path, so the remaining producers are runtime shapes: a
-    // replayed acquire (a task resumed at a stale point re-running a
-    // guard's fetch_add) or a direct wild write into thread_info. Both
-    // violate ONE invariant: with no kernel preemption, a task that is
-    // parked (current on NO CPU) can never legally hold a nonzero
-    // preempt_count — guards exist only on the executing task, and the
-    // do_exit R9-3 windows are dead/exiting by the time they park.
-    //
-    // Round 3b: keep per-task last-walk snapshots (count, parked) in a
-    // side table. A task parked for TWO consecutive walks whose count
-    // went 0 -> nonzero in between is the unambiguous wild-write proof
-    // (no code path can add to a parked task); a task that acquired its
-    // count while running narrows the producer to a replayed acquire in
-    // that 40 ms window. PARKED-LEAK reports every parked-nonzero task
-    // as before; the walk also stamps PARKWALK-ARMED once at boot so a
-    // silent logic failure cannot masquerade as "no hits".
-    {
-        struct ParkSnap {
-            task: core::sync::atomic::AtomicUsize,
-            count: core::sync::atomic::AtomicI32,
-            parked: core::sync::atomic::AtomicBool,
-            seen: core::sync::atomic::AtomicU64,
-            /// When this task was first seen parked with a nonzero
-            /// count (0 = not currently in that state) — drives the
-            /// parked-victim side of PREEMPT-HEAL.
-            bad_since: core::sync::atomic::AtomicU64,
-        }
-        static SNAPS: [ParkSnap; 1024] = {
-            const FN: ParkSnap = ParkSnap {
-                task: core::sync::atomic::AtomicUsize::new(0),
-                count: core::sync::atomic::AtomicI32::new(0),
-                parked: core::sync::atomic::AtomicBool::new(false),
-                seen: core::sync::atomic::AtomicU64::new(0),
-                bad_since: core::sync::atomic::AtomicU64::new(0),
-            };
-            [FN; 1024]
-        };
-        static PARKWALK_LAST: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        static PARKWALK_PRINT: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        static PARKWALK_ARMED: core::sync::atomic::AtomicBool =
-            core::sync::atomic::AtomicBool::new(false);
-        let now = crate::drivers::timer::get_jiffies();
-        let last = PARKWALK_LAST.load(core::sync::atomic::Ordering::Acquire);
-        if now.wrapping_sub(last) >= 4
-            && PARKWALK_LAST
-                .compare_exchange(
-                    last,
-                    now,
-                    core::sync::atomic::Ordering::AcqRel,
-                    core::sync::atomic::Ordering::Acquire,
-                )
-                .is_ok()
-        {
-            if !PARKWALK_ARMED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-                const MSG: &[u8] = b"PARKWALK-ARMED\n";
-                for &b in MSG {
-                    crate::dfx::taskdump::putc_brief(b);
-                }
-            }
-            // Walk epoch: a slot not refreshed for 2+ walks belongs to a
-            // dead/exited task and may be reclaimed for new tasks.
-            static WALK_EPOCH: core::sync::atomic::AtomicU64 =
-                core::sync::atomic::AtomicU64::new(0);
-            let epoch = WALK_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
-            // stress-port r3 census: one count per completed walk entry.
-            if crate::trace::EVENT_LEAKHUNT.armed()
-            {
-                PARKWALK_CENSUS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            }
-            struct Visit {
-                task: *mut crate::process::Task,
-                pc: i32,
-                running: bool,
-                // stress-port r8: was ANY cpu's ARCH tp register naming
-                // the task AT SAMPLE TIME? The slot-based "running" test
-                // alone cannot distinguish "parked" from "parking" — a
-                // voluntary sleeper inside its own __schedule (state set,
-                // own GRQ guard in hand, slot already flipped to next) is
-                // slotless yet very much executing. tpexec=1 on a
-                // parked-classified sample proves the sample caught that
-                // transient (benign); tpexec=0 with pc!=0 is the genuine
-                // wild-write/lying-slot face. Sampled here, not at print
-                // time — the µs-scale window closes long before the
-                // walk's post-processing runs (the r7 datum's report-time
-                // tp=-1 was exactly this latency artifact).
-                tp_named: bool,
-            }
-            // The pid-hash walk holds bucket locks; do the side-table
-            // bookkeeping after collecting the snapshot (no locks held
-            // while touching SNAPS beyond atomics).
-            let mut visited: [Option<Visit>; 128] = [const { None }; 128];
-            let mut nvisited = 0usize;
-            crate::process::pid_hash::pid_hash_for_each_task_try(|task| {
-                {
-                    let pid = task.pid();
-                    if pid == 0 || pid == TASK_POISON {
-                        return;
-                    }
-                    // Skip the do_exit R9-3 windows: DEAD/ZOMBIE (and
-                    // anything PF_EXITING) may park with a transient
-                    // count while the exit path unwinds.
-                    if task.state().is_dead()
-                        || (task.ti_flags()
-                            & crate::process::task::task_flags::TaskFlags::PF_EXITING
-                                .bits()
-                            != 0)
-                    {
-                        return;
-                    }
-                    let pc = task.preempt_count();
-                    let mut running = false;
-                    let mut tp_named = false;
-                    // The side-table stores raw identity — recover the
-                    // pointer from the walk reference (same value).
-                    let task = task as *const crate::process::Task
-                        as *mut crate::process::Task;
-                    for c in 0..crate::config::MAX_CPUS {
-                        if cpu_state(c).current == task {
-                            running = true;
-                        }
-                        if crate::arch::cpu::get_thread_id_of(c) as *mut crate::process::Task
-                            == task
-                        {
-                            tp_named = true;
-                        }
-                    }
-                    // s14 (canary r1 msgstress01 capture): a task being
-                    // switched OUT is slotless from the pick's slot
-                    // publish until context_switch finishes saving it —
-                    // and it LEGITIMATELY holds the GRQ guard (count >= 1)
-                    // in the sub-window before the lock release. The
-                    // walk classified that shape as "parked with a
-                    // nonzero count" and PARKED-WILDWRITE fired on a
-                    // state=RUNNING task (legal preemption switch-out),
-                    // burning the print's "no in-tree path can do this"
-                    // evidentiary value. R63's SWITCHING_OUT marker
-                    // names exactly this window — treat it as running,
-                    // for the wildwrite test AND the 4 s PARKED-HEAL
-                    // (healing a mid-switch-out task's count to zero
-                    // would re-open preemption inside its spinlock
-                    // section and underflow the guard drop).
-                    if !running && task_is_mid_switch_out(task) {
-                        running = true;
-                    }
-                    // Sample up to 128 tasks per walk, biased to the
-                    // interesting ones (nonzero count) so the table sees
-                    // leak transitions even under heavy task churn.
-                    if nvisited < 128 {
-                        let interesting = pc != 0;
-                        if interesting || (nvisited < 32) {
-                            visited[nvisited] =
-                                Some(Visit { task, pc, running, tp_named });
-                            nvisited += 1;
-                        }
-                    }
-                    // stress-port r3 census (hunt2 postmortem): the walk
-                    // printed ZERO parked-nonzero sightings in a boot that
-                    // stranded pid 307 for 100 s — record what the walk
-                    // actually observes so the next strand's log answers
-                    // "was the victim invisible to the walk, or clean?"
-                    // (visibly clean supports the resume-time
-                    // stale-bar false-fire, not a parked leak).
-                    if crate::trace::EVENT_LEAKHUNT.armed()
-                    {
-                        crate::sched::sched::PARKWALK_CENSUS[1]
-                            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        if pc != 0 && !running {
-                            crate::sched::sched::PARKWALK_CENSUS[2]
-                                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                }
-            });
-            for v in visited.iter().take(nvisited) {
-                let Visit { task, pc, running, tp_named } = match v {
-                    Some(x) => x,
-                    None => continue,
-                };
-                // Find or (re)claim a slot.
-                let mut mine: Option<&ParkSnap> = None;
-                let mut free: Option<&ParkSnap> = None;
-                for s in SNAPS.iter() {
-                    let key = s.task.load(core::sync::atomic::Ordering::Relaxed);
-                    if key == *task as usize {
-                        mine = Some(s);
-                        break;
-                    }
-                    if key == 0 && free.is_none() {
-                        free = Some(s);
-                    }
-                }
-                let slot = match mine {
-                    Some(s) => Some(s),
-                    None => free,
-                };
-                let mut wildwrite_shape = false;
-                if let Some(s) = slot {
-                    let key = s.task.load(core::sync::atomic::Ordering::Relaxed);
-                    if key == *task as usize {
-                        let prev_pc =
-                            s.count.load(core::sync::atomic::Ordering::Relaxed);
-                        let prev_parked =
-                            s.parked.load(core::sync::atomic::Ordering::Relaxed);
-                        // Parked for two consecutive walks with a
-                        // 0 -> nonzero count transition in between: no
-                        // in-tree code path can do this. Wild write.
-                        wildwrite_shape =
-                            prev_parked && !*running && prev_pc == 0 && *pc != 0;
-                    } else if s.task
-                        .compare_exchange(
-                            0,
-                            *task as usize,
-                            core::sync::atomic::Ordering::AcqRel,
-                            core::sync::atomic::Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        s.seen.store(epoch, core::sync::atomic::Ordering::Relaxed);
-                    }
-                    // Reclaim check happens lazily at claim time below.
-                }
-                if let Some(s) = slot {
-                    s.count.store(*pc, core::sync::atomic::Ordering::Relaxed);
-                    s.parked.store(!*running, core::sync::atomic::Ordering::Relaxed);
-                    s.seen.store(epoch, core::sync::atomic::Ordering::Relaxed);
-                }
-                // Parked-victim PREEMPT-HEAL (round 3d): the tick-side
-                // heal keys on the per-CPU LEAK slot, which resets every
-                // time the victim migrates or parks at a user boundary —
-                // sc71 showed exactly that (pid 0x13c parked with count 1
-                // for minutes, migrating between CPUs, never reaching the
-                // 10 s same-CPU window). This side keys on the TASK: a
-                // task seen parked (current on NO cpu) with a nonzero
-                // base count for 4 s of consecutive walks gets its count
-                // zeroed. A parked task holds no legal guard (guards live
-                // on the executing task), so the count is phantom by
-                // definition; zeroing lets the sleeper actually sleep.
-                // stress-port r8: a task whose arch tp register names it
-                // IS executing (its guard is live) — never heal it.
-                if let Some(s) = slot {
-                    if !*running && !*tp_named && *pc != 0 {
-                        let bad0 = s.bad_since.load(core::sync::atomic::Ordering::Relaxed);
-                        if bad0 == 0 {
-                            s.bad_since.store(now, core::sync::atomic::Ordering::Relaxed);
-                        } else if now.wrapping_sub(bad0) >= 400 {
-                            unsafe { (**task).ti_preempt_count_zero(); }
-                            s.bad_since.store(0, core::sync::atomic::Ordering::Relaxed);
-                            use crate::dfx::taskdump::putc_brief as putchar;
-                            fn ph(v: u64) {
-                                use crate::dfx::taskdump::putc_brief as putchar;
-                                for sh in (0..16).rev() {
-                                    let n = ((v >> (sh * 4)) & 0xF) as u8;
-                                    putchar(if n < 10 {
-                                        b'0' + n
-                                    } else {
-                                        b'a' + n - 10
-                                    });
-                                }
-                            }
-                            const M: &[u8] = b"\nPARKED-HEAL pid=";
-                            for &b in M {
-                                putchar(b);
-                            }
-                            ph(unsafe { (**task).pid() } as u64);
-                            const M2: &[u8] = b" was=";
-                            for &b in M2 {
-                                putchar(b);
-                            }
-                            ph(*pc as u32 as u64);
-                            const M3: &[u8] = b" held_jiffies=";
-                            for &b in M3 {
-                                putchar(b);
-                            }
-                            ph(now.wrapping_sub(bad0));
-                            putchar(b'\n');
-                        }
-                    } else {
-                        s.bad_since.store(0, core::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                if wildwrite_shape {
-                    // Report immediately, not rate-gated: this is the
-                    // proof event.
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    fn ph(v: u64) {
-                        use crate::dfx::taskdump::putc_brief as putchar;
-                        for sh in (0..16).rev() {
-                            let n = ((v >> (sh * 4)) & 0xF) as u8;
-                            putchar(if n < 10 {
-                                b'0' + n
-                            } else {
-                                b'a' + n - 10
-                            });
-                        }
-                    }
-                    const M: &[u8] = b"\nPARKED-WILDWRITE pid=";
-                    for &b in M {
-                        putchar(b);
-                    }
-                    ph(unsafe { (**task).pid() } as u64);
-                    const M2: &[u8] = b" pc=";
-                    for &b in M2 {
-                        putchar(b);
-                    }
-                    ph(*pc as u32 as u64);
-                    // stress-port r8: tpexec=1 => the sample caught the
-                    // task EXECUTING (its own park in flight — the
-                    // slot-based classification is the artifact);
-                    // tpexec=0 => genuinely parked at sample time.
-                    const M2b: &[u8] = b" tpexec=";
-                    for &b in M2b {
-                        putchar(b);
-                    }
-                    ph(*tp_named as u64);
-                    putchar(b'\n');
-                }
-                if *running || *pc == 0 {
-                    continue;
-                }
-                // Parked with a live count: report, rate-gated to one
-                // line per 2 s (direct console — IRQ context).
-                let lp = PARKWALK_PRINT.load(core::sync::atomic::Ordering::Acquire);
-                if now.wrapping_sub(lp) >= 20
-                    && PARKWALK_PRINT
-                        .compare_exchange(
-                            lp,
-                            now,
-                            core::sync::atomic::Ordering::AcqRel,
-                            core::sync::atomic::Ordering::Acquire,
-                        )
-                        .is_ok()
-                {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    fn ph(v: u64) {
-                        use crate::dfx::taskdump::putc_brief as putchar;
-                        for sh in (0..16).rev() {
-                            let n = ((v >> (sh * 4)) & 0xF) as u8;
-                            putchar(if n < 10 {
-                                b'0' + n
-                            } else {
-                                b'a' + n - 10
-                            });
-                        }
-                    }
-                    const M: &[u8] = b"\nPARKED-LEAK pid=";
-                    for &b in M {
-                        putchar(b);
-                    }
-                    ph(unsafe { (**task).pid() } as u64);
-                    const M2: &[u8] = b" pc=";
-                    for &b in M2 {
-                        putchar(b);
-                    }
-                    ph(*pc as u32 as u64);
-                    const M3: &[u8] = b" state=";
-                    for &b in M3 {
-                        putchar(b);
-                    }
-                    ph(unsafe { (**task).state().bits() } as u64);
-                    const M4: &[u8] = b" tcpu=";
-                    for &b in M4 {
-                        putchar(b);
-                    }
-                    ph(unsafe { (**task).ti_cpu() } as u32 as u64);
-                    const M4b: &[u8] = b" tpexec=";
-                    for &b in M4b {
-                        putchar(b);
-                    }
-                    ph(*tp_named as u64);
-                    putchar(b'\n');
-                    // rux:leakhunt (retired dfx=leakhunt): name the acquire site of the leaked
-                    // count (last PREEMPT_OFFSET acquire on this task).
-                    crate::dfx::leakorigin::report_parked_site(*task);
-                }
-            }
-            // Lazily reclaim slots whose tasks missed 2+ walks.
-            for s in SNAPS.iter() {
-                let key = s.task.load(core::sync::atomic::Ordering::Relaxed);
-                if key != 0 {
-                    let seen = s.seen.load(core::sync::atomic::Ordering::Relaxed);
-                    if epoch.wrapping_sub(seen) > 2 {
-                        let _ = s.task.compare_exchange(
-                            key,
-                            0,
-                            core::sync::atomic::Ordering::AcqRel,
-                            core::sync::atomic::Ordering::Acquire,
-                        );
-                    }
-                }
-            }
-            // stress-port r3 census print: every 1000 walks while
-            // rux:leakhunt (retired dfx=leakhunt) is armed (direct console — IRQ context).
-            if crate::trace::EVENT_LEAKHUNT.armed()
-                && epoch % 1000 == 0
-            {
-                use crate::dfx::taskdump::putc_brief as putchar;
-                fn pdec(mut v: u64) {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    let mut buf = [0u8; 20];
-                    let mut n = 0;
-                    if v == 0 {
-                        putchar(b'0');
-                        return;
-                    }
-                    while v > 0 {
-                        buf[n] = b'0' + (v % 10) as u8;
-                        v /= 10;
-                        n += 1;
-                    }
-                    while n > 0 {
-                        n -= 1;
-                        putchar(buf[n]);
-                    }
-                }
-                for &b in b"\nPARKWALK-CENSUS walks=" {
-                    putchar(b);
-                }
-                pdec(PARKWALK_CENSUS[0].load(core::sync::atomic::Ordering::Relaxed));
-                for &b in b" obs=" {
-                    putchar(b);
-                }
-                pdec(PARKWALK_CENSUS[1].load(core::sync::atomic::Ordering::Relaxed));
-                for &b in b" parkednz=" {
-                    putchar(b);
-                }
-                pdec(PARKWALK_CENSUS[2].load(core::sync::atomic::Ordering::Relaxed));
-                putchar(b'\n');
-            }
-        }
-    }
+    // PER-CPU MIGRATION: the parkwalk (Kernel-preemption hunt round 3,
+    // the PARKED-LEAK / PARK-WILDWRITE detector + the 4 s PARKED-HEAL)
+    // retired with the per-task count. Every one of its adjudications
+    // keyed on "a parked task's preempt_count" — a quantity that no
+    // longer exists (the count is this cpu's word and belongs to the
+    // executing context). A per-CPU word held past the tick report bar
+    // is named by the PREEMPT-LEAK window above; underflow reports name
+    // any unpaired release at its own drop site.
 
-    // R84 (R74 producer-#2 hunt): the R83 idle-loop audit never ran
-    // under the dbus storm (all harts busy) — validate headers from the
-    // tick itself: current task every tick, full pid-hash walk every 4
-    // jiffies, heap fingerprint scan every 64 jiffies (all CAS-gated
-    // inside; try-locked walks so IRQ context is safe).
-    #[cfg(feature = "riscv64")]
-    crate::dfx::r83hunt::sched_tick_audit();
-
-    // Poll UART for pending data — MUST be before current check.
-    if crate::console::uart_has_data() {
-        crate::console::read_waitq().wake_up_one();
-    }
-
-    // Update load average (auto-throttled to every 5 seconds).
-    crate::fs::procfs::loadavg::update_load_avg();
-
-    // R18-3b: full context line for correlation.
-    // R18-3: per-tick canary check — DIAGNOSED (r18): pid 305's call
-    // chain legitimately reaches the stack's deepest 8 bytes; frames spill
-    // into the adjacent heap page (the children-list zeroing engine).
-    // First-hit-only reporting; the fix is stack-size/depth work (r19).
-    if let Some(t) = crate::sched::current() {
-        unsafe {
-            let bottom = (*t).kernel_stack_bottom();
-            if bottom != 0 {
-                let v = core::ptr::read_volatile(bottom as *const u64);
-                static REPORTED: core::sync::atomic::AtomicBool =
-                    core::sync::atomic::AtomicBool::new(false);
-                if v != 0xCAFE_F00D_DEAD_BEEF
-                    && v != 0
-                    && !REPORTED.swap(true, core::sync::atomic::Ordering::AcqRel)
-                {
-                    use crate::console::putchar;
-                    const MSG: &[u8] = b"TICK-CANARY pid=";
-                    for &b in MSG { putchar(b); }
-                    let pid = (*t).pid();
-                    let mut vv = pid as usize;
-                    if vv == 0 { putchar(b'0'); }
-                    let mut dd = [0u8; 10]; let mut kk = 0;
-                    while vv > 0 { dd[kk] = b'0' + (vv % 10) as u8; kk += 1; vv /= 10; }
-                    while kk > 0 { kk -= 1; putchar(dd[kk]); }
-                    const M2: &[u8] = b" v=0x";
-                    for &b in M2 { putchar(b); }
-                    let mut sh = 64;
-                    while sh > 0 { sh -= 4; let nb = ((v >> sh) & 0xF) as u8; putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 }); }
-                    putchar(b'\n');
-                    // R18-6: consistency — bottom vs live kernel_stack.
-                    const M0: &[u8] = b" bottom=0x";
-                    for &b in M0 { putchar(b); }
-                    {
-                        let b2 = bottom;
-                        let mut sh0 = 64;
-                        while sh0 > 0 { sh0 -= 4; let nb = ((b2 >> sh0) & 0xF) as u8; putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 }); }
-                    }
-                    const M6: &[u8] = b" ks=0x";
-                    for &b in M6 { putchar(b); }
-                    {
-                        let ks = match unsafe { (*t).get_kernel_stack() } { Some(p) => p as usize, None => 0 };
-                        let mut sh = 64;
-                        while sh > 0 { sh -= 4; let nb = ((ks >> sh) & 0xF) as u8; putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 }); }
-                    }
-                    putchar(b'\n');
-                    // R18-5: the interrupted epc — if the smash is fresh,
-                    // the victim was executing in the deep chain RIGHT NOW.
-                    const M5: &[u8] = b" epc=0x";
-                    for &b in M5 { putchar(b); }
-                    {
-                        use crate::arch::trap::current_pt_regs;
-                        use crate::arch::pt_regs::PtRegs;
-                        let pr = current_pt_regs() as *const PtRegs;
-                        if !pr.is_null() {
-                            let e = unsafe { (*pr).instruction_pointer() };
-                            let mut sh = 64;
-                            while sh > 0 { sh -= 4; let nb = ((e >> sh) & 0xF) as u8; putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 }); }
-                        }
-                    }
-                    putchar(b'\n');
-                    // R18-4: frame count + deepest symbols at smash time.
-                    let mut frames = 0u32;
-                    crate::dfx::backtrace::walk_stack_trace(&mut |pc, _fp| {
-                        frames += 1;
-                        if frames <= 6 {
-                            const M3: &[u8] = b" f=0x";
-                            for &b in M3 { putchar(b); }
-                            let mut sh = 64;
-                            while sh > 0 { sh -= 4; let nb = ((pc >> sh) & 0xF) as u8; putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 }); }
-                        }
-                    });
-                    const M4: &[u8] = b" frames=";
-                    for &b in M4 { putchar(b); }
-                    let mut vv = frames;
-                    if vv == 0 { putchar(b'0'); }
-                    let mut dd = [0u8; 6]; let mut kk = 0;
-                    while vv > 0 { dd[kk] = b'0' + (vv % 10) as u8; kk += 1; vv /= 10; }
-                    while kk > 0 { kk -= 1; putchar(dd[kk]); }
-                    putchar(b'\n');
-                    // repair so we report once
-                    core::ptr::write_volatile(bottom as *mut u64, 0xCAFE_F00D_DEAD_BEEF);
-                }
-            }
-        }
-    }
-
-    // freed-task lane (2026-11-15, live capture): this slot-resolved
-    // `current` is the dereferencer that MUTATED a freed Task page in
-    // the dio_read storm — a lying slot (task freed after its on_cpu
+    // SCRIBBLE-HUNT RESTORATION (2026-11-29): the preempt_count removal
+    // sweep (385eddfab) deleted this entire per-current-task tick region
+    // along with the heal machinery that preceded it. Nothing in it is
+    // keyed on a per-task preempt_count — it is the tick-side
+    // ACCOUNTING engine, and its deletion broke the scheduler three
+    // ways, all captured live on the pbench stock board (the p5e
+    // strand/scribble family, fsperf lane hand-off):
+    //   1. CFS charge + slice preemption (update_curr + the Linux
+    //      check_preempt_tick delta_exec > slice test) gone: a running
+    //      task's sum_exec_runtime/vruntime freeze at pick (census:
+    //      act=0ms forever, vr/ts frozen, need_resched never set) and
+    //      NOTHING ever tick-preempts it. Any runnable task left linked
+    //      against a busy incumbent with no further wake events (the
+    //      p5e shape: EAGAIN-spin reader child vs woken-but-unscheduled
+    //      parent, both pinned to one cpu) strands FOREVER — the
+    //      silent-strand face b.
+    //   2. RR slice rotation, Deadline CBS throttle, RT bandwidth
+    //      accounting and the cgroup v2 cpu controller tick — all dead
+    //      (rt_bandwidth_tick/cgroup_cpu_tick had ZERO callers left).
+    //   3. RLIMIT_CPU SIGXCPU, ITIMER_VIRTUAL/PROF and the POSIX
+    //      CLOCK_PROCESS/THREAD_CPUTIME_ID timers never fire (their
+    //      sum_exec_runtime never advanced either).
+    // Restored verbatim from 385eddfab^ (pre-sweep tree) — the block is
+    // self-contained, keeps its own history comments, and compiles
+    // against the current edges (task_shared/task_mut, lock_irqsave_
+    // site, grq_site(GRQ_CALLER_TICK, GRQ_STEP_TRY)) unchanged.
     // cleared, slot never re-published) fed Task::rlimit() a painted
     // page; the lock bracket inside rlimit() fetched +1/-1 on the
     // 0xc3c3c3c3 paint (PREEMPT-UNDERFLOW count_was=0xc3c3c3c4,
@@ -10045,22 +7217,15 @@ pub fn scheduler_tick() {
         // SAFETY: read at compile-time Task offsets in the kernel
         // linear map (same contract as the R127 screen / poison probe
         // — cannot fault).
-        let ghost = unsafe {
-            let pid = core::ptr::read_volatile(
-                (current as *const u8)
-                    .add(crate::process::task::task_offsets::TASK_PID) as *const u32,
-            );
-            let state = core::ptr::read_volatile(
-                (current as *const u8)
-                    .add(crate::process::task::task_offsets::TASK_STATE) as *const u32,
-            );
+        let ghost = {
+            let (pid, state) = crate::sched::edges::task_poison_pair_volatile(current);
             pid == TASK_POISON || state == TASK_POISON
         };
         if ghost {
             static GHOST_N: core::sync::atomic::AtomicU32 =
                 core::sync::atomic::AtomicU32::new(0);
             if GHOST_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                use crate::dfx::taskdump::putc_brief as putchar;
+                use crate::debug::taskdump::putc_brief as putchar;
                 const M: &[u8] = b"\nTICK-GHOST-CURRENT cpu=";
                 for &b in M {
                     putchar(b);
@@ -10113,24 +7278,27 @@ pub fn scheduler_tick() {
     // context follows the posix-timer precedent (timer.rs softirq calls
     // send_signal directly). Kernel threads and idle carry RLIM_INFINITY
     // and skip the check entirely.
-    unsafe {
+    {
+        // INV-SCE-2: the rlimit cgroup-tick check reads the current
+        // task's own fields.
+        let current_t = crate::sched::edges::task_shared(current);
         let (soft, hard) =
-            (*current).rlimit(crate::process::task::rlimit_res::CPU);
+            current_t.rlimit(crate::process::task::rlimit_res::CPU);
         if soft != u64::MAX || hard != u64::MAX {
-            let secs = (*current)
+            let secs = current_t
                 .sched_entity()
                 .sum_exec_runtime
                 .load(core::sync::atomic::Ordering::Acquire)
                 / 1_000_000_000;
             if hard != u64::MAX && secs >= hard {
                 let _ = crate::signal::send_signal(
-                    (*current).pid() as u32,
+                    crate::sched::edges::task_shared(current).pid() as u32,
                     crate::signal::Signal::SIGKILL as i32,
                 );
-            } else if soft != u64::MAX && secs >= soft && secs > (*current).cpu_time_last_sigxcpu() {
-                (*current).set_cpu_time_last_sigxcpu(secs);
+            } else if soft != u64::MAX && secs >= soft && secs > crate::sched::edges::task_shared(current).cpu_time_last_sigxcpu() {
+                current_t.set_cpu_time_last_sigxcpu(secs);
                 let _ = crate::signal::send_signal(
-                    (*current).pid() as u32,
+                    crate::sched::edges::task_shared(current).pid() as u32,
                     crate::signal::Signal::SIGXCPU as i32,
                 );
             }
@@ -10144,28 +7312,29 @@ pub fn scheduler_tick() {
     // split, so both track the same total. Delivery follows the
     // RLIMIT_CPU / posix-timer precedent (send_signal from tick context).
     // A one-shot (interval==0) disarms after firing.
-    unsafe {
-        let se = (*current).sched_entity();
+    {
+        let current_t = crate::sched::edges::task_shared(current);
+        let se = current_t.sched_entity();
         let now = se.sum_exec_runtime.load(core::sync::atomic::Ordering::Acquire);
-        let virt_deadline = (*current).itimer_virt[0].load(core::sync::atomic::Ordering::Acquire);
+        let virt_deadline = current_t.itimer_virt[0].load(core::sync::atomic::Ordering::Acquire);
         if virt_deadline != 0 && now >= virt_deadline {
             let interval =
-                (*current).itimer_virt[1].load(core::sync::atomic::Ordering::Acquire);
+                current_t.itimer_virt[1].load(core::sync::atomic::Ordering::Acquire);
             let next = if interval != 0 { now + interval } else { 0 };
-            (*current).itimer_virt[0].store(next, core::sync::atomic::Ordering::Release);
+            current_t.itimer_virt[0].store(next, core::sync::atomic::Ordering::Release);
             let _ = crate::signal::send_signal(
-                (*current).pid() as u32,
+                crate::sched::edges::task_shared(current).pid() as u32,
                 crate::signal::Signal::SIGVTALRM as i32,
             );
         }
-        let prof_deadline = (*current).itimer_prof[0].load(core::sync::atomic::Ordering::Acquire);
+        let prof_deadline = current_t.itimer_prof[0].load(core::sync::atomic::Ordering::Acquire);
         if prof_deadline != 0 && now >= prof_deadline {
             let interval =
-                (*current).itimer_prof[1].load(core::sync::atomic::Ordering::Acquire);
+                current_t.itimer_prof[1].load(core::sync::atomic::Ordering::Acquire);
             let next = if interval != 0 { now + interval } else { 0 };
-            (*current).itimer_prof[0].store(next, core::sync::atomic::Ordering::Release);
+            current_t.itimer_prof[0].store(next, core::sync::atomic::Ordering::Release);
             let _ = crate::signal::send_signal(
-                (*current).pid() as u32,
+                crate::sched::edges::task_shared(current).pid() as u32,
                 crate::signal::Signal::SIGPROF as i32,
             );
         }
@@ -10177,7 +7346,7 @@ pub fn scheduler_tick() {
         // — if the interrupted task holds the lock (mid timer_settime),
         // spinning for it would self-deadlock the CPU. A skipped check
         // simply re-runs on the next tick.
-        if let Some(posix_timers) = (*current).posix_timers.try_lock() {
+        if let Some(posix_timers) = current_t.posix_timers.try_lock() {
             for pt in posix_timers.iter() {
                 let deadline = pt.cputime_deadline_ns.load(core::sync::atomic::Ordering::Acquire);
                 if deadline != 0 && now >= deadline {
@@ -10187,7 +7356,7 @@ pub fn scheduler_tick() {
                     pt.cputime_deadline_ns.store(next, core::sync::atomic::Ordering::Release);
                     if pt.sigev_notify != 1 && pt.sigev_signo > 0 {
                         let _ = crate::signal::send_signal(
-                            (*current).pid() as u32,
+                            crate::sched::edges::task_shared(current).pid() as u32,
                             pt.sigev_signo,
                         );
                     }
@@ -10201,9 +7370,6 @@ pub fn scheduler_tick() {
     // ticking cpu charges ITS OWN rt_rq budget.
     rt_bandwidth_tick(crate::arch::cpu_id() as u64 as usize, current);
 
-    // timer-gap lane: pinned-RT wedge-state dump (rt2xdbg=1-gated).
-    rt_wedge_dump_tick(crate::arch::cpu_id() as u64 as usize);
-
     // cgroup v2 cpu controller (U1b): charge this tick into the current
     // task's cgroup chain, roll quota periods over / unthrottle, and
     // force a resched when the chain is (or was) throttled so the CPU
@@ -10212,10 +7378,11 @@ pub fn scheduler_tick() {
         set_need_resched();
     }
 
-    // SAFETY: current is this_cpu().current, a valid Task pointer set during CPU init;
-    // null check above; we only touch fields appropriate for the current CPU's task.
-    unsafe {
-        let policy = (*current).policy();
+    // current is this_cpu().current, a valid Task pointer set during CPU
+    // init; null check above; fields of the current CPU's task (INV-SCE-2).
+    {
+        let current = crate::sched::edges::task_shared(current);
+        let policy = current.policy();
 
         match policy {
             SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
@@ -10230,10 +7397,10 @@ pub fn scheduler_tick() {
                     // R20-6: see __schedule — only the CPU whose task owns
                     // the single cfs_rq.curr slot charges through it; every
                     // CPU charges its own current task exactly once.
-                    if grq_guard.cfs_rq.get_curr() == current {
+                    if grq_guard.cfs_rq.get_curr() == core::ptr::from_ref(current) as *mut Task {
                         grq_guard.cfs_rq.update_curr(now);
                     } else {
-                        let se = (*current).sched_entity();
+                        let se = crate::sched::edges::task_shared(current).sched_entity();
                         let delta = se.update_exec_runtime(now);
                         if delta > 0 {
                             se.update_vruntime(delta);
@@ -10265,7 +7432,7 @@ pub fn scheduler_tick() {
                     // `timeline_count + 1 > 1` = `timeline_count > 0`
                     // here — at least one OTHER queued CFS task.
                     if grq_guard.cfs_rq.nr_running() > 0 {
-                        let se = (*current).sched_entity();
+                        let se = crate::sched::edges::task_shared(current).sched_entity();
                         let slice_ns = grq_guard.cfs_rq.sched_slice(se);
                         let sum =
                             se.sum_exec_runtime.load(core::sync::atomic::Ordering::Acquire);
@@ -10283,7 +7450,7 @@ pub fn scheduler_tick() {
                 }
             }
             SchedPolicy::Rr => {
-                let rt_entity = (*current).rt_entity();
+                let rt_entity = crate::sched::edges::task_shared(current).rt_entity();
                 let remaining = rt_entity.dec_time_slice();
                 if remaining == 0 {
                     rt_entity.reset_time_slice();
@@ -10301,7 +7468,7 @@ pub fn scheduler_tick() {
                     //      resume a zombie.
                     // current is paused on THIS CPU inside the IRQ, so the
                     // state read is race-free.
-                    if (*current).state() == TaskState::new(TaskState::RUNNING) {
+                    if crate::sched::edges::task_shared(current).state() == TaskState::new(TaskState::RUNNING) {
                         let mut grq_guard = grq().lock_irqsave_site(grq_site(GRQ_CALLER_TICK, GRQ_STEP_TRY));
                         // R39: propagate the insert result and pair the
                         // grq.nr_running count. The rotation links a RUNNING
@@ -10310,7 +7477,7 @@ pub fn scheduler_tick() {
                         // there never fires) — every RR rotation leaked one
                         // count from the atomic, drift that any future
                         // reader of grq.nr_running would inherit.
-                        if grq_guard.rt_rq.enqueue(current, false) {
+                        if grq_guard.rt_rq.enqueue(core::ptr::from_ref(current) as *mut Task, false) {
                             grq_guard.nr_running.fetch_add(
                                 1,
                                 core::sync::atomic::Ordering::Relaxed,
@@ -10326,14 +7493,14 @@ pub fn scheduler_tick() {
             }
             SchedPolicy::Deadline => {
                 let now = crate::sched::fair::sched_clock();
-                let dl_entity = (*current).dl_entity();
+                let dl_entity = crate::sched::edges::task_shared(current).dl_entity();
                 let delta = now - dl_entity.exec_start.load(core::sync::atomic::Ordering::Relaxed);
                 dl_entity.exec_start.store(now, core::sync::atomic::Ordering::Release);
                 if !dl_entity.consume_runtime(delta) {
                     // Batch 8 (CBS): budget exhausted — throttle (state left
                     // INTERRUPTIBLE, replenish timer armed at the deadline)
                     // and leave the CPU to lower classes.
-                    dl_throttle(current);
+                    dl_throttle(crate::sched::edges::task_mut(core::ptr::from_ref(current) as *mut Task));
                     set_need_resched();
                 }
             }
@@ -10343,177 +7510,50 @@ pub fn scheduler_tick() {
 
 // ==================== Context Switch ====================
 
-unsafe fn context_switch(prev: &mut Task, next: &mut Task) {
+fn context_switch(prev: &mut Task, next: &mut Task) {
     let cpu_id = crate::arch::cpu_id() as u64 as usize;
-    pick_trace(next, 5);
 
     // cctx probe: CW_N counted here; the phase stamps live inside
     // arch::context::context_switch (the phases — FPU save, CR3, MSRs,
     // asm switch, FPU restore — are arch-local).
-    crate::dfx::cctx::bump(&crate::dfx::cctx::CW_N);
+    crate::debug::cctx::bump(&crate::debug::cctx::CW_N);
 
     // forkprof (cmdline forkprof=1): consume a pending wake stamp —
     // wake->switch-in is the latency the fork/exit handoff pays.
-    if crate::dfx::forkprof::on() {
-        crate::dfx::forkprof::consume_wake((*next).pid());
-        crate::dfx::forkprof::trace(crate::dfx::forkprof::T_CTXSW_IN, (*next).pid());
+    if crate::debug::forkprof::on() {
+        crate::debug::forkprof::consume_wake(next.pid());
+        crate::debug::forkprof::trace(crate::debug::forkprof::T_CTXSW_IN, next.pid());
     }
 
-    // Leak-hunt round 3f: __schedule's discipline refuses to switch out
-    // any non-dead task with a nonzero preempt_count, so a prev reaching
-    // here with a live count means a DISCIPLINE-BYPASSING switch just
-    // happened — the exact event whose guard then drops in another task's
-    // context (the leak producer's other half). One compare + rare print;
-    // rate-gated direct console.
-    {
-        let pc = (*prev).preempt_count();
-        if pc != 0 && !(*prev).state().is_dead() {
-            static LAST: core::sync::atomic::AtomicU64 =
-                core::sync::atomic::AtomicU64::new(0);
-            let now = crate::drivers::timer::get_jiffies();
-            let last = LAST.load(core::sync::atomic::Ordering::Acquire);
-            if now.wrapping_sub(last) >= 20
-                && LAST
-                    .compare_exchange(
-                        last,
-                        now,
-                        core::sync::atomic::Ordering::AcqRel,
-                        core::sync::atomic::Ordering::Acquire,
-                    )
-                    .is_ok()
-            {
-                use crate::dfx::taskdump::putc_brief as putchar;
-                fn ph(v: u64) {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    for sh in (0..16).rev() {
-                        let n = ((v >> (sh * 4)) & 0xF) as u8;
-                        putchar(if n < 10 {
-                            b'0' + n
-                        } else {
-                            b'a' + n - 10
-                        });
-                    }
-                }
-                const M: &[u8] = b"\nSWITCH-COUNT-LEAK prev_pid=";
-                for &b in M {
-                    putchar(b);
-                }
-                ph((*prev).pid() as u64);
-                const M2: &[u8] = b" pc=";
-                for &b in M2 {
-                    putchar(b);
-                }
-                ph(pc as u32 as u64);
-                const M3: &[u8] = b" next_pid=";
-                for &b in M3 {
-                    putchar(b);
-                }
-                ph((*next).pid() as u64);
-                putchar(b'\n');
-            }
-        }
-    }
+    // PER-CPU MIGRATION: the Leak-hunt round 3f SWITCH-COUNT-LEAK check
+    // (prev carrying a nonzero count into the switch) retired — the
+    // count is cpu state; the only brackets on the word at switch time
+    // are the scheduler's own (schedule()'s base-holdout gate upstream
+    // refuses anything else, the reference's __schedule_bug boundary).
 
     // R65 hunt (garbage-next guard): __switch_to saves callee registers
     // through `prev` and resumes through `next` (thread.sp/ret_addr are
-    // read from it), so a non-Task pointer here IS the self-propagating
-    // cross-stack engine (x86-scribble3 ring capture: PUB events whose
-    // prev/next are kernel-stack addresses, 0x18 apart). Refuse the
-    // garbage resume — switch to this CPU's idle task instead — and
-    // report; the pick-side seed tripwire names the producer.
-    #[cfg(feature = "x86_64")]
-    let next: &mut Task = {
-        let np = next as *mut Task;
-        if crate::trace::EVENT_SCRIBBLE.armed()
-            && !crate::dfx::scribble::task_plausible(np)
-        {
-            crate::dfx::scribble::bad_switch_arg(1, np as u64, prev as *mut Task as u64);
-            let idle = cpu_state(cpu_id).idle;
-            if !idle.is_null() {
-                // Keep the ownership slots consistent with what actually
-                // resumes (__schedule already published the garbage next
-                // into the sched slot before calling us).
-                this_cpu_mut().current = idle;
-                // r11: supersede the garbage pick's generation (probe
-                // path; the slot tag stays as the probe left it).
-                pick_gen_supersede(cpu_id, idle);
-                &mut *idle
-            } else {
-                // No idle pointer (early boot): freeze for gdb.
-                crate::dfx::scribble::scribble_switch_park(np as u64, 1);
-                &mut *np
-            }
-        } else {
-            next
-        }
-    };
+    // read from it).
+    let next: &mut Task = next;
 
-    (*next).set_ti_cpu(cpu_id as i32);
+    next.set_ti_cpu(cpu_id as i32);
 
     // /proc/stat "ctxt" + the per-task voluntary/involuntary switch
     // counters (Linux's __schedule accounting). The task being switched
     // OUT is the one that is charged: it blocked (voluntary) or was
     // preempted while still runnable (involuntary).
-    crate::fs::procfs::stat::note_switch(&*prev);
+    crate::fs::procfs::stat::note_switch(prev);
 
-    if (*next).is_fork_child() {
-        (*next).clear_fork_child();
+    if next.is_fork_child() {
+        next.clear_fork_child();
     }
 
-    crate::arch::context::context_switch(prev, next);
+    crate::sched::edges::arch_context_switch(prev, next);
 }
 
-#[no_mangle]
-pub extern "C" fn schedule_tail(_prev: *mut Task) {
-    // forkprof: first Rust code in the newborn's frame — splits the
-    // switch machinery (context_switch entry -> here) from the
-    // return-to-user tail (here -> first syscall entry).
-    if crate::dfx::forkprof::trace_on() {
-        let pid = crate::sched::get_current_pid();
-        crate::dfx::forkprof::trace(12, pid); // T_NEWBORN_TAIL
-    }
-    // Called after context_switch in the new task's context (ret_from_fork).
-    // R9-2 (HIGH): a newborn never returns into __schedule's tail, so the
-    // per-CPU deferred exit notify stored by the task we replaced would be
-    // skipped — and the next exit on this CPU overwrites the slot, losing
-    // the parent's SIGCHLD forever (silent wait hang in fork+fast-exit
-    // pipelines). Process it here; the slot clear makes this idempotent
-    // with the __schedule tail.
-    //
-    // fg1 (oh-launch round 5): enable IRQs BEFORE the notify — the
-    // newborn frame inherits the switcher's IRQs-off window, and the
-    // notify's wake chain (signal_wake_up / wake_group_chldexit ->
-    // wake_up) must never spin on a waitqueue lock with interrupts
-    // disabled (the 4.5 s "not servicing IPIs" holder shape; same fix
-    // as the repick path). The trap-exit tails do their own cli before
-    // the register pops, so returning IF=1 here is safe (SP-5).
-    crate::arch::cpu::enable_irq();
-    process_deferred_exit_notify_cpu(crate::arch::cpu_id() as usize);
-    // R63: for the same reason, retire the switch-out ownership mark the
-    // replaced task's __schedule set on this CPU — a newborn's first
-    // resume bypasses __schedule's tail, so without this the mark would
-    // linger until this CPU's next context switch and keep the phantom
-    // heal conservative for a task that is already fully switched out.
-    SWITCHING_OUT[crate::arch::cpu_id() as usize].store(0, core::sync::atomic::Ordering::Release);
-    // R11 (terminal-release window): the newborn's context is by
-    // definition not the replaced task's — the replaced prev's final
-    // switch-out has really completed here, so publish the positive
-    // terminal flag for the exit-path frees (same store as the
-    // __schedule-tail retire site; a dying task the newborn replaced
-    // would otherwise wait for a tail that never runs).
-    if !_prev.is_null() {
-        unsafe {
-            (*_prev)
-                .terminal_switch_done
-                .store(true, core::sync::atomic::Ordering::Release);
-        }
-    }
-    // r11: and retire the pick generation that switched us in — the
-    // newborn is the materialization of this CPU's current generation
-    // (the fourth retire site; without it every fork child leaves its
-    // publisher's generation unretired).
-    pick_gen_retire(crate::arch::cpu_id() as usize);
-}
+// schedule_tail moved to crate::sched::edges (unsafe.rs) — mainline
+// consolidation: asm-crossing symbols are framework edges (its
+// ret_from_fork caller is assembly).
 
 // ==================== Utility Functions ====================
 
@@ -10543,13 +7583,11 @@ pub fn sched_renice_locked(task: &mut Task, niceval: i32) {
 
 /// R25-6: load_weight rebalance for an in-tree reweight (GRQ-locked caller).
 pub fn grq_cfs_adjust(old_w: u64, new_w: u64) {
-    // Operate on the GRQ's CFS class — the caller holds the GRQ lock.
-    // (Access via the same unsafe pattern the file uses for GRQ.)
-    unsafe {
-        let g = grq() as *const GlobalRunQueue as *mut GlobalRunQueue;
-        (*g).cfs_rq.load_weight.fetch_add(new_w, core::sync::atomic::Ordering::AcqRel);
-        (*g).cfs_rq.load_weight.fetch_sub(old_w, core::sync::atomic::Ordering::AcqRel);
-    }
+    // Operate on the GRQ's CFS class — the caller holds the GRQ lock
+    // (INV-SCE-3 mutation side; interior-mutable atomics need no &mut).
+    let g = grq();
+    g.cfs_rq.load_weight.fetch_add(new_w, core::sync::atomic::Ordering::AcqRel);
+    g.cfs_rq.load_weight.fetch_sub(old_w, core::sync::atomic::Ordering::AcqRel);
 }
 
 pub fn yield_cpu() {
@@ -10587,7 +7625,7 @@ pub fn yield_cpu() {
 ///   - mm/rmap.rs try_to_unmap: stale PTEs in sleeping tasks survived
 ///     swap-out/migration (data-corruption family);
 ///   - mm/compact.rs migration: sleeping tasks were skipped entirely;
-///   - dfx/hung_task.rs: D-state tasks are by definition not running on
+///   - debug/hung_task.rs: D-state tasks are by definition not running on
 ///     any CPU, so the detector never saw its exact target;
 ///   - sysinfo procs count: undercount.
 /// kill(-1) in syscall/process.rs already documented this gap and switched
@@ -10606,7 +7644,7 @@ where
 /// Non-blocking variant of [`for_each_task`] for NON-PREEMPTIBLE contexts
 /// (the timer-softirq heartbeat slot and any IRQ-side diagnostic).
 ///
-/// lb325 wedge forensics (18th successor): both `dfx::slowtask::audit` and
+/// lb325 wedge forensics (18th successor): both (the retired slow-entry audit and
 /// `futex_stuck_census` phase B walk tasks from the 1 Hz heartbeat, which
 /// runs with IF=0. A task-context pid-hash writer (insert/remove/for_each
 /// callback) that a timer interrupt suspends mid-critical-section holds its
@@ -10617,7 +7655,7 @@ where
 /// forever). Evidence: both vCPUs at the identical RIP inside
 /// `AtomicBool::compare_exchange` with RDI = pid_hash BUCKET_LOCK+22,
 /// RFL IF=0 on both, BUCKET_LOCK[22] the only held byte in the array, and
-/// the active frames `slowtask::audit → for_each_task →
+/// the active frames `audit → for_each_task →
 /// pid_hash_for_each_task → lock_bucket` / `futex_stuck_census →
 /// for_each_task → …`.
 ///
@@ -10634,14 +7672,10 @@ where
 }
 
 pub fn current() -> Option<&'static mut Task> {
-    let tp = crate::arch::cpu::get_thread_id() as *mut Task;
-    if tp.is_null() || (tp as usize) < 0x80000000 {
-        None
-    } else {
-        // SAFETY: tp is the tp register set by context_switch to a valid Task pointer;
-        // null and low-address checks above; this CPU has exclusive mutable access to its current task.
-        unsafe { Some(&mut *tp) }
-    }
+    // INV-SCE-11: the single-source identity derivation lives in the
+    // edges framework (sched slot on x86_64, the tp register on
+    // riscv64/aarch64); this is its public face.
+    crate::sched::edges::current_task_mut()
 }
 
 pub fn get_current_pid() -> u32 {
@@ -10650,7 +7684,7 @@ pub fn get_current_pid() -> u32 {
         0
     } else {
         // SAFETY: tp is the current task pointer from tp register; null and address checks above.
-        unsafe { (*tp).pid() }
+        crate::sched::edges::task_shared(tp).pid()
     }
 }
 
@@ -10660,7 +7694,7 @@ pub fn get_current_ppid() -> u32 {
         0
     } else {
         // SAFETY: tp is the current task pointer from tp register; null and address checks above.
-        unsafe { (*tp).ppid() }
+        crate::sched::edges::task_shared(tp).ppid()
     }
 }
 
@@ -10684,372 +7718,15 @@ pub fn cpu_rq(_cpu_id: usize) -> Option<&'static crate::sync::spinlock::Spinlock
 
 // ==================== CPU Idle Loop ====================
 
-/// R56 round 2: one sighting record for an orphan shape that needs TIME
-/// confirmation before the harvester may act. The slot-capture family (a
-/// busy slot still names the orphan while no context switch ever runs it)
-/// is indistinguishable from a healthy long runner in every scheduler
-/// state — only persistence across ticks separates them, and a task that
-/// has been "mid-pick" for several jiffies is not mid-pick.
-struct OrphanWatchSlot {
-    task: core::sync::atomic::AtomicU64,
-    pid: core::sync::atomic::AtomicU32,
-    seen_at: core::sync::atomic::AtomicU64,
-    /// sum_exec_runtime at the sighting (R81 progress-conviction).
-    exec: core::sync::atomic::AtomicU64,
-    /// 119th: the record's exec clock has NOT advanced since the
-    /// sighting — the task is not running, so this record is AGING
-    /// toward confirmation. The eviction policy must not drop such a
-    /// record (that is exactly what it did: the oldest seen_at IS the
-    /// record closest to confirmation, so every new orphan evicted the
-    /// very entry that was about to mature — the reason the R80/R85
-    /// heals NEVER fired on a busy box: 299 WAKE-RUN-LEAKs, 0 heals).
-    aging: core::sync::atomic::AtomicBool,
-}
-
-const EMPTY_ORPHAN_WATCH: OrphanWatchSlot = OrphanWatchSlot {
-    task: core::sync::atomic::AtomicU64::new(0),
-    pid: core::sync::atomic::AtomicU32::new(0),
-    seen_at: core::sync::atomic::AtomicU64::new(0),
-    exec: core::sync::atomic::AtomicU64::new(0),
-    aging: core::sync::atomic::AtomicBool::new(false),
-};
-
-static ORPHAN_WATCH: [OrphanWatchSlot; 16] =
-    [const { EMPTY_ORPHAN_WATCH }; 16];
-
-/// Returns true when the same (task, pid) sighting has already been
-/// recorded at least `threshold` jiffies ago; records/refreshes the
-/// sighting otherwise. The caller clears the entry (orphan_watch_clear)
-/// once it acts on a confirmed orphan.
-///
-/// R81 (progress-conviction, the sc252/sc253 wake-leak cadence bug): the
-/// old freshness rule re-recorded the sighting whenever two observations
-/// were more than 60 jiffies apart, so confirmation required a second
-/// look 50..60 jiffies after the first. The idle-loop harvester feeds
-/// the watch at that cadence, but on a BUSY box (the OH boot: both CPUs
-/// pegged by ETIMEDOUT/EAGAIN futex spin loops) the only observers are
-/// the binder-stall rekicks — REKICK_SECS=15 = 1500 jiffies apart at
-/// HZ=100. Every rekick found a >60-jiffy-stale record, re-recorded, and
-/// returned false: the R80 phantom heal could NEVER mature while both
-/// CPUs stayed busy (sc252: 1359 WAKE-RUN-LEAK lines, zero R80 heals;
-/// sc253: 2050, zero). The conviction channel is now the exec clock: a
-/// task executing ANYWHERE is charged by update_curr on every tick (and
-/// at switch-out), so `sum_exec_runtime` frozen across two sightings
-/// `threshold` jiffies apart proves nobody ran it — persistence without
-/// a freshness assumption, at ANY observer cadence. An ADVANCING exec
-/// clock refreshes the record (the shape is fresh again; a healthy
-/// mid-switch-out transient ran between sightings and must not pre-age a
-/// later genuine orphan), replacing the 60-jiffy re-record rule.
-/// NEVER-RAN EXEMPTION (smp8 orphan-race): a sighting with exec == 0 can
-/// never confirm — see the in-body comment; frozen-at-zero is definition,
-/// not evidence.
-/// CLAIMER-LIVENESS GATE (smp8 orphan-race): even a matured frozen-nonzero
-/// record refuses while the claim CPU is demonstrably ALIVE (R57 pair:
-/// tick + IRQ both frozen >= 5 s required) — frozen exec only proves the
-/// TASK did not run, not that its pick's owner is gone.
-fn orphan_watch_confirm(task: *mut Task, pid: u32, now: u64, threshold: u64) -> bool {
-    use core::sync::atomic::Ordering;
-    let raw = task as u64;
-    // SAFETY: read-only sched-entity word; the task is pinned by the
-    // caller's context (wake path holds the GRQ, harvester holds the
-    // bucket lock).
-    let exec = unsafe { (*task).sched_entity().sum_exec_runtime.load(Ordering::Relaxed) };
-    let mut free_idx: usize = usize::MAX;
-    let mut oldest_idx = 0usize;
-    let mut oldest_at = u64::MAX;
-    // 119th: an AGING record (exec clock frozen across sightings) is
-    // one jiffy away from confirming — evicting it resets the whole
-    // conviction. Prefer a non-aging slot for eviction; among the
-    // non-aging ones take the oldest.
-    let mut evict_idx = usize::MAX;
-    let mut evict_at = u64::MAX;
-    for i in 0..ORPHAN_WATCH.len() {
-        let s = &ORPHAN_WATCH[i];
-        let t = s.task.load(Ordering::Acquire);
-        if t == raw {
-            if s.pid.load(Ordering::Acquire) == pid {
-                let first = s.seen_at.load(Ordering::Acquire);
-                let first_exec = s.exec.load(Ordering::Acquire);
-                // smp8 orphan-race (never-ran exemption): a task whose
-                // exec clock reads 0 has NEVER RUN. The R81 frozen-exec
-                // conviction ("exec frozen across two sightings
-                // `threshold` jiffies apart proves nobody ran it, so the
-                // marks' owner is gone") is the lost-release theory — it
-                // presumes the task HAS run, carried true marks into a
-                // switch-out, and lost that release. For a never-ran task
-                // the theory is vacuous: its clock is frozen at 0 BY
-                // DEFINITION, frozen exec cannot distinguish stale marks
-                // from a still-legitimate pick — a starved picker between
-                // its slot publish and its affirm, or a hart mid-switch-in
-                // that has not taken its first tick, both present
-                // {marks, no owner slot, no SWITCHING_OUT, exec==0} for as
-                // long as TCG starvation stretches the window, because
-                // `now` is a GLOBAL jiffy count advanced by OTHER harts
-                // while the owning hart takes no ticks. Both smp8 captures
-                // died exactly here: a parked-before-first-run kthread
-                // (fdreapd, ticks=0, exec==0) convicted on first maturity,
-                // its marks released while a hart was still inside the
-                // switch protocol toward it, then a mixed-context resume
-                // killed the box. Never confirm while exec == 0: treat
-                // every never-ran sighting as fresh evidence. When the
-                // task first runs, exec advances past 0, the record
-                // re-bases at the nonzero clock (exec != first_exec
-                // re-records), and the frozen-exec rule governs from there
-                // — a task that HAS run and then frozen is the sound
-                // lost-release shape and still convicts.
-                if exec == 0 {
-                    if first != 0 && now >= first && now - first >= threshold {
-                        // This sighting would have matured under the old
-                        // rule — name the exempted population (budgeted,
-                        // once per threshold window per task because the
-                        // refresh below re-bases seen_at) so the producer
-                        // of never-ran orphan marks stays observable for
-                        // the follow-up hunt.
-                        static NR_N: core::sync::atomic::AtomicU32 =
-                            core::sync::atomic::AtomicU32::new(0);
-                        if NR_N.fetch_add(1, Ordering::Relaxed) < 40 {
-                            use crate::console::putchar_no_lock as putchar;
-                            fn pdec(mut v: u64) {
-                                use crate::console::putchar_no_lock as p;
-                                let mut buf = [0u8; 20];
-                                let mut n = 0;
-                                if v == 0 {
-                                    p(b'0');
-                                    return;
-                                }
-                                while v > 0 && n < buf.len() {
-                                    buf[n] = b'0' + (v % 10) as u8;
-                                    v /= 10;
-                                    n += 1;
-                                }
-                                for k in (0..n).rev() {
-                                    p(buf[k]);
-                                }
-                            }
-                            const M: &[u8] = b"\nORPHAN-WATCH-NEVERRAN pid=";
-                            for &b in M {
-                                putchar(b);
-                            }
-                            pdec(pid as u64);
-                            const M2: &[u8] = b" age=";
-                            for &b in M2 {
-                                putchar(b);
-                            }
-                            pdec(now - first);
-                            putchar(b'\n');
-                        }
-                    }
-                    s.seen_at.store(now, Ordering::Release);
-                    s.exec.store(0, Ordering::Release);
-                    s.aging.store(false, Ordering::Release);
-                    return false;
-                }
-                if first != 0
-                    && now >= first
-                    && now - first >= threshold
-                    && exec == first_exec
-                {
-                    // smp8 orphan-race (claimer-liveness gate, the R57
-                    // discipline at the conviction choke point): a matured
-                    // frozen-exec record is NOT sufficient evidence that
-                    // the marks' owner is gone. sum_exec_runtime advances
-                    // only on the TASK's own ticks and switch-outs, while
-                    // `now` is a global jiffy count advanced by every
-                    // other hart — so under TCG starvation a pick whose
-                    // owner is ALIVE (starved between its slot publish
-                    // and its affirm, or resuming the task before its
-                    // first charge) presents {marks, no owner slot (the
-                    // boot-tail R56/R74 slot fights rewrote it), no
-                    // SWITCHING_OUT, exec frozen} for as long as the
-                    // starvation lasts, at ANY exec value — the sub-tick
-                    // park of fdreapd/ksoftirqd-class kthreads shows the
-                    // same frozen clock a lost-release orphan shows
-                    // (orx84-4/orx88-1: STALE-ONCPU-RESET matured on a
-                    // parked, sub-tick-ran kthread whose claimer was
-                    // alive and printing; the release made the poisoned
-                    // task pickable and a fresh resumer died instantly in
-                    // a crossed context). Demand the R57 positive-death
-                    // pair before releasing: the claim CPU's scheduler
-                    // touch AND its timer-IRQ count both frozen >= 5 s —
-                    // the n1-organic lesson (a starved-but-alive hart
-                    // serviced 3-10 IRQs/s for 1600 s; the IRQ count is
-                    // the aliveness witness). While the claimer lives,
-                    // refuse: the record is NOT refreshed, so the next
-                    // pass re-adjudicates against fresh liveness data.
-                    // Cost: shapes whose marks ARE stale garbage stay
-                    // unconvicted while their (innocent, alive) claimer
-                    // runs — a soft wedge (the R80 strand-heal latency
-                    // grows) — accepted because releasing under a live
-                    // claimer is the observed box-killer; a wedge never
-                    // executes a second hart on one stack.
-                    let claim = unsafe {
-                        (*task).running_on_cpu.load(Ordering::Acquire)
-                    };
-                    if claim >= 0 && (claim as usize) < MAX_CPUS {
-                        let c = claim as usize;
-                        let tick_ms = cpu_tick_stale_ms(c);
-                        let irq_ms =
-                            crate::dfx::softlockup::cpu_irq_frozen_ms(c);
-                        if tick_ms < 5000 || irq_ms < 5000 {
-                            static LC_N: core::sync::atomic::AtomicU32 =
-                                core::sync::atomic::AtomicU32::new(0);
-                            static LC_LAST: core::sync::atomic::AtomicU64 =
-                                core::sync::atomic::AtomicU64::new(0);
-                            // Once matured this refusal repeats on every
-                            // observer pass — print at most one line per
-                            // 25 jiffies system-wide, budget 40 total.
-                            let last = LC_LAST.load(Ordering::Relaxed);
-                            if now >= last
-                                && now - last >= 25
-                                && LC_N.fetch_add(1, Ordering::Relaxed) < 40
-                            {
-                                LC_LAST.store(now, Ordering::Release);
-                                use crate::console::putchar_no_lock as putchar;
-                                fn pdec3(mut v: u64) {
-                                    use crate::console::putchar_no_lock as p;
-                                    let mut buf = [0u8; 20];
-                                    let mut n = 0;
-                                    if v == 0 {
-                                        p(b'0');
-                                        return;
-                                    }
-                                    while v > 0 && n < buf.len() {
-                                        buf[n] = b'0' + (v % 10) as u8;
-                                        v /= 10;
-                                        n += 1;
-                                    }
-                                    for k in (0..n).rev() {
-                                        p(buf[k]);
-                                    }
-                                }
-                                const M: &[u8] =
-                                    b"\nORPHAN-WATCH-LIVECLAIM pid=";
-                                for &b in M {
-                                    putchar(b);
-                                }
-                                pdec3(pid as u64);
-                                const M2: &[u8] = b" claim=";
-                                for &b in M2 {
-                                    putchar(b);
-                                }
-                                pdec3(claim as u64);
-                                const M3: &[u8] = b" tick_ms=";
-                                for &b in M3 {
-                                    putchar(b);
-                                }
-                                pdec3(tick_ms);
-                                const M4: &[u8] = b" irq_ms=";
-                                for &b in M4 {
-                                    putchar(b);
-                                }
-                                pdec3(irq_ms);
-                                putchar(b'\n');
-                            }
-                            return false;
-                        }
-                    }
-                    return true;
-                }
-                // Re-record when the task RAN between sightings (exec
-                // advanced: the shape is fresh, aging restarts) or the
-                // record is empty/inverted.
-                if first == 0 || now < first || exec != first_exec {
-                    s.seen_at.store(now, Ordering::Release);
-                    s.exec.store(exec, Ordering::Release);
-                    s.aging.store(false, Ordering::Release);
-                } else {
-                    // The exec clock is frozen: this record is AGING
-                    // toward confirmation. Mark it so the eviction
-                    // policy leaves it alone.
-                    s.aging.store(true, Ordering::Release);
-                }
-                return false;
-            }
-            // Same pointer, different pid — the task was freed and the page
-            // reused. Re-record under the new identity.
-            s.pid.store(pid, Ordering::Release);
-            s.seen_at.store(now, Ordering::Release);
-            s.exec.store(exec, Ordering::Release);
-            s.aging.store(false, Ordering::Release);
-            return false;
-        }
-        if t == 0 && free_idx == usize::MAX {
-            free_idx = i;
-        }
-        let at = s.seen_at.load(Ordering::Acquire);
-        if at < oldest_at {
-            oldest_at = at;
-            oldest_idx = i;
-        }
-        if !s.aging.load(Ordering::Acquire) && at < evict_at {
-            evict_at = at;
-            evict_idx = i;
-        }
-    }
-    let i = if free_idx != usize::MAX {
-        free_idx
-    } else if evict_idx != usize::MAX {
-        evict_idx
-    } else {
-        oldest_idx
-    };
-    ORPHAN_WATCH[i].task.store(raw, Ordering::Release);
-    ORPHAN_WATCH[i].pid.store(pid, Ordering::Release);
-    ORPHAN_WATCH[i].seen_at.store(now, Ordering::Release);
-    ORPHAN_WATCH[i].exec.store(exec, Ordering::Release);
-    ORPHAN_WATCH[i].aging.store(false, Ordering::Release);
-    false
-}
-
-fn orphan_watch_clear(task: *mut Task) {
-    use core::sync::atomic::Ordering;
-    let raw = task as u64;
-    for s in ORPHAN_WATCH.iter() {
-        if s.task.load(Ordering::Acquire) == raw {
-            s.task.store(0, Ordering::Release);
-        }
-    }
-}
-
-/// Per-policy on_rq flag read (cheap, unlocked — a pre-filter only; the
-/// GRQ-locked paths never trust it).
-unsafe fn task_onrq_flag(t: *mut Task) -> bool {
-    match (*t).policy() {
-        SchedPolicy::Fifo | SchedPolicy::Rr => (*t).rt_entity().is_on_rq(),
-        SchedPolicy::Deadline => (*t)
-            .dl_entity()
-            .on_rq
-            .load(core::sync::atomic::Ordering::Acquire),
-        SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-            (*t).sched_entity().is_on_rq()
-        }
-    }
-}
-
-/// Milliseconds since the given CPU last took a scheduler tick (0 when
-/// unknown/early-boot). A slot owned by a CPU that keeps ticking names a
-/// healthy runner; a frozen TOUCH_TS names a hart that stopped executing
-/// kernel code entirely.
-fn cpu_tick_stale_ms(cpu: usize) -> u64 {
-    let last = crate::dfx::softlockup::last_touch_ns(cpu);
-    if last == 0 {
-        return 0;
-    }
-    let now = crate::arch::cpu::read_time()
-        .saturating_mul(1_000_000_000)
-        / crate::config::TIMER_CLOCK_FREQ_HZ as u64;
-    now.saturating_sub(last) / 1_000_000
-}
-
-fn r56_print_msg(msg: &[u8]) {
+pub(crate) fn r56_print_msg(msg: &[u8]) {
     // R34 discipline: callers may hold the GRQ and/or a PID-hash bucket
     // lock here — SBI/direct console writes only.
     for &b in msg {
-        unsafe { crate::dfx::taskdump::putc_brief(b); }
+        crate::debug::taskdump::putc_brief(b)
     }
 }
 
-fn r56_print_pid(prefix: &[u8], pid: u32, suffix: &[u8]) {
+pub(crate) fn r56_print_pid(prefix: &[u8], pid: u32, suffix: &[u8]) {
     r56_print_msg(prefix);
     let v = pid as u64;
     // R81 (printer hardening, from the bigalloc8 adjudication): this
@@ -11077,103 +7754,17 @@ fn r56_print_pid(prefix: &[u8], pid: u32, suffix: &[u8]) {
         }
     }
     for i in (0..n).rev() {
-        unsafe { crate::dfx::taskdump::putc_brief(buf[i]); }
+        crate::debug::taskdump::putc_brief(buf[i])
     }
     r56_print_msg(suffix);
 }
 
-/// R80 (diag): one parked-context line for a harvested orphan, rate-limited
-/// to one per 25 jiffies system-wide (the v2 storm healed ~3 victims/s; the
-/// console must not become the bottleneck). Mirrors the R76 parked-stack
-/// walk: caller frames of the saved kernel sp (kernel-text words only,
-/// symbolizable with addr2line). Runs from the idle-loop harvester with NO
-/// GRQ held — reads are volatile and diagnostic-only; the task is pinned by
-/// the caller's try_pin.
-fn harvest_print_parked(task: *mut Task, pid: u32) {
-    use crate::dfx::taskdump::putc_brief as putchar;
-    static LAST: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(0);
-    let now = crate::drivers::timer::get_jiffies();
-    let last = LAST.load(core::sync::atomic::Ordering::Relaxed);
-    if now.wrapping_sub(last) < 25 {
-        return;
-    }
-    if LAST
-        .compare_exchange(last, now, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    fn pdec(mut v: u64) {
-        use crate::dfx::taskdump::putc_brief as putchar;
-        let mut buf = [0u8; 20];
-        let mut n = 0;
-        if v == 0 {
-            putchar(b'0');
-            return;
-        }
-        while v > 0 {
-            buf[n] = b'0' + (v % 10) as u8;
-            v /= 10;
-            n += 1;
-        }
-        while n > 0 {
-            n -= 1;
-            putchar(buf[n]);
-        }
-    }
-    fn phex(v: u64) {
-        use crate::dfx::taskdump::putc_brief as putchar;
-        for sh in (0..16u32).rev() {
-            let nb = ((v >> (sh * 4)) & 0xF) as u8;
-            putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-        }
-    }
-    unsafe {
-        const M: &[u8] = b"  ORPHAN-CTX pid=";
-        for &b in M { putchar(b); }
-        pdec(pid as u64);
-        const O: &[u8] = b" o=";
-        for &b in O { putchar(b); }
-        putchar(b'0' + (*task).on_cpu() as u8);
-        let claim = (*task).running_on_cpu.load(core::sync::atomic::Ordering::Relaxed);
-        const C: &[u8] = b" cl=";
-        for &b in C { putchar(b); }
-        if (claim as i64) < 0 { putchar(b'-'); }
-        pdec((claim as i64).unsigned_abs() as u64);
-        const P: &[u8] = b" pk=";
-        for &b in P { putchar(b); }
-        pdec((*task).pick_state() as u64);
-        const T: &[u8] = b" ti_cpu=";
-        for &b in T { putchar(b); }
-        pdec((*task).ti_cpu() as i64 as u64);
-        let thsp = (*task).thread().sp;
-        const K: &[u8] = b" ksp=0x";
-        for &b in K { putchar(b); }
-        phex((*task).ti_kernel_sp());
-        if (thsp >> 48) == 0xffff && (thsp & 7) == 0 && thsp > 0x1000 {
-            const S: &[u8] = b" stk=0x";
-            for &b in S { putchar(b); }
-            phex(thsp);
-            // Caller frames above the saved sp (stacks grow down).
-            let base = thsp as *const u64;
-            let mut shown = 0;
-            for k in 0..64 {
-                // SAFETY: diagnostic volatile read of the pinned task's own
-                // kernel-stack pages.
-                let w = core::ptr::read_volatile(base.add(k));
-                let (lo, hi) = kernel_text_window();
-                if w >= lo && w < hi && (w & 1) == 0 {
-                    putchar(b' ');
-                    phex(w);
-                    shown += 1;
-                    if shown >= 6 {
-                        break;
-                    }
-                }
-            }
-        }
-        putchar(b'\n');
+/// Direct-console hexadecimal printer (16 digits), for BUG lines written
+/// under the GRQ (same discipline as r56_print_msg).
+pub(crate) fn r56_print_hex(v: u64) {
+    for sh in (0..16).rev() {
+        let n = ((v >> (sh * 4)) & 0xF) as u8;
+        crate::debug::taskdump::putc_brief(if n < 10 { b'0' + n } else { b'a' + n - 10 });
     }
 }
 
@@ -11226,14 +7817,11 @@ fn task_is_dying(task: *mut Task) -> bool {
     if task.is_null() {
         return true;
     }
-    unsafe {
-        if (*task).ti_flags() & TaskFlags::PF_EXITING.bits() != 0 {
+    {
+        if crate::sched::edges::task_shared(task).ti_flags() & TaskFlags::PF_EXITING.bits() != 0 {
             return true;
         }
-        (*task)
-            .pending
-            .peek_info(crate::signal::Signal::SIGKILL as i32)
-            .is_some()
+        crate::sched::edges::task_shared(task).pending.peek_info(crate::signal::Signal::SIGKILL as i32).is_some()
     }
 }
 
@@ -11250,245 +7838,6 @@ pub fn current_is_dying() -> bool {
         Some(t) => task_is_dying(t as *mut Task),
         None => false,
     }
-}
-
-/// Returns true when something was healed.
-pub fn harvest_relink(task: *mut Task) -> bool {
-    if task.is_null() {
-        return false;
-    }
-    let cpus_allowed;
-    let outcome;
-    {
-        let mut g = grq().lock_irqsave();
-        // SAFETY: the caller (idle-loop harvester) passes pid-hash-derived
-        // task pointers that the bucket lock pins in the table; all state
-        // transitions below run under the GRQ lock.
-        unsafe {
-            let pid = (*task).pid();
-            if pid == 0 || pid == TASK_POISON {
-                return false;
-            }
-            let st = (*task).state();
-            if !st.is_running() {
-                return false;
-            }
-            cpus_allowed = (*task).cpus_allowed();
-            let linked = match (*task).policy() {
-                SchedPolicy::Fifo | SchedPolicy::Rr => g.rt_rq.is_linked(task),
-                SchedPolicy::Deadline => g.dl_rq.is_linked(task),
-                SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-                    g.cfs_rq.is_linked(task)
-                }
-            };
-
-            // (a) queued but unpickable: orphaned on_cpu mark.
-            if linked && (*task).on_cpu() && !task_is_mid_switch_out(task) {
-                // No live owner may exist: mid switch-out is excluded by the
-                // SWITCHING_OUT check above and a fast-path re-pick keeps
-                // the switching CPU's slot naming the task — the caller's
-                // pre-filter passed only slotless tasks here.
-                //
-                // R56-heal: the pick state is the authority now. A LIVE
-                // task is executing on its picking CPU — its on_cpu mark
-                // is NOT stale (clearing it would let a second CPU pick a
-                // running task: the m25 double-run shape). A PICKED pick
-                // must be REVOKED first so a starved-but-live picker's
-                // switch-in aborts at the affirm CAS instead of resuming.
-                let st = (*task).pick_state();
-                if st == PICK_LIVE {
-                    // R80 (LIVE-on-linked stale-mark heal): under the GRQ we
-                    // hold, a LINKED task with on_cpu set and NO
-                    // SWITCHING_OUT mark is executing NOWHERE. Every leg is
-                    // provable: (1) mid switch-out publishes
-                    // SWITCHING_OUT[name] before releasing the GRQ —
-                    // excluded above; (2) an in-flight pick UNLINKS the task
-                    // under this same lock before publishing — a linked task
-                    // has no pending pick; (3) a task running as some CPU's
-                    // current is named by that CPU's slot until its next
-                    // __schedule, which links it only in the mid-switch-out
-                    // shape of (1); (4) a LIVE publish (fast-path repick /
-                    // R57 forced-LIVE) happens with the publisher's slot
-                    // naming the task under this lock. The v1-r1 full-session
-                    // capture stranded Xorg in exactly this shape for 30
-                    // minutes (linked ∧ {on_cpu=1, claim=1} ∧ LIVE ∧
-                    // slotless, every picker skipping why=1, every heal
-                    // refusing on LIVE) because the original unconditional
-                    // refusal trusted the LIVE word with no way to adjudicate
-                    // it. Re-verify the slot scan under THIS lock hold (the
-                    // caller's pre-filter raced nothing since it also holds
-                    // no slots, but do not trust it), then require the
-                    // orphan watch to have time-confirmed the shape for >=1s
-                    // — an impossible-in-tree state that PERSISTS is by
-                    // definition a stale mark, and leaving it strands the
-                    // task forever (the phantom holds whatever lock it took,
-                    // wedging everyone else: the EXT4-BIGLOCK stall family).
-                    // The m25 double-run fear does not apply: releasing the
-                    // qword of a task that provably executes nowhere cannot
-                    // hand it to a second hart.
-                    if (0..MAX_CPUS).any(|c| cpu_state(c).current == task) {
-                        // A slot names it after all (pre-filter raced a
-                        // pick's slot publish): genuinely owned — refuse.
-                        return false;
-                    }
-                    if !orphan_watch_confirm(
-                        task,
-                        pid,
-                        crate::drivers::timer::get_jiffies(),
-                        50,
-                    ) {
-                        // First (or recent) sighting — come back after the
-                        // shape has persisted half a second with a frozen
-                        // exec clock (R81: the exec-frozen rule convicts at
-                        // any observer cadence; a task genuinely resuming
-                        // here is charged by its first tick and refreshes
-                        // the watch instead).
-                        return false;
-                    }
-                    (*task).release_pick_ownership();
-                    // Rule 1 (grq-lock-1st): event ring, not the console.
-                    crate::sched::sched_ev::sched_ev(
-                        crate::sched::sched_ev::EV_R80_LIVE_MARK,
-                        pid,
-                        (*task).running_on_cpu.load(
-                            core::sync::atomic::Ordering::Acquire,
-                        ) as u64,
-                        0,
-                    );
-                    r56_print_pid(
-                        b"",
-                        (*task).running_on_cpu.load(
-                            core::sync::atomic::Ordering::Acquire,
-                        ).unsigned_abs(),
-                        b"\n",
-                    );
-                    outcome = true;
-                } else {
-                    if st == PICK_PICKED && !(*task).revoke_pending_pick() {
-                        // Lost the race against the picker's affirm CAS — the
-                        // task just went LIVE; not healable.
-                        return false;
-                    }
-                    (*task).release_pick_ownership();
-                        // Rule 1 (grq-lock-1st): event ring, not the console.
-                        crate::sched::sched_ev::sched_ev(
-                            crate::sched::sched_ev::EV_R56_QUEUED_MARK,
-                            pid,
-                            0,
-                            0,
-                        );
-                    outcome = true;
-                }
-            } else if linked {
-                return false;
-            } else if task_is_mid_switch_out(task) {
-                // Someone is genuinely saving this context right now (or a
-                // stale SWITCHING_OUT lingered — the harvester's watch
-                // table time-confirms before retrying).
-                return false;
-            } else {
-                // (b) slot-capture steal: rewrite every naming slot to its
-                // idle task, clear the pick marks, and re-link.
-                //
-                // R56-heal (affirm-gated steal): the revocation CAS
-                // (PICKED → REVOKED) is the ONLY gate. It succeeds
-                // exclusively while the picking CPU is still between the
-                // GRQ release and __switch_to's affirm — a picker that is
-                // merely TCG-starved (not dead) aborts the resume at the
-                // failed CAS and repairs itself. Once the picker affirmed
-                // LIVE, the task's registers are (or are about to be)
-                // restored on that hart and no steal may touch it — tick
-                // staleness proves nothing under MTTCG (the gnome-boot
-                // pfault family, m25/m26/m27: heal cpu=2 pid=311, instant
-                // KERNPANIC, epc/ra inside the task's own kernel stack).
-                // R56-STEAL tripwire (cold path — most boots never steal):
-                // the pre-revoke ownership picture and the post-enqueue
-                // outcome. st must read PICKED(0); a st=1 (LIVE) read whose
-                // CAS still wins means the page was recycled under us (the
-                // pb_7 adjudication capture that motivated the lifecycle
-                // pin). sw = bitmask of naming CPUs still mid-switch; rq=1
-                // means the re-link took.
-                let _pre_state = (*task).pick_state();
-                let mut _sw_mask: u32 = 0;
-                for c in 0..MAX_CPUS {
-                    if cpu_state(c).current == task
-                        && SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire) != 0
-                    {
-                        _sw_mask |= 1 << c;
-                    }
-                }
-                // R57 (defense in depth for other callers): a naming CPU
-                // whose timer-IRQ count still moves is alive no matter how
-                // stale its scheduler tick reads (the n1-organic lesson:
-                // starved ≠ dead under MTTCG), and a dying task always
-                // leaves through its own final schedule(). Refuse both.
-                for c in 0..MAX_CPUS {
-                    if cpu_state(c).current == task
-                        && crate::dfx::softlockup::cpu_irq_frozen_ms(c) < 5000
-                    {
-                        return false;
-                    }
-                }
-                if task_is_dying(task) {
-                    return false;
-                }
-                if !(*task).revoke_pending_pick() {
-                    // LIVE (genuinely running — leave it alone) or an
-                    // already-consumed REVOKED marker (a previous heal
-                    // pass owns the recovery).
-                    return false;
-                }
-                for c in 0..MAX_CPUS {
-                    if cpu_state(c).current == task {
-                        let idle_task = cpu_state(c).idle;
-                        if !idle_task.is_null() && idle_task != task {
-                            cpu_state_mut(c).current = idle_task;
-                            slot_tag_write(c, SLOT_W_STEAL, idle_task);
-                            // r11: the revoked pick's generation is
-                            // superseded (the aborted switch-in's
-                            // republish would supersede again — harmless).
-                            pick_gen_supersede(c, idle_task);
-                                // Rule 1 (grq-lock-1st): event ring, not
-                                // the console (pid = the healed task, a =
-                                // the slot's cpu).
-                                crate::sched::sched_ev::sched_ev(
-                                    crate::sched::sched_ev::EV_R56_SLOT_CAPTURE,
-                                    pid,
-                                    c as u64,
-                                    0,
-                                );
-                            r56_print_pid(b"", pid, b"\n");
-                        }
-                    }
-                }
-                // R56-heal: revoking the pick's ownership qword is what the
-                // picking CPU's switch-in validates — if that vCPU is
-                // merely TCG-starved mid-switch (not dead), its
-                // __switch_to sees claim != my-cpu and aborts the resume
-                // (riscv_switch_abort / x86_switch_abort repair the slot
-                // and page table), so this steal cannot double-run it.
-                (*task).release_pick_ownership();
-                outcome = enqueue_task_locked(&mut g, task);
-                // R56-STEAL diagnostics tail: st/sw/rq on ONE line.
-                // Rule 1 (grq-lock-1st): event ring, not the console
-                // (a packs pre_state|sw_mask, b packs rq|outcome).
-                crate::sched::sched_ev::sched_ev(
-                    crate::sched::sched_ev::EV_R56_STEAL,
-                    pid,
-                    ((_pre_state as u64) << 32) | _sw_mask as u64,
-                    outcome as u64,
-                );
-            }
-        }
-    }
-    // Nudge an idle CPU outside the lock (mirrors enqueue_task's tail).
-    if outcome {
-        if let Some(idle_cpu) = grq().find_idle_cpu(cpus_allowed) {
-            grq().clear_idle(idle_cpu);
-            resched_cpu(idle_cpu);
-        }
-    }
-    outcome
 }
 
 /// R56-heal (switch-in abort repair): the slot-capture steal revoked a
@@ -11511,7 +7860,7 @@ pub fn republish_current_after_abort(cpu: usize, prev: *mut Task) {
     let _g = grq().lock_irqsave();
     // SAFETY: prev is the task executing on this CPU right now (its
     // context was never handed over); the slot write runs under the GRQ.
-    unsafe {
+    {
         if cpu_state(cpu).current != prev {
             cpu_state_mut(cpu).current = prev;
             slot_tag_write(cpu, SLOT_W_ABORT_REPUB, prev);
@@ -11521,7 +7870,7 @@ pub fn republish_current_after_abort(cpu: usize, prev: *mut Task) {
             // ledger content).
             pick_gen_supersede(cpu, prev);
         }
-        if (*prev).pid() == 0 {
+        if crate::sched::edges::task_shared(prev).pid() == 0 {
             // Continuing the idle task: restore the idle bit our pick
             // cleared (idempotent with the idle loop's own mark_idle).
             grq().mark_idle(cpu);
@@ -11549,7 +7898,7 @@ pub fn republish_current_after_abort(cpu: usize, prev: *mut Task) {
 /// STALE-ONCPU-RESET by a foreign CPU, mixed-context resume).
 ///
 /// Adjudicate under the GRQ (same discipline as
-/// member_release_stale_ownership): when `next` still carries THIS cpu's
+/// member_switch_out_owned): when `next` still carries THIS cpu's
 /// full ownership marks ({on_cpu=1, claim=cpu}), is linked on no class
 /// queue, and is named by no slot and no in-flight switch-out, the
 /// abort's own publish is the marks' only author and nobody else can be
@@ -11581,8 +7930,12 @@ pub fn abort_next_release_orphans(cpu: usize, next: *mut Task) {
         // hold unlinked it and published its marks, and the abort repairs
         // the slot before this runs — under this GRQ hold the picture
         // below cannot move (no pick, no wake, no steal can interleave).
-        unsafe {
-            if (*next).pid() == 0 || (*next).pid() == TASK_POISON {
+        {
+            // INV-SCE-2: next was this CPU's just-aborted pick (see the
+            // comment above — the GRQ hold freezes the picture).
+            let next_t = crate::sched::edges::task_shared(next);
+            let np = next_t.pid();
+            if np == 0 || np == TASK_POISON {
                 return; // idle is never marked; poison is not ours to fix
             }
             // Only OUR OWN publication is repairable here: the marks must
@@ -11590,9 +7943,7 @@ pub fn abort_next_release_orphans(cpu: usize, next: *mut Task) {
             // that revoked the pick released the marks (claim=-1) and
             // re-linked the task already; a foreign owner never carries
             // our claim.
-            let whole = core::ptr::read_volatile(
-                core::ptr::addr_of!((*next).ti_on_cpu) as *const u64,
-            );
+            let whole = crate::sched::edges::task_ownership_qword(next);
             let oncpu = (whole & 0xFF) != 0;
             let claim = (whole >> 32) as i32;
             if !oncpu || claim != cpu as i32 {
@@ -11609,7 +7960,24 @@ pub fn abort_next_release_orphans(cpu: usize, next: *mut Task) {
             if task_is_dying(next) {
                 return;
             }
-            let linked = match (*next).policy() {
+            // R87P (gbwedge): a SWITCHIN-DEAD-TASK abort fired because
+            // this task's resume context is gone — freed kernel stack
+            // (top == 0) or a DEAD state. Re-offering such a task books
+            // a picker for a resume that is guaranteed to abort again
+            // (or, after the page returns to the allocator, to run on
+            // recycled memory — the rip=heap / stack-text panic family).
+            // The marks die with the task; leave them (the LIVE-claimed
+            // corpse is already unpickable) and let the exit path's
+            // R85/R87 adjudication free it.
+            {
+                let top = next_t.get_kernel_stack().map_or(0, |p| p as usize);
+                let is_static = !(0xffff_8880_4000_0000..0xffff_8880_4800_0000)
+                    .contains(&(next as usize));
+                if (!is_static && top == 0) || next_t.state().is_dead() {
+                    return;
+                }
+            }
+            let linked = match next_t.policy() {
                 SchedPolicy::Fifo | SchedPolicy::Rr => g.rt_rq.is_linked(next),
                 SchedPolicy::Deadline => g.dl_rq.is_linked(next),
                 SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
@@ -11619,21 +7987,22 @@ pub fn abort_next_release_orphans(cpu: usize, next: *mut Task) {
             if linked {
                 return; // a racing wake already re-linked it: not an orphan
             }
-            cpus_allowed = (*next).cpus_allowed();
-            let pk = (*next).pick_state();
+            cpus_allowed = next_t.cpus_allowed();
+            let pk = next_t.pick_state();
             // Explicitly not-own: the exact store __switch_to would have
             // made for a switch-out that will never happen.
-            (*next).release_pick_ownership();
-            let rq = enqueue_task_locked(&mut g, next);
+            next_t.release_pick_ownership();
+            let rq = enqueue_task_locked(&mut g, crate::sched::edges::task_mut(next));
             static SWABORT_N: core::sync::atomic::AtomicU32 =
                 core::sync::atomic::AtomicU32::new(0);
             let n = SWABORT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             if n < 8 {
-                report = Some((cpu, (*next).pid(), claim, pk, rq as u8));
+                report = Some((cpu, np, claim, pk, rq as u8));
             }
         }
     }
     if let Some((cpu, pid, claim, pk, rq)) = report {
+        // HOTPATH-PRINT: budget-gated hunt diagnostic (first-N counter above); polled-UART cost bounded by the budget.
         crate::pr_warn!(
             "SWITCH-ABORT-RELINK cpu={} pid={} claim={} pk={} rq={}",
             cpu,
@@ -11672,700 +8041,6 @@ pub fn r56_report_switch_abort(cpu: usize, pid: u32) {
     r56_print_pid(b"", pid, b"\n");
 }
 
-/// R56: re-link picked-but-lost tasks (multi-mode emulator-race orphan).
-/// Runs from the idle loop. A task is an orphan when it is RUNNING, not
-/// linked on any class queue, and no live CPU owns it. Such a task will
-/// never be picked again and nothing will wake it — every recorded capture
-/// of the multi-thread pipe hang had exactly this shape.
-///
-/// R56 round 2 (this rewrite) closes the three blind spots that made the
-/// original harvester miss permanently:
-///
-/// 1. The nr_running != 0 hard gate: the harvest only ran when the queue
-///    read empty. A queued-unpickable orphan (stale on_cpu mark) KEEPS
-///    nr_running above zero, so the gate made that shape permanent; and
-///    every other orphan had to wait for the whole queue to drain before
-///    anything looked for it (the f05rep2 corruption window). The scan is
-///    now rate-limited under load instead of suppressed.
-/// 2. The on_cpu() predicate requirement: a RUNNING ∧ unlinked ∧ !on_cpu
-///    phantom owned by no slot (the R46 smash family) is skipped by the
-///    pre-filter — and since no wake can reach a task that is not waiting
-///    on anything, nothing else ever healed it. The pre-filter now routes
-///    every slotless RUNNING-unlinked task through wake_up_enqueue, whose
-///    GRQ-locked classification is authoritative.
-/// 3. The slot-capture family (a busy slot still names the orphan): the
-///    outer check admitted it but wake_up_enqueue's curr_on scan refused
-///    it — silently, forever (the ftest01 permanent-hang shape). Live CPUs
-///    now self-heal (R56d in __schedule), lying idle-marked slots are
-///    healed inside wake_up_enqueue (R56c), and a truly dead hart is
-///    handled here by time-confirmed steal (harvest_relink).
-unsafe fn harvest_orphan_tasks(_my_cpu: usize) {
-    // Rate gate (probe-slow tightening). The loaded case keeps e90bc010's
-    // discipline: at most ONE scan per 2 jiffies system-wide (a CAS on the
-    // last-scan jiffy makes one CPU the scanner). The EMPTY case used to
-    // run the pid-hash walk on EVERY idle-loop pass — defensible when a
-    // pass meant "about to WFI for a long while", but each 10ms timer tick
-    // wakes both idle CPUs, so a quietly idle 2-vCPU system still paid
-    // ~200 full 256-bucket walks per second, pure overhead under TCG
-    // single-thread. An empty queue now scans at most once per jiffy
-    // system-wide (same CAS, interval 1): worst-case orphan-detection
-    // latency on an idle system becomes ~10-20ms — two orders below the
-    // harvester's own time-confirmation thresholds (3-jiffy watch, 5s
-    // stale-tick), so no heal is delayed meaningfully.
-    static LAST_LOADED_SCAN: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(0);
-    let scan_interval: u64 = if GlobalRunQueue::grq_nr_running() != 0 {
-        2
-    } else {
-        1
-    };
-    {
-        let now = crate::drivers::timer::get_jiffies();
-        let last = LAST_LOADED_SCAN.load(core::sync::atomic::Ordering::Acquire);
-        if now.wrapping_sub(last) < scan_interval {
-            return;
-        }
-        if LAST_LOADED_SCAN
-            .compare_exchange(last, now, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-    }
-    let now = crate::drivers::timer::get_jiffies();
-    crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
-        // Helper APIs (heals, watch, relink) still take *mut Task.
-        let t = t as *const Task as *mut Task;
-        let pid = unsafe { (*t).pid() };
-        // Idle tasks are RUNNING ∧ unlinked by design; freed pages must
-        // not be touched further.
-        if pid == 0 || pid == TASK_POISON {
-            return;
-        }
-        // R56-heal (lifecycle pin): the scan dereferences — and its heals
-        // WRITE — this task page far beyond the bucket-lock section this
-        // walk holds. An exiting task can finish pid_hash_remove +
-        // synchronize_rcu + task_put in that window and fork reuses the
-        // page mid-heal (the m25 adjudication capture: a steal whose
-        // pre-revoke read saw LIVE won its CAS only because new_task_at
-        // had rewritten ti_pick_state on the recycled page; the heal then
-        // linked the half-built child — epc=0x0 double panic). Pinning
-        // defers the free past every heal below; the heals' own RUNNING
-        // re-checks refuse a task that exits under the pin.
-        if !Task::try_pin(t) {
-            return;
-        }
-        let heal_body = || {
-        if !unsafe { (*t).state() }.is_running() {
-            return;
-        }
-        let onrq = task_onrq_flag(t);
-        let oncpu = unsafe { (*t).on_cpu() };
-        let slot = (0..MAX_CPUS).find(|&c| cpu_state(c).current == t as *const Task as *mut Task);
-        if !onrq {
-            match slot {
-                None => {
-                    // Slot moved on (the classic R56 shape) or the mark was
-                    // never set (R46 family): wake_up_enqueue's GRQ-locked
-                    // phantom path verifies linkage/ownership and heals.
-                    if wake_up_enqueue(t)
-                        && crate::trace::EVENT_SCHEDTRACE.armed()
-                    {
-                        // R80 (diag): name the healed pid — the v1-r1 wedge
-                        // printed hundreds of anonymous harvest lines while
-                        // the actual blocker (a LIVE-mark phantom) was
-                        // refused elsewhere and never named.
-                        r56_print_pid(b"R56-ORPHAN-HARVESTED pid=", pid, b"\n");
-                        // dfx-migrate: the harvest also records into the
-                        // unified framework (rux:schedtrace
-                        // kind=ORPHAN_HARVEST).
-                        crate::trace::trace_schedtrace(2, pid as u32, 0, 0);
-                        // R80 (diag, producer hunt): the v2 storm showed
-                        // pids 306/336/338 cycling orphan -> heal -> orphan
-                        // every ~200ms through THIS plain-insert path (no
-                        // R49/R80 print — their marks were already clean).
-                        // Print the victim's parked context, rate-limited:
-                        // the saved thread.sp's caller frames name the exact
-                        // syscall/wait site the context was stranded in, and
-                        // repeated identical frames = one producer.
-                        harvest_print_parked(t, pid);
-                    }
-                }
-                Some(c) => {
-                    let slot_idle = grq()
-                        .idle_cpus
-                        .load(core::sync::atomic::Ordering::Acquire)
-                        & (1u32 << c)
-                        != 0;
-                    if slot_idle {
-                        // Lying idle-marked slot — R56c inside
-                        // wake_up_enqueue heals the slot and admits the
-                        // re-link.
-                        if wake_up_enqueue(t) {
-                            if crate::trace::EVENT_SCHEDTRACE.armed() {
-                                r56_print_pid(b"R56-ORPHAN-HARVESTED pid=", pid, b"\n");
-                                // dfx-migrate: rux:schedtrace
-                                // kind=ORPHAN_HARVEST (slot-resync face).
-                                crate::trace::trace_schedtrace(2, pid as u32, c as u64, 0);
-                            }
-                        }
-                    } else if unsafe { (*t).preempt_count() } == 0
-                        && orphan_watch_confirm(t, pid, now, 3)
-                        && cpu_tick_stale_ms(c) >= 5000
-                        // R57 (n1-organic postmortem): tick-staleness alone
-                        // convicted a TCG-starved-but-alive hart — CPU3
-                        // serviced 3-10 timer IRQs/s for 1600s while its
-                        // scheduler tick read stale; the steal re-enqueued
-                        // pid 365 mid-do_exit, another hart resumed its
-                        // live kernel stack, and the machine died at
-                        // epc=sp+0x26 (illegal instruction, the m25 shape).
-                        // A hart whose timer-IRQ count still MOVES is alive:
-                        // refuse the steal. Only a count frozen for as long
-                        // as the tick is stale may be read as a dead picker.
-                        && crate::dfx::softlockup::cpu_irq_frozen_ms(c) >= 5000
-                        // A dying task (PF_EXITING or SIGKILL pending)
-                        // terminates through its own final schedule();
-                        // re-enqueueing it mid-exit hands a live kernel
-                        // stack to a second hart.
-                        && !task_is_dying(t)
-                    {
-                        // Busy slot naming a task that is off-queue while
-                        // the naming CPU has not taken a tick in 5s and the
-                        // shape persisted 3+ jiffies: the pick that set the
-                        // slot is dead, not in flight. A healthy runner is
-                        // excluded by every leg: it keeps its CPU ticking,
-                        // gets switched out within a slice, and a lock
-                        // holder carries a nonzero preempt_count.
-                        if harvest_relink(t) {
-                            orphan_watch_clear(t);
-                        }
-                    }
-                }
-            }
-        } else if oncpu && slot.is_none() {
-            // Linked but unpickable (orphaned on_cpu mark, NEW2 skip).
-            // Mid switch-out is the one legitimate producer — its
-            // SWITCHING_OUT mark is published under the GRQ; time-confirm
-            // before clearing through a mark that outlived its switch.
-            if !task_is_mid_switch_out(t) || orphan_watch_confirm(t, pid, now, 3) {
-                if harvest_relink(t) {
-                    orphan_watch_clear(t);
-                }
-            }
-        }
-        };
-        heal_body();
-        Task::task_put(t);
-    });
-}
-
-/// Lost-park idle-lie report (fix-lostpark lane, rux:lostpark (retired dfx=lostpark)): called
-/// from the idle loop when the CPU's own slot names a real task after
-/// schedule() returned. Rate-limited to one line per CPU per 10 jiffies
-/// with a global budget, direct-console (R34 discipline — the caller may
-/// not hold the GRQ, but the diag path must stay lock-free anyway).
-fn lp_idle_lie_report(cpu: usize) {
-    use crate::dfx::taskdump::putc_brief as putchar;
-    static LP_N: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0);
-    static LP_LAST: [core::sync::atomic::AtomicU64; MAX_CPUS] =
-        [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
-    if LP_N.load(core::sync::atomic::Ordering::Relaxed) >= 128 {
-        return;
-    }
-    let jif = crate::drivers::timer::get_jiffies();
-    let last = LP_LAST[cpu.min(MAX_CPUS - 1)].load(core::sync::atomic::Ordering::Relaxed);
-    if jif.wrapping_sub(last) < 10 {
-        return;
-    }
-    if LP_LAST[cpu.min(MAX_CPUS - 1)]
-        .compare_exchange(
-            last,
-            jif,
-            core::sync::atomic::Ordering::AcqRel,
-            core::sync::atomic::Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return;
-    }
-    LP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    fn pdec(mut v: u64) {
-        use crate::dfx::taskdump::putc_brief as putchar;
-        let mut buf = [0u8; 20];
-        let mut n = 0;
-        if v == 0 {
-            putchar(b'0');
-            return;
-        }
-        while v > 0 {
-            buf[n] = b'0' + (v % 10) as u8;
-            v /= 10;
-            n += 1;
-        }
-        while n > 0 {
-            n -= 1;
-            putchar(buf[n]);
-        }
-    }
-    fn phex(v: u64) {
-        use crate::dfx::taskdump::putc_brief as putchar;
-        for sh in (0..16u32).rev() {
-            let nb = ((v >> (sh * 4)) & 0xF) as u8;
-            putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-        }
-    }
-    // SAFETY: diagnostic reads of the slot-named task; the slot pins it
-    // as this CPU's published current (it cannot be freed while named).
-    unsafe {
-        let curr = cpu_state(cpu).current;
-        const M: &[u8] = b"\nLP-IDLE-LIE cpu=";
-        for &b in M {
-            putchar(b);
-        }
-        pdec(cpu as u64);
-        const M2: &[u8] = b" slot_pid=";
-        for &b in M2 {
-            putchar(b);
-        }
-        pdec((*curr).pid() as u64);
-        const M3: &[u8] = b" st=0x";
-        for &b in M3 {
-            putchar(b);
-        }
-        phex((*curr).state().bits() as u64);
-        const M4: &[u8] = b" pc=0x";
-        for &b in M4 {
-            putchar(b);
-        }
-        phex((*curr).preempt_count() as u64);
-        const M5: &[u8] = b" oncpu=";
-        for &b in M5 {
-            putchar(b);
-        }
-        pdec((*curr).on_cpu() as u64);
-        let claim = (*curr).running_on_cpu.load(core::sync::atomic::Ordering::Relaxed);
-        const M6: &[u8] = b" cl=";
-        for &b in M6 {
-            putchar(b);
-        }
-        if (claim as i64) < 0 {
-            putchar(b'-');
-        }
-        pdec((claim as i64).unsigned_abs() as u64);
-        const M7: &[u8] = b" pk=";
-        for &b in M7 {
-            putchar(b);
-        }
-        pdec((*curr).pick_state() as u64);
-        const M8: &[u8] = b" onrq=";
-        for &b in M8 {
-            putchar(b);
-        }
-        pdec(task_onrq_flag(curr) as u64);
-        const M9: &[u8] = b" slotw=";
-        for &b in M9 {
-            putchar(b);
-        }
-        pdec(SLOT_WRITER[cpu].load(core::sync::atomic::Ordering::Relaxed) as u64);
-        const M10: &[u8] = b" wtask=0x";
-        for &b in M10 {
-            putchar(b);
-        }
-        phex(SLOT_WRITER_TASK[cpu].load(core::sync::atomic::Ordering::Relaxed));
-        const M11: &[u8] = b" nr=";
-        for &b in M11 {
-            putchar(b);
-        }
-        pdec(GlobalRunQueue::grq_nr_running() as u64);
-        putchar(b'\n');
-    }
-}
-
-/// r24 (kill10 wedge, LTP lane): idle-loop own-slot heal.
-///
-/// The executing context is this CPU's IDLE task (the only caller is
-/// cpu_idle_loop, after its schedule() returned) — that fact alone makes
-/// the CPU the sole authority on what it is running. If this CPU's slot
-/// names a REAL task at that point, the name is provably stale: every
-/// in-tree path that publishes a real task into a slot does so from
-/// that CPU's own pick inside schedule(), and if the pick had switched,
-/// control would not be back in the idle loop. The named task is left
-/// RUNNING/unlinked with every future wake refused by the curr_on scan
-/// (the WAKE-HEAL-SKIP why=c / W2 family) — permanent on x86_64, where
-/// the pid-hash orphan harvester is gated off (the x86-scribble4 steal
-/// crash) and R56c only heals IDLE-marked slots. kill10's fork/exit
-/// signal storm produces this shape within seconds and parks the whole
-/// process graph; the r23 census carries it as the kill10 FAIL.
-///
-/// Heal deterministically (no time heuristics, no steal of a possibly
-/// live task — the executing idle task IS the proof the slot lies):
-/// rewrite the slot to the idle task under the GRQ, return the un-named
-/// task PINNED (caller requeues it via wake_up_enqueue and task_put's
-/// the pin). Foreign slot writers all hold the GRQ, so the re-read
-/// under the lock closes the race with a concurrent repair.
-pub fn idle_heal_own_slot(cpu: usize) -> *mut Task {
-    if cpu >= MAX_CPUS {
-        return core::ptr::null_mut();
-    }
-    let idle_task = cpu_state(cpu).idle;
-    if idle_task.is_null() {
-        return core::ptr::null_mut();
-    }
-    let mut victim: *mut Task = core::ptr::null_mut();
-    let mut victim_pid = 0u32;
-    let mut prev_tag = 0u32;
-    {
-        let _g = grq().lock_irqsave();
-        let curr = cpu_state(cpu).current;
-        if curr.is_null() || curr == idle_task || unsafe { (*curr).pid() == 0 } {
-            return core::ptr::null_mut();
-        }
-        prev_tag = SLOT_WRITER[cpu].load(core::sync::atomic::Ordering::Relaxed);
-        victim_pid = unsafe { (*curr).pid() };
-        // Pin the page before dropping the slot's implicit pin; if the
-        // page is at its last refcount (exiting), still rewrite the
-        // stale name but do not hand a dead page to the wake path.
-        if !unsafe { crate::process::task::Task::try_pin(curr) } {
-            cpu_state_mut(cpu).current = idle_task;
-            slot_tag_write(cpu, SLOT_W_IDLE_HEAL, idle_task);
-            // r11: the provably-stale name's generation is superseded.
-            pick_gen_supersede(cpu, idle_task);
-            return core::ptr::null_mut();
-        }
-        cpu_state_mut(cpu).current = idle_task;
-        slot_tag_write(cpu, SLOT_W_IDLE_HEAL, idle_task);
-        pick_gen_supersede(cpu, idle_task);
-        // r-strand (lat_fs conviction round, 2026-11-19): the victim may
-        // be CURRENT on ANOTHER cpu — a task is named by exactly one
-        // slot; a second naming cpu holds a stale slot from a switch
-        // whose publish was lost. Requeueing a live-owned victim
-        // inserts a GHOST NODE (linked while running elsewhere — every
-        // later pick refuses it, the tree degrades, the strand
-        // re-forms). Rewrite THIS slot only; the live owner keeps the
-        // task. (The dump evidence: cpu slots `0 319 319 0 ...` — two
-        // slots naming one worker.)
-        let mut live_elsewhere = false;
-        for c in 0..MAX_CPUS {
-            if c != cpu
-                && (cpu_state(c).current == curr
-                    || (SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire)
-                        == curr as u64
-                        && {
-                            let born = SWITCHING_OUT_JIF[c].load(
-                                core::sync::atomic::Ordering::Acquire,
-                            );
-                            born != 0
-                                && crate::drivers::timer::get_jiffies()
-                                    .wrapping_sub(born)
-                                    < SWITCHING_OUT_STALE_JIF
-                        }))
-            {
-                live_elsewhere = true;
-                break;
-            }
-        }
-        if !live_elsewhere {
-            victim = curr;
-        }
-    }
-    // Census (rate-limited): the healed pid + the tag of the writer that
-    // left the stale name — the producer hunt's anchor.
-    static HEAL_N: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0);
-    if HEAL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
-        crate::pr_warn!(
-            "SLOT-LIE-HEALED cpu={} pid={} prev_writer_tag={}",
-            cpu,
-            victim_pid,
-            prev_tag
-        );
-    }
-    victim
-}
-
-/// lmbench-fix lane (lat_sem / lat_connect / bw_tcp wedge hunt): heal the
-/// UNLINKED RUNNING phantom — a task that is state=RUNNING, linked on no
-/// class queue, and owned by no CPU (no current slot names it, no
-/// in-flight SWITCHING_OUT). In the reference kernel this state cannot
-/// exist: a context switch leaves prev either linked on its class queue
-/// (still runnable) or in a sleep state, and a pick publishes the slot
-/// and the ownership marks inside one GRQ hold. Here the state arrives
-/// from the phantom-preempt-count / stranded-ownership family (organic
-/// captures: lmbench lat_sem smp2 — the benchmp controller frozen as
-/// {RUNNING, unlinked, slotless} with the worker pair parked; every
-/// future wake of it is refused by the curr_on scan it fails, no pick
-/// ever scans it because it is not linked, and the benchmark times out).
-///
-/// Adjudication is STRUCTURAL, not time-based (the R56 orphan harvester's
-/// 5 s staleness steal is what keeps that harvester riscv64-only after
-/// the x86-scribble4 double-run crash): under the GRQ the ownership
-/// protocol makes "is on a CPU" decidable — no CPU can be mid-pick while
-/// we hold the lock, every completed pick has published current == picked
-/// in the same hold, and a genuinely running task's slot names it from
-/// its pick until its next __schedule. A RUNNING task that is unlinked,
-/// unnamed by every slot, not SWITCHING_OUT-marked and not exiting is
-/// provably executing nowhere — relink it through the same insert pair
-/// the wake path uses. This is the unlinked twin of R85's pick-side heal
-/// (which can only reach LINKED candidates) and needs no concurrent wake
-/// (unlike the R46/R49 heals inside wake_up_enqueue).
-pub fn relink_unlinked_running_phantoms() -> u32 {
-    use crate::process::task::task_flags::TaskFlags;
-    const MAXCAND: usize = 16;
-    let mut cand: [*mut Task; MAXCAND] = [core::ptr::null_mut(); MAXCAND];
-    let mut n = 0usize;
-    crate::process::pid_hash::pid_hash_for_each_task_try(|t| {
-        if n >= MAXCAND {
-            return;
-        }
-        {
-            if t.pid() == 0 || t.pid() == u32::MAX {
-                return;
-            }
-            if t.state() != TaskState::new(TaskState::RUNNING) {
-                return;
-            }
-            if t.ti_flags() & TaskFlags::PF_EXITING.bits() != 0 {
-                return;
-            }
-            // Pin against a concurrent exit freeing the page between this
-            // walk and the GRQ re-verify below (same discipline as
-            // idle_heal_own_slot). The candidate table stores raw
-            // identity — recover the pointer from the walk reference.
-            let t = t as *const Task as *mut Task;
-            if !crate::process::task::Task::try_pin(t) {
-                return;
-            }
-            cand[n] = t;
-            n += 1;
-        }
-    });
-
-    let mut healed = 0u32;
-    let mut report_pid = 0u32;
-    let mut report_pc = 0i32;
-    // PROBE-LOCK DISCIPLINE (grq-lock-1st): the reports below used to be
-    // issued INSIDE this GRQ hold. printk's ring-buffer write ends in
-    // `KMSG_READ_WQ.wake_up_all()`, whose waitqueue lock is held across
-    // `wake_up_process` -> the GRQ acquire — a report issued under the GRQ
-    // re-acquires the GRQ on this cpu (self-deadlock with IRQs off) or
-    // forms the GRQ->WQ / WQ->GRQ ABAA with another cpu. Capture the
-    // fields here, emit after the guard is released.
-    let mut pending: [GrqPendingReport; 8] =
-        [GrqPendingReport { kind: 0, a: 0, b: 0, c: 0, d: 0, e: 0, comm: [0; 16] }; 8];
-    let mut npending = 0usize;
-    {
-        let mut g = grq().lock_irqsave();
-        // r-strand face (a) (lat_fs conviction, 2026-11-19): the same
-        // sweep family as the unlinked-RUNNING phantom below, for the
-        // LINKED victim: a counter/timeline desync (counter reads 0
-        // while the tree holds the task) WFI-halts every idle CPU on
-        // the nr_running==0 fast path and the linked task is never
-        // picked. Resync from the tree truth; the stranded task is
-        // then picked on the next idle pass. (The diag walk caps at
-        // 999; a capped count still reads >0, which is all the idle
-        // gate needs — an over-count is benign, the under-count was
-        // the killer.)
-        if let Some((was, now)) = g.cfs_rq.resync_nr_running_from_timeline() {
-            static CR_N: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            if CR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 && npending < 8 {
-                pending[npending] = GrqPendingReport {
-                    kind: GRQ_RPT_COUNTER_RESYNC,
-                    a: was,
-                    b: now,
-                    c: 0,
-                    d: 0,
-                    e: 0,
-                    comm: [0; 16],
-                };
-                npending += 1;
-            }
-            healed += 1;
-        }
-        for i in 0..n {
-            let task = cand[i];
-            if task.is_null() {
-                continue;
-            }
-            // SAFETY: the pin taken in the walk holds the page alive
-            // through this section; every field read below is under the
-            // GRQ (the same serialization the wake path relies on).
-            unsafe {
-                let tk = &*task;
-                // Re-verify everything under the lock: the task may have
-                // parked, exited, been picked or linked since the walk.
-                if tk.pid() == 0 || tk.pid() == u32::MAX {
-                    continue;
-                }
-                let st = tk.state();
-                if st != TaskState::new(TaskState::RUNNING) || st.is_dead() {
-                    continue;
-                }
-                if tk.ti_flags() & TaskFlags::PF_EXITING.bits() != 0 {
-                    continue;
-                }
-                if task_is_mid_switch_out(task) {
-                    continue;
-                }
-                // r-strand: the relink must ALSO retire an aged
-                // switch-out mark and clear the task's stale ownership
-                // qword — otherwise the next pick refuses it (oncpu=1
-                // claim=X with no live owner) and the strand just
-                // re-forms. The captured face: worker switched out
-                // mid-creat, mark unretired, qword stale, machine idle
-                // around it. (task_is_mid_switch_out above now reads
-                // aged marks as NOT in flight, so we get here.)
-                {
-                    let now = crate::drivers::timer::get_jiffies();
-                    for c in 0..MAX_CPUS {
-                        if SWITCHING_OUT[c].load(core::sync::atomic::Ordering::Acquire)
-                            == task as u64
-                        {
-                            let born = SWITCHING_OUT_JIF[c]
-                                .load(core::sync::atomic::Ordering::Acquire);
-                            if born == 0
-                                || now.wrapping_sub(born) >= SWITCHING_OUT_STALE_JIF
-                            {
-                                SWITCHING_OUT[c]
-                                    .store(0, core::sync::atomic::Ordering::Release);
-                                SWITCHING_OUT_JIF[c]
-                                    .store(0, core::sync::atomic::Ordering::Release);
-                                static SR_N: core::sync::atomic::AtomicU32 =
-                                    core::sync::atomic::AtomicU32::new(0);
-                                if SR_N
-                                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                                    < 24
-                                    && npending < 8
-                                {
-                                    pending[npending] = GrqPendingReport {
-                                        kind: GRQ_RPT_SHOUT_RETIRED,
-                                        a: c as u64,
-                                        b: tk.pid() as u64,
-                                        c: 0,
-                                        d: 0,
-                                        e: 0,
-                                        comm: [0; 16],
-                                    };
-                                    npending += 1;
-                                }
-                            }
-                        }
-                    }
-                    // The qword: clear when it names an owner this
-                    // sweep just proved absent (the `owned` scan ran
-                    // under the same GRQ hold).
-                    let q = core::ptr::read_volatile(
-                        core::ptr::addr_of!((*task).ti_on_cpu) as *const u64,
-                    );
-                    let q_oncpu = (q & 0xFF) != 0;
-                    let q_claim = (q >> 32) as i32;
-                    if q_oncpu || q_claim != -1 {
-                        (*task).release_pick_ownership();
-                    }
-                }
-                let mut owned = false;
-                for c in 0..MAX_CPUS {
-                    if cpu_state(c).current == task {
-                        owned = true;
-                        break;
-                    }
-                }
-                if owned {
-                    continue;
-                }
-                let linked = match tk.policy() {
-                    SchedPolicy::Fifo | SchedPolicy::Rr => g.rt_rq.is_linked(task),
-                    SchedPolicy::Deadline => g.dl_rq.is_linked(task),
-                    _ => g.cfs_rq.is_linked(task),
-                };
-                if linked {
-                    // r-strand ID scan (lat_fs conviction round): a
-                    // LINKED, RUNNING task whose last pick-trace is
-                    // stale (or absent) is the seed-shape face —
-                    // name it so the next reproducer boot identifies
-                    // which mechanism strands it (stale qword /
-                    // counter desync / never-picked-at-all). The two
-                    // heals above fix their own faces; this keeps
-                    // ANY residual shape visible at 1 Hz. Rate-capped.
-                    static SID_N: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0);
-                    if SID_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
-                        let (ago, traced) = match crate::sched::sched::pick_trace_peek(task) {
-                            Some((_, a)) => (a, true),
-                            None => (u64::MAX, false),
-                        };
-                        if ago > 200 && npending < 8 {
-                            let q = core::ptr::read_volatile(
-                                core::ptr::addr_of!((*task).ti_on_cpu) as *const u64,
-                            );
-                            let cb = tk.comm();
-                            let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
-                            let mut comm = [0u8; 16];
-                            comm[..cl.min(16)].copy_from_slice(&cb[..cl.min(16)]);
-                            pending[npending] = GrqPendingReport {
-                                kind: if traced {
-                                    GRQ_RPT_STRAND_ID
-                                } else {
-                                    GRQ_RPT_STRAND_ID_NOTRACE
-                                },
-                                a: tk.pid() as u64,
-                                b: st.bits() as u64,
-                                c: q,
-                                d: tk.pick_state() as u64,
-                                e: ago,
-                                comm,
-                            };
-                            npending += 1;
-                        }
-                    }
-                    continue;
-                }
-                // Same insert pair as wake_up_enqueue_opt: plain insert,
-                // then the R41 stale-flag heal if the insert refused.
-                let ok = enqueue_task_locked(&mut *g, task)
-                    || ensure_linked_locked(&mut *g, task);
-                if ok {
-                    healed += 1;
-                    if report_pid == 0 {
-                        report_pid = tk.pid();
-                        report_pc = tk.preempt_count();
-                    }
-                }
-            }
-        }
-    }
-    // Emit the reports captured under the GRQ — AFTER the guard is
-    // released (grq-lock-1st: a printk under the GRQ re-acquires the GRQ
-    // through the printk ring buffer's kmsg wake).
-    emit_grq_reports(&pending[..npending]);
-    // Drop the pins outside the GRQ (task_put may free).
-    for i in 0..n {
-        if !cand[i].is_null() {
-            crate::process::task::Task::task_put(cand[i]);
-        }
-    }
-    // Nudge an idle CPU so the relinked task is picked promptly (same
-    // tail as the wake path's enqueue).
-    if healed > 0 {
-        static PR_N: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        if PR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
-            crate::pr_warn!(
-                "PHANTOM-RELINK n={} pid={} pc={:#x}",
-                healed,
-                report_pid,
-                report_pc
-            );
-        }
-        if let Some(idle_cpu) = grq().find_idle_cpu(u32::MAX) {
-            grq().clear_idle(idle_cpu);
-            resched_cpu(idle_cpu);
-        }
-    }
-    healed
-}
-
 pub fn cpu_idle_loop() -> ! {
     use crate::arch;
 
@@ -12383,29 +8058,18 @@ pub fn cpu_idle_loop() -> ! {
     // overflows into the neighboring allocations).
     static IDLE_SP_FLOOR: [core::sync::atomic::AtomicU64; MAX_CPUS] =
         [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
-    #[cfg(feature = "x86_64")]
-    fn idle_guard_sp() -> usize {
-        let sp: usize;
-        // SAFETY: reading rsp is side-effect free.
-        unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack)) };
-        sp
-    }
-    #[cfg(feature = "riscv64")]
-    fn idle_guard_sp() -> usize {
-        let sp: usize;
-        // SAFETY: reading sp is side-effect free.
-        unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
-        sp
-    }
-    #[cfg(feature = "aarch64")]
-    fn idle_guard_sp() -> usize {
-        let sp: usize;
-        // SAFETY: reading sp is side-effect free.
-        unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
-        sp
-    }
+    // IRREDUCIBLE F-ROW (F-REG-2) for all three arch arms below: the
+    // live stack pointer has no safe read — the reference kernel keeps
+    // a `current_stack_pointer` definition per arch for exactly this
+    // (arch/x86/include/asm/stacktrace.h, riscv/entry.S's sp, arm64's
+    // current_stack_pointer global); Rust's equivalent is this asm!
+    // read. Consumer: the idle-stack-overflow guard (same shape as the
+    // reference's TASK_SIZE-bounded stack check). Contract: read-only,
+    // nomem + nostack; the output operand is the only effect.
+    // idle_guard_sp moved to crate::sched::edges (unsafe.rs) — mainline
+    // consolidation; the F-REG-2 contract lives with it.
     fn idle_guard_report(cpu: usize, sp: u64, floor: u64) {
-        use crate::dfx::taskdump::putc_brief as putchar;
+        use crate::debug::taskdump::putc_brief as putchar;
         fn ph(mut v: u64) {
             for _ in 0..16 {
                 let n = (v >> 60) as u8;
@@ -12434,14 +8098,12 @@ pub fn cpu_idle_loop() -> ! {
         }
         ph(floor.wrapping_sub(sp));
         putchar(b'\n');
-        #[cfg(feature = "x86_64")]
-        crate::dfx::scribble::ring_dump();
     }
 
     loop {
         // Idle-depth guard: measure at the same point every pass.
         {
-            let sp = idle_guard_sp() as u64;
+            let sp = crate::sched::edges::idle_guard_sp() as u64;
             let floor = IDLE_SP_FLOOR[cpu_id].load(core::sync::atomic::Ordering::Relaxed);
             if floor == 0 {
                 IDLE_SP_FLOOR[cpu_id].store(sp, core::sync::atomic::Ordering::Relaxed);
@@ -12450,38 +8112,6 @@ pub fn cpu_idle_loop() -> ! {
                 // Re-baseline so the next report names the NEXT drop.
                 IDLE_SP_FLOOR[cpu_id].store(sp, core::sync::atomic::Ordering::Relaxed);
             }
-        }
-
-        // R56 orphan harvest: the multi-thread gate still produces (rarely)
-        // tasks left RUNNING + off-queue after pick — every in-tree
-        // pick→switch path is atomic under SIE=0, so the surviving suspects
-        // are emulator-model races (form-A family, now under true
-        // parallelism). An idle CPU has nothing to lose: re-link any such
-        // task whose owning slot is NOT actually running it (slot current
-        // is idle or someone else). Genuine on-CPU tasks are skipped by
-        // the slot check; re-linked ones print a one-shot tripwire.
-        //
-        // x86-scribble4 gate: riscv64 only. The harvest's steal decision
-        // is a TIME heuristic (5s scheduler-tick staleness via softlockup
-        // TOUCH_TS, 3-jiffy shape persistence) calibrated on the riscv64
-        // TCG hosts the R56 forensics ran on. On x86_64 q35/MTTCG under
-        // concurrent host load a healthy vCPU is regularly starved past
-        // the 5s gate; the harvester then STEALS a task that is alive on
-        // its CPU (capture: "R56-SLOT-CAPTURE-HEALED cpu=2 pid=1" —
-        // pid 1 legitimately cycling on cpu 2 — followed within the same
-        // tick by the scribble crash chain: BAD-FRAME rip=02ffffff80444b60,
-        // #UD, byte-7-corrupted stack pointers). The steal re-opens the
-        // double-run window R65 closed. Until the confirmation gates are
-        // tuned for x86 timing, the harvest stays riscv64-only; R56c
-        // (lying-slot heal, refused unless idle-marked and unlinked) and
-        // R56d (own-slot resync) remain active on both arches.
-        #[cfg(feature = "riscv64")]
-        {
-            unsafe { harvest_orphan_tasks(cpu_id); }
-            // R83 (R74 producer hunt): header audit on the same cadence —
-            // names the scribbled task within ~4 jiffies of the write,
-            // instead of at its next (fatal) schedule.
-            crate::dfx::r83hunt::audit_tick();
         }
 
         // Ensure IRQs are enabled before each schedule() call.
@@ -12504,15 +8134,21 @@ pub fn cpu_idle_loop() -> ! {
         // full_update_tick path (the reference's idle loop brackets its
         // idle section with the same enter/exit pair).
         crate::timer::nohz::tick_nohz_idle_exit();
-        unsafe {
+        {
             schedule();
         }
 
-        // 2. Check if we're still running idle
+        // 2. Check if we're still running idle — INV-PCPU-1 (form 1):
+        // the idle loop runs in task context with preemption possible
+        // (the tick can preempt idle into schedule()), so the old
+        // two-step slot read could name another CPU's task and mislead
+        // the nohz idle-entry decision. Pin the identity across the
+        // read; nothing under it sleeps.
         let is_idle = {
-            let pcpu = this_cpu();
-            let curr = pcpu.current;
-            !curr.is_null() && unsafe { (*curr).pid() == 0 }
+            let p = crate::percpu::pin();
+            let curr = cpu_state(p.cpu()).current;
+            drop(p);
+            !curr.is_null() && crate::sched::edges::task_shared(curr).pid() == 0
         };
 
         // tick_nohz_idle_enter: back in the idle section (schedule
@@ -12522,200 +8158,215 @@ pub fn cpu_idle_loop() -> ! {
             crate::timer::nohz::tick_nohz_idle_enter();
         }
 
-        // Lost-park lie detector (fix-lostpark lane, rux:lostpark (retired dfx=lostpark)): this
-        // CPU just ran schedule() and is about to idle-mark/halt, but its
-        // slot names a REAL task. With an empty global queue that task is
-        // registered-nowhere and "running-nowhere" — every wake of it is
-        // refused by the curr_on scan (the WAKE-HEAL-SKIP why=c family),
-        // so this is exactly the moment the wedge becomes permanent.
-        // Report the victim's ownership word and the SLOT_WRITER tag (the
-        // last writer of the lying slot: 1=pick 2=R56d 3=R56c 4=steal
-        // 5=abort-republish) so the producer is named live.
-        if !is_idle
-            && crate::trace::EVENT_LOSTPARK.armed()
-        {
-            lp_idle_lie_report(cpu_id);
-        }
+        // This frame runs as the idle task only. When schedule() returns
+        // here, this CPU's current slot names the idle task again: a
+        // pick that published another task switched away, and an aborted
+        // switch-in puts prev back (republish_current_after_abort). A
+        // real task named here executes nowhere and every wake of it is
+        // refused; it used to be rewritten to the idle task with the task
+        // re-queued (SLOT-LIE-HEALED). It is a BUG.
+        crate::bug_on!(!is_idle);
+        grq().mark_idle(cpu_id);
+        crate::sync::rcu::rcu_note_context_switch();
+        // WW_IDLE_PHASE 2: idle-marked, inside the R20-2 recheck window.
+        WW_IDLE_PHASE[cpu_id].store(2, core::sync::atomic::Ordering::Release);
 
-        // r24 (kill10 wedge): the same condition, healed instead of only
-        // reported. We are the executing idle task of THIS cpu — the
-        // slot naming a real task here is provably a stale pick mark.
-        // Rewrite it to the idle task and requeue the un-named victim;
-        // its parked wake waiters (WAKE-HEAL-SKIP why=c / W2 refusals)
-        // then succeed on the next kick. Without this, x86_64 has no
-        // healer for the shape at all (harvester gated riscv64-only) and
-        // the whole process graph parks forever (kill10, and the
-        // both-CPU permanent halt variant).
-        let mut is_idle = is_idle;
-        if !is_idle {
-            let victim = idle_heal_own_slot(cpu_id);
-            if !victim.is_null() {
-                is_idle = {
-                    let pcpu = this_cpu();
-                    let curr = pcpu.current;
-                    !curr.is_null() && unsafe { (*curr).pid() == 0 }
-                };
-                // Requeue outside the heal's GRQ section (probe-lock
-                // discipline): the pin keeps the page alive; the R46
-                // phantom path inside re-verifies linkage/ownership
-                // under its own lock and refuses a task that exited
-                // under the pin.
-                wake_up_enqueue(victim);
-                unsafe { crate::process::task::Task::task_put(victim) };
-            }
-        }
-
-        if is_idle {
-            grq().mark_idle(cpu_id);
-            crate::sync::rcu::rcu_note_context_switch();
-            // WW_IDLE_PHASE 2: idle-marked, inside the R20-2 recheck window.
-            WW_IDLE_PHASE[cpu_id].store(2, core::sync::atomic::Ordering::Release);
-
-            // R20-2: a task may have been enqueued between schedule()'s
-            // nr_running==0 fast-path read and mark_idle — enqueue_task's
-            // find_idle_cpu missed us (the idle bit was not set yet), so no
-            // resched IPI was sent and WFI would sleep until the next timer
-            // tick (up to 10ms of needless latency). Re-check now: the
-            // mark_idle above makes any enqueue after this point visible to
-            // find_idle_cpu, so the check-then-WFI sequence is closed.
-            if GlobalRunQueue::grq_nr_running() > 0 {
-                grq().clear_idle(cpu_id);
-                continue;
-            }
-
-            // Poll window before halting (closegap lane, 2026-11-02): a
-            // wake dispatch to this idle CPU sets NEED_RESCHED and — while
-            // POLLING_IDLE is published — SKIPS the resched IPI (see
-            // resched_cpu). The poll loop turns the IPI + halt-exit +
-            // idle-loop pass (~2-5 us of KVM exit latency per handoff,
-            // cctx probe: IPI send alone 935-1139 ns waker-side) into a
-            // tens-of-ns spin observe for every idle period shorter than
-            // the window — the lmbench ping-pong class (lat_pipe/lat_ctx/
-            // lat_sem/lat_unix) idles for microseconds between handoffs.
-            // Lost-wake protocol: POLLING_IDLE is cleared BEFORE the final
-            // nr_running/need_resched recheck below, and resched_cpu only
-            // skips the IPI while the flag is set — a dispatch racing the
-            // clear either sees the flag still set (no IPI, but the final
-            // recheck observes the enqueue/flag) or sees it clear (sends
-            // the IPI, which interrupts the halt). Same shape as the
-            // reference's polling-idle / need_resched-before-halt.
-            POLLING_IDLE[cpu_id].store(true, core::sync::atomic::Ordering::Release);
-            let poll_t0 = crate::drivers::timer::monotonic_ns_since_boot();
-            // paired-test 2 (perf-r3, 2026-11-03): the 30 us window already
-            // absorbs most ping-pong handoffs, but the unix r/w roundtrip
-            // anatomy showed IPIs still firing (815/1915 wakes) at a mean
-            // 995 ns — handoffs landing just past the window. Widening to
-            // 120 us keeps the idler spinning through the remaining
-            // near-idle handoffs (each saves the ~1 us IPI+halt-exit
-            // exit latency); the window still closes well before a 250 Hz
-            // tick. Pure-spin, no allocations.
-            //
-            // RT-R4 (idlepoll=us boot knob, the reference's idle=poll
-            // shape): under KVM every halt costs the fire and pick paths
-            // a halt-exit each (the WW6 flat terms: fire ~10 us, pick
-            // ~11-13 us at host load 4-6). An RT workload (cyclictest
-            // i=1000: ~950 us of idle per period) can spend that idle
-            // polling instead — the i=100 rows (no halt crossed) run the
-            // whole wake at the 3 us pick class. Default stays 120 us
-            // (standard boots keep halt power savings); the RT campaign
-            // boots pass idlepoll= to widen it. Parsed once, cached in a
-            // static (cmdline::get_param allocates — never on the idle
-            // path).
-            static IDLE_POLL_WINDOW_NS_CFG: core::sync::atomic::AtomicU64 =
-                core::sync::atomic::AtomicU64::new(u64::MAX);
-            let mut window =
-                IDLE_POLL_WINDOW_NS_CFG.load(core::sync::atomic::Ordering::Relaxed);
-            if window == u64::MAX {
-                window = crate::cmdline::get_param("idlepoll")
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map(|us| us.saturating_mul(1_000))
-                    .unwrap_or(120_000);
-                IDLE_POLL_WINDOW_NS_CFG.store(window, core::sync::atomic::Ordering::Relaxed);
-            }
-            let IDLE_POLL_WINDOW_NS: u64 = window;
-            while crate::drivers::timer::monotonic_ns_since_boot()
-                .saturating_sub(poll_t0)
-                < IDLE_POLL_WINDOW_NS
-            {
-                if need_resched()
-                    || GlobalRunQueue::grq_nr_running() > 0
-                {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-            POLLING_IDLE[cpu_id].store(false, core::sync::atomic::Ordering::Release);
-            // Dekker pairing fence (see resched_cpu): orders this
-            // flag-clear before the recheck loads below against the
-            // waker's NEED_RESCHED-store / flag-load sequence — at least
-            // one side of the race observes the other, so a skipped IPI
-            // is always covered by this recheck and a sent IPI always
-            // interrupts the halt.
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-
-            // Final recheck (closes the poll-clear window; also the R20-2
-            // discipline against an enqueue that landed during the poll).
-            if need_resched() || GlobalRunQueue::grq_nr_running() > 0 {
-                grq().clear_idle(cpu_id);
-                continue;
-            }
-
-            // Poll UART for pending data before entering WFI.
-            // WW_IDLE_PHASE 3: recheck passed, pre-WFI (uart poll window).
-            WW_IDLE_PHASE[cpu_id].store(3, core::sync::atomic::Ordering::Release);
-            // closegap: the port read is a VM exit under KVM — only pay it
-            // when a console reader is actually parked (interactive boots
-            // keep it; benchmark boots with no reader skip one exit per
-            // idle pass, one of the idle-side handoff costs).
-            if crate::console::read_waitq().has_sleepers()
-                && crate::console::uart_has_data()
-            {
-                crate::console::read_waitq().wake_up_one();
-            }
-
-            // printk deferred-console drain (Rule 2, grq-lock-1st): the
-            // idle loop runs with IRQs ON and holds no lock — the best
-            // context to pay the serial baud time of console lines that
-            // printk deferred out of atomic/locked callers. Budget 4 per
-            // idle pass; the tick drains 1/tick as the floor, so a busy
-            // box still drains at ~100 lines/s (the serial line's own
-            // physical rate class).
-            if crate::printk::console_emit_pending_flag() {
-                crate::printk::console_drain_pending(4);
-            }
-
-            // Close the IPI-before-halt window for wake dispatches to an
-            // idle CPU (perf-ipc): a resched IPI that lands between the
-            // nr_running recheck above and the halt below is SERVICED but
-            // consumed — the subsequent WFI would sleep with the task
-            // enqueued and the idle bit already cleared by the claim, and
-            // nothing wakes us until the next tick. The IPI handler sets
-            // our NEED_RESCHED flag; honoring it here (the reference's
-            // need_resched-check-before-halt discipline) skips the halt
-            // and the loop's schedule() picks the dispatched task.
-            if need_resched() {
-                grq().clear_idle(cpu_id);
-                continue;
-            }
-
-            // Enter WFI to halt CPU until next interrupt (timer, UART, IPI).
-            // IRQs must be enabled (SIE=1) so timer ticks and wake-ups arrive.
-            // Charge the WFI residency to the per-CPU idle accounting that
-            // feeds /proc/uptime's second column (P2: real idle stats).
-            let idle_t0 = crate::arch::cpu::read_time();
-            // WW_IDLE_PHASE 4: about to WFI (the mark is set here — a
-            // strand heartbeat reading phase=4 with idle bit CLEAR is the
-            // lost-mark shape directly).
-            WW_IDLE_PHASE[cpu_id].store(4, core::sync::atomic::Ordering::Release);
-            unsafe { crate::arch::cpu::wfi(); }
-            // WW_IDLE_PHASE 5: WFI returned, idle accounting + mark clear.
-            WW_IDLE_PHASE[cpu_id].store(5, core::sync::atomic::Ordering::Release);
-            crate::fs::procfs::uptime::account_idle_cycles(
-                cpu_id,
-                crate::arch::cpu::read_time().wrapping_sub(idle_t0),
-            );
-
+        // R20-2: a task may have been enqueued between schedule()'s
+        // nr_running==0 fast-path read and mark_idle — enqueue_task's
+        // find_idle_cpu missed us (the idle bit was not set yet), so no
+        // resched IPI was sent and WFI would sleep until the next timer
+        // tick (up to 10ms of needless latency). Re-check now: the
+        // mark_idle above makes any enqueue after this point visible to
+        // find_idle_cpu, so the check-then-WFI sequence is closed.
+        if GlobalRunQueue::grq_nr_running() > 0 {
             grq().clear_idle(cpu_id);
+            continue;
         }
+
+        // Poll window before halting (closegap lane, 2026-11-02): a
+        // wake dispatch to this idle CPU sets NEED_RESCHED and — while
+        // POLLING_IDLE is published — SKIPS the resched IPI (see
+        // resched_cpu). The poll loop turns the IPI + halt-exit +
+        // idle-loop pass (~2-5 us of KVM exit latency per handoff,
+        // cctx probe: IPI send alone 935-1139 ns waker-side) into a
+        // tens-of-ns spin observe for every idle period shorter than
+        // the window — the lmbench ping-pong class (lat_pipe/lat_ctx/
+        // lat_sem/lat_unix) idles for microseconds between handoffs.
+        // Lost-wake protocol: POLLING_IDLE is cleared BEFORE the final
+        // nr_running/need_resched recheck below, and resched_cpu only
+        // skips the IPI while the flag is set — a dispatch racing the
+        // clear either sees the flag still set (no IPI, but the final
+        // recheck observes the enqueue/flag) or sees it clear (sends
+        // the IPI, which interrupts the halt). Same shape as the
+        // reference's polling-idle / need_resched-before-halt.
+        POLLING_IDLE[cpu_id].store(true, core::sync::atomic::Ordering::Release);
+        let poll_t0 = crate::drivers::timer::monotonic_ns_since_boot();
+        // paired-test 2 (perf-r3, 2026-11-03): the 30 us window already
+        // absorbs most ping-pong handoffs, but the unix r/w roundtrip
+        // anatomy showed IPIs still firing (815/1915 wakes) at a mean
+        // 995 ns — handoffs landing just past the window. Widening to
+        // 120 us keeps the idler spinning through the remaining
+        // near-idle handoffs (each saves the ~1 us IPI+halt-exit
+        // exit latency); the window still closes well before a 250 Hz
+        // tick. Pure-spin, no allocations.
+        //
+        // RT-R4 (idlepoll=us boot knob, the reference's idle=poll
+        // shape): under KVM every halt costs the fire and pick paths
+        // a halt-exit each (the WW6 flat terms: fire ~10 us, pick
+        // ~11-13 us at host load 4-6). An RT workload (cyclictest
+        // i=1000: ~950 us of idle per period) can spend that idle
+        // polling instead — the i=100 rows (no halt crossed) run the
+        // whole wake at the 3 us pick class. Default stays 120 us
+        // (standard boots keep halt power savings); the RT campaign
+        // boots pass idlepoll= to widen it. Parsed once, cached in a
+        // static (cmdline::get_param allocates — never on the idle
+        // path).
+        static IDLE_POLL_WINDOW_NS_CFG: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(u64::MAX);
+        let mut window =
+            IDLE_POLL_WINDOW_NS_CFG.load(core::sync::atomic::Ordering::Relaxed);
+        if window == u64::MAX {
+            window = crate::cmdline::get_param("idlepoll")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|us| us.saturating_mul(1_000))
+                .unwrap_or(120_000);
+            IDLE_POLL_WINDOW_NS_CFG.store(window, core::sync::atomic::Ordering::Relaxed);
+        }
+        let IDLE_POLL_WINDOW_NS: u64 = window;
+        while crate::drivers::timer::monotonic_ns_since_boot()
+            .saturating_sub(poll_t0)
+            < IDLE_POLL_WINDOW_NS
+        {
+            if need_resched()
+                || GlobalRunQueue::grq_nr_running() > 0
+            {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        POLLING_IDLE[cpu_id].store(false, core::sync::atomic::Ordering::Release);
+        // Dekker pairing fence (see resched_cpu): orders this
+        // flag-clear before the recheck loads below against the
+        // waker's NEED_RESCHED-store / flag-load sequence — at least
+        // one side of the race observes the other, so a skipped IPI
+        // is always covered by this recheck and a sent IPI always
+        // interrupts the halt.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+        // Final recheck (closes the poll-clear window; also the R20-2
+        // discipline against an enqueue that landed during the poll).
+        if need_resched() || GlobalRunQueue::grq_nr_running() > 0 {
+            grq().clear_idle(cpu_id);
+            continue;
+        }
+
+        // Poll UART for pending data before entering WFI.
+        // WW_IDLE_PHASE 3: recheck passed, pre-WFI (uart poll window).
+        WW_IDLE_PHASE[cpu_id].store(3, core::sync::atomic::Ordering::Release);
+        // closegap: the port read is a VM exit under KVM — only pay it
+        // when a console reader is actually parked (interactive boots
+        // keep it; benchmark boots with no reader skip one exit per
+        // idle pass, one of the idle-side handoff costs).
+        if crate::console::read_waitq().has_sleepers()
+            && crate::console::uart_has_data()
+        {
+            crate::console::read_waitq().wake_up_one();
+        }
+
+        // printk deferred-console drain (Rule 2, grq-lock-1st): the
+        // idle loop runs with IRQs ON and holds no lock — the best
+        // context to pay the serial baud time of console lines that
+        // printk deferred out of atomic/locked callers. Budget 4 per
+        // idle pass; the tick drains 1/tick as the floor, so a busy
+        // box still drains at ~100 lines/s (the serial line's own
+        // physical rate class).
+        if crate::printk::console_emit_pending_flag() {
+            crate::printk::console_drain_pending(4);
+        }
+
+        // Close the IPI-before-halt window for wake dispatches to an
+        // idle CPU (perf-ipc): a resched IPI that lands between the
+        // nr_running recheck above and the halt below is SERVICED but
+        // consumed — the subsequent WFI would sleep with the task
+        // enqueued and the idle bit already cleared by the claim, and
+        // nothing wakes us until the next tick. The IPI handler sets
+        // our NEED_RESCHED flag; honoring it here (the reference's
+        // need_resched-check-before-halt discipline) skips the halt
+        // and the loop's schedule() picks the dispatched task.
+        if need_resched() {
+            grq().clear_idle(cpu_id);
+            continue;
+        }
+
+        // Enter WFI to halt CPU until next interrupt (timer, UART, IPI).
+        // IRQs must be enabled (SIE=1) so timer ticks and wake-ups arrive.
+        // Charge the WFI residency to the per-CPU idle accounting that
+        // feeds /proc/uptime's second column (P2: real idle stats).
+        let idle_t0 = crate::arch::cpu::read_time();
+        // WW_IDLE_PHASE 4: about to WFI (the mark is set here — a
+        // strand heartbeat reading phase=4 with idle bit CLEAR is the
+        // lost-mark shape directly).
+        WW_IDLE_PHASE[cpu_id].store(4, core::sync::atomic::Ordering::Release);
+        crate::arch::cpu::wfi();
+        // WW_IDLE_PHASE 5: WFI returned, idle accounting + mark clear.
+        WW_IDLE_PHASE[cpu_id].store(5, core::sync::atomic::Ordering::Release);
+        crate::fs::procfs::uptime::account_idle_cycles(
+            cpu_id,
+            crate::arch::cpu::read_time().wrapping_sub(idle_t0),
+        );
+
+        grq().clear_idle(cpu_id);
     }
+}
+
+// Repatriated from the audited sched edges file (unsafe-home2): fully
+// safe accessors and boot helpers (INV-SCE-3 GRQ readiness CAS family,
+// INV-SCE-4 address-of-only base helpers, INV-SCE-7 GRQ-held RT linkage
+// wrappers over list.rs's safe API, RB-tree safe accessors). Bodies
+// verbatim; the floor keeps the statics (widened pub(crate)) and every
+// genuinely-unsafe surgery body.
+
+/// Base address of the whole idle-task storage array (INV-SCE-4):
+/// address arithmetic only, for the kernel-pointer range check that
+/// admits the static Task storages (never their contents).
+#[inline]
+pub fn idle_task_storage_base() -> usize {
+    // INV-SCE-4 — only the static's address is taken (no access) — safe.
+    core::ptr::addr_of!(IDLE_TASK_STORAGES) as usize
+}
+
+
+/// Has the GRQ completed its one-time initialization?
+#[inline]
+pub fn grq_is_ready() -> bool {
+    GRQ_READY.load(core::sync::atomic::Ordering::Acquire)
+}
+
+
+/// The initializing CPU's claim flag for the one-time GRQ setup:
+/// `false` when this call won the CAS and must stage + publish.
+pub fn grq_claim_init() -> bool {
+    GRQ_READY.compare_exchange(
+        false,
+        true,
+        core::sync::atomic::Ordering::AcqRel,
+        core::sync::atomic::Ordering::Acquire,
+    )
+    .is_err()
+}
+
+
+/// Publish the staged GRQ (INV-SCE-3): the Release store that lets
+/// every `grq_ref`/`grq_mut` reader observe the staged value. Also the
+/// spinner's exit condition.
+pub fn grq_publish_init() {
+    GRQ_READY.store(true, core::sync::atomic::Ordering::Release);
+}
+
+
+/// The table's base address (boot.S linkage reads it by symbol; the
+/// physmap base math must match the linker script).
+pub fn secondary_idle_table_base() -> usize {
+    // INV-SCE-4: address-of only, no access — safe.
+    core::ptr::addr_of!(__secondary_idle_tasks) as usize
 }

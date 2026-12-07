@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -11,6 +12,8 @@
 //!   [descriptor_block_2: header + tags] [data_block_N] ...
 //!   [commit_block]
 
+// (INV-JBD2-BH-1: see recovery.rs — the commit path's bh-pinned
+// journal block IO and its byte views ride the same contract.)
 use core::mem::size_of;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -110,7 +113,7 @@ pub fn jbd2_journal_commit_transaction(
     // post-exec "hang" family: every test writing a few KB of setup data
     // in <32B chunks blew the 30s wall clock) back to ~one wait.
     if commit_transaction.t_revoke_records.lock().is_empty() {
-        crate::dfx::fsw::note_j_commit_fast(dirty_buffers.len());
+        crate::debug::fsw::note_j_commit_fast(dirty_buffers.len());
         // BATCHED WRITE-THROUGH (paired-test item 3): the old loop paid
         // ONE SYNCHRONOUS device round trip per registered buffer — the
         // measured 3.8 ms/fsync class (five-plus serialized 4 KiB writes
@@ -168,19 +171,16 @@ pub fn jbd2_journal_commit_transaction(
 
     // Phase 2: Write to journal
     {
-        crate::dfx::fsw::note_j_commit_slow();
+        crate::debug::fsw::note_j_commit_slow();
         let mut state = commit_transaction.t_state.lock();
         *state = TransactionState::Flush;
     }
 
     let tag_size = journal.tag_size();
-    let header_size = size_of::<journal_header_t>();
-    let tail_size = size_of::<journal_block_tail_t>();
-    let tags_per_block = if tag_size > 0 {
-        (block_size - header_size - tail_size) / tag_size
-    } else {
-        0
-    };
+    // Reference commit.c (csum_size): the checksum tail is reserved from
+    // the tag area only when the journal carries CSUM_V2/V3.
+    let tail_size = if journal.has_csum_v2or3() { size_of::<journal_block_tail_t>() } else { 0 };
+    let tags_per_block = descriptor_tag_capacity(block_size, tag_size, tail_size);
     if tags_per_block == 0 {
         journal.abort(EIO);
         *commit_transaction.t_state.lock() = TransactionState::Finished;
@@ -270,8 +270,6 @@ pub fn jbd2_journal_commit_transaction(
     // write order (data before its descriptor) is recovery-neutral: the
     // commit block remains the atomic completion point for both our
     // recovery and the reference's.
-    let journal_has_csum3 = journal.has_csum_v3();
-    let journal_has_64bit = journal.has_64bit();
 
     for _desc_block in 0..num_desc_blocks {
         let tags_this_block = core::cmp::min(tags_per_block, num_buffers - buf_idx);
@@ -283,7 +281,8 @@ pub fn jbd2_journal_commit_transaction(
 
         // --- Copy the data blocks into the journal area, checksumming
         //     the copied bytes for the tags ---
-        let mut tag_csums = alloc::vec![0u32; tags_this_block];
+        let mut tag_inputs =
+            alloc::vec![TagInput { blocknr: 0, csum: 0, escape: false }; tags_this_block];
         for i in 0..tags_this_block {
             let (blocknr, _kind) = dirty_buffers[buf_idx + i];
 
@@ -295,8 +294,7 @@ pub fn jbd2_journal_commit_transaction(
             // fast path above).
             // SAFETY: bread on a valid device returns a cached (or
             // freshly-read) buffer head for any valid block number.
-            let src_bh = unsafe {
-                match bio::bread(device, blocknr) {
+            let src_bh =                 match bio::bread(device, blocknr) {
                     Some(b) => b,
                     None => {
                         journal.abort(EIO);
@@ -304,7 +302,7 @@ pub fn jbd2_journal_commit_transaction(
                         return Err(EIO);
                     }
                 }
-            };
+            ;
 
             // ext4-persist P0 fix: journal blocks resolve through the
             // extent map (Journal::jmap), never the contiguous
@@ -319,8 +317,7 @@ pub fn jbd2_journal_commit_transaction(
                 return Err(EIO);
             }
             // SAFETY: bio::bread returns a valid BufferHead or None (handled).
-            let data_bh = unsafe {
-                match bio::bread(device, data_abs_block) {
+            let data_bh =                 match bio::bread(device, data_abs_block) {
                     Some(b) => b,
                     None => {
                         bio::brelse(src_bh);
@@ -329,27 +326,37 @@ pub fn jbd2_journal_commit_transaction(
                         return Err(EIO);
                     }
                 }
-            };
+            ;
 
             // SAFETY: data_bh is a valid BufferHead; b_data is block_size
             // bytes on both heads; the copy length is the journal block
             // size.
-            unsafe {
-                let data_bh_ref = &mut *data_bh;
-                core::ptr::copy_nonoverlapping(
-                    (*src_bh).b_data.as_ptr(),
-                    data_bh_ref.b_data.as_mut_ptr(),
+            {
+                let data_bh_ref = crate::fs::edges::bh_data_mut(data_bh);
+                crate::fs::edges::kcopy(
+                    data_bh_ref.as_mut_ptr(),
+                    0,
+                    crate::fs::edges::bh_data(src_bh).as_ptr(),
+                    0,
                     block_size,
                 );
+                // Reference jbd2_journal_write_metadata_buffer: a block
+                // whose first word is the journal magic is stored escaped
+                // (first word zeroed, JBD2_FLAG_ESCAPE) — recovery puts
+                // the magic back.
+                let escaped = data_bh_ref[..4] == JBD2_MAGIC_NUMBER.to_be_bytes();
+                if escaped {
+                    data_bh_ref[..4].fill(0);
+                }
                 // Tag checksum over the frozen image (reference
                 // jbd2_block_tag_csum_set: crc32c(crc32c(seed, be32(seq)),
                 // block bytes)).
-                let data_bytes: &[u8] = core::slice::from_raw_parts(
-                    data_bh_ref.b_data.as_ptr(),
-                    block_size,
-                );
-                tag_csums[i] = block_tag_csum(journal, tid, data_bytes);
-                data_bh_ref.set_state_bit(crate::fs::bio::BufferState::BH_Dirty);
+                tag_inputs[i] = TagInput {
+                    blocknr,
+                    escape: escaped,
+                    csum: block_tag_csum(journal, tid, &data_bh_ref[..block_size]),
+                };
+                bio::bh_set_state_bit(&data_bh, crate::fs::bio::BufferState::BH_Dirty);
             }
             bio::brelse(src_bh);
             current_journal_block = wrap_journal_block(current_journal_block, journal_first, journal_last);
@@ -371,8 +378,7 @@ pub fn jbd2_journal_commit_transaction(
             return Err(EIO);
         }
         // SAFETY: bio::bread returns a valid BufferHead or None (handled).
-        let bh = unsafe {
-            match bio::bread(device, abs_block) {
+        let bh =             match bio::bread(device, abs_block) {
                 Some(b) => b,
                 None => {
                     journal.abort(EIO);
@@ -380,81 +386,21 @@ pub fn jbd2_journal_commit_transaction(
                     return Err(EIO);
                 }
             }
-        };
+        ;
 
-        // Build descriptor: header + tags + tail
-        let header = journal_header_t::new(JBD2_DESCRIPTOR_BLOCK, tid);
-        // SAFETY: header is a stack-local journal_header_t; reinterpreting as bytes is safe
-        // because the struct is #[repr(C)] with no padding concerns for the sizes used.
-        let header_bytes: &[u8] = unsafe {
-            core::slice::from_raw_parts(&header as *const _ as *const u8, header_size)
-        };
-
-        let mut desc_data = alloc::vec![0u8; block_size];
-        desc_data[0..header_size].copy_from_slice(header_bytes);
-
-        let mut offset = header_size;
-        for i in 0..tags_this_block {
-            let (blocknr, _) = dirty_buffers[buf_idx + i];
-            let is_last = (i == tags_this_block - 1) && (buf_idx + i == num_buffers - 1);
-            let flags: u32 = if is_last { JBD2_FLAG_LAST_TAG } else { 0 };
-            if journal_has_csum3 {
-                // V3 tag: { blocknr, flags(u32), blocknr_high, csum(u32) }
-                // (reference jbd2_write_metadata_block tag layout).
-                let tag = journal_block_tag3_t {
-                    t_blocknr: (blocknr as u32).to_be(),
-                    t_flags: flags.to_be(),
-                    t_blocknr_high: (((blocknr >> 31) >> 1) as u32).to_be(),
-                    t_checksum: tag_csums[i].to_be(),
-                };
-                // SAFETY: tag is a stack-local journal_block_tag3_t;
-                // #[repr(C, packed)] with size == tag_size for V3.
-                let tag_bytes: &[u8] = unsafe {
-                    core::slice::from_raw_parts(&tag as *const _ as *const u8, tag_size)
-                };
-                desc_data[offset..offset + tag_size].copy_from_slice(tag_bytes);
-            } else if journal_has_64bit {
-                // V1/V2 tag with the high block half.
-                let tag = journal_block_tag_t {
-                    t_blocknr: (blocknr as u32).to_be(),
-                    t_checksum: (tag_csums[i] as u16).to_be(),
-                    t_flags: (flags as u16).to_be(),
-                    t_blocknr_high: (((blocknr >> 31) >> 1) as u32).to_be(),
-                };
-                // SAFETY: tag is a stack-local journal_block_tag_t;
-                // #[repr(C, packed)] with size == tag_size for 64-bit V2.
-                let tag_bytes: &[u8] = unsafe {
-                    core::slice::from_raw_parts(&tag as *const _ as *const u8, tag_size)
-                };
-                desc_data[offset..offset + tag_size].copy_from_slice(tag_bytes);
-            } else {
-                // 32-bit V1/V2 tag: blocknr, truncated csum, flags.
-                let tag = journal_block_tag_t {
-                    t_blocknr: (blocknr as u32).to_be(),
-                    t_checksum: (tag_csums[i] as u16).to_be(),
-                    t_flags: (flags as u16).to_be(),
-                    t_blocknr_high: 0,
-                };
-                // SAFETY: 8-byte truncated view of a stack-local
-                // journal_block_tag_t (12 bytes) — in bounds.
-                let tag_bytes: &[u8] = unsafe {
-                    core::slice::from_raw_parts(&tag as *const _ as *const u8, tag_size)
-                };
-                desc_data[offset..offset + tag_size].copy_from_slice(tag_bytes);
-            }
-            offset += tag_size;
-        }
+        // Build descriptor: header + tags (+ the first tag's UUID) + tail
+        let mut desc_data = build_descriptor_block(tid, &journal.j_uuid, tag_size, &tag_inputs, block_size);
 
         // Tail: zeroed in desc_data already; set the crc32c tail when the
         // journal carries V2/V3 checksums.
         descriptor_block_csum_set(journal, &mut desc_data);
 
-        // SAFETY: bh is a valid BufferHead from bio::bread; b_data is block_size bytes;
-        // copy_nonoverlapping sizes are bounds-checked by block_size.
-        unsafe {
-            let bh_ref = &mut *bh;
-            core::ptr::copy_nonoverlapping(desc_data.as_ptr(), bh_ref.b_data.as_mut_ptr(), block_size);
-            bh_ref.set_state_bit(crate::fs::bio::BufferState::BH_Dirty);
+        // bh is a valid BufferHead from bio::bread; b_data is block_size bytes;
+        // the copy sizes are bounds-checked by block_size.
+        {
+            let bh_data = crate::fs::edges::bh_data_mut(bh);
+            bh_data[..block_size].copy_from_slice(&desc_data[..block_size]);
+            bio::bh_set_state_bit(&bh, crate::fs::bio::BufferState::BH_Dirty);
         }
 
         // R20-FS5 (F3): release the bh BEFORE propagating a sync error — the
@@ -503,8 +449,7 @@ pub fn jbd2_journal_commit_transaction(
         return Err(EIO);
     }
     // SAFETY: bio::bread returns a valid BufferHead or None (handled by ?).
-    let commit_bh = unsafe {
-        match bio::bread(device, commit_abs_block) {
+    let commit_bh =         match bio::bread(device, commit_abs_block) {
             Some(b) => b,
             None => {
                 journal.abort(EIO);
@@ -512,7 +457,7 @@ pub fn jbd2_journal_commit_transaction(
                 return Err(EIO);
             }
         }
-    };
+    ;
 
     let commit_hdr = commit_header {
         h_magic: JBD2_MAGIC_NUMBER.to_be(),
@@ -520,16 +465,15 @@ pub fn jbd2_journal_commit_transaction(
         h_sequence: tid.to_be(),
         ..Default::default()
     };
-    // SAFETY: commit_hdr is a stack-local commit_header; #[repr(C)] struct reinterpreted as bytes.
-    let commit_bytes: &[u8] = unsafe {
-        core::slice::from_raw_parts(&commit_hdr as *const _ as *const u8, size_of::<commit_header>())
-    };
+    // commit_hdr is a stack-local commit_header; the byte view is its
+    // own repr(C) representation.
+    let commit_bytes: &[u8] = &crate::fs::edges::struct_bytes(&commit_hdr)[..size_of::<commit_header>()];
     // SAFETY: commit_bh is a valid BufferHead; b_data is block_size bytes;
     // commit_bytes.len() fits within a block.
-    unsafe {
-        let commit_ref = &mut *commit_bh;
-        for b in commit_ref.b_data.iter_mut() { *b = 0; }
-        core::ptr::copy_nonoverlapping(commit_bytes.as_ptr(), commit_ref.b_data.as_mut_ptr(), commit_bytes.len());
+    {
+        let commit_data = crate::fs::edges::bh_data_mut(commit_bh);
+        for b in commit_data.iter_mut() { *b = 0; }
+        commit_data[..commit_bytes.len()].copy_from_slice(commit_bytes);
         // CSUM_V2/V3 (reference jbd2_commit_block_csum_set): h_chksum_type,
         // h_chksum_size and h_chksum[0] are all zero at this point
         // (commit_header::Default + the block wipe), so the checksum runs
@@ -537,12 +481,14 @@ pub fn jbd2_journal_commit_transaction(
         if journal.has_csum_v2or3() {
             let csum = crate::fs::ext4::csum::crc32c(
                 journal.csum_seed(),
-                core::slice::from_raw_parts(commit_ref.b_data.as_ptr(), block_size),
+                &commit_data[..block_size],
             );
-            let hdr = &mut *(commit_ref.b_data.as_mut_ptr() as *mut commit_header);
+            let hdr = crate::fs::edges::raw_mut(
+                commit_data.as_ptr() as *mut commit_header,
+            );
             hdr.h_chksum[0] = csum.to_be();
         }
-        commit_ref.set_state_bit(crate::fs::bio::BufferState::BH_Dirty);
+        bio::bh_set_state_bit(&commit_bh, crate::fs::bio::BufferState::BH_Dirty);
     }
     current_journal_block = wrap_journal_block(current_journal_block, journal_first, journal_last);
 
@@ -591,6 +537,102 @@ fn wrap_journal_block(mut block: u64, first: u64, last: u64) -> u64 {
         block = first;
     }
     block
+}
+
+/// One descriptor tag's inputs: the target fs block, the checksum of the
+/// journal copy, and whether that copy is escaped.
+#[derive(Clone, Copy)]
+pub(crate) struct TagInput {
+    pub(crate) blocknr: u64,
+    pub(crate) csum: u32,
+    pub(crate) escape: bool,
+}
+
+/// How many tags a descriptor block takes (reference commit.c: the tag
+/// area is the block after the header, the first tag is followed by the
+/// 16-byte UUID slot, and a descriptor is closed once the space left is
+/// less than a further tag, the UUID slot and the checksum tail).
+pub(crate) fn descriptor_tag_capacity(block_size: usize, tag_size: usize, tail_size: usize) -> usize {
+    if tag_size == 0 {
+        return 0;
+    }
+    let mut space_left = block_size.saturating_sub(size_of::<journal_header_t>());
+    let mut n = 0usize;
+    while space_left >= tag_size.saturating_add(if n == 0 { JBD2_TAG_UUID_BYTES } else { 0 }) {
+        space_left -= tag_size + if n == 0 { JBD2_TAG_UUID_BYTES } else { 0 };
+        n += 1;
+        if space_left < tag_size + JBD2_TAG_UUID_BYTES + tail_size {
+            break;
+        }
+    }
+    n
+}
+
+/// Build one descriptor block image: header, tags, and (zeroed) tail.
+/// Reference commit.c: the first tag of a descriptor carries no
+/// JBD2_FLAG_SAME_UUID and is followed by the journal's UUID; every other
+/// tag carries the flag and no UUID; the last tag of every descriptor block
+/// carries JBD2_FLAG_LAST_TAG.
+pub(crate) fn build_descriptor_block(
+    tid: Tid,
+    uuid: &[u8; JBD2_TAG_UUID_BYTES],
+    tag_size: usize,
+    tags: &[TagInput],
+    block_size: usize,
+) -> Vec<u8> {
+    let header_size = size_of::<journal_header_t>();
+    let mut data = alloc::vec![0u8; block_size];
+    let header = journal_header_t::new(JBD2_DESCRIPTOR_BLOCK, tid);
+    // header is a stack-local journal_header_t; the byte view is its
+    // own repr(C) representation (INV-FS-STRUCTBYTES-1).
+    data[..header_size].copy_from_slice(&crate::fs::edges::struct_bytes(&header)[..header_size]);
+
+    let mut offset = header_size;
+    for (i, t) in tags.iter().enumerate() {
+        let mut flags = 0u32;
+        if t.escape {
+            flags |= JBD2_FLAG_ESCAPE;
+        }
+        if i > 0 {
+            flags |= JBD2_FLAG_SAME_UUID;
+        }
+        if i + 1 == tags.len() {
+            flags |= JBD2_FLAG_LAST_TAG;
+        }
+        let high = (((t.blocknr >> 31) >> 1) as u32).to_be();
+        if tag_size == size_of::<journal_block_tag3_t>() {
+            // V3 tag: { blocknr, flags(u32), blocknr_high, csum(u32) }.
+            let tag = journal_block_tag3_t {
+                t_blocknr: (t.blocknr as u32).to_be(),
+                t_flags: flags.to_be(),
+                t_blocknr_high: high,
+                t_checksum: t.csum.to_be(),
+            };
+            // tag is a stack-local journal_block_tag3_t;
+            // #[repr(C, packed)] with size == tag_size for V3.
+            data[offset..offset + tag_size]
+                .copy_from_slice(&crate::fs::edges::struct_bytes(&tag)[..tag_size]);
+        } else {
+            // V1/V2 tag: blocknr, truncated csum, flags; the high block
+            // half is present only for a 64-bit journal (tag_size 12).
+            let tag = journal_block_tag_t {
+                t_blocknr: (t.blocknr as u32).to_be(),
+                t_checksum: (t.csum as u16).to_be(),
+                t_flags: (flags as u16).to_be(),
+                t_blocknr_high: high,
+            };
+            // tag is a stack-local journal_block_tag_t (12 bytes); the
+            // 8-byte view of a 32-bit journal is in bounds.
+            data[offset..offset + tag_size]
+                .copy_from_slice(&crate::fs::edges::struct_bytes(&tag)[..tag_size]);
+        }
+        offset += tag_size;
+        if i == 0 {
+            data[offset..offset + JBD2_TAG_UUID_BYTES].copy_from_slice(uuid);
+            offset += JBD2_TAG_UUID_BYTES;
+        }
+    }
+    data
 }
 
 // ============================================================================
@@ -645,18 +687,18 @@ fn write_journal_superblock(
     new_sequence: u32,
 ) -> Result<(), i32> {
     // SAFETY: bio::bread returns a valid BufferHead or None (handled).
-    let bh = unsafe {
-        match bio::bread(device, sb_block) {
+    let bh =         match bio::bread(device, sb_block) {
             Some(b) => b,
             None => return Err(EIO),
         }
-    };
+    ;
 
     // SAFETY: bh is a valid BufferHead; the superblock fits within a block;
     // bh_ref.b_data contains the on-disk journal_superblock_t.
-    unsafe {
-        let bh_ref = &mut *bh;
-        let sb = &mut *(bh_ref.b_data.as_mut_ptr() as *mut journal_superblock_t);
+    {
+        let sb = crate::fs::edges::raw_mut(
+            crate::fs::edges::bh_data(bh).as_ptr() as *mut journal_superblock_t,
+        );
         sb.s_start = (new_start as u32).to_be();
         sb.s_sequence = new_sequence.to_be();
         // CSUM_V2/V3 (reference jbd2_superblock_csum + jbd2_journal_update_sb_*
@@ -665,14 +707,12 @@ fn write_journal_superblock(
         // NOT j_csum_seed, NOT the full block.
         if journal.has_csum_v2or3() {
             sb.s_checksum = 0;
-            let bytes: &[u8] = core::slice::from_raw_parts(
-                bh_ref.b_data.as_ptr(),
-                size_of::<journal_superblock_t>(),
-            );
+            let bytes: &[u8] =
+                &crate::fs::edges::bh_bytes(bh, size_of::<journal_superblock_t>());
             let csum = crate::fs::ext4::csum::crc32c(0xFFFF_FFFF, bytes);
             sb.s_checksum = csum.to_be();
         }
-        bh_ref.set_state_bit(crate::fs::bio::BufferState::BH_Dirty);
+        bio::bh_set_state_bit(&bh, crate::fs::bio::BufferState::BH_Dirty);
     }
 
     let sync_res = bio::sync_dirty_buffer(bh);

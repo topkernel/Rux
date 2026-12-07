@@ -13,6 +13,7 @@
 //! - EVIOCGRAB (exclusive access) / EVIOCGKEY / EVIOCGLED / EVIOCGSW
 //! - blocking read (sleep until an event arrives) and poll reporting POLLIN
 //! - 24-byte input_event passthrough including EV_SYN/SYN_REPORT packets
+#![forbid(unsafe_code)]
 
 use super::event::*;
 use alloc::collections::vec_deque::VecDeque;
@@ -273,33 +274,6 @@ impl EvdevDevice {
 /// Push event (called from softirq context)
 pub fn push_event(&self, event: InputEvent) {
         {
-            // rux:inputtrace (retired dfx=inputtrace): the input arrival trace (release-visible via
-            // the raw UART path — this is the datum that says whether the
-            // guest's event source reaches the device at all). Line
-            // rides the taskdump funnel (obs-hygiene): one atomic write,
-            // not per-byte uart_putc_raw the kmsg flood could splice.
-            if crate::trace::EVENT_INPUTTRACE.armed() {
-                let n = self.events_pushed.fetch_add(1, Ordering::Relaxed);
-                if n < 24 {
-                    let nm: alloc::vec::Vec<u8> = self
-                        .name
-                        .iter()
-                        .take_while(|&&c| c != 0)
-                        .copied()
-                        .collect();
-                    let line = alloc::format!(
-                        "IN-EV n={} name={} type={} code={} val={}\n",
-                        n,
-                        String::from_utf8_lossy(&nm),
-                        event.type_,
-                        event.code,
-                        event.value
-                    );
-                    crate::dfx::taskdump::taskdump_raw_line(line.as_bytes());
-                }
-            }
-        }
-        {
             let mut queue = self.event_queue.lock_irqsave();
             if queue.len() >= EVENT_QUEUE_SIZE {
                 queue.pop_front();
@@ -313,7 +287,7 @@ pub fn push_event(&self, event: InputEvent) {
         // wake_up_all() split EMPTY / DELIVERED / REFUSED / STICKY / GONE
         // for every parked poller, with the GRQ linkage snapshot after.
         // Off by default like every tracepoint; the serial echo rides the
-        // same armed() gate with the INEV budget discipline.
+        // same armed() gate with the read-echo budget discipline.
         if crate::trace::EVENT_EVDEV_WAKE.armed() {
             self.wake_pollq_probed();
         } else {
@@ -334,7 +308,7 @@ pub fn push_event(&self, event: InputEvent) {
             let ids = self.open_file_ids.lock_irqsave();
             for &fid in ids.iter().take(n.min(ids.len())) {
                 if fid != 0 {
-                    crate::syscall::misc::epoll_notify_file(fid);
+                    crate::fs::event_notify::epoll_notify_file(fid);
                 }
             }
         }
@@ -383,11 +357,9 @@ pub fn push_event(&self, event: InputEvent) {
                 // signature; w=0 confirms nobody is registered at all.
                 l.push(b" w=");
                 l.u64(pre_waiters as u64);
-                // stE= the R127 wake-time stale-eviction total: stE>0 on
-                // this boot means the screen has already self-healed
-                // leaked entries from dead parkers upstream of this push.
-                l.push(b" stE=");
-                l.u64(crate::process::wait::WQ_STALE_EVICTED.load(Ordering::Relaxed));
+                // (stE= row removed with the R127 eviction path: the
+                // staleness screen is an invariant check now, there is
+                // no eviction total.)
                 l.push(b"\n");
                 l.flush();
             }
@@ -455,7 +427,7 @@ pub fn push_event(&self, event: InputEvent) {
     /// Read event
     pub fn pop_event(&self) -> Option<InputEvent> {
         let ev = self.event_queue.lock_irqsave().pop_front();
-        // input:evdev_wake hunt: name the consumer even when the INRD
+        // input:evdev_wake hunt: name the consumer even when the read
         // echo tears on the raw UART — one short line per pop (budgeted),
         // first-8-chars device name + remaining depth.
         if ev.is_some() && crate::trace::EVENT_EVDEV_WAKE.armed() {
@@ -492,15 +464,19 @@ pub fn push_event(&self, event: InputEvent) {
 // Global evdev devices
 // ============================================================================
 
-/// Keyboard evdev device
-pub static mut EVDEV_KEYBOARD: Option<EvdevDevice> = None;
+/// Keyboard evdev device (round-5: the OnceSlot owns the init-once
+/// publication the hand-rolled static mut carried).
+pub static EVDEV_KEYBOARD: crate::safety::slot::OnceSlot<EvdevDevice> =
+    crate::safety::slot::OnceSlot::new();
 
 /// Pointer evdev device
-pub static mut EVDEV_POINTER: Option<EvdevDevice> = None;
+pub static EVDEV_POINTER: crate::safety::slot::OnceSlot<EvdevDevice> =
+    crate::safety::slot::OnceSlot::new();
 
 /// Touchscreen evdev device (event2): mirrors pointer coordinates with
 /// touch protocol for OH multimodalinput.
-pub static mut EVDEV_TOUCHSCREEN: Option<EvdevDevice> = None;
+pub static EVDEV_TOUCHSCREEN: crate::safety::slot::OnceSlot<EvdevDevice> =
+    crate::safety::slot::OnceSlot::new();
 
 // Registry accessors (INV-SREF-1 shape, unsafe-slim round 3): the
 // three device slots are written ONCE by init_evdev (single-threaded
@@ -510,30 +486,15 @@ pub static mut EVDEV_TOUCHSCREEN: Option<EvdevDevice> = None;
 // edges — call sites carry no unsafe.
 
 pub fn evdev_keyboard() -> Option<&'static EvdevDevice> {
-    // SAFETY: init-once registry (see above).
-    unsafe { EVDEV_KEYBOARD.as_ref() }
+    EVDEV_KEYBOARD.get()
 }
 pub fn evdev_pointer() -> Option<&'static EvdevDevice> {
-    // SAFETY: init-once registry.
-    unsafe { EVDEV_POINTER.as_ref() }
+    EVDEV_POINTER.get()
 }
 pub fn evdev_touchscreen() -> Option<&'static EvdevDevice> {
-    // SAFETY: init-once registry.
-    unsafe { EVDEV_TOUCHSCREEN.as_ref() }
+    EVDEV_TOUCHSCREEN.get()
 }
-pub(crate) fn evdev_keyboard_mut() -> Option<&'static mut EvdevDevice> {
-    // SAFETY: init-once registry; mutable view for the init path's
-    // capability fills before the device is reachable.
-    unsafe { EVDEV_KEYBOARD.as_mut() }
-}
-pub(crate) fn evdev_pointer_mut() -> Option<&'static mut EvdevDevice> {
-    // SAFETY: as evdev_keyboard_mut.
-    unsafe { EVDEV_POINTER.as_mut() }
-}
-pub(crate) fn evdev_touchscreen_mut() -> Option<&'static mut EvdevDevice> {
-    // SAFETY: as evdev_keyboard_mut.
-    unsafe { EVDEV_TOUCHSCREEN.as_mut() }
-}
+
 
 /// Whether a file id belongs to one of the three open evdev file
 /// descriptions (the epoll_ctl probe uses this to filter).
@@ -593,15 +554,15 @@ pub fn device_of_devno(devno: DevNo) -> Option<&'static EvdevDevice> {
 
 /// Resolve the EvdevDevice a file was opened against. Returns None for
 /// non-evdev files (caller falls through to other ioctl handlers).
-// SAFETY: EVDEV_KEYBOARD / EVDEV_POINTER are initialized by init_evdev()
-// before any file operations can occur; private_data holds a valid DevNo
-// boxed by devfs_open for as long as the file lives.
-unsafe fn device_of_file(file: &File) -> Option<&'static EvdevDevice> {
-    let ptr = match *(file.private_data.get()) {
-        Some(p) => p,
-        None => return None,
-    };
-    let devno = *(ptr as *const DevNo);
+// EVDEV_* are initialized by init_evdev() before any file operations can
+// occur; private_data holds a valid DevNo boxed by devfs_open for as long
+// as the file lives (the one audited deref is below).
+fn device_of_file(file: &File) -> Option<&'static EvdevDevice> {
+    let devno = file.private_data_ptr().map(|p| {
+        // devfs_open stored a Box<DevNo> (file-lifetime); the read
+        // crosses the audited INV-DRV-RAW edge.
+        crate::drivers::edges::raw_read(p as *const DevNo)
+    })?;
     if devno == DEV_EVDEV_KEYBOARD {
         evdev_keyboard()
     } else if devno == DEV_EVDEV_POINTER {
@@ -630,11 +591,11 @@ fn sleep_ms_interruptible(ms: u64) -> bool {
         crate::drivers::timer::get_jiffies() + crate::drivers::timer::msecs_to_jiffies(ms);
 
     let current = match crate::sched::current() {
-        Some(c) => c as *mut Task,
+        Some(c) => c,
         None => return false,
     };
-    // SAFETY: current is the running task (we are it); pid() is a const read.
-    let pid = unsafe { (*current).pid() };
+    // current() is the safe handle to the running task (we are it).
+    let pid = current.pid();
 
     // The input tasklet BH (IRQ-driven delivery) takes the INPUT_* locks
     // with IRQs disabled, so every task-context taker must too — a plain
@@ -655,22 +616,13 @@ fn sleep_ms_interruptible(ms: u64) -> bool {
 
         // Mark INTERRUPTIBLE BEFORE the final re-check (state-first lost-
         // wakeup discipline, same as sys_nanosleep).
-        // SAFETY: current is the running task's pointer.
-        unsafe {
-            (*current).set_state(TaskState::new(TaskState::INTERRUPTIBLE));
-        }
+        current.set_state(TaskState::new(TaskState::INTERRUPTIBLE));
         let jiffies_now = crate::drivers::timer::get_jiffies();
         if jiffies_now >= target || crate::signal::signal_pending() {
-            // SAFETY: current is the running task's pointer.
-            unsafe {
-                (*current).set_state(TaskState::new(TaskState::RUNNING));
-            }
+            current.set_state(TaskState::new(TaskState::RUNNING));
             // A racing wake may have enqueued us while still executing —
             // take ourselves back off (NEW-C2 discipline).
-            // SAFETY: current is the running task's pointer.
-            unsafe {
-                crate::sched::dequeue_task(&*current);
-            }
+            crate::sched::dequeue_task(current);
             crate::timer::del_timer(timer_id);
             return true;
         }
@@ -685,13 +637,13 @@ fn sleep_ms_interruptible(ms: u64) -> bool {
 
 /// Resolve the EvdevDevice AND its devfs minor a file was opened
 /// against (the minor is the input:evdev_read/evdev_open `node` field).
-// SAFETY: same contract as device_of_file.
-unsafe fn node_of_file(file: &File) -> Option<(&'static EvdevDevice, u32)> {
-    let ptr = match *(file.private_data.get()) {
-        Some(p) => p,
-        None => return None,
-    };
-    let devno = *(ptr as *const DevNo);
+// Same contract as device_of_file.
+fn node_of_file(file: &File) -> Option<(&'static EvdevDevice, u32)> {
+    let devno = file.private_data_ptr().map(|p| {
+        // As device_of_file (Box<DevNo>, file-lifetime); the audited
+        // INV-DRV-RAW edge.
+        crate::drivers::edges::raw_read(p as *const DevNo)
+    })?;
     if devno == DEV_EVDEV_KEYBOARD {
         evdev_keyboard().map(|d| (d, devno.minor))
     } else if devno == DEV_EVDEV_POINTER {
@@ -714,7 +666,7 @@ fn evdev_file_read(file: &File, buf: &mut [u8]) -> isize {
     // SAFETY: private_data contains a valid DevNo pointer set during device
     // open; the EVDEV_* statics are initialized by init_evdev() before any
     // file operations can occur.
-    let (device, node) = match unsafe { node_of_file(file) } {
+    let (device, node) = match node_of_file(file) {
         Some(d) => d,
         None => return -9, // EBADF
     };
@@ -739,27 +691,6 @@ fn evdev_file_read(file: &File, buf: &mut [u8]) -> isize {
                 // rig reads its verdict off serial).
                 if crate::trace::EVENT_EVDEV_READ.armed() {
                     crate::trace::trace_evdev_read(node, event.type_, event.code, event.value);
-                    use core::sync::atomic::{AtomicU64, Ordering};
-                    static RD_ECHO_N: AtomicU64 = AtomicU64::new(0);
-                    let n = RD_ECHO_N.fetch_add(1, Ordering::Relaxed);
-                    if input_echo_budget(n) {
-                        let (pid, tgid) = current_pid_tgid();
-                        itt_msg(b"INRD[");
-                        itt_u64(n);
-                        itt_msg(b"] pid=");
-                        itt_u64(pid);
-                        itt_msg(b"(");
-                        itt_u64(tgid);
-                        itt_msg(b") node=event");
-                        itt_u64(node.saturating_sub(64) as u64);
-                        itt_msg(b" type=");
-                        itt_u64(event.type_ as u64);
-                        itt_msg(b" code=");
-                        itt_u64(event.code as u64);
-                        itt_msg(b" value=");
-                        itt_i64(event.value as i64);
-                        itt_msg(b"\n");
-                    }
                 }
                 // rux:inputtrace (retired dfx=inputtrace): the userspace READ hop — pid, which node,
                 // how many events remained after this one. If this prints
@@ -788,13 +719,8 @@ fn evdev_file_read(file: &File, buf: &mut [u8]) -> isize {
                         );
                     }
                 }
-                // Copy event to buffer
-                let src = &event as *const InputEvent as *const u8;
-                // SAFETY: src points to a valid InputEvent on the stack; buf is
-                // guaranteed to be at least event_size bytes by the check above.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), event_size);
-                }
+                // Copy event to buffer (bounds-checked byte-image write).
+                let _ = crate::safety::bytes::write_at(buf, 0, event);
                 return event_size as isize;
             }
             None => {
@@ -826,65 +752,38 @@ pub fn trace_open(dev: &EvdevDevice, file: &File, node: u32) {
     if crate::trace::EVENT_EVDEV_OPEN.armed() {
         latch_opener_pid(crate::process::current_pid() as u32);
     }
-    // The tracepoint path first (it's the policy instrument; the dfx
-    // prints below are the frozen legacy view of the same event).
+    // The tracepoint is the policy instrument (the dfx print family was
+    // deleted with the OH hunt-print sweep).
     if crate::trace::EVENT_EVDEV_OPEN.armed() {
         crate::trace::trace_evdev_open(node);
-        use core::sync::atomic::{AtomicU64, Ordering};
-        static OP_ECHO_N: AtomicU64 = AtomicU64::new(0);
-        let n = OP_ECHO_N.fetch_add(1, Ordering::Relaxed);
-        if n < 64 {
-            let (pid, tgid) = current_pid_tgid();
-            itt_msg(b"INOP[");
-            itt_u64(n);
-            itt_msg(b"] pid=");
-            itt_u64(pid);
-            itt_msg(b"(");
-            itt_u64(tgid);
-            itt_msg(b") node=event");
-            itt_u64(node.saturating_sub(64) as u64);
-            itt_msg(b" file_id=");
-            itt_u64(file.file_id);
-            itt_msg(b"\n");
-        }
     }
-    if !crate::trace::EVENT_INPUTTRACE.armed() {
-        return;
-    }
-    let nm: alloc::vec::Vec<u8> = dev
-        .name
-        .iter()
-        .take_while(|&&c| c != 0)
-        .copied()
-        .collect();
-    let s = alloc::format!("IN-OPEN pid={} name={} file_id={}\n", crate::process::current_pid(), String::from_utf8_lossy(&nm), file.file_id);
-    // obs-hygiene: line-atomic funnel instead of per-byte raw writes.
-    crate::dfx::taskdump::taskdump_raw_line(s.as_bytes());
 }
 
 /// evdev close function
 fn evdev_file_close(file: &File) -> i32 {
     // Release a grab held through this fd and free the DevNo boxed by
     // devfs_open.
-    // SAFETY: private_data contains a valid DevNo pointer set during open.
-    unsafe {
-        if let Some(ptr) = *file.private_data.get() {
-            let devno = *(ptr as *const DevNo);
+    {
+        if let Some(ptr) = file.private_data_ptr() {
+            // devfs_open stored a Box<DevNo> (file-lifetime).
+            let devno = crate::drivers::edges::raw_read(ptr as *const DevNo);
             // The file description is going away — drop its epoll
             // notification registration.
             if let Some(dev) = device_of_devno(devno) {
                 dev.unregister_open_file(file.file_id);
             }
             if devno == DEV_EVDEV_KEYBOARD {
-                if let Some(ref d) = EVDEV_KEYBOARD {
+                if let Some(d) = EVDEV_KEYBOARD.get() {
                     d.grabbed.store(false, Ordering::Release);
                 }
             } else if devno == DEV_EVDEV_POINTER {
-                if let Some(ref d) = EVDEV_POINTER {
+                if let Some(d) = EVDEV_POINTER.get() {
                     d.grabbed.store(false, Ordering::Release);
                 }
             }
-            drop(Box::from_raw(ptr as *mut DevNo));
+            // The Box<DevNo> devfs_open stored (sole ref); reclaim
+            // crosses the audited INV-DRV-BOX edge.
+            drop(crate::drivers::edges::box_take(ptr as *mut DevNo));
         }
     }
     0
@@ -896,12 +795,12 @@ fn evdev_file_close(file: &File) -> i32 {
 /// drained first so events that raced the tasklet BH still count (and so
 /// a poll-only client — no blocking read — keeps receiving).
 fn evdev_file_poll(file: &File, events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
 
     // SAFETY: private_data contains a valid DevNo pointer set during open;
     // the EVDEV_* statics are initialized by init_evdev() before any file
     // operations can occur.
-    let device = match unsafe { device_of_file(file) } {
+    let device = match device_of_file(file) {
         Some(d) => d,
         None => return POLLERR,
     };
@@ -912,32 +811,6 @@ fn evdev_file_poll(file: &File, events: u16) -> u16 {
         poll_virtio_events();
         if device.has_event() {
             ready |= POLLIN | POLLRDNORM;
-        }
-        // rux:inputtrace (retired dfx=inputtrace) (leg-9 epoll hunt): one line per POLL dispatch,
-        // raw-console (loglevel-proof; pr_info is dropped at loglevel=3).
-        // The r13ep2/r13ep3 A/B proved the virtqueues ARE drained during
-        // an epoll-only boot (14 INPTRC) yet epoll_wait returned idle —
-        // this line ties every dispatch to its caller's file and result,
-        // splitting "dispatch never ran" from "dispatch ran, reported
-        // ready, but the waiter still idled". Rate-limited: first 600
-        // then 1-in-50 (a spinning poller must not flood the console).
-        if crate::trace::EVENT_INPUTTRACE.armed() {
-            use core::sync::atomic::{AtomicU64, Ordering};
-            static PL_N: AtomicU64 = AtomicU64::new(0);
-            let n = PL_N.fetch_add(1, Ordering::Relaxed);
-            if n < 600 || n % 50 == 0 {
-                it_msg(b"INPPL[");
-                it_u64(n);
-                it_msg(b"] file=");
-                it_u64(file.file_id);
-                it_msg(b" mask=");
-                it_u64(events as u64);
-                it_msg(b" ready=");
-                it_u64(ready as u64);
-                it_msg(b" has=");
-                it_u64(if device.has_event() { 1 } else { 0 });
-                it_msg(b"\n");
-            }
         }
     }
     if events & POLLOUT != 0 {
@@ -955,7 +828,7 @@ pub fn evdev_poll_wait(file: &File, task: *mut crate::process::task::Task) -> bo
     // SAFETY: dispatcher identity-checked the File against EVDEV_OPS;
     // private_data holds a DevNo installed at open and the EVDEV_* statics
     // outlive every file.
-    match unsafe { device_of_file(file) } {
+    match device_of_file(file) {
         Some(device) => {
             device
                 .poll_waitq
@@ -968,8 +841,9 @@ pub fn evdev_poll_wait(file: &File, task: *mut crate::process::task::Task) -> bo
                 static REG_N: AtomicU64 = AtomicU64::new(0);
                 let n = REG_N.fetch_add(1, Ordering::Relaxed);
                 if input_echo_budget(n) {
-                    // SAFETY: task is the current task parking here.
-                    let pid = unsafe { (*task).pid() };
+                    // SAFETY: task is the current task parking here (the
+                    // wait-queue callback passes current's raw handle).
+                    let pid = crate::sched::edges::task_shared(task).pid();
                     let mut l = HuntLine::new();
                     l.push(b"INPW[");
                     l.u64(n);
@@ -979,7 +853,7 @@ pub fn evdev_poll_wait(file: &File, task: *mut crate::process::task::Task) -> bo
                     for &c in device.name.iter().take_while(|&&c| c != 0).take(10) {
                         l.push(&[c]);
                     }
-                    // f= correlates the registration with the INOP open
+                    // f= correlates the registration with the open echo
                     // line (which node this file really is).
                     l.push(b" f=");
                     l.u64(file.file_id);
@@ -996,7 +870,7 @@ pub fn evdev_poll_wait(file: &File, task: *mut crate::process::task::Task) -> bo
 /// Remove a registration added by evdev_poll_wait.
 pub fn evdev_poll_unwait(file: &File, task: *mut crate::process::task::Task) {
     // SAFETY: same contract as evdev_poll_wait.
-    if let Some(device) = unsafe { device_of_file(file) } {
+    if let Some(device) = device_of_file(file) {
         let dropped = device.poll_waitq.remove_count(task);
         if crate::trace::EVENT_EVDEV_WAKE.armed() {
             use core::sync::atomic::{AtomicU64, Ordering};
@@ -1014,7 +888,7 @@ pub fn evdev_poll_unwait(file: &File, task: *mut crate::process::task::Task) {
             let steal = dropped > 1;
             if steal || input_echo_budget(n) {
                 // SAFETY: task is the current task leaving the wait.
-                let pid = unsafe { (*task).pid() };
+                let pid = crate::sched::edges::task_shared(task).pid();
                 let mut l = HuntLine::new();
                 l.push(b"INPW[");
                 l.u64(n);
@@ -1056,7 +930,7 @@ fn evdev_file_write(file: &File, buf: &[u8]) -> isize {
     // SAFETY: private_data contains a valid DevNo pointer set during device
     // open; the EVDEV_* statics are initialized by init_evdev() before any
     // file operations can occur.
-    let device = match unsafe { device_of_file(file) } {
+    let device = match device_of_file(file) {
         Some(d) => d,
         None => return -9, // EBADF
     };
@@ -1126,7 +1000,7 @@ pub fn evdev_file_ioctl(file: &File, cmd: u32, arg: usize) -> Option<i64> {
         let n = IO_N.fetch_add(1, Ordering::Relaxed);
         if n < 400 && (cmd >> 30) == 2 {
             // _IOR reads: EVIOCG* family
-            let nm: alloc::vec::Vec<u8> = unsafe { device_of_file(file) }
+            let nm: alloc::vec::Vec<u8> = device_of_file(file)
                 .map(|d| {
                     d.name
                         .iter()
@@ -1147,7 +1021,7 @@ pub fn evdev_file_ioctl(file: &File, cmd: u32, arg: usize) -> Option<i64> {
 
     // SAFETY: the EVDEV_* statics are initialized by init_evdev() before
     // any file operations can occur; device_of_file validates the DevNo.
-    let device = match unsafe { device_of_file(file) } {
+    let device = match device_of_file(file) {
         Some(d) => d,
         None => return Some(-9), // EBADF
     };
@@ -1164,7 +1038,7 @@ pub fn evdev_file_ioctl(file: &File, cmd: u32, arg: usize) -> Option<i64> {
             return -14; // EFAULT
         }
         // SAFETY: arg validated with access_ok(len); data is a kernel buffer.
-        if unsafe { copy_to_user(arg as *mut u8, data.as_ptr(), len) } > 0 {
+        if crate::arch::uaccess_safe::copy_out(arg, &data[..len]) > 0 {
             return -14; // EFAULT
         }
         0
@@ -1433,60 +1307,54 @@ fn sysfs_registration(
 
 /// Initialize evdev devices and register to devfs
 pub fn init_evdev() {
-    // SAFETY: Called once during kernel init; no concurrent access is possible.
-    unsafe {
-        // Create keyboard device
-        EVDEV_KEYBOARD = Some(EvdevDevice::new(b"VirtIO Keyboard", false));
-
-        // Create pointer device
-        EVDEV_POINTER = Some(EvdevDevice::new(b"VirtIO Tablet", true));
-
-        // Pull the capability bitmaps straight from the virtio devices'
-        // config space (what a Linux guest would register), with the
-        // previously-hardcoded bitmaps as fallback when the config read
-        // yields nothing.
-        if let Some(ref mut dev) = EVDEV_KEYBOARD {
-            fill_capabilities(dev, &super::INPUT_KEYBOARD, false);
-        }
-        if let Some(ref mut dev) = EVDEV_POINTER {
-            fill_capabilities(dev, &super::INPUT_POINTER, true);
-        }
-    }
+    // Called once during kernel init (INV-SLOT-1/2: OnceSlot owns the
+    // publication). Pull the capability bitmaps straight from the virtio
+    // devices' config space (what a Linux guest would register), with the
+    // previously-hardcoded bitmaps as fallback when the config read
+    // yields nothing.
+    EVDEV_KEYBOARD.publish_with_addr(|_| {
+        let mut dev = EvdevDevice::new(b"VirtIO Keyboard", false);
+        fill_capabilities(&mut dev, &super::INPUT_KEYBOARD, false);
+        dev
+    });
+    EVDEV_POINTER.publish_with_addr(|_| {
+        let mut dev = EvdevDevice::new(b"VirtIO Tablet", true);
+        fill_capabilities(&mut dev, &super::INPUT_POINTER, true);
+        dev
+    });
 
     // Touchscreen device: same coordinates as the pointer, but with
     // touch protocol (BTN_TOUCH + ABS_MT_POSITION_X/Y). OH's
     // multimodalinput framework only recognizes touch input from
     // devices carrying these capabilities — the launcher's swipe
     // gesture needs it.
-    unsafe {
-        let ts = EvdevDevice::new(b"VirtIO Touchscreen", true);
-        EVDEV_TOUCHSCREEN = Some(ts);
-        if let Some(ref mut dev) = EVDEV_TOUCHSCREEN {
-            // KEY bitmap: BTN_TOUCH = 0x14a, BTN_LEFT = 0x110 (keep both
-            // so single-touch and multi-touch consumers both bind).
-            let mut key_bits = [0u8; 96];
-            key_bits[0x14a / 8] |= 1 << (0x14a % 8); // BTN_TOUCH
-            key_bits[0x110 / 8] |= 1 << (0x110 % 8); // BTN_LEFT
-            dev.set_ev_bits(1, &key_bits); // EV_KEY
-            // ABS bitmap: ABS_MT_POSITION_X=0x35, ABS_MT_POSITION_Y=0x36
-            let mut abs_bits = [0u8; 96];
-            abs_bits[0x35 / 8] |= 1 << (0x35 % 8); // ABS_MT_POSITION_X
-            abs_bits[0x36 / 8] |= 1 << (0x36 % 8); // ABS_MT_POSITION_Y
-            abs_bits[0x00 / 8] |= 1 << (0x00 % 8); // ABS_X
-            abs_bits[0x01 / 8] |= 1 << (0x01 % 8); // ABS_Y
-            dev.set_ev_bits(3, &abs_bits); // EV_ABS
-            // Copy axis ranges from the pointer device. The MT axes
-            // (0x35/0x36) MUST carry the same range as ABS_X/Y: consumers
-            // (OH multimodalinput) read each axis's min/max via EVIOCGABS
-            // to map events into screen space — an MT axis with no absinfo
-            // reads as min=max=0 and every MT position clamps to (0,0),
-            // killing the swipe gesture even though the events flow.
-            dev.set_absinfo(0, 0, 32767, 0, 0, 0);  // ABS_X
-            dev.set_absinfo(1, 0, 32767, 0, 0, 0);  // ABS_Y
-            dev.set_absinfo(0x35, 0, 32767, 0, 0, 0); // ABS_MT_POSITION_X
-            dev.set_absinfo(0x36, 0, 32767, 0, 0, 0); // ABS_MT_POSITION_Y
-        }
-    }
+    EVDEV_TOUCHSCREEN.publish_with_addr(|_| {
+        let mut dev = EvdevDevice::new(b"VirtIO Touchscreen", true);
+        // KEY bitmap: BTN_TOUCH = 0x14a, BTN_LEFT = 0x110 (keep both
+        // so single-touch and multi-touch consumers both bind).
+        let mut key_bits = [0u8; 96];
+        key_bits[0x14a / 8] |= 1 << (0x14a % 8); // BTN_TOUCH
+        key_bits[0x110 / 8] |= 1 << (0x110 % 8); // BTN_LEFT
+        dev.set_ev_bits(1, &key_bits); // EV_KEY
+        // ABS bitmap: ABS_MT_POSITION_X=0x35, ABS_MT_POSITION_Y=0x36
+        let mut abs_bits = [0u8; 96];
+        abs_bits[0x35 / 8] |= 1 << (0x35 % 8); // ABS_MT_POSITION_X
+        abs_bits[0x36 / 8] |= 1 << (0x36 % 8); // ABS_MT_POSITION_Y
+        abs_bits[0x00 / 8] |= 1 << (0x00 % 8); // ABS_X
+        abs_bits[0x01 / 8] |= 1 << (0x01 % 8); // ABS_Y
+        dev.set_ev_bits(3, &abs_bits); // EV_ABS
+        // Copy axis ranges from the pointer device. The MT axes
+        // (0x35/0x36) MUST carry the same range as ABS_X/Y: consumers
+        // (OH multimodalinput) read each axis's min/max via EVIOCGABS
+        // to map events into screen space — an MT axis with no absinfo
+        // reads as min=max=0 and every MT position clamps to (0,0),
+        // killing the swipe gesture even though the events flow.
+        dev.set_absinfo(0, 0, 32767, 0, 0, 0);  // ABS_X
+        dev.set_absinfo(1, 0, 32767, 0, 0, 0);  // ABS_Y
+        dev.set_absinfo(0x35, 0, 32767, 0, 0, 0); // ABS_MT_POSITION_X
+        dev.set_absinfo(0x36, 0, 32767, 0, 0, 0); // ABS_MT_POSITION_Y
+        dev
+    });
 
     // Register device operations
     devfs::registry::register_char_device(DEV_EVDEV_KEYBOARD, &EVDEV_OPS)
@@ -1512,18 +1380,12 @@ pub fn init_evdev() {
     // the inputN uevent carries PRODUCT/NAME/EV/KEY/... which OH's libudev
     // shim and libinput need to tag the device ID_INPUT_KEYBOARD etc.;
     // DEVNAME is "input/event0" — the /dev-relative node path.
-    // SAFETY: EVDEV_KEYBOARD/EVDEV_POINTER were just initialized above and
-    // are only read here.
-    let kbd_reg = unsafe {
-        EVDEV_KEYBOARD
-            .as_ref()
-            .map(|d| sysfs_registration("input0", "event0", DEV_EVDEV_KEYBOARD, d))
-    };
-    let ptr_reg = unsafe {
-        EVDEV_POINTER
-            .as_ref()
-            .map(|d| sysfs_registration("input1", "event1", DEV_EVDEV_POINTER, d))
-    };
+    let kbd_reg = EVDEV_KEYBOARD
+        .get()
+        .map(|d| sysfs_registration("input0", "event0", DEV_EVDEV_KEYBOARD, d));
+    let ptr_reg = EVDEV_POINTER
+        .get()
+        .map(|d| sysfs_registration("input1", "event1", DEV_EVDEV_POINTER, d));
     if let Some(reg) = kbd_reg {
         crate::fs::sysfs::register_input_event(&reg);
     }
@@ -1534,11 +1396,9 @@ pub fn init_evdev() {
     // enumerates devices through /sys/class/input (ID_INPUT_TOUCHSCREEN +
     // the uevent), so a touchscreen with a /dev node but no sysfs entry
     // is invisible to multimodalinput — the swipe gesture never starts.
-    let ts_reg = unsafe {
-        EVDEV_TOUCHSCREEN
-            .as_ref()
-            .map(|d| sysfs_registration("input2", "event2", crate::fs::dev_t::DEV_EVDEV_TOUCHSCREEN, d))
-    };
+    let ts_reg = EVDEV_TOUCHSCREEN
+        .get()
+        .map(|d| sysfs_registration("input2", "event2", crate::fs::dev_t::DEV_EVDEV_TOUCHSCREEN, d));
     if let Some(reg) = ts_reg {
         crate::fs::sysfs::register_input_event(&reg);
     }
@@ -1609,85 +1469,6 @@ pub fn push_input_event(is_pointer: bool, event: InputEvent) {
             event.code,
             event.value,
         );
-        use core::sync::atomic::{AtomicU64, Ordering};
-        static ECHO_N: AtomicU64 = AtomicU64::new(0);
-        let n = ECHO_N.fetch_add(1, Ordering::Relaxed);
-        if input_echo_budget(n) {
-            itt_msg(b"INEV[");
-            itt_u64(n);
-            itt_msg(b"] dev=");
-            itt_msg(if is_pointer { b"ptr" } else { b"kbd" });
-            itt_msg(b" type=");
-            itt_u64(event.type_ as u64);
-            itt_msg(b" code=");
-            itt_u64(event.code as u64);
-            itt_msg(b" value=");
-            itt_i64(event.value as i64);
-            itt_msg(b"\n");
-        }
-    }
-
-    if crate::trace::EVENT_INPUTTRACE.armed() {
-        static PN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        let pn = PN.fetch_add(1, Ordering::Relaxed);
-        if pn < 10 {
-            crate::pr_warn!("IN-PUSH enter #{} is_ptr={}", pn, is_pointer);
-        }
-    }
-
-    // rux:inputtrace (retired dfx=inputtrace): payload trace to hunt phantom event streams. Prints
-    // every event with a monotonically increasing ordinal so serial-log
-    // frequency analysis works; rate-limited so a flooding stream cannot
-    // wedge the serial console; gated by a runtime switch (default OFF).
-    // Writes go through the raw console path (putchar_no_lock), NOT
-    // pr_info!: session boots run loglevel=3, and printk's pre-ring
-    // filter drops KERN_INFO whole — the first deployment of this trace
-    // (leg-6 r6win/r8win runs, kernel with b3af8cfc) silently produced
-    // zero INPTRC lines for exactly that reason. Raw bytes are the same
-    // convention as sched/wakewatch's ww_msg. EV_SYN (type 0) is the
-    // high-rate filler: first 200 then 1-in-1000. Payload events
-    // (type != 0) carry the actual signal: first 500 then 1-in-100,
-    // enough to survive a phantom flood while keeping full detail in
-    // the common case (a quiet -display none boot has no events at
-    // all, so anything printed here IS the anomaly).
-    if crate::trace::EVENT_INPUTTRACE.armed() {
-        use core::sync::atomic::{AtomicU64, Ordering};
-        static TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
-        static TRACE_SYN_SEQ: AtomicU64 = AtomicU64::new(0);
-        let is_syn = event.type_ == 0;
-        let print = if is_syn {
-            let n = TRACE_SYN_SEQ.fetch_add(1, Ordering::Relaxed);
-            n < 200 || n % 1000 == 0
-        } else {
-            let n = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
-            n < 500 || n % 100 == 0
-        };
-        if print {
-            let tag = if is_syn { "syn" } else if is_pointer { "ptr" } else { "kbd" };
-            let n = if is_syn {
-                TRACE_SYN_SEQ.load(Ordering::Relaxed)
-            } else {
-                TRACE_SEQ.load(Ordering::Relaxed)
-            };
-            // Hand-rolled formatting on the raw console path (same shape
-            // as sched/wakewatch's ww_msg/ww_u64): this can fire from the
-            // virtio-input IRQ context and must not touch printk locks.
-            it_msg(b"INPTRC[");
-            it_u64(n);
-            it_msg(b"] dev=");
-            it_msg(match tag {
-                "syn" => b"syn",
-                "ptr" => b"ptr",
-                _ => b"kbd",
-            });
-            it_msg(b" type=");
-            it_u64(event.type_ as u64);
-            it_msg(b" code=");
-            it_u64(event.code as u64);
-            it_msg(b" value=");
-            it_i64(event.value as i64);
-            it_msg(b"\n");
-        }
     }
     // Keyboard events feed the Ctrl-Alt-Del detector (SA_CAD semantics):
     // track Ctrl/Alt state and latch on a Delete press with both held.
@@ -1801,120 +1582,8 @@ impl HuntLine {
         // obs-hygiene: the burst rides the taskdump funnel's emit-lock
         // coordination (one atomic write vs printk records too — the
         // kmsg-flood splice class), not the bare per-byte raw writes.
-        crate::dfx::taskdump::line_atomic_write(&self.buf[..self.n]);
+        crate::debug::taskdump::line_atomic_write(&self.buf[..self.n]);
         self.n = 0;
-    }
-}
-
-// obs-hygiene: the INRD/INOP echo lines were the remaining per-byte
-// writers of the input hunt family — stage them per CPU and flush whole
-// lines through the same emit-lock-coordinated write the HuntLine
-// bursts take, so a kmsg-flood record can no longer splice an INRD line
-// mid-flight (the dhardware "missing lines" class), and two CPUs'
-// echo lines cannot byte-mix (per-CPU stage — the taskdump DUMP_STAGES
-// lesson: a shared stage locked per byte still mixes concurrent
-// writers inside one flushed line).
-struct IttStage {
-    buf: [u8; 128],
-    n: usize,
-}
-
-static ITT_STAGES: [crate::sync::spinlock::Spinlock<IttStage>; crate::config::MAX_CPUS] =
-    [const {
-        crate::sync::spinlock::Spinlock::new(IttStage { buf: [0; 128], n: 0 })
-    }; crate::config::MAX_CPUS];
-
-fn itt_msg(msg: &[u8]) {
-    let cpu = (crate::arch::cpu_id() as usize) % crate::config::MAX_CPUS;
-    for &b in msg {
-        let mut st = ITT_STAGES[cpu].lock_irqsave();
-        let at = st.n;
-        st.buf[at] = b;
-        st.n = at + 1;
-        if b == b'\n' || st.n == st.buf.len() {
-            crate::dfx::taskdump::line_atomic_write(&st.buf[..st.n]);
-            st.n = 0;
-        }
-    }
-}
-
-fn itt_u64(mut v: u64) {
-    let mut buf = [0u8; 20];
-    let mut n = 0;
-    if v == 0 {
-        buf[0] = b'0';
-        n = 1;
-    } else {
-        while v > 0 && n < buf.len() {
-            buf[n] = b'0' + (v % 10) as u8;
-            v /= 10;
-            n += 1;
-        }
-    }
-    for i in (0..n).rev() {
-        itt_msg(&[buf[i]]);
-    }
-}
-
-fn itt_i64(v: i64) {
-    if v < 0 {
-        itt_msg(b"-");
-        itt_u64(v.unsigned_abs());
-    } else {
-        itt_u64(v as u64);
-    }
-}
-
-/// The current task's (tid, tgid) for the echo lines — the boot-5 hunt
-/// spent a whole taskdump roundtrip to learn that the evdev opener
-/// (pid 618) was audio_server's thread inside tgid 408; carrying the
-/// tgid in the echo names the process at read/open time directly.
-fn current_pid_tgid() -> (u64, u64) {
-    match crate::sched::current() {
-        // SAFETY: cur is the running task; pid/tgid are const reads.
-        Some(cur) => unsafe { ((*cur).pid() as u64, (*cur).tgid() as u64) },
-        None => (0, 0),
-    }
-}
-
-// Raw-console writers for the rux:inputtrace (retired dfx=inputtrace) path (same shape as
-// sched/wakewatch's ww_msg/ww_u64): printk is unusable here because the
-// trace must survive loglevel=3 boots, and the callers can be in IRQ
-// context, so no printk locks.
-fn it_msg(msg: &[u8]) {
-    if !cfg!(debug_assertions) { return; } // release: diag output off
-
-    for &b in msg {
-        crate::console::putchar_no_lock(b);
-    }
-}
-
-fn it_u64(mut v: u64) {
-    if !cfg!(debug_assertions) { return; } // release: diag output off
-
-    let mut buf = [0u8; 20];
-    let mut n = 0;
-    if v == 0 {
-        buf[0] = b'0';
-        n = 1;
-    } else {
-        while v > 0 && n < buf.len() {
-            buf[n] = b'0' + (v % 10) as u8;
-            v /= 10;
-            n += 1;
-        }
-    }
-    for i in (0..n).rev() {
-        crate::console::putchar_no_lock(buf[i]);
-    }
-}
-
-fn it_i64(v: i64) {
-    if v < 0 {
-        it_msg(b"-");
-        it_u64(v.unsigned_abs());
-    } else {
-        it_u64(v as u64);
     }
 }
 
@@ -1949,7 +1618,7 @@ fn cad_detect(event: InputEvent) {
             if CAD_MOD_CTRL.load(core::sync::atomic::Ordering::Acquire)
                 && CAD_MOD_ALT.load(core::sync::atomic::Ordering::Acquire)
             {
-                crate::syscall::process::ctrl_alt_del_latch();
+                crate::process::reboot::ctrl_alt_del_latch();
             }
         }
         _ => {}

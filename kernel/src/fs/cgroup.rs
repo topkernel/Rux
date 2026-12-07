@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -45,7 +46,7 @@ use crate::errno;
 use crate::fs::inode::file_type;
 use crate::fs::inode::{Inode, InodeMode, Ino, INodeOps, VfsDirEntry};
 use crate::fs::superblock::{FileSystemType, SuperBlock};
-use crate::sched::cgroup::{self, CgroupNode, LIMIT_MAX};
+use crate::sched::cgroup::{self, CgroupIattr, CgroupNode, LIMIT_MAX};
 
 // ============================================================================
 // Control files
@@ -131,13 +132,6 @@ fn control_file_by_name(name: &[u8]) -> Option<CgroupFileKind> {
 struct CgroupInoData {
     node: Arc<CgroupNode>,
     kind: CgroupFileKind,
-    /// setattr overrides (Linux cgroupfs stores iattr): root chmod/chown
-    /// on cgroup control files SUCCEEDS on Linux — OH init chmods/chowns
-    /// /dev/memcg, /dev/pids, /dev/cpuset, /dev/frz roots at boot and the
-    /// old EPERM was an ours-only error family (why-slow diff).
-    mode_ovr: core::sync::atomic::AtomicU32,
-    uid: core::sync::atomic::AtomicU32,
-    gid: core::sync::atomic::AtomicU32,
 }
 
 /// Snapshot a node's Arc out of the hierarchy by matching an inode base.
@@ -161,6 +155,33 @@ fn generate_procs(node: &CgroupNode) -> Vec<u8> {
     let mut s = String::new();
     for &pid in node.tasks.lock_irqsave().iter() {
         s.push_str(&format!("{}\n", pid));
+    }
+    s.into_bytes()
+}
+
+/// cgroup.procs lists one line per PROCESS — the thread-group leader id of
+/// every member task, each group once (reference cgroup_procs_show →
+/// task_tgid_nr_ns). The membership table holds task ids, so a thread of a
+/// multi-threaded daemon must not show as its own line here.
+fn generate_procs_leaders(node: &CgroupNode) -> Vec<u8> {
+    // Snapshot under the lock, look up outside it: the pid hash lookup
+    // must not run with the membership lock held (the table is written
+    // from every fork and exit). A member that fails the lookup has been
+    // reaped meanwhile — the line is simply gone on the next read.
+    let members: Vec<u32> = node.tasks.lock_irqsave().clone();
+    let mut leaders: Vec<u32> = Vec::with_capacity(members.len());
+    for pid in members {
+        let tgid = match crate::process::find_task_by_pid(pid) {
+            Some(t) => t.tgid() as u32,
+            None => continue,
+        };
+        if !leaders.contains(&tgid) {
+            leaders.push(tgid);
+        }
+    }
+    let mut s = String::new();
+    for tgid in leaders {
+        s.push_str(&format!("{}\n", tgid));
     }
     s.into_bytes()
 }
@@ -263,7 +284,8 @@ fn generate_pids_current(node: &CgroupNode) -> Vec<u8> {
 fn generate_content(node: &CgroupNode, kind: CgroupFileKind) -> Vec<u8> {
     match kind {
         CgroupFileKind::Dir => Vec::new(),
-        CgroupFileKind::CgroupProcs | CgroupFileKind::Tasks => generate_procs(node),
+        CgroupFileKind::CgroupProcs => generate_procs_leaders(node),
+        CgroupFileKind::Tasks => generate_procs(node),
         CgroupFileKind::CgroupControllers => generate_controllers(),
         CgroupFileKind::CgroupSubtreeControl => generate_subtree_control(node),
         CgroupFileKind::CgroupEvents => generate_events(node),
@@ -391,10 +413,15 @@ fn apply_memory_max(node: &CgroupNode, input: &str) -> i32 {
             Err(_) => return errno::Errno::InvalidArgument.as_neg_i32(),
         }
     };
-    node.controllers
-        .lock_irqsave()
-        .memory_max_bytes
-        .store(max, Ordering::Release);
+    let was_limited;
+    let now_limited;
+    {
+        let controllers = node.controllers.lock_irqsave();
+        was_limited = controllers.memory_max_bytes.load(Ordering::Acquire) != LIMIT_MAX;
+        controllers.memory_max_bytes.store(max, Ordering::Release);
+        now_limited = max != LIMIT_MAX;
+    }
+    cgroup::note_memory_limit_changed(was_limited, now_limited);
     0
 }
 
@@ -423,16 +450,16 @@ fn apply_content(node: &Arc<CgroupNode>, kind: CgroupFileKind, buf: &[u8]) -> i3
         }
         CgroupFileKind::CgroupSubtreeControl => {
             // SAFETY: see above.
-            apply_subtree_control(unsafe { &*(Arc::as_ptr(node) as *const CgroupNode) }, input)
+            apply_subtree_control(node, input)
         }
         CgroupFileKind::CpuMax => apply_cpu_max(node, input),
         CgroupFileKind::MemoryMax => {
             // SAFETY: see above.
-            apply_memory_max(unsafe { &*(Arc::as_ptr(node) as *const CgroupNode) }, input)
+            apply_memory_max(node, input)
         }
         CgroupFileKind::PidsMax => {
             // SAFETY: see above.
-            apply_pids_max(unsafe { &*(Arc::as_ptr(node) as *const CgroupNode) }, input)
+            apply_pids_max(node, input)
         }
         // memory.oom_control: "0"/"1" toggles oom_kill_disable (Linux
         // v1 semantics; the flag is stored and reported, the killer
@@ -489,7 +516,7 @@ static GLOBAL_CGROUP2_SB: core::sync::atomic::AtomicPtr<SuperBlock> =
 
 // SAFETY: FsContext is a valid mount context from the VFS; the superblock
 // is a plain SuperBlock with no filesystem-private invariants.
-unsafe extern "C" fn cgroup2_mount(
+fn cgroup2_mount(
     _fs_context: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<*mut SuperBlock, i32> {
     let sb = Box::new(SuperBlock::new(4096, CGROUP2_MAGIC));
@@ -497,12 +524,13 @@ unsafe extern "C" fn cgroup2_mount(
 }
 
 // SAFETY: sb came from cgroup2_mount (Box::into_raw of a SuperBlock).
-unsafe extern "C" fn cgroup2_kill_sb(sb: *mut SuperBlock) {
+fn cgroup2_kill_sb(sb: *mut SuperBlock) {
     if !sb.is_null() {
         // The boot-created superblock is shared; only free private mounts.
         let current = GLOBAL_CGROUP2_SB.load(Ordering::Acquire);
         if current != sb {
-            drop(Box::from_raw(sb));
+            // SAFETY: the Box the mount callback stored (unmount path).
+            drop(crate::fs::edges::box_take(sb));
         }
     }
 }
@@ -558,13 +586,10 @@ pub fn mount_cgroupfs(target: &str) -> Result<(), i32> {
 
     // Create the on-disk (/rootfs) mount-point directories when the rootfs
     // is available so the path is visible there too (best effort).
-    if let Some(rootfs_sb) = crate::fs::rootfs::get_rootfs_sb() {
-        // SAFETY: pointer from get_rootfs_sb is the global RootFS instance.
-        unsafe {
-            let _ = (*rootfs_sb).create_dir("/sys", 0o755);
-            let _ = (*rootfs_sb).create_dir("/sys/fs", 0o755);
-            let _ = (*rootfs_sb).create_dir(target, 0o755);
-        }
+    if let Some(rootfs_sb) = crate::fs::rootfs::get_rootfs_sb_ref() {
+        let _ = rootfs_sb.create_dir("/sys", 0o755);
+        let _ = rootfs_sb.create_dir("/sys/fs", 0o755);
+        let _ = rootfs_sb.create_dir(target, 0o755);
     }
 
     // Dentry tree mount.
@@ -584,13 +609,11 @@ pub fn mount_cgroupfs(target: &str) -> Result<(), i32> {
     // mount makes the cgroup tree (cgroup.procs, subtree_control, etc.)
     // reachable at the path systemd walks (noble-desktop, 2026-11-13).
     if target != "/sys/fs/cgroup" {
-        if let Some(rootfs_sb) = crate::fs::rootfs::get_rootfs_sb() {
-            unsafe {
-                let _ = (*rootfs_sb).create_dir("/sys", 0o755);
-                let _ = (*rootfs_sb).create_dir("/sys/fs", 0o755);
-                let _ = (*rootfs_sb).create_dir("/sys/fs/cgroup", 0o755);
-                let _ = (*rootfs_sb).create_dir("/sys/fs/cgroup/init.scope", 0o755);
-            }
+        if let Some(rootfs_sb) = crate::fs::rootfs::get_rootfs_sb_ref() {
+            let _ = rootfs_sb.create_dir("/sys", 0o755);
+            let _ = rootfs_sb.create_dir("/sys/fs", 0o755);
+            let _ = rootfs_sb.create_dir("/sys/fs/cgroup", 0o755);
+            let _ = rootfs_sb.create_dir("/sys/fs/cgroup/init.scope", 0o755);
         }
         // Re-link the cgroup dentry tree at /sys/fs/cgroup
         let _ = mount_cgroupfs("/sys/fs/cgroup");
@@ -629,23 +652,21 @@ pub fn create_root_inode() -> Arc<Inode> {
 
 /// Build a directory inode for a cgroup node.
 fn make_dir_inode(node: Arc<CgroupNode>) -> Arc<Inode> {
-    // SAFETY: the Arc keeps the node alive for the inode's lifetime (and
-    // nodes are never freed anyway — see sched::cgroup lifetime docs).
-    let node_ref = unsafe { &*(Arc::as_ptr(&node) as *const CgroupNode) };
     let mut inode = Inode::new(
-        ino_of_dir(node_ref),
+        ino_of_dir(&node),
         InodeMode::new(InodeMode::S_IFDIR | 0o755),
     );
     inode.fs_id = crate::fs::inode::FS_ID_CGROUPFS;
     inode.ops = Some(&CGROUP_INODE_OPS);
+    apply_iattr(&inode, &node, CgroupFileKind::Dir);
+    // SAFETY: the Arc keeps the node alive for the inode's lifetime (and
+    // nodes are never freed anyway — see sched::cgroup lifetime docs).
     inode.private_data = Some(leak_ino_data(node, CgroupFileKind::Dir));
     Arc::new(inode)
 }
 
 /// Build a control-file inode.
 fn make_file_inode(node: Arc<CgroupNode>, kind: CgroupFileKind) -> Arc<Inode> {
-    // SAFETY: see make_dir_inode.
-    let node_ref = unsafe { &*(Arc::as_ptr(&node) as *const CgroupNode) };
     let writable = CONTROL_FILES
         .iter()
         .find(|(_, k, _)| *k == kind)
@@ -653,13 +674,91 @@ fn make_file_inode(node: Arc<CgroupNode>, kind: CgroupFileKind) -> Arc<Inode> {
         .unwrap_or(false);
     let mode = if writable { 0o644 } else { 0o444 };
     let mut inode = Inode::new(
-        ino_of_file(node_ref, kind),
+        ino_of_file(&node, kind),
         InodeMode::new(InodeMode::S_IFREG | mode),
     );
     inode.fs_id = crate::fs::inode::FS_ID_CGROUPFS;
     inode.ops = Some(&CGROUP_INODE_OPS);
+    apply_iattr(&inode, &node, kind);
+    // SAFETY: see make_dir_inode.
     inode.private_data = Some(leak_ino_data(node, kind));
     Arc::new(inode)
+}
+
+/// The chmod/chown slot of one inode of `node`: the directory is the
+/// node's inline slot, a control file is its kind's slot.
+fn update_iattr(node: &CgroupNode, kind: CgroupFileKind, update: impl FnOnce(&CgroupIattr)) {
+    if kind == CgroupFileKind::Dir {
+        update(&node.dir_iattr);
+        return;
+    }
+    if let Some(ia) = node
+        .file_iattr
+        .lock()
+        .as_deref()
+        .and_then(|table| table.get(kind as usize))
+    {
+        update(ia);
+    }
+}
+
+/// Stored chmod/chown of one inode of `node` as (mode, uid, gid).
+fn load_iattr(node: &CgroupNode, kind: CgroupFileKind) -> Option<(u32, u32, u32)> {
+    let read = |ia: &CgroupIattr| {
+        (
+            ia.mode.load(Ordering::Relaxed),
+            ia.uid.load(Ordering::Relaxed),
+            ia.gid.load(Ordering::Relaxed),
+        )
+    };
+    if kind == CgroupFileKind::Dir {
+        Some(read(&node.dir_iattr))
+    } else {
+        // A control file never chmod'ed/chown'ed carries the owner its
+        // cgroup was created with (Linux cgroup_kn_set_ugid).
+        let owner = (
+            node.file_owner.0.load(Ordering::Relaxed),
+            node.file_owner.1.load(Ordering::Relaxed),
+        );
+        let table = node.file_iattr.lock();
+        match table.as_deref().and_then(|table| table.get(kind as usize)) {
+            Some(ia) => Some(read(ia)),
+            None => Some((0, owner.0, owner.1)),
+        }
+    }
+}
+
+/// Copy the stored chmod/chown of this inode onto the VFS inode. The
+/// permission check (`inode_permission`) and `stat` both read the inode
+/// fields, so a chown that only updated a private copy left the two
+/// disagreeing: `ls` showed the new owner while a non-root `mkdir` in
+/// that directory was still refused.
+fn apply_iattr(inode: &Inode, node: &CgroupNode, kind: CgroupFileKind) {
+    let Some((mode, uid, gid)) = load_iattr(node, kind) else {
+        return;
+    };
+    if mode != 0 {
+        let keep_type = inode.mode.bits() & InodeMode::S_IFMT;
+        inode.update_cached_mode(InodeMode::new(keep_type | (mode & 0o7777)));
+    }
+    inode.uid.store(uid, Ordering::Relaxed);
+    inode.gid.store(gid, Ordering::Relaxed);
+}
+
+/// Allocate the control-file attribute table unless it exists. The
+/// allocation happens outside the lock; a concurrent first setattr loses
+/// nothing because both produce the same all-zero table.
+fn ensure_file_iattr(node: &CgroupNode) {
+    if node.file_iattr.lock().is_some() {
+        return;
+    }
+    let table: Box<[CgroupIattr]> = (0..CONTROL_FILES.len())
+        .map(|_| CgroupIattr::new())
+        .collect();
+    let mut slot = node.file_iattr.lock();
+    if slot.is_none() {
+        *slot = Some(table);
+    }
 }
 
 /// Leak a CgroupInoData box and return the raw pointer for inode.private_data.
@@ -668,21 +767,13 @@ fn make_file_inode(node: Arc<CgroupNode>, kind: CgroupFileKind) -> Arc<Inode> {
 /// freed either, and inode lifetimes are managed by the dentry/icache
 /// without a destroy hook we can rely on here.
 fn leak_ino_data(node: Arc<CgroupNode>, kind: CgroupFileKind) -> *mut u8 {
-    Box::into_raw(Box::new(CgroupInoData {
-            node,
-            kind,
-            mode_ovr: core::sync::atomic::AtomicU32::new(0),
-            uid: core::sync::atomic::AtomicU32::new(0),
-            gid: core::sync::atomic::AtomicU32::new(0),
-        })) as *mut u8
+    Box::into_raw(Box::new(CgroupInoData { node, kind })) as *mut u8
 }
 
 /// Read the private data back.
 // SAFETY: pointer came from leak_ino_data and is never freed.
-unsafe fn ino_data(inode: &Inode) -> Option<&'static CgroupInoData> {
-    inode
-        .private_data
-        .map(|p| &*(p as *const CgroupInoData))
+fn ino_data<'a>(inode: &'a Inode) -> Option<&'a CgroupInoData> {
+    crate::fs::edges::privdata_ref::<CgroupInoData>(inode)
 }
 
 // ============================================================================
@@ -691,7 +782,7 @@ unsafe fn ino_data(inode: &Inode) -> Option<&'static CgroupInoData> {
 
 /// cgroupfs lookup: child cgroup directory or a control file.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn cgroupfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
+fn cgroupfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     let data = ino_data(dir).ok_or(errno::Errno::NotADirectory)?;
 
     // Control files take precedence over same-named cgroup children
@@ -702,7 +793,7 @@ unsafe fn cgroupfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno>
 
     if let Some(child) = cgroup::cgroup_lookup_child(&data.node, core::str::from_utf8(name).unwrap_or("")) {
         // SAFETY: child is a live Arc.
-        return Ok(ino_of_dir(unsafe { &*(Arc::as_ptr(&child) as *const CgroupNode) }));
+        return Ok(ino_of_dir(&child));
     }
 
     Err(errno::Errno::NoSuchFileOrDirectory)
@@ -710,7 +801,7 @@ unsafe fn cgroupfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno>
 
 /// cgroupfs mkdir: create a child cgroup.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn cgroupfs_mkdir(dir: &Inode, name: &[u8], _mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
+fn cgroupfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
     let data = ino_data(dir).ok_or(errno::Errno::NotADirectory)?;
     let name_str = core::str::from_utf8(name)
         .map_err(|_| errno::Errno::InvalidArgument.as_neg_i32())?;
@@ -721,12 +812,31 @@ unsafe fn cgroupfs_mkdir(dir: &Inode, name: &[u8], _mode: InodeMode) -> Result<A
     }
 
     let node = cgroup::cgroup_create(&data.node, name_str)?;
+    // Linux cgroup_mkdir(): kernfs_create_dir() takes the (umask-applied)
+    // mode, then cgroup_kn_set_ugid() makes the new directory — and the
+    // control files populated with it — the creating task's. A user
+    // manager builds its slices and services below its own cgroup this
+    // way; root-owned directories there refused every second-level
+    // mkdir with EACCES.
+    let (uid, gid) = match crate::sched::current() {
+        Some(task) => {
+            // SAFETY: sched::current() yields a valid task reference.
+            let cred = (*task).cred();
+            (cred.fsuid, cred.fsgid)
+        }
+        None => (0, 0),
+    };
+    node.dir_iattr.mode.store(mode.bits() & 0o7777, Ordering::Relaxed);
+    node.dir_iattr.uid.store(uid, Ordering::Relaxed);
+    node.dir_iattr.gid.store(gid, Ordering::Relaxed);
+    node.file_owner.0.store(uid, Ordering::Relaxed);
+    node.file_owner.1.store(gid, Ordering::Relaxed);
     Ok(make_dir_inode(node))
 }
 
 /// cgroupfs rmdir: remove an (empty) child cgroup.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn cgroupfs_rmdir(dir: &Inode, name: &[u8]) -> i32 {
+fn cgroupfs_rmdir(dir: &Inode, name: &[u8]) -> i32 {
     let data = match ino_data(dir) {
         Some(d) => d,
         None => return errno::Errno::NotADirectory.as_neg_i32(),
@@ -744,7 +854,7 @@ unsafe fn cgroupfs_rmdir(dir: &Inode, name: &[u8]) -> i32 {
 
 /// cgroupfs readdir: control files + child cgroup directories.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn cgroupfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
+fn cgroupfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
     let data = ino_data(inode)?;
     let node = &data.node;
 
@@ -775,7 +885,7 @@ unsafe fn cgroupfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
     };
     for child in children {
         // SAFETY: live Arc; nodes are never freed.
-        let child_ref = unsafe { &*(Arc::as_ptr(&child) as *const CgroupNode) };
+        let child_ref = &child;
         entries.push(VfsDirEntry {
             ino: ino_of_dir(child_ref),
             name: child_ref.name.as_bytes().to_vec(),
@@ -788,7 +898,7 @@ unsafe fn cgroupfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
 
 /// cgroupfs iget: instantiate the VFS inode for (parent, name, ino).
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn cgroupfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
+fn cgroupfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
     let data = ino_data(parent).ok_or(errno::Errno::NotADirectory)?;
 
     // Control file?
@@ -802,7 +912,7 @@ unsafe fn cgroupfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Ino
     let name_str = core::str::from_utf8(name).unwrap_or("");
     if let Some(child) = cgroup::cgroup_lookup_child(&data.node, name_str) {
         // SAFETY: live Arc.
-        let child_ref = unsafe { &*(Arc::as_ptr(&child) as *const CgroupNode) };
+        let child_ref = &child;
         if ino_of_dir(child_ref) == ino {
             return Ok(make_dir_inode(child));
         }
@@ -813,27 +923,22 @@ unsafe fn cgroupfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Ino
 
 /// cgroupfs getattr.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn cgroupfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
+fn cgroupfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     let data = match ino_data(inode) {
         Some(d) => d,
         None => return errno::Errno::NoSuchFileOrDirectory.as_neg_i32(),
     };
 
     stat.st_ino = inode.ino;
-    let mode_ovr = data.mode_ovr.load(core::sync::atomic::Ordering::Relaxed);
-    stat.st_mode = if mode_ovr != 0 {
-        (inode.mode.bits() & !0o7777) | (mode_ovr & 0o7777)
-    } else {
-        inode.mode.bits()
-    };
+    stat.st_mode = inode.mode.bits();
     stat.st_size = if inode.mode.is_directory() {
         4096
     } else {
         generate_content(&data.node, data.kind).len() as i64
     };
     stat.st_nlink = if inode.mode.is_directory() { 2 } else { 1 };
-    stat.st_uid = data.uid.load(core::sync::atomic::Ordering::Relaxed) as u32;
-    stat.st_gid = data.gid.load(core::sync::atomic::Ordering::Relaxed) as u32;
+    stat.st_uid = inode.uid.load(Ordering::Relaxed);
+    stat.st_gid = inode.gid.load(Ordering::Relaxed);
     stat.st_rdev = 0;
     stat.st_blksize = 4096;
     stat.st_blocks = (stat.st_size + 511) / 512;
@@ -847,14 +952,15 @@ unsafe fn cgroupfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
 }
 
 /// cgroupfs setattr: ATTR_SIZE is a no-op (O_TRUNC on `echo x > file`
-/// must not fail). ATTR_MODE/ATTR_UID/ATTR_GID/ATTR_UID_GID apply to the
-/// ino-data override fields and return 0 — Linux cgroupfs honors root
-/// chmod/chown (cgroupfs_setattr; OH init chmods/chowns the /dev/memcg,
-/// /dev/pids, /dev/cpuset and /dev/frz roots during boot; the old EPERM
-/// was an ours-only error family in the why-slow boot error-stream diff).
-/// Control-file CONTENT stays kernel-owned.
+/// must not fail). ATTR_MODE/ATTR_UID/ATTR_GID/ATTR_UID_GID are stored on
+/// the cgroup node and copied onto the VFS inode — Linux cgroupfs honors
+/// root chmod/chown (cgroupfs_setattr; OH init chmods/chowns the
+/// /dev/memcg, /dev/pids, /dev/cpuset and /dev/frz roots during boot, and
+/// logind chowns a user's cgroup so `systemd --user` can build under it;
+/// the old EPERM was an ours-only error family in the why-slow boot
+/// error-stream diff). Control-file CONTENT stays kernel-owned.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn cgroupfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
+fn cgroupfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
     use crate::fs::inode::setattr_attr;
     if attr == setattr_attr::ATTR_SIZE {
         return 0;
@@ -863,36 +969,49 @@ unsafe fn cgroupfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i3
         Some(d) => d,
         None => return errno::Errno::OperationNotPermitted.as_neg_i32(),
     };
-    match attr {
-        setattr_attr::ATTR_MODE => {
-            data.mode_ovr.store((arg1 as u32) & 0o7777, core::sync::atomic::Ordering::Relaxed);
-            let keep_type = inode.mode.bits() & crate::fs::inode::InodeMode::S_IFMT;
-            inode.update_cached_mode(crate::fs::inode::InodeMode::new(
-                keep_type | ((arg1 as u32) & 0o7777),
-            ));
-            0
-        }
-        setattr_attr::ATTR_UID => {
-            data.uid.store(arg1 as u32, core::sync::atomic::Ordering::Relaxed);
-            0
-        }
-        setattr_attr::ATTR_GID => {
-            data.gid.store(arg1 as u32, core::sync::atomic::Ordering::Relaxed);
-            0
-        }
-        setattr_attr::ATTR_UID_GID => {
-            data.uid.store(arg1 as u32, core::sync::atomic::Ordering::Relaxed);
-            data.gid.store(arg2 as u32, core::sync::atomic::Ordering::Relaxed);
-            0
-        }
-        setattr_attr::ATTR_ATIME | setattr_attr::ATTR_MTIME => 0,
-        _ => errno::Errno::OperationNotPermitted.as_neg_i32(),
+    if matches!(
+        attr,
+        setattr_attr::ATTR_ATIME | setattr_attr::ATTR_MTIME
+    ) {
+        return 0;
     }
+    if matches!(
+        attr,
+        setattr_attr::ATTR_MODE
+            | setattr_attr::ATTR_UID
+            | setattr_attr::ATTR_GID
+            | setattr_attr::ATTR_UID_GID
+    ) {
+        if data.kind != CgroupFileKind::Dir {
+            ensure_file_iattr(&data.node);
+        }
+        if load_iattr(&data.node, data.kind).is_none() {
+            return errno::Errno::OperationNotPermitted.as_neg_i32();
+        }
+        update_iattr(&data.node, data.kind, |ia| match attr {
+            setattr_attr::ATTR_MODE => {
+                ia.mode.store((arg1 as u32) & 0o7777, Ordering::Relaxed);
+            }
+            setattr_attr::ATTR_UID => {
+                ia.uid.store(arg1 as u32, Ordering::Relaxed);
+            }
+            setattr_attr::ATTR_GID => {
+                ia.gid.store(arg1 as u32, Ordering::Relaxed);
+            }
+            _ => {
+                ia.uid.store(arg1 as u32, Ordering::Relaxed);
+                ia.gid.store(arg2 as u32, Ordering::Relaxed);
+            }
+        });
+        apply_iattr(inode, &data.node, data.kind);
+        return 0;
+    }
+    errno::Errno::OperationNotPermitted.as_neg_i32()
 }
 
 /// cgroupfs open: snapshot control-file content for reads.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn cgroupfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
+fn cgroupfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
     if !inode.mode.is_regular_file() {
         return 0;
     }
@@ -910,7 +1029,7 @@ unsafe fn cgroupfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
 
 /// cgroupfs get_file_ops.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn cgroupfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::FileOps> {
+fn cgroupfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::FileOps> {
     if inode.mode.is_regular_file() {
         Some(&CGROUP_FILE_OPS)
     } else if inode.mode.is_directory() {
@@ -954,14 +1073,14 @@ struct CgroupFileContent {
 }
 
 fn cgroupfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
-    // SAFETY: private_data is either None or a valid CgroupFileContent
-    // placed by cgroupfs_open; it is only freed by cgroupfs_file_close.
-    unsafe {
-        let data_ptr = match *file.private_data.get() {
-            Some(p) => p,
+    // private_data is either None or a valid CgroupFileContent placed by
+    // cgroupfs_open; it is only freed by cgroupfs_file_close
+    // (INV-FS-FILEPRIV-1, resolved through the framework edge).
+    {
+        let content = match crate::fs::edges::file_privdata_ref::<CgroupFileContent>(file) {
+            Some(c) => c,
             None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
         };
-        let content = &*(data_ptr as *const CgroupFileContent);
         let offset = file.get_pos() as usize;
         let available = content.data.len().saturating_sub(offset);
         let to_read = buf.len().min(available);
@@ -976,14 +1095,14 @@ fn cgroupfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
 }
 
 fn cgroupfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
-    // SAFETY: inode was written once at open time; read-only access here.
-    let inode_opt = unsafe { (*file.inode.get()).clone() };
-    let inode = match inode_opt {
+    // The inode cell is write-once at open (File::get_inode discipline).
+    let inode = match file.get_inode().cloned() {
         Some(i) => i,
         None => return errno::Errno::InvalidArgument.as_neg_i32() as isize,
     };
-    // SAFETY: cgroupfs inodes carry a CgroupInoData in private_data.
-    let data = match unsafe { ino_data(&inode) } {
+    // cgroupfs inodes carry a CgroupInoData in private_data
+    // (INV-FS-PRIVDATA-1).
+    let data = match ino_data(&inode) {
         Some(d) => d,
         None => return errno::Errno::InvalidArgument.as_neg_i32() as isize,
     };
@@ -996,13 +1115,12 @@ fn cgroupfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
 }
 
 fn cgroupfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize {
-    // SAFETY: see cgroupfs_file_read.
-    unsafe {
-        let data_ptr = match *file.private_data.get() {
-            Some(p) => p,
+    // See cgroupfs_file_read (INV-FS-FILEPRIV-1).
+    {
+        let content = match crate::fs::edges::file_privdata_ref::<CgroupFileContent>(file) {
+            Some(c) => c,
             None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
         };
-        let content = &*(data_ptr as *const CgroupFileContent);
         let file_size = content.data.len() as isize;
         let new_offset = match whence {
             0 => offset,
@@ -1019,13 +1137,10 @@ fn cgroupfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> is
 }
 
 fn cgroupfs_file_close(file: &crate::fs::File) -> i32 {
-    // SAFETY: see cgroupfs_file_read; null-out first to prevent
-    // use-after-free by concurrent readers.
-    unsafe {
-        if let Some(data_ptr) = *file.private_data.get() {
-            *file.private_data.get() = None;
-            drop(Box::from_raw(data_ptr as *mut CgroupFileContent));
-        }
+    // The take empties the cell first; the Box::from_raw reclaim is the
+    // framework edge's exactly-once drop (INV-FS-FILEPRIV-1).
+    if let Some(content) = crate::fs::edges::file_privdata_take::<CgroupFileContent>(file) {
+        drop(content);
     }
     0
 }

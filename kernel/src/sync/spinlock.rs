@@ -57,136 +57,43 @@
 //!   lock, timer IRQs stopped). Drivers must COLLECT completed work under
 //!   their locks and deliver wakes OUTSIDE them (timer.rs R12-3 pattern);
 //!   see drivers/virtio/mod.rs and `assert_no_virtio_lock`.
+#![forbid(unsafe_code)]
 
+// (INV-SPIN-1: the spinlock family — guards deref through the
+// held-lock lifetime; the panic/deadlock-warn rows are PANIC-TIME
+// BEST-EFFORT: they re-read the lock word and owner fields to print
+// diagnostics while the machine is already failing — correctness is
+// the pre-panic discipline, these reads tolerate garbage.)
+use crate::sync::edges::rawspin_ref;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::sync::atomic::{AtomicU64, AtomicUsize};
 
-// ==================== Acquire evidence (HEAL-GATE, 122nd) ====================
-
-/// HEAL-GATE (122nd, runq-strand follow-up): per-CPU acquire-side
-/// evidence for the tick-side PREEMPT-HEAL family.
-///
-/// The runq-strand conviction (rs2): the heal's 200-consecutive-
-/// observation bar cannot distinguish a LEAKED count from a
-/// LEGITIMATE waiter inside a slow acquire — the rs2 waits were on
-/// the stalled binder OWNER-LATCH chain (latch_age 2820ms), and the
-/// 20.5s heal storm zeroed live waiters' counts mid-acquire
-/// (was=0x10001/0x10003), manufacturing phantom counts and (pre
-/// preemptible-TTAS) permanent CPU monopolists. This stamp is the
-/// acquire-side half of the fix: a waiter inside the CONTENDED TTAS
-/// loop publishes (its Task pointer, jiffies) on its own CPU's slot
-/// once per SPIN_PREEMPT_PERIOD (64K) iterations — the same 64K
-/// boundary the preempt-exit samples need_resched at, so the stamp
-/// rides the existing heartbeat (~0.07-2ms native/KVM, well inside
-/// one tick). The tick-side heal consults the slot via
-/// [`acquire_evidence_fresh`] before zeroing anything: a count with
-/// fresh acquire evidence is a LIVE waiter, not a leak, and must
-/// never be healed.
-///
-/// Concurrency argument (all Relaxed): the only writer is the CPU's
-/// current spinner inside lock()'s contended loop, and the only
-/// reader is the tick IRQ on that SAME CPU — the tick interrupts the
-/// loop, so the pair never runs concurrently and per-word coherence
-/// is enough (same shape as the TICK_ENTRY_PC stamps). A coupled
-/// spinner (preempt_count >= 1) cannot migrate or be preempted, so
-/// the stamp's task identity is stable for the whole contended wait.
-pub struct AcquireEvidence {
-    /// Task pointer of the spinner that last stamped this CPU's slot
-    /// (0 = never stamped). Written by the spinner, read by its own
-    /// CPU's tick.
-    pub task: AtomicUsize,
-    /// Jiffies at the last 64K-boundary stamp. Age is only meaningful
-    /// together with a matching `task`.
-    pub jiffies: AtomicU64,
-}
-
-/// Freshness bound for acquire evidence, in jiffies. A live spinner
-/// refreshes the stamp every ~0.07-2ms (KVM/native; TCG ~10x slower),
-/// so 10 jiffies (100ms at 100Hz) is a 50-1300x margin over the
-/// refresh period while staying 20x UNDER the heal's own 200-tick
-/// (2s) bar — a leaked count is delayed by at most this window past
-/// its last genuine contended spin.
-pub const ACQUIRE_EVIDENCE_FRESH_JIF: u64 = 10;
-
-/// The per-CPU acquire-evidence slots (see [`AcquireEvidence`]).
-pub static ACQUIRE_EVIDENCE: [AcquireEvidence; crate::config::MAX_CPUS] = {
-    #[allow(clippy::declare_interior_mutable_const)]
-    const ZERO: AcquireEvidence = AcquireEvidence {
-        task: AtomicUsize::new(0),
-        jiffies: AtomicU64::new(0),
-    };
-    [ZERO; crate::config::MAX_CPUS]
-};
-
-/// Publish acquire-side evidence from lock()'s CONTENDED loop (called
-/// once per SPIN_PREEMPT_PERIOD iterations; the uncontended fast path
-/// never executes this). Costs one per-CPU slot read (the SAME
-/// cpu_state().current word the tick-side heal adjudicates against —
-/// writer and reader are symmetric by construction, no tp-vs-slot
-/// skew possible), one jiffies read and two relaxed local stores per
-/// 64K spins.
-#[inline]
-pub fn note_acquire_evidence() {
-    let cpu = crate::arch::smp::cpu_id() as usize;
-    if cpu >= ACQUIRE_EVIDENCE.len() {
-        return;
-    }
-    // Same-CPU plain read of the scheduler's published current pointer
-    // (the spinner cannot be migrated or preempted mid-loop, so this
-    // is stable for the whole contended wait).
-    let t = crate::sched::sched::cpu_state(cpu).current as usize;
-    if t == 0 {
-        return;
-    }
-    let ev = &ACQUIRE_EVIDENCE[cpu];
-    ev.task.store(t, Ordering::Relaxed);
-    ev.jiffies
-        .store(crate::drivers::timer::get_jiffies(), Ordering::Relaxed);
-}
-
-/// Does `task` (a Task pointer) have LIVE acquire-side evidence on
-/// `cpu` — i.e. was it observed inside lock()'s contended loop on
-/// that CPU within [`ACQUIRE_EVIDENCE_FRESH_JIF`] jiffies of `now`?
-/// Called from the tick-side PREEMPT-HEAL adjudication: a `true`
-/// result means the incumbent's base count is acquire-coupled and
-/// live (a slow legitimate waiter), and the heal must be refused.
-#[inline]
-pub fn acquire_evidence_fresh(cpu: usize, task: usize, now: u64) -> bool {
-    if cpu >= ACQUIRE_EVIDENCE.len() {
-        return false;
-    }
-    let ev = &ACQUIRE_EVIDENCE[cpu];
-    ev.task.load(Ordering::Relaxed) == task
-        && now.wrapping_sub(ev.jiffies.load(Ordering::Relaxed))
-            <= ACQUIRE_EVIDENCE_FRESH_JIF
-}
+// ==================== Acquire evidence (HEAL-GATE, 122nd) — DELETED ====================
+// The per-CPU acquire-evidence stamps ({task, jiffies} published once per
+// SPIN_PREEMPT_PERIOD from lock()'s contended loop) and their reader
+// acquire_evidence_fresh() served ONE consumer: the tick-side PREEMPT-HEAL
+// adjudication. The per-CPU migration (R85 legs) deleted the adjudicator and
+// the stamps had zero readers left (heal-residue sweep, dbg-fill 2026-12-01):
+// the family is gone, including the per-64K-spin write on the contended
+// path. The R85 stale-claim/on-cpu recovery in sched/fair.rs is the
+// surviving (correctness) machinery and does not consult this slot.
+// ====================
 
 // ==================== RawSpinlock (TTAS) ====================
 
-/// Capture this function's return address (the spinlock call site) for
-/// deadlock diagnostics.
-#[inline]
-fn caller_return_address() -> usize {
-    let ra: usize;
-    #[cfg(feature = "riscv64")]
-    // SAFETY: pure register read, no memory access or side effects.
-    unsafe {
-        core::arch::asm!("mv {}, ra", out(reg) ra, options(nomem, nostack));
-    }
-    #[cfg(feature = "x86_64")]
-    // SAFETY: frame pointers are forced on, so [rbp+8] is the return
-    // address of this inlined function's caller.
-    unsafe {
-        core::arch::asm!("mov {}, qword ptr [rbp + 8]", out(reg) ra, options(nomem, nostack));
-    }
-    #[cfg(not(any(feature = "riscv64", feature = "x86_64")))]
-    {
-        ra = 0;
-    }
-    ra
-}
+// caller_return_address moved to crate::sync::edges (unsafe.rs) —
+// mainline consolidation; the register-read contract lives with it.
+
+/// Set by the panic handler before smp_send_stop: spinners see it and
+/// park themselves (panic_smp_self_stop) instead of burning their cpu on
+/// a lock whose holder is parked in the panic halt (the strand panic
+/// halts cpu0 holding the GRQ; every other cpu spins on the GRQ word
+/// forever — the observed full-machine freeze after the OH strand
+/// panic).
+pub static PANIC_IN_PROGRESS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 pub struct RawSpinlock {
     /// THE single authority for the lock's state: `0` = free,
@@ -214,7 +121,7 @@ pub struct RawSpinlock {
     /// may briefly see a stale value — fine for the watchdog print, which
     /// only needs "who held it when everything wedged".
     #[cfg(feature = "dfx-lock-owner")]
-    owner: AtomicUsize,
+    pub(crate) owner: AtomicUsize,
     /// oh-crash 91st (leak hunt): LAST-acquire forensics — pid + call
     /// site + jiffies of the most recent acquire. NOT cleared on unlock
     /// (they name the acquirer even after a leaked/dropped unlock), at
@@ -338,7 +245,16 @@ impl RawSpinlock {
     /// On SMP with QEMU emulation, brief contention is normal — PLIC IRQ
     /// claim/release, GRQ lock, etc. can take 10-100ms of spin time.
     /// 100M iterations ≈ 100-500ms depending on load/CAS latency.
+    #[cfg(not(feature = "unit-test"))]
     const DEADLOCK_WARN_ITERS: u32 = 100_000_000;
+    /// Unit-test builds scale the threshold down 10x: the dlspin ktest
+    /// drives a REAL wedge through the REAL warn path, and under
+    /// single-thread TCG 100M iterations measured ~160 s standalone
+    /// (dlspin-proof4, 2026-11-29) and 450+ s under full-suite serial
+    /// load — past the suite wrapper's own budget. The warn/bundle
+    /// mechanism is identical; only the spin-count scale changes.
+    #[cfg(feature = "unit-test")]
+    const DEADLOCK_WARN_ITERS: u32 = 10_000_000;
 
     /// RUNQ-STRAND fix (121st): preempt-exit sampling period, in spin
     /// iterations. Power of two so the check is a mask. At ~1-30ns per
@@ -388,7 +304,7 @@ impl RawSpinlock {
     #[inline(never)]
     pub fn lock(&self) {
         // Capture caller's return address before spinning
-        let caller_ra = caller_return_address();
+        let caller_ra = crate::sync::edges::caller_return_address();
         let mut spins: u32 = 0;
         // TTAS (test-and-test-and-set, C7): one CAS to acquire; while
         // contended, spin on a plain Relaxed load until the word reads
@@ -399,6 +315,21 @@ impl RawSpinlock {
         // an atomic RMW on every iteration, hammering the cacheline (and
         // the QEMU TCG atomic slow path) for the whole hold duration.
         loop {
+            // INV-PCPU-1 (form 1): the cmpxchg publishes lock + owner
+            // (held_word = this cpu's mark) together, but the CPU number
+            // inside held_word is a SECOND instruction after the read
+            // that produced it. With preemption still enabled a tick in
+            // that window could migrate the task, and the word would
+            // name a CPU the holder had already left — the
+            // HOLDER-MIGRATED panic unlock() detects (before that
+            // detector existed, a silent foreign unlock of someone
+            // else's section). Disable preemption across the read and
+            // the successful CAS: on success the disable IS the RT-plan
+            // R1 section bracket (the post-acquire bump below is
+            // skipped — unlock's sub pairs with exactly one add), on
+            // failure it is released so the spin/yield path below runs
+            // preemptible exactly as before.
+            crate::interrupt::preempt::preempt_disable();
             // Single cmpxchg publishes lock + owner together (see
             // `held_word`): the winner is self-describing in the word.
             if self
@@ -408,7 +339,19 @@ impl RawSpinlock {
             {
                 break;
             }
+            crate::interrupt::preempt::preempt_enable();
             while self.locked.load(Ordering::Relaxed) != 0 {
+                // Reference panic_smp_self_stop (kernel/panic.c): once
+                // some cpu panicked, spinners stop THEMSELVES instead of
+                // burning their cpu on a lock whose holder is parked in
+                // the panic halt (the strand panic halts cpu0 holding the
+                // GRQ; every other cpu spins on the GRQ word forever).
+                if PANIC_IN_PROGRESS.load(Ordering::Acquire) {
+                    crate::arch::cpu::disable_irq();
+                    loop {
+                        crate::arch::cpu::wfi();
+                    }
+                }
                 spins = spins.wrapping_add(1);
                 // RUNQ-STRAND fix: a provably-preemptible waiter must not
                 // monopolize its CPU until the holder releases — yield
@@ -416,13 +359,6 @@ impl RawSpinlock {
                 // clears need_resched at its entry, so the loop cannot
                 // re-fire recursively out of the scheduler's own locks.
                 if spins & (Self::SPIN_PREEMPT_PERIOD - 1) == 0 {
-                    // HEAL-GATE (122nd): publish acquire-side evidence at
-                    // the same 64K boundary — the tick-side PREEMPT-HEAL
-                    // refuses to zero any count whose owner is inside
-                    // this loop RIGHT NOW (a slow legitimate waiter on a
-                    // stalled holder chain is not a leak). Contended path
-                    // only; the fast path never reaches here.
-                    note_acquire_evidence();
                     if Self::spin_may_preempt() {
                         crate::sched::schedule();
                         spins = 0;
@@ -453,9 +389,12 @@ impl RawSpinlock {
         // early-boot freeze when the hook went default-ON over the new
         // entity-embedded CFS timeline. The count is None-safe (early boot)
         // and nests (hardirq/softirq/grq chains each add their own).
-        crate::interrupt::preempt::preempt_count_add(
-            crate::interrupt::preempt::PREEMPT_OFFSET,
-        );
+        //
+        // INV-PCPU-1 note: that bump is ALREADY TAKEN — the winning CAS
+        // attempt above disables preemption before reading the CPU
+        // number and leaves it disabled on success (see the loop head);
+        // unlock's single sub pairs with it. Adding a second PREEMPT
+        // offset here would strand +1 on every lock after the first.
     }
 
     /// Print deadlock warning via SBI (works even with interrupts disabled).
@@ -479,16 +418,16 @@ impl RawSpinlock {
         let cpu = crate::arch::smp::cpu_id();
         let msg = b"DEADLOCK: spinlock stuck cpu=";
         for &b in msg {
-            unsafe { crate::console::uart_putc_raw(b); }
+            crate::console::uart_putc_raw(b);
         }
         // Print CPU id as decimal digit
         if cpu < 10 {
-            unsafe { crate::console::uart_putc_raw(b'0' + cpu as u8); }
+            crate::console::uart_putc_raw(b'0' + cpu as u8);
         }
         // Print lock address in hex
         let msg2 = b" lock=0x";
         for &b in msg2 {
-            unsafe { crate::console::uart_putc_raw(b); }
+            crate::console::uart_putc_raw(b);
         }
         let addr = lock_addr as usize;
         let mut shift = (core::mem::size_of::<usize>() * 8) as i32;
@@ -496,20 +435,20 @@ impl RawSpinlock {
             shift -= 4;
             let nibble = (addr >> (shift as usize)) & 0xF;
             let c = if nibble < 10 { b'0' + nibble as u8 } else { b'a' + (nibble - 10) as u8 };
-            unsafe { crate::console::uart_putc_raw(c); }
+            crate::console::uart_putc_raw(c);
         }
 
         // Print caller return address (ra) for debugging
         let msg3 = b" ra=0x";
         for &b in msg3 {
-            unsafe { crate::console::uart_putc_raw(b); }
+            crate::console::uart_putc_raw(b);
         }
         let mut shift = (core::mem::size_of::<usize>() * 8) as i32;
         while shift > 0 {
             shift -= 4;
             let nibble = (caller_ra >> shift) & 0xF;
             let c = if nibble < 10 { b'0' + nibble as u8 } else { b'a' + (nibble - 10) as u8 };
-            unsafe { crate::console::uart_putc_raw(c); }
+            crate::console::uart_putc_raw(c);
         }
 
         // R11 (deadlock-layer unblinding, the seventh blind printer): the
@@ -521,15 +460,45 @@ impl RawSpinlock {
         // printed. One relaxed load, cold path, raw uart.
         let msg_lw = b" locked=0x";
         for &b in msg_lw {
-            unsafe { crate::console::uart_putc_raw(b); }
+            crate::console::uart_putc_raw(b);
         }
-        let lw = unsafe { (&*lock_addr).locked_word() };
+        let lw = crate::sync::spinlock::rawspin_locked_word(lock_addr);
         let mut shift_lw: i32 = 8;
         while shift_lw > 0 {
             shift_lw -= 4;
             let nibble = ((lw >> shift_lw) & 0xF) as u8;
             let c = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
-            unsafe { crate::console::uart_putc_raw(c); }
+            crate::console::uart_putc_raw(c);
+        }
+
+        // Reference trigger_single_cpu_backtrace discipline (RCU stall /
+        // hung task): the holder CPU is IN the lock word (owner = cpu+1,
+        // grq-source-fix encoding — every RawSpinlock carries it).  Give
+        // the holder an NMI so IT prints its own interrupted registers
+        // and frame chain; a maskable IPI cannot reach a holder spinning
+        // with IF=0, and scraping its stack from here only reads residue
+        // from earlier stack epochs.  Rate-limited once per 30 s: the
+        // spin watchdog re-fires this warn about once a second while a
+        // wedge lasts (662 reports in one OH boot), and the flood was
+        // what pushed the holder's own backtrace into the UART drop
+        // window.  Process-tree-lock wedge, round uisearch/round3:
+        // holder cpu2 unnamed while sys_wait4 / deferred_exit_pid /
+        // thread_group_join / kill_other_threads stacked 662 reports.
+        #[cfg(feature = "x86_64")]
+        {
+            static LAST_HOLDER_BT_JIF: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let now_j = crate::drivers::timer::get_jiffies();
+            let prev_j = LAST_HOLDER_BT_JIF.load(Ordering::Acquire);
+            if lw != 0
+                && (lw as usize) <= crate::config::MAX_CPUS
+                && now_j.wrapping_sub(prev_j) >= 30 * crate::config::KERNEL_HZ as u64
+                && LAST_HOLDER_BT_JIF
+                    .compare_exchange(prev_j, now_j, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(lw as usize - 1);
+            }
         }
 
         // Holder identity: owner = hart+1 (0 = free / mid-handoff).
@@ -550,21 +519,22 @@ impl RawSpinlock {
         {
             let msg4 = b" holder=";
             for &b in msg4 {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
-            // SAFETY: lock_addr is a valid RawSpinlock pointer (from lock()).
-            let holder = unsafe { (&*lock_addr).owner.load(Ordering::Relaxed) };
+            // lock_addr is a valid RawSpinlock pointer (from lock());
+            // the deref crosses the audited INV-SY-5 edge.
+            let holder = crate::sync::spinlock::rawspin_owner(lock_addr);
             let mut holder_cpu: Option<usize> = None;
             if holder == 0 {
                 let msg5 = b"switching";
                 for &b in msg5 {
-                    unsafe { crate::console::uart_putc_raw(b); }
+                    crate::console::uart_putc_raw(b);
                 }
             } else {
                 let h = holder - 1;
                 holder_cpu = Some(h);
                 if h < 10 {
-                    unsafe { crate::console::uart_putc_raw(b'0' + h as u8); }
+                    crate::console::uart_putc_raw(b'0' + h as u8);
                 }
                 // Holder CPU's current task: pid + comm (best-effort —
                 // an irqsave holder cannot migrate, so this is the task
@@ -573,36 +543,38 @@ impl RawSpinlock {
                 // what the CPU runs NOW and the pid names the victim).
                 // SAFETY: cpu_state(h).current is the scheduler's own
                 // published pointer; read-only access.
-                let cur = unsafe { crate::sched::sched::cpu_state(h).current };
+                let cur = crate::sched::sched::cpu_state(h).current;
                 if !cur.is_null() {
-                    // SAFETY: read-only access to a live Task.
-                    let pid = unsafe { (*cur).pid() };
+                    // Read-only access to a live Task: crosses the
+                    // audited INV-SCE-2 edge.
+                    let pid = crate::sched::edges::task_shared(cur).pid();
                     let msg_pid = b" task=";
                     for &b in msg_pid {
-                        unsafe { crate::console::uart_putc_raw(b); }
+                        crate::console::uart_putc_raw(b);
                     }
                     Self::putdec(pid as u64);
-                    // SAFETY: comm is a fixed [u8;16], no allocation.
-                    let comm = unsafe { (*cur).comm() };
-                    unsafe { crate::console::uart_putc_raw(b'('); }
+                    // comm is a fixed [u8;16], no allocation: crosses
+                    // the audited INV-SCE-2 edge.
+                    let comm = crate::sched::edges::task_shared(cur).comm();
+                    crate::console::uart_putc_raw(b'(');
                     let mut any = false;
                     for &b in comm.iter() {
                         if b == 0 {
                             break;
                         }
                         if (0x20..0x7f).contains(&b) {
-                            unsafe { crate::console::uart_putc_raw(b); }
+                            crate::console::uart_putc_raw(b);
                             any = true;
                         }
                     }
                     if !any {
-                        unsafe { crate::console::uart_putc_raw(b'?'); }
+                        crate::console::uart_putc_raw(b'?');
                     }
-                    unsafe { crate::console::uart_putc_raw(b')'); }
+                    crate::console::uart_putc_raw(b')');
                 }
             }
 
-        unsafe { crate::console::uart_putc_raw(b'\n'); }
+        crate::console::uart_putc_raw(b'\n');
 
         // Leak forensics (dfx-lock-owner): the LAST acquirer's pid,
         // call site and acquire age — these persist past a cleared
@@ -613,7 +585,7 @@ impl RawSpinlock {
         #[cfg(feature = "dfx-lock-owner")]
         {
             // SAFETY: lock_addr is a valid RawSpinlock pointer (from lock()).
-            let l = unsafe { &*lock_addr };
+            let l = crate::sync::edges::rawspin_ref(lock_addr);
             let apid = l.acq_pid.load(Ordering::Relaxed);
             let asite = l.acq_site.load(Ordering::Relaxed);
             let ajif = l.acq_jiffies.load(Ordering::Relaxed);
@@ -621,27 +593,27 @@ impl RawSpinlock {
             let now = crate::drivers::timer::get_jiffies();
             let msg = b"LOCK-ACQ: word=";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             Self::puthex(wv as u64);
             let msg = b" pid=";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             Self::putdec(apid as u64);
             let msg = b" site=0x";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             Self::puthex(asite as u64);
             let msg = b" age=";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             Self::putdec(now.wrapping_sub(ajif));
             let msg = b"j\n";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
         }
 
@@ -653,29 +625,62 @@ impl RawSpinlock {
         if let Some((base, sz)) = crate::mm::small_alloc::object_span(lock_addr as usize) {
             let msg = b"LOCK-OBJ: small kmalloc-";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             Self::putdec(sz as u64);
             let msg = b" base=0x";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             Self::puthex(base as u64);
             let msg = b" words=";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             for i in 0..6 {
                 // SAFETY: diagnostic read of the object's first words;
                 // the span was validated by object_span (inside a live
                 // slab page, in-bounds of the object's slot).
-                let w = unsafe { ((base + i * 8) as *const u64).read_unaligned() };
+                let w = crate::sync::edges::read_unaligned_u64(base + i * 8);
                 Self::puthex(w);
                 if i < 5 {
-                    unsafe { crate::console::uart_putc_raw(b','); }
+                    crate::console::uart_putc_raw(b',');
                 }
             }
-            unsafe { crate::console::uart_putc_raw(b'\n'); }
+            crate::console::uart_putc_raw(b'\n');
+        } else if let Some((base, sz, ci)) = crate::mm::slab::slab_region_span(lock_addr as usize) {
+            // heapaudit: the STATIC SLAB region (every <=4KiB Rust
+            // allocation) — previously invisible to both span probes
+            // (the "no live allocator span" scribble-hunt face).
+            let msg = b"LOCK-OBJ: slab c";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::putdec(ci as u64);
+            let msg = b"-";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::putdec(sz as u64);
+            let msg = b" base=0x";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::puthex(base as u64);
+            let msg = b" words=";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            for i in 0..6 {
+                // SAFETY: diagnostic read of the object's first words;
+                // the span was computed from the page header geometry.
+                let w = crate::sync::edges::read_unaligned_u64(base + i * 8);
+                Self::puthex(w);
+                if i < 5 {
+                    crate::console::uart_putc_raw(b',');
+                }
+            }
+            crate::console::uart_putc_raw(b'\n');
         } else if let Some((base, order, free)) =
             crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.buddy_block_span(lock_addr as usize)
         {
@@ -686,34 +691,34 @@ impl RawSpinlock {
             // object, printed as words=FREE.
             let msg = b"LOCK-OBJ: buddy order-";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             Self::putdec(order as u64);
             let msg = b" base=0x";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             Self::puthex(base as u64);
             let msg = b" free=";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             Self::putdec(free as u64);
             let msg = b" words=";
             for &b in msg {
-                unsafe { crate::console::uart_putc_raw(b); }
+                crate::console::uart_putc_raw(b);
             }
             for i in 0..6 {
                 // SAFETY: diagnostic read of the block's first words;
                 // buddy_block_span validated the address against the
                 // heap window and the block's base alignment.
-                let w = unsafe { ((base + i * 8) as *const u64).read_unaligned() };
+                let w = crate::sync::edges::read_unaligned_u64(base + i * 8);
                 Self::puthex(w);
                 if i < 5 {
-                    unsafe { crate::console::uart_putc_raw(b','); }
+                    crate::console::uart_putc_raw(b',');
                 }
             }
-            unsafe { crate::console::uart_putc_raw(b'\n'); }
+            crate::console::uart_putc_raw(b'\n');
         }
 
         // One REMOTE-BT per unique lock address per boot: the IPI
@@ -732,14 +737,15 @@ impl RawSpinlock {
                     .is_ok()
             {
                 if let Some(h) = holder_cpu {
-                    let _ = crate::arch::ipi::remote_backtrace(h, "deadlock-holder");
+                    // reference RCU-stall discipline: trigger_single_cpu_backtrace
+                    crate::debug::nmi_backtrace::trigger_single_cpu_backtrace(h);
                 }
             }
         }
         }
         #[cfg(not(feature = "dfx-lock-owner"))]
         {
-            unsafe { crate::console::uart_putc_raw(b'\n'); }
+            crate::console::uart_putc_raw(b'\n');
 
             // The heap-object span dump is cheap and holder-independent:
             // keep it on default builds too (the meltdown hunts run
@@ -747,35 +753,54 @@ impl RawSpinlock {
             if let Some((base, sz)) = crate::mm::small_alloc::object_span(lock_addr as usize) {
                 let msg = b"LOCK-OBJ: small kmalloc-";
                 for &b in msg {
-                    unsafe { crate::console::uart_putc_raw(b); }
+                    crate::console::uart_putc_raw(b);
                 }
                 Self::putdec(sz as u64);
                 let msg = b" base=0x";
                 for &b in msg {
-                    unsafe { crate::console::uart_putc_raw(b); }
+                    crate::console::uart_putc_raw(b);
                 }
                 Self::puthex(base as u64);
-                unsafe { crate::console::uart_putc_raw(b'\n'); }
-            } else if let Some((base, order, free)) =
-                crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.buddy_block_span(lock_addr as usize)
-            {
-                let msg = b"LOCK-OBJ: buddy order-";
-                for &b in msg {
-                    unsafe { crate::console::uart_putc_raw(b); }
-                }
-                Self::putdec(order as u64);
-                let msg = b" base=0x";
-                for &b in msg {
-                    unsafe { crate::console::uart_putc_raw(b); }
-                }
-                Self::puthex(base as u64);
-                let msg = b" free=";
-                for &b in msg {
-                    unsafe { crate::console::uart_putc_raw(b); }
-                }
-                Self::putdec(free as u64);
-                unsafe { crate::console::uart_putc_raw(b'\n'); }
+            crate::console::uart_putc_raw(b'\n');
+        } else if let Some((base, sz, ci)) = crate::mm::slab::slab_region_span(lock_addr as usize) {
+            // heapaudit: the STATIC SLAB region — previously invisible to
+            // both span probes (the "no live allocator span" face).
+            let msg = b"LOCK-OBJ: slab c";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
             }
+            Self::putdec(ci as u64);
+            let msg = b"-";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::putdec(sz as u64);
+            let msg = b" base=0x";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::puthex(base as u64);
+            crate::console::uart_putc_raw(b'\n');
+        } else if let Some((base, order, free)) =
+            crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.buddy_block_span(lock_addr as usize)
+        {
+            let msg = b"LOCK-OBJ: buddy order-";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::putdec(order as u64);
+            let msg = b" base=0x";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::puthex(base as u64);
+            let msg = b" free=";
+            for &b in msg {
+                crate::console::uart_putc_raw(b);
+            }
+            Self::putdec(free as u64);
+            crate::console::uart_putc_raw(b'\n');
+        }
         }
 
         // rux:watchdog (retired dfx=watchdog) (dfx-migrate: rux:taskdump kind=WATCHDOG):
@@ -783,8 +808,21 @@ impl RawSpinlock {
         // (silent-wedge diagnosis — CPUs idle + sleepers never woken).
         if crate::trace::EVENT_TASKDUMP.armed() {
             crate::trace::trace_taskdump(2, 0);
-            crate::dfx::taskdump::dump_all_tasks("deadlock-watchdog");
+            crate::debug::taskdump::dump_all_tasks("deadlock-watchdog");
         }
+
+        // debug-dlspin (D-31): the once-per-lock-address LAST-GASP
+        // BUNDLE — inline-symbolized call sites (the stock warn prints
+        // raw hex), the cross-CPU peek at the frozen holder (pid/comm/
+        // state/remote preempt + bounded symbolized kernel-stack scan —
+        // the only observer that sees an IF=0-frozen holder, whose own
+        // tick and the REMOTE-BT IPI servicing above are both dead),
+        // the all-CPU stack twin, pstore staging and the enable_debug_dlspin_panic
+        // escalation. Cold path (100M spin boundary), lock-free and
+        // allocation-free; the module's registry caps it at one bundle
+        // per wedged lock per boot.
+        #[cfg(feature = "debug-dlspin")]
+        crate::debug::dlspin::last_gasp(cpu as usize, lock_addr as usize, caller_ra);
     }
 
     /// Lockless hex print (deadlock diagnostics — putchar path only).
@@ -794,7 +832,7 @@ impl RawSpinlock {
             shift -= 4;
             let nibble = ((v >> shift) & 0xF) as u8;
             let c = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
-            unsafe { crate::console::putchar_no_lock(c); }
+            crate::console::putchar_no_lock(c);
         }
     }
 
@@ -812,22 +850,28 @@ impl RawSpinlock {
         }
         while i > 0 {
             i -= 1;
-            unsafe { crate::console::putchar_no_lock(buf[i]); }
+            crate::console::putchar_no_lock(buf[i]);
         }
     }
 
     #[inline]
     pub fn try_lock(&self) -> bool {
+        // INV-PCPU-1 (form 1): same shape as lock()'s winning attempt —
+        // the CPU number for held_word is read with preemption already
+        // disabled, so a tick cannot migrate the task between the read
+        // and the publishing CAS. On success the disable IS the RT-plan
+        // R1 bracket (no second add — unlock subs exactly once); on
+        // failure the count is restored.
+        crate::interrupt::preempt::preempt_disable();
         let ok = self
             .locked
             .compare_exchange(0, Self::held_word(), Ordering::Acquire, Ordering::Acquire)
             .is_ok();
         if ok {
-            self.record_owner(caller_return_address());
-            // RT-plan R1 completion: symmetric with lock()/unlock().
-            crate::interrupt::preempt::preempt_count_add(
-                crate::interrupt::preempt::PREEMPT_OFFSET,
-            );
+            self.record_owner(crate::sync::edges::caller_return_address());
+            // RT-plan R1 completion: held from the winning attempt above.
+        } else {
+            crate::interrupt::preempt::preempt_enable();
         }
         ok
     }
@@ -839,11 +883,36 @@ impl RawSpinlock {
         // the holder the word names. A double unlock, a foreign unlock,
         // or a corrupted word all land here instead of silently
         // corrupting someone else's section.
-        debug_assert!(
-            self.locked.load(Ordering::Relaxed) == Self::held_word(),
-            "spinlock released by non-holder: word={:#x}",
-            self.locked.load(Ordering::Relaxed)
-        );
+        // Releaser identity (2026-12-05, the cross-cpu release captures):
+        // the foreign unlock name must include WHO is unlocking — the
+        // unlock call site is the productive half of the bug report (the
+        // word names the holder's cpu; this names the mismatched unlock
+        // site, so the code review starts at the right function).
+        let rel_ra = crate::sync::edges::caller_return_address();
+        let word_now = self.locked.load(Ordering::Relaxed);
+        if word_now != Self::held_word() {
+            // word == some OTHER cpu's held mark on this release = the
+            // holder's cpu at ACQUIRE time differs from the releasing
+            // cpu: the holder MIGRATED between the cmpxchg and the
+            // store. Within lock_irqsave that should be impossible
+            // (IRQs off + PREEMPT_OFFSET held); a migration here names
+            // the bracket-leak producer (the same family as the idle
+            // PREEMPT-residue RCU stalls). word == 0 = a genuine
+            // double release or an unlock of an unheld lock.
+            let shape = if word_now == 0 {
+                "UNHELD-UNLOCK (double release)"
+            } else {
+                "HOLDER-MIGRATED (bracket leak — the preempt bracket did not hold through the section)"
+            };
+            panic!(
+                "spinlock released by non-holder: {} lock={:#x} word={:#x} cpu={} unlock_site={:#x}",
+                shape,
+                (&self.locked as *const _ as usize),
+                word_now,
+                crate::arch::cpu_id(),
+                rel_ra
+            );
+        }
         // RT-plan R1 completion: pair of the acquire-side bump (see lock).
         // Sub BEFORE the store: the glib-mutex ORDER FIX discipline (preempt
         // sub precedes the unlock store) — the grq-10ns capture convicted
@@ -886,7 +955,7 @@ impl RawSpinlock {
     }
 
     #[inline]
-    pub unsafe fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.clear_owner();
         self.locked.store(0, Ordering::Release);
     }
@@ -908,12 +977,10 @@ pub struct Spinlock<T: ?Sized> {
     data: UnsafeCell<T>,
 }
 
-// SAFETY: Spinlock<T> only allows &mut T access via the guard, which exists
-// only while the inner lock is held.  Send is required so the lock (and its
-// data) can be moved between threads; Sync is safe because the lock mediates
-// all access.
-unsafe impl<T: ?Sized + Send> Send for Spinlock<T> {}
-unsafe impl<T: ?Sized + Send> Sync for Spinlock<T> {}
+// Send/Sync commitments moved to the subsystem's one audited unsafe
+// file (crate::sync::edges, unsafe.rs) — mainline consolidation. The
+// SAFETY argument (guard-only &mut access; the lock mediates all
+// access) is recorded with the impls there.
 
 impl<T> Spinlock<T> {
     #[inline]
@@ -923,7 +990,7 @@ impl<T> Spinlock<T> {
 
     /// Preempt disable + lock.
     /// Guard drop: unlock + preempt enable.
-    /// track_caller: leakorigin's outermost-acquire shadow records the
+    /// track_caller: (historical) the acquire-site shadow recorded the
     /// LOCK CALLER's site (preempt-hunt), not this helper's line.
     ///
     /// Reference discipline (sync-realign, 2026-11): a spinlock NEVER
@@ -1021,29 +1088,31 @@ impl<T> Spinlock<T> {
 
     /// Get a shared reference to the inner data without locking.
     ///
-    /// # Safety
+    /// # Contract (was # Safety)
     /// Caller must ensure no concurrent mutable access (e.g., data is
-    /// write-once during boot and only read thereafter).
+    /// write-once during boot and only read thereafter); the deref
+    /// crosses the audited INV-SY-4 cell edge.
     #[inline]
-    pub unsafe fn get_ref(&self) -> &T {
-        &*self.data.get()
+    pub fn get_ref(&self) -> &T {
+        crate::sync::edges::cell_ref(&self.data)
     }
 
     /// Get a mutable reference to the inner data without locking.
     ///
-    /// # Safety
-    /// Caller must ensure exclusive access (e.g., no concurrent readers or writers).
+    /// # Contract (was # Safety)
+    /// Caller must ensure exclusive access (e.g., no concurrent readers
+    /// or writers); crosses the audited INV-SY-4 cell edge.
     #[inline]
-    pub unsafe fn get_mut_unchecked(&self) -> &mut T {
-        &mut *self.data.get()
+    pub fn get_mut_unchecked(&self) -> &mut T {
+        crate::sync::edges::cell_mut(&self.data)
     }
 
     /// Consume the lock and return the inner data.
     ///
-    /// # Safety
+    /// # Contract (was # Safety)
     /// Caller must ensure no other thread holds a reference to the lock or data.
     #[inline]
-    pub unsafe fn into_inner(self) -> T { self.data.into_inner() }
+    pub fn into_inner(self) -> T { self.data.into_inner() }
 }
 
 // ==================== SpinlockGuard (plain) ====================
@@ -1052,16 +1121,13 @@ pub struct SpinlockGuard<'a, T: ?Sized> {
     lock: &'a Spinlock<T>,
 }
 
-// SAFETY: SpinlockGuard exists only while the lock is held, so the guarded
-// data cannot be accessed concurrently from another thread.
-unsafe impl<T: ?Sized + Send> Send for SpinlockGuard<'_, T> {}
 
 impl<T: ?Sized> Deref for SpinlockGuard<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &Self::Target {
         // SAFETY: Guard holds the lock — no concurrent &mut access possible.
-        unsafe { &*self.lock.data.get() }
+        crate::sync::edges::cell_ref(&self.lock.data)
     }
 }
 
@@ -1069,7 +1135,7 @@ impl<T: ?Sized> DerefMut for SpinlockGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: Guard holds the lock exclusively — no other access possible.
-        unsafe { &mut *self.lock.data.get() }
+        crate::sync::edges::cell_mut(&self.lock.data)
     }
 }
 
@@ -1099,16 +1165,19 @@ pub struct SpinlockIrqGuard<'a, T: ?Sized> {
     flags: bool,
 }
 
-// SAFETY: SpinlockIrqGuard exists only while the lock is held, so the
-// guarded data cannot be accessed concurrently.
-unsafe impl<T: ?Sized + Send> Send for SpinlockIrqGuard<'_, T> {}
+// D-11 typed-lock-key (round-5): a live irqsave guard proves the holder
+// owns this lock's critical section — OnceSlot::get_mut_locked accepts
+// it as the exclusivity witness (the audited assertion lives at the
+// slot site, which names THIS lock as the mutation governor).
+impl<T: ?Sized> crate::safety::slot::ExclusivityProof for SpinlockIrqGuard<'_, T> {}
+
 
 impl<T: ?Sized> Deref for SpinlockIrqGuard<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &Self::Target {
         // SAFETY: Guard holds the lock — no concurrent &mut access possible.
-        unsafe { &*self.lock.data.get() }
+        crate::sync::edges::cell_ref(&self.lock.data)
     }
 }
 
@@ -1116,7 +1185,7 @@ impl<T: ?Sized> DerefMut for SpinlockIrqGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: Guard holds the lock exclusively — no other access possible.
-        unsafe { &mut *self.lock.data.get() }
+        crate::sync::edges::cell_mut(&self.lock.data)
     }
 }
 
@@ -1166,16 +1235,13 @@ pub struct SpinlockBhGuard<'a, T: ?Sized> {
     lock: &'a Spinlock<T>,
 }
 
-// SAFETY: SpinlockBhGuard exists only while the lock is held, so the
-// guarded data cannot be accessed concurrently.
-unsafe impl<T: ?Sized + Send> Send for SpinlockBhGuard<'_, T> {}
 
 impl<T: ?Sized> Deref for SpinlockBhGuard<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &Self::Target {
         // SAFETY: Guard holds the lock — no concurrent &mut access possible.
-        unsafe { &*self.lock.data.get() }
+        crate::sync::edges::cell_ref(&self.lock.data)
     }
 }
 
@@ -1183,7 +1249,7 @@ impl<T: ?Sized> DerefMut for SpinlockBhGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: Guard holds the lock exclusively — no other access possible.
-        unsafe { &mut *self.lock.data.get() }
+        crate::sync::edges::cell_mut(&self.lock.data)
     }
 }
 
@@ -1208,7 +1274,7 @@ fn preempt_disable() {
 
 /// As `preempt_disable`, booking the CALLER-of-the-lock's location (the
 /// #[track_caller] lock helpers forward their own caller down so the
-/// leakorigin shadow names the real acquire site).
+/// acquire-site shadow named the real acquire site).
 #[inline]
 fn preempt_disable_at(loc: &'static core::panic::Location<'static>) {
     crate::interrupt::preempt::preempt_count_add_at(
@@ -1267,3 +1333,23 @@ pub fn raw_spin_unlock(l: &RawSpinlock) { l.unlock(); }
 pub fn raw_spin_is_locked(l: &RawSpinlock) -> bool { l.is_locked() }
 #[inline(always)]
 pub fn raw_spin_trylock(l: &mut RawSpinlock) -> bool { l.try_lock() }
+
+// Repatriated from the audited sync edges file (unsafe-home2): fully safe
+// diagnostic/read helpers (INV-SY-5 wedged-lock reads, the printable
+// user-string snapshot, INV-SY-7's lock-held cb-list rewire). Bodies
+// verbatim; they keep calling the floor's audited rawspin_ref /
+// read_bytes_via_task edges unchanged.
+
+/// The lock WORD value of a wedged lock (INV-SY-5, the R11 unblinding).
+#[inline]
+pub fn rawspin_locked_word(lock_addr: *const crate::sync::spinlock::RawSpinlock) -> u32 {
+    rawspin_ref(lock_addr).locked_word()
+}
+
+
+/// The owner stamp of a wedged lock (INV-SY-5, the holder hunt).
+#[cfg(feature = "dfx-lock-owner")]
+#[inline]
+pub fn rawspin_owner(lock_addr: *const crate::sync::spinlock::RawSpinlock) -> usize {
+    rawspin_ref(lock_addr).owner.load(core::sync::atomic::Ordering::Relaxed)
+}

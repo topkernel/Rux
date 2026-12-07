@@ -49,34 +49,13 @@ fn test_signal_constants() {
     // Signal definitions
     const SIGHUP: i32 = 1;
     const SIGINT: i32 = 2;
-    const SIGQUIT: i32 = 3;
-    const SIGILL: i32 = 4;
-    const SIGTRAP: i32 = 5;
-    const SIGABRT: i32 = 6;
-    const SIGBUS: i32 = 7;
-    const SIGFPE: i32 = 8;
     const SIGKILL: i32 = 9;
-    const SIGUSR1: i32 = 10;
     const SIGSEGV: i32 = 11;
-    const SIGUSR2: i32 = 12;
     const SIGPIPE: i32 = 13;
-    const SIGALRM: i32 = 14;
     const SIGTERM: i32 = 15;
     const SIGCHLD: i32 = 17;
     const SIGCONT: i32 = 18;
     const SIGSTOP: i32 = 19;
-    const SIGTSTP: i32 = 20;
-    const SIGTTIN: i32 = 21;
-    const SIGTTOU: i32 = 22;
-    const SIGURG: i32 = 23;
-    const SIGXCPU: i32 = 24;
-    const SIGXFSZ: i32 = 25;
-    const SIGVTALRM: i32 = 26;
-    const SIGPROF: i32 = 27;
-    const SIGWINCH: i32 = 28;
-    const SIGIO: i32 = 29;
-    const SIGPWR: i32 = 30;
-    const SIGSYS: i32 = 31;
 
     if SIGHUP == 1 && SIGINT == 2 && SIGKILL == 9 && SIGTERM == 15 && SIGSTOP == 19 {
         test_pass("signal numbers");

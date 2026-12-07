@@ -107,24 +107,8 @@ fn test_sys_clone() {
     const CLONE_FS: u64 = 0x00000200;
     const CLONE_FILES: u64 = 0x00000400;
     const CLONE_SIGHAND: u64 = 0x00000800;
-    const CLONE_PTRACE: u64 = 0x00002000;
     const CLONE_VFORK: u64 = 0x00004000;
-    const CLONE_PARENT: u64 = 0x00008000;
     const CLONE_THREAD: u64 = 0x00010000;
-    const CLONE_NEWNS: u64 = 0x00020000;
-    const CLONE_SYSVSEM: u64 = 0x00040000;
-    const CLONE_SETTLS: u64 = 0x00080000;
-    const CLONE_PARENT_SETTID: u64 = 0x00100000;
-    const CLONE_CHILD_CLEARTID: u64 = 0x00200000;
-    const CLONE_DETACHED: u64 = 0x00400000;
-    const CLONE_UNTRACED: u64 = 0x00800000;
-    const CLONE_CHILD_SETTID: u64 = 0x01000000;
-    const CLONE_NEWUTS: u64 = 0x04000000;
-    const CLONE_NEWIPC: u64 = 0x08000000;
-    const CLONE_NEWUSER: u64 = 0x10000000;
-    const CLONE_NEWPID: u64 = 0x20000000;
-    const CLONE_NEWNET: u64 = 0x40000000;
-    const CLONE_IO: u64 = 0x80000000;
 
     if CLONE_VM == 0x100 && CLONE_FS == 0x200 && CLONE_FILES == 0x400 {
         test_pass("sys_clone flags defined");
@@ -485,39 +469,39 @@ pub fn test_seccomp_nnp() {
         }
     };
     // SAFETY: cur is a live task pointer; the test context starts with
-    // NNP clear (prctl 39 is set-only, so a previous group cannot have
+    // NNP clear (prctl 38 is set-only, so a previous group cannot have
     // left it set — but pin the observed state for the rows below).
     let saved_nnp = unsafe { (*cur).no_new_privs() };
     if !saved_nnp {
-        let r = sys_prctl([40, 0, 0, 0, 0, 0]);
+        let r = sys_prctl([39, 0, 0, 0, 0, 0]);
         test_assert_eq!(r, 0, "PR_GET_NO_NEW_PRIVS default is 0");
     }
 
     // --- EINVAL shapes (reference: kernel/sys.c, pinned by LTP prctl02):
     // the attribute is ONE-WAY (arg2 must be exactly 1; no clear exists)
     // and every extra arg must be 0 for both SET and GET. ---
-    let r = sys_prctl([39, 0, 0, 0, 0, 0]);
+    let r = sys_prctl([38, 0, 0, 0, 0, 0]);
     test_assert_eq!(r, -(errno::EINVAL as i64), "PR_SET_NNP arg2=0 (clear) -> EINVAL");
-    let r = sys_prctl([39, 2, 0, 0, 0, 0]);
+    let r = sys_prctl([38, 2, 0, 0, 0, 0]);
     test_assert_eq!(r, -(errno::EINVAL as i64), "PR_SET_NNP arg2=2 -> EINVAL");
-    let r = sys_prctl([39, 1, 1, 0, 0, 0]);
+    let r = sys_prctl([38, 1, 1, 0, 0, 0]);
     test_assert_eq!(r, -(errno::EINVAL as i64), "PR_SET_NNP arg3!=0 -> EINVAL");
-    let r = sys_prctl([39, 1, 0, 1, 0, 0]);
+    let r = sys_prctl([38, 1, 0, 1, 0, 0]);
     test_assert_eq!(r, -(errno::EINVAL as i64), "PR_SET_NNP arg4!=0 -> EINVAL");
-    let r = sys_prctl([39, 1, 0, 0, 1, 0]);
+    let r = sys_prctl([38, 1, 0, 0, 1, 0]);
     test_assert_eq!(r, -(errno::EINVAL as i64), "PR_SET_NNP arg5!=0 -> EINVAL");
-    let r = sys_prctl([40, 1, 0, 0, 0, 0]);
+    let r = sys_prctl([39, 1, 0, 0, 0, 0]);
     test_assert_eq!(r, -(errno::EINVAL as i64), "PR_GET_NNP arg2!=0 -> EINVAL");
 
     // --- set + sticky: once set, GET reports 1 and stays 1 ---
     if !saved_nnp {
-        let r = sys_prctl([39, 1, 0, 0, 0, 0]);
+        let r = sys_prctl([38, 1, 0, 0, 0, 0]);
         test_assert_eq!(r, 0, "PR_SET_NNP(1) succeeds");
-        let r = sys_prctl([40, 0, 0, 0, 0, 0]);
-        test_assert_eq!(r, 1, "PR_GET_NNP returns 1 after set");
         let r = sys_prctl([39, 0, 0, 0, 0, 0]);
+        test_assert_eq!(r, 1, "PR_GET_NNP returns 1 after set");
+        let r = sys_prctl([38, 0, 0, 0, 0, 0]);
         test_assert_eq!(r, -(errno::EINVAL as i64), "NNP is one-way: prctl clear is EINVAL");
-        let r = sys_prctl([40, 0, 0, 0, 0, 0]);
+        let r = sys_prctl([39, 0, 0, 0, 0, 0]);
         test_assert_eq!(r, 1, "PR_GET_NNP still 1 (sticky)");
     }
 

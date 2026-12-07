@@ -65,6 +65,7 @@
 //! (VFS_MUTATION_LOCK -> EXT4_BIG_LOCK is the sanctioned order), and
 //! everything it protects is above the state spinlock. It must never
 //! be taken while holding any spinlock.
+#![forbid(unsafe_code)]
 
 use crate::process::wait::WaitQueueHead;
 use crate::sync::spinlock::Spinlock;
@@ -81,7 +82,7 @@ fn locked_owner_alive_wait(owner: &u32) -> bool {
     if t.is_null() {
         return false;
     }
-    let alive = unsafe { !(*t).state().is_dead() };
+    let alive = !crate::sched::edges::task_shared(t).state().is_dead();
     crate::process::task::Task::task_put(t);
     alive
 }
@@ -316,9 +317,9 @@ impl SleepMutex {
             // tripwire separately watches a dead-owner leak.
             return OptimisticProbe::Stop;
         }
-        let on_cpu = unsafe {
-            (*t).ti_on_cpu.load(core::sync::atomic::Ordering::Acquire)
-        };
+        let on_cpu = crate::sched::edges::task_shared(t)
+            .ti_on_cpu
+            .load(core::sync::atomic::Ordering::Acquire);
         crate::process::task::Task::task_put(t);
         if on_cpu {
             OptimisticProbe::Spin
@@ -395,7 +396,7 @@ impl SleepMutex {
     fn lock_inner(&'static self, killable: bool) -> Option<SleepMutexGuard> {
         let pid = crate::process::current_pid();
         if self.fsw_notes {
-            crate::dfx::fsw::note_biglock();
+            crate::debug::fsw::note_biglock();
         }
 
         // Adaptive optimistic spin (reference mutex discipline): the
@@ -448,7 +449,7 @@ impl SleepMutex {
         let can_sleep = crate::sched::current().is_some()
             && crate::interrupt::preempt::preempt_count() == 0;
         if self.fsw_notes {
-            crate::dfx::fsw::note_biglock_contend();
+            crate::debug::fsw::note_biglock_contend();
         }
         let cur = match crate::sched::current() {
             Some(t) if can_sleep => t,
@@ -463,12 +464,6 @@ impl SleepMutex {
                 }
             }
         };
-
-        // R83b: baseline header snapshot for the waiter self-watch below.
-        let mut wait_snap = crate::dfx::r83hunt::WatchSnap {
-            ksp: 0, user_sp: 0, preempt: 0, pick: 0, claim: 0, flags: 0,
-        };
-        let mut wait_snap_set = false;
 
         // R84 waiter bookkeeping:
         //  counted      <=> st.waiters already includes us (we are on the
@@ -543,27 +538,6 @@ impl SleepMutex {
                     self.rt_leave(&mut pi_q);
                 }
                 return Some(g);
-            }
-            // R83b (R74 producer hunt): every capture so far had the
-            // victim parked in THIS wait when its ti_kernel_sp turned to
-            // foreign data. ti_kernel_sp/ti_user_sp have NO legal writer
-            // while a task sleeps here (their only writers are the task's
-            // own trap exit / exec paths), so any change between two
-            // iterations of this loop is the scribbler — reported from
-            // inside the exposure window itself.
-            {
-                let now_snap = crate::dfx::r83hunt::watch_snap(cur as *mut _);
-                if !wait_snap_set {
-                    wait_snap = now_snap;
-                    wait_snap_set = true;
-                } else if now_snap.ksp != wait_snap.ksp || now_snap.user_sp != wait_snap.user_sp {
-                    crate::dfx::r83hunt::waitwatch_report(
-                        cur as *mut _,
-                        &wait_snap,
-                        &now_snap,
-                    );
-                    wait_snap = now_snap;
-                }
             }
             // Register on the wait queue BEFORE re-checking the state
             // (R7-B6b discipline): any release() that pairs with this
@@ -837,10 +811,10 @@ impl SleepMutex {
             };
             if rtq > 0 {
                 if let Some(wtask) = self.wait.wake_up_one_hiprio() {
-                    let wpid = unsafe {
-                        (*(wtask as *mut crate::process::task::Task)).pid()
-                            as u32
-                    };
+                    let wpid = crate::sched::edges::task_shared(
+                        wtask as *mut crate::process::task::Task,
+                    )
+                    .pid() as u32;
                     crate::sync::futex_pi::rt_release_handoff(
                         self as *const _ as usize,
                         wpid,
@@ -919,10 +893,10 @@ impl SleepMutex {
                 };
                 if rtq > 0 {
                     if let Some(wtask) = self.wait.wake_up_one_hiprio() {
-                        let wpid = unsafe {
-                            (*(wtask as *mut crate::process::task::Task))
-                                .pid() as u32
-                        };
+                        let wpid = crate::sched::edges::task_shared(
+                            wtask as *mut crate::process::task::Task,
+                        )
+                        .pid() as u32;
                         crate::sync::futex_pi::rt_release_handoff(
                             self as *const _ as usize,
                             wpid,
@@ -972,7 +946,7 @@ impl SleepMutex {
     /// D-parked). Try-locks only (taskdump context may be the watchdog);
     /// busy locks print as '?' fields, never block.
     pub fn dfx_census_line(&'static self) {
-        use crate::dfx::taskdump::{taskdump_dec, taskdump_raw_line};
+        use crate::debug::taskdump::{taskdump_dec, taskdump_raw_line};
         let (locked, owner, depth, waiters, epoch) = match self.state.try_lock() {
             Some(st) => (st.locked, st.owner, st.depth, st.waiters, st.handoff_epoch),
             None => (false, u32::MAX, 0, u32::MAX, u64::MAX),

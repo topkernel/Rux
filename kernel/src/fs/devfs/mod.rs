@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -9,6 +10,10 @@
 //! - Manages device nodes
 //! - Supports character devices and block devices
 
+// (INV-DEVFS-SHARED-1: the coherent shared-backing family — the
+// shared workspace grows/mutates only under the entry's shared lock;
+// the fault/read/write rows pin the page span through the backing
+// table before touching it.)
 pub mod registry;
 
 use alloc::string::String;
@@ -272,14 +277,37 @@ fn nulldev_write(file: &crate::fs::file::File, buf: &[u8]) -> isize {
 /// Explicit poll op (review 5.2 low: relied on the generic "no handler =
 /// ready" fallback, which a future default change would silently break).
 fn nulldev_poll(_file: &crate::fs::file::File, _events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM
 }
 
-pub(crate) static NULLDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::builder()
+pub static NULLDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::builder()
     .read(nulldev_read)
     .write(nulldev_write)
     .poll(nulldev_poll)
+    .build();
+
+/// Stub devices that exist only so the image's boot path finds the node
+/// (/dev/bbox, /dev/tun, /dev/fuse, /dev/xpm, /dev/dec,
+/// /dev/sched_rtg_ctrl): a read returns EOF and a write is swallowed, like
+/// /dev/null, but the node reports NO readiness. /dev/null may be always
+/// readable because nothing ever waits on it for data; the stubs' users
+/// do: hiview's event server polls /dev/bbox for kernel fault events
+/// (base/hiviewdfx/hiview event_server.cpp, BBoxDevice) and reads only
+/// what poll reports. With the /dev/null mask every epoll_wait reported
+/// the node readable, the read returned EOF, hiview logged "the data
+/// length=0 is invalid" and polled again: 160k rounds a second, a CPU
+/// burned for the whole boot and the hilog buffer flushed by the warnings.
+/// The reference driver (hievent_poll) reports POLLIN only while its ring
+/// holds an event and never POLLOUT; an empty ring reports 0.
+fn stubdev_poll(_file: &crate::fs::file::File, _events: u16) -> u16 {
+    0
+}
+
+pub static STUBDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::builder()
+    .read(nulldev_read)
+    .write(nulldev_write)
+    .poll(stubdev_poll)
     .build();
 
 // ============================================================================
@@ -294,63 +322,111 @@ pub(crate) static NULLDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileO
 /// discipline, termios settings shared with the pty layer); write does
 /// OPOST/ONLCR translation then hits the UART atomically per chunk.
 pub(crate) fn condev_read(file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
+    use crate::errno::constants::{EAGAIN, EINTR};
     let nonblock = (file.flags().bits() & crate::fs::file::FileFlags::O_NONBLOCK) != 0;
-    // Feed the tty queue from the UART RX ring first (see
-    // console::uart_rx_bridge_to_tty): the IRQ only fills the ring that
-    // exec-provided stdin drains.
-    crate::console::uart_rx_bridge_to_tty();
-    crate::fs::tty::console().read_input(buf, nonblock)
+    // Hand the UART RX ring to the line discipline, then take what it
+    // committed (see console::uart_rx_bridge_to_tty): the RX IRQ only
+    // fills the ring that exec-provided stdin drains, and it wakes the
+    // console tty's readers (console::wake_console_tty_readers) — the
+    // reference's tty_flip_buffer_push → n_tty_receive_buf → wake_up
+    // chain, with the receive half deferred into this reader's context.
+    // A blocking read therefore loops: bridge → nonblocking read → wait
+    // for RX (ring bytes) or for input another reader bridged.
+    loop {
+        crate::console::uart_rx_bridge_to_tty();
+        let r = crate::fs::tty::console().read_input(buf, true);
+        if r != -(EAGAIN as isize) || nonblock {
+            return r;
+        }
+        let ret = crate::wait_event_interruptible!(
+            &crate::fs::tty::console().read_waitq,
+            crate::console::uart_has_data()
+                || crate::fs::tty::console().input_poll_ready()
+        );
+        if ret != 0 {
+            return -(EINTR as isize);
+        }
+    }
 }
 
 pub(crate) fn condev_write(_file: &crate::fs::file::File, buf: &[u8]) -> isize {
     let onlcr = crate::fs::tty::console().output_translates_nl();
     // Translate \n -> \r\n (OPOST|ONLCR) in 256-byte chunks so a single
-    // console write stays atomic per chunk (R20-4 discipline).
+    // console write stays atomic per chunk (R20-4 discipline). TX goes
+    // through the LOSSLESS user variant (uart_write_user): on a stalled
+    // chardev we return a POSIX partial write — the count of user bytes
+    // fully emitted — so the libc retries. The old path routed through
+    // the printk drop contract while reporting full success, silently
+    // losing bulk user output under printk churn (TASK 87.7#2: hiperf
+    // report/script echoes vanished mid-boot).
     let mut chunk = [0u8; 256];
-    let mut chunk_len = 0usize;
-    let mut flush = |chunk: &mut [u8], len: &mut usize| -> isize {
-        if *len == 0 {
-            return 0;
-        }
-        // SAFETY-free slice call; uart_write only reads the slice.
-        let n = unsafe {
-            crate::fs::char_dev::uart_write(chunk.as_ptr(), *len)
-        };
-        *len = 0;
-        n
-    };
+    // Translated length per buffered user byte (1, or 2 for \n).
+    let mut user_lens = [0usize; 256];
+    let mut chunk_len = 0usize;   // translated bytes pending in chunk
+    let mut chunk_user = 0usize;  // user bytes pending in chunk
+    let mut total = 0usize;       // user bytes fully emitted
+    let mut stalled = false;
+
+    // Emit the pending chunk; on success returns true. On a partial
+    // emit (persistent chardev stall) counts the whole user bytes that
+    // made it and returns false.
+    macro_rules! flush_chunk {
+        () => {{
+            if chunk_len == 0 {
+                true
+            } else {
+                let n = crate::fs::char_dev::uart_write_user(&chunk[..chunk_len]);
+                if n < 0 {
+                    return n;
+                }
+                let mut emitted = n as usize;
+                let mut done = 0usize;
+                for i in 0..chunk_user {
+                    if emitted >= user_lens[i] {
+                        emitted -= user_lens[i];
+                        done += 1;
+                    } else {
+                        break;
+                    }
+                }
+                total += done;
+                let was_user = chunk_user;
+                chunk_len = 0;
+                chunk_user = 0;
+                done == was_user
+            }
+        }};
+    }
+
     for &b in buf {
-        if onlcr && b == b'\n' {
-            if chunk_len + 2 > chunk.len() {
-                let n = flush(&mut chunk, &mut chunk_len);
-                if n < 0 {
-                    return n;
-                }
-            }
-            chunk[chunk_len] = b'\r';
-            chunk[chunk_len + 1] = b'\n';
-            chunk_len += 2;
+        let add: &[u8] = if onlcr && b == b'\n' {
+            b"\r\n"
         } else {
-            if chunk_len + 1 > chunk.len() {
-                let n = flush(&mut chunk, &mut chunk_len);
-                if n < 0 {
-                    return n;
-                }
+            core::slice::from_ref(&b)
+        };
+        if chunk_len + add.len() > chunk.len() {
+            let full = flush_chunk!();
+            if !full {
+                stalled = true;
+                break;
             }
-            chunk[chunk_len] = b;
-            chunk_len += 1;
         }
+        chunk[chunk_len..chunk_len + add.len()].copy_from_slice(add);
+        user_lens[chunk_user] = add.len();
+        chunk_user += 1;
+        chunk_len += add.len();
     }
-    let n = flush(&mut chunk, &mut chunk_len);
-    if n < 0 {
-        return n;
+    if !stalled {
+        let _ = flush_chunk!();
     }
-    buf.len() as isize
+    total as isize
 }
 
 pub(crate) fn condev_poll(_file: &crate::fs::file::File, events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     let mut ready = 0u16;
+    // RX bytes still in the UART ring are input too (see condev_read).
+    crate::console::uart_rx_bridge_to_tty();
     if events & POLLIN != 0 && crate::fs::tty::console().input_poll_ready() {
         ready |= POLLIN | POLLRDNORM;
     }
@@ -378,11 +454,11 @@ fn zerodev_write(file: &crate::fs::file::File, buf: &[u8]) -> isize {
 }
 
 fn zerodev_poll(_file: &crate::fs::file::File, _events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM
 }
 
-pub(crate) static ZERODEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::builder()
+pub static ZERODEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::builder()
     .read(zerodev_read)
     .write(zerodev_write)
     .poll(zerodev_poll)
@@ -427,7 +503,7 @@ fn randdev_read(_file: &crate::fs::file::File, buf: &mut [u8]) -> isize {
 }
 
 fn randdev_poll(_file: &crate::fs::file::File, _events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM
 }
 
@@ -453,9 +529,6 @@ pub(crate) static RANDDEV_OPS: crate::fs::file::FileOps = crate::fs::file::FileO
 
 /// virtio-blk major on this platform (matches sysfs /sys/class/block/vda).
 pub const VIRTIO_BLK_MAJOR: u32 = 254;
-
-/// virtio-blk root disk name.
-const ROOT_DISK_NAME: &str = "vda";
 
 /// Is a virtio-blk GenDisk present (MMIO or PCI)?
 fn root_disk_present() -> bool {
@@ -816,10 +889,11 @@ pub fn init() {
     // causality the same way the sc134 empty-DSO test did for the
     // enhance-lib: if children park identically with the nodes
     // present, XPM is exonerated; if they proceed, the driver needs a
-    // real implementation.
+    // real implementation. Read EOF / write swallowed, never ready (see
+    // STUBDEV_OPS).
     for (name, minor) in [("xpm", 240u32), ("dec", 241u32)] {
         let dev = crate::fs::dev_t::DevNo::new(crate::fs::dev_t::MISC_MAJOR, minor);
-        let _ = registry::register_char_device(dev, &NULLDEV_OPS);
+        let _ = registry::register_char_device(dev, &STUBDEV_OPS);
         let entry = Arc::new(DevfsEntry::new_char_device_with_mode(
             name,
             dev,
@@ -838,9 +912,10 @@ pub fn init() {
     // the reference). On the reference all four exist (ueventd creates
     // them from the drivers' uevents; init's chmod/chown succeeds),
     // ours was ENOENT — an ours-only error-row family. Null-semantics
-    // stubs (write swallowed, read EOF): the full semantics need the
-    // drivers, and no boot-path component on this image reads real
-    // data from them (the syscall errno census would show the opens).
+    // stubs (write swallowed, read EOF, never poll-ready; see
+    // STUBDEV_OPS): the full semantics need the drivers. hiview's event
+    // server does poll /dev/bbox for data (it reads only what poll
+    // reports), so "never ready" is what keeps it parked.
     for (name, minor) in [
         ("fuse", 229u32),
         ("tun", 200u32),
@@ -848,7 +923,7 @@ pub fn init() {
         ("sched_rtg_ctrl", 243u32),
     ] {
         let dev = crate::fs::dev_t::DevNo::new(crate::fs::dev_t::MISC_MAJOR, minor);
-        let _ = registry::register_char_device(dev, &NULLDEV_OPS);
+        let _ = registry::register_char_device(dev, &STUBDEV_OPS);
         let entry = Arc::new(DevfsEntry::new_char_device_with_mode(
             name,
             dev,
@@ -1248,9 +1323,8 @@ use crate::errno;
 /// Devfs lookup: given a parent directory inode and a child name, return child's ino.
 /// We use a simple hash of the name as the inode number since devfs has no real inodes.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn devfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
-    let entry_ptr = dir.private_data.ok_or(errno::Errno::NotADirectory)?;
-    let entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
+    let entry = crate::fs::edges::privdata_ref::<DevfsEntry>(dir).ok_or(errno::Errno::NotADirectory)?;
 
     if !entry.is_dir() {
         return Err(errno::Errno::NotADirectory);
@@ -1270,9 +1344,8 @@ unsafe fn devfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
 
 /// Devfs iget: instantiate a VFS Inode from (parent_inode, name, child_ino).
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn devfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
-    let entry_ptr = parent.private_data.ok_or(errno::Errno::NotADirectory.as_neg_i32())?;
-    let parent_entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<alloc::sync::Arc<Inode>, errno::Errno> {
+    let parent_entry = crate::fs::edges::privdata_ref::<DevfsEntry>(parent).ok_or(errno::Errno::NotADirectory.as_neg_i32())?;
 
     let name_str = core::str::from_utf8(name)
         .map_err(|_| errno::Errno::InvalidArgument.as_neg_i32())?;
@@ -1328,12 +1401,11 @@ unsafe fn devfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<alloc::sy
 
 /// Devfs getattr: fill stat for a devfs entry.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn devfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
-    let entry_ptr = match inode.private_data {
-        Some(ptr) => ptr,
-        None => return errno::Errno::NoSuchFileOrDirectory.as_neg_i32(),
-    };
-    let entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
+    let entry = match crate::fs::edges::privdata_ref::<DevfsEntry>(inode) {
+            Some(v) => v,
+            None => return errno::Errno::NoSuchFileOrDirectory.as_neg_i32(),
+        };
 
     stat.st_dev = 0;
     stat.st_ino = inode.ino;
@@ -1402,12 +1474,11 @@ pub static LOOP_FILE_OPS: crate::fs::file::FileOps = crate::fs::file::FileOps::b
     .build();
 
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn devfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
-    let entry_ptr = match inode.private_data {
-        Some(ptr) => ptr,
-        None => return 0,
-    };
-    let entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
+    let entry = match crate::fs::edges::privdata_ref::<DevfsEntry>(inode) {
+            Some(v) => v,
+            None => return 0,
+        };
 
     if crate::drivers::loop_dev::is_loop_devno(entry.devno) {
         // Stash the loop devno for the ioctl dispatcher (evdev pattern).
@@ -1429,25 +1500,6 @@ unsafe fn devfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
     }
     if entry.devno.major == crate::fs::pty::PTY_SLAVE_MAJOR {
         return crate::fs::pty::slave_open(file, entry.devno.minor);
-    }
-    // DRM node open trace (OH bring-up): the composer's first move is
-    // open("/dev/dri/card0"), the gralloc's is open("/dev/dri/renderD128")
-    // — neither produces hilog output, so this is the only on-serial
-    // visibility into their startup.
-    // 110th: rides the ohhunt gate with the drm census (~13 lines per
-    // perf boot).
-    if (entry.devno == crate::drivers::drm::DEV_DRM_CARD0
-        || entry.devno == crate::drivers::drm::DEV_DRM_RENDER)
-        && crate::dfx::switches::oh_hunt_prints_on()
-    {
-        static DRM_OPENS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        let n = DRM_OPENS.fetch_add(1, Ordering::Relaxed);
-        crate::pr_warn!(
-            "drm: open {} (#{}) by pid {}",
-            entry.name,
-            n + 1,
-            crate::process::current_pid()
-        );
     }
     // evdev nodes: stash the DevNo in file.private_data — evdev's
     // read/poll dispatch on it (the hook the comments promised but no
@@ -1480,10 +1532,9 @@ unsafe fn devfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
 
 /// DevFS get_file_ops: return device-specific ops for char devices, DIR_FILE_OPS for directories
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn devfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
+fn devfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
     if inode.mode.is_char_device() || inode.mode.is_block_device() {
-        let entry_ptr = inode.private_data?;
-        let entry = &*(entry_ptr as *const DevfsEntry);
+        let entry = crate::fs::edges::privdata_ref::<DevfsEntry>(inode)?;
         if crate::drivers::loop_dev::is_loop_devno(entry.devno) {
             // Loop family (loop-control + /dev/loopN): the loop driver
             // owns them — open stashes the devno on the file, sys_ioctl
@@ -1517,11 +1568,10 @@ unsafe fn devfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::
 
 /// DevFS readdir: list directory entries
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn devfs_readdir(inode: &Inode) -> Option<alloc::vec::Vec<crate::fs::inode::VfsDirEntry>> {
+fn devfs_readdir(inode: &Inode) -> Option<alloc::vec::Vec<crate::fs::inode::VfsDirEntry>> {
     use crate::fs::inode::file_type;
 
-    let entry_ptr = inode.private_data?;
-    let entry = &*(entry_ptr as *const DevfsEntry);
+    let entry = crate::fs::edges::privdata_ref::<DevfsEntry>(inode)?;
     if !entry.is_dir() {
         return None;
     }
@@ -1555,11 +1605,13 @@ unsafe fn devfs_readdir(inode: &Inode) -> Option<alloc::vec::Vec<crate::fs::inod
 
 /// DevFS destroy_inode: reclaim the Arc<DevfsEntry> stored in private_data.
 // SAFETY: VFS callback contract; called when the inode's refcount drops to zero.
-unsafe fn devfs_destroy_inode(inode: &mut Inode) {
+fn devfs_destroy_inode(inode: &mut Inode) {
     if let Some(ptr) = inode.private_data.take() {
         // Reconstruct the Arc from the raw pointer and let it drop,
         // decrementing the DevfsEntry's reference count.
-        let _ = Arc::from_raw(ptr as *const DevfsEntry);
+        // SAFETY: private_data holds the Arc leaked by into_raw at inode
+        // creation (INV-FS-PRIVDATA-1); this Drop is the single reclaim.
+        let _ = crate::fs::edges::arc_take(ptr as *const DevfsEntry);
     }
 }
 
@@ -1598,9 +1650,8 @@ fn devfs_rel_path(target: &DevfsEntry) -> Option<String> {
 /// bb_make_directory() needs at least EEXIST semantics for existing
 /// directories ("/dev/input" already exists when event nodes are created).
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-unsafe fn devfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
-    let entry_ptr = dir.private_data.ok_or(errno::Errno::NotADirectory)?;
-    let entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
+    let entry = crate::fs::edges::privdata_ref::<DevfsEntry>(dir).ok_or(errno::Errno::NotADirectory)?;
     if !entry.is_dir() {
         return Err(errno::Errno::NotADirectory);
     }
@@ -1636,9 +1687,8 @@ unsafe fn devfs_mkdir(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<I
 /// at /dev/__parameters__ (param_watcher/workspaces are plain files the
 /// service ftruncates and mmaps). Device nodes still need mknod.
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-unsafe fn devfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
-    let entry_ptr = dir.private_data.ok_or(errno::Errno::NotADirectory)?;
-    let entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<Inode>, errno::Errno> {
+    let entry = crate::fs::edges::privdata_ref::<DevfsEntry>(dir).ok_or(errno::Errno::NotADirectory)?;
     if !entry.is_dir() {
         return Err(errno::Errno::NotADirectory);
     }
@@ -1671,9 +1721,8 @@ unsafe fn devfs_create(dir: &Inode, name: &[u8], mode: InodeMode) -> Result<Arc<
 /// whole card0 event ("Failed to process device, ignoring") — no udev
 /// db entry, no master-of-seat tag, CanGraphical never flipped.
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-unsafe fn devfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<Arc<Inode>, errno::Errno> {
-    let entry_ptr = dir.private_data.ok_or(errno::Errno::NotADirectory)?;
-    let entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<Arc<Inode>, errno::Errno> {
+    let entry = crate::fs::edges::privdata_ref::<DevfsEntry>(dir).ok_or(errno::Errno::NotADirectory)?;
     if !entry.is_dir() {
         return Err(errno::Errno::NotADirectory);
     }
@@ -1708,12 +1757,11 @@ unsafe fn devfs_symlink(dir: &Inode, name: &[u8], target: &[u8]) -> Result<Arc<I
 /// readlink on devfs: copy the stored target bytes (new_symlink keeps
 /// them in `data`). Returns the byte count, no NUL (readlink(2)).
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-unsafe fn devfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
-    let entry_ptr = match inode.private_data {
-        Some(ptr) => ptr,
-        None => return errno::Errno::NoSuchFileOrDirectory.as_neg_i32() as isize,
-    };
-    let entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
+    let entry = match crate::fs::edges::privdata_ref::<DevfsEntry>(inode) {
+            Some(v) => v,
+            None => return errno::Errno::NoSuchFileOrDirectory.as_neg_i32() as isize,
+        };
     if !entry.is_symlink() {
         // readlink on a non-symlink: EINVAL (readlink(2)).
         return errno::Errno::InvalidArgument.as_neg_i32() as isize;
@@ -1730,12 +1778,11 @@ unsafe fn devfs_readlink(inode: &Inode, buf: &mut [u8]) -> isize {
 /// working). udev-node uses link() to add equal-priority symlink aliases
 /// and falls back to symlink() on failure.
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-unsafe fn devfs_link(dir: &Inode, name: &[u8], target: &Inode) -> i32 {
-    let entry_ptr = match dir.private_data {
-        Some(p) => p,
-        None => return errno::Errno::NotADirectory.as_neg_i32(),
-    };
-    let parent_entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_link(dir: &Inode, name: &[u8], target: &Inode) -> i32 {
+    let parent_entry = match crate::fs::edges::privdata_ref::<DevfsEntry>(dir) {
+            Some(v) => v,
+            None => return errno::Errno::NotADirectory.as_neg_i32(),
+        };
     if !parent_entry.is_dir() {
         return errno::Errno::NotADirectory.as_neg_i32();
     }
@@ -1754,12 +1801,7 @@ unsafe fn devfs_link(dir: &Inode, name: &[u8], target: &Inode) -> i32 {
     // SAFETY: private_data holds a leaked Arc<DevfsEntry> (iget/create
     // discipline); from_raw + clone + into_raw preserves the inode's
     // own reference.
-    let target_arc = unsafe {
-        let arc = Arc::from_raw(target_ptr as *const DevfsEntry);
-        let cloned = Arc::clone(&arc);
-        let _ = Arc::into_raw(arc);
-        cloned
-    };
+    let target_arc = crate::fs::edges::arc_clone_leak(target_ptr as *const DevfsEntry);
     if target_arc.is_dir() {
         // link(2): directories cannot be hardlinked (EPERM).
         return errno::Errno::OperationNotPermitted.as_neg_i32();
@@ -1787,17 +1829,15 @@ unsafe fn devfs_link(dir: &Inode, name: &[u8], target: &Inode) -> i32 {
 /// included). POSIX replace semantics for an existing destination; the
 /// VFS wrapper has already validated types/stickiness/cycles.
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-unsafe fn devfs_rename(old_dir: &Inode, old_name: &[u8], new_dir: &Inode, new_name: &[u8]) -> i32 {
-    let old_ptr = match old_dir.private_data {
-        Some(p) => p,
+fn devfs_rename(old_dir: &Inode, old_name: &[u8], new_dir: &Inode, new_name: &[u8]) -> i32 {
+    let old_parent = match crate::fs::edges::privdata_ref::<DevfsEntry>(old_dir) {
+        Some(v) => v,
         None => return errno::Errno::NotADirectory.as_neg_i32(),
     };
-    let new_ptr = match new_dir.private_data {
-        Some(p) => p,
+    let new_parent = match crate::fs::edges::privdata_ref::<DevfsEntry>(new_dir) {
+        Some(v) => v,
         None => return errno::Errno::NotADirectory.as_neg_i32(),
     };
-    let old_parent = &*(old_ptr as *const DevfsEntry);
-    let new_parent = &*(new_ptr as *const DevfsEntry);
     if !old_parent.is_dir() || !new_parent.is_dir() {
         return errno::Errno::NotADirectory.as_neg_i32();
     }
@@ -1895,7 +1935,7 @@ fn shared_grow_locked(entry: &DevfsEntry, min_len: usize) -> usize {
                 )
                 .as_usize() as *mut u8;
                 // SAFETY: freshly allocated page, exclusively owned here.
-                unsafe { core::ptr::write_bytes(kva, 0, page) };
+                crate::fs::edges::fill_bytes(kva, 0, page);
                 pfns.push((pa >> 12) as usize);
             }
             None => break,
@@ -1920,13 +1960,7 @@ fn shared_grow_locked(entry: &DevfsEntry, min_len: usize) -> usize {
             let in_page = off % page;
             let chunk = core::cmp::min(page - in_page, snap.len() - off);
             // SAFETY: kva is a live shared page; chunk is in-page.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    snap[off..].as_ptr(),
-                    kva.add(in_page),
-                    chunk,
-                );
-            }
+            crate::fs::edges::page_copy_from_slice_at(kva, in_page, &snap[off..off + chunk]);
             off += chunk;
         }
     }
@@ -1957,19 +1991,15 @@ fn shared_grow_locked(entry: &DevfsEntry, min_len: usize) -> usize {
 /// fs_id + S_IFREG gate rejects every foreign inode BEFORE
 /// private_data is dereferenced; a NULL private_data is rejected too.
 pub fn devfs_reg_current_size(file: &crate::fs::File) -> Option<u64> {
-    // SAFETY: caller passes a valid File; only stable fields are read.
-    unsafe {
-        let inode = (*file.inode.get()).as_ref()?;
+    // Caller passes a valid File; only stable fields are read.
+    {
+        let inode = crate::fs::edges::file_inode(file)?;
         if inode.fs_id != crate::fs::inode::FS_ID_DEVFS
             || !inode.mode.is_regular_file()
         {
             return None;
         }
-        let ptr = inode.private_data?;
-        if ptr.is_null() {
-            return None;
-        }
-        let entry = &*(ptr as *const DevfsEntry);
+        let entry = crate::fs::edges::privdata_ref::<DevfsEntry>(inode)?;
         Some(entry.size.load(Ordering::Acquire))
     }
 }
@@ -1981,8 +2011,8 @@ pub fn devfs_reg_current_size(file: &crate::fs::File) -> Option<u64> {
 pub fn shared_fault_file_page(file: &crate::fs::File, file_off: usize) -> Option<u64> {
     // SAFETY: fault-path caller passes the pinned vm_file; only the
     // inode pointer field and its stable private_data are read.
-    let entry = unsafe {
-        let inode = (*file.inode.get()).as_ref()?;
+    let entry = {
+        let inode = crate::fs::edges::file_inode(file)?;
         // Same identity gate as devfs_reg_current_size: private_data is
         // only a DevfsEntry pointer on devfs inodes (foreign filesystems
         // store table indices/pids there — see that function's comment).
@@ -1991,15 +2021,11 @@ pub fn shared_fault_file_page(file: &crate::fs::File, file_off: usize) -> Option
         {
             return None;
         }
-        let ptr = inode.private_data?;
-        if ptr.is_null() {
-            return None;
-        }
-        &*(ptr as *const DevfsEntry)
+        crate::fs::edges::privdata_ref::<DevfsEntry>(inode)?
     };
-    let inode_size = unsafe {
-        (*file.inode.get()).as_ref().map(|i| i.get_size() as usize).unwrap_or(0)
-    };
+    let inode_size = crate::fs::edges::file_inode(file)
+        .map(|i| i.get_size() as usize)
+        .unwrap_or(0);
     // Entry-authoritative size: the mapper's inode snapshot may predate
     // the ftruncate that sized the workspace (see devfs_reg_current_size).
     let inode_size = inode_size.max(
@@ -2038,21 +2064,21 @@ pub fn shared_fault_file_page(file: &crate::fs::File, file_off: usize) -> Option
 /// backing (read/write paths consult this — while active the backing is
 /// the canonical store, entry.data is stale).
 fn shared_entry_of(file: &crate::fs::File) -> Option<(&'static DevfsEntry, usize)> {
-    // SAFETY: caller passes a valid File; only stable inode fields are
-    // read. The entry is leaked-Arc-backed and outlives the file.
-    unsafe {
-        let inode = (*file.inode.get()).as_ref()?;
-        let ptr = inode.private_data?;
-        let entry = &*(ptr as *const DevfsEntry);
-        if !entry.is_regular_file() {
-            return None;
-        }
-        if entry.shared_pages.lock_irqsave().is_none() {
-            return None;
-        }
-        let size = inode.get_size() as usize;
-        Some((entry, size))
+    // Caller passes a valid File; only stable inode fields are read.
+    // The entry is leaked-Arc-backed and outlives the file (the
+    // privdata edge's INV-FS-PRIVDATA-1 + the leak-at-install
+    // discipline of devfs_make_inode).
+    let inode = crate::fs::edges::file_inode(file)?;
+    let entry: &'static DevfsEntry =
+        crate::fs::edges::privdata_ref_leaked::<DevfsEntry>(inode)?;
+    if !entry.is_regular_file() {
+        return None;
     }
+    if entry.shared_pages.lock_irqsave().is_none() {
+        return None;
+    }
+    let size = inode.get_size() as usize;
+    Some((entry, size))
 }
 
 /// Copy `n` bytes at `off` OUT of the shared backing (bounded by the
@@ -2076,71 +2102,78 @@ fn shared_read_off(entry: &DevfsEntry, logical: usize, off: usize, buf: &mut [u8
         let chunk = core::cmp::min(page - in_page, n - done);
         // SAFETY: kva is a live shared page; the chunk is in-page and the
         // destination slice is caller-valid.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                kva.add(in_page) as *const u8,
-                buf.as_mut_ptr().add(done),
-                chunk,
-            );
-        }
+        crate::fs::edges::page_copy_to_slice_at(kva, in_page, &mut buf[done..done + chunk]);
+        
         done += chunk;
     }
     done
 }
 
 /// Write `buf` at `off` INTO the shared backing, growing it (and the
-/// inode size) when the write extends the file. Returns bytes written.
+/// inode size) when the write extends the file. With `append` the
+/// position is the current end of file, resolved under the backing lock
+/// so that two appenders never pick the same offset (the reference
+/// resolves it under the inode lock: generic_write_checks inside
+/// shmem_file_write_iter). Returns (bytes written, offset written at).
 fn shared_write_off(
     entry: &DevfsEntry,
     inode: &crate::fs::inode::Inode,
     off: usize,
     buf: &[u8],
-) -> usize {
+    append: bool,
+) -> (usize, usize) {
     let page = crate::mm::page::PAGE_SIZE as usize;
-    let need = off.saturating_add(buf.len());
-    let backed = shared_grow_locked(entry, need);
-    if backed < need {
-        return 0;
-    }
-    let guard = entry.shared_pages.lock_irqsave();
-    let Some(sp) = guard.as_ref() else { return 0 };
-    let mut done = 0usize;
-    while done < buf.len() {
-        let pi = (off + done) / page;
-        let Some(pfn) = sp.pfns.get(pi) else { break };
-        let kva = crate::arch::mm::phys_to_virt(
-            crate::arch::mm::memory_layout::PhysAddr(((*pfn as u64) << 12)),
-        )
-        .as_usize() as *mut u8;
-        let in_page = (off + done) % page;
-        let chunk = core::cmp::min(page - in_page, buf.len() - done);
-        // SAFETY: kva is a live shared page; the chunk is in-page; the
-        // source slice is caller-valid.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                buf.as_ptr().add(done),
-                kva.add(in_page),
-                chunk,
-            );
+    loop {
+        let off = if append {
+            entry.size.load(Ordering::Acquire) as usize
+        } else {
+            off
+        };
+        let need = off.saturating_add(buf.len());
+        let backed = shared_grow_locked(entry, need);
+        let guard = entry.shared_pages.lock_irqsave();
+        if append && entry.size.load(Ordering::Acquire) as usize != off {
+            // Another appender finished while this one grew the backing
+            // (the grow runs without the lock): resolve the end again.
+            continue;
         }
-        done += chunk;
+        let Some(sp) = guard.as_ref() else { return (0, off) };
+        if backed < need {
+            return (0, off);
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pi = (off + done) / page;
+            let Some(pfn) = sp.pfns.get(pi) else { break };
+            let kva = crate::arch::mm::phys_to_virt(
+                crate::arch::mm::memory_layout::PhysAddr(((*pfn as u64) << 12)),
+            )
+            .as_usize() as *mut u8;
+            let in_page = (off + done) % page;
+            let chunk = core::cmp::min(page - in_page, buf.len() - done);
+            // SAFETY: kva is a live shared page; the chunk is in-page; the
+            // source slice is caller-valid.
+            crate::fs::edges::page_copy_from_slice_at(kva, in_page, &buf[done..done + chunk]);
+
+            done += chunk;
+        }
+        if done > 0 && (off + done) as u64 > inode.get_size() {
+            inode.set_size((off + done) as u64);
+            entry.size.store((off + done) as u64, Ordering::Release);
+        }
+        return (done, off);
     }
-    if done > 0 && (off + done) as u64 > inode.get_size() {
-        inode.set_size((off + done) as u64);
-        entry.size.store((off + done) as u64, Ordering::Release);
-    }
-    done
 }
 
 fn devfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
     // SAFETY: VFS callback contract — inode/private_data are valid.
-    unsafe {
-        let inode = match (&*file.inode.get()).as_ref() {
+    {
+        let inode = match file.get_inode() {
             Some(i) => i,
             None => return -9,
         };
-        let entry = match inode.private_data {
-            Some(p) => &*(p as *const DevfsEntry),
+        let entry = match crate::fs::edges::privdata_ref::<DevfsEntry>(inode) {
+            Some(v) => v,
             None => return -9,
         };
         let off = file.get_pos() as usize;
@@ -2165,26 +2198,38 @@ fn devfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
 
 fn devfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
     // SAFETY: VFS callback contract — inode/private_data are valid.
-    unsafe {
-        let inode = match (&*file.inode.get()).as_ref() {
+    {
+        let inode = match file.get_inode() {
             Some(i) => i,
             None => return -9,
         };
-        let entry = match inode.private_data {
-            Some(p) => &*(p as *const DevfsEntry),
+        let entry = match crate::fs::edges::privdata_ref::<DevfsEntry>(inode) {
+            Some(v) => v,
             None => return -9,
         };
         let off = file.get_pos() as usize;
+        // O_APPEND (generic_write_checks): the position is the CURRENT
+        // end of file, resolved afresh on every write. reg_file_write,
+        // tmpfs and ext4 do this in their own write ops; this one never
+        // did, so an append-mode descriptor wrote over the START of the
+        // file on every write (OH debug shell, 2026-12-06: `echo x >>
+        // /dev/f` left the last line only, over the earlier content).
+        let append = file.flags_bits() & crate::fs::FileFlags::O_APPEND != 0;
         // Coherent shared backing active: write into it (it grows and
         // keeps inode.size current).
         if let Some((sentry, _)) = shared_entry_of(file) {
-            let n = shared_write_off(sentry, inode, off, buf);
+            let (n, at) = shared_write_off(sentry, inode, off, buf, append);
             if n > 0 {
-                file.set_pos((off + n) as u64);
+                file.set_pos((at + n) as u64);
             }
             return n as isize;
         }
         let mut data = entry.data.lock();
+        // While no shared backing is active entry.data is the content
+        // store (the read op serves it by its own length), so its length
+        // IS the end of file; the lock makes the resolve and the store
+        // one step for concurrent appenders.
+        let off = if append { data.len() } else { off };
         let need = off.saturating_add(buf.len());
         if data.len() < need {
             data.resize(need, 0);
@@ -2193,8 +2238,12 @@ fn devfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
         file.set_pos(need as u64);
         // Keep the generic Inode.size coherent (mmap EOF checks read it)
         // and the entry-authoritative size in sync (cross-open readers).
-        entry.size.store(need as u64, Ordering::Release);
-        inode.set_size(need as u64);
+        // A write that lands inside the file leaves the size alone; the
+        // old unconditional store shrank the file to off+len.
+        if need as u64 > entry.size.load(Ordering::Acquire) {
+            entry.size.store(need as u64, Ordering::Release);
+            inode.set_size(need as u64);
+        }
         buf.len() as isize
     }
 }
@@ -2204,10 +2253,9 @@ fn devfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize
     // review-s2b: SEEK_END sizes off the ENTRY-AUTHORITATIVE size — while a
     // MAP_SHARED backing is active entry.data is stale (see devfs_getattr),
     // and a shrink-ftruncate under it leaves data long.
-    let size = unsafe {
-        match (&*file.inode.get()).as_ref().and_then(|i| i.private_data) {
-            Some(p) => {
-                let e = &*(p as *const DevfsEntry);
+    let size = {
+        match file.get_inode().and_then(|i| crate::fs::edges::privdata_ref::<DevfsEntry>(i)) {
+            Some(e) => {
                 if e.is_regular_file() {
                     e.size.load(Ordering::Acquire) as isize
                 } else {
@@ -2234,14 +2282,13 @@ fn devfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize
 /// read_at for devfs regular files: positional, no shared-position swing
 /// (R71 — the mmap demand-fault path reads through this).
 fn devfs_file_read_at(file: &crate::fs::File, offset: u64, buf: &mut [u8]) -> isize {
-    // SAFETY: VFS callback contract — inode/private_data are valid.
-    unsafe {
-        let inode = match (&*file.inode.get()).as_ref() {
+    {
+        let inode = match file.get_inode() {
             Some(i) => i,
             None => return -9,
         };
-        let entry = match inode.private_data {
-            Some(p) => &*(p as *const DevfsEntry),
+        let entry = match crate::fs::edges::privdata_ref::<DevfsEntry>(inode) {
+            Some(v) => v,
             None => return -9,
         };
         let off = offset as usize;
@@ -2276,12 +2323,11 @@ pub static DEVFS_REG_FILE_OPS: FileOps = FileOps::builder()
 /// unlink on devfs (userspace): remove a device node (rm /dev/vda before
 /// mdev/udev recreates it, mdev remove events, ...).
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-unsafe fn devfs_unlink(dir: &Inode, name: &[u8]) -> i32 {
-    let entry_ptr = match dir.private_data {
-        Some(p) => p,
-        None => return errno::Errno::BadFileNumber.as_neg_i32(),
-    };
-    let entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_unlink(dir: &Inode, name: &[u8]) -> i32 {
+    let entry = match crate::fs::edges::privdata_ref::<DevfsEntry>(dir) {
+            Some(v) => v,
+            None => return errno::Errno::BadFileNumber.as_neg_i32(),
+        };
     if !entry.is_dir() {
         return errno::Errno::NotADirectory.as_neg_i32();
     }
@@ -2309,12 +2355,11 @@ unsafe fn devfs_unlink(dir: &Inode, name: &[u8]) -> i32 {
 
 /// rmdir on devfs (userspace): remove an empty subdirectory.
 /// SAFETY: VFS callback contract; private_data is a leaked Arc<DevfsEntry>.
-unsafe fn devfs_rmdir(dir: &Inode, name: &[u8]) -> i32 {
-    let entry_ptr = match dir.private_data {
-        Some(p) => p,
-        None => return errno::Errno::BadFileNumber.as_neg_i32(),
-    };
-    let entry = &*(entry_ptr as *const DevfsEntry);
+fn devfs_rmdir(dir: &Inode, name: &[u8]) -> i32 {
+    let entry = match crate::fs::edges::privdata_ref::<DevfsEntry>(dir) {
+            Some(v) => v,
+            None => return errno::Errno::BadFileNumber.as_neg_i32(),
+        };
     if !entry.is_dir() {
         return errno::Errno::NotADirectory.as_neg_i32();
     }
@@ -2360,14 +2405,13 @@ unsafe fn devfs_rmdir(dir: &Inode, name: &[u8]) -> i32 {
 /// the live inode's uid/gid are mirrored too so permission checks see the
 /// new owner without a dentry re-lookup.
 // SAFETY: VFS callback contract; pointers are valid for the scope of this block
-unsafe fn devfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
+fn devfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
     use crate::fs::inode::setattr_attr;
 
-    let entry_ptr = match inode.private_data {
-        Some(ptr) => ptr,
-        None => return errno::Errno::InvalidArgument.as_neg_i32(),
-    };
-    let entry = &*(entry_ptr as *const DevfsEntry);
+    let entry = match crate::fs::edges::privdata_ref::<DevfsEntry>(inode) {
+            Some(v) => v,
+            None => return errno::Errno::InvalidArgument.as_neg_i32(),
+        };
 
     match attr {
         setattr_attr::ATTR_MODE => {
@@ -2399,8 +2443,7 @@ unsafe fn devfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
             // Regular files (devtmpfs): ftruncate resizes the stored
             // contents (OH's param service sizes its workspace files with
             // ftruncate before mmap). Device nodes keep size 0 — accept.
-            if let Some(ptr) = inode.private_data {
-                let entry = &*(ptr as *const DevfsEntry);
+            if let Some(entry) = crate::fs::edges::privdata_ref::<DevfsEntry>(inode) {
                 if entry.is_regular_file() {
                     // b72/b73 SIGBUS hunt: name every size change on the
                     // param workspace files (a size-0 window between
@@ -2425,7 +2468,22 @@ unsafe fn devfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
                         }
                     }
                     if entry.shared_pages.lock_irqsave().is_none() {
-                        entry.data.lock().resize(arg1 as usize, 0);
+                        // F4 twin (2026-12-02): fallible growth — the
+                        // rootfs twin parked the caller forever when the
+                        // fuzzer ftruncated a regular devfs file to
+                        // 0x7fffffff on a 1 GB box (allocator retry loop
+                        // under entry.data.lock()). ENOSPC instead of a
+                        // hang; the reference devtmpfs answers ENOSPC the
+                        // same way for eager-backed nodes.
+                        let mut data = entry.data.lock();
+                        if arg1 as usize > data.len() {
+                            let need = arg1 as usize - data.len();
+                            if data.try_reserve_exact(need).is_err() {
+                                drop(data);
+                                return errno::Errno::NoSpaceLeftOnDevice.as_neg_i32();
+                            }
+                        }
+                        data.resize(arg1 as usize, 0);
                     }
                     // Entry-authoritative size (cross-open readers — the
                     // mmap EOF gate reads this through

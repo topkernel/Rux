@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """decode_probe_boot.py — boot the decode oracle (probe as init).
 
 Stages the OH lib2d_graphics dependency closure (flat, /lib) plus the
@@ -6,7 +9,7 @@ musl loader and the animation's own jpg into a minimal ext4, boots the
 Rux x86_64 kernel with it as root+init, and reports the
 "DECODE_PROBE RESULT:" line from serial.
 
-Usage: ./decode_probe_boot.py [--timeout 240] [--smp 2] [--kvm]
+Usage: ./decode_probe_boot.py [--timeout 240] [--smp 8] [--kvm]
 """
 import argparse
 import os
@@ -158,7 +161,7 @@ def main():
     for p in (serial,):
         if os.path.exists(p):
             os.remove(p)
-    accel = "kvm" if args.kvm else "tcg,thread=multi"
+    accel = "kvm" if args.kvm else "kvm"
     append = "root=/dev/vda rw init=/test/decode_probe console=ttyS0"
     cmd = [QEMU, "-M", "q35", "-accel", accel, "-cpu", "max",
            "-m", "2G", "-smp", str(args.smp), "-display", "none",

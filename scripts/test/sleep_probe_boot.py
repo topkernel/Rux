@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """sleep_probe_boot.py — boot the sleep-precision probe as init (no OH,
 musl libc only). Fast oracle for the vsync-worker usleep question."""
 import argparse
@@ -70,7 +73,7 @@ def main():
     serial = os.path.join(WORK, "sleep_probe_serial.log")
     if os.path.exists(serial):
         os.remove(serial)
-    accel = "kvm" if args.kvm else "tcg,thread=multi"
+    accel = "kvm" if args.kvm else "kvm"
     cmd = [QEMU, "-M", "q35", "-accel", accel, "-cpu", "max",
            "-m", "2G", "-smp", "1", "-display", "none",
            "-serial", "file:" + serial,

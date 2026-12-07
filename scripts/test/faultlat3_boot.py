@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """faultlat3_boot.py — page-fault latency under the OH-style mixture.
 
 Builds an ext4 rootfs with 6 x 16 MiB loader files (96 MiB aggregate —

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -79,11 +80,6 @@ pub struct DebugFsNode {
     /// so userspace stream readers saw nothing).
     pub streaming: bool,
 }
-
-// SAFETY: every mutable field sits behind a Spinlock; the closures are
-// required to be Send + Sync at construction.
-unsafe impl Send for DebugFsNode {}
-unsafe impl Sync for DebugFsNode {}
 
 static ROOT: Spinlock<Option<Arc<DebugFsNode>>> = Spinlock::new(None);
 static INO_COUNTER: AtomicU64 = AtomicU64::new(2);
@@ -224,10 +220,24 @@ static GLOBAL_MOUNT: core::sync::atomic::AtomicPtr<VfsMount> =
 /// Mount callback used by the filesystem registry (userspace
 /// `mount("debugfs", ...)`). The boot path mounts the instance directly,
 /// like sysfs and procfs do.
+///
+/// (vfs-alias lane) Single-instance filesystem: every mount of the type
+/// reuses the boot instance's superblock (reference debugfs is a global
+/// singleton — a second `mount -t debugfs` at a different target mounts
+/// the SAME tree, it does not mint a fresh one; ours used to answer a
+/// new sb wrapper, which would have exposed an empty, independently
+/// instantiated tree at that target).
 /// SAFETY: FsContext is a valid VFS mount callback argument.
-unsafe extern "C" fn debugfs_mount_cb(
+fn debugfs_mount_cb(
     _fs_context: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<*mut SuperBlock, i32> {
+    let existing = GLOBAL_SB.load(Ordering::Acquire);
+    if !existing.is_null() {
+        // SAFETY: stored by init_debugfs from a Box with boot lifetime
+        // (never freed — kill_sb is a no-op); same base-pointer
+        // convention as the cold path below (sb is the first field).
+        return Ok(existing as *mut SuperBlock);
+    }
     let root = debugfs_root().ok_or(errno::Errno::InvalidArgument.as_neg_i32())?;
     let sb = Box::new(DebugFsSuperBlock {
         sb: SuperBlock::new(4096, DEBUGFS_MAGIC),
@@ -237,7 +247,7 @@ unsafe extern "C" fn debugfs_mount_cb(
 }
 
 /// Superblock teardown.
-unsafe extern "C" fn debugfs_kill_sb(_sb: *mut SuperBlock) {}
+fn debugfs_kill_sb(_sb: *mut SuperBlock) {}
 
 /// The debugfs filesystem type.
 pub static DEBUGFS_FS_TYPE: FileSystemType = FileSystemType::new(
@@ -303,6 +313,11 @@ pub fn mount_debugfs() -> Result<(), i32> {
 }
 
 /// Root inode for the mounted debugfs instance.
+///
+/// (vfs-alias lane) SINGLE-SUPERBLOCK semantics, matching the reference:
+/// every mount shares ONE inode set (see tracefs::create_root_inode for
+/// the full alias-split rationale; debugfs mounts through the same
+/// vfs_mount path and would instantiate a fresh root per mount).
 pub fn create_root_inode() -> Arc<Inode> {
     let root = match debugfs_root() {
         Some(r) => r,
@@ -313,12 +328,39 @@ pub fn create_root_inode() -> Arc<Inode> {
             return Arc::new(inode);
         }
     };
-    let entry = Box::new(DebugFsEntryData { node: root });
-    let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
-    inode.fs_id = FS_ID_DEBUGFS;
-    inode.ops = Some(&DEBUGFS_INODE_OPS);
-    inode.private_data = Some(Box::into_raw(entry) as *mut u8);
-    Arc::new(inode)
+    inode_singleton(1, || {
+        let entry = Box::new(DebugFsEntryData { node: root });
+        let mut inode = Inode::new(1, InodeMode::new(InodeMode::S_IFDIR | 0o755));
+        inode.fs_id = FS_ID_DEBUGFS;
+        inode.ops = Some(&DEBUGFS_INODE_OPS);
+        inode.private_data = Some(Box::into_raw(entry) as *mut u8);
+        inode
+    })
+}
+
+/// (vfs-alias lane) The per-instance inode singleton table: (ino ->
+/// Arc<Inode>), ONE Inode object per debugfs node for ALL mounts —
+/// same shape and rationale as tracefs::INODE_TABLE (see its comment;
+/// debugfs has no iattr overrides, but the dual-object window and the
+/// (ino, fs_id) icache collision are identical).
+static INODE_TABLE: Spinlock<BTreeMap<u64, Arc<Inode>>> = Spinlock::new(BTreeMap::new());
+
+/// Get or create the singleton Inode for `ino` (see
+/// tracefs::inode_singleton for the race-adopt contract).
+fn inode_singleton<F: FnOnce() -> Inode>(ino: u64, build: F) -> Arc<Inode> {
+    {
+        let table = INODE_TABLE.lock();
+        if let Some(existing) = table.get(&ino) {
+            return existing.clone();
+        }
+    }
+    let fresh = Arc::new(build());
+    let mut table = INODE_TABLE.lock();
+    if let Some(existing) = table.get(&ino) {
+        return existing.clone();
+    }
+    table.insert(ino, fresh.clone());
+    fresh
 }
 
 // ============================================================================
@@ -334,8 +376,8 @@ pub struct DebugFsEntryData {
 
 /// Recover the entry data from an inode.
 /// SAFETY: private_data must have come from debugfs_iget/create_root_inode.
-unsafe fn entry_of(inode: &Inode) -> Option<&'static DebugFsEntryData> {
-    inode.private_data.map(|p| &*(p as *const DebugFsEntryData))
+fn entry_of<'a>(inode: &'a Inode) -> Option<&'a DebugFsEntryData> {
+    crate::fs::edges::privdata_ref::<DebugFsEntryData>(inode)
 }
 
 /// Resolve a child of `dir`.
@@ -349,7 +391,7 @@ fn resolve_child(dir: &DebugFsNode, name: &[u8]) -> Option<Arc<DebugFsNode>> {
 
 /// debugfs lookup: child inode number.
 /// SAFETY: VFS callback contract.
-unsafe fn debugfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
+fn debugfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
     let entry = entry_of(dir).ok_or(errno::Errno::NotADirectory)?;
     match resolve_child(&entry.node, name) {
         Some(child) => Ok(child.ino),
@@ -358,29 +400,34 @@ unsafe fn debugfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> 
 }
 
 /// debugfs iget: instantiate the VFS Inode for a resolved child.
+///
+/// (vfs-alias lane) Singleton discipline: the node's inode lives ONCE
+/// in INODE_TABLE for all mounts (see tracefs_iget; key = the NODE's
+/// ino, authoritative).
 /// SAFETY: VFS callback contract.
-unsafe fn debugfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
+fn debugfs_iget(parent: &Inode, name: &[u8], _ino: Ino) -> Result<Arc<Inode>, errno::Errno> {
     let parent_entry = entry_of(parent).ok_or(errno::Errno::NotADirectory)?;
     let node = resolve_child(&parent_entry.node, name)
         .ok_or(errno::Errno::NoSuchFileOrDirectory)?;
 
-    let mode = if node.is_dir {
-        InodeMode::new(InodeMode::S_IFDIR | 0o755)
-    } else {
-        InodeMode::new(InodeMode::S_IFREG | node.mode)
-    };
-
-    let entry = Box::new(DebugFsEntryData { node });
-    let mut inode = Inode::new(ino, mode);
-    inode.fs_id = FS_ID_DEBUGFS;
-    inode.ops = Some(&DEBUGFS_INODE_OPS);
-    inode.private_data = Some(Box::into_raw(entry) as *mut u8);
-    Ok(Arc::new(inode))
+    Ok(inode_singleton(node.ino, || {
+        let mode = if node.is_dir {
+            InodeMode::new(InodeMode::S_IFDIR | 0o755)
+        } else {
+            InodeMode::new(InodeMode::S_IFREG | node.mode)
+        };
+        let entry = Box::new(DebugFsEntryData { node: node.clone() });
+        let mut inode = Inode::new(node.ino, mode);
+        inode.fs_id = FS_ID_DEBUGFS;
+        inode.ops = Some(&DEBUGFS_INODE_OPS);
+        inode.private_data = Some(Box::into_raw(entry) as *mut u8);
+        inode
+    }))
 }
 
 /// debugfs getattr.
 /// SAFETY: VFS callback contract.
-unsafe fn debugfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
+fn debugfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     let entry = match entry_of(inode) {
         Some(e) => e,
         None => return errno::Errno::NoSuchFileOrDirectory.as_neg_i32(),
@@ -413,7 +460,7 @@ unsafe fn debugfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
 /// value and the newline as separate write() calls, so O_TRUNC must not
 /// fail); everything else is EPERM — the tree is kernel-owned.
 /// SAFETY: VFS callback contract.
-unsafe fn debugfs_setattr(_inode: &Inode, attr: u32, _arg1: u64, _arg2: u64) -> i32 {
+fn debugfs_setattr(_inode: &Inode, attr: u32, _arg1: u64, _arg2: u64) -> i32 {
     if attr == crate::fs::inode::setattr_attr::ATTR_SIZE {
         return 0;
     }
@@ -422,7 +469,7 @@ unsafe fn debugfs_setattr(_inode: &Inode, attr: u32, _arg1: u64, _arg2: u64) -> 
 
 /// debugfs readdir: the child entries of a directory.
 /// SAFETY: VFS callback contract.
-unsafe fn debugfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
+fn debugfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
     let entry = entry_of(inode)?;
     if !entry.node.is_dir {
         return None;
@@ -447,7 +494,7 @@ unsafe fn debugfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
 /// debugfs open: snapshot the file content into file-private storage
 /// (the generator runs here, so every open sees the live value).
 /// SAFETY: VFS callback contract.
-unsafe fn debugfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
+fn debugfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
     if !inode.mode.is_regular_file() {
         return 0;
     }
@@ -466,7 +513,7 @@ unsafe fn debugfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
 
 /// debugfs get_file_ops.
 /// SAFETY: VFS callback contract.
-unsafe fn debugfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
+fn debugfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file::FileOps> {
     if inode.mode.is_regular_file() {
         Some(&DEBUGFS_FILE_OPS)
     } else if inode.mode.is_directory() {
@@ -478,9 +525,11 @@ unsafe fn debugfs_get_file_ops(inode: &Inode) -> Option<&'static crate::fs::file
 
 /// debugfs destroy_inode: reclaim the leaked Box<DebugFsEntryData>.
 /// SAFETY: VFS callback contract; Drop-time hook.
-unsafe fn debugfs_destroy_inode(inode: &mut Inode) {
+fn debugfs_destroy_inode(inode: &mut Inode) {
     if let Some(ptr) = inode.private_data.take() {
-        drop(Box::from_raw(ptr as *mut DebugFsEntryData));
+        // SAFETY: the Box was leaked by into_raw at inode creation
+        // (INV-FS-PRIVDATA-1); this Drop is the single reclaim.
+        drop(crate::fs::edges::box_take(ptr as *mut DebugFsEntryData));
     }
 }
 
@@ -520,13 +569,12 @@ pub struct DebugFsFileContent {
 
 /// read: serve from the open-time snapshot at the file position.
 fn debugfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
-    // SAFETY: private_data was installed by debugfs_open under this File.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    // The snapshot box is this description's private data
+    // (INV-FS-FILEPRIV-1, the framework edge).
+    let content = match crate::fs::edges::file_privdata_ref::<DebugFsFileContent>(file) {
+        Some(c) => c,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
-    // SAFETY: pointer provenance is Box::into_raw in debugfs_open.
-    let content = unsafe { &*(ptr as *const DebugFsFileContent) };
     let offset = file.get_pos() as usize;
     let available = content.data.len().saturating_sub(offset);
     let to_read = buf.len().min(available);
@@ -541,13 +589,13 @@ fn debugfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
 
 /// write: dispatch to the file's store handler.
 fn debugfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
-    // SAFETY: inode pointer set at open; read-only access here.
-    let inode = match unsafe { (*file.inode.get()).clone() } {
+    // The inode cell is write-once at open (File::get_inode).
+    let inode = match file.get_inode().cloned() {
         Some(i) => i,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
     // SAFETY: inode provenance is the debugfs iget path.
-    let entry = match unsafe { entry_of(&inode) } {
+    let entry = match entry_of(&inode) {
         Some(e) => e,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
@@ -566,13 +614,11 @@ fn debugfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
 
 /// lseek within the snapshot.
 fn debugfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize {
-    // SAFETY: see debugfs_file_read.
-    let ptr = match unsafe { *file.private_data.get() } {
-        Some(p) => p,
+    // See the read op above (INV-FS-FILEPRIV-1).
+    let content = match crate::fs::edges::file_privdata_ref::<DebugFsFileContent>(file) {
+        Some(c) => c,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
-    // SAFETY: pointer provenance is Box::into_raw in debugfs_open.
-    let content = unsafe { &*(ptr as *const DebugFsFileContent) };
     let file_size = content.data.len() as isize;
     let new_offset = match whence {
         0 => offset,
@@ -589,12 +635,9 @@ fn debugfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isi
 
 /// close: free the content snapshot.
 fn debugfs_file_close(file: &crate::fs::File) -> i32 {
-    // SAFETY: see debugfs_file_read; null-out first to close the race window.
-    let ptr = unsafe { (*file.private_data.get()).take() };
-    if let Some(ptr) = ptr {
-        // SAFETY: provenance is Box::into_raw in debugfs_open.
-        drop(unsafe { Box::from_raw(ptr as *mut DebugFsFileContent) });
-    }
+    // The take empties the cell first (no UAF window); the Box reclaim
+    // rides the framework edge (INV-FS-FILEPRIV-1).
+    drop(crate::fs::edges::file_privdata_take::<DebugFsFileContent>(file));
     0
 }
 

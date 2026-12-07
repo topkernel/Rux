@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """fire.py — headless ignition driver for the x86_64 GNOME Ubuntu image.
 
 Boots work/gnome-x86.img under QEMU q35 with the serial console on a unix
@@ -17,7 +20,7 @@ handover (commit 1bffb8a7):
 
 Usage:
   python3 test/gnome-x86/fire.py [--tag T] [--seconds 240] [--img PATH]
-         [--bzimage PATH] [--init /sbin/runit] [--mem 2G] [--smp 1]
+         [--bzimage PATH] [--init /sbin/runit] [--mem 2G] [--smp 8]
          [--extra-append "k=v ..."]
 Ctrl-C or SIGTERM stops the VM cleanly (only the PID we started).
 """
@@ -58,7 +61,7 @@ append = f"root=/dev/vda rw init={args.init} console=ttyS0 {args.extra_append}".
 qemu_cmd = [
     "qemu-system-x86_64",
     "-M", "q35", "-m", args.mem, "-smp", args.smp,
-    "-accel", "tcg,thread=single",
+    "-accel", "kvm",
     "-cpu", args.cpu,
     "-snapshot",
     "-display", "none",

@@ -1,3 +1,8 @@
+#![forbid(unsafe_code)]
+//! MIT License
+//!
+//! Copyright (c) 2026 Fei Wang
+//!
 //! NOHZ — the reference kernel/time/tick-sched.c machinery (CONFIG_NO_HZ_
 //! COMMON + CONFIG_NO_HZ_FULL), function-for-function. Structural mapping
 //! (Rux divergences are of the reference's own concepts onto this tree,
@@ -23,6 +28,24 @@
 //! twins keep their grid-glue set_next_trigger until this lands there).
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+/// The clock-event reprogram serialization (the hres-gate race fix,
+/// 2026-12-05): the add-path reprogram (timer.rs) and the nohz
+/// idle-enter/tick re-arms below take this ONE irqsave lock around
+/// their decision+write pairs — unsynchronized, the idle enter could
+/// reprogram or cancel the one-shot device from a stale view right
+/// after a fresh deadline's set_timer, leaving the deadline unarmed
+/// into silence (the post-login hres-gate freeze on x86_64, both cpus
+/// at streak=100). irqsave: the tick re-arm fires from hardirq.
+///
+/// The lock lives in the timer layer, not the clock-event driver: the
+/// three call sites below are generic code, and the reprogram decision
+/// is the timer subsystem's on every arch.
+pub fn hres_arm_lock() -> crate::sync::spinlock::SpinlockIrqGuard<'static, ()> {
+    static LOCK: crate::sync::spinlock::Spinlock<()> = crate::sync::spinlock::Spinlock::new(());
+    LOCK.lock_irqsave()
+}
+
 
 /// KTIME_MAX — "no event / disarm to the device maximum".
 pub const KTIME_MAX: u64 = u64::MAX;
@@ -117,7 +140,17 @@ pub fn tick_nohz_dep_clear(bit: u32) {
 pub fn tick_nohz_dep_set_cpu(cpu: usize, bit: u32) {
     let ts = ts_of(cpu);
     let prev = ts.tick_dep_mask.fetch_or(bit, Ordering::AcqRel);
-    if prev == 0 && cpu == crate::arch::cpu_id() as usize {
+    // INV-PCPU-1 (form 1): the self-CPU test decides whether the kick
+    // can be skipped as local. A stale number skipped a self-kick (the
+    // dependency then waits for this CPU's next unrelated event) or
+    // self-kicked a remote caller's CPU. The pin holds the identity.
+    let is_self = {
+        let p = crate::percpu::pin();
+        let c = cpu == p.cpu();
+        drop(p);
+        c
+    };
+    if prev == 0 && is_self {
         tick_nohz_full_kick_cpu(cpu);
     }
 }
@@ -162,13 +195,28 @@ pub fn tick_nohz_full_kick_cpu(cpu: usize) {
     if !TICK_CPU_SCHED[cpu].tick_stopped.load(Ordering::Acquire) {
         return;
     }
-    if cpu != crate::arch::cpu_id() as usize {
+    // INV-PCPU-1 (form 1): same self-CPU test as tick_nohz_dep_set_cpu.
+    let is_self = {
+        let p = crate::percpu::pin();
+        let c = cpu == p.cpu();
+        drop(p);
+        c
+    };
+    if !is_self {
         crate::sched::sched::resched_cpu(cpu);
     }
 }
 
 fn tick_nohz_full_kick_stopped() {
-    let this = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): self-exclusion for the kick sweep — a stale
+    // number here re-kicked (or failed to skip) this CPU. See
+    // tick_nohz_dep_set_cpu.
+    let this = {
+        let p = crate::percpu::pin();
+        let c = p.cpu();
+        drop(p);
+        c
+    };
     for cpu in 0..crate::config::MAX_CPUS {
         if cpu != this && TICK_CPU_SCHED[cpu].tick_stopped.load(Ordering::Acquire) {
             crate::sched::sched::resched_cpu(cpu);
@@ -177,7 +225,14 @@ fn tick_nohz_full_kick_stopped() {
 }
 
 fn tick_nohz_full_kick_all() {
-    let this = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): self-exclusion for the kick sweep — see
+    // tick_nohz_full_kick_stopped.
+    let this = {
+        let p = crate::percpu::pin();
+        let c = p.cpu();
+        drop(p);
+        c
+    };
     for cpu in 0..crate::config::MAX_CPUS {
         if cpu != this {
             crate::sched::sched::resched_cpu(cpu);
@@ -201,9 +256,9 @@ fn can_stop_full_tick(cpu: usize) -> bool {
     // current->tick_dep_mask / signal->tick_dep_mask equivalent:
     // POSIX CPU timers need the tick to elapse.
     if let Some(task) = crate::sched::current() {
-        unsafe {
-            let virt = (*task).itimer_virt[0].load(Ordering::Acquire);
-            let prof = (*task).itimer_prof[0].load(Ordering::Acquire);
+        {
+            let virt = task.itimer_virt[0].load(Ordering::Acquire);
+            let prof = task.itimer_prof[0].load(Ordering::Acquire);
             if virt != 0 || prof != 0 {
                 return false;
             }
@@ -311,9 +366,11 @@ fn tick_nohz_stop_tick(cpu: usize, expires: u64) {
     if tick == KTIME_MAX {
         // "If the expiration time == KTIME_MAX, then we simply stop the
         // tick timer." The one-shot arm clamps to the device maximum.
+        let _g = hres_arm_lock();
         crate::drivers::timer::set_timer(KTIME_MAX);
         return;
     }
+    let _g = hres_arm_lock();
     crate::drivers::timer::set_timer(tick);
 }
 
@@ -340,6 +397,7 @@ fn tick_nohz_restart_sched_tick(cpu: usize, now: u64, grid: u64) {
     // tick_nohz_restart(): tick_do_update_jiffies64(now) — Rux's jiffies
     // advance from the timebase in the handler; arm the next grid tick.
     let deadline = (now / grid + 1) * grid;
+    let _g = hres_arm_lock();
     crate::drivers::timer::set_timer(deadline);
 }
 
@@ -437,14 +495,31 @@ pub fn tick_nohz_irq_exit() {
 /// void tick_nohz_idle_enter(void) — set inidle (state stamp; the stop
 /// decision runs in tick_nohz_irq_exit for both paths on this tree).
 pub fn tick_nohz_idle_enter() {
-    let cpu = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): the idle loop is task context — the tick can
+    // preempt it into schedule() between the CPU read and the ts row
+    // store, and the inidle stamp would land on the OLD CPU's row (that
+    // CPU's exit would then clear a stamp it never set, and this CPU's
+    // row keeps a stale inidle that misleads its next stop decision).
+    let p = crate::percpu::pin();
+    let cpu = p.cpu();
     ts_of(cpu).inidle.store(true, Ordering::Release);
+    drop(p);
+    // ct_idle_enter(): from here to the matching exit the cpu is an
+    // extended quiescent state for RCU (kernel/time/tick-sched.c
+    // tick_nohz_idle_enter() -> ct_idle_enter()).
+    crate::sync::rcu::ct_idle_enter();
 }
 
 /// void tick_nohz_idle_exit(void) — clear inidle (state stamp).
 pub fn tick_nohz_idle_exit() {
-    let cpu = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): see tick_nohz_idle_enter.
+    let p = crate::percpu::pin();
+    let cpu = p.cpu();
     ts_of(cpu).inidle.store(false, Ordering::Release);
+    drop(p);
+    // ct_idle_exit(): kernel code runs again — RCU watches this cpu
+    // (kernel/time/tick-sched.c tick_nohz_idle_exit() -> ct_idle_exit()).
+    crate::sync::rcu::ct_idle_exit();
 }
 
 /// The grid period in the nominal read_time() domain (1 s = 10 MHz
@@ -461,7 +536,12 @@ fn grid_period() -> u64 {
 /// same way (and kicks a remote idle CPU via wake_up_nohz_cpu; a
 /// remote CPU here re-evaluates at its own next exit).
 pub fn tick_nohz_rearm_local() {
-    let cpu = crate::arch::cpu_id() as usize;
+    // INV-PCPU-1 (form 1): the rearm decides THIS cpu's grid event — a
+    // stale number re-armed another CPU's timer row (its event fired
+    // spuriously, ours never did). See tick_nohz_idle_enter for the
+    // context shape (idle task, preemptible).
+    let p = crate::percpu::pin();
+    let cpu = p.cpu();
     let now = crate::drivers::timer::read_time();
     let grid = grid_period();
     let ts = ts_of(cpu);
@@ -471,9 +551,11 @@ pub fn tick_nohz_rearm_local() {
         tick_nohz_restart_sched_tick(cpu, now, grid);
     } else {
         // Not stopped and cannot stop: the plain grid-glue arm.
+        let _g = hres_arm_lock();
         let deadline = (now / grid + 1) * grid;
         let hres = crate::timer::hres_next_deadline();
         let deadline = if hres < deadline { hres.max(now + 1) } else { deadline };
         crate::drivers::timer::set_timer(deadline);
     }
+    drop(p); // nothing in this body sleeps (timer programming only)
 }

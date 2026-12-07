@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """egl_probe_boot.py — boot the Rux x86_64 kernel with the OH image's own
 EGL/GLES/KMS stack as init and report the verdict (gbm_probe pattern).
 
@@ -15,7 +18,7 @@ The QEMU gets a monitor socket; after the marker a screendump is taken to
 
 Verdict: EGL_PROBE RESULT: PASS n/n -> rc 0; FAIL -> 1; panic -> 2; timeout -> 3.
 
-Usage: ./egl_probe_boot.py [--timeout 420] [--smp 1] [--mem 2G]
+Usage: ./egl_probe_boot.py [--timeout 420] [--smp 8] [--mem 2G]
 """
 import argparse
 import os
@@ -173,7 +176,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/egl_probe console=ttyS0"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+           "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", args.mem, "-smp", str(args.smp),
            "-display", "none",
            "-device", "virtio-gpu-pci,id=gpu0,xres=720,yres=1280",

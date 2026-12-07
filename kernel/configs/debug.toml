@@ -1,0 +1,46 @@
+# Rux debug-build profile fragment (kernel/configs/debug.toml).
+#
+# The merge_config.sh analogy: `make build DEBUG=1` merges this file over
+# Kernel.toml (build.rs resolution order: Kernel.toml -> config fragments
+# -> build/.config menuconfig overlay). A debug kernel is a DIFFERENT
+# CONFIG FILE, the same way the reference's debug kernels are a different
+# .config — there is deliberately no env-var value override channel.
+#
+# The debug profile arms the WORKING debug set (zero flags to localize on
+# a debug boot):
+#   - the compile-out instrumentation that survives the release gate
+#     (each also needs its Cargo feature, which build/Makefile DEBUG_FEAT
+#     arms in the same build — the build.rs drift warning fires if the
+#     two channels ever disagree),
+#   - the boot-start detectors (khungtaskd, softlockup, schedstats),
+#   - the NMI delivery smoke/diag self-checks (x86_64).
+#
+# Deliberately NOT here (must stay OFF in every default build):
+#   - every drill key (enable_debug_drill_* / enable_debug_grq_wedge /
+#     enable_debug_dlspin_panic): synthetic wedges arm ONLY in explicit
+#     `make build DRILL=<name>` builds — reference discipline, the
+#     self-test injectors are CONFIG options with default n;
+#   - enable_debug_futex_trace: one UART line per futex op floods the
+#     log and contaminates every other instrument — arm it alone when
+#     hunting a futex-protocol bug;
+#   - debug_bootsample_window_secs (stays 0 = sampler compiled but idle):
+#     a debug boot never auto-writes /data/perf.data.
+
+[features]
+# --- compile-out instrumentation (Cargo features armed by DEBUG_FEAT) ---
+enable_debug_lock_owner = true
+enable_debug_taskdump_bt = true
+enable_debug_trace_all = true
+enable_debug_active = true
+enable_debug_dlspin = true
+enable_debug_bootsample = true
+# --- boot-start detectors (compiled in everywhere, config-armed here) ---
+enable_debug_hung_task = true
+enable_debug_softlockup = true
+enable_debug_schedstats = true
+# --- NMI watchdog delivery self-checks (x86_64 hardlockup module) ---
+enable_debug_nmi_smoke = true
+enable_debug_nmi_diag = true
+# --- /proc/filerd (the Rux-only procfs node, X2): release builds hide
+# it, the debug profile keeps it visible ---
+enable_debug_filerd = true

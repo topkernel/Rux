@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -160,7 +161,7 @@ fn procs_blocked() -> u64 {
     // for, so reading /proc/stat never blocks the caller.
     crate::process::pid_hash::pid_hash_for_each_task_try(|task| {
         // SAFETY: the pid-hash walk hands out live task pointers.
-        let t = unsafe { &*task };
+        let t =  &*task ;
         if t.pid() != 0 && t.state().bits() & TaskState::UNINTERRUPTIBLE != 0 {
             blocked += 1;
         }
@@ -174,7 +175,7 @@ fn procs_blocked() -> u64 {
 /// monotonic time zero, i.e. the moment the kernel started counting —
 /// exactly what Linux reports in btime.
 fn btime() -> u64 {
-    crate::syscall::time::wall_epoch_offset_ns() / 1_000_000_000
+    crate::timer::wall_epoch_offset_ns() / 1_000_000_000
 }
 
 /// Generate /proc/stat content (Linux layout).

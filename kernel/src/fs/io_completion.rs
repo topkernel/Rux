@@ -270,7 +270,7 @@ impl IoCompletion {
             // add to queue, preventing lost-wakeup race.
             // might_sleep parity: a softirq-context caller parking here
             // is the count-migration leak's producer class (schedule()
-            // now refuses the switch and names it).
+            // now panics at the switch, SCHEDULE-ATOMIC).
             crate::interrupt::preempt::might_sleep_check("IoCompletion::wait");
             self.wait_queue.prepare_to_wait(current, false, true);
 
@@ -292,6 +292,15 @@ impl IoCompletion {
             // wake. A concurrent complete() between the recheck above and
             // here is caught by the loop-top check on the next iteration
             // only if we get woken — the deadline timer covers that too.
+            //
+            // NO-HEAL (2026-12-04): the old deadline leg kicked the device
+            // and drained once more here and reported success when that
+            // recovered it ("recovered by final kick/drain") — a retry of
+            // a lost kick, i.e. the submission bug papered over at the
+            // failure edge. The reference fails the request at its
+            // timeout (blk-mq -> EIO); it does not re-kick. The final
+            // WALK stays (delivering real landed completions before the
+            // abandon is correctness, not recovery); the kick is gone.
             if (deadline_armed || poll_fallback)
                 && crate::drivers::timer::get_jiffies() >= deadline
             {
@@ -299,13 +308,14 @@ impl IoCompletion {
                 // Same R36-B2 compensation as the recheck exit: a racing
                 // fire may have enqueued us between prepare and finish.
                 crate::sched::dequeue_task(&*current);
-                // Final chance (GSD fix): kick the queue and drain
-                // completions once — recovers lost-kick stalls.
+                // Last consumption of real completions (no re-kick — the
+                // device was kicked at submit; a completion that needs a
+                // second kick is the kick producer's bug and surfaces as
+                // the timeout below).
                 crate::drivers::virtio::vw_report("async-deadline");
-                crate::drivers::virtio::pci_blk_kick_all();
                 crate::drivers::virtio::pci_process_async_completions();
                 if self.done.load(Ordering::Acquire) {
-                    crate::pr_err!("io_completion: recovered by final kick/drain");
+                    crate::pr_err!("io_completion: completion landed unconsumed at deadline (walker lag) — delivered");
                     result = self.status.load(Ordering::Acquire);
                     break;
                 }
@@ -357,34 +367,22 @@ impl IoCompletion {
                     continue;
                 }
             } else {
-                // Sleep-path recover wake + waiter-side rescue (the
-                // VW-EXT4LOCK wedge lesson; mirrors the sync path's
-                // SLEEP_RECOVER_MS discipline in virtio/queue.rs): with
-                // ONLY the wait queue as a wake source, a lost interrupt
-                // engine meant schedule() never returned until the 10 s
-                // deadline — every async batch then cost 10 s while its
-                // completions sat harvested-by-nobody in the used ring.
-                // Arm a short one-shot wakeup so the rescue drain below
-                // runs every 250 ms even with no interrupt at all; the
-                // timer is deleted on wake (a healthy completion in
-                // µs/ms never observes it). Timer-table exhaustion
-                // degrades to the old wake-dependent behavior.
-                const ASYNC_RECOVER_MS: u64 = 250;
-                let rid = {
-                    let pid = crate::sched::get_current_pid();
-                    let at = crate::drivers::timer::get_jiffies()
-                        .saturating_add(msecs_to_jiffies(ASYNC_RECOVER_MS));
-                    crate::timer::add_timer_wakeup(at, pid)
-                };
-                // R54: schedule() now restores the caller's SIE state;
+                // NO-HEAL (2026-12-04): the 250 ms recover-wake arm is
+                // deleted. It existed to re-drive the re-kick/rescue
+                // legs during a silent delivery failure (a lost
+                // interrupt engine kept the waiter asleep until the
+                // 10 s deadline); keeping the wait alive through a dead
+                // engine is exactly the masked-failure shape the
+                // no-heal directive removes. A lost engine now
+                // surfaces at the deadline as ETIMEDOUT with the
+                // abandon protocol. Normal boots (IRQs working) never
+                // observe the difference: completions wake this sleep.
+                // R54: schedule() restores the caller's SIE state;
                 // wait-path callers re-arm explicitly (semaphore.rs
-                // discipline) so ticks/IPIs reach this CPU across the wait
-                // loop.
+                // discipline) so ticks/IPIs reach this CPU across the
+                // wait loop.
                 crate::arch::cpu::restore_irq(true);
                 crate::sched::schedule();
-                if rid != 0 {
-                    crate::timer::del_timer(rid);
-                }
             }
 
             self.wait_queue.finish_wait(current);

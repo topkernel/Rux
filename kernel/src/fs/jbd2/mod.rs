@@ -13,6 +13,7 @@ pub mod types;
 pub mod journal;
 pub mod transaction;
 pub mod commit;
+pub mod kjournald;
 pub mod recovery;
 pub mod checkpoint;
 pub mod revoke;
@@ -42,3 +43,40 @@ pub use transaction::{
 };
 pub use recovery::jbd2_journal_recover;
 pub use revoke::{jbd2_journal_revoke, jbd2_journal_test_revoke};
+
+// Repatriated from the audited fs edges file (unsafe-home2): the per-task
+// journal-handle cell family (INV-EXT4-JHANDLE-1) is fully safe - every
+// arm crosses the verified safe borrow_task/borrow_task_mut edges and
+// touches only the calling task's own cell. Bodies verbatim.
+
+
+/// INV-EXT4-JHANDLE-1 (consolidated): the per-task journal-handle cell
+/// family. sched::current() returns the RUNNING task's pointer; the
+/// handle pointer is stored by the SAME task that created the
+/// transaction, lives on that task's stack for the enclosing ext4 op,
+/// and the set/clear/get rows all run task-local — no cross-task
+/// aliasing exists by construction.
+pub(crate) fn jbd2_handle_set(handle: *mut crate::fs::jbd2::Handle) {
+    if let Some(task) = crate::sched::current() {
+        // SAFETY: INV-EXT4-JHANDLE-1 (same-task cell write).
+        crate::process::edges::borrow_task_mut(task).journal_handle.set(handle);
+    }
+}
+
+
+/// The clear twin of [`jbd2_handle_set`] (INV-EXT4-JHANDLE-1).
+pub(crate) fn jbd2_handle_clear() {
+    if let Some(task) = crate::sched::current() {
+        // SAFETY: INV-EXT4-JHANDLE-1.
+        crate::process::edges::borrow_task_mut(task).journal_handle.set(core::ptr::null_mut());
+    }
+}
+
+
+/// The get twin of [`jbd2_handle_set`] (INV-EXT4-JHANDLE-1).
+pub(crate) fn jbd2_handle_get() -> Option<*mut crate::fs::jbd2::Handle> {
+    let task = crate::sched::current()?;
+    // SAFETY: INV-EXT4-JHANDLE-1.
+    let ptr = crate::process::edges::borrow_task(task).journal_handle.get();
+    if ptr.is_null() { None } else { Some(ptr) }
+}

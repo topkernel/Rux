@@ -33,6 +33,7 @@
 //!   start at the latched value and track virtual time;
 //! - GEN_CFG.LEGACY_RT_CNF (bit 1) must stay CLEAR so the PIT (IRQ0
 //!   fallback tick + calibration window) keeps working.
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -54,29 +55,23 @@ const CFG_ENABLE: u32 = 1;
 
 /// MMIO base (identity-mapped VA) once initialized; 0 = not present.
 static BASE: AtomicU64 = AtomicU64::new(0);
-/// wildwrite-hunt guard cluster: the QUIET-after-init timekeeper
-/// statics live in a page-exclusive 2-page region (page 0 = canary
-/// fill, page 1 = the members) so rux:wildwatch (retired dfx=wildwatch) can clear RW on their
-/// PTEs after init — a wild store then page-faults at the writer's RIP
-/// instead of silently landing (b77/wt1 smashed BASE/BASE_LOCKED here;
-/// read-side healing survives, attribution did not exist). The hot
-/// per-read statics (BASE ready flag, LAST_GOOD) stay OUTSIDE the
-/// cluster: they are legitimately written on every clock read.
+/// Timekeeper statics: each value is stored beside its bitwise
+/// complement and every read cross-checks the pair. All of them are
+/// written once by `init`, with interrupts off and no secondary CPU
+/// online, so an inconsistent pair is a wild write into the kernel
+/// image. The read path reports it and stops; it does not patch the
+/// value back.
 #[repr(C, align(4096))]
 struct WildGuardCluster {
-    /// Pattern-filled by wildwatch::arm, verified from the timer cadence
-    /// (catches PTE-invisible, DMA-class writers). No legitimate access.
-    canary: [u64; 512],
     base_locked: AtomicU64,
     base_locked_inv: AtomicU64,
     div: AtomicU64,
     div_inv: AtomicU64,
     boot_offset: AtomicU64,
     boot_offset_inv: AtomicU64,
-    _pad: [u64; 512 - 6],
+    _pad: [u64; 506],
 }
 static GUARD: WildGuardCluster = WildGuardCluster {
-    canary: [0; 512],
     base_locked: AtomicU64::new(0),
     base_locked_inv: AtomicU64::new(u64::MAX),
     div: AtomicU64::new(0),
@@ -85,12 +80,6 @@ static GUARD: WildGuardCluster = WildGuardCluster {
     boot_offset_inv: AtomicU64::new(u64::MAX),
     _pad: [0; 512 - 6],
 };
-
-/// The guard cluster's VA range (for wildwatch arming/registration).
-pub fn wild_guard_range() -> (usize, usize) {
-    let s = &GUARD as *const WildGuardCluster as usize;
-    (s, core::mem::size_of::<WildGuardCluster>())
-}
 
 /// The value BASE held at successful init. The HPET is a FIXED MMIO
 /// block — this value can never legitimately change after init. b77
@@ -115,9 +104,7 @@ fn BASE_LOCKED_INV() -> &'static AtomicU64 {
 fn DIV() -> &'static AtomicU64 {
     &GUARD.div
 }
-/// Redundant encoding of DIV (bitwise complement). A zeroed DIV would
-/// panic the divide in read_time_nominal; validation heals it back (or
-/// falls back to the q35 constant 10).
+/// Redundant encoding of DIV (bitwise complement).
 #[allow(non_snake_case)]
 fn DIV_INV() -> &'static AtomicU64 {
     &GUARD.div_inv
@@ -134,108 +121,31 @@ fn BOOT_OFFSET() -> &'static AtomicU64 {
 fn BOOT_OFFSET_INV() -> &'static AtomicU64 {
     &GUARD.boot_offset_inv
 }
-/// Per-CPU last accepted reading (monotonic clamp — the clocksource
-/// watchdog analogue). A garbage read that lands below this CPU's last
-/// good time is re-read once and then FROZEN at the last good value
-/// (a brief stall beats a minutes-long jump; the timer wheel's hres
-/// deadlines are absolute, so a backward jump strands every sleeper
-/// until the clock re-reaches the pre-jump value — the dead-stop
-/// morphology). Per-CPU slots avoid a shared-line write on the hottest
-/// path in the system.
-static LAST_GOOD: [AtomicU64; crate::config::MAX_CPUS] =
-    [const { AtomicU64::new(0) }; crate::config::MAX_CPUS];
-
-/// Backward steps up to this size are clamped away as jitter (50 ms in
-/// the nominal 10 MHz tick domain).
-const SMALL_BACKWARD_CLAMP_TICKS: u64 =
-    50 * crate::config::TIMER_CLOCK_FREQ_HZ / 1000;
-
-/// Direct-console heal report, rate-gated to one line per 25 jiffies
-/// (callers may hold the TIMERS lock — R34 discipline: putchar_no_lock
-/// only, never printk from the clock read path).
-fn heal_report(prefix: &[u8], bad: u64, good: u64) {
-    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    let now = crate::drivers::timer::get_jiffies();
-    let last = LAST.load(Ordering::Relaxed);
-    if now.wrapping_sub(last) < 25 {
-        return;
-    }
-    if LAST
-        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    for &b in prefix {
-        crate::console::putchar_no_lock(b);
-    }
-    let mut v = bad;
-    for _ in 0..16 {
-        let nb = (v >> 60) as u8;
-        crate::console::putchar_no_lock(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-        v <<= 4;
-    }
-    crate::console::putchar_no_lock(b'-');
-    crate::console::putchar_no_lock(b'>');
-    let mut v = good;
-    for _ in 0..16 {
-        let nb = (v >> 60) as u8;
-        crate::console::putchar_no_lock(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-        v <<= 4;
-    }
-    crate::console::putchar_no_lock(b'\n');
+/// A timekeeper pair that does not match: report both halves and stop.
+/// The clock read path may run with the TIMERS lock held (R34
+/// discipline: direct console only, never printk).
+fn bug_guard(what: &[u8], value: u64, complement: u64) -> ! {
+    use core::fmt::Write;
+    let mut w = crate::debug::backtrace::ConsoleWriter::new();
+    let _ = write!(
+        w,
+        "BUG: hpet timekeeper static corrupted: {} value={:#x} complement={:#x}\n",
+        core::str::from_utf8(what).unwrap_or("?"),
+        value,
+        complement
+    );
+    crate::bug!()
 }
 
-/// Validate the locked base against its complement copy. Returns the
-/// alias VA to read, healing the pair (or falling back to the fixed q35
-/// alias) when a wild write has touched either half.
+/// The MMIO base to read, cross-checked against its complement copy.
+#[inline]
 fn validated_read_base() -> usize {
     let locked = BASE_LOCKED().load(Ordering::Acquire);
     let inv = BASE_LOCKED_INV().load(Ordering::Acquire);
-    if locked != 0 && locked == !inv {
-        return locked as usize;
+    if locked == 0 || locked != !inv {
+        bug_guard(b"base", locked, inv);
     }
-    // Corrupt pair: a wild write hit BASE_LOCKED and/or its complement.
-    // Fall back to the fixed q35 alias — the correct block on this
-    // platform (the ACPI table reports the same 0xFED00000) — and heal
-    // the pair so later reads take the fast path again. If the locked
-    // value merely lost its complement (still plausible), keep it.
-    let fallback = {
-        use crate::arch::mm::memory_layout::device_alias;
-        device_alias(HPET_FIXED_BASE as u64) as usize
-    };
-    let good = if locked != 0 && (locked as usize) & 0xFFF == 0 {
-        // Address still looks structurally valid: re-affirm it.
-        locked
-    } else {
-        fallback as u64
-    };
-    heal_report(b"hpet: clock base healed ", locked, good);
-    // wildwatch: the guard cluster is RO while the tripwire is armed.
-    // Under RO the pair cannot have been scribbled through any
-    // PTE-visible path, so this branch means a PTE-invisible writer
-    // (see WILDWATCH-CANARY) — re-writing the pair would fault on the
-    // RO page and masquerade as the wild writer. Skip the stores; the
-    // fast path re-validates every read and the fallback above already
-    // returns a good address.
-    if !guard_armed() {
-        BASE_LOCKED().store(good, Ordering::Release);
-        BASE_LOCKED_INV().store(!good, Ordering::Release);
-    }
-    BASE.store(good, Ordering::Release);
-    good as usize
-}
-
-/// True while rux:wildwatch (retired dfx=wildwatch) holds the guard cluster read-only.
-fn guard_armed() -> bool {
-    #[cfg(feature = "x86_64")]
-    {
-        crate::dfx::wildwatch::is_armed(&GUARD.base_locked as *const AtomicU64 as usize)
-    }
-    #[cfg(not(feature = "x86_64"))]
-    {
-        false
-    }
+    locked as usize
 }
 
 /// True once the HPET is the active timekeeper.
@@ -248,16 +158,18 @@ pub fn ready() -> bool {
 ///
 /// SAFETY (caller): `base` must be an initialized, mapped HPET block.
 #[inline]
-unsafe fn r32(base: usize, off: usize) -> u32 {
-    unsafe { core::ptr::read_volatile((base + off) as *const u32) }
+fn r32(base: usize, off: usize) -> u32 {
+    // INV-MMIO-1: the HPET register file is mapped at the fixed alias
+    // this module computes (see init); single u32 inside that mapping.
+    crate::safety::mmio::MmioRegion::new(base + off, 4).read_u32(0)
 }
 
 /// 32-bit MMIO write at `base + off`.
 ///
 /// SAFETY (caller): `base` must be an initialized, mapped HPET block.
 #[inline]
-unsafe fn w32(base: usize, off: usize, v: u32) {
-    unsafe { core::ptr::write_volatile((base + off) as *mut u32, v) }
+fn w32(base: usize, off: usize, v: u32) {
+    crate::safety::mmio::MmioRegion::new(base + off, 4).write_u32(0, v)
 }
 
 /// Read the 64-bit main counter (two 32-bit halves).  The HPET-spec
@@ -270,101 +182,37 @@ unsafe fn w32(base: usize, off: usize, v: u32) {
 /// after ~5.8 kyr, so u64 arithmetic needs no wrap handling.
 #[inline]
 pub fn read_counter() -> u64 {
-    // The read address is DERIVED from the validated locked pair, never
-    // from BASE alone (wt1 capture: BASE and the old BASE-vs-LOCKED
-    // comparison were both defeated by one smash of the adjacent
-    // statics). BASE stays a pure ready flag here.
+    // The read address comes from the validated locked pair; BASE is
+    // only the ready flag.
     let base = validated_read_base();
-    // Re-arm the ready flag if a wild write zeroed it (ready()==false
-    // would degrade read_time() to the coarse jiffies fallback).
-    if BASE.load(Ordering::Acquire) as usize != base {
-        BASE.store(base as u64, Ordering::Release);
-    }
     loop {
         // SAFETY: validated_read_base returned a validated, mapped block.
-        let hi1 = unsafe { r32(base, HPET_CNTR_HI) } as u64;
-        let lo = unsafe { r32(base, HPET_CNTR_LO) } as u64;
-        let hi2 = unsafe { r32(base, HPET_CNTR_HI) } as u64;
+        let hi1 =  r32(base, HPET_CNTR_HI)  as u64;
+        let lo =  r32(base, HPET_CNTR_LO)  as u64;
+        let hi2 =  r32(base, HPET_CNTR_HI)  as u64;
         if hi1 == hi2 {
             return (hi1 << 32) | lo;
         }
     }
 }
 
-/// Current time in the nominal CLOCK_FREQ domain (HPET-based), hardened
-/// against the wild-write engine:
-///  1. the counter address is derived from the validated locked pair
-///     (fallback: fixed q35 alias);
-///  2. DIV is validated (a zeroed DIV must panic-proof fall back);
-///  3. BOOT_OFFSET is validated against its complement copy;
-///  4. the result is clamped monotonic per CPU — a garbage read that
-///     lands below this CPU's last accepted value is re-read once and
-///     then FROZEN (never jump the clock backward: hres deadlines are
-///     absolute, a backward jump strands every sleeper).
+/// Current time in the nominal CLOCK_FREQ domain (HPET-based). The
+/// three timekeeper statics (base, divisor, boot offset) are
+/// cross-checked against their complement copies; a mismatch is
+/// reported and stops the kernel.
 #[inline]
 pub fn read_time_nominal() -> u64 {
-    let div = {
-        let d = DIV().load(Ordering::Acquire);
-        let dinv = DIV_INV().load(Ordering::Acquire);
-        if d != 0 && d == !dinv {
-            d
-        } else {
-            // Scribbled (or zeroed): heal with the q35 constant — the
-            // platform's only validated divisor (init rejects hardware
-            // whose period is not an integer multiple of the nominal
-            // domain, and this kernel targets QEMU q35/virt).
-            const QEMU_DIV: u64 = 10; // 100 MHz HPET / 10 MHz nominal
-            heal_report(b"hpet: clock div healed ", d, QEMU_DIV);
-            if !guard_armed() {
-                // (see validated_read_base: no stores onto the RO guard)
-                DIV().store(QEMU_DIV, Ordering::Release);
-                DIV_INV().store(!QEMU_DIV, Ordering::Release);
-            }
-            QEMU_DIV
-        }
-    };
-    let offset = {
-        let o = BOOT_OFFSET().load(Ordering::Acquire);
-        let oinv = BOOT_OFFSET_INV().load(Ordering::Acquire);
-        if o == !oinv {
-            o
-        } else {
-            // Complement lost: the plain value is the better guess (a
-            // smashed value usually reads as a pointer, not the small
-            // early-boot offset; the monotonic clamp below catches any
-            // residual poison anyway). Heal the pair.
-            heal_report(b"hpet: clock offset healed ", oinv, o);
-            if !guard_armed() {
-                BOOT_OFFSET_INV().store(!o, Ordering::Release);
-            }
-            o
-        }
-    };
-    let raw = read_counter() / div + offset;
-
-    // Per-CPU monotonic guard (clocksource watchdog analogue). The read
-    // is already address/DIV/offset validated; what remains is read
-    // jitter and transient residual poison:
-    //  - a SMALL backward step (<= 50 ms) is clamped to the last good
-    //    value (tearing/rounding artifacts must never move the clock
-    //    back — hres deadlines are absolute);
-    //  - a LARGE backward step is a CORRECTION (e.g. a forward-poisoned
-    //    value was accepted a moment before validation healed the
-    //    offset) and is HONORED — freezing at a poisoned-high value
-    //    would stall the clock forever. Logged so the event is visible.
-    let cpu = crate::arch::cpu_id() as usize;
-    if cpu >= crate::config::MAX_CPUS {
-        return raw;
+    let div = DIV().load(Ordering::Acquire);
+    let div_inv = DIV_INV().load(Ordering::Acquire);
+    if div == 0 || div != !div_inv {
+        bug_guard(b"div", div, div_inv);
     }
-    let last = LAST_GOOD[cpu].load(Ordering::Acquire);
-    if raw >= last.saturating_sub(SMALL_BACKWARD_CLAMP_TICKS) {
-        let accept = raw.max(last);
-        LAST_GOOD[cpu].store(accept, Ordering::Release);
-        return accept;
+    let offset = BOOT_OFFSET().load(Ordering::Acquire);
+    let offset_inv = BOOT_OFFSET_INV().load(Ordering::Acquire);
+    if offset != !offset_inv {
+        bug_guard(b"boot offset", offset, offset_inv);
     }
-    heal_report(b"hpet: clock corrected backward ", last, raw);
-    LAST_GOOD[cpu].store(raw, Ordering::Release);
-    raw
+    read_counter() / div + offset
 }
 
 /// Discover, enable, and verify the HPET.  Idempotent; returns true when
@@ -407,9 +255,10 @@ pub fn init() -> bool {
                 | crate::arch::mm::pagetable::PageTableEntry::ACCESSED
                 | crate::arch::mm::pagetable::PageTableEntry::DIRTY
                 | crate::arch::mm::pagetable::PageTableEntry::IO;
-            // SAFETY: mapping one uncached alias page for the HPET block
-            // in the kernel half (reserved firmware region, never RAM).
-            unsafe {
+            // Mapping one uncached alias page for the HPET block in the
+            // kernel half (reserved firmware region, never RAM) — the
+            // map walker is a safe fn since round 1.
+            {
                 let va = 0xffff_8a00_0000_0000u64 + (base as u64 & 0xF_FFFF_F000);
                 crate::arch::mm::mmu_init::map_kernel_region(
                     va,
@@ -429,11 +278,11 @@ pub fn init() -> bool {
     // period within the HPET spec bound (<= 100 ns) and an integer
     // multiple of the nominal 10 MHz domain.
     // SAFETY: base validated above.
-    let id = unsafe { r32(base, HPET_ID) };
+    let id =  r32(base, HPET_ID) ;
     if id >> 16 == 0 || id & ID_COUNT_SIZE_CAP == 0 {
         return false;
     }
-    let period_fs = unsafe { r32(base, HPET_ID + 4) } as u64;
+    let period_fs =  r32(base, HPET_ID + 4)  as u64;
     // 1 fs .. 100 ns; zero or huge periods mean no HPET / broken model.
     if period_fs == 0 || period_fs > 100_000_000 {
         return false;
@@ -449,8 +298,8 @@ pub fn init() -> bool {
     // Enable the main counter (LEGACY stays clear: the PIT must keep
     // ticking for the IRQ0 fallback path and the TSC/LAPIC calibration).
     // SAFETY: base validated above.
-    let cfg = unsafe { r32(base, HPET_CFG) };
-    unsafe { w32(base, HPET_CFG, cfg | CFG_ENABLE) };
+    let cfg =  r32(base, HPET_CFG) ;
+     w32(base, HPET_CFG, cfg | CFG_ENABLE) ;
 
     // Verify it actually counts: at >= 10 MHz the counter must advance
     // during a short bounded spin.  Retry with a longer spin before
@@ -458,12 +307,12 @@ pub fn init() -> bool {
     let mut ok = false;
     for spin in [20_000u64, 2_000_000] {
         // SAFETY: base validated above.
-        let c0 = unsafe { read_counter_raw(base) };
+        let c0 =  read_counter_raw(base) ;
         for _ in 0..spin {
             core::hint::spin_loop();
         }
         // SAFETY: base validated above.
-        let c1 = unsafe { read_counter_raw(base) };
+        let c1 =  read_counter_raw(base) ;
         if c1 > c0 {
             ok = true;
             break;
@@ -472,17 +321,14 @@ pub fn init() -> bool {
     if !ok {
         // Disable again — do not leave a half-initialized counter.
         // SAFETY: base validated above.
-        unsafe { w32(base, HPET_CFG, cfg) };
+         w32(base, HPET_CFG, cfg) ;
         return false;
     }
 
     // Publish: offset first (the pre-HPET clock value at the switch
     // instant), then the base that flips read_time() onto the HPET.
     // Interrupts are off and APs are parked, so this is race-free.
-    // The complement copies arm the read-path validation (wt1: the
-    // wild-write engine took BASE and BASE_LOCKED together — adjacent
-    // statics — and poisoned every clock read; the pair + fixed-alias
-    // fallback make the read path derive a good address regardless).
+    // The complement copies arm the read-path cross-check.
     let continuity = crate::drivers::timer::x86_64::pre_hpet_time();
     DIV().store(div, Ordering::Release);
     DIV_INV().store(!div, Ordering::Release);
@@ -514,7 +360,7 @@ pub fn calibrate_tsc() -> bool {
         let dinv = DIV_INV().load(Ordering::Acquire);
         let o = BOOT_OFFSET().load(Ordering::Acquire);
         if d == 0 || d != !dinv {
-            return false; // unhealed clock — keep the MMIO path
+            return false; // not a validated clock — keep the MMIO path
         }
         (d, o)
     };
@@ -558,8 +404,8 @@ pub fn calibrate_tsc() -> bool {
 /// when the 429 s high-half boundary lands mid-read.
 ///
 /// SAFETY (caller): `base` must be a mapped HPET block.
-unsafe fn read_counter_raw(base: usize) -> u64 {
-    unsafe {
+fn read_counter_raw(base: usize) -> u64 {
+    
         let hi1 = r32(base, HPET_CNTR_HI) as u64;
         let lo = r32(base, HPET_CNTR_LO) as u64;
         let hi2 = r32(base, HPET_CNTR_HI) as u64;
@@ -570,5 +416,5 @@ unsafe fn read_counter_raw(base: usize) -> u64 {
             let lo = r32(base, HPET_CNTR_LO) as u64;
             (hi << 32) | lo
         }
-    }
+    
 }

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -10,6 +11,10 @@
 //! - /proc/[pid]/stat - Process statistics
 //! - /proc/[pid]/fd/ - File descriptors
 
+// (INV-PROC-PIN-1: the PinnedTask family — the task is pinned at
+// construction (pid_hash_lookup_pinned/task_refcnt+), released only in
+// Drop; every generate_* reader and the mm-read rows go through the
+// pin/TaskBorrow borrow; the target mm rides the aspace Arc.)
 use alloc::vec::Vec;
 use alloc::string::String;
 use alloc::format;
@@ -32,6 +37,23 @@ pub fn is_valid_pid(pid: u64) -> bool {
     }
     use crate::process::{current_pid, find_task_by_pid};
     current_pid() as u64 == pid || find_task_by_pid(pid as u32).is_some()
+}
+
+/// True when `pid` is a thread-group leader (tid == tgid).
+///
+/// The top level of /proc names leaders only: the reference's
+/// proc_pid_readdir walks next_tgid and proc_pid_lookup resolves
+/// PIDTYPE_TGID, so /proc/<tid> of a non-leader thread is ENOENT and
+/// never appears in a readdir. Threads are reached through
+/// /proc/[pid]/task/<tid>. Listing threads here made every task-table
+/// walk in userspace count them as processes (`ps aux` printed one row
+/// per thread, `ls /proc` and pgrep returned thread ids).
+pub fn is_thread_group_leader(pid: u32) -> bool {
+    use crate::process::find_task_by_pid;
+    match find_task_by_pid(pid) {
+        Some(t) => t.pid() == t.tgid(),
+        None => false,
+    }
 }
 
 /// Parse PID from directory name.
@@ -146,10 +168,10 @@ impl PinnedTask {
         if p.is_null() { None } else { Some(PinnedTask { ptr: p }) }
     }
     fn get(&mut self) -> &'static mut crate::process::task::Task {
-        // SAFETY: pinned at construction; released only in Drop. The
+        // pinned at construction; released only in Drop. The
         // 'static lifetime mirrors find_task_by_pid's contract — the pin
         // extends the slot's validity for the whole borrow.
-        unsafe { &mut *self.ptr }
+        crate::process::edges::borrow_task_mut(self.ptr)
     }
 }
 impl core::ops::Drop for PinnedTask {
@@ -183,42 +205,37 @@ pub fn generate_comm(pid: u64) -> Vec<u8> {
     }
 }
 
-/// Generate /proc/[pid]/cgroup content (U2).
+/// Generate /proc/[pid]/cgroup content: one unified-hierarchy line,
+/// `0::<path>`, where `<path>` is the cgroup the task is really in.
 ///
-/// When NO cgroup2 hierarchy is mounted the file is EMPTY — reference
-/// kernels list mounted hierarchies only, and systemd's
-/// cg_pid_get_path() translates the empty read into -ENOMEDIUM
-/// ("cgroup2 not mounted").
+/// The path is the task's membership in sched::cgroup — the node a
+/// `echo <pid> > cgroup.procs` write attached it to, inherited by fork
+/// ("/" for an unattached task: kernel threads and the usermode helpers
+/// they spawn, which the reference keeps in the root cgroup as well).
 ///
-/// When the hierarchy is mounted, each task reports a per-task user
-/// slice path (`/user.slice/user-<uid>.slice/user@<uid>.service`)
-/// instead of the root group. Two reasons (gdm bring-up r74):
+/// It used to be assembled from the task's uid instead
+/// (`/user.slice/user-<uid>.slice/user@<uid>.service` for every task,
+/// gdm bring-up r74/r17b). That stood in for a working hierarchy in two
+/// places but named no real cgroup, and logind resolves a session from
+/// the caller's cgroup path (manager_get_session_by_pid ->
+/// cg_pid_get_session): every "PID does not belong to any known
+/// session" answer, the X server's failed logind integration, and every
+/// session-scope walk that found no members came from it. Both original
+/// reasons hold with the real path:
 ///
-/// 1. sd-bus creds AUGMENTATION (systemd 249 bus-creds.c): every
-///    SD_BUS_CREDS_OWNER_UID query — logind's
-///    /org/freedesktop/login1/user/self dispatch, which the gdm
-///    greeter's gnome-shell needs to build its LoginManager proxy —
-///    resolves the owner uid by parsing the task's cgroup path
-///    (cg_path_get_owner_uid wants a `user-<uid>.slice` component).
-///    The bare "0::/" root path does not parse; before this fix the
-///    user/self GetAll died of -ENOMEDIUM at cg_unified_cached()
-///    instead (statfs on the unmounted /sys/fs/cgroup) — gnome-shell
-///    then crashed with "this._userProxy.Display is null"
-///    (loginManager.js:111) and gdm looped the greeter forever.
+/// 1. sd-bus owner-uid augmentation (bus-creds.c, cg_path_get_owner_uid
+///    wants a `user-<uid>.slice` component): a session's processes are
+///    in `/user.slice/user-<uid>.slice/session-<id>.scope`, which parses;
+///    a system service has no owner uid on the reference either.
+/// 2. udevd's idle worker cleanup (cg_kill on its own cgroup): udevd is
+///    in `/system.slice/systemd-udevd.service`, its workers in the `udev`
+///    child — the sweep reaches only those.
 ///
-/// 2. udevd storm immunity (gdm bring-up r17b): with "0::/" for
-///    every task, udevd (sd_booted()>0) recorded the ROOT cgroup as
-///    its own and its idle cleanup cg_kill()ed the whole root
-///    cgroup.procs list — the silent mass-kill storm. The fabricated
-///    per-task directories do NOT exist in the hierarchy, so any
-///    cg_kill() against them hits cgroup.procs ENOENT, which
-///    cg_kill_items() treats as an empty group (no-op). No task ever
-///    names the root group either, so nothing sweeps it.
-///
-/// PID 1 reports `/init.scope`: cg_get_root_path() strips that suffix
-/// so every other task's path shifts against "/" (the reference
-/// layout for a systemd-managed box; the strip keeps the arithmetic
-/// correct with runit as PID 1 too).
+/// PID 1 reports `/init.scope` once the init system has moved itself
+/// there (it starts in the root cgroup, like every boot task):
+/// cg_get_root_path() strips that suffix so every other task's path
+/// shifts against "/" (the strip keeps the arithmetic correct with
+/// runit as PID 1 too).
 pub fn generate_cgroup(pid: u64) -> Vec<u8> {
     // The cgroup2 mount flag is only set after systemd mounts it, but
     // systemd reads /proc/self/cgroup BEFORE its own mount (to determine
@@ -226,28 +243,23 @@ pub fn generate_cgroup(pid: u64) -> Vec<u8> {
     // (init_cgroupfs runs from the boot path), so the content is valid
     // from the start — don't gate on the mount flag (noble-desktop
     // "Cannot determine cgroup" freeze, 2026-11-13).
-    if false {
-        return Vec::new();
-    }
-    if pid == 1 {
-        return b"0::/init.scope\n".to_vec();
-    }
-    // Effective uid of the task (0 for kernel threads / lookup races).
     let mut pinned;
     let task = if crate::process::current_pid() as u64 == pid {
         crate::process::current_task()
     } else {
         pinned = match PinnedTask::lookup(pid as u32) {
             Some(g) => g,
-            None => return b"0::/user.slice/user-0.slice/user@0.service\n".to_vec(),
+            // No such task: the reference has no /proc/[pid] directory at
+            // all. An empty line keeps the file readable for a racing reader.
+            None => return Vec::new(),
         };
         Some(pinned.get())
     };
-    let euid = match task {
-        Some(t) => t.cred().euid,
-        None => 0,
+    let path = match task {
+        Some(t) => crate::sched::cgroup::task_cgroup_path(t as *mut _ as *const _),
+        None => alloc::string::String::from("/"),
     };
-    alloc::format!("0::/user.slice/user-{euid}.slice/user@{euid}.service\n").into_bytes()
+    alloc::format!("0::{path}\n").into_bytes()
 }
 
 /// Generate /proc/[pid]/status content
@@ -314,7 +326,7 @@ pub fn generate_status(pid: u64) -> Vec<u8> {
     // count — single-threaded processes report 1, CLONE_THREAD groups
     // report the leader's nr_threads).
     let threads = {
-        let leader = unsafe { &*task.group_leader_ptr() };
+        let leader = crate::process::edges::borrow_task(task.group_leader_ptr());
         leader.nr_threads().max(1)
     };
 
@@ -479,15 +491,15 @@ fn read_target_user_mm(
     while remaining > 0 {
         // SAFETY: root_ppn belongs to the pinned target mm (callers hold
         // a PinnedTask or are the current task); walk is read-only.
-        let Some((ppn, _pte)) = (unsafe { PageTableWalker::walk(root_ppn, va) }) else {
+        let Some((ppn, _pte)) = ( PageTableWalker::walk(root_ppn, va) ) else {
             break; // unmapped — truncated content, not a kernel error
         };
         let in_page_off = (va & 0xFFF) as usize;
         let copy = core::cmp::min(remaining, 4096 - in_page_off);
-        // SAFETY: ppn<<12+off is a mapped user page of the target; the
+        // ppn<<12+off is a mapped user page of the target; the
         // kernel linear mapping makes it readable here.
         let src = phys_to_virt(PhysAddr::new((ppn << 12) + in_page_off as u64)).0 as *const u8;
-        let chunk = unsafe { core::slice::from_raw_parts(src, copy) };
+        let chunk = crate::fs::edges::lin_slice(src, copy);
         out.extend_from_slice(chunk);
 
         remaining -= copy;
@@ -581,6 +593,245 @@ pub fn generate_schedstat(pid: u64) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Kernel text segment bounds for the parked-stack scans — the same
+/// discipline the hung-task HUNG-STK scan and taskdump::parked_kstack_syms
+/// use (the two arch linker scripts spell the bounds differently).
+fn text_bounds() -> (u64, u64) {
+    #[cfg(feature = "x86_64")]
+    extern "C" {
+        static __stext: u8;
+        static __etext: u8;
+    }
+    #[cfg(not(feature = "x86_64"))]
+    extern "C" {
+        static _stext: u8;
+        static _etext: u8;
+    }
+    #[cfg(feature = "x86_64")]
+    let lo = core::ptr::addr_of!(__stext) as u64;
+    #[cfg(feature = "x86_64")]
+    let hi = core::ptr::addr_of!(__etext) as u64;
+    #[cfg(not(feature = "x86_64"))]
+    let lo = core::ptr::addr_of!(_stext) as u64;
+    #[cfg(not(feature = "x86_64"))]
+    let hi = core::ptr::addr_of!(_etext) as u64;
+    (lo, hi)
+}
+
+/// The task's kernel-text words on its parked kernel stack, innermost
+/// (nearest the saved switch sp) first. Empty for a task that is on CPU
+/// (its stack words belong to the live frame chain, not a parked chain)
+/// or whose saved sp is not a canonical kernel stack pointer.
+///
+/// The walk is the bounds-checked KernelStackWindow read (INV-WINDOW-*)
+/// over the task's own stack pages, identical in discipline to the
+/// hung-task report and sysrq per-CPU scans; the Task pin (PinnedTask)
+/// keeps the pages alive for the duration.
+fn parked_stack_words(task: &crate::process::task::Task) -> Vec<u64> {
+    let mut out = Vec::new();
+    let thsp = task.thread().sp;
+    if (thsp >> 48) != 0xffff || (thsp & 7) != 0 || thsp <= 0x1000 {
+        return out;
+    }
+    // On-CPU task: the saved sp belongs to the switch machinery of a
+    // LIVE frame chain, and reading a running task's stack races its
+    // execution — the reference renders /proc/[pid]/stack empty for
+    // running tasks too (its reader refuses unless the task is not on
+    // a cpu).
+    if task.on_cpu() {
+        return out;
+    }
+    let (lo, hi) = text_bounds();
+    let top = match task.kernel_stack_top_checked() {
+        Some(t) => t,
+        None => return out,
+    };
+    let Some(win) =
+        crate::safety::frame::KernelStackWindow::new(top - crate::config::KERNEL_STACK_SIZE, top)
+    else {
+        return out;
+    };
+    for k in 0..512 {
+        let v = match win.read_u64(thsp as usize + k * 8) {
+            Some(v) => v,
+            None => break,
+        };
+        if v >= lo && v < hi && (v & 1) == 0 {
+            out.push(v);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// /proc/[pid]/stack — the task's parked kernel-stack backtrace (the
+/// reference's CONFIG_STACKTRACE fs/proc/stack.c shape):
+/// `[<0xaddr>] symbol+0xoff/0xsize` per line, innermost first. A task
+/// running on a CPU renders an empty file, like the reference's.
+pub fn generate_stack(pid: u64) -> Vec<u8> {
+    use crate::process::{current_pid, current_task};
+    use core::fmt::Write as _;
+
+    let task = if current_pid() as u64 == pid {
+        current_task()
+    } else {
+        match PinnedTask::lookup(pid as u32) {
+            Some(mut g) => Some(g.get()),
+            None => return Vec::new(),
+        }
+    };
+    let Some(task) = task else { return Vec::new() };
+    let mut s = String::new();
+    for v in parked_stack_words(task) {
+        let _ = write!(s, "[<{:#x}>] {}\n", v, crate::debug::ksyms::format_symbol(v));
+    }
+    s.into_bytes()
+}
+
+/// The wait-channel symbol for /proc/[pid]/wchan and stat field 35: the
+/// innermost kernel-text word on the task's parked stack, symbolized
+/// ("0" when none — running task, no canonical sp, or no text words).
+/// The reference resolves wchan from the scheduler's per-park symbol;
+/// Rux derives it from the parked chain the same way its hung-task and
+/// sysrq diagnostics do.
+fn wchan_symbol(task: &crate::process::task::Task) -> String {
+    match parked_stack_words(task).first() {
+        Some(v) => {
+            // A parked task's innermost surviving text word sits in the
+            // context-switch machinery (schedule / the wait stitch); the
+            // reference's wchan convention wants just the function name.
+            match crate::debug::ksyms::lookup(*v) {
+                Some((name, _, _)) => String::from(name),
+                None => alloc::format!("{:#x}", v),
+            }
+        }
+        None => String::from("0"),
+    }
+}
+
+/// /proc/[pid]/wchan — one line, the symbol name of the function the
+/// task is blocked in ("0" if not blocked in kernel text).
+pub fn generate_wchan(pid: u64) -> Vec<u8> {
+    use crate::process::{current_pid, current_task};
+
+    let task = if current_pid() as u64 == pid {
+        current_task()
+    } else {
+        match PinnedTask::lookup(pid as u32) {
+            Some(mut g) => Some(g.get()),
+            None => return Vec::new(),
+        }
+    };
+    let Some(task) = task else { return Vec::new() };
+    let mut s = wchan_symbol(task);
+    s.push('\n');
+    s.into_bytes()
+}
+
+/// /proc/[pid]/syscall — the syscall the task is parked in (the
+/// reference's fs/proc/base.c proc_pid_syscall, the M44 fill). Shapes:
+///
+/// - `running` — the task is on a CPU (or is the reader itself): the
+///   reference's task_current_syscall -EAGAIN path;
+/// - `nr 0xarg0 0xarg1 0xarg2 0xarg3 0xarg4 0xarg5 0xsp 0xpc` — an
+///   in-syscall task (nr DECIMAL, everything else hex, the reference
+///   printf grammar);
+/// - `-1 0xsp 0xpc` — parked outside a syscall.
+///
+/// Frame evidence per arch:
+/// - riscv64: the saved scause (PtRegs.cause == 8 = supervisor
+///   syscall) says the frame is a syscall frame; nr = a7, args =
+///   orig_a0 a1..a5, sp = sp, pc = epc.
+/// - x86_64: the reference's orig_ax=-1-on-non-syscall-entry
+///   convention (TRAP_STUB pushes $-1 into the slot, the SYSCALL stub
+///   pushes the nr); args = rdi rsi rdx r10 r8 r9, sp = rsp, pc = rip.
+///
+/// A task on a CPU renders `running` before the frame is touched (a
+/// live frame is mid-flight — the same discipline as /proc/[pid]/stack).
+pub fn generate_syscall(pid: u64) -> Vec<u8> {
+    use crate::process::{current_pid, current_task};
+    use alloc::string::ToString;
+
+    let task = if current_pid() as u64 == pid {
+        current_task()
+    } else {
+        match PinnedTask::lookup(pid as u32) {
+            Some(mut g) => Some(g.get()),
+            None => return Vec::new(),
+        }
+    };
+    let Some(task) = task else { return Vec::new() };
+    if task.on_cpu() {
+        return b"running\n".to_vec();
+    }
+    let Some(regs) = task.pt_regs_ref() else {
+        return b"running\n".to_vec();
+    };
+
+    // Arch-narrowed (nr, args, sp, pc) + in_syscall flag.
+    #[cfg(feature = "riscv64")]
+    let (nr, args, sp, pc) = {
+        let in_syscall = regs.cause == 8;
+        (
+            if in_syscall { regs.a7 as i64 } else { -1 },
+            [
+                regs.orig_a0, regs.a1, regs.a2, regs.a3, regs.a4, regs.a5,
+            ],
+            regs.sp,
+            regs.epc,
+        )
+    };
+    #[cfg(feature = "x86_64")]
+    let (nr, args, sp, pc) = {
+        let nr = regs.syscall_nr(); // orig_rax; -1 = not a syscall frame
+        (
+            nr,
+            [
+                regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9,
+            ],
+            regs.rsp,
+            regs.rip,
+        )
+    };
+    #[cfg(feature = "aarch64")]
+    let (nr, args, sp, pc) = {
+        // syscallno (x8) is only meaningful on SVC frames; the ESR EC
+        // field distinguishes them (0x15 = SVC from AArch64) the way the
+        // reference's arm64 syscall_get_nr consumers do. Non-SVC frames
+        // report the -1 row (the reference's arm64 entry also leaves
+        // syscallno stale otherwise).
+        let esr_ec = (regs.esr >> 26) & 0x3f;
+        let in_syscall = esr_ec == 0x15 && regs.user_mode();
+        (
+            if in_syscall { regs.syscall_nr() } else { -1 },
+            regs.syscall_args(),
+            regs.sp,
+            regs.pc,
+        )
+    };
+
+    let mut out = alloc::string::String::new();
+    if nr < 0 {
+        core::fmt::write(
+            &mut out,
+            format_args!("-1 0x{:x} 0x{:x}\n", sp, pc),
+        )
+        .ok();
+    } else {
+        core::fmt::write(
+            &mut out,
+            format_args!(
+                "{} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}\n",
+                nr, args[0], args[1], args[2], args[3], args[4], args[5], sp, pc
+            ),
+        )
+        .ok();
+    }
+    out.into_bytes()
+}
+
 pub fn generate_stat(pid: u64) -> Vec<u8> {
     use crate::process::{current_task, current_pid, find_task_by_pid};
     use alloc::string::ToString;
@@ -598,7 +849,7 @@ pub fn generate_stat(pid: u64) -> Vec<u8> {
 
     let (name_str, ppid, state_ch, vsize_pages, rss_pages, sig_mask, exit_code,
          utime, stime, cutime, cstime, priority, nice, threads, processor, policy,
-         min_flt, maj_flt, start_jiffies) = match task {
+         min_flt, maj_flt, start_jiffies, wchan_sym) = match task {
         Some(t) => {
             let ch = task_state_char(&t) as char;
             let vsize = t.address_space_arc().map(|mm| mm.total_vm()).unwrap_or(0);
@@ -619,7 +870,7 @@ pub fn generate_stat(pid: u64) -> Vec<u8> {
             let nice = t.nice();
             let prio = 120 - nice;
             let threads = {
-                let leader = unsafe { &*t.group_leader_ptr() };
+                let leader = crate::process::edges::borrow_task(t.group_leader_ptr());
                 leader.nr_threads().max(1)
             };
             // SchedPolicy already uses Linux's SCHED_* numbering
@@ -633,12 +884,16 @@ pub fn generate_stat(pid: u64) -> Vec<u8> {
                 t.maj_flt.load(Relaxed),
                 t.start_jiffies.load(Relaxed),
             );
+            // Field 35 wchan: the symbol the task is blocked in (the
+            // reference renders the wait-channel symbol here; "0" for a
+            // task not parked in kernel text).
+            let wc = wchan_symbol(&t);
             (task_comm(&t).into_owned(), t.ppid(), ch, vsize, rss, sigmask, ec,
              ticks.0, ticks.1, ticks.2, ticks.3, prio, nice, threads, processor, policy,
-             faults.0, faults.1, faults.2)
+             faults.0, faults.1, faults.2, wc)
         }
         None => (alloc::string::String::from("unknown"), 0, 'X', 0, 0, 0, 0,
-                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, alloc::string::String::from("0")),
     };
 
     // Linux's /proc/[pid]/stat has exactly 52 fields (verified against a
@@ -690,7 +945,7 @@ pub fn generate_stat(pid: u64) -> Vec<u8> {
     fields.push("0".into()); // 32 blocked
     fields.push("0".into()); // 33 sigignore
     fields.push("0".into()); // 34 sigcatch
-    fields.push("0".into()); // 35 wchan
+    fields.push(wchan_sym); // 35 wchan
     fields.push("0".into()); // 36 nswap
     fields.push("0".into()); // 37 cnswap
     fields.push("0".into()); // 38 exit_signal
@@ -753,6 +1008,45 @@ pub fn generate_cwd_link(pid: u64) -> Vec<u8> {
     } else {
         b"/".to_vec()
     }
+}
+
+/// /proc/[pid]/root — the task's root directory (fs/proc/base.c
+/// proc_root_link): "/" unless the task is chrooted.
+pub fn generate_root_link(pid: u64) -> Vec<u8> {
+    use crate::process::{current_task, current_pid, find_task_by_pid};
+
+    let task = if current_pid() as u64 == pid {
+        current_task()
+    } else {
+        find_task_by_pid(pid as u32)
+    };
+    match task {
+        Some(t) => t.get_root().to_vec(),
+        None => b"/".to_vec(),
+    }
+}
+
+/// /proc/[pid]/statm — fs/proc/task_mmu.c task_statm: `size resident
+/// shared text lib data dt 0 0`, in pages. `size` and `resident` are the
+/// address space's totals (the same counters /proc/<pid>/status reports
+/// in kB); Rux does not split the rss by file/anon, so the remaining
+/// fields are 0 (no swap: the last two are always 0).
+pub fn generate_statm(pid: u64) -> Vec<u8> {
+    use crate::process::{current_task, current_pid, find_task_by_pid};
+
+    let task = if current_pid() as u64 == pid {
+        current_task()
+    } else {
+        find_task_by_pid(pid as u32)
+    };
+    let (size, resident) = match task {
+        Some(t) => match t.address_space_arc() {
+            Some(a) => (a.total_vm(), a.rss()),
+            None => (0, 0),
+        },
+        None => return Vec::new(),
+    };
+    alloc::format!("{} {} 0 0 0 0 0 0 0 0\n", size, resident).into_bytes()
 }
 
 /// Generate /proc/[pid]/environ content
@@ -840,9 +1134,8 @@ pub fn generate_smaps(pid: u64) -> Vec<u8> {
             let mut p = start & !(crate::mm::page::PAGE_SIZE - 1);
             while p < end {
                 // SAFETY: read-only walk of this task's own page tables.
-                if unsafe {
-                    crate::arch::mm::mm_ops::PageTableWalker::walk(root, p as u64)
-                }
+                if                     crate::arch::mm::mm_ops::PageTableWalker::walk(root, p as u64)
+                
                 .is_some()
                 {
                     rss_pages += 1;
@@ -996,8 +1289,8 @@ pub fn generate_maps(pid: u64) -> Vec<u8> {
                 );
             }
             if let Some(file) = addr_space.get_vma_file(start) {
-                // SAFETY: read-only dentry access on the pinned file.
-                let dentry_opt = unsafe { &*file.dentry.get() };
+                // read-only dentry access on the pinned file.
+                let dentry_opt = crate::fs::edges::cell_ref(&file.dentry);
                 if let Some(dentry) = dentry_opt {
                     // d_path()-style: relative to the READING task's root.
                     let path = crate::fs::vfs::dentry_user_path(dentry);
@@ -1016,12 +1309,12 @@ pub fn generate_maps(pid: u64) -> Vec<u8> {
                     // down already; maps paths then show no path (Linux
                     // shows the empty path for such VMAs too).
                     let file = match task.try_fdtable() {
-                        Some(ft) => unsafe { ft.get_file(fd as usize) },
+                        Some(ft) =>  ft.get_file(fd as usize) ,
                         None => None,
                     };
                     if let Some(file) = file {
                         // SAFETY: read-only dentry access on the fdtable file.
-                        let dentry_opt = unsafe { &*file.dentry.get() };
+                        let dentry_opt = crate::fs::edges::cell_ref(&file.dentry);
                         if let Some(dentry) = dentry_opt {
                             // /proc/<pid>/maps paths are d_path()-style:
                             // relative to the READING task's root.
@@ -1123,7 +1416,7 @@ pub fn list_fds(pid: u64) -> Vec<(u32, alloc::string::String)> {
 
 /// Get the path string for a file descriptor's File object
 fn get_fd_path(file: &alloc::sync::Arc<crate::fs::File>) -> alloc::string::String {
-    let dentry_opt = unsafe { &*file.dentry.get() };
+    let dentry_opt = crate::fs::edges::cell_ref(&file.dentry);
     match dentry_opt {
         // /proc/<pid>/fd/N links are d_path()-style: relative to the
         // READING task's root (Linux readlink on these uses the reader's
@@ -1132,7 +1425,7 @@ fn get_fd_path(file: &alloc::sync::Arc<crate::fs::File>) -> alloc::string::Strin
         None => {
             // No dentry (pipe, socket, epoll, etc.)
             // Try to get inode number for display
-            let inode_opt = unsafe { &*file.inode.get() };
+            let inode_opt = crate::fs::edges::file_inode(file);
             match inode_opt {
                 Some(inode) => {
                     // Check if it looks like a pipe
@@ -1186,7 +1479,7 @@ pub fn generate_fd_link(pid: u64, fd: u32) -> Vec<u8> {
 /// Score is computed dynamically: total_vm + oom_score_adj * totalpages / 1000
 pub fn generate_oom_score(pid: u64) -> Vec<u8> {
     use crate::process::{current_task, current_pid, find_task_by_pid};
-    use crate::mm::pglist::first_online_node_mut;
+    use crate::mm::pglist::first_online_node;
     use crate::mm::zone::ZoneType;
 
     let task = if current_pid() as u64 == pid {
@@ -1200,9 +1493,10 @@ pub fn generate_oom_score(pid: u64) -> Vec<u8> {
         None => return b"0\n".to_vec(),
     };
 
-    // Get totalpages from zone
-    // SAFETY: read-only zone statistics — no concurrent mutation concern.
-    let totalpages = unsafe { first_online_node_mut() }
+    // Get totalpages from zone — read-only zone statistics; the safe
+    // accessor suffices (no mutation, so the INV-MM-12 mut arm is not
+    // needed here).
+    let totalpages = first_online_node()
         .and_then(|node| {
             for zt in [ZoneType::ZoneNormal, ZoneType::ZoneDma32, ZoneType::ZoneDma] {
                 if let Some(zone) = node.zone(zt) {
@@ -1215,7 +1509,7 @@ pub fn generate_oom_score(pid: u64) -> Vec<u8> {
         })
         .unwrap_or(0);
 
-    let score = unsafe { crate::mm::oom_kill::oom_badness(&*task, totalpages) };
+    let score =  crate::mm::oom_kill::oom_badness(&*task, totalpages) ;
     format!("{}\n", score).into_bytes()
 }
 
@@ -1237,7 +1531,7 @@ pub fn generate_oom_score_adj(pid: u64) -> Vec<u8> {
         None => return b"0\n".to_vec(),
     };
 
-    let adj = unsafe { (*task).oom_score_adj() };
+    let adj =  (*task).oom_score_adj() ;
     format!("{}\n", adj).into_bytes()
 }
 
@@ -1398,6 +1692,16 @@ pub fn generate_fdinfo(pid: u64, fd: u32) -> Vec<u8> {
     out.push_str(&alloc::format!("pos:\t{}\n", file.get_pos()));
     out.push_str(&alloc::format!("flags:\t{:o}\n", file.flags_bits()));
     out.push_str("mnt_id:\t0\n");
+
+    // epoll instances: one tfd/events/data triple per interest (the
+    // reference's ep_show_fdinfo() output, fdinfo(5)).
+    if let Some(rows) = crate::syscall::misc::epoll_fdinfo_rows(&file) {
+        for (fd, events, data) in rows {
+            out.push_str(&alloc::format!("tfd:\t{}\n", fd));
+            out.push_str(&alloc::format!("events:\t{:x}\n", events));
+            out.push_str(&alloc::format!("data:\t{:x}\n", data));
+        }
+    }
 
     // pidfd descriptors (fdinfo(5) + the reference's pidfd_show_fdinfo):
     // the Pid:/NSpid: lines are how userspace verifies a pidfd —

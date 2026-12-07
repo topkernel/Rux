@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 # cfi_shadow_boot.py — boot the x86_64 kernel with the musl CFI shadow
 # probe as init (drm_probe_boot.py shape) and report the verdict.
 import os
@@ -56,7 +59,7 @@ def main():
 
     append = "root=/dev/vda rw init=/test/cfi_shadow console=ttyS0"
     cmd = [QEMU,
-           "-M", "q35", "-accel", "tcg,thread=multi", "-cpu", "max",
+           "-M", "q35", "-accel", "kvm", "-cpu", "max",
            "-m", "2G", "-smp", "2",
            "-display", "none",
            "-serial", "file:" + serial,

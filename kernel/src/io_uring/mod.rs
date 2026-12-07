@@ -22,6 +22,12 @@ use crate::mm::page_alloc::{alloc_pages, free_pages};
 use crate::mm::zone::GfpFlags;
 use crate::sync::spinlock::Spinlock;
 
+// The subsystem's ONE audited unsafe file (mainline minimal-first
+// consolidation, 2026-11-27): module named `edges` per the sibling
+// convention; the #[path] keeps the FILE name the gate requires.
+#[path = "unsafe.rs"]
+pub(super) mod edges;
+
 // ==================== UAPI Constants ====================
 
 // Opcodes
@@ -33,8 +39,6 @@ const IORING_OP_WRITE:   u8 = 23;
 const IORING_OP_FADVISE: u8 = 28;
 
 // Features reported to userspace
-const IORING_FEAT_SINGLE_MMAP:   u32 = 1 << 0;
-const IORING_FEAT_NODROP:        u32 = 1 << 1;
 const IORING_FEAT_SUBMIT_STABLE: u32 = 1 << 2;
 const IORING_FEAT_RW_CUR_POS:    u32 = 1 << 3;
 
@@ -213,9 +217,9 @@ impl IoUring {
     fn unref(&self) {
         if self.refs.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) == 1 {
             // Last reference: free the instance (and its ring regions via Drop).
-            // SAFETY: this instance was created by Box::into_raw (io_uring_create
-            // → into_raw at install) and no other references remain.
-            unsafe { drop(alloc::boxed::Box::from_raw(self as *const IoUring as *mut IoUring)); }
+            // Reclaim edge lives in the audited unsafe.rs
+            // (INV-IOURING-INSTANCE-1).
+            edges::box_reclaim(self as *const IoUring);
         }
     }
 }
@@ -232,8 +236,8 @@ impl Drop for IoUring {
 struct RingRef(*const IoUring);
 impl Drop for RingRef {
     fn drop(&mut self) {
-        // SAFETY: paired with a successful try_ref at construction.
-        unsafe { (*self.0).unref() };
+        // Unref edge lives in the audited unsafe.rs (INV-IOURING-INSTANCE-1).
+        edges::unref_at(self.0);
     }
 }
 
@@ -284,14 +288,10 @@ fn alloc_ring_region(size: usize) -> Option<RingRegion> {
         return None;
     }
 
-    let kvirt = unsafe {
-        crate::arch::mm::phys_to_virt(
-            crate::arch::mm::PhysAddr::new(phys as u64),
-        ).bits() as *mut u8
-    };
-
-    // Zero the memory
-    unsafe { core::ptr::write_bytes(kvirt, 0, npages * PAGE_SIZE); }
+    // Region edges (direct-map translation + pre-publication zero)
+    // live in the audited unsafe.rs (INV-IOURING-REGION-1).
+    let kvirt = edges::region_kvirt(phys);
+    edges::region_zero(kvirt, npages * PAGE_SIZE);
 
     Some(RingRegion {
         kvirt,
@@ -312,8 +312,8 @@ fn free_ring_region(region: &RingRegion) {
     for i in 0..region.npages {
         let page = crate::mm::pfn_to_page_mut(base_pfn + i);
         if !page.is_null() {
-            // SAFETY: page descriptor exists for this in-RAM page.
-            let r = unsafe { (*page).put_page() };
+            // Region edge lives in the audited unsafe.rs (INV-IOURING-REGION-1).
+            let r = edges::region_page_put(page);
             if r > 0 {
                 still_pinned = true;
             }
@@ -358,26 +358,27 @@ fn io_uring_create(entries: u32, params: &mut IoUringParams) -> Result<Box<IoUri
         -12
     })?;
 
-    // Write SQ ring header
-    unsafe {
-        let base = sq_ring.kvirt;
-        core::ptr::write_volatile(base.add(0) as *mut u32, 0);   // head
-        core::ptr::write_volatile(base.add(4) as *mut u32, 0);   // tail
-        core::ptr::write_volatile(base.add(8) as *mut u32, sq_entries - 1); // ring_mask
-        core::ptr::write_volatile(base.add(12) as *mut u32, sq_entries);     // ring_entries
-        core::ptr::write_volatile(base.add(16) as *mut u32, 0);  // flags
-        core::ptr::write_volatile(base.add(20) as *mut u32, 0);  // dropped
+    // Write SQ ring header (INV-IOURING-RING-1: the region is in hand,
+    // pre-publication — the view's window check is defense-in-depth).
+    {
+        let sq = crate::safety::mmio::MmioRegion::new(sq_ring.kvirt as usize, sq_ring.size);
+        sq.write_u32(0, 0);              // head
+        sq.write_u32(4, 0);              // tail
+        sq.write_u32(8, sq_entries - 1); // ring_mask
+        sq.write_u32(12, sq_entries);    // ring_entries
+        sq.write_u32(16, 0);             // flags
+        sq.write_u32(20, 0);             // dropped
     }
 
-    // Write CQ ring header
-    unsafe {
-        let base = cq_ring.kvirt;
-        core::ptr::write_volatile(base.add(0) as *mut u32, 0);   // head
-        core::ptr::write_volatile(base.add(4) as *mut u32, 0);   // tail
-        core::ptr::write_volatile(base.add(8) as *mut u32, cq_entries - 1); // ring_mask
-        core::ptr::write_volatile(base.add(12) as *mut u32, cq_entries);     // ring_entries
-        core::ptr::write_volatile(base.add(16) as *mut u32, 0);  // overflow
-        core::ptr::write_volatile(base.add(20) as *mut u32, 0);  // flags
+    // Write CQ ring header (same region-in-hand shape).
+    {
+        let cq = crate::safety::mmio::MmioRegion::new(cq_ring.kvirt as usize, cq_ring.size);
+        cq.write_u32(0, 0);              // head
+        cq.write_u32(4, 0);              // tail
+        cq.write_u32(8, cq_entries - 1); // ring_mask
+        cq.write_u32(12, cq_entries);    // ring_entries
+        cq.write_u32(16, 0);             // overflow
+        cq.write_u32(20, 0);             // flags
     }
 
     // Fill in params. NOTE (review批次6 P1): do NOT advertise
@@ -448,28 +449,16 @@ fn io_uring_create(entries: u32, params: &mut IoUringParams) -> Result<Box<IoUri
 /// outside the IoUring because close's final unref may free the ring.
 static LIFECYCLE_LOCK: Spinlock<()> = Spinlock::new(());
 
-/// Acquire a pinned reference to the ring of an ops-verified io_uring file.
-/// Returns None if the ring is absent or being torn down.
-fn pin_ring(file: &File) -> Option<RingRef> {
-    let _guard = LIFECYCLE_LOCK.lock();
-    let ptr = unsafe { *file.private_data.get() }? as *const IoUring;
-    // SAFETY: ptr was installed by Box::into_raw for an IO_URING_OPS file
-    // and cannot be freed while we hold the lifecycle lock + a reference.
-    let ring = unsafe { &*ptr };
-    if !ring.try_ref() {
-        return None;
-    }
-    Some(RingRef(ptr))
-}
-
 fn io_uring_close(file: &File) -> i32 {
     let _guard = LIFECYCLE_LOCK.lock();
-    if let Some(ptr) = unsafe { *file.private_data.get() } {
-        // Clear FIRST so no new reference can be acquired, then drop ours;
-        // the final unref (which may free the ring) runs under the lock.
-        // SAFETY: ptr came from Box::into_raw at install time.
-        unsafe { *file.private_data.get() = None; }
-        unsafe { (*(ptr as *const IoUring)).unref(); }
+    // take_private_data clears FIRST so no new reference can be acquired
+    // (the cell discipline's close-path take, INV-FS-FILEPRIV-1), then we
+    // drop our reference; the final unref (which may free the ring) runs
+    // under the lock.
+    if let Some(ptr) = file.take_private_data() {
+        // Unref edge lives in the audited unsafe.rs (INV-IOURING-PIN-1 +
+        // INV-IOURING-INSTANCE-1).
+        edges::unref_at(ptr as *const IoUring);
     }
     0
 }
@@ -505,10 +494,9 @@ pub fn io_uring_mmap_handler(
     // after — a concurrent close() could free the ring in between).
     let (ring, _ring_guard) = {
         let _guard = LIFECYCLE_LOCK.lock();
-        let ring_ptr = unsafe { *file.private_data.get() }.ok_or(-9)?;
-        // SAFETY: under the lifecycle lock, close() cannot clear+free the
-        // ring between the read and try_ref.
-        let ring = unsafe { &*(ring_ptr as *const IoUring) };
+        let ring_ptr = file.get_private_data().ok_or(-9)? as *const IoUring;
+        // Pinned deref edge lives in the audited unsafe.rs (INV-IOURING-PIN-1).
+        let ring = edges::ring_ref(ring_ptr);
         if !ring.try_ref() {
             return Err(-9); // EBADF: ring being torn down
         }
@@ -577,29 +565,9 @@ pub fn io_uring_mmap_handler(
         return Err(-12);
     }
 
-    unsafe {
-        let mut pte_flags = PageTableEntry::V | PageTableEntry::U
-            | PageTableEntry::A | PageTableEntry::D;
-        if prot & 0x1 != 0 { pte_flags |= PageTableEntry::R; }
-        if prot & 0x2 != 0 { pte_flags |= PageTableEntry::R | PageTableEntry::W; }
-
-        for i in 0..region.npages {
-            let va = vaddr + i * PAGE_SIZE;
-            let pa = region.phys + i * PAGE_SIZE;
-            map_page(user_ppn, VirtAddr::new(va as u64), PhysAddr::new(pa as u64), pte_flags);
-            // The user PTE now references the ring page: take a mapping
-            // reference so munmap's put_page cannot free a page the ring
-            // still owns (Wave-2 regression, review 2R.6). The final free
-            // happens in Drop only when every mapping is gone.
-            let page = crate::mm::pfn_to_page_mut(
-                crate::mm::phys_to_pfn(pa),
-            );
-            if !page.is_null() {
-                (*page).get_page();
-            }
-        }
-        crate::arch::mm::asid::flush_tlb_all();
-    }
+    // The page-install loop lives in the audited unsafe.rs
+    // (INV-IOURING-MMAP-1).
+    edges::map_region_pages(user_ppn, vaddr, region.phys, region.npages, prot);
 
     Ok(vaddr)
 }
@@ -614,23 +582,20 @@ fn submit_sqes(ring: &IoUring, to_submit: u32) -> u32 {
     // userspace could modify the shared ring between iterations (TOCTOU),
     // causing double-processing or skipping of SQEs.  We advance a local
     // counter and write back only after the loop finishes.
-    let mut head = unsafe {
-        core::ptr::read_volatile(ring.sq_ring.kvirt.add(ring.sq_head_off) as *const u32)
-    };
-    let tail = unsafe {
-        core::ptr::read_volatile(ring.sq_ring.kvirt.add(ring.sq_tail_off) as *const u32)
-    };
+    let sq = ring.sq_hdr();
+    let mut head = sq.read_u32(ring.sq_head_off);
+    let tail = sq.read_u32(ring.sq_tail_off);
 
     // Cap to actual available SQEs
     let available = tail.wrapping_sub(head);
     let batch = core::cmp::min(to_submit, available);
 
     for _ in 0..batch {
-        // Read SQE index from the array
-        let array_base = unsafe { ring.sq_ring.kvirt.add(ring.sq_array_off) as *const u32 };
-        let sqe_idx = unsafe {
-            core::ptr::read_volatile(array_base.add((head & ring.sq_ring_mask) as usize))
-        };
+        // Read SQE index from the array (window-checked read; the index
+        // itself is validated against sq_entries right below).
+        let sqe_idx = sq.read_u32(
+            ring.sq_array_off + (head & ring.sq_ring_mask) as usize * 4,
+        );
 
         // Validate SQE index against sq_entries (per Linux:
         // READ_ONCE(ring->array[i]) < ctx->sq_entries).
@@ -638,9 +603,8 @@ fn submit_sqes(ring: &IoUring, to_submit: u32) -> u32 {
             break; // Invalid index — stop processing
         }
 
-        // Read the SQE
-        let sqe_ptr = unsafe { ring.sqes.kvirt.add(sqe_idx as usize * 64) as *const IoUringSqe };
-        let sqe = unsafe { core::ptr::read_volatile(sqe_ptr) };
+        // Read the SQE through the SQE-array view.
+        let sqe = ring.sqe_at(sqe_idx);
 
         // Advance local head
         head = head.wrapping_add(1);
@@ -656,12 +620,7 @@ fn submit_sqes(ring: &IoUring, to_submit: u32) -> u32 {
 
     // Write back the advanced head only after all submissions are complete
     if submitted > 0 {
-        unsafe {
-            core::ptr::write_volatile(
-                ring.sq_ring.kvirt.add(ring.sq_head_off) as *mut u32,
-                head,
-            );
-        }
+        sq.write_u32(ring.sq_head_off, head);
     }
 
     submitted
@@ -743,13 +702,8 @@ fn do_read(file: &Arc<File>, buf: usize, len: usize) -> i32 {
         if n <= 0 {
             return if total > 0 { total as i32 } else { n as i32 };
         }
-        let uncopied = unsafe {
-            crate::arch::uaccess::copy_to_user(
-                (buf + total) as *mut u8,
-                kbuf.as_ptr(),
-                n as usize,
-            )
-        };
+        let uncopied =
+            crate::arch::uaccess_safe::copy_out((buf + total) as usize, &kbuf[..n as usize]);
         if uncopied != 0 {
             return if total > 0 { total as i32 } else { -14 }; // EFAULT
         }
@@ -820,13 +774,7 @@ fn do_write(file: &Arc<File>, buf: usize, len: usize) -> i32 {
 
     while total < len {
         let chunk = core::cmp::min(len - total, kbuf.len());
-        let uncopied = unsafe {
-            crate::arch::uaccess::copy_from_user(
-                kbuf.as_mut_ptr(),
-                (buf + total) as *const u8,
-                chunk,
-            )
-        };
+        let uncopied = crate::arch::uaccess_safe::copy_in(&mut kbuf[..chunk], (buf + total) as usize);
         if uncopied != 0 {
             return if total > 0 { total as i32 } else { -14 }; // EFAULT
         }
@@ -867,7 +815,7 @@ fn io_uring_op_close(sqe: &IoUringSqe) -> i32 {
         }
     }
 
-    match unsafe { crate::fs::file::close_file_fd(fd) } {
+    match crate::fs::file::close_file_fd(fd) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -878,46 +826,54 @@ fn io_uring_op_fadvise(_sqe: &IoUringSqe) -> i32 {
     0
 }
 
+// ==================== Ring views (INV-IOURING-RING-1) ====================
+
+/// INV-IOURING-RING-1: the SQ/CQ ring headers and the SQE array are
+/// USER-SHARED memory (mmap'd at setup, byte sizes fixed then and never
+/// resized) — the kernel is one party of a shared-memory protocol, the
+/// exact relationship MmioRegion types for device windows (the "device"
+/// here is the user process). Every ring access goes through these
+/// views: the MmioRegion window is the setup-time region size, so each
+/// head/tail/array/SQE/CQE access is bounds-checked against it — the
+/// unchecked `.add()` family (ledger row 21) is structurally impossible
+/// through these (a firing window check is a kernel bug and panics,
+/// never an OOB on user-controlled data).
+impl IoUring {
+    fn sq_hdr(&self) -> crate::safety::mmio::MmioRegion {
+        crate::safety::mmio::MmioRegion::new(self.sq_ring.kvirt as usize, self.sq_ring.size)
+    }
+    fn cq_hdr(&self) -> crate::safety::mmio::MmioRegion {
+        crate::safety::mmio::MmioRegion::new(self.cq_ring.kvirt as usize, self.cq_ring.size)
+    }
+    // sqe_at / cqe_write (the INV-IOURING-RING-1 window edges) live in
+    // the audited unsafe.rs.
+}
+
 // ==================== CQE Posting ====================
 
 /// Post a completion queue entry.
 fn io_uring_post_cqe(ring: &IoUring, user_data: u64, res: i32, flags: u32) {
     let _lock = ring.cq_lock.lock();
 
-    let head = unsafe {
-        core::ptr::read_volatile(ring.cq_ring.kvirt.add(ring.cq_head_off) as *const u32)
-    };
-    let tail = unsafe {
-        core::ptr::read_volatile(ring.cq_ring.kvirt.add(ring.cq_tail_off) as *const u32)
-    };
+    let cq = ring.cq_hdr();
+    let head = cq.read_u32(ring.cq_head_off);
+    let tail = cq.read_u32(ring.cq_tail_off);
 
     // Check if CQ is full (head == tail means empty, so capacity = cq_entries - 1)
     if tail.wrapping_sub(head) >= ring.cq_entries {
         // CQ overflow: increment overflow counter visible to userspace
-        unsafe {
-            let overflow_ptr = ring.cq_ring.kvirt.add(ring.cq_overflow_off) as *mut u32;
-            let count = core::ptr::read_volatile(overflow_ptr);
-            core::ptr::write_volatile(overflow_ptr, count + 1);
-        }
+        let count = cq.read_u32(ring.cq_overflow_off);
+        cq.write_u32(ring.cq_overflow_off, count + 1);
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         return;
     }
 
     // Write CQE at tail position
-    let cqe_offset = ring.cq_cqes_off + (tail as usize & ring.cq_ring_mask as usize) * 16;
-    let cqe_ptr = unsafe { ring.cq_ring.kvirt.add(cqe_offset) as *mut IoUringCqe };
-    unsafe {
-        core::ptr::write_volatile(cqe_ptr, IoUringCqe { user_data, res, flags });
-    }
+    ring.cqe_write((tail as usize & ring.cq_ring_mask as usize), IoUringCqe { user_data, res, flags });
 
     // Advance cq_tail
     let new_tail = tail.wrapping_add(1);
-    unsafe {
-        core::ptr::write_volatile(
-            ring.cq_ring.kvirt.add(ring.cq_tail_off) as *mut u32,
-            new_tail,
-        );
-    }
+    cq.write_u32(ring.cq_tail_off, new_tail);
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
 
     // Signal eventfd if registered (use the pinned file reference, not the
@@ -947,12 +903,9 @@ fn signal_eventfd_file(file: &alloc::sync::Arc<File>) {
 /// before this is called. The first check will always succeed.
 fn wait_for_cqes(ring: &IoUring, min_complete: u32) -> i32 {
     for _ in 0..1000 {
-        let head = unsafe {
-            core::ptr::read_volatile(ring.cq_ring.kvirt.add(ring.cq_head_off) as *const u32)
-        };
-        let tail = unsafe {
-            core::ptr::read_volatile(ring.cq_ring.kvirt.add(ring.cq_tail_off) as *const u32)
-        };
+        let cq = ring.cq_hdr();
+        let head = cq.read_u32(ring.cq_head_off);
+        let tail = cq.read_u32(ring.cq_tail_off);
 
         let completed = tail.wrapping_sub(head);
         if completed >= min_complete {
@@ -986,7 +939,7 @@ pub fn sys_io_uring_setup(args: [u64; 6]) -> u64 {
         return -(14i64) as u64; // EFAULT
     }
 
-    let mut params = match unsafe { get_user::<IoUringParams>(params_ptr) } {
+    let mut params = match crate::arch::uaccess_safe::read_user::<IoUringParams>(params_ptr as usize) {
         Some(p) => p,
         None => return -(14i64) as u64,
     };
@@ -1012,7 +965,7 @@ pub fn sys_io_uring_setup(args: [u64; 6]) -> u64 {
     let fd = match fdtable.alloc_fd() {
         Some(fd) => fd,
         None => {
-            unsafe { let _ = Box::from_raw(ring_ptr as *mut IoUring); }
+            edges::box_reclaim(ring_ptr as *const IoUring);
             return -(24i64) as u64; // EMFILE
         }
     };
@@ -1020,13 +973,13 @@ pub fn sys_io_uring_setup(args: [u64; 6]) -> u64 {
     match fdtable.install_fd(fd, file) {
         Ok(()) => {}
         Err(_) => {
-            unsafe { let _ = Box::from_raw(ring_ptr as *mut IoUring); }
+            edges::box_reclaim(ring_ptr as *const IoUring);
             return -(12i64) as u64;
         }
     }
 
     // Copy updated params back
-    unsafe { let _ = put_user(params_ptr, params); }
+    let _ = crate::arch::uaccess_safe::copy_out_t(params_ptr as usize, &params);
 
     fd as u64
 }
@@ -1061,13 +1014,13 @@ pub fn sys_io_uring_enter(args: [u64; 6]) -> u64 {
     // discipline as pin_ring().
     let (ring, _ring_guard) = {
         let _guard = LIFECYCLE_LOCK.lock();
-        let ring_ptr = match unsafe { *file.private_data.get() } {
-            Some(p) => p as *const IoUring,
+        // Privdata + pinned-deref edges live in the audited unsafe.rs
+        // (INV-IOURING-PRIVDATA-1 / INV-IOURING-PIN-1).
+        let ring_ptr = match edges::privdata_read(&file) {
+            Some(p) => p,
             None => return -(9i64) as u64, // EBADF
         };
-        // SAFETY: under the lifecycle lock, close() cannot clear+free the
-        // ring between the read and try_ref.
-        let ring = unsafe { &*ring_ptr };
+        let ring = edges::ring_ref(ring_ptr);
         if !ring.try_ref() {
             return -(9i64) as u64; // EBADF: ring being torn down
         }
@@ -1092,12 +1045,8 @@ pub fn sys_io_uring_enter(args: [u64; 6]) -> u64 {
     // always returned 0 and callers could not distinguish "woke with N
     // completions" from "timeout/nothing" (review批次6 M).
     if submitted == 0 {
-        let head = unsafe {
-            core::ptr::read_volatile(ring.cq_ring.kvirt.add(ring.cq_head_off) as *const u32)
-        };
-        let tail = unsafe {
-            core::ptr::read_volatile(ring.cq_ring.kvirt.add(ring.cq_tail_off) as *const u32)
-        };
+        let (head, tail) =
+            edges::cq_counts(ring.cq_ring.kvirt, ring.cq_head_off, ring.cq_tail_off);
         (tail.wrapping_sub(head)) as u64
     } else {
         submitted as u64
@@ -1128,13 +1077,13 @@ pub fn sys_io_uring_register(args: [u64; 6]) -> u64 {
     // discipline as pin_ring().
     let (ring, _ring_guard) = {
         let _guard = LIFECYCLE_LOCK.lock();
-        let ring_ptr = match unsafe { *file.private_data.get() } {
-            Some(p) => p as *const IoUring,
+        // Privdata + pinned-deref edges live in the audited unsafe.rs
+        // (INV-IOURING-PRIVDATA-1 / INV-IOURING-PIN-1).
+        let ring_ptr = match edges::privdata_read(&file) {
+            Some(p) => p,
             None => return -(9i64) as u64, // EBADF
         };
-        // SAFETY: under the lifecycle lock, close() cannot clear+free the
-        // ring between the read and try_ref.
-        let ring = unsafe { &*ring_ptr };
+        let ring = edges::ring_ref(ring_ptr);
         if !ring.try_ref() {
             return -(9i64) as u64; // EBADF: ring being torn down
         }

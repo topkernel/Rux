@@ -21,13 +21,27 @@ are each annotated with the safety property their design carries.
 ## 2. Safety, measured
 
 ### 2.0 Safe-by-construction surface
-All non-arch kernel paths are `no_std` safe Rust; the unsafe surface
-is enumerated and contracted — 3,158 unsafe tokens in service code vs
-1,340 in the audited Framework layer, 47 service files enforce
-`forbid(unsafe_code)` at the compiler, 56 more are already unsafe-free;
-SAFETY-comment coverage 3,207/5,009 (64%); 157 Kani harnesses, 1,104
-proptests, 4 SPIN models, Miri on the verify crate (generated ledger:
-docs/development/tcb-ledger.md; security-design.md §0).
+All non-arch kernel paths are `no_std` safe Rust. The unsafe-consolidation
+campaign (per-statement narrowing + safe-function repatriation completed
+2026-11-28) holds the entire unsafe surface in
+**18 audited per-subsystem `unsafe.rs` files plus `tests/`** — the machine gate
+(`scripts/gate_unsafe_mainline.py`) is green repo-wide (rc=0): zero
+unsafe outside the audited files, with **401 files carrying file-level
+`#![forbid(unsafe_code)]`** so a violation is a compile error. The
+dual-series meter reads **3,936 unsafe lines = 0.99% of 397,552
+`kernel/src` physical lines (tests/ excluded)** — block series 1,329
+blocks / 3,661 lines (0.92%), `unsafe fn`/`unsafe impl` series 165
+items / 275 lines (0.07%); the campaign arc: 22,881 lines = 5.76%
+post-collection (2026-11-27) → 3,936 = 0.99% (2026-11-28). Every unsafe
+region is per-statement granularity — a statement stays inside `unsafe`
+only when the compiler demands it (E0133), so each region is a
+compiler-verified necessity; 73 safe functions were repatriated from the
+arch floor file to their home subsystem files, and `arch/unsafe.rs`
+holds the arch floor at 2,181 unsafe lines of its 25,343. Every audited
+region carries its INV
+contract (Primitive INV index at the bottom of this file); 157 Kani
+harnesses, 1,104 proptests, 4 SPIN models, Miri on the verify crate
+(generated ledger: docs/development/tcb-ledger.md; security-design.md §0).
 
 **INV-UACCESS-1 (user-copy soundness, unsafe-slim round, 2026-11-19):**
 user-memory access outside `arch/` routes through `arch::uaccess_safe`
@@ -127,7 +141,7 @@ corruption.
 history, with residency:**
 
 *Defect inside an explicit unsafe block, arch assembly, or unsafe
-interior — 23 rows:*
+interior — 24 rows:*
 
 | # | Bug (root cause) | Residency | Citation |
 |---|---|---|---|
@@ -154,9 +168,10 @@ interior — 23 rows:*
 | 21 | io_uring SQE index read from the user-shared ring used unchecked in `kvirt.add(idx * 64)` raw-pointer read (review-found) | unsafe raw-pointer arithmetic | 5465735f8999 (F15-12) |
 | 22 | ext4 write_group_descriptor `from_raw_parts` length taken from on-disk desc_size over a 32-byte struct — 64-byte read/write, on-disk descriptor fields corrupted | unsafe block, ext4 | 8bbb94fd534d |
 | 23 | CR0.WP never set — supervisor stores ignored page-table RW bits; kernel-mode uaccess wrote through COW/share protections (cross-mapper content bleed with no trace) | boot asm config omission | 12f82297e85b |
+| 35 | ptrace took 256 bytes (the riscv64 `user_regs_struct`) as the register set on every architecture; the x86_64 trap frame is 168 bytes, so PTRACE_SETREGS, SETREGSET and POKEUSR at 216..255 stored up to 88 bytes past the frame into the tracee's kernel stack, under the tracer's control (review-found: the frame overrun of a work-in-progress fix was read back against the base) | unsafe `copy_nonoverlapping`, process/unsafe.rs | 2b26b32c6 |
 
 *Defect in SAFE code, corruption executed through a trusted unsafe
-boundary — 10 rows:*
+boundary — 11 rows:*
 
 | # | Bug (root cause) | Residency | Citation |
 |---|---|---|---|
@@ -170,6 +185,9 @@ boundary — 10 rows:*
 | 31 | GRQ keyed-lock swap discarded the returned guard — the lock silently released at end-of-statement, every critical section ran unexcluded (CFS-timeline btree corruption panic family; convicted by 13-boot paired bisection) | safe API misuse; guards are `#[must_use]` since | 2b092c49, convicted b1fe066f/623c4736; mechanism corrected 75dbf637 |
 | 32 | recvmsg family re-fetched the user iovec array after validating it — a racing thread redirected scatter copies to unvalidated addresses (review-found) | safe TOCTOU protocol | 32fd359f |
 | 33 | PCACHE_SHARED defined as bit 10 — bit 10 is PPN[0] in Sv39, every shared mapping aliased a frame 4 KiB off the cache page (silent neighbour-page corruption; caught in snapshot review before any boot ran it) | safe constant at the unsafe PTE boundary | 6b49140ba1c6 |
+| 34 | `add_block_to_inode` attached the new block to a COPY of the caller's inode — the caller's snapshot stayed stale (old i_size/extents); the htree directory writer then recomputed a colliding logical index and resolved its own leaf through the stale snapshot to block 0, writing a directory leaf over the primary superblock (dirent data over bytes 0-2K, sb magic smashed). Caught pre-merge by the htree verification probe + post-boot e2fsck; fixed by taking `&mut` and updating the caller's copy (fs/ext4/namei.rs) | safe copy-instead-of-mutate signature — staleness/ownership decision in safe code | 6d4f69e60 |
+
+| 34 | preempt_count leak carriers (sc69-sc73: guard add/drop split across task contexts) left user-bound tasks permanently unpreemptible/unswitchable until the tick-side PREEMPT-HEAL stripped the count MID-KERNEL — the theft that produced the HZ=1000 sampling-rig crash family (wild-PC #UD/#PF/#GP, double-run cpu slots, measured 4/4 300 s lmbench+sample windows on b8ccee477) | repair at the one provably-safe boundary: user return (all guard frames unwound, count must be 0) zeroes stranded bits in the task's own context; kernel-thread carriers still rely on the tick heal, the upstream producer hunt stays open | b9957277b (UR-PC-REPAIR; evidence: live LEAK-ORIGIN captures pid 1 cnt=4 / pid 311 cnt=2, fdreapd PARK-REFUSED with the small_alloc class lock as outermost acquire) |
 
 **Boundary rows — corruption-class consequences without a kernel
 memory-safety violation** (counted separately, not in the 33): wrong
@@ -194,13 +212,13 @@ brk_lock, A/B 3/12 boots hit -> 0/12, f6e3b8837).
 "every memory-corruption-class bug found lived inside an
 explicitly-audited unsafe block; zero in safe code." The sweep
 falsifies the strict form and replaces it with the residency split:
-**33 memory-corruption-class bugs; 23 had the defect inside an
+**35 memory-corruption-class bugs; 24 had the defect inside an
 explicit unsafe block, arch assembly, or an unsafe interior (raw
-`*mut Task`/cgroup protocols, `UnsafeCell` allocator metadata); 10 had
-the defect in safe code — and every one of those ten is an
-ownership/refcount/lock-protocol/stack-depth decision that safe Rust
-does not type-check today, executed through a trusted unsafe boundary
-or an unguarded stack.** Zero pointer-expression defects (indexing
+`*mut Task`/cgroup protocols, `UnsafeCell` allocator metadata); 11 had
+the defect in safe code — and every one of those eleven is an
+ownership/refcount/lock-protocol/stack-depth/staleness decision that
+safe Rust does not type-check today, executed through a trusted unsafe
+boundary or an unguarded stack.** Zero pointer-expression defects (indexing
 overrun, iterator invalidation, format-string, wild pointer
 arithmetic) ever appeared in safe code: the classic C expression-level
 classes are compile errors here. The one safe-code would-be
@@ -252,6 +270,120 @@ dead-proc `expect()` replaced by a bounded warning (619bf4b6); the
   + UTF-8 cmdline panic fix (830e3f8c). Test-harness-only panics
   (unit-test Vec drop) are excluded by method.
 
+### Bug-class ELIMINATED by structure: the guard add/drop cross-task
+split (p23-percpupreempt, 2026-11-28)
+
+The sc69-sc73 family (a guard's +PREEMPT_OFFSET booked by the
+acquire-time task, its -1 landing on the release-time task after a
+switch inside the bracket) had three layers of treatment stacked on
+it: the 119th per-CPU booked-task stack + remote
+release_hardirq_base_on, the s14 IRQ-PAIR capture, and the
+UR-PC-REPAIR boundary fix. The preempt_count per-CPU migration
+(reference form pcpu_hot.preempt_count) removes the split surface
+itself: a bracket's add and sub always hit the same cpu word.
+Measured on the HZ=1000 sampling rig (the load that produced the
+family's crash faces): IRQ-PAIR-SPLIT x0 and IRQ-BOOK-SPLIT x0
+across every window of the final rig batches — the booking-discipline
+probes, kept leakhunt-gated as migration witnesses, are silent by
+construction. Remediation machinery that existed only because counts
+could strand on innocent tasks is deleted (-2.2k lines): PREEMPT-HEAL,
+PARKED-HEAL, PICK-PC-ZERO, WAKE-HEAL, the parkwalk, and the booking
+stack. The schedule()-entry base check now mirrors the reference's
+__schedule_bug clamp (report + preempt_count_repair + proceed) and
+the user-return repair acts on the cpu word at the same provably-safe
+boundary. Gates on this tree: riscv64 unit suite 1792/1792, x86_64
+unit suite 1711/1711 (kernel_hz=100), tri-arch builds rc=0.
+
+### Regression-class ELIMINATED: the tick-accounting collateral of the
+same sweep, and the diagnostic wild-store it exposed (scribble-hunt,
+2026-11-29)
+
+The 385eddfab deletion swept out a contiguous tail region of
+scheduler_tick that was NOT keyed on the per-task count: the tick-side
+accounting engine itself (CFS update_curr + the check_preempt_tick
+slice test, RR slice rotation, Deadline CBS throttle, RT bandwidth
+tick, cgroup v2 cpu tick, RLIMIT_CPU/ITIMER/POSIX-CPUTIME delivery,
+and the freed-slot TICK-GHOST lane). Nothing could tick-preempt a
+running task any more: its sum_exec_runtime/vruntime froze at pick
+(board census: MONOPOLIST act=0ms forever, RUNQ-STRAND vr/ts frozen,
+need_resched stuck at 0 while rip advanced), so any runnable task left
+linked against a busy incumbent with no further wake events stranded
+forever — the fsperf p5e hand-off face (STRAND-ID spam, board wedge at
+p5e on every uninstrumented stock-probe boot of post-series tip;
+first-bad is 385eddfab by content: 8aa99950e still carries the block,
+385eddfab deletes it, the intermediate series commits do not build).
+Restored verbatim from 385eddfab^; the block compiles against the
+current edges unchanged.
+
+The same hunt closed the second producer the fsperf lane handed over
+(the "wild store into a freed heap lock" face): the schedtrace
+unix_wait_round park diagnostic derived the owning socket as
+queue - offset_of!(UnixSocket, wait_queue), valid only for wait_queue
+parks — the send path parks on the TARGET's peer_wait (offset 0x208
+vs 0x1d0), so the derived pointer sat 0x38 bytes past the object and
+the spinlock the diagnostic then ACQUIRED was &RecvQueue.charge
+(obj+0xf8). The captured DEADLOCK line's locked=0xf8 was the
+queued-bytes charge (248 bytes pending), never a lock word; on an
+empty queue the same code wrote held_word/0 INTO the charge counter —
+a genuine wild store into a live kernel object corrupting queue room
+accounting, and on a nonempty queue a permanent non-preemptible spin
+(the monopolist that stranded the cpu0-pinned peer). The print now
+names the queue address and the lock-free waiter hint: no derived
+deref, no data-path lock from a diagnostic. This is the
+instrumentation-must-not-distort class: a hunt probe held the same
+locking protocol as the data path through a mis-derived pointer.
+
+Census honesty rode along: the 1 Hz STRAND-ID scan's not-traced arm
+(ago = u64::MAX for any task the 32-slot pick-trace side table never
+recorded) printed false strand rows for the healthy p5f child on every
+board; it now requires the exec clock to be frozen across sweeps (the
+RUNQ-STRAND freeze test).
+
+Acceptance (same rig as the fsperf wedged runs, stock probe = the
+wedge-inducing amplifier shape, q35 KVM smp2/2G): 8/8 boards complete
+PBENCH DONE rc=0 (5 uninstrumented + 3 with fuxstuck+schedtrace), zero
+DEADLOCK and zero STRAND-ID signatures; pre-fix tip wedged 1/1
+uninstrumented and carried the charge-lock DEADLOCK face under
+schedtrace. Gates on the final tree: x86_64 release rc=0, riscv64
+build rc=0, aarch64 build rc=0, riscv64 unit suite all-pass (private
+rootfs), mainline unsafe gate rc=0.
+
+
+
+### Bug-class CLOSED: the packed-layer lying slot (heapaudit lane, 2026-11-29)
+
+The buddy layer has had the R9-14/R17-A per-page free-bit double-free
+tripwire since the zone OnFreelist family, but BOTH packed layers below it
+accepted a free of an already-free slot on a partially-free page silently
+(slab.rs checked only the completely-empty boundary; small_alloc.rs
+documented the hole in its own magazine block comment — "the magazine only
+defers the moment"). The freelist self-loop that results hands THE SAME
+slot to two owners: the overlapping-allocation face behind the OH
+btree-node parent-link wedges (USER_KEYRINGS leaf 144 B / internal 240 B
+both land in slab cache 256, whose page neighbors are exactly the
+129..256-byte Vec-growth population; a node's parent link is its first
+qword). Fix: out-of-band per-page IN-USE bitmaps in both layers, checked at
+both slot transitions under the existing class/cache locks (alloc arm: a
+set bit means the freelist handed out a live slot -> retire + taint +
+GUARD_ALLOC_COLLIDE; free arm: a clear bit means double/foreign free ->
+refuse + taint + GUARD_REFUSED). Magazine fast paths never touch the bits
+(zero fast-path cost); the deferred-free invariant is what makes the
+deferred double free refuse at flush time. Also closed the forensic gap
+that made the scribble-hunt face possible: the 16 MiB static slab region
+had NO span probe (every slab-resident object resolved to "no live
+allocator span") — slab_region_span() over a torn-tolerant INV-MM-4 probe
+edge is now wired into both deadlock-printer resolvers. Offline proof
+(host verify crate, no QEMU): the copied pre-fix model PROVES the overlap
+(double free -> two allocations return the same slot), the guarded model
+refuses it, and a proptested owner-oracle holds the
+slot-in-freelist<=>bit-clear invariant over random sequences — 1154/1154
+verify tests (6 new INV-HEAPAUDIT-1..6). Memory cost: ~1.25 MiB .bss of
+guard tables. Gates on this tree: x86_64 build rc=0, default-arch build
+rc=0, aarch64 rc=0, riscv64 rc=0, mainline unsafe gate rc=0; make test
+deferred to the merge gate (the OH capture owned the machine during this
+lane).
+
+
 ## 3. Performance, measured (each fast path IS a safe path)
 - lmbench, same host, same accel, both kernels under one q35+KVM rig
   (kernel e264a64b, standing table 2026-11-03): 4 rows ahead of the
@@ -291,6 +423,30 @@ dead-proc `expect()` replaced by a bounded warning (619bf4b6); the
   nestings (futex bucket→GRQ), and the cost side (tick-quantized
   wake→run ~10 ms behind an incumbent, both hog regimes) is banked in
   the same table — the ledger keeps the cost next to the win.
+- Consolidation-layout A/B (release/LTO same-rig, perf-opt lane
+  2026-11-27, pbench_boot q35 KVM smp2 2G, ABAB interleaved r1/r2 plus
+  one reversed-order r3, main a6d1cdc2a vs archive f1900270e — both
+  release+LTO): IPC family p5a_pipe 0.276→0.180 µs (−34.7%), p5c_stream_write
+  0.331→0.220 (−33.5%), p5c2_stream_send 0.286→0.230 (−19.4%),
+  p5c3_stream_wrecv 0.290→0.230 (−20.8%), p5e_stream_send 0.276→0.220
+  (−20.1%), p5b_dgram_send 0.266→0.210 (−20.9%), p5b_dgram_recv_peek
+  0.536→0.471 (−12.1%); fs family p6_stat 0.356→0.281 µs (−21.1%),
+  p6_unlink 11.030→9.317 µs (−15.5%), p6_getdents 33.888→32.150 µs
+  (−5.1%, boundary). Attribution: base..main carries ONLY
+  consolidation commits in process/ipc/net/sched/sync/timer/mm/fs, so
+  the family win is the code-move second order (layout/inline), no
+  single wrapper to name — disassembly proof: base's 11 surviving
+  non-inlined PtTable::from_phys wrapper calls on the page-fault path
+  are ZERO on main, and the syscall-entry chain is fully inlined in
+  both kernels. The ledger keeps the cost next to the win: the same
+  board's p6_write_fsync +13.6% is a reproduced regression (min
+  parity → wait-latency distribution shift, not wrapper cost —
+  disassembly shows zero surviving consolidation-wrapper call sites on
+  the commit/flush path; hunt continues); p2_ctxsw +2.0% is below
+  threshold, recorded as flat. Safety pairing: the moved code is the
+  same audited-unsafe collection, INV contracts unchanged — the win
+  costs no audit surface (the inlining is the compiler doing more with
+  the same contracts).
 - TLB-shootdown lazy mm_cpumask (x86_64, OH boot lane 2026-11-12):
   every munmap/fork-COW/mprotect/COW-fault used to BROADCAST a
   full-TLB-flush IPI to all 8 CPUs — /proc/interrupts on a pristine
@@ -470,6 +626,62 @@ GNOME Shell desktop; unmodified OpenHarmony with 135+ services; three
 architectures from one tree. Speed did not cost compatibility; safety
 did not cost speed.
 
+
+### Primitive INV index (the literal registry — gate-verified)
+
+Every `INV:<id>` artifact row in the sidecar must resolve here. One
+line per id; the contract lives in the owning module.
+
+- **INV-BLKDEV-1** — GenDisk registry + driver ABI (drivers/blkdev, L5)
+- **INV-CBYTES-1** — CopyBytes byte-image family (kernel/src/safety/bytes.rs)
+- **INV-CBYTES-2** — CopyBytes byte-image family (kernel/src/safety/bytes.rs)
+- **INV-DMA-1** — DmaBlock device-shared carve (kernel/src/safety/dma.rs)
+- **INV-DMA-2** — DmaBlock device-shared carve (kernel/src/safety/dma.rs)
+- **INV-DMA-3** — DmaBlock device-shared carve (kernel/src/safety/dma.rs)
+- **INV-FOR-1** — hunt-era forensics edges (kernel/src/dfx/forensics_edges.rs, L5)
+- **INV-FOR-2** — hunt-era forensics edges (kernel/src/dfx/forensics_edges.rs, L5)
+- **INV-FOR-3** — hunt-era forensics edges (kernel/src/dfx/forensics_edges.rs, L5)
+- **INV-KPTR-1** — KPtr owned allocation (kernel/src/safety/ptr.rs)
+- **INV-KPTR-2** — KPtr owned allocation (kernel/src/safety/ptr.rs)
+- **INV-KPTR-3** — KPtr owned allocation (kernel/src/safety/ptr.rs)
+- **INV-KPTR-4** — KPtr owned allocation (kernel/src/safety/ptr.rs)
+- **INV-KPTR-5** — KPtr owned allocation (kernel/src/safety/ptr.rs)
+- **INV-LOCK-5** — primitive contract (see owning module)
+- **INV-LOCK-7** — primitive contract (see owning module)
+- **INV-MMIO-1** — MmioRegion register windows (kernel/src/safety/mmio.rs)
+- **INV-MMIO-2** — MmioRegion register windows (kernel/src/safety/mmio.rs)
+- **INV-MMIO-3** — MmioRegion register windows (kernel/src/safety/mmio.rs)
+- **INV-NETARC-1** — socket-file Arc recovery (net/mod.rs, L5)
+- **INV-PCP-1** — primitive contract (see owning module)
+- **INV-RING-1** — SpscRing lock-free ring (kernel/src/safety/ring.rs)
+- **INV-RING-3** — SpscRing lock-free ring (kernel/src/safety/ring.rs)
+- **INV-SAFECALL-1** — safe_call discipline (kernel/src/safety/call.rs)
+- **INV-SAFECAST-1** — primitive contract (see owning module)
+- **INV-SCE-1** — sched framework edges (kernel/src/sched/edges.rs, L1)
+- **INV-SCE-2** — sched framework edges (kernel/src/sched/edges.rs, L1)
+- **INV-SCE-3** — sched framework edges (kernel/src/sched/edges.rs, L1)
+- **INV-SCE-4** — sched framework edges (kernel/src/sched/edges.rs, L1)
+- **INV-SCE-5** — sched framework edges (kernel/src/sched/edges.rs, L1)
+- **INV-SCE-6** — sched framework edges (kernel/src/sched/edges.rs, L1)
+- **INV-SCE-7** — sched framework edges (kernel/src/sched/edges.rs, L1)
+- **INV-SCE-8** — sched framework edges (kernel/src/sched/edges.rs, L1)
+- **INV-SCE-9** — sched framework edges (kernel/src/sched/edges.rs, L1)
+- **INV-SLOT-1** — OnceSlot publish-once singletons (kernel/src/safety/slot.rs)
+- **INV-SREF-1** — StaticRef machine-lifetime storage (kernel/src/safety/ptr.rs)
+- **INV-SY-1** — sync framework edges (kernel/src/sync/edges.rs, L1)
+- **INV-SY-3** — sync framework edges (kernel/src/sync/edges.rs, L1)
+- **INV-SY-7** — the RCU state family (kernel/src/sync/unsafe.rs): `RcuData` sits in a
+  static array and `RcuNode` in a static, so their addresses are stable for the life of the
+  kernel; every `rcu_seg*` edge mutates or reads one cpu's segmented callback list, which only
+  that cpu touches and only with its interrupts disabled (`call_rcu`, `rcu_core` and
+  `rcu_do_batch` bracket their edits with `local_irq_save` — the disabled interrupts are the
+  list's lock, the reference's `rcu_lockdep_assert_cblist_protected()`); `rcu_head_setup` and
+  `rcu_cb_invoke` write and read the two words of an `RcuHead` its owner handed to `call_rcu`,
+  which belongs to the list from the enqueue to the end of its callback; `rcu_container_of`
+  subtracts an `offset_of!` the caller computed on its own type.
+- **INV-UACCESS-1** — UserPtr family (arch/uaccess_safe.rs)
+- **INV-WINDOW-1** — KernelStackWindow stack reads (kernel/src/safety/frame.rs)
+
 ## 5. Honest gaps register v1 (what the reference kernel carries that Rux does not YET)
 Credibility ordering: by-construction answers first (where the
 reference needs tooling because the language cannot provide the
@@ -478,9 +690,10 @@ absents stated plainly. Each absent names what closing looks like.
 
 **By construction (the property is the language, not a build option):**
 - Memory safety of the non-unsafe bulk — the reason KASAN-class tools
-  exist in C. Evidence: 12.9% unsafe lines whole-kernel
-  (docs/development/tcb-ledger.md), 47 `forbid(unsafe_code)` service
-  files, §2.1's zero pointer-expression defects in safe code.
+  exist in C. Evidence: 3,936 unsafe lines = 0.99% of `kernel/src`
+  physical lines, confined to 18 audited per-subsystem `unsafe.rs`
+  files plus `tests/` (§2.0), 401 `forbid(unsafe_code)` files,
+  §2.1's zero pointer-expression defects in safe code.
 - Bounds-checked indexing everywhere in safe code (FORTIFY-class).
   Receipt: §2.2's pcp refill race — the would-be OOB write panicked
   at the check (165ee5fcebc0).
@@ -590,6 +803,648 @@ absents stated plainly. Each absent names what closing looks like.
 - eBPF-class runtime mitigation channel (security-design L6): absent.
 - kptr_restrict / kallsyms masking: /proc/kallsyms shows real
   addresses to every reader (posture quick row).
+
+### 5.1 The irreducibility register (D-round ledger, round 5 — 2026-11-20)
+
+The per-block proofs the <=5,000-line plan requires: for every unsafe
+family that survived the round-5 conversion, what it reads, why no safe
+shape exists, the reference kernel's counterpart, and the containment.
+Owners are named files; the blocks live there and nowhere else.
+Territory context: lane L5 converted drivers/dfx/interrupt/net from
+5,036 dual lines to ~1,900; what follows is what could NOT convert and
+why, family by family.
+
+**F1. Stale-handle task forensics** — owner
+`kernel/src/dfx/forensics_edges.rs` (INV-FOR-1/2/3) + the hunt modules'
+walkers (scribble 192L, leakorigin 190L, r83hunt 107L, treehunt 78L,
+wildwatch 190L, softirq's bracket-leak, preempt's orphan/pair scans).
+*Reads:* `*mut Task` handles captured one tick ago by a census or IRQ
+record and read NOW — the task may have exited and freed in between;
+kernel-stack qwords via captured frame pointers; seed words at guarded
+pages. *Why no safe shape exists:* the diagnostic exists BECAUSE a typed
+invariant is suspected broken; its input is a handle whose liveness no
+type can prove — a `TaskRef` acquisition would either resurrect the
+liveness claim (unsound) or refuse (and the hunt reports nothing). The
+reference's equivalents do the same: `sched_show_task` dereferences
+tasks under `tasklist_lock` without refcounts, the hung-task checker's
+`do_each_thread` reads, KASAN's quarantine walks. *Containment:* every
+read is <=16 bytes, volatile, value-only (never re-dereferenced);
+callers gated by their `rux:` cmdline flag / tracepoint, all default-OFF
+in release; zero cost when disarmed (flag check only).
+
+**F2. backtrace (139L)** — owner `kernel/src/dfx/backtrace.rs`. *Reads:*
+the caller's own frame pointer / return address (asm: `mv s0`, `mov
+rbp`, `ldr x29`), register save blocks, CSR dumps. *Why:* the frame
+chain and register file have no Rust-level representation at all — this
+IS the machine state, and the register-read asm is the only instruction
+sequence that can capture it (the module documents the rbx-clobber
+compiler hazard on the x86 side). *Reference:* `save_stack_trace` /
+`unwind_frame` — the same asm. *Containment:* panic/oops paths and
+explicit `dump_stack()` sites only; never on a measured hot path.
+
+**F3. memwatch fp-chain walks (101L, 3 arch twins)** — owner
+`kernel/src/dfx/memwatch.rs::walk_fp_chain`. *Reads:* frame-pointer
+chains through ARBITRARY tasks' kernel stacks mid-execution. *Why:* the
+chain is self-describing only in memory — each `fp` word names the next
+frame; a wrong or racing value yields garbage the walk must tolerate,
+not a type error. `KernelStackWindow` (round-4D) bounds each read to
+the task's stack region — the remaining rawness is the chain-follow
+itself. *Reference:* `save_stack_trace_tsk` under `try_to_unuse`-style
+best-effort discipline. *Containment:* `rux:memwatch` gated, cold path.
+
+**F4. pstore (60L)** — owner `kernel/src/dfx/pstore.rs`. *Reads/writes:*
+the reserved-RAM record header at a fixed physical window, EARLY in boot
+(before the allocator exists) and at panic time (when locks are
+unusable). *Why:* both ends run outside every subsystem — pre-heap boot
+and the panic path cannot take a typed handle that heap-allocates or
+locks. *Reference:* ramoops' `persistent_ram_zone` postcard headers.
+*Containment:* boot/panic-only, fixed window, header-validated.
+
+**F5. asm register/MSR/IO-port edges** — owners
+`kernel/src/drivers/intc/apic.rs` (rdmsr/wrmsr/inb/outb, KVM-pv hc),
+`gicv3.rs` (icc_* system registers), `clint.rs` (rdtime, sbi ecall),
+`taskdump.rs` (frozen-CPU gs: probe), `backtrace.rs` (F2). *Why:* the
+instruction IS the interface (MSR/CSR/port access has no Rust
+representation); the compiler must be told the exact register
+constraints. *Reference:* the whole arch layer. *Containment:* each is
+a named fn wrapping one instruction; call sites are safe.
+
+**F6. intrusive tasklet list** — owner
+`kernel/src/interrupt/tasklet.rs` (`splice_all` + `drain_tasklet_list`,
+the two audited edges after round-5 deduped the twin handlers). *Reads:*
+`TaskletStruct::list` nodes embedded in driver-owned structures,
+linked through raw `ListHead`s; the walk recovers containers by
+`offset_of!` (container_of). *Why:* the intrusive shape is the
+interface (drivers embed the node; no allocator indirection on the BH
+path); a safe iterator over raw-linked nodes cannot prove the
+container liveness the links themselves encode. *Reference:*
+`tasklet_action`'s `list_for_each` + `from_tasklet`. *Containment:*
+per-CPU lists under irqsave locks; the splice+walk edges are the only
+two blocks; the rest of the file is safe.
+
+**F7. virtio ring/DMA bottoms** — owner `kernel/src/drivers/virtio/`
+(the 3a-landed descriptor-window discipline; ~250L) +
+`safety/dma.rs`/`safety/ring.rs`. *Reads:* descriptor tables, avail/used
+rings the DEVICE writes concurrently (volatile, ordered by fences);
+io_buf pool chunks whose first 8 bytes are reinterpreted as a freelist
+link while parked. *Why:* the device is a concurrent writer the type
+system cannot see; the pool link overlays the buffer by design (the
+allocation is metadata-free). *Reference:* virtio-ring's `vring.h`
+macros. *Containment:* INV-tagged per edge (3a's contract), lock-order
+doc, per-slot locks.
+
+**F8. net staged copies + whole-table views** — owners
+`kernel/src/net/unix.rs` (write_user staged copy; park_audit = F1
+class), `tcp.rs`/`udp.rs`/`route.rs` whole-table `&'static mut` views.
+*Why (staged copies):* `set_len` on a pre-sized Vec filled by an
+exception-table copy is the one-shape zero-copy path; the safe API
+covers the common case, this is the high-throughput edge. *Why (table
+views):* the `&'static mut` hand-out predates the round; threading
+TCP_TABLE_LOCK guards through every caller is a hot-path change that
+must ride the perf gate, not a mechanical conversion — REGISTERED AS
+OWED (the witness pattern landed this round for the manager accessors;
+the table accessors follow next round). *Reference:* `local_bh_disable`-
+style discipline on the C side. *Containment:* documented contracts per
+accessor.
+
+**F9. GEM aperture + alloc edges (drm ~65L)** — owner
+`kernel/src/drivers/drm/mod.rs`. *Reads:* composer GEM buffers via
+`gem.kva` word walks (import verification sampling); two raw
+alloc/dealloc edges. *Why:* the aperture is device-shared memory sized
+by the host display protocol (not a Rust object); the alloc edge pairs
+with a Drop that releases the host resource. *Reference:* GEM object
+pages. *Containment:* DRM ioctl paths only; the walks are clamped.
+
+**F10. oops-path fault probes** — owner `kernel/src/dfx/mod.rs`
+(register_debugfs_knobs: read of a poisoned const, `csrr x0`, `ud2`).
+*Why:* these edges exist to FAULT — deliberate fault-injection knobs
+exercising the oops/trap path; "safety" here means the trap, not the
+absence of UB at the probe. *Reference:* Linux's `BUG()`/`BUG_ON`
+selftests. *Containment:* debugfs-gated, boot-diagnostic only.
+
+**F11. buffer-cache intrusive protocol** — owner
+`kernel/src/fs/bio.rs`. *Reads/writes:* the hash chains and LRU list
+that link `CacheEntry` nodes by raw pointers (move/push/remove_lru,
+evict_one's four-phase pick/unhash/unlink/free, get()'s insertion
+relink). *Why no safe shape exists (this round):* the cache is ONE
+allocator-lifetime structure — entries are Boxed once, linked into two
+intrusive lists, and freed exactly when both unlinked and count==0; the
+eviction protocol's correctness IS the ordering of those raw relinks
+(R7-C1's orphaned-tail race, R11-1's presence-is-authoritative fix —
+both landed as raw-link-order fixes with panic evidence). A typed
+redesign (entry handles + link methods, tasklet's splice_all shape)
+is the right end state but changes the hot metadata path of the
+data-integrity domain: it must land WITH the fio --verify battery and
+pbench fs rows in band, not inside a conversion lane. Registered as
+the next measured step; the protocol blocks stay behind INV-BIO-ENTRY/
+INV-BIO-BH/INV-BIO-PIN with their history comments.
+*Containment:* all link ops run under the bucket/LRU locks; the
+pinned-handle family (`bh_pinned`, one edge) fronts every caller-facing
+deref; BLOCK_CACHE is an OnceSlot now (INV-SLOT-1/2).
+*Reference:* `buffer_head`'s `b_hash`/`b_assoc_map` intrusive links —
+the same C shape with no type discipline at all.
+
+**F12. boot provenance (init.rs)** — owner `kernel/src/init.rs`.
+*Reads/writes:* PID 1's task constructed IN a static storage slot
+(INIT_TASK_STORAGE) before the allocator, scheduler, or any typed
+lifecycle exists; the address-space switch into the fresh user root;
+the handoff of the child's pt_regs frame. *Why no safe shape exists:*
+there is nothing to borrow FROM yet — no fdtable, no pid hash, no
+scheduler; every typed handle in the kernel presumes a state this code
+is CREATING (the same reason main.rs's boot provenance is F-family).
+*Reference:* `start_kernel`/`rest_init` — C has no shapes to violate.
+*Containment:* runs once, BSP, IRQs off; the ELF parse itself rides
+CopyBytes (from_bytes is safe since round-5 batch 9).
+
+**F13. page-cache frame fills + intrusive hash chains** — owner
+`kernel/src/fs/page_cache.rs`. Round-5 split: the nine copy-into-frame
+sites (insert/insert_ext/insert_batch_ext/insert_dirty_user fills and
+revives, writeback partial spans, the DIO user->frame copies) are now
+SAFE calls over FOUR named edges — fill_page_from / copy_page_page /
+copy_into_page / copy_user_into_page (INV-PC-PAGECOPY: the frame is
+this call's private zone allocation and the span stays inside
+PAGE_SIZE; the user variant rides the exception-table primitive).
+What stays raw: (a) the bucket chains' `(*p).key` walks and the
+Arc::from_raw revival in get/claim — the same intrusive-cache protocol
+class as F11's bio (lock-scoped relinks; the Arc discipline IS the
+table's ownership), (b) shared_file_fault's zero-fill + install (the
+fault path fills a bounce frame then publishes under the table lock —
+one coherent publish edge), (c) the &*p entry adoptions in the walk
+helpers (INV-PC-CLAIM's claim protocol). *Reference:* the page cache's
+radix/XArray slots + page->mapping — C's whole-tree equivalent.
+*Containment:* all under the per-inode table locks; the copy edges are
+the only writers before publication.
+
+**F14. console TX asm stores + x86 port-IO** — owner
+`kernel/src/console.rs`. *What stays raw:* the riscv `sb`/aarch64 `str`
+asm stores in putc/puts_batch (and uart_data_ready's `ldr`) — deliberate
+per-byte MMIO store instructions with `nostack, nomem`, kept because the
+console row is its own measured fleet (the riscv per-byte batch comment);
+the x86 8250 `outb`/`inb` register pair and the `rep outsb` string-IO
+burst (port-IO has no MmioRegion shape — the instruction IS the only
+access path). *Why no safe shape exists:* port-IO instructions have no
+typed region primitive; the asm stores pre-date and deliberately bypass
+the region API for the measured TX path. *Reference:* Linux 8250's
+`outb`/`iowrite8` pairs. *Containment:* console-only, TX path, called
+under the printk lock or early-boot single-CPU. Everything else in the
+file rides MmioRegion (INV-MMIO-1/2/3): read_reg/write_reg (MMIO
+arches), the PL011 FR/DR/ICR/IMSC reads+writes and getchar's pre-arm
+DR poll (UR-L4b conversion).
+
+**F15. intrusive ListHead primitive** — owner `kernel/src/list.rs`
+(the Linux `list_head` port: task tree, runqueue, device lists — 10
+users). *Shape:* the unsafe fns ARE the primitive's surface (add/del/
+move/for_each over embedded raw links); each carries its per-method
+Safety contract. *Why no safe shape exists:* the links live inside
+arbitrary embedding types and the list protocol's invariants (unlink
+ordering under the owner's lock) are exactly what the callers enforce
+per use site — a container_of/typed-handle redesign is the same class
+as F11/F13's intrusive caches (their registry rows explain why that
+lands with its own measurement, not in a conversion lane).
+*Reference:* Linux `include/linux/list.h` — the identical shape with
+zero contracts. *Containment:* never exported past kernel/; callers
+hold the embedding structure's lock.
+
+**F16. SBI ecall + boot stack asm** — owners `kernel/src/sbi.rs`,
+`kernel/src/main.rs`. *What stays raw:* the two SBI ecall asm blocks
+(system-reset, send-IPI) — the `ecall` instruction is the ONLY path to
+the RISC-V firmware ABI; and main.rs's x86_64 boot stack-switch `asm!`
+(the context-entry primitive; see boot_edges.rs's module doc — F12's
+sibling). *Why no safe shape exists:* firmware-call and stack-switch
+instructions have no Rust-level abstraction in-tree; wrapping them in
+a "safe" fn would only hide the edge, not type it.
+*Reference:* Linux's `sbi_ecall` asm + `cpu_startup_entry` handoff.
+*Containment:* sbi.rs riscv-only, reset/IPI only; main.rs runs once at
+boot entry.
+
+**F17. binder buffer block-views** — owner `kernel/src/ipc/binder.rs`.
+*Shape:* r3c's consolidated view primitives — INV-BINDER-BLOCKVIEW
+(the ONE raw window over the mmap'd binder buffer: bounds-checked
+slice/word/POD views), INV-BINDER-STAGE-POD (bytewise view of Copy
+values), INV-BINDER-HELD (token-checked accessors) — plus the narrow
+call sites beneath them. Every access goes through the bounds-checked
+view methods; no raw `.add()` escapes the primitive.
+*Why no safe shape exists:* the binder buffer is one mmap'd arena
+shared with user binder threads, sized by the protocol — the same
+device-window relationship as MmioRegion, but with the r3c view API
+already measured in place (SLOW-TXN families are gated on it).
+*Reference:* Android's flat_binder_object walks over the same arena.
+*Containment:* ipc/binder.rs only; world lock discipline per the
+guarded-domain notes.
+**F18. mm-forensics page-descriptor walkers** — owners
+`kernel/src/dfx/mmforensics.rs` (note_ref, capture_frame), 
+`kernel/src/dfx/ledger.rs` (the census walks), and
+`kernel/src/dfx/pathstash.rs` (per-tid static slot table).
+*Reads:* raw `*const Page` descriptors across the whole mapped vmemmap
+span (refcount/flags/type/mapping/index — value-only, never
+re-dereferenced), exactly like F1's stale-task reads but for PAGE
+descriptors; pathstash's static SLOTS are written per-tid exclusively
+(publication ordered via tid/len atomics — the slowtask-SLOTS
+discipline twin). *Why no safe shape exists:* these instruments exist
+to report on descriptors whose invariants are SUSPECTED broken (the
+wild-write/fake-OOM hunt lines) — a typed handle would presume the
+invariant under investigation. *Reference:* Linux's
+`dump_page`/page-type census walkers (the same untyped descriptor
+reads). *Containment:* gated by rux:mmforensics / the census flag,
+default-off, value-only reads <= one descriptor at a time.
+
+Also under this row's neighborhood (already-per-site-documented
+residue): taskdump's %gs:PC_MAGIC read is F5-class (asm register
+edge); its CURRENT_PT_REGS frame read is the one-frame-edge
+discipline; slowtask's `audit` call is the single-auditor CAS
+contract; oops.rs's putchar_no_lock is the panic-path console twin
+(F4-adjacent).
+
+# INV index — code-resident contracts (Round D step 1)
+
+
+Every INV id below is DEFINED at its owner site in kernel/src (the
+comment carries the full contract; this index is the gate-resolvable
+registry so `INV:<id>` artifacts verify). Round-D retags cite these
+ids; the full text lives at the owner line.
+
+
+| INV id | owner file | contract (headline) |
+|---|---|---|
+| INV-AE-COPY-1 | `arch/aarch64/mm/unsafe_edges.rs` | Copy one page between two linear-map addresses (INV-AE-COPY-1): both |
+| INV-AE-PT-1 | `arch/aarch64/mm/unsafe_edges.rs` | ! - **INV-AE-PT-1 (liveness)** — [`PtTable`] is only constructed from a |
+| INV-AE-PT-2 | `arch/aarch64/mm/unsafe_edges.rs` | ! - **INV-AE-PT-2 (bounds)** — accessors take any `usize` index and |
+| INV-AE-PT-3 | `arch/aarch64/mm/unsafe_edges.rs` | ! - **INV-AE-PT-3 (aliasing)** — tables are shared across CPUs; `get` |
+| INV-AE-PT-4 | `arch/aarch64/mm/unsafe_edges.rs` | ! - **INV-AE-PT-4 (stage discipline)** — construction routes through |
+| INV-BLKDEV-3 | `drivers/blkdev/mod.rs` | audited edge for the driver-private slot (INV-BLKDEV-3). |
+| INV-BOOT-PANICBUF-1 | `boot_edges.rs` | INV-BOOT-PANICBUF-1: the single-panicking-CPU path — the UART line |
+| INV-BOOT-RAWFRAMES-1 | `boot_edges.rs` | INV-BOOT-RAWFRAMES-1: diagnostic read-only walk of the current |
+| INV-BOOT-REGIONS-1 | `main.rs` | module (INV-BOOT-REGIONS-1). |
+| INV-BOOT-SETUP-1 | `boot_edges.rs` | INV-BOOT-SETUP-1: `rust_main` runs this exactly once, before any |
+| INV-BOOT-SYM-1 | `boot_edges.rs` | INV-BOOT-SYM-1: only the symbol's ADDRESS is read — the linker |
+| INV-BOOT-ZEROPAGE-1 | `main.rs` | (INV-BOOT-ZEROPAGE-1 in the framework module). |
+| INV-BUDDY-1 | `mm/buddy_allocator.rs` | ! The same INV-BUDDY-1 through INV-BUDDY-5 invariants from `zone.rs` apply, |
+| INV-BUDDY-2 | `mm/zone.rs` | ! - **INV-BUDDY-2**: A page's `private` order field matches the order of the |
+| INV-BUDDY-3 | `mm/zone.rs` | ! - **INV-BUDDY-3**: Each order's free list forms a valid singly-linked list |
+| INV-BUDDY-4 | `mm/zone.rs` | ! - **INV-BUDDY-4**: `free_count[order]` matches the actual list length for |
+| INV-BUDDY-5 | `mm/buddy_allocator.rs` | ! The same INV-BUDDY-1 through INV-BUDDY-5 invariants from `zone.rs` apply, |
+| INV-COW-1 | `arch/aarch64/mm/page_fault.rs` | deferred through COW per INV-COW-1); otherwise the access is a real |
+| INV-COW-2 | `arch/riscv64/mm/mm_ops.rs` | ! - **INV-COW-2**: When the COW bit is set, the page's `_refcount >= 2` |
+| INV-COW-3 | `arch/aarch64/mm/mm_ops.rs` | Handle copy-on-write page fault (INV-COW-3/4; twin contract): |
+| INV-COW-4 | `arch/aarch64/mm/mm_ops.rs` | Shared: install the private copy (INV-COW-4). The page came from |
+| INV-COW-5 | `arch/aarch64/mm/mm_ops.rs` | INV-COW-5: downgrade BOTH parent and |
+| INV-CS-1 | `arch/riscv64/context.rs` | ! - **INV-CS-1**: `__switch_to` saves and restores all callee-saved registers |
+| INV-CS-2 | `arch/riscv64/context.rs` | ! - **INV-CS-2**: FPU state (if `Fs != Off`) is saved/restored via |
+| INV-CS-3 | `arch/riscv64/context.rs` | ! - **INV-CS-3**: The MMU (satp) is switched via `switch_mm()` **before** |
+| INV-CS-4 | `arch/riscv64/context.rs` | ! - **INV-CS-4**: `__switch_to` does NOT enable SIE (interrupts). The caller |
+| INV-CS-5 | `arch/riscv64/context.rs` | ! - **INV-CS-5**: After `__switch_to`, the previous task's stack pointer |
+| INV-DFXWALK-1 | `dfx/mod.rs` | for the dfx family; INV-DFXWALK-1: `root` is the diagnosed task's own |
+| INV-EXT4-SBRES-1 | `fs/ext4/file.rs` | The cached Ext4Inode box behind inode.sb (INV-EXT4-SBRES-1), |
+| INV-FDT-1 | `cmdline.rs` | (INV-FDT-1): boot.S maps the bootloader-provided DTB blob at its |
+| INV-FRAME-1 | `ipc/binder.rs` | INV-FRAME-1 typed descriptor (out-of-range -> None). |
+| INV-FS-FILEPRIV-1 | `io_uring/mod.rs` | (the cell discipline's close-path take, INV-FS-FILEPRIV-1), then we |
+| INV-FS-GLOBALSB-1 | `printk.rs` | GLOBAL) — resolved through the framework edge (INV-FS-GLOBALSB-1 |
+| INV-FS-PRIVDATA-1 | `fs/unsafe_edges.rs` | INV-FS-PRIVDATA-1: `inode.private_data`, when `Some(p)`, is a raw |
+| INV-HEAP-1 | `dfx/metawatch.rs` | ! cross-checks INV-HEAP-1/2/3. Pass 1 is lock-free (transient |
+| INV-HEAP-2 | `mm/buddy_allocator.rs` | ! - **INV-HEAP-2**: `free_lists[order]` is either `EMPTY_LIST` or a valid |
+| INV-HEAP-3 | `mm/buddy_allocator.rs` | ! - **INV-HEAP-3** (session 5, wedge fix): the per-page FREE bit lives in |
+| INV-IOURING-RING-1 | `io_uring/mod.rs` | Write SQ ring header (INV-IOURING-RING-1: the region is in hand, |
+| INV-LIST-1 | `list.rs` | ! INV-LIST-1 (F15-registered primitive, safety-and-performance.md): |
+| INV-MEMFILE-1 | `fs/vfs.rs` | INV-MEMFILE-1 (unsafe-slim r3): open_mem_file stores an OWNED |
+| INV-PCP-2 | `mm/mod.rs` | (INV-PCP-1), zone-counter parity (INV-PCP-2) and irq-off same-CPU |
+| INV-PCP-3 | `mm/mod.rs` | exclusivity (INV-PCP-3); see that module's header for the invariants. |
+| INV-PROC-ACTIVEMM-1 | `process/unsafe_edges.rs` | INV-PROC-ACTIVEMM-1: `mm_ptr` names an AddressSpace whose owning |
+| INV-PROC-APPPARK-1 | `process/unsafe_edges.rs` | INV-PROC-APPPARK-1: `t` is the current, still-live dying task (the |
+| INV-PROC-BORROW-1 | `process/ptrace.rs` | task is current (INV-PROC-BORROW-1's current-task arm). |
+| INV-PROC-COREDUMP-1 | `process/unsafe_edges.rs` | ! * [`dump_read_page`] — INV-PROC-COREDUMP-1: page-table walk + one |
+| INV-PROC-DIAG-1 | `process/unsafe_edges.rs` | INV-PROC-DIAG-1: bounded, read-only forensics of a possibly-racing |
+| INV-PROC-EXEC-COPY-1 | `process/unsafe_edges.rs` | INV-PROC-EXEC-COPY-1: `root_ppn` is a valid user page-table root of |
+| INV-PROC-EXEC-ELF-1 | `process/unsafe_edges.rs` | INV-PROC-EXEC-ELF-1: `ehdr`/`data` come from a validated ELF image |
+| INV-PROC-EXEC-FREETREE-1 | `process/unsafe_edges.rs` | INV-PROC-EXEC-FREETREE-1: `root_ppn` was allocated by |
+| INV-PROC-EXEC-MAP-1 | `process/unsafe_edges.rs` | INV-PROC-EXEC-MAP-1: `root` is a freshly allocated page-table root |
+| INV-PROC-EXEC-MMNEW-1 | `process/unsafe_edges.rs` | INV-PROC-EXEC-MMNEW-1: `user_ppn` is a freshly allocated page-table |
+| INV-PROC-EXEC-PROBE-1 | `process/unsafe_edges.rs` | INV-PROC-EXEC-PROBE-1: `root` is the loader's fresh tree and `va` a |
+| INV-PROC-EXEC-PTE-1 | `process/unsafe_edges.rs` | INV-PROC-EXEC-PTE-1: the walk descends the fresh tree's own tables |
+| INV-PROC-EXEC-SWITCH-1 | `process/unsafe_edges.rs` | INV-PROC-EXEC-SWITCH-1: `user_ppn` is the new image's page-table |
+| INV-PROC-EXEC-TRAMP-1 | `process/unsafe_edges.rs` | INV-PROC-EXEC-TRAMP-1: `kva` is the linear-map address of a frame |
+| INV-PROC-EXEC-VDSO-1 | `process/unsafe_edges.rs` | INV-PROC-EXEC-VDSO-1: `root` is the freshly created page-table root; |
+| INV-PROC-FORK-COW-1 | `process/unsafe_edges.rs` | INV-PROC-FORK-COW-1: child_root is the child's fresh root ppn; va is |
+| INV-PROC-FORK-FPU-1 | `process/unsafe_edges.rs` | INV-PROC-FORK-FPU-1: called on the live current task in syscall |
+| INV-PROC-FORK-TIDWRITE-1 | `process/unsafe_edges.rs` | INV-PROC-FORK-TIDWRITE-1: `kva` is the linear-map address of the |
+| INV-PROC-FORK-WALK-1 | `process/unsafe_edges.rs` | INV-PROC-FORK-WALK-1: `root` is the child's fresh root ppn and `va` |
+| INV-PROC-FRAME-1 | `process/ptrace.rs` | (INV-PROC-FRAME-1's read arm). |
+| INV-PROC-JOURNAL-1 | `process/unsafe_edges.rs` | INV-PROC-JOURNAL-1: the slot is written only by the task itself |
+| INV-PROC-KSTACK-1 | `process/unsafe_edges.rs` | INV-PROC-KSTACK-1: `entry` is a dead stack bottom previously linked |
+| INV-PROC-KSTACK-2 | `process/unsafe_edges.rs` | INV-PROC-KSTACK-2: `layout` is a valid nonzero layout the caller |
+| INV-PROC-KSTACK-3 | `process/unsafe_edges.rs` | INV-PROC-KSTACK-3: `base + off` stays inside the caller's live |
+| INV-PROC-LIST-1 | `process/unsafe_edges.rs` | INV-PROC-LIST-1: the caller holds PROCESS_TREE_LOCK (or owns both |
+| INV-PROC-NSFILE-1 | `process/unsafe_edges.rs` | INV-PROC-NSFILE-1: the slot was populated by this file type's |
+| INV-PROC-NSFILE-2 | `process/unsafe_edges.rs` | INV-PROC-NSFILE-2: the exactly-once reclaim edge for the close path |
+| INV-PROC-PICKQWORD-1 | `process/unsafe_edges.rs` | INV-PROC-PICKQWORD-1: `addr` is the aligned address of the task's |
+| INV-PROC-PIDHASH-1 | `process/unsafe_edges.rs` | INV-PROC-PIDHASH-1: the caller holds the bucket's irqsave lock (the |
+| INV-PROC-PLACE-1 | `process/unsafe_edges.rs` | ! * [`place_task`] — INV-PROC-PLACE-1: placement-new of a whole `Task` |
+| INV-PROC-PLACE-2 | `process/unsafe_edges.rs` | INV-PROC-PLACE-2 (self-reference rule, added by the slim4-fix lane |
+| INV-PROC-PTRACE-GREG-1 | `process/ptrace.rs` | (INV-PROC-PTRACE-GREG-1/MEM-1). |
+| INV-PROC-PTRACE-ICOH-1 | `process/unsafe_edges.rs` | INV-PROC-PTRACE-ICOH-1: the standard per-arch text-write coherence |
+| INV-PROC-PTRACE-MEM-1 | `process/ptrace.rs` | (INV-PROC-PTRACE-MEM-1). |
+| INV-PROC-PTRACE-WALK-1 | `process/unsafe_edges.rs` | INV-PROC-PTRACE-WALK-1: `mm` is the pinned target mm whose root the |
+| INV-PROC-PTRD-1 | `process/unsafe_edges.rs` | INV-PROC-PTRD-1: `pr` is a shared read view of a live task's own |
+| INV-PROC-PTREGS-FREE-1 | `process/unsafe_edges.rs` | INV-PROC-PTREGS-FREE-1: the pointer came from the fork path's |
+| INV-PROC-RCU-1 | `process/unsafe.rs` | INV-PROC-RCU-1: `p` names a `Task` that is off every CPU and unreachable, queued once; `task_rcu_head` computes the address of its `rcu` head for `call_rcu()` (no field is read or written). |
+| INV-PROC-ROOTSWITCH-1 | `process/unsafe_edges.rs` | INV-PROC-ROOTSWITCH-1: reads the boot-time root-table constant and, |
+| INV-RE-COPY-1 | `arch/riscv64/mm/unsafe_edges.rs` | Copy one page between two linear-map addresses (INV-RE-COPY-1): both |
+| INV-REF-1 | `mm/page_desc.rs` | ! - **INV-REF-1**: `_refcount` must never be negative. |
+| INV-REF-2 | `mm/page_desc.rs` | ! - **INV-REF-2**: `_refcount == 0` ⟺ page is on a buddy free list (or otherwise free). |
+| INV-REF-3 | `mm/page_desc.rs` | ! - **INV-REF-3**: `_refcount > 0` ⟺ page is in use by at least one owner. |
+| INV-REF-4 | `mm/page_desc.rs` | ! - **INV-REF-4**: `_mapcount == -1` (PAGE_MAPCOUNT_BIAS) ⟺ page is not mapped |
+| INV-REF-5 | `mm/page_desc.rs` | ! - **INV-REF-5**: `_mapcount > -1` ⟺ page is mapped in `(_mapcount + 1)` page tables. |
+| INV-REF-6 | `mm/page_desc.rs` | ! - **INV-REF-6**: If `Cow` flag is set ⟹ `_refcount >= 2` AND the PTE `W` bit is clear. |
+| INV-RE-FRAME-1 | `arch/riscv64/unsafe_edges.rs` | ! - **INV-RE-FRAME-1 (origin)** — [`SavedFrame`] is constructed only |
+| INV-RE-FRAME-2 | `arch/riscv64/unsafe_edges.rs` | ! - **INV-RE-FRAME-2 (liveness)** — the frame lives on the interrupted |
+| INV-RE-FRAME-3 | `arch/riscv64/unsafe_edges.rs` | ! - **INV-RE-FRAME-3 (aliasing)** — exactly one &mut frame handle |
+| INV-RE-PT-1 | `arch/riscv64/mm/unsafe_edges.rs` | ! - **INV-RE-PT-1 (liveness)** — [`PtTable`] is only constructed from a |
+| INV-RE-PT-2 | `arch/riscv64/mm/unsafe_edges.rs` | ! - **INV-RE-PT-2 (bounds)** — accessors take any `usize` index and |
+| INV-RE-PT-3 | `arch/riscv64/mm/unsafe_edges.rs` | ! - **INV-RE-PT-3 (aliasing)** — tables are shared across harts; `get` |
+| INV-RE-PT-4 | `arch/riscv64/mm/unsafe_edges.rs` | ! - **INV-RE-PT-4 (stage discipline)** — construction routes through |
+| INV-SCE-10 | `sched/sched.rs` | PER_CPU moved into crate::sched::edges (INV-SCE-10): the per-CPU |
+| INV-SCHED-EVRING-1 | `sched/side_edges.rs` | INV-SCHED-EVRING-1: `slot` is the modulo-bounded index of a unique |
+| INV-SLOT-2 | `safety/slot.rs` | ! * **INV-SLOT-2 (barrier)** — publish stores with `Release`; `get` |
+| INV-SLOT-3 | `safety/slot.rs` | ! * **INV-SLOT-3 (exclusive mut access)** — `get_mut_locked` requires |
+| INV-SY-2 | `sync/edges.rs` | ! - INV-SY-2 `entry_frame_*` — the task's trap frame at the top of |
+| INV-SYSC-1 | `syscall/misc.rs` | (INV-SYSC-1 via edges::list_*). |
+| INV-SYSC-2 | `syscall/file.rs` | non-null (INV-SYSC-2 reachability arm). |
+| INV-SYSC-3 | `syscall/edges.rs` | ! - INV-SYSC-3 (current-task park/unwind) — the repeated |
+| INV-SYSC-4 | `syscall/edges.rs` | Arch reset edges (INV-SYSC-4: the reboot/panic ladder's port I/O and |
+| INV-SYSC-5 | `syscall/edges.rs` | INV-SYSC-5: the caller has verified the File's ops identity |
+| INV-SYSC-7 | `syscall/file.rs` | read/write lease on the inode — INV-SYSC-7 pre-publish arm. |
+| INV-SYSC-8 | `syscall/edges.rs` | INV-SYSC-8: the mmap/mremap/msync/mprotect page-table family. The |
+| INV-TASKREF-1 | `process/task_ref.rs` | INV-TASKREF-1 (pin exclusivity, added by the slim4-fix lane |
+| INV-TL-1 | `sched/sched.rs` | Slot take (INV-TL-1): the ownership-take half of the task-page |
+| INV-TL-2 | `sched/sched.rs` | Slot release (INV-TL-2): the terminal-release half of the |
+| INV-TRACERING-1 | `trace/mod.rs` | interior mutability is behind the slot protocol (INV-TRACERING-1). |
+| INV-VFSOPS-1 | `fs/vfs.rs` | INV-VFSOPS-1 dispatchers (best-effort clone |
+| INV-VMA-1 | `mm/vma.rs` | ! - **INV-VMA-1**: No two VMAs in the same address space overlap |
+| INV-VMA-2 | `mm/vma.rs` | ! - **INV-VMA-2**: VMAs are sorted by start address, enforced by the BTreeMap key. |
+| INV-VMA-3 | `mm/vma.rs` | ! - **INV-VMA-3**: `max_end` (if maintained) equals `max(end)` across all VMAs |
+| INV-VMA-4 | `arch/x86_64/mm/page_fault.rs` | Window bounds: VMA end (INV-VMA-4), then EOF — a |
+| INV-XE-COPY-1 | `arch/x86_64/mm/unsafe_edges.rs` | Copy one page between two linear-map addresses (INV-XE-COPY-1): both |
+| INV-XE-FRAME-1 | `arch/x86_64/unsafe_edges.rs` | ! - **INV-XE-FRAME-1 (origin)** — [`SavedFrame`] is constructed only |
+| INV-XE-FRAME-2 | `arch/x86_64/unsafe_edges.rs` | ! - **INV-XE-FRAME-2 (liveness)** — the frame lives on the interrupted |
+| INV-XE-FRAME-3 | `arch/x86_64/unsafe_edges.rs` | ! - **INV-XE-FRAME-3 (aliasing)** — exactly one &mut frame handle |
+| INV-XE-PT-1 | `arch/x86_64/mm/unsafe_edges.rs` | ! - **INV-XE-PT-1 (liveness)** — [`PtTable`] is only constructed from a |
+| INV-XE-PT-2 | `arch/x86_64/mm/unsafe_edges.rs` | ! - **INV-XE-PT-2 (bounds)** — accessors take any `usize` index and |
+| INV-XE-PT-3 | `arch/x86_64/mm/unsafe_edges.rs` | ! - **INV-XE-PT-3 (aliasing)** — tables are shared across CPUs; `get` |
+| INV-XE-PT-4 | `arch/x86_64/mm/unsafe_edges.rs` | ! - **INV-XE-PT-4 (stage discipline)** — construction routes through |
+
+**F19. arch trap entry/exit + context switch + IPI asm** — owners
+`kernel/src/arch/*/trap.rs`, `thread.rs`, `context.rs`, `process.rs`
+(arch twins), `mm_ops.rs` (switch/TLB flush parts), `ipi.rs`,
+`exception.rs` walkers, `asid.rs`, `fixmap.rs`. *What stays raw:* the
+entry/exit stubs and `ret_from_fork` trampolines (asm by definition),
+FPU/xstate save-restore spans, satp/CR3 switch + TLB ops, IPI
+send/receive (the only cross-CPU doorbell), the frame-pointer walks
+the trap printer runs on the interrupted frame. *Why no safe shape
+exists:* these ARE the machine's context manipulation — the plan's
+Round-D floor names them ("context switch, the interrupt entry — must
+be hand-written in every kernel"); a safe wrapper would only relocate
+the asm, not type it. *Reference:* Linux's `entry.S`/`__switch_to`/
+`smp_call_function` — identical asm with zero contracts.
+*Containment:* entry paths run with IRQs off on the taken CPU; the
+IPI/TLB edges hold the sending CPU's ordering (fence/ipi discipline
+per arch).
+
+**F20. page-table walk/map protocol (boot init + fault path)** —
+owners `kernel/src/arch/*/mm/mmu_init.rs` (boot-time table build —
+before the typed PtTable wrappers exist), `page_fault.rs` (the
+demand-fault protocol: PTE-locked walk + map_user_page install +
+page-descriptor flag set on the exclusively-owned page),
+`pagetable.rs` runtime edges. *Why no safe shape exists:* the walk/map
+pair is the page-table protocol itself — the AE/RE/XE-PT INVs own the
+table ACCESSOR discipline at their edges; these rows are the
+lock-scoped INSTALL protocol on top (the R7-C3 race re-check, the
+loser-frees rule sampled at the fault sites). *Reference:* Linux's
+`handle_mm_fault`/`_pte_alloc_map_lock` — the same locked
+walk-then-install dance. *Containment:* every install under the PTE
+lock; the descriptor stores precede publication.
+
+
+## Index addendum (retag-discovered)
+
+| INV id | owner file | contract (headline) |
+|---|---|---|
+| INV-BINDER-DIAG-COMM | `ipc/binder.rs` | INV-BINDER-DIAG-COMM (unsafe-slim r3): the ONE audited raw-task comm |
+| INV-BINDER-ENTRYFRAME | `ipc/binder.rs` | INV-BINDER-ENTRYFRAME (unsafe-slim r3): the ONE audited entry-frame read |
+| INV-BINDER-PINTASK | `ipc/binder.rs` | INV-BINDER-PINTASK (unsafe-slim r3c): RAII twin of procfs's PinnedTask |
+| INV-BINDER-PRIV | `ipc/binder.rs` | INV-BINDER-PRIV (unsafe-slim r3): only binder_open installs |
+| INV-BINDER-PROBE | `ipc/binder.rs` | target's live user page tables. INV-BINDER-PROBE: read-only, the one |
+| INV-BINDER-WORLDSEC | `ipc/binder.rs` | (INV-BINDER-WORLDSEC: the table only ever holds those keys). |
+| INV-BIO-BHREF | `fs/ext4/file.rs` | INV-BIO-BHREF: bread pins the BufferHead until brelse; the |
+| INV-EXT-VIEW | `fs/ext4/mod.rs` | INV-EXT-VIEW twin for the on-disk superblock: the single cast point, |
+| INV-EXT4-ATIME | `fs/ext4/file.rs` | INV-EXT4-ATIME: the cached Ext4Inode in inode.sb is |
+| INV-EXT4-FILERES | `fs/ext4/file.rs` | INV-EXT4-FILERES (unsafe-slim r3c): the ONE audited resolution of a |
+| INV-EXT4-GLOBALFS | `fs/ext4/mod.rs` | GLOBAL_EXT4_FS stores the mount's instance (INV-EXT4-GLOBALFS); |
+| INV-EXT4-IBLOCK-HDR | `fs/ext4/file.rs` | INV-EXT4-IBLOCK-HDR: typed header view of the 60-byte root. |
+| INV-PIPE-PRIV | `ipc/binder.rs` | fd owning the Arc (same contract as fs/pipe.rs's INV-PIPE-PRIV). |
+
+**F17. binder buffer block-views** — owner `kernel/src/ipc/binder.rs`.
+*Shape:* r3c's consolidated view primitives — INV-BINDER-BLOCKVIEW
+(the ONE raw window over the mmap'd binder buffer: bounds-checked
+slice/word/POD views), INV-BINDER-STAGE-POD (bytewise view of Copy
+values), INV-BINDER-HELD (token-checked accessors) — plus the narrow
+call sites beneath them. Every access goes through the bounds-checked
+view methods; no raw `.add()` escapes the primitive.
+*Why no safe shape exists:* the binder buffer is one mmap'd arena
+shared with user binder threads, sized by the protocol — the same
+device-window relationship as MmioRegion, but with the r3c view API
+already measured in place (SLOW-TXN families are gated on it).
+*Reference:* Android's flat_binder_object walks over the same arena.
+*Containment:* ipc/binder.rs only; world lock discipline per the
+guarded-domain notes.
+
+**F18. mm-forensics page-descriptor walkers** — owners
+`kernel/src/dfx/mmforensics.rs` (note_ref, capture_frame), 
+`kernel/src/dfx/ledger.rs` (the census walks), and
+`kernel/src/dfx/pathstash.rs` (per-tid static slot table).
+*Reads:* raw `*const Page` descriptors across the whole mapped vmemmap
+span (refcount/flags/type/mapping/index — value-only, never
+re-dereferenced), exactly like F1's stale-task reads but for PAGE
+descriptors; pathstash's static SLOTS are written per-tid exclusively
+(publication ordered via tid/len atomics — the slowtask-SLOTS
+discipline twin). *Why no safe shape exists:* these instruments exist
+to report on descriptors whose invariants are SUSPECTED broken (the
+wild-write/fake-OOM hunt lines) — a typed handle would presume the
+invariant under investigation. *Reference:* Linux's
+`dump_page`/page-type census walkers (the same untyped descriptor
+reads). *Containment:* gated by rux:mmforensics / the census flag,
+default-off, value-only reads <= one descriptor at a time.
+
+Also under this row's neighborhood (already-per-site-documented
+residue): taskdump's %gs:PC_MAGIC read is F5-class (asm register
+edge); its CURRENT_PT_REGS frame read is the one-frame-edge
+discipline; slowtask's `audit` call is the single-auditor CAS
+contract; oops.rs's putchar_no_lock is the panic-path console twin
+(F4-adjacent).
+
+**Escape-hatch audit (Layer 4.1, 2026-11-21)** — the tree-wide
+inventory of public raw-land hatches on the handle primitives, each
+with its per-site row (the unsafe_gate escape_hatch_check rule
+enforces: a public hatch without a doc-resolvable INV citation within
+25 lines fails the gate):
+
+| hatch | owner INV | contract headline |
+|---|---|---|
+| KPtr::as_ptr / ::phys | INV-KPTR-4 | address-of for DMA descriptor programming; the KPtr stays alive (no ownership transfer) |
+| KPtr::into_raw / from_raw | INV-KPTR-4 | ownership transfer through raw land; re-adopt exactly once or leak |
+| DmaSlot::as_ptr / ::phys | INV-DMA-2 | window-lifetime address for descriptor programming; block-lifetime rule applies |
+| TaskBorrow::as_ptr / from_raw | INV-TASKREF-1 | shared-borrow read/write only, no store, no yield; adopt-once under the caller's liveness proof |
+| TaskRef::as_ptr / into_raw | INV-TASKREF-1 | address-of under the live pin; into_raw transfers the pin (exactly-one task_put) |
+| File::get_private_data / private_data_ptr / take_private_data | INV-FS-FILEPRIV-1 | raw-word slot copies (open/close cell discipline); typed views must go through fs/unsafe_edges |
+
+Non-hatches verified: everything else in kernel/src/safety/ is either
+typed-safe surface or pub(crate); frame.rs/dma.rs windows are
+constructed through their INV'd ctors.
+
+**Layer 2.2 machine-checked rows (Kani, 2026-11-21)** — the two
+riskiest INV families now carry bounded proofs (harnesses:
+kernel/safety-tests/src/kani.rs, `cargo kani` 12/12 green):
+
+- **INV-KPTR-1/2/4 (exactly-once free, layout lock)** — machine-
+  checked: the new->use->Drop lifecycle, the into_raw->from_raw
+  re-adoption (exactly one dealloc), and the leak arm (zero
+  deallocs, not UB) all verify UB-free for symbolic values; a
+  dealloc-layout drift or double free fails the proof.
+- **INV-MMIO-1/2/3 (no OOB window)** — machine-checked: for EVERY
+  offset value, each accessor (u8/u32/u64, read+write) either
+  accesses inside the declared window or reaches the designed
+  check() panic; no path performs an OOB access.
+- **INV-DMA-2/3 + INV-WINDOW-1/2/3 (the Miri-excluded families)** —
+  bounded proofs added: DmaBlock carve/volatile lifecycle and
+  KernelStackWindow read_u64's Some-only-in-window discipline.
+
+Two Kani convictions fixed in the same change (the proofs doing
+their job on the checker infrastructure itself):
+1. MmioRegion::check's alignment debug_assert computed `base + off`
+   with raw addition — off near usize::MAX overflowed the CHECKER
+   before the window guard ran (wrapping_add now; alignment is a
+   modulo property).
+2. KernelStackWindow::read_u64's guard computed `addr + 8` raw —
+   same class, the guard was UB-prone for the very addresses it
+   exists to reject (checked_add now).
+
+## Round-D contract addendum: the fs pre-convention population
+
+| INV id | owner file | contract (headline) |
+|---|---|---|
+| INV-FILE-ARC-1 | `fs/file.rs` | ArcInner strong-word offset pinned at boot (verify_arc_inner_layout); caller pins the allocation; CAS wins nonzero or fails clean |
+| INV-FILE-CELL-1 | `fs/file.rs` | inode/dentry/ops cells write-once at open pre-publication; private_data adds only the close-path take (INV-FS-FILEPRIV-1) |
+| INV-FILE-SEND-1 | `fs/file.rs` | File Sync/Send carried per-field: write-once cells, locked pos/cloexec/dirent_cache, atomics, real mutex |
+| INV-DENTRY-ADOPT-1 | `fs/dentry.rs` | claim-then-adopt: WalkClaim blocks the retirement drain; increment_strong_count+from_raw under the claim |
+| INV-DENTRY-MEMO-1 | `fs/dentry.rs` | child-memo family: seqlock small slots, children-lock Release big table, immutable nslots, claim-blocked drain |
+| INV-DENTRY-SEND-1 | `fs/dentry.rs` | Dentry/VfsMountInternal/BigMemoTable Sync/Send carried per-field (locks, seqlock, drain lock) |
+| INV-VFS-WALK-1 | `fs/vfs.rs` | path-walk raw-position family: every deref under a held WalkClaim or refreshed from a live Arc; adopts ride INV-DENTRY-ADOPT-1 |
+| INV-EXT4-JHANDLE-1 | `fs/ext4/namei.rs` | per-task journal-handle cell: set/clear/get/take_pre_capture all task-local |
+| INV-EXT4-SBINFO-1 | `fs/ext4/namei.rs` | in-memory sb_info installed once at mount, counters mutated under EXT4_BIG_LOCK |
+| INV-JBD2-BH-1 | `fs/jbd2/recovery.rs` | journal block IO family: bread-pinned blocks, bounds-checked byte views, single-threaded state machines |
+| INV-JBD2-INIT-1 | `fs/ext4/journal.rs` | journal init at mount: bh-pinned superblock probe + handle setup (single-threaded) |
+| INV-PROC-PIN-1 | `fs/procfs/pid.rs` | PinnedTask: pinned at construction, released in Drop; readers borrow through the pin |
+| INV-FSCTX-1 | `fs/fsctx.rs` | fs_context fd family: OPS-identity-checked typed views; close is the single Box reclaim |
+| INV-PIDFD-PIN-1 | `fs/pidfd.rs` | pidfd family: pid_hash_lookup_pinned + thread-ring leader pins, Drop releases exactly the pins taken |
+| INV-VT-PRIV-1 | `fs/vt.rs` | VT device fd family: Box<DevNo> cell, close is the single reclaim |
+| INV-TMPFS-SB-1 | `fs/tmpfs.rs` | tmpfs mount-lifetime family: leaked-in-registry sb (GLOBALSB provenance); name cells under the children lock |
+| INV-PIPE-BUF-1 | `fs/pipe.rs` | pipe buffer family: ring pages/cursors mutated only under the pipe inode lock; resize under the same lock |
+| INV-TTY-WIRE-1 | `fs/tty.rs` | termios/termio wire converters: POD struct-bytes casts, fixed sizes, no pointers |
+| INV-INODE-STATDEV-1 | `fs/inode.rs` | stat-dev registry family: locked map; advisory-mode volatile store (ATIME shape) |
+| INV-EXT4-INODEIO-1 | `fs/ext4/inode.rs` | on-disk inode IO: bread-pinned table blocks, fixed-offset field writes, EXT4_BIG_LOCK |
+| INV-EXT4-HTREE-1 | `fs/ext4/htree.rs` | htree dir-block views: bounds-checked entry/leaf walks over the pinned dir block |
+| INV-BUFCHUNK-1 | `fs/buffer.rs` | chunked-buffer family: CopyBytes-shaped POD views + chunk-table stores under the buffer lock |
+| INV-DEVFS-SHARED-1 | `fs/devfs/mod.rs` | coherent shared-backing family: grows/mutates under the entry shared lock; pages pinned through the table |
+| INV-INOTIFY-PRIV-1 | `fs/inotify.rs` | inotify fd family: Box'd instance state cell; watches under the group lock; close is the reclaim |
+| INV-LOCKS-KEY-1 | `fs/locks.rs` | file-lock family: keys/registries in locked maps; raw words are identity keys, never dereferenced |
+| INV-EXT4-IND-1 | `fs/ext4/indirect.rs` | indirect-block family: bread-pinned chain steps, triple bounds-checked |
+| INV-SYSRQ-1 | `fs/procfs/sysrq.rs` | sysrq diagnostics: task words/stacks through TaskBorrow pins held across the print |
+| INV-SBTYPE-1 | `fs/superblock.rs` | FileSystemType table ABI: raw-pointer extern "C" mount/kill_sb slots |
+| INV-CHARDEV-PRIV-1 | `fs/char_dev.rs` | char-device fd family: driver tag/state word cell (FILEPRIV discipline) |
+| INV-EXT4-ALLOC-1 | `fs/ext4/allocator.rs` | bitmap family: bread-pinned RMW blocks under EXT4_BIG_LOCK |
+| INV-PROCFS-SEND-1 | `fs/procfs/mod.rs` | ProcFSNode Sync/Send carried per-field (children/override fields under their locks) |
+
+## Round-D contract addendum (GAP pass 2)
+
+| INV id | owner file | contract (headline) |
+|---|---|---|
+| INV-MM-1 | `mm/edges.rs` | ! - INV-MM-1 (node borrow) — the single UMA node's `PglistData` as a |
+| INV-MM-2 | `mm/lru.rs` | (INV-MM-2 owned-frame arm). |
+| INV-MM-3 | `mm/memblock.rs` | mm::edges (INV-MM-3) use to reach it; never called from elsewhere |
+| INV-MM-4 | `mm/edges.rs` | INV-MM-4: the slab allocator's in-region raw accesses. All pointers are |
+| INV-MM-COMPACT-1 | `mm/compact.rs` | (INV-MM-COMPACT-1: the compactor family — page migration walks |
+| INV-PERCPU-1 | `sync/percpu.rs` | (INV-PERCPU-1: the per-CPU bank family — banks are addressed by |
+| INV-PERF-EV-1 | `perf/mod.rs` | (INV-PERF-EV-1: the perf-event family — the registry's Box<PerfEvent> |
+| INV-RCU-1 | `sync/rcu.rs` | (INV-RCU-1: the RCU family — grace-period state is per-CPU |
+| INV-RWLOCK-1 | `sync/rwlock.rs` | (INV-RWLOCK-1: the rwlock family — reader counts and the writer |
+| INV-SCE-11 | `sched/unsafe.rs` | INV-SCE-11: the single-source CPU identity (the sched slot on x86_64, the tp register on riscv64/aarch64) lives in the edges |
+| INV-SKB-1 | `net/buffer.rs` | (INV-SKB-1: the sk_buff family — heads are allocator-owned blocks |
+| INV-SMALLALLOC-1 | `mm/small_alloc.rs` | (INV-SMALLALLOC-1: the small allocator family — the magazine |
+| INV-SPIN-1 | `sync/spinlock.rs` | (INV-SPIN-1: the spinlock family — guards deref through the |
+| INV-TASKLET-1 | `interrupt/tasklet.rs` | (INV-TASKLET-1: the tasklet family — the intrusive list protocol is |
+| INV-TESTHARNESS-1 | `tests/fair_timeline.rs` | (INV-TESTHARNESS-1: the in-kernel test-harness family — fair_timeline/ |
+| INV-UACCESS-SAFE-1 | `arch/uaccess_safe.rs` | (INV-UACCESS-SAFE-1: the capsule's own edges — each safe wrapper |
+| INV-VDSO-DATA-1 | `mm/vdso.rs` | (INV-VDSO-DATA-1: the vDSO data page family — the page is a fixed |
+
+| INV-SKB-1 | `net/buffer.rs` | sk_buff family: allocator-owned heads, headroom-tracked data spans, bounds-checked slices |
+| INV-VDSO-DATA-1 | `mm/vdso.rs` | vDSO data page: fixed static mapping, page-constant offsets, seqlock write discipline |
+| INV-RWLOCK-1 | `sync/rwlock.rs` | rwlock family: atomic reader counts + writer word with documented pairing; guards ride the held lifetime; panic rows best-effort |
+| INV-SPIN-1 | `sync/spinlock.rs` | spinlock guards ride the held-lock lifetime; panic/deadlock-warn rows are PANIC-TIME BEST-EFFORT (tolerate garbage; the machine is already failing) |
+| INV-TASKLET-1 | `interrupt/tasklet.rs` | tasklet family: intrusive list is F6-registered; clone-to-claim rides the per-CPU list lock + Release count |
+| INV-SMALLALLOC-1 | `mm/small_alloc.rs` | small allocator: magazine spans/class pages owned by the class lock; arena base installed once |
+| INV-UACCESS-SAFE-1 | `arch/uaccess_safe.rs` | the capsule's own edges: one audited primitive call per wrapper (INV-UACCESS-1); UserPtr/Slice carry the addr/len pair |
+| INV-TESTHARNESS-1 | `tests/*.rs` | in-kernel test harnesses: adversarial raw statics are the thing under test; unit-test feature only |
+
+| INV-KSWAPD-1 | `mm/kswapd.rs` | reclaim scanner: zone/LRU-locked list walks; descriptor updates inside the isolation window |
+
+| INV-SEQLOCK-1 | `sync/seqlock.rs` | seqlock family: even-sequence validated reads, exclusive writer phase, the UnsafeCell IS the discipline |
+| INV-RWSEM-1 | `sync/rwsem.rs` | rwsem family: count-word protocol pairs with the waitqueue; guards ride the held lifetime; panic rows best-effort |
+| INV-RMAP-1 | `mm/rmap.rs` | reverse-map family: map-locked walks; index words read under the rmap lock's Release publication |
+| INV-PAGEDESC-1 | `mm/page_desc.rs` | vmemmap family: pfn-addressed descriptors through the managed-range-checked linear array; lock-free flag atomics |
+
+| INV-SENDSYNC-1 | cross-file | per-field Send/Sync impls on device/node structs (virtio_gpu/input, NetDevice, DebugFsNode, KObject, VfsMount, FsStruct, RootFSPathCache, MmStruct, VmaManager, fair-timeline nodes): each carried by that struct's own locks/atomics/write-once cells — spot-checked per impl at retag |
+| INV-COV-1 | `cov.rs` | coverage runtime's instrumented edge (capture under the cov-dump feature only) |
+| INV-STATIC-CELL-1 | cross-file | OnceCell/MaybeUninit static-singleton publishes (KERNEL_LAYOUT, NODE_DATA banks, deferred-free POOL, vmemmap stats): single early-boot writer under the init order, shared readers after |
+| INV-IOURING-REGION-1 | `io_uring/mod.rs` | the ring region family: alloc/free of the shared rings + page pins; views ride INV-IOURING-RING-1 |
+| INV-SYSV-UAPI-2 | `ipc/sysv_*.rs` | residual uaccess staging rows (sops copy edges + shm page ops) on the capsule boundary |
+| INV-KTASK-1 | cross-file | (*task)/task-ref rows where the source is a typed &Task/&mut Task or a pinned handle (pid_hash/current callers) — the cargo-cult audit applies, adopt rows ride INV-TASKREF-1 |
+
+## Round-D contract addendum (flip-window drift)
+
+| INV id | owner file | contract (headline) |
+|---|---|---|
+| INV-AE-ZP | `arch/aarch64/mm/page_fault.rs` | Exclusively owned fresh page inside the linear map (INV-AE-ZP). |
+| INV-MM-10 | `mm/mod.rs` | Contract (INV-MM-10): `root_ppn` must be a live page-table root and |
+| INV-MM-11 | `mm/edges.rs` | INV-MM-11: the kernel-layout OnceCell pair (init-guarded static). |
+| INV-MM-12 | `mm/pglist.rs` | Early boot only, before other CPUs are online (INV-MM-12 init arm |
+| INV-MM-13 | `mm/edges.rs` | INV-MM-13: the small-object allocator's in-page layout. Every address |
+| INV-MM-5 | `mm/pcp.rs` | Sync proof + raw-row edges live in mm::edges (INV-MM-5). |
+| INV-MM-6 | `mm/edges.rs` | kernel buffer (INV-MM-6 pinned-alias arm: the pin keeps the frame |
+| INV-MM-7 | `mm/page_alloc.rs` | Fresh allocation, exclusively owned (INV-MM-7 page-slice arm). |
+| INV-MM-8 | `mm/deferred_free.rs` | INV-MM-8: the lock is held. |
+| INV-MM-9 | `mm/vmemmap.rs` | mutation concurrent with vmemmap reads) — INV-MM-9. |
+| INV-RE-ZP | `arch/riscv64/mm/page_fault.rs` | The page is fresh and exclusively owned (INV-RE-ZP: alloc_user_phys_page |
+| INV-XE-PIO-1 | `arch/x86_64/cpu.rs` | Port I/O (INV-XE-PIO-1) |
+| INV-XE-ZP | `arch/x86_64/mm/unsafe_edges.rs` | frame exclusively — INV-XE-ZP in mmu_init). |
+
+## Round-D contract addendum (milestone-1 drift)
+
+| INV id | owner file | contract (headline) |
+|---|---|---|
+| INV-FS-FILEINODE-1 | `fs/unsafe_edges.rs` | INV-FS-FILEINODE-1: `File::inode` is an `UnsafeCell<Option<Arc<Inode>>>` |
+| INV-FS-FILEINODE-2 | `fs/unsafe_edges.rs` | INV-FS-FILEINODE-2: the install twin of [`file_inode`] — writes the |
+| INV-FS-FILEPRIV-2 | `fs/unsafe_edges.rs` | INV-FS-FILEPRIV-2: the take-and-reclaim twin of file_privdata_ref — |
+
+**Round-5 conversion receipts (what this register is the residue of):**
+blkdev fn-pointer ABI de-signed (registration is the audited edge,
+INV-BLKDEV-2/3); OnceSlot (INV-SLOT-1/2/3) owns every publish-once
+singleton that was `static mut` (virtio disks, evdev, net devices,
+softirq vectors, TCP managers, ksoftirqd, PLIC domain); MmioRegion owns
+every register window (gicv3, plic — including the asm-lw/sw style
+leftovers, hpet, pci config, virtio-gpu config, framebuffer pixels,
+ACPI tables); the net header edges (INH-BUF-3/4) own every protocol
+parse/build; `File::private_data_ptr` + `net::file_arc` (INV-NETARC-1)
+own the file-slot Arc family; the uaccess_safe API owns every
+copy_in/copy_out; dfx/sbi_debug.rs deleted (dead hunt module, zero
+consumers).
 
 ### 5.x e2fsck pre-existing findings (adjudicated 2026-11-18, fio-delalloc lane)
 
@@ -1226,3 +2081,1806 @@ registered per the data-corruption doctrine.
   handed to the pick-protocol lane in run/COORD-NOTE-R11.md). make test
   1555/1555 fresh rootfs; triple-arch rc=0. [lane worktree oh-launch
   run/OH-LAUNCH.md round 13]
+
+## Unsafe-consolidation round (2026-11-27): the whole kernel's unsafe in 19 audited files
+
+The mainline unsafe collection completed. Every subsystem's unsafe
+operations now live in exactly one audited collection file
+(`<subsystem>/unsafe.rs`, 18 files plus the root `kernel/src/unsafe.rs`),
+each file-level `#![forbid(unsafe_code)]` everywhere else, and a
+machine gate holds the boundary.
+
+- **Boundary, compiler-enforced**: 401 files carry
+  `#![forbid(unsafe_code)]`; the machine gate
+  (`scripts/gate_unsafe_mainline.py`) scans the whole repo — rc=0 on
+  the landed state (unsafe only in the audited files and `tests/`).
+  A future unsafe outside the audited files cannot build; it never
+  reaches review.
+- **Numbers**: unsafe keyword 1,022 lines / 375,622 kernel lines =
+  **0.27%** (pre-campaign reference point: 6,396 ledgered unsafe
+  regions); SAFETY-comment coverage 65.5%; every surviving unsafe
+  block names its INV contract inline (e.g. INV-ARCH-*, INV-FS-*,
+  INV-SCHED-* families) — the audited file header carries the
+  subsystem's contract list.
+- **Nothing traded away**: the consolidation moved code, it did not
+  weaken checks — volatile/bounds discipline stays inside the
+  audited blocks; the typed primitives (`safety::ptr`, `MmioRegion`,
+  `UserPtr`, uaccess edges) keep their INV contracts (§2.0), now as
+  the safe API layer ON TOP of the audited collections.
+- **Six fixes banked with the line**: x86 `reboot(POWER_OFF)` real
+  power-off (ACPI S5); sc69-sc73 leak-count triple fix (HZ
+  calibration / verdict adjudication / boundary zeroing); riscv64
+  trap call-chain capture (25.9% of samples carry kernel frames);
+  apic.rs consolidation-damage repair (8f9d6f359); riscv64 heap to
+  the LAYOUT-8 window end 0x82200000 (918a0571e, window widened
+  28→32 MB at 7375290e2); 1000 Hz sampling ready (carrier zeroed).
+- **Gates**: triple-arch build rc=0 (x86_64 KVM, riscv64, aarch64).
+  [docs lane, 2026-11-27]
+
+## Unsafe per-statement narrowing round (2026-11-28): every unsafe region compiler-proven necessary
+
+The collection round's block-granular unsafe was narrowed to
+per-statement granularity, and safe functions were repatriated from the
+arch floor file to their home subsystem files.
+
+- **What landed**: per-statement narrowing of the audited unsafe files,
+  guided by compiler E0133 errors — a statement stays inside `unsafe`
+  only if the compiler requires it, so every region is a
+  compiler-verified necessity (zero behavior change; block boundaries
+  have no codegen effect); 73 safe functions returned from
+  `arch/unsafe.rs` to their home subsystem files.
+- **Structure**: unsafe exists only in the 18 audited per-subsystem
+  `unsafe.rs` files plus `tests/`; every other file (~401) carries
+  file-level `#![forbid(unsafe_code)]`; the arch floor file
+  (`arch/unsafe.rs`) holds 2,181 unsafe lines of its 25,343.
+- **Numbers**: dual-series meter on `kernel/src` 397,552 physical
+  lines (tests/ excluded) — block series 1,329 blocks / 3,661 lines
+  (0.92%), `unsafe fn`/`unsafe impl` series 165 items / 275 lines
+  (0.07%), total **3,936 lines = 0.99%** (reference origin/main
+  11cc4e2bb). Campaign arc: 22,881 lines = 5.76% post-collection
+  (2026-11-27) → 3,936 = 0.99% (2026-11-28).
+- **Nothing traded away**: the narrowing moved statements across block
+  boundaries, it did not weaken checks — every INV contract stays with
+  its region, and the audited-file header still carries the
+  subsystem's contract list.
+- **Gates**: triple-arch build rc=0; in-kernel suite 1,597/1,597;
+  unsafe gate rc=0. [docs lane, 2026-11-28]
+
+## TCP send-buffer bound round (2026-11-28): unbounded kernel-memory growth from a userspace write loop eliminated (bw_tcp bigalloc)
+
+Bug-class closure: a stream-socket writer that outran the wire could
+grow a kernel-side buffer until the heap refused — kernel memory
+consumption driven purely by a userspace loop's speed.
+
+- **What landed**: the TCP send buffer now carries an SO_SNDBUF
+  high-water bound (`TcpSocket.sndbuf_m`, default 212992 = Linux
+  `net.core.wmem_default`; SO_SNDBUF mirrors over it via
+  `tcp_set_sndbuf`). `send_reliable` accepts only into free space;
+  a full buffer maps to EAGAIN and blocking writers park in
+  `socket_wait_round(Send)` until ACKs drain space (predicate:
+  `tcp_send_ready` = buffer below the cap — the reference's
+  `sk_stream_writable` shape). `socket_send_flush` no longer surfaces
+  buffer-full EAGAIN as a short write on a blocking socket.
+- **The bug it closes**: lmbench bw_tcp's server loop
+  (`while (write(...) == m)`) queued 64 KiB per write at CPU speed
+  while the peer's 64 KiB receive window throttled only the drain —
+  the unbounded `send_buffer` reached 268 MB, the VecDeque doubling
+  requested 512 MiB (`size=0x20000000`) from the 128 MiB kernel heap,
+  and the deterministic `bigalloc: FAILED` signature killed the
+  transfer on every boot (2 boots + 4 retries recorded on
+  36e91a197). Evidence chain: frame walk at the FAILED arm
+  symbolized to `TcpSocket::send_reliable` via
+  `RawVecInner::finish_grow`; per-MiB marker trace of
+  `send_buffer.len()` climbing to the 256 MB doubling edge; post-fix
+  boots show zero bigalloc prints with the backpressure loop pacing
+  full 64 KiB writes (1-9 wait rounds per write).
+- **Reference shape**: this restores Linux's own semantics
+  (`sk_stream_wait_memory` / `wmem_default`) — not a divergence.
+- **Nothing traded away**: the receive side stays window-bounded
+  (in-order queue ≤ advertised window + in-flight; OOO queue already
+  rcv_wnd-capped), the per-call 256 KiB chunk cap stays, and every
+  growth on the send path remains try_reserve'd before the lock
+  (R35 discipline).
+- **Gates**: triple-arch build rc=0; in-kernel suite 1793/1793
+  (riscv64, private rootfs); unsafe gate rc=0. [bigalloc lane,
+  2026-11-28]
+
+## TCP loss-recovery round (2026-11-29): NewReno recovery retransmit completes the bw_tcp unblock
+
+With the send buffer bounded, bw_tcp's transfer phase ran for the first
+time and exposed the next pre-existing defect: after any loopback
+segment loss, recovery crawled at ONE segment per RTO (~1 s) — a
+128 KiB window took over a minute to drain and the benchmp calibration
+never finished. Sampler evidence (per-second per-slot state): retransmit
+queue decaying 1460 bytes per second with cwnd pinned at 2 MSS while
+in-flight held ~10 unacked segments.
+
+- **What landed** (kernel/src/net/tcp.rs):
+  1. Fast-recovery retransmit walker — each dup-ACK during
+     `FastRecovery` re-sends the NEXT unacked segment via a strictly
+     advancing `TcpCongestion.recovery_cursor` (one segment at most once
+     per episode: one-in-one-out, the review-finding-3 amplification
+     stays fixed); partial ACKs re-send the current front. This is the
+     standard NewReno recovery retransmit the dup-ACK path lacked —
+     dup-ACKs used to only inflate cwnd while holes waited for the RTO.
+  2. RTO rescue burst — `retransmit_timer_expired` re-sends the WHOLE
+     unacked queue (capped at 64 descriptors, front's bounded-retry
+     close semantics unchanged) instead of only the front. After an RTO,
+     cwnd=1 MSS makes usable_window 0, so nothing NEW can go out; with
+     front-only resends, a multi-segment loss recovered one segment per
+     second. The batch gets one bounded FALLIBLE capacity raise
+     (try_reserve — R35 discipline: OOM is a clean deferral to the next
+     RTO/ACK, never a panic under the lock) paid only on retransmit
+     ticks that actually have a queue.
+- **Measured effect** (same rig, snapshot of the permanent lmbench
+  image, -m 2G -smp 2 KVM): bw_tcp now completes lmbench's benchmp
+  calibration and produces a bandwidth number — the row was
+  deterministic-no-number since the metric was first recorded (2 boots +
+  4 retries on 36e91a197 plus every earlier attempt). Readings:
+  4.72 MB/s under heavy host load (6-7 foreign QEMUs, ~2% burst loss on
+  the loopback path), 189.81 MB/s in a quieter window; lat_tcp 9.75 µs
+  under load ~6 vs the 8.04 µs official quiet-rig row (historical band
+  8.04-10.35 µs) — no fast-path regression evidence.
+- **Known open (NOT this lane)**: under host load the loopback path
+  still drops ~1 segment per full-window burst (post-recovery samples:
+  ooo≈44 per episode), and the scheduler's GRQ-strand family (documented
+  P0 on unmodified trees) wedged 2 of 6 bw_tcp boots. Both are
+  load-coupled pre-existing behaviors, recorded honestly.
+- **Gates**: triple-arch build rc=0; in-kernel suite 1792/1792
+  (riscv64, private rootfs, rc=0); unsafe gate rc=0. [bigalloc lane,
+  2026-11-29]
+
+## NMI hard-lockup watchdog round (2026-12-01): the one observer IF cannot stop, with the NMI-context unsafe surface in the arch floor (nmi-watch lane, debug-alignment GAP 1+2)
+
+- **Safety property landed**: a CPU spinning with IRQs off — the class
+  every same-CPU observer (tick, softlockup check, cond_resched) is
+  blind on, and where the REMOTE-BT IRQ_WORK IPI always timed out — is
+  now interrupted by a non-maskable interrupt and its live register
+  image + kernel chain printed from NMI context. The vector-2 entry
+  (stub_nmi) runs its handler on the INTERRUPTED stack (no IST), so a
+  nested NMI pushes below the outer frames: the reference's
+  asm_exc_nmi iret-cookie machinery is not needed, and no NMI path can
+  clobber a live frame. NMI context takes NO locks, allocates NOTHING,
+  and never touches the printk ring — the splat goes through the
+  lockless raw console and the audited diagnostic edges.
+- **Unsafe confinement**: exactly two new unsafe-carrying items, both
+  in the arch floor with INV notes — INV-ARCH-TRAP-77 (the
+  `x86_nmi_entry` no_mangle thunk + the raw frame-pointer adoption:
+  the frame is the stub's own pushed PtRegs, machine-lifetime for the
+  handler body) and INV-ARCH-IPI-25 (the full-PtRegs REMOTE-BT capture
+  slots: static-mut written by the owning CPU, published under the
+  BT_DONE Release/Acquire pair the atomic slots already used). The
+  detector body (debug/hardlockup.rs) is #![forbid(unsafe_code)] and
+  reads only through forensics_edges. gate_unsafe_mainline rc=0.
+- **Bug-class elimination**: "wedge with zero evidence" — the OH boot
+  wedge (CPU spinning IF=0, every instrument TIMEOUT or observer-blind)
+  is now named: the acceptance drill prints
+  `BUG: hard lockup - CPU#1 stuck for 15s!` with EFLAGS 0x46 (IF=0),
+  RIP inside the spinning function, full GPR rows, and the
+  interrupted-context chain, rate-limited once per episode
+  (run/nmi-drill.log). The soft-lockup report gained the same register
+  parity wherever the stuck CPU still services any interrupt
+  (run/nmi-softdrill.log: REMOTE-BT succeeds and prints the captured
+  full PtRegs + symbolized chain naming the spin site).
+- **Honest gaps recorded**: riscv64/aarch64 have no architectural NMI —
+  the detector is x86_64-only, nmi_watchdog reads 0 there, and the gap
+  is documented in design-divergences.md D-36 (no silent fake). The
+  cross-NMI source also cannot see a machine-wide simultaneous wedge or
+  a single-CPU machine (no local PMU) — D-35's Known cost.
+- **Performance**: the steady-state overhead is one NMI per CPU per
+  watchdog_thresh/2 (0.2/s per target at the default threshold), a
+  handler body of ~a dozen relaxed atomic accesses, and N sender
+  threads sleeping 1.8 s with a per-target CAS rate gate. The sender's
+  sleep is census-shaped (1.8 s < the 2 s strand threshold) so the
+  wakewatch baseline does not move. Detector default follows the
+  reference default (on); nmi_watchdog=0 / the sysctl disarm it for
+  A/B. No tier-band boot evidence was taken this round (the drill
+  boots are wedge boots); the standing gates carry the regression
+  burden via the suite and the next scheduled Tier-1 boot.
+- **Gates**: PLATFORM=x86_64 make build rc=0 (debug+default);
+  riscv64 default build rc=0; PLATFORM=aarch64 make build rc=0; make
+  test green on the private rootfs; scripts/gate_unsafe_mainline.py
+  rc=0. [nmi-watch lane, 2026-12-01]
+
+## Layout-contract round (2026-12-02): the repr(Rust) field-reorder
+## hazard audited tree-wide — one live root cause, two latent biased
+## casts, and the offset-based recoveries verified immune
+
+A bug CLASS eliminated (user directive after the fsfuzz fleet caught
+F3): code that recovers a container pointer from an embedded-field
+pointer silently assumes the field sits at offset 0; the default
+repr(Rust) reorders fields, so the assumption is a coin flip that any
+field addition can flip — with zero compile-time signal.
+
+- **Live root cause (F3, convicted)**: EpollWakeNode's `list` field was
+  NOT at offset 0 in the shipped binary (convicted by a compile-time
+  offset_of! assert failing the build on the first attempt). Every
+  list_entry container_of in the epoll wake-shard protocol operated on
+  biased pointers: unlinks wrote the wrong allocation's fields, walks
+  read garbage links — the 0x0100000000000014 neighbor fault in
+  epoll_wake_unregister_all under fsfuzz (2 panics per 4-minute
+  window; 0 after the repr(C) fix). Fix: repr(C) on both intrusive
+  containers (EpollWakeNode, EpollEntry) + permanent compile-time
+  offset pins (326a3495d).
+- **Latent (fixed same round)**: the riscv64 and aarch64
+  smp_call_function drains recovered CallSingleData with an offset-0
+  cast while `list` is the struct's THIRD field — working today only
+  because repr(Rust) happens to place `list` first; a field addition
+  would have broken every cross-CPU call with no signal. Both drains
+  converted to the computed-offset recovery (offset_of! + sub) the x86
+  drain already used (f0611d0f3).
+- **Audited immune (offset-based recovery — reorder-safe by
+  construction, `offset_of!` reflects the actual layout)**:
+  sched::task_of_rt_list / task_of_node / node_key (GRQ timeline),
+  Task::from_sibling_node (process tree), the tasklet drain
+  (TaskletStruct), ListHead::entry via OffsetHelper (offset_of! macro),
+  the x86_64 CSD drain.
+- **Audited not-applicable**: jbd2's i_list / t_inode_list (declared,
+  never recovered); transmute sites (safety_cast size-asserted
+  same-type round-trips, usize/fn-pointer round-trips — no layout
+  order involved); SysV IPC / signal-frame UAPI structs (repr(C) with
+  field-by-field population); no unions in the tree.
+- **The guard is structural now**: any future container_of site must
+  either use the offset_of!-arithmetic idiom or carry repr(C) with a
+  compile-time offset pin; the two epoll pins demonstrate the pattern
+  and fail the build on reorder.
+
+## Dual-slot identity elimination round (2026-12-02): the P0 silent-child-hang structure removed — one identity storage per CPU (dualslot-elim lane, debug-alignment GAP 4)
+
+- **Bug-class elimination**: the x86_64 CPU identity lived in TWO
+  storages (the arch slot `PER_CPU[cpu].current_task` + the sched slot
+  `PerCpuState.current`) whose writer families had to be kept paired by
+  discipline — an unpaired heal writer desynced them and the CPU ran
+  the idle loop under a dead worker's identity (the P0
+  silent-child-hang family; resume-hunt convicted it and PAIRED all
+  writers). This round removes the structure: the arch slot storage is
+  retired (reserved padding at the asm-pinned offset 0x18 — trap.S
+  hardcodes PC_MAGIC_HI=0x34/PC_TSS_RSP0=0x08/PC_SYSCALL_SCRATCH=0x10,
+  none of which move), the raw setters are DELETED from the API
+  surface, the arch accessors are derived reads of the ONE slot
+  (INV-SCE-11 rewritten in sched/unsafe.rs), and every sanctioned
+  writer is the scheduler's own (pick publish, abort republish, heal
+  writers, boot/bring-up idle publishes). The desync class is
+  unrepresentable: there is no second storage whose writer could be
+  forgotten. Full consumer map + design: design-divergences.md D-38.
+- **Safety property landed**: identity consumers (fdtable/pid/ppid/
+  exec charging — the EBADF/hang faces) and scheduler bookkeeping now
+  observe the same storage, so a heal takes effect on every consumer
+  at the moment it lands; the R55/R65/R56d tp-vs-slot guards are
+  compile-time inert on x86_64 (tp == prev by construction) and stay
+  live on the tp-register arches where tp is a genuinely independent
+  hardware truth.
+- **Probe hardening (same change)**: the CURRENT-LIE syscall-entry
+  probe survives as the identity-vs-rsp0-stack-owner check (two
+  storages, different writers: the pick path vs x86_update_rsp0) and
+  gained a torn-read guard — a preempted probe used to report the very
+  context switch that interrupted it (measured: 9 firings across 8
+  baseline boots, all of that artifact class plus one real transient;
+  0 artifact firings after the guard).
+- **Same-rig A/B evidence** (wedge workload lat_syscall write, the
+  sink-write/fork family that produced the 4/6 CURRENT-LIE boots
+  pre-fix): baseline 96dbf9936 N=8 — CURRENT-LIE 5/8 boots, KERNPANIC
+  1/8 (pfault), ROFLAGS 1/8, hangs 0/8. dualslot-elim N=12 —
+  CURRENT-LIE 1/12 (one real slot-vs-rsp0 transient of the
+  pick-published-never-switched residual class, present on baseline
+  too (camp-base/boot5) and healed in-boot; ZERO arch-vs-sched desyncs
+  — structurally dead), KERNPANIC 0/12, hangs 0/12, ROFLAGS 2/12 (the
+  childhang lane's known open slots-Box aliasing face — fingerprint
+  identical: the runner's pfd[0] File with flags 0x800 and a CORRECT
+  immediate recheck, i.e. not an identity desync; baseline 1/8 shows
+  the same face), LMBENCH-TIMEOUT 2/12 (bench inner budget overrun
+  with full completion; baseline 0/8 — within the boot-to-boot noise
+  the resume-hunt campaign's own logs show on mainline), and all
+  resume-hunt instruments clean: RESUME-DELIVERY-LOST 0,
+  PENDING-RESUME-STUCK 0, stuck ti_resume_arm words 0, BENCHWATCH
+  exec-charging healthy (dexec ~0.97 s/s for the running worker).
+  Logs: run/camp-mine/, run/camp-base/.
+- **Four debug-acceptance drills re-run green on the final tree** (each
+  consumes identity paths): hardlockup (NMI splat names the IF=0 hog),
+  softlockup (BUG soft lockup + REMOTE-BT), grq (GRQ-CRIME-SCENE +
+  holder naming), dlspin ABBA (DEADLOCK names
+  holder=1 task=309(dlspin-holder)) — run/drill-*.log.
+- **Performance (same-rig A/B, perf-gate tiers 1+2, KVM, DEBUG
+  profile, OH quiet boot 780 s + pbench battery, run back-to-back on
+  the same host)**: the identity read swaps one GS-relative atomic
+  load for one direct load of a pinned-.bss field (same cost class);
+  the switch chain LOST one store (the mid-switch arch-slot write) and
+  the abort path lost one. Measured (run/perf-gate.log mine vs
+  run/perf-gate-base.log baseline@96dbf9936..origin/main): p1_null
+  0.982 vs 1.042 µs, p1_clock 1.052 vs 1.112 µs, p2_ctxsw 415.99 vs
+  422.91 µs, p6_append 483.7 vs 473.6 µs, p6_mkdrmdir 753.8 vs 738.8
+  µs, p6_unlink 93.4 vs 89.7 µs, p6_write_fsync 7783 vs 7045 µs —
+  parity within noise on every row, no regression. The FAIL-vs-anchor
+  rows (p1/p2/p6 vs the SP-7 re-bank anchors) fail IDENTICALLY on
+  baseline — the anchors predate the current mainline+pbench pairing
+  (the gate's own rerun-once note; a same-rig A/B is the honest
+  comparator until the pending Tier-1 re-bank lands). Tier-1 census:
+  TERM-DESCHED 4 vs 5, WAKE-REFUSED 7 vs 32 — both below the stale
+  8/32 bands; the REFUSED counter's documented boot-luck swing on
+  UNMODIFIED mainline spans 32..162 (perf-gate-baseline.md 2026-11-19
+  re-anchor note), so 7-vs-32 is inside that swing and in the benign
+  direction (fewer benign double-wake refusals); tick-dump parse rows
+  fail identically on both (the documented serial-garble parse
+  breakage).
+- **Merged-tree confirmation** (origin/main merged at ed88cac6e,
+  10 upstream commits): triple-arch builds rc=0; make test 1911/1911
+  on the private rootfs (run/make-test-merged.log); wedge campaign
+  N=6 — 0 CURRENT-LIE, 0 panics, 0 hangs (run/camp-merged/); the two
+  W-EBADF faces seen (1 ROFLAGS + 1 LOOKUP) carry the identical
+  slots-Box aliasing fingerprint (runner pfd[0] fid, correct recheck).
+- **Gates**: PLATFORM=x86_64 make build rc=0; riscv64 build rc=0;
+  PLATFORM=aarch64 make build rc=0; make test 1910/1910 pre-merge and
+  1911/1911 merged on the private rootfs (run/make-test-final.log,
+  run/make-test-merged.log); scripts/gate_unsafe_mainline.py rc=0;
+  the four debug-acceptance drills green (pre-merge x4, dlspin+grq
+  re-run green on the merged tree).
+  [dualslot-elim lane, 2026-12-02]
+
+## Idle-stack round (2026-12-02): the first memory-corruption-class
+## bug produced by safe code — taxonomy amended
+
+The §2.1 taxonomy held that every memory-corruption-class bug lived in
+audited `unsafe` and none in safe code. This round breaks that claim
+and the taxonomy is amended rather than the bug reclassified.
+
+- **Bug**: the idle tasks ran on the static 64 KB `AP_BOOT_STACKS[cpu]`
+  while every other task had a 128 KB heap stack. A kernel thread
+  spawn reached in idle context (the periodic task dump's lazy censusd
+  creation) called `Task::new_task_at`, whose body built the 15 KB
+  `Task` by value twice on the caller's stack (0x7e78 bytes of frame in
+  the DEBUG profile); 37 KB deep already, the frame grew through the
+  slot floor into the neighbouring cpu's slot and zeroed its idle
+  frames. The victim ret'd to 0 on its next switch to idle
+  ("Attempted to kill the idle task", rip=0, 8 boots, CPU and depth
+  varying per boot).
+- **Conviction**: a hardware write watchpoint on each boot-stack slot's
+  top word (`hbpwatch`, the `register_wide_hw_breakpoint` shape) caught
+  the writer: `cpu=2 pid=0`, `rip=memcpy+0x23`,
+  `new_task_at ← alloc_task_slot ← kernel_thread_create`, `rsp` already
+  0x1288 bytes below the writer's own slot floor.
+- **Why safe code produced it**: no `unsafe` in the producer path. A
+  stack overflow is memory corruption of a neighbour; the type system
+  proves the *writes* in-bounds of the object being written (the stack
+  temporary) and says nothing about which stack the frame lives on or
+  how big that stack is. Safe Rust bounds frames, not stacks.
+- **Fix, reference shape**: (1) idle tasks continue on their own
+  kernel stacks — `initial_stack = idle->thread.sp`, `fork_idle()` an
+  ordinary `copy_process`; (2) constructors place into the slot and
+  write through the placed reference — the `dup_task_struct` shape,
+  one by-value temporary instead of two; (3) `kernel_thread_create`
+  carries the `might_sleep` check and censusd is created at
+  `debug::init` in process context.
+- **Verification**: two DEBUG boots of the Ubuntu 24.04 image ran past
+  the deterministic panic point (~497 KB of serial) to 1.29 MB with 0
+  idle-jump panics, 0 watchpoint hits, 0 `MIGHT-SLEEP-ATOMIC` splats;
+  the task dump shows every idle task on a `0xffff8880…` stack.
+- **Honest residue**: one 15 KB by-value temporary per task creation
+  remains in unoptimized builds (the safe struct-literal constructor
+  cannot write in place at opt-level 0 without the field ladder that
+  had the drift history); the reference has none. Kernel thread
+  creation still runs on the caller's stack instead of a kthreadd's.
+
+## Self-heal removal round + entry discipline (2026-12-03/04)
+
+Round on branch rcu-tree (merged into main through 293c468d2): the
+scheduler/allocator/timer self-heal machinery that the reference has no
+counterpart for was deleted, the invariants moved to their use sites as
+BUG conditions, and the x86_64 NMI entry bug that produced the 12-03
+write-through family was fixed by porting the reference entry mechanics.
+
+Deleted mechanisms (each with its commit on rcu-tree):
+- scheduler: periodic orphan-rescan/relink, orphan watch, pending-resume
+  probe + watchdog, GrqPendingReport channel, timed-sleep rescue path
+  callers, pick-lie repair paths reachable from the wakeup path;
+- small_alloc: magazine-depth heal (alloc/free now BUG on the impossible
+  state instead of draining the magazine);
+- HPET: read-failure heal (heal_report/LAST_GOOD/backward clamp;
+  validated paired reads, BUG on mismatch);
+- kprobes: repair_sweep (a disabled entry steps passthrough instead of
+  being repaired);
+- process exit: release_task with children still linked is a BUG with
+  per-child state dump (the reference has no check here - children are
+  re-parented in exit_notify/forget_original_parent before release).
+
+Bug fixes found while the hiding places were removed:
+- riscv64 intermittent BUG: the trap entry left sscratch stale after the
+  first entry, so the next user->kernel entry read a kernel address as
+  the task pointer (2298cc53f, d559004c9); the irq-exit preemption path
+  called schedule() on its first invocation in a context that had never
+  fully entered (1251a6d19).
+- a take-path misjudgment introduced by this round itself (release qword
+  read as an ownership mark) was caught by the OH boot in 85s and fixed
+  (4bb815195): the audit fired because the condition existed, not because
+  the audit was wrong.
+
+x86_64 entry discipline (2b1cc7404, 293c468d2):
+- NMI entry ported from the reference asm_exc_nmi: IST stack (TSS IST2),
+  first_nmi/repeat_nmi nesting machinery, paranoid_entry/exit (both the
+  FSGSBASE and the rdmsr forms), user-origin frame on the task stack,
+  ARCH_SET_GS >= TASK_SIZE -> -EPERM. Before this commit the vector-2
+  stub trusted CS and then read %gs for a magic check - an NMI landing
+  in the pre-swapgs window faulted on the user base and the recursion
+  wrote through 385MB of memory (the root cause behind the "double
+  allocation" / "RCU grace period" / "epoll sleep" families).
+- Evidence: x86 release build rc=0; x86 suite all green (2062/2062
+  baseline, this tree: all passed); OH boots with the NMI watchdog ON:
+  5 boots, zero panics, zero double faults (pre-fix trees crashed within
+  minutes on the same image, P1 24s / c12 64s); riscv64 suite x10
+  2214/2214 (tip prefix 0c8e30b44, the two later commits touch
+  x86-only modules); aarch64 suite 1990/1993 with the 3 pre-existing
+  bpf: kprobe failures; riscv64+aarch64 builds rc=0 at the tip.
+
+Honest gaps:
+- the performance gate (syscost census / pbench / IF=0) was NOT run for
+  this round; the deleted paths were all cold diagnostics, the entry
+  changes are off the syscall hot path, but the gate has not produced
+  numbers - report stands as not-run;
+- #DB/#MC still lack their reference IST stacks (only the paranoid GS
+  handling is ported); tracked with the stack-infrastructure lane;
+- the %gs magic authenticity check in the ordinary entry paths
+  (TRAP_STUB/stub_spurious/syscall_entry) is still present; the
+  reference has no such self-heal - removal is a separate, separately
+  verified commit;
+- the NMI IST stack is a plain 16KB .bss array (reference: 8KB in
+  cpu_entry_area with guard pages); protection belongs to the
+  stack-infrastructure lane.
+
+## Stack-size alignment round (2026-12-05): the task stack at the reference THREAD_SIZE
+
+The task kernel stack went from 128 KiB to the reference THREAD_SIZE
+(16 KiB; `Kernel.toml` `kernel_stack_size`), the IST exception stacks
+from 16 KiB to the reference EXCEPTION_STKSZ (8 KiB x 4), and every
+chain that overflowed the new size was fixed at the source. The earlier
+80 KiB / 128 KiB values had only hidden the hogs; the user directive of
+2026-12-04 makes a frame that does not fit a defect, never a reason to
+grow the stack.
+
+Frames removed from task paths (release build, frame bytes before ->
+after):
+- `alloc_task_slot` 14,912 -> 64: `Task` (14,848 bytes) was returned by
+  value and copied through the caller's frame; it is now written field
+  by field at its final address (`Task::init_at`, the field list shared
+  with the struct literal by a macro so a missing field cannot compile);
+- `do_execve` 16,384-class -> 1,088: the ELF image was read through a
+  16 KiB stack chunk; it is read straight into the heap buffer;
+- `fill_page_cache_batch` 12,072 -> 328, `ext4_dio_read_batched`
+  10,520 -> 600, `sync_dirty_blocks_batched` 6,920 -> 312,
+  `ext4_flush_dirty_inode` 9,864 -> 968: batch bookkeeping arrays
+  (`[IoCompletion; 128]`, `WriteBatch`'s 32 inline slots) moved to the
+  heap;
+- `send_signal_from_user_tkill` 24,840 -> under 1 KiB: the
+  abort-reason dump with its `[(u64, u64, usize); 1024]` table was
+  inlined into `tkill` even with the event unarmed;
+- `sys_mount` 9,032 -> 872 and twenty other syscall sites: `[u8;
+  PATH_MAX]` path buffers replaced by `syscall::file::path_buf()`;
+  argv/envp staging (8 KiB x 2), clone3, openat2, inotify, key
+  descriptions, coredump and swap (4 KiB each) likewise;
+- the epoll nesting check took a 4 KiB member array per recursion level
+  (six levels): the array is reserved outside the lock and filled
+  inside it.
+
+Two memory-corruption bugs the smaller stack exposed:
+- the vmap stack release freed separately allocated frames as one buddy
+  block (`free_stack`: `free_pages(first_frame_pa, log2(pages))` over a
+  body built one `alloc_page` per page). Every stack release handed the
+  buddy frames that belonged to other owners - 31 per release at 128 KiB
+  stacks, 3 at 16 KiB - live page tables among them, and leaked the
+  stack's own. Observed before the fix: `RAW-FREE-OF-LIVE-TABLE`; three
+  CPUs in #DF at once with `cr2 == rsp-8` on valid stack addresses (one
+  PTE page of the stack arena gone); `SEED-ALLOC-BAD-POP ... refcount=1`
+  followed by "#PF RSVD-bit set in paging structures". Released frame
+  by frame now, the way the reference's `vfree` does.
+- `sys_brk` held an irq-saving spinlock (`brk_lock`) across the sleeping
+  mm-surgery rwsem; a contended writer parked inside the section and
+  resumed on another CPU: "spinlock released by non-holder:
+  HOLDER-MIGRATED". The rwsem is the whole-call serialization (the
+  reference's mmap_lock role); the spinlock is gone.
+
+Guard: `scripts/gate_stack_frames.py` reads the release kernel's
+disassembly, measures every function's stack reservation (8 bytes per
+push plus every `sub $imm,%rsp`), and fails on a function at or above
+1 KiB that is not in `scripts/stack_frames_baseline.txt` or whose frame
+grew. Static; no boot needed.
+
+Evidence (x86_64 release, KVM, SMP4, OH image):
+- 16 KiB stack without the hog fixes: the boot overflowed at its second
+  exec. With them: exec 16 services, pid 540+, zero stack overflow in
+  every boot since (11 boots counted in this round).
+- after the release-shape fix: 7 consecutive boots with no page-table
+  ledger report, no #DF, no stack overflow; the boot reaches
+  render_service and its first DRM ioctl in 2-4 s of guest time
+  (earlier boots needed most of 130 s to reach a corrupted pid 540+).
+- remaining frames at or above 2.5 KiB in the release build, not on the
+  boot path: `ext4_file_write_src` 5,176; `timer_softirq_handler` 4,328;
+  `do_clone` 3,208; `handle_debug` 3,000; `capture_frame` 2,928;
+  `do_execve_elf` 2,824; `handle_mm_fault` 2,696; the standard
+  library's stable-sort driver 4,152 at each of its instantiations.
+
+Adopted in the same round: the dev profile now compiles optimized
+(`[profile.dev]` opt-level 2 — the reference builds everything -O2; its
+debug kernels are -O2 + debug info). At opt-level 0 the dev kernel could
+not run the 16 KiB stack at all (95 functions at 4 KiB or more, the
+syscall dispatch frame alone 21,656 bytes); at opt-level 2 the dev
+frames sit at the release class (task-path max 4,856 vs release 5,176),
+every profile runs the same 16 KiB stack, and the suite exercises the
+configuration the release kernel runs. The earlier A/B (the 108th
+experiment) already showed the optimized dev profile boots better:
+4/4 OH ladders, median 21.82 s, vs 1/4 for opt-level 0. Costs, on the
+record: gdb debugging pays optimized codegen (variables optimized out,
+stepping jumps), and the perf-gate bands need re-measuring at the next
+gate run (stated as not-run this round).
+
+Honest gaps:
+- riscv64 and aarch64 task stacks have no guard page: an overflow
+  there is silent.
+- the OH boot on the 16 KiB kernel still stops around pid 600 after the
+  two fixes above, by two remaining causes under investigation: a
+  return address of the stack-reaper thread found written into the
+  HPET timekeeper's static page (the kernel BUGs on the pair mismatch),
+  and an exit of the virtual machine with no further serial output.
+- suites at commit time: riscv64 unit suite green (all passed, failed 0,
+  the real opt2 rebuild); the x86 suite needs a longer wrapper budget on
+  the 16 KiB kernel (900 s timed out mid-suite with every group up to
+  its stop point passing; rerunning with 1800 s), aarch64 rerun queued
+  behind it; both verdicts report when they land.
+- the performance gate (syscost census / pbench / IF=0) was NOT run for
+  this round: report stands as not-run. Adopting the optimized dev
+  profile shifts every band; re-measure and re-bank at the next gate
+  run.
+
+## Two-owner containment round (2026-12-05): the allocator stops
+## handing out live frames (P0-U4 PCP refusal + P0-U6 pop refusals)
+
+Three safety properties landed in one round, all of the same shape —
+a frame/block that is provably not free never circulates again:
+
+- P0-U4 (page_alloc::free_pages): the PCP order-0 fast path refused
+  raw frees of live-stamped page-table frames. Before the guard the
+  fastest free path bypassed the zone-side RAW-FREE-OF-LIVE-TABLE
+  watchpoint entirely (every mm-teardown free is order 0), so a live
+  table frame re-entered circulation with its ledger bit stale — the
+  PTLEDGER DOUBLE-ALLOC engine behind the x86_64 Ubuntu crash-loop.
+  Refusal = report (capped) + deep capture + poison + leak.
+- P0-U6 pop side (mm/zone.rs): a popped block carrying a live
+  refcount is refused at all three handout points (alloc_from_order,
+  the order-0 bulk drain, the shatter source). The old detectors
+  printed and handed the frame out anyway — the handout WAS the
+  two-owner collision. Now: taint + capped report + leak; the
+  allocation falls through to the next higher order instead of
+  failing while good blocks sit above the refused one.
+- P0-U6 free side (mm/zone.rs): frees carrying refcount > 1 are
+  refused (MULTIREF_FREE_COUNT + taint, silent under the zone lock).
+  refcount == 1 frees stay exempt — multiple legitimate caller
+  disciplines (page-table frames, compaction, vmap stacks) arrive at
+  exactly 1 by design; the put-first unification to the reference's
+  __free_pages decrement semantics is the recorded open root work.
+
+Verification: SMP2 KVM Ubuntu 24.04 boot with all three guards armed
+— zero PTLEDGER lines, zero refusal lines, zero taints, systemd
+services stage reached (nss-lookup.target); riscv64 unit suite green
+on the same tree. The guards' cost: two atomic loads per pop on the
+bulk/shatter/alloc paths (the descriptor read the detectors already
+did), no new locks, no new allocation.
+
+Known open boot-stage failure, NOT from this round: the vmap-stack
+reaper #DF on the 16 KiB task stacks (landed 4b2c253c9 the same
+morning) — the reference-shaped call_rcu delay fix is under
+verification in its own line; the boots above stop at the same stage
+with or without this round's guards.
+
+## Primitive INV index (literal ids — machine-greppable)
+
+Every id below is spelled literally for the unsafe_gate artifact
+verifier (compressed "X-1/2/3" prose elsewhere in this file does not
+match a literal grep). One line per id; the owning module's header
+comment carries the full contract text.
+
+- INV-CBYTES-1 (byte image) — safety/bytes.rs: a `T: Copy` value's byte image is exactly its object representation.
+- INV-CBYTES-2 (bounds/alignment) — safety/bytes.rs: sub-object accessors re-derive offsets from the same `T`, checked in-bounds and aligned.
+- INV-CBYTES-3 (liveness) — safety/bytes.rs: every accessor takes a reference, so the underlying value is live for the call.
+- INV-RING-1 (capacity) — safety/ring.rs: N is a power of two; the mask derives from N, an index can never leave the array.
+- INV-RING-2 (SPSC with a CAS consumer) — safety/ring.rs: one producer (the IRQ handler) advances tail; consumers CAS head; put never blocks.
+- INV-RING-3 (static liveness) — safety/ring.rs: the ring is a machine-lifetime static of MaybeUninit<T: Copy> cells; volatile cross-hart slot access.
+- INV-RING-4 (peek/depth) — safety/ring.rs: depth_hint is a Relaxed hint; the CAS in get is the sole authority.
+- INV-WINDOW-1 (bounds) — safety/frame.rs: the KernelStackWindow covers only the stack's own backing pages.
+- INV-WINDOW-2 (alignment) — safety/frame.rs: word reads require aligned addresses inside the window.
+- INV-WINDOW-3 (stale memory) — safety/frame.rs: reads are volatile — the bytes may be stale or concurrently written task stack.
+- INV-FOR-1 (stale adoption) — dfx/forensics_edges.rs: task came from a diagnostic slot; read-only view of a possibly-freed task, pid stable for the struct's lifetime.
+- INV-FOR-2 (raw word) — dfx/forensics_edges.rs: addr names memory the producer believes mapped; single volatile read of mapped-or-guarded memory.
+- INV-FOR-3 (location key) — dfx/forensics_edges.rs: key was stored from a real event; the value is a rodata-backed Location.
+
+## Atomic-context discipline round (2026-12-05): the softirq spin in
+## the task-free path removed, the sweep method established
+
+The corruptor hunt's strike forensics (rcu_softirq GPFs on the
+tasklet vector) led to an atomic-context audit of every operation
+reachable from softirq/callback context. First violation found and
+fixed:
+
+- free_kernel_stack runs on the exit path AND from
+  delayed_put_task_struct (the RCU softirq). Its stale-TSS.rsp0
+  resolution spun up to 3 jiffies; from the softirq that starves the
+  whole vec=9 delivery (SOFTIRQ-STUCK) and every grace period riding
+  on it. From atomic context the recycle question is now answered
+  WITHOUT waiting: one check, still-stale → withhold (leak beats
+  spin, the budget arm's own contract). The bounded wait remains
+  legal for task-context callers. (b7de9efac)
+- Verified in the same pass: do_exit drops mm/fdtable/signal/fs
+  BEFORE the rcu deferral, so the field drops in the rcu callback
+  are no-ops on the normal flow (the reference's put_task_struct
+  discipline — resources go in the exit path, the callback frees
+  storage).
+- Arena stacks already defer to the reaper kthread (process context)
+  with the discipline documented at the defer site.
+
+Sweep method (the standing audit): enumerate atomic contexts (hardirq
+handlers, timer softirq callbacks, tasklet/vec-9 handlers, call_rcu
+callbacks), walk each call graph, and flag: bounded spin waits
+(get_jiffies + loop), lock acquisitions against interrupted holders,
+free cascades into VFS/task locks. Phase 1 results: io_completion
+wait_deliveries callers are both task context (legal); the virtio
+timeout sweep is task context (legal); the remaining work unit is
+the timer-callback table and the full call_rcu callback enumeration.
+
+## Atomic-context sweep, phase 2 (2026-12-05): the timer delivery path
+## and the allocator audited clean
+
+Continuing the sweep method from the previous entry:
+
+- The timer wheel's delivery path (deliver_fired, softirq context,
+  SoftirqCtx-token gated): the action dispatch is wake / signal /
+  timerfd-notify only; delivery runs OUTSIDE the timer locks (R12-3,
+  the in-lock wake_up_process TIMERS→GRQ nesting already removed);
+  the signal path's allocations route through the small_alloc
+  allocator, whose class locks are ALL lock_irqsave (six call sites,
+  no plain lock() on any softirq-reachable path) — softirq-safe.
+- The call_rcu callback inventory audited: delayed_put_task_struct
+  (the spin fix above; the field drops are no-ops by exit-path
+  construction), kstack_rcu_release (lock_irqsave + reaper wake,
+  release in the reaper's process context), wakeme_after_rcu
+  (completion store + wake — the reference shape).
+- io_completion wait_deliveries and the virtio timeout sweep: both
+  callers are task context (legal).
+
+Standing remainder: the hardirq driver handlers (the virtio
+completion paths — historically audited, bug-dense), the net softirq
+family, and the per-face verification runs (the leakhunt boots name
+the preempt_disable leak site; the strike boots keep feeding the
+show_regs capture).
+
+## Atomic-context sweep, phase 3 (2026-12-05): the softirq vector
+## table audited end to end
+
+All eight softirq vectors' handlers walked:
+
+- Hi/Tasklet: the tasklet machinery + the rcu core (the free_kernel_stack
+  spin here was the one violation, fixed; the rcu_do_batch list
+  discipline is reference-shaped; the callback inventory audited).
+- Timer (net/tcp_timer): one lock, irqsave; no allocations, no frees.
+- NetRx (ethernet_poll): arp_pending_gc takes ARP_PENDING under
+  lock_irqsave and frees OUTSIDE the lock; the poll loops are
+  budgeted per source with the re-arm pattern (NetRx re-raise from
+  softirq wakes ksoftirqd instead of extending the window).
+- Block (block_bh): virtqueue and MMIO-pending locks all irqsave.
+- Hrtimer: the wheel sweep → deliver_fired (audited in phase 2).
+- Sched/IrqPoll: default None (no registrants).
+- The virtio completion paths — the historically bug-dense area —
+  are THREADED interrupts (irqthread kthread, the reference's
+  irq_thread_fn shape): the hardirq marks pending and wakes; the
+  service runs in process context. No hardirq-context completion
+  work exists.
+
+Remaining sweep item: the RT-2X hardirq timer fast path (what the
+tick delivers directly in hardirq vs what defers to the wheel
+softirq) — the one delivery channel not yet walked.
+
+## Atomic-context sweep, phase 4 (2026-12-05): the RT-2X hardirq
+## timer fast path — the last delivery channel — audited clean
+
+expire_hres_inline (the hrtimer_interrupt shape: precise-sleep wakes
+delivered at the TOP of the timer IRQ) collects under
+TIMER_TABLE.lock_irqsave and delivers outside the locks via the same
+deliver_fired audited in phase 2 — wake_up_process (atomic-context
+ttwu, the reference's hrtimer wake shape), send_signal (allocations
+through the irqsave-safe allocator; signal locks irqsave), timerfd
+notify. It uses its own per-CPU token row (the nanosleep-loss fix:
+hardirq and softirq passes never share the in-flight buffer). No
+sleeping, no spinning, no frees.
+
+Sweep complete across every delivery channel: the hardirq tick fast
+path, all eight softirq vectors, the threaded IRQ kthreads, and the
+call_rcu callbacks. One violation found and fixed (the
+free_kernel_stack softirq spin); everything else verified clean by
+the same method.
+
+## The APIC error vector landed (2026-12-05): the ESR self-report
+## works and fired on its first boot
+
+The reference facility gap is closed: LVT ERR armed on every cpu
+(xAPIC 0x370 / x2APIC 0x83F → vector 0xE6), the handler is the
+reference's sysvec_error_interrupt shape (ESR tickle per the 3AP
+erratum, read, the 8-reason decode, rate-capped print). It fired on
+its FIRST boot: "APIC error on CPU1: 14 : Send accept error :
+Redirectable IPI" — 27+ reports, starting at the smp bringup moment
+(cpu1 online) and repeating: cpu1's sends are hitting a destination
+that does not accept. Attribution open (PV-IPI path / bringup latch
+residue / a destination that died): the report channel now exists —
+every accepted-vs-refused IPI event is visible on the console, and
+the INIT-face hypothesis (IPIs aimed at a cpu parked in
+INIT/SIPI-wait) is directly testable: refused sends ARE the face's
+witness.
+
+## First live catch (2026-12-05, same boot): an early-boot send
+## refusal, witnessed by the ESR as it happened
+
+The verification boot stalled EARLY (7.5 KB, pre-mount) with the ESR
+channel firing: cpu1's error latch = Send accept error (bit 2) +
+Redirectable IPI (bit 4), 27 reports at the cap — while cpu0 sat in
+smp_call_function (+0xc8: the send/wait path) and cpu1 in the IPI arm
+body. The witness works: an IPI send was refused by its destination
+cpu at a live moment, exactly the class the INIT-face hypothesis
+predicted (a target cpu not accepting delivery), and the ESR names
+it on the console at the moment it happens. Attribution (which send
+site, which target, and whether the target was in an INIT/SIPI-wait
+window at that instant) is the next capture round — the standing
+instruments (show_regs full frame on faults, the ESR channel, the
+leakhunt flag) are all in place.
+
+## Per-CPU access atomicity round (2026-12-06): the current task and the
+## preempt count of the executing CPU are read with one instruction (x86_64)
+
+**Bug.** On x86_64 an access to a per-CPU array took two instructions:
+`mov %gs:0` to read the CPU number, then a load or store into the static
+array indexed by that value. In preemptible context (interrupts enabled,
+preempt count zero) an interrupt between the two instructions could
+schedule the task out, and with the global run queue it mostly came back
+on another CPU: 37592 of 55520 switch-ins in one traced boot (67.7%) were
+on a different CPU than the switch-out. The second instruction then used
+the old CPU's index on the new CPU and read or wrote the old CPU's slot.
+
+**Where it lived.** The CPU-number read is one audited `asm!`; the indexed
+access that follows is ordinary safe code. Safe Rust bounds the index
+against the array; it says nothing about which CPU the index belonged
+to. This is the second memory-corruption-class bug produced by safe code
+(the first is the idle-stack round above), and it is recorded as such.
+
+**Observed as** (Ubuntu 24.04 x86_64 boots; every boot with the scheduler
+tracepoints armed panicked within 7-50 s):
+
+- a task acting as another task: udev-worker 381 resumed on cpu3 holding
+  cpu1's index and took gdm3, running on cpu1, as itself — it wrote its
+  own sleep state onto gdm3;
+- an epoll waiter spinning for minutes because each wait round acted on
+  whichever task ran on the other CPU;
+- `SCHEDULE-ATOMIC pc=0x0 in_softirq=false in_irq=false`: the check that
+  raised it read a nonzero preempt count and the panic's own arguments
+  read zero — two CPUs' words in one expression;
+- `preempt_count_repair()` zeroing another CPU's live count, which makes
+  that CPU preemptable inside its own spinlock sections.
+
+**Direct evidence.** A breakpoint on the slot load, conditioned on
+"index just loaded != 3 × the executing CPU", stopped on vcpu7 for
+(udev-worker) 396 with rax=12 (CPU 4's index): PER_CPU[4].current was
+(udev-worker) 391 and PER_CPU[7].current was 396. The trace rings of the
+same boot: `8580907600 ns cpu4 sched_switch (udev-worker)[396] ==>
+(udev-worker)[391] st=0x0` (preempted on cpu4) and `8580941200 ns cpu7
+sched_switch gdm3[526] ==> (udev-worker)[396]` (running on cpu7). The
+first instruction executed on cpu4, the second on cpu7.
+
+**Fix, reference shape.** The reference reaches both words with one
+instruction (`this_cpu_read_stable(pcpu_hot.current_task)`,
+`raw_cpu_read_4` / `raw_cpu_add_4` on `pcpu_hot.preempt_count`).
+
+- INV-ARCH-SMP-27 (`arch/unsafe.rs`, `arch_floor::x86_64::smp`): the
+  scheduler's per-CPU slot (`PerCpuState { current, idle, stop }`) lives
+  in the per-CPU area the GS base points at (`PerCpu::sched`, +0x48), and
+  the executing CPU reads its `current` with one `mov %gs:0x48` load. It
+  is still the single storage of INV-SCE-11: other CPUs and the bring-up
+  path index the same storage by CPU number (`per_cpu_slot(cpu)`).
+- INV-ARCH-SMP-28 (same module): the preempt count lives at `PerCpu`
+  +0x18; the executing CPU reads, adds and stores it with single `%gs:`
+  instructions; the underflow guard keeps the reference's DEBUG_PREEMPT
+  behaviour (read, refuse and report when val > count, else one
+  `lock addl`).
+- Checked in the disassembly: `sched::current()` is one `mov %gs:0x48`
+  load followed by the idle filter (5924 inlined sites in one build); the
+  `schedule()` entry check is one `mov %gs:0x18`.
+
+Commits: 5eef0a134 (trace: the `sched_enqueue` / `sched_dequeue` events
+the evidence was read from), 0a4edb48d (current task), 62fd124da (preempt
+count).
+
+**Verification.** Builds rc=0 on riscv64, x86_64 and aarch64. Suites:
+x86_64 2091/2091, riscv64 2278/2278, zero panics in either. Ubuntu 24.04
+x86_64 (8 CPUs, KVM) reaches `graphical.target` with zero panics on
+every boot of the fixed source — 4 boots. Two had the scheduler
+tracepoints armed on the command line and a manual gdm restart: 24
+minutes, and 31 minutes on a tree that additionally carried an
+unmerged tmpfs mount-option change from another lane. Two used the
+plain command line and were watched for 20 minutes each (target reached
+about 2.5 minutes after boot). Before the fix, with the tracepoints
+armed, every boot panicked within 7-50 s.
+
+**Honest residue.**
+
+1. 106 other per-CPU arrays are still addressed by a CPU number that was
+   read in a separate instruction (trace ring reserve/commit, the RCU
+   per-CPU state, the softirq pending words, timers, the allocator's
+   per-CPU caches, `CURRENT_PT_REGS`). Each is correct only where the
+   caller already runs with preemption or interrupts disabled. They are
+   to be audited one at a time, in the order of what they corrupt when
+   read on the wrong CPU.
+2. riscv64 and aarch64 keep the index-addressed preempt count (two steps
+   through `tp` -> `ti_cpu`) and need the same treatment.
+3. The `asm!` blocks carry no `nomem` option on purpose: the value
+   changes with every context switch and the compiler must treat each
+   read as a memory read. The performance effect of that choice is
+   measured in the gate run of this round (scheduling is a guarded
+   domain); until that run is recorded here it is an open item.
+
+## The per-CPU access atomicity round, part 2 — every other per-CPU array (percpu-audit, 2026-12-06)
+
+Part 1 fixed `current` and the preempt count (INV-ARCH-SMP-27/28).
+Part 2 covers the rest of the family with an AGGREGATED interface —
+`kernel/src/percpu/` (INV-PCPU-1..4, docs/architecture/percpu.md) —
+instead of per-site locking: the scoped CPU pin (`percpu::pin()` /
+`pin_irqsave()`, the reference's local_lock / get_cpu as a guard) and
+single-instruction `CpuWord` tokens (the reference's this_cpu_*).
+
+**What was audited.** Full inventory regenerated from source: 106
+static arrays shaped `[T; MAX_CPUS]` (plus the fixed-8/16 rows indexed
+by CPU number) in 26 files; 265 `cpu_id()` call sites in 75 files;
+every site classified by execution context (hardirq / softirq /
+IRQs-off lock held / explicit preempt_disable / preemptible task
+context) and by what a stale CPU number would corrupt (state
+corruption vs unprotected race vs misattributed statistic).
+
+**What was fixed** (all in the 9 commits of the percpu-audit branch):
+- Form-2 words moved into the per-CPU area: NEED_RESCHED (+0x60),
+  SOFTIRQ_PENDING (+0x64), RCU_DYNTICKS (+0x68) — one `%gs:`
+  instruction per this-CPU access each, offsets `offset_of!`-asserted,
+  the 0x80 stride intact (INV-PCPU-4).
+- sched.rs: the `__schedule` slot read (the task-scheduling-as-another-
+  task family) — pinned from entry, guard dropped at the GRQ acquire
+  so no bracket spans the switch; pick publish via the pinned number;
+  defer_exit_notify (the SIGCHLD-loss family); grq_held_here;
+  terminal_release_grq_if_held; resched_cpu's IPI-skip test; the idle
+  loop's still-idle recheck.
+- softirq: SOFTIRQ_PENDING raise/snapshot via the form-2 word;
+  __do_softirq books SOFTIRQ_OFFSET BEFORE its first CPU read (the
+  recursion guard, window record and t0 stamp were all reachable
+  pre-booking from ksoftirqd); the exit clears IN_PROGRESS and samples
+  the pending mask before releasing the booking; wakeup_ksoftirqd
+  pinned (the drain-nobody family); tasklet schedule edges pinned
+  (the callback-never-runs family).
+- rcu: RCU_DYNTICKS form-2 (rcu_is_watching from NMI needs no pin);
+  ct_idle_enter/exit pin the NMI_NESTING row.
+- arch IPI: x86 flush_tlb_others/_mm/tlb_remote_targets +
+  smp_call_function; riscv64/aarch64 flush_tlb_others + their
+  smp_call_function floors + the x86 timeout arm (the stale-TLB and
+  wrong-target-callback classes).
+- nohz: idle_enter/exit/rearm + the dependency self-tests.
+- spinlock: the raw lock()/try_lock() winning CAS now disables
+  preemption before reading the CPU number and keeps it through the
+  CAS — the bracket IS the RT-plan R1 section (the HOLDER-MIGRATED
+  producer closed).
+- exec: the mm shootdown-mask record at the switch-bypass load site.
+
+**Kept with cited verdicts** (gate allowlist, scripts/
+percpu_gate.py): the tick/hardirq-side readers (HARDIRQ_OFFSET booked
+before the C entry), the GRQ-held diagnostics, the irq-off allocator
+windows (pcp.rs / small_alloc.rs — module-header contracts), the
+trap-entry CURRENT_PT_REGS save/restore, and the STAT families
+(syscost probes, tick accounting counters, hardlockup/softlockup and
+perf census counters, trace-ring cpu label, printk/panic stamps) where
+a stale CPU number only misattributes a statistic. Current gate state:
+63 detected two-step-shape sites, all covered by 118 verdict rows;
+`--baseline` proves the allowlist only shrinks.
+
+**Verification.** Builds rc=0 on x86_64, riscv64, aarch64 (fresh
+`rm build/.config` per arch, final tree). Suites on the final tree:
+x86_64 2132/2132, riscv64 2319/2319 (2314 + the 5 new percpu_pins
+tests), zero panics in either. Ubuntu 24.04 x86_64 KVM (-smp 8,
+snapshot + file.locking=off): the fixed kernel reached
+graphical.target with 0 KERNPANIC on two boots (plus one pre-fix-run
+boot of the same tree earlier in the day, also 0 panics); the
+baseline (origin/main 59d14090d) kernel reached graphical.target with
+0 KERNPANIC on its comparison boot. Unit tests: pin identity/nesting/
+count balance, irqsave restore, elem row indexing, the form-2
+NEED_RESCHED round-trip, and the lost-update proof (4 kthreads x 4000
+NON-atomic RMW through the pin, sum exact — exact only if the pin
+excludes every other task for the whole read-modify-write).
+
+**Performance (merge gate, scheduling + allocator + fs are guarded
+domains).** pbench P1-P7 battery, med-of-2 per row, same host (load
+avg 1.3-2.7), same rig (`--accel kvm`, q35, -smp 2, the pbench_boot
+driver), fixed kernel vs origin/main 59d14090d kernel. Every row
+within the ±20% band or improved: p1_null 0.050 -> 0.050 us,
+p1_clock 0.070 -> 0.070, p2_ctxsw 0.160 -> 0.145 (-9.4%), p3b_fault_cow
+0.616 -> 0.641 (+4.1%), p4_fork_exit 47.117 -> 47.283 (+0.4%),
+p4_fork_exec 80.159 -> 80.876 (+0.9%), p5a_pipe 0.230 -> 0.230,
+p5f_stream_dwait 0.331 -> 0.351 (+6.2%), p6_stat 0.271 -> 0.271,
+p6_openclose 0.651 -> 0.656, p6_getdents 36.944 -> 36.192 (-2.0%),
+p6_read_cached 0.947 -> 0.977 (+3.2%), p6_write_fsync 6350.258 ->
+6271.627 (-1.2%), p6_append 0.736 -> 0.741, p6_mkdrmdir 63.487 ->
+50.570 (-20.3%, improved — the band's "or improved" arm), p6_unlink
+14.752 -> 14.838 (+0.6%), p7_sleep1ms 3.541 -> 3.564. The full run
+logs are kept in the worktree's run/ (work/pbench-pb-{base,mine}{1,2}
+serial logs). The net effect: the form-2 words REPLACE a two-step
+access with one instruction on the machine's hottest flags, and the
+pins add two `%gs` preempt-count ops only on the paths that previously
+carried the unsound window.
+
+**Observation, not attributed to this change**: transient
+"hard lockup - CPU#N stuck for 0s (nmi-watchdog: 2 samples, ticks
+frozen)" reports and one "tsc-clock ... escaping to HPET" line appear
+on boots of BOTH kernels under a loaded host (5+ other sessions' QEMU
+instances); the reports are 2-sample border cases whose RIPs sit in
+wait loops (schedule/rcu_gp_wait/__switch_to/timer_arm_oneshot), and
+the boots continue to graphical.target with zero panics. Rerun on a
+quiet host before treating as a regression (the known-flaky rule).
+
+**Leftovers (explicit, for the next lanes):**
+1. riscv64/aarch64 still reach the preempt count through
+   tp -> thread_info ti_cpu -> PREEMPT_WORDS[ti_cpu] (three steps;
+   the ti_cpu load is stable per task, the array index is not — the
+   count can split across CPUs exactly as the x86 count did before
+   INV-ARCH-SMP-28). The fix is to move the count into task storage
+   (an ti-relative field reached with one tp-relative load, the
+   reference's pre-percpu thread_info preempt_count shape), which
+   touches the Task layout the scribble machinery offsets into and
+   the switch path's count discipline — its own lane, not rushed at
+   the end of this one.
+2. The STAT counter families stay on the gate allowlist (syscost
+   probe rings, TICK_USER/KERN/IDLE, perf CTXSW/PFAULT/STASH,
+   sched WW_*/SLOT_WRITER/PICK_GEN*/ENQ_REFUSAL/SCHED_CALLS/
+   IDLE_SP_FLOOR/PREV, hardlockup/softlockup probes, procfs
+   CPU_TIME, trace-ring cpu label, bpf IN_FIRE/KP_IN_FIRE reentry
+   guards, printk/panic cpu stamps). Each is one row with its verdict
+   in scripts/percpu_gate.py; the list may only shrink.
+3. The trace ring's per-CPU reserve/commit keeps its STAT verdict
+   (concurrent pushes are slot-exact via head.fetch_add; a stale cpu
+   only mislabels the record's cpu field).
+
+## Unreachable-statement round (2026-12-06): the writev(2) gather
+## commit restored, nine days of silently dropped log records
+## (irqstack lane)
+
+**The defect (safe code, logic class).** `fs::file::gather_append_user`,
+the helper that gathers one writev(2) vector into the single record a
+datagram socket sends, never committed the length of its Vec. The
+2026-11-27 removal of the function's `unsafe` block closed the
+`if !copied_ok` arm one brace too late, which left the length commit
+inside that arm behind its unconditional `return false`. The compiler
+drops a statement behind a return without a diagnostic (the
+`unreachable_code` lint covers only an expression after a `!`-typed
+operand), so the commit disappeared from the binary.
+
+**Consequence.** Every append left the gathered Vec empty; `sys_writev`
+took its empty-vector exit and returned 0; nothing was sent. libhilog
+writes each log record as one writev(header, tag, content) on a
+connected datagram socket and treats a non-negative result as success,
+so the OH guest lost every log line from 2026-11-27 on, with no error
+anywhere.
+
+**Evidence.**
+- Guest probe on the OH image, kernel 44aeca85b: on one connected
+  SOCK_DGRAM socket, `writev(iov[3])` returned 0 with errno 0 and
+  `write("plain\n")` returned 6.
+- One writev single-stepped in the running guest through the gdbstub
+  (the kgdb stand-in): the three user copies landed at buffer offset 0,
+  0 and 0, the Vec length word read 0 before and after, the function
+  returned 0 in 2064 instructions.
+- Host reproduction of the function as written (40 lines, two nightly
+  compilers, 1.100.0 of 2026-08-20 and 1.101.0 of 2026-10-05): no
+  store to the Vec length; with the corrected brace layout the store is
+  emitted.
+- System-wide syscall trace of the OH guest (0.3 s, uptime 467 s):
+  zero unix-domain log sends; the hilogd reader thread parked in
+  `recvfrom(…, 2, MSG_PEEK)` from boot on with its receive queue never
+  allocated.
+
+**The fix.** The commit is reachable again and the helper takes the
+copy-in as a closure (`gather_append_with`), so the commit, the offset
+of each append behind the earlier ones, and the nothing-appended fault
+contract run in the kernel test context, which has no user mappings.
+`gather_append_user` is a three-line wrapper over the user copy.
+
+**Pinned by.** `kernel/src/tests/gather_append.rs` (14 asserts): first
+append commits, three appends concatenate in order to one 18-byte
+record, a failed append leaves the Vec unchanged, an append after a
+fault lands at the committed length, a zero-length append adds nothing.
+
+**Tree sweep for the class.** A lexical scan for a statement that
+follows an unconditional return, continue or break in the same block
+lists 33 sites under `kernel/src`; 1 was functional (this one), the
+rest are deliberate `0 // unreachable` tails after `do_exit`, an
+unconditional `return` inside a `#[cfg]` pair, and multi-line `panic!`
+arguments.
+
+**Honest gap.** The scan is a worktree script, not a gate: nothing in
+`make verify` rejects a statement behind an unconditional return, and
+the compiler stays silent about it. The review checklist carries the
+rule (coding standards, section 2, item 13) until a gate is added.
+## Lost-wake round (2026-12-06): a preemption never deactivates the interrupted task (the heap-exhaustion root cause)
+
+Ubuntu 24.04 and OH boots died after minutes of `ALLOCTHROW heap
+free=0K`. Every exiting task leaked its 14,848-byte Task (four pages;
+forked children one more page for the child's signal structure), so the
+heap tracked the process-churn rate (about 0.8 MB/s under the greeter's
+restart storm).
+
+**Root cause.** The freed-task counter froze because no RCU grace
+period started again: `rcu_sched` sat in `gp_wait()` with
+`RCU_GP_FLAG_INIT` set, its wait entry un-woken, and no wake coming.
+`__schedule()` decided "is prev going to sleep" from `prev.state`
+alone, and Rux had ONE schedule entry for both the voluntary and the
+preemption case. The reference deactivates prev only for a voluntary
+`schedule()`:
+
+    prev_state = READ_ONCE(prev->__state);
+    if (!(sched_mode & SM_MASK_PREEMPT) && prev_state)
+            deactivate_task(rq, prev, DEQUEUE_SLEEP | DEQUEUE_NOCLOCK);
+
+`prepare_to_wait()` writes the sleeping state and queues the wait entry
+BEFORE the caller evaluates its condition; `rcu_gp_cleanup()` sets INIT
+itself and loops straight into that wait. An interrupt held off by the
+wait queue's irqsave section is delivered at that section's `sti`, so
+the exposure is every interrupt that arrives while the section runs.
+Its IRQ-exit preemption entered the scheduler, found a "sleeping" prev,
+unlinked it — and the parked kthread's condition was already true, so
+no later wake was ever addressed to it (a new request answers "already
+requested" and skips `rcu_gp_kthread_wake()`).
+
+**Direct evidence (gdbstub, no new probes).**
+- Four boots under the same load (100 forks every 13 s) parked
+  `rcu_sched`: kernel 59d14090d at 384 s, kernel 8f7263739 at 1127 s
+  and 2077 s, with `gp_flags=1 gp_state=1`, 39,694 / 38,632 / 15,978
+  callbacks queued and the freed-task counter frozen.
+- In the parked `rcu_sched` the wait queue held one entry
+  (`exclusive=1 woken=0`) and the saved interrupt frame's RIP was the
+  first instruction after the `sti` of `prepare_to_wait`'s guard drop,
+  with `gp_wait+0x99` (the call site of the condition closure) not yet
+  executed.
+- One `kill -TERM` to the interruptibly parked kthread resumed it: in
+  15 s the queues drained from 41,432 callbacks to 98 and the freed-task
+  counter went from 12,722 to 54,571 (41,849 Tasks released).
+
+**Fix.** `schedule()` is two entries now — the voluntary one (same
+semantics) and `schedule_preempt()` for `cond_resched()` and the IRQ-exit
+preemption hooks on x86_64 and riscv64 — and `__schedule()` takes the
+mode: a preemption never deactivates prev, so a waiter stays runnable
+across its prepare-to-wait window and reaches its own condition check
+(a condition that is false simply re-parks through the loop). A
+stopped, traced, zombie or dead prev keeps the deactivating arm under
+preemption too, so a stop or an exit is never turned back into a
+runnable task.
+
+**Verification.** `tests/wait_preempt.rs` pins the shape
+deterministically: a kthread does `prepare_to_wait`, forces a
+preemption, then checks an already-true condition, 200 times. Unfixed
+tree: parked after 0 rounds, a manual `wake_up_one()` returned 1; fixed
+tree: 200 rounds. x86_64 suite 2133 PASS / 0 FAIL. riscv64 suite 2320
+PASS / 0 FAIL. aarch64 build rc=0. Stress, same rig and load as the
+evidence above (100 forks every 13 s, gdbstub poll every 15 s): three
+of three unfixed boots parked in the INIT wait (384 s, 1127 s, 2077 s);
+four fixed boots never parked there — two ran clean to 1820 s (grace
+periods advancing, queues empty, freed-task counter tracking the fork
+count) and two stopped at 469 s and 1080 s in a DIFFERENT shape,
+recorded as leftover 3.
+
+**Leftovers.**
+1. The "decided not to sleep" paths (about 60 sites, the R8-5 idiom)
+   still call `dequeue_task(&*current)`, whose Normal-policy arm clears
+   the single CFS running-task slot when it names the caller; the
+   unlink-only `dequeue_if_enqueued()` is the matching helper (three
+   sites already use it). Cosmetic for accounting, mechanical to convert.
+2. `gp_wait()` waits interruptibly (the reference's
+   `swait_event_idle_exclusive` is not interruptible); with Rux's
+   hung-task detector having no TASK_IDLE state, the interruptible wait
+   is the one that is not reported as a hang, so it stays.
+3. CLOSED (the RCU round below) — the second park, not caused by this
+   change and not fixed by it: a grace period in progress that only the kthread's
+   forced-quiescent-state pass can finish (two boots: `qsmask=0x10`, one
+   cpu still owing a quiescent state with its own `core_needs_qs=0`),
+   and the kthread parked in the FQS timed wait with no wake timer
+   armed. `gp_wait()` arms a wake timer from the 1024-slot pool at
+   entry (`add_timer_wakeup` returns 0 when the pool is full and the
+   wait silently becomes untimed) and re-arms it only after a wake, so a
+   timer that fires before the park is lost the same way. Both make a
+   bounded wait unbounded. Both are fixed: the predicate
+   (af8429984) and the arm-after-sleep ordering with the pool-full
+   fallback (91d4848b5).
+
+## Stress-fleet round (2026-12-06): three bugs the exec, timer and socket-pair storms found
+
+The stress fleet runs one QEMU x86_64 + KVM boot per class (`-smp 2 -m 2G`,
+`init=/test/stress-ng/rsrun`, the class's command injected through
+debugfs, the verdict read from the serial log: CLEAN / FAILRC / WEDGE /
+TIMEOUT). Forty-six classes ran against `main` 25fa8d4f3; three kernel
+bugs surfaced in the first ten rounds. Each is fixed at its source and
+has a before/after count on the same rig.
+
+**1. exec reached the new image's entry through the OLD page tables
+(4b02fe42a).** The page-table root was switched first and the mm slot
+later, with interrupts on and an `Arc::new` in between. `context_switch`
+loads the root from `task->mm`, so a preemption in that gap re-loaded
+the old root on the way back and the task finished exec on the old
+tables. The other order is not safe either: swapping the slot first ran
+the old Arc's drop before the root switch, and its teardown freed frames
+this CPU was still translating through.
+
+*Fix.* `Task::swap_address_space` installs the new mm and hands the
+displaced Arc back; exec runs it and `exec_switch_address_space` inside
+one irq-off section (the reference's `exec_mmap()`) and drops the old
+Arc after the section.
+
+*Evidence.* Exec storm (4 workers fork + exec /bin/true). Unfixed: 3
+children dead at `_start` in 3950 execs of one boot, all
+`USEGV comm='true' rip=0x4010bd cr2=0x0` - the entry address decoded
+through the parent's image, whose bytes there are `00 00`. Fixed: 0 in
+908,159 execs across 7 boots.
+
+**2. The pending-signal queue lock was taken without irqs saved
+(8fafbfcb4).** `SigQueue` was a plain `Spinlock<VecDeque<SigInfo>>`, and
+the queue is also used from hardirq context: a high-resolution timer
+that expires inside the clock interrupt (`timer::expire_hres_inline`)
+delivers its SIGEV_SIGNAL there. A task holding the lock in
+`SigPending::add` was interrupted by its own CPU's timer interrupt, the
+handler re-entered `enqueue` and spun on the lock the interrupted code
+still holds, at IF=0.
+
+*Fix.* Every access takes `lock_irqsave` (the reference's siglock and
+`it_lock` discipline). Enqueue grows the deque outside the section
+(`SigQueue::lock_with_room`): the push at capacity reallocated under
+the irqsave section, against the 115th discipline.
+
+*Evidence.* Timer storm (4 workers arming interval timers, 60 s).
+Unfixed: 8 boots = 2 CLEAN / 2 TIMEOUT / 4 WEDGE, every wedged boot
+ending in `DEADLOCK: spinlock stuck ... locked=0x02` with the request
+address in `<rux::signal::SigPending>::add +0x54`. Fixed: 8 of 8 CLEAN
+on 25fa8d4f3 + the fix, and 8 of 8 CLEAN on 47a6735d7 + the three fixes.
+
+**3. A blocking AF_UNIX stream send returned a prefix of the request
+(01315c95e).** `unix_send`'s enqueue gate cut the payload to the
+receiving queue's remaining room for blocking senders too. The
+reference's `unix_stream_sendmsg()` queues whole skbs (sized by the send
+buffer) and blocks for room until the whole request is queued; a partial
+count is the non-blocking sender's answer only.
+
+*Fix.* The prefix applies to the non-blocking path alone.
+
+*Evidence.* Socket-pair storm (4 workers, 4 KB writes through
+`socketpair(AF_UNIX, SOCK_STREAM)`). Unfixed: `RS-ERR short write
+worker=N n=1072` in 8 of 8 boots. Fixed: none in 12 boots (6 on
+25fa8d4f3 + the three fixes, 6 on 47a6735d7 + the three fixes).
+
+**Verification** (the merged tree, 47a6735d7 + the three fixes). x86_64
+suite 2155 PASS / 0 FAIL. riscv64 suite 2337 PASS / 0 FAIL. aarch64
+build rc=0. The same kernel ran the targeted storms above and the
+fleet's classes for two rounds.
+
+**Leftovers.**
+1. OPEN - the exec storm exhausts the kernel heap. On the merged tree
+   3 of 4 boots refuse `fork` with `clone-gate: ENOMEM` after
+   132,039-224,198 execs (the gate is 8 MiB of free heap). The heap
+   census (`trace_event=memwatch`, read out with sysrq `m` every 4 s)
+   shows what grows: 25,168 order-2 blocks (16 KiB - the Task), 25,161
+   single pages (the forked child's signal structure) and 7,487
+   order-4 blocks, i.e. tasks that exited and were not released. It is
+   a backlog, not a straight leak: in one boot the heap went 495 MB
+   (4 s) -> 57 MB (8 s) -> 826 MB (12 s) -> 966 MB, exhausted - the
+   backlog is released in one batch when a grace period completes, and
+   the storm fills the heap between two of them. After the exhaustion
+   every counter stayed frozen for 60 s, and the log carries
+
+       rcu: INFO: rcu_sched self-detected stall on CPU (jiffies since
+       grace-period start 2103)
+       rcu: cpu=1 gp_seq=0x65 this_cpu_gp_seq=0x65 core_needs_qs=0
+       cpu_no_qs=0 dynticks=0xb04f000 preempt=0x10000 pid=0()
+
+   twice more at 4207 and 6303 jiffies with the same `gp_seq`: one
+   grace period (0x65) did not complete for 63 s while the printing
+   CPU owed nothing - the other CPU did. CLOSED by the RCU round
+   below (af8429984): the line is the predicate's signature - the cpu
+   has the new grace-period number and `core_needs_qs=0`.
+2. OPEN, probably closed by 161c24b62 - the writer/reader mutual wait
+   (both ends asleep in `write` / `read` on one pipe or socket pair,
+   only SIGKILL unwedged them; 2 of 8 boots before that fix). Its shape
+   is the lost-wake round's: the reader's wake lands before the writer
+   queues its wait entry, and a preemption parks the writer between
+   `prepare_to_wait` and its condition check. On 47a6735d7 + the three
+   fixes the socket-pair storm is 6 of 6 CLEAN; a multi-boot run of the
+   dedicated detector is still owed.
+3. Not diagnosed yet, deterministic FAILRC classes: px-brksegv-churn
+   (`BRKSEQ-GROW-FAIL`), px-execaudit, px-gwp-churn, px-futex-lost,
+   px-subreap-churn, px-unixstress, px-forkbench, px-oomchurn,
+   px-vma-storm.
+
+## RCU round (2026-12-07): the second park — the grace-period number predicate and the timed wait (the heap-exhaustion family, part 2)
+
+The lost-wake round left one park open (its leftover 3), and the
+stress fleet met the same shape (its leftover 1): with preemption no
+longer parking `rcu_sched` in the INIT wait, four boots under the fork
+load still stopped twice, at 469 s and 1080 s — a grace period in
+progress that never ended, the freed-task counter frozen at 16,904 and
+38,182 while the two clean boots of the same four reached 141,628 and
+138,625 at the same uptime, and 43,623 / 43,607 callbacks queued
+against a ceiling of 81 in the clean boots.
+
+**Root cause 1 — `rcu_seq_new_gp()`.** The reference compares the
+rounded-up old grace-period number with the new one as it is:
+
+    ULONG_CMP_LT((old + RCU_SEQ_STATE_MASK) & ~RCU_SEQ_STATE_MASK, new)
+
+The port compared `old & ~MASK` with `new & ~MASK`. A cpu that had
+noted the completed value of grace period N (a multiple of four) and
+then saw N+1 start (that value plus one) got the same number on both
+sides: `__note_gp_changes()` skipped the start part, `core_needs_qs`
+stayed clear, and from then on every quiescent-state report of that
+cpu was refused. The stall lines of the two parked boots say exactly
+that — the cpu HAS the new number and does not know it owes a report:
+
+    rcu: cpu=4 gp_seq=0x1325 this_cpu_gp_seq=0x1325 core_needs_qs=0 cpu_no_qs=0 ...
+    rcu: cpu=1 gp_seq=0x284d this_cpu_gp_seq=0x284d core_needs_qs=0 cpu_no_qs=0 ...
+
+with `qsmask` reduced to that one cpu. The stress fleet's line is the
+same shape (`gp_seq=0x65 this_cpu_gp_seq=0x65 core_needs_qs=0`).
+
+**Root cause 2 — `gp_wait()`'s wake timer.** It was armed before the
+sleeping state was written: once at entry and again after each wake,
+both while the kthread was still running. A timer that fired in that
+stretch (an already-due re-arm is collected by the next sweep on any
+cpu) had its wake dropped as a state mismatch, nothing re-armed it, and
+the bounded wait parked with no wake source. In the two parked boots
+gdbstub found `rcu_sched` asleep with `gp_state=WAIT_FQS`,
+`gp_activity` 22 jiffies after `gp_start`, `gp_flags=0`, and no timer
+of its own in `/proc/timer_list`. A full wake-timer pool turned the
+timed wait into an untimed one silently as well.
+
+**Fix.**
+- `rcu_seq_new_gp()` is the reference expression (af8429984).
+- `gp_wait()` arms the wake timer inside the loop, after
+  `prepare_to_wait()` has queued the entry — the `schedule_timeout()`
+  ordering: a timer that fires at once still wakes the kthread, because
+  it is already asleep as far as the wake path is concerned. A timer
+  from an earlier round of the same wait is kept (the deadline is
+  absolute). When the pool is full the wait is polled to the deadline
+  (91d4848b5).
+
+**Direct evidence.**
+- Seven predicate rows on the numbers the kthread writes (in progress
+  4k+1, completed 4k+4, next started 4k+5); "N completed -> N+1
+  started" is the row the old form got wrong (7 PASS, 7 PASS).
+- A grace period ends by reports again: in the suite `synchronize_rcu`
+  49 -> 5 jiffies and `call_rcu` 18 -> 5 on x86_64, 200 -> 89 and
+  180 -> 90 on riscv64 (main 47a6735d7 vs this tree). Before, the
+  grace period ended only through the forced scan's timeouts.
+
+**A test the fix exposed.** `tests/timer_wheel_drives.rs` compared the
+pending-timer count across three snapshots taken with preemption
+enabled. While a grace period could not end, the kthread's wake timer
+neither came nor went during the suite; with grace periods ending again
+it ran between two snapshots in 2 of 24 boots (the difference: one
+entry, `wake_pid 312`, three jiffies out). The three reads are one
+non-preemptible, interrupts-off window now (`pin_irqsave()`), verdicts
+printed after it (fd04b8a50): 30 suite boots after, 30.
+
+**Verification.** x86_64 suite 30 boots, 2162 PASS / 0 FAIL each; riscv64 suite 2349 PASS / 0 FAIL;
+aarch64 build rc=0; x86_64 build rc=0.
+
+**Leftovers.**
+1. CLOSED — the stress re-run with this kernel (the x86_64 build of
+   4646fcb6c): four Ubuntu 24.04 boots under the fork load (two loops
+   per guest, 100 forks then 3 s each), gdbstub poll every 15 s, all
+   four clean to 1800 s (13 -> 1808 s, 590 -> 1797 s, 588 -> 1794 s and
+   586 -> 1792 s of uptime): freed-task counter 757 -> 114,032,
+   25,442 -> 106,774, 23,984 -> 105,318 and 21,038 -> 102,330; callback
+   backlog at most 57 / 49 / 57 / 57; the kthread's activity timestamp
+   at most 277 / 206 / 134 / 193 jiffies behind, recovering every time.
+   Before the fix two of four boots parked at 469 s and 1080 s with
+   43,623 / 43,607 callbacks queued. Guest heap used stayed flat
+   (101.6 MB at 1825 s in the first boot, 75.6 MB at 1837 s in the
+   fourth).
+2. CLOSED by the abandoned-chain round (2026-12-07, below) — found by
+   this round's suite re-runs and not part of it, a
+   test image was damaged by the suite's own file writes. One lineage of
+   six suite boots on the musl test image, same kernel binary in all
+   six: boots 4-6 printed 238 / 185 / 323 `VW-POLLSTALL` lines against
+   0 / 15 / 47 before. For a synchronous write the device's used index
+   stayed where it was while the submission ordinal advanced by one per
+   retry (`used=76 walker=76 shadow=80 ... 97`, `unkicked=0`): chains
+   published, the device consuming them only at a later retry. Each of
+   the three boots then failed a synchronous inode-table-block write in
+   the fs_io truncate path (`R108-FREE-SKIPPED ... map not durable`),
+   and the image ended with three blocks holding content that is not
+   theirs: block 1 (the group descriptors) the fs_io payload
+   `(i*7+3)`, block 129 (the block bitmap) a group-descriptor block,
+   block 2 a zeroed page. The next boot panicked at mount on the wild
+   inode-table number (the sector multiplication in bio.rs; a release
+   build reads a wild block instead). Kernel 47a6735d7 and this tree
+   both panic on that image and both boot from an undamaged copy, so
+   the image carries the damage and a kernel wrote it. The step from the
+   stalled chain submissions to the misplaced blocks is that round's
+   root cause.
+   The image is kept at `rux-images/scratch/damaged-gdt-20261206.img`
+   (outside every repository). Still open, carried as that round's
+   leftover 3: the mount path's
+   group-descriptor validation (the reference's
+   `ext4_check_descriptors()`), which refuses such an image instead of
+   reading through it.
+
+
+## Stub-device readiness round (2026-12-06): /dev/bbox reported
+## readable forever and hiview's event server spun
+## (irqstack lane)
+
+**The defect (safe code, ABI class).** `/dev/bbox`, `/dev/tun`,
+`/dev/fuse`, `/dev/xpm`, `/dev/dec` and `/dev/sched_rtg_ctrl` are
+node-only stubs: they exist so the image's boot path finds the node
+(init's chmod) and nobody had seen a component read them. They were
+registered with the `/dev/null` operations, whose poll mask is always
+readable (a `/dev/null` read returns at once, so "ready" is true). The
+reference driver of `/dev/bbox` (`hievent_poll` in
+`drivers/staging/hievent/hievent_driver.c`) reports POLLIN only while
+its event ring holds a record and never POLLOUT; an empty ring reports
+0.
+
+**Consequence.** hiview's event server (`event_server.cpp`,
+`BBoxDevice`) opens `/dev/bbox` nonblocking, adds it to its epoll set
+next to the two `hisysevent` sockets and reads only what poll reports.
+Every epoll_wait returned the node, the read returned EOF, one
+"the data length=0 is invalid" warning was logged and the next wait
+returned at once. One thread of hiview ran 160k rounds a second for the
+whole boot (one round every 6 µs in the trace sample), the three
+hilogd server threads received the warnings at the same rate, and the
+hilog buffer kept only the last few seconds of every type the warnings
+went to: the early boot logs were unreadable, which sent two earlier
+investigations down wrong paths.
+
+**Evidence.**
+- In-tree epoll tracepoints in the guest (`rux:epoll_wait_scan`,
+  `rux:epoll_delivery`), 10 ms at uptime 517 s, kernel 95b011fb0:
+  341 scans of epfd 36, each with 3 interests and 1 ready, each
+  delivering fd 35 with events 0x1; `/proc/332/fd/35` resolves to
+  `/dev/bbox`.
+- Same guest, uptime 59 s: the `sysevent_source` thread's utime+stime
+  read 11472 ticks, the hilogd server thread's 6176; uptime 141 s:
+  `/proc/stat` summed 10.73 idle seconds over 4 CPUs.
+- Guest probe on a socketpair's peer and on a regular file (to rule the
+  unix and epoll layers out): `epoll_pwait` on a regular-file
+  descriptor returns EINVAL; one datagram is delivered once.
+
+**The fix.** The stubs get their own operations table (`STUBDEV_OPS`):
+read EOF and write swallowed as before, poll 0. `/dev/null` keeps its
+always-ready mask.
+
+**After.** Same image, uptime 46 s: the `sysevent_source` thread read
+83 ticks of CPU; uptime 92.9 s: `/proc/stat` summed 328.5 idle seconds
+over 371.6. The hilog buffer starts at boot second 3 (SystemUI's first
+line) instead of second 43 to 51.
+
+**Pinned by.** `kernel/src/tests/stub_devices.rs` (31 asserts):
+`/dev/null` polls readable and writable; each of the six stubs opens on
+the stub table, polls 0 for POLLIN|POLLOUT and again 0 for POLLIN,
+reads EOF and swallows a write.
+
+**Honest gap.** The six nodes are still stubs. The reference device
+queues kernel fault events and blocks a reader until one arrives; a
+write must carry two iovecs (a check code, then the text). A stub read
+returns EOF where the reference would wait, and a stub write accepts
+what the reference would reject.
+
+## Datagram peer-close round (2026-12-07): a closed datagram peer
+## looked like end-of-file forever
+## (irqstack lane)
+
+**The defect (safe code, ABI class).** `unix_close` and `unix_shutdown`
+set the peer's EOF latch for every socket kind, and `unix_send` answered
+EPIPE toward a peer that was gone, whatever the sender's kind. The
+reference changes the peer's shutdown state only for SOCK_STREAM and
+SOCK_SEQPACKET (`unix_release_sock`, `unix_shutdown`). A datagram socket
+has no connection for its peer to see the end of. Its peer learns of the
+close from its next send: `unix_dgram_sendmsg` answers ECONNREFUSED for a
+peer holding SOCK_DEAD, drops the link, and `unix_dgram_disconnected`
+discards the datagrams the sender had not read; a further send without
+an address is ENOTCONN. The same `unix_dgram_disconnected` runs when a
+connect() moves a socket to another peer, and there a peer that is open
+and was connected back to it is told with one ECONNRESET.
+
+**Consequence.** After one end of a datagram pair (or of a connected
+datagram pair) closed, the surviving end's read returned 0 and its poll
+reported POLLIN on every call, for the rest of its life. A
+level-triggered poller that treats a short read as "try again" spins on
+it; one that treats 0 as end-of-file tears down a socket that is still
+usable.
+
+**Evidence.** Guest probe on the OH image (x86_64, KVM), one datagram
+socketpair, one end closed. Before (kernel 95b011fb0): on the survivor
+`epoll_wait(..., 0)` returned 1 and `read(64)` returned 0, again and
+again. After (kernel a499821af plus this change), through the real
+system calls:
+
+- nothing queued, survivor nonblocking: `epoll_wait` 0 before and after
+  the close (50 ms timeout); `read` -1 EAGAIN; `send` -1 ECONNREFUSED;
+  the next `send` -1 ENOTCONN; `read` still EAGAIN;
+- unread datagrams on the survivor: one reads normally after the close;
+  the refused send discards the other: `read` -1 EAGAIN, `epoll_wait` 0;
+- unread data on the closing side: the survivor reports no event, no
+  error (`epoll_wait` 0, `read` EAGAIN);
+- a blocking reader in a child process stays blocked: still blocked two
+  seconds after the peer closed (ended by its alarm, signal 14);
+- a client connected to a named datagram socket whose server closed:
+  `epoll_wait` 0, `read` EAGAIN, `send` ECONNREFUSED;
+- control, stream pair: `epoll_wait` reports IN and HUP, `read` returns
+  0.
+
+**The fix.** `unix_close` and `unix_shutdown` propagate EOF to the peer
+for connection-mode sockets only. In `unix_send`, a socketpair datagram
+socket whose peer closed or was freed gets the reference's dead-peer
+branch (`dgram_link_broken`): link dropped, state closed, own queue
+purged, ECONNREFUSED, and ENOTCONN afterwards. A datagram connect() to a
+different peer runs `dgram_disconnected`, which also replaces a
+socketpair link by the name.
+
+**Pinned by.** `kernel/src/tests/unix_dgram_peer_close.rs` (69 asserts):
+nothing queued on the closing side, object freed and object still
+referenced (not readable, recv EAGAIN, no POLLIN/POLLERR/POLLHUP, still
+POLLOUT, ECONNREFUSED, then ENOTCONN); unread data on the closing side
+(no error for the survivor); unread datagrams on the survivor (still
+readable, discarded by the refused send); a named socket's client and
+server are not told of each other's close, a queued request stays
+readable; SHUT_WR and SHUT_RDWR on a datagram socket leave the peer
+alone; connect() to the same peer keeps the queue, to another peer
+discards it, and a reconnecting socketpair end with unread data gets its
+old peer one ECONNRESET and no EOF, with nothing unread no signal; stream
+and seqpacket control rows (EOF and POLLHUP, ECONNRESET once with unread
+data on the closing side, EPIPE on a further send).
+
+**After.** Suite 2262/2262 on x86_64. Performance gate and the riscv64
+and aarch64 regression boots were not run for this change. The per-send
+hot path is unchanged for name-connected datagram sockets and for
+connection-mode sockets; a socketpair datagram send pays one more atomic
+load (the peer's closed_m).
+
+
+## Abandoned-chain round (2026-12-07): a synchronous block request gave
+## its DMA memory back while the device still held its chain
+
+This is the RCU round's leftover 2: the step it could not establish,
+from stalled chain submissions to misplaced blocks.
+
+**The defect (DMA-memory ownership; two sites, both in the virtio-blk
+driver's synchronous path).**
+1. The late-completion drain of `read_block_once`, `write_block_once`
+   and `flush_block_once` runs after the wait has given up. It took "the
+   used index differs from its expected value" for "completed late". An
+   index still behind the expected value satisfies that comparison too,
+   and that is the normal state after a timeout with an earlier chain
+   outstanding. The 64-byte header/response block went back to the
+   per-CPU pool while the chain still named it, and the true-timeout leg
+   (tombstone flagged, block leaked) was not taken.
+2. `blkdev::Request` owns a private copy of the data (`blkdev_write`) or
+   the landing area (`blkdev_read`). After the fifth retry the request
+   failed with EIO and was dropped, which freed that buffer while up to
+   five of its chains still named it.
+
+**Consequence.** The retries of one request share one header block — each
+failed attempt freed it and the next attempt took it back — and so do the
+requests after it. The header's sector is rewritten while the stale
+chains wait at the device, and each stale chain then writes the request's
+data, or whatever the freed buffer holds by then, to the sector named at
+that moment.
+
+**Reproduction.** `scripts/test/virtio_blk_stall_repro.py`: the
+unit-test kernel on a copy of the test image, behind a virtio-blk device
+whose writes are throttled to 4096 B/s (the QEMU `throttle` block
+driver). The synchronous writes outwait their budget; once the suite
+reaches its verdict, the script checks the copy's superblock, group
+descriptors, block bitmap and first inode-table block. The
+block-by-block comparison below was made offline on the kept copies.
+
+| kernel | boots damaged | what the copy holds afterwards |
+| --- | --- | --- |
+| main 47a6735d7 (suite build), neither fix | 5 of 5 | first boot: ten blocks with foreign content, six of them one data block whole (block 1675 of the image, a text file). Other four: superblock (block 0), group descriptors (1), block bitmap (129), inode-table block 222 and root directory block 643 replaced whole, all five holding one buffer's content (the 0xaa fill of freed memory in three boots, an inode-table block in one); one boot also block 2302 and two inode-table blocks zeroed |
+| buffer kept, drain unfixed | 1 of 1 | blocks 0, 1, 131, 222, 643 one inode-table block's content; 129 and 130 zeroed |
+| both fixed | 0 of 9 | nine or ten blocks change, by 1 to 107 bytes each: superblock, group descriptors, block bitmap, inode bitmap, inode-table blocks 131, 177, 212 and 222 to 224, directory block 643, data block 2302 |
+
+The damaged and the intact boots meet the same stalls: 64
+`VW-POLLSTALL` lines in each of the first three boots of either kind.
+Four intact boots fail early the same way (2161 PASS / 4 FAIL); five run
+the whole suite at about one write per second, one to five minutes
+(2193 PASS / 2 FAIL in three, 2264 / 0 in two): 92 to 316
+`VW-POLLSTALL` lines, 6 to 18 reports of the sleeping path's 10 s
+deadline, and up to 55 chains waiting at the device.
+
+**The fix.**
+- The drain waits for the chain's own response byte (`queue::resp_done`,
+  the test the wait itself uses). A chain that has not answered is a
+  true timeout: the tombstone is flagged and the header block leaked, as
+  R21-N2 already prescribed (15df8ae5b).
+- The request function (`pci_virtio_handle_request`, the MMIO
+  `handle_request`) reads a per-disk count of abandoned synchronous
+  chains before and after the request; the count is bumped where the
+  tombstone is flagged. A moved count marks the Request and its `Drop`
+  implementation forgets the buffer. A request keeps its buffer whether
+  it finally failed or a later retry succeeded — the abandoned chain is
+  at the device either way. A concurrent abandonment on the same disk
+  marks an unrelated request too: a leak, never an early free (8c0e0ca21).
+
+**Cost.** One 4 KiB buffer and one 64-byte block leaked per abandoned
+chain, and only per chain that already failed its I/O with EIO. On a
+healthy boot the count does not move and nothing is kept.
+
+**Pinned by.** `kernel/src/tests/blkdev_request.rs`: 64 dropped
+one-block requests release their buffers when unmarked (+0 KiB of heap)
+and keep them when marked (+256 KiB).
+
+**Verification.** On main f2becef1b plus the two fixes (230615c88): x86_64
+suite 3 boots, 2264 PASS / 0 FAIL each; riscv64 suite 2451 PASS / 0 FAIL;
+aarch64 build rc=0; x86_64 build rc=0; the throttled boot 2 of 2 intact,
+the suite passing in both (2264 / 0). The same two fixes on 8b4649569,
+where the table was made: x86_64 suite 6 boots 2195 / 0, riscv64 suite
+2382 / 0, both builds rc=0. The suite boots and the riscv64 suite use
+the image read-write without a snapshot; after six suite boots and nine
+throttled boots on the fixed kernel the suite's image still mounts and
+its group descriptors still read 129 / 130 / 131.
+
+**Leftovers.**
+1. OPEN — the retry storm. A timed-out attempt publishes a duplicate
+   chain, up to five per request. Under a device that drains slower than
+   the attempts arrive the duplicates lengthen the device's own queue
+   (55 chains in one boot above), and every retry is one more abandoned
+   chain to leak a header block and a buffer for. A caller with
+   preemption disabled polls to the 10 s deadline; a pid-0 context (the
+   boot task, the idle task, the unit-test kernel) polls without one:
+   5,000,000 laps only, well under a second under KVM (the comment sizes
+   the budget for TCG), so a host I/O hiccup of that length is enough to
+   start the storm there. The reference publishes one request and waits
+   for its completion (`blk_execute_rq()`), with no retry. Direction: on
+   a timeout keep waiting for the chain already published instead of
+   publishing another.
+2. OPEN — borrowed buffers, the same class. `WriteBatch::submit_ref`
+   (buffer-head data of `sync_dirty_blocks_batched`, the direct-I/O
+   staging of `ext4/file.rs`) and the pinned user pages of
+   `GupWriteChains` go back to their owners when `IoCompletion::wait`
+   returns at its 10 s deadline while the chains may still be in flight.
+   The owners here are pages that normally stay allocated, so the
+   exposure needs a page to be released while its chain is still at the
+   device. The five slow boots reached the sleeping path's 10 s deadline
+   and their images stayed intact; that shows no misplaced block, not
+   that every borrowed page stayed allocated.
+3. CLOSED (fa83a9166) — the mount runs the reference's
+   `ext4_check_descriptors()` over the table as it is read, with the
+   reference's messages, and fails with EUCLEAN. Booted on a copy of the
+   2026-12-06 image, the kernel prints `ext4_check_descriptors: Block
+   bitmap for group 0 not in group (block 17938377051875641859)!` and
+   `ext4: group descriptors corrupted!` and goes on without the
+   filesystem; the copy is byte-identical afterwards (before, the boot
+   died in the inode table lookup's sector arithmetic). The same rules
+   were run offline over every ext4 image of this host — the musl test
+   images, Ubuntu 24.04 and the Ubuntu GUI image, the aarch64 rootfs,
+   the LTP, lmbench, Geekbench and fsfuzz images, the seven OpenHarmony
+   images: all pass, the damaged test image is refused. That run caught
+   the port's first form, which advanced a group's first block by the
+   group number under FLEX_BG too and would have refused every Ubuntu
+   and OpenHarmony image at mount. `tests/ext4_group_desc.rs`: 30
+   asserts, on the test image's geometry and the Ubuntu image's.
+4. OPEN — why the device fell behind on 2026-12-06 is not established
+   (host I/O latency or a lost kick).
+5. Note — the suite's `make test` writes its rootfs image directly, with
+   no snapshot. The throttled reproduction always boots a copy. One
+   suite boot of this round met a slow host (222 `VW-POLLSTALL` lines)
+   and the image stayed intact — after it and the three suite boots
+   that followed, ten blocks changed, by 205 bytes at the most. The
+   same boot showed the suite's verdict travelling over the serial
+   console only: the console reported `UART TX stalled, dropped
+   9574 bytes` at the last test, which is the suite's whole tail (9547
+   bytes in a healthy boot, the verdict included), and the wrapper
+   waited out its 600 s for want of a verdict. Nothing hung — 40 later
+   boots of the same kernel on a file-backed serial port all reached
+   the verdict in 4 to 10 s.
+
+**Kept images** (outside every repository, `rux-images/scratch/`):
+`damaged-gdt-20261206.img` (the natural occurrence),
+`damaged-throttle-20261207.img` (the first throttled boot),
+`stall-old-{1,2,3}.img.stall-repro-copy` and
+`stall-{fix,final,reb}-*.img.stall-repro-copy` (the compared copies),
+with their serial logs.
+
+## Two uncommitted fixes landed (2026-12-07): the ext4 extent walk past the root, and the x86_64 ptrace register set and single step
+
+An inventory of the lanes' uncommitted and unmerged work on 2026-12-07
+found two finished fixes that had not reached main: one sat uncommitted
+in a worktree with a release build, the other uncommitted with no
+verifying run behind it. Both are landed here; what they closed follows.
+
+### The ext4 extent walk past the root
+
+**The defect (safe code, logic class).** `find_block_in_external_extent`
+read one extent-tree block inside a block scope and returned a bare
+`u64`: from a leaf, the physical block that maps the logical block;
+from an index block, the child block to read next. The caller took
+every non-zero answer for a child and read that block as a tree node,
+so the walk was right only for an inode whose extent tree is its root.
+
+**Consequence.** For every inode with a tree deeper than its root the
+walk read a data block as a tree block, failed the magic check and
+answered EIO. The file data path uses the second walker (`..._ex`,
+whose recursion sits inside the index arm), so file reads were
+served; the directory block mapping in `namei.rs` goes through
+`ext4_ext_get_block` and did not work for a directory whose extent
+tree is deeper than its root: unlink and rename failed in `/usr/bin`
+and `/var/lib/dpkg/info` on the desktop image. The EIO read as a
+damaged image.
+
+**The fix.** One node's answer is a typed step — `ExtentNodeStep`:
+`Mapped`, `Child` or `Hole` — produced by `extent_node_step`, which
+checks the on-disk count fields against the block's entry capacity;
+`walk_extent_blocks` follows the steps from the first block below the
+root for at most `EXT4_MAX_EXTENT_DEPTH` levels. Each step pins one
+block and releases it before the child is read; the old shape nested
+one buffer per level.
+
+**Pinned by.** `kernel/src/tests/ext4_extent_walk.rs` (22 asserts) on
+synthetic tree blocks: index then leaf, two index levels, a walk that
+starts at a leaf, a logical block below an index's first entry, an
+unreadable block, an index cycle, forged headers (entries past
+eh_max, eh_max past the block capacity), 1 KiB against 4 KiB capacity.
+
+### The x86_64 ptrace register set and single step
+
+**The defect (unsafe copies sized by the ABI; ABI siginfo).** The
+register-set accessors took 256 bytes — the riscv64 `user_regs_struct`
+— as the size of the trap frame's general-purpose part on every
+architecture, and PEEKUSR / POKEUSR accepted offsets below 256. The
+x86_64 frame is 21 words (168 bytes) and the set a tracer reads is
+`struct user_regs_struct` (27 words). `PTRACE_SINGLESTEP` used the
+software step of the architectures without a trap flag, displacing the
+instruction at the tracee's rip with the EBREAK encoding. The SIGTRAP
+of a trap-flag step carried `si_code = SI_KERNEL`, which is what an
+int3 reports (`TRAP_TRACE` with `si_addr = rip` in the reference's
+`send_sigtrap`). And the trap paths for SIGSEGV, SIGBUS, SIGFPE and
+SIGILL ran the default action themselves for a traced task without a
+handler.
+
+**Consequence.** A tracer got stack bytes for the last five words of
+the set and never saw fs_base or gs_base; PTRACE_SETREGS, SETREGSET and
+POKEUSR at 216..255 stored up to 88 bytes past the frame into the
+tracee's kernel stack, under the tracer's control (taxonomy row 35). A
+step request overwrote the tracee's text and reported no stop. With the
+right step stop in place, gdb 15 still took it for a software
+breakpoint: it rewound the pc by one, wrote that back and resumed the
+tracee one byte inside the instruction that had just run. A faulting
+traced task died before its tracer saw a stop.
+
+**Evidence.** LTP ptrace01-11 on the x86_64 LTP image (KVM): before,
+ptrace06 hung and was killed; after, 64/64 pass. gdb 15 on the Ubuntu
+24.04 image, `/bin/ls` under `starti`. Before the siginfo fix `si`
+went 0x...540 -> 0x...542 (the first instruction is 3 bytes) -> +1 ->
+the call target minus one -> no further movement. After: 0x...540 ->
+0x...543 -> `_dl_start` -> +4 -> +5 -> +12 along instruction
+boundaries; a breakpoint is planted, hit and stepped over; a register
+write reads back; the inferior runs to a normal exit.
+
+**The fix.** The set is built from the frame and the task's fs and gs
+base and written back through a checked copy of the frame's size (a
+foreign code or stack selector is refused, the direction flag is
+cleared). PEEKUSR answers 0 for the rest of `struct user` and EIO past
+its end. SINGLESTEP sets X86_EFLAGS_TF; CONT and DETACH clear a flag it
+set. The step stop's siginfo is `TRAP_TRACE` with the rip. A traced
+task's synchronous fault is queued and the trap path returns, so the
+return to userspace takes the signal-delivery stop first
+(`fault_signal_reports_to_tracer_first`).
+
+**Pinned by.** No in-kernel unit test: the path needs a tracer and a
+tracee. LTP ptrace01-11 and the gdb session above are the regression
+check (ptrace04 is i386-only in LTP, ptrace07 needs NT_X86_XSTATE,
+ptrace08-10 are CVE regressions outside ptrace and were broken before).
+
+**After.** Merged tree: suite 2286/2286 on x86_64 and 2473/2473 on
+riscv64, aarch64 build rc=0, the riscv64 boot regression clean. The
+performance gate was not run for this round. The extent walk is a path
+that answered EIO before, so it has no baseline. The ptrace and signal
+changes sit on the ptrace request path and on the no-handler arm of the
+fault traps; exec reads one atomic (the tracer pid) per exec.
+
+
+## Tick-conversion overflow round (2026-12-07): every POSIX timer
+## fired at once after half an hour of uptime
+
+**The defect (safe code, arithmetic class).** `sys_timer_settime` turned
+its target into ticks of the nominal 10 MHz clock with a 64-bit product,
+`target_ns.saturating_mul(TIMER_CLOCK_FREQ_HZ)`, and `nanosleep_impl`
+did the same with the sleep's length. The product saturates once the
+nanosecond count passes `u64::MAX / 10_000_000` = 1,844,674,407,370:
+from there every longer interval became 18,446,744,075 ticks, which is
+1844.674 s. A kernel's own tests run in the first seconds after boot,
+so nothing in the suite ever reached the point.
+
+**Consequence.** On a system up longer than 1844.674 s:
+
+- every relative POSIX timer (`timer_settime` without TIMER_ABSTIME)
+  was armed in the past and fired at once;
+- an absolute target beyond 1844.674 s after boot was pulled back to it
+  and fired at once too, and `timer_gettime` reported the time left
+  until that point — one number for every such target;
+- a relative `nanosleep`, and an absolute `clock_nanosleep` past that
+  point, ended after 1844.674 s whatever was asked.
+
+`setitimer`, short `nanosleep`s, timerfd and the timer wheel were not
+affected. coreutils `timeout` arms a POSIX timer, and glibc's
+`timer_create` is the kernel's, so both were hit.
+
+**Evidence** (Ubuntu 24.04 image, x86_64, KVM, 8 CPUs; "before" is main
+fa83a9166, "after" is this change).
+
+- Before, one boot, `timeout 2 sleep 1` once a minute: exit 0 at the 21
+  checks from uptime 89.9 s to 1799.25 s, exit 124 at all 19 checks
+  from 1884.68 s to 3422.65 s.
+- Before, the same boot between uptime 1940 s and 2020 s: `timeout 5
+  sleep 1` 0.001 to 0.003 s, exit 124, 4 of 4; `timeout 1 sleep 3`
+  0.001 s, exit 124, 4 of 4 (1.0 s expected); a relative POSIX timer of
+  0.5 s raised SIGALRM after 0.000 to 0.011 s, 4 of 4; `timer_gettime`
+  on an absolute CLOCK_MONOTONIC timer answered 0.000 s left for
+  targets 600, 1000, 2000 and 3600 s ahead. Controls in the same run:
+  `sleep 1` 1.001 s, `setitimer` 0.500 s 4 of 4.
+- Before, uptime 799.6 s (the point not yet reached): the absolute
+  targets 3600 s and 2000 s ahead both reported 1045.61 s left, the
+  time to 1844.674 s; 1000 s ahead reported 200.94 s.
+- Before, uptime 2548.8 s: `clock_nanosleep(CLOCK_MONOTONIC, 1900 s)`
+  was armed 1844.07 s ahead, an absolute target 1900 s ahead 1844.37 s
+  ahead (`/proc/timer_list`).
+- Before, another boot, 9.85 h up: `timeout 5 sleep 1` exited 124 after
+  1 to 2 ms, 4 of 4; a relative POSIX timer of 0.5 s fired after 0 to
+  11 ms on all 8 CPUs, 16 of 16.
+- After, uptime 39.4 s: the absolute targets 3600, 2000 and 1000 s
+  report 3560.58, 1960.58 and 960.58 s left. After, the same
+  once-a-minute `timeout 2 sleep 1`: exit 0 at all 25 checks, uptime
+  90.30 s to 2055.62 s, the last 3 of them past the point.
+
+**Why it first looked like a clock fault.** The first reading blamed
+the clock read (`read_time()` falls back to a cached value about 40
+times a second on this host). Raw probes of the clock on all 8 CPUs
+showed every value fresh, and the time left to the one deadline every
+timer shared, 33625171 ms, matched the uptime to the second.
+
+**The fix.** `timer::ns_to_ticks` and `timer::ns_to_ticks_ceil` form the
+product in 128 bits. The quotient of a 64-bit nanosecond count by 100
+fits in 64 bits, so there is nothing to clamp. `sys_timer_settime` and
+`nanosleep_impl` call them.
+
+**Pinned by.** `kernel/src/tests/time_units.rs` (19 asserts): the
+ordinary values; the last count a 64-bit product holds
+(1_844_674_407_370 ns) and the counts just past it; the hour and the
+ten hours that used to collapse onto 1844.674 s; a hundred years; both
+ends of the domain.
+
+**Cost** (same host, same accel, an old-kernel and a fixed-kernel guest
+up at the same time, two rounds each, min / p50 / p99 over the nominal
+delay). `nanosleep` of 20 µs, 20000 calls: 38.6–42.8 / 50.2–52.6 /
+82.5–85.5 µs before, 38.3 / 49.0 / 75.2 µs after. A 1 ms POSIX timer,
+`timer_settime` to SIGALRM, 2000 rounds: 7.95–7.97 / 9.04 ms before
+and after. `timer_settime` (absolute), `timer_gettime` and disarm,
+5000 rounds: 1.1–1.5 µs before, 1.4 µs after. No measurable difference.
+
+**After.** x86_64 suite 3 boots, 2335 PASS / 0 FAIL each (2316 before
+this change); riscv64 suite 2522 / 0 (2503); riscv64 boot regression 6
+of 6 checks, no panic; aarch64 build rc=0; x86_64 build rc=0. The
+aarch64 build runs the aarch64 cross gcc for two assembly files; an
+`apt-get install` on the host that day (19:06) removed the aarch64 and
+the riscv64 cross gcc packages (a conflict with `gcc-multilib`), so
+this build ran with the Linaro 7.5 cross compiler of the reference
+tree's prebuilts on PATH. The riscv64 kernel build and suite need no
+cross gcc.
+
+**Leftovers.**
+1. OPEN — the same product the other way round. The lockup detectors'
+   `now_ns()` multiply the tick count by 1e9 in 64 bits and stop at
+   1844.674 s (next commit).
+2. OPEN — during the cost runs the fixed guest hit the park check's
+   `NSLPARK-DEAD-TIMER` panic in a 20 µs `nanosleep` loop, just after
+   uptime 2055 s. The same panic is in two console logs of 2026-12-06
+   taken with kernels that do not contain this change, during `snapd`
+   and service start; the panic site is the scheduler's, not touched
+   here (own entry below).

@@ -18,6 +18,15 @@
 //! 4. fair_sched_class - CFS
 //! 5. idle_sched_class - Per-CPU idle task
 
+// The subsystem's ONE audited unsafe file (mainline minimal-first
+// consolidation, 2026-11-27): the former `edges` collection renamed to
+// `unsafe.rs` on disk (2026-11-25 edges->unsafe.rs ruling), module
+// named `edges` so every existing call site stays stable. It holds the
+// whole subsystem's unsafe: the INV-SCE edges, the former side_edges
+// entries, and every Send/Sync commitment.
+#[path = "unsafe.rs"]
+pub mod edges;
+pub mod reapdrain;
 pub mod sched;
 pub mod sched_ev;
 pub mod class;
@@ -27,12 +36,11 @@ pub mod stop_task;
 pub mod idle;
 pub mod fair;
 pub mod cgroup;
-pub mod wakewatch;
+
 pub mod stats;
 
 pub use sched::{
     current,
-    w2_refusal_census,
     current_is_dying,
     get_current_pid,
     get_current_ppid,
@@ -49,6 +57,7 @@ pub use sched::{
     change_task_policy,
     init,
     schedule,
+    schedule_preempt,
     schedule_dead_never_returns,
     cpu_rq,
     this_cpu_rq,

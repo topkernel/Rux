@@ -7,6 +7,10 @@
 //!
 //! Implements read/write operations for character devices, mainly supports UART devices
 
+// (INV-CHARDEV-PRIV-1: the char-device fd family — private_data
+// holds the driver's installed tag/state word; the stat/read/write
+// rows read it under INV-FS-FILEPRIV-1's cell discipline.)
+#![forbid(unsafe_code)]
 use crate::console;
 
 #[repr(C)]
@@ -33,33 +37,34 @@ impl CharDev {
     }
 
     /// Read from character device
-    pub unsafe fn read(&self, buf: *mut u8, count: usize) -> isize {
+    pub fn read(&self, buf: &mut [u8]) -> isize {
         match self.dev_type {
-            CharDevType::UartConsole => uart_read(buf, count),
+            CharDevType::UartConsole => uart_read(buf),
             CharDevType::Other => -38_i32 as isize, // ENOSYS
         }
     }
 
     /// Write to character device
-    pub unsafe fn write(&self, buf: *const u8, count: usize) -> isize {
+    pub fn write(&self, buf: &[u8]) -> isize {
         match self.dev_type {
-            CharDevType::UartConsole => uart_write(buf, count),
+            CharDevType::UartConsole => uart_write(buf),
             CharDevType::Other => -38_i32 as isize, // ENOSYS
         }
     }
 }
 
-pub unsafe fn uart_read(buf: *mut u8, count: usize) -> isize {
+pub fn uart_read(buf: &mut [u8]) -> isize {
     // POSIX: read(fd, buf, 0) returns 0 without touching the buffer. The
     // loop below stores slice[bytes_read] BEFORE checking bytes_read >=
     // count, so a zero-length slice would panic on index-out-of-bounds the
     // moment a character is available (sys_read filters count==0 today, but
     // File::read is callable from other kernel paths).
+    let count = buf.len();
     if count == 0 {
         return 0;
     }
     let mut bytes_read: usize = 0;
-    let slice = core::slice::from_raw_parts_mut(buf, count);
+    let slice = buf;
 
     loop {
         // Try to read a character from console (ring buffer + hardware)
@@ -90,6 +95,40 @@ pub unsafe fn uart_read(buf: *mut u8, count: usize) -> isize {
 /// locking (R20-4 atomicity / 2026-10-20 IRQ-off window bounds), batched
 /// register traffic per chunk (perf-console), cond_resched between
 /// chunks (leg-32B discipline). See `uart_write` for the history.
+/// Lossless UART TX for USER-facing writes (/dev/console, /dev/ttyS0).
+/// Retries stalls with yields under a wall-clock bound instead of
+/// dropping (printk's drop contract does not apply to user data); on a
+/// persistent stall returns the emitted count so write(2) reports a
+/// POSIX partial write and the libc retries.
+pub fn uart_write_user(slice: &[u8]) -> isize {
+    const UART_TX_CHUNK: usize = 32;
+    // NO-PROGRESS budget: 500 ms without emitting a single byte (after
+    // lock acquisition — time spent WAITING for the printk burst to
+    // release the console lock does not count; under boot churn that
+    // wait alone exceeded the old fixed 250 ms deadline and turned
+    // every contended write into a bogus partial that mksh's one-shot
+    // echo never retried).
+    const USER_TX_STALL: u64 = crate::config::TIMER_CLOCK_FREQ_HZ / 2;
+    let mut last_progress = crate::arch::cpu::read_time();
+    let mut idx = 0usize;
+    while idx < slice.len() {
+        let n = {
+            let uart = console::lock();
+            let end = core::cmp::min(idx + UART_TX_CHUNK, slice.len());
+            // SAFETY-free slice call; the batch only reads the slice.
+            uart.puts_batch_user(&slice[idx..end])
+        };
+        if n > 0 {
+            idx += n;
+            last_progress = crate::arch::cpu::read_time();
+        } else if crate::arch::cpu::read_time().saturating_sub(last_progress) >= USER_TX_STALL {
+            break; // true chardev stall: POSIX partial write
+        }
+        crate::sched::cond_resched();
+    }
+    idx as isize
+}
+
 pub fn uart_write_kernel(slice: &[u8]) -> isize {
     const UART_TX_CHUNK: usize = 32;
     let mut idx = 0usize;
@@ -105,7 +144,7 @@ pub fn uart_write_kernel(slice: &[u8]) -> isize {
     slice.len() as isize
 }
 
-pub unsafe fn uart_write(buf: *const u8, count: usize) -> isize {
+pub fn uart_write(buf: &[u8]) -> isize {
     // R20-4 (PIPE2 pp=0 root cause): console output must stay atomic
     // against other task-context writers, or the nettest PIPE2 marker
     // splits and the gate greps 0 hits. The old fix took the UART lock
@@ -125,12 +164,12 @@ pub unsafe fn uart_write(buf: *const u8, count: usize) -> isize {
     // the IRQ-off windows shrink from whole-buffer to sub-chunk (the
     // per-byte putc stall bound lives in console.rs). Byte dropping on
     // TX_STALLED is unchanged (putc latches and drops per its budget).
-    uart_write_kernel(core::slice::from_raw_parts(buf, count))
+    uart_write_kernel(buf)
 }
 
 /// UART character device file operations (public access)
 fn uart_file_poll(_file: &crate::fs::File, events: u16) -> u16 {
-    use crate::syscall::misc::poll_events::*;
+    use crate::fs::event_notify::poll_events::*;
     let mut ready = 0u16;
     if events & POLLIN != 0 && crate::console::uart_data_ready() {
         ready |= POLLIN | POLLRDNORM;
@@ -169,8 +208,9 @@ pub fn char_dev_file_stat(file: &crate::fs::File, stat: &mut crate::fs::Stat) ->
     }
     // SAFETY: ops identity confirms a UART File; private_data points at the
     // static CharDev installed by init_std_fds_for_task (or equivalent).
-    let ptr = unsafe { *file.private_data.get() }?;
-    let dev = unsafe { &*(ptr as *const CharDev) };
+    let ptr = file.private_data_ptr()?;
+    // SAFETY: the &'static CharDev init_std_fds stored (file-lifetime).
+    let dev = crate::fs::edges::raw_ref(ptr as *const CharDev);
     stat.st_dev = CHAR_DEV_STAT_DEV;
     stat.st_ino = ptr as usize as u64;
     stat.st_nlink = 1;
@@ -196,18 +236,20 @@ fn uart_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
         }
     }
 
-    if let Some(priv_data) = unsafe { *file.private_data.get() } {
-        let char_dev = unsafe { &*(priv_data as *const CharDev) };
-        unsafe { char_dev.read(buf.as_mut_ptr(), buf.len()) }
+    if let Some(priv_data) = file.private_data_ptr() {
+        // SAFETY: init_std_fds stored a &'static CharDev (file-lifetime).
+        let char_dev = crate::fs::edges::raw_ref(priv_data as *const CharDev);
+        char_dev.read(buf)
     } else {
         -9  // EBADF
     }
 }
 
 fn uart_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
-    if let Some(priv_data) = unsafe { *file.private_data.get() } {
-        let char_dev = unsafe { &*(priv_data as *const CharDev) };
-        unsafe { char_dev.write(buf.as_ptr(), buf.len()) }
+    if file.private_data_ptr().is_some() {
+        // Lossless user TX (TASK 87.7#2): the char_dev path funnels into
+        // the printk drop contract; user data must retry, not drop.
+        uart_write_user(buf)
     } else {
         -9  // EBADF
     }
@@ -217,11 +259,10 @@ fn uart_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
 ///
 /// Returns Some(()) if it's a character device, None if not
 pub fn char_dev_stat(file: &crate::fs::File, stat: &mut crate::fs::Stat) -> Option<()> {
-    unsafe {
-        let ops_opt = &*file.ops.get();
-        if let Some(ops) = ops_opt {
+    {
+        if let Some(ops) = file.get_ops() {
             // Check if it's a UART character device (by comparing ops pointer)
-            let ops_ptr = *ops as *const crate::fs::FileOps;
+            let ops_ptr = ops as *const _ as *const crate::fs::FileOps;
             let uart_ops_ptr = &UART_OPS as *const crate::fs::FileOps;
 
             if ops_ptr == uart_ops_ptr {

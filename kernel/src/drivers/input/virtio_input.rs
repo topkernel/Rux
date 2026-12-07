@@ -5,6 +5,7 @@
 //! VirtIO Input device driver
 //!
 //! Implements VirtIO Input PCI device initialization and event reading
+#![forbid(unsafe_code)]
 
 use crate::println;
 use crate::drivers::pci;
@@ -33,27 +34,10 @@ const VIRTIO_INPUT_PCI_DEVICE: u16 = 0x1052;
 
 /// Event queue (device -> driver)
 const EVENT_QUEUE: u16 = 0;
-/// Status queue (driver -> device)
-const STATUS_QUEUE: u16 = 1;
 
 // ============================================================================
 // VirtIO Input configuration structures
 // ============================================================================
-
-/// VirtIO Input configuration registers
-#[repr(C)]
-struct VirtioInputConfig {
-    /// Configuration select register
-    select: u8,
-    /// Sub-select register
-    subsel: u8,
-    /// Data size
-    size: u8,
-    /// Reserved
-    reserved: [u8; 5],
-    /// Configuration data (union)
-    payload: [u8; 128],
-}
 
 /// VirtIO Input event (8 bytes)
 #[repr(C)]
@@ -71,16 +55,8 @@ pub struct VirtioInputEvent {
 // Configuration selectors
 // ============================================================================
 
-/// Unused configuration
-const VIRTIO_INPUT_CFG_UNSET: u8 = 0x00;
 /// ID name string
 const VIRTIO_INPUT_CFG_ID_NAME: u8 = 0x01;
-/// ID serial number string
-const VIRTIO_INPUT_CFG_ID_SERIAL: u8 = 0x02;
-/// ID device IDs
-const VIRTIO_INPUT_CFG_ID_DEVIDS: u8 = 0x03;
-/// Property bitmap
-const VIRTIO_INPUT_CFG_PROP_BITS: u8 = 0x10;
 /// Event bitmap
 const VIRTIO_INPUT_CFG_EV_BITS: u8 = 0x11;
 /// Absolute axis info
@@ -110,8 +86,6 @@ pub struct VirtioInputDevice {
     last_used: u16,
 }
 
-unsafe impl Send for VirtioInputDevice {}
-unsafe impl Sync for VirtioInputDevice {}
 
 impl VirtioInputDevice {
     /// Create new VirtIO Input device
@@ -188,7 +162,7 @@ impl VirtioInputDevice {
             4096,
         ).ok()?;
 
-        let event_buffer = unsafe { alloc_zeroed(buffer_layout) };
+        let event_buffer = crate::drivers::edges::raw_alloc_zeroed(buffer_layout);
         if event_buffer.is_null() {
             return None;
         }
@@ -205,14 +179,11 @@ impl VirtioInputDevice {
         // via get_notify_addr (reads queue_notify_off from common cfg; the
         // old inline `queue_index * multiplier * 2` scaled the multiplier
         // — already in bytes — a second time, review BUG "notify ×2").
-        let isr_base = self.pci.isr_cfg_bar + self.pci.isr_cfg_offset as u64;
 
         let queue = VirtQueue::new(
             queue_size,
             EVENT_QUEUE,
             self.pci.get_notify_addr(EVENT_QUEUE),
-            isr_base,
-            isr_base + 4,
         )?;
 
         // Get queue physical addresses
@@ -267,7 +238,7 @@ impl VirtioInputDevice {
 
         // INV-MMIO-1..3: the device-config register window (select/
         // subsel/size + 32-byte payload at +8).
-        let cfg = crate::safety::mmio::MmioRegion::new(config_base as usize, 0x28);
+        let cfg = crate::safety::mmio::MmioRegion::new(config_base as usize, 8 + 128);
         {
             // Select ID_NAME configuration
             cfg.write_u8(0, VIRTIO_INPUT_CFG_ID_NAME);
@@ -294,7 +265,7 @@ impl VirtioInputDevice {
         let config_base = self.pci.device_cfg_bar;
 
         // INV-MMIO-1..3: device-config window (see read_device_info).
-        let cfg = crate::safety::mmio::MmioRegion::new(config_base as usize, 0x28);
+        let cfg = crate::safety::mmio::MmioRegion::new(config_base as usize, 8 + 128);
         {
             // Check EV_ABS event (absolute coordinates)
             cfg.write_u8(0, VIRTIO_INPUT_CFG_EV_BITS);
@@ -361,14 +332,6 @@ impl VirtioInputDevice {
             let used_idx = queue.get_used() as usize;
             let last_used = self.last_used as usize;
 
-            if crate::trace::EVENT_INPUTTRACE.armed() {
-                static DBG_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                let n = DBG_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if n < 8 || used_idx != 0 {
-                    let nm: alloc::vec::Vec<u8> = self.name_bytes_vec();
-                    crate::pr_warn!("IN-RDBG used_idx={} last_used={} qs={} ptr={} name={}", used_idx, last_used, queue.queue_size, self.is_pointer, alloc::string::String::from_utf8_lossy(&nm));
-                }
-            }
             if used_idx == last_used {
                 return None;
             }
@@ -385,7 +348,7 @@ impl VirtioInputDevice {
             // SAFETY: the event buffer is a live registered DMA buffer
             // of queue_size events (INV at init); volatile because the
             // device writes it.
-            let event = unsafe { read_volatile(self.event_buffer.add(desc_idx)) };
+            let event = crate::drivers::edges::volatile_read_t(crate::drivers::edges::ptr_add(self.event_buffer, desc_idx));
 
             // Resubmit buffer
             let Some(desc) = queue.desc_mut(desc_idx as u16) else {
@@ -475,7 +438,7 @@ impl VirtioInputDevice {
             return 0;
         }
         // INV-MMIO-1..3: device-config window.
-        let cfg = crate::safety::mmio::MmioRegion::new(config_base as usize, 0x28);
+        let cfg = crate::safety::mmio::MmioRegion::new(config_base as usize, 8 + 128);
         {
             cfg.write_u8(0, VIRTIO_INPUT_CFG_EV_BITS);
             cfg.write_u8(1, ev_type);
@@ -505,7 +468,7 @@ impl VirtioInputDevice {
             return None;
         }
         // INV-MMIO-1..3: device-config window.
-        let cfg = crate::safety::mmio::MmioRegion::new(config_base as usize, 0x28);
+        let cfg = crate::safety::mmio::MmioRegion::new(config_base as usize, 8 + 128);
         {
             cfg.write_u8(0, VIRTIO_INPUT_CFG_ABS_INFO);
             cfg.write_u8(1, axis);
@@ -528,19 +491,12 @@ impl VirtioInputDevice {
     }
 }
 
-/// Used ring element
-#[repr(C)]
-struct UsedElem {
-    id: u32,
-    len: u32,
-}
-
 impl Drop for VirtioInputDevice {
     fn drop(&mut self) {
         if let Some(layout) = self.event_buffer_layout {
             if !self.event_buffer.is_null() {
-                unsafe {
-                    dealloc(self.event_buffer as *mut u8, layout);
+                {
+                    crate::drivers::edges::raw_dealloc(self.event_buffer as *mut u8, layout);
                 }
             }
         }

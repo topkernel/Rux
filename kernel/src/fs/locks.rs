@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -37,6 +38,10 @@
 //! global wait queue per lock class keeps the wake-all-and-recheck
 //! discipline simple (thundering herd at worst).
 
+// (INV-LOCKS-KEY-1: the file-lock family — lock keys and the open/
+// lease registries live in locked maps; the raw file/inode words in
+// the release/lease rows are identity keys into those maps (never
+// dereferenced), read under INV-FILE-CELL-1's cell discipline.)
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use crate::fs::file::File;
@@ -192,7 +197,7 @@ pub mod flock_ops {
 fn file_lock_key(file: &File) -> (u64, u64) {
     // SAFETY: inode is written once at open time and never mutated;
     // read-only access.
-    let inode_opt = unsafe { &*file.inode.get() };
+    let inode_opt = crate::fs::edges::file_inode_arc(file);
     match inode_opt.as_ref() {
         Some(inode) => (inode.fs_id, inode.ino),
         None => (u64::MAX, file.file_id),
@@ -289,6 +294,8 @@ pub fn flock_lock(file: &File, operation: i32) -> Result<(), crate::errno::Errno
         }
         LOCK_SH | LOCK_EX => {
             let exclusive = op == LOCK_EX;
+            #[cfg(debug_assertions)]
+            let mut wait_reported = false;
             loop {
                 // Try to install/convert under one lock hold: our own
                 // previous entry (same description) is replaced — a
@@ -315,6 +322,28 @@ pub fn flock_lock(file: &File, operation: i32) -> Result<(), crate::errno::Errno
                 if nonblock {
                     // EWOULDBLOCK == EAGAIN on Linux.
                     return Err(crate::errno::Errno::TryAgain);
+                }
+                // Debug builds name the contended file and its holders
+                // once per wait (debug builds only; the /proc/locks
+                // view of the same facts).
+                #[cfg(debug_assertions)]
+                if !wait_reported {
+                    wait_reported = true;
+                    let holders: alloc::vec::Vec<(u32, bool)> = FILE_LOCK_TABLE
+                        .lock()
+                        .iter()
+                        .filter(|e| {
+                            e.key == key && e.file_id != file_id && (exclusive || e.exclusive)
+                        })
+                        .map(|e| (e.owner_pid, e.exclusive))
+                        .collect();
+                    crate::pr_warn!(
+                        "flock: pid {} waits for a {} lock on {} (held by {:?})",
+                        owner_pid,
+                        if exclusive { "write" } else { "read" },
+                        file.path(),
+                        holders
+                    );
                 }
                 // Blocking: wait until no other description holds a
                 // conflicting lock (interruptible, prepare_to_wait
@@ -652,7 +681,25 @@ fn apply_owner_lock(
     // FIRST conflicting lock, and Linux's per-inode lists are ordered by
     // start offset (see find_conflict). Stable sort keeps same-start
     // ties in their existing relative order.
-    table.sort_by(|a, b| (a.key, a.start, a.end).cmp(&(b.key, b.start, b.end)));
+    // In-place insertion pass instead of slice::sort_by: the table is
+    // nearly ordered after a mutation (one new/merged entry, usually
+    // appended at the end), so this is O(n) — and it keeps the
+    // driftsort frame (4,152 B for this RecordLock instantiation) off
+    // the F_SETLK call chain, which overflowed a 16 KiB task stack when
+    // a truncate's lease path ran inside a deep journal chain under a
+    // nested timer tick (OH 12-05, OS_FFRT_2_0 overflow-kill →
+    // abandoned locks → allocator wedge). Insertion sort is stable, so
+    // the same-start tie order is identical to the sort it replaces.
+    for i in 1..table.len() {
+        let mut j = i;
+        while j > 0
+            && (table[j - 1].key, table[j - 1].start, table[j - 1].end)
+                > (table[j].key, table[j].start, table[j].end)
+        {
+            table.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     note_table_len(table);
     removed
 }
@@ -810,7 +857,7 @@ pub fn ofd_release_file(file_id: u64) {
 pub fn posix_release_for_file(file: &File) {
     // SAFETY: inode is written once at open time and never mutated;
     // read-only access.
-    let inode_opt = unsafe { &*file.inode.get() };
+    let inode_opt = crate::fs::edges::file_inode_arc(file);
     if let Some(inode) = inode_opt.as_ref() {
         posix_release_on_close(inode);
     }
@@ -916,7 +963,7 @@ pub fn inode_open_register(inode: &Inode, write_access: bool) {
 /// lease (if any), waking blocked lease breakers.
 pub fn inode_open_unregister(file: &File) {
     // SAFETY: inode is written once at open time; read-only access.
-    let inode_opt = unsafe { &*file.inode.get() };
+    let inode_opt = crate::fs::edges::file_inode_arc(file);
     let inode = match inode_opt.as_ref() {
         Some(inode) => inode,
         None => return,
@@ -1004,7 +1051,7 @@ pub fn set_lease(file: &File, lease_type: i16) -> Result<(), crate::errno::Errno
 
     // Only regular files can carry leases (Linux fcntl_setlease).
     // SAFETY: inode written once at open; read-only access.
-    let inode = match unsafe { &*file.inode.get() }.as_ref() {
+    let inode = match crate::fs::edges::file_inode(file) {
         Some(i) => i,
         None => return Err(crate::errno::Errno::InvalidArgument),
     };
@@ -1106,7 +1153,7 @@ pub fn get_lease(file: &File) -> i16 {
         return flock_types_late::F_UNLCK;
     }
     // SAFETY: inode written once at open; read-only access.
-    let key = match unsafe { &*file.inode.get() }.as_ref() {
+    let key = match crate::fs::edges::file_inode(file) {
         Some(i) => inode_lock_key(i),
         // No-inode files can never have a lease — F_UNLCK.
         None => return flock_types_late::F_UNLCK,

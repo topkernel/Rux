@@ -5,6 +5,13 @@
 
 //! Task Control Block
 
+
+#![forbid(unsafe_code)]
+
+// unsafe-home2 repatriation imports: the returned wrappers cross the
+// audited task-borrow edge.
+use crate::process::edges::borrow_task;
+
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::ptr;
 use crate::sync::spinlock::Spinlock;
@@ -18,10 +25,9 @@ use core::alloc::Layout;
 use core::mem::offset_of;
 use crate::list::ListHead;
 
-/// Kernel stack size - from config
-///
-/// RISC-V typically uses 16KB kernel stack, but we increase to 32KB
-/// because some operations (like FdTable creation) need larger stack space
+/// Kernel stack size - from config (Kernel.toml kernel_stack_size: the
+/// reference THREAD_SIZE, 16KB; kernel_stack_size_debug in a
+/// debug-profile build).
 pub(crate) const KERNEL_STACK_SIZE: usize = crate::config::KERNEL_STACK_SIZE;
 
 // ==================== Stack Cache Implementation ====================
@@ -36,12 +42,12 @@ pub static PROCESS_TREE_LOCK: Spinlock<()> = Spinlock::new(());
 ///
 /// Each entry is stack_bottom, we store next pointer at stack_bottom
 /// This works because stack_bottom is unused (stack grows down from top)
-struct FreeStackEntry {
-    next: *mut FreeStackEntry,
+pub(crate) struct FreeStackEntry {
+    pub(crate) next: *mut FreeStackEntry,
 }
 
-/// Stack cache structure
-struct StackCache {
+/// Stack cache structure (the Send impl lives in unsafe.rs (the edges file))
+pub(crate) struct StackCache {
     /// Number of cached stacks
     count: usize,
     /// Head of free stack list
@@ -59,22 +65,6 @@ impl StackCache {
     /// Maximum number of cached stacks
     const MAX_CACHED_STACKS: usize = 64;
 
-    /// Pop a stack from cache
-    fn pop(&mut self) -> Option<*mut u8> {
-        if self.head.is_null() {
-            return None;
-        }
-        // (canary written at the very bottom AFTER zeroing in stack_cache_alloc)
-        // SAFETY: head is non-null (checked above), entry points to a valid FreeStackEntry
-        // previously pushed via push(), and we hold STACK_CACHE_LOCK.
-        unsafe {
-            let entry = self.head;
-            self.head = (*entry).next;
-            self.count -= 1;
-            Some(entry as *mut u8)
-        }
-    }
-
     /// Push a stack to cache
     /// R18-2: stack-overflow canary — written below the usable stack at
     /// cache-pop time, verified at push time. A smashed canary means some
@@ -82,8 +72,21 @@ impl StackCache {
     /// (the suspected zeroing writer).
     const STACK_CANARY: u64 = 0xCAFE_F00D_DEAD_BEEF;
 
-    fn push(&mut self, stack_bottom: *mut u8) {
+    /// Push a stack to cache.  Returns `true` when the cache is full and
+    /// the caller must release the stack OUTSIDE the STACK_CACHE section —
+    /// P3 (stack-align): a guarded vmap stack's release (unmap + page
+    /// release + slot recycle) takes PTE_MODIFY_LOCK and broadcasts a TLB
+    /// flush IPI, work too heavy for the STACK_CACHE-held region (the same
+    /// discipline that keeps the buddy free outside it below); the caller
+    /// performs the release after the guard drops.
+    fn push(&mut self, stack_bottom: *mut u8) -> bool {
         if self.count >= Self::MAX_CACHED_STACKS {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if crate::mm::vmap_stack::is_arena_stack(stack_bottom as usize) {
+                    return true;
+                }
+            }
             // Leg-17: on x86_64 route through the packed slab (slot map
             // + empty-block reclaim); the plain GlobalAlloc dealloc is
             // the non-slab path (every other arch) and the fallback for
@@ -94,55 +97,44 @@ impl StackCache {
             #[cfg(target_arch = "x86_64")]
             {
                 if kstack_slab_free(stack_bottom) {
-                    return;
+                    return false;
                 }
             }
-            // SAFETY: stack_bottom was allocated by stack_cache_alloc() with the same
-            // layout (size=KERNEL_STACK_SIZE, align=16), and we hold STACK_CACHE_LOCK.
-            unsafe {
-                let layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16)
-                    .unwrap_or_else(|_| Layout::new::<[u8; KERNEL_STACK_SIZE]>());
-                dealloc(stack_bottom, layout);
-            }
-            return;
+            // stack_bottom was allocated by stack_cache_alloc() with the
+            // same layout under STACK_CACHE_LOCK (INV-PROC-KSTACK-2).
+            let layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16)
+                .unwrap_or_else(|_| Layout::new::<[u8; KERNEL_STACK_SIZE]>());
+            crate::process::edges::heap_dealloc(stack_bottom, layout);
+            return false;
         }
-        // SAFETY: stack_bottom is a valid pointer previously returned by alloc() and we
-        // hold STACK_CACHE_LOCK. Writing to unused stack bottom region for free list linkage.
-        unsafe {
-            let entry = stack_bottom as *mut FreeStackEntry;
-            (*entry).next = self.head;
-            self.head = entry;
-            self.count += 1;
-        }
+        // stack_bottom was returned by alloc(); the unused bottom region
+        // carries the free-list linkage (INV-PROC-KSTACK-1).
+        let entry = stack_bottom as *mut FreeStackEntry;
+        crate::process::edges::freelist_link(
+            entry as *mut u8,
+            self.head as *mut u8,
+        );
+        self.head = entry;
+        self.count += 1;
+        false
     }
 }
 
-// SAFETY: StackCache is only ever accessed behind STACK_CACHE, which serializes
-// all access. The raw pointer inside is managed under the lock.
-unsafe impl Send for StackCache {}
+// Send impl lives in unsafe.rs (the edges file) (task.rs carries zero unsafe).
 
 /// Global stack cache instance (wrapped in Spinlock, no separate lock needed).
 static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
 
-// ===== Leg-17 packed kstack slab — x86_64 ONLY =====
+
+// ===== Packed kstack slab — x86_64 ONLY =====
 //
-// The buddy only serves power-of-two blocks, so a non-power-of-two
-// stack request consumes a whole larger block. KERNEL_STACK_SIZE on
-// x86_64 is 128KB (see Kernel.toml kernel_stack_size_x86_64): the
-// interim 80KB carve (3 x 80KB = 240KB per 256KB order-6 block, ~15KB
-// margin) held for OH boots but NOT under LTP — the depth-capped (40)
-// recursive symlink resolution in fs/vfs.rs costs ~2240B of stack per
-// nested hop ≈ 90KB for a maximal chain, past the 80KB bottom before
-// the depth counter can return ELOOP (nftw01 chunk@700 boot panic,
-// 4/4 deterministic, 2026-11-02; rsp 19KB below the bottom, frames
-// torn through a recycled adjacent slot, ret to rip=0). 128KB restores
-// the riscv64-parity floor this file's history already documents for
-// deep-nesting kernels.
-//
-// At 128KB the carver serves TWO slots per 256KB order-6 block with
-// zero tail waste, and the buddy fallback is one perfectly-packed
-// order-5 block (the slab is then pure bookkeeping; kept so exhausted
-// order-6 blocks still fall back cleanly).
+// STACK-SIZE ALIGNMENT (2026-12-04 user directive): KERNEL_STACK_SIZE is
+// the reference's THREAD_SIZE (16KB) on every arch (see Kernel.toml for
+// the history it unmasks).  A chain that overflows it is a stack hog
+// (oversized on-stack buffer or unbounded recursion) surfaced by the
+// guard-page #DF overflow kill — locate and fix the hog, do not grow the
+// stack.  The slab carves one order-4 buddy block (64KB) into four
+// slots of exactly KERNEL_STACK_SIZE (16KB, every build profile).
 //
 // Slot state lives in a side table under KSTACK_BLOCKS — the stack
 // pages themselves stay pure (R18-2 canary still sits at each SLOT
@@ -150,31 +142,36 @@ static STACK_CACHE: Spinlock<StackCache> = Spinlock::new(StackCache::new());
 // alloc/free runs OUTSIDE it (take the lock, pick/insert, drop, then
 // touch the buddy). Fully-empty blocks return to the buddy.
 #[cfg(target_arch = "x86_64")]
-const KSTACK_BLOCK: usize = 262144; // order-6, 64 pages
+const KSTACK_BLOCK: usize = 65536; // order-4, 16 pages
 #[cfg(target_arch = "x86_64")]
-const KSTACK_SLOTS: usize = 2;
+const KSTACK_SLOTS: usize = KSTACK_BLOCK / KERNEL_STACK_SIZE; // 4
 // The slot carve must fit the block (compile-time guard against a
-// future kernel_stack_size_x86_64 edit, e.g. 96KB would need 288KB).
-// compat-r3: 128KB stacks again (the 80KB/3-slot packing's margin was
-// an OH-load figure; the LTP class overflowed it — nftw01's wild-jump
-// boot panic + the nice=-120 corruption signature, see Kernel.toml).
-// Two 128KB slots per 256KB block: exact fit, zero carve waste.
+// future kernel_stack_size_x86_64 edit).
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(KSTACK_SLOTS * KERNEL_STACK_SIZE <= KSTACK_BLOCK);
 
 #[cfg(target_arch = "x86_64")]
-struct KstackBlocks {
+pub(crate) struct KstackBlocks {
     bases: alloc::vec::Vec<*mut u8>,
     maps: alloc::vec::Vec<u8>,
 }
 
-// SAFETY: the raw block bases are only ever dereferenced as stack
-// storage handed out one slot at a time under the KSTACK_BLOCKS lock —
-// same contract as StackCache's raw pointers behind their lock.
-#[cfg(target_arch = "x86_64")]
-unsafe impl Send for KstackBlocks {}
+// Send impl lives in unsafe.rs (the edges file) (task.rs carries zero unsafe).
 
 #[cfg(target_arch = "x86_64")]
+// F4/F5 (2026-12-02): both stack locks are taken from SOFTIRQ context
+// (an exited task's kernel stack is freed from the timer softirq's
+// task work), so the sections MUST be irqsave — the old plain locks
+// let an interrupt land on the same CPU while a thread held the lock
+// mid-Vec::push (the slow path grows the Vecs), and the interrupted-
+// context softirq spun on it forever: timer softirq dead -> RCU never
+// quiesces -> fdreapd's grace wait never completes -> silent full-box
+// wedge (the live capture: DEADLOCK spinlock stuck lock=KSTACK_BLOCKS,
+// TIMER-SOFTIRQ-STALL age -> 20 min, zero panics).
+// Residual 115th-class note: the slow path's Vec::push growth and the
+// STACK_CACHE overflow's heap_dealloc now run under irqsave — a
+// bounded, rare allocator section; the perf-gate allocator domain
+// watches it.
 static KSTACK_BLOCKS: Spinlock<KstackBlocks> = Spinlock::new(KstackBlocks {
     bases: alloc::vec::Vec::new(),
     maps: alloc::vec::Vec::new(),
@@ -187,7 +184,7 @@ static KSTACK_BLOCKS: Spinlock<KstackBlocks> = Spinlock::new(KstackBlocks {
 fn kstack_slab_alloc() -> *mut u8 {
     // Fast path: existing block with a free slot.
     {
-        let mut g = KSTACK_BLOCKS.lock();
+        let mut g = KSTACK_BLOCKS.lock_irqsave();
         for bi in 0..g.maps.len() {
             if g.maps[bi] == 0b111 {
                 continue;
@@ -195,27 +192,61 @@ fn kstack_slab_alloc() -> *mut u8 {
             for s in 0..KSTACK_SLOTS {
                 if g.maps[bi] & (1 << s) == 0 {
                     g.maps[bi] |= 1 << s;
-                    // SAFETY: block base is a live allocation of
-                    // KSTACK_BLOCK bytes; slot s fits (const assert above).
-                    return unsafe { g.bases[bi].add(s * KERNEL_STACK_SIZE) };
+                    let slot = crate::process::edges::slot_ptr(
+                        g.bases[bi],
+                        s * KERNEL_STACK_SIZE,
+                    );
+                    // slub_debug stack discipline: a re-handed slot must
+                    // still carry the free-fill poison. Non-poison words
+                    // = the freed slot was written after its free (the
+                    // wrongful-free face, named by offset).
+                    if crate::mm::small_alloc::slub_on() {
+                        let base = slot as usize;
+                        let fill = u64::from_ne_bytes([
+                            crate::mm::small_alloc::POISON_FREE;
+                            8
+                        ]);
+                        let words = KERNEL_STACK_SIZE / 8;
+                        for wi in 0..words {
+                            let w =
+                                crate::mm::edges::sa_read_u64(base + wi * 8);
+                            if w != fill {
+                                static WAF_N: core::sync::atomic::AtomicUsize =
+                                    core::sync::atomic::AtomicUsize::new(0);
+                                let n = WAF_N.fetch_add(
+                                    1,
+                                    core::sync::atomic::Ordering::Relaxed,
+                                );
+                                if n < 8 {
+                                    crate::pr_err!(
+                                        "slub_debug: stack slot {:#x} off {} word {:#x} (expected fill) — post-free write before reuse",
+                                        base,
+                                        wi * 8,
+                                        w
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    // Block base is a live allocation of KSTACK_BLOCK
+                    // bytes; slot s fits (const assert above).
+                    return slot;
                 }
             }
         }
     }
     // Slow path: new order-6 block from the buddy (OUTSIDE the slab
     // lock — no lock nesting with BUDDY).
-    // SAFETY: layout is a valid power-of-two-multiple of PAGE_SIZE.
-    let block = unsafe {
-        alloc(
-            Layout::from_size_align(KSTACK_BLOCK, 4096)
-                .unwrap_or(Layout::new::<[u8; KSTACK_BLOCK]>()),
-        )
-    };
+    let block = crate::process::edges::heap_alloc(
+        Layout::from_size_align(KSTACK_BLOCK, 4096)
+            .unwrap_or(Layout::new::<[u8; KSTACK_BLOCK]>()),
+    );
     if block.is_null() {
         return core::ptr::null_mut();
     }
     {
-        let mut g = KSTACK_BLOCKS.lock();
+        let mut g = KSTACK_BLOCKS.lock_irqsave();
         g.bases.push(block);
         g.maps.push(0b001); // slot 0 taken by this allocation
     }
@@ -231,7 +262,7 @@ fn kstack_slab_free(bottom: *mut u8) -> bool {
     let addr = bottom as usize;
     let mut free_block: *mut u8 = core::ptr::null_mut();
     {
-        let mut g = KSTACK_BLOCKS.lock();
+        let mut g = KSTACK_BLOCKS.lock_irqsave();
         let mut bi = 0usize;
         let mut found = false;
         while bi < g.bases.len() {
@@ -262,67 +293,70 @@ fn kstack_slab_free(bottom: *mut u8) -> bool {
         }
     }
     if !free_block.is_null() {
-        // Buddy free OUTSIDE the slab lock.
-        // SAFETY: block was allocated by kstack_slab_alloc with the
-        // same layout and is now fully empty.
-        unsafe {
-            dealloc(
-                free_block,
-                Layout::from_size_align(KSTACK_BLOCK, 4096)
-                    .unwrap_or(Layout::new::<[u8; KSTACK_BLOCK]>()),
-            );
+        // slub_debug stack scan (reference slab poison shape): a fully
+        // empty block returning to buddy must be poison in every freed
+        // slot. Any other word is a post-free write — a task kept
+        // executing on (or writing through) a stack after its free, the
+        // wrongful-free face behind the recycled-stack corruption
+        // family. Report the first hits (slot, offset, word), budget 8.
+        if crate::mm::small_alloc::slub_on() {
+            let fill = u64::from_ne_bytes([
+                crate::mm::small_alloc::POISON_FREE;
+                8
+            ]);
+            static WAF_N: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let base = free_block as usize;
+            let words = KSTACK_BLOCK / 8;
+            let mut viols = 0usize;
+            let mut reported = 0usize;
+            for wi in 0..words {
+                let a = base + wi * 8;
+                let w = crate::mm::edges::sa_read_u64(a);
+                if w != fill {
+                    viols += 1;
+                    if reported < 8 {
+                        reported += 1;
+                        let n = WAF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if n < 8 {
+                            let off = wi * 8;
+                            crate::pr_err!(
+                                "slub_debug: stack block {:#x} slot {} off {} word {:#x} (expected fill) — post-free write, wrongful-free face",
+                                base,
+                                off / KERNEL_STACK_SIZE,
+                                off % KERNEL_STACK_SIZE,
+                                w
+                            );
+                        }
+                    }
+                }
+            }
+            if viols > 0 {
+                crate::pr_err!(
+                    "slub_debug: stack block {:#x} returned to buddy with {} post-free-write words",
+                    base,
+                    viols
+                );
+            }
         }
+        // Buddy free OUTSIDE the slab lock; the block was allocated by
+        // kstack_slab_alloc with this layout and is now fully empty.
+        crate::process::edges::heap_dealloc(
+            free_block,
+            Layout::from_size_align(KSTACK_BLOCK, 4096)
+                .unwrap_or(Layout::new::<[u8; KSTACK_BLOCK]>()),
+        );
     }
     true
 }
 
-/// Packed-slab state for the SC-ANAT beat line (rux:schb (retired dfx=schb)):
-/// (blocks, live slots, fallback note). x86_64 only — every other arch
-/// keeps the plain power-of-two buddy allocation and reports zeros.
-#[cfg(target_arch = "x86_64")]
-pub fn kstack_slab_stats() -> (u64, u64, u64) {
-    let g = KSTACK_BLOCKS.lock();
-    let mut live: u64 = 0;
-    for bm in g.maps.iter() {
-        live += bm.count_ones() as u64;
-    }
-    (g.bases.len() as u64, live, 0)
-}
-
-/// Non-x86_64 shim: no packed slab — the beat line stays format-stable
-/// across arches (kb=0 ks=0 reads as "no slab", which is the truth).
-#[cfg(not(target_arch = "x86_64"))]
-pub fn kstack_slab_stats() -> (u64, u64, u64) {
-    (0, 0, 0)
-}
-
-// Leg-16 kernel-heap anatomy (rux:schb (retired dfx=schb)): live kernel-stack count and the
-// boot-max stack high-water in bytes. The high-water probe ZEROES each
-// fresh stack at alloc (outside every lock) and scans for the first
-// nonzero word from the bottom at free time — the depth distribution is
-// the evidence for any KERNEL_STACK_SIZE reduction, which at pidmax ~4800
-// is 128KB x ~2860 live tasks = ~358MB of the ~900MB heap floor (the
-// single largest per-task item; see SC-SESSIONS leg-15 close-out).
-static KSTACK_LIVE: AtomicU64 = AtomicU64::new(0);
-static KSTACK_HW: AtomicU64 = AtomicU64::new(0);
-
-/// Leg-16 anatomy: (live kernel-stack count, boot-max high-water bytes).
-/// Both stay 0 unless rux:schb (retired dfx=schb) armed the probe at alloc time.
-pub fn kstack_anat() -> (u64, u64) {
-    (KSTACK_LIVE.load(Ordering::Relaxed), KSTACK_HW.load(Ordering::Relaxed))
-}
-
 /// Plain buddy allocation of one kernel stack (the pre-slab path).
-/// On x86_64 this is only the packed-slab exhaustion fallback (the
-/// 128KB request is one perfectly-packed order-5 block); elsewhere it
-/// is THE allocation path.
+/// On x86_64 this is only the packed-slab exhaustion fallback; elsewhere
+/// it is THE allocation path (one power-of-two block per stack).
 fn plain_kstack_alloc() -> *mut u8 {
-    // SAFETY: Layout is valid; null check follows.
-    unsafe {
-        let layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16)
-            .unwrap_or_else(|_| Layout::new::<[u8; KERNEL_STACK_SIZE]>());
-        alloc(layout)
-    }
+    let layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16)
+        .unwrap_or_else(|_| Layout::new::<[u8; KERNEL_STACK_SIZE]>());
+    crate::process::edges::heap_alloc(layout)
 }
 
 /// Allocate a kernel stack (with caching)
@@ -340,19 +374,26 @@ fn stack_cache_alloc() -> *mut u8 {
     //
     // With reuse disabled the lock guards nothing on this path, so the
     // heap allocation (BUDDY nest) and the leg-16 probe zeroing run
-    // OUTSIDE it — no 128KB memset under a spinlock.
+    // OUTSIDE it — no memset under a spinlock.
     {
-        let mut cache = STACK_CACHE.lock();
+        let mut cache = STACK_CACHE.lock_irqsave();
         let _ = &mut cache;
     }
-    // Leg-17: on x86_64 stacks come from the packed slab first (two
-    // 128KB slots per 256KB order-6 block — see the slab block comment);
-    // a whole order-5 buddy block is only the exhaustion fallback.
-    // Every other arch keeps the plain power-of-two allocation, where
-    // 128KB is already one perfectly-packed order-5 block.
+    // On x86_64 stacks come from the packed slab first (see the slab
+    // block comment); a whole buddy block is only the exhaustion
+    // fallback. Every other arch keeps the plain power-of-two allocation.
     #[cfg(target_arch = "x86_64")]
     let bottom = {
-        let mut b = kstack_slab_alloc();
+        // P3 (stack-align): guarded vmap stacks FIRST — each stack gets
+        // its own kernel-VA mapping with an unmapped guard page below, so
+        // overflow faults at the guard instead of writing through into
+        // the adjacent slot (the reference's CONFIG_VMAP_STACK shape,
+        // mm/vmap_stack.rs). The slab/plain paths remain as the pre-init
+        // and exhaustion fallbacks.
+        let mut b = crate::mm::vmap_stack::alloc_stack();
+        if b.is_null() {
+            b = kstack_slab_alloc();
+        }
         if b.is_null() {
             b = plain_kstack_alloc();
         }
@@ -361,72 +402,11 @@ fn stack_cache_alloc() -> *mut u8 {
     #[cfg(not(target_arch = "x86_64"))]
     let bottom = plain_kstack_alloc();
     if !bottom.is_null() {
-        // SCRIBBLE TRAP scan side (oh-launch round 9): if the scribble
-        // arm painted this stack at free time, any NON-poison word now
-        // was written AFTER the free — by the early-free dying task or
-        // by the recycled-frame writer. Report the first hits with the
-        // previous owner (the FREED_STACKS ring names it). The scan runs
-        // BEFORE the leg-16 zeroing and the canary write; armed boots
-        // only; cold allocation path.
-        let scribble_scan_known = crate::trace::EVENT_SCRIBBLE.armed()
-            && freed_stack_containing(bottom as usize + KERNEL_STACK_SIZE / 2).is_some();
-        if scribble_scan_known {
-            // Only slots the FREED_STACKS ring knows were painted — a
-            // fresh slab carve was never painted and its stale content
-            // is not evidence (fq1's 16 first-boot hits were all
-            // prev-owner-not-found false positives).
-            let base = bottom as usize;
-            let mut hits = 0u32;
-            let mut first_off = 0usize;
-            let mut first_val = 0u64;
-            // SAFETY: the whole stack is KERNEL_STACK_SIZE bytes of
-            // readable memory owned by this allocation. Word 0 is the
-            // canary slot — never painted (R87 paint skips it so
-            // stack_cache_free's check stays meaningful) and still
-            // holding the old canary at scan time — skip it.
-            unsafe {
-                let words = KERNEL_STACK_SIZE / 8;
-                for i in 1..words {
-                    let v = core::ptr::read_volatile((base + i * 8) as *const u64);
-                    if v != 0xA5A5_A5A5_A5A5_A5A5 {
-                        if hits == 0 {
-                            first_off = i * 8;
-                            first_val = v;
-                        }
-                        hits += 1;
-                        if hits >= 8 {
-                            break;
-                        }
-                    }
-                }
-            }
-            if hits > 0 {
-                let prev = freed_stack_containing(base + KERNEL_STACK_SIZE / 2)
-                    .map(|(_, pid, age)| (pid, age))
-                    .unwrap_or((0, 0));
-                crate::pr_err!(
-                    "KSTACK-POSTFREE-WRITE bottom={:#x} first_off={:#x} val={:#x} hits={} prev_owner_pid={} freed_age={}j",
-                    base,
-                    first_off,
-                    first_val,
-                    hits,
-                    prev.0,
-                    prev.1
-                );
-            }
-        }
-        if crate::trace::EVENT_SCHB.armed()
-            && crate::trace::EVENT_KSPROBE.armed()
-        {
-            // Fresh stack is visible to nobody else yet: zero it so the
-            // free-side scan can measure the true high-water, and count it.
-            // ~3 spawns/s x 128KB of memset across the OH boot — negligible
-            // next to the fork itself.
-            unsafe { core::ptr::write_bytes(bottom, 0, KERNEL_STACK_SIZE) };
-            KSTACK_LIVE.fetch_add(1, Ordering::Relaxed);
-        }
         // fresh alloc also gets a canary
-        unsafe { core::ptr::write_volatile(bottom as *mut u64, StackCache::STACK_CANARY) };
+        crate::process::edges::write_volatile_u64(
+            bottom as *mut u64,
+            StackCache::STACK_CANARY,
+        );
     }
     bottom
 }
@@ -471,15 +451,13 @@ pub fn freed_stack_containing(sp: usize) -> Option<(usize, u32, u64)> {
     best.map(|(_, top, pid, age)| (top, pid, age))
 }
 
-/// Free a kernel stack (with caching)
 fn stack_cache_free(stack_bottom: *mut u8) {
     // R18-2: verify the canary before returning the stack to the cache —
     // a smashed value is direct proof the task ran past its stack into
-    // the adjacent heap page.
-    // SAFETY: stack_bottom is a valid stack base from alloc; reading the
-    // first 8 bytes is in bounds.
-    unsafe {
-        let v = core::ptr::read_volatile(stack_bottom as *const u64);
+    // the adjacent heap page (stack_bottom is a valid stack base from
+    // alloc; the first 8 bytes are in bounds).
+    {
+        let v = crate::process::edges::read_volatile_u64(stack_bottom as *const u64);
         if v != StackCache::STACK_CANARY {
             use crate::console::putchar;
             const MSG: &[u8] = b"STACK-OVERFLOW canary=0x";
@@ -500,14 +478,14 @@ fn stack_cache_free(stack_bottom: *mut u8) {
             const M2: &[u8] = b" pid=";
             for &b in M2 { putchar(b); }
             if let Some(t) = crate::sched::current() {
-                let pid = unsafe { (*t).pid() };
+                let pid = t.pid();
                 let mut vv = pid as usize;
                 if vv == 0 { putchar(b'0'); }
                 let mut dd = [0u8; 10]; let mut kk = 0;
                 while vv > 0 { dd[kk] = b'0' + (vv % 10) as u8; kk += 1; vv /= 10; }
                 while kk > 0 { kk -= 1; putchar(dd[kk]); }
                 // frame walk naming the deepest live frames
-                crate::dfx::backtrace::walk_stack_trace(&mut |pc, _fp| {
+                crate::debug::backtrace::walk_stack_trace(&mut |pc, _fp| {
                     let _ = pc;
                 });
             }
@@ -515,12 +493,12 @@ fn stack_cache_free(stack_bottom: *mut u8) {
             // Identify the overflower: dump the bottom 256 bytes of the
             // stack above the canary — return addresses of the deepest
             // frames survive there.
-            unsafe {
+            {
                 const M3: &[u8] = b" tail:";
                 for &b in M3 { putchar(b); }
                 let base = stack_bottom as usize;
                 for off in (8..256).step_by(8) {
-                    let ra = core::ptr::read_volatile((base + off) as *const u64);
+                    let ra = crate::process::edges::read_volatile_u64((base + off) as *const u64);
                     if ra >= 0xffffffff_80000000u64 && ra <= 0xffff_ffff_ffff_f000u64 {
                         putchar(b' ');
                         let mut sh2 = 64;
@@ -535,17 +513,27 @@ fn stack_cache_free(stack_bottom: *mut u8) {
             }
         }
     }
-    // Leg-16 anatomy (rux:schb (retired dfx=schb),ksprobe): the high-water scan + record
-    // stash lives in free_kernel_stack (needs self for comm/pid); this
-    // side only keeps the live count honest for the SC-ANAT kN column.
-    if crate::trace::EVENT_SCHB.armed()
-        && crate::trace::EVENT_KSPROBE.armed()
-    {
-        KSTACK_LIVE.fetch_sub(1, Ordering::Relaxed);
+    // P3 (stack-align): arena stacks bypass the STACK_CACHE freelist —
+    // they are queued for the kstack-reap kernel thread (mm/vmap_stack.rs),
+    // which performs the release in PROCESS context.  The free path's PTE
+    // section + buddy page release + TLB broadcast are unsafe from this
+    // task-work context (timer softirq, IF=0): spinning there on a lock
+    // held by this cpu's own interrupted fork/reclaim is the silent
+    // self-deadlock class (OH 12-04 captures: DEADLOCK ra=Zone::free_pages,
+    // leaked SOFTIRQ_OFFSET on cpu words, frozen grace periods).  The
+    // queue itself is the zombie delay (a dying task can still execute its
+    // final exit-path bytes on the stack — the reference defers vfree the
+    // same way), bounded by ARENA_EVICT_CAP with leak-on-overflow.
+    #[cfg(target_arch = "x86_64")]
+    if crate::mm::vmap_stack::is_arena_stack(stack_bottom as usize) {
+        crate::mm::vmap_stack::defer_release(stack_bottom);
+        return;
     }
-    let mut cache = STACK_CACHE.lock();
-    // SAFETY: stack_bottom was allocated by stack_cache_alloc().
-    cache.push(stack_bottom);
+    {
+        let mut cache = STACK_CACHE.lock_irqsave();
+        // SAFETY: stack_bottom was allocated by stack_cache_alloc().
+        cache.push(stack_bottom);
+    }
 }
 
 /// Process state flags (bitmap form)
@@ -694,6 +682,13 @@ pub mod task_flags {
              * discipline, while a leaked flag here only disables
              * preemption for the task. */
             const TIF_IN_SCHED   = 0x00400000;
+            /* The preempt_disable() bracket of the reference's
+             * preempt_schedule_irq() (kernel/sched/core.c), as a task flag
+             * for the same reason as TIF_IN_SCHED: it spans the whole
+             * IRQ-exit preemption — schedule() AND the hook's own frame up
+             * to the local_irq_disable() that hands the frame back — so an
+             * interrupt landing in that tail cannot re-enter the hook. */
+            const TIF_IRQ_PREEMPT = 0x00800000;
         }
     }
 }
@@ -919,9 +914,7 @@ pub struct Task {
     /// Bit definitions: TIF_SIGPENDING, TIF_NEED_RESCHED, etc.
     ti_flags: AtomicU32,
 
-    /// Preemption count (thread_info.preempt_count)
-    /// > 0 means preemption disabled
-    ti_preempt_count: core::sync::atomic::AtomicI32,
+
 
     /// Kernel stack pointer (thread_info.kernel_sp)
     /// Points to top of kernel stack
@@ -937,64 +930,13 @@ pub struct Task {
     /// CPU affinity mask — bit i set = CPU i allowed
     cpus_allowed: core::sync::atomic::AtomicU32,
 
-    /// jiffies of this task's most recent task-context base-count DRAIN
-    /// (the outermost guard's 1->0 release — a live lock pair completing).
-    /// phantom-bits (2026-11-01): the tick-side PREEMPT-HEAL's cumulative
-    /// observation bar false-fired on hot lock users (pb3: 887 heals/boot,
-    /// 96% on 4 lock-hot pids, oage_jif=0-1 — a fresh 0->1 acquire inside
-    /// the "2 s hold", i.e. the base drained between ticks and the 100 Hz
-    /// sampler never caught the gaps). Every false heal strips a LIVE
-    /// guard, marks need_resched, and preempts the holder MID-SECTION —
-    /// stranding its lock for every other CPU (the both-CPU
-    /// spin/deadlock amplifier). The heal now requires the base to have
-    /// been nonzero CONTIGUOUSLY: any real 1->0 release stamps this field
-    /// and re-arms the window. Direct zeroings (heal paths) do NOT stamp
-    /// (they bypass sub_preempt_count_at), so genuine phantoms — whose
-    /// +1 never drains — still heal after 2 s.
-    ti_pc_zero_jif: AtomicU64,
 
-    /// CONSECUTIVE-PRESENT observation run for the SOFTIRQ field
-    /// (stress-port r3, 2026-11-02): number of the task's own-CPU tick
-    /// observations, in a row, that saw this field PRESENT since the
-    /// last absence / legal drain / external zeroing. The tick-side
-    /// PREEMPT-HEAL gates on run >= 200. This replaces the
-    /// absence-stamp-age bar, which three producer families defeated:
-    /// (1) stamp-age accrued for FREE while a task was off-CPU (the
-    /// memory2/hunt2 strand: a task parked mid-section through a 100 s
-    /// pick-skip strand resumed "instantly stale" and its first
-    /// post-resume tick healed a LIVE guard — spinlock.rs underflow at
-    /// the page-allocator zone lock); (2) jiffies is timebase-DERIVED
-    /// (timer/x86_64.rs), so a >2 s host steal window inflates stamp
-    /// age by 200+ ticks with zero ticks delivered — steal-window
-    /// false-fires on live guards; (3) the pb3 release-side re-arm
-    /// stored the SUPERSEDED ti_pc_zero_jif field (see below), so the
-    /// per-field bar never actually re-armed on legal 1->0 drains and
-    /// the 100 Hz sampler's missing of microsecond absent-gaps between
-    /// guard pairs produced 200-present-sample streaks on lock-hot
-    /// tasks (memory-hunt2: a heal storm, oage_jif=1 on every line —
-    /// a fresh 0->1 acquire one jiffy before each "2 s hold" heal).
-    /// Observation counting is immune to all three by construction:
-    /// off-CPU and stolen CPUs deliver no ticks (run frozen), and the
-    /// release-side reset (sub_preempt_count_at, on the field this
-    /// gate reads) makes every legal drain re-arm regardless of
-    /// sampler luck. The parked-with-nonzero-count shape stays owned
-    /// by the parkwalk's 4 s PARKED-HEAL, which needs no tick.
-    ti_pc_sirq_present_run: AtomicU64,
 
-    /// Same run counter for the HARDIRQ nesting field (bumped only when
-    /// the extra-nesting predicate `>= 2 * HARDIRQ_OFFSET` holds at
-    /// tick, so the observer's own in-flight level never counts). A
-    /// phantom hardirq level with run >= 200 heals to exactly one kept
-    /// level (ti_preempt_count_keep_tick_nesting — the still-pending
-    /// irq_exit sub pairs against the kept level).
-    ti_pc_hirq_present_run: AtomicU64,
 
-    /// Same run counter for the base PREEMPT field. Reset by: tick
-    /// absent-sample, the legal outermost 1->0 release
-    /// (sub_preempt_count_at), every external zeroing
-    /// (ti_preempt_count_zero / clear_base / keep_tick_nesting), and
-    /// the underflow clamp. Heals only at run >= 200.
-    ti_pc_pirq_present_run: AtomicU64,
+
+
+
+
 
     /// khungtaskd bookkeeping (review批次8): timestamp (ns) when this task
     /// was FIRST seen in D-state in the current window; 0 = not in D-state.
@@ -1075,6 +1017,26 @@ pub struct Task {
     /// re-enqueued it, running one task on two harts.
     pub ti_pick_state: core::sync::atomic::AtomicU32,
 
+    /// resume-hunt (fork-child resume-loss, 2026-12-02): per-task
+    /// EXECUTION-TRUTH word for the switch-in delivery. ARMED at the
+    /// affirm site (x86_switch_publish, right after the PICKED→LIVE CAS
+    /// wins — the pick chain is committed to restoring this task's
+    /// registers); DISARMED only at the task's own FIRST INSTRUCTIONS
+    /// (schedule_tail for newborns/kthreads, the resumed __schedule tail
+    /// in context_switch's post-call code for regular resumes, and the
+    /// affirm-then-abort repair in x86_switch_abort). Encoding:
+    /// high 16 bits = magic 0x5253 ("RS"), low 48 bits = jiffies at arm
+    /// time. A task whose arm word is still set while it is demonstrably
+    /// not executing = the resume was issued and NEVER delivered — the
+    /// exact window prodhunt2's boot8 convicted (affirmed LIVE,
+    /// ret_from_fork never ran) that a per-CPU slot cannot see (it is
+    /// cleared/overwritten by unrelated later switches
+    /// on the picking CPU, so a stale clear there proves nothing about
+    /// per-task delivery). Stores are relaxed — the word is a
+    /// diagnostic, and the arm→disarm pair already sits inside the
+    /// switch path's existing ordering.
+    pub ti_resume_arm: core::sync::atomic::AtomicU64,
+
     /// R11 (oh-launch round 11, the terminal-release window): set ONLY
     /// when this task's FINAL context switch-out has really completed —
     /// written at the SWITCHING_OUT retire sites (sched.rs) in the
@@ -1092,6 +1054,16 @@ pub struct Task {
     /// side requires: the real switch completed, the marker retired, the
     /// stack is referenced by nothing.
     pub terminal_switch_done: core::sync::atomic::AtomicBool,
+
+    /// Positive knowledge that THIS task is still executing its
+    /// terminal deschedule loop (boot-63 residue, 2026-11-21): set at
+    /// schedule_dead_never_returns entry, cleared ONLY at the real
+    /// switch-out retire sites (beside terminal_switch_done). The reap
+    /// drainer's sustained arm requires it false — a pacing ZOMBIE/DEAD
+    /// tail can hold {slotless, unmarked, !on_cpu} through abort-retry
+    /// windows while its page must NOT be freed (the timing bet the
+    /// 20-tick arm made before this flag existed).
+    pub terminal_pacing: core::sync::atomic::AtomicBool,
 
     /// Scratch registers for trap handling (thread_info.a0/a1/a2)
     ti_a0: core::sync::atomic::AtomicU64,
@@ -1127,24 +1099,6 @@ pub struct Task {
     pub last_fails_a0: [AtomicU64; 8],
     pub last_fails_a1: [AtomicU64; 8],
 
-    /// 50th (crash-storm hunt): ring of the last 16 address-space edits
-    /// (mmap/mprotect/munmap/brk/mremap) issued by THIS task. Two words
-    /// per event:
-    ///   w0 = op(bits 0..8: 1 mmap, 2 mprotect, 3 munmap, 4 brk,
-    ///         5 mremap) | rc(bits 8..16, 0 = ok else errno)
-    ///         | addr(bits 16..64)
-    ///   w1 = len(bits 0..48) | prot/arg2(bits 48..56)
-    /// The mallocng crash family stamps a freshly-allocated group
-    /// through a pointer whose page sits in a VMA HOLE with no covering
-    /// mapping. Printed at USEGV time, this ring answers — in one boot —
-    /// whether the kernel itself returned that address (mmap placement/
-    /// insertion bug), removed its covering VMA (munmap overreach), or
-    /// never saw the address at all (userspace stale chain from
-    /// corrupted allocator state). Same storage discipline as
-    /// last_fails: Relaxed stores at dispatch exit, read only by the
-    /// fault printer.
-    pub mm_ops: [AtomicU64; 32],
-    pub mm_ops_cur: core::sync::atomic::AtomicUsize,
 
     /// 50th (crash-storm hunt): set the first time this task issues
     /// execve/execveat. A process LEADER that exits without it is a
@@ -1465,6 +1419,11 @@ pub struct Task {
     /// The child wakes the parent when it calls execve() or _exit().
     /// 0 = not a vfork child (or vfork already completed).
     vfork_parent: core::sync::atomic::AtomicU64,
+    /// How many vfork waits this task has completed as a parent. The
+    /// parent snapshots it before cloning and sleeps until it changes
+    /// (the reference keeps a `struct completion vfork_done` on the
+    /// parent's kernel stack for this).
+    vfork_done: core::sync::atomic::AtomicU32,
 
     /// Process heap boundary (brk)
     ///
@@ -1720,6 +1679,25 @@ pub struct Task {
     /// internal ELF mappings and brk never charge, so they never
     /// uncharge either (documented RSS-approximation simplification).
     cgroup_mem_charged: AtomicU64,
+
+    // ==================== ACTIVE instrumentation (debug builds) ===
+
+    /// kretprobe/function_graph return-address instance stack (the
+    /// reference keeps kretprobe instances per task too — Linux
+    /// task_struct::kretprobe_instances). debug-active feature only:
+    /// compiled out of release builds. INV-KRTASK: every push/pop runs
+    /// in THIS task's execution context (the kretprobe trampoline is a
+    /// return path on the task's own stack), so plain task-context
+    /// state is race-free by construction — the same single-executor
+    /// contract as journal_handle above.
+    #[cfg(feature = "debug-active")]
+    pub kr_ret_stack: crate::trace::kprobe::RetStack,
+
+    /// `struct rcu_head rcu`: the handoff to delayed_put_task_struct.
+    /// A task that is off every CPU and unreachable is queued here
+    /// (put_task_struct_rcu_user()); the callback frees its kernel stack
+    /// and storage after the grace period. Usable once per task.
+    pub rcu: crate::sync::RcuHead,
 }
 
 /// One classic BPF instruction (struct sock_filter): { code, jt, jf, k }.
@@ -1826,35 +1804,36 @@ impl Clone for PosixTimerState {
     }
 }
 
-impl Task {
-    /// Create new task
-    ///
-    pub fn new(pid: Pid, policy: SchedPolicy) -> Self {
-        // PRIO_TO_PRIO: static_prio 120 -> prio 120
-        let static_prio = 120; // DEFAULT_PRIO
-        let normal_prio = static_prio; // For SCHED_NORMAL, normal_prio == static_prio
-        let prio = normal_prio;
-
-        // Idle task doesn't need file descriptor table and signal handling
-        // Temporarily disable FdTable and Signal creation to avoid heap allocation issues
-        let (fdtable, signal) = (None, None);
-
-        let state = AtomicU32::new(TaskState::RUNNING);
-        let pending = SigPending::new();
-        let sigstack = crate::signal::SignalStack::new();
-
-        let mut task = Self {
+/// The field initializer list of a fresh [`Task`] — the single source of
+/// truth, consumed through one of the two macros below.
+///
+/// A callback macro, not a by-value constructor, on purpose.  `Task` is
+/// 14,848 bytes; a constructor returning it by value put the whole struct
+/// on the caller's kernel stack as a temporary (`alloc_task_slot` held a
+/// 0x3a40-byte frame and overflowed a 16 KiB stack on the first clone:
+/// OH boot, PID 1 in `do_clone`, 2026-12-05).  [`task_write_fields_at`]
+/// stores every field straight into the task slot instead — the
+/// reference initializes task_struct at its final address the same way
+/// (`dup_task_struct`: alloc, `arch_dup_task_struct`, field writes
+/// through `tsk`).
+///
+/// Field completeness stays compiler-checked: [`task_from_fields`] turns
+/// the same list into a struct literal, which `TASK_FIELD_LIST_IS_COMPLETE`
+/// type-checks without ever building a value.
+///
+/// The list carries every field except `kr_ret_stack`, whose existence
+/// depends on the `debug-active` feature; `init_at` writes that one
+/// separately and [`task_from_fields`] adds it under the same cfg.
+macro_rules! task_field_inits {
+    ($consumer:ident, $dst:expr, $pid:expr, $policy:expr) => {
+        $consumer! {
+            $dst,
             // thread_info style fields
             ti_flags: AtomicU32::new(0),
-            ti_preempt_count: core::sync::atomic::AtomicI32::new(0),
-            ti_pc_zero_jif: AtomicU64::new(0),
-            ti_pc_sirq_present_run: AtomicU64::new(0),
-            ti_pc_hirq_present_run: AtomicU64::new(0),
-            ti_pc_pirq_present_run: AtomicU64::new(0),
             ti_kernel_sp: core::sync::atomic::AtomicU64::new(0),
             ti_user_sp: core::sync::atomic::AtomicU64::new(0),
             ti_cpu: core::sync::atomic::AtomicI32::new(-1),
-            cpus_allowed: core::sync::atomic::AtomicU32::new(Self::default_cpus_allowed()),
+            cpus_allowed: core::sync::atomic::AtomicU32::new(Task::default_cpus_allowed()),
             hung_task_since: core::sync::atomic::AtomicU64::new(0),
             wq_regs: core::sync::atomic::AtomicU32::new(0),
             timed_sleep_deadline: core::sync::atomic::AtomicU64::new(0),
@@ -1865,8 +1844,12 @@ impl Task {
             ti_on_cpu: core::sync::atomic::AtomicBool::new(false),
             running_on_cpu: core::sync::atomic::AtomicI32::new(-1),
             ti_pick_state: core::sync::atomic::AtomicU32::new(PICK_PICKED),
+            ti_resume_arm: core::sync::atomic::AtomicU64::new(0),
             terminal_switch_done: core::sync::atomic::AtomicBool::new(false),
-            journal_handle: core::cell::Cell::new(core::ptr::null_mut()),
+            terminal_pacing: core::sync::atomic::AtomicBool::new(false),
+            // The value's type is annotated: the field type no longer
+            // supplies it (each field is a separate store).
+            journal_handle: core::cell::Cell::new(core::ptr::null_mut::<crate::fs::jbd2::Handle>()),
             task_refcnt: core::sync::atomic::AtomicU32::new(1),
             ti_a0: core::sync::atomic::AtomicU64::new(0),
             ti_a1: core::sync::atomic::AtomicU64::new(0),
@@ -1883,8 +1866,6 @@ impl Task {
             last_fails_cur: core::sync::atomic::AtomicUsize::new(0),
             last_fails_a0: [const { AtomicU64::new(0) }; 8],
             last_fails_a1: [const { AtomicU64::new(0) }; 8],
-            mm_ops: [const { AtomicU64::new(0) }; 32],
-            mm_ops_cur: core::sync::atomic::AtomicUsize::new(0),
             did_exec: core::sync::atomic::AtomicBool::new(false),
             last_calls: [const { AtomicU32::new(0) }; crate::process::task::LAST_CALLS_LEN],
             last_calls_cur: core::sync::atomic::AtomicUsize::new(0),
@@ -1898,27 +1879,27 @@ impl Task {
             last_syscall_a1: AtomicU64::new(0),
 
             // task_struct fields
-            state,
-            pid,
+            state: core::sync::atomic::AtomicU32::new(TaskState::RUNNING),
+            pid: $pid,
             sigmask_restore: 0,
             sigmask_restore_valid: false,
             futex_wait_enqueued: AtomicBool::new(false),
-            pid_hash_next: ptr::null_mut(),
-            tgid: pid, // Single-threaded process tgid == pid
-            group_leader: ptr::null_mut(), // fixed up by group_leader_ptr() / new_task_at
-            next_thread: ptr::null_mut(),  // fixed up by next_thread_ptr() / new_task_at
+            pid_hash_next: ptr::null_mut::<Task>(),
+            tgid: $pid, // Single-threaded process tgid == pid
+            group_leader: ptr::null_mut::<Task>(), // fixed up by group_leader_ptr() / new_task_at
+            next_thread: ptr::null_mut::<Task>(),  // fixed up by next_thread_ptr() / new_task_at
             nr_threads: AtomicU32::new(1),
-            dead_threads: Spinlock::new(alloc::vec::Vec::new()),
+            dead_threads: Spinlock::new(alloc::vec::Vec::<*mut Task>::new()),
             cred: Cred::new_init(),
             // OpenHarmony access-token bookkeeping (see
             // drivers/access_tokenid.rs); fork inherits token and clears
             // ftoken (process/fork.rs).
             access_token: AtomicU64::new(0),
             access_ftoken: AtomicU64::new(0),
-            policy,
-            prio,
-            static_prio,
-            normal_prio,
+            policy: $policy,
+            prio: 120, // PRIO_TO_PRIO: static_prio 120 -> prio 120
+            static_prio: 120, // DEFAULT_PRIO
+            normal_prio: 120, // SCHED_NORMAL: normal_prio == static_prio
             time_slice: DEFAULT_TIME_SLICE, // Default time slice (10 clock ticks = 100ms)
             sched_entity: crate::sched::fair::SchedEntity::new(),
             rt_priority: 0,
@@ -1926,24 +1907,24 @@ impl Task {
             rt_entity: crate::sched::rt::SchedRtEntity::new(),
             dl_entity: crate::sched::deadline::SchedDlEntity::new(),
             sched_reset_on_fork: core::sync::atomic::AtomicBool::new(false),
-            kernel_stack: None,
+            kernel_stack: None::<*mut u8>,
             kernel_stack_bottom: 0,
             is_fork_child: core::sync::atomic::AtomicBool::new(false),
             fork_pt_regs: core::sync::atomic::AtomicU64::new(0),
-            address_space: None,
+            address_space: None::<alloc::sync::Arc<AddressSpace>>,
             mm_slot_lock: Spinlock::new(()),
-            active_mm: None,
+            active_mm: None::<*const AddressSpace>,
             thread: crate::arch::thread::ThreadStruct::new(),
-            fdtable,
-            signal,
-            pending,
+            fdtable: None::<alloc::sync::Arc<FdTable>>,
+            signal: None::<alloc::sync::Arc<SignalStruct>>,
+            pending: SigPending::new(),
             release_deferred: core::sync::atomic::AtomicBool::new(false),
             sigmask: 0,  // Initial signal mask is empty
             personality: 0, // PER_LINUX
-            sigstack,
+            sigstack: crate::signal::SignalStack::new(),
             sigframe_addr: 0,
-            sigframe: None,
-            parent: None,
+            sigframe: None::<crate::signal::SignalFrame>,
+            parent: None::<*const Task>,
             exit_code: 0,
             exit_signal: 17, // SIGCHLD default (clone exit_signal)
             stop_signal: 0,
@@ -1951,23 +1932,24 @@ impl Task {
             comm: [0u8; 16],
             pdeath_signal: 0,
             dumpable: 1, // SUID_DUMP_USER (Linux default)
-            pgid: pid,
-            sid: pid,
+            pgid: $pid,
+            sid: $pid,
             execed: core::sync::atomic::AtomicBool::new(false),
             children: ListHead::new(),
             sibling: ListHead::new(),
-            parent_children_head: ptr::null_mut(),
-            clear_child_tid: ptr::null_mut(),
-            robust_list_head: ptr::null(),
+            parent_children_head: ptr::null_mut::<ListHead>(),
+            clear_child_tid: ptr::null_mut::<i32>(),
+            robust_list_head: ptr::null::<u8>(),
             robust_list_len: 0,
             wait_chldexit: crate::process::wait::WaitQueueHead::new(),
             vfork_parent: core::sync::atomic::AtomicU64::new(0),
+            vfork_done: core::sync::atomic::AtomicU32::new(0),
             brk: core::sync::atomic::AtomicU64::new(0),
             oom_score_adj: core::sync::atomic::AtomicI32::new(0),
             ioprio: core::sync::atomic::AtomicI32::new(0),
             fs: Some(alloc::sync::Arc::new(crate::fs::FsStruct::new())),
-            exe_path: Box::from(&b""[..]),
-            sem_undo: Spinlock::new(alloc::vec::Vec::new()),
+            exe_path: Box::<[u8]>::from(&b""[..]),
+            sem_undo: Spinlock::new(alloc::vec::Vec::<crate::ipc::util::SemUndoEntry>::new()),
             itimer_ids: [
                 core::sync::atomic::AtomicU64::new(0),
                 core::sync::atomic::AtomicU64::new(0),
@@ -1976,7 +1958,7 @@ impl Task {
             itimer_virt: [AtomicU64::new(0), AtomicU64::new(0)],
             itimer_prof: [AtomicU64::new(0), AtomicU64::new(0)],
             itimer_real: [AtomicU64::new(0), AtomicU64::new(0)],
-            posix_timers: Spinlock::new(alloc::vec::Vec::new()),
+            posix_timers: Spinlock::new(alloc::vec::Vec::<PosixTimerState>::new()),
             rlimits: Spinlock::new(default_rlimits()),
             cpu_time_last_sigxcpu: AtomicU64::new(0),
             utime_ticks: AtomicU64::new(0),
@@ -2016,1463 +1998,232 @@ impl Task {
             tracer_pid: AtomicU32::new(0),
             ptrace_options: AtomicU64::new(0),
             ptrace_sigdeliver: AtomicU32::new(0),
-            ptrace_siginfo: Spinlock::new(None),
+            ptrace_siginfo: Spinlock::new(None::<crate::signal::SigInfo>),
             ss_addr: AtomicU64::new(0),
             ss_active: core::sync::atomic::AtomicBool::new(false),
             ss_saved_insn: AtomicU64::new(0),
             core_dumped: core::sync::atomic::AtomicBool::new(false),
-            ns_mount: None,
-            ns_uts: None,
-            ns_ipc: None,
-            ns_pid: None,
-            ns_pid_for_children: None,
-            ns_net: None,
-            ns_user: None,
-            ns_local_pid: pid,
-            ns_upids: alloc::vec::Vec::new(),
+            ns_mount: None::<alloc::sync::Arc<crate::process::ns::MountNamespace>>,
+            ns_uts: None::<alloc::sync::Arc<crate::process::ns::UtsNamespace>>,
+            ns_ipc: None::<alloc::sync::Arc<crate::process::ns::IpcNamespace>>,
+            ns_pid: None::<alloc::sync::Arc<crate::process::ns::PidNamespace>>,
+            ns_pid_for_children: None::<alloc::sync::Arc<crate::process::ns::PidNamespace>>,
+            ns_net: None::<alloc::sync::Arc<crate::process::ns::NetNamespace>>,
+            ns_user: None::<alloc::sync::Arc<crate::process::ns::UserNamespace>>,
+            ns_local_pid: $pid,
+            ns_upids: alloc::vec::Vec::<(
+                alloc::sync::Arc<crate::process::ns::PidNamespace>,
+                u32,
+            )>::new(),
             seccomp_mode: AtomicU32::new(0),
-            seccomp_filter: Spinlock::new(None),
+            seccomp_filter: Spinlock::new(None::<alloc::vec::Vec<SockFilter>>),
             no_new_privs: AtomicBool::new(false),
-            cgroup_ptr: ptr::null_mut(),
+            cgroup_ptr: ptr::null_mut::<crate::sched::cgroup::CgroupNode>(),
             cgroup_mem_charged: AtomicU64::new(0),
-        };
+            rcu: crate::sync::RcuHead::new(),
+        }
+    };
+}
 
-        // Initialize children and sibling lists (must be after struct construction)
-        task.children.init();
-        task.sibling.init();
-        task.rt_run_list.init();
-        task.pid_hash_next = ptr::null_mut();
-
-        task
-    }
-
-    /// Construct idle task at specified memory location
-    ///
-    /// This function avoids creating large objects on stack, directly constructs Task at given address
-    ///
-    /// # Safety
-    ///
-    /// ptr must be aligned and point to a large enough memory block
-    // SAFETY: Caller must provide a valid, aligned pointer to memory large enough for Task.
-    pub unsafe fn new_idle_at(ptr: *mut Task) {
-        use core::ptr;
-        use core::mem::offset_of;
-
-        // Initialize thread_info style fields (must be at beginning)
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_flags)) as *mut AtomicU32,
-            AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_preempt_count)) as *mut core::sync::atomic::AtomicI32,
-            core::sync::atomic::AtomicI32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_kernel_sp)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_user_sp)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_cpu)) as *mut core::sync::atomic::AtomicI32,
-            core::sync::atomic::AtomicI32::new(-1),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cpus_allowed)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(!0u32),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_on_cpu)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, running_on_cpu)) as *mut core::sync::atomic::AtomicI32,
-            core::sync::atomic::AtomicI32::new(-1),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_pick_state)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(PICK_PICKED),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, terminal_switch_done)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, journal_handle)) as *mut core::cell::Cell<*mut crate::fs::jbd2::Handle>,
-            core::cell::Cell::new(core::ptr::null_mut()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, task_refcnt)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(1),
-        );
-        // R68a: hung_task_since was missing from this list — Task pages
-        // come from the non-zeroing buddy, so a fresh task could inherit
-        // a stale timestamp (or string residue) from the page's previous
-        // life. khungtaskd then computes a bogus elapsed on the first
-        // D-state sighting and prints a false "blocked for more than N
-        // seconds" report; the x86-scribble4 header canary also tripped
-        // on the residue (observed: freed IPI-selftest string bytes
-        // "e ticks" surviving inside live ksoftirqd/0).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, hung_task_since)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        // R127 wake-drop hunt: same recycled-page class — a fresh task
-        // must not inherit the previous incarnation's wq_regs count.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, wq_regs)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(0),
-        );
-        // ticktrap shadow (same R68a recycled-page class): a fresh task
-        // must not inherit a stale timed-sleep shadow.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, timed_sleep_deadline)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, timed_sleep_kind)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, timed_sleep_timer_id)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, timed_sleep_armed_j)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, timed_sleep_dur_ms)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(0),
-        );
-        // stress-port r1 (SP-1 follow-up, same R68a class): the four
-        // per-field preempt-count liveness stamps were also missing —
-        // a recycled Task page carried the PREVIOUS task's stamps, so a
-        // fork child holding a live guard at its first tick presented a
-        // minutes-old stamp and stale_200 adjudged it instantly stale:
-        // 4,114 false heals on fresh children in 100 s of fork churn
-        // (rs --fork 8), each heal stripping live guard bits mid-section
-        // (underflowed drops at spinlock.rs/rwlock.rs). Zeroed here, the
-        // arm-on-first-observation tick logic in sched.rs owns the rest.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_pc_zero_jif)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_pc_sirq_present_run)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_pc_hirq_present_run)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_pc_pirq_present_run)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        // R9-1 (NEW2 engine #3): these fields were NEVER initialized here —
-        // Task pages come from the non-zeroing buddy allocator, so every
-        // fork inherited the previous occupant's bytes. The fatal one is
-        // wait_chldexit (a Spinlock<Vec<..>>): garbage {ptr,len,cap} made
-        // do_wait's first prepare_to_wait do a WILD 16-byte write through
-        // a stale pointer (the zeroed/broken children-list nodes), and a
-        // garbage nonzero lock word spins forever (DEADLOCK faces).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, wait_chldexit)) as *mut crate::process::wait::WaitQueueHead,
-            crate::process::wait::WaitQueueHead::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_a0)) as *mut u64, 0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_a1)) as *mut u64, 0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_a2)) as *mut u64, 0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, pdeath_signal)) as *mut i32, 0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, dumpable)) as *mut u32, 1,
-        );
+/// Consumer: the list as a struct literal (the completeness check).
+macro_rules! task_from_fields {
+    ($dst:expr $(, $field:ident : $init:expr)* $(,)?) => {{
+        let _ = $dst;
+        #[cfg(not(feature = "debug-active"))]
         {
-            let comm_ptr = (ptr as usize + offset_of!(Task, comm)) as *mut u8;
-            for i in 0..16 {
-                core::ptr::write(comm_ptr.add(i), 0);
+            Task { $($field: $init),* }
+        }
+        #[cfg(feature = "debug-active")]
+        {
+            Task {
+                $($field: $init,)*
+                kr_ret_stack: crate::trace::kprobe::RetStack::new(),
             }
         }
+    }};
+}
 
-        // Use ptr::write and offset_of to safely initialize each field
-        ptr::write(
-            (ptr as usize + offset_of!(Task, state)) as *mut AtomicU32,
-            AtomicU32::new(TaskState::RUNNING),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, pid)) as *mut Pid,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, tgid)) as *mut Pid,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, group_leader)) as *mut *mut Task,
-            ptr,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, next_thread)) as *mut *mut Task,
-            ptr,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, nr_threads)) as *mut AtomicU32,
-            AtomicU32::new(1),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, dead_threads)) as *mut Spinlock<alloc::vec::Vec<*mut Task>>,
-            Spinlock::new(alloc::vec::Vec::new()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cred)) as *mut Cred,
-            Cred::new_init(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, policy)) as *mut SchedPolicy,
-            SchedPolicy::Idle,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, prio)) as *mut i32,
-            120,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, static_prio)) as *mut i32,
-            120,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, normal_prio)) as *mut i32,
-            120,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, time_slice)) as *mut u32,
-            100,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sched_entity)) as *mut crate::sched::fair::SchedEntity,
-            crate::sched::fair::SchedEntity::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, rt_priority)) as *mut u32,
-            0,
-        );
-        let rt_run_list_ptr = (ptr as usize + offset_of!(Task, rt_run_list)) as *mut ListHead;
-        (*rt_run_list_ptr).init();
-        ptr::write(
-            (ptr as usize + offset_of!(Task, rt_entity)) as *mut crate::sched::rt::SchedRtEntity,
-            crate::sched::rt::SchedRtEntity::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, dl_entity)) as *mut crate::sched::deadline::SchedDlEntity,
-            crate::sched::deadline::SchedDlEntity::new(),
-        );
+/// Consumer: the list written field by field to the uninitialized Task
+/// slot at `$dst`, through the audited edge
+/// [`crate::process::edges::write_field_at`] (the one `unsafe` store;
+/// this module stays `forbid(unsafe_code)`).
+macro_rules! task_write_fields_at {
+    ($dst:expr $(, $field:ident : $init:expr)* $(,)?) => {{
+        let dst: *mut Task = $dst;
+        $(
+            crate::process::edges::write_field_at(
+                dst,
+                core::mem::offset_of!(Task, $field),
+                $init,
+            );
+        )*
+    }};
+}
 
-        // Initialize idle task thread struct
-        // Idle task uses thread.sp for its kernel stack
+/// Type-checks [`task_from_fields`] over the field list: a missing or
+/// renamed field fails the build here instead of leaving a recycled
+/// slot's old bytes in place of the initializer (the sc130/R9-1/R68a
+/// class the hand-written `offset_of` ladder had).
+const TASK_FIELD_LIST_IS_COMPLETE: fn(Pid, SchedPolicy) -> Task =
+    |pid, policy| task_field_inits!(task_from_fields, core::ptr::null_mut::<Task>(), pid, policy);
+
+impl Task {
+    /// Initialize a fresh [`Task`] at `ptr`, field by field at its final
+    /// address (see [`task_field_inits`]).
+    ///
+    /// Contract (INV-PROC-PLACE-1): `ptr` is non-null, aligned to
+    /// `align_of::<Task>()`, and denotes `size_of::<Task>()` writable
+    /// bytes of a fresh, unaliased, uninitialized task slot.
+    pub(crate) fn init_at(ptr: *mut Task, pid: Pid, policy: SchedPolicy) {
+        task_field_inits!(task_write_fields_at, ptr, pid, policy);
+        #[cfg(feature = "debug-active")]
+        crate::process::edges::write_field_at(
+            ptr,
+            core::mem::offset_of!(Task, kr_ret_stack),
+            crate::trace::kprobe::RetStack::new(),
+        );
+    }
+
+    /// A fresh [`Task`] on the heap, for callers that need an owned task
+    /// (the unit tests).  Initialized in place inside the box through
+    /// [`crate::process::edges::boxed_task`] — no Task-sized temporary
+    /// on the caller's stack.
+    pub fn new_boxed(pid: Pid, policy: SchedPolicy) -> alloc::boxed::Box<Self> {
+        crate::process::edges::boxed_task(pid, policy)
+    }
+
+    /// Construct idle task at the given task slot.
+    ///
+    /// The Task is initialized at its final address by ONE framework edge
+    /// ([`crate::process::edges::place_task`], INV-PROC-PLACE-1) from the
+    /// compiler-checked field list ([`task_field_inits`]), then the idle
+    /// deltas are written through the placed reference.  This retires the
+    /// hand-maintained `offset_of` write ladder and its drift history
+    /// (sc130/R9-1/R68a: a field silently missing from the hand list
+    /// read the recycled page's previous life — the non-zeroing buddy
+    /// made every miss a live bug).
+    ///
+    /// Contract: `ptr` is a fresh, aligned, Task-sized, unaliased slot
+    /// (INV-PROC-PLACE-1).
+    pub fn new_idle_at(ptr: *mut Task) {
+        // In-place construction (the reference's dup_task_struct shape):
+        // initialize at the slot, then write the idle deltas through the
+        // placed reference — no Task-sized temporary on the caller's
+        // stack (see new_task_at).
+        crate::process::edges::place_task(ptr, 0, SchedPolicy::Idle);
+        let task = crate::process::edges::borrow_task_mut(ptr);
+        // Idle deltas from the generic field list: the self-ring thread
+        // group (single member), the all-CPUs mask, no pgid/sid, and the
+        // idle loop entry.
+        task.group_leader = ptr;
+        task.next_thread = ptr;
+        task.cpus_allowed = core::sync::atomic::AtomicU32::new(!0u32);
+        task.pgid = 0;
+        task.sid = 0;
         // Idle task entry point — runs schedule() loop with UART polling.
         // Note: intentionally uses schedule()-based idle (not raw WFI loop)
         // because WFI in QEMU TCG can starve the IO thread when stdin
         // is a blocking pipe, preventing timer interrupt delivery.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, thread)) as *mut crate::arch::thread::ThreadStruct,
-            {
-                let mut thread = crate::arch::thread::ThreadStruct::new();
-                // Idle task: first switch-in enters the idle loop
-                crate::process::thread_set_entry(
-                    &mut thread,
-                    crate::sched::cpu_idle_loop as u64,
-                    0, // set when the kernel stack is allocated
-                );
-                thread
-            },
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, kernel_stack)) as *mut Option<*mut u8>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, is_fork_child)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, fork_pt_regs)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, address_space)) as *mut Option<alloc::sync::Arc<AddressSpace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, mm_slot_lock)) as *mut Spinlock<()>,
-            Spinlock::new(()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, active_mm)) as *mut Option<*const AddressSpace>,
-            None,
-        );
-        // Teardown-race guard (mm/deferred_free.rs): procfs walkers borrow
-        // the TASK unpinned (find_task_by_pid); the reaper on another CPU
-        // can free it mid-read. free_task_slot poisons the page before
-        // dealloc, so a time-deferred free leaves late readers looking at
-        // poison values (checked by the is_plausible_task_ptr guard
-        // family) instead of heap-reuse garbage pointers (the walker #GP
-        // family).
-        crate::mm::deferred_free::register_deferred_size(core::mem::size_of::<Task>());
-        // The walker path's other unpinned Arc borrows — fdtable
-        // (generate_maps resolves file paths per VMA) and the shared
-        // signal struct (generate_status reads ign/cgt masks) — get the
-        // same 250ms hold: sizes are the ArcInner block (2 refcount
-        // words) + the struct. Registered from here (types are pub,
-        // constructors live in fs//signal — outside the mm lane).
-        crate::mm::deferred_free::register_deferred_size(
-            2 * core::mem::size_of::<usize>() + core::mem::size_of::<crate::fs::file::FdTable>(),
-        );
-        crate::mm::deferred_free::register_deferred_size(
-            2 * core::mem::size_of::<usize>() + core::mem::size_of::<crate::signal::SignalStruct>(),
-        );
-        // Note: thread field already initialized above with ra=cpu_idle_loop;
-        // do NOT reinitialize here or the entry point will be zeroed.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, fdtable)) as *mut Option<alloc::sync::Arc<FdTable>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, signal)) as *mut Option<alloc::sync::Arc<SignalStruct>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, pending)) as *mut SigPending,
-            SigPending::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, release_deferred))
-                as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigmask)) as *mut u64,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigmask_restore)) as *mut u64,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigmask_restore_valid)) as *mut bool,
-            false,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigstack)) as *mut crate::signal::SignalStack,
-            crate::signal::SignalStack::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigframe_addr)) as *mut u64,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigframe)) as *mut Option<crate::signal::SignalFrame>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, parent)) as *mut Option<*mut Task>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, exit_code)) as *mut i32,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, stop_signal)) as *mut i32,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, stop_reported)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, pgid)) as *mut u32,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sid)) as *mut u32,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, parent_children_head)) as *mut *mut ListHead,
-            ptr::null_mut(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, clear_child_tid)) as *mut *mut i32,
-            ptr::null_mut(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, robust_list_head)) as *mut *const u8,
-            ptr::null(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, robust_list_len)) as *mut usize,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, fs)) as *mut Option<alloc::sync::Arc<crate::fs::FsStruct>>,
-            Some(alloc::sync::Arc::new(crate::fs::FsStruct::new())),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, vfork_parent)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, brk)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, oom_score_adj)) as *mut core::sync::atomic::AtomicI32,
-            core::sync::atomic::AtomicI32::new(0),
-        );
-
-        // Initialize fields added after new_idle_at was first written.
-        // These have Drop implementations and must not be left as zeroed memory.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, exe_path)) as *mut alloc::boxed::Box<[u8]>,
-            alloc::boxed::Box::from(&b""[..]),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sem_undo)) as *mut Spinlock<alloc::vec::Vec<crate::ipc::util::SemUndoEntry>>,
-            Spinlock::new(alloc::vec::Vec::new()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, itimer_ids)) as *mut [core::sync::atomic::AtomicU64; 3],
-            [
-                core::sync::atomic::AtomicU64::new(0),
-                core::sync::atomic::AtomicU64::new(0),
-                core::sync::atomic::AtomicU64::new(0),
-            ],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, itimer_virt)) as *mut [AtomicU64; 2],
-            [AtomicU64::new(0), AtomicU64::new(0)],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, itimer_prof)) as *mut [AtomicU64; 2],
-            [AtomicU64::new(0), AtomicU64::new(0)],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, itimer_real)) as *mut [AtomicU64; 2],
-            [AtomicU64::new(0), AtomicU64::new(0)],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, posix_timers)) as *mut Spinlock<alloc::vec::Vec<PosixTimerState>>,
-            Spinlock::new(alloc::vec::Vec::new()),
-        );
-        // Rlimits + RLIMIT_CPU bookkeeping: Task pages come from the
-        // NON-ZEROING buddy allocator, so every field read by enforcement
-        // paths must be written here — a garbage Spinlock word in
-        // `rlimits` would wedge the first alloc_fd/mmap that touches it
-        // (same R9-1 engine that bit wait_chldexit).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, rlimits)) as *mut Spinlock<[(u64, u64); RLIM_NLIMITS]>,
-            Spinlock::new(default_rlimits()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cpu_time_last_sigxcpu)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        // CPU-time accounting (utime/stime/cutime/cstime ticks): the buddy
-        // allocator does not zero Task pages — explicit init required.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, utime_ticks)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, stime_ticks)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cutime_ticks)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cstime_ticks)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        // RUSAGE_CHILDREN maxrss pair (getrusage03): the same non-zeroing
-        // discipline — a recycled page's stale words surfaced as
-        // garbage-children readings.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cmaxrss_kb)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, exit_maxrss_kb)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        // Context-switch counters (Linux nvcsw/nivcsw): same non-zeroing
-        // discipline — /proc/[pid]/status reads them, so they must be
-        // initialized here or they carry allocator garbage.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, nvcsw)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, nivcsw)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        // Fault counters + the start time: the buddy allocator does not
-        // zero Task pages, so /proc/[pid]/stat would otherwise read
-        // allocator garbage for fields 10/12/22.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, min_flt)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, maj_flt)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        // Per-task schedstat counters (the /proc/[pid]/schedstat triple,
-        // T7): same non-zeroing discipline — the file reads them
-        // lock-free, so a cloned Task must start from zero like a
-        // fresh one (children do not inherit CPU time).
-        for f in [
-            offset_of!(Task, schedstat_runtime_ns),
-            offset_of!(Task, schedstat_wait_ns),
-            offset_of!(Task, schedstat_timeslices),
-            offset_of!(Task, schedstat_wait_start),
-            offset_of!(Task, schedstat_exec_start),
-            offset_of!(Task, pick_ring_seq),
-            offset_of!(Task, pick_visit_n),
-            offset_of!(Task, pick_first_refuse_jif),
-            offset_of!(Task, pick_n),
-            offset_of!(Task, pick_last_jif),
-            offset_of!(Task, wake_n),
-            offset_of!(Task, wake_last_jif),
-            offset_of!(Task, wait_open_ns),
-            offset_of!(Task, wait_last_ns),
-            offset_of!(Task, wait_sum_ns),
-            offset_of!(Task, wait_max_ns),
-        ] {
-            ptr::write((ptr as usize + f) as *mut AtomicU64, AtomicU64::new(0));
-        }
-        // 63rd: the pick-history ring and the per-why refusal counters
-        // are arrays — zero them element-wise on task-page reuse (a
-        // recycled Task must not inherit the previous occupant's
-        // strand evidence).
-        for f in [
-            offset_of!(Task, pick_ring),
-            offset_of!(Task, pick_refuse_why),
-        ] {
-            let base = (ptr as usize + f) as *mut AtomicU64;
-            let cnt = if f == offset_of!(Task, pick_ring) { 16 } else { 5 };
-            for i in 0..cnt {
-                ptr::write(base.add(i), AtomicU64::new(0));
-            }
-        }
-        // The task's start time (Linux's starttime, field 22 of
-        // /proc/[pid]/stat): the jiffies at which the task was built.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, start_jiffies)) as *mut AtomicU64,
-            AtomicU64::new(crate::drivers::timer::get_jiffies()),
-        );
-        // Ptrace + coredump state (P1 wave 3): same R9-1 discipline — the
-        // buddy allocator does not zero Task pages, so every new field
-        // read by the signal/exit paths must be explicitly initialized
-        // (a garbage Spinlock in ptrace_siginfo would wedge GETSIGINFO).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, tracer_pid)) as *mut AtomicU32,
-            AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ptrace_options)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ptrace_sigdeliver)) as *mut AtomicU32,
-            AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ptrace_siginfo)) as *mut Spinlock<Option<crate::signal::SigInfo>>,
-            Spinlock::new(None),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ss_addr)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ss_active)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ss_saved_insn)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, core_dumped)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-
-        // cgroup v2 (U1b): NULL = implicit root. The buddy allocator does
-        // not zero Task pages — a garbage pointer here would be
-        // dereferenced by every cgroup enforcement point.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cgroup_ptr)) as *mut *mut crate::sched::cgroup::CgroupNode,
-            ptr::null_mut(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cgroup_mem_charged)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-
-        // Namespaces + seccomp (U1c): None/0 defaults. The buddy allocator
-        // does not zero Task pages — garbage Option<Arc> words would be
-        // Arc-cloned by ns accessors and a garbage filter lock would
-        // deadlock the syscall-entry gate (R9-1 class).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_mount)) as *mut Option<alloc::sync::Arc<crate::process::ns::MountNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_uts)) as *mut Option<alloc::sync::Arc<crate::process::ns::UtsNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_ipc)) as *mut Option<alloc::sync::Arc<crate::process::ns::IpcNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_pid)) as *mut Option<alloc::sync::Arc<crate::process::ns::PidNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_pid_for_children)) as *mut Option<alloc::sync::Arc<crate::process::ns::PidNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_net)) as *mut Option<alloc::sync::Arc<crate::process::ns::NetNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_user)) as *mut Option<alloc::sync::Arc<crate::process::ns::UserNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, seccomp_mode)) as *mut AtomicU32,
-            AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, seccomp_filter)) as *mut Spinlock<Option<alloc::vec::Vec<SockFilter>>>,
-            Spinlock::new(None),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, no_new_privs)) as *mut AtomicBool,
-            AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_local_pid)) as *mut u32,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_upids))
-                as *mut alloc::vec::Vec<(
-                    alloc::sync::Arc<crate::process::ns::PidNamespace>,
-                    u32,
-                )>,
-            alloc::vec::Vec::new(),
-        );
-
-        // Initialize children and sibling lists
-        let children_ptr = (ptr as usize + offset_of!(Task, children)) as *mut ListHead;
-        (*children_ptr).init();
-        let sibling_ptr = (ptr as usize + offset_of!(Task, sibling)) as *mut ListHead;
-        (*sibling_ptr).init();
-        let next_ptr = (ptr as usize + offset_of!(Task, pid_hash_next)) as *mut *mut Task;
-        (*next_ptr) = ptr::null_mut();
+        crate::process::thread_set_entry(
+            &mut task.thread,
+            crate::sched::cpu_idle_loop as u64,
+            0, // set when the kernel stack is allocated
+        );
+        Self::register_slot_deferred_sizes();
+        // INV-PROC-PLACE-2: the self-referential list heads are
+        // anchored inside place_task (the single placement choke point)
+        // — nothing constructor-side needed here.
     }
 
-    /// Construct normal task at specified memory location
+    /// Slot-size registrations shared by both constructors.
     ///
-    /// This function avoids creating large objects on stack, directly constructs Task at given address
-    ///
-    /// # Safety
-    ///
-    /// ptr must be aligned and point to a large enough memory block
-    // SAFETY: Caller must provide a valid, aligned pointer to memory large enough for Task.
-    /// Returns false when the kernel-stack allocation fails (R10-9) —
-    /// the task must then be discarded by the caller.
-    pub unsafe fn new_task_at(ptr: *mut Task, pid: Pid, policy: SchedPolicy) -> bool {
-        use crate::console::putchar;
-        use core::ptr;
-        use core::mem::offset_of;
-
-        let static_prio = 120; // DEFAULT_PRIO
-        let normal_prio = static_prio;
-        let prio = normal_prio;
-
-        // sc130 (Session P): the sc125/128 latch fields MUST also be
-        // initialized on the clone path (new_task_at) — the struct-init
-        // in Task::new covers only the first construction; a cloned
-        // thread's Task was reading uninitialized memory (first
-        // thread-exit forensics printed garbage nrs).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, last_fails)) as *mut [AtomicU32; 8],
-            [const { AtomicU32::new(0) }; 8],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, last_fails_cur))
-                as *mut core::sync::atomic::AtomicUsize,
-            core::sync::atomic::AtomicUsize::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, last_fails_a0)) as *mut [AtomicU64; 8],
-            [const { AtomicU64::new(0) }; 8],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, last_fails_a1)) as *mut [AtomicU64; 8],
-            [const { AtomicU64::new(0) }; 8],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, last_calls)) as *mut [AtomicU32; LAST_CALLS_LEN],
-            [const { AtomicU32::new(0) }; LAST_CALLS_LEN],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, last_calls_cur))
-                as *mut core::sync::atomic::AtomicUsize,
-            core::sync::atomic::AtomicUsize::new(0),
-        );
-        // sc138 (Session Q): init ring likewise needs the clone-path init
-        // (see the sc130 fix above for why new_task_at must cover these).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, init_calls))
-                as *mut [AtomicU32; INIT_CALLS_LEN],
-            [const { AtomicU32::new(0) }; INIT_CALLS_LEN],
-        );
-        // Futex residency flag (perf-mm lane, sc130-pattern twin): without
-        // this init, a fork-allocated Task read the recycled heap page's
-        // stale bit — every exit then took futex_cleanup's full 512-bucket
-        // scan (measured: all 64/64 exits of a fork+exec loop flagged,
-        // diag4/diag5 counters; the -at-construction init in Task::new
-        // covers only first construction).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, futex_wait_enqueued))
-                as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, init_a0)) as *mut [AtomicU64; INIT_CALLS_LEN],
-            [const { AtomicU64::new(0) }; INIT_CALLS_LEN],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, init_calls_cur))
-                as *mut core::sync::atomic::AtomicUsize,
-            core::sync::atomic::AtomicUsize::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, birth_calls))
-                as *mut [AtomicU32; BIRTH_CALLS_LEN],
-            [const { AtomicU32::new(0) }; BIRTH_CALLS_LEN],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, birth_a0))
-                as *mut [AtomicU64; BIRTH_CALLS_LEN],
-            [const { AtomicU64::new(0) }; BIRTH_CALLS_LEN],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, birth_done))
-                as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        // 50th (crash-storm hunt): mm-op ring + first-exec latch — same
-        // clone-path init requirement as the sc130/sc138 fields above
-        // (recycled task memory otherwise decodes as garbage events at
-        // USEGV time — seen live in ohc1).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, mm_ops)) as *mut [AtomicU64; 32],
-            [const { AtomicU64::new(0) }; 32],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, mm_ops_cur))
-                as *mut core::sync::atomic::AtomicUsize,
-            core::sync::atomic::AtomicUsize::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, did_exec))
-                as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        // freed-task lane (2026-11-15, fork audit): three more Task::new-
-        // literal fields were missing from this clone-path list, so a
-        // fork-allocated Task read the recycled page's previous life:
-        //   - execed: has_execed() gates setpgid's post-exec EACCES
-        //     (syscall/process.rs) — residue `true` made a fresh child
-        //     that never exec'd already unmovable between groups
-        //     (LTP setpgid03 shape).
-        //   - last_syscall_nr/a0/a1: the hung-task / forensic latches
-        //     printed the previous tenant's syscall (the sc130 garbage-nr
-        //     family, third recurrence).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, execed))
-                as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, last_syscall_nr)) as *mut AtomicU32,
-            AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, last_syscall_a0)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, last_syscall_a1)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-
-        // Initialize thread_info style fields (must be at beginning)
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_flags)) as *mut AtomicU32,
-            AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_preempt_count)) as *mut core::sync::atomic::AtomicI32,
-            core::sync::atomic::AtomicI32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_kernel_sp)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_user_sp)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_cpu)) as *mut core::sync::atomic::AtomicI32,
-            core::sync::atomic::AtomicI32::new(-1),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cpus_allowed)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(Self::default_cpus_allowed()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_on_cpu)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, running_on_cpu)) as *mut core::sync::atomic::AtomicI32,
-            core::sync::atomic::AtomicI32::new(-1),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_pick_state)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(PICK_PICKED),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, terminal_switch_done)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, journal_handle)) as *mut core::cell::Cell<*mut crate::fs::jbd2::Handle>,
-            core::cell::Cell::new(core::ptr::null_mut()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, task_refcnt)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(1),
-        );
-        // R68a: hung_task_since was missing from this list — Task pages
-        // come from the non-zeroing buddy, so a fresh task could inherit
-        // a stale timestamp (or string residue) from the page's previous
-        // life. khungtaskd then computes a bogus elapsed on the first
-        // D-state sighting and prints a false "blocked for more than N
-        // seconds" report; the x86-scribble4 header canary also tripped
-        // on the residue (observed: freed IPI-selftest string bytes
-        // "e ticks" surviving inside live ksoftirqd/0).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, hung_task_since)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        // R127 wake-drop hunt: same recycled-page class — a fresh task
-        // must not inherit the previous incarnation's wq_regs count.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, wq_regs)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(0),
-        );
-        // ticktrap shadow (same R68a recycled-page class): a fresh task
-        // must not inherit a stale timed-sleep shadow.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, timed_sleep_deadline)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, timed_sleep_kind)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, timed_sleep_timer_id)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, timed_sleep_armed_j)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, timed_sleep_dur_ms)) as *mut core::sync::atomic::AtomicU32,
-            core::sync::atomic::AtomicU32::new(0),
-        );
-        // stress-port r1 (SP-1 follow-up, same R68a class): the four
-        // per-field preempt-count liveness stamps were also missing —
-        // a recycled Task page carried the PREVIOUS task's stamps, so a
-        // fork child holding a live guard at its first tick presented a
-        // minutes-old stamp and stale_200 adjudged it instantly stale:
-        // 4,114 false heals on fresh children in 100 s of fork churn
-        // (rs --fork 8), each heal stripping live guard bits mid-section
-        // (underflowed drops at spinlock.rs/rwlock.rs). Zeroed here, the
-        // arm-on-first-observation tick logic in sched.rs owns the rest.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_pc_zero_jif)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_pc_sirq_present_run)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_pc_hirq_present_run)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_pc_pirq_present_run)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        // R9-1 (NEW2 engine #3): these fields were NEVER initialized here —
-        // Task pages come from the non-zeroing buddy allocator, so every
-        // fork inherited the previous occupant's bytes. The fatal one is
-        // wait_chldexit (a Spinlock<Vec<..>>): garbage {ptr,len,cap} made
-        // do_wait's first prepare_to_wait do a WILD 16-byte write through
-        // a stale pointer (the zeroed/broken children-list nodes), and a
-        // garbage nonzero lock word spins forever (DEADLOCK faces).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, wait_chldexit)) as *mut crate::process::wait::WaitQueueHead,
-            crate::process::wait::WaitQueueHead::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_a0)) as *mut u64, 0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_a1)) as *mut u64, 0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ti_a2)) as *mut u64, 0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, pdeath_signal)) as *mut i32, 0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, dumpable)) as *mut u32, 1,
-        );
-        {
-            let comm_ptr = (ptr as usize + offset_of!(Task, comm)) as *mut u8;
-            for i in 0..16 {
-                core::ptr::write(comm_ptr.add(i), 0);
-            }
-        }
-
-        // Write each field
-        // R52: TASK_NEW, not RUNNING — the task is hash-visible from
-        // pid_hash_insert until enqueue_task, and must be unwakeable in
-        // that window (see TaskState::TASK_NEW). enqueue_task_locked
-        // flips it to RUNNING atomically with the class insert.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, state)) as *mut AtomicU32,
-            AtomicU32::new(TaskState::TASK_NEW),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, pid)) as *mut Pid,
-            pid,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, tgid)) as *mut Pid,
-            pid,
-        );
-        // Thread group: single-member ring pointing at itself until a
-        // CLONE_THREAD child joins via thread_group_join().
-        ptr::write(
-            (ptr as usize + offset_of!(Task, group_leader)) as *mut *mut Task,
-            ptr,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, next_thread)) as *mut *mut Task,
-            ptr,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, nr_threads)) as *mut AtomicU32,
-            AtomicU32::new(1),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, dead_threads)) as *mut Spinlock<alloc::vec::Vec<*mut Task>>,
-            Spinlock::new(alloc::vec::Vec::new()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cred)) as *mut Cred,
-            Cred::new_init(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, policy)) as *mut SchedPolicy,
-            policy,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, prio)) as *mut i32,
-            prio,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, static_prio)) as *mut i32,
-            static_prio,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, normal_prio)) as *mut i32,
-            normal_prio,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, time_slice)) as *mut u32,
-            HZ,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sched_entity)) as *mut crate::sched::fair::SchedEntity,
-            crate::sched::fair::SchedEntity::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, rt_priority)) as *mut u32,
-            0,
-        );
-        let rt_run_list_ptr = (ptr as usize + offset_of!(Task, rt_run_list)) as *mut ListHead;
-        (*rt_run_list_ptr).init();
-        ptr::write(
-            (ptr as usize + offset_of!(Task, rt_entity)) as *mut crate::sched::rt::SchedRtEntity,
-            crate::sched::rt::SchedRtEntity::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, dl_entity)) as *mut crate::sched::deadline::SchedDlEntity,
-            crate::sched::deadline::SchedDlEntity::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, kernel_stack)) as *mut Option<*mut u8>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, is_fork_child)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, fork_pt_regs)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, address_space)) as *mut Option<alloc::sync::Arc<AddressSpace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, mm_slot_lock)) as *mut Spinlock<()>,
-            Spinlock::new(()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, active_mm)) as *mut Option<*const AddressSpace>,
-            None,
-        );
-        // Teardown-race guard (mm/deferred_free.rs): procfs walkers borrow
-        // the TASK unpinned (find_task_by_pid); the reaper on another CPU
-        // can free it mid-read. free_task_slot poisons the page before
-        // dealloc, so a time-deferred free leaves late readers looking at
-        // poison values (checked by the is_plausible_task_ptr guard
-        // family) instead of heap-reuse garbage pointers (the walker #GP
-        // family).
+    /// Teardown-race guard (mm/deferred_free.rs): procfs walkers borrow
+    /// the TASK unpinned (find_task_by_pid); the reaper on another CPU
+    /// can free it mid-read. free_task_slot poisons the page before
+    /// dealloc, so a time-deferred free leaves late readers looking at
+    /// poison values (checked by the is_plausible_task_ptr guard
+    /// family) instead of heap-reuse garbage pointers (the walker #GP
+    /// family). The walker path's other unpinned Arc borrows — fdtable
+    /// (generate_maps resolves file paths per VMA) and the shared
+    /// signal struct (generate_status reads ign/cgt masks) — get the
+    /// same 250ms hold: sizes are the ArcInner block (2 refcount
+    /// words) + the struct.
+    fn register_slot_deferred_sizes() {
         crate::mm::deferred_free::register_deferred_size(core::mem::size_of::<Task>());
-        // The walker path's other unpinned Arc borrows — fdtable
-        // (generate_maps resolves file paths per VMA) and the shared
-        // signal struct (generate_status reads ign/cgt masks) — get the
-        // same 250ms hold: sizes are the ArcInner block (2 refcount
-        // words) + the struct. Registered from here (types are pub,
-        // constructors live in fs//signal — outside the mm lane).
         crate::mm::deferred_free::register_deferred_size(
             2 * core::mem::size_of::<usize>() + core::mem::size_of::<crate::fs::file::FdTable>(),
         );
         crate::mm::deferred_free::register_deferred_size(
             2 * core::mem::size_of::<usize>() + core::mem::size_of::<crate::signal::SignalStruct>(),
         );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, thread)) as *mut crate::arch::thread::ThreadStruct,
-            crate::arch::thread::ThreadStruct::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, fdtable)) as *mut Option<alloc::sync::Arc<FdTable>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, signal)) as *mut Option<alloc::sync::Arc<SignalStruct>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, pending)) as *mut SigPending,
-            SigPending::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, release_deferred))
-                as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigmask)) as *mut u64,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigmask_restore)) as *mut u64,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigmask_restore_valid)) as *mut bool,
-            false,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigstack)) as *mut crate::signal::SignalStack,
-            crate::signal::SignalStack::new(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigframe_addr)) as *mut u64,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sigframe)) as *mut Option<crate::signal::SignalFrame>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, parent)) as *mut Option<*mut Task>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, exit_code)) as *mut i32,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, stop_signal)) as *mut i32,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, stop_reported)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, pgid)) as *mut u32,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sid)) as *mut u32,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, parent_children_head)) as *mut *mut ListHead,
-            ptr::null_mut(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, clear_child_tid)) as *mut *mut i32,
-            ptr::null_mut(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, robust_list_head)) as *mut *const u8,
-            ptr::null(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, robust_list_len)) as *mut usize,
-            0,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, vfork_parent)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, brk)) as *mut core::sync::atomic::AtomicU64,
-            core::sync::atomic::AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, oom_score_adj)) as *mut core::sync::atomic::AtomicI32,
-            core::sync::atomic::AtomicI32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, fs)) as *mut Option<alloc::sync::Arc<crate::fs::FsStruct>>,
-            Some(alloc::sync::Arc::new(crate::fs::FsStruct::new())),
-        );
+    }
 
-        // Initialize exe_path and sem_undo
-        ptr::write(
-            (ptr as usize + offset_of!(Task, exe_path)) as *mut alloc::boxed::Box<[u8]>,
-            Box::from(&b""[..]),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, sem_undo)) as *mut Spinlock<alloc::vec::Vec<crate::ipc::util::SemUndoEntry>>,
-            Spinlock::new(alloc::vec::Vec::new()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, itimer_ids)) as *mut [core::sync::atomic::AtomicU64; 3],
-            [
-                core::sync::atomic::AtomicU64::new(0),
-                core::sync::atomic::AtomicU64::new(0),
-                core::sync::atomic::AtomicU64::new(0),
-            ],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, itimer_virt)) as *mut [AtomicU64; 2],
-            [AtomicU64::new(0), AtomicU64::new(0)],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, itimer_prof)) as *mut [AtomicU64; 2],
-            [AtomicU64::new(0), AtomicU64::new(0)],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, itimer_real)) as *mut [AtomicU64; 2],
-            [AtomicU64::new(0), AtomicU64::new(0)],
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, posix_timers)) as *mut Spinlock<alloc::vec::Vec<PosixTimerState>>,
-            Spinlock::new(alloc::vec::Vec::new()),
-        );
-        // Rlimits + RLIMIT_CPU bookkeeping: see new_idle_at — the buddy
-        // allocator does not zero Task pages, so enforcement-read fields
-        // must be explicitly initialized (init PID 1 and every fork child
-        // flow through here before the fork-side rlimits copy).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, rlimits)) as *mut Spinlock<[(u64, u64); RLIM_NLIMITS]>,
-            Spinlock::new(default_rlimits()),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cpu_time_last_sigxcpu)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        // CPU-time accounting: non-zeroing buddy allocator — must be
-        // explicitly initialized (utime/stime/cutime/cstime ticks).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, utime_ticks)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, stime_ticks)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cutime_ticks)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cstime_ticks)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        // RUSAGE_CHILDREN maxrss pair (getrusage03): recycled-page garbage
-        // surfaced as child.children readings (cmaxrss was missing here).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cmaxrss_kb)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, exit_maxrss_kb)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        // Context-switch counters (Linux nvcsw/nivcsw): same non-zeroing
-        // discipline — /proc/[pid]/status reads them, so they must be
-        // initialized here or they carry allocator garbage.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, nvcsw)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, nivcsw)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        // Fault counters + the start time: the buddy allocator does not
-        // zero Task pages, so /proc/[pid]/stat would otherwise read
-        // allocator garbage for fields 10/12/22.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, min_flt)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, maj_flt)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        // Per-task schedstat counters (the /proc/[pid]/schedstat triple,
-        // T7): same non-zeroing discipline — the file reads them
-        // lock-free, so a cloned Task must start from zero like a
-        // fresh one (children do not inherit CPU time).
-        for f in [
-            offset_of!(Task, schedstat_runtime_ns),
-            offset_of!(Task, schedstat_wait_ns),
-            offset_of!(Task, schedstat_timeslices),
-            offset_of!(Task, schedstat_wait_start),
-            offset_of!(Task, schedstat_exec_start),
-            offset_of!(Task, pick_ring_seq),
-            offset_of!(Task, pick_visit_n),
-            offset_of!(Task, pick_first_refuse_jif),
-            offset_of!(Task, pick_n),
-            offset_of!(Task, pick_last_jif),
-            offset_of!(Task, wake_n),
-            offset_of!(Task, wake_last_jif),
-            offset_of!(Task, wait_open_ns),
-            offset_of!(Task, wait_last_ns),
-            offset_of!(Task, wait_sum_ns),
-            offset_of!(Task, wait_max_ns),
-        ] {
-            ptr::write((ptr as usize + f) as *mut AtomicU64, AtomicU64::new(0));
-        }
-        // 63rd: the pick-history ring and the per-why refusal counters
-        // are arrays — zero them element-wise on task-page reuse (a
-        // recycled Task must not inherit the previous occupant's
-        // strand evidence).
-        for f in [
-            offset_of!(Task, pick_ring),
-            offset_of!(Task, pick_refuse_why),
-        ] {
-            let base = (ptr as usize + f) as *mut AtomicU64;
-            let cnt = if f == offset_of!(Task, pick_ring) { 16 } else { 5 };
-            for i in 0..cnt {
-                ptr::write(base.add(i), AtomicU64::new(0));
-            }
-        }
-        // The task's start time (Linux's starttime, field 22 of
-        // /proc/[pid]/stat): the jiffies at which the task was built.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, start_jiffies)) as *mut AtomicU64,
-            AtomicU64::new(crate::drivers::timer::get_jiffies()),
-        );
-        // Ptrace + coredump state (P1 wave 3): see new_idle_at — non-zeroing
-        // buddy allocator, init every enforcement-read field.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, tracer_pid)) as *mut AtomicU32,
-            AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ptrace_options)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ptrace_sigdeliver)) as *mut AtomicU32,
-            AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ptrace_siginfo)) as *mut Spinlock<Option<crate::signal::SigInfo>>,
-            Spinlock::new(None),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ss_addr)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ss_active)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ss_saved_insn)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, core_dumped)) as *mut core::sync::atomic::AtomicBool,
-            core::sync::atomic::AtomicBool::new(false),
-        );
-
-        // cgroup v2 (U1b): NULL = implicit root. The buddy allocator does
-        // not zero Task pages — a garbage pointer here would be
-        // dereferenced by every cgroup enforcement point.
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cgroup_ptr)) as *mut *mut crate::sched::cgroup::CgroupNode,
-            ptr::null_mut(),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, cgroup_mem_charged)) as *mut AtomicU64,
-            AtomicU64::new(0),
-        );
-
-        // Namespaces + seccomp (U1c): None/0 defaults. The buddy allocator
-        // does not zero Task pages — garbage Option<Arc> words would be
-        // Arc-cloned by ns accessors and a garbage filter lock would
-        // deadlock the syscall-entry gate (R9-1 class).
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_mount)) as *mut Option<alloc::sync::Arc<crate::process::ns::MountNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_uts)) as *mut Option<alloc::sync::Arc<crate::process::ns::UtsNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_ipc)) as *mut Option<alloc::sync::Arc<crate::process::ns::IpcNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_pid)) as *mut Option<alloc::sync::Arc<crate::process::ns::PidNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_pid_for_children)) as *mut Option<alloc::sync::Arc<crate::process::ns::PidNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_net)) as *mut Option<alloc::sync::Arc<crate::process::ns::NetNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_user)) as *mut Option<alloc::sync::Arc<crate::process::ns::UserNamespace>>,
-            None,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, seccomp_mode)) as *mut AtomicU32,
-            AtomicU32::new(0),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, seccomp_filter)) as *mut Spinlock<Option<alloc::vec::Vec<SockFilter>>>,
-            Spinlock::new(None),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, no_new_privs)) as *mut AtomicBool,
-            AtomicBool::new(false),
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_local_pid)) as *mut u32,
-            pid,
-        );
-        ptr::write(
-            (ptr as usize + offset_of!(Task, ns_upids))
-                as *mut alloc::vec::Vec<(
-                    alloc::sync::Arc<crate::process::ns::PidNamespace>,
-                    u32,
-                )>,
-            alloc::vec::Vec::new(),
-        );
-
-        // Initialize children and sibling lists
-        let children_ptr = (ptr as usize + offset_of!(Task, children)) as *mut ListHead;
-        (*children_ptr).init();
-        let sibling_ptr = (ptr as usize + offset_of!(Task, sibling)) as *mut ListHead;
-        (*sibling_ptr).init();
-        let next_ptr = (ptr as usize + offset_of!(Task, pid_hash_next)) as *mut *mut Task;
-        (*next_ptr) = ptr::null_mut();
+    /// Construct a normal task at the given task slot.
+    ///
+    /// Same in-place doctrine as [`Task::new_idle_at`]: the Task is
+    /// initialized at the slot through the single audited edge
+    /// (INV-PROC-PLACE-1); the 293 raw-pointer field writes this body
+    /// used to carry are gone.
+    ///
+    /// Returns false when the kernel-stack allocation fails (R10-9) —
+    /// the task must then be discarded by the caller. The failure
+    /// return sits AFTER the whole Task is placed (every field
+    /// initialized), keeping free_task_slot's drop_in_place sound (the
+    /// sched.rs contract).
+    pub fn new_task_at(ptr: *mut Task, pid: Pid, policy: SchedPolicy) -> bool {
+        // Initialize the Task AT the slot and write the clone-path deltas
+        // through the placed reference — the reference initializes
+        // task_struct at its final address (dup_task_struct: alloc, then
+        // arch_dup_task_struct(tsk, orig), then field writes through
+        // tsk). No constructor may return a Task by value: Task is
+        // 14,848 bytes, and the by-value temporary on the caller's stack
+        // overflowed a 16 KiB kernel stack (alloc_task_slot, 0x3a40-byte
+        // frame, the first clone of the OH boot, 2026-12-05).
+        crate::process::edges::place_task(ptr, pid, policy);
+        let t = crate::process::edges::borrow_task_mut(ptr);
+        // Clone-path deltas from the generic field list:
+        // - R52: TASK_NEW, not RUNNING — the task is hash-visible from
+        //   pid_hash_insert until enqueue_task, and must be unwakeable in
+        //   that window (see TaskState::TASK_NEW). enqueue_task_locked
+        //   flips it to RUNNING atomically with the class insert.
+        // - Thread group: single-member ring pointing at itself until a
+        //   CLONE_THREAD child joins via thread_group_join().
+        // - pgid/sid stay 0: init.rs sets pid 1's (LTP getpgid01), and
+        //   fork copies the parent's before the child runs.
+        // - The constructor time slice (100 ticks), as before.
+        t.state = AtomicU32::new(TaskState::TASK_NEW);
+        t.group_leader = ptr;
+        t.next_thread = ptr;
+        t.pgid = 0;
+        t.sid = 0;
+        t.time_slice = HZ;
+        Self::register_slot_deferred_sizes();
+        // INV-PROC-PLACE-2 (the beeb17524 lesson, enforced at the edge):
+        // a constructor's ListHead::init() self-points children/sibling/
+        // rt_run_list at the CONSTRUCTOR TEMPORARY's stack address, and
+        // copying the value to the slot kills that temporary — the old
+        // offset_of ladder initialized these heads IN PLACE at the final
+        // address; the Round-B rewrite silently lost it and every later
+        // list op dereferenced stale stack memory (the fio null-walk /
+        // user-range-node corruption family). The re-anchor lives INSIDE
+        // place_task (the single placement choke point), so no
+        // constructor route can forget it. group_leader/next_thread
+        // above write the FINAL slot address explicitly, which is its
+        // own correct anchor.
 
         // Allocate kernel stack
-        let task_ref = &mut *ptr;
-        if task_ref.alloc_kernel_stack().is_none() {
+        if t.alloc_kernel_stack().is_none() {
             // R10-9: do NOT continue — the task would context-switch to
             // sp=0 and kernel_stack_bottom stays uninitialized. Propagate
             // the failure so alloc_task_slot unwinds.
+            use crate::console::putchar;
             const MSG_ERR: &[u8] = b"Task::new_task_at: failed to allocate kernel stack\n";
             for &b in MSG_ERR {
                 putchar(b);
             }
             return false;
         }
-        // Scribble hunter (rux:scribble (retired dfx=scribble)): track this Task's scheduling
-        // fields from birth. No-op unless the runtime switch is on.
-        #[cfg(feature = "x86_64")]
-        crate::dfx::scribble::register(ptr);
-        return true;
+        true
     }
 
     /// Get process state
@@ -3485,6 +2236,20 @@ impl Task {
     #[inline]
     pub fn set_state(&self, state: TaskState) {
         self.state.store(state.bits(), Ordering::Release);
+    }
+
+    /// Sleeper-side state transition — the reference's `set_current_state()`
+    /// (`smp_store_mb(current->__state, state)`): the store is followed by
+    /// a full barrier so the condition re-check every wait site performs
+    /// after setting its state cannot run (compiler reordering, or a
+    /// weakly ordered CPU) before the new state is visible to wakers. A
+    /// plain Release store only orders PRIOR accesses before the store;
+    /// the waker's side is the plain `set_state` (the reference's
+    /// `WRITE_ONCE(p->__state, TASK_RUNNING)` under pi_lock).
+    #[inline]
+    pub fn set_state_mb(&self, state: TaskState) {
+        self.state.store(state.bits(), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
     }
 
     /// Check if process is in specified state
@@ -3531,9 +2296,9 @@ impl Task {
         if let Some(current) = crate::sched::current() {
             // SAFETY: current() returns the currently running task's pointer, which is
             // guaranteed valid for the calling task.
-            unsafe {
-                (*current).set_state(state);
-            }
+
+                current.set_state(state);
+
         }
 
         // Trigger scheduling, select other process to run
@@ -3600,15 +2365,17 @@ impl Task {
             return false;
         }
         let slot = task as *const u8;
-        // SAFETY: reads at compile-time Task offsets; the range screen
-        // above already proved the address is inside the kernel linear
-        // map, so the loads cannot take a user-range page fault.
-        let state = unsafe {
-            core::ptr::read_volatile(slot.add(task_offsets::TASK_STATE) as *const u32)
-        };
-        let pid = unsafe {
-            core::ptr::read_volatile(slot.add(task_offsets::TASK_PID) as *const u32)
-        };
+        // Reads at compile-time Task offsets; the range screen above
+        // already proved the address is inside the kernel linear map, so
+        // the loads cannot take a user-range page fault.
+        let state = crate::process::edges::read_volatile_u32(
+            crate::process::edges::slot_ptr(slot as *mut u8, task_offsets::TASK_STATE)
+                as *const u32,
+        );
+        let pid = crate::process::edges::read_volatile_u32(
+            crate::process::edges::slot_ptr(slot as *mut u8, task_offsets::TASK_PID)
+                as *const u32,
+        );
         state != crate::sched::sched::TASK_POISON && pid != crate::sched::sched::TASK_POISON
     }
 
@@ -3651,15 +2418,14 @@ impl Task {
         sync: bool,
     ) -> bool {
         if task.is_null() {
-            // WAKE-REFUSE-PT1 (runq-strand hunt) — RETIRED (probe-retire):
-            // behind rux:schedtrace (retired dfx=schedtrace) like the rest of the refusal-point
-            // family; also fixes a latent null-deref in the print itself.
-            if crate::trace::EVENT_SCHEDTRACE.armed() {
-                static RF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                let rn = RF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if rn < 12 { crate::pr_warn!("WAKE-REFUSE-PT1 tid=0"); }
-            }
-            return false;
+            // NO-HEAL (2026-12-04): the old code silently dropped a null
+            // wake target — the caller's bug (every wake contract passes
+            // a live Task pointer; the wait-queue wakers screen null
+            // themselves) surfaced as a lost wakeup. Panic and fix the
+            // caller.
+            panic!(
+                "WAKE-NULL-TARGET: Task::wake_up called with a null task pointer (caller bug — a wake was aimed at nothing)"
+            );
         }
 
         // WP2 (wild-pointer guard): a wake entered here with task ==
@@ -3683,27 +2449,18 @@ impl Task {
         #[cfg(feature = "riscv64")]
         const WAKE_PTR_FLOOR: usize = 0xFFFF_FFC0_0000_0000;
         if (task as usize) < WAKE_PTR_FLOOR {
-            use crate::console::putchar;
-            const MSG: &[u8] = b"WAKE-WILD-PTR dropped ptr=0x";
-            for &b in MSG { unsafe { putchar(b); } }
-            let mut v = task as usize;
-            for _ in 0..16 {
-                let n = (v >> 60) as u8;
-                unsafe {
-                    putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-                }
-                v <<= 4;
-            }
-            unsafe { putchar(b'\n'); }
-            // WAKE-REFUSE-PT2 — RETIRED (probe-retire): rux:schedtrace (retired dfx=schedtrace)
-            // gates the refusal-point family; the wild-pointer DROP itself
-            // stays unconditional (crash-class guard above).
-            if crate::trace::EVENT_SCHEDTRACE.armed() {
-                static RF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                let rn = RF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if rn < 12 { crate::pr_warn!("WAKE-REFUSE-PT2 tid=0x{:x}", task as usize); }
-            }
-            return false;
+            // NO-HEAL (2026-12-04): the floor stays as the DETECTOR —
+            // dereferencing a wild pointer would fault with a worse
+            // stack — but the silent DROP is gone. Every wake caller's
+            // contract passes a live Task's address; a pointer below the
+            // arch floor is an integer sentinel or a freed-slot misread,
+            // i.e. a caller-side protocol violation. The old drop hid it
+            // behind one lost wakeup (the strand the census kept
+            // catching). Panic with the address.
+            panic!(
+                "WAKE-WILD-PTR: wake target 0x{:x} is below the arch pointer floor (caller passed a non-Task pointer)",
+                task as usize,
+            );
         }
 
         // R15-6 (S-R resurrection guard): refuse to touch a FREED Task.
@@ -3715,60 +2472,30 @@ impl Task {
         // linear-map illegal-instruction signature). See also the guard in
         // enqueue_task_locked.
         {
-            let pid = unsafe { (*task).pid() };
+            let pid = crate::process::edges::borrow_task(task).pid();
             if pid == crate::sched::sched::TASK_POISON {
-                use crate::console::putchar;
-                const MSG: &[u8] = b"WAKE-POISONED-TASK dropped\n";
-                for &b in MSG { unsafe { putchar(b); } }
-                // WAKE-REFUSE-PT3 — RETIRED (probe-retire): rux:schedtrace (retired dfx=schedtrace)
-                // gates the refusal-point family; the poison DROP stays.
-                if crate::trace::EVENT_SCHEDTRACE.armed() {
-                    static RF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                    let rn = RF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if rn < 12 { crate::pr_warn!("WAKE-REFUSE-PT3 tid={} (poison)", pid); }
-                }
-                return false;
+                // NO-HEAL (2026-12-04): the poison read stays as the
+                // DETECTOR (the check itself must precede any write);
+                // the silent DROP is gone — a freed-but-woken Task is a
+                // reclamation-lifetime violation (the wake raced the
+                // free past the pinning discipline), not a wake to lose
+                // quietly. Panic with the poison evidence.
+                panic!(
+                    "WAKE-POISONED-TASK: wake target 0x{:x} carries the freed-page poison in pid (stale wake raced the task free — fix the lifetime/pinning producer)",
+                    task as usize,
+                );
             }
         }
 
         // SAFETY: Caller guarantees task points to a valid Task that is not currently
         // running on another CPU (or the scheduler lock prevents concurrent access).
-        unsafe {
-            let old_state = (*task).state();
-            let pid = (*task).pid();
-
-            // timer-gap lane: name the wake decision for pinned-FIFO
-            // targets (rt2xdbg=1, 64-line budget) — the pi_min wedge
-            // needs the state-gate verdict and the enqueue outcome.
-            // cpu0-pinned only (mask==1): the driver thread's 50 us
-            // nanosleep polls otherwise eat the whole budget.
-            if matches!(
-                (*task).policy(),
-                crate::process::task::SchedPolicy::Fifo
-                    | crate::process::task::SchedPolicy::Rr
-            ) && (*task).cpus_allowed() == 1
-                && crate::cmdline::get_param("rt2xdbg").as_deref() == Some("1")
-            {
-                static WUG: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if WUG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-                    use crate::dfx::taskdump::putc_brief as putchar;
-                    fn ph(mut v: u64) {
-                        for _ in 0..16 {
-                            let n = (v >> 60) as u8;
-                            putchar(if n < 10 { b'0' + n } else { b'a' + n - 10 });
-                            v <<= 4;
-                        }
-                    }
-                    for &b in b"WUG pid=0x" { putchar(b); }
-                    ph(pid as u64);
-                    for &b in b" st=0x" { putchar(b); }
-                    ph(old_state.bits() as u64);
-                    for &b in b" jif=" { putchar(b); }
-                    ph(crate::drivers::timer::get_jiffies());
-                    putchar(b'\n');
-                }
-            }
+        // The caller guarantees task points to a valid Task that is not
+        // currently running on another CPU (or the scheduler lock prevents
+        // concurrent access) — INV-PROC-BORROW-1's wake-path arm.
+        let t = crate::process::edges::borrow_task(task);
+        {
+            let old_state = t.state();
+            let pid = t.pid();
 
             // Wake if sleeping OR stopped (R7-3): stopped tasks were
             // dequeued when they scheduled away; SIGCONT/SIGKILL reach them
@@ -3777,19 +2504,19 @@ impl Task {
             if old_state.is_sleeping() || old_state.contains(TaskState::STOPPED) {
                 // forkprof (cmdline forkprof=1): waker-side body cost and
                 // the stamp consumed at the wakee's switch-in.
-                let fp = crate::dfx::forkprof::on();
-                let fp_t_wake = if fp { crate::dfx::forkprof::now() } else { 0 };
+                let fp = crate::debug::forkprof::on();
+                let fp_t_wake = if fp { crate::debug::forkprof::now() } else { 0 };
                 // cctx probe (closegap lane): select / enqueue / dispatch
                 // phase sums for the sleeping-target wake path.
-                let cc = crate::dfx::cctx::on();
-                let cc_t_sel = if cc { crate::dfx::cctx::now() } else { 0 };
-                crate::dfx::cctx::bump(&crate::dfx::cctx::WK_N);
+                let cc = crate::debug::cctx::on();
+                let cc_t_sel = if cc { crate::debug::cctx::now() } else { 0 };
+                crate::debug::cctx::bump(&crate::debug::cctx::WK_N);
                 // Select best CPU for this task (wake-affine / least-loaded)
-                let sched_class = crate::sched::class::task_sched_class(&*task);
-                let prev_cpu = (*task).ti_cpu();
+                let sched_class = crate::sched::class::task_sched_class(t);
+                let prev_cpu = t.ti_cpu();
                 let target_cpu = sched_class.select_task_rq(task, prev_cpu, 0);
-                crate::dfx::cctx::add(&crate::dfx::cctx::WK_SEL_NS, cc_t_sel);
-                let cc_t_enq = crate::dfx::cctx::now();
+                crate::debug::cctx::add(&crate::debug::cctx::WK_SEL_NS, cc_t_sel);
+                let cc_t_enq = crate::debug::cctx::now();
 
                 // Update task's CPU if it changed.
                 // R13-5: never steer a task that is still executing (on_cpu
@@ -3818,14 +2545,14 @@ impl Task {
                 // check each when off; the comm copy sits behind the
                 // gate, so the disabled wake path marshals nothing.
                 if crate::trace::EVENT_SCHED_WAKING.armed() {
-                    let words = crate::trace::comm_to_words(&*(*task).comm());
+                    let words = crate::trace::comm_to_words(&*t.comm());
                     crate::trace::record(
                         &crate::trace::EVENT_SCHED_WAKING,
                         [
                             words[0],
                             words[1],
                             pid as u64,
-                            (*task).prio() as u64,
+                            t.prio() as u64,
                             target_cpu as u64,
                             0,
                             0,
@@ -3847,7 +2574,9 @@ impl Task {
                 // stack (__switch_to loads thread.sp into sp) — the observed
                 // trap-with-sp-on-heap-address full-system wedge. The locked
                 // re-check refuses ZOMBIE/DEAD/RUNNING.
-                if !crate::sched::wake_up_enqueue_opt(task, bucket) {
+                let (wake_enqueued, wake_verdict) =
+                    crate::sched::wake_up_enqueue_opt(task, bucket);
+                if !wake_enqueued {
                     // W2 (sc78): a SLEEPING target's enqueue+heal both
                     // refused — per the R39/R41/R42 design this is
                     // unreachable, yet the binder ring proves replies sit
@@ -3868,123 +2597,72 @@ impl Task {
                     // (on_cpu alone was not enough: a just-enqueued task
                     // is RUNNING-but-not-yet-executing and flips on_cpu
                     // between the gate and the marshal.)
-                    if (*task).state().is_sleeping() {
-                        // wake-fastrepro gate tightening: a target that is
-                        // MID-PICK (on_cpu set and a live busy slot backs
-                        // the claim) is about to be switched to — the
-                        // in-flight pick delivers this wake's information
-                        // by resuming the task. The refusal here is the
-                        // enqueue's double-insert guard doing its job, not
-                        // a lost wake; printing it floods the census with
-                        // boot-settle races (gate-r1: pid 314 at jif 11,
-                        // leg otherwise clean, max_gap 1 ms over 6060
-                        // parks). Pre-check the two census discriminators
-                        // before the budgeted report.
-                        let mid_pick = (*task).on_cpu() && {
-                            let mut backed = false;
-                            for c in 0..crate::config::MAX_CPUS {
-                                if crate::sched::sched::cpu_state(c).current
-                                    == task
-                                {
-                                    backed = true;
-                                    break;
-                                }
-                            }
-                            backed
-                        };
-                        // 121st (user-GUI storm): the first refusal raced
-                        // a TRANSIENT of the double-insert guard's window —
-                        // the census WW-PROBE has proven that a re-issued
-                        // wake in exactly this state links 0->1 instantly.
-                        // Retry ONCE, bounded, before reporting: on link,
-                        // the wake is delivered (nudge its last CPU like
-                        // the requeue path at wake_up_enqueue_opt's call
-                        // below); only a refused retry is a real W2.
-                        if !mid_pick {
-                            let retry_n =
-                                crate::sched::wake_up_enqueue_opt(task, bucket);
-                            if retry_n {
-                                crate::sched::resched_cpu((*task).ti_cpu() as usize);
-                                crate::pr_debug!(
-                                    "W2-RETRY-LINKED pid={} (transient guard window)",
-                                    pid
-                                );
-                                return true;
-                            }
+                    // The verdict is the one wake_up_enqueue_opt made
+                    // UNDER the GRQ hold — carried in its return value,
+                    // never a fresh state load and never a per-CPU slot:
+                    // the lock is released by now and the target is free
+                    // to run and park again in between (ubx151: rcu_sched
+                    // read RUNNING under the lock — the reference's
+                    // state-mismatch drop, the enqueue funnel refused
+                    // nothing — and INTERRUPTIBLE again at the old
+                    // unlocked re-read microseconds later). With the slot,
+                    // an interrupt's own wake between the funnel's irq
+                    // restore and the read handed its SLEEPING verdict to
+                    // this benign refusal (OH boot 2026-12-05, pid 9054
+                    // RUNNING and queued: the state-mismatch drop).
+                    if wake_verdict & crate::sched::sched::WAKE_V_SLEEPING != 0 {
+                        // NO-HEAL (2026-12-04): the W2 branch used to
+                        // retry the enqueue ONCE ("transient guard
+                        // window") and, when the retry also refused,
+                        // print a budgeted census line and drop the wake.
+                        // Both were self-heals of an invariant violation:
+                        // for a still-sleeping target every legitimate
+                        // refusal cause is screened under the same GRQ
+                        // hold inside wake_up_enqueue_opt (the R42 window
+                        // flips the state, the CBS-throttle defer reports
+                        // delivered, poison/dead/stale-on_rq/R46 panic
+                        // there with the funnel's evidence). A false
+                        // return with the target still SLEEPING is
+                        // therefore unrepresentable — the retry and the
+                        // census are deleted; the mid_pick pre-check went
+                        // with them (a sleeping target backed by a live
+                        // slot is itself one of the shapes
+                        // wake_up_enqueue_opt panics on).
+                        //
+                        // The one benign refusal that reaches this arm:
+                        // a PID-0 (idle) target. wake_up_enqueue_opt
+                        // refuses wakes aimed at idle tasks BY DESIGN
+                        // (the idle task is owned by its own CPU's idle
+                        // loop; its park/resume protocol does not run
+                        // through the wake funnel — suite test [98]
+                        // rcu caught this when an rcu IPI path aimed a
+                        // wake at a parked idle task). Same class as the
+                        // reference's swapper never being a ttwu target.
+                        if t.pid() == 0 {
+                            return false;
                         }
-                        static W2_N: core::sync::atomic::AtomicU32 =
-                            core::sync::atomic::AtomicU32::new(0);
-                        // W2 print + monopolist capture — RETIRED
-                        // (probe-retire): the wake-refusal census COUNTERS
-                        // stay always-on (merge-gate band); the per-event
-                        // serial lines move behind rux:schedtrace (retired dfx=schedtrace).
-                        if crate::trace::EVENT_SCHEDTRACE.armed()
-                            && !mid_pick
-                            && W2_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16
-                        {
-                            let w2 = crate::sched::w2_refusal_census(task);
-                            // 118th: name the target (the pk=1 monopolist
-                            // census lines were anonymous).
-                            let cb = (*task).comm();
-                            let cl = cb.iter().position(|&b| b == 0).unwrap_or(16);
-                            let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("?");
-                            crate::pr_warn!(
-                                "W2-WAKE-REFUSED-SLEEPING pid={} ({}) state={:#x} on_cpu={} pk={} cpu={} {}",
-                                pid,
-                                comm,
-                                (*task).state().bits(),
-                                (*task).on_cpu(),
-                                (*task).pick_state(),
-                                (*task).ti_cpu(),
-                                w2
-                            );
-                            // dfx-migrate: the refusal also records into
-                            // the unified framework (rux:schedtrace
-                            // kind=WAKE_REFUSED — the event is also the
-                            // family's arm switch).
-                            crate::trace::trace_schedtrace(
-                                1,
-                                pid as u32,
-                                (*task).state().bits() as u64,
-                                (*task).ti_cpu() as u64,
-                            );
-                                // 118th monopolist capture: a RUNNING+on_cpu refusal
-                                // target with preempt_count>=2 is a REAL leaked-base
-                                // incumbent (the sysevent_source shape — userspace
-                                // last rip, honest busy slot, every blocking syscall
-                                // degenerating into the park-refusal poll). One-shot
-                                // per boot: IPI its CPU for the interrupted RIP +
-                                // live stack — that names the kernel loop the leak
-                                // rides in.
-                                #[cfg(feature = "x86_64")]
-                                {
-                                    static MONO_DONE: core::sync::atomic::AtomicBool =
-                                        core::sync::atomic::AtomicBool::new(false);
-                                    let pc = (*task).preempt_count();
-                                    if pc >= 2
-                                        && (*task).on_cpu()
-                                        && !MONO_DONE.swap(true, core::sync::atomic::Ordering::AcqRel)
-                                    {
-                                        let cpu = (*task).ti_cpu().max(0) as usize;
-                                        crate::pr_warn!(
-                                            "MONOPOLIST-CAPTURE pid={} ({}) preempt={} cpu={} — remote bt follows",
-                                            pid,
-                                            comm,
-                                            pc,
-                                            cpu
-                                        );
-                                        let _ = crate::arch::ipi::remote_backtrace(cpu, "monopolist-w2");
-                                    }
-                                }
-                            }
-                        }
+                        let pid_w2 = t.pid();
+                        let st_w2 = t.state().bits();
+                        let oncpu_w2 = t.on_cpu();
+                        panic!(
+                            "W2-ENQ-REFUSED-SLEEPING: wake_up_enqueue_opt refused a still-sleeping target pid={} {} state={:#x} on_cpu={} on_rq={} claim={} enq_refusal={:#x} (no legitimate refusal reaches the caller — the funnel panics at the cause; enq_refusal site: 1=poison 2=dead 3=dl-throttled 4+policy=class-insert 0x10=unlinked)",
+                            pid_w2,
+                            &*t.comm_str(),
+                            st_w2,
+                            oncpu_w2,
+                            t.sched_entity().on_rq.load(core::sync::atomic::Ordering::Relaxed),
+                            t.running_on_cpu.load(core::sync::atomic::Ordering::Acquire),
+                            crate::sched::sched::ENQ_REFUSAL[crate::arch::cpu_id() as usize]
+                                .load(core::sync::atomic::Ordering::Relaxed),
+                        );
+                    }
                     // WAKE-REFUSE-PT4 — RETIRED (probe-retire):
                     // rux:schedtrace (retired dfx=schedtrace) gates the refusal-point family.
                     if crate::trace::EVENT_SCHEDTRACE.armed() {
                         static RF4: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
                         let rn = RF4.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         if rn < 12 {
-                            crate::pr_warn!("WAKE-REFUSE-PT4 tid={} state={:#x}", unsafe { (*task).pid() }, unsafe { (*task).state().bits() });
+                            crate::pr_warn!("WAKE-REFUSE-PT4 tid={} state={:#x}", t.pid(), t.state().bits());
                         }
                     }
                     return false;
@@ -4013,9 +2691,9 @@ impl Task {
                 // so a sender that blocks immediately after the wake
                 // (pipe echo, futex handoff) still gets the in-place
                 // handoff from its own schedule().
-                let allowed = (*task).cpus_allowed();
-                crate::dfx::cctx::add(&crate::dfx::cctx::WK_ENQ_NS, cc_t_enq);
-                let cc_t_disp = crate::dfx::cctx::now();
+                let allowed = t.cpus_allowed();
+                crate::debug::cctx::add(&crate::debug::cctx::WK_ENQ_NS, cc_t_enq);
+                let cc_t_disp = crate::debug::cctx::now();
                 // 105th wake-dispatch census (see sched::WAKE_DISP): the
                 // dispatch outcome + idle mask at wake entry, read back by
                 // the binder QPICK hunt. Relaxed stores; diagnostic only.
@@ -4031,10 +2709,10 @@ impl Task {
                 // at the IRQ exit instead of a rotated idle cpu that needs
                 // an IPI + halt-exit). Fair classes keep the rotating
                 // claim unchanged — the D-14 divergence stands for CFS.
-                let rt_prefer = match (*task).policy() {
+                let rt_prefer = match t.policy() {
                     crate::process::task::SchedPolicy::Fifo
                     | crate::process::task::SchedPolicy::Rr
-                    | crate::process::task::SchedPolicy::Deadline => (*task).ti_cpu(),
+                    | crate::process::task::SchedPolicy::Deadline => t.ti_cpu(),
                     _ => -1,
                 };
                 match crate::sched::claim_idle_cpu_for_prefer(allowed, rt_prefer) {
@@ -4073,20 +2751,20 @@ impl Task {
                         }
                     }
                 }
-                crate::dfx::cctx::add(&crate::dfx::cctx::WK_DISP_NS, cc_t_disp);
+                crate::debug::cctx::add(&crate::debug::cctx::WK_DISP_NS, cc_t_disp);
 
                 // sched:sched_wakeup — the enqueue succeeded, the task is
                 // runnable on target_cpu (the reference's post-enqueue
                 // record; see the sched_waking note above for the gating).
                 if crate::trace::EVENT_SCHED_WAKEUP.armed() {
-                    let words = crate::trace::comm_to_words(&*(*task).comm());
+                    let words = crate::trace::comm_to_words(&*t.comm());
                     crate::trace::record(
                         &crate::trace::EVENT_SCHED_WAKEUP,
                         [
                             words[0],
                             words[1],
                             pid as u64,
-                            (*task).prio() as u64,
+                            t.prio() as u64,
                             target_cpu as u64,
                             0,
                             0,
@@ -4098,8 +2776,8 @@ impl Task {
                 }
 
                 if fp {
-                    crate::dfx::forkprof::add(crate::dfx::forkprof::P_WAKE_BODY, fp_t_wake);
-                    crate::dfx::forkprof::stamp_wake(pid as u32);
+                    crate::debug::forkprof::add(crate::debug::forkprof::P_WAKE_BODY, fp_t_wake);
+                    crate::debug::forkprof::stamp_wake(pid as u32);
                 }
                 true
             } else {
@@ -4142,11 +2820,11 @@ impl Task {
                     // sleep_wakeup suite hit it deterministically once
                     // the first wake's enqueue had been picked+dequeued
                     // elsewhere, leaving the heal as the only arm.
-                    if crate::sched::wake_up_enqueue_opt(task, bucket) {
+                    if crate::sched::wake_up_enqueue_opt(task, bucket).0 {
                         // Linked again — nudge its last CPU so it is
                         // picked promptly instead of waiting for the
                         // next idle tick.
-                        crate::sched::resched_cpu((*task).ti_cpu() as usize);
+                        crate::sched::resched_cpu(t.ti_cpu() as usize);
                     }
                     // WAKE-REFUSE-PT5 — RETIRED (probe-retire): this is
                     // the loudest refusal-point arm (a benign scheduler
@@ -4156,7 +2834,7 @@ impl Task {
                         static RF5: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
                         let rn = RF5.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         if rn < 12 {
-                            crate::pr_warn!("WAKE-REFUSE-PT5 tid={} state={:#x}", unsafe { (*task).pid() }, unsafe { (*task).state().bits() });
+                            crate::pr_warn!("WAKE-REFUSE-PT5 tid={} state={:#x}", t.pid(), t.state().bits());
                         }
                     }
                     return false;
@@ -4375,10 +3053,10 @@ impl Task {
                 if !Self::is_plausible_task_ptr(parent_ptr) {
                     return 0;
                 }
-                // SAFETY: parent_ptr passed the plausibility screen; for
+                // parent_ptr passed the plausibility screen; for
                 // leaders it was set by add_child() and remains valid
-                // while the child is alive.
-                unsafe { (*parent_ptr).pid }
+                // while the child is alive (INV-PROC-BORROW-1).
+                crate::process::edges::borrow_task(parent_ptr as *mut Task).pid
             }
             None => 0, // No parent process, return 0
         }
@@ -4435,9 +3113,9 @@ impl Task {
         }
     }
 
-    /// Raw parent-children-list head pointer (rux:treehunt (retired dfx=treehunt) reads it to
-    /// distinguish linked leaders from unlinked snapshot members; null
-    /// for members by design). Diagnostic use only.
+    /// Raw parent-children-list head pointer (distinguishes linked
+    /// leaders from unlinked snapshot members; null for members by
+    /// design). Diagnostic use only.
     #[inline]
     pub fn parent_children_head_ptr(&self) -> *mut core::ffi::c_void {
         self.parent_children_head as *mut core::ffi::c_void
@@ -4491,9 +3169,9 @@ impl Task {
     pub fn thread_group_join(&mut self, member: *mut Task) {
         let _lock = PROCESS_TREE_LOCK.lock();
         let leader = self as *mut Task;
-        // SAFETY: caller contract above — member is a fully-constructed
-        // task; the tree/ring lock is held for the whole link.
-        let m = unsafe { &mut *member };
+        // Caller contract above — member is a fully-constructed task;
+        // the tree/ring lock is held for the whole link.
+        let m = crate::process::edges::borrow_task_mut(member);
         m.set_group_leader(leader);
         m.set_tgid(self.tgid);
         // member.parent mirrors the leader's parent (threads share the real
@@ -4513,35 +3191,37 @@ impl Task {
     ///
     /// Contract: `member` is a live ring member of a well-formed ring.
     pub fn thread_group_leave(member: *mut Task) -> *mut Task {
-        // SAFETY: caller contract above — member is a live ring member.
-        let m = unsafe { &mut *member };
+        // Caller contract above — member is a live ring member.
+        let m = crate::process::edges::borrow_task_mut(member);
         let leader = m.group_leader;
         if leader.is_null() || leader as *const Task == member as *const Task {
             return ptr::null_mut();
         }
         let _lock = PROCESS_TREE_LOCK.lock();
-        // Find member's predecessor, walking from the leader (ring, no tail).
-        // SAFETY: ring nodes stay linked under PROCESS_TREE_LOCK.
+        // Find member's predecessor, walking from the leader (ring, no
+        // tail); ring nodes stay linked under PROCESS_TREE_LOCK.
         let mut prev = leader;
         let mut guard = 0u32;
-        unsafe {
+        {
             while guard < 65536 {
-                let next = (*prev).next_thread;
+                let next = crate::process::edges::borrow_task(prev).next_thread;
                 if next == member || next == leader {
                     break;
                 }
                 prev = next;
                 guard += 1;
             }
-            if (*prev).next_thread == member {
-                (*prev).next_thread = m.next_thread;
+            if crate::process::edges::borrow_task(prev).next_thread == member {
+                crate::process::edges::borrow_task_mut(prev).next_thread = m.next_thread;
             }
         }
         // Re-init to a self-ring so later accidental walks stay bounded.
         m.next_thread = member;
         m.group_leader = member;
-        // SAFETY: leader is a live ring member (validated above).
-        unsafe { (*leader).nr_threads.fetch_sub(1, Ordering::Release) };
+        // Leader is a live ring member (validated above).
+        crate::process::edges::borrow_task(leader)
+            .nr_threads
+            .fetch_sub(1, Ordering::Release);
         // timer-gap lane: the leader may be PARKED in
         // wait_for_thread_group_death (exit_group/de_thread) waiting for
         // exactly this decrement — wake it so it re-checks nr_threads.
@@ -4570,15 +3250,15 @@ impl Task {
     {
         let _lock = PROCESS_TREE_LOCK.lock();
         let leader = self as *const Task as *mut Task;
-        // SAFETY: leader is self (valid by contract); ring members stay
-        // linked while PROCESS_TREE_LOCK is held.
-        unsafe {
-            f(&*leader);
-            let mut t = (*leader).next_thread;
+        // Leader is self (valid by contract); ring members stay linked
+        // while PROCESS_TREE_LOCK is held (INV-PROC-BORROW-1).
+        {
+            f(crate::process::edges::borrow_task(leader));
+            let mut t = crate::process::edges::borrow_task(leader).next_thread;
             let mut guard = 0u32;
             while !t.is_null() && t != leader && guard < 65536 {
-                f(&*t);
-                t = (*t).next_thread;
+                f(crate::process::edges::borrow_task(t));
+                t = crate::process::edges::borrow_task(t).next_thread;
                 guard += 1;
             }
         }
@@ -4643,24 +3323,37 @@ impl Task {
     /// before our swap (it then holds a real reference — our drop of the
     /// old Arc cannot free the mm) or observes the new value. The old
     /// Arc is dropped AFTER releasing the lock: its Drop may run the
-    /// full page-table teardown (synchronize_rcu + free_user_page_tables)
+    /// full page-table teardown (VMA release + free_user_page_tables)
     /// and must never run under this (irqsave) spinlock.
     pub fn set_address_space(&mut self, addr_space: Option<alloc::sync::Arc<AddressSpace>>) {
-        let old = {
-            let _g = self.mm_slot_lock.lock_irqsave();
-            // Update active_mm pointer (raw borrow mirror of the slot)
-            // inside the same critical section.
-            self.active_mm = addr_space.as_ref().map(|a| a.as_ref() as *const AddressSpace);
-            // Teardown-context attribution (FUT-STALE family): the task
-            // installing this mm is its owner; MmStruct::drop compares it
-            // against the dropping context to witness deferred teardowns.
-            if let Some(ref a) = addr_space {
-                a.set_owner_pid(self.pid() as i32);
-            }
-            core::mem::replace(&mut self.address_space, addr_space)
-        };
         // Refcount drop (possible last-reference teardown) outside the lock.
-        drop(old);
+        drop(self.swap_address_space(addr_space));
+    }
+
+    /// Install `addr_space` in the mm slot and hand the displaced Arc
+    /// back to the caller, which owns its release.
+    ///
+    /// Same slot-lock discipline as [`Task::set_address_space`], minus the
+    /// drop. A caller that is still translating through the old root when
+    /// it swaps the slot (exec: the CR3/satp switch follows the swap) must
+    /// hold that reference until its root switch has left the old page
+    /// tables — releasing the last reference earlier frees a tree this CPU
+    /// is still running on.
+    pub fn swap_address_space(
+        &mut self,
+        addr_space: Option<alloc::sync::Arc<AddressSpace>>,
+    ) -> Option<alloc::sync::Arc<AddressSpace>> {
+        let _g = self.mm_slot_lock.lock_irqsave();
+        // Update active_mm pointer (raw borrow mirror of the slot)
+        // inside the same critical section.
+        self.active_mm = addr_space.as_ref().map(|a| a.as_ref() as *const AddressSpace);
+        // Teardown-context attribution (FUT-STALE family): the task
+        // installing this mm is its owner; MmStruct::drop compares it
+        // against the dropping context to witness deferred teardowns.
+        if let Some(ref a) = addr_space {
+            a.set_owner_pid(self.pid() as i32);
+        }
+        core::mem::replace(&mut self.address_space, addr_space)
     }
 
     /// Get Arc reference to address space (for CLONE_VM / foreign-task mm
@@ -4675,7 +3368,8 @@ impl Task {
     ///
     /// NOTE: the returned Arc's DROP must not happen while holding a
     /// spinlock — if it is the last reference, MmStruct::drop runs the
-    /// page-table teardown, which may schedule (grace-period wait).
+    /// page-table teardown, which takes the VMA write lock and may
+    /// schedule.
     pub fn address_space_arc(&self) -> Option<alloc::sync::Arc<AddressSpace>> {
         let _g = self.mm_slot_lock.lock_irqsave();
         self.address_space.clone()
@@ -4699,8 +3393,10 @@ impl Task {
         if let Some(ref aspace) = self.address_space {
             Some(aspace.as_ref())
         } else if let Some(mm_ptr) = self.active_mm {
-            // SAFETY: active_mm points to a borrowed AddressSpace that outlives this task.
-            unsafe { Some(&*mm_ptr) }
+            // active_mm points to a borrowed AddressSpace that outlives
+            // this task (the lazy-mm/active-mm discipline: the owner's
+            // mm_slot keeps it referenced — INV-PROC-ACTIVEMM-1).
+            Some(crate::process::edges::borrow_active_mm(mm_ptr))
         } else {
             None
         }
@@ -4721,6 +3417,18 @@ impl Task {
         self.vfork_parent.store(0, core::sync::atomic::Ordering::Release);
     }
 
+    /// The vfork completion generation (see `vfork_done`).
+    pub fn vfork_done_generation(&self) -> u32 {
+        self.vfork_done.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Publish one completed vfork wait: the generation moves before the
+    /// waker's `wake_up_process`, so a parent that resumes always sees
+    /// the new value.
+    fn note_vfork_done(&self) {
+        self.vfork_done.fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
+
     /// Get vfork parent task pointer, if any
     pub fn vfork_parent_ptr(&self) -> Option<*mut Task> {
         let val = self.vfork_parent.load(core::sync::atomic::Ordering::Acquire);
@@ -4733,6 +3441,11 @@ impl Task {
 /// Called from execve (after replacing address space) and do_exit (before ZOMBIE).
 /// This completes the vfork contract: parent resumes execution.
 ///
+/// The completion is a generation counter on the PARENT, published
+/// before the wake: the parent re-tests it after every wake and must
+/// not depend on the child's memory, which can be freed as soon as the
+/// child is reaped.
+///
 /// # Safety
 /// Caller must ensure `task` is a valid Task pointer and the task's
 /// vfork_parent (if set) points to a valid, still-alive Task.
@@ -4740,9 +3453,12 @@ impl Task {
 /// are read and cleared).
 pub fn vfork_wake_parent(task: *mut Task) {
     // SAFETY: caller contract above.
-    let t = unsafe { &mut *task };
+    let t = crate::process::edges::borrow_task_mut(task);
     if let Some(parent) = t.vfork_parent_ptr() {
         t.clear_vfork_parent();
+        // The parent is alive — it cannot leave its clone() syscall
+        // before this release runs.
+        crate::process::edges::borrow_task(parent).note_vfork_done();
         crate::sched::wake_up_process(parent);
     }
 }
@@ -4751,7 +3467,7 @@ pub fn vfork_wake_parent(task: *mut Task) {
 /// second of jiffies. Raw console only (putchar_no_lock) — the tripwire
 /// can fire from any context, including inside printk's own lock guards,
 /// so the report path must itself be lock-free and non-recursive.
-fn preempt_underflow_report(
+pub(crate) fn preempt_underflow_report(
     pid: u32,
     prev: i32,
     sub: i32,
@@ -4817,19 +3533,6 @@ fn preempt_underflow_report(
         ph(site as u32);
     }
     putchar(b'\n');
-    // preempt-hunt (2026-11-01): the outermost-acquire record for this
-    // task names the acquire whose 1->0 release this clamp adjudicates —
-    // for a post-heal underflow that is the REAL guard the heal zeroed
-    // (a guard held across a scheduler point); for a booking split it is
-    // the phantom's home site. Rate-gate already passed above.
-    if crate::trace::EVENT_LEAKHUNT.armed() {
-        if let Some(task) = crate::sched::current() {
-            crate::dfx::leakorigin::report_outermost(
-                b"UNDERFLOW-ORIGIN",
-                task as *mut Task,
-            );
-        }
-    }
 }
 
 impl Task {
@@ -4905,105 +3608,12 @@ impl Task {
         self.set_ti_flag(TIF_SIGPENDING);
     }
 
-    /// Get preempt count (raw value)
-    #[inline]
-    pub fn preempt_count(&self) -> i32 {
-        self.ti_preempt_count.load(core::sync::atomic::Ordering::Relaxed)
-    }
 
-    /// Increment preempt count (preemption disable)
-    #[inline]
-    pub fn inc_preempt_count(&self) {
-        self.add_preempt_count(crate::interrupt::preempt::PREEMPT_OFFSET);
-    }
 
-    /// Decrement preempt count (preemption enable)
-    #[inline]
-    pub fn dec_preempt_count(&self) {
-        self.sub_preempt_count(crate::interrupt::preempt::PREEMPT_OFFSET);
-    }
 
-    /// Check if preemptible
-    #[inline]
-    pub fn preemptible(&self) -> bool {
-        self.preempt_count() == 0
-    }
 
-    /// Add value to preempt_count (atomic fetch-add)
-    #[inline]
-    pub fn add_preempt_count(&self, val: i32) {
-        self.ti_preempt_count.fetch_add(val, core::sync::atomic::Ordering::Release);
-    }
 
-    /// Subtract value from preempt_count (atomic fetch-sub).
-    ///
-    /// Underflow tripwire (kernel-preemption re-landing, 2026-10-20): a
-    /// preempt_count below zero is never legal — every field is a nesting
-    /// counter — but a value of, say, -1 sets EVERY mask bit
-    /// (`count & (HARDIRQ|SOFTIRQ|NMI)`), so `in_interrupt()` reads true
-    /// for a task running in USER mode: the next user page fault is
-    /// routed to no_context → KERNPANIC and parks the CPU (the sc60
-    /// shape under the reverted 2cf4bdc9, where an unpaired guard drop
-    /// poisoned pid 327 to -1). Instead of letting the poison persist,
-    /// clamp to zero at the violating sub and report the event raw
-    /// (this can fire from any context, including inside printk's own
-    /// guards — no locks, direct console, rate-gated to 1/s so a
-    /// storm cannot flood the UART).
-    #[inline]
-    pub fn sub_preempt_count(&self, val: i32) {
-        self.sub_preempt_count_at(val, core::panic::Location::caller());
-    }
 
-    /// Sub with the drop site's source location for the underflow report
-    /// (leak-hunt round 3b: name WHICH guard family double-drops).
-    #[inline]
-    pub fn sub_preempt_count_at(
-        &self,
-        val: i32,
-        loc: &'static core::panic::Location<'static>,
-    ) {
-        let prev = self.ti_preempt_count.fetch_sub(val, core::sync::atomic::Ordering::Release);
-        // Outermost base release (base field 1->0): clear the
-        // leakorigin outermost-acquire record (preempt-hunt tap). One
-        // relaxed load + compare when the probe is off.
-        if val == crate::interrupt::preempt::PREEMPT_OFFSET
-            && (prev & crate::interrupt::preempt::PREEMPT_MASK) == 1
-        {
-            crate::dfx::leakorigin::note_release(self as *const Task as *mut Task);
-            // phantom-bits / stress-port r3: a LIVE outermost pair just
-            // completed — re-arm the run counter the tick-side heal
-            // actually gates on. (The pb3 re-arm stored the superseded
-            // ti_pc_zero_jif field, which nothing reads, so the
-            // per-field bar never re-armed here and hot lock users
-            // accumulated stale bars between absent tick samples.)
-            self.ti_pc_pirq_present_run.store(
-                0,
-                core::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        // phantom-bits: softirq field drained to zero — the +0x100
-        // acquire paired; drop the shadow so a later orphan report names
-        // only still-unpaired bookings, and re-arm the sirq run counter
-        // (the drain is the field's own liveness proof).
-        if val == crate::interrupt::preempt::SOFTIRQ_OFFSET
-            && (prev & crate::interrupt::preempt::SOFTIRQ_MASK) == crate::interrupt::preempt::SOFTIRQ_OFFSET
-        {
-            crate::dfx::leakorigin::note_softirq_release(self as *const Task as *mut Task);
-            self.ti_pc_sirq_present_run.store(
-                0,
-                core::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        let after = prev.wrapping_sub(val);
-        if after < 0 {
-            self.ti_preempt_count.store(0, core::sync::atomic::Ordering::Release);
-            // Post-clamp presence is new presence — re-arm all bars so
-            // the corrupted section's successor guards are not adjudged
-            // against the pre-clamp run.
-            self.ti_pc_present_runs_reset_all();
-            preempt_underflow_report(self.pid(), prev, val, loc, 0);
-        }
-    }
 
     /// Read the pid of a task pointer WITHOUT dereferencing it in the
     /// caller's context (the 119th IRQ-bracket release names the
@@ -5016,141 +3626,14 @@ impl Task {
         // SAFETY: the pointer came from the current task at irq_enter;
         // the read is a single u32 load and the value is only a
         // diagnostic label.
-        unsafe { (*task).pid() }
+        crate::process::edges::borrow_task(task).pid()
     }
 
-    /// Release a hardirq base booked on `task` from a context where the
-    /// current task is a different one (the 119th epoll-pwait
-    /// conviction: a guard's release must act on the task that took
-    /// it). Returns false when the task page is already freed (the
-    /// write is then skipped — a freed task's count is meaningless).
-    pub fn release_hardirq_base_on(
-        task: *mut Task,
-        val: i32,
-        loc: &'static core::panic::Location<'static>,
-    ) -> bool {
-        if task.is_null() {
-            return false;
-        }
-        // SAFETY: the pointer was a live task at irq_enter; the
-        // refcount check inside the method rejects a freed page.
-        unsafe { (*task).release_hardirq_base_remote(val, loc) }
-    }
 
-    /// Release a HARDIRQ base that was booked on THIS task by
-    /// `irq_enter`, from a context where the current task is a DIFFERENT
-    /// one (the bracket spanned a context switch — the 119th
-    /// epoll-pwait conviction: the release used to land on whatever
-    /// task was current at irq_exit, stranding the 0x10000 base on the
-    /// interrupted task forever and underflowing the incoming one).
-    ///
-    /// SAFE: the liveness check rejects a freed page (the refcount is
-    /// zero once the task was freed) — the count of a freed task is
-    /// meaningless, so skipping it is correct.
-    pub fn release_hardirq_base_remote(
-        &self,
-        val: i32,
-        loc: &'static core::panic::Location<'static>,
-    ) -> bool {
-        if self.task_refcnt.load(core::sync::atomic::Ordering::Acquire) == 0 {
-            return false;
-        }
-        self.sub_preempt_count_at(val, loc);
-        true
-    }
 
-    /// As `sub_preempt_count_at` with the guard's lock instance for the
-    /// underflow report (0 = caller had no lock to name).
-    #[inline]
-    pub fn sub_preempt_count2_at(
-        &self,
-        val: i32,
-        loc: &'static core::panic::Location<'static>,
-        site: usize,
-    ) {
-        let prev = self.ti_preempt_count.fetch_sub(val, core::sync::atomic::Ordering::Release);
-        if val == crate::interrupt::preempt::PREEMPT_OFFSET
-            && (prev & crate::interrupt::preempt::PREEMPT_MASK) == 1
-        {
-            crate::dfx::leakorigin::note_release(self as *const Task as *mut Task);
-            // phantom-bits / stress-port r3: live pair completed — re-arm
-            // the run counter the heal gates on (see sub_preempt_count_at;
-            // the old store hit the superseded ti_pc_zero_jif field).
-            self.ti_pc_pirq_present_run.store(
-                0,
-                core::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        let after = prev.wrapping_sub(val);
-        if after < 0 {
-            self.ti_preempt_count.store(0, core::sync::atomic::Ordering::Release);
-            self.ti_pc_present_runs_reset_all();
-            preempt_underflow_report(self.pid(), prev, val, loc, site);
-        }
-    }
 
-    /// R74: zero a corrupted (negative) preempt_count — the self-heal for
-    /// the double-run engine's unpaired-decrement fingerprint. A plain
-    /// store (not fetch) is intended: whatever the count was, it was
-    /// garbage.
-    #[inline]
-    pub fn ti_preempt_count_zero(&self) {
-        self.ti_preempt_count.store(0, core::sync::atomic::Ordering::Release);
-        // stress-port r3: every external zeroing re-arms the heal bars —
-        // presence observed after the zero is new presence (otherwise
-        // the stale bar re-heals each live guard: the held_jiffies=0
-        // post-heal storm family).
-        self.ti_pc_present_runs_reset_all();
-    }
 
-    /// Stress-fleet session 3 (2026-10-25): clear ONLY the task-context
-    /// base bits (PREEMPT + SOFTIRQ), preserving HARDIRQ and NMI nesting.
-    ///
-    /// The tick-side PREEMPT-HEAL runs inside the timer IRQ bracket, so
-    /// the observed task's count ALWAYS carries the tick's own in-flight
-    /// HARDIRQ_OFFSET at heal time. The old whole-word zero deleted that
-    /// bit too, and the irq_exit sub a few frames up then landed on a
-    /// zeroed count — one guaranteed PREEMPT-UNDERFLOW (sub=0x10000,
-    /// count_was=0) per heal firing. Fleet correlation (ltp-a r18-r20 +
-    /// memstorm r9/r10): pid-1 HEAL 31x against UNDERFLOW 40x, with the
-    /// underflow report landing at preempt.rs's irq_exit sub. Keeping the
-    /// interrupt-nesting bits lets the still-pending irq_exit/nmi_exit
-    /// subs pair exactly; only the phantom guard bits the heal adjudicated
-    /// (base != 0 held 10 s) are dropped.
-    #[inline]
-    pub fn ti_preempt_count_clear_base(&self) {
-        use core::sync::atomic::Ordering;
-        self.ti_preempt_count.fetch_and(
-            crate::interrupt::preempt::HARDIRQ_MASK
-                | crate::interrupt::preempt::NMI_MASK,
-            Ordering::Release,
-        );
-        // stress-port r3: the fields this heal clears get fresh bars.
-        self.ti_pc_present_runs_reset_base();
-    }
 
-    /// Tick-side PREEMPT-HEAL, unified form: keep exactly ONE
-    /// HARDIRQ_OFFSET (the observer's own in-flight timer IRQ level,
-    /// so the still-pending irq_exit sub pairs) plus NMI nesting, and
-    /// drop everything else — phantom base bits AND phantom extra
-    /// hardirq nesting (leg-19 round-3e pure-hardirq phantom,
-    /// base == 0 with hardirq extra held 10 s). When there is no
-    /// extra hardirq nesting the result is bit-identical to
-    /// `ti_preempt_count_clear_base`.
-    #[inline]
-    pub fn ti_preempt_count_keep_tick_nesting(&self) {
-        use core::sync::atomic::Ordering;
-        self.ti_preempt_count.fetch_and(
-            crate::interrupt::preempt::HARDIRQ_OFFSET
-                | crate::interrupt::preempt::NMI_MASK,
-            Ordering::Release,
-        );
-        // stress-port r3: this form clears base AND extra hardirq
-        // levels — all three fields get fresh bars (the kept single
-        // level is the observer tick's own, whose pending irq_exit sub
-        // is not judged by these runs anyway).
-        self.ti_pc_present_runs_reset_all();
-    }
 
     /// Get kernel stack pointer (thread_info.kernel_sp)
     #[inline]
@@ -5182,86 +3665,12 @@ impl Task {
         self.ti_cpu.load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// LEGACY (superseded 2026-11-02, stress-port r3): the single-field
-    /// drain stamp. The pb3 release-side re-arm stored THIS field while
-    /// the heal gated on the per-field stamps — the re-arm never armed
-    /// the bar that mattered (see ti_pc_*_present_run docs). Kept for
-    /// layout stability; stores removed; no readers.
-    #[inline]
-    pub fn ti_pc_zero_jif(&self) -> u64 {
-        self.ti_pc_zero_jif.load(core::sync::atomic::Ordering::Relaxed)
-    }
 
-    /// Current consecutive-present run for the SOFTIRQ field (see the
-    /// field docs; read by scheduler_tick's heal gate).
-    #[inline]
-    pub fn ti_pc_sirq_present_run(&self) -> u64 {
-        self.ti_pc_sirq_present_run.load(core::sync::atomic::Ordering::Relaxed)
-    }
 
-    /// Current consecutive-present run for the HARDIRQ field.
-    #[inline]
-    pub fn ti_pc_hirq_present_run(&self) -> u64 {
-        self.ti_pc_hirq_present_run.load(core::sync::atomic::Ordering::Relaxed)
-    }
 
-    /// Current consecutive-present run for the base PREEMPT field.
-    #[inline]
-    pub fn ti_pc_pirq_present_run(&self) -> u64 {
-        self.ti_pc_pirq_present_run.load(core::sync::atomic::Ordering::Relaxed)
-    }
 
-    /// One tick-side observation of all three fields (caller:
-    /// scheduler_tick on the task's own CPU — the only bump writer).
-    /// Present fields extend their run; absent fields re-arm to 0.
-    /// `h_extra` is the extra-hardirq-nesting predicate (>= 2 levels),
-    /// so the observer tick's own in-flight level never counts.
-    #[inline]
-    pub fn ti_pc_present_runs_tick(&self, p_set: bool, s_set: bool, h_extra: bool) {
-        use core::sync::atomic::Ordering;
-        if p_set {
-            self.ti_pc_pirq_present_run.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.ti_pc_pirq_present_run.store(0, Ordering::Relaxed);
-        }
-        if s_set {
-            self.ti_pc_sirq_present_run.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.ti_pc_sirq_present_run.store(0, Ordering::Relaxed);
-        }
-        if h_extra {
-            self.ti_pc_hirq_present_run.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.ti_pc_hirq_present_run.store(0, Ordering::Relaxed);
-        }
-    }
 
-    /// Re-arm the PREEMPT + SOFTIRQ run counters (called by the count
-    /// zeroing/heal methods that clear exactly those fields). Presence
-    /// observed AFTER an external zeroing is new presence and deserves
-    /// a fresh 200-observation window — the stress-port r2 boots showed
-    /// the opposite: the first (correct) heal of a parked phantom left
-    /// the stale bar in place, and every later tick that sampled the
-    /// task inside ANY live guard re-healed instantly (held_jiffies=0
-    /// storm, 17-30 fires per episode), each fire stripping a live
-    /// guard's bit (the spinlock.rs:0x1b8 underflow family at the
-    /// page-allocator zone lock).
-    #[inline]
-    fn ti_pc_present_runs_reset_base(&self) {
-        use core::sync::atomic::Ordering;
-        self.ti_pc_pirq_present_run.store(0, Ordering::Relaxed);
-        self.ti_pc_sirq_present_run.store(0, Ordering::Relaxed);
-    }
 
-    /// Re-arm all three run counters (called by whole-word zeroings —
-    /// parked-heal, exit-path clears, underflow clamps).
-    #[inline]
-    fn ti_pc_present_runs_reset_all(&self) {
-        use core::sync::atomic::Ordering;
-        self.ti_pc_pirq_present_run.store(0, Ordering::Relaxed);
-        self.ti_pc_sirq_present_run.store(0, Ordering::Relaxed);
-        self.ti_pc_hirq_present_run.store(0, Ordering::Relaxed);
-    }
 
     /// Set running CPU (thread_info.cpu)
     #[inline]
@@ -5311,9 +3720,8 @@ impl Task {
         let online = Self::default_cpus_allowed();
         let mut visited = 0usize;
         let mut widened = 0usize;
-        crate::sched::for_each_task(|t| {
-            // SAFETY: for_each_task yields live task pointers.
-            let task = unsafe { &*t };
+        crate::sched::for_each_task(|task| {
+            // for_each_task yields live &Task borrows (walk-pinned).
             let cur = task.cpus_allowed.load(core::sync::atomic::Ordering::Relaxed);
             if cur == 1 || cur == u32::MAX {
                 task.cpus_allowed
@@ -5334,7 +3742,12 @@ impl Task {
     #[inline]
     pub fn task_put(task: *mut Task) {
         if task.is_null() { return; }
-        let prev = unsafe { (*task).task_refcnt.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) };
+        // The putter's pin discipline (R12-5): the caller's reference
+        // keeps the page alive through this decrement
+        // (INV-PROC-BORROW-1).
+        let prev = crate::process::edges::borrow_task(task)
+            .task_refcnt
+            .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
         if prev == 1 {
             crate::sched::free_task_slot(task);
         }
@@ -5360,15 +3773,15 @@ impl Task {
         if task.is_null() {
             return false;
         }
-        unsafe {
-            let prev = (*task)
+        {
+            let prev = crate::process::edges::borrow_task(task)
                 .task_refcnt
                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
             if prev == 0 {
                 // Freed (or hash-contract-broken) page: undo our own
                 // increment so a recycled owner is not left with a
                 // permanent extra reference, and refuse the pin.
-                (*task)
+                crate::process::edges::borrow_task(task)
                     .task_refcnt
                     .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                 return false;
@@ -5412,14 +3825,10 @@ impl Task {
         // +4 inside the same qword (asserted above); the overlaying
         // AtomicU64 store keeps the pair consistent for the non-atomic
         // pick-side readers.
-        let qword = (&self.ti_on_cpu as *const _ as usize)
-            as *const core::sync::atomic::AtomicU64;
-        unsafe {
-            (*qword).store(
-                ((cpu as u32 as u64) << 32) | 1,
-                core::sync::atomic::Ordering::Release,
-            );
-        }
+        crate::process::edges::store_pick_qword(
+            &self.ti_on_cpu as *const _ as usize,
+            ((cpu as u32 as u64) << 32) | 1,
+        );
         self.ti_pick_state.store(
             if live { PICK_LIVE } else { PICK_PICKED },
             core::sync::atomic::Ordering::Release,
@@ -5431,14 +3840,10 @@ impl Task {
     /// Healer-side twin of publish_pick_ownership.
     #[inline]
     pub fn release_pick_ownership(&self) {
-        let qword = (&self.ti_on_cpu as *const _ as usize)
-            as *const core::sync::atomic::AtomicU64;
-        unsafe {
-            (*qword).store(
-                0xFFFF_FFFF_0000_0000,
-                core::sync::atomic::Ordering::Release,
-            );
-        }
+        crate::process::edges::store_pick_qword(
+            &self.ti_on_cpu as *const _ as usize,
+            0xFFFF_FFFF_0000_0000,
+        );
     }
 
     /// R56-heal (resume-side affirm): atomically PICKED → LIVE. Called by
@@ -5456,22 +3861,11 @@ impl Task {
             core::sync::atomic::Ordering::Acquire,
         ) {
             Ok(_) => {
-                crate::sched::sched::pick_trace(self as *const Task as *mut Task, 6);
                 // Wakewatch (rux:schedtrace (retired dfx=schedtrace)): the switch-in affirm — the
                 // pick materialized into a register restore.
-                crate::sched::sched::ww_record(
-                    self as *const Task as *mut Task,
-                    crate::sched::sched::WW_EV_AFFIRM,
-                );
-                // pick→switch ledger (wake-fastrepro): the pick
-                // terminated — consume its publication record.
-                crate::sched::sched::psledger_consume(
-                    self as *const Task as *mut Task,
-                );
                 Ok(())
             }
             Err(observed) => {
-                crate::sched::sched::pick_trace(self as *const Task as *mut Task, 7);
                 Err(observed)
             }
         }
@@ -5500,6 +3894,45 @@ impl Task {
             ),
             Ok(_)
         )
+    }
+
+    // ===================================================================
+    // resume-hunt: per-task resume-delivery execution truth.
+    // ===================================================================
+
+    /// Magic in the top 16 bits of [`Task::ti_resume_arm`] ("RS").
+    pub const RESUME_ARM_MAGIC: u64 = 0x5253;
+
+    /// True when the arm word is set (magic matches) — the resume was
+    /// issued at the affirm site and this task's first instruction has
+    /// NOT yet executed (or ever did).
+    #[inline]
+    pub fn resume_armed(&self) -> bool {
+        (self.ti_resume_arm.load(core::sync::atomic::Ordering::Relaxed) >> 48)
+            == Self::RESUME_ARM_MAGIC
+    }
+
+    /// Raw arm word (decode: high 16 = magic, low 48 = jiffies at arm).
+    #[inline]
+    pub fn resume_arm_word(&self) -> u64 {
+        self.ti_resume_arm.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// ARM (affirm site): the pick chain is committed to restoring this
+    /// task's registers. See the field doc.
+    #[inline]
+    pub fn resume_arm_set(&self) {
+        let v = (Self::RESUME_ARM_MAGIC << 48)
+            | (crate::drivers::timer::get_jiffies() & 0xFFFF_FFFF_FFFF);
+        self.ti_resume_arm.store(v, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// DISARM (execution truth: this task's first instructions are
+    /// running — schedule_tail / the resumed __schedule tail / the
+    /// abort repair). Idempotent.
+    #[inline]
+    pub fn resume_arm_clear(&self) {
+        self.ti_resume_arm.store(0, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// R65-pick (probe-slow): dual-bit ownership test for the class picks,
@@ -5532,11 +3965,9 @@ impl Task {
         #[cfg(not(target_endian = "little"))]
         compile_error!("ownership_pickable assumes little-endian qword decode");
 
-        let word = unsafe {
-            core::ptr::read_volatile(
-                core::ptr::addr_of!(self.ti_on_cpu) as *const u64
-            )
-        };
+        let word = crate::process::edges::read_volatile_u64(
+            core::ptr::addr_of!(self.ti_on_cpu) as *const u64,
+        );
         let oncpu = (word & 0xFF) != 0;
         let claim = (word >> 32) as i32;
         !oncpu && (claim == -1 || claim as usize == picker)
@@ -5576,10 +4007,10 @@ impl Task {
         let stack_ptr = stack_cache_alloc();
 
         if !stack_ptr.is_null() {
-            // Set stack top address (stack grows downward)
-            // SAFETY: stack_ptr was returned by stack_cache_alloc() with exactly
-            // KERNEL_STACK_SIZE bytes allocated; adding KERNEL_STACK_SIZE stays in-bounds.
-            let stack_top = unsafe { stack_ptr.add(KERNEL_STACK_SIZE) };
+            // Set stack top address (stack grows downward): stack_ptr
+            // was returned by stack_cache_alloc() with exactly
+            // KERNEL_STACK_SIZE bytes allocated.
+            let stack_top = crate::process::edges::slot_ptr(stack_ptr, KERNEL_STACK_SIZE);
             self.kernel_stack = Some(stack_top);
 
             // Save stack bottom for overflow detection
@@ -5599,11 +4030,36 @@ impl Task {
     ///
     /// Free current task's kernel stack (returns to cache)
     pub fn free_kernel_stack(&mut self) {
+        // LANE PROBE (ubu-dbg wild-jump hunt): the victim of the CPU1
+        // idle-jump family is a LIVE kernel-stack block whose memory is
+        // subsequently reused (the all-zero restored context = the
+        // fresh-stack zeroing pass writing over the live frame). Fire
+        // when a NON-dead task's stack is freed: legal call sites are
+        // zombie/dead exits and never-enqueued fork/kthread unwind
+        // failures — a Running/Runnable task here is the wrongful free.
+        // Prints only on the anomaly; zero cost otherwise.
+        {
+            let st = self.state();
+            if st.is_running() {
+                let mut frames = [0u64; 8];
+                let s0 = crate::debug::backtrace::current_frame_pointer();
+                crate::mm::edges::walk_fp_chain(s0, &mut frames);
+                crate::println!(
+                    "STACKFREE-LIVE pid={} state=RUNNING top={:#x} f0={:#x} f1={:#x} f2={:#x}",
+                    self.pid(),
+                    self.kernel_stack.map(|p| p as usize).unwrap_or(0),
+                    frames.get(0).copied().unwrap_or(0),
+                    frames.get(1).copied().unwrap_or(0),
+                    frames.get(2).copied().unwrap_or(0),
+                );
+            }
+        }
         if let Some(stack_top) = self.kernel_stack {
-            // Calculate stack bottom address (stack top - stack size)
-            // SAFETY: kernel_stack was set by alloc_kernel_stack() as bottom + KERNEL_STACK_SIZE,
-            // so subtracting KERNEL_STACK_SIZE yields the original allocation base.
-            let stack_bottom = unsafe { stack_top.sub(KERNEL_STACK_SIZE) };
+            // Calculate stack bottom address (stack top - stack size):
+            // kernel_stack was set by alloc_kernel_stack() as bottom +
+            // KERNEL_STACK_SIZE, so subtracting KERNEL_STACK_SIZE yields
+            // the original allocation base.
+            let stack_bottom = stack_top.wrapping_sub(KERNEL_STACK_SIZE);
 
             // R13-6: the pop path ZEROES 32KB — a corrupted kernel_stack
             // field would wipe arbitrary heap pages (linked Task pages
@@ -5614,9 +4070,15 @@ impl Task {
                 use crate::console::putchar;
                 let addr = stack_bottom as usize;
                 let (hs, he) = crate::mm::buddy_allocator::GLOBAL_ALLOCATOR.heap_bounds();
-                let bogus = addr & 0xF != 0
-                    || addr + KERNEL_STACK_SIZE > he
-                    || addr < hs;
+                // P3 (stack-align): guarded vmap stacks live in the vmap
+                // arena (mm/vmap_stack.rs), outside the heap bounds by
+                // construction — accept them explicitly, same as the
+                // static boot stacks are accepted in x86_update_rsp0's
+                // screen. Alignment: arena slots are page-aligned, so the
+                // 16-byte rule holds there too.
+                let arena_ok = crate::mm::vmap_stack::is_arena_stack(addr);
+                let bogus = (addr & 0xF != 0 && !arena_ok)
+                    || (!arena_ok && (addr + KERNEL_STACK_SIZE > he || addr < hs));
                 if bogus {
                     const MSG: &[u8] = b"stackfree: BOGUS bottom=0x";
                     for &b in MSG { putchar(b); }
@@ -5629,81 +4091,6 @@ impl Task {
                     putchar(b'\n');
                     self.kernel_stack = None;
                     return;
-                }
-            }
-
-            // Leg-16 anatomy (rux:schb (retired dfx=schb),ksprobe): high-water scan + record
-            // stash. The stack is dead (on_cpu cleared + RCU waited
-            // upstream), no locks held — safe to walk. Records stash the
-            // surviving return addresses for the next schbd beat (the
-            // in-context print was eaten by early-boot UART storms twice).
-            if crate::trace::EVENT_SCHB.armed()
-                && crate::trace::EVENT_KSPROBE.armed()
-            {
-                let base = stack_bottom as usize;
-                let mut off = 8usize; // skip the canary slot
-                while off < KERNEL_STACK_SIZE {
-                    // SAFETY: bounds validated above (base..base+SIZE).
-                    let v = unsafe { core::ptr::read_volatile((base + off) as *const u64) };
-                    if v != 0 {
-                        let hw = (KERNEL_STACK_SIZE - off) as u64;
-                        let old = KSTACK_HW.load(Ordering::Relaxed);
-                        if hw > old {
-                            KSTACK_HW.store(hw, Ordering::Relaxed);
-                            if hw > 40 * 1024 {
-                                use crate::console::putchar;
-                                const MSG: &[u8] = b"KSTACK-HW depth=";
-                                for &b in MSG { putchar(b); }
-                                let mut vv = hw;
-                                if vv == 0 { putchar(b'0'); }
-                                let mut dd = [0u8; 20]; let mut kk = 0;
-                                while vv > 0 { dd[kk] = b'0' + (vv % 10) as u8; kk += 1; vv /= 10; }
-                                while kk > 0 { kk -= 1; putchar(dd[kk]); }
-                                const P: &[u8] = b" pid=";
-                                for &b in P { putchar(b); }
-                                let mut pv = self.pid() as usize;
-                                if pv == 0 { putchar(b'0'); }
-                                let mut pd = [0u8; 10]; let mut pk = 0;
-                                while pv > 0 { pd[pk] = b'0' + (pv % 10) as u8; pk += 1; pv /= 10; }
-                                while pk > 0 { pk -= 1; putchar(pd[pk]); }
-                                const C: &[u8] = b" comm='";
-                                for &b in C { putchar(b); }
-                                for &cb in self.comm() { if cb != 0 { putchar(cb); } }
-                                // sc218 lesson: the region BELOW the first
-                                // nonzero word is a zeroed span (a memset'd
-                                // local or zero-initialised frames) — by
-                                // construction it carries no return
-                                // addresses. The surviving frames of the
-                                // deep chain sit just ABOVE `off`; walk
-                                // upward and print the first kernel-range
-                                // words (deepest surviving return
-                                // addresses, symbolisable with addr2line).
-                                const T: &[u8] = b"' tail:";
-                                for &b in T { putchar(b); }
-                                let mut shown = 0;
-                                let mut o2 = off;
-                                let o_end = off + 4096;
-                                while o2 < o_end && o2 < KERNEL_STACK_SIZE && shown < 40 {
-                                    // SAFETY: in-bounds per loop guard.
-                                    let ra = unsafe { core::ptr::read_volatile((base + o2) as *const u64) };
-                                    if ra >= 0xffffffff_80000000u64 && ra <= 0xffff_ffff_ffff_f000u64 {
-                                        putchar(b' ');
-                                        let mut sh2 = 64;
-                                        while sh2 > 0 {
-                                            sh2 -= 4;
-                                            let nb = ((ra >> sh2) & 0xF) as u8;
-                                            putchar(if nb < 10 { b'0' + nb } else { b'a' + nb - 10 });
-                                        }
-                                        shown += 1;
-                                    }
-                                    o2 += 8;
-                                }
-                                putchar(b'\n');
-                            }
-                        }
-                        break;
-                    }
-                    off += 8;
                 }
             }
 
@@ -5737,6 +4124,19 @@ impl Task {
             #[cfg(feature = "x86_64")]
             let recycle_ok = {
                 const SFR_RSP0_WAIT_JIFFIES: u64 = 3;
+                // ATOMIC-CONTEXT DISCIPLINE (the reference's vfree shape):
+                // this free runs on the exit path (task context) AND from
+                // delayed_put_task_struct — the RCU softirq. The bounded
+                // wait below SPINS for up to 3 jiffies; spinning from the
+                // softirq starves the whole vec=9 delivery on this cpu
+                // (the SOFTIRQ-STUCK face) and any grace period that
+                // depends on it. From atomic context there is NO wait:
+                // one check, and a still-stale rsp0 goes straight to the
+                // withhold arm (leak beats spin — the same contract the
+                // budget-exceeded arm already implements). The wait
+                // remains for the task-context callers (the exit path),
+                // where it is bounded and legal.
+                let atomic_ctx = crate::interrupt::preempt::in_interrupt();
                 let sfr_armed_at = crate::drivers::timer::get_jiffies();
                 loop {
                     let mut stale_cpu: usize = usize::MAX;
@@ -5752,6 +4152,10 @@ impl Task {
                     if stale_cpu == usize::MAX {
                         break true;
                     }
+                    // Atomic context: no spin, no second pass — withhold.
+                    if atomic_ctx {
+                        break false;
+                    }
                     if crate::drivers::timer::get_jiffies()
                         .wrapping_sub(sfr_armed_at)
                         >= SFR_RSP0_WAIT_JIFFIES
@@ -5761,25 +4165,25 @@ impl Task {
                         let n = RSP0_SEEN
                             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         if n < 64 {
-                            crate::dfx::taskdump::taskdump_raw_line(
+                            crate::debug::taskdump::taskdump_raw_line(
                                 b"STACKFREE-LIVE-RSP0 cpu=",
                             );
-                            crate::dfx::taskdump::taskdump_dec(stale_cpu as u64);
-                            crate::dfx::taskdump::taskdump_raw_line(b" top=0x");
+                            crate::debug::taskdump::taskdump_dec(stale_cpu as u64);
+                            crate::debug::taskdump::taskdump_raw_line(b" top=0x");
                             let mut v = stack_top as u64;
                             let mut sh: i32 = 64;
                             while sh > 0 {
                                 sh -= 4;
                                 let nb = ((v >> sh) & 0xF) as u8;
-                                crate::dfx::taskdump::taskdump_raw_line(&[(if nb < 10 {
+                                crate::debug::taskdump::taskdump_raw_line(&[(if nb < 10 {
                                     b'0' + nb
                                 } else {
                                     b'a' + nb - 10
                                 })]);
                             }
-                            crate::dfx::taskdump::taskdump_raw_line(b" freeing_pid=");
-                            crate::dfx::taskdump::taskdump_dec(self.pid() as u64);
-                            crate::dfx::taskdump::taskdump_raw_line(
+                            crate::debug::taskdump::taskdump_raw_line(b" freeing_pid=");
+                            crate::debug::taskdump::taskdump_dec(self.pid() as u64);
+                            crate::debug::taskdump::taskdump_raw_line(
                                 b" (recycle WITHHELD - leaked, never re-carved)\n",
                             );
                         }
@@ -5798,35 +4202,22 @@ impl Task {
                 self.pid(),
             );
 
-            // SCRIBBLE TRAP (oh-launch round 9): paint the whole freed
-            // stack with the poison byte — the slab still recycles freed
-            // stacks, and the early-free race (the dying task executing
-            // its final frames while the slot is already handed onward —
-            // the disabled-cache-reuse comment's own fingerprint: a user
-            // sret restoring a pt_regs written by the NEW owner) predicts
-            // writes into freed stacks. The alloc-side scan names any
-            // non-poison word WITH its previous owner. Armed boots only
-            // (rux:scribble); the paint is the same cost class as the
-            // leg-16 zeroing.
-            // R87 (instrument correction): skip the canary qword at the
-            // bottom — the round-9 paint covered it, so EVERY armed-boot
-            // free tripped stack_cache_free's canary check below and
-            // printed a false STACK-OVERFLOW (fr1: canary read back as
-            // the paint value 0xa5a5...), burying the real overflow
-            // signal under one artifact line per free.
-            // R87 (rsp0 closure): a withheld stack (live rsp0 naming it)
-            // is never recycled — no paint, no cache return.
             if recycle_ok {
-                if crate::trace::EVENT_SCRIBBLE.armed() {
-                    unsafe {
-                        core::ptr::write_bytes(
-                            stack_bottom.add(8),
-                            0xA5,
-                            KERNEL_STACK_SIZE - 8,
-                        );
-                    }
+                // Poison at FREE TIME (before the slab slot is released):
+                // the slot is immediately reusable once kstack_slab_free
+                // clears its map bit, so any post-free treatment (the
+                // deferred-park experiment) poisons the NEXT owner's
+                // live stack — the release DOUBLE-FAULT face. The
+                // deferred recycle needs the slot release deferred with
+                // it (the reference's call_rcu defers BOTH together);
+                // until that lands, poison stays immediate here.
+                if crate::mm::small_alloc::slub_on() {
+                    crate::mm::edges::sa_fill(
+                        stack_bottom as usize,
+                        KERNEL_STACK_SIZE,
+                        crate::mm::small_alloc::POISON_FREE,
+                    );
                 }
-
                 // Return to cache instead of deallocating
                 stack_cache_free(stack_bottom);
             }
@@ -5972,7 +4363,29 @@ impl Task {
             // points into this task's own kernel-stack window; the slot
             // discipline (boxed once, freed only via free_task_slot)
             // keeps the frame alive for the slot's 'static lifetime.
-            Some(unsafe { &mut *p })
+            Some(crate::process::edges::frame_mut(p))
+        } else {
+            None
+        }
+    }
+
+    /// Shared read view of the task's trap frame (round-4 companion to
+    /// `pt_regs_mut`): the PtRegs-sized window at the top of its own
+    /// kernel stack, for diagnostic readers that must not mutate.
+    ///
+    /// Same layout contract as `pt_regs()`/`pt_regs_mut()` (the stack
+    /// is allocated with the task slot and the frame lives at its
+    /// fixed top offset); the reference is shared, so concurrent reads
+    /// while another CPU runs the task see a frame mid-flight — the
+    /// caller's diagnostic-read contract.
+    #[inline]
+    pub fn pt_regs_ref(&self) -> Option<&'static super::super::arch::pt_regs::PtRegs> {
+        if self.kernel_stack.is_some() {
+            let p = self.pt_regs();
+            // SAFETY: kernel_stack is Some, so pt_regs() is non-null and
+            // points into this task's own kernel-stack window (same
+            // argument as pt_regs_mut); shared reads only.
+            Some(crate::process::edges::frame_ref(p))
         } else {
             None
         }
@@ -6379,9 +4792,9 @@ impl Task {
     /// - `child`: Child process pointer to add
     pub fn add_child(&self, child: *mut Task) {
         let _lock = PROCESS_TREE_LOCK.lock();
-        // SAFETY: caller contract above — child is a valid task pointer;
+        // Caller contract above — child is a valid task pointer;
         // PROCESS_TREE_LOCK is held for the whole link operation.
-        let c = unsafe { &mut *child };
+        let c = crate::process::edges::borrow_task_mut(child);
 
         // R9 tripwire: linking an ALREADY-LINKED child double-links it —
         // one unlink leaves the other parent's list dangling, and the
@@ -6415,10 +4828,11 @@ impl Task {
         c.parent_children_head = &self.children as *const _ as *mut ListHead;
 
         // Link child's sibling to parent's children list
-        // Use add_tail to add to list end
-        // SAFETY: the sibling node is initialized (child not yet linked)
-        // and the head is self's live children list; tree lock held.
-        unsafe { c.sibling.add_tail(&self.children as *const _ as *mut ListHead) };
+        // (add_tail; tree lock held — INV-PROC-LIST-1).
+        crate::process::task::list_add_tail(
+            &mut c.sibling,
+            &self.children as *const _ as *mut ListHead,
+        );
     }
 
     /// Remove child from process tree
@@ -6430,13 +4844,13 @@ impl Task {
     /// - `child`: Child process pointer to remove
     pub fn remove_child(&self, child: *mut Task) {
         let _lock = PROCESS_TREE_LOCK.lock();
-        // SAFETY: caller contract above — child is valid and linked
-        // here; PROCESS_TREE_LOCK is held for the whole unlink.
-        let c = unsafe { &mut *child };
+        // Caller contract above — child is valid and linked here;
+        // PROCESS_TREE_LOCK is held for the whole unlink.
+        let c = crate::process::edges::borrow_task_mut(child);
 
         // Remove child's sibling from parent's children list
-        // SAFETY: the node is linked (contract); tree lock held.
-        unsafe { c.sibling.del() };
+        // (the node is linked per contract; tree lock held).
+        crate::process::task::list_del(&mut c.sibling);
 
         // Reinitialize sibling list (prevent dangling pointer)
         c.sibling.init();
@@ -6446,6 +4860,12 @@ impl Task {
 
         // Clear parent children list head pointer
         c.parent_children_head = ptr::null_mut();
+
+        // leg-29A invariant (kept from the retired periodic scanner):
+        // a cleared parent link must leave BOTH the pointer and the
+        // list-head empty — a non-null remainder is the E8-REPAR
+        // unlinked-snapshot shape that once faulted the subreaper walk.
+        debug_assert!(c.parent.is_none() && c.parent_children_head.is_null());
     }
 
     /// E8-REPAR: collect `self`'s children into `out`, PINNING each one
@@ -6470,20 +4890,19 @@ impl Task {
     pub fn collect_children_pinned(&self, out: &mut alloc::vec::Vec<*mut Task>) {
         let _lock = PROCESS_TREE_LOCK.lock();
         let head = &self.children as *const _ as *mut ListHead;
-        // SAFETY: head is self's live children list; the walk holds
-        // PROCESS_TREE_LOCK, so every node stays linked for the walk.
-        unsafe {
-            ListHead::for_each(head, |node| {
-                let task_ptr = Task::from_sibling_node(node);
-                // SAFETY: task_ptr owns this sibling node, which the tree
-                // lock keeps linked — the task page cannot be freed from
-                // under this shared reference mid-walk.
-                (*task_ptr)
-                    .task_refcnt
-                    .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-                out.push(task_ptr);
-            });
-        }
+        // head is self's live children list; the walk holds
+        // PROCESS_TREE_LOCK, so every node stays linked for the walk
+        // (INV-PROC-LIST-1).
+        crate::process::task::list_for_each(head, |node| {
+            let task_ptr = Task::from_sibling_node(node);
+            // task_ptr owns this sibling node, which the tree lock keeps
+            // linked — the task page cannot be freed mid-walk
+            // (INV-PROC-BORROW-1).
+            crate::process::edges::borrow_task(task_ptr)
+                .task_refcnt
+                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+            out.push(task_ptr);
+        });
     }
 
     /// E8-REPAR: atomically move `child` from `self`'s children list to
@@ -6509,24 +4928,28 @@ impl Task {
     /// `child` is pinned by the caller; `dest` is pinned by the caller.
     pub fn move_child(&self, child: *mut Task, dest: *mut Task) -> bool {
         let _lock = PROCESS_TREE_LOCK.lock();
-        // SAFETY: caller contract above — child and dest are valid,
-        // pinned tasks; PROCESS_TREE_LOCK is held for the whole move.
-        let (c, d) = unsafe { (&mut *child, &mut *dest) };
+        // Caller contract above — child and dest are valid, pinned
+        // tasks; PROCESS_TREE_LOCK is held for the whole move.
+        let c = crate::process::edges::borrow_task_mut(child);
+        let d = crate::process::edges::borrow_task_mut(dest);
         let still_ours = c.parent == Some(self as *const Task)
             && c.parent_children_head == &self.children as *const _ as *mut ListHead;
         if !still_ours {
             return false;
         }
-        // Unlink — the same mutations remove_child performs.
-        // SAFETY: node is linked here (validated above); tree lock held.
-        unsafe { c.sibling.del() };
+        // Unlink — the same mutations remove_child performs (the node
+        // is linked here per the validation above; tree lock held).
+        crate::process::task::list_del(&mut c.sibling);
         c.sibling.init();
         // Relink — the same mutations add_child performs.
         c.parent = Some(dest as *const Task);
         c.parent_children_head = &d.children as *const _ as *mut ListHead;
-        // SAFETY: c.sibling was just re-initialized; d's children head is
-        // live (dest pinned); tree lock held.
-        unsafe { c.sibling.add_tail(&d.children as *const _ as *mut ListHead) };
+        // c.sibling was just re-initialized; d's children head is live
+        // (dest pinned); tree lock held.
+        crate::process::task::list_add_tail(
+            &mut c.sibling,
+            &d.children as *const _ as *mut ListHead,
+        );
         // E8-REPAR root cause (leg-29A): the moved child's thread-group
         // MEMBERS carry parent SNAPSHOTS (thread_group_join copies the
         // leader's parent verbatim; nothing maintained them), so a
@@ -6534,7 +4957,7 @@ impl Task {
         // memory that gets reaped and recycled while the members live.
         // The member's own exit then walks release_task's
         // parent_ptr()/remove_child through freed memory (the sc304
-        // signal-Arc Oops family; reproduced by rux:treehunt (retired dfx=treehunt) +
+        // signal-Arc Oops family; reproduced by
         // test/subreap_churn.c as TREE-SNAP-STALE). Refresh every
         // member's snapshot to the new dest under this same lock hold —
         // the ring walk is the same bounded pattern the reparent member
@@ -6546,14 +4969,15 @@ impl Task {
             && !m.is_null()
             && guard < 65536
         {
-            // SAFETY: ring members stay linked while PROCESS_TREE_LOCK is
-            // held (join/leave both take it); the walk is bounded.
-            unsafe {
-                if (*m).group_leader == child {
-                    (*m).parent = Some(dest as *const Task);
-                    (*m).parent_children_head = ptr::null_mut();
+            // Ring members stay linked while PROCESS_TREE_LOCK is held
+            // (join/leave both take it); the walk is bounded.
+            {
+                let m_ref = crate::process::edges::borrow_task_mut(m);
+                if m_ref.group_leader == child {
+                    m_ref.parent = Some(dest as *const Task);
+                    m_ref.parent_children_head = ptr::null_mut();
                 }
-                m = (*m).next_thread_ptr();
+                m = m_ref.next_thread_ptr();
             }
             guard += 1;
         }
@@ -6579,16 +5003,16 @@ impl Task {
     /// for_each_group_child's critical section); `child` is a valid,
     /// pinned-or-otherwise-still-linked Task.
     pub fn claim_child_locked(child: *mut Task) -> bool {
-        // SAFETY: caller holds PROCESS_TREE_LOCK and vouches for `child`.
-        let c = unsafe { &mut *child };
+        // Caller holds PROCESS_TREE_LOCK and vouches for `child`.
+        let c = crate::process::edges::borrow_task_mut(child);
         if c.parent.is_none() {
             return false; // already claimed / never linked
         }
         // Unlink from the CURRENT list — the child's own sibling pointers
         // are the ground truth for which list the node is on, so del()
-        // heals the owner's list without naming it.
-        // SAFETY: node is linked (parent was Some); tree lock held.
-        unsafe { c.sibling.del() };
+        // heals the owner's list without naming it (node is linked:
+        // parent was Some; tree lock held).
+        crate::process::task::list_del(&mut c.sibling);
         c.sibling.init();
         c.parent = None;
         c.parent_children_head = ptr::null_mut();
@@ -6609,16 +5033,15 @@ impl Task {
     {
         let _lock = PROCESS_TREE_LOCK.lock();
         let head = &self.children as *const _ as *mut ListHead;
-        // SAFETY: head is self's live children list; the tree lock is
-        // held, so every node stays linked for the whole walk.
-        unsafe {
-            ListHead::for_each(head, |node| {
-                let task_ptr = Task::from_sibling_node(node);
-                // SAFETY: the node owns this Task and the tree lock keeps
-                // it linked (its parent cannot release it mid-walk).
-                f(&*task_ptr);
-            });
-        }
+        // head is self's live children list; the tree lock is held, so
+        // every node stays linked for the whole walk
+        // (INV-PROC-LIST-1).
+        crate::process::task::list_for_each(head, |node| {
+            let task_ptr = Task::from_sibling_node(node);
+            // The node owns this Task and the tree lock keeps it linked
+            // (its parent cannot release it mid-walk).
+            f(crate::process::edges::borrow_task(task_ptr));
+        });
     }
 
     /// Iterate the children of EVERY member of the caller's thread group.
@@ -6647,19 +5070,18 @@ impl Task {
         let mut member = start;
         let mut guard = 0u32;
         loop {
-            // SAFETY: ring members stay linked under PROCESS_TREE_LOCK.
-            let head = unsafe { &(*member).children as *const _ as *mut ListHead };
-            // SAFETY: head is that member's live children list; tree lock
-            // held for the whole walk.
-            unsafe {
-                ListHead::for_each(head, |node| {
-                    f(Task::from_sibling_node(node));
-                });
-            }
+            // Ring members stay linked under PROCESS_TREE_LOCK.
+            let head = &crate::process::edges::borrow_task(member).children
+                as *const _ as *mut ListHead;
+            // head is that member's live children list; tree lock held
+            // for the whole walk (INV-PROC-LIST-1).
+            crate::process::task::list_for_each(head, |node| {
+                f(Task::from_sibling_node(node));
+            });
             // Ring walk (next_thread_ptr heals a NULL to self — a
-            // single-threaded task terminates on the first step).
-            // SAFETY: same ring-liveness contract as above.
-            member = unsafe { (*member).next_thread_ptr() };
+            // single-threaded task terminates on the first step; same
+            // ring-liveness contract as above).
+            member = crate::process::edges::borrow_task(member).next_thread_ptr();
             if member == start || member.is_null() {
                 break;
             }
@@ -6685,16 +5107,15 @@ impl Task {
         let _lock = PROCESS_TREE_LOCK.lock();
         let head = &self.children as *const _ as *mut ListHead;
         let mut result = None;
-        // SAFETY: head is self's live children list; tree lock held.
-        unsafe {
-            ListHead::for_each(head, |node| {
-                let task_ptr = Task::from_sibling_node(node);
-                // SAFETY: node owns this Task; tree lock keeps it linked.
-                if (*task_ptr).pid == pid {
-                    result = Some(task_ptr);
-                }
-            });
-        }
+        // head is self's live children list; tree lock held
+        // (INV-PROC-LIST-1).
+        crate::process::task::list_for_each(head, |node| {
+            let task_ptr = Task::from_sibling_node(node);
+            // node owns this Task; tree lock keeps it linked.
+            if crate::process::edges::borrow_task(task_ptr).pid == pid {
+                result = Some(task_ptr);
+            }
+        });
         result
     }
 
@@ -6706,12 +5127,10 @@ impl Task {
         let _lock = PROCESS_TREE_LOCK.lock();
         let head = &self.children as *const _ as *mut ListHead;
         let mut count = 0;
-        // SAFETY: head is self's live children list; tree lock held.
-        unsafe {
-            ListHead::for_each(head, |_| {
-                count += 1;
-            });
-        }
+        // head is self's live children list; tree lock held.
+        crate::process::task::list_for_each(head, |_| {
+            count += 1;
+        });
         count
     }
 
@@ -6878,24 +5297,21 @@ impl Task {
         // and reset its action to default before queueing, so the normal
         // delivery scan picks it up no matter what the target did.
         const SIGSYS: i32 = 31;
-        // SAFETY: seccomp_kill is invoked on the CURRENT task from the
-        // syscall gate (or on a fork-fresh child before it is shared);
-        // the raw-pointer write mirrors how other &self helpers on Task
-        // mutate plain fields under &self (the Task is never const).
-        let task = self as *const Task as *mut Task;
-        unsafe {
-            (*task).sigmask &= !(1u64 << (SIGSYS - 1));
-        }
+        // seccomp_kill is invoked on the CURRENT task from the syscall
+        // gate (or on a fork-fresh child before it is shared); the
+        // plain-field write goes through the same aliasing edge other
+        // &self helpers use (the Task is never const —
+        // INV-PROC-BORROW-1's current-task arm).
+        crate::process::edges::borrow_task_mut(self as *const Task as *mut Task)
+            .sigmask &= !(1u64 << (SIGSYS - 1));
         if let Some(sig_struct) = self.signal.as_ref() {
             let _ = sig_struct.set_action(SIGSYS, crate::signal::SigAction::new());
         }
         self.pending.add(SIGSYS);
         self.set_ti_flag(TIF_SIGPENDING);
-        // SAFETY: signal_wake_up takes a valid task pointer; this method is
+        // signal_wake_up takes a valid task pointer; this method is
         // called with &self of a live task.
-        unsafe {
-            crate::signal::signal_wake_up(self as *const Task as *mut Task);
-        }
+        crate::signal::signal_wake_up(self as *const Task as *mut Task);
     }
 
     /// This task's pid inside its own pid namespace (gettid view).
@@ -6920,6 +5336,28 @@ impl Task {
     /// cgroup v2 memory controller: bytes currently charged on behalf of
     /// this task (see field docs).
     #[inline]
+    // ==================== ACTIVE instrumentation (debug builds) ===
+
+    /// Push a kretprobe/function-graph instance. True = pushed (false
+    /// = the stack is full — the caller must NOT rewrite the return
+    /// address).
+    #[cfg(feature = "debug-active")]
+    pub fn ret_stack_push(&self, inst: crate::trace::kprobe::RetInstance) -> bool {
+        self.kr_ret_stack.push(inst)
+    }
+
+    /// Pop the innermost kretprobe/function-graph instance.
+    #[cfg(feature = "debug-active")]
+    pub fn ret_stack_pop(&self) -> Option<crate::trace::kprobe::RetInstance> {
+        self.kr_ret_stack.pop()
+    }
+
+    /// The current stack depth (the function_graph nesting depth).
+    #[cfg(feature = "debug-active")]
+    pub fn ret_stack_len(&self) -> usize {
+        self.kr_ret_stack.len()
+    }
+
     pub fn cgroup_mem_charged(&self) -> u64 {
         self.cgroup_mem_charged.load(Ordering::Acquire)
     }
@@ -6977,7 +5415,7 @@ pub mod task_offsets {
     use super::*;
 
     pub const TI_FLAGS: usize = core::mem::offset_of!(Task, ti_flags);
-    pub const TI_PREEMPT_COUNT: usize = core::mem::offset_of!(Task, ti_preempt_count);
+    // (TI_PREEMPT_COUNT removed — PER-CPU MIGRATION: no task field.)
     pub const TI_KERNEL_SP: usize = core::mem::offset_of!(Task, ti_kernel_sp);
     pub const TI_USER_SP: usize = core::mem::offset_of!(Task, ti_user_sp);
     pub const TI_CPU: usize = core::mem::offset_of!(Task, ti_cpu);
@@ -7008,6 +5446,11 @@ pub mod task_offsets {
     // stale again.
     pub const TASK_CHILDREN: usize = core::mem::offset_of!(Task, children);
     pub const TASK_SIBLING: usize = core::mem::offset_of!(Task, sibling);
+    // KP-RING diag (x86 trap printer): raw offsets of the thread-group
+    // ring fields (private to Task; offset_of! inside the module is legal).
+    pub const TASK_GROUP_LEADER: usize = core::mem::offset_of!(Task, group_leader);
+    pub const TASK_NEXT_THREAD: usize = core::mem::offset_of!(Task, next_thread);
+    pub const TASK_NR_THREADS: usize = core::mem::offset_of!(Task, nr_threads);
 
     // oh-crash 98th (SPINLOCK-STUCK holder hunt): the DEADLOCK face's
     // wedge locks sit at page-aligned bases + 0x6dc/0xadc/0xedc inside
@@ -7040,4 +5483,86 @@ pub fn get_current_fdtable() -> Option<&'static crate::fs::FdTable> {
         Some(c) => c.try_fdtable(),
         None => None,
     }
+}
+
+// Repatriated from the audited process edges file (unsafe-home2): the
+// trap-frame user-PC reader (INV-PROC-PTRD-1), the wake/notify pid deref,
+// the PROCESS_TREE_LOCK-serialized list wrappers (INV-PROC-LIST-1) and
+// the journal-handle clear arm (INV-PROC-JOURNAL-1) are all fully safe
+// over the verified borrow_task edge primitives. Bodies verbatim.
+
+/// The user program counter of a trap frame (arch word, cfg-split).
+///
+/// INV-PROC-PTRD-1: `pr` is a shared read view of a live task's own
+/// trap frame (from `Task::pt_regs_ref`); reading the arch's user-PC
+/// word is a plain load of a `Copy` register struct.
+#[inline]
+pub fn pt_user_pc(pr: &crate::arch::pt_regs::PtRegs) -> u64 {
+    #[cfg(feature = "x86_64")]
+    {
+        pr.rip
+    }
+    #[cfg(feature = "riscv64")]
+    {
+        pr.epc
+    }
+    #[cfg(feature = "aarch64")]
+    {
+        pr.pc
+    }
+}
+
+
+// ---- intrusive tree-list linkage --------------------------------------
+// ListHead's add/add_tail/del/for_each are unsafe fns (intrusive-list
+// surgery on raw nodes). The process tree serializes every one of its
+// link operations under PROCESS_TREE_LOCK; these wrappers carry that
+// proof once.
+
+/// Link `node` at the tail of `head`'s list.
+///
+/// INV-PROC-LIST-1: the caller holds PROCESS_TREE_LOCK (or owns both
+/// nodes pre-publication — the fork-build path); `node` is an
+/// initialized ListHead not currently linked elsewhere, and `head` is a
+/// live list head.
+#[inline]
+pub fn list_add_tail(node: &mut crate::list::ListHead, head: *mut crate::list::ListHead) {
+    // INV-LIST-1 (list.rs's safe API, INV-LIST-RAW-1 edge): lock-held
+    // (or pre-publication) link of an initialized node into a live head.
+    node.add_tail(head)
+}
+
+
+/// Unlink `node` from its list.
+///
+/// INV-PROC-LIST-1 (unlink arm): the caller holds PROCESS_TREE_LOCK and
+/// `node` is currently linked in a list whose neighbors are live.
+#[inline]
+pub fn list_del(node: &mut crate::list::ListHead) {
+    // INV-LIST-1 (list.rs's safe API, INV-LIST-RAW-1 edge): lock-held
+    // unlink of a linked node.
+    node.del()
+}
+
+
+/// Walk `head`'s list, handing each node pointer to `f`.
+///
+/// INV-PROC-LIST-1 (walk arm): the caller holds the lock that
+/// serializes link/unlink on `head` for the whole walk; `f` must not
+/// store the node pointer past its return.
+#[inline]
+pub fn list_for_each<F>(head: *mut crate::list::ListHead, f: F)
+where
+    F: FnMut(*mut crate::list::ListHead),
+{
+    // INV-LIST-1 (list.rs's safe API, INV-LIST-RAW-1 edge): lock-held
+    // walk of a live list.
+    crate::list::ListHead::for_each(head, f)
+}
+
+
+/// Deref a task pointer for the wake/notify family (the (*task) sites).
+#[inline]
+pub fn task_pid_of(task: *mut Task) -> u32 {
+    borrow_task(task).pid()
 }

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """timer_probe_boot.py — boot the Rux kernel with timer_probe on a cold
 copy of the Ubuntu disk, stream the serial log, report the verdict.
 

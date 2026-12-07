@@ -50,6 +50,8 @@
 //! down the mm before fds, so the region's last page reference is dropped
 //! by binder_close — the io_uring ring lifetime model.
 
+#![forbid(unsafe_code)]
+use crate::ipc::edges::pt_walk;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -231,6 +233,7 @@ const _: () = assert!(core::mem::size_of::<BinderWriteRead>() == 48);
 
 /// struct flat_binder_object (24 bytes on LP64)
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct FlatBinderObject {
     pub hdr_type: u32,
     pub flags: u32,
@@ -369,8 +372,12 @@ fn align8(v: usize) -> usize {
 ///
 /// Reads/writes stay volatile exactly as before the conversion (the
 /// buffer is concurrently observable through the target's user mapping).
-/// Misaligned object offsets were UB-shaped volatile reads before; now
-/// they are a clean None -> BR_FAILED_REPLY.
+/// Object offsets follow the reference's alignment rule — 4 bytes
+/// (`binder_get_object`: `IS_ALIGNED(offset, sizeof(u32))`); an object
+/// at a 4 mod 8 offset is ordinary Parcel layout and is gathered and
+/// scattered bytewise into and out of an aligned local (the reference's
+/// copy-out/translate/copy-back), so no misaligned reference is ever
+/// materialized and no legal transaction is refused.
 struct TxnBlock {
     /// Kernel-side base of the whole binder buffer allocation
     /// (BinderAlloc::kvirt). Never handed out except by the audited
@@ -383,8 +390,6 @@ struct TxnBlock {
     /// Parcel payload size (the [data] sub-area, unaligned tail is fine —
     /// only align8() sizes are reserved).
     data_size: usize,
-    /// Offsets-array size in bytes (8-aligned by the caller marshalling).
-    offsets_size: usize,
     /// Extra/sg area payload size (sg buffers + optional secctx string).
     extra_size: usize,
     /// Target-user base of the whole allocation (BinderAlloc::user_base);
@@ -417,7 +422,6 @@ impl TxnBlock {
             alloc_len,
             block_off,
             data_size,
-            offsets_size,
             extra_size,
             user_base,
             layout_end: block_off
@@ -453,11 +457,9 @@ impl TxnBlock {
         if !self.span_ok(abs, len) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — [abs, abs+len) is inside the
-        // exclusively-owned in-flight block (span_ok checked both the
-        // layout and the allocation bounds), and the slice aliases no
-        // other live reference: the TxnBlock is the sole window.
-        Some(unsafe { core::slice::from_raw_parts_mut(self.base.add(abs), len) })
+        // INV-BINDER-BLOCKVIEW — span_ok checked; sole window (the
+        // audited edge performs the view).
+        Some(crate::ipc::edges::block_window(self.base, abs, len))
     }
 
     /// Volatile-read one u32 at data-area offset `at`.
@@ -466,8 +468,8 @@ impl TxnBlock {
         if !self.span_ok(abs, 4) || !self.aligned(abs, 4) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — span_ok + 4-alignment checked.
-        Some(unsafe { core::ptr::read_volatile((self.base.add(abs)) as *const u32) })
+        // INV-BINDER-BLOCKVIEW — span_ok + 4-alignment checked.
+        Some(crate::ipc::edges::block_read_u32(self.base, abs))
     }
 
     /// Volatile-write one u32 at data-area offset `at`.
@@ -476,68 +478,53 @@ impl TxnBlock {
         if !self.span_ok(abs, 4) || !self.aligned(abs, 4) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — span_ok + 4-alignment checked.
-        unsafe { core::ptr::write_volatile((self.base.add(abs)) as *mut u32, v) };
+        // INV-BINDER-BLOCKVIEW — span_ok + 4-alignment checked.
+        crate::ipc::edges::block_write_u32(self.base, abs, v);
         Some(())
     }
 
     /// Volatile-read one `Copy` POD at data-area offset `at`
-    /// (BinderBufferObject / BinderFdArrayObject reads; sizes match
-    /// binder_object_size for their types).
+    /// (BinderBufferObject / BinderFdArrayObject / FlatBinderObject
+    /// reads; sizes match binder_object_size for their types). The
+    /// alignment rule is the reference's binder_get_object one — 4 bytes
+    /// (`IS_ALIGNED(offset, sizeof(u32))`): a flat object at a 4 mod 8
+    /// offset is ordinary libbinder Parcel layout, so no natural-
+    /// alignment demand is made here (the edge gathers bytewise).
     fn data_obj<T: Copy>(&self, at: usize) -> Option<T> {
         let abs = self.block_off.checked_add(at)?;
-        if !self.span_ok(abs, core::mem::size_of::<T>())
-            || !self.aligned(abs, core::mem::align_of::<T>())
-        {
+        if !self.span_ok(abs, core::mem::size_of::<T>()) || !self.aligned(abs, 4) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — span_ok (bounds) + native
-        // alignment checked; T is Copy so a by-value volatile read has
-        // no drop glue half-value hazard.
-        Some(unsafe { core::ptr::read_volatile((self.base.add(abs)) as *const T) })
+        // INV-BINDER-BLOCKVIEW — span_ok + 4-alignment checked; T is
+        // Copy (no drop glue hazard on the bytewise volatile gather).
+        Some(crate::ipc::edges::block_read_obj(self.base, abs))
     }
 
-    /// Volatile-write one `Copy` POD back at data-area offset `at`.
+    /// Volatile-write one `Copy` POD back at data-area offset `at`
+    /// (same 4-byte rule as `data_obj`; bytewise scatter).
     fn write_data_obj<T: Copy>(&self, at: usize, v: T) -> Option<()> {
         let abs = self.block_off.checked_add(at)?;
-        if !self.span_ok(abs, core::mem::size_of::<T>())
-            || !self.aligned(abs, core::mem::align_of::<T>())
-        {
+        if !self.span_ok(abs, core::mem::size_of::<T>()) || !self.aligned(abs, 4) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — span_ok + native alignment
-        // checked; exclusive block ownership (see struct doc).
-        unsafe { core::ptr::write_volatile((self.base.add(abs)) as *mut T, v) };
+        // INV-BINDER-BLOCKVIEW — span_ok + 4-alignment checked;
+        // exclusive block ownership (see struct doc).
+        crate::ipc::edges::block_write_obj(self.base, abs, v);
         Some(())
-    }
-
-    /// Materialize `&mut T` at data-area offset `at` for a caller that
-    /// rewrites fields (FlatBinderObject translation). Alignment +
-    /// bounds checked; the block is exclusively owned by this txn.
-    fn data_obj_mut<T>(&mut self, at: usize) -> Option<&mut T> {
-        let abs = self.block_off.checked_add(at)?;
-        if !self.span_ok(abs, core::mem::size_of::<T>())
-            || !self.aligned(abs, core::mem::align_of::<T>())
-        {
-            return None;
-        }
-        // SAFETY: INV-BINDER-BLOCKVIEW — span_ok + native alignment
-        // checked; no other reference into the block exists (struct
-        // doc); T is a plain repr(C) struct (any bit pattern valid).
-        Some(unsafe { &mut *(self.base.add(abs) as *mut T) })
     }
 
     /// Volatile-read the i-th entry of the offsets array (sender-
     /// controlled usize; the caller re-validates it against data_size).
+    /// The offsets array starts 8-aligned, but the entries are read with
+    /// the reference's plain-copy rule, so only 4-byte alignment is
+    /// demanded of the entry's address.
     fn offsets_entry(&self, i: usize) -> Option<usize> {
         let abs = self.block_off + self.offsets_base + i.checked_mul(8)?;
-        if !self.span_ok(abs, 8) || !self.aligned(abs, 8) {
+        if !self.span_ok(abs, 8) || !self.aligned(abs, 4) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — span_ok + 8-alignment checked.
-        Some(unsafe {
-            core::ptr::read_volatile((self.base.add(abs)) as *const u64) as usize
-        })
+        // INV-BINDER-BLOCKVIEW — span_ok + 4-alignment checked.
+        Some(crate::ipc::edges::block_read_u64(self.base, abs) as usize)
     }
 
     /// Write the secctx string (+ NUL) at extra-area offset `at`.
@@ -548,12 +535,9 @@ impl TxnBlock {
         if !self.span_ok(abs, total) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — span_ok checked; dst is inside
-        // the exclusively-owned block, src is a shared slice.
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(abs), bytes.len());
-            core::ptr::write_volatile(self.base.add(abs + bytes.len()), 0u8);
-        }
+        // INV-BINDER-BLOCKVIEW — span_ok checked; dst inside the
+        // exclusive block, src a shared slice.
+        crate::ipc::edges::block_copy_bytes_nul(self.base, abs, bytes);
         Some(())
     }
 
@@ -564,8 +548,8 @@ impl TxnBlock {
         if !self.span_ok(abs, len) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — span_ok checked; sole window.
-        Some(unsafe { core::slice::from_raw_parts_mut(self.base.add(abs), len) })
+        // INV-BINDER-BLOCKVIEW — span_ok checked; sole window.
+        Some(crate::ipc::edges::block_window(self.base, abs, len))
     }
 
     /// Copy `len` bytes from user `src_user` into the extra (sg) area at
@@ -638,17 +622,7 @@ struct ParentWindow<'a> {
     len: usize,
 }
 
-/// INV-BINDER-STAGE-POD (unsafe-slim r3c): bytewise view of a `Copy`
-/// repr(C) struct for staging into the read buffer (BinderTransactionData
-/// payloads). One audited span replaces the inline from_raw_parts cast.
-#[inline]
-fn pod_bytes<T: Copy>(v: &T) -> &[u8] {
-    // SAFETY: T is Copy (no drop glue) and a plain POD payload struct;
-    // reading size_of::<T>() bytes through a valid &T reference is a
-    // view of the object's own representation. (Call sites assert the
-    // layout with `const _: () = assert!(size_of::<T>() == N)`.)
-    unsafe { core::slice::from_raw_parts(v as *const T as *const u8, core::mem::size_of::<T>()) }
-}
+use crate::ipc::edges::pod_bytes;
 
 impl ParentWindow<'_> {
     /// Volatile-read one u32 at window offset `at`.
@@ -657,9 +631,9 @@ impl ParentWindow<'_> {
         if !self.block.span_ok(a, 4) || !self.block.aligned(a, 4) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — the window was resolved against
-        // the extra-area bounds and this access re-checks both bounds.
-        Some(unsafe { core::ptr::read_volatile(self.block.base.add(a) as *const u32) })
+        // INV-BINDER-BLOCKVIEW — the window was resolved against the
+        // extra-area bounds and this access re-checks both bounds.
+        Some(crate::ipc::edges::block_read_u32(self.block.base, a))
     }
 
     /// Volatile-write one u32 at window offset `at`.
@@ -668,8 +642,8 @@ impl ParentWindow<'_> {
         if !self.block.span_ok(a, 4) || !self.block.aligned(a, 4) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — same contract as u32_at.
-        unsafe { core::ptr::write_volatile(self.block.base.add(a) as *mut u32, v) };
+        // INV-BINDER-BLOCKVIEW — same contract as u32_at.
+        crate::ipc::edges::block_write_u32(self.block.base, a, v);
         Some(())
     }
 
@@ -680,8 +654,8 @@ impl ParentWindow<'_> {
         if !self.block.span_ok(a, 8) || !self.block.aligned(a, 8) {
             return None;
         }
-        // SAFETY: INV-BINDER-BLOCKVIEW — same contract as u32_at.
-        unsafe { core::ptr::write_volatile(self.block.base.add(a) as *mut u64, v) };
+        // INV-BINDER-BLOCKVIEW — same contract as u32_at.
+        crate::ipc::edges::block_write_u64(self.block.base, a, v);
         Some(())
     }
 }
@@ -708,7 +682,7 @@ struct NodeState {
     async_todo: VecDeque<Arc<BinderTxn>>,
 }
 
-struct BinderNode {
+pub(super) struct BinderNode {
     id: u64,
     ptr: u64,
     cookie: u64,
@@ -760,8 +734,9 @@ impl BinderNode {
     /// proof that WORLD is held — NodeState is mutated only under WORLD.
     #[allow(clippy::mut_from_ref)]
     fn st(&self, _held: &World) -> &mut NodeState {
-        // SAFETY: WORLD held (token proof); single mutator at a time.
-        unsafe { &mut *self.st.get() }
+        // INV-BINDER-HELD — WORLD held (token proof); the audited edge
+        // performs the access.
+        crate::ipc::edges::cell_mut(&self.st)
     }
 }
 
@@ -1096,17 +1071,6 @@ fn sweep_stale_async(
             continue;
         }
         if let Some(t) = b.txn.take() {
-            // leg-30B AMS46: the 30 s stale-buffer reclaim acted on a
-            // traced txn — the receiver read it but never BC_FREE'd it
-            // (userspace leak shape), or it held the slot the traced
-            // StartUser needs.
-            if ams46_on() && ams46_txns_contains(t.id) {
-                crate::pr_warn!(
-                    "AMS46 SWEEP-RECLAIM txn{} code={} (delivered but never freed)",
-                    t.id,
-                    t.code
-                );
-            }
             if t.holds_async_slot(world) {
                 slot_holders.push(t);
             }
@@ -1133,13 +1097,6 @@ fn sweep_stale_async(
                     let (ct, _pref) = drain_deliver_parked_txn(world, &h, &tp);
                     if let Some(ct) = ct {
                         wake_out.push(ct);
-                    }
-                    if ams46_on() && ams46_txns_contains(h.id) {
-                        crate::pr_warn!(
-                            "AMS46 SWEEP slot txn{} -> txn{} (parked code-46 DELIVERED by sweep drain)",
-                            t.id,
-                            h.id
-                        );
                     }
                 }
                 None => {
@@ -1216,16 +1173,6 @@ fn sweep_silent_txns(
                 let Work::Transaction(t) = &wk else {
                     unreachable!("retire only set for Transaction");
                 };
-                // leg-30B AMS46: the traced StartUser sat UNDELIVERED on
-                // the proc todo past the 30 s silence window — the
-                // kernel-side drop shape for Gate 1.
-                if ams46_on() && ams46_txns_contains(t.id) {
-                    crate::pr_warn!(
-                        "AMS46 RETIRED(proc-todo) txn{} age={}js — DROPPED undelivered",
-                        t.id,
-                        now.wrapping_sub(t.enq_j)
-                    );
-                }
                 { t.set_holds_async_slot(world, false) };
                 if t.flags & TF_ONE_WAY == 0 {
                     wakes.extend({ dead_reply_to_sender(world, p, t) });
@@ -1258,15 +1205,6 @@ fn sweep_silent_txns(
                 if { t.holds_async_slot(world) } {
                     slot_vacated = true;
                 }
-                // leg-30B AMS46: parked past the silence window without
-                // ever being delivered — the other kernel-side drop.
-                if ams46_on() && ams46_txns_contains(t.id) {
-                    crate::pr_warn!(
-                        "AMS46 RETIRED(async-park) txn{} age={}js — DROPPED parked behind slot holder",
-                        t.id,
-                        now.wrapping_sub(t.enq_j)
-                    );
-                }
                 { t.set_holds_async_slot(world, false) };
                 { finish_work(world, p, Work::Transaction(t)) };
                 retired += 1;
@@ -1280,13 +1218,6 @@ fn sweep_silent_txns(
                         Some(h) => {
                             h.set_holds_async_slot(world, true);
                             let tp = h.to_proc.clone();
-                            let hid = h.id;
-                            if ams46_on() && ams46_txns_contains(hid) {
-                                crate::pr_warn!(
-                                    "AMS46 slot -> txn{} (retire handoff DELIVERED parked code-46)",
-                                    hid
-                                );
-                            }
                             // leg-32B: child-thread preference for the
                             // handed-on parked txn (see
                             // drain_deliver_parked_txn); the proc-todo
@@ -1326,16 +1257,6 @@ pub(crate) fn binder_sareg_samgr_pid() -> u32 {
     SAREG_SAMGR_PID_PUB.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// 105th: second-level gate for the legacy binder PRINT probes
-/// (SAREG/SACSA/SLRD/SLTX/btx/payload-head). Their ~7k lines/boot of
-/// emit-lock traffic inflate the very latencies they measure — the QPICK
-/// census measured a ~3 ms sender-build window with them armed.
-/// rux:bindertrace (retired dfx=bindertrace) now arms ONLY the passive census (BRTT/QPICK stamps);
-/// the print family additionally needs cmdline `binderprobe=1`
-/// (forkprof/syscost-style cmdline key, NOT a new dfx switch).
-fn binder_probe_on() -> bool {
-    crate::cmdline::get_param("binderprobe").as_deref() == Some("1")
-}
 
 // ============================================================================
 // 105th RTT census (rux:bindertrace (retired dfx=bindertrace)) — the SA-chain round-trip split.
@@ -1408,7 +1329,7 @@ mod rtt_census {
     /// ConsoleWriter print.
     pub fn snapshot() {
         use core::fmt::Write as _;
-        let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+        let mut w = crate::debug::backtrace::ConsoleWriter::new();
         let mut line = |tag: char, c: &Comp| {
             let n = c.n.load(core::sync::atomic::Ordering::Relaxed);
             let ms = c.sum_us.load(core::sync::atomic::Ordering::Relaxed) / 1000;
@@ -1455,272 +1376,6 @@ mod rtt_census {
 /// read_time() ticks per microsecond (nominal 10 MHz domain -> 10).
 const RTT_TICKS_PER_US: u64 = crate::config::TIMER_CLOCK_FREQ_HZ / 1_000_000;
 
-// ============================================================================
-// leg-30B: AMS46 — the Gate-1 arsenal (rux:ams46 (retired dfx=ams46)).
-//
-// The wall (sc306/307/309/311B/312B/313B): accountmgr's
-// AbilityManagerAdapter::StartUser sends IAbilityManager code 46
-// (interface token "ohos.aafwk.AbilityManager", MessageOption(1, 8) =
-// TF_ASYNC + 8 s wait — binder flags 0x11, oneway + ACCEPT_FDS) to
-// foundation, SendRequest returns 0, yet SwitchToUser never executes
-// inside foundation (zero StartResidentAbility lines), with no error
-// log, no hang, no TXN-HANG on the pair. This tracer follows EVERY
-// matched transaction through the kernel lifecycle, so a walled draw
-// names the exact loss point:
-//
-//   AMS46 latch  — first token-matched send latches the AMS node id +
-//                  foundation pid
-//   AMS46 ENQ    — code-46 send accepted (flags, sender, parcel head)
-//   AMS46 Q      — queueing verdict: proc todo / child looper / PARKED
-//                  on node.async_todo behind an un-freed earlier oneway
-//   AMS46 READ   — a foundation thread read it out (BR_TRANSACTION) —
-//                  kernel delivery COMPLETED; anything lost past this
-//                  point is foundation userspace (deferred-task drop)
-//   AMS46 FREE   — receiver freed the buffer; async slot released or
-//                  handed to the next parked txn
-//   AMS46 SWEEP  — stale-buffer reclaim handed the slot onward (>30 s)
-//   AMS46 RETIRED— the enq_j silence rule DROPPED it undelivered
-//                  (>30 s parked) — the kernel-side loss shape
-//   AMS46 census — ~5 s node/proc state: async slot held, parked depth,
-//                  foundation proc todo depth, waiting readers
-//
-// All prints budget-capped; zero cost when rux:ams46 (retired dfx=ams46) is off.
-// ============================================================================
-
-static AMS46_NODE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static AMS46_TPID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-// leg-30B5 RIPPLE (fifth successor): lb30 proved the code-46 oneway is
-// ENQ'd, READ by foundation's main thread, and BC_FREE'd 8 ms later —
-// kernel delivery clean, yet no ability ever spawns. The next question
-// is what foundation DID in that window: OnStartUserDone back to the
-// sender (every early-return path calls it), the BMS launcher query, or
-// an appspawn Schedule hop. At the READ of the traced txn we latch
-// jiffies + the sender pid; for the next 120 s the ENQ hook prints every
-// transaction whose sender OR receiver is the foundation proc or the
-// StartUser sender proc. What is ABSENT names the dead leg.
-static AMS46_T0: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static AMS46_SENDER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-// leg-30B5: the thread that READ the traced code-46 (for the
-// THREAD-SNAPSHOT leg of the audit — its in-flight syscall + ring).
-static AMS46_READER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static AMS46_RIP_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static AMS46_TXNS: [core::sync::atomic::AtomicU64; 16] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 16];
-static AMS46_ENQ_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-fn ams46_on() -> bool {
-    crate::trace::EVENT_AMS46.armed()
-}
-
-// ============================================================================
-// 73rd (accountmgr wedge lane, rux:txnhunt (retired dfx=txnhunt)). The ohw94 decode: accountmgr
-// tid 810's write at j3354 staged [BC_TRANSACTION(code2, h=0 -> samgr),
-// BC_REPLY(outer txn4392 error parcel)] — the reply was correctly refused
-// why=7 (reference binder.c:3010 parity), the samgr reply txn4456 landed
-// on the todo a hair AFTER the read had drained [tcomplete, error], the
-// image's recovery retry was then refused why=21 (todo-head-txn) and the
-// thread parked owing txn4392 forever. Every step is reference-parity in
-// isolation; the FOUNDER is whichever kernel event poisoned the proxy /
-// produced that write interleaving. This lane names, for the accountmgr
-// proc only (pid latched from the leader comm), every BC command it
-// issues, every ReturnError queued to it with its exact push site, every
-// reply-push (orig id + removed-stack count), and every read that
-// RETURNS while its own todo still holds Transaction work (the stranded
-// shape the why=21 guard then punishes).
-static ACCT_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// 74th installs lane: pid of the `installs` daemon (BundleInstallerHost
-/// SA process), latched from the leader comm the same way is_acct does.
-static INST_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// True when `pid` is the installs daemon process.
-fn is_inst(pid: u32) -> bool {
-    let latched = INST_PID.load(core::sync::atomic::Ordering::Relaxed);
-    if latched != 0 {
-        return latched == pid;
-    }
-    // SAFETY: diagnostic task lookup + comm read (same contract as the
-    // TXN-HANG comm decode).
-    let t = crate::process::find_task_by_pid(pid);
-    let Some(t) = t else {
-        return false;
-    };
-    let comm = t.comm();
-    let name = core::str::from_utf8(&comm[..]).unwrap_or("");
-    if name.starts_with("installs") {
-        INST_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
-        true
-    } else {
-        false
-    }
-}
-
-fn txnhunt_on() -> bool {
-    crate::trace::EVENT_TXNHANG.armed()
-}
-
-/// True when `pid` is the accountmgr process. Latches the pid once from
-/// the leader task's comm so later lookups are a single atomic read.
-fn is_acct(pid: u32) -> bool {
-    let latched = ACCT_PID.load(core::sync::atomic::Ordering::Relaxed);
-    if latched != 0 {
-        return latched == pid;
-    }
-    // SAFETY: diagnostic task lookup + comm read (same contract as the
-    // TXN-HANG comm decode).
-    let t = crate::process::find_task_by_pid(pid);
-    let Some(t) = t else {
-        return false;
-    };
-    let comm = t.comm();
-    let name = core::str::from_utf8(&comm[..]).unwrap_or("");
-    if name.starts_with("accountmgr") {
-        ACCT_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
-        true
-    } else {
-        false
-    }
-}
-
-// ============================================================================
-// 72nd (death-callback window tracer, rux:txnhunt (retired dfx=txnhunt)). The devmgr founder
-// class (ohw87/91): the thread that reads a BR_DEAD_BINDER runs the
-// death-callback chain inline (DevSvcManagerOnServiceDied ->
-// RemoveService -> DevSvcManager.mutex held -> NotifyStatus external
-// callback). While that window is open, two kernel-visible events name
-// the nesting that opens the double-lock:
-//   DEATHCB-STEAL — the same thread's NEXT read stages a Transaction
-//     (a nested ioctl inside the callback stole a proc-todo txn: its
-//     userspace handler will run on this thread INSIDE whatever lock
-//     the callback holds);
-//   DEATHCB-SEND  — the thread issues a BC_TRANSACTION while the
-//     window is open (the NotifyStatus DispatchAsync, or a nested sync
-//     call made by a listener callback).
-// Window opens at DeadBinder staging, closes at BC_DEAD_BINDER_DONE
-// (the image's callback-completion write). Budget-capped; zero cost
-// when rux:txnhunt (retired dfx=txnhunt) is off.
-// ============================================================================
-static DEATHCB_TIDS: [core::sync::atomic::AtomicU32; 8] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
-static DEATHCB_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-fn deathcb_open(tid: u32) -> bool {
-    if !crate::trace::EVENT_TXNHANG.armed() {
-        return false;
-    }
-    DEATHCB_TIDS
-        .iter()
-        .any(|s| s.load(core::sync::atomic::Ordering::Relaxed) == tid)
-}
-
-/// Open the window at DeadBinder staging (budget-gated print).
-fn deathcb_mark(pid: u32, tid: u32, desc: u32, cookie: u64, todo_len: usize) {
-    if !crate::trace::EVENT_TXNHANG.armed() {
-        return;
-    }
-    if !DEATHCB_TIDS
-        .iter()
-        .any(|s| s.load(core::sync::atomic::Ordering::Relaxed) == tid)
-    {
-        for s in DEATHCB_TIDS.iter() {
-            if s
-                .compare_exchange(
-                    0,
-                    tid,
-                    core::sync::atomic::Ordering::Relaxed,
-                    core::sync::atomic::Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                break;
-            }
-        }
-    }
-    if DEATHCB_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 160 {
-        crate::pr_warn!(
-            "DEATHCB-OPEN pid={} tid={} desc={} cookie={:#x} proc_todo_len={}",
-            pid,
-            tid,
-            desc,
-            cookie,
-            todo_len
-        );
-    }
-}
-
-/// Close the window at BC_DEAD_BINDER_DONE.
-fn deathcb_close(pid: u32, tid: u32) {
-    if !crate::trace::EVENT_TXNHANG.armed() {
-        return;
-    }
-    for s in DEATHCB_TIDS.iter() {
-        if s
-            .compare_exchange(
-                tid,
-                0,
-                core::sync::atomic::Ordering::Relaxed,
-                core::sync::atomic::Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            break;
-        }
-    }
-    if DEATHCB_N.load(core::sync::atomic::Ordering::Relaxed) < 160 {
-        crate::pr_warn!("DEATHCB-CLOSE pid={} tid={}", pid, tid);
-    }
-}
-
-// lb47 (sixth successor): failed-send reason shadow. The fast-fail decode
-// (lb44/lb45) proved the code-46 handler's IsExistOsAccount returned false
-// in ~1 ms with ZERO binder traffic from foundation — the cached
-// osaccount proxy is death-marked (IPCObjectProxy::SendRequestInner's
-// IsObjectDead() early return, ERR_DEAD_OBJECT, only a ZLOGD) and
-// GetOsAccountProxy keeps returning it forever (proxy_ != nullptr). A
-// proxy only gets death-marked when an EARLIER send returned
-// BR_DEAD_REPLY/BR_FAILED_REPLY — and our kernel-side reason prints for
-// those are pr_info (invisible at LOGLEVEL=6) and the R-FAIL tap only
-// covers the 120 s ripple window. This shadow: every err_cmd site inside
-// binder_transaction stores a reason code; the send-command loop prints
-// each failed send at WARN with pid/tid/code/handle/BR/reason (budget
-// 400, ams46-gated). The FIRST such line for a foundation->accountmgr
-// handle names the moment the boot got poisoned.
-static SENDFAIL_WHY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-fn sendfail_why(code: u64) {
-    if ams46_on() {
-        SENDFAIL_WHY.store(code, core::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-fn sendfail_reason_name(code: u64) -> &'static str {
-    match code {
-        1 => "invalid-handle",
-        2 => "child-node-dead",
-        3 => "owner-proc-dead",
-        4 => "no-ctxmgr",
-        5 => "self-ctxmgr (superseded by why=22: reference rejects mgr self-sends)",
-        6 => "reply-empty-stack",
-        7 => "reply-stack-top",
-        8 => "reply-oneway",
-        9 => "reply-requester-dead",
-        10 => "target-alloc-none",
-        11 => "offsets-misalign",
-        12 => "buffer-alloc",
-        13 => "target-gone-relock",
-        14 => "target-died-pre-copy",
-        15 => "data-copy-fault",
-        16 => "offsets-copy-fault",
-        17 => "reply-target-gone",
-        18 => "translate-fd",
-        20 => "sender-stack-top (reference parity guard)",
-        21 => "sender-todo-head-txn (reference parity guard)",
-        22 => "ctxmgr-own-process (reference parity, 6.6)",
-        23 => "self-transaction (reference parity, 6.6)",
-        _ => "unknown",
-    }
-}
-
 /// Stage a BR_*_REPLY-class error onto a thread's todo with upstream
 /// single-slot dedup (binder.c 6.6 binder_send_failed_reply: the thread's
 /// return_error/reply_error are FIXED single work slots — a second error
@@ -1757,7 +1412,7 @@ fn stage_thread_error(
         static DUP_N: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
         if DUP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-            let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+            let mut w = crate::debug::backtrace::ConsoleWriter::new();
             use core::fmt::Write as _;
             let _ = writeln!(
                 w,
@@ -1794,38 +1449,6 @@ static POOL_SPAWN_EVENTS: core::sync::atomic::AtomicU64 =
 fn pool_census_on() -> bool {
     crate::trace::EVENT_POOLCENSUS.armed()
 }
-
-fn ams46_txns_contains(id: u64) -> bool {
-    AMS46_TXNS
-        .iter()
-        .any(|s| s.load(core::sync::atomic::Ordering::Relaxed) == id)
-}
-
-fn ams46_txns_push(id: u64) {
-    for s in AMS46_TXNS.iter() {
-        if s.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-            s.store(id, core::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-    }
-}
-
-fn ams46_node_id() -> u64 {
-    AMS46_NODE_ID.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-/// Does this sender parcel head carry the IAbilityManager interface
-/// token? OH parcel layout: [8B header][u32 string len][UTF-16LE chars];
-/// "ohos.aafwk.Abil..." starts at offset 12.
-fn ams46_token_match(head: &[u8]) -> bool {
-    // UTF-16LE of "ohos.aafwk.Abil" at parcel offset 12 (14 chars).
-    const PAT: [u8; 28] = [
-        0x6f, 0x00, 0x68, 0x00, 0x6f, 0x00, 0x73, 0x00, 0x2e, 0x00, 0x61, 0x00, 0x61, 0x00,
-        0x66, 0x00, 0x77, 0x00, 0x6b, 0x00, 0x2e, 0x00, 0x41, 0x00, 0x62, 0x00, 0x69, 0x00,
-    ];
-    head.len() >= 12 + PAT.len() && head[12..12 + PAT.len()] == PAT
-}
-
 
 pub fn register_app_child_pid(pid: u32) {
     for slot in APP_CHILD_PIDS.iter() {
@@ -1883,7 +1506,7 @@ fn app_txn_fail_print(proc: &BinderProc, why: &str, handle: u64, code: u64) {
     }
     static FAIL_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     if FAIL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60 {
-        crate::pr_warn!(
+        crate::pr_debug!(
             "APPTXN-FAIL pid={} comm='{}' why={} handle={:#x} code={:#x}",
             proc.pid,
             comm,
@@ -1914,8 +1537,6 @@ pub(crate) struct BinderTxn {
     flags: u32,
     sender_pid: i32,
     sender_euid: u32,
-    data_size: usize,
-    offsets_size: usize,
     buffer_off: usize,
     /// Target-user address of the NUL-terminated secctx string in the sg
     /// area (0: the target node did not request a security context).
@@ -2166,7 +1787,7 @@ struct ThreadState {
     live_bwr: Option<(u64, u64, u64, u32)>,
 }
 
-struct BinderThread {
+pub(super) struct BinderThread {
     tid: u32,
     /// Owning task's TGID (sc161 child-tgid routing): several appspawn
     /// children share ONE binder proc (the daemon's inherited fd), so the
@@ -2257,8 +1878,9 @@ impl BinderThread {
     /// INV-BINDER-HELD: token proof that WORLD is held (see BinderNode::st).
     #[allow(clippy::mut_from_ref)]
     fn st(&self, _held: &World) -> &mut ThreadState {
-        // SAFETY: WORLD held (token proof); single mutator at a time.
-        unsafe { &mut *self.st.get() }
+        // INV-BINDER-HELD — WORLD held (token proof); the audited edge
+        // performs the access.
+        crate::ipc::edges::cell_mut(&self.st)
     }
 
     /// Append one transition to the ring. INV-BINDER-HELD: token proof.
@@ -2290,7 +1912,6 @@ pub struct BinderProc {
     id: u64,
     pid: u32,
     ctx: BinderCtx,
-    wait: WaitQueueHead,
     inner: core::cell::UnsafeCell<ProcInner>,
 }
 
@@ -2300,7 +1921,6 @@ impl BinderProc {
             id,
             pid,
             ctx,
-            wait: WaitQueueHead::new(),
             inner: core::cell::UnsafeCell::new(ProcInner {
                 alloc: None,
                 nodes: Vec::new(),
@@ -2319,8 +1939,9 @@ impl BinderProc {
     /// INV-BINDER-HELD: token proof that WORLD is held (see BinderNode::st).
     #[allow(clippy::mut_from_ref)]
     fn im(&self, _held: &World) -> &mut ProcInner {
-        // SAFETY: WORLD held (token proof); single mutator at a time.
-        unsafe { &mut *self.inner.get() }
+        // INV-BINDER-HELD — WORLD held (token proof); the audited edge
+        // performs the access.
+        crate::ipc::edges::cell_mut(&self.inner)
     }
 }
 
@@ -2447,19 +2068,10 @@ fn wait_for_context_manager(ctx: BinderCtx) {
     }
 }
 
-// SAFETY: binder state is shared across CPUs strictly under the WORLD
-// spinlock; the wait queues are internally synchronized; the kvirt raw
-// pointer is only dereferenced under WORLD while the mmap is alive.
-unsafe impl Send for BinderAlloc {}
-unsafe impl Sync for BinderAlloc {}
-unsafe impl Send for BinderNode {}
-unsafe impl Sync for BinderNode {}
-unsafe impl Send for BinderThread {}
-unsafe impl Sync for BinderThread {}
-unsafe impl Send for BinderTxn {}
-unsafe impl Sync for BinderTxn {}
-unsafe impl Send for BinderProc {}
-unsafe impl Sync for BinderProc {}
+// The five binder shared types' Send/Sync commitments moved to the
+// audited ipc edges file (ipc/unsafe.rs, 2026-11-27 consolidation),
+// SAFETY notes intact; the structs are pub(super) so the audited file
+// can name them.
 
 /// RT-R4 (WORLD per-caller attribution): world_lock's sections all
 /// charge to ONE REST_SITES row (binder.rs:2092) — the 6–8 ms max could
@@ -2527,14 +2139,6 @@ impl core::ops::DerefMut for WorldGuard<'_> {
 }
 
 impl WorldGuard<'_> {
-    /// INV-BINDER-HELD (unsafe-slim r3): the &World borrow of the world
-    /// this guard holds. world_lock() always initializes it, so the
-    /// expect mirrors the old `w.as_ref().unwrap()` idiom at every call
-    /// site.
-    #[inline]
-    fn world(&self) -> &World {
-        self.inner.as_ref().expect("world_lock initializes the world")
-    }
 }
 
 impl Drop for WorldGuard<'_> {
@@ -2615,10 +2219,11 @@ pub fn world_section_report() -> alloc::string::String {
             continue;
         }
         let mx = r.max.load(core::sync::atomic::Ordering::Relaxed);
-        // SAFETY: keys are &'static Location refs stored at open time
-        // (INV-BINDER-WORLDSEC: the table only ever holds those keys).
+        // INV-BINDER-WORLDSEC — the table only ever holds &'static
+        // Location keys stored at open time; the audited edge rebuilds
+        // the reference.
         let l: &'static core::panic::Location<'static> =
-            unsafe { &*(key as *const core::panic::Location<'static>) };
+            crate::ipc::edges::location_from_key(key as usize);
         for t in 0..rows.len() {
             if mx > rows[t].0 {
                 let mut j = rows.len() - 1;
@@ -2710,7 +2315,7 @@ fn pm<'a>(_held: &World, p: &Arc<BinderProc>) -> &'a mut BinderProc {
             static DEAD_PM_N: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
             if DEAD_PM_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                crate::pr_warn!(
+                crate::pr_debug!(
                     "binder: access to dead proc {} (pid {}) — draining or replying to a closed service",
                     p.id,
                     p.pid
@@ -2718,9 +2323,9 @@ fn pm<'a>(_held: &World, p: &Arc<BinderProc>) -> &'a mut BinderProc {
             }
         }
     }
-    // SAFETY: WORLD held (token proof); single mutator at a time; the Arc
-    // pins the object.
-    unsafe { &mut *(ptr as *mut BinderProc) }
+    // INV-BINDER-HELD — WORLD held (token proof); single mutator at a
+    // time; the Arc pins the object (audited edge).
+    crate::ipc::edges::raw_mut(ptr as *mut BinderProc)
 }
 
 fn proc_alive(world: &World, p: &Arc<BinderProc>) -> bool {
@@ -3132,22 +2737,24 @@ fn node_is_dead(world: &World, node: &Arc<BinderNode>) -> bool {
 /// per-call-site derefs this file carried. The borrow is pinned by the
 /// fd owning the Arc (same contract as fs/pipe.rs's INV-PIPE-PRIV).
 fn proc_of_file(file: &crate::fs::File) -> Option<&'static BinderProc> {
-    // SAFETY: INV-BINDER-PRIV above.
-    let ptr = unsafe { *file.private_data.get() }? as *const BinderProc;
+    // INV-BINDER-PRIV above; the audited cell/raw edges perform both
+    // steps.
+    let ptr = crate::ipc::edges::cell_copy(&file.private_data)? as *const BinderProc;
     if ptr.is_null() {
         return None;
     }
-    Some(unsafe { &*ptr })
+    Some(crate::ipc::edges::raw_ref(ptr))
 }
 
 /// Owned twin of [`proc_of_file`]: ioctl paths hold the proc across
 /// sleeps, so they take a proper Arc clone instead of a borrow.
 fn proc_ref(file: &crate::fs::File) -> Option<Arc<BinderProc>> {
-    // SAFETY: INV-BINDER-PRIV — the pointer is Arc::into_raw(BinderProc)
-    // installed at open; ManuallyDrop never drops, so the count is
-    // unchanged and the clone below is a proper +1 the caller owns.
-    let raw = (unsafe { *file.private_data.get() })? as *const BinderProc;
-    let arc = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(raw) });
+    // INV-BINDER-PRIV — the pointer is Arc::into_raw(BinderProc)
+    // installed at open; the borrow edge (ManuallyDrop) never drops, so
+    // the count is unchanged and the clone below is a proper +1 the
+    // caller owns.
+    let raw = crate::ipc::edges::cell_copy(&file.private_data)? as *const BinderProc;
+    let arc = crate::ipc::edges::arc_borrow(raw);
     Some((*arc).clone())
 }
 
@@ -3168,9 +2775,6 @@ pub fn binder_open(file: &crate::fs::File, ctx: BinderCtx) -> i32 {
         let mut w = world_lock();
         w.as_mut().unwrap().procs.push(proc.clone());
     }
-    // rux:schb (retired dfx=schb): record the new proc for the heartbeat's SC-PROC drain
-    // (no-op unless the switch is armed; never any I/O on this path).
-    crate::dfx::schb::note_proc_open(pid);
     // Serial-cleanliness (print-audit lane, 2026-11): binder_open runs
     // once per binder-using process start — on OH boots that is nearly
     // every spawn, so these two lines were a fixed ~1 ms polled-UART tax
@@ -3188,7 +2792,7 @@ pub fn binder_open(file: &crate::fs::File, ctx: BinderCtx) -> i32 {
         static OPEN_PROBE_N: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
         if OPEN_PROBE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 220 {
-            crate::pr_warn!("binder-open: pid {} proc {}", pid, id);
+            crate::pr_debug!("binder-open: pid {} proc {}", pid, id);
         }
     }
     // SAFETY: private_data slot written once at open; reclaimed in
@@ -3234,14 +2838,15 @@ pub fn binder_close(file: &crate::fs::File) -> i32 {
     // INV-BINDER-PRIV close twin: take the single strong reference
     // stashed at open and clear the slot. The one audited take window.
     let proc = {
-        // SAFETY: INV-BINDER-PRIV — Arc::into_raw(BinderProc) from open;
-        // this is its single strong reference being reclaimed.
-        let raw = match unsafe { *file.private_data.get() } {
+        // INV-BINDER-PRIV — Arc::into_raw(BinderProc) from open; this
+        // is its single strong reference being reclaimed (audited
+        // take/cell edges).
+        let raw = match crate::ipc::edges::cell_copy(&file.private_data) {
             Some(p) => p as *const BinderProc,
             None => return 0,
         };
-        let proc = unsafe { Arc::from_raw(raw) };
-        unsafe { *file.private_data.get() = None };
+        let proc = crate::ipc::edges::arc_take(raw);
+        crate::ipc::edges::cell_set(&file.private_data, None);
         proc
     };
 
@@ -3293,7 +2898,7 @@ pub fn binder_close(file: &crate::fs::File) -> i32 {
                             victims.push((q.pid, n));
                         }
                     }
-                    crate::pr_warn!(
+                    crate::pr_debug!(
                         "binder: CLOSE proc {} pid {} owned_nodes={} foreign_refs={:?}",
                         proc.id,
                         proc.pid,
@@ -3343,7 +2948,7 @@ pub fn binder_close(file: &crate::fs::File) -> i32 {
                         printed = deaths.clone();
                     }
                     for (desc, cookie) in printed {
-                        let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+                        let mut w = crate::debug::backtrace::ConsoleWriter::new();
                         use core::fmt::Write as _;
                         let _ = writeln!(
                             w,
@@ -3565,34 +3170,6 @@ fn dead_reply_to_sender(
     let Some(fp) = &txn.from_proc else {
         return wakes;
     };
-    // lb48 DRS tap: this is the ONLY BR_DEAD_REPLY producer that bypasses
-    // binder_transaction's sendfail shadow — a sync sender whose
-    // transaction was queued or in-flight on a thread/proc that went
-    // away. The sender's userspace maps the reply through
-    // OnDeadOrFailedReply; if the ioctl layer ever surfaces it as -32 it
-    // death-marks the proxy. Name every delivery.
-    if ams46_on() {
-        static DRS_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        if DRS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 240 {
-            // lb51: WORLD is held here — a printk-path WARN under a
-            // backpressured console held the global binder lock past the
-            // 2 s watchdog (DEADLOCK prints named lock=..., the WORLD
-            // symbol) and wedged lb48/lb50/lb51. All death-event taps
-            // that run under WORLD print through the lockless batched
-            // ConsoleWriter instead (same discipline as SLOW-TXN).
-            let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                w,
-                "AMS46-DRS dying pid{} txn{} code{:#x} from pid{} tid{}",
-                dying.pid,
-                txn.id,
-                txn.code,
-                fp.pid,
-                txn.from_tid.unwrap_or(0)
-            );
-        }
-    }
     let same = Arc::ptr_eq(fp, dying);
     let mut delivered = false;
     if let Some(ftid) = txn.from_tid {
@@ -3618,24 +3195,6 @@ fn dead_reply_to_sender(
             // entry regardless, so the call resolves exactly once.
             stage_thread_error(world, &ft, BR_DEAD_REPLY, false, fp.pid);
             ft.hist(world, EV_DEAD_REPLY, txn.id as u32, ftid);
-            // 73rd accountmgr lane (site=drs): a dying thread's pending
-            // txn failed — name the waiter that just got BR_DEAD_REPLY.
-            if txnhunt_on() && is_acct(fp.pid) {
-                static DRS2_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if DRS2_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
-                    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-                    use core::fmt::Write as _;
-                    let _ = writeln!(
-                        w,
-                        "RERR-PUSH site=drs dying_pid={} txn{} -> pid{} tid{} BR_DEAD_REPLY",
-                        dying.pid,
-                        txn.id,
-                        fp.pid,
-                        ftid
-                    );
-                }
-            }
             // Exact-thread wake, same as the BC_REPLY path: the proc-wide
             // pick-one wake (wake_proc_one) only selects threads with an
             // EMPTY todo, so a thread carrying this ReturnError would
@@ -3652,23 +3211,6 @@ fn dead_reply_to_sender(
             dying.im(world).todo.push_back(Work::ReturnError(BR_DEAD_REPLY, 0));
         } else {
             pm(world, fp).im(world).todo.push_back(Work::ReturnError(BR_DEAD_REPLY, 0));
-        }
-        // 73rd accountmgr lane (site=drs-fallback): originator thread
-        // gone — the error went to a PROC todo.
-        if txnhunt_on() && is_acct(fp.pid) {
-            static DRS3_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            if DRS3_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
-                let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-                use core::fmt::Write as _;
-                let _ = writeln!(
-                    w,
-                    "RERR-PUSH site=drs-fallback dying_pid={} txn{} -> PROC pid{} BR_DEAD_REPLY",
-                    dying.pid,
-                    txn.id,
-                    fp.pid
-                );
-            }
         }
     }
     if same {
@@ -3720,25 +3262,6 @@ fn send_failed_reply(
             // unconsumed error per thread; a second is dropped.
             stage_thread_error(world, &ft, err, false, fp.pid);
             ft.hist(world, EV_DEAD_REPLY, in_reply_to.id as u32, ftid);
-            // 73rd accountmgr lane (site=sfr): a failed REPLY routed the
-            // error to this originator thread.
-            if txnhunt_on() && is_acct(fp.pid) {
-                static SFR_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if SFR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
-                    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-                    use core::fmt::Write as _;
-                    let _ = writeln!(
-                        w,
-                        "RERR-PUSH site=sfr txn{} replier_tgid={} -> pid{} tid{} cmd={:#x}",
-                        in_reply_to.id,
-                        thread.tgid,
-                        fp.pid,
-                        ftid,
-                        err
-                    );
-                }
-            }
             // oh-launch round 4 (fh4): DEFERRED to the WORLD release
             // (wake_q discipline — under-WORLD direct wakes were the
             // 2 s+ holder's sampled site).
@@ -3864,7 +3387,7 @@ pub fn binder_task_died(dying_pid: u32, dying_tgid: u32, dying_tid: u32) {
                 if let Some(t) = proc.im(world).threads.iter().find(|t| t.tid == dying_tid) {
                     let th = t.st(world);
                     if !th.txn_stack.is_empty() || !th.todo.is_empty() {
-                        crate::pr_warn!(
+                        crate::pr_debug!(
                             "binder: THREAD-DIED-SERVICING pid {} tid {} stack={} todo={} top=txn{} from pid {} tid {}",
                             proc.pid,
                             dying_tid,
@@ -3933,9 +3456,9 @@ pub fn binder_mmap_handler(
         return Err(-12);
     }
     let size = (1usize << order) * PAGE_SIZE;
-    // SAFETY: fresh buddy allocation of 2^order contiguous pages.
+    // Fresh buddy allocation of 2^order contiguous pages.
     let kvirt = crate::arch::mm::phys_to_virt(PhysAddr::new(phys as u64)).bits() as *mut u8;
-    unsafe { core::ptr::write_bytes(kvirt, 0, size) };
+    crate::ipc::edges::mem_zero(kvirt, size);
 
     let mut vma_flags = VmaFlags::new();
     vma_flags.insert(VmaFlags::READ);
@@ -4081,10 +3604,9 @@ pub fn binder_mmap_handler(
         for i in 0..(size / PAGE_SIZE) {
             let va = vaddr + i * PAGE_SIZE;
             let pa = phys + i * PAGE_SIZE;
-            // SAFETY: root is the task's live page-table root; the walk is
-            // read-only and lock-protected.
-            if let Some((old_ppn, _bits)) =
-                unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va as u64) }
+            // INV-BINDER-PROBE — root is the task's live page-table
+            // root; the walk is read-only and lock-protected.
+            if let Some((old_ppn, _bits)) = crate::ipc::edges::pt_walk(root, va as u64)
             {
                 // Demand-fault winner: free its exclusive anon page, then
                 // replace below. put_page→0 frees; refcount is 1 (fresh
@@ -4099,11 +3621,10 @@ pub fn binder_mmap_handler(
                 }
                 addr_space.sub_rss(1);
             }
-            // SAFETY: root is the task's page-table root; phys..phys+size is our
-            // fresh contiguous allocation, mapped page-aligned under the PTE lock.
-            unsafe {
-                map_page(root, VirtAddr::new(va as u64), PhysAddr::new(pa as u64), pte_flags);
-            }
+            // INV-BINDER-MMAP-1 — root is the task's page-table root;
+            // phys..phys+size is our fresh contiguous allocation, mapped
+            // page-aligned under the PTE lock the caller holds.
+            crate::ipc::edges::map_frame_take_ref(root, va as u64, pa as u64, pte_flags);
             // Mapping reference (io_uring discipline): munmap drops one,
             // binder_close drops the owner one, the last drop frees.
             if let Some(page) = crate::mm::page_desc(crate::mm::phys_to_pfn(pa)) {
@@ -4160,7 +3681,7 @@ pub fn binder_mmap_handler(
         static MMAP_PROBE_N: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
         if MMAP_PROBE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60 {
-            crate::pr_warn!(
+            crate::pr_debug!(
                 "binder-mmap: pid {} proc {} base {:#x} pages {}",
                 task.pid(),
                 proc.id,
@@ -4305,7 +3826,7 @@ pub fn binder_on_tgid_exit(tgid: u32) {
                                             .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
                                             < 120
                                         {
-                                            let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+                                            let mut w = crate::debug::backtrace::ConsoleWriter::new();
                                             use core::fmt::Write as _;
                                             let _ = writeln!(
                                                 w,
@@ -4342,7 +3863,7 @@ pub fn binder_on_tgid_exit(tgid: u32) {
             static EXIT_PROBE_N: core::sync::atomic::AtomicU32 =
                 core::sync::atomic::AtomicU32::new(0);
             if EXIT_PROBE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-                crate::pr_warn!(
+                crate::pr_debug!(
                     "binder: tgid {} exit reaped {} child-registered nodes",
                     tgid,
                     total_victims
@@ -4405,7 +3926,7 @@ fn binder_poll(file: &crate::fs::File, _events: u16) -> u16 {
     };
     drop(w);
     if has {
-        crate::syscall::misc::poll_events::POLLIN | crate::syscall::misc::poll_events::POLLRDNORM
+        crate::fs::event_notify::poll_events::POLLIN | crate::fs::event_notify::poll_events::POLLRDNORM
     } else {
         0
     }
@@ -4427,7 +3948,7 @@ pub fn binder_poll_wait(file: &crate::fs::File, task: *mut crate::process::task:
     // safe accessor reads it, the raw pointer is the queue identity.
     let tid = crate::sched::current()
         .map(|t| t.ns_pid_local())
-        .unwrap_or_else(|| unsafe { (*task).ns_pid_local() });
+        .unwrap_or_else(|| crate::process::edges::borrow_task(task).ns_pid_local());
     let w = world_lock();
     {
         let world = w.as_ref().unwrap();
@@ -4467,7 +3988,7 @@ pub fn binder_poll_unwait(file: &crate::fs::File, task: *mut crate::process::tas
     // task is the parking poller == current (poll core contract).
     let tid = crate::sched::current()
         .map(|t| t.ns_pid_local())
-        .unwrap_or_else(|| unsafe { (*task).ns_pid_local() });
+        .unwrap_or_else(|| crate::process::edges::borrow_task(task).ns_pid_local());
     let w = world_lock();
     {
         let world = w.as_ref().unwrap();
@@ -4591,7 +4112,7 @@ fn stall_thread_line(
 // ============================================================================
 // INV-BINDER-ENTRYFRAME (unsafe-slim r3): the ONE audited entry-frame read
 // span in this file. Diagnostic decoders (sleep_snapshot / stall_report /
-// txn_hang_audit / bwr_park_audit / ams46_audit / holder_forensics /
+// txn_hang_audit / bwr_park_audit / holder_forensics /
 // user_task_park_stack_w) used to repeat a per-arch unsafe pt_regs deref
 // each; the precondition is discharged once here instead (INV-SAFECALL-1).
 // The frame slot is written by the arch entry path on every syscall entry;
@@ -4600,142 +4121,14 @@ fn stall_thread_line(
 // until its last pin) returns zeros instead of touching the frame.
 // ============================================================================
 
-/// Diagnostic entry-frame read: (pc, syscall-no, a0, a1, a2).
-/// Zeros when `top == 0` (see the INV-BINDER-ENTRYFRAME header).
-#[inline]
-fn entry_frame(top: usize) -> (u64, u64, u64, u64, u64) {
-    if top == 0 {
-        return (0, 0, 0, 0, 0);
-    }
-    #[cfg(feature = "x86_64")]
-    {
-        let regs = (top.wrapping_sub(crate::arch::x86_64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::x86_64::pt_regs::PtRegs;
-        // SAFETY: diagnostic read of this task's own entry frame; the
-        // caller obtained `top` from kernel_stack_top_checked() (or the
-        // owns_kernel_stack() gate), so the frame pages are mapped.
-        unsafe { ((*regs).rip, (*regs).orig_rax, (*regs).rdi, (*regs).rsi, (*regs).rdx) }
-    }
-    #[cfg(feature = "riscv64")]
-    {
-        let regs = (top.wrapping_sub(crate::arch::riscv64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::riscv64::pt_regs::PtRegs;
-        // SAFETY: same contract as the x86_64 arm.
-        unsafe { ((*regs).epc, (*regs).a7, (*regs).a0, (*regs).a1, (*regs).a2) }
-    }
-    #[cfg(feature = "aarch64")]
-    {
-        let regs = (top.wrapping_sub(crate::arch::aarch64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::aarch64::pt_regs::PtRegs;
-        // SAFETY: same contract as the x86_64 arm.
-        unsafe { ((*regs).pc, (*regs).syscallno, (*regs).regs[0], (*regs).regs[1], (*regs).regs[2]) }
-    }
-    #[cfg(not(any(feature = "x86_64", feature = "riscv64", feature = "aarch64")))]
-    (0, 0, 0, 0, 0)
-}
-
-/// Diagnostic entry-frame read of the user stack pointer + pc: (sp, pc).
-/// Zeros when `top == 0` (see the INV-BINDER-ENTRYFRAME header).
-#[inline]
-fn entry_frame_sp(top: usize) -> (u64, u64) {
-    if top == 0 {
-        return (0, 0);
-    }
-    #[cfg(feature = "x86_64")]
-    {
-        let regs = (top.wrapping_sub(crate::arch::x86_64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::x86_64::pt_regs::PtRegs;
-        // SAFETY: as entry_frame.
-        unsafe { ((*regs).rsp, (*regs).rip) }
-    }
-    #[cfg(feature = "riscv64")]
-    {
-        let regs = (top.wrapping_sub(crate::arch::riscv64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::riscv64::pt_regs::PtRegs;
-        // SAFETY: as entry_frame.
-        unsafe { ((*regs).sp, (*regs).epc) }
-    }
-    #[cfg(feature = "aarch64")]
-    {
-        let regs = (top.wrapping_sub(crate::arch::aarch64::pt_regs::PT_REGS_SIZE))
-            as *const crate::arch::aarch64::pt_regs::PtRegs;
-        // SAFETY: as entry_frame.
-        unsafe { ((*regs).sp, (*regs).pc) }
-    }
-    #[cfg(not(any(feature = "x86_64", feature = "riscv64", feature = "aarch64")))]
-    (0, 0)
-}
-
-/// Diagnostic leaf walk: (ppn, pte-bits) of the mapping at `va` in the
-/// target's live user page tables. INV-BINDER-PROBE: read-only, the one
-/// audited walk span all probes build on.
-#[inline]
-fn probe_leaf(root: u64, va: u64) -> Option<(u64, u64)> {
-    // SAFETY: read-only diagnostic walk of live user page tables.
-    unsafe { crate::arch::mm::mm_ops::PageTableWalker::walk(root, va) }
-}
-
-/// Diagnostic cross-address-space probe: walk the target's live user
-/// page tables and volatile-read one u32 from the mapped page. Returns
-/// None when the page is unmapped. INV-BINDER-PROBE: read-only and
-/// fault-free — the leaf is walked first and the read happens only
-/// through the walked, present mapping.
-#[inline]
-fn probe_u32(root: u64, addr: u64) -> Option<u32> {
-    probe_leaf(root, addr).map(|(ppn, _)| {
-        let pa = (ppn as usize) << 12;
-        let kv = crate::arch::mm::phys_to_virt(crate::arch::mm::PhysAddr::new(pa as u64)).bits()
-            as usize
-            + (addr as usize & 0xfff);
-        // SAFETY: the walked leaf maps this user word.
-        unsafe { core::ptr::read_volatile(kv as *const u32) }
-    })
-}
-
-/// u64 twin of [`probe_u32`] (INV-BINDER-PROBE).
-#[inline]
-fn probe_u64(root: u64, addr: u64) -> Option<u64> {
-    probe_leaf(root, addr).map(|(ppn, _)| {
-        let pa = (ppn as usize) << 12;
-        let kv = crate::arch::mm::phys_to_virt(crate::arch::mm::PhysAddr::new(pa as u64)).bits()
-            as usize
-            + (addr as usize & 0xfff);
-        // SAFETY: the walked leaf maps this user word.
-        unsafe { core::ptr::read_volatile(kv as *const u64) }
-    })
-}
-
-/// x86-only entry-frame triple the futex decode needs: (rbp, rsp, r10).
-/// INV-BINDER-ENTRYFRAME arm; zeros when `top == 0`.
+// The diagnostic read helpers (entry_frame / entry_frame_sp /
+// entry_frame_futex_x86 / probe_u32 / probe_u64 / stack_word and the
+// probe_leaf walk they build on) moved wholesale into the audited ipc
+// edges file (ipc/unsafe.rs) by the 2026-11-27 consolidation;
+// INV-BINDER-ENTRYFRAME / -PROBE / -STACKWIN contracts live there now.
+use crate::ipc::edges::{entry_frame, entry_frame_sp, probe_u32, probe_u64, stack_word};
 #[cfg(feature = "x86_64")]
-#[inline]
-fn entry_frame_futex_x86(top: usize) -> (u64, u64, u64) {
-    if top == 0 {
-        return (0, 0, 0);
-    }
-    let regs = (top.wrapping_sub(crate::arch::x86_64::pt_regs::PT_REGS_SIZE))
-        as *const crate::arch::x86_64::pt_regs::PtRegs;
-    // SAFETY: diagnostic read of this task's own entry frame; the
-    // caller gated the stack via owns_kernel_stack/kernel_stack_top_checked.
-    unsafe { ((*regs).rbp, (*regs).rsp, (*regs).r10) }
-}
-
-/// Diagnostic kernel-stack word read: bounds-check `addr` inside the
-/// task's own kernel-stack window [base, top) and volatile-read one u64.
-/// INV-BINDER-STACKWIN: the only raw kernel-stack-window reads in this
-/// file's diagnostics. (The pre-conversion scans bounds-checked only the
-/// FIRST word and then walked up to 640 more — reads past `top` were
-/// never part of the documented "inside the task's own kernel-stack
-/// window" contract; the per-word check enforces it.)
-#[inline]
-fn stack_word(addr: usize, base: usize, top: usize) -> Option<u64> {
-    if addr < base || addr + 8 > top || addr & 7 != 0 {
-        return None;
-    }
-    // SAFETY: addr is inside the task's own kernel-stack window,
-    // 8-byte aligned, and the full word fits below `top`.
-    Some(unsafe { core::ptr::read_volatile(addr as *const u64) })
-}
+use crate::ipc::edges::entry_frame_futex_x86;
 
 fn holder_forensics(t: &Arc<BinderThread>, out: &mut alloc::string::String) {
     use core::fmt::Write;
@@ -4797,7 +4190,7 @@ fn holder_forensics(t: &Arc<BinderThread>, out: &mut alloc::string::String) {
         // waiter is a lost futex wake; an owned word names the
         // owner to chase.
         let word = tk
-            .address_space()
+            .address_space_arc()
             .and_then(|aspace| probe_u32(aspace.root_ppn(), uaddr as u64));
         match word {
             Some(v) => {
@@ -4809,7 +4202,7 @@ fn holder_forensics(t: &Arc<BinderThread>, out: &mut alloc::string::String) {
                 for (k, slot) in nb.iter_mut().enumerate() {
                     let addr = uaddr + 4 + 4 * k;
                     if let Some(x) = tk
-                        .address_space()
+                        .address_space_arc()
                         .and_then(|aspace| probe_u32(aspace.root_ppn(), addr as u64))
                     {
                         *slot = x;
@@ -4978,7 +4371,7 @@ pub fn dump_latched_maps_taskctx() {
         let Some(tk) = crate::process::find_task_by_pid(tgid) else {
             continue;
         };
-        let aspace = match tk.address_space() {
+        let aspace = match tk.address_space_arc() {
             Some(a) => a,
             None => continue,
         };
@@ -5034,7 +4427,7 @@ pub fn dump_latched_maps_taskctx() {
         }
         drop(vm);
         if dumped_ok {
-            crate::dfx::taskdump::defer_emit_line(outf);
+            crate::debug::taskdump::defer_emit_line(outf);
             // Same insert-by-value discipline as the softirq path.
             let mut dslot = (tgid as usize) % VMA_DUMPED_DONE.len();
             for (i, d) in VMA_DUMPED_DONE.iter().enumerate() {
@@ -5313,7 +4706,7 @@ pub fn sleep_snapshot() {
                         // whole boot walked mapless.
                         let mut dumped_ok = false;
                         if dump_budget {
-                            if let Some(aspace) = tk.address_space() {
+                            if let Some(aspace) = tk.address_space_arc() {
                                 if let Some(vm) = aspace.vma_try_read() {
                                     for v in vm.iter() {
                                         if !v.flags().is_executable() {
@@ -5456,7 +4849,7 @@ pub fn sleep_snapshot() {
                     if !seen_recent {
                         UFW_SEEN[idx].store(key, core::sync::atomic::Ordering::Relaxed);
                         UFW_SEEN_T[idx].store(now100, core::sync::atomic::Ordering::Relaxed);
-                        if let Some(aspace) = tk.address_space() {
+                        if let Some(aspace) = tk.address_space_arc() {
                             let root = aspace.root_ppn();
                             // INV-BINDER-PROBE: the walk+volatile-read
                             // lives in probe_u64; this adds only the
@@ -5589,7 +4982,7 @@ pub fn sleep_snapshot() {
                 // parked poll's fd IS the wait object; without it the
                 // park names nothing (hilogd main polls ONE fd forever).
                 if sys == 7 && a1 >= 1 && a1 <= 4 {
-                    if let Some(aspace) = tk.address_space() {
+                    if let Some(aspace) = tk.address_space_arc() {
                         let root = aspace.root_ppn();
                         let read_u64_at = |va: u64| -> Option<u64> {
                             // INV-BINDER-PROBE (walk+volatile-read) plus
@@ -5614,7 +5007,7 @@ pub fn sleep_snapshot() {
                         }
                     }
                 }
-                let stk = crate::dfx::taskdump::parked_kstack_syms(tk);
+                let stk = crate::debug::taskdump::parked_kstack_syms(tk);
                 if !stk.is_empty() {
                     out.push_str(&stk);
                 }
@@ -5661,6 +5054,7 @@ pub fn sleep_snapshot() {
             // drops level>console BEFORE the ring, so the whole census
             // was invisible on the boots that arm rux:sleepsnap (retired dfx=sleepsnap). Switch-
             // gated path; standard boots never reach here.
+            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
             crate::pr_warn!("{}", chunk);
             rest = tail;
         }
@@ -5687,14 +5081,14 @@ pub fn sleep_snapshot() {
                 }
             }
             let (chunk, tail) = rest.split_at(cut);
-            crate::dfx::taskdump::defer_emit_line(alloc::string::String::from(chunk));
+            crate::debug::taskdump::defer_emit_line(alloc::string::String::from(chunk));
             rest = tail;
         }
     }
 }
 
 /// huks-wedge Edge B (114th): the audit's LIVE OWING set — the lock-free
-/// POD snapshot txnhunt publishes every pass for exit.rs. The
+/// POD snapshot the audit publishes every pass for exit.rs. The
 /// HW-EXIT-OF-HOLDER print's frozen-word arm is blind before the 60 s
 /// freeze-table latch, so a worker that dies while owing a sync reply
 /// (the silent no-fault wedge face) vanished unprinted. exit.rs reads
@@ -5708,30 +5102,6 @@ pub static TXN_OWING_STID: [core::sync::atomic::AtomicU32; 16] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 16];
 pub static TXN_OWING_TXN: [core::sync::atomic::AtomicU64; 16] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 16];
-static TXN_OWING_IX: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Publish one pass entry (called where the Hung set is built, inside
-/// the WORLD walk). Round-robin over 16 slots; the pass re-zeros from a
-/// fresh index each round (txn_owing_pass_reset) so stale rows from a
-/// shorter previous pass cannot survive.
-fn txn_owing_publish(spid: u32, stid: u32, txn: u64) {
-    use core::sync::atomic::Ordering::Relaxed;
-    let n = TXN_OWING_IX.fetch_add(1, Relaxed) % 16;
-    TXN_OWING_SPID[n].store(spid, Relaxed);
-    TXN_OWING_STID[n].store(stid, Relaxed);
-    TXN_OWING_TXN[n].store(txn, Relaxed);
-}
-
-/// Clear the snapshot at the start of each pass (the caller publishes
-/// fresh entries right after, under the same WORLD hold).
-fn txn_owing_pass_reset() {
-    use core::sync::atomic::Ordering::Relaxed;
-    for i in 0..16 {
-        TXN_OWING_SPID[i].store(0, Relaxed);
-    }
-    TXN_OWING_IX.store(0, Relaxed);
-}
 
 /// exit.rs arm: is this (tgid, tid) — or any thread of this tgid — in
 /// the live OWING set? Returns (entries for this tgid, first txn id of
@@ -5764,1915 +5134,6 @@ pub fn txn_owing_of(tgid: u32, tid: u32) -> (usize, u64, u32) {
         own_tid = 0;
     }
     (n, own_txn, own_tid)
-}
-
-/// rux:txnhunt (retired dfx=txnhunt) (leg-27): in-flight sync-txn hang audit, called at the
-/// ~1 Hz timer heartbeat. The 15 s samgr code-7 family (SLOW-TXN census,
-/// queue=0 exec=15020ms) only becomes visible at REPLY time — 15 s too
-/// late to see what the server was doing — and the 60 s khungtaskd
-/// cadence of sleep_snapshot/stall_report usually misses the window.
-/// This audit walks every thread's txn stack under WORLD, collects
-/// (only) server-side entries (to_tid == owning thread) picked up but
-/// unreplied for >= 1 s, then — with the guard released (sc89/sc207
-/// lessons: no task lookups, stack reads or prints under WORLD) —
-/// snapshots each hung server thread's task state and entry-frame
-/// syscall/rip (same read contract as sleep_snapshot) and prints one
-/// TXN-HANG line per txn. It also collects every other in-flight txn
-/// (queued on any todo, or stacked sender-side elsewhere) issued from
-/// the hung servers' PROCESSES, printed as TXN-HANG-OUT lines — the
-/// synchronous fan-out chain the handler is stuck behind, named
-/// end-to-end. Rate-capped to one burst per 5 s; bounded (8 + 8 lines);
-/// zero cost when rux:txnhunt (retired dfx=txnhunt) is off.
-pub fn txn_hang_audit() {
-    if !crate::trace::EVENT_TXNHANG.armed() {
-        return;
-    }
-    let now = crate::drivers::timer::get_jiffies() as u32;
-    // One burst per 5 s (500 jiffies at HZ=100); first call fires.
-    static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    use core::sync::atomic::Ordering::Relaxed;
-    let last = LAST.load(Relaxed);
-    if last != 0 && now.wrapping_sub(last) < 500 {
-        return;
-    }
-    if LAST
-        .compare_exchange(last, now, Relaxed, Relaxed)
-        .is_err()
-    {
-        return;
-    }
-
-    struct Hung {
-        id: u64,
-        code: u32,
-        spid: u32,
-        stid: u32,
-        cpid: u32,
-        ctid: u32,
-        exec_ms: u32,
-        total_ms: u32,
-        // leg-36B discriminator: the hung SERVER thread's own todo
-        // (length + head item) and its binder read/looper posture. A
-        // thread parked in BINDER_WRITE_READ with work on ITS OWN todo
-        // = lost wake (kernel-side); empty own todo + no outstanding
-        // nested txn anywhere = the handler deferred the reply
-        // userspace-side (image-side, e.g. an FFRT worker that never
-        // completes).
-        thtodo: usize,
-        thtodo_head: alloc::string::String,
-        looper: u32,
-        wfpw: bool,
-        outstanding: alloc::string::String,
-    }
-    struct Out {
-        id: u64,
-        code: u32,
-        fpid: u32,
-        tpid: u32,
-        ttid: u32,
-        queued: bool,
-        ms: u32,
-    }
-    // Pass-3 record (39th-successor lever 3 — the FFRT holder chain):
-    // a thread of a hung server's process carrying a SENDER entry on its
-    // txn stack is a nested sync-IPC client parked in BINDER_WRITE_READ —
-    // the futex-census BLIND SPOT (fuxstuck sees futex parks; a BWR park
-    // is an ioctl). When the hung handler's FFRT mutex is held by such a
-    // thread, this names it.
-    struct Holder {
-        pid: u32,
-        tid: u32,
-        txn_id: u64,
-        code: u32,
-        to_pid: u32,
-        to_tid: u32,
-        todo: usize,
-        looper: u32,
-    }
-    let mut hung: alloc::vec::Vec<Hung> = alloc::vec::Vec::new();
-    let mut outs: alloc::vec::Vec<Out> = alloc::vec::Vec::new();
-    let mut holders: alloc::vec::Vec<Holder> = alloc::vec::Vec::new();
-    let mut hung_pids: [u32; 4] = [0; 4];
-    let mut hung_n = 0usize;
-    {
-        let w = world_lock();
-        // SAFETY: read-only traversal under WORLD (pm() casts only reach
-        // each live proc's thread/todo lists; snapshot POD only — sc89).
-        {
-            let world = match w.as_ref() {
-                Some(world) => world,
-                None => return,
-            };
-            fn is_hung_proc(pids: &[u32], pid: u32) -> bool {
-                pids.iter().any(|&p| p == pid)
-            }
-            // Edge B (114th): fresh OWING generation for this pass —
-            // every server-owing entry >= 1 s lands in the lock-free
-            // snapshot (round-robin 16 slots) whether or not the print
-            // side keeps it (the Hung set caps at 8).
-            txn_owing_pass_reset();
-            // Pass 1: server-side txn-stack entries executing >= 1 s.
-            for p in &world.procs {
-                let proc = pm(world, p);
-                for t in &proc.im(world).threads {
-                    for x in &t.st(world).txn_stack {
-                        let pick = x.pick_j_rd(world);
-                        let mine = { x.to_tid(world) } == Some(t.tid);
-                        if !mine || pick == 0 {
-                            continue;
-                        }
-                        let exec = now.wrapping_sub(pick);
-                        if exec >= 100 {
-                            txn_owing_publish(proc.pid, t.tid, x.id);
-                        }
-                        if exec >= 100 && hung.len() < 8 {
-                            // leg-36B: hung-server forensics, all under
-                            // WORLD (outstanding_from_tid contract).
-                            use core::fmt::Write;
-                            let th = t.st(world);
-                            let thtodo = th.todo.len();
-                            let mut thtodo_head = alloc::string::String::new();
-                            if let Some(wk) = th.todo.front() {
-                                match wk {
-                                    Work::Transaction(xt) => {
-                                        let _ = write!(
-                                            thtodo_head,
-                                            "txn{} code{}",
-                                            xt.id, xt.code
-                                        );
-                                    }
-                                    Work::TransactionComplete => {
-                                        thtodo_head.push_str("txn-complete");
-                                    }
-                                    Work::ReturnError(..) => {
-                                        thtodo_head.push_str("return-error");
-                                    }
-                                    Work::Node(n) => {
-                                        let _ = write!(thtodo_head, "node{}", n.id);
-                                    }
-                                    Work::DeadBinder { .. } => {
-                                        thtodo_head.push_str("dead-binder");
-                                    }
-                                    Work::ClearDeathDone { .. } => {
-                                        thtodo_head.push_str("clear-death-done");
-                                    }
-                                }
-                            }
-                            let outstanding =
-                                outstanding_from_tid(world, proc.pid, t.tid);
-                            hung.push(Hung {
-                                id: x.id,
-                                code: x.code,
-                                spid: proc.pid,
-                                stid: t.tid,
-                                cpid: x.from_proc.as_ref().map(|f| f.pid).unwrap_or(0),
-                                ctid: x.from_tid.unwrap_or(0),
-                                exec_ms: exec.saturating_mul(10),
-                                total_ms: now.wrapping_sub(x.enq_j).saturating_mul(10),
-                                thtodo,
-                                thtodo_head,
-                                looper: th.looper,
-                                wfpw: th.waiting_for_proc_work,
-                                outstanding,
-                            });
-                            if hung_n < 4 {
-                                hung_pids[hung_n] = proc.pid;
-                                hung_n += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            if hung.is_empty() {
-                return;
-            }
-            // Pass 2 (same guard): every in-flight txn FROM a hung
-            // server's process — stacked sender-side anywhere (its
-            // threads included) or still queued on any todo. That is
-            // the handler's synchronous fan-out chain.
-            for p in &world.procs {
-                let proc = pm(world, p);
-                let mut scan = |x: &BinderTxn, tpid: u32, ttid: u32| {
-                    let fpid = x.from_proc.as_ref().map(|f| f.pid).unwrap_or(0);
-                    if fpid == 0 || !is_hung_proc(&hung_pids[..hung_n], fpid) || outs.len() >= 8 {
-                        return;
-                    }
-                    let pick = x.pick_j_rd(world);
-                    let queued = pick == 0;
-                    let ms = if queued {
-                        now.wrapping_sub(x.enq_j)
-                    } else {
-                        now.wrapping_sub(pick)
-                    };
-                    outs.push(Out {
-                        id: x.id,
-                        code: x.code,
-                        fpid,
-                        tpid,
-                        ttid,
-                        queued,
-                        ms: ms.saturating_mul(10),
-                    });
-                };
-                for wk in &proc.im(world).todo {
-                    if let Work::Transaction(x) = wk {
-                        let ttid = { x.to_tid(world) }.unwrap_or(0);
-                        scan(x, proc.pid, ttid);
-                    }
-                }
-                for t in &proc.im(world).threads {
-                    for wk in &t.st(world).todo {
-                        if let Work::Transaction(x) = wk {
-                            let ttid = { x.to_tid(world) }.unwrap_or(0);
-                            scan(x, proc.pid, ttid);
-                        }
-                    }
-                    for x in &t.st(world).txn_stack {
-                        // (pass 1 already reported them).
-                        if { x.to_tid(world) } == Some(t.tid) {
-                        }
-                        let ttid = { x.to_tid(world) }.unwrap_or(0);
-                        scan(x, x.to_proc.pid, ttid);
-                    }
-                }
-            }
-            // Pass 3: collect the BWR-parked nested clients inside the
-            // hung servers' processes (see the Holder record). Bounded to
-            // 8 — one line each at print time.
-            for p in &world.procs {
-                let proc = pm(world, p);
-                if !is_hung_proc(&hung_pids[..hung_n], proc.pid) {
-                    continue;
-                }
-                'th: for t in &proc.im(world).threads {
-                    for x in &t.st(world).txn_stack {
-                        if { x.to_tid(world) } == Some(t.tid) {
-                            continue; // server-side entry, not a client park
-                        }
-                        if holders.len() >= 8 {
-                            break 'th;
-                        }
-                        let th = t.st(world);
-                        holders.push(Holder {
-                            pid: proc.pid,
-                            tid: t.tid,
-                            txn_id: x.id,
-                            code: x.code,
-                            to_pid: x.to_proc.pid,
-                            to_tid: { x.to_tid(world) }.unwrap_or(0),
-                            todo: th.todo.len(),
-                            looper: th.looper,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    // WORLD released — task forensics + prints happen here (sc207).
-    // 77th: samgr-threads snapshot — one line per thread of the
-    // registered samgr pid, whenever any hung txn exists (the audit's
-    // own 5 s cadence, one snapshot per 30 s). The 8250-load wedge's
-    // mutex holder is a samgr FFRT/IPC worker parked with NO pending
-    // txn (invisible to every TXN-HANG pass and — when its park is a
-    // short timed wait — to the fuxstuck census); its entry-frame
-    // syscall + rip names the leaf the whole load path is stuck behind.
-    {
-        static SNAP_AT: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        let last = SNAP_AT.load(Relaxed);
-        if last == 0 || now.wrapping_sub(last) >= 3000 {
-            if SNAP_AT
-                .compare_exchange(last, now, Relaxed, Relaxed)
-                .is_ok()
-            {
-                let samgr = binder_sareg_samgr_pid();
-                if samgr != 0 {
-                    use core::fmt::Write;
-                    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-                    let mut n = 0usize;
-                    crate::sched::for_each_task_try(|task| {
-                        // SAFETY: diagnostic reads under the
-                        // for_each_task contract.
-                        let tk = { &*task };
-                        if tk.tgid() as u32 != samgr || n >= 24 {
-                            return;
-                        }
-                        let mut sys = 0u64;
-                        let mut rip = 0u64;
-                        if let Some(top) = tk.kernel_stack_top_checked() {
-                            // INV-BINDER-ENTRYFRAME: (pc, sys) sub-tuple.
-                            let (pc, fsys, _, _, _) = entry_frame(top);
-                            sys = fsys;
-                            rip = pc;
-                        }
-                        let _ = writeln!(
-                            w,
-                            "SAMGR-SNAP tid={} st={:#x} sys={} rip={:#x} comm={}",
-                            tk.pid(),
-                            tk.state().bits(),
-                            sys,
-                            rip,
-                            core::str::from_utf8(tk.comm())
-                                .unwrap_or("?")
-                                .trim_end_matches('\0')
-                        );
-                        // 78th (ohw115-123): a samgr FFRT worker parked in
-                        // sys=45 — x86_64 RECVFROM, first misread as brk —
-                        // for minutes while holding the wedge's FFRT
-                        // mutex. The stacks (ohw121/123, three workers
-                        // 340/343/347): sys_recvfrom -> unix_recv_ctl ->
-                        // unix_wait_round -> schedule — the beget param
-                        // client's socket recv never completes. On the
-                        // SECOND consecutive 30 s snapshot in recvfrom,
-                        // print the kernel stack (sp-up walk, same
-                        // contract as TXN-HANG-STK).
-                        if sys == 45 {
-                            const BRKT_N: usize = 8;
-                            static BRKT_TIDS: [core::sync::atomic::AtomicU32; BRKT_N] =
-                                [const {
-                                    core::sync::atomic::AtomicU32::new(0)
-                                }; BRKT_N];
-                            static BRKT_SEEN: [core::sync::atomic::AtomicU32; BRKT_N] = [const {
-                                core::sync::atomic::AtomicU32::new(0)
-                            }; BRKT_N];
-                            let tid = tk.pid() as u32;
-                            let mut slot = usize::MAX;
-                            for i in 0..BRKT_N {
-                                let t = BRKT_TIDS[i].load(Relaxed);
-                                if t == tid {
-                                    slot = i;
-                                    break;
-                                }
-                                if t == 0
-                                    && slot == usize::MAX
-                                    && BRKT_TIDS[i]
-                                        .compare_exchange(
-                                            0,
-                                            tid,
-                                            Relaxed,
-                                            Relaxed,
-                                        )
-                                        .is_ok()
-                                {
-                                    slot = i;
-                                }
-                            }
-                            if slot != usize::MAX {
-                                if BRKT_SEEN[slot].fetch_add(1, Relaxed) == 1 {
-                                    let _ = write!(w, "SAMGR-RECVSTUCK tid={} st={:#x}", tid, tk.state().bits());
-                                    if let Some(top) = tk.kernel_stack_top_checked() {
-                                        #[cfg(feature = "x86_64")]
-                                        extern "C" {
-                                            static __stext: u8;
-                                            static __etext: u8;
-                                        }
-                                        #[cfg(feature = "x86_64")]
-                                        let (lo, hi) = (
-                                            core::ptr::addr_of!(__stext) as u64,
-                                            core::ptr::addr_of!(__etext) as u64,
-                                        );
-                                        #[cfg(not(feature = "x86_64"))]
-                                        let (lo, hi) = (0u64, u64::MAX);
-                                        let base = top - crate::config::KERNEL_STACK_SIZE;
-                                        let thsp = tk.thread().sp;
-                                        let _ = write!(w, " sp={:#x}", thsp);
-                                        if thsp as usize >= base
-                                            && thsp as usize + 8 <= top
-                                            && (thsp & 7) == 0
-                                        {
-                                            let _ = write!(w, " sp-up:");
-                                            let mut shown = 0;
-                                            for k in 0..640usize {
-                                                let Some(v) = stack_word(
-                                                    thsp as usize + k * 8,
-                                                    base,
-                                                    top,
-                                                ) else {
-                                                    break;
-                                                };
-                                                if v >= lo && v < hi && (v & 1) == 0 {
-                                                    let _ = write!(w, " {v:#x}");
-                                                    shown += 1;
-                                                    if shown >= 28 {
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            if shown == 0 {
-                                                let _ = write!(w, " (none)");
-                                            }
-                                        }
-                                    }
-                                    let _ = writeln!(w);
-                                }
-                            }
-                        }
-                        n += 1;
-                    });
-                    // 78th (ohw115): the VMA rwsem owner word for samgr's
-                    // mm — tid 344 was observed stuck mid-brk (sys=45) for
-                    // 60+ s; if the write lock is held by a sleeper this
-                    // names the founder pid directly (WRITER pid = low 32
-                    // bits; bit 1<<32 = READER-owned; bit 1<<33 =
-                    // NONSPINNABLE).
-                    {
-                        let mut done = false;
-                        crate::sched::for_each_task_try(|task| {
-                            if done {
-                                return;
-                            }
-                            // SAFETY: diagnostic read under the for_each
-                            // task contract.
-                            let tk = { &*task };
-                            if tk.tgid() as u32 != samgr {
-                                return;
-                            }
-                            if let Some(aspace) = tk.address_space() {
-                                let (owner, count) = aspace.vma_rwsem_diag();
-                                let _ = writeln!(
-                                    w,
-                                    "SAMGR-VMAW owner={:#x} count={}",
-                                    owner, count
-                                );
-                                done = true;
-                            }
-                        });
-                        if !done {
-                            let _ = writeln!(w, "SAMGR-VMAW owner=? (no aspace)");
-                        }
-                    }
-                    let _ = writeln!(w, "SAMGR-SNAP-END printed={}", n);
-                }
-            }
-        }
-    }
-    // INV-BINDER-DIAG-COMM (unsafe-slim r3): the ONE audited raw-task comm
-    // read in the diagnostics. The pointer's provenance is a live pid-hash
-    // or walk callback task; every caller is safe code.
-    let comm_of = |p: *mut crate::process::Task| -> &str {
-        if p.is_null() {
-            return "?";
-        }
-        // SAFETY: diagnostic comm read of a live task (INV above).
-        let c = unsafe { (*p).comm() };
-        core::str::from_utf8(&c[..])
-            .unwrap_or("?")
-            .trim_end_matches('\0')
-    };
-    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-    use core::fmt::Write as _;
-    for h in &hung {
-        let srv = crate::process::find_task_by_pid(h.stid);
-        // Raw identity for the sched diag APIs (they take *mut Task) and
-        // for the comm_of capsule; reads go through `srv.as_deref()`.
-        let srv_raw = srv
-            .as_deref()
-            .map(|t| t as *const crate::process::task::Task as *mut crate::process::task::Task)
-            .unwrap_or(core::ptr::null_mut());
-        let comm_srv = comm_of(srv_raw);
-        let (state, sys, rip, a0, a1) = match srv.as_deref() {
-            None => (0u64, 0u64, 0u64, 0u64, 0u64),
-            Some(tk) => {
-                let state = tk.state().bits() as u64;
-                match tk.kernel_stack_top_checked() {
-                    None => (state, 0, 0, 0, 0),
-                    // INV-BINDER-ENTRYFRAME: (sys, pc, a0, a1) reorder.
-                    Some(top) => {
-                        let (pc, sys, a0, a1, _) = entry_frame(top);
-                        (state, sys, pc, a0, a1)
-                    }
-                }
-            }
-        };
-        let _ = writeln!(
-            w,
-            "TXN-HANG txn{} code{} from pid {} tid {} ({}) to pid {} tid {} ({}): exec {} ms (total {} ms): server state={:#x} sys={} rip={:#x} a0={:#x} a1={:#x}",
-            h.id,
-            h.code,
-            h.cpid,
-            h.ctid,
-            comm_of(
-                crate::process::find_task_by_pid(h.ctid)
-                    .map(|t| t as *mut crate::process::task::Task)
-                    .unwrap_or(core::ptr::null_mut()),
-            ),
-            h.spid,
-            h.stid,
-            comm_srv,
-            h.exec_ms,
-            h.total_ms,
-            state,
-            sys,
-            rip,
-            a0,
-            a1
-        );
-        // dfx-migrate: the hit also records into the unified framework
-        // (rux:txnhang — the event is also the family's arm switch, so
-        // it is armed by construction here). The SRV/OWE/STK companion
-        // lines below stay serial-only.
-        crate::trace::trace_txnhang(
-            h.id,
-            h.code,
-            h.cpid,
-            h.ctid,
-            h.spid,
-            h.stid,
-            h.exec_ms as u64,
-            state,
-            rip,
-            a0,
-        );
-        // SRV-SCHED (51st session): scheduler truth for the hung server —
-        // state/linkage/ownership/slot/exec-clock. Discriminates the
-        // state=RUNNING hung shapes: linked-but-starved (linked=1,
-        // exec frozen), phantom (RUNNING unlinked slotless), a lying
-        // busy slot (slot names it, exec frozen), and a genuinely
-        // running server (exec advancing between 5s censuses).
-        if !srv_raw.is_null() {
-            let tk = srv.as_deref().expect("srv_raw non-null implies Some");
-            let linked = crate::sched::sched::grq_diag_cfs_linked(srv_raw);
-            let onrq = tk.sched_entity().is_on_rq();
-            let oncpu = tk.on_cpu();
-            let claim = tk.running_on_cpu.load(core::sync::atomic::Ordering::Acquire);
-            let exec_ns = tk
-                .sched_entity()
-                .sum_exec_runtime
-                .load(core::sync::atomic::Ordering::Acquire);
-            let mut slot = -1i32;
-            let mut swout = -1i32;
-            for c in 0..crate::config::MAX_CPUS {
-                if crate::sched::sched::cpu_state(c).current == srv_raw {
-                    slot = c as i32;
-                }
-                if crate::sched::sched::switching_out_mask(srv_raw) & (1u32 << c) != 0 {
-                    swout = c as i32;
-                }
-            }
-            // 54th: latch the hung-txn SERVER's process for the
-            // sleep_snapshot park-chain walk — "reply deferred
-            // userspace-side" (TXN-HANG-OWE) means the handler thread
-            // parks in ITS userspace before replying; naming that park
-            // (ufw/uss/uvma) is the next level of the chain.
-            // 55th: FOREVER-class only (exec >= 15 s). At the wedge the
-            // audit sees ~60 hung-txn servers at 1 Hz and the 16-slot
-            // latch ring churned through them all — samgr (the pile's
-            // root) was evicted seconds after latching and its threads
-            // never walked (ohc44-46). The forever class is ~8 stable
-            // tgids; they stay resident in the ring.
-            if h.exec_ms >= 15000 {
-                latch_park_walk_tgid(h.spid);
-            }
-            // Edge B (114th): per-txn first-seen exec clock — the dx
-            // between bursts answers "does the debtor thread EVER get
-            // scheduled again" in one line (dx=0 across bursts = the
-            // owed completion never ran; this is the periodic OWING-set
-            // dump's progress column). 16 slots, round-robin.
-            use core::sync::atomic::Ordering::Relaxed;
-            static DX_TXN: [core::sync::atomic::AtomicU64; 16] =
-                [const { core::sync::atomic::AtomicU64::new(0) }; 16];
-            static DX_EXEC0: [core::sync::atomic::AtomicU64; 16] =
-                [const { core::sync::atomic::AtomicU64::new(0) }; 16];
-            static DX_IX: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            let mut dx_ms: u64 = 0;
-            let mut dx_known = false;
-            for i in 0..16 {
-                if DX_TXN[i].load(Relaxed) == h.id {
-                    dx_ms = exec_ns
-                        .saturating_sub(DX_EXEC0[i].load(Relaxed))
-                        / 1_000_000;
-                    dx_known = true;
-                    break;
-                }
-            }
-            if !dx_known {
-                let i = DX_IX.fetch_add(1, Relaxed) % 16;
-                DX_TXN[i].store(h.id, Relaxed);
-                DX_EXEC0[i].store(exec_ns, Relaxed);
-            }
-            let _ = writeln!(
-                w,
-                "TXN-HANG-SRV txn{} tid{} st={:#x} linked={} on_rq={} on_cpu={} claim={} cpu={} slot={} swout={} pc={:#x} exec_ms={} exec_dx_ms={}",
-                h.id,
-                h.stid,
-                tk.state().bits(),
-                match linked {
-                    Some(true) => 1,
-                    Some(false) => 0,
-                    None => -1,
-                },
-                onrq as i32,
-                oncpu as i32,
-                claim,
-                tk.ti_cpu(),
-                slot,
-                swout,
-                tk.preempt_count() as u32,
-                exec_ns / 1_000_000,
-                dx_ms,
-            );
-        }
-        // leg-36B: kernel-vs-image discriminator for the hung server
-        // thread (the sc331B txn14230 shape — picked a txn, parked in
-        // BINDER_WRITE_READ, no nested txn visible). thtodo>0 while the
-        // thread sits in read = work pending on its OWN todo = lost
-        // wake (kernel bug — the read must return it); thtodo=0 and an
-        // empty outstanding list = the reply was deferred userspace-
-        // side (image-side handler).
-        let _ = writeln!(
-            w,
-            "TXN-HANG-OWE txn{} tid{} thtodo={} head=[{}] looper={:#x} wait-proc-work={} outstanding=[{}]",
-            h.id,
-            h.stid,
-            h.thtodo,
-            if h.thtodo_head.is_empty() { "-" } else { &h.thtodo_head },
-            h.looper,
-            h.wfpw,
-            if h.outstanding.is_empty() {
-                "NONE - reply deferred userspace-side"
-            } else {
-                &h.outstanding
-            }
-        );
-        // lb59 (eighth successor): the 30 s CreateNewUser handler parked
-        // in a PRIVATE futex retry loop (sys=202, a1=0x80, stack uaddr
-        // changing every ~5 s — the waited-on producer lives in another
-        // thread of the same process). When any txn's exec crosses 20 s,
-        // dump EVERY task's state once: the parked locations of the
-        // server's sibling threads name the leaf the handler waits for
-        // (the FFRT/IPC worker-exhaustion shape shows as all workers
-        // parked as CLIENTS).
-        if h.exec_ms >= 20_000 {
-            // Re-armable once per 600 s (the global one-shot latch spent
-            // itself on an early 20 s samgr txn and went dark exactly when
-            // the real installs hang formed — lb70 lesson).
-            static HANG_DUMP_AT: core::sync::atomic::AtomicU64 =
-                core::sync::atomic::AtomicU64::new(0);
-            let now_j = crate::drivers::timer::get_jiffies();
-            let last = HANG_DUMP_AT.load(core::sync::atomic::Ordering::Acquire);
-            if now_j.wrapping_sub(last) >= 60_000
-                && HANG_DUMP_AT
-                    .compare_exchange(
-                        last,
-                        now_j,
-                        core::sync::atomic::Ordering::AcqRel,
-                        core::sync::atomic::Ordering::Acquire,
-                    )
-                    .is_ok()
-            {
-                crate::dfx::taskdump::dump_all_tasks("txn-hang-20s");
-                // lb66 installs hang (mkdir -> journal_stop -> blkdev_write
-                // -> wait_for_used_interruptible, 441 s): capture the
-                // virtio ring state at the hang moment — at_device vs
-                // used-ahead-of-walker vs matched-but-undelivered splits
-                // the engine (lost kick / deferred softirq / descriptor
-                // window) in one line. DIRECT console (pr_err from this
-                // context was dropped on lb70/lb71 — printk contention;
-                // the TXN-HANG lines themselves print via ConsoleWriter).
-                crate::drivers::virtio::vw_snap_direct();
-            }
-        }
-        // Leg-28 item 2 + leg-29A: name the FILE when the hung server
-        // thread is stuck in a file syscall family — the pathstash
-        // entry was written by this tid's own entry path (open family:
-        // sys_openat; regular-file writes: sys_write; fsync family:
-        // sys_fsync — sc310's hiview handler sat in fdatasync 43 min
-        // with only the raw fd visible).
-        // Family must MATCH the stash op: a writev to a pipe/socket
-        // never re-stashes (pipe fast path), so the slot would still
-        // hold an older open's path — printing it against a writev
-        // entry frame mislabels the file (seen on sc314A wave-1).
-        #[cfg(feature = "x86_64")]
-        let fam = if matches!(sys, 2 | 257 | 437) {
-            Some(crate::dfx::pathstash::OP_OPEN)
-        } else if matches!(sys, 1 | 20) {
-            Some(crate::dfx::pathstash::OP_WRITE)
-        } else if matches!(sys, 74 | 75) {
-            Some(crate::dfx::pathstash::OP_SYNC)
-        } else if matches!(sys, 77 | 76) {
-            // x86_64 ABI: 77 ftruncate, 76 truncate (leg-36B).
-            Some(crate::dfx::pathstash::OP_TRUNC)
-        } else {
-            None
-        };
-        #[cfg(any(feature = "riscv64", feature = "aarch64"))]
-        let fam = if matches!(sys, 56 | 24) {
-            Some(crate::dfx::pathstash::OP_OPEN)
-        } else if matches!(sys, 64 | 66) {
-            Some(crate::dfx::pathstash::OP_WRITE)
-        } else if matches!(sys, 82 | 83) {
-            Some(crate::dfx::pathstash::OP_SYNC)
-        } else if matches!(sys, 46 | 45) {
-            // asm-generic: 46 ftruncate, 45 truncate (leg-36B).
-            Some(crate::dfx::pathstash::OP_TRUNC)
-        } else {
-            None
-        };
-        if let Some(want) = fam {
-            if let Some((op, p)) = crate::dfx::pathstash::lookup_file(h.stid) {
-                if op == want {
-                    let opn = match op {
-                        crate::dfx::pathstash::OP_OPEN => "open",
-                        crate::dfx::pathstash::OP_WRITE => "write",
-                        crate::dfx::pathstash::OP_SYNC => "sync",
-                        crate::dfx::pathstash::OP_TRUNC => "truncate",
-                        _ => "?",
-                    };
-                    let _ = writeln!(
-                        w,
-                        "TXN-HANG txn{} file-op={} path='{}'",
-                        h.id, opn, p
-                    );
-                }
-            }
-        }
-        // Leg-29A stuck-site probe: kernel-text words off the hung
-        // thread's kernel stack, so the serial log names WHERE in the
-        // kernel the handler is parked (sc310's RUNNING 43-min
-        // fdatasync vs sc303's D-state open need the stuck function,
-        // not just the syscall). Two windows:
-        //   sp-up   from thread().sp upward — the exact parked chain
-        //           when the thread SLEEPS (context-switch-fresh sp;
-        //           same contract as khungtaskd's HUNG-STK).
-        //   top-dn  from just under the entry pt_regs downward — the
-        //           newest frames when the thread is RUNNING on
-        //           another CPU (thread().sp is then stale; the live
-        //           frames sit between the entry frame and the current
-        //           sp, so scanning from the top catches them plus
-        //           dead-frame noise).
-        // Cross-CPU reads are diagnostic-only (sc261 sleep_snapshot
-        // contract); symbolize offline with addr2line.
-        if let Some(tk) = srv.as_deref() {
-            if let Some(top) = tk.kernel_stack_top_checked() {
-                #[cfg(feature = "x86_64")]
-                extern "C" {
-                    static __stext: u8;
-                    static __etext: u8;
-                }
-                #[cfg(not(feature = "x86_64"))]
-                extern "C" {
-                    static _stext: u8;
-                    static _etext: u8;
-                }
-                #[cfg(feature = "x86_64")]
-                let (lo, hi) = (
-                    core::ptr::addr_of!(__stext) as u64,
-                    core::ptr::addr_of!(__etext) as u64,
-                );
-                #[cfg(not(feature = "x86_64"))]
-                let (lo, hi) = (
-                    core::ptr::addr_of!(_stext) as u64,
-                    core::ptr::addr_of!(_etext) as u64,
-                );
-                let is_text = |v: u64| v >= lo && v < hi && (v & 1) == 0;
-                let base = top - crate::config::KERNEL_STACK_SIZE;
-                let thsp = tk.thread().sp;
-                let mut line = alloc::string::String::new();
-                // leg-33B: continuation record for the deepened sp-up
-                // window (words 9-24) — printk records cap at 256 bytes.
-                let mut extra = alloc::string::String::new();
-                // Window (a): parked-chain words upward from sp.
-                if thsp as usize >= base
-                    && thsp as usize + 8 <= top
-                    && (thsp & 7) == 0
-                {
-                let mut shown = 0;
-                let _ = write!(line, " sp-up:");
-                // 640-word window, leg-33B deepened: the sc329B 8-word
-                // capture stopped inside the scheduler plumbing above
-                // the saved sp (context_switch / irq_restore) and never
-                // reached the wait-site frames of deep fs waits
-                // (journal commit, bio completion). Capture up to 24
-                // kernel-text words and split across a second record —
-                // printk records cap at 256 bytes.
-                for k in 0..640usize {
-                    // INV-BINDER-STACKWIN: per-word window bounds.
-                    let Some(v) = stack_word(thsp as usize + k * 8, base, top) else {
-                        break;
-                    };
-                    if is_text(v) {
-                        if shown < 8 {
-                            let _ = write!(line, " {v:#x}");
-                        } else {
-                            let _ = write!(extra, " {v:#x}");
-                        }
-                        shown += 1;
-                        if shown >= 24 {
-                            break;
-                        }
-                    }
-                }
-                if shown == 0 {
-                    line.truncate(0);
-                    extra.truncate(0);
-                }
-                }
-                // Window (b): newest frames downward from the entry frame.
-                #[cfg(feature = "x86_64")]
-                let entry_sz = crate::arch::x86_64::pt_regs::PT_REGS_SIZE;
-                #[cfg(feature = "riscv64")]
-                let entry_sz = crate::arch::riscv64::pt_regs::PT_REGS_SIZE;
-                #[cfg(feature = "aarch64")]
-                let entry_sz = crate::arch::aarch64::pt_regs::PT_REGS_SIZE;
-                let start = (top - entry_sz).saturating_sub(8) & !7usize;
-                let mut bline = alloc::string::String::new();
-                let _ = write!(bline, " top-dn:");
-                let mut shown = 0;
-                let mut k = 0usize;
-                while shown < 10 && k < 0x600 / 8 {
-                    let addr = start - k * 8;
-                    if addr < base + 8 {
-                        break;
-                    }
-                    // INV-BINDER-STACKWIN: per-word window bounds.
-                    let Some(v) = stack_word(addr, base, top) else {
-                        break;
-                    };
-                    if is_text(v) {
-                        let _ = write!(bline, " {v:#x}");
-                        shown += 1;
-                    }
-                    k += 1;
-                }
-                if shown > 0 {
-                    let _ = writeln!(
-                        w,
-                        "TXN-HANG-STK txn{} tid{} state={:#x} thsp={:#x}{}{}",
-                        h.id,
-                        h.stid,
-                        state,
-                        thsp,
-                        line,
-                        bline
-                    );
-                    if !extra.is_empty() {
-                        let _ = writeln!(w, "TXN-HANG-STK2 txn{}{}", h.id, extra);
-                    }
-                }
-            }
-        }
-    }
-    for o in &outs {
-        let _ = writeln!(
-            w,
-            "TXN-HANG-OUT txn{} code{} from pid {} -> pid {} tid {}: {} {} ms",
-            o.id,
-            o.code,
-            o.fpid,
-            o.tpid,
-            o.ttid,
-            if o.queued { "queue" } else { "exec" },
-            o.ms
-        );
-    }
-    // Pass-3 prints (the FFRT holder chain): one line per BWR-parked
-    // nested client inside a hung server's process, WITH its current
-    // syscall posture (entry-frame read — same contract as the server
-    // line above; sys=16 ioctl BWR confirms the park, sys=202 futex
-    // means it moved on). These threads are the futex-census blind
-    // spot: if the hung handler's FFRT mutex is held by one of them,
-    // the chain is handler -> mutex -> holder -> nested BWR -> peer.
-    for hl in &holders {
-        let t = crate::process::find_task_by_pid(hl.tid);
-        let t_raw = t
-            .as_deref()
-            .map(|tk| tk as *const crate::process::task::Task as *mut crate::process::task::Task)
-            .unwrap_or(core::ptr::null_mut());
-        let (state, sys, a0, a1) = match t.as_deref() {
-            None => (0u64, 0u64, 0u64, 0u64),
-            Some(tk) => {
-                let state = tk.state().bits() as u64;
-                match tk.kernel_stack_top_checked() {
-                    None => (state, 0, 0, 0),
-                    // INV-BINDER-ENTRYFRAME: (sys, a0, a1) sub-tuple.
-                    Some(top) => {
-                        let (_, sys, a0, a1, _) = entry_frame(top);
-                        (state, sys, a0, a1)
-                    }
-                }
-            }
-        };
-        let _ = writeln!(
-            w,
-            "TXN-HANG-HLD pid {} tid {} ({}) holds-pending txn{} code{} -> pid {} tid {}: state={:#x} sys={} a0={:#x} a1={:#x} todo={} looper={:#x}",
-            hl.pid,
-            hl.tid,
-            comm_of(t_raw),
-            hl.txn_id,
-            hl.code,
-            hl.to_pid,
-            hl.to_tid,
-            state,
-            sys,
-            a0,
-            a1,
-            hl.todo,
-            hl.looper
-        );
-    }
-}
-
-/// BC command decoder for TXN-HANG-BWR (holder-chain lane): names the
-/// write-side sub-command of a parked BINDER_WRITE_READ, so a holder
-/// parked mid-critical-section is attributed to the exact binder
-/// operation it went to sleep on (e.g. BC_REQUEST_DEATH_NOTIFICATION —
-/// samgr's SubscribeSystemAbility holds listenerMapLock_ across
-/// AddDeathRecipient).
-fn bc_name(cmd: u32) -> &'static str {
-    match cmd {
-        BC_TRANSACTION => "BC_TRANSACTION",
-        BC_REPLY => "BC_REPLY",
-        BC_TRANSACTION_SG => "BC_TRANSACTION_SG",
-        BC_REPLY_SG => "BC_REPLY_SG",
-        BC_FREE_BUFFER => "BC_FREE_BUFFER",
-        BC_INCREFS => "BC_INCREFS",
-        BC_ACQUIRE => "BC_ACQUIRE",
-        BC_RELEASE => "BC_RELEASE",
-        BC_DECREFS => "BC_DECREFS",
-        BC_INCREFS_DONE => "BC_INCREFS_DONE",
-        BC_ACQUIRE_DONE => "BC_ACQUIRE_DONE",
-        BC_REGISTER_LOOPER => "BC_REGISTER_LOOPER",
-        BC_ENTER_LOOPER => "BC_ENTER_LOOPER",
-        BC_EXIT_LOOPER => "BC_EXIT_LOOPER",
-        BC_REQUEST_DEATH_NOTIFICATION => "BC_REQUEST_DEATH_NOTIFICATION",
-        BC_CLEAR_DEATH_NOTIFICATION => "BC_CLEAR_DEATH_NOTIFICATION",
-        BC_DEAD_BINDER_DONE => "BC_DEAD_BINDER_DONE",
-        _ => "BC_?",
-    }
-}
-
-/// rux:txnhunt (retired dfx=txnhunt) extension (holder-chain lane): BWR-park audit. The FFRT
-/// mass-park wedge face (480 census rows in ffrt::mutexPrivate::wait,
-/// libffrt 0xce0c7) names the WAITERS, never the HOLDER — the holder is
-/// itself asleep mid-critical-section, and the two park sites it can be
-/// asleep at are (a) another mutexPrivate of the same family (visible
-/// to the futex census) or (b) a binder ioctl — invisible to the futex
-/// census, THE blind spot. This audit walks every binder thread at the
-/// ~1 Hz heartbeat (self-gated, one burst per 5 s) and prints, for
-/// every thread whose transaction stack is non-empty (age >= 1 s) or
-/// whose park shape is anomalous, one TXN-HANG-BWR line carrying:
-///   - the thread's CURRENT syscall + ioctl command + the decoded
-///     write-side sub-command of the very BWR it is parked in
-///     (write_size/write_consumed/read_size + first pending BC cmd;
-///     r41v6: read from the kernel-side ThreadState::live_bwr shadow
-///     recorded at ioctl entry — the audit's timer-heartbeat context
-///     cannot dereference the audited thread's user bwr, and doing so
-///     through the interrupted task's page tables produced false H2
-///     rows on r41v4/r41v5),
-///   - its transaction-stack top with the outgoing-sync tag — WHO the
-///     nested call is TO (to pid/tid, code, queued-vs-exec, age).
-/// Holder shapes it discriminates:
-///   H1 park=IOCTL-BWR rsz>0 stack SYNC-OUT — holder parked waiting for
-///      the reply of its own nested sync call (target named inline);
-///   H2 park=IOCTL-BWR rsz=0 — WRITE-ONLY BWR parked: the reference
-///      kernel never blocks a write-only BWR (FlushCommands shape —
-///      AddDeathRecipient / one-way notify inside listenerMapLock_), so
-///      this shape is a kernel-side park bug until proven otherwise;
-///   H3 park=FUTEX (or other syscall) with a stacked txn — the holder
-///      is asleep in the SAME mutexPrivate family while owing a reply
-///      (cross-lock wait; the mutex it wants is named by the futex
-///      census, the reply it owes by the stack entry here);
-///   idle pool (empty stack, waiting-for-proc-work) — counted, not
-///      printed. Snapshot under WORLD (sc89: no task lookups / user
-///      reads / prints under the guard); task forensics + user BWR
-///      decode + prints happen after the guard drops (sc207). Bounded
-///     (24 lines + 1 census line); zero cost when rux:txnhunt (retired dfx=txnhunt) is off.
-pub fn bwr_park_audit() {
-    if !crate::trace::EVENT_TXNHANG.armed() {
-        return;
-    }
-    let now = crate::drivers::timer::get_jiffies() as u32;
-    // One burst per 5 s (500 jiffies at HZ=100), offset from the
-    // TXN-HANG burst by construction (they share the heartbeat slot but
-    // independent gates; worst case both fire in the same tick).
-    static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    use core::sync::atomic::Ordering::Relaxed;
-    let last = LAST.load(Relaxed);
-    if last != 0 && now.wrapping_sub(last) < 500 {
-        return;
-    }
-    if LAST
-        .compare_exchange(last, now, Relaxed, Relaxed)
-        .is_err()
-    {
-        return;
-    }
-
-    // Per-arch syscall numbers + entry-frame register slots for the
-    // current-syscall decode (same contract as the TXN-HANG sys= read).
-    #[cfg(feature = "x86_64")]
-    const SYS_IOCTL: u64 = 16;
-    #[cfg(feature = "riscv64")]
-    const SYS_IOCTL: u64 = 29;
-    #[cfg(feature = "aarch64")]
-    const SYS_IOCTL: u64 = 29;
-    #[cfg(feature = "x86_64")]
-    const SYS_FUTEX: u64 = 202;
-    #[cfg(any(feature = "riscv64", feature = "aarch64"))]
-    const SYS_FUTEX: u64 = 98;
-
-    struct Snap {
-        pid: u32,
-        tid: u32,
-        looper: u32,
-        wfpw: bool,
-        todo_len: usize,
-        todo_head: alloc::string::String,
-        /// (id, code, from_pid, from_tid, to_pid, to_tid, one_way,
-        /// outgoing_sync, pick_j, enq_j) per stacked txn.
-        stack: alloc::vec::Vec<(u64, u32, u32, u32, u32, u32, bool, bool, u32, u32)>,
-        /// Most recent EV_BWR ring entry (jiffies, first write cmd,
-        /// write_size) — the last BWR the thread submitted, fallback
-        /// attribution when the live user bwr cannot be read.
-        last_bwr: Option<(u32, u32, u32)>,
-        /// Live BWR ioctl shadow (r41v6): (write_size, write_consumed,
-        /// read_size, first pending write cmd) recorded kernel-side at
-        /// ioctl entry — the timer-context user-memory decode it
-        /// replaced read through an arbitrary interrupted task's page
-        /// tables (false H2 rows on r41v4/r41v5).
-        live_bwr: Option<(u64, u64, u64, u32)>,
-        /// Jiffies the thread entered its blocking read wait (0 = not
-        /// waiting); atomic read, safe without WORLD.
-        read_wait_since: u64,
-    }
-    let mut snaps: alloc::vec::Vec<Snap> = alloc::vec::Vec::new();
-    let mut threads_n = 0usize;
-    let mut procs_n = 0usize;
-    {
-        let w = world_lock();
-        // SAFETY: read-only traversal under WORLD; POD copies and
-        // bounded Strings only (sc89 contract).
-        {
-            let world = match w.as_ref() {
-                Some(world) => world,
-                None => return,
-            };
-            for p in &world.procs {
-                let proc = pm(world, p);
-                procs_n += 1;
-                for t in &proc.im(world).threads {
-                    threads_n += 1;
-                    let th = t.st(world);
-                    let mut todo_head = alloc::string::String::new();
-                    if let Some(wk) = th.todo.front() {
-                        match wk {
-                            Work::Transaction(xt) => {
-                                use core::fmt::Write;
-                                let _ = write!(todo_head, "txn{} code{}", xt.id, xt.code);
-                            }
-                            Work::TransactionComplete => todo_head.push_str("txn-complete"),
-                            Work::ReturnError(..) => todo_head.push_str("return-error"),
-                            Work::Node(n) => {
-                                use core::fmt::Write;
-                                let _ = write!(todo_head, "node{}", n.id);
-                            }
-                            Work::DeadBinder { .. } => todo_head.push_str("dead-binder"),
-                            Work::ClearDeathDone { .. } => todo_head.push_str("clear-death-done"),
-                        }
-                    }
-                    let mut stack = alloc::vec::Vec::new();
-                    for x in &th.txn_stack {
-                        let to_tid = { x.to_tid(world) }.unwrap_or(0);
-                        let one_way = x.flags & TF_ONE_WAY != 0;
-                        let outgoing_sync = !one_way
-                            && x.from_tid == Some(t.tid)
-                            && x.from_proc.as_ref().map(|f| f.pid) == Some(proc.pid)
-                            && x.to_proc.pid != proc.pid;
-                        stack.push((
-                            x.id,
-                            x.code,
-                            x.from_proc.as_ref().map(|f| f.pid).unwrap_or(0),
-                            x.from_tid.unwrap_or(0),
-                            x.to_proc.pid,
-                            to_tid,
-                            one_way,
-                            outgoing_sync,
-                            // SAFETY: pick_j read under WORLD.
-                            x.pick_j_rd(world),
-                            x.enq_j,
-                        ));
-                    }
-                    // Most recent EV_BWR ring entry (ring is written
-                    // under WORLD only; hcur is the next slot).
-                    let mut last_bwr = None;
-                    for k in 0..th.hist.len() {
-                        let e = &th.hist[(th.hcur + th.hist.len() - 1 - k) % th.hist.len()];
-                        if e.ev == EV_BWR && e.j != 0 {
-                            last_bwr = Some((e.j, e.a, e.b));
-                            break;
-                        }
-                    }
-                    snaps.push(Snap {
-                        pid: proc.pid,
-                        tid: t.tid,
-                        looper: th.looper,
-                        wfpw: th.waiting_for_proc_work,
-                        todo_len: th.todo.len(),
-                        todo_head,
-                        stack,
-                        last_bwr,
-                        live_bwr: th.live_bwr,
-                        read_wait_since: t.read_wait_since.load(Relaxed),
-                    });
-                }
-            }
-        }
-    }
-    // WORLD released — task forensics + user BWR decode + prints.
-    // (comm_of capsule contract: INV-BINDER-DIAG-COMM; entry-frame read
-    // contract: INV-BINDER-ENTRYFRAME.)
-    let comm_of = |p: *mut crate::process::Task| -> &str {
-        if p.is_null() {
-            return "?";
-        }
-        // SAFETY: diagnostic comm read of a live task (INV above).
-        let c = unsafe { (*p).comm() };
-        core::str::from_utf8(&c[..])
-            .unwrap_or("?")
-            .trim_end_matches('\0')
-    };
-    // Entry-frame (syscall nr, a0, a1, a2) of a task, if its kernel
-    // stack is pinned and mapped.
-    let entry_regs = |p: Option<&crate::process::task::Task>| -> Option<(u64, u64, u64, u64)> {
-        let top = p?.kernel_stack_top_checked()?;
-        // INV-BINDER-ENTRYFRAME: (sys, a0, a1, a2) reorder.
-        let (_, sys, a0, a1, a2) = entry_frame(top);
-        Some((sys, a0, a1, a2))
-    };
-    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-    use core::fmt::Write as _;
-    let mut printed = 0usize;
-    let mut idle_readers = 0usize;
-    let mut write_only_parked = 0usize;
-    let mut stack_holders = 0usize;
-    let mut futex_parked_stack = 0usize;
-    // Empty-stack futex parkers: binder-registered threads asleep in a
-    // futex with nothing owed — the mutexPrivate WAITER face (already
-    // named by the userspace futex census; kept separate from idle).
-    let mut futex_waiters = 0usize;
-    for s in &snaps {
-        // Newest stack entry age (jiffies) — the >= 1 s gate shared
-        // with TXN-HANG pass 1, so transient in-flight sync calls do
-        // not spam.
-        let stack_age = |s: &Snap| -> u32 {
-            s.stack
-                .iter()
-                .map(|e| {
-                    let stamp = if e.8 != 0 { e.8 } else { e.9 };
-                    now.wrapping_sub(stamp)
-                })
-                .max()
-                .unwrap_or(0)
-        };
-        let task = crate::process::find_task_by_pid(s.tid);
-        // Raw identity for the *-mut-taking diag helpers below; reads go
-        // through task.as_deref().
-        let task_raw = task
-            .as_deref()
-            .map(|t| t as *const crate::process::task::Task as *mut crate::process::task::Task)
-            .unwrap_or(core::ptr::null_mut());
-        // State bits (RUNNING=0, INT=1, UNINT=2): a RUNNING thread
-        // caught mid-ioctl must not read as parked.
-        let st_bits = task
-            .as_deref()
-            .map(|t| t.state().bits())
-            .unwrap_or(0xFFFF_FFFFu32);
-        let (sys, a0, a1, _a2) = match entry_regs(task.as_deref()) {
-            Some(r) => r,
-            None => (0, 0, 0, 0),
-        };
-        // x86_64 ioctl nr sign-extends in the 64-bit register (r41v3
-        // shows 0xffffffffc0306201 vs the constant 0xc0306201) —
-        // compare through u32 so the BWR decode path fires.
-        let in_bwr_ioctl = sys == SYS_IOCTL && (a1 as u32 as u64) == BINDER_WRITE_READ as u64;
-        // Decode the live BWR the thread is parked in (if any) from the
-        // KERNEL-SIDE shadow recorded at ioctl entry (r41v6). The old
-        // decode dereferenced the audited thread's user bwr pointer
-        // through whatever page tables the timer heartbeat interrupted —
-        // same-VA zero pages of an unrelated task decoded as "w=0/0
-        // rsz=0" (false write-only/H2 rows), unrelated mappings as
-        // garbage w= words, unmapped VAs as "unreadable".
-        let mut bwr_txt = alloc::string::String::new();
-        let mut h2_write_only = false;
-        if in_bwr_ioctl {
-            match s.live_bwr {
-                Some((wsz, wcons, rsz, first)) => {
-                    let pending = wsz.saturating_sub(wcons);
-                    let _ = write!(
-                        bwr_txt,
-                        " bwr[w={}/{} rsz={} wcmd={:#x}{}]",
-                        wsz - pending,
-                        wsz,
-                        rsz,
-                        first,
-                        if first != 0xFFFF_FFFF {
-                            alloc::format!("({})", bc_name(first))
-                        } else {
-                            alloc::string::String::new()
-                        }
-                    );
-                    // H2 discriminator: write-only BWR, fully consumed
-                    // write, still parked — the reference kernel returns
-                    // from this ioctl without ever sleeping.
-                    h2_write_only = rsz == 0 && pending == 0;
-                    if h2_write_only {
-                        write_only_parked += 1;
-                    }
-                }
-                None => bwr_txt.push_str(" bwr[none]"),
-            }
-        }
-        // Last-BWR fallback attribution from the hist ring.
-        let last_bwr_txt = match s.last_bwr {
-            Some((j, cmd, wsz)) => alloc::format!(
-                " lastbwr={}ms wcmd={:#x}({})",
-                now.wrapping_sub(j).saturating_mul(10),
-                cmd,
-                bc_name(cmd)
-            ),
-            None => alloc::string::String::new(),
-        };
-        // oh67: pollfd decode for poll-class rows (the infinite-timeout
-        // single-fd parks are the invisible-holder candidates; the wide
-        // catches name their head). Budget 4 rows per burst.
-        let pfd_txt = {
-            static PFD_N: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            static PFD_BURST: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            let burst_id = now / 500;
-            let prev = PFD_BURST.load(core::sync::atomic::Ordering::Relaxed);
-            if burst_id != prev {
-                PFD_BURST.store(burst_id, core::sync::atomic::Ordering::Relaxed);
-                PFD_N.store(0, core::sync::atomic::Ordering::Relaxed);
-            }
-            if sys == 7
-                && a1 >= 1
-                && !task_raw.is_null()
-                && PFD_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4
-            {
-                crate::sync::futex::oh67_poll_decode(task_raw, a0 as u64, a1 as u64, _a2)
-            } else {
-                alloc::string::String::new()
-            }
-        };
-        let age = stack_age(s);
-        let stack_nonempty = !s.stack.is_empty();
-        // 62nd: the fuxwatch owner-of-record row — force-printed regardless
-        // of the filters below. The M2 freeze's last acquirer (latched in
-        // fuxwatch_log_write on every 0->1 write) parks in a shape the
-        // census previously skipped (own-stack BLOCK_THREAD node, no chain
-        // hit): tid344's park was invisible for 20 boots while it WAS in
-        // the snapshot set the whole time.
-        let owner_tid = crate::sync::futex::FUXWATCH_OWNER_TID
-            .load(core::sync::atomic::Ordering::Relaxed);
-        let is_owner = owner_tid != 0 && s.tid == owner_tid;
-        let suspicious = (stack_nonempty && age >= 100)
-            || h2_write_only
-            || (in_bwr_ioctl && s.todo_len > 0)
-            || is_owner;
-        // Bucket first, decide printing after.
-        if stack_nonempty && age >= 100 {
-            stack_holders += 1;
-            if !in_bwr_ioctl && sys == SYS_FUTEX {
-                futex_parked_stack += 1;
-            }
-        }
-        if !stack_nonempty && !in_bwr_ioctl && !is_owner {
-            if sys == SYS_FUTEX {
-                futex_waiters += 1;
-            } else {
-                idle_readers += 1;
-            }
-            continue;
-        }
-        if !suspicious {
-            idle_readers += 1;
-            continue;
-        }
-        // sc57: the registered samgr pid's rows never consume the
-        // print budget — on a wedged boot the pandemic's peripheral
-        // parks crowd out exactly the rows the chain walk needs.
-        let samgr_row = s.pid == crate::ipc::binder::binder_sareg_samgr_pid();
-        if printed >= 24 && !samgr_row && !is_owner {
-            continue;
-        }
-        printed += 1;
-        let park = if in_bwr_ioctl {
-            "IOCTL-BWR"
-        } else if sys == SYS_FUTEX {
-            "FUTEX"
-        } else if sys == 0 {
-            "NOFRAME"
-        } else {
-            "OTHER"
-        };
-        // Stack summary: top (last) entry first — the unresolved edge
-        // this thread is parked behind; tag SYNC-OUT (nested call it is
-        // waiting on, WHO it is TO), SYNC-IN (reply it owes), OWAY.
-        let mut stx = alloc::string::String::new();
-        for e in s.stack.iter().rev().take(2) {
-            let (id, code, fpid, ftid, tpid, ttid, one_way, out_sync, pick, enq) = *e;
-            let (mode, age_j) = if pick != 0 {
-                ("exec", now.wrapping_sub(pick))
-            } else {
-                ("queue", now.wrapping_sub(enq))
-            };
-            let tag = if out_sync {
-                "SYNC-OUT"
-            } else if one_way {
-                "OWAY"
-            } else if ttid == s.tid && tpid == s.pid {
-                "SYNC-IN"
-            } else {
-                "SYNC"
-            };
-            let _ = write!(
-                stx,
-                " [txn{} code{} {} {}.{}/{}.{}/{} {}ms]",
-                id, code, tag, fpid, ftid, tpid, ttid, mode, age_j.saturating_mul(10)
-            );
-        }
-        let rwait = if s.read_wait_since != 0 {
-            alloc::format!(
-                " rwait={}ms",
-                (now as u64)
-                    .wrapping_sub(s.read_wait_since)
-                    .saturating_mul(10)
-            )
-        } else {
-            alloc::string::String::new()
-        };
-        let head_txt = if s.todo_head.is_empty() {
-            alloc::string::String::new()
-        } else {
-            alloc::format!(" head=[{}]", s.todo_head)
-        };
-        // sc57 (57th): FFRT waiter-chain walk for futex-parked binder
-        // threads — names the contested ffrt::mutex/shared_mutex whose
-        // unlock never comes (the waiter-pool census misses waiters
-        // parked after the pool fills). rux:fuxstuck (retired dfx=fuxstuck) gates the walker.
-        let chain_txt = if park == "FUTEX"
-            && crate::trace::EVENT_FUXSTUCK.armed()
-            && !task_raw.is_null()
-        {
-            match crate::sync::futex::ffrt_chain_walk(task_raw, a0 as usize) {
-                Some((t, head)) => {
-                    if let Some(h) = head {
-                        // sc57: ring closed — the lock object is named;
-                        // scan every same-tgid thread's stack window AND
-                        // (once per boot) the stack-pool regions for the
-                        // lock pointer — the hit names the holder, or a
-                        // suspended coroutine's stack.
-                        let holders = crate::sync::futex::ffrt_lock_holder_scan(s.pid, h);
-                        let regions = crate::sync::futex::ffrt_lock_region_scan(s.pid, h);
-                        // 61st (ohw19 handoff): the ONE-SHOT heap map —
-                        // enumerate every ffrt::mutex in the process by
-                        // the vtable signature; the non-watched stuck
-                        // lock with waiters = L3 (the FFRT-internal lock
-                        // the M2 holder suspended on). h is the ring
-                        // head member (obj+0x10); the map wants the
-                        // object base. ARMED here, RUN in the censusd
-                        // kthread (a full-heap walk must not run in the
-                        // timer context — ohw20's console died at 35 s
-                        // mid-scan with IRQs off).
-                        crate::sync::futex::HEAPMAP_ARM.compare_exchange(
-                            0,
-                            h.wrapping_sub(0x10),
-                            core::sync::atomic::Ordering::Relaxed,
-                            core::sync::atomic::Ordering::Relaxed,
-                        );
-                        // oh67: arm the M2 decode slot (member resolution
-                        // + true-layout waiter ring + CoTask decode), run
-                        // once per audit round from this same print path
-                        // (page-table reads only — no heap walk). SAMGR
-                        // rows only: the member table is the samgr
-                        // singleton's (hdf_devmgr's binary coincidentally
-                        // shares the RX-segment shape).
-                        if s.pid as u32 == crate::ipc::binder::binder_sareg_samgr_pid() {
-                            crate::sync::futex::OH67_M2.compare_exchange(
-                                0,
-                                h.wrapping_sub(0x10),
-                                core::sync::atomic::Ordering::Relaxed,
-                                core::sync::atomic::Ordering::Relaxed,
-                            );
-                            crate::sync::futex::OH67_M2_TGID.compare_exchange(
-                                0,
-                                s.pid as u32,
-                                core::sync::atomic::Ordering::Relaxed,
-                                core::sync::atomic::Ordering::Relaxed,
-                            );
-                        }
-                        let m2txt = {
-                            // Once per audit burst (the ring closes for
-                            // every waiter row; one decode answers all).
-                            static M2_LAST_J: core::sync::atomic::AtomicU32 =
-                                core::sync::atomic::AtomicU32::new(0);
-                            let lj = M2_LAST_J.load(core::sync::atomic::Ordering::Relaxed);
-                            if now.wrapping_sub(lj) >= 500 {
-                                M2_LAST_J.store(now, core::sync::atomic::Ordering::Relaxed);
-                                crate::sync::futex::oh67_m2_decode()
-                            } else {
-                                alloc::string::String::new()
-                            }
-                        };
-                        if !m2txt.is_empty() {
-                            let _ = writeln!(w, "OH67-M2{}", m2txt);
-                        }
-                        if !holders.is_empty() || !regions.is_empty() {
-                            alloc::format!(
-                                " ffrt-chain[{}] ffrt-holders[{}] ffrt-regions[{}]",
-                                t, holders, regions
-                            )
-                        } else {
-                            alloc::format!(" ffrt-chain[{}]", t)
-                        }
-                    } else {
-                        alloc::format!(" ffrt-chain[{}]", t)
-                    }
-                }
-                None => alloc::string::String::new(),
-            }
-        } else {
-            alloc::string::String::new()
-        };
-        // 61st (ohw12): OWNER-directed scan — for the H3 class (parked in
-        // a futex WHILE owing/processing a transaction: the suspended
-        // critical-section owner, e.g. tid 344 holding the map mutex
-        // through a code=6 handler) and for the registered samgr's futex
-        // parks generally, scan the parker's OWN frame spills for
-        // mutexPrivate-shaped objects and print each hit's l + waiter
-        // ring: the owner's next-acquisition target (M2) is named, so
-        // the M2→M3 chain assembles across threads. Bounded: the scan
-        // walks one page-table window; budget 3 prints per burst.
-        let mscan_txt = {
-            static MS_N: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            // 78th: dedicated samgr budget — first-come ordering let
-            // non-samgr hung-txn rows eat all 3 scans before the walk
-            // reached the samgr load-waiters, so the chain-driven
-            // FUXWATCH2 arm and the live-word publish never fired. samgr
-            // rows count against MS_S only.
-            static MS_S: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            static MS_BURST: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            // Per-BURST budget (the audit runs one burst per 5 s): reset
-            // the counter whenever the burst id moves — the first cut
-            // (3 per BOOT) spent the whole budget on the first burst's
-            // three H3 victims and never scanned the FFRT-worker holders
-            // in later bursts.
-            let burst_id = now / 500;
-            let prev_burst = MS_BURST.load(core::sync::atomic::Ordering::Relaxed);
-            if burst_id != prev_burst {
-                MS_BURST.store(burst_id, core::sync::atomic::Ordering::Relaxed);
-                MS_N.store(0, core::sync::atomic::Ordering::Relaxed);
-                MS_S.store(0, core::sync::atomic::Ordering::Relaxed);
-            }
-            let samgr_row = s.pid as u32 == crate::ipc::binder::binder_sareg_samgr_pid()
-                && crate::ipc::binder::binder_sareg_samgr_pid() != 0;
-            let eligible = park == "FUTEX"
-                && !task_raw.is_null()
-                && (!s.stack.is_empty() || samgr_row);
-            let budget_ok = if samgr_row {
-                MS_S.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 3
-            } else {
-                MS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 3
-            };
-            if (eligible && budget_ok || is_owner)
-                && park == "FUTEX"
-                && !task_raw.is_null()
-                && crate::trace::EVENT_FUXSTUCK.armed()
-            {
-                match crate::sync::futex::ffrt_mutex_scan(task_raw) {
-                    Some(t) => {
-                        // 77th: auto-arm fuxwatch slot 2 on the live
-                        // contended mutex word (chain-detected; shifts
-                        // per boot). Only when the slot is free and a
-                        // samgr-thread scan found it.
-                        let w2 = crate::sync::futex::FRMTX_LIVE_WORD
-                            .load(core::sync::atomic::Ordering::Relaxed);
-                        if w2 != 0
-                            && s.pid as u32
-                                == crate::ipc::binder::binder_sareg_samgr_pid()
-                        {
-                            if crate::sync::futex::FUXWATCH2_ADDR
-                                .compare_exchange(
-                                    0,
-                                    w2,
-                                    core::sync::atomic::Ordering::Relaxed,
-                                    core::sync::atomic::Ordering::Relaxed,
-                                )
-                                .is_ok()
-                            {
-                                crate::pr_warn!(
-                                    "FUXWATCH2-CHAIN word={:#x} (live contended FFRT mutex)",
-                                    w2
-                                );
-                                crate::dfx::taskdump::ensure_defer_thread();
-                            }
-                        }
-                        alloc::format!(" mscan[{}]", t)
-                    }
-                    None => alloc::string::String::new(),
-                }
-            } else {
-                alloc::string::String::new()
-            }
-        };
-        // 62nd: the owner row's dedicated payload — the deep frame chain
-        // (rbp chain + spill window, offline-symbolized), the wake
-        // history of its park word, the live park state (age + woken +
-        // other waiters), and the PARK WORD'S OWN SHAPE (if the word is
-        // an l word of a mutex the ±64MB heap map never swept — the
-        // worker-pool-region classes — arm fuxwatch2 on it and dump its
-        // object window). Deep + shape once per boot; wakes + park
-        // state every burst.
-        let owner_txt = if is_owner {
-            static OWNER_DEEP_DONE: core::sync::atomic::AtomicBool =
-                core::sync::atomic::AtomicBool::new(false);
-            // oh67: the one-shot deep dump spent itself on the first
-            // (benign, early) owner row in every boot — re-arm while the
-            // latched holder has been holding >30 s, budget 3 stuck-dumps.
-            static OWNER_DEEP_STUCK: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            let owner_age_j = now.wrapping_sub(
-                crate::sync::futex::FUXWATCH_OWNER_J
-                    .load(core::sync::atomic::Ordering::Relaxed),
-            );
-            let stuck_dump = owner_age_j > 300
-                && OWNER_DEEP_STUCK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 3;
-            let wakes = crate::sync::futex::fuxw_word_wake_summary(a0 as u64, now);
-            let (page, pwoken, pothers) =
-                crate::sync::futex::fuxw_owner_park_state(s.tid, a0 as u64, now);
-            let mut deep = alloc::string::String::new();
-            if OWNER_DEEP_DONE
-                .compare_exchange(
-                    false,
-                    true,
-                    core::sync::atomic::Ordering::Relaxed,
-                    core::sync::atomic::Ordering::Relaxed,
-                )
-                .is_ok()
-                || stuck_dump
-            {
-                use core::fmt::Write as _;
-                let body = match crate::sync::futex::deep_ufw(task_raw) {
-                    Some(t) => t,
-                    None => alloc::string::String::from("none"),
-                };
-                let _ = write!(deep, " FUX-OWNER-DEEP[{}]", body);
-                // The park word's own object shape: an l word here names
-                // M3 (the inner mutex the ±64MB arena scan missed).
-                match crate::sync::futex::fuxw_word_shape(task_raw, a0 as u64) {
-                    Some(sh) => {
-                        let _ = write!(deep, " FUX-OWNER-SHAPE[{}]", sh);
-                        // Arm slot 2 on the shape-detected l word (the
-                        // address of the l word = a0-0x8 for the
-                        // mutexPrivate/musl-mutex layout).
-                        let wl = (a0 as u64).wrapping_sub(0x8);
-                        crate::sync::futex::FUXWATCH2_ADDR.compare_exchange(
-                            0,
-                            wl,
-                            core::sync::atomic::Ordering::Relaxed,
-                            core::sync::atomic::Ordering::Relaxed,
-                        );
-                        let _ = write!(deep, " M3-ARM l={:#x}", wl);
-                    }
-                    None => {
-                        let _ = write!(deep, " FUX-OWNER-SHAPE[cv-word]");
-                    }
-                }
-            }
-            alloc::format!(
-                " OWNER-LATCH(owner_tid={} latch_age={}ms) park[age={}ms woken={} others={}] wakes[{}]{}",
-                owner_tid,
-                now.wrapping_sub(
-                    crate::sync::futex::FUXWATCH_OWNER_J
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                )
-                .saturating_mul(10),
-                page,
-                pwoken,
-                pothers,
-                wakes,
-                deep
-            )
-        } else {
-            alloc::string::String::new()
-        };
-        // 81st (ohw126 frontier): the sync-holder futex park verdict.
-        // A thread parked in FUTEX while STILL holding a sync txn (the
-        // AMS-looper shape: foundation tid 852 owing accountmgr's
-        // txn12953) is the install-stream blocker. Latch its park word
-        // (arms the write watch + the immediate wake verdict + the oh68
-        // decode tgid) and print the per-burst verdict fragment:
-        //   wake[] — the sc58 ring's history for THIS word (ring covers
-        //     ~6 s, so the FIRST burst still sees the park's birth);
-        //   park[] — the kernel waiter pool's live state (age resets =
-        //     the waiter woke and re-parked; woken set but still parked =
-        //     wake delivered but not consumed).
-        let parkv_txt = if park == "FUTEX"
-            && !s.stack.is_empty()
-            // looper!=0 — a registered/entered IPC looper, the AMS-looper
-            // shape (ohw127 first cut latched render_service's compositor
-            // tid 785, looper=0x0, on a 2 s transient park at 38 s and
-            // stole the slots).
-            && s.looper != 0
-            && crate::trace::EVENT_FUXSTUCK.armed()
-            && a0 as u64 >= 0x1000
-        {
-            crate::sync::futex::fuxpark_latch(a0 as u64, s.tid, s.pid as u32);
-            let wakes = crate::sync::futex::fuxw_word_wake_summary(a0 as u64, now);
-            let (page, pwoken, pothers) =
-                crate::sync::futex::fuxw_owner_park_state(s.tid, a0 as u64, now);
-            let park_age_ms = page;
-            // oh68 sweep for the park's own tgid, hoisted out of the
-            // chain-walk closure (ohw130: the accountmgr tid-1188 park's
-            // walk returned None — the decode never ran; the sweep's
-            // task labels + ctx+224 parkw name the suspended task by
-            // construction). Once per burst. hw1 (huks-wedge): per-TGID
-            // gate — the single global gate let the first stalled tgid's
-            // row monopolize every 5 s window (hw1w1: 73 decodes for
-            // huks, zero for foundation/distributeddata whose words were
-            // the frozen ones).
-            if census_tgid_due(0, s.pid as u32, now, 500) {
-                let t = crate::sync::futex::oh68_holder_decode_tgid(s.pid as u32);
-                if !t.is_empty() {
-                    let _ = writeln!(w, "OH68-PARK{}", t);
-                }
-            }
-            // 81st: the waiter's own user stack, once the park is
-            // clearly STANDING (age > 30 s) and at most once per 60 s —
-            // the frames above the futex syscall name the FFRT wait
-            // primitive and the handler that parked.
-            if park_age_ms > 30_000 {
-                if census_tgid_due(1, s.pid as u32, now, 600) {
-                    if !task_raw.is_null() {
-                        user_task_park_stack_w(task_raw, &mut w);
-                        // 81st: if the parked word is a FROZEN rwlock
-                        // (0x80000000|N-readers — ohw135 tid 1583: val
-                        // 0x80000010, 16 readers never release), scan the
-                        // tgid's stacks for the word address: each hit is
-                        // a READER holding its critical section, and its
-                        // own park word/shape prints inline.
-                        // hw1 (huks-wedge): the rwlock-shape gate (bit31)
-                        // hid the musl-MUTEX face of the same freeze: the
-                        // futex-watch decode of hw1w1 proved the words
-                        // are pthread-mutex lock words (acquire CAS
-                        // musl+0x11b8d7 0->0x10, release musl+0x11bd83)
-                        // and __lock words (0x2 = locked+waiters) —
-                        // huks's whole -224 family parks at val 0x2 and
-                        // never got the scan. Any nonzero holder count
-                        // with a live waiter now qualifies; the
-                        // park-standing gate above does the filtering.
-                        if let Some(v) =
-                            unsafe { crate::sync::futex::read_park_word_via_task(task_raw, a0 as u64) }
-                        {
-                            let readers = v & 0x7fff_ffff;
-                            if readers >= 1 && readers < 0x4000_0000 {
-                                crate::sync::futex::rwfrz_reader_scan(s.pid as u32, a0 as u64);
-                                // 82nd: deep freeze (8+ readers) — the
-                                // read-holders are yielded coroutines no
-                                // thread scan can see; run the
-                                // SerialQueue/QueueTask walk slice for
-                                // THIS word (sliced 500k words / 5 s;
-                                // latch per word).
-                                if readers >= 8 {
-                                    crate::sync::futex::sqwalk_step(s.pid as u32, a0 as u64);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            alloc::format!(
-                " parkv[wake[{}] park[age={}ms woken={} others={}] jlatch={}ms]",
-                wakes,
-                page,
-                pwoken,
-                pothers,
-                now.wrapping_sub(
-                    crate::sync::futex::FUXPARK_J
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                )
-                .saturating_mul(10)
-            )
-        } else {
-            alloc::string::String::new()
-        };
-        // 81st (ohw133): the BWR-parked twin — a looper parked in an
-        // ioctl READ owing a sync reply (sensors -> pid 562 tid 713,
-        // 200 s+, the ohw126 tid-766 class). The handler runs on FFRT
-        // workers: the oh68 sweep of THIS tgid names them; the thread's
-        // own user stack names the dispatch frames. Same budgets as the
-        // futex variant.
-        if park == "IOCTL-BWR"
-            && !s.stack.is_empty()
-            && s.looper != 0
-            && s.read_wait_since != 0
-            && now.wrapping_sub(s.read_wait_since as u32) > 300
-            && crate::trace::EVENT_FUXSTUCK.armed()
-        {
-            // hw1: per-tgid gates (see census_tgid_due) — same
-            // starvation class as the FUTEX twin above.
-            if census_tgid_due(2, s.pid as u32, now, 500) {
-                let t = crate::sync::futex::oh68_holder_decode_tgid(s.pid as u32);
-                if !t.is_empty() {
-                    let _ = writeln!(w, "OH68-BWRPARK{}", t);
-                }
-            }
-            if now.wrapping_sub(s.read_wait_since as u32) > 3000
-                && census_tgid_due(3, s.pid as u32, now, 600)
-                && !task_raw.is_null()
-            {
-                user_task_park_stack_w(task_raw, &mut w);
-            }
-        }
-        let _ = writeln!(
-            w,
-            "TXN-HANG-BWR pid={} tid={} ({}) park={} st={:#x} sys={} a0={:#x} a1={:#x}{}{}{} looper={:#x} wfpw={} todo={}{}{} stack={}{}{}{}{}{}",
-            s.pid,
-            s.tid,
-            comm_of(task_raw),
-            park,
-            st_bits,
-            sys,
-            a0,
-            a1,
-            bwr_txt,
-            last_bwr_txt,
-            pfd_txt,
-            s.looper,
-            s.wfpw,
-            s.todo_len,
-            head_txt,
-            rwait,
-            s.stack.len(),
-            stx,
-            chain_txt,
-            mscan_txt,
-            owner_txt,
-            parkv_txt
-        );
-    }
-    if printed > 0 {
-        let _ = writeln!(
-            w,
-            "TXN-HANG-BWR-CENSUS procs={} threads={} printed={} stack-holders={} write-only-parked={} futex-parked-stack={} futex-waiters={} idle={}",
-            procs_n, threads_n, printed, stack_holders, write_only_parked, futex_parked_stack, futex_waiters, idle_readers
-        );
-    }
-}
-
-/// rux:ams46 (retired dfx=ams46) (leg-30B): ~5 s census of the latched AMS node + its
-/// foundation process. Prints ONLY while there is pending work on the
-/// node/proc (async slot held, txns parked, or proc todo non-empty), so
-/// a healthy quiesced draw costs zero lines. The census is the
-/// adjudication backdrop for the traced code-46 txn: parked>0 with a
-/// held slot names slot starvation (the holder's buffer never freed);
-/// todo>0 with waiting==0 names a reader-less foundation (no eligible
-/// looper thread to wake); everything zero with no READ line after ENQ
-/// means the txn already vanished (retire — see the RETIRED prints).
-pub fn ams46_audit() {
-    if !ams46_on() {
-        return;
-    }
-    let now = crate::drivers::timer::get_jiffies() as u32;
-    // One census per 5 s (500 jiffies at HZ=100); first call fires.
-    static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    use core::sync::atomic::Ordering::Relaxed;
-    let last = LAST.load(Relaxed);
-    if last != 0 && now.wrapping_sub(last) < 500 {
-        return;
-    }
-    if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
-        return;
-    }
-    let latched = ams46_node_id();
-    if latched == 0 {
-        return;
-    }
-    let tpid = AMS46_TPID.load(Relaxed);
-    let mut todo_d = 0usize;
-    let mut waiting = 0usize;
-    let mut threads_n = 0usize;
-    let mut parked = 0usize;
-    let mut async_held = false;
-    let mut found = false;
-    {
-        let w = world_lock();
-        // SAFETY: read-only traversal under WORLD (pm() casts only reach
-        // the foundation proc's thread/node/todo lists; POD snapshot
-        // only — sc89).
-        {
-            let world = match w.as_ref() {
-                Some(world) => world,
-                None => return,
-            };
-            if let Some(p) = world.procs.iter().find(|p| p.pid == tpid) {
-                let pim = pm(world, p).im(world);
-                todo_d = pim.todo.len();
-                threads_n = pim.threads.len();
-                waiting = pim
-                    .threads
-                    .iter()
-                    .filter(|t| {
-                        let th = t.st(world);
-                        th.waiting_for_proc_work && th.todo.is_empty() && th.txn_stack.is_empty()
-                    })
-                    .count();
-                if let Some(n) = pim.nodes.iter().find(|n| n.id == latched) {
-                    let ns = n.st(world);
-                    async_held = ns.has_async_transaction;
-                    parked = ns.async_todo.len();
-                }
-                found = true;
-            }
-        }
-    }
-    if !found {
-        return;
-    }
-    // leg-30B5 THREAD-SNAPSHOT: lb32 showed the code-46 READ by
-    // foundation's main thread, its IsOsAccountExists reply returned,
-    // then the thread went dark with the async slot held forever and
-    // zero follow-up binder traffic — stuck in pure userspace inside
-    // the StartUser handler. The reader task's in-flight syscall
-    // (kernel-stack entry frame) + syscall-nr ring names the shape:
-    // nanosleep poll loop (the isBoot BMS retry ladder), a futex park,
-    // or live compute.
-    {
-        use core::sync::atomic::Ordering::Relaxed;
-        let rtid = AMS46_READER.load(Relaxed);
-        if rtid != 0 {
-            static SNAP_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            let n = SNAP_N.fetch_add(1, Relaxed);
-            if n < 40 && (n % 2) == 0 {
-                let tk = crate::process::find_task_by_pid(rtid);
-                let t = tk.as_deref();
-                if t.is_none() {
-                    crate::pr_warn!("AMS46-T j={} tid={} GONE", now / 100, rtid);
-                } else {
-                    let t = t.expect("checked above");
-                    let state = t.state().bits() as u64;
-                    let (sys, rip, a0) = match t.kernel_stack_top_checked() {
-                        None => (0u64, 0u64, 0u64),
-                        // INV-BINDER-ENTRYFRAME: (sys, pc, a0) reorder.
-                        Some(top) => {
-                            let (pc, fsys, fa0, _, _) = entry_frame(top);
-                            (fsys, pc, fa0)
-                        }
-                    };
-                    use core::fmt::Write;
-                    let mut s = alloc::string::String::new();
-                    const RL: usize = crate::process::task::LAST_CALLS_LEN;
-                    let cur = t.last_calls_cur.load(Relaxed);
-                    let mut shown = 0usize;
-                    for k in 0..RL {
-                        // newest first
-                        let i = (cur + RL - k) % RL;
-                        let v = t.last_calls[i].load(Relaxed);
-                        if v != 0 {
-                            let _ = write!(s, " {}", v & 0xffff);
-                            shown += 1;
-                            if shown >= 16 {
-                                break;
-                            }
-                        }
-                    }
-                    crate::pr_warn!(
-                        "AMS46-T j={} tid={} state={:#x} sys={} rip={:#x} a0={:#x} calls:{}",
-                        now / 100,
-                        rtid,
-                        state,
-                        sys,
-                        rip,
-                        a0,
-                        s
-                    );
-                }
-            }
-        }
-    }
-    if async_held || parked > 0 || todo_d > 0 {
-        static CEN_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        if CEN_N.fetch_add(1, Relaxed) < 240 {
-            crate::pr_warn!(
-                "AMS46 census j={} pid={} todo={} waiting={} thr={} node{} async={} parked={}",
-                now / 100,
-                tpid,
-                todo_d,
-                waiting,
-                threads_n,
-                latched,
-                async_held,
-                parked
-            );
-        }
-    }
 }
 
 /// POOL CENSUS (leg-33B, rux:poolcensus (retired dfx=poolcensus)): every ~5 s, one line per
@@ -7803,7 +5264,7 @@ pub fn pool_census_audit() {
     snaps.sort_by(|a, b| b.todo.cmp(&a.todo));
     for s in snaps.iter().take(6) {
         crate::trace::trace_poolcensus(0, s.pid, s.todo as u64, s.max_t as u64);
-        crate::pr_warn!(
+        crate::pr_debug!(
             "POOL pid={} todo={} max={} req={} st={} thr={} w={} wwait={} wstk={} clients={}",
             s.pid,
             s.todo,
@@ -7834,14 +5295,14 @@ pub fn pool_census_audit() {
                 }
             );
         }
-        crate::pr_warn!("POOL-THR pid={}{}", detail_pid, line);
+        crate::pr_debug!("POOL-THR pid={}{}", detail_pid, line);
     }
     for (id, code, oneway, reg, from, age) in todo_items.iter() {
         // daemon_readable: would THIS proc's own waiting worker take the
         // item (work_readable_by with the daemon tgid)? False = gated to
         // a child (reg_tgid) — only the child's threads may consume it.
         let daemon_readable = *reg == 0 || *reg == detail_pid;
-        crate::pr_warn!(
+        crate::pr_debug!(
             "POOL-TODO pid={} txn{} code{} {} reg={} from={} age={}j{}",
             detail_pid,
             id,
@@ -8004,7 +5465,7 @@ fn user_park_stack_dump(t: &Arc<BinderThread>) {
 /// Writes through the caller's ConsoleWriter — pr_warn from the censusd
 /// audit context is dropped (the missing FUXPARK-ARM prints class).
 fn user_task_park_stack(task: *mut crate::process::Task) {
-    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+    let mut w = crate::debug::backtrace::ConsoleWriter::new();
     user_task_park_stack_w(task, &mut w);
 }
 
@@ -8016,52 +5477,20 @@ fn user_task_park_stack(task: *mut crate::process::Task) {
 // words were actually frozen). 8 tgid slots per gate; the interval is
 // jiffies. Gates: 0=OH68-PARK, 1=park-stack (futex), 2=OH68-BWR,
 // 3=park-stack (BWR).
-static CENSUS_GATE_TGIDS: [core::sync::atomic::AtomicU32; 32] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 32];
-static CENSUS_GATE_LASTJ: [core::sync::atomic::AtomicU32; 32] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 32];
-
-fn census_tgid_due(gate: usize, tgid: u32, now: u32, interval: u32) -> bool {
-    use core::sync::atomic::Ordering::Relaxed;
-    if tgid == 0 || gate >= 4 {
-        return false;
-    }
-    let base = gate * 8;
-    let mut free = None;
-    for i in 0..8 {
-        let t = CENSUS_GATE_TGIDS[base + i].load(Relaxed);
-        if t == tgid {
-            let lj = CENSUS_GATE_LASTJ[base + i].load(Relaxed);
-            if now.wrapping_sub(lj) >= interval {
-                CENSUS_GATE_LASTJ[base + i].store(now, Relaxed);
-                return true;
-            }
-            return false;
-        }
-        if t == 0 && free.is_none() {
-            free = Some(i);
-        }
-    }
-    if let Some(i) = free {
-        CENSUS_GATE_TGIDS[base + i].store(tgid, Relaxed);
-        CENSUS_GATE_LASTJ[base + i].store(now, Relaxed);
-        return true;
-    }
-    false
-}
 
 fn user_task_park_stack_w(
     task: *mut crate::process::Task,
-    w: &mut crate::dfx::backtrace::ConsoleWriter,
+    w: &mut crate::debug::backtrace::ConsoleWriter,
 ) {
     use core::fmt::Write as _;
     if task.is_null() {
         return;
     }
-    // SAFETY: non-null live task from the caller's pid lookup (contract
-    // named at the call sites); the fn is the park-stack capsule.
-    let tk = unsafe { &*task };
-    let Some(aspace) = tk.address_space() else { return };
+    // INV-BINDER-DIAG-COMM — non-null live task from the caller's pid
+    // lookup (contract named at the call sites); the fn is the
+    // park-stack capsule (audited borrow edge).
+    let tk = crate::process::edges::borrow_task(task);
+    let Some(aspace) = tk.address_space_arc() else { return };
     let root = aspace.root_ppn();
     let read_u64_at = |va: u64| -> Option<u64> {
         // INV-BINDER-PROBE (walk+volatile-read) plus the page-crossing
@@ -8103,7 +5532,7 @@ fn user_task_park_stack_w(
             // shift and offline VA mapping across boots fails (ohw135's
             // tid-1583 frame sat in a vma no decode table covered).
             let name: alloc::string::String = tk
-                .address_space()
+                .address_space_arc()
                 .and_then(|a| a.try_get_vma_file(vm.start().as_usize()))
                 .map(|f| f.path())
                 .unwrap_or_default()
@@ -8161,95 +5590,6 @@ fn thread_census_of(t: &Arc<BinderThread>) -> alloc::string::String {
     s
 }
 
-/// rux:schb (retired dfx=schb) heartbeat counts (sc-series quiet-quiet soft-wedge hunt):
-/// cheap per-beat binder summary — live proc count, threads parked in
-/// the blocking binder read, and waiters older than 15s (the rekick
-/// threshold; a healthy boot parks readers for 1-3s at most). Read-only
-/// under WORLD; no formatting, no I/O — all output happens in schbd.
-pub fn schb_beat() -> (usize, usize, usize) {
-    let now = crate::drivers::timer::get_jiffies();
-    let hz = crate::config::KERNEL_HZ as u64;
-    let mut procs = 0usize;
-    let mut waiters = 0usize;
-    let mut waiters15 = 0usize;
-    let w = world_lock();
-    // SAFETY: read-only traversal under WORLD (pm() casts only reach
-    // each live proc's thread list).
-    {
-        if let Some(world) = w.as_ref() {
-            for p in &world.procs {
-                procs += 1;
-                let proc = pm(world, p);
-                for t in &proc.im(world).threads {
-                    let since = t.read_wait_since.load(core::sync::atomic::Ordering::Acquire);
-                    if since == 0 {
-                        continue;
-                    }
-                    waiters += 1;
-                    if hz != 0 && now.saturating_sub(since) >= 15 * hz {
-                        waiters15 += 1;
-                    }
-                }
-            }
-        }
-    }
-    (procs, waiters, waiters15)
-}
-
-/// rux:schb (retired dfx=schb) wedge census: EVERY read-wait binder thread regardless of
-/// age. stall_report only prints waiters older than STALL_SECS (120s);
-/// the census fires at pid-plateau+60s where the wedge's waiters are
-/// younger. Formats under WORLD (no I/O); the caller emits the lines via
-/// ConsoleWriter after the guard drops (the sc89 stall_report
-/// discipline). No stall_reported latching, no rekick side effects.
-pub fn schb_waiter_census(out: &mut alloc::string::String) {
-    use core::fmt::Write as _;
-    let now = crate::drivers::timer::get_jiffies();
-    let hz = crate::config::KERNEL_HZ as u64;
-    if hz == 0 {
-        return;
-    }
-    let w = world_lock();
-    {
-        if let Some(world) = w.as_ref() {
-            for p in &world.procs {
-                let proc = pm(world, p);
-                for t in &proc.im(world).threads {
-                    let since = t.read_wait_since.load(core::sync::atomic::Ordering::Acquire);
-                    if since == 0 {
-                        continue;
-                    }
-                    let age = now.saturating_sub(since) / hz;
-                    let th = t.st(world);
-                    let depth = th.txn_stack.len();
-                    // Same discrimination as stall_report's stall lines:
-                    // SERVER-OWING (parked in read owing a reply — the
-                    // death-loop terminal shape) vs CLIENT-WAIT (waiting
-                    // for its own reply).
-                    let (shape, owed) = match th.txn_stack.last() {
-                        Some(txn) if txn.to_tid(world) == Some(t.tid) => {
-                            ("SERVER-OWING", txn.to_proc.pid)
-                        }
-                        Some(txn) => ("CLIENT-WAIT", txn.to_proc.pid),
-                        None => ("NO-TXN", 0),
-                    };
-                    let _ = writeln!(
-                        out,
-                        "SC-WEDGE-BW pid={} tid={} age={}s depth={} shape={} owed_pid={} kicks={}",
-                        proc.pid,
-                        t.tid,
-                        age,
-                        depth,
-                        shape,
-                        owed,
-                        t.rekick_count.load(core::sync::atomic::Ordering::Relaxed)
-                    );
-                }
-            }
-        }
-    }
-}
-
 pub fn stall_report() {
     const STALL_SECS: u64 = 120;
     /// Re-kick threshold (heal): any binder reader parked longer than this
@@ -8294,7 +5634,6 @@ pub fn stall_report() {
         todo_depth: usize,
         lines: Vec<(alloc::string::String, bool)>, // (stall line, stack non-empty)
         hists: Vec<Option<[(u8, u32, u32, u32); BHIST]>>,
-        futex_line: alloc::string::String,
         threads: Vec<Arc<BinderThread>>, // for deferred holder forensics
     }
     let mut owner_dumps: Vec<OwnerDump> = Vec::new();
@@ -8479,13 +5818,11 @@ pub fn stall_report() {
                                 let _ = writeln!(out, "binder-stall:{}", slots);
                                 // Watch this victim from now on — the ring
                                 // retains its events between censuses.
-                                crate::sched::sched::ww_watch_add(task_raw);
                                 // Wakewatch tail: which scheduler stage last
                                 // touched the victim and when (W wake-ok,
                                 // L link, P unlink-pick, S unlink-sched,
                                 // D unlink-deq, K pick-publish, A affirm,
                                 // R refused; @jiffies-ago).
-                                crate::sched::sched::ww_append_dump(&mut out, task_raw, now);
                                 // WW-PROBE: re-issue the wake RIGHT HERE and
                                 // read back linkage+state in the same breath.
                                 // If wake_up_process returns true while
@@ -8628,7 +5965,6 @@ pub fn stall_report() {
                         todo_depth: opm.im(world).todo.len(),
                         lines: Vec::new(),
                         hists: Vec::new(),
-                        futex_line: alloc::string::String::new(),
                         threads: Vec::new(),
                     };
                     for t in &opm.im(world).threads {
@@ -8731,7 +6067,7 @@ pub fn stall_report() {
                 }
             }
             let chunk = core::str::from_utf8(&bytes[start..end]).unwrap_or("");
-            crate::pr_warn!("binder-stall:{}", chunk);
+            crate::pr_debug!("binder-stall:{}", chunk);
             start = end;
         }
     }
@@ -8745,6 +6081,7 @@ fn set_context_mgr(proc: &Arc<BinderProc>, ptr: u64, cookie: u64, flags: u32) ->
     let mut w = world_lock();
     let world = w.as_mut().unwrap();
     if world.mgr_node[proc.ctx as usize].is_some() {
+        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
         crate::pr_err!(
             "binder: BINDER_SET_CONTEXT_MGR already set (ctx {})",
             proc.ctx as u8
@@ -8775,6 +6112,7 @@ fn set_context_mgr(proc: &Arc<BinderProc>, ptr: u64, cookie: u64, flags: u32) ->
     // Release any handle-0 transactions parked waiting for the manager
     // (wait_for_context_manager).
     MANAGER_WAIT.wake_up_all();
+    // HOTPATH-PRINT: one-shot per-process setup/diagnostic, not per-op
     crate::pr_info!(
         "binder: proc {} (pid {}) is the context manager (ctx {}, flags {:#x})",
         proc.id,
@@ -8915,7 +6253,7 @@ fn binder_ioctl(file: &crate::fs::File, request: u32, arg: usize) -> i64 {
                 // hilogd.rd_kmsg then eats a vCPU copying it to /data.
                 let trace = crate::trace::EVENT_SYSCALLTRACE.armed();
                 if trace {
-                    crate::pr_info!("btx: GET_SENDER_INFO caller tid {}", current_tid());
+                    crate::pr_debug!("btx: GET_SENDER_INFO caller tid {}", current_tid());
                 }
                 let tid = current_tid();
                 let mut token_src = 0u32;
@@ -8940,32 +6278,12 @@ fn binder_ioctl(file: &crate::fs::File, request: u32, arg: usize) -> i64 {
                 drop(w);
                 let (t, f) = crate::ipc::access_token::token_of(token_src);
                 if trace {
-                    crate::pr_info!(
+                    crate::pr_debug!(
                         "btx: GET_SENDER_INFO sender pid {} token {:#x} ftoken {:#x}",
                         pid_out,
                         t,
                         f
                     );
-                }
-                // 75th installs lane: what the safwk stub's token check
-                // actually received — token_src is the serviced txn's
-                // sender tgid (0 = stack empty / not stamped), pid_out
-                // the t_from-gated pid field.
-                if crate::trace::EVENT_TXNHANG.armed()
-                    && is_inst(proc.pid)
-                {
-                    static GSI_N: core::sync::atomic::AtomicUsize =
-                        core::sync::atomic::AtomicUsize::new(0);
-                    if GSI_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60 {
-                        crate::pr_warn!(
-                            "INSTGSI tid={} token_src(pid)={} pid_out={} token={:#x} ftoken={:#x}",
-                            tid,
-                            token_src,
-                            pid_out,
-                            t,
-                            f
-                        );
-                    }
                 }
                 (pid_out, t, f)
             };
@@ -9009,6 +6327,7 @@ fn binder_ioctl(file: &crate::fs::File, request: u32, arg: usize) -> i64 {
             0
         }
         _ => {
+            // HOTPATH-PRINT: one-shot per-process setup/diagnostic, not per-op
             crate::pr_info!("binder: unhandled ioctl {:#x}", request);
             -(EINVAL as i64)
         }
@@ -9094,27 +6413,6 @@ fn binder_ioctl_write_read(
             }
         }
         if ret < 0 {
-            // lb48 WERR tap: a negative ioctl return reaches userspace as
-            // -errno through WriteBinder; errno 32 (EPIPE) is exactly
-            // ERR_DEAD_OBJECT (-32), the ONLY value that death-marks an
-            // IPCObjectProxy from a send. Every negative write-side
-            // return is named so the -32 moment, if it ever happens, is
-            // attributed to its pid/tid/first-command.
-            if ams46_on() {
-                static WERR_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if WERR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 240 {
-                    let first = get_user_at::<u32>(bwr.write_buffer, 0).unwrap_or(0xFFFF_FFFF);
-                    crate::pr_warn!(
-                        "AMS46-WERR pid={} tid={} rc={} firstcmd={:#x} wcons={}",
-                        proc.pid,
-                        thread.tid,
-                        ret,
-                        first,
-                        bwr.write_consumed
-                    );
-                }
-            }
             bwr.read_consumed = 0;
             // 48-byte copy back to the same location (fault-safe capsule).
             let _ = crate::arch::uaccess_safe::copy_out_t(arg, &bwr);
@@ -9132,96 +6430,6 @@ fn binder_ioctl_write_read(
             &mut bwr.read_consumed,
             non_block,
         );
-        // 23rd session SYNCSEND-EARLYRET probe (lb348/349 wedge decode):
-        // the reference parks a sync sender INSIDE its read until the
-        // reply (963b3e95 parity), so an ioctl that hands control back
-        // to userspace with an unresolved OUTGOING sync txn still on the
-        // thread stack is a divergence instance — that shape lets the
-        // userspace issue its deferred BC_REPLY while the nested call is
-        // unpicked, takes the why=7 rejection, and strands the outer txn
-        // (the 300-900 s wedge family).
-        // 24th session: the cold-exit gate (rc<0 || rcons==0) missed the
-        // LB349 SEED SHAPE — tid 881 returned with its deferred
-        // TRANSACTION_COMPLETE staged (rcons>0, rc=0: the tcomplete was
-        // made visible without the reply), so the probe was silent at
-        // the exact moment it was built for. Fire on EVERY BWR exit that
-        // leaves an unresolved outgoing sync txn stacked; rc + the first
-        // staged read command name the hole: rc=-4 signal-broken park,
-        // rc=-11 nonblocking shape, rc=0 + BR_TRANSACTION_COMPLETE first
-        // = process_todo was set without the reply (kernel-side park
-        // hole), rc=0 + BR_TRANSACTION = proc work delivered to a parked
-        // sender (reference routes proc work only to txn-stack-empty
-        // readers). A reply created always pops its outgoing entry at
-        // reply-creation time (the RPOP retain), so a stacked top at
-        // exit proves no reply arrived this read. ams46-gated, budget 60,
-        // one line per 2 s (the userspace poll loop re-fires this).
-        if ams46_on() {
-            let top = {
-                let w = world_lock();
-                let world = w.as_ref().unwrap();
-                // (unsafe-slim r3) read-only peek; token-checked accessor.
-                world
-                    .procs
-                    .iter()
-                    .find(|p| Arc::ptr_eq(p, proc))
-                    .and_then(|p| {
-                        p.im(world)
-                                .threads
-                                .iter()
-                                .find(|t| t.tid == thread.tid)
-                                .and_then(|t| t.st(world).txn_stack.last().cloned())
-                    })
-            };
-            if let Some(t) = top {
-                if t.from_tid == Some(thread.tid)
-                    && t.flags & TF_ONE_WAY == 0
-                    && !Arc::ptr_eq(&t.to_proc, proc)
-                {
-                    static ER_N: core::sync::atomic::AtomicUsize =
-                        core::sync::atomic::AtomicUsize::new(0);
-                    static ER_LAST: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0);
-                    let n = ER_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    let nowj = crate::drivers::timer::get_jiffies() as u32;
-                    let last = ER_LAST.load(core::sync::atomic::Ordering::Relaxed);
-                    if n < 60 && nowj.wrapping_sub(last) >= 200 {
-                        if ER_LAST
-                            .compare_exchange(
-                                last,
-                                nowj,
-                                core::sync::atomic::Ordering::Relaxed,
-                                core::sync::atomic::Ordering::Relaxed,
-                            )
-                            .is_ok()
-                        {
-                            // First staged command past the leading
-                            // BR_NOOP (read side already copied out).
-                            let c1 = if bwr.read_consumed >= 8 {
-                                get_user_at::<u32>(bwr.read_buffer, 4).unwrap_or(0)
-                            } else {
-                                0
-                            };
-                            crate::pr_warn!(
-                                "SYNCSEND-EARLYRET pid={} tid={} rc={} rcons={} c1={:#x} txn{} code{:#x} to pid{} enq_j={} pick_j={}",
-                                proc.pid,
-                                thread.tid,
-                                ret,
-                                bwr.read_consumed,
-                                c1,
-                                t.id,
-                                t.code,
-                                t.to_proc.pid,
-                                t.enq_j,
-                                // (unsafe-slim r3) diagnostic print runs after the
-                                // guard dropped; the census cell is a Relaxed
-                                // atomic, so the read needs no token.
-                                t.pick_j.load(core::sync::atomic::Ordering::Relaxed)
-                            );
-                        }
-                    }
-                }
-            }
-        }
         if ret < 0 {
             // Same 48-byte copy-back (fault-safe capsule).
             let _ = crate::arch::uaccess_safe::copy_out_t(arg, &bwr);
@@ -9310,7 +6518,7 @@ fn bc_corruption_snapshot(
     use crate::mm::page::{VirtAddr, PAGE_SIZE};
 
     let bad_va = buffer.wrapping_add(bad_off as u64);
-    crate::pr_err!(
+    crate::pr_debug!(
         "BC-FORENSICS: pid {} tid {} cmd {:#x} buffer={:#x} size={} bad_off={}",
         proc.pid,
         thread.tid,
@@ -9326,7 +6534,7 @@ fn bc_corruption_snapshot(
     for i in 0..8usize {
         head[i] = get_user_at::<u32>(buffer, i * 4).unwrap_or(0xDEAD_BEEF);
     }
-    crate::pr_err!("BC-FORENSICS: buffer[0..32] ={:08x?}", head);
+    crate::pr_debug!("BC-FORENSICS: buffer[0..32] ={:08x?}", head);
     if bad_off > 0 {
         let mut around = [0u32; 8];
         let base = bad_off.saturating_sub(16) & !3;
@@ -9338,7 +6546,7 @@ fn bc_corruption_snapshot(
                 around[i] = 0xCAFE_0000;
             }
         }
-        crate::pr_err!("BC-FORENSICS: buffer[{}..] ={:08x?}", base, around);
+        crate::pr_debug!("BC-FORENSICS: buffer[{}..] ={:08x?}", base, around);
     }
 
     // Binder-zone membership: a write buffer inside the proc's own mmap'd
@@ -9352,7 +6560,7 @@ fn bc_corruption_snapshot(
         if let Some(alloc) = proc.im(world).alloc.as_ref() {
             let lo = alloc.user_base;
             let hi = alloc.user_base + (alloc.npages * PAGE_SIZE) as u64;
-            crate::pr_err!(
+            crate::pr_debug!(
                 "BC-FORENSICS: binder mmap zone {:#x}-{:#x} bad_va_in_zone={}",
                 lo,
                 hi,
@@ -9370,14 +6578,14 @@ fn bc_corruption_snapshot(
     {
         let vmas = aspace.vma_read();
         match vmas.find(VirtAddr::new(bad_va as usize)) {
-            Some(v) => crate::pr_err!(
+            Some(v) => crate::pr_debug!(
                 "BC-FORENSICS: vma {:#x}-{:#x} flags={:#x} type={:?}",
                 v.start().as_usize(),
                 v.end().as_usize(),
                 v.flags().bits(),
                 v.vma_type()
             ),
-            None => crate::pr_err!("BC-FORENSICS: NO VMA covers {:#x}", bad_va),
+            None => crate::pr_debug!("BC-FORENSICS: NO VMA covers {:#x}", bad_va),
         }
     }
 
@@ -9389,7 +6597,7 @@ fn bc_corruption_snapshot(
         if let Some(raw) =
             crate::arch::mm::page_fault::read_pte_raw(root, crate::arch::mm::VirtAddr::new(bad_va))
         {
-            crate::pr_err!("BC-FORENSICS: raw leaf pte = {:#x}", raw);
+            crate::pr_debug!("BC-FORENSICS: raw leaf pte = {:#x}", raw);
         }
     }
 
@@ -9399,7 +6607,7 @@ fn bc_corruption_snapshot(
     match walked {
         Some((ppn, bits)) => {
             #[cfg(target_arch = "x86_64")]
-            crate::pr_err!(
+            crate::pr_debug!(
                 "BC-FORENSICS: pte(page) ppn={:#x} bits={:#x} P={} W={} U={} NX={} A={} D={}",
                 ppn,
                 bits,
@@ -9411,7 +6619,7 @@ fn bc_corruption_snapshot(
                 bits & 0x40 != 0
             );
             #[cfg(target_arch = "riscv64")]
-            crate::pr_err!(
+            crate::pr_debug!(
                 "BC-FORENSICS: pte(page) ppn={:#x} bits={:#x} V={} R={} W={} X={}",
                 ppn,
                 bits,
@@ -9422,7 +6630,7 @@ fn bc_corruption_snapshot(
             );
 
             if let Some(p) = crate::mm::page_desc(ppn as usize) {
-                crate::pr_err!(
+                crate::pr_debug!(
                     "BC-FORENSICS: page desc refcount={} mapcount={} Cow={} Anon={} SwapBacked={} OnFreelist={} Reserved={} Migrating={}",
                     p.refcount(),
                     p.mapcount(),
@@ -9439,10 +6647,10 @@ fn bc_corruption_snapshot(
                     let _ = write!(mappings, " (mm:{:#x},vpn:{:#x})", mm, vpn);
                 });
                 if !mappings.is_empty() {
-                    crate::pr_err!("BC-FORENSICS: page alt mappings:{}", mappings);
+                    crate::pr_debug!("BC-FORENSICS: page alt mappings:{}", mappings);
                 }
             } else {
-                crate::pr_err!("BC-FORENSICS: page desc NULL for ppn {:#x}", ppn);
+                crate::pr_debug!("BC-FORENSICS: page desc NULL for ppn {:#x}", ppn);
             }
 
             // Raw page contents through the direct map: is the WHOLE page
@@ -9451,15 +6659,15 @@ fn bc_corruption_snapshot(
             if crate::mm::pfn_valid(ppn as usize) {
                 let kv = crate::arch::mm::phys_to_virt(crate::arch::mm::PhysAddr::new(ppn << 12));
                 let base = kv.bits() as usize as *const u64;
-                // SAFETY: base points at the physical page behind the PTE
-                // just walked, inside the kernel direct map; 16 u64 words
-                // are within the page.
-                let words = unsafe { core::slice::from_raw_parts(base, 16) };
-                crate::pr_err!("BC-FORENSICS: page[{:#x}] first 128B ={:016x?}", ppn << 12, words);
+                // INV-BINDER-PROBE — base points at the physical page
+                // behind the PTE just walked, inside the kernel direct
+                // map; 16 u64 words are within the page.
+                let words = crate::ipc::edges::slice_from_raw(base, 16);
+                crate::pr_debug!("BC-FORENSICS: page[{:#x}] first 128B ={:016x?}", ppn << 12, words);
             }
         }
         None => {
-            crate::pr_err!(
+            crate::pr_debug!(
                 "BC-FORENSICS: page {:#x} NOT MAPPED in pid {}'s tables (PTE absent)",
                 page_va,
                 proc.pid
@@ -9513,21 +6721,6 @@ fn binder_thread_write(
                     *consumed = ptr as u64;
                     return -(EFAULT as i64);
                 };
-                // 72nd: a send issued while this thread is inside a death
-                // callback — the NotifyStatus DispatchAsync (oneway to the
-                // listener) or a nested sync call from a listener callback.
-                if !reply && deathcb_open(thread.tid) {
-                    if DEATHCB_N.load(core::sync::atomic::Ordering::Relaxed) < 160 {
-                        crate::pr_warn!(
-                            "DEATHCB-SEND pid={} tid={} target={} code={:#x} oneway={}",
-                            proc.pid,
-                            thread.tid,
-                            tr.target_handle,
-                            tr.code,
-                            tr.flags & TF_ONE_WAY != 0
-                        );
-                    }
-                }
                 // struct binder_transaction_data_sg: the trailing u64
                 // buffers_size covers the sg (extra) area the PTR objects
                 // will copy into (Linux extra_buffers_size).
@@ -9541,139 +6734,10 @@ fn binder_thread_write(
                     0
                 };
                 ptr += if sg { 72 } else { 64 };
-                // 73rd accountmgr lane: every BC_TRANSACTION/BC_REPLY this
-                // proc issues, before processing (so refused commands and
-                // their kernel verdicts line up in the serial log).
-                if txnhunt_on() && is_acct(proc.pid) {
-                    static AC_N: core::sync::atomic::AtomicUsize =
-                        core::sync::atomic::AtomicUsize::new(0);
-                    if AC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 1500 {
-                        crate::pr_warn!(
-                            "ACCT-CMD pid={} tid={} cmd={:#x} reply={} h={:#x} code={:#x} oneway={} ds={} os={}",
-                            proc.pid,
-                            thread.tid,
-                            cmd,
-                            reply,
-                            tr.target_handle,
-                            tr.code,
-                            tr.flags & TF_ONE_WAY != 0,
-                            tr.data_size,
-                            tr.offsets_size
-                        );
-                    }
-                }
-                // lb57 (eighth successor): the osaccount proxy-poison engine.
-                // OH's IPCObjectProxy::SendRequestInner marks its proxy dead
-                // when the send returns ERR_DEAD_OBJECT (=32, c_utils errors.h
-                // BASE_ERR_OFFSET+EPIPE), and the ONLY +32 a sync send can
-                // return with zero kernel error verdicts is HandleReply's
-                // TF_STATUS_CODE leg (binder_invoker.cpp:1026): a reply whose
-                // first int32 IS the status. A server stub that returns an
-                // error with an EMPTY reply parcel sends exactly that shape
-                // (BinderInvoker::SendReply -> WriteTransaction sets
-                // TF_STATUS_CODE + the int32), so a transient server-side 32
-                // PERMANENTLY death-marks every caller's proxy. Tap every
-                // status-code reply with a nonzero status: names the server
-                // pid/tid, the code, and the poison value.
-                if reply
-                    && ams46_on()
-                    && tr.flags & _TF_STATUS_CODE != 0
-                    && tr.data_size >= 4
-                {
-                    // lb58: samgr's early boot answers a storm of
-                    // status-7 (ERR_NULL_OBJECT, SA-not-loaded) replies
-                    // that would burn any shared budget in seconds —
-                    // budget the POISON value (32) separately and cap the
-                    // rest. 24th session: poison budget 4000 -> 60 (class
-                    // decoded; see the POISON32-DELIVER twin — print volume
-                    // here was the wedge-window pick-latency amplifier).
-                    static SC_N: core::sync::atomic::AtomicUsize =
-                        core::sync::atomic::AtomicUsize::new(0);
-                    static SC_POISON: core::sync::atomic::AtomicUsize =
-                        core::sync::atomic::AtomicUsize::new(0);
-                    let mut val: i32 = 0;
-                    let ok = crate::arch::uaccess_safe::copy_in_t::<i32>(
-                        &mut val,
-                        tr.data_buffer as usize,
-                    ) == 0;
-                    if ok && val != 0 {
-                        let n = if val == 32 {
-                            SC_POISON.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                        } else {
-                            SC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                        };
-                        if n < (if val == 32 { 60 } else { 50 }) {
-                            crate::pr_warn!(
-                                "STATUSCODE-REPLY pid={} tid={} code={:#x} status={}{}",
-                                proc.pid,
-                                thread.tid,
-                                tr.code,
-                                val,
-                                if val == 32 { " POISON(ERR_DEAD_OBJECT)" } else { "" }
-                            );
-                        }
-                    }
-                }
-                // rux:bindertrace (retired dfx=bindertrace): payload head for small parcels — the
-                // interface token ("ohos.system...." / hdf names) is ASCII
-                // at the head and names the target interface; replies carry
-                // the result int. Read BEFORE the world lock (uaccess).
-                if crate::trace::EVENT_BINDERTRACE.armed() && binder_probe_on()
-                    && tr.data_size > 0
-                    && tr.data_size <= 160
-                {
-                    // Full parcel for small transactions: the
-                    // FLAT_BINDER_OBJECT past the interface token is the
-                    // prime suspect in the AddSystemAbility(5100)
-                    // ERR_TRANSACTION_FAILED loop (driver must translate
-                    // BINDER_TYPE_BINDER -> HANDLE for the target).
-                    let n = tr.data_size as usize;
-                    let mut pb = [0u8; 160];
-                    if crate::arch::uaccess_safe::copy_in(&mut pb[..n], tr.data_buffer as usize)
-                        == 0
-                    {
-                        const HEX: &[u8; 16] = b"0123456789abcdef";
-                        let mut hx = alloc::string::String::with_capacity(n * 2);
-                        for &by in pb[..n].iter() {
-                            hx.push(HEX[(by >> 4) as usize] as char);
-                            hx.push(HEX[(by & 0xf) as usize] as char);
-                        }
-                        crate::pr_info!(
-                            "btxp: pid {} {} code {} ds {} p {}",
-                            proc.pid,
-                            if reply { "R" } else { "T" },
-                            tr.code,
-                            tr.data_size,
-                            hx
-                        );
-                    }
-                }
                 let mut err_cmd: u32 = 0;
                 binder_transaction(proc, thread, &mut tr, reply, sg_size, &mut err_cmd);
                 if err_cmd != 0 {
-                    // lb47: ALWAYS-ON failed-send WARN under ams46 (the
-                    // R-FAIL print below only covers the 120 s ripple
-                    // window; the proxy-poisoning send happens long before
-                    // any code-46). Budget 400; reason shadow from the
-                    // sendfail_why stores inside binder_transaction.
-                    if ams46_on() {
-                        static SF_N: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        if SF_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400 {
-                            let why = SENDFAIL_WHY.load(core::sync::atomic::Ordering::Relaxed);
-                            crate::pr_warn!(
-                                "AMS46-SENDFAIL pid={} tid={} code={:#x} h={} BR={:#x} why={}-{} {}",
-                                proc.pid,
-                                thread.tid,
-                                tr.code,
-                                tr.target_handle,
-                                err_cmd,
-                                why,
-                                sendfail_reason_name(why),
-                                if reply { "reply" } else { "txn" }
-                            );
-                        }
-                    }
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                     crate::pr_info!(
                         "binder: pid {} {} failed with BR {:#x} (code {}, ds {} os {})",
                         proc.pid,
@@ -9683,38 +6747,6 @@ fn binder_thread_write(
                         tr.data_size,
                         tr.offsets_size
                     );
-                    // leg-30B6: inside the ripple window, a FAILED send
-                    // from foundation (or the StartUser sender) at WARN —
-                    // the fast-fail shape's IsExistOsAccount made zero
-                    // successful calls; if the lookup was attempted and
-                    // failed at our send layer, this names it (the
-                    // pr_info above is invisible at loglevel 6).
-                    if ams46_on() {
-                        use core::sync::atomic::Ordering::Relaxed;
-                        let t0 = AMS46_T0.load(Relaxed);
-                        if t0 != 0 {
-                            let now_j = crate::drivers::timer::get_jiffies() as u32;
-                            if now_j.wrapping_sub(t0)
-                                < (crate::config::KERNEL_HZ as u32).saturating_mul(120)
-                            {
-                                let tp = AMS46_TPID.load(Relaxed);
-                                let sp = AMS46_SENDER.load(Relaxed);
-                                if proc.pid == tp || proc.pid == sp {
-                                    static RF_N: core::sync::atomic::AtomicUsize =
-                                        core::sync::atomic::AtomicUsize::new(0);
-                                    if RF_N.fetch_add(1, Relaxed) < 64 {
-                                        crate::pr_warn!(
-                                            "AMS46-R-FAIL pid{} code={:#x} BR={:#x} {}",
-                                            proc.pid,
-                                            tr.code,
-                                            err_cmd,
-                                            if reply { "reply" } else { "txn" }
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
                     // Linux stops processing write commands and queues the
                     // error as thread work for the following read
                     // (thread->return_error slot). Single-slot parity:
@@ -9728,36 +6760,6 @@ fn binder_thread_write(
                         // (unsafe-slim r3) token threading.
                         stage_thread_error(world, thread, err_cmd, true, proc.pid);
                         drop(w);
-                    }
-                    // 73rd accountmgr lane (site=writecmd): the write
-                    // command failed and its error work is queued for the
-                    // next read — for accountmgr this names the exact
-                    // command + kernel verdict (out of WORLD, plain WARN).
-                    if txnhunt_on() && is_acct(proc.pid) {
-                        static WC_N: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        if WC_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
-                            let why = SENDFAIL_WHY.load(core::sync::atomic::Ordering::Relaxed);
-                            crate::pr_warn!(
-                                "RERR-PUSH site=writecmd pid={} tid={} cmd={:#x} reply={} h={:#x} code={:#x} BR={:#x} why={} todo_len_after={}",
-                                proc.pid,
-                                thread.tid,
-                                cmd,
-                                reply,
-                                tr.target_handle,
-                                tr.code,
-                                err_cmd,
-                                sendfail_reason_name(why),
-                                {
-                                    let w = world_lock();
-                                    let world = w.as_ref().unwrap();
-                                    // (unsafe-slim r3) token-checked accessor.
-                                    let n = thread.st(world).todo.len();
-                                    drop(w);
-                                    n
-                                }
-                            );
-                        }
                     }
                     wake_thread(thread);
                     break;
@@ -9784,6 +6786,7 @@ fn binder_thread_write(
                             };
                             match txn {
                                 None => {
+                                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                                     crate::pr_info!(
                                         "binder: pid {} BC_FREE_BUFFER {:#x} no match or not freeable",
                                         proc.pid,
@@ -9795,35 +6798,6 @@ fn binder_thread_write(
                                     // async slot to the next parked txn or
                                     // free it (Linux drains node->async_todo
                                     // in binder_free_buf).
-                                    // leg-30B AMS46: the receiver's BC_FREE
-                                    // for a traced/AMS-node txn — slot
-                                    // release or handoff, the (c) leg of the
-                                    // adjudication.
-                                    {
-                                        static AMS46_FR_N: core::sync::atomic::AtomicUsize =
-                                            core::sync::atomic::AtomicUsize::new(0);
-                                        let latched = ams46_node_id();
-                                        let is_ams = latched != 0
-                                            && t.target_node.as_ref().map(|n| n.id)
-                                                == Some(latched);
-                                        if ams46_on()
-                                            && (ams46_txns_contains(t.id) || is_ams)
-                                            && AMS46_FR_N
-                                                .fetch_add(
-                                                    1,
-                                                    core::sync::atomic::Ordering::Relaxed,
-                                                )
-                                                < 96
-                                        {
-                                            crate::pr_warn!(
-                                                "AMS46 FREE txn{} code={} by pid={} held_slot={}",
-                                                t.id,
-                                                t.code,
-                                                proc.pid,
-                                                t.holds_async_slot(world)
-                                            );
-                                        }
-                                    }
                                     if t.holds_async_slot(world) {
                                         let mut next: Option<Arc<BinderTxn>> = None;
                                         if let Some(node) = &t.target_node {
@@ -9831,14 +6805,6 @@ fn binder_thread_write(
                                             next = ns.async_todo.pop_front();
                                             if next.is_none() {
                                                 ns.has_async_transaction = false;
-                                                if ams46_on()
-                                                    && ams46_txns_contains(t.id)
-                                                {
-                                                    crate::pr_warn!(
-                                                        "AMS46 slot released by txn{}",
-                                                        t.id
-                                                    );
-                                                }
                                             }
                                         }
                                         if let Some(h) = next {
@@ -9858,12 +6824,7 @@ fn binder_thread_write(
                                                 Some(ct) => drain_wake_thread = Some(ct),
                                                 None => drain_wake = Some((tp, pref)),
                                             }
-                                            if ams46_on() && ams46_txns_contains(tid) {
-                                                crate::pr_warn!(
-                                                    "AMS46 slot -> txn{} (parked code-46 DELIVERED by drain)",
-                                                    tid
-                                                );
-                                            }
+                                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                                             crate::pr_info!(
                                                 "binder: oneway txn {} drained to proc {}",
                                                 tid,
@@ -9964,6 +6925,7 @@ fn binder_thread_write(
                         };
                         let Some(ridx) = ridx else {
                             drop(w);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: pid {} ref command on invalid handle {}", proc.pid, desc);
                             continue;
                         };
@@ -9986,6 +6948,7 @@ fn binder_thread_write(
                             if strong {
                                 if s == 0 {
                                     drop(w);
+                                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                                     crate::pr_info!("binder: pid {} BC_RELEASE on 0 strong refs", proc.pid);
                                     continue;
                                 }
@@ -9997,6 +6960,7 @@ fn binder_thread_write(
                             } else {
                                 if wk == 0 {
                                     drop(w);
+                                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                                     crate::pr_info!("binder: pid {} BC_DECREFS on 0 weak refs", proc.pid);
                                     continue;
                                 }
@@ -10057,6 +7021,7 @@ fn binder_thread_write(
                         .cloned();
                     let Some(node) = node else {
                         drop(w);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!(
                             "binder: pid {} BC_{}_DONE: no node {:#x}",
                             proc.pid,
@@ -10070,6 +7035,7 @@ fn binder_thread_write(
                     // the node state untouched.
                     if cookie != node.cookie {
                         drop(w);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!(
                             "binder: pid {} BC_{}_DONE cookie mismatch {:#x} != {:#x}",
                             proc.pid,
@@ -10083,6 +7049,7 @@ fn binder_thread_write(
                     if cmd == BC_ACQUIRE_DONE {
                         if !ns.pending_strong_ref {
                             drop(w);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: BC_ACQUIRE_DONE without pending acquire");
                             continue;
                         }
@@ -10091,6 +7058,7 @@ fn binder_thread_write(
                     } else {
                         if !ns.pending_weak_ref {
                             drop(w);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: BC_INCREFS_DONE without pending increfs");
                             continue;
                         }
@@ -10144,6 +7112,7 @@ fn binder_thread_write(
                         let pim = pm(world, proc).im(world);
                         let Some(ridx) = pim.refs.iter().position(|r| r.desc == target) else {
                             drop(w);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!(
                                 "binder: pid {} death command on invalid handle {}",
                                 proc.pid,
@@ -10153,39 +7122,8 @@ fn binder_thread_write(
                         };
                         if request {
                             if pim.refs[ridx].death.is_some() {
-                                // lb48 ARM tap: a re-arm while a death
-                                // record still occupies the slot is the
-                                // silent-drop shape — userspace believes
-                                // the recipient attached, the kernel
-                                // never notifies. Named at WARN because
-                                // it is the one arm outcome with no
-                                // other visibility.
-                                if ams46_on() {
-                                    static ARM_DUP_N: core::sync::atomic::AtomicUsize =
-                                        core::sync::atomic::AtomicUsize::new(0);
-                                    if ARM_DUP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                                        < 120
-                                    {
-                                        let owner = world
-                                            .procs
-                                            .iter()
-                                            .find(|q| q.id == pim.refs[ridx].node.proc_id)
-                                            .map(|q| q.pid)
-                                            .unwrap_or(0);
-                                        let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-                                        use core::fmt::Write as _;
-                                        let _ = writeln!(
-                                            w,
-                                            "AMS46-ARM dup pid={} desc={} cookie={:#x} owner={} phase={:?}",
-                                            proc.pid,
-                                            target,
-                                            cookie,
-                                            owner,
-                                            pim.refs[ridx].death.as_ref().map(|d| d.phase)
-                                        );
-                                    }
-                                }
                                 drop(w);
+                                // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                                 crate::pr_info!(
                                     "binder: pid {} BC_REQUEST_DEATH_NOTIFICATION already set (desc {})",
                                     proc.pid,
@@ -10194,44 +7132,6 @@ fn binder_thread_write(
                                 continue;
                             }
                             let already_dead = node_is_dead(world, &pim.refs[ridx].node);
-                            // lb48 ARM tap: desc -> node-owner map at arm
-                            // time. The death notice for a desc is only
-                            // interpretable against this table: a notice
-                            // whose desc was armed against owner X tells
-                            // us which userspace proxy (the cookie) the
-                            // framework expected to die with X.
-                            if ams46_on() {
-                                static ARM_N: core::sync::atomic::AtomicUsize =
-                                    core::sync::atomic::AtomicUsize::new(0);
-                                // lb49: skip the first ~100 s — lb48 spent the
-                                // whole budget on the boot-start arm storm
-                                // (240 gone by ~35 s), dark exactly over the
-                                // account phase the map exists for.
-                                // lb51: lockless writer (under WORLD).
-                                let j = crate::drivers::timer::get_jiffies();
-                                if j >= 1000
-                                    && ARM_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                                        < 240
-                                {
-                                    let owner = world
-                                        .procs
-                                        .iter()
-                                        .find(|q| q.id == pim.refs[ridx].node.proc_id)
-                                        .map(|q| q.pid)
-                                        .unwrap_or(0);
-                                    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-                                    use core::fmt::Write as _;
-                                    let _ = writeln!(
-                                        w,
-                                        "AMS46-ARM pid={} desc={} cookie={:#x} owner={} nodedead={}",
-                                        proc.pid,
-                                        target,
-                                        cookie,
-                                        owner,
-                                        already_dead
-                                    );
-                                }
-                            }
                             pim.refs[ridx].death = Some(RefDeath {
                                 cookie,
                                 phase: if already_dead { DeathPhase::Queued } else { DeathPhase::Armed },
@@ -10251,6 +7151,7 @@ fn binder_thread_write(
                                 .unwrap_or(false);
                             if !ok {
                                 drop(w);
+                                // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                                 crate::pr_info!(
                                     "binder: pid {} BC_CLEAR_DEATH_NOTIFICATION not active or cookie mismatch (desc {})",
                                     proc.pid,
@@ -10288,9 +7189,6 @@ fn binder_thread_write(
                     return -(EFAULT as i64);
                 };
                 ptr += 8;
-                // 72nd: the death callback chain completed — close the
-                // window for this thread.
-                deathcb_close(proc.pid as u32, thread.tid);
                 let mut wake_self = false;
                 {
                     let mut w = world_lock();
@@ -10306,6 +7204,7 @@ fn binder_thread_write(
                             .map(|r| r.desc);
                         let Some(desc) = hit else {
                             drop(w);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!(
                                 "binder: pid {} BC_DEAD_BINDER_DONE {:#x} not found",
                                 proc.pid,
@@ -10335,6 +7234,7 @@ fn binder_thread_write(
             _ => {
                 // b85 forensics: the last binder event before the samgr
                 // wedge was this print WITHOUT a pid — name the issuer.
+                // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                 crate::pr_info!(
                     "binder: pid {} tid {} unknown BC command {:#x}, stopping",
                     proc.pid,
@@ -10420,25 +7320,6 @@ fn binder_transaction(
     let mut sg_total = sg_size;
     let txn_id;
 
-    // RT-R4 (binder.rs:10110 held the 9 ms WORLD max): the poison-32
-    // class-ID sampler used to copy_from_user INSIDE the irqsave WORLD
-    // section — a user read can take a page fault (demand paging, the
-    // exception-table walk) with IRQs off under the global binder lock;
-    // that was the multi-ms tail. The read only needs `tr`, so hoist it
-    // BEFORE the section; the (budget-gated) print stays where the
-    // lock-context values live.
-    let p32_sample: Option<i32> = if ams46_on() && tr.flags & _TF_STATUS_CODE != 0 && tr.data_size >= 4
-    {
-        let mut val: i32 = 0;
-        if crate::arch::uaccess_safe::copy_in_t::<i32>(&mut val, tr.data_buffer as usize) == 0 {
-            Some(val)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     {
         let mut w = world_lock();
         // (unsafe-slim r3c) no unsafe remains in this section: every
@@ -10452,14 +7333,14 @@ fn binder_transaction(
                 // transaction delivered TO this thread.
                 let stack_top = thread.st(world).txn_stack.last().cloned();
                 let Some(t) = stack_top else {
-                    sendfail_why(6);
                     *err_cmd = BR_FAILED_REPLY;
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                     crate::pr_info!("binder: BC_REPLY with empty transaction stack");
                     return;
                 };
                 if t.to_tid(world) != Some(thread.tid) || !Arc::ptr_eq(&t.to_proc, proc) {
-                    sendfail_why(7);
                     *err_cmd = BR_FAILED_REPLY;
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                     crate::pr_info!(
                         "binder: BC_REPLY stack top not ours (to_tid={:?}, me={})",
                         t.to_tid(world),
@@ -10473,7 +7354,7 @@ fn binder_transaction(
                     static M7_N: core::sync::atomic::AtomicUsize =
                         core::sync::atomic::AtomicUsize::new(0);
                     if M7_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 20 {
-                        let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+                        let mut w = crate::debug::backtrace::ConsoleWriter::new();
                         use core::fmt::Write as _;
                         let _ = writeln!(
                             w,
@@ -10553,7 +7434,7 @@ fn binder_transaction(
                                     None => "?",
                                 }
                             }
-                            let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+                            let mut w = crate::debug::backtrace::ConsoleWriter::new();
                             use core::fmt::Write as _;
                             let _ = writeln!(
                                 w,
@@ -10589,8 +7470,8 @@ fn binder_transaction(
                     }
                 }
                 let (Some(from_proc), Some(from_tid)) = (t.from_proc.clone(), t.from_tid) else {
-                    sendfail_why(8);
                     *err_cmd = BR_FAILED_REPLY;
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                     crate::pr_info!("binder: BC_REPLY on oneway");
                     return;
                 };
@@ -10598,56 +7479,14 @@ fn binder_transaction(
                 // it, a failed reply leaves the original sender unwakeable.
                 thread.hist(world, EV_REPLY_POP, t.id as u32, from_proc.pid);
                 if from_proc.im(world).is_dead {
-                    sendfail_why(9);
                     // goes to the originator, the replier gets
                     // SAFETY: under WORLD.
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                     crate::pr_info!("binder: BC_REPLY requester dead");
                 }
                 target_thread_key = Some((from_proc, from_tid));
                 target_proc = Some(target_thread_key.as_ref().unwrap().0.clone());
                 allows_fd = t.flags & TF_ACCEPT_FDS != 0;
-                // lb61 (ninth successor): name the CLIENT of every poison
-                // reply. The server-side STATUSCODE-REPLY tap cannot see
-                // who receives the 32; this site has the originating txn
-                // (from_proc/from_tid + the ORIGINAL request code), so the
-                // print names the exact proxy that gets death-marked by
-                // IPCObjectProxy::SendRequestInner on the client side.
-                if ams46_on()
-                    && tr.flags & _TF_STATUS_CODE != 0
-                    && tr.data_size >= 4
-                {
-                    // RT-R4: the 4-byte user read ran INSIDE this WORLD
-                    // irqsave section (the 9 ms max at binder.rs:10110) —
-                    // hoisted to p32_sample BEFORE the lock; only the
-                    // budget-gated print remains here.
-                    if let Some(val) = p32_sample {
-                        if val == 32 {
-                        // HOTPATH-PRINT: binder poison-32 delivery hunt;
-                        // budget-gated (P32_N) — oh-launcher lane. 24th
-                        // session: 4000 -> 60. The poison-32 proxy-death
-                        // mechanism is DECODED (empty-parcel error replies,
-                        // image-side); the wedge-window rip census showed
-                        // this pair (2187+2208 lines/boot in lb349) burning
-                        // the print path that keeps nested-call picks at
-                        // seconds — the wedge-seed amplifier. Budget keeps a
-                        // presence sample for class ID only.
-                        static P32_N: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        let n = P32_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        if n < 60 {
-                            let (fproc, ftid) = target_thread_key.as_ref().unwrap();
-                            crate::pr_warn!(
-                                "POISON32-DELIVER server={}/{} -> client pid={} tid={} req_code={:#x}",
-                                proc.pid,
-                                thread.tid,
-                                fproc.pid,
-                                ftid,
-                                t.code
-                            );
-                        }
-                        }
-                    }
-                }
                 in_reply_to = Some(t);
             } else if tr.target_handle != 0 {
                 // Reference parity (binder.c 3062, binder_get_ref_olocked
@@ -10662,8 +7501,8 @@ fn binder_transaction(
                     .find(|r| r.desc == tr.target_handle && r.strong != 0)
                     .map(|r| r.node.clone());
                 let Some(node) = node else {
-                    sendfail_why(1);
                     *err_cmd = BR_FAILED_REPLY;
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                     crate::pr_info!("binder: transaction to invalid handle {}", tr.target_handle);
                     // sc141: failed-send visibility for the launcher lane —
                     // parked children send ZERO successful transactions;
@@ -10675,8 +7514,8 @@ fn binder_transaction(
             } else {
                 let mgr = world.mgr_node[proc.ctx as usize].clone();
                 let Some(mgr) = mgr else {
-                    sendfail_why(4);
                     *err_cmd = BR_DEAD_REPLY;
+                    // HOTPATH-PRINT: one-shot per-process setup/diagnostic, not per-op
                     crate::pr_info!("binder: no context manager installed (ctx {})", proc.ctx as u8);
                     app_txn_fail_print(proc, "no-ctxmgr", 0, tr.code as u64);
                     return;
@@ -10711,7 +7550,6 @@ fn binder_transaction(
                 // (lb421 SACMP: pid 757/760/761 -> 329), unaffected by
                 // this check; the refusal was mis-blamed.)
                 if mgr.reg_tgid != 0 && mgr.reg_tgid == thread.tgid {
-                    sendfail_why(22);
                     *err_cmd = BR_FAILED_REPLY;
                     // Bounded always-on verdict print (reference parity
                     // fires this on every attempt; we budget 40/boot so
@@ -10720,7 +7558,7 @@ fn binder_transaction(
                     static CTX_OWN_N: core::sync::atomic::AtomicUsize =
                         core::sync::atomic::AtomicUsize::new(0);
                     if CTX_OWN_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-                        crate::pr_warn!(
+                        crate::pr_debug!(
                             "BINDER-REJECT pid={} tid={} ctxmgr-own-process code={:#x}",
                             proc.pid,
                             thread.tid,
@@ -10740,7 +7578,6 @@ fn binder_transaction(
                 // delivery (work_readable_by gate); fail fast like a
                 // dead-owner node instead of queueing forever.
                 if node.dead.load(core::sync::atomic::Ordering::Acquire) {
-                    sendfail_why(2);
                     *err_cmd = BR_DEAD_REPLY;
                     app_txn_fail_print(proc, "child-node-dead", tr.target_handle as u64, tr.code as u64);
                     return;
@@ -10748,7 +7585,6 @@ fn binder_transaction(
                 match world.procs.iter().find(|p| p.id == node.proc_id) {
                     Some(p) if !p.im(world).is_dead => target_proc = Some(p.clone()),
                     _ => {
-                        sendfail_why(3);
                         *err_cmd = BR_DEAD_REPLY;
                         return;
                     }
@@ -10792,13 +7628,12 @@ fn binder_transaction(
             if !reply && Arc::ptr_eq(tp, proc) {
                 let node_reg_tgid = target_node.as_ref().map(|n| n.reg_tgid).unwrap_or(0);
                 if node_reg_tgid == 0 || node_reg_tgid == thread.tgid {
-                    sendfail_why(23);
                     *err_cmd = BR_FAILED_REPLY;
                     // Bounded always-on verdict print (see the why=22 arm).
                     static SELF_TXN_N: core::sync::atomic::AtomicUsize =
                         core::sync::atomic::AtomicUsize::new(0);
                     if SELF_TXN_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-                        crate::pr_warn!(
+                        crate::pr_debug!(
                             "BINDER-REJECT pid={} tid={} self-transaction handle={:#x} code={:#x}",
                             proc.pid,
                             thread.tid,
@@ -10811,7 +7646,6 @@ fn binder_transaction(
                 }
             }
             if tp.im(world).alloc.is_none() {
-                sendfail_why(10);
                 if reply {
                     {
                         send_failed_reply(
@@ -10827,7 +7661,6 @@ fn binder_transaction(
                 return;
             }
             if offsets_size % 8 != 0 {
-                sendfail_why(11);
                 *err_cmd = BR_FAILED_REPLY;
                 return;
             }
@@ -10864,7 +7697,7 @@ fn binder_transaction(
                         static GUARD_N: core::sync::atomic::AtomicUsize =
                             core::sync::atomic::AtomicUsize::new(0);
                         if GUARD_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 80 {
-                            let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+                            let mut w = crate::debug::backtrace::ConsoleWriter::new();
                             use core::fmt::Write as _;
                             let depth = st.txn_stack.len();
                             // SAFETY: reads of the top txn under WORLD.
@@ -10990,7 +7823,6 @@ fn binder_transaction(
                             let _ = writeln!(w, "");
                         }
                         // Unconditional reference-parity rejection.
-                        sendfail_why(if todo_head_txn { 21 } else { 20 });
                         *err_cmd = BR_FAILED_REPLY;
                         app_txn_fail_print(proc, "syncsend-guard", tr.target_handle as u64, tr.code as u64);
                         return;
@@ -11009,28 +7841,6 @@ fn binder_transaction(
             txn_id = world.next_id;
             world.next_id += 1;
 
-            // rux:bindertrace (retired dfx=bindertrace): one line per resolved transaction — the
-            // HDF devmgr↔devhost handshake debugging needed the actual
-            // conversation (who calls whom, which codes, oneway or not),
-            // not just the failures. 105th: print family behind
-            // binderprobe=1 (see binder_probe_on).
-            if crate::trace::EVENT_BINDERTRACE.armed()
-                && binder_probe_on()
-            {
-                crate::pr_info!(
-                    "btx: #{} pid {}{} -> pid {} h{} code {} {} ds {} os {}",
-                    txn_id,
-                    proc.pid,
-                    if reply { " R" } else { "" },
-                    target_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                    tr.target_handle,
-                    tr.code,
-                    if oneway { "oneway" } else { "twoway" },
-                    data_size,
-                    offsets_size
-                );
-            }
-
             let is_async = !reply && oneway;
             let _ = is_async;
 
@@ -11044,7 +7854,7 @@ fn binder_transaction(
             // up on their next read).
             let swept = { sweep_stale_async(world, tp, &mut wake_ths) };
             if swept > 0 {
-                crate::pr_info!(
+                crate::pr_debug!(
                     "binder: reclaimed {} stale buffer(s) of pid {}",
                     swept,
                     tp.pid
@@ -11075,7 +7885,6 @@ fn binder_transaction(
                     }) {
                         Some(Some(o)) => o,
                         _ => {
-                            sendfail_why(12);
                             // Reference parity: a failed REPLY routes the
                             // error to the originator (binder_send_failed_
                             // reply); only a failed TRANSACTION queues
@@ -11092,6 +7901,7 @@ fn binder_transaction(
                                 return;
                             }
                             *err_cmd = BR_FAILED_REPLY;
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!(
                                 "binder: buffer alloc failed (need {}+{}+{})",
                                 align8(data_size),
@@ -11120,7 +7930,6 @@ fn binder_transaction(
     // allocator before this re-lock. Reply DEAD instead of unwrapping a
     // freed alloc; the cleanup mirrors the copy-fault paths below.
     let Some(target) = target_proc.clone() else {
-        sendfail_why(13);
         *err_cmd = BR_DEAD_REPLY;
         return;
     };
@@ -11150,7 +7959,6 @@ fn binder_transaction(
         None => {
             release_block(&target, block_off);
             unpin_after_failure(&target, target_node.as_ref(), reply, oneway);
-            sendfail_why(14);
             if reply {
                 // Reference parity: error to the originator, tcomplete to
                 // the replier (err_dead_proc_or_thread path).
@@ -11161,6 +7969,7 @@ fn binder_transaction(
             } else {
                 *err_cmd = BR_DEAD_REPLY;
             }
+            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
             crate::pr_info!(
                 "binder: target pid {} died before payload copy — BR_DEAD_REPLY",
                 target.pid
@@ -11187,13 +7996,13 @@ fn binder_transaction(
         if fault {
             release_block(&target, block_off);
             unpin_after_failure(&target, target_node.as_ref(), reply, oneway);
-            sendfail_why(15);
             if reply {
                 let w = world_lock();
                 send_failed_reply(w.as_ref().unwrap(), thread, in_reply_to.as_ref().unwrap(), BR_FAILED_REPLY);
             } else {
                 *err_cmd = BR_FAILED_REPLY;
             }
+            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
             crate::pr_info!("binder: txn data copy fault from {:#x}", tr.data_buffer);
             return;
         }
@@ -11206,13 +8015,13 @@ fn binder_transaction(
         if fault {
             release_block(&target, block_off);
             unpin_after_failure(&target, target_node.as_ref(), reply, oneway);
-            sendfail_why(16);
             if reply {
                 let w = world_lock();
                 send_failed_reply(w.as_ref().unwrap(), thread, in_reply_to.as_ref().unwrap(), BR_FAILED_REPLY);
             } else {
                 *err_cmd = BR_FAILED_REPLY;
             }
+            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
             crate::pr_info!("binder: txn offsets copy fault from {:#x}", tr.data_offsets);
             return;
         }
@@ -11240,8 +8049,8 @@ fn binder_transaction(
         if block.extra_write_bytes(0, bytes).is_none() {
             release_block(&target, block_off);
             unpin_after_failure(&target, target_node.as_ref(), reply, oneway);
-            sendfail_why(15);
             *err_cmd = BR_FAILED_REPLY;
+            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
             crate::pr_info!("binder: secctx write out of sg area");
             return;
         }
@@ -11268,6 +8077,7 @@ fn binder_transaction(
                 Some(o) => o,
                 None => {
                     fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                     crate::pr_info!("binder: object offset (entry {}) out of range", i);
                     return;
                 }
@@ -11275,6 +8085,7 @@ fn binder_transaction(
             let obj_end4 = obj_off.checked_add(4).filter(|&e| e <= data_size);
             if obj_end4.is_none() {
                 fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                 crate::pr_info!("binder: object offset {} out of range", obj_off);
                 return;
             }
@@ -11284,6 +8095,7 @@ fn binder_transaction(
                 Some(t) => t,
                 None => {
                     fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                     crate::pr_info!("binder: object type at {} out of range", obj_off);
                     return;
                 }
@@ -11291,6 +8103,7 @@ fn binder_transaction(
             let osz = binder_object_size(ty);
             if osz == 0 || !obj_off.checked_add(osz).map_or(false, |e| e <= data_size) {
                 fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                 crate::pr_info!("binder: object type {:#x} at {} out of range", ty, obj_off);
                 return;
             }
@@ -11301,12 +8114,14 @@ fn binder_transaction(
                         Some(f) => f,
                         None => {
                             fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: fd object at {} out of range", obj_off);
                             return;
                         }
                     };
                     if !allows_fd {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!("binder: fd {} to target that does not accept fds", fd);
                         return;
                     }
@@ -11320,6 +8135,7 @@ fn binder_transaction(
                         || block.write_data_u32(obj_off + 12, 0).is_none()
                     {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!("binder: fd object write at {} out of range", obj_off);
                         return;
                     }
@@ -11329,6 +8145,7 @@ fn binder_transaction(
                         Some(o) => o,
                         None => {
                             fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: ptr object at {} out of range", obj_off);
                             return;
                         }
@@ -11336,6 +8153,7 @@ fn binder_transaction(
                     let bp_len = bp.length as usize;
                     if bp_len > sg_total - sg_used {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!("binder: sg buffer overruns buffers_size");
                         return;
                     }
@@ -11351,6 +8169,7 @@ fn binder_transaction(
                     bp2.buffer = child_user;
                     if block.write_data_obj(obj_off, bp2).is_none() {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!("binder: ptr object write at {} out of range", obj_off);
                         return;
                     }
@@ -11359,6 +8178,7 @@ fn binder_transaction(
                         // address into the parent buffer at parent_offset.
                         let Some(pw) = block.parent_window(i, bp.parent) else {
                             fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: PTR fixup parent invalid");
                             return;
                         };
@@ -11369,6 +8189,7 @@ fn binder_transaction(
                         }
                         if pw.write_u64_at(bp.parent_offset as usize, child_user).is_none() {
                             fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: PTR fixup offset out of parent");
                             return;
                         }
@@ -11379,12 +8200,14 @@ fn binder_transaction(
                         Some(o) => o,
                         None => {
                             fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: fda object at {} out of range", obj_off);
                             return;
                         }
                     };
                     if !allows_fd {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!("binder: fda to target that does not accept fds");
                         return;
                     }
@@ -11394,12 +8217,14 @@ fn binder_transaction(
                     }
                     let Some(pw) = block.parent_window(i, fda.parent) else {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!("binder: FDA parent invalid");
                         return;
                     };
                     let fd_buf_size = 4 * fda.num_fds as usize;
                     if fd_buf_size > pw.len || fda.parent_offset as usize > pw.len - fd_buf_size {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!("binder: FDA does not fit in parent buffer");
                         return;
                     }
@@ -11408,40 +8233,56 @@ fn binder_transaction(
                             Some(f) => f,
                             None => {
                                 fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                                // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                                 crate::pr_info!("binder: FDA does not fit in parent buffer");
                                 return;
                             }
                         };
                         let Some(tfd) = translate_fd_into(fd, &target) else {
                             fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: fda fd {} install into pid {} failed", fd, target.pid);
                             return;
                         };
                         installed_fds.push((target.pid, tfd));
                         if pw.set_u32(fda.parent_offset as usize + k * 4, tfd as u32).is_none() {
                             fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: FDA does not fit in parent buffer");
                             return;
                         }
                     }
                 }
                 _ => {
-                    // flat binder/handle objects (24 bytes).
-                    let obj = match block.data_obj_mut::<FlatBinderObject>(obj_off) {
+                    // flat binder/handle objects (24 bytes). The
+                    // reference's shape: binder_get_object copies the
+                    // object out to an aligned local, the translation
+                    // edits that local, and the result is copied back —
+                    // never a reference into the (possibly 4 mod 8)
+                    // block offset.
+                    let mut obj: FlatBinderObject = match block.data_obj(obj_off) {
                         Some(o) => o,
                         None => {
                             fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                            // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                             crate::pr_info!("binder: flat object at {} out of range", obj_off);
                             return;
                         }
                     };
-                    if !translate_object(proc, obj, &target) {
+                    if !translate_object(proc, thread, &mut obj, &target) {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!(
                             "binder: object type {:#x} handle {:#x} translate failed",
                             obj.hdr_type,
                             obj.handle
                         );
+                        return;
+                    }
+                    if block.write_data_obj(obj_off, obj).is_none() {
+                        fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
+                        crate::pr_info!("binder: flat object at {} write back failed", obj_off);
                         return;
                     }
                 }
@@ -11477,8 +8318,6 @@ fn binder_transaction(
         flags: tr.flags,
         sender_pid,
         sender_euid,
-        data_size,
-        offsets_size,
         buffer_off: block_off,
         security_ctx,
         enq_j: crate::drivers::timer::get_jiffies() as u32,
@@ -11503,256 +8342,6 @@ fn binder_transaction(
         tr.code,
         tr.flags,
     );
-
-    // sc155/156 (Session R): SA-table mutation tracer. Session Q closed
-    // the park cause to "SA 501 (AppMgrService) never lands in samgr's
-    // table" but could not see WHO fails to register it: APPTXN covers
-    // only the app family, and samgr's own insert/not-found hilog lines
-    // (I0/D0) are dropped by hilogd flow control long before the
-    // console. This hook is binder-level and sender-agnostic: requests
-    // carrying a samgr table-mutation code (3 ADD, 4 REMOVE, 10
-    // ADD_ONDEMAND, 21 UNLOAD) whose parcel carries the samgr interface
-    // token (decodes "oh..." UTF-16 — HDI interfaces use "OH"/"HDI"
-    // prefixes, which burned the sc155 budget via powermgr/netmanager
-    // noise) print with the first 64 parcel bytes (offline decode:
-    // 8-byte OH parcel header, then string16 [u32 len][u16 chars], then
-    // u32 saId). Replies from the latched samgr pid print the reply's
-    // first u32 (the int32 result). Comparing the send count/content
-    // with the reference Linux run's 102 "insert SA" lines decides
-    // "registrar never sent" vs "samgr rejected/lost" for SA 501.
-    // OH boot lane 2026-11-12 (103rd): the whole SAREG probe is
-    // dfx-gated (bindertrace). It printed ~5.8k lines / 0.8 MB per
-    // pristine OH boot through acquire_emit_lock — a top-5 kernel
-    // site in the SA-window hiperf record — while the hunt it served
-    // (SA 501 registration) is closed. Hunts needing SAREG/SLRD
-    // pairing arm rux:bindertrace (retired dfx=bindertrace) binderprobe=1 (105th: the print
-    // family left plain bindertrace to the passive census).
-    if crate::trace::EVENT_BINDERTRACE.armed()
-        && binder_probe_on()
-    {
-        const SAMGR_ADD: u32 = 3;
-        const SAMGR_REMOVE: u32 = 4;
-        const SAMGR_ADD_ONDEMAND: u32 = 10;
-        const SAMGR_UNLOAD: u32 = 21;
-        // sc209 (leg 14): also trace LOAD (code 7). sc208's 15 s
-        // SLOW-TXN storm was 22/24 foundation->samgr code-7 loads with
-        // exec exactly 15000/30000/89390 ms — samgr's
-        // StartDynamicSystemProcess waiting out the param client's 15 s
-        // set-ack timeout for the "installs" on-demand process (SA 511)
-        // that init never spawns. The parcel head (header + token + said)
-        // names the target of every load offline.
-        const SAMGR_LOAD: u32 = 7;
-        // 60th (coordinator ask): trace SUBSCRIBE (code 6) — the
-        // AddSystemAbilityListener subscriptions (SA 180/3101/5003 from
-        // accountmgr et al) were INVISIBLE to SAREG before: the
-        // subscription stream (sent? delivered? which samgr thread?)
-        // is the launcher-gate evidence.
-        const SAMGR_SUBSCRIBE: u32 = 6;
-        // The samgr interface token starts UTF-16 "oh" at parcel offset
-        // 12 (after the 8-byte OH parcel header + u32 string length).
-        static SAREG_SAMGR_PID: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        static SAREG_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        let mut is_samgr_req = false;
-        if !reply
-            && matches!(
-                tr.code,
-                SAMGR_ADD
-                    | SAMGR_REMOVE
-                    | SAMGR_ADD_ONDEMAND
-                    | SAMGR_UNLOAD
-                    | SAMGR_LOAD
-                    | SAMGR_SUBSCRIBE
-            )
-        {
-            let mut hdr = [0u8; 16];
-            let ok = tr.data_buffer != 0
-                && crate::arch::uaccess_safe::copy_in(&mut hdr, tr.data_buffer as usize) == 0;
-            // "oh" in UTF-16LE at offsets 12..16 (cheap prefilter; HDI
-            // interfaces use "OH"/"HDI" prefixes).
-            if ok && &hdr[12..16] == &[0x6f, 0x00, 0x68, 0x00] {
-                // 78th: exact-token verify before calling this a samgr
-                // request. The "oh" prefilter alone also matches every
-                // OTHER lowercase-ohos.* interface descriptor — on ohw113
-                // a wifi request flipped SAREG_SAMGR_PID to
-                // wifi_manager_se (877), and the drifted latch silently
-                // disarmed every samgr-keyed instrument downstream
-                // (OH67_M2/OH68 holder decode, the FUXWATCH2-CHAIN arm,
-                // mscan eligibility). The samgr proxy descriptor is the
-                // 22-char UTF-16 string "ohos.samgr.accessToken" at
-                // parcel offset 12 with u32 length 0x16 at offset 8 —
-                // match it fully.
-                let mut tok = [0u8; 56];
-                let tok_ok = tr.data_buffer != 0
-                    && crate::arch::uaccess_safe::copy_in(&mut tok, tr.data_buffer as usize) == 0;
-                let is_samgr_proxy_req = tok_ok
-                    && tok[8] == 22
-                    && tok[9] == 0
-                    && tok[10] == 0
-                    && tok[11] == 0
-                    && &tok[12..56]
-                        == &[
-                            0x6f, 0x00, 0x68, 0x00, 0x6f, 0x00, 0x73, 0x00, 0x2e, 0x00, 0x73,
-                            0x00, 0x61, 0x00, 0x6d, 0x00, 0x67, 0x00, 0x72, 0x00, 0x2e, 0x00,
-                            0x61, 0x00, 0x63, 0x00, 0x63, 0x00, 0x65, 0x00, 0x73, 0x00, 0x73,
-                            0x00, 0x54, 0x00, 0x6f, 0x00, 0x6b, 0x00, 0x65, 0x00, 0x6e, 0x00,
-                        ];
-                if is_samgr_proxy_req {
-                    is_samgr_req = true;
-                    SAREG_SAMGR_PID.store(target.pid as u32, core::sync::atomic::Ordering::Relaxed);
-                    // leg-25 mirror for the SLRD read-side gate (see
-                    // binder_sareg_samgr_pid): samgr's leader comm matches
-                    // no app prefix, so the tracer keys on the pid.
-                    SAREG_SAMGR_PID_PUB.store(
-                        target.pid as u32,
-                        core::sync::atomic::Ordering::Relaxed,
-                    );
-                }
-            }
-        }
-        let reply_to_mutation = reply
-            && in_reply_to
-                .as_ref()
-                .map(|t| {
-                    matches!(
-                        t.code,
-                        SAMGR_ADD
-                            | SAMGR_REMOVE
-                            | SAMGR_ADD_ONDEMAND
-                            | SAMGR_UNLOAD
-                            | SAMGR_LOAD
-                            | SAMGR_SUBSCRIBE
-                    )
-                })
-                .unwrap_or(false)
-            && proc.pid as u32
-                == SAREG_SAMGR_PID.load(core::sync::atomic::Ordering::Relaxed);
-        // 73rd launcher lane: samgr CheckSystemAbility (code 2) — the
-        // per-SA liveness lookups that gate BMS's provisioning (the
-        // SendToStorageQuota path bails when CheckSystemAbility(storage)
-        // returns null; abref1 shows an 84-row SetBundleQuota sweep we
-        // produce ZERO of). Own budget so the volume of routine lookups
-        // cannot eat the SAREG register/subscribe budget above.
-        if !reply && tr.code == 2 && !is_samgr_req {
-            let mut hdr = [0u8; 16];
-            let ok = tr.data_buffer != 0
-                && crate::arch::uaccess_safe::copy_in(&mut hdr, tr.data_buffer as usize) == 0;
-            if ok && &hdr[12..16] == &[0x6f, 0x00, 0x68, 0x00] {
-                static CSA_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                // 77th: 300 -> 3000 (ohw107 hit the cap by 30 s; the
-                // pre-load CheckSystemAbility lines that name the wedged
-                // loads' targets went dark).
-                if CSA_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 3000 {
-                    // SA id: first int32 past the interface token's
-                    // length word (parcel: header 8 + strlen 4 + token
-                    // bytes...). Decode conservatively: the first
-                    // int32-aligned field after the token; print the
-                    // raw first 24 bytes so the offline decode can
-                    // extract the said for any shape.
-                    let mut pb = [0u8; 24];
-                    let pb_ok = tr.data_buffer != 0
-                        && crate::arch::uaccess_safe::copy_in(&mut pb, tr.data_buffer as usize)
-                            == 0;
-                    const HEXC: &[u8; 16] = b"0123456789abcdef";
-                    let mut hex = alloc::string::String::with_capacity(pb.len() * 2);
-                    if pb_ok {
-                        for &b in pb.iter() {
-                            hex.push(HEXC[(b >> 4) as usize] as char);
-                            hex.push(HEXC[(b & 0xf) as usize] as char);
-                        }
-                    }
-                    crate::pr_debug!(
-                "SACSA txn{} from pid={} comm-check={} -> samgr pid={} dlen={} parcel={}",
-                        txn.id,
-                        proc.pid,
-                        crate::sched::current()
-                            .map(|t| t.comm())
-                            .map(|c| {
-                                alloc::string::String::from(
-                                    core::str::from_utf8(&c[..])
-                                        .unwrap_or("")
-                                        .trim_end_matches('\0'),
-                                )
-                            })
-                            .unwrap_or_default(),
-                        target.pid,
-                        data_size,
-                        hex
-                    );
-                }
-            }
-        }
-        if is_samgr_req || reply_to_mutation {
-            // 77th: 600 -> 4000 (ohw107 starved the SAREG budget silent
-            // before 65 s — exactly the window where the wedged
-            // LoadSystemAbility sends landed).
-            if SAREG_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4000 {
-                // leg-25: the enqueued txn's id, so the send line pairs
-                // 1:1 with the SLRD read line (offline delivery audit).
-                let t_id = txn.id;
-                let comm = crate::sched::current()
-                    .map(|t| t.comm())
-                    .map(|c| core::str::from_utf8(c).unwrap_or(""))
-                    .unwrap_or("")
-                    .trim_end_matches('\0');
-                // sc209: 64 -> 96 bytes so LOAD parcels' SA id survives
-                // past the (longer) samgr interface token.
-                // 24th session print diet: parcel hex only for the first
-                // 40 prints (the token/SI shape is established by then);
-                // later lines keep the 1:1 txn-id pairing for the SLRD
-                // delivery audit without the 192-char dump. Hex built in
-                // one pass (the old per-byte format! collect spent 96
-                // heap Strings per line, 57k allocations across a boot).
-                // 77th: 40 -> 800, and code-7 LOAD sends ALWAYS get the
-                // hex dump — the said (u32 at parcel offset 60, past the
-                // 8-byte header + u32 toklen + 44-byte
-                // "ohos.samgr.accessToken" token + 4 pad) names which SA
-                // each load targets; ohw107's two wedged loads
-                // (txn13020 158 s, txn13847 92 s) were budget-dark.
-                static SAREG_HEX_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                let want_hex = SAREG_HEX_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 800
-                    || (!reply && tr.code == 7 /* SamgrInterfaceCode::LOAD_SYSTEM_ABILITY */);
-                let hex: alloc::string::String = if want_hex {
-                    let mut pb = [0u8; 96];
-                    let pb_ok = tr.data_buffer != 0
-                        && crate::arch::uaccess_safe::copy_in(&mut pb, tr.data_buffer as usize)
-                            == 0;
-                    if pb_ok {
-                        const HEXC: &[u8; 16] = b"0123456789abcdef";
-                        let mut s = alloc::string::String::with_capacity(pb.len() * 2);
-                        for &b in pb.iter() {
-                            s.push(HEXC[(b >> 4) as usize] as char);
-                            s.push(HEXC[(b & 0xf) as usize] as char);
-                        }
-                        s
-                    } else {
-                        alloc::string::String::from("unmapped")
-                    }
-                } else {
-                    alloc::string::String::from("-")
-                };
-                crate::pr_debug!(
-                "SAREG {} txn{} code={} from pid={} tgid={} comm='{}' -> pid={} dlen={} parcel={}",
-                    if reply { "reply" } else { "send " },
-                    t_id,
-                    if reply {
-                        in_reply_to.as_ref().map(|t| t.code).unwrap_or(0)
-                    } else {
-                        tr.code
-                    },
-                    proc.pid,
-                    crate::process::current_pid(),
-                    comm,
-                    target.pid,
-                    data_size,
-                    hex
-                );
-            }
-        }
-    }
 
     // lb-lane hunt (launcher bring-up): samgr -> client CALLBACK
     // deliveries. accountmgr (SA 200) creates user 100 — the gate the
@@ -11821,182 +8410,6 @@ fn binder_transaction(
         }
     }
 
-    // 74th installs lane (rux:txnhunt (retired dfx=txnhunt), oh-launcher hunt): the BMS
-    // first-boot install stream posts per-bundle tasks to the separate
-    // `installs` daemon over binder (BundleInstallerHost). 71.6
-    // evidence: every fresh roll since cg17 completes the scan
-    // (scanning_apps.status 0->1) with ZERO installs ("installs
-    // service parked in an empty binder read, nobody ever sent it
-    // work"), while the REFERENCE on the same rig + userdata runs 84
-    // SetBundleQuota installs at 5.5-9.9 s. This lane rings every
-    // transaction crossing the installs proc boundary in EITHER
-    // direction (sends and replies) with the code word, so one boot's
-    // scan window shows whether the task posts are SENT at all, and
-    // what comes back.
-    if txnhunt_on() && (is_inst(proc.pid) || is_inst(target.pid)) {
-        static INST_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        if INST_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 800 {
-            let comm = crate::sched::current()
-                .map(|t| t.comm())
-                .map(|c| core::str::from_utf8(c).unwrap_or(""))
-                .unwrap_or("")
-                .trim_end_matches('\0');
-            // 75th: parcel hexdump for the shapes the StartAbility decode
-            // needs — (a) samgr->installs oneways (StartAbility(511):
-            // token + said + eventStr; libipc drops on token mismatch),
-            // (b) installs->accesstoken code-1 verify calls + their
-            // REPLY (the safwk stub's CheckPermission verdict: reply
-            // word 0 = PERMISSION_GRANTED, anything else = silently
-            // denied StartAbility).
-            let want_dump = (is_inst(target.pid)
-                && tr.flags & TF_ONE_WAY != 0
-                && !reply)
-                || (is_inst(proc.pid)
-                    && !reply
-                    && tr.code == 1
-                    && data_size >= 100)
-                || (reply && is_inst(target.pid) && data_size <= 16);
-            let mut hex = alloc::string::String::new();
-            if want_dump {
-                let n = if reply { 24 } else { 160 }.min(data_size.max(1));
-                let mut pb = alloc::vec![0u8; n];
-                let ok = tr.data_buffer != 0
-                    && crate::arch::uaccess_safe::copy_in(
-                        &mut pb,
-                        tr.data_buffer as usize,
-                    ) == 0;
-                if ok {
-                    const HEXC: &[u8; 16] = b"0123456789abcdef";
-                    for &b in pb.iter() {
-                        hex.push(HEXC[(b >> 4) as usize] as char);
-                        hex.push(HEXC[(b & 0xf) as usize] as char);
-                    }
-                }
-            }
-            crate::pr_warn!(
-                "INST-TXN txn{} {} pid{}/tid{} ('{}') -> pid{} code={:#x} oneway={} dlen={} parcel={}",
-                txn.id,
-                if reply { "REPLY" } else { "SEND" },
-                proc.pid,
-                thread.tid,
-                comm,
-                target.pid,
-                tr.code,
-                tr.flags & TF_ONE_WAY != 0,
-                data_size,
-                hex
-            );
-        }
-    }
-
-    // leg-30B (rux:ams46 (retired dfx=ams46)): Gate-1 arsenal ENQ hook. Match the
-    // IAbilityManager interface token on the sender's parcel head,
-    // latch the AMS node id + foundation pid on first sight, and ring
-    // every code-46 (StartUser) send for read/free/retire correlation.
-    if ams46_on() && !reply {
-        let mut hb = [0u8; 64];
-        let tok_ok = tr.data_buffer != 0
-            && crate::arch::uaccess_safe::copy_in(
-                &mut hb,
-                tr.data_buffer as usize,
-            ) == 0;
-        if tok_ok && ams46_token_match(&hb) {
-            let nid = target_node.as_ref().map(|n| n.id).unwrap_or(0);
-            if ams46_node_id() == 0 && nid != 0 {
-                AMS46_NODE_ID.store(nid, core::sync::atomic::Ordering::Relaxed);
-                AMS46_TPID.store(target.pid, core::sync::atomic::Ordering::Relaxed);
-                crate::pr_warn!("AMS46 latch node={} pid={}", nid, target.pid);
-            }
-            if tr.code == 46 {
-                ams46_txns_push(txn.id);
-                if AMS46_ENQ_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
-                    let comm = crate::sched::current()
-                        .map(|t| t.comm())
-                        .map(|c| core::str::from_utf8(c).unwrap_or(""))
-                        .unwrap_or("")
-                        .trim_end_matches('\0');
-                    // leg-30B6: the sender's euid — CheckUserParam
-                    // rejects the call unless GetCallingUid() reads
-                    // 3058 (accountmgr); this prints the kernel-side
-                    // truth at enqueue.
-                    let euid = crate::sched::current()
-                        .map(|t| { (*t).cred().euid })
-                        .unwrap_or(0);
-                    let hex: alloc::string::String = hb[..48]
-                        .iter()
-                        .map(|b| alloc::format!("{:02x}", b))
-                        .collect();
-                    crate::pr_warn!(
-                        "AMS46 ENQ txn{} from pid={} tid={} comm='{}' euid={} flags={:#x} dlen={} parcel={}",
-                        txn.id,
-                        proc.pid,
-                        thread.tid,
-                        comm,
-                        euid,
-                        tr.flags,
-                        data_size,
-                        hex
-                    );
-                }
-            }
-        }
-    }
-
-    // leg-30B5 RIPPLE (rux:ams46 (retired dfx=ams46)): inside the 120 s window after the
-    // traced code-46 was READ, print every transaction whose sender or
-    // receiver is the foundation proc (AMS46_TPID) or the StartUser
-    // sender proc (AMS46_SENDER). Budget 640; zero lines outside the
-    // window.
-    if ams46_on() {
-        use core::sync::atomic::Ordering::Relaxed;
-        let t0 = AMS46_T0.load(Relaxed);
-        if t0 != 0 {
-            let now_j = crate::drivers::timer::get_jiffies() as u32;
-            if now_j.wrapping_sub(t0) < (crate::config::KERNEL_HZ as u32).saturating_mul(120) {
-                let tp = AMS46_TPID.load(Relaxed);
-                let sp = AMS46_SENDER.load(Relaxed);
-                if proc.pid == tp || proc.pid == sp || target.pid == tp || target.pid == sp {
-                    if AMS46_RIP_N.fetch_add(1, Relaxed) < 640 {
-                        let rcomm = crate::sched::current()
-                            .map(|t| t.comm())
-                            .map(|c| core::str::from_utf8(c).unwrap_or(""))
-                            .unwrap_or("")
-                            .trim_end_matches('\0');
-                        // leg-30B6: parcel head — the OnStartUserDone
-                        // callback's errcode rides in this buffer (after
-                        // the IUserCallback token: 8B header + u32 len +
-                        // 46B UTF-16 + int32 userId + int32 errcode =
-                        // 68 bytes total); 80 covers it whole.
-                        let mut rb = [0u8; 80];
-                        let hex: alloc::string::String = if tr.data_buffer != 0
-                            && crate::arch::uaccess_safe::copy_in(
-                                &mut rb,
-                                tr.data_buffer as usize,
-                            ) == 0
-                        {
-                            rb.iter().map(|b| alloc::format!("{:02x}", b)).collect()
-                        } else {
-                            alloc::string::String::from("-")
-                        };
-                        crate::pr_warn!(
-                            "AMS46-R txn{} pid{} tid{} '{}' -> pid{} code={:#x} oneway={} dlen={} parcel={}",
-                            txn.id,
-                            proc.pid,
-                            thread.tid,
-                            rcomm,
-                            target.pid,
-                            tr.code,
-                            tr.flags & TF_ONE_WAY != 0,
-                            data_size,
-                            hex
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     // sc262 (leg-23): launcher lifecycle-path tracer. Every sc261-class
     // boot ends in the AMS restart loop — LIFECYCLE_TIMEOUT for
     // com.ohos.launcher.MainAbility ("load" phase, the same timeout
@@ -12019,8 +8432,6 @@ fn binder_transaction(
     // node's reg_tgid (the intended child, already known to APPTXN).
     // 1500/boot.
     {
-        static SLTX_N: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
         // App-family child gate: the tgid LEADER's comm (OS_IPC/OS_FFRT
         // are generic worker names present in every service — matching
         // the reading thread's comm burned the read-side budget in one
@@ -12052,39 +8463,6 @@ fn binder_transaction(
             .map(|n| n.reg_tgid)
             .filter(|&g| g != 0 && g != target.pid)
             .unwrap_or(0);
-        // OH boot lane 2026-11-12 (103rd): dfx-gated (bindertrace) with
-        // the SAREG/SLRD family — the app-txn trace printed ~1.2k lines
-        // per pristine boot through the console emit lock. 105th: print
-        // family behind binderprobe=1.
-        if crate::trace::EVENT_BINDERTRACE.armed()
-            && binder_probe_on()
-            && (sender_is_app || target_child != 0)
-            && SLTX_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 1500
-        {
-            let mut pb = [0u8; 32];
-            let hex: alloc::string::String = if tr.data_buffer != 0
-                && crate::arch::uaccess_safe::copy_in(
-                    &mut pb,
-                    tr.data_buffer as usize,
-                ) == 0
-            {
-                pb.iter().map(|b| alloc::format!("{:02x}", b)).collect()
-            } else {
-                alloc::string::String::from("-")
-            };
-            crate::pr_debug!(
-                "SLTX {} tgid={} pid={} -> pid={} child={} code={:#x} oneway={} dlen={} parcel={}",
-                if sender_is_app { "out" } else { "in " },
-                sender_tgid,
-                proc.pid,
-                target.pid,
-                target_child,
-                tr.code,
-                oneway,
-                data_size,
-                hex
-            );
-        }
     }
 
     // sc184 (session R, the screen gate): composer-path tracer. The render
@@ -12126,7 +8504,7 @@ fn binder_transaction(
                 let prev = SACMP_RS_PID
                     .swap(proc.pid, core::sync::atomic::Ordering::Relaxed);
                 if prev != proc.pid {
-                    crate::pr_warn!("SACMP rs-latch pid={}", proc.pid);
+                    crate::pr_debug!("SACMP rs-latch pid={}", proc.pid);
                 }
                 if SACMP_RS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
                     let mut pb = [0u8; 32];
@@ -12140,7 +8518,7 @@ fn binder_transaction(
                     } else {
                         alloc::string::String::from("-")
                     };
-                    crate::pr_warn!(
+                    crate::pr_debug!(
                         "SACMP-RS #{} pid={} -> pid={} code={:#x} oneway={} dlen={} parcel={}",
                         SACMP_RS_N.load(core::sync::atomic::Ordering::Relaxed),
                         proc.pid,
@@ -12244,7 +8622,7 @@ fn binder_transaction(
                     .map(|c| core::str::from_utf8(c).unwrap_or(""))
                     .unwrap_or("")
                     .trim_end_matches('\0');
-                crate::pr_warn!(
+                crate::pr_debug!(
                     "SACMP {} code={} from pid={} comm='{}' -> pid={} dlen={} reply={}",
                     if name_hit { "name" } else { "reply" },
                     if reply {
@@ -12309,7 +8687,7 @@ fn binder_transaction(
                                 if RP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
                                     < 20
                                 {
-                                    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
+                                    let mut w = crate::debug::backtrace::ConsoleWriter::new();
                                     use core::fmt::Write as _;
                                     // SAFETY: reads under WORLD.
                                     let top = rth.txn_stack.last();
@@ -12345,30 +8723,6 @@ fn binder_transaction(
                     // lose the wake: process_todo is already set above.
                     reply_exact_wakes.push(rthread.clone());
                     rthread.hist(world, EV_REPLY_PUSHED, txn.id as u32, *rtid);
-                    // 73rd accountmgr lane: every reply pushed TO an
-                    // accountmgr thread — orig txn, remaining stack depth,
-                    // and the todo length the reply lands on (a reply that
-                    // queues BEHIND an error work is the stranded shape).
-                    if txnhunt_on() && is_acct(tproc.pid) {
-                        static RPUSH_N: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        if RPUSH_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 800 {
-                            let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-                            use core::fmt::Write as _;
-                            let _ = writeln!(
-                                w,
-                                "ACCT-REPLYPUSH reply txn{} orig=txn{} replier pid{}/tid{} -> pid{}/tid{} stack_after={} todo_after={}",
-                                txn.id,
-                                in_reply_to.as_ref().map(|o| o.id).unwrap_or(0),
-                                proc.pid,
-                                thread.tid,
-                                tproc.pid,
-                                rtid,
-                                rth.txn_stack.len(),
-                                rth.todo.len()
-                            );
-                        }
-                    }
                     // The original transaction is finished: unpin its node.
                     if let Some(orig) = &in_reply_to {
                         unpin_txn_node(world, orig);
@@ -12399,7 +8753,6 @@ fn binder_transaction(
                     // bystander wake or nothing (the 73.5 double-wake).
                     wakes.push(proc.clone());
                 } else {
-                    sendfail_why(17);
                     reply_target_gone = true;
                     thread.hist(world, 
                         EV_REPLY_GONE,
@@ -12420,6 +8773,7 @@ fn binder_transaction(
                         th.todo.push_back(Work::TransactionComplete);
                         th.process_todo = true;
                     }
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                     crate::pr_info!(
                         "binder: BC_REPLY originator thread {} gone (proc {})",
                         rtid,
@@ -12455,6 +8809,7 @@ fn binder_transaction(
                             if let Some(i) = pos {
                                 let outdated = ns.async_todo.remove(i);
                                 if let Some(old) = outdated {
+                                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                                     crate::pr_info!(
                                         "binder: txn{} supersedes outdated txn{} (TF_UPDATE_TXN, node {})",
                                         txn.id,
@@ -12473,39 +8828,13 @@ fn binder_transaction(
                         ns.async_todo.push_back(txn.clone());
                         parked = true;
                         thread.hist(world, EV_TXN_PARKED_ASYNC, txn.id as u32, ns.async_todo.len() as u32);
+                        // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!(
                             "binder: oneway txn {} parked on node {} (queue len {})",
                             txn.id,
                             node.id,
                             ns.async_todo.len()
                         );
-                        // leg-30B AMS46: the traced StartUser parked
-                        // behind an un-freed earlier oneway — delivery
-                        // deferred indefinitely until the slot holder's
-                        // buffer is freed (or the 30 s sweeps act).
-                        if ams46_on() && ams46_txns_contains(txn.id) {
-                            crate::pr_warn!(
-                                "AMS46 Q txn{} PARKED on node{} qlen={} (slot held by earlier oneway)",
-                                txn.id,
-                                node.id,
-                                ns.async_todo.len()
-                            );
-                        }
-                        // 75th installs lane: an oneway into installs
-                        // parked behind the node's async slot.
-                        if txnhunt_on() && is_inst(target.pid) {
-                            static IQP_N: core::sync::atomic::AtomicUsize =
-                                core::sync::atomic::AtomicUsize::new(0);
-                            if IQP_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60 {
-                                crate::pr_warn!(
-                                    "INSTQ txn{} code={:#x} PARKED node{} qlen={}",
-                                    txn.id,
-                                    txn.code,
-                                    node.id,
-                                    ns.async_todo.len()
-                                );
-                            }
-                        }
                     } else {
                         ns.has_async_transaction = true;
                     }
@@ -12579,50 +8908,6 @@ fn binder_transaction(
                             }
                         }
                     }
-                    // leg-30B AMS46: the traced StartUser took the async
-                    // slot and is queued for delivery.
-                    if ams46_on() && ams46_txns_contains(txn.id) {
-                        crate::pr_warn!(
-                            "AMS46 Q txn{} route={} (slot taken)",
-                            txn.id,
-                            txn_route_label
-                        );
-                    }
-                    // 75th installs lane: route verdict for every oneway
-                    // into the installs daemon (samgr StartAbility(511)
-                    // is the SA-load kick that gates the BMS first-boot
-                    // install stream). nwait = parked eligible readers at
-                    // enqueue; route=selthread needs the matching
-                    // INSTWAKE + INSTRD to complete delivery, route=
-                    // proctodo with nwait=0 parks on the proc list until
-                    // a looper reader arrives.
-                    if txnhunt_on() && is_inst(target.pid) {
-                        static IQ_N: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        if IQ_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200 {
-                            let nwait = {
-                                pm(world, &target)
-                                    .im(world)
-                                    .threads
-                                    .iter()
-                                    .filter(|x| {
-                                        let xh = x.st(world);
-                                        xh.waiting_for_proc_work
-                                            && xh.todo.is_empty()
-                                            && xh.txn_stack.is_empty()
-                                    })
-                                    .count()
-                            };
-                            crate::pr_warn!(
-                                "INSTQ txn{} code={:#x} route={} nwait={} proctodo={}",
-                                txn.id,
-                                txn.code,
-                                txn_route_label,
-                                nwait,
-                                { pm(world, &target).im(world).todo.len() }
-                            );
-                        }
-                    }
                     // sc140: oneway half of the APPTXN tracer (see the
                     // sync branch below for the rationale). 110th: the
                     // whole block (comm scan + print, ~320 lines in the
@@ -12650,7 +8935,7 @@ fn binder_transaction(
                             static TXN_NO: core::sync::atomic::AtomicUsize =
                                 core::sync::atomic::AtomicUsize::new(0);
                             if TXN_NO.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 160 {
-                                crate::pr_warn!(
+                                crate::pr_debug!(
                                     "APPTXN id={} from pid={} comm='{}' -> pid={} code={:#x} oneway=1 proc child={} route={}",
                                     txn.id,
                                     proc.pid,
@@ -12825,7 +9110,7 @@ fn binder_transaction(
                         static TXN_N: core::sync::atomic::AtomicUsize =
                             core::sync::atomic::AtomicUsize::new(0);
                         if TXN_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 160 {
-                            crate::pr_warn!(
+                            crate::pr_debug!(
                                 "APPTXN id={} from pid={} comm='{}' -> pid={} code={:#x} oneway={} {} child={} route={}",
                                 txn.id,
                                 proc.pid,
@@ -12840,16 +9125,6 @@ fn binder_transaction(
                         }
                     }
                 }
-                // leg-30B AMS46: defensive sync-side trace (the StartUser
-                // send is TF_ASYNC-shaped; a twoway variant would land
-                // here and its sender would park for the reply).
-                if ams46_on() && ams46_txns_contains(txn.id) {
-                    crate::pr_warn!(
-                        "AMS46 Q txn{} SYNC route={}",
-                        txn.id,
-                        txn_route_label
-                    );
-                }
             }
         }
     }
@@ -12859,29 +9134,7 @@ fn binder_transaction(
         return;
     }
     for t in wake_ths {
-        // 75th installs lane: the post-delivery wake for a txn routed to
-        // a waiting reader of the installs daemon — the exact-thread
-        // counterpart of INSTQ route=selthread. ok==0 && refused==0 means
-        // the wake found no waiter entry at all (thread not parked on
-        // its binder wait queue); refused>0 means the entry refused.
-        if txnhunt_on() && is_inst(t.tgid) {
-            let b_ok = t.kick_wake_ok.load(core::sync::atomic::Ordering::Relaxed);
-            let b_ref = t.kick_wake_refused.load(core::sync::atomic::Ordering::Relaxed);
-            wake_thread(&t);
-            static IW_N: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            if IW_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 120 {
-                crate::pr_warn!(
-                    "INSTWAKE tid={} ok={} refused={}",
-                    t.tid,
-                    t.kick_wake_ok.load(core::sync::atomic::Ordering::Relaxed).wrapping_sub(b_ok),
-                    t.kick_wake_refused.load(core::sync::atomic::Ordering::Relaxed)
-                        .wrapping_sub(b_ref)
-                );
-            }
-        } else {
-            wake_thread(&t);
-        }
+        wake_thread(&t);
     }
     // 66th: sync-txn thread deliveries wake with the WF_SYNC hint.
     for t in wake_ths_sync {
@@ -12942,7 +9195,6 @@ fn fail_txn_after_fixups(
     release_block(target, block_off);
     close_installed_fds(installed_fds);
     unpin_after_failure(target, node, reply, oneway);
-    sendfail_why(18);
     // Reference parity: a failed REPLY routes BR_FAILED_REPLY to the
     // originator (binder_send_failed_reply); the replier gets
     // BR_TRANSACTION_COMPLETE.
@@ -13015,11 +9267,12 @@ impl PinnedTask {
         }
     }
     fn get(&self) -> &crate::process::task::Task {
-        // SAFETY: pinned at construction (task_refcnt held until Drop).
-        // Shared borrow only: the task may be mutated concurrently by its
-        // own CPU, so callers touch only internally-locked members here
-        // (the fdtable handles carry their own locks).
-        unsafe { &*self.ptr }
+        // INV-PROC-BORROW-1 hatch row — pinned at construction
+        // (task_refcnt held until Drop). Shared borrow only: the task
+        // may be mutated concurrently by its own CPU, so callers touch
+        // only internally-locked members (the audited borrow edge
+        // performs the borrow).
+        crate::process::edges::borrow_task(self.ptr)
     }
 }
 impl Drop for PinnedTask {
@@ -13066,10 +9319,30 @@ fn close_installed_fds(installed: &[(u32, usize)]) {
     }
 }
 
+/// The list a new reference's node work goes on.
+///
+/// `Thread` is the reference's `&thread->todo` (binder_translate_binder):
+/// the SENDING thread's own list, left unmarked, so the thread's next read
+/// takes it ahead of the completion the same write queues later
+/// (binder_transaction runs the object fixups before
+/// binder_enqueue_thread_work(thread, tcomplete)).
+enum NodeWorkList<'a> {
+    Thread(&'a Arc<BinderThread>),
+    /// The owner's process list plus a pick-one wake. Used where the
+    /// sender is not the owner: its own list cannot carry the owner's
+    /// node work.
+    Proc,
+}
+
 /// flat_binder_object translation across processes: local binder -> handle
 /// for the target, handle -> handle rebind (or back to a local binder when
 /// the target IS the sender).
-fn translate_object(sender: &Arc<BinderProc>, obj: &mut FlatBinderObject, target: &Arc<BinderProc>) -> bool {
+fn translate_object(
+    sender: &Arc<BinderProc>,
+    thread: &Arc<BinderThread>,
+    obj: &mut FlatBinderObject,
+    target: &Arc<BinderProc>,
+) -> bool {
     let mut wake_owner: Option<Arc<BinderProc>> = None;
     let result = {
         let mut w = world_lock();
@@ -13120,7 +9393,17 @@ fn translate_object(sender: &Arc<BinderProc>, obj: &mut FlatBinderObject, target
                             }
                         }
                     };
-                    let desc = get_or_create_ref(world, target, &node, strong, &mut wake_owner);
+                    // The sender owns the node: its own list carries the
+                    // owner-side reference command (binder_translate_binder
+                    // passes &thread->todo).
+                    let desc = get_or_create_ref(
+                        world,
+                        target,
+                        &node,
+                        strong,
+                        NodeWorkList::Thread(thread),
+                        &mut wake_owner,
+                    );
                     obj.hdr_type = if strong { BINDER_TYPE_HANDLE } else { BINDER_TYPE_WEAK_HANDLE };
                     obj.handle = desc;
                     obj._handle_pad = 0;
@@ -13152,7 +9435,14 @@ fn translate_object(sender: &Arc<BinderProc>, obj: &mut FlatBinderObject, target
                         obj.cookie = node.cookie;
                         return true;
                     }
-                    let desc = get_or_create_ref(world, target, &node, strong, &mut wake_owner);
+                    let desc = get_or_create_ref(
+                        world,
+                        target,
+                        &node,
+                        strong,
+                        NodeWorkList::Proc,
+                        &mut wake_owner,
+                    );
                     obj.handle = desc;
                     obj._handle_pad = 0;
                     true
@@ -13161,6 +9451,7 @@ fn translate_object(sender: &Arc<BinderProc>, obj: &mut FlatBinderObject, target
                     // Handled by the fd/sg machinery in binder_transaction
                     // BEFORE the world lock (fd-table ops never run under
                     // WORLD). Reaching here means a re-parse bug.
+                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                     crate::pr_info!("binder: object type {:#x} reached node translation", obj.hdr_type);
                     false
                 }
@@ -13177,17 +9468,25 @@ fn translate_object(sender: &Arc<BinderProc>, obj: &mut FlatBinderObject, target
     result
 }
 
-/// get_or_create_ref + node pinning (binder_get_ref_for_node semantics).
+/// binder_inc_ref_for_node: take or create `proc`'s reference on `node`
+/// and raise it by one. A new reference holds the node alive (internal
+/// strong). The owner is told about the reference (node work on `list`)
+/// when its count of that kind in `proc` goes 0 -> 1 and it has not
+/// reported that kind yet (binder_inc_ref_olocked ->
+/// binder_inc_node_nilocked).
 /// INV-BINDER-HELD (unsafe-slim r3): un-signed; token-checked accessors.
 fn get_or_create_ref(
     world: &mut World,
     proc: &Arc<BinderProc>,
     node: &Arc<BinderNode>,
     strong: bool,
+    list: NodeWorkList,
     wake_owner: &mut Option<Arc<BinderProc>>,
 ) -> u32 {
     let p = pm(world, proc);
+    let mut report = false;
     if let Some(r) = p.im(world).refs.iter_mut().find(|r| Arc::ptr_eq(&r.node, node)) {
+        let fresh = if strong { r.strong == 0 } else { r.weak == 0 };
         if strong {
             r.strong += 1;
             let ns = node.st(world);
@@ -13195,14 +9494,22 @@ fn get_or_create_ref(
         } else {
             r.weak += 1;
         }
+        if fresh {
+            let ns = node.st(world);
+            report = if strong { !ns.has_strong_ref } else { !ns.has_weak_ref };
+        }
+        if report {
+            queue_node_work(world, node, list, wake_owner);
+        }
         return r.desc;
     }
     let desc = p.im(world).next_desc;
     p.im(world).next_desc += 1;
-    // A new reference holds the node alive (internal strong) and triggers
-    // the owner-side INCREFS/ACQUIRE handshake if not yet reported.
-    let ns = node.st(world);
-    ns.internal_strong_refs += 1;
+    {
+        let ns = node.st(world);
+        ns.internal_strong_refs += 1;
+        report = if strong { !ns.has_strong_ref } else { !ns.has_weak_ref };
+    }
     p.im(world).refs.push(BinderRef {
         desc,
         node: node.clone(),
@@ -13210,13 +9517,34 @@ fn get_or_create_ref(
         weak: if strong { 0 } else { 1 },
         death: None,
     });
-    if let Some(owner) = world.procs.iter().find(|p| p.id == node.proc_id) {
-        owner.im(world).todo.push_back(Work::Node(node.clone()));
-        if wake_owner.is_none() {
-            *wake_owner = Some(owner.clone());
-        }
+    if report {
+        queue_node_work(world, node, list, wake_owner);
     }
     desc
+}
+
+/// Put the node work on the list a new reference names. The sending
+/// thread's own list takes it unmarked: the thread is inside the write
+/// that raised the reference and reads the list in the same ioctl. The
+/// process list takes it with a pick-one wake of the owner's readers.
+/// INV-BINDER-HELD (unsafe-slim r3): un-signed; token-checked accessors.
+fn queue_node_work(
+    world: &mut World,
+    node: &Arc<BinderNode>,
+    list: NodeWorkList,
+    wake_owner: &mut Option<Arc<BinderProc>>,
+) {
+    match list {
+        NodeWorkList::Thread(t) => t.st(world).todo.push_back(Work::Node(node.clone())),
+        NodeWorkList::Proc => {
+            if let Some(owner) = world.procs.iter().find(|p| p.id == node.proc_id) {
+                owner.im(world).todo.push_back(Work::Node(node.clone()));
+                if wake_owner.is_none() {
+                    *wake_owner = Some(owner.clone());
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -13340,10 +9668,6 @@ fn binder_thread_read(
             self.extend(bytes);
         }
         #[inline]
-        fn as_ptr(&self) -> *const u8 {
-            self.buf.as_ptr()
-        }
-        #[inline]
         fn as_slice(&self) -> &[u8] {
             &self.buf[..*self.len]
         }
@@ -13423,49 +9747,6 @@ fn binder_thread_read(
                     // pop the most recently parked thread first.
                     if th.waiting_for_proc_work {
                         th.park_seq = NEXT_PARK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    }
-                    // 75th installs lane: a thread of the installs daemon
-                    // entering the read wait while its own todo already
-                    // holds work — the stranded shape (wait_event should
-                    // have short-circuited; if this fires the wake/flag
-                    // bookkeeping diverges from thread_has_work).
-                    // 84th: parking with ONLY deferred tcompletes on the
-                    // todo is now the normal reference state for a sync
-                    // sender (process_todo false, own-todo term gone) —
-                    // exclude it so the print keeps meaning "stranded".
-                    if txnhunt_on()
-                        && is_inst(proc.pid)
-                        && (th.process_todo
-                            || th
-                                .todo
-                                .iter()
-                                .any(|wk| !matches!(wk, Work::TransactionComplete)))
-                    {
-                        static IS_N: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        if IS_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
-                            let kind = match th.todo.front() {
-                                Some(Work::Transaction(t)) => {
-                                    match { t.to_tid(world) } {
-                                        Some(tt) => "txn",
-                                        None => "txn(reply)",
-                                    }
-                                }
-                                Some(Work::TransactionComplete) => "tcomplete",
-                                Some(Work::ReturnError(..)) => "err",
-                                Some(Work::Node(_)) => "node",
-                                Some(Work::DeadBinder { .. }) => "dead",
-                                Some(Work::ClearDeathDone { .. }) => "cleardone",
-                                None => "-",
-                            };
-                            crate::pr_warn!(
-                                "INSTSTRAND tid={} own_todo={} process_todo={} head={}",
-                                thread.tid,
-                                th.todo.len(),
-                                th.process_todo,
-                                kind
-                            );
-                        }
                     }
                     if t_armed {
                         t_proc_work = th.waiting_for_proc_work;
@@ -13577,7 +9858,7 @@ fn binder_thread_read(
                 // off the proc todo and run the listener stub INLINE on
                 // the same thread — the stub handler re-locked the mutex
                 // and self-deadlocked (the ohw87/91/92 founder class;
-                // ohw92 DEATHCB-SEND target=49 -> FUXW-PARK on the
+                // ohw92 death-callback send target=49 -> FUXW-PARK on the
                 // frozen word 12 ms later). Own-todo work stays
                 // unconditional, exactly like the reference.
                 let avail_for_proc = {
@@ -13708,16 +9989,6 @@ fn binder_thread_read(
                         Work::DeadBinder { desc, cookie } => {
                             stage_cmd!(BR_DEAD_BINDER);
                             stage_u64!(cookie);
-                            // 72nd: the death-callback window opens here —
-                            // the reader runs the death-callback chain
-                            // inline before its next binder write.
-                            deathcb_mark(
-                                proc.pid as u32,
-                                thread.tid,
-                                desc,
-                                cookie,
-                                pm(world, proc).im(world).todo.len(),
-                            );
                             // Mark delivered on the ref (move onto the
                             // delivered_death list).
                             if let Some(r) = pm(world, proc).im(world).refs.iter_mut().find(|r| r.desc == desc) {
@@ -13738,28 +10009,6 @@ fn binder_thread_read(
                         }
                         Work::Transaction(t) => {
                             let is_reply = t.target_node.is_none();
-                            // 72nd: a Transaction staged while this same
-                            // thread is inside a death-callback window =
-                            // the nested-execution steal (the handler runs
-                            // in userspace INSIDE the callback — under
-                            // whatever lock it holds). This is the
-                            // founder-shape print.
-                            if deathcb_open(thread.tid)
-                                && DEATHCB_N.load(core::sync::atomic::Ordering::Relaxed) < 160
-                            {
-                                crate::pr_warn!(
-                                    "DEATHCB-STEAL pid={} tid={} txn{} code={:#x} reply={} from pid{} tid{} to pid{} proc_todo_len={}",
-                                    proc.pid,
-                                    thread.tid,
-                                    t.id,
-                                    t.code,
-                                    is_reply,
-                                    t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                    t.from_tid.unwrap_or(0),
-                                    t.to_proc.pid,
-                                    pm(world, proc).im(world).todo.len()
-                                );
-                            }
                             if is_reply {
                                 thread.hist(world, EV_REPLY_RECV, t.id as u32, 0);
                             } else {
@@ -13769,158 +10018,10 @@ fn binder_thread_read(
                                     t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
                                 );
                             }
-                            // 73rd accountmgr lane: every transaction
-                            // DELIVERED to an accountmgr thread — the
-                            // read-side counterpart of ACCT-CMD. The BMS
-                            // CheckAllUser chain (QueryAllCreatedOsAccounts
-                            // / IsOsAccountExists) arrives here; a missing
-                            // or refused query names the launcher-gate
-                            // divergence directly.
-                            if txnhunt_on() && is_acct(proc.pid) {
-                                static AR_N: core::sync::atomic::AtomicUsize =
-                                    core::sync::atomic::AtomicUsize::new(0);
-                                // 76th: budget 2400 -> 8000 (ohw106 hit
-                                // 2392/2400 — the late-boot window went
-                                // dark exactly where the missing BMS
-                                // notify was being hunted), and decode
-                                // the OnAdd/OnRemoveSystemAbility parcels
-                                // so each code<=2 oneway names its SA id.
-                                // 97th (hp97 toxicity): full detail for
-                                // the first 400, then 1-in-16 sampling —
-                                // the LL4 rig boots measured this trace
-                                // at ~500 KB/boot (3843 lines by t=100s)
-                                // against the ~4.9 MB hp95 arm ceiling;
-                                // sampled late windows keep the BMS-notify
-                                // coverage at 1/16 the UART cost.
-                                let ar_n = AR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                                if ar_n < 400 || ar_n % 16 == 0 {
-                                    let mut parcel = alloc::string::String::from("");
-                                    if !is_reply
-                                        && t.flags & TF_ONE_WAY != 0
-                                        && t.code <= 2
-                                    {
-                                        // The parcel was copied into the
-                                        // RECEIVER's mmap buffer at enqueue
-                                        // (user_base + buffer_off); read it
-                                        // back from there (fault-safe capsule).
-                                        let src = pm(world, proc)
-                                            .im(world)
-                                            .alloc
-                                            .as_ref()
-                                            .map(|a| a.user_base + t.buffer_off as u64)
-                                            .unwrap_or(0);
-                                        let mut pb = [0u8; 64];
-                                        let ok = src != 0
-                                            && crate::arch::uaccess_safe::copy_in(
-                                                &mut pb,
-                                                src as usize,
-                                            ) == 0;
-                                        if ok {
-                                            const HEXC: &[u8; 16] = b"0123456789abcdef";
-                                            let mut s =
-                                                alloc::string::String::with_capacity(128);
-                                            for &b in pb.iter() {
-                                                s.push(HEXC[(b >> 4) as usize] as char);
-                                                s.push(HEXC[(b & 0xf) as usize] as char);
-                                            }
-                                            parcel = s;
-                                        }
-                                    }
-                                    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-                                    use core::fmt::Write as _;
-                                    let _ = writeln!(
-                                        w,
-                                        "ACCT-RECV pid={} tid={} txn{} code={:#x} reply={} oneway={} from pid{} tid{} stack_depth={} parcel={}",
-                                        proc.pid,
-                                        thread.tid,
-                                        t.id,
-                                        t.code,
-                                        is_reply,
-                                        t.flags & TF_ONE_WAY != 0,
-                                        t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                        t.from_tid.unwrap_or(0),
-                                        thread.st(world).txn_stack.len(),
-                                        parcel
-                                    );
-                                }
-                            }
-                            // 75th installs lane (read side): every txn
-                            // delivered to a thread of the installs
-                            // daemon. The samgr StartAbility(511)
-                            // oneways that decide the BMS first-boot
-                            // install stream must appear here; an
-                            // enqueue-side INSTQ with no matching INSTRD
-                            // names the wake/read loss point.
-                            if txnhunt_on() && !is_reply && is_inst(proc.pid) {
-                                static IRD_N: core::sync::atomic::AtomicUsize =
-                                    core::sync::atomic::AtomicUsize::new(0);
-                                if IRD_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 400 {
-                                    let mut w = crate::dfx::backtrace::ConsoleWriter::new();
-                                    use core::fmt::Write as _;
-                                    let _ = writeln!(
-                                        w,
-                                        "INSTRD pid={} tid={} txn{} code={:#x} oneway={} from pid{} tid{}",
-                                        proc.pid,
-                                        thread.tid,
-                                        t.id,
-                                        t.code,
-                                        t.flags & TF_ONE_WAY != 0,
-                                        t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                        t.from_tid.unwrap_or(0)
-                                    );
-                                }
-                            }
                             // binder:binder_transaction_received — the
                             // transaction is being read out to its
                             // receiving thread (BR_TRANSACTION/BR_REPLY).
                             crate::trace::trace_binder_transaction_received(t.id);
-                            // leg-30B (rux:ams46 (retired dfx=ams46)): read-side trace — a
-                            // foundation thread picked up the traced
-                            // code-46 StartUser. This line is the
-                            // kernel-delivery-COMPLETE marker: everything
-                            // lost past it is foundation userspace.
-                            if ams46_on() && ams46_txns_contains(t.id) {
-                                let name = crate::sched::current()
-                                    .map(|ct| ct.comm())
-                                    .map(|c| core::str::from_utf8(c).unwrap_or(""))
-                                    .unwrap_or("")
-                                    .trim_end_matches('\0');
-                                crate::pr_warn!(
-                                    "AMS46 READ txn{} by pid={} tid={} comm='{}' code={} reply={}",
-                                    t.id,
-                                    proc.pid,
-                                    thread.tid,
-                                    name,
-                                    t.code,
-                                    is_reply
-                                );
-                                // leg-30B5 RIPPLE: open the 120 s
-                                // follow-window at the traced code-46's
-                                // kernel delivery; latch the sender proc
-                                // and the reading thread.
-                                if AMS46_T0.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-                                    AMS46_T0.store(
-                                        crate::drivers::timer::get_jiffies() as u32,
-                                        core::sync::atomic::Ordering::Relaxed,
-                                    );
-                                    let fp = t
-                                        .from_proc
-                                        .as_ref()
-                                        .map(|p| p.pid)
-                                        .unwrap_or(0);
-                                    AMS46_SENDER.store(fp, core::sync::atomic::Ordering::Relaxed);
-                                    AMS46_READER.store(
-                                        thread.tid,
-                                        core::sync::atomic::Ordering::Relaxed,
-                                    );
-                                    crate::pr_warn!(
-                                        "AMS46 RIPPLE window open (foundation={} sender={} reader={})",
-                                        AMS46_TPID.load(core::sync::atomic::Ordering::Relaxed),
-                                        fp,
-                                        thread.tid
-                                    );
-                                }
-                            }
                             // sc262 (leg-23): SLTX read-side — an
                             // app-family child's thread picked this
                             // transaction up out of its queue. An
@@ -13952,48 +10053,6 @@ fn binder_thread_read(
                                             .unwrap_or("")
                                             .trim_end_matches('\0');
                                         let samgr_pid = binder_sareg_samgr_pid();
-                                        // OH boot lane 2026-11-12 (103rd):
-                                        // dfx-gated (bindertrace) with the
-                                        // SAREG send side — see the sc155
-                                        // block gate above. 105th: print
-                                        // family behind binderprobe=1.
-                                        if crate::trace::EVENT_BINDERTRACE.armed()
-                                            && binder_probe_on()
-                                            && (lname.starts_with("m.ohos.")
-                                                || lname.starts_with("os.")
-                                                || lname.starts_with("com.")
-                                                || (samgr_pid != 0 && tg == samgr_pid))
-                                        {
-                                            static SLRD_N: core::sync::atomic::AtomicUsize =
-                                                core::sync::atomic::AtomicUsize::new(0);
-                                            // 24th session: 1500 -> 300 (1291
-                                            // lines in lb349; print-volume
-                                            // diet for the wedge window — the
-                                            // send-side SAREG id pairing
-                                            // still audits early boot, where
-                                            // the interesting deliveries are).
-                                            // 77th: 300 -> 4000 (ohw107 hit
-                                            // the 300 cap by 30 s; the wedge
-                                            // window's samgr read-side went
-                                            // dark before the hung loads).
-                                            if SLRD_N
-                                                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                                                < 4000
-                                            {
-                                                let name = core::str::from_utf8({ (*cur).comm() })
-                                                    .unwrap_or("")
-                                                    .trim_end_matches('\0');
-                                                crate::pr_debug!(
-                "SLRD tgid={} tid={} comm='{}' read txn id={} code={:#x} reply={}",
-                                                    tg,
-                                                    thread.tid,
-                                                    name,
-                                                    t.id,
-                                                    t.code,
-                                                    t.target_node.is_none()
-                                                );
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -14039,6 +10098,7 @@ fn binder_thread_read(
                                     core::sync::atomic::AtomicU32::new(0);
                                 use core::sync::atomic::Ordering::Relaxed;
                                 if SECCTX_DELIVERED.fetch_add(1, Relaxed) < 5 {
+                                    // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                                     crate::pr_info!(
                                         "binder: BR_TRANSACTION_SECCTX -> pid {} sid '{}' code {}",
                                         proc.pid, SECCTX_SID, td.code
@@ -14141,7 +10201,7 @@ fn binder_thread_read(
                                             } else {
                                                 0
                                             };
-                                            crate::pr_warn!(
+                                            crate::pr_debug!(
                                                 "QPICK txn{} code{:#x} q={}us q2={}us q3={}us elig={} to pid={} tid{} from pid{} pick_comm='{}' disp={} idle_m={:#x} nr={}",
                                                 t.id,
                                                 t.code,
@@ -14175,45 +10235,6 @@ fn binder_thread_read(
                                 }
                                 {
                                     t.pick_j.store(nowj, core::sync::atomic::Ordering::Relaxed);
-                                }
-                                // 23rd session PICK-LATE probe (lb348/349
-                                // forensics): the wedge seed is a nested
-                                // sync txn sitting UNPICKED on proc todo for
-                                // ~1 s (R7[1] pick_j=0 ~100 ticks after
-                                // enq) — the deferred reply then fires with
-                                // the outgoing txn still stacked and the
-                                // reference-parity why=7 rejection strands
-                                // the outer txn forever. This probe names
-                                // which server was slow to pick and who
-                                // sent. 24th session: bar 250->100 jiffies —
-                                // the lb349 seed pick was ~1.2 s, UNDER the
-                                // old 2.5 s bar (the exact class this probe
-                                // exists for never printed). Rate-capped 40
-                                // lines, ams46-gated.
-                                if ams46_on()
-                                    && t.enq_j != 0
-                                    && nowj.wrapping_sub(t.enq_j) >= 100
-                                {
-                                    static PL_N: core::sync::atomic::AtomicUsize =
-                                        core::sync::atomic::AtomicUsize::new(0);
-                                    if PL_N.fetch_add(
-                                        1,
-                                        core::sync::atomic::Ordering::Relaxed,
-                                    ) < 40
-                                    {
-                                        crate::pr_warn!(
-                                            "PICK-LATE txn{} code{:#x} server pid={} tid{} from pid{} enq_j={} pick_j={} late={} enq_elig={}",
-                                            t.id,
-                                            t.code,
-                                            proc.pid,
-                                            thread.tid,
-                                            t.from_proc.as_ref().map(|p| p.pid).unwrap_or(0),
-                                            t.enq_j,
-                                            nowj,
-                                            nowj.wrapping_sub(t.enq_j),
-                                            t.enq_elig.load(core::sync::atomic::Ordering::Relaxed)
-                                        );
-                                    }
                                 }
                                 let recv_id = t.id as u32;
                                 thread.st(world).txn_stack.push(t);
@@ -14354,7 +10375,7 @@ fn binder_thread_read(
         use core::sync::atomic::Ordering::Relaxed;
         if SPAWN_PRINTED.fetch_add(1, Relaxed) < 40 {
             crate::trace::trace_poolcensus(1, proc.pid, thread.tid as u64, POOL_SPAWN_EVENTS.load(Relaxed));
-            crate::pr_warn!(
+            crate::pr_debug!(
                 "POOL-SPAWN pid {} tid {} carried BR_SPAWN_LOOPER (events {})",
                 proc.pid,
                 thread.tid,
@@ -14364,44 +10385,6 @@ fn binder_thread_read(
     }
 
     // Copy the staged commands out to user memory.
-    // 73rd accountmgr lane: a read that RETURNS while its own todo still
-    // holds Transaction work — the stranded-reply shape (the image's
-    // recovery retry will hit the why=21 todo-head-txn guard until some
-    // later read drains it; if the thread parks in userspace first, the
-    // reply sits undelivered).
-    if txnhunt_on() && is_acct(proc.pid) {
-        let head = {
-            let w = world_lock();
-            let world = w.as_ref().unwrap();
-            // (unsafe-slim r3) diagnostic head snapshot; token-checked.
-            thread.st(world).todo.front().map(|wk| match wk {
-                    Work::Transaction(t) => alloc::format!(
-                        "txn{} code{:#x} reply={}",
-                        t.id,
-                        t.code,
-                        t.target_node.is_none()
-                    ),
-                    Work::TransactionComplete => "tcomplete".into(),
-                    Work::ReturnError(c, _) => alloc::format!("err#{:#x}", c),
-                    _ => "other".into(),
-            })
-        };
-        if let Some(h) = head {
-            if h.starts_with("txn") {
-                static STR_N: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if STR_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60 {
-                    crate::pr_warn!(
-                        "ACCT-STRANDED pid={} tid={} read returned {} bytes, own todo head [{}]",
-                        proc.pid,
-                        thread.tid,
-                        staged.len(),
-                        h
-                    );
-                }
-            }
-        }
-    }
     let Some(dst) = read_buffer.checked_add(*consumed) else {
         return -(EFAULT as i64);
     };
@@ -14427,7 +10410,7 @@ impl BinderAlloc {
 /// mid-transition and the dump skips it (the task dump still runs).
 pub fn binder_dfx_dump() {
     let Some(mut g) = WORLD.try_lock_irqsave() else {
-        crate::pr_info!("binder-dfx: world busy, skipped");
+        crate::pr_debug!("binder-dfx: world busy, skipped");
         return;
     };
     let Some(world) = g.as_ref() else {
@@ -14436,7 +10419,7 @@ pub fn binder_dfx_dump() {
     {
         for p in &world.procs {
             let pim = p.im(world);
-            crate::pr_info!(
+            crate::pr_debug!(
                 "binder-dfx: proc {} pid {} dead={} todo={} refs={} mgr={}",
                 p.id,
                 p.pid,
@@ -14447,7 +10430,7 @@ pub fn binder_dfx_dump() {
             );
             for t in &pim.threads {
                 let th = t.st(world);
-                crate::pr_info!(
+                crate::pr_debug!(
                     "binder-dfx:   tid {} looper={:#x} todo={} process_todo={} wfpw={} stack={} deathq={}",
                     t.tid,
                     th.looper,
@@ -14466,7 +10449,7 @@ pub fn binder_dfx_dump() {
                         Work::DeadBinder { desc, cookie } => alloc::format!("dead d{} c{:#x}", desc, cookie),
                         Work::ClearDeathDone { cookie } => alloc::format!("cleardone c{:#x}", cookie),
                     };
-                    crate::pr_info!("binder-dfx:     thtodo[{}] {}", i, desc);
+                    crate::pr_debug!("binder-dfx:     thtodo[{}] {}", i, desc);
                 }
             }
             for (i, wk) in pim.todo.iter().enumerate() {
@@ -14478,7 +10461,7 @@ pub fn binder_dfx_dump() {
                     Work::DeadBinder { desc, cookie } => alloc::format!("dead d{} c{:#x}", desc, cookie),
                     Work::ClearDeathDone { cookie } => alloc::format!("cleardone c{:#x}", cookie),
                 };
-                crate::pr_info!("binder-dfx:     ptodo[{}] {}", i, desc);
+                crate::pr_debug!("binder-dfx:     ptodo[{}] {}", i, desc);
             }
         }
     }
@@ -14493,3 +10476,229 @@ pub fn binder_dfx_dump() {
 // next allocation — sweep_stale_async treats txn==None && reply_done as
 // "reclaim NOW (no grace)", so a stale marker handed the block to a third
 // transaction while the second was still being processed.
+
+// Repatriated from the audited ipc edges file (unsafe-home2): the
+// diagnostic leaf walk (INV-BINDER-PROBE) is fully safe over pt_walk;
+// it rejoins the binder probe family it serves. Verbatim body.
+
+/// Diagnostic leaf walk: (ppn, pte-bits) of the mapping at `va` in the
+/// target's live user page tables. INV-BINDER-PROBE: read-only, the one
+/// audited walk span all probes build on.
+#[inline]
+pub fn probe_leaf(root: u64, va: u64) -> Option<(u64, u64)> {
+    pt_walk(root, va)
+}
+
+// ============================================================================
+// unit-test seam (kernel/src/tests/binder.rs)
+// ============================================================================
+//
+// The tests live in kernel/src/tests/binder.rs per the test-layout
+// policy. This seam hands them the steps of the object-fixup contract
+// they pin down (build the two processes, translate one object, queue
+// the completion, read the lists back) without opening the module's
+// private state.
+
+#[cfg(feature = "unit-test")]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// One queued work item as the tests see it.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(crate) enum Queued {
+        /// The node work of the node at this pointer.
+        Node(u64),
+        Complete,
+        Other,
+    }
+
+    /// A sender that owns the nodes, with one thread that has entered
+    /// the looper, and three other processes to send to.
+    pub(crate) struct Fix {
+        sender: Arc<BinderProc>,
+        thread: Arc<BinderThread>,
+        others: [Arc<BinderProc>; 3],
+    }
+
+    impl Drop for Fix {
+        fn drop(&mut self) {
+            let mut w = world_lock();
+            let world = w.as_mut().unwrap();
+            world.procs.retain(|p| {
+                !Arc::ptr_eq(p, &self.sender) && !self.others.iter().any(|o| Arc::ptr_eq(p, o))
+            });
+        }
+    }
+
+    fn snapshot(todo: &VecDeque<Work>) -> Vec<Queued> {
+        todo.iter()
+            .map(|wk| match wk {
+                Work::Node(n) => Queued::Node(n.ptr),
+                Work::TransactionComplete => Queued::Complete,
+                _ => Queued::Other,
+            })
+            .collect()
+    }
+
+    /// Pids far from any real task: they only label the processes.
+    const TEST_PID_BASE: u32 = 0x7ff0_0000;
+
+    pub(crate) fn fixture() -> Fix {
+        let mut w = world_lock();
+        let world = w.as_mut().unwrap();
+        let mut new_proc = |world: &mut World, pid: u32| {
+            let id = world.next_id;
+            world.next_id += 1;
+            Arc::new(BinderProc::new(id, pid, BinderCtx::Binder))
+        };
+        let sender = new_proc(world, TEST_PID_BASE);
+        let others = [
+            new_proc(world, TEST_PID_BASE + 1),
+            new_proc(world, TEST_PID_BASE + 2),
+            new_proc(world, TEST_PID_BASE + 3),
+        ];
+        let thread = Arc::new(BinderThread::new(TEST_PID_BASE + 16, TEST_PID_BASE));
+        thread.st(world).looper |= LOOPER_ENTERED;
+        pm(world, &sender).im(world).threads.push(thread.clone());
+        world.procs.push(sender.clone());
+        world.procs.extend(others.iter().cloned());
+        Fix {
+            sender,
+            thread,
+            others,
+        }
+    }
+
+    impl Fix {
+        pub(crate) fn sender(&self) -> &Arc<BinderProc> {
+            &self.sender
+        }
+
+        /// The processes other than the sender, by index 0..3.
+        pub(crate) fn other(&self, i: usize) -> &Arc<BinderProc> {
+            &self.others[i]
+        }
+
+        /// The object fixup of a transaction: one binder object at `ptr`,
+        /// sent by the fixture's thread on behalf of `from`, to `to`.
+        /// Returns the handle `to` received.
+        pub(crate) fn translate(&self, from: &Arc<BinderProc>, ptr: u64, to: &Arc<BinderProc>, strong: bool) -> u32 {
+            let mut obj = FlatBinderObject {
+                hdr_type: if strong { BINDER_TYPE_BINDER } else { BINDER_TYPE_WEAK_BINDER },
+                flags: 0,
+                handle: ptr as u32,
+                _handle_pad: (ptr >> 32) as u32,
+                cookie: ptr + 1,
+            };
+            assert!(translate_object(from, &self.thread, &mut obj, to));
+            obj.handle
+        }
+
+        /// The handle fixup of a transaction: `handle`, which `from`
+        /// holds, passed on to `to`.
+        pub(crate) fn pass_handle(&self, from: &Arc<BinderProc>, handle: u32, to: &Arc<BinderProc>, strong: bool) -> u32 {
+            let mut obj = FlatBinderObject {
+                hdr_type: if strong { BINDER_TYPE_HANDLE } else { BINDER_TYPE_WEAK_HANDLE },
+                flags: 0,
+                handle,
+                _handle_pad: 0,
+                cookie: 0,
+            };
+            assert!(translate_object(from, &self.thread, &mut obj, to));
+            obj.handle
+        }
+
+        /// What binder_transaction queues on the sending thread after the
+        /// object fixups (BC_REPLY, BC_TRANSACTION): the completion,
+        /// marked so that the thread's read returns it.
+        pub(crate) fn complete(&self) {
+            let mut w = world_lock();
+            let th = self.thread.st(w.as_mut().unwrap());
+            th.todo.push_back(Work::TransactionComplete);
+            th.process_todo = true;
+        }
+
+        /// The sending thread's own list, front first.
+        pub(crate) fn thread_todo(&self) -> Vec<Queued> {
+            let w = world_lock();
+            snapshot(&self.thread.st(w.as_ref().unwrap()).todo)
+        }
+
+        /// binder_has_work_ilocked for the sending thread.
+        pub(crate) fn thread_has_work(&self) -> bool {
+            let w = world_lock();
+            thread_has_work(w.as_ref().unwrap(), &self.sender, &self.thread)
+        }
+
+        /// (has_strong_ref, has_weak_ref, internal_strong_refs) of the
+        /// sender's node at `ptr`, the state the read side derives the
+        /// commands from.
+        pub(crate) fn node_state(&self, ptr: u64) -> (bool, bool, i32) {
+            let w = world_lock();
+            let world = w.as_ref().unwrap();
+            let node = pm(world, &self.sender)
+                .im(world)
+                .nodes
+                .iter()
+                .find(|n| n.ptr == ptr)
+                .cloned();
+            let Some(node) = node else { return (false, false, -1) };
+            let ns = node.st(world);
+            (ns.has_strong_ref, ns.has_weak_ref, ns.internal_strong_refs)
+        }
+
+        /// What the read side records when it derives the commands from
+        /// the node work (BINDER_WORK_NODE): the kinds present are
+        /// reported from now on.
+        pub(crate) fn mark_reported(&self, ptr: u64, strong: bool, weak: bool) {
+            let mut w = world_lock();
+            let world = w.as_mut().unwrap();
+            if let Some(node) = pm(world, &self.sender)
+                .im(world)
+                .nodes
+                .iter()
+                .find(|n| n.ptr == ptr)
+                .cloned() {
+                let ns = node.st(world);
+                ns.has_strong_ref = strong;
+                ns.has_weak_ref = weak;
+            }
+        }
+
+        /// Empty the sending thread's list, as its read does.
+        pub(crate) fn drain_thread(&self) {
+            let mut w = world_lock();
+            let th = self.thread.st(w.as_mut().unwrap());
+            th.todo.clear();
+            th.process_todo = false;
+        }
+    }
+
+    /// A process's list, front first.
+    pub(crate) fn proc_todo(p: &Arc<BinderProc>) -> Vec<Queued> {
+        let w = world_lock();
+        let world = w.as_ref().unwrap();
+        snapshot(&pm(world, p).im(world).todo)
+    }
+
+    /// Empty a process's list, as its read does.
+    pub(crate) fn drain_proc_todo(p: &Arc<BinderProc>) {
+        let mut w = world_lock();
+        let world = w.as_mut().unwrap();
+        pm(world, p).im(world).todo.clear();
+    }
+
+    /// (strong, weak) counts of `p`'s reference to the sender's node at
+    /// `ptr`, or (0, 0) when `p` holds no reference to it.
+    pub(crate) fn ref_counts(p: &Arc<BinderProc>, ptr: u64) -> (u32, u32) {
+        let w = world_lock();
+        let world = w.as_ref().unwrap();
+        pm(world, p)
+            .im(world)
+            .refs
+            .iter()
+            .find(|r| r.node.ptr == ptr)
+            .map(|r| (r.strong as u32, r.weak as u32))
+            .unwrap_or((0, 0))
+    }
+}

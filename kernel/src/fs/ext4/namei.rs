@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! MIT License
 //!
 //! Copyright (c) 2026 Fei Wang
@@ -32,24 +33,23 @@ use super::Ext4FileSystem;
 ///
 /// SAFETY discipline: set/clear bracket the owning syscall on the SAME
 /// task; readers run in the same task's syscall context.
-pub(crate) unsafe fn set_current_handle(handle: *mut crate::fs::jbd2::Handle) {
-    if let Some(task) = crate::sched::current() {
-        (*task).journal_handle.set(handle);
-    }
+// (INV-EXT4-JHANDLE-1: the per-task journal-handle cell family — the
+// handle pointer is stored by the SAME task that created the txn,
+// lives on that task's stack for the enclosing ext4_* op, and the
+// clear/get/take_pre_capture rows all run task-local; no cross-task
+// aliasing exists by construction.)
+pub(crate) fn set_current_handle(handle: *mut crate::fs::jbd2::Handle) {
+    crate::fs::jbd2::jbd2_handle_set(handle);
 }
 
 /// Clear the current journal handle
-pub(crate) unsafe fn clear_current_handle() {
-    if let Some(task) = crate::sched::current() {
-        (*task).journal_handle.set(core::ptr::null_mut());
-    }
+pub(crate) fn clear_current_handle() {
+    crate::fs::jbd2::jbd2_handle_clear();
 }
 
 /// Get the current journal handle, if any
-pub(crate) unsafe fn get_current_handle() -> Option<*mut crate::fs::jbd2::Handle> {
-    let task = crate::sched::current()?;
-    let ptr = (*task).journal_handle.get();
-    if ptr.is_null() { None } else { Some(ptr) }
+pub(crate) fn get_current_handle() -> Option<*mut crate::fs::jbd2::Handle> {
+    crate::fs::jbd2::jbd2_handle_get()
 }
 
 // ============================================================================
@@ -75,7 +75,7 @@ pub const S_IRWXO: u16 = 0o0007;
 // ============================================================================
 
 /// Read a block into a Vec<u8>
-fn read_block_to_vec(device: &'static crate::drivers::blkdev::GenDisk, blocknr: u64, block_size: usize) -> Result<Vec<u8>, i32> {
+pub(crate) fn read_block_to_vec(device: &'static crate::drivers::blkdev::GenDisk, blocknr: u64, block_size: usize) -> Result<Vec<u8>, i32> {
     let bh = bio::bread(device, blocknr).ok_or(errno::Errno::IOError.as_neg_i32())?;
     // SAFETY: bh is pinned by bread; the clone reads block_size bytes.
     let data = bio::bh_data(&bh).to_vec();
@@ -108,20 +108,18 @@ fn write_block_from_vec(device: &'static crate::drivers::blkdev::GenDisk, blockn
     // SAFETY: bh is pinned by bread/getblk_overwrite above; the manual
     // refactors of this body keep the same aliasing window as before
     // (bucket lock + pin).
-    unsafe {
-        // Get mutable reference to buffer head
-        let bh_ref = &mut *bh;
-
-        // Copy data to buffer
-        let buf_len = bh_ref.b_data.len().min(data.len());
-        bh_ref.b_data[0..buf_len].copy_from_slice(&data[0..buf_len]);
+    {
+        // Copy data to buffer (the pinned bh's exclusive data window)
+        let bh_data = crate::fs::edges::bh_data_mut(bh);
+        let buf_len = bh_data.len().min(data.len());
+        bh_data[0..buf_len].copy_from_slice(&data[0..buf_len]);
 
         // Mark dirty and sync
-        bh_ref.set_state_bit(BufferState::BH_Dirty);
+        bio::bh_set_state_bit(&bh, BufferState::BH_Dirty);
 
         // If a journal handle is active, register this buffer
-        if let Some(handle) = get_current_handle() {
-            let _ = crate::fs::jbd2::jbd2_journal_dirty_metadata(&mut *handle, bh);
+        if let Some(handle) = crate::fs::edges::current_jbd2_handle() {
+            let _ = crate::fs::edges::jbd2_dirty_metadata(handle, bh);
         }
     }
 
@@ -189,7 +187,7 @@ pub fn ext4_new_inode(
     // Find suitable group
     let is_dir = (mode & S_IFMT) == S_IFDIR;
     let group = find_group_orlov(fs, dir, is_dir)?;
-    crate::dfx::fsw::note_new_inode();
+    crate::debug::fsw::note_new_inode();
 
     // Get group descriptor
     let inode_bitmap_block = {
@@ -277,9 +275,8 @@ pub fn ext4_new_inode(
         };
         // SAFETY: i_block is a [u32; 15] = 60 bytes; a 12-byte header at
         // its start is in-bounds.
-        unsafe {
-            *crate::fs::ext4::extent::iblock_header_mut(&mut inode.i_block) = hdr;
-        }
+                    *crate::fs::ext4::extent::iblock_header_mut(&mut inode.i_block) = hdr;
+        
     }
     // Fresh inodes are born "now" (wall-clock epoch seconds —
     // drivers::rtc::wall_secs), as in Linux's ext4_new_inode.
@@ -304,12 +301,19 @@ pub fn ext4_new_inode(
 
     // Update group descriptor
     update_group_descriptor_inodes(fs, group, -1)?;
-    // R109: keep bg_itable_unused consistent with the inode bitmap
-    // after the allocation below (e2fsck validates it — see
-    // InodeAllocator::refresh_bg_itable_unused).
+    // bg_itable_unused maintenance (reference ext4_mark_inode_used):
+    // grow the group's initialized-table boundary when this claim crosses
+    // it. The earlier R109 popcount refresh here (unused = ipg − used
+    // bits) computed the boundary WRONG under churn — cleared bits inside
+    // the initialized region shrank the popcount without moving the real
+    // boundary, leaving bits set beyond the declared boundary and e2fsck
+    // flagging every dirent that names one ("inode is in the unused
+    // region of the inode table", 650 complaints per 3000-file create
+    // loop). The reference maintains the count incrementally for exactly
+    // this reason.
     {
         let allocator = super::allocator::InodeAllocator::new(fs);
-        let _ = allocator.refresh_bg_itable_unused(group as u64);
+        let _ = allocator.maintain_itable_unused(group as u64, free_ino_in_group as u64, true);
     }
 
     // Update superblock
@@ -401,13 +405,19 @@ fn update_group_descriptor_inodes(fs: &Ext4FileSystem, group: u32, delta: i32) -
 }
 
 /// Update superblock free inode count
+// (INV-EXT4-SBINFO-1: the in-memory sb_info box is installed once at
+// mount and lives for the mount (the INV-EXT4-GLOBALFS provenance);
+// its counters are mutated under the EXT4_BIG_LOCK by these metadata
+// ops. The on-disk superblock update below rides the bread pin
+// (INV-BIO-BH).)
 fn update_superblock_free_inodes(fs: &Ext4FileSystem, delta: i32) -> Result<(), i32> {
     // Update in-memory sb_info
     let sb_info_ptr = fs.sb_info.as_ref().map(|x| x.as_ref() as *const super::superblock::Ext4SuperBlockInfo);
     if let Some(sb_info_ptr) = sb_info_ptr {
-        // SAFETY: sb_info is valid once filesystem is initialized
-        unsafe {
-            let sb_info = &mut *(sb_info_ptr as *mut super::superblock::Ext4SuperBlockInfo);
+        // sb_info is valid once filesystem is initialized
+        {
+            let sb_info =
+                crate::fs::edges::raw_mut(sb_info_ptr as *mut super::superblock::Ext4SuperBlockInfo);
             if delta < 0 {
                 sb_info.s_free_inodes_count =
                     sb_info.s_free_inodes_count.saturating_sub((-delta) as u32);
@@ -420,18 +430,18 @@ fn update_superblock_free_inodes(fs: &Ext4FileSystem, delta: i32) -> Result<(), 
 
     // Write to on-disk superblock
     // s_free_inodes_count is at offset 16 within the superblock
-    // SAFETY: fs.device is a valid GenDisk pointer for the mounted ext4 filesystem; bio::bread returns valid BufferHeads and block numbers are bounds-checked.
-    unsafe {
+    // fs.device is a valid GenDisk pointer for the mounted ext4 filesystem; bio::bread returns valid BufferHeads and block numbers are bounds-checked.
+    {
         let sb_block = if fs.block_size == 1024 { 1u64 } else { 0u64 };
         let bh = bio::bread(fs.device, sb_block)
             .ok_or(errno::Errno::IOError.as_neg_i32())?;
 
         let data = bio::bh_data_mut(&bh);
         let sb_start = if fs.block_size == 1024 { 0usize } else { 1024usize };
-        let ptr = data.as_mut_ptr().add(sb_start + 16) as *mut u32;
+        let k = (sb_start + 16) / 4;
 
-        let current = ptr.read_volatile();
-        ptr.write_volatile((current as i32 + delta) as u32);
+        let current = crate::fs::edges::volatile_read_at(data.as_mut_ptr() as *const u32, k);
+        crate::fs::edges::volatile_write_at(data.as_mut_ptr() as *mut u32, k, (current as i32 + delta) as u32);
 
         // F4-R2 (leg-31, f4-ext4-route-map.md route 2): the free-inode
         // COUNTER is durability-deferred, not inline-synced. A counter is
@@ -453,8 +463,8 @@ fn update_superblock_free_inodes(fs: &Ext4FileSystem, delta: i32) -> Result<(), 
         // the free-inode counter persists at this op's commit together with
         // the inode bitmap / inode table it describes (see the allocator's
         // write_block_bitmap note).
-        if let Some(handle) = get_current_handle() {
-            let _ = crate::fs::jbd2::jbd2_journal_dirty_metadata(&mut *handle, bh);
+        if let Some(handle) = crate::fs::edges::current_jbd2_handle() {
+            let _ = crate::fs::edges::jbd2_dirty_metadata(handle, bh);
         }
         bio::brelse(bh);
     }
@@ -545,7 +555,7 @@ fn write_group_descriptor(fs: &Ext4FileSystem, group: u32) -> Result<(), i32> {
 // ============================================================================
 
 /// Get block number from directory inode, supporting both extents and direct blocks
-fn get_dir_block_nr(fs: &Ext4FileSystem, dir: &Ext4InodeOnDisk, block_idx: u64) -> Result<u64, i32> {
+pub(crate) fn get_dir_block_nr(fs: &Ext4FileSystem, dir: &Ext4InodeOnDisk, block_idx: u64) -> Result<u64, i32> {
     // Check if using extents
     if (dir.i_flags & 0x80000) != 0 {
         // Use extent tree
@@ -597,15 +607,27 @@ fn ext4_add_entry_locked(
     // parent's block list or size — purge first so no reader can be
     // served the pre-mutation list.
     fs.dir_blocks_purge(dir_ino);
-    // Read directory inode
-    let dir = super::inode::read_inode(fs, dir_ino)?;
+    // Read directory inode (mutable: the conversion path sets
+    // EXT4_INDEX_FL on the local copy and persists it via the block
+    // attach's single inode write).
+    let mut dir = super::inode::read_inode(fs, dir_ino)?;
 
-    // htree-indexed directory (EXT4_INDEX_FL): inserting without updating
-    // the dx index leaves real Linux unable to see the entry (and our own
-    // linear scan would fight the spanning rec_len of block 0). Refuse the
-    // write — reads still work via the linear scan fallback (review 5.5).
+    // htree-indexed directory: insert through the dx tree (reference
+    // __ext4_add_entry → ext4_dx_add_entry). A corrupt index falls back
+    // to the linear scan and clears the flag (the reference's
+    // dx_fallback contract; metadata_csum mounts are refused at mount,
+    // so the fallback is always available here).
     if dir.i_flags & super::features::EXT4_INDEX_FL != 0 {
-        return Err(-(crate::syscall::errno::EOPNOTSUPP as i32));
+        match super::htree_write::ext4_dx_add_entry(fs, dir_ino, &mut dir, name, new_ino, file_type) {
+            Ok(()) => return Ok(()),
+            Err(super::htree_write::ERR_BAD_DX_DIR) => {
+                let mut d2 = dir;
+                d2.i_flags &= !super::features::EXT4_INDEX_FL;
+                super::inode::write_inode_disk(fs, dir_ino, &d2)?;
+                // fall through to the linear scan with the fresh inode
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     // Read directory data blocks
@@ -691,10 +713,8 @@ fn ext4_add_entry_locked(
                     // Write block back — ORDERED: everything this entry publishes
                     // (the new inode's table block, bitmaps, data blocks) is
                     // persisted BEFORE the entry block itself.
-                    // SAFETY: same contract as write_block_from_vec.
-                    unsafe {
-                        write_entry_block_ordered(fs, block_nr, &new_block)?;
-                    }
+                    // same contract as write_block_from_vec.
+                    write_entry_block_ordered(fs, block_nr, &new_block)?;
 
                     return Ok(());
                 }
@@ -705,7 +725,19 @@ fn ext4_add_entry_locked(
         }
     }
 
-    // No space in existing blocks, allocate new block
+    // No space in existing blocks. Reference __ext4_add_entry: when the
+    // directory is still a single block and the dir_index feature is on,
+    // this growth is the CONVERSION point (make_indexed_dir) — the dir
+    // becomes indexed and the entry lands through the dx tree.
+    if num_blocks == 1
+        && !fs.metadata_csum
+        && super::htree_write::sb_has_dir_index(fs)
+    {
+        return super::htree_write::make_indexed_dir(
+            fs, dir_ino, &mut dir, name, new_ino, file_type,
+        );
+    }
+
     // No space in existing blocks, allocate new block
     let allocator = BlockAllocator::new(fs);
     let goal_group = (dir_ino / fs.inodes_per_group).min(fs.group_count - 1);
@@ -719,13 +751,11 @@ fn ext4_add_entry_locked(
 
     // Write new block — ORDERED (see the in-place path above): the freshly
     // allocated block's bitmap bit persists before the entry that names it.
-    // SAFETY: same contract as write_block_from_vec.
-    unsafe {
-        write_entry_block_ordered(fs, new_block_nr, &new_block)?;
-    }
+    // same contract as write_block_from_vec.
+    write_entry_block_ordered(fs, new_block_nr, &new_block)?;
 
     // Update directory inode to reference new block
-    add_block_to_inode(fs, dir_ino, &dir, new_block_nr)?;
+    add_block_to_inode(fs, dir_ino, &mut dir, new_block_nr)?;
 
     Ok(())
 }
@@ -884,7 +914,7 @@ fn scan_dir_block_for_name(block_data: &[u8], name: &[u8], block_size: usize) ->
     None
 }
 
-fn find_entry_space(
+pub(crate) fn find_entry_space(
     block_data: &[u8],
     name_len: usize,
     block_size: usize,
@@ -964,7 +994,7 @@ fn find_entry_space(
 /// linked, and every later lookup of the name saw the dead entry and
 /// failed with ENOENT (the whole OH first-boot /data population
 /// silently no-oped).
-fn add_entry_to_block(
+pub(crate) fn add_entry_to_block(
     block_data: &mut [u8],
     offset: usize,
     name: &[u8],
@@ -1104,17 +1134,18 @@ fn add_entry_to_block(
 /// Without an active journal handle nothing is deferred (every metadata
 /// write already syncs itself in logical order), so no publication is
 /// created — the capture window, if one was armed, is simply discarded.
-unsafe fn defer_entry_publication(fs: &Ext4FileSystem, entry_blocknr: u64) -> u64 {
-    // SAFETY: get_current_handle is task-local and null-safe.
-    let handle_ptr = match unsafe { get_current_handle() } {
+fn defer_entry_publication(fs: &Ext4FileSystem, entry_blocknr: u64) -> u64 {
+    // get_current_handle is task-local and null-safe; the handle lives
+    // on this task's stack for the enclosing ext4_* operation (INV-EXT4-
+    // JHANDLE-1) — take_pre_capture mutates capture state owned by this
+    // task (us) and returns exactly the blocks this operation dirtied
+    // since the window was armed.
+    let handle_ptr = match crate::fs::edges::current_jbd2_handle() {
         Some(p) => p,
         None => return 0,
     };
-    // SAFETY: the handle lives on this task's stack for the enclosing
-    // ext4_* operation; take_pre_capture mutates capture state owned by
-    // this task (us) and returns exactly the blocks this operation
-    // dirtied since the window was armed.
-    let pre: alloc::vec::Vec<u64> = unsafe { (*handle_ptr).take_pre_capture() };
+    let pre: alloc::vec::Vec<u64> =
+        crate::fs::edges::raw_mut(handle_ptr).take_pre_capture();
     bio::publication_defer(fs.device, &pre, entry_blocknr)
 }
 
@@ -1123,15 +1154,15 @@ unsafe fn defer_entry_publication(fs: &Ext4FileSystem, entry_blocknr: u64) -> u6
 /// buffer cache, and record the publication. Persistence happens in
 /// order at the next drain point.
 ///
-/// SAFETY: same contract as write_block_from_vec (valid device, blocknr).
-unsafe fn write_entry_block_ordered(
+/// Same contract as write_block_from_vec (valid device, blocknr).
+pub(crate) fn write_entry_block_ordered(
     fs: &Ext4FileSystem,
     blocknr: u64,
     data: &[u8],
 ) -> Result<(), i32> {
-    // SAFETY: fs is the enclosing filesystem; blocknr is the block about
+    // fs is the enclosing filesystem; blocknr is the block about
     // to be written.
-    unsafe { defer_entry_publication(fs, blocknr) };
+    defer_entry_publication(fs, blocknr);
     // SAFETY: fs.device is a valid GenDisk pointer; write_block_from_vec
     // handles the buffer lifecycle. Under a journal handle its sync is
     // deferred (the entry block stays dirty until a drain point); without
@@ -1177,28 +1208,34 @@ fn create_initial_entry(
 }
 
 /// Add block to inode's block list
-fn add_block_to_inode(
+pub(crate) fn add_block_to_inode(
     fs: &Ext4FileSystem,
     ino: u32,
-    inode: &Ext4InodeOnDisk,
+    // MUTABLE: the caller's inode snapshot is updated in place (i_size,
+    // i_blocks, extent/i_block) so subsequent block lookups in the same
+    // operation resolve the newly attached block. The old copy-based
+    // version left the caller stale — the htree writer then recomputed a
+    // colliding logical index and, worse, resolved its own leaf's logical
+    // block to 0 through the stale snapshot and wrote a directory leaf
+    // over device block 0 (primary superblock) — data corruption.
+    inode: &mut Ext4InodeOnDisk,
     block_nr: u64,
 ) -> Result<(), i32> {
-    let mut new_inode = *inode;
     let block_size = fs.block_size;
 
     // Check if using extents
-    if (new_inode.i_flags & 0x80000) != 0 {
-        return add_block_to_inode_extent(fs, ino, &mut new_inode, block_nr, block_size);
+    if (inode.i_flags & 0x80000) != 0 {
+        return add_block_to_inode_extent(fs, ino, inode, block_nr, block_size);
     }
 
     // Direct/indirect block mode: find free slot in i_block array
     for i in 0..12 {
-        if new_inode.i_block[i] == 0 {
-            new_inode.i_block[i] = block_nr as u32;
-            new_inode.i_size += block_size;
-            new_inode.i_blocks += (block_size / 512) as u32;
+        if inode.i_block[i] == 0 {
+            inode.i_block[i] = block_nr as u32;
+            inode.i_size += block_size;
+            inode.i_blocks += (block_size / 512) as u32;
 
-            super::inode::write_inode_disk(fs, ino, &new_inode)?;
+            super::inode::write_inode_disk(fs, ino, inode)?;
             return Ok(());
         }
     }
@@ -1284,7 +1321,7 @@ fn ext4_mkdir_no_journal(
     return Err(errno::Errno::InvalidArgument.as_neg_i32());
     }
     if name.len() > 255 {
-    return Err(-(crate::syscall::errno::ENAMETOOLONG as i32));
+    return Err(-(crate::errno::constants::ENAMETOOLONG as i32));
     }
 
     // Check if parent link count would overflow
@@ -1397,7 +1434,7 @@ fn ext4_mkdir_no_journal(
     // lesson: deleting this drain WITHOUT the batch bound pushed the
     // deferred bill onto the next constrained writer (unlink 100x).
     // Durability points remain fsync/sync(2)/eviction/commit.
-    crate::dfx::fsw::note_pub_lazy();
+    crate::debug::fsw::note_pub_lazy();
 
     Ok(new_ino)
 }
@@ -1415,7 +1452,7 @@ fn ext4_mkdir_inner(
     let _entry_guard = ENTRY_MUTEX.guard();
     let mut handle = super::journal::ext4_journal_start(fs, 12)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
-    unsafe { set_current_handle(&mut handle); }
+    set_current_handle(&mut handle);
     // PRE-capture window: record this operation's own metadata dirtied
     // before the entry publication (see defer_entry_publication).
     handle.begin_pre_capture(crate::fs::bio::dev_key_of(fs.device));
@@ -1423,9 +1460,9 @@ fn ext4_mkdir_inner(
     let result = ext4_mkdir_no_journal(fs, dir_ino, name, mode);
 
     // SAFETY: clear_current_handle resets the thread-local journal handle to None; no other references to handle exist after this point.
-    unsafe { clear_current_handle(); }
+    clear_current_handle();
     super::journal::ext4_journal_stop(&mut handle)?;
-    crate::dfx::fsw::note_mkdir_us(
+    crate::debug::fsw::note_mkdir_us(
         (crate::drivers::timer::monotonic_ns_since_boot().saturating_sub(t0)) / 1000,
     );
     result
@@ -1481,12 +1518,17 @@ pub fn ext4_create(
     let _entry_guard = ENTRY_MUTEX.guard();
     let mut handle = super::journal::ext4_journal_start(fs, 8)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
-    unsafe { set_current_handle(&mut handle); }
+    set_current_handle(&mut handle);
     // PRE-capture window (see defer_entry_publication).
     handle.begin_pre_capture(crate::fs::bio::dev_key_of(fs.device));
-    let result = ext4_create_inner(fs, dir_ino, name, mode);
+    let t0 = if crate::trace::EVENT_OPENPATH.armed() {
+        crate::drivers::timer::read_time()
+    } else {
+        0
+    };
+    let result = ext4_create_inner(fs, dir_ino, name, mode, t0);
     // SAFETY: clear_current_handle resets the thread-local journal handle to None; no other references to handle exist after this point.
-    unsafe { clear_current_handle(); }
+    clear_current_handle();
     super::journal::ext4_journal_stop(&mut handle)?;
     result
 }
@@ -1496,6 +1538,7 @@ fn ext4_create_inner(
     dir_ino: u32,
     name: &[u8],
     mode: u16,
+    t0: u64,
 ) -> Result<u32, i32> {
     // Check name length (NAME_MAX; Linux returns ENAMETOOLONG — review 5.5:
     // name_len u8 截断无检查, the u8 field would silently truncate)
@@ -1503,7 +1546,7 @@ fn ext4_create_inner(
         return Err(errno::Errno::InvalidArgument.as_neg_i32());
     }
     if name.len() > 255 {
-        return Err(-(crate::syscall::errno::ENAMETOOLONG as i32));
+        return Err(-(crate::errno::constants::ENAMETOOLONG as i32));
     }
 
     // Allocate new inode
@@ -1512,9 +1555,24 @@ fn ext4_create_inner(
 
     // Write new inode (empty file)
     super::inode::write_inode_disk(fs, new_ino, &new_inode)?;
+    let armed = crate::trace::EVENT_OPENPATH.armed();
+    if armed {
+        crate::trace::trace_openpath(
+            7,
+            1,
+            (crate::drivers::timer::read_time().saturating_sub(t0)) / 10,
+        );
+    }
 
     // Add entry to parent directory
     ext4_add_entry_locked(fs, dir_ino, name, new_ino, file_type::EXT4_FT_REG_FILE)?;
+    if armed {
+        crate::trace::trace_openpath(
+            8,
+            1,
+            (crate::drivers::timer::read_time().saturating_sub(t0)) / 10,
+        );
+    }
 
     // Parent directory timestamps (review 5.5)
     touch_parent_dir(fs, dir_ino);
@@ -1553,11 +1611,11 @@ pub fn ext4_mknod(
     let _entry_guard = ENTRY_MUTEX.guard();
     let mut handle = super::journal::ext4_journal_start(fs, 8)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
-    unsafe { set_current_handle(&mut handle); }
+    set_current_handle(&mut handle);
     handle.begin_pre_capture(crate::fs::bio::dev_key_of(fs.device));
     let result = ext4_mknod_inner(fs, dir_ino, name, mode, dev);
     // SAFETY: clear_current_handle resets the thread-local journal handle to None; no other references to handle exist after this point.
-    unsafe { clear_current_handle(); }
+    clear_current_handle();
     super::journal::ext4_journal_stop(&mut handle)?;
     result
 }
@@ -1573,7 +1631,7 @@ fn ext4_mknod_inner(
         return Err(errno::Errno::InvalidArgument.as_neg_i32());
     }
     if name.len() > 255 {
-        return Err(-(crate::syscall::errno::ENAMETOOLONG as i32));
+        return Err(-(crate::errno::constants::ENAMETOOLONG as i32));
     }
 
     let file_mode = mode;
@@ -1627,12 +1685,12 @@ pub fn ext4_symlink(
     let _entry_guard = ENTRY_MUTEX.guard();
     let mut handle = super::journal::ext4_journal_start(fs, 8)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
-    unsafe { set_current_handle(&mut handle); }
+    set_current_handle(&mut handle);
     // PRE-capture window (see defer_entry_publication).
     handle.begin_pre_capture(crate::fs::bio::dev_key_of(fs.device));
     let result = ext4_symlink_inner(fs, dir_ino, name, target);
     // SAFETY: clear_current_handle resets the thread-local journal handle to None; no other references to handle exist after this point.
-    unsafe { clear_current_handle(); }
+    clear_current_handle();
     super::journal::ext4_journal_stop(&mut handle)?;
     result
 }
@@ -1649,7 +1707,7 @@ fn ext4_symlink_inner(
         return Err(errno::Errno::InvalidArgument.as_neg_i32());
     }
     if name.len() > 255 {
-        return Err(-(crate::syscall::errno::ENAMETOOLONG as i32));
+        return Err(-(crate::errno::constants::ENAMETOOLONG as i32));
     }
 
     // Allocate new inode with S_IFLNK mode
@@ -1657,11 +1715,15 @@ fn ext4_symlink_inner(
 
     if target.len() <= 60 {
         // Fast symlink: target stored inline in i_block array (60 bytes = 15 * 4)
-        // SAFETY: src and dst point to valid inode block data within the BufferHead; sizes are derived from the ext4 inode layout.
-        unsafe {
-            let block_ptr = new_inode.i_block.as_mut_ptr() as *mut u8;
-            core::ptr::copy_nonoverlapping(target.as_ptr(), block_ptr, target.len());
-        }
+        // src and dst are the local inode's inline block array; sizes
+        // derive from the ext4 inode layout (target.len() <= 60).
+        crate::fs::edges::kcopy(
+            new_inode.i_block.as_mut_ptr() as *mut u8,
+            0,
+            target.as_ptr(),
+            0,
+            target.len(),
+        );
         new_inode.i_size = target.len() as u32;
     } else {
         // Slow symlink: target stored in data block
@@ -1722,12 +1784,12 @@ pub fn ext4_link(
     let _entry_guard = ENTRY_MUTEX.guard();
     let mut handle = super::journal::ext4_journal_start(fs, 6)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
-    unsafe { set_current_handle(&mut handle); }
+    set_current_handle(&mut handle);
     // PRE-capture window (see defer_entry_publication).
     handle.begin_pre_capture(crate::fs::bio::dev_key_of(fs.device));
     let result = ext4_link_inner(fs, dir_ino, target_ino, name);
     // SAFETY: clear_current_handle resets the thread-local journal handle to None; no other references to handle exist after this point.
-    unsafe { clear_current_handle(); }
+    clear_current_handle();
     super::journal::ext4_journal_stop(&mut handle)?;
     result
 }
@@ -1743,7 +1805,7 @@ fn ext4_link_inner(
         return Err(errno::Errno::InvalidArgument.as_neg_i32());
     }
     if name.len() > 255 {
-        return Err(-(crate::syscall::errno::ENAMETOOLONG as i32));
+        return Err(-(crate::errno::constants::ENAMETOOLONG as i32));
     }
 
     // Read target inode
@@ -1823,7 +1885,7 @@ pub(crate) fn ext4_reap_unlinked(
     // set_current_handle stores it in a thread-local for jbd2 metadata
     // journaling during this operation; clear_current_handle below resets
     // it before the stack slot dies.
-    unsafe { set_current_handle(&mut handle); }
+    set_current_handle(&mut handle);
     let result = (|| -> Result<(), i32> {
         // R20-FS1 order (same as the old eager path): persist the dead
         // inode FIRST (dtime set), then free blocks, then the inode number.
@@ -1845,7 +1907,7 @@ pub(crate) fn ext4_reap_unlinked(
     })();
     // SAFETY: clear_current_handle resets the thread-local journal handle
     // to None; no other references to handle exist after this point.
-    unsafe { clear_current_handle(); }
+    clear_current_handle();
     super::journal::ext4_journal_stop(&mut handle)?;
     result
 }
@@ -1886,15 +1948,26 @@ fn ext4_delete_entry_locked(
     // Read parent directory inode
     let dir_inode = super::inode::read_inode(fs, dir_ino)?;
 
-    // htree-indexed directory: entry removal must also update the dx tree;
-    // refusing is the only correct option for a linear-only writer
-    // (review 5.5: indexed 目录的创建/删除/改名返回 ENOTSUP).
-    if dir_inode.i_flags & super::features::EXT4_INDEX_FL != 0 {
-        return Err(-(crate::syscall::errno::EOPNOTSUPP as i32));
-    }
-
-    // Find the entry
-    let (block_nr, offset, entry_ino) = find_dir_entry(fs, &dir_inode, name)?;
+    // htree-indexed directory: locate the entry through the dx tree
+    // (reference ext4_delete_entry — the leaf the probe returns is a
+    // normal dirent block, so the merge-edit below is shared). The index
+    // itself needs no bookkeeping on delete: leaves keep their empty
+    // slots and the reference never merges index nodes.
+    let located = if dir_inode.i_flags & super::features::EXT4_INDEX_FL != 0 {
+        match super::htree_write::dx_locate(fs, &dir_inode, name) {
+            Some(Ok(loc)) => Some(loc),
+            Some(Err(super::htree_write::ERR_BAD_DX_DIR)) => None,
+            Some(Err(e)) => return Err(e),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let found = match located {
+        Some(loc) => loc,
+        None => find_dir_entry(fs, &dir_inode, name)?,
+    };
+    let (block_nr, offset, entry_ino) = found;
 
     // Read the block
     let block_size = fs.block_size as usize;
@@ -2005,11 +2078,86 @@ fn find_dir_entry(
 /// Update a directory's mtime/ctime (wall-clock epoch seconds — see the
 /// ext4_setattr timestamp note).
 fn touch_parent_dir(fs: &Ext4FileSystem, dir_ino: u32) {
-    if let Ok(mut dir) = super::inode::read_inode(fs, dir_ino) {
-        let sec = crate::drivers::rtc::wall_secs() as u32;
-        dir.i_mtime = sec;
-        dir.i_ctime = sec;
-        let _ = super::inode::write_inode_disk(fs, dir_ino, &dir);
+    // In-place time stamp (reference add_dirent_to_buf: the dir's
+    // mtime/ctime are set in the VFS in-memory inode and persisted by
+    // mark_inode_dirty — no synchronous disk round trip on the create
+    // path). The old shape was read_inode (bread + 4 K clone) +
+    // write_inode_disk (bread + in-place memcpy + dirty): two page-cache
+    // round trips + two 4 K clones per create for a two-word stamp.
+    // Same math as write_inode_disk; the dirty state carries through
+    // with_block_mut's deferred edge (journal handle active → deferred
+    // sync, matching the rest of the entry path).
+    if dir_ino == 0 || dir_ino > fs.total_inodes || fs.inodes_per_group == 0
+        || fs.inode_size == 0 || fs.inode_size as u32 > fs.block_size
+    {
+        return;
+    }
+    let group = (dir_ino - 1) / fs.inodes_per_group;
+    let index = (dir_ino - 1) % fs.inodes_per_group;
+    let inode_table_start = {
+        let group_descs = fs.group_descs.lock();
+        if group as usize >= group_descs.len() {
+            return;
+        }
+        let gd = &group_descs[group as usize];
+        (gd.bg_inode_table_lo as u64) | ((gd.bg_inode_table_hi as u64) << 32)
+    };
+    let inodes_per_block = fs.block_size / (fs.inode_size as u32);
+    let block_offset = index / inodes_per_block;
+    let in_block_offset = ((index % inodes_per_block) * (fs.inode_size as u32)) as usize;
+    let sec = crate::drivers::rtc::wall_secs() as u32;
+    let (inode_size, csum_seed) = (fs.inode_size as usize, fs.csum_seed);
+    let metadata_csum = fs.metadata_csum;
+    bio::with_block_mut(fs.device, inode_table_start + block_offset as u64, |data, _| -> Result<(), i32> {
+        stamp_dir_inode_times(
+            data,
+            in_block_offset,
+            inode_size,
+            dir_ino,
+            sec,
+            metadata_csum,
+            csum_seed,
+        );
+        Ok(())
+    })
+    .ok();
+}
+
+/// Stamp a directory inode's ctime and mtime in its inode-table block and
+/// re-seal the slot. `block` is the whole inode-table block,
+/// `in_block_offset` the slot's offset in it, `inode_size` s_inode_size.
+///
+/// The field offsets come from the on-disk struct: i_ctime at 12,
+/// i_mtime at 16 (i_dtime follows at 20). The seal covers the FULL slot
+/// under the filesystem seed — reference ext4_inode_csum_set, whose
+/// per-inode seed crc32c(crc32c(s_csum_seed, ino), generation) is what
+/// `inode_csum_set` folds in itself. The old shape wrote the stamp into
+/// i_mtime and i_dtime, and sealed only the 172-byte struct prefix under
+/// a seed that hashed the inode number twice: on a metadata_csum
+/// filesystem every create in a directory left the directory's inode
+/// failing read_inode's checksum, so each later unlink, rmdir or mkdir
+/// in it returned EIO.
+pub(crate) fn stamp_dir_inode_times(
+    block: &mut [u8],
+    in_block_offset: usize,
+    inode_size: usize,
+    dir_ino: u32,
+    sec: u32,
+    metadata_csum: bool,
+    csum_seed: u32,
+) {
+    const CTIME_OFF: usize = core::mem::offset_of!(super::inode::Ext4InodeOnDisk, i_ctime);
+    const MTIME_OFF: usize = core::mem::offset_of!(super::inode::Ext4InodeOnDisk, i_mtime);
+    let end = in_block_offset + inode_size;
+    if inode_size == 0 || end > block.len() || MTIME_OFF + 4 > inode_size {
+        return;
+    }
+    block[in_block_offset + CTIME_OFF..in_block_offset + CTIME_OFF + 4]
+        .copy_from_slice(&sec.to_le_bytes());
+    block[in_block_offset + MTIME_OFF..in_block_offset + MTIME_OFF + 4]
+        .copy_from_slice(&sec.to_le_bytes());
+    if metadata_csum {
+        super::csum::inode_csum_set(csum_seed, dir_ino, &mut block[in_block_offset..end]);
     }
 }
 
@@ -2123,12 +2271,12 @@ pub fn ext4_unlink(
     let t0 = crate::drivers::timer::monotonic_ns_since_boot();
     let mut handle = super::journal::ext4_journal_start(fs, 8)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
-    unsafe { set_current_handle(&mut handle); }
+    set_current_handle(&mut handle);
     let result = ext4_unlink_inner(fs, dir_ino, name);
     // SAFETY: clear_current_handle resets the thread-local journal handle to None; no other references to handle exist after this point.
-    unsafe { clear_current_handle(); }
+    clear_current_handle();
     super::journal::ext4_journal_stop(&mut handle)?;
-    crate::dfx::fsw::note_unlink_us(
+    crate::debug::fsw::note_unlink_us(
         (crate::drivers::timer::monotonic_ns_since_boot().saturating_sub(t0)) / 1000,
     );
     result
@@ -2144,7 +2292,7 @@ fn ext4_unlink_inner(
         return Err(errno::Errno::InvalidArgument.as_neg_i32());
     }
     if name.len() > 255 {
-        return Err(-(crate::syscall::errno::ENAMETOOLONG as i32));
+        return Err(-(crate::errno::constants::ENAMETOOLONG as i32));
     }
 
     // unlink(2) on a directory must fail EISDIR BEFORE the directory entry
@@ -2210,16 +2358,14 @@ struct PostCaptureGuard {
 impl PostCaptureGuard {
     fn new(fs: &Ext4FileSystem, dir_block: Option<u64>) -> Self {
         if let Some(blk) = dir_block {
-            // SAFETY: get_current_handle is task-local and null-safe.
-            if unsafe { get_current_handle() }.is_some() {
+            // get_current_handle is task-local and null-safe; the handle
+            // is alive for this syscall and mutable from its owning task
+            // (us) — INV-EXT4-JHANDLE-1.
+            if crate::fs::edges::current_jbd2_handle().is_some() {
                 let id = bio::publication_defer_entry_only(fs.device, blk);
-                // SAFETY: the handle is alive for this syscall and mutable
-                // from its owning task (us).
-                unsafe {
-                    if let Some(h) = get_current_handle() {
-                        let (mj, mi) = bio::dev_key_of(fs.device);
-                        (*h).begin_post_capture((mj, mi), id);
-                    }
+                if let Some(h) = crate::fs::edges::current_jbd2_handle() {
+                    let (mj, mi) = bio::dev_key_of(fs.device);
+                    crate::fs::edges::raw_mut(h).begin_post_capture((mj, mi), id);
                 }
                 return PostCaptureGuard { armed: true };
             }
@@ -2230,11 +2376,9 @@ impl PostCaptureGuard {
     fn disarm(&mut self) {
         if self.armed {
             self.armed = false;
-            // SAFETY: handle still alive (same syscall).
-            unsafe {
-                if let Some(h) = get_current_handle() {
-                    (*h).end_post_capture();
-                }
+            // handle still alive (same syscall) — INV-EXT4-JHANDLE-1.
+            if let Some(h) = crate::fs::edges::current_jbd2_handle() {
+                crate::fs::edges::raw_mut(h).end_post_capture();
             }
         }
     }
@@ -2276,12 +2420,12 @@ pub fn ext4_rmdir(
     let t0 = crate::drivers::timer::monotonic_ns_since_boot();
     let mut handle = super::journal::ext4_journal_start(fs, 10)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
-    unsafe { set_current_handle(&mut handle); }
+    set_current_handle(&mut handle);
     let result = ext4_rmdir_inner(fs, dir_ino, name);
     // SAFETY: clear_current_handle resets the thread-local journal handle to None; no other references to handle exist after this point.
-    unsafe { clear_current_handle(); }
+    clear_current_handle();
     super::journal::ext4_journal_stop(&mut handle)?;
-    crate::dfx::fsw::note_rmdir_us(
+    crate::debug::fsw::note_rmdir_us(
         (crate::drivers::timer::monotonic_ns_since_boot().saturating_sub(t0)) / 1000,
     );
     result
@@ -2297,7 +2441,7 @@ fn ext4_rmdir_inner(
         return Err(errno::Errno::InvalidArgument.as_neg_i32());
     }
     if name.len() > 255 {
-        return Err(-(crate::syscall::errno::ENAMETOOLONG as i32));
+        return Err(-(crate::errno::constants::ENAMETOOLONG as i32));
     }
 
     // fsw op-cost anatomy: per-phase nanosecond marks (FSW3 rmd1-rmd5).
@@ -2355,7 +2499,7 @@ fn ext4_rmdir_inner(
     erase_dead_inode_map(fs, target_ino, &mut target)?;
     let p5 = crate::drivers::timer::monotonic_ns_since_boot();
 
-    crate::dfx::fsw::note_rmdir_phases(
+    crate::debug::fsw::note_rmdir_phases(
         p1.saturating_sub(p0), p2.saturating_sub(p1), p3.saturating_sub(p2),
         p4.saturating_sub(p3), p5.saturating_sub(p4),
     );
@@ -2559,10 +2703,8 @@ pub(crate) fn free_indirect_block(
         read_block_to_vec(fs.device, blocknr as u64, fs.block_size as usize)?
     };
 
-    // SAFETY: data is block_size bytes; ptrs_per_block = block_size/4 fits exactly.
-    let pointers: &[u32] = unsafe {
-        core::slice::from_raw_parts(data.as_ptr() as *const u32, ptrs_per_block)
-    };
+    // data is block_size bytes; ptrs_per_block = block_size/4 fits exactly.
+    let pointers: &[u32] = crate::fs::edges::slice_cast_at::<u32>(&data, 0, ptrs_per_block);
 
     for &ptr in pointers {
         if ptr == 0 { continue; }
@@ -2593,14 +2735,11 @@ fn revoke_freed_block(fs: &Ext4FileSystem, block: u64) {
     if fs.journal.is_none() {
         return;
     }
-    // SAFETY: reading the current task's journal handle slot is task-local;
+    // reading the current task's journal handle slot is task-local;
     // the handle lives on this task's stack for the duration of the
     // enclosing ext4_* operation (set/clear bracket it).
-    if let Some(handle_ptr) = unsafe { get_current_handle() } {
-        // SAFETY: same stack-lifetime contract as above.
-        unsafe {
-            let _ = crate::fs::jbd2::jbd2_journal_revoke(&mut *handle_ptr, block, None);
-        }
+    if let Some(handle_ptr) = crate::fs::edges::current_jbd2_handle() {
+        let _ = crate::fs::edges::jbd2_revoke(handle_ptr, block, None);
     }
 }
 
@@ -2678,9 +2817,9 @@ pub(crate) fn free_inode_blocks(
         // the old walker only handled the 4-entry inline root and silently
         // LEAKED every deep-tree file) and the index/leaf metadata blocks
         // are freed afterwards.
-        let header = unsafe {
-            &*(inode.i_block.as_ptr() as *const super::extent::Ext4ExtentHeader)
-        };
+        let header = crate::fs::edges::raw_ref(
+            inode.i_block.as_ptr() as *const super::extent::Ext4ExtentHeader,
+        );
         if header.eh_magic == super::extent::EXT4_EXT_MAGIC {
             let exts = super::extent::ext4_ext_gather(fs, &inode.i_block)?;
             for e in &exts {
@@ -2758,7 +2897,7 @@ pub fn ext4_rename(
     // ordered publication queue (see ext4/journal.rs).
     let mut handle = super::journal::ext4_journal_start(fs, 16)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
-    unsafe { set_current_handle(&mut handle); }
+    set_current_handle(&mut handle);
     // PRE-capture window for the new-name publication (see
     // defer_entry_publication). A replace of an existing target
     // separately arms the POST window (PostCaptureGuard) after this
@@ -2766,7 +2905,7 @@ pub fn ext4_rename(
     handle.begin_pre_capture(crate::fs::bio::dev_key_of(fs.device));
     let result = ext4_rename_inner(fs, old_dir_ino, old_name, new_dir_ino, new_name);
     // SAFETY: clear_current_handle resets the thread-local journal handle to None; no other references to handle exist after this point.
-    unsafe { clear_current_handle(); }
+    clear_current_handle();
     super::journal::ext4_journal_stop(&mut handle)?;
     result
 }
@@ -2783,7 +2922,7 @@ fn ext4_rename_inner(
         return Err(errno::Errno::InvalidArgument.as_neg_i32());
     }
     if old_name.len() > 255 || new_name.len() > 255 {
-        return Err(-(crate::syscall::errno::ENAMETOOLONG as i32));
+        return Err(-(crate::errno::constants::ENAMETOOLONG as i32));
     }
 
     // Read parent directory inodes

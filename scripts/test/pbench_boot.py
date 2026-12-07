@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# MIT License
+# Copyright (c) 2026 Fei Wang
+
 """pbench_boot.py — quiet-boot the Rux x86_64 kernel with the P1-P7
 microbench probe (test/pbench.c, perf-report.md section 8.2) as init and
 collect the PBENCH result lines.
@@ -14,7 +17,7 @@ printed as it appears; success = `PBENCH DONE rc=0`.
   rc 2  build/image failure
 
 Usage: ./pbench_boot.py [--timeout 1200] [--bzimage PATH] [--tag NAME]
-       [--accel tcg,thread=multi] [--smp 2] [--mem 1G]
+       [--accel kvm] [--smp 8] [--mem 1G]
 The defaults match the pa-series machine class (q35, -cpu max,
 SMP2/1G per repo discipline; P2 needs SMP>=2).
 """
@@ -97,7 +100,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=1200)
     ap.add_argument("--bzimage", default=DEFAULT_BZIMAGE)
     ap.add_argument("--tag", default="pb1")
-    ap.add_argument("--accel", default="tcg,thread=multi")
+    ap.add_argument("--accel", default="kvm")
     ap.add_argument("--smp", type=int, default=2)
     ap.add_argument("--mem", default="2G")  # 1G panics: kernel-heap alloc
     # error (4MB layout, main.rs OOM path) during early boot
