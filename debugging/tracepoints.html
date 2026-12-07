@@ -98,17 +98,18 @@
       <li><b>两级门控</b>:事件记录需事件自身 enable 与全局 tracing_on 同时开启;tracing_on 检查位于 record 内部、实参打包之后。</li>
     </ul>
 
-    <h2 id="inventory"><span class="anchor">§2</span>事件清单(69 事件 / 17 组)</h2>
+    <h2 id="inventory"><span class="anchor">§2</span>事件清单(100 事件 / 17 组)</h2>
     <div class="tbl-wrap"><table>
       <thead><tr><th>组</th><th>数</th><th>事件</th></tr></thead>
       <tbody>
-        <tr><td class="mono">rux</td><td class="num">20</td><td>rux 自有族(Linux 无对应事件):epoll_ctl_insert/epoll_ctl_remove/epoll_wait_scan/epoll_wait_exit/epoll_delivery、futex_miss、fuxstuck、hilog_census/hilog_kmsg/hilog_top、itimer_arm、memwatch、mmforensics、ohhunt、schedtrace、sigtrace、spinwatch/spinwatch_fd、sysring、taskdump、txnhang</td></tr>
-        <tr><td class="mono">sched</td><td class="num">9</td><td>sched_switch/sched_waking/sched_wakeup/sched_wakeup_new/sched_migrate_task/sched_process_fork/sched_process_exit/sched_process_free/sched_process_wait</td></tr>
+        <tr><td class="mono">rux</td><td class="num">47</td><td>rux 自有族(参考内核无对应事件):epoll_ctl_insert/epoll_ctl_remove/epoll_wait_scan/epoll_wait_exit/epoll_delivery、futex_miss、fuxstuck、txnhang、schedtrace、ohhunt、sigtrace、taskdump、memwatch、parkdump、sleepsnap、wwcensus、bindertrace、syscalltrace、inputtrace、exthunt、sfddbg、dbtrace、datatap、vmap、poolcensus、execcost、tfdcensus、sysforensic、filerd、lostpark、allocwatch、leakhunt、metawatch、monowatch、tmpfsop、openpath、tcptrace、strace1、ripsample、socksnap、writetrace、ledger、pid1spin、steptrace、pctlmon、hardlockup、chbracket</td></tr>
+        <tr><td class="mono">sched</td><td class="num">11</td><td>sched_switch/sched_waking/sched_wakeup/sched_wakeup_new/sched_migrate_task/sched_process_fork/sched_process_exit/sched_process_free/sched_process_wait/sched_enqueue/sched_dequeue</td></tr>
         <tr><td class="mono">ext4</td><td class="num">7</td><td>ext4_sync_file_enter/exit、ext4_ext_map_blocks_enter/exit、ext4_da_write_begin/end、ext4_free_blocks</td></tr>
         <tr><td class="mono">net / binder / input</td><td class="num">5+5+4</td><td>net: udp_deliver/udp_wake/lo_xmit/sock_wait/pkt_drop;binder: binder_transaction/binder_transaction_received/binder_transaction_alloc_buf/binder_transaction_buffer_release/binder_wait_for_work;input: input_event/evdev_read/evdev_open/evdev_wake</td></tr>
         <tr><td class="mono">kmem</td><td class="num">4</td><td>kmalloc/kfree/mm_page_alloc/mm_page_free</td></tr>
         <tr><td class="mono">raw_syscalls / irq / exceptions / block / jbd2</td><td class="num">2+2+2+2+2</td><td>raw_syscalls: sys_enter/sys_exit;irq: irq_handler_entry/exit;exceptions: page_fault_user/kernel;block: block_rq_issue/complete;jbd2: jbd2_start_commit/jbd2_end_commit</td></tr>
-        <tr><td class="mono">vmscan / timer / signal / printk / oom</td><td class="num">各 1</td><td>mm_vmscan_lru_shrink_inactive、itimer_arm(计 rux)、signal_generate、printk:console、oom:mark_victim</td></tr>
+        <tr><td class="mono">timer</td><td class="num">3</td><td>itimer_arm、timer_expire_entry、timer_expire_exit</td></tr>
+        <tr><td class="mono">vmscan / signal / printk / oom</td><td class="num">各 1</td><td>mm_vmscan_lru_shrink_inactive、signal_generate、printk:console、oom:mark_victim</td></tr>
       </tbody>
     </table></div>
     <p class="callout">rux: 族为登记的设计分歧形态:Linux 无 epoll/input 专属事件,属自有事件族 —— 语义上对齐其事件模型(组/名/id/format),内容为本内核特有观测点。</p>

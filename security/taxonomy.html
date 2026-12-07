@@ -100,7 +100,7 @@
         <tr><td>—— 缺陷位于显式 unsafe 块/架构汇编/unsafe 内部</td><td class="num">23</td><td>raw 指针协议、UnsafeCell 分配器元数据、trap 汇编</td></tr>
         <tr><td>—— 缺陷位于 safe 代码</td><td class="num">10</td><td>全部是安全 Rust 当今<b>不类型检查</b>的类别:所有权/引用计数/锁协议/栈深决策,且经受信 unsafe 边界或无守护栈执行</td></tr>
         <tr><td>指针表达式类(索引越界/迭代器失效/野指针运算/格式串)</td><td class="num"><b>0</b></td><td>统治 C 内核 CVE 史的表达式级类别在此为编译错误</td></tr>
-        <tr><td>任何启动之前被代码评审捕获</td><td class="num">6 / 33</td><td>评审作为独立防线有效</td></tr>
+        <tr><td>任何启动之前被代码评审捕获</td><td class="num">6 / 35</td><td>评审作为独立防线有效</td></tr>
       </tbody>
     </table></div>
     <p class="callout"><b>方法论自纠记录</b>:初稿曾主张"safe 代码零缺陷"—— 全史扫描将其证伪(10 例 safe 所有权类),定稿改用居留地口径。结论由数据决定,不由叙事决定。</p>
@@ -123,7 +123,7 @@
       <li>aarch64 boot.S DTB 指针寄存器占用(6e808eea);devfs Arc::as_ptr 无属主克隆("safe 存储 → unsafe 解引用"边界)(69f45692);io_uring SQE 索引未检裸读(5465735f);recvmsg 校验后重取用户 iovec(safe TOCTOU)(32fd359f)。</li>
     </ul>
 
-    <h2 id="boundary"><span class="anchor">§4</span>边界行(单列,不入 33 例)</h2>
+    <h2 id="boundary"><span class="anchor">§4</span>边界行(单列,不入 35 例)</h2>
     <ul>
       <li>mremap 原位扩展越合并邻居(56fc7e8b);R71 文件位置竞态(c17f6ec0);VMA 手术原子性(56b2baeb);ext4 陈旧 extent(2f9763fc);per-task program break(A/B 3/12 启动命中 → 0/12)(c127e4bc1/f6e3b8837)—— 语义级缺陷单独成档,避免与内存破坏类混淆。</li>
     </ul>
@@ -142,13 +142,13 @@
 
     <h2 id="verdict"><span class="anchor">§7</span>结论:这些数字支持什么</h2>
     <ul>
-      <li><b>类别论证成立</b>:表达式级缺陷类(0 例)与 safe 代码的结构性免疫一致;35 例中 23 例驻留于显式 audited unsafe —— 与"unsafe 面即 TCB"的分层模型自洽(0.99% = 双口径合计 3,936/397,552 物理行,<a href="unsafe.html">审计记录页</a>)。</li>
+      <li><b>类别论证成立</b>:表达式级缺陷类(0 例)与 safe 代码的结构性免疫一致;35 例中 24 例驻留于显式 audited unsafe —— 与"unsafe 面即 TCB"的分层模型自洽(1.16% = 双口径合计 4,427/382,470 物理行,<a href="unsafe.html">审计记录页</a>)。</li>
       <li><b>残余类明确</b>:10 例 safe 类全部是所有权/引用计数/锁协议/栈深决策 —— 恰是模型检查与属性测试的靶(loom 锁协议、Kani INV-M 表、proptest 引用计数);硬化登记册将 checked Refcount、栈深分析列为闭合项。</li>
-      <li><b>防线有效</b>:6/33 在任何启动前被评审捕获;panic 面逐实例收编;仪器误判有档案。</li>
-      <li><b>不含糊的表述</b>:33 例/3,358 提交 ≈ 全史 1% 提交携带内存破坏缺陷,且全部带修复与回归证据 —— 这是"足够安全"的实证基线,而非断言。</li>
+      <li><b>防线有效</b>:6/35 在任何启动前被评审捕获;panic 面逐实例收编;仪器误判有档案。</li>
+      <li><b>不含糊的表述</b>:35 例 ≈ 全史 1% 提交携带内存破坏缺陷,且全部带修复与回归证据 —— 这是"足够安全"的实证基线,而非断言。</li>
     </ul>
 
-    <div class="callout">复现与正本:docs/architecture/safety-and-performance.md §2(全表 33 行 + 边界行 + panic 收编清单 + 负结果档案)。相关:<a href="unsafe.html">unsafe 审计记录</a>、<a href="formal.html">形式验证</a>。</div>
+    <div class="callout">复现与正本:docs/architecture/safety-and-performance.md §2(全表 35 行 + 边界行 + panic 收编清单 + 负结果档案)。相关:<a href="unsafe.html">unsafe 审计记录</a>、<a href="formal.html">形式验证</a>。</div>
   </article>
 </div>
 </main>

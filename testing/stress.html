@@ -102,7 +102,7 @@
     <ul>
       <li><b>轮次机制</b>:每轮 1800 s,串口落盘,分类线(决定性 CRITICAL &gt; WARN &gt; WEDGE &gt; clean);<b>停滞规则</b>:串口 ≥300 s 无增长 → 终止、标记 WEDGE、保留日志尾部。</li>
       <li><b>宿主预算纪律</b>:集群规模自适应,下限约束 ≥10 GB 空闲内存(每步 launch/ramp 前 <code>free</code> 检查);QEMU nice +10;共享镜像只 <code>-snapshot</code>/<code>snapshot=on</code> + <code>file.locking=off</code>,可写盘用私有 reflink 拷贝。</li>
-      <li><b>规模常态:2 链 + 9 成员 = 11 台 QEMU</b>,30 分钟中央巡检(sweeper)守护。</li>
+      <li><b>规模常态:同一时刻一台 QEMU</b>,压力类串行轮转;<code>make ci</code> 驱动有限轮次,<code>scripts/test/suite.sh</code> 驱动无人值守长跑。</li>
     </ul>
 
     <h2 id="closed"><span class="anchor">§2</span>已根因闭合的类(已根因闭合的异常类)</h2>

@@ -87,7 +87,7 @@
     <div class="tbl-wrap"><table>
       <thead><tr><th>页</th><th>内容</th></tr></thead>
       <tbody>
-        <tr><td><a href="tracepoints.html">tracepoint 框架</a></td><td>统一 trace-event 体系(D-15):单声明表、69 事件/17 组、tracefs 字节级对齐、两级门控、成本模型、dfx= 别名映射、新增事件流程</td></tr>
+        <tr><td><a href="tracepoints.html">tracepoint 框架</a></td><td>统一 trace-event 体系(D-15):单声明表、100 事件/17 组、tracefs 字节级对齐、两级门控、成本模型、dfx= 别名映射、新增事件流程</td></tr>
         <tr><td><a href="perf.html">性能调试</a></td><td>perf_event_open(系统调用 241)面、syscost 普查 + IF=0 EFLAGS 对探针、pbench P1-P7、性能门禁三层与六守护域、fsw</td></tr>
         <tr><td><a href="locks.html">锁调试</a></td><td>四道防线:类型化锁键(编译期)/自旋看门狗/SPIN·Kani·loom 模型检查/hunt-wedge 自动捕获;lockdep-lite 状态如实</td></tr>
         <tr><td><a href="memory.html">内存取证</a></td><td>ledger 总分类账、mmforensics、memwatch/allocwatch、OOM 取证块、USEGV 家族、scribble、hung_task/softlockup/sysrq、离线取证</td></tr>
@@ -104,7 +104,7 @@
     </ul>
 
     <h2 id="trace"><span class="anchor">§3</span>trace 体系(摘要)</h2>
-    <p><b>新观测一律走统一 tracepoint</b>(观测性政策,2026-11-02)。当前 <b>69 事件 / 17 组</b>;tracefs 文件树与字节格式逐文件对齐 Linux;禁用站点 = 单次 load+test+branch,启用 +13–19 ns/记录,镜像 +0.18%。完整设计与用法见 <a href="tracepoints.html">tracepoint 框架</a>。</p>
+    <p><b>新观测一律走统一 tracepoint</b>(观测性政策,2026-11-02)。当前 <b>100 事件 / 17 组</b>;tracefs 文件树与字节格式逐文件对齐 Linux;禁用站点 = 单次 load+test+branch,启用 +13–19 ns/记录,镜像 +0.18%。完整设计与用法见 <a href="tracepoints.html">tracepoint 框架</a>。</p>
 
     <h2 id="switches"><span class="anchor">§4</span>dfx= 运行时开关(遗留诊断面,冻结于 49 项)</h2>
     <p>启动参数 <code>dfx=开关1,开关2</code>;权威表 = <code>kernel/src/dfx/switches.rs</code> 的 dfx_switch_table!(<b>49 项,冻结不再增长</b> —— 新观测走 tracepoint);debugfs 在 <code>/sys/kernel/debug/dfx/</code> 镜像同一张表;多数令牌已迁移为 rux: 事件的武装别名(映射见 <a href="tracepoints.html#dfx-alias">tracepoint 框架 §4</a>)。高频项:</p>

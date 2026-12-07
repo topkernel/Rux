@@ -102,7 +102,7 @@
     <ul>
       <li><b>Round mechanics</b>: 1,800 s per round, serial to file, a classification line (decisive CRITICAL &gt; WARN &gt; WEDGE &gt; clean); <b>wedge rule</b>: no serial growth for ≥300 s → kill, mark WEDGE, keep the tail.</li>
       <li><b>Host budget discipline</b>: adaptive cluster size, a hard floor of ≥10 GB free host memory (checked via <code>free</code> before every launch/ramp); QEMU launches niced +10; shared images only <code>-snapshot</code>/<code>snapshot=on</code> + <code>file.locking=off</code>; writable images are private reflink copies.</li>
-      <li><b>Standing shape: 2 chains + 9 members = 11 QEMUs</b>, guarded by a 30-minute central sweeper.</li>
+      <li><b>Standing shape: one QEMU at a time</b> — the stress classes rotate serially; <code>make ci</code> drives a finite pass and <code>scripts/test/suite.sh</code> the unattended long run.</li>
     </ul>
 
     <h2 id="closed"><span class="anchor">§2</span>Root-caused classes (cluster wins)</h2>

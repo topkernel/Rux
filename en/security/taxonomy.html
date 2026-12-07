@@ -100,7 +100,7 @@
         <tr><td>— defect inside an explicit unsafe block / arch assembly / unsafe interior</td><td class="num">23</td><td>raw-pointer protocols, UnsafeCell allocator metadata, trap assembly</td></tr>
         <tr><td>— defect in safe code</td><td class="num">10</td><td>every one in a class safe Rust does not type-check today: ownership/refcount/lock-protocol/stack-depth decisions executed through a trusted unsafe boundary or an unguarded stack</td></tr>
         <tr><td>Pointer-expression classes (index overrun / iterator invalidation / wild pointer arithmetic / format strings)</td><td class="num"><b>0</b></td><td>the expression-level classes that dominate C-kernel CVE history are compile errors here</td></tr>
-        <tr><td>Caught by review before any boot</td><td class="num">6 / 33</td><td>review works as an independent defense line</td></tr>
+        <tr><td>Caught by review before any boot</td><td class="num">6 / 35</td><td>review works as an independent defense line</td></tr>
       </tbody>
     </table></div>
     <p class="callout"><b>The methodology's self-correction, on record</b>: a draft claimed "zero defects in safe code" — the full-history sweep falsified it (10 safe ownership-class defects), and the final version uses the residency basis. Conclusions follow data, not narrative.</p>
@@ -123,7 +123,7 @@
       <li>aarch64 boot.S DTB-pointer register clobber (6e808eea); devfs Arc::as_ptr without an owning clone (the "safe storage → unsafe deref" boundary) (69f45692); an unchecked io_uring SQE index in a raw-pointer read (5465735f); recvmsg re-fetching the user iovec after validation (a safe-code TOCTOU) (32fd359f).</li>
     </ul>
 
-    <h2 id="boundary"><span class="anchor">§4</span>Boundary rows (listed separately, not in the 33)</h2>
+    <h2 id="boundary"><span class="anchor">§4</span>Boundary rows (listed separately, not in the 35)</h2>
     <ul>
       <li>mremap in-place expansion over merged-VMA neighbours (56fc7e8b); the R71 file-position race (c17f6ec0); VMA surgery atomicity (56b2baeb); ext4 stale extents (2f9763fc); the per-task program break (A/B 3/12 boots hit → 0/12) (c127e4bc1/f6e3b8837) — semantic-level defects are filed separately to avoid confusing them with the memory-corruption class.</li>
     </ul>
@@ -142,13 +142,13 @@
 
     <h2 id="verdict"><span class="anchor">§7</span>The verdict: what these numbers support</h2>
     <ul>
-      <li><b>The class-elimination argument holds</b>: zero expression-level defects is consistent with safe code's structural immunity; 23 of 35 defects reside in explicitly audited unsafe — self-consistent with the layered model where the unsafe surface IS the TCB (0.99% = dual-series total 3,936 of 397,552 physical lines, the <a href="unsafe.html">ledger</a>).</li>
+      <li><b>The class-elimination argument holds</b>: zero expression-level defects is consistent with safe code's structural immunity; 24 of 35 defects reside in explicitly audited unsafe — self-consistent with the layered model where the unsafe surface IS the TCB (1.16% = dual-series total 4,427 of 382,470 physical lines, the <a href="unsafe.html">ledger</a>).</li>
       <li><b>The residual class is named and addressed</b>: the 10 safe-class defects are all ownership/refcount/lock-protocol/stack-depth decisions — precisely the targets of model checking and property testing (loom lock protocols, Kani INV-M tables, proptest refcounts); the hardening register lists checked Refcount and stack-depth analysis as closure items.</li>
-      <li><b>The defense lines work</b>: 6/33 caught by review before any boot; panic surfaces contained instance by instance; instrument misjudgments archived.</li>
-      <li><b>A statement without hedging</b>: 33 defects over 3,358 commits ≈ 1% of all commits carried a memory-corruption defect, each with a fix and regression evidence — this is the empirical baseline for "safe enough", not an assertion.</li>
+      <li><b>The defense lines work</b>: 6/35 caught by review before any boot; panic surfaces contained instance by instance; instrument misjudgments archived.</li>
+      <li><b>A statement without hedging</b>: 35 defects over the project's history ≈ 1% of all commits carried a memory-corruption defect, each with a fix and regression evidence — this is the empirical baseline for "safe enough", not an assertion.</li>
     </ul>
 
-    <div class="callout">Reproduce and canonical source: docs/architecture/safety-and-performance.md §2 (the full 33-row table + boundary rows + the panic containment list + the negative-result archive). Related: <a href="unsafe.html">the layered unsafe ledger</a>, <a href="formal.html">formal verification</a>.</div>
+    <div class="callout">Reproduce and canonical source: docs/architecture/safety-and-performance.md §2 (the full 35-row table + boundary rows + the panic containment list + the negative-result archive). Related: <a href="unsafe.html">the layered unsafe ledger</a>, <a href="formal.html">formal verification</a>.</div>
   </article>
 </div>
 </main>

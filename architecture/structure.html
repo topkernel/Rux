@@ -81,29 +81,34 @@
 
   <article class="doc-main">
     <h1>代码结构</h1>
-    <div class="sub">仓库布局与内核源码地图 · 口径(main a6d1cdc2a,2026-11-27,git ls-files + wc -l):kernel/ 675 文件 · 427,890 行(Rust 423,024);kernel/src 490 文件 · 381,282 行</div>
+    <div class="sub">仓库布局与内核源码地图 · 口径(main 5469a3927,2026-12-08,git ls-files + wc -l):kernel/ 771 文件 · 449,818 行(Rust 438,070);kernel/src 557 文件 · 412,716 行</div>
 
     <h2 id="kernel"><span class="anchor">§1</span>内核源码地图(kernel/src/)</h2>
     <div class="tbl-wrap">
       <table>
         <thead><tr><th>目录</th><th class="num">行数</th><th class="num">占比</th><th>内容</th></tr></thead>
         <tbody>
-          <tr><td class="mono">fs/</td><td class="num">78,193</td><td class="num">20.5%</td><td>ext4(12 文件)、jbd2、VFS、dcache、page_cache、bio/buffer、procfs/sysfs/debugfs/tracefs/tmpfs、pipe、xattr、inotify、locks、io_uring、elf</td></tr>
-          <tr><td class="mono">arch/</td><td class="num">52,047</td><td class="num">13.7%</td><td>riscv64 / x86_64 / aarch64:boot、trap、mm(page_fault)、cpu、uaccess、intc、SBI/MSR/寄存器</td></tr>
-          <tr><td class="mono">syscall/</td><td class="num">40,310</td><td class="num">10.6%</td><td>系统调用分发表与实现(入口统一校验/翻译用户指针,uaccess_safe 类型化 copy_in/out)</td></tr>
-          <tr><td class="mono">drivers/</td><td class="num">26,540</td><td class="num">7.0%</td><td>virtio(blk/net/gpu/input,queue + PCI 传输层)、blkdev、intc、pci、gpu/drm、input、timer</td></tr>
-          <tr><td class="mono">ipc/</td><td class="num">22,455</td><td class="num">5.9%</td><td>binder(14,405 行,最大单文件)、access_token、SysV sem/msg/shm、POSIX MQ</td></tr>
-          <tr><td class="mono">net/</td><td class="num">20,707</td><td class="num">5.4%</td><td>SkBuff、eth、arp、ipv4/ipv6、icmp、udp、tcp(4,753 行)、unix(4,326 行)、netlink、raw</td></tr>
-          <tr><td class="mono">sync/</td><td class="num">21,404</td><td class="num">5.6%</td><td>自旋锁/休眠锁/futex(含 PI)、CpuLocal(D-7)、类型化锁键(D-11)</td></tr>
-          <tr><td class="mono">mm/</td><td class="num">20,951</td><td class="num">5.5%</td><td>memblock、buddy、slab、small_alloc、page fault、VMA、页缓存协作、kswapd、rmap</td></tr>
-          <tr><td class="mono">dfx/</td><td class="num">19,754</td><td class="num">5.2%</td><td>syscost、kallsyms、debugfs、taskdump、watchdog、memwatch、ledger(诊断层,单独统计 unsafe)</td></tr>
-          <tr><td class="mono">process/</td><td class="num">18,606</td><td class="num">4.9%</td><td>任务结构、fork/exit、信号、wait、pid、cgroup</td></tr>
-          <tr><td class="mono">sched/</td><td class="num">21,915</td><td class="num">5.7%</td><td>GRQ、fair/rt/deadline 调度类、wakewatch、调度事件普查/heal</td></tr>
-          <tr><td class="mono">tests/</td><td class="num">17,775</td><td class="num">4.7%</td><td>guest 内测试文件(make test 宿主)</td></tr>
-          <tr><td class="mono">顶层 .rs(main/lib/config 等 16 文件)</td><td class="num">15,947</td><td class="num">4.2%</td><td>init/panic/console/printk/signal 等</td></tr>
-          <tr><td class="mono">其他(interrupt/timer/io_uring/perf/security/module)</td><td class="num">10,130</td><td class="num">2.7%</td><td>中断子系统、定时器轮、io_uring 雏形、perf 计数、LSM/capability、模块桩</td></tr>
-          <tr><td class="mono">trace/</td><td class="num">4,678</td><td class="num">1.2%</td><td>统一 trace-event 框架:事件侧 + tracefs 文件侧(69 事件/17 组)</td></tr>
-          <tr><td class="mono">verify/(kernel/verify,不在 kernel/src 合计内)</td><td class="num">28,216</td><td class="num">——</td><td>形式验证 crate:157 Kani harness、1104 proptests、4 SPIN 模型、Miri/loom 镜像</td></tr>
+          <tr><td class="mono">fs/</td><td class="num">81,993</td><td class="num">20.1%</td><td>ext4(12 文件:分配器、校验和、目录、extent、htree 读写、日志)、jbd2、VFS、dcache、page_cache、bio/buffer、procfs/sysfs/debugfs/tracefs/tmpfs/hmdfs、pipe、xattr、inotify、locks</td></tr>
+          <tr><td class="mono">arch/</td><td class="num">52,043</td><td class="num">12.8%</td><td>riscv64 / x86_64 / aarch64:boot、trap、mm(page_fault、页表、ASID)、cpu、uaccess、ipi;x86_64 另有 MPK/PAT</td></tr>
+          <tr><td class="mono">syscall/</td><td class="num">40,007</td><td class="num">9.8%</td><td>系统调用分发表与实现(349 个 asm-generic 调用号,x86_64 原生号先翻译;类型化 copy_in/copy_out)</td></tr>
+          <tr><td class="mono">drivers/</td><td class="num">26,110</td><td class="num">6.4%</td><td>virtio(blk/net/gpu/input:队列 + PCI 传输层)、blkdev、中断控制器(apic/plic/gicv3/clint)、gpu/drm、输入(evdev/ps2)、rtc、loop、watchdog、ashmem</td></tr>
+          <tr><td class="mono">tests/</td><td class="num">25,453</td><td class="num">6.2%</td><td>guest 内测试文件(make test 宿主;riscv64 2,601 / x86_64 2,414 用例)</td></tr>
+          <tr><td class="mono">mm/</td><td class="num">22,239</td><td class="num">5.5%</td><td>memblock、buddy、pcp、slab、small_alloc(magazine)、page fault、VMA、页缓存、kswapd/vmscan、rmap、swap、compaction、hugepage、vmap_stack、vdso</td></tr>
+          <tr><td class="mono">sync/</td><td class="num">22,061</td><td class="num">5.4%</td><td>自旋锁/读写锁/休眠锁(握手互斥 + rt_mutex PI)、futex(含 PI)、condvar、seqlock、树形 RCU、percpu、类型化锁键(D-11)</td></tr>
+          <tr><td class="mono">net/</td><td class="num">21,585</td><td class="num">5.3%</td><td>SkBuff、eth、arp、ipv4(icmp、defrag)、ipv6(icmpv6)、route、udp、tcp + tcp_timer、unix、netlink、raw</td></tr>
+          <tr><td class="mono">debug/</td><td class="num">19,251</td><td class="num">4.7%</td><td>可观测与诊断层:syscost、kallsyms、hardlockup/softlockup/hung_task、memwatch、backtrace、pstore、dyndbg、hbpwatch</td></tr>
+          <tr><td class="mono">ipc/</td><td class="num">18,774</td><td class="num">4.6%</td><td>binder(10,704 行,最大单文件)、access_token、SysV sem/msg/shm、POSIX MQ、keys</td></tr>
+          <tr><td class="mono">process/</td><td class="num">18,359</td><td class="num">4.5%</td><td>任务结构、fork/exit、exec、信号、ptrace、coredump、pid、命名空间</td></tr>
+          <tr><td class="mono">sched/</td><td class="num">16,169</td><td class="num">4.0%</td><td>全局运行队列、stop/deadline/rt/fair/idle 调度类、cgroup</td></tr>
+          <tr><td class="mono">顶层 .rs(main/lib/config 等 16 文件)</td><td class="num">15,765</td><td class="num">3.9%</td><td>init/panic/console/printk/signal 等</td></tr>
+          <tr><td class="mono">trace/</td><td class="num">10,731</td><td class="num">2.6%</td><td>统一 trace-event 框架:事件表 + tracefs 文件侧 + 事件过滤器、kprobe、ftrace 函数跟踪</td></tr>
+          <tr><td class="mono">bpf/</td><td class="num">4,010</td><td class="num">1.0%</td><td>eBPF:解释器、验证器、哈希表、kprobe/tracepoint 程序</td></tr>
+          <tr><td class="mono">interrupt/</td><td class="num">3,243</td><td class="num">0.8%</td><td>irq domain、irqdesc、软中断、线程化中断</td></tr>
+          <tr><td class="mono">perf/</td><td class="num">2,940</td><td class="num">0.7%</td><td>perf_event_open 计数与采样</td></tr>
+          <tr><td class="mono">timer/</td><td class="num">1,958</td><td class="num">0.5%</td><td>定时器轮、高精度 oneshot、nohz 自适应 tick</td></tr>
+          <tr><td class="mono">safety/、io_uring/、security/、percpu/、module/</td><td class="num">4,655</td><td class="num">1.1%</td><td>安全辅助类型、io_uring、LSM/capability、per-CPU pin 类型、模块桩</td></tr>
+          <tr><td class="mono">verify/(kernel/verify,不在 kernel/src 合计内)</td><td class="num">30,080</td><td class="num">—</td><td>形式验证 crate:164 Kani proof、1,190 宿主测试(118 个 proptest 套件)、4 SPIN 模型、Miri/loom 镜像</td></tr>
+          <tr><td class="mono">kernel/src 合计</td><td class="num">412,716</td><td class="num">100%</td><td>557 个跟踪文件:Rust 407,346 行,汇编 4,990 行</td></tr>
         </tbody>
       </table>
     </div>
@@ -111,22 +116,22 @@
     <h2 id="layers"><span class="anchor">§2</span>分层与 unsafe 治理</h2>
     <p><code>docs/architecture/kernel-layers.md</code> 定义最长前缀匹配的分层:未匹配的文件默认落最安全桶。</p>
     <ul>
-      <li><b>收拢战役(2026-11-27 收拢,2026-11-28 逐语句收窄 + safe 函数回迁)落地</b>:全库 unsafe 收进 <b>18 个按子系统的审计 <code>unsafe.rs</code> 文件</b>与 tests/,逐语句粒度、块块带 INV 契约;其余 <b>401 个文件</b>文件级 <code>forbid(unsafe_code)</code> 编译期禁止。</li>
-      <li><b>机器门禁</b>:<code>scripts/gate_unsafe_mainline.py</code> 全库 rc=0 —— 审计文件之外零 unsafe,新 unsafe 无处可放(编译错误)。</li>
+      <li><b>unsafe 收拢(当前读数 2026-12-08)</b>:全库 unsafe 收进 <b>21 个按子系统的审计 <code>unsafe.rs</code> 文件</b>、<code>mm/vmap_stack.rs</code>(7 行)与 tests/,逐语句粒度、块块带 INV 契约;其余 <b>426 个文件</b>文件级 <code>forbid(unsafe_code)</code> 编译期禁止。</li>
+      <li><b>机器门禁</b>:<code>scripts/gate_unsafe_mainline.py</code> 全库把关 —— 审计文件之外不得出现 unsafe,新 unsafe 无处可放(编译错误)。</li>
       <li><b>syscall 边界</b>:入口统一校验并翻译用户指针;uaccess_safe.rs 提供类型化 copy_in/copy_out(INV-UACCESS-1)。</li>
-      <li><b>双口径合计占全核 0.99%</b>(3,936/397,552 物理行:块 1,329 个/3,661 行 + fn/impl 165 项/275 行;收拢前 6,396 处)。</li>
+      <li><b>双口径合计占全核 1.16%</b>(4,427/382,470 物理行:块 1,366 个/4,085 行 + fn/impl 176 项/342 行;收拢前 6,396 处)。</li>
     </ul>
 
     <h2 id="repo"><span class="anchor">§3</span>仓库顶层布局</h2>
     <pre><code>Rux/
 ├── kernel/       <span class="c"># 内核源码(上表)</span>
-├── userspace/    <span class="c"># mrsh、toybox、linux-ltp、probes/(tarball+extract.sh)、fio、geekbench、lmbench、stress</span>
-├── test/         <span class="c"># guest 侧 C 探针源码(pbench.c 等)+ 套件目录(ubuntu-gnome、ltpscan、stressng…)</span>
-├── scripts/      <span class="c"># 宿主侧:extract-probes.sh、test/(run.sh、run-x86-ub.sh、oh-boot.sh…)</span>
+├── userspace/    <span class="c"># mrsh、toybox、linux-ltp、kselftest、probes/(tarball+extract.sh)、fio、geekbench、lmbench、stress、tools、ci/(make ci)</span>
+├── test/         <span class="c"># guest 侧 C 探针源码(pbench.c、fsfuzz.c 等,由 tarball 恢复)+ 套件目录(ubuntu-gnome、ltpscan、stressng、kselftest…)</span>
+├── scripts/      <span class="c"># 宿主侧:extract-probes.sh、test/(run.sh、suite.sh、启动与性能探针…)、perf-gate.sh、unsafe 门禁脚本、coverage</span>
 ├── toolchain/    <span class="c"># 自建 musl 交叉工具链(build-musl.sh、riscv64-rux-linux-musl/、x86_64 sysroot tarball)</span>
 ├── build/        <span class="c"># 构建/配置工具(build/Makefile、menuconfig.sh、current-platform.sh)</span>
 ├── work/         <span class="c"># 运行期产物(gnome-x86.img、rootfs、pbench 盘)</span>
-├── docs/         <span class="c"># 文档中心:guides/ architecture/ development/ test/ progress/</span>
+├── docs/         <span class="c"># 文档中心:architecture/ development/ guides/ test/ progress/ archive/</span>
 ├── AGENTS.md     <span class="c"># 绑定性开发工作流(事实贡献指南)</span>
 ├── Kernel.toml   <span class="c"># 内核配置 → kernel/src/config.rs</span>
 └── Makefile      <span class="c"># 顶层入口(转发 build/Makefile)</span></code></pre>

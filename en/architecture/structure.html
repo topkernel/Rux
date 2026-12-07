@@ -81,29 +81,34 @@
 
   <article class="doc-main">
     <h1>Code layout</h1>
-    <div class="sub">Repository layout and the kernel source map — convention (main a6d1cdc2a, 2026-11-27, git ls-files + wc -l): kernel/ 675 files · 427,890 lines (423,024 Rust); kernel/src 490 files · 381,282 lines</div>
+    <div class="sub">Repository layout and the kernel source map — convention (main 5469a3927, 2026-12-08, git ls-files + wc -l): kernel/ 771 files · 449,818 lines (438,070 Rust); kernel/src 557 files · 412,716 lines</div>
 
     <h2 id="kernel"><span class="anchor">§1</span>The kernel source map (kernel/src/)</h2>
     <div class="tbl-wrap">
       <table>
         <thead><tr><th>Directory</th><th class="num">Lines</th><th class="num">Share</th><th>Contents</th></tr></thead>
         <tbody>
-          <tr><td class="mono">fs/</td><td class="num">78,193</td><td class="num">20.5%</td><td>ext4 (12 files), jbd2, VFS, dcache, page_cache, bio/buffer, procfs/sysfs/debugfs/tracefs/tmpfs, pipe, xattr, inotify, locks, io_uring, elf</td></tr>
-          <tr><td class="mono">arch/</td><td class="num">52,047</td><td class="num">13.7%</td><td>riscv64 / x86_64 / aarch64: boot, trap, mm (page_fault), cpu, uaccess, intc, SBI/MSR/registers</td></tr>
-          <tr><td class="mono">syscall/</td><td class="num">40,310</td><td class="num">10.6%</td><td>the dispatch tables and implementations (the entry validates/translates user pointers in one place; uaccess_safe typed copy_in/out)</td></tr>
-          <tr><td class="mono">drivers/</td><td class="num">26,540</td><td class="num">7.0%</td><td>virtio (blk/net/gpu/input; queue + PCI transport), blkdev, intc, pci, gpu/drm, input, timer</td></tr>
-          <tr><td class="mono">ipc/</td><td class="num">22,455</td><td class="num">5.9%</td><td>binder (14,405 lines, the largest single file), access_token, SysV sem/msg/shm, POSIX MQ</td></tr>
-          <tr><td class="mono">net/</td><td class="num">20,707</td><td class="num">5.4%</td><td>SkBuff, eth, arp, ipv4/ipv6, icmp, udp, tcp (4,753 lines), unix (4,326 lines), netlink, raw</td></tr>
-          <tr><td class="mono">sync/</td><td class="num">21,404</td><td class="num">5.6%</td><td>spinlocks/sleep-locks/futex (incl. PI), CpuLocal (D-7), typed lock keys (D-11)</td></tr>
-          <tr><td class="mono">mm/</td><td class="num">20,951</td><td class="num">5.5%</td><td>memblock, buddy, slab, small_alloc, page fault, VMA, page-cache cooperation, kswapd, rmap</td></tr>
-          <tr><td class="mono">dfx/</td><td class="num">19,754</td><td class="num">5.2%</td><td>syscost, kallsyms, debugfs, taskdump, watchdog, memwatch, ledger (the diagnostics layer, unsafe tracked separately)</td></tr>
-          <tr><td class="mono">process/</td><td class="num">18,606</td><td class="num">4.9%</td><td>task structures, fork/exit, signals, wait, pid, cgroup</td></tr>
-          <tr><td class="mono">sched/</td><td class="num">21,915</td><td class="num">5.7%</td><td>the GRQ, fair/rt/deadline classes, wakewatch, census/heal</td></tr>
-          <tr><td class="mono">tests/</td><td class="num">17,775</td><td class="num">4.7%</td><td>in-guest test files (the make test host)</td></tr>
-          <tr><td class="mono">top-level .rs (main/lib/config etc., 16 files)</td><td class="num">15,947</td><td class="num">4.2%</td><td>init/panic/console/printk/signal etc.</td></tr>
-          <tr><td class="mono">other (interrupt/timer/io_uring/perf/security/module)</td><td class="num">10,130</td><td class="num">2.7%</td><td>interrupt subsystem, timer wheel, the io_uring stub, perf counters, LSM/capabilities, module stub</td></tr>
-          <tr><td class="mono">trace/</td><td class="num">4,678</td><td class="num">1.2%</td><td>the unified trace-event framework: the event side + the tracefs file side (69 events / 17 groups)</td></tr>
-          <tr><td class="mono">verify/ (kernel/verify, outside the kernel/src total)</td><td class="num">28,216</td><td class="num">—</td><td>the formal-verification crate: 157 Kani harnesses, 1104 proptests, 4 SPIN models, Miri/loom mirrors</td></tr>
+          <tr><td class="mono">fs/</td><td class="num">81,993</td><td class="num">20.1%</td><td>ext4 (12 files: allocator, checksums, directories, extents, htree read/write, journal), jbd2, VFS, dcache, page_cache, bio/buffer, procfs/sysfs/debugfs/tracefs/tmpfs/hmdfs, pipe, xattr, inotify, locks</td></tr>
+          <tr><td class="mono">arch/</td><td class="num">52,043</td><td class="num">12.8%</td><td>riscv64 / x86_64 / aarch64: boot, trap, mm (page_fault, page tables, ASID), cpu, uaccess, ipi; x86_64 adds MPK/PAT</td></tr>
+          <tr><td class="mono">syscall/</td><td class="num">40,007</td><td class="num">9.8%</td><td>the syscall dispatch table and implementations (349 asm-generic numbers, x86_64 native numbers translated first; typed copy_in/copy_out)</td></tr>
+          <tr><td class="mono">drivers/</td><td class="num">26,110</td><td class="num">6.4%</td><td>virtio (blk/net/gpu/input: queues + the PCI transport), blkdev, interrupt controllers (apic/plic/gicv3/clint), gpu/drm, input (evdev/ps2), rtc, loop, watchdog, ashmem</td></tr>
+          <tr><td class="mono">tests/</td><td class="num">25,453</td><td class="num">6.2%</td><td>the in-guest test files (hosted by make test; 2,601 riscv64 / 2,414 x86_64 cases)</td></tr>
+          <tr><td class="mono">mm/</td><td class="num">22,239</td><td class="num">5.5%</td><td>memblock, buddy, pcp, slab, small_alloc (magazine), page fault, VMA, page cache, kswapd/vmscan, rmap, swap, compaction, hugepage, vmap_stack, vdso</td></tr>
+          <tr><td class="mono">sync/</td><td class="num">22,061</td><td class="num">5.4%</td><td>spinlocks/rwlocks/sleeping locks (handoff mutex + rt_mutex PI), futex (with PI), condvar, seqlock, tree RCU, percpu, typed lock keys (D-11)</td></tr>
+          <tr><td class="mono">net/</td><td class="num">21,585</td><td class="num">5.3%</td><td>SkBuff, eth, arp, ipv4 (icmp, defrag), ipv6 (icmpv6), route, udp, tcp + tcp_timer, unix, netlink, raw</td></tr>
+          <tr><td class="mono">debug/</td><td class="num">19,251</td><td class="num">4.7%</td><td>the observability and diagnostics layer: syscost, kallsyms, hardlockup/softlockup/hung_task, memwatch, backtrace, pstore, dyndbg, hbpwatch</td></tr>
+          <tr><td class="mono">ipc/</td><td class="num">18,774</td><td class="num">4.6%</td><td>binder (10,704 lines, the largest single file), access_token, SysV sem/msg/shm, POSIX MQ, keys</td></tr>
+          <tr><td class="mono">process/</td><td class="num">18,359</td><td class="num">4.5%</td><td>task structure, fork/exit, exec, signals, ptrace, coredump, pid, namespaces</td></tr>
+          <tr><td class="mono">sched/</td><td class="num">16,169</td><td class="num">4.0%</td><td>the global run queue, the stop/deadline/rt/fair/idle classes, cgroup</td></tr>
+          <tr><td class="mono">顶层 .rs(main/lib/config 等 16 文件)</td><td class="num">15,765</td><td class="num">3.9%</td><td>None</td></tr>
+          <tr><td class="mono">trace/</td><td class="num">10,731</td><td class="num">2.6%</td><td>the unified trace-event framework: the event table + the tracefs file side + event filters, kprobes, the ftrace function tracer</td></tr>
+          <tr><td class="mono">bpf/</td><td class="num">4,010</td><td class="num">1.0%</td><td>eBPF: the interpreter, verifier, hash maps, kprobe/tracepoint programs</td></tr>
+          <tr><td class="mono">interrupt/</td><td class="num">3,243</td><td class="num">0.8%</td><td>irq domain, irqdesc, softirq, threaded interrupts</td></tr>
+          <tr><td class="mono">perf/</td><td class="num">2,940</td><td class="num">0.7%</td><td>perf_event_open counting and sampling</td></tr>
+          <tr><td class="mono">timer/</td><td class="num">1,958</td><td class="num">0.5%</td><td>the timer wheel, high-resolution oneshot, the nohz adaptive tick</td></tr>
+          <tr><td class="mono">safety/、io_uring/、security/、percpu/、module/</td><td class="num">4,655</td><td class="num">1.1%</td><td>safety helper types, io_uring, LSM/capabilities, the per-CPU pin type, the module stub</td></tr>
+          <tr><td class="mono">verify/(kernel/verify,不在 kernel/src 合计内)</td><td class="num">30,080</td><td class="num">—</td><td>None</td></tr>
+          <tr><td class="mono">kernel/src total</td><td class="num">412,716</td><td class="num">100%</td><td>557 tracked files: 407,346 lines of Rust, 4,990 of assembly</td></tr>
         </tbody>
       </table>
     </div>
@@ -111,22 +116,22 @@
     <h2 id="layers"><span class="anchor">§2</span>Layering and unsafe governance</h2>
     <p><code>docs/architecture/kernel-layers.md</code> defines the longest-prefix-match layering: unmatched files default into the safest bucket.</p>
     <ul>
-      <li><b>The consolidation campaign (collected 2026-11-27; per-statement narrowing + safe-function repatriation 2026-11-28) landed</b>: the whole repo's unsafe lives in <b>18 audited per-subsystem <code>unsafe.rs</code> files plus tests/</b>, per-statement granularity with every block under an INV contract; the other <b>401 files</b> carry file-level <code>forbid(unsafe_code)</code>.</li>
-      <li><b>The machine gate</b>: <code>scripts/gate_unsafe_mainline.py</code> is green repo-wide (rc=0) — zero unsafe outside the audited files; new unsafe is a compile error.</li>
+      <li><b>The unsafe consolidation (current reading 2026-12-08)</b>: the whole repo's unsafe lives in 21 audited per-subsystem <code>unsafe.rs</code> files, <code>mm/vmap_stack.rs</code> (7 lines) and tests/, per-statement granularity with every block under an INV contract; the other 426 files carry file-level <code>forbid(unsafe_code)</code>.</li>
+      <li><b>The machine gate</b>: <code>scripts/gate_unsafe_mainline.py</code> holds repo-wide — no unsafe outside the audited files; new unsafe is a compile error.</li>
       <li><b>The syscall boundary</b>: entries validate and translate user pointers in one place; uaccess_safe.rs provides typed copy_in/copy_out (INV-UACCESS-1).</li>
-      <li><b>The dual-series total is 0.99% of the kernel</b> (3,936 of 397,552 physical lines: 1,329 blocks / 3,661 lines + 165 fn-impl items / 275 lines; 6,396 regions before the campaign).</li>
+      <li><b>The dual-series total is 1.16% of the kernel</b> (4,427 of 382,470 physical lines: 1,366 blocks / 4,085 lines + 176 fn-impl items / 342 lines; the register held 6,396 regions before the campaign).</li>
     </ul>
 
     <h2 id="repo"><span class="anchor">§3</span>Top-level repository layout</h2>
     <pre><code>Rux/
 ├── kernel/       <span class="c"># kernel sources (table above)</span>
-├── userspace/    <span class="c"># mrsh, toybox, linux-ltp, probes/ (tarball+extract.sh), fio, geekbench, lmbench, stress</span>
-├── test/         <span class="c"># guest-side C probe sources (pbench.c etc.) + suite dirs (ubuntu-gnome, ltpscan, stressng…)</span>
-├── scripts/      <span class="c"># host-side: extract-probes.sh, test/ (run.sh, run-x86-ub.sh, oh-boot.sh…)</span>
+├── userspace/    <span class="c"># mrsh, toybox, linux-ltp, kselftest, probes/ (tarball+extract.sh), fio, geekbench, lmbench, stress, tools, ci/ (make ci)</span>
+├── test/         <span class="c"># guest-side C probe sources (pbench.c, fsfuzz.c, restored from the tarball) + suite dirs (ubuntu-gnome, ltpscan, stressng, kselftest…)</span>
+├── scripts/      <span class="c"># host-side: extract-probes.sh, test/ (run.sh, suite.sh, boot and perf probes…), perf-gate.sh, the unsafe gate scripts, coverage</span>
 ├── toolchain/    <span class="c"># self-built musl cross toolchains (build-musl.sh, riscv64-rux-linux-musl/, x86_64 sysroot tarball)</span>
 ├── build/        <span class="c"># build/config tooling (build/Makefile, menuconfig.sh, current-platform.sh)</span>
 ├── work/         <span class="c"># runtime artifacts (gnome-x86.img, rootfs, pbench disks)</span>
-├── docs/         <span class="c"># documentation: guides/ architecture/ development/ test/ progress/</span>
+├── docs/         <span class="c"># documentation: architecture/ development/ guides/ test/ progress/ archive/</span>
 ├── AGENTS.md     <span class="c"># the binding development workflow (the de-facto contribution guide)</span>
 ├── Kernel.toml   <span class="c"># kernel configuration → kernel/src/config.rs</span>
 └── Makefile      <span class="c"># top-level entry (forwards to build/Makefile)</span></code></pre>

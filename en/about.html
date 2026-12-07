@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Introduction · Rux</title>
-<meta name="description" content="Rux: a Linux-ABI-compatible operating-system kernel written from scratch in Rust. Unmodified Ubuntu 22.04 boots to a GNOME desktop, unmodified OpenHarmony brings up 135+ services. 419,958 lines, 349 system calls, 29 registered design divergences.">
+<meta name="description" content="Rux: a Linux-ABI-compatible operating-system kernel written from scratch in Rust. Unmodified Ubuntu 22.04 boots to a GNOME desktop, unmodified OpenHarmony brings up 135+ services. 449,818 lines, 349 system calls, 38 registered design divergences.">
 <link rel="stylesheet" href="../css/style.css?v=19">
 </head>
 <body>
@@ -88,7 +88,7 @@
 
   <article class="doc-main">
     <h1>What Rux is</h1>
-    <div class="sub">A Linux-ABI-compatible operating-system kernel written from scratch in Rust · 679 files / 419,958 lines under kernel/ (408,864 of them Rust) · 349 system calls · LTP 1,139/1,869</div>
+    <div class="sub">A Linux-ABI-compatible operating-system kernel written from scratch in Rust · 771 files / 449,818 lines under kernel/ (438,070 of them Rust) · 349 system calls · LTP 1,139/1,869</div>
 
     <h2 id="why"><span class="anchor">§1</span>Why I wrote a kernel myself</h2>
     <p>The Rust kernels that exist are usually one of three things: a teaching kernel, a microkernel prototype, or a compatibility claim expressed as a syscall-coverage number. What I want is concrete: <b>the performance floor of a monolithic kernel</b>, <b>the Linux ABI as a binary contract</b>, and <b>Rust's auditable safety</b>. All three, none optional.</p>
@@ -98,7 +98,7 @@
     <h2 id="abi"><span class="anchor">§2</span>ABI compatibility: not "how many syscalls", but "boot it"</h2>
     <p>My design principle in one line: <b>the ABI is the contract; the internals are free</b>.</p>
     <p>Outward, everything userland can observe is contractual — syscall numbers and semantics, ELF and auxv, futex, POSIX and SysV IPC, binder, on-disk ext4, the procfs/sysfs/debugfs/tracefs layouts, down to the <code>uname</code> strings glibc's dynamic loader keys on. The current implementation has <b>349 system calls</b> on the asm-generic table (the x86_64 native numbering translates onto the same table), and a full LTP scan of the 1,869-case list passes <b>1,139</b>.</p>
-    <p>Inward, no constraint from the mainstream's internal history. Every internal design that differs from the common approach is written down with its compatibility evidence — <b>29 registered design divergences</b> at present (<a href="../architecture/design.html#divergences">the divergence register</a>).</p>
+    <p>Inward, no constraint from the mainstream's internal history. Every internal design that differs from the common approach is written down with its compatibility evidence — <b>38 registered design divergences</b> at present (<a href="../architecture/design.html#divergences">the divergence register</a>).</p>
     <p>The verification method matters more than the count. A curated syscall subset proves nothing; unmodified distribution images prove everything:</p>
     <div class="tbl-wrap"><table>
       <thead><tr><th>Distribution</th><th>Result</th><th>Rig</th></tr></thead>
@@ -117,20 +117,20 @@
 
     <h2 id="safety"><span class="anchor">§4</span>Safety: not "Rust is safe", but the itemized bill</h2>
     <p>"Rust is safe" is a sentence everyone has heard too often. What is actually worth knowing is: what has gone wrong inside unsafe code, and how I manage it.</p>
-    <p><b>How large the unsafe surface is.</b> <code>kernel/src</code> is 397,552 physical lines (tests/ excluded), measured after per-statement narrowing + safe-function repatriation landed on 2026-11-28:</p>
+    <p><b>How large the unsafe surface is.</b> <code>kernel/src</code> is 382,470 physical lines (tests/ excluded), measured 2026-12-08:</p>
     <div class="tbl-wrap"><table>
       <thead><tr><th>Series</th><th>Value</th><th>Notes</th></tr></thead>
       <tbody>
-        <tr><td>dual-series total</td><td class="num"><b>3,936 lines = 0.99%</b></td><td>block series 1,329 blocks / 3,661 lines (0.92%) + fn/impl series 165 items / 275 lines (0.07%); the pre-campaign register held 6,396 unsafe regions</td></tr>
-        <tr><td>files containing unsafe</td><td class="num"><b>18 audited unsafe.rs files + tests/</b></td><td>one audited file per subsystem; per-statement granularity, every block under an INV contract</td></tr>
-        <tr><td>forbid(unsafe_code) files</td><td class="num"><b>401</b></td><td>every other file forbids unsafe at the compiler</td></tr>
-        <tr><td>Machine gate</td><td class="num"><b>rc=0</b></td><td>gate_unsafe_mainline.py scans the whole repo: zero unsafe outside the audited files</td></tr>
+        <tr><td>dual-series total</td><td class="num"><b>4,427 lines = 1.16%</b></td><td>block series 1,366 blocks / 4,085 lines (1.07%) + fn/impl series 176 items / 342 lines (0.09%); the pre-campaign register held 6,396 unsafe regions</td></tr>
+        <tr><td>files containing unsafe</td><td class="num"><b>21 audited unsafe.rs files + tests/</b></td><td>one audited file per subsystem; per-statement granularity, every block under an INV contract</td></tr>
+        <tr><td>forbid(unsafe_code) files</td><td class="num"><b>426</b></td><td>every other file forbids unsafe at the compiler</td></tr>
+        <tr><td>Machine gate</td><td class="num"><b>enforced</b></td><td>gate_unsafe_mainline.py scans the whole repo: no unsafe outside the audited files</td></tr>
       </tbody>
     </table></div>
-    <p>The boundary is enforced by the compiler and the machine gate: unsafe in the forbidden set fails the build outright; adding unsafe means entering the subsystem's audited file with a numbered INV contract. Every unsafe region is per-statement granularity — a statement stays inside unsafe only when the compiler demands it (E0133-guided); the arch floor <code>arch/unsafe.rs</code> carries 2,181 of 25,343 lines, and 73 safe functions were repatriated from it to their home subsystem files.</p>
-    <p><b>The defect history.</b> <b>35</b> memory-corruption-class bugs over Rux's whole history, each adjudicated individually: <b>23</b> had the defect inside unsafe code or assembly, <b>12</b> were in safe code — and every one of those twelve is an ownership, refcount, lock-protocol or stack-depth decision (the reduction campaign contributed two: a manual refcount release kept beside an RAII handle, and a self-referential list head left pointing at a dead constructor temporary — both caught by the data-integrity battery, both fixed at the protocol level). The classes that dominate the CVE history of C kernels — indexing overrun, iterator invalidation, format-string injection, wild pointer arithmetic — are <b>zero</b> in safe code. Six of the 35 were caught in review before any boot ran them.</p>
-    <p><b>Formal verification.</b> 164 Kani harnesses discharge the core unsafe code for all inputs; 1,184 host-side tests; loom enumerates the interleavings of the mutex, PI-chain and timer primitives; 4 SPIN models; Miri nightly.</p>
-    <div class="callout">"Almost all safe Rust" is not the claim. The claim is: here is exactly what the remaining 0.99% is, where it concentrates (18 audited files), and which tool watches it. That is auditable safety, not a slogan. See the <a href="../security/index.html">security overview</a> and the <a href="../security/taxonomy.html">defect taxonomy</a>.</div>
+    <p>The boundary is enforced by the compiler and the machine gate: unsafe in the forbidden set fails the build outright; adding unsafe means entering the subsystem's audited file with a numbered INV contract. Every unsafe region is per-statement granularity — a statement stays inside unsafe only when the compiler demands it (E0133-guided); the arch floor <code>arch/unsafe.rs</code> carries 2,362 of 24,109 lines.</p>
+    <p><b>The defect history.</b> <b>35</b> memory-corruption-class bugs over Rux's whole history, each adjudicated individually: <b>24</b> had the defect inside unsafe code or assembly, <b>11</b> were in safe code — and every one of those eleven is an ownership, refcount, lock-protocol or stack-depth decision (the reduction campaign contributed two: a manual refcount release kept beside an RAII handle, and a self-referential list head left pointing at a dead constructor temporary — both caught by the data-integrity battery, both fixed at the protocol level). The classes that dominate the CVE history of C kernels — indexing overrun, iterator invalidation, format-string injection, wild pointer arithmetic — are <b>zero</b> in safe code. Six of the 35 were caught in review before any boot ran them.</p>
+    <p><b>Formal verification.</b> 164 Kani harnesses discharge the core unsafe code for all inputs; 1,190 host-side tests; loom enumerates the interleavings of the mutex, PI-chain and timer primitives; 4 SPIN models; Miri nightly.</p>
+    <div class="callout">"Almost all safe Rust" is not the claim. The claim is: here is exactly what the remaining 1.16% is, where it concentrates (21 audited files), and which tool watches it. That is auditable safety, not a slogan. See the <a href="../security/index.html">security overview</a> and the <a href="../security/taxonomy.html">defect taxonomy</a>.</div>
 
     <h2 id="perf"><span class="anchor">§5</span>Performance: same machine, same accelerator — the wins and the losses both published</h2>
     <p>Every row is a QEMU + KVM comparison on the same host with the same accelerator; numbers from different environments are never mixed into one line.</p>
@@ -145,7 +145,7 @@
     </table></div>
     <p>The scheduler is a single global run queue (GRQ) with an explicit target: personal devices with 8–16 CPUs. The measured GRQ critical section is ≈60 ns and the buffer-cache hit rate is 99.1%. Performance gating is part of the merge flow — without measurement data nothing merges; performance is not a benchmark run afterwards, it is an admission condition for every change. The full boards and their method: <a href="../performance/index.html">performance overview</a>.</p>
 
-    <h2 id="tree"><span class="anchor">§6</span>What the 419,000 lines contain</h2>
+    <h2 id="tree"><span class="anchor">§6</span>What the 450,000 lines contain</h2>
     <ul>
       <li><b>Scheduler</b>: the GRQ, sized for 8–16 CPU personal devices; critical section ≈60 ns; no load balancer, no task migration</li>
       <li><b>Memory management</b>: buddy page allocator with a magazine small-object allocator, a global page cache, per-task VMAs, reclaim</li>
@@ -156,16 +156,16 @@
       <li><b>Observability</b>: a unified trace-event framework with tracefs (semantics aligned), a symbol table, debugfs, task dumps</li>
       <li><b>Porting layer</b>: x86_64 / riscv64 / aarch64; about 90% of the kernel is architecture-independent</li>
     </ul>
-    <p>Because the host can use KVM directly, x86_64 is the primary platform for both function and performance work, while riscv64 and aarch64 carry the build and regression gates. The in-kernel test suite is <b>1,596–1,597</b> green on riscv64, and the desktop session passes a 2,100 s zero-panic gate.</p>
+    <p>Because the host can use KVM directly, x86_64 is the primary platform for both function and performance work, while riscv64 and aarch64 carry the build and regression gates. The in-kernel test suite is <b>2,601</b> green on riscv64, and the desktop session passes a 2,100 s zero-panic gate.</p>
 
     <h2 id="todo"><span class="anchor">§7</span>What is not finished</h2>
     <ul>
       <li>LTP: 1,139 of 1,869 pass; several hundred still fail. TIMEOUT cases are adjudicated one by one, and every failure that is not ours stays on record</li>
       <li>lmbench: 13 rows trail, the largest at 22–26×; 1 MiB direct write sits at 0.75–0.83×. Each row carries a measured decomposition of the gap</li>
-      <li>The unsafe surface: 0.99% (dual-series total 3,936 of 397,552 physical lines), all of it inside the 18 audited unsafe.rs files plus tests/, per-statement granularity, every block under an INV contract (see the <a href="../security/unsafe.html">ledger</a>)</li>
+      <li>The unsafe surface: 1.16% (dual-series total 4,427 of 382,470 physical lines), all of it inside the 21 audited unsafe.rs files plus tests/, per-statement granularity, every block under an INV contract (see the <a href="../security/unsafe.html">ledger</a>)</li>
       <li>Kani covers the core unsafe code, not every key path; loom and SPIN cover the concurrency primitives</li>
       <li>Whether the AI working model holds at 400,000 lines is under observation, not settled</li>
-      <li>The 29 registered divergences need their compatibility evidence kept current</li>
+      <li>The 38 registered divergences need their compatibility evidence kept current</li>
     </ul>
     <p>All of this is stated on the site. Rux is not a finished product; it is an engineering effort in progress.</p>
 

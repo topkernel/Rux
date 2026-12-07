@@ -98,17 +98,18 @@
       <li><b>Two-level gating</b>: recording requires both the event's own enable switch and the global tracing_on; the tracing_on check sits inside record, after argument marshalling.</li>
     </ul>
 
-    <h2 id="inventory"><span class="anchor">§2</span>Event inventory (69 events / 17 groups)</h2>
+    <h2 id="inventory"><span class="anchor">§2</span>Event inventory (100 events / 17 groups)</h2>
     <div class="tbl-wrap"><table>
       <thead><tr><th>Group</th><th>#</th><th>Events</th></tr></thead>
       <tbody>
-        <tr><td class="mono">rux</td><td class="num">20</td><td>The rux: own family (Linux has no counterparts): epoll_ctl_insert/epoll_ctl_remove/epoll_wait_scan/epoll_wait_exit/epoll_delivery, futex_miss, fuxstuck, hilog_census/hilog_kmsg/hilog_top, itimer_arm, memwatch, mmforensics, ohhunt, schedtrace, sigtrace, spinwatch/spinwatch_fd, sysring, taskdump, txnhang</td></tr>
-        <tr><td class="mono">sched</td><td class="num">9</td><td>sched_switch/sched_waking/sched_wakeup/sched_wakeup_new/sched_migrate_task/sched_process_fork/sched_process_exit/sched_process_free/sched_process_wait</td></tr>
+        <tr><td class="mono">rux</td><td class="num">47</td><td>The rux: own family (the reference kernel has no counterparts): epoll_ctl_insert/epoll_ctl_remove/epoll_wait_scan/epoll_wait_exit/epoll_delivery, futex_miss, fuxstuck, txnhang, schedtrace, ohhunt, sigtrace, taskdump, memwatch, parkdump, sleepsnap, wwcensus, bindertrace, syscalltrace, inputtrace, exthunt, sfddbg, dbtrace, datatap, vmap, poolcensus, execcost, tfdcensus, sysforensic, filerd, lostpark, allocwatch, leakhunt, metawatch, monowatch, tmpfsop, openpath, tcptrace, strace1, ripsample, socksnap, writetrace, ledger, pid1spin, steptrace, pctlmon, hardlockup, chbracket</td></tr>
+        <tr><td class="mono">sched</td><td class="num">11</td><td>sched_switch/sched_waking/sched_wakeup/sched_wakeup_new/sched_migrate_task/sched_process_fork/sched_process_exit/sched_process_free/sched_process_wait/sched_enqueue/sched_dequeue</td></tr>
         <tr><td class="mono">ext4</td><td class="num">7</td><td>ext4_sync_file_enter/exit, ext4_ext_map_blocks_enter/exit, ext4_da_write_begin/end, ext4_free_blocks</td></tr>
         <tr><td class="mono">net / binder / input</td><td class="num">5+5+4</td><td>net: udp_deliver/udp_wake/lo_xmit/sock_wait/pkt_drop; binder: binder_transaction/binder_transaction_received/binder_transaction_alloc_buf/binder_transaction_buffer_release/binder_wait_for_work; input: input_event/evdev_read/evdev_open/evdev_wake</td></tr>
         <tr><td class="mono">kmem</td><td class="num">4</td><td>kmalloc/kfree/mm_page_alloc/mm_page_free</td></tr>
         <tr><td class="mono">raw_syscalls / irq / exceptions / block / jbd2</td><td class="num">2+2+2+2+2</td><td>raw_syscalls: sys_enter/sys_exit; irq: irq_handler_entry/exit; exceptions: page_fault_user/kernel; block: block_rq_issue/complete; jbd2: jbd2_start_commit/jbd2_end_commit</td></tr>
-        <tr><td class="mono">vmscan / timer / signal / printk / oom</td><td class="num">1 each</td><td>mm_vmscan_lru_shrink_inactive, itimer_arm (counted under rux), signal_generate, printk:console, oom:mark_victim</td></tr>
+        <tr><td class="mono">timer</td><td class="num">3</td><td>itimer_arm, timer_expire_entry, timer_expire_exit</td></tr>
+        <tr><td class="mono">vmscan / signal / printk / oom</td><td class="num">1 each</td><td>mm_vmscan_lru_shrink_inactive, signal_generate, printk:console, oom:mark_victim</td></tr>
       </tbody>
     </table></div>
     <p class="callout">The rux: family is a registered divergence shape: Linux has no epoll/input-specific events; it is an own-event family — semantically aligned with Linux's event model (group/name/id/format), with content specific to this kernel.</p>

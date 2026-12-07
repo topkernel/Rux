@@ -87,7 +87,7 @@
     <div class="tbl-wrap"><table>
       <thead><tr><th>Page</th><th>Content</th></tr></thead>
       <tbody>
-        <tr><td><a href="tracepoints.html">Tracepoints</a></td><td>the unified trace-event system (D-15): the single declaration table, 69 events/17 groups, a byte-exact tracefs, two-level gating, the cost model, the dfx= alias mapping, how to add an event</td></tr>
+        <tr><td><a href="tracepoints.html">Tracepoints</a></td><td>the unified trace-event system (D-15): the single declaration table, 100 events/17 groups, a byte-exact tracefs, two-level gating, the cost model, the dfx= alias mapping, how to add an event</td></tr>
         <tr><td><a href="perf.html">Performance debugging</a></td><td>the perf_event_open surface (syscall 241), the syscost census + the IF=0 EFLAGS-pair probe, pbench P1-P7, the perf-gate tiers and six guarded domains, fsw</td></tr>
         <tr><td><a href="locks.html">Lock debugging</a></td><td>four defense lines: typed lock keys (compile time)/the spin watchdog/SPIN·Kani·loom model checking/hunt-wedge automated capture; the lockdep-lite status stated honestly</td></tr>
         <tr><td><a href="memory.html">Memory forensics</a></td><td>the ledger master ledger, mmforensics, memwatch/allocwatch, the OOM forensic block, the USEGV family, scribble, hung_task/softlockup/sysrq, offline forensics</td></tr>
@@ -104,7 +104,7 @@
     </ul>
 
     <h2 id="trace"><span class="anchor">§3</span>The trace system (summary)</h2>
-    <p><b>All new observability goes through the unified tracepoints</b> (the observability policy, 2026-11-02). Currently <b>69 events / 17 groups</b>; the tracefs tree matches Linux file-for-file and byte-for-byte; disabled sites are one load+test+branch, enabled +13–19 ns/record, the image +0.18%. Full design and usage on <a href="tracepoints.html">Tracepoints</a>.</p>
+    <p><b>All new observability goes through the unified tracepoints</b> (the observability policy, 2026-11-02). Currently <b>100 events / 17 groups</b>; the tracefs tree matches Linux file-for-file and byte-for-byte; disabled sites are one load+test+branch, enabled +13–19 ns/record, the image +0.18%. Full design and usage on <a href="tracepoints.html">Tracepoints</a>.</p>
 
     <h2 id="switches"><span class="anchor">§4</span>The dfx= runtime switches (the frozen legacy surface, 49 entries)</h2>
     <p>The boot parameter is <code>dfx=switch1,switch2</code>; the authoritative table is the dfx_switch_table! in <code>kernel/src/dfx/switches.rs</code> (<b>49 entries, frozen and not growing</b> — new observability goes to tracepoints); debugfs mirrors the same table at <code>/sys/kernel/debug/dfx/</code>; most tokens have migrated into arming aliases of rux: events (the mapping on <a href="tracepoints.html#dfx-alias">Tracepoints §4</a>). High-frequency items:</p>

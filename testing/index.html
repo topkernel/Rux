@@ -97,12 +97,12 @@
       </div>
       <div class="card">
         <h3><span class="ico">🛡️</span>稳定性</h3>
-        <p>内核套件(riscv64 1596–1597 / x86_64 1263 全绿)、形式验证常备、桌面会话时长门(2100s ×3、45 分钟零 panic)、22.04 GNOME 5/5 稳定性验证、调度事件普查/heal 自愈记录。</p>
+        <p>内核套件(riscv64 2,601 / x86_64 2,414 全绿)、形式验证常备、桌面会话时长门(2100s ×3、45 分钟零 panic)、22.04 GNOME 5/5 稳定性验证、调度事件普查/heal 自愈记录。</p>
         <a class="more" href="stability.html">进入子项 →</a>
       </div>
       <div class="card">
         <h3><span class="ico">🔥</span>压力</h3>
-        <p>stress-fleet 常驻并发测试集群(11 台 QEMU):LTP 扫描 ×4 + 随机化测试 ×2 + 内存压力 + fs 模糊 + 对照实例;已根因类、在观察类与测试队列。</p>
+        <p>压力类串行轮转、同一时刻一台 QEMU:LTP 扫描、随机化命令扰动、内存压力、文件系统模糊;<code>make ci</code> 驱动有限轮次,<code>scripts/test/suite.sh</code> 驱动无人值守长跑;已根因类、在观察类与测试队列。</p>
         <a class="more" href="stress.html">进入子项 →</a>
       </div>
       <div class="card">
@@ -129,13 +129,13 @@
       <table>
         <thead><tr><th>报告</th><th>测什么</th><th>最新</th></tr></thead>
         <tbody>
-          <tr><td>unit-test-report.md</td><td>内核内 guest 套件(make test),逐架构</td><td class="mono">1596–1597 riscv64 · 1263/1263 x86_64 · 2026-11-28</td></tr>
+          <tr><td>unit-test-report.md</td><td>内核内 guest 套件(make test),逐架构</td><td class="mono">2,601/2,601 riscv64 · 2,414/2,414 x86_64 · 2026-12-08</td></tr>
           <tr><td>integration-test-report.md</td><td>多进程无人值守测试、探针、CI 冒烟门</td><td class="mono">2026-11-01</td></tr>
           <tr><td>ltp-report.md / ltp-tracking.md</td><td>LTP 兼容性,双测试平台(riscv64 TCG / x86_64 KVM)</td><td class="mono">官方 scan3 1138/1869 → 当前预期 1139/1869 (x86+KVM) · 1028/1869 (riscv64)</td></tr>
           <tr><td>lmbench-report.md</td><td>lmbench 逐用例:Rux vs Linux(同机同加速)</td><td class="mono">2026-11-04 基线 → 见性能栏目</td></tr>
           <tr><td>geekbench-report.md</td><td>Geekbench 5:全部 21 项工作负载对照</td><td class="mono">MC 7690/7027 · SC 2405/2165 → 见性能栏目</td></tr>
-          <tr><td>stress-fleet.md</td><td>压测/稳定性/随机化/模糊测试集群设计 + 结果审计记录</td><td class="mono">常驻(11 QEMU)</td></tr>
-          <tr><td>formal-verification-report.md</td><td>Kani / proptest / SPIN / Miri 常备状态</td><td class="mono">157 harness · 1104 proptests → 见安全栏目</td></tr>
+          <tr><td>stress-fleet.md</td><td>压测/稳定性/随机化/模糊测试集群设计 + 结果审计记录</td><td class="mono"><code>make ci</code> 压力循环 + suite.sh</td></tr>
+          <tr><td>formal-verification-report.md</td><td>Kani / proptest / SPIN / Miri 常备状态</td><td class="mono">164 Kani proof · 1,190 宿主测试 → 见安全栏目</td></tr>
           <tr><td>test-coverage.md</td><td>覆盖审计记录(每次变更再生成)</td><td class="mono">滚动</td></tr>
           <tr><td>gnome-regression-retrospective.md</td><td>GNOME 桌面回归回溯:根因、门禁盲区与防复发改造</td><td class="mono">2026-11-07(含冻结面三层机制)→ 见回溯报告子页</td></tr>
           <tr><td>ltp-timeout-audit.md</td><td>LTP TIMEOUT 类逐行归因审计(P0 类规则)</td><td class="mono">2026-11-07 → 见 TIMEOUT 审计子页</td></tr>
@@ -147,8 +147,8 @@
     <ul>
       <li><b>内核内套件(make test)</b>:76 个测试文件、八大门类(memory / process / fs / ipc / signal / network / driver / syscall);断言全部在 QEMU guest 内运行(内核 crate 无法承载宿主侧 <code>#[cfg(test)]</code>)。CI 冒烟门(smoke.yml)每次 push 跑 riscv64 腿。</li>
       <li><b>集成测试集群</b>:多进程无人值守 + 探针矩阵(integration-test-report.md);GUI 有 23 项像素/串口检查门(<code>test/ubuntu-gui/verify.py</code>),两次独立启动逐像素一致性判定。</li>
-      <li><b>形式验证</b>:1104 proptest 每次 push 绑定跑;Kani(157 harness)/ SPIN / Miri nightly(详见<a href="../security/index.html#formal">安全栏目</a>)。</li>
-      <li><b>仓库测试总量 4,570+ 用例</b>(内核套件 1,596–1,597 + LTP 通过 1,139 + LTP 清单 1,838 = 4,573–4,574,另有探针与基准)。</li>
+      <li><b>形式验证</b>:1,190 个宿主测试(118 个 proptest 套件)每次 push 绑定跑;Kani(164 proof)/ SPIN / Miri nightly(详见<a href="../security/index.html#formal">安全栏目</a>)。</li>
+      <li><b>仓库测试总量 6,850+ 用例</b>(内核套件 2,601 riscv64 + 2,414 x86_64 + LTP 清单 1,838 = 6,853,另有探针与基准)。</li>
     </ul>
 
     <h2 id="discipline"><span class="anchor">§4</span>方法与裁决纪律</h2>
