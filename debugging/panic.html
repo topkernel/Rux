@@ -44,10 +44,12 @@
     <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">调试</div>
     <a href="index.html">调试指南</a>
     <a href="tracepoints.html">tracepoint 框架</a>
+    <a href="dynamic.html">kprobes 与 ftrace</a>
     <a href="perf.html">性能调试</a>
     <a href="locks.html">锁调试</a>
     <a href="memory.html">内存取证</a>
-    <a href="panic.html">panic 与符号化</a><div class="grp">性能</div>
+    <a href="panic.html">panic 与符号化</a>
+    <a href="lockup.html">锁死检测与 panic 取证</a><div class="grp">性能</div>
     <a href="../performance/index.html">性能总览</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -81,7 +83,7 @@
 
   <article class="doc-main">
     <h1>panic 与符号化</h1>
-    <div class="sub">内核 panic 报告结构、kallsyms 编译期符号表、oops 形态与行原子转储 —— 从一段串口输出到源码行号的完整流程 · 依据:kernel/src/dfx/(backtrace/oops/ksyms)、arch/*/trap.rs、design-divergences.md(D-3)</div>
+    <div class="sub">内核 panic 报告结构、kallsyms 编译期符号表、oops 形态与行原子转储 —— 从一段串口输出到源码行号的完整流程 · 依据:kernel/src/debug/(backtrace/oops/ksyms)、arch/*/trap.rs、design-divergences.md(D-3)</div>
 
     <h2 id="report"><span class="anchor">§1</span>panic 报告结构</h2>
     <p>panic 处理器绕过日志级别直写 UART,随后 <code>wfi</code> 停机。一份完整报告包含:</p>
@@ -123,10 +125,10 @@
       <li>动机:并发转储交错曾使取证行彼此截断 —— 一段不可信的现场等于没有现场。</li>
     </ul>
 
-    <h2 id="remote-bt"><span class="anchor">§5</span>REMOTE-BT:跨 CPU 栈捕获</h2>
+    <h2 id="remote-bt"><span class="anchor">§5</span>NMI 回溯与 SysRq-l:跨 CPU 栈捕获</h2>
     <ul>
-      <li>dfx-lock-owner feature 下,看门狗/取证路径可经 IRQ_WORK IPI 请求<b>远端 CPU 的栈快照</b> —— 持锁者自身 IF=0 时其 tick 已死,只能由其他 CPU 观察。</li>
-      <li>配合 allocwatch 的跨 CPU 持锁者点名构成完整的"谁持有"取证对。</li>
+      <li>sysrq <code>l</code> 向全部 CPU 发 NMI,每个 CPU 在 NMI 处理程序里打印自己被打断的寄存器与调用链(参考内核 <code>nmi_trigger_cpumask_backtrace</code> 的形态)—— 持锁者自身 IF=0 时其 tick 已死,可屏蔽中断进不去,只有 NMI 这一档不受 IF 影响。</li>
+      <li>死锁检测器报出的持有者 CPU、softlockup 点名的垄断者走同一机制的单 CPU 版本(<code>trigger_single_cpu_backtrace</code>);输出走无锁的原始控制台,不经过可能正被楔住的 printk。配合锁持有者标记构成完整的"谁持有"取证对,见<a href="lockup.html">锁死检测与 panic 取证</a>。</li>
     </ul>
 
     <h2 id="workflow"><span class="anchor">§6</span>符号化工作流</h2>
@@ -145,11 +147,11 @@ x86_64-linux-gnu-addr2line -e &lt;bzImage 对应 vmlinux&gt; -f -C &lt;addr&gt;
       <li>捕获:串口落盘(-serial file:)或 hunt-wedge 自动采集;</li>
       <li>定类:scause/cr2 判异常类;panic 消息 + file:line 初判;</li>
       <li>定位:Call trace 全地址一次性 addr2line → 定位函数与行;</li>
-      <li>取景:需要更多现场 → dfx=mmforensics / dfx=watchdog / REMOTE-BT 重跑;</li>
+      <li>取景:需要更多现场 → hbpwatch 数据断点 / NMI 回溯重跑;</li>
       <li>确认为根因:确定性复现(THREAD=single)+ 多启动取交集。</li>
     </ol>
 
-    <div class="callout">代码:<code>kernel/src/dfx/backtrace.rs</code>(帧指针行走,force-frame-pointers=yes)、<code>kernel/src/dfx/oops.rs</code>、<code>kernel/src/dfx/ksyms.rs</code> + build/gen-ksyms.py(生成器)。分歧:D-3。相关:<a href="memory.html">内存取证</a>(现场深化)、<a href="locks.html">锁调试</a>(看门狗联动)。</div>
+    <div class="callout">代码:<code>kernel/src/debug/backtrace.rs</code>(帧指针行走,force-frame-pointers=yes)、<code>kernel/src/debug/oops.rs</code>、<code>kernel/src/debug/ksyms.rs</code> + build/gen-ksyms.py(生成器)。分歧:D-3。相关:<a href="memory.html">内存取证</a>(现场深化)、<a href="locks.html">锁调试</a>(看门狗联动)。</div>
   </article>
 </div>
 </main>

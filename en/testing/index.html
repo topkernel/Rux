@@ -64,10 +64,12 @@
     <div class="grp">Debugging</div>
     <a href="../debugging/index.html">Debugging guide</a>
     <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
     <a href="../debugging/perf.html">Performance debugging</a>
     <a href="../debugging/locks.html">Lock debugging</a>
     <a href="../debugging/memory.html">Memory forensics</a>
-    <a href="../debugging/panic.html">Panic &amp; symbols</a><div class="grp">Guides</div>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
     <a href="../guides/getting-started.html">Getting started</a>
     <a href="../guides/development.html">Contributing</a>
     <a href="../guides/configuration.html">Kernel configuration</a>
@@ -97,7 +99,7 @@
       </div>
       <div class="card">
         <h3><span class="ico">🛡️</span>Stability</h3>
-        <p>Kernel suite (riscv64 2,601 / x86_64 2,414 all green), formal verification standing, desktop session gates (2100 s ×3, 45 minutes zero panic), the 22.04 GNOME 5/5 stability verification, census/heal self-correction.</p>
+        <p>Kernel suite (riscv64 2,601 / x86_64 2,414 all green), formal verification standing, desktop session gates (2100 s ×3, 45 minutes zero panic), the 22.04 GNOME 5/5 stability verification, the scheduling census record.</p>
         <a class="more" href="stability.html">Open →</a>
       </div>
       <div class="card">
@@ -147,7 +149,7 @@
     <ul>
       <li><b>In-kernel suite (make test)</b>: 76 test files across eight domains (memory / process / fs / ipc / signal / network / driver / syscall); all assertions run inside the QEMU guest (a kernel crate cannot host host-side <code>#[cfg(test)]</code>). The CI smoke gate (smoke.yml) runs the riscv64 leg on every push.</li>
       <li><b>Integration cluster</b>: multi-process unattended runs + probe matrix (integration-test-report.md); the GUI has a 23-check pixel/serial gate (<code>test/ubuntu-gui/verify.py</code>) with pixel-identical cross-boot comparison (convcheck).</li>
-      <li><b>Formal verification</b>: 1,190 host tests (118 property-test suites) binding on every push; Kani (164 proofs) / SPIN / Miri nightly (see the <a href="../security/index.html#formal">Security section</a>).</li>
+      <li><b>Formal verification</b>: 1,190 host tests (118 property-test suites) binding on every push; Kani (164 proofs) / SPIN / Miri nightly (see the <a href="../security/formal.html">Security section — formal verification</a>).</li>
       <li><b>6,850+ test cases</b> in the repository (in-kernel suites 2,601 riscv64 + 2,414 x86_64 + the LTP inventory 1,838 = 6,853, plus probes and benchmarks).</li>
     </ul>
 

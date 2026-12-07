@@ -50,10 +50,12 @@
     <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Debugging</div>
     <a href="../debugging/index.html">Debugging guide</a>
     <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
     <a href="../debugging/perf.html">Performance debugging</a>
     <a href="../debugging/locks.html">Lock debugging</a>
     <a href="../debugging/memory.html">Memory forensics</a>
-    <a href="../debugging/panic.html">Panic &amp; symbols</a><div class="grp">Performance</div>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Performance</div>
     <a href="../performance/index.html">Performance</a>
     <div class="grp">Security</div>
     <a href="../security/index.html">Security overview</a>
@@ -138,7 +140,7 @@
     <div class="callout"><b>Correctness bugs the same round found and fixed</b> (the performance gaps were hiding them): a stale-rsp0-at-free UAF (the fork bistability root cause); a call_rcu zero-grace callback firing; a wake-monitor staleness inversion; the fdreap per-tick 10 ms close stall; the mainline munmap final-TLB-flush loss (5b4a4bc7).</div>
     <div class="callout"><b>Why the large leads: design trade-offs, not missing safety features.</b>Code-level argument, item by item:
 <br><b>(1) Source of the wake/switch family gap (sem 11.5x / ctx-8 9.8x / ctx-2 10.1x / pipe 7.0x)</b> — the reference's per-CPU runqueues under KVM make every ping-pong roundtrip pay cross-core resched IPIs (vmexit + halt-exit, 2-5 µs each; the IPI send side alone measured 935-1139 ns). Rux's single global run queue (register D-1) plus the 120 µs polling idle window turns µs-scale handoffs into same-core, ZERO-IPI transfers (<code>sched/sched.rs</code> idle window, closegap lane measurements). This is queue topology winning under virtualization's cost structure.
-<br><b>(2) The safety machinery is fully present on exactly these paths</b>: the polling window's lost-wake impossibility is by protocol (flag-clear + SeqCst fence + recheck Dekker pairing, <code>sched.rs</code> idle loop); every enqueue carries wakewatch forensic stamps and schedstat wait accounting; all GRQ mutations run under the INV-LOCK-* lock discipline; RCU quiescent-state reporting runs at BOTH syscall entry and exit (<code>sync/rcu.rs</code>).
+<br><b>(2) The safety machinery is fully present on exactly these paths</b>: the polling window's lost-wake impossibility is by protocol (flag-clear + SeqCst fence + recheck Dekker pairing, <code>sched.rs</code> idle loop); every enqueue carries schedstat wait accounting, and each scheduling event leaves one word in the lock-free scheduler event ring (sched_ev); all GRQ mutations run under the INV-LOCK-* lock discipline; RCU quiescent-state reporting runs at BOTH syscall entry and exit (<code>sync/rcu.rs</code>).
 <br><b>(3) User-memory access safety matches the reference shape</b>: every uaccess (scalars included) goes through exception-table fixups (<code>arch/x86_64/uaccess.rs</code>) — bad pointers return EFAULT, never crash. x86 SMAP is currently not armed (honestly recorded, sec-r1), but its performance contribution to these cases is ~2 two-cycle instructions per copy (~1 ns) — 0.005% of the pipe gap's 20 µs scale — not the source of the lead; the semantics are preserved by the active exception-table path.
 <br><b>(4) fork/exec copy-on-write and teardown safety present</b>: fork's mmfork phase carries the full PTE write-protection (COW, per the forkprof decomposition); page-table freeing goes through an RCU grace period; fd lifetimes go through the retire queue (<code>fs/fdreap.rs</code>).
 <br><b>(5) The bug taxonomy corroborates</b>: every memory-corruption-class historical bug lived in audited unsafe code, zero in safe code (docs/architecture/safety-and-performance.md §2).

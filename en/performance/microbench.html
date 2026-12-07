@@ -51,10 +51,12 @@
     <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Debugging</div>
     <a href="../debugging/index.html">Debugging guide</a>
     <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
     <a href="../debugging/perf.html">Performance debugging</a>
     <a href="../debugging/locks.html">Lock debugging</a>
     <a href="../debugging/memory.html">Memory forensics</a>
-    <a href="../debugging/panic.html">Panic &amp; symbols</a><div class="grp">Performance</div>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Performance</div>
     <a href="../performance/index.html">Performance</a>
     <div class="grp">Security</div>
     <a href="../security/index.html">Security overview</a>
@@ -141,7 +143,7 @@
 
     <h2 id="cctx"><span class="anchor">§3</span>The context-switch cost anatomy (cctx segments, a mechanism note)</h2>
     <ul>
-      <li>The x86_64 switch machinery ~620 ns (schedule 125 + <b>the GRQ lock wait 102</b> + pick 96 + the mm switch 202–295 + FPU 34 + FS/GS 54 + GPRs ~22) — Linux's native switch machinery ~910 ns; the "GRQ lock wait" is the KVM tax on cross-vCPU locked instructions (Linux's per-rq lock pays it too — it does not mean the GRQ is slow), while the GRQ's in-lock work is counted separately: ≈60 ns production / 75–80 ns minimal bracket (tree work ~20–30 ns + D-1 bookkeeping). After the fdget borrow + getppid O(1), the pbench p2_ctxsw pipe ping-pong reads <b>0.090–0.105 µs</b>.</li>
+      <li>The x86_64 switch machinery ~620 ns (schedule 125 + <b>the GRQ lock wait 102</b> + pick 96 + the mm switch 202–295 + FPU 34 + FS/GS 54 + GPRs ~22) — Linux's native switch machinery ~910 ns; the "GRQ lock wait" is the KVM tax on cross-vCPU locked instructions (Linux's per-rq lock pays it too — it does not mean the GRQ is slow), while the GRQ's in-lock work is counted separately: 241–273 ns acquire→release (the pick segment 89–98 ns) (tree work ~20–30 ns + D-1 bookkeeping). After the fdget borrow + getppid O(1), the pbench p2_ctxsw pipe ping-pong reads <b>0.090–0.105 µs</b>.</li>
       <li>The wake-side segments (WK_SEL/WK_ENQ/WK_DISP/IPI_N/IPI_NS) and the GRQ-hold decomposition are on <a href="../architecture/scheduler.html#instruments">scheduler §8</a>; the NOHZ hostile-load A/B (0/10→11/12) on <a href="../architecture/interrupts.html#nohz">interrupts &amp; timers §6</a>.</li>
     </ul>
 

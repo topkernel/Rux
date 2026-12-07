@@ -64,10 +64,12 @@
     <div class="grp">调试</div>
     <a href="../debugging/index.html">调试指南</a>
     <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
     <a href="../debugging/perf.html">性能调试</a>
     <a href="../debugging/locks.html">锁调试</a>
     <a href="../debugging/memory.html">内存取证</a>
-    <a href="../debugging/panic.html">panic 与符号化</a><div class="grp">开发指南</div>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
     <a href="../guides/getting-started.html">快速入门</a>
     <a href="../guides/development.html">参与开发</a>
     <a href="../guides/configuration.html">内核配置</a>
@@ -115,12 +117,12 @@
     <ul>
       <li><b>CFS(fair.rs)</b>:vruntime = 实际运行时间 ×(NICE_0_LOAD/权重);<code>cfs_min_granularity_ns = 0.7 ms</code>(亦是唤醒粒度)、延迟窗 6 ms、tick 100 Hz;pick 时把本 CPU 不能跑的条目抬出 timeline 再插回,<code>min_vruntime</code> 取完整树最左(防止抹掉睡眠者信用)。</li>
       <li><b>实测等待唤醒抢占门(D-14)</b>:唤醒无空闲 CPU 时,仅当被唤醒者的实测等待 ≥ 6 ms 窗口才抢占正在运行的任务 —— 替代 Linux 内核的 vruntime 信用比较(后者会被 Rux 的 vruntime 调整骗过)。</li>
-      <li><b>wakewatch</b>:唤醒→运行延迟取证仪(1024 槽旁表 + pick-skip 原因旁表),是唤醒停滞(WAKE-STRANDED)问题归因的常备工具。</li>
+      <li>调度事件普查:唤醒被拒、唤醒后滞留、被抢占后未入队三类计数,合并门禁带值 8±2 / 32±4。</li>
       <li>GRQ 锁为类型化锁键保护(<a href="#d11">D-11</a>,嵌套关系是编译事实)。</li>
     </ul>
     <h3>关键数字</h3>
     <ul>
-      <li>GRQ 临界区(测量校正后):<b>生产 ≈60 ns、最小括号实测 75–80 ns</b>(记账出锁改造后);树操作 ~20–30 ns/次且锁内零分配。<b>锁等待 70–84 ns 是 KVM 对跨 vCPU locked 指令的税</b>(Linux 的 per-rq 锁同样交税,不表示 GRQ 慢)。门禁基准范围跟踪的调用点 IF=0 段均值(关中断→恢复,<b>含锁获取等待</b>与临界区工作):2786 ns @ 样本数 630 万(允许范围 2786 ns,负载耦合族 0.6–5.4 µs);对 1.26 亿次系统调用的大规模启动持平 → 体积耦合而非争用受限(≤4 vCPU 场景)。</li>
+      <li>GRQ 精确持锁(获取→释放):<b>241–273 ns</b>;分段为记账 110–122 / 出队 58–64 / 拾取 89–98 / 归属发布 68–77 ns;树操作 ~20–30 ns/次且锁内零分配。<b>锁等待 70–84 ns 是 KVM 对跨 vCPU locked 指令的税</b>(Linux 的 per-rq 锁同样交税,不表示 GRQ 慢)。门禁基准范围跟踪的调用点 IF=0 段均值(关中断→恢复,<b>含锁获取等待</b>与临界区工作):2786 ns @ 样本数 630 万(允许范围 2786 ns,负载耦合族 0.6–5.4 µs);对 1.26 亿次系统调用的大规模启动持平 → 体积耦合而非争用受限(≤4 vCPU 场景)。</li>
       <li>调度事件普查(启动期调度事件的计数器)在每次合格的静默启动中精确一致:TERM-DESCHED <b>8</b>(允许范围 8±2)、WAKE-REFUSED <b>32</b>(允许范围 32±4)。</li>
       <li>上下文切换三杠杆(FSGSBASE 393 ns/切换 + 惰性 FPU + PCID 门控)后:<code>lat_ctx -s64 2</code> <b>4.97→2.07 µs(−58%)</b>;lmbench 同机 <b>1.98 vs 6.71 µs(3.39×)</b>;缺页延迟 0.029–0.031 vs 0.0702 µs(2.26–2.45×,累计 16.1×)。</li>
       <li>D-14 生效后:74 字节 unix 流记录的"唤醒—抢占—切换"往返序列 ~275 µs → 对标 Linux ~2.5 µs;p5 IPC 族 <b>10–18×</b>。</li>
@@ -135,7 +137,7 @@
       <li><b>启动三段式</b>:memblock(双区表)→ fixmap → zone/buddy;Sv39 布局常量与 Linux 一致(PAGE_OFFSET/VMALLOC/vmemmap/TASK_SIZE)。</li>
       <li><b>vmemmap 页描述符</b>:64 字节 cache 行对齐的 <code>Page</code>,pfn↔page O(1);buddy MAX_ORDER=10,order-0 走 per-CPU pageset(PCP)快路径零 zone 锁。</li>
       <li><b>small_alloc(magazine 缓存)</b>:8 个 2 幂类(8..1024B)+ per-CPU magazine(深 16),类锁只在成批 refill/flush 时取一次;每 slab 页一比特 free 路由,清位先于还页 —— 陈旧指针落 tripwire 而非静默破坏。起源:OH 首帧 ~21.3 万个净活小对象曾使分配器停滞(852MB/992MB 窗口)。</li>
-      <li><b>打包内核栈 slab(D-2,x86_64)</b>:80KB 槽/256KB 块 + 旁表,85.3KB/栈 vs 128KB,99.9% 槽打包,史上最深 3445 活任务零 canary 命中。</li>
+      <li><b>带护栏页的任务内核栈</b>:栈长为参考内核的 THREAD_SIZE(16 KiB);x86_64 上映射进专用内核 VA 竞技场,每个栈下方是一页只读的探测页和一页不映射的页 —— 栈溢出的第一批越界写落在只读页上,是一次可交付、可定位的缺页,更深的写撞上不映射页即硬停,而不是静默写穿到相邻栈;槽位经空闲链表复用,复用时做 TLB 刷新。装不进 16 KiB 的调用链都在源头修掉(按值返回的 14.8 KB <code>Task</code>、栈上 16 KiB 的 ELF 读缓冲、批处理的内联数组、系统调用路径上的 PATH_MAX 缓冲等),不靠加大栈。</li>
       <li><b>页缓存</b>:全局 slot 表无锁读 + 每 inode 自旋锁;容量下限 32MB、软上限 = 受管 RAM 一半(旧固定 32MB 上限曾使 OH 库加载每缺页 ~1.5s)。</li>
       <li><b>延迟释放环(D-16)</b>:MmStruct/Task 释放进 16384 项环、1500 ms 墙钟排水 —— 回收延迟有界且与调度活动无关。</li>
       <li><b>per-mm PTE 锁</b>:全局 epoch + 每 mm 自旋的 split 模式(取代曾让 fork-walk 独占全机的全局 PTE 锁);叶子表直走 unmap:mmap 平均 72 µs→27–32 µs、munmap 体 177→52 µs。</li>
@@ -219,8 +221,8 @@
       <li><b>统一 trace-event 框架(D-15)</b>:单声明表一行 = 组/名/id/print fmt/字段/typed 记录函数;tracefs(<code>/sys/kernel/tracing</code>)文件树与字节格式逐字节对齐 Linux(tracing_on/trace/trace_pipe/set_event/snapshot/events/*/enable…)。当前 <b>100 事件 / 17 组</b>(sched 9、rux 20、ext4 7、net/binder 各 5、input 4、kmem 4、raw_syscalls/irq/exceptions/block/jbd2 各 2、vmscan/timer/signal/printk/oom 各 1);完整清单与用法见 <a href="../debugging/tracepoints.html">tracepoint 框架</a>。</li>
       <li><b>门禁成本实测</b>:禁用点编译为一个 load+test+branch(release 反汇编逐点验证);启用后 <b>+13–19 ns/记录</b>;镜像价 +0.18%。</li>
       <li><b>kallsyms(D-3)</b>:编译期符号表入 .rodata(2.4MB 名 + 0.7MB 索引 @ ~22.6k 符号),零启动开销,/proc/kallsyms 标准行。</li>
-      <li><b>调度事件普查 + heal</b>:每任务逐字段 tick 观测 + 幻影 preempt 判定 + 20 ms 饥饿界;IF=0 占机 <b>25.7%→20.4%</b>,最长关中断段 594–599 ms 一次性 → <b>6–9 ms</b>,WAKE-STRANDED 233→31。</li>
-      <li><b>dfx= 开关表冻结在 49 项</b>(遗留,已部分迁移为事件武装别名):新观测一律 tracepoint 化。</li>
+      <li><b>调度事件普查</b>:唤醒被拒、唤醒后滞留、被抢占后未入队逐类计数,合并门禁带值 8±2 / 32±4;IF=0 占机与最长关中断段同样是带值门禁。</li>
+      <li><b>dfx= 开关表已删除</b>:观测一律 tracepoint 化,kprobes / ftrace / perf_event / eBPF 是它的运行时扩展。</li>
     </ul>
 
     <!-- ================= 三架构 ================= -->
@@ -250,7 +252,7 @@
           <tr><td><b>D-8</b></td><td><b>直写 jbd2 commit</b>(无重放窗/无 revoke-cancel):每 unlink/rmdir 的 8–12 次同步往返消失(p6_mkdrmdir 52–58 ms → 个位数 ms);磁盘格式未变,恢复 = e2fsck。</td></tr>
           <tr><td><b>D-9</b></td><td><b>secure-exec 的 LD_* 环境清洗</b>:AT_SECURE 下内核安装 envp 前删除全部 LD_*(libc 无关的纵深防御)。可见差异:/proc/&lt;pid&gt;/environ 不列 LD_*。</td></tr>
           <tr><td><b>D-10</b></td><td><b>Result 型内部错误 API</b>(Errno 枚举,负 errno 每调用链恰一次):file-locks/xattr/VFS inode-op 表已转。</td></tr>
-          <tr><td><b>D-11</b></td><td><b>类型化锁键</b>:嵌套关系 = trait impl 表,反向获取不编译,零运行时。已用于 GRQ、futex 桶、等待槽。</td></tr>
+          <tr id="d11"><td><b>D-11</b></td><td><b>类型化锁键</b>:嵌套关系 = trait impl 表,反向获取不编译,零运行时。已用于 GRQ、futex 桶、等待槽。</td></tr>
           <tr><td><b>D-12</b></td><td><b>ext4 读缺失窗口批填</b>:一次往返填整 miss 窗,连续段合并 ≤64 块/128KiB —— 桌面级镜像可启动的前提(TCG 每页同步提交曾 ~1.8 ms)。代价:miss 路径在 EXT4_BIG_LOCK 下(正确性优先)。</td></tr>
           <tr><td><b>D-13</b></td><td><b>批量元数据发布 + 释放即弃</b>:PUB_BATCH=64 批排 + forget 死块 + 全块覆写免读。p6_mkdrmdir 29,796→2,107 µs、p99 54→16.4 ms。</td></tr>
           <tr><td><b>D-14</b></td><td><b>实测等待唤醒抢占门</b>:≥6 ms 窗才 poke 忙 CPU。74B unix 流 275 µs→~2.5 µs,p5 族 10–18×。代价:亚 6ms 乒乓唤醒延迟受切片届期约束。</td></tr>

@@ -44,10 +44,12 @@
     <a href="kernel-lock.html">锁序不变量</a><div class="grp">调试</div>
     <a href="../debugging/index.html">调试指南</a>
     <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
     <a href="../debugging/perf.html">性能调试</a>
     <a href="../debugging/locks.html">锁调试</a>
     <a href="../debugging/memory.html">内存取证</a>
-    <a href="../debugging/panic.html">panic 与符号化</a><div class="grp">性能</div>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">性能</div>
     <a href="../performance/index.html">性能总览</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -139,8 +141,8 @@
 
     <h2 id="kstack"><span class="anchor">§6</span>打包内核栈 slab(D-2,x86_64)</h2>
     <ul>
-      <li>256KB order-6 块内切分三个 80KB 槽 + 旁表槽位映射 + 空块回收;每栈占用 85.3KB,对比 128KB 幂等分配 —— 在 launcher 底线任务规模(栈占 904MB 窗口的 42%)下节省约 115MB;实测槽打包率 99.9%(kb=981/ks=2941);最深启动 3445 活任务零 canary 命中。</li>
-      <li><b>架构门控的理由</b>:打包仅对非 2 幂请求尺寸有收益,80KB 槽的 ~15KB 深度裕量是 x86_64 实测值 —— riscv64 测试内核嵌套更深(未门控首版在 riscv64 破坏相邻堆数据:getpriority PRIO_PGRP 读出污染 nice,套件 1094/1096)。riscv64 与未测架构编译期整体剔除,保留 128KB 基准;Kernel.toml <code>kernel_stack_size_x86_64 = 81920</code> + build.rs 按架构选取 + 编译期槽位适配断言。门控后 riscv64 套件 1096/1096。</li>
+      <li><b>带守护页的 vmalloc 内核栈</b>:每任务栈 16 KiB,映射在专用 vmalloc 区,栈底是一个未映射的守护页 —— 栈溢出立即成为可定位的缺页,而不是静默写穿相邻栈;释放经宽限期延迟回收。栈尺寸对齐参考内核的 THREAD_SIZE。</li>
+      
       <li>已知代价:旁表叶锁位于快路径;每块 6.7% 尾部浪费。</li>
     </ul>
 
@@ -190,7 +192,7 @@
     <ul>
       <li>评分按 oom_badness 形态:<code>points = resident_pages + oom_score_adj × totalpages / 1000</code>(review 4.14 将基线自 total_vm 升级为常驻页 —— 纯 total_vm 基线下,一次性 mmap 巨型区域的进程在被杀前耗尽内存;total_vm 仅作无计数器 mm 的回退);跳过内核线程/PID 1/oom_score_adj ≤ −1000。</li>
       <li><b>OOM_LOCK</b> 串行化 out_of_memory(review 4.13:无锁时 kswapd 与直接回收并发触发,各自 SIGKILL 自己的受害进程并竞写 OomControl);mm 经 address_space_arc() 钉住(Arc 释放必须位于 pid 哈希桶锁之外 —— 末引用释放运行 mm 拆卸,可能调度)。</li>
-      <li><b>取证</b>:dfx=ledger 分类全部受管页(自由链/孤儿/保留/页表[PT_LEDGER 精确位图]/anon/cow/mapped_file/lru_file)并回总和 zone 计数器,差额以显式 mismatch 行打印 —— 判定真耗尽或记账漂移的依据。</li>
+      <li><b>取证</b>:rux:ledger 分类全部受管页(自由链/孤儿/保留/页表[PT_LEDGER 精确位图]/anon/cow/mapped_file/lru_file)并回总和 zone 计数器,差额以显式 mismatch 行打印 —— 判定真耗尽或记账漂移的依据。</li>
     </ul>
 
     <h2 id="cpulocal"><span class="anchor">§13</span>类型化 per-CPU 存储 CpuLocal&lt;T,N&gt;(D-7)</h2>
@@ -222,7 +224,7 @@
     </table></div>
     <p class="callout">诚实差距登记:mprotect 4MB 2.36 vs 0.23 µs(10×);匿名随机写缺页 1.7×(路径合并后);pthread create+join ~6×(读数受负载污染);SC 差异在 ±15% 内属噪声(报告自身口径)。</p>
 
-    <div class="callout">代码:<code>kernel/src/mm/</code>(allocator / buddy_allocator / page_alloc / pcp / small_alloc / slab / page_cache / vmscan / kswapd / oom_kill / vma / swap 等)。分歧登记:D-2/D-7/D-16/D-20。不变量:INV-PCP-1..3、INV-COW-1..5。仪器:dfx=mmforensics、dfx=ledger、fsw、VscanCensus(见<a href="../debugging/memory.html">内存取证</a>)。</div>
+    <div class="callout">代码:<code>kernel/src/mm/</code>(allocator / buddy_allocator / page_alloc / pcp / small_alloc / slab / page_cache / vmscan / kswapd / oom_kill / vma / swap 等)。分歧登记:D-2/D-7/D-16/D-20。不变量:INV-PCP-1..3、INV-COW-1..5。仪器:rux:ledger、rux:memwatch、fsw、VscanCensus(见<a href="../debugging/memory.html">内存取证</a>)。</div>
   </article>
 </div>
 </main>

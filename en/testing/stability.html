@@ -64,10 +64,12 @@
     <div class="grp">Debugging</div>
     <a href="../debugging/index.html">Debugging guide</a>
     <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
     <a href="../debugging/perf.html">Performance debugging</a>
     <a href="../debugging/locks.html">Lock debugging</a>
     <a href="../debugging/memory.html">Memory forensics</a>
-    <a href="../debugging/panic.html">Panic &amp; symbols</a><div class="grp">Guides</div>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
     <a href="../guides/getting-started.html">Getting started</a>
     <a href="../guides/development.html">Contributing</a>
     <a href="../guides/configuration.html">Kernel configuration</a>
@@ -81,7 +83,7 @@
 
   <article class="doc-main">
     <h1>Stability</h1>
-    <div class="sub">Functional-correctness base · runtime gates · self-correction · adjudication discipline</div>
+    <div class="sub">Functional-correctness base · runtime gates · gated readings · adjudication discipline</div>
 
     <h2 id="suite"><span class="anchor">§1</span>Functional-correctness base</h2>
     <div class="tbl-wrap">
@@ -99,7 +101,7 @@
       <li>All assertions run inside the QEMU guest (a kernel crate cannot host host-side <code>#[cfg(test)]</code> — a no_std + own-panic-path constraint).</li>
       <li><b>CI smoke gate</b> (smoke.yml): the riscv64 suite + proptest on every push; the GUI carries a separate 23-check pixel/serial gate.</li>
       <li><b>Integration cluster</b>: multi-process unattended runs + probe matrix (integration-test-report.md).</li>
-      <li>Formal verification standing (164 Kani proofs / 118 property-test suites / 4 SPIN models / Miri) — see the <a href="../security/index.html#formal">Security section §4</a>.</li>
+      <li>Formal verification standing (164 Kani proofs / 118 property-test suites / 4 SPIN models / Miri) — see the <a href="../security/formal.html">the formal-verification page</a>.</li>
     </ul>
 
     <h2 id="uptime"><span class="anchor">§2</span>Runtime and desktop session gates</h2>
@@ -112,10 +114,10 @@
       <li><b>riscv64 boot-parameter matrix 16/16</b>: smp{2,4,6,8} × mem{1,2,4,8}G — all sixteen cells boot clean to a shell, zero panics and zero hangs (before the matrix was rolled out, several cells panicked or hung).</li>
     </ul>
 
-    <h2 id="heal"><span class="anchor">§3</span>Self-correction (census + heal)</h2>
+    <h2 id="heal"><span class="anchor">§3</span>Stability readings (gated standing metrics)</h2>
     <ul>
-      <li>Per-task per-field tick observation + phantom preempt-count adjudication (200 consecutive ticks; legitimate brackets are microsecond-scale) + a 20 ms starvation bound + a softirq dispatch-latency gate.</li>
-      <li>Measured: 64.5k/52.1k heals totaling 605 ms, <b>model-vs-reality MISS=0</b>; IF=0 share 25.7% → <b>20.4%</b>; longest closed cli segment 594–599 ms one-shot → <b>6–9 ms</b>; WAKE-STRANDED <b>233 → 31</b>.</li>
+      <li>The scheduler has no self-repair path: run-queue invariants are asserted at their use sites, a violation is a panic, and a fix lands only at the source. Scheduler hot paths print nothing; diagnostic evidence is one word in a lock-free event ring.</li>
+      <li>Interrupts-off time is metered by the IF=0 EFLAGS-pair probe: its share of machine time and the longest closed segment are banded merge-gate values.</li>
       <li>Every qualified quiet boot reads the same census exactly (TERM-DESCHED 8, WAKE-REFUSED 32) — stability itself is a gated standing metric.</li>
     </ul>
 
@@ -124,7 +126,7 @@
       <li><b>Flake isolation</b>: new failures isolated-rerun 2× before adjudication (host-load timeout/precision families: accept02, getrusage04, kill02, genfmod, rename/statfs); the perf gate follows the same rule (rerun once before calling a regression).</li>
       <li><b>NOT-OURS ledger</b>: the same binaries run on the host Linux kernel; identical failures are test/environment issues.</li>
       <li><b>Instrument misdiagnoses archived</b>: PTGUARD/FREEGUARD false positives (mapcount=−1 is the PAGE_MAPCOUNT_BIAS sentinel), the first PT_LEDGER false double-free + a real frame leak, a GRQ race theory that was wrong — negative results with receipts stay in the record.</li>
-      <li><b>The panic surface is designed</b>: every fired panic instance retired with a regression test (the UTF-8 printer family, negative-memo null deref, mmprof slot namespace, and more) — see the <a href="../security/index.html#panic">Security section §6</a>.</li>
+      <li><b>The panic surface is designed</b>: every fired panic instance retired with a regression test (the UTF-8 printer family, negative-memo null deref, mmprof slot namespace, and more) — see the <a href="../security/hardening.html#stories">the kernel self-protection page §6</a>.</li>
     </ul>
   </article>
 </div>

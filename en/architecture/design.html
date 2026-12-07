@@ -64,10 +64,12 @@
     <div class="grp">Debugging</div>
     <a href="../debugging/index.html">Debugging guide</a>
     <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
     <a href="../debugging/perf.html">Performance debugging</a>
     <a href="../debugging/locks.html">Lock debugging</a>
     <a href="../debugging/memory.html">Memory forensics</a>
-    <a href="../debugging/panic.html">Panic &amp; symbols</a><div class="grp">Guides</div>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
     <a href="../guides/getting-started.html">Getting started</a>
     <a href="../guides/development.html">Contributing</a>
     <a href="../guides/configuration.html">Kernel configuration</a>
@@ -114,12 +116,12 @@
     <ul>
       <li><b>CFS (fair.rs)</b>: vruntime = runtime ×(NICE_0_LOAD/weight); <code>cfs_min_granularity_ns = 0.7 ms</code> (also the wakeup granularity), a 6 ms latency window, 100 Hz ticks; pick lifts non-runnable entries out of the timeline and reinserts them; <code>min_vruntime</code> takes the whole tree's leftmost (never erasing a sleeper's credit).</li>
       <li><b>The measured-wait wakeup preemption gate (D-14)</b>: a wakeup with no idle CPU pokes the busy CPU only when the wakee's measured wait ≥ 6 ms — replacing Linux's vruntime-credit comparison (which Rux's vruntime adjustments would fool every time).</li>
-      <li><b>wakewatch</b>: a wake→run latency forensics instrument (1024-slot side table + a pick-skip reason table).</li>
+      <li>the scheduling census: wake-refused, wake-stranded and term-desched counters, banded by the merge gate at 8±2 / 32±4.</li>
       <li>The GRQ lock is protected by typed lock keys (<a href="#d11">D-11</a> — nesting is a compile-time fact).</li>
     </ul>
     <h3>Key numbers</h3>
     <ul>
-      <li>GRQ critical section (post measurement-correction): <b>production ≈60 ns, minimal-bracket measured 75–80 ns</b>. Tree work ~20–30 ns per mutation, zero allocation under the lock. <b>The 70–84 ns lock wait is the KVM tax on cross-vCPU locked instructions</b> (Linux's per-rq lock pays it too — it is not the GRQ being slow). The gate band tracks the call-site IF=0 span average (irqsave→restore, <b>including lock-acquisition wait</b> and critical-section work): 2786 ns @ n=6.3M; flat across a 126.0M-syscall boot → size-coupled, not contention-bound (at ≤4 vCPUs).</li>
+      <li>Exact GRQ hold (acquire→release): <b>241–273 ns</b>; segments: accounting 110–122 / dequeue 58–64 / pick 89–98 / ownership publish 68–77 ns. Tree work ~20–30 ns per mutation, zero allocation under the lock. <b>The 70–84 ns lock wait is the KVM tax on cross-vCPU locked instructions</b> (Linux's per-rq lock pays it too — it is not the GRQ being slow). The gate band tracks the call-site IF=0 span average (irqsave→restore, <b>including lock-acquisition wait</b> and critical-section work): 2786 ns @ n=6.3M; flat across a 126.0M-syscall boot → size-coupled, not contention-bound (at ≤4 vCPUs).</li>
       <li>Boot census reads exactly, on every qualified quiet boot: TERM-DESCHED <b>8</b> (band 8±2), WAKE-REFUSED <b>32</b> (band 32±4).</li>
       <li>Three context-switch levers (FSGSBASE 393 ns/switch + lazy FPU + CPUID-gated PCID): <code>lat_ctx -s64 2</code> <b>4.97→2.07 µs (−58%)</b>; same-test platform lmbench <b>1.98 vs 6.71 µs (3.39×)</b>.</li>
       <li>With D-14: the 74-byte unix-stream wake/preempt/switch round trip ~275 µs → ~2.5 µs; the p5 IPC family <b>10–18×</b>.</li>
@@ -133,7 +135,7 @@
       <li><b>Three-stage boot</b>: memblock (dual-region table) → fixmap → zone/buddy; Sv39 layout constants match Linux (PAGE_OFFSET/VMALLOC/vmemmap/TASK_SIZE).</li>
       <li><b>vmemmap</b>: a 64-byte cache-line-aligned <code>Page</code> per physical page, pfn↔page O(1); buddy MAX_ORDER=10, order-0 through the per-CPU pageset (PCP) with zero zone locks.</li>
       <li><b>small_alloc (magazine)</b>: 8 power-of-two classes (8..1024B) + a per-CPU magazine (depth 16); class locks are taken only for batched refill/flush; one free bit per slab page, cleared before the page returns — a stale pointer lands on the buddy-side sentinel instead of corrupting silently.</li>
-      <li><b>Packed kernel-stack slab (D-2, x86_64)</b>: 80KB slots in 256KB blocks + a side table; 85.3KB/stack vs 128KB, 99.9% slot packing, 3,445 live tasks (deepest recorded) with zero canary hits.</li>
+      <li><b>Task kernel stacks with guard pages</b>: the stack is the reference THREAD_SIZE (16 KiB); on x86_64 it is mapped into a dedicated kernel-VA arena with a read-only detector page and an unmapped page below every stack — the first overflowing writes land on the read-only page as a deliverable, locatable page fault, deeper writes hit the unmapped page and stop, instead of a silent write-through into the neighbouring stack. Slots recycle through a free list with a TLB flush on reuse. Every call chain that did not fit 16 KiB was fixed at the source (the 14.8 KB <code>Task</code> returned by value, 16 KiB on-stack ELF read buffers, inline batch arrays, PATH_MAX buffers on syscall paths) — never by growing the stack.</li>
       <li><b>Page cache</b>: lockless global slot-table reads + per-inode spinlocks; floor 32MB, soft cap half of managed RAM (a fixed 32MB cap once made OH library loads cost ~1.5 s per fault).</li>
       <li><b>Deferred-free ring (D-16)</b>: MmStruct/Task free into a 16,384-slot global ring drained on a 1500 ms wall clock — bounded reclamation latency independent of scheduling.</li>
       <li><b>Per-mm PTE lock</b>: a global epoch (read side of an RwSpinlock) + per-mm spinlock split mode, replacing a global PTE lock that let fork-walks monopolize the machine; leaf-table direct unmap: mmap 72 µs→27–32 µs, munmap body 177→52 µs.</li>
@@ -212,8 +214,8 @@
       <li><b>The unified trace-event framework (D-15)</b>: one declaration-table row = group/name/id/print-fmt/fields/typed record function; the tracefs (<code>/sys/kernel/tracing</code>) tree and byte formats align exactly (tracing_on/trace/trace_pipe/set_event/snapshot/events/*/enable…). Currently <b>100 events / 17 groups</b> (sched 9, rux 20, ext4 7, net and binder 5 each, input 4, kmem 4, raw_syscalls/irq/exceptions/block/jbd2 2 each, vmscan/timer/signal/printk/oom 1 each); the complete inventory and usage live on <a href="../debugging/tracepoints.html">Tracepoints</a>.</li>
       <li><b>Measured gate cost</b>: disabled sites compile to one load+test+branch (verified point by point in release disassembly); enabling costs <b>+13–19 ns/record</b>; image cost +0.18%.</li>
       <li><b>kallsyms (D-3)</b>: a compile-time symbol table in .rodata (2.4MB names + 0.7MB index @ ~22.6k symbols), zero boot cost, standard /proc/kallsyms lines.</li>
-      <li><b>census + heal</b>: per-task per-field tick observation + phantom-preempt adjudication + a 20 ms starvation bound; IF=0 share <b>25.7%→20.4%</b>, longest cli segment 594–599 ms one-shot → <b>6–9 ms</b>, WAKE-STRANDED 233→31.</li>
-      <li><b>The dfx= switch table is frozen at 49 entries</b> (legacy, partly migrated into event-arming aliases): new observability is tracepoint-only.</li>
+      <li><b>The scheduling census</b>: wake-refused, wake-stranded and term-desched counted per class, banded by the merge gate at 8±2 / 32±4; the IF=0 share and the longest interrupts-off segment are banded gates as well.</li>
+      <li><b>The dfx= switch table is removed</b>: observability is tracepoint-only, with kprobes / ftrace / perf_event / eBPF as its run-time extension.</li>
     </ul>
 
     <div class="mod-anchor" id="archs"></div>
@@ -241,7 +243,7 @@
           <tr><td><b>D-8</b></td><td><b>Direct-write jbd2 commit</b> (no replay window, no revoke-cancel): the 8–12 synchronous round trips per unlink/rmdir are gone (p6_mkdrmdir 52–58 ms → single-digit ms); on-disk format unchanged, recovery = e2fsck.</td></tr>
           <tr><td><b>D-9</b></td><td><b>LD_* environment scrubbing for secure-exec</b>: at AT_SECURE the kernel deletes all LD_* before installing envp (libc-independent defense in depth). Visible difference: /proc/&lt;pid&gt;/environ omits LD_*.</td></tr>
           <tr><td><b>D-10</b></td><td><b>Result-typed internal error API</b> (an Errno enum, negative errno mapped exactly once per call chain): file-locks, xattr and the VFS inode-op tables converted.</td></tr>
-          <tr><td><b>D-11</b></td><td><b>Typed lock keys</b>: nesting = a trait-impl table; acquiring in reverse does not compile, zero runtime. Used by the GRQ, futex buckets and wait slots.</td></tr>
+          <tr id="d11"><td><b>D-11</b></td><td><b>Typed lock keys</b>: nesting = a trait-impl table; acquiring in reverse does not compile, zero runtime. Used by the GRQ, futex buckets and wait slots.</td></tr>
           <tr><td><b>D-12</b></td><td><b>ext4 read-miss window batch fill</b>: one round trip fills the whole miss window, contiguous segments merged into ≤64-block/128KiB requests — the prerequisite for desktop-scale images (per-page synchronous commits cost ~1.8 ms under TCG). Cost: the miss path holds EXT4_BIG_LOCK (correctness first).</td></tr>
           <tr><td><b>D-13</b></td><td><b>Batched metadata publication + discard-on-free</b>: PUB_BATCH=64 batching + forgetting dead blocks + full-block overwrite without reads. p6_mkdrmdir 29,796→2,107 µs, p99 54→16.4 ms.</td></tr>
           <tr><td><b>D-14</b></td><td><b>The measured-wait wakeup preemption gate</b>: poke a busy CPU only when the wakee's measured wait ≥6 ms. 74-byte unix streams 275 µs→~2.5 µs, p5 family 10–18×. Cost: sub-6ms ping-pong wakeups wait for slice expiry.</td></tr>

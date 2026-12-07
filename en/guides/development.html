@@ -64,10 +64,12 @@
     <div class="grp">Debugging</div>
     <a href="../debugging/index.html">Debugging guide</a>
     <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
     <a href="../debugging/perf.html">Performance debugging</a>
     <a href="../debugging/locks.html">Lock debugging</a>
     <a href="../debugging/memory.html">Memory forensics</a>
-    <a href="../debugging/panic.html">Panic &amp; symbols</a><div class="grp">Guides</div>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
     <a href="getting-started.html">Getting started</a>
     <a class="on" href="development.html">Contributing</a>
     <a href="configuration.html">Kernel configuration</a>
@@ -127,7 +129,7 @@
         <thead><tr><th>Domain</th><th>Guarded metrics</th></tr></thead>
         <tbody>
           <tr><td>Memory allocation / reclaim</td><td>small_alloc class-lock sections ≤ ~25M/boot, REST share ≤10%, no reclaim slow-path emergence, zone free floor unchanged</td></tr>
-          <tr><td>Scheduler</td><td>GRQ critical section ≈60 ns (production) / 75–80 ns (minimal bracket), IF=0 span avg 2786 ns (measured 2786), census / wake→pick / context-switch cost in band</td></tr>
+          <tr><td>Scheduler</td><td>GRQ critical section 241–273 ns (acquire→release), pick segment 89–98 ns, IF=0 span avg 2786 ns (measured 2786), census / wake→pick / context-switch cost in band</td></tr>
           <tr><td>Filesystem hot paths</td><td>pbench fs rows (stat/mkdir+rmdir/unlink/write+fsync) within the allowed band, no new sync-write classes, buffer-cache hit rate ≥ baseline</td></tr>
           <tr><td>Interrupts / IRQ paths</td><td>IF=0 share within the allowed band (currently 20.4%±3pp), closed cli segments 3–7 ms class, no new IRQ-OFF print classes</td></tr>
           <tr><td>IPC</td><td>pipe / unix round-trip medians within the allowed band, truesize/writev path not regressed, connect-storm volumes within the allowed band</td></tr>

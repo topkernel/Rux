@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>kprobes 与 ftrace · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=19">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="index.html">调试</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="dynamic.html">中文</a><a href="../en/debugging/dynamic.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+  <aside class="doc-side">
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">调试</div>
+    <a href="index.html">调试指南</a>
+    <a href="tracepoints.html">tracepoint 框架</a>
+    <a href="perf.html">性能调试</a>
+    <a href="locks.html">锁调试</a>
+    <a href="memory.html">内存取证</a>
+    <a href="panic.html">panic 与符号化</a>
+    <a href="lockup.html">锁死检测与 panic 取证</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>kprobes 与 ftrace</h1>
+    <div class="sub">运行时在任意内核函数上插桩:tracefs 的 <code>kprobe_events</code>、函数跟踪器、<code>perf_event_open</code> 与 eBPF · 实现 <code>kernel/src/trace/</code>、<code>kernel/src/bpf/</code>、<code>kernel/src/perf/</code></div>
+
+    <div class="callout"><b>一句话:</b>静态 tracepoint 覆盖预先声明的 100 个观测点(<a href="tracepoints.html">tracepoint 框架</a>);kprobe 与 ftrace 覆盖其余任意函数。接口、文件名与输出格式照参考内核的 tracefs 语义。整组设施由编译期特性 <code>debug-active</code> 编入(<code>DEBUG=1</code> 一并编入但不武装),release 默认不含。</div>
+
+    <h2 id="engine"><span class="anchor">§1</span>断点-单步-重装引擎</h2>
+    <p>kprobes、kretprobes 与 ftrace 共用同一套引擎(D-33):</p>
+    <ul>
+      <li><b>安装</b>:先在地址表里发布探针条目(地址、原始字节、描述),再经 fixmap 的文本别名把断点写进目标指令 —— 先发布、后打补丁,竞争中的 CPU 要么读到未改写的字节,要么查到有效条目(INV-KPROBE-2)。</li>
+      <li><b>命中</b>:处理函数按地址查表(无锁读、槽位不复用),记录事件,恢复原始字节,回退 pc,武装单步。</li>
+      <li><b>原地单步</b>:被断点覆盖的原指令<b>在原地址</b>执行(x86_64 用 TF 标志;riscv64 没有管理态单步,由命中处理函数模拟已解码的序言类指令),随后重装断点。</li>
+    </ul>
+    <p>参考内核把被替换的指令拷进单独的单步缓冲区外联执行,因此需要指令长度解码器和重定位分类器。原地单步两样都不需要,用户可见行为相同;无法探测的指令在安装时即返回 <code>EINVAL</code>。未安装探针时调用点零成本 —— 没有探针就没有被改写的字节。kretprobe 改写返回地址(x86_64 的栈槽、riscv64 的 <code>ra</code>),把实例压入每任务栈,经汇编 trampoline 弹出并记录出口事件(入口参数 + <code>$retval</code>)后返回原调用者。</p>
+
+    <h2 id="kprobes"><span class="anchor">§2</span>kprobes 与 kretprobes</h2>
+    <p>语法与参考内核一致,事件只有 <code>kprobes</code> 一个组:</p>
+    <pre><code>p[:[GRP/]NAME] SYMBOL[+OFFS] [FETCHARGS...]
+r[MAXACTIVE][:[GRP/]NAME] SYMBOL[+OFFS] [FETCHARGS...]
+-:[GRP/]NAME                       <span class="c"># 删除</span>
+<span class="c"># FETCHARGS: [NAME=]SRC[:TYPE];SRC 为 %REG / argN / $retval / $stackN / +OFFS(%REG)</span></code></pre>
+    <pre><code>cd /sys/kernel/tracing
+echo 'p:myprobe &lt;symbol&gt; arg0' &gt; kprobe_events   <span class="c"># SYMBOL 取自 /proc/kallsyms</span>
+echo 'r:myret &lt;symbol&gt; $retval' &gt; kprobe_events
+echo 1 &gt; events/kprobes/myprobe/enable
+cat trace | grep myprobe
+echo '-:myprobe' &gt; kprobe_events                   <span class="c"># 先恢复指令字节,再注销事件</span></code></pre>
+    <p>动态事件并入既有 tracefs 框架:同一个环(<code>trace::record</code>)、同样的 <code>enable</code>/<code>format</code> 文件、同样出现在 <code>available_events</code>;事件 id 取自不与静态表重叠的独立区间(INV-KPROBEDYN-1:只要还可能渲染到该 id 的记录,事件就不注销)。</p>
+
+    <h2 id="ftrace"><span class="anchor">§3</span>ftrace</h2>
+    <p><code>current_tracer</code> 写入 <code>function</code> 或 <code>function_graph</code>(D-34)。没有 mcount、没有 <code>-pg</code> 编译插桩:启用跟踪器时,才对 <code>set_ftrace_filter</code> 的 glob 选中的函数批量打上断点。</p>
+    <ul>
+      <li><b>function</b>:每次命中记录"函数 ← 调用者",调用者取自返回地址 —— 与参考内核 mcount 处理函数读到的是同一个值。</li>
+      <li><b>function_graph</b>:入口压入每任务实例(时间戳、深度)并改写返回地址;返回时计算时长,输出闭合行。</li>
+      <li><code>available_filter_functions</code> 列出可跟踪函数,名称由编译期符号表(kallsyms)提供。</li>
+    </ul>
+
+    <h2 id="perfbpf"><span class="anchor">§4</span>perf_event_open 与 eBPF</h2>
+    <ul>
+      <li><b>perf_event_open</b>:按参考内核的 <code>perf_event_attr</code> 契约打开计数与采样事件;<code>PERF_TYPE_TRACEPOINT</code> 事件可经 <code>PERF_EVENT_IOC_SET_BPF</code> 挂上 BPF 程序。</li>
+      <li><b>bpf(2)</b>:<code>BPF_MAP_CREATE</code> / <code>MAP_LOOKUP_ELEM</code> / <code>MAP_UPDATE_ELEM</code> / <code>MAP_DELETE_ELEM</code> / <code>MAP_GET_NEXT_KEY</code> / <code>PROG_LOAD</code>,联合体 <code>bpf_attr</code> 的成员偏移与尾部置零前向兼容规则照参考实现。</li>
+      <li><b>映射</b>:哈希表与数组,每表一把自旋锁,存储在创建时一次分配、从不移动或释放(D-30)。</li>
+      <li><b>解释器</b>:参考指令集子集(64 位寄存器、32/64 位 ALU、无符号跳转族、call/exit、1/2/4/8 字节访存、LDDW)。</li>
+      <li><b>验证器</b>:寄存器状态、逐次访问的边界检查、除零保护、回边拒绝与复杂度预算、死代码、读前写跟踪。健全性是硬约束:解释器只运行通过验证器的程序(INV-BPF-VERIFIED-1)。</li>
+      <li><b>程序类型</b>:<code>BPF_PROG_TYPE_TRACEPOINT</code> 由 <code>trace::record()</code> 触发;<code>BPF_PROG_TYPE_KPROBE</code> 挂在命名站点表上(D-32)。</li>
+    </ul>
+
+    <h2 id="arch"><span class="anchor">§5</span>架构状态</h2>
+    <div class="tbl-wrap"><table>
+      <thead><tr><th>能力</th><th>x86_64</th><th>riscv64</th><th>aarch64</th></tr></thead>
+      <tbody>
+        <tr><td>kprobes / kretprobes / ftrace</td><td>int3 + TF 单步</td><td>ebreak + 有界序言模拟</td><td>安装返回 <code>EOPNOTSUPP</code>(移植待做)</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout">旧的 <code>dfx=</code> 开关表已退役:新增观测一律走 tracepoint,kprobe 与 ftrace 是它的运行时扩展。正本:<code>docs/architecture/design-divergences.md</code>(D-30 至 D-34)。</div>
+  </article>
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

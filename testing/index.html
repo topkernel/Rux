@@ -64,10 +64,12 @@
     <div class="grp">调试</div>
     <a href="../debugging/index.html">调试指南</a>
     <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
     <a href="../debugging/perf.html">性能调试</a>
     <a href="../debugging/locks.html">锁调试</a>
     <a href="../debugging/memory.html">内存取证</a>
-    <a href="../debugging/panic.html">panic 与符号化</a><div class="grp">开发指南</div>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
     <a href="../guides/getting-started.html">快速入门</a>
     <a href="../guides/development.html">参与开发</a>
     <a href="../guides/configuration.html">内核配置</a>
@@ -97,7 +99,7 @@
       </div>
       <div class="card">
         <h3><span class="ico">🛡️</span>稳定性</h3>
-        <p>内核套件(riscv64 2,601 / x86_64 2,414 全绿)、形式验证常备、桌面会话时长门(2100s ×3、45 分钟零 panic)、22.04 GNOME 5/5 稳定性验证、调度事件普查/heal 自愈记录。</p>
+        <p>内核套件(riscv64 2,601 / x86_64 2,414 全绿)、形式验证常备、桌面会话时长门(2100s ×3、45 分钟零 panic)、22.04 GNOME 5/5 稳定性验证、调度事件普查记录。</p>
         <a class="more" href="stability.html">进入子项 →</a>
       </div>
       <div class="card">
@@ -147,7 +149,7 @@
     <ul>
       <li><b>内核内套件(make test)</b>:76 个测试文件、八大门类(memory / process / fs / ipc / signal / network / driver / syscall);断言全部在 QEMU guest 内运行(内核 crate 无法承载宿主侧 <code>#[cfg(test)]</code>)。CI 冒烟门(smoke.yml)每次 push 跑 riscv64 腿。</li>
       <li><b>集成测试集群</b>:多进程无人值守 + 探针矩阵(integration-test-report.md);GUI 有 23 项像素/串口检查门(<code>test/ubuntu-gui/verify.py</code>),两次独立启动逐像素一致性判定。</li>
-      <li><b>形式验证</b>:1,190 个宿主测试(118 个 proptest 套件)每次 push 绑定跑;Kani(164 proof)/ SPIN / Miri nightly(详见<a href="../security/index.html#formal">安全栏目</a>)。</li>
+      <li><b>形式验证</b>:1,190 个宿主测试(118 个 proptest 套件)每次 push 绑定跑;Kani(164 proof)/ SPIN / Miri nightly(详见<a href="../security/formal.html">安全栏目 · 形式验证</a>)。</li>
       <li><b>仓库测试总量 6,850+ 用例</b>(内核套件 2,601 riscv64 + 2,414 x86_64 + LTP 清单 1,838 = 6,853,另有探针与基准)。</li>
     </ul>
 

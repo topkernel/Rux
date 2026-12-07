@@ -44,10 +44,12 @@
     <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">调试</div>
     <a href="index.html">调试指南</a>
     <a href="tracepoints.html">tracepoint 框架</a>
+    <a href="dynamic.html">kprobes 与 ftrace</a>
     <a href="perf.html">性能调试</a>
     <a href="locks.html">锁调试</a>
     <a href="memory.html">内存取证</a>
-    <a href="panic.html">panic 与符号化</a><div class="grp">性能</div>
+    <a href="panic.html">panic 与符号化</a>
+    <a href="lockup.html">锁死检测与 panic 取证</a><div class="grp">性能</div>
     <a href="../performance/index.html">性能总览</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -81,7 +83,7 @@
 
   <article class="doc-main">
     <h1>性能调试</h1>
-    <div class="sub">perf_event_open 系统调用面、syscost 启动普查、pbench 微基准、IF=0 探针与性能门禁 —— 每件工具的设计、数据形状与使用协议 · 依据:kernel/src/perf/、kernel/src/dfx/syscost.rs、test/pbench.c、docs/development/perf-gate-baseline.md</div>
+    <div class="sub">perf_event_open 系统调用面、syscost 启动普查、pbench 微基准、IF=0 探针与性能门禁 —— 每件工具的设计、数据形状与使用协议 · 依据:kernel/src/perf/、kernel/src/debug/syscost.rs、test/pbench.c、docs/development/perf-gate-baseline.md</div>
 
     <h2 id="perf-events"><span class="anchor">§1</span>perf_event_open(系统调用 241)</h2>
     <p>Rux 实现 Linux 的 perf_event_open ABI(asm-generic 编号 241),软件事件面:</p>
@@ -146,7 +148,7 @@ cat /proc/sys/kernel/perf_event_paranoid</code></pre>
     <ul>
       <li><b>fsw</b>(cmdline <code>fsw=1</code>):fs 同步写类普查 —— FSW1 行(br/rd/wr/sd/ev/sa/pb/ps/pc/ph/pb2/pm/lvl/es)+ FSW2 行(ri/wi/lk/ls/ni/ar/fr/j=jstart.jstop.jlazy.jcommit_fast.jrevoke/bl/biglock/w walks.hits.misses);每分钟 :30 转储(避开 syscost 的控制台发送竞争)。fs 域门禁读"无新同步写类出于供给阶段之外"。</li>
       <li><b>mmprof / PageCacheOps</b>:内存记账核对与页缓存命中率(meminfo 行),OOM 取证的输入。</li>
-      <li><b>调度事件普查 / wakewatch</b>:调度停滞普查与唤醒→运行延迟,归调度域(见<a href="../architecture/scheduler.html#instruments">调度器 §8</a>)。</li>
+      <li><b>调度事件环(sched_ev)</b>:调度热路径的无锁事件记录,归调度域(见<a href="../architecture/scheduler.html#instruments">调度器 §8</a>)。</li>
     </ul>
 
     <h2 id="workflow"><span class="anchor">§6</span>标准工作流</h2>
@@ -157,7 +159,7 @@ cat /proc/sys/kernel/perf_event_paranoid</code></pre>
     </ol>
     <p class="callout">工具哲学:每一项门禁域在工具集中有对应测量;若某改动影响系统性能而现有工具测不到,<b>为它新增 DFX 工具是改动的一部分</b>,不是事后项(合并门政策)。全部新观测走 tracepoint(见<a href="tracepoints.html">tracepoint 框架</a>)。</p>
 
-    <div class="callout">代码:<code>kernel/src/perf/mod.rs</code>、<code>kernel/src/dfx/syscost.rs</code>、<code>test/pbench.c</code>。权威表:<code>docs/development/perf-gate-baseline.md</code>(三层 + 六守护域 + 全带);自动化:perf-gate.sh(工作树 run/)。</div>
+    <div class="callout">代码:<code>kernel/src/perf/mod.rs</code>、<code>kernel/src/debug/syscost.rs</code>、<code>test/pbench.c</code>。权威表:<code>docs/development/perf-gate-baseline.md</code>(三层 + 六守护域 + 全带);自动化:perf-gate.sh(工作树 run/)。</div>
   </article>
 </div>
 </main>

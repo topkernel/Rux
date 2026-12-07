@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>kprobes and ftrace · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=19">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../../about.html">Introduction</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="index.html">Debugging</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../debugging/dynamic.html">中文</a><a class="on" href="dynamic.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+  <aside class="doc-side">
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Debugging</div>
+    <a href="index.html">Debugging guide</a>
+    <a href="tracepoints.html">Tracepoints</a>
+    <a href="perf.html">Performance debugging</a>
+    <a href="locks.html">Lock debugging</a>
+    <a href="memory.html">Memory forensics</a>
+    <a href="panic.html">Panic &amp; symbols</a>
+    <a href="lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+      <article class="doc-main">
+    <h1>kprobes and ftrace</h1>
+    <div class="sub">Instrumenting any kernel function at run time: tracefs <code>kprobe_events</code>, the function tracers, <code>perf_event_open</code> and eBPF · implemented in <code>kernel/src/trace/</code>, <code>kernel/src/bpf/</code>, <code>kernel/src/perf/</code></div>
+
+    <div class="callout"><b>In one line:</b> the static tracepoints cover the 100 declared observation points (<a href="tracepoints.html">the tracepoint framework</a>); kprobes and ftrace cover every other function. The interface, file names and output formats follow the reference kernel's tracefs semantics. The whole group is compiled in by the <code>debug-active</code> feature (<code>DEBUG=1</code> compiles it in without arming it) and is absent from release builds.</div>
+
+    <h2 id="engine"><span class="anchor">§1</span>The breakpoint-step-rearm engine</h2>
+    <p>kprobes, kretprobes and ftrace share one engine (D-33):</p>
+    <ul>
+      <li><b>Install</b>: the probe entry (address, original bytes, spec) is published in the address table first, and only then is the breakpoint written through a fixmap text-poke alias — publish before patching, so a racing CPU either sees the unpatched byte or finds a live entry (INV-KPROBE-2).</li>
+      <li><b>Hit</b>: the handler looks the address up (a lock-free load over never-reused slots), records the event, restores the original bytes, rewinds the pc and arms the single step.</li>
+      <li><b>Step in place</b>: the displaced instruction executes <b>at its own address</b> (the TF flag on x86_64; on riscv64, which has no supervisor single-step, the handler simulates the decoded prologue-class instruction), then the breakpoint is re-armed.</li>
+    </ul>
+    <p>The reference kernel copies the displaced instruction into a separate single-step buffer and therefore needs an instruction-length decoder and a relocation classifier. Stepping in place needs neither and gives the same user-visible behavior; an instruction that cannot be probed is refused at install with <code>EINVAL</code>. With no probe installed the call site costs nothing — no probe, no patched byte. A kretprobe rewrites the return address (the x86_64 stack slot, <code>ra</code> on riscv64), pushes an instance on a per-task stack, and an assembly trampoline pops it, records the exit event (entry arguments + <code>$retval</code>) and returns to the original caller.</p>
+
+    <h2 id="kprobes"><span class="anchor">§2</span>kprobes and kretprobes</h2>
+    <p>The grammar is the reference one, with a single <code>kprobes</code> group:</p>
+    <pre><code>p[:[GRP/]NAME] SYMBOL[+OFFS] [FETCHARGS...]
+r[MAXACTIVE][:[GRP/]NAME] SYMBOL[+OFFS] [FETCHARGS...]
+-:[GRP/]NAME                       <span class="c"># delete</span>
+<span class="c"># FETCHARGS: [NAME=]SRC[:TYPE]; SRC is %REG / argN / $retval / $stackN / +OFFS(%REG)</span></code></pre>
+    <pre><code>cd /sys/kernel/tracing
+echo 'p:myprobe &lt;symbol&gt; arg0' &gt; kprobe_events   <span class="c"># SYMBOL comes from /proc/kallsyms</span>
+echo 'r:myret &lt;symbol&gt; $retval' &gt; kprobe_events
+echo 1 &gt; events/kprobes/myprobe/enable
+cat trace | grep myprobe
+echo '-:myprobe' &gt; kprobe_events                   <span class="c"># the instruction byte is restored before the event is retired</span></code></pre>
+    <p>Dynamic events join the existing tracefs framework: the same ring (<code>trace::record</code>), the same <code>enable</code> and <code>format</code> files, the same <code>available_events</code> listing; their ids come from a range that cannot collide with the static table (INV-KPROBEDYN-1: an event is never retired while a record with its id can still be rendered).</p>
+
+    <h2 id="ftrace"><span class="anchor">§3</span>ftrace</h2>
+    <p>Write <code>function</code> or <code>function_graph</code> to <code>current_tracer</code> (D-34). There is no mcount and no <code>-pg</code> instrumentation: when a tracer is enabled, breakpoints are patched in batches over the functions the <code>set_ftrace_filter</code> globs select.</p>
+    <ul>
+      <li><b>function</b>: each hit records "function ← caller"; the caller is read off the return address — the same value the reference's mcount handler sees.</li>
+      <li><b>function_graph</b>: the entry pushes a per-task instance (timestamp, depth) and rewrites the return address; the return computes the duration and emits the closing line.</li>
+      <li><code>available_filter_functions</code> lists the traceable functions; the names come from the compile-time symbol table (kallsyms).</li>
+    </ul>
+
+    <h2 id="perfbpf"><span class="anchor">§4</span>perf_event_open and eBPF</h2>
+    <ul>
+      <li><b>perf_event_open</b>: counting and sampling events under the reference <code>perf_event_attr</code> contract; a <code>PERF_TYPE_TRACEPOINT</code> event takes a BPF program through <code>PERF_EVENT_IOC_SET_BPF</code>.</li>
+      <li><b>bpf(2)</b>: <code>BPF_MAP_CREATE</code> / <code>MAP_LOOKUP_ELEM</code> / <code>MAP_UPDATE_ELEM</code> / <code>MAP_DELETE_ELEM</code> / <code>MAP_GET_NEXT_KEY</code> / <code>PROG_LOAD</code>, with the union'd <code>bpf_attr</code> at the reference member offsets and its tail-zero forward-compatibility rule.</li>
+      <li><b>Maps</b>: hash maps and arrays, one spinlock per map, storage allocated once at creation and never moved or freed (D-30).</li>
+      <li><b>Interpreter</b>: the reference ISA subset (64-bit registers, 32/64-bit ALU, the unsigned jump family, call/exit, 1/2/4/8-byte memory access, LDDW).</li>
+      <li><b>Verifier</b>: register state, per-access bounds, division-by-zero protection, back-edge rejection with a complexity budget, dead code, read-before-write tracking. Soundness is the hard constraint: the interpreter only ever runs programs that passed it (INV-BPF-VERIFIED-1).</li>
+      <li><b>Program types</b>: <code>BPF_PROG_TYPE_TRACEPOINT</code> fires from <code>trace::record()</code>; <code>BPF_PROG_TYPE_KPROBE</code> attaches to the named site table (D-32).</li>
+    </ul>
+
+    <h2 id="arch"><span class="anchor">§5</span>Architecture status</h2>
+    <div class="tbl-wrap"><table>
+      <thead><tr><th>Facility</th><th>x86_64</th><th>riscv64</th><th>aarch64</th></tr></thead>
+      <tbody>
+        <tr><td>kprobes / kretprobes / ftrace</td><td>int3 + TF single-step</td><td>ebreak + bounded prologue simulation</td><td>install returns <code>EOPNOTSUPP</code> (port pending)</td></tr>
+      </tbody>
+    </table></div>
+    <div class="callout">The old <code>dfx=</code> switch table is retired: new observability goes through tracepoints, and kprobes and ftrace are its run-time extension. Source of record: <code>docs/architecture/design-divergences.md</code> (D-30 to D-34).</div>
+  </article>
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

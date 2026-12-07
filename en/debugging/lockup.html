@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lockup detection and panic forensics · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=19">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../../about.html">Introduction</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="index.html">Debugging</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../debugging/lockup.html">中文</a><a class="on" href="lockup.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+  <aside class="doc-side">
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Debugging</div>
+    <a href="index.html">Debugging guide</a>
+    <a href="tracepoints.html">Tracepoints</a>
+    <a href="dynamic.html">kprobes &amp; ftrace</a>
+    <a href="perf.html">Performance debugging</a>
+    <a href="locks.html">Lock debugging</a>
+    <a href="memory.html">Memory forensics</a>
+    <a href="panic.html">Panic &amp; symbols</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+      <article class="doc-main">
+    <h1>Lockup detection and panic forensics</h1>
+    <div class="sub">Three lockup detectors, hardware data watchpoints, panics that print their own call chain, and a pstore record that survives the reboot · implemented in <code>kernel/src/debug/</code></div>
+
+    <div class="callout"><b>In one line:</b> every way the machine can stop has an observer that still works in that state. A CPU spinning with interrupts off is seen by the NMI watchdog; a hogged scheduler by the soft-lockup detector; a task stuck in an uninterruptible wait by the hung-task detector; two CPUs waiting on each other's spinlock is reported from the wait side. A panic prints a validated call chain and stores it in reserved memory that the next boot can still read.</div>
+
+    <h2 id="nmi"><span class="anchor">§1</span>The NMI hard-lockup watchdog (x86_64)</h2>
+    <p>When one CPU spins with interrupts disabled, neither the tick nor the soft-lockup check on that CPU can see it, and no IPI sent to it is ever serviced — only a non-maskable interrupt still gets in. Rux has no PMU wiring, so the NMI source is a LAPIC ICR delivery-mode-NMI IPI (D-35): a pinned sender thread per CPU (<code>nmiwd/N</code>) issues it periodically, and the handler compares the CPU's serviced-interrupt progress across consecutive samples. No progress prints <code>BUG: hard lockup - CPU#N</code> with the interrupted context's full register set and stack.</p>
+    <ul>
+      <li><b>NMI-context safety by construction</b>: the handler, the streak logic, the printer and the stack walker all sit under <code>#![forbid(unsafe_code)]</code>; they read memory only through the audited forensics interfaces and print through the lock-free console family. The only raw-pointer entry is one arch thunk.</li>
+      <li><b>Nesting without the cookie trick</b>: the handler runs on the interrupted stack (no IST), so nested NMI frames sit below the outer ones and the reference's first_nmi/iret-cookie state machine is not needed.</li>
+      <li><b>Switches</b>: <code>/proc/sys/kernel/nmi_watchdog</code> and <code>watchdog_thresh</code>; a compile-time drill can freeze a CPU with interrupts off for a few seconds to prove the detector fires on this machine.</li>
+      <li><b>The cost, stated</b>: there is no machine-wide-wedge witness — the detector depends on per-CPU sender threads, and when every CPU stops nobody is left to send the NMI.</li>
+    </ul>
+    <p>riscv64 and aarch64 have no usable architectural NMI (no delivery mode that ignores the interrupt-enable state), so the hard-lockup detector is compiled for x86_64 only; <code>nmi_watchdog</code> reads 0 and writes are accepted but inert (D-36).</p>
+
+    <h2 id="others"><span class="anchor">§2</span>Soft lockups, hung tasks and spinlock deadlocks</h2>
+    <div class="tbl-wrap"><table>
+      <thead><tr><th>Detector</th><th>What it sees</th><th>Output and switches</th></tr></thead>
+      <tbody>
+        <tr><td>Soft lockup</td><td>a task running in kernel mode on a CPU for longer than the threshold without yielding</td><td><code>BUG: soft lockup - CPU#N stuck for Ns</code>; <code>/proc/sys/kernel/softlockup_panic</code></td></tr>
+        <tr><td>Hung task</td><td>a task in an uninterruptible wait longer than the timeout</td><td>reported by the khungtaskd thread; <code>hung_task_timeout_secs</code>, <code>hung_task_panic</code>; sysrq-w lists blocked tasks</td></tr>
+        <tr><td>Spinlock deadlock</td><td>a CPU spinning on a spinlock for too long</td><td>detected on the <b>wait side</b> (D-31): once the spin count passes the last-gasp threshold (about 1–2 s) the waiter, the lock word and the owner forensics are printed — no lock graph maintained at every acquire</td></tr>
+      </tbody>
+    </table></div>
+
+    <h2 id="hbp"><span class="anchor">§3</span>Hardware data watchpoints: hbpwatch</h2>
+    <p>The boot parameter <code>hbpwatch=0xADDR[,0xADDR...]</code> arms the debug registers on every online CPU (up to 4 addresses, each watching an 8-byte write); the #DB trap reports the writer: the watched word's new value, the writing CPU and task, and the writer's frame chain. It is the standard data-watchpoint tool for "who writes this word", in the shape of the reference's <code>register_wide_hw_breakpoint</code>.</p>
+
+    <h2 id="panic"><span class="anchor">§4</span>Panic and pstore</h2>
+    <ul>
+      <li><b>Call chain</b>: every panic prints its own reliable call chain — one validated stack walk, with each architecture's saved-pair layouts pinned against disassembly and return addresses handled with boundary semantics.</li>
+      <li><b>The scene</b>: the trap printer emits pc/ra/sp/the fault address and the raw stack words; symbols come from the compile-time symbol table (kallsyms) — see <a href="panic.html">Panic and symbolization</a>.</li>
+      <li><b>sysrq</b>: the full command table (a–z plus 0–9 log levels) — lock state, per-CPU stacks, memory info, task dumps, blocked tasks, reboot and crash.</li>
+      <li><b>pstore</b>: a 128 KiB reserved RAM region (anchored below the device tree's physical base, so it lands at the same physical address on every boot and the allocator never touches it). The crashing kernel writes its last console record there; the next boot exposes it as read-only files under <code>/sys/fs/pstore/</code>. It only covers the reboot path: a QEMU started without <code>-no-shutdown</code> exits on panic.</li>
+    </ul>
+    <div class="callout">Policy switches: <code>/proc/sys/kernel/panic_on_oops</code> and <code>panic</code> (seconds to wait before rebooting after a panic). Sources of record: <code>docs/architecture/safety-and-performance.md</code> §2.2 and <code>docs/architecture/design-divergences.md</code> (D-31, D-35, D-36).</div>
+  </article>
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

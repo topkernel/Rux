@@ -64,10 +64,12 @@
     <div class="grp">调试</div>
     <a href="../debugging/index.html">调试指南</a>
     <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
     <a href="../debugging/perf.html">性能调试</a>
     <a href="../debugging/locks.html">锁调试</a>
     <a href="../debugging/memory.html">内存取证</a>
-    <a href="../debugging/panic.html">panic 与符号化</a><div class="grp">开发指南</div>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
     <a href="../guides/getting-started.html">快速入门</a>
     <a href="../guides/development.html">参与开发</a>
     <a href="../guides/configuration.html">内核配置</a>
@@ -144,7 +146,7 @@
         <thead><tr><th>域</th><th>守护指标(现行带)</th></tr></thead>
         <tbody>
           <tr><td>内存分配 / 回收</td><td>类锁分段 ≤2500 万/启动(实测 1970 万,最新板 600 万)、REST 占比 ≤10%(现行 0.1–1.2%)、标准启动无回收慢路径</td></tr>
-          <tr><td>调度</td><td>GRQ 临界区 ≈60 ns(生产)/75–80 ns(最小括号)、IF=0 段均值 2786 ns、普查 TERM 8±2 / REFUSED 32±4、P2 ±20%、futex 唤醒→运行 7.5 µs ±20%</td></tr>
+          <tr><td>调度</td><td>GRQ 精确持锁 241–273 ns(拾取段 89–98 ns)、IF=0 段均值 2786 ns、普查 TERM 8±2 / REFUSED 32±4、P2 ±20%、futex 唤醒→运行 7.5 µs ±20%</td></tr>
           <tr><td>文件系统热路径</td><td>P6 行 ±20%(stat 71 / openclose 156 / append 77 / mkdrmdir 2760 / unlink 808 / write_fsync 14200 µs)、buffer cache 命中率 99.1% ≥ 基线、无新同步写类</td></tr>
           <tr><td>中断 / IRQ 路径</td><td>IF=0 份额 20.4%±3pp、最长关中断段 ≤10 ms(现行 6–9 ms)、SOFTIRQ 占比 3.1±2pp、无新 IRQ-OFF 打印类</td></tr>
           <tr><td>IPC</td><td>p5 族 ±20%(p5a 18.3 / p5b 23–41 / 流 24–27 µs)、unix writev/truesize 24 µs 类不回退</td></tr>
@@ -170,7 +172,7 @@
           <tr><td>类型化定时器轮(D-19)</td><td>时钟域类型化 + 作用域守卫</td><td>arm 锁 924→697 ns;nanosleep 772.6→<b>662.7 ms</b>;p2_ctxsw 12.198 vs 15.400 µs</td></tr>
           <tr><td>dcache 无锁读(WalkClaim)</td><td>reader bank 发布 + 延迟退役</td><td>stat 0.643→<b>0.423 µs</b>、open 1.128→0.889 µs</td></tr>
           <tr><td>small_alloc magazine</td><td>per-CPU magazine(深度 16)+ 位图路由</td><td>类锁分段每次启动 <b>2500 万→1970 万→600 万</b>;REST 占机 9.2%→0.1–1.2%</td></tr>
-          <tr><td>GRQ 持锁</td><td>0.7ms 粒度约束 churn + pick 路径精简(分段测量定位)</td><td>临界区 <b>≈60 ns</b>(生产)/75–80 ns(最小括号);锁等待段 70–84 ns = KVM 跨 vCPU locked 指令税</td></tr>
+          <tr><td>GRQ 持锁</td><td>0.7ms 粒度约束 churn + pick 路径精简(分段测量定位)</td><td>精确持锁(获取→释放)<b>241–273 ns</b>(拾取段 235 → <b>89–98 ns</b>,−58%);锁等待段 70–84 ns = KVM 跨 vCPU locked 指令税</td></tr>
           <tr><td>unix 带宽</td><td>unix 暂存消除</td><td>bw_unix 2.6→<b>42.9 GB/s</b></td></tr>
           <tr><td>缺页路径(r6)</td><td>后错 fault 窗口 + 连续 put_range + PCACHE_RO 别名协议 + 批量 pin 释放 + munmap 单次 TLB flush</td><td>lat_pagefault 0.468→<b>0.029–0.031 µs(累计 16.1×)</b>,对 Linux 转为领先 2.26–2.45×</td></tr>
           <tr><td>hook-call 税与 path_memo(r5/r7)</td><td>1331 处 cli/sti 内联快门 + path_memo/lease 门</td><td>null −7% / read −5% / write −6% / ctxsw −6.1% / pipe −12%;open 累计 −15.2%、stat −4.6%,read 转为领先</td></tr>
@@ -196,7 +198,7 @@
     <ul>
       <li><b>syscost</b>:启动普查(系统调用量、调度事件普查计数、tick 率、每操作均值)—— Tier 1 的采集器。</li>
       <li><b>pbench</b>(test/pbench.c):P1–P7 七组微基准探针 —— Tier 2 的采集器。</li>
-      <li><b>调度事件普查 / wakewatch</b>:调度停滞普查(WAKE-STRANDED)与唤醒→运行延迟取证(1024 槽旁表 + pick-skip 原因旁表)。</li>
+      <li><b>调度事件环(sched_ev)</b>:调度热路径不打印,诊断证据在无锁环形缓冲里各记一个字,由 tick 排空成可 grep 的行 —— 调度停滞类问题的取证来源。</li>
       <li><b>if0 v3</b>:EFLAGS 对探针,官方 IF=0 份额与关中断段测量(已上 main,不再用 tick-mode 代理)。</li>
       <li><b>fsw / mmprof 计数器</b>:fs 同步写类、内存记账核对(OOM forensics)。</li>
       <li><b>run/perf-gate.sh</b>:门禁自动化(anchor JSON + Tier 调度 + 带判定)。</li>

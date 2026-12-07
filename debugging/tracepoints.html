@@ -44,10 +44,12 @@
     <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">调试</div>
     <a href="index.html">调试指南</a>
     <a href="tracepoints.html">tracepoint 框架</a>
+    <a href="dynamic.html">kprobes 与 ftrace</a>
     <a href="perf.html">性能调试</a>
     <a href="locks.html">锁调试</a>
     <a href="memory.html">内存取证</a>
-    <a href="panic.html">panic 与符号化</a><div class="grp">性能</div>
+    <a href="panic.html">panic 与符号化</a>
+    <a href="lockup.html">锁死检测与 panic 取证</a><div class="grp">性能</div>
     <a href="../performance/index.html">性能总览</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -157,23 +159,11 @@ echo 0 &gt; tracing_on                                 <span class="c"># 停止�
     </table></div>
     <p class="callout">门禁口径:trace 站点的存在不改变门禁带 —— armed 关闭态在反汇编层面即不可达路径;调度事件普查与 pbench 锚均在未武装配置上计测。</p>
 
-    <h2 id="dfx-alias"><span class="anchor">§4</span>dfx= 遗留开关到事件的映射</h2>
-    <p>旧散装开关表已冻结(见<a href="index.html#switches">调试指南</a>),其观测点迁移为 trace 事件,boot 参数 <code>dfx=开关名</code> 现为<b>武装对应事件族的别名</b>:</p>
-    <div class="tbl-wrap"><table>
-      <thead><tr><th>dfx= 别名</th><th>武装的 rux: 事件</th></tr></thead>
-      <tbody>
-        <tr><td class="mono">dfx=taskdump</td><td>rux:taskdump(周期任务快照)</td></tr>
-        <tr><td class="mono">dfx=watchdog</td><td>自旋锁告警 + rux:taskdump 联动</td></tr>
-        <tr><td class="mono">dfx=memwatch</td><td>rux:memwatch(分配点记账)</td></tr>
-        <tr><td class="mono">dfx=mmforensics</td><td>rux:mmforensics(PTE 审计记录/双拆检测)</td></tr>
-        <tr><td class="mono">dfx=schedtrace</td><td>rux:schedtrace(调度步进)</td></tr>
-        <tr><td class="mono">dfx=sysring</td><td>rux:sysring(系统调用双录)</td></tr>
-        <tr><td class="mono">dfx=sigtrace</td><td>rux:sigtrace(信号链)</td></tr>
-        <tr><td class="mono">dfx=ohhunt</td><td>rux:ohhunt(drm ioctl/mmap/prime-import)</td></tr>
-        <tr><td class="mono">dfx=fuxstuck / txnhang / spinwatch / hilogcensus</td><td>对应 rux: 事件(专项狩猎观测点)</td></tr>
-      </tbody>
-    </table></div>
-    <p>retired 令牌完整表与映射实现见 <code>kernel/src/dfx/switches.rs</code>(trace alias 表);<code>/sys/kernel/debug/dfx/</code> 下有同一控制面的 debugfs 镜像。</p>
+                <h2 id="dfx-alias"><span class="anchor">§4</span>从 dfx= 开关到 trace 事件</h2>
+    <p><code>dfx=</code> 开关表已删除。原来由 <code>dfx=memwatch</code>、<code>dfx=ledger</code>、<code>dfx=allocwatch</code>、<code>dfx=taskdump</code> 武装的观测点,现在是 <code>rux:</code> 组的 trace 事件 —— 事件本身就是开关:<code>trace_event=rux:memwatch</code>,或 <code>echo 1 &gt; events/rux/memwatch/enable</code>。未迁移的开关(mmforensics、scribble、sysring、ohhunt 等)随表一并删除。任意函数上的运行时插桩见 <a href="dynamic.html">kprobes 与 ftrace</a>。</p>
+
+
+
 
     <h2 id="adding"><span class="anchor">§5</span>如何新增一个事件</h2>
     <ol>

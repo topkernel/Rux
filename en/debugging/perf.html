@@ -44,10 +44,12 @@
     <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Debugging</div>
     <a href="index.html">Debugging guide</a>
     <a href="tracepoints.html">Tracepoints</a>
+    <a href="dynamic.html">kprobes &amp; ftrace</a>
     <a href="perf.html">Performance debugging</a>
     <a href="locks.html">Lock debugging</a>
     <a href="memory.html">Memory forensics</a>
-    <a href="panic.html">Panic &amp; symbols</a><div class="grp">Performance</div>
+    <a href="panic.html">Panic &amp; symbols</a>
+    <a href="lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Performance</div>
     <a href="../performance/index.html">Performance overview</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -81,7 +83,7 @@
 
     <article class="doc-main">
     <h1>Performance debugging</h1>
-    <div class="sub">The perf_event_open syscall surface, the syscost boot census, the pbench microbenchmarks, the IF=0 probe and the performance gate — each tool's design, data shape and usage protocol · Sources: kernel/src/perf/, kernel/src/dfx/syscost.rs, test/pbench.c, docs/development/perf-gate-baseline.md</div>
+    <div class="sub">The perf_event_open syscall surface, the syscost boot census, the pbench microbenchmarks, the IF=0 probe and the performance gate — each tool's design, data shape and usage protocol · Sources: kernel/src/perf/, kernel/src/debug/syscost.rs, test/pbench.c, docs/development/perf-gate-baseline.md</div>
 
     <h2 id="perf-events"><span class="anchor">§1</span>perf_event_open (syscall 241)</h2>
     <p>Rux implements Linux's perf_event_open ABI (asm-generic number 241), software events:</p>
@@ -146,7 +148,7 @@ cat /proc/sys/kernel/perf_event_paranoid</code></pre>
     <ul>
       <li><b>fsw</b> (cmdline <code>fsw=1</code>): the fs sync-write-class census — an FSW1 row (br/rd/wr/sd/ev/sa/pb/ps/pc/ph/pb2/pm/lvl/es) + an FSW2 row (ri/wi/lk/ls/ni/ar/fr/j=jstart.jstop.jlazy.jcommit_fast.jrevoke/bl/biglock/w walks.hits.misses); dumped at :30 past each minute (avoiding the console-emit race with syscost). The fs gate reads "no new sync-write class outside the provisioning phase".</li>
       <li><b>mmprof / PageCacheOps</b>: memory accounting cross-checks and the page-cache hit rate (a meminfo row), inputs to OOM forensics.</li>
-      <li><b>census / wakewatch</b>: the scheduling-stall census and wake-to-run latency, belonging to the scheduling domain (see <a href="../architecture/scheduler.html#instruments">scheduler §8</a>).</li>
+      <li><b>The scheduler event ring (sched_ev)</b>: the lock-free event record of the scheduler hot paths, belonging to the scheduling domain (see <a href="../architecture/scheduler.html#instruments">scheduler §8</a>).</li>
     </ul>
 
     <h2 id="workflow"><span class="anchor">§6</span>The standard workflow</h2>
@@ -157,7 +159,7 @@ cat /proc/sys/kernel/perf_event_paranoid</code></pre>
     </ol>
     <p class="callout">Tool philosophy: every gated domain has a corresponding measurement in the tool set; if a change affects system performance and no existing tool can measure it, <b>adding the DFX tool for it is part of the change</b>, not an afterthought (the merge-gate policy). All new observability goes through tracepoints (see <a href="tracepoints.html">tracepoints</a>).</p>
 
-    <div class="callout">Code: <code>kernel/src/perf/mod.rs</code>, <code>kernel/src/dfx/syscost.rs</code>, <code>test/pbench.c</code>. Authoritative table: <code>docs/development/perf-gate-baseline.md</code> (three tiers + six guarded domains + all bands); automation: perf-gate.sh (worktree run/).</div>
+    <div class="callout">Code: <code>kernel/src/perf/mod.rs</code>, <code>kernel/src/debug/syscost.rs</code>, <code>test/pbench.c</code>. Authoritative table: <code>docs/development/perf-gate-baseline.md</code> (three tiers + six guarded domains + all bands); automation: perf-gate.sh (worktree run/).</div>
   
   </article>
 </div>

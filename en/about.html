@@ -143,11 +143,11 @@
         <tr><td>rt-tests v2.11</td><td>cyclictest SCHED_OTHER average 1.5× ahead; SCHED_FIFO minimum wins every clean pass, maximum 10× ahead, average 1.15–1.3× behind; hackbench 1.06–1.16× ahead on all three forms; pi_stress runs 273k–383k priority inversions cleanly</td></tr>
       </tbody>
     </table></div>
-    <p>The scheduler is a single global run queue (GRQ) with an explicit target: personal devices with 8–16 CPUs. The measured GRQ critical section is ≈60 ns and the buffer-cache hit rate is 99.1%. Performance gating is part of the merge flow — without measurement data nothing merges; performance is not a benchmark run afterwards, it is an admission condition for every change. The full boards and their method: <a href="../performance/index.html">performance overview</a>.</p>
+    <p>The scheduler is a single global run queue (GRQ) with an explicit target: personal devices with 8–16 CPUs. The measured GRQ critical section is 241–273 ns (acquire→release) and the buffer-cache hit rate is 99.1%. Performance gating is part of the merge flow — without measurement data nothing merges; performance is not a benchmark run afterwards, it is an admission condition for every change. The full boards and their method: <a href="../performance/index.html">performance overview</a>.</p>
 
     <h2 id="tree"><span class="anchor">§6</span>What the 450,000 lines contain</h2>
     <ul>
-      <li><b>Scheduler</b>: the GRQ, sized for 8–16 CPU personal devices; critical section ≈60 ns; no load balancer, no task migration</li>
+      <li><b>Scheduler</b>: the GRQ, sized for 8–16 CPU personal devices; critical section 241–273 ns; no load balancer, no task migration</li>
       <li><b>Memory management</b>: buddy page allocator with a magazine small-object allocator, a global page cache, per-task VMAs, reclaim</li>
       <li><b>Filesystem</b>: ext4 read/write, jbd2, an async batching block layer, a per-inode page cache and a lock-free dcache</li>
       <li><b>IPC and binder</b>: a complete binder (it carries OpenHarmony's whole service mesh), unix sockets, pipes, SysV IPC</li>

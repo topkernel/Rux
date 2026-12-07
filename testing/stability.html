@@ -64,10 +64,12 @@
     <div class="grp">调试</div>
     <a href="../debugging/index.html">调试指南</a>
     <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
     <a href="../debugging/perf.html">性能调试</a>
     <a href="../debugging/locks.html">锁调试</a>
     <a href="../debugging/memory.html">内存取证</a>
-    <a href="../debugging/panic.html">panic 与符号化</a><div class="grp">开发指南</div>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
     <a href="../guides/getting-started.html">快速入门</a>
     <a href="../guides/development.html">参与开发</a>
     <a href="../guides/configuration.html">内核配置</a>
@@ -81,7 +83,7 @@
 
   <article class="doc-main">
     <h1>稳定性</h1>
-    <div class="sub">功能正确性基座 · 运行时长门 · 自愈观测 · 裁决纪律</div>
+    <div class="sub">功能正确性基座 · 运行时长门 · 带门禁读数 · 裁决纪律</div>
 
     <h2 id="suite"><span class="anchor">§1</span>功能正确性基座</h2>
     <div class="tbl-wrap">
@@ -99,7 +101,7 @@
       <li>所有断言在 QEMU guest 内运行(内核 crate 无法承载宿主侧 <code>#[cfg(test)]</code>,这是 no_std + 自有 panic 路径的约束)。</li>
       <li><b>CI 冒烟门</b>(smoke.yml):每次 push 跑 riscv64 套件 + proptest;GUI 另有 23 项像素/串口检查门。</li>
       <li><b>集成测试集群</b>:多进程无人值守 + 探针矩阵(integration-test-report.md,2026-11-01)。</li>
-      <li>形式验证常备(164 Kani harness / 1104 proptest / 4 SPIN / Miri)—— 详见<a href="../security/index.html#formal">安全栏目 §4</a>。</li>
+      <li>形式验证常备(164 Kani harness / 1104 proptest / 4 SPIN / Miri)—— 详见<a href="../security/formal.html">形式验证页</a>。</li>
     </ul>
 
     <h2 id="uptime"><span class="anchor">§2</span>运行时长与桌面会话门</h2>
@@ -112,10 +114,10 @@
       <li><b>riscv64 启动参数矩阵 16/16</b>:smp{2,4,6,8} × mem{1,2,4,8}G 十六个格子全部干净启动到 shell、零 panic 零挂起(矩阵铺开前存在多个 panic/挂起格)。</li>
     </ul>
 
-    <h2 id="heal"><span class="anchor">§3</span>自愈观测(调度事件普查 + heal)</h2>
+    <h2 id="heal"><span class="anchor">§3</span>稳定性读数(带门禁的常设指标)</h2>
     <ul>
-      <li>每任务逐字段 tick 观测 + 幻影 preempt-count 判定(200 连续 tick,合法括号是微秒级)+ 20 ms 饥饿界 + softirq 分派延迟门。</li>
-      <li>实测:64.5k/52.1k 次 heal 共 605 ms,<b>model-vs-reality MISS=0</b>;IF=0 占机 25.7% → <b>20.4%</b>;最长关中断段 594–599 ms 一次性 → <b>6–9 ms</b>;WAKE-STRANDED <b>233 → 31</b>。</li>
+      <li>调度器没有自我修复路径:运行队列的不变量在使用处断言,破坏即 panic,修复只发生在源头;调度热路径不打印,诊断证据在无锁事件环里各记一个字。</li>
+      <li>关中断时间由 IF=0 EFLAGS 对探针计量:占机份额与最长关中断段都是合并门禁的带值。</li>
       <li>每次合格静默启动的调度事件普查读数精确一致(TERM-DESCHED 8、WAKE-REFUSED 32)—— 稳定性本身是带门禁的常设指标。</li>
     </ul>
 
@@ -124,7 +126,7 @@
       <li><b>抖动隔离</b>:新失败隔离复跑 2× 再定性(宿主负载超时/精度抖动族:accept02、getrusage04、kill02、genfmod、rename/statfs);性能门同规则(先重跑一次再定回归)。</li>
       <li><b>NOT-OURS 审计记录</b>:同一二进制跑宿主 Linux 内核对照,一致的失败记为测试/环境问题。</li>
       <li><b>仪器误诊归档</b>:PTGUARD/FREEGUARD 误判(mapcount=−1 是 PAGE_MAPCOUNT_BIAS 哨兵)、首版 PT_LEDGER 假双自由 + 真帧泄漏、GRQ race 理论错误 —— 带收据的阴性结果留在记录里。</li>
-      <li><b>panic 面设计化</b>:每处 panic 实例收编 + 回归测试消除(UTF-8 打印族、负向查找缓存空解引用、mmprof 槽命名空间等十余条收据)—— 详见<a href="../security/index.html#panic">安全栏目 §6</a>。</li>
+      <li><b>panic 面设计化</b>:每处 panic 实例收编 + 回归测试消除(UTF-8 打印族、负向查找缓存空解引用、mmprof 槽命名空间等十余条收据)—— 详见<a href="../security/hardening.html#stories">内核自护页 §6</a>。</li>
     </ul>
   </article>
 </div>

@@ -44,10 +44,12 @@
     <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Debugging</div>
     <a href="index.html">Debugging guide</a>
     <a href="tracepoints.html">Tracepoints</a>
+    <a href="dynamic.html">kprobes &amp; ftrace</a>
     <a href="perf.html">Performance debugging</a>
     <a href="locks.html">Lock debugging</a>
     <a href="memory.html">Memory forensics</a>
-    <a href="panic.html">Panic &amp; symbols</a><div class="grp">Performance</div>
+    <a href="panic.html">Panic &amp; symbols</a>
+    <a href="lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Performance</div>
     <a href="../performance/index.html">Performance overview</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -81,7 +83,7 @@
 
     <article class="doc-main">
     <h1>Panic &amp; symbolization</h1>
-    <div class="sub">The kernel panic report structure, the compile-time kallsyms symbol table, oops forms and line-atomic dumps — the complete path from a serial line to a source line · Sources: kernel/src/dfx/ (backtrace/oops/ksyms), arch/*/trap.rs, design-divergences.md (D-3)</div>
+    <div class="sub">The kernel panic report structure, the compile-time kallsyms symbol table, oops forms and line-atomic dumps — the complete path from a serial line to a source line · Sources: kernel/src/debug/ (backtrace/oops/ksyms), arch/*/trap.rs, design-divergences.md (D-3)</div>
 
     <h2 id="report"><span class="anchor">§1</span>Panic report structure</h2>
     <p>The panic handler bypasses console log levels and writes the UART directly, then halts with <code>wfi</code>. A complete report contains:</p>
@@ -123,10 +125,10 @@
       <li>Motivation: interleaved concurrent dumps once truncated forensic lines against each other — an untrustworthy scene equals no scene.</li>
     </ul>
 
-    <h2 id="remote-bt"><span class="anchor">§5</span>REMOTE-BT: cross-CPU stack capture</h2>
+    <h2 id="remote-bt"><span class="anchor">§5</span>NMI backtrace and SysRq-l: cross-CPU stack capture</h2>
     <ul>
-      <li>Under the dfx-lock-owner feature, the watchdog/forensic paths can request a <b>remote CPU's stack snapshot</b> via an IRQ_WORK IPI — a holder stuck at IF=0 has a dead tick of its own and can only be observed by another CPU.</li>
-      <li>Together with allocwatch's cross-CPU holder naming it forms the complete "who holds it" forensic pair.</li>
+      <li>sysrq <code>l</code> sends an NMI to every CPU, and each CPU prints its own interrupted registers and frame chain from the NMI handler (the reference <code>nmi_trigger_cpumask_backtrace</code> shape) — a lock holder stuck at IF=0 has a dead tick, maskable interrupts cannot get in, and only the NMI class is IF-immune.</li>
+      <li>The holder CPU named by the deadlock detector and the monopolist named by softlockup use the single-CPU form (<code>trigger_single_cpu_backtrace</code>); the output goes through the lockless raw console, not through a printk that may itself be wedged. Together with the lock-owner stamps it forms the complete "who holds it" forensic pair — see <a href="lockup.html">Lockup detection and panic forensics</a>.</li>
     </ul>
 
     <h2 id="workflow"><span class="anchor">§6</span>The symbolization workflow</h2>
@@ -145,11 +147,11 @@ x86_64-linux-gnu-addr2line -e &lt;the unstripped ELF for the bzImage&gt; -f -C &
       <li>Capture: serial to file (-serial file:) or hunt-wedge's automated capture;</li>
       <li>Classify: scause/cr2 names the exception class; the panic message + file:line give the first read;</li>
       <li>Locate: the whole Call trace's addresses through addr2line in one command → the function and line;</li>
-      <li>Zoom: more scene needed → re-run with dfx=mmforensics / dfx=watchdog / REMOTE-BT;</li>
+      <li>Zoom: more scene needed → re-run with hbpwatch data watchpoints / the NMI backtrace;</li>
       <li>Establish the root cause: deterministic reproduction (THREAD=single) + intersecting across boots.</li>
     </ol>
 
-    <div class="callout">Code: <code>kernel/src/dfx/backtrace.rs</code> (the frame-pointer walk, force-frame-pointers=yes), <code>kernel/src/dfx/oops.rs</code>, <code>kernel/src/dfx/ksyms.rs</code> + build/gen-ksyms.py (the generator). Divergence: D-3. Related: <a href="memory.html">memory forensics</a> (scene deepening), <a href="locks.html">lock debugging</a> (the watchdog linkage).</div>
+    <div class="callout">Code: <code>kernel/src/debug/backtrace.rs</code> (the frame-pointer walk, force-frame-pointers=yes), <code>kernel/src/debug/oops.rs</code>, <code>kernel/src/debug/ksyms.rs</code> + build/gen-ksyms.py (the generator). Divergence: D-3. Related: <a href="memory.html">memory forensics</a> (scene deepening), <a href="locks.html">lock debugging</a> (the watchdog linkage).</div>
   
   </article>
 </div>

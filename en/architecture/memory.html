@@ -44,10 +44,12 @@
     <a href="kernel-lock.html">Lock ordering</a><div class="grp">Debugging</div>
     <a href="../debugging/index.html">Debugging guide</a>
     <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
     <a href="../debugging/perf.html">Performance debugging</a>
     <a href="../debugging/locks.html">Lock debugging</a>
     <a href="../debugging/memory.html">Memory forensics</a>
-    <a href="../debugging/panic.html">Panic &amp; symbols</a><div class="grp">Performance</div>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Performance</div>
     <a href="../performance/index.html">Performance overview</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -139,8 +141,8 @@
 
     <h2 id="kstack"><span class="anchor">§6</span>Packed kernel-stack slab (D-2, x86_64)</h2>
     <ul>
-      <li>Three 80 KB slots carved from each 256 KB order-6 block, plus a side-table slot map and empty-block reclaim; 85.3 KB per stack versus 128 KB power-of-two allocation — about 115 MB saved at the launcher-floor task population (stacks were 42% of the 904 MB floor); measured slot packing 99.9% (kb=981/ks=2941); the deepest boot, 3445 live tasks, had zero canary hits.</li>
-      <li><b>Why the arch gate</b>: packing only pays for non-power-of-two request sizes, and the 80 KB slot's ~15 KB depth margin is an x86_64-measured figure — the riscv64 test kernel nests deeper (the ungated first attempt corrupted adjacent heap data on riscv64: getpriority PRIO_PGRP read a trashed nice, suite 1094/1096). riscv64 and unmeasured arches compile the slab out entirely and keep the 128 KB base; Kernel.toml <code>kernel_stack_size_x86_64 = 81920</code> + per-arch pick in build.rs + a compile-time slot-fit assert. With the gate, the riscv64 suite is 1096/1096.</li>
+      <li><b>vmalloc kernel stacks with a guard page</b>: a 16 KiB stack per task, mapped in a dedicated vmalloc arena with an unmapped guard page below it — an overflow is at once a locatable page fault instead of a silent write through the neighbouring stack; stacks are released after a grace period. The stack size matches the reference kernel's THREAD_SIZE.</li>
+      
       <li>Known costs: the side-table leaf lock sits on the fast path; 6.7% per-block tail waste.</li>
     </ul>
 
@@ -190,7 +192,7 @@
     <ul>
       <li>Scoring follows the oom_badness shape: <code>points = resident_pages + oom_score_adj × totalpages / 1000</code> (review 4.14 upgraded the baseline from total_vm to resident pages — under a pure total_vm baseline, a process that mmap()ed a huge region once exhausted memory before being killed; total_vm remains only as the fallback for counter-less mms); kernel threads / PID 1 / oom_score_adj ≤ −1000 are skipped.</li>
       <li><b>OOM_LOCK</b> serializes out_of_memory (review 4.13: without the lock, concurrent OOM triggers from kswapd and direct reclaim each SIGKILLed their own victim and raced the OomControl); the mm is pinned via address_space_arc() (the Arc drop must stay outside pid-hash bucket locks — the last-ref drop runs mm teardown, which may schedule).</li>
-      <li><b>Forensics</b>: dfx=ledger classifies every managed page (free linked / orphan / reserved / page tables [the PT_LEDGER exact bitmap] / anon / cow / mapped_file / lru_file) and sums the buckets back against the zone counters, printing any gap as an explicit mismatch line — the tool that distinguishes true exhaustion from accounting drift.</li>
+      <li><b>Forensics</b>: rux:ledger classifies every managed page (free linked / orphan / reserved / page tables [the PT_LEDGER exact bitmap] / anon / cow / mapped_file / lru_file) and sums the buckets back against the zone counters, printing any gap as an explicit mismatch line — the tool that distinguishes true exhaustion from accounting drift.</li>
     </ul>
 
     <h2 id="cpulocal"><span class="anchor">§13</span>Typed per-CPU storage CpuLocal&lt;T,N&gt; (D-7)</h2>
@@ -222,7 +224,7 @@
     </table></div>
     <p class="callout">Honest gaps on record: mprotect 4 MB 2.36 vs 0.23 µs (10×); anon random-write faults 1.7× (post-consolidation); pthread create+join ~6× (reading is load-polluted); single-core deltas within ±15% are noise (the report's own criterion).</p>
 
-    <div class="callout">Code: <code>kernel/src/mm/</code> (allocator / buddy_allocator / page_alloc / pcp / small_alloc / slab / page_cache / vmscan / kswapd / oom_kill / vma / swap etc.). Divergences: D-2/D-7/D-16/D-20. Invariants: INV-PCP-1..3, INV-COW-1..5. Instruments: dfx=mmforensics, dfx=ledger, fsw, VscanCensus (see <a href="../debugging/memory.html">memory forensics</a>).</div>
+    <div class="callout">Code: <code>kernel/src/mm/</code> (allocator / buddy_allocator / page_alloc / pcp / small_alloc / slab / page_cache / vmscan / kswapd / oom_kill / vma / swap etc.). Divergences: D-2/D-7/D-16/D-20. Invariants: INV-PCP-1..3, INV-COW-1..5. Instruments: rux:ledger, rux:memwatch, fsw, VscanCensus (see <a href="../debugging/memory.html">memory forensics</a>).</div>
   </article>
 </div>
 </main>

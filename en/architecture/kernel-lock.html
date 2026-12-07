@@ -64,10 +64,12 @@
     <div class="grp">Debugging</div>
     <a href="../debugging/index.html">Debugging guide</a>
     <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
     <a href="../debugging/perf.html">Performance debugging</a>
     <a href="../debugging/locks.html">Lock debugging</a>
     <a href="../debugging/memory.html">Memory forensics</a>
-    <a href="../debugging/panic.html">Panic &amp; symbols</a><div class="grp">Guides</div>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
     <a href="../guides/getting-started.html">Getting started</a>
     <a href="../guides/development.html">Contributing</a>
     <a href="../guides/configuration.html">Kernel configuration</a>
@@ -122,7 +124,7 @@ Level 2b the process tree    Level 2c  inode    Level 2d  dcache</code></pre>
       <li><b>Four SPIN models</b>: futex_wait_wake / lock_ordering / interrupt_preempt / sched_enqueue_dequeue — <code>make spin</code>.</li>
       <li><b>The S-1 loom/Kani mirror</b>: the SleepMutex state machine proves INV-M1..M5; it caught a real pid-0 recursion bug within its first 90 seconds of operation.</li>
       <li><b>The spinlock watchdog</b> (debug=watchdog, legacy): deadlock warnings trigger a full task snapshot automatically, output carries the key name.</li>
-      <li><b>census + heal</b>: per-task per-field tick observation, phantom-preempt adjudication after 200 ticks; model-vs-reality MISS=0 (64.5k/52.1k heals measured).</li>
+      <li><b>The scheduling census</b>: wake-refused, wake-stranded and term-desched counters (the <code>rux:wwcensus</code> trace event), banded by the merge gate at 8±2 / 32±4.</li>
       <li><b>allocwatch</b>: cross-CPU lock-holder naming (the waiter cannot self-report — printing allocates, and it is stuck inside the allocator).</li>
     </ul>
 

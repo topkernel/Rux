@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>锁死检测与 panic 取证 · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=19">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="index.html">调试</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="lockup.html">中文</a><a href="../en/debugging/lockup.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+  <aside class="doc-side">
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">调试</div>
+    <a href="index.html">调试指南</a>
+    <a href="tracepoints.html">tracepoint 框架</a>
+    <a href="dynamic.html">kprobes 与 ftrace</a>
+    <a href="perf.html">性能调试</a>
+    <a href="locks.html">锁调试</a>
+    <a href="memory.html">内存取证</a>
+    <a href="panic.html">panic 与符号化</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>锁死检测与 panic 取证</h1>
+    <div class="sub">三类锁死检测器、硬件数据断点、带调用链的 panic 与跨重启的 pstore 记录 · 实现 <code>kernel/src/debug/</code></div>
+
+    <div class="callout"><b>一句话:</b>每一种"机器不动了"都有一个能在那种状态下仍然工作的观察者:关中断自旋由 NMI 看门狗看,调度器被独占由软锁死检测器看,任务卡在不可中断等待由 hung-task 检测器看,自旋锁互等在等待侧报出;panic 自己打印经过校验的调用链,并把它存进下次启动后仍可读的保留内存。</div>
+
+    <h2 id="nmi"><span class="anchor">§1</span>NMI 硬锁死看门狗(x86_64)</h2>
+    <p>一个 CPU 关着中断自旋时,同一 CPU 上的 tick 与软锁死检查都看不见它,给它的 IPI 也永远得不到响应 —— 只有不可屏蔽中断还能打断它。Rux 没有 PMU 接线,NMI 源取自 LAPIC ICR 的 delivery-mode-NMI IPI(D-35):每 CPU 一个钉核的发送线程(<code>nmiwd/N</code>)周期发出,处理函数比较相邻两次采样之间该 CPU 的中断服务进度,没有进度即打印 <code>BUG: hard lockup - CPU#N</code>,附带被打断上下文的完整寄存器与栈。</p>
+    <ul>
+      <li><b>NMI 上下文的安全由构造保证</b>:检测器的处理函数、连续命中逻辑、打印与栈走查全部位于 <code>#![forbid(unsafe_code)]</code> 之下,只经审计的取证接口读内存、经无锁控制台族输出;唯一的裸指针入口是架构层的一个 thunk。</li>
+      <li><b>嵌套不需要 cookie 技巧</b>:处理函数在中断栈上原地运行(不走 IST),嵌套 NMI 的帧压在外层帧之下,参考实现里 first_nmi/iret-cookie 状态机要解决的问题在这里不存在。</li>
+      <li><b>开关</b>:<code>/proc/sys/kernel/nmi_watchdog</code> 与 <code>watchdog_thresh</code>;编译期演练开关可让一台 CPU 关中断停住数秒,验证检测器在当前机器上确实能触发。</li>
+      <li><b>如实记录的代价</b>:没有全机级楔死的见证能力 —— 检测器依赖每 CPU 的发送线程,全部 CPU 同时停住时无人发 NMI。</li>
+    </ul>
+    <p>riscv64 与 aarch64 没有可用的架构级 NMI(没有无视中断使能状态的投递方式),硬锁死检测器只为 x86_64 编译;<code>nmi_watchdog</code> 读 0、写入被接受但不生效(D-36)。</p>
+
+    <h2 id="others"><span class="anchor">§2</span>软锁死、hung-task 与自旋锁互等</h2>
+    <div class="tbl-wrap"><table>
+      <thead><tr><th>检测器</th><th>它看见什么</th><th>输出与开关</th></tr></thead>
+      <tbody>
+        <tr><td>软锁死</td><td>任务在内核态持续占用 CPU、不让出超过阈值</td><td><code>BUG: soft lockup - CPU#N stuck for Ns</code>;<code>/proc/sys/kernel/softlockup_panic</code></td></tr>
+        <tr><td>hung-task</td><td>任务停留在不可中断等待超过超时</td><td>khungtaskd 线程报告;<code>hung_task_timeout_secs</code>、<code>hung_task_panic</code>;sysrq-w 列出被阻塞任务</td></tr>
+        <tr><td>自旋锁互等</td><td>一个 CPU 在自旋锁上自旋过久</td><td>检测放在<b>等待侧</b>(D-31):自旋计数越过濒死线(约 1–2 s)即报出等待者、锁字与持有者取证,不在每次加锁时维护锁图</td></tr>
+      </tbody>
+    </table></div>
+
+    <h2 id="hbp"><span class="anchor">§3</span>硬件数据断点:hbpwatch</h2>
+    <p>启动参数 <code>hbpwatch=0xADDR[,0xADDR...]</code> 在每个在线 CPU 上武装调试寄存器(最多 4 个地址,各监视 8 字节写入),#DB 陷阱报出写入者:被监视字的新值、写入的 CPU 与任务、写入者的栈帧链。这是"谁写了这个字"的标准数据断点工具,对应参考内核的 <code>register_wide_hw_breakpoint</code>。</p>
+
+    <h2 id="panic"><span class="anchor">§4</span>panic 与 pstore</h2>
+    <ul>
+      <li><b>调用链</b>:每个 panic 自己打印可靠的调用链 —— 一次经过校验的栈走查,各架构的保存对布局对照反汇编钉死,返回地址按边界语义处理。</li>
+      <li><b>现场</b>:陷阱打印机输出 pc/ra/sp/故障地址与栈上原始字;符号由编译期符号表(kallsyms)给出,见 <a href="panic.html">panic 与符号化</a>。</li>
+      <li><b>sysrq</b>:完整命令表(a–z 加 0–9 日志级别)—— 锁状态、每 CPU 栈、内存信息、任务转储、被阻塞任务、重启与崩溃。</li>
+      <li><b>pstore</b>:128 KiB 保留内存(位置锚定在设备树物理基址之下,每次启动落在同一物理地址,分配器永不触碰),崩溃的内核把最后的控制台记录写进去,下次启动在 <code>/sys/fs/pstore/</code> 下以只读文件暴露。没有 <code>-no-shutdown</code> 的 QEMU 会直接退出,所以它只覆盖"重启后仍在"的路径。</li>
+    </ul>
+    <div class="callout">策略开关:<code>/proc/sys/kernel/panic_on_oops</code>、<code>panic</code>(panic 后重启前等待的秒数)。正本:<code>docs/architecture/safety-and-performance.md</code> §2.2(panic 面逐实例收编)、<code>docs/architecture/design-divergences.md</code>(D-31、D-35、D-36)。</div>
+  </article>
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

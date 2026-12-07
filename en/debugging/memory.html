@@ -44,10 +44,12 @@
     <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Debugging</div>
     <a href="index.html">Debugging guide</a>
     <a href="tracepoints.html">Tracepoints</a>
+    <a href="dynamic.html">kprobes &amp; ftrace</a>
     <a href="perf.html">Performance debugging</a>
     <a href="locks.html">Lock debugging</a>
     <a href="memory.html">Memory forensics</a>
-    <a href="panic.html">Panic &amp; symbols</a><div class="grp">Performance</div>
+    <a href="panic.html">Panic &amp; symbols</a>
+    <a href="lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Performance</div>
     <a href="../performance/index.html">Performance overview</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -81,23 +83,20 @@
 
     <article class="doc-main">
     <h1>Memory forensics</h1>
-    <div class="sub">Dedicated forensic instruments for leaks, corruption, OOM and user-space segfaults — the question each instrument answers, how to arm it and how to read it · Sources: kernel/src/dfx/, docs/guides/debugging.md</div>
+    <div class="sub">Dedicated forensic instruments for leaks, corruption, OOM and user-space segfaults — the question each instrument answers, how to arm it and how to read it · Sources: kernel/src/debug/, docs/guides/debugging.md</div>
 
-    <h2 id="ledger"><span class="anchor">§1</span>dfx=ledger: the physical-page master ledger</h2>
+    <h2 id="ledger"><span class="anchor">§1</span>The physical-page master ledger (rux:ledger)</h2>
     <ul>
       <li><b>The question it answers</b>: "where did the RAM go?" — every managed page is classified into exactly one bucket via a single descriptor pass, in precedence order (free_linked / free_orphan[≤LEAK] / reserved / page_tables[the PT_LEDGER exact bitmap] / anon / cow / mapped_file / lru_file / other_used), the buckets are summed back against the zone counters, and <b>any gap prints as an explicit mismatch line</b>.</li>
       <li><b>Reading it</b>: mismatch = 0 → true exhaustion; mismatch &gt; 0 → accounting drift (a leak or a classification gap). This is the tool that separated the fake-OOM family (accounting drift masquerading as exhaustion) from true exhaustion.</li>
-      <li><b>Arming</b>: <code>dfx=ledger</code>; it also emits automatically with the OOM forensic block; the UART magic "LEDGER!" triggers on demand.</li>
+      <li><b>Arming</b>: <code>trace_event=rux:ledger</code>; it also emits automatically with the OOM forensic block; the UART magic "LEDGER!" triggers on demand.</li>
     </ul>
 
-    <h2 id="mmforensics"><span class="anchor">§2</span>dfx=mmforensics: page-table and frame forensics</h2>
-    <ul>
-      <li><b>Trigger sites</b>: the RAW-FREE watchpoint (Zone::free_pages), live-page-table release refusal, PTLEDGER DOUBLE-FREE refusal, the FUT-STALE-TREE census.</li>
-      <li><b>Output</b>: the page-descriptor state at the event, the PT-ledger bit, the frame's "incarnation history" (the forensic rings: PT_STAMP_RING — including the stamping tree's ROOT —, PT_FREE_RING, ZTRACE_ALLOC/ZTRACE_FREE, PTEI_RING data-page installs), per-CPU pageset rows, and <b>compensation for the kernel's missing reverse map</b>: a bounded scan of every live task's page-table tree for links pointing at the pfn.</li>
-      <li><b>Cost</b>: accounting overhead on the fork/exit hot paths — arm during investigations only.</li>
-    </ul>
+        <h2 id="mmforensics"><span class="anchor">§2</span>Page-table and frame forensics (removed)</h2>
+    <p>The page-table audit and frame-incarnation-history module (mmforensics) was deleted with the <code>dfx=</code> switch table. To answer "who holds this frame now", use the <code>rux:ledger</code> ledger (§1) and the hbpwatch hardware watchpoints (see <a href="lockup.html#hbp">Lockup detection §3</a>).</p>
 
-    <h2 id="memwatch"><span class="anchor">§3</span>dfx=memwatch and allocwatch</h2>
+
+    <h2 id="memwatch"><span class="anchor">§3</span>rux:memwatch and rux:allocwatch</h2>
     <ul>
       <li><b>memwatch</b>: per-size-class alloc/free counters + a call-site histogram for large objects (2048&lt;size≤4096, hashed from the first 4 frame-pointer returns); periodic dumps ride the taskdump raw-UART path — the first choice for leak localization.</li>
       <li><b>allocwatch</b>: <b>cross-CPU holder naming</b> — a waiter cannot report itself (printing allocates, and it is stuck inside the allocator); scheduler_tick scans all stamps cross-CPU and reports anything held &gt;1 s with the holder's task state. Design note: the allocator-freeze family's "instrument mirage" verdict (da27be84) — this instrument once served to <b>clear</b> an accusation rather than to confirm it; it works in both directions.</li>
@@ -116,10 +115,10 @@
       <li>Adjudicating test-self-defects like shmat1 depends on this line (the host-baseline cross-table plus the cr2 landing).</li>
     </ul>
 
-    <h2 id="scribble"><span class="anchor">§6</span>The scribble family: control-word scribble hunting</h2>
+    <h2 id="scribble"><span class="anchor">§6</span>Locating wild writes: hardware watchpoints and guard pages</h2>
     <ul>
-      <li>Shadow canaries over thread.{fs_base,gs_base,sp,callee.ret_addr} and the parked pt_regs control words; verified at both quiesce points and ticks — a wild write reports on hit.</li>
-      <li><b>scribblepark / scribblepid1 / scribblesweep</b>: park on hit and pair with a GDB watchpoint to walk back to the writer (the pty deep-nesting stack-overflow incident was located this way: a memcpy at sp below the stack bottom).</li>
+      <li>Wild writes are located with reference-shaped facilities; the kernel carries no bespoke shadow-canary class of mechanism: hbpwatch is a hardware data watchpoint, and below every task kernel stack sit a read-only detector page and an unmapped guard page.</li>
+      <li><b>hbpwatch</b> (armed by the boot parameter <code>hbpwatch=0xADDR[,0xADDR...]</code>): a write watchpoint on the address; a hit prints the address, old/new value, CPU, pid and comm, naming the writer on the spot. Pair it with a GDB watchpoint to walk back through the writer (see <a href="lockup.html#hbp">Lockup detection §3</a>).</li>
     </ul>
 
     <h2 id="hung"><span class="anchor">§7</span>Hang and soft-lockup detection</h2>
@@ -141,17 +140,17 @@ e2fsck -f &lt;copied.img&gt;                          <span class="c"># image in
     <div class="tbl-wrap"><table>
       <thead><tr><th>Symptom</th><th>Instrument path</th></tr></thead>
       <tbody>
-        <tr><td>Suspected leak</td><td>dfx=memwatch per-site accounting → allocwatch to name a stuck holder → ledger to confirm totals</td></tr>
+        <tr><td>Suspected leak</td><td>rux:memwatch per-site accounting → allocwatch to name a stuck holder → ledger to confirm totals</td></tr>
         <tr><td>Is the OOM report trustworthy</td><td>ledger mismatch decides true exhaustion vs accounting drift → VscanCensus locates the failing reclaim branch</td></tr>
-        <tr><td>Double allocation/frame corruption</td><td>dfx=mmforensics: the PT ledger + stamp rings give the frame's incarnation history + the all-task reverse scan finds the holder</td></tr>
-        <tr><td>Wild write</td><td>scribble canary parks on hit → GDB watchpoint walks to the writer</td></tr>
+        <tr><td>Double allocation/frame corruption</td><td>reconcile with the rux:ledger ledger + hbpwatch hardware watchpoints to catch the writer (see <a href="lockup.html#hbp">Lockup detection §3</a>)</td></tr>
+        <tr><td>Wild write</td><td>hbpwatch data watchpoints name the writer → a GDB breakpoint for the close look</td></tr>
         <tr><td>User-space crash</td><td>the USEGV-L line names pid/rip/cr2 → USEGV-FOR attributes the cr2 landing</td></tr>
-        <tr><td>Heap corruption (brk class)</td><td>the TRIMQ-class isolation instruments live on their hunt work lanes (branch-only); on main combine mmforensics + scribble</td></tr>
+        <tr><td>Heap corruption (brk class)</td><td><code>rux:allocwatch</code> for per-class alloc/free accounting → <code>rux:ledger</code> to decide frame ownership → hbpwatch hardware write watchpoints on the suspect addresses</td></tr>
         <tr><td>Crash with no live machine</td><td>debugfs extracts /var/log/kmsg offline → e2fsck -f validates the image</td></tr>
       </tbody>
     </table></div>
 
-    <div class="callout">Code: <code>kernel/src/dfx/</code> (ledger/mmforensics/memwatch/scribble/oops/hung_task/softlockup). Related: <a href="panic.html">panic &amp; symbols</a>, <a href="../architecture/memory.html">memory management</a>. Policy: the trace-event-migrated parts of this page (rux:mmforensics/rux:memwatch) are on <a href="tracepoints.html">tracepoints</a>; the rest is the frozen dfx= legacy surface.</div>
+    <div class="callout">Code: <code>kernel/src/debug/</code> (ledger/memwatch/allocwatch/oops/hung_task/softlockup). Related: <a href="panic.html">panic &amp; symbols</a>, <a href="../architecture/memory.html">memory management</a>. Each instrument's switch is its <code>rux:</code> trace event — see <a href="tracepoints.html">the tracepoint framework</a>.</div>
   
   </article>
 </div>

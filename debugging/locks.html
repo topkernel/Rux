@@ -44,10 +44,12 @@
     <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">调试</div>
     <a href="index.html">调试指南</a>
     <a href="tracepoints.html">tracepoint 框架</a>
+    <a href="dynamic.html">kprobes 与 ftrace</a>
     <a href="perf.html">性能调试</a>
     <a href="locks.html">锁调试</a>
     <a href="memory.html">内存取证</a>
-    <a href="panic.html">panic 与符号化</a><div class="grp">性能</div>
+    <a href="panic.html">panic 与符号化</a>
+    <a href="lockup.html">锁死检测与 panic 取证</a><div class="grp">性能</div>
     <a href="../performance/index.html">性能总览</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -95,9 +97,9 @@
 
     <h2 id="watchdog"><span class="anchor">§3</span>防线二:自旋看门狗(运行期)</h2>
     <ul>
-      <li><code>RawSpinlock::DEADLOCK_WARN_ITERS = 100,000,000</code>:自旋计数越限打印告警(SBI 直写,不依赖 printk;含 cpu、锁地址、ra)。</li>
-      <li><code>dfx=watchdog</code>:告警后自动全任务快照(taskdump 路径)。</li>
-      <li>编译期 feature <code>dfx-lock-owner</code>:每次加/解锁一次原子存储;告警携带 <code>holder=&lt;cpu&gt;</code> + 持有者任务 + 堆跨度 + 每唯一锁一次 REMOTE-BT 跨 CPU 栈捕获(经 IRQ_WORK IPI)—— 持有者自陷于 IF=0 时其自身 tick 已死,必须由观察者点名。</li>
+      <li><code>RawSpinlock::DEADLOCK_WARN_ITERS = 100,000,000</code>:自旋计数越限打印告警(控制台直写,不依赖 printk;含 cpu、锁地址、调用点),同一(锁,调用点)每次启动只报一次。</li>
+      <li>告警之后自动跟随一份全任务快照(taskdump 路径)。</li>
+      <li>编译期 feature <code>dfx-lock-owner</code>:每次加/解锁一次原子存储;告警携带 <code>holder=&lt;cpu&gt;</code> + 持有者任务 + 堆跨度。<code>debug-dlspin</code>(D-31)在其上追加每个锁地址每次启动一次的"最后一口气"取证包:行内符号化、跨 CPU 持有者 peek(直接读对方保存下来的栈,不需要被冻结的 CPU 配合)、全 CPU 栈、<code>spinpanic=1</code> 时升级为 panic 并把现场送入 pstore —— 持有者自陷于 IF=0 时其自身 tick 已死,必须由观察者点名。</li>
     </ul>
 
     <h2 id="model-checking"><span class="anchor">§4</span>防线三:模型检查与形式验证</h2>

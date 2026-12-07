@@ -44,10 +44,12 @@
     <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Debugging</div>
     <a href="index.html">Debugging guide</a>
     <a href="tracepoints.html">Tracepoints</a>
+    <a href="dynamic.html">kprobes &amp; ftrace</a>
     <a href="perf.html">Performance debugging</a>
     <a href="locks.html">Lock debugging</a>
     <a href="memory.html">Memory forensics</a>
-    <a href="panic.html">Panic &amp; symbols</a><div class="grp">Performance</div>
+    <a href="panic.html">Panic &amp; symbols</a>
+    <a href="lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Performance</div>
     <a href="../performance/index.html">Performance overview</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -157,23 +159,11 @@ echo 0 &gt; tracing_on                                 <span class="c"># stop re
     </table></div>
     <p class="callout">Gate criterion: the presence of trace sites does not move the gate bands — the armed-off state is an unreachable path at the disassembly level; census and pbench anchors are measured on un-armed configurations.</p>
 
-    <h2 id="dfx-alias"><span class="anchor">§4</span>Mapping the legacy dfx= switches to events</h2>
-    <p>The old ad-hoc switch table is frozen (see the <a href="index.html#switches">debugging guide</a>); its instrumentation migrated into trace events, and the boot parameter <code>dfx=&lt;name&gt;</code> is now an <b>alias arming the corresponding event family</b>:</p>
-    <div class="tbl-wrap"><table>
-      <thead><tr><th>dfx= alias</th><th>rux: events armed</th></tr></thead>
-      <tbody>
-        <tr><td class="mono">dfx=taskdump</td><td>rux:taskdump (periodic task snapshots)</td></tr>
-        <tr><td class="mono">dfx=watchdog</td><td>spinlock warnings + rux:taskdump linkage</td></tr>
-        <tr><td class="mono">dfx=memwatch</td><td>rux:memwatch (allocation-site accounting)</td></tr>
-        <tr><td class="mono">dfx=mmforensics</td><td>rux:mmforensics (PTE ledger/double-teardown detection)</td></tr>
-        <tr><td class="mono">dfx=schedtrace</td><td>rux:schedtrace (scheduler stepping)</td></tr>
-        <tr><td class="mono">dfx=sysring</td><td>rux:sysring (syscall dual-recording)</td></tr>
-        <tr><td class="mono">dfx=sigtrace</td><td>rux:sigtrace (signal chains)</td></tr>
-        <tr><td class="mono">dfx=ohhunt</td><td>rux:ohhunt (drm ioctl/mmap/prime-import)</td></tr>
-        <tr><td class="mono">dfx=fuxstuck / txnhang / spinwatch / hilogcensus</td><td>the corresponding rux: events (hunt-specific observation points)</td></tr>
-      </tbody>
-    </table></div>
-    <p>The complete retired-token table and the mapping implementation live in <code>kernel/src/dfx/switches.rs</code> (the trace alias table); <code>/sys/kernel/debug/dfx/</code> mirrors the same control surface in debugfs.</p>
+                <h2 id="dfx-alias"><span class="anchor">§4</span>From dfx= switches to trace events</h2>
+    <p>The <code>dfx=</code> switch table is gone. The observation points once armed by <code>dfx=memwatch</code>, <code>dfx=ledger</code>, <code>dfx=allocwatch</code> and <code>dfx=taskdump</code> are now trace events in the <code>rux:</code> group — the event is the switch: <code>trace_event=rux:memwatch</code>, or <code>echo 1 &gt; events/rux/memwatch/enable</code>. The switches that were not migrated (mmforensics, scribble, sysring, ohhunt and the like) were deleted with the table. For run-time instrumentation on any function see <a href="dynamic.html">kprobes and ftrace</a>.</p>
+
+
+
 
     <h2 id="adding"><span class="anchor">§5</span>How to add an event</h2>
     <ol>

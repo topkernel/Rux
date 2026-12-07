@@ -165,7 +165,7 @@
       <div class="card">
         <h3><span class="ico">⚡</span>Performance is a gate</h3>
         <p>Every merge is reviewed for both function and performance: three gate tiers + six guarded domains (memory/scheduler/fs/IRQ/IPC/binder) — no merge without measurement.</p>
-        <div class="nums">GRQ critical section <b>~0.06–0.08 µs</b> (production ~60 ns; the old 0.24–0.27 µs reading carried ~190 ns of probe self-cost)</div>
+        <div class="nums">GRQ critical section <b>241–273 ns</b> (acquire→release; pick segment 89–98 ns, lock wait counted separately)</div>
         <a class="more" href="performance/index.html">Performance section →</a>
       </div>
     </div>
@@ -183,7 +183,7 @@
       <div class="card">
         <h3><span class="ico">🧮</span>Scheduler</h3>
         <p>A single global run queue (GRQ): aimed at desktop/mobile core counts within 8 vCPUs, it eliminates load balancing and task stealing by construction; the measured-wait wakeup gate ends the per-record preempt round trip.</p>
-        <div class="nums">critical section <b>~0.06–0.08 µs</b> · census 8/32 within the allowed band</div>
+        <div class="nums">critical section <b>241–273 ns</b> · census 8/32 within the allowed band</div>
         <a class="more" href="architecture/scheduler.html">Design →</a>
       </div>
       <div class="card">
@@ -248,7 +248,7 @@
       </div>
       <div class="card">
         <h3><span class="ico">🛡️</span>Stability &amp; stress</h3>
-        <p>Kernel suite green on three architectures, 2,100 s desktop gates ×3, census/heal self-correction MISS=0; the 22.04 GNOME desktop stability-verified across 5 of 5 system starts on main 188+ commits past the previous round (shell up 5 s, desktop frame 9.1 s, zero panics/OOM/SIGSEGV); one QEMU at a time for stress (randomized churn, filesystem fuzzing and memory pressure, rotating serially), with <code>make ci</code> running the whole regression in one command; the riscv64 boot-parameter matrix smp{2,4,6,8} × mem{1,2,4,8}G is clean in all sixteen cells (previously several panic/hang cells).</p>
+        <p>Kernel suite green on three architectures, 2,100 s desktop gates ×3, the scheduling census in band; the 22.04 GNOME desktop stability-verified across 5 of 5 system starts on main 188+ commits past the previous round (shell up 5 s, desktop frame 9.1 s, zero panics/OOM/SIGSEGV); one QEMU at a time for stress (randomized churn, filesystem fuzzing and memory pressure, rotating serially), with <code>make ci</code> running the whole regression in one command; the riscv64 boot-parameter matrix smp{2,4,6,8} × mem{1,2,4,8}G is clean in all sixteen cells (previously several panic/hang cells).</p>
         <div class="nums">make test <b>2,601</b> · boot matrix <b>16/16</b> · GNOME <b>5/5</b></div>
         <a class="more" href="testing/stability.html">Stability →</a>
       </div>

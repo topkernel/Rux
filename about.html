@@ -70,10 +70,12 @@
     <div class="grp">调试</div>
     <a href="debugging/index.html">调试指南</a>
     <a href="debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
     <a href="debugging/perf.html">性能调试</a>
     <a href="debugging/locks.html">锁调试</a>
     <a href="debugging/memory.html">内存取证</a>
     <a href="debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a>
     <div class="grp">开发指南</div>
     <a href="guides/getting-started.html">快速入门</a>
     <a href="guides/development.html">参与开发</a>
@@ -143,11 +145,11 @@
         <tr><td>rt-tests v2.11</td><td>cyclictest SCHED_OTHER 平均 1.5× 领先;SCHED_FIFO 最小值每轮胜、最大值 10× 领先、平均值落后 1.15–1.3×;hackbench 三形态 1.06–1.16× 领先;pi_stress 273k–383k 次优先级反转干净退出</td></tr>
       </tbody>
     </table></div>
-    <p>调度器是单一全局运行队列(GRQ),目标场景写得很明确:8–16 CPU 的个人设备,GRQ 临界区实测 ≈60 ns,buffer cache 命中率 99.1%。性能门禁进合并流程 —— 无测量数据不予合并,性能不是事后 benchmark,是每次变更的准入条件。各套件的完整表格与方法:<a href="performance/index.html">性能总览</a>。</p>
+    <p>调度器是单一全局运行队列(GRQ),目标场景写得很明确:8–16 CPU 的个人设备,GRQ 临界区(获取→释放)实测 241–273 ns,其中选取段 89–98 ns,buffer cache 命中率 99.1%。性能门禁进合并流程 —— 无测量数据不予合并,性能不是事后 benchmark,是每次变更的准入条件。各套件的完整表格与方法:<a href="performance/index.html">性能总览</a>。</p>
 
     <h2 id="tree"><span class="anchor">§6</span>45 万行里有什么</h2>
     <ul>
-      <li><b>调度器</b>:GRQ,面向 8–16 CPU 个人设备;临界区 ≈60 ns;无负载均衡、无任务迁移</li>
+      <li><b>调度器</b>:GRQ,面向 8–16 CPU 个人设备;临界区 241–273 ns(选取段 89–98 ns);无负载均衡、无任务迁移</li>
       <li><b>内存管理</b>:buddy 页分配器 + magazine 小对象分配器、全局页缓存、每任务 VMA、回收</li>
       <li><b>文件系统</b>:ext4 读写、jbd2、块层 bio 异步批量读、每 inode 页缓存与无锁 dcache</li>
       <li><b>IPC 与 binder</b>:完整 binder(支撑 OpenHarmony 全部服务互通)、unix socket、pipe、SysV IPC</li>

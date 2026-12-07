@@ -44,10 +44,12 @@
     <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">调试</div>
     <a href="index.html">调试指南</a>
     <a href="tracepoints.html">tracepoint 框架</a>
+    <a href="dynamic.html">kprobes 与 ftrace</a>
     <a href="perf.html">性能调试</a>
     <a href="locks.html">锁调试</a>
     <a href="memory.html">内存取证</a>
-    <a href="panic.html">panic 与符号化</a><div class="grp">性能</div>
+    <a href="panic.html">panic 与符号化</a>
+    <a href="lockup.html">锁死检测与 panic 取证</a><div class="grp">性能</div>
     <a href="../performance/index.html">性能总览</a>
     <a href="../performance/lmbench.html">lmbench</a>
     <a href="../performance/geekbench.html">Geekbench 5</a>
@@ -81,23 +83,20 @@
 
   <article class="doc-main">
     <h1>内存取证</h1>
-    <div class="sub">泄漏、破坏、OOM 与用户态段错误的专用取证仪器 —— 每件仪器回答的问题、武装方式与判读方法 · 依据:kernel/src/dfx/、docs/guides/debugging.md</div>
+    <div class="sub">泄漏、破坏、OOM 与用户态段错误的专用取证仪器 —— 每件仪器回答的问题、武装方式与判读方法 · 依据:kernel/src/debug/、docs/guides/debugging.md</div>
 
-    <h2 id="ledger"><span class="anchor">§1</span>dfx=ledger:物理页总分类账</h2>
+    <h2 id="ledger"><span class="anchor">§1</span>物理页总分类账(rux:ledger)</h2>
     <ul>
       <li><b>回答的问题</b>:"内存去哪了?" —— 全部受管页经单次描述符遍历、按优先序分类入桶(free_linked / free_orphan[≤LEAK] / reserved / page_tables[PT_LEDGER 精确位图] / anon / cow / mapped_file / lru_file / other_used),桶和回总到 zone 计数器,<b>任何差额以显式 mismatch 行打印</b>。</li>
       <li><b>判读</b>:mismatch = 0 → 真空耗尽;mismatch &gt; 0 → 记账漂移(泄漏或分类遗漏)。fake-OOM 家族(记账漂移伪装耗尽)与真空耗尽的判定依据即此。</li>
-      <li><b>武装</b>:<code>dfx=ledger</code>;OOM 时刻自动随取证块输出;UART 魔数 "LEDGER!" 触发。</li>
+      <li><b>武装</b>:<code>trace_event=rux:ledger</code>;OOM 时刻自动随取证块输出;UART 魔数 "LEDGER!" 触发。</li>
     </ul>
 
-    <h2 id="mmforensics"><span class="anchor">§2</span>dfx=mmforensics:页表与帧取证</h2>
-    <ul>
-      <li><b>触发点</b>:RAW-FREE watchpoint(Zone::free_pages)、活页表释放拒绝、PTLEDGER DOUBLE-FREE 拒绝、FUT-STALE-TREE 普查。</li>
-      <li><b>输出</b>:事件时刻的页描述符状态、PT 审计记录位、该帧的"化身历史"(取证环:PT_STAMP_RING —— 含盖章树的根、PT_FREE_RING、ZTRACE_ALLOC/ZTRACE_FREE、PTEI_RING 数据页安装)、per-CPU pageset 行,以及<b>对内核反向映射缺失的补偿</b>:有界扫描全部活任务的页表树,找出指向该 pfn 的链接。</li>
-      <li><b>代价</b>:fork/exit 热路径有计账开销 —— 仅排查期武装。</li>
-    </ul>
+        <h2 id="mmforensics"><span class="anchor">§2</span>页表与帧取证(已移除)</h2>
+    <p>页表审计与帧化身史的取证模块(mmforensics)已随 <code>dfx=</code> 开关表删除。回答"这块帧现在被谁持有"时,改用 <code>rux:ledger</code> 分类账(§1)与 hbpwatch 硬件数据断点(见 <a href="lockup.html#hbp">锁死检测与 panic 取证 §3</a>)。</p>
 
-    <h2 id="memwatch"><span class="anchor">§3</span>dfx=memwatch 与 allocwatch</h2>
+
+    <h2 id="memwatch"><span class="anchor">§3</span>rux:memwatch 与 rux:allocwatch</h2>
     <ul>
       <li><b>memwatch</b>:按尺寸类的 alloc/free 计数 + 大对象(2048&lt;size≤4096)调用点直方图(前 4 个帧指针返回哈希);周期转储走 taskdump 原始 UART 路径 —— 泄漏定位首选。</li>
       <li><b>allocwatch</b>:<b>跨 CPU 持锁者点名</b> —— 等待者不能自报(打印会分配,而它正卡在分配器内);scheduler_tick 跨 CPU 扫描全部戳记,报告持锁 &gt;1 s 者及其任务状态。设计动机:分配器冻结家族的"镜像误报"判例(da27be84)—— 本仪器曾用于<b>排除</b>指控而非确认根因,双向可用。</li>
@@ -116,10 +115,10 @@
       <li>shmat1 类测试自身缺陷的定责即依赖该行(宿主基线交叉表 + cr2 落点)。</li>
     </ul>
 
-    <h2 id="scribble"><span class="anchor">§6</span>scribble 家族:控制字涂写猎捕</h2>
+    <h2 id="scribble"><span class="anchor">§6</span>野写定位:硬件断点与护栏页</h2>
     <ul>
-      <li>对 thread.{fs_base,gs_base,sp,callee.ret_addr} 与停放的 pt_regs 控制字建立影子 canary;静息点与 tick 双验证 —— 野写命中即报。</li>
-      <li><b>scribblepark / scribblepid1 / scribblesweep</b>:命中即停靠,配 GDB watchpoint 反向定位写入者(pty 深嵌套栈溢出事故即由此定位:memcpy at sp 低于栈底)。</li>
+      <li>定位野写用参考内核形态的设施,内核里没有自创的影子 canary 一类机制:hbpwatch 是硬件数据断点,任务内核栈下方是只读探测页与不映射页组成的两级护栏。</li>
+      <li><b>hbpwatch</b>(启动参数 <code>hbpwatch=0xADDR[,0xADDR...]</code> 武装):对地址下写断点,命中打印地址、旧值/新值、CPU、pid、comm,写入者当场点名;配 GDB watchpoint 反向走查(见<a href="lockup.html#hbp">锁死检测 §3</a>)。</li>
     </ul>
 
     <h2 id="hung"><span class="anchor">§7</span>挂起与软死锁检测</h2>
@@ -141,17 +140,17 @@ e2fsck -f &lt;拷贝盘.img&gt;                          <span class="c"># 镜�
     <div class="tbl-wrap"><table>
       <thead><tr><th>症状</th><th>仪器路径</th></tr></thead>
       <tbody>
-        <tr><td>怀疑泄漏</td><td>dfx=memwatch 按调用点记账 → 分配器内停滞的持有者由 allocwatch 点名 → ledger 确认总量</td></tr>
+        <tr><td>怀疑泄漏</td><td>rux:memwatch 按调用点记账 → 分配器内停滞的持有者由 allocwatch 点名 → ledger 确认总量</td></tr>
         <tr><td>OOM 报告可信吗</td><td>ledger mismatch 判真耗尽/记账漂移 → VscanCensus 定回收失效分支</td></tr>
-        <tr><td>双重分配/帧破坏</td><td>dfx=mmforensics:PT 审计记录 + 戳环给帧化身史 + 全任务反向扫描找持有者</td></tr>
-        <tr><td>野写</td><td>scribble canary 命中停靠 → GDB watchpoint 定写入者</td></tr>
+        <tr><td>双重分配/帧破坏</td><td>rux:ledger 分类账对账 + hbpwatch 硬件数据断点抓写入者(见<a href="lockup.html#hbp">锁死检测 §3</a>)</td></tr>
+        <tr><td>野写</td><td>hbpwatch 数据断点报出写入者 → GDB 断点细查</td></tr>
         <tr><td>用户态崩溃</td><td>USEGV-L 行定 pid/rip/cr2 → USEGV-FOR 归因 cr2 落点</td></tr>
-        <tr><td>堆破坏(brk 类)</td><td>TRIMQ 类隔离区仪器在专用狩猎工作分支(lane);主线用 mmforensics + scribble 组合</td></tr>
+        <tr><td>堆破坏(brk 类)</td><td><code>rux:allocwatch</code> 按类记分配/释放 → <code>rux:ledger</code> 判帧归属 → hbpwatch 对可疑地址下硬件写断点</td></tr>
         <tr><td>崩溃后无活机</td><td>debugfs 离线抽 /var/log/kmsg → e2fsck -f 验镜像</td></tr>
       </tbody>
     </table></div>
 
-    <div class="callout">代码:<code>kernel/src/dfx/</code>(ledger/mmforensics/memwatch/scribble/oops/hung_task/softlockup)。相关:<a href="panic.html">panic 与符号化</a>、<a href="../architecture/memory.html">内存管理</a>。政策:本页仪器中 trace 事件化部分(rux:mmforensics/rux:memwatch)见 <a href="tracepoints.html">tracepoint 框架</a>;其余为 dfx= 遗留面(冻结)。</div>
+    <div class="callout">代码:<code>kernel/src/debug/</code>(ledger/memwatch/allocwatch/oops/hung_task/softlockup)。相关:<a href="panic.html">panic 与符号化</a>、<a href="../architecture/memory.html">内存管理</a>。每件仪器的开关就是它的 <code>rux:</code> trace 事件,见 <a href="tracepoints.html">tracepoint 框架</a>。</div>
   </article>
 </div>
 </main>

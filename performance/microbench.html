@@ -65,10 +65,12 @@
     <div class="grp">调试</div>
     <a href="../debugging/index.html">调试指南</a>
     <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
     <a href="../debugging/perf.html">性能调试</a>
     <a href="../debugging/locks.html">锁调试</a>
     <a href="../debugging/memory.html">内存取证</a>
     <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a>
     <div class="grp">开发指南</div>
     <a href="../guides/getting-started.html">快速入门</a>
     <a href="../guides/development.html">参与开发</a>
@@ -140,7 +142,7 @@
 
     <h2 id="cctx"><span class="anchor">§3</span>上下文切换成本解剖(cctx 分段,机制注)</h2>
     <ul>
-      <li>x86_64 切换机器 ~620 ns(schedule 125 + <b>GRQ 锁等待 102</b> + pick 96 + mm 切换 202–295 + FPU 34 + FS/GS 54 + GPR ~22)—— Linux 原生切换机器 ~910 ns;其中"GRQ 锁等待"是 KVM 对跨 vCPU locked 指令的税(Linux 的 per-rq 锁同样交税,不代表 GRQ 本身慢);GRQ 临界区另计:生产 ≈60 ns、最小括号 75–80 ns(树操作 ~20–30 ns + 记账)。fdget 直借 + getppid O(1) 后 pbench p2_ctxsw <b>0.090–0.105 µs</b>。</li>
+      <li>x86_64 切换机器 ~620 ns(schedule 125 + <b>GRQ 锁等待 102</b> + pick 96 + mm 切换 202–295 + FPU 34 + FS/GS 54 + GPR ~22)—— Linux 原生切换机器 ~910 ns;其中"GRQ 锁等待"是 KVM 对跨 vCPU locked 指令的税(Linux 的 per-rq 锁同样交税,不代表 GRQ 本身慢);GRQ 临界区另计:精确持锁(获取→释放)<b>241–273 ns</b>,分段为记账 110–122 / 出队 58–64 / 拾取 89–98 / 归属发布 68–77 ns,其中树操作约 20–30 ns、锁内零分配。fdget 直借 + getppid O(1) 后 pbench p2_ctxsw <b>0.090–0.105 µs</b>。</li>
       <li>唤醒侧分段(WK_SEL/WK_ENQ/WK_DISP/IPI_N/IPI_NS)与 GRQ 持锁分解见<a href="../architecture/scheduler.html#instruments">调度器 §8</a>;NOHZ 对抗负载 A/B(0/10→11/12)见<a href="../architecture/interrupts.html#nohz">中断与时钟 §6</a>。</li>
     </ul>
 
