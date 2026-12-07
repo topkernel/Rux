@@ -461,6 +461,8 @@ pub mod syscall_memory;
 #[cfg(feature = "unit-test")]
 pub mod syscall_time;
 #[cfg(feature = "unit-test")]
+pub mod time_units;
+#[cfg(feature = "unit-test")]
 pub mod timer_wheel;
 #[cfg(feature = "unit-test")]
 pub mod timer_wheel_drives;
@@ -880,6 +882,10 @@ pub fn run_all_tests() {
 
     test_group_start("syscall_time");
     syscall_time::test_syscall_time();
+
+    // The nanosecond → tick conversions (tests/time_units.rs): the
+    // 64-bit product used to saturate at 1844.674 s.
+    time_units::test_time_unit_conversions();
 
     test_group_start("timer-wheel");
     timer_wheel::test_timer_wheel();

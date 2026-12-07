@@ -30,7 +30,7 @@ const fn tai_offset_ns() -> u64 {
 }
 
 pub use crate::timer::monotonic_time;
-
+use crate::timer::{ns_to_ticks, ns_to_ticks_ceil};
 
 #[repr(C)]
 struct TimespecForGettime {
@@ -326,10 +326,9 @@ fn nanosleep_impl(req: &Timespec, rem_ptr: *mut Timespec) -> i64 {
         let add = (timer_slack_ns - rem) % timer_slack_ns;
         (ns + add) as i64
     };
-    let freq_hz = crate::config::TIMER_CLOCK_FREQ_HZ;
     let now0 = timer::read_time();
-    let ns_to_ticks = ((total_nanos as u64).saturating_mul(freq_hz) / 1_000_000_000).saturating_add(1);
-    let hres_deadline = now0.saturating_add(ns_to_ticks);
+    let sleep_ticks = ns_to_ticks(total_nanos as u64).saturating_add(1);
+    let hres_deadline = now0.saturating_add(sleep_ticks);
 
     // Jiffy bookkeeping note (arch-s5): the first wheel version still
     // computed a first-check jiffy here and passed it to the arm; the
@@ -1429,10 +1428,7 @@ pub fn sys_timer_settime(args: SyscallArgs) -> i64 {
     let deadline_ticks: u64 = if target_mono_ns <= 0 {
         0
     } else {
-        ((target_mono_ns as u64)
-            .saturating_mul(freq_hz)
-            .div_ceil(1_000_000_000))
-        .saturating_add(1)
+        ns_to_ticks_ceil(target_mono_ns as u64).saturating_add(1)
     };
     timer.wall_deadline_ticks.store(deadline_ticks, core::sync::atomic::Ordering::Release);
 

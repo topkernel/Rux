@@ -3784,3 +3784,103 @@ performance gate was not run for this round. The extent walk is a path
 that answered EIO before, so it has no baseline. The ptrace and signal
 changes sit on the ptrace request path and on the no-handler arm of the
 fault traps; exec reads one atomic (the tracer pid) per exec.
+
+
+## Tick-conversion overflow round (2026-12-07): every POSIX timer
+## fired at once after half an hour of uptime
+
+**The defect (safe code, arithmetic class).** `sys_timer_settime` turned
+its target into ticks of the nominal 10 MHz clock with a 64-bit product,
+`target_ns.saturating_mul(TIMER_CLOCK_FREQ_HZ)`, and `nanosleep_impl`
+did the same with the sleep's length. The product saturates once the
+nanosecond count passes `u64::MAX / 10_000_000` = 1,844,674,407,370:
+from there every longer interval became 18,446,744,075 ticks, which is
+1844.674 s. A kernel's own tests run in the first seconds after boot,
+so nothing in the suite ever reached the point.
+
+**Consequence.** On a system up longer than 1844.674 s:
+
+- every relative POSIX timer (`timer_settime` without TIMER_ABSTIME)
+  was armed in the past and fired at once;
+- an absolute target beyond 1844.674 s after boot was pulled back to it
+  and fired at once too, and `timer_gettime` reported the time left
+  until that point — one number for every such target;
+- a relative `nanosleep`, and an absolute `clock_nanosleep` past that
+  point, ended after 1844.674 s whatever was asked.
+
+`setitimer`, short `nanosleep`s, timerfd and the timer wheel were not
+affected. coreutils `timeout` arms a POSIX timer, and glibc's
+`timer_create` is the kernel's, so both were hit.
+
+**Evidence** (Ubuntu 24.04 image, x86_64, KVM, 8 CPUs; "before" is main
+fa83a9166, "after" is this change).
+
+- Before, one boot, `timeout 2 sleep 1` once a minute: exit 0 at the 21
+  checks from uptime 89.9 s to 1799.25 s, exit 124 at all 19 checks
+  from 1884.68 s to 3422.65 s.
+- Before, the same boot between uptime 1940 s and 2020 s: `timeout 5
+  sleep 1` 0.001 to 0.003 s, exit 124, 4 of 4; `timeout 1 sleep 3`
+  0.001 s, exit 124, 4 of 4 (1.0 s expected); a relative POSIX timer of
+  0.5 s raised SIGALRM after 0.000 to 0.011 s, 4 of 4; `timer_gettime`
+  on an absolute CLOCK_MONOTONIC timer answered 0.000 s left for
+  targets 600, 1000, 2000 and 3600 s ahead. Controls in the same run:
+  `sleep 1` 1.001 s, `setitimer` 0.500 s 4 of 4.
+- Before, uptime 799.6 s (the point not yet reached): the absolute
+  targets 3600 s and 2000 s ahead both reported 1045.61 s left, the
+  time to 1844.674 s; 1000 s ahead reported 200.94 s.
+- Before, uptime 2548.8 s: `clock_nanosleep(CLOCK_MONOTONIC, 1900 s)`
+  was armed 1844.07 s ahead, an absolute target 1900 s ahead 1844.37 s
+  ahead (`/proc/timer_list`).
+- Before, another boot, 9.85 h up: `timeout 5 sleep 1` exited 124 after
+  1 to 2 ms, 4 of 4; a relative POSIX timer of 0.5 s fired after 0 to
+  11 ms on all 8 CPUs, 16 of 16.
+- After, uptime 39.4 s: the absolute targets 3600, 2000 and 1000 s
+  report 3560.58, 1960.58 and 960.58 s left. After, the same
+  once-a-minute `timeout 2 sleep 1`: exit 0 at all 25 checks, uptime
+  90.30 s to 2055.62 s, the last 3 of them past the point.
+
+**Why it first looked like a clock fault.** The first reading blamed
+the clock read (`read_time()` falls back to a cached value about 40
+times a second on this host). Raw probes of the clock on all 8 CPUs
+showed every value fresh, and the time left to the one deadline every
+timer shared, 33625171 ms, matched the uptime to the second.
+
+**The fix.** `timer::ns_to_ticks` and `timer::ns_to_ticks_ceil` form the
+product in 128 bits. The quotient of a 64-bit nanosecond count by 100
+fits in 64 bits, so there is nothing to clamp. `sys_timer_settime` and
+`nanosleep_impl` call them.
+
+**Pinned by.** `kernel/src/tests/time_units.rs` (19 asserts): the
+ordinary values; the last count a 64-bit product holds
+(1_844_674_407_370 ns) and the counts just past it; the hour and the
+ten hours that used to collapse onto 1844.674 s; a hundred years; both
+ends of the domain.
+
+**Cost** (same host, same accel, an old-kernel and a fixed-kernel guest
+up at the same time, two rounds each, min / p50 / p99 over the nominal
+delay). `nanosleep` of 20 µs, 20000 calls: 38.6–42.8 / 50.2–52.6 /
+82.5–85.5 µs before, 38.3 / 49.0 / 75.2 µs after. A 1 ms POSIX timer,
+`timer_settime` to SIGALRM, 2000 rounds: 7.95–7.97 / 9.04 ms before
+and after. `timer_settime` (absolute), `timer_gettime` and disarm,
+5000 rounds: 1.1–1.5 µs before, 1.4 µs after. No measurable difference.
+
+**After.** x86_64 suite 3 boots, 2335 PASS / 0 FAIL each (2316 before
+this change); riscv64 suite 2522 / 0 (2503); riscv64 boot regression 6
+of 6 checks, no panic; aarch64 build rc=0; x86_64 build rc=0. The
+aarch64 build runs the aarch64 cross gcc for two assembly files; an
+`apt-get install` on the host that day (19:06) removed the aarch64 and
+the riscv64 cross gcc packages (a conflict with `gcc-multilib`), so
+this build ran with the Linaro 7.5 cross compiler of the reference
+tree's prebuilts on PATH. The riscv64 kernel build and suite need no
+cross gcc.
+
+**Leftovers.**
+1. OPEN — the same product the other way round. The lockup detectors'
+   `now_ns()` multiply the tick count by 1e9 in 64 bits and stop at
+   1844.674 s (next commit).
+2. OPEN — during the cost runs the fixed guest hit the park check's
+   `NSLPARK-DEAD-TIMER` panic in a 20 µs `nanosleep` loop, just after
+   uptime 2055 s. The same panic is in two console logs of 2026-12-06
+   taken with kernels that do not contain this change, during `snapd`
+   and service start; the panic site is the scheduler's, not touched
+   here (own entry below).

@@ -575,7 +575,9 @@ the signal send path dropped the SIG_DFL sig_kernel_ignore set
 (SIGCHLD/SIGURG/SIGWINCH) and command substitution got empty results
 on EINTR; tracefs/debugfs alias mounts split one inode set and live
 child reads intermittently returned empty/ENOENT; setpgid EPERM on a
-session leader (K4, semantics to match the reference exactly).
+session leader (K4, semantics to match the reference exactly); a
+nanosecond count multiplied by the tick rate saturated in 64 bits and
+every POSIX timer fired at once after half an hour of uptime.
 
 Rules:
 1. Implement against the reference implementation, function by
@@ -636,6 +638,22 @@ Rules:
    tracee one byte inside the instruction that had just run; and a
    faulting traced task was exited by its own trap path, so `run` under
    gdb ended with no stop to examine (450846156, ba30e996a).
+10. A nanosecond count is converted to timer ticks through
+    `timer::ns_to_ticks` (or `ns_to_ticks_ceil`), never by a
+    64-bit multiply. The nominal clock runs at `TIMER_CLOCK_FREQ_HZ`
+    (10 MHz), so `nanos × TIMER_CLOCK_FREQ_HZ` saturates in 64-bit
+    arithmetic once `nanos` passes `u64::MAX / TIMER_CLOCK_FREQ_HZ` —
+    1844.674 s — and a saturating multiply turns that into a fixed
+    deadline 1844.674 s after boot rather than an error. The same holds
+    for a tick count multiplied by 1e9. A kernel that has been up a few
+    minutes cannot reach the point, so neither can the suite: the
+    conversion is a pure function and gets a unit test with a value past
+    the saturation point (`tests/time_units.rs`). Incident (2026-12-07):
+    `timer_settime` and `nanosleep` computed their deadlines that way, so
+    on a system up longer than half an hour every relative POSIX timer
+    fired the moment it was armed (`timeout 5 sleep 1` exited 124 after
+    one millisecond) and an absolute target beyond that point was pulled
+    back to it.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -653,6 +671,9 @@ Review for:
 - [ ] Any new trap-path signal: is its siginfo the reference's for that
       trap (class, address), and does a traced task stop for its tracer
       before the default action?
+- [ ] Any multiplication of a time value by the tick rate or by 1e9:
+      does it go through `ns_to_ticks` (128-bit product), and does a
+      unit test cover a value past the 64-bit saturation point?
 
 ## 6. Error handling and panic discipline
 

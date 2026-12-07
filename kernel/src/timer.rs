@@ -1314,3 +1314,25 @@ pub fn monotonic_time() -> (u64, u64) {
     let freq_hz: u64 = crate::config::TIMER_CLOCK_FREQ_HZ; // 10 MHz
     (cycles / freq_hz, (cycles % freq_hz) * 1_000_000_000 / freq_hz)
 }
+
+/// Nanoseconds → ticks of the nominal clock (`TIMER_CLOCK_FREQ_HZ` per
+/// second), truncated.
+///
+/// The product is formed in 128 bits. In 64-bit arithmetic it saturates
+/// once `nanos` passes `u64::MAX / TIMER_CLOCK_FREQ_HZ`, which is
+/// 1844.674 s. Until 2026-12-07 `timer_settime` and `nanosleep` did that:
+/// every POSIX timer armed on a system up longer than half an hour got
+/// the deadline 1844.674 s after boot — in the past, so it fired at once
+/// (`timeout 5 sleep 1` exited 124 after one millisecond) — an absolute
+/// target beyond that point was pulled back to it, and a sleep longer
+/// than that ended there. The quotient of a 64-bit nanosecond count by
+/// 100 always fits in 64 bits, so no clamp is needed.
+pub fn ns_to_ticks(nanos: u64) -> u64 {
+    ((nanos as u128) * (crate::config::TIMER_CLOCK_FREQ_HZ as u128) / 1_000_000_000) as u64
+}
+
+/// [`ns_to_ticks`] rounded up to a whole tick.
+pub fn ns_to_ticks_ceil(nanos: u64) -> u64 {
+    let product = (nanos as u128) * (crate::config::TIMER_CLOCK_FREQ_HZ as u128);
+    ((product + 999_999_999) / 1_000_000_000) as u64
+}
