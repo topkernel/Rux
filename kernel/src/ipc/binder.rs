@@ -8269,7 +8269,7 @@ fn binder_transaction(
                             return;
                         }
                     };
-                    if !translate_object(proc, &mut obj, &target) {
+                    if !translate_object(proc, thread, &mut obj, &target) {
                         fail_txn_after_fixups(&target, block_off, &installed_fds, target_node.as_ref(), reply, oneway, Some(thread), in_reply_to.as_ref(), err_cmd);
                         // HOTPATH-PRINT: protocol-error path only (malformed/failing transaction), not the happy path
                         crate::pr_info!(
@@ -9319,10 +9319,30 @@ fn close_installed_fds(installed: &[(u32, usize)]) {
     }
 }
 
+/// The list a new reference's node work goes on.
+///
+/// `Thread` is the reference's `&thread->todo` (binder_translate_binder):
+/// the SENDING thread's own list, left unmarked, so the thread's next read
+/// takes it ahead of the completion the same write queues later
+/// (binder_transaction runs the object fixups before
+/// binder_enqueue_thread_work(thread, tcomplete)).
+enum NodeWorkList<'a> {
+    Thread(&'a Arc<BinderThread>),
+    /// The owner's process list plus a pick-one wake. Used where the
+    /// sender is not the owner: its own list cannot carry the owner's
+    /// node work.
+    Proc,
+}
+
 /// flat_binder_object translation across processes: local binder -> handle
 /// for the target, handle -> handle rebind (or back to a local binder when
 /// the target IS the sender).
-fn translate_object(sender: &Arc<BinderProc>, obj: &mut FlatBinderObject, target: &Arc<BinderProc>) -> bool {
+fn translate_object(
+    sender: &Arc<BinderProc>,
+    thread: &Arc<BinderThread>,
+    obj: &mut FlatBinderObject,
+    target: &Arc<BinderProc>,
+) -> bool {
     let mut wake_owner: Option<Arc<BinderProc>> = None;
     let result = {
         let mut w = world_lock();
@@ -9373,7 +9393,17 @@ fn translate_object(sender: &Arc<BinderProc>, obj: &mut FlatBinderObject, target
                             }
                         }
                     };
-                    let desc = get_or_create_ref(world, target, &node, strong, &mut wake_owner);
+                    // The sender owns the node: its own list carries the
+                    // owner-side reference command (binder_translate_binder
+                    // passes &thread->todo).
+                    let desc = get_or_create_ref(
+                        world,
+                        target,
+                        &node,
+                        strong,
+                        NodeWorkList::Thread(thread),
+                        &mut wake_owner,
+                    );
                     obj.hdr_type = if strong { BINDER_TYPE_HANDLE } else { BINDER_TYPE_WEAK_HANDLE };
                     obj.handle = desc;
                     obj._handle_pad = 0;
@@ -9405,7 +9435,14 @@ fn translate_object(sender: &Arc<BinderProc>, obj: &mut FlatBinderObject, target
                         obj.cookie = node.cookie;
                         return true;
                     }
-                    let desc = get_or_create_ref(world, target, &node, strong, &mut wake_owner);
+                    let desc = get_or_create_ref(
+                        world,
+                        target,
+                        &node,
+                        strong,
+                        NodeWorkList::Proc,
+                        &mut wake_owner,
+                    );
                     obj.handle = desc;
                     obj._handle_pad = 0;
                     true
@@ -9431,17 +9468,25 @@ fn translate_object(sender: &Arc<BinderProc>, obj: &mut FlatBinderObject, target
     result
 }
 
-/// get_or_create_ref + node pinning (binder_get_ref_for_node semantics).
+/// binder_inc_ref_for_node: take or create `proc`'s reference on `node`
+/// and raise it by one. A new reference holds the node alive (internal
+/// strong). The owner is told about the reference (node work on `list`)
+/// when its count of that kind in `proc` goes 0 -> 1 and it has not
+/// reported that kind yet (binder_inc_ref_olocked ->
+/// binder_inc_node_nilocked).
 /// INV-BINDER-HELD (unsafe-slim r3): un-signed; token-checked accessors.
 fn get_or_create_ref(
     world: &mut World,
     proc: &Arc<BinderProc>,
     node: &Arc<BinderNode>,
     strong: bool,
+    list: NodeWorkList,
     wake_owner: &mut Option<Arc<BinderProc>>,
 ) -> u32 {
     let p = pm(world, proc);
+    let mut report = false;
     if let Some(r) = p.im(world).refs.iter_mut().find(|r| Arc::ptr_eq(&r.node, node)) {
+        let fresh = if strong { r.strong == 0 } else { r.weak == 0 };
         if strong {
             r.strong += 1;
             let ns = node.st(world);
@@ -9449,14 +9494,22 @@ fn get_or_create_ref(
         } else {
             r.weak += 1;
         }
+        if fresh {
+            let ns = node.st(world);
+            report = if strong { !ns.has_strong_ref } else { !ns.has_weak_ref };
+        }
+        if report {
+            queue_node_work(world, node, list, wake_owner);
+        }
         return r.desc;
     }
     let desc = p.im(world).next_desc;
     p.im(world).next_desc += 1;
-    // A new reference holds the node alive (internal strong) and triggers
-    // the owner-side INCREFS/ACQUIRE handshake if not yet reported.
-    let ns = node.st(world);
-    ns.internal_strong_refs += 1;
+    {
+        let ns = node.st(world);
+        ns.internal_strong_refs += 1;
+        report = if strong { !ns.has_strong_ref } else { !ns.has_weak_ref };
+    }
     p.im(world).refs.push(BinderRef {
         desc,
         node: node.clone(),
@@ -9464,13 +9517,34 @@ fn get_or_create_ref(
         weak: if strong { 0 } else { 1 },
         death: None,
     });
-    if let Some(owner) = world.procs.iter().find(|p| p.id == node.proc_id) {
-        owner.im(world).todo.push_back(Work::Node(node.clone()));
-        if wake_owner.is_none() {
-            *wake_owner = Some(owner.clone());
-        }
+    if report {
+        queue_node_work(world, node, list, wake_owner);
     }
     desc
+}
+
+/// Put the node work on the list a new reference names. The sending
+/// thread's own list takes it unmarked: the thread is inside the write
+/// that raised the reference and reads the list in the same ioctl. The
+/// process list takes it with a pick-one wake of the owner's readers.
+/// INV-BINDER-HELD (unsafe-slim r3): un-signed; token-checked accessors.
+fn queue_node_work(
+    world: &mut World,
+    node: &Arc<BinderNode>,
+    list: NodeWorkList,
+    wake_owner: &mut Option<Arc<BinderProc>>,
+) {
+    match list {
+        NodeWorkList::Thread(t) => t.st(world).todo.push_back(Work::Node(node.clone())),
+        NodeWorkList::Proc => {
+            if let Some(owner) = world.procs.iter().find(|p| p.id == node.proc_id) {
+                owner.im(world).todo.push_back(Work::Node(node.clone()));
+                if wake_owner.is_none() {
+                    *wake_owner = Some(owner.clone());
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -10413,4 +10487,218 @@ pub fn binder_dfx_dump() {
 #[inline]
 pub fn probe_leaf(root: u64, va: u64) -> Option<(u64, u64)> {
     pt_walk(root, va)
+}
+
+// ============================================================================
+// unit-test seam (kernel/src/tests/binder.rs)
+// ============================================================================
+//
+// The tests live in kernel/src/tests/binder.rs per the test-layout
+// policy. This seam hands them the steps of the object-fixup contract
+// they pin down (build the two processes, translate one object, queue
+// the completion, read the lists back) without opening the module's
+// private state.
+
+#[cfg(feature = "unit-test")]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// One queued work item as the tests see it.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(crate) enum Queued {
+        /// The node work of the node at this pointer.
+        Node(u64),
+        Complete,
+        Other,
+    }
+
+    /// A sender that owns the nodes, with one thread that has entered
+    /// the looper, and three other processes to send to.
+    pub(crate) struct Fix {
+        sender: Arc<BinderProc>,
+        thread: Arc<BinderThread>,
+        others: [Arc<BinderProc>; 3],
+    }
+
+    impl Drop for Fix {
+        fn drop(&mut self) {
+            let mut w = world_lock();
+            let world = w.as_mut().unwrap();
+            world.procs.retain(|p| {
+                !Arc::ptr_eq(p, &self.sender) && !self.others.iter().any(|o| Arc::ptr_eq(p, o))
+            });
+        }
+    }
+
+    fn snapshot(todo: &VecDeque<Work>) -> Vec<Queued> {
+        todo.iter()
+            .map(|wk| match wk {
+                Work::Node(n) => Queued::Node(n.ptr),
+                Work::TransactionComplete => Queued::Complete,
+                _ => Queued::Other,
+            })
+            .collect()
+    }
+
+    /// Pids far from any real task: they only label the processes.
+    const TEST_PID_BASE: u32 = 0x7ff0_0000;
+
+    pub(crate) fn fixture() -> Fix {
+        let mut w = world_lock();
+        let world = w.as_mut().unwrap();
+        let mut new_proc = |world: &mut World, pid: u32| {
+            let id = world.next_id;
+            world.next_id += 1;
+            Arc::new(BinderProc::new(id, pid, BinderCtx::Binder))
+        };
+        let sender = new_proc(world, TEST_PID_BASE);
+        let others = [
+            new_proc(world, TEST_PID_BASE + 1),
+            new_proc(world, TEST_PID_BASE + 2),
+            new_proc(world, TEST_PID_BASE + 3),
+        ];
+        let thread = Arc::new(BinderThread::new(TEST_PID_BASE + 16, TEST_PID_BASE));
+        thread.st(world).looper |= LOOPER_ENTERED;
+        pm(world, &sender).im(world).threads.push(thread.clone());
+        world.procs.push(sender.clone());
+        world.procs.extend(others.iter().cloned());
+        Fix {
+            sender,
+            thread,
+            others,
+        }
+    }
+
+    impl Fix {
+        pub(crate) fn sender(&self) -> &Arc<BinderProc> {
+            &self.sender
+        }
+
+        /// The processes other than the sender, by index 0..3.
+        pub(crate) fn other(&self, i: usize) -> &Arc<BinderProc> {
+            &self.others[i]
+        }
+
+        /// The object fixup of a transaction: one binder object at `ptr`,
+        /// sent by the fixture's thread on behalf of `from`, to `to`.
+        /// Returns the handle `to` received.
+        pub(crate) fn translate(&self, from: &Arc<BinderProc>, ptr: u64, to: &Arc<BinderProc>, strong: bool) -> u32 {
+            let mut obj = FlatBinderObject {
+                hdr_type: if strong { BINDER_TYPE_BINDER } else { BINDER_TYPE_WEAK_BINDER },
+                flags: 0,
+                handle: ptr as u32,
+                _handle_pad: (ptr >> 32) as u32,
+                cookie: ptr + 1,
+            };
+            assert!(translate_object(from, &self.thread, &mut obj, to));
+            obj.handle
+        }
+
+        /// The handle fixup of a transaction: `handle`, which `from`
+        /// holds, passed on to `to`.
+        pub(crate) fn pass_handle(&self, from: &Arc<BinderProc>, handle: u32, to: &Arc<BinderProc>, strong: bool) -> u32 {
+            let mut obj = FlatBinderObject {
+                hdr_type: if strong { BINDER_TYPE_HANDLE } else { BINDER_TYPE_WEAK_HANDLE },
+                flags: 0,
+                handle,
+                _handle_pad: 0,
+                cookie: 0,
+            };
+            assert!(translate_object(from, &self.thread, &mut obj, to));
+            obj.handle
+        }
+
+        /// What binder_transaction queues on the sending thread after the
+        /// object fixups (BC_REPLY, BC_TRANSACTION): the completion,
+        /// marked so that the thread's read returns it.
+        pub(crate) fn complete(&self) {
+            let mut w = world_lock();
+            let th = self.thread.st(w.as_mut().unwrap());
+            th.todo.push_back(Work::TransactionComplete);
+            th.process_todo = true;
+        }
+
+        /// The sending thread's own list, front first.
+        pub(crate) fn thread_todo(&self) -> Vec<Queued> {
+            let w = world_lock();
+            snapshot(&self.thread.st(w.as_ref().unwrap()).todo)
+        }
+
+        /// binder_has_work_ilocked for the sending thread.
+        pub(crate) fn thread_has_work(&self) -> bool {
+            let w = world_lock();
+            thread_has_work(w.as_ref().unwrap(), &self.sender, &self.thread)
+        }
+
+        /// (has_strong_ref, has_weak_ref, internal_strong_refs) of the
+        /// sender's node at `ptr`, the state the read side derives the
+        /// commands from.
+        pub(crate) fn node_state(&self, ptr: u64) -> (bool, bool, i32) {
+            let w = world_lock();
+            let world = w.as_ref().unwrap();
+            let node = pm(world, &self.sender)
+                .im(world)
+                .nodes
+                .iter()
+                .find(|n| n.ptr == ptr)
+                .cloned();
+            let Some(node) = node else { return (false, false, -1) };
+            let ns = node.st(world);
+            (ns.has_strong_ref, ns.has_weak_ref, ns.internal_strong_refs)
+        }
+
+        /// What the read side records when it derives the commands from
+        /// the node work (BINDER_WORK_NODE): the kinds present are
+        /// reported from now on.
+        pub(crate) fn mark_reported(&self, ptr: u64, strong: bool, weak: bool) {
+            let mut w = world_lock();
+            let world = w.as_mut().unwrap();
+            if let Some(node) = pm(world, &self.sender)
+                .im(world)
+                .nodes
+                .iter()
+                .find(|n| n.ptr == ptr)
+                .cloned() {
+                let ns = node.st(world);
+                ns.has_strong_ref = strong;
+                ns.has_weak_ref = weak;
+            }
+        }
+
+        /// Empty the sending thread's list, as its read does.
+        pub(crate) fn drain_thread(&self) {
+            let mut w = world_lock();
+            let th = self.thread.st(w.as_mut().unwrap());
+            th.todo.clear();
+            th.process_todo = false;
+        }
+    }
+
+    /// A process's list, front first.
+    pub(crate) fn proc_todo(p: &Arc<BinderProc>) -> Vec<Queued> {
+        let w = world_lock();
+        let world = w.as_ref().unwrap();
+        snapshot(&pm(world, p).im(world).todo)
+    }
+
+    /// Empty a process's list, as its read does.
+    pub(crate) fn drain_proc_todo(p: &Arc<BinderProc>) {
+        let mut w = world_lock();
+        let world = w.as_mut().unwrap();
+        pm(world, p).im(world).todo.clear();
+    }
+
+    /// (strong, weak) counts of `p`'s reference to the sender's node at
+    /// `ptr`, or (0, 0) when `p` holds no reference to it.
+    pub(crate) fn ref_counts(p: &Arc<BinderProc>, ptr: u64) -> (u32, u32) {
+        let w = world_lock();
+        let world = w.as_ref().unwrap();
+        pm(world, p)
+            .im(world)
+            .refs
+            .iter()
+            .find(|r| r.node.ptr == ptr)
+            .map(|r| (r.strong as u32, r.weak as u32))
+            .unwrap_or((0, 0))
+    }
 }
