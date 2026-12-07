@@ -89,7 +89,7 @@
 <h2 id="safety"><span class="anchor">§0+</span>unsafe 收拢:21 个审计文件与 tests/ 之外的内核是零 unsafe</h2>
     <p>整个内核的 unsafe 操作收拢在 <b>21 个按子系统的审计 <code>unsafe.rs</code> 文件</b>与 tests/ 里;其余全部文件——<b>426 个</b>——在文件头带 <code>#![forbid(unsafe_code)]</code>,在编译器层面禁止出现新的 unsafe。机器门禁 <code>scripts/gate_unsafe_mainline.py</code> 全库扫描,审计文件之外不得出现 unsafe。双口径合计 <b>4,427 行 = 382,470 物理行(kernel/src,不含 tests/)的 1.16%</b> —— 块口径 1,366 块 / 4,085 行(1.07%)+ fn/impl 口径 176 项 / 342 行(0.09%);收拢战役启动时为 22,881 行 = 5.76%(2026-11-27),收拢前登记表有 6,396 处 unsafe 区域。</p>
     <div class="callout" style="margin-top:8px"><b>术语说明。</b><b>INV 契约(INV contract)</b>:每一段留在审计文件里的 unsafe 代码都附带一条编号的机器可验证前提声明。例如 INV-SCE-3 声明:"全局运行队列的存储由 <code>grq_init</code> 在 GRQ_READY 标志的 CAS 竞争下写入一次;后续读取仅发生在该标志的 Acquire 屏障之后"——这规定了该 unsafe 块之所以成立所需的内存可见性条件。每条声明回答三个问题:<b>该代码依赖什么前提才能正确执行</b>(如"此页已映射且对齐")、<b>执行过程中不得违反什么约束</b>(如"不得在持有此指针时调用可能释放它的函数")、<b>退出时必须完成什么清理</b>(如"必须释放引用计数")。声明登记在 docs/architecture/safety-and-performance.md 中,与代码行一一对应;每个审计文件的头注释携带该子系统的契约清单。</div>
-    <p>Rux 是一份源码树服务三种架构(riscv64 / x86_64 / aarch64),87% 代码架构无关。对外以 349 个系统调用对齐Linux ABI;对内是净室设计 —— 每一项与主流实现不同的内部决策都登记在<a href="#divergences">设计分歧登记表</a>并携带兼容性证据。</p>
+    <p>Rux 是一份源码树服务三种架构(riscv64 / x86_64 / aarch64),85% 代码架构无关(不含测试树)。对外以 349 个系统调用对齐Linux ABI;对内是净室设计 —— 每一项与主流实现不同的内部决策都登记在<a href="#divergences">设计分歧登记表</a>并携带兼容性证据。</p>
     <div class="tbl-wrap">
       <table>
         <thead><tr><th>子系统</th><th>代码量(行)</th><th>占比</th><th>一句话职责</th></tr></thead>
@@ -293,7 +293,7 @@
       <li><b>safe-by-construction 即优化</b>:D-1 单结构取证(OH 调试轮次的调度缺陷族实际靠它找到);叶子表直走 unmap(vm-op 族 15→5 s/CPU-min);负向查找缓存(negative memo)(oracle 475k/963k/0)。</li>
       <li><b>语义分歧靠 diff Linux 树发现、靠采纳其行为修复</b>(根因而非症状):execve ETXTBSY、SysV IPC 按 namespace、共享 futex 键解析到物理字、tmpfs MAP_SHARED 经页缓存一致、binder poll 三条件、O_DIRECT 读先冲脏页缓存、SYSRET TF|RF 回退、用户态可写字符串全查 UTF-8。</li>
       <li><b>安全性质(C 内核靠工具租的类)</b>:构造性内存安全 + SMAP/CR0.WP/无恒等窗/用户态 W^X/seccomp/能力模型 + panic 面设计化(每实例收编 + 回归测试)。</li>
-      <li><b>重设计落地的性能(同一测试平台 A/B)</b>:lmbench 四行领先(lat_ctx 3.4×、lat_pipe 2.6×、exec 1.39×、fstat 1.19×)、切换 −58%、p5 族 −90~93%、fs 元数据族 −65~−88%;Geekbench 多核 7690(4-CPU 绑核)。</li>
+      <li><b>重设计落地的性能(同一测试平台 A/B)</b>:lmbench 四行领先(lat_ctx 3.4×、lat_pipe 2.6×、exec 1.39×、fstat 1.19×)、切换 −58%、p5 族 −90~93%、fs 元数据族 −65~−88%;Geekbench 多核 7709(4-CPU 绑核)。</li>
       <li><b>诚实占位(G 区)</b>:typed binder 事务 FSM、ext4/jbd2 宿主测试切片、内部完成环回写基础类型 —— 尚无 A/B 数字,离开占位区的唯一方式是交出实测行。</li>
     </ul>
 

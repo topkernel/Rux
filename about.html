@@ -156,7 +156,7 @@
       <li><b>网络栈</b>:自研 TCP/IP,socket API 语义对齐</li>
       <li><b>驱动</b>:virtio-blk(PCI/MMIO 双模、异步完成环)、串口、输入设备;显示路径支撑 GNOME 与 OH 渲染</li>
       <li><b>可观测性</b>:统一 trace-event 框架 + tracefs(语义对齐)、符号表、debugfs、任务转储</li>
-      <li><b>架构移植层</b>:x86_64 / riscv64 / aarch64,87% 内核代码架构无关</li>
+      <li><b>架构移植层</b>:x86_64 / riscv64 / aarch64,85% 内核代码架构无关</li>
     </ul>
     <p>因为 host 可以直接用 KVM,x86_64 是功能与性能主战场,riscv64 和 aarch64 承担构建与回归门禁;内核自带测试套件在 riscv64 上 <b>2,601</b> 全绿,桌面会话通过 2,100 秒零 panic 门禁。</p>
 

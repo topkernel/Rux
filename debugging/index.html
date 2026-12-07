@@ -114,7 +114,7 @@
     <p><code>dfx=</code> 开关表已从内核删除。观测与诊断设施现在只以两种方式武装:</p>
     <ul>
       <li><b>运行期,参考内核形态</b>:tracefs 的 <code>set_event</code> 与 <code>events/&lt;组&gt;/&lt;事件&gt;/enable</code>,或启动参数 <code>trace_event=&lt;组&gt;:&lt;事件&gt;</code>(支持通配与 <code>!事件</code> 排除)。内存取证工具同理 —— <code>rux:memwatch</code>、<code>rux:allocwatch</code>、<code>rux:ledger</code> 这些事件本身就是开关。</li>
-      <li><b>编译期,<code>Kernel.toml</code> 的 <code>enable_debug_*</code></b>:需要改代码路径的设施 —— kprobes 与 ftrace(<code>debug-active</code>)、hung-task、softlockup、syscost 普查、锁持有者标记、NMI 看门狗演练。<code>DEBUG=1 make build</code> 一并编入但不武装;release 默认全部关闭。</li>
+      <li><b>构建期,<code>Kernel.toml</code> 的 <code>enable_debug_*</code></b>:release 默认全部关闭(常驻的只有接口与 x86_64 的 NMI 硬锁死看门狗)。<code>DEBUG=1 make build</code> 把 <code>kernel/configs/debug.toml</code> 叠加进来,打开整套工作调试集:kprobes 与 ftrace(<code>debug-active</code>)、锁持有者标记、符号化任务回溯、hung-task 与 softlockup 检测器、dlspin 死锁取证包、全部 trace 事件武装。<code>DRILL=&lt;name&gt;</code> 构建只装入一个合成楔死,供检测器演练;syscost、fsw 等合并门禁探针由各自的配置键单独选择。</li>
     </ul>
     <p>运行期策略开关在 <code>/proc/sys/kernel/</code>:<code>nmi_watchdog</code>、<code>watchdog_thresh</code>、<code>hung_task_timeout_secs</code>、<code>hung_task_panic</code>、<code>softlockup_panic</code>、<code>panic_on_oops</code>、<code>panic</code>。成本高的事件(逐系统调用、逐指令跟踪)只在排查期武装。</p>
 

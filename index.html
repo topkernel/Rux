@@ -230,7 +230,7 @@
       </div>
       <div class="card">
         <h3><span class="ico">🧭</span>架构移植层</h3>
-        <p>启动协议(bzImage / 镜像头)、trap 入口、上下文切换、TLB 管理;87% 内核代码架构无关。</p>
+        <p>启动协议(bzImage / 镜像头)、trap 入口、上下文切换、TLB 管理;85% 内核代码架构无关。</p>
         <div class="nums">x86_64 / riscv64 / aarch64</div>
         <a class="more" href="architecture/boot.html">启动流程深读 →</a>
       </div>
@@ -261,7 +261,7 @@
       </div>
       <div class="card">
         <h3><span class="ico">📊</span>性能</h3>
-        <p>三层门禁 + 六大看护域。与 Linux 在同一测试平台对照(Linux 列 = 同一测试平台的 guest 内核,Rux 列为各行最新实测):lmbench 26 行配对中 19 行领先或持平(信号量 11.5×、上下文切换 9.8–10.1×、管道 7.0×)、7 行落后(裸系统调用带 1.13–1.71×,open 最大 1.71×);Geekbench 5 单核 2405 / 多核 7690(对 Linux 4-CPU 锚 111% / 109%);文件系统刷盘 128MB(x86_64 KVM):fsync 11.55→3.04 s、msync 13.95→3.31 s、sync 11.30→3.31 s。</p>
+        <p>三层门禁 + 六大看护域。与 Linux 在同一测试平台对照(Linux 列 = 同一测试平台的 guest 内核,Rux 列为各行最新实测):lmbench 26 行配对中 19 行领先或持平(信号量 11.5×、上下文切换 9.8–10.1×、管道 7.0×)、7 行落后(裸系统调用带 1.13–1.71×,open 最大 1.71×);Geekbench 5 单核 2440 / 多核 7709(对 Linux 4-CPU 锚 113% / 110%);文件系统刷盘 128MB(x86_64 KVM):fsync 11.55→3.04 s、msync 13.95→3.31 s、sync 11.30→3.31 s。</p>
         <div class="nums">26 行配对中 19 行领先/持平 · 全表见栏目</div>
         <a class="more" href="performance/index.html">性能测试 →</a>
       </div>

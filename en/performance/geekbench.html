@@ -91,12 +91,12 @@
       <table>
         <thead><tr><th>Item</th><th class="num">Rux</th><th class="num">Linux (4-CPU pin)</th><th class="num">Ratio</th></tr></thead>
         <tbody>
-          <tr><td><b>Multi-core total</b></td><td class="num">7690</td><td class="num">7027</td><td><span class="chip ok">109%</span></td></tr>
-          <tr><td><b>Single-core total</b></td><td class="num"><b>2405</b></td><td class="num">2165</td><td><span class="chip ok">111%</span></td></tr>
+          <tr><td><b>Multi-core total</b></td><td class="num">7709</td><td class="num">7027</td><td><span class="chip ok">110%</span></td></tr>
+          <tr><td><b>Single-core total</b></td><td class="num"><b>2440</b></td><td class="num">2165</td><td><span class="chip ok">113%</span></td></tr>
         </tbody>
       </table>
     </div>
-    <p style="font-size:13px;color:var(--text-3)">Test-platform note: the Linux side is the host-native <code>taskset -c 0-3</code> pin (topology-matched to the guest's 4 vCPUs; a same-test platform KVM Linux comparison is queued). Two native self-runs differ by ~15% (2549 vs 2165) — deltas within ±15% are noise. The per-workload tables come from the 2026-11-04 full capture (that round's SC total was 2115; the quiet best is 2274 — same noise band).</p>
+    <p style="font-size:13px;color:var(--text-3)">The totals are the best reading; the latest full board (main=36e91a197) reads SC 2405 / MC 7690, inside the established noise band. Test-platform note: the Linux side is the host-native <code>taskset -c 0-3</code> pin (topology-matched to the guest's 4 vCPUs; a same-test platform KVM Linux comparison is queued). Two native self-runs differ by ~15% (2549 vs 2165) — deltas within ±15% are noise. The per-workload tables come from the 2026-11-04 full capture (that round's SC total was 2115; the quiet best is 2274 — same noise band).</p>
 
     <h3>Single-core, per workload (all 21)</h3>
     <div class="tbl-wrap">

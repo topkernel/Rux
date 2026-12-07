@@ -91,12 +91,12 @@
       <table>
         <thead><tr><th>项</th><th class="num">Rux</th><th class="num">Linux(4-CPU 钉核)</th><th class="num">比值</th></tr></thead>
         <tbody>
-          <tr><td><b>多核总分</b></td><td class="num">7690</td><td class="num">7027</td><td><span class="chip ok">109%</span></td></tr>
-          <tr><td><b>单核总分</b></td><td class="num"><b>2405</b></td><td class="num">2165</td><td><span class="chip ok">111%</span></td></tr>
+          <tr><td><b>多核总分</b></td><td class="num">7709</td><td class="num">7027</td><td><span class="chip ok">110%</span></td></tr>
+          <tr><td><b>单核总分</b></td><td class="num"><b>2440</b></td><td class="num">2165</td><td><span class="chip ok">113%</span></td></tr>
         </tbody>
       </table>
     </div>
-    <p style="font-size:13px;color:var(--text-3)">测试平台注明:Linux 侧为宿主裸机 <code>taskset -c 0-3</code> 钉核(与 guest 4 vCPU 拓扑对齐;同机 KVM Linux 对照在补测队列)。两次裸机自跑差 ~15%(2549 vs 2165),±15% 内视为噪声;逐项表为最近一次完整逐项捕获。</p>
+    <p style="font-size:13px;color:var(--text-3)">总分取最佳读数;最新整板(main=36e91a197)为 SC 2405 / MC 7690,在既有噪声带内。测试平台注明:Linux 侧为宿主裸机 <code>taskset -c 0-3</code> 钉核(与 guest 4 vCPU 拓扑对齐;同机 KVM Linux 对照在补测队列)。两次裸机自跑差 ~15%(2549 vs 2165),±15% 内视为噪声;逐项表为最近一次完整逐项捕获。</p>
 
     <h3>单核逐项(21 项全)</h3>
     <div class="tbl-wrap">

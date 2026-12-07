@@ -224,7 +224,7 @@
       </div>
       <div class="card">
         <h3><span class="ico">🧭</span>Arch port layer</h3>
-        <p>Boot protocols (bzImage / image headers), trap entry, context switch, TLB management; ~90% of the kernel is arch-independent.</p>
+        <p>Boot protocols (bzImage / image headers), trap entry, context switch, TLB management; 85% of the kernel is arch-independent.</p>
         <div class="nums">x86_64 / riscv64 / aarch64</div>
         <a class="more" href="architecture/boot.html">Design →</a>
       </div>
@@ -254,7 +254,7 @@
       </div>
       <div class="card">
         <h3><span class="ico">📊</span>Performance</h3>
-        <p>Three gate tiers + six guarded domains. Same-test platform vs Linux (the Linux column is a guest kernel in the same test platform; the Rux column carries each row's latest reading): lmbench 19 of 26 paired rows ahead or at parity (semaphore 11.5×, context switch 9.8–10.1×, pipe 7.0×), 7 behind (the plain-syscall band 1.13–1.71×, open worst at 1.71×); Geekbench 5 SC 2405 / MC 7690 (vs the Linux 4-CPU anchor 111% / 109%); filesystem flush 128 MB (x86_64 KVM): fsync 11.55→3.04 s, msync 13.95→3.31 s, sync 11.30→3.31 s.</p>
+        <p>Three gate tiers + six guarded domains. Same-test platform vs Linux (the Linux column is a guest kernel in the same test platform; the Rux column carries each row's latest reading): lmbench 19 of 26 paired rows ahead or at parity (semaphore 11.5×, context switch 9.8–10.1×, pipe 7.0×), 7 behind (the plain-syscall band 1.13–1.71×, open worst at 1.71×); Geekbench 5 SC 2440 / MC 7709 (vs the Linux 4-CPU anchor 113% / 110%); filesystem flush 128 MB (x86_64 KVM): fsync 11.55→3.04 s, msync 13.95→3.31 s, sync 11.30→3.31 s.</p>
         <div class="nums">19 of 26 rows ahead or at parity · full ledger</div>
         <a class="more" href="performance/index.html">Performance →</a>
       </div>

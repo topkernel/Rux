@@ -154,7 +154,7 @@
       <li><b>Network</b>: a self-written TCP/IP stack with socket-API semantics matched to the ABI</li>
       <li><b>Drivers</b>: virtio-blk (PCI and MMIO, async completion rings), serial, input devices; the display path renders both the GNOME desktop and the OpenHarmony launcher</li>
       <li><b>Observability</b>: a unified trace-event framework with tracefs (semantics aligned), a symbol table, debugfs, task dumps</li>
-      <li><b>Porting layer</b>: x86_64 / riscv64 / aarch64; about 90% of the kernel is architecture-independent</li>
+      <li><b>Porting layer</b>: x86_64 / riscv64 / aarch64; 85% of the kernel is architecture-independent</li>
     </ul>
     <p>Because the host can use KVM directly, x86_64 is the primary platform for both function and performance work, while riscv64 and aarch64 carry the build and regression gates. The in-kernel test suite is <b>2,601</b> green on riscv64, and the desktop session passes a 2,100 s zero-panic gate.</p>
 

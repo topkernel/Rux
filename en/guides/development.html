@@ -145,7 +145,7 @@
     <ul>
       <li>The primary dev/test/perf loop = x86_64 + KVM; all functional, performance, LTP and compatibility testing runs there first.</li>
       <li>riscv64 / aarch64 remain <b>three-architecture build + suite regression gates</b> (TCG boots — KVM cannot emulate them on an x86 host) with no perf/compat duty for now.</li>
-      <li>~90% of the kernel (fs/mm/ipc/sched/syscall) is arch-independent — optimizations measured on x86/KVM carry to every arch; only entry/TLB/context-switch hot paths are x86-first.</li>
+      <li>85% of the kernel (fs/mm/ipc/sched/syscall, outside the test tree) is arch-independent — optimizations measured on x86/KVM carry to every arch; only entry/TLB/context-switch hot paths are x86-first.</li>
       <li><b>The fair-comparison rule</b>: when comparing two kernels, both sides use the same accelerator.</li>
     </ul>
 

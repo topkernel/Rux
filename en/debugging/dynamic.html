@@ -84,7 +84,7 @@
     <h1>kprobes and ftrace</h1>
     <div class="sub">Instrumenting any kernel function at run time: tracefs <code>kprobe_events</code>, the function tracers, <code>perf_event_open</code> and eBPF · implemented in <code>kernel/src/trace/</code>, <code>kernel/src/bpf/</code>, <code>kernel/src/perf/</code></div>
 
-    <div class="callout"><b>In one line:</b> the static tracepoints cover the 100 declared observation points (<a href="tracepoints.html">the tracepoint framework</a>); kprobes and ftrace cover every other function. The interface, file names and output formats follow the reference kernel's tracefs semantics. The whole group is compiled in by the <code>debug-active</code> feature (<code>DEBUG=1</code> compiles it in without arming it) and is absent from release builds.</div>
+    <div class="callout"><b>In one line:</b> the static tracepoints cover the 100 declared observation points (<a href="tracepoints.html">the tracepoint framework</a>); kprobes and ftrace cover every other function. The interface, file names and output formats follow the reference kernel's tracefs semantics. The whole group is compiled in by the <code>debug-active</code> feature (<code>DEBUG=1</code> merges debug.toml, which compiles it in and registers the control interface) and is absent from release builds.</div>
 
     <h2 id="engine"><span class="anchor">§1</span>The breakpoint-step-rearm engine</h2>
     <p>kprobes, kretprobes and ftrace share one engine (D-33):</p>
