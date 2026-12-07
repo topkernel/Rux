@@ -448,6 +448,10 @@ pub mod unix_dgram_peer_close;
 #[cfg(feature = "unit-test")]
 pub mod getdents_cache;
 
+// ===== hmdfs: the local device's view of a lower directory =====
+#[cfg(feature = "unit-test")]
+pub mod hmdfs;
+
 // ===== System call interface =====
 #[cfg(feature = "unit-test")]
 pub mod syscall_file;
@@ -554,6 +558,10 @@ pub fn run_all_tests() {
 
     // getdents64 listing cache (F4 route-4): stability + invalidation.
     getdents_cache::test_getdents_cache();
+
+    // hmdfs view layout, option parsing, statfs and a bind of a view
+    // (tests/hmdfs.rs).
+    hmdfs::test_hmdfs();
 
     // procfile! shape floors + conversion pins (leg-35 wiring: the
     // bare #[cfg(test)] forms never join the unit-test feature build,

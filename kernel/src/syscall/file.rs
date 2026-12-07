@@ -3366,9 +3366,9 @@ pub fn sys_truncate(args: SyscallArgs) -> i64 {
 
 /// struct statfs - Filesystem statistics (64-bit)
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct Statfs {
-    f_type: u64,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Statfs {
+    pub(crate) f_type: u64,
     f_bsize: u64,
     f_blocks: u64,
     f_bfree: u64,
@@ -3450,7 +3450,7 @@ fn fill_ext4_statfs_live(fs: &crate::fs::ext4::Ext4FileSystem, buf: &mut Statfs)
 /// hardcoded "/mnt|/disk" prefix): an ext4 root covers `/`, `/tmp`, `/home`,
 /// ... and must report ITS live numbers, while tmpfs mounts (/dev/shm,
 /// /run) and the boot ramfs report their own.
-fn fill_statfs_for_inode(inode: &crate::fs::inode::Inode, buf: &mut Statfs) {
+pub(crate) fn fill_statfs_for_inode(inode: &crate::fs::inode::Inode, buf: &mut Statfs) {
     if inode
         .ops
         .is_some_and(|o| core::ptr::eq(o as *const _, &crate::fs::ext4::EXT4_INODE_OPS as *const _))
@@ -3539,6 +3539,20 @@ fn fill_statfs_for_inode(inode: &crate::fs::inode::Inode, buf: &mut Statfs) {
         fill_rootfs_statfs(buf);
         buf.f_type = TRACEFS_MAGIC;
         buf.f_fsid = [crate::fs::inode::stat_dev_user(inode.fs_id) as u32, 0];
+        return;
+    }
+    // hmdfs view directories: the lower filesystem's numbers with the
+    // hmdfs type (the reference hmdfs_statfs runs vfs_statfs on the
+    // lower path and then sets f_type).
+    if inode
+        .ops
+        .is_some_and(|o| core::ptr::eq(o as *const _, &crate::fs::hmdfs::HMDFS_INODE_OPS as *const _))
+    {
+        match crate::fs::hmdfs::lower_of(inode) {
+            Some(lower) => fill_statfs_for_inode(&lower, buf),
+            None => fill_rootfs_statfs(buf),
+        }
+        buf.f_type = crate::fs::hmdfs::HMDFS_SUPER_MAGIC;
         return;
     }
     // tmpfs-instance mounts that are their own filesystem type (ops

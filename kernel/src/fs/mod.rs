@@ -30,6 +30,7 @@ pub mod superblock;
 pub mod mount;
 pub mod rootfs;
 pub mod tmpfs;
+pub mod hmdfs;
 pub mod ext4;
 pub mod stat;
 pub mod procfs;

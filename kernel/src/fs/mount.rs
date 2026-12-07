@@ -206,9 +206,10 @@ pub fn translate_mnt_flags_public(ms_flags: u64) -> MntFlags {
 /// Perform a real mount: call the filesystem's mount callback, then build
 /// the dentry tree via `vfs_mount()`.
 ///
-/// `data` is the mount(2) options string (may be None). Only tmpfs
-/// consumes it today (its `size=` page budget); other filesystems accept
-/// and ignore it, like a filesystem with no .parse_monolithic hook.
+/// `data` is the mount(2) options string (may be None). tmpfs (its
+/// `size=` page budget) and hmdfs (its view options) consume it; other
+/// filesystems accept and ignore it, like a filesystem with no
+/// .parse_monolithic hook.
 ///
 /// This is the single entry point for both boot-time mounts and sys_mount().
 pub fn do_mount(
@@ -468,6 +469,17 @@ pub fn do_mount(
             let root_inode = crate::fs::tmpfs::create_mount_instance_root(data, root_attrs);
             crate::fs::vfs::vfs_mount(target, root_inode, mnt_flags);
             register_mount(fs_type, target, fs_type, if mnt_flags.is_readonly() { "ro" } else { "rw" });
+        }
+        // hmdfs: the local device's view over the mount source directory
+        // (fs/hmdfs.rs). storage_daemon's MountHmdfs mounts it three
+        // times per user (account, non_account, cloud with cloud_disk)
+        // and fails StartUser on any error; the three view directories
+        // are then the sources of the /storage/media and /storage/cloud
+        // binds. Each mount is its own instance.
+        "hmdfs" => {
+            let root_inode = crate::fs::hmdfs::mount_instance(source, data)?;
+            crate::fs::vfs::vfs_mount(target, root_inode, mnt_flags);
+            register_mount(source, target, "hmdfs", if mnt_flags.is_readonly() { "ro" } else { "rw" });
         }
         // POSIX mqueue: no queue semantics in Rux yet (mq_* syscalls
         // answer ENOSYS on their own); an empty tmpfs instance satisfies
