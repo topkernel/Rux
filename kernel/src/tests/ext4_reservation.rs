@@ -146,7 +146,11 @@ pub fn test_ext4_write_reservation() {
         let _ = crate::fs::file_unlink(format!("{}/{}", DIR, name).as_str());
     }
     let _ = crate::fs::file_rmdir(PROBE);
-    if crate::fs::file_mkdir(DIR, 0o755).is_err() {
+    // The scratch directory may be left behind by an aborted earlier
+    // run of the suite (the image persists between boots).
+    if crate::fs::file_mkdir(DIR, 0o755).is_err()
+        && crate::fs::vfs::path_lookup(DIR, 0).is_err()
+    {
         test_fail("ext4 write reservation", "cannot create the scratch directory");
         return;
     }
