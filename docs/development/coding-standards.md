@@ -804,6 +804,23 @@ Rules:
     supported input device" for libinput and its node is closed again
     right after the open. The suite test `evdev property bitmap` pins
     the three views for the three devices.
+14. An ioctl request whose number carries an index accepts every
+    index the ABI defines, decoded with the reference's mask test and
+    not with a hand-written range: `EVIOCGABS(abs)` is
+    `(_IOC_NR(cmd) & ~ABS_MAX) == _IOC_NR(EVIOCGABS(0))` under the
+    read direction (drivers/input/evdev.c). A capability bitmap and
+    the requests that describe its bits must agree: a library queries
+    every bit a device declares and treats the first failure as a
+    broken device (`libevdev_set_fd` reads `EVIOCGABS` for each ABS
+    bit and gives the device up on an error). History (2026-12-08,
+    drivers/input/evdev.rs): the dispatch took axes 0..7 only. The
+    touchscreen declares ABS_MT_POSITION_X and ABS_MT_POSITION_Y
+    (0x35 and 0x36), so their requests answered ENOTTY and the input
+    service of the OH image closed the touchscreen's event node again
+    right after the open, while the pointer (ABS_X and ABS_Y only)
+    stayed open. The arm's own code had the two axes mapped; the range
+    in front of it had never been widened. Suite test `evdev absinfo
+    request`.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -834,6 +851,10 @@ Review for:
       reference's driver sets for that device class (suite test
       `evdev property bitmap`), and do the ioctl, the uevent line and
       the attribute agree?
+- [ ] Any ioctl of an indexed family (a bitmap, an absinfo, a keycode):
+      does its decode accept the whole index range of the reference
+      (suite test `evdev absinfo request` for EVIOCGABS), and does
+      every bit a device declares answer its request?
 
 ## 6. Error handling and panic discipline
 

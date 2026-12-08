@@ -4511,6 +4511,77 @@ entry point frees the inode (the free cannot run in the inode's drop
 context), so a count read between an unlink and the next entry point
 still includes that file. The reference frees at the last `iput`.
 
-**After.** Suite 2524/2524 on x86_64. Performance gate and the riscv64
-and aarch64 regression boots were not run for this change; the OH
-image check is the next boot.
+**After.** Suite 2524/2524 on x86_64. OH image, kernel with the fix,
+uptime 103 s: `echo hello > /mnt/dbg/probe.txt` answers 0 and the file
+holds 6 bytes, the 6577-line trace file is written, a later append
+answers 0 (the boot before, same images, uptime 98 s: "No space left
+on device" for the same write). Performance gate and the riscv64 and
+aarch64 regression boots were not run for this change.
+
+## Absinfo round (2026-12-08): EVIOCGABS answered only the first
+## eight axes (irqstack lane)
+
+**The defect (safe code, ABI class).** `EVIOCGABS(abs)` is
+`_IOR('E', 0x40 + abs, struct input_absinfo)`. The reference accepts
+every axis up to ABS_MAX (`(_IOC_NR(cmd) & ~ABS_MAX) ==
+_IOC_NR(EVIOCGABS(0))`, drivers/input/evdev.c). The dispatch in
+`drivers/input/evdev.rs` took axes 0..7 only. The arm's own code
+mapped ABS_MT_POSITION_X and ABS_MT_POSITION_Y (0x35 and 0x36), but
+the range in front of it excluded them, so the two requests of the
+touchscreen answered ENOTTY.
+
+**Consequence.** `libevdev_set_fd` reads the absinfo of every ABS bit
+the device declares and gives the device up on the first error. The
+input service of the OH image opened the touchscreen's event node and
+closed it again right after (`open_restricted id:2, fd:21`, then
+`close_restricted fd:21`); the pointer (ABS_X and ABS_Y only) stayed
+open. The INPUT_PROP_DIRECT change of the round before did not change
+this, which placed the cause after the open.
+
+**Evidence, before.** Found by reading the dispatch against the ioctl
+sequence of libevdev; the syscall trace of a service restart did not
+reach the device setup (the eight-second window ends before it).
+Guest before the fix: the service holds fd 21 on event0 and fd 7 on
+event1, none on event2 (two boots).
+
+**The fix.** The decode of the request is one function
+(`eviocgabs_axis`: read direction, 0x40 + abs with abs at most
+ABS_MAX); the record comes from `EvdevDevice::absinfo_of` (the record
+installed for the axis, zeros for an axis without one, EINVAL for a
+device without absolute axes, the reference's `!dev->absinfo`).
+
+**Pinned by.** Suite `evdev absinfo request`
+(kernel/src/tests/evdev_absinfo.rs), 11 checks on the decode and on
+the records of the three devices. Negative check, with the range put
+back to eight axes: `EVIOCGABS of ABS_MT_POSITION_X names the axis -
+request 0x80184575 names None, expected Some(53)`, and the same for
+ABS_MT_POSITION_Y and ABS_MAX (run/suite-absinfo-red.log). Rule 14 and
+a checklist item in coding-standards.md section 5.
+
+**After.** Same image, kernel with the fix, uptime 135 s: the input
+service (pid 443) holds fd 20 on event0, fd 6 on event1 and fd 21 on
+event2, the touchscreen. The lock screen is on the display ("上滑解
+锁"). Suite 2535/2535 on x86_64. Performance gate and the riscv64 and
+aarch64 regression boots were not run for this change.
+
+**Leftovers.**
+1. A swipe injected through the monitor (absolute position and the
+   touch button, ten moves up the display) changed no pixel of the
+   lock screen, and the service's threads read nothing from the three
+   event descriptors during it (trace of all its threads: 4108
+   lines, no read and no epoll wait). Either the events do not reach
+   the event devices, or the service's event loop is not waiting on
+   them. Next round.
+2. One suite run of the day failed with an I/O error that has nothing
+   to do with these changes (run/suite-virtio-eio-1919.log, while an
+   OH guest was booting on the same host disk): the first
+   `virtio-blk: out-of-order completion` of the boot, then 134
+   poll-wait snapshots (`VW-POLLSTALL`, each a wait past two million
+   laps), then `jbd2: journal aborted (errno -5)` in the fsync of the
+   reservation test and EROFS for every later write. The two runs
+   after it, both alongside the booting OH guest, show no such wait.
+   Not explained. One candidate is in `wait_for_used_interruptible`
+   (drivers/virtio/queue.rs): a preempt-disabled waiter polls with a
+   budget of five million laps, while the sleeping path is bounded by
+   the ten-second deadline only; the function's own comment says a
+   lap budget turns slow, healthy I/O into EIO.
