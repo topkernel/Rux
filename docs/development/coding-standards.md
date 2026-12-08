@@ -422,9 +422,37 @@ Rules:
     locked=0x02`, ra in `SigPending::add`. Fixed by `lock_irqsave()`
     everywhere plus `SigQueue::lock_with_room`, which grows the deque
     before the section.
+14. A function body that an entry point runs under a sleeping lock is
+    not called from anywhere else without that lock. The ext4 entry
+    bodies (create, mkdir, mknod, symlink, link, unlink, rmdir,
+    rename) take ENTRY_MUTEX and reach the allocators, which take
+    EXT4_BIG_LOCK again; that is a re-entry only when the caller
+    already holds the big lock, which is what the VFS wrappers
+    arrange. The reference keeps the same rule one level up: the
+    callers of a directory's ->mkdir/->create hold the parent's
+    i_rwsem, and nothing calls the filesystem's method directly. When
+    a kernel thread has to create a file, it enters through the same
+    discipline (lock first, then the body), never the body alone.
+    State the precondition at the body, as an assertion the suite can
+    trip, and give the kernel-side caller a suite test of its own:
+    the other tests exercise the VFS path only and stay green while a
+    kernel-side path inverts the order. Incident (2026-12-07): the
+    persistent printk log thread (`klogd`) resolved `/var/log/kmsg`
+    through `ext4::create_file`, which ran the mkdir body with no
+    lock held. With a VFS creator holding EXT4_BIG_LOCK and queued on
+    ENTRY_MUTEX the two waited for each other for good, and since that
+    creator also held VFS_MUTATION_LOCK, every file creation, deletion
+    and rename in the system parked behind them (2 boots out of 2, at
+    uptime 33 s and 38 s; the lock snapshot named appspawn pid 340 and
+    the log thread pid 303). Fixed by taking EXT4_BIG_LOCK in the
+    helper (INV-LOCK-9), an assertion at each entry body, and the
+    suite test `kernel create under the big lock`.
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
+- [ ] Any kernel-side caller of a filesystem body that does not first
+      take what the VFS wrapper takes (INV-LOCK-9)? Does a suite test
+      drive that caller itself?
 - [ ] Any alloc/dealloc inside an irqsave section?
 - [ ] Any spin-while-holding-waiting-for-others? (K2 class)
 - [ ] Any new "heal" writing state on suspicion instead of a positive

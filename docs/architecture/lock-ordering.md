@@ -61,6 +61,16 @@ Rules (INV-LOCK-8):
 4. Exit-path hygiene: do_exit force-drops both statics via
    release_if_owner (RAII never runs through do_exit).
 
+Below EXT4_BIG_LOCK sits the ext4 entry mutex, `ENTRY_MUTEX`
+(fs/ext4/namei.rs; a binary semaphore, so it has no owner and is not
+re-entrant). It serializes directory-entry mutations and is held across
+the journal bracket, so the journal and buffer locks are taken inside it
+(INV-LOCK-9):
+
+```
+VFS_MUTATION_LOCK -> EXT4_BIG_LOCK -> ENTRY_MUTEX -> journal/buffer
+```
+
 ## Key Nesting Paths
 
 ### Path 1: Spinlock (any variant)
@@ -151,6 +161,7 @@ block-scoped to the two counter updates.
 | INV-LOCK-6 | stats nests inside virtio-net queue locks, never reverse | virtio_net poll/xmit (drivers/net) |
 | INV-LOCK-7 | leaf-PTE exclusion: vma_manager -> PTE section (global epoch + per-mm pte_lock) -> page_desc; global-epoch WRITE sections never nest inside ANY PTE section; per-mm PTE sections of the same mm never nest | mm/mm_struct.rs PteLock, arch mm_ops PTE_MODIFY_LOCK |
 | INV-LOCK-8 | SleepMutex (sleeping mutex): never taken with a spinlock held or from IRQ context; nests only VFS_MUTATION_LOCK -> EXT4_BIG_LOCK; spin-family locks never sleep | kernel/src/sync/mutex.rs; see "Sleeping mutexes" above |
+| INV-LOCK-9 | ext4 entry mutations (create, mkdir, mknod, symlink, link, unlink, rmdir, rename) are entered with EXT4_BIG_LOCK held by the caller; the entry mutex is taken under the big lock and every later take of the big lock inside the entry body is a re-entry | debug assertion at each entry (fs/ext4/namei.rs); suite test `kernel create under the big lock`; see "ext4 entry mutex" below |
 
 ## Typed lock keys (the hierarchy as types, 2026-10)
 
@@ -307,5 +318,36 @@ while taking PI locks, and it always takes them in that order; the PI
 ops themselves take only PI bucket + pool slots. Task::wake_up runs
 under the PI bucket lock (the plain side's C8 invariant, same rule).
 
-**Document Version**: v1.1
-**Last Updated**: 2026-11-05
+---
+
+### ext4 entry mutex (2026-12-07, INV-LOCK-9)
+
+`ENTRY_MUTEX` (fs/ext4/namei.rs) guards every directory-entry mutation.
+The bodies that take it also reach the block and inode allocators, which
+take EXT4_BIG_LOCK again. That is legal only as a re-entry, so the rule
+is: an entry body is entered with EXT4_BIG_LOCK already held by the
+caller. The VFS wrappers (fs/ext4/mod.rs, `ext4_*_wrapper`) do that; so
+does the one kernel-side caller, `ext4::create_file` (the persistent
+printk log), since 2026-12-07.
+
+The violation it closes: the persistent log thread called
+`ext4::create_file` with no lock held, so its mkdir took ENTRY_MUTEX
+first and then asked for EXT4_BIG_LOCK inside the block allocator. On
+the VFS path a creator holds the big lock and queues on the entry
+mutex. With both pending the two wait for each other for good, and as
+the creator also holds VFS_MUTATION_LOCK every later file creation,
+deletion and rename in the system parks behind them. Seen on two boots
+out of two (uptime 33 s and 38 s, lock snapshot through the gdbstub):
+appspawn (pid 340) held VFS_MUTATION_LOCK and EXT4_BIG_LOCK and was the
+only waiter on the entry mutex (count 0); the log thread (pid 303) held
+the entry mutex and was one of 24 waiters on the big lock; 14 waiters
+on the VFS lock; all four CPUs idle.
+
+Enforcement: `assert_entry_runs_under_big_lock()` runs before the entry
+mutex is taken in each entry body (a debug assertion, so the suite,
+which runs on a debug build, checks every path it covers); the suite
+test `kernel create under the big lock` (kernel/src/tests/mkdir_unlink.rs)
+drives `ext4::create_file` through the mkdir branch.
+
+**Document Version**: v1.2
+**Last Updated**: 2026-12-07

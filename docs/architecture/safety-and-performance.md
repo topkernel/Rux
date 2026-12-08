@@ -4039,3 +4039,71 @@ narrowed and one after; riscv64 suite 2539/2539 on that rerun.
    the timer's wake and `kthread_stop`'s, and the three secondaries
    were in the entry spin. The test is registered on x86_64 only. The
    riscv64 minimal-system boot regression passes (6/6, 0 panics).
+
+## Log-thread lock-order round (2026-12-08): the persistent log's file
+## creation inverted the ext4 lock order and parked the whole system
+## (irqstack lane)
+
+**The defect (safe code, lock-order class).** `ext4::create_file`, the
+helper the persistent printk log thread uses to create
+`/var/log/kmsg`, did not come through the VFS wrappers. It ran the
+mkdir entry body for the missing parent directories with no lock held.
+That body takes the entry mutex first, and the block allocator inside
+it asks for the ext4 big lock second. Every VFS creator takes the two
+in the other order. The reference has no second path of this kind: a
+kernel thread creates its file through `filp_open`, which is the
+syscall path and its locking.
+
+**Consequence.** At the log thread's first wake, 30 s after boot, the
+mkdir held the entry mutex and waited for the big lock, while appspawn
+(pid 340) held the VFS mutation lock and the big lock and queued on the
+entry mutex. Neither moves again. Every later create, unlink, rename
+and mkdir queues on the VFS mutation lock and all four CPUs go idle.
+The image stops between 33 s and 38 s of uptime, boot animation on
+screen. Two boots out of two under the same conditions (raw syscall
+trace on; earlier boots without it had not shown it).
+
+**Evidence.** Lock snapshot of the second boot through the gdbstub, at
+jiffies 8218: `VFS_MUTATION_LOCK` owner 340, acquired at jiffies 3264,
+12 waiters (14 in the next snapshot); `EXT4_BIG_LOCK` owner 340,
+acquired at 3264, 23 waiters (24); `ENTRY_MUTEX` count 0 with one
+waiter, pid 340. The serial log of the same boot carries
+`EXT4-BIGLOCK-STALL waiter=303 holder=340 held=23771j`: pid 303 is the
+log thread. Its chain: `klogd_fn → flush_once → resolve_file →
+namei::ext4_mkdir → BlockAllocator::alloc_block →
+SleepMutex::lock_inner → schedule`.
+
+**Why it first looked like slow I/O.** The stall lines before the
+final one name other holders, each at a 5 s wait, and the holders
+change from line to line: those were waits in the lock queue, not one
+holder stuck. The permanent stall is the one whose holder stays the
+same while `held=` keeps growing.
+
+**The fix.** The helper takes `EXT4_BIG_LOCK` first and calls the same
+entry bodies the VFS wrappers call (`ext4_mkdir` for the parent
+directories, `ext4_create` for the file). The helper's own assembly
+(inode by hand, private directory-entry writer) is gone; the suite test
+showed that it also failed with EIO when it added an entry to a
+directory it had just created. Each entry body (create, mkdir, mknod,
+symlink, link, unlink, rmdir, rename) asserts that the caller holds the
+big lock (`INV-LOCK-9`, debug builds).
+
+**Pinned by.** Suite test `kernel create under the big lock` (the
+parent directory is removed first, so the mkdir runs) and `kernel
+create releases the big lock`. Negative check: with the lock line
+removed from the helper, the suite stops at `namei.rs:830` with "ext4
+entry mutation entered without EXT4_BIG_LOCK" in test 122.
+
+**After.** Suite 2414/2414 before, 2416/2416 with the two new tests.
+Two OH boots under the conditions that wedged the system: both run
+the full 900 s with zero panics, the console answers at 100 s. Before:
+0 of 2 past 38 s. Performance gate and the riscv64 and aarch64
+regression boots were not run for this change.
+
+**Leftovers.**
+1. OPEN: the helper still does not go through the VFS: no
+   `VFS_MUTATION_LOCK`, no dentry for the created file, and which
+   filesystem `GLOBAL_EXT4_FS` names on the OH image is not verified.
+2. OPEN: performance. Waits of 5 s to 9.9 s in the ext4 big lock
+   queue during boot (42 and 48 stall lines in the two boots, holders
+   changing, system progressing).
