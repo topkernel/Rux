@@ -889,6 +889,20 @@ Rules:
     `/dev/kmsg` onto a regular file of its own reproduced nothing: a
     failure inside a program's setup is reproduced with the program's
     own sequence, read from its source.
+16. A request that hands a value to the caller writes it through the
+    caller's pointer and answers 0 or an errno; the result is never the
+    value itself. The caller's libc reads a system-call result in
+    -4095..-1 as -errno, so a value that is a small negative number
+    comes back as an error. `PTRACE_PEEKTEXT`, `PTRACE_PEEKDATA` and
+    `PTRACE_PEEKUSER` are `put_user(word, data)` in the reference
+    (`generic_ptrace_peekdata` in ptrace.c, the x86 `ptrace_peekusr`):
+    0, or EFAULT for a buffer that cannot be written. History
+    (2026-12-08, process/ptrace.rs): the three requests answered with the
+    word, so a word of -1 came back as EPERM and -2 as ENOENT, and a
+    debugger's memory read stopped at the first such word of a traced
+    stack (gdb read 54 of the 427 words under the stack pointer of the
+    greeter's gnome-shell on Ubuntu 24.04). Suite test `ptrace: a peek
+    request returns 0 and stores the word`.
 16. An input node's event stream follows the protocol its capability
     bits declare, and it declares what it sends. A node with
     ABS_MT_POSITION_X/Y and no ABS_MT_SLOT speaks protocol A of the
@@ -952,6 +966,11 @@ Review for:
 - [ ] Any check added to the open path above the `O_PATH` return: does it
       carry `flags & O_PATH == 0`, and does `tests/opath_device.rs` (or a
       case added to it) cover the kind of inode it rejects?
+- [ ] Any request that returns a value through the caller's pointer (a
+      peek, a register set, a siginfo): is the result 0 or -errno and
+      never the value itself, and does a guest test read a word in
+      -4095..-1 (suite test `ptrace: a peek request returns 0 and stores
+      the word`)?
 
 ## 6. Error handling and panic discipline
 

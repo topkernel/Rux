@@ -4866,3 +4866,54 @@ x86_64, riscv64 and aarch64 builds rc=0, x86_64 suite 2550/2550.
    rules the node would be tagged mouse and touchscreen at once.
 3. Not run: the performance tiers and the riscv64 and aarch64 boot
    checks.
+
+## Ptrace round (2026-12-08): a peek request answered with the word
+
+**Defect.** process/ptrace.rs: `PTRACE_PEEKTEXT`, `PTRACE_PEEKDATA` and
+`PTRACE_PEEKUSER` answered with the word as the result of the system
+call. The reference answers `put_user(word, data)`
+(`generic_ptrace_peekdata` in ptrace.c, the x86 `ptrace_peekusr`): 0, or
+EFAULT for a buffer that cannot be written.
+
+**Why it lasted.** A probe that peeks a pointer or a small positive
+integer sees the right number either way. The tracer's libc reads a
+result in -4095..-1 as -errno, so only a word that is a small negative
+number fails, and it fails as an errno: EPERM for -1, ENOENT for -2. A
+debugger found it: the stack backtrace of the greeter's gnome-shell
+(Ubuntu 24.04) stopped at 0x7fffffffd8a8, where the stack holds
+0xffffffffffffff00.
+
+**Fix.** Both request arms end in one function with the reference's
+contract. The word is stored at the tracer's `data` address, range-checked
+first, and the result is 0; a null buffer or one the store cannot write is
+EFAULT; a word that cannot be read is EIO and the store is not tried.
+
+Before and after, the same guest probe on one image (ten words, -1, -2,
+-4095 and -4096 among them): 12 of 20 reads failed before; 10 of 10 words
+come back through the data pointer after. A null buffer: the word before,
+EFAULT after. gdb on the same stack: 54 lines before, 427 after (the
+whole stack). LTP on the new kernel: ptrace01 4 of 4, ptrace02 1 of 1,
+ptrace03 2 of 2, ptrace05 5 of 5, ptrace06 3 of 3 pass, 0 panics;
+ptrace08, ptrace09 and ptrace10 are broken as before the change. The gdb
+acceptance session passes: the stop at the image entry, a breakpoint, a
+single step, a register write, the run to exit.
+
+Unit tests: `tests/ptrace_peek.rs`, 5 asserts — ten words give 0 and are
+stored as read at the buffer given; a null buffer is EFAULT and stores
+nothing; a buffer the store cannot write is EFAULT; an unreadable word is
+EIO. x86_64 suite 2555/2555 (2550 without this change); with the old
+result put back 3 of the 5 fail (2552/2555). riscv64 build rc=0,
+minimal-system boot regression 6 of 6, 0 panics. aarch64 build rc=0.
+Compiler warnings: 1005 lines at 1027 sites before and after (59809f6b9
+and this tree, the same features).
+
+Performance: the peek path gains one range check and one store into user
+memory per request. A functional fix, merged without the performance
+tiers.
+
+**Leftovers.**
+1. Open: `PTRACE_GETFPREGS` and the `NT_FPREGSET` request answer EIO (gdb
+   prints "Couldn't get floating point status").
+2. Open: in one sequence the tracer is not told of a stop: attached as
+   root to a process with children, on continue the tracee stops in
+   ptrace_stop and the tracer's wait does not return.
