@@ -862,9 +862,18 @@ fn evdev_file_close(file: &File) -> i32 {
 
 /// evdev poll function
 ///
-/// Report readable whenever the queue holds an event. The virtqueues are
-/// drained first so events that raced the tasklet BH still count (and so
-/// a poll-only client — no blocking read — keeps receiving).
+/// A readiness query and nothing else: it reports the events in the
+/// node's queue and the events waiting on the backing virtio device,
+/// and it moves nothing. The events are taken off the device by the
+/// interrupt's tasklet and by read(2).
+///
+/// Until 2026-12-08 this function drained the virtio queues and pushed
+/// what it found. A push wakes every epoll instance watching the node,
+/// and epoll_wait polls its watched files while holding its own
+/// `entries` lock, so the wake took that lock again from the thread that
+/// held it: multimodalinput spun in epoll_wake_trampoline with
+/// interrupts off (hard lockup report), and the input tasklet then spun
+/// on the device lock that thread still held.
 fn evdev_file_poll(file: &File, events: u16) -> u16 {
     use crate::fs::event_notify::poll_events::*;
 
@@ -878,9 +887,7 @@ fn evdev_file_poll(file: &File, events: u16) -> u16 {
 
     let mut ready = 0u16;
     if events & POLLIN != 0 {
-        // Drain the virtio queues so recently-arrived input counts.
-        poll_virtio_events();
-        if device.has_event() {
+        if device.has_event() || super::queue_has_events(device.is_pointer) {
             ready |= POLLIN | POLLRDNORM;
         }
     }
@@ -1701,29 +1708,20 @@ fn cad_detect(event: InputEvent) {
     }
 }
 
-/// Poll VirtIO input devices
-///
-/// irqsave on both device locks: the input tasklet BH drains the same
-/// queues from softirq context, and a task-context holder interrupted by
-/// the device IRQ must not deadlock against it.
+/// Take the events off the virtio queues and deliver them (the read
+/// path's backstop for events that raced the tasklet): collected under
+/// the device locks, delivered after both are dropped, the same split
+/// as the input tasklet. Each pass takes at least one event off a queue
+/// or returns, and a queue holds at most 64, so the loop ends.
 fn poll_virtio_events() {
-    use crate::drivers::input::{INPUT_KEYBOARD, INPUT_POINTER};
-
-    // Poll keyboard
-    if let Some(ref mut kb) = *INPUT_KEYBOARD.lock_irqsave() {
-        while kb.has_event() {
-            if let Some(event) = kb.read_event() {
-                push_input_event(false, event);
-            }
+    const BURST: usize = 16;
+    let mut kbd = [InputEvent::default(); BURST];
+    let mut ptr = [InputEvent::default(); BURST];
+    loop {
+        let (n_kbd, n_ptr) = super::collect_events(&mut kbd, &mut ptr);
+        if n_kbd == 0 && n_ptr == 0 {
+            return;
         }
-    }
-
-    // Poll pointer device
-    if let Some(ref mut ptr) = *INPUT_POINTER.lock_irqsave() {
-        while ptr.has_event() {
-            if let Some(event) = ptr.read_event() {
-                push_input_event(true, event);
-            }
-        }
+        super::deliver_events(&kbd[..n_kbd], &ptr[..n_ptr]);
     }
 }

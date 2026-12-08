@@ -67,14 +67,6 @@ pub(crate) static mut INPUT_BH_TASKLET: crate::interrupt::tasklet::TaskletStruct
 static INPUT_ISR_BARS: [core::sync::atomic::AtomicU64; 2] =
     [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)];
 
-/// Input tasklet bottom half: drain both event queues and deliver.
-///
-/// Collect/deliver split (INV-LOCK-6 discipline, same shape as
-/// virtio-blk's block_bh_handler): events are popped off the used rings
-/// under the device locks — read_event also re-posts each buffer to the
-/// avail ring, so the device can keep streaming — and pushed into the
-/// evdev buffers (which wakes the poll/select/epoll waiters) only after
-/// every device lock is dropped.
 /// rux:inputtrace (retired dfx=inputtrace) tick probe: drain both event queues from timer
 /// context. If IN-EV prints here while no hard IRQ ever scheduled the
 /// tasklet, the INTx wiring is the break; if the queues are empty, the
@@ -91,60 +83,99 @@ pub fn input_debug_tick() {
     input_bh_run(core::ptr::null_mut());
 }
 
+/// Take at most `keyboard.len()` and `pointer.len()` events off the two
+/// virtio queues. The device locks are held only inside this function:
+/// `read_event` re-posts each buffer to the device, and nothing that can
+/// wake another task runs under the locks (the reader-side drain in
+/// evdev and the tasklet share this function for that reason).
+/// Returns how many events were stored in each slice.
+pub fn collect_events(
+    keyboard: &mut [InputEvent],
+    pointer: &mut [InputEvent],
+) -> (usize, usize) {
+    let mut n_kbd = 0usize;
+    let mut n_ptr = 0usize;
+    {
+        // SAFETY: INPUT_KEYBOARD is initialized before the IRQ
+        // registration that can schedule the tasklet.
+        let mut guard = INPUT_KEYBOARD.lock_irqsave();
+        if let Some(ref mut dev) = *guard {
+            while n_kbd < keyboard.len() {
+                match dev.read_event() {
+                    Some(e) => {
+                        keyboard[n_kbd] = e;
+                        n_kbd += 1;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    {
+        // SAFETY: INPUT_POINTER is initialized before the IRQ
+        // registration that can schedule the tasklet.
+        let mut guard = INPUT_POINTER.lock_irqsave();
+        if let Some(ref mut dev) = *guard {
+            while n_ptr < pointer.len() {
+                match dev.read_event() {
+                    Some(e) => {
+                        pointer[n_ptr] = e;
+                        n_ptr += 1;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    (n_kbd, n_ptr)
+}
+
+/// Deliver events taken by [`collect_events`] to the evdev layer. Must
+/// run with no device lock held: every push wakes the waiters of its
+/// node, and a waker never waits for a task that holds a device lock.
+pub fn deliver_events(keyboard: &[InputEvent], pointer: &[InputEvent]) {
+    for e in keyboard {
+        evdev::push_input_event(false, *e);
+    }
+    for e in pointer {
+        evdev::push_input_event(true, *e);
+    }
+}
+
+/// Whether the virtio device behind a node (`is_pointer` false: the
+/// keyboard, true: the pointer or the touchscreen) holds events that
+/// the kernel has not taken off its queue yet. A readiness probe only:
+/// nothing is taken off the queue here.
+pub fn queue_has_events(is_pointer: bool) -> bool {
+    let lock = if is_pointer { &INPUT_POINTER } else { &INPUT_KEYBOARD };
+    match &*lock.lock_irqsave() {
+        Some(dev) => dev.has_event(),
+        None => false,
+    }
+}
+
+/// Input tasklet bottom half: drain both event queues and deliver.
+///
+/// Collect/deliver split (INV-LOCK-6 discipline, same shape as
+/// virtio-blk's block_bh_handler): the events come off the used rings
+/// under the device locks ([`collect_events`]; read_event also re-posts
+/// each buffer to the avail ring, so the device can keep streaming) and
+/// reach the evdev buffers (which wakes the poll/select/epoll waiters)
+/// only after every device lock is dropped ([`deliver_events`]).
 fn input_bh_run(_t: *mut crate::interrupt::tasklet::TaskletStruct) {
     const BURST: usize = 16;
     const ROUNDS: usize = 8;
+    let mut kbd = [InputEvent::default(); BURST];
+    let mut ptr = [InputEvent::default(); BURST];
     for _ in 0..ROUNDS {
-        let mut kbd = [InputEvent::default(); BURST];
-        let mut n_kbd = 0usize;
-        let mut ptr = [InputEvent::default(); BURST];
-        let mut n_ptr = 0usize;
-        {
-            // SAFETY: INPUT_KEYBOARD is initialized before the IRQ
-            // registration that can schedule this tasklet.
-            let mut guard = INPUT_KEYBOARD.lock_irqsave();
-            if let Some(ref mut dev) = *guard {
-                while n_kbd < BURST {
-                    match dev.read_event() {
-                        Some(e) => {
-                            kbd[n_kbd] = e;
-                            n_kbd += 1;
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-        {
-            // SAFETY: INPUT_POINTER is initialized before the IRQ
-            // registration that can schedule this tasklet.
-            let mut guard = INPUT_POINTER.lock_irqsave();
-            if let Some(ref mut dev) = *guard {
-                while n_ptr < BURST {
-                    match dev.read_event() {
-                        Some(e) => {
-                            ptr[n_ptr] = e;
-                            n_ptr += 1;
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
+        let (n_kbd, n_ptr) = collect_events(&mut kbd, &mut ptr);
         if n_kbd == 0 && n_ptr == 0 {
             break; // both queues drained
         }
-        if (n_kbd + n_ptr) > 0
-            && crate::trace::EVENT_INPUTTRACE.armed()
-        {
+        if (n_kbd + n_ptr) > 0 && crate::trace::EVENT_INPUTTRACE.armed() {
             crate::pr_warn!("IN-BH kbd={} ptr={}", n_kbd, n_ptr);
         }
-        for e in &kbd[..n_kbd] {
-            evdev::push_input_event(false, *e);
-        }
-        for e in &ptr[..n_ptr] {
-            evdev::push_input_event(true, *e);
-        }
+        deliver_events(&kbd[..n_kbd], &ptr[..n_ptr]);
     }
 }
 
@@ -283,43 +314,4 @@ pub fn init_virtio_input() -> (usize, usize) {
     }
 
     (keyboard_count, pointer_count)
-}
-
-/// Poll input events
-pub fn poll_events() {
-    // Poll keyboard (irqsafe: called from softirq which may be preempted by hard IRQ)
-    if let Some(ref mut kb) = *INPUT_KEYBOARD.lock_irqsave() {
-        while kb.has_event() {
-            if let Some(event) = kb.read_event() {
-                evdev::push_input_event(false, event);
-            }
-        }
-    }
-
-    // Poll pointer device
-    if let Some(ref mut ptr) = *INPUT_POINTER.lock_irqsave() {
-        while ptr.has_event() {
-            if let Some(event) = ptr.read_event() {
-                evdev::push_input_event(true, event);
-            }
-        }
-    }
-}
-
-/// Get keyboard event (legacy interface compatibility)
-pub fn get_keyboard_event() -> Option<InputEvent> {
-    if let Some(ref mut kb) = *INPUT_KEYBOARD.lock_irqsave() {
-        kb.read_event()
-    } else {
-        None
-    }
-}
-
-/// Get pointer event (legacy interface compatibility)
-pub fn get_pointer_event() -> Option<InputEvent> {
-    if let Some(ref mut ptr) = *INPUT_POINTER.lock_irqsave() {
-        ptr.read_event()
-    } else {
-        None
-    }
 }
