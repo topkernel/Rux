@@ -51,6 +51,11 @@ A curated syscall list proves little. Unmodified distribution images prove every
 </p>
 <p align="center"><sub>Unmodified Ubuntu 22.04 (GNOME Shell) and OpenHarmony (launcher) — one kernel underneath both.</sub></p>
 
+<p align="center">
+  <img src="docs/images/oh-boot-to-clock-2026-12-09.gif" width="720" alt="Terminal on the host: make oh-run builds the kernel, the VM starts, OpenHarmony boots to its lock screen, a swipe unlocks it, and the clock application opens from a tap on its icon">
+</p>
+<p align="center"><sub>`make oh-run` from the host to a running application, at 3x speed: the kernel is built from an empty build directory, the VM starts, OpenHarmony comes up to its lock screen, a swipe unlocks it, and a tap on the clock icon opens the application.</sub></p>
+
 ## What 450,000 lines hold
 
 `kernel/` is 771 files and 449,818 lines, 438,070 of them Rust.
