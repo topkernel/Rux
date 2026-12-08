@@ -4659,3 +4659,74 @@ only. A functional fix, merged without the performance tiers.
 3. Note — a bind onto `/proc/kmsg` made through `/proc/self/fd/N`
    answers ENOENT; the manager tolerates it for that entry
    (`ignore_enoent`).
+
+## Flags round (2026-12-08): an `asm!` block promised to keep EFLAGS and
+## wrote them (irqstack lane)
+
+**Defect.** kernel/src/arch/unsafe.rs, the x86_64 preempt count add:
+`lock add` inside an `asm!` block that declared
+`options(preserves_flags)`. A locked addition writes the arithmetic
+flags like an unlocked one. The option came in with 7e95b1451
+(2026-12-06).
+
+**Consequence.** `preserves_flags` is a promise to the optimizer. With
+it in place the compiler kept the result of a comparison in EFLAGS
+across a spinlock acquisition (which updates the preempt count) and
+placed the conditional jump after it, so the jump read the flags of the
+addition instead of the comparison. In the virtio-input probe the code
+was `testb $1, is_pointer; mov $1, %eax; lock add %eax, %gs:0x18; je`:
+the jump was taken only when the count wrapped to zero. It was never
+taken, so the keyboard (not a pointer) was stored as the pointer, the
+keyboard count stayed zero, and the touchscreen, the second pointer
+device, found the slot taken and was dropped. Its rings were freed while
+the function stayed DRIVER_OK; the pages came back as file cache, and
+the device stopped at the first touch report (`Guest says index 63620
+is available`, device broken). No touch event reached the kernel on any
+x86_64 build of these two days.
+
+**Evidence, before** (QEMU 10.2.1, q35, KVM, the OH image):
+1. the emulator's trace of the config reads (`-d
+   trace:memory_region_ops_read`) shows the keyboard function answering
+   0 for EV_ABS and 0 for EV_REL: the device is not a pointer, so the
+   branch, not the data, was wrong;
+2. a hardware watchpoint on the two device statics shows the single
+   store of the boot landing in INPUT_POINTER with the keyboard's name
+   and BAR; INPUT_KEYBOARD keeps its `None` tag.
+
+**Fix.** The option is removed from the block (5aa93fc26). The
+disassembly of the new build loads `is_pointer` into a register before
+the addition and tests the register after it.
+
+**Pinned by.** `scripts/asm_flags_gate.py` finds every `asm!` block that
+declares `preserves_flags`, decides the architecture of the block (the
+`mod` it sits in, or the enclosing `cfg(feature)`), and fails when a
+statement starts with an instruction that writes EFLAGS (x86_64) or NZCV
+(aarch64). With the old option it reports one failure; on this tree it
+passes with 75 blocks (40 x86_64, 24 aarch64, 10 riscv64, 1 generic). It
+runs in `make verify` (step 3) and in the smoke workflow. The
+instruction table is a reviewed list, not a parser: an instruction that
+is missing is added by hand.
+
+**After.** Same image, same machine type: `virtio-keyboard [ok]` and
+`virtio-tablet [ok]`, both functions stay unbroken (`x-query-virtio
+-status` broken false), and a report injected through the monitor is
+read by multimodalinput on each of the three event nodes. Gate of
+5aa93fc26: x86_64, riscv64 and aarch64 builds rc=0, x86_64 suite
+2550/2550.
+
+**Leftovers.**
+1. Open: which other branches the compiler kept in EFLAGS across a
+   preempt count update in the builds of these two days is not
+   enumerated; the gate stops the class, the search does not run
+   backwards.
+2. Open — a virtio-input function that is not stored (on this image the
+   virtio-touchscreen function, because the pointer slot is taken by the
+   tablet) is dropped with its rings freed while the function stays
+   DRIVER_OK. The function has to be reset before its memory is
+   released.
+3. Note: `scripts/unsafe_gate.py --check` fails on this tree without
+   this change as well (rows that name removed files, and two hot-path
+   print counts); not touched here.
+4. Not run — the performance tiers (the change alters code generation
+   at every preempt count update) and the riscv64 and aarch64 boot
+   checks.

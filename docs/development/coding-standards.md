@@ -84,6 +84,21 @@ Rules:
    (2b26b32c6). The tracer's ABI also decides what else the request
    answers: on x86_64 PEEKUSR reads 0 for the rest of `struct user`,
    the debug registers included.
+8. An `asm!` block that writes the flags register does not declare
+   `preserves_flags`. The compiler may keep the result of a comparison
+   in the flags register across an `asm!` block and place the
+   conditional jump after it; when the block breaks the promise, the
+   jump reads the flags of the block's last instruction. A locked
+   instruction writes the flags like the unlocked one. History:
+   2026-12-08, the x86_64 preempt count add (`lock add`, 7e95b1451)
+   carried the option for two days. In the virtio-input probe the
+   compiler emitted `testb $1, is_pointer; lock add; je`; the jump
+   depended on the count wrapping to zero, so it was never taken, the
+   keyboard was stored as the pointer and the touchscreen was dropped
+   (5aa93fc26). `scripts/asm_flags_gate.py` reads every block that
+   carries the option and fails on an instruction that writes EFLAGS or
+   NZCV; it runs in `make verify` and in the smoke workflow, and its
+   table is the reviewed list: a new instruction goes in by hand.
 
 Review for:
 - [ ] Does any diff add/modify a struct that feeds container_of? If
@@ -102,6 +117,9 @@ Review for:
 - [ ] Any path that copies frame bytes to or from a tracer: is the
       length the frame's size (per architecture) and the layout the
       tracer's ABI's?
+- [ ] Any new or changed `asm!` block: when it carries
+      `preserves_flags`, does no instruction in it write the flags
+      register? Run `python3 scripts/asm_flags_gate.py`.
 
 ## 2. Memory safety and ownership
 
