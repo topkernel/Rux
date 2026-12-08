@@ -912,7 +912,12 @@ Rules:
     ABS_MT_SLOT) counts a contact only at the SYN_MT_REPORT that closes
     it; a frame without the marker carries no contact and no touch
     begins. A node with ABS_MT_SLOT speaks protocol B (slot, tracking
-    id). A touchscreen declares BTN_TOUCH and no mouse button: the
+    id). A touchscreen has no hover: a contact exists from the frame
+    that presses BTN_TOUCH to the frame that releases it, and a frame
+    with the button up carries none. The reader begins a touch for
+    every contact it counts, so a marker sent in a frame with no button
+    begins a touch that nothing ends. A touchscreen declares BTN_TOUCH
+    and no mouse button: the
     input_id rules read a mouse button before they reach "touchscreen",
     and a mouse tag makes the input service count the node as a pointer
     device. Incident (2026-12-08, drivers/input/evdev.rs): with the
@@ -921,7 +926,13 @@ Rules:
     the guest) showed the frames it read, and they ended each frame
     with SYN_REPORT alone. The reader's own source decides what a
     frame must contain: mtdev's `process_typeA` was read before the
-    change, and the frames it needs are the ones sent now.
+    change, and the frames it needs are the ones sent now. Incident
+    (2026-12-09, drivers/input/evdev.rs): the marker was put into every
+    frame of the node, the frames of pointer moves with no button among
+    them; on the OH image three such moves logged touch motion and
+    touch frame events in the input service (eventType 502 and 504).
+    The node now sends the marker only in a frame that carries a
+    contact. Suite test `evdev touchscreen frames`.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -930,8 +941,9 @@ Review for:
       rather than recalled?
 - [ ] Any new or changed input node: does its event stream follow the
       protocol its capability bits declare (protocol A ends a contact
-      with SYN_MT_REPORT), and does it declare only the buttons and
-      axes it sends?
+      with SYN_MT_REPORT)? Does a contact exist only between the press
+      and the release, with no marker in a frame with the button up?
+      Does it declare only the buttons and axes it sends?
 - [ ] Errno values match the reference for each failure arm?
 - [ ] Optional args validated conditionally, mirroring the reference?
 - [ ] Every fd→private-data downcast guarded by an ops/type check?

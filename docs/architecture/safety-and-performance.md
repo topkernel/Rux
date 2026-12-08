@@ -4867,6 +4867,49 @@ x86_64, riscv64 and aarch64 builds rc=0, x86_64 suite 2550/2550.
 3. Not run: the performance tiers and the riscv64 and aarch64 boot
    checks.
 
+## Touchscreen hover round (2026-12-09): the touchscreen node began a
+## touch on every pointer move (irqstack lane)
+
+**Defect.** drivers/input/evdev.rs, the touchscreen node derived from
+the pointer device. 2d762a6cb put SYN_MT_REPORT into every frame of
+the node. A touchscreen has no hover: a contact lasts from the frame
+that presses BTN_TOUCH to the frame that releases it. With the marker
+in the frame of a pointer move and no button, the reader counted a
+contact and began a touch.
+
+**Why it lasted.** Every check of 2d762a6cb injected press, moves and
+release. In that sequence the press opens the contact the gesture
+needs, and the release frame ends the contacts. A pointer move with no
+button was not injected before the change was pushed.
+
+**Evidence** (OH image, tablet device, the same kind of move as the
+pointer makes when it crosses the screen without a button pressed).
+
+| kernel                                   | moves with no button | events logged by the input service        |
+|------------------------------------------|----------------------|-------------------------------------------|
+| tree of 2d762a6cb (boot ui30)            | 3                    | touch events, eventType 502 and 504       |
+| with the fix (boot ui33)                 | 4                    | 3 pointer motion (eventType 401), no 50x  |
+
+After the four moves, boot ui33, the swipe up of the touchscreen
+round: the screen changes over 99.8 percent of its pixels to the home
+screen, and the input service logs 43 touch events for it. The events
+were counted after `hilog -r`, by `eventType`.
+
+**Fix.** 00ee36bed: the node sends the marker only in a frame that
+carries a contact. The frame that presses carries the latest position,
+BTN_TOUCH and the marker; a frame with the button down carries the
+position and the marker; the frame that releases carries BTN_TOUCH 0
+and SYN_REPORT. Unit test `evdev touchscreen frames` reads the node's
+queue after pointer events with the button up, down and released
+(7 asserts). Gate: x86_64, riscv64 and aarch64 builds rc=0, x86_64
+suite 2562/2562.
+
+**Leftovers.**
+1. Not run: the performance tiers and the riscv64 and aarch64 boot
+   checks.
+2. The pointer events of row 2 are the tablet node's; the cursor of
+   the image does not follow them (see the next entry).
+
 ## Ptrace round (2026-12-08): a peek request answered with the word
 
 **Defect.** process/ptrace.rs: `PTRACE_PEEKTEXT`, `PTRACE_PEEKDATA` and
