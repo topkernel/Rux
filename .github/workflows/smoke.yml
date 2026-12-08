@@ -72,6 +72,11 @@ jobs:
         # without a ledger row fails the push.
         run: python3 scripts/unsafe_gate.py --check
 
+      - name: Inline asm flags gate
+        # An asm! block that declares preserves_flags must not contain
+        # an instruction that writes the flags register.
+        run: python3 scripts/asm_flags_gate.py
+
       - name: Proptest suite
         run: |
           cd kernel/verify

@@ -12276,13 +12276,19 @@ pub mod x86_64 {
 
             // SAFETY: a locked read-modify-write of this CPU's own preempt
             // count through the GS segment; no other state is touched.
+            // No `preserves_flags`: a locked addition writes the arithmetic
+            // flags like an unlocked one. With the promise kept here until
+            // 2026-12-08 the compiler carried a comparison's result in
+            // EFLAGS across this instruction and branched on the flags of
+            // the addition (the virtio-input probe stored the keyboard as
+            // the pointer and dropped the touchscreen).
             {
                 unsafe {
                 core::arch::asm!(
                     "lock add dword ptr gs:[{off}], {val:e}",
                     val = in(reg) val,
                     off = const crate::arch::x86_64::smp::PC_PREEMPT_COUNT,
-                    options(nostack, preserves_flags)
+                    options(nostack)
                 );
                 }
             }

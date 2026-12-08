@@ -163,18 +163,21 @@ oh-run: build-x86-release oh-image
 test: probes
 	@PLATFORM=$(PLATFORM) ./scripts/test/run.sh test
 
-# Run formal verification (sync check + unsafe gate + proptest)
+# Run formal verification (sync check + unsafe gate + asm flags gate + proptest)
 verify:
-	@echo "=== Step 1/3: Sync check ==="
+	@echo "=== Step 1/5: Sync check ==="
 	@python3 scripts/verify_sync_check.py
 	@echo ""
-	@echo "=== Step 2/3: Unsafe verification gate ==="
+	@echo "=== Step 2/5: Unsafe verification gate ==="
 	@python3 scripts/unsafe_gate.py --check
 	@echo ""
-	@echo "=== Step 3/4: Run verification tests ==="
+	@echo "=== Step 3/5: Inline asm flags gate ==="
+	@python3 scripts/asm_flags_gate.py
+	@echo ""
+	@echo "=== Step 4/5: Run verification tests ==="
 	@cd kernel/verify && cargo test --target x86_64-unknown-linux-gnu
 	@echo ""
-	@echo "=== Step 4/4: Performance gate (Tier 1, quiet syscost boot) ==="
+	@echo "=== Step 5/5: Performance gate (Tier 1, quiet syscost boot) ==="
 	@bash scripts/perf-gate.sh --tiers 1 --kernel target/x86_64-unknown-none/release/bzImage
 	@echo ""
 	@echo "=== All verify steps passed ==="
