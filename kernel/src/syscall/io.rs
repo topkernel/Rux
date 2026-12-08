@@ -2078,7 +2078,29 @@ pub fn sys_ioctl(args: SyscallArgs) -> i64 {
             // the FRONT datagram's size (Linux SIOCINQ — sd-device-
             // monitor's size-probe fallback); regular files report
             // size - position; other objects report 0.
-            let readable: i32 = crate::fs::file::get_file_fd_safe(fd as usize)
+            // An AF_UNIX socket answers by its own rule (net/unix.rs
+            // unix_inq_len), and a listening one with an error, so it is
+            // settled before the count below: its file has no inode, and
+            // the count's last arm would have answered 0 for it.
+            let put = |value: i32| -> i64 {
+                let bytes = value.to_le_bytes();
+                // (arg validated with access_ok(4) above.)
+                if crate::arch::uaccess_safe::copy_out(arg, &bytes) > 0 {
+                    return -errno::EFAULT as i64;
+                }
+                0
+            };
+            let file = crate::fs::file::get_file_fd_safe(fd as usize);
+            if let Some((usock, _)) = file
+                .as_ref()
+                .and_then(|file| crate::net::unix::unix_file_of_file(file))
+            {
+                return match crate::net::unix::unix_inq_len(&usock) {
+                    Ok(n) => put(n as i32),
+                    Err(e) => e as i64,
+                };
+            }
+            let readable: i32 = file
                 .map(|file| {
                     if let Some(n) = crate::fs::pipe::pipe_fionread(&file) {
                         n as i32
@@ -2093,13 +2115,7 @@ pub fn sys_ioctl(args: SyscallArgs) -> i64 {
                     }
                 })
                 .unwrap_or(0);
-            let result_buf: [u8; 4] = readable.to_le_bytes();
-            // (arg validated with access_ok(4) above.)
-            let uncopied = crate::arch::uaccess_safe::copy_out(arg, &result_buf);
-            if uncopied > 0 {
-                return -errno::EFAULT as i64;
-            }
-            0
+            put(readable)
         }
         // FIONBIO - Set/clear O_NONBLOCK (0x5421). Previously swallowed by
         // the generic 0x5400 fallback as fake success — the flag never

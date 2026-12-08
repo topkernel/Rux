@@ -7,21 +7,22 @@
 //!
 //! systemd sizes the next datagram before it receives it: a receive of
 //! zero bytes with MSG_PEEK|MSG_TRUNC, and FIONREAD when that answers 0.
-//! The receive answered 0 for every AF_UNIX socket until 2026-12-09
-//! without looking at the queue, which systemd takes for a peer that
-//! has gone away: systemd-udevd dropped every udevadm control message
-//! for that reason (log level, reload and ping had no effect).
+//! Both answered 0 for every AF_UNIX socket until 2026-12-09, which
+//! systemd takes for a peer that has gone away: systemd-udevd dropped
+//! every udevadm control message for that reason (log level, reload and
+//! ping had no effect).
 //!
-//! The check is the reference's: af_unix.c __unix_dgram_recvmsg
-//! ("err = (flags & MSG_TRUNC) ? skb->len - skip : size"). Every wait is
-//! non-blocking. Runs on the boot task, which has a descriptor table.
+//! The checks are the reference's: af_unix.c __unix_dgram_recvmsg
+//! ("err = (flags & MSG_TRUNC) ? skb->len - skip : size") and
+//! unix_inq_len. Every wait is non-blocking. Runs on the boot task,
+//! which has a descriptor table.
 
 use alloc::sync::Arc;
 
 use super::test_group_start;
 use crate::fs::file_close;
 use crate::net::unix::{
-    unix_recv_ctl, unix_send, unix_socket_from_fd, unix_socketpair, UnixSocket,
+    unix_inq_len, unix_recv_ctl, unix_send, unix_socket_from_fd, unix_socketpair, UnixSocket,
 };
 
 const SOCK_STREAM: i32 = 1;
@@ -51,7 +52,7 @@ fn send(sock: &Arc<UnixSocket>, bytes: &[u8]) -> Result<usize, i32> {
 
 /// One datagram-like pair (DGRAM or SEQPACKET): the size probe and FIONREAD
 /// against the reference's answers.
-fn record_sockets(kind: i32, kind_name: &str) {
+fn record_sockets(kind: i32, kind_name: &str, seqpacket: bool) {
     let (a, b) = match unix_socketpair(kind) {
         Ok(pair) => pair,
         Err(e) => {
@@ -78,6 +79,11 @@ fn record_sockets(kind: i32, kind_name: &str) {
         EAGAIN,
         &alloc::format!("{}: the size probe on an empty queue is EAGAIN", kind_name)
     );
+    crate::test_assert_eq!(
+        unix_inq_len(&sa),
+        Ok(0),
+        &alloc::format!("{}: FIONREAD on an empty queue is 0", kind_name)
+    );
 
     // --- one record ---
     crate::test_assert_eq!(send(&sb, b"four"), Ok(4), &alloc::format!("{}: a record is sent", kind_name));
@@ -96,9 +102,17 @@ fn record_sockets(kind: i32, kind_name: &str) {
         0,
         &alloc::format!("{}: the size probe without MSG_TRUNC answers 0", kind_name)
     );
+    crate::test_assert_eq!(unix_inq_len(&sa), Ok(4), &alloc::format!("{}: FIONREAD counts the record", kind_name));
 
     // --- a second, longer record behind it ---
     crate::test_assert_eq!(send(&sb, &[7u8; 276]), Ok(276), "the second record is sent");
+    // The reference's unix_inq_len: a datagram socket names its first
+    // record, a seqpacket socket sums what is queued.
+    crate::test_assert_eq!(
+        unix_inq_len(&sa),
+        Ok(if seqpacket { 280 } else { 4 }),
+        &alloc::format!("{}: FIONREAD with two records", kind_name)
+    );
     crate::test_assert_eq!(probe(a, MSG_PEEK | MSG_TRUNC), 4, "the size probe names the first record");
 
     // --- a receive of zero bytes consumes a record ---
@@ -108,11 +122,7 @@ fn record_sockets(kind: i32, kind_name: &str) {
         276,
         &alloc::format!("{}: the next record is at the front now", kind_name)
     );
-    crate::test_assert_eq!(
-        probe(a, MSG_PEEK | MSG_TRUNC),
-        276,
-        &alloc::format!("{}: the next record is at the front now", kind_name)
-    );
+    crate::test_assert_eq!(unix_inq_len(&sa), Ok(276), &alloc::format!("{}: the zero-length receive consumed the first record", kind_name));
 
     // --- the next record, then the empty queue again ---
     let mut buf = [0u8; 512];
@@ -121,6 +131,7 @@ fn record_sockets(kind: i32, kind_name: &str) {
         matches!(&got, Ok(r) if r.len == 276 && buf[..276] == [7u8; 276] && !r.truncated),
         &alloc::format!("{}: the second record is received whole", kind_name)
     );
+    crate::test_assert_eq!(unix_inq_len(&sa), Ok(0), &alloc::format!("{}: the queue is empty again", kind_name));
     crate::test_assert_eq!(
         probe(a, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT),
         EAGAIN,
@@ -154,27 +165,30 @@ fn record_sockets(kind: i32, kind_name: &str) {
     let _ = file_close(b);
 }
 
-/// A stream socket has no records: a receive of zero bytes answers 0 at once.
+/// A stream socket has no records: FIONREAD counts the bytes queued.
 fn stream_bytes() {
     let (a, b) = match unix_socketpair(SOCK_STREAM) {
         Ok(pair) => pair,
         Err(e) => {
-            crate::tests::test_fail("a zero-length receive on a stream socket", &alloc::format!("socketpair failed: {}", e));
+            crate::tests::test_fail("FIONREAD on a stream socket", &alloc::format!("socketpair failed: {}", e));
             return;
         }
     };
-    let sb = match unix_socket_from_fd(b) {
-        Some(sb) => sb,
+    let (sa, sb) = match (unix_socket_from_fd(a), unix_socket_from_fd(b)) {
+        (Some(sa), Some(sb)) => (sa, sb),
         _ => {
             let _ = file_close(a);
             let _ = file_close(b);
-            crate::tests::test_fail("a zero-length receive on a stream socket", "socket resolve failed");
+            crate::tests::test_fail("FIONREAD on a stream socket", "socket resolve failed");
             return;
         }
     };
+    crate::test_assert_eq!(unix_inq_len(&sa), Ok(0), "FIONREAD on an empty stream socket is 0");
     crate::test_assert_eq!(send(&sb, b"abc"), Ok(3), "the stream sends three bytes");
     crate::test_assert_eq!(send(&sb, b"de"), Ok(2), "the stream sends two more");
+    crate::test_assert_eq!(unix_inq_len(&sa), Ok(5), "FIONREAD on a stream socket sums the bytes queued");
     crate::test_assert_eq!(probe(a, 0), 0, "a zero-length receive on a stream answers 0 at once");
+    crate::test_assert_eq!(unix_inq_len(&sa), Ok(5), "the zero-length receive leaves the stream alone");
     let _ = file_close(a);
     let _ = file_close(b);
 }
@@ -182,7 +196,7 @@ fn stream_bytes() {
 pub fn test_unix_msg_size() {
     test_group_start("unix: the size of the next message");
 
-    record_sockets(SOCK_DGRAM, "datagram");
-    record_sockets(SOCK_SEQPACKET, "seqpacket");
+    record_sockets(SOCK_DGRAM, "datagram", false);
+    record_sockets(SOCK_SEQPACKET, "seqpacket", true);
     stream_bytes();
 }

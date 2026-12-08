@@ -1877,6 +1877,26 @@ pub fn unix_peer_bound_name(sock: &Arc<UnixSocket>) -> Option<String> {
 /// CombinedAllocator routes ≤4096-byte allocations to the SLAB — a
 /// 200-byte hilog message really costs ~a slab object, not 4 KiB. The
 /// overcharge throttled a default 212992-byte SO_SNDBUF to ~50 queued
+/// FIONREAD / SIOCINQ on an AF_UNIX socket (the reference's unix_inq_len):
+/// a listening socket is EINVAL; a stream or seqpacket socket reports the
+/// bytes queued in total; a datagram socket reports the length of the
+/// first queued record, 0 when the queue is empty.
+///
+/// Until 2026-12-09 the ioctl answered 0 for every unix socket. systemd
+/// asks FIONREAD when its size probe (recv of zero bytes with
+/// MSG_PEEK|MSG_TRUNC) answers 0, and both answering 0 made systemd-udevd
+/// take every udevadm control message for a client that had gone away.
+pub fn unix_inq_len(sock: &Arc<UnixSocket>) -> Result<usize, i32> {
+    if *sock.state.lock() == UnixState::Listening {
+        return Err(-22); // EINVAL
+    }
+    let q = sock.recv_queue.lock();
+    Ok(match sock.kind {
+        UnixKind::Stream | UnixKind::Seqpacket => q.segs.iter().map(|seg| seg.data.len()).sum(),
+        UnixKind::Dgram => q.segs.front().map_or(0, |seg| seg.data.len()),
+    })
+}
+
 /// messages, so every chatty client (OH developer-mode apps emit
 /// thousands of libhilog writev's at startup) blocked on the receiver's
 /// drain rate — hilogd writes each record to the serial console, and
