@@ -59,6 +59,19 @@ pub(crate) const PAGE_SIZE: usize = 4096;
 /// collide (VFS-H8 discipline — see FS_ID_ROOTFS in inode.rs).
 const FS_ID_TMPFS_BASE: u64 = 0x5450_4653_0000_0000;
 
+/// Seal bits of a shmem inode (the F_SEAL_* of fcntl(2), the reference's
+/// uapi/linux/fcntl.h). Seals only accumulate; where each one is checked:
+/// memfd.rs (F_ADD_SEALS) and the `seal` functions of this file.
+pub const F_SEAL_SEAL: u32 = 0x0001;
+pub const F_SEAL_SHRINK: u32 = 0x0002;
+pub const F_SEAL_GROW: u32 = 0x0004;
+pub const F_SEAL_WRITE: u32 = 0x0008;
+pub const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
+pub const F_SEAL_EXEC: u32 = 0x0020;
+/// The bits F_ADD_SEALS accepts (F_ALL_SEALS).
+pub const F_ALL_SEALS: u32 =
+    F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC;
+
 /// Wall-clock seconds since epoch (RTC-armed boot offset + monotonic);
 /// tmpfs atime/mtime are Unix epoch time, as on Linux.
 fn wall_secs() -> u64 {
@@ -157,6 +170,10 @@ pub struct TmpfsNode {
     /// report the new gid).
     uid: AtomicU32,
     gid: AtomicU32,
+    /// Seal set (F_SEAL_*), the reference's shmem_inode_info::seals. Every
+    /// node starts with F_SEAL_SEAL (shmem_get_inode), so seals can be
+    /// added only where memfd_create cleared that bit.
+    seals: AtomicU32,
 }
 
 impl TmpfsNode {
@@ -193,6 +210,7 @@ impl TmpfsNode {
             rdev: AtomicU64::new(0),
             uid: AtomicU32::new(uid),
             gid: AtomicU32::new(gid),
+            seals: AtomicU32::new(F_SEAL_SEAL),
         }
     }
 
@@ -266,6 +284,99 @@ impl TmpfsNode {
     /// Number of allocated pages (stat blocks / memory accounting).
     pub fn page_count(&self) -> u64 {
         self.pages.lock().len() as u64
+    }
+
+    /// The inode's seal set, as F_GET_SEALS reports it.
+    pub fn seals(&self) -> u32 {
+        self.seals.load(Ordering::Acquire)
+    }
+
+    /// Set the initial seal set of a node nobody else can reach yet
+    /// (memfd_create on the file shmem_file_setup made).
+    pub(crate) fn set_seals(&self, seals: u32) {
+        self.seals.store(seals, Ordering::Release);
+    }
+
+    /// The size check of ftruncate(2) (shmem_setattr, the ATTR_SIZE arm):
+    /// F_SEAL_SHRINK stops a smaller size, F_SEAL_GROW a larger one.
+    pub fn seal_check_resize(&self, new_size: u64) -> Result<(), i32> {
+        let seals = self.seals();
+        let old_size = self.file_size();
+        if (new_size < old_size && seals & F_SEAL_SHRINK != 0)
+            || (new_size > old_size && seals & F_SEAL_GROW != 0)
+        {
+            return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
+        }
+        Ok(())
+    }
+
+    /// The mode check of fchmod(2) (shmem_setattr): under F_SEAL_EXEC the
+    /// permission bits 0111 cannot change.
+    pub fn seal_check_mode(&self, new_mode: u32) -> Result<(), i32> {
+        let old_mode = *self.mode.lock();
+        if self.seals() & F_SEAL_EXEC != 0 && (old_mode ^ new_mode) & 0o111 != 0 {
+            return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
+        }
+        Ok(())
+    }
+
+    /// The checks of a write (shmem_write_begin, shmem_write_end): under
+    /// F_SEAL_WRITE or F_SEAL_FUTURE_WRITE nothing is written; under
+    /// F_SEAL_GROW a write cannot end past the file's size. `end` is where
+    /// the write would end.
+    pub fn seal_check_write(&self, end: u64) -> Result<(), i32> {
+        let seals = self.seals();
+        if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+            || (seals & F_SEAL_GROW != 0 && end > self.file_size())
+        {
+            return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
+        }
+        Ok(())
+    }
+
+    /// The check of fallocate(2) (shmem_fallocate): under F_SEAL_WRITE or
+    /// F_SEAL_FUTURE_WRITE nothing is allocated; under F_SEAL_GROW the
+    /// range cannot end past the file's size.
+    pub fn seal_check_fallocate(&self, end: u64) -> Result<(), i32> {
+        let seals = self.seals();
+        if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+            || (seals & F_SEAL_GROW != 0 && end > self.file_size())
+        {
+            return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
+        }
+        Ok(())
+    }
+
+    /// mmap(2) with MAP_SHARED (mmap_region: mapping_map_writable denies
+    /// every new shared mapping under F_SEAL_WRITE; shmem_mmap:
+    /// seal_check_future_write denies a writable one under
+    /// F_SEAL_FUTURE_WRITE).
+    pub fn seal_check_mmap(&self, writable: bool) -> Result<(), i32> {
+        let seals = self.seals();
+        if seals & F_SEAL_WRITE != 0 || (writable && seals & F_SEAL_FUTURE_WRITE != 0) {
+            return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
+        }
+        Ok(())
+    }
+
+    /// F_ADD_SEALS (memfd_add_seals). The caller has checked that the bits
+    /// are known; `shared_mapping` says whether a shared mapping of the
+    /// file exists, which stops F_SEAL_WRITE with EBUSY (mapping_deny_writable).
+    pub fn seal_add(&self, mut seals: u32, shared_mapping: bool) -> Result<(), i32> {
+        let cur = self.seals();
+        if cur & F_SEAL_SEAL != 0 {
+            return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
+        }
+        if seals & F_SEAL_WRITE != 0 && cur & F_SEAL_WRITE == 0 && shared_mapping {
+            return Err(errno::Errno::DeviceOrResourceBusy.as_neg_i32());
+        }
+        // "SEAL_EXEC implys SEAL_WRITE, making W^X from the start": a file
+        // that carries an execute bit becomes immutable as well.
+        if seals & F_SEAL_EXEC != 0 && *self.mode.lock() & 0o111 != 0 {
+            seals |= F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+        }
+        self.seals.fetch_or(seals, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Read up to `buf.len()` bytes at `offset`. Never-written pages read as
@@ -919,8 +1030,9 @@ pub fn tag_mount_instance_type(root: &mut Arc<Inode>, ops: &'static INodeOps) {
     }
 }
 
-/// Build the VFS inode view of a tmpfs node (shared by mount + iget).
-fn tmpfs_make_inode(node: &Arc<TmpfsNode>) -> Arc<Inode> {
+/// Build the VFS inode view of a tmpfs node (shared by mount, iget and
+/// memfd_create).
+pub(crate) fn tmpfs_make_inode(node: &Arc<TmpfsNode>) -> Arc<Inode> {
     let mut inode = Inode::new(node.ino, InodeMode::new(*node.mode.lock()));
     inode.fs_id = node.fs_id;
     inode.size.store(node.file_size(), Ordering::Release);
@@ -933,6 +1045,67 @@ fn tmpfs_make_inode(node: &Arc<TmpfsNode>) -> Arc<Inode> {
     inode.private_data = Some(Arc::into_raw(Arc::clone(node)) as *mut u8);
     inode.ops = Some(&TMPFS_INODE_OPS);
     Arc::new(inode)
+}
+
+/// The first inode number of the kernel's internal tmpfs instance; the
+/// numbers stay clear of the small ones a mounted instance hands out.
+const SHMEM_INO_BASE: u64 = 0x1000;
+
+/// The kernel's internal tmpfs instance (the reference's `shm_mnt`): the
+/// files memfd_create makes live here with no directory entry. Leaked for
+/// the kernel's lifetime, like a mount's instance; published once.
+static SHMEM_INSTANCE: core::sync::atomic::AtomicPtr<TmpfsSuperBlock> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The internal tmpfs instance, created on first use (no page budget, as
+/// for a VM_NORESERVE shmem file).
+pub(crate) fn shmem_instance() -> &'static TmpfsSuperBlock {
+    let mut sb = SHMEM_INSTANCE.load(Ordering::Acquire);
+    if sb.is_null() {
+        let instance = TMPFS_INSTANCE_COUNTER.fetch_add(1, Ordering::AcqRel);
+        let mut boxed = Box::new(TmpfsSuperBlock::new(instance, 0));
+        boxed.next_ino = AtomicU64::new(SHMEM_INO_BASE);
+        let fresh = Box::into_raw(boxed) as *mut TmpfsSuperBlock; // leaked: kernel lifetime
+        // The tree is not published yet; stamp_final_address has the same
+        // two caller obligations as in create_mount_instance_root.
+        TmpfsSuperBlock::stamp_final_address(fresh);
+        TMPFS_INSTANCES.lock_irqsave().list.push(fresh as *const TmpfsSuperBlock);
+        // Two first callers both keep their instance registered; the one
+        // published here is the only one files are made in.
+        sb = match SHMEM_INSTANCE.compare_exchange(
+            core::ptr::null_mut(),
+            fresh,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => fresh,
+            Err(published) => published,
+        };
+    }
+    // The instance was leaked before it was published and never moves.
+    crate::fs::edges::static_ref_unchecked(sb)
+}
+
+/// Is `file` a regular file of the internal tmpfs instance (the
+/// reference's shmem_file: the files of memfd_create)? Seals are defined
+/// on these files only.
+pub fn is_shmem_file(file: &crate::fs::File) -> bool {
+    is_tmpfs_file(file)
+        && file
+            .get_inode()
+            .is_some_and(|inode| inode.fs_id == shmem_instance().fs_id)
+}
+
+/// The node of a tmpfs regular file, the source of its seal set
+/// (memfd_file_seals_ptr answers the seals of any shmem file, NULL for
+/// every other file). A file of a mounted tmpfs keeps F_SEAL_SEAL, so
+/// F_GET_SEALS reports that bit and F_ADD_SEALS is EPERM there.
+pub(crate) fn shmem_file_node(file: &crate::fs::File) -> Option<&TmpfsNode> {
+    if !is_tmpfs_file(file) {
+        return None;
+    }
+    let inode = crate::fs::edges::file_inode(file)?;
+    crate::fs::edges::privdata_ref::<TmpfsNode>(inode)
 }
 
 // ============================================================================
@@ -1352,6 +1525,9 @@ fn tmpfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
     };
     match attr {
         setattr_attr::ATTR_SIZE => {
+            if let Err(e) = node.seal_check_resize(arg1) {
+                return e;
+            }
             node.truncate(arg1 as usize);
             inode.size.store(arg1, Ordering::Release);
             0
@@ -1369,6 +1545,9 @@ fn tmpfs_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
                 *node.mode.lock() & InodeMode::S_IFMT
             };
             let new_mode = file_type | (v & 0o7777);
+            if let Err(e) = node.seal_check_mode(new_mode) {
+                return e;
+            }
             *node.mode.lock() = new_mode;
             // Icache coherency: open()/DAC read the cached Inode.mode
             // while stat() reads through getattr (node.mode) — keep both
@@ -1576,6 +1755,11 @@ fn tmpfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
             buf.len(),
             core::str::from_utf8(&buf[..show]).map(|s| s.replace('\n', "\\n")).unwrap_or_else(|_| "<bin>".into())
         );
+    }
+    if !buf.is_empty() {
+        if let Err(e) = node.seal_check_write(offset as u64 + buf.len() as u64) {
+            return e as isize;
+        }
     }
     let written = node.write_at(offset, buf);
     inode.size.store(node.file_size(), Ordering::Release);

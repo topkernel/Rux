@@ -7320,6 +7320,8 @@ pub fn vfs_fallocate(fd: usize, mode: i32, offset: u64, len: u64) -> Result<(), 
         let node = core::mem::ManuallyDrop::new(crate::fs::edges::arc_take(
             inode.private_data.unwrap() as *const crate::fs::tmpfs::TmpfsNode,
         ));
+        // shmem_fallocate looks at the seals before it looks at the mode.
+        node.seal_check_fallocate(offset.saturating_add(len))?;
         if mode & PUNCH_HOLE != 0 {
             if mode & KEEP_SIZE == 0 {
                 // Linux: PUNCH_HOLE without KEEP_SIZE is EINVAL.

@@ -547,6 +547,17 @@ fn sys_mmap_inner(args: [u64; 6]) -> i64 {
                 {
                     return mmap_error::EACCES;
                 }
+                // A shared mapping of a sealed file fails before anything
+                // is mapped: F_SEAL_WRITE denies every new shared mapping,
+                // F_SEAL_FUTURE_WRITE a writable one (mmap_region:
+                // mapping_map_writable; shmem_mmap: seal_check_future_write).
+                if map_flags & map::MAP_SHARED != 0 {
+                    if let Some(node) = crate::fs::tmpfs::shmem_file_node(file.as_ref()) {
+                        if node.seal_check_mmap(prot_flags & prot::PROT_WRITE != 0).is_err() {
+                            return mmap_error::EPERM;
+                        }
+                    }
+                }
             }
         }
     }
