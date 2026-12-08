@@ -514,12 +514,17 @@ fn read_u32(data: &[u8]) -> Option<u32> {
 pub struct NetlinkSocket {
     /// NETLINK_ROUTE
     pub protocol: i32,
-    /// Assigned port id (the creating pid, or the bind-time nl_pid —
-    /// review F11: bind now ADOPTS a nonzero nl_pid, getsockname
+    /// Assigned port id (the creating task's pid, or the bind-time
+    /// nl_pid — review F11: bind now ADOPTS a nonzero nl_pid, getsockname
     /// reports it, and sends route to it through NETLINK_PORTID_TABLE).
     /// Atomic: written at bind (syscall context), read by getsockname
     /// and the send routing on any CPU.
     pub portid: core::sync::atomic::AtomicU32,
+    /// The socket holds an entry of the port id table (the reference's
+    /// nlk->bound): set by the creating-pid registration, by a bind that
+    /// names a port id, or by netlink_autobind. The send paths read it
+    /// once and autobind an unbound socket (the reference's netlink_sendmsg).
+    bound: core::sync::atomic::AtomicBool,
     /// The peer recorded by connect(): nl_pid (the reference's
     /// nlk->nl_peer_pid) and the destination multicast group as a bit
     /// mask (nlk->dst_group). Both stay 0 until a connect names them;
@@ -550,6 +555,13 @@ pub struct NetlinkSocket {
     pub options: Spinlock<SocketOptions>,
 }
 
+/// task_tgid_vnr(current): the port id a socket of the calling task is
+/// given first. A thread's socket answers to the process, not to the
+/// thread.
+fn calling_tgid() -> u32 {
+    crate::sched::current().map_or(0, |t| t.tgid())
+}
+
 // Sync commitment moved to the audited net edges file
 // (net/unsafe.rs, 2026-11-27 consolidation), SAFETY note intact.
 
@@ -557,9 +569,8 @@ impl NetlinkSocket {
     pub fn new(protocol: i32) -> Self {
         Self {
             protocol,
-            portid: core::sync::atomic::AtomicU32::new(
-                crate::sched::get_current_pid(),
-            ),
+            portid: core::sync::atomic::AtomicU32::new(calling_tgid()),
+            bound: core::sync::atomic::AtomicBool::new(false),
             peer_portid: core::sync::atomic::AtomicU32::new(0),
             dst_group: core::sync::atomic::AtomicU32::new(0),
             groups: core::sync::atomic::AtomicU32::new(0),
@@ -1070,6 +1081,7 @@ fn genl_exec(
 /// length and failed the send with EINVAL — `ip addr show` never got to
 /// its dump.
 pub fn netlink_send(sock: &Arc<NetlinkSocket>, buf: &[u8]) -> Result<usize, i32> {
+    netlink_autobind(sock)?;
     let mut off = 0usize;
     while buf.len() - off >= 16 {
         let len = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
@@ -1124,6 +1136,51 @@ fn portid_lookup(protocol: i32, portid: u32) -> Option<Arc<NetlinkSocket>> {
     t.get(&(protocol, portid)).and_then(|w| w.upgrade())
 }
 
+/// netlink_autobind (af_netlink.c): a socket that holds no port id of its
+/// own is given one here and inserted into the port id table. The calling
+/// task's pid comes first; when a live socket of the protocol already
+/// holds it, the search goes through negative values, downward from
+/// -4096, to the first free one. A socket that already holds an entry
+/// (the creating-pid registration of a socket that is the only one of
+/// its task) keeps it. Called from bind with nl_pid 0, and from the send
+/// paths for a socket nobody has bound yet.
+///
+/// Until 2026-12-09 a socket whose creating pid was already taken stayed
+/// unregistered and kept the same port id as the first socket of its
+/// task. systemd-udevd creates and binds one monitor socket per worker
+/// in the daemon and addresses each worker by the port id getsockname
+/// reports: every one of them reported the daemon's pid, a unicast to it
+/// found the first worker's monitor, and each event the daemon handed to
+/// an idle worker was processed by another worker. The daemon waited for
+/// the worker it had chosen, killed it at the event timeout, and told
+/// the udev listeners the device had failed.
+fn netlink_autobind(sock: &Arc<NetlinkSocket>) -> Result<(), i32> {
+    let mut t = NETLINK_PORTID_TABLE.lock();
+    t.retain(|_, w| w.upgrade().is_some());
+    let held = |portid: u32| t.contains_key(&(sock.protocol, portid));
+    if sock.bound.load(core::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    let mut portid = calling_tgid();
+    let mut rover: i64 = -4096;
+    loop {
+        if portid != 0 && !held(portid) {
+            break;
+        }
+        // rover walks [i32::MIN, -4096]; past its end every port id is taken.
+        if rover < i64::from(i32::MIN) {
+            return Err(-98); // EADDRINUSE
+        }
+        portid = rover as u32;
+        rover -= 1;
+    }
+    t.insert((sock.protocol, portid), Arc::downgrade(sock));
+    drop(t);
+    sock.portid.store(portid, core::sync::atomic::Ordering::Release);
+    sock.bound.store(true, core::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
 /// bind(2) with a destination nl_pid: adopt it into the socket (Linux
 /// netlink_bind -> netlink_insert), refusing a port id another LIVE
 /// socket of the same protocol already holds (EADDRINUSE, the man 7
@@ -1160,6 +1217,10 @@ pub fn netlink_bind(
             // exists (idempotent).
             portid_register(sock, sock.protocol, nl_pid);
         }
+        sock.bound.store(true, core::sync::atomic::Ordering::Release);
+    } else {
+        // bind with nl_pid 0 is the reference's netlink_autobind.
+        netlink_autobind(sock)?;
     }
     Ok(())
 }
@@ -1174,11 +1235,13 @@ pub fn netlink_send_unicast(
     buf: &[u8],
     dst_portid: u32,
 ) -> Result<usize, i32> {
+    netlink_autobind(sock)?;
     let dst = match portid_lookup(sock.protocol, dst_portid) {
         Some(d) => d,
         None => return Err(-111), // ECONNREFUSED
     };
-    // Self-unicast is legal (Linux delivers to the sender's own queue).
+    // Self-unicast is legal (the reference delivers to the sender's own
+    // queue too).
     dst.recv_queue.lock().push_back(buf.to_vec());
     dst.wait_queue.wake_up_all();
     Ok(buf.len())
@@ -1351,6 +1414,9 @@ pub fn uevent_push_direct(sock: &Arc<NetlinkSocket>, payload: &[u8]) {
 /// deliver a multicast back to the sending socket — Arc identity skips
 /// it here.
 pub fn netlink_multicast_send(sender: &Arc<NetlinkSocket>, payload: &[u8], groups: u32) -> usize {
+    if netlink_autobind(sender).is_err() {
+        return 0;
+    }
     let mut listeners = UEVENT_LISTENERS.lock();
     let mut delivered = 0usize;
     listeners.retain(|weak| match weak.upgrade() {
@@ -1553,6 +1619,7 @@ pub fn netlink_socket_create(type_: i32, protocol: i32) -> Result<usize, i32> {
         t.retain(|_, w| w.upgrade().is_some());
         if !t.contains_key(&(protocol, pid)) {
             t.insert((protocol, pid), Arc::downgrade(&socket));
+            socket.bound.store(true, core::sync::atomic::Ordering::Release);
         }
     }
     Ok(fd)

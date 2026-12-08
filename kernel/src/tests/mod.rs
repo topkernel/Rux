@@ -460,6 +460,9 @@ pub mod memfd_shmem;
 // ===== the size of the next message on an AF_UNIX socket =====
 #[cfg(feature = "unit-test")]
 pub mod unix_msg_size;
+// ===== every AF_NETLINK socket answers to a port id of its own =====
+#[cfg(feature = "unit-test")]
+pub mod netlink_portid;
 
 // ===== a datagram socket's peer close is not EOF =====
 #[cfg(feature = "unit-test")]
@@ -1064,6 +1067,9 @@ pub fn run_all_tests() {
     // credentials of an accepted connection (tests/unix_msg_size.rs):
     // systemd-udevd's control channel depends on all three answers.
     unix_msg_size::test_unix_msg_size();
+    // Every AF_NETLINK socket answers to a port id of its own
+    // (tests/netlink_portid.rs): the daemon's hand-off to an idle worker.
+    netlink_portid::test_netlink_portid();
 
     // a datagram socket's peer close (tests/unix_dgram_peer_close.rs):
     // no EOF on the surviving end, ECONNREFUSED for a send to the peer
