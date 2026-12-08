@@ -25,6 +25,9 @@
 #             KVM + 8 CPUs). Override with "-accel tcg,thread=multi"
 #             only when KVM is unavailable.
 #   SMP — vCPU count (default 8, the OH rig standard).
+#   QMP:     QMP socket spec for the machine protocol (default: none).
+#             Set e.g. QMP=unix:/tmp/oh-qmp.sock,server,nowait to take
+#             screendumps and inject input while the VM runs.
 set -euo pipefail
 
 IMGDIR="${1:?usage: run-oh.sh <oh-images-dir> [console|gui|debug]}"
@@ -133,4 +136,5 @@ exec "$QEMU" \
     -append "$APPEND" \
     $DISKS \
     -nic user,model=virtio-net-pci \
+    ${QMP:+-qmp "$QMP"} \
     -device virtio-keyboard-pci -device virtio-mouse-pci
