@@ -848,6 +848,14 @@ Rules:
     supported input device" for libinput and its node is closed again
     right after the open. The suite test `evdev property bitmap` pins
     the three views for the three devices.
+    The bit number is part of the contract, and it is taken from the
+    reference's header: INPUT_PROP_POINTER is bit 0, INPUT_PROP_DIRECT
+    is bit 1 (the reference's `input-event-codes.h`). History (same
+    day): the constant was `1 << 0`, so the touchscreen declared itself
+    an indirect pointer device; the shim tagged it as a mouse (with
+    BTN_LEFT declared) or as nothing, and no touch event reached the
+    input service. The test had pinned the wrong bitmap string (`1`);
+    it now compares the exact value (`2`).
 14. An ioctl request whose number carries an index accepts every
     index the ABI defines, decoded with the reference's mask test and
     not with a hand-written range: `EVIOCGABS(abs)` is
@@ -881,9 +889,35 @@ Rules:
     `/dev/kmsg` onto a regular file of its own reproduced nothing: a
     failure inside a program's setup is reproduced with the program's
     own sequence, read from its source.
+16. An input node's event stream follows the protocol its capability
+    bits declare, and it declares what it sends. A node with
+    ABS_MT_POSITION_X/Y and no ABS_MT_SLOT speaks protocol A of the
+    multi-touch protocol: the events of one contact, SYN_MT_REPORT, and
+    SYN_REPORT at the end of the frame. A reader that converts protocol
+    A to slots (mtdev, which libinput uses for a device without
+    ABS_MT_SLOT) counts a contact only at the SYN_MT_REPORT that closes
+    it; a frame without the marker carries no contact and no touch
+    begins. A node with ABS_MT_SLOT speaks protocol B (slot, tracking
+    id). A touchscreen declares BTN_TOUCH and no mouse button: the
+    input_id rules read a mouse button before they reach "touchscreen",
+    and a mouse tag makes the input service count the node as a pointer
+    device. Incident (2026-12-08, drivers/input/evdev.rs): with the
+    property bit right, the input service still logged no touch event
+    for the touchscreen node; `input:evdev_read` (tracefs, enabled in
+    the guest) showed the frames it read, and they ended each frame
+    with SYN_REPORT alone. The reader's own source decides what a
+    frame must contain: mtdev's `process_typeA` was read before the
+    change, and the frames it needs are the ones sent now.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
+- [ ] Any ABI constant added or changed: is its number copied from the
+      reference's uapi header, with the header named at the definition,
+      rather than recalled?
+- [ ] Any new or changed input node: does its event stream follow the
+      protocol its capability bits declare (protocol A ends a contact
+      with SYN_MT_REPORT), and does it declare only the buttons and
+      axes it sends?
 - [ ] Errno values match the reference for each failure arm?
 - [ ] Optional args validated conditionally, mirroring the reference?
 - [ ] Every fd→private-data downcast guarded by an ops/type check?

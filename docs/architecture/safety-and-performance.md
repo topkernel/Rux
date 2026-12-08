@@ -4797,3 +4797,72 @@ preceded it, and the rerun on the same tree printed none.
    log is kept in the lane (`gate-evpoll1-fail-journal-abort.log`).
 3. Not run: the performance tiers and the riscv64 and aarch64 boot
    checks.
+
+## Touchscreen round (2026-12-08): the touchscreen node declared the
+## wrong property bit, a mouse button, and frames without contacts
+## (irqstack lane)
+
+**Defect.** drivers/input/evdev.rs, the touchscreen node that the evdev
+layer derives from the tablet. Three things did not match what a
+touchscreen is:
+
+1. `INPUT_PROP_DIRECT` was `1 << 0`. Bit 0 of the property bitmap is
+   INPUT_PROP_POINTER; INPUT_PROP_DIRECT is bit 1 (the reference's
+   `input-event-codes.h`).
+2. The node declared BTN_LEFT next to BTN_TOUCH, and sends no mouse
+   button.
+3. The frames ended with SYN_REPORT alone. The node declares no
+   ABS_MT_SLOT, so its frames are protocol A, and protocol A closes
+   every contact with SYN_MT_REPORT.
+
+**Why it lasted.** The tablet node is a pointer, and its events reach
+the input service, so every check that looked at the service's event
+log showed input working. The touchscreen node's frames were read and
+turned into nothing, without a message: the libudev shim of the image
+logs the tag it assigns at debug level, and the tag read "mouse", which
+is what a device with absolute axes and a mouse button is.
+
+**Evidence, before and between** (OH image, one boot per row, the same
+swipe up injected on the lock screen, the tag lines of the shim's
+device log and the event types of the input service read from hilog):
+
+| node                                   | shim tag              | device tag | events for the swipe           |
+|---|---|---|---|
+| bit 0, BTN_TOUCH + BTN_LEFT, no marker | ID_INPUT_MOUSE        | 5          | 19 pointer motion, 0 touch     |
+| bit 0, BTN_TOUCH + BTN_LEFT, marker    | ID_INPUT_MOUSE        | 5          | 19 pointer motion, 0 touch     |
+| bit 0, BTN_TOUCH, marker               | none                  | not added  | 0                              |
+| bit 1, BTN_TOUCH, no marker            | ID_INPUT_TOUCHSCREEN | 17         | 18 pointer motion, 0 touch     |
+| bit 1, BTN_TOUCH, marker               | ID_INPUT_TOUCHSCREEN | 17         | 1 touch down, 19 motion, 1 up  |
+
+The pointer events of rows 4 and 5 come from the tablet node. What the
+service read from the touchscreen node is on record in both shapes:
+`input:evdev_read` (tracefs, enabled in the guest) shows
+`ABS_MT_POSITION_X, ABS_MT_POSITION_Y, BTN_TOUCH, SYN_REPORT` before
+and the same with `SYN_MT_REPORT` in front of `SYN_REPORT` after.
+
+**Why the marker is needed.** This libinput hands a device without
+ABS_MT_SLOT to mtdev. mtdev counts a contact when it reads the
+SYN_MT_REPORT that closes it (`process_typeA` in core.c); a frame
+without it has zero contacts, and libinput's slot state machine never
+sees a tracking id. Row 4 against row 5 is that measurement.
+
+**Fix.** d92f1f7a2 (the constant, and the unit test that had pinned
+the wrong bitmap string), b941eb6a2 (BTN_TOUCH alone), 2d762a6cb (the
+marker before every SYN_REPORT of the node).
+
+**After.** One swipe up on the lock screen unlocks it: the screen
+changes over 99.8 percent of its pixels to the home screen. A tap on
+the recents button opens the task list, with cards for the clock, the
+music app, the camera and the singing app, each with its label and its
+picture; a swipe returns to the home screen. Gate of 2d762a6cb:
+x86_64, riscv64 and aarch64 builds rc=0, x86_64 suite 2550/2550.
+
+**Leftovers.**
+1. Open: the home screen shows the wallpaper, the navigation bar and an
+   empty dock bar, and no application icon, while the task list shows
+   the applications running. The launcher's page content is the next
+   thing to look at.
+2. Open: BTN_LEFT together with bit 1 was not measured; by the shim's
+   rules the node would be tagged mouse and touchscreen at once.
+3. Not run: the performance tiers and the riscv64 and aarch64 boot
+   checks.
