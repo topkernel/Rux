@@ -3875,12 +3875,80 @@ tree's prebuilts on PATH. The riscv64 kernel build and suite need no
 cross gcc.
 
 **Leftovers.**
-1. OPEN — the same product the other way round. The lockup detectors'
-   `now_ns()` multiply the tick count by 1e9 in 64 bits and stop at
-   1844.674 s (next commit).
+1. CLOSED — the same product the other way round: the lockup detectors'
+   `now_ns()` multiplied the tick count by 1e9 in 64 bits and stopped at
+   1844.674 s (part 2 below).
 2. OPEN — during the cost runs the fixed guest hit the park check's
    `NSLPARK-DEAD-TIMER` panic in a 20 µs `nanosleep` loop, just after
    uptime 2055 s. The same panic is in two console logs of 2026-12-06
    taken with kernels that do not contain this change, during `snapd`
    and service start; the panic site is the scheduler's, not touched
    here (own entry below).
+
+## Tick-conversion overflow round, part 2 (2026-12-07): the lockup
+## detectors' clocks stood still after half an hour of uptime
+
+**The defect (safe code, arithmetic class).** The twin of the round
+above, ticks to nanoseconds. `debug::softlockup::now_ns`,
+`debug::hardlockup::now_ns` and `debug::hung_task::now_ns` turned the
+tick count into nanoseconds with a 64-bit
+`ticks.saturating_mul(1_000_000_000)`, which saturates once the tick
+count passes `u64::MAX / 1_000_000_000` — 18,446,744,073 ticks,
+1844.674 s at 10 MHz. From there every timestamp the three functions
+returned was 1,844,674,407,370.
+
+**Consequence.** From 1844.674 s after boot:
+
+- the soft lockup detector's "now minus the CPU's last tick" was 0 for
+  every CPU that had ticked since, so it could report no soft lockup;
+- the hard lockup detector's "now minus the last tick progress" was 0
+  and its NMI send throttle never expired again, so it neither sent
+  nor reported;
+- the hung task detector's "now minus the task's blocked-since" stopped
+  growing;
+- `softlockup::cpu_irq_frozen_ms`, which the scheduler reads on every
+  boot, answered 0 for a CPU whose timer interrupts had frozen after
+  that point, and a constant for one frozen before it.
+
+The three detectors are compiled in and off by default
+(`enable_debug_softlockup`, `enable_debug_hung_task`); the scheduler's
+reading is live on every boot.
+
+**Evidence.** Kernel fa83a9166 on the Ubuntu 24.04 image, 8 CPUs,
+uptime 4346 s, read through the monitor with no probe:
+`softlockup::TOUCH_TS[0..8]` and `IRQ_COUNT_SEEN_AT_NS[0..8]` all held
+1,844,674,407,370; `hardlockup::PROGRESS_TS[0..8]` held values from
+1,842,610,056,100 to 1,844,410,125,000, none later than the freeze.
+
+**The fix.** `timer::ticks_to_ns` forms the product in 128 bits and
+clamps to `u64::MAX` (584 years). The three `now_ns` call it. The swap
+write latency census (`mm/swap.rs`) had the same 64-bit product on an
+elapsed tick count and calls it too.
+
+**Pinned by.** `kernel/src/tests/time_units.rs`,
+`test_ticks_to_nanoseconds` (17 asserts): the last tick count a 64-bit
+product holds and the count past it; an hour, ten hours and a hundred
+years; a window from 1900 s to 2000 s of uptime; the clamp at the top
+of the domain.
+
+**After.** The final tree, same image and machine shape (8 CPUs, KVM),
+read through the monitor at three points of one boot — uptime 2085 s,
+2278 s and 2340 s:
+
+| array | readings (s)                                  |
+|-------|-----------------------------------------------|
+| `softlockup::TOUCH_TS[0..8]` | 2121.6–2121.8, 2278.2–2278.6, 2340.0–2340.2 |
+| `softlockup::IRQ_COUNT_SEEN_AT_NS[0..8]` | with `TOUCH_TS` |
+| `hardlockup::PROGRESS_TS[0..8]` | 2116.6–2118.4, 2273.4–2275.2, 2338.2–2340.0 |
+
+All past the old freeze point and moving. Rate: in a 61.58 s host
+window `TOUCH_TS` advanced 61.62 s (mean over the 8 CPUs, spread
+61.34–61.88). Agreement with the system clock: a `/proc/uptime` read
+bracketed by two monitor reads gave 2278.60 s against `TOUCH_TS`
+2278.58 s at the opening bracket. `PROGRESS_TS` is written in steps
+(a reading is 0.1–3.2 s behind `TOUCH_TS`); the writer of that step was
+not checked.
+
+Unit tests: x86_64 suite 2361/2361, three runs; riscv64 suite
+2539/2539 on the rerun (the first final-tree run stalled in the
+wake-timer-state test group — leftover 3 of the next section).

@@ -121,11 +121,10 @@ pub fn set_enabled(v: bool) {
     }
 }
 
-/// Wall-clock nanoseconds from the arch nominal clock domain (the same
-/// conversion as softlockup::now_ns).
+/// Nanoseconds since boot from the arch's nominal clock (the same
+/// `timer::ticks_to_ns` conversion as softlockup::now_ns).
 fn now_ns() -> u64 {
-    let time: u64 = crate::arch::cpu::read_time();
-    time.saturating_mul(1_000_000_000) / crate::config::TIMER_CLOCK_FREQ_HZ as u64
+    crate::timer::ticks_to_ns(crate::arch::cpu::read_time())
 }
 
 /// NMI send cadence + detection window: watchdog_thresh/2 (the

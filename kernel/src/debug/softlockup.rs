@@ -81,14 +81,13 @@ static REPORTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX
 /// Whether the softlockup detector is enabled
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Get nanosecond timestamp from the arch wall-clock counter.
+/// Nanoseconds since boot from the arch's nominal clock (100 ns per
+/// tick at 10 MHz). The conversion is `timer::ticks_to_ns`, whose
+/// product is formed in 128 bits: the 64-bit form stood still from
+/// 1844.674 s of uptime on, and every elapsed window read zero from
+/// there.
 fn now_ns() -> u64 {
-    let time: u64 = crate::arch::cpu::read_time();
-    // timebase ticks → ns: for the 10 MHz CLINT that is exactly 100 ns per
-    // tick. The old `time * (FREQ / 1_000_000)` computed ×10 instead of
-    // ×100 — every elapsed window read 10x too small, delaying a 10s
-    // lockup report to ~100s real time (review批次8 换算修复).
-    time.saturating_mul(1_000_000_000) / crate::config::TIMER_CLOCK_FREQ_HZ as u64
+    crate::timer::ticks_to_ns(crate::arch::cpu::read_time())
 }
 
 /// Initialize the softlockup detector.

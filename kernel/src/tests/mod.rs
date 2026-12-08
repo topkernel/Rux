@@ -891,9 +891,10 @@ pub fn run_all_tests() {
     test_group_start("syscall_time");
     syscall_time::test_syscall_time();
 
-    // The nanosecond → tick conversions (tests/time_units.rs): the
-    // 64-bit product used to saturate at 1844.674 s.
+    // The nanosecond ↔ tick conversions (tests/time_units.rs): the
+    // 64-bit products used to saturate at 1844.674 s.
     time_units::test_time_unit_conversions();
+    time_units::test_ticks_to_nanoseconds();
 
     test_group_start("timer-wheel");
     timer_wheel::test_timer_wheel();

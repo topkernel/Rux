@@ -1336,3 +1336,25 @@ pub fn ns_to_ticks_ceil(nanos: u64) -> u64 {
     let product = (nanos as u128) * (crate::config::TIMER_CLOCK_FREQ_HZ as u128);
     ((product + 999_999_999) / 1_000_000_000) as u64
 }
+
+/// Ticks of the nominal clock → nanoseconds, the twin of
+/// [`ns_to_ticks`]. The result is clamped to `u64::MAX` (584 years).
+///
+/// The product is formed in 128 bits. In 64-bit arithmetic
+/// `ticks.saturating_mul(1_000_000_000)` saturates at the same
+/// 1844.674 s, and a clock read that way stands still from there on.
+/// Until 2026-12-07 the lockup detectors kept their timestamps in the
+/// nanoseconds of that product: half an hour after boot every "now
+/// minus last tick" became a constant, so no soft lockup, hard lockup
+/// or hung task could be reported, and the scheduler's reading of how
+/// long a CPU's timer interrupts have been frozen could not grow past
+/// that point.
+pub fn ticks_to_ns(ticks: u64) -> u64 {
+    let nanos = (ticks as u128) * 1_000_000_000u128
+        / (crate::config::TIMER_CLOCK_FREQ_HZ as u128);
+    if nanos > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        nanos as u64
+    }
+}

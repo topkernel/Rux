@@ -639,21 +639,25 @@ Rules:
    faulting traced task was exited by its own trap path, so `run` under
    gdb ended with no stop to examine (450846156, ba30e996a).
 10. A nanosecond count is converted to timer ticks through
-    `timer::ns_to_ticks` (or `ns_to_ticks_ceil`), never by a
-    64-bit multiply. The nominal clock runs at `TIMER_CLOCK_FREQ_HZ`
+    `timer::ns_to_ticks` (or `ns_to_ticks_ceil`) and a tick count to
+    nanoseconds through `timer::ticks_to_ns`, never by a 64-bit
+    multiply. The nominal clock runs at `TIMER_CLOCK_FREQ_HZ`
     (10 MHz), so `nanos × TIMER_CLOCK_FREQ_HZ` saturates in 64-bit
     arithmetic once `nanos` passes `u64::MAX / TIMER_CLOCK_FREQ_HZ` —
     1844.674 s — and a saturating multiply turns that into a fixed
     deadline 1844.674 s after boot rather than an error. The same holds
-    for a tick count multiplied by 1e9. A kernel that has been up a few
+    for `ticks × 1_000_000_000`: a clock read that way stands still
+    from 1844.674 s of uptime on. A kernel that has been up a few
     minutes cannot reach the point, so neither can the suite: the
     conversion is a pure function and gets a unit test with a value past
-    the saturation point (`tests/time_units.rs`). Incident (2026-12-07):
-    `timer_settime` and `nanosleep` computed their deadlines that way, so
-    on a system up longer than half an hour every relative POSIX timer
-    fired the moment it was armed (`timeout 5 sleep 1` exited 124 after
-    one millisecond) and an absolute target beyond that point was pulled
-    back to it.
+    the saturation point (`tests/time_units.rs`). Incidents
+    (2026-12-07): `timer_settime` and `nanosleep` computed their
+    deadlines that way, so on a system up longer than half an hour every
+    relative POSIX timer fired the moment it was armed (`timeout 5
+    sleep 1` exited 124 after one millisecond) and an absolute target
+    beyond that point was pulled back to it; and the lockup detectors'
+    `now_ns()` multiplied ticks by 1e9 the same way, so every elapsed
+    window they measured read zero from there on.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?

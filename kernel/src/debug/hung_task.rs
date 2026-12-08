@@ -84,12 +84,10 @@ fn consume_warning() -> bool {
 /// Whether khungtaskd is running
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// Get nanosecond timestamp from RISC-V `rdtime`.
+/// Nanoseconds since boot from the arch's nominal clock (the same
+/// `timer::ticks_to_ns` conversion as softlockup::now_ns).
 fn now_ns() -> u64 {
-    let time: u64 = crate::arch::cpu::read_time();
-    // timebase ticks → ns (×100 for the 10 MHz CLINT; the old ×10
-    // multiplier read every window 10x too small — review批次8).
-    time.saturating_mul(1_000_000_000) / crate::config::TIMER_CLOCK_FREQ_HZ as u64
+    crate::timer::ticks_to_ns(crate::arch::cpu::read_time())
 }
 
 /// Initialize the hung task detector.
