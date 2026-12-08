@@ -94,7 +94,7 @@ Rules:
    carried the option for two days. In the virtio-input probe the
    compiler emitted `testb $1, is_pointer; lock add; je`; the jump
    depended on the count wrapping to zero, so it was never taken, the
-   keyboard was stored as the pointer and the touchscreen was dropped
+   keyboard was stored as the pointer and the tablet was dropped
    (5aa93fc26). `scripts/asm_flags_gate.py` reads every block that
    carries the option and fails on an instruction that writes EFLAGS or
    NZCV; it runs in `make verify` and in the smoke workflow, and its
@@ -511,6 +511,26 @@ Rules:
     `Dirty` 0 kB refused every extending write 98 s after boot, while
     an earlier boot with the same images could still write at 93 s.
     Suite test `ext4 write reservation`.
+17. A `poll` operation answers a readiness question and does nothing
+    else: it moves no event between queues and wakes no task. A caller
+    may hold a spinlock while it asks: in the reference `epoll_wait`
+    runs `vfs_poll` on each watched file under `ep->mtx`, and here it
+    runs under the epoll instance's `entries` lock with interrupts off.
+    A wake raised inside the poll reaches the epoll wake path of the
+    same instance, which takes that lock again on the CPU that holds
+    it. The work belongs to the path that makes the state ready (the
+    interrupt's bottom half, the reader, the writer); the poll asks
+    whether it did. The same rule for a producer: an event comes off
+    the device under the device lock and reaches the queue whose push
+    wakes waiters after that lock is dropped. Incident (2026-12-08):
+    the evdev poll operation drained the virtio queues and pushed what
+    it found, and the push woke the epoll instances watching the node.
+    multimodalinput spun in `epoll_wake_trampoline` with interrupts off
+    (hard lockup report), and the input tasklet, scheduled by the next
+    report, spun on the device lock that thread still held. Fixed by a
+    poll that only reads (`evdev_file_poll`) and by the collect/deliver
+    split the tasklet and the reader share (`collect_events`,
+    `deliver_events` in drivers/input/mod.rs).
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
@@ -561,6 +581,10 @@ Review for:
       scope of the pool it guards (per filesystem, per device), and
       does every path that turns the reservation into the real thing
       settle it (suite test `ext4 write reservation`)?
+- [ ] Any new or changed `poll` operation: does it only read state, or
+      does it move events or wake a waiter? `sys_epoll_wait` calls it
+      with the epoll `entries` lock held and interrupts off, so a wake
+      from inside it re-enters that lock on its holder.
 
 ## 4. Scheduler and task lifecycle
 

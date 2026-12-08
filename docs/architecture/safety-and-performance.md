@@ -4677,11 +4677,11 @@ addition instead of the comparison. In the virtio-input probe the code
 was `testb $1, is_pointer; mov $1, %eax; lock add %eax, %gs:0x18; je`:
 the jump was taken only when the count wrapped to zero. It was never
 taken, so the keyboard (not a pointer) was stored as the pointer, the
-keyboard count stayed zero, and the touchscreen, the second pointer
-device, found the slot taken and was dropped. Its rings were freed while
-the function stayed DRIVER_OK; the pages came back as file cache, and
-the device stopped at the first touch report (`Guest says index 63620
-is available`, device broken). No touch event reached the kernel on any
+keyboard count stayed zero, and the tablet, the pointer device, found
+the slot taken and was dropped. Its rings were freed while the function
+stayed DRIVER_OK; the pages came back as file cache, and the device
+stopped at the first pointer report (`Guest says index 63620 is
+available`, device broken). No pointer report reached the kernel on any
 x86_64 build of these two days.
 
 **Evidence, before** (QEMU 10.2.1, q35, KVM, the OH image):
@@ -4719,14 +4719,81 @@ read by multimodalinput on each of the three event nodes. Gate of
    preempt count update in the builds of these two days is not
    enumerated; the gate stops the class, the search does not run
    backwards.
-2. Open — a virtio-input function that is not stored (on this image the
-   virtio-touchscreen function, because the pointer slot is taken by the
-   tablet) is dropped with its rings freed while the function stays
-   DRIVER_OK. The function has to be reset before its memory is
-   released.
+2. Open: a virtio-input function that is not stored is dropped with its
+   rings freed while the function stays DRIVER_OK (before this fix, the
+   tablet on this image, and those freed rings are what the first
+   pointer report corrupted). The function has to be reset before its
+   memory is released. The touchscreen node of this image is not a
+   second virtio function: the evdev layer derives it from the tablet
+   (the commit message of 5aa93fc26 calls the dropped device "the
+   touchscreen"; the tablet is meant).
 3. Note: `scripts/unsafe_gate.py --check` fails on this tree without
    this change as well (rows that name removed files, and two hot-path
    print counts); not touched here.
 4. Not run — the performance tiers (the change alters code generation
    at every preempt count update) and the riscv64 and aarch64 boot
+   checks.
+
+## Evdev poll round (2026-12-08): the evdev poll operation delivered
+## events and took the epoll lock twice on one CPU (irqstack lane)
+
+**Defect.** drivers/input/evdev.rs, `evdev_file_poll`: before it
+answered the readiness question it drained the virtio queues and pushed
+what it found into the evdev queues. A push wakes every poll, select and
+epoll waiter of the node.
+
+**Why it lasted.** The push from a poll operation is harmless for every
+caller that polls with no lock held (select, poll, a plain `poll(2)`),
+and those are the callers the suite exercises. `sys_epoll_wait`
+polls its watched files while holding the epoll instance's `entries`
+lock with interrupts off. The wake of the node reaches
+`epoll_wake_trampoline` of every epoll instance watching it, and that
+function takes the same lock.
+
+**Evidence, before** (OH image, one boot, first touch report, hard
+lockup report of the lock detector): CPU 3, multimodalinput, in
+`epoll_wake_trampoline` <- `epoll_notify_file` <- `push_input_event` <-
+`poll_virtio_events` <- `evdev_file_poll` <- `epoll_file_poll` <-
+`sys_epoll_wait`; CPU 0 in `input_bh_run` <- `tasklet_action` <-
+`__do_softirq` <- `irq_exit`, spinning on the device lock CPU 3 still
+held. Before the flags round the touchscreen function was dropped at the
+probe and no touch report ever reached the queue, so the path had no
+visitor on x86_64.
+
+**Fix** (0cacb8355). `evdev_file_poll` reads two things: the node's
+queue and the used ring of the backing device (`queue_has_events`). The
+events come off the device in two places only, the interrupt's tasklet
+and read(2), both through `collect_events` (the two device locks, one
+after the other, nothing that can wake inside) and `deliver_events` (no
+device lock held). Three functions without callers that still pushed
+under the device lock (`poll_events`, `get_keyboard_event`,
+`get_pointer_event`) are removed.
+
+**Audit.** No function of the tree whose name contains `poll` calls a
+wake, a push or a notify from its body (the remaining matches are the
+wake trampoline itself, a dump helper and a debug helper).
+
+**After.** The same image with three swipes injected after the lock
+screen: no lockup report, and the injected events reach
+multimodalinput (hilog `ET:pointer` lines for the injected reports; the
+event stream of the touchscreen node read with a second reader). Gate
+of 0cacb8355: x86_64, riscv64 and aarch64 builds rc=0, x86_64 suite
+2550/2550 on the second run. The first run of the same tree failed 8
+tests in the ext4 reservation group after `jbd2: journal aborted
+(errno -5)`: 116 stall snapshots of the synchronous block poller
+(`VW-POLLSTALL`, a completion that took more than 2 million laps)
+preceded it, and the rerun on the same tree printed none.
+
+**Leftovers.**
+1. Open: `sys_epoll_wait` still polls its watched files under the
+   `entries` spinlock with interrupts off. The reference holds `ep->mtx`
+   (a sleeping lock) there. A poll operation that takes a sleeping lock
+   or that wakes still locks the holder; the rule (coding standards,
+   section 3, rule 17) stops the known shape, the caller has to move to
+   a sleeping lock to close the class.
+2. Open: the suite flake above. A slow completion is not an error; one
+   request of that run came back as EIO with nothing on the console
+   that says which path returned it. Not reproduced in the rerun; the
+   log is kept in the lane (`gate-evpoll1-fail-journal-abort.log`).
+3. Not run: the performance tiers and the riscv64 and aarch64 boot
    checks.
