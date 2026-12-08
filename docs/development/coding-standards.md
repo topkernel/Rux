@@ -807,6 +807,17 @@ Rules:
    deeper than its root mapped to EIO, unlink and rename failed in
    `/usr/bin` and `/var/lib/dpkg/info` on the desktop image, and the
    EIO read as a damaged image (ba260be27).
+7. A device of one machine belongs to that machine. A path written for
+   it does not run on another because it compiles there: the address it
+   reads may be ordinary memory, and a plausibility check that returns
+   quietly turns "this machine has no such device" into "nothing was
+   read and nothing was said". Each platform reads its own device, and
+   a boot-time read says what it took — a line with the value, a warning
+   when there is none. History (2026-12-07): x86_64 armed its wall
+   clock through the riscv64 goldfish RTC at 0x101000, ordinary memory
+   on a PC; the offset stayed 0, an Ubuntu 24.04 guest began at the
+   epoch, its service manager pinned the clock to the image's build
+   date, and the guest ran 56 days behind its host with no line anywhere.
 
 Review for:
 - [ ] Any errno wrapping that hides a lower-level distinct cause?
@@ -816,6 +827,8 @@ Review for:
 - [ ] Any new detector that heals instead of reporting?
 - [ ] Any structural walk added or changed: does a step's result carry
       its kind, so the walk cannot read an answer as a node?
+- [ ] Any `#[cfg]` that lets one platform's device path run on another:
+      does the device exist there, and does the read report what it took?
 
 ## 7. Performance discipline
 

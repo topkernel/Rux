@@ -4218,3 +4218,98 @@ regression boots were not run for this change.
 1. Note: with the watch on `/dev`, an open-for-write and a close of
    `/dev/access_token_id` show up about ten times a second from 2.8 s
    of uptime on; which process does it was not checked.
+
+## Wall-clock round (2026-12-08): x86_64 set its system clock from a
+## device it does not have
+
+**The defect (safe code, logic class: one platform reading another
+platform's device).** `drivers::rtc::rtc_init_wall_clock` armed the wall
+clock from the goldfish RTC of QEMU's riscv64 `virt` machine, at
+0x101000, on every platform. On x86_64 that address is ordinary memory:
+the boot path mapped the page as a device, read a value below the
+plausibility floor, and returned. The offset stayed 0 and the system
+clock began at the epoch. Nothing printed. The service manager of the
+Ubuntu 24.04 image then pinned the clock to the image's build date
+(`System time before build time, advancing clock.`), so the guest ran 56
+days behind its host: on 2026-12-08 it said 2026-10-12, and every check
+of a date — a certificate, a package file's validity — was judged
+against that. There was no `/dev/rtc0` either.
+
+**Why it lasted.** The check that rejects an implausible reading has no
+output, and the guest still showed a date: the service manager's
+fallback, which reads as a working clock. It was found from a test
+program's timestamps, not from any log.
+
+**The fix.** x86_64 reads the PC's own RTC, the MC146818 behind ports
+0x70/0x71, the way the reference does (`drivers/rtc/rtc-mc146818-lib.c`,
+`arch/x86/kernel/rtc.c`, `drivers/rtc/lib.c`):
+
+- `mc146818_avoid_uip`: the reading is taken between two looks at status
+  register A's update-in-progress bit, the seconds register is stored
+  before the first look and compared after the reading, and the chip is
+  looked at again once the reading was taken;
+- BCD unless status register B says binary; the century register the FADT
+  names (offset 108 of a revision-3 FADT — `find_fadt_century`, in the
+  ACPI scan that already finds the HPET table); a century above 19 adds
+  its hundreds to the two-digit year, a year of 69 or less is in the
+  next hundred;
+- `rtc_valid_tm`, then `rtc_tm_to_time64` by the reference's `mktime64`;
+- the boot line says what was taken; a warning says when nothing could.
+
+The goldfish path stays for riscv64 and is no longer compiled on x86_64.
+
+**After.** Same image, 8 CPUs, KVM, two machines of one mainline started
+side by side (ubx279 on b5024afc9, ubx280 on this tree):
+
+| machine | guest UTC | host UTC | "System time before build time" lines |
+|---|---|---|---|
+| b5024afc9 | 2026-10-12 08:00:52 | 2026-12-08 02:07 | 1 |
+| this tree | 2026-12-08 02:06:49 | 2026-12-08 02:07 | 0 |
+
+A second reading on the fixed machine: guest 02:04:52 against a host at
+02:04:53. The chip on this machine, read through the monitor: status A
+0x26, status B 0x02 (BCD, 24-hour), the century register 0x32 holding
+0x20, and the time equal to the host's.
+
+Unit tests: `tests/rtc_cmos.rs`, 58 asserts — the arithmetic of a reading
+(BCD, leap years, the length of a month, dates to seconds, the century
+and the two-digit year, which times are valid) and a reading from the
+chip of the machine against the system clock. That check allows one
+second on either side of the chip: the clock is armed with a whole
+second, taken at some point within that second. Its first form demanded
+that the clock never stand before the chip and failed on a later boot,
+by where in its second the boot read had fallen. x86_64 suite 2503/2503
+(2445 without this change). riscv64 build rc=0, minimal-system boot
+regression 6 of 6, 0 panics. aarch64 build rc=0. Compiler warnings:
+1026 sites before and after (cd5a1f34d and this tree, same features).
+
+Performance: no hot path is touched — the chip is read once at boot;
+`wall_secs()` and the tick-cached second are as before. A functional fix
+on the boot path, merged without the performance tiers (the standing
+rule for functional fixes).
+
+**Leftovers.**
+1. Open, found with the clock fixed — `systemd-timedated` now gets
+   activated (nothing called it while the date was wrong) and fails
+   every time: `Failed to set up mount namespacing: /dev/kmsg: No such
+   device or address` (226/NAMESPACE), twice in one boot and once more
+   by hand, while `open("/dev/kmsg")` in the guest succeeds. Same family
+   as the service manager's first start of `systemd-timesyncd`
+   (`/proc/sysrq-trigger`).
+2. Open — there is no `/dev/rtc0`: `hwclock`, and the service manager's
+   own handling of the hardware clock, have no device to go through.
+3. Open — `settimeofday` and `clock_settime` do not write the chip back
+   (the reference's `sync_hwclock`). On this machine the chip holds the
+   host's time at every boot, so nothing depends on it yet.
+4. Note — the chip keeps whole seconds: at boot the system clock is less
+   than a second behind the true time and then carries the monotonic
+   clock's fraction. A time sync is what refines it.
+5. Note — aarch64 still goes through the goldfish path at the riscv64
+   address, 0x101000; the aarch64 `virt` machine's goldfish RTC is at
+   0x09010000. Not checked: the platform's gate is its build and the
+   minimal system's boot.
+6. Note, not this round's — on both machines `systemd-hostnamed` fails
+   some of its later activations with exit status 1 and
+   `systemd-localed` once with a signal, and `systemd-timesyncd` is
+   killed by its watchdog three minutes after it starts. Present before
+   the clock was fixed as well.

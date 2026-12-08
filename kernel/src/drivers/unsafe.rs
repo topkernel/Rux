@@ -706,7 +706,10 @@ pub fn aarch64_timer_arm(deadline: u64) {
 /// # Safety (internal)
 /// The page at GOLDFISH_RTC_BASE is identity-mapped with device flags by
 /// `setup_device_mappings()`; this helper is only reachable after that.
+/// Not on x86_64: there 0x101000 is ordinary memory and the wall clock
+/// comes from the CMOS RTC (`drivers::rtc::cmos`).
 #[inline]
+#[cfg(not(feature = "x86_64"))]
 pub fn rtc_read_reg(offset: u64) -> u32 {
     let va = crate::drivers::rtc::GOLDFISH_RTC_VA.load(core::sync::atomic::Ordering::Relaxed);
     unsafe { core::ptr::read_volatile((va + offset) as *const u32) }

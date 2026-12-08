@@ -1113,6 +1113,37 @@ pub fn find_hpet_base() -> Option<usize> {
     }
 }
 
+/// The RTC's century register as the firmware names it in the FADT — for
+/// the CMOS RTC's time reader in drivers/rtc.rs, the field the reference
+/// reads as `acpi_gbl_FADT.century`. None when there is no FADT, when its
+/// revision is below `FADT2_REVISION_ID` (3), or when the field is 0:
+/// the reference's own conditions for not reading a century register.
+pub fn find_fadt_century() -> Option<u8> {
+    // The RSDP scan touches the e820-reserved firmware windows, which
+    // the linear map skips — map them first (idempotent).
+    map_acpi_windows();
+    // find_table maps the table over its whole length.
+    let tbl = find_rsdp().and_then(|rsdp| find_table(rsdp, b"FACP"))?;
+    // Byte reads over the mapped table window (INV-MMIO-1): the table
+    // header's revision (offset 10) and, in the revision-3 layout, the
+    // Century field (offset 108).
+    let byte = |off: usize| {
+        let va = crate::arch::mm::memory_layout::phys_to_virt(
+            crate::arch::mm::memory_layout::PhysAddr::new((tbl + off) as u64),
+        )
+        .as_usize();
+        crate::safety::mmio::MmioRegion::new(va, 1).read_u8(0)
+    };
+    let len = read_table_u32(tbl + 4) as usize;
+    const FADT2_REVISION_ID: u8 = 3;
+    const FADT_CENTURY_OFFSET: usize = 108;
+    if byte(10) < FADT2_REVISION_ID || len <= FADT_CENTURY_OFFSET {
+        return None;
+    }
+    let century = byte(FADT_CENTURY_OFFSET);
+    (century != 0).then_some(century)
+}
+
 /// Parse the MADT: fill `CPU_LAPIC_IDS` with enabled CPU ids, BSP first.
 fn parse_madt(madt_phys: usize) -> usize {
     let va = crate::arch::mm::memory_layout::phys_to_virt(

@@ -468,6 +468,9 @@ pub mod syscall_memory;
 pub mod syscall_time;
 #[cfg(feature = "unit-test")]
 pub mod time_units;
+// x86_64 only: the chip it reads exists on PCs alone.
+#[cfg(all(feature = "unit-test", feature = "x86_64"))]
+pub mod rtc_cmos;
 // x86_64 only, see the call site in run_all_tests.
 #[cfg(all(feature = "unit-test", feature = "x86_64"))]
 pub mod wake_timer_state;
@@ -903,6 +906,12 @@ pub fn run_all_tests() {
     // 64-bit products used to saturate at 1844.674 s.
     time_units::test_time_unit_conversions();
     time_units::test_ticks_to_nanoseconds();
+
+    // The boot-time wall clock source of x86_64, the CMOS RTC
+    // (tests/rtc_cmos.rs): what a reading means, and a reading from the
+    // chip of this machine against the system clock.
+    #[cfg(feature = "x86_64")]
+    rtc_cmos::test_rtc_cmos();
 
     // The park check's view of a sleeper's wake timer
     // (tests/wake_timer_state.rs): taken by a fire is not lost.

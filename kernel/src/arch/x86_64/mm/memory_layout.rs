@@ -426,9 +426,9 @@ pub fn virt_to_phys(virt: VirtAddr) -> PhysAddr {
 
 /// On x86_64 the firmware already places device windows in the kernel
 /// half (MMIO hole), so the alias used by shared driver code for MMIO
-/// dereferences is the identity passthrough. Shared constants
-/// (GOLDFISH_RTC_VA, legacy virtio-mmio probes) call this; keeping the
-/// same function name in both backends lets them compile unchanged.
+/// dereferences is the identity passthrough. Shared constants (the
+/// legacy virtio-mmio probes) call this; keeping the same function name
+/// in both backends lets them compile unchanged.
 #[inline]
 pub const fn mmio_alias(low: u64) -> u64 {
     low

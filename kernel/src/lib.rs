@@ -648,15 +648,13 @@ pub fn rust_main_tail() -> ! {
             );
         }
 
-        // Arm the wall clock from the goldfish RTC (QEMU virt's default
-        // RTC @ 0x101000): one boot-time read derives the REALTIME epoch
-        // offset used by clock_gettime/gettimeofday, the vDSO fast path
-        // and filesystem timestamps. Must precede vdso_init() (which
-        // snapshots the offset) and any file creation; if the device is
-        // unreadable the offset stays 0 and the system runs on monotonic
-        // boot time (the pre-RTC behaviour).
-        #[cfg(feature = "x86_64")]
-        drivers::rtc::rtc_init_alias();
+        // Arm the wall clock from the platform's RTC — the CMOS RTC on
+        // x86_64, the goldfish RTC of QEMU's virt machine elsewhere: one
+        // boot-time read derives the REALTIME epoch offset used by
+        // clock_gettime/gettimeofday, the vDSO fast path and filesystem
+        // timestamps. Must precede vdso_init() (which snapshots the
+        // offset) and any file creation; if the RTC is unreadable the
+        // offset stays 0 and the system runs on monotonic boot time.
         drivers::rtc::rtc_init_wall_clock();
 
         // Initialize IRQ framework
