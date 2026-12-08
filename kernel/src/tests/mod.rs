@@ -450,6 +450,10 @@ pub mod gather_append;
 #[cfg(feature = "unit-test")]
 pub mod stub_devices;
 
+// ===== an O_PATH descriptor of a device node without a driver =====
+#[cfg(feature = "unit-test")]
+pub mod opath_device;
+
 // ===== a datagram socket's peer close is not EOF =====
 #[cfg(feature = "unit-test")]
 pub mod unix_dgram_peer_close;
@@ -1034,6 +1038,10 @@ pub fn run_all_tests() {
     // stub devices (tests/stub_devices.rs): /dev/bbox and the other
     // node-only stubs report no poll readiness.
     stub_devices::test_stub_devices();
+
+    // an O_PATH descriptor of a device node without a driver
+    // (tests/opath_device.rs): the open succeeds, an ordinary one is ENXIO.
+    opath_device::test_opath_device();
 
     // a datagram socket's peer close (tests/unix_dgram_peer_close.rs):
     // no EOF on the surviving end, ECONNREFUSED for a send to the peer

@@ -674,7 +674,9 @@ on EINTR; tracefs/debugfs alias mounts split one inode set and live
 child reads intermittently returned empty/ENOENT; setpgid EPERM on a
 session leader (K4, semantics to match the reference exactly); a
 nanosecond count multiplied by the tick rate saturated in 64 bits and
-every POSIX timer fired at once after half an hour of uptime.
+every POSIX timer fired at once after half an hour of uptime; an `O_PATH`
+open of a device node without a driver answered ENXIO, and every service
+with `ProtectKernelLogs=yes` died in its mount namespace.
 
 Rules:
 1. Implement against the reference implementation, function by
@@ -821,6 +823,22 @@ Rules:
     stayed open. The arm's own code had the two axes mapped; the range
     in front of it had never been widened. Suite test `evdev absinfo
     request`.
+15. An `O_PATH` descriptor names a path and opens nothing: no step of
+    the open path consults the inode's driver, its filesystem's open
+    callback or a lease for it. The reference returns from
+    `do_dentry_open` for `O_PATH` first (fs/open.c). This tree keeps its
+    `O_PATH` return after the permission check, so a check placed above
+    that return carries the guard `flags & O_PATH == 0` itself.
+    Incident (2026-12-08, fs/vfs.rs): the check "a device node without a
+    driver answers ENXIO" sat above it unguarded, and an `O_PATH` open of
+    such a node failed too. The service manager binds its inaccessible
+    node (a character device 0:0) over a path and opens that path
+    `O_PATH` again to make the bind read-only, so every service with
+    `ProtectKernelLogs=yes` died with 226/NAMESPACE on `/dev/kmsg`
+    (systemd-timedated, fwupd on Ubuntu 24.04). A probe that bound
+    `/dev/kmsg` onto a regular file of its own reproduced nothing: a
+    failure inside a program's setup is reproduced with the program's
+    own sequence, read from its source.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -855,6 +873,9 @@ Review for:
       does its decode accept the whole index range of the reference
       (suite test `evdev absinfo request` for EVIOCGABS), and does
       every bit a device declares answer its request?
+- [ ] Any check added to the open path above the `O_PATH` return: does it
+      carry `flags & O_PATH == 0`, and does `tests/opath_device.rs` (or a
+      case added to it) cover the kind of inode it rejects?
 
 ## 6. Error handling and panic discipline
 

@@ -5619,10 +5619,24 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
             );
         }
 
-        // Device nodes with no bound driver: Linux fails the open with
+        // Device nodes with no bound driver: an ordinary open fails with
         // ENXIO (no such device or address) — not a silent ops-less File
         // whose read/write would return EBADF.
-        if inode.mode.is_char_device() || inode.mode.is_block_device() {
+        //
+        // Not under O_PATH. The descriptor names the path and opens
+        // nothing: do_dentry_open (fs/open.c) returns for O_PATH before
+        // the file operations are taken and before ->open() runs, and
+        // ->open() is where chrdev_open answers ENXIO for a device number
+        // without a driver. systemd binds its inaccessible node (a
+        // character device 0:0) over a path and then opens that path
+        // O_PATH again to make the bind read-only; refused here, every
+        // service with ProtectKernelLogs=yes died with 226/NAMESPACE
+        // ("Failed to set up mount namespacing: /dev/kmsg: No such device
+        // or address" — systemd-timedated, systemd-resolved, fwupd on
+        // Ubuntu 24.04).
+        if flags & FileFlags::O_PATH == 0
+            && (inode.mode.is_char_device() || inode.mode.is_block_device())
+        {
             // INV-VFSOPS-1 dispatcher (None layers identical: no ops).
             let has_ops = match inode.ops {
                 Some(o) => o.call_get_file_ops(&*inode).is_some(),

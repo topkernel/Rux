@@ -4289,7 +4289,8 @@ on the boot path, merged without the performance tiers (the standing
 rule for functional fixes).
 
 **Leftovers.**
-1. Open, found with the clock fixed — `systemd-timedated` now gets
+1. Closed by the sandbox round below (an `O_PATH` open of a device node
+   without a driver). Found with the clock fixed — `systemd-timedated` now gets
    activated (nothing called it while the date was wrong) and fails
    every time: `Failed to set up mount namespacing: /dev/kmsg: No such
    device or address` (226/NAMESPACE), twice in one boot and once more
@@ -4301,9 +4302,11 @@ rule for functional fixes).
 3. Open — `settimeofday` and `clock_settime` do not write the chip back
    (the reference's `sync_hwclock`). On this machine the chip holds the
    host's time at every boot, so nothing depends on it yet.
-4. Note — the chip keeps whole seconds: at boot the system clock is less
-   than a second behind the true time and then carries the monotonic
-   clock's fraction. A time sync is what refines it.
+4. Note — the chip keeps whole seconds, and the offset is kept in whole
+   seconds: from boot on the system clock stands up to one second before
+   or after the true time, by where in its second the reading was taken
+   (the unit test's check allows one second on either side). A time sync
+   is what refines it.
 5. Note — aarch64 still goes through the goldfish path at the riscv64
    address, 0x101000; the aarch64 `virt` machine's goldfish RTC is at
    0x09010000. Not checked: the platform's gate is its build and the
@@ -4585,3 +4588,74 @@ aarch64 regression boots were not run for this change.
    budget of five million laps, while the sleeping path is bounded by
    the ten-second deadline only; the function's own comment says a
    lap budget turns slow, healthy I/O into EIO.
+
+## Sandbox round (2026-12-08): an O_PATH open of a device node without a
+## driver answered ENXIO
+
+**Defect.** fs/vfs.rs, the open path: the check "a device node without a
+bound driver fails the open with ENXIO" ran for `O_PATH` opens as well.
+The reference (`do_dentry_open`, fs/open.c) returns for `O_PATH` before
+the file operations are taken and before `->open()` runs, and `->open()`
+(`chrdev_open`) is where a device number without a driver answers ENXIO.
+
+**Why it lasted.** An ordinary open of such a node does answer ENXIO, so
+the check is right for every open a probe writes by hand. The program
+that failed uses another sequence. The service manager of Ubuntu 24.04
+(`ProtectKernelLogs=yes`) binds its inaccessible node — a character
+device 0:0 with no driver, `/run/systemd/inaccessible/chr` — over
+`/dev/kmsg` with `mount_nofollow` (the target opened `O_PATH`, the mount
+made on `/proc/self/fd/N`), then opens `/dev/kmsg` `O_PATH` again in
+`bind_remount_one_with_mountinfo` to make the bind read-only. By then
+the path is the node without a driver, and the second open failed. Every
+service with `ProtectKernelLogs=yes` died with 226/NAMESPACE: "Failed to
+set up mount namespacing: /dev/kmsg: No such device or address".
+
+**Fix.** The check carries `flags & O_PATH == 0`.
+
+Before and after, two machines started side by side (8 CPUs, KVM), one on
+7d398143a and one on 7d398143a with this change, the same services started
+by hand on each:
+
+| service | 7d398143a | with this change |
+|---|---|---|
+| systemd-timedated | failed (226/NAMESPACE, `/dev/kmsg`) | active |
+| fwupd | failed (226/NAMESPACE, `/dev/kmsg`) | past the namespace; exits 1 on its own |
+| systemd-hostnamed | active | active |
+| systemd-localed | active | active |
+
+Units in state `failed` three minutes after boot: 11 before, 9 after
+(fwupd and fwupd-refresh left the list). A guest probe, step by step as
+the manager does it: the `O_PATH` open of `/run/systemd/inaccessible/chr`
+ENXIO before, a descriptor after; the third step of the `/dev/kmsg`
+sequence ENXIO before, success after; the ordinary open of the same node
+ENXIO before and after.
+
+Unit tests: `tests/opath_device.rs`, 15 asserts — a node without a
+driver made on a tmpfs: three ordinary opens are ENXIO; two `O_PATH`
+opens give a descriptor that names the node, carries no file operations
+and reads EBADF; `/dev/null` the same; the node is removed again. With
+the fix x86_64 suite 2550/2550 (2535 without this change); with the fix
+taken out of the same tree the two `O_PATH` opens fail (2 of 2518, measured
+before the rebase). riscv64 build rc=0, minimal-system boot regression
+6 of 6, 0 panics. aarch64 build rc=0. Compiler warnings: 1027 sites
+before and after (37bcfaa9e and this tree, same features, the same
+messages).
+
+Performance: one flag test on the open path, evaluated for device nodes
+only. A functional fix, merged without the performance tiers.
+
+**Leftovers.**
+1. Open — `systemd-hostnamed` fails a later activation with `Failed to
+   set up mount namespacing: /sys/fs/cgroup: No such file or directory`;
+   `systemd-resolved` exits with "Failed to start manager: Inappropriate
+   ioctl for device"; `upower` fails with "Failed to set up user
+   namespacing: No such file or directory" (217/USER). Each is its own
+   defect.
+2. Open — a device node on ext4 does not reach its driver:
+   `ext4_get_file_ops` answers for regular files and directories only,
+   where tmpfs and devfs look the driver up by device number. Measured
+   in the guest: a 1:11 node made on a tmpfs opens, the same node made on
+   the root filesystem answers ENXIO.
+3. Note — a bind onto `/proc/kmsg` made through `/proc/self/fd/N`
+   answers ENOENT; the manager tolerates it for that entry
+   (`ignore_enoent`).
