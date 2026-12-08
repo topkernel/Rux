@@ -5038,7 +5038,17 @@ fn read_inotify_path(ptr: *const u8, buf: &mut [u8]) -> Result<alloc::string::St
     if ptr.is_null() {
         return Err(-(errno::EFAULT as i64));
     }
-    if !access_ok(ptr as usize, 4096) {
+    // Only the POINTER must be in user space here: strncpy_from_user
+    // limits itself to the distance to the end of user space and stops
+    // at the string's NUL. The old check demanded the whole 4096-byte
+    // probe span below that end, so every path that sat closer than
+    // 4 KiB to it failed with EFAULT. That is where a program's
+    // argument strings live (the stack ends at the top of user
+    // memory): `inotifyd - /dev/input:c` on the OH image answered
+    // "Bad address", and so did a watch on /dev/input added with a
+    // path from argv. The path reader of openat/stat had the same
+    // check and lost it for the same reason (syscall/file.rs).
+    if !access_ok(ptr as usize, 1) {
         return Err(-(errno::EFAULT as i64));
     }
     let bytes = match strncpy_from_user(ptr, 4096, buf) {
