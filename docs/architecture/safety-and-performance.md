@@ -5106,3 +5106,93 @@ riscv64 and aarch64 builds rc=0, x86_64 suite 2615/2615.
    boots with icons, one was as fast and had the swipe 13 s after the
    lock screen, one had the lock screen 43 s after the window and the
    swipe 6 s later, and two did not log the time of the window.
+
+## Udev round (2026-12-09): the device manager's workers never received their events
+
+**Defect.** Two, both in sockets. net/netlink.rs: a socket created while
+another socket of the same protocol already held its task's pid was
+left out of the port id table and kept that pid as its port id, so a
+unicast to the id reached the first socket of the task.
+syscall/network.rs, syscall/io.rs and net/unix.rs: on an AF_UNIX socket
+a receive of zero bytes answered 0 without looking at the queue, FIONREAD
+answered 0 for every socket, and an accepted connection did not carry
+its listener's SO_PASSCRED.
+
+**Why it lasted.** Each of these requests has a wrong answer that a
+single-socket probe accepts: 0 for "how long is the next message", 0
+for "how many bytes are queued", success for a unicast to a port id.
+The program that failed uses several sockets of one process and sends
+from one to another.
+
+**How it was found.** The greeter session ended 197 s after every boot
+(leftover 1 of the memfd round). The X server logged its input devices
+going away at 180.75 s, the device manager's event timeout; the
+manager's log had "Worker [383] processing SEQNUM=26 killed" for eight
+workers at 181.0 s. Those workers waited on their monitor sockets for
+an event the manager had sent them. The manager sends it as a netlink
+unicast to the port id getsockname reports for each worker's monitor. A
+probe (one process, three sockets bound with nl_pid 0) showed all three
+reporting 0x755, and a unicast to the second arriving at the first. On
+the way there: `udevadm control --log-priority=debug` had no effect,
+because the manager dropped every control message whose size probe
+answered 0 and that carried no credentials.
+
+**Fix.** The reference's shape. netlink_autobind (af_netlink.c): the
+calling process's pid, or the first free negative id searched downward
+from -4096; at a bind with nl_pid 0 and at the first send. Every queued
+message carries its origin (NETLINK_CB: the sender's port id, the
+destination group, the sender's credentials) and a receive reports it.
+The rule of __unix_dgram_recvmsg for an empty buffer, unix_inq_len for
+FIONREAD, unix_sock_inherit_flags and the stamp at send time for the
+credentials (e9b7b1224, 76a193f8e, daf325a3f, db80dc310, 05a788aad).
+
+Before and after, one image, one machine each (8 CPUs, KVM; 042e179ab
+for the first two rows and the control channel, this tree):
+
+| check | before | after |
+|---|---|---|
+| three sockets of one task bound with nl_pid 0 | 0x755, 0x755, 0x755 | 0x60d, -4097, -4098 |
+| a unicast to the second is received by | the first | the second, with the sender's port id and credentials |
+| `udevadm control --log-priority=debug`, then one trigger | no debug line | 52 debug lines |
+| `udevadm settle --timeout=8` after boot | times out | rc 0 in 0 s |
+| workers the manager killed at the 180 s event timeout | 8 | 0 |
+| events "blocked by" an event of the same device, 181–183 s | 10 | 0 |
+
+Unit tests: `tests/unix_msg_size.rs` through the recvfrom entry point
+on datagram, seqpacket and stream sockets (the probe on an empty queue,
+on one record, on two records, a zero-length record, what the probe
+consumes, FIONREAD on each kind, a listening socket, and an accepted
+connection with a message sent before the accept), and
+`tests/netlink_portid.rs` through the create, bind, unicast and
+multicast entry points (three sockets of one task, an unbound socket's
+first send, a closed socket's id, a named bind and EADDRINUSE, and the
+origin of a unicast and of a multicast). x86_64 suite 2705/2705 (2613
+without these).
+
+**Leftovers.**
+1. Open: the greeter session still ends after boot, by the next defect.
+   Every service with `PrivateUsers=yes` fails to start with 217/USER
+   (upower, colord): the service manager sets the user namespace up
+   through `/proc/<pid>/setgroups`, `gid_map` and `uid_map`, and procfs
+   has no such files. gsd-power cannot get the power daemon (the D-Bus
+   call times out after 25 s), dereferences the missing client and dies
+   with signal 11, twice; the session manager declares the failure and
+   logs the session out 91 s later. Reproduced twice, once with no probe
+   running.
+2. Open, in the same boot: avahi-daemon and gst-plugin-scan die with
+   signal 11 (avahi at one address on every start, faulting on
+   0x7ffffffff000); systemd-resolved does not listen on its UDP socket
+   (ENOTTY from an ioctl); dev-mqueue.mount fails ("Mount process
+   finished, but there is no mount"); systemd-timesyncd misses its
+   watchdog once at 3 min; apport fails; each display-manager start
+   leaves six sessions in state closing (its Wayland attempts).
+3. Note: SCM_CREDENTIALS reports the sending thread's id where the
+   reference reports the process's.
+4. Note: a connected netlink socket that sends without an address does
+   not use the peer connect() recorded; the port id table is not per
+   network namespace; the negative search starts at -4096 every time
+   where the reference picks a random start.
+5. The memfd round's leftover 1 is closed by this round. Its leftover 2
+   (a gdb attach to one of those workers does not return) can no longer
+   be tried the same way, since no worker stays; the attach itself is
+   not shown to be fixed.

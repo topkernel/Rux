@@ -919,7 +919,29 @@ Rules:
     write, fallocate, mmap, F_ADD_SEALS), with its errno: EPERM is
     `Errno::OperationNotPermitted`; `Errno::PermissionDenied` is EACCES.
     Suite test `memfd: an unlinked file of the internal tmpfs instance`.
-16. An input node's event stream follows the protocol its capability
+18. A receive of zero bytes is a receive. The reference's datagram
+    receive has no total-length special case: it waits for a record (or
+    answers EAGAIN), consumes the record unless `MSG_PEEK` is set, and
+    answers the record's whole length under `MSG_TRUNC`
+    (`__unix_dgram_recvmsg` in af_unix.c: `err = (flags & MSG_TRUNC) ?
+    skb->len - skip : size`). FIONREAD answers by the socket kind
+    (`unix_inq_len`: the first record of a datagram socket, the bytes
+    queued on a stream or seqpacket socket, EINVAL on a listening one).
+    An accepted connection carries its listener's `SO_PASSCRED`
+    (`unix_sock_inherit_flags`), and a message's credentials are those of
+    its sender at send time, also for a message that was queued before
+    the accept. systemd sizes its buffers with exactly these requests
+    (`next_datagram_size_fd`: `recv(fd, NULL, 0, MSG_PEEK|MSG_TRUNC)`,
+    then FIONREAD when that answers 0) and reads 0 as "the peer is gone".
+    History (2026-12-09, syscall/network.rs, syscall/io.rs, net/unix.rs):
+    all three answers were missing on AF_UNIX. The size probe answered 0
+    without looking at the queue, FIONREAD answered 0 for every unix
+    socket, and the first message of a connection had no credentials when
+    only the listener had `SO_PASSCRED`. systemd-udevd dropped every
+    udevadm control message for it: log level, reload and ping had no
+    effect. Suite test `unix: the size of the next message, and the
+    credentials of an accepted connection`.
+19. An input node's event stream follows the protocol its capability
     bits declare, and it declares what it sends. A node with
     ABS_MT_POSITION_X/Y and no ABS_MT_SLOT speaks protocol A of the
     multi-touch protocol: the events of one contact, SYN_MT_REPORT, and
@@ -958,6 +980,25 @@ Rules:
     unlocked, and clicks stopped reaching the launcher. The button of a
     pointer that reported no position is not a contact. Suite test
     `evdev touchscreen frames`.
+20. A socket that a protocol addresses by a number answers to a number
+    of its own. The reference's netlink port id table holds one entry
+    per live socket: a socket bound with nl_pid 0 is given the calling
+    process's pid, or, when another socket holds that, the first free
+    negative value (`netlink_autobind` in af_netlink.c) — at bind, and
+    at the first send of a socket nobody has bound. A message carries
+    its origin with it — the sender's port id, the destination group,
+    the sender's credentials (`NETLINK_CB`) — and a receive reports
+    exactly that, whatever socket receives it. History (2026-12-09,
+    net/netlink.rs): a socket whose creating pid was taken stayed out of
+    the table and kept the pid as its port id, and every message of an
+    event socket reported the kernel in group 1. systemd-udevd creates
+    and binds one monitor socket per worker in the daemon process and
+    hands an idle worker its device by a unicast to the port id
+    getsockname reports: every hand-off reached the first worker, the
+    daemon killed the worker it had chosen at the event timeout, and the
+    greeter session ended. A registration that is skipped when taken
+    leaves the second socket with the first one's address. Suite test
+    `netlink: every socket answers to a port id of its own`.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -1015,6 +1056,25 @@ Review for:
       page for every mapping, and does a guest probe map the file twice
       and pass bytes from one mapping to the other (suite test `memfd: an
       unlinked file of the internal tmpfs instance`)?
+- [ ] Any receive or byte-count entry that has a "nothing to copy"
+      shortcut (a zero-length buffer, an empty iovec, FIONREAD): does it
+      answer what the reference answers for the queue — wait or EAGAIN on
+      empty, consume the record without MSG_PEEK, the record's whole
+      length under MSG_TRUNC — and does a suite test put a record behind
+      it (suite test `unix: the size of the next message`)?
+- [ ] Any connection a listener accepts: do the socket options the
+      reference's accepted connection inherits (`SO_PASSCRED`,
+      `SO_PASSPIDFD`, `SO_PASSSEC`) reach it, and does a suite test send
+      the first message before the accept?
+- [ ] Any table that maps an address (a port id, a port, a key) to an
+      object: when the first choice is taken, does the object get an
+      address of its own, or does it keep another object's, and does a
+      suite test create two objects of one task and address the second
+      (suite test `netlink: every socket answers to a port id of its own`)?
+- [ ] Any message a socket queues: is what the receiver is told of its
+      origin (address, credentials) stored with the message, or chosen
+      from the receiving socket's type, and does a suite test check a
+      task's message and not only the kernel's?
 - [ ] Every errno the change answers: does a test compare it with the
       ABI's number rather than with the enum variant's name
       (`Errno::PermissionDenied` is EACCES, 13)?
