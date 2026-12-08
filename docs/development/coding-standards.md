@@ -473,6 +473,26 @@ Rules:
     hole. Files written at 2 s of uptime read back as zeros 100 s later;
     in the suite, 1000 written bytes came back as 1000 zeros (the
     inode cache section of lock-ordering.md, INV-ICACHE-IDENTITY).
+16. A count that guards a resource pool has the scope of that pool, and
+    every path that makes the reserved resource real settles the
+    reservation. The delayed-allocation reservations of ext4 are counted
+    per filesystem: the write-time ENOSPC gate compares them with the
+    free space of the same filesystem, as the reference compares
+    s_dirtyclusters_counter with s_freeclusters_counter of one
+    superblock (`ext4_claim_free_clusters`). A write settles the
+    reservations of the range it made real whichever arm allocated the
+    blocks (`ext4_da_update_reserve_space` after the allocation, for
+    the reserved and the direct case alike). History (2026-12-08,
+    fs/ext4/file.rs): the total was one global counter checked against
+    every filesystem's free space, and the write core released only on
+    the whole-range allocation arm. When the on-disk size already
+    covered the write (the inode had reached the disk before its data:
+    a chmod, a link count change, a rename) the per-block body
+    materialized the blocks and the reservation stood. The count only
+    grew: on the OH image a 64 MB scratch disk with 57 MB free and
+    `Dirty` 0 kB refused every extending write 98 s after boot, while
+    an earlier boot with the same images could still write at 93 s.
+    Suite test `ext4 write reservation`.
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
@@ -519,6 +539,10 @@ Review for:
 - [ ] Any lock that an interrupt handler (or something it calls) takes
       while one of its sites acquires it without `lock_irqsave()`? Name
       the hardirq users of every new shared structure.
+- [ ] Any count of reserved or pending resources: does it have the
+      scope of the pool it guards (per filesystem, per device), and
+      does every path that turns the reservation into the real thing
+      settle it (suite test `ext4 write reservation`)?
 
 ## 4. Scheduler and task lifecycle
 

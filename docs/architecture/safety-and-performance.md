@@ -4453,3 +4453,64 @@ change.
    mouse and as a touchscreen (its rules test BTN_MOUSE before the
    touchscreen test), so the reason lies further along libinput's
    device setup; it is being traced with the syscall trace events.
+
+## ext4 reservation round (2026-12-08): the write-time ENOSPC gate
+## counted every filesystem's reservations, and writeback forgot to
+## release them (irqstack lane)
+
+**The defect (safe code, resource accounting).** A buffered write on
+ext4 reserves the blocks its writeback will allocate, so that a full
+filesystem answers ENOSPC at write(2) (`da_reserve_blocks`). Two
+errors in that accounting:
+1. The total of reserved blocks was one global counter, and the gate
+   compared it with the free space of whichever filesystem the write
+   went to. The reference compares `s_dirtyclusters_counter` with
+   `s_freeclusters_counter` of the same superblock
+   (`ext4_claim_free_clusters`).
+2. The write core released reservations only on the arm that allocates
+   the whole range (`needed_blocks > current_blocks`). When the on-disk
+   size already covered the write, because the inode had been written
+   before its data (a chmod, a link count change, a rename), the
+   per-block body materialized each block on its own and the
+   reservation stood. The count only grew.
+
+**Evidence, before.** OH image, uptime 98 s: `grep ... > /mnt/dbg/t2`
+fails with "No space left on device" on a 64 MB ext4 scratch disk;
+`df` answers 57724 KB free; `echo hello > /mnt/dbg/x1` creates a
+0-byte file and answers the same error; `/proc/meminfo` says `Dirty: 0
+kB`, so no write owed any block. Overwrite in place and `mkdir`
+succeeded (they allocate nothing through the gate). An earlier boot
+with the same images could still write at 93 s: the difference is how
+much had been written before. In the suite on the tree with the
+per-filesystem count and the test added, before the release fix:
+`a writeback after a metadata change leaves no reservation - 0 blocks
+reserved before, 3 after`, and the stale three failed the next three
+checks (run/suite-reserv-red.log).
+
+**The fix.** `Ext4FileSystem::da_reserved` holds the count of its own
+filesystem; every reservation and release moves that one
+(`fs/ext4/mod.rs`, `fs/ext4/file.rs`). The write core settles the
+reservations of the range it made real at its successful end
+(`da_release_range`), whichever arm allocated the blocks, as the
+reference's `ext4_da_update_reserve_space` runs after the allocation
+for the reserved and the direct case alike.
+
+**Pinned by.** Suite `ext4 write reservation`
+(kernel/src/tests/ext4_reservation.rs), 13 checks on the mounted root:
+a buffered write reserves the blocks of its range (4 for three pages
+and 100 bytes); fsync, the system-wide writeback, a writeback after
+`fchmod`, a truncate and an unlink leave nothing reserved; the files
+read back; a second filesystem object holding 32 reserved blocks does
+not stop a one-block reserve here with 16 free blocks estimated. The
+cross-filesystem check has no negative run: the tree before the change
+had no per-filesystem count to read. Rule 16 and a checklist item in
+coding-standards.md section 3.
+
+**Not changed.** A deleted file's reservations end when the next ext4
+entry point frees the inode (the free cannot run in the inode's drop
+context), so a count read between an unlink and the next entry point
+still includes that file. The reference frees at the last `iput`.
+
+**After.** Suite 2524/2524 on x86_64. Performance gate and the riscv64
+and aarch64 regression boots were not run for this change; the OH
+image check is the next boot.
