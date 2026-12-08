@@ -4402,3 +4402,54 @@ were not run for this change.
    keeps them under `/sys/devices/virtual/<class>/<name>` or a bus
    path and links them from `/sys/class`. Their DEVPATHs are
    `/class/...` spellings.
+
+## Input device property round (2026-12-08): the touchscreen
+## reported no property (irqstack lane)
+
+**The defect (safe code, ABI class).** An input device carries a
+property bitmap. The reference's `input_dev_uevent` prints it as
+`PROP=` unconditionally, `EVIOCGPROP` returns it and the `properties`
+attribute shows it. The evdev devices of this kernel had no property
+bitmap at all: the uevent line said `PROP=0` and `EVIOCGPROP` answered
+zero for every device. The virtio-input driver of the reference sets
+INPUT_PROP_DIRECT for a touchscreen. The input_id rules of udev, and
+the copy of them in the libudev shim of the OH image, tag a device as
+a touchscreen only when that bit is set (`CheckPointers` in
+udev_device.cpp: `isDirect = prop.CheckBit(INPUT_PROP_DIRECT)`).
+
+**Evidence, before.** Guest console, OH image, kernel without the
+change (earlier boot the same day): the touchscreen's uevent file says
+`PROP=0` and `EVIOCGPROP` answers zero. The rest of the file is the
+same with and without the change: `NAME="VirtIO Touchscreen"`, `EV=b`,
+`KEY=400 10000 0 0 0 0` (BTN_TOUCH and BTN_LEFT),
+`ABS=60000000000003` (ABS_X, ABS_Y, ABS_MT_POSITION_X,
+ABS_MT_POSITION_Y).
+
+**The fix.** `EvdevDevice` carries `prop_bits`; the touchscreen sets
+INPUT_PROP_DIRECT at init. `EVIOCGPROP`, the `PROP=` line of the
+registration and the new `properties` attribute read the same bits
+(`drivers/input/evdev.rs`, `fs/sysfs.rs`).
+
+**Pinned by.** Suite `evdev property bitmap`
+(kernel/src/tests/evdev_props.rs), three checks: the registered bitmaps
+are `0` (keyboard), `0` (pointer), `1` (touchscreen); the three uevent
+files carry `PROP=0`, `PROP=0`, `PROP=1`; the attribute reads `0` and
+`1`. The negative check was not run: before the change the
+registration had no property to read, so the test does not compile on
+that tree. Rule 13 and a checklist item in coding-standards.md section
+5.
+
+**After.** Same image, kernel with the change:
+`/sys/devices/virtual/input/input2/uevent` says `PROP=1` and
+`properties` reads `1`. Suite 2511/2511 on x86_64. Performance gate
+and the riscv64 and aarch64 regression boots were not run for this
+change.
+
+**Leftovers.**
+1. The input service still closes the touchscreen node right after
+   the open (`open_restricted id:2, fd:21` then `close_restricted
+   fd:21`; the service, pid 617, holds 31 fds, fd 20 on event0 and fd
+   6 on event1). With the bit set the shim tags the device both as a
+   mouse and as a touchscreen (its rules test BTN_MOUSE before the
+   touchscreen test), so the reason lies further along libinput's
+   device setup; it is being traced with the syscall trace events.

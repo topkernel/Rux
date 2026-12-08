@@ -766,6 +766,20 @@ Rules:
     the console. The suite test `sysfs links` follows every link of the
     sysfs tree that way; a link outside sysfs needs the same check for
     its own tree.
+13. An input device's property bitmap is one value shown three ways:
+    `EVIOCGPROP`, the `PROP=` line of the device's uevent and the
+    `properties` attribute all read the device's own bits. A
+    direct-input device (a touchscreen) carries INPUT_PROP_DIRECT; a
+    pointer carries none. Consumers classify by it: the input_id rules
+    of udev, and the copy of them in the libudev shim of the OH image,
+    tag a device as a touchscreen only when the bit is set, and
+    libinput picks the interface from those tags. History
+    (2026-12-08, drivers/input/evdev.rs): the touchscreen had no
+    property at all (`PROP=0`, `EVIOCGPROP` zero), so the shim tagged
+    it as a mouse; a device with no tag at all is "not tagged as
+    supported input device" for libinput and its node is closed again
+    right after the open. The suite test `evdev property bitmap` pins
+    the three views for the three devices.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -792,6 +806,10 @@ Review for:
 - [ ] Any new symlink: does its target stay inside the filesystem when
       `..` is popped from the link's directory (suite test `sysfs links`
       walks the sysfs tree)? A stat(2) through the link proves nothing.
+- [ ] Any new input device: does it carry the properties the
+      reference's driver sets for that device class (suite test
+      `evdev property bitmap`), and do the ioctl, the uevent line and
+      the attribute agree?
 
 ## 6. Error handling and panic discipline
 
