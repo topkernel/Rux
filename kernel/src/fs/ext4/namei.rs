@@ -816,6 +816,23 @@ pub(crate) fn dir_block_seal(fs: &Ext4FileSystem, dir_ino: u32, block_data: &mut
     super::csum::dir_block_csum_set(seed, block_data);
 }
 
+/// INV-EXT4-ENTRY-ORDER: an entry mutation (create, mkdir, mknod,
+/// symlink, link, unlink, rmdir, rename) runs under EXT4_BIG_LOCK. Its
+/// body takes ENTRY_MUTEX, and further in the block and inode allocators
+/// take the big lock again: that second take has to be a re-entry. A
+/// caller that arrives without the big lock inverts the order to
+/// ENTRY_MUTEX -> EXT4_BIG_LOCK and deadlocks against the creators on the
+/// VFS path, which hold the big lock and queue on ENTRY_MUTEX (the
+/// persistent log thread's `ext4::create_file` did exactly that, and two
+/// boots out of two parked the whole system behind it). Checked where the
+/// invariant is used; compiled out of release builds.
+fn assert_entry_runs_under_big_lock() {
+    debug_assert!(
+        super::EXT4_BIG_LOCK.is_held_by(crate::process::current_pid()),
+        "ext4 entry mutation entered without EXT4_BIG_LOCK: the entry mutex would be taken before the big lock"
+    );
+}
+
 /// Serializes directory-entry mutations (add / delete / rename).
 ///
 /// Leg-29A: ext4 dir blocks are read-clone-modify-write with no
@@ -1449,6 +1466,7 @@ fn ext4_mkdir_inner(
     let t0 = crate::drivers::timer::monotonic_ns_since_boot();
     // Serialize entry mutations BEFORE the journal bracket (see
     // ENTRY_MUTEX): nobody sleeps on the mutex holding an open handle.
+    assert_entry_runs_under_big_lock();
     let _entry_guard = ENTRY_MUTEX.guard();
     let mut handle = super::journal::ext4_journal_start(fs, 12)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
@@ -1515,6 +1533,7 @@ pub fn ext4_create(
     // ordered publication queue (see ext4/journal.rs).
     // Serialize entry mutations BEFORE the journal bracket (see
     // ENTRY_MUTEX): nobody sleeps on the mutex holding an open handle.
+    assert_entry_runs_under_big_lock();
     let _entry_guard = ENTRY_MUTEX.guard();
     let mut handle = super::journal::ext4_journal_start(fs, 8)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
@@ -1608,6 +1627,7 @@ pub fn ext4_mknod(
     // ordered publication queue (see ext4/journal.rs).
     // Serialize entry mutations BEFORE the journal bracket (see
     // ENTRY_MUTEX): nobody sleeps on the mutex holding an open handle.
+    assert_entry_runs_under_big_lock();
     let _entry_guard = ENTRY_MUTEX.guard();
     let mut handle = super::journal::ext4_journal_start(fs, 8)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
@@ -1682,6 +1702,7 @@ pub fn ext4_symlink(
     // ordered publication queue (see ext4/journal.rs).
     // Serialize entry mutations BEFORE the journal bracket (see
     // ENTRY_MUTEX): nobody sleeps on the mutex holding an open handle.
+    assert_entry_runs_under_big_lock();
     let _entry_guard = ENTRY_MUTEX.guard();
     let mut handle = super::journal::ext4_journal_start(fs, 8)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
@@ -1781,6 +1802,7 @@ pub fn ext4_link(
     // ordered publication queue (see ext4/journal.rs).
     // Serialize entry mutations BEFORE the journal bracket (see
     // ENTRY_MUTEX): nobody sleeps on the mutex holding an open handle.
+    assert_entry_runs_under_big_lock();
     let _entry_guard = ENTRY_MUTEX.guard();
     let mut handle = super::journal::ext4_journal_start(fs, 6)?;
     // SAFETY: handle is a local variable from ext4_journal_start; set_current_handle stores it in a thread-local for jbd2 metadata journaling during this operation.
@@ -2266,6 +2288,7 @@ pub fn ext4_unlink(
     // ordered publication queue (see ext4/journal.rs).
     // Serialize entry mutations BEFORE the journal bracket (see
     // ENTRY_MUTEX): nobody sleeps on the mutex holding an open handle.
+    assert_entry_runs_under_big_lock();
     let _entry_guard = ENTRY_MUTEX.guard();
     // fsw op-cost anatomy: whole-bracket duration (us).
     let t0 = crate::drivers::timer::monotonic_ns_since_boot();
@@ -2415,6 +2438,7 @@ pub fn ext4_rmdir(
     // ordered publication queue (see ext4/journal.rs).
     // Serialize entry mutations BEFORE the journal bracket (see
     // ENTRY_MUTEX): nobody sleeps on the mutex holding an open handle.
+    assert_entry_runs_under_big_lock();
     let _entry_guard = ENTRY_MUTEX.guard();
     // fsw op-cost anatomy: whole-bracket duration (us).
     let t0 = crate::drivers::timer::monotonic_ns_since_boot();
@@ -2890,6 +2914,7 @@ pub fn ext4_rename(
     // Serialize against every other entry mutation (see ENTRY_MUTEX).
     // Taken BEFORE the journal bracket: lock order is ENTRY_MUTEX ->
     // journal/buffer, and no path takes them in reverse.
+    assert_entry_runs_under_big_lock();
     let _entry_guard = ENTRY_MUTEX.guard();
     // Route-1 (F4 no-journal lazy write path): the bracket runs
     // unconditionally — a journal-less fs gets a null-journal handle

@@ -1798,6 +1798,20 @@ pub fn read_file_from_mounted(path: &str) -> Option<alloc::vec::Vec<u8>> {
 
 /// Create a new file on ext4 filesystem
 ///
+/// This is the entry for the callers that do not come through the VFS:
+/// the persistent printk log and the boot sample dump. It does what the
+/// VFS wrappers do: the pending reaps first, then EXT4_BIG_LOCK, then the
+/// entry bodies (`ext4_mkdir` for the parent directories, `ext4_create`
+/// for the file), each of which takes the entry mutex itself.
+///
+/// Before 2026-12-07 it ran the mkdir body with no lock held and then
+/// built the inode and the directory entry by hand. The mkdir took
+/// ENTRY_MUTEX first and asked for the big lock inside the block
+/// allocator, so the log thread waited for a creator that held the big
+/// lock and was itself queued on the entry mutex. That creator also held
+/// VFS_MUTATION_LOCK, and every file creation, deletion and rename in the
+/// system parked behind the two (two boots out of two, at 33 s and 38 s).
+///
 /// # Arguments
 /// - `path`: Absolute path for the new file
 /// - `mode`: File mode (permissions)
@@ -1806,13 +1820,24 @@ pub fn read_file_from_mounted(path: &str) -> Option<alloc::vec::Vec<u8>> {
 /// - `Ok(inode)`: VFS inode of the created file
 /// - `Err(errno)`: Error code
 pub fn create_file(path: &str, mode: u32) -> Result<alloc::sync::Arc<Inode>, i32> {
-    use core::sync::atomic::Ordering;
-    use crate::fs::ext4::inode::{Ext4Inode, file_type};
-    use crate::fs::ext4::extent::{Ext4ExtentHeader, EXT4_EXT_MAGIC};
-
     // GLOBAL_EXT4_FS stores the mount's instance (INV-EXT4-GLOBALFS);
     // resolve through the audited edge.
     let fs = mounted_ext4_fs().ok_or(errno::Errno::IOError.as_neg_i32())?;
+    create_file_on(fs, path, mode)
+}
+
+/// Body of `create_file` on one instance; the lock note is on the caller.
+pub(crate) fn create_file_on(
+    fs: &'static Ext4FileSystem,
+    path: &str,
+    mode: u32,
+) -> Result<alloc::sync::Arc<Inode>, i32> {
+    // Every ext4 entry point starts here (see PENDING_REAPS).
+    flush_pending_reaps();
+
+    // Lock order on this path: EXT4_BIG_LOCK -> ENTRY_MUTEX, the same as
+    // on the VFS path (see INV-EXT4-ENTRY-ORDER in namei.rs).
+    let _biglock_guard = EXT4_BIG_LOCK.lock();
 
     // Parse path to get parent directory and filename
     let abs_path = resolve_path(path);
@@ -1825,43 +1850,19 @@ pub fn create_file(path: &str, mode: u32) -> Result<alloc::sync::Arc<Inode>, i32
         return Err(errno::Errno::NotADirectory.as_neg_i32());
     }
 
-    // Allocate new inode
-    let allocator = allocator::InodeAllocator::new(fs);
-    let new_ino = allocator.alloc_inode()?;
+    // The entry the VFS wrapper calls (ext4_create_wrapper): the entry
+    // body takes the entry mutex itself, allocates the inode with the
+    // allocator every creator uses and links the name through the same
+    // directory writer.
+    use crate::fs::ext4::inode::file_type;
+    let file_mode = (file_type::S_IFREG | (mode as u16 & 0o777)) as u16;
+    let new_ino = namei::ext4_create(fs, parent_inode.ino, filename.as_bytes(), file_mode)?;
 
-    // Initialize new inode
-    let mut new_inode = Ext4Inode {
-        ino: new_ino,
-        mode: (file_type::S_IFREG | (mode as u16 & 0o777)) as u16,
-        uid: 0,
-        gid: 0,
-        size: 0,
-        blocks: 0,
-        links_count: 1,
-        flags: 0x80000,  // EXT4_EXTENTS_FL - use extent tree
-        block: [0u32; 15],
-        atime: 0,
-        mtime: 0,
-        ctime: 0,
-        generation: 0,
-    };
-
-    // Initialize extent header in i_block
-    let header = extent::get_extent_header_mut(&mut new_inode.block);
-    header.eh_magic = EXT4_EXT_MAGIC;
-    header.eh_entries = 0;
-    header.eh_max = 4;
-    header.eh_depth = 0;
-    header.eh_generation = 0;
-
-    // Write new inode to disk
-    inode::write_inode(fs, new_ino, &new_inode)?;
-
-    // Add directory entry in parent
-    add_dir_entry(fs, &parent_inode, filename, new_ino, 1)?;  // 1 = regular file
-
-    // Create VFS inode
-    Ok(create_vfs_inode_in(fs, new_ino, &new_inode))
+    let disk_inode = inode::read_inode(fs, new_ino)?;
+    let ext4_inode = inode::Ext4Inode::from_disk(&disk_inode, new_ino);
+    let vfs_inode = create_vfs_inode_in(fs, new_ino, &ext4_inode);
+    crate::fs::inode::icache_add(vfs_inode.clone());
+    Ok(vfs_inode)
 }
 
 /// fallocate flags (UAPI)
@@ -2430,221 +2431,6 @@ fn create_parent_dirs(
 
     // Read the final parent inode
     fs.read_inode(current_ino)
-}
-
-/// Add a directory entry
-fn add_dir_entry(
-    fs: &Ext4FileSystem,
-    parent: &inode::Ext4Inode,
-    name: &str,
-    ino: u32,
-    file_type: u8,
-) -> Result<(), i32> {
-    use crate::fs::bio;
-
-    // htree-indexed parent: the entry goes through the dx tree. The
-    // unified writer (namei::ext4_add_entry) handles insertion, splits
-    // and the corrupt-index linear fallback; the in-place linear code
-    // below keeps serving non-indexed parents.
-    if parent.flags & features::EXT4_INDEX_FL != 0 {
-        return namei::ext4_add_entry(fs, parent.ino, name.as_bytes(), ino, file_type);
-    }
-
-    // Get parent's data blocks
-    let blocks = parent.get_data_blocks(fs)?;
-
-    if blocks.is_empty() {
-        // Parent has no data blocks, need to allocate one
-        return Err(errno::Errno::IOError.as_neg_i32());
-    }
-
-    let block_size = fs.block_size as usize;
-    let entry_size = ((8 + name.len() as usize + 3) / 4) * 4;
-
-    // Iterate all blocks looking for space
-    for block_num in &blocks {
-        if *block_num == 0 {
-            continue;  // Skip sparse blocks
-        }
-
-        // SAFETY: fs.device is a valid GenDisk pointer; *block_num is a non-zero
-        // block number from get_data_blocks; bio::bread returns a valid BufferHead.
-        {
-            let bh = bio::bread(fs.device, *block_num)
-                .ok_or(errno::Errno::IOError.as_neg_i32())?;
-            let data = bio::bh_data_mut(&bh);
-
-            // Try to find space in this block
-            let mut offset = 0;
-            let mut prev_offset = 0usize;
-            let mut prev_rec_len = 0usize;
-
-            while offset + 8 < block_size {
-                let rec_len = u16::from_le_bytes([data[offset + 4], data[offset + 5]]) as usize;
-
-                if rec_len == 0 {
-                    break;
-                }
-
-                // Check if this is an unused entry (inode == 0) with enough space
-                let existing_ino = u32::from_le_bytes([
-                    data[offset], data[offset + 1], data[offset + 2], data[offset + 3]
-                ]);
-
-                if existing_ino == 0 && rec_len >= entry_size {
-                    // Reuse this entry
-                    let entry_data = &mut data[offset..offset + entry_size];
-                    create_dir_entry(entry_data, ino, name, file_type, rec_len as u16);
-                    // metadata_csum: refresh the block's dir tail.
-                    super::ext4::namei::dir_block_seal(fs, parent.ino, data);
-                    bio::bh_set_state_bit(&bh, bio::BufferState::BH_Dirty);
-                    let sync_res = bio::sync_dirty_buffer(bh);
-                    bio::brelse(bh);
-                    sync_res?;
-                    return Ok(());
-                }
-
-                prev_offset = offset;
-                prev_rec_len = rec_len;
-                offset += rec_len;
-            }
-
-            // Try to add at end of this block
-            if offset + entry_size <= block_size {
-                // Update previous entry's rec_len to point to new entry.
-                // Only split if prev entry's rec_len actually spans to offset.
-                if prev_offset + prev_rec_len == offset && prev_rec_len > 0 {
-                    let prev_name_len = data[prev_offset + 6];
-                    let prev_actual_size = ((8 + prev_name_len as usize + 3) / 4) * 4;
-                    if prev_actual_size >= prev_rec_len {
-                        // Previous entry has no spare space; cannot split
-                        bio::brelse(bh);
-                        continue;
-                    }
-                    // Validate no overlap: actual size must leave room for new entry
-                    if offset + entry_size > prev_offset + prev_rec_len {
-                        bio::brelse(bh);
-                        continue;
-                    }
-                    data[prev_offset + 4] = (prev_actual_size & 0xFF) as u8;
-                    data[prev_offset + 5] = ((prev_actual_size >> 8) & 0xFF) as u8;
-                }
-
-                // Create new entry
-                let remaining = block_size - offset;
-                let entry_data = &mut data[offset..offset + entry_size];
-                create_dir_entry(entry_data, ino, name, file_type, remaining as u16);
-
-                // metadata_csum: refresh the block's dir tail.
-                super::ext4::namei::dir_block_seal(fs, parent.ino, data);
-                bio::bh_set_state_bit(&bh, bio::BufferState::BH_Dirty);
-                let sync_res = bio::sync_dirty_buffer(bh);
-                bio::brelse(bh);
-                sync_res?;
-                return Ok(());
-            }
-
-            bio::brelse(bh);
-        }
-    }
-
-    // All blocks are full. Reference __ext4_add_entry: a single-block
-    // directory growing for the first time under dir_index converts to
-    // an indexed directory (make_indexed_dir) and the pending entry
-    // lands through the dx tree.
-    if blocks.len() == 1
-        && !fs.metadata_csum
-        && super::ext4::htree_write::sb_has_dir_index(fs)
-    {
-        // NOTE: inode::read_inode (the OnDisk reader), not fs.read_inode
-        // (the VFS in-memory Inode) — make_indexed_dir edits the disk form.
-        let mut dir_disk = inode::read_inode(fs, parent.ino)?;
-        return super::ext4::htree_write::make_indexed_dir(
-            fs,
-            parent.ino,
-            &mut dir_disk,
-            name.as_bytes(),
-            ino,
-            file_type,
-        );
-    }
-    append_dir_block(fs, parent, name, ino, file_type, entry_size, block_size)
-}
-
-/// Append a new block to directory and add entry
-fn append_dir_block(
-    fs: &Ext4FileSystem,
-    parent: &inode::Ext4Inode,
-    name: &str,
-    ino: u32,
-    file_type: u8,
-    entry_size: usize,
-    block_size: usize,
-) -> Result<(), i32> {
-    use crate::fs::bio;
-
-    // Read parent inode from disk first
-    let parent_ino = parent.ino;
-    let mut parent_inode = fs.read_inode(parent_ino)?;
-
-    // Get current block count
-    let current_blocks = (parent_inode.get_size() + block_size as u64 - 1) / block_size as u64;
-    let new_block_index = current_blocks;
-
-    // First allocate the block in the inode's extent tree/indirect blocks
-    // This will give us the physical block number
-    file::allocate_blocks_for_file(fs, &mut parent_inode, new_block_index + 1, new_block_index)?;
-
-    // Now get the actual block number that was allocated
-    let new_block = parent_inode.get_data_block(fs, new_block_index)?;
-
-    // Zero the new block and create the directory entry
-    // SAFETY: fs.device is a valid GenDisk pointer; new_block is a freshly allocated
-    // block number; bio::bread returns a valid BufferHead.
-    {
-        let bh = bio::bread(fs.device, new_block)
-            .ok_or(errno::Errno::IOError.as_neg_i32())?;
-
-        // Zero the block
-        for byte in bio::bh_data_mut(&bh).iter_mut() {
-            *byte = 0;
-        }
-
-        // Create a single entry spanning the whole block
-        // Since we don't have checksum, use full block size
-        let data = bio::bh_data_mut(&bh);
-        create_dir_entry(data, ino, name, file_type, block_size as u16);
-
-        // metadata_csum: refresh the block's dir tail.
-        super::ext4::namei::dir_block_seal(fs, parent_ino, data);
-        bio::bh_set_state_bit(&bh, bio::BufferState::BH_Dirty);
-        let sync_res = bio::sync_dirty_buffer(bh);
-        bio::brelse(bh);
-        sync_res?;
-    }
-
-    // Update parent directory size
-    let new_size = (new_block_index + 1) as u64 * block_size as u64;
-    parent_inode.set_size(new_size);
-
-    // Write parent inode back to disk
-    inode::write_inode(fs, parent_ino, &parent_inode)?;
-
-    Ok(())
-}
-
-/// Create a directory entry in buffer
-fn create_dir_entry(data: &mut [u8], ino: u32, name: &str, file_type: u8, rec_len: u16) {
-    // inode number (4 bytes)
-    data[0..4].copy_from_slice(&ino.to_le_bytes());
-    // record length (2 bytes)
-    data[4..6].copy_from_slice(&rec_len.to_le_bytes());
-    // name length (1 byte)
-    data[6] = name.len() as u8;
-    // file type (1 byte)
-    data[7] = file_type;
-    // name (variable)
-    data[8..8 + name.len()].copy_from_slice(name.as_bytes());
 }
 
 // ============================================================================
@@ -3592,7 +3378,7 @@ pub fn mounted_ext4_fs() -> Option<&'static Ext4FileSystem> {
 }
 
 /// Get Ext4FileSystem pointer from inode's private_data
-fn get_ext4_fs_from_inode(inode: &Inode) -> Result<&'static Ext4FileSystem, i32> {
+pub(crate) fn get_ext4_fs_from_inode(inode: &Inode) -> Result<&'static Ext4FileSystem, i32> {
     let fs_ptr = inode.private_data.ok_or(errno::Errno::IOError.as_neg_i32())?;
     // fs_ptr was stored as a raw pointer to the global
     // Ext4FileSystem during create_vfs_inode; valid for the mount's

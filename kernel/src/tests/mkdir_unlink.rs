@@ -23,6 +23,65 @@ pub fn test_mkdir_unlink() {
 
     // Test 4: Error handling
     test_error_cases();
+
+    // Test 5: the kernel-side creation helper keeps the ext4 lock order
+    test_kernel_create_runs_under_big_lock();
+}
+
+/// The kernel-side creation helper (`ext4::create_file`, the persistent
+/// printk log's path) runs under the ext4 big lock. Its mkdir takes the
+/// entry mutex and then asks for the big lock again inside the block
+/// allocator: arriving without the big lock inverts the order to
+/// ENTRY_MUTEX -> EXT4_BIG_LOCK and deadlocks against the creators on the
+/// VFS path, which hold the big lock and queue on the entry mutex (two
+/// boots out of two parked the whole system behind it at 33 s and 38 s).
+/// INV-EXT4-ENTRY-ORDER is asserted at the entry; on a build without the
+/// fix this test fails on that assertion.
+fn test_kernel_create_runs_under_big_lock() {
+    const DIR: &str = "/kmsg_order_test";
+    const FILE: &str = "/kmsg_order_test/drop";
+
+    // The rootfs image persists across suite runs: clear an earlier copy,
+    // and remove the parent so that the helper has to create it.
+    let _ = file_unlink(FILE);
+    let _ = file_rmdir(DIR);
+
+    // The suite root is mounted through the VFS, so the module has no
+    // global instance here: reach the creation body on the root's instance.
+    let fs = crate::fs::vfs::path_lookup("/", 0)
+        .ok()
+        .and_then(|root| root.inode)
+        .and_then(|root| crate::fs::ext4::get_ext4_fs_from_inode(&root).ok());
+    let Some(fs) = fs else {
+        test_skip("kernel create under the big lock", "rootfs not available");
+        return;
+    };
+
+    match crate::fs::ext4::create_file_on(fs, FILE, 0o644) {
+        Ok(inode) => {
+            // The file is there, as a regular file, and the lock is not
+            // leaked by the helper.
+            let found = fs.lookup_path(FILE).map(|(ino, i)| {
+                use crate::fs::ext4::inode::file_type;
+                ino as u64 == inode.ino && i.mode & file_type::S_IFMT == file_type::S_IFREG
+            });
+            match found {
+                Ok(true) => test_pass("kernel create under the big lock"),
+                Ok(false) => test_fail("kernel create under the big lock", "file is not the regular file that was created"),
+                Err(e) => test_fail("kernel create under the big lock", &format!("lookup after create: {}", e)),
+            }
+            let (_, owner, depth, _, _) = crate::fs::ext4::EXT4_BIG_LOCK.vw_state();
+            if depth == 0 {
+                test_pass("kernel create releases the big lock");
+            } else {
+                test_fail("kernel create releases the big lock", &format!("owner {} depth {}", owner, depth));
+            }
+        }
+        Err(e) => test_fail("kernel create under the big lock", &format!("error: {}", e)),
+    }
+
+    let _ = file_unlink(FILE);
+    let _ = file_rmdir(DIR);
 }
 
 fn test_mkdir() {

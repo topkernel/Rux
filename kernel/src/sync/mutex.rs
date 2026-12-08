@@ -916,6 +916,13 @@ impl SleepMutex {
         }
     }
 
+    /// Whether `pid` owns the lock, at any recursion depth. For the lock
+    /// order assertions that an entry function runs under this lock.
+    pub fn is_held_by(&self, pid: u32) -> bool {
+        let st = self.state.lock();
+        st.locked && st.owner == pid
+    }
+
     /// Diagnostic snapshot (VW forensic instrumentation): (locked, owner,
     /// depth, queued, woken-flagged). Called from the UART dump path (RX
     /// IRQ context) — uses TRY-locks only: a blocking lock here would
