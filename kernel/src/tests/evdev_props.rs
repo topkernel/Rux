@@ -1,9 +1,11 @@
 //! An input device carries its property bitmap everywhere the reference
 //! kernel prints it: EVIOCGPROP, the uevent's PROP= line and the
 //! `properties` attribute. The touchscreen is a direct-input device
-//! (INPUT_PROP_DIRECT); that bit is what the input device classification
-//! of udev, and the copy of it in the OH image, read to tell a
-//! touchscreen from an absolute pointer.
+//! (INPUT_PROP_DIRECT, bit 1); that bit is what the input device
+//! classification of udev, and the copy of it in the OH image, read to
+//! tell a touchscreen from an absolute pointer. Bit 0 is
+//! INPUT_PROP_POINTER: the value is checked exactly, so a bitmap with
+//! the wrong bit set fails.
 //!
 //! Before 2026-12-08 every device reported an empty bitmap: the image's
 //! input service tagged the touchscreen as a mouse, and libinput closed
@@ -49,16 +51,16 @@ pub fn test_input_device_property_bitmap() {
     let pointer = registered_prop("input1", "event1", DEV_EVDEV_POINTER, EVDEV_POINTER.get());
     let touchscreen = registered_prop("input2", "event2", DEV_EVDEV_TOUCHSCREEN, EVDEV_TOUCHSCREEN.get());
     match (keyboard, pointer, touchscreen) {
-        (Some(k), Some(p), Some(t)) if k == "0" && p == "0" && t == "1" => test_pass(NAME_BIT),
+        (Some(k), Some(p), Some(t)) if k == "0" && p == "0" && t == "2" => test_pass(NAME_BIT),
         (k, p, t) => test_fail(
             NAME_BIT,
-            &format!("PROP= keyboard {:?} / pointer {:?} / touchscreen {:?} (0 / 0 / 1)", k, p, t),
+            &format!("PROP= keyboard {:?} / pointer {:?} / touchscreen {:?} (0 / 0 / 2)", k, p, t),
         ),
     }
 
     let mut uevent_ok = true;
     let mut uevent_detail = Vec::new();
-    for (input, expected) in [("input0", "PROP=0\n"), ("input1", "PROP=0\n"), ("input2", "PROP=1\n")] {
+    for (input, expected) in [("input0", "PROP=0\n"), ("input1", "PROP=0\n"), ("input2", "PROP=2\n")] {
         let path = format!("/sys/devices/virtual/input/{}/uevent", input);
         match read_file(&path) {
             Ok(text) => {
@@ -80,7 +82,7 @@ pub fn test_input_device_property_bitmap() {
 
     let mut attr_ok = true;
     let mut attr_detail = Vec::new();
-    for (input, expected) in [("input0", "0\n"), ("input2", "1\n")] {
+    for (input, expected) in [("input0", "0\n"), ("input2", "2\n")] {
         let path = format!("/sys/devices/virtual/input/{}/properties", input);
         match read_file(&path) {
             Ok(text) if text == expected => {}

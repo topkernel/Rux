@@ -131,10 +131,14 @@ const BITS_LEN: usize = 96;
 /// Number of event types we carry code bitmaps for: EV_SYN..EV_ABS.
 const BIT_TYPES: usize = 4;
 
-/// INPUT_PROP_DIRECT (bit 0 of the property bitmap): the device is a
+/// INPUT_PROP_DIRECT (bit 1 of the property bitmap): the device is a
 /// direct-input device, i.e. a touchscreen. The property bitmap is
-/// INPUT_PROP_CNT = 32 bits; INPUT_PROP_MAX is 0x1f.
-pub const INPUT_PROP_DIRECT: u32 = 1 << 0x00;
+/// INPUT_PROP_CNT = 32 bits; INPUT_PROP_MAX is 0x1f. Bit 0 is
+/// INPUT_PROP_POINTER, a device that needs a pointer: until 2026-12-08
+/// this constant was `1 << 0`, so the touchscreen node declared itself
+/// an indirect pointer device and the input_id classification tagged it
+/// as a mouse (or as nothing), never as a touchscreen.
+pub const INPUT_PROP_DIRECT: u32 = 1 << 0x01;
 
 /// Fill `out` with the derived "supported event types" bitmap (what Linux
 /// reports for EVIOCGBIT(0, len)): a type is supported when its code bitmap
@@ -1430,11 +1434,12 @@ pub fn init_evdev() {
         dev.set_absinfo(1, 0, 32767, 0, 0, 0);  // ABS_Y
         dev.set_absinfo(0x35, 0, 32767, 0, 0, 0); // ABS_MT_POSITION_X
         dev.set_absinfo(0x36, 0, 32767, 0, 0, 0); // ABS_MT_POSITION_Y
-        // A direct-input device. udev's input_id classification (and
-        // the OH image's copy of it) reads INPUT_PROP_DIRECT to tell a
-        // touchscreen from an absolute pointer: without the bit a device
-        // with BTN_TOUCH, ABS_X/Y and ABS_MT_POSITION_X/Y is tagged as a
-        // mouse and no touch interface is attached to it.
+        // A direct-input device. The input_id classification of udev
+        // (and the OH image's copy of it) reads INPUT_PROP_DIRECT to
+        // tell a touchscreen from an absolute pointer: a device with
+        // BTN_TOUCH and ABS_MT_POSITION_X/Y is a touchscreen only when
+        // the bit is set; without it the node is tagged as a mouse or as
+        // nothing, and libinput attaches no touch interface to it.
         dev.set_prop_bits(INPUT_PROP_DIRECT);
         dev
     });
