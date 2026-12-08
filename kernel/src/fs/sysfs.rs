@@ -33,7 +33,8 @@
 //! ├── block/vda -> ../../class/block/vda
 //! ├── class/{net/{lo,eth0}, block/vda, tty/{console,pts}}
 //! ├── devices/system/cpu/cpu{0..3}/ + cpu{online,present,possible,offline}
-//! ├── devices/virtual -> ../../class
+//! ├── devices/virtual/{input/ (the input device directories),
+//! │                     net -> ../../class/net, tty -> ../../class/tty, ...}
 //! ├── dev/block/254:0, dev/char/5:1   (device-number mappings)
 //! ├── kernel/{uevent, uevent_seqnum, uevent_helper}
 //! ├── module/<built-in>/{initstate}
@@ -859,23 +860,35 @@ pub fn unregister_block_disk(name: &str, major: u32, minor: u32) -> u64 {
 }
 
 /// Registration data for one evdev event node and its input_dev parent —
-/// the two-kobject layout every Linux input device has:
+/// the two-kobject layout every input device of the reference kernel has:
 ///
 /// ```text
-/// /sys/class/input/inputN                (input_dev: uevent carries
-///                                         PRODUCT/NAME/PROP/EV/KEY/...)
-/// /sys/class/input/inputN/eventM         (char node: uevent carries
-///                                         MAJOR/MINOR/DEVNAME)
+/// /sys/devices/virtual/input/inputN            input_dev: uevent carries
+///                                              PRODUCT/NAME/PROP/EV/KEY/...
+/// /sys/devices/virtual/input/inputN/eventM     char node: uevent carries
+///                                              MAJOR/MINOR/DEVNAME
 /// /sys/class/input/eventM       -> link  ../../devices/virtual/input/inputN/eventM
+/// /sys/class/input/inputN       -> link  ../../devices/virtual/input/inputN
 /// /sys/dev/char/<maj:min>      -> link  ../../devices/virtual/input/inputN/eventM
 /// ```
 ///
-/// The canonical DEVPATH spelling is `/devices/virtual/input/inputN/...`
-/// (Linux parity); it resolves through the `/sys/devices/virtual ->
-/// ../../class` compat link onto the real kobject dirs. Both spellings
-/// must work because consumers mix them: OH's libudev shim resolves
-/// `/sys/dev/char/<maj:min>` readlink and then stats
-/// `<resolved>/uevent`, while udevd/mdev walk `/sys/class/input`.
+/// The device directories live under `/sys/devices/virtual`, the parent
+/// of every device that has no parent device, so DEVPATH
+/// (`/devices/virtual/input/inputN/...`) is the directory's own path:
+/// the uevent, the readlink of `/sys/dev/char/<maj:min>` and the links
+/// in `/sys/class/input` all name the same directory. Consumers mix the
+/// spellings: OH's libudev shim reads the `/sys/dev/char/<maj:min>`
+/// link and then stats `<resolved>/uevent`, while udevd/mdev walk
+/// `/sys/class/input`.
+///
+/// Before 2026-12-08 the directories sat under `/sys/class/input` and
+/// `/sys/devices/virtual` was one link, `../../class`. Two levels up
+/// from `/sys/devices` is the root directory, so that target resolved
+/// only inside the kernel's walk, which answers `..` at the filesystem
+/// root by staying there. User space resolves component by component:
+/// realpath(3) of `/sys/dev/char/13:64` and of `<syspath>/uevent`
+/// answered ENOENT, the OH input service got no udev device for an
+/// event node and never opened one.
 ///
 /// The capability bitmap strings MUST come from the same bitmaps the
 /// driver serves through EVIOCGBIT — libinput computes ID_INPUT_KEYBOARD
@@ -997,12 +1010,26 @@ pub fn register_input_event(reg: &InputEventReg) -> u64 {
             None => return 0,
         },
     };
+    // /sys/devices/virtual/input, where the two directories go.
+    let virtual_input = match lookup_path("devices/virtual/input") {
+        Some(d) => d,
+        None => match lookup_path("devices") {
+            Some(devices) => match devices.find_child(b"virtual") {
+                Some(virtual_dir) => mk_dir(&virtual_dir, "input", KType::Input),
+                None => {
+                    let virtual_dir = mk_dir(&devices, "virtual", KType::Generic);
+                    mk_dir(&virtual_dir, "input", KType::Input)
+                }
+            },
+            None => return 0,
+        },
+    };
     if class_input.find_child(reg.event_name.as_bytes()).is_some() {
         return 0; // already registered
     }
 
-    // ---- input_dev kobject (/sys/class/input/inputN) ----
-    let input_dev = mk_dir(&class_input, &reg.input_name, KType::Input);
+    // ---- input_dev kobject (/sys/devices/virtual/input/inputN) ----
+    let input_dev = mk_dir(&virtual_input, &reg.input_name, KType::Input);
 
     let dev_name = reg.dev_name.clone();
     attr_ro(&input_dev, "name", move || {
@@ -1043,16 +1070,18 @@ pub fn register_input_event(reg: &InputEventReg) -> u64 {
         });
     }
 
-    // subsystem link: resolves to /sys/bus/input (Linux-exact bus hub;
-    // basename "input" is the value GetSubsystem()-style consumers take
-    // after the last '/').
-    mk_link(&input_dev, "subsystem", "../../../bus/input");
+    // subsystem link: resolves to /sys/bus/input (the bus hub; basename
+    // "input" is the value GetSubsystem()-style consumers take after the
+    // last '/'). Four components below /sys (devices/virtual/input/inputN)
+    // → four ups to the sysfs root.
+    mk_link(&input_dev, "subsystem", "../../../../bus/input");
 
-    let devpath_dev = format!("/devices/virtual/input/{}", reg.input_name);
+    // DEVPATH is the directory's own path (/devices/virtual/input/inputN).
+    let devpath_dev = input_dev.path();
     let dev_env = reg.dev_env();
     add_env_uevent_attr(&input_dev, &devpath_dev, "input", dev_env.clone());
 
-    // ---- event node kobject (/sys/class/input/inputN/eventM) ----
+    // ---- event node kobject (/sys/devices/virtual/input/inputN/eventM) ----
     let evnode = mk_dir(&input_dev, &reg.event_name, KType::Input);
     *evnode.devno.lock() = Some((reg.major, reg.minor));
     *evnode.devname.lock() = Some(format!("input/{}", reg.event_name));
@@ -1061,17 +1090,16 @@ pub fn register_input_event(reg: &InputEventReg) -> u64 {
     let ev_minor = reg.minor;
     attr_ro(&evnode, "dev", move || format!("{}:{}\n", ev_major, ev_minor).into_bytes());
     add_uevent_attr(&evnode);
-    mk_link(&evnode, "subsystem", "../../../../bus/input");
+    // Five components below /sys → five ups to the sysfs root.
+    mk_link(&evnode, "subsystem", "../../../../../bus/input");
 
-    // ---- links: /sys/class/input/eventM and /sys/dev/char/<maj:min> ----
-    let target = format!("../../devices/virtual/input/{}/{}", reg.input_name, reg.event_name);
+    // ---- links: /sys/class/input/{eventM,inputN}, /sys/dev/char/<maj:min> ----
+    let input_target = format!("../../devices/virtual/input/{}", reg.input_name);
+    let target = format!("{}/{}", input_target, reg.event_name);
     mk_link(&class_input, &reg.event_name, &target);
+    mk_link(&class_input, &reg.input_name, &input_target);
     if let Some(dev_char) = lookup_path("dev/char") {
-        mk_link(
-            &dev_char,
-            &format!("{}:{}", reg.major, reg.minor),
-            &format!("../../devices/virtual/input/{}/{}", reg.input_name, reg.event_name),
-        );
+        mk_link(&dev_char, &format!("{}:{}", reg.major, reg.minor), &target);
     }
 
     // ---- "add" uevents: input_dev first, event node second ----
@@ -1079,7 +1107,7 @@ pub fn register_input_event(reg: &InputEventReg) -> u64 {
         dev_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     uevent_send_full(&devpath_dev, "add", "input", &extra_env);
 
-    let devpath_ev = format!("{}/{}", devpath_dev, reg.event_name);
+    let devpath_ev = evnode.path();
     let maj = format!("{}", reg.major);
     let min = format!("{}", reg.minor);
     let devname = format!("input/{}", reg.event_name);
@@ -1099,6 +1127,9 @@ pub fn unregister_input_event(reg: &InputEventReg) -> u64 {
     if let Some(class_input) = lookup_path("class/input") {
         class_input.remove_child(&reg.event_name);
         class_input.remove_child(&reg.input_name);
+    }
+    if let Some(virtual_input) = lookup_path("devices/virtual/input") {
+        virtual_input.remove_child(&reg.input_name);
     }
     if let Some(dev_char) = lookup_path("dev/char") {
         dev_char.remove_child(&format!("{}:{}", reg.major, reg.minor));
@@ -1415,9 +1446,14 @@ fn build_tree() -> Arc<KObject> {
         });
     }
 
-    // /sys/devices/virtual → ../../class (class entries live under
-    // /sys/class; this symlink keeps DEVPATH-style walks working).
-    mk_link(&devices, "virtual", "../../class");
+    // /sys/devices/virtual — the parent directory of every device that
+    // has no parent device (the reference kernel's virtual_device_parent()).
+    // Input devices register below it (register_input_event). The other
+    // classes still keep their device directories under /sys/class, so
+    // the directory gets one link per class at the end of this builder,
+    // each with a target that resolves from where the link lives.
+    let virtual_dir = mk_dir(&devices, "virtual", KType::Generic);
+    let _virtual_input = mk_dir(&virtual_dir, "input", KType::Input);
 
     // /sys/devices/platform — the platform-bus device parents (PCI host
     // controller, virtio-mmio functions). Block disks attach below a
@@ -1751,6 +1787,18 @@ fn build_tree() -> Arc<KObject> {
     // ("/sys/bus/pci/devices/%04x:%02x:%02x.%d" is in the image's
     // libdrm.so string table).
     let _pci_bus_devices = mk_dir(&pci_bus, "devices", KType::Generic);
+
+    // /sys/devices/virtual/<class> → ../../class/<class> for every class
+    // whose device directories live under /sys/class (see the /sys/devices
+    // comment): the DEVPATH-style spelling of those paths keeps resolving,
+    // and now also for user space that resolves component by component.
+    let class_names: Vec<String> = class.children.lock().keys().cloned().collect();
+    for class_name in class_names {
+        if class_name == "input" {
+            continue;
+        }
+        mk_link(&virtual_dir, &class_name, &format!("../../class/{}", class_name));
+    }
 
     // ---------------- /sys/bus/usb ----------------
     // Rux has no USB host-controller driver, but Linux's usb core
