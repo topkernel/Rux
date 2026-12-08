@@ -1549,6 +1549,103 @@ fn fill_capabilities(
     }
 }
 
+/// The finger is down on the touchscreen node: set by BTN_TOUCH (or
+/// BTN_LEFT, which the tablet reports for the pointer button) going down,
+/// cleared when it goes up.
+static TS_TOUCH_DOWN: AtomicBool = AtomicBool::new(false);
+/// The current frame of the touchscreen node has events: its SYN_REPORT
+/// is sent, with the end-of-contact marker when the finger is down.
+static TS_FRAME_OPEN: AtomicBool = AtomicBool::new(false);
+/// The last pointer position the tablet reported.
+static TS_LAST_X: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+static TS_LAST_Y: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// Derive the frames of the touchscreen node from one event of the
+/// pointer node.
+///
+/// The node speaks protocol A (type A): it declares no ABS_MT_SLOT, so
+/// the events of one contact end with SYN_MT_REPORT and the frame ends
+/// with SYN_REPORT. Protocol A has no hover: a frame carries a contact
+/// only while the finger is down. A reader that converts protocol A to
+/// slots (mtdev, which libinput uses for a device without ABS_MT_SLOT)
+/// counts a contact when it reads the SYN_MT_REPORT that closes it, and
+/// libinput begins a touch for every contact of such a device. So:
+///
+/// - while the button is up, nothing is sent (until 2026-12-08 the
+///   marker went into every frame, and the first pointer move without a
+///   button began a touch that never ended);
+/// - the frame that presses the button carries the latest position the
+///   tablet reported (the device reports the position of a frame before
+///   its button), BTN_TOUCH and the marker;
+/// - while the button is down, every frame carries the position and the
+///   marker;
+/// - the frame that releases the button carries BTN_TOUCH and ends with
+///   SYN_REPORT alone, which ends the contact.
+fn mirror_touchscreen(ts: &EvdevDevice, event: InputEvent) {
+    use core::sync::atomic::Ordering::Relaxed;
+    match (event.type_, event.code) {
+        (EV_ABS, ABS_X) | (EV_ABS, ABS_Y) => {
+            if event.code == ABS_X {
+                TS_LAST_X.store(event.value, Relaxed);
+            } else {
+                TS_LAST_Y.store(event.value, Relaxed);
+            }
+            if TS_TOUCH_DOWN.load(Relaxed) {
+                ts.push_event(position_event(event));
+                TS_FRAME_OPEN.store(true, Relaxed);
+            }
+        }
+        (EV_KEY, BTN_LEFT) | (EV_KEY, BTN_TOUCH) => {
+            let down = event.value != 0;
+            let was_down = TS_TOUCH_DOWN.swap(down, Relaxed);
+            if down && !was_down {
+                let last = InputEvent {
+                    tv_sec: event.tv_sec,
+                    tv_usec: event.tv_usec,
+                    type_: EV_ABS,
+                    code: ABS_MT_POSITION_X,
+                    value: TS_LAST_X.load(Relaxed),
+                };
+                ts.push_event(last);
+                ts.push_event(InputEvent {
+                    code: ABS_MT_POSITION_Y,
+                    value: TS_LAST_Y.load(Relaxed),
+                    ..last
+                });
+            }
+            let mut touch = event;
+            touch.code = BTN_TOUCH;
+            ts.push_event(touch);
+            TS_FRAME_OPEN.store(true, Relaxed);
+        }
+        (EV_SYN, SYN_REPORT) => {
+            if TS_FRAME_OPEN.swap(false, Relaxed) {
+                if TS_TOUCH_DOWN.load(Relaxed) {
+                    ts.push_event(InputEvent {
+                        code: SYN_MT_REPORT,
+                        value: 0,
+                        ..event
+                    });
+                }
+                ts.push_event(event);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One position of the pointer node as the touchscreen node reports it:
+/// ABS_X and ABS_Y become ABS_MT_POSITION_X and ABS_MT_POSITION_Y.
+fn position_event(event: InputEvent) -> InputEvent {
+    let mut position = event;
+    position.code = if event.code == ABS_X {
+        ABS_MT_POSITION_X
+    } else {
+        ABS_MT_POSITION_Y
+    };
+    position
+}
+
 /// Push event to evdev device
 pub fn push_input_event(is_pointer: bool, event: InputEvent) {
     // input:input_event — hop 1 of the input chain: the event crossed
@@ -1578,36 +1675,10 @@ pub fn push_input_event(is_pointer: bool, event: InputEvent) {
         if let Some(dev) = evdev_pointer() {
             dev.push_event(event);
         }
-        // Mirror to the touchscreen: translate pointer events to
-        // touch protocol (OH multimodalinput). BTN_LEFT(0x110) ->
-        // BTN_TOUCH(0x14a); ABS_X/Y -> also ABS_MT_POSITION_X/Y.
+        // Mirror to the touchscreen (protocol A frames, see
+        // `mirror_touchscreen`).
         if let Some(ts) = evdev_touchscreen() {
-            let ev_type = event.type_;
-            let ev_code = event.code;
-            // The node speaks protocol A (type A): it declares no
-            // ABS_MT_SLOT, so every contact of a frame ends with
-            // SYN_MT_REPORT and the frame ends with SYN_REPORT. A reader
-            // that converts protocol A to slots (mtdev, which libinput
-            // uses for a device without ABS_MT_SLOT) counts a contact
-            // only at its SYN_MT_REPORT; a frame without it carries no
-            // contact, and no touch ever begins. Until 2026-12-08 this
-            // mirror sent none.
-            if ev_type == 0 && ev_code == 0 {
-                let mut end_of_contact = event;
-                end_of_contact.code = 2; // SYN_MT_REPORT
-                end_of_contact.value = 0;
-                ts.push_event(end_of_contact);
-            }
-            let mut ts_event = event;
-            if ev_type == 1 && ev_code == 0x110 {
-                // EV_KEY / BTN_LEFT -> BTN_TOUCH
-                ts_event.code = 0x14a;
-            } else if ev_type == 3 && (ev_code == 0x00 || ev_code == 0x01) {
-                // EV_ABS / ABS_X(0) or ABS_Y(1) -> also emit
-                // ABS_MT_POSITION_X(0x35) or ABS_MT_POSITION_Y(0x36)
-                ts_event.code = if ev_code == 0x00 { 0x35 } else { 0x36 };
-            }
-            ts.push_event(ts_event);
+            mirror_touchscreen(ts, event);
         }
     } else {
         if let Some(dev) = evdev_keyboard() {

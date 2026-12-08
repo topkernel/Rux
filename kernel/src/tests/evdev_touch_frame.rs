@@ -1,0 +1,128 @@
+//! The touchscreen node carries a contact only while the button is down.
+//!
+//! The node speaks protocol A (no ABS_MT_SLOT), and protocol A has no
+//! hover: a frame is a contact when it holds a position and the
+//! SYN_MT_REPORT that closes the contact. libinput begins a touch for
+//! every contact of such a device. Until 2026-12-08 the mirror put the
+//! marker into every frame of the node, so the first pointer move
+//! without a button began a touch that nothing ended.
+//!
+//! The tests below feed pointer events to `push_input_event` and read
+//! the touchscreen node's queue.
+
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+use crate::drivers::input::event::{
+    InputEvent, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_X, ABS_Y, BTN_LEFT, BTN_TOUCH, EV_ABS,
+    EV_KEY, EV_SYN, SYN_MT_REPORT, SYN_REPORT,
+};
+use crate::drivers::input::evdev::{push_input_event, EVDEV_TOUCHSCREEN};
+use super::{test_fail, test_group_start, test_pass};
+
+/// (type, code, value)
+type Ev = (u16, u16, i32);
+
+fn ev(type_: u16, code: u16, value: i32) -> InputEvent {
+    InputEvent {
+        type_,
+        code,
+        value,
+        ..InputEvent::default()
+    }
+}
+
+/// Feed pointer events to the input layer and return what the
+/// touchscreen node queued.
+fn feed(events: &[Ev]) -> Option<Vec<Ev>> {
+    let touchscreen = EVDEV_TOUCHSCREEN.get()?;
+    for (type_, code, value) in events {
+        push_input_event(true, ev(*type_, *code, *value));
+    }
+    let mut queued = Vec::new();
+    while let Some(event) = touchscreen.pop_event() {
+        queued.push((event.type_, event.code, event.value));
+    }
+    Some(queued)
+}
+
+fn position(x: i32, y: i32) -> Vec<Ev> {
+    vec![
+        (EV_ABS, ABS_MT_POSITION_X, x),
+        (EV_ABS, ABS_MT_POSITION_Y, y),
+    ]
+}
+
+fn check(name: &str, got: Option<Vec<Ev>>, expected: &[Ev]) -> bool {
+    match got {
+        Some(got) if got.as_slice() == expected => {
+            test_pass(name);
+            true
+        }
+        Some(got) => {
+            test_fail(name, &format!("queued {:?}, expected {:?}", got, expected));
+            false
+        }
+        None => {
+            test_fail(name, "no touchscreen device");
+            false
+        }
+    }
+}
+
+pub fn test_touchscreen_frames() {
+    test_group_start("evdev touchscreen frames");
+    let syn: Ev = (EV_SYN, SYN_REPORT, 0);
+    let marker: Ev = (EV_SYN, SYN_MT_REPORT, 0);
+    let empty: [Ev; 0] = [];
+
+    let got = feed(&[(EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 200), syn]);
+    check("a frame with the button up queues nothing", got, &empty);
+
+    let mut expected = position(100, 200);
+    expected.extend([(EV_KEY, BTN_TOUCH, 1), marker, syn]);
+    let got = feed(&[
+        (EV_ABS, ABS_X, 100),
+        (EV_ABS, ABS_Y, 200),
+        (EV_KEY, BTN_LEFT, 1),
+        syn,
+    ]);
+    let opened = check("the frame that presses the button opens a contact", got, &expected);
+    if !opened {
+        return; // the button state is unknown from here on
+    }
+
+    let mut expected = position(300, 400);
+    expected.extend([marker, syn]);
+    let got = feed(&[(EV_ABS, ABS_X, 300), (EV_ABS, ABS_Y, 400), syn]);
+    check("a frame with the button down carries the contact", got, &expected);
+
+    let got = feed(&[(EV_KEY, BTN_LEFT, 0), syn]);
+    check(
+        "the frame that releases the button ends the contact",
+        got,
+        &[(EV_KEY, BTN_TOUCH, 0), syn],
+    );
+
+    let got = feed(&[(EV_ABS, ABS_X, 500), (EV_ABS, ABS_Y, 600), syn]);
+    check("after the release a frame queues nothing", got, &empty);
+
+    let mut expected = position(500, 600);
+    expected.extend([(EV_KEY, BTN_TOUCH, 1), marker, syn]);
+    let got = feed(&[(EV_KEY, BTN_TOUCH, 1), syn]);
+    let reopened = check(
+        "a press without a position in its frame opens at the last position",
+        got,
+        &expected,
+    );
+    if !reopened {
+        return;
+    }
+
+    let got = feed(&[(EV_KEY, BTN_TOUCH, 0), syn]);
+    check(
+        "BTN_TOUCH ends the contact as BTN_LEFT does",
+        got,
+        &[(EV_KEY, BTN_TOUCH, 0), syn],
+    );
+}

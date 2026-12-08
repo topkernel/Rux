@@ -22,6 +22,11 @@ pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
 /// Sync event
 pub const EV_SYN: u16 = 0x00;
+/// End of a frame (`SYN_REPORT`)
+pub const SYN_REPORT: u16 = 0x00;
+/// End of one contact inside a frame, protocol A of the multi-touch
+/// protocol (`SYN_MT_REPORT`)
+pub const SYN_MT_REPORT: u16 = 0x02;
 /// Miscellaneous event
 pub const EV_MSC: u16 = 0x04;
 
@@ -59,6 +64,8 @@ pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 
 /// Mouse left button
 pub const BTN_LEFT: u16 = 0x110;
+/// Contact is down (`BTN_TOUCH`)
+pub const BTN_TOUCH: u16 = 0x14a;
 /// Mouse right button
 pub const BTN_RIGHT: u16 = 0x111;
 /// Mouse middle button

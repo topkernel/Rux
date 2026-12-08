@@ -364,6 +364,8 @@ pub mod ext4_reservation;
 #[cfg(feature = "unit-test")]
 pub mod evdev_absinfo;
 #[cfg(feature = "unit-test")]
+pub mod evdev_touch_frame;
+#[cfg(feature = "unit-test")]
 pub mod link;
 #[cfg(feature = "unit-test")]
 pub mod pipe2;
@@ -789,6 +791,9 @@ pub fn run_all_tests() {
     ext4_reservation::test_ext4_write_reservation();
 
     evdev_absinfo::test_evdev_absinfo_request();
+
+    test_group_start("evdev_touch_frame");
+    evdev_touch_frame::test_touchscreen_frames();
 
     test_group_start("link");
     link::test_link();
