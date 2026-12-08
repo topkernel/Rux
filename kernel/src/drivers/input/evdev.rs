@@ -1584,6 +1584,20 @@ pub fn push_input_event(is_pointer: bool, event: InputEvent) {
         if let Some(ts) = evdev_touchscreen() {
             let ev_type = event.type_;
             let ev_code = event.code;
+            // The node speaks protocol A (type A): it declares no
+            // ABS_MT_SLOT, so every contact of a frame ends with
+            // SYN_MT_REPORT and the frame ends with SYN_REPORT. A reader
+            // that converts protocol A to slots (mtdev, which libinput
+            // uses for a device without ABS_MT_SLOT) counts a contact
+            // only at its SYN_MT_REPORT; a frame without it carries no
+            // contact, and no touch ever begins. Until 2026-12-08 this
+            // mirror sent none.
+            if ev_type == 0 && ev_code == 0 {
+                let mut end_of_contact = event;
+                end_of_contact.code = 2; // SYN_MT_REPORT
+                end_of_contact.value = 0;
+                ts.push_event(end_of_contact);
+            }
             let mut ts_event = event;
             if ev_type == 1 && ev_code == 0x110 {
                 // EV_KEY / BTN_LEFT -> BTN_TOUCH
