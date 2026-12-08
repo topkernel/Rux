@@ -748,6 +748,24 @@ Rules:
     path from argv by the guest probe. A string reader outside the
     common one needs a guest test that passes the string as an
     argument (`inotify_timeline --selftest`).
+12. A relative symlink target is resolved against the directory that
+    holds the link, the way user space does it: `realpath(3)` calls
+    `readlink(2)` on every prefix and pops `..` off the path it has
+    built so far. Count the `..` from the link's own directory, never
+    from the link. The kernel's walk is no check for this: it answers
+    `..` at the filesystem root by staying there, so a target with one
+    `..` too many passes every stat(2) through the link and fails only
+    for a program that resolves the path itself. History
+    (2026-12-08, fs/sysfs.rs): `/sys/devices/virtual` was the link
+    `../../class` (two levels up from `/sys/devices` is the root
+    directory) and `/sys/dev/char/{5:1,4:0}` had three `..`; the input
+    devices of the OH image sat behind the first, so `realpath(3)` of
+    `/sys/dev/char/13:64` and of `<syspath>/uevent` answered ENOENT,
+    the image's input service got no udev device for an event node and
+    never opened one, while `lstat(2)` of the same paths succeeded from
+    the console. The suite test `sysfs links` follows every link of the
+    sysfs tree that way; a link outside sysfs needs the same check for
+    its own tree.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -771,6 +789,9 @@ Review for:
 - [ ] A user string read outside the common path reader: is only the
       pointer range-checked, and does a guest test pass the string as an
       argument?
+- [ ] Any new symlink: does its target stay inside the filesystem when
+      `..` is popped from the link's directory (suite test `sysfs links`
+      walks the sysfs tree)? A stat(2) through the link proves nothing.
 
 ## 6. Error handling and panic discipline
 

@@ -4313,3 +4313,92 @@ rule for functional fixes).
    `systemd-localed` once with a signal, and `systemd-timesyncd` is
    killed by its watchdog three minutes after it starts. Present before
    the clock was fixed as well.
+
+## Sysfs link round (2026-12-08): a link that resolved only in the
+## kernel's walk kept the input service from every event node
+## (irqstack lane)
+
+**The defect (safe code, ABI class).** A relative symlink resolves
+against the directory that holds it. Three sysfs links had one `..`
+too many for that rule: `/sys/devices/virtual -> ../../class` (two
+levels up from `/sys/devices` is the root directory, so the target
+named `/class`), `/sys/dev/char/5:1 -> ../../../class/tty/console`
+and `/sys/dev/char/4:0 -> ../../../class/tty/tty0` (three levels up
+from `/sys/dev/char`). The kernel's own walk answers `..` at the
+filesystem root by staying there, so every lookup through these links
+succeeded. User space resolves component by component (`realpath(3)`
+calls `readlink(2)` on every prefix and pops `..` off what it has
+built) and answered ENOENT.
+
+**Consequence.** The input devices of the OH image sat behind the
+first link: `/sys/dev/char/13:64 -> ../../devices/virtual/input/
+input0/event0`. The image's libinput builds its udev device for an
+event node from that link with `realpath(3)`, and the image's libudev
+shim reads every property file the same way. The input service
+therefore never opened an event node.
+
+**Evidence, before.** Guest console, uptime 299 s (kernel with the
+three earlier fixes of the day, OH image):
+`realpath /sys/dev/char/13:64` and `realpath /sys/class/input/event0`
+answer "No such file or directory"; `lstat` and `readlink` of
+`/sys/devices/virtual/input/input0/event0` succeed;
+`/sys/devices/virtual` is a link with the target `../../class`. The
+input service (pid 450) has 30 fds 205 s after boot, none under
+`/dev/input`; its log holds `OnDeviceAdded` for event0, event1 and
+event2 and no `open_restricted` line (490 s after boot on an earlier
+boot the same state, with "The error path is, error:No such file or
+directory").
+
+**What was ruled out first.** A stale negative dentry for the event
+nodes: a probe started at 0.41 s of uptime in the root mount
+namespace lists `event0 event1 event2` under `/dev/input` and gets
+EINVAL from `readlink` on all three from 0.42 s to 22.8 s, without
+one change. A second probe, started as a sandboxed service (the input
+service runs in the system sandbox), sees the same. The nodes were
+fine; the sysfs path behind them was not.
+
+**The fix.** The input devices follow the layout the reference kernel
+gives a device without a parent device: the `input_dev` and event
+node directories live under `/sys/devices/virtual/input/`, the links
+in `/sys/class/input` and `/sys/dev/char` point at them, and
+`/sys/devices/virtual` is a directory. The classes that keep their
+device directories under `/sys/class` (net, tty, block, drm,
+graphics) have one link each inside it with a target that resolves
+from there. The two tty links lose one `..`. DEVPATH is now the
+directory's own path, so the coldboot replay's "add" events for input
+nodes carry the same DEVPATH as the registration events.
+
+**Pinned by.** Suite `sysfs links` (kernel/src/tests/sysfs_links.rs):
+it follows every link of the sysfs tree the way user space does and
+fails on a path that leaves the filesystem, and it pins the input
+layout (five checks). Negative check, suite on the tree before the
+fix with the test added: `9 of 30 links leave the filesystem` (the
+three `/sys/class/input` links, the three `/sys/dev/char` input
+links, `virtual`, `5:1`, `4:0`), `/sys/devices/virtual` reported as a
+link. Rule 12 and a checklist item in coding-standards.md section 5.
+
+**After.** Same image, kernel with the fix, uptime 55 s:
+`realpath /sys/dev/char/13:64` and `realpath /sys/class/input/event0`
+answer `/sys/devices/virtual/input/input0/event0`;
+`realpath /sys/dev/char/5:1` answers `/sys/class/tty/console`. The
+input service (pid 464) logs `open_restricted` with a file
+descriptor for event0, event1 and event2 (fd 20, 6, 21) and keeps
+event0 (keyboard) and event1 (pointer) open. Suite 2450/2450 on
+x86_64. Performance gate and the riscv64 and aarch64 regression boots
+were not run for this change.
+
+**Leftovers.**
+1. The event node of the touchscreen (event2, fd 21) is closed again
+   by libinput right after the open (`close_restricted fd:21`). The
+   device reports no input property: the uevent file says `PROP=0`
+   and `EVIOCGPROP` answers zero, where a direct-input device carries
+   INPUT_PROP_DIRECT. Next round.
+2. The kernel's walk answers `..` at a mount root by staying inside
+   the filesystem; the reference moves to the parent mount. The three
+   links were the only place that relied on it (the link walk now
+   passes). The walk itself was not changed.
+3. The net, tty, block, drm and graphics classes still keep their
+   device directories under `/sys/class/<class>/<name>`; the reference
+   keeps them under `/sys/devices/virtual/<class>/<name>` or a bus
+   path and links them from `/sys/class`. Their DEVPATHs are
+   `/class/...` spellings.
