@@ -1086,6 +1086,15 @@ pub(crate) fn shmem_instance() -> &'static TmpfsSuperBlock {
     crate::fs::edges::static_ref_unchecked(sb)
 }
 
+/// An unlinked regular file of the internal tmpfs instance (the
+/// reference's __shmem_file_setup): mode 0777, size 0, seals F_SEAL_SEAL.
+/// `name` is kept on the node only; no directory lists it.
+pub(crate) fn shmem_file_setup(name: &[u8]) -> Arc<TmpfsNode> {
+    let node = shmem_instance().new_node(name.to_vec(), TmpfsType::RegularFile);
+    *node.mode.lock() = InodeMode::S_IFREG | 0o777;
+    node
+}
+
 /// Is `file` a regular file of the internal tmpfs instance (the
 /// reference's shmem_file: the files of memfd_create)? Seals are defined
 /// on these files only.

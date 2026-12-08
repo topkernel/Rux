@@ -8103,9 +8103,8 @@ pub fn sys_futex_handler(args: &[u64; 6]) -> i64 {
                                                 &crate::fs::pipe::PIPE_OPS,
                                             ) {
                                                 "pipe".into()
-                                            } else if core::ptr::eq(
-                                                p,
-                                                &crate::fs::memfd::MEMFD_FILE_OPS,
+                                            } else if crate::fs::memfd::is_memfd_file(
+                                                f.as_ref(),
                                             ) {
                                                 "memfd".into()
                                             } else if core::ptr::eq(

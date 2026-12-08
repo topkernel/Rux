@@ -456,6 +456,7 @@ pub mod stub_devices;
 #[cfg(feature = "unit-test")]
 pub mod opath_device;
 pub mod ptrace_peek;
+pub mod memfd_shmem;
 
 // ===== a datagram socket's peer close is not EOF =====
 #[cfg(feature = "unit-test")]
@@ -1052,6 +1053,10 @@ pub fn run_all_tests() {
     // a ptrace peek request (tests/ptrace_peek.rs): the result is 0 and the
     // word is in the tracer's buffer, -1 and -2 included.
     ptrace_peek::test_ptrace_peek();
+    // A memfd is an unlinked file of the internal tmpfs instance and its
+    // seals are the shmem seals (tests/memfd_shmem.rs): what each seal
+    // stops, and what it leaves alone.
+    memfd_shmem::test_memfd_shmem();
 
     // a datagram socket's peer close (tests/unix_dgram_peer_close.rs):
     // no EOF on the surviving end, ECONNREFUSED for a send to the peer

@@ -298,11 +298,6 @@ pub fn test_fileops_caps() {
         Expect { read: true, write: true, lseek: true, close: true, poll: false, read_at: false },
     );
     check(
-        "memfd file caps",
-        &crate::fs::memfd::MEMFD_FILE_OPS,
-        Expect { read: true, write: true, lseek: true, close: true, poll: false, read_at: false },
-    );
-    check(
         "selinuxfs file caps",
         &crate::fs::selinuxfs::SELINUXFS_FILE_OPS,
         Expect { read: true, write: true, lseek: false, close: false, poll: false, read_at: true },
