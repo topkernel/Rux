@@ -94,10 +94,16 @@ QEMU="${QEMU:-qemu-system-x86_64}"
 # its 720x400 text surface instead of the guest's scanout. With the VGA
 # gone and the gpu named, `screendump oh.ppm ohgpu` captures the
 # virtio-gpu console: P6 720 1280 once the kernel sets the scanout.
+#
+# zoom-to-fit (gui mode): the 720x1280 scanout is scaled to the drawing
+# area. Without it the area keeps one guest pixel per screen pixel and
+# shows the top left part of the scanout only (measured 2026-12-09,
+# QEMU 10.2: window 382x708 shows 382x680 guest pixels of the lock
+# screen; with the flag the whole screen is in the window).
 OH_GPU="-device virtio-gpu-pci,id=ohgpu,xres=720,yres=1280"
 case "$MODE" in
     console) DISP="-display none $OH_GPU -vga none" ;;
-    gui)     DISP="-display gtk $OH_GPU -vga none" ;;
+    gui)     DISP="-display gtk,zoom-to-fit=on $OH_GPU -vga none" ;;
     debug)   DISP="-display none -s -S $OH_GPU -vga none" ;;
     *) echo "unknown mode: $MODE" >&2; exit 1 ;;
 esac
