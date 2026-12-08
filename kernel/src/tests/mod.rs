@@ -457,6 +457,9 @@ pub mod stub_devices;
 pub mod opath_device;
 pub mod ptrace_peek;
 pub mod memfd_shmem;
+// ===== the size of the next message on an AF_UNIX socket =====
+#[cfg(feature = "unit-test")]
+pub mod unix_msg_size;
 
 // ===== a datagram socket's peer close is not EOF =====
 #[cfg(feature = "unit-test")]
@@ -1057,6 +1060,10 @@ pub fn run_all_tests() {
     // seals are the shmem seals (tests/memfd_shmem.rs): what each seal
     // stops, and what it leaves alone.
     memfd_shmem::test_memfd_shmem();
+    // The size of the next message on an AF_UNIX socket and the
+    // credentials of an accepted connection (tests/unix_msg_size.rs):
+    // systemd-udevd's control channel depends on all three answers.
+    unix_msg_size::test_unix_msg_size();
 
     // a datagram socket's peer close (tests/unix_dgram_peer_close.rs):
     // no EOF on the surviving end, ECONNREFUSED for a send to the peer

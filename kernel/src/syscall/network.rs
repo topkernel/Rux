@@ -4688,6 +4688,44 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
                 };
             }
         }
+        // An AF_UNIX datagram or seqpacket socket has no total-length
+        // special case in the reference: a receive of zero bytes goes
+        // through the queue like any other (waits for a record, or
+        // EAGAIN, when the queue is empty; without MSG_PEEK it consumes
+        // the record), and the return value is the record's full length
+        // under MSG_TRUNC and 0 without it (af_unix.c __unix_dgram_recvmsg:
+        // "err = (flags & MSG_TRUNC) ? skb->len - skip : size"). This is
+        // systemd's size probe, next_datagram_size_fd(), and until
+        // 2026-12-09 it answered 0 here, which systemd takes for a
+        // disconnected peer: systemd-udevd dropped every udevadm control
+        // message for that reason. Streams keep the immediate 0 (the
+        // reference's unix_stream_read_generic returns at once for an
+        // empty buffer).
+        if let Some((usock, file_nonblock)) = crate::net::unix::unix_file_of_file(&file) {
+            if matches!(
+                usock.kind,
+                crate::net::unix::UnixKind::Dgram | crate::net::unix::UnixKind::Seqpacket
+            ) {
+                let peek = (flags & MSG_PEEK) != 0;
+                let deadline = usock.rcvtimeo_deadline();
+                return match crate::net::unix::unix_recv_ctl(
+                    &usock,
+                    &mut [],
+                    file_nonblock || (flags & MSG_DONTWAIT) != 0,
+                    deadline,
+                    peek,
+                ) {
+                    Ok(r) => {
+                        if (flags & MSG_TRUNC_PROBE) != 0 {
+                            r.orig_len as i64
+                        } else {
+                            r.len as i64
+                        }
+                    }
+                    Err(e) => e as i64,
+                };
+            }
+        }
         return 0;
     }
 
