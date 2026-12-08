@@ -466,6 +466,9 @@ pub mod syscall_memory;
 pub mod syscall_time;
 #[cfg(feature = "unit-test")]
 pub mod time_units;
+// x86_64 only, see the call site in run_all_tests.
+#[cfg(all(feature = "unit-test", feature = "x86_64"))]
+pub mod wake_timer_state;
 #[cfg(feature = "unit-test")]
 pub mod timer_wheel;
 #[cfg(feature = "unit-test")]
@@ -895,6 +898,21 @@ pub fn run_all_tests() {
     // 64-bit products used to saturate at 1844.674 s.
     time_units::test_time_unit_conversions();
     time_units::test_ticks_to_nanoseconds();
+
+    // The park check's view of a sleeper's wake timer
+    // (tests/wake_timer_state.rs): taken by a fire is not lost.
+    //
+    // x86_64 only. The test waits for its probe thread to be woken and
+    // scheduled wherever the wake places it. On riscv64 the unit-test
+    // kernel runs the suite before the secondaries leave
+    // secondary_cpu_entry (they spin there until boot completes), and a
+    // wake whose target CPU is one of them never completes: the suite
+    // sat here for its whole 200 s budget (2026-12-07; through gdb the
+    // probe was still INTERRUPTIBLE on cpu 0 after the timer's wake and
+    // kthread_stop's). Left as it is — the gate for that platform is
+    // the minimal-system boot, not this suite.
+    #[cfg(feature = "x86_64")]
+    wake_timer_state::test_wake_timer_state();
 
     test_group_start("timer-wheel");
     timer_wheel::test_timer_wheel();

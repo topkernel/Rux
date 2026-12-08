@@ -546,11 +546,26 @@ Rules:
    switched first and the slot swapped later, an `Arc::new` in between;
    3 children exec'ing /bin/true died at `_start` with cr2=0 in 3950
    execs of one boot (the entry address decoded through the parent's
-   image), and 0 in 908,159 execs across 7 fixed boots.
+    image), and 0 in 908,159 execs across 7 fixed boots.
+9. A sleeper is refused its park only when its wake timer left the
+    wheel without a fire. The sweep takes a due entry out under the
+    timer lock and wakes the sleeper after releasing it, so a fired
+    timer is for a moment neither pending nor delivered:
+    `timer::wake_timer_state` tells `Fired` from `Gone` (the sweep
+    publishes the fired id in the critical section that removes the
+    entry), and `__schedule` panics on `Gone` only. Incident
+    (2026-12-07): the check read "no longer in the wheel" as "wake
+    lost" and panicked three boots on a wake that was on its way
+    (`NSLPARK-DEAD-TIMER`: a 20 µs nanosleep loop, and two service
+    starts of 2026-12-06). A wake refused while its target is still
+    sleeping panics where it happens (`W2-ENQ-REFUSED-SLEEPING`).
 
 Review for:
 - [ ] Any path that re-links a task, rewrites a current slot or
       releases an ownership mark on suspicion instead of BUGging?
+- [ ] Any check that concludes "lost" from the absence of a pending
+      object: are the removal and its delivery one step, and if not,
+      where is the in-flight case told apart?
 - [ ] Any wake that re-links or resumes a RUNNING task with PF_EXITING
       set, or that refuses a sleeping one?
 - [ ] Any half-write of the ownership qword?
@@ -792,9 +807,33 @@ Rules:
 5. Panic-class findings get the fix FIRST, then the filing.
 6. Coverage work runs on its own worktree (cov-metrics pattern) so
    measurements don't fight foreign sessions for shared images.
+7. The unit-test kernel's runner is a pid-0 context that is not on the
+   run queue. A voluntary `schedule()` in it (`yield_cpu()` included)
+   while another task is runnable switches away from it and returns
+   only when that task stops being runnable. A kernel thread a test
+   spawns must therefore park or exit, never spin on `yield_cpu()`; the
+   runner waits with a bounded busy loop (`wait_until` in
+   `tests/wake_timer_state.rs`), since what it waits for runs in
+   interrupt context. A suite that stops at a test group's title line,
+   one CPU busy and the rest idle, is this (2026-12-07, three boots).
+8. A test that waits for a woken thread to run wherever the wake placed
+   it is registered on x86_64 only. On riscv64 the unit-test kernel runs
+   the suite before the secondaries leave `secondary_cpu_entry` (they
+   spin there until boot completes), so a wake whose target CPU is a
+   secondary never completes: the wake-timer-state test held that
+   platform's suite for its whole 200 s budget while it passed three
+   x86_64 runs (2026-12-07; through gdb the probe was still
+   INTERRUPTIBLE after the timer's wake and `kthread_stop`'s). Register
+   it under `#[cfg(feature = "x86_64")]` with the reason at the call site
+   (`tests/mod.rs`, `run_all_tests`). The wake path itself is left as it
+   is: the gate for riscv64/aarch64 is the minimal-system boot.
 
 Review for:
 - [ ] Tests in kernel/src/tests/? Gate green?
+- [ ] Any thread a test spawns: does it park or exit? Does the runner
+      yield while that thread is runnable?
+- [ ] A test that waits for a woken thread: x86_64-only, reason at the
+      call site?
 - [ ] Guest sources tarballed, not loose?
 - [ ] New failure rerun 2x isolated before regression is claimed?
 - [ ] New fuzz findings quantified and filed?

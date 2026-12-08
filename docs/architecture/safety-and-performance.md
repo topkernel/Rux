@@ -3878,7 +3878,7 @@ cross gcc.
 1. CLOSED — the same product the other way round: the lockup detectors'
    `now_ns()` multiplied the tick count by 1e9 in 64 bits and stopped at
    1844.674 s (part 2 below).
-2. OPEN — during the cost runs the fixed guest hit the park check's
+2. CLOSED — during the cost runs the fixed guest hit the park check's
    `NSLPARK-DEAD-TIMER` panic in a 20 µs `nanosleep` loop, just after
    uptime 2055 s. The same panic is in two console logs of 2026-12-06
    taken with kernels that do not contain this change, during `snapd`
@@ -3952,3 +3952,90 @@ not checked.
 Unit tests: x86_64 suite 2361/2361, three runs; riscv64 suite
 2539/2539 on the rerun (the first final-tree run stalled in the
 wake-timer-state test group — leftover 3 of the next section).
+
+## Park-check round (2026-12-07): the scheduler's check for a lost
+## wake panicked on a wake that was on its way
+
+**The defect (safe code, logic class: a detector that read one fact as
+another).** `__schedule` refuses to let a timed sleeper park when the
+one-shot wake timer it is armed with is no longer in the wheel. That
+was taken for "the timer fired and its wake never reached this task"
+(the NO-HEAL round of 2026-12-04 turned the old repair into this
+panic). The sweep removes a due entry under the timer lock and wakes
+the sleeper only after releasing it, so for a short time a fired timer
+is out of the wheel and its wake in flight. The check could not tell
+the two apart.
+
+**Why only the benign case was left.** The shadow the check reads is
+set by `nanosleep_impl` alone, and that function looks at its timer one
+last time before it calls `schedule()` (the `pending()` gate, in since
+2026-11-18) and re-arms whenever the entry is gone. So by the time the
+scheduler looks, an entry that left the wheel was taken by a fire after
+that last look — and the task has been marked INTERRUPTIBLE since
+before that look, so the wake lands as after any other wake that races
+a park (the state transition under the GRQ lock; the reference counts
+on the same thing in `hrtimer_wakeup` against `__schedule`). A wake
+that is refused while its target is still sleeping panics where it
+happens (`W2-ENQ-REFUSED-SLEEPING` in `Task::wake_up_impl`).
+
+**Consequence.** A kernel panic for a sleep that would have completed.
+It needs the timer to fire inside the window between the sleeper's last
+look and the scheduler's, so the sleeper has to be held up for the
+length of its sleep in between — as when the host deschedules the
+vCPU. Three boots in this host's console logs: two of 2026-12-06 with
+kernels that contain none of this round's changes, during `snapd` and
+service start, and one of 2026-12-07 in a 20 µs `nanosleep` loop (one
+panic in at most 40,000 sleeps under two loaded guests; none in 2.4
+million in a quiet one).
+
+**The fix.** The sweep publishes the id of each wake timer it takes
+into the fire-side map `FWHOW_ID`, in the critical section that removes
+the entry. `timer::wake_timer_state` answers under the same lock:
+`Pending`, `Fired` (taken by a fire) or `Gone` (no fire took it). The
+park check panics on `Gone` only; on `Fired` the task parks as the
+reference does, and the in-flight wake makes it runnable once the GRQ
+lock is released.
+
+**Pinned by.** `kernel/src/tests/wake_timer_state.rs` (9 asserts),
+through the live wheel: an armed timer is `Pending`; one its owner
+deleted is `Gone`; one the sweep took is `Fired` and no longer
+pending; an id that was never armed is `Gone`.
+
+**After.** The final tree on the Ubuntu 24.04 image (8 CPUs, KVM): 16
+rounds of 200,000 `nanosleep` calls of 20 µs, 3.2 million sleeps on one
+boot, with the 1844.674 s point between rounds 14 and 15 (23:28:12 and
+23:30:14) — no NSLPARK-DEAD-TIMER and no other panic. The unfixed kernel
+showed one such panic in at most 40,000 sleeps under load (2026-12-07);
+at that rate about 80 were due in 3.2 million. The same boot passed the
+timer checks of the overflow round at 1938 s of uptime. Unit tests:
+x86_64 suite 2361/2361, three runs before the test's registration was
+narrowed and one after; riscv64 suite 2539/2539 on that rerun.
+
+**Leftovers.**
+1. Note — `FWHOW_ID` is a direct map keyed by the id's low 14 bits. A
+   different wake timer with the same low bits that fires between this
+   timer's fire and the park check would make the check read `Gone`
+   and panic falsely; that takes 16,384 arms inside a window of
+   microseconds, and the failure is loud.
+2. Note — the first form of the test starved the suite in three boots:
+   the unit-test kernel's runner is a pid-0 context that is not on the
+   run queue, so a voluntary `schedule()` in it with another task
+   runnable switches away and comes back only when that task stops
+   being runnable, and the test's thread spun on `yield_cpu()` (the
+   console stopped at the group's title line; under the gdb stub the
+   thread was on one CPU, seven were idle, and a dump of the guest's
+   memory held no return address of the test function on any stack).
+   The thread parks and exits on its wake now, and the runner's waits
+   do not call the scheduler. `tests/sleep_wakeup.rs` has the runner
+   yield before its probe parks, the same exposure for the few
+   iterations before the park.
+3. Open, not chased (user direction of 2026-12-07: platforms other than
+   x86_64+KVM need the minimal system to boot) — on riscv64 the
+   unit-test kernel runs the suite before the secondaries leave
+   `secondary_cpu_entry`, so a wake whose target CPU is a secondary
+   never completes. The wake-timer-state test held that platform's
+   suite for its whole 200 s budget (the first final-tree run); through
+   the gdb stub the probe thread was still INTERRUPTIBLE on cpu 0 after
+   the timer's wake and `kthread_stop`'s, and the three secondaries
+   were in the entry spin. The test is registered on x86_64 only. The
+   riscv64 minimal-system boot regression passes (6/6, 0 panics).

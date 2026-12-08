@@ -4032,26 +4032,37 @@ fn __schedule(preempt: bool) {
     } else {
         prev_state == TaskState::new(TaskState::RUNNING)
     };
-    // Timed-sleep park adjudication: a task carrying a timed-sleep
-    // shadow whose wheel entry is GONE while its state is still SLEEPING
-    // is about to park with NO live waker — the timer fired and its wake
-    // never reached this task (the delivery hole the nanosleep-loss
-    // family captured).
+    // Timed-sleep park check. A task about to park carries the id of
+    // the one-shot wake timer it armed (`nanosleep_impl`'s shadow), and
+    // its own last look found that timer pending just before it called
+    // schedule(). So here the timer is in one of three states
+    // (`timer::wake_timer_state`):
     //
-    // NO-HEAL (2026-12-04): the old code flipped the task back to
-    // RUNNING here (NSLPARK_RESCUED) so the wait loop re-armed — healing
-    // the symptom while the timer-delivery hole stayed open. The
-    // reference never reaches this shape: hrtimer_nanosleep checks
-    // t.task BEFORE schedule() (a consumed sleeper never parks), and its
-    // timer wake transitions the state under pi_lock, so __schedule's
-    // prev_running check already covers the race window. Panic and fix
-    // the delivery hole.
+    //   Pending  its fire is ahead.
+    //   Fired    a fire took it since that look. The sweep removes a
+    //            due entry under the timer lock and wakes the sleeper
+    //            only after releasing it, so a fired timer's wake is in
+    //            flight or has landed. An in-flight wake finds this task
+    //            sleeping once the GRQ lock is released below, as after
+    //            any other wake that races a park; the reference counts
+    //            on the same thing (hrtimer_wakeup's wake_up_process
+    //            against __schedule's state read, both under the run
+    //            queue lock). Not a lost wake.
+    //   Gone     no fire took it, and nothing else will: nothing is left
+    //            to wake the sleeper.
+    //
+    // NO-HEAL (2026-12-04): the old code flipped a sleeper with no
+    // wake timer back to RUNNING (NSLPARK_RESCUED) so the wait loop
+    // re-armed. From then on the check panicked whenever the entry was
+    // no longer in the wheel, and that included Fired: three boots died
+    // in NSLPARK-DEAD-TIMER with the wake on its way (two service
+    // starts of 2026-12-06, and a 20 µs nanosleep loop on 2026-12-07).
+    // Only Gone is the lost wake, and it panics.
     //
     // (A non-sleeping prev with a stale shadow — the terminal deschedule
     // path re-entering schedule() with records from the dying task's
     // earlier timed sleeps — is NOT a violation: clear the record, the
-    // same bookkeeping the dying task's own path owes. Only a genuinely
-    // SLEEPING prev with a dead wake timer is the delivery hole.)
+    // same bookkeeping the dying task's own path owes.)
     if !prev_running && prev_pid != 0 {
         let kind = prev_t
             .timed_sleep_kind
@@ -4063,15 +4074,10 @@ fn __schedule(preempt: bool) {
             // grq-lock-1st: checkpoint before the TIMER_TABLE lock (the
             // one nested lock the schedule path takes under the GRQ).
             grq_site_mark_fp_at(cpu_id, grq_site(GRQ_CALLER_SCHED, GRQ_STEP_NESTED_LOCK));
-            if id != 0 && !crate::timer::timer_pending(id) {
-                if prev_t.state().is_sleeping() {
-                    panic!(
-                        "NSLPARK-DEAD-TIMER: sleeping pid={} parks with a consumed wake timer id={} kind={} (timer wake was lost — fix the delivery hole, do not rescue the park)",
-                        prev_pid,
-                        id,
-                        kind
-                    );
-                } else {
+            if id != 0 {
+                let wake_timer = crate::timer::wake_timer_state(id);
+                let pending = matches!(wake_timer, crate::timer::WakeTimerState::Pending);
+                if !pending && !prev_t.state().is_sleeping() {
                     // SAFETY: prev is this CPU's current task; clearing its
                     // own stale sleep-timer record (a dying task that is
                     // not in a sleep at all).
@@ -4081,6 +4087,13 @@ fn __schedule(preempt: bool) {
                     prev_t
                         .timed_sleep_kind
                         .store(crate::timer::TSLEEP_NONE, core::sync::atomic::Ordering::Relaxed);
+                } else if matches!(wake_timer, crate::timer::WakeTimerState::Gone) {
+                    panic!(
+                        "NSLPARK-DEAD-TIMER: sleeping pid={} parks with wake timer id={} kind={} that left the wheel without a fire (nothing is left to wake it — do not rescue the park)",
+                        prev_pid,
+                        id,
+                        kind
+                    );
                 }
             }
         }

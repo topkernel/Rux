@@ -534,6 +534,42 @@ pub fn timer_pending(id: u64) -> bool {
     table.contains(id)
 }
 
+/// Where a timed sleeper's wake timer is, for the scheduler's park
+/// check (`__schedule`). The sleeper's own last look found it pending a
+/// moment before, so it can be in one of three places:
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WakeTimerState {
+    /// Still in the wheel; its fire is ahead.
+    Pending,
+    /// Taken by a fire. The sweep holds its token and the wake is in
+    /// flight or has been attempted; the sleeper's task state says
+    /// which, exactly as after any other wake that races a park.
+    Fired,
+    /// Gone, and no fire took it: nothing will wake the sleeper.
+    Gone,
+}
+
+/// [`timer_pending`] with the reason when the timer is no longer
+/// pending.
+///
+/// The sweep publishes a fired wake timer's id into `FWHOW_ID` under
+/// the table lock, in the same critical section that removes the entry
+/// (`run_wheel_sweep`), so the two reads below are one observation.
+/// Timer ids are never reused, and the map's slot is the id's low 14
+/// bits: the id read back is this timer's unless 16384 timers were
+/// armed and fired between its own fire and this call.
+pub fn wake_timer_state(id: u64) -> WakeTimerState {
+    let table = TIMER_TABLE.lock_irqsave();
+    if table.contains(id) {
+        return WakeTimerState::Pending;
+    }
+    if FWHOW_ID[(id as usize) & FWHOW_MASK].load(Ordering::Acquire) == id {
+        WakeTimerState::Fired
+    } else {
+        WakeTimerState::Gone
+    }
+}
+
 /// Query a pending timer's absolute state.
 ///
 /// Returns `Some((expires_jiffies, interval_jiffies))` while the timer is
@@ -752,8 +788,23 @@ fn run_wheel_sweep(
         let now = Now::new(current, now_time);
         let mut table = TIMER_TABLE.lock_irqsave();
         table.advance(now);
-        buf.with(|mut row| table.collect(now, &mut row[..]))
-            .unwrap_or(0)
+        let n = buf
+            .with(|mut row| table.collect(now, &mut row[..]))
+            .unwrap_or(0);
+        // A wake timer leaves the wheel here and is woken further down,
+        // after the lock: in between it is neither pending nor delivered.
+        // Publish its id under the lock that removed it, so a reader
+        // holding the same lock can tell "taken by a fire" from "gone
+        // with no fire" (`wake_timer_state`, read by the scheduler's
+        // park check).
+        buf.with(|row| {
+            for token in &row[..n] {
+                if matches!(token.action, Action::Wake { .. }) {
+                    FWHOW_ID[(token.id as usize) & FWHOW_MASK].store(token.id, Ordering::Relaxed);
+                }
+            }
+        });
+        n
     }; // TIMER_TABLE released here
 
     // Refresh the earliest-hres view: fired/removed timers may have been
@@ -899,10 +950,10 @@ fn deliver_fired(expired: &[FiredToken], _ctx: SoftirqCtx) {
                 if !task.is_null() {
                     let ok = crate::sched::wake_up_process(task);
                     // nanosleep-loss conviction: fire-side direct map —
-                    // every FIRED wake id + jiffies.
+                    // every FIRED wake id + jiffies. The id went into its
+                    // slot when the sweep took the entry (`run_wheel_sweep`).
                     {
-                        let d = token.id as usize & 0x3FFF;
-                        FWHOW_ID[d].store(token.id, Ordering::Relaxed);
+                        let d = (token.id as usize) & FWHOW_MASK;
                         FWHOW_JIF[d].store(
                             crate::drivers::timer::get_jiffies(),
                             Ordering::Relaxed,
@@ -1038,7 +1089,10 @@ pub static FW_ONRQ: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
 pub static FW_KEY: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
 pub static FW_ST: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 
-// nanosleep-loss conviction: fire-side direct map (id-keyed).
+// nanosleep-loss conviction: fire-side direct map (id-keyed). The id
+// slot is also the record `wake_timer_state` reads: the sweep writes
+// the id when it takes a wake timer out of the wheel.
+const FWHOW_MASK: usize = 16383;
 pub static FWHOW_ID: [AtomicU64; 16384] = [const { AtomicU64::new(0) }; 16384];
 pub static FWHOW_JIF: [AtomicU64; 16384] = [const { AtomicU64::new(0) }; 16384];
 pub static FWHOW_OK: [AtomicU8; 16384] = [const { AtomicU8::new(0) }; 16384];
