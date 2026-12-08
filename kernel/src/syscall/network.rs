@@ -764,14 +764,15 @@ fn deliver_unix_cmsgs(
     Ok(cmsg.len())
 }
 
-/// Write an SCM_CREDENTIALS cmsg (kernel sender: pid/uid/gid all 0) into
-/// the caller's msg_control buffer and update msg_controllen — the
-/// SO_PASSCRED delivery for AF_NETLINK receives. Returns the number of
-/// control bytes written (0 when the caller provided no room).
+/// Write an SCM_CREDENTIALS cmsg with the credentials the message was
+/// sent with into the caller's msg_control buffer and update
+/// msg_controllen — the SO_PASSCRED delivery for AF_NETLINK receives.
+/// Returns the number of control bytes written (0 when the caller
+/// provided no room).
 ///
 /// Contract: `msg_ptr` must have been access_ok-validated for at least
 /// 64 bytes by the recvmsg entry (the msghdr header size).
-fn deliver_netlink_cred_cmsg(msg_ptr: *mut u8) -> Result<usize, i64> {
+fn deliver_netlink_cred_cmsg(msg_ptr: *mut u8, cred: crate::net::unix::UnixCred) -> Result<usize, i64> {
     // Contract: msg_ptr was access_ok(64)-validated by the recvmsg entry;
     // every user access below goes through the typed exception-table
     // family (uaccess_safe).
@@ -780,7 +781,6 @@ fn deliver_netlink_cred_cmsg(msg_ptr: *mut u8) -> Result<usize, i64> {
 
     // One cmsg: { len: usize, level: SOL_SOCKET(1), type: SCM_CREDENTIALS(2) }
     // + struct ucred { pid: i32, uid: u32, gid: u32 } = 16 + 12 = 28 bytes.
-    let cred = crate::net::unix::UnixCred { pid: 0, uid: 0, gid: 0 };
     let payload = [cred.pid.to_ne_bytes(), cred.uid.to_ne_bytes(), cred.gid.to_ne_bytes()].concat();
     let cmsg_len = 16 + payload.len();
     let mut cmsg = alloc::vec![0u8; cmsg_len];
@@ -3810,16 +3810,17 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
     crate::debug::unixrd::add(&crate::debug::unixrd::RM_ALLOC_NS, ur_t_alloc);
     crate::debug::unixrd::addb(&crate::debug::unixrd::RM_ALLOC_B, staged_len as u64);
 
-    // P0-2: AF_NETLINK recvmsg — exactly one rtnetlink message per call,
-    // source address = kernel sockaddr_nl. MSG_PEEK leaves the datagram
-    // queued; MSG_TRUNC reports the FULL datagram size (sd-device-
-    // monitor's next_datagram_size_fd probe — see netlink_recv_ext).
+    // P0-2: AF_NETLINK recvmsg — exactly one message per call, with the
+    // origin it was queued with (netlink_recvmsg: NETLINK_CB(skb)).
+    // MSG_PEEK leaves the datagram queued; MSG_TRUNC reports the FULL
+    // datagram size (sd-device-monitor's next_datagram_size_fd probe —
+    // see netlink_recv_ext).
     if let Some((nlsock, file_nonblock)) = crate::net::netlink::netlink_file_of_file(&file) {
         let nonblock = file_nonblock || (flags & MSG_DONTWAIT) != 0;
         let deadline = nlsock.rcvtimeo_deadline();
         let peek = (flags & MSG_PEEK) != 0;
         let report_full = (flags & MSG_TRUNC) != 0;
-        let (copied, full_len, n) = match crate::net::netlink::netlink_recv_ext(
+        let (copied, full_len, n, origin) = match crate::net::netlink::netlink_recv_ext(
             &nlsock,
             &mut buf,
             nonblock,
@@ -3870,35 +3871,34 @@ pub fn sys_recvmsg(args: SyscallArgs) -> i64 {
             if crate::arch::uaccess::access_ok(msg_name_ptr as usize, 12)
                 && crate::arch::uaccess::access_ok(msg_namelen_ptr as usize, 4)
             {
-                // Source sockaddr: uevent sockets receive kernel
-                // MULTICAST (group 1) — receivers like sd-device-monitor
-                // reject nl_groups==0 as unicast and drop the message
-                // (gdmr19: 132 drops, empty udev db, no seat tags);
-                // rtnetlink replies stay unicast (groups=0).
-                let src_groups: u32 =
-                    if nlsock.protocol == crate::net::netlink::NETLINK_KOBJECT_UEVENT {
-                        1
-                    } else {
-                        0
-                    };
+                // Source sockaddr, netlink_recvmsg: nl_pid is the
+                // sender's port id (0 for the kernel), nl_groups the
+                // destination group as a bit mask; each queued message
+                // carries both. A kernel uevent is (0, 1) — receivers
+                // like sd-device-monitor reject nl_groups==0 as a
+                // unicast and drop the message (gdmr19: 132 drops,
+                // empty udev db, no seat tags); an rtnetlink reply is
+                // (0, 0); a task's unicast or multicast names that task.
                 // pointers validated with access_ok.
-                crate::net::netlink::put_sockaddr_nl(
+                crate::net::netlink::put_sockaddr_nl_bound_groups(
                     msg_name_ptr,
                     msg_namelen_ptr,
-                    src_groups,
+                    origin.portid,
+                    origin.group,
                 );
             }
         }
-        // OH Phase 1 (R7): SO_PASSCRED on a netlink socket attaches an
-        // SCM_CREDENTIALS cmsg to every receive — kernel-originated
+        // SO_PASSCRED on a netlink socket attaches an SCM_CREDENTIALS
+        // cmsg to every receive (netlink_recvmsg -> scm_recv) with the
+        // credentials the message was sent with: kernel-originated
         // messages (uevents, rtnetlink replies) carry {pid=0, uid=0,
-        // gid=0}, matching Linux's netlink_recvmsg creds for kernel
-        // senders. Without it OH's ueventd (ReadUeventMessage) DROPS the
-        // message as "Unexpected control message".
+        // gid=0}, a task's message that task's own. Without it OH's
+        // ueventd (ReadUeventMessage) DROPS the message as "Unexpected
+        // control message".
         if nlsock.options.lock().passcred {
             // msg_ptr was access_ok(64)-validated at fn entry; the
             // writer bounds everything against the caller's msg_control.
-            match deliver_netlink_cred_cmsg(msg_ptr) {
+            match deliver_netlink_cred_cmsg(msg_ptr, origin.cred) {
                 Ok(n) => {
                     let _ = n; // msg_controllen updated by the writer
                 }
@@ -4683,7 +4683,7 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
                     peek,
                     true,
                 ) {
-                    Ok((_, _full_len, reported)) => reported as i64,
+                    Ok((_, _full_len, reported, _)) => reported as i64,
                     Err(e) => e as i64,
                 };
             }
@@ -4883,7 +4883,7 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
             peek,
             report_full,
         ) {
-            Ok((copied, _full_len, n)) => {
+            Ok((copied, _full_len, n, origin)) => {
                 if copied > 0 {
                     // buf_ptr validated with access_ok(len) above; copy_out
                     // is the exception-table copy path.
@@ -4897,19 +4897,14 @@ pub fn sys_recvfrom(args: SyscallArgs) -> i64 {
                     if crate::arch::uaccess::access_ok(addr_ptr as usize, 12)
                         && crate::arch::uaccess::access_ok(addrlen_ptr as usize, 4)
                     {
-                        // Same multicast-source rule as recvmsg above:
-                        // uevent receives are group-1 kernel multicasts.
-                        let src_groups: u32 =
-                            if nlsock.protocol == crate::net::netlink::NETLINK_KOBJECT_UEVENT {
-                                1
-                            } else {
-                                0
-                            };
+                        // Same origin rule as recvmsg above (netlink_recvmsg:
+                        // the sender's port id and the destination group).
                         // pointers validated with access_ok.
-                        crate::net::netlink::put_sockaddr_nl(
+                        crate::net::netlink::put_sockaddr_nl_bound_groups(
                             addr_ptr,
                             addrlen_ptr,
-                            src_groups,
+                            origin.portid,
+                            origin.group,
                         );
                     }
                 }

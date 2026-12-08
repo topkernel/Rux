@@ -624,7 +624,7 @@ fn timeout_to_deadline(us: u64) -> Option<u64> {
 }
 
 /// Snapshot the current task's credentials for SO_PEERCRED/SCM_CREDENTIALS.
-fn current_unix_cred() -> UnixCred {
+pub(crate) fn current_unix_cred() -> UnixCred {
     match crate::sched::current() {
         Some(task) => {
             let c = task.cred();

@@ -541,8 +541,9 @@ pub struct NetlinkSocket {
     /// udev-group forward would also land on udevd's kernel-group
     /// socket (a "libudev"-framed message on the raw-event path).
     pub groups: core::sync::atomic::AtomicU32,
-    /// Receive queue of complete response messages (one per recv).
-    recv_queue: Spinlock<VecDeque<Vec<u8>>>,
+    /// Receive queue of complete messages, each with its origin (one per
+    /// recv).
+    recv_queue: Spinlock<VecDeque<NlMsg>>,
     /// Closed flag (EOF for blocked receivers).
     closed: Spinlock<bool>,
     /// Per-socket coldboot-replay marker: the first bind that subscribes
@@ -553,6 +554,45 @@ pub struct NetlinkSocket {
     pub wait_queue: WaitQueueHead,
     /// Stored socket options (SOL_SOCKET subset).
     pub options: Spinlock<SocketOptions>,
+}
+
+/// What a receiver is told of a queued message's origin — the reference's
+/// NETLINK_CB(skb) that netlink_recvmsg reports: the sender's port id (0
+/// for the kernel), the destination group as a bit mask (0 for a unicast
+/// or an rtnetlink reply), and the sender's credentials. netlink_sendmsg
+/// runs scm_send with forcecreds set, so a task's message always carries
+/// that task's own; a kernel message carries zeros.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NlOrigin {
+    pub portid: u32,
+    pub group: u32,
+    pub cred: crate::net::unix::UnixCred,
+}
+
+impl NlOrigin {
+    /// The origin of a kernel-originated message.
+    pub const fn kernel(group: u32) -> Self {
+        Self {
+            portid: 0,
+            group,
+            cred: crate::net::unix::UnixCred { pid: 0, uid: 0, gid: 0 },
+        }
+    }
+
+    /// The origin of a message the calling task sends from `sock`.
+    fn sender(sock: &NetlinkSocket, group: u32) -> Self {
+        Self {
+            portid: sock.portid.load(core::sync::atomic::Ordering::Acquire),
+            group,
+            cred: crate::net::unix::current_unix_cred(),
+        }
+    }
+}
+
+/// One queued message and its origin.
+struct NlMsg {
+    data: Vec<u8>,
+    origin: NlOrigin,
 }
 
 /// task_tgid_vnr(current): the port id a socket of the calling task is
@@ -609,7 +649,10 @@ impl NetlinkSocket {
     }
 
     fn push_response(&self, msg: Vec<u8>) {
-        self.recv_queue.lock().push_back(msg);
+        self.recv_queue.lock().push_back(NlMsg {
+            data: msg,
+            origin: NlOrigin::kernel(0),
+        });
         self.wait_queue.wake_up_all();
     }
 
@@ -1242,7 +1285,10 @@ pub fn netlink_send_unicast(
     };
     // Self-unicast is legal (the reference delivers to the sender's own
     // queue too).
-    dst.recv_queue.lock().push_back(buf.to_vec());
+    dst.recv_queue.lock().push_back(NlMsg {
+        data: buf.to_vec(),
+        origin: NlOrigin::sender(sock, 0),
+    });
     dst.wait_queue.wake_up_all();
     Ok(buf.len())
 }
@@ -1268,7 +1314,7 @@ pub fn netlink_recv(
     nonblock: bool,
     deadline: Option<u64>,
 ) -> Result<usize, i32> {
-    netlink_recv_ext(sock, buf, nonblock, deadline, false, false).map(|(copied, _, _)| copied)
+    netlink_recv_ext(sock, buf, nonblock, deadline, false, false).map(|(copied, _, _, _)| copied)
 }
 
 /// Extended receive with MSG_PEEK/MSG_TRUNC semantics; returns
@@ -1282,26 +1328,26 @@ pub fn netlink_recv_ext(
     deadline: Option<u64>,
     peek: bool,
     report_full: bool,
-) -> Result<(usize, usize, usize), i32> {
+) -> Result<(usize, usize, usize, NlOrigin), i32> {
     loop {
         // MSG_PEEK: clone the front without popping; normal receive pops.
         // The queue lock is dropped before the copy (guard scoped).
         let front = {
             let mut q = sock.recv_queue.lock();
             if peek {
-                q.front().cloned()
+                q.front().map(|m| (m.data.clone(), m.origin))
             } else {
-                q.pop_front()
+                q.pop_front().map(|m| (m.data, m.origin))
             }
         };
-        if let Some(msg) = front {
+        if let Some((msg, origin)) = front {
             let copied = msg.len().min(buf.len());
             buf[..copied].copy_from_slice(&msg[..copied]);
             let reported = if report_full { msg.len() } else { copied };
-            return Ok((copied, msg.len(), reported));
+            return Ok((copied, msg.len(), reported, origin));
         }
         if *sock.closed.lock() {
-            return Ok((0, 0, 0)); // EOF
+            return Ok((0, 0, 0, NlOrigin::kernel(0))); // EOF
         }
         if nonblock {
             return Err(-11); // EAGAIN
@@ -1324,7 +1370,7 @@ pub fn netlink_peek_len(
 ) -> Result<usize, i32> {
     loop {
         // Front-message length under the queue lock (peek, not pop).
-        if let Some(n) = sock.recv_queue.lock().front().map(|m| m.len()) {
+        if let Some(n) = sock.recv_queue.lock().front().map(|m| m.data.len()) {
             return Ok(n);
         }
         if *sock.closed.lock() {
@@ -1380,7 +1426,10 @@ pub fn uevent_broadcast(payload: &[u8]) {
     listeners.retain(|weak| match weak.upgrade() {
         Some(sock) => {
             if sock.groups.load(core::sync::atomic::Ordering::Acquire) & UEVENT_GROUP_MASK != 0 {
-                sock.recv_queue.lock().push_back(payload.to_vec());
+                sock.recv_queue.lock().push_back(NlMsg {
+                    data: payload.to_vec(),
+                    origin: NlOrigin::kernel(UEVENT_GROUP_MASK),
+                });
                 sock.wait_queue.wake_up_all();
             }
             true
@@ -1393,7 +1442,10 @@ pub fn uevent_broadcast(payload: &[u8]) {
 /// coldboot replay's delivery side — same queue semantics as
 /// uevent_broadcast, single destination).
 pub fn uevent_push_direct(sock: &Arc<NetlinkSocket>, payload: &[u8]) {
-    sock.recv_queue.lock().push_back(payload.to_vec());
+    sock.recv_queue.lock().push_back(NlMsg {
+        data: payload.to_vec(),
+        origin: NlOrigin::kernel(1),
+    });
     sock.wait_queue.wake_up_all();
 }
 
@@ -1417,6 +1469,7 @@ pub fn netlink_multicast_send(sender: &Arc<NetlinkSocket>, payload: &[u8], group
     if netlink_autobind(sender).is_err() {
         return 0;
     }
+    let origin = NlOrigin::sender(sender, groups);
     let mut listeners = UEVENT_LISTENERS.lock();
     let mut delivered = 0usize;
     listeners.retain(|weak| match weak.upgrade() {
@@ -1424,7 +1477,10 @@ pub fn netlink_multicast_send(sender: &Arc<NetlinkSocket>, payload: &[u8], group
             if !Arc::ptr_eq(&sock, sender)
                 && sock.groups.load(core::sync::atomic::Ordering::Acquire) & groups != 0
             {
-                sock.recv_queue.lock().push_back(payload.to_vec());
+                sock.recv_queue.lock().push_back(NlMsg {
+                    data: payload.to_vec(),
+                    origin,
+                });
                 sock.wait_queue.wake_up_all();
                 delivered += 1;
             }
@@ -1669,23 +1725,7 @@ pub fn netlink_file_of_file(file: &Arc<File>) -> Option<(Arc<NetlinkSocket>, boo
 /// next_datagram_size_fd falls back to this when recv(NULL,0) probing
 /// is refused.
 pub fn netlink_fionread(sock: &Arc<NetlinkSocket>) -> usize {
-    sock.recv_queue.lock().front().map(|m| m.len()).unwrap_or(0)
-}
-
-/// Write a sockaddr_nl { AF_NETLINK, pid=0(kernel), groups } to user —
-/// the recvmsg/recvfrom SOURCE address of a kernel-originated message.
-///
-/// For NETLINK_KOBJECT_UEVENT every message IS a kernel multicast to
-/// group 1, and receivers gate on exactly that: sd-device-monitor
-/// treats nl_groups == 0 as unicast and DISCARDS the message
-/// ("Unicast netlink message ignored" — udevd dropped the whole
-/// coldplug: empty udev db, no master-of-seat tags, no seat0; gdm
-/// bring-up gdmr19). Linux's netlink_recvmsg hands multicast receivers
-/// the destination group in the source sockaddr; groups=0 stays
-/// correct for rtnetlink replies (unicast kernel answers).
-/// Contract: addr_ptr/addrlen_ptr access_ok-validated for 12/4 bytes.
-pub fn put_sockaddr_nl(addr_ptr: *mut u8, addrlen_ptr: *mut u32, groups: u32) {
-    put_sockaddr_nl_bound_groups(addr_ptr, addrlen_ptr, 0, groups);
+    sock.recv_queue.lock().front().map(|m| m.data.len()).unwrap_or(0)
 }
 
 /// Write a sockaddr_nl { AF_NETLINK, pid=portid, groups=0 } to user
