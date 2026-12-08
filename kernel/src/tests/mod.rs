@@ -362,6 +362,8 @@ pub mod evdev_props;
 #[cfg(feature = "unit-test")]
 pub mod ext4_reservation;
 #[cfg(feature = "unit-test")]
+pub mod evdev_absinfo;
+#[cfg(feature = "unit-test")]
 pub mod link;
 #[cfg(feature = "unit-test")]
 pub mod pipe2;
@@ -780,6 +782,8 @@ pub fn run_all_tests() {
     evdev_props::test_input_device_property_bitmap();
 
     ext4_reservation::test_ext4_write_reservation();
+
+    evdev_absinfo::test_evdev_absinfo_request();
 
     test_group_start("link");
     link::test_link();

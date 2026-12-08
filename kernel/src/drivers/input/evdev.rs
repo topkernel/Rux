@@ -51,6 +51,10 @@ const NR_ABS_BASE: u32 = 0x40; // EVIOCGABS(abs): 0x40 + abs
 const NR_GRAB: u32 = 0x90; // EVIOCGRAB
 const NR_SCLOCKID: u32 = 0xa0; // EVIOCSCLOCKID
 
+/// ABS_MAX: the highest axis an absinfo request can name (ABS_CNT is
+/// one past it).
+const ABS_MAX: u32 = 0x3f;
+
 const IOC_READ: u32 = 2; // _IOC_WRITE/_IOC_READ from asm-generic/ioctl.h
 const IOC_WRITE: u32 = 1;
 
@@ -67,6 +71,23 @@ fn ioc_size(cmd: u32) -> usize {
 #[inline]
 fn ioc_dir(cmd: u32) -> u32 {
     cmd >> 30
+}
+
+/// The axis an EVIOCGABS(abs) request names, or None for any other
+/// request: the reference's `(_IOC_NR(cmd) & ~ABS_MAX) == _IOC_NR(EVIOCGABS(0))`
+/// under the read direction (drivers/input/evdev.c). Until 2026-12-08
+/// the dispatch took axes 0..7 only, so the multitouch axes of the
+/// touchscreen (ABS_MT_POSITION_X/Y, 0x35 and 0x36) answered ENOTTY;
+/// libevdev reads the absinfo of every axis the device declares and
+/// gives the device up on the first failure, and the input service of
+/// the OH image closed the touchscreen's event node again.
+pub(crate) fn eviocgabs_axis(cmd: u32) -> Option<u32> {
+    let nr = ioc_nr(cmd);
+    if ioc_dir(cmd) == IOC_READ && (NR_ABS_BASE..=NR_ABS_BASE + ABS_MAX).contains(&nr) {
+        Some(nr - NR_ABS_BASE)
+    } else {
+        None
+    }
 }
 
 // ============================================================================
@@ -90,7 +111,7 @@ pub struct InputId {
 /// input_absinfo (uapi layout): current value + the five virtio_absinfo
 /// fields.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct InputAbsinfo {
     pub value: i32,
     pub minimum: i32,
@@ -254,6 +275,34 @@ impl EvdevDevice {
             flat,
             resolution: res,
         };
+    }
+
+    /// The absinfo record an EVIOCGABS(axis) request reads: the record
+    /// installed for that axis, zeros for an axis without one (the
+    /// reference returns the zeroed entry of its absinfo array), or
+    /// None for a device without absolute axes (the reference's
+    /// `!dev->absinfo`, EINVAL).
+    pub fn absinfo_of(&self, axis: u32) -> Option<InputAbsinfo> {
+        if !self.has_event_type(EV_ABS) {
+            return None;
+        }
+        let slot = match axis {
+            0 => 0,
+            1 => 1,
+            0x35 => 2,
+            0x36 => 3,
+            _ => return Some(InputAbsinfo::default()),
+        };
+        Some(self.absinfo[slot])
+    }
+
+    /// Whether the device carries a code bitmap for the event type.
+    fn has_event_type(&self, ev: u16) -> bool {
+        if ev == EV_SYN {
+            return true;
+        }
+        let idx = ev as usize;
+        idx < BIT_TYPES && self.ev_bits[idx].iter().any(|&b| b != 0)
     }
 
     /// Register an open file description on this device so event
@@ -1204,27 +1253,22 @@ pub fn evdev_file_ioctl(file: &File, cmd: u32, arg: usize) -> Option<i64> {
                         copy_out(arg, cmd, &[0u8; 32][..len.min(32)])
                     }
                 }
-            } else if (NR_ABS_BASE..NR_ABS_BASE + 8).contains(&nr) && dir == IOC_READ {
-                // EVIOCGABS(abs)
-                let abs = (nr - NR_ABS_BASE) as usize;
-                let slot = match abs {
-                    0 | 1 => Some(abs),
-                    0x35 => Some(2),
-                    0x36 => Some(3),
-                    _ => None,
-                };
-                let info = match slot {
-                    Some(k) => device.absinfo[k],
-                    None => InputAbsinfo::default(),
-                };
-                let mut b = [0u8; 24];
-                b[0..4].copy_from_slice(&info.value.to_ne_bytes());
-                b[4..8].copy_from_slice(&info.minimum.to_ne_bytes());
-                b[8..12].copy_from_slice(&info.maximum.to_ne_bytes());
-                b[12..16].copy_from_slice(&info.fuzz.to_ne_bytes());
-                b[16..20].copy_from_slice(&info.flat.to_ne_bytes());
-                b[20..24].copy_from_slice(&info.resolution.to_ne_bytes());
-                copy_out(arg, cmd, &b)
+            } else if let Some(axis) = eviocgabs_axis(cmd) {
+                // EVIOCGABS(abs): every axis up to ABS_MAX, the device's
+                // record for it (zeros when none was installed).
+                match device.absinfo_of(axis) {
+                    Some(info) => {
+                        let mut b = [0u8; 24];
+                        b[0..4].copy_from_slice(&info.value.to_ne_bytes());
+                        b[4..8].copy_from_slice(&info.minimum.to_ne_bytes());
+                        b[8..12].copy_from_slice(&info.maximum.to_ne_bytes());
+                        b[12..16].copy_from_slice(&info.fuzz.to_ne_bytes());
+                        b[16..20].copy_from_slice(&info.flat.to_ne_bytes());
+                        b[20..24].copy_from_slice(&info.resolution.to_ne_bytes());
+                        copy_out(arg, cmd, &b)
+                    }
+                    None => -22, // EINVAL: the device has no absolute axes
+                }
             } else {
                 -25 // ENOTTY
             }
