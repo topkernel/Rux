@@ -1618,8 +1618,12 @@ fn build_tree() -> Arc<KObject> {
     let dev_tree = mk_dir(&root, "dev", KType::Dev);
     let _dev_block = mk_dir(&dev_tree, "block", KType::Block);
     let dev_char = mk_dir(&dev_tree, "char", KType::Tty);
-    mk_link(&dev_char, "5:1", "../../../class/tty/console");
-    mk_link(&dev_char, "4:0", "../../../class/tty/tty0");
+    // Two levels up from /sys/dev/char is the sysfs root. The former
+    // targets had three `..`: they resolved only in the kernel's walk,
+    // which answers `..` at the filesystem root by staying there; user
+    // space, which resolves component by component, landed on /class.
+    mk_link(&dev_char, "5:1", "../../class/tty/console");
+    mk_link(&dev_char, "4:0", "../../class/tty/tty0");
 
     let _sys_block = mk_dir(&root, "block", KType::Block);
 
