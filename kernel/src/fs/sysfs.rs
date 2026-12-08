@@ -908,6 +908,9 @@ pub struct InputEventReg {
     pub vendor: u32,
     pub product: u32,
     pub version: u32,
+    /// PROP= bitmap string (the input_dev property bitmap, INPUT_PROP_CNT
+    /// bits; "0" for a device without a property)
+    pub prop: String,
     /// EV= bitmap string (Linux input_print_bitmap format: space-separated
     /// lowercase-hex 64-bit words, most-significant first)
     pub ev: String,
@@ -930,7 +933,7 @@ impl InputEventReg {
         ));
         // Linux quotes NAME in the uevent environment (NAME="%s").
         env.push((String::from("NAME"), format!("\"{}\"", self.dev_name)));
-        env.push((String::from("PROP"), String::from("0")));
+        env.push((String::from("PROP"), self.prop.clone()));
         env.push((String::from("EV"), self.ev.clone()));
         if !self.key.is_empty() {
             env.push((String::from("KEY"), self.key.clone()));
@@ -1069,6 +1072,15 @@ pub fn register_input_event(reg: &InputEventReg) -> u64 {
             }
         });
     }
+
+    // properties: the input_dev property bitmap (INPUT_PROP_CNT bits),
+    // the same string as the uevent's PROP= line.
+    let prop = reg.prop.clone();
+    attr_ro(&input_dev, "properties", move || {
+        let mut v = prop.as_bytes().to_vec();
+        v.push(b'\n');
+        v
+    });
 
     // subsystem link: resolves to /sys/bus/input (the bus hub; basename
     // "input" is the value GetSubsystem()-style consumers take after the

@@ -110,6 +110,11 @@ const BITS_LEN: usize = 96;
 /// Number of event types we carry code bitmaps for: EV_SYN..EV_ABS.
 const BIT_TYPES: usize = 4;
 
+/// INPUT_PROP_DIRECT (bit 0 of the property bitmap): the device is a
+/// direct-input device, i.e. a touchscreen. The property bitmap is
+/// INPUT_PROP_CNT = 32 bits; INPUT_PROP_MAX is 0x1f.
+pub const INPUT_PROP_DIRECT: u32 = 1 << 0x00;
+
 /// Fill `out` with the derived "supported event types" bitmap (what Linux
 /// reports for EVIOCGBIT(0, len)): a type is supported when its code bitmap
 /// is non-empty; EV_SYN is always present (input core guarantees it).
@@ -157,6 +162,11 @@ pub struct EvdevDevice {
     /// Code bitmaps for EV_SYN(0)/EV_KEY(1)/EV_REL(2)/EV_ABS(3), read from
     /// the virtio device config (VIRTIO_INPUT_CFG_EV_BITS) at init.
     ev_bits: [[u8; BITS_LEN]; BIT_TYPES],
+    /// Input property bitmap (input_dev::propbit, INPUT_PROP_CNT bits):
+    /// served by EVIOCGPROP and printed into the uevent's PROP= line.
+    /// Set by the driver that builds the device (the touchscreen sets
+    /// INPUT_PROP_DIRECT).
+    prop_bits: u32,
     /// ABS axis info (min/max/fuzz/flat/res from VIRTIO_INPUT_CFG_ABS_INFO)
     /// — reported through EVIOCGABS. Slots: 0=ABS_X, 1=ABS_Y,
     /// 2=ABS_MT_POSITION_X(0x35), 3=ABS_MT_POSITION_Y(0x36). A device that
@@ -198,6 +208,7 @@ impl EvdevDevice {
             },
             is_pointer,
             ev_bits: [[0u8; BITS_LEN]; BIT_TYPES],
+            prop_bits: 0,
             absinfo: [InputAbsinfo::default(); 4],
             grabbed: AtomicBool::new(false),
             led_state: AtomicU32::new(0),
@@ -211,6 +222,17 @@ impl EvdevDevice {
         if ev < BIT_TYPES {
             self.ev_bits[ev] = *bits;
         }
+    }
+
+    /// Set the input property bitmap (input_dev::propbit).
+    pub fn set_prop_bits(&mut self, props: u32) {
+        self.prop_bits = props;
+    }
+
+    /// The input property bitmap, as bytes for EVIOCGPROP (bit N in byte
+    /// N / 8, INPUT_PROP_CNT bits).
+    fn prop_bytes(&self) -> [u8; 4] {
+        self.prop_bits.to_ne_bytes()
     }
 
     /// Install ABS axis info. `axis` is the evdev ABS code: ABS_X(0),
@@ -1083,12 +1105,15 @@ pub fn evdev_file_ioctl(file: &File, cmd: u32, arg: usize) -> Option<i64> {
             }
         }
         (NR_PROP, IOC_READ) => {
-            // No INPUT_PROP_* flags.
+            // The input property bitmap (input_dev::propbit), INPUT_PROP_CNT
+            // bits in the low bytes; the rest of the caller's buffer is zero.
             let len = ioc_size(cmd);
             if len == 0 {
                 0
             } else {
-                copy_out(arg, cmd, &[0u8; 32][..len.min(32)])
+                let mut props = [0u8; 32];
+                props[..4].copy_from_slice(&device.prop_bytes());
+                copy_out(arg, cmd, &props[..len.min(32)])
             }
         }
         (NR_REP_GET, IOC_READ) => {
@@ -1256,7 +1281,7 @@ pub fn format_input_bitmap(bits: &[u8]) -> String {
 /// Build the sysfs registration (input_dev + event node pair) for one
 /// evdev device from the same capability bitmaps EVIOCGBIT serves, so the
 /// sysfs view and the ioctl view can never disagree.
-fn sysfs_registration(
+pub(crate) fn sysfs_registration(
     input_name: &str,
     event_name: &str,
     devno: DevNo,
@@ -1298,6 +1323,7 @@ fn sysfs_registration(
         vendor: device.id.vendor as u32,
         product: device.id.product as u32,
         version: device.id.version as u32,
+        prop: format_input_bitmap(&device.prop_bytes()),
         ev,
         key,
         rel,
@@ -1353,6 +1379,12 @@ pub fn init_evdev() {
         dev.set_absinfo(1, 0, 32767, 0, 0, 0);  // ABS_Y
         dev.set_absinfo(0x35, 0, 32767, 0, 0, 0); // ABS_MT_POSITION_X
         dev.set_absinfo(0x36, 0, 32767, 0, 0, 0); // ABS_MT_POSITION_Y
+        // A direct-input device. udev's input_id classification (and
+        // the OH image's copy of it) reads INPUT_PROP_DIRECT to tell a
+        // touchscreen from an absolute pointer: without the bit a device
+        // with BTN_TOUCH, ABS_X/Y and ABS_MT_POSITION_X/Y is tagged as a
+        // mouse and no touch interface is attached to it.
+        dev.set_prop_bits(INPUT_PROP_DIRECT);
         dev
     });
 
