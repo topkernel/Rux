@@ -4173,3 +4173,48 @@ replace where it used to scan the whole table.
    can be written again, and those pages are keyed by the inode number.
    Whether the deferred reap drops them before the number is reused was
    not checked.
+
+## Inotify path round (2026-12-08): a watch on a path passed as an
+## argument failed with EFAULT
+## (irqstack lane)
+
+**The defect (safe code, ABI class).** `read_inotify_path`
+(syscall/misc.rs) checked `access_ok(ptr, 4096)` before reading the
+path: 4 KiB of address space had to lie below the pointer. The common
+path reader lost that check on 2026-11-17; this reader had kept a copy.
+The reference's `inotify_add_watch` calls `strncpy_from_user(kname,
+pathname, PATH_MAX)`, which stops at the string's NUL and reports
+EFAULT only for a byte it cannot read.
+
+**Consequence.** The argument strings of a program sit within 4 KiB of
+the top of user memory (the stack ends there), so
+`inotify_add_watch(fd, argv[i], mask)` answered EFAULT for every path
+given on a command line. On the OH image `inotifyd - /dev/input:c`
+failed with "Bad address". The input service of the image watches
+`/dev/input` with inotify.
+
+**Evidence.** Guest probe `inotify_timeline` (argument paths), kernel
+bz-icache1, uptime 2.47 s: `watch /dev/input = -1/14`,
+`watch /dev = -1/14`,
+`watch /mnt/sandbox/system/dev/input = -1/14` (14 is EFAULT).
+
+**The fix.** Only the pointer is range-checked (`access_ok(ptr, 1)`);
+`strncpy_from_user` limits itself to the distance to the end of user
+space and stops at the NUL.
+
+**Pinned by.** The probe's `--selftest` mode (adds a watch on every
+argument path and exits with the number of failures; the source is in
+userspace/probes/probes.tar.gz). The suite kernel has no user mappings,
+so this class is covered from user space only.
+
+**After.** Same image, kernel with the fix: `watch /dev/input = 1/0`,
+`watch /dev = 2/0`, `watch /mnt/sandbox/system/dev/input = 1/0`; the
+timeline from 2.83 s holds 20915 events in 108 s; `inotifyd -
+/dev/input:c` starts without an error. Suite 2445/2445 on x86_64 (no
+test touches the change). Performance gate and the riscv64 and aarch64
+regression boots were not run for this change.
+
+**Leftovers.**
+1. Note: with the watch on `/dev`, an open-for-write and a close of
+   `/dev/access_token_id` show up about ten times a second from 2.8 s
+   of uptime on; which process does it was not checked.

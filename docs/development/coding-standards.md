@@ -731,6 +731,23 @@ Rules:
     beyond that point was pulled back to it; and the lockup detectors'
     `now_ns()` multiplied ticks by 1e9 the same way, so every elapsed
     window they measured read zero from there on.
+11. A NUL-terminated string is read from user space the way the
+    common path reader does it: range-check the POINTER, then let
+    `strncpy_from_user` read up to the string's end. The reference's
+    `strncpy_from_user` stops at the first NUL and reports EFAULT only
+    for a byte it could not read. A pre-check of the maximum length
+    (`access_ok(ptr, PATH_MAX)`) demands that whole span below the end
+    of user space, and a program's argument strings sit inside it (the
+    stack ends at the top of user memory). History (2026-11-17,
+    syscall/file.rs): every syscall that took a path as an argument
+    answered EFAULT (`mkdir /xx`: "Bad address"). History
+    (2026-12-08, `read_inotify_path` in syscall/misc.rs, which kept a
+    pre-check of its own): `inotify_add_watch` answered EFAULT for any
+    path passed as an argument, so `inotifyd - /dev/input:c` on the OH
+    image failed with "Bad address", and so did a watch added with a
+    path from argv by the guest probe. A string reader outside the
+    common one needs a guest test that passes the string as an
+    argument (`inotify_timeline --selftest`).
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -751,6 +768,9 @@ Review for:
 - [ ] Any multiplication of a time value by the tick rate or by 1e9:
       does it go through `ns_to_ticks` (128-bit product), and does a
       unit test cover a value past the 64-bit saturation point?
+- [ ] A user string read outside the common path reader: is only the
+      pointer range-checked, and does a guest test pass the string as an
+      argument?
 
 ## 6. Error handling and panic discipline
 
