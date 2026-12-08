@@ -932,8 +932,10 @@ Rules:
     that presses BTN_TOUCH to the frame that releases it, and a frame
     with the button up carries none. The reader begins a touch for
     every contact it counts, so a marker sent in a frame with no button
-    begins a touch that nothing ends. A touchscreen declares BTN_TOUCH
-    and no mouse button: the
+    begins a touch that nothing ends. A node derived from another
+    carries what that one reports: a contact needs a position, and a
+    pointer that reports none (a relative mouse) opens none. A
+    touchscreen declares BTN_TOUCH and no mouse button: the
     input_id rules read a mouse button before they reach "touchscreen",
     and a mouse tag makes the input service count the node as a pointer
     device. Incident (2026-12-08, drivers/input/evdev.rs): with the
@@ -948,7 +950,14 @@ Rules:
     them; on the OH image three such moves logged touch motion and
     touch frame events in the input service (eventType 502 and 504).
     The node now sends the marker only in a frame that carries a
-    contact. Suite test `evdev touchscreen frames`.
+    contact. Incident (2026-12-09, drivers/input/evdev.rs): the node
+    takes the position of a contact from the pointer, and with a
+    relative mouse as the pointer there is none; the button opened a
+    contact at (0, 0) beside every click. The input service of the OH
+    image took one click for two sources: the lock screen no longer
+    unlocked, and clicks stopped reaching the launcher. The button of a
+    pointer that reported no position is not a contact. Suite test
+    `evdev touchscreen frames`.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -959,6 +968,8 @@ Review for:
       protocol its capability bits declare (protocol A ends a contact
       with SYN_MT_REPORT)? Does a contact exist only between the press
       and the release, with no marker in a frame with the button up?
+      Does a node derived from another stay silent for what its source
+      does not report?
       Does it declare only the buttons and axes it sends?
 - [ ] Errno values match the reference for each failure arm?
 - [ ] Optional args validated conditionally, mirroring the reference?

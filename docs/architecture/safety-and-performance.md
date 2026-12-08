@@ -5050,3 +5050,59 @@ need user address space; the guest probe holds them.
    and a mapped page is held twice (the node's page and the cache
    frame). This is how `/dev/shm` already works; a memfd now costs the
    same.
+
+## Mouse button round (2026-12-09): the button of a relative mouse opened
+## a contact at (0, 0) on the touchscreen node (irqstack lane)
+
+**Defect.** drivers/input/evdev.rs, the touchscreen node derived from
+the pointer device. The node takes the position of a contact from the
+last ABS_X and ABS_Y of the pointer. The boot script of the OH image
+(`scripts/test/run-oh.sh`) passes a relative mouse since fecb2b980,
+because the input service of the image moves its pointer from relative
+motion only. A mouse reports no position, and the button of the mouse
+is mirrored like the button of a tablet: every press opened a contact
+at (0, 0) on the touchscreen node, beside the click that the pointer
+node reports at the pointer.
+
+**Why it lasted.** The checks of 00ee36bed ran with a tablet as the
+pointer. The mouse came into the boot script the next day, and the
+first run that swiped and clicked with it was a rehearsal of the
+recording for the README. The defect and its fix were pushed together,
+so main never carried it.
+
+**Evidence.** Stock OH image, 8 CPUs, KVM, the mouse of `make oh-run`.
+The trace point `input:evdev_read` with the filter `node == 66`
+(event2, the touchscreen node): at the press the input service reads
+`ABS_MT_POSITION_X 0`, `ABS_MT_POSITION_Y 0`, `BTN_TOUCH 1`,
+`SYN_MT_REPORT`, `SYN_REPORT`; at the release `BTN_TOUCH 0`,
+`SYN_REPORT`. One click reached the service from two nodes.
+
+| tree | pointer | swipes up on the lock screen | clicks on the home screen and in the task list |
+|---|---|---|---|
+| 2fd60ef6e (boot fz1, scratch image) | mouse | 0 of 8 unlocked | stop working after the first |
+| 2fd60ef6e, the mirror of the touchscreen node disabled (boot fz2, scratch image) | mouse | 1 of 1 unlocked | the task list and the clock application open |
+| with the fix (boots reh2, reh3, and the recording of the README) | mouse | 1 of 1 unlocked each | the task list opens; the clock application opens from its card and from its icon on the home screen |
+
+How the input service of the image joins a pointer node and a
+touchscreen node is not measured; the rows are what was observed.
+
+**Fix.** 104214ff7: a node derived from another carries what that one
+reports. The button of the pointer reaches the touchscreen node only
+after the pointer reported a position. Unit test `evdev touchscreen
+frames` starts with the button of a pointer that reported no position
+and expects nothing on the node. Gate on tree 38329b52f: x86_64,
+riscv64 and aarch64 builds rc=0, x86_64 suite 2615/2615.
+
+**Leftovers.**
+1. Not run: the performance tiers (two VMs of another lane were up; the
+   script refuses to start then) and the riscv64 and aarch64 boot
+   checks.
+2. With the mouse the touchscreen node is silent; the image makes the
+   touches of the mouse itself, at its pointer.
+3. Open: on one boot of five with the fix (a fast one: 13.6 s from the
+   VM window to the lock screen, the swipe 7 s later) the home screen
+   came up without its application icons and stayed so for the 160 s it
+   was watched. The status bar and its clock were there. Of the four
+   boots with icons, one was as fast and had the swipe 13 s after the
+   lock screen, one had the lock screen 43 s after the window and the
+   swipe 6 s later, and two did not log the time of the window.
