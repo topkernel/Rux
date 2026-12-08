@@ -4107,3 +4107,69 @@ regression boots were not run for this change.
 2. OPEN: performance. Waits of 5 s to 9.9 s in the ext4 big lock
    queue during boot (42 and 48 stall lines in the two boots, holders
    changing, system progressing).
+
+## Inode identity round (2026-12-08): a second VFS inode for one
+## on-disk inode read written data as a hole
+## (irqstack lane)
+
+**The defect (safe code, cache-identity class).** The inode cache had
+1024 buckets of one entry. A new arrival whose bucket was occupied
+evicted the least recently used evictable entry somewhere in the table
+and then overwrote its own bucket, whatever the occupant was. An inode
+still held by an open file or by a cached dentry left the identity map
+that way. The reference never drops a referenced inode from its hash
+and never puts one with dirty pages on the inode LRU (`__inode_add_lru`
+leaves out `I_DIRTY_ALL` and a mapping that is not shrinkable).
+
+**Consequence.** From then on one on-disk inode had two VFS inodes.
+Writeback resolves the inode through the cache, misses, and builds one
+from the disk inode; it writes the file's blocks through that object,
+and that object's cached block map gets the extents. The next open by
+path gets the first object back from its dentry, whose cached block map
+has none: the file reads as a hole. Written data comes back as zeros
+while the right bytes are on the disk. With 5000 sequential inode
+numbers all 1024 buckets are in use and some hold five keys, so a
+system start drops entries all the time.
+
+**Evidence.** Suite, before the fix (kernel 3ec4f0770): write 1000
+bytes, close, add 2124 inodes to the cache, `flush_all_dirty()`, evict
+the cached page, read back: 1000 bytes, 1000 of them zero. The on-disk
+inode had size 1000 and 8 blocks, and the data block held the written
+bytes. OH image (x86_64, KVM): three files written at 2.4 s of uptime
+on the debug disk (`v12.started`, `rp-early.txt`, `inot-early.txt`)
+read back as their size in zero bytes at 100 s and 124 s, through the
+console and through init's root alike. Files written after 47 s were
+intact, and so were the `/data` files written during the first 47 s.
+
+**Why it first looked like a writeback bug.** The first reading blamed
+the writeback flush (a page past the inode's size is a discard there).
+The experiment's prints showed the flush correct: the staged bytes, the
+written count and the data block all carried the written pattern. The
+zeros came from the reader's inode object, not from the disk.
+
+**The fix.** INV-ICACHE-IDENTITY (fs/inode.rs): an entry leaves the
+cache only when nobody outside it holds the inode and it has no dirty
+page-cache page (`icache_entry_evictable`, used for replacement and for
+the table's overflow). A bucket takes a second entry when a new arrival
+finds every entry of the bucket still in use. The destructor of an
+evicted inode runs outside the cache lock. Lock order: the inode cache
+lock before the page cache's per-inode lock, read only (INV-LOCK-10).
+
+**Pinned by.** `writeback after inode cache pressure` (the steps of the
+reproducer; passes when the read-back equals the written bytes) and
+`held inode keeps its identity under pressure` (the same object after
+more arrivals than buckets).
+
+**After.** Suite 2442/2442 before, 2445/2445 with the three new tests.
+On the OH image, kernel with the fix: the same three files read back
+with their content at 44 s of uptime. Performance gate and the riscv64
+and aarch64 regression boots were not run for this change. Cost, not
+measured: a lookup scans the entries of its bucket (one, except behind
+entries still in use); a collision scans its own bucket for an entry to
+replace where it used to scan the whole table.
+
+**Leftovers.**
+1. OPEN: an inode removed by key (unlink) while a descriptor stays open
+   can be written again, and those pages are keyed by the inode number.
+   Whether the deferred reap drops them before the number is reused was
+   not checked.

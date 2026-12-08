@@ -162,6 +162,7 @@ block-scoped to the two counter updates.
 | INV-LOCK-7 | leaf-PTE exclusion: vma_manager -> PTE section (global epoch + per-mm pte_lock) -> page_desc; global-epoch WRITE sections never nest inside ANY PTE section; per-mm PTE sections of the same mm never nest | mm/mm_struct.rs PteLock, arch mm_ops PTE_MODIFY_LOCK |
 | INV-LOCK-8 | SleepMutex (sleeping mutex): never taken with a spinlock held or from IRQ context; nests only VFS_MUTATION_LOCK -> EXT4_BIG_LOCK; spin-family locks never sleep | kernel/src/sync/mutex.rs; see "Sleeping mutexes" above |
 | INV-LOCK-9 | ext4 entry mutations (create, mkdir, mknod, symlink, link, unlink, rmdir, rename) are entered with EXT4_BIG_LOCK held by the caller; the entry mutex is taken under the big lock and every later take of the big lock inside the entry body is a re-entry | debug assertion at each entry (fs/ext4/namei.rs); suite test `kernel create under the big lock`; see "ext4 entry mutex" below |
+| INV-LOCK-10 | The inode cache lock (ICACHE, fs/inode.rs) nests before the page cache's per-inode lock, and only as the read-only dirty probe of the eviction rule (`icache_entry_has_dirty_pages`); the page cache never takes ICACHE | kernel/src/fs/inode.rs; see "Inode cache" below |
 
 ## Typed lock keys (the hierarchy as types, 2026-10)
 
@@ -349,5 +350,47 @@ which runs on a debug build, checks every path it covers); the suite
 test `kernel create under the big lock` (kernel/src/tests/mkdir_unlink.rs)
 drives `ext4::create_file` through the mkdir branch.
 
-**Document Version**: v1.2
-**Last Updated**: 2026-12-07
+### Inode cache (2026-12-08, INV-LOCK-10)
+
+The inode cache (`fs/inode.rs`) is the identity map of the on-disk
+inodes: a lookup that finds an entry gets the one VFS inode of that
+on-disk inode, the object that every open file, cached dentry and
+writeback of it share (INV-ICACHE-IDENTITY). An entry leaves the cache
+only when nobody outside it holds the inode and it has no dirty
+page-cache page. A bucket holds more than one entry only while a new
+arrival finds every entry of the bucket still in use.
+
+The dirty probe is the one nesting this adds. `icache_entry_evictable`
+runs under ICACHE and asks the page cache whether the inode has dirty
+pages (`dirty_extent_hint`: a claim-window probe and the per-inode
+lock, both spin-family, read only). The page cache takes no ICACHE lock
+anywhere, so the order is ICACHE -> page-cache per-inode lock, never
+the reverse.
+
+Why writeback needs that object: a buffered write keeps the bytes in
+page-cache pages and the new file size in the VFS inode; writeback
+writes the pages through the inode it finds in this cache, with that
+size. An inode that was dropped from the cache while it still had dirty
+pages is rebuilt from the disk inode, whose size lags.
+
+The violation it closes: a bucket held one inode and a new arrival
+overwrote the bucket whatever the occupant was. With 5000 sequential
+inode numbers all 1024 buckets are in use and some hold five, so a
+system start drops entries constantly. On the OH image the inode of an
+open file was dropped while its dentry still held it; writeback built a
+second VFS inode and wrote the blocks through that one; the next open by
+path got the first object back from its dentry, whose cached block map
+had no extent, and the file read as a hole. In the suite: 1000 written
+bytes came back as 1000 zeros with the right bytes on the disk. On the
+image: the files written at 2 s of uptime on the debug disk (three
+probe outputs) read back as zeros at 100 s.
+
+Enforcement: the suite test `writeback after inode cache pressure`
+(kernel/src/tests/writeback_inode.rs) writes a file, closes it, adds
+more inodes than buckets, runs the system-wide writeback, drops the
+cached pages and reads the file back from the disk; `held inode keeps
+its identity under pressure` (kernel/src/tests/icache.rs) checks that a
+held inode is still the same object after the same pressure.
+
+**Document Version**: v1.3
+**Last Updated**: 2026-12-08

@@ -448,11 +448,41 @@ Rules:
     helper (INV-LOCK-9), an assertion at each entry body, and the
     suite test `kernel create under the big lock`.
 
+15. A cache that stands for an object's identity drops an entry only
+    when no holder and no state remain. The inode cache maps (fs, ino)
+    to the one VFS inode of that on-disk inode; open files, cached
+    dentries and writeback all go through that object, so its cached
+    view (size, block map) is the file. The reference keeps the same
+    rule: an in-memory inode stays in its hash until its last reference
+    is dropped, and one with dirty pages is never put on the inode LRU
+    (`__inode_add_lru`). A replacement policy written for a plain cache
+    ("on a collision, replace the slot") forks the identity: the next
+    lookup builds a second object, and the two copies' views diverge
+    with every write through either. State the eviction rule in one
+    predicate (`icache_entry_evictable`), use it at every place an
+    entry can leave on the cache's own decision (replacement, table
+    overflow; a removal by key is the owner's, as at unlink), and
+    pressure the cache in a suite test with more arrivals than slots
+    while a held entry is in it. Incident (2026-12-08): the inode cache
+    had 1024 one-entry buckets and a colliding arrival overwrote the
+    bucket whatever the occupant was. On the OH image the inode of an
+    open file left the cache while its dentry still held it; writeback
+    rebuilt a second VFS inode from the disk inode and wrote the file's
+    blocks through that one; the next open by path got the first object
+    back, its cached block map had no extent, and the file read as a
+    hole. Files written at 2 s of uptime read back as zeros 100 s later;
+    in the suite, 1000 written bytes came back as 1000 zeros (the
+    inode cache section of lock-ordering.md, INV-ICACHE-IDENTITY).
+
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
 - [ ] Any kernel-side caller of a filesystem body that does not first
       take what the VFS wrapper takes (INV-LOCK-9)? Does a suite test
       drive that caller itself?
+- [ ] Can a replacement or removal in a cache that stands for an
+      identity drop an entry that another structure still holds, or one
+      that carries unwritten state (INV-ICACHE-IDENTITY)? Is there a
+      suite test that pressures that cache with more arrivals than slots?
 - [ ] Any alloc/dealloc inside an irqsave section?
 - [ ] Any spin-while-holding-waiting-for-others? (K2 class)
 - [ ] Any new "heal" writing state on suspicion instead of a positive
