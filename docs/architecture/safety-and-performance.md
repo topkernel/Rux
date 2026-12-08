@@ -4960,3 +4960,93 @@ tiers.
 2. Open: in one sequence the tracer is not told of a stop: attached as
    root to a process with children, on continue the tracee stops in
    ptrace_stop and the tracer's wait does not return.
+
+## Memfd round (2026-12-08): a memfd's shared mappings were private copies
+
+**Defect.** fs/memfd.rs: a memfd kept its content in the inode's buffer,
+and mmap went through the private-copy fill of the generic file path.
+Two MAP_SHARED mappings of one memfd were two copies, and a page never
+written read whatever the buffer held.
+
+**Why it lasted.** A memfd looked right through its descriptor: write,
+read, ftruncate and the seals were all exercised by hand-written probes,
+and none of them compared two mappings with each other. The program that
+failed does compare them. libffi maps its closure memory twice from one
+memfd, writable and executable; dlmalloc keeps the distance between the
+two mappings in the last word of the data page and reads the same word
+back through the executable mapping. It read zero, and libffi called
+abort(). On this image libffi always takes this path: the service
+manager mounts selinuxfs at boot, libffi reads that as "SELinux enabled"
+and skips the single executable anonymous mapping it tries otherwise.
+
+**How it was found.** The greeter's gnome-shell died with SIGABRT two
+seconds into every start ("Session never registered", until gdm stopped
+retrying). Under gdb the abort sat in dlmalloc's segment check inside
+`ffi_closure_alloc`. The probe (`sharecheck2.py memfd`) mapped one
+memfd twice and read through the second mapping what it had written
+through the first: not there; the same probe on a file of `/dev/shm`:
+there. So the tmpfs alias path was sound and the memfd storage was the
+one outside it.
+
+**Fix.** The reference's shape: `shmem_file_setup` makes a memfd as an
+unlinked regular file of the kernel's internal tmpfs instance, mode
+0777, seals on the shmem inode. The same here (3d00c8e8f, a3a0d84f4).
+The file has the tmpfs file operations, so the fault paths map the same
+page-cache frame into every shared mapping. The seals are the
+reference's checks at the reference's places: ftruncate (F_SEAL_SHRINK,
+F_SEAL_GROW), fchmod (F_SEAL_EXEC), write and fallocate (F_SEAL_WRITE,
+F_SEAL_FUTURE_WRITE, F_SEAL_GROW), a new shared mapping (F_SEAL_WRITE,
+F_SEAL_FUTURE_WRITE), and F_ADD_SEALS itself. Three behaviors changed
+with it: F_GET_SEALS reports F_SEAL_SEAL for a memfd made without
+MFD_ALLOW_SEALING (it reported 0), F_SEAL_WRITE alone no longer stops
+ftruncate, and F_GET_SEALS and F_ADD_SEALS answer for every tmpfs
+regular file.
+
+Before and after, one image, one machine each (8 CPUs, KVM; 6faa71876
+with the ptrace fix, and this tree):
+
+| check | before | after |
+|---|---|---|
+| first word of a fresh memfd page through a shared mapping | 0xa408a0 | 0 |
+| a word written through the data mapping, read through the second mapping | 0 | the word |
+| last word through the second mapping (the libffi check) | 0 | the word |
+| `ffi_closure_alloc(0x48)` in a plain process | SIGABRT | returns; one `rw-s` and one `r-xs` mapping |
+| greeter's gnome-shell | SIGABRT at 2 s, in every attempt | loads its extensions, "Registering session with GDM" 1.5 s after start |
+
+The session then ends at 197 s by another defect (leftover 1). The four
+`reg_file_*_pub` re-exports in fs/file.rs, which only the old memfd
+wrappers called, are gone.
+
+Unit tests: `tests/memfd_shmem.rs`, 52 asserts through memfd_create,
+fcntl, write, ftruncate and fallocate: what the descriptor is, that a
+page never written reads as zero, what each seal stops and what it
+leaves alone, the EBUSY check, the three creation flags, and the two
+fcntl requests on a file that is not a memfd. The first run of the test
+caught a wrong errno in the new code: the seal checks answered EACCES
+(`Errno::PermissionDenied` is 13) where the reference answers EPERM.
+x86_64 suite 2607/2607 (2555 without this change). The shared mappings
+need user address space; the guest probe holds them.
+
+**Leftovers.**
+1. Open: the greeter session ends 197 s after boot. systemd-udevd's
+   workers stay in epoll_wait on the add events of the boot, are killed
+   at the 180 s event timeout, and the session closes 16 s later (the X
+   server logs its input devices going away at 180.75 s). Reproduced
+   with `udevadm trigger --action=add`: ten workers stay, `udevadm
+   settle` times out. What they wait for is not found; the pipes of a
+   spawned program do report their end through epoll (probe `epipe.py`,
+   seven cases).
+2. Open: a gdb attach to one of those workers does not return and leaves
+   the debug shell without input.
+3. Note: the reference counts an inode's shared mappings
+   (i_mmap_writable) for the EBUSY check of F_SEAL_WRITE; here only the
+   caller's address space is looked at. And mprotect making a read-only
+   shared mapping writable is not refused under F_SEAL_FUTURE_WRITE
+   (the reference clears VM_MAYWRITE).
+4. Open: a memfd has no path here. readlink of /proc/self/fd/N shows
+   `anon_inode` where the reference shows `/memfd:<name> (deleted)`,
+   and the maps line shows device 00:00 and inode 0.
+5. Note: a tmpfs page is a kernel-heap allocation that nothing reclaims,
+   and a mapped page is held twice (the node's page and the cache
+   frame). This is how `/dev/shm` already works; a memfd now costs the
+   same.

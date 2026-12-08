@@ -903,6 +903,22 @@ Rules:
     stack (gdb read 54 of the 427 words under the stack pointer of the
     greeter's gnome-shell on Ubuntu 24.04). Suite test `ptrace: a peek
     request returns 0 and stores the word`.
+17. A file that a program can map `MAP_SHARED` has one set of pages
+    behind every mapping and behind read(2). An anonymous memory file is
+    a file of the kernel's internal tmpfs instance (the reference's
+    `shmem_file_setup`, mm/shmem.c), not a buffer of its own: the fault
+    paths map the page-cache frame of a tmpfs file into each shared
+    mapping, and a second storage for a kind of file sits outside that
+    path, where every mapping is a private copy. libffi maps its closure
+    memory twice from one memfd, writable and executable, and compares
+    the bytes the two mappings show. History (2026-12-08, fs/memfd.rs):
+    the content lived in the inode's buffer; the comparison failed, libffi
+    called abort(), and every user of a foreign-function closure died, the
+    greeter's gnome-shell of Ubuntu 24.04 first. The seals of a shmem
+    file are checked where the reference checks them (ftruncate, fchmod,
+    write, fallocate, mmap, F_ADD_SEALS), with its errno: EPERM is
+    `Errno::OperationNotPermitted`; `Errno::PermissionDenied` is EACCES.
+    Suite test `memfd: an unlinked file of the internal tmpfs instance`.
 16. An input node's event stream follows the protocol its capability
     bits declare, and it declares what it sends. A node with
     ABS_MT_POSITION_X/Y and no ABS_MT_SLOT speaks protocol A of the
@@ -983,6 +999,14 @@ Review for:
       never the value itself, and does a guest test read a word in
       -4095..-1 (suite test `ptrace: a peek request returns 0 and stores
       the word`)?
+- [ ] Any file a program can map `MAP_SHARED` (a new kind of anonymous
+      file, a new filesystem): does the fault path find one frame per
+      page for every mapping, and does a guest probe map the file twice
+      and pass bytes from one mapping to the other (suite test `memfd: an
+      unlinked file of the internal tmpfs instance`)?
+- [ ] Every errno the change answers: does a test compare it with the
+      ABI's number rather than with the enum variant's name
+      (`Errno::PermissionDenied` is EACCES, 13)?
 
 ## 6. Error handling and panic discipline
 
