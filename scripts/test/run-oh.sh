@@ -106,6 +106,19 @@ esac
 # writes must land in a throwaway overlay, never in the shared build-tree
 # image (repo discipline: shared images boot with -snapshot +
 # file.locking=off; locking is already off per-drive above).
+#
+# Input: a relative mouse, not the absolute tablet. The input service of
+# the OH image moves its pointer from relative motion only: it reads the
+# unaccelerated dx/dy of a motion event, and libinput answers 0 for an
+# absolute event (it logs "client bug: Invalid event type
+# LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE ... passed to
+# libinput_event_pointer_get_dx_unaccelerated()"). With the tablet the
+# pointer of the image stayed at the centre of the display for every
+# host mouse move (measured: "Change coordinate: x:360.00, y:640.00"
+# for moves to three different positions); with the mouse it follows,
+# and press and release reach the applications (2026-12-09). The other
+# boot scripts keep the tablet: the input stack of the desktop images
+# takes absolute events.
 # shellcheck disable=SC2086
 exec "$QEMU" \
     -M q35 ${ACCEL} ${ACCEL_BACKEND} -cpu max -m 8G -smp ${SMP} -snapshot \
@@ -114,4 +127,4 @@ exec "$QEMU" \
     -append "$APPEND" \
     $DISKS \
     -nic user,model=virtio-net-pci \
-    -device virtio-keyboard-pci -device virtio-tablet-pci
+    -device virtio-keyboard-pci -device virtio-mouse-pci
