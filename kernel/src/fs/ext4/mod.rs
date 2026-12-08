@@ -199,6 +199,14 @@ pub struct Ext4FileSystem {
     /// Mount is read-only. metadata_csum images only mount read-only —
     /// the write path does not maintain checksums yet.
     pub read_only: bool,
+    /// Blocks this filesystem's buffered writes have reserved and
+    /// writeback has not yet made real (file::da_reserve_blocks). The
+    /// write-time ENOSPC gate compares it with THIS filesystem's free
+    /// space, as the reference compares s_dirtyclusters_counter with
+    /// s_freeclusters_counter of the same superblock: a global count
+    /// would let the writers of one filesystem exhaust another.
+    /// Updated under the reservations lock (file::DELALLOC_RESERVATIONS).
+    pub da_reserved: core::sync::atomic::AtomicU64,
 }
 
 impl Ext4FileSystem {
@@ -228,7 +236,14 @@ impl Ext4FileSystem {
             def_hash_version: 1,
             dir_blocks_memo: Spinlock::new(Vec::new()),
             read_only: false,
+            da_reserved: core::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Blocks reserved by this filesystem's buffered writes and not yet
+    /// allocated by writeback.
+    pub fn da_reserved_blocks(&self) -> u64 {
+        self.da_reserved.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Get group descriptor (read-only)

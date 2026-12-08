@@ -2490,6 +2490,22 @@ fn ext4_file_write_src(
     inode.mtime = sec;
     inode.ctime = sec;
 
+    // Delayed-allocation reservations of the range this write made real
+    // ([offset, effective_end) in file blocks). The whole-range
+    // allocation above released everything below the write's end. A
+    // write into a file whose on-disk size already covers the range
+    // skipped it (the inode was written before its data: a chmod, a
+    // link count change, a rename) and the per-block body materialized
+    // each block on its own; that path used to leave the reservation
+    // standing, and the count only grew (2026-12-08: after a few
+    // minutes every extending write on a small filesystem answered
+    // ENOSPC with most of it free). Once allocated, a block is not
+    // reserved any more (the reference's ext4_da_update_reserve_space,
+    // fs/ext4/inode.c, called from fs/ext4/extents.c after the
+    // allocation for both the reserved and the direct case).
+    let written_end = effective_end.div_ceil(block_size);
+    da_release_range(fs, inode.ino, offset / block_size, written_end);
+
     Ok(total_written)
 }
 
@@ -3088,15 +3104,22 @@ type ResRuns = alloc::vec::Vec<(u64, u64)>; // sorted, merged [start, len)
 type DelallocResMap = alloc::collections::BTreeMap<(u64, u64), ResRuns>;
 static DELALLOC_RESERVATIONS: crate::sync::spinlock::Spinlock<DelallocResMap> =
     crate::sync::spinlock::Spinlock::new(alloc::collections::BTreeMap::new());
-/// Total reserved blocks across every (fs, ino) — the fs-wide claim the
-/// write-time gate checks against. Maintained INCREMENTALLY under the
-/// DELALLOC_RESERVATIONS lock (Relaxed atomics; every mutation holds the
-/// lock). The first cut summed `m.values().map(len)` per write: O(distinct
-/// inodes ever written) per buffered write — p6_append measured 4.9 -> 27+
-/// µs as the map filled (a probe pass that had already written thousands
-/// of files paid ~50 µs per 4 KiB append). The counter is exact, not an
-/// estimate: insert adds the NEW indices, releases subtract what they drop.
-static DELALLOC_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The per-filesystem total of those runs is `Ext4FileSystem::da_reserved`:
+/// the fs-wide claim the write-time gate checks against, maintained
+/// INCREMENTALLY under the DELALLOC_RESERVATIONS lock (Relaxed atomics;
+/// every mutation holds the lock). The first cut summed
+/// `m.values().map(len)` per write: O(distinct inodes ever written) per
+/// buffered write: p6_append measured 4.9 -> 27+ µs as the map filled (a
+/// probe pass that had already written thousands of files paid ~50 µs per
+/// 4 KiB append). The counter is exact, not an estimate: insert adds the
+/// NEW indices, releases subtract what they drop.
+///
+/// Per FILESYSTEM, keyed by the fs the runs belong to. Until 2026-12-08
+/// one global counter stood against every filesystem's free space, so
+/// the writers of a large filesystem could make a small one answer
+/// ENOSPC with most of it free (the reference compares
+/// s_dirtyclusters_counter with s_freeclusters_counter of the same
+/// superblock).
 
 /// Reserve file blocks [first, first+n) for (fs, ino)'s pending
 /// delayed-allocation writeback. Fails -ENOSPC when the filesystem's free
@@ -3125,7 +3148,7 @@ pub(crate) fn da_reserve_blocks(
     let end = first.saturating_add(n);
     let key = (fs as *const _ as u64, ino as u64);
     let mut m = DELALLOC_RESERVATIONS.lock();
-    let reserved_total = DELALLOC_TOTAL.load(core::sync::atomic::Ordering::Relaxed);
+    let reserved_total = fs.da_reserved.load(core::sync::atomic::Ordering::Relaxed);
     let runs = m.entry(key).or_default();
     // Fast path: extend the last run when contiguous (sequential append).
     if let Some(last) = runs.last_mut() {
@@ -3135,7 +3158,7 @@ pub(crate) fn da_reserve_blocks(
                 return Err(errno::Errno::NoSpaceLeftOnDevice.as_neg_i32());
             }
             last.1 += n;
-            DELALLOC_TOTAL.store(reserved_total + n, core::sync::atomic::Ordering::Relaxed);
+            fs.da_reserved.store(reserved_total + n, core::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
     }
@@ -3187,7 +3210,7 @@ pub(crate) fn da_reserve_blocks(
     // The merged run covers `new` blocks beyond what the dropped runs
     // already held — the counter moves by exactly the newly covered
     // blocks (math: (hi - lo) - merged_extra == new).
-    DELALLOC_TOTAL.store(reserved_total + new, core::sync::atomic::Ordering::Relaxed);
+    fs.da_reserved.store(reserved_total + new, core::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -3222,7 +3245,7 @@ pub(crate) fn da_release_below(fs: &crate::fs::ext4::Ext4FileSystem, ino: u32, u
             m.remove(&key);
         }
         if freed > 0 {
-            DELALLOC_TOTAL.fetch_sub(freed, core::sync::atomic::Ordering::Relaxed);
+            fs.da_reserved.fetch_sub(freed, core::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -3255,8 +3278,62 @@ pub(crate) fn da_release_from(fs: &crate::fs::ext4::Ext4FileSystem, ino: u32, fr
             m.remove(&key);
         }
         if freed > 0 {
-            DELALLOC_TOTAL.fetch_sub(freed, core::sync::atomic::Ordering::Relaxed);
+            fs.da_reserved.fetch_sub(freed, core::sync::atomic::Ordering::Relaxed);
         }
+    }
+}
+
+/// Release every reservation of (fs, ino) inside [from, to): the
+/// writeback made exactly those file blocks real (in place by the
+/// per-block body as often as by the whole-range allocation); what the
+/// file still owes above `to` stands. A run crossing an edge keeps its
+/// part outside the range.
+pub(crate) fn da_release_range(
+    fs: &crate::fs::ext4::Ext4FileSystem,
+    ino: u32,
+    from: u64,
+    to: u64,
+) {
+    if to <= from {
+        return;
+    }
+    let key = (fs as *const _ as u64, ino as u64);
+    let mut m = DELALLOC_RESERVATIONS.lock();
+    let Some(runs) = m.get_mut(&key) else {
+        return;
+    };
+    let mut freed = 0u64;
+    // The tail of the one run that covers both edges (the runs are
+    // disjoint and the range is contiguous, so there is at most one).
+    let mut tail: Option<(u64, u64)> = None;
+    runs.retain_mut(|r| {
+        let (s, l) = *r;
+        let e = s + l;
+        if e <= from || s >= to {
+            return true;
+        }
+        let head = if s < from { from - s } else { 0 };
+        let past = if e > to { e - to } else { 0 };
+        freed += l - head - past;
+        if head != 0 {
+            *r = (s, head);
+            if past != 0 {
+                tail = Some((to, past));
+            }
+        } else if past != 0 {
+            *r = (to, past);
+        }
+        head != 0 || past != 0
+    });
+    if let Some(tail) = tail {
+        let pos = runs.partition_point(|&(s, _)| s < tail.0);
+        runs.insert(pos, tail);
+    }
+    if runs.is_empty() {
+        m.remove(&key);
+    }
+    if freed > 0 {
+        fs.da_reserved.fetch_sub(freed, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -3266,7 +3343,7 @@ pub(crate) fn da_release_all(fs: &crate::fs::ext4::Ext4FileSystem, ino: u32) {
     let mut m = DELALLOC_RESERVATIONS.lock();
     if let Some(runs) = m.remove(&key) {
         let held: u64 = runs.iter().map(|&(_, l)| l).sum();
-        DELALLOC_TOTAL.fetch_sub(held, core::sync::atomic::Ordering::Relaxed);
+        fs.da_reserved.fetch_sub(held, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
