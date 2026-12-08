@@ -354,6 +354,8 @@ pub mod tty_input;
 #[cfg(feature = "unit-test")]
 pub mod mkdir_unlink;
 #[cfg(feature = "unit-test")]
+pub mod writeback_inode;
+#[cfg(feature = "unit-test")]
 pub mod link;
 #[cfg(feature = "unit-test")]
 pub mod pipe2;
@@ -758,6 +760,9 @@ pub fn run_all_tests() {
 
     test_group_start("mkdir_unlink");
     mkdir_unlink::test_mkdir_unlink();
+
+    test_group_start("writeback_inode");
+    writeback_inode::test_writeback_after_icache_eviction();
 
     test_group_start("link");
     link::test_link();

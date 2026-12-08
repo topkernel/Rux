@@ -90,4 +90,27 @@ pub fn test_icache() {
         test_fail("cross-FS isolation", "not found");
     }
     inode::icache_flush();
+
+    // Test 7: a held inode is not dropped when other inodes arrive at
+    // its bucket (INV-ICACHE-IDENTITY). More arrivals than buckets: every
+    // bucket sees collisions.
+    let mut held = inode::Inode::new(7_000_001, inode::InodeMode::new(inode::InodeMode::S_IFREG));
+    held.fs_id = 7;
+    let held = Arc::new(held);
+    inode::icache_add(held.clone());
+    let arrivals = inode::icache_capacity() + 64;
+    for i in 0..arrivals {
+        inode::icache_add(Arc::new(inode::Inode::new(8_000_000 + i as u64, inode::InodeMode::new(
+            inode::InodeMode::S_IFREG,
+        ))));
+    }
+    match inode::icache_lookup(7_000_001, 7) {
+        Some(found) if Arc::ptr_eq(&found, &held) => {
+            test_pass("held inode keeps its identity under pressure");
+        }
+        Some(_) => test_fail("held inode keeps its identity under pressure", "a second object"),
+        None => test_fail("held inode keeps its identity under pressure", "dropped from the cache"),
+    }
+
+    inode::icache_flush();
 }

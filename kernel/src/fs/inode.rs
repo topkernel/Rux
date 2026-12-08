@@ -1185,27 +1185,43 @@ impl InodeCacheStats {
     }
 }
 
-/// Hash table bucket
-struct InodeHashBucket {
-    /// inode pointer
-    inode: Option<Arc<Inode>>,
-    /// inode number (for quick comparison)
-    ino: Ino,
-    /// filesystem identifier (for cross-FS uniqueness)
-    fs_id: u64,
+/// One cached inode.
+struct InodeCacheEntry {
+    inode: Arc<Inode>,
     /// LRU timestamp (for eviction)
-    access_time: AtomicU64,
+    access_time: u64,
 }
 
-impl Clone for InodeHashBucket {
-    fn clone(&self) -> Self {
-        Self {
-            inode: self.inode.clone(),
-            ino: self.ino,
-            fs_id: self.fs_id,
-            access_time: AtomicU64::new(self.access_time.load(Ordering::Relaxed)),
-        }
-    }
+/// Hash table bucket: the inodes whose key hashes here.
+///
+/// INV-ICACHE-IDENTITY: the cache is the identity map of the on-disk
+/// inodes. A lookup that finds an entry gets THE VFS inode of that
+/// on-disk inode, the one object that every open file, cached dentry
+/// and writeback of it share. An entry leaves the cache only when
+/// nobody outside it holds the inode and it has no dirty page-cache
+/// page (`icache_entry_evictable`). The reference keeps the same rule:
+/// an in-memory inode stays in its hash until its last reference goes,
+/// and one with dirty pages is never put on the inode LRU at all
+/// (`__inode_add_lru` leaves out `I_DIRTY_ALL` and a mapping that is
+/// not shrinkable).
+///
+/// Before 2026-12-08 a bucket held one inode and a new arrival
+/// overwrote the bucket whatever the occupant was. Inode numbers
+/// collide in the 1024 buckets all through a system start, so the
+/// inode of an open file kept being dropped from the map while its
+/// dentry still held it. Writeback then built a second VFS inode for
+/// the same on-disk inode, allocated the blocks and wrote them, and
+/// the next open by path got the first object back from its dentry:
+/// its cached block map had no extent, the file read as a hole, and
+/// 1000 written bytes came back as 1000 zeros (suite test `writeback
+/// after inode cache eviction`). On the OH image the files written at
+/// 2 s of uptime on the debug disk read back as zeros 100 s later.
+///
+/// A bucket holds more than one entry only while a new arrival finds
+/// every entry of the bucket still in use: the table then takes one
+/// more entry instead of dropping one of them.
+struct InodeHashBucket {
+    entries: alloc::vec::Vec<InodeCacheEntry>,
 }
 
 /// Inode hash table
@@ -1261,10 +1277,7 @@ fn icache_init() {
     // Heap-allocate bucket array to avoid large stack allocation
     let buckets: alloc::vec::Vec<InodeHashBucket> = (0..ICACHE_SIZE)
         .map(|_| InodeHashBucket {
-            inode: None,
-            ino: 0,
-            fs_id: 0,
-            access_time: AtomicU64::new(0),
+            entries: alloc::vec::Vec::new(),
         })
         .collect();
 
@@ -1316,31 +1329,72 @@ pub fn icache_lookup(ino: Ino, fs_id: u64) -> Option<Arc<Inode>> {
     let hash = inode_hash(ino, fs_id);
     let index = (hash as usize) % ICACHE_SIZE;
 
-    // Find matching entry
-    let bucket = &cache_inner.buckets[index];
+    let entries = &mut cache_inner.buckets[index].entries;
+    // Find matching entry (inode number and filesystem id)
+    let Some(pos) = entries
+        .iter()
+        .position(|e| e.inode.ino == ino && e.inode.fs_id == fs_id)
+    else {
+        // Record miss (diagnostics only — armed on demand)
+        if ICACHE_STATS_ARMED.load(Ordering::Relaxed) {
+            cache_inner.stats.record_miss();
+        }
+        return None;
+    };
 
-    if let Some(ref inode) = bucket.inode {
-        // Compare inode number and filesystem id
-        if bucket.ino == ino && bucket.fs_id == fs_id {
-            // Update access time (for LRU)
-            let current_time = cache_inner.global_time.fetch_add(1, Ordering::Relaxed);
-            bucket.access_time.store(current_time, Ordering::Relaxed);
+    // Update access time (for LRU)
+    let current_time = cache_inner.global_time.fetch_add(1, Ordering::Relaxed);
+    entries[pos].access_time = current_time;
 
-            // Record hit (diagnostics only — armed on demand)
-            if ICACHE_STATS_ARMED.load(Ordering::Relaxed) {
-                cache_inner.stats.record_hit();
+    // Record hit (diagnostics only — armed on demand)
+    if ICACHE_STATS_ARMED.load(Ordering::Relaxed) {
+        cache_inner.stats.record_hit();
+    }
+
+    Some(entries[pos].inode.clone())
+}
+
+/// Whether the inode has dirty page-cache pages. A buffered write keeps
+/// the bytes in those pages and the new file size in this object; the
+/// on-disk inode gets both when writeback runs, and writeback runs
+/// through this object (the writeback resolver finds it here).
+///
+/// Lock order: ICACHE, then the page cache's per-inode lock, read only.
+/// The page cache never takes ICACHE.
+fn icache_entry_has_dirty_pages(inode: &Inode) -> bool {
+    // Only an ext4 inode carries its filesystem in fs_id (the instance
+    // pointer); the page cache keys its entries by that pair.
+    inode.fs_id != 0
+        && crate::fs::page_cache::get_page_cache()
+            .dirty_extent_hint(inode.fs_id, inode.ino)
+            .is_some()
+}
+
+/// Whether the cache may drop the entry (INV-ICACHE-IDENTITY): nobody
+/// outside the cache holds the inode, and it has no dirty page.
+fn icache_entry_evictable(entry: &InodeCacheEntry) -> bool {
+    // The cache holds one of possibly several Arc references; an entry
+    // with another holder is an open file's or a dentry's inode.
+    Arc::strong_count(&entry.inode) == 1 && !icache_entry_has_dirty_pages(&entry.inode)
+}
+
+/// The least recently used entry of the bucket that may go.
+fn icache_lru_evictable(bucket: &InodeHashBucket) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (pos, entry) in bucket.entries.iter().enumerate() {
+        if !icache_entry_evictable(entry) {
+            continue;
+        }
+        match best {
+            None => best = Some(pos),
+            Some(b) => {
+                if entry.access_time < bucket.entries[b].access_time {
+                    best = Some(pos);
+                }
             }
-
-            return Some(inode.clone());
         }
     }
-
-    // Record miss (diagnostics only — armed on demand)
-    if ICACHE_STATS_ARMED.load(Ordering::Relaxed) {
-        cache_inner.stats.record_miss();
-    }
-
-    None
+    best
 }
 
 /// Add Inode to cache
@@ -1360,79 +1414,76 @@ pub fn icache_add(inode: Arc<Inode>) {
     let inner = cache.as_mut().expect("icache not initialized");
 
     let index = (hash as usize) % ICACHE_SIZE;
-
-    // Check if already exists
-    if let Some(ref _existing) = inner.buckets[index].inode {
-        if inner.buckets[index].ino == ino && inner.buckets[index].fs_id == fs_id {
-            return;  // Already in cache
-        }
-
-        // Use LRU policy: find and evict least recently used entry
-        icache_evict_lru(inner);
-    }
-
-    // Get current timestamp
     let current_time = inner.global_time.fetch_add(1, Ordering::Relaxed);
 
-    // Add to cache (only increment count when the bucket was previously empty)
-    let was_empty = inner.buckets[index].inode.is_none();
-    inner.buckets[index] = InodeHashBucket {
-        inode: Some(inode.clone()),
-        ino,
-        fs_id,
-        access_time: AtomicU64::new(current_time),
-    };
-    if was_empty {
-        inner.count += 1;
+    if inner.buckets[index]
+        .entries
+        .iter()
+        .any(|e| e.inode.ino == ino && e.inode.fs_id == fs_id)
+    {
+        return; // Already in cache
     }
+    let new = InodeCacheEntry {
+        inode,
+        access_time: current_time,
+    };
+
+    // The least recently used entry of this bucket that may go is
+    // replaced in place. An entry that may not go (held, or with dirty
+    // pages) stays: dropping it would fork the inode's identity.
+    if let Some(pos) = icache_lru_evictable(&inner.buckets[index]) {
+        let old = core::mem::replace(&mut inner.buckets[index].entries[pos], new);
+        inner.stats.record_eviction();
+        ICACHE_REGEN.fetch_add(1, Ordering::Relaxed);
+        drop(cache);
+        // The last reference may run the inode's destructor (it frees
+        // the filesystem's private data and may read the disk inode):
+        // not under the cache lock.
+        drop(old);
+        return;
+    }
+
+    // Past the table's size, an entry that may go and sits past the
+    // first slot of its own bucket makes room for this one.
+    let old = if inner.count >= ICACHE_SIZE {
+        icache_evict_lru_overflow(inner)
+    } else {
+        None
+    };
+    if old.is_some() {
+        inner.count -= 1;
+    }
+    inner.buckets[index].entries.push(new);
+    inner.count += 1;
     // (perf-path lane) membership changed — invalidate the walk-side
     // generation fast path (see ICACHE_REGEN).
     ICACHE_REGEN.fetch_add(1, Ordering::Relaxed);
+    drop(cache);
+    drop(old);
 }
 
-/// LRU eviction policy: evict least recently used entry.
-///
-/// Review 5.1 (icache 冲突逐出后同文件双 Inode): entries still referenced
-/// outside the cache (strong_count > 1 — dentries, open files) are NEVER
-/// evicted. Dropping the cache's Arc while users still hold their own would
-/// make the next lookup instantiate a SECOND VFS Inode for the same
-/// on-disk inode, and the two copies' cached state (ext4 block map, size)
-/// diverge with every write. Combined with the larger cache (ICACHE_SIZE
-/// 1024) this closes the dual-instance window for working sets that fit.
-fn icache_evict_lru(cache: &mut InodeCache) -> bool {
-    // Find least recently used EVICTABLE entry (minimum access time).
-    let mut lru_index = usize::MAX;
-    let mut lru_time = u64::MAX;
-
-    for (i, bucket) in cache.buckets.iter().enumerate() {
-        if let Some(ref inode) = bucket.inode {
-            // Skip actively-referenced entries: the cache holds only one of
-            // possibly several Arc references; evicting a live one forks the
-            // inode identity.
-            if Arc::strong_count(inode) > 1 {
+/// Take the least recently used entry that may go and sits past the
+/// first slot of its bucket (one a colliding arrival had to add behind
+/// entries still in use). None when there is none. The caller drops it
+/// outside the cache lock.
+fn icache_evict_lru_overflow(cache: &mut InodeCache) -> Option<InodeCacheEntry> {
+    let mut lru: Option<(usize, usize, u64)> = None;
+    for (bi, bucket) in cache.buckets.iter().enumerate() {
+        for pos in 1..bucket.entries.len() {
+            let entry = &bucket.entries[pos];
+            if !icache_entry_evictable(entry) {
                 continue;
             }
-            let access_time = bucket.access_time.load(Ordering::Relaxed);
-            if access_time < lru_time {
-                lru_time = access_time;
-                lru_index = i;
+            let access_time = entry.access_time;
+            if lru.is_none_or(|(_, _, t)| access_time < t) {
+                lru = Some((bi, pos, access_time));
             }
         }
     }
-
-    if lru_index == usize::MAX {
-        return false; // nothing evictable
-    }
-
-    // Evict LRU entry
-    cache.buckets[lru_index].inode = None;
-    cache.buckets[lru_index].ino = 0;
-    cache.buckets[lru_index].access_time.store(0, Ordering::Relaxed);
-    cache.count -= 1;
-
-    // Record eviction
+    let (bi, pos, _) = lru?;
+    let old = cache.buckets[bi].entries.remove(pos);
     cache.stats.record_eviction();
-    true
+    Some(old)
 }
 
 /// Remove from Inode cache
@@ -1442,25 +1493,34 @@ pub fn icache_remove(ino: Ino, fs_id: u64) {
     icache_init();
 
     let mut cache = ICACHE.lock();
-    let inner = cache.as_mut().expect("icache not initialized");
+    let Some(inner) = cache.as_mut() else {
+        return;
+    };
 
     // Calculate hash value
     let hash = inode_hash(ino, fs_id);
     let index = (hash as usize) % ICACHE_SIZE;
 
+    let entries = &mut inner.buckets[index].entries;
     // Remove entry
-    if let Some(ref _inode) = inner.buckets[index].inode {
-        if inner.buckets[index].ino == ino && inner.buckets[index].fs_id == fs_id {
-            // Remove from cache
-            inner.buckets[index].inode = None;
-            inner.buckets[index].ino = 0;
-            inner.buckets[index].fs_id = 0;
-            inner.buckets[index].access_time.store(0, Ordering::Relaxed);
-            inner.count -= 1;
-            // (perf-path lane) membership changed — see ICACHE_REGEN.
-            ICACHE_REGEN.fetch_add(1, Ordering::Relaxed);
-        }
+    let removed = entries
+        .iter()
+        .position(|e| e.inode.ino == ino && e.inode.fs_id == fs_id)
+        .map(|pos| entries.remove(pos));
+    if removed.is_some() {
+        inner.count -= 1;
+        // (perf-path lane) membership changed — see ICACHE_REGEN.
+        ICACHE_REGEN.fetch_add(1, Ordering::Relaxed);
     }
+    drop(cache);
+    // Not under the cache lock (see icache_add).
+    drop(removed);
+}
+
+/// Number of buckets of the inode cache (the table holds at most that
+/// many entries plus the ones no arrival may drop).
+pub fn icache_capacity() -> usize {
+    ICACHE_SIZE
 }
 
 /// Get cache statistics
@@ -1501,9 +1561,7 @@ pub fn icache_flush() {
 
     // Clear all buckets
     for bucket in inner.buckets.iter_mut() {
-        bucket.inode = None;
-        bucket.ino = 0;
-        bucket.access_time.store(0, Ordering::Relaxed);
+        bucket.entries.clear();
     }
 
     inner.count = 0;
