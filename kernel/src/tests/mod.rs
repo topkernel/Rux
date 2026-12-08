@@ -453,6 +453,7 @@ pub mod stub_devices;
 // ===== an O_PATH descriptor of a device node without a driver =====
 #[cfg(feature = "unit-test")]
 pub mod opath_device;
+pub mod ptrace_peek;
 
 // ===== a datagram socket's peer close is not EOF =====
 #[cfg(feature = "unit-test")]
@@ -1042,6 +1043,10 @@ pub fn run_all_tests() {
     // an O_PATH descriptor of a device node without a driver
     // (tests/opath_device.rs): the open succeeds, an ordinary one is ENXIO.
     opath_device::test_opath_device();
+
+    // a ptrace peek request (tests/ptrace_peek.rs): the result is 0 and the
+    // word is in the tracer's buffer, -1 and -2 included.
+    ptrace_peek::test_ptrace_peek();
 
     // a datagram socket's peer close (tests/unix_dgram_peer_close.rs):
     // no EOF on the surviving end, ECONNREFUSED for a send to the peer

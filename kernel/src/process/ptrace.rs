@@ -418,6 +418,32 @@ pub fn sys_ptrace(args: SyscallArgs) -> i64 {
     ret
 }
 
+/// The result of a peek request (`PTRACE_PEEKTEXT`, `PTRACE_PEEKDATA`,
+/// `PTRACE_PEEKUSER`): the word goes to the tracer's buffer through `store`
+/// and the request's result is 0. The reference returns `put_user(word, data)`
+/// (`generic_ptrace_peekdata`, the x86 `ptrace_peekusr`).
+///
+/// The word itself is never the result. The tracer's libc reads a result in
+/// -4095..-1 as -errno, so a word such as a saved -1 on the traced stack came
+/// back as a failed read, and a debugger stopped its stack walk there. A
+/// buffer that is null or cannot be written is EFAULT; a word that cannot be
+/// read is EIO.
+pub(crate) fn peek_result(word: Option<u64>, data: u64, store: impl FnOnce(usize, u64) -> bool) -> i64 {
+    match word {
+        Some(word) => {
+            if data == 0 || !crate::arch::uaccess::access_ok(data as usize, 8) {
+                return -EFAULT;
+            }
+            if store(data as usize, word) {
+                0
+            } else {
+                -EFAULT
+            }
+        }
+        None => -EIO,
+    }
+}
+
 fn dispatch_request(
     _current: *mut Task,
     my_pid: u32,
@@ -575,17 +601,11 @@ fn dispatch_request(
             if !is_stopped {
                 return -ESRCH;
             }
-            match read_target_word(target, addr) {
-                Some(word) => {
-                    if data != 0 && access_ok(data as usize, 8) {
-                        // access_ok-validated; write_user is the
-                        // exception-table copy path.
-                        let _ = ua::write_user(data as usize, word);
-                    }
-                    word as i64
-                }
-                None => -EIO,
-            }
+            // access_ok-validated inside peek_result; write_user is the
+            // exception-table copy path.
+            peek_result(read_target_word(target, addr), data, |at, word| {
+                ua::write_user(at, word)
+            })
         }
 
         PTRACE_POKETEXT | PTRACE_POKEDATA => {
@@ -628,10 +648,7 @@ fn dispatch_request(
             if i == U_DEBUGREG + 6 * 8 {
                 word = DR6_RESERVED;
             }
-            if data != 0 && access_ok(data as usize, 8) {
-                let _ = ua::write_user(data as usize, word);
-            }
-            word as i64
+            peek_result(Some(word), data, |at, word| ua::write_user(at, word))
         }
 
         PTRACE_POKEUSR => {
