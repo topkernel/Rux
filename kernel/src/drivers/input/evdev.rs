@@ -1411,11 +1411,17 @@ pub fn init_evdev() {
     // gesture needs it.
     EVDEV_TOUCHSCREEN.publish_with_addr(|_| {
         let mut dev = EvdevDevice::new(b"VirtIO Touchscreen", true);
-        // KEY bitmap: BTN_TOUCH = 0x14a, BTN_LEFT = 0x110 (keep both
-        // so single-touch and multi-touch consumers both bind).
+        // KEY bitmap: BTN_TOUCH = 0x14a, as a touchscreen declares it
+        // and nothing else. The node also declared BTN_LEFT until
+        // 2026-12-08; with ABS_X/ABS_Y and a mouse button the input_id
+        // classification of the OH image (udev_device.cpp,
+        // CheckPointers) tags the device as a mouse as well: the mouse
+        // rule reads ABS_X/ABS_Y and a mouse button and comes first. A
+        // mouse tag makes the input service count the node as a pointer
+        // device. The node never sends a mouse button; the tablet node
+        // is the pointer.
         let mut key_bits = [0u8; 96];
         key_bits[0x14a / 8] |= 1 << (0x14a % 8); // BTN_TOUCH
-        key_bits[0x110 / 8] |= 1 << (0x110 % 8); // BTN_LEFT
         dev.set_ev_bits(1, &key_bits); // EV_KEY
         // ABS bitmap: ABS_MT_POSITION_X=0x35, ABS_MT_POSITION_Y=0x36
         let mut abs_bits = [0u8; 96];
