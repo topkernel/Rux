@@ -1845,6 +1845,15 @@ pub fn unix_accept(sock: &Arc<UnixSocket>) -> Result<Arc<UnixSocket>, i32> {
         return Err(-22); // EINVAL
     }
     let child = sock.accept_queue.lock().pop_front().ok_or(-11)?; // EAGAIN
+    // Reference unix_accept -> unix_sock_inherit_flags: SOCK_PASSCRED,
+    // SOCK_PASSPIDFD and SOCK_PASSSEC are the listening socket's flags
+    // and become the accepted connection's. The credential stamp of a
+    // segment sent before the accept is covered by the send side (see
+    // unix_send). The mirror atomic follows the option.
+    if sock.options.lock().passcred {
+        child.options.lock().passcred = true;
+        child.passcred_flag.store(true, Ordering::Release);
+    }
     // An accept freed backlog room — wake blocking connects that are
     // waiting for space on this listener's peer_wait (they re-check and
     // enqueue). Reference unix_accept: wake_up_interruptible(&u->peer_wait)
@@ -1868,15 +1877,6 @@ pub fn unix_peer_bound_name(sock: &Arc<UnixSocket>) -> Option<String> {
     sock.peer_arc().and_then(|p| p.bound_name.lock().clone())
 }
 
-/// Flow-control charge of one segment of `len` payload bytes: payload plus
-/// the per-segment heap cost. Linux charges skb->truesize ≈ len + ~512
-/// (slab-object overhead), NOT a page per skb.
-///
-/// sc101: the old charge added PAGE_SIZE per segment (the r8 buddy-heap
-/// discipline, written when the heap looked page-granular), but the
-/// CombinedAllocator routes ≤4096-byte allocations to the SLAB — a
-/// 200-byte hilog message really costs ~a slab object, not 4 KiB. The
-/// overcharge throttled a default 212992-byte SO_SNDBUF to ~50 queued
 /// FIONREAD / SIOCINQ on an AF_UNIX socket (the reference's unix_inq_len):
 /// a listening socket is EINVAL; a stream or seqpacket socket reports the
 /// bytes queued in total; a datagram socket reports the length of the
@@ -1897,6 +1897,15 @@ pub fn unix_inq_len(sock: &Arc<UnixSocket>) -> Result<usize, i32> {
     })
 }
 
+/// Flow-control charge of one segment of `len` payload bytes: payload plus
+/// the per-segment heap cost. Linux charges skb->truesize ≈ len + ~512
+/// (slab-object overhead), NOT a page per skb.
+///
+/// sc101: the old charge added PAGE_SIZE per segment (the r8 buddy-heap
+/// discipline, written when the heap looked page-granular), but the
+/// CombinedAllocator routes ≤4096-byte allocations to the SLAB — a
+/// 200-byte hilog message really costs ~a slab object, not 4 KiB. The
+/// overcharge throttled a default 212992-byte SO_SNDBUF to ~50 queued
 /// messages, so every chatty client (OH developer-mode apps emit
 /// thousands of libhilog writev's at startup) blocked on the receiver's
 /// drain rate — hilogd writes each record to the serial console, and
@@ -2876,22 +2885,29 @@ pub fn unix_send(
                     }
                     target.pending_anc_n.store(0, Ordering::Release);
                 }
-                // SO_PASSCRED parity (perf-r3): Linux's
-                // unix_maybe_add_creds() snapshots the sender's
-                // {pid,uid,gid} into the skb at send time only when the
-                // SENDER's or the RECEIVER's socket has SOCK_PASSCRED
-                // set — an uncredentialed pair carries no snapshot at
-                // all. The RECEIVER's recvmsg emits the SCM_CREDENTIALS
-                // cmsg only when the receiving socket has SO_PASSCRED
-                // set, so gating here changes nothing observable for
-                // credentialed receivers (hilogd — which derefs the cmsg
-                // pointer unconditionally after recvmsg — sets
-                // SO_PASSCRED, so its segments are still stamped) while
-                // the common no-passcred pair skips the per-send task
-                // snapshot.
+                // SO_PASSCRED parity (perf-r3): the receiver's recvmsg emits
+                // the SCM_CREDENTIALS cmsg only when the receiving socket
+                // has SO_PASSCRED set. The reference stamps every segment
+                // with the sender's {pid,uid,gid} at send time
+                // (net/core/sock.c scm_send -> unix_scm_to_skb) and gates
+                // the delivery alone; here the snapshot is taken when
+                // either side has SO_PASSCRED — all a receiver with the
+                // option can observe — so the common no-passcred pair
+                // skips the per-send task snapshot.
+                //
+                // A receiver with no open file description yet is the
+                // server side of a connection still in a listen queue. It
+                // inherits SO_PASSCRED at accept (unix_accept; the
+                // reference's unix_sock_inherit_flags), so its segments are
+                // stamped as well. Until 2026-12-09 the first message of a
+                // connection carried no credentials when only the listener
+                // had set SO_PASSCRED: systemd-udevd receives the udevadm
+                // control commands exactly this way, saw no credentials,
+                // and dropped every one (log level, reload, ping ignored).
                 if cred.is_none()
                     && (sock.passcred_flag.load(Ordering::Relaxed)
-                        || target.passcred_flag.load(Ordering::Relaxed))
+                        || target.passcred_flag.load(Ordering::Relaxed)
+                        || target.file_id.load(Ordering::Acquire) == 0)
                 {
                     cred = Some(current_unix_cred());
                 }
