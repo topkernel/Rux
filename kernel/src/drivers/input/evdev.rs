@@ -1556,6 +1556,8 @@ static TS_TOUCH_DOWN: AtomicBool = AtomicBool::new(false);
 /// The current frame of the touchscreen node has events: its SYN_REPORT
 /// is sent, with the end-of-contact marker when the finger is down.
 static TS_FRAME_OPEN: AtomicBool = AtomicBool::new(false);
+/// The pointer reported a position. A relative pointer never does.
+static TS_HAVE_POS: AtomicBool = AtomicBool::new(false);
 /// The last pointer position the tablet reported.
 static TS_LAST_X: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 static TS_LAST_Y: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
@@ -1580,11 +1582,19 @@ static TS_LAST_Y: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32:
 /// - while the button is down, every frame carries the position and the
 ///   marker;
 /// - the frame that releases the button carries BTN_TOUCH and ends with
-///   SYN_REPORT alone, which ends the contact.
+///   SYN_REPORT alone, which ends the contact;
+/// - a pointer that reported no position (a relative mouse) puts nothing
+///   on the node: its button is the mouse button of the pointer node, and
+///   a contact made from it has no position to carry. Until 2026-12-09
+///   the button of a mouse opened a contact at (0, 0) next to every
+///   click, and the input stack of the OH image then took one click for
+///   two sources: the swipe of the lock screen did not unlock, and a
+///   click on the home screen or in the task list did nothing.
 fn mirror_touchscreen(ts: &EvdevDevice, event: InputEvent) {
     use core::sync::atomic::Ordering::Relaxed;
     match (event.type_, event.code) {
         (EV_ABS, ABS_X) | (EV_ABS, ABS_Y) => {
+            TS_HAVE_POS.store(true, Relaxed);
             if event.code == ABS_X {
                 TS_LAST_X.store(event.value, Relaxed);
             } else {
@@ -1596,6 +1606,9 @@ fn mirror_touchscreen(ts: &EvdevDevice, event: InputEvent) {
             }
         }
         (EV_KEY, BTN_LEFT) | (EV_KEY, BTN_TOUCH) => {
+            if !TS_HAVE_POS.load(Relaxed) {
+                return;
+            }
             let down = event.value != 0;
             let was_down = TS_TOUCH_DOWN.swap(down, Relaxed);
             if down && !was_down {

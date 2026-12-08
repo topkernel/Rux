@@ -5,7 +5,9 @@
 //! SYN_MT_REPORT that closes the contact. libinput begins a touch for
 //! every contact of such a device. Until 2026-12-08 the mirror put the
 //! marker into every frame of the node, so the first pointer move
-//! without a button began a touch that nothing ended.
+//! without a button began a touch that nothing ended. A pointer that
+//! reports no position (a relative mouse) has no contact to carry: until
+//! 2026-12-09 its button opened one at (0, 0).
 //!
 //! The tests below feed pointer events to `push_input_event` and read
 //! the touchscreen node's queue.
@@ -75,6 +77,23 @@ pub fn test_touchscreen_frames() {
     let syn: Ev = (EV_SYN, SYN_REPORT, 0);
     let marker: Ev = (EV_SYN, SYN_MT_REPORT, 0);
     let empty: [Ev; 0] = [];
+
+    // A pointer that reported no position (a relative mouse): its button
+    // is not a contact. This comes first, before any position is known.
+    let got = feed(&[
+        (EV_KEY, BTN_LEFT, 1),
+        syn,
+        (EV_KEY, BTN_LEFT, 0),
+        syn,
+    ]);
+    let quiet = check(
+        "the button of a pointer that reported no position queues nothing",
+        got,
+        &empty,
+    );
+    if !quiet {
+        return; // the button state is unknown from here on
+    }
 
     let got = feed(&[(EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 200), syn]);
     check("a frame with the button up queues nothing", got, &empty);
