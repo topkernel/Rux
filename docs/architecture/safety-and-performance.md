@@ -5372,3 +5372,100 @@ inode allocator on its own.
 5. Not run: the performance tiers and the riscv64 and aarch64 boot
    checks. Gate on tree 483126146: x86_64, riscv64 and aarch64 builds
    rc=0, x86_64 suite 2828/2828 (86 lines skipped).
+
+## Exec capability round (2026-12-09): a service of the OH image kept
+## the full permitted set of root across its exec (irqstack lane)
+
+**Defect.** syscall/process.rs, the branch of do_execve for a file that
+carries neither the setuid nor the setgid bit; process/task.rs. The
+exec kept the permitted set of the caller, made the effective set from
+the permitted, the inheritable and the ambient set, and cleared the
+ambient set. The reference computes the sets of the new program in
+`cap_bprm_creds_from_file` (security/commoncap.c). For a file without
+file capabilities the file's permitted and inheritable set are both
+empty, so pP' = pA' (the bounding set and the inheritable set join when
+the new effective or real id is 0 and SECBIT_NOROOT is off), pE' = pA'
+(pP' when the new effective id is 0), pA' = pA, pI' = pI, and
+SECBIT_KEEP_CAPS is cleared while its lock stays.
+
+**Why it lasted.** The service manager of the OH image starts every
+service the same way (`SetPerms` in init_common_service.c): the
+keep-caps bit, the switch to the group and the id of the service, a
+capset with the declared capabilities, the declared capabilities raised
+into the ambient set, then the exec. A service that declares none
+(distributeddata, uid 3012) comes to the exec with the permitted set it
+had as root, and the exec let it keep that set. The images with the
+other service manager never show it: systemd empties the sets before
+the exec of an unprivileged service. No test started from a caller that
+carries capabilities and ends as another id.
+
+**Evidence.**
+1. The probe on the debug disk (`captest`, a static x86_64 program),
+   the same binary on both kernels, the same sequence: keep-caps,
+   setgid(1000), setuid(3012), exec of the program again, then a capset
+   that asks for every capability permitted and in effect. Boot of the
+   scratch image on the console driver, 8 CPUs, KVM.
+
+   | | c597da419 with the owner id fix | with the fix |
+   |---|---|---|
+   | before the exec, CapPrm / CapEff | 000001ffffffffff / 000001ffffffffff | the same |
+   | after the exec, CapPrm / CapEff | 000001ffffffffff / 0 | 0 / 0 |
+   | the capset | returns 0 | returns EPERM |
+   | CapEff after the call | 000001ffffffffff | 0 |
+
+2. The services of the image, read from /proc/[pid]/status in the
+   guest (CapPrm, CapEff, CapInh):
+
+   | service | uid | before the fix | with the fix |
+   |---|---|---|---|
+   | distributeddata | 3012 | 000001ffffffffff, 0, 0 | 0, 0, 0 |
+   | foundation | 5523 | 0000000000080020, the same, the same | unchanged |
+   | appspawn, storage_daemon | 0 | 000001ffffffffff, 000001ffffffffff, 0 | unchanged |
+   | systemui, launcher | 10008, 20010013 | 0, 0, 0 | unchanged |
+   | composer_host, render_service | 3036, 1003 | not read | 0000000000800000, the same, the same |
+
+3. The services that declare capabilities keep them. The probe with the
+   sequence of the service manager (keep-caps, setgid, setuid, capset of
+   every set, 41 capabilities raised into the ambient set: 0 failures,
+   exec): after the exec CapInh, CapPrm and CapEff are
+   000001ffffffffff and the ambient set counts 41. Without the ambient
+   step: CapInh is 000001ffffffffff and CapPrm and CapEff are 0. The
+   inheritable set alone reaches nothing, as in the reference.
+4. SECBIT_KEEP_CAPS is cleared by the exec and its lock stays: the
+   shell of the image reads 0x20 after the fix where it read 0x30
+   before.
+5. Boots of the OH image with the fix: 3 of 3 on the console driver
+   (cp11 to cp13) and 3 of 3 with make oh-run (sc1 to sc3) reached the
+   home screen with its icons, and the three of make oh-run opened the
+   clock application from its icon.
+6. Ubuntu 24.04 (`ub2404.img`, 8 CPUs, KVM, 150 s), the same smoke on
+   both kernels: no panic and no out-of-memory line on either; the same
+   units fail on both (dev-mqueue.mount, systemd-resolved, avahi-daemon,
+   snapd, snapd.seeded, apport, update-notifier-download); both reach
+   graphical.target and the session of gdm; both show the fault of
+   avahi-daemon at 0x7ffffffff000 (4 times before the fix, 7 after) and
+   the fault of gst-plugin-scan at 0x2aaab16cd008. These faults are
+   older than this change.
+
+**Fix.** e8ae84220: `Cred::exec_capability_sets` holds the computation
+for a file without file capabilities, the exec takes its two sets, and
+the keep-caps bit is cleared. Suite test `capability sets after an exec`
+(9 checks): a service without declared capabilities, one with two
+declared, the inheritable set alone, the ambient set, root, root with a
+capability dropped from the bounding set, real id 0 with another
+effective id, SECBIT_NOROOT, and the caller left unchanged.
+
+**Leftovers.**
+1. Open: the setuid and setgid branch of the exec, the rules of capset
+   (the reference lets the inheritable set grow to the old inheritable
+   and permitted set and narrows the ambient set to permitted and
+   inheritable), the trigger of the capability fixup of setuid and
+   setgid, and PR_SET_KEEPCAPS (the reference sets the bit
+   SECBIT_KEEP_CAPS, so PR_GET_SECUREBITS reports it; here only an
+   internal flag is set) are not in the form of the reference.
+2. Open: /proc/[pid]/status prints an empty Groups line for every task
+   (the supplementary groups are set; `getgroups` in the guest reports
+   them), has no CapAmb line, and prints a fixed Umask. This cost one
+   wrong reading of the image during this round.
+3. Not run: the performance tiers and the riscv64 and aarch64 boot
+   checks.

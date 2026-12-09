@@ -1060,9 +1060,34 @@ Rules:
     the task is dumpable, and root otherwise; that is what lets a task
     write the files that are writable by their owner. Here every one of
     them was root's (2026-12-09, fs/procfs).
+23. The capability sets an exec gives the new program are the
+    reference's formulas, not the sets of the caller kept. For a file
+    without file capabilities and without the setuid and setgid bits,
+    `cap_bprm_creds_from_file` (security/commoncap.c) gives pP' = pA',
+    adds the bounding set and the inheritable set to pP' when the new
+    effective or real id is 0 and SECBIT_NOROOT is off, gives pE' = pA'
+    (pP' when the new effective id is 0), keeps pA' = pA and pI' = pI,
+    and clears SECBIT_KEEP_CAPS while its lock stays. Without file
+    capabilities the file's permitted and inheritable sets are both
+    empty, so an inheritable set alone grants nothing. The service
+    manager of the OH image starts each service with the keep-caps bit
+    set, switches the child to the id of the service, puts the declared
+    capabilities into the inheritable, the permitted, the effective and
+    the ambient set, and execs. The exec here kept the permitted set of
+    the caller and cleared the ambient set, so a service without
+    declared capabilities kept the full permitted set of root
+    (distributeddata, uid 3012: CapPrm 000001ffffffffff) and
+    `capset(effective = permitted)` returned 0 (2026-12-09,
+    syscall/process.rs, process/task.rs). Suite test `capability sets
+    after an exec`.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
+- [ ] Any change to the capability sets across an exec, a setuid, a
+      setgid or a capset: are the new sets the reference's formulas
+      (`cap_bprm_creds_from_file`, `cap_emulate_setxuid`, `cap_capset`),
+      and does a test start from a caller that carries capabilities and
+      ends as a non-root id?
 - [ ] Any ABI constant added or changed: is its number copied from the
       reference's uapi header, with the header named at the definition,
       rather than recalled?
