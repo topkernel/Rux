@@ -23,8 +23,8 @@ pub mod cmd {
     pub const GET_CAPSET: u32 = 0x0109;
 
     // Cursor queue commands
-    pub const UPDATE_CURSOR: u32 = 0x0200;
-    pub const MOVE_CURSOR: u32 = 0x0201;
+    pub const UPDATE_CURSOR: u32 = 0x0300;
+    pub const MOVE_CURSOR: u32 = 0x0301;
 
     // Response types
     pub const RESP_OK_NODATA: u32 = 0x1100;

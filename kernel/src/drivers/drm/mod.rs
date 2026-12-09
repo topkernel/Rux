@@ -17,19 +17,26 @@
 //!   drmPrimeHandleToFD, plus mmap() and DMA_BUF_IOCTL_SYNC on the
 //!   exported prime fd.
 //! - an X server on the modesetting driver: drmModeSetCrtc,
-//!   drmModeAddFB2 on a mapped dumb buffer, and drmModeDirtyFB for its
-//!   ShadowFB updates.
+//!   drmModeAddFB2 on a mapped dumb buffer, drmModeDirtyFB for its
+//!   ShadowFB updates, and the pointer through drmModeSetCursor2 and
+//!   drmModeMoveCursor.
 //!
 //! Scanout is backed by the virtio-gpu 2D device: every GEM object that
 //! an atomic commit puts on the primary plane gets its own virtio
 //! RESOURCE_CREATE_2D + ATTACH_BACKING; a flip is TRANSFER_TO_HOST_2D +
 //! (SET_SCANOUT when the resource changes) + RESOURCE_FLUSH, and a
-//! DIRTYFB call is the same for the rectangles it names.
+//! DIRTYFB call is the same for the rectangles it names. The pointer is
+//! the CRTC's cursor plane behind the legacy calls, as in the reference:
+//! the buffer handle becomes a 64x64 ARGB framebuffer, a new image is
+//! TRANSFER_TO_HOST_2D followed by UPDATE_CURSOR on the cursor queue,
+//! and a move is MOVE_CURSOR.
 //!
 //! The DRM object model is fixed and tiny (one CRTC/encoder/connector/
 //! primary plane), mirroring how QEMU virtio-gpu presents itself. The
 //! plane exposes the rockchip-style "NAME"/"PLANE_MASK" enum/bitmask
-//! properties the OH composer matches planes with.
+//! properties the OH composer matches planes with. The cursor plane is
+//! not in the plane list: a client that asks for universal planes gets
+//! the primary plane.
 #![forbid(unsafe_code)]
 
 use alloc::alloc::{alloc_zeroed, dealloc, Layout};
@@ -527,6 +534,15 @@ const DRM_IOCTL_MODE_CREATE_DUMB: u32 = ioc(3, 0xb2, 32);
 const DRM_IOCTL_MODE_MAP_DUMB: u32 = ioc(3, 0xb3, 16);
 const DRM_IOCTL_MODE_DESTROY_DUMB: u32 = ioc(3, 0xb4, 4);
 const DRM_IOCTL_MODE_GETPLANERESOURCES: u32 = ioc(3, 0xb5, 16);
+/// struct drm_mode_cursor: flags, crtc_id, x, y, width, height, handle.
+const DRM_IOCTL_MODE_CURSOR: u32 = ioc(3, 0xa3, 28);
+/// struct drm_mode_cursor2 adds the hotspot (hot_x, hot_y) after the handle.
+const DRM_IOCTL_MODE_CURSOR2: u32 = ioc(3, 0xbb, 36);
+/// DRM_MODE_CURSOR_BO: the call names the buffer (handle 0 hides the pointer).
+const DRM_MODE_CURSOR_BO: u32 = 0x01;
+/// DRM_MODE_CURSOR_MOVE: the call names the position.
+const DRM_MODE_CURSOR_MOVE: u32 = 0x02;
+const DRM_MODE_CURSOR_FLAGS: u32 = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE;
 const DRM_IOCTL_MODE_GETPLANE: u32 = ioc(3, 0xb6, 32);
 const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u32 = ioc(3, 0xb9, 32);
 const DRM_IOCTL_MODE_ADDFB2: u32 = ioc(3, 0xb8, 104);
@@ -618,6 +634,20 @@ struct FbObject {
     pitch: u32,
     /// virtio_gpu format id the GEM bytes are laid out as.
     virtio_format: u32,
+    /// Where the pointer sits inside the image (DRM_MODE_CURSOR2); 0, 0
+    /// for a framebuffer made by ADDFB.
+    hot_x: u32,
+    hot_y: u32,
+}
+
+/// The cursor plane of the CRTC: the framebuffer it shows (0 = the
+/// pointer is hidden) and where its hotspot is, in scanout pixels. The
+/// position outlives a hide: the reference keeps it as crtc->cursor_x/y.
+#[derive(Clone, Copy)]
+struct CursorPlane {
+    fb: u32,
+    x: i32,
+    y: i32,
 }
 
 struct DrmState {
@@ -634,6 +664,7 @@ struct DrmState {
     /// Closed handles kept alive for their mappings, waiting for
     /// `gem_retire_pending` (see GemObject::handle_closed).
     retire_pending: BTreeSet<u32>,
+    cursor: CursorPlane,
 }
 
 static DRM_STATE: Spinlock<DrmState> = Spinlock::new(DrmState {
@@ -643,6 +674,7 @@ static DRM_STATE: Spinlock<DrmState> = Spinlock::new(DrmState {
     scanout_res: 0,
     scanout_fb: 0,
     retire_pending: BTreeSet::new(),
+    cursor: CursorPlane { fb: 0, x: 0, y: 0 },
 });
 
 static NEXT_GEM_ID: AtomicU32 = AtomicU32::new(1000);
@@ -1177,6 +1209,8 @@ fn drm_ioctl_inner(request: u32, arg: usize) -> i64 {
         DRM_IOCTL_MODE_CREATE_DUMB => create_dumb(arg),
         DRM_IOCTL_MODE_MAP_DUMB => map_dumb(arg),
         DRM_IOCTL_MODE_DESTROY_DUMB => gem_close(rdu32_or(arg)),
+        DRM_IOCTL_MODE_CURSOR => mode_cursor(arg, 28),
+        DRM_IOCTL_MODE_CURSOR2 => mode_cursor(arg, 36),
         DRM_IOCTL_MODE_GETPLANERESOURCES => get_plane_resources(arg),
         DRM_IOCTL_MODE_GETPLANE => get_plane(arg),
         DRM_IOCTL_MODE_ATOMIC => mode_atomic(arg),
@@ -2215,6 +2249,8 @@ fn add_fb_common(arg: usize, size: usize, handle: u32, width: u32, height: u32, 
             height,
             pitch,
             virtio_format: vfmt,
+            hot_x: 0,
+            hot_y: 0,
         },
     );
     drop(st);
@@ -2286,6 +2322,9 @@ struct ScanoutFb {
     height: u32,
     pitch: u32,
     virtio_format: u32,
+    /// The pointer's hotspot inside the image (cursor plane only).
+    hot_x: u32,
+    hot_y: u32,
 }
 
 impl ScanoutFb {
@@ -2320,9 +2359,33 @@ fn fb_to_show(fb_id: u32) -> Result<ScanoutFb, i64> {
             height: fb.height,
             pitch: fb.pitch,
             virtio_format: fb.virtio_format,
+            hot_x: fb.hot_x,
+            hot_y: fb.hot_y,
         }),
         None => Err(-2), // ENOENT
     }
+}
+
+/// The host-side 2D resource of a GEM object, created on first use and
+/// attached to the object's memory: `width` pixels of the object's
+/// stride and `height` rows, in `virtio_format`. None when the device
+/// refused.
+fn gem_resource(
+    gpu: &crate::drivers::gpu::VirtioGpuDevice,
+    gem: &Arc<GemObject>,
+    width: u32,
+    height: u32,
+    virtio_format: u32,
+) -> Option<u32> {
+    let mut res = gem.virtio_res.load(Ordering::Acquire);
+    if res == 0 {
+        let id = NEXT_VIRTIO_RES.fetch_add(1, Ordering::Relaxed);
+        gpu.create_resource_2d_id(id, width, height, virtio_format)?;
+        gpu.attach_backing_id(id, gem.phys, gem.size as u32)?;
+        gem.virtio_res.store(id, Ordering::Release);
+        res = id;
+    }
+    Some(res)
 }
 
 /// Point scanout 0 at resource `res`, showing framebuffer `fb_id`, unless
@@ -2364,18 +2427,10 @@ fn present_rect(fb_id: u32, fb: &ScanoutFb, damage: DamageRect, modeset: bool) -
     let res_w = fb.resource_width();
     let ok = crate::drivers::gpu::with_gpu_device(|gpu| {
         // First showing of this buffer: create its host-side resource.
-        let mut res = fb.gem.virtio_res.load(Ordering::Acquire);
-        if res == 0 {
-            let id = NEXT_VIRTIO_RES.fetch_add(1, Ordering::Relaxed);
-            if gpu.create_resource_2d_id(id, res_w, fb.height, fb.virtio_format).is_none() {
-                return false;
-            }
-            if gpu.attach_backing_id(id, fb.gem.phys, fb.gem.size as u32).is_none() {
-                return false;
-            }
-            fb.gem.virtio_res.store(id, Ordering::Release);
-            res = id;
-        }
+        let res = match gem_resource(gpu, &fb.gem, res_w, fb.height, fb.virtio_format) {
+            Some(res) => res,
+            None => return false,
+        };
         // Guest RAM -> host resource storage. The first row of the
         // rectangle is at the offset; the next ones lie a resource stride
         // (res_w * 4, the GEM pitch) apart, as the device reads them.
@@ -2430,6 +2485,153 @@ fn present_fb(fb_id: u32) -> i64 {
         );
     }
     ret
+}
+
+// --- cursor plane ------------------------------------------------------------
+
+/// DRM_IOCTL_MODE_CURSOR / MODE_CURSOR2: the pointer on the CRTC through
+/// the legacy calls. As in the reference (drm_mode_cursor_universal) the
+/// call becomes an update of the CRTC's cursor plane: the buffer handle
+/// becomes a framebuffer of `width` x `height` ARGB8888 pixels (handle 0
+/// hides the pointer), a call without a position keeps the last one, and
+/// the shown image stays for a call that only moves.
+fn mode_cursor(arg: usize, size: usize) -> i64 {
+    let Some(b) = copy_in::<36>(arg, size) else { return -14 };
+    let flags = rdu32(&b, 0);
+    let crtc_id = rdu32(&b, 4);
+    let req_x = rdu32(&b, 8) as i32;
+    let req_y = rdu32(&b, 12) as i32;
+    let width = rdu32(&b, 16);
+    let height = rdu32(&b, 20);
+    let (handle, hot_x, hot_y) = if size == 36 {
+        (rdu32(&b, 24), rdu32(&b, 28) as i32, rdu32(&b, 32) as i32)
+    } else {
+        (rdu32(&b, 24), 0, 0)
+    };
+    if flags == 0 || flags & !DRM_MODE_CURSOR_FLAGS != 0 {
+        return -22; // EINVAL
+    }
+    if crtc_id != OBJ_CRTC {
+        return -2; // ENOENT: no such CRTC
+    }
+
+    let shown = DRM_STATE.lock_irqsave().cursor;
+    let fb = if flags & DRM_MODE_CURSOR_BO != 0 {
+        if handle == 0 {
+            0
+        } else {
+            // The hotspot is signed on the wire; the device takes the same word.
+            match cursor_framebuffer(handle, width, height, hot_x as u32, hot_y as u32) {
+                Ok(fb) => fb,
+                Err(e) => return e,
+            }
+        }
+    } else {
+        shown.fb
+    };
+    let moves = flags & DRM_MODE_CURSOR_MOVE != 0;
+    let x = if moves { req_x } else { shown.x };
+    let y = if moves { req_y } else { shown.y };
+
+    let ret = show_cursor(&shown, fb, x, y);
+    let mut st = DRM_STATE.lock_irqsave();
+    if ret == 0 {
+        st.cursor.fb = fb;
+        if moves {
+            st.cursor.x = x;
+            st.cursor.y = y;
+        }
+    }
+    // A framebuffer that is not the one on the plane has no other user:
+    // the image the plane stopped showing, or one that could not be shown
+    // (the reference's drm_framebuffer_put of both).
+    for unused in [shown.fb, fb] {
+        if unused != 0 && unused != st.cursor.fb {
+            st.fbs.remove(&unused);
+        }
+    }
+    ret
+}
+
+/// The cursor plane's framebuffer for GEM `handle` (the reference's
+/// drm_internal_framebuffer_create for the cursor call): `width` x
+/// `height` ARGB8888 pixels on the object's rows, tightly packed.
+fn cursor_framebuffer(handle: u32, width: u32, height: u32, hot_x: u32, hot_y: u32) -> Result<u32, i64> {
+    let pitch = match width.checked_mul(4) {
+        Some(p) if height != 0 => p,
+        _ => return Err(-22), // EINVAL
+    };
+    let gem = {
+        let st = DRM_STATE.lock_irqsave();
+        st.gems.get(&handle).cloned()
+    };
+    // No such GEM handle in the caller's table.
+    let Some(gem) = gem else { return Err(-2) };
+    if pitch as u64 * height as u64 > gem.size as u64 {
+        return Err(-22);
+    }
+    let Some(vfmt) = virtio_format_for(0x3432_5241) else { return Err(-22) }; // ARGB8888
+
+    let fb_id = NEXT_FB_ID.fetch_add(1, Ordering::Relaxed);
+    DRM_STATE.lock_irqsave().fbs.insert(
+        fb_id,
+        FbObject {
+            _gem: gem,
+            width,
+            height,
+            pitch,
+            virtio_format: vfmt,
+            hot_x,
+            hot_y,
+        },
+    );
+    Ok(fb_id)
+}
+
+/// Put the cursor plane on the scanout (the reference's
+/// virtio_gpu_cursor_plane_update). A new image is brought to the host
+/// whole and named by UPDATE_CURSOR, with its hotspot; an image already
+/// named only moves (MOVE_CURSOR).
+fn show_cursor(shown: &CursorPlane, fb: u32, x: i32, y: i32) -> i64 {
+    let new = if fb != 0 {
+        match fb_to_show(fb) {
+            Ok(f) => Some(f),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    let ok = crate::drivers::gpu::with_gpu_device(|gpu| {
+        let mut resource = 0;
+        let (mut hot_x, mut hot_y) = (0, 0);
+        if let Some(f) = &new {
+            if fb != shown.fb {
+                let res = match gem_resource(gpu, &f.gem, f.resource_width(), f.height, f.virtio_format) {
+                    Some(res) => res,
+                    None => return false,
+                };
+                if !gpu.transfer_to_host_2d_rect(res, 0, 0, 0, f.width, f.height) {
+                    return false;
+                }
+            }
+            resource = f.gem.virtio_res.load(Ordering::Acquire);
+            hot_x = f.hot_x;
+            hot_y = f.hot_y;
+        }
+        gpu.set_cursor(
+            if resource != 0 { Some(resource) } else { None },
+            fb == shown.fb,
+            x,
+            y,
+            hot_x,
+            hot_y,
+        )
+    });
+    match ok {
+        Some(true) => 0,
+        Some(false) => -5, // EIO
+        None => -19,       // ENODEV: no virtio-gpu device
+    }
 }
 
 fn page_flip(arg: usize) -> i64 {

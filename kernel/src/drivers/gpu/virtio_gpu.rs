@@ -23,6 +23,11 @@ const VIRTIO_GPU_PCI_VENDOR: u16 = 0x1AF4;
 
 /// VirtIO queue indices
 const CTRL_QUEUE: u16 = 0;   // Control queue
+/// The cursor queue carries the pointer commands; the device does not
+/// answer them.
+const CURSOR_QUEUE: u16 = 1;
+/// Size of the pointer command (struct virtio_gpu_update_cursor).
+const CURSOR_CMD_SIZE: usize = 64;
 
 /// VirtIO-GPU device
 pub struct VirtioGpuDevice {
@@ -40,6 +45,9 @@ pub struct VirtioGpuDevice {
     /// this lock makes it local and future-proof (review RACE:
     /// "virtio-gpu desc 无锁").
     cmd_lock: crate::sync::spinlock::Spinlock<()>,
+    /// The cursor queue and the pointer command last sent on it. The lock
+    /// serializes the queue's one descriptor and the command buffer.
+    cursor: crate::sync::spinlock::Spinlock<CursorQueue>,
     /// Framebuffer information
     fb_info: Option<FrameBufferInfo>,
     /// Framebuffer pointer
@@ -152,6 +160,37 @@ struct RespNoData {
     header: GpuCtrlHeader,
 }
 
+/// The cursor queue's state.
+struct CursorQueue {
+    queue: Option<VirtQueue>,
+    /// The pointer command last sent, in DMA-able heap memory. The device
+    /// reads it when it gets to it, so it is kept for the device's
+    /// lifetime and filled again only after the previous command was
+    /// consumed. Null: the buffer could not be allocated.
+    cmd: *mut u8,
+    /// Whether a command was sent at all.
+    sent: bool,
+    /// Available-ring index after the last pointer command was sent; the
+    /// command is consumed once the used index reaches it.
+    submitted: u16,
+}
+
+/// UPDATE_CURSOR / MOVE_CURSOR command (64 bytes): the cursor queue's
+/// pointer command. The position is a scanout index and x, y; the
+/// resource and the hotspot belong to UPDATE_CURSOR only.
+#[repr(C)]
+struct CmdCursor {
+    header: GpuCtrlHeader,
+    scanout_id: u32,
+    x: u32,
+    y: u32,
+    padding: u32,
+    resource_id: u32,
+    hot_x: u32,
+    hot_y: u32,
+    tail: u32,
+}
+
 
 impl VirtioGpuDevice {
     /// Create a new VirtIO-GPU device
@@ -160,6 +199,12 @@ impl VirtioGpuDevice {
             pci,
             ctrl_queue: None,
             cmd_lock: crate::sync::spinlock::Spinlock::new(()),
+            cursor: crate::sync::spinlock::Spinlock::new(CursorQueue {
+                queue: None,
+                cmd: core::ptr::null_mut(),
+                sent: false,
+                submitted: 0,
+            }),
             fb_info: None,
             fb_ptr: core::ptr::null_mut(),
             fb_layout: None,
@@ -253,32 +298,57 @@ impl VirtioGpuDevice {
         let qnum = common.read_u16(offset::COMMON_CFG_QUEUE_NUM as usize);
         crate::pr_debug!("virtio-gpu: device queue count = {}", qnum);
 
-        // Step 8: Initialize control queue
-        common.write_u16(offset::COMMON_CFG_QUEUE_SELECT as usize, CTRL_QUEUE);
+        // Step 8: Initialize the control queue and the cursor queue
+        self.ctrl_queue = Some(self.setup_queue(&common, CTRL_QUEUE)?);
+        let cursor_queue = self.setup_queue(&common, CURSOR_QUEUE);
+        // The pointer command buffer: the same linear-mapped heap
+        // discipline as the command staging block of send_command (the
+        // device reads it by physical address). It stays for the device's
+        // lifetime.
+        let cursor_cmd = match Layout::from_size_align(CURSOR_CMD_SIZE, 16) {
+            // The layout is non-zero-sized; a null result leaves the
+            // pointer hidden.
+            Ok(layout) => crate::drivers::edges::raw_alloc_zeroed(layout),
+            Err(_) => core::ptr::null_mut(),
+        };
+        {
+            let mut cursor = self.cursor.lock();
+            cursor.queue = cursor_queue;
+            cursor.cmd = cursor_cmd;
+        }
+
+        // Step 9: Set DRIVER_OK
+        common.write_u8(offset::DEVICE_STATUS as usize,
+            (status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK) as u8);
+        fence(Ordering::SeqCst);
+
+        Some(())
+    }
+
+    /// Create queue `index` of the device: allocate its rings, publish
+    /// their addresses and enable it.
+    ///
+    /// Notify address per VirtIO 1.0 spec 4.1.4.4:
+    ///   notify_cap.bar_base + notify_cap.offset
+    ///                 + queue_notify_off * notify_off_multiplier
+    /// read through get_notify_addr (it selects the queue and reads the
+    /// queue's own queue_notify_off register). The old inline
+    /// `queue_index * multiplier * 2` used the queue INDEX instead of
+    /// queue_notify_off AND scaled the multiplier — which is already in
+    /// bytes — a second time (the same "notify ×2" review BUG fixed in
+    /// VirtIOPCI::get_notify_addr). It only worked because QEMU sets
+    /// multiplier = 0; any device with a real multiplier hit the wrong
+    /// doorbell.
+    fn setup_queue(&self, common: &crate::safety::mmio::MmioRegion, index: u16) -> Option<VirtQueue> {
+        common.write_u16(offset::COMMON_CFG_QUEUE_SELECT as usize, index);
         fence(Ordering::SeqCst);
 
         let queue_size = common.read_u16(offset::COMMON_CFG_QUEUE_SIZE as usize);
-
         if queue_size == 0 {
             return None;
         }
 
-        // Notify address per VirtIO 1.0 spec 4.1.4.4:
-        //   notify_cap.bar_base + notify_cap.offset
-        //                 + queue_notify_off * notify_off_multiplier
-        // read through get_notify_addr (it selects the queue and reads the
-        // queue's own queue_notify_off register). The old inline
-        // `queue_index * multiplier * 2` used the queue INDEX instead of
-        // queue_notify_off AND scaled the multiplier — which is already in
-        // bytes — a second time (the same "notify ×2" review BUG fixed in
-        // VirtIOPCI::get_notify_addr). It only worked because QEMU sets
-        // multiplier = 0; any device with a real multiplier hit the wrong
-        // doorbell.
-        let queue = VirtQueue::new(
-            queue_size,
-            CTRL_QUEUE,
-            self.pci.get_notify_addr(CTRL_QUEUE),
-        )?;
+        let queue = VirtQueue::new(queue_size, index, self.pci.get_notify_addr(index))?;
 
         // Convert virtual addresses to physical addresses (typed
         // getters; no raw field access anymore).
@@ -303,14 +373,7 @@ impl VirtioGpuDevice {
         common.write_u16(offset::COMMON_CFG_QUEUE_ENABLE as usize, 1);
         fence(Ordering::SeqCst);
 
-        self.ctrl_queue = Some(queue);
-
-        // Step 9: Set DRIVER_OK
-        common.write_u8(offset::DEVICE_STATUS as usize,
-            (status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK) as u8);
-        fence(Ordering::SeqCst);
-
-        Some(())
+        Some(queue)
     }
 
     /// Initialize framebuffer and send GPU commands
@@ -735,6 +798,111 @@ impl VirtioGpuDevice {
     ) -> Option<bool> {
         let rect = Rect { x, y, width, height };
         self.resource_flush(resource_id, &rect)
+    }
+
+    /// Put the pointer on scanout 0 — the cursor queue's command (the
+    /// reference's virtio_gpu_cursor_plane_update).
+    ///
+    /// A new cursor image is `Some(resource)` with `moved` false:
+    /// UPDATE_CURSOR names the resource holding the pixels and the
+    /// hotspot inside it; `None` that way hides the pointer (resource 0).
+    /// `moved` true sends MOVE_CURSOR, which only changes the position.
+    /// The position is where the hotspot goes, in scanout pixels.
+    ///
+    /// The device does not answer pointer commands. One buffer holds the
+    /// command last sent; it is filled again only after the device
+    /// consumed that one, so a move waits at most for the move before it.
+    pub fn set_cursor(
+        &self,
+        resource: Option<u32>,
+        moved: bool,
+        x: i32,
+        y: i32,
+        hot_x: u32,
+        hot_y: u32,
+    ) -> bool {
+        let mut cursor = self.cursor.lock();
+        let queue = match cursor.queue.as_ref() {
+            Some(q) => q,
+            None => return false,
+        };
+        if cursor.cmd.is_null() {
+            return false;
+        }
+        let cmd_ptr = cursor.cmd;
+
+        // The command sent before this one is consumed once the used
+        // index has advanced to the available index it was published at.
+        // Two bounds, as for the answered commands: a tenth of a second
+        // of jiffies at runtime, an iteration cap while the clock is
+        // still frozen early in the boot.
+        let submitted = cursor.submitted;
+        if cursor.sent && queue.get_used() != submitted {
+            let deadline =
+                crate::drivers::timer::get_jiffies() + crate::config::KERNEL_HZ as u64 / 10;
+            let mut spins: u32 = 0;
+            while queue.get_used() != submitted {
+                spins = spins.wrapping_add(1);
+                if spins >= 20_000_000
+                    || (spins & 0xF_FFFF == 0 && crate::drivers::timer::get_jiffies() >= deadline)
+                {
+                    return false;
+                }
+                core::hint::spin_loop();
+            }
+        }
+
+        let cmd = CmdCursor {
+            header: GpuCtrlHeader {
+                hdr_type: if moved { cmd::MOVE_CURSOR } else { cmd::UPDATE_CURSOR },
+                flags: 0,
+                fence_id: 0,
+                ctx_id: 0,
+                padding: 0,
+            },
+            scanout_id: 0,
+            x: x as u32,
+            y: y as u32,
+            padding: 0,
+            resource_id: resource.unwrap_or(0),
+            hot_x,
+            hot_y,
+            tail: 0,
+        };
+        crate::drivers::edges::copy_bytes(
+            &cmd as *const CmdCursor as *const u8,
+            cmd_ptr,
+            CURSOR_CMD_SIZE,
+        );
+        let cmd_phys = crate::arch::mm::virt_to_phys(crate::arch::mm::VirtAddr::new(
+            cmd_ptr as u64,
+        ))
+        .0;
+
+        // One descriptor, device-readable only: nothing is written back.
+        let desc0 = match queue.desc_mut(0) {
+            Some(d) => d,
+            None => return false,
+        };
+        desc0.addr = cmd_phys;
+        desc0.len = CURSOR_CMD_SIZE as u32;
+        desc0.flags = 0;
+        desc0.next = 0;
+
+        let idx = queue.avail_idx() as usize;
+        let ring_idx = idx % queue.queue_size as usize;
+        queue.write_avail_ring_slot(ring_idx, 0);
+        fence(Ordering::SeqCst);
+        // RISC-V needs to flush CPU cache to memory (INV-DRV-FENCE edge).
+        #[cfg(feature = "riscv64")]
+        crate::drivers::edges::fence_full();
+        queue.write_avail_idx((idx as u16).wrapping_add(1));
+        fence(Ordering::SeqCst);
+        queue.notify();
+        fence(Ordering::SeqCst);
+        cursor.sent = true;
+        cursor.submitted = (idx as u16).wrapping_add(1);
+        true
     }
 
     /// Show nothing on a scanout (SET_SCANOUT with resource 0).
