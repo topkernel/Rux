@@ -28,6 +28,10 @@
 #   KERNEL_ELF / BZIMAGE
 #                       explicit kernel paths (override PROFILE)
 #   NOBUILD=1            skip the kernel build step
+#   QMP=unix:path,server,nowait
+#                       a machine-protocol socket (default: none), as
+#                       run-oh.sh takes it: scripts read the screen and
+#                       inject input through it while the VM runs.
 # The script prints the identity of the kernel it boots (path, size,
 # mtime) and warns when that binary is OLDER than the kernel sources —
 # a stale bzImage is indistinguishable from a fresh one at runtime, and
@@ -35,12 +39,7 @@
 # lane, 2026-11-16: an x86 bzImage built before the uevent/netlink merge
 # was booted with the post-merge tree checked out, and the
 # dev-ttyS0.device timeout was blamed on the tree).
-#   KERNEL_ELF=path      kernel ELF to boot (default: debug build)
-#   BZIMAGE=path         bzImage to boot (default: debug build)
-#                       Both default to the debug profile; point them at
-#                       target/x86_64-unknown-none/release/... to boot a
-#                       RELEASE kernel (the user-facing profile) without
-#                       touching this script.set -euo pipefail
+set -euo pipefail
 
 cd "$(dirname "$0")"
 WT="$PWD"
@@ -119,14 +118,29 @@ esac
 # scanout to udesk. virtio-net-pci is claimed by the kernel's PCI net
 # driver (eth0: firmware BARs + shared PIC INTx dispatch for completions);
 # keyboard and tablet are polled through evdev like on riscv64.
+#
+# -vga none: without it QEMU adds its default std VGA next to the
+# virtio-gpu, and that VGA is display console 0 — the one a display
+# frontend opens first and a plain screendump reads. Nothing in the guest
+# draws on it (the kernel has no VGA driver; the X server scans out
+# through the virtio-gpu), so it stayed on the firmware's last line
+# (2026-12-09). With this option the virtio-gpu is the only console.
+#
+# i8042=off: QEMU hands a key press to the first registered keyboard
+# handler, which is the machine's own PS/2 keyboard (i8042) and not the
+# virtio-keyboard below. The kernel has no driver for the PS/2
+# controller, so the guest never saw a key (2026-12-09). With the
+# controller off the key presses reach the virtio-keyboard.
 exec "$QEMU" \
-    -M q35 -m "$MEM" -smp "$SMP" \
+    -M q35,i8042=off -m "$MEM" -smp "$SMP" \
     -accel "${ACCEL:-kvm}" \
     -cpu max \
+    -vga none \
     -snapshot \
     "${DISPLAY_ARGS[@]}" \
     "${SERIAL_ARGS[@]}" \
     "${EXTRA[@]}" \
+    ${QMP:+-qmp "$QMP"} \
     -drive file="$ROOTFS",if=none,id=rootfs,format=raw,file.locking=off \
     -device virtio-blk-pci,disable-legacy=on,drive=rootfs \
     -netdev user,id=net0 \
