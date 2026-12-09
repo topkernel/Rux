@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>文档与表达:数字、语言、汇报 · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="../debugging/index.html">调试</a><a href="index.html">AI 和大型工程</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="writing.html">中文</a><a href="../en/ai/writing.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="workflow.html">工作方式</a><a href="spec.html">规格从哪里来</a><a href="gates.html">用门禁代替信任</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">调试</div>
+    <a href="../debugging/index.html">调试指南</a>
+    <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
+    <a href="../debugging/perf.html">性能调试</a>
+    <a href="../debugging/locks.html">锁调试</a>
+    <a href="../debugging/memory.html">内存取证</a>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>文档与表达:数字、语言、汇报</h1>
+    <div class="sub">当前状态与历史记录分开;数字只取最新并写明口径;中英文同一个提交;平实的工程语言。</div>
+<h2 id="kinds"><span class="anchor">§1</span>两类文档</h2>
+<ul>
+  <li><b>当前状态</b>(指南、速查、路线图、README):写明日期的读数,树变了就更新。只写现在是什么样,不写过程。</li>
+  <li><b>记录</b>(测试报告、台账、专项记录):带日期。数字是当时那棵树、那台机器上测的,不随树刷新。只有同一台机器上的读数才能互相比较。</li>
+</ul>
+
+<h2 id="numbers"><span class="anchor">§2</span>数字</h2>
+<p><b>W1 只留最新一次读数(11-18)。</b> 禁止多次测量取最优;数据变差是回归信号,如实报告。当时清理了主页上 24 处。</p>
+<p><b>W2 每个数字写明测量配置。</b> 性能表只留三列:本内核、参考内核、倍数;说明移到表外。</p>
+<p><b>W3 分母从 git 对象取。</b> 构建过的工作树里有生成的文件,会把比例算错。</p>
+<p><b>W4 改数字要全站扫。</b> 包括 URL 编码的徽章和各层目录下的镜像页;编码里的逗号漏改过一次。</p>
+
+<h2 id="language"><span class="anchor">§3</span>语言</h2>
+<ul>
+  <li>中文主页与英文镜像在同一个提交里同步(11-06)。</li>
+  <li>平实语言(11-18):不用项目内部的黑话。标准是:一个不懂项目历史的内核工程师能一遍读通。11-22 审计了 61 个文件,教训是比喻会渗进句子结构,换词不够,要整段重写。</li>
+  <li>仓库里的内容(代码、注释、提交、文档)用英文;和负责人的对话用中文。</li>
+  <li>README 的文风(12-09):精简,讲概括性的结论,细节引到主页;用专业术语,不用 AI 的套话;每个板块讲清核心论点。</li>
+</ul>
+
+<h2 id="reports"><span class="anchor">§4</span>汇报</h2>
+<p>像工程师对同事说话:直接说修了什么、根因是什么、怎样验证的、还有什么没好,给具体数字。写出推理链,没有验证的标明。不用戏剧化的比喻和营销词;后台任务用它的本名。</p>
+
+<h2 id="example"><span class="anchor">§5</span>一个例子(12-09)</h2>
+<p><b>现象</b> 负责人报告:主页上的开机短片还没编译完就从头播放,看不到后面的启动。</p>
+<p><b>依据</b> 查文件:51 秒,内容完整,时间线上前 37 秒都是编译输出。查链路:下载 4.3 MB 用了 45.6 秒,约 95 KB/s,与短片的平均码率持平。</p>
+<p><b>排除</b> 在浏览器里按 95 KB/s 复现并插桩:页面脚本只调用过一次播放,播完停在最后一帧,没有重播。</p>
+<p><b>处理</b> 找到 30 帧/秒的原始录屏,按要求重剪(编译段 6 倍速,内核启动起实时),限制码率后是 2.3 MB,加上播放控制条;在真实链路上复验,0 到 68.5 秒没有卡顿。顺带把 989 KB 的封面换成 163 KB。</p>
+<p>这个例子小,但步骤一样:先量,再复现,再插桩确认原因,修完在真实环境里验证。</p>
+
+    <div class="callout"><a href="incidents.html">‹ 事故记录</a> · <a href="index.html">返回专栏</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+    
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

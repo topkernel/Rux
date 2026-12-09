@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 和大型工程 · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="../debugging/index.html">调试</a><a href="index.html">AI 和大型工程</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="index.html">中文</a><a href="../en/ai/index.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="workflow.html">工作方式</a><a href="spec.html">规格从哪里来</a><a href="gates.html">用门禁代替信任</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">调试</div>
+    <a class="on" href="../debugging/index.html">调试指南</a>
+    <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
+    <a href="../debugging/perf.html">性能调试</a>
+    <a href="../debugging/locks.html">锁调试</a>
+    <a href="../debugging/memory.html">内存取证</a>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>AI 和大型工程</h1>
+    <div class="sub">用 AI 编写一个 45 万行操作系统内核的工作方法:哪些做法有效,哪些做法出过事故,流程怎样受控。目标是提炼成一份别人也能用的 skill。</div>
+<h2 id="what"><span class="anchor">§1</span>这个专栏记录什么</h2>
+<p>Rux 是一个用 Rust 编写、与参考内核 ABI 兼容的操作系统内核:约 45.4 万行,x86_64、riscv64、aarch64 三种架构,349 个系统调用,LTP 的 1,869 项用例通过 1,139 项。代码由智能体编写,人负责定目标、评审和合并。</p>
+<p>这种工作方式和传统开发差别很大。模型没有长期记忆,每次会话都从零开始;它能很快写出大量代码,但会反复犯同一类错误:发明参考实现没有的机制,跳过验证,不看内容就删除文件,把过程叙事写进文档。这个专栏记录与之对抗的做法,每一条都来自实际发生的事。</p>
+
+<h2 id="how"><span class="anchor">§2</span>怎样读</h2>
+<ul>
+  <li>每条经验固定四段:<b>规则</b>、<b>起因</b>(哪次事故或哪个 bug 催生了它)、<b>做法</b>、<b>证据</b>(数字、提交或日志)。没有证据的条目不收。</li>
+  <li>内容分三层:<b>原则</b>回答为什么要这样做,<b>流程</b>规定工作怎样流转,<b>门禁</b>规定机器检查什么。</li>
+  <li>每条规则有稳定编号(A 工作方式、S 规格、G 门禁、R 编码规则、D 调试、W 文档),以后写 skill 时直接引用。</li>
+</ul>
+
+<h2 id="map"><span class="anchor">§3</span>文章地图</h2>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>文章</th><th>回答的问题</th></tr></thead>
+  <tbody>
+    <tr><td><a href="workflow.html">工作方式</a></td><td>多个智能体并行时,代码、分支、虚拟机和镜像怎样不互相破坏</td></tr>
+    <tr><td><a href="spec.html">规格从哪里来</a></td><td>怎样让模型写出兼容的实现,而不是凭印象写</td></tr>
+    <tr><td><a href="gates.html">用门禁代替信任</a></td><td>哪些检查交给机器,数字怎样保持可信</td></tr>
+    <tr><td><a href="rules.html">让每个 bug 留下一条规则</a></td><td>修过的错怎样不再犯</td></tr>
+    <tr><td><a href="debugging.html">调试方法</a></td><td>怎样从现象走到根因,并且不冤枉代码</td></tr>
+    <tr><td><a href="incidents.html">事故记录</a></td><td>出过哪些事故,每一条换来了什么规则</td></tr>
+    <tr><td><a href="writing.html">文档与表达</a></td><td>数字、语言和汇报怎样保持准确</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="ten"><span class="anchor">§4</span>十条最重要的做法</h2>
+<ol>
+  <li>把规格写成可执行的东西:ABI、测试用例、不修改的发行版镜像。对不对由机器判定。</li>
+  <li>新特性先对照参考实现逐函数做,不自创机制。</li>
+  <li>每修一个 bug,留下一条规则或一个门禁。</li>
+  <li>能用脚本判定的检查,不靠人审。</li>
+  <li>数字只取最新一次读数,写明测量配置,比较只在同一台机器上进行。</li>
+  <li>汇报写推理链:现象、依据、排除了什么、结论;没有验证的标出来。</li>
+  <li>一个功能点一个可构建的提交;修好的问题尽早合入主线。</li>
+  <li>结论不对时,先怀疑测量工具,再怀疑代码。</li>
+  <li>删除和覆盖之前先看内容;共享资产放在工作目录之外。</li>
+  <li>用平实的工程语言,不自造术语。</li>
+</ol>
+
+<h2 id="skill"><span class="anchor">§5</span>从记录到 skill</h2>
+<p>这些做法现在分散在三处:仓库根目录的 <code>AGENTS.md</code>(工作流与合并门禁)、<code>docs/development/coding-standards.md</code>(由 bug 长出的编码规则)、以及每次事故后写下的指令。新加入的会话读不到全部,所以同一类错误会重演。</p>
+<p>skill 要解决的就是这个问题:把这些内容整理成可执行的检查清单、可运行的门禁脚本和固定的汇报模板,让任何一个新会话从一开始就按同一套流程工作。计划中的结构:</p>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>部分</th><th>内容</th><th>来源</th></tr></thead>
+  <tbody>
+    <tr><td>工作流</td><td>工作树、提交序列、中断恢复、资源纪律</td><td><a href="workflow.html">工作方式</a></td></tr>
+    <tr><td>规格</td><td>对照参考实现的步骤,分歧的登记方式</td><td><a href="spec.html">规格从哪里来</a></td></tr>
+    <tr><td>门禁</td><td>合并前的检查清单和对应脚本,基线纪律</td><td><a href="gates.html">用门禁代替信任</a></td></tr>
+    <tr><td>规则库</td><td>禁止清单及其起因,按 bug 类别组织的编码规则</td><td><a href="rules.html">让每个 bug 留下一条规则</a></td></tr>
+    <tr><td>调试流程</td><td>从现象到根因的步骤,工具陷阱表</td><td><a href="debugging.html">调试方法</a></td></tr>
+    <tr><td>汇报与文档</td><td>推理链模板,数字与语言的规范</td><td><a href="writing.html">文档与表达</a></td></tr>
+    <tr><td>事故库</td><td>每个事故一行:发生了什么,换来了什么规则</td><td><a href="incidents.html">事故记录</a></td></tr>
+  </tbody>
+</table></div>
+<p>专栏本身是 skill 的素材来源:文章先行,条目稳定后再提炼。写法上刻意保持每条自足,离开这个项目也能读懂。</p>
+
+<div class="callout">本专栏的内容可以在仓库里核对:<code>AGENTS.md</code>、<code>docs/development/coding-standards.md</code>、<code>docs/architecture/safety-and-performance.md</code>、<code>docs/architecture/design-divergences.md</code>、<code>docs/development/perf-gate-baseline.md</code>。文中的日期是 2026 年。</div>
+
+    <div class="callout"><a href="index.html">返回专栏</a> · <a href="workflow.html">工作方式:多个智能体如何并行 ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+    
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>How the work is organized: several agents in parallel · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../about.html">About</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="../debugging/index.html">Debugging</a><a href="index.html">AI &amp; Large Projects</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../../ai/workflow.html">中文</a><a class="on" href="workflow.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Debugging</div>
+    <a href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
+    <a href="../debugging/perf.html">Performance debugging</a>
+    <a href="../debugging/locks.html">Lock debugging</a>
+    <a href="../debugging/memory.html">Memory forensics</a>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>How the work is organized: several agents in parallel</h1>
+    <div class="sub">One work tree per task; the mainline takes only verified changes; interruptions follow a fixed recovery procedure; resources are disciplined.</div>
+<h2 id="problem"><span class="anchor">§1</span>The problem</h2>
+<p>A main session and a number of background agents change a repository of 450,000 lines at the same time, while testing needs virtual machines and disk images of tens of gigabytes. At first every session worked directly in the main repository's directory. That caused several incidents, and each one produced a rule.</p>
+
+<h2 id="a1"><span class="anchor">§2</span>A1 One work tree per task</h2>
+<p><b>Rule</b> A new task is done in its own git work tree (a directory of the form <code>&lt;worktrees&gt;/&lt;task&gt;/</code>), and the kernel is built there.</p>
+<p><b>Origin</b> On 2026-10-24 the main repository was used as a workspace; a merge ran stash and drop, and a whole round of uncommitted work was lost.</p>
+<p><b>Method</b> The main repository's directory is used for review and merges only. There were more than 130 work trees at the peak; on 2026-12-07, 67 idle ones were removed (125 GB), with every branch kept.</p>
+
+<h2 id="a2"><span class="anchor">§3</span>A2 The mainline takes only verified changes</h2>
+<p><b>Rule</b> Before a change enters the mainline it is built, booted and gated; after a push the remote is checked.</p>
+<p><b>Origin</b> On 2026-11-03 a tree that had not been built was pushed to the shared remote; on 11-04 the shared remote was broken by another session and nobody noticed for hours.</p>
+<p><b>Method</b> The push command is chained after the build result, never run separately by hand. After the push the remote is fetched and confirmed to build. A joint merge is allowed only for purely additive conflicts; replacement-style changes are ported one by one.</p>
+
+<h2 id="a3"><span class="anchor">§4</span>A3 Merges are done by meaning</h2>
+<p><b>Rule</b> When two branches touch the same file, each change is ported by its meaning; conflicts are not resolved mechanically.</p>
+<p><b>Origin</b> A merge of two deeply diverged branches, resolved mechanically, produced more than 700 compile errors.</p>
+<p><b>Method</b> Establish the intent on both sides first, then port change by change; scan for conflict markers afterwards.</p>
+
+<h2 id="a4"><span class="anchor">§5</span>A4 Interruptions follow a fixed recovery procedure</h2>
+<p><b>Rule</b> API quota interrupts the agents a few times a day. This is normal, not a failure.</p>
+<p><b>Method</b> On recovery the main session does four things in order: (1) inventory every work tree for uncommitted changes and unmerged branches; (2) merge the finished fixes into the mainline, building and booting before the push; (3) clean up virtual machines whose owning agent is gone, matched by the work-tree path in the command line, ending only confirmed process ids; (4) re-plan the queue.</p>
+<p><b>Evidence</b> The agreement of 2026-10-28: without quota the full test run goes on in the background; when quota returns, problems are fixed before new work starts.</p>
+
+<h2 id="a5"><span class="anchor">§6</span>A5 Resource discipline</h2>
+<p><b>Rule</b> Disk images live outside every work tree; shared images boot as snapshots; each agent ends only the processes it started; a stress test runs one virtual machine at a time.</p>
+<p><b>Origin</b> On 2026-10-30 a disk cleanup deleted a whole set of images kept inside a work tree; on 12-04 a stress test with 16 concurrent runs took the host down.</p>
+<p><b>Method</b> The image store is independent of the code; work trees hold symlinks only. Boot parameters always include the snapshot and disabled file locking. Ending processes by name is forbidden. Tests default to 2 CPUs and 1 GB of memory. When host memory is short, wait and retry instead of adding more.</p>
+
+<h2 id="a6"><span class="anchor">§7</span>A6 Concurrency follows what the account allows</h2>
+<p><b>Rule</b> The number of background agents is set by the account's real concurrency.</p>
+<p><b>Origin</b> On 2026-11-18, starting 4 background agents at once hit the concurrency limit immediately.</p>
+<p><b>Method</b> The lanes are run serially in the main session. What runs in parallel is commands (multi-architecture builds, test processes), not sessions.</p>
+
+<h2 id="path"><span class="anchor">§8</span>The path of one change</h2>
+<pre><code>work tree → commit series split by functional point (each commit builds) → build → boot → test suite
+          → performance gate → mainline → boot smoke test → push → check the remote</code></pre>
+<p><b>Commit granularity</b> One functional point per commit, and every commit builds on its own. One round had more than twenty separate points; the changes were extracted into edit scripts and replayed point by point on the base, with a build and a commit for each, which gave 23 commits plus one for the documents. Review can then go point by point, and a problem can be reverted point by point.</p>
+
+    <div class="callout"><a href="index.html">‹ AI and Large Projects</a> · <a href="index.html">Back to the column</a> · <a href="spec.html">Where the specification comes from: make the model build against the reference ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+    
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

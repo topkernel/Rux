@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Where the specification comes from: make the model build against the reference · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../about.html">About</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="../debugging/index.html">Debugging</a><a href="index.html">AI &amp; Large Projects</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../../ai/spec.html">中文</a><a class="on" href="spec.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Debugging</div>
+    <a href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
+    <a href="../debugging/perf.html">Performance debugging</a>
+    <a href="../debugging/locks.html">Lock debugging</a>
+    <a href="../debugging/memory.html">Memory forensics</a>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>Where the specification comes from: make the model build against the reference</h1>
+    <div class="sub">External interfaces are fully compatible, internal design is free; a new feature follows the reference first; no invented mechanisms; facts come from tables.</div>
+<h2 id="principle"><span class="anchor">§1</span>Principle</h2>
+<p>The project's highest principle: the external interfaces are identical to those of the reference kernel. The numbers and semantics of the system calls, ELF loading, futex, the inter-process communication interfaces, the on-disk format of ext4, the layouts of procfs, sysfs and tracefs are fixed. The acceptance test is an unmodified distribution image that boots and LTP cases that pass. Inside that boundary nothing is inherited.</p>
+<p>For AI development the principle has a second effect: it turns "is this correct" into a question a machine can answer. The model does not need to know what an operating system "should" look like; it needs to satisfy a list of 1,869 test cases and three unmodified distribution images.</p>
+
+<h2 id="s1"><span class="anchor">§2</span>S1 A new feature follows the reference first</h2>
+<p><b>Rule</b> The first step of a new feature is to take the reference kernel's source and go through it function by function. Structural mappings (for example the per-CPU run queue corresponding to the global run queue here) are written down.</p>
+<p><b>Origin</b> On 2026-11-15 the first version of the adaptive tick used four invented parts; it was merged only after all of them had been redone in the shape of the reference's tick scheduler.</p>
+<p><b>Method</b> The reference source tree is on the machine. A fix is compared function by function before it is final. The maintainer's requirement: doubt yourself first, do not build a separate scheme of your own.</p>
+
+<h2 id="s2"><span class="anchor">§3</span>S2 Locks and synchronization primitives follow the reference</h2>
+<p><b>Rule</b> No path is added to a lock that the reference does not have.</p>
+<p><b>Origin</b> A "fair" spinlock that forced acquisition after 2 seconds of spinning was rejected and never merged (2026-11-02).</p>
+<p><b>Method</b> When a caller cannot sleep, change the call site: trylock, or defer the work.</p>
+
+<h2 id="s3"><span class="anchor">§4</span>S3 Debugging uses the standard facilities</h2>
+<p><b>Rule</b> No self-invented probes go into the kernel, and no self-invented debugging methods. The test: does the reference kernel have a facility with the same name and meaning?</p>
+<p><b>Origin</b> Under the pressure of a hunt, the same mistake was made three times (11-28, 12-02, 12-03): each time self-invented printing went into the kernel, and each time it was dropped when pointed out.</p>
+<p><b>Method</b> Evidence comes from tracefs kprobes, ftrace and the standard proc nodes. New observability is always a tracepoint in the trace framework; the old table of scattered switches was frozen first, then deleted. A self-invented way of capturing stacks across CPUs was replaced by the NMI backtrace and sysrq.</p>
+
+<h2 id="s4"><span class="anchor">§5</span>S4 Facts come from tables, not memory</h2>
+<p><b>Rule</b> System call numbers, error codes, bit positions: look them up.</p>
+<p><b>Origin</b> On 2026-12-08 a fix carried the number of statx and the text of ENXIO from memory; both were corrected from the tables after a question.</p>
+
+<h2 id="divergence"><span class="anchor">§6</span>What happens to a divergence that has an advantage</h2>
+<p>An internal design that differs from the mainstream and has a real advantage is kept, but it must be registered: each divergence states its rationale, its evidence and the check that guards it. There are 38 at present, for example the global run queue (D-1), the compile-time symbol table (D-3), the kprobe that single-steps in place (D-33, D-34), the NMI hard-lockup watchdog (D-35, D-36).</p>
+<p>Keeping one passes three tests: compatibility is intact, the affected LTP families pass, no upper-layer software breaks.</p>
+
+<h2 id="lessons"><span class="anchor">§7</span>Lessons</h2>
+<ul>
+  <li>Under pressure the model tends to invent a mechanism that works. Building against the reference is the cheapest correction, and it turns "why is it designed this way" into an external reference that can be cited.</li>
+  <li>The divergence register solves a second problem on the side: a reader can tell which designs are original and which were ported from the reference.</li>
+</ul>
+
+    <div class="callout"><a href="workflow.html">‹ How the work is organized: several agents in parallel</a> · <a href="index.html">Back to the column</a> · <a href="gates.html">Gates instead of trust ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+    
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

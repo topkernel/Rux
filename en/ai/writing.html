@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Documents and expression: numbers, language, reports · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../about.html">About</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="../debugging/index.html">Debugging</a><a href="index.html">AI &amp; Large Projects</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../../ai/writing.html">中文</a><a class="on" href="writing.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Debugging</div>
+    <a href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
+    <a href="../debugging/perf.html">Performance debugging</a>
+    <a href="../debugging/locks.html">Lock debugging</a>
+    <a href="../debugging/memory.html">Memory forensics</a>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>Documents and expression: numbers, language, reports</h1>
+    <div class="sub">Current state and historical record are kept apart; numbers are the latest and state their definition; Chinese and English change in one commit; plain engineering language.</div>
+<h2 id="kinds"><span class="anchor">§1</span>Two kinds of document</h2>
+<ul>
+  <li><b>Current state</b> (guides, quick reference, roadmap, README): readings with their date, updated when the tree moves. What things are like now, not how they got there.</li>
+  <li><b>Records</b> (test reports, ledgers, lane records): dated. The numbers are what was measured on that tree and that machine, and are not refreshed. Only readings from one machine are compared with each other.</li>
+</ul>
+
+<h2 id="numbers"><span class="anchor">§2</span>Numbers</h2>
+<p><b>W1 The latest reading only (11-18).</b> No best of several runs; a worse number is a regression signal and is reported as it is. 24 places on the site were cleaned up at the time.</p>
+<p><b>W2 Every number states the configuration it was measured on.</b> A performance table keeps three columns: this kernel, the reference kernel, the ratio; explanations move out of the table.</p>
+<p><b>W3 The denominator comes from the git objects.</b> A built work tree contains generated files, and they skew the ratio.</p>
+<p><b>W4 A changed number is swept across the whole site.</b> Including URL-encoded badges and the mirrored pages in every directory level; an encoded comma was missed once.</p>
+
+<h2 id="language"><span class="anchor">§3</span>Language</h2>
+<ul>
+  <li>The Chinese site and its English mirror change in the same commit (11-06).</li>
+  <li>Plain language (11-18): no project-internal jargon. The standard: a kernel engineer who knows nothing of the project's history reads it once and understands. 61 files were audited on 11-22; the lesson was that a metaphor gets into the structure of a sentence, so replacing words is not enough and a passage has to be rewritten.</li>
+  <li>Repository content (code, comments, commits, documents) is in English; conversation with the maintainer is in Chinese.</li>
+  <li>The README's style (12-09): concise, conclusions rather than details, details left to the site; professional terms, no AI filler; every section makes its central argument.</li>
+</ul>
+
+<h2 id="reports"><span class="anchor">§4</span>Reports</h2>
+<p>Write the way an engineer talks to a colleague: what was fixed, what the root cause was, how it was verified, what is still broken, with concrete numbers. Give the reasoning chain and mark what is unverified. No dramatic metaphors or marketing words; a background task is called by its plain name.</p>
+
+<h2 id="example"><span class="anchor">§5</span>An example (12-09)</h2>
+<p><b>Symptom</b> The maintainer reported that the boot clip on the site restarted before the compile in it had finished, so the boot was never seen.</p>
+<p><b>Evidence</b> The file: 51 seconds, complete, with the first 37 seconds all compile output. The link: the 4.3 MB took 45.6 seconds to download, about 95 KB/s, the same as the clip's average rate.</p>
+<p><b>Ruled out</b> Reproduced in a browser at 95 KB/s with instrumentation: the page script called play exactly once, the clip ended on its last frame, nothing replayed it.</p>
+<p><b>Resolution</b> The 30-frames-per-second recording was found, and the clip was re-cut as asked (the build at 6x, real time from the kernel banner on). With a capped rate it is 2.3 MB, and it has the player's controls. Verified on the real link: 0 to 68.5 seconds without a stall. On the side, a 989 KB poster became 163 KB.</p>
+<p>The example is small, but the steps are the same ones: measure, reproduce, confirm the cause with instrumentation, then verify the fix in the real environment.</p>
+
+    <div class="callout"><a href="incidents.html">‹ Incident record</a> · <a href="index.html">Back to the column</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+    
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

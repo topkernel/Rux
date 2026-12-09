@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>让每个 bug 留下一条规则 · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="../debugging/index.html">调试</a><a href="index.html">AI 和大型工程</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="rules.html">中文</a><a href="../en/ai/rules.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="workflow.html">工作方式</a><a href="spec.html">规格从哪里来</a><a href="gates.html">用门禁代替信任</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">调试</div>
+    <a href="../debugging/index.html">调试指南</a>
+    <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
+    <a href="../debugging/perf.html">性能调试</a>
+    <a href="../debugging/locks.html">锁调试</a>
+    <a href="../debugging/memory.html">内存取证</a>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>让每个 bug 留下一条规则</h1>
+    <div class="sub">编码规范由 bug 长出来;台账记录每一轮的证据;有些做法直接禁止。</div>
+<h2 id="r1"><span class="anchor">§1</span>R1 每类 bug 关闭时,规则进编码规范</h2>
+<p><b>规则</b> 一类 bug 修好时,防止它再来的规则写进 <code>docs/development/coding-standards.md</code>,和修复在同一个改动里提交。</p>
+<p><b>做法</b> 规范目前 14 章,每条规则带出处(由哪个 bug 长出来)和一份检视清单。评审时按清单查,不靠记忆。</p>
+
+<h2 id="r2"><span class="anchor">§2</span>R2 每一轮合入都留证据</h2>
+<p><b>规则</b> <code>docs/architecture/safety-and-performance.md</code> 是一本持续增长的台账:每一轮合入追加上去的,要么是一个安全性质,要么是一个性能数字,都带证据。</p>
+<p><b>证据</b> 台账里的缺陷分类学:内存破坏类的 bug 全部出现在审计过的 unsafe 代码里,safe 代码里一个也没有。没做到的地方单独列在缺口一节。</p>
+
+<h2 id="r3"><span class="anchor">§3</span>R3 bug 密集区带编号注释</h2>
+<p>ext4 的读写一致性、virtio 的完成顺序、唤醒路径的对象生命周期,这三处历史上 bug 最多。相关代码带有编号的注释,改之前先读。</p>
+
+<h2 id="bans"><span class="anchor">§4</span>禁止清单</h2>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>禁止</th><th>起因</th><th>替代做法</th></tr></thead>
+  <tbody>
+    <tr><td>锁和所有权状态的自愈机制</td><td>11-08 的黑屏:唤醒路径上的一个"修复"改写了正在恢复的上下文,引起非法指令 panic 和一把卡死的锁。12-03 全面清除,20 多个提交</td><td>只修源头;任务不在队列里就 panic</td></tr>
+    <tr><td>热路径里打印</td><td>printk 与运行队列的锁自死锁</td><td>不变量用断言;printk 做成不睡眠的</td></tr>
+    <tr><td>release 构建默认带调试功能</td><td>负责人的要求(11-19)</td><td>默认全部关闭;唯一的例外是实测零开销并附门禁数字</td></tr>
+    <tr><td>散落在源码里的单元测试</td><td>条件编译后变死的测试块等于假覆盖</td><td>全部放在 <code>kernel/src/tests</code></td></tr>
+    <tr><td>软中断里的周期性审计</td><td>12-03 判定为错误的设计,整批删除</td><td>不变量在使用处检查</td></tr>
+    <tr><td>一次提交混多个功能点</td><td>评审无法逐点看,出问题无法逐点回退</td><td>每个功能点一个可构建的提交</td></tr>
+    <tr><td>自造术语</td><td>11-19 提出,11-22 两轮加严</td><td>标准技术语言</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="cases"><span class="anchor">§5</span>三个案例</h2>
+<p><b>return 之后的语句(12-06)</b> 一个函数里的 <code>set_len</code> 落在无条件 return 之后,writev 在 unix 数据报上恒返回 0,OpenHarmony 整机没有日志。编译器不为不可达的语句报错。对策:用扫描脚本找这一类;调整 unsafe 块的括号时逐行核对。</p>
+<p><b>不清零的分配器</b> 给 Task 结构加字段,必须同时写两条构造路径(结构体字面量和按偏移写入),否则读到的是分配器留下的垃圾。实测读出过 <code>voluntary_ctxt_switches = 1.15e19</code>。</p>
+<p><b>内联汇编的错误标注(12-05、12-08)</b> 读计数器的内联汇编声明成 pure,编译器把预算循环优化成死循环;写 EFLAGS 的内联汇编声明 <code>preserves_flags</code>,破坏了抢占计数。两条规则:新的计数器汇编不声明 pure;门禁脚本检查 <code>preserves_flags</code>。</p>
+
+    <div class="callout"><a href="gates.html">‹ 用门禁代替信任</a> · <a href="index.html">返回专栏</a> · <a href="debugging.html">调试方法:证据链、对照实验、可证伪 ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+    
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

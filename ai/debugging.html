@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>调试方法:证据链、对照实验、可证伪 · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="../debugging/index.html">调试</a><a href="index.html">AI 和大型工程</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="debugging.html">中文</a><a href="../en/ai/debugging.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="workflow.html">工作方式</a><a href="spec.html">规格从哪里来</a><a href="gates.html">用门禁代替信任</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">调试</div>
+    <a href="../debugging/index.html">调试指南</a>
+    <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
+    <a href="../debugging/perf.html">性能调试</a>
+    <a href="../debugging/locks.html">锁调试</a>
+    <a href="../debugging/memory.html">内存取证</a>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>调试方法:证据链、对照实验、可证伪</h1>
+    <div class="sub">汇报写推理链;先怀疑测量工具;同机对照;抖动不当回归;用标准设施取证。</div>
+<h2 id="d1"><span class="anchor">§1</span>D1 汇报写推理链</h2>
+<p><b>规则</b> 进展汇报按这个顺序写:现象、依据、排除了什么、结论。没有验证的标明。附具体数字。</p>
+<p><b>起因</b> 2026-12-07 负责人的要求。只给结论的汇报没法评审:评审人看不出哪些是测出来的,哪些是猜的。</p>
+
+<h2 id="d2"><span class="anchor">§2</span>D2 先怀疑仪器</h2>
+<p>下面每一个都曾经把排查带偏。共同点:工具给出的现象和真的内核故障看起来一样。</p>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>工具的坑</th><th>表现</th><th>对策</th></tr></thead>
+  <tbody>
+    <tr><td>串口中继脚本缓冲输入</td><td>命令攒到结束才转发,看起来像丢数据、提示符丢失</td><td>实测真实节奏是 0.2 ms、没有丢失;换工具</td></tr>
+    <tr><td>cargo 的 profile 环境变量不进指纹</td><td>19 秒的"重编译"复用了旧的目标文件,装出混合的内核,测试套件挂死、随机 panic</td><td>三项核对:日志里的秒数、二进制里的套件字符串、横幅时间戳</td></tr>
+    <tr><td>分母取自已构建的工作树</td><td>生成的文件进了分母,1.16% 被算成 1.15%</td><td>分母从 git 对象取</td></tr>
+    <tr><td>按命令行匹配进程</td><td>匹配到自己,把自己结束</td><td>用进程号文件;先看内容再结束</td></tr>
+    <tr><td>临时目录在内存盘上</td><td>主机重启后工具全丢</td><td>工具放在工作树的 run/ 下</td></tr>
+    <tr><td>虚拟机监视器的端口写默认 4 字节</td><td>写 0x70 会连带写到 0x73</td><td>按字节写</td></tr>
+    <tr><td>仪表的语义</td><td><code>fires=0</code> 表示没有迟到(健康),不是没有工作</td><td>每个计数器先弄清 0 值的含义</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="d3"><span class="anchor">§3</span>D3 对照实验</h2>
+<p>同机,同配置,一次只改一个变量。例子(12-02):修复前后的内核各启动一次,唤醒普查的计数从 3 变成 228,证明差别来自启动走了多远,而不是唤醒出了问题。</p>
+
+<h2 id="d4"><span class="anchor">§4</span>D4 结论必须可以被证伪</h2>
+<p>11-15,lmbench 在 2 核配置下搁浅。最初的判断是时钟有问题,连做了 5 个修复;之后发现是基准自己的校准对 tick 抖动过敏,把迭代次数放大了 10 倍。5 个修复全部撤回。</p>
+<p><b>做法</b> 动手修之前先写下:如果是别的原因,会观察到什么。然后去测它。</p>
+
+<h2 id="d5"><span class="anchor">§5</span>D5 抖动不当回归</h2>
+<ul>
+  <li>已知的抖动用例(accept02、getrusage04、kill02 等)单独重跑两次再判定。</li>
+  <li>超时和挂起按最高优先级处理(11-03)。</li>
+  <li>数据损坏压倒一切(11-11)。</li>
+</ul>
+
+<h2 id="d6"><span class="anchor">§6</span>D6 取证用标准设施</h2>
+<p>tracefs、kprobe、proc 节点、NMI 回溯、sysrq。自创的探针三次被叫停,原因不是它们不工作,而是每个会话各造一套,结果谁也无法复现。</p>
+<p><b>二分法遇到竞态</b> 12-08 的一次启动竞态:一次写入先于索引可见,被误判成超时,出现三种 EIO 的表现。二分时必须跳过前 125 次竞态;单次启动的脚本配早失败重试。</p>
+
+<h2 id="d7"><span class="anchor">§7</span>一次完整的定位(12-09)</h2>
+<p><b>现象</b> 登录界面里的 gnome-shell 崩溃。</p>
+<p><b>依据</b> 崩在 libffi 的双映射校验;在 Ubuntu 上,因为挂了 selinuxfs,libffi 一律走 memfd。</p>
+<p><b>根因</b> memfd 的共享映射实际上是私有拷贝,两次映射不是同一块内存。</p>
+<p><b>修复</b> 用一个未链接的内部 tmpfs 文件,加上参考实现的封印检查。合入后登录界面能注册会话。</p>
+
+    <div class="callout"><a href="rules.html">‹ 让每个 bug 留下一条规则</a> · <a href="index.html">返回专栏</a> · <a href="incidents.html">事故记录 ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+    
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

@@ -62,7 +62,10 @@ code {
     border-radius: 5px;
     padding: 1px 6px;
     color: #b04a12;
-    white-space: nowrap;
+    /* 行内代码:短的一行放下就不换行,长的(长标识符、命令行)放不下时在词内断开,
+       否则一个 nowrap 的长串会把整页撑出横向滚动条 */
+    white-space: normal;
+    overflow-wrap: break-word;
 }
 
 pre {
@@ -107,8 +110,11 @@ pre:hover .copy-btn { opacity: 1; }
 }
 .nav-inner {
     max-width: var(--container); margin: 0 auto; height: 100%;
-    padding: 0 24px; display: flex; align-items: center; gap: 28px;
+    padding: 0 24px; display: flex; align-items: center; gap: 20px;
 }
+/* 英文标签约为中文的两倍宽:十一个栏目加语言切换和 GitHub 按钮要在一行里
+   放下,导航容器得比正文容器宽;中文的导航与正文对齐 */
+html[lang="en"] .nav-inner { max-width: 1400px; }
 .nav-logo {
     display: flex; align-items: center; gap: 10px;
     font-weight: 800; font-size: 18px; color: var(--text); letter-spacing: 0.02em;
@@ -119,9 +125,10 @@ pre:hover .copy-btn { opacity: 1; }
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
     align-items: center; justify-content: center; font-size: 15px;
 }
-.nav-links { display: flex; gap: 4px; margin-left: auto; align-items: center; flex-wrap: wrap; }
+.nav-links { display: flex; gap: 2px; margin-left: auto; align-items: center; flex-wrap: wrap; }
 .nav-links a {
-    color: var(--text-2); font-size: 14px; padding: 6px 12px; border-radius: 8px;
+    color: var(--text-2); font-size: 13.5px; padding: 6px 9px; border-radius: 8px;
+    white-space: nowrap;
 }
 .nav-links a:hover { color: var(--text); background: rgba(27, 35, 48, 0.06); text-decoration: none; }
 .nav-links a.nav-cta {
@@ -218,6 +225,9 @@ main { padding-top: var(--nav-h); }
 .grid-2 { grid-template-columns: repeat(2, 1fr); }
 .grid-3 { grid-template-columns: repeat(3, 1fr); }
 .grid-4 { grid-template-columns: repeat(4, 1fr); }
+/* 网格子项默认不能窄于内容的最小宽度:卡片里一行很长的代码会把整列撑出视口,
+   页面于是出现横向滚动条。允许收缩后,长行在卡片自己的 pre 里滚动。 */
+.grid-2 > *, .grid-3 > *, .grid-4 > * { min-width: 0; }
 
 .card {
     background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
@@ -371,6 +381,9 @@ details.family th, details.family td { padding: 7px 14px; }
 .doc-main h3 .anchor, .doc-main h2 .anchor { color: var(--accent); font-family: var(--mono); font-size: 0.75em; margin-right: 8px; }
 .doc-main p { margin: 12px 0; font-size: 15px; }
 .doc-main ul, .doc-main ol { margin: 12px 0 12px 22px; color: var(--text-2); font-size: 15px; }
+/* 正文里的长标识符串(没有空格的整串,例如标志名列表、路径)在窄栏里放不下,
+   允许在词内断开,否则整页出现横向滚动条。继承给正文里的所有块。 */
+.doc-main { overflow-wrap: break-word; }
 .doc-main li { margin: 7px 0; }
 .doc-main li::marker { color: var(--accent); }
 .doc-main blockquote {
@@ -459,11 +472,26 @@ footer { border-top: 1px solid var(--border); margin-top: 40px; padding: 48px 0 
     .doc-side .gwrap:not(.folded) .grp { border-style: solid; color: var(--accent-2); border-color: var(--accent-2); }
     .doc-main { min-width: 0; padding: 0 2px; }
 }
+/* 导航一行放不下时不折行,改为横向滚动(滚动条隐藏)。
+   英文标签约为中文的两倍宽,在 1230px 以下放不进一行;中文在 1021px 以上
+   放得下,这条规则对它不起作用。折成两行的导航会超出 60px 的导航条。 */
+@media (max-width: 1230px) {
+    .nav-inner { padding: 0 16px; gap: 12px; }
+    .nav-logo { flex: none; }
+    .nav-links {
+        flex-wrap: nowrap; overflow-x: auto; min-width: 0;
+        -webkit-overflow-scrolling: touch; scrollbar-width: none;
+    }
+    .nav-links::-webkit-scrollbar { display: none; }
+    .nav-links a { flex: none; }
+}
 @media (max-width: 640px) {
     :root { --nav-h: 52px; }
     html { -webkit-text-size-adjust: 100%; }
     body { font-size: 15px; }
     .container { padding: 0 16px; }
+    /* 侧栏横条:负边距与容器的内边距对齐(-16px),否则整页宽出 8px */
+    .doc-side { margin: 0 -16px 18px; padding: 9px 16px; }
     /* 导航:一行横滚 */
     .nav-inner { padding: 0 12px; gap: 12px; }
     .nav-logo { font-size: 16px; flex: none; }

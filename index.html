@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Rux — 用 Rust 从零编写的 Linux ABI 兼容操作系统内核</title>
 <meta name="description" content="Rux 是一个完全用 Rust 编写的 Linux ABI 兼容操作系统内核:未经修改的 Ubuntu 22.04 可启动至 GNOME Shell 桌面、24.04 可启动至图形目标并支持串口登录,未经修改的 OpenHarmony 可启动全部 135+ 服务。约 44.2 万行 Rust,349 个系统调用,三大架构。">
-<link rel="stylesheet" href="css/style.css?v=21">
+<link rel="stylesheet" href="css/style.css?v=22">
 </head>
 <body>
 
@@ -19,7 +19,7 @@
       <a href="performance/index.html">性能</a>
       <a href="security/index.html">安全</a>
       <a href="testing/index.html">测试</a>
-      <a href="debugging/index.html">调试</a>
+      <a href="debugging/index.html">调试</a><a href="ai/index.html">AI 和大型工程</a>
       <a href="guides/getting-started.html">快速入门</a>
       <a href="progress/roadmap.html">项目进展</a>
       <a href="guestbook.html">留言</a>
@@ -313,6 +313,21 @@ make ubuntu-run <span class="c"># 完整 Ubuntu 24.04 桌面(串口登录 root /
   </div>
 </section>
 
+<!-- ================= AI 和大型工程 ================= -->
+<section class="section" id="ai-engineering">
+  <div class="container">
+    <div class="sec-head">
+      <span class="kicker">AI · 大型工程</span>
+        <h2>AI 和大型工程</h2>
+        <p>用 AI 编写 45 万行内核的工作方法:哪些做法有效,哪些出过事故,流程怎样受控。每条经验按规则、起因、做法、证据记录,目标是提炼成一份可复用的 skill。</p>
+    </div>
+    <div class="card-grid grid-4">
+      <div class="card"><h3><span class="ico">§</span><a href="ai/workflow.html">工作方式</a></h3><p>多个智能体并行时,代码、分支、虚拟机和镜像怎样不互相破坏</p></div><div class="card"><h3><span class="ico">①</span><a href="ai/spec.html">规格从哪里来</a></h3><p>怎样让模型写出兼容的实现,而不是凭印象写</p></div><div class="card"><h3><span class="ico">②</span><a href="ai/gates.html">用门禁代替信任</a></h3><p>哪些检查交给机器,数字怎样保持可信</p></div><div class="card"><h3><span class="ico">③</span><a href="ai/rules.html">让每个 bug 留下一条规则</a></h3><p>修过的错怎样不再犯</p></div><div class="card"><h3><span class="ico">④</span><a href="ai/debugging.html">调试方法</a></h3><p>怎样从现象走到根因,并且不冤枉代码</p></div><div class="card"><h3><span class="ico">⑤</span><a href="ai/incidents.html">事故记录</a></h3><p>出过哪些事故,每一条换来了什么规则</p></div><div class="card"><h3><span class="ico">⑥</span><a href="ai/writing.html">文档与表达</a></h3><p>数字、语言和汇报怎样保持准确</p></div>
+    </div>
+    <p><a href="ai/index.html">专栏总览 →</a></p>
+  </div>
+</section>
+
 <!-- ================= 文档导航 ================= -->
 <section class="section" id="docs">
   <div class="container">
@@ -382,6 +397,7 @@ make ubuntu-run <span class="c"># 完整 Ubuntu 24.04 桌面(串口登录 root /
       </div>
       <div>
         <h5>开发指南</h5>
+        <a href="ai/index.html">AI 和大型工程</a>
         <a href="guides/getting-started.html">快速入门</a>
         <a href="guides/development.html">参与开发</a>
         <a href="guides/configuration.html">内核配置</a>

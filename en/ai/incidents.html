@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Incident record · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../about.html">About</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="../debugging/index.html">Debugging</a><a href="index.html">AI &amp; Large Projects</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../../ai/incidents.html">中文</a><a class="on" href="incidents.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Debugging</div>
+    <a href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
+    <a href="../debugging/perf.html">Performance debugging</a>
+    <a href="../debugging/locks.html">Lock debugging</a>
+    <a href="../debugging/memory.html">Memory forensics</a>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>Incident record</h1>
+    <div class="sub">Each row is an incident that actually happened and the rule it produced. Dates are in 2026.</div>
+<h2 id="table"><span class="anchor">§1</span>The incidents</h2>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>Date</th><th>What happened</th><th>Rule it produced</th></tr></thead>
+  <tbody>
+    <tr><td>10-24</td><td>The main repository was used as a workspace; a merge ran stash and drop, and a whole round of uncommitted work was lost</td><td>New work only in a dedicated work tree</td></tr>
+    <tr><td>10-30</td><td>A disk cleanup deleted a whole set of images kept inside a work tree</td><td>Images live outside every work tree; work trees hold symlinks only</td></tr>
+    <tr><td>11-03</td><td>A tree that had not been built was pushed to the shared remote</td><td>The push is chained after the build result</td></tr>
+    <tr><td>11-04</td><td>The shared remote was broken by another session; nobody noticed for hours</td><td>Check the remote after a push; joint merges only for purely additive conflicts</td></tr>
+    <tr><td>11-08</td><td>Self-healing logic on the wake path rewrote a context that was being restored: illegal-instruction panic, a stuck lock, a black screen</td><td>The healing logic was withdrawn; self-healing is banned</td></tr>
+    <tr><td>11-10</td><td>The stress pipeline reported passes that were not: the classifier matched on the full class name, and 152 real problems were marked clean</td><td>The classifier was fixed; stress findings are handled first</td></tr>
+    <tr><td>11-12</td><td>Two arguments of the image-store script were swapped; 7 images were wiped</td><td>Restored from the build tree; key images carry the immutable attribute</td></tr>
+    <tr><td>11-15</td><td>Five clock fixes rested on a wrong judgement and were all withdrawn</td><td>Write down the observation that would falsify a fix before making it</td></tr>
+    <tr><td>11-18</td><td>Starting 4 background agents at once hit the concurrency limit immediately</td><td>The lanes run serially</td></tr>
+    <tr><td>11-28</td><td>The run/ directory of the work tree in the editor was deleted: 1,765 untracked files</td><td>Look at the content before any deletion; background commands are written as script files</td></tr>
+    <tr><td>11-28 to 12-03</td><td>Three times, self-invented debug probes went into the kernel</td><td>Only the standard facilities of the reference kernel</td></tr>
+    <tr><td>12-04</td><td>A stress test with 16 concurrent runs took the host down</td><td>One virtual machine at a time for stress tests</td></tr>
+    <tr><td>12-05</td><td>Inline assembly reading a counter was declared pure; a budget loop became an infinite loop</td><td>New counter assembly is never declared pure</td></tr>
+    <tr><td>12-06</td><td>Statements after a return were dropped silently; the whole OpenHarmony system had no logs</td><td>A scan script; brackets checked line by line</td></tr>
+    <tr><td>12-07</td><td>The test suite wrote a test image badly: DMA memory was handed back after a synchronous block request timed out</td><td>Descriptor validation; when the suite gives no verdict, check the serial line first</td></tr>
+    <tr><td>12-08</td><td>Inline assembly that writes EFLAGS declared preserves_flags (introduced on 12-06)</td><td>A gate script</td></tr>
+    <tr><td>12-09</td><td>The README mixed two baselines into "19 of 26 rows ahead"</td><td>Corrected to 19 of 29 tests; every number states its source</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="patterns"><span class="anchor">§2</span>Recurring failure patterns</h2>
+<ol>
+  <li>Inventing a mechanism the reference does not have.</li>
+  <li>Resolving a deeply diverged branch mechanically.</li>
+  <li>Deleting or overwriting without looking at the content.</li>
+  <li>Pushing without verification.</li>
+  <li>Numbers taken as the best of several runs, or with mixed definitions.</li>
+  <li>Process narrative in documents that describe the current state, in a promotional tone.</li>
+  <li>Invented terms and metaphors.</li>
+  <li>Silent omissions: statements dropped without an error, mirror pages left untranslated.</li>
+  <li>Wrong denominators and definitions.</li>
+</ol>
+<p>Each pattern maps to a rule in the earlier articles. They are listed because they recur across tasks: in a new session the same mistake is made again unless a rule or a gate is in the way.</p>
+
+<h2 id="how"><span class="anchor">§3</span>How an incident is recorded</h2>
+<p>One line per incident, three columns: what happened, which rule it produced. The root cause is written as a gap in the process, not as a person's fault, so that the next session reads a check to add rather than a blame.</p>
+
+    <div class="callout"><a href="debugging.html">‹ Debugging method: evidence chain, controlled experiment, falsifiable conclusion</a> · <a href="index.html">Back to the column</a> · <a href="writing.html">Documents and expression: numbers, language, reports ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+    
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

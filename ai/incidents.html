@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>事故记录 · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="../debugging/index.html">调试</a><a href="index.html">AI 和大型工程</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="incidents.html">中文</a><a href="../en/ai/incidents.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="workflow.html">工作方式</a><a href="spec.html">规格从哪里来</a><a href="gates.html">用门禁代替信任</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">调试</div>
+    <a href="../debugging/index.html">调试指南</a>
+    <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
+    <a href="../debugging/perf.html">性能调试</a>
+    <a href="../debugging/locks.html">锁调试</a>
+    <a href="../debugging/memory.html">内存取证</a>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>事故记录</h1>
+    <div class="sub">每一行是一次真实发生的事故和它换来的规则。日期是 2026 年。</div>
+<h2 id="table"><span class="anchor">§1</span>事故表</h2>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>日期</th><th>发生了什么</th><th>换来的规则</th></tr></thead>
+  <tbody>
+    <tr><td>10-24</td><td>主仓库被当作工作区,一次合并执行了 stash 加 drop,一整轮未提交的工作丢失</td><td>新工作只在专用工作树里做</td></tr>
+    <tr><td>10-30</td><td>磁盘清理删掉了放在工作树里的整批镜像</td><td>镜像放在所有工作树之外,工作树里只放符号链接</td></tr>
+    <tr><td>11-03</td><td>未经构建的树被推上共享远端</td><td>推送链在构建结果之后</td></tr>
+    <tr><td>11-04</td><td>共享远端被另一个会话推坏,几个小时没人发现</td><td>推送后核对远端;联合合并只限纯新增的冲突</td></tr>
+    <tr><td>11-08</td><td>唤醒路径上的自愈逻辑改写了正在恢复的上下文:非法指令 panic、一把卡死的锁、黑屏</td><td>撤销自愈;禁止自愈机制</td></tr>
+    <tr><td>11-10</td><td>压力流水线误报通过:分类器按完整类名匹配,152 个真问题被标成干净</td><td>修正分类;压力测试发现的问题最优先处理</td></tr>
+    <tr><td>11-12</td><td>镜像仓库脚本的参数接反,7 个镜像被清空</td><td>从构建树恢复;关键镜像加不可改属性</td></tr>
+    <tr><td>11-15</td><td>5 个时钟修复基于错误的判断,全部撤回</td><td>修复前先写下能证伪它的观察</td></tr>
+    <tr><td>11-18</td><td>一次启动 4 个后台智能体,立刻撞上并发上限</td><td>各条线串行推进</td></tr>
+    <tr><td>11-28</td><td>误删了编辑器所在工作树的 run/ 目录,1,765 个未跟踪文件</td><td>任何删除之前先看内容;后台命令写成脚本文件</td></tr>
+    <tr><td>11-28 到 12-03</td><td>三次往内核里加自创的调试探针</td><td>只用参考内核的标准设施</td></tr>
+    <tr><td>12-04</td><td>压力测试 16 路并发把宿主机拖死</td><td>压力测试同时只开一台虚拟机</td></tr>
+    <tr><td>12-05</td><td>读计数器的内联汇编标成 pure,预算循环被优化成死循环</td><td>新的计数器汇编不声明 pure</td></tr>
+    <tr><td>12-06</td><td>return 之后的语句被静默丢弃,OpenHarmony 整机没有日志</td><td>扫描脚本;括号配对逐行核对</td></tr>
+    <tr><td>12-07</td><td>测试套件写坏了测试镜像:同步块请求超时之后把 DMA 内存交还了</td><td>描述符校验;套件没有判决时先查串口</td></tr>
+    <tr><td>12-08</td><td>写 EFLAGS 的内联汇编声明了 preserves_flags(12-06 引入)</td><td>门禁脚本</td></tr>
+    <tr><td>12-09</td><td>README 把两种基线混在一起,写成"26 行里 19 行领先"</td><td>更正为 29 项测试、19 项领先;数字标明出处</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="patterns"><span class="anchor">§2</span>反复出现的失误模式</h2>
+<ol>
+  <li>发明参考实现没有的机制。</li>
+  <li>深分叉的分支做机械合并。</li>
+  <li>不看内容就删除或覆盖。</li>
+  <li>没有验证就推送。</li>
+  <li>数字取多次最优,或者口径混用。</li>
+  <li>把过程叙事写进描述当前状态的文档,用宣传语气。</li>
+  <li>自造术语和比喻。</li>
+  <li>静默遗漏:工具不报错的丢弃,漏翻的镜像页。</li>
+  <li>分母和口径出错。</li>
+</ol>
+<p>每一条都对应前面文章里的一条规则。把失误模式列出来,是因为它们跨任务重复出现:换一个会话,同样的错会再犯一次,除非有规则或门禁拦着。</p>
+
+<h2 id="how"><span class="anchor">§3</span>事故记录的写法</h2>
+<p>一个事故一行,三列:发生了什么,换来了什么规则。写根因时写流程的缺口,不写人的问题,这样下一个会话读到的不是指责,而是该补的检查。</p>
+
+    <div class="callout"><a href="debugging.html">‹ 调试方法:证据链、对照实验、可证伪</a> · <a href="index.html">返回专栏</a> · <a href="writing.html">文档与表达:数字、语言、汇报 ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+    
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

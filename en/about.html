@@ -5,25 +5,25 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Introduction · Rux</title>
 <meta name="description" content="Rux: a Linux-ABI-compatible operating-system kernel written from scratch in Rust. Unmodified Ubuntu 22.04 boots to a GNOME desktop, unmodified OpenHarmony brings up 135+ services. 449,818 lines, 349 system calls, 38 registered design divergences.">
-<link rel="stylesheet" href="../css/style.css?v=19">
+<link rel="stylesheet" href="../css/style.css?v=22">
 </head>
 <body>
 
 <nav class="nav">
   <div class="nav-inner">
-    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <a class="nav-logo" href="index.html"><span class="crab">🦀</span>Rux</a>
     <div class="nav-links">
-      <a href="../index.html">Home</a>
+      <a href="index.html">Home</a>
       <a class="on" href="about.html">Introduction</a>
-      <a href="../architecture/design.html">Architecture</a>
-      <a href="../performance/index.html">Performance</a>
-      <a href="../security/index.html">Security</a>
-      <a href="../testing/index.html">Testing</a>
-      <a href="../debugging/index.html">Debugging</a>
-      <a href="../guides/getting-started.html">Getting started</a>
-      <a href="../progress/roadmap.html">Progress</a>
-      <a href="../guestbook.html">Feedback</a>
-      <span class="lang-sw"><a class="on" href="../about.html">中文</a><a href="about.html">EN</a></span>
+      <a href="architecture/design.html">Architecture</a>
+      <a href="performance/index.html">Performance</a>
+      <a href="security/index.html">Security</a>
+      <a href="testing/index.html">Testing</a>
+      <a href="debugging/index.html">Debugging</a><a href="ai/index.html">AI &amp; Large Projects</a>
+      <a href="guides/getting-started.html">Getting started</a>
+      <a href="progress/roadmap.html">Progress</a>
+      <a href="guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../about.html">中文</a><a class="on" href="about.html">EN</a></span>
       <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
     </div>
   </div>
@@ -35,55 +35,55 @@
     <div class="grp">Project</div>
     <a class="on" href="about.html">Introduction</a>
     <div class="grp">Architecture</div>
-    <a href="../architecture/design.html">Architecture and modules</a>
-    <a href="../architecture/scheduler.html">Scheduler</a>
-    <a href="../architecture/memory.html">Memory management</a>
-    <a href="../architecture/filesystem.html">Filesystem</a>
-    <a href="../architecture/ipc.html">IPC</a>
-    <a href="../architecture/boot.html">Boot flow</a>
-    <a href="../architecture/interrupts.html">Interrupts and clocks</a>
-    <a href="../architecture/structure.html">Code structure</a>
-    <a href="../architecture/riscv64.html">Porting guide</a>
-    <a href="../architecture/kernel-lock.html">Lock-order invariants</a>
+    <a href="architecture/design.html">Architecture and modules</a>
+    <a href="architecture/scheduler.html">Scheduler</a>
+    <a href="architecture/memory.html">Memory management</a>
+    <a href="architecture/filesystem.html">Filesystem</a>
+    <a href="architecture/ipc.html">IPC</a>
+    <a href="architecture/boot.html">Boot flow</a>
+    <a href="architecture/interrupts.html">Interrupts and clocks</a>
+    <a href="architecture/structure.html">Code structure</a>
+    <a href="architecture/riscv64.html">Porting guide</a>
+    <a href="architecture/kernel-lock.html">Lock-order invariants</a>
     <div class="grp">Performance</div>
-    <a href="../performance/index.html">Performance overview</a>
-    <a href="../performance/lmbench.html">lmbench</a>
-    <a href="../performance/geekbench.html">Geekbench 5</a>
-    <a href="../performance/fio.html">fio</a>
-    <a href="../performance/rttests.html">rt-tests</a>
-    <a href="../performance/microbench.html">Internal microbenchmarks</a>
+    <a href="performance/index.html">Performance overview</a>
+    <a href="performance/lmbench.html">lmbench</a>
+    <a href="performance/geekbench.html">Geekbench 5</a>
+    <a href="performance/fio.html">fio</a>
+    <a href="performance/rttests.html">rt-tests</a>
+    <a href="performance/microbench.html">Internal microbenchmarks</a>
     <div class="grp">Security</div>
-    <a href="../security/index.html">Security overview</a>
-    <a href="../security/formal.html">Formal verification</a>
-    <a href="../security/unsafe.html">Layered unsafe ledger</a>
-    <a href="../security/taxonomy.html">Defect taxonomy</a>
-    <a href="../security/hardening.html">Hardening and gaps</a>
+    <a href="security/index.html">Security overview</a>
+    <a href="security/formal.html">Formal verification</a>
+    <a href="security/unsafe.html">Layered unsafe ledger</a>
+    <a href="security/taxonomy.html">Defect taxonomy</a>
+    <a href="security/hardening.html">Hardening and gaps</a>
     <div class="grp">Testing</div>
-    <a href="../testing/index.html">Test overview</a>
-    <a href="../testing/ci-pipeline.html">CI pipeline</a>
-    <a href="../testing/ltp.html">LTP compatibility scan</a>
-    <a href="../testing/ltp-full.html">LTP case list</a>
-    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
-    <a href="../testing/stability.html">Stability</a>
-    <a href="../testing/stress.html">Stress</a>
-    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <a href="testing/index.html">Test overview</a>
+    <a href="testing/ci-pipeline.html">CI pipeline</a>
+    <a href="testing/ltp.html">LTP compatibility scan</a>
+    <a href="testing/ltp-full.html">LTP case list</a>
+    <a href="testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="testing/stability.html">Stability</a>
+    <a href="testing/stress.html">Stress</a>
+    <a href="testing/gnome-retrospective.html">Retrospective</a>
     <div class="grp">Debugging</div>
-    <a href="../debugging/index.html">Debugging guide</a>
-    <a href="../debugging/tracepoints.html">Tracepoint framework</a>
-    <a href="../debugging/perf.html">Performance debugging</a>
-    <a href="../debugging/locks.html">Lock debugging</a>
-    <a href="../debugging/memory.html">Memory forensics</a>
-    <a href="../debugging/panic.html">Panic and symbolization</a>
+    <a href="debugging/index.html">Debugging guide</a>
+    <a href="debugging/tracepoints.html">Tracepoint framework</a>
+    <a href="debugging/perf.html">Performance debugging</a>
+    <a href="debugging/locks.html">Lock debugging</a>
+    <a href="debugging/memory.html">Memory forensics</a>
+    <a href="debugging/panic.html">Panic and symbolization</a>
     <div class="grp">Guides</div>
-    <a href="../guides/getting-started.html">Getting started</a>
-    <a href="../guides/development.html">Contributing</a>
-    <a href="../guides/configuration.html">Kernel configuration</a>
+    <a href="guides/getting-started.html">Getting started</a>
+    <a href="guides/development.html">Contributing</a>
+    <a href="guides/configuration.html">Kernel configuration</a>
     <div class="grp">Progress</div>
-    <a href="../progress/roadmap.html">Roadmap</a>
-    <a href="../progress/changelog.html">Changelog</a>
-    <a href="../progress/quickref.html">Command reference</a>
-    <div class="grp">Interaction</div>
-    <a href="../guestbook.html">Guestbook</a>
+    <a href="progress/roadmap.html">Roadmap</a>
+    <a href="progress/changelog.html">Changelog</a>
+    <a href="progress/quickref.html">Command reference</a>
+    <div class="grp">AI and Large Projects</div><a href="ai/index.html">Overview</a><a href="ai/workflow.html">How the work is organized</a><a href="ai/spec.html">Where the specification comes from</a><a href="ai/gates.html">Gates instead of trust</a><a href="ai/rules.html">Every bug leaves a rule</a><a href="ai/debugging.html">Debugging method</a><a href="ai/incidents.html">Incident record</a><a href="ai/writing.html">Documents and expression</a><div class="grp">Interaction</div>
+    <a href="guestbook.html">Guestbook</a>
   </aside>
 
   <article class="doc-main">
@@ -98,7 +98,7 @@
     <h2 id="abi"><span class="anchor">§2</span>ABI compatibility: not "how many syscalls", but "boot it"</h2>
     <p>My design principle in one line: <b>the ABI is the contract; the internals are free</b>.</p>
     <p>Outward, everything userland can observe is contractual — syscall numbers and semantics, ELF and auxv, futex, POSIX and SysV IPC, binder, on-disk ext4, the procfs/sysfs/debugfs/tracefs layouts, down to the <code>uname</code> strings glibc's dynamic loader keys on. The current implementation has <b>349 system calls</b> on the asm-generic table (the x86_64 native numbering translates onto the same table), and a full LTP scan of the 1,869-case list passes <b>1,139</b>.</p>
-    <p>Inward, no constraint from the mainstream's internal history. Every internal design that differs from the common approach is written down with its compatibility evidence — <b>38 registered design divergences</b> at present (<a href="../architecture/design.html#divergences">the divergence register</a>).</p>
+    <p>Inward, no constraint from the mainstream's internal history. Every internal design that differs from the common approach is written down with its compatibility evidence — <b>38 registered design divergences</b> at present (<a href="architecture/design.html#divergences">the divergence register</a>).</p>
     <p>The verification method matters more than the count. A curated syscall subset proves nothing; unmodified distribution images prove everything:</p>
     <div class="tbl-wrap"><table>
       <thead><tr><th>Distribution</th><th>Result</th><th>Rig</th></tr></thead>
@@ -130,7 +130,7 @@
     <p>The boundary is enforced by the compiler and the machine gate: unsafe in the forbidden set fails the build outright; adding unsafe means entering the subsystem's audited file with a numbered INV contract. Every unsafe region is per-statement granularity — a statement stays inside unsafe only when the compiler demands it (E0133-guided); the arch floor <code>arch/unsafe.rs</code> carries 2,362 of 24,109 lines.</p>
     <p><b>The defect history.</b> <b>35</b> memory-corruption-class bugs over Rux's whole history, each adjudicated individually: <b>24</b> had the defect inside unsafe code or assembly, <b>11</b> were in safe code — and every one of those eleven is an ownership, refcount, lock-protocol or stack-depth decision (the reduction campaign contributed two: a manual refcount release kept beside an RAII handle, and a self-referential list head left pointing at a dead constructor temporary — both caught by the data-integrity battery, both fixed at the protocol level). The classes that dominate the CVE history of C kernels — indexing overrun, iterator invalidation, format-string injection, wild pointer arithmetic — are <b>zero</b> in safe code. Six of the 35 were caught in review before any boot ran them.</p>
     <p><b>Formal verification.</b> 164 Kani harnesses discharge the core unsafe code for all inputs; 1,190 host-side tests; loom enumerates the interleavings of the mutex, PI-chain and timer primitives; 4 SPIN models; Miri nightly.</p>
-    <div class="callout">"Almost all safe Rust" is not the claim. The claim is: here is exactly what the remaining 1.16% is, where it concentrates (21 audited files), and which tool watches it. That is auditable safety, not a slogan. See the <a href="../security/index.html">security overview</a> and the <a href="../security/taxonomy.html">defect taxonomy</a>.</div>
+    <div class="callout">"Almost all safe Rust" is not the claim. The claim is: here is exactly what the remaining 1.16% is, where it concentrates (21 audited files), and which tool watches it. That is auditable safety, not a slogan. See the <a href="security/index.html">security overview</a> and the <a href="security/taxonomy.html">defect taxonomy</a>.</div>
 
     <h2 id="perf"><span class="anchor">§5</span>Performance: same machine, same accelerator — the wins and the losses both published</h2>
     <p>Every row is a QEMU + KVM comparison on the same host with the same accelerator; numbers from different environments are never mixed into one line.</p>
@@ -143,7 +143,7 @@
         <tr><td>rt-tests v2.11</td><td>cyclictest SCHED_OTHER average 1.5× ahead; SCHED_FIFO minimum wins every clean pass, maximum 10× ahead, average 1.15–1.3× behind; hackbench 1.06–1.16× ahead on all three forms; pi_stress runs 273k–383k priority inversions cleanly</td></tr>
       </tbody>
     </table></div>
-    <p>The scheduler is a single global run queue (GRQ) with an explicit target: personal devices with 8–16 CPUs. The measured GRQ critical section is 241–273 ns (acquire→release) and the buffer-cache hit rate is 99.1%. Performance gating is part of the merge flow — without measurement data nothing merges; performance is not a benchmark run afterwards, it is an admission condition for every change. The full boards and their method: <a href="../performance/index.html">performance overview</a>.</p>
+    <p>The scheduler is a single global run queue (GRQ) with an explicit target: personal devices with 8–16 CPUs. The measured GRQ critical section is 241–273 ns (acquire→release) and the buffer-cache hit rate is 99.1%. Performance gating is part of the merge flow — without measurement data nothing merges; performance is not a benchmark run afterwards, it is an admission condition for every change. The full boards and their method: <a href="performance/index.html">performance overview</a>.</p>
 
     <h2 id="tree"><span class="anchor">§6</span>What the 450,000 lines contain</h2>
     <ul>
@@ -162,7 +162,7 @@
     <ul>
       <li>LTP: 1,139 of 1,869 pass; several hundred still fail. TIMEOUT cases are adjudicated one by one, and every failure that is not ours stays on record</li>
       <li>lmbench: 13 rows trail, the largest at 22–26×; 1 MiB direct write sits at 0.75–0.83×. Each row carries a measured decomposition of the gap</li>
-      <li>The unsafe surface: 1.16% (dual-series total 4,427 of 382,803 physical lines), all of it inside the 21 audited unsafe.rs files plus tests/, per-statement granularity, every block under an INV contract (see the <a href="../security/unsafe.html">ledger</a>)</li>
+      <li>The unsafe surface: 1.16% (dual-series total 4,427 of 382,803 physical lines), all of it inside the 21 audited unsafe.rs files plus tests/, per-statement granularity, every block under an INV contract (see the <a href="security/unsafe.html">ledger</a>)</li>
       <li>Kani covers the core unsafe code, not every key path; loom and SPIN cover the concurrency primitives</li>
       <li>Whether the AI working model holds at 400,000 lines is under observation, not settled</li>
       <li>The 38 registered divergences need their compatibility evidence kept current</li>
@@ -171,7 +171,7 @@
 
     <h2 id="end"><span class="anchor">§8</span>Closing</h2>
     <p>I am writing Rux first to test what AI-generated code can do, and second because I want one thing: the performance of a monolithic kernel, the Linux ABI as a binary contract, and Rust's auditable safety — all three at once. Progress so far looks good, and while I have the time I will keep updating it; the day it stops, it will be because I found a new hobby.</p>
-    <p>The code is on <a href="https://github.com/topkernel/Rux">GitHub</a>; start with <a href="../guides/getting-started.html">Getting started</a>, or go straight to the <a href="../architecture/design.html">architecture</a>.</p>
+    <p>The code is on <a href="https://github.com/topkernel/Rux">GitHub</a>; start with <a href="guides/getting-started.html">Getting started</a>, or go straight to the <a href="architecture/design.html">architecture</a>.</p>
   </article>
 </div>
 </main>
@@ -180,7 +180,7 @@
   <div class="container">
     <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
       <span>Rux Kernel · MIT License</span>
-      <span><a href="../index.html">Back to home</a></span>
+      <span><a href="index.html">Back to home</a></span>
 
       <span class="foot-stats">Page views <span id="busuanzi_value_site_pv"></span> · visitors <span id="busuanzi_value_site_uv"></span></span></div>
   </div>

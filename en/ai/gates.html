@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gates instead of trust · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../about.html">About</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="../debugging/index.html">Debugging</a><a href="index.html">AI &amp; Large Projects</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../../ai/gates.html">中文</a><a class="on" href="gates.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Debugging</div>
+    <a href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
+    <a href="../debugging/perf.html">Performance debugging</a>
+    <a href="../debugging/locks.html">Lock debugging</a>
+    <a href="../debugging/memory.html">Memory forensics</a>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>Gates instead of trust</h1>
+    <div class="sub">A merge is reviewed for function and for performance; whatever a script can decide is not left to review; numbers are compared on one machine and taken from the latest run.</div>
+<h2 id="principle"><span class="anchor">§1</span>Principle</h2>
+<p>Code written by a model always looks reasonable, and reading it does not reveal the errors. So the centre of review moved from reading to running: each class of error has a gate, and a failed gate means no merge. The guiding rule is that any subsystem which can affect performance must have a tool that measures it; if it cannot be measured, the tool is written first, and writing it is part of the change.</p>
+
+<h2 id="merge"><span class="anchor">§2</span>The merge gate</h2>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>Step</th><th>What is checked</th></tr></thead>
+  <tbody>
+    <tr><td>Two-architecture build</td><td>x86_64 and riscv64 both build</td></tr>
+    <tr><td>Boot regression</td><td>the riscv64 minimal system boots from the script with zero panics</td></tr>
+    <tr><td>Test suite</td><td>every in-kernel case passes (2,706 on x86_64)</td></tr>
+    <tr><td>Performance gate, tier 1 (every kernel change)</td><td>one quiet boot: census counts in band, tick rate at least 99.5 per CPU and second, syscall volume within ±10% of the baseline, the average cost of the key system calls within ±20%</td></tr>
+    <tr><td>Performance gate, tier 2 (hot paths)</td><td>the medians of seven microbenchmark groups within ±20% of the baseline</td></tr>
+    <tr><td>Performance gate, tier 3 (allocator and interrupt paths)</td><td>the share of time with interrupts off, in band</td></tr>
+  </tbody>
+</table></div>
+<p>Six domains are guarded separately, and a change that touches one of them reports its reading on its own: memory allocation and reclaim, scheduling, filesystem hot paths, interrupts, inter-process communication, binder.</p>
+
+<h2 id="numbers"><span class="anchor">§3</span>Number discipline</h2>
+<p><b>G1 The baseline is updated only by a merge that passed the gate itself.</b> A change that regresses does not merge until fixed, or is justified in writing with numbers.</p>
+<p><b>G2 One machine, one configuration.</b> When two kernels are compared, both sides use the same accelerator. Evidence: the null system call takes 0.040 µs under KVM and 0.240 µs under TCG, a factor of 6; mixing the two makes any conclusion meaningless.</p>
+<p><b>G3 A load-coupled reading is rerun once in isolation before it is called a regression.</b></p>
+<p><b>G4 The latest reading only.</b> No best of several runs; a worse number is a regression signal and is reported as it is.</p>
+
+<h2 id="unsafe"><span class="anchor">§4</span>A complete example: the unsafe gate</h2>
+<p>Every <code>unsafe</code> in the kernel is on a ledger (file, category, reason, audit date); the count can only go down; they may exist only in audited files. A closure round on 2026-12-09 shows how the gate works and how it fails.</p>
+<p><b>The question</b> The maintainer asked: there are more than 700 files, why do only about 400 forbid unsafe, when there are only some twenty files with unsafe in them?</p>
+<p><b>What was found</b> The forbidding attribute had been put only on the files that contain unsafe, to block additions; files without unsafe never got it. The result: 35 non-test files and 72 test files neither forbade unsafe nor contained it, and nothing stopped anyone from writing an unsafe block into them. Two further holes: bare assembly in <code>global_asm!</code> is outside the lint's reach, and modules mounted through <code>#[path]</code> do not inherit the attribute.</p>
+<p><b>Method</b> The attribute went onto every other file; the bare assembly and two functions holding raw pointers moved into the audited files; 46 lines had their visibility widened; the gate script gained two checks, coverage and placement.</p>
+<p><b>How it was proved</b> A test function containing <code>unsafe {}</code> was appended to every file and the tree compiled: a file covered by the attribute fails, an uncovered one only warns. Across 9 build combinations, 500 of 555 files reject unsafe; the rest are the 21 audited files, the crate root and 32 test files that contain unsafe by design.</p>
+<p><b>Result</b> unsafe went from 4,427 lines to 4,421 (1.15%), all of it in the 21 audited files.</p>
+
+<h2 id="others"><span class="anchor">§5</span>Other gates</h2>
+<ul>
+  <li><b>Inline-assembly flags gate</b> Inline assembly that writes EFLAGS must not declare <code>preserves_flags</code>. The bug of 12-08 affected every x86_64 build, so a script was added and wired into <code>make verify</code>.</li>
+  <li><b>Mirror-file synchronization check</b>, repository-root hygiene check, hot-path print check.</li>
+  <li><b>Host-side tests</b> 1,154; <b>model checking</b> 164 Kani proofs, 8 loom scenarios, 4 SPIN models.</li>
+</ul>
+
+<h2 id="lessons"><span class="anchor">§6</span>Lesson: a gate fails on its own</h2>
+<p>A commit on 12-01 turned the counters the performance gate reads into a configuration key, off by default, while the gate's make target still boots the default kernel, which no longer prints the data. A gate run on 12-09 read two FAILs and four SKIPs because there was no data. Two improvements follow: a gate must recognize "no data" and report it as an error, not as a FAIL; and the gate target builds the instrumented kernel itself.</p>
+
+    <div class="callout"><a href="spec.html">‹ Where the specification comes from: make the model build against the reference</a> · <a href="index.html">Back to the column</a> · <a href="rules.html">Every bug leaves a rule ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+    
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

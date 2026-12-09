@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>工作方式:多个智能体如何并行 · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="../debugging/index.html">调试</a><a href="index.html">AI 和大型工程</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="workflow.html">中文</a><a href="../en/ai/workflow.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="workflow.html">工作方式</a><a href="spec.html">规格从哪里来</a><a href="gates.html">用门禁代替信任</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">调试</div>
+    <a href="../debugging/index.html">调试指南</a>
+    <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
+    <a href="../debugging/perf.html">性能调试</a>
+    <a href="../debugging/locks.html">锁调试</a>
+    <a href="../debugging/memory.html">内存取证</a>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>工作方式:多个智能体如何并行</h1>
+    <div class="sub">每个任务一个工作树;主线只接受验证过的改动;配额中断按固定流程恢复;资源有纪律。</div>
+<h2 id="problem"><span class="anchor">§1</span>问题</h2>
+<p>一个主会话加若干后台智能体同时改一个 45 万行的仓库,而测试要启动虚拟机,要用几十 GB 的磁盘镜像。最初所有会话直接在主仓库的目录里改,出过几次事故,每一次都换来一条规则。</p>
+
+<h2 id="a1"><span class="anchor">§2</span>A1 每个任务一个工作树</h2>
+<p><b>规则</b> 新任务在自己的 git 工作树里做(目录形如 <code>&lt;worktrees&gt;/&lt;任务名&gt;/</code>),内核也在那里构建。</p>
+<p><b>起因</b> 2026-10-24,主仓库被当作工作区,一次合并执行了 stash 加 drop,一整轮未提交的工作丢失。</p>
+<p><b>做法</b> 主仓库目录只用于评审和合并。工作树最多时有 130 多个;2026-12-07 清理了 67 个闲置的(125 GB),分支全部保留,以后还能找回。</p>
+
+<h2 id="a2"><span class="anchor">§3</span>A2 主线只接受验证过的改动</h2>
+<p><b>规则</b> 进主线之前依次构建、启动、过门禁;推送之后核对远端。</p>
+<p><b>起因</b> 2026-11-03,一次未经构建的树被推上了共享远端;11-04,共享远端被另一个会话推坏,几个小时没人发现。</p>
+<p><b>做法</b> 推送命令链在构建结果之后,不分开手动执行;推送后取回远端,确认它能构建。只有纯新增的冲突可以联合合并,替换型的改动逐条移植。</p>
+
+<h2 id="a3"><span class="anchor">§4</span>A3 分支合并按语义做</h2>
+<p><b>规则</b> 两条分支改到同一个文件时,逐个修改按语义移植,不做机械的冲突解决。</p>
+<p><b>起因</b> 一次分叉很深的合并,机械合并产生了 700 多个编译错误。</p>
+<p><b>做法</b> 先弄清两边的意图,再逐条移植;合并后扫描冲突标记。</p>
+
+<h2 id="a4"><span class="anchor">§5</span>A4 中断按固定流程恢复</h2>
+<p><b>规则</b> 智能体一天会被 API 配额中断几次,这按常态处理,不算故障。</p>
+<p><b>做法</b> 主会话恢复时依次做四件事:(1) 清点每个工作树里的未提交改动和未合并分支;(2) 把已完成的修复合入主线,构建并启动之后再推送;(3) 清理归属智能体已经不在的虚拟机进程,按命令行里的工作树路径对应,只结束确认过的进程号;(4) 重新排任务。</p>
+<p><b>证据</b> 2026-10-28 定下的约定:没有额度时让全量测试在后台跑,额度恢复后先修问题再推进新工作。</p>
+
+<h2 id="a5"><span class="anchor">§6</span>A5 资源纪律</h2>
+<p><b>规则</b> 磁盘镜像放在所有工作树之外;共享镜像只以快照方式启动;每个智能体只结束自己启动的进程;压力测试同时只开一台虚拟机。</p>
+<p><b>起因</b> 2026-10-30 一次磁盘清理删掉了放在工作树里的整批镜像;12-04 压力测试 16 路并发把宿主机拖死。</p>
+<p><b>做法</b> 镜像仓库独立于代码,工作树里只放符号链接;启动参数固定带快照和关闭文件锁;禁止按名字批量结束进程;测试默认 2 核 1 GB 内存;宿主内存紧张时等待重试,不继续加。</p>
+
+<h2 id="a6"><span class="anchor">§7</span>A6 并发度以实际为准</h2>
+<p><b>规则</b> 后台智能体的数量由账号实际的并发能力决定。</p>
+<p><b>起因</b> 2026-11-18,一次启动 4 个后台智能体,立刻撞上并发上限。</p>
+<p><b>做法</b> 各条线在主会话里串行推进。能并行的是命令(多架构构建、多个测试进程),不是会话。</p>
+
+<h2 id="path"><span class="anchor">§8</span>一次改动的完整路径</h2>
+<pre><code>工作树 → 按功能点拆分的提交序列(每个提交可构建) → 构建 → 启动 → 测试套件
+       → 性能门禁 → 合入主线 → 启动冒烟 → 推送 → 核对远端</code></pre>
+<p><b>提交粒度</b> 一个功能点一个提交,每个提交能独立构建。一次涉及二十多个改动点的收口,做法是把改动抽取成编辑脚本,在基线上逐点重放,每一点单独构建并提交,最后得到 23 个提交加 1 个文档提交。这样评审可以逐点看,出问题可以逐点回退。</p>
+
+    <div class="callout"><a href="index.html">‹ AI 和大型工程</a> · <a href="index.html">返回专栏</a> · <a href="spec.html">规格从哪里来:让模型对着参照写 ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+    
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Every bug leaves a rule · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../about.html">About</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="../debugging/index.html">Debugging</a><a href="index.html">AI &amp; Large Projects</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../../ai/rules.html">中文</a><a class="on" href="rules.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Debugging</div>
+    <a href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
+    <a href="../debugging/perf.html">Performance debugging</a>
+    <a href="../debugging/locks.html">Lock debugging</a>
+    <a href="../debugging/memory.html">Memory forensics</a>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>Every bug leaves a rule</h1>
+    <div class="sub">The coding standard grows out of bugs; the ledger records the evidence of every round; some practices are banned outright.</div>
+<h2 id="r1"><span class="anchor">§1</span>R1 When a bug class closes, its rule enters the coding standard</h2>
+<p><b>Rule</b> When a class of bug is fixed, the rule that keeps it from returning is written into <code>docs/development/coding-standards.md</code> and committed in the same change as the fix.</p>
+<p><b>Method</b> The standard has 14 chapters; every rule names its origin (the bug it grew from) and has a review checklist. Review goes by the checklist, not by memory.</p>
+
+<h2 id="r2"><span class="anchor">§2</span>R2 Every merged round leaves evidence</h2>
+<p><b>Rule</b> <code>docs/architecture/safety-and-performance.md</code> is a ledger that grows with the project: every merged round appends either a safety property or a performance number, with evidence.</p>
+<p><b>Evidence</b> The defect taxonomy in the ledger: every memory-corruption bug has lived in audited unsafe code, none in safe code. What is not achieved is listed separately, in the gaps section.</p>
+
+<h2 id="r3"><span class="anchor">§3</span>R3 Bug-dense areas carry numbered comments</h2>
+<p>Three places have historically had the most bugs: read-write coherence in ext4, completion ordering in virtio, and object lifetimes on the wake path. The code there carries numbered comments; read them before changing it.</p>
+
+<h2 id="bans"><span class="anchor">§4</span>The ban list</h2>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>Banned</th><th>Origin</th><th>Instead</th></tr></thead>
+  <tbody>
+    <tr><td>Self-healing of lock and ownership state</td><td>The black screen of 11-08: a "repair" on the wake path rewrote a context that was being restored and caused an illegal-instruction panic and a stuck lock. Removed completely on 12-03, in more than 20 commits</td><td>Fix the source only; a task that is not on its queue is a panic</td></tr>
+    <tr><td>Printing on hot paths</td><td>printk deadlocked on the run-queue lock</td><td>Assert invariants; printk is made unable to sleep</td></tr>
+    <tr><td>Debug facilities on by default in release builds</td><td>The maintainer's requirement (11-19)</td><td>All off by default; the only exception is a facility measured at zero cost, with gate numbers</td></tr>
+    <tr><td>Unit tests scattered through the source</td><td>A test block that becomes dead under conditional compilation is false coverage</td><td>All of them under <code>kernel/src/tests</code></td></tr>
+    <tr><td>Periodic audits in soft interrupts</td><td>Judged a wrong design on 12-03 and deleted as a set</td><td>Invariants are checked where the state is used</td></tr>
+    <tr><td>Several functional points in one commit</td><td>Review cannot go point by point, and a problem cannot be reverted point by point</td><td>One buildable commit per functional point</td></tr>
+    <tr><td>Invented terms</td><td>Raised on 11-19, tightened in two rounds on 11-22</td><td>Standard technical language</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="cases"><span class="anchor">§5</span>Three cases</h2>
+<p><b>Statements after a return (12-06)</b> A <code>set_len</code> in one function sat after an unconditional return, so writev on a unix datagram socket always returned 0 and the whole OpenHarmony system had no logs. The compiler reports nothing for unreachable statements. Countermeasures: a scan script for this class, and line-by-line checking of brackets when an unsafe block is adjusted.</p>
+<p><b>A non-zeroing allocator</b> Adding a field to the Task structure requires writing both construction paths (the struct literal and the write by offset); otherwise the field reads whatever the allocator left behind. One reading was <code>voluntary_ctxt_switches = 1.15e19</code>.</p>
+<p><b>Wrong annotations on inline assembly (12-05, 12-08)</b> Inline assembly reading a counter was declared pure, and the compiler turned a budget loop into an infinite one; inline assembly writing EFLAGS declared <code>preserves_flags</code> and corrupted the preemption count. Two rules: new counter assembly is never declared pure, and a gate script checks <code>preserves_flags</code>.</p>
+
+    <div class="callout"><a href="gates.html">‹ Gates instead of trust</a> · <a href="index.html">Back to the column</a> · <a href="debugging.html">Debugging method: evidence chain, controlled experiment, falsifiable conclusion ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+    
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Rux — A Linux ABI-compatible OS kernel written from scratch in Rust</title>
 <meta name="description" content="Rux is a Linux ABI-compatible operating system kernel written entirely in Rust: unmodified Ubuntu 22.04 boots to a GNOME Shell desktop, 24.04 reaches the graphical targets with serial login, and unmodified OpenHarmony boots all 135+ services. ~442k lines of Rust, 349 syscalls, three architectures.">
-<link rel="stylesheet" href="../css/style.css?v=21">
+<link rel="stylesheet" href="../css/style.css?v=22">
 </head>
 <body>
 
@@ -14,16 +14,16 @@
     <a class="nav-logo" href="index.html"><span class="crab">🦀</span>Rux</a>
     <div class="nav-links">
       <a href="index.html">Home</a>
-      <a href="../about.html">Introduction</a>
+      <a href="about.html">About</a>
       <a href="architecture/design.html">Architecture</a>
       <a href="performance/index.html">Performance</a>
       <a href="security/index.html">Security</a>
       <a href="testing/index.html">Testing</a>
-      <a href="debugging/index.html">Debugging</a>
+      <a href="debugging/index.html">Debugging</a><a href="ai/index.html">AI &amp; Large Projects</a>
       <a href="guides/getting-started.html">Getting started</a>
       <a href="progress/roadmap.html">Progress</a>
       <a href="guestbook.html">Feedback</a>
-      <span class="lang-sw"><a class="on" href="../index.html">中文</a><a href="index.html">EN</a></span>
+      <span class="lang-sw"><a href="../index.html">中文</a><a class="on" href="index.html">EN</a></span>
       <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
     </div>
   </div>
@@ -305,6 +305,21 @@ make ubuntu-run <span class="c"># full Ubuntu 24.04 desktop (serial login: root 
   </div>
 </section>
 
+<!-- ================= AI 和大型工程 ================= -->
+<section class="section" id="ai-engineering">
+  <div class="container">
+    <div class="sec-head">
+      <span class="kicker">AI · Large Projects</span>
+        <h2>AI and Large Projects</h2>
+        <p>The working method behind a 450,000-line kernel written with AI: which practices worked, which ones ended in incidents, and how the pipeline is kept under control. Every entry is recorded as rule, origin, method and evidence. The goal is a skill other people can use.</p>
+    </div>
+    <div class="card-grid grid-4">
+      <div class="card"><h3><span class="ico">§</span><a href="ai/workflow.html">How the work is organized</a></h3><p>how code, branches, virtual machines and images stop colliding when several agents work at once</p></div><div class="card"><h3><span class="ico">①</span><a href="ai/spec.html">Where the specification comes from</a></h3><p>how to get a compatible implementation out of a model instead of an impression of one</p></div><div class="card"><h3><span class="ico">②</span><a href="ai/gates.html">Gates instead of trust</a></h3><p>which checks go to machines, and how the numbers stay honest</p></div><div class="card"><h3><span class="ico">③</span><a href="ai/rules.html">Every bug leaves a rule</a></h3><p>how a fixed mistake is kept from coming back</p></div><div class="card"><h3><span class="ico">④</span><a href="ai/debugging.html">Debugging method</a></h3><p>how to get from a symptom to a root cause without blaming the wrong code</p></div><div class="card"><h3><span class="ico">⑤</span><a href="ai/incidents.html">Incident record</a></h3><p>what went wrong, and which rule each incident produced</p></div><div class="card"><h3><span class="ico">⑥</span><a href="ai/writing.html">Documents and expression</a></h3><p>how numbers, language and reports stay accurate</p></div>
+    </div>
+    <p><a href="ai/index.html">Overview of the column →</a></p>
+  </div>
+</section>
+
 <section class="section" id="docs">
   <div class="container">
     <div class="sec-head">
@@ -337,6 +352,7 @@ make ubuntu-run <span class="c"># full Ubuntu 24.04 desktop (serial login: root 
         <a href="guides/getting-started.html">Getting started: environment → build → run</a>
         <a href="guides/development.html">Contributing: workflow / gates / debugging</a>
         <a href="guides/configuration.html">Kernel configuration (Kernel.toml)</a>
+        <a href="ai/index.html">AI and Large Projects: working method, incidents, gates</a>
       </div>
       <div class="card">
         <h3><span class="ico">📈</span>Progress</h3>

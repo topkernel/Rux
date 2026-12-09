@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Debugging method: evidence chain, controlled experiment, falsifiable conclusion · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../about.html">About</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="../debugging/index.html">Debugging</a><a href="index.html">AI &amp; Large Projects</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../../ai/debugging.html">中文</a><a class="on" href="debugging.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Debugging</div>
+    <a href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
+    <a href="../debugging/perf.html">Performance debugging</a>
+    <a href="../debugging/locks.html">Lock debugging</a>
+    <a href="../debugging/memory.html">Memory forensics</a>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>Debugging method: evidence chain, controlled experiment, falsifiable conclusion</h1>
+    <div class="sub">Reports carry the reasoning chain; suspect the instrument first; compare on one machine; jitter is not a regression; evidence comes from the standard facilities.</div>
+<h2 id="d1"><span class="anchor">§1</span>D1 Reports carry the reasoning chain</h2>
+<p><b>Rule</b> A progress report is written in this order: symptom, evidence, what was ruled out, conclusion. Whatever is unverified is marked. Concrete numbers are included.</p>
+<p><b>Origin</b> The maintainer's requirement of 2026-12-07. A report that gives only conclusions cannot be reviewed: the reviewer cannot tell what was measured from what was guessed.</p>
+
+<h2 id="d2"><span class="anchor">§2</span>D2 Suspect the instrument first</h2>
+<p>Each of the following once sent a hunt in the wrong direction. They share one property: the symptom produced by the tool looks exactly like a real kernel fault.</p>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>Instrument trap</th><th>Symptom</th><th>Countermeasure</th></tr></thead>
+  <tbody>
+    <tr><td>A serial relay script buffers input</td><td>commands are forwarded only at the end; it looks like lost data and lost prompts</td><td>the real cadence measured at 0.2 ms with no loss; replace the tool</td></tr>
+    <tr><td>cargo's profile environment variables miss the fingerprint</td><td>a 19-second "rebuild" reuses old object files, a mixed kernel results, the suite hangs or panics at random</td><td>three checks: seconds in the log, suite strings in the binary, banner time stamp</td></tr>
+    <tr><td>Denominator taken from a built work tree</td><td>generated files enter the denominator; 1.16% is computed as 1.15%</td><td>take the denominator from the git objects</td></tr>
+    <tr><td>Matching processes by command line</td><td>the pattern matches itself and ends it</td><td>use a process-id file; look at the content before ending anything</td></tr>
+    <tr><td>The temporary directory is a memory file system</td><td>every tool is lost at host reboot</td><td>tools go under the work tree's run/ directory</td></tr>
+    <tr><td>The virtual-machine monitor writes ports 4 bytes wide by default</td><td>writing 0x70 also writes 0x73</td><td>write bytewise</td></tr>
+    <tr><td>Meaning of a counter</td><td><code>fires=0</code> means nothing was late (healthy), not that nothing ran</td><td>for every counter, establish first what zero means</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="d3"><span class="anchor">§3</span>D3 Controlled experiments</h2>
+<p>One machine, one configuration, one variable at a time. Example (12-02): one boot each of the kernel before and after a fix; the wake census count went from 3 to 228, which showed that the difference came from how far the boot had progressed, not from wake health.</p>
+
+<h2 id="d4"><span class="anchor">§4</span>D4 A conclusion must be falsifiable</h2>
+<p>On 11-15 lmbench stalled in a 2-CPU configuration. The first judgement was a clock problem, and five fixes were made; then the real cause turned out to be the benchmark's own calibration, which is sensitive to tick jitter and multiplied the iteration count by ten. All five fixes were withdrawn.</p>
+<p><b>Method</b> Before fixing, write down what would be observed if the cause were something else. Then test for it.</p>
+
+<h2 id="d5"><span class="anchor">§5</span>D5 Jitter is not a regression</h2>
+<ul>
+  <li>Known jittery cases (accept02, getrusage04, kill02 and others) are rerun twice in isolation before a verdict.</li>
+  <li>Timeouts and hangs get the highest priority (11-03).</li>
+  <li>Data corruption overrides everything (11-11).</li>
+</ul>
+
+<h2 id="d6"><span class="anchor">§6</span>D6 Evidence comes from the standard facilities</h2>
+<p>tracefs, kprobes, proc nodes, the NMI backtrace, sysrq. Self-invented probes were stopped three times, not because they failed to work but because each session built its own set, and nobody else could reproduce the result.</p>
+<p><b>Bisection meets a race</b> A boot race on 12-08: a write became visible before its index, which was misjudged as a timeout and showed up as three different EIO symptoms. A bisection must skip the first 125 occurrences of the race; single-boot scripts retry on early failure.</p>
+
+<h2 id="d7"><span class="anchor">§7</span>A complete diagnosis (12-09)</h2>
+<p><b>Symptom</b> gnome-shell crashed in the login screen.</p>
+<p><b>Evidence</b> The crash was in libffi's check that two mappings alias; on Ubuntu, libffi always takes the memfd path because selinuxfs is mounted.</p>
+<p><b>Root cause</b> A shared memfd mapping was in fact a private copy, so the two mappings were not the same memory.</p>
+<p><b>Fix</b> An unlinked internal tmpfs file, with the sealing check of the reference. After the merge the login screen can register a session.</p>
+
+    <div class="callout"><a href="rules.html">‹ Every bug leaves a rule</a> · <a href="index.html">Back to the column</a> · <a href="incidents.html">Incident record ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+    
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

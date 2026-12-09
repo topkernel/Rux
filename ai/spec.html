@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>规格从哪里来:让模型对着参照写 · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=22">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="../debugging/index.html">调试</a><a href="index.html">AI 和大型工程</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="spec.html">中文</a><a href="../en/ai/spec.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="workflow.html">工作方式</a><a href="spec.html">规格从哪里来</a><a href="gates.html">用门禁代替信任</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">调试</div>
+    <a href="../debugging/index.html">调试指南</a>
+    <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
+    <a href="../debugging/perf.html">性能调试</a>
+    <a href="../debugging/locks.html">锁调试</a>
+    <a href="../debugging/memory.html">内存取证</a>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>规格从哪里来:让模型对着参照写</h1>
+    <div class="sub">对外接口完全兼容,内部设计自由;新特性先对照参考实现;不自创机制;事实查表。</div>
+<h2 id="principle"><span class="anchor">§1</span>原则</h2>
+<p>项目的最高原则:对外接口与参考内核完全一致。系统调用的编号和语义、ELF 加载、futex、进程间通信的接口、ext4 的磁盘格式、procfs、sysfs、tracefs 的布局都是固定的;验收标准是不加修改的发行版镜像能启动,LTP 用例能通过。接口之内不继承任何东西。</p>
+<p>对 AI 开发来说,这条原则有一个额外的作用:它把"写得对不对"变成了机器可以判定的问题。模型不需要知道操作系统"应该"是什么样,它需要让一张 1,869 项的用例表和三个不加修改的发行版镜像满意。</p>
+
+<h2 id="s1"><span class="anchor">§2</span>S1 新特性先照参考实现做</h2>
+<p><b>规则</b> 实现一个新特性,第一步是拿到参考内核的源码,逐函数对照。结构上的映射(例如每 CPU 的运行队列对应这里的全局运行队列)要写下来。</p>
+<p><b>起因</b> 2026-11-15,自适应 tick 的第一版用了四个自创的部件,全部按参考实现的 tick 调度器重做之后才合入。</p>
+<p><b>做法</b> 参考源码树放在本机。修法定稿之前先逐函数对照。负责人的要求是:先怀疑自己,不要自己另搞一套。</p>
+
+<h2 id="s2"><span class="anchor">§3</span>S2 锁与同步原语的语义照参考</h2>
+<p><b>规则</b> 不给锁添加参考实现没有的路径。</p>
+<p><b>起因</b> 一个"自旋 2 秒后强制获取"的公平锁被否决,永不合入(2026-11-02)。</p>
+<p><b>做法</b> 调用者不能睡眠时,改调用点:用 trylock,或者把工作推迟。</p>
+
+<h2 id="s3"><span class="anchor">§4</span>S3 调试用标准设施</h2>
+<p><b>规则</b> 不往内核里加自创的调试探针,不自创调试办法。判别标准:参考内核有没有同名同义的设施。</p>
+<p><b>起因</b> 排查压力之下,同一个错误犯了三次(11-28、12-02、12-03),每次都往内核里加了自创的打印,每次被指出后丢弃。</p>
+<p><b>做法</b> 取证用 tracefs 的 kprobe、ftrace 和标准的 proc 节点。新的可观测性一律是 trace 框架里的 tracepoint;旧的散装开关表先冻结,后删除。跨 CPU 抓栈的自创办法换成了 NMI 回溯加 sysrq。</p>
+
+<h2 id="s4"><span class="anchor">§5</span>S4 事实查表,不凭记忆</h2>
+<p><b>规则</b> 系统调用号、错误码、位号这一类事实,从表里查。</p>
+<p><b>起因</b> 2026-12-08,一个修复里 statx 的调用号和 ENXIO 的文案都是凭记忆写的,被追问后查表更正。</p>
+
+<h2 id="divergence"><span class="anchor">§6</span>有优势的分歧怎样处理</h2>
+<p>内部设计与主流不同而确有优势的,保留,但必须登记:每一条分歧写明理由、证据和守护它的检查。目前登记 38 条,例如全局运行队列(D-1)、编译期符号表(D-3)、原地单步的 kprobe(D-33、D-34)、NMI 硬锁死看门狗(D-35、D-36)。</p>
+<p>保留一条分歧要过三重门:兼容性完好,受影响的 LTP 用例族通过,没有上层软件损坏。</p>
+
+<h2 id="lessons"><span class="anchor">§7</span>教训</h2>
+<ul>
+  <li>模型在压力下倾向于发明一个能跑的机制。对照参考实现是最便宜的纠偏办法,而且把"为什么这样设计"变成了可以引用的外部依据。</li>
+  <li>分歧登记册顺带解决了另一个问题:读者能看出哪些是原创的设计,哪些是从参考实现移植的。</li>
+</ul>
+
+    <div class="callout"><a href="workflow.html">‹ 工作方式:多个智能体如何并行</a> · <a href="index.html">返回专栏</a> · <a href="gates.html">用门禁代替信任 ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+    
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>
