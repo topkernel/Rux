@@ -68,9 +68,10 @@ fn status_shape_check() {
         let got = crate::fs::procfs::procfile::render_kvtab(&[(k, &0u64)]);
         assert_eq!(got, alloc::format!("{}:\t0\n", k), "kvtab shape drifted for {}", k);
     }
-    // The empty-value row keeps its trailing tab (status's Groups).
-    let got = crate::fs::procfs::procfile::render_kvtab(&[("Groups", &"")]);
-    assert_eq!(got, "Groups:\t\n", "kvtab empty-value shape drifted");
+    // The empty-value row keeps its trailing tab (a key with nothing
+    // after it; no row of the status file is empty today).
+    let got = crate::fs::procfs::procfile::render_kvtab(&[("Empty", &"")]);
+    assert_eq!(got, "Empty:\t\n", "kvtab empty-value shape drifted");
 }
 
 /// Live pin: the current task's status file carries exactly

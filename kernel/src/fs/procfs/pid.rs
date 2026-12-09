@@ -413,8 +413,25 @@ pub fn generate_status(pid: u64) -> Vec<u8> {
         task.nvcsw.load(Relaxed),
         task.nivcsw.load(Relaxed),
     );
+    // The umask of the task's file system table, the pid of its tracer
+    // and its seccomp mode (task_state and task_seccomp in
+    // fs/proc/array.c).
+    let umask = alloc::format!("{:04o}", task.get_umask());
+    let tracer_pid = task.tracer_pid();
+    let seccomp_mode = task.seccomp_mode();
+    // The supplementary groups of the credentials, one space between
+    // two, and the one space the reference prints after the last of
+    // them, or alone when there is none.
+    let mut groups = alloc::string::String::new();
+    for (i, &gid) in cred.groups.iter().enumerate() {
+        if i != 0 {
+            groups.push(' ');
+        }
+        groups.push_str(&alloc::format!("{}", gid));
+    }
+    groups.push(' ');
 
-    // The row list IS the file (D-4 kvtab form): keys in Linux's
+    // The row list IS the file (D-4 kvtab form): keys in the reference's
     // fs/proc/array.c order, one Display value per row — multi-part
     // rows (Uid/Gid quadruples, `kB` suffixes, hex masks) arrive as one
     // preformatted value, so the `Key:\t<value>\n` discipline lives in
@@ -422,17 +439,17 @@ pub fn generate_status(pid: u64) -> Vec<u8> {
     // must name these keys in exactly this order.
     let rows: &[(&'static str, &dyn core::fmt::Display)] = &[
         ("Name", &name_str),
-        ("Umask", &"0022"),
+        ("Umask", &umask),
         ("State", &alloc::format!("{} ({})", state_char, state_str)),
         ("Tgid", &tgid),
         ("Ngid", &0),
         ("Pid", &pid),
         ("PPid", &ppid),
-        ("TracerPid", &0),
+        ("TracerPid", &tracer_pid),
         ("Uid", &alloc::format!("{}\t{}\t{}\t{}", cred.uid, cred.euid, cred.suid, cred.fsuid)),
         ("Gid", &alloc::format!("{}\t{}\t{}\t{}", cred.gid, cred.egid, cred.sgid, cred.fsgid)),
         ("FDSize", &64),
-        ("Groups", &""),
+        ("Groups", &groups),
         // No swap on Rux: VmSwap reports 0 like non-swapping Linux
         // boxes. LTP getrusage03 scans this line after each
         // mlockall+touch round.
@@ -456,7 +473,7 @@ pub fn generate_status(pid: u64) -> Vec<u8> {
         ("CapPrm", &alloc::format!("{:016x}", cap_prm)),
         ("CapEff", &alloc::format!("{:016x}", cap_eff)),
         ("CapBnd", &alloc::format!("{:016x}", cap_bnd)),
-        ("Seccomp", &0),
+        ("Seccomp", &seccomp_mode),
         ("voluntary_ctxt_switches", &nvcsw),
         ("nonvoluntary_ctxt_switches", &nivcsw),
     ];

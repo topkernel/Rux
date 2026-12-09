@@ -360,6 +360,8 @@ pub mod ext4_owner_ids;
 #[cfg(feature = "unit-test")]
 pub mod capability_exec;
 #[cfg(feature = "unit-test")]
+pub mod proc_status;
+#[cfg(feature = "unit-test")]
 pub mod sysfs_links;
 #[cfg(feature = "unit-test")]
 pub mod evdev_props;
@@ -803,6 +805,10 @@ pub fn run_all_tests() {
     // The capability sets an exec gives the new program
     // (tests/capability_exec.rs).
     capability_exec::test_capability_exec();
+
+    // The values /proc/[pid]/status reports for a task
+    // (tests/proc_status.rs).
+    proc_status::test_proc_status();
 
     test_group_start("sysfs_links");
     sysfs_links::test_sysfs_links_resolve_from_their_directory();
