@@ -1098,8 +1098,34 @@ Rules:
     reports the values of the task`; the key order pin holds the rows of
     the reference). FDSize, SigQ, VmData, VmStk, VmExe, VmLib are still
     fixed values.
+25. An attribute of the interface is acted on, not only stored. The
+    two access lists of POSIX live in `system.posix_acl_access` and
+    `system.posix_acl_default`, and the kernel does with them what
+    fs/posix_acl.c does: the owner of the inode or CAP_FOWNER writes
+    them and nobody else (EPERM); a default list goes on a directory
+    alone; the flags of setxattr play no part in them; a list is
+    checked (`posix_acl_valid`); the bits of the mode follow it
+    (`posix_acl_equiv_mode`); a task that is not the owner is judged by
+    it before the bits of the group (`acl_permission_check`); chmod
+    keeps it in step (`posix_acl_chmod`); an inode made in the
+    directory takes the default list (`posix_acl_create`). Here the
+    lists were stored and never read, and only the root user and
+    CAP_FOWNER could write them. The database of an OH service is
+    handed to the other services with them, so 261 SetAcl calls failed
+    in one boot and the services the database belonged to were refused
+    (2026-12-09, fs/posix_acl.rs, fs/xattr.rs, fs/permission.rs). The
+    same rule found the attributes of ext4 unread: an inode of the disk
+    has them in the inode and in its attribute block, and getxattr
+    answered from an empty map. Suite tests `fs: the access control
+    lists of POSIX` and `fs: the access control lists of POSIX in the
+    VFS`.
 
 Review for:
+- [ ] Reference implementation consulted (diff cites the function)?
+- [ ] A name of an attribute that the reference acts on (a list of
+      POSIX, a security label, a capability of a file): is it acted on
+      here, is the rule for who may write it the reference's, and does a
+      test set it and read the effect back?
 - [ ] Reference implementation consulted (diff cites the function)?
 - [ ] Any row of a /proc file added or changed: is its value read from
       the task, and does a test change the task and read the row back?

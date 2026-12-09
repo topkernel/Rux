@@ -163,6 +163,7 @@ block-scoped to the two counter updates.
 | INV-LOCK-8 | SleepMutex (sleeping mutex): never taken with a spinlock held or from IRQ context; nests only VFS_MUTATION_LOCK -> EXT4_BIG_LOCK; spin-family locks never sleep | kernel/src/sync/mutex.rs; see "Sleeping mutexes" above |
 | INV-LOCK-9 | ext4 entry mutations (create, mkdir, mknod, symlink, link, unlink, rmdir, rename) are entered with EXT4_BIG_LOCK held by the caller; the entry mutex is taken under the big lock and every later take of the big lock inside the entry body is a re-entry | debug assertion at each entry (fs/ext4/namei.rs); suite test `kernel create under the big lock`; see "ext4 entry mutex" below |
 | INV-LOCK-10 | The inode cache lock (ICACHE, fs/inode.rs) nests before the page cache's per-inode lock, and only as the read-only dirty probe of the eviction rule (`icache_entry_has_dirty_pages`); the page cache never takes ICACHE | kernel/src/fs/inode.rs; see "Inode cache" below |
+| INV-LOCK-11 | The lock of the attributes map of an inode (`Inode.xattrs`) nests before the lock of its parsed access list (`Inode.acl_access`); the reader that has to parse the list from the map releases the lock of the list first, so the map is never taken under the list | kernel/src/fs/xattr.rs; see "Attributes of an inode" below |
 
 ## Typed lock keys (the hierarchy as types, 2026-10)
 
@@ -392,5 +393,28 @@ cached pages and reads the file back from the disk; `held inode keeps
 its identity under pressure` (kernel/src/tests/icache.rs) checks that a
 held inode is still the same object after the same pressure.
 
-**Document Version**: v1.3
-**Last Updated**: 2026-12-08
+### Attributes of an inode (2026-12-09, INV-LOCK-11)
+
+An inode keeps its extended attributes in a map (`Inode.xattrs`, a
+spinlock over an optional `BTreeMap`, taken when one is read or
+written) and its parsed access list of POSIX beside it
+(`Inode.acl_access`, a spinlock over an optional `Arc<[Entry]>`). A
+permission check reads the `Inode.has_acl` flag first, with no lock;
+for an inode without a list, which is every inode a task has not given
+one, that is the whole cost. An inode with a list takes the lock of the
+list and clones the `Arc`.
+
+The one nesting is the writer's: `put` and `load` in fs/xattr.rs hold
+the lock of the map and then take the lock of the list, so that the
+list and the attribute it is parsed from change together. The reader
+that finds the list not parsed yet
+(`access_list`) takes the lock of the list, finds it empty, releases
+it, and reads the map: the lock of the list is never held while the
+lock of the map is taken. The order is `xattrs` -> `acl_access`, never
+the reverse.
+
+Both are leaf locks. Nothing is taken under them but the allocation of
+a map entry, and nothing sleeps under them.
+
+**Document Version**: v1.4
+**Last Updated**: 2026-12-09

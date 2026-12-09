@@ -5523,3 +5523,68 @@ order pin of tests/procfs.rs holds the rows of the reference.
 4. Not run: the performance tiers and the riscv64 and aarch64 boot
    checks. Gate on tree 4bea95a74: x86_64, riscv64 and aarch64 builds
    rc=0, x86_64 suite 2850/2850 (86 lines skipped).
+
+## Access list round (2026-12-09): the access lists of POSIX were
+## stored and never read (irqstack lane)
+
+**Defect.** fs/xattr.rs, fs/permission.rs, fs/ext4. The two access
+lists of POSIX live in the attributes `system.posix_acl_access` and
+`system.posix_acl_default`. Here only the root user and CAP_FOWNER
+could write them, nothing read them, ext4 read no attribute of the
+disk at all, and every access was judged by the bits of the mode. The
+database of an OH service is handed to the other services with the
+lists (`SqliteUtils::SetDbDirGid` of the image), so the owner could
+not hand it out, and the services it was handed to were refused.
+
+**Why it lasted.** No test set a list and read its effect back, and no
+probe looked at what a task that is not the owner is granted. The
+attribute calls were tested for their error codes alone.
+
+**Evidence.** The image, x86_64, KVM, the same script and the same
+window on two kernels: before is main without the three commits below,
+after is e5bec67b4.
+1. The lines `SetAcl: Failed to write into file's xattr` in hilog by
+   65 s of uptime: 261 before, 7 after. The 7 are settingsdata setting
+   a list on a directory it does not own, which the reference refuses
+   too.
+2. The system calls that returned EACCES in the 12 s window from 52 s
+   of uptime (tracefs, `raw_syscalls/sys_exit` with the filter `ret ==
+   -13`): 101 before, 17 after.
+3. The lines `SqliteConnection: InnerOpen:db not exist errno is 13` in
+   hilog: 440 before, 147 after.
+4. The guest probe `acltest` on /data (ext4), 29 checks, all pass:
+   the owner sets both lists; a task outside is refused and a task of
+   the group the list names is granted; a directory made in it keeps
+   the mode asked for (0770, the umask apart) and takes both lists; a
+   file made in it is narrowed to the default list (0666 asked for,
+   0660 made) and takes the access list; after chmod 0700 the group
+   the list names is refused; a task that is not the owner gets EPERM;
+   a list that is the mode is not kept and its bits become the mode.
+
+**Fix.** 41f48b8d3 reads the attributes of an ext4 inode from the disk,
+in the inode and in the attribute block. e55562fc2 is the list
+(fs/posix_acl.rs): the rules of the reference for writing it, the
+judgement of a task that is not the owner by the list before the bits
+of the group, and chmod keeping the list in step. e5bec67b4 gives an
+inode made in a directory the default list of the directory. Suite:
+2940 tests, 74 of them new (`fs: the access control lists of POSIX`
+and `fs: the access control lists of POSIX in the VFS`). An inode
+without a list pays one atomic read on a permission check
+(`Inode.has_acl`).
+
+**Leftovers.**
+1. A list a task sets is in the memory of the inode. ext4 does not
+   write it to the disk yet, and the inode cache holds 1024 inodes: on
+   the image a directory is evicted and read back without its list
+   during the boot. Most of the 147 lines left come from there. The
+   write side is the next change of the lane.
+2. The ids in a list are not mapped through a user namespace.
+3. Seen before and after the change, not from it: on the tmpfs of /dev
+   a directory made by uid 3057 comes out owned by 0 with the time
+   stamp 0, while the same step on ext4 gives 3057.
+4. Not run: the performance tiers. The permission check was split in
+   three (capabilities, list, bits of the mode) and the callers that
+   passed the bits alone pass the inode now; the `pbench` rows of the
+   fs group have to be read against the baseline. Gate on tree
+   e5bec67b4: x86_64, riscv64 and aarch64 builds rc=0, x86_64 suite
+   2940/2940.
