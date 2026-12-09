@@ -17,23 +17,27 @@
 //! - close(last master) → slave reads EOF, slave writers get EPIPE/SIGPIPE,
 //!   slave fg pgrp gets SIGHUP
 //! - close(last slave) → master read/poll get EIO/POLLHUP
-//! - pair (and its /dev/pts/N node) is destroyed when both sides are closed
+//! - the pair (and its /dev/pts/N node) is destroyed when both sides are closed
 //!
 //! Syscall surface (musl):
 //! - posix_openpt(flags) = open("/dev/ptmx", flags) — no dedicated syscall
-//! - grantpt/unlockpt = no-ops in the kernel (TIOCSPTLCK returns 0)
 //! - ptsname_r uses ioctl(TIOCGPTN) on the master + open("/dev/pts/N")
+//! - TIOCPKT: the master reads a status byte ahead of the data (the
+//!   slave's output stopped or started, its queues flushed, its termios
+//!   changed); a master in packet mode is what a terminal emulator runs
+//!   on (VTE sets it right after posix_openpt)
 
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use crate::fs::dev_t::DevNo;
 use crate::fs::file::{File, FileOps, FileFlags};
 use crate::fs::tty::{termios_to_kernel_bytes, termios_from_kernel_bytes, TERMIOS_KERNEL_SIZE, 
     termios_from_termio_bytes, termios_from_user_bytes, termios_to_termio_bytes,
     termios_to_user_bytes, TtyDevice, TERMIOS_USER_SIZE, TERMIO_USER_SIZE,
+    Termios, IXON, VSTART, VSTOP,
 };
 use crate::process::wait::WaitQueueHead;
 use crate::signal::Signal;
@@ -67,11 +71,40 @@ const TIOCSWINSZ: u32 = 0x5414;
 const FIONREAD: u32 = 0x541B;
 /// TIOCGPTN — _IOR('T', 0x30, unsigned int): pty index (ptsname_r)
 const TIOCGPTN: u32 = 0x8004_5430;
-/// TIOCSPTLCK — _IOW('T', 0x31, int): unlock (no-op, always unlocked)
+/// TIOCSPTLCK — _IOW('T', 0x31, int): lock the slave while the argument
+/// is not zero, unlock it otherwise (unlockpt passes zero).
 const TIOCSPTLCK: u32 = 0x4004_5431;
 /// TIOCGPTPEER — _IO('T', 0x41, int flags): open the SLAVE side of this
 /// master's pair; the ioctl return value IS the new slave fd.
 const TIOCGPTPEER: u32 = 0x5441;
+/// TIOCPKT — _IO('T', 0x20): the master reads a status byte ahead of the
+/// data. TIOCGPKT — _IOR('T', 0x38, int): whether it does.
+const TIOCPKT: u32 = 0x5420;
+const TIOCGPKT: u32 = 0x8004_5438;
+/// TIOCGPTLCK — _IOR('T', 0x39, int): whether the slave is locked.
+const TIOCGPTLCK: u32 = 0x8004_5439;
+/// TIOCSIG — the signal number is the argument: SIGINT, SIGQUIT or
+/// SIGTSTP to the foreground process group of the slave (pty_signal).
+const TIOCSIG: u32 = 0x4004_5436;
+/// TCXONC: stop the output, start it, or send the stop or start
+/// character to the other side.
+const TCXONC: u32 = 0x540A;
+/// TCFLSH: TCIFLUSH 0, TCOFLUSH 1, TCIOFLUSH 2.
+const TCFLSH: u32 = 0x540B;
+/// IXANY: any character restarts an output that a stop character stopped.
+const IXANY: u32 = 0o4000;
+/// EXTPROC: the line discipline passes characters through (c_lflag).
+const EXTPROC: u32 = 0x0001_0000;
+
+// The status byte of packet mode (TIOCPKT_*).
+pub(crate) const TIOCPKT_DATA: u8 = 0;
+pub(crate) const TIOCPKT_FLUSHREAD: u8 = 1;
+pub(crate) const TIOCPKT_FLUSHWRITE: u8 = 2;
+pub(crate) const TIOCPKT_STOP: u8 = 4;
+pub(crate) const TIOCPKT_START: u8 = 8;
+pub(crate) const TIOCPKT_NOSTOP: u8 = 16;
+pub(crate) const TIOCPKT_DOSTOP: u8 = 32;
+pub(crate) const TIOCPKT_IOCTL: u8 = 64;
 
 // ============================================================================
 // Master read buffer (slave output + echo, waiting for master read)
@@ -133,6 +166,12 @@ impl MasterRx {
         self.head += n;
         n
     }
+
+    /// Drop what waits for the master's reads (TCIFLUSH on the master).
+    fn clear(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+    }
 }
 
 // ============================================================================
@@ -161,6 +200,20 @@ pub struct PtyPair {
     /// ptmx_open); the slave open fails EIO until TIOCSPTLCK 0
     /// (unlockpt) clears it.
     locked: AtomicBool,
+    /// TIOCPKT: the master reads a status byte ahead of the data.
+    pub(crate) packet: AtomicBool,
+    /// Status bits (TIOCPKT_*) waiting for the master's next read: the
+    /// reference's ctrl.pktstatus of the slave.
+    pub(crate) pktstatus: AtomicU8,
+    /// The slave's output is stopped: its writes answer 0 (the
+    /// reference's flow.stopped of the slave, pty_write).
+    slave_stopped: AtomicBool,
+    /// ... and stopped through TCXONC, which IXANY does not undo
+    /// (flow.tco_stopped).
+    slave_tco_stopped: AtomicBool,
+    /// The master's output is stopped (TCXONC on the master): its writes
+    /// answer 0.
+    pub(crate) master_stopped: AtomicBool,
 }
 
 impl PtyPair {
@@ -176,10 +229,126 @@ impl PtyPair {
             master_closed: AtomicBool::new(false),
             slave_closed: AtomicBool::new(false),
             locked: AtomicBool::new(true),
+            packet: AtomicBool::new(false),
+            pktstatus: AtomicU8::new(0),
+            slave_stopped: AtomicBool::new(false),
+            slave_tco_stopped: AtomicBool::new(false),
+            master_stopped: AtomicBool::new(false),
         }
     }
 
-    fn master_rx_len(&self) -> usize {
+    /// TIOCSPTLCK: lock or unlock the slave (pty_set_lock).
+    pub(crate) fn set_lock(&self, locked: bool) {
+        self.locked.store(locked, Ordering::Release);
+    }
+
+    /// Drop the data that waits for the master's reads (TCIFLUSH on the
+    /// master).
+    pub(crate) fn master_rx_flush(&self) {
+        self.master_rx.lock_irqsave().clear();
+    }
+
+    /// Report `bits` to a master in packet mode: its next read returns
+    /// them, and a reader waiting for data wakes (the reference keeps the
+    /// bits in the slave's ctrl.pktstatus and wakes the master's
+    /// read_wait).
+    pub(crate) fn report_status(&self, bits: u8) {
+        if !self.packet.load(Ordering::Acquire) {
+            return;
+        }
+        self.pktstatus.fetch_or(bits, Ordering::AcqRel);
+        self.master_waitq.wake_up_all();
+    }
+
+    /// Stop or start the slave's output (stop_tty and start_tty on the
+    /// slave): the change reaches the master as TIOCPKT_STOP or
+    /// TIOCPKT_START.
+    pub(crate) fn set_slave_output(&self, stopped: bool, by_tcxonc: bool) {
+        if self.slave_stopped.swap(stopped, Ordering::AcqRel) == stopped {
+            return;
+        }
+        self.slave_tco_stopped
+            .store(stopped && by_tcxonc, Ordering::Release);
+        let gone = if stopped { TIOCPKT_START } else { TIOCPKT_STOP };
+        self.pktstatus.fetch_and(!gone, Ordering::AcqRel);
+        self.report_status(if stopped { TIOCPKT_STOP } else { TIOCPKT_START });
+    }
+
+    /// A byte written to the master that is not input: True when it was
+    /// consumed. With IXON on, the stop and start characters stop and
+    /// start the slave's output; with IXON and IXANY on, any other byte
+    /// starts it again unless TCXONC stopped it
+    /// (n_tty_receive_char_flow_ctrl, n_tty_receive_char).
+    fn flow_control_byte(&self, c: u8) -> bool {
+        let tio = self.tty.get_termios();
+        let (start, stop) = (tio.c_cc[VSTART], tio.c_cc[VSTOP]);
+        if tio.c_iflag & IXON != 0 && stop != 0 && c == stop {
+            self.set_slave_output(true, false);
+            return true;
+        }
+        if tio.c_iflag & IXON != 0 && start != 0 && c == start {
+            self.set_slave_output(false, false);
+            return true;
+        }
+        if self.slave_stopped.load(Ordering::Acquire)
+            && !self.slave_tco_stopped.load(Ordering::Acquire)
+            && tio.c_iflag & IXON != 0
+            && tio.c_iflag & IXANY != 0
+        {
+            self.set_slave_output(false, false);
+        }
+        false
+    }
+
+    /// Whether a termios makes ^S and ^Q the flow control of the output
+    /// (pty_set_termios).
+    fn flow_is_xon_xoff(tio: &Termios) -> bool {
+        tio.c_iflag & IXON != 0 && tio.c_cc[VSTOP] == 0x13 && tio.c_cc[VSTART] == 0x11
+    }
+
+    /// The slave's termios changed (pty_set_termios): a master in packet
+    /// mode is told whether ^S and ^Q are flow control now, and whether
+    /// EXTPROC was set or cleared by the change.
+    pub(crate) fn termios_changed(&self, old: &Termios) {
+        if !self.packet.load(Ordering::Acquire) {
+            return;
+        }
+        let new = self.tty.get_termios();
+        let (old_flow, new_flow) = (Self::flow_is_xon_xoff(old), Self::flow_is_xon_xoff(&new));
+        if old_flow != new_flow {
+            self.pktstatus
+                .fetch_and(!(TIOCPKT_DOSTOP | TIOCPKT_NOSTOP), Ordering::AcqRel);
+            self.report_status(if new_flow { TIOCPKT_DOSTOP } else { TIOCPKT_NOSTOP });
+        }
+        if (old.c_lflag | new.c_lflag) & EXTPROC != 0 {
+            self.report_status(TIOCPKT_IOCTL);
+        }
+    }
+
+    /// TCIOFF and TCION: this side writes its stop or start character to
+    /// the other side (send_prio_char). The slave takes it as if the
+    /// master had typed it. The master's line discipline consumes it with
+    /// IXON on and stops or starts the master's output; otherwise the
+    /// master reads it.
+    fn send_xchar(&self, from_master: bool, ch: u8) {
+        if from_master {
+            if !self.flow_control_byte(ch) {
+                self.tty.receive_byte(ch);
+            }
+            return;
+        }
+        let tio = self.tty.get_termios();
+        let flow = tio.c_iflag & IXON != 0 && ch != 0 && (ch == tio.c_cc[VSTOP] || ch == tio.c_cc[VSTART]);
+        if flow {
+            self.master_stopped
+                .store(ch == tio.c_cc[VSTOP], Ordering::Release);
+        } else {
+            self.master_rx_write_exact(&[ch]);
+            self.master_waitq.wake_up_all();
+        }
+    }
+
+    pub(crate) fn master_rx_len(&self) -> usize {
         self.master_rx.lock_irqsave().len()
     }
 
@@ -250,28 +419,6 @@ pub fn alloc_pty() -> Option<Arc<PtyPair>> {
     Some(pair)
 }
 
-/// Destroy a pair: drop it from the table, unregister the devno, remove the
-/// /dev/pts/N node. Idempotent (concurrent last-master/last-slave closes).
-fn destroy_pair(pair: &PtyPair) {
-    let removed = PTY_TABLE.lock_irqsave().remove(&pair.index);
-    if removed.is_none() {
-        return; // someone else already destroyed it
-    }
-    crate::fs::devfs::registry::unregister_char_device(DevNo::new(PTY_SLAVE_MAJOR, pair.index));
-    devfs_remove_slave_node(pair.index);
-}
-
-// ============================================================================
-// devfs integration
-// ============================================================================
-
-/// Called from devfs::init() — register the ptmx device ops.
-/// (The /dev/ptmx node itself and the /dev/pts directory are created by
-/// devfs::init() alongside this.)
-pub fn devfs_register() {
-    let _ = crate::fs::devfs::registry::register_char_device(DEV_PTMX, &PTMX_OPS);
-}
-
 /// Create the dynamic /dev/pts/N char node and evict any stale dentry.
 /// NOTE: devfs paths are relative to the devfs root (mounted at /dev) —
 /// "pts/N", not "/dev/pts/N".
@@ -308,6 +455,28 @@ fn evict_pts_dentry(index: u32) {
     if let Some(pts_dentry) = crate::fs::vfs::shallow_dentry_walk(&["dev", "pts"]) {
         pts_dentry.remove_child(&format!("{}", index));
     }
+}
+
+
+/// Destroy a pair: drop it from the table, unregister its device number
+/// and remove its /dev/pts/N node. Idempotent (concurrent
+/// last-master/last-slave closes).
+fn destroy_pair(pair: &PtyPair) {
+    let removed = PTY_TABLE.lock_irqsave().remove(&pair.index);
+    if removed.is_none() {
+        return; // someone else already destroyed it
+    }
+    crate::fs::devfs::registry::unregister_char_device(DevNo::new(PTY_SLAVE_MAJOR, pair.index));
+    devfs_remove_slave_node(pair.index);
+}
+
+// ============================================================================
+// devfs integration
+// ============================================================================
+
+/// Called from devfs::init() — register the ptmx device ops.
+pub fn devfs_register() {
+    let _ = crate::fs::devfs::registry::register_char_device(DEV_PTMX, &PTMX_OPS);
 }
 
 // ============================================================================
@@ -382,17 +551,37 @@ fn ptmx_read(file: &File, buf: &mut [u8]) -> isize {
         return 0;
     }
     let nb = nonblock(file);
+    // Packet mode (TIOCPKT): every read starts with a status byte.
+    let packet = pair.packet.load(Ordering::Acquire);
 
     loop {
-        // Slave side gone: master read fails with EIO (Linux semantics).
-        if pair.slave_closed.load(Ordering::Acquire) {
-            return -(EIO as isize);
+        // A change of state comes first, as a packet of its own — also
+        // when the slave side is gone (n_tty_read tests for it first).
+        if packet {
+            let status = pair.pktstatus.swap(0, Ordering::AcqRel);
+            if status != 0 {
+                buf[0] = status;
+                return 1;
+            }
         }
-        let n = pair.master_rx_read(buf);
-        if n > 0 {
+        if pair.master_rx_len() > 0 {
+            // In packet mode the status byte of data goes ahead of it.
+            let data: &mut [u8] = if packet {
+                buf[0] = TIOCPKT_DATA;
+                &mut buf[1..]
+            } else {
+                &mut buf[..]
+            };
+            let n = pair.master_rx_read(data);
             // Space freed for slave writers.
             pair.master_space_waitq.wake_up_all();
-            return n as isize;
+            return (n + usize::from(packet)) as isize;
+        }
+        // The output the slave left behind is read first; with nothing
+        // left, a slave side that is gone fails the read with EIO
+        // (n_tty_read tests the input before TTY_OTHER_CLOSED).
+        if pair.slave_closed.load(Ordering::Acquire) {
+            return -(EIO as isize);
         }
         if nb {
             return -(EAGAIN as isize);
@@ -407,7 +596,10 @@ fn ptmx_read(file: &File, buf: &mut [u8]) -> isize {
         pair.master_waitq.prepare_to_wait(current, false, true);
 
         // Re-check AFTER registering (lost-wakeup guard).
-        if pair.master_rx_len() > 0 || pair.slave_closed.load(Ordering::Acquire) {
+        if pair.master_rx_len() > 0
+            || pair.slave_closed.load(Ordering::Acquire)
+            || pair.pktstatus.load(Ordering::Acquire) != 0
+        {
             pair.master_waitq.finish_wait(current);
             crate::sched::dequeue_task(&*current);
             continue;
@@ -442,9 +634,16 @@ fn ptmx_write(file: &File, buf: &[u8]) -> isize {
     if pair.slave_closed.load(Ordering::Acquire) {
         return -(EIO as isize);
     }
+    // Output stopped through TCXONC on the master: the write answers 0.
+    if pair.master_stopped.load(Ordering::Acquire) {
+        return 0;
+    }
     // Keyboard input: run each byte through the slave line discipline
     // (canonical editing / echo / ISIG). Never blocks.
     for &c in buf {
+        if pair.flow_control_byte(c) {
+            continue;
+        }
         pair.tty.receive_byte(c);
     }
     buf.len() as isize
@@ -458,10 +657,16 @@ fn ptmx_poll(file: &File, events: u16) -> u16 {
         None => return 0,
     };
     let mut ready = 0u16;
-    if events & POLLIN != 0 && pair.master_rx_len() > 0 {
+    // A status packet is there to read as soon as its bits are set.
+    if events & POLLIN != 0
+        && (pair.master_rx_len() > 0 || pair.pktstatus.load(Ordering::Acquire) != 0)
+    {
         ready |= POLLIN | POLLRDNORM;
     }
-    if events & POLLOUT != 0 && !pair.slave_closed.load(Ordering::Acquire) {
+    if events & POLLOUT != 0
+        && !pair.slave_closed.load(Ordering::Acquire)
+        && !pair.master_stopped.load(Ordering::Acquire)
+    {
         ready |= POLLOUT | POLLWRNORM;
     }
     // Slave gone: POLLHUP is reported regardless of requested events.
@@ -537,6 +742,11 @@ fn pty_slave_write(file: &File, buf: &[u8]) -> isize {
     // merely FAIL).
     if pair.master_closed.load(Ordering::Acquire) {
         return -(EIO as isize);
+    }
+    // Output stopped (^S with IXON on, or TCXONC with TCOOFF): the write
+    // answers 0, as the reference's pty_write does on a stopped tty.
+    if pair.slave_stopped.load(Ordering::Acquire) {
+        return 0;
     }
     if buf.is_empty() {
         return 0;
@@ -625,7 +835,10 @@ fn pty_slave_poll(file: &File, events: u16) -> u16 {
     {
         ready |= POLLIN | POLLRDNORM;
     }
-    if events & POLLOUT != 0 && pair.master_rx_space() > 0 {
+    if events & POLLOUT != 0
+        && pair.master_rx_space() > 0
+        && !pair.slave_stopped.load(Ordering::Acquire)
+    {
         ready |= POLLOUT | POLLWRNORM;
     }
     // Master gone: POLLHUP regardless of requested events.
@@ -732,10 +945,18 @@ pub fn pty_ioctl(file: &File, request: u32, arg: usize) -> Option<i64> {
             if copy_in(arg, &mut kbuf) {
                 return Some(-(EFAULT as i64));
             }
+            let old = pair.tty.get_termios();
             if request == TCSETSF {
+                // The flush of the slave's input is told to a master in
+                // packet mode (n_tty_flush_buffer).
+                if is_slave {
+                    pair.report_status(TIOCPKT_FLUSHREAD);
+                }
                 pair.tty.flush_input();
             }
-            pair.tty.set_termios(termios_from_kernel_bytes(&kbuf));
+            let new = termios_from_kernel_bytes(&kbuf);
+            pair.tty.set_termios(new);
+            pair.termios_changed(&old);
             Some(0)
         }
         TCGETA => {
@@ -761,9 +982,13 @@ pub fn pty_ioctl(file: &File, request: u32, arg: usize) -> Option<i64> {
             let base = pair.tty.get_termios();
             let tio = termios_from_termio_bytes(&kbuf, &base);
             if request == TCSETAF {
+                if is_slave {
+                    pair.report_status(TIOCPKT_FLUSHREAD);
+                }
                 pair.tty.flush_input();
             }
             pair.tty.set_termios(tio);
+            pair.termios_changed(&base);
             Some(0)
         }
         TIOCGWINSZ => {
@@ -837,20 +1062,19 @@ pub fn pty_ioctl(file: &File, request: u32, arg: usize) -> Option<i64> {
             }
             Some(0)
         }
-        // unlockpt: kernel-side ptys are never locked — report unlocked.
+        // TIOCSPTLCK (pty_set_lock): the argument is always read; a null
+        // or unreadable one is EFAULT.
         TIOCSPTLCK => {
-            if arg != 0 && !access_ok(arg, 4) {
+            if !access_ok(arg, 4) {
                 return Some(-(EFAULT as i64));
             }
             let mut v: [u8; 4] = [0; 4];
-            if arg != 0 {
-                if copy_in(arg, &mut v) {
-                    return Some(-(EFAULT as i64));
-                }
+            if copy_in(arg, &mut v) {
+                return Some(-(EFAULT as i64));
             }
             let lock = i32::from_le_bytes(v) != 0;
             if let Some(pair) = pair_of(file) {
-                pair.locked.store(lock, Ordering::Release);
+                pair.set_lock(lock);
             }
             Some(0)
         }
@@ -938,6 +1162,112 @@ pub fn pty_ioctl(file: &File, request: u32, arg: usize) -> Option<i64> {
                     Some(-(crate::errno::Errno::TooManyOpenFiles.as_neg_i32() as i64))
                 }
             }
+        }
+        TIOCGPTLCK if is_master => {
+            if arg == 0 || !access_ok(arg, 4) {
+                return Some(-(EFAULT as i64));
+            }
+            let lock = i32::from(pair.locked.load(Ordering::Acquire));
+            if copy_out(arg, &lock.to_le_bytes()) {
+                return Some(-(EFAULT as i64));
+            }
+            Some(0)
+        }
+        // Packet mode (pty_set_pktmode): the bits of the old mode are
+        // dropped when it is switched on. Until 2026-12-09 this answered
+        // ENOTTY, and the terminal emulator of GNOME (VTE 0.76) gave the
+        // terminal up at once: it sets packet mode right after
+        // posix_openpt and reports "Failed to open PTY: Inappropriate
+        // ioctl for device" when that fails.
+        TIOCPKT if is_master => {
+            if arg == 0 || !access_ok(arg, 4) {
+                return Some(-(EFAULT as i64));
+            }
+            let mut kbuf = [0u8; 4];
+            if copy_in(arg, &mut kbuf) {
+                return Some(-(EFAULT as i64));
+            }
+            let on = i32::from_le_bytes(kbuf) != 0;
+            if on {
+                if !pair.packet.swap(true, Ordering::AcqRel) {
+                    pair.pktstatus.store(0, Ordering::Release);
+                }
+            } else {
+                pair.packet.store(false, Ordering::Release);
+            }
+            Some(0)
+        }
+        TIOCGPKT if is_master => {
+            if arg == 0 || !access_ok(arg, 4) {
+                return Some(-(EFAULT as i64));
+            }
+            let on = i32::from(pair.packet.load(Ordering::Acquire));
+            if copy_out(arg, &on.to_le_bytes()) {
+                return Some(-(EFAULT as i64));
+            }
+            Some(0)
+        }
+        // pty_signal: three signals, to the foreground process group of
+        // the slave.
+        TIOCSIG if is_master => {
+            const SIGINT: i32 = 2;
+            const SIGQUIT: i32 = 3;
+            const SIGTSTP: i32 = 20;
+            let sig = arg as i32;
+            if sig != SIGINT && sig != SIGQUIT && sig != SIGTSTP {
+                return Some(-(crate::errno::constants::EINVAL as i64));
+            }
+            let pgid = pair.tty.fg_pgrp.load(Ordering::Acquire);
+            if pgid != 0 {
+                crate::signal::send_signal_to_pgid(pgid, sig);
+            }
+            Some(0)
+        }
+        // __tty_perform_flush: the input queue of this side (TCIFLUSH),
+        // the output it queued for the other side (TCOFLUSH), or both.
+        // A flush on the slave is told to a master in packet mode
+        // (n_tty_packet_mode_flush, pty_flush_buffer); nothing of the
+        // output waits ahead of the other side's queue here.
+        TCFLSH => {
+            if arg > 2 {
+                return Some(-(crate::errno::constants::EINVAL as i64));
+            }
+            if arg == 0 || arg == 2 {
+                if is_master {
+                    pair.master_rx_flush();
+                } else {
+                    pair.report_status(TIOCPKT_FLUSHREAD);
+                    pair.tty.flush_input();
+                }
+            }
+            if (arg == 1 || arg == 2) && is_slave {
+                pair.report_status(TIOCPKT_FLUSHWRITE);
+            }
+            Some(0)
+        }
+        // tty_ioctl_tiocxonc: TCOOFF 1 and TCOON 0 stop and start this
+        // side's output; TCIOFF 2 and TCION 3 send the stop and the
+        // start character to the other side.
+        TCXONC => {
+            match arg {
+                1 | 0 => {
+                    let stop = arg == 1;
+                    if is_slave {
+                        pair.set_slave_output(stop, true);
+                    } else {
+                        pair.master_stopped.store(stop, Ordering::Release);
+                    }
+                }
+                2 | 3 => {
+                    let tio = pair.tty.get_termios();
+                    let ch = if arg == 2 { tio.c_cc[VSTOP] } else { tio.c_cc[VSTART] };
+                    if ch != 0 {
+                        pair.send_xchar(is_master, ch);
+                    }
+                }
+                _ => return Some(-(crate::errno::constants::EINVAL as i64)),
+            }
+            Some(0)
         }
         FIONREAD => {
             if arg == 0 || !access_ok(arg, 4) {
