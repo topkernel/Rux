@@ -5196,3 +5196,83 @@ without these).
    (a gdb attach to one of those workers does not return) can no longer
    be tried the same way, since no worker stays; the attach itself is
    not shown to be fixed.
+
+## User namespace round (2026-12-09): the maps of a user namespace had no files
+
+**Defect.** fs/procfs: /proc/[pid]/uid_map, gid_map and setgroups did
+not exist, and every file in a task's /proc directory was owned by
+root. process/ns.rs kept a user namespace as a name and a parent, with
+no maps.
+
+**Why it lasted.** A user namespace was never needed to boot to a
+session: nothing in the boot path makes one, and the stub kept
+`unshare(CLONE_NEWUSER)` from failing. The services that use one start
+in parallel with the session and only fail on their own.
+
+**How it was found.** After the udev round the greeter session still
+ended, now 195 s after boot. The chain, from the journal: gsd-power
+logged "Couldn't connect to proxy: Error calling StartServiceByName for
+org.freedesktop.UPower: Timeout was reached", then used the missing
+client and died with signal 11; twice, 50 s apart; the session manager
+declared the failure in a required component and logged the session out
+91 s later. upower.service failed with 217/USER and "Failed to set up
+user namespacing: No such file or directory". `systemd-run` with one
+sandboxing property at a time: `PrivateUsers=yes` alone fails, the
+other properties pass. The service manager's `setup_private_users`
+opens /proc/<child>/setgroups, gid_map and uid_map; procfs answered
+ENOENT.
+
+**Fix.** The reference's behavior (user_namespace.c): the maps of a
+namespace and the rules of its files — written once, from the namespace
+or from its parent; who may write what (new_idmap_permitted,
+verify_root_map, cap_capable); the lower ids through the parent's map;
+the setgroups file; setgroups(2) needing the gid map and the switch; the
+display of a map. A task's directory and files take the task's
+effective uid and gid while it is dumpable (proc_pid_make_inode)
+(994ed1c27, 4ba97e397).
+
+Before and after, one image, one machine each (8 CPUs, KVM; bf85a148e
+and this tree):
+
+| check | before | after |
+|---|---|---|
+| `systemd-run --wait -p PrivateUsers=yes true` | rc 217, "Failed to set up user namespacing: No such file or directory" | rc 0 |
+| what that service reads in its own uid_map, gid_map, setgroups | no such files | `0 0 1`, `0 0 1`, `deny` |
+| upower.service, colord.service | failed (217/USER) | active |
+| gsd-power of the greeter | signal 11 twice, 50 s apart | up for the life of the session |
+| greeter session | logged out 195 s after boot | alive at 38174 s |
+| `unshare --user --map-root-user` as root | cannot open /proc/self/uid_map: No such file or directory | uid_map `0 0 1`, setgroups `deny` |
+| owner of /proc/self/uid_map for the gdm user | root | gdm |
+
+Unit tests: `tests/userns_map.rs`, 103 asserts on the parse, the
+refusals in the reference's order, the permission rule for root, for
+the owner of a namespace and for a nested namespace, the setgroups
+file, the lookups and the display. The first run found a wrong
+expectation in the test: a map of a nested namespace is written from
+its parent, not from the grandparent — the code had it right. x86_64
+suite 2809/2809 (2706 without this change).
+
+**Leftovers.**
+1. Open: a task that makes a user namespace is not given capabilities
+   in it (set_cred_user_ns), and a task's capabilities are not bounded
+   by its user namespace (cap_capable). A task can therefore write its
+   own namespace's maps only with capabilities it already held: the
+   service manager's setup works (the parent writes), and an
+   unprivileged user's `unshare --map-root-user` is refused with EPERM
+   at the uid map. The two belong in one change: granting the
+   capabilities without bounding them would hand every user the whole
+   system.
+2. Note: ids are not translated through the maps. A task's credentials
+   and a file's owner are those of the initial namespace everywhere;
+   the maps are kept, checked and shown as the reference keeps them.
+3. Note: /proc/[pid]/environ is 0444 here and 0400 in the reference;
+   comm is read-only here and writable by its task there; the fd
+   directory is 0555 here and 0500 there.
+4. Open, in the same boot: the display never leaves the firmware's text
+   screen (the screen is 720x400 with the boot banner; no mode is set on
+   the GPU); avahi-daemon and gst-plugin-scan die with signal 11;
+   systemd-resolved does not listen on its UDP socket (ENOTTY from an
+   ioctl); dev-mqueue.mount fails; apport fails; each display-manager
+   start leaves six sessions in state closing.
+5. The udev round's leftover 1 is closed by this round.
+

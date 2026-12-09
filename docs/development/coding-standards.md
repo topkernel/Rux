@@ -999,6 +999,26 @@ Rules:
     greeter session ended. A registration that is skipped when taken
     leaves the second socket with the first one's address. Suite test
     `netlink: every socket answers to a port id of its own`.
+21. A namespace's settings are reached through files, and the rules of
+    who may write them are part of the interface. A user namespace's uid
+    and gid maps and its setgroups switch are /proc/[pid]/uid_map,
+    gid_map and setgroups (user_namespaces(7); user_namespace.c): a map
+    is written once, from the namespace itself or from its parent; a
+    task may map one id to itself; anything else needs CAP_SETUID or
+    CAP_SETGID over the parent, held by the writing task and by the task
+    that opened the file; the parent's uid 0 also needs CAP_SETFCAP;
+    "deny" to setgroups cannot be undone and cannot come after the gid
+    map. The service manager sets `PrivateUsers=yes` up through exactly
+    these writes (it denies setgroups, then writes the child's gid map
+    and uid map from the parent) and read the missing files as a
+    namespace that cannot be set up: every service with the option
+    failed with 217/USER (2026-12-09, process/idmap.rs, fs/procfs).
+    Suite test `proc: the uid and gid maps of a user namespace`.
+22. A task's files belong to it. proc_pid_make_inode gives a task's
+    directory and files in /proc the task's effective uid and gid while
+    the task is dumpable, and root otherwise; that is what lets a task
+    write the files that are writable by their owner. Here every one of
+    them was root's (2026-12-09, fs/procfs).
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
@@ -1075,6 +1095,12 @@ Review for:
       origin (address, credentials) stored with the message, or chosen
       from the receiving socket's type, and does a suite test check a
       task's message and not only the kernel's?
+- [ ] A setting that a program changes through a file: is the file
+      there, with the reference's mode and owner, and does a suite test
+      or a guest probe go through the program's own sequence of writes
+      (suite test `proc: the uid and gid maps of a user namespace`)?
+- [ ] A file the reference lets a task write in its own /proc directory:
+      is its owner the task (proc_pid_make_inode), or root?
 - [ ] Every errno the change answers: does a test compare it with the
       ABI's number rather than with the enum variant's name
       (`Errno::PermissionDenied` is EACCES, 13)?
