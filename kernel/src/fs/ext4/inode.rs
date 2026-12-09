@@ -114,6 +114,31 @@ impl Ext4InodeOnDisk {
         self.osd2[0] = bytes[0];
         self.osd2[1] = bytes[1];
     }
+
+    /// Owner id as one 32-bit value: `i_uid` holds the low half and
+    /// `l_i_uid_high` (osd2 bytes 4..6) the high half. Both halves are
+    /// inside the 128-byte inode, so every filesystem carries them.
+    pub fn uid(&self) -> u32 {
+        (self.i_uid as u32) | ((u16::from_le_bytes([self.osd2[4], self.osd2[5]]) as u32) << 16)
+    }
+
+    /// Group id as one 32-bit value (`i_gid` and `l_i_gid_high`, osd2
+    /// bytes 6..8)
+    pub fn gid(&self) -> u32 {
+        (self.i_gid as u32) | ((u16::from_le_bytes([self.osd2[6], self.osd2[7]]) as u32) << 16)
+    }
+
+    /// Store a 32-bit owner id in its two on-disk halves
+    pub fn set_uid(&mut self, uid: u32) {
+        self.i_uid = uid as u16;
+        self.osd2[4..6].copy_from_slice(&((uid >> 16) as u16).to_le_bytes());
+    }
+
+    /// Store a 32-bit group id in its two on-disk halves
+    pub fn set_gid(&mut self, gid: u32) {
+        self.i_gid = gid as u16;
+        self.osd2[6..8].copy_from_slice(&((gid >> 16) as u16).to_le_bytes());
+    }
 }
 
 #[repr(C)]
@@ -123,10 +148,10 @@ pub struct Ext4Inode {
     pub ino: u32,
     /// File mode
     pub mode: u16,
-    /// User ID
-    pub uid: u16,
-    /// Group ID
-    pub gid: u16,
+    /// User ID, the full 32-bit id (the on-disk field is two halves)
+    pub uid: u32,
+    /// Group ID, the full 32-bit id
+    pub gid: u32,
     /// File size
     pub size: u64,
     /// Block count
@@ -156,8 +181,8 @@ impl Ext4Inode {
     pub fn to_on_disk(&self) -> Ext4InodeOnDisk {
         let mut d = Ext4InodeOnDisk::default();
         d.i_mode = self.mode;
-        d.i_uid = self.uid;
-        d.i_gid = self.gid;
+        d.set_uid(self.uid);
+        d.set_gid(self.gid);
         d.i_size = self.size as u32;
         d.i_size_high = (self.size >> 32) as u32;
         d.i_atime = self.atime;
@@ -177,8 +202,8 @@ impl Ext4Inode {
         Self {
             ino,
             mode: disk.i_mode,
-            uid: disk.i_uid,
-            gid: disk.i_gid,
+            uid: disk.uid(),
+            gid: disk.gid(),
             size: (disk.i_size as u64) | ((disk.i_size_high as u64) << 32),
             blocks: (disk.i_blocks as u64) | ((disk.blocks_high() as u64) << 32),
             links_count: disk.i_links_count,
@@ -580,12 +605,12 @@ pub fn write_inode(
 
     // Update tracked fields
     inode_on_disk.i_mode = inode.mode;
-    inode_on_disk.i_uid = inode.uid;
+    inode_on_disk.set_uid(inode.uid);
     inode_on_disk.i_size = inode.size as u32;
     inode_on_disk.i_atime = inode.atime;
     inode_on_disk.i_ctime = inode.ctime;
     inode_on_disk.i_mtime = inode.mtime;
-    inode_on_disk.i_gid = inode.gid;
+    inode_on_disk.set_gid(inode.gid);
     inode_on_disk.i_links_count = inode.links_count;
     inode_on_disk.i_blocks = inode.blocks as u32;
     inode_on_disk.set_blocks_high((inode.blocks >> 32) as u16);

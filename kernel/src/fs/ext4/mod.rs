@@ -2495,8 +2495,8 @@ fn ext4_getattr(inode: &Inode, stat: &mut Stat) -> i32 {
     stat.st_mode = ext4_inode.mode as u32;  // u16 -> u32
     stat.st_size = ext4_inode.get_size() as i64;
     stat.st_nlink = ext4_inode.links_count as u32;
-    stat.st_uid = ext4_inode.uid as u32;
-    stat.st_gid = ext4_inode.gid as u32;
+    stat.st_uid = ext4_inode.uid;
+    stat.st_gid = ext4_inode.gid;
     // Device nodes: rdev is encoded in the on-disk i_block[0]
     // (ext4_iget: new_decode_dev(le32_to_cpu(raw_inode->i_block[0]))).
     stat.st_rdev = if ext4_inode.mode & 0o170000 == 0o020000
@@ -2723,8 +2723,8 @@ fn ext4_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
             // owner made a post-chown chmod by the NEW owner fail EPERM
             // (LTP chmod05: setup chowns testdir to nobody, drops to
             // nobody, then chmods its own directory).
-            ext4_inode.uid = arg1 as u16;
-            ext4_inode.gid = arg2 as u16;
+            ext4_inode.uid = arg1 as u32;
+            ext4_inode.gid = arg2 as u32;
             inode.uid.store(arg1 as u32, core::sync::atomic::Ordering::Relaxed);
             inode.gid.store(arg2 as u32, core::sync::atomic::Ordering::Relaxed);
         }
@@ -3704,8 +3704,8 @@ pub fn create_vfs_inode_in(
     let mut inode = Inode::new(ino as u64, mode);
     // Set fs_id to the filesystem pointer address for cache uniqueness
     inode.fs_id = fs_ptr as u64;
-    inode.uid.store(ext4_inode.uid as u32, core::sync::atomic::Ordering::Relaxed);
-    inode.gid.store(ext4_inode.gid as u32, core::sync::atomic::Ordering::Relaxed);
+    inode.uid.store(ext4_inode.uid, core::sync::atomic::Ordering::Relaxed);
+    inode.gid.store(ext4_inode.gid, core::sync::atomic::Ordering::Relaxed);
     inode.size.store(ext4_inode.size, core::sync::atomic::Ordering::Relaxed);
     // Seed the chattr view: on-disk i_flags shares bit values with the
     // FS_*_FL UAPI words (EXT4_IMMUTABLE_FL == FS_IMMUTABLE_FL == 0x10,

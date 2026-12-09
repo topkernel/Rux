@@ -246,12 +246,14 @@ pub fn ext4_new_inode(
     // tst_rmdir cleanup for later tests).
     let (uid, gid) = if let Some(task) = crate::sched::current() {
         let cred = { (*task).cred() };
-        (cred.fsuid as u16, cred.fsgid as u16)
+        (cred.fsuid, cred.fsgid)
     } else {
-        (0u16, 0u16)
+        (0u32, 0u32)
     };
-    inode.i_uid = uid;
-    inode.i_gid = gid;
+    // Both halves of the ids: an id above 65535 stored in the low half
+    // alone names a different owner on the next read.
+    inode.set_uid(uid);
+    inode.set_gid(gid);
     inode.i_size = 0;
     inode.i_blocks = 0;
     // New regular files and directories are EXTENT-based (as in Linux
