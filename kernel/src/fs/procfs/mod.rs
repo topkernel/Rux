@@ -1783,8 +1783,9 @@ fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
         stat.st_mode = InodeMode::S_IFDIR | 0o555;
         stat.st_size = 0;
         stat.st_nlink = 2;
-        stat.st_uid = 0;
-        stat.st_gid = 0;
+        let (uid, gid) = pid::owner_of(pid);
+        stat.st_uid = uid;
+        stat.st_gid = gid;
         stat.st_rdev = 0;
         stat.st_blksize = 4096;
         stat.st_blocks = 0;
@@ -1993,6 +1994,13 @@ fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
     stat.st_nlink = if node.is_dir() { 2 } else { 1 };
     stat.st_uid = node.uid.load(Ordering::Relaxed) as u32;
     stat.st_gid = node.gid.load(Ordering::Relaxed) as u32;
+    // A task's files belong to it while the task is dumpable
+    // (proc_pid_make_inode).
+    if let Some(p) = node.pid {
+        let (uid, gid) = pid::owner_of(p);
+        stat.st_uid = uid;
+        stat.st_gid = gid;
+    }
     stat.st_rdev = 0;
     stat.st_blksize = 4096;
     stat.st_blocks = (stat.st_size as i64 + 511) / 512;
@@ -2196,6 +2204,12 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;  // icache isolation (VFS-H8)
         inode.ops = Some(&PROCFS_INODE_OPS);
         inode.private_data = Some(raw_ptr);
+        // A task's files belong to it while the task is dumpable
+        // (proc_pid_make_inode): the owner is who may write the writable
+        // ones — oom_score_adj, and the maps of its user namespace.
+        let (uid, gid) = pid::owner_of(pid_val);
+        inode.uid.store(uid, Ordering::Relaxed);
+        inode.gid.store(gid, Ordering::Relaxed);
         return Ok(Arc::new(inode));
     }
 
@@ -2317,6 +2331,11 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
                 let mut inode = Inode::new(pid_val, mode);
     inode.fs_id = crate::fs::inode::FS_ID_PROCFS;  // icache isolation (VFS-H8)
                 inode.ops = Some(&PROCFS_INODE_OPS);
+                // A task's directory belongs to it while the task is dumpable
+                // (proc_pid_make_inode).
+                let (uid, gid) = pid::owner_of(pid_val);
+                inode.uid.store(uid, Ordering::Relaxed);
+                inode.gid.store(gid, Ordering::Relaxed);
                 // private_data for PID dirs is set lazily when accessed
                 return Ok(Arc::new(inode));
             }

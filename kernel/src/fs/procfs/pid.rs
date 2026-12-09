@@ -180,6 +180,21 @@ impl core::ops::Drop for PinnedTask {
     }
 }
 
+/// The owner of a task's directory and files in /proc/[pid] (the
+/// reference's proc_pid_make_inode): the task's effective uid and gid
+/// while the task is dumpable, root otherwise.
+pub fn owner_of(pid: u64) -> (u32, u32) {
+    let task = if crate::process::current_pid() as u64 == pid {
+        crate::process::current_task()
+    } else {
+        crate::process::find_task_by_pid(pid as u32)
+    };
+    match task {
+        Some(t) if t.dumpable != 0 => (t.cred().euid, t.cred().egid),
+        _ => (0, 0),
+    }
+}
+
 /// The user namespace of a task, by pid (None when there is no such task).
 pub fn user_ns_of(pid: u64) -> Option<alloc::sync::Arc<crate::process::ns::UserNamespace>> {
     let task = if crate::process::current_pid() as u64 == pid {
