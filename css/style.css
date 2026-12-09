@@ -256,9 +256,10 @@ main { padding-top: var(--nav-h); }
 .shot .cap .t { font-size: 14.5px; font-weight: 600; color: var(--text); }
 .shot .cap .d { font-size: 12.5px; color: var(--text-3); margin-top: 3px; font-family: var(--mono); }
 
-/* 开机短片:通栏,进入视口后才加载(见 js/main.js) */
+/* 开机短片:通栏,进入视口后才加载(见 js/main.js)。高度按素材宽高比随宽度计算:
+   <video> 的 height 属性会作为固定高度生效,画面等比缩小后上下就留下黑边 */
 .bootclip { grid-column: 1 / -1; }
-.bootclip video { width: 100%; display: block; background: #0d1420; }
+.bootclip video { width: 100%; height: auto; aspect-ratio: 1226 / 682; display: block; background: #0d1420; }
 .bootclip video:focus { outline: 2px solid var(--cyan); outline-offset: -2px; }
 
 /* 图片灯箱 */
