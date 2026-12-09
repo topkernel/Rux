@@ -382,6 +382,8 @@ pub mod evdev_clients;
 #[cfg(feature = "unit-test")]
 pub mod drm_damage;
 #[cfg(feature = "unit-test")]
+pub mod sysfs_attr_notify;
+#[cfg(feature = "unit-test")]
 pub mod wait_chldexit;
 #[cfg(feature = "unit-test")]
 pub mod link;
@@ -847,6 +849,8 @@ pub fn run_all_tests() {
     evdev_clients::test_evdev_clients();
     test_group_start("drm_damage");
     drm_damage::test_drm_damage();
+    test_group_start("sysfs_attr_notify");
+    sysfs_attr_notify::test_sysfs_attr_notify();
     wait_chldexit::test_wait_chldexit();
 
     test_group_start("link");

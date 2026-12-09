@@ -157,6 +157,42 @@ pub struct Attribute {
     pub store: Option<Box<dyn Fn(&[u8]) -> i32 + Send + Sync>>,
     /// cached content length (updated on open; stat reports 4096 like Linux)
     pub cached_size: AtomicU64,
+    /// How many times the attribute was told its content changed
+    /// (sysfs_notify; kernfs keeps this per open node, shared by every
+    /// open file description of the attribute).
+    event: AtomicU32,
+    /// The pollers of every open file description (kernfs's open-node
+    /// poll queue). A notification wakes them.
+    poll_waitq: crate::process::wait::WaitQueueHead,
+    /// The file ids of the open file descriptions: the epoll
+    /// notification is addressed by file id.
+    open_files: Spinlock<Vec<u64>>,
+}
+
+impl Attribute {
+    /// The content the attribute has now. The generators read device
+    /// state and run with no sysfs lock held.
+    pub fn content(&self) -> Vec<u8> {
+        let content = match self.show.as_ref() {
+            Some(show) => show(),
+            None => Vec::new(),
+        };
+        self.cached_size.store(content.len() as u64, Ordering::Relaxed);
+        content
+    }
+
+    /// Tell every open file description of the attribute that its
+    /// content changed (the reference's sysfs_notify): from now on a
+    /// poll on one of them reports POLLERR|POLLPRI until it is read.
+    pub fn notify(&self) {
+        self.event.fetch_add(1, Ordering::AcqRel);
+        let files: Vec<u64> = self.open_files.lock_irqsave().clone();
+        // The wakes run with no spinlock held (INV-LOCK-6).
+        self.poll_waitq.wake_up_all();
+        for id in files {
+            crate::fs::event_notify::epoll_notify_file(id);
+        }
+    }
 }
 
 /// Kernel object — one node of the /sys tree.
@@ -250,6 +286,9 @@ impl KObject {
             show,
             store,
             cached_size: AtomicU64::new(0),
+            event: AtomicU32::new(0),
+            poll_waitq: crate::process::wait::WaitQueueHead::new(),
+            open_files: Spinlock::new(Vec::new()),
         });
         self.attributes.lock().insert(String::from(name), attr);
     }
@@ -265,12 +304,7 @@ impl KObject {
     /// never run under a sysfs lock.
     pub fn attr_content(&self, name: &[u8]) -> Option<Vec<u8>> {
         let attr = self.find_attr(name)?;
-        let content = match attr.show.as_ref() {
-            Some(show) => show(),
-            None => Vec::new(),
-        };
-        attr.cached_size.store(content.len() as u64, Ordering::Relaxed);
-        Some(content)
+        Some(attr.content())
     }
 
     /// Full path inside the sysfs namespace (DEVPATH form: "/class/net/lo").
@@ -2344,8 +2378,11 @@ fn sysfs_readdir(inode: &Inode) -> Option<Vec<VfsDirEntry>> {
     Some(out)
 }
 
-/// sysfs open: snapshot the attribute content into file-private storage
-/// (same discipline as procfs — read side never re-enters the tree).
+/// sysfs open: make the open file description's reader state
+/// (file-private; the read side never re-enters the tree under a sysfs
+/// lock). The content is not generated here: a read from the start of
+/// the file generates it (the reference's kernfs shows the attribute on
+/// every read that starts at 0).
 /// SAFETY: VFS callback contract.
 fn sysfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
     if !inode.mode.is_regular_file() {
@@ -2359,16 +2396,9 @@ fn sysfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
         Some(a) => a,
         None => return 0,
     };
-    let content = match attr.show.as_ref() {
-        Some(show) => show(),
-        None => Vec::new(),
-    };
-    attr.cached_size.store(content.len() as u64, Ordering::Relaxed);
-    let snapshot = Box::new(SysfsFileContent {
-        data: content,
-        wait_queue: crate::process::wait::WaitQueueHead::new(),
-    });
-    file.set_private_data(Box::into_raw(snapshot) as *mut u8);
+    let reader = Box::new(SysfsFileContent::new(attr.clone()));
+    attr.open_files.lock_irqsave().push(file.file_id);
+    file.set_private_data(Box::into_raw(reader) as *mut u8);
     0
 }
 
@@ -2447,22 +2477,128 @@ pub static SYSFS_INODE_OPS: INodeOps = INodeOps {
 // SysFS file operations (attribute read/write)
 // ============================================================================
 
-/// Attribute content snapshot (File::private_data while open).
+/// What one open file description of an attribute reads (File::private_data
+/// while open): the content it generated at its last read from the start of
+/// the file, and the attribute's notification count at that moment.
 pub struct SysfsFileContent {
-    /// generated content
-    pub data: Vec<u8>,
-    /// Poll waiters (kernfs kn->poll.wait parity): sysfs attributes are
-    /// pollable on the reference — sd-event watches /sys/class/tty/tty0/active
-    /// and an epoll_ctl ADD on this file class must not force the watcher's
-    /// whole epoll_wait onto the 10 ms re-check slice (the NotWired path),
-    /// which is what froze systemd-logind: a lost slice timer left it parked
-    /// with every queue registration unwound. The queue never fires today
-    /// (kernfs_notify is not implemented) — the reference's resting state is
-    /// the same: a static attribute reports no readiness.
-    pub wait_queue: crate::process::wait::WaitQueueHead,
+    /// The content of the last generation; empty until the first read.
+    data: Spinlock<Vec<u8>>,
+    /// The attribute's `event` when `data` was generated. A poll reports
+    /// POLLERR|POLLPRI once the attribute's count moves past it.
+    event: AtomicU32,
+    /// The attribute this description was opened on.
+    attr: Arc<Attribute>,
 }
 
-/// read: serve from the open-time snapshot at the file position.
+impl SysfsFileContent {
+    pub(crate) fn new(attr: Arc<Attribute>) -> Self {
+        Self {
+            data: Spinlock::new(Vec::new()),
+            event: AtomicU32::new(attr.event.load(Ordering::Acquire)),
+            attr,
+        }
+    }
+
+    /// Length of the content the description generated last.
+    pub fn len(&self) -> usize {
+        self.data.lock_irqsave().len()
+    }
+
+    /// Read into `buf` from `pos` of the content. A read from the start
+    /// of the file generates the content first, as the reference's
+    /// kernfs does (seq_read shows the attribute on every read from
+    /// offset 0): a description opened once reads what the attribute
+    /// says now. Until 2026-12-09 the content was taken once at open,
+    /// and systemd-logind, which keeps one descriptor on
+    /// /sys/class/tty/tty0/active for its whole life, read the terminal
+    /// that was active when it started on every re-read. Returns the
+    /// number of bytes read.
+    pub fn read_at(&self, pos: usize, buf: &mut [u8]) -> usize {
+        if buf.is_empty() {
+            return 0;
+        }
+        if pos == 0 {
+            self.generate();
+        }
+        let data = self.data.lock_irqsave();
+        let available = data.len().saturating_sub(pos);
+        let to_read = buf.len().min(available);
+        buf[..to_read].copy_from_slice(&data[pos..pos + to_read]);
+        to_read
+    }
+
+    /// Generate the content and note the attribute's notification count
+    /// — before the generator runs, so that a change the generator itself
+    /// observes is still reported to the next poll.
+    fn generate(&self) {
+        self.event.store(self.attr.event.load(Ordering::Acquire), Ordering::Relaxed);
+        let content = self.attr.content();
+        *self.data.lock_irqsave() = content;
+    }
+
+    /// What a poll reports (the reference's kernfs_generic_poll): an
+    /// attribute file is always readable and writable, and a
+    /// description reports POLLERR|POLLPRI once its attribute was told
+    /// of a change and until the description reads it again.
+    pub fn poll_mask(&self, events: u16) -> u16 {
+        use crate::fs::event_notify::poll_events::*;
+
+        let mut ready = 0u16;
+        if events & (POLLIN | POLLRDNORM) != 0 {
+            ready |= POLLIN | POLLRDNORM;
+        }
+        if events & (POLLOUT | POLLWRNORM) != 0 {
+            ready |= POLLOUT | POLLWRNORM;
+        }
+        if self.attr.event.load(Ordering::Acquire) != self.event.load(Ordering::Acquire) {
+            ready |= POLLERR | POLLPRI;
+        }
+        ready
+    }
+}
+
+/// Register `task` on the attribute's poll queue: a notification of the
+/// attribute wakes it.
+pub fn poll_wait(file: &crate::fs::File, task: *mut crate::process::task::Task) -> bool {
+    match crate::fs::edges::file_privdata_ref::<SysfsFileContent>(file) {
+        Some(c) => {
+            c.attr
+                .poll_waitq
+                .add(crate::process::wait::WaitQueueEntry::new(task, false));
+            true
+        }
+        None => false,
+    }
+}
+
+/// Remove a registration added by [`poll_wait`].
+pub fn poll_unwait(file: &crate::fs::File, task: *mut crate::process::task::Task) {
+    if let Some(c) = crate::fs::edges::file_privdata_ref::<SysfsFileContent>(file) {
+        c.attr.poll_waitq.remove(task);
+    }
+}
+
+/// Tell every open file description of the attribute `name` of the
+/// sysfs object at `path` (from the root, as `class/tty/tty0`) that its
+/// content changed. Whether the object and the attribute exist.
+pub fn notify_path(path: &str, name: &str) -> bool {
+    match lookup_path(path).and_then(|kobj| kobj.find_attr(name.as_bytes())) {
+        Some(attr) => {
+            attr.notify();
+            true
+        }
+        None => false,
+    }
+}
+
+/// The foreground terminal changed: the reference's VT layer notifies
+/// /sys/class/tty/tty0/active when the switch completes, which is how
+/// systemd-logind learns which session is the active one.
+pub fn notify_tty0_active() -> bool {
+    notify_path("class/tty/tty0", "active")
+}
+
+/// read: serve the content at the file position.
 fn sysfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
     // SAFETY: private_data was installed by sysfs_open under this File.
     let content = match crate::fs::edges::file_privdata_ref::<SysfsFileContent>(file) {
@@ -2470,15 +2606,9 @@ fn sysfs_file_read(file: &crate::fs::File, buf: &mut [u8]) -> isize {
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
     let offset = file.get_pos() as usize;
-    let available = content.data.len().saturating_sub(offset);
-    let to_read = buf.len().min(available);
-    if to_read > 0 {
-        buf[..to_read].copy_from_slice(&content.data[offset..offset + to_read]);
-        file.set_pos((offset + to_read) as u64);
-        to_read as isize
-    } else {
-        0
-    }
+    let read = content.read_at(offset, buf);
+    file.set_pos((offset + read) as u64);
+    read as isize
 }
 
 /// write: dispatch to the attribute store handler.
@@ -2510,14 +2640,14 @@ fn sysfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
     }
 }
 
-/// lseek within the snapshot.
+/// lseek within the content.
 fn sysfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize {
     // SAFETY: see sysfs_file_read.
     let content = match crate::fs::edges::file_privdata_ref::<SysfsFileContent>(file) {
         Some(c) => c,
         None => return errno::Errno::BadFileNumber.as_neg_i32() as isize,
     };
-    let file_size = content.data.len() as isize;
+    let file_size = content.len() as isize;
     let new_offset = match whence {
         0 => offset,
         1 => file.get_pos() as isize + offset,
@@ -2531,24 +2661,27 @@ fn sysfs_file_lseek(file: &crate::fs::File, offset: isize, whence: i32) -> isize
     new_offset
 }
 
-/// close: free the content snapshot.
+/// close: the reader state of the description is freed.
 fn sysfs_file_close(file: &crate::fs::File) -> i32 {
     // The take empties the cell first (no UAF window); the Box reclaim
     // rides the framework edge (INV-FS-FILEPRIV-1).
-    drop(crate::fs::edges::file_privdata_take::<SysfsFileContent>(file));
+    if let Some(content) = crate::fs::edges::file_privdata_take::<SysfsFileContent>(file) {
+        content
+            .attr
+            .open_files
+            .lock_irqsave()
+            .retain(|&id| id != file.file_id);
+        drop(content);
+    }
     0
 }
 
-/// poll on a sysfs attribute: Linux kernfs attrs are pollable (POLLPRI
-/// on change; EPOLLERR|EPOLLHUP always) — sd-event registers VT-console
-/// watches (/sys/class/tty/tty0/active, logind manager_connect_console)
-/// and epoll_ctl(ADD) EPERMs when the target has no poll op, which
-/// killed logind at startup ("Failed to watch foreground console:
-/// Operation not permitted"). Change notification is not implemented:
-/// the resting state is simply never-ready (0 events), which is also
-/// what an unchanged attribute reports on Linux.
-fn sysfs_file_poll(_file: &crate::fs::File, _events: u16) -> u16 {
-    0
+/// poll on a sysfs attribute (the reference's kernfs_generic_poll).
+fn sysfs_file_poll(file: &crate::fs::File, events: u16) -> u16 {
+    match crate::fs::edges::file_privdata_ref::<SysfsFileContent>(file) {
+        Some(c) => c.poll_mask(events),
+        None => crate::fs::event_notify::poll_events::POLLERR,
+    }
 }
 
 /// SysFS attribute file operations.

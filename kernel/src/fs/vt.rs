@@ -20,8 +20,11 @@
 //!
 //! Rux has one display (virtio-gpu fb + UART text console), so the VT
 //! layer is a single active-VT register with in-use refcounts per VT:
-//! VT_ACTIVATE moves the active VT and wakes VT_WAITACTIVE sleepers;
-//! the switch never blocks on a VT_PROCESS handshake (a release/acquire
+//! VT_ACTIVATE moves the active VT, tells /sys/class/tty/tty0/active
+//! (the reference's redraw_screen does sysfs_notify when the foreground
+//! console changes; systemd-logind polls that attribute to learn which
+//! session is the active one) and wakes VT_WAITACTIVE sleepers; the
+//! switch never blocks on a VT_PROCESS handshake (a release/acquire
 //! signal round-trip) because there is no competing console owner. The
 //! read/write/poll semantics delegate to the shared console TtyDevice
 //! (same sink as /dev/console).
@@ -330,9 +333,15 @@ pub fn vt_file_ioctl(file: &crate::fs::file::File, request: u32, arg: usize) -> 
         VT_ACTIVATE => {
             let n = arg as u32;
             if n == 0 || n > NR_VT {
-                return Some(-(constants::EINVAL as i64));
+                return Some(-(constants::ENXIO as i64));
             }
-            ACTIVE_VT.store(n, Ordering::Release);
+            if ACTIVE_VT.swap(n, Ordering::AcqRel) != n {
+                // The foreground console changed: tell the watchers of
+                // /sys/class/tty/tty0/active (as the reference does when
+                // the switch completes; a switch to the console that is
+                // already in the foreground notifies nobody).
+                crate::fs::sysfs::notify_tty0_active();
+            }
             wake_switch_waiters();
             0
         }
