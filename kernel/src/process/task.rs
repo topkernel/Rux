@@ -2400,19 +2400,25 @@ impl Task {
         {
             return false;
         }
-        let slot = task as *const u8;
         // Reads at compile-time Task offsets; the range screen above
         // already proved the address is inside the kernel linear map, so
         // the loads cannot take a user-range page fault.
+        let (state, pid) = Self::state_and_pid_words(task);
+        state != crate::sched::sched::TASK_POISON && pid != crate::sched::sched::TASK_POISON
+    }
+
+    /// The raw state and pid words of the task at `ptr`, as the
+    /// plausibility screen reads them. For `ptr` inside the kernel linear
+    /// map only.
+    pub fn state_and_pid_words(task: *const Task) -> (u32, u32) {
+        let slot = task as *mut u8;
         let state = crate::process::edges::read_volatile_u32(
-            crate::process::edges::slot_ptr(slot as *mut u8, task_offsets::TASK_STATE)
-                as *const u32,
+            crate::process::edges::slot_ptr(slot, task_offsets::TASK_STATE) as *const u32,
         );
         let pid = crate::process::edges::read_volatile_u32(
-            crate::process::edges::slot_ptr(slot as *mut u8, task_offsets::TASK_PID)
-                as *const u32,
+            crate::process::edges::slot_ptr(slot, task_offsets::TASK_PID) as *const u32,
         );
-        state != crate::sched::sched::TASK_POISON && pid != crate::sched::sched::TASK_POISON
+        (state, pid)
     }
 
     #[inline(never)]

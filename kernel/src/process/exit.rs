@@ -2595,10 +2595,18 @@ fn reparent_children_to_init(dying: &Task) {
             // discipline violation (the final8 panic class); reparenting
             // the orphans to init on the side hides it.
             if !Task::is_plausible_task_ptr(pp) {
+                let (hop_state, hop_pid) = Task::state_and_pid_words(pp);
                 crate::pr_err!(
-                    "BUG: subreaper walk hop 0x{:x} implausible after {} hops (parent chain discipline broken)",
+                    "BUG: subreaper walk hop 0x{:x} implausible after {} hops (parent chain discipline broken): dying pid {} tgid {} comm {:?} leader 0x{:x} walk root 0x{:x}; hop state {:#x} pid {:#x}",
                     pp as usize,
-                    hops
+                    hops,
+                    dying.pid(),
+                    dying.tgid(),
+                    dying.comm_str(),
+                    dying.group_leader_ptr() as usize,
+                    chain_root as usize,
+                    hop_state,
+                    hop_pid,
                 );
                 crate::bug!();
             }
