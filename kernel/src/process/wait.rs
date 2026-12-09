@@ -147,6 +147,15 @@ pub struct WaitQueueHead {
     waiters: AtomicUsize,
 }
 
+impl core::fmt::Debug for WaitQueueHead {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // The list lock is taken with interrupts off; the count alone is read.
+        f.debug_struct("WaitQueueHead")
+            .field("waiters", &self.waiter_count_hint())
+            .finish()
+    }
+}
+
 impl WaitQueueHead {
     /// Lock-free diagnostic read of the waiter count (SCRIBBLE-HUNT
     /// 2026-11-29). Same contract as wake_up's fast-path load: `waiters`

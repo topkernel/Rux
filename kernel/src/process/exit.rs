@@ -2761,37 +2761,26 @@ fn reparent_children_to_init(dying: &Task) {
 /// EINTR here broke g_spawn_sync-style waitpid loops).
 const ERESTARTSYS: i32 = -512;
 
-/// Wake every thread of `task`'s group on a child exit.
+/// Wake every thread of `task`'s group blocked in wait4/waitid: the
+/// group's child-exit queue (`signal->wait_chldexit`, as in the
+/// reference), one wait queue shared by the whole thread group — any
+/// member blocked in a wait must be woken when a child of any member
+/// exits.
 ///
-/// Linux hangs wait4/waitid off `signal->wait_chldexit`, a wait queue
-/// SHARED by the whole thread group — any member blocked in a wait must
-/// be woken when a child (of any member) exits. Our wait_chldexit queue
-/// is per-Task, so the exit-notify paths must walk the ring and wake
-/// each member's queue. The tree lock serializes ring joins/leaves, so
-/// every member we touch is still linked (and hence not yet freed).
+/// The queue sits in the signal structure, so nothing here walks the
+/// thread ring or takes the process tree lock. That matters for the
+/// deferred exit notification: the RCU callback that frees a task's
+/// storage re-arms it, and the slot it stores into is consumed by a
+/// context switch on the same CPU; a notification finding the slot
+/// occupied is sent at once, from the softirq. The old ring walk took
+/// the tree lock there, against a task interrupted while holding it with
+/// interrupts on — the same CPU then waited for its own lock (the login
+/// wedge behind the DEADLOCK lines naming wake_group_chldexit).
 ///
-/// `task` is a valid, pinned Task (the ring walk stays sound under the
-/// tree lock — every member is still linked, hence not yet freed).
+/// `task` is a valid, pinned Task.
 pub(crate) fn wake_group_chldexit(task: &Task) {
-    use crate::process::task::PROCESS_TREE_LOCK;
-
-    let _lock = PROCESS_TREE_LOCK.lock();
-    let start = task as *const Task;
-    let mut member = task as *const Task;
-    let mut guard = 0u32;
-    loop {
-        let _ = crate::process::edges::borrow_task(member as *mut Task)
-            .wait_chldexit
-            .wake_up_all();
-        member = crate::process::edges::borrow_task(member as *mut Task)
-            .next_thread_ptr() as *const Task;
-        if member == start || member.is_null() {
-            break;
-        }
-        guard += 1;
-        if guard > 65536 {
-            break;
-        }
+    if let Some(queue) = task.chldexit_queue() {
+        let _ = queue.wake_up_all();
     }
 }
 
@@ -3042,7 +3031,13 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
                 // Prevents lost-wakeup race where child exits between
                 // add() and set_state(), marking the entry woken but
                 // wake_up_process skips the actual wake (task still RUNNING).
-                cur.wait_chldexit.prepare_to_wait(current, false, true);
+                // The group's child-exit queue. A task without a signal
+                // structure has none to park on, so there is nothing it
+                // could be woken from.
+                let Some(queue) = cur.chldexit_queue() else {
+                    return Err(errno::Errno::NoChild.as_neg_i32());
+                };
+                queue.prepare_to_wait(current, false, true);
 
                 // Recheck after prepare_to_wait (waker may have fired
                 // between the initial scan and prepare_to_wait — a wake of
@@ -3094,7 +3089,7 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
                         });
                     }
                     if need_rescan {
-                        cur.wait_chldexit.finish_wait(current);
+                        queue.finish_wait(current);
                         // The child's wake_up() may have raced our
                         // prepare_to_wait and enqueued us; we are going to
                         // keep running on this CPU — take ourselves back
@@ -3107,7 +3102,7 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
                 // Check for pending signals before sleeping
                 use crate::signal;
                 if signal::signal_pending() {
-                    cur.wait_chldexit.finish_wait(current);
+                    queue.finish_wait(current);
                     crate::sched::dequeue_if_enqueued(cur);
                     // ERESTARTSYS, not EINTR: the signal-delivery path
                     // restarts the wait when the handler is SA_RESTART
@@ -3136,7 +3131,7 @@ pub fn do_wait(pid: i32, status_ptr: *mut i32, options: i32) -> Result<Pid, i32>
 
                 // After wakeup: state is RUNNING (set by wake_up_process).
                 // Clean up waitqueue entry before next iteration.
-                cur.wait_chldexit.finish_wait(current);
+                queue.finish_wait(current);
             } else {
                 // No child processes at all
                 return Err(errno::Errno::NoChild.as_neg_i32());
@@ -3570,7 +3565,13 @@ pub fn do_waitid(
                 }
 
                 // Atomically add to waitqueue AND set INTERRUPTIBLE.
-                cur.wait_chldexit.prepare_to_wait(current, false, true);
+                // The group's child-exit queue. A task without a signal
+                // structure has none to park on, so there is nothing it
+                // could be woken from.
+                let Some(queue) = cur.chldexit_queue() else {
+                    return Err(errno::Errno::NoChild.as_neg_i32());
+                };
+                queue.prepare_to_wait(current, false, true);
 
                 // R9-10: re-check for a zombie AFTER registration (do_wait
                 // has this; the child's deferred notify may have fired
@@ -3597,14 +3598,14 @@ pub fn do_waitid(
                         }
                     });
                     if found_zombie {
-                        cur.wait_chldexit.finish_wait(current);
+                        queue.finish_wait(current);
                         crate::sched::dequeue_if_enqueued(cur);
                         continue;
                     }
                 }
 
                 if crate::signal::signal_pending() {
-                    cur.wait_chldexit.finish_wait(current);
+                    queue.finish_wait(current);
                     // R8-5 (NEW-C2): undo the signal's concurrent enqueue.
                     crate::sched::dequeue_task(cur);
                     // ERESTARTSYS, not EINTR: the signal-delivery path
@@ -3620,7 +3621,7 @@ pub fn do_waitid(
                 crate::sched::schedule();
 
                 // After wakeup: state is RUNNING (set by wake_up_process).
-                cur.wait_chldexit.finish_wait(current);
+                queue.finish_wait(current);
             } else {
                 return Err(errno::Errno::NoChild.as_neg_i32());
             }

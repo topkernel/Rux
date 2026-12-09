@@ -1450,12 +1450,6 @@ pub struct Task {
     robust_list_head: *const u8,
     robust_list_len: usize,
 
-    /// Wait queue for child process exit events
-    ///
-    /// Parent processes wait on this queue when calling wait4/waitpid
-    /// Child process exit wakes up parent via this queue
-    pub wait_chldexit: crate::process::wait::WaitQueueHead,
-
     /// vfork parent task pointer
     ///
     /// When CLONE_VFORK is used, the child stores the parent's task pointer here.
@@ -1984,7 +1978,6 @@ macro_rules! task_field_inits {
             clear_child_tid: ptr::null_mut::<i32>(),
             robust_list_head: ptr::null::<u8>(),
             robust_list_len: 0,
-            wait_chldexit: crate::process::wait::WaitQueueHead::new(),
             vfork_parent: core::sync::atomic::AtomicU64::new(0),
             vfork_done: core::sync::atomic::AtomicU32::new(0),
             brk: core::sync::atomic::AtomicU64::new(0),
@@ -3197,6 +3190,15 @@ impl Task {
     pub fn is_thread_group_leader(&self) -> bool {
         let l = self.group_leader;
         l.is_null() || l as *const Task == self as *const Task
+    }
+
+    /// The queue the threads of this task's group park on in wait4/waitid
+    /// and the exit paths wake when a child of any of them exits or
+    /// stops. It lives in the signal structure, which CLONE_SIGHAND
+    /// (mandatory for CLONE_THREAD) shares across the group. `None` for a
+    /// task without a signal structure.
+    pub fn chldexit_queue(&self) -> Option<&crate::process::wait::WaitQueueHead> {
+        self.signal.as_deref().map(|s| &s.wait_chldexit)
     }
 
     /// Join `member` into this task's thread group (CLONE_THREAD).
@@ -5503,12 +5505,11 @@ pub mod task_offsets {
     // ELF with nm + objdump. Offsets are of the FIELD; the Spinlock word
     // inside Spinlock<T> is at +0 of the field (locked is first).
     #[used]
-    pub static TASK_LOCK_OFFSETS: [usize; 8] = [
+    pub static TASK_LOCK_OFFSETS: [usize; 7] = [
         core::mem::size_of::<Task>(),
         core::mem::offset_of!(Task, dead_threads),
         core::mem::offset_of!(Task, mm_slot_lock),
         core::mem::offset_of!(Task, pending),
-        core::mem::offset_of!(Task, wait_chldexit),
         core::mem::offset_of!(Task, sem_undo),
         core::mem::offset_of!(Task, posix_timers),
         core::mem::offset_of!(Task, rlimits),

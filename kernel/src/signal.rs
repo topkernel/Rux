@@ -530,6 +530,11 @@ pub struct SignalStruct {
     /// thread then reported TBROK "Test killed!" (LTP mq_notify03).
     pub group_exiting: core::sync::atomic::AtomicBool,
     pub group_exit_code: core::sync::atomic::AtomicI32,
+    /// Where the threads of the group park in wait4/waitid until a child
+    /// of any of them exits or stops (the reference's
+    /// signal->wait_chldexit). One queue for the whole group: the exit
+    /// paths wake it without walking the thread ring.
+    pub wait_chldexit: crate::process::wait::WaitQueueHead,
 }
 
 impl SignalStruct {
@@ -552,6 +557,7 @@ impl SignalStruct {
             timer_slack_default_ns: core::sync::atomic::AtomicU64::new(50_000),
             group_exiting: core::sync::atomic::AtomicBool::new(false),
             group_exit_code: core::sync::atomic::AtomicI32::new(0),
+            wait_chldexit: crate::process::wait::WaitQueueHead::new(),
         }
     }
 
@@ -693,6 +699,8 @@ impl Clone for SignalStruct {
             ),
             group_exiting: core::sync::atomic::AtomicBool::new(false),
             group_exit_code: core::sync::atomic::AtomicI32::new(0),
+            // A forked process starts with no waiter.
+            wait_chldexit: crate::process::wait::WaitQueueHead::new(),
         }
     }
 }

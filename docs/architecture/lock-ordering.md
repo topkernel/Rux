@@ -164,6 +164,7 @@ block-scoped to the two counter updates.
 | INV-LOCK-9 | ext4 entry mutations (create, mkdir, mknod, symlink, link, unlink, rmdir, rename) are entered with EXT4_BIG_LOCK held by the caller; the entry mutex is taken under the big lock and every later take of the big lock inside the entry body is a re-entry | debug assertion at each entry (fs/ext4/namei.rs); suite test `kernel create under the big lock`; see "ext4 entry mutex" below |
 | INV-LOCK-10 | The inode cache lock (ICACHE, fs/inode.rs) nests before the page cache's per-inode lock, and only as the read-only dirty probe of the eviction rule (`icache_entry_has_dirty_pages`); the page cache never takes ICACHE | kernel/src/fs/inode.rs; see "Inode cache" below |
 | INV-LOCK-11 | The lock of the attributes map of an inode (`Inode.xattrs`) nests before the lock of its parsed access list (`Inode.acl_access`); the reader that has to parse the list from the map releases the lock of the list first, so the map is never taken under the list | kernel/src/fs/xattr.rs; see "Attributes of an inode" below |
+| INV-LOCK-12 | The process tree lock (task.rs `PROCESS_TREE_LOCK`) is taken in task context only, never from a hardirq or a softirq; the threads parked in wait4/waitid sit on one queue of the thread group (`SignalStruct::wait_chldexit`), so waking them walks no ring and takes no tree lock | kernel/src/process/exit.rs `wake_group_chldexit`; the suite test `the child-exit wait queue of a thread group`; see "Process tree lock" below |
 
 ## Typed lock keys (the hierarchy as types, 2026-10)
 
@@ -350,6 +351,40 @@ mutex is taken in each entry body (a debug assertion, so the suite,
 which runs on a debug build, checks every path it covers); the suite
 test `kernel create under the big lock` (kernel/src/tests/mkdir_unlink.rs)
 drives `ext4::create_file` through the mkdir branch.
+
+### Process tree lock (2026-12-10, INV-LOCK-12)
+
+The process tree lock serializes the children lists, the thread rings
+and the thread count. Its sections are short and every one of them runs
+in task context: fork, exit, wait, the two signal calls that walk the
+group (`kill` and `exit_group`). The lock is taken with interrupts on,
+so a task holding it can be interrupted, and the rule above is what
+keeps that safe: nothing a hardirq or a softirq runs may take it.
+
+The rule was found by breaking it. The exit paths woke the threads
+blocked in wait4 by walking the ring and waking each member's own
+queue, one queue per task, under the tree lock. The RCU callback that
+frees a task's storage re-arms the deferred parent notification
+(`notify_parent_if_any`); that notification is stored in a per-CPU slot
+and delivered at the next context switch on the CPU, and a notification
+that finds the slot occupied is delivered at once — from the softirq.
+A task interrupted while it held the tree lock then watched its own CPU
+spin on the lock forever: `DEADLOCK: spinlock stuck ... locked=<the
+holder CPU + 1>` on every other CPU, the waiter site
+`wake_group_chldexit`, the holder the CPU the word names and the same
+site waiting there (preempt count `0x103`: one lock held by the
+interrupted task, one softirq layer on top). It took the login of the
+Ubuntu desktop once in about six boots, and 18 s of a stress that
+crashes multi-threaded processes while processes and threads churn.
+
+The reference keeps the queue in the signal structure
+(`signal->wait_chldexit`), one for the thread group: CLONE_THREAD
+requires CLONE_SIGHAND, so every thread of a group reaches the same
+queue, a fork's copy of the signal structure starts with an empty one,
+and the exit paths wake it with no ring to walk. With that shape the
+softirq takes no tree lock; the same stress ran 240 s without a
+deadlock line. The suite test `the child-exit wait queue of a thread
+group` pins the sharing.
 
 ### Inode cache (2026-12-08, INV-LOCK-10)
 

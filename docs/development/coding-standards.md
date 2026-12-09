@@ -461,7 +461,20 @@ Rules:
     timers) wedged 4 of 8 boots with `DEADLOCK: spinlock stuck ...
     locked=0x02`, ra in `SigPending::add`. Fixed by `lock_irqsave()`
     everywhere plus `SigQueue::lock_with_room`, which grows the deque
-    before the section.
+    before the section. Softirq context counts the same way, and the
+    cheaper answer can be to take the lock out of it. Incident
+    (2026-12-10): the exit paths woke the waiters of wait4 by walking the
+    thread ring under the process tree lock, one wait queue per task; the
+    RCU callback that frees a task's storage re-arms the deferred parent
+    notification, and the notification finding its per-CPU slot occupied
+    was sent at once, from the softirq. A task interrupted while holding
+    the lock then saw its own CPU spin on it until reboot
+    (`DEADLOCK: ... locked=0x06` on every CPU, the waiter site
+    `wake_group_chldexit`, the holder the CPU the word names; the login
+    of the Ubuntu desktop once in about six, and 18 s of a crash-and-churn
+    stress). The reference keeps one queue for the thread group in the
+    signal structure (`signal->wait_chldexit`); with that the wake takes
+    no tree lock at all and the stress ran 240 s clean.
 14. A function body that an entry point runs under a sleeping lock is
     not called from anywhere else without that lock. The ext4 entry
     bodies (create, mkdir, mknod, symlink, link, unlink, rmdir,
@@ -614,7 +627,11 @@ Review for:
       verdict?
 - [ ] Any lock that an interrupt handler (or something it calls) takes
       while one of its sites acquires it without `lock_irqsave()`? Name
-      the hardirq users of every new shared structure.
+      the hardirq users of every new shared structure. Name the softirq
+      users too: an RCU callback, a deferred notification fired inline, a
+      timer expiry. Is there a call a softirq reaches that walks a list
+      under a task-context lock — and does the reference keep the state
+      so that no walk is needed (a queue shared by the thread group)?
 - [ ] Any count of reserved or pending resources: does it have the
       scope of the pool it guards (per filesystem, per device), and
       does every path that turns the reservation into the real thing
