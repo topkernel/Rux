@@ -383,6 +383,90 @@ pub fn acl_chmod(inode: &Inode, mode: u32) {
     put(inode, posix_acl::XATTR_ACCESS, Some(&posix_acl::to_xattr(list)));
 }
 
+/// The default access list of a directory when it has one.
+pub fn default_list(inode: &Inode) -> Option<List> {
+    let value = inode.xattrs.lock().as_ref().and_then(|m| m.get(posix_acl::XATTR_DEFAULT).cloned());
+    parse_access(value.as_deref())
+}
+
+/// The umask of a task for an entry it creates in `dir`
+/// (`mode_strip_umask`): none when the directory has a default list,
+/// which narrows the mode instead (`acl_create`).
+pub fn umask_for(dir: &Inode, umask: u32) -> u32 {
+    if default_list(dir).is_some() {
+        0
+    } else {
+        umask
+    }
+}
+
+/// The umask of a task for an entry it creates under `path`, whose
+/// directory is not looked up yet.
+pub fn umask_for_path(path: &str, umask: u32) -> u32 {
+    if let Ok((parent, _)) = crate::fs::vfs::path_parent_and_name(path) {
+        if let Ok(found) = crate::fs::vfs::path_lookup(&parent, 0) {
+            if let Some(dir) = &found.inode {
+                return umask_for(dir, umask);
+            }
+        }
+    }
+    umask
+}
+
+/// The lists a new inode takes from its directory (`posix_acl_create`).
+#[derive(Default)]
+pub struct Inherited {
+    /// The access list of the new inode, when it says more than the
+    /// bits of its mode.
+    pub access: Option<List>,
+    /// The default list, for a directory only.
+    pub default: Option<List>,
+}
+
+impl Inherited {
+    pub fn is_empty(&self) -> bool {
+        self.access.is_none() && self.default.is_none()
+    }
+}
+
+/// What an inode created in `dir` with `mode` takes from it
+/// (`posix_acl_create` and `posix_acl_create_masq`): a directory without
+/// a default list hands nothing, and the umask of the task narrows the
+/// mode where it is asked for. With a default list the umask plays no
+/// part: the bits of the mode and the owner, the group and the rest of
+/// the list are narrowed to each other, `mode` becomes what is left, and
+/// the list is kept as the access list of the new inode only when it
+/// still names another user or another group, or has a mask. A
+/// directory takes the default list as it is. A link takes nothing.
+pub fn acl_create(dir: &Inode, mode: &mut u32) -> Result<Inherited, errno::Errno> {
+    let mut inherited = Inherited::default();
+    let kind = *mode & InodeMode::S_IFMT;
+    if kind == InodeMode::S_IFLNK {
+        return Ok(inherited);
+    }
+    let Some(default) = default_list(dir) else {
+        return Ok(inherited);
+    };
+    let mut access: alloc::vec::Vec<Entry> = default.to_vec();
+    if posix_acl::create_masq(&mut access, mode)? {
+        inherited.access = Some(alloc::sync::Arc::from(access));
+    }
+    if kind == InodeMode::S_IFDIR {
+        inherited.default = Some(default);
+    }
+    Ok(inherited)
+}
+
+/// Give a new inode the lists its directory handed it (`ext4_init_acl`).
+pub fn acl_apply(inode: &Inode, inherited: &Inherited) {
+    if let Some(list) = &inherited.default {
+        put(inode, posix_acl::XATTR_DEFAULT, Some(&posix_acl::to_xattr(list)));
+    }
+    if let Some(list) = &inherited.access {
+        put(inode, posix_acl::XATTR_ACCESS, Some(&posix_acl::to_xattr(list)));
+    }
+}
+
 /// getxattr core. `out` is the user buffer length (`size == 0` means "query
 /// the needed size"). Returns the value length on success.
 pub fn get(inode: &Inode, name: &[u8], out: Option<&mut [u8]>) -> Result<usize, errno::Errno> {

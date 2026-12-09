@@ -3861,11 +3861,23 @@ pub fn vfs_mkdir(pathname: &str, mode: u32) -> Result<(), i32> {
     // (prepare_create_mode); mkdir did not, so `mkdir(p, 0777)` under
     // umask 022 came out 0777 — systemd's /run/user landed world-writable
     // (ub2404).
+    // A default access list on the parent narrows the mode in the place
+    // of the umask, and a directory takes the list (`acl_create`).
     let umask = match crate::sched::current() {
         Some(task) => task.get_umask(),
         None => 0o022,
     };
-    let inode_mode = InodeMode::new(InodeMode::S_IFDIR | ((mode & 0o7777) & !umask));
+    let mut new_mode =
+        InodeMode::S_IFDIR | ((mode & 0o7777) & !crate::fs::xattr::umask_for(parent_inode, umask));
+    let inherited = match crate::fs::xattr::acl_create(parent_inode, &mut new_mode) {
+        Ok(inherited) => inherited,
+        Err(e) => {
+            let e = e.as_neg_i32();
+            sbx_mkdir_stage("fs-mkdir", e);
+            return Err(e);
+        }
+    };
+    let inode_mode = InodeMode::new(new_mode);
     let new_inode = match ops.call_mkdir(
         parent_inode.as_ref(),
         name.as_bytes(),
@@ -3923,6 +3935,7 @@ pub fn vfs_mkdir(pathname: &str, mode: u32) -> Result<(), i32> {
             }
         }
     }
+    crate::fs::xattr::acl_apply(&new_inode, &inherited);
 
     // Invalidate negative dentry and cache the new one
     if let Some(ref parent_dentry) = parent_vpath.dentry {
@@ -3988,8 +4001,13 @@ pub fn vfs_mknod(pathname: &str, mode: u32, dev: u64) -> Result<(), i32> {
 
     // INV-VFSOPS-1 dispatcher; unsupported errno is EOPNOTSUPP (the
     // original fn-None branch — callers fall back to legacy paths).
+    // A default access list on the parent narrows the mode in the place
+    // of the umask, and the new inode takes the list (`acl_create`).
+    let mut create_mode = mode & 0o170000 | (mode & 0o7777);
+    let inherited =
+        crate::fs::xattr::acl_create(parent_inode, &mut create_mode).map_err(|e| e.as_neg_i32())?;
     {
-        let inode_mode = crate::fs::inode::InodeMode::new(mode & 0o170000 | (mode & 0o7777));
+        let inode_mode = crate::fs::inode::InodeMode::new(create_mode);
         ops.call_mknod(
             parent_inode.as_ref(),
             name.as_bytes(),
@@ -4007,6 +4025,15 @@ pub fn vfs_mknod(pathname: &str, mode: u32, dev: u64) -> Result<(), i32> {
     // inode here, so the next lookup repopulates it lazily.
     if let Some(ref parent_dentry) = parent_vpath.dentry {
         parent_dentry.remove_child(&name);
+    }
+    // The inode the callback made is not in hand: the node is looked up
+    // to be given what its directory handed it.
+    if !inherited.is_empty() {
+        if let Ok(made) = path_lookup(pathname, LOOKUP_NOFOLLOW) {
+            if let Some(inode) = &made.inode {
+                crate::fs::xattr::acl_apply(inode, &inherited);
+            }
+        }
     }
 
     // inotify: IN_CREATE (named) on the parent.
@@ -5186,12 +5213,8 @@ pub fn mode_strip_sgid(dir_mode_bits: u32, dir_gid: u32, mode: u32) -> u32 {
 /// before the strip decision, or the mandatory-lock-style setgid file
 /// (mode 02777 & ~010) would survive against the caller's interest
 /// (LTP creat09's umask(S_IXGRP) round).
-fn prepare_create_mode(dir_mode_bits: u32, dir_gid: u32, mode: u32) -> u32 {
+fn prepare_create_mode(dir_mode_bits: u32, dir_gid: u32, mode: u32, umask: u32) -> u32 {
     let stripped = mode_strip_sgid(dir_mode_bits, dir_gid, mode & 0o7777);
-    let umask = match crate::sched::current() {
-        Some(task) => task.get_umask(),
-        None => 0o022,
-    };
     stripped & !umask
 }
 
@@ -5537,16 +5560,29 @@ pub fn file_open(filename: &str, flags: u32, mode: u32) -> Result<usize, i32> {
                             )
                         }
                     };
-                    let filtered_mode =
-                        prepare_create_mode(parent_mode_bits, parent_gid, mode);
+                    let umask = match crate::sched::current() {
+                        Some(task) => task.get_umask(),
+                        None => 0o022,
+                    };
+                    // A default access list on the parent narrows the
+                    // mode in the place of the umask (`acl_create`).
+                    let mut create_mode = prepare_create_mode(
+                        parent_mode_bits,
+                        parent_gid,
+                        mode,
+                        crate::fs::xattr::umask_for(&parent_inode, umask),
+                    );
+                    let inherited = crate::fs::xattr::acl_create(&parent_inode, &mut create_mode)
+                        .map_err(|e| e.as_neg_i32())?;
                     // INV-VFSOPS-1 dispatcher; unsupported errno is EACCES
                     // (the original fn-None branch).
                     let new_inode = ops.call_create(
                         &*parent_inode,
                         child_name.as_bytes(),
-                        crate::fs::inode::InodeMode::new(filtered_mode),
+                        crate::fs::inode::InodeMode::new(create_mode),
                         Err(errno::Errno::PermissionDenied),
                     ).map_err(|e| e.as_neg_i32())?;
+                    crate::fs::xattr::acl_apply(&new_inode, &inherited);
                     // Linux inode_init_owner(): a setgid parent hands its
                     // gid to everything created inside it (LTP creat09,
                     // CVE-2018-13405 family).
