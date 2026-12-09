@@ -16,11 +16,15 @@
 //!   drmDropMaster, DRM_IOCTL_MODE_CREATE_DUMB / DESTROY_DUMB,
 //!   drmPrimeHandleToFD, plus mmap() and DMA_BUF_IOCTL_SYNC on the
 //!   exported prime fd.
+//! - an X server on the modesetting driver: drmModeSetCrtc,
+//!   drmModeAddFB2 on a mapped dumb buffer, and drmModeDirtyFB for its
+//!   ShadowFB updates.
 //!
 //! Scanout is backed by the virtio-gpu 2D device: every GEM object that
 //! an atomic commit puts on the primary plane gets its own virtio
 //! RESOURCE_CREATE_2D + ATTACH_BACKING; a flip is TRANSFER_TO_HOST_2D +
-//! (SET_SCANOUT when the resource changes) + RESOURCE_FLUSH.
+//! (SET_SCANOUT when the resource changes) + RESOURCE_FLUSH, and a
+//! DIRTYFB call is the same for the rectangles it names.
 //!
 //! The DRM object model is fixed and tiny (one CRTC/encoder/connector/
 //! primary plane), mirroring how QEMU virtio-gpu presents itself. The
@@ -507,6 +511,9 @@ const DRM_IOCTL_MODE_GETPROPBLOB: u32 = ioc(3, 0xac, 16);
 const DRM_IOCTL_MODE_ADDFB: u32 = ioc(3, 0xae, 28);
 const DRM_IOCTL_MODE_RMFB: u32 = ioc(3, 0xaf, 4);
 const DRM_IOCTL_MODE_PAGE_FLIP: u32 = ioc(3, 0xb0, 24);
+/// struct drm_mode_fb_dirty_cmd: fb_id, flags, color, num_clips (u32
+/// each), clips_ptr (u64).
+const DRM_IOCTL_MODE_DIRTYFB: u32 = ioc(3, 0xb1, 24);
 // Upstream-libdrm encodings of the same two ioctls: libdrm builds
 // MODE_RMFB with _IOR (dir=2) and MODE_PAGE_FLIP with _IOW (dir=1),
 // while the table above used IOWR (dir=3) for both — a real libdrm
@@ -618,8 +625,12 @@ struct DrmState {
     fbs: BTreeMap<u32, FbObject>,
     blobs: BTreeMap<u32, Vec<u8>>,
     /// virtio resource currently bound to scanout 0 (0 = the boot fbdev
-    /// resource owned by the fbdev driver).
+    /// resource owned by the fbdev driver, or none after the CRTC was
+    /// switched off).
     scanout_res: u32,
+    /// Framebuffer the CRTC shows (0 = none). A DIRTYFB call updates its
+    /// framebuffer on the planes showing it, as in the reference.
+    scanout_fb: u32,
     /// Closed handles kept alive for their mappings, waiting for
     /// `gem_retire_pending` (see GemObject::handle_closed).
     retire_pending: BTreeSet<u32>,
@@ -630,6 +641,7 @@ static DRM_STATE: Spinlock<DrmState> = Spinlock::new(DrmState {
     fbs: BTreeMap::new(),
     blobs: BTreeMap::new(),
     scanout_res: 0,
+    scanout_fb: 0,
     retire_pending: BTreeSet::new(),
 });
 
@@ -1099,7 +1111,7 @@ fn trace_ioctl(request: u32, ret: i64) {
         DRM_IOCTL_MODE_ADDFB2 | DRM_IOCTL_MODE_ADDFB => (T_FB, "addfb"),
         DRM_IOCTL_MODE_ATOMIC | DRM_IOCTL_MODE_PAGE_FLIP => (T_ATOMIC, "atomic"),
         DRM_IOCTL_WAIT_VBLANK => (T_VBLANK, "wait_vblank"),
-        DRM_IOCTL_MODE_SETCRTC | DRM_IOCTL_SET_CLIENT_CAP => return,
+        DRM_IOCTL_MODE_SETCRTC | DRM_IOCTL_MODE_DIRTYFB | DRM_IOCTL_SET_CLIENT_CAP => return,
         _ if ret == -25 => (T_UNHANDLED, "ENOTTY"),
         _ => return,
     };
@@ -1161,6 +1173,7 @@ fn drm_ioctl_inner(request: u32, arg: usize) -> i64 {
         DRM_IOCTL_MODE_ADDFB2 => addfb2(arg),
         DRM_IOCTL_MODE_RMFB | DRM_IOCTL_MODE_RMFB_LIBDRM => rmfb(rdu32_or(arg)),
         DRM_IOCTL_MODE_PAGE_FLIP | DRM_IOCTL_MODE_PAGE_FLIP_LIBDRM => page_flip(arg),
+        DRM_IOCTL_MODE_DIRTYFB => dirty_fb(arg),
         DRM_IOCTL_MODE_CREATE_DUMB => create_dumb(arg),
         DRM_IOCTL_MODE_MAP_DUMB => map_dumb(arg),
         DRM_IOCTL_MODE_DESTROY_DUMB => gem_close(rdu32_or(arg)),
@@ -1367,12 +1380,13 @@ fn get_resources(arg: usize) -> i64 {
     0
 }
 
-/// GETCRTC: report the fixed mode, no fb bound initially.
+/// GETCRTC: the fixed mode and the framebuffer on the CRTC, if any.
 fn get_crtc(arg: usize) -> i64 {
     let Some(mut b) = copy_in::<104>(arg, 104) else { return -14 };
     let mode = current_mode();
+    let fb_id = DRM_STATE.lock_irqsave().scanout_fb;
     wru32(&mut b, 12, OBJ_CRTC); // crtc_id
-    wru32(&mut b, 16, 0); // fb_id
+    wru32(&mut b, 16, fb_id);
     wru32(&mut b, 28, 0); // gamma_size
     wru32(&mut b, 32, 1); // mode_valid
     let _ = crate::safety::bytes::write_at(&mut b, 36, mode);
@@ -1382,26 +1396,102 @@ fn get_crtc(arg: usize) -> i64 {
     0
 }
 
-/// SETCRTC: legacy modeset — accept the fixed mode, reject others.
+/// SETCRTC (drm_mode_setcrtc): a legacy modeset, a change of the
+/// framebuffer without one, or — no framebuffer and no mode — the CRTC
+/// switched off. Until 2026-12-09 this only looked at the mode and
+/// answered 0: the framebuffer was never brought to the host, so an X
+/// server on the modesetting driver with ShadowFB (which shows its first
+/// frame here and every later one through DIRTYFB, and never flips) left
+/// the scanout on the boot framebuffer.
+///
+/// struct drm_mode_crtc (uapi): set_connectors_ptr(0) count_connectors(8)
+/// crtc_id(12) fb_id(16) x(20) y(24) gamma_size(28) mode_valid(32) mode(36).
 fn set_crtc(arg: usize) -> i64 {
     let Some(b) = copy_in::<104>(arg, 104) else { return -14 };
+    let count_connectors = rdu32(&b, 8);
+    let fb_id = rdu32(&b, 16);
+    let x = rdu32(&b, 20);
+    let y = rdu32(&b, 24);
     let mode_valid = rdu32(&b, 32);
-    if mode_valid == 0 {
-        return 0; // dpms-off style disable: accept
+    if rdu32(&b, 12) != OBJ_CRTC {
+        return -2; // ENOENT: unknown CRTC
     }
-    let req_h = u16::from_ne_bytes(b[36 + 4..36 + 6].try_into().unwrap()) as u32;
-    // drm_mode_modeinfo field order (uapi): clock, hdisplay, hsync_start,
-    // hsync_end, htotal, hskew, vdisplay... — vdisplay is +14, NOT +10
-    // (+10 is htotal). Reading htotal here rejected every non-square
-    // native mode with EINVAL: gdm's Xorg (1280x800, vdisplay 800 vs
-    // htotal 1360) died in "modeset(0): failed to set mode" and the
-    // greeter retry-looped 11 times per attempt (gdm-hunt, 2026-11-16).
-    let req_v = u16::from_ne_bytes(b[36 + 14..36 + 16].try_into().unwrap()) as u32;
-    let cur = current_mode();
-    if req_h != cur.hdisplay as u32 || req_v != cur.vdisplay as u32 {
-        return -22; // EINVAL: only the native mode is supported
+    // Plane source offsets are 16.16.
+    if x & 0xffff_0000 != 0 || y & 0xffff_0000 != 0 {
+        return -34; // ERANGE
     }
-    0
+    let mut fb_id = fb_id;
+    if mode_valid == 0 && fb_id == 0 {
+        if count_connectors != 0 {
+            return -22; // connectors without a mode or a framebuffer
+        }
+        return disable_crtc();
+    }
+    if mode_valid != 0 && fb_id == u32::MAX {
+        // -1: set the mode with the framebuffer already bound.
+        fb_id = DRM_STATE.lock_irqsave().scanout_fb;
+        if fb_id == 0 {
+            return -22; // the CRTC has no framebuffer
+        }
+    }
+    let Some(fb) = fb_to_show(fb_id).ok() else {
+        return -2; // ENOENT: unknown framebuffer
+    };
+    if mode_valid != 0 {
+        // The display has one mode.
+        let req_h = u16::from_ne_bytes(b[36 + 4..36 + 6].try_into().unwrap()) as u32;
+        // drm_mode_modeinfo field order (uapi): clock, hdisplay, hsync_start,
+        // hsync_end, htotal, hskew, vdisplay... — vdisplay is +14, NOT +10
+        // (+10 is htotal). Reading htotal here rejected every non-square
+        // native mode with EINVAL: gdm's Xorg (1280x800, vdisplay 800 vs
+        // htotal 1360) died in "modeset(0): failed to set mode" and the
+        // greeter retry-looped 11 times per attempt (gdm-hunt, 2026-11-16).
+        let req_v = u16::from_ne_bytes(b[36 + 14..36 + 16].try_into().unwrap()) as u32;
+        let cur = current_mode();
+        if req_h != cur.hdisplay as u32 || req_v != cur.vdisplay as u32 {
+            return -22; // EINVAL: only the native mode is supported
+        }
+        // The framebuffer must cover the mode at (x, y) (drm_crtc_check_viewport).
+        if x.saturating_add(req_h) > fb.width || y.saturating_add(req_v) > fb.height {
+            return -28; // ENOSPC
+        }
+        if count_connectors == 0 {
+            return -22; // a mode without connectors
+        }
+    }
+    if count_connectors != 0 {
+        if mode_valid == 0 || count_connectors > 1 {
+            // The connector count cannot exceed what the device has.
+            return -22;
+        }
+        let connectors_ptr = rdu64(&b, 0) as usize;
+        let connector = match crate::arch::uaccess::access_ok(connectors_ptr, 4)
+            .then(|| crate::arch::uaccess_safe::read_user::<u32>(connectors_ptr))
+        {
+            Some(Some(id)) => id,
+            _ => return -14,
+        };
+        if connector != OBJ_CONNECTOR {
+            return -2; // ENOENT: unknown connector
+        }
+    }
+    present_rect(fb_id, &fb, fb.full(), mode_valid != 0)
+}
+
+/// Switch the CRTC off: the plane shows no framebuffer, which the device
+/// is told by a SET_SCANOUT naming resource 0 (the reference's
+/// virtio_gpu_primary_plane_update without a framebuffer).
+fn disable_crtc() -> i64 {
+    match crate::drivers::gpu::with_gpu_device(|gpu| gpu.disable_scanout(0)) {
+        Some(true) => {
+            let mut st = DRM_STATE.lock_irqsave();
+            st.scanout_res = 0;
+            st.scanout_fb = 0;
+            0
+        }
+        Some(false) => -5,  // EIO
+        None => -19,        // ENODEV
+    }
 }
 
 fn get_encoder(arg: usize) -> i64 {
@@ -2153,112 +2243,193 @@ fn rmfb(fb_id: u32) -> i64 {
 
 // --- page flip ------------------------------------------------------------
 
-/// Display one framebuffer on scanout 0 (the whole atomic model here:
-/// single plane, single CRTC, mode fixed).
-fn present_fb(fb_id: u32) -> i64 {
-    // Snapshot the FB data under the lock, then run the virtio sequence
-    // lock-free (device transactions can take milliseconds under TCG).
-    let (gem, width, height, pitch, vfmt) = {
-        let st = DRM_STATE.lock_irqsave();
-        match st.fbs.get(&fb_id) {
-            Some(fb) => (
-                fb._gem.clone(),
-                fb.width,
-                fb.height,
-                fb.pitch,
-                fb.virtio_format,
-            ),
-            None => return -22,
-        }
-    };
+/// A rectangle of a framebuffer, in framebuffer pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
 
-    // Bring-up content probe (compose-content): is the buffer the
-    // composer wants on screen actually non-zero at flip time? Black
-    // content -> userspace never rendered into this GEM; non-black with
-    // a black screen -> scanout binding. Sample every word (1M volatile
-    // reads ~ a few ms under KVM) for the first 40 flips, then 1-in-10.
-    // `paint` counts pixels that are NEITHER zero NOR the RS clear color
-    // (0xff000000) inside the visible columns — the bootanimation logo
-    // shows up there even when the background is opaque black.
-    static FLIP_TRACE_N: AtomicU32 = AtomicU32::new(0);
-    let ft = FLIP_TRACE_N.fetch_add(1, Ordering::Relaxed);
+const fn damage(x: u32, y: u32, width: u32, height: u32) -> DamageRect {
+    DamageRect { x, y, width, height }
+}
 
-    // (The scanout-binding oracle that used to live here painted a banded
-    // checkerboard into the flipped GEM through kva before the host
-    // transfer — on flips 1..=60 and EVERY 5th flip thereafter, with no
-    // upper bound. It was bring-up tooling for the compose-content hunt,
-    // but as permanent code it overwrote the composer's real frame content
-    // with probe patterns on a cadence, corrupting every long-running
-    // desktop session. Removed; the read-only nz/paint counters above keep
-    // the content-vs-binding diagnosis without touching the buffer.)
+impl DamageRect {
+    /// The part that lies inside `clip`, or None when none of it does.
+    pub(crate) fn clip_to(&self, clip: DamageRect) -> Option<DamageRect> {
+        let x1 = self.x.max(clip.x);
+        let y1 = self.y.max(clip.y);
+        let x2 = (self.x + self.width).min(clip.x + clip.width);
+        let y2 = (self.y + self.height).min(clip.y + clip.height);
+        if x2 <= x1 || y2 <= y1 {
+            return None;
+        }
+        Some(DamageRect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 })
+    }
 
-    // Resource geometry: the GEM's real row pitch. Gralloc allocates
-    // FB buffers width-aligned to 64 pixels (720 content on a 768-pixel
-    // row, pitch 3072), so a resource built at the FB's 720 width makes
-    // QEMU read guest rows 2880 bytes apart — every row drifts 192
-    // bytes and the scanout shows a diagonally sheared frame. Build the
-    // resource at the memory's true geometry and display the FB rect as
-    // a scanout subrect (SET_SCANOUT crops by the resource stride).
-    let res_w = if pitch >= width * 4 && pitch % 4 == 0 && pitch / 4 >= width {
-        pitch / 4
-    } else {
-        width
-    };
+    /// The smallest rectangle holding both.
+    pub(crate) fn merge(self, other: DamageRect) -> DamageRect {
+        let x1 = self.x.min(other.x);
+        let y1 = self.y.min(other.y);
+        let x2 = (self.x + self.width).max(other.x + other.width);
+        let y2 = (self.y + self.height).max(other.y + other.height);
+        DamageRect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
+    }
+}
 
-    let ok = crate::drivers::gpu::with_gpu_device(|gpu| {
-        // First flip of this buffer: create its host-side resource.
-        let mut res = gem.virtio_res.load(Ordering::Acquire);
-        if res == 0 {
-            let id = NEXT_VIRTIO_RES.fetch_add(1, Ordering::Relaxed);
-            if gpu.create_resource_2d_id(id, res_w, height, vfmt).is_none() {
-                return false;
-            }
-            if gpu.attach_backing_id(id, gem.phys, gem.size as u32).is_none() {
-                return false;
-            }
-            gem.virtio_res.store(id, Ordering::Release);
-            res = id;
-        }
-        // Guest RAM -> host resource storage. Full-resource transfer:
-        // row stride res_w*4 == the GEM pitch, so the guest backing is
-        // read linearly, exactly as it is laid out.
-        if !gpu.transfer_to_host_2d_id(res, 0, res_w, height) {
-            return false;
-        }
-        // Bind to scanout when the resource changed since last flip;
-        // the scanout rect is the FB's (sub)rectangle of the resource.
-        let cur = DRM_STATE.lock_irqsave().scanout_res;
-        if cur != res {
-            if !gpu.set_scanout_rect(0, res, width, height, res_w) {
-                return false;
-            }
-            DRM_STATE.lock_irqsave().scanout_res = res;
-        }
-        // Present the displayed rect.
-        gpu.resource_flush_id(res, width, height)
-    });
-    match ok {
-        Some(true) => {
-            static FIRST_FLIP: AtomicU32 = AtomicU32::new(0);
-            if FIRST_FLIP.fetch_add(1, Ordering::Relaxed) == 0 {
-                crate::pr_warn!(
-                    "drm: first page flip on screen (fb {} {}x{})",
-                    fb_id,
-                    width,
-                    height
-                );
-            }
-            0
-        }
-        Some(false) => {
-            crate::pr_warn!("drm: flip to fb {} failed (virtio-gpu error)", fb_id);
-            -5 // EIO
-        }
-        None => {
-            crate::pr_warn!("drm: flip requested but no virtio-gpu device");
-            -19 // ENODEV
+/// What a framebuffer shows: one GEM object, and how its pixels lie in it.
+struct ScanoutFb {
+    gem: Arc<GemObject>,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    virtio_format: u32,
+}
+
+impl ScanoutFb {
+    /// The whole framebuffer.
+    fn full(&self) -> DamageRect {
+        damage(0, 0, self.width, self.height)
+    }
+
+    /// The GEM's width in pixels, which is the resource's. Gralloc
+    /// allocates FB buffers width-aligned to 64 pixels (720 content on a
+    /// 768-pixel row, pitch 3072), so a resource built at the FB's 720
+    /// width makes QEMU read guest rows 2880 bytes apart — every row
+    /// drifts 192 bytes and the scanout shows a diagonally sheared frame.
+    /// The resource takes the memory's true geometry and the scanout
+    /// shows the FB's subrectangle.
+    fn resource_width(&self) -> u32 {
+        if self.pitch >= self.width * 4 && self.pitch % 4 == 0 && self.pitch / 4 >= self.width {
+            self.pitch / 4
+        } else {
+            self.width
         }
     }
+}
+
+/// Framebuffer `fb_id`, or -ENOENT when there is none.
+fn fb_to_show(fb_id: u32) -> Result<ScanoutFb, i64> {
+    let st = DRM_STATE.lock_irqsave();
+    match st.fbs.get(&fb_id) {
+        Some(fb) => Ok(ScanoutFb {
+            gem: fb._gem.clone(),
+            width: fb.width,
+            height: fb.height,
+            pitch: fb.pitch,
+            virtio_format: fb.virtio_format,
+        }),
+        None => Err(-2), // ENOENT
+    }
+}
+
+/// Point scanout 0 at resource `res`, showing framebuffer `fb_id`, unless
+/// it already does and no modeset asks for it again. The state lock is
+/// taken only around the reads and the record: the device transaction in
+/// between can take milliseconds.
+fn bind_scanout(
+    gpu: &crate::drivers::gpu::VirtioGpuDevice,
+    res: u32,
+    fb_id: u32,
+    fb: &ScanoutFb,
+    modeset: bool,
+) -> bool {
+    if !modeset {
+        let st = DRM_STATE.lock_irqsave();
+        if st.scanout_res == res && st.scanout_fb == fb_id {
+            return true;
+        }
+    }
+    // The scanout rectangle is the framebuffer's part of the resource.
+    if !gpu.set_scanout_rect(0, res, fb.width, fb.height, fb.resource_width()) {
+        return false;
+    }
+    let mut st = DRM_STATE.lock_irqsave();
+    st.scanout_res = res;
+    st.scanout_fb = fb_id;
+    true
+}
+
+/// Bring `damage` of framebuffer `fb_id` from guest memory to the host
+/// and present it on scanout 0 — the reference's
+/// virtio_gpu_primary_plane_update for a dumb buffer: TRANSFER_TO_HOST_2D
+/// copies the rectangle, SET_SCANOUT binds the resource when the
+/// framebuffer on the plane changes or a modeset asks for it, and
+/// RESOURCE_FLUSH presents the rectangle. Every step waits for the
+/// device, which is what makes a DIRTYFB call the rate limit the
+/// reference documents for it.
+fn present_rect(fb_id: u32, fb: &ScanoutFb, damage: DamageRect, modeset: bool) -> i64 {
+    let res_w = fb.resource_width();
+    let ok = crate::drivers::gpu::with_gpu_device(|gpu| {
+        // First showing of this buffer: create its host-side resource.
+        let mut res = fb.gem.virtio_res.load(Ordering::Acquire);
+        if res == 0 {
+            let id = NEXT_VIRTIO_RES.fetch_add(1, Ordering::Relaxed);
+            if gpu.create_resource_2d_id(id, res_w, fb.height, fb.virtio_format).is_none() {
+                return false;
+            }
+            if gpu.attach_backing_id(id, fb.gem.phys, fb.gem.size as u32).is_none() {
+                return false;
+            }
+            fb.gem.virtio_res.store(id, Ordering::Release);
+            res = id;
+        }
+        // Guest RAM -> host resource storage. The first row of the
+        // rectangle is at the offset; the next ones lie a resource stride
+        // (res_w * 4, the GEM pitch) apart, as the device reads them.
+        let offset = damage.x as u64 * 4 + damage.y as u64 * fb.pitch as u64;
+        if !gpu.transfer_to_host_2d_rect(
+            res,
+            offset,
+            damage.x,
+            damage.y,
+            damage.width,
+            damage.height,
+        ) {
+            return false;
+        }
+        if !bind_scanout(gpu, res, fb_id, fb, modeset) {
+            return false;
+        }
+        gpu.resource_flush_rect(res, damage.x, damage.y, damage.width, damage.height)
+            == Some(true)
+    });
+    match ok {
+        Some(true) => 0,
+        Some(false) => -5,   // EIO
+        None => -19,         // ENODEV: no virtio-gpu device
+    }
+}
+
+/// Show all of framebuffer `fb_id` on scanout 0 (a page flip or an atomic
+/// commit): the framebuffer is brought to the host whole and bound when
+/// it is not the one on the plane.
+fn present_fb(fb_id: u32) -> i64 {
+    let fb = match fb_to_show(fb_id) {
+        Ok(fb) => fb,
+        Err(e) => return e,
+    };
+    let ret = present_rect(fb_id, &fb, fb.full(), false);
+    if ret == 0 {
+        static FIRST_FLIP: AtomicU32 = AtomicU32::new(0);
+        if FIRST_FLIP.fetch_add(1, Ordering::Relaxed) == 0 {
+            crate::pr_warn!(
+                "drm: first page flip on screen (fb {} {}x{})",
+                fb_id,
+                fb.width,
+                fb.height
+            );
+        }
+    } else {
+        crate::pr_warn!(
+            "drm: showing fb {} failed ({})",
+            fb_id,
+            ret
+        );
+    }
+    ret
 }
 
 fn page_flip(arg: usize) -> i64 {
@@ -2268,6 +2439,112 @@ fn page_flip(arg: usize) -> i64 {
         return -22;
     }
     present_fb(fb_id)
+}
+
+/// _DRM_MODE_FB_DIRTY_ANNOTATE_COPY: the clips come in (source,
+/// destination) pairs, so their count is even.
+const DRM_MODE_FB_DIRTY_ANNOTATE_COPY: u32 = 0x01;
+/// DRM_MODE_FB_DIRTY_FLAGS: the flags the ioctl defines.
+const DRM_MODE_FB_DIRTY_FLAGS: u32 = 0x03;
+/// DRM_MODE_FB_DIRTY_MAX_CLIPS.
+const DRM_MODE_FB_DIRTY_MAX_CLIPS: i32 = 256;
+
+/// DIRTYFB (drm_mode_dirtyfb_ioctl, then the reference's
+/// drm_atomic_helper_dirtyfb and plane update): the caller has written
+/// the rectangles into the framebuffer's storage and asks for them to be
+/// shown. Every plane showing the framebuffer is updated, on the union of
+/// its rectangles cut to the plane's rectangle; no rectangles means the
+/// whole plane. Until 2026-12-09 this answered ENOTTY, so the X server's
+/// ShadowFB updates (a copy into the mapped dumb buffer, then this call;
+/// it never flips) never reached the host.
+fn dirty_fb(arg: usize) -> i64 {
+    let Some(b) = copy_in::<24>(arg, 24) else { return -14 };
+    let fb_id = rdu32(&b, 0);
+    let flags = rdu32(&b, 4) & DRM_MODE_FB_DIRTY_FLAGS;
+    let num_clips = rdu32(&b, 12) as i32;
+    let clips_ptr = rdu64(&b, 16) as usize;
+
+    let showing = {
+        let st = DRM_STATE.lock_irqsave();
+        if !st.fbs.contains_key(&fb_id) {
+            return -2; // ENOENT
+        }
+        st.scanout_fb == fb_id
+    };
+    if (num_clips == 0) != (clips_ptr == 0) {
+        return -22; // EINVAL
+    }
+    if flags & DRM_MODE_FB_DIRTY_ANNOTATE_COPY != 0 && num_clips % 2 != 0 {
+        return -22; // EINVAL: annotated copies come in pairs
+    }
+    if !(0..=DRM_MODE_FB_DIRTY_MAX_CLIPS).contains(&num_clips) {
+        return -22; // EINVAL
+    }
+    if !showing {
+        // No plane shows this framebuffer: nothing to do, and no error.
+        return 0;
+    }
+    let Ok(fb) = fb_to_show(fb_id) else {
+        return -2;
+    };
+    if num_clips == 0 {
+        // No rectangles: the whole plane (drm_atomic_helper_dirtyfb —
+        // "if num_clips is 0 then this helper will do a full plane
+        // update"). Until 2026-12-09 this answered 0 and did nothing, and
+        // a frame the X server reported as a whole was not shown: a
+        // window that had just been mapped stayed invisible until a
+        // later, smaller update covered it.
+        return present_rect(fb_id, &fb, fb.full(), false);
+    }
+    // struct drm_clip_rect: x1, y1, x2, y2 (unsigned short).
+    let mut clips: alloc::vec::Vec<(u16, u16, u16, u16)> = alloc::vec::Vec::new();
+    for i in 0..num_clips as usize {
+        let Some(c) = copy_in::<8>(clips_ptr + i * 8, 8) else {
+            return -14;
+        };
+        clips.push((
+            u16::from_ne_bytes(c[0..2].try_into().unwrap()),
+            u16::from_ne_bytes(c[2..4].try_into().unwrap()),
+            u16::from_ne_bytes(c[4..6].try_into().unwrap()),
+            u16::from_ne_bytes(c[6..8].try_into().unwrap()),
+        ));
+    }
+    let annotate_copy = flags & DRM_MODE_FB_DIRTY_ANNOTATE_COPY != 0;
+    match dirty_union(&clips, annotate_copy, fb.full()) {
+        Some(merged) => present_rect(fb_id, &fb, merged, false),
+        // Nothing of the clips lies on the framebuffer.
+        None => 0,
+    }
+}
+
+/// The union of the dirty rectangles of a DIRTYFB call, each cut to the
+/// framebuffer. An annotated copy names (source, destination) pairs and
+/// only the destinations are dirty (the reference's
+/// convert_clip_rect_to_rect steps over the sources); `None` is an empty
+/// union. No rectangles at all is not an empty union but the whole
+/// framebuffer, which the caller answers without coming here.
+pub(crate) fn dirty_union(
+    clips: &[(u16, u16, u16, u16)],
+    annotate_copy: bool,
+    bounds: DamageRect,
+) -> Option<DamageRect> {
+    let step = if annotate_copy { 2 } else { 1 };
+    let mut merged: Option<DamageRect> = None;
+    for &(x1, y1, x2, y2) in clips.iter().step_by(step) {
+        let clip = damage(
+            x1.min(x2) as u32,
+            y1.min(y2) as u32,
+            x2.saturating_sub(x1) as u32,
+            y2.saturating_sub(y1) as u32,
+        );
+        if let Some(part) = clip.clip_to(bounds) {
+            merged = Some(match merged {
+                None => part,
+                Some(m) => m.merge(part),
+            });
+        }
+    }
+    merged
 }
 
 /// MODE_ATOMIC: walk the OH-layout request arrays, pick up the primary

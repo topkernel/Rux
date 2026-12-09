@@ -1117,6 +1117,17 @@ Rules:
     fixed values.
 25. An attribute of the interface is acted on, not only stored. The
 26. What a program reads through a file is that file's own state. The
+27. A request that passes its checks does what it names. A driver that
+    validates an ioctl and returns 0 without driving the device looks
+    like a working one until someone looks at the hardware:
+    MODE_SETCRTC accepted a mode and returned 0 without a scanout
+    (2026-12-09, drivers/drm), the X server ran on a display that never
+    left the firmware's last line, and no error reached any log. Where
+    the reference sends a command to the device on the request's path,
+    send it; where it cannot be sent, answer the error the reference
+    answers. A request the driver does not implement answers ENOTTY —
+    and a caller that needs it fails silently, so list the requests the
+    image's programs get ENOTTY for.
     reference's evdev keeps one event ring per open file description
     (`struct evdev_client`): every reader of a node is passed every
     event, a read returns whole packets out of the calling file's ring,
@@ -1248,6 +1259,10 @@ Review for:
       is its owner the task (proc_pid_make_inode), or root?
 - [ ] Every errno the change answers: does a test compare it with the
 - [ ] Any node more than one program may open (an event device, a
+- [ ] Any request answered 0: does its path drive the device where the
+      reference's does (a mode set reaches the scanout, a damage report
+      reaches the display)? And which requests does the driver answer
+      ENOTTY that the reference implements?
       device file read by two daemons): is what a read takes kept per
       open file description, so that each reader gets every event
       (suite test `evdev client queues`)? What does the node queue for a

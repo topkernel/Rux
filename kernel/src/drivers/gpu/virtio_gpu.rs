@@ -656,8 +656,10 @@ impl VirtioGpuDevice {
         Some(())
     }
 
-    /// Flush resource to display
-    fn resource_flush(&self, resource_id: u32, rect: &Rect) -> Option<()> {
+    /// Flush a resource rectangle to the display. None: the device did
+    /// not answer; Some(accepted): an error answer means the host showed
+    /// nothing for it.
+    fn resource_flush(&self, resource_id: u32, rect: &Rect) -> Option<bool> {
         let cmd = CmdResourceFlush {
             header: GpuCtrlHeader {
                 hdr_type: cmd::RESOURCE_FLUSH,
@@ -684,26 +686,61 @@ impl VirtioGpuDevice {
         self.send_command(&cmd, core::mem::size_of::<CmdResourceFlush>(),
                          &mut resp, core::mem::size_of::<RespNoData>())?;
 
-        if resp.header.hdr_type != cmd::RESP_OK_NODATA {
-            // RESOURCE_FLUSH may return error, but doesn't affect display
-            // Some implementations only need TRANSFER_TO_HOST_2D
-        }
-
-        Some(())
+        // The device answers an error (an unknown resource, a rectangle
+        // outside it) and shows nothing; the caller decides whether that
+        // is a failure.
+        Some(resp.header.hdr_type == cmd::RESP_OK_NODATA)
     }
 
     /// Transfer an explicit resource's full (0,0,w,h) rect to host
     /// memory — DRM flip path.
     pub fn transfer_to_host_2d_id(&self, resource_id: u32, offset: u64, width: u32, height: u32) -> bool {
-        let rect = Rect { x: 0, y: 0, width, height };
+        self.transfer_to_host_2d_rect(resource_id, offset, 0, 0, width, height)
+    }
+
+    /// Copy the rectangle (x,y,width,height) of an explicit resource from
+    /// the attached backing to the host's copy of it (TRANSFER_TO_HOST_2D).
+    /// `offset` is where the rectangle's first row starts in the backing;
+    /// the host reads the following rows one resource stride apart.
+    pub fn transfer_to_host_2d_rect(
+        &self,
+        resource_id: u32,
+        offset: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let rect = Rect { x, y, width, height };
         self.transfer_to_host_2d(resource_id, offset, &rect).is_some()
     }
 
-    /// Present an explicit resource's full (0,0,w,h) rect — DRM flip
-    /// path.
+    /// Present an explicit resource's full (0,0,w,h) rect. Completed is
+    /// all the flip path asks for (the device may refuse a flush and
+    /// still show the transferred content).
     pub fn resource_flush_id(&self, resource_id: u32, width: u32, height: u32) -> bool {
-        let rect = Rect { x: 0, y: 0, width, height };
-        self.resource_flush(resource_id, &rect).is_some()
+        self.resource_flush_rect(resource_id, 0, 0, width, height).is_some()
+    }
+
+    /// Present the rectangle (x,y,width,height) of an explicit resource
+    /// (RESOURCE_FLUSH): the host repaints it on every scanout that shows
+    /// the resource. True only when the device accepted it.
+    pub fn resource_flush_rect(
+        &self,
+        resource_id: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Option<bool> {
+        let rect = Rect { x, y, width, height };
+        self.resource_flush(resource_id, &rect)
+    }
+
+    /// Show nothing on a scanout (SET_SCANOUT with resource 0).
+    pub fn disable_scanout(&self, scanout_id: u32) -> bool {
+        let rect = Rect::default();
+        self.set_scanout(scanout_id, 0, &rect).is_some()
     }
 
     /// Send command to VirtIO-GPU
