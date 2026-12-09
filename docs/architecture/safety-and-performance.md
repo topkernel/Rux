@@ -5588,3 +5588,115 @@ without a list pays one atomic read on a permission check
    fs group have to be read against the baseline. Gate on tree
    e5bec67b4: x86_64, riscv64 and aarch64 builds rc=0, x86_64 suite
    2940/2940.
+
+## Ubuntu desktop round (2026-12-09/10): the login screen took no
+## keyboard, no pointer was drawn, and a login could stop the machine
+
+**Defects.** All on the x86_64 Ubuntu 24.04 image, 8 CPUs, KVM.
+
+1. drivers/input/evdev.rs: one event ring per node, and a read took one
+   event out of it. systemd-logind reads every device that carries the
+   power keys, so it took each key event of the display manager's X
+   server.
+2. drivers/drm: SETCRTC looked at the mode and answered 0; DIRTYFB was
+   not implemented. The X server, without glamor, sets the mode once and
+   shows every later frame through DIRTYFB: nothing after the first
+   frame reached the display.
+3. kernel/src/fs/sysfs.rs: an attribute's content was taken once at the
+   open and a poll answered "changed" on the first call and never again.
+4. ipc/sysv_shm.rs: IPC_RMID hid a shared memory segment's id at once,
+   where the reference marks a segment that is still attached. GTK
+   removes the id right after attaching and hands it to the X server.
+5. fs/ext4/mod.rs: a truncate to the file's live size wrote a lagging
+   inode-table copy back and regressed the stored size; the next flush
+   discarded the pages past it. Data loss, in safe code: a logic error
+   over three copies of one value, not a memory error. SQLite ends each
+   WAL checkpoint with such a truncate; 8 of 8 runs lost the tail, every
+   call returning 0.
+6. fs/pty.rs: TIOCPKT and the flow control of a terminal were not
+   implemented (ENOTTY), and the slave of a pair was a node the kernel
+   made in /dev instead of a node of the devpts instance. The terminal
+   emulator of GNOME sets packet mode right after posix_openpt and
+   gave the terminal up; grantpt() then failed on the empty instance.
+7. drivers/input/evdev.rs: a "VirtIO Touchscreen" node repeated every
+   pointer move as a touch. The reference has a touchscreen only where
+   the hardware is one. The login screen opened the on-screen keyboard
+   on a focused field and at times took no click.
+8. drivers/drm: the two cursor calls answered ENOTTY. The clicks landed
+   where the user could not see them.
+9. process/exit.rs: the wake of the threads blocked in wait4 walked the
+   thread ring under the process tree lock, and the softirq that
+   re-arms a deferred parent notification reached it. A task interrupted
+   while holding the lock saw its own CPU spin on it until reboot.
+
+**Why they lasted.** The OH image runs none of these paths: no service
+manager polling sysfs, no X server on a ShadowFB, no terminal emulator in
+packet mode, no GTK 4 client sharing memory with the server, no second
+reader of the keyboard node.
+
+**How they were found.** The debug shell on the serial console with a
+script channel; input through the machine-protocol socket with
+screendumps; the X server's own log; the kernel's DEADLOCK lines and
+the preempt count in the RCU stall report; a breakpoint on the ioctl
+handler through the debug stub; a guest probe issuing the same calls.
+For 9, a stress that crashes multi-threaded processes while processes
+and threads churn (`run/rec/stress.sh` in the lane): 18 s into it the
+unfixed tree was wedged, with the holder CPU named by the lock word and
+waiting at `wake_group_chldexit` on its own CPU.
+
+**Fixes.** One commit each, the behavior of the reference: the reader
+state of an event node per open file description; a modeset that shows
+the framebuffer and DIRTYFB that shows the rectangles it names; an
+attribute read on a read from the start, with the notification count
+per description; a removed segment that lives until its last
+attachment; a shortcut that checks every copy of the state; packet mode
+and the flow control of pty.c and n_tty.c; the slave nodes of devpts
+(devpts_acquire, devpts_pty_new, devpts_pty_kill, the mount options);
+the touchscreen node behind `virtio_input.touch_twin=1`; the cursor
+calls as updates of the CRTC's cursor plane; one child-exit wait queue
+per thread group, in the signal structure.
+
+Before and after, one image and one machine (8 CPUs, KVM):
+
+| check | before | after |
+|---|---|---|
+| keyboard at the login screen | no key reached the display manager's X server | the password typed through the machine protocol logs in |
+| screen after the display manager starts | the boot framebuffer | the login screen, 1280x800 |
+| terminal of the desktop | "Failed to open PTY: Inappropriate ioctl for device"; then grantpt() failed on the empty instance | a shell: `uname -a`, `free -h` print |
+| pointer | none: both cursor calls ENOTTY | the arrow of the image's theme, following the moves |
+| on-screen keyboard at the login screen | opened when a field was focused | not opened in 6 logins |
+| crash-and-churn stress of 240 s | deadlocked 18 s in | ran to its end, no deadlock line, no panic |
+| truncate to the current size after an extending write | tail lost, 8 of 8 runs | unit test keeps the pages (image-level run not measured) |
+
+Not measured for this round: the performance tiers. These are
+functional fixes; the paths they touch (the event read, the exit
+notification, the pointer move) are not among the gated domains, and no
+number is claimed for them. One change removes work: waking the waiters
+of wait4 no longer walks the thread ring under the tree lock.
+
+Unit tests, x86_64 suite 3092/3092 (2961 before the round):
+
+| test | asserts |
+|---|---|
+| `evdev client queues` (tests/evdev_clients.rs) | 4 |
+| `drm damage rectangles` (tests/drm_damage.rs) | 18 |
+| `sysfs attribute reads and notifications` | 19 |
+| `ipc shm remove` | 13 |
+| `ext4 truncate to the current size` | 9 |
+| `pty packet mode` | 45 |
+| `pty devpts` | 18 |
+| `the child-exit wait queue of a thread group` | 5 |
+
+**Leftovers.**
+1. Open: GTK 4 applications starting from the overview were still not
+   on screen after fix 4; the X server's answer to their first shared
+   memory image is not verified on the image.
+2. Open: avahi-daemon and gst-plugin-scan die with signal 11 at each
+   session start, and the crash reporter of the image shows a dialog
+   for them.
+3. Open: the cursor plane is not in the plane list; a client that
+   commits it atomically (a Wayland compositor) finds no plane.
+4. Note: the boot mounts devpts at /dev/pts because the minimal systems
+   have no init that mounts anything; the reference leaves it to init.
+5. Open: the display manager fails six session registrations in a row
+   at boot; a login screen left alone for a long time took no typing.
