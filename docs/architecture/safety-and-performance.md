@@ -5469,3 +5469,57 @@ effective id, SECBIT_NOROOT, and the caller left unchanged.
    wrong reading of the image during this round.
 3. Not run: the performance tiers and the riscv64 and aarch64 boot
    checks.
+
+## Status file round (2026-12-09): /proc/[pid]/status printed fixed
+## values and lacked the rows of the reference (irqstack lane)
+
+**Defect.** fs/procfs/pid.rs. Four rows held a value that did not come
+from the task: Umask was 0022, Groups was empty, TracerPid and Seccomp
+were 0, for every task. Twelve rows of the reference were not printed:
+CapAmb, NoNewPrivs, Seccomp_filters, NStgid, NSpid, NSpgid, NSsid,
+VmPin, CoreDumping, THP_enabled, Cpus_allowed and Cpus_allowed_list.
+
+**Why it lasted.** The suite pinned the order of the keys and the shape
+of the values, and no test changed the task and read a row back. The
+one time the wrong row was read it cost a wrong reading: during the
+search for a refused open of the OH image the supplementary groups of a
+service were taken for lost, while getgroups(2) in the guest reported
+them.
+
+**Evidence.**
+1. distributeddata (uid 3012) on the image, read from the guest with
+   the new file: `Umask:\t0002`, `Groups:\t2000 3009 3012 3822 1065 `
+   (the five groups of its configuration), `NStgid:\t691`, `NSpid:\t691`,
+   `NSpgid:\t1`, `NSsid:\t1`, `CapAmb:\t0000000000000000`,
+   `NoNewPrivs:\t0`, `Seccomp_filters:\t0`, `Cpus_allowed:\t0000000f`,
+   `Cpus_allowed_list:\t0-3` (4 CPUs in that boot). Before the change
+   the file printed an empty Groups row for the same task.
+2. The Groups row ends with one space, after the last group or alone
+   when the task has none, as `task_state` prints it.
+3. The first form of the new rows printed `NStgid:\t\t691`: the row
+   value carried a tab of its own behind the tab of the renderer. The
+   guest read showed it; the reference prints `NStgid:` and then one
+   tab per namespace. The test now holds the one-tab form.
+
+**Fix.** 0a926dcf2 reads the umask, the groups, the tracer and the
+seccomp mode from the task; 4165ae59c prints the twelve rows (the pid
+of the thread group and of the task in every pid namespace from the
+initial one to the task's own; the affinity mask in the two forms of
+the reference). Suite test `proc: the status file reports the values of
+the task` (14 checks): each value changed on the task and read back,
+the old file system table put back, the forms of a cpu mask; the key
+order pin of tests/procfs.rs holds the rows of the reference.
+
+**Leftovers.**
+1. FDSize (64), SigQ (0/0), VmData, VmStk, VmExe and VmLib (0 kB) are
+   still fixed values.
+2. VmHWM, VmPTE, RssAnon, RssFile, RssShmem and the two Speculation rows
+   are not printed: nothing counts the peak resident set or the bytes
+   of the page tables, and Rux has no answer to give for the processor
+   it runs on.
+3. NSpgid and NSsid carry one number: a task of a child pid namespace
+   has no number of its own namespace for its process group and its
+   session here.
+4. Not run: the performance tiers and the riscv64 and aarch64 boot
+   checks. Gate on tree 4bea95a74: x86_64, riscv64 and aarch64 builds
+   rc=0, x86_64 suite 2850/2850 (86 lines skipped).

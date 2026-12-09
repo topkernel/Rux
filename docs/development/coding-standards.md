@@ -1080,9 +1080,31 @@ Rules:
     `capset(effective = permitted)` returned 0 (2026-12-09,
     syscall/process.rs, process/task.rs). Suite test `capability sets
     after an exec`.
+24. A file of /proc reports the task, with the rows of the reference in
+    the order of the reference. `task_state`, `task_mem`, `task_sig` and
+    `task_seccomp` (fs/proc/array.c and fs/proc/task_mmu.c) print what
+    the task is: the umask of its file system table, its supplementary
+    groups, the pid of its tracer, its seccomp mode. A row whose value
+    does not come from the task is a defect even where the value looks
+    right. A row the reference prints and the file lacks is a defect of
+    the same kind: a program that reads the file takes a missing row for
+    a task without the property. Incident (2026-12-09, fs/procfs/pid.rs):
+    the Groups row was empty for every task, and during the search for a
+    refused open of the OH image the supplementary groups of a service
+    were taken for lost; they were set and getgroups(2) reported them.
+    The rows for the umask, the groups, the tracer, the seccomp mode and
+    the ambient set now come from the task, and the rows the reference
+    prints and the file lacked are in (suite test `proc: the status file
+    reports the values of the task`; the key order pin holds the rows of
+    the reference). FDSize, SigQ, VmData, VmStk, VmExe, VmLib are still
+    fixed values.
 
 Review for:
 - [ ] Reference implementation consulted (diff cites the function)?
+- [ ] Any row of a /proc file added or changed: is its value read from
+      the task, and does a test change the task and read the row back?
+      Is every row of the reference's file either printed or named where
+      it is not?
 - [ ] Any change to the capability sets across an exec, a setuid, a
       setgid or a capset: are the new sets the reference's formulas
       (`cap_bprm_creds_from_file`, `cap_emulate_setxuid`, `cap_capset`),
