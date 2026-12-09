@@ -89,7 +89,7 @@
     <div class="tbl-wrap"><table>
       <thead><tr><th>页</th><th>内容</th></tr></thead>
       <tbody>
-        <tr><td><a href="tracepoints.html">tracepoint 框架</a></td><td>统一 trace-event 体系(D-15):单声明表、100 事件/17 组、tracefs 文件树与字节格式对齐参考内核、两级门控、成本模型、新增事件流程</td></tr>
+        <tr><td><a href="tracepoints.html">tracepoint 框架</a></td><td>统一 trace-event 体系(D-15):单声明表、100 事件/17 组、tracefs 文件树与字节格式与参考实现的接口一致、两级门控、成本模型、新增事件流程</td></tr>
         <tr><td><a href="perf.html">性能调试</a></td><td>perf_event_open(系统调用 241)面、syscost 普查 + IF=0 EFLAGS 对探针、pbench P1-P7、性能门禁三层与六守护域、fsw</td></tr>
         <tr><td><a href="locks.html">锁调试</a></td><td>类型化锁键(编译期)、等待侧自旋锁死锁检测(D-31)、SPIN·Kani·loom 模型检查;lockdep 对齐状态如实</td></tr>
         <tr><td><a href="memory.html">内存取证</a></td><td>rux:ledger 物理页总分类账、rux:memwatch / rux:allocwatch、OOM 取证块、hung_task/softlockup/sysrq、离线取证</td></tr>
@@ -102,7 +102,7 @@
     <h2 id="log"><span class="anchor">§2</span>内核日志</h2>
     <ul>
       <li><b>串口是首要日志</b>(<code>console=ttyS0</code>):控制台级别默认 6(info),<code>quiet</code> 降到 4(warning),<code>loglevel=N</code> 覆盖;调试级消息只进环形缓冲,<code>dmesg -n 7</code> 让它们上屏。</li>
-      <li><b>级别 0–7</b>与 Linux 一致;宏 pr_emerg!/pr_err!/pr_warn!/pr_info!/pr_debug!(println! = pr_info! 别名);release 构建剔除 pr_debug。</li>
+      <li><b>级别 0–7</b>的取值与语义是兼容面,与参考实现一致;宏 pr_emerg!/pr_err!/pr_warn!/pr_info!/pr_debug!(println! = pr_info! 别名);release 构建剔除 pr_debug。</li>
       <li><b>kmsg 环形缓冲 1 MB</b>:读取途径 /proc/kmsg、syslog(2)、dmesg;<b>devkmsg 策略</b>(/proc/sys/kernel/printk_devkmsg:on|ratelimit|off)只决定控制台呈现多少 —— 环永远全量记录(rux 对 Linux devkmsg 语义的对齐实现)。</li>
       <li><b>持久日志</b>(默认关):panic 日志跨重启幸存于 /var/log/kmsg;崩溃后 debugfs 离线抽取(见 <a href="memory.html#offline">内存取证 §8</a>)。</li>
     </ul>

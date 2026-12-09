@@ -126,7 +126,7 @@
 <h2 id="lessons"><span class="anchor">§6</span>教训:门禁自己也会失效</h2>
 <p>12-01 有一次提交把性能门禁用的计数器改成了配置键,默认关闭;门禁的 make 目标启动的仍是默认内核,不再输出数据。12-09 跑门禁时读到的是两项 FAIL 加四项 SKIP,原因就是没有数据。两条改进:门禁要能识别"没有数据",并且把它报成错误而不是 FAIL;门禁目标自己负责构建带计数器的内核。</p>
 
-    <div class="callout"><a href="spec.html">‹ 规格从哪里来:让模型对着参照写</a> · <a href="index.html">返回专栏</a> · <a href="rules.html">让每个 bug 留下一条规则 ›</a></div>
+    <div class="callout"><a href="spec.html">‹ 规格从哪里来:兼容面与机制层分开</a> · <a href="index.html">返回专栏</a> · <a href="rules.html">让每个 bug 留下一条规则 ›</a></div>
   </article>
   
 </div>

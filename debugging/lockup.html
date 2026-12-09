@@ -107,7 +107,7 @@
     </table></div>
 
     <h2 id="hbp"><span class="anchor">§3</span>硬件数据断点:hbpwatch</h2>
-    <p>启动参数 <code>hbpwatch=0xADDR[,0xADDR...]</code> 在每个在线 CPU 上武装调试寄存器(最多 4 个地址,各监视 8 字节写入),#DB 陷阱报出写入者:被监视字的新值、写入的 CPU 与任务、写入者的栈帧链。这是"谁写了这个字"的标准数据断点工具,对应参考内核的 <code>register_wide_hw_breakpoint</code>。</p>
+    <p>启动参数 <code>hbpwatch=0xADDR[,0xADDR...]</code> 在每个在线 CPU 上武装调试寄存器(最多 4 个地址,各监视 8 字节写入),#DB 陷阱报出写入者:被监视字的新值、写入的 CPU 与任务、写入者的栈帧链。这是"谁写了这个字"的标准数据断点工具(接口与参考实现的 <code>register_wide_hw_breakpoint</code> 一致),陷阱处理与栈帧链的采集是本项目自己的实现。</p>
 
     <h2 id="panic"><span class="anchor">§4</span>panic 与 pstore</h2>
     <ul>

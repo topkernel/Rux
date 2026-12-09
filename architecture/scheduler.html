@@ -120,7 +120,7 @@
     <ul>
       <li><b>vruntime</b> = delta_exec × NICE_0_LOAD / weight,实现为移位乘法 <code>delta × NICE_0_LOAD × inv_weight &gt;&gt; 32</code>(inv_weight = 2³²/weight);NICE_0_LOAD = 1024;SCHED_IDLE 策略实现为 fair 类内权重 3(非独立调度类)。</li>
       <li><b>粒度常量</b>:<code>SCHED_MIN_GRANULARITY_NS = 0.7 ms</code>(同时作为唤醒抢占粒度 —— 被唤醒者须领先正在运行的任务 0.7 ms 以上方触发抢占);<code>SCHED_LATENCY_NS = 6 ms</code> 延迟窗;tick 100 Hz。调度时间片 = min(粒度×nr_running, 6 ms) × 本任务权重 / 总权重,下限为最小粒度。</li>
-      <li><b>放置与睡眠信用</b>:min_vruntime 为单调下界;唤醒/首次入队的放置基点取 avg_vruntime(与 Linux 6.6 fair.c 同构的映射);睡眠任务入队时获得 <code>min_vruntime − 6 ms</code> 的信用下界(睡眠时长在 vruntime 中获得等值补偿,不被清零);lag 钳制至 max(2×时间片, tick) 的 fair 域内。</li>
+      <li><b>放置与睡眠信用</b>:min_vruntime 为单调下界;唤醒/首次入队的放置基点取 avg_vruntime(本项目自己的取法:唤醒与首次入队以平均虚拟时间为基点,同权任务的推进次序因此与主流实现一致);睡眠任务入队时获得 <code>min_vruntime − 6 ms</code> 的信用下界(睡眠时长在 vruntime 中获得等值补偿,不被清零);lag 钳制至 max(2×时间片, tick) 的 fair 域内。</li>
       <li><b>pick 遍历</b>:leftmost 遍历遇到本 CPU 当前不可运行的条目时原地跳过(拒绝原因:所有权 / on_cpu / pick 声明被其他 CPU 持有 / 亲和性 / cgroup 节流),不暂存、不重走,每次启动的时间线变更数因此保持在十几万次。</li>
       <li><b>entity_tick 守卫</b>:单 CPU 密集任务不再于每个 tick 被摘除/重插/重新拣选(对齐 Linux entity_tick 的 nr_running&gt;1 条件)。</li>
     </ul>
@@ -163,7 +163,7 @@
       <li><b>tick</b>:每 CPU 定时器 100 Hz。<code>scheduler_tick()</code> 执行:延迟回收梯推进(reapdrain)、printk 延迟服务与调度事件环排空、softlockup 触摸、schedstat 记账、allocwatch、PREEMPT-LEAK 逐任务抢占计数泄漏窗探测。</li>
       <li><b>内核抢占默认关闭</b>(经由显式 schedule() 调用点自愿让出);<code>kpreempt=1/0</code> 引导参数可武装 irq-exit 抢占钩子;A/B 对 hog 场景读数持平 —— 维持默认关闭。</li>
       <li><b>can_stop_tick 决策树</b>(对齐 Linux core.c 顺序):存在 DL 任务则需要 tick;RR 任务数 &gt;1 需要;纯 FIFO 不需要;CFS 任务数 &gt;1(GRQ 计数加回各 CPU 非空闲 current)需要。</li>
-      <li><b>NOHZ(自适应 tick)</b>:按 Linux tick-sched.c 逐函数映射实现(check_tick_dependency / tick_nohz_stop·restart_sched_tick / tick_nohz_irq_exit / nohz_full= 参数);tick_dep 位集含 POSIX_TIMER/PERF/SCHED/RCU 等;per-rq→GRQ 的结构性映射已登记(0→1 kick 保留为入队边沿的 resched IPI)。x86_64 已接线(LAPIC one-shot),其余架构待跟进。<code>nohz_full=1</code> 实测(nozh 合并记录):对抗负载下 lmbench lat_syscall,null 通过 11/12(main tip 0/10),p1_null 中位 0.050 vs 0.060 µs(−17%),两条调度事件普查基准精确保持。</li>
+      <li><b>NOHZ(自适应 tick)</b>:对外语义与参考实现一致(启动参数 <code>nohz_full=</code>、依赖位的判定、停与重启 tick 的可观察时机),机制层是本项目自己的:每 CPU 一份 tick 状态,依赖位集含 POSIX_TIMER/PERF/SCHED/RCU 等,调度侧的 per-rq→GRQ 映射登记为 D-1(0→1 的 kick 保留为入队边沿的 resched IPI)。x86_64 已接线(LAPIC one-shot),其余架构待跟进。<code>nohz_full=1</code> 实测(nozh 合并记录):对抗负载下 lmbench lat_syscall,null 通过 11/12(main tip 0/10),p1_null 中位 0.050 vs 0.060 µs(−17%),两条调度事件普查基准精确保持。</li>
       <li><b>依赖门控</b>:负载变化时的 tick 依赖重算由 NOHZ_FULL_RUNNING 门控 —— 无门控时 can-stop 判定中对 per-CPU current 的扫描将落入每次 GRQ 持锁的入队路径(p2_ctxsw 1.242→2.149 µs,+73%,门控后消除)。</li>
     </ul>
 

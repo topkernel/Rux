@@ -84,7 +84,7 @@
     <h1>kprobes 与 ftrace</h1>
     <div class="sub">运行时在任意内核函数上插桩:tracefs 的 <code>kprobe_events</code>、函数跟踪器、<code>perf_event_open</code> 与 eBPF · 实现 <code>kernel/src/trace/</code>、<code>kernel/src/bpf/</code>、<code>kernel/src/perf/</code></div>
 
-    <div class="callout"><b>一句话:</b>静态 tracepoint 覆盖预先声明的 100 个观测点(<a href="tracepoints.html">tracepoint 框架</a>);kprobe 与 ftrace 覆盖其余任意函数。接口、文件名与输出格式照参考内核的 tracefs 语义。整组设施由编译期特性 <code>debug-active</code> 编入(<code>DEBUG=1</code> 叠加 debug.toml 后编入并注册控制接口),release 默认不含。</div>
+    <div class="callout"><b>一句话:</b>静态 tracepoint 覆盖预先声明的 100 个观测点(<a href="tracepoints.html">tracepoint 框架</a>);kprobe 与 ftrace 覆盖其余任意函数。接口、文件名与输出格式与参考实现的 tracefs 语义一致(工具链按这个格式读),机制层是本项目自己的。整组设施由编译期特性 <code>debug-active</code> 编入(<code>DEBUG=1</code> 叠加 debug.toml 后编入并注册控制接口),release 默认不含。</div>
 
     <h2 id="engine"><span class="anchor">§1</span>断点-单步-重装引擎</h2>
     <p>kprobes、kretprobes 与 ftrace 共用同一套引擎(D-33):</p>
@@ -119,8 +119,8 @@ echo '-:myprobe' &gt; kprobe_events                   <span class="c"># 先恢�
 
     <h2 id="perfbpf"><span class="anchor">§4</span>perf_event_open 与 eBPF</h2>
     <ul>
-      <li><b>perf_event_open</b>:按参考内核的 <code>perf_event_attr</code> 契约打开计数与采样事件;<code>PERF_TYPE_TRACEPOINT</code> 事件可经 <code>PERF_EVENT_IOC_SET_BPF</code> 挂上 BPF 程序。</li>
-      <li><b>bpf(2)</b>:<code>BPF_MAP_CREATE</code> / <code>MAP_LOOKUP_ELEM</code> / <code>MAP_UPDATE_ELEM</code> / <code>MAP_DELETE_ELEM</code> / <code>MAP_GET_NEXT_KEY</code> / <code>PROG_LOAD</code>,联合体 <code>bpf_attr</code> 的成员偏移与尾部置零前向兼容规则照参考实现。</li>
+      <li><b>perf_event_open</b>:按 <code>perf_event_attr</code> 的 ABI 契约打开计数与采样事件(结构体布局与 ioctl 编号是兼容面);<code>PERF_TYPE_TRACEPOINT</code> 事件可经 <code>PERF_EVENT_IOC_SET_BPF</code> 挂上 BPF 程序。</li>
+      <li><b>bpf(2)</b>:<code>BPF_MAP_CREATE</code> / <code>MAP_LOOKUP_ELEM</code> / <code>MAP_UPDATE_ELEM</code> / <code>MAP_DELETE_ELEM</code> / <code>MAP_GET_NEXT_KEY</code> / <code>PROG_LOAD</code>,联合体 <code>bpf_attr</code> 的成员偏移与尾部置零前向兼容规则由 ABI 规定。</li>
       <li><b>映射</b>:哈希表与数组,每表一把自旋锁,存储在创建时一次分配、从不移动或释放(D-30)。</li>
       <li><b>解释器</b>:参考指令集子集(64 位寄存器、32/64 位 ALU、无符号跳转族、call/exit、1/2/4/8 字节访存、LDDW)。</li>
       <li><b>验证器</b>:寄存器状态、逐次访问的边界检查、除零保护、回边拒绝与复杂度预算、死代码、读前写跟踪。健全性是硬约束:解释器只运行通过验证器的程序(INV-BPF-VERIFIED-1)。</li>

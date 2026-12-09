@@ -126,7 +126,7 @@
 <p><b>现象</b> 登录界面里的 gnome-shell 崩溃。</p>
 <p><b>依据</b> 崩在 libffi 的双映射校验;在 Ubuntu 上,因为挂了 selinuxfs,libffi 一律走 memfd。</p>
 <p><b>根因</b> memfd 的共享映射实际上是私有拷贝,两次映射不是同一块内存。</p>
-<p><b>修复</b> 用一个未链接的内部 tmpfs 文件,加上参考实现的封印检查。合入后登录界面能注册会话。</p>
+<p><b>修复</b> 用一个未链接的内部 tmpfs 文件,加上 memfd 兼容面要求的封印检查(哪些标志合法由 ABI 规定)。合入后登录界面能注册会话。</p>
 
     <div class="callout"><a href="rules.html">‹ 让每个 bug 留下一条规则</a> · <a href="index.html">返回专栏</a> · <a href="incidents.html">事故记录 ›</a></div>
   </article>

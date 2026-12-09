@@ -99,7 +99,7 @@
     <tr><td>11-15</td><td>Five clock fixes rested on a wrong judgement and were all withdrawn</td><td>Write down the observation that would falsify a fix before making it</td></tr>
     <tr><td>11-18</td><td>Starting 4 background agents at once hit the concurrency limit immediately</td><td>The lanes run serially</td></tr>
     <tr><td>11-28</td><td>The run/ directory of the work tree in the editor was deleted: 1,765 untracked files</td><td>Look at the content before any deletion; background commands are written as script files</td></tr>
-    <tr><td>11-28 to 12-03</td><td>Three times, self-invented debug probes went into the kernel</td><td>Only the standard facilities of the reference kernel</td></tr>
+    <tr><td>11-28 to 12-03</td><td>Three times, self-invented debug probes went into the kernel</td><td>Debugging facilities are part of the surface: the interface shape agrees, and no one-off probe is added</td></tr>
     <tr><td>12-04</td><td>A stress test with 16 concurrent runs took the host down</td><td>One virtual machine at a time for stress tests</td></tr>
     <tr><td>12-05</td><td>Inline assembly reading a counter was declared pure; a budget loop became an infinite loop</td><td>New counter assembly is never declared pure</td></tr>
     <tr><td>12-06</td><td>Statements after a return were dropped silently; the whole OpenHarmony system had no logs</td><td>A scan script; brackets checked line by line</td></tr>
@@ -111,7 +111,7 @@
 
 <h2 id="patterns"><span class="anchor">§2</span>Recurring failure patterns</h2>
 <ol>
-  <li>Inventing a mechanism the reference does not have.</li>
+  <li>Reading "the interface must be compatible" as "the implementation must be copied" — or the reverse, inventing semantics on the interface layer.</li>
   <li>Resolving a deeply diverged branch mechanically.</li>
   <li>Deleting or overwriting without looking at the content.</li>
   <li>Pushing without verification.</li>

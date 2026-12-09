@@ -87,7 +87,7 @@
     <div class="sub">The working method behind an operating-system kernel of 450,000 lines written with AI: which practices worked, which ones ended in incidents, and how the pipeline is kept under control. The goal is a skill that other people can use.</div>
 <h2 id="what"><span class="anchor">§1</span>What this column records</h2>
 <p>Rux is an operating-system kernel written in Rust with the ABI of the reference kernel: about 454,000 lines, three architectures (x86_64, riscv64, aarch64), 349 system calls, 1,139 of the 1,869 LTP cases passing. Agents write the code; a person sets the goals, reviews and merges.</p>
-<p>This way of working differs a great deal from conventional development. The model has no long-term memory and every session starts from nothing; it produces a lot of code quickly, but keeps making the same kinds of mistakes: mechanisms the reference does not have, skipped verification, files deleted without looking, process narrative written into documents. This column records the practices that counter them. Every entry comes from something that actually happened.</p>
+<p>This way of working differs a great deal from conventional development. The model has no long-term memory and every session starts from nothing; it produces a lot of code quickly, but keeps making the same kinds of mistakes: reading "the interface must be compatible" as "the implementation must be copied", skipped verification, files deleted without looking, process narrative written into documents. This column records the practices that counter them. Every entry comes from something that actually happened.</p>
 
 <h2 id="how"><span class="anchor">§2</span>How to read it</h2>
 <ul>
@@ -101,7 +101,7 @@
   <thead><tr><th>Article</th><th>Question it answers</th></tr></thead>
   <tbody>
     <tr><td><a href="workflow.html">How the work is organized</a></td><td>how code, branches, virtual machines and images stop colliding when several agents work at once</td></tr>
-    <tr><td><a href="spec.html">Where the specification comes from</a></td><td>how to get a compatible implementation out of a model instead of an impression of one</td></tr>
+    <tr><td><a href="spec.html">Where the specification comes from</a></td><td>how the compatibility surface is fixed, how free the mechanism layer is, how divergences are registered</td></tr>
     <tr><td><a href="gates.html">Gates instead of trust</a></td><td>which checks go to machines, and how the numbers stay honest</td></tr>
     <tr><td><a href="rules.html">Every bug leaves a rule</a></td><td>how a fixed mistake is kept from coming back</td></tr>
     <tr><td><a href="debugging.html">Debugging method</a></td><td>how to get from a symptom to a root cause without blaming the wrong code</td></tr>
@@ -113,7 +113,7 @@
 <h2 id="ten"><span class="anchor">§4</span>The ten practices that matter most</h2>
 <ol>
   <li>Make the specification executable: the ABI, the test list, unmodified distribution images. A machine decides what is correct.</li>
-  <li>Build a new feature against the reference implementation, function by function; do not invent mechanisms.</li>
+  <li>Match the compatibility surface, keep your own mechanisms: the call numbers, the semantics, the structure layouts and the file formats must agree; the internals need not, and a better design is kept and registered as a divergence.</li>
   <li>Every bug fixed leaves behind a rule or a gate.</li>
   <li>Anything a script can decide is not left to human review.</li>
   <li>Numbers: the latest reading only, the configuration stated, comparisons only on one machine.</li>
@@ -131,7 +131,7 @@
   <thead><tr><th>Part</th><th>Content</th><th>Source</th></tr></thead>
   <tbody>
     <tr><td>Workflow</td><td>work trees, commit series, recovery after an interruption, resource discipline</td><td><a href="workflow.html">How the work is organized</a></td></tr>
-    <tr><td>Specification</td><td>the steps of building against the reference, how divergences are registered</td><td><a href="spec.html">Where the specification comes from</a></td></tr>
+    <tr><td>Specification</td><td>how the compatibility surface is fixed, how free the mechanism layer is, how divergences are registered</td><td><a href="spec.html">Where the specification comes from</a></td></tr>
     <tr><td>Gates</td><td>the pre-merge checklist with its scripts, baseline discipline</td><td><a href="gates.html">Gates instead of trust</a></td></tr>
     <tr><td>Rule base</td><td>the ban list with its origins, coding rules organized by bug class</td><td><a href="rules.html">Every bug leaves a rule</a></td></tr>
     <tr><td>Debugging procedure</td><td>the steps from symptom to root cause, the table of instrument traps</td><td><a href="debugging.html">Debugging method</a></td></tr>

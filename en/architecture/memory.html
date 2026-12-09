@@ -141,7 +141,7 @@
 
     <h2 id="kstack"><span class="anchor">§6</span>Packed kernel-stack slab (D-2, x86_64)</h2>
     <ul>
-      <li><b>vmalloc kernel stacks with a guard page</b>: a 16 KiB stack per task, mapped in a dedicated vmalloc arena with an unmapped guard page below it — an overflow is at once a locatable page fault instead of a silent write through the neighbouring stack; stacks are released after a grace period. The stack size matches the reference kernel's THREAD_SIZE.</li>
+      <li><b>vmalloc kernel stacks with a guard page</b>: a 16 KiB stack per task, mapped in a dedicated vmalloc arena with an unmapped guard page below it — an overflow is at once a locatable page fault instead of a silent write through the neighbouring stack; stacks are released after a grace period. The stack is 16 KiB (the size the mainstream distributions use, so the numbers are comparable); the guard page and the vmalloc arena are this project's own design.</li>
       
       <li>Known costs: the side-table leaf lock sits on the fast path; 6.7% per-block tail waste.</li>
     </ul>

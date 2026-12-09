@@ -84,7 +84,7 @@
     <h1>kprobes and ftrace</h1>
     <div class="sub">Instrumenting any kernel function at run time: tracefs <code>kprobe_events</code>, the function tracers, <code>perf_event_open</code> and eBPF · implemented in <code>kernel/src/trace/</code>, <code>kernel/src/bpf/</code>, <code>kernel/src/perf/</code></div>
 
-    <div class="callout"><b>In one line:</b> the static tracepoints cover the 100 declared observation points (<a href="tracepoints.html">the tracepoint framework</a>); kprobes and ftrace cover every other function. The interface, file names and output formats follow the reference kernel's tracefs semantics. The whole group is compiled in by the <code>debug-active</code> feature (<code>DEBUG=1</code> merges debug.toml, which compiles it in and registers the control interface) and is absent from release builds.</div>
+    <div class="callout"><b>In one line:</b> the static tracepoints cover the 100 declared observation points (<a href="tracepoints.html">the tracepoint framework</a>); kprobes and ftrace cover every other function. The interface, file names and output formats agree with the reference's tracefs semantics (the toolchain reads them in that shape); the mechanism behind them is this project's own. The whole group is compiled in by the <code>debug-active</code> feature (<code>DEBUG=1</code> merges debug.toml, which compiles it in and registers the control interface) and is absent from release builds.</div>
 
     <h2 id="engine"><span class="anchor">§1</span>The breakpoint-step-rearm engine</h2>
     <p>kprobes, kretprobes and ftrace share one engine (D-33):</p>
@@ -119,8 +119,8 @@ echo '-:myprobe' &gt; kprobe_events                   <span class="c"># the inst
 
     <h2 id="perfbpf"><span class="anchor">§4</span>perf_event_open and eBPF</h2>
     <ul>
-      <li><b>perf_event_open</b>: counting and sampling events under the reference <code>perf_event_attr</code> contract; a <code>PERF_TYPE_TRACEPOINT</code> event takes a BPF program through <code>PERF_EVENT_IOC_SET_BPF</code>.</li>
-      <li><b>bpf(2)</b>: <code>BPF_MAP_CREATE</code> / <code>MAP_LOOKUP_ELEM</code> / <code>MAP_UPDATE_ELEM</code> / <code>MAP_DELETE_ELEM</code> / <code>MAP_GET_NEXT_KEY</code> / <code>PROG_LOAD</code>, with the union'd <code>bpf_attr</code> at the reference member offsets and its tail-zero forward-compatibility rule.</li>
+      <li><b>perf_event_open</b>: counting and sampling events under the <code>perf_event_attr</code> ABI contract (the structure layout and the ioctl numbers are the compatibility surface); a <code>PERF_TYPE_TRACEPOINT</code> event takes a BPF program through <code>PERF_EVENT_IOC_SET_BPF</code>.</li>
+      <li><b>bpf(2)</b>: <code>BPF_MAP_CREATE</code> / <code>MAP_LOOKUP_ELEM</code> / <code>MAP_UPDATE_ELEM</code> / <code>MAP_DELETE_ELEM</code> / <code>MAP_GET_NEXT_KEY</code> / <code>PROG_LOAD</code>, with the union'd <code>bpf_attr</code> at the member offsets and the tail-zero forward-compatibility rule the ABI prescribes.</li>
       <li><b>Maps</b>: hash maps and arrays, one spinlock per map, storage allocated once at creation and never moved or freed (D-30).</li>
       <li><b>Interpreter</b>: the reference ISA subset (64-bit registers, 32/64-bit ALU, the unsigned jump family, call/exit, 1/2/4/8-byte memory access, LDDW).</li>
       <li><b>Verifier</b>: register state, per-access bounds, division-by-zero protection, back-edge rejection with a complexity budget, dead code, read-before-write tracking. Soundness is the hard constraint: the interpreter only ever runs programs that passed it (INV-BPF-VERIFIED-1).</li>

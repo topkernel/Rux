@@ -126,7 +126,7 @@
 <p><b>Symptom</b> gnome-shell crashed in the login screen.</p>
 <p><b>Evidence</b> The crash was in libffi's check that two mappings alias; on Ubuntu, libffi always takes the memfd path because selinuxfs is mounted.</p>
 <p><b>Root cause</b> A shared memfd mapping was in fact a private copy, so the two mappings were not the same memory.</p>
-<p><b>Fix</b> An unlinked internal tmpfs file, with the sealing check of the reference. After the merge the login screen can register a session.</p>
+<p><b>Fix</b> An unlinked internal tmpfs file, with the sealing check that the memfd compatibility surface requires (which flags are legal is set by the ABI). After the merge the login screen can register a session.</p>
 
     <div class="callout"><a href="rules.html">‹ Every bug leaves a rule</a> · <a href="index.html">Back to the column</a> · <a href="incidents.html">Incident record ›</a></div>
   </article>

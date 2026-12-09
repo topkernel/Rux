@@ -86,7 +86,7 @@
     <div class="sub">kernel/src/ipc/ + net/unix.rs · binder、PI futex、SysV/POSIX MQ、AF_UNIX —— 机制、锁模型与实测数据 · 语境:OpenHarmony 服务网格(~80 服务集合)在 /data 挂载后全量运行 · 依据:docs/architecture/binder-parity-audit.md、design-divergences.md(D-14)</div>
 
     <h2 id="binder"><span class="anchor">§1</span>binder(kernel/src/ipc/binder.rs,14,144 行)</h2>
-    <p>binder 是 OpenHarmony 服务网格的核心传输:全部系统服务注册(samgr)、服务调用与 hilog 数据面均经此通道。实现按 Linux 6.6 binder.c 的语义逐函数对齐,并有专项对齐审计(binder-parity-audit.md)约束后续变更:<b>每处改动必须引用其镜像的 Linux 函数与行号</b>。</p>
+    <p>binder 是 OpenHarmony 服务网格的核心传输:全部系统服务注册(samgr)、服务调用与 hilog 数据面均经此通道。<b>UAPI 是兼容面</b>:命令集、ioctl 编号、结构体布局与事务语义必须与参考实现一致,否则用户态的 binder 库不认。<b>机制层由本项目设计</b>:锁模型、缓冲区分配与回收、唤醒策略都是自己的实现(单全局自旋锁、节点与引用的对象模型、失败回复的清扫)。专项对齐审计(binder-parity-audit.md)约束的是<b>对外可见的语义差</b>:<b>每处改动必须说明它影响兼容面的哪一条</b>,而不是抄了哪一行。</p>
     <ul>
       <li><b>协议</b>:版本 8(BINDER_VERSION ioctl 返回);BC_* 全集(TRANSACTION/REPLY、FREE_BUFFER、INCREFS/ACQUIRE/RELEASE/DECREFS 及 DONE 对、REGISTER/ENTER/EXIT_LOOPER、DEAD_BINDER_DONE、TRANSACTION_SG/REPLY_SG);BR_* 全集(ERROR/TRANSACTION/REPLY/DEAD_REPLY/TRANSACTION_COMPLETE/NOOP/SPAWN_LOOPER/FAILED_REPLY 等)。</li>
       <li><b>flat_binder_object 跨进程翻译</b>:BINDER_TYPE_{WEAK_}BINDER/_HANDLE 的节点/引用握手(BR_INCREFS → BC_INCREFS_DONE)工作;BINDER_TYPE_FD/FDA/PTR 部分落地 —— FDA fd 生存期为开放项(发送即安装会在未投递事务上遗留幽灵 fd,审计已记录在案)。</li>

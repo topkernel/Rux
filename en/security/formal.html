@@ -145,7 +145,7 @@
 
     <h2 id="sync"><span class="anchor">§6</span>The mirror-sync discipline: proofs pinned to the proven code</h2>
     <ul>
-      <li>The verify crate mirrors proven algorithms by hand; <b>drift between the mirror and the kernel source fails the build</b> (scripts/verify_sync_check.py, per-function equivalence normalization) — a proof cannot silently stop covering its code as the kernel evolves; make verify/make kani/make miri and CI all run the sync check first.</li>
+      <li>The verify crate mirrors proven algorithms by hand; <b>drift between the mirror and the kernel source fails the build</b> (scripts/verify_sync_check.py: a per-function equivalence normalization between this repository's verification copy and the kernel source) — a proof cannot silently stop covering its code as the kernel evolves; make verify/make kani/make miri and CI all run the sync check first.</li>
       <li>State-machine extractions (mutex_model.rs) additionally require the state-transition table to change in the <b>same commit</b> as the kernel implementation.</li>
     </ul>
 

@@ -129,7 +129,7 @@ Level 2b 进程树          Level 2c  inode          Level 2d  dcache</code></pr
     </ul>
 
     <h2 id="semantics"><span class="anchor">§5</span>锁语义政策</h2>
-    <div class="callout"><b>锁/同步原语的语义完全参照Linux 内核,不自创。</b>"不可睡眠调用者持锁"一类问题在调用点重构(trylock/推迟),不给锁加路径。公平性设计争议(如"自旋 2 秒再强抢")已被裁决否决,相关实验分支永不合并。</div>
+    <div class="callout"><b>锁与同步原语的用户态可见语义是对齐面,与参考实现一致;锁本身怎么实现是自由面。</b>"不可睡眠调用者持锁"一类问题在调用点重构(trylock/推迟)——改的是调用点,不是给锁加一条参考实现没有的路径。公平性设计争议(如"自旋 2 秒再强抢")已被裁决否决,相关实验分支永不合并:那个方案改变了可观察的阻塞语义。</div>
   </article>
 </div>
 </main>

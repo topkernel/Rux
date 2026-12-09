@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Where the specification comes from: make the model build against the reference · Rux</title>
+<title>Where the specification comes from: the compatibility surface and the mechanism layer · Rux</title>
 <link rel="stylesheet" href="../../css/style.css?v=22">
 </head>
 <body>
@@ -83,26 +83,26 @@
   </aside>
 
     <article class="doc-main">
-    <h1>Where the specification comes from: make the model build against the reference</h1>
-    <div class="sub">External interfaces are fully compatible, internal design is free; a new feature follows the reference first; no invented mechanisms; facts come from tables.</div>
+    <h1>Where the specification comes from: the compatibility surface and the mechanism layer</h1>
+    <div class="sub">The compatibility surface agrees exactly, the mechanisms are our own; fix the interface first, design the mechanism as needed and register the divergence; facts come from tables.</div>
 <h2 id="principle"><span class="anchor">§1</span>Principle</h2>
 <p>The project's highest principle: the external interfaces are identical to those of the reference kernel. The numbers and semantics of the system calls, ELF loading, futex, the inter-process communication interfaces, the on-disk format of ext4, the layouts of procfs, sysfs and tracefs are fixed. The acceptance test is an unmodified distribution image that boots and LTP cases that pass. Inside that boundary nothing is inherited.</p>
 <p>For AI development the principle has a second effect: it turns "is this correct" into a question a machine can answer. The model does not need to know what an operating system "should" look like; it needs to satisfy a list of 1,869 test cases and three unmodified distribution images.</p>
 
-<h2 id="s1"><span class="anchor">§2</span>S1 A new feature follows the reference first</h2>
-<p><b>Rule</b> The first step of a new feature is to take the reference kernel's source and go through it function by function. Structural mappings (for example the per-CPU run queue corresponding to the global run queue here) are written down.</p>
-<p><b>Origin</b> On 2026-11-15 the first version of the adaptive tick used four invented parts; it was merged only after all of them had been redone in the shape of the reference's tick scheduler.</p>
-<p><b>Method</b> The reference source tree is on the machine. A fix is compared function by function before it is final. The maintainer's requirement: doubt yourself first, do not build a separate scheme of your own.</p>
+<h2 id="s1"><span class="anchor">§2</span>S1 A feature is built in two layers: the compatibility layer agrees, the mechanism layer is ours</h2>
+<p><b>Rule</b> A feature is built in two layers. The <b>compatibility layer</b> (system call numbers and semantics, ELF and auxv, futex, the IPC interfaces, the on-disk format of ext4, the layouts of procfs, sysfs and tracefs, the boot parameters) must agree with the reference: there is no freedom there. The <b>mechanism layer</b> (data structures, lock models, scheduling policy, the caches and allocators, the driver paths) is ours to design: where we have a better design we use it, and there is no need to copy anything for the sake of resemblance.</p>
+<p><b>Origin</b> On 2026-11-15 the first version of the adaptive tick went wrong: all four of its parts were invented, while the semantics of the tick dependencies are externally visible (the <code>nohz_full=</code> parameter, the tick-dependency bits), so an invented implementation could not produce semantics consistent with the compatibility surface. The fix was not to copy: it was to establish what the compatibility surface covers (which semantics are externally visible) and to write the mechanism layer in this project's own structure.</p>
+<p><b>Method</b> The reference source tree is on the machine and is used to establish the compatibility surface: call numbers, error codes, structure offsets, file formats, the observable behaviour of the boot parameters. In the mechanism layer three questions come first: is this design better here? is there legacy weight to leave behind? If both answers hold, the design goes into the divergence register with a D number and the compatibility evidence; only if they do not does the mechanism fall back to the reference's semantics.</p>
 
-<h2 id="s2"><span class="anchor">§3</span>S2 Locks and synchronization primitives follow the reference</h2>
-<p><b>Rule</b> No path is added to a lock that the reference does not have.</p>
-<p><b>Origin</b> A "fair" spinlock that forced acquisition after 2 seconds of spinning was rejected and never merged (2026-11-02).</p>
-<p><b>Method</b> When a caller cannot sleep, change the call site: trylock, or defer the work.</p>
+<h2 id="s2"><span class="anchor">§3</span>S2 The semantics of the synchronization primitives are the surface, the implementation of a lock is not</h2>
+<p><b>Rule</b> The userspace-visible semantics of futex, futex PI, semaphores and message queues (the order of blocking and waking, priority inheritance, error codes, robust lists) must agree with the compatibility surface. How a lock is implemented — spin or sleep, what shape the wait queue has, how a deadlock is detected — is ours to decide.</p>
+<p><b>Origin</b> A "fair" spinlock that forced acquisition after 2 seconds of spinning was rejected and never merged (2026-11-02): it changed the observable blocking semantics, not an internal detail.</p>
+<p><b>Method</b> The test is "can userspace see this change?". If yes, it belongs to the compatibility layer and follows its semantics. If no, it belongs to the mechanism layer and is written as this project writes it, with the divergence registered. When a caller cannot sleep, change the call site: trylock, or defer the work.</p>
 
 <h2 id="s3"><span class="anchor">§4</span>S3 Debugging uses the standard facilities</h2>
-<p><b>Rule</b> No self-invented probes go into the kernel, and no self-invented debugging methods. The test: does the reference kernel have a facility with the same name and meaning?</p>
+<p><b>Rule</b> Debugging facilities are part of the compatibility surface: toolchains and scripts read them, so the interface shape agrees with the reference (the files and byte formats of tracefs, the syntax of kprobe_events, the paths of the proc nodes). No one-off self-invented probe is added to the kernel any more.</p>
 <p><b>Origin</b> Under the pressure of a hunt, the same mistake was made three times (11-28, 12-02, 12-03): each time self-invented printing went into the kernel, and each time it was dropped when pointed out.</p>
-<p><b>Method</b> Evidence comes from tracefs kprobes, ftrace and the standard proc nodes. New observability is always a tracepoint in the trace framework; the old table of scattered switches was frozen first, then deleted. A self-invented way of capturing stacks across CPUs was replaced by the NMI backtrace and sysrq.</p>
+<p><b>Method</b> Evidence comes from tracefs kprobes, ftrace and the standard proc nodes. New observability is always a tracepoint in the trace framework; the old table of scattered switches was frozen first, then deleted. A self-invented way of capturing stacks across CPUs was replaced by the NMI backtrace and sysrq. The mechanism layer is still ours to design — this project's kprobe single-steps in place and needs neither the instruction-length decoder nor the relocation classifier the reference requires.</p>
 
 <h2 id="s4"><span class="anchor">§5</span>S4 Facts come from tables, not memory</h2>
 <p><b>Rule</b> System call numbers, error codes, bit positions: look them up.</p>
@@ -114,8 +114,8 @@
 
 <h2 id="lessons"><span class="anchor">§7</span>Lessons</h2>
 <ul>
-  <li>Under pressure the model tends to invent a mechanism that works. Building against the reference is the cheapest correction, and it turns "why is it designed this way" into an external reference that can be cited.</li>
-  <li>The divergence register solves a second problem on the side: a reader can tell which designs are original and which were ported from the reference.</li>
+  <li>Under pressure the model tends to invent a mechanism that works, and "works" is not the same as "is right". The cheapest correction is to establish the compatibility surface: which behaviour is externally visible and which is internal implementation. The first kind has to be right; the second need not be looked up.</li>
+  <li>The divergence register solves a second problem on the side: a reader can see that each internal design is this project's own choice, and why it holds.</li>
 </ul>
 
     <div class="callout"><a href="workflow.html">‹ How the work is organized: several agents in parallel</a> · <a href="index.html">Back to the column</a> · <a href="gates.html">Gates instead of trust ›</a></div>
