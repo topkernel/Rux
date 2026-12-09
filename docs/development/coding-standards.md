@@ -99,6 +99,24 @@ Rules:
    carries the option and fails on an instruction that writes EFLAGS or
    NZCV; it runs in `make verify` and in the smoke workflow, and its
    table is the reviewed list: a new instruction goes in by hand.
+9. A value that a compatible format stores in parts is read and
+   written as one value, in every part. The ext4 inode keeps the owner
+   id and the group id in two 16-bit halves each (`i_uid`/`i_gid`, and
+   `l_i_uid_high`/`l_i_gid_high` in osd2), as it keeps the block count,
+   the size of a regular file and the ACL block number. The in-memory
+   form holds the whole value; the conversion between the two forms is
+   the only code that knows the halves, and nothing else casts an id to
+   a narrower type on its way to or from the disk. Incident
+   (2026-12-09, fs/ext4/inode.rs): the owner and the group id were read
+   and written as the low half alone, and a new file took the low half
+   of its creator's id. The applications of the OH image have ids of
+   20000000 and above (the launcher: 100 x 200000 + 10013), so every
+   file of theirs reported the owner 21533. The image's own logs named
+   both ids (`fileStat.uid:21533, bundleInfo.uid:20010013`), and the
+   bytes of the inode on the disk had the high half. The suite had no
+   file with such an id. Suite test `ext4 owner ids above 65535`:
+   the conversion, two inodes of the image as bytes, chown and create
+   on the root filesystem with the inode table slot read back.
 
 Review for:
 - [ ] Does any diff add/modify a struct that feeds container_of? If
@@ -120,6 +138,10 @@ Review for:
 - [ ] Any new or changed `asm!` block: when it carries
       `preserves_flags`, does no instruction in it write the flags
       register? Run `python3 scripts/asm_flags_gate.py`.
+- [ ] Any code that moves a field of an on-disk or wire-format
+      structure that the format splits (ext4 owner and group ids,
+      block count, file size): does it go through the one conversion,
+      and does a test use a value that needs every part?
 
 ## 2. Memory safety and ownership
 
@@ -531,6 +553,22 @@ Rules:
     poll that only reads (`evdev_file_poll`) and by the collect/deliver
     split the tasklet and the reader share (`collect_events`,
     `deliver_events` in drivers/input/mod.rs).
+18. A reference of the current task (`sched::current()`) is taken, used
+    and dropped before anything runs that may take it again. The
+    reference is exclusive, so while it lives the compiler may assume
+    that nothing else reaches the task: a write made through it before
+    a call that reads the task through a reference of its own can be
+    dropped as a store nobody sees, and a read after the call can be
+    answered from the value written. Incident (2026-12-09, the suite
+    test `ext4 owner ids above 65535`): the test changed the ids of the
+    current task and kept the reference across `file_open`; the file
+    came out owned by 0 while the test's own read-back showed the ids
+    it had written, in two versions of the test. A third version that
+    differed by two more reads passed 26 runs. The machine code was not
+    read; that the compiler dropped the write is the explanation that
+    fits the rule and the three versions. Change a field through a
+    reference that is dropped before the next call, and read it back
+    through a reference taken afterwards.
 
 Review for:
 - [ ] New lock nesting documented in lock-ordering.md?
@@ -585,6 +623,9 @@ Review for:
       does it move events or wake a waiter? `sys_epoll_wait` calls it
       with the epoll `entries` lock held and interrupts off, so a wake
       from inside it re-enters that lock on its holder.
+- [ ] Any reference of the current task that lives across a call which
+      may take the reference itself (a file operation, a wake, a
+      permission check)? Take it, use it, drop it.
 
 ## 4. Scheduler and task lifecycle
 

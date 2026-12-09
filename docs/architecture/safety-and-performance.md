@@ -5276,3 +5276,99 @@ suite 2809/2809 (2706 without this change).
    start leaves six sessions in state closing.
 5. The udev round's leftover 1 is closed by this round.
 
+## Owner id round (2026-12-09): an ext4 owner id above 65535 was read as
+## its low half, and the launcher of the OH image came up without its
+## application icons (irqstack lane)
+
+**Defect.** fs/ext4/inode.rs and fs/ext4/namei.rs. The ext4 inode keeps
+the owner id and the group id in two 16-bit halves each: `i_uid` and
+`i_gid`, and `l_i_uid_high` and `l_i_gid_high` in osd2 (bytes 120 to
+124 of the inode). The conversions between the disk form and the
+in-memory form read and wrote the low half alone, a new file stored the
+low half of its creator's ids, and chown stored the low half of the new
+ids. The in-memory form held 16 bits too. A file owned by 20010013
+reported the owner 21533, which is 20010013 mod 65536. The reference
+reads and writes both halves (`__ext4_iget`, `ext4_fill_raw_inode`).
+
+**Why it lasted.** Nothing in the suite, the probes or the images the
+project builds owns a file with an id above 65535. The applications of
+the OH image have ids of 20000000 and above (the id of an application
+is the user id times 200000 plus its number; the launcher's is
+20010013). The access check of a directory compares the caller's id
+with the owner the filesystem reports, so the launcher was refused its
+own directories, mode 0700 and 0770.
+
+**Evidence.**
+1. The bytes on the disk were right. `userdata.img`, inode 524669
+   (`/data/app/el1/100/base/com.ohos.launcher`, a 0700 directory): bytes
+   2 to 4 are `1d 54` and bytes 120 to 124 are `31 01 31 01`, owner and
+   group 0x0131541d. e2fsprogs `debugfs` reports `User: 20010013`.
+2. The image named both ids (tree c597da419, console boot): AMS
+   `GenerateAbilityRequest end, app name: com.ohos.launcher ... uid:
+   20010013`; BMS `path: /data/app/el1/100/database/com.ohos.launcher
+   uid is not same, fileStat.uid:21533, bundleInfo.uid:20010013`;
+   BMSInstalld `uid or gid are not same, uid:21533 vs 20010013`; the
+   launcher `create dir /data/storage/el1/base/haps/phone_launcher/files
+   failed, errno is 13`, `RdbStoreManager --> queryGridLayoutInfo
+   error:{}`, `queryDesktopApplication error:{}`.
+3. Boots of the scratch image on the console driver: 8 CPUs, KVM, the
+   relative mouse, the swipe 8 s after the lock screen. A home screen
+   counts as showing the icons when the first row of the home screen
+   has more than 500 pixels brighter than 235 in every colour (the icon
+   faces and labels). Every screenshot was judged again with this count.
+
+| tree | boots that reached the home screen | with the application icons |
+|---|---|---|
+| c597da419 (ib1, ib2, ib4, ib5, ib7 to ib10, ic1 to ic3, it-2.5, it-7, it-15, it-30, it-60) | 17 | 1 (ib3) |
+| with the fix (ow21 to ow25, ow27 to ow210, dg3, ld11 to ld16) | 16 | 15 |
+
+4. With the fix the image logs no owner mismatch (boot dg2: 0 lines of
+   `uid is not same` and of `uid or gid are not same`). The launcher's
+   own errors changed: the mkdir failure with errno 13 and the failed
+   database queries are gone, and `ls -ldn` in the guest reports the
+   owner 20010013 for the two launcher directories. What the launcher
+   still logs at level E (114 lines in boot dg5; 0 at level F) names
+   other missing pieces: 35 times `Get overlay paths from bms failed`,
+   15 times `open qos node failed, errno = 2`, 8 times a failed ashmem
+   name, 8 times a missing resource, 3 times an empty result set of
+   the settings provider.
+5. The first count of the fixed tree said 0 of 9. The check then took
+   three fixed pixels, one of them in the second row of the home screen;
+   the launcher now puts four applications into the dock and leaves the
+   second row empty, so the pixel fell on the wallpaper. The boots were
+   right, the check was not.
+
+**Fix.** 283ee89c8: the in-memory inode holds a 32-bit id, and
+`Ext4InodeOnDisk::uid`, `gid`, `set_uid` and `set_gid` are the one
+place that knows the halves; chown, create and both write paths go
+through them. Suite test `ext4 owner ids above 65535` (19 checks): the
+conversion, two inodes of the image as bytes, chown and create on the
+root filesystem with the inode table slot read back as bytes, and the
+inode allocator on its own.
+
+**Leftovers.**
+1. Open: boot ow25 (lock screen after 24 s, the slowest of the 16)
+   showed a plain blue picture 20 s after the swipe, without icons and
+   without the dock, and the kernel dumped the launcher (58 threads,
+   the first eight in futex waits) in that boot. Who sent the signal is
+   not looked up; a start of the launcher that ran into a timeout of
+   the image is the guess.
+2. The launcher lays the home screen out in two ways between boots
+   before the fix (two rows and an empty dock on ib3; the dock alone on
+   ib1), and in one way after it (one row of 7 and 4 in the dock). The
+   layout comes from the launcher's database; which state of it selects
+   the layout is not read.
+3. Open: `errno is 13` is still in the log of the image after the fix
+   (316 lines in boot dg5, 212 in boot dg6), all of the form
+   `SqliteConnection: InnerOpen:db not exist errno is 13`, from three
+   or four processes that are gone by the time the guest shell can
+   look (their ids differ between the boots). Which processes and
+   which databases is not looked up.
+4. Open, not scanned: the first form of the new test held the
+   reference of the current task across a file operation and the
+   compiler could drop its change (coding standards, chapter 3, rule
+   18). Whether kernel code outside the tests holds such a reference
+   across a call that takes the reference again was not searched for.
+5. Not run: the performance tiers and the riscv64 and aarch64 boot
+   checks. Gate on tree 483126146: x86_64, riscv64 and aarch64 builds
+   rc=0, x86_64 suite 2828/2828 (86 lines skipped).
