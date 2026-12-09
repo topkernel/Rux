@@ -358,6 +358,8 @@ pub mod writeback_inode;
 #[cfg(feature = "unit-test")]
 pub mod ext4_owner_ids;
 #[cfg(feature = "unit-test")]
+pub mod capability_exec;
+#[cfg(feature = "unit-test")]
 pub mod sysfs_links;
 #[cfg(feature = "unit-test")]
 pub mod evdev_props;
@@ -797,6 +799,10 @@ pub fn run_all_tests() {
     // ext4 owner ids above 65535 (tests/ext4_owner_ids.rs): both halves
     // of the id on chown, on create and on every read back.
     ext4_owner_ids::test_ext4_owner_ids();
+
+    // The capability sets an exec gives the new program
+    // (tests/capability_exec.rs).
+    capability_exec::test_capability_exec();
 
     test_group_start("sysfs_links");
     sysfs_links::test_sysfs_links_resolve_from_their_directory();

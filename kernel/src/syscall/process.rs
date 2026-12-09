@@ -928,23 +928,23 @@ fn do_execve(pathname: &str, argv: &[alloc::string::String], envp: &[alloc::stri
                 }
 
                 if !is_setuid && !is_setgid {
-                    // Normal exec capability transition. Root keeps a full
-                    // permitted+effective set (Linux: euid==0 → pP' |= bset,
-                    // pE' = pP'); non-root computes effective from
-                    // inheritable ∪ ambient.
-                    let ambient = cred.cap_inheritable
-                        .intersect(cred.cap_bounding)
-                        .intersect(cred.cap_permitted);
-                    if cred.euid == 0 {
-                        cred.cap_permitted = cred.cap_permitted.union(cred.cap_bounding);
-                        cred.cap_effective = cred.cap_permitted;
-                    } else {
-                        cred.cap_effective = cred.cap_permitted.intersect(
-                            cred.cap_inheritable.union(ambient)
-                        );
-                    }
-                    // Clear ambient for non-setuid exec
-                    cred.cap_ambient = Cap::EMPTY;
+                    // The reference's exec transition for a file without
+                    // file capabilities and without the setuid and setgid
+                    // bits: pP' = pA' (the bounding set and the inheritable
+                    // set join for root), pE' = pA' (pP' for root), and the
+                    // ambient and the inheritable set stay. The old code
+                    // kept the permitted set of the caller, so a service
+                    // that init had switched from root to its own id with
+                    // the keep-caps bit (every OH service) exec'd with the
+                    // full permitted set and could capset it back into
+                    // effect.
+                    let (permitted, effective) = cred.exec_capability_sets();
+                    cred.cap_permitted = permitted;
+                    cred.cap_effective = effective;
+                    // SECBIT_KEEP_CAPS does not survive an exec; its lock
+                    // does.
+                    cred.securebits &= !crate::process::task::SECBIT_KEEP_CAPS;
+                    cred.keepcaps = false;
                 }
 
                 // AT_SECURE / secureexec. Linux semantics: 1 only when the

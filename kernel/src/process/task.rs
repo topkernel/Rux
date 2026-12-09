@@ -750,6 +750,11 @@ pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
 /// SECURE_KEEP_CAPS=4 — NOT the raw X values).
 pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
 pub const SECBIT_NO_SETUID_FIXUP_LOCKED: u32 = 1 << 3;
+/// SECBIT_NOROOT (bit 0): root gets no capabilities from being root.
+pub const SECBIT_NOROOT: u32 = 1 << 0;
+/// SECBIT_KEEP_CAPS_LOCKED (bit 5): the lock survives an exec; the bit
+/// it locks does not.
+pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
 
 impl Cred {
     /// Create credential for init (PID 0) / kernel threads.
@@ -794,6 +799,44 @@ impl Cred {
             || (self.securebits
                 & (SECBIT_NO_SETUID_FIXUP | SECBIT_NO_SETUID_FIXUP_LOCKED))
                 != 0
+    }
+
+    /// The permitted and the effective set an exec gives the new program
+    /// when the file takes no setuid or setgid bit. No file capabilities
+    /// are kept on Rux, so the file's permitted and inheritable set are
+    /// both empty, and this is the reference's `cap_bprm_creds_from_file`
+    /// reduced to that case:
+    ///
+    /// ```text
+    /// pP' = (X & fP) | (pI & fI) | pA'    = pA'
+    /// pE' = pA', or pP' when the new effective id is root
+    /// pA' = pA, pI' = pI
+    /// ```
+    ///
+    /// Root, meaning the new effective or real id is 0 with SECBIT_NOROOT
+    /// off, brings the bounding set and the inheritable set into pP'
+    /// (`handle_privileged_root`); only an effective id of 0 makes pE' the
+    /// whole of pP'. For the others the inheritable set reaches nothing
+    /// without a file that carries it: a program that needs a capability
+    /// after an exec has it in the ambient set.
+    pub fn exec_capability_sets(&self) -> (crate::security::capability::Cap, crate::security::capability::Cap) {
+        use crate::security::capability::Cap;
+        let root_privileged = self.securebits & SECBIT_NOROOT == 0;
+        let mut permitted = Cap::EMPTY;
+        let mut effective_is_root = false;
+        if root_privileged && (self.euid == 0 || self.uid == 0) {
+            permitted = self.cap_bounding.union(self.cap_inheritable);
+        }
+        if root_privileged && self.euid == 0 {
+            effective_is_root = true;
+        }
+        permitted = permitted.union(self.cap_ambient);
+        let effective = if effective_is_root {
+            permitted
+        } else {
+            self.cap_ambient
+        };
+        (permitted, effective)
     }
 
     /// Create credential with no capabilities (for user processes).
