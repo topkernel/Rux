@@ -29,6 +29,7 @@ pub mod extent;
 pub mod namei;
 pub mod journal;
 pub mod csum;
+pub mod xattr;
 pub mod htree;
 pub mod htree_write;
 
@@ -3717,6 +3718,18 @@ pub fn create_vfs_inode_in(
     );
     inode.ops = Some(&EXT4_INODE_OPS);
     inode.private_data = Some(fs_ptr as *mut u8);
+
+    // The attributes on the disk, for getxattr and listxattr: in the
+    // attribute block when the inode names one, and in the inode itself
+    // when the inode size leaves room after the extra fields. A place
+    // that does not read leaves the inode without its attributes.
+    if ext4_inode.file_acl != 0 || fs.inode_size as usize > 160 {
+        if let Ok(attrs) = xattr::read(fs, ino, ext4_inode.file_acl) {
+            if !attrs.is_empty() {
+                *inode.xattrs.lock() = Some(attrs.into_iter().collect());
+            }
+        }
+    }
 
     // Cache a copy of the Ext4Inode in sb field (boxed, leaked pointer)
     // This avoids re-reading from disk on every read/write/stat/lseek
