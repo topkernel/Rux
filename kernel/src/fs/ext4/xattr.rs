@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 use crate::errno::Errno;
 use crate::fs::bio;
 use crate::fs::ext4::Ext4FileSystem;
+use crate::fs::posix_acl;
 
 /// EXT4_XATTR_MAGIC: the first word of both places.
 const MAGIC: u32 = 0xEA02_0000;
@@ -272,7 +273,17 @@ pub fn read(
     for place in [block_entries(fs, file_acl)?, ibody_entries(fs, ino)?] {
         for entry in place {
             if let Some(name) = full_name(entry.index, &entry.name) {
-                map.insert(name, entry.value);
+                // The two access lists are kept on the disk in their short
+                // form; the attribute has eight bytes per entry. One that
+                // does not read, or is empty, is no list.
+                let value = match entry.index {
+                    2 | 3 => match posix_acl::from_disk(&entry.value) {
+                        Ok(list) => posix_acl::to_xattr(&list),
+                        Err(_) => continue,
+                    },
+                    _ => entry.value,
+                };
+                map.insert(name, value);
             }
         }
     }

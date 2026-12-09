@@ -3602,16 +3602,13 @@ pub fn path_parent_and_name(path: &str) -> Result<(String, String), i32> {
 ///
 /// Check MAY_WRITE permission on a parent inode for directory modification operations.
 fn check_parent_write_permission(parent_inode: &Inode) -> Result<(), i32> {
-    let inode_mode = parent_inode.mode.bits() as u16;
-    let inode_uid = parent_inode.uid.load(core::sync::atomic::Ordering::Relaxed);
-    let inode_gid = parent_inode.gid.load(core::sync::atomic::Ordering::Relaxed);
     let cred = if let Some(task) = crate::sched::current() {
         task.cred().clone()
     } else {
         crate::process::task::Cred::new_init()
     };
     if !crate::fs::permission::generic_permission(
-        inode_mode, inode_uid, inode_gid,
+        parent_inode,
         crate::fs::permission::MAY_WRITE, &cred,
     ) {
         return Err(errno::Errno::PermissionDenied.as_neg_i32());
@@ -3624,16 +3621,13 @@ fn check_parent_write_permission(parent_inode: &Inode) -> Result<(), i32> {
 /// (may_create/may_delete check MAY_WRITE|MAY_EXEC). Review 5.1 (low):
 /// check_parent only checked MAY_WRITE.
 fn check_parent_exec_permission(parent_inode: &Inode) -> Result<(), i32> {
-    let inode_mode = parent_inode.mode.bits() as u16;
-    let inode_uid = parent_inode.uid.load(core::sync::atomic::Ordering::Relaxed);
-    let inode_gid = parent_inode.gid.load(core::sync::atomic::Ordering::Relaxed);
     let cred = if let Some(task) = crate::sched::current() {
         task.cred().clone()
     } else {
         crate::process::task::Cred::new_init()
     };
     if !crate::fs::permission::generic_permission(
-        inode_mode, inode_uid, inode_gid,
+        parent_inode,
         crate::fs::permission::MAY_EXEC, &cred,
     ) {
         return Err(errno::Errno::PermissionDenied.as_neg_i32());
@@ -5002,16 +4996,13 @@ pub fn vfs_truncate(pathname: &str, new_size: i64) -> Result<(), i32> {
     }
 
     // Permission check: need write access
-    let inode_mode = inode.mode.bits() as u16;
-    let inode_uid = inode.uid.load(Ordering::Relaxed);
-    let inode_gid = inode.gid.load(Ordering::Relaxed);
     let cred = if let Some(task) = crate::sched::current() {
         task.cred().clone()
     } else {
         crate::process::task::Cred::new_init()
     };
     if !crate::fs::permission::generic_permission(
-        inode_mode, inode_uid, inode_gid,
+        inode,
         crate::fs::permission::MAY_WRITE, &cred,
     ) {
         return Err(errno::Errno::PermissionDenied.as_neg_i32());
@@ -7467,12 +7458,8 @@ pub fn vfs_utimensat_ex(
             return Err(errno::Errno::OperationNotPermitted.as_neg_i32());
         }
         // Fuzz forms need write permission (inode_permission MAY_WRITE).
-        let inode_mode = inode.mode.bits() as u16;
-        let inode_gid = inode.gid.load(Ordering::Relaxed);
         if !crate::fs::permission::generic_permission(
-            inode_mode,
-            inode_uid,
-            inode_gid,
+            inode,
             crate::fs::permission::MAY_WRITE,
             &cred,
         ) {

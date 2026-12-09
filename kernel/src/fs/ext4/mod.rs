@@ -3729,6 +3729,8 @@ pub fn create_vfs_inode_in(
                 *inode.xattrs.lock() = Some(attrs.into_iter().collect());
             }
         }
+        // The access list, when one of the attributes is it.
+        crate::fs::xattr::load(&inode);
     }
 
     // Cache a copy of the Ext4Inode in sb field (boxed, leaked pointer)

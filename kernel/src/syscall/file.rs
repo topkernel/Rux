@@ -2780,11 +2780,7 @@ pub fn sys_faccessat(args: SyscallArgs) -> i64 {
     match crate::fs::vfs::path_lookup(&full_path, 0) {
         Ok(vfs_path) => {
             if let Some(inode) = &vfs_path.inode {
-                let inode_mode = inode.mode.bits() as u16;
-                let inode_uid = inode.uid.load(core::sync::atomic::Ordering::Relaxed);
-                let inode_gid = inode.gid.load(core::sync::atomic::Ordering::Relaxed);
-
-                if !crate::fs::permission::generic_permission(inode_mode, inode_uid, inode_gid, may_mask, &cred) {
+                if !crate::fs::permission::generic_permission(inode, may_mask, &cred) {
                     return -(errno::EACCES as i64);
                 }
             }
