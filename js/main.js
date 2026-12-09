@@ -150,22 +150,37 @@
     tio.observe(term);
   }
 
-  // 开机短片:进入视口后才加载(preload="none");系统要求减少动效时留给读者手动播放
+  // 开机短片:临近视口时开始加载(preload="none",给慢速链路留出下载时间),
+  // 进入视口后播放一次;播完停在最后一帧,暂停和进度条由读者用控制条操作。
+  // 系统要求减少动效时不自动播放。
   document.querySelectorAll('video.clip').forEach(function (v) {
     if (reduced || !('IntersectionObserver' in window)) {
       v.removeAttribute('autoplay');
       v.setAttribute('controls', '');
+      v.preload = 'metadata';
       return;
     }
-    var vio = new IntersectionObserver(function (entries) {
-      entries.forEach(function (en) {
-        if (!en.isIntersecting) return;
-        vio.disconnect();
-        v.load();
-        var playing = v.play();
-        if (playing && playing.catch) playing.catch(function () {});
-      });
-    }, { rootMargin: '240px' });
-    vio.observe(v);
+    var loaded = false;
+    function ensureLoaded() {
+      if (loaded) return;
+      loaded = true;
+      v.load();
+    }
+    var near = new IntersectionObserver(function (entries) {
+      if (!entries.some(function (en) { return en.isIntersecting; })) return;
+      near.disconnect();
+      ensureLoaded();
+    }, { rootMargin: '900px' });
+    var seen = new IntersectionObserver(function (entries) {
+      if (!entries.some(function (en) { return en.isIntersecting; })) return;
+      seen.disconnect();
+      ensureLoaded();
+      // 读者已经按过播放或暂停的,不再替他开始
+      if (!v.paused || v.currentTime > 0) return;
+      var playing = v.play();
+      if (playing && playing.catch) playing.catch(function () {});
+    }, { threshold: 0.35 });
+    near.observe(v);
+    seen.observe(v);
   });
 })();

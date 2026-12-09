@@ -18,9 +18,9 @@ No patches, no recompiles, no shims.
 
 Documentation: **[English](https://topkernel.github.io/Rux/en/)** · **[中文](https://topkernel.github.io/Rux/)**
 
-<img src="docs/images/oh-boot-to-clock-2026-12-09.gif" width="720" alt="Terminal on the host: make oh-run builds the kernel, the VM starts, OpenHarmony boots to its lock screen, a swipe unlocks it, and the clock application opens from a tap on its icon">
+<img src="docs/images/oh-boot-to-clock-2026-12-09-realtime.gif" width="720" alt="Terminal on the host: make oh-run builds the kernel, the VM starts, OpenHarmony boots to its lock screen, a swipe unlocks it, and the clock application opens from a tap on its icon">
 
-<sub>`make oh-run` at 3× speed: the kernel is built, the VM starts, OpenHarmony is unlocked, the clock opens.</sub>
+<sub>`make oh-run`: the build at 6× speed, then real time from the kernel banner on — the VM starts, OpenHarmony comes up to its lock screen, a swipe unlocks it, the clock opens.</sub>
 
 </div>
 
