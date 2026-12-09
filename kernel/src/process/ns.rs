@@ -12,8 +12,10 @@
 //!   pid (`Task::ns_local_pid`) plus the ns pointer; kill/wait translate
 //! - `NetNamespace`   — stub (devices/addresses stay global)
 //! - `IpcNamespace`   — stub (SysV IPC objects stay global)
-//! - `UserNamespace`  — stub (uid/gid mapping is identity; only the initial
-//!   namespace is truly supported)
+//! - `UserNamespace`  — the uid and gid maps are kept and written through
+//!   /proc/[pid]/{uid_map,gid_map} under the reference's rules
+//!   (process/idmap.rs); credentials and file owners are not translated
+//!   through them yet
 //!
 //! `None` in a Task ns slot means "initial namespace" — every accessor
 //! falls back to the lazily created init instance, so boot-time tasks and
@@ -26,8 +28,9 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use super::idmap::IdMap;
 use crate::sync::spinlock::Spinlock;
 
 // ============================================================================
@@ -365,13 +368,61 @@ pub struct IpcNamespace {
     pub inum: u64,
 }
 
-/// User namespace stub. uid/gid mapping is identity (kernel uid == ns uid);
-/// only the initial namespace is supported. A new instance exists purely so
-/// /proc shows a distinct ns and CLONE_NEWUSER does not fail.
+/// A user namespace. The uid and gid maps are kept here and written once
+/// through /proc/[pid]/uid_map and gid_map (process/idmap.rs, the
+/// reference's map_write). What a task's credentials and a file's owner
+/// mean in another namespace is not translated through them yet: a
+/// task's ids are those of the initial namespace everywhere.
 pub struct UserNamespace {
     pub inum: u64,
-    #[allow(dead_code)] // structural (identity mapping stub)
     pub parent: Option<Arc<UserNamespace>>,
+    /// ns->owner and ns->group: the effective uid and gid of the task
+    /// that made the namespace.
+    pub owner: u32,
+    pub group: u32,
+    /// The maps, each written once; empty until then. The initial
+    /// namespace maps every id to itself.
+    pub uid_map: Spinlock<IdMap>,
+    pub gid_map: Spinlock<IdMap>,
+    /// USERNS_SETGROUPS_ALLOWED: inherited from the parent, and cleared
+    /// for good by writing "deny" to /proc/[pid]/setgroups before the gid
+    /// map exists.
+    pub setgroups_allowed: AtomicBool,
+    /// ns->parent_could_setfcap: the task that made the namespace held
+    /// CAP_SETFCAP in the parent. Without it the namespace cannot be
+    /// given the parent's uid 0 (verify_root_map).
+    pub parent_could_setfcap: bool,
+}
+
+impl UserNamespace {
+    /// create_user_ns: a child of `parent` (None is the initial
+    /// namespace, whose map is every id to itself), owned by the task
+    /// whose effective uid and gid are given.
+    pub fn new(
+        parent: Option<Arc<UserNamespace>>,
+        owner: u32,
+        group: u32,
+        parent_could_setfcap: bool,
+    ) -> Self {
+        let (uid_map, gid_map, setgroups_allowed) = match &parent {
+            None => (IdMap::full(), IdMap::full(), true),
+            Some(p) => (
+                IdMap::default(),
+                IdMap::default(),
+                p.setgroups_allowed.load(Ordering::Acquire),
+            ),
+        };
+        Self {
+            inum: alloc_ns_inum(),
+            parent,
+            owner,
+            group,
+            uid_map: Spinlock::new(uid_map),
+            gid_map: Spinlock::new(gid_map),
+            setgroups_allowed: AtomicBool::new(setgroups_allowed),
+            parent_could_setfcap,
+        }
+    }
 }
 
 // ============================================================================
@@ -460,10 +511,7 @@ pub fn init_user_ns() -> Arc<UserNamespace> {
     if let Some(ns) = guard.as_ref() {
         return ns.clone();
     }
-    let ns = Arc::new(UserNamespace {
-        inum: alloc_ns_inum(),
-        parent: None,
-    });
+    let ns = Arc::new(UserNamespace::new(None, 0, 0, false));
     *guard = Some(ns.clone());
     ns
 }
@@ -578,8 +626,14 @@ pub fn current_ipc_ns() -> Arc<IpcNamespace> {
 #[allow(dead_code)] // public API surface for upcoming net/ipc/user routing
 pub fn current_user_ns() -> Arc<UserNamespace> {
     crate::sched::current()
-        .and_then(|t| t.ns_user.clone())
+        .map(|t| task_user_ns(t))
         .unwrap_or_else(init_user_ns)
+}
+
+/// The user namespace a task is in (the initial one for a task that never
+/// left it).
+pub fn task_user_ns(task: &crate::process::task::Task) -> Arc<UserNamespace> {
+    task.ns_user.clone().unwrap_or_else(init_user_ns)
 }
 
 // ============================================================================
@@ -879,11 +933,16 @@ pub fn copy_namespaces(parent: &Task, child: &mut Task, flags: u64) -> Result<()
         child.ns_ipc = parent.ns_ipc.clone();
     }
     if flags & CLONE_NEWUSER != 0 {
-        let p = parent.ns_user.clone();
-        child.ns_user = Some(Arc::new(UserNamespace {
-            inum: alloc_ns_inum(),
-            parent: p,
-        }));
+        // create_user_ns: the new namespace is owned by the creating task,
+        // and remembers whether that task could set file capabilities in
+        // the parent.
+        let cred = parent.cred();
+        child.ns_user = Some(Arc::new(UserNamespace::new(
+            Some(task_user_ns(parent)),
+            cred.euid,
+            cred.egid,
+            cred.cap_effective.has(crate::security::CAP_SETFCAP),
+        )));
     } else {
         child.ns_user = parent.ns_user.clone();
     }
@@ -955,11 +1014,21 @@ pub fn unshare_namespaces(flags: u64) -> Result<(), i32> {
             }));
         }
         if nsflags & CLONE_NEWUSER != 0 {
-            let p = task.ns_user.clone();
-            task.ns_user = Some(Arc::new(UserNamespace {
-                inum: alloc_ns_inum(),
-                parent: p,
-            }));
+            // create_user_ns, as in copy_namespaces.
+            let (euid, egid, could_setfcap) = {
+                let cred = task.cred();
+                (
+                    cred.euid,
+                    cred.egid,
+                    cred.cap_effective.has(crate::security::CAP_SETFCAP),
+                )
+            };
+            task.ns_user = Some(Arc::new(UserNamespace::new(
+                Some(task_user_ns(task)),
+                euid,
+                egid,
+                could_setfcap,
+            )));
         }
     }
     Ok(())

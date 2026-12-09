@@ -180,6 +180,46 @@ impl core::ops::Drop for PinnedTask {
     }
 }
 
+/// The user namespace of a task, by pid (None when there is no such task).
+pub fn user_ns_of(pid: u64) -> Option<alloc::sync::Arc<crate::process::ns::UserNamespace>> {
+    let task = if crate::process::current_pid() as u64 == pid {
+        crate::process::current_task()
+    } else {
+        crate::process::find_task_by_pid(pid as u32)
+    };
+    task.map(|t| crate::process::ns::task_user_ns(t))
+}
+
+/// /proc/[pid]/uid_map for a reader in the calling task's user namespace
+/// (process/idmap.rs: uid_m_show).
+pub fn generate_uid_map(pid: u64) -> Vec<u8> {
+    let viewer = crate::process::ns::current_user_ns();
+    user_ns_of(pid)
+        .map(|ns| {
+            crate::process::idmap::show_map(&ns, crate::process::idmap::IdKind::Uid, &viewer)
+                .into_bytes()
+        })
+        .unwrap_or_default()
+}
+
+/// /proc/[pid]/gid_map (gid_m_show).
+pub fn generate_gid_map(pid: u64) -> Vec<u8> {
+    let viewer = crate::process::ns::current_user_ns();
+    user_ns_of(pid)
+        .map(|ns| {
+            crate::process::idmap::show_map(&ns, crate::process::idmap::IdKind::Gid, &viewer)
+                .into_bytes()
+        })
+        .unwrap_or_default()
+}
+
+/// /proc/[pid]/setgroups: "allow" or "deny" (proc_setgroups_show).
+pub fn generate_setgroups(pid: u64) -> Vec<u8> {
+    user_ns_of(pid)
+        .map(|ns| crate::process::idmap::show_setgroups(&ns).as_bytes().to_vec())
+        .unwrap_or_default()
+}
+
 /// Generate /proc/[pid]/comm content (U2): "<comm>\n".
 pub fn generate_comm(pid: u64) -> Vec<u8> {
     use crate::process::{current_task, current_pid, find_task_by_pid};

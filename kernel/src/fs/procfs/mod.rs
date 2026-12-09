@@ -226,6 +226,14 @@ pub enum PidFileKind {
     /// /proc/[pid]/root — symlink to the task's root directory
     /// (proc_root_link).
     Root,
+    /// /proc/[pid]/uid_map — the uid map of the task's user namespace,
+    /// written once (process/idmap.rs).
+    UidMap,
+    /// /proc/[pid]/gid_map — the gid map of the task's user namespace.
+    GidMap,
+    /// /proc/[pid]/setgroups — whether setgroups(2) is allowed in the
+    /// task's user namespace.
+    Setgroups,
 }
 
 /// ProcFS node type
@@ -468,6 +476,9 @@ impl ProcFSNode {
                 PidFileKind::Environ => pid::generate_environ(pid),
                 PidFileKind::OomScore => pid::generate_oom_score(pid),
                 PidFileKind::OomScoreAdj => pid::generate_oom_score_adj(pid),
+                PidFileKind::UidMap => pid::generate_uid_map(pid),
+                PidFileKind::GidMap => pid::generate_gid_map(pid),
+                PidFileKind::Setgroups => pid::generate_setgroups(pid),
                 PidFileKind::Comm => pid::generate_comm(pid),
                 PidFileKind::Cgroup => pid::generate_cgroup(pid),
                 PidFileKind::Mounts => mounts::generate(),
@@ -1426,6 +1437,9 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
                 "environ" => Some(pid::generate_environ(pid)),
                 "oom_score" => Some(pid::generate_oom_score(pid)),
                 "oom_score_adj" => Some(pid::generate_oom_score_adj(pid)),
+                "uid_map" => Some(pid::generate_uid_map(pid)),
+                "gid_map" => Some(pid::generate_gid_map(pid)),
+                "setgroups" => Some(pid::generate_setgroups(pid)),
                 "comm" => Some(pid::generate_comm(pid)),
                 "cgroup" => Some(pid::generate_cgroup(pid)),
                 "mounts" => Some(mounts::generate()),
@@ -1485,6 +1499,9 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
                 "environ" => Some(pid::generate_environ(pid)),
                 "oom_score" => Some(pid::generate_oom_score(pid)),
                 "oom_score_adj" => Some(pid::generate_oom_score_adj(pid)),
+                "uid_map" => Some(pid::generate_uid_map(pid)),
+                "gid_map" => Some(pid::generate_gid_map(pid)),
+                "setgroups" => Some(pid::generate_setgroups(pid)),
                 "comm" => Some(pid::generate_comm(pid)),
                 "cgroup" => Some(pid::generate_cgroup(pid)),
                 "mounts" => Some(mounts::generate()),
@@ -1626,6 +1643,9 @@ fn procfs_lookup(dir: &Inode, name: &[u8]) -> Result<Ino, errno::Errno> {
             b"oom_score" => PidFileKind::OomScore,
             b"oom_score_adj" => PidFileKind::OomScoreAdj,
             b"comm" => PidFileKind::Comm,
+            b"uid_map" => PidFileKind::UidMap,
+            b"gid_map" => PidFileKind::GidMap,
+            b"setgroups" => PidFileKind::Setgroups,
             b"cgroup" => PidFileKind::Cgroup,
             b"mounts" => PidFileKind::Mounts,
             b"mountinfo" => PidFileKind::Mountinfo,
@@ -1940,6 +1960,10 @@ fn procfs_getattr(inode: &Inode, stat: &mut crate::fs::Stat) -> i32 {
         || node.pid_file_kind == Some(PidFileKind::OomScoreAdj)
         || matches!(
             node.pid_file_kind,
+            Some(PidFileKind::UidMap | PidFileKind::GidMap | PidFileKind::Setgroups)
+        )
+        || matches!(
+            node.pid_file_kind,
             Some(
             PidFileKind::AttrExec
                 | PidFileKind::AttrCurrent
@@ -2048,6 +2072,9 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
             b"oom_score" => PidFileKind::OomScore,
             b"oom_score_adj" => PidFileKind::OomScoreAdj,
             b"comm" => PidFileKind::Comm,
+            b"uid_map" => PidFileKind::UidMap,
+            b"gid_map" => PidFileKind::GidMap,
+            b"setgroups" => PidFileKind::Setgroups,
             b"cgroup" => PidFileKind::Cgroup,
             b"mountinfo" => PidFileKind::Mountinfo,
             b"stack" => PidFileKind::Stack,
@@ -2133,8 +2160,11 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
         let is_symlink = matches!(kind, PidFileKind::Exe | PidFileKind::Cwd | PidFileKind::Root);
         let mode = if is_symlink {
             InodeMode::new(InodeMode::S_IFLNK | 0o777)
-        } else if kind == PidFileKind::OomScoreAdj {
-            // Writable per-task knob (Linux 0644).
+        } else if kind == PidFileKind::OomScoreAdj
+            || matches!(kind, PidFileKind::UidMap | PidFileKind::GidMap | PidFileKind::Setgroups)
+        {
+            // Writable per-task files: the oom_score_adj knob, and the
+            // maps of the user namespace (0644).
             InodeMode::new(InodeMode::S_IFREG | 0o644)
         } else {
             InodeMode::new(InodeMode::S_IFREG | 0o444)
@@ -2301,7 +2331,13 @@ fn procfs_iget(parent: &Inode, name: &[u8], ino: Ino) -> Result<Arc<Inode>, errn
         InodeMode::new(InodeMode::S_IFDIR | 0o555)
     } else if child.is_symlink() {
         InodeMode::new(InodeMode::S_IFLNK | 0o777)
-    } else if child.sysctl_write.is_some() || child.pid_file_kind == Some(PidFileKind::OomScoreAdj) {
+    } else if child.sysctl_write.is_some()
+        || child.pid_file_kind == Some(PidFileKind::OomScoreAdj)
+        || matches!(
+            child.pid_file_kind,
+            Some(PidFileKind::UidMap | PidFileKind::GidMap | PidFileKind::Setgroups)
+        )
+    {
         // P1 /proc/sys writable sysctl (and oom_score_adj) open for root.
         InodeMode::new(InodeMode::S_IFREG | 0o644)
     } else {
@@ -2322,6 +2358,12 @@ pub struct ProcfsFileContent {
     pub data: alloc::vec::Vec<u8>,
     /// Current read offset
     pub offset: usize,
+    /// The credentials of the task that opened the file (the reference's
+    /// file->f_cred); the user namespace files are checked against them.
+    pub opener: Option<crate::process::idmap::CredView>,
+    /// For /proc/[pid]/{uid_map,gid_map,setgroups}: the user namespace of
+    /// the task at the open (the reference's proc_map_open holds it).
+    pub user_ns: Option<alloc::sync::Arc<crate::process::ns::UserNamespace>>,
 }
 
 /// ProcFS file read operation
@@ -2395,6 +2437,42 @@ fn procfs_file_write(file: &crate::fs::File, buf: &[u8]) -> isize {
                 buf.len() as isize
             }
             None => -3, // ESRCH: target task gone
+        };
+    }
+
+    // /proc/[pid]/uid_map, gid_map and setgroups: the user namespace's
+    // maps, under the reference's rules (process/idmap.rs). The opener's
+    // credentials are the description's, the writer's the calling task's.
+    if matches!(
+        node.pid_file_kind,
+        Some(PidFileKind::UidMap | PidFileKind::GidMap | PidFileKind::Setgroups)
+    ) {
+        use crate::process::idmap;
+        let content = match crate::fs::edges::file_privdata_ref::<ProcfsFileContent>(file) {
+            Some(c) => c,
+            None => return -22,
+        };
+        let (opener, ns) = match (&content.opener, &content.user_ns) {
+            (Some(o), Some(n)) => (o, n),
+            _ => return -1, // EPERM: nothing to check the write against
+        };
+        let writer = match crate::sched::current() {
+            Some(t) => idmap::CredView::of(t),
+            None => return -1,
+        };
+        let offset = file.get_pos() as usize;
+        let written = match node.pid_file_kind {
+            Some(PidFileKind::UidMap) => {
+                idmap::write_map(ns, idmap::IdKind::Uid, opener, &writer, buf, offset)
+            }
+            Some(PidFileKind::GidMap) => {
+                idmap::write_map(ns, idmap::IdKind::Gid, opener, &writer, buf, offset)
+            }
+            _ => idmap::write_setgroups(ns, buf, offset),
+        };
+        return match written {
+            Ok(n) => n as isize,
+            Err(e) => e as isize,
         };
     }
 
@@ -2682,9 +2760,23 @@ fn procfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
     }
 
     let content = node.get_content();
+    // Who opens the file is what the reference's file->f_cred holds.
+    let opener = crate::sched::current().map(|t| crate::process::idmap::CredView::of(t));
+    // The user namespace files name the task's namespace as it is at the
+    // open, so a write after the task is gone still finds it.
+    let user_ns = if matches!(
+        node.pid_file_kind,
+        Some(PidFileKind::UidMap | PidFileKind::GidMap | PidFileKind::Setgroups)
+    ) {
+        node.pid.and_then(pid::user_ns_of)
+    } else {
+        None
+    };
     let file_content = alloc::boxed::Box::new(ProcfsFileContent {
         data: content,
         offset: 0,
+        opener,
+        user_ns,
     });
     let content_ptr = alloc::boxed::Box::into_raw(file_content) as *mut u8;
     file.set_private_data(content_ptr);
@@ -2736,6 +2828,9 @@ fn generate_pid_dir_entries(pid: u64) -> alloc::vec::Vec<crate::fs::inode::VfsDi
         (b"oom_score_adj", file_type::DT_REG),
         (b"stack", file_type::DT_REG),
         (b"wchan", file_type::DT_REG),
+        (b"uid_map", file_type::DT_REG),
+        (b"gid_map", file_type::DT_REG),
+        (b"setgroups", file_type::DT_REG),
     ];
 
     for (name, ft) in files.iter() {

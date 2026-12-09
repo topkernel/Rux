@@ -463,6 +463,9 @@ pub mod unix_msg_size;
 // ===== every AF_NETLINK socket answers to a port id of its own =====
 #[cfg(feature = "unit-test")]
 pub mod netlink_portid;
+// ===== the uid and gid maps of a user namespace =====
+#[cfg(feature = "unit-test")]
+pub mod userns_map;
 
 // ===== a datagram socket's peer close is not EOF =====
 #[cfg(feature = "unit-test")]
@@ -1070,6 +1073,10 @@ pub fn run_all_tests() {
     // Every AF_NETLINK socket answers to a port id of its own
     // (tests/netlink_portid.rs): the daemon's hand-off to an idle worker.
     netlink_portid::test_netlink_portid();
+    // The uid and gid maps of a user namespace through
+    // /proc/[pid]/{uid_map,gid_map,setgroups} (tests/userns_map.rs): the
+    // service manager's PrivateUsers= setup.
+    userns_map::test_userns_map();
 
     // a datagram socket's peer close (tests/unix_dgram_peer_close.rs):
     // no EOF on the surviving end, ECONNREFUSED for a send to the peer

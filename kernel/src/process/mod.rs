@@ -23,6 +23,7 @@ pub mod kthread;
 pub mod ptrace;
 pub mod coredump;
 pub mod ns;
+pub mod idmap;
 // The subsystem's ONE audited unsafe file (mainline minimal-first
 // consolidation, 2026-11-27): the former `unsafe_edges` collection
 // renamed to `unsafe.rs` on disk, module named `edges` per the sibling

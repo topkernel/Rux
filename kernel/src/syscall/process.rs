@@ -2462,6 +2462,11 @@ pub fn sys_setgroups(args: SyscallArgs) -> i64 {
     if !crate::security::capable(crate::security::CAP_SETGID) {
         return -(errno::EPERM as i64);
     }
+    // The calling task's user namespace has to have a gid map, and has
+    // to allow setgroups (userns_may_setgroups; /proc/[pid]/setgroups).
+    if !crate::process::idmap::may_setgroups(&crate::process::ns::current_user_ns()) {
+        return -(errno::EPERM as i64);
+    }
 
     if size < 0 || (size as usize) > 65536 {
         return -(errno::EINVAL as i64);
