@@ -19,6 +19,8 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 // IPC Constants (matching Linux UAPI)
 // ============================================================================
 
+/// IPC_PRIVATE: shmget/semget/msgget make a new object and never look one up.
+pub const IPC_PRIVATE: i32 = 0;
 pub const IPC_CREAT: i32 = 0o1000;
 pub const IPC_EXCL: i32 = 0o2000;
 pub const IPC_NOWAIT: i32 = 0o4000;

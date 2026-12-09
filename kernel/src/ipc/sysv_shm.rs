@@ -23,6 +23,10 @@ use super::util::*;
 // Compile-time verification: IpcPermUapi mode field offset must be 20 bytes
 const _: () = assert!(core::mem::offset_of!(IpcPermUapi, mode) == 20);
 
+/// SHM_DEST: a segment that is removed and waits for its last attachment
+/// to go away (ipc/shm.c). Reported in shm_perm.mode.
+const SHM_DEST: u16 = 0o1000;
+
 // ============================================================================
 // UAPI Structures
 // ============================================================================
@@ -243,6 +247,22 @@ fn get_current_pid() -> u32 {
     crate::sched::current().map(|t| t.pid() as u32).unwrap_or(0)
 }
 
+/// Whether `shmid` names a segment that lookups by id reach: one that is
+/// not removed, or whose removal waits for its last attachment.
+pub(crate) fn segment_findable(shmid: i32) -> bool {
+    SHM_IDS.find(shmid).is_some()
+}
+
+/// For the tests: the key, the mode and the number of attachments of the
+/// segment `shmid`, or None when no slot holds that id.
+pub(crate) fn segment_state(shmid: i32) -> Option<(i32, u16, isize)> {
+    let idx = SHM_IDS.find_including_deleted(shmid)?;
+    let slots = SHM_IDS.slots.lock();
+    slots[idx].as_ref().map(|e| {
+        (e.inner.perm.key, e.inner.perm.mode, e.inner.nattch.load(Ordering::Relaxed))
+    })
+}
+
 // (Kernel-chosen shmat placement now goes through AddressSpace::
 // find_free_area — the mmap syscall's gap scan. The old private downward
 // scan from mm->mmap_base placed attachments in the VMA-less brk heap
@@ -381,12 +401,22 @@ pub fn sys_shmctl(args: [u64; 6]) -> i64 {
             }
             let mut slots = SHM_IDS.slots.lock();
             if let Some(ref mut entry) = slots[idx] {
-                // IPC_RMID removes the key immediately: later shmget(key)/
-                // shmat must fail with EINVAL/EIDRM even while existing
-                // attachments keep their mappings (IPC-H9).
-                entry.deleted = true;
                 if entry.inner.nattch.load(Ordering::Relaxed) > 0 {
+                    // The reference's do_shm_rmid: a segment that is still
+                    // attached is only marked. Its key becomes private, so
+                    // shmget(key) no longer finds it, but its id stays
+                    // valid: IPC_STAT and new attachments keep working
+                    // until the last attachment goes away, which destroys
+                    // it. GTK attaches, removes the id at once (so the
+                    // segment dies with the client) and then hands the id
+                    // to the X server, which attaches to it. Until
+                    // 2026-12-09 the id was hidden here at once: the X
+                    // server's status query on it failed with EINVAL and
+                    // it answered every GTK 4 application BadAccess at its
+                    // first shared memory image.
                     entry.inner.marked_destroy.store(1, Ordering::Relaxed);
+                    entry.inner.get_perm_mut().key = IPC_PRIVATE;
+                    entry.inner.perm.mode |= SHM_DEST;
                     return 0;
                 }
                 // Free decision taken under the same lock sys_shmdt's attach
@@ -772,13 +802,12 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
     } else {
         0o6
     };
-    // Reference do_shmat uses shm_obtain_object_check: a freed id is
-    // EINVAL, but an IPC_RMID-marked segment that still lives in the ids
-    // table (nattch > 0, deferred destroy) is -EIDRM, NOT EINVAL. The old
-    // find_with_perms path returned EINVAL for both (its !deleted filter
-    // made the EIDRM check unreachable) — LTP shm_test's reader/writer
-    // threads, which straddle a concurrent IPC_RMID, saw "Invalid
-    // argument" where the reference reports "Identifier removed".
+    // Reference do_shmat uses shm_obtain_object_check: an id that is not
+    // in the table is EINVAL. A segment whose removal is still pending
+    // (it has attachments) is in the table and is attached to; until
+    // 2026-12-09 the attach answered EIDRM here, which no LTP case asks
+    // for and which kept the X server from attaching to a GTK client's
+    // segment.
     // Lookup, permission check, deleted check and the size read run under
     // ONE slots lock: a second lock would open the slot-reuse window (an
     // RMID + fresh shmget could swap the entry between the two critical
@@ -803,7 +832,8 @@ pub fn sys_shmat(args: [u64; 6]) -> i64 {
                 return -(errno::EACCES as i64);
             }
             if entry.deleted {
-                return -(errno::EIDRM as i64);
+                // Gone between the last detach and the slot's release.
+                return -(errno::EINVAL as i64);
             }
             segsz = entry.inner.segsz;
         } else {

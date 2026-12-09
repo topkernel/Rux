@@ -384,6 +384,8 @@ pub mod drm_damage;
 #[cfg(feature = "unit-test")]
 pub mod sysfs_attr_notify;
 #[cfg(feature = "unit-test")]
+pub mod ipc_shm_rmid;
+#[cfg(feature = "unit-test")]
 pub mod wait_chldexit;
 #[cfg(feature = "unit-test")]
 pub mod link;
@@ -851,6 +853,7 @@ pub fn run_all_tests() {
     drm_damage::test_drm_damage();
     test_group_start("sysfs_attr_notify");
     sysfs_attr_notify::test_sysfs_attr_notify();
+    ipc_shm_rmid::test_ipc_shm_rmid();
     wait_chldexit::test_wait_chldexit();
 
     test_group_start("link");
