@@ -357,12 +357,14 @@ pub fn generate_status(pid: u64) -> Vec<u8> {
     // VM_LOCKED — our mlock pins at VMA granularity, so the locked size
     // is the locked VMA span (LTP mmap14 mlocks a 1MB mapping and reads
     // VmLck back). The old hardcoded zeros made every Vm* report 0 kB.
-    let (vm_size_kb, vm_rss_kb, vm_lck_kb) = {
+    // VmPin is the count of the pages the task pinned (task_mem in
+    // fs/proc/task_mmu.c of the reference).
+    let (vm_size_kb, vm_rss_kb, vm_lck_kb, vm_pin_kb) = {
         let page_kb = (crate::mm::page::PAGE_SIZE / 1024) as u64;
         let aspace = task.address_space_arc();
-        let (total, rss) = match &aspace {
-            Some(a) => (a.total_vm(), a.rss()),
-            None => (0, 0),
+        let (total, rss, pinned) = match &aspace {
+            Some(a) => (a.total_vm(), a.rss(), a.pinned_vm()),
+            None => (0, 0, 0),
         };
         let lck_pages: u64 = match &aspace {
             Some(a) => a
@@ -374,7 +376,7 @@ pub fn generate_status(pid: u64) -> Vec<u8> {
                 / crate::mm::page::PAGE_SIZE as u64,
             None => 0,
         };
-        (total * page_kb, rss * page_kb, lck_pages * page_kb)
+        (total * page_kb, rss * page_kb, lck_pages * page_kb, pinned * page_kb)
     };
 
     // Threads: live thread count from the thread-group leader (P2: real
@@ -430,13 +432,39 @@ pub fn generate_status(pid: u64) -> Vec<u8> {
         groups.push_str(&alloc::format!("{}", gid));
     }
     groups.push(' ');
+    // The number of the thread group and of the task in each pid
+    // namespace, from the initial one to the task's own. The process
+    // group and the session are kept by one number, the one of the
+    // initial namespace.
+    let ns_tgids = ns_numbers(&pid_chain(crate::process::edges::borrow_task(
+        task.group_leader_ptr(),
+    )));
+    let ns_pids = ns_numbers(&pid_chain(task));
+    let ns_pgids = alloc::format!("{}", task.pgid());
+    let ns_sids = alloc::format!("{}", task.sid());
+    // Rux writes no core file and has no transparent huge pages, so the
+    // task is never in a core dump and the flag reads 0 (task_core_dumping
+    // and task_thp_status of the reference, without the two settings).
+    let core_dumping = 0u32;
+    let thp_enabled = 0u32;
+    let cap_amb = cred.cap_ambient.bits();
+    // NoNewPrivs and the number of seccomp filters (task_seccomp in
+    // fs/proc/array.c). A task keeps one filter.
+    let no_new_privs = task.no_new_privs() as u32;
+    let seccomp_filters = task.seccomp_filter.lock().is_some() as u32;
+    // The affinity mask of the task in the two forms of the reference.
+    let (cpus_allowed, cpus_allowed_list) = super::procfile::cpumask_forms(
+        task.cpus_allowed() as u64,
+        crate::config::MAX_CPUS,
+    );
 
-    // The row list IS the file (D-4 kvtab form): keys in the reference's
-    // fs/proc/array.c order, one Display value per row — multi-part
-    // rows (Uid/Gid quadruples, `kB` suffixes, hex masks) arrive as one
-    // preformatted value, so the `Key:\t<value>\n` discipline lives in
-    // the single renderer. STATUS_FIELDS (pinned by the shape test)
-    // must name these keys in exactly this order.
+    // The row list IS the file (D-4 kvtab form): keys in the order of
+    // fs/proc/array.c and fs/proc/task_mmu.c of the reference, one
+    // Display value per row. Multi-part rows (Uid/Gid quadruples, `kB`
+    // suffixes, hex masks) arrive as one preformatted value, so the
+    // `Key:\t<value>\n` discipline lives in the single renderer.
+    // STATUS_FIELDS (pinned by the shape test) must name these keys in
+    // exactly this order.
     let rows: &[(&'static str, &dyn core::fmt::Display)] = &[
         ("Name", &name_str),
         ("Umask", &umask),
@@ -450,18 +478,25 @@ pub fn generate_status(pid: u64) -> Vec<u8> {
         ("Gid", &alloc::format!("{}\t{}\t{}\t{}", cred.gid, cred.egid, cred.sgid, cred.fsgid)),
         ("FDSize", &64),
         ("Groups", &groups),
+        ("NStgid", &ns_tgids),
+        ("NSpid", &ns_pids),
+        ("NSpgid", &ns_pgids),
+        ("NSsid", &ns_sids),
         // No swap on Rux: VmSwap reports 0 like non-swapping Linux
         // boxes. LTP getrusage03 scans this line after each
         // mlockall+touch round.
         ("VmPeak", &alloc::format!("{} kB", vm_size_kb)),
         ("VmSize", &alloc::format!("{} kB", vm_size_kb)),
         ("VmLck", &alloc::format!("{} kB", vm_lck_kb)),
+        ("VmPin", &alloc::format!("{} kB", vm_pin_kb)),
         ("VmRSS", &alloc::format!("{} kB", vm_rss_kb)),
         ("VmData", &"0 kB"),
         ("VmStk", &"0 kB"),
         ("VmExe", &"0 kB"),
         ("VmLib", &"0 kB"),
         ("VmSwap", &"0 kB"),
+        ("CoreDumping", &core_dumping),
+        ("THP_enabled", &thp_enabled),
         ("Threads", &threads),
         ("SigQ", &"0/0"),
         ("SigPnd", &alloc::format!("{:016x}", sig_pnd)),
@@ -473,7 +508,12 @@ pub fn generate_status(pid: u64) -> Vec<u8> {
         ("CapPrm", &alloc::format!("{:016x}", cap_prm)),
         ("CapEff", &alloc::format!("{:016x}", cap_eff)),
         ("CapBnd", &alloc::format!("{:016x}", cap_bnd)),
+        ("CapAmb", &alloc::format!("{:016x}", cap_amb)),
+        ("NoNewPrivs", &no_new_privs),
         ("Seccomp", &seccomp_mode),
+        ("Seccomp_filters", &seccomp_filters),
+        ("Cpus_allowed", &cpus_allowed),
+        ("Cpus_allowed_list", &cpus_allowed_list),
         ("voluntary_ctxt_switches", &nvcsw),
         ("nonvoluntary_ctxt_switches", &nivcsw),
     ];
@@ -482,10 +522,43 @@ pub fn generate_status(pid: u64) -> Vec<u8> {
     content.into_bytes()
 }
 
-/// Declared key order of /proc/[pid]/status (Linux fs/proc/array.c) —
-/// the drift floor for the kvtab conversion above. The shape test
-/// asserts a live render carries exactly these keys, in this order,
-/// each as `Key:\t<value>\n`.
+/// The pid of `task` in each pid namespace, from the initial one to the
+/// task's own. A task of the initial namespace has the one number. A
+/// task of a child namespace carries a number in every ancestor;
+/// `ns_upids` holds those of the namespaces between the initial one and
+/// the task's own, nearest first.
+fn pid_chain(task: &crate::process::task::Task) -> alloc::vec::Vec<u32> {
+    let mut chain = alloc::vec::Vec::new();
+    chain.push(task.pid());
+    if task.ns_pid.is_some() {
+        for (_, nr) in task.ns_upids.iter().rev() {
+            chain.push(*nr);
+        }
+        chain.push(task.ns_local_pid);
+    }
+    chain
+}
+
+/// The numbers of the pid namespaces behind the key of a row: the first
+/// one behind the tab the renderer prints, each next one behind a tab
+/// of its own, as `task_state` prints them.
+fn ns_numbers(chain: &[u32]) -> alloc::string::String {
+    let mut text = alloc::string::String::new();
+    for (i, nr) in chain.iter().enumerate() {
+        if i != 0 {
+            text.push('\t');
+        }
+        text.push_str(&alloc::format!("{}", nr));
+    }
+    text
+}
+
+/// Declared key order of /proc/[pid]/status (fs/proc/array.c and
+/// fs/proc/task_mmu.c of the reference): the drift floor for the
+/// kvtab conversion above. The shape test asserts a live render carries
+/// exactly these keys, in this order, each as `Key:\t<value>\n`. The
+/// rows the reference prints that are not here: RssAnon, RssFile and
+/// RssShmem, VmHWM and VmPTE, the two Speculation rows.
 pub const STATUS_FIELDS: &[&str] = &[
     "Name",
     "Umask",
@@ -499,15 +572,22 @@ pub const STATUS_FIELDS: &[&str] = &[
     "Gid",
     "FDSize",
     "Groups",
+    "NStgid",
+    "NSpid",
+    "NSpgid",
+    "NSsid",
     "VmPeak",
     "VmSize",
     "VmLck",
+    "VmPin",
     "VmRSS",
     "VmData",
     "VmStk",
     "VmExe",
     "VmLib",
     "VmSwap",
+    "CoreDumping",
+    "THP_enabled",
     "Threads",
     "SigQ",
     "SigPnd",
@@ -519,7 +599,12 @@ pub const STATUS_FIELDS: &[&str] = &[
     "CapPrm",
     "CapEff",
     "CapBnd",
+    "CapAmb",
+    "NoNewPrivs",
     "Seccomp",
+    "Seccomp_filters",
+    "Cpus_allowed",
+    "Cpus_allowed_list",
     "voluntary_ctxt_switches",
     "nonvoluntary_ctxt_switches",
 ];

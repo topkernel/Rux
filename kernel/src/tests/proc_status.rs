@@ -104,6 +104,73 @@ pub fn test_proc_status() {
         got == "2",
         "Seccomp row {:?}", got);
 
+    // ---- the rows the reference prints and the file lacked ------------------
+    // The ambient set, NoNewPrivs, and the numbers in the pid namespace.
+    use crate::security::capability::{Cap, CAP_KILL, CAP_SYS_PTRACE};
+    let saved_ambient = crate::sched::current().map(|t| t.cred().cap_ambient).unwrap_or(Cap::EMPTY);
+    let mut ambient = Cap::EMPTY;
+    ambient.set(CAP_KILL);
+    ambient.set(CAP_SYS_PTRACE);
+    crate::sched::current().map(|t| t.cred_mut().cap_ambient = ambient);
+    let got = status_value("CapAmb");
+    crate::sched::current().map(|t| t.cred_mut().cap_ambient = saved_ambient);
+    check!("status: the ambient set of the task",
+        got == alloc::format!("{:016x}", (1u64 << CAP_KILL) | (1u64 << CAP_SYS_PTRACE)),
+        "CapAmb row {:?}", got);
+
+    crate::sched::current().map(|t| t.set_no_new_privs(true));
+    let on = status_value("NoNewPrivs");
+    crate::sched::current().map(|t| t.set_no_new_privs(false));
+    let off = status_value("NoNewPrivs");
+    check!("status: no_new_privs of the task, set and clear",
+        on == "1" && off == "0",
+        "NoNewPrivs rows {:?} and {:?}", on, off);
+    let got = status_value("Seccomp_filters");
+    check!("status: a task without a seccomp filter has none",
+        got == "0",
+        "Seccomp_filters row {:?}", got);
+
+    let pid = crate::process::current_pid();
+    let (pgid, sid) = crate::sched::current().map(|t| (t.pgid(), t.sid())).unwrap_or((0, 0));
+    let tgids = status_value("NStgid");
+    let pids = status_value("NSpid");
+    let pgids = status_value("NSpgid");
+    let sids = status_value("NSsid");
+    // The key, the tab of the renderer, then one number per pid
+    // namespace (`NStgid:\t691`).
+    check!("status: the numbers of a task of the initial pid namespace",
+        tgids == alloc::format!("{}", pid)
+            && pids == alloc::format!("{}", pid)
+            && pgids == alloc::format!("{}", pgid)
+            && sids == alloc::format!("{}", sid),
+        "NStgid {:?}, NSpid {:?}, NSpgid {:?}, NSsid {:?}; pid {}, pgid {}, sid {}",
+        tgids, pids, pgids, sids, pid, pgid, sid);
+
+    let (core, thp) = (status_value("CoreDumping"), status_value("THP_enabled"));
+    check!("status: a task is not in a core dump and has no transparent huge pages",
+        core == "0" && thp == "0",
+        "CoreDumping {:?}, THP_enabled {:?}", core, thp);
+
+    // The affinity of the task, in the two forms of the reference.
+    let allowed = crate::sched::current().map(|t| t.cpus_allowed() as u64).unwrap_or(0);
+    let (bitmap, list) = crate::fs::procfs::procfile::cpumask_forms(
+        allowed,
+        crate::config::MAX_CPUS,
+    );
+    let got_bitmap = status_value("Cpus_allowed");
+    let got_list = status_value("Cpus_allowed_list");
+    check!("status: the cpus the task may run on",
+        got_bitmap == bitmap && got_list == list && got_bitmap.len() == 8 && !got_list.is_empty(),
+        "Cpus_allowed {:?} (expected {:?}), Cpus_allowed_list {:?} (expected {:?})",
+        got_bitmap, bitmap, got_list, list);
+    check!("status: the two forms of a cpu mask",
+        crate::fs::procfs::procfile::cpumask_forms(0b1011, 8) == ("0000000b".into(), "0-1,3".into())
+            && crate::fs::procfs::procfile::cpumask_forms(0xff, 8) == ("000000ff".into(), "0-7".into())
+            && crate::fs::procfs::procfile::cpumask_forms(0, 8) == ("00000000".into(), "".into())
+            && crate::fs::procfs::procfile::cpumask_forms((1 << 35) | 0b11, 64)
+                == ("00000008,00000003".into(), "0-1,35".into()),
+        "the forms of a cpu mask drifted");
+
     // ---- the old table is back ---------------------------------------------
     if let Some(t) = crate::sched::current() {
         t.set_fs(old_fs.clone());

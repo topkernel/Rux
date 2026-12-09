@@ -109,8 +109,7 @@ pub fn render_pad(
 /// per row — colon, ONE tab, value, newline. Multi-part values (status's
 /// `Uid:` row) and suffixed values (`VmPeak: ... kB`) arrive as one
 /// preformatted Display value, so the separator discipline stays in this
-/// one function; the empty value renders `Key:\t\n` byte-identically to
-/// status's `Groups:` row.
+/// one function; the empty value renders `Key:\t\n`.
 pub fn render_kvtab(rows: &[(&'static str, &dyn core::fmt::Display)]) -> String {
     let mut out = String::with_capacity(rows.len() * 20);
     for (k, v) in rows {
@@ -120,6 +119,42 @@ pub fn render_kvtab(rows: &[(&'static str, &dyn core::fmt::Display)]) -> String 
         out.push('\n');
     }
     out
+}
+
+/// A cpu mask in the two forms the status file prints, `%*pb` and
+/// `%*pbl` of the reference (the Cpus_allowed and the Cpus_allowed_list
+/// row): the bitmap as 32-bit groups of eight lower hex digits, the
+/// highest group first, and the set ranges of the first `bits` cpus,
+/// `0-7` for all eight.
+pub fn cpumask_forms(mask: u64, bits: usize) -> (String, String) {
+    let mut bitmap = String::new();
+    for group in (0..(bits + 31) / 32).rev() {
+        if !bitmap.is_empty() {
+            bitmap.push(',');
+        }
+        bitmap.push_str(&alloc::format!("{:08x}", (mask >> (group * 32)) & 0xffff_ffff));
+    }
+    let mut list = String::new();
+    let mut range_start: Option<usize> = None;
+    for bit in 0..=bits {
+        let set = bit < bits && (mask >> bit) & 1 != 0;
+        match (set, range_start) {
+            (true, None) => range_start = Some(bit),
+            (false, Some(start)) => {
+                if !list.is_empty() {
+                    list.push(',');
+                }
+                if bit - 1 == start {
+                    list.push_str(&alloc::format!("{}", start));
+                } else {
+                    list.push_str(&alloc::format!("{}-{}", start, bit - 1));
+                }
+                range_start = None;
+            }
+            _ => {}
+        }
+    }
+    (bitmap, list)
 }
 
 /// Pure `kvtab_pad` renderer (the /proc/cpuinfo shape): keys carry
