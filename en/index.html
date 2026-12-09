@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Rux — A Linux ABI-compatible OS kernel written from scratch in Rust</title>
-<meta name="description" content="Rux is a Linux ABI-compatible operating system kernel written entirely in Rust: unmodified Ubuntu 22.04 boots to a GNOME Shell desktop, 24.04 reaches the graphical targets with serial login, and unmodified OpenHarmony boots all 135+ services. ~438k lines of Rust, 349 syscalls, three architectures.">
-<link rel="stylesheet" href="../css/style.css?v=19">
+<meta name="description" content="Rux is a Linux ABI-compatible operating system kernel written entirely in Rust: unmodified Ubuntu 22.04 boots to a GNOME Shell desktop, 24.04 reaches the graphical targets with serial login, and unmodified OpenHarmony boots all 135+ services. ~442k lines of Rust, 349 syscalls, three architectures.">
+<link rel="stylesheet" href="../css/style.css?v=20">
 </head>
 <body>
 
@@ -79,7 +79,7 @@
 <section class="section-tight">
   <div class="container">
     <div class="stats">
-      <div class="stat"><div class="v">429<em>k+</em></div><div class="l">lines of Rust</div></div>
+      <div class="stat"><div class="v">441<em>k+</em></div><div class="l">lines of Rust</div></div>
       <div class="stat"><div class="v">349</div><div class="l">syscalls</div></div>
       <div class="stat"><div class="v">6850<em>+</em></div><div class="l">test cases</div></div>
       <div class="stat"><div class="v">3</div><div class="l">architectures</div></div>
@@ -97,6 +97,13 @@
       <p>Compatibility is verified directly against unmodified distribution images and upstream userspace — no porting-layer adapters. All screenshots are native framebuffer/serial captures from the Rux kernel.</p>
     </div>
     <div class="gallery grid-2">
+      <figure class="shot bootclip">
+        <video class="clip" autoplay muted loop playsinline preload="none" width="1240" height="720" poster="../images/oh-boot-to-clock-2026-12-09-poster.png" aria-label="From the host terminal to a running application: make oh-run">
+          <source src="../images/oh-boot-to-clock-2026-12-09.mp4" type="video/mp4">
+          <img src="../images/oh-boot-to-clock-2026-12-09.gif" alt="From the host terminal to a running application: make oh-run" loading="lazy">
+        </video>
+        <figcaption class="cap"><div class="t">From the host terminal to a running application: make oh-run</div><div class="d">kernel build → VM start → lock screen → swipe to unlock → tap on the clock icon · 3x speed · 51 s</div></figcaption>
+      </figure>
       <figure class="shot">
         <img src="../images/ubuntu-gnome-shell-frame-2026-10-27.png" alt="GNOME Shell desktop" loading="lazy">
         <figcaption class="cap"><div class="t">GNOME Shell desktop, fully composited frame</div><div class="d">top bar / terminal / workspace thumbnails · reproduced across three boots</div></figcaption>
@@ -154,7 +161,7 @@
       <div class="card">
         <h3><span class="ico">🛡️</span>Rust safety, with a ledger</h3>
         <p>All-Rust kernel (no_std). All 35 memory-corruption defects in history are individually filed: 24 in audited <code>unsafe</code>/assembly, 11 in safe code (all ownership/lock-protocol classes safe Rust does not type-check today); pointer-expression classes (OOB, wild pointers, format strings) are zero in safe code.</p>
-        <div class="nums">unsafe lines 1.16% (dual-series total 4,427 of 382,470 physical lines; 21 audited files, machine gate enforced) · Kani 164 proofs</div>
+        <div class="nums">unsafe lines 1.16% (dual-series total 4,427 of 382,803 physical lines; 21 audited files, machine gate enforced) · Kani 164 proofs</div>
         <a class="more" href="security/index.html">Security section →</a>
       </div>
       <div class="card">
@@ -254,14 +261,14 @@
       </div>
       <div class="card">
         <h3><span class="ico">📊</span>Performance</h3>
-        <p>Three gate tiers + six guarded domains. Same-test platform vs Linux (the Linux column is a guest kernel in the same test platform; the Rux column carries each row's latest reading): lmbench 19 of 26 paired rows ahead or at parity (semaphore 11.5×, context switch 9.8–10.1×, pipe 7.0×), 7 behind (the plain-syscall band 1.13–1.71×, open worst at 1.71×); Geekbench 5 SC 2440 / MC 7709 (vs the Linux 4-CPU anchor 113% / 110%); filesystem flush 128 MB (x86_64 KVM): fsync 11.55→3.04 s, msync 13.95→3.31 s, sync 11.30→3.31 s.</p>
-        <div class="nums">19 of 26 rows ahead or at parity · full ledger</div>
+        <p>Three gate tiers + six guarded domains. Same-test platform vs Linux (the Linux column is a guest kernel in the same test platform; the Rux column carries each row's latest reading): lmbench 19 of 29 tests ahead (semaphore 11.5×, context switch 9.8–10.1×, pipe 7.0×), 7 behind (the plain-syscall band 1.13–1.71×, open worst at 1.71×), 3 without a reading; Geekbench 5 SC 2440 / MC 7709 (vs the Linux 4-CPU anchor 113% / 110%); filesystem flush 128 MB (x86_64 KVM): fsync 11.55→3.04 s, msync 13.95→3.31 s, sync 11.30→3.31 s.</p>
+        <div class="nums">19 of 29 tests ahead · full ledger</div>
         <a class="more" href="performance/index.html">Performance →</a>
       </div>
       <div class="card">
         <h3><span class="ico">🔐</span>Security</h3>
         <p>All 35 memory-corruption defects in history individually adjudicated (24 audited unsafe/asm + 11 safe ownership-class), zero pointer-expression defects in safe code; 164 Kani harnesses prove the core unsafe code for all inputs.</p>
-        <div class="nums">unsafe lines 1.16% (dual-series total 4,427 of 382,470 physical lines; 426 files compile-time forbid) · gaps stated plainly</div>
+        <div class="nums">unsafe lines 1.16% (dual-series total 4,427 of 382,803 physical lines; 412 files compile-time forbid) · gaps stated plainly</div>
         <a class="more" href="security/index.html">Security →</a>
       </div>
     </div>
@@ -347,13 +354,13 @@ make ubuntu-run <span class="c"># full Ubuntu 24.04 desktop (serial login: root 
   <div class="container">
     <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
       <span>Rux Kernel · MIT License · <a href="https://github.com/topkernel/Rux">github.com/topkernel/Rux</a></span>
-      <span>~450,000 lines (438,000 Rust) · built by AI agents under human direction · 2026</span>
+      <span>~454,000 lines (442,000 Rust) · built by AI agents under human direction · 2026</span>
     
       <span class="foot-stats">Site traffic: <span id="busuanzi_value_site_pv"></span> views · <span id="busuanzi_value_site_uv"></span> visitors</span></div>
   </div>
 </footer>
 
-<script src="../js/main.js?v=19"></script>
+<script src="../js/main.js?v=20"></script>
 <script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
 </body>
 </html>

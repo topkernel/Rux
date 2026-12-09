@@ -256,6 +256,11 @@ main { padding-top: var(--nav-h); }
 .shot .cap .t { font-size: 14.5px; font-weight: 600; color: var(--text); }
 .shot .cap .d { font-size: 12.5px; color: var(--text-3); margin-top: 3px; font-family: var(--mono); }
 
+/* 开机短片:通栏,进入视口后才加载(见 js/main.js) */
+.bootclip { grid-column: 1 / -1; }
+.bootclip video { width: 100%; display: block; background: #0d1420; }
+.bootclip video:focus { outline: 2px solid var(--cyan); outline-offset: -2px; }
+
 /* 图片灯箱 */
 #lightbox {
     display: none; position: fixed; inset: 0; z-index: 300;

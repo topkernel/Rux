@@ -117,7 +117,7 @@
 
     <h2 id="safety"><span class="anchor">§4</span>Safety: not "Rust is safe", but the itemized bill</h2>
     <p>"Rust is safe" is a sentence everyone has heard too often. What is actually worth knowing is: what has gone wrong inside unsafe code, and how I manage it.</p>
-    <p><b>How large the unsafe surface is.</b> <code>kernel/src</code> is 382,470 physical lines (tests/ excluded), measured 2026-12-08:</p>
+    <p><b>How large the unsafe surface is.</b> <code>kernel/src</code> is 382,803 physical lines (tests/ excluded), measured 2026-12-08:</p>
     <div class="tbl-wrap"><table>
       <thead><tr><th>Series</th><th>Value</th><th>Notes</th></tr></thead>
       <tbody>
@@ -162,7 +162,7 @@
     <ul>
       <li>LTP: 1,139 of 1,869 pass; several hundred still fail. TIMEOUT cases are adjudicated one by one, and every failure that is not ours stays on record</li>
       <li>lmbench: 13 rows trail, the largest at 22–26×; 1 MiB direct write sits at 0.75–0.83×. Each row carries a measured decomposition of the gap</li>
-      <li>The unsafe surface: 1.16% (dual-series total 4,427 of 382,470 physical lines), all of it inside the 21 audited unsafe.rs files plus tests/, per-statement granularity, every block under an INV contract (see the <a href="../security/unsafe.html">ledger</a>)</li>
+      <li>The unsafe surface: 1.16% (dual-series total 4,427 of 382,803 physical lines), all of it inside the 21 audited unsafe.rs files plus tests/, per-statement granularity, every block under an INV contract (see the <a href="../security/unsafe.html">ledger</a>)</li>
       <li>Kani covers the core unsafe code, not every key path; loom and SPIN cover the concurrency primitives</li>
       <li>Whether the AI working model holds at 400,000 lines is under observation, not settled</li>
       <li>The 38 registered divergences need their compatibility evidence kept current</li>

@@ -88,7 +88,7 @@
     <div class="sub">内存安全 TCB 的定义、收拢规则、机器 census 数字与后续路线 —— 回答"unsafe 到底有多少、在哪、受什么约束" · 正本:docs/architecture/safety-and-performance.md(收拢战役 + INV index)、docs/architecture/kernel-layers.md(分层规则)</div>
 
     <h2 id="definition"><span class="anchor">§1</span>内存安全 TCB 的定义</h2>
-    <p>本内核的内存安全 TCB(可信计算基)定义为:<b>内存安全性依赖人工评审而非 Rust 编译器的代码 —— 即 unsafe 区域内的全部行</b>。其余代码内存安全由构造保证(编译器强制)。这些行集中在 <b>21 个按子系统的审计 <code>unsafe.rs</code> 文件</b>、<code>mm/vmap_stack.rs</code>(7 行)与 tests/ 中,其余 ~426 个文件在编译器层面禁止 unsafe(机器门禁全库把关)。双口径读数(2026-12-08):unsafe 共 <b>4,427 行 = 382,470 行(kernel/src 物理行,不含 tests/)的 1.16%</b> —— 块口径 1,366 个块 / 4,085 行(1.07%),<code>unsafe fn</code>/<code>unsafe impl</code> 口径 176 项 / 342 行(0.09%);收拢战役启动时为 22,881 行 = 5.76%(2026-11-27),收拢前登记表为 6,396 处 unsafe 区域。</p>
+    <p>本内核的内存安全 TCB(可信计算基)定义为:<b>内存安全性依赖人工评审而非 Rust 编译器的代码 —— 即 unsafe 区域内的全部行</b>。其余代码内存安全由构造保证(编译器强制)。这些行集中在 <b>21 个按子系统的审计 <code>unsafe.rs</code> 文件</b>、<code>mm/vmap_stack.rs</code>(7 行)与 tests/ 中,其余 ~412 个文件在编译器层面禁止 unsafe(机器门禁全库把关)。双口径读数(2026-12-08):unsafe 共 <b>4,427 行 = 382,803 行(kernel/src 物理行,不含 tests/)的 1.16%</b> —— 块口径 1,366 个块 / 4,085 行(1.07%),<code>unsafe fn</code>/<code>unsafe impl</code> 口径 176 项 / 342 行(0.09%);收拢战役启动时为 22,881 行 = 5.76%(2026-11-27),收拢前登记表为 6,396 处 unsafe 区域。</p>
     <div class="callout"><b>诚实边界(每份审计记录报告携带)</b>:Rust 的 unsafe 纪律只覆盖意外内存不安全。它不是对逻辑缺陷、ABI/规范违反或构建链污染的证明 —— 后者由形式验证、缺陷分类学与压力测试承担(见本栏其他页)。</div>
 
     <h2 id="layers"><span class="anchor">§2</span>收拢规则:审计集合与禁止集合</h2>
@@ -96,7 +96,7 @@
       <thead><tr><th>集合</th><th>内容</th><th>unsafe 政策</th></tr></thead>
       <tbody>
         <tr><td><b>审计集合</b>(18 文件 + tests/)</td><td>每个子系统一个 <code>unsafe.rs</code> 审计文件(arch/mm/fs/sched/process/drivers/ipc/net/sync/syscall/dfx/trace/timer/interrupt/perf/io_uring/safety/security);硬件/特权操作(trap 入口、页表、上下文切换、裸 MMIO/DMA、uaccess、底层同步原语)都住在对应子系统的审计文件里</td><td>允许 unsafe;<b>每块携带 INV 契约</b>(编号的机器可验证前提声明),文件头注释携带契约清单;<b>逐语句粒度</b> —— 语句只在编译器要求时才留在 unsafe 内(E0133),每个区域都是编译器验证的必要性,块边界无代码生成效应</td></tr>
-        <tr><td><b>禁止集合</b>(426 文件)</td><td>全库其余全部 <code>kernel/src</code> 文件</td><td>文件级 <code>#![forbid(unsafe_code)]</code> —— 编译器强制零 unsafe;<b>机器门禁 <code>scripts/gate_unsafe_mainline.py</code> 全库把关</b>,审计文件之外出现任何 unsafe 即构建失败</td></tr>
+        <tr><td><b>禁止集合</b>(412 文件)</td><td>全库其余全部 <code>kernel/src</code> 文件</td><td>文件级 <code>#![forbid(unsafe_code)]</code> —— 编译器强制零 unsafe;<b>机器门禁 <code>scripts/gate_unsafe_mainline.py</code> 全库把关</b>,审计文件之外出现任何 unsafe 即构建失败</td></tr>
         <tr><td>tests</td><td>测试代码</td><td>可含 unsafe,不入头条口径(审计面针对 kernel/src)</td></tr>
       </tbody>
     </table></div>
@@ -110,7 +110,7 @@
     <div class="tbl-wrap"><table>
       <thead><tr><th>口径</th><th class="num">数值</th><th>说明</th></tr></thead>
       <tbody>
-        <tr><td>块口径(<code>unsafe { … }</code> 块体)</td><td class="num"><b>1,366 块 / 4,085 行 = 1.07%</b></td><td>分母 382,470 行(kernel/src 物理行,不含 tests/)</td></tr>
+        <tr><td>块口径(<code>unsafe { … }</code> 块体)</td><td class="num"><b>1,366 块 / 4,085 行 = 1.07%</b></td><td>分母 382,803 行(kernel/src 物理行,不含 tests/)</td></tr>
         <tr><td>函数/impl 口径(<code>unsafe fn</code> / <code>unsafe impl</code> 体)</td><td class="num"><b>176 项 / 342 行 = 0.09%</b></td><td>同上分母</td></tr>
         <tr><td>双口径合计</td><td class="num"><b>4,427 行 = 1.16%</b></td><td>位于 21 个审计文件、mm/vmap_stack.rs 与 tests/;收拢前登记表为 6,396 处 unsafe 区域</td></tr>
         <tr><td>机器门禁</td><td class="num">把关</td><td><code>scripts/gate_unsafe_mainline.py</code> 全库扫描:审计文件之外零 unsafe</td></tr>
@@ -123,7 +123,7 @@
 
     <h2 id="forbid"><span class="anchor">§4</span>forbid 覆盖与后续路线</h2>
     <ul>
-      <li>当前:<b>426 个文件</b>带 <code>#![forbid(unsafe_code)]</code>,机器门禁 <code>scripts/gate_unsafe_mainline.py</code> 全库把关 —— 目标态是审计文件之外零 unsafe,由机器强制。</li>
+      <li>当前:<b>412 个文件</b>带 <code>#![forbid(unsafe_code)]</code>,机器门禁 <code>scripts/gate_unsafe_mainline.py</code> 全库把关 —— 目标态是审计文件之外零 unsafe,由机器强制。</li>
       <li>收拢战役的量化目标:≤5,000 行已达成,<b>4,427 行 = 1.16%</b>;≤1% 的占比未达成。审计地板留在机器门禁与编译器双重约束之下。</li>
       <li>分级审计继续:class 1(带检查的访问器读)→ class 3(裸指针 + 手写不变量);每个审计块的 INV 契约登记于 safety-and-performance.md 的 Primitive INV index。</li>
     </ul>

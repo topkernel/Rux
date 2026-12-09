@@ -118,10 +118,10 @@
     <h2 id="layers"><span class="anchor">§2</span>Layering and unsafe governance</h2>
     <p><code>docs/architecture/kernel-layers.md</code> defines the longest-prefix-match layering: unmatched files default into the safest bucket.</p>
     <ul>
-      <li><b>The unsafe consolidation (current reading 2026-12-08)</b>: the whole repo's unsafe lives in 21 audited per-subsystem <code>unsafe.rs</code> files, <code>mm/vmap_stack.rs</code> (7 lines) and tests/, per-statement granularity with every block under an INV contract; the other 426 files carry file-level <code>forbid(unsafe_code)</code>.</li>
+      <li><b>The unsafe consolidation (current reading 2026-12-08)</b>: the whole repo's unsafe lives in 21 audited per-subsystem <code>unsafe.rs</code> files, <code>mm/vmap_stack.rs</code> (7 lines) and tests/, per-statement granularity with every block under an INV contract; the other 412 files carry file-level <code>forbid(unsafe_code)</code>.</li>
       <li><b>The machine gate</b>: <code>scripts/gate_unsafe_mainline.py</code> holds repo-wide — no unsafe outside the audited files; new unsafe is a compile error.</li>
       <li><b>The syscall boundary</b>: entries validate and translate user pointers in one place; uaccess_safe.rs provides typed copy_in/copy_out (INV-UACCESS-1).</li>
-      <li><b>The dual-series total is 1.16% of the kernel</b> (4,427 of 382,470 physical lines: 1,366 blocks / 4,085 lines + 176 fn-impl items / 342 lines; the register held 6,396 regions before the campaign).</li>
+      <li><b>The dual-series total is 1.16% of the kernel</b> (4,427 of 382,803 physical lines: 1,366 blocks / 4,085 lines + 176 fn-impl items / 342 lines; the register held 6,396 regions before the campaign).</li>
     </ul>
 
     <h2 id="repo"><span class="anchor">§3</span>Top-level repository layout</h2>

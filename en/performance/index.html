@@ -89,7 +89,7 @@
     <p>Every comparison against Linux on this page is <b>same-host, same-accelerator</b>: the same host (9950X), the same QEMU q35 + KVM (<code>-accel kvm -cpu host</code>), the same image shape, the same static benchmark binaries. No native columns.</p>
     <div class="card-grid grid-2">
       <div class="card">
-        <h3><span class="ico">📏</span>lmbench same-test platform: 19 of 26 rows ahead or at parity, 7 behind</h3>
+        <h3><span class="ico">📏</span>lmbench same-test platform: 19 of 29 tests ahead, 7 behind, 3 without a reading</h3>
         <p><b>Ahead</b>: lat_sem <b>11.5×</b>, lat_ctx 2P <b>10.1×</b>, lat_ctx 8P <b>9.8×</b>, lat_pipe <b>7.0×</b>, bw_pipe <b>3.7×</b>, bw_unix <b>2.1×</b>, lat_unix <b>1.4×</b>, fstat <b>1.3×</b>; bcopy/bzero/mem_rd/usleep at or above parity, bw_file_rd faster than the timer granularity.</p>
         <p><b>Behind</b> (Rux/Linux): open <b>1.71×</b>, read <b>1.55×</b>, write <b>1.30×</b>, stat <b>1.13×</b>; null now <b>ahead</b> (0.91×); fork/exec parity band <b>1.05–1.19×</b>. Storage and real-time rows below.</p>
         <div class="nums">best lead 11.5× · worst lag 1.71× · data on the <a href="lmbench.html">lmbench page</a></div>

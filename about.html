@@ -119,7 +119,7 @@
 
     <h2 id="safety"><span class="anchor">§4</span>安全:不喊"Rust 所以安全",给你看明细</h2>
     <p>"Rust 所以安全"这句话大家听腻了。真正有价值的是:unsafe 里出过什么事,我怎么管的。</p>
-    <p><b>unsafe 面有多大。</b><code>kernel/src</code> 共 382,470 物理行(不含 tests/),2026-12-08 读数:</p>
+    <p><b>unsafe 面有多大。</b><code>kernel/src</code> 共 382,803 物理行(不含 tests/),2026-12-09 读数:</p>
     <div class="tbl-wrap"><table>
       <thead><tr><th>口径</th><th>数值</th><th>说明</th></tr></thead>
       <tbody>
@@ -164,7 +164,7 @@
     <ul>
       <li>LTP 1,869 项过 1,139 项,还有几百项没过;TIMEOUT 类按 P0 规则逐行归因,非本内核造成的失败逐条留档</li>
       <li>lmbench 13 项落后,最大 22–26×;1M 直写 0.75–0.83×。每行都带测得的差距分解</li>
-      <li>unsafe 面为 1.16%(双口径合计 4,427/382,470 物理行),全部住在 21 个审计 unsafe.rs 文件与 tests/,逐语句粒度、块块带 INV 契约(见 <a href="security/unsafe.html">审计记录</a>)</li>
+      <li>unsafe 面为 1.16%(双口径合计 4,427/382,803 物理行),全部住在 21 个审计 unsafe.rs 文件与 tests/,逐语句粒度、块块带 INV 契约(见 <a href="security/unsafe.html">审计记录</a>)</li>
       <li>Kani 覆盖核心 unsafe,还没铺到全部关键路径;loom 与 SPIN 覆盖并发原语</li>
       <li>AI 编码模式能不能长期撑住 40 万行,我自己也在观察</li>
       <li>38 项设计分歧的兼容性证据需要持续维护</li>

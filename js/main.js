@@ -149,4 +149,23 @@
     }, { threshold: 0.1 });
     tio.observe(term);
   }
+
+  // 开机短片:进入视口后才加载(preload="none");系统要求减少动效时留给读者手动播放
+  document.querySelectorAll('video.clip').forEach(function (v) {
+    if (reduced || !('IntersectionObserver' in window)) {
+      v.removeAttribute('autoplay');
+      v.setAttribute('controls', '');
+      return;
+    }
+    var vio = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (!en.isIntersecting) return;
+        vio.disconnect();
+        v.load();
+        var playing = v.play();
+        if (playing && playing.catch) playing.catch(function () {});
+      });
+    }, { rootMargin: '240px' });
+    vio.observe(v);
+  });
 })();

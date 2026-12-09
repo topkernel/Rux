@@ -90,7 +90,7 @@
     <p>本页所有与 Linux 的对照均为<b>同机同加速</b>:同一宿主(9950X)、同一 QEMU q35 + KVM(<code>-accel kvm -cpu host</code>)、同一镜像形状、同一静态基准二进制。不含任何裸机对照。</p>
     <div class="card-grid grid-2">
       <div class="card">
-        <h3><span class="ico">📏</span>lmbench 同机对照:26 行中 19 行领先/持平、7 行落后</h3>
+        <h3><span class="ico">📏</span>lmbench 同机对照:29 项测试中 19 项领先、7 项落后、3 项尚无读数</h3>
         <p><b>领先</b>:lat_sem <b>11.5×</b>、lat_ctx 2P <b>10.1×</b>、lat_ctx 8P <b>9.8×</b>、lat_pipe <b>7.0×</b>、bw_pipe <b>3.7×</b>、bw_unix <b>2.1×</b>、lat_unix <b>1.4×</b>、fstat <b>1.3×</b>;bcopy/bzero/mem_rd/usleep 持平偏领先,bw_file_rd 快于计时器粒度。</p>
         <p><b>落后</b>(Rux/Linux):open <b>1.71×</b>、read <b>1.55×</b>、write <b>1.30×</b>、stat <b>1.13×</b>;null 已<b>反超</b>(0.91×);fork/exec 持平带 <b>1.05–1.19×</b>。存储与实时路径见下方对照。</p>
         <div class="nums">领先最高 11.5× · 落后最大 1.71× · 数据见 <a href="lmbench.html">lmbench 页</a></div>

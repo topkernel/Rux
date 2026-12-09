@@ -88,7 +88,7 @@
     <div class="sub">The memory-safety TCB's definition, the consolidation rules, machine-census numbers and the roadmap — answering "how much unsafe exists, where, and under what constraints" · Canonical: docs/architecture/safety-and-performance.md (the consolidation round + the INV index), docs/architecture/kernel-layers.md (the layering rules)</div>
 
     <h2 id="definition"><span class="anchor">§1</span>Defining the memory-safety TCB</h2>
-    <p>This kernel's memory-safety TCB (trusted computing base) is defined as: <b>the code whose memory safety depends on human review rather than the Rust compiler — i.e. every line inside an unsafe region</b>. Everything else is memory-safe by construction (compiler-enforced). Those lines live in <b>21 audited per-subsystem <code>unsafe.rs</code> files</b>, in <code>mm/vmap_stack.rs</code> (7 lines) and in <code>tests/</code>; the other ~426 files forbid unsafe at the compiler (machine gate holds the boundary repo-wide). The dual-series reading (2026-12-08): unsafe totals <b>4,427 lines = 1.16% of 382,470 physical lines (kernel/src, tests/ excluded)</b> — block series 1,366 blocks / 4,085 lines (1.07%), <code>unsafe fn</code>/<code>unsafe impl</code> series 176 items / 342 lines (0.09%); 22,881 lines = 5.76% when the campaign opened (2026-11-27); the pre-campaign register held 6,396 unsafe regions.</p>
+    <p>This kernel's memory-safety TCB (trusted computing base) is defined as: <b>the code whose memory safety depends on human review rather than the Rust compiler — i.e. every line inside an unsafe region</b>. Everything else is memory-safe by construction (compiler-enforced). Those lines live in <b>21 audited per-subsystem <code>unsafe.rs</code> files</b>, in <code>mm/vmap_stack.rs</code> (7 lines) and in <code>tests/</code>; the other ~412 files forbid unsafe at the compiler (machine gate holds the boundary repo-wide). The dual-series reading (2026-12-09): unsafe totals <b>4,427 lines = 1.16% of 382,803 physical lines (kernel/src, tests/ excluded)</b> — block series 1,366 blocks / 4,085 lines (1.07%), <code>unsafe fn</code>/<code>unsafe impl</code> series 176 items / 342 lines (0.09%); 22,881 lines = 5.76% when the campaign opened (2026-11-27); the pre-campaign register held 6,396 unsafe regions.</p>
     <div class="callout"><b>The honest boundary (carried by every ledger report)</b>: Rust's unsafe discipline covers accidental memory unsafety only. It is not a proof against logic bugs, ABI/spec violations, or compromised build tooling — those are carried by formal verification, the defect taxonomy, and stress testing (the other pages of this section).</div>
 
     <h2 id="layers"><span class="anchor">§2</span>The consolidation rules: the audited set and the forbidden set</h2>
@@ -96,7 +96,7 @@
       <thead><tr><th>Set</th><th>Contents</th><th>unsafe policy</th></tr></thead>
       <tbody>
         <tr><td><b>Audited set</b> (18 files + tests/)</td><td>one <code>unsafe.rs</code> audited file per subsystem (arch/mm/fs/sched/process/drivers/ipc/net/sync/syscall/dfx/trace/timer/interrupt/perf/io_uring/safety/security); the hardware/privilege operations (trap entry, page tables, context switch, raw MMIO/DMA, uaccess, low-level sync primitives) all live in their subsystem's audited file</td><td>unsafe permitted; <b>every block carries an INV contract</b> (a numbered machine-verifiable precondition declaration); each audited file's header comment carries its contract list; <b>per-statement granularity</b> — a statement stays inside unsafe only when the compiler demands it (E0133), so every region is a compiler-verified necessity and block boundaries have no codegen effect</td></tr>
-        <tr><td><b>Forbidden set</b> (426 files)</td><td>every other <code>kernel/src</code> file</td><td>file-level <code>#![forbid(unsafe_code)]</code> — compiler-enforced zero unsafe; <b>the machine gate (<code>scripts/gate_unsafe_mainline.py</code>) holds repo-wide</b>: any unsafe outside the audited files fails the build</td></tr>
+        <tr><td><b>Forbidden set</b> (412 files)</td><td>every other <code>kernel/src</code> file</td><td>file-level <code>#![forbid(unsafe_code)]</code> — compiler-enforced zero unsafe; <b>the machine gate (<code>scripts/gate_unsafe_mainline.py</code>) holds repo-wide</b>: any unsafe outside the audited files fails the build</td></tr>
         <tr><td>tests</td><td>test code</td><td>may carry unsafe; excluded from the headline figure (the audited surface is kernel/src)</td></tr>
       </tbody>
     </table></div>
@@ -110,7 +110,7 @@
     <div class="tbl-wrap"><table>
       <thead><tr><th>Series</th><th class="num">Value</th><th>Notes</th></tr></thead>
       <tbody>
-        <tr><td>Block series (<code>unsafe { … }</code> bodies)</td><td class="num"><b>1,366 blocks / 4,085 lines = 1.07%</b></td><td>denominator 382,470 physical lines (kernel/src, tests/ excluded)</td></tr>
+        <tr><td>Block series (<code>unsafe { … }</code> bodies)</td><td class="num"><b>1,366 blocks / 4,085 lines = 1.07%</b></td><td>denominator 382,803 physical lines (kernel/src, tests/ excluded)</td></tr>
         <tr><td>fn/impl series (<code>unsafe fn</code> / <code>unsafe impl</code> bodies)</td><td class="num"><b>176 items / 342 lines = 0.09%</b></td><td>same denominator</td></tr>
         <tr><td>Dual-series total</td><td class="num"><b>4,427 lines = 1.16%</b></td><td>all of it inside the 21 audited files, mm/vmap_stack.rs and tests/; the pre-campaign register held 6,396 unsafe regions</td></tr>
         <tr><td>Machine gate</td><td class="num">enforced</td><td><code>scripts/gate_unsafe_mainline.py</code> scans the whole repo: zero unsafe outside the audited files</td></tr>
@@ -123,7 +123,7 @@
 
     <h2 id="forbid"><span class="anchor">§4</span>The forbid coverage and the roadmap</h2>
     <ul>
-      <li>Current: <b>426 files</b> carry <code>#![forbid(unsafe_code)]</code> and the machine gate (<code>scripts/gate_unsafe_mainline.py</code>) holds repo-wide — its target state is zero unsafe outside the audited files, enforced by machine.</li>
+      <li>Current: <b>412 files</b> carry <code>#![forbid(unsafe_code)]</code> and the machine gate (<code>scripts/gate_unsafe_mainline.py</code>) holds repo-wide — its target state is zero unsafe outside the audited files, enforced by machine.</li>
       <li>The campaign's quantitative target: ≤5,000 lines is met at <b>4,427 lines = 1.16%</b>, the ≤1% share is not; the audited floor stays under the double constraint of the machine gate and the compiler.</li>
       <li>The graded audit continues: class 1 (checked accessor reads) → class 3 (raw pointers with hand-rolled invariants); every audited block's INV contract is registered in safety-and-performance.md's Primitive INV index.</li>
     </ul>
