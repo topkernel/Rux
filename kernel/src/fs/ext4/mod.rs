@@ -2591,13 +2591,30 @@ fn ext4_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
     // segment of the lat_fs create path.
     //
     // Semantics kept: ctime/mtime stamped and persisted through the
-    // metadata write; the VFS cached size re-stored (same value).
+    // metadata write.
     // Skipped: the flush probe (the sb-cached size is the dirty-tail
     // watermark — cached size == requested implies no dirty data past
     // EOF, MAP_SHARED stores included), the BIG_LOCK classification,
     // and the journal bracket. The R108 deferred-free machinery is
     // unreachable by construction: nothing is freed when the size does
     // not change.
+    //
+    // The shortcut needs the inode-table copy at the same size. A
+    // buffered write that extends a file publishes the VFS size at
+    // once; the inode-table copy follows at writeback. In between, a
+    // truncate to the live size is not the no-op this path used to
+    // assume: it wrote the lagging copy back and stored its size into
+    // the inode (36864 → 4096 on the database-checkpoint shape), the
+    // next flush took the pages past it for a truncate's discards, and
+    // the file lost its tail while every call reported success (eight
+    // of eight runs; SQLite ends each WAL checkpoint with such a
+    // truncate, and "database disk image is malformed" on the next open
+    // was this). The reference writes the inode from its in-memory
+    // copy, whose size is the live one, so it cannot regress. When the
+    // copies disagree the full path below runs: its flush brings the
+    // inode-table copy to the live size first. The size word is not
+    // stored here — it already holds the requested value, and a writer
+    // that extended the file since the load keeps its size.
     if attr == setattr_attr::ATTR_SIZE
         && arg1 == inode.size.load(core::sync::atomic::Ordering::Acquire) as u64
     {
@@ -2610,19 +2627,17 @@ fn ext4_setattr(inode: &Inode, attr: u32, arg1: u64, arg2: u64) -> i32 {
             Ok(i) => i,
             Err(e) => return e,
         };
-        let sec = crate::drivers::rtc::wall_secs() as u32;
-        ext4_inode.ctime = sec;
-        ext4_inode.mtime = sec;
-        match inode::write_inode(fs, ext4_ino, &ext4_inode) {
-            Ok(()) => {
-                refresh_inode_cache(inode, fs);
-                inode.size.store(
-                    ext4_inode.get_size(),
-                    core::sync::atomic::Ordering::Release,
-                );
-                return 0;
+        if ext4_inode.get_size() == arg1 {
+            let sec = crate::drivers::rtc::wall_secs() as u32;
+            ext4_inode.ctime = sec;
+            ext4_inode.mtime = sec;
+            match inode::write_inode(fs, ext4_ino, &ext4_inode) {
+                Ok(()) => {
+                    refresh_inode_cache(inode, fs);
+                    return 0;
+                }
+                Err(e) => return e,
             }
-            Err(e) => return e,
         }
     }
     if attr == setattr_attr::ATTR_SIZE {

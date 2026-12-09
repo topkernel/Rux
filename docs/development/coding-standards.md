@@ -285,6 +285,20 @@ Rules:
    mechanical brace edit is reviewed as text: read the edited block
    after the edit, not the diff alone.
 14. Memory a device may still address is not released on a guess. A wait
+15. A shortcut taken in place of the full path proves that the full
+   path would have been a no-op, on every copy of the state it writes.
+   Name the copies (the word programs read, the cached one, the one on
+   disk) and compare the shortcut's condition with each. Precedent
+   (2026-12-09, `ext4 setattr`, ATTR_SIZE equal to the live size): the
+   shortcut compared the requested size with the live word only, wrote
+   the inode-table copy — which lags behind buffered writes that
+   extended the file until writeback — back as it was, and stored its
+   old size into the inode. The next flush took the pages past it for
+   the discards of a truncate. Eight of eight runs lost the tail with
+   every call returning 0; each WAL checkpoint of SQLite ends with
+   such a truncate. The shortcut now needs all three sizes equal and
+   leaves the size word alone (Suite test `ext4 truncate to the current
+   size`).
    that gives up, or a request that fails, does not end the device's
    ownership: DMA memory (a request's data buffer, a header/response
    block) is released only against the chain's own completion evidence
@@ -326,6 +340,9 @@ Review for:
       does any statement of the edited block now follow an
       unconditional return, continue or break?
 - [ ] Any memory a device may still address released after a timeout or
+- [ ] A new shortcut: does its condition cover every copy of the state
+      the full path writes, and is the no-op case covered by a test
+      next to one where the copies disagree?
       a failed request? Released only against the chain's own completion
       evidence, with a late-completion drain applying the wait's own
       test?
