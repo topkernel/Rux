@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>用门禁代替信任 · Rux</title>
-<link rel="stylesheet" href="../css/style.css?v=22">
+<link rel="stylesheet" href="../css/style.css?v=23">
 </head>
 <body>
 
@@ -31,7 +31,7 @@
 <main>
 <div class="container doc">
         <aside class="doc-side">
-    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="workflow.html">工作方式</a><a href="spec.html">规格从哪里来</a><a href="gates.html">用门禁代替信任</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="pipeline.html">流水线总览</a><a href="testfirst.html">测试先行</a><a href="review.html">自验证与评审</a><a class="on" href="gates.html">用门禁代替信任</a><a href="spec.html">规格从哪里来</a><a href="workflow.html">工作方式</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
     <div class="grp">架构设计</div>
     <a href="../architecture/design.html">架构与模块设计</a>
     <a href="../architecture/scheduler.html">调度器</a>
@@ -86,7 +86,7 @@
     <h1>用门禁代替信任</h1>
     <div class="sub">一次合并在功能和性能两个维度上评审;能用脚本判定的不靠人审;数字必须同机对照,只取最新。</div>
 <h2 id="principle"><span class="anchor">§1</span>原则</h2>
-<p>模型写的代码看上去总是合理的,靠阅读审不出错。所以评审的重心从读代码转到跑检查:每一类错误对应一个门禁,门禁不过就不合入。指导原则是,一个子系统能影响性能,就必须有测量它的工具;测不了,先补工具,补工具算这次改动的一部分。</p>
+<p>模型写的代码看上去总是合理的,靠阅读审不出错。所以评审的重心从读代码转到跑检查:每一类错误对应一个门禁,门禁不过就不合入。指导原则是,一个子系统能影响性能,就必须有测量它的工具;测不了,先补工具,补工具算这次改动的一部分。工具读标准接口,不为了测量去改内核(12-09 的约定)。</p>
 
 <h2 id="merge"><span class="anchor">§2</span>合并门禁</h2>
 <div class="tbl-wrap"><table>
@@ -100,7 +100,7 @@
     <tr><td>性能门禁(第 3 层,分配器与中断路径)</td><td>关中断时间的占比在带内</td></tr>
   </tbody>
 </table></div>
-<p>另外有六个受看护的域,改动碰到其中任何一个都要单独报告它的读数:内存分配与回收、调度、文件系统热路径、中断、进程间通信、binder。</p>
+<p>另外有六个看护域,改动碰到其中任何一个都要单独报告它的读数:内存分配与回收、调度、文件系统热路径、中断、进程间通信、binder。</p>
 
 <h2 id="numbers"><span class="anchor">§3</span>数字纪律</h2>
 <p><b>G1 基线只能通过一次自己过了门禁的合并来更新。</b> 回归的改动修好之前不合入,除非用数字书面说明。</p>
@@ -114,19 +114,20 @@
 <p><b>查明的原因</b> 禁止属性只加在含 unsafe 的文件上,目的是封住新增;不含 unsafe 的文件从来没有加。结果是 35 个非测试文件和 72 个测试文件既不禁止 unsafe、也不含 unsafe,往里写一个 unsafe 块没有任何东西拦。另有两个漏洞:裸汇编 <code>global_asm!</code> 不受这个 lint 约束;经 <code>#[path]</code> 挂载的模块,属性不会被继承。</p>
 <p><b>做法</b> 其余文件全部加上禁止属性;裸汇编和两个带裸指针的函数移进审计文件;放宽 46 行的可见性;门禁脚本加两项检查,覆盖率和放置位置。</p>
 <p><b>证明方法</b> 在每个文件末尾追加一个含 <code>unsafe {}</code> 的测试函数再编译:被禁止属性覆盖的文件报错,没被覆盖的只是一条警告。9 种构建组合下,555 个文件里 500 个拒绝 unsafe;其余是 21 个审计文件、crate 根和 32 个本来就含 unsafe 的测试文件。</p>
-<p><b>结果</b> unsafe 从 4,427 行降到 4,421 行(1.15%),全部在 21 个审计文件里。</p>
+<p><b>结果</b> 内核里的 unsafe 共 4,427 行,占 1.16%(分母 382,803 行,从 git 对象取),全部在 21 个审计文件里;往任何一个不含 unsafe 的文件里写 unsafe 块,都编译不过。</p>
 
 <h2 id="others"><span class="anchor">§5</span>其他门禁</h2>
 <ul>
   <li><b>内联汇编标志门禁</b> 写 EFLAGS 的内联汇编不能声明 <code>preserves_flags</code>。12-08 的这个 bug 让所有 x86_64 构建受影响,于是加了脚本,接进 <code>make verify</code>。</li>
   <li><b>镜像文件同步检查</b>、仓库根目录卫生检查、热路径打印检查。</li>
-  <li><b>宿主侧测试</b> 1,154 项;<b>模型检查</b> Kani 164 个证明,loom 8 个场景,SPIN 4 个模型。</li>
+  <li><b>宿主侧测试</b> 1,190 项,其中 118 个属性测试套件;<b>模型检查</b> Kani 164 个证明,loom 8 个场景,SPIN 4 个模型,Miri 在夜间运行。</li>
 </ul>
 
 <h2 id="lessons"><span class="anchor">§6</span>教训:门禁自己也会失效</h2>
-<p>12-01 有一次提交把性能门禁用的计数器改成了配置键,默认关闭;门禁的 make 目标启动的仍是默认内核,不再输出数据。12-09 跑门禁时读到的是两项 FAIL 加四项 SKIP,原因就是没有数据。两条改进:门禁要能识别"没有数据",并且把它报成错误而不是 FAIL;门禁目标自己负责构建带计数器的内核。</p>
+<p>12-01 有一次提交把性能门禁用的计数器改成了配置键,默认关闭;门禁的 make 目标启动的仍是默认内核,不再输出数据。12-09 跑门禁时读到的是两项 FAIL 加四项 SKIP,原因就是没有数据。两条改进:门禁要能识别"没有数据",并把它报成错误而不是 FAIL;门禁改读标准接口,不再依赖带计数器的内核(设计中)。</p>
+<p>写作时各项检查的状态,以及还没有建成的部分的清单,见<a href="pipeline.html">流水线总览</a>。</p>
 
-    <div class="callout"><a href="spec.html">‹ 规格从哪里来:兼容面与机制层分开</a> · <a href="index.html">返回专栏</a> · <a href="rules.html">让每个 bug 留下一条规则 ›</a></div>
+    <div class="callout"><a href="review.html">‹ 自验证与评审:功能和测试报告一起提交</a> · <a href="index.html">返回专栏</a> · <a href="spec.html">规格从哪里来:兼容面与机制层分开 ›</a></div>
   </article>
   
 </div>

@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Self-verification and review: the feature and its test report go to the reviewer together · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=23">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../about.html">About</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="../debugging/index.html">Debugging</a><a href="index.html">AI &amp; Large Projects</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../../ai/review.html">中文</a><a class="on" href="review.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="pipeline.html">The pipeline</a><a href="testfirst.html">Test first</a><a class="on" href="review.html">Self-verification and review</a><a href="gates.html">Gates instead of trust</a><a href="spec.html">Where the specification comes from</a><a href="workflow.html">How the work is organized</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Debugging</div>
+    <a href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
+    <a href="../debugging/perf.html">Performance debugging</a>
+    <a href="../debugging/locks.html">Lock debugging</a>
+    <a href="../debugging/memory.html">Memory forensics</a>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>Self-verification and review: the feature and its test report go to the reviewer together</h1>
+    <div class="sub">The agent verifies its own change first and hands the evidence to the reviewer with it. The review decides on function and on performance. A rejected change is redesigned, not patched.</div>
+<h2 id="split"><span class="anchor">§1</span>Who does what</h2>
+<p>People do three things: set the goals, review the architecture and hold the merge. Everything else (writing the code, testing, debugging, writing the documents, preparing the evidence) is done by agents. That means the reviewer does not reread every line; 450,000 lines cannot be read that way. What is reviewed is a package: the change itself, together with the reasons it is right.</p>
+
+<h2 id="v1"><span class="anchor">§2</span>V1 What the review package contains</h2>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>Part</th><th>Content</th><th>Guaranteed by</th></tr></thead>
+  <tbody>
+    <tr><td>The commit series</td><td>one commit per functional point, and every commit builds on its own. The review can go point by point, and a problem can be backed out point by point</td><td>rule</td></tr>
+    <tr><td>The root cause and the reasoning chain</td><td>the symptom, the evidence, what was ruled out, the conclusion; whatever is not verified is marked</td><td>rule (since 12-07)</td></tr>
+    <tr><td>The evidence from before and after</td><td>the failing output of the reproducing program on the old code and the passing output on the new code; the pass count of the suite</td><td>rule</td></tr>
+    <tr><td>The output of the checks</td><td>the result of the five steps of <code>make verify</code></td><td>the command is automatic; the summary is pasted by hand</td></tr>
+    <tr><td>The performance readings</td><td>when the change touches a guarded domain, the numbers against the baseline</td><td>rule; the gate is being rebuilt</td></tr>
+    <tr><td>The records appended</td><td>a new rule goes into the coding standard, evidence into the safety and performance ledger, an internal design into the register, a test report into docs/test</td><td>rule: committed with the fix, in the same change</td></tr>
+  </tbody>
+</table></div>
+<p>The last row is the heart of the method: <b>the evidence is not added after the review, it is part of the change.</b> When a fix is committed as code alone, the reviewer's first question is "where is your evidence".</p>
+
+<h2 id="v2"><span class="anchor">§3</span>V2 Two dimensions</h2>
+<p>A merge is reviewed on function and on performance. A change that is functionally right but regresses performance does not merge until it is fixed, or its acceptance is justified in writing with numbers. Performance numbers are compared on one machine, state their configuration, and are taken from the latest run only.</p>
+
+<h2 id="v3"><span class="anchor">§4</span>V3 When the review says no</h2>
+<ul>
+  <li>No reproduction, only a conclusion; or the conclusion came before the evidence.</li>
+  <li>Semantics invented on the interface layer, or a copied mechanism layer, see <a href="spec.html">Where the specification comes from</a>.</li>
+  <li>A one-off probe added to the kernel for debugging.</li>
+  <li>A performance regression without numbers; or numbers with mixed definitions.</li>
+  <li>Several functional points in one commit; tests scattered through the source files.</li>
+  <li>Process narrative in a document that describes the current state.</li>
+</ul>
+
+<h2 id="v4"><span class="anchor">§5</span>V4 After a rejection: redesign</h2>
+<p>The reason for a rejection is almost never "badly written". It is "solved at the wrong layer". A patch does not help then; the work goes back to the design.</p>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>Proposal</th><th>Why rejected</th><th>Done instead</th></tr></thead>
+  <tbody>
+    <tr><td>A fair lock that forces acquisition after 2 seconds of spinning (11-02)</td><td>it changed the order of blocking that user space can observe, which belongs to the compatibility surface</td><td>never merged; the callers use trylock or defer the work</td></tr>
+    <tr><td>The first version of the adaptive tick (11-15)</td><td>four parts were invented, and the externally visible semantics could not be delivered</td><td>find out which semantics are externally visible, then redo the mechanism layer on this project's structure</td></tr>
+    <tr><td>Five clock fixes (11-15)</td><td>the diagnosis itself was wrong: what had stalled was the calibration of the benchmark, not the clock</td><td>all withdrawn; before a fix, write down the observation that would falsify it</td></tr>
+    <tr><td>Self-healing of lock and ownership state (the incident of 11-08, removed 12-03)</td><td>the healing logic, on the wake-up path, rewrote a context that was being restored; the result was a panic and a black screen</td><td>reverted, and more than 20 commits removed the same class; invariants are checked where they are used, and a violation panics</td></tr>
+    <tr><td>Self-invented debug probes (11-28, 12-02, 12-03)</td><td>each session built its own set, and nobody could reproduce anybody's result</td><td>dropped; evidence comes from tracefs, kprobes, the proc nodes and the NMI backtrace</td></tr>
+    <tr><td>An instrumented kernel built for performance testing (12-09)</td><td>a measurement should not alter what it measures</td><td>standard interfaces and existing tools instead; in design</td></tr>
+    <tr><td>The first statement of this column's principle (12-09)</td><td>it read "the interface must be compatible" as "the implementation must be copied"</td><td>rewritten as the two layers, the compatibility surface and the mechanism layer</td></tr>
+  </tbody>
+</table></div>
+<p>The most common case in that table is a layer got wrong: the problem was on the compatibility surface and the solution was written in the mechanism layer, or the other way round. The most useful question a reviewer asks is often only this: can user space see this change?</p>
+
+<h2 id="v5"><span class="anchor">§6</span>V5 Push only after the merge</h2>
+<p>After the change is merged into the mainline, four steps follow in order: build; boot a real system once, up to its login screen; push; fetch the remote and confirm that it builds. Two incidents bought this order. On 11-03 a tree that had never been built was pushed to the shared remote. On 11-04 the remote was broken by another session and nobody noticed for hours. After the push CI takes over, and the formal verification runs at night.</p>
+
+<h2 id="v6"><span class="anchor">§7</span>V6 The line-by-line review as a complement</h2>
+<p>Gates check what a machine can decide. Defects at the design level (a leaked resource, a reference count, a lock protocol) still need a person reading. The line-by-line review is a line of its own, accounted for in a coverage map: one status per source file, so that no file is skipped quietly, and every defect found while reading is written down with the commit that fixed it. One summary in the map reads 94 of 490 source files read to the end, 89 read in part and 307 not yet read. On 12-09 the map had fallen behind the tree and needs to be generated again.</p>
+
+<h2 id="design"><span class="anchor">§8</span>Design: the review package, generated</h2>
+<ul>
+  <li><b>The merge report.</b> Today the package rests on rules and on pasting by hand. The design is a script that builds a fixed-format report from the check outputs, the suite result, the probe records and the performance readings, and hands it to the reviewer with the commit series.</li>
+  <li><b>The rejection record.</b> Rejected designs go into a table (the proposal, the reason, the replacement). A new session reads it before starting, so the same proposal is not made twice.</li>
+  <li><b>The review list as scripts.</b> Each item of V3 that can be a script becomes one (commit granularity, test placement, process narrative in the documents); the rest stays with the reviewer.</li>
+</ul>
+<p>Where each stage of the pipeline stands, and the list of what is to be built, is in <a href="pipeline.html">The pipeline</a>.</p>
+
+    <div class="callout"><a href="testfirst.html">‹ Test first: software engineering methods run by machines, for AI</a> · <a href="index.html">Back to the column</a> · <a href="gates.html">Gates instead of trust ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+    
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

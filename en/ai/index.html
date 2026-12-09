@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AI and Large Projects · Rux</title>
-<link rel="stylesheet" href="../../css/style.css?v=22">
+<link rel="stylesheet" href="../../css/style.css?v=23">
 </head>
 <body>
 
@@ -31,7 +31,7 @@
 <main>
 <div class="container doc">
         <aside class="doc-side">
-    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">AI and Large Projects</div><a class="on" href="index.html">Overview</a><a href="pipeline.html">The pipeline</a><a href="testfirst.html">Test first</a><a href="review.html">Self-verification and review</a><a href="gates.html">Gates instead of trust</a><a href="spec.html">Where the specification comes from</a><a href="workflow.html">How the work is organized</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
     <div class="grp">Architecture</div>
     <a href="../architecture/design.html">Design deep-dive</a>
     <a href="../architecture/scheduler.html">Scheduler</a>
@@ -63,7 +63,7 @@
     <a href="../testing/stress.html">Stress</a>
     <a href="../testing/gnome-retrospective.html">Retrospective</a>
     <div class="grp">Debugging</div>
-    <a class="on" href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/index.html">Debugging guide</a>
     <a href="../debugging/tracepoints.html">Tracepoints</a>
     <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
     <a href="../debugging/perf.html">Performance debugging</a>
@@ -84,25 +84,39 @@
 
     <article class="doc-main">
     <h1>AI and Large Projects</h1>
-    <div class="sub">The working method behind an operating-system kernel of 450,000 lines written with AI: which practices worked, which ones ended in incidents, and how the pipeline is kept under control. The goal is a skill that other people can use.</div>
+    <div class="sub">The working method behind an operating-system kernel of 450,000 lines written with AI. At its centre is a pipeline: test first, gates, performance guardianship, review and merge, each made into a check or a procedure that needs no person present. The goal is a skill other people can use.</div>
 <h2 id="what"><span class="anchor">§1</span>What this column records</h2>
-<p>Rux is an operating-system kernel written in Rust with the ABI of the reference kernel: about 454,000 lines, three architectures (x86_64, riscv64, aarch64), 349 system calls, 1,139 of the 1,869 LTP cases passing. Agents write the code; a person sets the goals, reviews and merges.</p>
-<p>This way of working differs a great deal from conventional development. The model has no long-term memory and every session starts from nothing; it produces a lot of code quickly, but keeps making the same kinds of mistakes: reading "the interface must be compatible" as "the implementation must be copied", skipped verification, files deleted without looking, process narrative written into documents. This column records the practices that counter them. Every entry comes from something that actually happened.</p>
+<p>Rux is an operating-system kernel written in Rust with the ABI of the reference kernel: about 454,000 lines, three architectures (x86_64, riscv64, aarch64), 349 system calls, and 1,139 of the 1,869 cases of LTP passing. Agents write the code; people set the goals, review and merge.</p>
+<p>This way of working differs a great deal from conventional development. The model has no long-term memory, and every session starts from nothing. It writes a lot of code quickly, but repeats the same classes of error: it reads "the interface must be compatible" as "the implementation must be copied", skips verification, deletes files without looking at them, and puts process narrative into documents. This column records the practices that stand against that, and every one of them comes from something that actually happened.</p>
 
-<h2 id="how"><span class="anchor">§2</span>How to read it</h2>
+<h2 id="pipeline-first"><span class="anchor">§2</span>The most important part is the pipeline</h2>
+<p>For a large project written with AI, what matters most is not making the model write more code. It is building an engineering setup in which the code holds up when nobody is watching: quality is ensured by tests and gates, performance by baselines and controlled comparisons, and the merge by evidence rather than by impression. The mature methods of software engineering (test first, test-driven development, continuous integration, smoke tests, code review) are all here. The difference is that each one has to be carried out by a program, because every so often the executor is replaced by a session that remembers nothing.</p>
+<p>What it looks like today:</p>
 <ul>
-  <li>Every practice has four parts: <b>rule</b>, <b>origin</b> (the incident or bug that produced it), <b>method</b>, <b>evidence</b> (numbers, commits or logs). Entries without evidence are not included.</li>
-  <li>The material has three layers: <b>principles</b> say why, <b>process</b> says how work flows, <b>gates</b> say what machines check.</li>
-  <li>Rules carry stable identifiers (A work, S specification, G gates, R coding rules, D debugging, W documents) so that a skill can cite them directly.</li>
+  <li><b>Tests</b>: 2,706 in-kernel cases, 1,190 host-side tests, 1,869 LTP cases, 128 probe and smoke drivers. Every push runs the build on three architectures, the host verification and the guest suite automatically; four formal-verification workflows run at night.</li>
+  <li><b>Gates</b>: about a dozen host scripts that take seconds and check inline assembly, test placement, hot-path prints, the unsafe ledger, mirror sync and more. A change that fails a gate does not enter the mainline.</li>
+  <li><b>Performance</b>: a three-tier performance gate, a baseline that only a merge can update, six guarded domains.</li>
+  <li><b>Review</b>: the agent verifies its own change first and hands the feature, the test report and the performance readings to the reviewer together. A rejected change is redesigned.</li>
+</ul>
+<p>It is not all built yet. Tier 1 of the performance gate currently reads no data, several checks have been red for a long time, and "a test with every fix" is not a hard constraint. <a href="pipeline.html">The pipeline</a> lists these item by item, with the design and the criterion for done. Written down, they give the work that follows a direction.</p>
+
+<h2 id="how"><span class="anchor">§3</span>How to read it</h2>
+<ul>
+  <li>Every lesson has four parts: the <b>rule</b>, its <b>origin</b> (the incident or the bug that produced it), the <b>method</b> and the <b>evidence</b> (numbers, commits or logs). An entry without evidence is not taken.</li>
+  <li>Every statement of the current state says which kind it is: <b>automated</b> (a program runs it, no person needed), <b>by rule</b> (written in the standard, followed by the sessions) or <b>in design</b> (not built yet).</li>
+  <li>Every rule has a stable prefix (P pipeline, T tests, V review, A how the work is organized, S specification, G gates, R coding rules, D debugging, W documents), so that the skill can refer to it directly.</li>
 </ul>
 
-<h2 id="map"><span class="anchor">§3</span>Map of the articles</h2>
+<h2 id="map"><span class="anchor">§4</span>Map of the articles</h2>
 <div class="tbl-wrap"><table>
-  <thead><tr><th>Article</th><th>Question it answers</th></tr></thead>
+  <thead><tr><th>Article</th><th>The question it answers</th></tr></thead>
   <tbody>
-    <tr><td><a href="workflow.html">How the work is organized</a></td><td>how code, branches, virtual machines and images stop colliding when several agents work at once</td></tr>
-    <tr><td><a href="spec.html">Where the specification comes from</a></td><td>how the compatibility surface is fixed, how free the mechanism layer is, how divergences are registered</td></tr>
+    <tr><td><a href="pipeline.html">The pipeline</a></td><td>which automated stages a change passes on its way from the work tree to the mainline, what each one catches, and what is not built yet</td></tr>
+    <tr><td><a href="testfirst.html">Test first</a></td><td>reproduce before the fix; tests kept where they run; a check left behind by every closed bug class</td></tr>
+    <tr><td><a href="review.html">Self-verification and review</a></td><td>the feature and its test report go to the reviewer together; the decision on function and performance; a rejected change is redesigned</td></tr>
     <tr><td><a href="gates.html">Gates instead of trust</a></td><td>which checks go to machines, and how the numbers stay honest</td></tr>
+    <tr><td><a href="spec.html">Where the specification comes from</a></td><td>how the compatibility surface is fixed, how free the mechanism layer is, how divergences are registered</td></tr>
+    <tr><td><a href="workflow.html">How the work is organized</a></td><td>how code, branches, virtual machines and images stop colliding when several agents work at once</td></tr>
     <tr><td><a href="rules.html">Every bug leaves a rule</a></td><td>how a fixed mistake is kept from coming back</td></tr>
     <tr><td><a href="debugging.html">Debugging method</a></td><td>how to get from a symptom to a root cause without blaming the wrong code</td></tr>
     <tr><td><a href="incidents.html">Incident record</a></td><td>what went wrong, and which rule each incident produced</td></tr>
@@ -110,40 +124,43 @@
   </tbody>
 </table></div>
 
-<h2 id="ten"><span class="anchor">§4</span>The ten practices that matter most</h2>
+<h2 id="ten"><span class="anchor">§5</span>The ten practices that matter most</h2>
 <ol>
-  <li>Make the specification executable: the ABI, the test list, unmodified distribution images. A machine decides what is correct.</li>
-  <li>Match the compatibility surface, keep your own mechanisms: the call numbers, the semantics, the structure layouts and the file formats must agree; the internals need not, and a better design is kept and registered as a divergence.</li>
-  <li>Every bug fixed leaves behind a rule or a gate.</li>
-  <li>Anything a script can decide is not left to human review.</li>
-  <li>Numbers: the latest reading only, the configuration stated, comparisons only on one machine.</li>
-  <li>Reports carry the reasoning chain: symptom, evidence, what was ruled out, conclusion; whatever is unverified is marked.</li>
-  <li>One buildable commit per functional point; fixes reach the mainline early.</li>
-  <li>When a conclusion is wrong, suspect the measuring instrument before the code.</li>
-  <li>Look at the content before deleting or overwriting; shared assets live outside the working directories.</li>
-  <li>Plain engineering language, no invented terms.</li>
+  <li>Quality comes from the pipeline, not from people reading code: every step of a change, from the work tree to the push, has a machine check. People set the goals, review the architecture and decide the merges.</li>
+  <li>Test first: a case that can fail exists before the code changes, and it stays afterwards.</li>
+  <li>The feature and its test report go to the reviewer together: the report carries the reasoning chain and the numbers, and a change without evidence does not enter the mainline.</li>
+  <li>A rejected change is redesigned, not patched, and the reason for the rejection is written down.</li>
+  <li>A merge is judged on function and on performance. Performance is measured through standard interfaces and existing tools; the kernel is not changed for the sake of a measurement.</li>
+  <li>Write the specification as something executable: the ABI, test cases, unmodified distribution images. A machine decides what is right.</li>
+  <li>Follow the compatibility surface on the interface layer and use our own design in the mechanism layer; a better design is kept, and its departure is registered.</li>
+  <li>Every fixed bug leaves a rule or a check. A check that is red is either fixed or explicitly demoted.</li>
+  <li>Take the latest reading only, state how it was measured, compare on one machine only, and report the reasoning chain.</li>
+  <li>Look at the content before deleting or overwriting; keep shared assets outside the working directory; write in plain engineering language and invent no terms.</li>
 </ol>
 
-<h2 id="skill"><span class="anchor">§5</span>From records to a skill</h2>
-<p>These practices currently live in three places: the repository-root <code>AGENTS.md</code> (workflow and merge gate), <code>docs/development/coding-standards.md</code> (coding rules grown from bugs), and the instructions written after each incident. A new session does not read all of them, so the same mistakes recur.</p>
-<p>That is the problem the skill addresses: turn this material into executable checklists, runnable gate scripts and fixed report templates, so that any new session works the same way from the start. The planned structure:</p>
+<h2 id="skill"><span class="anchor">§6</span>From the record to a skill</h2>
+<p>These practices now live in three places: the repository's root <code>AGENTS.md</code> (the workflow and the merge gate), <code>docs/development/coding-standards.md</code> (the coding rules that grew out of bugs), and the instructions written after each incident. A session that joins later reads none of them in full, so the same class of error recurs.</p>
+<p>That is the problem the skill is meant to solve: turn this material into checklists that can be executed, gate scripts that can be run and a fixed report template, so that any new session works the same way from the start. The planned structure:</p>
 <div class="tbl-wrap"><table>
   <thead><tr><th>Part</th><th>Content</th><th>Source</th></tr></thead>
   <tbody>
-    <tr><td>Workflow</td><td>work trees, commit series, recovery after an interruption, resource discipline</td><td><a href="workflow.html">How the work is organized</a></td></tr>
-    <tr><td>Specification</td><td>how the compatibility surface is fixed, how free the mechanism layer is, how divergences are registered</td><td><a href="spec.html">Where the specification comes from</a></td></tr>
-    <tr><td>Gates</td><td>the pre-merge checklist with its scripts, baseline discipline</td><td><a href="gates.html">Gates instead of trust</a></td></tr>
-    <tr><td>Rule base</td><td>the ban list with its origins, coding rules organized by bug class</td><td><a href="rules.html">Every bug leaves a rule</a></td></tr>
-    <tr><td>Debugging procedure</td><td>the steps from symptom to root cause, the table of instrument traps</td><td><a href="debugging.html">Debugging method</a></td></tr>
+    <tr><td>Pipeline</td><td>the automated check for each software-engineering method, the three state labels, the designs and criteria for what is to be built</td><td><a href="pipeline.html">The pipeline</a></td></tr>
+    <tr><td>Tests</td><td>the reproduce-then-fix procedure, where each layer of tests lives, how a regression is adjudicated</td><td><a href="testfirst.html">Test first</a></td></tr>
+    <tr><td>Review</td><td>what the review package contains, the two-dimension decision, what follows a rejection</td><td><a href="review.html">Self-verification and review</a></td></tr>
+    <tr><td>Gates</td><td>the checklist before a merge and the script for each item, the baseline discipline</td><td><a href="gates.html">Gates instead of trust</a></td></tr>
+    <tr><td>Specification</td><td>how the compatibility surface is fixed, how free the mechanism layer is, how departures are registered</td><td><a href="spec.html">Where the specification comes from</a></td></tr>
+    <tr><td>Workflow</td><td>work trees, commit series, recovery from interruption, resource discipline</td><td><a href="workflow.html">How the work is organized</a></td></tr>
+    <tr><td>Rule library</td><td>the list of bans and their origins, the coding rules organized by bug class</td><td><a href="rules.html">Every bug leaves a rule</a></td></tr>
+    <tr><td>Debugging procedure</td><td>the steps from symptom to root cause, the table of tool traps</td><td><a href="debugging.html">Debugging method</a></td></tr>
     <tr><td>Reports and documents</td><td>the reasoning-chain template, the rules for numbers and language</td><td><a href="writing.html">Documents and expression</a></td></tr>
-    <tr><td>Incident base</td><td>one line per incident: what happened, which rule it produced</td><td><a href="incidents.html">Incident record</a></td></tr>
+    <tr><td>Incident library</td><td>one line per incident: what happened, and which rule it produced</td><td><a href="incidents.html">Incident record</a></td></tr>
   </tbody>
 </table></div>
-<p>The column is the source material of the skill: articles first, distillation once the entries are stable. Each entry is deliberately self-contained, so that it reads outside this project.</p>
+<p>The column itself is the source material of the skill: the articles come first, and the entries are distilled once they are stable. Each one is deliberately self-contained, so that it reads clearly away from this project.</p>
 
-<div class="callout">The content of this column can be checked in the repository: <code>AGENTS.md</code>, <code>docs/development/coding-standards.md</code>, <code>docs/architecture/safety-and-performance.md</code>, <code>docs/architecture/design-divergences.md</code>, <code>docs/development/perf-gate-baseline.md</code>. Dates are in 2026.</div>
+<div class="callout">Everything in this column can be checked in the repository: <code>AGENTS.md</code>, <code>docs/development/coding-standards.md</code>, <code>docs/architecture/safety-and-performance.md</code>, <code>docs/architecture/design-divergences.md</code>, <code>docs/development/perf-gate-baseline.md</code>, <code>.github/workflows/</code>. Dates in the text are in 2026.</div>
 
-    <div class="callout"><a href="index.html">Back to the column</a> · <a href="workflow.html">How the work is organized: several agents in parallel ›</a></div>
+    <div class="callout"><a href="index.html">Back to the column</a> · <a href="pipeline.html">The pipeline: quality and performance are the machine's job ›</a></div>
   </article>
   
 </div>

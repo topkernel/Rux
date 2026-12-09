@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Every bug leaves a rule · Rux</title>
-<link rel="stylesheet" href="../../css/style.css?v=22">
+<link rel="stylesheet" href="../../css/style.css?v=23">
 </head>
 <body>
 
@@ -31,7 +31,7 @@
 <main>
 <div class="container doc">
         <aside class="doc-side">
-    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="pipeline.html">The pipeline</a><a href="testfirst.html">Test first</a><a href="review.html">Self-verification and review</a><a href="gates.html">Gates instead of trust</a><a href="spec.html">Where the specification comes from</a><a href="workflow.html">How the work is organized</a><a class="on" href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
     <div class="grp">Architecture</div>
     <a href="../architecture/design.html">Design deep-dive</a>
     <a href="../architecture/scheduler.html">Scheduler</a>
@@ -115,7 +115,7 @@
 <p><b>A non-zeroing allocator</b> Adding a field to the Task structure requires writing both construction paths (the struct literal and the write by offset); otherwise the field reads whatever the allocator left behind. One reading was <code>voluntary_ctxt_switches = 1.15e19</code>.</p>
 <p><b>Wrong annotations on inline assembly (12-05, 12-08)</b> Inline assembly reading a counter was declared pure, and the compiler turned a budget loop into an infinite one; inline assembly writing EFLAGS declared <code>preserves_flags</code> and corrupted the preemption count. Two rules: new counter assembly is never declared pure, and a gate script checks <code>preserves_flags</code>.</p>
 
-    <div class="callout"><a href="gates.html">‹ Gates instead of trust</a> · <a href="index.html">Back to the column</a> · <a href="debugging.html">Debugging method: evidence chain, controlled experiment, falsifiable conclusion ›</a></div>
+    <div class="callout"><a href="workflow.html">‹ How the work is organized: several agents in parallel</a> · <a href="index.html">Back to the column</a> · <a href="debugging.html">Debugging method: evidence chain, controlled experiment, falsifiable conclusion ›</a></div>
   </article>
   
 </div>

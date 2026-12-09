@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>The pipeline: quality and performance are the machine's job · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=23">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../about.html">About</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="../debugging/index.html">Debugging</a><a href="index.html">AI &amp; Large Projects</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../../ai/pipeline.html">中文</a><a class="on" href="pipeline.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a class="on" href="pipeline.html">The pipeline</a><a href="testfirst.html">Test first</a><a href="review.html">Self-verification and review</a><a href="gates.html">Gates instead of trust</a><a href="spec.html">Where the specification comes from</a><a href="workflow.html">How the work is organized</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Debugging</div>
+    <a href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
+    <a href="../debugging/perf.html">Performance debugging</a>
+    <a href="../debugging/locks.html">Lock debugging</a>
+    <a href="../debugging/memory.html">Memory forensics</a>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>The pipeline: quality and performance are the machine's job</h1>
+    <div class="sub">The automated stages a change passes through from its work tree to the mainline, what each one catches and where each one stands today. The parts that are not built yet are written down as designs, so that later work has a direction.</div>
+<h2 id="why"><span class="anchor">§1</span>Why the pipeline comes first</h2>
+<p>Output is not what a large project written with AI lacks: this kernel is 450,000 lines, all of it written by agents. The problem is that the errors recur in classes, and nobody can hold them back by reading code. So the approach is turned around: every quality property has a check that needs no person present, and people do three things. They set the goals, review the architecture and decide the merges.</p>
+<p>The mature methods of software engineering (test first, continuous integration, smoke tests, code review, baseline management) are all here. The difference is that each one has to be carried out by a program, because the executor changes: several sessions work at once, and every session starts out remembering nothing. A requirement that lives only in a document stops being followed within days unless a script checks it; the ones a script checks keep running.</p>
+
+<h2 id="p1"><span class="anchor">§2</span>P1 Every quality property has an automated check</h2>
+<p><b>Rule</b> When a requirement is stated, the command that checks it is stated with it. What cannot be checked yet gets its check first; writing the check is part of the change.</p>
+<p><b>Evidence</b> The mislabelled inline assembly (12-08) affected every x86_64 build. A checking script was added the same day and wired into <code>make verify</code>, and that class of error has been stopped before the merge ever since. A requirement that lives only in the standard is followed far less: the standard asks for a fix and its check in the same change, yet the count since 11-19 shows that most changes bring no test. The numbers are in <a href="testfirst.html">Test first</a>.</p>
+
+<h2 id="p2"><span class="anchor">§3</span>P2 Two speeds of checks</h2>
+<p><b>Rule</b> What runs on every change has to be fast. The slow jobs go to the night, or to just before a merge.</p>
+<p><b>Method</b> A push starts three jobs: a build on each of the three architectures, the host-side verification (mirror sync, the unsafe ledger, inline-assembly flags, property tests) and the full suite in a riscv64 guest. The four heavy jobs (Kani, loom, Miri, SPIN) run in nightly workflows.</p>
+<p><b>Origin</b> Before 2026-11-01 the heavy jobs ran on every push as well. Every commit came out red, and nobody looked at it any more.</p>
+
+<h2 id="p3"><span class="anchor">§4</span>P3 The machines keep running when there is no model</h2>
+<p>Agents are cut off by the API quota a few times a day. The unattended test procedure (<code>scripts/test/suite.sh</code>) needs no model. When the quota runs out it stays in the background as a daemon, starts as many virtual machines as the host can carry and leaves one record directory per round. When the quota returns, the digest is read and its findings are fixed before new work starts. The division of labour is explicit: the script decides only what runs, how many machines run and where the records go. What to fix is decided by the agent after it has read the records.</p>
+
+<h2 id="methods"><span class="anchor">§5</span>The whole picture: what each method is here</h2>
+<p>One row per method: what it is in this project, how large, and how far it is automated. There are three states: <b>automated</b> (a program runs it, no person needed), <b>by rule</b> (written in the standard, followed by the sessions) and <b>in design</b> (not built yet).</p>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>Method</th><th>In this project</th><th>State</th></tr></thead>
+  <tbody>
+    <tr><td>Test first, test-driven</td><td>a reproducing program before the fix; a regression case committed with the fix. 76 of the 804 commits that changed the kernel since 11-19 also changed unit tests</td><td>by rule; the gate is in design (§8)</td></tr>
+    <tr><td>Compile-time checks</td><td>the file-level attribute that forbids unsafe; constraints in the type system; a build on each of three architectures. 412 files carry <code>#![forbid(unsafe_code)]</code></td><td>automated</td></tr>
+    <tr><td>Static analysis</td><td>about a dozen host scripts: inline-assembly flags, test placement, hot-path prints, per-CPU access, mirror sync, the unsafe ledger, the review coverage map, stack-frame size, the exception table. Seconds; <code>make verify</code> and every push</td><td>automated; several are red (§8)</td></tr>
+    <tr><td>Unit tests</td><td>the in-kernel suite, executed inside a guest. 2,706 cases in 139 files; every merge, every push</td><td>automated</td></tr>
+    <tr><td>Property tests and formal verification</td><td>property tests on the verification mirror: 1,190 tests, 118 of them property-test suites, on every push. 164 Kani proofs, 8 loom scenarios, 4 SPIN models and Miri, at night</td><td>automated</td></tr>
+    <tr><td>Smoke tests</td><td>the boot regression of the minimal system (3 architectures); after a merge the desktop system is booted to its login screen before anything is pushed; one smoke script per subsystem. 128 probe, smoke and boot drivers in all</td><td>scripted; the trigger is by rule</td></tr>
+    <tr><td>System and acceptance tests</td><td>1,869 LTP cases; kselftest-style cases; unmodified distribution images</td><td>on demand; the one-command pipeline is waiting to be ported</td></tr>
+    <tr><td>Stress and stability testing</td><td>an unattended test procedure: memory pressure, long boots, random commands, filesystem fuzzing. 9 modes; 3,479 lines of adjudication records</td><td>partly automated</td></tr>
+    <tr><td>Continuous integration</td><td>build, host verification and the guest suite on every push (3 jobs); formal verification at night (4 workflows)</td><td>automated; the primary platform has no leg (§8)</td></tr>
+    <tr><td>Performance regression testing</td><td>a three-tier performance gate, a baseline document, six guarded domains; pbench in 7 groups, lmbench in 29 tests, fio, Geekbench, rt-tests</td><td>the rule holds; tier 1 reads no data (§7)</td></tr>
+    <tr><td>Code review</td><td>a review package submitted with the change; function and performance as the two dimensions; a rejected change is redesigned</td><td>done by people, by rule</td></tr>
+    <tr><td>Defect and knowledge management</td><td>the incident table, the origin of every rule in the coding standard, the safety and performance ledger, the design register (38 registered departures)</td><td>by rule</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="route"><span class="anchor">§6</span>The route of one change</h2>
+<pre><code>work tree → one commit per functional point → build on three architectures → static checks
+          → unit tests → host-side verification
+          → reproduction and probes (failing before, passing after) → boot smoke test
+          → performance gate, when a hot path is touched
+          → review package to the reviewer ── rejected: record the reason, redesign, start again
+                                         └─ accepted: merge into the mainline → boot to the login screen → push
+                                                                   → CI and nightly verification → evidence into the ledgers</code></pre>
+<p>Each stage has its article. <a href="testfirst.html">Test first</a> covers the layers of tests, <a href="gates.html">Gates instead of trust</a> the static checks and the number discipline, <a href="review.html">Self-verification and review</a> the review package and what follows a rejection, and <a href="workflow.html">How the work is organized</a> the work trees and the commit series.</p>
+
+<h2 id="perf"><span class="anchor">§7</span>Performance guardianship: what exists and what is missing</h2>
+<p><b>What is established</b></p>
+<ul>
+  <li>A merge is judged on function and on performance. A change that is functionally right but regresses performance does not merge until fixed, or is justified in writing with numbers (since 2026-10-25).</li>
+  <li>The baseline lives in one place (<code>docs/development/perf-gate-baseline.md</code>) and is updated only by a merge that passed the gate itself.</li>
+  <li>Six guarded domains: memory allocation and reclaim, scheduling, filesystem hot paths, interrupts, inter-process communication, binder. A change that touches one of them reports that domain's reading.</li>
+  <li>Comparisons are made on one machine: both kernels under the same accelerator; the latest reading only.</li>
+  <li>The public boards: 19 of the 29 lmbench tests ahead of the reference kernel; Geekbench, fio and rt-tests each with their groups of same-machine comparisons.</li>
+</ul>
+<p><b>The problem now</b> The numbers read by tier 1 (the tier every kernel change passes) come from a counter table inside the kernel. On 12-01 that table became a configuration key, off by default. On 12-03 a commit removed the call that printed it periodically from the timer softirq. Since then the gate has read no data on any tree, and its output was two FAILs and four SKIPs, which looks like a performance regression and not like a broken instrument. It was found on 12-09.</p>
+<p><b>The agreement (12-09)</b> Performance testing does not alter the object it measures. No instrumented kernel is built for the sake of a measurement; the numbers come from standard interfaces and existing tools.</p>
+<p><b>Design</b> Every guarded domain has at least one number, taken from interfaces the kernel provides anyway:</p>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>Guarded domain</th><th>Source</th><th>State</th></tr></thead>
+  <tbody>
+    <tr><td>Tick rate</td><td><code>/proc/interrupts</code>, <code>/proc/stat</code> (the interrupt and softirq columns of the latter are zero today and need filling in)</td><td>designed; the gate script is to be rewritten</td></tr>
+    <tr><td>Softirqs</td><td><code>/proc/softirqs</code></td><td>designed; the gate script is to be rewritten</td></tr>
+    <tr><td>Syscall volume and per-call cost</td><td>the tracefs events <code>raw_syscalls:sys_enter/sys_exit</code></td><td>designed; the gate script is to be rewritten</td></tr>
+    <tr><td>Scheduling</td><td><code>/proc/schedstat</code></td><td>designed; the gate script is to be rewritten</td></tr>
+    <tr><td>The wake census</td><td>the tracefs event <code>rux:wwcensus</code></td><td>designed; the gate script is to be rewritten</td></tr>
+    <tr><td>Inter-process communication</td><td>the pipe and unix round trips of pbench (P5)</td><td>in place</td></tr>
+    <tr><td>Context switch</td><td>the context switch of pbench (P2)</td><td>in place; the delay from wake-up to selection is to be wired in</td></tr>
+    <tr><td>Filesystem hot paths</td><td>the pbench rows for stat, mkdir+rmdir, unlink and write+fsync</td><td>partly; the synchronous-write counters and the buffer hit rate are to move to tracefs events</td></tr>
+    <tr><td>Memory allocation and reclaim</td><td>to be decided: class-lock sections, slow-path share, occurrences of the reclaim slow path</td><td>in design; today only an instrumented kernel can measure it</td></tr>
+    <tr><td>Interrupt paths</td><td>the share of time with interrupts off</td><td>in design; it depends on a probe patch in the kernel and is to move to a tracefs-based method</td></tr>
+    <tr><td>binder</td><td>the count of slow transactions and the transaction throughput</td><td>in design; binder tracepoints plus a guest probe</td></tr>
+  </tbody>
+</table></div>
+<p><b>The criterion for done</b> The gate reports numbers on any tree. When it cannot read data it says "no data" and fails; it does not report FAIL. Every guarded domain has a reading, and the readings line up with the baseline.</p>
+
+<h2 id="gaps"><span class="anchor">§8</span>What is not built yet</h2>
+<p>Each row is the true state on 2026-12-09, the day of writing. The list is here so that the sessions that follow know what to do first.</p>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>Item</th><th>State</th><th>Design, and done when</th></tr></thead>
+  <tbody>
+    <tr><td>Performance gate, tier 1</td><td>reads no data (§7)</td><td>read the standard interfaces, as in the table above.<br>Done when: every reading is reported on an unmodified kernel build</td></tr>
+    <tr><td>The test-first gate</td><td>not a hard constraint: 76 of the 804 kernel-changing commits carry a unit test</td><td>a fix without a test must have a row in a ledger giving the reason, the same shape as the unsafe ledger.<br>Done when: the check script, the ledger, and both in CI</td></tr>
+    <tr><td>The merge report</td><td>the rule says the evidence is committed with the change, but there is no fixed format and nothing generates it</td><td>a script builds one report from the check outputs, the suite result, the probe records and the performance readings, and it is submitted with the merge request.<br>Done when: one merge is one commit series plus one generated report</td></tr>
+    <tr><td>Checks that have been red for a long time</td><td>mirror sync: 5 divergences; the unsafe ledger: 1,537 regions without a row on the mainline (1,476 with the closure of 12-09); hot-path prints: 2 files over the limit; test placement: 20 violations; the review coverage map is out of date</td><td>one rule: a red check is either fixed within an agreed time or explicitly changed to "report only". A check that is always red is not a check.<br>Done when: every check is either green or marked "report only", with the reason</td></tr>
+    <tr><td>CI on the primary platform</td><td>the guest suite in CI runs on riscv64 under TCG; the main development and debugging platform is x86_64 with KVM</td><td>a self-hosted runner with KVM, running the same suite and the boot smoke tests.<br>Done when: every push has a result on x86_64</td></tr>
+    <tr><td>The one-command pipeline</td><td>the 6-stage <code>make ci</code> lives on another branch; the mainline Makefile has no such target</td><td>port it to the current mainline, with the stress loop running one virtual machine at a time.<br>Done when: <code>make ci</code> runs end to end on the mainline</td></tr>
+    <tr><td>The rest of the system-level cases</td><td>LTP at 1,139 of 1,869; line coverage at a 30.0% baseline (11-28) against a 95% target, paused since 12-02</td><td>every LTP case that gets fixed adds a regression case that runs on its own; an incremental coverage gate.<br>Done when: the remaining LTP cases shrink family by family</td></tr>
+    <tr><td>The rejection record</td><td>rejected proposals are scattered over commit messages and session records, and new sessions propose them again</td><td>a table of rejected designs (the proposal, the reason, the replacement), read before starting.<br>Done when: a review can check against the table</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="lessons"><span class="anchor">§9</span>Lesson: a check fails in three ways</h2>
+<ul>
+  <li><b>It reads no data.</b> The performance gate had no numbers for over a week while its output looked like a regression (§7). A check must report "no data" as a result of its own.</li>
+  <li><b>It has been red all along.</b> The sync check and the ledger check have been red for so long that nobody reads them as a signal any more (§8). The longer a check stays red, the less it says.</li>
+  <li><b>It calls bad output good.</b> On 11-10 the classifier of the stress pipeline matched on full class names and marked 152 real problems clean. A check has to be tested on input known to be bad.</li>
+</ul>
+
+    <div class="callout"><a href="index.html">‹ AI and Large Projects</a> · <a href="index.html">Back to the column</a> · <a href="testfirst.html">Test first: software engineering methods run by machines, for AI ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+    
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

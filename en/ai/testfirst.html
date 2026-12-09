@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Test first: software engineering methods run by machines, for AI · Rux</title>
+<link rel="stylesheet" href="../../css/style.css?v=23">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">Home</a>
+      <a href="../about.html">About</a>
+      <a href="../architecture/design.html">Architecture</a>
+      <a href="../performance/index.html">Performance</a>
+      <a href="../security/index.html">Security</a>
+      <a href="../testing/index.html">Testing</a>
+      <a href="../debugging/index.html">Debugging</a><a href="index.html">AI &amp; Large Projects</a>
+      <a href="../guides/getting-started.html">Getting started</a>
+      <a href="../progress/roadmap.html">Progress</a>
+      <a href="../guestbook.html">Feedback</a>
+      <span class="lang-sw"><a href="../../ai/testfirst.html">中文</a><a class="on" href="testfirst.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="pipeline.html">The pipeline</a><a class="on" href="testfirst.html">Test first</a><a href="review.html">Self-verification and review</a><a href="gates.html">Gates instead of trust</a><a href="spec.html">Where the specification comes from</a><a href="workflow.html">How the work is organized</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">Architecture</div>
+    <a href="../architecture/design.html">Design deep-dive</a>
+    <a href="../architecture/scheduler.html">Scheduler</a>
+    <a href="../architecture/memory.html">Memory management</a>
+    <a href="../architecture/filesystem.html">Filesystem</a>
+    <a href="../architecture/ipc.html">IPC</a>
+    <a href="../architecture/boot.html">Boot flow</a>
+    <a href="../architecture/interrupts.html">Interrupts &amp; timers</a>
+    <a href="../architecture/structure.html">Code layout</a>
+    <a href="../architecture/riscv64.html">Porting guide</a>
+    <a href="../architecture/kernel-lock.html">Lock ordering</a><div class="grp">Performance</div>
+    <a href="../performance/index.html">Performance overview</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">Internal microbenchmarks</a><div class="grp">Security</div>
+    <a href="../security/index.html">Security overview</a>
+    <a href="../security/formal.html">Formal verification</a>
+    <a href="../security/unsafe.html">Layered unsafe ledger</a>
+    <a href="../security/taxonomy.html">Defect taxonomy</a>
+    <a href="../security/hardening.html">Hardening &amp; gaps</a><div class="grp">Testing</div>
+    <a href="../testing/index.html">Overview</a>
+    <a href="../testing/ci-pipeline.html">CI pipeline</a>
+    <a href="../testing/ltp.html">LTP scan</a>
+    <a href="../testing/ltp-full.html">LTP full cases</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT audit</a>
+    <a href="../testing/stability.html">Stability</a>
+    <a href="../testing/stress.html">Stress</a>
+    <a href="../testing/gnome-retrospective.html">Retrospective</a>
+    <div class="grp">Debugging</div>
+    <a href="../debugging/index.html">Debugging guide</a>
+    <a href="../debugging/tracepoints.html">Tracepoints</a>
+    <a href="../debugging/dynamic.html">kprobes &amp; ftrace</a>
+    <a href="../debugging/perf.html">Performance debugging</a>
+    <a href="../debugging/locks.html">Lock debugging</a>
+    <a href="../debugging/memory.html">Memory forensics</a>
+    <a href="../debugging/panic.html">Panic &amp; symbols</a>
+    <a href="../debugging/lockup.html">Lockup detection &amp; panic forensics</a><div class="grp">Guides</div>
+    <a href="../guides/getting-started.html">Getting started</a>
+    <a href="../guides/development.html">Contributing</a>
+    <a href="../guides/configuration.html">Kernel configuration</a>
+    <div class="grp">Progress</div>
+    <a href="../progress/roadmap.html">Roadmap</a>
+    <a href="../progress/changelog.html">Changelog</a>
+    <a href="../progress/quickref.html">Commands</a>
+    <div class="grp">Community</div>
+    <a href="../guestbook.html">Guestbook</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>Test first: software engineering methods run by machines, for AI</h1>
+    <div class="sub">A failing case before the code changes; tests kept where they actually run; what can be proved on the host is not left to a virtual machine; every closed bug class leaves a check behind.</div>
+<h2 id="idea"><span class="anchor">§1</span>Test first works for agents as well</h2>
+<p>The test-driven loop is: write a failing test, change the code until it passes, then tidy up. The loop suits an agent better than it suits a person. People skip writing the test first mostly because it feels like a chore; a model has no such reluctance, and changing code is cheap for it. What a model lacks is discipline. Without anyone watching, it skips the reproduction and changes the code straight away, then reports "fixed". So the loop does not rest on good intentions; it rests on the process: without evidence of a failure before the fix, the review does not accept the change.</p>
+
+<h2 id="t1"><span class="anchor">§2</span>T1 Reproduce first, then fix</h2>
+<p><b>Rule</b> Before the fix there is a program that fails on the current code. After the fix the same program passes. Both outputs stay in the record.</p>
+<p><b>Method</b> A guest probe: a very small C program, run twice on the same image. Examples: the <code>sockaddr_clamp</code> probe (the length clamp when a socket address is written back, 6 of 6 pass) and the <code>uafault</code> probe (11 system calls return EFAULT on a bad pointer).</p>
+<p><b>A complete example (12-09, memfd)</b> The symptom: gnome-shell crashes in the login screen. The evidence: the crash is in libffi's check that its two mappings agree. The root cause: a shared memfd mapping was in fact a private copy, so the two mappings were not the same memory. After the fix the login screen registers its session on the same image, and a smoke script is left behind.</p>
+
+<h2 id="t2"><span class="anchor">§3</span>T2 Tests live where they run</h2>
+<p><b>Rule</b> Every unit test is under <code>kernel/src/tests/</code> and runs inside a guest. No test block that would only mean something on the host appears in the source files.</p>
+<p><b>Origin</b> The kernel crate cannot run <code>#[cfg(test)]</code> on the host (it collides with the panic handler of the standard library), so test blocks scattered through the source files never execute: they read like coverage and are dead. On 2026-11-19, 210 of them were cleaned up, and the script <code>scripts/test_layout_gate.py</code> now stops new ones.</p>
+<p><b>Size</b> The suite grew from 1,267 cases on 11-01 to 2,706 on 12-09, in 139 files.</p>
+
+<h2 id="t3"><span class="anchor">§4</span>T3 What can be proved on the host is proved on the host</h2>
+<p>Booting a virtual machine takes tens of seconds to minutes; a host-side test takes seconds. So every verification that does not need the real machine stays on the host:</p>
+<ul>
+  <li><b>The verification mirror.</b> <code>kernel/verify/</code> holds copies of the kernel's algorithms that compile and run tests on the host. The sync check compares each copied function with its original: when the kernel changed and the copy did not, <code>make verify</code> fails. The proofs are thereby pinned to the code they cover.</li>
+  <li><b>Property tests.</b> 1,190 host-side tests, 118 of them property-test suites, on every push.</li>
+  <li><b>Model checking and symbolic execution.</b> 164 Kani proofs cover the core unsafe primitives for all inputs; loom enumerates 8 concurrent scenarios; SPIN has 4 protocol models; Miri runs at night.</li>
+</ul>
+
+<h2 id="t4"><span class="anchor">§5</span>T4 The system-level cases are the acceptance test</h2>
+<p>Compatibility is not defined here: it is measured by the 1,869 cases of LTP (1,139 passing today), by kselftest-style cases added round by round, and by unmodified distribution images. The pass count went from 35 in October to 1,139. Every scan has a record directory; when the count drops, the failing cases are rerun twice in isolation before anything is called a regression.</p>
+
+<h2 id="t5"><span class="anchor">§6</span>T5 Every closed bug class leaves a check</h2>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>Bug</th><th>The check left behind</th></tr></thead>
+  <tbody>
+    <tr><td>Inline assembly that writes EFLAGS declared <code>preserves_flags</code> (12-08)</td><td>a script checks all 75 assembly blocks carrying that declaration</td></tr>
+    <tr><td>Statements after a return dropped without a word (12-06)</td><td>a scan script for the same pattern</td></tr>
+    <tr><td>Files that neither forbade unsafe nor contained it (before the closure of 12-09)</td><td>the file-level forbidding attribute; the check script verifies coverage and placement</td></tr>
+    <tr><td>Fixes to timers, memfd, pstore and tracefs</td><td>a dedicated smoke script each, rerun after every change</td></tr>
+  </tbody>
+</table></div>
+<p>The matching rule is in <a href="rules.html">Every bug leaves a rule</a>: the rule and the check are committed with the fix, in the same change.</p>
+
+<h2 id="t6"><span class="anchor">§7</span>T6 The checks are checked too</h2>
+<p><b>Proof in the negative direction.</b> This is how the closure of 12-09 showed that the file-level attribute really blocks: a test function containing <code>unsafe {}</code> was appended to every file and the tree was compiled. A file covered by the attribute fails to build; an uncovered one only warns. Across 9 build combinations, 500 of 555 files reject unsafe.</p>
+<p><b>Test a classifier on input known to be bad.</b> On 11-10 the classifier of the stress pipeline marked 152 real problems clean, because it matched on the full class name. The requirement since then: code that declares a pass is tested against a record known to contain a problem.</p>
+
+<h2 id="t7"><span class="anchor">§8</span>T7 Rules of adjudication</h2>
+<ul>
+  <li>The cases known to jitter are rerun twice in isolation before anything is called a regression. Load on the host causes timeouts and precision jitter.</li>
+  <li>Timeouts and hangs are handled at the highest priority; data corruption overrides everything.</li>
+  <li>The test rig breaks too. On 12-07 the suite damaged the test image: after a synchronous block request timed out, it handed DMA memory back. When the suite gives no verdict, read the serial console first and suspect the kernel second.</li>
+</ul>
+
+<h2 id="gap"><span class="anchor">§9</span>State and design</h2>
+<p><b>State</b> Every layer of tests runs automatically, but "a test with every fix" is not a hard constraint yet. Of the 804 commits that changed the kernel since 11-19, 76 also changed unit tests and 87 changed some test asset (unit tests, the verification mirror, a probe or a boot driver). New tests arrive in a few dedicated rounds of test writing rather than with each change. Line coverage stands at a 30.0% baseline (11-28), far from the 95% target, and has been paused since 12-02. The test placement check has 20 violations waiting to be cleared.</p>
+<p><b>Design</b></p>
+<ul>
+  <li><b>The test-first gate.</b> A fix without a test must have a row in a ledger giving the reason. It works like the unsafe ledger: exceptions are not forbidden, they are recorded.</li>
+  <li><b>A generated test report.</b> Every merge produces one automatically: the suite numbers, the cases added, the probe output before and after.</li>
+  <li><b>An incremental coverage gate.</b> New code is covered no less than the module it joins, and the whole only goes up.</li>
+  <li><b>The rest of LTP turned into regression cases.</b> Every case that gets fixed adds one that runs on its own, without the LTP framework.</li>
+</ul>
+
+    <div class="callout"><a href="pipeline.html">‹ The pipeline: quality and performance are the machine's job</a> · <a href="index.html">Back to the column</a> · <a href="review.html">Self-verification and review: the feature and its test report go to the reviewer together ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">Back to home</a></span>
+    
+      <span class="foot-stats">Site visits <span id="busuanzi_value_site_pv"></span> · Visitors <span id="busuanzi_value_site_uv"></span></span></div>
+  </div>
+</footer>
+
+<script src="../../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

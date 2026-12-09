@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Incident record · Rux</title>
-<link rel="stylesheet" href="../../css/style.css?v=22">
+<link rel="stylesheet" href="../../css/style.css?v=23">
 </head>
 <body>
 
@@ -31,7 +31,7 @@
 <main>
 <div class="container doc">
         <aside class="doc-side">
-    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="pipeline.html">The pipeline</a><a href="testfirst.html">Test first</a><a href="review.html">Self-verification and review</a><a href="gates.html">Gates instead of trust</a><a href="spec.html">Where the specification comes from</a><a href="workflow.html">How the work is organized</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a class="on" href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
     <div class="grp">Architecture</div>
     <a href="../architecture/design.html">Design deep-dive</a>
     <a href="../architecture/scheduler.html">Scheduler</a>
@@ -106,6 +106,7 @@
     <tr><td>12-07</td><td>The test suite wrote a test image badly: DMA memory was handed back after a synchronous block request timed out</td><td>Descriptor validation; when the suite gives no verdict, check the serial line first</td></tr>
     <tr><td>12-08</td><td>Inline assembly that writes EFLAGS declared preserves_flags (introduced on 12-06)</td><td>A gate script</td></tr>
     <tr><td>12-09</td><td>The README mixed two baselines into "19 of 26 rows ahead"</td><td>Corrected to 19 of 29 tests; every number states its source</td></tr>
+    <tr><td>12-01 to 12-09</td><td>The performance gate read no data: the counters became off by default, and the call that printed them periodically was then removed; the output looked like a performance regression</td><td>A check must report "no data" as a result of its own; performance testing does not alter what it measures</td></tr>
   </tbody>
 </table></div>
 
@@ -120,6 +121,7 @@
   <li>Invented terms and metaphors.</li>
   <li>Silent omissions: statements dropped without an error, mirror pages left untranslated.</li>
   <li>Wrong denominators and definitions.</li>
+  <li>A check that had stopped working, with nobody noticing: it read no data, or it had been red all along.</li>
 </ol>
 <p>Each pattern maps to a rule in the earlier articles. They are listed because they recur across tasks: in a new session the same mistake is made again unless a rule or a gate is in the way.</p>
 

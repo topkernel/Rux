@@ -525,6 +525,10 @@ footer { border-top: 1px solid var(--border); margin-top: 40px; padding: 48px 0 
     pre { font-size: 12.5px; padding: 14px 12px; margin: 14px 0; }
     .tbl-wrap { border-radius: 10px; }
     th, td { padding: 9px 10px; font-size: 13px; }
+    /* a long last column squeezed the first one to one character per line */
+    .doc-main .tbl-wrap td:first-child { min-width: 5.5em; }
+    /* a long header that cannot wrap widens its column past the screen */
+    .doc-main .tbl-wrap th { white-space: normal; }
     .terminal { font-size: 11px; overflow-x: auto; }
     .terminal-body { padding: 12px; }
     .trend { height: 150px; gap: 4px; }

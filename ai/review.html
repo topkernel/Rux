@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>自验证与评审:功能和测试报告一起提交 · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=23">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="../debugging/index.html">调试</a><a href="index.html">AI 和大型工程</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="review.html">中文</a><a href="../en/ai/review.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="pipeline.html">流水线总览</a><a href="testfirst.html">测试先行</a><a class="on" href="review.html">自验证与评审</a><a href="gates.html">用门禁代替信任</a><a href="spec.html">规格从哪里来</a><a href="workflow.html">工作方式</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">调试</div>
+    <a href="../debugging/index.html">调试指南</a>
+    <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
+    <a href="../debugging/perf.html">性能调试</a>
+    <a href="../debugging/locks.html">锁调试</a>
+    <a href="../debugging/memory.html">内存取证</a>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>自验证与评审:功能和测试报告一起提交</h1>
+    <div class="sub">智能体先把改动验证一遍,把证据和改动一起交给评审人;评审按功能和性能两个维度裁决;被拒绝的改动重新设计,不打补丁。</div>
+<h2 id="split"><span class="anchor">§1</span>分工</h2>
+<p>人做三件事:定目标、评审架构、握住合并权。其余的(写代码、测试、调试、写文档、准备证据)由智能体完成。这意味着评审人不重读每一行代码,45 万行读不过来;评审的对象是一个包:改动本身,加上它为什么是对的。</p>
+
+<h2 id="v1"><span class="anchor">§2</span>V1 评审包里有什么</h2>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>部分</th><th>内容</th><th>现在靠什么保证</th></tr></thead>
+  <tbody>
+    <tr><td>提交序列</td><td>一个功能点一个提交,每个提交能独立构建。评审可以逐点看,出问题可以逐点退</td><td>规则</td></tr>
+    <tr><td>根因与推理链</td><td>现象、依据、排除了什么、结论;没有验证的标明</td><td>规则(12-07 起)</td></tr>
+    <tr><td>修前修后的证据</td><td>复现程序在旧代码上的失败输出,和新代码上的通过输出;套件的通过数</td><td>规则</td></tr>
+    <tr><td>检查的输出</td><td><code>make verify</code> 五步的结果</td><td>命令是自动的,汇总靠人贴</td></tr>
+    <tr><td>性能读数</td><td>改动碰到看护域时,与基线对照的数字</td><td>规则;门禁在重做</td></tr>
+    <tr><td>追加的记录</td><td>新规则进编码规范,证据进安全与性能台账,内部设计进登记册,测试报告进 docs/test</td><td>规则:与修复在同一个改动里提交</td></tr>
+  </tbody>
+</table></div>
+<p>最后一行是这个方法的核心:<b>证据不是评审之后补的,是改动的一部分。</b>一个修复提交如果只有代码,评审的第一个问题就是"证据呢"。</p>
+
+<h2 id="v2"><span class="anchor">§3</span>V2 两个维度</h2>
+<p>合并按功能和性能两个维度审查。功能对但性能回退的改动不合并,直到修好,或者用数字书面说明为什么可以接受。性能数字必须同机对照、写明配置,只取最新一次读数。</p>
+
+<h2 id="v3"><span class="anchor">§4</span>V3 什么情况下评审会拒绝</h2>
+<ul>
+  <li>没有复现,只有结论;或者结论先于证据。</li>
+  <li>接口层自创了语义,或者机制层照抄,见<a href="spec.html">规格从哪里来</a>。</li>
+  <li>为了调试,往内核里加一次性的探针。</li>
+  <li>性能回退而没有数字说明;或者数字混用了口径。</li>
+  <li>一次提交混了几个功能点;测试散落在源码里。</li>
+  <li>把过程叙事写进描述当前状态的文档。</li>
+</ul>
+
+<h2 id="v4"><span class="anchor">§5</span>V4 被拒绝之后:重新设计</h2>
+<p>否决的理由几乎从来不是"写得不好",而是"在错误的那一层解决问题"。这时候打补丁没有用,要回到设计。</p>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>提案</th><th>否决的理由</th><th>之后的做法</th></tr></thead>
+  <tbody>
+    <tr><td>自旋 2 秒后强制获取的公平锁(11-02)</td><td>它改变的是用户态看得见的阻塞次序,属于兼容面</td><td>永不合入;调用方改用 trylock,或者把工作推迟</td></tr>
+    <tr><td>自适应 tick 的第一版(11-15)</td><td>四个部件都是自创的,对外可见的语义给不出来</td><td>查清哪些语义对外可见,机制层按本项目的结构重做</td></tr>
+    <tr><td>5 个时钟修复(11-15)</td><td>判断本身是错的:搁浅的是基准程序的校准,不是时钟</td><td>全部撤回;修之前先写下能证伪它的观察</td></tr>
+    <tr><td>锁与所有权的自愈机制(11-08 出事,12-03 清除)</td><td>自愈逻辑在唤醒路径上改写了正在恢复的上下文,造成 panic 和黑屏</td><td>撤销,用 20 多个提交清除同类;不变量在使用处检查,破坏就 panic</td></tr>
+    <tr><td>自创的调试探针(11-28、12-02、12-03)</td><td>每个会话各造一套,结果谁也无法复现</td><td>丢弃;改用 tracefs、kprobe、proc 节点、NMI 回溯</td></tr>
+    <tr><td>为性能测试编译带仪表的内核(12-09)</td><td>测量不应该改变被测对象</td><td>改用标准接口和现成工具,设计中</td></tr>
+    <tr><td>这个专栏第一版的原则(12-09)</td><td>把"接口要兼容"写成了"实现也要照抄"</td><td>重写为兼容面和机制层两层</td></tr>
+  </tbody>
+</table></div>
+<p>其中最常见的情形是分层错了:问题出在兼容面,解法写在了机制层,或者反过来。评审最有价值的一句问话往往只是:这个改动用户态看得见吗?</p>
+
+<h2 id="v5"><span class="anchor">§6</span>V5 合并之后才推送</h2>
+<p>合入主线之后依次做:构建;把真实系统启动一次,到达登录界面;推送;取回远端,确认它能构建。两次事故换来这条顺序:11-03,一棵没构建过的树被推上了共享远端;11-04,远端被另一个会话推坏,几个小时没人发现。推送之后 CI 自动接手,夜间跑形式验证。</p>
+
+<h2 id="v6"><span class="anchor">§7</span>V6 逐行评审作为补充</h2>
+<p>门禁查的是机器能判定的性质;设计层面的缺陷(资源泄漏、引用计数、锁协议)还要靠人读。逐行评审单独成线,用一张覆盖表记账:每个源文件一个状态,没有文件能被悄悄跳过,读的过程中发现的缺陷逐条记下提交号。表里的一次汇总是 490 个源文件中 94 个读完、89 个读了一部分、307 个还没读。这张表在 12-09 已经落后于代码树,需要重新生成。</p>
+
+<h2 id="design"><span class="anchor">§8</span>设计:把评审包变成自动生成的</h2>
+<ul>
+  <li><b>合并报告。</b> 现在评审包靠规则和人工粘贴。设计是由脚本从检查输出、套件结果、探针记录和性能读数生成一份固定格式的报告,和提交序列一起交给评审人。</li>
+  <li><b>否决记录。</b> 被否决的方案记在一张表里(方案、理由、替代做法),新会话动手之前先查,同一个方案不会被第二次提出。</li>
+  <li><b>评审清单脚本化。</b> V3 的每一条,能写成脚本的写成脚本(提交粒度、测试位置、文档里的过程叙事),剩下的留给评审人。</li>
+</ul>
+<p>流水线各环节的现状和待建清单见<a href="pipeline.html">流水线总览</a>。</p>
+
+    <div class="callout"><a href="testfirst.html">‹ 测试先行:把软件工程方法自动化到 AI 上</a> · <a href="index.html">返回专栏</a> · <a href="gates.html">用门禁代替信任 ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+    
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

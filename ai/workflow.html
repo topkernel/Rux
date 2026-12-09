@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>工作方式:多个智能体如何并行 · Rux</title>
-<link rel="stylesheet" href="../css/style.css?v=22">
+<link rel="stylesheet" href="../css/style.css?v=23">
 </head>
 <body>
 
@@ -31,7 +31,7 @@
 <main>
 <div class="container doc">
         <aside class="doc-side">
-    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="workflow.html">工作方式</a><a href="spec.html">规格从哪里来</a><a href="gates.html">用门禁代替信任</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="pipeline.html">流水线总览</a><a href="testfirst.html">测试先行</a><a href="review.html">自验证与评审</a><a href="gates.html">用门禁代替信任</a><a href="spec.html">规格从哪里来</a><a class="on" href="workflow.html">工作方式</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
     <div class="grp">架构设计</div>
     <a href="../architecture/design.html">架构与模块设计</a>
     <a href="../architecture/scheduler.html">调度器</a>
@@ -122,8 +122,9 @@
 <pre><code>工作树 → 按功能点拆分的提交序列(每个提交可构建) → 构建 → 启动 → 测试套件
        → 性能门禁 → 合入主线 → 启动冒烟 → 推送 → 核对远端</code></pre>
 <p><b>提交粒度</b> 一个功能点一个提交,每个提交能独立构建。一次涉及二十多个改动点的收口,做法是把改动抽取成编辑脚本,在基线上逐点重放,每一点单独构建并提交,最后得到 23 个提交加 1 个文档提交。这样评审可以逐点看,出问题可以逐点回退。</p>
+<p>这条路线上每一环由什么保证、现在是什么状态,见<a href="pipeline.html">流水线总览</a>;评审时交什么,见<a href="review.html">自验证与评审</a>。</p>
 
-    <div class="callout"><a href="index.html">‹ AI 和大型工程</a> · <a href="index.html">返回专栏</a> · <a href="spec.html">规格从哪里来:兼容面与机制层分开 ›</a></div>
+    <div class="callout"><a href="spec.html">‹ 规格从哪里来:兼容面与机制层分开</a> · <a href="index.html">返回专栏</a> · <a href="rules.html">让每个 bug 留下一条规则 ›</a></div>
   </article>
   
 </div>

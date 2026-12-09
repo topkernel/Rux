@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>测试先行:把软件工程方法自动化到 AI 上 · Rux</title>
+<link rel="stylesheet" href="../css/style.css?v=23">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="nav-logo" href="../index.html"><span class="crab">🦀</span>Rux</a>
+    <div class="nav-links">
+      <a href="../index.html">首页</a>
+      <a href="../about.html">项目介绍</a>
+      <a href="../architecture/design.html">架构设计</a>
+      <a href="../performance/index.html">性能</a>
+      <a href="../security/index.html">安全</a>
+      <a href="../testing/index.html">测试</a>
+      <a href="../debugging/index.html">调试</a><a href="index.html">AI 和大型工程</a>
+      <a href="../guides/getting-started.html">快速入门</a>
+      <a href="../progress/roadmap.html">项目进展</a>
+      <a href="../guestbook.html">留言</a>
+      <span class="lang-sw"><a class="on" href="testfirst.html">中文</a><a href="../en/ai/testfirst.html">EN</a></span>
+      <a class="nav-cta" href="https://github.com/topkernel/Rux">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main>
+<div class="container doc">
+        <aside class="doc-side">
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="pipeline.html">流水线总览</a><a class="on" href="testfirst.html">测试先行</a><a href="review.html">自验证与评审</a><a href="gates.html">用门禁代替信任</a><a href="spec.html">规格从哪里来</a><a href="workflow.html">工作方式</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">架构设计</div>
+    <a href="../architecture/design.html">架构与模块设计</a>
+    <a href="../architecture/scheduler.html">调度器</a>
+    <a href="../architecture/memory.html">内存管理</a>
+    <a href="../architecture/filesystem.html">文件系统</a>
+    <a href="../architecture/ipc.html">进程间通信</a>
+    <a href="../architecture/boot.html">启动流程</a>
+    <a href="../architecture/interrupts.html">中断与时钟</a>
+    <a href="../architecture/structure.html">代码结构</a>
+    <a href="../architecture/riscv64.html">架构移植指南</a>
+    <a href="../architecture/kernel-lock.html">锁序不变量</a><div class="grp">性能</div>
+    <a href="../performance/index.html">性能总览</a>
+    <a href="../performance/lmbench.html">lmbench</a>
+    <a href="../performance/geekbench.html">Geekbench 5</a>
+    <a href="../performance/fio.html">fio</a>
+    <a href="../performance/rttests.html">rt-tests</a>
+    <a href="../performance/microbench.html">内部微基准</a><div class="grp">安全</div>
+    <a href="../security/index.html">安全总览</a>
+    <a href="../security/formal.html">形式验证</a>
+    <a href="../security/unsafe.html">unsafe 审计记录</a>
+    <a href="../security/taxonomy.html">缺陷分类学</a>
+    <a href="../security/hardening.html">运行时强化与缺口</a><div class="grp">测试</div>
+    <a href="../testing/index.html">测试总览</a>
+    <a href="../testing/ci-pipeline.html">CI 流水线</a>
+    <a href="../testing/ltp.html">LTP 兼容扫描</a>
+    <a href="../testing/ltp-full.html">LTP 全量用例</a>
+    <a href="../testing/ltp-timeout.html">LTP TIMEOUT 审计</a>
+    <a href="../testing/stability.html">稳定性</a>
+    <a href="../testing/stress.html">压力</a>
+    <a href="../testing/gnome-retrospective.html">回溯报告</a>
+    <div class="grp">调试</div>
+    <a href="../debugging/index.html">调试指南</a>
+    <a href="../debugging/tracepoints.html">tracepoint 框架</a>
+    <a href="../debugging/dynamic.html">kprobes 与 ftrace</a>
+    <a href="../debugging/perf.html">性能调试</a>
+    <a href="../debugging/locks.html">锁调试</a>
+    <a href="../debugging/memory.html">内存取证</a>
+    <a href="../debugging/panic.html">panic 与符号化</a>
+    <a href="../debugging/lockup.html">锁死检测与 panic 取证</a><div class="grp">开发指南</div>
+    <a href="../guides/getting-started.html">快速入门</a>
+    <a href="../guides/development.html">参与开发</a>
+    <a href="../guides/configuration.html">内核配置</a>
+    <div class="grp">项目进展</div>
+    <a href="../progress/roadmap.html">路线图</a>
+    <a href="../progress/changelog.html">更新日志</a>
+    <a href="../progress/quickref.html">命令速查</a>
+    <div class="grp">互动</div>
+    <a href="../guestbook.html">留言板</a>
+  </aside>
+
+    <article class="doc-main">
+    <h1>测试先行:把软件工程方法自动化到 AI 上</h1>
+    <div class="sub">先有能失败的用例,再改代码;用例放在能跑到的地方;能在宿主上证明的不靠启动虚拟机;每关闭一类 bug 留下一项检查。</div>
+<h2 id="idea"><span class="anchor">§1</span>测试先行对智能体同样成立</h2>
+<p>测试驱动的循环是:先写一个失败的测试,改代码让它通过,再整理。这个循环对智能体比对人对更有用。人不肯先写测试,多半是嫌麻烦;模型没有这个负担,改代码又便宜。模型缺的是纪律:没有人盯着,它会跳过复现直接改,改完说"已修复"。所以循环不靠自觉,靠流程:没有修前失败的证据,评审不收。</p>
+
+<h2 id="t1"><span class="anchor">§2</span>T1 先复现,再修复</h2>
+<p><b>规则</b> 修复之前,先有一个在当前代码上失败的程序;修复之后,同一个程序通过。两个输出都留在记录里。</p>
+<p><b>做法</b> 用客户机探针:一个很小的 C 程序,在同一个镜像上跑两遍。例:<code>sockaddr_clamp</code> 探针(套接字地址写回时的长度截断,6 项全过)、<code>uafault</code> 探针(11 个系统调用遇到坏指针返回 EFAULT)。</p>
+<p><b>一个完整的例子(12-09,memfd)</b> 现象:登录界面里的 gnome-shell 崩溃。依据:崩溃点在 libffi 的双映射校验。根因:memfd 的共享映射实际上是私有拷贝,两次映射不是同一块内存。修复之后,同一个镜像上登录界面能注册会话;留下一个冒烟脚本。</p>
+
+<h2 id="t2"><span class="anchor">§3</span>T2 测试放在能跑到的地方</h2>
+<p><b>规则</b> 单元测试全部放在 <code>kernel/src/tests/</code>,在客户机里执行;源码里不出现只在宿主上才有意义的测试块。</p>
+<p><b>起因</b> 内核这个 crate 不能在宿主上跑 <code>#[cfg(test)]</code>(它和标准库的 panic 处理冲突),所以散落在源码文件里的测试块永远不会执行:读起来像覆盖,实际是死的。2026-11-19 清理了 210 处,并用脚本 <code>scripts/test_layout_gate.py</code> 拦截新的。</p>
+<p><b>规模</b> 套件从 11-01 的 1,267 项长到 12-09 的 2,706 项,139 个文件。</p>
+
+<h2 id="t3"><span class="anchor">§4</span>T3 能在宿主上证明的,在宿主上证明</h2>
+<p>启动一次虚拟机要几十秒到几分钟;宿主上的测试只要几秒。凡是不需要真机器的验证都放在宿主上:</p>
+<ul>
+  <li><b>验证镜像</b>:<code>kernel/verify/</code> 里放着内核算法的副本,在宿主上能编译、能测。同步检查逐函数比对副本和原文:内核改了而副本没改,<code>make verify</code> 就失败。证明因此钉在被证明的代码上。</li>
+  <li><b>属性测试</b>:1,190 项宿主侧测试,其中 118 个属性测试套件,每次推送都跑。</li>
+  <li><b>模型检查与符号执行</b>:Kani 164 个证明,覆盖核心 unsafe 原语的全部输入;loom 枚举 8 个并发场景;SPIN 4 个协议模型;Miri 在夜间运行。</li>
+</ul>
+
+<h2 id="t4"><span class="anchor">§5</span>T4 系统级用例是验收标准</h2>
+<p>兼容性不由自己定义:LTP 的 1,869 项用例(现在通过 1,139 项)、分轮补齐的 kselftest 风格用例、不加修改的发行版镜像。通过数从 10 月的 35 项到 1,139 项。每一轮扫描有记录目录;数字降了,先把失败的用例单独重跑两次,再判定是不是回归。</p>
+
+<h2 id="t5"><span class="anchor">§6</span>T5 每关闭一类 bug,留下一项检查</h2>
+<div class="tbl-wrap"><table>
+  <thead><tr><th>bug</th><th>留下的检查</th></tr></thead>
+  <tbody>
+    <tr><td>写 EFLAGS 的内联汇编声明了 <code>preserves_flags</code>(12-08)</td><td>脚本检查全部 75 个带这个声明的汇编块</td></tr>
+    <tr><td>return 之后的语句被静默丢弃(12-06)</td><td>扫描脚本找同类写法</td></tr>
+    <tr><td>有的文件既不禁止 unsafe,也不含 unsafe(12-09 收口前)</td><td>文件级禁止属性;检查脚本核对覆盖率和放置位置</td></tr>
+    <tr><td>定时器、memfd、pstore、tracefs 的修复</td><td>各自的专项冒烟脚本,改动后重跑</td></tr>
+  </tbody>
+</table></div>
+<p>配套的规则在<a href="rules.html">让每个 bug 留下一条规则</a>:规则和检查与修复在同一个改动里提交。</p>
+
+<h2 id="t6"><span class="anchor">§7</span>T6 检查本身也要被检查</h2>
+<p><b>反向验证。</b> 12-09 证明"文件级禁止属性确实拦得住"的办法:在每个文件末尾追加一个含 <code>unsafe {}</code> 的测试函数再编译。被属性覆盖的文件报错,没被覆盖的只有一条警告。9 种构建组合下,555 个文件里 500 个拒绝。</p>
+<p><b>用已知的坏输入测分类器。</b> 11-10,压力流水线的分类器把 152 个真问题标成了干净,原因是它按完整类名匹配。从那以后的要求是:判定"通过"的代码,要拿一份已知有问题的记录去测。</p>
+
+<h2 id="t7"><span class="anchor">§8</span>T7 判定纪律</h2>
+<ul>
+  <li>已知的抖动用例单独重跑两次,再判定是不是回归。宿主机的负载会造成超时和精度抖动。</li>
+  <li>超时和挂起按最高优先级处理;数据损坏压倒一切。</li>
+  <li>测试台自己也会坏。12-07,测试套件写坏了测试镜像:同步块请求超时之后,把 DMA 内存交还了。套件没有给出判决时,先查串口,再怀疑内核。</li>
+</ul>
+
+<h2 id="gap"><span class="anchor">§9</span>现状与设计</h2>
+<p><b>现状</b> 各层用例都在自动运行,但"每个修复带一个测试"还不是硬约束:11-19 以来 804 个改动内核的提交里,76 个同时改了单元测试,87 个改了某种测试资产(单元测试、验证镜像、探针或启动驱动)。新增的测试集中在几次专门补测试的轮次里,不是跟着每个改动走的。行覆盖率基线 30.0%(11-28),离 95% 的目标还远,12-02 起暂停。测试位置检查现在有 20 处违规待清。</p>
+<p><b>设计</b></p>
+<ul>
+  <li><b>测试先行门禁。</b> 修复类提交不带测试时,必须在台账里写一行原因。做法与 unsafe 台账相同:不是禁止例外,是让例外留下记录。</li>
+  <li><b>测试报告自动生成。</b> 每轮合并自动产出:套件数字、新增的用例、修前修后的探针输出。</li>
+  <li><b>覆盖率增量门禁。</b> 新代码的覆盖率不低于所在模块的现值,整体只升不降。</li>
+  <li><b>LTP 余量转成回归用例。</b> 每修一项,加一条不依赖 LTP 框架、能独立运行的用例。</li>
+</ul>
+
+    <div class="callout"><a href="pipeline.html">‹ 流水线总览:质量和性能由机器保证</a> · <a href="index.html">返回专栏</a> · <a href="review.html">自验证与评审:功能和测试报告一起提交 ›</a></div>
+  </article>
+  
+</div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot-meta" style="border-top:none; margin-top:0; padding-top:0;">
+      <span>Rux Kernel · MIT License</span>
+      <span><a href="../index.html">返回首页</a></span>
+    
+      <span class="foot-stats">本站访问 <span id="busuanzi_value_site_pv"></span> 次 · 访客 <span id="busuanzi_value_site_uv"></span> 人</span></div>
+  </div>
+</footer>
+
+<script src="../js/main.js?v=19"></script>
+<script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</body>
+</html>

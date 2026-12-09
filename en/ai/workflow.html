@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>How the work is organized: several agents in parallel · Rux</title>
-<link rel="stylesheet" href="../../css/style.css?v=22">
+<link rel="stylesheet" href="../../css/style.css?v=23">
 </head>
 <body>
 
@@ -31,7 +31,7 @@
 <main>
 <div class="container doc">
         <aside class="doc-side">
-    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="workflow.html">How the work is organized</a><a href="spec.html">Where the specification comes from</a><a href="gates.html">Gates instead of trust</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
+    <div class="grp">AI and Large Projects</div><a href="index.html">Overview</a><a href="pipeline.html">The pipeline</a><a href="testfirst.html">Test first</a><a href="review.html">Self-verification and review</a><a href="gates.html">Gates instead of trust</a><a href="spec.html">Where the specification comes from</a><a class="on" href="workflow.html">How the work is organized</a><a href="rules.html">Every bug leaves a rule</a><a href="debugging.html">Debugging method</a><a href="incidents.html">Incident record</a><a href="writing.html">Documents and expression</a>
     <div class="grp">Architecture</div>
     <a href="../architecture/design.html">Design deep-dive</a>
     <a href="../architecture/scheduler.html">Scheduler</a>
@@ -122,8 +122,9 @@
 <pre><code>work tree → commit series split by functional point (each commit builds) → build → boot → test suite
           → performance gate → mainline → boot smoke test → push → check the remote</code></pre>
 <p><b>Commit granularity</b> One functional point per commit, and every commit builds on its own. One round had more than twenty separate points; the changes were extracted into edit scripts and replayed point by point on the base, with a build and a commit for each, which gave 23 commits plus one for the documents. Review can then go point by point, and a problem can be reverted point by point.</p>
+<p>What guarantees each stage of that route, and where each one stands, is in <a href="pipeline.html">The pipeline</a>; what is handed over at a review is in <a href="review.html">Self-verification and review</a>.</p>
 
-    <div class="callout"><a href="index.html">‹ AI and Large Projects</a> · <a href="index.html">Back to the column</a> · <a href="spec.html">Where the specification comes from: the compatibility surface and the mechanism layer ›</a></div>
+    <div class="callout"><a href="spec.html">‹ Where the specification comes from: the compatibility surface and the mechanism layer</a> · <a href="index.html">Back to the column</a> · <a href="rules.html">Every bug leaves a rule ›</a></div>
   </article>
   
 </div>

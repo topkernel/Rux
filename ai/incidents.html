@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>事故记录 · Rux</title>
-<link rel="stylesheet" href="../css/style.css?v=22">
+<link rel="stylesheet" href="../css/style.css?v=23">
 </head>
 <body>
 
@@ -31,7 +31,7 @@
 <main>
 <div class="container doc">
         <aside class="doc-side">
-    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="workflow.html">工作方式</a><a href="spec.html">规格从哪里来</a><a href="gates.html">用门禁代替信任</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
+    <div class="grp">AI 和大型工程</div><a href="index.html">专栏总览</a><a href="pipeline.html">流水线总览</a><a href="testfirst.html">测试先行</a><a href="review.html">自验证与评审</a><a href="gates.html">用门禁代替信任</a><a href="spec.html">规格从哪里来</a><a href="workflow.html">工作方式</a><a href="rules.html">让每个 bug 留下一条规则</a><a href="debugging.html">调试方法</a><a class="on" href="incidents.html">事故记录</a><a href="writing.html">文档与表达</a>
     <div class="grp">架构设计</div>
     <a href="../architecture/design.html">架构与模块设计</a>
     <a href="../architecture/scheduler.html">调度器</a>
@@ -106,6 +106,7 @@
     <tr><td>12-07</td><td>测试套件写坏了测试镜像:同步块请求超时之后把 DMA 内存交还了</td><td>描述符校验;套件没有判决时先查串口</td></tr>
     <tr><td>12-08</td><td>写 EFLAGS 的内联汇编声明了 preserves_flags(12-06 引入)</td><td>门禁脚本</td></tr>
     <tr><td>12-09</td><td>README 把两种基线混在一起,写成"26 行里 19 行领先"</td><td>更正为 29 项测试、19 项领先;数字标明出处</td></tr>
+    <tr><td>12-01 到 12-09</td><td>性能门禁读不到数据:计数器改成默认关闭,之后周期输出它的调用又被删除;输出看起来像性能回退</td><td>检查必须把"没有数据"报成一种结果;性能测试不改被测对象</td></tr>
   </tbody>
 </table></div>
 
@@ -120,6 +121,7 @@
   <li>自造术语和比喻。</li>
   <li>静默遗漏:工具不报错的丢弃,漏翻的镜像页。</li>
   <li>分母和口径出错。</li>
+  <li>检查失效而没有人发现:读不到数据,或者长期是红的。</li>
 </ol>
 <p>每一条都对应前面文章里的一条规则。把失误模式列出来,是因为它们跨任务重复出现:换一个会话,同样的错会再犯一次,除非有规则或门禁拦着。</p>
 
