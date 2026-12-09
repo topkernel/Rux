@@ -13,6 +13,10 @@
 //! - EVIOCGRAB (exclusive access) / EVIOCGKEY / EVIOCGLED / EVIOCGSW
 //! - blocking read (sleep until an event arrives) and poll reporting POLLIN
 //! - 24-byte input_event passthrough including EV_SYN/SYN_REPORT packets
+//! - one event queue per open file description (the reference's struct
+//!   evdev_client): every reader of a node sees every event, complete
+//!   packets are what a read returns and a poll reports, and a reader
+//!   that falls behind finds SYN_DROPPED
 #![forbid(unsafe_code)]
 
 use super::event::*;
@@ -20,6 +24,8 @@ use alloc::collections::vec_deque::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::sync::spinlock::Spinlock;
 use crate::fs::file::{File, FileOps};
@@ -163,21 +169,27 @@ fn evtype_bitmap(bits: &[[u8; BITS_LEN]; BIT_TYPES]) -> [u8; BITS_LEN] {
 // ============================================================================
 
 /// evdev event queue maximum capacity - from config
-const EVENT_QUEUE_SIZE: usize = crate::config::EVDEV_EVENT_QUEUE_SIZE;
+pub(crate) const EVENT_QUEUE_SIZE: usize = crate::config::EVDEV_EVENT_QUEUE_SIZE;
 
 /// evdev device structure
 pub struct EvdevDevice {
     /// Device name
     pub name: [u8; 32],
-    /// The file ids of the open file descriptions for this device.
-    /// epoll notification targets a FILE (File.file_id — a per-open
-    /// generation counter, NOT the device number), so the device has to
-    /// remember which files are open on it: an epoll-based reader that
-    /// opened this node is only re-armed when the event notification
-    /// carries ITS file id.
-    pub open_file_ids: Spinlock<[u64; 4]>,
-    /// Number of valid entries in `open_file_ids`.
-    pub open_file_count: core::sync::atomic::AtomicU32,
+    /// The open file descriptions on this device. Every event is queued
+    /// once for each of them — the reference keeps a struct evdev_client
+    /// per open file — and epoll notification targets a FILE
+    /// (File.file_id — a per-open generation counter, NOT the device
+    /// number): an epoll-based reader is only re-armed when the
+    /// notification carries ITS file id.
+    ///
+    /// Until 2026-12-09 the device had ONE queue and a four-slot table of
+    /// file ids. The first reader took an event and no other open file
+    /// saw it: systemd-logind, which opens every device carrying the
+    /// power keys to watch for power presses (virtio-keyboard carries
+    /// all keys), took every key event of the display manager's X server
+    /// and its keyboard was dead while the pointer, on a node logind does
+    /// not open, worked.
+    clients: Spinlock<Vec<Arc<EvdevClient>>>,
     /// Events pushed since boot (rux:inputtrace (retired dfx=inputtrace) counter).
     pub events_pushed: core::sync::atomic::AtomicU32,
     /// Device ID
@@ -205,11 +217,10 @@ pub struct EvdevDevice {
     /// way Linux's evdev_write → input_inject_event does; readable back via
     /// EVIOCGLED(len).
     led_state: AtomicU32,
-    /// Event queue
-    pub event_queue: Spinlock<VecDeque<InputEvent>>,
-    /// Poll/select waiters (P3: event-driven poll). Woken in push_event so
-    /// a waiter blocked in poll() on this device sleeps until a real input
-    /// event arrives instead of waking at tick rate to re-check.
+    /// Poll/select waiters (P3: event-driven poll). Woken when a packet is
+    /// queued, so a waiter blocked in poll() on this device sleeps until
+    /// a real input event arrives instead of waking at tick rate to
+    /// re-check.
     pub poll_waitq: crate::process::wait::WaitQueueHead,
 }
 
@@ -222,8 +233,7 @@ impl EvdevDevice {
 
         Self {
             name: name_arr,
-            open_file_ids: Spinlock::new([0u64; 4]),
-            open_file_count: core::sync::atomic::AtomicU32::new(0),
+            clients: Spinlock::new(Vec::new()),
             events_pushed: core::sync::atomic::AtomicU32::new(0),
             id: InputId {
                 bustype: 0x0019, // BUS_VIRTIO
@@ -237,7 +247,6 @@ impl EvdevDevice {
             absinfo: [InputAbsinfo::default(); 4],
             grabbed: AtomicBool::new(false),
             led_state: AtomicU32::new(0),
-            event_queue: Spinlock::new(VecDeque::with_capacity(EVENT_QUEUE_SIZE)),
             poll_waitq: crate::process::wait::WaitQueueHead::new(),
         }
     }
@@ -309,53 +318,50 @@ impl EvdevDevice {
         idx < BIT_TYPES && self.ev_bits[idx].iter().any(|&b| b != 0)
     }
 
-    /// Register an open file description on this device so event
-    /// arrivals can re-arm its epoll watchers.
-    pub fn register_open_file(&self, file_id: u64) {
-        if file_id == 0 {
+    /// Register a freshly opened file description: from now on it takes a
+    /// copy of every event.
+    pub fn attach_client(&self, client: Arc<EvdevClient>) {
+        self.clients.lock_irqsave().push(client);
+    }
+
+    /// Forget a file description that is closing (its epoll watchers are
+    /// gone with it).
+    pub fn detach_client(&self, file_id: u64) {
+        self.clients.lock_irqsave().retain(|c| c.file_id != file_id);
+    }
+
+    /// Push event (called from softirq context): one copy for every open
+    /// file description (the reference's evdev_events), then the wake-ups.
+    /// Only a complete packet wakes: it is what a read returns and a poll
+    /// reports (the reference's evdev_pass_values wakes on SYN_REPORT).
+    pub fn push_event(&self, event: InputEvent) {
+        let complete_packet = event.type_ == EV_SYN && event.code == SYN_REPORT;
+        {
+            // The registry lock covers both loops: a file closing on
+            // another CPU takes the same lock to leave the registry, so
+            // every description queued to here is alive for the call.
+            let clients = self.clients.lock_irqsave();
+            for c in clients.iter() {
+                c.pass_event(event);
+            }
+            if complete_packet {
+                // …and wake the EPOLL waiters: an epoll-based reader (OH's
+                // multimodalinput reads /dev/input/eventN through epoll)
+                // that is blocked in epoll_wait() is parked on the EPOLL
+                // wait queue, not on this device's poll queue — the device
+                // wake below never reaches it. Without this notification
+                // the event sits in the queue and the UI never sees the
+                // gesture (the launcher swipe stays dead while the screen
+                // renders fine).
+                for c in clients.iter() {
+                    crate::fs::event_notify::epoll_notify_file(c.file_id);
+                }
+            }
+        }
+        if !complete_packet {
             return;
         }
-        let mut ids = self.open_file_ids.lock_irqsave();
-        let n = self.open_file_count.load(Ordering::Acquire) as usize;
-        for slot in ids.iter_mut() {
-            if *slot == 0 {
-                *slot = file_id;
-                self.open_file_count.store((n + 1) as u32, Ordering::Release);
-                return;
-            }
-        }
-    }
-
-    /// Forget a closed file description (its epoll watchers are gone).
-    pub fn unregister_open_file(&self, file_id: u64) {
-        let mut ids = self.open_file_ids.lock_irqsave();
-        let mut n = self.open_file_count.load(Ordering::Acquire) as usize;
-        let mut i = 0;
-        while i < n && i < ids.len() {
-            if ids[i] == file_id {
-                for j in i + 1..n {
-                    ids[j - 1] = ids[j];
-                }
-                ids[n - 1] = 0;
-                n -= 1;
-                i = 0;
-                continue;
-            }
-            i += 1;
-        }
-        self.open_file_count.store(n as u32, Ordering::Release);
-    }
-
-/// Push event (called from softirq context)
-pub fn push_event(&self, event: InputEvent) {
-        {
-            let mut queue = self.event_queue.lock_irqsave();
-            if queue.len() >= EVENT_QUEUE_SIZE {
-                queue.pop_front();
-            }
-            queue.push_back(event);
-        }
-        // Wake poll/select waiters OUTSIDE the event_queue lock (INV-LOCK-6
+        // Wake poll/select waiters with no spinlock held (INV-LOCK-6
         // discipline: never nest a wait-queue wake inside a held spinlock).
         // input:evdev_wake (wake-drop hunt): when armed, wrap the wake with
         // a per-entry verdict — pre/post entry snapshots around
@@ -367,25 +373,6 @@ pub fn push_event(&self, event: InputEvent) {
             self.wake_pollq_probed();
         } else {
             self.poll_waitq.wake_up_all();
-        }
-        // …and wake the EPOLL waiters: an epoll-based reader (OH's
-        // multimodalinput reads /dev/input/eventN through epoll) that is
-        // blocked in epoll_wait() is parked on the EPOLL wait queue, not
-        // on this device's poll queue — the device wake above never
-        // reaches it. Without this notification the event sits in the
-        // queue and the UI never sees the gesture (the launcher swipe
-        // stays dead while the screen renders fine).
-        //
-        // Notify each open file description on this device: the epoll
-        // wake registry is keyed by File.file_id.
-        let n = self.open_file_count.load(Ordering::Acquire) as usize;
-        if n > 0 {
-            let ids = self.open_file_ids.lock_irqsave();
-            for &fid in ids.iter().take(n.min(ids.len())) {
-                if fid != 0 {
-                    crate::fs::event_notify::epoll_notify_file(fid);
-                }
-            }
         }
     }
 
@@ -417,7 +404,7 @@ pub fn push_event(&self, event: InputEvent) {
             static EMPTY_N: AtomicU64 = AtomicU64::new(0);
             let n = EMPTY_N.fetch_add(1, Ordering::Relaxed);
             if input_echo_budget(n) {
-                let q = self.event_queue.lock_irqsave().len();
+                let q = self.clients.lock_irqsave().len();
                 let mut l = HuntLine::new();
                 l.push(b"INWK[");
                 l.u64(n);
@@ -499,42 +486,99 @@ pub fn push_event(&self, event: InputEvent) {
         }
     }
 
-    /// Read event
-    pub fn pop_event(&self) -> Option<InputEvent> {
-        let ev = self.event_queue.lock_irqsave().pop_front();
-        // input:evdev_wake hunt: name the consumer even when the read
-        // echo tears on the raw UART — one short line per pop (budgeted),
-        // first-8-chars device name + remaining depth.
-        if ev.is_some() && crate::trace::EVENT_EVDEV_WAKE.armed() {
-            use core::sync::atomic::{AtomicU64, Ordering};
-            static POP_N: AtomicU64 = AtomicU64::new(0);
-            let n = POP_N.fetch_add(1, Ordering::Relaxed);
-            if input_echo_budget(n) {
-                let remain = self.event_queue.lock_irqsave().len();
-                let mut l = HuntLine::new();
-                l.push(b"INPOP[");
-                l.u64(n);
-                l.push(b"] ");
-                l.u64(crate::process::current_pid() as u64);
-                l.push(b" ");
-                for &c in self.name.iter().take_while(|&&c| c != 0).take(10) {
-                    l.push(&[c]);
-                }
-                l.push(b" r=");
-                l.u64(remain as u64);
-                l.push(b"\n");
-                l.flush();
-            }
+}
+
+/// One open file description of an evdev node (the reference's struct
+/// evdev_client): the node it was opened on, the file's identity, and
+/// this file's own copy of the events. Stored in File.private_data as a
+/// Box, and in the device's registry as an Arc.
+pub struct EvdevClient {
+    /// The node: which EvdevDevice the file reads.
+    pub devno: DevNo,
+    /// File.file_id — what the epoll notification registry is keyed by.
+    file_id: u64,
+    queue: Spinlock<ClientQueue>,
+}
+
+/// One file's events: the reference's ring buffer with its head, tail
+/// and packet_head.
+struct ClientQueue {
+    buffer: VecDeque<InputEvent>,
+    /// How many leading entries of `buffer` end complete packets. A read
+    /// and a poll see events up to here only.
+    complete: usize,
+}
+
+/// SYN_DROPPED (uapi/linux/input.h).
+pub(crate) const SYN_DROPPED: u16 = 0x03;
+
+impl EvdevClient {
+    pub fn new(devno: DevNo, file_id: u64) -> Self {
+        Self {
+            devno,
+            file_id,
+            queue: Spinlock::new(ClientQueue {
+                buffer: VecDeque::with_capacity(EVENT_QUEUE_SIZE),
+                complete: 0,
+            }),
+        }
+    }
+
+    /// Queue one event for this file (the reference's evdev_pass_values
+    /// and __pass_event).
+    fn pass_event(&self, event: InputEvent) {
+        let syn_report = event.type_ == EV_SYN && event.code == SYN_REPORT;
+        let mut q = self.queue.lock_irqsave();
+        // An empty packet is not queued.
+        if syn_report && q.complete == q.buffer.len() {
+            return;
+        }
+        // The reference's ring keeps bufsize - 1 events: its head meets
+        // its tail in the last slot.
+        if q.buffer.len() >= EVENT_QUEUE_SIZE - 1 {
+            // Full: every event not yet read is dropped, and the queue
+            // holds SYN_DROPPED and the newest event. SYN_DROPPED is not
+            // readable before the packet it opened is complete.
+            let dropped = InputEvent {
+                type_: EV_SYN,
+                code: SYN_DROPPED,
+                value: 0,
+                ..event
+            };
+            q.buffer.clear();
+            q.buffer.push_back(dropped);
+            q.complete = 0;
+        }
+        q.buffer.push_back(event);
+        if syn_report {
+            q.complete = q.buffer.len();
+        }
+    }
+
+    /// Take the next event of a complete packet (evdev_fetch_next_event).
+    pub fn take_event(&self) -> Option<InputEvent> {
+        let mut q = self.queue.lock_irqsave();
+        if q.complete == 0 {
+            return None;
+        }
+        let ev = q.buffer.pop_front();
+        if ev.is_some() {
+            q.complete -= 1;
         }
         ev
     }
 
-    /// Check if there are events
-    pub fn has_event(&self) -> bool {
-        !self.event_queue.lock_irqsave().is_empty()
+    /// Events of complete packets still waiting in this file's queue.
+    pub fn complete_events(&self) -> usize {
+        self.queue.lock_irqsave().complete
+    }
+
+    /// Whether a complete packet waits — what a poll and a non-blocking
+    /// read report.
+    pub fn has_packet(&self) -> bool {
+        self.queue.lock_irqsave().complete > 0
     }
 }
-
 // ============================================================================
 // Global evdev devices
 // ============================================================================
@@ -577,11 +621,7 @@ pub fn file_id_is_input(fid: u64) -> bool {
     [evdev_keyboard(), evdev_pointer(), evdev_touchscreen()]
         .iter()
         .flatten()
-        .any(|d| {
-            let ids = d.open_file_ids.lock_irqsave();
-            let n = d.open_file_count.load(Ordering::Acquire) as usize;
-            ids.iter().take(n.min(ids.len())).any(|&x| x == fid)
-        })
+        .any(|d| d.clients.lock_irqsave().iter().any(|c| c.file_id == fid))
 }
 
 /// Pids that opened an evdev node this boot (wake-drop hunt, max 8):
@@ -627,27 +667,38 @@ pub fn device_of_devno(devno: DevNo) -> Option<&'static EvdevDevice> {
     }
 }
 
+/// The open file description behind an evdev file: the client that
+/// evdev_open made. None for a file that is not an evdev file.
+// EVDEV_* are initialized by init_evdev() before any file operations can
+// occur; private_data holds the Box<Arc<EvdevClient>> made at open for as
+// long as the file lives (the one audited deref is below).
+fn client_of_file(file: &File) -> Option<&'static EvdevClient> {
+    let ptr = file.private_data_ptr()?;
+    // The Box<Arc<EvdevClient>> is file-lifetime; the audited INV-DRV-RAW
+    // edge lends the Arc for the borrow's scope.
+    Some(crate::drivers::edges::raw_ref(ptr as *const Arc<EvdevClient>).as_ref())
+}
+
+/// Make the client of a freshly opened evdev file (the reference's
+/// evdev_open): it joins the device's registry and takes a copy of every
+/// event from now on.
+pub fn open_client(file: &File, devno: DevNo) {
+    let client = Arc::new(EvdevClient::new(devno, file.file_id));
+    if let Some(dev) = device_of_devno(devno) {
+        dev.attach_client(client.clone());
+        trace_open(dev, file, devno.minor);
+    }
+    // SAFETY-free: the Box goes into the file's private_data slot; the
+    // audited INV-DRV-BOX edge takes it back at close.
+    file.set_private_data(Box::into_raw(Box::new(client)) as *mut u8);
+}
+
 /// Resolve the EvdevDevice a file was opened against. Returns None for
 /// non-evdev files (caller falls through to other ioctl handlers).
-// EVDEV_* are initialized by init_evdev() before any file operations can
-// occur; private_data holds a valid DevNo boxed by devfs_open for as long
-// as the file lives (the one audited deref is below).
 fn device_of_file(file: &File) -> Option<&'static EvdevDevice> {
-    let devno = file.private_data_ptr().map(|p| {
-        // devfs_open stored a Box<DevNo> (file-lifetime); the read
-        // crosses the audited INV-DRV-RAW edge.
-        crate::drivers::edges::raw_read(p as *const DevNo)
-    })?;
-    if devno == DEV_EVDEV_KEYBOARD {
-        evdev_keyboard()
-    } else if devno == DEV_EVDEV_POINTER {
-        evdev_pointer()
-    } else if devno == crate::fs::dev_t::DEV_EVDEV_TOUCHSCREEN {
-        evdev_touchscreen()
-    } else {
-        None
-    }
+    device_of_devno(client_of_file(file)?.devno)
 }
+
 
 // ============================================================================
 // FileOps implementation
@@ -714,39 +765,42 @@ fn sleep_ms_interruptible(ms: u64) -> bool {
 /// against (the minor is the input:evdev_read/evdev_open `node` field).
 // Same contract as device_of_file.
 fn node_of_file(file: &File) -> Option<(&'static EvdevDevice, u32)> {
-    let devno = file.private_data_ptr().map(|p| {
-        // As device_of_file (Box<DevNo>, file-lifetime); the audited
-        // INV-DRV-RAW edge.
-        crate::drivers::edges::raw_read(p as *const DevNo)
-    })?;
-    if devno == DEV_EVDEV_KEYBOARD {
-        evdev_keyboard().map(|d| (d, devno.minor))
-    } else if devno == DEV_EVDEV_POINTER {
-        evdev_pointer().map(|d| (d, devno.minor))
-    } else if devno == crate::fs::dev_t::DEV_EVDEV_TOUCHSCREEN {
-        evdev_touchscreen().map(|d| (d, devno.minor))
-    } else {
-        None
-    }
+    let client = client_of_file(file)?;
+    let devno = client.devno;
+    device_of_devno(devno).map(|d| (d, devno.minor))
 }
 
-/// evdev read function
+/// evdev read function (the reference's evdev_read)
 ///
-/// Linux semantics: a blocking fd sleeps until at least one event is
-/// available (returning exactly one input_event per read); O_NONBLOCK
-/// returns -EAGAIN when the queue is empty. The IRQ-driven tasklet BH
-/// pushes events and wakes the poll_waitq; the drain here is the backstop
-/// for events that raced the BH (the reader-side re-check is free).
+/// The read takes events from THIS file's own queue — every open file
+/// description of a node has one — and only whole packets: it returns as
+/// many complete events as fit in the buffer. A blocking fd sleeps until
+/// a packet is there, O_NONBLOCK answers -EAGAIN when none is. A buffer
+/// too small for one event is -EINVAL; a zero-length one returns 0.
+///
+/// Until 2026-12-09 the read returned exactly one event, from a queue the
+/// whole device shared: with two readers of a node the first one took each
+/// event and the other never saw it. On Ubuntu 24.04 systemd-logind, which
+/// reads every device carrying the power keys to watch for power presses,
+/// took every key event of the display manager's X server.
+///
+/// The IRQ-driven tasklet BH pushes events and wakes the poll_waitq; the
+/// drain of the backing virtio device here is the backstop for events
+/// that raced the BH.
 fn evdev_file_read(file: &File, buf: &mut [u8]) -> isize {
-    // SAFETY: private_data contains a valid DevNo pointer set during device
-    // open; the EVDEV_* statics are initialized by init_evdev() before any
-    // file operations can occur.
-    let (device, node) = match node_of_file(file) {
-        Some(d) => d,
+    let client = match client_of_file(file) {
+        Some(c) => c,
         None => return -9, // EBADF
     };
+    let Some(device) = device_of_devno(client.devno) else {
+        return -9; // EBADF
+    };
+    let node = client.devno.minor;
 
     let event_size = core::mem::size_of::<InputEvent>();
+    if buf.is_empty() {
+        return 0;
+    }
     if buf.len() < event_size {
         return -22; // EINVAL
     }
@@ -757,59 +811,87 @@ fn evdev_file_read(file: &File, buf: &mut [u8]) -> isize {
         // Poll for new events
         poll_virtio_events();
 
-        match device.pop_event() {
-            Some(event) => {
-                // input:evdev_read — hop 2 of the input chain: a
-                // userspace reader took this event off the node. The
-                // reader's pid/comm ride the trace record's TASK-PID
-                // column; the serial echo spells the pid out (the OH
-                // rig reads its verdict off serial).
-                if crate::trace::EVENT_EVDEV_READ.armed() {
-                    crate::trace::trace_evdev_read(node, event.type_, event.code, event.value);
+        let mut read = 0usize;
+        while read + event_size <= buf.len() {
+            let Some(event) = client.take_event() else {
+                break;
+            };
+            // input:evdev_read — hop 2 of the input chain: a
+            // userspace reader took this event off the node. The
+            // reader's pid/comm ride the trace record's TASK-PID
+            // column; the serial echo spells the pid out (the OH
+            // rig reads its verdict off serial).
+            if crate::trace::EVENT_EVDEV_READ.armed() {
+                crate::trace::trace_evdev_read(node, event.type_, event.code, event.value);
+            }
+            // rux:inputtrace (retired dfx=inputtrace): the userspace READ hop — pid, which node,
+            // how many events remained after this one. If this prints
+            // during a gesture the delivery chain is complete and any
+            // remaining failure is consumer-side semantics.
+            if crate::trace::EVENT_INPUTTRACE.armed() {
+                static RD_N: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                let rn = RD_N.fetch_add(1, Ordering::Relaxed);
+                if rn < 40 {
+                    let nm: alloc::vec::Vec<u8> = device
+                        .name
+                        .iter()
+                        .take_while(|&&c| c != 0)
+                        .copied()
+                        .collect();
+                    crate::pr_warn!(
+                        "IN-READ #{} pid={} name={} type={} code={} val={} remain={}",
+                        rn,
+                        crate::process::current_pid(),
+                        String::from_utf8_lossy(&nm),
+                        event.type_,
+                        event.code,
+                        event.value,
+                        client.complete_events() as u8
+                    );
                 }
-                // rux:inputtrace (retired dfx=inputtrace): the userspace READ hop — pid, which node,
-                // how many events remained after this one. If this prints
-                // during a gesture the delivery chain is complete and any
-                // remaining failure is consumer-side semantics.
-                if crate::trace::EVENT_INPUTTRACE.armed() {
-                    static RD_N: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0);
-                    let rn = RD_N.fetch_add(1, Ordering::Relaxed);
-                    if rn < 40 {
-                        let nm: alloc::vec::Vec<u8> = device
-                            .name
-                            .iter()
-                            .take_while(|&&c| c != 0)
-                            .copied()
-                            .collect();
-                        crate::pr_warn!(
-                            "IN-READ #{} pid={} name={} type={} code={} val={} remain={}",
-                            rn,
-                            crate::process::current_pid(),
-                            alloc::string::String::from_utf8_lossy(&nm),
-                            event.type_,
-                            event.code,
-                            event.value,
-                            device.has_event() as u8
-                        );
+            }
+            // input:evdev_wake hunt: name the consumer even when the
+            // read echo tears on the raw UART — one short line per pop
+            // (budgeted), device name + remaining depth of this file's
+            // queue.
+            if crate::trace::EVENT_EVDEV_WAKE.armed() {
+                use core::sync::atomic::{AtomicU64, Ordering};
+                static POP_N: AtomicU64 = AtomicU64::new(0);
+                let n = POP_N.fetch_add(1, Ordering::Relaxed);
+                if input_echo_budget(n) {
+                    let remain = client.complete_events();
+                    let mut l = HuntLine::new();
+                    l.push(b"INPOP[");
+                    l.u64(n);
+                    l.push(b"] ");
+                    l.u64(crate::process::current_pid() as u64);
+                    l.push(b" ");
+                    for &c in device.name.iter().take_while(|&&c| c != 0).take(10) {
+                        l.push(&[c]);
                     }
-                }
-                // Copy event to buffer (bounds-checked byte-image write).
-                let _ = crate::safety::bytes::write_at(buf, 0, event);
-                return event_size as isize;
-            }
-            None => {
-                if nonblock {
-                    return -11; // EAGAIN
-                }
-                if crate::signal::signal_pending() {
-                    return -4; // EINTR
-                }
-                if !sleep_ms_interruptible(EVDEV_READ_POLL_MS) {
-                    // No timer slot: yield rather than burn the CPU.
-                    crate::sched::yield_cpu();
+                    l.push(b" r=");
+                    l.u64(remain as u64);
+                    l.push(b"\n");
+                    l.flush();
                 }
             }
+            // Copy event to buffer (bounds-checked byte-image write).
+            let _ = crate::safety::bytes::write_at(buf, read, event);
+            read += event_size;
+        }
+        if read > 0 {
+            return read as isize;
+        }
+        if nonblock {
+            return -11; // EAGAIN
+        }
+        if crate::signal::signal_pending() {
+            return -4; // EINTR
+        }
+        if !sleep_ms_interruptible(EVDEV_READ_POLL_MS) {
+            // No timer slot: yield rather than burn the CPU.
+            crate::sched::yield_cpu();
         }
     }
 }
@@ -836,38 +918,35 @@ pub fn trace_open(dev: &EvdevDevice, file: &File, node: u32) {
 
 /// evdev close function
 fn evdev_file_close(file: &File) -> i32 {
-    // Release a grab held through this fd and free the DevNo boxed by
-    // devfs_open.
-    {
-        if let Some(ptr) = file.private_data_ptr() {
-            // devfs_open stored a Box<DevNo> (file-lifetime).
-            let devno = crate::drivers::edges::raw_read(ptr as *const DevNo);
-            // The file description is going away — drop its epoll
-            // notification registration.
-            if let Some(dev) = device_of_devno(devno) {
-                dev.unregister_open_file(file.file_id);
-            }
-            if devno == DEV_EVDEV_KEYBOARD {
-                if let Some(d) = EVDEV_KEYBOARD.get() {
-                    d.grabbed.store(false, Ordering::Release);
-                }
-            } else if devno == DEV_EVDEV_POINTER {
-                if let Some(d) = EVDEV_POINTER.get() {
-                    d.grabbed.store(false, Ordering::Release);
-                }
-            }
-            // The Box<DevNo> devfs_open stored (sole ref); reclaim
-            // crosses the audited INV-DRV-BOX edge.
-            drop(crate::drivers::edges::box_take(ptr as *mut DevNo));
+    // Leave the device's registry (nothing is queued for this file any
+    // more), release a grab held through this fd, and free the client
+    // boxed at open.
+    if let Some(ptr) = file.private_data_ptr() {
+        // devfs_open stored a Box<Arc<EvdevClient>> (file-lifetime); the
+        // audited INV-DRV-BOX edge reclaims it.
+        let client = crate::drivers::edges::box_take(ptr as *mut Arc<EvdevClient>);
+        let devno = client.devno;
+        if let Some(dev) = device_of_devno(devno) {
+            dev.detach_client(file.file_id);
         }
+        if devno == DEV_EVDEV_KEYBOARD {
+            if let Some(d) = EVDEV_KEYBOARD.get() {
+                d.grabbed.store(false, Ordering::Release);
+            }
+        } else if devno == DEV_EVDEV_POINTER {
+            if let Some(d) = EVDEV_POINTER.get() {
+                d.grabbed.store(false, Ordering::Release);
+            }
+        }
+        drop(client);
     }
     0
 }
 
 /// evdev poll function
 ///
-/// A readiness query and nothing else: it reports the events in the
-/// node's queue and the events waiting on the backing virtio device,
+/// A readiness query and nothing else: it reports the complete packets
+/// in the file's own queue and the events waiting on the backing virtio device,
 /// and it moves nothing. The events are taken off the device by the
 /// interrupt's tasklet and by read(2).
 ///
@@ -881,22 +960,24 @@ fn evdev_file_close(file: &File) -> i32 {
 fn evdev_file_poll(file: &File, events: u16) -> u16 {
     use crate::fs::event_notify::poll_events::*;
 
-    // SAFETY: private_data contains a valid DevNo pointer set during open;
-    // the EVDEV_* statics are initialized by init_evdev() before any file
-    // operations can occur.
-    let device = match device_of_file(file) {
-        Some(d) => d,
+    let client = match client_of_file(file) {
+        Some(c) => c,
         None => return POLLERR,
+    };
+    let Some(device) = device_of_devno(client.devno) else {
+        return POLLERR;
     };
 
     let mut ready = 0u16;
     if events & POLLIN != 0 {
-        if device.has_event() || super::queue_has_events(device.is_pointer) {
+        // A complete packet in THIS file's queue, or events waiting on the backing device (taken off it by read(2)).
+        if client.has_packet() || super::queue_has_events(device.is_pointer) {
             ready |= POLLIN | POLLRDNORM;
         }
     }
     if events & POLLOUT != 0 {
-        // evdev is never writable.
+        // The reference reports an evdev node always writable.
+        ready |= POLLOUT | POLLWRNORM;
     }
     ready
 }

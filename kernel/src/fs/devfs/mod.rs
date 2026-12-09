@@ -1501,23 +1501,14 @@ fn devfs_open(inode: &Inode, file: &crate::fs::File) -> i32 {
     if entry.devno.major == crate::fs::pty::PTY_SLAVE_MAJOR {
         return crate::fs::pty::slave_open(file, entry.devno.minor);
     }
-    // evdev nodes: stash the DevNo in file.private_data — evdev's
-    // read/poll dispatch on it (the hook the comments promised but no
-    // one ever wired: reads returned EBADF before reaching the queue).
+    // evdev nodes: make the open file's client — the node it reads and
+    // its own event queue (the reference's struct evdev_client), kept in
+    // file.private_data — and register it with the device.
     if entry.devno == crate::fs::dev_t::DEV_EVDEV_KEYBOARD
         || entry.devno == crate::fs::dev_t::DEV_EVDEV_POINTER
         || entry.devno == crate::fs::dev_t::DEV_EVDEV_TOUCHSCREEN
     {
-        let b = alloc::boxed::Box::new(entry.devno);
-        file.set_private_data(alloc::boxed::Box::into_raw(b) as *mut u8);
-        // Stamp the device with this file description's identity so event
-        // arrivals re-arm its epoll watchers (the evdel devices are read
-        // through epoll by OH's input stack). Without it the events sit
-        // in the queue: the UI renders but no gesture ever arrives.
-        if let Some(dev) = crate::drivers::input::evdev::device_of_devno(entry.devno) {
-            dev.register_open_file(file.file_id);
-            crate::drivers::input::evdev::trace_open(dev, file, entry.devno.minor);
-        }
+        crate::drivers::input::evdev::open_client(file, entry.devno);
     }
     // VT nodes (4, 0..=NR_VT): stash the DevNo (the ioctl layer reads
     // the VT number from it) and mark the VT in use — VT_OPENQRY skips

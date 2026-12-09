@@ -1116,6 +1116,20 @@ Rules:
     the reference). FDSize, SigQ, VmData, VmStk, VmExe, VmLib are still
     fixed values.
 25. An attribute of the interface is acted on, not only stored. The
+26. What a program reads through a file is that file's own state. The
+    reference's evdev keeps one event ring per open file description
+    (`struct evdev_client`): every reader of a node is passed every
+    event, a read returns whole packets out of the calling file's ring,
+    and a ring that overflows queues SYN_DROPPED. Here a node had one
+    ring and a read took one event out of it (2026-12-09,
+    drivers/input/evdev.rs): with two readers the first took every
+    event. On Ubuntu 24.04 systemd-logind, which reads every device
+    that carries the power keys, took each key event of the display
+    manager's X server, and the login screen ignored the keyboard. The
+    node also kept a four-slot table for the epoll notification, so a
+    fifth reader was never woken. Before adding a reader to a node,
+    ask which other daemons open it.
+    Suite test `evdev client queues`.
     two access lists of POSIX live in `system.posix_acl_access` and
     `system.posix_acl_default`, and the kernel does with them what
     fs/posix_acl.c does: the owner of the inode or CAP_FOWNER writes
@@ -1233,6 +1247,11 @@ Review for:
 - [ ] A file the reference lets a task write in its own /proc directory:
       is its owner the task (proc_pid_make_inode), or root?
 - [ ] Every errno the change answers: does a test compare it with the
+- [ ] Any node more than one program may open (an event device, a
+      device file read by two daemons): is what a read takes kept per
+      open file description, so that each reader gets every event
+      (suite test `evdev client queues`)? What does the node queue for a
+      reader that fell behind, and is it the reference's SYN_DROPPED?
       ABI's number rather than with the enum variant's name
       (`Errno::PermissionDenied` is EACCES, 13)?
 

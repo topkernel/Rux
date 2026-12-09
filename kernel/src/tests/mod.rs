@@ -378,6 +378,8 @@ pub mod evdev_absinfo;
 #[cfg(feature = "unit-test")]
 pub mod evdev_touch_frame;
 #[cfg(feature = "unit-test")]
+pub mod evdev_clients;
+#[cfg(feature = "unit-test")]
 pub mod wait_chldexit;
 #[cfg(feature = "unit-test")]
 pub mod link;
@@ -839,6 +841,8 @@ pub fn run_all_tests() {
 
     test_group_start("evdev_touch_frame");
     evdev_touch_frame::test_touchscreen_frames();
+    test_group_start("evdev_clients");
+    evdev_clients::test_evdev_clients();
     wait_chldexit::test_wait_chldexit();
 
     test_group_start("link");
