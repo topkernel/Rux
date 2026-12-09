@@ -1485,11 +1485,67 @@ pub fn init_evdev() {
         dev
     });
 
-    // Touchscreen device: same coordinates as the pointer, but with
-    // touch protocol (BTN_TOUCH + ABS_MT_POSITION_X/Y). OH's
-    // multimodalinput framework only recognizes touch input from
-    // devices carrying these capabilities — the launcher's swipe
-    // gesture needs it.
+    // Register device operations
+    devfs::registry::register_char_device(DEV_EVDEV_KEYBOARD, &EVDEV_OPS)
+        .expect("Failed to register keyboard evdev");
+    devfs::registry::register_char_device(DEV_EVDEV_POINTER, &EVDEV_OPS)
+        .expect("Failed to register pointer evdev");
+
+    // Create device nodes
+    devfs::mknod("/input/event0", DEV_EVDEV_KEYBOARD, 0o666)
+        .expect("Failed to create /dev/input/event0");
+    devfs::mknod("/input/event1", DEV_EVDEV_POINTER, 0o666)
+        .expect("Failed to create /dev/input/event1");
+    devfs::mknod("/input/event2", crate::fs::dev_t::DEV_EVDEV_TOUCHSCREEN, 0o666)
+        .expect("Failed to create /dev/input/event2");
+
+    // U3: registration-time sysfs entries + "add" uevents. The
+    // two-kobject layout (inputN/eventM) mirrors Linux input_register_dev:
+    // the inputN uevent carries PRODUCT/NAME/EV/KEY/... which OH's libudev
+    // shim and libinput need to tag the device ID_INPUT_KEYBOARD etc.;
+    // DEVNAME is "input/event0" — the /dev-relative node path.
+    let kbd_reg = EVDEV_KEYBOARD
+        .get()
+        .map(|d| sysfs_registration("input0", "event0", DEV_EVDEV_KEYBOARD, d));
+    let ptr_reg = EVDEV_POINTER
+        .get()
+        .map(|d| sysfs_registration("input1", "event1", DEV_EVDEV_POINTER, d));
+    if let Some(reg) = kbd_reg {
+        crate::fs::sysfs::register_input_event(&reg);
+    }
+    if let Some(reg) = ptr_reg {
+        crate::fs::sysfs::register_input_event(&reg);
+    }
+    if touch_twin_requested() {
+        init_touch_twin();
+    }
+}
+
+/// The tests of the touchscreen twin ask for it themselves: the suite
+/// boots without the parameter.
+#[cfg(feature = "unit-test")]
+pub fn init_touch_twin_for_tests() {
+    if evdev_touchscreen().is_none() {
+        init_touch_twin();
+    }
+}
+
+/// Whether the boot asks for the touchscreen twin of the pointer
+/// device (virtio_input.touch_twin=1).
+pub fn touch_twin_requested() -> bool {
+    crate::cmdline::get_param("virtio_input.touch_twin").is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// The touchscreen twin of the pointer device, for systems whose input
+/// stack reads a tablet as a touchscreen (the OpenHarmony image: its
+/// multimodalinput starts the launcher's swipe only on a device with
+/// touch capabilities). It is made only when the boot asks for it: the
+/// twin repeats every pointer event as a touch, and a desktop takes the
+/// machine for a tablet — the login screen of Ubuntu ignored the
+/// pointer while the twin was there (2026-12-10), and showed its
+/// on-screen keyboard on every text field. A node per device is the
+/// reference's rule too: a touchscreen is touch hardware.
+fn init_touch_twin() {
     EVDEV_TOUCHSCREEN.publish_with_addr(|_| {
         let mut dev = EvdevDevice::new(b"VirtIO Touchscreen", true);
         // KEY bitmap: BTN_TOUCH = 0x14a, as a touchscreen declares it
@@ -1530,43 +1586,13 @@ pub fn init_evdev() {
         dev.set_prop_bits(INPUT_PROP_DIRECT);
         dev
     });
-
-    // Register device operations
-    devfs::registry::register_char_device(DEV_EVDEV_KEYBOARD, &EVDEV_OPS)
-        .expect("Failed to register keyboard evdev");
-    devfs::registry::register_char_device(DEV_EVDEV_POINTER, &EVDEV_OPS)
-        .expect("Failed to register pointer evdev");
     devfs::registry::register_char_device(
         crate::fs::dev_t::DEV_EVDEV_TOUCHSCREEN,
         &EVDEV_OPS,
     )
     .expect("Failed to register touchscreen evdev");
-
-    // Create device nodes
-    devfs::mknod("/input/event0", DEV_EVDEV_KEYBOARD, 0o666)
-        .expect("Failed to create /dev/input/event0");
-    devfs::mknod("/input/event1", DEV_EVDEV_POINTER, 0o666)
-        .expect("Failed to create /dev/input/event1");
     devfs::mknod("/input/event2", crate::fs::dev_t::DEV_EVDEV_TOUCHSCREEN, 0o666)
         .expect("Failed to create /dev/input/event2");
-
-    // U3: registration-time sysfs entries + "add" uevents. The
-    // two-kobject layout (inputN/eventM) mirrors Linux input_register_dev:
-    // the inputN uevent carries PRODUCT/NAME/EV/KEY/... which OH's libudev
-    // shim and libinput need to tag the device ID_INPUT_KEYBOARD etc.;
-    // DEVNAME is "input/event0" — the /dev-relative node path.
-    let kbd_reg = EVDEV_KEYBOARD
-        .get()
-        .map(|d| sysfs_registration("input0", "event0", DEV_EVDEV_KEYBOARD, d));
-    let ptr_reg = EVDEV_POINTER
-        .get()
-        .map(|d| sysfs_registration("input1", "event1", DEV_EVDEV_POINTER, d));
-    if let Some(reg) = kbd_reg {
-        crate::fs::sysfs::register_input_event(&reg);
-    }
-    if let Some(reg) = ptr_reg {
-        crate::fs::sysfs::register_input_event(&reg);
-    }
     // The touchscreen needs the same sysfs presence: OH's input stack
     // enumerates devices through /sys/class/input (ID_INPUT_TOUCHSCREEN +
     // the uevent), so a touchscreen with a /dev node but no sysfs entry

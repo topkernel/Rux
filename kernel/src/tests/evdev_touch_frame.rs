@@ -72,6 +72,7 @@ fn check(name: &str, got: Vec<Ev>, expected: &[Ev]) -> bool {
 
 pub fn test_touchscreen_frames() {
     test_group_start("evdev touchscreen frames");
+    crate::drivers::input::evdev::init_touch_twin_for_tests();
     let Some(touchscreen) = EVDEV_TOUCHSCREEN.get() else {
         test_fail("evdev touchscreen frames", "no touchscreen device");
         return;

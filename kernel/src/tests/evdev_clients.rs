@@ -126,6 +126,7 @@ fn bare(count: u64) -> Vec<Ev> {
 
 pub fn test_evdev_clients() {
     test_group_start("evdev client queues");
+    crate::drivers::input::evdev::init_touch_twin_for_tests();
     let node = EvdevDevice::new(b"test keys", false);
 
     // The display manager's X server and the daemon watching the power

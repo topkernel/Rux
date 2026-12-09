@@ -56,6 +56,7 @@ fn decode_check(name: &str, cmd: u32, want: Option<u32>) -> bool {
 
 pub fn test_evdev_absinfo_request() {
     test_group_start("evdev absinfo request");
+    crate::drivers::input::evdev::init_touch_twin_for_tests();
 
     // The decode: every axis of the touchscreen, the last one, and the
     // requests that are not absinfo reads.

@@ -44,6 +44,7 @@ fn read_file(path: &str) -> Result<String, i32> {
 
 pub fn test_input_device_property_bitmap() {
     test_group_start("evdev property bitmap");
+    crate::drivers::input::evdev::init_touch_twin_for_tests();
 
     // The three devices in registration order: keyboard, pointer,
     // touchscreen.

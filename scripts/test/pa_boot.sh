@@ -65,6 +65,11 @@ APPEND="$APPEND ohos.boot.hardware=virt default_boot_device=10007000.virtio_mmio
 APPEND="$APPEND ohos.boot.sn=01234567890"
 APPEND="$APPEND ohos.required_mount.system=/dev/block/vdb@/usr@ext4@ro,barrier=1@wait,required"
 APPEND="$APPEND ohos.required_mount.vendor=/dev/block/vdc@/vendor@ext4@ro,barrier=1@wait,required"
+# The touchscreen twin of the pointer (drivers/input/evdev.rs): the
+# image's input stack reads a tablet as a touchscreen only through a
+# device with touch capabilities, and the kernel makes that device only
+# when this parameter is on the command line.
+APPEND="$APPEND virtio_input.touch_twin=1"
 # Default boot args: syscost instrumentation + the census token. The
 # TERM-DESCHED / WAKE-REFUSED / WW heartbeat families moved behind
 # dfx=wwcensus (serial-cleanliness mandate), so a census boot must pass
