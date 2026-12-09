@@ -17,6 +17,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::fs::event_notify::poll_events::{POLLIN, POLLOUT, POLLWRNORM, POLLRDNORM};
 use crate::fs::file::{File, FileFlags};
+use crate::fs::dentry::Dentry;
 use crate::fs::pty::{
     PtyPair, PTMX_OPS, PTY_SLAVE_OPS, TIOCPKT_DATA, TIOCPKT_DOSTOP, TIOCPKT_FLUSHWRITE,
     TIOCPKT_IOCTL, TIOCPKT_NOSTOP, TIOCPKT_START, TIOCPKT_STOP,
@@ -28,9 +29,13 @@ const IXANY: u32 = 0o4000;
 const EXTPROC: u32 = 0x0001_0000;
 const EAGAIN: isize = -(crate::errno::constants::EAGAIN as isize);
 
-/// A pair, made the way the open of a master makes one.
+/// A pair in an instance of the test's own: the open of a master makes
+/// one the same way (pty_open_of below).
 fn new_pair() -> Option<Arc<PtyPair>> {
-    crate::fs::pty::alloc_pty()
+    let root = crate::fs::tmpfs::create_devpts_instance(None).ok()?;
+    let dentry = Arc::new(Dentry::new("/".into()));
+    dentry.set_inode(root.clone());
+    crate::fs::pty::alloc_pty_of(&dentry, &root)
 }
 
 /// An open description of one end of the pair, never blocking.

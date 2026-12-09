@@ -305,12 +305,7 @@ pub fn create_fs_root(
         }
         "devpts" => {
             crate::fs::tmpfs::ensure_registered();
-            let mut root = crate::fs::tmpfs::create_mount_instance(data);
-            crate::fs::tmpfs::tag_mount_instance_type(
-                &mut root,
-                &crate::fs::tmpfs::DEVPTS_INODE_OPS,
-            );
-            Ok((root, false))
+            Ok((crate::fs::tmpfs::create_devpts_instance(data)?, false))
         }
         "securityfs" => {
             crate::fs::tmpfs::ensure_registered();

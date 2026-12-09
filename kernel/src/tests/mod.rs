@@ -390,6 +390,8 @@ pub mod ext4_truncate_size;
 #[cfg(feature = "unit-test")]
 pub mod pty_packet;
 #[cfg(feature = "unit-test")]
+pub mod pty_devpts;
+#[cfg(feature = "unit-test")]
 pub mod wait_chldexit;
 #[cfg(feature = "unit-test")]
 pub mod link;
@@ -861,6 +863,8 @@ pub fn run_all_tests() {
     ext4_truncate_size::test_ext4_truncate_size();
     test_group_start("pty_packet");
     pty_packet::test_pty_packet_mode();
+    test_group_start("pty_devpts");
+    pty_devpts::test_pty_devpts();
     wait_chldexit::test_wait_chldexit();
 
     test_group_start("link");

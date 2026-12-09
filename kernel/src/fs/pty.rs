@@ -12,16 +12,22 @@
 //! - slave write → (OPOST/ONLCR) → master read buffer
 //! - master read → master read buffer (program output + echo)
 //!
-//! Lifecycle:
-//! - open("/dev/ptmx") allocates a pair: master fd + /dev/pts/N slave node
-//! - close(last master) → slave reads EOF, slave writers get EPIPE/SIGPIPE,
+//! Lifecycle (drivers/tty/pty.c, fs/devpts/inode.c):
+//! - open of a master (/dev/ptmx, or the ptmx of a devpts instance) finds
+//!   the instance (devpts_acquire; ENODEV when none is mounted at "pts"
+//!   next to the node) and allocates a pair in it: the master fd, and a
+//!   slave node named by the index in the instance (devpts_pty_new)
+//! - close(last master) → the slave loses its name in the instance
+//!   (devpts_pty_kill); slave reads EOF, slave writers get EPIPE/SIGPIPE,
 //!   slave fg pgrp gets SIGHUP
 //! - close(last slave) → master read/poll get EIO/POLLHUP
-//! - the pair (and its /dev/pts/N node) is destroyed when both sides are closed
+//! - the pair is destroyed when both sides are closed
 //!
 //! Syscall surface (musl):
 //! - posix_openpt(flags) = open("/dev/ptmx", flags) — no dedicated syscall
-//! - ptsname_r uses ioctl(TIOCGPTN) on the master + open("/dev/pts/N")
+//! - unlockpt = TIOCSPTLCK 0; the slave open fails EIO until then
+//! - ptsname_r uses ioctl(TIOCGPTN) on the master + open("/dev/pts/N"),
+//!   or TIOCGPTPEER for the slave without a name
 //! - TIOCPKT: the master reads a status byte ahead of the data (the
 //!   slave's output stopped or started, its queues flushed, its termios
 //!   changed); a master in packet mode is what a terminal emulator runs
@@ -214,6 +220,18 @@ pub struct PtyPair {
     /// The master's output is stopped (TCXONC on the master): its writes
     /// answer 0.
     pub(crate) master_stopped: AtomicBool,
+    /// Where the slave's name lives: the devpts instance of the master
+    /// and, in it, the name of the slave — its index (the reference
+    /// keeps the slave's dentry in the slave tty's driver_data).
+    devpts: Spinlock<Option<DevptsName>>,
+}
+
+/// The devpts instance of a pair: the dentry of its root, for the
+/// cached names under it, and the slave's inode in it.
+struct DevptsName {
+    root: Arc<crate::fs::dentry::Dentry>,
+    root_inode: Arc<crate::fs::inode::Inode>,
+    slave: Arc<crate::fs::inode::Inode>,
 }
 
 impl PtyPair {
@@ -234,6 +252,7 @@ impl PtyPair {
             slave_stopped: AtomicBool::new(false),
             slave_tco_stopped: AtomicBool::new(false),
             master_stopped: AtomicBool::new(false),
+            devpts: Spinlock::new(None),
         }
     }
 
@@ -387,8 +406,15 @@ static PTY_TABLE: Spinlock<BTreeMap<u32, Arc<PtyPair>>> = Spinlock::new(BTreeMap
 /// Monotonic pty index allocator (indexes are never reused).
 static NEXT_PTY_INDEX: AtomicU32 = AtomicU32::new(0);
 
-/// Allocate a new pty pair: registers the /dev/pts/N slave node.
-pub fn alloc_pty() -> Option<Arc<PtyPair>> {
+/// Make a new pty pair in the devpts instance whose root is `root`, the
+/// way the open of a master does (ptmx_open): the pair takes the next
+/// index, its slave's device operations are registered for 136:index,
+/// and the slave's node is made in the instance under its index
+/// (devpts_pty_new). None leaves nothing behind.
+pub(crate) fn alloc_pty_of(
+    root: &Arc<crate::fs::dentry::Dentry>,
+    root_inode: &Arc<crate::fs::inode::Inode>,
+) -> Option<Arc<PtyPair>> {
     let index = NEXT_PTY_INDEX.fetch_add(1, Ordering::Relaxed);
     // Leave headroom: minor numbers are u32; 0xFFF_FFFF is effectively
     // "never reached" for a kernel session.
@@ -401,91 +427,69 @@ pub fn alloc_pty() -> Option<Arc<PtyPair>> {
     // Back-pointer for the tty output sink (before publication).
     pair.tty.set_output_ctx(Arc::as_ptr(&pair) as usize);
 
-    // Register the slave device ops so devfs get_file_ops can resolve
-    // /dev/pts/N → PTY_SLAVE_OPS.
+    // The slave's device operations, by its device number: the node of
+    // the slave is a character node like any other (tmpfs_get_file_ops).
     crate::fs::devfs::registry::register_char_device(
         DevNo::new(PTY_SLAVE_MAJOR, index),
         &PTY_SLAVE_OPS,
     )
     .ok()?;
 
-    // Create the dynamic /dev/pts/N node (evicts any stale negative dentry).
-    if !devfs_add_slave_node(index) {
-        crate::fs::devfs::registry::unregister_char_device(DevNo::new(PTY_SLAVE_MAJOR, index));
-        return None;
+    match crate::fs::tmpfs::devpts_pty_new(root_inode, index) {
+        Ok(slave) => {
+            *pair.devpts.lock_irqsave() = Some(DevptsName {
+                root: root.clone(),
+                root_inode: root_inode.clone(),
+                slave,
+            });
+            // A name cached before the node existed would mask it.
+            root.remove_child(&format!("{}", index));
+        }
+        Err(_) => {
+            crate::fs::devfs::registry::unregister_char_device(DevNo::new(PTY_SLAVE_MAJOR, index));
+            return None;
+        }
     }
 
     PTY_TABLE.lock_irqsave().insert(index, pair.clone());
     Some(pair)
 }
 
-/// Create the dynamic /dev/pts/N char node and evict any stale dentry.
-/// NOTE: devfs paths are relative to the devfs root (mounted at /dev) —
-/// "pts/N", not "/dev/pts/N".
-fn devfs_add_slave_node(index: u32) -> bool {
-    let path = format!("pts/{}", index);
-    // devpts defaults: slave nodes are crw--w---- (0620) — the group
-    // write bit carries TTY group access (devpts mode=0620 mount
-    // default; LTP pty01 asserts S_IFCHR|0600|0020 after grantpt()).
-    let mode = 0o620 | 0o020000;
-    if crate::fs::devfs::mknod(&path, DevNo::new(PTY_SLAVE_MAJOR, index), mode).is_err() {
-        return false;
-    }
-    evict_pts_dentry(index);
-    true
-}
-
-/// Remove the dynamic /dev/pts/N node and evict its cached dentry.
-fn devfs_remove_slave_node(index: u32) {
-    let path = format!("pts/{}", index);
-    let _ = crate::fs::devfs::remove_node(&path);
-    evict_pts_dentry(index);
-}
-
-/// Evict any cached (negative OR positive) dentry named "N" under /dev/pts:
-/// a negative entry would mask the freshly created node, and a positive
-/// entry would outlive the removed one.
-///
-/// Uses the shallow dentry walk (NOT a nested path_lookup): this runs inside
-/// the open()/close() syscall chain, whose debug-build frames already reach
-/// the bottom of the kernel stack — a nested full lookup multiplied that
-/// depth and spilled frames into the adjacent heap page (TICK-CANARY r18-3
-/// diagnosis in sched.rs), zeroing a live kernel object allocated there.
-fn evict_pts_dentry(index: u32) {
-    if let Some(pts_dentry) = crate::fs::vfs::shallow_dentry_walk(&["dev", "pts"]) {
-        pts_dentry.remove_child(&format!("{}", index));
-    }
-}
-
-
-/// Destroy a pair: drop it from the table, unregister its device number
-/// and remove its /dev/pts/N node. Idempotent (concurrent
-/// last-master/last-slave closes).
+/// Destroy a pair: drop it from the table and unregister its device
+/// number. Its name in devpts is gone already, with the master
+/// (ptmx_close). Idempotent (concurrent last-master/last-slave closes).
 fn destroy_pair(pair: &PtyPair) {
     let removed = PTY_TABLE.lock_irqsave().remove(&pair.index);
     if removed.is_none() {
         return; // someone else already destroyed it
     }
     crate::fs::devfs::registry::unregister_char_device(DevNo::new(PTY_SLAVE_MAJOR, pair.index));
-    devfs_remove_slave_node(pair.index);
 }
 
 // ============================================================================
 // devfs integration
 // ============================================================================
 
-/// Called from devfs::init() — register the ptmx device ops.
+/// Called from devfs::init() — register the ptmx device ops. (/dev/ptmx
+/// is a devtmpfs node; the ptmx of a devpts instance is made with the
+/// instance, tmpfs::create_devpts_instance.)
 pub fn devfs_register() {
     let _ = crate::fs::devfs::registry::register_char_device(DEV_PTMX, &PTMX_OPS);
 }
 
 // ============================================================================
-// open hooks (called from the devfs inode open callback)
+// open hooks (called from the devfs and devpts inode open callbacks)
 // ============================================================================
 
-/// open("/dev/ptmx") — allocate a fresh pty pair for this description.
+/// open of a master: /dev/ptmx, or the ptmx of a devpts instance. A
+/// fresh pair is made in the instance (ptmx_open).
 pub fn ptmx_open(file: &File) -> i32 {
-    let pair = match alloc_pty() {
+    // devpts_acquire: the instance the master belongs to. There is none
+    // without a devpts mounted at "pts" next to the ptmx node: ENODEV.
+    let Some(instance) = crate::fs::tmpfs::devpts_acquire(file) else {
+        return crate::errno::Errno::NoSuchDevice.as_neg_i32();
+    };
+    let pair = match alloc_pty_of(&instance.0, &instance.1) {
         Some(p) => p,
         None => return crate::errno::Errno::OutOfMemory.as_neg_i32(),
     };
@@ -684,6 +688,12 @@ fn ptmx_close(file: &File) -> i32 {
         if pair.master_refs.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Last master description closed.
             pair.master_closed.store(true, Ordering::Release);
+            // devpts_pty_kill: the slave loses its name in the instance,
+            // whatever is still open on the slave side.
+            if let Some(name) = pair.devpts.lock_irqsave().take() {
+                crate::fs::tmpfs::devpts_pty_kill(&name.root_inode, pair.index);
+                name.root.remove_child(&format!("{}", pair.index));
+            }
             // Slave readers get persistent EOF.
             pair.tty.hungup.store(true, Ordering::Release);
             pair.tty.read_waitq.wake_up_all();
@@ -1114,21 +1124,11 @@ pub fn pty_ioctl(file: &File, request: u32, arg: usize) -> Option<i64> {
             let flags = O_RDWR | (arg as u32 & (O_NONBLOCK | O_CLOEXEC));
             let file = Arc::new(File::new(FileFlags::new(flags)));
             file.set_ops(&PTY_SLAVE_OPS);
-            // Attach the /dev/pts/N devfs inode when it can be resolved
-            // so fstat/ttyname on the peer fd report the real device
-            // identity (rdev 136:N) instead of the anonymous-file
-            // fallback. Best-effort: the pair lives in PTY_TABLE, so a
-            // lookup miss here is benign.
-            if let Ok(vp) = crate::fs::vfs::path_lookup(
-                &format!("/dev/pts/{}", pair.index),
-                0,
-            ) {
-                if let Some(inode) = vp.inode {
-                    file.set_inode(inode);
-                    if let Some(d) = vp.dentry {
-                        file.set_dentry(d);
-                    }
-                }
+            // The file is opened on the slave's own inode, the dentry the
+            // reference opens (tty->link->driver_data), so fstat on the
+            // peer fd reports the device 136:N.
+            if let Some(name) = pair.devpts.lock_irqsave().as_ref() {
+                file.set_inode(name.slave.clone());
             }
             // Reopen-after-last-close discipline identical to slave_open.
             if pair.slave_refs.fetch_add(1, Ordering::AcqRel) == 0 {

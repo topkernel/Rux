@@ -1167,6 +1167,19 @@ pub fn rust_main_tail() -> ! {
                     fs::mount::MntFlags::new(0));
             }
 
+            // Mount devpts at /dev/pts: the pty slaves are made in that
+            // instance (fs/pty.rs ptmx_open, tmpfs::devpts_pty_new), and
+            // the open of a master needs an instance at "pts" next to it
+            // (tmpfs::devpts_acquire, the reference's ENODEV otherwise).
+            // The reference leaves this mount to init; the minimal
+            // systems here have no init that mounts anything, so the boot
+            // does it for them, as for /dev/shm below. A service manager
+            // mounts its own instance over it.
+            {
+                let devpts_result = fs::mount::do_mount("devpts", "/dev/pts", "devpts", 0, None);
+                print_status("fs", "devpts mounted /dev/pts", devpts_result.is_ok());
+            }
+
             // Mount tmpfs at /dev/shm (P0-6): backing store for POSIX
             // shm_open — musl's libc maps shm_open("/name") onto
             // /dev/shm/name, so a working tmpfs there is all the kernel

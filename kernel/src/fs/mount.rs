@@ -347,22 +347,14 @@ pub fn do_mount(
             crate::fs::vfs::vfs_mount(target, crate::fs::ext4::create_root_inode(), mnt_flags);
             register_mount("/dev/vda", target, fs_type, if mnt_flags.is_readonly() { "ro" } else { "rw" });
         }
-        // devpts (OpenHarmony Phase 1): init mounts devpts on /dev/pts.
-        // The kernel's pty devices live in devfs under pts/; an independent
-        // tmpfs-style instance keeps each mount isolated while the devfs
-        // /dev/pts directory (populated by pty allocation) stays the node
-        // source when the target is /dev/pts. Tolerated options
-        // (gid=,mode=,ptmxmode=,newinstance) are accepted and ignored.
+        // devpts: an instance of its own per mount. Its directory is the
+        // set of the pty nodes of the instance (fs/devpts/inode.c): the
+        // open of a master makes a slave in it (tmpfs::devpts_pty_new),
+        // and ptmx is at its root. The options uid=, gid=, mode= and
+        // ptmxmode= describe those nodes.
         "devpts" => {
             crate::fs::tmpfs::ensure_registered();
-            // devpts mount data (gid=/mode=/ptmxmode=/newinstance) carries
-            // no page budget; pass it through so a hypothetical future
-            // size= is honored too, same as tmpfs.
-            let mut root_inode = crate::fs::tmpfs::create_mount_instance(data);
-            crate::fs::tmpfs::tag_mount_instance_type(
-                &mut root_inode,
-                &crate::fs::tmpfs::DEVPTS_INODE_OPS,
-            );
+            let root_inode = crate::fs::tmpfs::create_devpts_instance(data)?;
             crate::fs::vfs::vfs_mount(target, root_inode, mnt_flags);
             register_mount(fs_type, target, "devpts", if mnt_flags.is_readonly() { "ro" } else { "rw" });
         }

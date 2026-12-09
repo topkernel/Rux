@@ -787,6 +787,13 @@ pub struct TmpfsSuperBlock {
     /// Live data pages across ALL files of this mount. Incremented by
     /// TmpfsNode::reserve_page, decremented by TmpfsPage::drop.
     pub(crate) used_pages: AtomicU64,
+    /// Whether this is a devpts instance: its inodes carry the devpts
+    /// operations. Set once, when the instance is made and still
+    /// unpublished; read without a lock by tmpfs_make_inode.
+    pub(crate) devpts: core::sync::atomic::AtomicBool,
+    /// The mount options of a devpts instance (the reference's
+    /// pts_mount_opts); None for every other tmpfs-backed filesystem.
+    pub(crate) devpts_opts: Spinlock<Option<DevptsOpts>>,
 }
 
 impl TmpfsSuperBlock {
@@ -809,6 +816,8 @@ impl TmpfsSuperBlock {
             fs_id,
             page_limit_pages: AtomicU64::new(page_limit_pages),
             used_pages: AtomicU64::new(0),
+            devpts: core::sync::atomic::AtomicBool::new(false),
+            devpts_opts: Spinlock::new(None),
         }
     }
 
@@ -1043,7 +1052,15 @@ pub(crate) fn tmpfs_make_inode(node: &Arc<TmpfsNode>) -> Arc<Inode> {
     // devfs discipline — see devfs_iget).
     inode.rdev = node.rdev.load(Ordering::Relaxed);
     inode.private_data = Some(Arc::into_raw(Arc::clone(node)) as *mut u8);
-    inode.ops = Some(&TMPFS_INODE_OPS);
+    // The nodes of a devpts instance have the operations of devpts, like
+    // the inodes of a superblock share its operations: their statfs
+    // answers the devpts magic, and their open reaches the pty driver.
+    let sb = crate::fs::edges::static_ref_unchecked(node.sb as *mut TmpfsSuperBlock);
+    inode.ops = Some(if sb.devpts.load(Ordering::Acquire) {
+        &DEVPTS_INODE_OPS
+    } else {
+        &TMPFS_INODE_OPS
+    });
     Arc::new(inode)
 }
 
@@ -1994,9 +2011,187 @@ pub static CONFIGFS_INODE_OPS: INodeOps = INodeOps {
     destroy_inode: Some(tmpfs_destroy_inode),
 };
 
+// ============================================================================
+// devpts (fs/devpts/inode.c)
+// ============================================================================
+
+/// The mount options of a devpts instance: the reference's
+/// pts_mount_opts. `uid` and `gid` are None unless the mount set them.
+#[derive(Clone, Copy)]
+pub(crate) struct DevptsOpts {
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mode: u32,
+    ptmxmode: u32,
+}
+
+/// parse_mount_options: uid= and gid= in decimal, mode= and ptmxmode= in
+/// octal cut to the permission bits, and newinstance, which does
+/// nothing. A malformed value of one of the four is EINVAL. The other
+/// options of the key check (max=, ...) stay ignored. Without them a
+/// slave is owned by the task that opens its master, with mode 0600,
+/// and ptmx has mode 0000.
+pub(crate) fn parse_devpts_opts(data: Option<&str>) -> Result<DevptsOpts, i32> {
+    let mut opts = DevptsOpts { uid: None, gid: None, mode: 0o600, ptmxmode: 0o000 };
+    for token in data.into_iter().flat_map(|d| d.split(',')) {
+        if token.is_empty() || token == "newinstance" {
+            continue;
+        }
+        let bad = errno::Errno::InvalidArgument.as_neg_i32();
+        let (key, value) = token.split_once('=').ok_or(bad)?;
+        let digits = |radix: u32| -> Result<u32, i32> {
+            if value.is_empty() || !value.bytes().all(|b| (b as char).is_digit(radix)) {
+                return Err(bad);
+            }
+            u32::from_str_radix(value, radix).map_err(|_| bad)
+        };
+        match key {
+            "uid" => opts.uid = Some(digits(10)?),
+            "gid" => opts.gid = Some(digits(10)?),
+            "mode" => opts.mode = digits(8)? & 0o7777,
+            "ptmxmode" => opts.ptmxmode = digits(8)? & 0o7777,
+            _ => {}
+        }
+    }
+    Ok(opts)
+}
+
+/// A devpts instance: a tmpfs instance tagged as devpts, with its mount
+/// options and the ptmx node at its root (devpts_fill_super,
+/// mknod_ptmx). The node has the mount's ptmxmode and belongs to the
+/// mounting task.
+pub fn create_devpts_instance(data: Option<&str>) -> Result<Arc<Inode>, i32> {
+    let opts = parse_devpts_opts(data)?;
+    let mut root = create_mount_instance(data);
+    tag_mount_instance_type(&mut root, &DEVPTS_INODE_OPS);
+    let node = node_of(&root)?;
+    // The leaked mount-lifetime superblock of the instance (same edge
+    // as tmpfs_mknod).
+    let sb = crate::fs::edges::static_ref_unchecked(node.sb as *mut TmpfsSuperBlock);
+    sb.devpts.store(true, Ordering::Release);
+    *sb.devpts_opts.lock() = Some(opts);
+
+    let ptmx = tmpfs_mknod(
+        &root,
+        b"ptmx",
+        InodeMode::new(InodeMode::S_IFCHR | opts.ptmxmode),
+        crate::fs::dev_t::DevNo::new(crate::fs::dev_t::TTYAUX_MAJOR, 2).to_user_dev(),
+    )
+    .map_err(|e| e as i32)?;
+    let (uid, gid) = opener_ids();
+    let node = node_of(&ptmx)?;
+    node.uid.store(uid, Ordering::Relaxed);
+    node.gid.store(gid, Ordering::Relaxed);
+    ptmx.uid.store(uid, Ordering::Relaxed);
+    ptmx.gid.store(gid, Ordering::Relaxed);
+    Ok(root)
+}
+
+/// The ids a new node gets when the mount did not name others: the
+/// file-system ids of the task that runs (current_fsuid, current_fsgid).
+fn opener_ids() -> (u32, u32) {
+    crate::sched::current()
+        .map(|task| {
+            let cred = (*task).cred();
+            (cred.fsuid, cred.fsgid)
+        })
+        .unwrap_or((0, 0))
+}
+
+fn devpts_opts_of(inode: &Inode) -> Option<DevptsOpts> {
+    let node = node_of(inode).ok()?;
+    let sb = crate::fs::edges::static_ref_unchecked(node.sb as *mut TmpfsSuperBlock);
+    *sb.devpts_opts.lock()
+}
+
+/// devpts_pty_new: the slave of the pair `index` in the instance whose
+/// root is `root`. Its name is the index, its device 136:index; its
+/// owner is the task that opens the master and its mode the mount's
+/// mode=, unless the mount set uid= or gid=.
+pub(crate) fn devpts_pty_new(root: &Inode, index: u32) -> Result<Arc<Inode>, errno::Errno> {
+    let opts = devpts_opts_of(root).ok_or(errno::Errno::NoSuchDevice)?;
+    let (fsuid, fsgid) = opener_ids();
+    let (uid, gid) = (opts.uid.unwrap_or(fsuid), opts.gid.unwrap_or(fsgid));
+    let name = alloc::format!("{}", index);
+    let inode = tmpfs_mknod(
+        root,
+        name.as_bytes(),
+        InodeMode::new(InodeMode::S_IFCHR | opts.mode),
+        crate::fs::dev_t::DevNo::new(crate::fs::pty::PTY_SLAVE_MAJOR, index).to_user_dev(),
+    )?;
+    let node = node_of(&inode).map_err(|_| errno::Errno::IOError)?;
+    node.uid.store(uid, Ordering::Relaxed);
+    node.gid.store(gid, Ordering::Relaxed);
+    inode.uid.store(uid, Ordering::Relaxed);
+    inode.gid.store(gid, Ordering::Relaxed);
+    Ok(inode)
+}
+
+/// devpts_pty_kill: the slave loses its name.
+pub(crate) fn devpts_pty_kill(root: &Inode, index: u32) {
+    let name = alloc::format!("{}", index);
+    tmpfs_unlink(root, name.as_bytes());
+}
+
+/// devpts_acquire: the instance a master that is being opened belongs
+/// to. The master's node is the ptmx of an instance (/dev/pts/ptmx), or
+/// a node outside — /dev/ptmx — and the instance is then the devpts
+/// mounted at "pts" in the same directory (devpts_ptmx_path). None is
+/// the reference's ENODEV.
+pub(crate) fn devpts_acquire(file: &crate::fs::File) -> Option<(Arc<crate::fs::dentry::Dentry>, Arc<Inode>)> {
+    use crate::fs::dentry::Dentry;
+
+    /// Whether the dentry is a node of a devpts instance.
+    fn in_devpts(dentry: &Arc<Dentry>) -> bool {
+        dentry.get_inode()
+            .is_some_and(|inode| inode.ops.is_some_and(|ops| core::ptr::eq(ops, &DEVPTS_INODE_OPS)))
+    }
+    /// The dentry as the root of a mounted instance: a ptmx in a
+    /// directory below the root is not the master of the instance.
+    fn instance_root(dentry: Arc<Dentry>) -> Option<(Arc<Dentry>, Arc<Inode>)> {
+        if !in_devpts(&dentry) || dentry.mountpoint_dentry().is_none() {
+            return None;
+        }
+        Some((dentry.clone(), dentry.get_inode()?))
+    }
+    let opened = file.get_dentry()?.clone();
+    if in_devpts(&opened) {
+        // The ptmx of an instance: the directory it is in is the root.
+        let parent = opened.parent.lock().clone()?;
+        return instance_root(parent);
+    }
+    // A node outside (/dev/ptmx): the devpts mounted at "pts" in the
+    // same directory.
+    let parent = opened.parent.lock().clone()?;
+    let pts = parent.lookup_child("pts")?;
+    instance_root(crate::fs::vfs::follow_mount(pts))
+}
+
+/// devpts_open: the ptmx of the instance and the slaves open through
+/// the pty driver. Their file operations are bound by device number
+/// like those of any character node (tmpfs_get_file_ops).
+fn devpts_open(inode: &Inode, file: &crate::fs::File) -> i32 {
+    if !inode.mode.is_char_device() {
+        return 0;
+    }
+    let devno = crate::fs::dev_t::DevNo::from_user_dev(inode.rdev);
+    if devno == crate::fs::pty::DEV_PTMX {
+        return crate::fs::pty::ptmx_open(file);
+    }
+    if devno.major == crate::fs::pty::PTY_SLAVE_MAJOR {
+        return crate::fs::pty::slave_open(file, devno.minor);
+    }
+    0
+}
+
 /// devpts twin (DEVPTS_MAGIC 0x1cd1 — devpts mounts are tmpfs-style
-/// instances; glibc's getpt()/posix_openpt probes /dev/pts with
-/// statfs).
+/// instances whose directory is the set of the pty nodes, made by the
+/// opens of the master; glibc's getpt()/posix_openpt probes /dev/pts
+/// with statfs, and the mount unit of the service manager checks the
+/// magic after the mount). Until 2026-12-10 the slaves were nodes of
+/// devtmpfs under pts/, which a devpts mount then hid: the instance
+/// looked empty, grantpt()'s stat("/dev/pts/N") failed, and the
+/// terminal of the Ubuntu desktop could not start a shell.
 pub static DEVPTS_INODE_OPS: INodeOps = INodeOps {
     lookup: Some(tmpfs_lookup),
     create: Some(tmpfs_create),
@@ -2012,7 +2207,7 @@ pub static DEVPTS_INODE_OPS: INodeOps = INodeOps {
     readdir: Some(tmpfs_readdir),
     readdir_fill: None,
     readdir_cacheable: true,
-    open: None,
+    open: Some(devpts_open),
     permission: None,
     getattr: Some(tmpfs_getattr),
     setattr: Some(tmpfs_setattr),
