@@ -75,6 +75,22 @@ RERUN = "rerun once in isolation before calling it a regression"
 # build
 # ---------------------------------------------------------------------------
 
+def ensure_probe_source():
+    """The probe source is one of the tarball's files; a tree that ran
+    an older extraction has the other probes but not this one (the
+    extract script's once-guard skips the tar when ANY probe exists)."""
+    if not os.path.isfile(PROBE_SRC):
+        tarball = os.path.join(WT, "userspace", "probes", "probes.tar.gz")
+        try:
+            out = subprocess.run(["tar", "xzOf", tarball, "./test/t1probe.c"],
+                                 capture_output=True, timeout=60)
+            os.makedirs(os.path.dirname(PROBE_SRC), exist_ok=True)
+            with open(PROBE_SRC, "wb") as f:
+                f.write(out.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def build_probe(out, src=PROBE_SRC):
     if not os.path.isfile(src):
         print("[build] %s missing: run scripts/extract-probes.sh" % src)
@@ -207,6 +223,7 @@ def boot(args, rundir):
     """Run the quiet boot; returns (console, scratch image path)."""
     scratch = os.path.join(rundir, "scratch.img")
     probe_bin = os.path.join(rundir, "t1probe")
+    ensure_probe_source()
     if not build_probe(probe_bin):
         sys.exit(2)
     if not build_image(scratch, probe_bin):
