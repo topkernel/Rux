@@ -892,3 +892,66 @@ background 4-6 (heavier than the anchor's quiet<=2):
 - The nohz_full=1 numbers (release class, same-kernel A/B) live in
   rust-native-register.md §J: p1_null 0.050 vs 0.060 (-17%), strand
   pass-rate 11/12 vs 5/12 vs main-tip 0/10.
+
+## Tier-2 anchor re-bank: the 12-10 KVM debug-class column (defect-fix round)
+
+The SP-7 11-03 anchor had gone five weeks stale against mainline
+performance work: on 2026-12-10 two full gate runs failed every pbench
+cell they had in the FAST direction (p1_null 0.050 vs 0.300, p2_ctxsw
+0.150-0.160 vs 1.242, p6_append 0.751 vs 5.189, p6_unlink 10.5-12.6 vs
+54.638, p6_write_fsync 5477-6199 vs 8442) — a blind gate, since real
+regressions signal in the SLOW direction. Re-banked on the merged main
+tree (88e22185a + the mem-device/seq seek fixes): median of THREE full
+boards (`rebank1/2/3`, `scripts/test/pbench_boot.py --accel kvm`, smp2
+2G, quiet windows — foreign_qemus=0 at every boot start, every board
+DONE rc=0). Boards' serial logs carry all 28 rows each
+(`run/defects/pbench-rebank{1,2,3}.out` + `work/pbench-rebank*-serial.log`;
+the driver's stdout truncated the last rows, the serial is the record).
+
+Worst board spreads: p6_unlink 20.9% (p99 carries 16-second stalls —
+the row is stall-sensitive), p2_ctxsw 26.2% (the 0.005 ms grid is
+coarse; two of three boards read 0.210), p6_read_cached 8.2%,
+p6_write_fsync 9.6%, everything else within 5%. The band stays ±20% per
+metric; a marginal miss takes the rerun-once rule.
+
+The new column also FILLS the 20 rows the SP-7 bank never carried
+(p3a/p3c/p4/p5/p6_getdents/p6_openclose/p6_read_cached/p6_stat/
+p7_sleep1ms — every "baseline cell PENDING" line the two gate runs
+printed). One silent-bug fix on the way: the SP-7 dict keyed the COW
+row `p3b_cow` while pbench reports `p3b_fault_cow`, so that cell never
+matched — the re-bank keys it correctly.
+
+| metric | SP-7 11-03 anchor | 12-10 re-bank (median of 3) |
+|---|---|---|
+| p1_null | 0.300 | 0.050 |
+| p1_clock | 0.371 | 0.070 |
+| p2_ctxsw | 1.242 | 0.210 |
+| p3b_fault_cow | 8.075 (banked as `p3b_cow`, never matched) | 0.631 |
+| p4_fork_exec | — | 77.855 |
+| p4_fork_exit | — | 45.575 |
+| p5a_pipe | — | 0.210 |
+| p5b_dgram_send | — | 0.230 |
+| p5b_dgram_recv_peek | — | 0.541 |
+| p5c_stream_write | — | 0.240 |
+| p5c2_stream_send | — | 0.250 |
+| p5c3_stream_wrecv | — | 0.240 |
+| p5d_rt_read | — | 0.411 |
+| p5d_rt_recv | — | 0.501 |
+| p5e_child_spin | — | 0.311 |
+| p5e_stream_send | — | 0.311 |
+| p5f_stream_dwait | — | 0.321 |
+| p6_append | 5.189 | 0.902 |
+| p6_getdents | — | 35.396 |
+| p6_mkdrmdir | 216.733 | 60.522 |
+| p6_openclose | — | 0.601 |
+| p6_read_cached | — | 0.852 |
+| p6_stat | — | 0.260 |
+| p6_unlink | 54.638 | 14.637 |
+| p6_write_fsync | 8442.573 | 6653.873 |
+| p7_sleep1ms | — | 4.450 |
+
+Tier-1 census rows are NOT re-banked here: the pa-boot quiet shape no
+longer emits the WAKE-REFUSED line at all (0 rows in both 12-10 gate
+serials, against a 228+-100 band) and the tick-rate row has its
+documented no-tick-dump instrument gap — re-banking those belongs to
+the perf lane with the syscost=1 boot shape the SKIPped rows name.
